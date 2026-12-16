@@ -9,6 +9,10 @@
   <link rel="stylesheet" href="static/app.css">
   <link rel="stylesheet" href="static/bettracker.css">
   <link rel="stylesheet" href="static/preview.css">
+  <link rel="stylesheet" href="static/preview_arb.css">
+  <link rel="stylesheet" href="static/preview_archive.css">
+  <link rel="stylesheet" href="static/preview_calc.css">
+  <link rel="stylesheet" href="static/preview_bt.css">
   <script src="static/shared/execution.js"></script>
   <script src="static/shared/assisted.js"></script>
   <script src="static/shared/freshness.js"></script>
@@ -25,9 +29,10 @@
     <a id="wallet" hidden href="static/preview.html#zostatky">Zostatky</a>
   </div></header>
   <main class="wrap">
-    <div class="bar title"><h1>Arbitráže</h1><div id="stamp"></div></div>
+    <div class="bar title"><h1>Arbitráže</h1><div class="title-meta"><div id="helperStatusSlot" hidden></div><div id="stamp"></div></div></div>
     <section id="offers">
       <div id="notice" role="status"><i class="radar"></i>Načítavam aktuálne kurzy…</div>
+      <div id="archiveSummarySlot" hidden></div>
       <div class="bar tools">
         <h2 id="heading"></h2>
         <div id="filters" hidden>
@@ -37,7 +42,10 @@
             <option value="roi">Najvyšší výnos</option>
             <option value="start">Začiatok zápasu</option>
           </select>
-          <button id="refine" aria-expanded="false" aria-controls="advanced">Filtre</button>
+          <button id="twoOnlyChip" class="filter-toggle" type="button" aria-pressed="false" hidden>Iba 2-nohové</button>
+          <button id="realizableChip" class="filter-toggle" type="button" aria-pressed="false" hidden>Realizovateľné</button>
+          <button id="policyToggle" class="filter-toggle" type="button" aria-expanded="false" aria-controls="policyPanel" hidden>Pravidlá</button>
+          <button id="refine" type="button" aria-expanded="false" aria-controls="advanced">Filtre</button>
         </div>
       </div>
       <div id="advanced" hidden>
@@ -48,6 +56,7 @@
         <label id="startField">Začiatok<select id="start"><option value="">Kedykoľvek</option><option value="1">Do hodiny</option><option value="6">Do 6 hodín</option><option value="24">Do 24 hodín</option></select></label>
         <button id="reset">Zrušiť filtre</button>
       </div>
+      <div id="policyPanel" hidden></div>
       <div id="board"><div id="list"></div><article id="detail" hidden tabindex="-1" aria-labelledby="match"></article></div>
     </section>
     <section id="calculator" hidden></section>

@@ -5,10 +5,19 @@ import { calculator } from './preview_calc.js';
 import { supports, validPrices } from './optimizer.js';
 import { mount } from './bettracker.js';
 import { balanceTotal } from './bettracker_stats.js';
+import {
+  createHelperController, createPolicyController, filterArbRows, legStornoTag,
+  normalizeArbPayload, orderLegsForStorno, renderArbDetailBlocks, renderArbRowChips,
+} from './preview_arb.js';
+import { createArchiveSummaryBar, renderArchiveReturnBadge } from './preview_archive.js';
+import { createBetTrackerV2Controller } from './preview_bt.js';
 
 const $ = selector => document.querySelector(selector);
 const notice = $('#notice'), list = $('#list'), detail = $('#detail');
 const search = $('#search input'), order = $('#sort'), sport = $('#sport'), book = $('#book');
+const twoOnlyChip = $('#twoOnlyChip'), realizableChip = $('#realizableChip');
+const policyToggle = $('#policyToggle'), policyPanel = $('#policyPanel');
+const helperStatusSlot = $('#helperStatusSlot'), archiveSummarySlot = $('#archiveSummarySlot');
 const mobile = matchMedia('(max-width: 860px)');
 const time = ts => new Date(ts * 1000).toLocaleTimeString('sk-SK', { hour12: false });
 const matchName = ({ event }) => eventTitle(event, 'Zápas bez názvu');
@@ -21,19 +30,66 @@ const now = () => Date.now() / 1000;
 
 const pages = { ponuky: ['Arbitráže', 'activity'], archiv: ['Archív', 'clock'],
   vypocet: ['Kalkulačka', 'chart'], tracker: ['BetTracker', 'ticket'] };
-const personal = ['tracker', 'statistiky', 'zostatky'];
+const personalLegacy = ['tracker', 'statistiky', 'zostatky'];
+const personalV2 = ['tracker', 'statistiky', 'zostatky', 'bt-bankroll', 'bt-actions', 'bt-attribution', 'bt-statements'];
+const BT_V2_VIEW_MAP = {
+  tracker: 'overview',
+  'bt-bankroll': 'bankroll',
+  zostatky: 'bankroll',
+  'bt-actions': 'actions',
+  'bt-attribution': 'attribution',
+  statistiky: 'attribution',
+  'bt-statements': 'statements',
+};
 const href = key => 'static/preview.html#' + key;
-let page, tracker, selected, shown, snapshot, rows = [], total, cursor, historyMode;
+let page, tracker, selected, shown, snapshot, arbPayload, liveSource = null;
+let rows = [], total, cursor, historyMode;
+let twoLegOnly = false, realizableOnly = false, presetsLoaded = false;
 let request = 0, filterTimer, expiry, refreshTimer, reading, nextRead = 0;
+
+const meta = await api.get('/api/app/meta').catch(() => null);
+const trackerEnabled = meta?.preview_tracker === true;
+const bettrackerV2 = meta?.bettracker_v2 === true;
+const helperProxyEnabled = meta?.helper_proxy === true;
+const liveArbEnabled = Boolean(meta?.preview_tracker && meta?.upstream);
+const personal = bettrackerV2 ? personalV2 : personalLegacy;
+
+const helperCtrl = helperProxyEnabled ? createHelperController() : null;
+const policyCtrl = createPolicyController({
+  helper: helperCtrl,
+  onSaved: () => { if (page === 'ponuky') { nextRead = 0; refresh(); } },
+});
+const archiveSummary = createArchiveSummaryBar();
+render(archiveSummarySlot, archiveSummary.el);
+render(policyPanel, policyCtrl.renderPanel({ helper: helperCtrl, hidden: false }));
+if (helperCtrl) render(helperStatusSlot, helperCtrl.renderStatusPill());
+
+function renderWalletV2(state) {
+  const el = $('#wallet');
+  if (!state || state.locked) {
+    el.href = href('tracker');
+    el.dataset.locked = 'true';
+    render(el, icon('lock'), h('span', 'BetTracker'), 'Zamknuté');
+    return;
+  }
+  el.href = href('bt-bankroll');
+  el.dataset.locked = 'false';
+  render(el, icon('wallet'), h('span', 'Voľné'), state.label || 'Zostatky');
+}
+
+const btV2Ctrl = bettrackerV2 ? createBetTrackerV2Controller({ onWalletChange: renderWalletV2 }) : null;
 
 function item(row) {
   const sport = sportInfo(row.event.sport);
   const stamp = row.ended || row.event.start;
+  const archiveRet = row.ended ? renderArchiveReturnBadge(row, { compact: true }) : null;
+  const liveChips = !row.ended ? renderArbRowChips(row, policyCtrl.getPolicy(), now()) : null;
   return h('button', { class: 'offer', 'aria-pressed': String(row.key === selected),
     dataset: { key: row.key }, 'aria-controls': 'detail', onclick: e => choose(row, e.currentTarget) },
     h('span', { class: 'sport ' + sport.icon, title: sport.label }, ico(sport.icon, { size: 22 })),
     h('span', { class: 'fixture' }, h('strong', matchName(row)),
-      h('span', { class: 'meta' }, sport.label, ' · ', market(row))),
+      h('span', { class: 'meta' }, h('span', { class: 'meta-text' }, sport.label, ' · ', market(row)), archiveRet),
+      liveChips),
     h('span', { class: 'quotes' }, row.legs.map(leg => h('span', referenceBookBadge(leg.bookmaker, { size: 'sm' }), h('b', odds(leg.price))))),
     h('span', { class: 'value' }, h('strong', fmt.pct(row.profit)),
       h('span', { class: 'meta' }, fmt.dayLabel(stamp) === 'DNES' ? '' : fmt.dayLabel(stamp) + ' ', fmt.time(stamp))),
@@ -41,8 +97,20 @@ function item(row) {
 }
 
 // The Scanner snapshot carries native identifiers, never a trusted navigation URL.
-async function eventLink(slot, { bookmaker, source, fixture }, row) {
+async function eventLink(slot, leg, row) {
+  const { bookmaker, source, fixture } = leg;
   const book = bookInfo(bookmaker);
+  const preUrl = leg.deep_link?.event_url;
+  if (validEventUrl(preUrl, book.key)) {
+    render(slot, h('a', { href: preUrl, target: '_blank', rel: 'noopener noreferrer',
+      'aria-label': `Otvoriť zápas v ${book.name} na novej karte`,
+      onclick: event => { if (row.deadline <= now()) event.preventDefault(); } }, 'Otvoriť zápas', icon('external')));
+    return;
+  }
+  if (!source || !fixture) {
+    render(slot, 'Odkaz nie je dostupný');
+    return;
+  }
   try {
     const query = new URLSearchParams({ bookmaker, source, fixture });
     const data = await api.get(`/api/arb/leg?${query}`);
@@ -57,10 +125,12 @@ async function eventLink(slot, { bookmaker, source, fixture }, row) {
   render(slot, 'Odkaz nie je dostupný');
 }
 
-function legView(row, leg) {
+function legView(row, leg, legIndex) {
   const link = h('div', { class: 'destination' }, 'Hľadám odkaz…');
   if (!row.ended) eventLink(link, leg, row);
+  const stornoTag = !row.ended && Number.isInteger(legIndex) ? legStornoTag(row, legIndex) : null;
   return h('div', { class: 'leg' },
+    stornoTag && h('div', { class: 'leg-storno-row' }, stornoTag),
     h('div', { class: 'bar' }, referenceBookBadge(leg.bookmaker), h('b', odds(leg.price)),
       h('strong', fmt.eur(leg.stake))),
     h('strong', leg.selection_name || leg.bet_label || selectionLabel(leg.outcome, row.market)),
@@ -104,29 +174,48 @@ function showDetail(row) {
   if (!row) { shown = null; return render(detail); }
   // New confirmations alone must not replace an in-progress calculation.
   const signature = JSON.stringify([row.key, row.first_seen, row.event, row.market, row.label, row.payout_basis,
-    row.profit, row.legs.map(({ updated, expires, quote_updated_at, ...leg }) => leg)]);
-  if (shown?.signature === signature) { Object.assign(shown.row, row); return; }
-  shown = { row, signature };
+    row.profit, row.legs.map(({ updated, expires, quote_updated_at, quote_age_sec, confirmed_at, freshness, ...leg }) => leg)]);
+  if (shown?.signature === signature) {
+    Object.assign(shown.row, row);
+    if (!row.ended && shown.summaryBadgesSlot?.isConnected) {
+      const freshBlocks = renderArbDetailBlocks(row, { policy: policyCtrl.getPolicy(), helper: null, nowSec: now() });
+      render(shown.summaryBadgesSlot, freshBlocks.summaryBadges);
+    }
+    return;
+  }
   detail.scrollTop = 0;
   const sport = sportInfo(row.event.sport);
   const stake = row.legs.every(leg => Number.isFinite(leg.stake)) ? row.legs.reduce((s, leg) => s + leg.stake, 0) : null;
-  const calc = !row.ended && supports(row.payout_basis) && validPrices(row.legs.map(l => l.price)) && h('div');
+  const liveBlocks = !row.ended ? renderArbDetailBlocks(row, { policy: policyCtrl.getPolicy(), helper: helperCtrl, nowSec: now() }) : null;
+  const summaryBadgesSlot = !row.ended ? h('div', { class: 'detail-badges-slot' }, liveBlocks.summaryBadges) : null;
+  const archiveRetBadge = row.ended ? renderArchiveReturnBadge(row) : null;
+  const orderedLegs = !row.ended ? orderLegsForStorno(row) : row.legs.map((leg, legIndex) => ({ leg, legIndex }));
+  const canOptimize = supports(row.payout_basis);
+  const canCalc = !row.ended && validPrices(row.legs.map(l => l.price)) && (canOptimize || row.legs.length === 2);
+  const calc = canCalc && h('div');
+  shown = { row, signature, summaryBadgesSlot };
   render(detail,
     h('button', { class: 'back btn', onclick: back }, icon('left'), 'Späť na zoznam'),
     h('div', { class: 'summary' },
-      h('div', { class: 'league' }, ico(sport.icon), sport.label, ' · ', row.event.league),
+      h('div', { class: 'league' }, ico(sport.icon), sport.label, ' · ', row.event.league, archiveRetBadge),
       h('h3', { id: 'match' }, matchName(row)),
       h('div', { class: 'kickoff' }, icon('calendar'), fmt.dateTime(row.event.start)),
+      summaryBadgesSlot,
       h('div', { class: 'totals' },
         h('div', h('span', row.ended ? 'Výnos v archíve' : 'Výnos'), h('strong', icon('trend'), fmt.pct(row.profit))),
         h('div', h('span', 'Pôvodný vklad'), h('strong', fmt.eur(stake)))),
       stake && h('div', { class: 'allocation' }, row.legs.map(l => h('i', { style: { flex: l.stake } })))),
     h('div', { class: 'breakdown' }, h('h4', market(row)),
+      liveBlocks?.stornoBar,
       h('div', { class: 'columns bar' }, h('span', 'Stávkovka'), h('span', 'Kurz'), h('span', 'Vklad')),
-      row.legs.map(leg => legView(row, leg)),
+      orderedLegs.map(({ leg, legIndex }) => legView(row, leg, legIndex)),
+      liveBlocks?.prefillBar,
       h('div', { class: 'note' }, icon('info'), row.ended ? 'Ukončené ' + fmt.dateTime(row.ended) + '. Kurzy už neplatia.' + (row.verified ? '' : ' Bez potvrdenia.')
         : 'Pred podaním skontrolujte kurz a pravidlá každej stávky.'), row.ended && timeline(row)), calc);
-  if (calc) calculator(calc, row, trackerEnabled);
+  if (calc) {
+    const initialMode = (canOptimize && row.legs.every(l => Number.isFinite(l.stake) && l.stake > 0)) ? 'optimizer' : 'recalc';
+    calculator(calc, row, Boolean(trackerEnabled && row.scannerRow), { policy: policyCtrl.getPolicy(), initialMode });
+  }
   if (!matchMedia('(prefers-reduced-motion: reduce)').matches) detail.animate([
     { opacity: .55, transform: 'translateY(5px)' }, { opacity: 1, transform: 'none' }], { duration: 210, easing: 'ease-out' });
 }
@@ -144,6 +233,15 @@ function choose(row, active) {
 function back() {
   document.body.classList.remove('opened');
   list.querySelector('[aria-pressed=true]')?.focus();
+}
+
+function syncQuickFilterButtons() {
+  const showLiveToggles = page === 'ponuky' && !historyMode;
+  twoOnlyChip.hidden = !showLiveToggles;
+  realizableChip.hidden = !showLiveToggles;
+  twoOnlyChip.setAttribute('aria-pressed', String(twoLegOnly));
+  realizableChip.setAttribute('aria-pressed', String(realizableOnly));
+  policyToggle.hidden = !(page === 'ponuky' && liveArbEnabled);
 }
 
 function filters() {
@@ -167,8 +265,12 @@ function paint() {
   const archive = page === 'archiv';
   $('#filters').hidden = false;
   $('#startField').hidden = historyMode;
+  syncQuickFilterButtons();
   if (!archive) sports(rows.map(r => r.event.sport));
-  const visible = archive ? rows : rows.filter(r =>
+  const baseRows = (!archive && !historyMode)
+    ? filterArbRows(rows, { twoLegOnly, realizableOnly }, now())
+    : rows;
+  const visible = archive ? rows : baseRows.filter(r =>
     (!sport.value || sport.value === r.event.sport) && (!book.value || r.legs.some(l => bookInfo(l.bookmaker).key === book.value)) &&
     (!hours || (r.event.start > now() && r.event.start <= now() + hours * 3600)) &&
     (!f.minProfit || r.profit >= +f.minProfit) && (!f.maxProfit || r.profit <= +f.maxProfit) &&
@@ -187,7 +289,7 @@ function paint() {
   const row = visible.find(r => r.key === selected) || visible[0];
   if (row.key !== selected) document.body.classList.remove('opened');
   selected = row.key;
-  const focused = document.activeElement.dataset.key;
+  const focused = document.activeElement?.dataset?.key;
   render(list, h('div', { class: 'head' }, h('span', 'Zápas a stávka'), h('span', 'Kurzy'),
     h('span', historyMode ? 'Výnos / koniec' : 'Výnos / štart')), visible.map(item),
     archive && cursor && h('button', { class: 'more btn', onclick: () => loadHistory(cursor) }, 'Načítať ďalšie', icon('down')),
@@ -207,9 +309,16 @@ async function loadHistory(after = null) {
     const batch = data.rows.filter(r => r.live === false).map(r => {
       const ep = archive ? r.episodes[0] : r;
       if (!ep.latest?.event || !ep.latest.legs?.length || !Number.isFinite(ep.ended_at)) throw new Error();
-      return { ...ep.latest, key: 'history:' + ep.id, id: ep.id, since: ep.since, ended_at: ep.ended_at,
+      return {
+        ...ep.latest, key: 'history:' + ep.id, id: ep.id, since: ep.since, ended_at: ep.ended_at,
         group: archive && r.group_key, profit: r.profit, ended: ep.ended_at,
-        verified: r.publication_verified === true && r.identity_verified === true };
+        verified: r.publication_verified === true && r.identity_verified === true,
+        episodes_total: r.episodes_total ?? ep.episodes_total,
+        episode_count: r.episode_count ?? ep.episode_count,
+        return_count: r.return_count ?? ep.return_count,
+        return_info: r.return_info ?? ep.return_info ?? null,
+        peak_roi_pct: r.peak_roi_pct ?? r.best_profit ?? r.best ?? ep.peak_roi_pct ?? null,
+      };
     });
     rows.push(...batch);
     if (archive) { cursor = data.next_cursor; total = data.total; sports(Object.keys(data.sports || {})); }
@@ -218,15 +327,9 @@ async function loadHistory(after = null) {
     if (id === request) message('Históriu sa nepodarilo načítať.', 'Skúsiť znova', () => loadHistory());
   }
 }
-function applySnapshot() {
-  clearTimeout(expiry);
-  const { state, rows: current } = readCurrent(snapshot, now());
-  for (const r of current) r.deadline = Math.min(snapshot.expires_at, r.expires_at, r.event.start, ...r.legs.map(l => l.expires));
-  if (state !== 'unavailable') {
-    const end = Math.min(snapshot.expires_at, ...current.map(r => r.deadline));
-    expiry = setTimeout(applySnapshot, Math.max(1, Math.ceil(end * 1000 - Date.now())));
-  }
-  render($('#stamp'), icon('refresh'), state === 'unavailable' ? 'Bez aktuálnych údajov' : 'Kontrola ' + time(snapshot.as_of));
+
+function updateNotice(state, stampTs) {
+  render($('#stamp'), icon('refresh'), state === 'unavailable' ? 'Bez aktuálnych údajov' : 'Kontrola ' + time(stampTs));
   notice.hidden = state === 'available';
   if (!notice.hidden && notice.dataset.state !== state) {
     notice.dataset.state = state;
@@ -235,6 +338,33 @@ function applySnapshot() {
       h('div', h('strong', empty ? 'Zatiaľ bez novej arbitráže' : 'Aktuálne kurzy sa nepodarilo overiť'),
         h('span', 'Ponuku kontrolujeme automaticky.')), h('a', { href: href('archiv') }, 'Otvoriť archív', icon('right')));
   }
+}
+
+function applySnapshot() {
+  clearTimeout(expiry);
+  if (liveSource === 'arb') {
+    const current = normalizeArbPayload(arbPayload, now());
+    const state = !arbPayload ? 'unavailable' : current.length ? 'available' : 'empty';
+    updateNotice(state, arbPayload?.now || now());
+    if (current.length) {
+      if (historyMode) { ++request; clearFilters(); }
+      historyMode = false;
+      rows = current;
+      paint();
+    } else if (!historyMode) {
+      historyMode = true;
+      clearFilters();
+      loadHistory();
+    }
+    return;
+  }
+  const { state, rows: current } = readCurrent(snapshot, now());
+  for (const r of current) r.deadline = Math.min(snapshot.expires_at, r.expires_at, r.event.start, ...r.legs.map(l => l.expires));
+  if (state !== 'unavailable') {
+    const end = Math.min(snapshot.expires_at, ...current.map(r => r.deadline));
+    expiry = setTimeout(applySnapshot, Math.max(1, Math.ceil(end * 1000 - Date.now())));
+  }
+  updateNotice(state, snapshot?.as_of);
   if (current.length) {
     if (historyMode) { ++request; clearFilters(); }
     historyMode = false;
@@ -256,14 +386,37 @@ async function refresh() {
   }
   reading = true;
   nextRead = Date.now() + 10000;
-  try { snapshot = await api.get('/api/app/current'); }
-  catch { snapshot = null; }
+  if (liveArbEnabled) {
+    try {
+      const data = await api.get('/api/arb');
+      if (data && typeof data === 'object') {
+        arbPayload = data;
+        liveSource = 'arb';
+        policyCtrl.syncFromArb(data);
+        if (!presetsLoaded) {
+          presetsLoaded = true;
+          policyCtrl.loadPresets();
+        }
+      } else {
+        throw new Error('invalid_arb');
+      }
+    } catch {
+      liveSource = 'current';
+      try { snapshot = await api.get('/api/app/current'); }
+      catch { snapshot = null; }
+    }
+  } else {
+    liveSource = 'current';
+    try { snapshot = await api.get('/api/app/current'); }
+    catch { snapshot = null; }
+  }
   reading = false;
   if (page === 'ponuky') {
     refreshTimer = setTimeout(refresh, Math.max(0, nextRead - Date.now()));
     applySnapshot();
   }
 }
+
 function change() {
   if (page !== 'archiv') return paint();
   ++request;
@@ -273,6 +426,9 @@ function change() {
 function clearFilters() {
   for (const input of document.querySelectorAll('#advanced input, #advanced select, #search input')) input.value = '';
   order.value = 'newest';
+  twoLegOnly = false;
+  realizableOnly = false;
+  syncQuickFilterButtons();
 }
 function reset() { clearFilters(); change(); }
 $('#reset').onclick = reset;
@@ -283,19 +439,33 @@ $('#refine').onclick = () => {
   advanced.hidden = !advanced.hidden;
   $('#refine').setAttribute('aria-expanded', String(!advanced.hidden));
 };
+twoOnlyChip.onclick = () => { twoLegOnly = !twoLegOnly; syncQuickFilterButtons(); paint(); };
+realizableChip.onclick = () => { realizableOnly = !realizableOnly; syncQuickFilterButtons(); paint(); };
+policyToggle.prepend(icon('gear'));
+policyToggle.onclick = () => {
+  policyPanel.hidden = !policyPanel.hidden;
+  policyToggle.setAttribute('aria-expanded', String(!policyPanel.hidden));
+};
 book.append(...BOOK_ORDER.map(key => h('option', { value: key }, bookInfo(key).name)));
 search.oninput = order.onchange = $('#advanced').oninput = change;
-const trackerEnabled = (await api.get('/api/app/meta').catch(() => null))?.preview_tracker === true;
+
 if (!trackerEnabled) delete pages.tracker;
 $('#wallet').hidden = !trackerEnabled;
 render($('nav'), Object.entries(pages).map(([key, [title, name]]) => h('a', { href: href(key), dataset: { page: key } }, icon(name), title)));
-function wallet({ balances }) {
-  render($('#wallet'), icon('wallet'), h('span', 'Voľné'), balances ? fmt.eur(balanceTotal(balances).available) : 'Zostatky');
+
+if (bettrackerV2) {
+  renderWalletV2({ locked: true, availableMinor: null, currency: 'EUR', label: 'Zamknuté' });
+  window.addEventListener('pagehide', () => { if (btV2Ctrl?.isUnlocked()) btV2Ctrl.lock(null); });
+} else {
+  function wallet({ balances }) {
+    render($('#wallet'), icon('wallet'), h('span', 'Voľné'), balances ? fmt.eur(balanceTotal(balances).available) : 'Zostatky');
+  }
+  shared.subscribe(wallet);
+  if (trackerEnabled && !personal.includes(location.hash.slice(1))) api.get('/api/app/balances').then(data => {
+    if (!shared.get().balances) shared.set({ balances: data.balances });
+  }).catch(() => wallet({}));
 }
-shared.subscribe(wallet);
-if (trackerEnabled && !personal.includes(location.hash.slice(1))) api.get('/api/app/balances').then(data => {
-  if (!shared.get().balances) shared.set({ balances: data.balances });
-}).catch(() => wallet({}));
+
 async function route() {
   const key = location.hash.slice(1);
   page = (trackerEnabled && personal.includes(key)) || Object.hasOwn(pages, key) ? key : 'ponuky';
@@ -311,18 +481,37 @@ async function route() {
   clearTimeout(refreshTimer);
   clearTimeout(filterTimer);
   clearTimeout(expiry);
+  helperCtrl?.stop();
   tracker?.unmount();
+  tracker = null;
   document.body.classList.remove('opened');
   window.scrollTo(0, 0);
   selected = null;
   showDetail(null);
-  $('#offers').hidden = !['ponuky','archiv'].includes(page);
+  policyPanel.hidden = true;
+  policyToggle.setAttribute('aria-expanded', 'false');
+  $('#offers').hidden = !['ponuky', 'archiv'].includes(page);
   $('#calculator').hidden = tab !== 'vypocet';
   $('#tracker').hidden = tab !== 'tracker';
   $('#stamp').hidden = notice.hidden = page !== 'ponuky';
-  if (tab === 'tracker') tracker = await mount($('#tracker'), { shared, personal: page });
-  else if (page === 'vypocet') calculator($('#calculator'));
-  else {
+  helperStatusSlot.hidden = !(page === 'ponuky' && helperCtrl);
+  if (page === 'archiv') {
+    archiveSummarySlot.hidden = false;
+    archiveSummary.load();
+  } else {
+    archiveSummary.hide();
+    archiveSummarySlot.hidden = true;
+  }
+  if (tab === 'tracker') {
+    if (btV2Ctrl) {
+      tracker = btV2Ctrl;
+      await btV2Ctrl.mount($('#tracker'), BT_V2_VIEW_MAP[page] || 'overview');
+    } else {
+      tracker = await mount($('#tracker'), { shared, personal: page });
+    }
+  } else if (page === 'vypocet') {
+    calculator($('#calculator'), null, false, { policy: policyCtrl.getPolicy() });
+  } else {
     clearFilters();
     historyMode = page === 'archiv';
     $('#filters').hidden = $('#advanced').hidden = true;
@@ -330,13 +519,23 @@ async function route() {
     render($('#heading'));
     render(list);
     if (historyMode) loadHistory();
-    else { if (snapshot !== undefined) applySnapshot(); refresh(); }
+    else {
+      if (helperCtrl && !document.hidden) helperCtrl.poll();
+      if (liveSource !== null) applySnapshot();
+      refresh();
+    }
   }
 }
 window.addEventListener('hashchange', route);
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && document.body.classList.contains('opened')) back(); });
 mobile.onchange = () => document.body.classList.remove('opened');
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && page === 'ponuky') { if (snapshot !== undefined) applySnapshot(); refresh(); }
+  if (document.hidden) {
+    helperCtrl?.stop();
+  } else if (page === 'ponuky') {
+    if (helperCtrl) helperCtrl.poll();
+    if (liveSource !== null) applySnapshot();
+    refresh();
+  }
 });
 route();
