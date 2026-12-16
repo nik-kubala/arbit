@@ -230,8 +230,11 @@ function sampleRow(extra = {}) {
 
 test('formatAgeSk produces clean rounded Slovak durations with zero raw floats', () => {
   assert.equal(formatAgeSk(0), '0 s');
+  assert.equal(formatAgeSk(0.5), '1 s');
   assert.equal(formatAgeSk(4.2), '4 s');
+  assert.equal(formatAgeSk(10.5), '11 s');
   assert.equal(formatAgeSk(12.4), '12 s');
+  assert.equal(formatAgeSk(59.5), '1 m');
   assert.equal(formatAgeSk(59.6), '1 m');
   assert.equal(formatAgeSk(150.34), '2 m 30 s');
   assert.equal(formatAgeSk(300), '5 m');
@@ -479,6 +482,149 @@ test('classifyFreshness reads R20 row.freshness directly and delegates to global
   }
 });
 
+test('classifyFreshness fallback enforces 66278e85955f fail-closed parity (clock-ahead 5s, deadlines, quotes_revalidated, effectiveHard, half-up)', () => {
+  delete globalThis.SurebetFreshness;
+
+  // 1) clock_ahead_sec = 5s fail-closed on leg (+60s) and opportunity (+10s), while benign +3s stays optimal
+  const legClockAhead = sampleRow({
+    actionable: true,
+    actionable_until: T + 28,
+    revalidation: {
+      status: 'confirmed',
+      legs: [
+        { bookmaker: 'FortunaSK', fixture_id: 'fx_FortunaSK', market_id: 'mkt_FortunaSK', selection_id: 'sel_FortunaSK', confirmed_at: T + 60 },
+        { bookmaker: 'MonacoBetSK', fixture_id: 'fx_MonacoBetSK', market_id: 'mkt_MonacoBetSK', selection_id: 'sel_MonacoBetSK', confirmed_at: T - 2 },
+      ],
+    },
+    legs: [
+      sampleLeg('FortunaSK', { outcome: 'home', confirmed_at: T + 60 }),
+      sampleLeg('MonacoBetSK', { outcome: 'away', confirmed_at: T - 2 }),
+    ],
+  });
+  const fAheadLeg = classifyFreshness(legClockAhead, null, T);
+  assert.equal(fAheadLeg.phase, 'expired');
+  assert.equal(fAheadLeg.reactionZone, 'expired');
+  assert.equal(fAheadLeg.tone, 'bad');
+  assert.equal(fAheadLeg.confirmedAgeSec, null);
+  assert.equal(fAheadLeg.quotes_revalidated, false);
+  assert.equal(fAheadLeg.quotesRevalidated, false);
+
+  // Mixed missing leg confirmed_at fails closed
+  const missingLeg = sampleRow({
+    actionable: true,
+    actionable_until: T + 28,
+    revalidation: { status: 'confirmed' },
+    legs: [
+      sampleLeg('FortunaSK', { outcome: 'home', confirmed_at: null }),
+      sampleLeg('MonacoBetSK', { outcome: 'away', confirmed_at: T - 2 }),
+    ],
+  });
+  const fMissingLeg = classifyFreshness(missingLeg, null, T);
+  assert.equal(fMissingLeg.phase, 'expired');
+  assert.equal(fMissingLeg.reactionZone, 'expired');
+  assert.equal(fMissingLeg.quotes_revalidated, false);
+
+  // Opportunity-level confirmed_at +10s > 5s fails closed; +3s <= 5s stays optimal
+  const oppAhead = sampleRow({
+    confirmed_at: T + 10,
+    revalidation: { status: 'confirmed', completed_at: T + 10 },
+  });
+  const fOppAhead = classifyFreshness(oppAhead, null, T);
+  assert.equal(fOppAhead.phase, 'expired');
+  assert.equal(fOppAhead.quotes_revalidated, false);
+
+  const oppSkewOk = sampleRow({
+    confirmed_at: T + 3,
+    revalidation: { status: 'confirmed', completed_at: T + 3 },
+  });
+  const fOppSkewOk = classifyFreshness(oppSkewOk, null, T);
+  assert.equal(fOppSkewOk.phase, 'confirmed_window');
+  assert.equal(fOppSkewOk.reactionZone, 'optimal');
+  assert.equal(fOppSkewOk.confirmedAgeSec, 0);
+  assert.equal(fOppSkewOk.quotes_revalidated, true);
+
+  // 2) manual_review_until & identity_valid_until enforcement + quotes_revalidated=false on expiry
+  const estManual = sampleRow({
+    actionable: false,
+    actionable_until: null,
+    manual_review_until: T + 5,
+    identity_valid_until: T + 300,
+    guarantee_verified: false,
+    revalidation: { status: 'estimated', quotes_fresh: true, completed_at: T - 4 },
+    legs: [
+      sampleLeg('FortunaSK', { outcome: 'home', confirmed_at: T - 4 }),
+      sampleLeg('MonacoBetSK', { outcome: 'away', confirmed_at: T - 4 }),
+    ],
+  });
+  const fEstLive = classifyFreshness(estManual, null, T);
+  assert.equal(fEstLive.phase, 'estimated_window');
+  assert.equal(fEstLive.reactionZone, 'optimal');
+  assert.equal(fEstLive.quotes_revalidated, true);
+  assert.equal(fEstLive.effectiveUntil, T + 5);
+
+  const fEstManualExp = classifyFreshness(estManual, null, T + 6);
+  assert.equal(fEstManualExp.phase, 'expired');
+  assert.equal(fEstManualExp.reactionZone, 'expired');
+  assert.equal(fEstManualExp.tone, 'bad');
+  assert.equal(fEstManualExp.quotes_revalidated, false);
+  assert.ok(!fEstManualExp.badge.includes('> 15 s'));
+  assert.ok(fEstManualExp.badge.includes('10 s'));
+
+  const identExp = sampleRow({
+    actionable: true,
+    actionable_until: T + 25,
+    identity_valid_until: T - 1,
+    revalidation: { status: 'confirmed', completed_at: T - 4 },
+    legs: [
+      sampleLeg('FortunaSK', { outcome: 'home', confirmed_at: T - 4 }),
+      sampleLeg('MonacoBetSK', { outcome: 'away', confirmed_at: T - 4 }),
+    ],
+  });
+  const fIdentExp = classifyFreshness(identExp, null, T);
+  assert.equal(fIdentExp.phase, 'expired');
+  assert.equal(fIdentExp.reactionZone, 'expired');
+  assert.equal(fIdentExp.quotes_revalidated, false);
+  assert.ok(!fIdentExp.badge.includes('> 15 s'));
+
+  // 3) effectiveHard = min(hard, publishMaxAge): hard=25 + ROI 12% (publishMaxAge=15) -> binding 15s
+  const highRoiRow = sampleRow({
+    profit: 12.0,
+    actionable: true,
+    actionable_until: T - 3,
+    revalidation: { status: 'confirmed', completed_at: T - 18 },
+    legs: [
+      sampleLeg('FortunaSK', { outcome: 'home', confirmed_at: T - 18 }),
+      sampleLeg('MonacoBetSK', { outcome: 'away', confirmed_at: T - 18 }),
+    ],
+  });
+  const fHighRoi = classifyFreshness(highRoiRow, { latency_warn_soft_sec: 10, latency_warn_hard_sec: 25 }, T);
+  assert.equal(fHighRoi.phase, 'expired');
+  assert.equal(fHighRoi.effectiveHardSec, 15);
+  assert.equal(fHighRoi.quotes_revalidated, false);
+  assert.ok(fHighRoi.badge.includes('> 15 s') && !fHighRoi.badge.includes('25 s'));
+  assert.ok(fHighRoi.banner.includes('18 s > 15 s') && !fHighRoi.banner.includes('25 s'));
+
+  // 4) Boundary anti-tautology: 15.01s never emits "15 s > 15 s"; 10.2s never emits "pred 10 s ... (> 10 s)"
+  const b15 = classifyFreshness(sampleRow({
+    confirmed_at: T - 15.01,
+    revalidation: { status: 'confirmed', completed_at: T - 15.01 },
+  }), null, T);
+  assert.equal(b15.phase, 'expired');
+  assert.equal(b15.quotes_revalidated, false);
+  assert.ok(!b15.banner.includes('15 s > 15 s'));
+  assert.ok(b15.banner.includes('> 15 s'));
+
+  const b10 = classifyFreshness(sampleRow({
+    confirmed_at: T - 10.2,
+    revalidation: { status: 'confirmed', completed_at: T - 10.2 },
+  }), null, T);
+  assert.equal(b10.phase, 'confirmed_window');
+  assert.equal(b10.reactionZone, 'elevated');
+  assert.equal(b10.quotes_revalidated, true);
+  assert.equal(b10.badge, 'Potvrdené · spomaľuje sa (> 10 s)');
+  assert.ok(!b10.banner.includes('pred 10 s'));
+});
+
 test('delegates cleanly to real SurebetFreshness when available on disk or in sibling git commit', () => {
   const here = dirname(fileURLToPath(import.meta.url));
   const diskPath = join(here, '../../static/freshness.js');
@@ -489,7 +635,7 @@ test('delegates cleanly to real SurebetFreshness when available on disk or in si
     try {
       freshnessSrc = execFileSync(
         'git',
-        ['show', '5ec781b96bb1:surebet/inspector/static/freshness.js'],
+        ['show', '66278e85955f:surebet/inspector/static/freshness.js'],
         { cwd: here, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] },
       );
     } catch {
@@ -514,6 +660,7 @@ test('delegates cleanly to real SurebetFreshness when available on disk or in si
     assert.equal(passiveRes.tone, 'neutral');
     assert.equal(passiveRes.badge, 'Čaká na potvrdenie · vek v ponuke 2 m 30 s');
     assert.equal(passiveRes.banner, null);
+    assert.equal(passiveRes.quotes_revalidated, false);
     assert.ok(!passiveRes.badge.includes('150.34'));
 
     // Passive >300s -> warn "Starší kurz v ponuke"
@@ -526,30 +673,41 @@ test('delegates cleanly to real SurebetFreshness when available on disk or in si
     assert.equal(stalePassiveRes.tone, 'warn');
     assert.equal(stalePassiveRes.badge, 'Starší kurz v ponuke · 6 m 5 s');
 
-    // Confirmed 4s, 12s, 18s
+    const legsConfirmedAt = (ts) => [
+      sampleLeg('FortunaSK', { outcome: 'home', confirmed_at: ts }),
+      sampleLeg('MonacoBetSK', { outcome: 'away', confirmed_at: ts }),
+    ];
+
+    // Confirmed 4s, 12s, 18s (with per-leg confirmed_at matching 66278e85955f contract)
     const c4 = classifyFreshness(sampleRow({
       confirmed_at: T - 4,
       revalidation: { status: 'confirmed', completed_at: T - 4 },
+      legs: legsConfirmedAt(T - 4),
     }), null, T);
     assert.equal(c4.phase, 'confirmed_window');
     assert.equal(c4.reactionZone, 'optimal');
     assert.equal(c4.tone, 'ok');
+    assert.equal(c4.quotes_revalidated, true);
 
     const c12 = classifyFreshness(sampleRow({
       confirmed_at: T - 12,
       revalidation: { status: 'confirmed', completed_at: T - 12 },
+      legs: legsConfirmedAt(T - 12),
     }), null, T);
     assert.equal(c12.phase, 'confirmed_window');
     assert.equal(c12.reactionZone, 'elevated');
     assert.equal(c12.tone, 'warn');
+    assert.equal(c12.quotes_revalidated, true);
     assert.ok(c12.banner && c12.banner.includes('> 10 s'));
 
     const c18 = classifyFreshness(sampleRow({
       confirmed_at: T - 18,
       revalidation: { status: 'confirmed', completed_at: T - 18 },
+      legs: legsConfirmedAt(T - 18),
     }), null, T);
     assert.equal(c18.reactionZone, 'expired');
     assert.equal(c18.tone, 'bad');
+    assert.equal(c18.quotes_revalidated, false);
     assert.ok(c18.banner && c18.banner.includes('18 s > 15 s'));
 
     // Expired early at 8s -> gated inequality (no "8 s > 15 s")
@@ -558,10 +716,37 @@ test('delegates cleanly to real SurebetFreshness when available on disk or in si
       actionable: true,
       actionable_until: T - 1,
       revalidation: { status: 'confirmed', completed_at: T - 8 },
+      legs: legsConfirmedAt(T - 8),
     }), null, T);
     assert.equal(exp8.phase, 'expired');
     assert.equal(exp8.tone, 'bad');
+    assert.equal(exp8.quotes_revalidated, false);
     assert.ok(!exp8.banner.includes('8 s > 15 s'));
+
+    // Clock-ahead (+60s) & manual_review_until expiry through real 66278e85955f SurebetFreshness
+    const aheadDelegated = classifyFreshness(sampleRow({
+      actionable: true,
+      actionable_until: T + 25,
+      revalidation: { status: 'confirmed' },
+      legs: [
+        sampleLeg('FortunaSK', { outcome: 'home', confirmed_at: T + 60 }),
+        sampleLeg('MonacoBetSK', { outcome: 'away', confirmed_at: T - 2 }),
+      ],
+    }), null, T);
+    assert.equal(aheadDelegated.phase, 'expired');
+    assert.equal(aheadDelegated.tone, 'bad');
+    assert.equal(aheadDelegated.quotes_revalidated, false);
+
+    const manualExpDelegated = classifyFreshness(sampleRow({
+      actionable: false,
+      actionable_until: null,
+      manual_review_until: T - 1,
+      revalidation: { status: 'estimated', quotes_fresh: true },
+      legs: legsConfirmedAt(T - 10),
+    }), null, T);
+    assert.equal(manualExpDelegated.phase, 'expired');
+    assert.equal(manualExpDelegated.tone, 'bad');
+    assert.equal(manualExpDelegated.quotes_revalidated, false);
   } finally {
     delete globalThis.SurebetFreshness;
   }
