@@ -848,6 +848,7 @@ def test_server_access() -> None:
                 assert code == 200 and status["telegram"] == {
                     "attempted": 1, "successes": 1, "http_errors": 0, "errors": 0,
                     "cooldown": 1, "gate_rejections": {"inflight": 1},
+                    "last_digest_at": None,
                 }
                 assert "private-token" not in json.dumps(status) and "private-chat" not in json.dumps(status)
         assert call("GET", "/api/host")[1]["configured"] is False

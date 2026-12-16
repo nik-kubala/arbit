@@ -108,8 +108,12 @@ def summarize(body) -> dict:
                                        "age": _num(src.get("age")), "fixtures": src.get("fixtures"),
                                        "markets": src.get("markets"), "selections": src.get("selections")},
                             "package": s.get("package") or {}, "traffic": s.get("traffic") or {}}
+    bp = body.get("broken_pipe")
+    if bp is None:
+        bp = body.get("refresh_disconnects")
     out.update({"automats": automats, "sites": sites, "aux": aux,
-                "telemetry": body.get("telemetry") or {}, "unrouted": body.get("unrouted") or {}})
+                "telemetry": body.get("telemetry") or {}, "unrouted": body.get("unrouted") or {},
+                "broken_pipe": int(bp) if isinstance(bp, int) and not isinstance(bp, bool) and bp >= 0 else None})
     return out
 
 

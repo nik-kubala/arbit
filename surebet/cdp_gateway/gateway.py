@@ -665,6 +665,8 @@ class Gateway:
         self.automats: dict[str, _Automat] = {}
         self.telemetry: dict[str, dict] = {}
         self.unrouted: Counter = Counter()
+        self._disconnect_lock = threading.Lock()
+        self._refresh_disconnects = 0
         self.overlap = overlap
         self._host_site: dict[str, str | None] = {}
         self._overlap_cached_snap: Any = None
@@ -1707,6 +1709,10 @@ class Gateway:
                     frags.setdefault(kind, {})[name] = value
         return frags
 
+    def record_refresh_disconnect(self) -> None:
+        with self._disconnect_lock:
+            self._refresh_disconnects += 1
+
     # ------------------------------------------------------------------ status
 
     def status(self) -> dict:
@@ -1751,6 +1757,8 @@ class Gateway:
                              "collector_state_at": a.collector_state_at, "traffic": _traffic_view(a.traffic)}
             with self._automats_lock:
                 automats = {k: vars(a).copy() for k, a in self.automats.items()}
+            with self._disconnect_lock:
+                broken_pipe = self._refresh_disconnects
             result = {"schema": SCHEMA, "role": "cdp-gateway", "at": now, "started_at": self.started_at,
                     "automats": automats,
                     "sites": sites, "aux": aux, "disabled": self.disabled(),
@@ -1759,7 +1767,7 @@ class Gateway:
                                       "state": self.states.get(TELEMETRY_SITE)["state"],
                                       "reason": self.states.get(TELEMETRY_SITE)["reason"]}
                                   for k, t in self.telemetry.items()},
-                    "unrouted": dict(self.unrouted)}
+                    "unrouted": dict(self.unrouted), "broken_pipe": broken_pipe}
         # SourceView už obsahuje snímku. Počítanie ponúkaných výberov nesmie zdržať plán ani ingest.
         for name, (source, view) in summaries.items():
             sites[name]["source"] = _source_summary(source, view, now)
@@ -1927,6 +1935,7 @@ def make_server(gw: Gateway, host: str = "127.0.0.1", port: int = 8780, ingest_t
                     return self._write_response(200, payload)
                 except (BrokenPipeError, ConnectionResetError):
                     self.close_connection = True
+                    gw.record_refresh_disconnect()
                     log.warning("refresh_client_disconnected port=%d status=%s elapsed_ms=%d",
                                 self.client_address[1], res.status, res.elapsed_ms)
                     return

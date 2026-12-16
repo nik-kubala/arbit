@@ -33,6 +33,20 @@ from zoneinfo import ZoneInfo
 
 from ..ingestion import freshness
 from ..notifier import SPORT_NAMES, market_label
+from .arb_history import group_key as _history_group_key
+from .telegram_policy import (
+    DEFAULT_TELEGRAM_CONFIG,
+    bratislava_date,
+    compute_whole_euro_plan,
+    evaluate_pair_block,
+    format_postponement_windows,
+    format_storno_sequence,
+    in_active_hours,
+    load_effective_exec_policy,
+    order_legs_by_storno,
+    remaining_confirmation_sec,
+    validate_telegram_config,
+)
 
 log = logging.getLogger("surebet.inspector.telegram_alerts")
 
@@ -260,7 +274,14 @@ def _when(ts) -> str:
     return datetime.fromtimestamp(f, ZoneInfo("Europe/Bratislava")).strftime("%d. %m. %H:%M:%S %Z") if f else "?"
 
 
-def _leg_line(leg: dict, alloc_leg: dict | None = None) -> str:
+def _leg_line(
+    leg: dict,
+    alloc_leg: dict | None = None,
+    *,
+    order: int | None = None,
+    storno_tag: str | None = None,
+    whole_eur: int | None = None,
+) -> str:
     sel = leg.get("selection_name") or leg.get("outcome") or "?"
     mkt = leg.get("market_name") or ""
     bits = ([str(leg["event_name"])] if leg.get("event_name") else []) + [str(sel)]
@@ -268,9 +289,16 @@ def _leg_line(leg: dict, alloc_leg: dict | None = None) -> str:
         bits.append(str(mkt))
     price = _num((alloc_leg or {}).get("price")) if alloc_leg else _num(leg.get("price"))
     stake = _num((alloc_leg or {}).get("stake")) if alloc_leg else _num(leg.get("stake"))
-    return (f"▪️ <b>{html.escape(str(leg.get('bookmaker') or '?'))}</b>: "
-            + html.escape(" · ".join(bits))
-            + f" → <b>{price:.2f}</b> · vklad <code>{stake:.2f}</code> €")
+    prefix = f"{order}." if order is not None else "▪️"
+    tag = f" ({html.escape(storno_tag)})" if storno_tag else ""
+    whole_part = f" · návrh <b>{int(whole_eur)} €</b>" if whole_eur is not None else ""
+    price_txt = f"{price:.2f}" if price is not None else "?"
+    stake_txt = f"{stake:.2f}" if stake is not None else "?"
+    return (
+        f"{prefix} <b>{html.escape(str(leg.get('bookmaker') or '?'))}</b>{tag}: "
+        + html.escape(" · ".join(bits))
+        + f" → <b>{price_txt}</b> · vklad <code>{stake_txt}</code> €{whole_part}"
+    )
 
 
 def _alert_alloc(row: dict) -> dict:
@@ -289,7 +317,57 @@ def _manual_flags(row: dict) -> tuple[bool, bool]:
     return not rules_ok, not ident_ok
 
 
-def format_alert(row: dict, *, roi_from: float | None = None) -> str:
+def _return_badge(row: dict) -> str:
+    """`Nová` vs `Návrat č. X` z `return_info` (parita s `prep_panel.js`)."""
+    ri = row.get("return_info") if isinstance(row.get("return_info"), dict) else {}
+    ret_raw = ri.get("return_count") if "return_count" in ri else row.get("return_count")
+    occ_raw = ri.get("occurrence_count") if "occurrence_count" in ri else row.get("occurrence_count")
+    if isinstance(ret_raw, int) and not isinstance(ret_raw, bool):
+        ret_count = max(0, ret_raw)
+    elif isinstance(occ_raw, int) and not isinstance(occ_raw, bool):
+        ret_count = max(0, occ_raw - 1)
+    else:
+        ret_count = 0
+    is_ret = bool(ri.get("is_returning") or row.get("is_returning") or ret_count > 0)
+    if not is_ret or ret_count <= 0:
+        return "🆕 Nová"
+    peak = _num(ri.get("peak_roi_pct"))
+    peak_txt = f" (max {peak:.2f} %)" if peak is not None else ""
+    return f"🔁 Návrat č. {ret_count}{peak_txt}"
+
+
+def format_daily_limit_notice(info: dict | None) -> str:
+    """Jednorazové netajné upozornenie pri dosiahnutí denného limitu BetTrackeru."""
+    d = info if isinstance(info, dict) else {}
+    placed = d.get("tickets_placed")
+    limit = d.get("daily_limit")
+    cap_reached = bool(d.get("daily_cap_reached"))
+    limit_reached = bool(d.get("daily_limit_reached"))
+    lines = ["🛑 <b>DENNÝ LIMIT DOSIAHNUTÝ</b>"]
+    if limit_reached and isinstance(placed, int) and isinstance(limit, int) and limit > 0:
+        lines.append(f"Podané tikety dnes: <b>{placed} / {limit}</b>")
+    elif cap_reached:
+        turn = _num(d.get("turnover_eur"))
+        cap = _num(d.get("daily_cap_eur"))
+        if turn is not None and cap is not None:
+            lines.append(f"Denný obrat dnes: <b>{turn:.2f} € / {cap:.2f} €</b>")
+        else:
+            lines.append("Denný obratový strop bol dosiahnutý.")
+    else:
+        lines.append("Denný limit bol dosiahnutý.")
+    lines.append("Ďalšie real-time alerty sú pre dnešný deň pozastavené.")
+    lines.append(f'<a href="{BETTRACKER_URL}">Otvoriť BetTracker</a>')
+    return "\n".join(lines)
+
+
+def format_alert(
+    row: dict,
+    *,
+    roi_from: float | None = None,
+    now: float | None = None,
+    policy=None,
+    exec_policy: dict | None = None,
+) -> str:
     e = html.escape
     ev = row.get("event") if isinstance(row.get("event"), dict) else {}
     rv = row.get("revalidation") if isinstance(row.get("revalidation"), dict) else {}
@@ -302,6 +380,8 @@ def format_alert(row: dict, *, roi_from: float | None = None) -> str:
     sport = SPORT_NAMES.get(ev.get("sport") or "", str(ev.get("sport") or "Šport").title())
     total = _num(alloc.get("total_stake"))
     amap = {_leg_key(l, "fixture"): l for l in (alloc.get("legs") or ())}
+    ret_badge = _return_badge(row)
+
     if roi_from is not None:
         head = [f"📈 ZVÝŠENIE ROI: +{float(roi_from):.2f} % → +{profit:.2f} %"]
     else:
@@ -311,15 +391,60 @@ def format_alert(row: dict, *, roi_from: float | None = None) -> str:
             head.append("⚠️ <b>RUČNÁ KONTROLA PRAVIDIEL</b>")
         if ident_warn:
             head.append("⚠️ <b>RUČNÁ KONTROLA ZÁPASU</b>")
+        head.append(f"<b>Výskyt:</b> {ret_badge}")
     elif roi_from is None:
-        head.append("✅ <b>PLNE OVERENÁ ARBITRÁŽ</b>")
+        head.append(f"✅ <b>PLNE OVERENÁ ARBITRÁŽ</b> · {ret_badge}")
+    else:
+        head.append(f"<b>Výskyt:</b> {ret_badge}")
+
+    # 1. Dvojúrovňový odznak pravidiel vyhodnotenia (dohraný zápas + odklad/prerušenie)
     tiers = row.get("settlement_tiers") or {}
+    raw_legs = list(row.get("legs") or ())
+    feas_storno = ((row.get("feasibility") or {}).get("technical") or {}).get("storno_order") \
+        if isinstance(row.get("feasibility"), dict) else None
+    ordered_steps = order_legs_by_storno(raw_legs, feas_storno)
+    ordered_legs = [step["leg"] for step in ordered_steps] if ordered_steps else raw_legs
+
     head.append({"verified": "✅ Pravidlá dohraného zápasu zhodné",
                  "incompatible": "⛔ Nekompatibilné pravidlá dohraného zápasu"}
                 .get(tiers.get("completed"), "⚠️ Neoverené pravidlá dohraného zápasu"))
-    head.append({"verified": "✅ Odklad a prerušenie: zhodné pravidlá",
-                 "different": "⚠️ Rozdiel pri odložení alebo prerušení zápasu"}
-                .get(tiers.get("postponement"), "⚠️ Odklad a prerušenie: neoverené pravidlá"))
+    postp = tiers.get("postponement")
+    if postp == "verified":
+        head.append("✅ Odklad a prerušenie: zhodné pravidlá")
+    elif postp == "different":
+        postp_detail = format_postponement_windows(ordered_legs)
+        suffix = f" ({e(postp_detail)})" if postp_detail else ""
+        head.append(f"⚠️ Rozdiel pri odložení alebo prerušení zápasu{suffix}")
+    else:
+        head.append("⚠️ Odklad a prerušenie: neoverené pravidlá")
+
+    # 2. Celoeurové navrhované vklady podľa owner-stake.json (presná centová podlaha, BUG-11 safe)
+    ordered_prices = []
+    for step in ordered_steps:
+        leg = step["leg"]
+        al = amap.get(_leg_key(leg, "fixture"))
+        p = _num((al or {}).get("price")) if al else _num(leg.get("price"))
+        ordered_prices.append(p)
+    whole_plan = None
+    if ordered_prices and all(p is not None and p > 1.0 for p in ordered_prices):
+        eff_ep = load_effective_exec_policy(exec_policy)
+        whole_plan = compute_whole_euro_plan(ordered_prices, eff_ep)
+
+    whole_stakes = (whole_plan.get("stakes_eur") or []) if (
+        isinstance(whole_plan, dict) and whole_plan.get("feasible") and whole_plan.get("profitable")
+    ) else []
+
+    leg_lines = []
+    for pos, step in enumerate(ordered_steps):
+        leg = step["leg"]
+        al = amap.get(_leg_key(leg, "fixture"))
+        we = whole_stakes[pos] if pos < len(whole_stakes) else None
+        leg_lines.append(
+            _leg_line(leg, al, order=step["order"], storno_tag=step["storno_tag"], whole_eur=we)
+        )
+
+    storno_seq = format_storno_sequence(ordered_steps) if ordered_steps else ""
+
     lines = [
         *head,
         f"<b>Odhad bez garancie:</b> {profit:.2f} %" if manual else f"<b>Zisk:</b> {profit:.2f} %",
@@ -328,9 +453,28 @@ def format_alert(row: dict, *, roi_from: float | None = None) -> str:
         f"<b>Začiatok:</b> {_when(ev.get('start'))}",
         f"<b>Trh:</b> {e(market_label(str(row.get('market') or row.get('label') or '?')))}",
         "",
-        *(_leg_line(l, amap.get(_leg_key(l, "fixture"))) for l in (row.get("legs") or ())),
-        "",
     ]
+    if storno_seq:
+        lines.append(f"⚡ <b>Poradie:</b> {e(storno_seq)}")
+    lines.extend(leg_lines)
+    lines.append("")
+
+    if isinstance(whole_plan, dict) and whole_plan.get("feasible"):
+        tc, lc = whole_plan["total_cap_eur"], whole_plan["leg_cap_eur"]
+        if whole_plan.get("profitable"):
+            split_txt = " + ".join(f"{s} €" for s in whole_plan["stakes_eur"])
+            lines.append(
+                f"💶 <b>Celé € (limit {tc} € / noha {lc} €):</b> {split_txt} = "
+                f"<code>{whole_plan['total_eur']}</code> € → min. výplata "
+                f"<code>{whole_plan['worst_payout_str']}</code> € · zisk "
+                f"<b>{whole_plan['worst_net_str']} €</b> (+{whole_plan['roi_pct_str']} %)"
+            )
+        else:
+            lines.append(
+                f"⚠️ <b>Celé € (limit {tc} € / noha {lc} €):</b> bez garantovaného zisku po "
+                f"centovom zaokrúhlení ({whole_plan['worst_net_str']} €)"
+            )
+
     if total is not None:
         lines.append(f"Vklad spolu: <code>{total:.2f}</code> €")
     if ident_warn:
@@ -339,19 +483,29 @@ def format_alert(row: dict, *, roi_from: float | None = None) -> str:
         if sc is not None:
             lines.append(f"<b>Istota zápasu:</b> {sc:.0f} %")
     until = _num(row.get("manual_review_until")) if manual else _num(row.get("actionable_until"))
+    rem_sec = remaining_confirmation_sec(row, now, policy)
     if until:
-        lines.append(f"Platné do: {_when(until)}")
+        eff_until = min(until, now + rem_sec) if (now is not None and rem_sec is not None) else until
+        rem_txt = f" (zostáva {int(math.floor(max(0.0, rem_sec)))} s)" if rem_sec is not None else ""
+        lines.append(f"⏱ <b>Platné do:</b> {_when(eff_until)}{rem_txt}")
     lines.append(f'<a href="{ARB_URL}">Otvoriť v Inspectore</a> · <a href="{BETTRACKER_URL}">BetTracker</a>')
     return "\n".join(lines)
 
 
-def _dedup_key(row: dict) -> tuple:
-    """Len identita príležitosti — natívne ID nôh, bez epizódy/ceny/ROI/display mien."""
-    legs = tuple(sorted(
+def _leg_identities(row: dict) -> tuple:
+    """Presná natívna identita nôh (bez cien/display mien) pre kontrolu mutácie v `_deliver`."""
+    return tuple(sorted(
         (str(l.get("bookmaker") or ""), str(l.get("fixture") or ""),
          str(l.get("market_id") or ""), str(l.get("selection_id") or ""))
         for l in (row.get("legs") or ())))
-    return (str(row.get("key") or ""), legs)
+
+
+def _dedup_key(row: dict) -> str:
+    """Stabilná `group_key` identita naprieč návratmi epizód (bez ceny/ROI/display mien)."""
+    gk = row.get("group_key")
+    if isinstance(gk, str) and gk.strip():
+        return gk.strip()
+    return _history_group_key(row)
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -363,31 +517,58 @@ class TelegramAlerter:
     """Odosielanie bez tokenu = tichá no-op. Pozadie: jediný worker (žiadne unbounded vlákna)."""
 
     def __init__(self, token: str, chat_id: str, *, clock=time.time, opener=None,
-                 cooldown_sec: float = COOLDOWN_SEC, background: bool = True,
+                 cooldown_sec: float | None = None, background: bool = True,
                  manual_review: bool | None = None, policy=None,
-                 roi_jump_delta: float | None = None):
+                 roi_jump_delta: float | None = None,
+                 config: dict | None = None,
+                 daily_limit_provider=None,
+                 digest_status_fn=None,
+                 exec_policy_provider=None):
         self._policy = policy
         self._token, self._chat = str(token or "").strip(), str(chat_id or "").strip()
-        self._clock, self._cooldown = clock, max(1.0, float(cooldown_sec))
+        self._clock = clock
         self._opener = opener or urllib.request.build_opener(_NoRedirect())
         self._background = bool(background)
-        if manual_review is None:
-            manual_review = os.environ.get("TELEGRAM_MANUAL_REVIEW", "").strip().lower() \
-                not in ("0", "false", "no", "off")
-        self.manual_review = bool(manual_review)
-        if roi_jump_delta is None:
-            roi_jump_delta = _roi_jump_delta_env()
-        try:
-            _d = float(roi_jump_delta)
-        except (TypeError, ValueError):
-            _d = 0.0
-        self.roi_jump_delta = _d if math.isfinite(_d) and _d > 0 else 0.0
+        self._daily_limit_provider = daily_limit_provider
+        self._digest_status_fn = digest_status_fn
+        self._exec_policy_provider = exec_policy_provider
+
+        base_cfg = dict(DEFAULT_TELEGRAM_CONFIG)
+        env_manual = os.environ.get("TELEGRAM_MANUAL_REVIEW", "").strip().lower() \
+            not in ("0", "false", "no", "off")
+        base_cfg["manual_review"] = bool(env_manual)
+        base_cfg["roi_jump_delta_pct"] = min(50.0, max(0.0, float(_roi_jump_delta_env())))
+        if config is not None:
+            cfg = validate_telegram_config(config, base=base_cfg)
+        else:
+            cfg = validate_telegram_config(base_cfg)
+
+        if manual_review is not None:
+            cfg["manual_review"] = bool(manual_review)
+        if cooldown_sec is not None:
+            cd_val = max(0, min(86400, int(round(max(1.0, float(cooldown_sec))))))
+            cfg["return_dedup_cooldown_sec"] = cd_val
+        if roi_jump_delta is not None:
+            try:
+                _d = float(roi_jump_delta)
+            except (TypeError, ValueError):
+                _d = 0.0
+            cfg["roi_jump_delta_pct"] = (_d if math.isfinite(_d) and _d > 0 else 0.0)
+
         self._lock = threading.Lock()
-        self._sent: dict[tuple, float] = {}          # len úspešné doručenia (1 h)
-        self._last_roi: dict[tuple, float] = {}      # ROI (%) posledného úspešného alertu
-        self._last_proof: dict[tuple, float] = {}    # completed_at proofu posledného úspešného alertu
-        self._failed: dict[tuple, float] = {}        # HTTP chyby (krátky cooldown)
-        self._active: set[tuple] = set()             # rozpracované kľúče (inflight)
+        self._config: dict = cfg
+        self.manual_review = bool(cfg["manual_review"])
+        self.roi_jump_delta = float(cfg["roi_jump_delta_pct"])
+        self._cooldown = float(cfg["return_dedup_cooldown_sec"])
+
+        self._sent: dict[str, float] = {}            # len úspešné doručenia (cooldown na group_key)
+        self._last_roi: dict[str, float] = {}        # ROI (%) posledného úspešného alertu
+        self._last_proof: dict[str, float] = {}      # completed_at proofu posledného úspešného alertu
+        self._failed: dict[str, float] = {}          # HTTP chyby (krátky cooldown)
+        self._active: set[str] = set()               # rozpracované kľúče (inflight)
+        self._daily_notice_sent: set[tuple] = set()  # jednorazové oznámenie denného limitu (date, limit, cap)
+        self._daily_notice_inflight: set[tuple] = set()
+        self._daily_notice_failed_at: float | None = None
         self._stats = {"attempted": 0, "successes": 0, "http_errors": 0, "errors": 0, "cooldown": 0}
         self._gate_rejections: dict[str, int] = {}
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tg-alert") \
@@ -401,6 +582,27 @@ class TelegramAlerter:
     @property
     def enabled(self) -> bool:
         return bool(self._token.strip() and self._chat.strip())
+
+    def config_snapshot(self) -> dict:
+        """Thread-safe kópia netajnej konfigurácie Smart Telegram v2."""
+        with self._lock:
+            return {
+                **self._config,
+                "blocked_pairs": list(self._config.get("blocked_pairs") or ()),
+            }
+
+    def update_config(self, cfg: dict) -> dict:
+        """Thread-safe validácia a hot-reload konfigurácie (žiadne tajné kľúče)."""
+        with self._lock:
+            updated = validate_telegram_config(cfg, base=self._config)
+            self._config = updated
+            self.manual_review = bool(updated["manual_review"])
+            self.roi_jump_delta = float(updated["roi_jump_delta_pct"])
+            self._cooldown = float(updated["return_dedup_cooldown_sec"])
+            return {
+                **self._config,
+                "blocked_pairs": list(self._config.get("blocked_pairs") or ()),
+            }
 
     def _record_gate(self, reason: str) -> None:
         with self._lock:
@@ -416,24 +618,128 @@ class TelegramAlerter:
             self._stats["attempted"] += 1
             self._stats[kind] += 1
 
-    def stats_snapshot(self) -> dict:
-        """Anonymná thread-safe kópia counterov (žiadne tokeny/chat ID/kľúče riadkov)."""
-        with self._lock:
-            return {**self._stats, "gate_rejections": dict(self._gate_rejections)}
+    def _read_last_digest_at(self) -> float | None:
+        fn = self._digest_status_fn
+        if fn is None:
+            return None
+        try:
+            res = fn()
+        except Exception:  # noqa: BLE001
+            return None
+        if isinstance(res, dict):
+            return _num(res.get("last_digest_at"))
+        return _num(res)
 
-    def _claim(self, key: tuple, now: float, *, jump: float | None = None) -> bool:
+    def stats_snapshot(self) -> dict:
+        """Anonymná pasívna thread-safe kópia counterov (žiadne tokeny/chat ID/kľúče riadkov)."""
+        last_digest = self._read_last_digest_at()
+        with self._lock:
+            return {
+                **self._stats,
+                "gate_rejections": dict(self._gate_rejections),
+                "last_digest_at": last_digest,
+            }
+
+    def _current_exec_policy(self) -> dict | None:
+        provider = self._exec_policy_provider
+        if provider is not None:
+            try:
+                pol = provider()
+                return pol if isinstance(pol, dict) else None
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Telegram exec_policy provider zlyhal: %s", type(exc).__name__)
+                return None
+        if os.environ.get("SUREBET_OWNER_STAKE_FILE"):
+            try:
+                return load_effective_exec_policy(None)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Telegram owner-stake načítanie zlyhalo: %s", type(exc).__name__)
+        return None
+
+    def _check_daily_limit(self, cfg: dict) -> tuple[bool, dict | None]:
+        if not cfg.get("enforce_daily_limit", True) or self._daily_limit_provider is None:
+            return False, None
+        try:
+            info = self._daily_limit_provider()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Telegram daily_limit provider zlyhal: %s", type(exc).__name__)
+            return False, None
+        if not isinstance(info, dict) or info.get("status") != "unlocked":
+            return False, None
+        reached = bool(info.get("daily_limit_reached") or info.get("daily_cap_reached"))
+        return reached, info
+
+    def _maybe_send_daily_limit_notice(self, now: float, info: dict | None, *, inline: bool = False) -> None:
+        if not self.enabled:
+            return
+        d = info if isinstance(info, dict) else {}
+        date_sk = str(d.get("date") or bratislava_date(now))
+        nkey = (date_sk, d.get("daily_limit"), d.get("daily_cap_eur"))
+        with self._lock:
+            # Zahoď staršie dni, aby množina nikdy nerástla.
+            self._daily_notice_sent = {k for k in self._daily_notice_sent if k[0] == date_sk}
+            if nkey in self._daily_notice_sent or nkey in self._daily_notice_inflight:
+                return
+            if (self._daily_notice_failed_at is not None
+                    and now - self._daily_notice_failed_at < FAIL_COOLDOWN_SEC):
+                return
+            self._daily_notice_inflight.add(nkey)
+
+        text = format_daily_limit_notice(d)
+
+        def _send() -> None:
+            ok = False
+            try:
+                _kind, ok = self._post(text)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Telegram denný limit oznam zlyhal: %s", type(exc).__name__)
+            finally:
+                t_done = float(self._clock())
+                with self._lock:
+                    self._daily_notice_inflight.discard(nkey)
+                    if ok:
+                        self._daily_notice_sent.add(nkey)
+                        self._daily_notice_failed_at = None
+                    else:
+                        self._daily_notice_failed_at = t_done
+
+        if inline or not self._background:
+            _send()
+            return
+        pool = self._pool
+        if pool is None or not self._inflight.acquire(blocking=False):
+            with self._lock:
+                self._daily_notice_inflight.discard(nkey)
+            return
+
+        def _bg_send() -> None:
+            try:
+                _send()
+            finally:
+                self._inflight.release()
+
+        try:
+            pool.submit(_bg_send)
+        except Exception:  # noqa: BLE001
+            self._inflight.release()
+            with self._lock:
+                self._daily_notice_inflight.discard(nkey)
+
+    def _claim(self, key: str, now: float, *, jump: float | None = None,
+               cooldown_sec: float | None = None) -> bool:
         """Rezervuj len rozpracovanie; do _sent patrí až úspešné doručenie.
 
         `jump` = ROI (%) posledného úspešného alertu, ktorého prekročenie o
-        `roi_jump_delta` obchádza 60 min cooldown až po novom potvrdení
+        `roi_jump_delta` obchádza cooldown až po novom potvrdení
         všetkých nôh; None = normálny claim."""
         with self._lock:
+            cd = self._cooldown if cooldown_sec is None else float(cooldown_sec)
             if key in self._active:
                 self._stats["cooldown"] += 1
                 self._gate_rejections["inflight"] = self._gate_rejections.get("inflight", 0) + 1
                 return False
             sent = self._sent.get(key)
-            if sent is not None and now - sent < self._cooldown and jump is None:
+            if cd > 0 and sent is not None and now - sent < cd and jump is None:
                 self._stats["cooldown"] += 1
                 self._gate_rejections["cooldown"] = self._gate_rejections.get("cooldown", 0) + 1
                 return False
@@ -443,11 +749,11 @@ class TelegramAlerter:
                 self._gate_rejections["fail_cooldown"] = \
                     self._gate_rejections.get("fail_cooldown", 0) + 1
                 return False
-            # jump-bypass 60 min cooldownu schválený volajúcim (jump is not None)
+            # jump-bypass cooldownu schválený volajúcim (jump is not None)
             self._active.add(key)
             return True
 
-    def _release(self, key: tuple, *, success: bool, now: float,
+    def _release(self, key: str, *, success: bool, now: float,
                  roi: float | None = None, proof_completed: float | None = None) -> None:
         with self._lock:
             self._active.discard(key)
@@ -466,9 +772,12 @@ class TelegramAlerter:
                         self._last_proof.pop(k, None)
             if len(self._failed) > MAX_DEDUP:
                 self._failed.pop(next(iter(self._failed)))
-    def _jump_verdict(self, row: dict, key: tuple, *, last_roi, last_proof) -> str | None:
+
+    def _jump_verdict(self, row: dict, key: str, *, last_roi, last_proof,
+                      roi_jump_delta: float | None = None) -> str | None:
         """None = jump povolený; inak presný dôvod zamietnutia bypassu."""
-        if self.roi_jump_delta <= 0:
+        delta = self.roi_jump_delta if roi_jump_delta is None else float(roi_jump_delta)
+        if delta <= 0:
             return "roi_jump_disabled"
         rv = row.get("revalidation") if isinstance(row.get("revalidation"), dict) else {}
         if rv["status"] == "estimated":
@@ -478,7 +787,7 @@ class TelegramAlerter:
                     or abs(math.fsum(leg["stake"] for leg in alloc["legs"]) - budget) > 1e-6):
                 return "stake_invalid"
         cur = alertable_roi(row)
-        if cur is None or last_roi is None or cur - last_roi < self.roi_jump_delta - _ROI_JUMP_EPS:
+        if cur is None or last_roi is None or cur - last_roi < delta - _ROI_JUMP_EPS:
             return "roi_jump_below_threshold"
         proof = _num(rv.get("completed_at"))
         if proof is None or last_proof is None or proof <= last_proof:
@@ -489,6 +798,37 @@ class TelegramAlerter:
             return 'roi_jump_reused_leg'
         return None
 
+    def _pre_dedup_policy_reason(self, row: dict, now: float, cfg: dict,
+                                 exec_pol: dict | None) -> str | None:
+        """Kontroly pred dedupom: zapnutie, tiché hodiny (Bratislava DST), 2-leg, rizikový pár."""
+        if not cfg.get("alerts_enabled", True):
+            return "alerts_disabled"
+        reason = _alertable_reason(row, now, self._policy, manual_review=bool(cfg.get("manual_review", True)))
+        if reason is not None:
+            return reason
+        if cfg.get("quiet_hours_enabled", True):
+            active, _hm = in_active_hours(
+                now,
+                str(cfg.get("active_hours_start", "08:00")),
+                str(cfg.get("active_hours_end", "22:00")),
+            )
+            if not active:
+                return "quiet_hours"
+        legs = row.get("legs") or ()
+        if cfg.get("two_leg_only", True) and len(legs) != 2:
+            return "two_leg_only"
+        if evaluate_pair_block(legs, cfg, exec_policy=exec_pol) is not None:
+            return "pair_blocked"
+        return None
+
+    def _ttl_reason(self, row: dict, now: float, cfg: dict) -> str | None:
+        min_ttl = float(cfg.get("min_ttl_sec", 5.0))
+        if min_ttl <= 0:
+            return None
+        rem = remaining_confirmation_sec(row, now, self._policy)
+        if rem is None or rem < min_ttl:
+            return "window_too_short"
+        return None
 
     def notify(self, row=None, fresh_row=None, refresh=None, *, episode=None) -> bool:
         """Rýchla brána teraz + finálny refresh vo worker-i tesne pred HTTP.
@@ -503,35 +843,51 @@ class TelegramAlerter:
             if not isinstance(first, dict):
                 self._record_gate("no_row")
                 return False
-            reason = _alertable_reason(first, now, self._policy, manual_review=self.manual_review)
+            cfg = self.config_snapshot()
+            exec_pol = self._current_exec_policy()
+            reason = self._pre_dedup_policy_reason(first, now, cfg, exec_pol)
             if reason is not None:
                 self._record_gate(reason)
                 return False
             key = _dedup_key(first)
+            leg_ids = _leg_identities(first)
             if episode is None:
                 episode = _num(first.get("active_since")) or _num(first.get("first_seen"))
+            cooldown_sec = float(cfg.get("return_dedup_cooldown_sec", COOLDOWN_SEC))
             with self._lock:
-                in_cooldown = key in self._sent and now - self._sent[key] < self._cooldown
+                in_cooldown = cooldown_sec > 0 and key in self._sent and now - self._sent[key] < cooldown_sec
                 last_roi = self._last_roi.get(key)
                 last_proof = self._last_proof.get(key)
             jump = None
             if in_cooldown:
-                verdict = self._jump_verdict(first, key, last_roi=last_roi, last_proof=last_proof)
+                verdict = self._jump_verdict(
+                    first, key, last_roi=last_roi, last_proof=last_proof,
+                    roi_jump_delta=float(cfg.get("roi_jump_delta_pct", 0.0)),
+                )
                 if verdict is not None:
                     self._record_cooldown(verdict)
                     return False
                 jump = last_roi
-            if not self._claim(key, now, jump=jump):
+            ttl_reason = self._ttl_reason(first, now, cfg)
+            if ttl_reason is not None:
+                self._record_gate(ttl_reason)
+                return False
+            limit_reached, limit_info = self._check_daily_limit(cfg)
+            if limit_reached:
+                self._record_gate("daily_limit")
+                self._maybe_send_daily_limit_notice(now, limit_info, inline=False)
+                return False
+            if not self._claim(key, now, jump=jump, cooldown_sec=cooldown_sec):
                 return False
             if not self._background:
-                return self._deliver(first, key, refresh, episode)
+                return self._deliver(first, key, leg_ids, refresh, episode)
             pool = self._pool
             if pool is None or not self._inflight.acquire(blocking=False):
                 self._release(key, success=False, now=now)   # backlog odmietnutie = žiadny claim
                 self._record_gate("backlog_full")
                 return False
             try:
-                pool.submit(self._deliver, first, key, refresh, episode)
+                pool.submit(self._deliver, first, key, leg_ids, refresh, episode)
             except Exception:
                 self._inflight.release()
                 self._release(key, success=False, now=now)
@@ -543,7 +899,7 @@ class TelegramAlerter:
             self._record_gate("notify_error")
             return False
 
-    def _deliver(self, row, key, refresh=None, episode=None):
+    def _deliver(self, row, key, leg_ids, refresh=None, episode=None):
         success = False
         delivered_roi = None
         delivered_proof = None
@@ -554,30 +910,46 @@ class TelegramAlerter:
             if not isinstance(fresh, dict) or ep_fresh is None or episode is None or ep_fresh != episode:
                 self._record_gate("episode_mismatch")
                 return False
-            if _dedup_key(fresh) != key:
+            if _dedup_key(fresh) != key or _leg_identities(fresh) != leg_ids:
                 self._record_gate("leg_identity")
                 return False
-            reason = _alertable_reason(fresh, float(self._clock()), self._policy,
-                                       manual_review=self.manual_review)
+            now = float(self._clock())
+            cfg = self.config_snapshot()
+            exec_pol = self._current_exec_policy()
+            reason = self._pre_dedup_policy_reason(fresh, now, cfg, exec_pol)
             if reason is not None:
                 self._record_gate(reason)
                 return False
+            cooldown_sec = float(cfg.get("return_dedup_cooldown_sec", COOLDOWN_SEC))
             with self._lock:
-                in_cooldown = key in self._sent and \
-                    float(self._clock()) - self._sent[key] < self._cooldown
+                in_cooldown = cooldown_sec > 0 and key in self._sent and now - self._sent[key] < cooldown_sec
                 last_roi = self._last_roi.get(key)
                 last_proof = self._last_proof.get(key)
             roi_from = None
             if in_cooldown:
-                verdict = self._jump_verdict(fresh, key, last_roi=last_roi, last_proof=last_proof)
+                verdict = self._jump_verdict(
+                    fresh, key, last_roi=last_roi, last_proof=last_proof,
+                    roi_jump_delta=float(cfg.get("roi_jump_delta_pct", 0.0)),
+                )
                 if verdict is not None:
                     self._record_cooldown(verdict)
                     return False
                 roi_from = last_roi
+            ttl_reason = self._ttl_reason(fresh, now, cfg)
+            if ttl_reason is not None:
+                self._record_gate(ttl_reason)
+                return False
+            limit_reached, limit_info = self._check_daily_limit(cfg)
+            if limit_reached:
+                self._record_gate("daily_limit")
+                self._maybe_send_daily_limit_notice(now, limit_info, inline=True)
+                return False
             delivered_roi = alertable_roi(fresh)
             rv = fresh.get("revalidation") if isinstance(fresh.get("revalidation"), dict) else {}
             delivered_proof = _num(rv.get("completed_at"))
-            kind, ok = self._post(format_alert(fresh, roi_from=roi_from))
+            kind, ok = self._post(format_alert(
+                fresh, roi_from=roi_from, now=now, policy=self._policy, exec_policy=exec_pol,
+            ))
             self._record_attempt(kind)
             success = ok
             if not success:
@@ -593,6 +965,15 @@ class TelegramAlerter:
                           roi=delivered_roi, proof_completed=delivered_proof)
             if self._background:
                 self._inflight.release()
+
+    def send_message(self, text: str) -> tuple[str, bool]:
+        """Verejný transportný obal nad `_post` pre súhrny (`telegram_digest.py`).
+
+        Obchádza real-time cooldown/dedup a nezapisuje sa do counterov real-time alertov.
+        Nikdy nevystavuje ani neloguje token ani chat ID."""
+        if not self.enabled:
+            return "disabled", False
+        return self._post(text)
 
     def _post(self, text: str) -> tuple[str, bool]:
         try:
