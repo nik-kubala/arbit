@@ -273,11 +273,14 @@ function withDomAndBlobMocks(fn) {
 describe("preview_pilot pure validators, formatters & contract normalizers", () => {
   it("validates attempt IDs, PNG filenames, and screenshot URLs strictly against path traversal", () => {
     assert.equal(isSafeAttemptId("att_20261216_001"), true);
+    assert.equal(isSafeAttemptId("att.dotted"), false);
     assert.equal(isSafeAttemptId("../etc"), false);
     assert.equal(isSafeAttemptId("a/b"), false);
     assert.equal(isSafeAttemptId(""), false);
 
     assert.equal(isSafeScreenshotFilename("0001_click_selection_marked.png"), true);
+    assert.equal(isSafeScreenshotFilename("0001.extra.png"), false);
+    assert.equal(isSafeScreenshotFilename("0001_BEFORE.PNG"), false);
     assert.equal(isSafeScreenshotFilename("0001_dom.html"), false);
     assert.equal(isSafeScreenshotFilename("../secret.png"), false);
     assert.equal(isSafeScreenshotFilename("dir/0001.png"), false);
@@ -286,6 +289,8 @@ describe("preview_pilot pure validators, formatters & contract normalizers", () 
       validateScreenshotUrl("/api/pilot/audits/att_1/screenshot/0001_before.png"),
       "/api/pilot/audits/att_1/screenshot/0001_before.png",
     );
+    assert.equal(validateScreenshotUrl("/api/pilot/audits/att.1/screenshot/0001_before.png"), null);
+    assert.equal(validateScreenshotUrl("/api/pilot/audits/att_1/screenshot/0001_BEFORE.PNG"), null);
     assert.equal(validateScreenshotUrl("https://evil.com/x.png"), null);
     assert.equal(validateScreenshotUrl("//evil.com/api/pilot/audits/a/screenshot/x.png"), null);
     assert.equal(validateScreenshotUrl("/api/pilot/audits/../etc/screenshot/x.png"), null);
@@ -984,5 +989,334 @@ describe("BetTracker + Pilot full lifecycle, VNC 2-step flow, E-STOP, forensic b
     assert.equal(revokedBlobs.length, 3);
     ctrl.lock();
     ctrl.unmount();
+  }));
+});
+
+describe("AG-REVIEW NO-GO remediation regressions (P1-1..P1-3 & P2-1..P2-5)", () => {
+  it("[P1-2 + P2-1] fails closed on contradictory logged_in:false, session_*_stale, and missing master_env_live_allowed", withDomAndBlobMocks(async (dom) => {
+    // Contradictory payload claiming status:"logged_in" + status_label_sk:"Prihlásený" while logged_in:false
+    const contra = normalizeSessionEntry("FortunaSK", {
+      status: "logged_in",
+      status_label_sk: "Prihlásený",
+      logged_in: false,
+      balance_display: "999,00 €",
+    });
+    assert.equal(contra.state, "logged_out");
+    assert.equal(contra.loggedIn, false);
+    assert.equal(contra.labelSk, "Odhlásený");
+    assert.equal(contra.balanceText, "–");
+
+    // Missing master_env_live_allowed fails closed
+    const missingEnv = normalizePilotStatus({
+      mode: "off",
+      sessions: {
+        FortunaSK: { status: "logged_in", logged_in: true },
+        NikeSK: { status: "logged_in", logged_in: true },
+      },
+    });
+    assert.equal(missingEnv.masterEnvLiveAllowed, false);
+    const envGate = evaluateLiveToggleGate(missingEnv);
+    assert.equal(envGate.allowed, false);
+    assert.ok(envGate.blockers.includes("master_env_disabled"));
+
+    // session_stale blocks live toggle & renders amber stale warning badge/hint on session card
+    const stalePayload = makeStatusPayload({
+      fortuna: { status: "logged_in", logged_in: true, session_stale: true },
+      nike: { status: "logged_in", logged_in: true, session_stale: false },
+      enable_live_blockers: ["session_FortunaSK_stale"],
+    });
+    const staleStatus = normalizePilotStatus(stalePayload);
+    assert.equal(staleStatus.sessions.FortunaSK.sessionStale, true);
+    const staleGate = evaluateLiveToggleGate(staleStatus);
+    assert.equal(staleGate.allowed, false);
+    assert.ok(staleGate.blockers.includes("session_FortunaSK_stale"));
+    assert.match(staleGate.reasonSk, /FortunaSK.*zastaraná/i);
+
+    const mockFetch = async (url) => {
+      if (url === "/api/bettracker/v2/overview") {
+        return jsonResponse(200, { stopped: false, backup_verified: true, accounts: [], totals_by_currency: [] });
+      }
+      if (url.startsWith("/api/bettracker/v2/")) {
+        return jsonResponse(200, { items: [], checks: [], remediation_steps: [], totals_by_currency: [] });
+      }
+      if (url === "/api/pilot/status") return jsonResponse(200, stalePayload);
+      if (url.startsWith("/api/pilot/audits")) return jsonResponse(200, { items: [] });
+      return jsonResponse(404, { error: "not_found" });
+    };
+    const root = dom.document.createElement("section");
+    const ctrl = createBetTrackerV2Controller({ fetchFn: mockFetch, pilotAvailable: true, idleMs: 60_000 });
+    await ctrl.mount(root, "tracker");
+    await ctrl.unlockWithKey(VALID_KEY);
+
+    const fCard = root.find((e) => e.attrs["data-pilot-session"] === "FortunaSK");
+    assert.equal(fCard.attrs["data-session-stale"], "true");
+    assert.ok(String(fCard.className).includes("is-warn"));
+    assert.ok(fCard.find((e) => e.attrs["data-session-stale-badge"] === "true"));
+    assert.ok(fCard.find((e) => e.attrs["data-session-stale-hint"] === "true"));
+    assert.notEqual(root.find((e) => e.attrs.id === "p-pl-live-switch").getAttribute("disabled"), null);
+    ctrl.lock();
+    ctrl.unmount();
+  }));
+
+  it("[P1-3] maps all 7 canonical pilot-core audit statuses, outcome:halted, and string/int legs (LEG1|LEG2|STORNO)", withDomAndBlobMocks(async (dom) => {
+    const cases = [
+      ["hedged", "ok", "Zaistené", false],
+      ["storno_confirmed", "warn", "Storno potvrdené", false],
+      ["aborted", "warn", "Zrušené", false],
+      ["manual_intervention_required", "bad", "Vyžaduje ručný zásah", false],
+      ["dry_run_complete", "info", "Dry-run dokončený", true],
+      ["in_progress", "info", "Prebieha", false],
+      ["failed", "bad", "Zlyhalo", false],
+    ];
+    for (const [status, tone, label, dryRun] of cases) {
+      const a = normalizeAuditSummary({ attempt_id: `att_${status}`, status, match: "A – B" });
+      assert.equal(a.statusTone, tone, `status=${status}`);
+      assert.equal(a.statusLabel, label, `status=${status}`);
+      assert.equal(a.dryRun, dryRun, `status=${status}`);
+    }
+
+    const s1 = normalizeTimelineStep({ step_seq: 1, leg: "LEG1", action: "click_selection", outcome: "ok" }, 0, "att_1");
+    assert.equal(s1.leg, "LEG1");
+    assert.equal(s1.legLabel, "Leg 1");
+
+    const s2 = normalizeTimelineStep({ step_seq: 2, leg: "leg2", action: "submit_click", outcome: "halted" }, 1, "att_1");
+    assert.equal(s2.leg, "LEG2");
+    assert.equal(s2.legLabel, "Leg 2");
+    assert.equal(s2.outcomeTone, "bad");
+    assert.equal(s2.outcomeLabel, "Zastavené");
+
+    const s3 = normalizeTimelineStep({ step_seq: 3, leg: "STORNO", action: "storno_confirm", outcome: "ok" }, 2, "att_1");
+    assert.equal(s3.leg, "STORNO");
+    assert.equal(s3.legLabel, "Storno");
+
+    const sInt = normalizeTimelineStep({ step_seq: 4, leg: 2, action: "read_receipt", outcome: "ok" }, 3, "att_1");
+    assert.equal(sInt.leg, "LEG2");
+    assert.equal(sInt.legLabel, "Leg 2");
+
+    // Verify rendered timeline badges in forensic modal
+    const mockFetch = async (url) => {
+      if (url === "/api/bettracker/v2/overview") return jsonResponse(200, { stopped: false, backup_verified: true, accounts: [], totals_by_currency: [] });
+      if (url.startsWith("/api/bettracker/v2/")) return jsonResponse(200, { items: [], checks: [], remediation_steps: [], totals_by_currency: [] });
+      if (url === "/api/pilot/status") return jsonResponse(200, makeStatusPayload());
+      if (url.startsWith("/api/pilot/audits?")) {
+        return jsonResponse(200, { items: [{ attempt_id: "att_storno_1", status: "manual_intervention_required", mode: "live", match: "Slovan – Sparta" }] });
+      }
+      if (url === "/api/pilot/audits/att_storno_1") {
+        return jsonResponse(200, {
+          attempt_id: "att_storno_1",
+          summary: { attempt_id: "att_storno_1", status: "manual_intervention_required", mode: "live", match: "Slovan – Sparta" },
+          timeline: [
+            { step_seq: 1, leg: "LEG1", bookmaker: "FortunaSK", action: "submit_click", outcome: "ok" },
+            { step_seq: 2, leg: "LEG2", bookmaker: "NikeSK", action: "submit_click", outcome: "halted" },
+            { step_seq: 3, leg: "STORNO", bookmaker: "FortunaSK", action: "storno_confirm", outcome: "failed" },
+          ],
+        });
+      }
+      return jsonResponse(404, { error: "not_found" });
+    };
+    const root = dom.document.createElement("section");
+    const ctrl = createBetTrackerV2Controller({ fetchFn: mockFetch, pilotAvailable: true, idleMs: 60_000 });
+    await ctrl.mount(root, "tracker");
+    await ctrl.unlockWithKey(VALID_KEY);
+    assert.match(root.textContent, /Vyžaduje ručný zásah/);
+    root.find((e) => e.attrs["data-pilot-audit-id"] === "att_storno_1").dispatch("click");
+    await new Promise((r) => setTimeout(r, 15));
+    const detail = dom.body.find((e) => e.attrs["data-pilot-modal"] === "audit-detail");
+    assert.ok(detail.find((e) => e.attrs["data-step-leg"] === "LEG1"));
+    assert.ok(detail.find((e) => e.attrs["data-step-leg"] === "LEG2"));
+    assert.ok(detail.find((e) => e.attrs["data-step-leg"] === "STORNO"));
+    assert.match(detail.textContent, /Zastavené/);
+    ctrl.lock();
+    ctrl.unmount();
+  }));
+
+  it("[P1-1] prevents slow in-flight GET /status or POST /config from overwriting emergency-stop halted state", withDomAndBlobMocks(async (dom) => {
+    let resolveSlowStatus = null;
+    let statusSignal = null;
+    let resolveSlowConfig = null;
+    let statusCallCount = 0;
+
+    const liveStatus = makeStatusPayload({
+      mode: "live",
+      live_enabled: true,
+      nike: { status: "logged_in", logged_in: true, balance_display: "300,00 €" },
+    });
+    const offReadyStatus = makeStatusPayload({
+      mode: "off",
+      live_enabled: false,
+      nike: { status: "logged_in", logged_in: true, balance_display: "300,00 €" },
+    });
+    const haltedStatus = makeStatusPayload({
+      mode: "halted",
+      live_enabled: false,
+      halted: true,
+      halted_reason: "Manuálny NÚDZOVÝ STOP",
+      nike: { status: "logged_in", logged_in: true, balance_display: "300,00 €" },
+    });
+
+    const mockFetch = (url, init = {}) => {
+      if (url === "/api/pilot/status") {
+        statusCallCount += 1;
+        if (statusCallCount === 1) return Promise.resolve(jsonResponse(200, offReadyStatus));
+        statusSignal = init.signal || null;
+        return new Promise((resolve) => { resolveSlowStatus = resolve; });
+      }
+      if (url === "/api/pilot/config") {
+        return new Promise((resolve) => { resolveSlowConfig = resolve; });
+      }
+      if (url === "/api/pilot/emergency-stop") {
+        return Promise.resolve(jsonResponse(200, { ok: true, halted: true, status: haltedStatus }));
+      }
+      if (url.startsWith("/api/pilot/audits")) return Promise.resolve(jsonResponse(200, { items: [] }));
+      return Promise.resolve(jsonResponse(200, {}));
+    };
+
+    const root = dom.document.createElement("section");
+    let paintCount = 0;
+    const pilot = createPilotController({
+      getAuthKey: () => VALID_KEY,
+      fetchFn: mockFetch,
+      onChange: () => {
+        paintCount += 1;
+        const sec = pilot.renderSection();
+        if (sec) { root.childNodes = []; root.appendChild(sec); }
+      },
+    });
+
+    await pilot.load({ includeAudits: false });
+    assert.equal(pilot.getStatus().mode.code, "off");
+
+    // 1. Start slow GET /status AND slow POST /config (live_enabled:true) in flight
+    const slowStatusPromise = pilot.refreshStatus();
+    const liveSwitch = root.find((e) => e.attrs.id === "p-pl-live-switch");
+    liveSwitch.dispatch("click");
+    const confirmLive = dom.body.find((e) => e.attrs["data-pilot-modal"] === "confirm-live");
+    confirmLive.findAll((e) => e.tagName === "BUTTON").find((b) => b.textContent.includes("Aktivovať živý pilot")).dispatch("click");
+    assert.ok(resolveSlowStatus && resolveSlowConfig);
+    assert.equal(statusSignal?.aborted, true, "Mutating action must abort pending GET /status");
+
+    // 2. User hits 1-click NÚDZOVÝ STOP while both earlier requests are still pending!
+    root.find((e) => e.attrs["data-pilot-action"] === "emergency-stop").dispatch("click");
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(pilot.getStatus().mode.code, "halted");
+    assert.match(root.textContent, /ZASTAVENÝ CHYBOU/);
+    assert.match(root.textContent, /NÚDZOVÝ STOP aktivovaný/);
+
+    // 3. Now BOTH slow stale responses resolve with LIVE / AKTÍVNY — MUST be ignored completely!
+    resolveSlowStatus(jsonResponse(200, liveStatus));
+    resolveSlowConfig(jsonResponse(200, { ok: true, status: liveStatus }));
+    await slowStatusPromise;
+    await new Promise((r) => setTimeout(r, 15));
+
+    assert.equal(pilot.getStatus().mode.code, "halted");
+    assert.equal(pilot.isLive(), false);
+    assert.match(root.textContent, /ZASTAVENÝ CHYBOU/);
+    assert.match(root.textContent, /NÚDZOVÝ STOP aktivovaný/);
+    assert.doesNotMatch(root.textContent, /AKTÍVNY/);
+    assert.ok(paintCount > 0);
+    pilot.wipe();
+  }));
+
+  it("[P2-2 + P2-3 + P2-4] updates open lightbox on PNG error, guards copy feedback after lock, and re-probes /api/app/meta on Obnoviť", withDomAndBlobMocks(async (dom) => {
+    // [P2-2] Open lightbox while PNG is loading -> PNG returns 404 -> lightbox shows error banner (never stuck loading)
+    let resolvePngErr = null;
+    const mockFetchErr = (url) => {
+      if (url === "/api/pilot/status") return Promise.resolve(jsonResponse(200, makeStatusPayload()));
+      if (url.startsWith("/api/pilot/audits?")) {
+        return Promise.resolve(jsonResponse(200, { items: [{ attempt_id: "att_err_png", status: "failed", match: "X – Y" }] }));
+      }
+      if (url === "/api/pilot/audits/att_err_png") {
+        return Promise.resolve(jsonResponse(200, {
+          attempt_id: "att_err_png",
+          summary: { attempt_id: "att_err_png", status: "failed", match: "X – Y" },
+          timeline: [{ step_seq: 1, action: "click_selection", outcome: "error", before_screenshot: "0001_before.png" }],
+        }));
+      }
+      if (url.endsWith("/0001_before.png")) {
+        return new Promise((resolve) => { resolvePngErr = () => resolve(jsonResponse(404, { error: "not_found" })); });
+      }
+      return Promise.resolve(jsonResponse(404, { error: "not_found" }));
+    };
+
+    const rootA = dom.document.createElement("section");
+    const pilotA = createPilotController({
+      getAuthKey: () => VALID_KEY,
+      fetchFn: mockFetchErr,
+      onChange: () => { const s = pilotA.renderSection(); if (s) { rootA.childNodes = []; rootA.appendChild(s); } },
+    });
+    await pilotA.load({ includeAudits: true });
+    rootA.find((e) => e.attrs["data-pilot-audit-id"] === "att_err_png").dispatch("click");
+    await new Promise((r) => setTimeout(r, 15));
+    dom.body.find((e) => e.attrs["data-pilot-thumb"] === "0001_before.png").dispatch("click");
+    assert.match(dom.body.find((e) => e.attrs["data-pilot-lightbox"] === "true").textContent, /Načítavam snímku/);
+
+    resolvePngErr();
+    await new Promise((r) => setTimeout(r, 15));
+    const lbAfterErr = dom.body.find((e) => e.attrs["data-pilot-lightbox"] === "true");
+    assert.ok(lbAfterErr.find((e) => e.attrs["data-pilot-lightbox-error"] === "true"));
+    assert.doesNotMatch(lbAfterErr.textContent, /Načítavam snímku/);
+    pilotA.wipe();
+
+    // [P2-3] triggerCopyFeedback ignores post-await resolution if wiped/locked mid-copy
+    const prevNav = globalThis.navigator;
+    let resolveClip = null;
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: { clipboard: { writeText: () => new Promise((r) => { resolveClip = r; }) } },
+    });
+    try {
+      let unlocked = true;
+      let changesAfterWipe = 0;
+      const vncStatus = makeStatusPayload({
+        vnc_active_bookmaker: "NikeSK",
+        nike: { status: "login_in_progress", logged_in: false, login_active: true, vnc: { active: true, vnc_url: "vnc://127.0.0.1:5999" } },
+      });
+      const pilotB = createPilotController({
+        getAuthKey: () => (unlocked ? VALID_KEY : null),
+        fetchFn: async () => jsonResponse(200, vncStatus),
+        onChange: () => { if (!unlocked) changesAfterWipe += 1; },
+      });
+      await pilotB.load({ includeAudits: false });
+      const secB = pilotB.renderSection();
+      const copyBtn = secB.findAll((e) => e.tagName === "BUTTON").find((b) => b.textContent.includes("Kopírovať"));
+      copyBtn.dispatch("click");
+      unlocked = false;
+      pilotB.wipe();
+      resolveClip();
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(changesAfterWipe, 0);
+    } finally {
+      Object.defineProperty(globalThis, "navigator", { configurable: true, value: prevNav });
+    }
+
+    // [P2-4] Explicit Obnoviť (force=true) re-probes /api/app/meta when initially false
+    let metaAvail = false;
+    let metaCalls = 0;
+    const mockBtFetch = async (url) => {
+      if (url === "/api/bettracker/v2/overview") return jsonResponse(200, { stopped: false, backup_verified: true, accounts: [], totals_by_currency: [] });
+      if (url.startsWith("/api/bettracker/v2/")) return jsonResponse(200, { items: [], checks: [], remediation_steps: [], totals_by_currency: [] });
+      if (url === "/api/pilot/status") return jsonResponse(200, makeStatusPayload());
+      if (url.startsWith("/api/pilot/audits")) return jsonResponse(200, { items: [] });
+      return jsonResponse(404, { error: "not_found" });
+    };
+    const mockMeta = async () => {
+      metaCalls += 1;
+      return jsonResponse(200, { pilot_available: metaAvail });
+    };
+    const rootC = dom.document.createElement("section");
+    const btCtrl = createBetTrackerV2Controller({ fetchFn: mockBtFetch, metaFetchFn: mockMeta, idleMs: 60_000 });
+    await btCtrl.mount(rootC, "tracker");
+    await btCtrl.unlockWithKey(VALID_KEY);
+    assert.equal(metaCalls, 1);
+    assert.equal(rootC.find((e) => e.attrs.id === "p-bt-pilot-section"), null);
+
+    metaAvail = true;
+    const refreshBtn = rootC.findAll((e) => e.tagName === "BUTTON").find((b) => b.textContent.includes("Obnoviť"));
+    refreshBtn.dispatch("click");
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(metaCalls, 2);
+    assert.ok(rootC.find((e) => e.attrs.id === "p-bt-pilot-section"), "Obnoviť must re-probe /api/app/meta and mount pilot once available");
+    btCtrl.lock();
+    btCtrl.unmount();
   }));
 });

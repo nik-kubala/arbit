@@ -885,8 +885,11 @@ export function createBetTrackerV2Controller({
     if (mountedRoot) paint();
   }
 
-  async function ensurePilotAvailability() {
+  async function ensurePilotAvailability({ force = false } = {}) {
     if (!authKey) return false;
+    if (force && initialPilotAvailable === null && resolvedPilotAvailable !== true) {
+      pilotMetaChecked = false;
+    }
     if (pilotMetaChecked) return resolvedPilotAvailable === true;
     const metaFetcher = metaFetchFn || (fetchFn ? null : globalThis.fetch);
     if (typeof metaFetcher !== "function") {
@@ -1013,7 +1016,7 @@ export function createBetTrackerV2Controller({
 
     try {
       if (view === "tracker") {
-        const pilotTask = ensurePilotAvailability().then((avail) => {
+        const pilotTask = ensurePilotAvailability({ force }).then((avail) => {
           if (!isStale() && avail) return pilotCtrl.load({ includeAudits: true });
           return null;
         });
@@ -1034,7 +1037,7 @@ export function createBetTrackerV2Controller({
         notifyWallet(extractWalletFromOverview(ov));
       } else if (view === "bt-bankroll") {
         const pilotTask = (force || !pilotMetaChecked || (resolvedPilotAvailable && !pilotCtrl.getStatus()))
-          ? ensurePilotAvailability().then((avail) => {
+          ? ensurePilotAvailability({ force }).then((avail) => {
             if (!isStale() && avail) return pilotCtrl.load({ includeAudits: false });
             return null;
           })
@@ -1056,7 +1059,7 @@ export function createBetTrackerV2Controller({
         if (daily !== null) cache.daily = daily;
       } else if (view === "bt-actions") {
         const pilotTask = (force || !pilotMetaChecked || (resolvedPilotAvailable && !pilotCtrl.getStatus()))
-          ? ensurePilotAvailability().then((avail) => {
+          ? ensurePilotAvailability({ force }).then((avail) => {
             if (!isStale() && avail) return pilotCtrl.load({ includeAudits: false });
             return null;
           })
@@ -1078,7 +1081,7 @@ export function createBetTrackerV2Controller({
         if (daily !== null) cache.daily = daily;
       } else if (view === "bt-attribution") {
         const pilotTask = (force || !pilotMetaChecked || (resolvedPilotAvailable && !pilotCtrl.getStatus()))
-          ? ensurePilotAvailability().then((avail) => {
+          ? ensurePilotAvailability({ force }).then((avail) => {
             if (!isStale() && avail) return pilotCtrl.load({ includeAudits: false });
             return null;
           })
@@ -1101,7 +1104,7 @@ export function createBetTrackerV2Controller({
       } else if (view === "bt-statements") {
         if (force || !cache.readiness || !pilotMetaChecked) {
           const pilotTask = (force || !pilotMetaChecked || (resolvedPilotAvailable && !pilotCtrl.getStatus()))
-            ? ensurePilotAvailability().then((avail) => {
+            ? ensurePilotAvailability({ force }).then((avail) => {
               if (!isStale() && avail) return pilotCtrl.load({ includeAudits: false });
               return null;
             })

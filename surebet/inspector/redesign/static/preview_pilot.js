@@ -23,9 +23,9 @@ export const PILOT_ENDPOINTS = Object.freeze({
   auditScreenshot: (id, file) => `/api/pilot/audits/${encodeURIComponent(id)}/screenshot/${encodeURIComponent(file)}`,
 });
 
-const SAFE_ATTEMPT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{1,127}$/;
-const SAFE_SCREENSHOT_FILE_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\.png$/i;
-const SAFE_SCREENSHOT_URL_RE = /^\/api\/pilot\/audits\/([A-Za-z0-9][A-Za-z0-9_.-]{1,127})\/screenshot\/([A-Za-z0-9][A-Za-z0-9_.-]{0,127}\.png)$/i;
+const SAFE_ATTEMPT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{1,127}$/;
+const SAFE_SCREENSHOT_FILE_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}\.png$/;
+const SAFE_SCREENSHOT_URL_RE = /^\/api\/pilot\/audits\/([A-Za-z0-9][A-Za-z0-9_-]{1,127})\/screenshot\/([A-Za-z0-9][A-Za-z0-9_-]{0,127}\.png)$/;
 const VNC_LOOPBACK_RE = /^vnc:\/\/(127\.0\.0\.1|localhost)(?::([1-9][0-9]{0,4}))?$/i;
 
 const BLOCKER_LABELS_SK = Object.freeze({
@@ -33,6 +33,8 @@ const BLOCKER_LABELS_SK = Object.freeze({
   halted: "Mikro-pilot je zastavený bezpečnostným spínačom — najprv potvrď zastavenie.",
   session_FortunaSK_not_logged_in: "Účet FortunaSK nie je prihlásený.",
   session_NikeSK_not_logged_in: "Účet NikeSK nie je prihlásený.",
+  session_FortunaSK_stale: "Kontrola relácie FortunaSK je zastaraná — klikni na „Skontrolovať“.",
+  session_NikeSK_stale: "Kontrola relácie NikeSK je zastaraná — klikni na „Skontrolovať“.",
   vnc_login_active: "Prebieha VNC prihlásenie — najprv ho dokonči tlačidlom „Hotovo / Skontrolovať“.",
   daily_limit_reached: "Denný limit arbitráží bol vyčerpaný.",
 });
@@ -54,6 +56,13 @@ const ACTION_LABELS_SK = Object.freeze({
 });
 
 const AUDIT_STATUS_META = Object.freeze({
+  hedged: { label: "Zaistené", tone: "ok" },
+  storno_confirmed: { label: "Storno potvrdené", tone: "warn" },
+  aborted: { label: "Zrušené", tone: "warn" },
+  manual_intervention_required: { label: "Vyžaduje ručný zásah", tone: "bad" },
+  dry_run_complete: { label: "Dry-run dokončený", tone: "info" },
+  in_progress: { label: "Prebieha", tone: "info" },
+  failed: { label: "Zlyhalo", tone: "bad" },
   ok: { label: "Úspešné", tone: "ok" },
   completed: { label: "Úspešné", tone: "ok" },
   success: { label: "Úspešné", tone: "ok" },
@@ -64,10 +73,8 @@ const AUDIT_STATUS_META = Object.freeze({
   simulated: { label: "Dry-run OK", tone: "info" },
   storno_ok: { label: "Stornované", tone: "warn" },
   rolled_back: { label: "Stornované", tone: "warn" },
-  aborted: { label: "Zrušené", tone: "warn" },
   skipped: { label: "Preskočené", tone: "" },
   halted: { label: "Zastavené", tone: "bad" },
-  failed: { label: "Zlyhalo", tone: "bad" },
   error: { label: "Chyba", tone: "bad" },
   partial: { label: "Čiastočné", tone: "bad" },
 });
@@ -82,6 +89,7 @@ const OUTCOME_META = Object.freeze({
   warn: { label: "Upozornenie", tone: "warn" },
   drift: { label: "Posun kurzu", tone: "warn" },
   aborted: { label: "Zrušené", tone: "warn" },
+  halted: { label: "Zastavené", tone: "bad" },
   error: { label: "Chyba", tone: "bad" },
   failed: { label: "Zlyhalo", tone: "bad" },
   rejected: { label: "Zamietnuté", tone: "bad" },
@@ -357,9 +365,10 @@ export function normalizeSessionEntry(bookmaker, raw) {
   const src = raw && typeof raw === "object" ? raw : {};
   const rawStatus = String(src.status || src.session_state || "").trim().toLowerCase();
   const vncActiveFlag = Boolean(src.login_active || src.vnc_login_active || src.vnc?.active);
+  const contradictoryLoggedOut = src.logged_in === false && (rawStatus === "logged_in" || rawStatus === "active");
 
   let state = "logged_out";
-  if (rawStatus === "login_in_progress" || (vncActiveFlag && rawStatus !== "logged_in")) {
+  if (rawStatus === "login_in_progress" || (vncActiveFlag && !(rawStatus === "logged_in" && src.logged_in !== false))) {
     state = "login_in_progress";
   } else if (
     rawStatus === "needs_attention"
@@ -369,11 +378,12 @@ export function normalizeSessionEntry(bookmaker, raw) {
     || src.gate_blocked === true
   ) {
     state = "needs_attention";
-  } else if (rawStatus === "logged_in" || rawStatus === "active" || (rawStatus === "" && src.logged_in === true)) {
+  } else if (src.logged_in !== false && (rawStatus === "logged_in" || rawStatus === "active" || (rawStatus === "" && src.logged_in === true))) {
     state = "logged_in";
   }
 
   const loggedIn = state === "logged_in" && src.logged_in !== false;
+  const sessionStale = src.session_stale === true;
   const fallbackLabel = state === "logged_in"
     ? "Prihlásený"
     : state === "needs_attention"
@@ -381,7 +391,7 @@ export function normalizeSessionEntry(bookmaker, raw) {
       : state === "login_in_progress"
         ? "Prebieha prihlásenie (VNC)"
         : "Odhlásený";
-  const labelSk = typeof src.status_label_sk === "string" && src.status_label_sk.trim()
+  const labelSk = !contradictoryLoggedOut && typeof src.status_label_sk === "string" && src.status_label_sk.trim()
     ? src.status_label_sk.trim()
     : fallbackLabel;
   const dotTone = state === "logged_in"
@@ -399,6 +409,7 @@ export function normalizeSessionEntry(bookmaker, raw) {
     bookmaker: bk,
     state,
     loggedIn,
+    sessionStale,
     labelSk,
     dotTone,
     pillTone,
@@ -448,7 +459,7 @@ export function normalizePilotStatus(raw) {
   const allowUnverified = Boolean(
     data.allow_unverified_pilot ?? data.allow_unverified ?? data.allow_unverified_fn ?? false,
   );
-  const masterEnvLiveAllowed = data.master_env_live_allowed !== false;
+  const masterEnvLiveAllowed = data.master_env_live_allowed === true;
   const canEnableLive = typeof data.can_enable_live === "boolean" ? data.can_enable_live : null;
   const enableLiveBlockers = Array.isArray(data.enable_live_blockers)
     ? data.enable_live_blockers.map((b) => String(b)).filter(Boolean)
@@ -485,9 +496,10 @@ export function evaluateLiveToggleGate(statusModel) {
   };
 
   if (statusModel.mode?.isHalted) addBlocker("halted");
-  if (statusModel.masterEnvLiveAllowed === false) addBlocker("master_env_disabled");
+  if (statusModel.masterEnvLiveAllowed !== true) addBlocker("master_env_disabled");
   for (const bk of PILOT_BOOKS) {
     if (!statusModel.sessions?.[bk]?.loggedIn) addBlocker(`session_${bk}_not_logged_in`);
+    if (statusModel.sessions?.[bk]?.sessionStale) addBlocker(`session_${bk}_stale`);
     if (statusModel.sessions?.[bk]?.vncLoginActive) addBlocker("vnc_login_active");
   }
   if (statusModel.vncActiveBookmaker) addBlocker("vnc_login_active");
@@ -495,6 +507,7 @@ export function evaluateLiveToggleGate(statusModel) {
 
   if (blockers.length > 0 || statusModel.canEnableLive === false) {
     const missingBooks = PILOT_BOOKS.filter((bk) => blockers.includes(`session_${bk}_not_logged_in`));
+    const staleBooks = PILOT_BOOKS.filter((bk) => blockers.includes(`session_${bk}_stale`));
     let reasonSk = "";
     if (blockers.includes("halted")) {
       reasonSk = BLOCKER_LABELS_SK.halted;
@@ -506,6 +519,10 @@ export function evaluateLiveToggleGate(statusModel) {
       reasonSk = "Najprv prihlás oba účty (FortunaSK a NikeSK).";
     } else if (missingBooks.length === 1) {
       reasonSk = `Najprv prihlás účet ${missingBooks[0]}.`;
+    } else if (staleBooks.length === 2) {
+      reasonSk = "Kontrola relácií FortunaSK a NikeSK je zastaraná — klikni na „Skontrolovať“.";
+    } else if (staleBooks.length === 1) {
+      reasonSk = BLOCKER_LABELS_SK[`session_${staleBooks[0]}_stale`];
     } else if (blockers.includes("daily_limit_reached")) {
       reasonSk = BLOCKER_LABELS_SK.daily_limit_reached;
     } else if (blockers.length > 0) {
@@ -580,6 +597,18 @@ export function normalizeAuditSummary(raw) {
   };
 }
 
+function normalizeStepLeg(raw) {
+  if (raw === 1 || raw === "1") return { leg: "LEG1", legLabel: "Leg 1" };
+  if (raw === 2 || raw === "2") return { leg: "LEG2", legLabel: "Leg 2" };
+  if (typeof raw === "string") {
+    const clean = raw.trim().toUpperCase();
+    if (clean === "LEG1" || clean === "LEG_1") return { leg: "LEG1", legLabel: "Leg 1" };
+    if (clean === "LEG2" || clean === "LEG_2") return { leg: "LEG2", legLabel: "Leg 2" };
+    if (clean === "STORNO") return { leg: "STORNO", legLabel: "Storno" };
+  }
+  return { leg: null, legLabel: null };
+}
+
 export function normalizeTimelineStep(raw, idx = 0, attemptId = "") {
   const s = raw && typeof raw === "object" ? raw : {};
   const seq = Number.isSafeInteger(s.step_seq) ? s.step_seq : idx + 1;
@@ -611,13 +640,15 @@ export function normalizeTimelineStep(raw, idx = 0, attemptId = "") {
   }
   const errorText = [s.error, s.error_code]
     .find((v) => typeof v === "string" && v.trim())?.trim() || null;
+  const { leg, legLabel } = normalizeStepLeg(s.leg);
 
   return {
     seq,
     tsText: formatStepTime(s.ts_utc ?? s.ts ?? s.timestamp),
     elapsedMs: Number.isFinite(Number(s.elapsed_ms)) ? Math.round(Number(s.elapsed_ms)) : null,
     bookmaker: normalizeBookmakerSlug(s.bookmaker) || (s.bookmaker ? String(s.bookmaker) : null),
-    leg: Number.isSafeInteger(s.leg) ? s.leg : null,
+    leg,
+    legLabel,
     state: s.state ? String(s.state) : null,
     actionKey,
     actionLabel,
@@ -671,6 +702,8 @@ export function createPilotController({
   onAuthRejected = null,
 } = {}) {
   let gen = 0;
+  let statusEpoch = 0;
+  let statusAbortCtrl = null;
   let status = null;
   let statusError = null;
   let loading = false;
@@ -794,9 +827,18 @@ export function createPilotController({
     removeOverlayRoot();
   }
 
+  function abortPendingStatusRefresh() {
+    if (statusAbortCtrl) {
+      try { statusAbortCtrl.abort(); } catch { /* ignore */ }
+      statusAbortCtrl = null;
+    }
+  }
+
   function wipe() {
     gen += 1;
+    statusEpoch += 1;
     detailSeq += 1;
+    abortPendingStatusRefresh();
     status = null;
     statusError = null;
     loading = false;
@@ -815,7 +857,7 @@ export function createPilotController({
     removeOverlayRoot();
   }
 
-  async function pilotRequest(method, url, { body = undefined, accept = "application/json", binary = false } = {}) {
+  async function pilotRequest(method, url, { body = undefined, accept = "application/json", binary = false, signal = undefined } = {}) {
     const localGen = gen;
     const key = typeof getAuthKey === "function" ? getAuthKey() : null;
     if (!key) {
@@ -834,12 +876,23 @@ export function createPilotController({
       credentials: "omit",
       headers,
     };
+    if (signal) init.signal = signal;
     if (body !== undefined) {
       headers["Content-Type"] = "application/json";
       init.body = JSON.stringify(body);
     }
     const fn = getFetch();
-    const res = await fn(url, init);
+    let res;
+    try {
+      res = await fn(url, init);
+    } catch (err) {
+      if (err?.name === "AbortError" || signal?.aborted) {
+        const abortErr = new Error("Zrušené");
+        abortErr.aborted = true;
+        throw abortErr;
+      }
+      throw err;
+    }
     if (localGen !== gen || !isUnlocked()) {
       const err = new Error("Zamknuté");
       err.stale = true;
@@ -908,25 +961,35 @@ export function createPilotController({
     return true;
   }
 
-  async function refreshStatus({ silent = false } = {}) {
+  async function refreshStatus({ silent = false, expectedEpoch = null } = {}) {
     if (!isUnlocked()) return null;
     const localGen = gen;
+    const reqEpoch = expectedEpoch ?? statusEpoch;
+    let localAbort = null;
+    if (expectedEpoch === null) {
+      abortPendingStatusRefresh();
+      if (typeof AbortController === "function") {
+        localAbort = new AbortController();
+        statusAbortCtrl = localAbort;
+      }
+    }
     if (!silent) {
       loading = true;
       statusError = null;
       notify();
     }
     try {
-      const data = await pilotRequest("GET", PILOT_ENDPOINTS.status);
-      if (localGen !== gen || !isUnlocked()) return null;
+      const data = await pilotRequest("GET", PILOT_ENDPOINTS.status, { signal: localAbort?.signal });
+      if (localGen !== gen || reqEpoch !== statusEpoch || !isUnlocked()) return null;
       applyStatusPayload(data);
       return status;
     } catch (err) {
-      if (localGen !== gen || err?.stale || err?.locked || err?.status === 401 || err?.status === 403) return null;
+      if (localGen !== gen || reqEpoch !== statusEpoch || err?.aborted || err?.stale || err?.locked || err?.status === 401 || err?.status === 403) return null;
       statusError = err?.message || "Nepodarilo sa načítať stav mikro-pilota.";
       return null;
     } finally {
-      if (localGen === gen && isUnlocked()) {
+      if (localAbort && statusAbortCtrl === localAbort) statusAbortCtrl = null;
+      if (localGen === gen && reqEpoch === statusEpoch && isUnlocked()) {
         loading = false;
         notify();
       }
@@ -977,13 +1040,15 @@ export function createPilotController({
     const bk = normalizeBookmakerSlug(bookmaker);
     if (!bk || !isUnlocked() || busyAction) return;
     const localGen = gen;
+    const reqEpoch = ++statusEpoch;
+    abortPendingStatusRefresh();
     const actionKey = `session:${bk}`;
     busyAction = actionKey;
     feedback = null;
     notify();
     try {
       const data = await pilotRequest("POST", PILOT_ENDPOINTS.sessionLoginStart(bk), { body: {} });
-      if (localGen !== gen || !isUnlocked()) return;
+      if (localGen !== gen || reqEpoch !== statusEpoch || !isUnlocked()) return;
       const vncInfo = resolveVncInfo(data);
       applyStatusPayload(data);
       vncActive[bk] = vncInfo;
@@ -992,12 +1057,12 @@ export function createPilotController({
         text: `VNC tunel pre ${bk} je aktívny (${vncInfo.url}). Prihlás sa v okne prehliadača a potom klikni na „Hotovo / Skontrolovať“.`,
       };
     } catch (err) {
-      if (localGen !== gen || err?.stale || err?.locked || err?.status === 401 || err?.status === 403) return;
+      if (localGen !== gen || reqEpoch !== statusEpoch || err?.aborted || err?.stale || err?.locked || err?.status === 401 || err?.status === 403) return;
       feedback = { tone: "bad", text: `Spustenie VNC prihlásenia pre ${bk} zlyhalo: ${err?.message || "chyba"}` };
     } finally {
       if (localGen === gen && isUnlocked()) {
         if (busyAction === actionKey) busyAction = null;
-        notify();
+        if (reqEpoch === statusEpoch) notify();
       }
     }
   }
@@ -1006,6 +1071,8 @@ export function createPilotController({
     const bk = normalizeBookmakerSlug(bookmaker);
     if (!bk || !isUnlocked() || busyAction) return;
     const localGen = gen;
+    const reqEpoch = ++statusEpoch;
+    abortPendingStatusRefresh();
     const actionKey = `session:${bk}`;
     busyAction = actionKey;
     feedback = null;
@@ -1013,27 +1080,27 @@ export function createPilotController({
     try {
       // Podľa v1 kontraktu: 2 sekvenčné POSTy — najprv login-stop, potom check.
       const stopRes = await pilotRequest("POST", PILOT_ENDPOINTS.sessionLoginStop(bk), { body: {} });
-      if (localGen !== gen || !isUnlocked()) return;
+      if (localGen !== gen || reqEpoch !== statusEpoch || !isUnlocked()) return;
       delete vncActive[bk];
       applyStatusPayload(stopRes);
 
       const checkRes = await pilotRequest("POST", PILOT_ENDPOINTS.sessionCheck(bk), { body: {} });
-      if (localGen !== gen || !isUnlocked()) return;
+      if (localGen !== gen || reqEpoch !== statusEpoch || !isUnlocked()) return;
       if (!applyStatusPayload(checkRes)) {
-        await refreshStatus({ silent: true });
+        await refreshStatus({ silent: true, expectedEpoch: reqEpoch });
       }
-      if (localGen !== gen || !isUnlocked()) return;
+      if (localGen !== gen || reqEpoch !== statusEpoch || !isUnlocked()) return;
       const sess = status?.sessions?.[bk] || normalizeSessionEntry(bk, checkRes?.session || checkRes);
       feedback = sess.loggedIn
         ? { tone: "ok", text: `VNC zastavené · ${bk}: ${sess.labelSk}.` }
         : { tone: "warn", text: `VNC zastavené · ${bk}: ${sess.labelSk}${sess.reason ? ` (${sess.reason})` : ""}.` };
     } catch (err) {
-      if (localGen !== gen || err?.stale || err?.locked || err?.status === 401 || err?.status === 403) return;
+      if (localGen !== gen || reqEpoch !== statusEpoch || err?.aborted || err?.stale || err?.locked || err?.status === 401 || err?.status === 403) return;
       feedback = { tone: "bad", text: `Dokončenie prihlásenia ${bk} zlyhalo: ${err?.message || "chyba"}` };
     } finally {
       if (localGen === gen && isUnlocked()) {
         if (busyAction === actionKey) busyAction = null;
-        notify();
+        if (reqEpoch === statusEpoch) notify();
       }
     }
   }
@@ -1042,25 +1109,27 @@ export function createPilotController({
     const bk = normalizeBookmakerSlug(bookmaker);
     if (!bk || !isUnlocked() || busyAction) return;
     const localGen = gen;
+    const reqEpoch = ++statusEpoch;
+    abortPendingStatusRefresh();
     const actionKey = `session:${bk}`;
     busyAction = actionKey;
     notify();
     try {
       const stopRes = await pilotRequest("POST", PILOT_ENDPOINTS.sessionLoginStop(bk), { body: {} });
-      if (localGen !== gen || !isUnlocked()) return;
+      if (localGen !== gen || reqEpoch !== statusEpoch || !isUnlocked()) return;
       delete vncActive[bk];
       if (!applyStatusPayload(stopRes)) {
-        await refreshStatus({ silent: true });
+        await refreshStatus({ silent: true, expectedEpoch: reqEpoch });
       }
-      if (localGen !== gen || !isUnlocked()) return;
+      if (localGen !== gen || reqEpoch !== statusEpoch || !isUnlocked()) return;
       feedback = { tone: "info", text: `VNC prihlásenie pre ${bk} bolo zastavené.` };
     } catch (err) {
-      if (localGen !== gen || err?.stale || err?.locked || err?.status === 401 || err?.status === 403) return;
+      if (localGen !== gen || reqEpoch !== statusEpoch || err?.aborted || err?.stale || err?.locked || err?.status === 401 || err?.status === 403) return;
       feedback = { tone: "bad", text: `Zastavenie VNC pre ${bk} zlyhalo: ${err?.message || "chyba"}` };
     } finally {
       if (localGen === gen && isUnlocked()) {
         if (busyAction === actionKey) busyAction = null;
-        notify();
+        if (reqEpoch === statusEpoch) notify();
       }
     }
   }
@@ -1069,29 +1138,31 @@ export function createPilotController({
     const bk = normalizeBookmakerSlug(bookmaker);
     if (!bk || !isUnlocked() || busyAction) return;
     const localGen = gen;
+    const reqEpoch = ++statusEpoch;
+    abortPendingStatusRefresh();
     const actionKey = `session:${bk}`;
     busyAction = actionKey;
     feedback = null;
     notify();
     try {
       const data = await pilotRequest("POST", PILOT_ENDPOINTS.sessionCheck(bk), { body: {} });
-      if (localGen !== gen || !isUnlocked()) return;
+      if (localGen !== gen || reqEpoch !== statusEpoch || !isUnlocked()) return;
       if (!applyStatusPayload(data)) {
-        await refreshStatus({ silent: true });
+        await refreshStatus({ silent: true, expectedEpoch: reqEpoch });
       }
-      if (localGen !== gen || !isUnlocked()) return;
+      if (localGen !== gen || reqEpoch !== statusEpoch || !isUnlocked()) return;
       const sess = status?.sessions?.[bk] || normalizeSessionEntry(bk, data?.session || data);
       feedback = {
         tone: sess.loggedIn ? "ok" : "warn",
         text: `Kontrola ${bk}: ${sess.labelSk}${sess.reason ? ` (${sess.reason})` : ""}.`,
       };
     } catch (err) {
-      if (localGen !== gen || err?.stale || err?.locked || err?.status === 401 || err?.status === 403) return;
+      if (localGen !== gen || reqEpoch !== statusEpoch || err?.aborted || err?.stale || err?.locked || err?.status === 401 || err?.status === 403) return;
       feedback = { tone: "bad", text: `Kontrola ${bk} zlyhala: ${err?.message || "chyba"}` };
     } finally {
       if (localGen === gen && isUnlocked()) {
         if (busyAction === actionKey) busyAction = null;
-        notify();
+        if (reqEpoch === statusEpoch) notify();
       }
     }
   }
@@ -1115,6 +1186,8 @@ export function createPilotController({
     const bk = normalizeBookmakerSlug(bookmaker);
     if (!bk || !isUnlocked()) return;
     const localGen = gen;
+    const reqEpoch = ++statusEpoch;
+    abortPendingStatusRefresh();
     const actionKey = `session:${bk}`;
     confirmModal = null;
     syncOverlays({ detail: false, confirm: true, lightbox: false });
@@ -1123,20 +1196,20 @@ export function createPilotController({
     notify();
     try {
       const data = await pilotRequest("POST", PILOT_ENDPOINTS.sessionLogout(bk), { body: {} });
-      if (localGen !== gen || !isUnlocked()) return;
+      if (localGen !== gen || reqEpoch !== statusEpoch || !isUnlocked()) return;
       delete vncActive[bk];
       if (!applyStatusPayload(data)) {
-        await refreshStatus({ silent: true });
+        await refreshStatus({ silent: true, expectedEpoch: reqEpoch });
       }
-      if (localGen !== gen || !isUnlocked()) return;
+      if (localGen !== gen || reqEpoch !== statusEpoch || !isUnlocked()) return;
       feedback = { tone: "ok", text: `Účet ${bk} bol odhlásený, cookies vymazané a mikro-pilot je OFF.` };
     } catch (err) {
-      if (localGen !== gen || err?.stale || err?.locked || err?.status === 401 || err?.status === 403) return;
+      if (localGen !== gen || reqEpoch !== statusEpoch || err?.aborted || err?.stale || err?.locked || err?.status === 401 || err?.status === 403) return;
       feedback = { tone: "bad", text: `Odhlásenie ${bk} zlyhalo: ${err?.message || "chyba"}` };
     } finally {
       if (localGen === gen && isUnlocked()) {
         if (busyAction === actionKey) busyAction = null;
-        notify();
+        if (reqEpoch === statusEpoch) notify();
       }
     }
   }
@@ -1169,6 +1242,8 @@ export function createPilotController({
   async function updatePilotConfig(patch, okMessage, actionKey = "config") {
     if (!isUnlocked() || busyAction) return;
     const localGen = gen;
+    const reqEpoch = ++statusEpoch;
+    abortPendingStatusRefresh();
     confirmModal = null;
     syncOverlays({ detail: false, confirm: true, lightbox: false });
     busyAction = actionKey;
@@ -1176,19 +1251,19 @@ export function createPilotController({
     notify();
     try {
       const data = await pilotRequest("POST", PILOT_ENDPOINTS.config, { body: patch });
-      if (localGen !== gen || !isUnlocked()) return;
+      if (localGen !== gen || reqEpoch !== statusEpoch || !isUnlocked()) return;
       if (!applyStatusPayload(data)) {
-        await refreshStatus({ silent: true });
+        await refreshStatus({ silent: true, expectedEpoch: reqEpoch });
       }
-      if (localGen !== gen || !isUnlocked()) return;
+      if (localGen !== gen || reqEpoch !== statusEpoch || !isUnlocked()) return;
       feedback = { tone: "ok", text: okMessage };
     } catch (err) {
-      if (localGen !== gen || err?.stale || err?.locked || err?.status === 401 || err?.status === 403) return;
+      if (localGen !== gen || reqEpoch !== statusEpoch || err?.aborted || err?.stale || err?.locked || err?.status === 401 || err?.status === 403) return;
       feedback = { tone: "bad", text: `Zmena nastavenia zlyhala: ${err?.message || "chyba"}` };
     } finally {
       if (localGen === gen && isUnlocked()) {
         if (busyAction === actionKey) busyAction = null;
-        notify();
+        if (reqEpoch === statusEpoch) notify();
       }
     }
   }
@@ -1196,6 +1271,8 @@ export function createPilotController({
   async function triggerEmergencyStop() {
     if (!isUnlocked() || busyAction === "emergency-stop") return;
     const localGen = gen;
+    const reqEpoch = ++statusEpoch;
+    abortPendingStatusRefresh();
     confirmModal = null;
     syncOverlays({ detail: false, confirm: true, lightbox: false });
     busyAction = "emergency-stop";
@@ -1203,19 +1280,19 @@ export function createPilotController({
     notify();
     try {
       const data = await pilotRequest("POST", PILOT_ENDPOINTS.emergencyStop, { body: {} });
-      if (localGen !== gen || !isUnlocked()) return;
+      if (localGen !== gen || reqEpoch !== statusEpoch || !isUnlocked()) return;
       if (!applyStatusPayload(data)) {
-        await refreshStatus({ silent: true });
+        await refreshStatus({ silent: true, expectedEpoch: reqEpoch });
       }
-      if (localGen !== gen || !isUnlocked()) return;
+      if (localGen !== gen || reqEpoch !== statusEpoch || !isUnlocked()) return;
       feedback = { tone: "bad", text: "NÚDZOVÝ STOP aktivovaný — mikro-pilot je okamžite vypnutý." };
     } catch (err) {
-      if (localGen !== gen || err?.stale || err?.locked || err?.status === 401 || err?.status === 403) return;
+      if (localGen !== gen || reqEpoch !== statusEpoch || err?.aborted || err?.stale || err?.locked || err?.status === 401 || err?.status === 403) return;
       feedback = { tone: "bad", text: `NÚDZOVÝ STOP zlyhal: ${err?.message || "chyba siete"}` };
     } finally {
       if (localGen === gen && isUnlocked()) {
         if (busyAction === "emergency-stop") busyAction = null;
-        notify();
+        if (reqEpoch === statusEpoch) notify();
       }
     }
   }
@@ -1263,6 +1340,7 @@ export function createPilotController({
     }
     if (lightbox && lightbox.url === reqUrl) {
       lightbox.objectUrl = entry?.objectUrl || null;
+      lightbox.error = entry?.state === "error";
       syncOverlays({ detail: false, confirm: false, lightbox: true });
     }
   }
@@ -1384,6 +1462,7 @@ export function createPilotController({
     lightbox = {
       url: reqUrl,
       objectUrl: entry?.objectUrl || null,
+      error: entry?.state === "error",
       caption: [stepCaption, shot.label, shot.filename].filter(Boolean).join(" · "),
       zoomed: false,
     };
@@ -1532,6 +1611,10 @@ export function createPilotController({
                         h("div", { class: "p-pl-step-left" },
                           h("span", { class: "p-pl-step-seq" }, `#${String(st.seq).padStart(2, "0")}`),
                           h("span", { class: "p-pl-step-time" }, st.tsText),
+                          st.legLabel ? h("span", {
+                            class: `pill ${st.leg === "STORNO" ? "warn" : ""}`.trim(),
+                            "data-step-leg": st.leg,
+                          }, st.legLabel) : null,
                           st.bookmaker ? bookBadge(st.bookmaker, { size: "sm" }) : null,
                           h("span", { class: "p-pl-step-action" }, st.actionLabel)),
                         h("span", { class: `pill ${st.outcomeTone}` }, st.outcomeLabel)),
@@ -1600,7 +1683,12 @@ export function createPilotController({
             alt: lb.caption,
             onclick: toggleZoom,
           })
-          : h("div", { class: "p-bt-panel muted" }, "Načítavam snímku…")));
+          : lb.error
+            ? h("div", { class: "p-bt-panel", role: "alert", "data-pilot-lightbox-error": "true" },
+              h("div", { class: "banner bad" },
+                ico("warn", { size: 16 }),
+                h("span", "Snímku obrazovky sa nepodarilo načítať.")))
+            : h("div", { class: "p-bt-panel muted" }, "Načítavam snímku…")));
   }
 
   function syncOverlays({ detail = true, confirm = true, lightbox: syncLightbox = true } = {}) {
@@ -1638,15 +1726,16 @@ export function createPilotController({
 
   function triggerCopyFeedback(key, text) {
     return async () => {
+      const localGen = gen;
       const ok = await copyTextToClipboard(text);
-      if (!ok) return;
+      if (!ok || localGen !== gen || !isUnlocked()) return;
       clearTimeout(copiedTimers[key]);
       copiedFlag[key] = true;
       notify();
       copiedTimers[key] = setTimeout(() => {
         delete copiedFlag[key];
         delete copiedTimers[key];
-        notify();
+        if (localGen === gen && isUnlocked()) notify();
       }, 2500);
       copiedTimers[key]?.unref?.();
     };
@@ -1656,20 +1745,27 @@ export function createPilotController({
     const sess = status?.sessions?.[bk] || normalizeSessionEntry(bk, null);
     const activeVnc = vncActive[bk] || (sess.vncLoginActive ? (sess.vnc || resolveVncInfo(null)) : null);
     const isBusy = busyAction === `session:${bk}` || busyAction === "emergency-stop";
-    const cardTone = sess.state === "logged_in" ? "is-ok" : sess.state === "needs_attention" ? "is-warn" : "";
+    const cardTone = (sess.state === "needs_attention" || sess.sessionStale)
+      ? "is-warn"
+      : sess.state === "logged_in" ? "is-ok" : "";
 
     return h("article", {
       class: `p-pl-session-card ${cardTone}`.trim(),
       "data-pilot-session": bk,
       "data-session-status": sess.state,
+      "data-session-stale": sess.sessionStale ? "true" : "false",
     },
       h("div", { class: "p-pl-session-top" },
         h("div", { class: "p-pl-session-brand" },
           bookBadge(bk, { size: "sm" }),
           h("span", { class: "p-pl-session-name" }, bk)),
-        h("span", { class: `pill ${sess.pillTone}`, "data-session-label": sess.labelSk },
-          h("span", { class: `dot ${sess.dotTone}` }),
-          sess.labelSk)),
+        h("div", { class: "p-pl-session-pills" },
+          h("span", { class: `pill ${sess.pillTone}`, "data-session-label": sess.labelSk },
+            h("span", { class: `dot ${sess.dotTone}` }),
+            sess.labelSk),
+          sess.sessionStale
+            ? h("span", { class: "pill warn", "data-session-stale-badge": "true" }, "Zastaraná kontrola")
+            : null)),
       h("div", { class: "p-pl-session-meta" },
         h("div", { class: "p-pl-meta-cell" },
           h("span", { class: "p-pl-meta-lbl" }, "Posledná kontrola"),
@@ -1677,6 +1773,10 @@ export function createPilotController({
         h("div", { class: "p-pl-meta-cell" },
           h("span", { class: "p-pl-meta-lbl" }, "Zostatok účtu"),
           h("span", { class: "p-pl-meta-val num", "data-session-balance": "true" }, sess.balanceText))),
+      sess.sessionStale
+        ? h("div", { class: "p-pl-session-reason", "data-session-stale-hint": "true" },
+          "Kontrola relácie je zastaraná — over ju tlačidlom „Skontrolovať“.")
+        : null,
       sess.reason
         ? h("div", { class: "p-pl-session-reason" }, sess.reason)
         : null,
