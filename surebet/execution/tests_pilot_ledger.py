@@ -1,0 +1,1082 @@
+"""Offline test suite for `surebet.execution.pilot_ledger.PilotLedgerBridge`.
+
+Runs against real SQLite BetTracker v2 `Ledger` databases in private temp dirs
+(macOS `/private/tmp`-safe) and verifies `bettracker_journal.verify(db)` plus
+exact Fraction capital/stake/hold conservation after every transition.
+Zero network calls, zero production paths touched.
+"""
+from __future__ import annotations
+
+import json
+import sqlite3
+import tempfile
+import unittest
+from datetime import datetime
+from decimal import Decimal
+from fractions import Fraction
+from pathlib import Path
+from types import SimpleNamespace
+from zoneinfo import ZoneInfo
+
+from ..inspector.bettracker import Coordinator
+from ..inspector.redesign import bettracker_accounts as _bt_accounts
+from ..inspector.redesign import bettracker_attribution as _bt_attr
+from ..inspector.redesign import bettracker_journal as _bt_journal
+from ..inspector.redesign import bettracker_receipts as _bt_receipts
+from ..inspector.redesign.bettracker_schema import migrate
+from ..inspector.redesign.bettracker_store import BetError, Ledger
+from ..inspector.tests_bettracker_v2 import configure, request
+from .journal import BalanceDeltaInsufficientError, StornoConfirmationError
+from .pilot_ledger import (
+    PilotArbComplete,
+    PilotLedgerBridge,
+    PilotLedgerError,
+    PilotLeg2Unhedged,
+    PilotLegFill,
+    PilotManualRequired,
+    PilotStornoConfirmed,
+    PilotUncertainRecord,
+    canonical_bt_odds,
+    deterministic_pilot_uuid4,
+)
+
+TZ = ZoneInfo("Europe/Bratislava")
+T0_US = int(datetime(2026, 12, 16, 11, 0, 0, tzinfo=TZ).timestamp() * 1_000_000)
+
+
+def _private_tmpdir() -> tempfile.TemporaryDirectory:
+    base = "/private/tmp" if Path("/private/tmp").is_dir() else None
+    return tempfile.TemporaryDirectory(dir=base)
+
+
+def _db_fingerprint(db: sqlite3.Connection) -> tuple:
+    tables = ("accounts", "operations", "tickets", "holds", "attempts", "events", "entries", "payments", "reviews", "commands")
+    return tuple(
+        tuple(tuple(r) for r in db.execute(f"SELECT * FROM {t}").fetchall())
+        for t in tables
+    )
+
+
+def _assert_conservation(ledger: Ledger, acc_ids: list[str], label: str) -> None:
+    """Verify full BetTracker v2 integrity + exact Fraction capital/stake/hold invariants."""
+    with ledger.locked() as db:
+        assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok", label
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == [], label
+        _bt_journal.verify(db)
+        for acc in acc_ids:
+            raw = dict(db.execute(
+                "SELECT COALESCE(SUM(cash),0) cash, COALESCE(SUM(held),0) held,"
+                " COALESCE(SUM(open_cost),0) open_cost, COALESCE(SUM(turnover),0) turnover,"
+                " COALESCE(SUM(settled_cost),0) settled_cost, COALESCE(SUM(pnl),0) pnl"
+                " FROM entries WHERE account=?",
+                (acc,),
+            ).fetchone())
+            eff = _bt_accounts._sums(db, acc)
+            for col in ("cash", "held", "open_cost", "turnover", "settled_cost", "pnl"):
+                assert raw[col] == eff[col], f"[{label}] raw!=eff {col}: {raw[col]} != {eff[col]}"
+
+            cash_flows = db.execute(
+                "SELECT COALESCE(SUM(x.cash),0) FROM entries x JOIN events e ON e.seq=x.seq"
+                " WHERE x.account=? AND x.kind IN ('cash','adjust','legacy_opening')"
+                " AND e.reverses IS NULL AND NOT EXISTS(SELECT 1 FROM events r WHERE r.reverses=e.seq)",
+                (acc,),
+            ).fetchone()[0]
+            available = raw["cash"] - raw["held"]
+            lhs = Fraction(available + raw["held"] + raw["open_cost"], 100)
+            rhs = Fraction(cash_flows + raw["pnl"], 100)
+            assert lhs == rhs, f"[{label}] capital conservation broken: {lhs} != {rhs}"
+            assert raw["open_cost"] + raw["settled_cost"] == raw["turnover"], f"[{label}] stake conservation broken"
+
+            holds_sum = db.execute(
+                "SELECT COALESCE(SUM(h.amount),0) FROM holds h JOIN tickets t ON t.id=h.ticket WHERE t.account=?",
+                (acc,),
+            ).fetchone()[0]
+            assert raw["held"] == holds_sum and raw["held"] >= 0, f"[{label}] hold sync broken"
+
+            for trow in db.execute("SELECT * FROM tickets WHERE account=?", (acc,)).fetchall():
+                t = dict(trow)
+                ts = dict(db.execute(
+                    "SELECT COALESCE(SUM(held),0) h, COALESCE(SUM(open_cost),0) o,"
+                    " COALESCE(SUM(turnover),0) t, COALESCE(SUM(settled_cost),0) s"
+                    " FROM entries WHERE ticket=?",
+                    (t["id"],),
+                ).fetchone())
+                if t["submission"] == "accepted":
+                    assert ts["h"] == 0, f"[{label}] accepted ticket retains hold"
+                    decs = _bt_receipts.effective_decisions(db, t["id"])
+                    pending = sum(d["cost_minor"] for d in decs if not d["credited"])
+                    open_minor = ts["o"] - pending
+                    assert open_minor >= 0 and pending >= 0 and ts["s"] >= 0
+                    assert open_minor + pending + ts["s"] == t["accepted_minor"]
+
+
+class _Clock:
+    def __init__(self, start_us: int = T0_US) -> None:
+        self.us = start_us
+
+    def __call__(self) -> int:
+        return self.us
+
+    def advance_sec(self, seconds: int) -> int:
+        self.us += int(seconds) * 1_000_000
+        return self.us
+
+
+class PilotLedgerBridgeTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = _private_tmpdir()
+        self.root = Path(self._tmp.name)
+        self.root.chmod(0o700)
+        self.db_path = self.root / "bt_v2.db"
+        self.clock = _Clock(T0_US)
+        migrate(None, self.db_path, now=self.clock())
+        self.ledger = Ledger(self.db_path, now=self.clock)
+        self.fortuna_acc = configure(self.ledger, "fortuna", self.clock())
+        self.nike_acc = configure(self.ledger, "nike", self.clock())
+        self.acc_ids = [self.fortuna_acc, self.nike_acc]
+        self.bridge = PilotLedgerBridge(self.ledger)
+
+    def tearDown(self) -> None:
+        self.ledger.close()
+        self._tmp.cleanup()
+
+    def _account_row(self, acc_id: str) -> dict:
+        return next(a for a in self.ledger.read("overview")["accounts"] if a["id"] == acc_id)
+
+    def _leg1_fill(
+        self,
+        *,
+        attempt_id: str = "20261216-110000_a1b2c3d4",
+        ticket_id: str = "FT-2026-0001",
+        stake_cents: int = 700,
+        odds: Decimal = Decimal("2.20"),
+        unverified_override: bool = True,
+        capped: bool = False,
+    ) -> PilotLegFill:
+        t_sub = self.clock.advance_sec(1)
+        t_acc = self.clock.advance_sec(1)
+        return PilotLegFill(
+            audit_attempt_id=attempt_id,
+            bookmaker="FortunaSK",
+            ticket_id=ticket_id,
+            stake_cents=stake_cents,
+            odds=odds,
+            submitted_us=t_sub,
+            accepted_us=t_acc,
+            sport="soccer",
+            home="Slovan Bratislava",
+            away="Spartak Trnava",
+            canonical_market="totals_2.5",
+            outcome="over",
+            description="Over 2.5 gólov",
+            unverified_pilot_override=unverified_override,
+            unverified_override_reasons=("settlement_unverified",) if unverified_override else (),
+            fixture="ft-fx-101",
+            market_id="ft-mkt-ou25",
+            selection_id="ft-sel-over",
+            market_name="Počet gólov 2.5",
+            selection_name="Viac ako 2.5",
+            event_id="ev-slovan-trnava",
+            competition="Niké liga",
+            start=int(T0_US // 1_000_000) + 7200,
+            capped=capped,
+        )
+
+    def _leg2_fill(
+        self,
+        *,
+        attempt_id: str = "20261216-110000_a1b2c3d4",
+        ticket_id: str = "NK-2026-0001",
+        stake_cents: int = 800,
+        odds: Decimal = Decimal("1.98"),
+        unverified_override: bool = True,
+    ) -> PilotLegFill:
+        t_sub = self.clock.advance_sec(1)
+        t_acc = self.clock.advance_sec(1)
+        return PilotLegFill(
+            audit_attempt_id=attempt_id,
+            bookmaker="NikeSK",
+            ticket_id=ticket_id,
+            stake_cents=stake_cents,
+            odds=odds,
+            submitted_us=t_sub,
+            accepted_us=t_acc,
+            sport="soccer",
+            home="Slovan Bratislava",
+            away="Spartak Trnava",
+            canonical_market="totals_2.5",
+            outcome="under",
+            description="Under 2.5 gólov",
+            unverified_pilot_override=unverified_override,
+            fixture="nk-fx-202",
+            market_id="nk-mkt-ou25",
+            selection_id="nk-sel-under",
+            market_name="Počet gólov 2.5",
+            selection_name="Menej ako 2.5",
+            event_id="ev-slovan-trnava",
+            competition="Niké liga",
+            start=int(T0_US // 1_000_000) + 7200,
+        )
+
+    def test_helpers_canonical_odds_and_deterministic_uuid4(self) -> None:
+        self.assertEqual(canonical_bt_odds(Decimal("2.20")), "2.2")
+        self.assertEqual(canonical_bt_odds(Decimal("2.00")), "2")
+        self.assertEqual(canonical_bt_odds("1.950"), "1.95")
+        self.assertEqual(canonical_bt_odds(3), "3")
+        with self.assertRaises(TypeError):
+            canonical_bt_odds(2.20)  # type: ignore[arg-type]
+        with self.assertRaises(PilotLedgerError):
+            canonical_bt_odds(Decimal("1.00"))
+        u1 = deterministic_pilot_uuid4("att-1", "leg1_placed")
+        u2 = deterministic_pilot_uuid4("att-1", "leg1_placed")
+        u3 = deterministic_pilot_uuid4("att-1", "leg2_placed")
+        self.assertEqual(u1, u2)
+        self.assertNotEqual(u1, u3)
+        self.assertEqual(u1[14], "4")
+
+    def test_leg1_placed_and_complete_two_leg_arb(self) -> None:
+        fill1 = self._leg1_fill(stake_cents=700, odds=Decimal("2.20"), unverified_override=True)
+        r1 = self.bridge.record_leg1_placed(fill1)
+        self.assertEqual(r1.status, "leg1_placed")
+        self.assertEqual(r1.account_id, self.fortuna_acc)
+        self.assertEqual(r1.external_ticket_id, "FT-2026-0001")
+        self.assertEqual(r1.state, "all_accepted")
+        self.assertFalse(r1.duplicate)
+        _assert_conservation(self.ledger, self.acc_ids, "after_leg1")
+
+        # Verify Fortuna balance immediately decreased by 700c and open_cost = 700c
+        f_acc = self._account_row(self.fortuna_acc)
+        self.assertEqual(f_acc["cash"], 9300)
+        self.assertEqual(f_acc["open_cost"], 700)
+        self.assertEqual(f_acc["available"], 9300)
+
+        # Verify ticket metadata & pilot_meta audit event
+        op1 = self.ledger.read("operations", {"id": r1.op_id})["items"][0]
+        t1 = op1["tickets"][0]
+        self.assertEqual(t1["submission"], "accepted")
+        self.assertEqual(t1["result"], "open")
+        self.assertEqual(t1["external_id"], "FT-2026-0001")
+        self.assertEqual(t1["accepted_minor"], 700)
+        self.assertEqual(t1["accepted_odds"], "2.2")
+        self.assertIn("unverified_pilot_override=1", t1["native"]["conditions"])
+        self.assertIn(fill1.audit_attempt_id, t1["native"]["conditions"])
+
+        # Complete Leg 2 (NikeSK)
+        fill2 = self._leg2_fill(stake_cents=800, odds=Decimal("1.98"), unverified_override=True)
+        arb = PilotArbComplete(
+            audit_attempt_id=fill1.audit_attempt_id,
+            leg1_op_id=r1.op_id,
+            leg1_bt_ticket_id=r1.ticket_id,
+            leg1_ticket_id=fill1.ticket_id,
+            leg1_stake_cents=700,
+            leg1_odds=Decimal("2.20"),
+            leg2_fill=fill2,
+            guaranteed_net_profit_cents=40,
+            worst_payout_cents=1540,
+            roi_pct_str="2.66",
+            unverified_pilot_override=True,
+            daily_count=1,
+            daily_limit=3,
+        )
+        r2 = self.bridge.record_arb_complete(arb)
+        self.assertEqual(r2.status, "arb_complete")
+        self.assertEqual(r2.account_id, self.nike_acc)
+        self.assertEqual(r2.leg1_op_id, r1.op_id)
+        self.assertEqual(r2.state, "all_accepted")
+        self.assertFalse(r2.duplicate)
+        _assert_conservation(self.ledger, self.acc_ids, "after_leg2_complete")
+
+        # Verify parent link & pilot_arb_complete event
+        op2 = self.ledger.read("operations", {"id": r2.op_id})["items"][0]
+        self.assertEqual(op2["parent"], r1.op_id)
+        self.assertEqual(op2["tickets"][0]["external_id"], "NK-2026-0001")
+        self.assertEqual(op2["tickets"][0]["accepted_minor"], 800)
+
+        with self.ledger.locked() as db:
+            ev = db.execute(
+                "SELECT data FROM events WHERE kind='pilot_arb_complete' AND op=?",
+                (r2.op_id,),
+            ).fetchone()
+            self.assertIsNotNone(ev)
+            data = json.loads(ev["data"])
+            self.assertEqual(data["leg1_external_id"], "FT-2026-0001")
+            self.assertEqual(data["leg2_external_id"], "NK-2026-0001")
+            self.assertEqual(data["guaranteed_net_profit_cents"], 40)
+            self.assertEqual(data["total_stake_cents"], 1500)
+            self.assertTrue(data["unverified_pilot_override"])
+
+        # Daily summary immediately reflects both accepted legs & 15.00 EUR turnover
+        daily = self.ledger.read("daily")
+        self.assertEqual(daily["placed_vs_limit"]["count"], 2)
+        self.assertEqual(daily["placed_vs_limit"]["turnover_cents"], 1500)
+        self.assertEqual(daily["totals_by_currency"][0]["turnover_minor"], 1500)
+
+        # Idempotent replay of record_arb_complete -> duplicate=True, 0 DB diff
+        with self.ledger.locked() as db:
+            fp_arb = _db_fingerprint(db)
+        r2_dup = self.bridge.record_arb_complete(arb)
+        self.assertTrue(r2_dup.duplicate)
+        self.assertEqual(r2_dup.op_id, r2.op_id)
+        self.assertEqual(r2_dup.ticket_id, r2.ticket_id)
+        with self.ledger.locked() as db:
+            self.assertEqual(_db_fingerprint(db), fp_arb)
+
+        # Mutated replay of record_arb_complete -> 409 idempotency_conflict, 0 DB diff
+        mutated_fill2 = PilotLegFill(**{**fill2.__dict__, "stake_cents": 900})
+        mutated_arb = PilotArbComplete(**{**arb.__dict__, "leg2_fill": mutated_fill2})
+        with self.assertRaises(BetError) as ctx:
+            self.bridge.record_arb_complete(mutated_arb)
+        self.assertEqual(ctx.exception.code, "idempotency_conflict")
+        with self.ledger.locked() as db:
+            self.assertEqual(_db_fingerprint(db), fp_arb)
+
+    def test_capped_fractional_cent_leg1_and_idempotent_retry_across_version_bumps(self) -> None:
+        fill1 = self._leg1_fill(
+            attempt_id="20261216-110500_cap001",
+            ticket_id="FT-CAP-413",
+            stake_cents=413,  # non-whole-euro capped fill (4.13 EUR)
+            odds=Decimal("2.15"),
+            unverified_override=False,
+            capped=True,
+        )
+        r1 = self.bridge.record_leg1_placed(fill1)
+        self.assertEqual(r1.status, "leg1_placed")
+        self.assertFalse(r1.duplicate)
+
+        # Bump Fortuna account version via an unrelated deposit before retrying record_leg1_placed
+        self.clock.advance_sec(5)
+        f_ver = self._account_row(self.fortuna_acc)["version"]
+        self.ledger.apply(
+            "owner",
+            request(
+                "cash",
+                dict(
+                    account=self.fortuna_acc,
+                    kind="deposit",
+                    amount_minor=500,
+                    effective_us=self.clock(),
+                    evidence=dict(type="account_statement", reference="dep-bump-1", at_us=self.clock()),
+                ),
+                accounts={self.fortuna_acc: f_ver},
+            ),
+        )
+        with self.ledger.locked() as db:
+            fp_before = _db_fingerprint(db)
+
+        # Retrying exact same fill1 must succeed as duplicate=True with ZERO DB diff
+        r1_dup = self.bridge.record_leg1_placed(fill1)
+        self.assertTrue(r1_dup.duplicate)
+        self.assertEqual(r1_dup.op_id, r1.op_id)
+        self.assertEqual(r1_dup.ticket_id, r1.ticket_id)
+        with self.ledger.locked() as db:
+            self.assertEqual(_db_fingerprint(db), fp_before)
+
+        # Mutated payload for same audit_attempt_id must raise 409 idempotency_conflict with ZERO DB diff
+        mutated = PilotLegFill(**{**fill1.__dict__, "stake_cents": 500})
+        with self.assertRaises(BetError) as ctx:
+            self.bridge.record_leg1_placed(mutated)
+        self.assertEqual(ctx.exception.code, "idempotency_conflict")
+        with self.ledger.locked() as db:
+            self.assertEqual(_db_fingerprint(db), fp_before)
+        _assert_conservation(self.ledger, self.acc_ids, "after_capped_idempotency")
+
+    def test_storno_dual_proof_confirmed_and_adversarial_rejection(self) -> None:
+        fill1 = self._leg1_fill(attempt_id="20261216-111000_storno1", ticket_id="FT-ST-999", stake_cents=700)
+        r1 = self.bridge.record_leg1_placed(fill1)
+        t_cancel = self.clock.advance_sec(15)
+        t_refund = self.clock.advance_sec(2)
+
+        with self.ledger.locked() as db:
+            fp_before = _db_fingerprint(db)
+
+        # 1) Balance-delta-only label MUST be rejected with BalanceDeltaInsufficientError (0 DB diff)
+        with self.assertRaises(BalanceDeltaInsufficientError):
+            self.bridge.record_leg1_storno_confirmed(PilotStornoConfirmed(
+                audit_attempt_id=fill1.audit_attempt_id,
+                leg1_op_id=r1.op_id,
+                leg1_bt_ticket_id=r1.ticket_id,
+                leg1_ticket_id=fill1.ticket_id,
+                bookmaker="FortunaSK",
+                refunded_cents=700,
+                cancelled_us=t_cancel,
+                refunded_us=t_refund,
+                cancellation_ref="FORTUNA-CANCEL-999",
+                ledger_refund_ref="balance_delta",
+            ))
+
+        # 2) Duplicate cancellation_ref == ledger_refund_ref MUST be rejected
+        with self.assertRaises(StornoConfirmationError):
+            self.bridge.record_leg1_storno_confirmed(PilotStornoConfirmed(
+                audit_attempt_id=fill1.audit_attempt_id,
+                leg1_op_id=r1.op_id,
+                leg1_bt_ticket_id=r1.ticket_id,
+                leg1_ticket_id=fill1.ticket_id,
+                bookmaker="FortunaSK",
+                refunded_cents=700,
+                cancelled_us=t_cancel,
+                refunded_us=t_refund,
+                cancellation_ref="SAME-REF-1",
+                ledger_refund_ref="same-ref-1",
+            ))
+
+        # 3) Mismatched refunded_cents MUST be rejected
+        with self.assertRaises(StornoConfirmationError):
+            self.bridge.record_leg1_storno_confirmed(PilotStornoConfirmed(
+                audit_attempt_id=fill1.audit_attempt_id,
+                leg1_op_id=r1.op_id,
+                leg1_bt_ticket_id=r1.ticket_id,
+                leg1_ticket_id=fill1.ticket_id,
+                bookmaker="FortunaSK",
+                refunded_cents=699,
+                cancelled_us=t_cancel,
+                refunded_us=t_refund,
+                cancellation_ref="FORTUNA-CANCEL-999",
+                ledger_refund_ref="FORTUNA-LEDGER-REFUND-999",
+            ))
+
+        # 4) Weak attestation evidence MUST be rejected
+        with self.assertRaises(PilotLedgerError):
+            self.bridge.record_leg1_storno_confirmed(PilotStornoConfirmed(
+                audit_attempt_id=fill1.audit_attempt_id,
+                leg1_op_id=r1.op_id,
+                leg1_bt_ticket_id=r1.ticket_id,
+                leg1_ticket_id=fill1.ticket_id,
+                bookmaker="FortunaSK",
+                refunded_cents=700,
+                cancelled_us=t_cancel,
+                refunded_us=t_refund,
+                cancellation_ref="FORTUNA-CANCEL-999",
+                ledger_refund_ref="FORTUNA-LEDGER-REFUND-999",
+                cancellation_evidence_type="operator_attestation",
+            ))
+
+        with self.ledger.locked() as db:
+            self.assertEqual(_db_fingerprint(db), fp_before)
+
+        # 5) Valid dual-proof storno -> cancelled + fully_refunded + cash restored + pnl == 0
+        storno_req = PilotStornoConfirmed(
+            audit_attempt_id=fill1.audit_attempt_id,
+            leg1_op_id=r1.op_id,
+            leg1_bt_ticket_id=r1.ticket_id,
+            leg1_ticket_id=fill1.ticket_id,
+            bookmaker="FortunaSK",
+            refunded_cents=700,
+            cancelled_us=t_cancel,
+            refunded_us=t_refund,
+            cancellation_ref="FORTUNA-CANCEL-999",
+            ledger_refund_ref="FORTUNA-LEDGER-REFUND-999",
+        )
+        res = self.bridge.record_leg1_storno_confirmed(storno_req)
+        self.assertEqual(res.status, "storno_confirmed")
+        self.assertEqual(res.state, "fully_refunded")
+        self.assertIsNotNone(res.decision_seq)
+        self.assertIsNotNone(res.credit_seq)
+        self.assertFalse(res.duplicate)
+        _assert_conservation(self.ledger, self.acc_ids, "after_storno_confirmed")
+
+        f_acc = self._account_row(self.fortuna_acc)
+        self.assertEqual(f_acc["cash"], 10000)
+        self.assertEqual(f_acc["open_cost"], 0)
+        self.assertEqual(f_acc["available"], 10000)
+
+        op = self.ledger.read("operations", {"id": r1.op_id})["items"][0]
+        self.assertEqual(op["state"], "fully_refunded")
+        self.assertEqual(op["tickets"][0]["result"], "cancelled")
+        self.assertEqual(op["tickets"][0]["open_minor"], 0)
+        self.assertEqual(op["tickets"][0]["pnl"], 0)
+
+        # Idempotent replay of storno confirmation -> duplicate=True, 0 DB diff
+        with self.ledger.locked() as db:
+            fp_after = _db_fingerprint(db)
+        res_dup = self.bridge.record_leg1_storno_confirmed(storno_req)
+        self.assertTrue(res_dup.duplicate)
+        self.assertEqual(res_dup.decision_seq, res.decision_seq)
+        self.assertEqual(res_dup.credit_seq, res.credit_seq)
+        with self.ledger.locked() as db:
+            self.assertEqual(_db_fingerprint(db), fp_after)
+
+    def test_submit_uncertain_leg1_and_leg2(self) -> None:
+        # Leg 1 submit UNCERTAIN -> unknown ticket + hold + critical Action Center item
+        t_eff = self.clock.advance_sec(5)
+        u1 = self.bridge.record_submit_uncertain(PilotUncertainRecord(
+            audit_attempt_id="20261216-112000_unc1",
+            bookmaker="FortunaSK",
+            phase="LEG1",
+            stake_cents=700,
+            effective_us=t_eff,
+            submitted_us=t_eff - 500_000,
+            reason="submit timeout before receipt confirmation",
+            sport="tennis",
+            home="Alcaraz",
+            away="Sinner",
+            canonical_market="h2h",
+            outcome="home",
+            description="Alcaraz win",
+            unverified_pilot_override=True,
+        ))
+        self.assertEqual(u1.status, "submit_uncertain")
+        self.assertEqual(u1.state, "submission_unknown")
+        self.assertIsNotNone(u1.review_id)
+        _assert_conservation(self.ledger, self.acc_ids, "after_leg1_uncertain")
+
+        f_acc = self._account_row(self.fortuna_acc)
+        self.assertEqual(f_acc["held"], 700)
+        self.assertEqual(f_acc["available"], 9300)
+
+        actions = self.ledger.read("actions")
+        item = next(i for i in actions["items"] if i["ticket_id"] == u1.ticket_id)
+        self.assertEqual(item["severity"], "critical")
+        self.assertFalse(item["auto_retry_allowed"])
+
+        # Leg 1 placed, then Leg 2 submit UNCERTAIN linked via parent=leg1_op_id
+        fill1 = self._leg1_fill(attempt_id="20261216-112500_unc2", ticket_id="FT-OK-2", stake_cents=600)
+        r1 = self.bridge.record_leg1_placed(fill1)
+        t_eff2 = self.clock.advance_sec(3)
+        u2 = self.bridge.record_submit_uncertain(PilotUncertainRecord(
+            audit_attempt_id=fill1.audit_attempt_id,
+            bookmaker="NikeSK",
+            phase="LEG2",
+            stake_cents=900,
+            effective_us=t_eff2,
+            reason="nike network drop mid-submit",
+            sport="soccer",
+            home="Slovan Bratislava",
+            away="Spartak Trnava",
+            canonical_market="totals_2.5",
+            outcome="under",
+            description="Under 2.5",
+            leg1_op_id=r1.op_id,
+        ))
+        self.assertEqual(u2.state, "submission_unknown")
+        op2 = self.ledger.read("operations", {"id": u2.op_id})["items"][0]
+        self.assertEqual(op2["parent"], r1.op_id)
+        self.assertEqual(self._account_row(self.nike_acc)["held"], 900)
+        _assert_conservation(self.ledger, self.acc_ids, "after_leg2_uncertain")
+
+    def test_storno_failed_needs_manual_preserves_open_exposure_and_flags_action_center(self) -> None:
+        fill1 = self._leg1_fill(attempt_id="20261216-113000_fail1", ticket_id="FT-FAIL-77", stake_cents=700)
+        r1 = self.bridge.record_leg1_placed(fill1)
+        t_fail = self.clock.advance_sec(45)
+        deadline_us = fill1.accepted_us + 600 * 1_000_000
+
+        req = PilotManualRequired(
+            audit_attempt_id=fill1.audit_attempt_id,
+            leg1_op_id=r1.op_id,
+            leg1_bt_ticket_id=r1.ticket_id,
+            leg1_ticket_id=fill1.ticket_id,
+            bookmaker="FortunaSK",
+            status="STORNO_FAILED",
+            reason="Fortuna storno button unavailable after odds suspension",
+            effective_us=t_fail,
+            remaining_storno_sec=555,
+            storno_deadline_us=deadline_us,
+            unverified_pilot_override=True,
+        )
+        mres = self.bridge.record_needs_manual(req)
+        self.assertEqual(mres.status, "needs_manual")
+        self.assertEqual(mres.state, "recovery_required")
+        self.assertIsNotNone(mres.review_id)
+        self.assertFalse(mres.duplicate)
+        _assert_conservation(self.ledger, self.acc_ids, "after_storno_failed_needs_manual")
+
+        # Open exposure on Leg 1 is strictly preserved (NOT cleared!)
+        op = self.ledger.read("operations", {"id": r1.op_id})["items"][0]
+        self.assertEqual(op["state"], "recovery_required")
+        self.assertEqual(op["tickets"][0]["submission"], "accepted")
+        self.assertEqual(op["tickets"][0]["result"], "open")
+        self.assertEqual(op["tickets"][0]["open_minor"], 700)
+        self.assertEqual(self._account_row(self.fortuna_acc)["open_cost"], 700)
+
+        # Action Center immediately shows critical recovery item with due_us & auto_retry_allowed=False
+        actions = self.ledger.read("actions")
+        item = next(i for i in actions["items"] if i["review_id"] == mres.review_id)
+        self.assertEqual(item["severity"], "critical")
+        self.assertEqual(item["reason"], "recovery_required")
+        self.assertEqual(item["due_us"], deadline_us)
+        self.assertFalse(item["auto_retry_allowed"])
+
+        # Attribution MUST NOT emit final P/L while recovery_required review is open
+        with self.ledger.locked() as db:
+            attr = _bt_attr.attribution_report(db, {"op": r1.op_id}, self.clock())
+        self.assertEqual(attr["items"][0]["status"], "unsettled")
+        self.assertIsNone(attr["items"][0]["final_pnl_minor"])
+
+        # Idempotent replay of record_needs_manual -> duplicate=True, 0 DB diff
+        with self.ledger.locked() as db:
+            fp = _db_fingerprint(db)
+        mres_dup = self.bridge.record_needs_manual(req)
+        self.assertTrue(mres_dup.duplicate)
+        self.assertEqual(mres_dup.review_id, mres.review_id)
+        with self.ledger.locked() as db:
+            self.assertEqual(_db_fingerprint(db), fp)
+
+        # Operator can later resolve the review via standard BetTracker v2 resolve_review command
+        self.clock.advance_sec(10)
+        op_now = self.ledger.read("operations", {"id": r1.op_id})["items"][0]
+        t_now = op_now["tickets"][0]
+        f_now = self._account_row(self.fortuna_acc)
+        ctl_ver = self.ledger.read("overview")["control"]
+        self.ledger.apply(
+            "owner",
+            request(
+                "resolve_review",
+                dict(
+                    review=mres.review_id,
+                    reason="manually hedged by owner",
+                    evidence=dict(type="operator_receipt", reference="manual-hedge-1", at_us=self.clock()),
+                ),
+                control=ctl_ver,
+                op=op_now["version"],
+                ticket=t_now["version"],
+                accounts={self.fortuna_acc: f_now["version"]},
+            ),
+        )
+        _assert_conservation(self.ledger, self.acc_ids, "after_manual_resolve_review")
+
+    def test_coordinator_wrapper_and_fail_closed_validation(self) -> None:
+        # Coordinator unwrap works identically
+        coord = Coordinator(self.ledger, SimpleNamespace(), self.root / "scanner.json", lambda: (200, {}), lambda: self.clock() / 1e6)
+        bridge_via_coord = PilotLedgerBridge(
+            coord,
+            account_ids={"FortunaSK": self.fortuna_acc, "NikeSK": self.nike_acc},
+        )
+        fill1 = self._leg1_fill(attempt_id="20261216-114000_coord1", ticket_id="FT-COORD-1", stake_cents=500)
+        r1 = bridge_via_coord.record_leg1_placed(fill1)
+        self.assertEqual(r1.status, "leg1_placed")
+        _assert_conservation(self.ledger, self.acc_ids, "after_coordinator_write")
+
+        # Unsupported bookmaker rejected
+        with self.assertRaises(PilotLedgerError):
+            self.bridge.resolve_account_id("Stake")
+        # Leg 1 must be FortunaSK
+        bad_leg1 = PilotLegFill(**{**fill1.__dict__, "bookmaker": "NikeSK", "audit_attempt_id": "att-bad-bk"})
+        with self.assertRaises(PilotLedgerError):
+            self.bridge.record_leg1_placed(bad_leg1)
+        # Sensitive token in ticket_id rejected
+        bad_tid = PilotLegFill(**{**fill1.__dict__, "ticket_id": "token=secret123", "audit_attempt_id": "att-bad-tid"})
+        with self.assertRaises(PilotLedgerError):
+            self.bridge.record_leg1_placed(bad_tid)
+        # Ambiguous multiple EUR accounts fail-closed when account_ids not passed
+        self.clock.advance_sec(2)
+        acc_b_id = self.ledger.apply(
+            "owner",
+            request(
+                "account",
+                dict(book="fortuna", alias="B", currency="EUR", scale=2),
+                control=self.ledger.read("overview")["control"],
+            ),
+        )["detail"]["account"]
+        ev_b = dict(type="account_statement", reference="open-b", at_us=self.clock())
+        for act_name, act_data in (
+            ("cash", dict(kind="opening", amount_minor=10000, effective_us=self.clock(), evidence=ev_b)),
+            ("reconcile", dict(statement_minor=10000, observed_us=self.clock(), evidence=ev_b, reason="init")),
+            ("account_status", dict(status="active", reason="second account", evidence=ev_b)),
+        ):
+            ov = self.ledger.read("overview")
+            acc_b = next(a for a in ov["accounts"] if a["id"] == acc_b_id)
+            self.ledger.apply(
+                "owner",
+                request(act_name, dict(act_data, account=acc_b_id), control=ov["control"], accounts={acc_b_id: acc_b["version"]}),
+            )
+        with self.assertRaises(PilotLedgerError) as ctx:
+            self.bridge.resolve_account_id("FortunaSK")
+        self.assertEqual(ctx.exception.code, "ambiguous_account")
+
+    def test_dict_payload_coercion_and_mapping_result_access(self) -> None:
+        t1_sec = self.clock.advance_sec(2) / 1_000_000.0
+        r1 = self.bridge.record_leg1_placed({
+            "attempt_id": "20261216-115000_dict1",
+            "bookmaker": "FortunaSK",
+            "ticket_id": "FT-DICT-1",
+            "accepted_cents": 700,
+            "accepted_odds": Decimal("2.10"),
+            "accepted_at": t1_sec,
+            "sport": "soccer",
+            "home": "Team A",
+            "away": "Team B",
+            "market": "h2h",
+            "selection": "home",
+            "unverified_pilot_override": True,
+        })
+        self.assertEqual(r1["op_id"], r1.op_id)
+        self.assertEqual(r1.get("ticket_id"), r1.ticket_id)
+        self.assertEqual(r1["status"], "leg1_placed")
+
+        t2_sec = self.clock.advance_sec(2) / 1_000_000.0
+        r2 = self.bridge.record_arb_complete({
+            "attempt_id": "20261216-115000_dict1",
+            "leg1_op_id": r1["op_id"],
+            "leg1_bt_ticket_id": r1["ticket_id"],
+            "leg1_ticket_id": "FT-DICT-1",
+            "leg1_stake_cents": 700,
+            "leg1_odds": Decimal("2.10"),
+            "leg2_fill": {
+                "attempt_id": "20261216-115000_dict1",
+                "bookmaker": "NikeSK",
+                "ticket_id": "NK-DICT-1",
+                "stake_cents": 800,
+                "odds": Decimal("2.00"),
+                "accepted_at": t2_sec,
+                "sport": "soccer",
+                "home": "Team A",
+                "away": "Team B",
+                "market": "h2h",
+                "selection": "away",
+            },
+            "guaranteed_net_profit_cents": 70,
+            "unverified_pilot_override": True,
+        })
+        self.assertEqual(r2["status"], "arb_complete")
+        self.assertEqual(r2["leg1_op_id"], r1["op_id"])
+        _assert_conservation(self.ledger, self.acc_ids, "after_dict_coercion")
+
+    def test_verifier_p1_p2_adversarial_regressions(self) -> None:
+        """Regression tests for verifier #18 P1-1, P1-2, P1-3, P2-1."""
+        fill1 = self._leg1_fill(attempt_id="20261216-115500_adv1", ticket_id="FT-ADV-1", stake_cents=700)
+        r1 = self.bridge.record_leg1_placed(fill1)
+        t_cancel = self.clock.advance_sec(10)
+        t_refund = self.clock.advance_sec(2)
+
+        with self.ledger.locked() as db:
+            fp_before = _db_fingerprint(db)
+
+        # P1-1a: Storno with wrong bookmaker ("NikeSK") for FortunaSK ticket MUST raise StornoConfirmationError
+        with self.assertRaises(StornoConfirmationError):
+            self.bridge.record_leg1_storno_confirmed(PilotStornoConfirmed(
+                audit_attempt_id=fill1.audit_attempt_id,
+                leg1_op_id=r1.op_id,
+                leg1_bt_ticket_id=r1.ticket_id,
+                leg1_ticket_id=fill1.ticket_id,
+                bookmaker="NikeSK",
+                refunded_cents=700,
+                cancelled_us=t_cancel,
+                refunded_us=t_refund,
+                cancellation_ref="FORTUNA-C-1",
+                ledger_refund_ref="FORTUNA-L-1",
+            ))
+
+        # P1-1b: balance_delta in evidence_type MUST raise BalanceDeltaInsufficientError
+        for kw in (
+            {"cancellation_evidence_type": "balance_delta"},
+            {"ledger_evidence_type": "balance_delta"},
+            {"ledger_evidence_type": "wallet_delta"},
+        ):
+            with self.assertRaises(BalanceDeltaInsufficientError):
+                self.bridge.record_leg1_storno_confirmed(PilotStornoConfirmed(
+                    audit_attempt_id=fill1.audit_attempt_id,
+                    leg1_op_id=r1.op_id,
+                    leg1_bt_ticket_id=r1.ticket_id,
+                    leg1_ticket_id=fill1.ticket_id,
+                    bookmaker="FortunaSK",
+                    refunded_cents=700,
+                    cancelled_us=t_cancel,
+                    refunded_us=t_refund,
+                    cancellation_ref="FORTUNA-C-1",
+                    ledger_refund_ref="FORTUNA-L-1",
+                    **kw,
+                ))
+
+        # P1-2a: record_needs_manual with wrong bookmaker or wrong leg1_ticket_id MUST fail
+        with self.assertRaises(PilotLedgerError):
+            self.bridge.record_needs_manual(PilotManualRequired(
+                audit_attempt_id=fill1.audit_attempt_id,
+                leg1_op_id=r1.op_id,
+                leg1_bt_ticket_id=r1.ticket_id,
+                leg1_ticket_id=fill1.ticket_id,
+                bookmaker="NikeSK",
+                status="STORNO_FAILED",
+                reason="wrong book",
+                effective_us=t_cancel,
+            ))
+        with self.assertRaises(PilotLedgerError) as ctx_tid:
+            self.bridge.record_needs_manual(PilotManualRequired(
+                audit_attempt_id=fill1.audit_attempt_id,
+                leg1_op_id=r1.op_id,
+                leg1_bt_ticket_id=r1.ticket_id,
+                leg1_ticket_id="FT-BOGUS-999",
+                bookmaker="FortunaSK",
+                status="STORNO_FAILED",
+                reason="wrong external id",
+                effective_us=t_cancel,
+            ))
+        self.assertEqual(ctx_tid.exception.code, "ticket_mismatch")
+
+        # P2-1a: record_submit_uncertain enforces LEG1->FortunaSK and LEG2->NikeSK
+        with self.assertRaises(PilotLedgerError) as ctx_ph:
+            self.bridge.record_submit_uncertain(PilotUncertainRecord(
+                audit_attempt_id="20261216-115501_badph",
+                bookmaker="NikeSK",
+                phase="LEG1",
+                stake_cents=700,
+                effective_us=t_cancel,
+                reason="wrong phase book",
+            ))
+        self.assertEqual(ctx_ph.exception.code, "invalid_phase_bookmaker")
+
+        # P2-1b: record_arb_complete rejects leg1_stake_cents mismatch
+        fill2_bad = self._leg2_fill(attempt_id=fill1.audit_attempt_id, ticket_id="NK-BAD-1", stake_cents=800)
+        with self.assertRaises(PilotLedgerError) as ctx_st:
+            self.bridge.record_arb_complete(PilotArbComplete(
+                audit_attempt_id=fill1.audit_attempt_id,
+                leg1_op_id=r1.op_id,
+                leg1_bt_ticket_id=r1.ticket_id,
+                leg1_ticket_id=fill1.ticket_id,
+                leg1_stake_cents=600,  # ledger has 700!
+                leg1_odds=Decimal("2.20"),
+                leg2_fill=fill2_bad,
+                guaranteed_net_profit_cents=40,
+            ))
+        self.assertEqual(ctx_st.exception.code, "leg1_mismatch")
+
+        with self.ledger.locked() as db:
+            self.assertEqual(_db_fingerprint(db), fp_before)
+
+        # P1-2b: record_needs_manual MUST reject an already fully_refunded operation
+        self.bridge.record_leg1_storno_confirmed(PilotStornoConfirmed(
+            audit_attempt_id=fill1.audit_attempt_id,
+            leg1_op_id=r1.op_id,
+            leg1_bt_ticket_id=r1.ticket_id,
+            leg1_ticket_id=fill1.ticket_id,
+            bookmaker="FortunaSK",
+            refunded_cents=700,
+            cancelled_us=t_cancel,
+            refunded_us=t_refund,
+            cancellation_ref="FORTUNA-C-ADV1",
+            ledger_refund_ref="FORTUNA-L-ADV1",
+        ))
+        with self.ledger.locked() as db:
+            fp_refunded = _db_fingerprint(db)
+        with self.assertRaises(PilotLedgerError) as ctx_res:
+            self.bridge.record_needs_manual(PilotManualRequired(
+                audit_attempt_id=fill1.audit_attempt_id,
+                leg1_op_id=r1.op_id,
+                leg1_bt_ticket_id=r1.ticket_id,
+                leg1_ticket_id=fill1.ticket_id,
+                bookmaker="FortunaSK",
+                status="STORNO_FAILED",
+                reason="late manual flag after already refunded",
+                effective_us=self.clock.advance_sec(1),
+            ))
+        self.assertEqual(ctx_res.exception.code, "operation_already_resolved")
+        with self.ledger.locked() as db:
+            self.assertEqual(_db_fingerprint(db), fp_refunded)
+
+        # P1-3: Secret redaction in _safe_bt_text for Authorization: Basic, Proxy-Authorization, multi-pair Cookie, X-API-Key
+        fill_sec = self._leg1_fill(attempt_id="20261216-115600_sec1", ticket_id="FT-SEC-1", stake_cents=500)
+        dirty_desc = (
+            "Authorization: Basic dXNlcjpzZWNyZXRwYXNz "
+            "Proxy-Authorization: Basic cHJveHl1c2VyOnByb3h5cGFzcw== "
+            "Cookie: sid=abc; auth=mySecretCookieVal "
+            "X-API-Key: supersecretapikey99 "
+            "http://user:TopSecretPass99@10.20.30.40:8080"
+        )
+        fill_sec = PilotLegFill(**{**fill_sec.__dict__, "description": dirty_desc})
+        r_sec = self.bridge.record_leg1_placed(fill_sec)
+        op_sec = self.ledger.read("operations", {"id": r_sec.op_id})["items"][0]
+        stored_desc = op_sec["tickets"][0]["native"]["description"]
+        for leaked in ("dXNlcjpzZWNyZXRwYXNz", "cHJveHl1c2VyOnByb3h5cGFzcw", "mySecretCookieVal", "supersecretapikey99", "TopSecretPass99"):
+            self.assertNotIn(leaked, stored_desc)
+        _assert_conservation(self.ledger, self.acc_ids, "after_verifier_regressions")
+
+    def test_record_leg2_unhedged_and_link_to_leg1_needs_manual(self) -> None:
+        """P1-6 (#27): Accepted/capped unhedged NikeSK Leg 2 is recorded with real spend + recovery_required."""
+        fill1 = self._leg1_fill(attempt_id="20261216-120000_unh1", ticket_id="FT-UNH-1", stake_cents=700)
+        r1 = self.bridge.record_leg1_placed(fill1)
+        t2_sub = self.clock.advance_sec(2)
+        t2_acc = self.clock.advance_sec(1)
+        deadline_us = fill1.accepted_us + 600 * 1_000_000
+
+        # Validation: wrong bookmaker or missing parent rejected with 0 DB diff
+        with self.ledger.locked() as db:
+            fp0 = _db_fingerprint(db)
+        with self.assertRaises(PilotLedgerError) as ctx_bk:
+            self.bridge.record_leg2_unhedged(PilotLeg2Unhedged(
+                audit_attempt_id=fill1.audit_attempt_id,
+                leg1_op_id=r1.op_id,
+                bookmaker="FortunaSK",
+                ticket_id="NK-BAD-BK",
+                stake_cents=350,
+                odds=Decimal("1.95"),
+                accepted_us=t2_acc,
+            ))
+        self.assertEqual(ctx_bk.exception.code, "invalid_leg2_bookmaker")
+        with self.assertRaises(PilotLedgerError) as ctx_par:
+            self.bridge.record_leg2_unhedged({"audit_attempt_id": "att-noparent", "ticket_id": "NK-1", "stake_cents": 300, "odds": Decimal("2.0"), "accepted_us": t2_acc})
+        self.assertEqual(ctx_par.exception.code, "missing_leg1_op_id")
+        with self.ledger.locked() as db:
+            self.assertEqual(_db_fingerprint(db), fp0)
+
+        # Record unhedged/capped NikeSK Leg 2 via Mapping (matching PilotEngine call shape)
+        unhedged_payload = {
+            "audit_attempt_id": fill1.audit_attempt_id,
+            "leg1_op_id": r1.op_id,
+            "bookmaker": "NikeSK",
+            "ticket_id": "NK-UNH-350",
+            "stake_cents": 350,
+            "odds": Decimal("1.95"),
+            "submitted_us": t2_sub,
+            "accepted_us": t2_acc,
+            "sport": "soccer",
+            "home": "Slovan Bratislava",
+            "away": "Spartak Trnava",
+            "canonical_market": "totals_2.5",
+            "outcome": "under",
+            "description": "Under 2.5 gólov",
+            "capped": True,
+            "unverified_pilot_override": True,
+            "reason": "leg2_partial_or_negative_worst_net",
+            "storno_deadline_us": deadline_us,
+        }
+        r2 = self.bridge.record_leg2_unhedged(unhedged_payload)
+        self.assertEqual(r2.status, "leg2_unhedged")
+        self.assertEqual(r2.state, "recovery_required")
+        self.assertEqual(r2.account_id, self.nike_acc)
+        self.assertEqual(r2.external_ticket_id, "NK-UNH-350")
+        self.assertEqual(r2.leg1_op_id, r1.op_id)
+        self.assertIsNotNone(r2.review_id)
+        self.assertFalse(r2.duplicate)
+        _assert_conservation(self.ledger, self.acc_ids, "after_leg2_unhedged")
+
+        # Real NikeSK spend MUST be deducted & open_cost tracked
+        n_acc = self._account_row(self.nike_acc)
+        self.assertEqual(n_acc["cash"], 9650)
+        self.assertEqual(n_acc["open_cost"], 350)
+        self.assertEqual(n_acc["available"], 9650)
+
+        op2 = self.ledger.read("operations", {"id": r2.op_id})["items"][0]
+        self.assertEqual(op2["parent"], r1.op_id)
+        self.assertEqual(op2["state"], "recovery_required")
+        self.assertEqual(op2["tickets"][0]["submission"], "accepted")
+        self.assertEqual(op2["tickets"][0]["result"], "open")
+        self.assertEqual(op2["tickets"][0]["accepted_minor"], 350)
+        self.assertIn("leg2|unhedged|capped", op2["tickets"][0]["native"]["conditions"])
+
+        # Now flag Leg 1 as needs_manual linking leg2_op_id & leg2_bt_ticket_id
+        r1_manual = self.bridge.record_needs_manual(PilotManualRequired(
+            audit_attempt_id=fill1.audit_attempt_id,
+            leg1_op_id=r1.op_id,
+            leg1_bt_ticket_id=r1.ticket_id,
+            leg1_ticket_id=fill1.ticket_id,
+            bookmaker="FortunaSK",
+            status="NEEDS_MANUAL",
+            reason="leg2_partial_or_negative_worst_net",
+            effective_us=self.clock.advance_sec(1),
+            remaining_storno_sec=590,
+            storno_deadline_us=deadline_us,
+            leg2_op_id=r2.op_id,
+            leg2_bt_ticket_id=r2.ticket_id,
+            unverified_pilot_override=True,
+        ))
+        self.assertEqual(r1_manual.state, "recovery_required")
+        _assert_conservation(self.ledger, self.acc_ids, "after_both_legs_unhedged_manual")
+
+        # Action Center MUST surface BOTH Leg 1 and Leg 2 as critical with auto_retry_allowed=False
+        actions = self.ledger.read("actions")["items"]
+        rev_ids = {i["review_id"]: i for i in actions if i.get("review_id")}
+        self.assertIn(r2.review_id, rev_ids)
+        self.assertIn(r1_manual.review_id, rev_ids)
+        self.assertEqual(rev_ids[r2.review_id]["severity"], "critical")
+        self.assertFalse(rev_ids[r2.review_id]["auto_retry_allowed"])
+
+        # Attribution MUST block premature P/L on Leg 2
+        with self.ledger.locked() as db:
+            attr = _bt_attr.attribution_report(db, {"op": r2.op_id}, self.clock())
+        self.assertEqual(attr["items"][0]["status"], "unsettled")
+        self.assertIsNone(attr["items"][0]["final_pnl_minor"])
+
+        # Idempotent replay of record_leg2_unhedged -> duplicate=True, 0 DB diff
+        with self.ledger.locked() as db:
+            fp_after = _db_fingerprint(db)
+        r2_dup = self.bridge.record_leg2_unhedged(unhedged_payload)
+        self.assertTrue(r2_dup.duplicate)
+        self.assertEqual(r2_dup.op_id, r2.op_id)
+        self.assertEqual(r2_dup.ticket_id, r2.ticket_id)
+        self.assertEqual(r2_dup.review_id, r2.review_id)
+        with self.ledger.locked() as db:
+            self.assertEqual(_db_fingerprint(db), fp_after)
+
+        # Mutated replay -> 409 idempotency_conflict, 0 DB diff
+        with self.assertRaises(BetError) as ctx_dup:
+            self.bridge.record_leg2_unhedged({**unhedged_payload, "stake_cents": 400})
+        self.assertEqual(ctx_dup.exception.code, "idempotency_conflict")
+        with self.ledger.locked() as db:
+            self.assertEqual(_db_fingerprint(db), fp_after)
+
+        # PilotLegFill + explicit leg1_op_id kwarg form works too
+        fill1_b = self._leg1_fill(attempt_id="20261216-120500_unh2", ticket_id="FT-UNH-2", stake_cents=600)
+        r1_b = self.bridge.record_leg1_placed(fill1_b)
+        fill2_b = self._leg2_fill(attempt_id=fill1_b.audit_attempt_id, ticket_id="NK-UNH-2", stake_cents=400)
+        r2_b = self.bridge.record_leg2_unhedged(fill2_b, leg1_op_id=r1_b.op_id, reason="capped_below_hedge")
+        self.assertEqual(r2_b.status, "leg2_unhedged")
+        self.assertEqual(r2_b.state, "recovery_required")
+        _assert_conservation(self.ledger, self.acc_ids, "after_leg2_unhedged_fill_form")
+
+    def test_enum_value_unwrapping_and_iso8601_timestamp_coercion(self) -> None:
+        """#29 P0-4 / P1-4: Python 3.15 (str, Enum) values and ISO-8601 UTC strings coerce cleanly."""
+        from enum import Enum
+        from datetime import timezone as _tz
+
+        class _PhaseEnum(str, Enum):
+            LEG1 = "LEG1"
+
+        class _StatusEnum(str, Enum):
+            STORNO_FAILED = "STORNO_FAILED"
+
+        t_us = self.clock.advance_sec(5)
+        iso_utc = datetime.fromtimestamp(t_us / 1_000_000.0, tz=_tz.utc).isoformat().replace("+00:00", "Z")
+        r1 = self.bridge.record_leg1_placed({
+            "audit_attempt_id": "20261216-121000_iso1",
+            "bookmaker": "FortunaSK",
+            "ticket_id": "FT-ISO-1",
+            "stake_cents": 500,
+            "odds": Decimal("2.10"),
+            "accepted_at": iso_utc,
+            "sport": "soccer",
+            "home": "H",
+            "away": "A",
+            "market": "h2h",
+            "outcome": "home",
+        })
+        self.assertEqual(r1.status, "leg1_placed")
+
+        # Naive ISO-8601 timestamp MUST fail closed
+        with self.assertRaises(PilotLedgerError):
+            self.bridge.record_leg1_placed({
+                "audit_attempt_id": "20261216-121001_naive",
+                "bookmaker": "FortunaSK",
+                "ticket_id": "FT-NAIVE-1",
+                "stake_cents": 500,
+                "odds": Decimal("2.10"),
+                "accepted_at": "2026-12-16T12:10:00",
+            })
+
+        # (str, Enum) for phase & status must NOT stringify as "EnumClass.VAL"
+        u1 = self.bridge.record_submit_uncertain(PilotUncertainRecord(
+            audit_attempt_id="20261216-121002_enum1",
+            bookmaker="FortunaSK",
+            phase=_PhaseEnum.LEG1,
+            stake_cents=500,
+            effective_us=self.clock.advance_sec(1),
+            reason="enum phase test",
+        ))
+        self.assertEqual(u1.status, "submit_uncertain")
+
+        m1 = self.bridge.record_needs_manual(PilotManualRequired(
+            audit_attempt_id="20261216-121000_iso1",
+            leg1_op_id=r1.op_id,
+            leg1_bt_ticket_id=r1.ticket_id,
+            leg1_ticket_id="FT-ISO-1",
+            bookmaker="FortunaSK",
+            status=_StatusEnum.STORNO_FAILED,
+            reason="enum status test",
+            effective_us=self.clock.advance_sec(1),
+        ))
+        self.assertEqual(m1.state, "recovery_required")
+        with self.ledger.locked() as db:
+            ev = db.execute("SELECT data FROM events WHERE kind='pilot_needs_manual' AND op=?", (r1.op_id,)).fetchone()
+            self.assertEqual(json.loads(ev["data"])["pilot_status"], "STORNO_FAILED")
+        _assert_conservation(self.ledger, self.acc_ids, "after_enum_iso8601")
+
+
+if __name__ == "__main__":
+    unittest.main()
