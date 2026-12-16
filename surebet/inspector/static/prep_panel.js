@@ -2709,6 +2709,9 @@
           const fresh = sf.classifyOpportunityFreshness(opp, a?.execution, cur);
           frEl.textContent = fresh.badge_sk;
           frEl.className = `tag ${fresh.tag_class}`;
+          frEl.setAttribute?.("data-fresh-phase", fresh.phase);
+          frEl.setAttribute?.("data-fresh-zone", fresh.reaction_zone);
+          frEl.setAttribute?.("title", fresh.tooltip_sk || "");
         }
         if (typeof sf.classifyLegFreshness === "function") {
           state.prep.legs.forEach((leg, pos) => {
@@ -2717,6 +2720,8 @@
             const lf = sf.classifyLegFreshness(leg.rawLeg, opp, undefined, undefined, a?.execution, cur);
             lfEl.textContent = lf.cell_label_sk;
             lfEl.className = `tag ${lf.tag_class} pp-leg-fresh`;
+            lfEl.setAttribute?.("data-fresh-zone", lf.reaction_zone);
+            lfEl.setAttribute?.("title", lf.tooltip_sk || "");
           });
         }
       }

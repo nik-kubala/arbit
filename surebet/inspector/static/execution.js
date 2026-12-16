@@ -246,19 +246,25 @@
   }
   function formatAgeFallback(sec) {
     if (typeof sec !== 'number' || !Number.isFinite(sec) || sec < 0) return '–';
-    const total = Math.max(0, Math.round(sec));
+    const total = Math.max(0, Math.floor(sec + 0.5));
     if (total < 60) return `${total} s`;
     if (total < 3600) {
       const m = Math.floor(total / 60), s = total % 60;
       return s > 0 ? `${m} m ${s} s` : `${m} m`;
     }
-    const h = Math.floor(total / 3600), m = Math.floor((total % 3600) / 60);
-    return m > 0 ? `${h} h ${m} m` : `${h} h`;
+    if (total < 86400) {
+      const h = Math.floor(total / 3600), m = Math.floor((total % 3600) / 60);
+      return m > 0 ? `${h} h ${m} m` : `${h} h`;
+    }
+    const d = Math.floor(total / 86400), h = Math.floor((total % 86400) / 3600);
+    return h > 0 ? `${d} d ${h} h` : `${d} d`;
   }
   function evaluateLatencyCutoff(ageSec, policy, opts) {
-    const o = opts && typeof opts === 'object' ? opts : {};
+    const hasOpts = Boolean(opts && typeof opts === 'object');
+    const o = hasOpts ? opts : {};
     if (
       o.confirmed === false
+      || o.passive === true
       || o.phase === 'passive_catalog'
       || o.phase === 'revalidation_pending'
       || o.ageKind === 'passive'
@@ -266,32 +272,60 @@
     ) {
       return {level: 'passive', warning: null};
     }
-    if (typeof ageSec !== 'number' || !Number.isFinite(ageSec) || ageSec < 0) return {level: 'ok', warning: null};
+    const explicitWindow = hasOpts && (
+      o.expired === true
+      || o.phase === 'expired'
+      || o.confirmed === true
+      || o.phase === 'confirmed_window'
+      || o.phase === 'estimated_window'
+    );
+    const validAge = typeof ageSec === 'number' && Number.isFinite(ageSec) && ageSec >= 0;
+    if (!validAge && !explicitWindow) return {level: 'ok', warning: null};
     if (globalThis.SurebetFreshness && typeof globalThis.SurebetFreshness.evaluateReactionWindow === 'function') {
-      const rw = globalThis.SurebetFreshness.evaluateReactionWindow(ageSec, policy, o);
+      const rw = globalThis.SurebetFreshness.evaluateReactionWindow(validAge ? ageSec : null, policy, {
+        ...o,
+        expired: o.expired === true || o.phase === 'expired',
+      });
       return {level: rw.level, warning: rw.warning};
     }
     const p = policy || {};
     const numOr = (v, d) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : d);
     const soft = numOr(p.latency_warn_soft_sec, 10);
     const hard = numOr(p.latency_warn_hard_sec, 15);
-    const rounded = Math.round(ageSec * 100) / 100;
-    const ageLabel = formatAgeFallback(ageSec);
-    if (hard > 0 && ageSec > hard) {
+    const pubMax = o.publishMaxAgeSec !== undefined ? numOr(o.publishMaxAgeSec, 0) : 0;
+    const effHard = (hard > 0 && pubMax > 0) ? Math.min(hard, pubMax) : (hard > 0 ? hard : pubMax);
+    const isExp = o.expired === true || o.phase === 'expired' || !validAge
+      || (hard > 0 && ageSec > hard) || (pubMax > 0 && ageSec > pubMax);
+    if (isExp) {
+      const ageLabel = validAge ? formatAgeFallback(ageSec) : null;
+      const exceedsHard = validAge && effHard > 0 && ageSec > effHard;
+      const roundedGt = exceedsHard && Math.floor(ageSec + 0.5) > effHard;
+      const paren = roundedGt && ageLabel ? `${ageLabel} > ${effHard} s`
+        : exceedsHard ? `> ${effHard} s`
+        : validAge && ageLabel ? ageLabel
+        : effHard > 0 ? `> ${effHard} s` : null;
       return {
         level: 'hard_warn',
         warning: {
-          field: 'policy_latency_hard_warn', severity: 'hard_warn', age_sec: rounded, age_label: ageLabel, threshold_sec: hard,
-          message: `Potvrdenie vypršalo (${ageLabel} > ${hard} s) — nutná nová kontrola kurzu pred podaním.`,
+          field: 'policy_latency_hard_warn', severity: 'hard_warn',
+          age_sec: validAge ? Math.round(ageSec * 100) / 100 : null, age_label: ageLabel, threshold_sec: effHard,
+          message: paren
+            ? `Potvrdenie vypršalo (${paren}) — nutná nová kontrola kurzu pred podaním.`
+            : 'Potvrdenie vypršalo — nutná nová kontrola kurzu pred podaním.',
         },
       };
     }
+    const rounded = Math.round(ageSec * 100) / 100;
+    const ageLabel = formatAgeFallback(ageSec);
     if (soft > 0 && ageSec > soft) {
+      const roundedGtSoft = Math.floor(ageSec + 0.5) > soft;
       return {
         level: 'soft_warn',
         warning: {
           field: 'policy_latency_soft_warn', severity: 'warn', age_sec: rounded, age_label: ageLabel, threshold_sec: soft,
-          message: `Potvrdené pred ${ageLabel} · spomaľuje sa (> ${soft} s) — sledujte zmenu kurzu alebo znova overte.`,
+          message: roundedGtSoft
+            ? `Potvrdené pred ${ageLabel} · spomaľuje sa (> ${soft} s) — sledujte zmenu kurzu alebo znova overte.`
+            : `Potvrdené · spomaľuje sa (> ${soft} s) — sledujte zmenu kurzu alebo znova overte.`,
         },
       };
     }

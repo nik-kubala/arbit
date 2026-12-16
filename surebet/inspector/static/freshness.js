@@ -6,7 +6,9 @@
 //   (B) post-revalidation confirmation age / execution reaction window
 //       ("vek potvrdeného kurzu / reakčné okno", strictly from confirmed_at:
 //        <=10 s optimal, 10–15 s elevated, >15 s expired/critical).
-// Never hides staleness or unverified status; never embeds simulation disclaimers.
+// Fail-closed on missing or clock-ahead (> 5 s) confirmed_at, expired deadlines
+// (actionable_until / manual_review_until / identity_valid_until), and mixed
+// invalid/expired legs. Never embeds simulation disclaimers on active cards.
 "use strict";
 (function (root) {
   const SCHEMA_VERSION = 1;
@@ -16,6 +18,7 @@
   const DEFAULT_FRESH_ENOUGH_SEC = 15;
   const DEFAULT_REACTION_SOFT_SEC = 10;
   const DEFAULT_REACTION_HARD_SEC = 15;
+  const DEFAULT_CLOCK_AHEAD_SEC = 5;
 
   const BOOK_LABELS = {
     FortunaSK: "Fortuna",
@@ -38,6 +41,11 @@
     return Number.isFinite(n) ? n : null;
   }
 
+  function finitePos(v) {
+    const n = finiteNum(v);
+    return n !== null && n > 0 ? n : null;
+  }
+
   function nonNegNum(v) {
     const n = finiteNum(v);
     return n !== null && n >= 0 ? n : null;
@@ -49,16 +57,24 @@
   }
 
   /**
+   * Half-up integer rounding matching Python `int(math.floor(x + 0.5))` and JS `Math.round(x)`
+   * for all non-negative finite numbers.
+   */
+  function roundHalfUp(sec) {
+    return Math.max(0, Math.floor(sec + 0.5));
+  }
+
+  /**
    * Format an age duration in clean Slovak human notation (zero raw decimal floats).
-   * Examples: 4.2 -> "4 s", 12 -> "12 s", 90 -> "1 m 30 s", 150.34 -> "2 m 30 s",
-   * 300 -> "5 m", 3665 -> "1 h 1 m", null/-1 -> "–".
+   * Examples: 0 -> "0 s", 4.2 -> "4 s", 10.5 -> "11 s", 59.6 -> "1 m",
+   * 90 -> "1 m 30 s", 150.34 -> "2 m 30 s", 86400 -> "1 d", 90000 -> "1 d 1 h".
    */
   function formatAge(sec, opts) {
     const o = opts && typeof opts === "object" ? opts : {};
     const fallback = o.fallback !== undefined ? o.fallback : "–";
     const n = nonNegNum(sec);
     if (n === null) return fallback;
-    const total = Math.max(0, Math.round(n));
+    const total = roundHalfUp(n);
     let text;
     if (total < 60) {
       text = `${total} s`;
@@ -81,13 +97,33 @@
   function formatThreshold(sec) {
     const n = nonNegNum(sec);
     if (n === null) return "–";
-    if (n >= 60 && Math.abs(n - Math.round(n)) < 1e-6) {
+    if (n >= 60 && Math.abs(n - Math.round(n)) < 1e-6 && Math.round(n) % 60 === 0) {
       return formatAge(n);
     }
     if (Math.abs(n - Math.round(n)) < 1e-6) {
       return `${Math.round(n)} s`;
     }
     return `${String(Math.round(n * 100) / 100).replace(".", ",")} s`;
+  }
+
+  /**
+   * Binding upper bound for reaction-window / publish expiry copy:
+   * min(hard, publishMaxAge) when both > 0, else whichever > 0, else 0.
+   */
+  function effectiveHardLimit(hardSec, publishMaxAgeSec) {
+    const h = nonNegNum(hardSec) || 0;
+    const p = nonNegNum(publishMaxAgeSec) || 0;
+    if (h > 0 && p > 0) return Math.min(h, p);
+    return h > 0 ? h : p;
+  }
+
+  /**
+   * True iff `age` strictly exceeds `thresh` AND its integer-rounded display
+   * also exceeds `thresh` (prevents tautological "15 s > 15 s" / "10 s (> 10 s)").
+   */
+  function roundedExceedsThreshold(age, thresh) {
+    if (age === null || thresh <= 0 || !(age > thresh)) return false;
+    return roundHalfUp(age) > thresh;
   }
 
   function toneToTagClass(tone) {
@@ -167,25 +203,105 @@
           : undefined,
       DEFAULT_FRESH_ENOUGH_SEC,
     );
-    return { soft, hard, candidateTtl, publishMaxAge, freshEnough };
+    const clockAhead = cutoffNum(
+      p.clock_ahead_sec !== undefined ? p.clock_ahead_sec : (bf ? bf.clock_ahead_sec : undefined),
+      DEFAULT_CLOCK_AHEAD_SEC,
+    );
+    return { soft, hard, candidateTtl, publishMaxAge, freshEnough, clockAhead };
+  }
+
+  /**
+   * Compute the earliest applicable expiry deadline among actionable_until,
+   * manual_review_until, and identity_valid_until for an opportunity.
+   */
+  function effectiveDeadlineOf(opp, opts) {
+    const o = opp && typeof opp === "object" ? opp : {};
+    const cfg = opts && typeof opts === "object" ? opts : {};
+    const rvStatus = (o.revalidation && o.revalidation.status) || "detected";
+    const bfPhase = o.freshness && typeof o.freshness.phase === "string" ? o.freshness.phase : null;
+    const isEst = Boolean(cfg.estimated || bfPhase === "estimated_window" || rvStatus === "estimated");
+    const isConf = Boolean(cfg.confirmed || bfPhase === "confirmed_window" || rvStatus === "confirmed" || o.actionable === true);
+    const deadlines = [];
+    const identUntil = finitePos(o.identity_valid_until);
+    if (identUntil !== null) deadlines.push(identUntil);
+    const actionUntil = finitePos(o.actionable_until);
+    if (isConf && actionUntil !== null) deadlines.push(actionUntil);
+    const manualUntil = finitePos(o.manual_review_until);
+    if (isEst && manualUntil !== null) deadlines.push(manualUntil);
+    return deadlines.length ? Math.min(...deadlines) : null;
+  }
+
+  /**
+   * Build mathematically honest expired Slovak copy (status_sk, badge_sk, banner_sk):
+   * - Never emits `> hardLbl` when `age != null && age <= effectiveHard` (e.g. early expire at 5 s).
+   * - Never emits tautological `15 s > 15 s` at boundary values like 15.01 s.
+   * - Cites binding `effectiveHard = min(hard, publishMaxAge)` when both > 0.
+   */
+  function buildExpiredCopy(age, effectiveHard) {
+    const ageLabel = age !== null ? formatAge(age) : null;
+    const hardLbl = effectiveHard > 0 ? formatThreshold(effectiveHard) : null;
+    const exceedsHard = age !== null && effectiveHard > 0 && age > effectiveHard;
+    const showAgeAndHard = exceedsHard && roundedExceedsThreshold(age, effectiveHard);
+
+    if (showAgeAndHard && ageLabel && hardLbl) {
+      return {
+        status_sk: `Potvrdenie vypršalo (> ${hardLbl}) — nutná nová kontrola`,
+        badge_sk: `Potvrdenie vypršalo (${ageLabel} > ${hardLbl}) — nutná nová kontrola`,
+        banner_sk: `Potvrdenie vypršalo (${ageLabel} > ${hardLbl}) — nutná nová kontrola kurzu pred podaním.`,
+      };
+    }
+    if (exceedsHard && hardLbl) {
+      // Boundary case e.g. 15.01 s > 15 s where roundHalfUp(age) == 15 -> avoid "15 s > 15 s"
+      const txt = `Potvrdenie vypršalo (> ${hardLbl}) — nutná nová kontrola`;
+      return {
+        status_sk: txt,
+        badge_sk: txt,
+        banner_sk: `Potvrdenie vypršalo (> ${hardLbl}) — nutná nová kontrola kurzu pred podaním.`,
+      };
+    }
+    if (age !== null && ageLabel !== null) {
+      // Early expiry (age <= effectiveHard, e.g. state=invalid or manual_review_until/actionable_until elapsed at 5 s)
+      const txt = `Potvrdenie vypršalo (${ageLabel}) — nutná nová kontrola`;
+      return {
+        status_sk: txt,
+        badge_sk: txt,
+        banner_sk: `Potvrdenie vypršalo (${ageLabel}) — nutná nová kontrola kurzu pred podaním.`,
+      };
+    }
+    if (hardLbl) {
+      const txt = `Potvrdenie vypršalo (> ${hardLbl}) — nutná nová kontrola`;
+      return {
+        status_sk: txt,
+        badge_sk: txt,
+        banner_sk: `Potvrdenie vypršalo (> ${hardLbl}) — nutná nová kontrola kurzu pred podaním.`,
+      };
+    }
+    return {
+      status_sk: "Potvrdenie vypršalo — nutná nová kontrola",
+      badge_sk: "Potvrdenie vypršalo — nutná nová kontrola",
+      banner_sk: "Potvrdenie vypršalo — nutná nová kontrola kurzu pred podaním.",
+    };
   }
 
   /**
    * Evaluate post-revalidation confirmation age against the execution reaction window
    * (<=10 s optimal, 10–15 s elevated, >15 s expired/critical by default).
-   * Passive catalog quotes (opts.confirmed === false or passive/pending phase) NEVER
-   * trigger a reaction-window alarm.
+   * Passive catalog quotes (opts.confirmed === false, opts.passive === true, or
+   * passive/pending phase) NEVER trigger a reaction-window alarm.
+   * Non-passive calls with missing/clock-ahead/negative age FAIL CLOSED to expired/bad.
    */
   function evaluateReactionWindow(confirmedAgeSec, policy, opts) {
     const o = opts && typeof opts === "object" ? opts : {};
     const p = policy && typeof policy === "object" ? policy : {};
     const soft = cutoffNum(p.latency_warn_soft_sec, DEFAULT_REACTION_SOFT_SEC);
     const hard = cutoffNum(p.latency_warn_hard_sec, DEFAULT_REACTION_HARD_SEC);
-    const publishMaxAge = cutoffNum(o.publishMaxAgeSec, DEFAULT_PUBLISH_MAX_AGE_SEC);
+    const publishMaxAge = o.publishMaxAgeSec !== undefined ? cutoffNum(o.publishMaxAgeSec, 0) : 0;
+    const effectiveHard = effectiveHardLimit(hard, publishMaxAge);
     const estimated = Boolean(o.estimated);
 
     if (
       o.confirmed === false
+      || o.passive === true
       || o.phase === "passive_catalog"
       || o.phase === "revalidation_pending"
       || o.ageKind === "passive"
@@ -201,6 +317,7 @@
         ageLabel: null,
         softSec: soft,
         hardSec: hard,
+        effectiveHardSec: effectiveHard,
         status_sk: "Čaká na potvrdenie",
         badge_sk: "Čaká na potvrdenie",
         banner_sk: null,
@@ -210,34 +327,15 @@
 
     const age = nonNegNum(confirmedAgeSec);
     const ageLabel = age !== null ? formatAge(age) : null;
-    const hardRef = hard > 0 ? hard : publishMaxAge;
-    const hardLbl = formatThreshold(hardRef);
     const softLbl = formatThreshold(soft);
 
     const hitHard = hard > 0 && age !== null && age > hard;
     const hitPublish = publishMaxAge > 0 && age !== null && age > publishMaxAge;
-    const isExpired = Boolean(o.expired) || hitHard || hitPublish;
+    // Fail-closed: missing / invalid / negative / clock-ahead age in a non-passive window is expired!
+    const isExpired = Boolean(o.expired) || age === null || hitHard || hitPublish;
 
     if (isExpired) {
-      let paren;
-      if (ageLabel !== null && age !== null && hardRef > 0 && age > hardRef) {
-        paren = `${ageLabel} > ${hardLbl}`;
-      } else if (ageLabel !== null && o.expired) {
-        paren = ageLabel;
-      } else if (hardRef > 0) {
-        paren = `> ${hardLbl}`;
-      } else {
-        paren = null;
-      }
-      const statusSk = hardRef > 0
-        ? `Potvrdenie vypršalo (> ${hardLbl}) — nutná nová kontrola`
-        : "Potvrdenie vypršalo — nutná nová kontrola";
-      const badgeSk = paren
-        ? `Potvrdenie vypršalo (${paren}) — nutná nová kontrola`
-        : "Potvrdenie vypršalo — nutná nová kontrola";
-      const bannerSk = paren
-        ? `Potvrdenie vypršalo (${paren}) — nutná nová kontrola kurzu pred podaním.`
-        : "Potvrdenie vypršalo — nutná nová kontrola kurzu pred podaním.";
+      const copy = buildExpiredCopy(age, effectiveHard);
       return {
         applicable: true,
         zone: "expired",
@@ -248,46 +346,37 @@
         ageLabel,
         softSec: soft,
         hardSec: hard,
-        status_sk: statusSk,
-        badge_sk: badgeSk,
-        banner_sk: bannerSk,
+        effectiveHardSec: effectiveHard,
+        status_sk: copy.status_sk,
+        badge_sk: copy.badge_sk,
+        banner_sk: copy.banner_sk,
         warning: {
           field: "policy_latency_hard_warn",
           severity: "hard_warn",
           age_sec: age !== null ? Math.round(age * 100) / 100 : null,
           age_label: ageLabel,
-          threshold_sec: hardRef,
-          message: bannerSk,
+          threshold_sec: effectiveHard,
+          message: copy.banner_sk,
         },
       };
     }
 
-    if (age === null) {
-      const okBadge = estimated ? "Overené · bez garancie" : "Potvrdené · reakčné okno OK";
-      return {
-        applicable: false,
-        zone: "optimal",
-        level: "ok",
-        tone: "ok",
-        severity: "ok",
-        ageSec: null,
-        ageLabel: null,
-        softSec: soft,
-        hardSec: hard,
-        status_sk: okBadge,
-        badge_sk: okBadge,
-        banner_sk: null,
-        warning: null,
-      };
-    }
-
     if (soft > 0 && age > soft) {
-      const badgeSk = estimated
-        ? `Overené pred ${ageLabel} · spomaľuje sa (bez garancie)`
-        : `Potvrdené pred ${ageLabel} · spomaľuje sa`;
-      const bannerSk = estimated
-        ? `Overené pred ${ageLabel} · spomaľuje sa (> ${softLbl}, bez garancie) — sledujte zmenu kurzu alebo znova overte.`
-        : `Potvrdené pred ${ageLabel} · spomaľuje sa (> ${softLbl}) — sledujte zmenu kurzu alebo znova overte.`;
+      const showAge = roundedExceedsThreshold(age, soft);
+      const badgeSk = showAge
+        ? (estimated
+          ? `Overené pred ${ageLabel} · spomaľuje sa (bez garancie)`
+          : `Potvrdené pred ${ageLabel} · spomaľuje sa`)
+        : (estimated
+          ? `Overené · spomaľuje sa (> ${softLbl}, bez garancie)`
+          : `Potvrdené · spomaľuje sa (> ${softLbl})`);
+      const bannerSk = showAge
+        ? (estimated
+          ? `Overené pred ${ageLabel} · spomaľuje sa (> ${softLbl}, bez garancie) — sledujte zmenu kurzu alebo znova overte.`
+          : `Potvrdené pred ${ageLabel} · spomaľuje sa (> ${softLbl}) — sledujte zmenu kurzu alebo znova overte.`)
+        : (estimated
+          ? `Overené · spomaľuje sa (> ${softLbl}, bez garancie) — sledujte zmenu kurzu alebo znova overte.`
+          : `Potvrdené · spomaľuje sa (> ${softLbl}) — sledujte zmenu kurzu alebo znova overte.`);
       return {
         applicable: true,
         zone: "elevated",
@@ -298,6 +387,7 @@
         ageLabel,
         softSec: soft,
         hardSec: hard,
+        effectiveHardSec: effectiveHard,
         status_sk: badgeSk,
         badge_sk: badgeSk,
         banner_sk: bannerSk,
@@ -325,6 +415,7 @@
       ageLabel,
       softSec: soft,
       hardSec: hard,
+      effectiveHardSec: effectiveHard,
       status_sk: okBadge,
       badge_sk: okBadge,
       banner_sk: null,
@@ -340,19 +431,35 @@
     return Date.now() / 1000;
   }
 
-  function ageFromTsOrSnapshot(ts, snapshotAge, asOf, nowSec) {
-    const t = finiteNum(ts);
-    if (t !== null && nowSec !== null) return Math.max(0, nowSec - t);
+  /**
+   * Compute age in seconds from a timestamp or snapshot age with strict clock-ahead guard:
+   * if timestamp is > clockAheadSec (default 5 s) in the future, returns null (fail-closed)
+   * instead of clamping to 0 s.
+   */
+  function ageFromTsOrSnapshot(ts, snapshotAge, asOf, nowSec, clockAheadSec) {
+    const ahead = nonNegNum(clockAheadSec) ?? DEFAULT_CLOCK_AHEAD_SEC;
+    const t = finitePos(ts);
+    if (t !== null && nowSec !== null) {
+      const raw = nowSec - t;
+      if (raw < -ahead) return null;
+      return Math.max(0, raw);
+    }
     const snap = nonNegNum(snapshotAge);
     if (snap === null) return null;
-    const ref = finiteNum(asOf);
-    if (ref !== null && nowSec !== null) return Math.max(0, snap + Math.max(0, nowSec - ref));
+    const ref = finitePos(asOf);
+    if (ref !== null && nowSec !== null) {
+      const delta = nowSec - ref;
+      if (delta < -ahead) return null;
+      return Math.max(0, snap + Math.max(0, delta));
+    }
     return snap;
   }
 
   /**
    * Classify freshness of a single leg independently (e.g. Niké confirmed 4 s vs
-   * Tipos passive catalog 2 m 30 s). Never mixes passive `updated` into `confirmedAt`.
+   * Tipos passive catalog 2 m 30 s). Never mixes passive `updated` into `confirmedAt`,
+   * enforces clock-ahead guard, and honors actionable_until / manual_review_until /
+   * identity_valid_until expiry.
    */
   function classifyLegFreshness(leg, opp, rvLeg, allocLeg, policy, nowSec) {
     const l = leg && typeof leg === "object" ? leg : {};
@@ -361,6 +468,7 @@
     const bf = o.freshness && typeof o.freshness === "object" ? o.freshness : null;
     const asOf = bf ? finiteNum(bf.as_of) : null;
     const cutoffs = resolvePolicyCutoffs(o, policy);
+    const effectiveHard = effectiveHardLimit(cutoffs.hard, cutoffs.publishMaxAge);
 
     const rl = rvLeg !== undefined ? rvLeg : findRvLeg(o, l);
     const al = allocLeg !== undefined ? allocLeg : findAllocLeg(o, l);
@@ -383,12 +491,13 @@
       || null;
     const isLive = Boolean(o.live || (bf && bf.phase === "live") || (lf && lf.phase === "live"));
 
-    const passiveUpdatedAt = finiteNum(lf && lf.passive_updated_at) ?? finiteNum(l.updated);
+    const passiveUpdatedAt = finitePos(lf && lf.passive_updated_at) ?? finitePos(l.updated);
     const passiveAgeSec = ageFromTsOrSnapshot(
       passiveUpdatedAt,
       lf ? lf.passive_age_sec : null,
       asOf,
       now,
+      cutoffs.clockAhead,
     );
     const passiveAgeLabel = passiveAgeSec !== null ? formatAge(passiveAgeSec) : null;
     const passiveWithinTtl = passiveAgeSec === null ? true : passiveAgeSec <= cutoffs.candidateTtl;
@@ -399,11 +508,11 @@
 
     let confirmedAt = null;
     if (lf && "confirmed_at" in lf) {
-      confirmedAt = finiteNum(lf.confirmed_at);
+      confirmedAt = finitePos(lf.confirmed_at);
     } else if (!oppPending && !oppInvalidated) {
-      confirmedAt = finiteNum(l.confirmed_at)
-        ?? finiteNum(rl && rl.confirmed_at)
-        ?? finiteNum(al && al.confirmed_at);
+      confirmedAt = finitePos(l.confirmed_at)
+        ?? finitePos(rl && rl.confirmed_at)
+        ?? finitePos(al && al.confirmed_at);
     }
 
     let phase;
@@ -424,9 +533,13 @@
     }
 
     const confirmedAgeSec = (phase === "confirmed" || phase === "estimated" || phase === "stale")
-      ? ageFromTsOrSnapshot(confirmedAt, lf ? lf.confirmed_age_sec : null, asOf, now)
+      ? ageFromTsOrSnapshot(confirmedAt, lf ? lf.confirmed_age_sec : null, asOf, now, cutoffs.clockAhead)
       : null;
     const confirmedAgeLabel = confirmedAgeSec !== null ? formatAge(confirmedAgeSec) : null;
+    const effUntil = effectiveDeadlineOf(o, {
+      confirmed: phase === "confirmed",
+      estimated: phase === "estimated",
+    });
 
     if (phase === "live") {
       const liveAge = passiveAgeLabel || "–";
@@ -442,6 +555,7 @@
         confirmed_age_sec: null,
         confirmed_age_label: null,
         reaction_zone: "live",
+        revalidation_status: revalLegStatus,
         severity: "info",
         tone: "info",
         tag_class: "rs",
@@ -451,6 +565,7 @@
         tooltip_sk: `${bookShort}: LIVE kurz (${liveAge}).`,
         tick_ts: passiveUpdatedAt,
         tick_phase: "live",
+        effective_until: null,
       };
     }
 
@@ -484,6 +599,7 @@
         tooltip_sk: `${bookShort}: revalidácia kurz zneplatnila${timeoutNote}.`,
         tick_ts: null,
         tick_phase: "invalidated",
+        effective_until: null,
       };
     }
 
@@ -500,6 +616,7 @@
         confirmed_age_sec: null,
         confirmed_age_label: null,
         reaction_zone: "waiting",
+        revalidation_status: revalLegStatus,
         severity: "info",
         tone: "info",
         tag_class: "rs",
@@ -509,13 +626,19 @@
         tooltip_sk: `${bookShort}: prebieha kontrola kurzu u stávkovky${passiveAgeLabel ? ` (vek v ponuke ${passiveAgeLabel})` : ""}.`,
         tick_ts: passiveUpdatedAt,
         tick_phase: "revalidation_pending",
+        effective_until: null,
       };
     }
 
     if (phase === "confirmed" || phase === "estimated" || phase === "stale") {
-      const actionUntil = finiteNum(o.actionable_until);
+      const actionUntil = finitePos(o.actionable_until);
+      const manualUntil = finitePos(o.manual_review_until);
+      const identUntil = finitePos(o.identity_valid_until);
       const isActionExpired = o.actionable === true && actionUntil !== null && actionUntil <= now;
-      const isStale = phase === "stale" || isActionExpired;
+      const isManualExpired = (phase === "estimated" || rvStatus === "estimated" || (bf && bf.phase === "estimated_window"))
+        && manualUntil !== null && manualUntil <= now;
+      const isIdentityExpired = identUntil !== null && identUntil <= now;
+      const isStale = phase === "stale" || isActionExpired || isManualExpired || isIdentityExpired || confirmedAgeSec === null;
       const rw = evaluateReactionWindow(
         confirmedAgeSec,
         { latency_warn_soft_sec: cutoffs.soft, latency_warn_hard_sec: cutoffs.hard },
@@ -535,14 +658,15 @@
           ? " (čerstvo obnovené revalidáciou)"
           : "";
       const tip = isExp
-        ? `${bookShort}: potvrdenie kurzu vypršalo${confirmedAgeLabel ? ` (${confirmedAgeLabel})` : ""} — pred podaním znova overte.`
+        ? `${bookShort}: potvrdenie kurzu vypršalo${confirmedAgeLabel ? ` (${confirmedAgeLabel})` : ""}${effectiveHard > 0 ? ` (limit ${formatThreshold(effectiveHard)})` : ""} — pred podaním znova overte.`
         : rw.zone === "elevated"
           ? `${bookShort}: kurz ${verb} pred ${confirmedAgeLabel}${sourceHint} — reakčné okno sa spomaľuje (> ${formatThreshold(cutoffs.soft)}).`
           : `${bookShort}: kurz ${verb}${confirmedAgeLabel ? ` pred ${confirmedAgeLabel}` : ""}${sourceHint} (reakčné okno OK).`;
+      const overPub = confirmedAgeSec !== null && cutoffs.publishMaxAge > 0 && confirmedAgeSec > cutoffs.publishMaxAge;
       return {
         bookmaker,
         book_short: bookShort,
-        phase: isExp && (phase === "stale" || (confirmedAgeSec !== null && confirmedAgeSec > cutoffs.publishMaxAge)) ? "stale" : phase,
+        phase: isExp && (phase === "stale" || isStale || overPub) ? "stale" : phase,
         passive_updated_at: passiveUpdatedAt,
         passive_age_sec: passiveAgeSec,
         passive_age_label: passiveAgeLabel,
@@ -561,6 +685,7 @@
         tooltip_sk: tip,
         tick_ts: confirmedAt ?? passiveUpdatedAt,
         tick_phase: phase,
+        effective_until: effUntil,
       };
     }
 
@@ -593,6 +718,7 @@
         tooltip_sk: tip,
         tick_ts: passiveUpdatedAt,
         tick_phase: "passive_catalog",
+        effective_until: null,
       };
     }
 
@@ -608,6 +734,7 @@
       confirmed_age_sec: null,
       confirmed_age_label: null,
       reaction_zone: "waiting",
+      revalidation_status: revalLegStatus,
       severity: "neutral",
       tone: "neutral",
       tag_class: "stale",
@@ -617,6 +744,7 @@
       tooltip_sk: `${bookShort}: chýba časová značka kurzu.`,
       tick_ts: null,
       tick_phase: "missing",
+      effective_until: null,
     };
   }
 
@@ -628,8 +756,11 @@
     const passiveItems = items.filter((x) => x.phase === "passive_catalog" || x.phase === "revalidation_pending");
     const mixed = confirmedItems.length > 0 && passiveItems.length > 0;
 
+    const expiredMissing = items.filter((x) => x.reaction_zone === "expired" && x.confirmed_age_sec === null);
     let bottleneck = null;
-    if (passiveItems.length > 0) {
+    if (expiredMissing.length > 0) {
+      bottleneck = expiredMissing[0];
+    } else if (passiveItems.length > 0) {
       bottleneck = passiveItems.reduce((acc, cur) => (
         !acc || (cur.passive_age_sec ?? -1) > (acc.passive_age_sec ?? -1) ? cur : acc
       ), null);
@@ -661,12 +792,13 @@
     const bf = o.freshness && typeof o.freshness === "object" ? o.freshness : null;
     const asOf = bf ? finiteNum(bf.as_of) : null;
     const cutoffs = resolvePolicyCutoffs(o, policy);
+    const effectiveHard = effectiveHardLimit(cutoffs.hard, cutoffs.publishMaxAge);
     const legSummary = summarizeLegsFreshness(o, policy, now);
     const rv = o.revalidation && typeof o.revalidation === "object" ? o.revalidation : {};
     const rvStatus = rv.status || "detected";
 
     const passiveUpdatedTs = (() => {
-      const fromBf = finiteNum(bf && bf.passive_oldest_updated_at);
+      const fromBf = finitePos(bf && bf.passive_oldest_updated_at);
       if (fromBf !== null) return fromBf;
       const vals = legSummary.legs.map((x) => x.passive_updated_at).filter((v) => v !== null);
       return vals.length ? Math.min(...vals) : null;
@@ -676,6 +808,7 @@
       bf && bf.passive_age_sec !== undefined ? bf.passive_age_sec : o.passive_age_sec,
       asOf,
       now,
+      cutoffs.clockAhead,
     );
     const passiveAgeLabel = passiveAgeSec !== null ? formatAge(passiveAgeSec) : null;
     const passiveWithinTtl = passiveAgeSec === null ? true : passiveAgeSec <= cutoffs.candidateTtl;
@@ -697,12 +830,14 @@
       fresh_enough_sec: cutoffs.freshEnough,
       reaction_soft_sec: cutoffs.soft,
       reaction_hard_sec: cutoffs.hard,
+      effective_hard_sec: effectiveHard,
       reaction_window_applicable: false,
       bottleneck_bookmaker: (bf && bf.bottleneck_bookmaker) || legSummary.bottleneck_bookmaker,
       legs: legSummary.legs,
       mixed_legs: legSummary.mixed,
       reason: (bf && bf.reason) || rv.reason || null,
       warning: null,
+      effective_until: null,
     };
 
     if (o.live || (bf && bf.phase === "live")) {
@@ -731,7 +866,7 @@
         severity: "critical",
         tone: "bad",
         tag_class: "bad",
-        status_sk: "Zneplatnené",
+        status_sk: "Overenie kurzu zlyhalo",
         badge_sk: `Zneplatnené${why}`,
         banner_sk: null,
         tooltip_sk: `Revalidácia neprešla${why}.`,
@@ -756,50 +891,98 @@
       };
     }
 
-    const actionUntil = finiteNum(o.actionable_until);
-    const actionExpired = o.actionable === true && actionUntil !== null && actionUntil <= now;
-    const identityExpired = o.identity_valid_until != null && finiteNum(o.identity_valid_until) !== null && Number(o.identity_valid_until) <= now;
-    const stateInactive = o.state != null && o.state !== "active";
-
-    // Strictly post-revalidation confirmation timestamp.
-    const legConfirmedTs = legSummary.legs.map((x) => x.confirmed_at).filter((v) => v !== null);
-    const allLegsConfirmed = legSummary.legs.length > 0 && legConfirmedTs.length === legSummary.legs.length;
-    const confirmedAt = finiteNum(bf && bf.confirmed_at)
-      ?? (allLegsConfirmed ? Math.min(...legConfirmedTs) : null)
-      ?? ((rvStatus === "confirmed" || rvStatus === "estimated") ? finiteNum(o.confirmed_at) : null);
-
     const bfPhase = bf && typeof bf.phase === "string" ? bf.phase : null;
     const isConfirmedPhase = bfPhase === "confirmed_window" || (bfPhase === null && rvStatus === "confirmed");
-    const isEstimatedPhase = bfPhase === "estimated_window" || (bfPhase === null && rvStatus === "estimated" && (confirmedAt !== null || rv.quotes_fresh === true));
-    const isExplicitExpired = bfPhase === "expired" || actionExpired || (stateInactive && (isConfirmedPhase || isEstimatedPhase));
+    const isEstimatedPhase = bfPhase === "estimated_window" || (bfPhase === null && rvStatus === "estimated" && (finitePos(o.confirmed_at) !== null || rv.quotes_fresh === true || legSummary.legs.some((x) => x.confirmed_at !== null)));
+    const actionUntil = finitePos(o.actionable_until);
+    const manualUntil = finitePos(o.manual_review_until);
+    const identUntil = finitePos(o.identity_valid_until);
+    const actionExpired = (isConfirmedPhase || o.actionable === true) && actionUntil !== null && actionUntil <= now;
+    const manualExpired = isEstimatedPhase && !isConfirmedPhase && manualUntil !== null && manualUntil <= now;
+    const identityExpired = identUntil !== null && identUntil <= now;
+    const stateInactive = o.state != null && o.state !== "active";
+    const isExplicitExpired = bfPhase === "expired" || actionExpired || manualExpired || (stateInactive && (isConfirmedPhase || isEstimatedPhase));
 
     if (isConfirmedPhase || isEstimatedPhase || isExplicitExpired) {
-      const confirmedAgeSec = ageFromTsOrSnapshot(
-        confirmedAt,
-        bf && bf.confirmed_age_sec !== undefined ? bf.confirmed_age_sec : o.confirmed_age_sec,
-        asOf,
-        now,
+      const effUntil = effectiveDeadlineOf(o, {
+        confirmed: isConfirmedPhase,
+        estimated: isEstimatedPhase && !isConfirmedPhase,
+      });
+      const legs = legSummary.legs;
+      const badAgeLeg = legs.find((x) => x.confirmed_age_sec === null) || null;
+      const anyLegMissingOrClockAhead = badAgeLeg !== null;
+      const anyLegBadPhase = legs.length > 0 && legs.some(
+        (x) => x.phase === "stale" || x.phase === "invalidated" || x.phase === "passive_catalog" || x.phase === "missing",
       );
+      const anyLegExpired = anyLegBadPhase || (legs.length > 0 && legs.some((x) => x.reaction_zone === "expired"));
+
+      // Strictly post-revalidation confirmation timestamp (earliest confirmed leg or backend confirmed_at).
+      const validLegConfirmedTs = legs.map((x) => x.confirmed_at).filter((v) => v !== null);
+      const allLegsHaveTs = legs.length > 0 && validLegConfirmedTs.length === legs.length;
+      const confirmedAt = anyLegMissingOrClockAhead
+        ? null
+        : (
+          (allLegsHaveTs ? Math.min(...validLegConfirmedTs) : null)
+          ?? finitePos(bf && bf.confirmed_at)
+          ?? ((rvStatus === "confirmed" || rvStatus === "estimated") ? finitePos(o.confirmed_at) : null)
+        );
+
+      let confirmedAgeSec;
+      if (anyLegMissingOrClockAhead) {
+        confirmedAgeSec = null;
+      } else if (legs.length > 0 && legs.every((x) => x.confirmed_age_sec !== null)) {
+        confirmedAgeSec = Math.max(...legs.map((x) => x.confirmed_age_sec));
+      } else {
+        confirmedAgeSec = ageFromTsOrSnapshot(
+          confirmedAt,
+          bf && bf.confirmed_age_sec !== undefined ? bf.confirmed_age_sec : o.confirmed_age_sec,
+          asOf,
+          now,
+          cutoffs.clockAhead,
+        );
+      }
+
       const publishExpired = isExplicitExpired
         || identityExpired
-        || (confirmedAgeSec !== null && cutoffs.publishMaxAge > 0 && confirmedAgeSec > cutoffs.publishMaxAge);
+        || anyLegMissingOrClockAhead
+        || anyLegExpired
+        || confirmedAgeSec === null
+        || (cutoffs.publishMaxAge > 0 && confirmedAgeSec > cutoffs.publishMaxAge);
+
       const rw = evaluateReactionWindow(
         confirmedAgeSec,
         { latency_warn_soft_sec: cutoffs.soft, latency_warn_hard_sec: cutoffs.hard },
-        { publishMaxAgeSec: cutoffs.publishMaxAge, estimated: isEstimatedPhase && !isConfirmedPhase, expired: publishExpired },
+        {
+          publishMaxAgeSec: cutoffs.publishMaxAge,
+          estimated: isEstimatedPhase && !isConfirmedPhase,
+          expired: publishExpired,
+        },
       );
-      const phase = publishExpired ? "expired" : (isEstimatedPhase && !isConfirmedPhase ? "estimated_window" : "confirmed_window");
+      const hardOnly = !isExplicitExpired
+        && !identityExpired
+        && !anyLegMissingOrClockAhead
+        && !anyLegBadPhase
+        && confirmedAgeSec !== null
+        && (cutoffs.publishMaxAge <= 0 || confirmedAgeSec <= cutoffs.publishMaxAge)
+        && cutoffs.hard > 0
+        && confirmedAgeSec > cutoffs.hard;
+      const phase = (publishExpired && !hardOnly)
+        ? "expired"
+        : (isEstimatedPhase && !isConfirmedPhase ? "estimated_window" : "confirmed_window");
+      const quotesRevalidated = phase === "confirmed_window" || phase === "estimated_window";
       const guaranteeVerified = Boolean(
         phase === "confirmed_window"
         && (bf ? bf.guarantee_verified !== false : (o.allocation ? o.allocation.guarantee_safe !== false : true)),
       );
+      const bottleneckBookmaker = (badAgeLeg && badAgeLeg.bookmaker) || baseResult.bottleneck_bookmaker;
       return {
         ...baseResult,
         phase,
+        bottleneck_bookmaker: bottleneckBookmaker,
         confirmed_at: confirmedAt,
         confirmed_age_sec: rw.ageSec,
         confirmed_age_label: rw.ageLabel,
-        quotes_revalidated: true,
+        quotes_revalidated: quotesRevalidated,
         guarantee_verified: guaranteeVerified,
         reaction_window_applicable: rw.applicable,
         reaction_zone: rw.zone,
@@ -810,19 +993,21 @@
         badge_sk: rw.badge_sk,
         banner_sk: rw.banner_sk,
         tooltip_sk: rw.zone === "expired"
-          ? `Reakčné okno potvrdeného kurzu vypršalo (limit ${formatThreshold(cutoffs.hard > 0 ? cutoffs.hard : cutoffs.publishMaxAge)}). Pred podaním spustite „Overiť kurzy“.`
+          ? `Reakčné okno potvrdeného kurzu vypršalo${effectiveHard > 0 ? ` (limit ${formatThreshold(effectiveHard)})` : ""}. Pred podaním spustite „Overiť kurzy“.`
           : rw.zone === "elevated"
             ? `Vek potvrdeného kurzu presiahol ${formatThreshold(cutoffs.soft)} — odporúčame rýchle podanie alebo opätovné overenie.`
             : `Vek potvrdeného kurzu od revalidácie (optimálne reakčné okno ≤ ${formatThreshold(cutoffs.soft)}).`,
         warning: rw.warning,
         tick_ts: confirmedAt,
+        effective_until: effUntil,
       };
     }
 
     // Phase A: passive_catalog (pre-revalidation, candidate TTL 300 s) — NEVER a critical reaction alarm!
     const ttlLbl = formatThreshold(cutoffs.candidateTtl);
     if (!passiveWithinTtl) {
-      const badge = passiveAgeLabel ? `Starší kurz v ponuke · ${passiveAgeLabel}` : "Starší kurz v ponuke";
+      const showPassiveAge = roundedExceedsThreshold(passiveAgeSec, cutoffs.candidateTtl);
+      const badge = showPassiveAge && passiveAgeLabel ? `Starší kurz v ponuke · ${passiveAgeLabel}` : `Starší kurz v ponuke (> ${ttlLbl})`;
       const banner = `Starší kurz v ponuke (> ${ttlLbl}) — pred stávkou overte kurzy.`;
       return {
         ...baseResult,
@@ -852,7 +1037,7 @@
       status_sk: "Čaká na potvrdenie",
       badge_sk: passiveBadge,
       banner_sk: null,
-      tooltip_sk: `Vek kurzu v pasívnej ponuke (kandidátny limit ${ttlLbl}). Reakčné okno (≤ ${formatThreshold(cutoffs.soft)} / > ${formatThreshold(cutoffs.hard)}) začína plynúť až po potvrdení kurzov.`,
+      tooltip_sk: `Vek kurzu v pasívnej ponuke (kandidátny limit ${ttlLbl}). Reakčné okno (≤ ${formatThreshold(cutoffs.soft)} / > ${formatThreshold(effectiveHard)}) začína plynúť až po potvrdení kurzov.`,
       tick_ts: passiveUpdatedTs,
     };
   }
@@ -865,10 +1050,13 @@
     DEFAULT_FRESH_ENOUGH_SEC,
     DEFAULT_REACTION_SOFT_SEC,
     DEFAULT_REACTION_HARD_SEC,
+    DEFAULT_CLOCK_AHEAD_SEC,
     BOOK_LABELS,
     bookShortName,
     formatAge,
     formatThreshold,
+    effectiveHardLimit,
+    effectiveDeadlineOf,
     toneToTagClass,
     severityToTone,
     evaluateReactionWindow,

@@ -307,3 +307,154 @@ test("Consumes backend additive opp.freshness contract and advances live with no
   assert.equal(liveLater.tone, "warn");
   assert.equal(liveLater.badge_sk, "Potvrdené pred 13 s · spomaľuje sa");
 });
+
+test("AG-REVIEW P1-1: fail-closed on missing or clock-ahead (+60 s) confirmed_at and multi-leg masking", () => {
+  // evaluateReactionWindow non-passive with null/negative/NaN fails closed to expired/bad
+  for (const badAge of [null, undefined, NaN, -1]) {
+    const rw = SF.evaluateReactionWindow(badAge, POLICY);
+    assert.equal(rw.zone, "expired");
+    assert.equal(rw.level, "hard_warn");
+    assert.equal(rw.tone, "bad");
+    assert.equal(rw.severity, "critical");
+    assert.equal(rw.warning.field, "policy_latency_hard_warn");
+  }
+
+  // Leg 0 has +60 s clock-ahead confirmed_at, Leg 1 has fresh 2 s confirmed_at -> opp & leg 0 MUST fail closed!
+  const clockAheadOpp = makeOpp({
+    actionable: true,
+    actionable_until: NOW + 28,
+    revalidation: {
+      status: "confirmed",
+      legs: [
+        { bookmaker: "NikeSK", fixture_id: "fx-NikeSK", market_id: "m1", selection_id: "s-home", confirmed_at: NOW + 60, status: "refreshed" },
+        { bookmaker: "Tipos", fixture_id: "fx-Tipos", market_id: "m1", selection_id: "s-away", confirmed_at: NOW - 2, status: "refreshed" },
+      ],
+    },
+    legs: [
+      makeLeg("NikeSK", "home", NOW - 30, { confirmed_at: NOW + 60 }),
+      makeLeg("Tipos", "away", NOW - 30, { confirmed_at: NOW - 2 }),
+    ],
+  });
+  const resAhead = SF.classifyOpportunityFreshness(clockAheadOpp, POLICY, NOW);
+  assert.equal(resAhead.phase, "expired");
+  assert.equal(resAhead.reaction_zone, "expired");
+  assert.equal(resAhead.tone, "bad");
+  assert.equal(resAhead.severity, "critical");
+  assert.equal(resAhead.quotes_revalidated, false);
+  assert.equal(resAhead.confirmed_age_sec, null);
+  assert.equal(resAhead.bottleneck_bookmaker, "NikeSK");
+  assert.equal(resAhead.legs[0].confirmed_age_sec, null);
+  assert.equal(resAhead.legs[0].reaction_zone, "expired");
+  assert.equal(resAhead.legs[0].tone, "bad");
+
+  // Missing confirmed_at on Leg 0 while Leg 1 is fresh 2 s in confirmed_window -> fail closed!
+  const missingLegOpp = makeOpp({
+    actionable: true,
+    actionable_until: NOW + 28,
+    revalidation: {
+      status: "confirmed",
+      legs: [
+        { bookmaker: "Tipos", fixture_id: "fx-Tipos", market_id: "m1", selection_id: "s-away", confirmed_at: NOW - 2, status: "refreshed" },
+      ],
+    },
+    legs: [
+      makeLeg("NikeSK", "home", NOW - 30, { confirmed_at: null }),
+      makeLeg("Tipos", "away", NOW - 30, { confirmed_at: NOW - 2 }),
+    ],
+  });
+  const resMissing = SF.classifyOpportunityFreshness(missingLegOpp, POLICY, NOW);
+  assert.equal(resMissing.phase, "expired");
+  assert.equal(resMissing.reaction_zone, "expired");
+  assert.equal(resMissing.tone, "bad");
+  assert.equal(resMissing.quotes_revalidated, false);
+});
+
+test("AG-REVIEW P1-2: manual_review_until & identity_valid_until expiry + quotes_revalidated=false when expired", () => {
+  const confAt = NOW - 4;
+  const estOpp = makeOpp({
+    actionable: false,
+    actionable_until: null,
+    manual_review_until: NOW + 5,
+    identity_valid_until: NOW + 300,
+    revalidation: {
+      status: "estimated",
+      quotes_fresh: true,
+      legs: [
+        { bookmaker: "NikeSK", fixture_id: "fx-NikeSK", market_id: "m1", selection_id: "s-home", confirmed_at: confAt },
+        { bookmaker: "Tipos", fixture_id: "fx-Tipos", market_id: "m1", selection_id: "s-away", confirmed_at: confAt },
+      ],
+    },
+    legs: [
+      makeLeg("NikeSK", "home", NOW - 50, { confirmed_at: confAt }),
+      makeLeg("Tipos", "away", NOW - 50, { confirmed_at: confAt }),
+    ],
+  });
+  const liveEst = SF.classifyOpportunityFreshness(estOpp, POLICY, NOW);
+  assert.equal(liveEst.phase, "estimated_window");
+  assert.equal(liveEst.reaction_zone, "optimal");
+  assert.equal(liveEst.quotes_revalidated, true);
+  assert.equal(liveEst.effective_until, NOW + 5);
+
+  // Advance past manual_review_until (NOW + 6 -> age 10 s <= 15 s, yet manual_review_until elapsed!)
+  const expEst = SF.classifyOpportunityFreshness(estOpp, POLICY, NOW + 6);
+  assert.equal(expEst.phase, "expired");
+  assert.equal(expEst.reaction_zone, "expired");
+  assert.equal(expEst.tone, "bad");
+  assert.equal(expEst.quotes_revalidated, false);
+  assert.equal(expEst.legs[0].reaction_zone, "expired");
+  assert.equal(expEst.legs[0].tone, "bad");
+  assert.equal(expEst.legs[1].reaction_zone, "expired");
+  assert.ok(!expEst.badge_sk.includes("> 15 s"), `early manual expiry at 10 s must not claim > 15 s: ${expEst.badge_sk}`);
+});
+
+test("AG-REVIEW P1-3 & P2-1: effectiveHard binding limit, no false inequality at 5 s, no tautological 15 s > 15 s / 10 s (> 10 s)", () => {
+  // Early expire at 5 s -> NO "> 15 s" anywhere in status_sk / badge_sk / banner_sk
+  const early5 = SF.evaluateReactionWindow(5, POLICY, { publishMaxAgeSec: 30, expired: true });
+  assert.equal(early5.zone, "expired");
+  assert.equal(early5.status_sk, "Potvrdenie vypršalo (5 s) — nutná nová kontrola");
+  assert.equal(early5.badge_sk, "Potvrdenie vypršalo (5 s) — nutná nová kontrola");
+  assert.equal(early5.banner_sk, "Potvrdenie vypršalo (5 s) — nutná nová kontrola kurzu pred podaním.");
+  assert.ok(!early5.status_sk.includes(">") && !early5.badge_sk.includes(">") && !early5.banner_sk.includes(">"));
+
+  // hard=25, publishMaxAge=15 (ROI >= 10%), age=18 -> cites binding 15 s, NEVER 25 s
+  const highRoiPolicy = { latency_warn_soft_sec: 10, latency_warn_hard_sec: 25 };
+  const confAt18 = NOW - 18;
+  const highRoiOpp = makeOpp({
+    profit: 12.0,
+    high_roi_review: false,
+    actionable: true,
+    actionable_until: confAt18 + 15,
+    revalidation: {
+      status: "confirmed",
+      legs: [
+        { bookmaker: "NikeSK", fixture_id: "fx-NikeSK", market_id: "m1", selection_id: "s-home", confirmed_at: confAt18 },
+        { bookmaker: "Tipos", fixture_id: "fx-Tipos", market_id: "m1", selection_id: "s-away", confirmed_at: confAt18 },
+      ],
+    },
+    legs: [
+      makeLeg("NikeSK", "home", NOW - 50, { confirmed_at: confAt18 }),
+      makeLeg("Tipos", "away", NOW - 50, { confirmed_at: confAt18 }),
+    ],
+  });
+  const hrRes = SF.classifyOpportunityFreshness(highRoiOpp, highRoiPolicy, NOW);
+  assert.equal(hrRes.phase, "expired");
+  assert.equal(hrRes.reaction_zone, "expired");
+  assert.equal(hrRes.effective_hard_sec, 15);
+  assert.equal(hrRes.badge_sk, "Potvrdenie vypršalo (18 s > 15 s) — nutná nová kontrola");
+  assert.ok(hrRes.banner_sk.includes("18 s > 15 s") && !hrRes.banner_sk.includes("25 s"), hrRes.banner_sk);
+  assert.ok(hrRes.tooltip_sk.includes("limit 15 s") && !hrRes.tooltip_sk.includes("25 s"), hrRes.tooltip_sk);
+
+  // Boundary 15.01 s -> NEVER emits "15 s > 15 s"
+  const b15 = SF.evaluateReactionWindow(15.01, POLICY, { publishMaxAgeSec: 30 });
+  assert.equal(b15.zone, "expired");
+  assert.equal(b15.badge_sk, "Potvrdenie vypršalo (> 15 s) — nutná nová kontrola");
+  assert.ok(!b15.badge_sk.includes("15 s > 15 s") && !b15.banner_sk.includes("15 s > 15 s"));
+
+  // Boundary 10.2 s -> NEVER emits "10 s · spomaľuje sa (> 10 s)"; 10.5 s rounds half-up to "11 s"
+  const b10 = SF.evaluateReactionWindow(10.2, POLICY, { publishMaxAgeSec: 30 });
+  assert.equal(b10.zone, "elevated");
+  assert.equal(b10.badge_sk, "Potvrdené · spomaľuje sa (> 10 s)");
+  assert.ok(!b10.banner_sk.includes("pred 10 s"), b10.banner_sk);
+  assert.equal(SF.formatAge(10.5), "11 s");
+  assert.equal(SF.formatAge(86400), "1 d");
+});

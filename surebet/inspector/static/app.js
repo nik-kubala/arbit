@@ -308,7 +308,7 @@ function ago(sec) {
     return globalThis.SurebetFreshness.formatAge(sec);
   }
   if (!isFinite(sec) || sec < 0) return "–";
-  const total = Math.max(0, Math.round(sec));
+  const total = Math.max(0, Math.floor(sec + 0.5));
   if (total < 60) return `${total} s`;
   if (total < 3600) {
     const m = Math.floor(total / 60), s = total % 60;
@@ -3601,7 +3601,7 @@ function renderArbShell() {
             phase: calcFresh.phase,
             estimated: calcFresh.phase === 'estimated_window',
             publishMaxAgeSec: calcFresh.publish_max_age_sec,
-            expired: calcFresh.phase === 'expired',
+            expired: calcFresh.phase === 'expired' || calcFresh.reaction_zone === 'expired',
           });
         } else {
           calc.setAge(null, { confirmed: false, phase: calcFresh ? calcFresh.phase : 'passive_catalog' });
@@ -3964,77 +3964,156 @@ function legQuoteTs(l, rl, al) {
     l && l.quote_updated_at, l && l.updated].find((v) => v != null && Number.isFinite(+v));
   return c == null ? null : +c;
 }
+const _FALLBACK_CLOCK_AHEAD_SEC = 5;
+function _fallbackAge(ts, n) {
+  const t = numOrNull(ts);
+  if (t === null || t <= 0) return null;
+  const raw = n - t;
+  if (raw < -_FALLBACK_CLOCK_AHEAD_SEC) return null;
+  return Math.max(0, raw);
+}
+function _fallbackEffectiveHard(hard, pubMax) {
+  if (hard > 0 && pubMax > 0) return Math.min(hard, pubMax);
+  return hard > 0 ? hard : pubMax;
+}
+function _fallbackEffectiveUntil(o, isConf, isEst) {
+  const ds = [];
+  const iv = numOrNull(o && o.identity_valid_until); if (iv !== null && iv > 0) ds.push(iv);
+  const au = numOrNull(o && o.actionable_until); if (isConf && au !== null && au > 0) ds.push(au);
+  const mu = numOrNull(o && o.manual_review_until); if (isEst && mu !== null && mu > 0) ds.push(mu);
+  return ds.length ? Math.min(...ds) : null;
+}
+function _fallbackExpiredCopy(age, effHard) {
+  const lbl = age !== null ? ago(age) : null;
+  const exceeds = age !== null && effHard > 0 && age > effHard;
+  const roundedGt = exceeds && Math.floor(age + 0.5) > effHard;
+  if (roundedGt && lbl) {
+    return {
+      status_sk: `Potvrdenie vypršalo (> ${effHard} s) — nutná nová kontrola`,
+      badge_sk: `Potvrdenie vypršalo (${lbl} > ${effHard} s) — nutná nová kontrola`,
+      banner_sk: `Potvrdenie vypršalo (${lbl} > ${effHard} s) — nutná nová kontrola kurzu pred podaním.`,
+    };
+  }
+  if (exceeds) {
+    const txt = `Potvrdenie vypršalo (> ${effHard} s) — nutná nová kontrola`;
+    return { status_sk: txt, badge_sk: txt, banner_sk: `Potvrdenie vypršalo (> ${effHard} s) — nutná nová kontrola kurzu pred podaním.` };
+  }
+  if (age !== null && lbl) {
+    const txt = `Potvrdenie vypršalo (${lbl}) — nutná nová kontrola`;
+    return { status_sk: txt, badge_sk: txt, banner_sk: `Potvrdenie vypršalo (${lbl}) — nutná nová kontrola kurzu pred podaním.` };
+  }
+  const txt = effHard > 0 ? `Potvrdenie vypršalo (> ${effHard} s) — nutná nová kontrola` : "Potvrdenie vypršalo — nutná nová kontrola";
+  return { status_sk: txt, badge_sk: txt, banner_sk: effHard > 0 ? `Potvrdenie vypršalo (> ${effHard} s) — nutná nová kontrola kurzu pred podaním.` : "Potvrdenie vypršalo — nutná nová kontrola kurzu pred podaním." };
+}
 function oppFreshnessOf(o, policy, n) {
   if (globalThis.SurebetFreshness && typeof globalThis.SurebetFreshness.classifyOpportunityFreshness === "function") {
     return globalThis.SurebetFreshness.classifyOpportunityFreshness(o, policy, n);
   }
   const isLive = Boolean(o && o.live);
-  const rvStatus = (o && o.revalidation && o.revalidation.status) || "detected";
-  const soft = Number.isFinite(Number(policy?.latency_warn_soft_sec)) ? Number(policy.latency_warn_soft_sec) : 10;
-  const hard = Number.isFinite(Number(policy?.latency_warn_hard_sec)) ? Number(policy.latency_warn_hard_sec) : 15;
-  const pubMax = (o && (o.high_roi_review || Number(o.profit) >= 10)) ? 15 : 30;
-  const passiveTs = (o && Array.isArray(o.legs) ? o.legs.map((l) => numOrNull(l && l.updated)).filter((v) => v !== null) : []);
+  const rv = (o && o.revalidation) || {};
+  const rvStatus = rv.status || "detected";
+  const soft = numOrNull(policy?.latency_warn_soft_sec) ?? 10;
+  const hard = numOrNull(policy?.latency_warn_hard_sec) ?? 15;
+  const pubMax = numOrNull(o?.actionable_window?.policy_max_age_sec)
+    ?? ((o && (o.high_roi_review || Number(o.profit) >= 10)) ? 15 : 30);
+  const effHard = _fallbackEffectiveHard(hard, pubMax);
+  const passiveTs = (o && Array.isArray(o.legs) ? o.legs.map((l) => numOrNull(l && l.updated)).filter((v) => v !== null && v > 0) : []);
   const oldestPassive = passiveTs.length ? Math.min(...passiveTs) : null;
-  const passiveAge = oldestPassive !== null ? Math.max(0, n - oldestPassive) : null;
+  const passiveAge = oldestPassive !== null ? _fallbackAge(oldestPassive, n) : null;
   if (isLive) {
     return { phase: "live", reaction_zone: "live", tone: "info", tag_class: "rs", reaction_window_applicable: false,
-      confirmed_at: null, confirmed_age_sec: null, passive_oldest_updated_at: oldestPassive, passive_age_sec: passiveAge,
-      candidate_ttl_sec: 300, publish_max_age_sec: pubMax, reaction_soft_sec: soft, reaction_hard_sec: hard,
+      quotes_revalidated: false, confirmed_at: null, confirmed_age_sec: null, passive_oldest_updated_at: oldestPassive,
+      passive_age_sec: passiveAge, candidate_ttl_sec: 300, publish_max_age_sec: pubMax, reaction_soft_sec: soft,
+      reaction_hard_sec: hard, effective_hard_sec: effHard, effective_until: null,
       badge_sk: "LIVE", status_sk: "LIVE kurz", banner_sk: null, tooltip_sk: "LIVE príležitosť.", tick_ts: oldestPassive, legs: [] };
   }
   if (rvStatus === "invalidated") {
     return { phase: "invalidated", reaction_zone: "invalidated", tone: "bad", tag_class: "bad", reaction_window_applicable: false,
-      confirmed_at: null, confirmed_age_sec: null, passive_oldest_updated_at: oldestPassive, passive_age_sec: passiveAge,
-      candidate_ttl_sec: 300, publish_max_age_sec: pubMax, reaction_soft_sec: soft, reaction_hard_sec: hard,
-      badge_sk: "Zneplatnené", status_sk: "Zneplatnené", banner_sk: null, tooltip_sk: "Revalidácia neprešla.", tick_ts: null, legs: [] };
+      quotes_revalidated: false, confirmed_at: null, confirmed_age_sec: null, passive_oldest_updated_at: oldestPassive,
+      passive_age_sec: passiveAge, candidate_ttl_sec: 300, publish_max_age_sec: pubMax, reaction_soft_sec: soft,
+      reaction_hard_sec: hard, effective_hard_sec: effHard, effective_until: null,
+      badge_sk: "Zneplatnené", status_sk: "Overenie kurzu zlyhalo", banner_sk: null, tooltip_sk: "Revalidácia neprešla.", tick_ts: null, legs: [] };
   }
   if (rvStatus === "refreshing") {
     const lbl = passiveAge !== null ? ago(passiveAge) : null;
     return { phase: "revalidation_pending", reaction_zone: "waiting", tone: "info", tag_class: "rs", reaction_window_applicable: false,
-      confirmed_at: null, confirmed_age_sec: null, passive_oldest_updated_at: oldestPassive, passive_age_sec: passiveAge,
-      candidate_ttl_sec: 300, publish_max_age_sec: pubMax, reaction_soft_sec: soft, reaction_hard_sec: hard,
+      quotes_revalidated: false, confirmed_at: null, confirmed_age_sec: null, passive_oldest_updated_at: oldestPassive,
+      passive_age_sec: passiveAge, candidate_ttl_sec: 300, publish_max_age_sec: pubMax, reaction_soft_sec: soft,
+      reaction_hard_sec: hard, effective_hard_sec: effHard, effective_until: null,
       badge_sk: lbl ? `Overuje sa… · ponuka ${lbl}` : "Overuje sa kurz…", status_sk: "Overuje sa kurz…", banner_sk: null,
       tooltip_sk: "Prebieha kontrola kurzov u stávkoviek.", tick_ts: oldestPassive, legs: [] };
   }
-  if (rvStatus === "confirmed") {
-    const rvCats = (o.revalidation && Array.isArray(o.revalidation.legs) ? o.revalidation.legs.map((x) => numOrNull(x && x.confirmed_at)).filter((v) => v !== null) : []);
-    const confAt = rvCats.length ? Math.min(...rvCats) : numOrNull(o.confirmed_at);
-    const confAge = confAt !== null ? Math.max(0, n - confAt) : null;
-    const lbl = confAge !== null ? ago(confAge) : null;
-    const expired = (o.actionable === true && numOrNull(o.actionable_until) !== null && numOrNull(o.actionable_until) <= n)
-      || (confAge !== null && ((hard > 0 && confAge > hard) || confAge > pubMax));
-    if (expired) {
-      const paren = lbl && confAge > (hard || pubMax) ? `${lbl} > ${hard || pubMax} s` : `> ${hard || pubMax} s`;
-      return { phase: "expired", reaction_zone: "expired", tone: "bad", tag_class: "bad", reaction_window_applicable: true,
+  const isConf = rvStatus === "confirmed";
+  const isEst = rvStatus === "estimated" && (rv.quotes_fresh === true || numOrNull(o.confirmed_at) !== null || (Array.isArray(rv.legs) && rv.legs.some((x) => numOrNull(x && x.confirmed_at) !== null)));
+  if (isConf || isEst) {
+    const rvLegs = Array.isArray(rv.legs) ? rv.legs : [];
+    const legList = Array.isArray(o.legs) ? o.legs : [];
+    const legCats = legList.map((l) => {
+      const rl = rvLegs.find((x) => legMatches(x, l)) || null;
+      return numOrNull(l?.confirmed_at) ?? numOrNull(rl?.confirmed_at);
+    });
+    const legAges = legCats.map((ts) => _fallbackAge(ts, n));
+    const anyLegBad = legList.length > 0 && legAges.some((a) => a === null);
+    let confAt = null, confAge = null;
+    if (!anyLegBad) {
+      if (legList.length > 0) {
+        confAt = Math.min(...legCats);
+        confAge = Math.max(...legAges);
+      } else {
+        confAt = numOrNull(o.confirmed_at);
+        confAge = _fallbackAge(confAt, n);
+      }
+    }
+    const effUntil = _fallbackEffectiveUntil(o, isConf, isEst);
+    const deadlineExp = (effUntil !== null && effUntil <= n) || (o.state != null && o.state !== "active");
+    const overPub = confAge !== null && pubMax > 0 && confAge > pubMax;
+    const overHard = confAge !== null && hard > 0 && confAge > hard;
+    if (deadlineExp || anyLegBad || confAge === null || overPub || overHard) {
+      const copy = _fallbackExpiredCopy(confAge, effHard);
+      const hardOnly = !deadlineExp && !anyLegBad && confAge !== null && !overPub && overHard;
+      const phase = hardOnly ? (isEst ? "estimated_window" : "confirmed_window") : "expired";
+      return { phase, reaction_zone: "expired", tone: "bad", tag_class: "bad", reaction_window_applicable: true,
+        quotes_revalidated: phase === "confirmed_window" || phase === "estimated_window",
         confirmed_at: confAt, confirmed_age_sec: confAge, passive_oldest_updated_at: oldestPassive, passive_age_sec: passiveAge,
         candidate_ttl_sec: 300, publish_max_age_sec: pubMax, reaction_soft_sec: soft, reaction_hard_sec: hard,
-        badge_sk: `Potvrdenie vypršalo (${paren}) — nutná nová kontrola`,
-        status_sk: `Potvrdenie vypršalo (> ${hard || pubMax} s) — nutná nová kontrola`,
-        banner_sk: `Potvrdenie vypršalo (${paren}) — nutná nová kontrola kurzu pred podaním.`,
-        tooltip_sk: "Platnosť potvrdenia vypršala — pred podaním znova overte kurzy.", tick_ts: confAt, legs: [] };
+        effective_hard_sec: effHard, effective_until: effUntil,
+        badge_sk: copy.badge_sk, status_sk: copy.status_sk, banner_sk: copy.banner_sk,
+        tooltip_sk: `Reakčné okno potvrdeného kurzu vypršalo${effHard > 0 ? ` (limit ${effHard} s)` : ""}. Pred podaním spustite „Overiť kurzy“.`,
+        tick_ts: confAt, legs: [] };
     }
-    if (confAge !== null && soft > 0 && confAge > soft) {
-      return { phase: "confirmed_window", reaction_zone: "elevated", tone: "warn", tag_class: "warn", reaction_window_applicable: true,
-        confirmed_at: confAt, confirmed_age_sec: confAge, passive_oldest_updated_at: oldestPassive, passive_age_sec: passiveAge,
-        candidate_ttl_sec: 300, publish_max_age_sec: pubMax, reaction_soft_sec: soft, reaction_hard_sec: hard,
-        badge_sk: `Potvrdené pred ${lbl} · spomaľuje sa`, status_sk: `Potvrdené pred ${lbl} · spomaľuje sa`,
-        banner_sk: `Potvrdené pred ${lbl} · spomaľuje sa (> ${soft} s) — sledujte zmenu kurzu alebo znova overte.`,
-        tooltip_sk: "Vek potvrdeného kurzu presiahol 10 s.", tick_ts: confAt, legs: [] };
+    const lbl = ago(confAge);
+    const phase = isEst ? "estimated_window" : "confirmed_window";
+    if (soft > 0 && confAge > soft) {
+      const showAge = Math.floor(confAge + 0.5) > soft;
+      const badge = showAge
+        ? (isEst ? `Overené pred ${lbl} · spomaľuje sa (bez garancie)` : `Potvrdené pred ${lbl} · spomaľuje sa`)
+        : (isEst ? `Overené · spomaľuje sa (> ${soft} s, bez garancie)` : `Potvrdené · spomaľuje sa (> ${soft} s)`);
+      const banner = showAge
+        ? (isEst ? `Overené pred ${lbl} · spomaľuje sa (> ${soft} s, bez garancie) — sledujte zmenu kurzu alebo znova overte.` : `Potvrdené pred ${lbl} · spomaľuje sa (> ${soft} s) — sledujte zmenu kurzu alebo znova overte.`)
+        : (isEst ? `Overené · spomaľuje sa (> ${soft} s, bez garancie) — sledujte zmenu kurzu alebo znova overte.` : `Potvrdené · spomaľuje sa (> ${soft} s) — sledujte zmenu kurzu alebo znova overte.`);
+      return { phase, reaction_zone: "elevated", tone: "warn", tag_class: "warn", reaction_window_applicable: true,
+        quotes_revalidated: true, confirmed_at: confAt, confirmed_age_sec: confAge, passive_oldest_updated_at: oldestPassive,
+        passive_age_sec: passiveAge, candidate_ttl_sec: 300, publish_max_age_sec: pubMax, reaction_soft_sec: soft,
+        reaction_hard_sec: hard, effective_hard_sec: effHard, effective_until: effUntil,
+        badge_sk: badge, status_sk: badge, banner_sk: banner,
+        tooltip_sk: `Vek potvrdeného kurzu presiahol ${soft} s.`, tick_ts: confAt, legs: [] };
     }
-    return { phase: "confirmed_window", reaction_zone: "optimal", tone: "ok", tag_class: "ok", reaction_window_applicable: confAge !== null,
-      confirmed_at: confAt, confirmed_age_sec: confAge, passive_oldest_updated_at: oldestPassive, passive_age_sec: passiveAge,
-      candidate_ttl_sec: 300, publish_max_age_sec: pubMax, reaction_soft_sec: soft, reaction_hard_sec: hard,
-      badge_sk: lbl ? `Potvrdené pred ${lbl} · reakčné okno OK` : "Potvrdené · reakčné okno OK",
-      status_sk: lbl ? `Potvrdené pred ${lbl} · reakčné okno OK` : "Potvrdené · reakčné okno OK",
-      banner_sk: null, tooltip_sk: "Čerstvo potvrdený kurz.", tick_ts: confAt, legs: [] };
+    const okTxt = isEst ? `Overené pred ${lbl} · bez garancie` : `Potvrdené pred ${lbl} · reakčné okno OK`;
+    return { phase, reaction_zone: "optimal", tone: "ok", tag_class: "ok", reaction_window_applicable: true,
+      quotes_revalidated: true, confirmed_at: confAt, confirmed_age_sec: confAge, passive_oldest_updated_at: oldestPassive,
+      passive_age_sec: passiveAge, candidate_ttl_sec: 300, publish_max_age_sec: pubMax, reaction_soft_sec: soft,
+      reaction_hard_sec: hard, effective_hard_sec: effHard, effective_until: effUntil,
+      badge_sk: okTxt, status_sk: okTxt, banner_sk: null, tooltip_sk: "Čerstvo potvrdený kurz.", tick_ts: confAt, legs: [] };
   }
   const pLbl = passiveAge !== null ? ago(passiveAge) : null;
   const overTtl = passiveAge !== null && passiveAge > 300;
+  const showPassiveAge = overTtl && Math.floor(passiveAge + 0.5) > 300;
   return { phase: "passive_catalog", reaction_zone: "waiting", tone: overTtl ? "warn" : "neutral", tag_class: overTtl ? "warn" : "stale",
-    reaction_window_applicable: false, confirmed_at: null, confirmed_age_sec: null,
+    reaction_window_applicable: false, quotes_revalidated: false, confirmed_at: null, confirmed_age_sec: null,
     passive_oldest_updated_at: oldestPassive, passive_age_sec: passiveAge,
     candidate_ttl_sec: 300, publish_max_age_sec: pubMax, reaction_soft_sec: soft, reaction_hard_sec: hard,
-    badge_sk: overTtl ? `Starší kurz v ponuke · ${pLbl}` : (pLbl ? `Čaká na potvrdenie · vek v ponuke ${pLbl}` : "Čaká na potvrdenie"),
+    effective_hard_sec: effHard, effective_until: null,
+    badge_sk: overTtl ? (showPassiveAge ? `Starší kurz v ponuke · ${pLbl}` : "Starší kurz v ponuke (> 5 m)") : (pLbl ? `Čaká na potvrdenie · vek v ponuke ${pLbl}` : "Čaká na potvrdenie"),
     status_sk: overTtl ? "Starší kurz v ponuke" : "Čaká na potvrdenie",
     banner_sk: overTtl ? "Starší kurz v ponuke (> 5 m) — pred stávkou overte kurzy." : null,
     tooltip_sk: "Pasívny vek kurzu v ponuke — čaká na potvrdenie.", tick_ts: oldestPassive, legs: [] };
@@ -4043,34 +4122,49 @@ function legFreshnessOf(l, o, rl, al, policy, n) {
   if (globalThis.SurebetFreshness && typeof globalThis.SurebetFreshness.classifyLegFreshness === "function") {
     return globalThis.SurebetFreshness.classifyLegFreshness(l, o, rl, al, policy, n);
   }
-  const ts = legQuoteTs(l, rl, al);
-  const age = ts !== null ? Math.max(0, n - ts) : null;
-  const lbl = age !== null ? ago(age) : "–";
-  const confTs = numOrNull(l?.confirmed_at) ?? numOrNull(rl?.confirmed_at) ?? numOrNull(al?.confirmed_at);
+  const rvStatus = o?.revalidation?.status || "detected";
+  const soft = numOrNull(policy?.latency_warn_soft_sec) ?? 10;
+  const hard = numOrNull(policy?.latency_warn_hard_sec) ?? 15;
+  const pubMax = numOrNull(o?.actionable_window?.policy_max_age_sec) ?? ((o && (o.high_roi_review || Number(o.profit) >= 10)) ? 15 : 30);
+  const confTs = (rvStatus !== "refreshing" && rvStatus !== "invalidated")
+    ? (numOrNull(l?.confirmed_at) ?? numOrNull(rl?.confirmed_at) ?? numOrNull(al?.confirmed_at)) : null;
   const bookShort = String(l?.bookmaker || "–");
-  if (confTs !== null && o?.revalidation?.status !== "refreshing") {
-    return { bookmaker: bookShort, book_short: bookShort, phase: "confirmed", tone: age > 15 ? "bad" : age > 10 ? "warn" : "ok",
-      reaction_zone: age > 15 ? "expired" : age > 10 ? "elevated" : "optimal",
-      short_badge_sk: `${bookShort} · potvrdené ${lbl}`, cell_label_sk: `potvrdené ${lbl}`,
-      tooltip_sk: `${bookShort}: potvrdené pred ${lbl}.`, tick_ts: confTs, tick_phase: "confirmed" };
+  if (confTs !== null) {
+    const isEst = rvStatus === "estimated";
+    const confAge = _fallbackAge(confTs, n);
+    const effUntil = _fallbackEffectiveUntil(o, !isEst, isEst);
+    const exp = confAge === null || (effUntil !== null && effUntil <= n) || (pubMax > 0 && confAge > pubMax) || (hard > 0 && confAge > hard);
+    const lbl = confAge !== null ? ago(confAge) : null;
+    const tone = exp ? "bad" : (soft > 0 && confAge > soft ? "warn" : "ok");
+    const zone = exp ? "expired" : (soft > 0 && confAge > soft ? "elevated" : "optimal");
+    const verb = exp ? "vypršalo" : (isEst ? "overené" : "potvrdené");
+    return { bookmaker: bookShort, book_short: bookShort, phase: exp && (confAge === null || (pubMax > 0 && confAge > pubMax) || (effUntil !== null && effUntil <= n)) ? "stale" : (isEst ? "estimated" : "confirmed"),
+      tone, reaction_zone: zone, short_badge_sk: lbl ? `${bookShort} · ${verb} ${lbl}` : `${bookShort} · ${verb}`,
+      cell_label_sk: lbl ? `${verb} ${lbl}` : verb, tooltip_sk: `${bookShort}: ${verb}${lbl ? ` ${lbl}` : ""}.`,
+      tick_ts: confTs, tick_phase: isEst ? "estimated" : "confirmed", effective_until: effUntil };
   }
+  const ts = numOrNull(l?.updated) ?? legQuoteTs(l, rl, al);
+  const age = _fallbackAge(ts, n);
+  const lbl = age !== null ? ago(age) : "–";
   return { bookmaker: bookShort, book_short: bookShort, phase: "passive_catalog", tone: age !== null && age > 300 ? "warn" : "neutral",
     reaction_zone: "waiting", short_badge_sk: `${bookShort} · ponuka ${lbl}`, cell_label_sk: `ponuka ${lbl}`,
-    tooltip_sk: `${bookShort}: pasívny vek v ponuke (${lbl}).`, tick_ts: ts, tick_phase: "passive_catalog" };
+    tooltip_sk: `${bookShort}: pasívny vek v ponuke (${lbl}).`, tick_ts: ts, tick_phase: "passive_catalog", effective_until: null };
 }
 function legAgeCellHtml(lf, fallbackTs, fresh, n) {
   if (lf && lf.phase === "invalidated") {
-    return `<span class="leg-fresh-pill bad" title="${esc(lf.tooltip_sk || "")}">${esc(lf.cell_label_sk || "zneplatnené")}</span>`;
+    return `<span class="leg-fresh-pill bad" data-fresh-zone="invalidated" title="${esc(lf.tooltip_sk || "")}">${esc(lf.cell_label_sk || "zneplatnené")}</span>`;
   }
   const ts = lf && lf.tick_ts != null && Number.isFinite(+lf.tick_ts) ? +lf.tick_ts : fallbackTs;
   if (ts == null || !Number.isFinite(+ts)) {
     return lf && lf.cell_label_sk && lf.cell_label_sk !== "–"
-      ? `<span class="leg-fresh-pill ${esc(lf.tone || "neutral")}" title="${esc(lf.tooltip_sk || "")}">${esc(lf.cell_label_sk)}</span>`
+      ? `<span class="leg-fresh-pill ${esc(lf.tone || "neutral")}" data-fresh-zone="${esc(lf.reaction_zone || "")}" title="${esc(lf.tooltip_sk || "")}">${esc(lf.cell_label_sk)}</span>`
       : "–";
   }
   const t = +ts;
-  const ageTxt = ago(Math.max(0, n - t));
+  const ageVal = _fallbackAge(t, n);
+  const ageTxt = ageVal !== null ? ago(ageVal) : "–";
   const phase = lf ? lf.phase : "passive_catalog";
+  const effUntil = lf && lf.effective_until != null ? lf.effective_until : (fresh.effective_until ?? "");
   const prefix = phase === "confirmed"
     ? (lf.reaction_zone === "expired" ? "vypršalo " : "potvrdené ")
     : phase === "estimated"
@@ -4079,7 +4173,7 @@ function legAgeCellHtml(lf, fallbackTs, fresh, n) {
       : phase === "revalidation_pending" ? "overuje sa · "
       : phase === "live" ? "LIVE "
       : "ponuka ";
-  return `<span class="leg-age-cell"><span class="leg-fresh-pill ${esc(lf?.tone || "neutral")}" data-leg-cell-pill data-leg-fresh-phase="${esc(phase)}" data-leg-fresh-ts="${t}" data-fresh-soft="${esc(fresh.reaction_soft_sec)}" data-fresh-hard="${esc(fresh.reaction_hard_sec)}" data-fresh-ttl="${esc(fresh.candidate_ttl_sec)}" data-fresh-pubmax="${esc(fresh.publish_max_age_sec)}" title="${esc(lf?.tooltip_sk || "")}"><span data-leg-cell-prefix>${esc(prefix)}</span><span data-quote-ts="${t}">${ageTxt}</span></span> <span class="dim">(${esc(fmtT(t))})</span></span>`;
+  return `<span class="leg-age-cell"><span class="leg-fresh-pill ${esc(lf?.tone || "neutral")}" data-leg-cell-pill data-leg-book="${esc(lf?.bookmaker || "")}" data-leg-fresh-phase="${esc(phase)}" data-fresh-zone="${esc(lf?.reaction_zone || "")}" data-leg-fresh-ts="${t}" data-fresh-soft="${esc(fresh.reaction_soft_sec)}" data-fresh-hard="${esc(fresh.reaction_hard_sec)}" data-fresh-ttl="${esc(fresh.candidate_ttl_sec)}" data-fresh-pubmax="${esc(fresh.publish_max_age_sec)}" data-fresh-until="${effUntil !== null && effUntil !== "" ? esc(effUntil) : ""}" title="${esc(lf?.tooltip_sk || "")}"><span data-leg-cell-prefix>${esc(prefix)}</span><span data-quote-ts="${t}">${ageTxt}</span></span> <span class="dim">(${esc(fmtT(t))})</span></span>`;
 }
 
 
@@ -4579,13 +4673,15 @@ function oppCard(o, a, n, opened) {
   const policySignalsHtml = !isLive
     ? `<div class="pol-opp-alerts" data-fresh-alerts-for="${esc(o.key)}"${hasPolicyAlerts ? "" : " hidden"}>${pairRisk.blocks.map((b) => `<div class="banner bad">${I.warn}<div><b>Blokované pravidlom:</b> ${esc(b.message)}</div></div>`).join("")}${pairRisk.warnings.map((w) => `<div class="banner warn">${I.warn}<div>${esc(w.message)}</div></div>`).join("")}<div data-fresh-banner-slot>${freshBannerHtml}</div></div>`
     : "";
+  const freshUntil = fresh.effective_until != null ? Number(fresh.effective_until) : (actionUntil !== null ? Number(actionUntil) : null);
   const freshPillHtml = (!isLive && fresh.phase !== "invalidated")
-    ? `<span class="tag ${esc(fresh.tag_class)}" data-fresh-pill data-opp-fresh-key="${esc(o.key)}" data-fresh-phase="${esc(fresh.phase)}" data-fresh-ts="${fresh.tick_ts ?? ""}" data-fresh-soft="${esc(fresh.reaction_soft_sec)}" data-fresh-hard="${esc(fresh.reaction_hard_sec)}" data-fresh-ttl="${esc(fresh.candidate_ttl_sec)}" data-fresh-pubmax="${esc(fresh.publish_max_age_sec)}" data-fresh-est="${fresh.phase === "estimated_window" ? "1" : "0"}" data-fresh-until="${actionUntil !== null ? Number(actionUntil) : ""}" title="${esc(fresh.tooltip_sk)}">${esc(fresh.badge_sk)}</span>`
+    ? `<span class="tag ${esc(fresh.tag_class)}" data-fresh-pill data-opp-fresh-key="${esc(o.key)}" data-fresh-phase="${esc(fresh.phase)}" data-fresh-zone="${esc(fresh.reaction_zone || "")}" data-fresh-ts="${fresh.tick_ts ?? ""}" data-fresh-soft="${esc(fresh.reaction_soft_sec)}" data-fresh-hard="${esc(fresh.reaction_hard_sec)}" data-fresh-ttl="${esc(fresh.candidate_ttl_sec)}" data-fresh-pubmax="${esc(fresh.publish_max_age_sec)}" data-fresh-est="${fresh.phase === "estimated_window" || estimated ? "1" : "0"}" data-fresh-until="${freshUntil !== null ? freshUntil : ""}" title="${esc(fresh.tooltip_sk)}">${esc(fresh.badge_sk)}</span>`
     : "";
   const freshStripHtml = (!isLive && legFreshItems.length)
-    ? `<div class="opp-fresh-strip" data-opp-fresh-strip><span class="opp-fresh-label">Čerstvosť nôh:</span>${legFreshItems.map((lf) =>
-        `<span class="leg-fresh-pill ${esc(lf.tone || "neutral")}" data-leg-fresh-pill data-leg-book="${esc(lf.bookmaker)}" data-leg-fresh-phase="${esc(lf.phase)}" data-leg-fresh-ts="${lf.tick_ts ?? ""}" data-fresh-soft="${esc(fresh.reaction_soft_sec)}" data-fresh-hard="${esc(fresh.reaction_hard_sec)}" data-fresh-ttl="${esc(fresh.candidate_ttl_sec)}" data-fresh-pubmax="${esc(fresh.publish_max_age_sec)}" title="${esc(lf.tooltip_sk)}">${esc(lf.short_badge_sk)}</span>`
-      ).join("")}</div>`
+    ? `<div class="opp-fresh-strip" data-opp-fresh-strip><span class="opp-fresh-label">Čerstvosť nôh:</span>${legFreshItems.map((lf) => {
+        const legUntil = lf.effective_until != null ? Number(lf.effective_until) : freshUntil;
+        return `<span class="leg-fresh-pill ${esc(lf.tone || "neutral")}" data-leg-fresh-pill data-leg-book="${esc(lf.bookmaker)}" data-leg-fresh-phase="${esc(lf.phase)}" data-fresh-zone="${esc(lf.reaction_zone || "")}" data-leg-fresh-ts="${lf.tick_ts ?? ""}" data-fresh-soft="${esc(fresh.reaction_soft_sec)}" data-fresh-hard="${esc(fresh.reaction_hard_sec)}" data-fresh-ttl="${esc(fresh.candidate_ttl_sec)}" data-fresh-pubmax="${esc(fresh.publish_max_age_sec)}" data-fresh-until="${legUntil !== null ? legUntil : ""}" title="${esc(lf.tooltip_sk)}">${esc(lf.short_badge_sk)}</span>`;
+      }).join("")}</div>`
     : "";
   const showStornoBar = !isLive && o.state === "active" && a.execution && a.running && !S.arbPollErr && !expiredCard && settStatus !== "incompatible" && !!assistedOrder;
   const stornoBarHtml = showStornoBar
@@ -5478,23 +5574,32 @@ function updateFreshnessOnTick(n) {
   const sf = globalThis.SurebetFreshness;
   if (!sf || typeof sf.evaluateReactionWindow !== "function") return;
   const attr = (el, k) => (el.getAttribute ? el.getAttribute(k) : null);
+  const setAttr = (el, k, v) => { if (el.setAttribute) el.setAttribute(k, String(v)); };
+  const ahead = sf.DEFAULT_CLOCK_AHEAD_SEC ?? 5;
+  const safeAge = (ts) => {
+    const raw = n - ts;
+    return raw < -ahead ? null : Math.max(0, raw);
+  };
   for (const pill of $$("[data-fresh-pill]")) {
     const phase = attr(pill, "data-fresh-phase") || "";
     const tsRaw = attr(pill, "data-fresh-ts");
     const ts = tsRaw !== null && tsRaw !== "" && Number.isFinite(+tsRaw) ? +tsRaw : null;
-    if (ts === null) continue;
+    const untilRaw = attr(pill, "data-fresh-until");
+    const until = untilRaw !== null && untilRaw !== "" && Number.isFinite(+untilRaw) ? +untilRaw : null;
+    if (ts === null && until === null) continue;
     const soft = Number(attr(pill, "data-fresh-soft") || 10);
     const hard = Number(attr(pill, "data-fresh-hard") || 15);
     const ttl = Number(attr(pill, "data-fresh-ttl") || 300);
     const pubMax = Number(attr(pill, "data-fresh-pubmax") || 30);
     const est = attr(pill, "data-fresh-est") === "1";
-    const untilRaw = attr(pill, "data-fresh-until");
-    const until = untilRaw !== null && untilRaw !== "" && Number.isFinite(+untilRaw) ? +untilRaw : null;
-    const age = Math.max(0, n - ts);
-    const ageLbl = sf.formatAge(age);
-    let badge = null, tagCls = null, banner = null, tone = null;
+    const effHard = typeof sf.effectiveHardLimit === "function" ? sf.effectiveHardLimit(hard, pubMax) : (hard > 0 && pubMax > 0 ? Math.min(hard, pubMax) : (hard || pubMax));
+    const age = ts !== null ? safeAge(ts) : null;
+    const ageLbl = age !== null ? sf.formatAge(age) : null;
+    let badge = null, tagCls = null, banner = null, tone = null, nextPhase = phase, nextZone = null, tip = null;
     if (phase === "confirmed_window" || phase === "estimated_window" || phase === "expired") {
-      const exp = phase === "expired" || (until !== null && until <= n) || (pubMax > 0 && age > pubMax);
+      const deadlineExp = until !== null && until <= n;
+      const pubExp = age !== null && pubMax > 0 && age > pubMax;
+      const exp = phase === "expired" || deadlineExp || pubExp || age === null;
       const rw = sf.evaluateReactionWindow(age, { latency_warn_soft_sec: soft, latency_warn_hard_sec: hard }, {
         publishMaxAgeSec: pubMax, estimated: est, expired: exp,
       });
@@ -5502,20 +5607,38 @@ function updateFreshnessOnTick(n) {
       tone = rw.tone;
       tagCls = sf.toneToTagClass(rw.tone);
       banner = rw.banner_sk;
-    } else if (phase === "revalidation_pending") {
+      nextZone = rw.zone;
+      nextPhase = (phase === "expired" || deadlineExp || pubExp || age === null) ? "expired" : phase;
+      tip = rw.zone === "expired"
+        ? `Reakčné okno potvrdeného kurzu vypršalo${effHard > 0 ? ` (limit ${sf.formatThreshold(effHard)})` : ""}. Pred podaním spustite „Overiť kurzy“.`
+        : rw.zone === "elevated"
+          ? `Vek potvrdeného kurzu presiahol ${sf.formatThreshold(soft)} — odporúčame rýchle podanie alebo opätovné overenie.`
+          : `Vek potvrdeného kurzu od revalidácie (optimálne reakčné okno ≤ ${sf.formatThreshold(soft)}).`;
+    } else if (phase === "revalidation_pending" && ageLbl) {
       badge = `Overuje sa… · ponuka ${ageLbl}`;
       tone = "info";
       tagCls = "rs";
-    } else if (phase === "passive_catalog") {
+      nextZone = "waiting";
+      tip = `Prebieha prioritná kontrola kurzov u stávkoviek. Pasívny vek v ponuke: ${ageLbl}.`;
+    } else if (phase === "passive_catalog" && age !== null) {
       const overTtl = ttl > 0 && age > ttl;
-      badge = overTtl ? `Starší kurz v ponuke · ${ageLbl}` : `Čaká na potvrdenie · vek v ponuke ${ageLbl}`;
+      const ttlLbl = sf.formatThreshold(ttl);
+      const showPassiveAge = overTtl && Math.floor(age + 0.5) > ttl;
+      badge = overTtl ? (showPassiveAge ? `Starší kurz v ponuke · ${ageLbl}` : `Starší kurz v ponuke (> ${ttlLbl})`) : `Čaká na potvrdenie · vek v ponuke ${ageLbl}`;
       tone = overTtl ? "warn" : "neutral";
       tagCls = overTtl ? "warn" : "stale";
-      banner = overTtl ? `Starší kurz v ponuke (> ${sf.formatThreshold(ttl)}) — pred stávkou overte kurzy.` : null;
+      nextZone = "waiting";
+      banner = overTtl ? `Starší kurz v ponuke (> ${ttlLbl}) — pred stávkou overte kurzy.` : null;
+      tip = overTtl
+        ? `Pasívny kurz v ponuke presiahol kandidátny limit ${ttlLbl}. Pred stávkou je nutné overenie kurzov.`
+        : `Vek kurzu v pasívnej ponuke (kandidátny limit ${ttlLbl}). Reakčné okno (≤ ${sf.formatThreshold(soft)} / > ${sf.formatThreshold(effHard)}) začína plynúť až po potvrdení kurzov.`;
     }
     if (badge !== null) {
       pill.textContent = badge;
       pill.className = `tag ${tagCls}`;
+      if (nextPhase) setAttr(pill, "data-fresh-phase", nextPhase);
+      if (nextZone) setAttr(pill, "data-fresh-zone", nextZone);
+      if (tip) setAttr(pill, "title", tip);
       const card = pill.closest ? pill.closest(".opp") : null;
       const alertsBox = card && card.querySelector ? card.querySelector("[data-fresh-alerts-for]") : null;
       const slot = alertsBox && alertsBox.querySelector ? alertsBox.querySelector("[data-fresh-banner-slot]") : null;
@@ -5533,50 +5656,86 @@ function updateFreshnessOnTick(n) {
     const phase = attr(lp, "data-leg-fresh-phase") || "";
     const tsRaw = attr(lp, "data-leg-fresh-ts");
     const ts = tsRaw !== null && tsRaw !== "" && Number.isFinite(+tsRaw) ? +tsRaw : null;
-    if (ts === null) continue;
+    const untilRaw = attr(lp, "data-fresh-until");
+    const until = untilRaw !== null && untilRaw !== "" && Number.isFinite(+untilRaw) ? +untilRaw : null;
+    if (ts === null && until === null) continue;
     const book = sf.bookShortName(attr(lp, "data-leg-book") || "");
     const soft = Number(attr(lp, "data-fresh-soft") || 10);
     const hard = Number(attr(lp, "data-fresh-hard") || 15);
     const ttl = Number(attr(lp, "data-fresh-ttl") || 300);
     const pubMax = Number(attr(lp, "data-fresh-pubmax") || 30);
-    const age = Math.max(0, n - ts);
-    const ageLbl = sf.formatAge(age);
+    const effHard = typeof sf.effectiveHardLimit === "function" ? sf.effectiveHardLimit(hard, pubMax) : (hard > 0 && pubMax > 0 ? Math.min(hard, pubMax) : (hard || pubMax));
+    const age = ts !== null ? safeAge(ts) : null;
+    const ageLbl = age !== null ? sf.formatAge(age) : null;
     if (phase === "confirmed" || phase === "estimated" || phase === "stale") {
+      const deadlineExp = until !== null && until <= n;
+      const pubExp = age !== null && pubMax > 0 && age > pubMax;
+      const isExp = phase === "stale" || deadlineExp || pubExp || age === null;
       const rw = sf.evaluateReactionWindow(age, { latency_warn_soft_sec: soft, latency_warn_hard_sec: hard }, {
-        publishMaxAgeSec: pubMax, estimated: phase === "estimated", expired: phase === "stale",
+        publishMaxAgeSec: pubMax, estimated: phase === "estimated", expired: isExp,
       });
       const verb = rw.zone === "expired" ? "vypršalo" : (phase === "estimated" ? "overené" : "potvrdené");
-      lp.textContent = `${book} · ${verb} ${ageLbl}`;
+      lp.textContent = ageLbl ? `${book} · ${verb} ${ageLbl}` : `${book} · ${verb}`;
       lp.className = `leg-fresh-pill ${rw.tone}`;
-    } else if (phase === "revalidation_pending") {
+      setAttr(lp, "data-fresh-zone", rw.zone);
+      if (isExp) setAttr(lp, "data-leg-fresh-phase", "stale");
+      const tip = rw.zone === "expired"
+        ? `${book}: potvrdenie kurzu vypršalo${ageLbl ? ` (${ageLbl})` : ""}${effHard > 0 ? ` (limit ${sf.formatThreshold(effHard)})` : ""} — pred podaním znova overte.`
+        : rw.zone === "elevated"
+          ? `${book}: kurz ${verb} pred ${ageLbl} — reakčné okno sa spomaľuje (> ${sf.formatThreshold(soft)}).`
+          : `${book}: kurz ${verb}${ageLbl ? ` pred ${ageLbl}` : ""} (reakčné okno OK).`;
+      setAttr(lp, "title", tip);
+    } else if (phase === "revalidation_pending" && ageLbl) {
       lp.textContent = `${book} · overuje sa (${ageLbl})`;
       lp.className = "leg-fresh-pill info";
-    } else if (phase === "passive_catalog") {
+      setAttr(lp, "data-fresh-zone", "waiting");
+    } else if (phase === "passive_catalog" && age !== null) {
       const overTtl = ttl > 0 && age > ttl;
       lp.textContent = `${book} · ponuka ${ageLbl}`;
       lp.className = `leg-fresh-pill ${overTtl ? "warn" : "neutral"}`;
+      setAttr(lp, "data-fresh-zone", "waiting");
     }
   }
   for (const cp of $$("[data-leg-cell-pill]")) {
     const phase = attr(cp, "data-leg-fresh-phase") || "";
     const tsRaw = attr(cp, "data-leg-fresh-ts");
     const ts = tsRaw !== null && tsRaw !== "" && Number.isFinite(+tsRaw) ? +tsRaw : null;
-    if (ts === null) continue;
+    const untilRaw = attr(cp, "data-fresh-until");
+    const until = untilRaw !== null && untilRaw !== "" && Number.isFinite(+untilRaw) ? +untilRaw : null;
+    if (ts === null && until === null) continue;
+    const book = sf.bookShortName(attr(cp, "data-leg-book") || "");
     const soft = Number(attr(cp, "data-fresh-soft") || 10);
     const hard = Number(attr(cp, "data-fresh-hard") || 15);
     const ttl = Number(attr(cp, "data-fresh-ttl") || 300);
     const pubMax = Number(attr(cp, "data-fresh-pubmax") || 30);
-    const age = Math.max(0, n - ts);
+    const effHard = typeof sf.effectiveHardLimit === "function" ? sf.effectiveHardLimit(hard, pubMax) : (hard > 0 && pubMax > 0 ? Math.min(hard, pubMax) : (hard || pubMax));
+    const age = ts !== null ? safeAge(ts) : null;
+    const ageLbl = age !== null ? sf.formatAge(age) : null;
     if (phase === "confirmed" || phase === "estimated" || phase === "stale") {
+      const deadlineExp = until !== null && until <= n;
+      const pubExp = age !== null && pubMax > 0 && age > pubMax;
+      const isExp = phase === "stale" || deadlineExp || pubExp || age === null;
       const rw = sf.evaluateReactionWindow(age, { latency_warn_soft_sec: soft, latency_warn_hard_sec: hard }, {
-        publishMaxAgeSec: pubMax, estimated: phase === "estimated", expired: phase === "stale",
+        publishMaxAgeSec: pubMax, estimated: phase === "estimated", expired: isExp,
       });
       cp.className = `leg-fresh-pill ${rw.tone}`;
+      setAttr(cp, "data-fresh-zone", rw.zone);
+      if (isExp) setAttr(cp, "data-leg-fresh-phase", "stale");
       const pEl = cp.querySelector ? cp.querySelector("[data-leg-cell-prefix]") : null;
-      if (pEl) pEl.textContent = rw.zone === "expired" ? "vypršalo " : (phase === "estimated" ? "overené " : "potvrdené ");
-    } else if (phase === "passive_catalog") {
+      const verb = rw.zone === "expired" ? "vypršalo" : (phase === "estimated" ? "overené" : "potvrdené");
+      if (pEl) pEl.textContent = `${verb} `;
+      const qEl = cp.querySelector ? cp.querySelector("[data-quote-ts]") : null;
+      if (qEl && age === null) qEl.textContent = "–";
+      const tip = rw.zone === "expired"
+        ? `${book}: potvrdenie kurzu vypršalo${ageLbl ? ` (${ageLbl})` : ""}${effHard > 0 ? ` (limit ${sf.formatThreshold(effHard)})` : ""} — pred podaním znova overte.`
+        : rw.zone === "elevated"
+          ? `${book}: kurz ${verb} pred ${ageLbl} — reakčné okno sa spomaľuje (> ${sf.formatThreshold(soft)}).`
+          : `${book}: kurz ${verb}${ageLbl ? ` pred ${ageLbl}` : ""} (reakčné okno OK).`;
+      setAttr(cp, "title", tip);
+    } else if (phase === "passive_catalog" && age !== null) {
       const overTtl = ttl > 0 && age > ttl;
       cp.className = `leg-fresh-pill ${overTtl ? "warn" : "neutral"}`;
+      setAttr(cp, "data-fresh-zone", "waiting");
     }
   }
 }

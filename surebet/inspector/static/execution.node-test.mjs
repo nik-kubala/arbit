@@ -175,4 +175,29 @@ test('evaluateLatencyCutoff: 10s soft / 15s hard warnings, passive bypass, clean
 
   const disabled = calc.evaluateLatencyCutoff(30.0, { ...POLICY, latency_warn_soft_sec: 0, latency_warn_hard_sec: 0 });
   assert.equal(disabled.level, 'ok');
+
+  // AG-REVIEW P1-1/P1-3/P2-1: explicit confirmed/expired opts with null/clock-ahead age MUST fail closed to hard_warn
+  const expNull = calc.evaluateLatencyCutoff(null, POLICY, { confirmed: true, phase: 'expired', expired: true });
+  assert.equal(expNull.level, 'hard_warn');
+  assert.equal(expNull.warning.field, 'policy_latency_hard_warn');
+
+  const confNull = calc.evaluateLatencyCutoff(null, POLICY, { confirmed: true });
+  assert.equal(confNull.level, 'hard_warn');
+  assert.equal(confNull.warning.field, 'policy_latency_hard_warn');
+
+  // Bare 2-arg null stays back-compatible 'ok'
+  assert.equal(calc.evaluateLatencyCutoff(null, POLICY).level, 'ok');
+
+  // Early expire at 5 s never claims 5 s > 15 s; boundary 15.01 s never claims 15 s > 15 s
+  const early5 = calc.evaluateLatencyCutoff(5, POLICY, { confirmed: true, expired: true, publishMaxAgeSec: 30 });
+  assert.equal(early5.level, 'hard_warn');
+  assert.ok(early5.warning.message.includes('(5 s)') && !early5.warning.message.includes('> 15 s'), early5.warning.message);
+
+  const b15 = calc.evaluateLatencyCutoff(15.01, POLICY, { confirmed: true, publishMaxAgeSec: 30 });
+  assert.equal(b15.level, 'hard_warn');
+  assert.ok(!b15.warning.message.includes('15 s > 15 s'), b15.warning.message);
+
+  const b10 = calc.evaluateLatencyCutoff(10.2, POLICY, { confirmed: true, publishMaxAgeSec: 30 });
+  assert.equal(b10.level, 'soft_warn');
+  assert.ok(!b10.warning.message.includes('pred 10 s'), b10.warning.message);
 });
