@@ -20,9 +20,11 @@ import os
 import random
 import resource
 import shutil
+import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -2763,6 +2765,518 @@ class TestNativeParitySuite(unittest.TestCase):
         self.assertEqual(st["panics"], 0)
         self.assertGreater(n_events, 200)
         _record_category("cat7_lean_r17_compact", cases)
+
+    # ------------------------------------------------------------------
+    # Category 8: Hardening P0-1, P0-2, P0-3, P1-1, P1-2, P2-2
+    # ------------------------------------------------------------------
+
+    def test_cat8_hardening_p0_p1_p2(self) -> None:
+        """Verify all AG-REVIEW hardening fixes (P0-1..P2-2) with zero regressions."""
+        self.assertTrue(_native_accel.set_override("on"))
+        cases = 0
+
+        def _both(fn):
+            with _native_enabled(True):
+                a = fn()
+            with _native_enabled(False):
+                b = fn()
+            return a, b
+
+        # --- P0-1: _static_needed never diverges from required_outcomes across all families,
+        #           including monkeypatched oddeven families & OT-sport sport-aware combo_outcomes ---
+        sample_markets = (
+            "h2h", "1h_h2h", "2h_h2h", "h2h_regtime", "q1_h2h", "p1_h2h", "set1_h2h",
+            "dnb", "dc", "btts", "1h_btts", "rt_btts",
+            "totals_0.5", "totals_2.5", "totals_2.0", "totals_2.25", "1h_totals_1.5",
+            "home_totals_1.5", "away_totals_1.5", "pts_totals_141.5", "sets_totals_3.5",
+            "ah_-0.5", "ah_+0.5", "ah_0.0", "ah_-0.25", "rt_ah_-1.5",
+            "eh_-1.0", "eh_0.0", "eh_+1.0", "eh_-1.5",
+            "range", "margin", "rt_margin", "pts_margin",
+            "x:h2h&totals_2.5", "x:1h_h2h&h2h", "x:totals_2.5&btts", "x:h2h&totals_0.5",
+            "x:2h_h2h&2h_btts", "unknown_future_mkt",
+        )
+        for sport in ("soccer", "icehockey", "basketball", "tennis", "handball", "volleyball", "tabletennis"):
+            for m in sample_markets:
+                mode, needed = arbitrage._static_needed(sport, m)
+                if m == "dnb":
+                    self.assertEqual((mode, needed), (0, None), (sport, m))
+                elif sport == "soccer" and m in ("h2h", "1h_h2h"):
+                    self.assertEqual((mode, needed), (1, ("home", "draw", "away")), (sport, m))
+                else:
+                    mk = arbitrage.parse(m)
+                    if mk.family == "h2h" and mk.period not in arbitrage._LEVEL:
+                        self.assertEqual((mode, needed), (2, None), (sport, m))
+                        self.assertEqual(arbitrage.required_outcomes(m, {}, sport=sport), ("home", "away"))
+                        self.assertEqual(arbitrage.required_outcomes(m, {"draw": []}, sport=sport), ("home", "draw", "away"))
+                    else:
+                        ref = arbitrage.required_outcomes(m, {}, sport=sport)
+                        if ref is None:
+                            self.assertEqual((mode, needed), (0, None), (sport, m))
+                        else:
+                            self.assertEqual((mode, needed), (1, ref), (sport, m))
+                cases += 1
+
+        # Monkeypatched AG-MARKETS oddeven families (without manual cache_clear!)
+        orig_ro = arbitrage.required_outcomes
+        oddeven_keys = ("oddeven", "1h_oddeven", "corners_oddeven", "pts_oddeven")
+
+        def _ro_with_oddeven(market: str, outcomes, sport: str | None = None):
+            if market in oddeven_keys:
+                return ("odd", "even")
+            return orig_ro(market, outcomes, sport=sport)
+
+        with mock.patch.object(arbitrage, "required_outcomes", side_effect=_ro_with_oddeven):
+            for om in oddeven_keys:
+                self.assertEqual(arbitrage._static_needed("soccer", om), (1, ("odd", "even")))
+                ev_oe = Event(f"oe_{om}", "soccer", "L", "Home", "Away", T0)
+                ev_oe.add_quote(om, "odd", Quote("FortunaSK", 2.25, updated=BASE_NOW))
+                ev_oe.add_quote(om, "even", Quote("NikeSK", 2.25, updated=BASE_NOW))
+                for e_cur in (ev_oe, _event_to_snapshot(ev_oe)):
+                    r_on, r_off = _both(lambda: arbitrage.find_surebets([e_cur], 100.0, 1.0, now=BASE_NOW))
+                    self.assertEqual(len(r_off), 1, (om, r_off))
+                    self.assertEqual(r_off[0].market, om)
+                    self.assertEqual(_surebets_list(r_on), _surebets_list(r_off), om)
+                    cases += 1
+
+        # Monkeypatched sport-aware combo_outcomes (OT-sport icehockey x:h2h&totals_0.5)
+        seen_combo_sports: list[tuple[str, str | None]] = []
+        orig_co = arbitrage.combo_outcomes
+
+        def _sport_aware_combo(key: str, sport: str | None = None):
+            seen_combo_sports.append((key, sport))
+            if key == "x:h2h&totals_0.5" and sport == "icehockey":
+                return ("home+over", "away+over")
+            return orig_co(key)
+
+        with mock.patch.object(arbitrage, "combo_outcomes", side_effect=_sport_aware_combo):
+            self.assertEqual(
+                arbitrage._static_needed("icehockey", "x:h2h&totals_0.5"),
+                (1, ("home+over", "away+over")),
+            )
+            self.assertIn(("x:h2h&totals_0.5", "icehockey"), seen_combo_sports)
+            self.assertEqual(
+                arbitrage._static_needed("soccer", "x:h2h&totals_0.5"),
+                (1, orig_co("x:h2h&totals_0.5")),
+            )
+            ev_ot = Event("ot_combo", "icehockey", "NHL", "A", "B", T0)
+            ev_ot.add_quote("x:h2h&totals_0.5", "home+over", Quote("FortunaSK", 2.20, updated=BASE_NOW))
+            ev_ot.add_quote("x:h2h&totals_0.5", "away+over", Quote("NikeSK", 2.20, updated=BASE_NOW))
+            for e_cur in (ev_ot, _event_to_snapshot(ev_ot)):
+                r_on, r_off = _both(lambda: arbitrage.find_surebets([e_cur], 100.0, 1.0, now=BASE_NOW))
+                self.assertEqual(len(r_off), 1)
+                self.assertEqual(r_off[0].market, "x:h2h&totals_0.5")
+                self.assertEqual(_surebets_list(r_on), _surebets_list(r_off))
+                cases += 1
+
+        # Legacy 2-arg monkeypatched required_outcomes (no sport param) still works cleanly
+        def _legacy_ro(market: str, outcomes):
+            if market == "oddeven":
+                return ("odd", "even")
+            return None
+
+        with mock.patch.object(arbitrage, "required_outcomes", side_effect=_legacy_ro):
+            self.assertEqual(arbitrage._static_needed("soccer", "oddeven"), (1, ("odd", "even")))
+        with mock.patch.object(arbitrage, "required_outcomes", new=_legacy_ro):
+            self.assertEqual(arbitrage._static_needed("soccer", "oddeven"), (1, ("odd", "even")))
+        cases += 2
+
+        # --- P0-2: _axis_chain_excluded shared helper, DC self-pair veto & soccer dnb~dc dedup ---
+        # 1. Icehockey DC self-pair (1X + X2 overlap on draw) must be rejected in BOTH on and off
+        ev_dc = Event("dc_self", "icehockey", "NHL", "A", "B", T0)
+        ev_dc.add_quote("dc", "1X", Quote("FortunaSK", 2.40, updated=BASE_NOW))
+        ev_dc.add_quote("dc", "X2", Quote("NikeSK", 2.40, updated=BASE_NOW))
+        self.assertTrue(arbitrage._axis_chain_excluded(ev_dc, ("margin", "regtime", "", ""), {"dc"}, {"dc"}, 2))
+        for e_cur in (ev_dc, _event_to_snapshot(ev_dc), _event_to_snapshot(ev_dc, swap_second=True)):
+            r_on, r_off = _both(lambda: arbitrage.find_surebets([e_cur], 100.0, 0.5, now=BASE_NOW))
+            self.assertEqual(r_off, [], "DC self-pair must not emit a surebet")
+            self.assertEqual(_surebets_list(r_on), _surebets_list(r_off))
+            cases += 1
+
+        # 2. Soccer dnb + dc must emit ONLY dnb_home from _cross_dnb (never duplicate dnb=home~dc=X2)
+        ev_dnb_dc = Event("soc_dnb_dc", "soccer", "Liga", "A", "B", T0)
+        ev_dnb_dc.add_quote("dnb", "home", Quote("FortunaSK", 2.25, updated=BASE_NOW))
+        ev_dnb_dc.add_quote("dc", "X2", Quote("NikeSK", 2.20, updated=BASE_NOW))
+        self.assertTrue(
+            arbitrage._axis_chain_excluded(ev_dnb_dc, ("margin", "match", "", ""), {"dnb", "dc"}, {"dnb", "dc"}, 2)
+        )
+        for e_cur in (ev_dnb_dc, _event_to_snapshot(ev_dnb_dc), _event_to_snapshot(ev_dnb_dc, swap_second=True)):
+            r_on, r_off = _both(lambda: arbitrage.find_surebets([e_cur], 100.0, 0.5, now=BASE_NOW))
+            self.assertEqual([sb.market for sb in r_off], ["dnb_home"])
+            self.assertEqual(_surebets_list(r_on), _surebets_list(r_off))
+            # Even when directly invoked through _axis_best on a synthetic soccer dnb+dc axis,
+            # BOTH native on & off must exclude it identically via _axis_chain_excluded!
+            fresh = arbitrage._fresh_view(e_cur, None, BASE_NOW, None, None)
+            filt = arbitrage._filt_view(fresh, set())
+            raw_dnb_dc = [
+                ("dnb", "home", (1, math.inf), 2.25),
+                ("dc", "X2", (-math.inf, 0), 2.20),
+            ]
+            ax_on, ax_off = _both(
+                lambda: arbitrage._axis_best(
+                    e_cur, ("margin", "match", "", ""), raw_dnb_dc, filt,
+                    100.0, 0.5, math.inf, 0, arbitrage.book_family,
+                )
+            )
+            self.assertIsNone(ax_off)
+            self.assertIsNone(ax_on)
+            cases += 2
+
+        # 3. Legitimate icehockey mixed axis involving dc still matches identically on vs off
+        ev_ice_ok = Event("ice_dc_mix", "icehockey", "NHL", "A", "B", T0)
+        ev_ice_ok.add_quote("dc", "X2", Quote("FortunaSK", 2.60, updated=BASE_NOW))
+        ev_ice_ok.add_quote("rt_margin", "1:1", Quote("NikeSK", 4.60, updated=BASE_NOW))
+        ev_ice_ok.add_quote("rt_ah_-1.5", "home", Quote("NikeSK", 3.90, updated=BASE_NOW))
+        for e_cur in (ev_ice_ok, _event_to_snapshot(ev_ice_ok)):
+            r_on, r_off = _both(lambda: arbitrage.find_surebets([e_cur], 100.0, 0.5, now=BASE_NOW))
+            self.assertEqual([sb.market for sb in r_off], ["rt_ah_-1.5=home~rt_margin=1:1~dc=X2"])
+            self.assertEqual(_surebets_list(r_on), _surebets_list(r_off))
+            cases += 1
+
+        # --- P0-3: Source SHA-256 fingerprint validation & stale/missing/malformed rejection ---
+        self.assertTrue(_native_accel.set_override("on"))
+        real_lib_path = _native_accel.status()["lib_path"]
+        real_fp = _native_accel.status()["source_fingerprint"]
+        expected_fp = _native_accel._expected_source_fingerprint()
+        self.assertIsNotNone(real_lib_path)
+        self.assertIsNotNone(expected_fp)
+        self.assertEqual(real_fp, expected_fp)
+        self.assertEqual(len(real_fp), 64)
+        real_bind = _native_accel._bind_symbols
+        orig_warned = set(_native_accel._LOAD_WARNED_KEYS)
+        try:
+            # Stale/mismatched 64-hex fingerprint -> fail closed with warning in BOTH auto and on
+            for mode_name in ("auto", "on"):
+                _native_accel._LOAD_WARNED_KEYS.clear()
+                stale_fp = ("0" * 64) if expected_fp != ("0" * 64) else ("f" * 64)
+
+                def _stale_bind(lib, _fp=stale_fp.encode("ascii")):
+                    syms = list(real_bind(lib))
+                    syms[10] = lambda: _fp
+                    return tuple(syms)
+
+                with mock.patch.object(_native_accel, "_bind_symbols", side_effect=_stale_bind):
+                    with self.assertLogs("surebet._native_accel", level="WARNING") as cm:
+                        ok = _native_accel.set_override(mode_name, real_lib_path)
+                self.assertFalse(ok)
+                self.assertFalse(_native_accel.is_enabled())
+                self.assertIn("fingerprint", (_native_accel.status()["error"] or "").lower())
+                self.assertTrue(any("fingerprint" in m.lower() for m in cm.output), cm.output)
+                # Transparent fallback to pure Python still works
+                p, s = arbitrage.calc_stakes([2.2, 2.73], 100.0)
+                self.assertEqual(s, [55.38, 44.62])
+                self.assertEqual(round(p, 2), 21.81)
+                cases += 1
+
+            # Empty / malformed fingerprint & missing symbol -> fail closed with warning
+            for bad_fp in (b"", b"not-a-valid-hex", None):
+                _native_accel._LOAD_WARNED_KEYS.clear()
+
+                def _bad_fp_bind(lib, _fp=bad_fp):
+                    syms = list(real_bind(lib))
+                    syms[10] = lambda: _fp
+                    return tuple(syms)
+
+                with mock.patch.object(_native_accel, "_bind_symbols", side_effect=_bad_fp_bind):
+                    with self.assertLogs("surebet._native_accel", level="WARNING") as cm:
+                        ok = _native_accel.set_override("auto", real_lib_path)
+                self.assertFalse(ok)
+                self.assertFalse(_native_accel.is_enabled())
+                self.assertTrue(any("fingerprint" in m.lower() for m in cm.output), cm.output)
+                cases += 1
+
+            _native_accel._LOAD_WARNED_KEYS.clear()
+            with mock.patch.object(
+                _native_accel, "_bind_symbols",
+                side_effect=AttributeError("symbol 'surebet_source_fingerprint' not found"),
+            ):
+                with self.assertLogs("surebet._native_accel", level="WARNING") as cm:
+                    ok = _native_accel.set_override("auto", real_lib_path)
+            self.assertFalse(ok)
+            self.assertFalse(_native_accel.is_enabled())
+            self.assertIn("surebet_source_fingerprint", _native_accel.status()["error"] or "")
+            self.assertTrue(any("surebet_source_fingerprint" in m for m in cm.output), cm.output)
+            cases += 1
+
+            # --- P1-2: Strict filesystem safety gate (symlink, 0o664, 0o666, directory, non-regular, untrusted uid) ---
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                safe_lib = tmp / Path(real_lib_path).name
+                shutil.copy2(real_lib_path, safe_lib)
+                os.chmod(safe_lib, 0o755)
+
+                # Safe copy loads cleanly via SUREBET_NATIVE_LIB
+                with mock.patch.dict(os.environ, {"SUREBET_NATIVE_LIB": str(safe_lib), "SUREBET_NATIVE_ACCEL": "on"}):
+                    self.assertTrue(_native_accel.reload_from_env())
+                    self.assertTrue(_native_accel.is_enabled())
+                cases += 1
+
+                # Symlink to safe library -> MUST be refused without calling ctypes.CDLL
+                sym_lib = tmp / ("sym_" + safe_lib.name)
+                os.symlink(safe_lib, sym_lib)
+
+                # Group-writable (0o664) & world-writable (0o666) copies
+                gw_lib = tmp / ("gw_" + safe_lib.name)
+                shutil.copy2(safe_lib, gw_lib)
+                os.chmod(gw_lib, 0o664)
+
+                ww_lib = tmp / ("ww_" + safe_lib.name)
+                shutil.copy2(safe_lib, ww_lib)
+                os.chmod(ww_lib, 0o666)
+
+                unsafe_targets: list[tuple[str, Path, str]] = [
+                    ("symlink", sym_lib, "symlink"),
+                    ("group_writable", gw_lib, "writable"),
+                    ("world_writable", ww_lib, "writable"),
+                    ("directory", tmp, "non-regular"),
+                ]
+                if hasattr(os, "mkfifo"):
+                    fifo_path = tmp / "fake.dylib"
+                    os.mkfifo(fifo_path, 0o600)
+                    unsafe_targets.append(("fifo", fifo_path, "non-regular"))
+
+                for label, bad_path, expected_substr in unsafe_targets:
+                    for mode_name in ("auto", "on"):
+                        _native_accel._LOAD_WARNED_KEYS.clear()
+                        with mock.patch.object(ctypes, "CDLL", side_effect=AssertionError("CDLL must not be called")):
+                            with mock.patch.dict(
+                                os.environ,
+                                {"SUREBET_NATIVE_LIB": str(bad_path), "SUREBET_NATIVE_ACCEL": mode_name},
+                            ):
+                                with self.assertLogs("surebet._native_accel", level="WARNING") as cm:
+                                    ok = _native_accel.reload_from_env()
+                        self.assertFalse(ok, (label, mode_name))
+                        self.assertFalse(_native_accel.is_enabled(), (label, mode_name))
+                        self.assertIn(expected_substr, (_native_accel.status()["error"] or "").lower(), label)
+                        self.assertTrue(any(expected_substr in m.lower() for m in cm.output), (label, cm.output))
+                        cases += 1
+
+                # Untrusted owner UID -> refused without calling ctypes.CDLL
+                if os.name == "posix":
+                    _native_accel._LOAD_WARNED_KEYS.clear()
+                    real_st = os.lstat(safe_lib)
+                    fake_st = os.stat_result((
+                        real_st.st_mode, real_st.st_ino, real_st.st_dev, real_st.st_nlink,
+                        os.getuid() + 12345, real_st.st_gid, real_st.st_size,
+                        real_st.st_atime, real_st.st_mtime, real_st.st_ctime,
+                    ))
+                    with mock.patch.object(os, "lstat", return_value=fake_st):
+                        with mock.patch.object(ctypes, "CDLL", side_effect=AssertionError("CDLL must not be called")):
+                            with self.assertLogs("surebet._native_accel", level="WARNING") as cm:
+                                ok = _native_accel.set_override("auto", str(safe_lib))
+                    self.assertFalse(ok)
+                    self.assertFalse(_native_accel.is_enabled())
+                    self.assertIn("owner", (_native_accel.status()["error"] or "").lower())
+                    self.assertTrue(any("owner" in m.lower() for m in cm.output), cm.output)
+                    cases += 1
+        finally:
+            _native_accel._LOAD_WARNED_KEYS.clear()
+            _native_accel._LOAD_WARNED_KEYS.update(orig_warned)
+            self.assertTrue(_native_accel.set_override("on"))
+
+        # --- P1-1: High-churn bounded intern tables + TLS _Scratch shrink after spikes ---
+        saved_m = dict(_native_accel._MARKET_IDS)
+        saved_o = dict(_native_accel._OUTCOME_IDS)
+        saved_b = dict(_native_accel._BOOK_IDS)
+        saved_caps = (
+            _native_accel._MAX_MARKET_IDS,
+            _native_accel._MAX_OUTCOME_IDS,
+            _native_accel._MAX_BOOK_IDS,
+        )
+        try:
+            _native_accel._MARKET_IDS.clear()
+            _native_accel._OUTCOME_IDS.clear()
+            _native_accel._BOOK_IDS.clear()
+            _native_accel._MAX_MARKET_IDS = 128
+            _native_accel._MAX_OUTCOME_IDS = 64
+            _native_accel._MAX_BOOK_IDS = 32
+
+            # 10,000 churned unique markets -> strictly capped dict, bit-63 disjoint u64, deterministic, 0 OverflowError
+            seq_mids: set[int] = set()
+            ovf_mids: list[int] = []
+            for i in range(10_000):
+                mk = f"churn_mkt_{i}"
+                mid = _native_accel.intern_market(mk)
+                self.assertGreater(mid, 0)
+                self.assertLess(mid, 1 << 64)
+                if i < 128:
+                    self.assertEqual(mid & (1 << 63), 0)
+                    seq_mids.add(mid)
+                else:
+                    self.assertNotEqual(mid & (1 << 63), 0)
+                    ovf_mids.append(mid)
+            self.assertEqual(len(_native_accel._MARKET_IDS), 128)
+            self.assertEqual(len(seq_mids), 128)
+            self.assertEqual(len(set(ovf_mids)), len(ovf_mids))
+            self.assertTrue(seq_mids.isdisjoint(ovf_mids))
+            # Deterministic stability for overflow markets
+            self.assertEqual(_native_accel.intern_market("churn_mkt_9999"), ovf_mids[-1])
+            # ArbMemo native sig_batch still handles overflow markets natively with exact parity!
+            s_ovf1 = _make_snapshot_single(
+                {"churn_mkt_9999": [("home", "FortunaSK", 2.15, None, 0, "f1", "t1", ("f", 1, 1)),
+                                    ("away", "FortunaSK", 1.90, None, 0, "f1", "t2", ("f", 1, 1))]},
+            )
+            s_ovf2 = _make_snapshot_single(
+                {"churn_mkt_9999": [("home", "NikeSK", 1.92, None, 0, "f2", "t3", ("n", 1, 1)),
+                                    ("away", "NikeSK", 2.18, None, 0, "f2", "t4", ("n", 1, 1))]},
+            )
+            ev_ovf_m = Event("ovf_m", "tennis", "L", "A", "B", T0, markets=s_ovf1.join(s_ovf2, False), members=["a", "b"])
+            memo_ovf = ArbMemo()
+            sigs_ovf = memo_ovf.signatures([ev_ovf_m], BASE_NOW, 30.0)
+            self.assertIsNotNone(sigs_ovf)
+            self.assertIsInstance(sigs_ovf[0], _NativeSigMap)
+            self.assertEqual(sigs_ovf[0], signature(ev_ovf_m, BASE_NOW, 30.0))
+            self.assertEqual(memo_ovf.failures, 0)
+            cases += 1
+
+            # Outcomes capped at 64 -> next uncached outcome raises OverflowError -> ArbMemo falls back to Python tuples!
+            idx_o = 0
+            while len(_native_accel._OUTCOME_IDS) < 64:
+                oid = _native_accel.intern_outcome(f"churn_out_{idx_o}")
+                self.assertEqual(oid, len(_native_accel._OUTCOME_IDS))
+                idx_o += 1
+            self.assertEqual(len(_native_accel._OUTCOME_IDS), 64)
+            with self.assertRaises(OverflowError):
+                _native_accel.intern_outcome("churn_out_overflow")
+            self.assertEqual(len(_native_accel._OUTCOME_IDS), 64)
+
+            s_oo1 = _make_snapshot_single(
+                {"h2h": [("churn_out_overflow", "FortunaSK", 2.15, None, 0, "f1", "t1", ("f", 1, 1))]},
+            )
+            s_oo2 = _make_snapshot_single(
+                {"h2h": [("churn_out_overflow", "NikeSK", 2.05, None, 0, "f2", "t2", ("n", 1, 1))]},
+            )
+            ev_ovf_o = Event("ovf_o", "tennis", "L", "A", "B", T0, markets=s_oo1.join(s_oo2, False), members=["a", "b"])
+            sigs_oo = memo_ovf.signatures([ev_ovf_o], BASE_NOW, 30.0)
+            self.assertIsNotNone(sigs_oo)
+            self.assertEqual(sigs_oo[0], signature(ev_ovf_o, BASE_NOW, 30.0))
+            self.assertEqual(memo_ovf.failures, 0)
+
+            # _axis_best_native uses per-call oid_map and still executes natively even when _OUTCOME_IDS is full!
+            ev_ax_full = Event("ax_full", "soccer", "L", "A", "B", T0)
+            ev_ax_full.add_quote("totals_1.5", "under", Quote("FortunaSK", 3.6, updated=BASE_NOW))
+            ev_ax_full.add_quote("range", "2:2", Quote("NikeSK", 3.8, updated=BASE_NOW))
+            ev_ax_full.add_quote("totals_2.5", "over", Quote("FortunaSK", 2.4, updated=BASE_NOW))
+            ax_calls_before = _native_accel.status()["calls"]["axis_chain"]
+            r_on, r_off = _both(lambda: arbitrage.find_surebets([ev_ax_full], 100.0, 0.5, now=BASE_NOW))
+            self.assertGreater(_native_accel.status()["calls"]["axis_chain"], ax_calls_before)
+            self.assertEqual(_surebets_list(r_on), _surebets_list(r_off))
+            self.assertEqual(len(_native_accel._OUTCOME_IDS), 64)
+            cases += 2
+
+            # Books capped at 32 -> 33rd raises OverflowError -> ArbMemo cleanly falls back!
+            for i in range(32):
+                if f"ChurnB_{i}" not in _native_accel._BOOK_IDS and len(_native_accel._BOOK_IDS) < 32:
+                    _native_accel.intern_book(f"ChurnB_{i}")
+            self.assertEqual(len(_native_accel._BOOK_IDS), 32)
+            with self.assertRaises(OverflowError):
+                _native_accel.intern_book("ChurnB_overflow_book")
+            self.assertEqual(len(_native_accel._BOOK_IDS), 32)
+            cases += 1
+        finally:
+            _native_accel._MARKET_IDS.clear()
+            _native_accel._MARKET_IDS.update(saved_m)
+            _native_accel._OUTCOME_IDS.clear()
+            _native_accel._OUTCOME_IDS.update(saved_o)
+            _native_accel._BOOK_IDS.clear()
+            _native_accel._BOOK_IDS.update(saved_b)
+            (_native_accel._MAX_MARKET_IDS,
+             _native_accel._MAX_OUTCOME_IDS,
+             _native_accel._MAX_BOOK_IDS) = saved_caps
+
+        # TLS _Scratch buffer shrinking after spikes across sig_batch, market_batch, axis_chain_small
+        sc = _native_accel._scratch()
+        # 1. sig_batch spike (> 16384 markets)
+        n_sig_spike = 17_000
+        sp_mo = array.array("I", range(n_sig_spike + 1))
+        sp_mid = array.array("Q", range(1, n_sig_spike + 1))
+        sp_oq = array.array("I", range(n_sig_spike + 1))
+        sp_oid = array.array("I", [1] * n_sig_spike)
+        sp_bid = array.array("I", [1] * n_sig_spike)
+        sp_pr = array.array("d", [2.0] * n_sig_spike)
+        sig_res = _native_accel.sig_batch_native(
+            BASE_NOW, None, sp_mo, sp_mid, sp_oq, sp_oid, sp_bid, sp_pr,
+            None, None, None, None, None,
+        )
+        self.assertIsNotNone(sig_res)
+        self.assertEqual(len(sig_res[0]), n_sig_spike * _native_accel.SB_SIG_DIGEST_BYTES)
+        self.assertEqual(sc.sig_digests_cap, _native_accel._SIG_DIGESTS_DEFAULT_CAP)
+
+        # 2. market_batch spike (> 1024 winning hits)
+        n_mb_spike = 1_100
+        mb_mo = array.array("I", (2 * i for i in range(n_mb_spike + 1)))
+        mb_oq = array.array("I", range(2 * n_mb_spike + 1))
+        mb_pr = array.array("d", [2.2] * (2 * n_mb_spike))
+        mb_fam = array.array("I", [1, 2] * n_mb_spike)
+        rc_mb, hits_mb = _native_accel.market_batch_native(
+            BASE_NOW, None, 100.0, 0.0, 1.0, math.inf,
+            mb_mo, None, mb_oq, mb_pr, None, None, None, None, mb_fam, None, None,
+        )
+        self.assertEqual(rc_mb, _native_accel.SB_OK)
+        self.assertIsNotNone(hits_mb)
+        self.assertEqual(len(hits_mb), n_mb_spike)
+        self.assertEqual(sc.mb_hits_cap, _native_accel._MB_HITS_DEFAULT_CAP)
+
+        # 3. axis_chain_native_small spike (> 1024 items, both family_ids=None and explicit)
+        n_ax_spike = 1_200
+        ax_lo = [0] + [i for i in range(1, n_ax_spike)]
+        ax_hi = [0] + [_native_accel.SB_POS_INF if i == n_ax_spike - 1 else i for i in range(1, n_ax_spike)]
+        ax_pr = [2.2] * n_ax_spike
+        ax_oid = list(range(1, n_ax_spike + 1))
+        rc_ax1, _ = _native_accel.axis_chain_native_small(
+            n_ax_spike, ax_lo, ax_hi, ax_pr, None, ax_oid,
+            max_legs=4, is_count=True, mixed=False, compute_stakes=False,
+        )
+        self.assertIn(rc_ax1, (_native_accel.SB_OK, _native_accel.SB_NONE))
+        self.assertEqual(len(sc.ax_ones_fam), _native_accel._AX_DEFAULT_CAP)
+        self.assertEqual(len(sc.ax_lo_arr), 0)
+        rc_ax2, _ = _native_accel.axis_chain_native_small(
+            n_ax_spike, ax_lo, ax_hi, ax_pr, [1 + (i % 2) for i in range(n_ax_spike)], ax_oid,
+            max_legs=4, is_count=True, mixed=True, compute_stakes=False,
+        )
+        self.assertIn(rc_ax2, (_native_accel.SB_OK, _native_accel.SB_NONE))
+        self.assertEqual(len(sc.ax_fam_arr), 0)
+        cases += 3
+
+        # --- P2-2: bool timestamp (updated=True / updated=False) rejected identically in on and off ---
+        for bad_ts in (True, False):
+            # now=1.0, max_age_sec=30.0: 1.0 - True == 0.0 <= 30.0 would FALSELY pass if bool weren't rejected!
+            self.assertFalse(arbitrage._dated(Quote("FortunaSK", 2.2, updated=bad_ts)))
+            self.assertEqual(
+                arbitrage._fresh([Quote("FortunaSK", 2.2, updated=bad_ts)], 30.0, 1.0),
+                [],
+            )
+            ev_bt = Event(f"bt_{bad_ts}", "soccer", "Liga", "A", "B", T0)
+            # Market batch (btts)
+            ev_bt.add_quote("btts", "yes", Quote("FortunaSK", 2.30, updated=bad_ts))
+            ev_bt.add_quote("btts", "no", Quote("NikeSK", 2.30, updated=1.0))
+            # Line pairs (totals_1.5 ~ totals_2.5)
+            ev_bt.add_quote("totals_1.5", "over", Quote("FortunaSK", 2.30, updated=bad_ts))
+            ev_bt.add_quote("totals_2.5", "under", Quote("NikeSK", 2.30, updated=1.0))
+            # Axis cover (totals_1.5 under + range 2:3 + totals_3.5 over)
+            ev_bt.add_quote("totals_1.5", "under", Quote("FortunaSK", 3.60, updated=bad_ts))
+            ev_bt.add_quote("range", "2:3", Quote("NikeSK", 3.80, updated=1.0))
+            ev_bt.add_quote("totals_3.5", "over", Quote("Pinnacle", 2.40, updated=1.0))
+            # Cross DNB
+            ev_bt.add_quote("dnb", "home", Quote("FortunaSK", 2.30, updated=bad_ts))
+            ev_bt.add_quote("dc", "X2", Quote("NikeSK", 2.30, updated=1.0))
+            # Flipped books check: NikeSK has updated=bad_ts, so it must NOT vote as flipped
+            ev_bt.add_quote("h2h", "home", Quote("FortunaSK", 1.30, updated=1.0))
+            ev_bt.add_quote("h2h", "away", Quote("FortunaSK", 3.60, updated=1.0))
+            ev_bt.add_quote("h2h", "home", Quote("NikeSK", 3.80, updated=bad_ts))
+            ev_bt.add_quote("h2h", "away", Quote("NikeSK", 1.30, updated=bad_ts))
+
+            f_on, f_off = _both(
+                lambda: arbitrage.flipped_books(ev_bt, arbitrage._fresh_view(ev_bt, 30.0, 1.0, None, None))
+            )
+            self.assertEqual(f_off, set())
+            self.assertEqual(f_on, f_off)
+            r_on, r_off = _both(lambda: arbitrage.find_surebets([ev_bt], 100.0, 0.5, max_age_sec=30.0, now=1.0))
+            self.assertEqual(r_off, [], (bad_ts, r_off))
+            self.assertEqual(_surebets_list(r_on), _surebets_list(r_off), bad_ts)
+            cases += 1
+
+        self.assertEqual(_native_accel.status()["panics"], 0)
+        _record_category("cat8_hardening_p0_p1_p2", cases)
 
 
 def _print_summary() -> None:

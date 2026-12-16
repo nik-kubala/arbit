@@ -73,6 +73,15 @@ static void test_version_and_round2(void) {
     uint32_t caps = surebet_native_capabilities();
     check_true(caps == (SB_CAP_ALLOC | SB_CAP_STAKES | SB_CAP_SEARCH | SB_CAP_SIG), "capabilities == 0x0F");
 
+    const char *fp = surebet_source_fingerprint();
+    check_true(fp != NULL, "source fingerprint non-NULL");
+    size_t fp_len = strlen(fp);
+    check_true(fp_len == 64, "source fingerprint length == 64");
+    for (size_t i = 0; i < fp_len; ++i) {
+        char c = fp[i];
+        check_true((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'), "source fingerprint lowercase hex");
+    }
+
     check_true(surebet_round2(2.675) == 2.67, "round2(2.675) == 2.67");
     check_true(surebet_round2(2.685) == 2.69, "round2(2.685) == 2.69");
     check_true(surebet_round2(0.125) == 0.12, "round2(0.125) == 0.12");

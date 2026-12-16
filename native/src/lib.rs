@@ -11,6 +11,7 @@ pub mod search;
 pub mod sig;
 pub mod stakes;
 
+use std::ffi::c_char;
 use std::mem::{align_of, size_of, MaybeUninit};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
@@ -37,6 +38,33 @@ pub const SB_NEG_INF: i32 = i32::MIN;
 pub const SB_POS_INF: i32 = i32::MAX;
 
 pub const SB_SIG_DIGEST_BYTES: usize = 16;
+
+/// Static NUL-terminated 64-char lowercase hex SHA-256 fingerprint baked in at
+/// compile time via `SUREBET_NATIVE_SOURCE_SHA256` (or empty C string `""` if
+/// unset or malformed). Zero allocation, MSRV 1.85.0 compatible.
+static SOURCE_FINGERPRINT_BYTES: [u8; 65] = {
+    let mut buf = [0_u8; 65];
+    if let Some(s) = option_env!("SUREBET_NATIVE_SOURCE_SHA256") {
+        let b = s.as_bytes();
+        if b.len() == 64 {
+            let mut i = 0;
+            let mut valid = true;
+            while i < 64 {
+                let c = b[i];
+                if !c.is_ascii_hexdigit() {
+                    valid = false;
+                    break;
+                }
+                buf[i] = c.to_ascii_lowercase();
+                i += 1;
+            }
+            if !valid {
+                buf = [0_u8; 65];
+            }
+        }
+    }
+    buf
+};
 
 /// Panic firewall for every `extern "C"` status-returning entrypoint.
 #[inline]
@@ -240,6 +268,11 @@ pub extern "C" fn surebet_native_capabilities() -> u32 {
 }
 
 #[no_mangle]
+pub extern "C" fn surebet_source_fingerprint() -> *const c_char {
+    SOURCE_FINGERPRINT_BYTES.as_ptr().cast::<c_char>()
+}
+
+#[no_mangle]
 pub extern "C" fn surebet_round2(x: f64) -> f64 {
     catch_unwind(AssertUnwindSafe(|| stakes::round2(x))).unwrap_or(f64::NAN)
 }
@@ -252,6 +285,22 @@ mod tests {
     fn test_abi_and_caps() {
         assert_eq!(surebet_native_abi_version(), 1);
         assert_eq!(surebet_native_capabilities(), 0x0F);
+    }
+
+    #[test]
+    fn test_source_fingerprint() {
+        let ptr = surebet_source_fingerprint();
+        assert!(!ptr.is_null());
+        // SAFETY: SOURCE_FINGERPRINT_BYTES is a static NUL-terminated byte array.
+        let cstr = unsafe { std::ffi::CStr::from_ptr(ptr) };
+        let s = cstr.to_str().expect("fingerprint must be valid ASCII/UTF-8");
+        if let Some(env_fp) = option_env!("SUREBET_NATIVE_SOURCE_SHA256") {
+            assert_eq!(s.len(), 64);
+            assert!(s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+            assert_eq!(s, env_fp.to_ascii_lowercase());
+        } else {
+            assert!(s.is_empty());
+        }
     }
 
     #[test]

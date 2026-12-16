@@ -9,11 +9,13 @@ Tým pádom je výplata rovnaká nech skončí zápas akokoľvek.
 from __future__ import annotations
 
 import array
+import inspect
 import math
 from decimal import Decimal
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
+from types import MappingProxyType
 
 from . import _native_accel, consistency, settlement, settlement_rules
 from . import providers
@@ -42,7 +44,36 @@ _LEVEL = frozenset({"regtime", "half1", "half2", *(f"quarter{i}" for i in range(
                     *(f"period{i}" for i in range(1, 4))})
 
 
-def required_outcomes(market: str, outcomes: dict[str, list[Quote]]) -> tuple[str, ...] | None:
+_EMPTY_OUTCOMES = MappingProxyType({})
+
+
+@lru_cache(maxsize=64)
+def _sport_call_mode(fn, min_pos: int) -> int:
+    """Detect how callable ``fn`` accepts an optional ``sport`` argument:
+    0 = does not accept sport, 1 = accepts ``sport=`` keyword, 2 = positional-only."""
+    target = getattr(fn, "side_effect", None)
+    if callable(target):
+        fn = target
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return 0
+    params = list(sig.parameters.values())
+    sp_param = sig.parameters.get("sport")
+    if sp_param is not None:
+        if sp_param.kind == inspect.Parameter.POSITIONAL_ONLY:
+            return 2
+        return 1
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params):
+        return 1
+    pos = [p for p in params if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)]
+    if len(pos) >= min_pos or any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params):
+        return 2
+    return 0
+
+
+def required_outcomes(market: str, outcomes: dict[str, list[Quote]],
+                      sport: str | None = None) -> tuple[str, ...] | None:
     """Výsledky, ktoré spolu pokrývajú každý koniec trhu bez vrátenia vkladu; None = trh sa sám nepočíta."""
     mk = parse(market)               # jediný kodek kľúča (WP3.2)
     if mk.family == "h2h":
@@ -61,8 +92,28 @@ def required_outcomes(market: str, outcomes: dict[str, list[Quote]]) -> tuple[st
     if mk.family == "btts":          # oba tímy dajú gól: áno / nie
         return ("yes", "no")
     if mk.way and mk.family.startswith("x:"):      # kombinovaný trh: celý súčin výsledkov častí
+        mode = _sport_call_mode(combo_outcomes, 2)
+        if mode == 1:
+            return combo_outcomes(market, sport=sport)
+        if mode == 2:
+            return combo_outcomes(market, sport)
         return combo_outcomes(market)
     return None  # neznámy trh -> preskočiť
+
+
+_DEFAULT_REQUIRED_OUTCOMES = required_outcomes
+
+
+def _call_required_outcomes(market: str, outcomes, sport: str | None = None) -> tuple[str, ...] | None:
+    fn = required_outcomes
+    if fn is _DEFAULT_REQUIRED_OUTCOMES:
+        return fn(market, outcomes, sport=sport)
+    mode = _sport_call_mode(fn, 3)
+    if mode == 1:
+        return fn(market, outcomes, sport=sport)
+    if mode == 2:
+        return fn(market, outcomes, sport)
+    return fn(market, outcomes)
 
 
 @lru_cache(maxsize=65536)
@@ -339,7 +390,7 @@ def _leg_payouts(market: str, legs: list[dict], sport: str | None = None) -> tup
         elif canon_sport == "soccer" and mk.family == "h2h" and mk.period in ("match", "regtime", "half1", "half2"):
             needed = ("home", "draw", "away")     # futbal 1X2: remíza povinná, chýbajúca noha = neúplné
         else:
-            needed = required_outcomes(market, {o: [None] for o in names})
+            needed = _call_required_outcomes(market, {o: [None] for o in names}, canon_sport or None)
     except Exception:
         needed = None
     if needed and set(names) == set(needed) and len(names) == len(needed):
@@ -593,8 +644,8 @@ def _fresh(quotes: list[Quote], max_age_sec: float | None, now: float,
     if not max_age_sec:
         return quotes
     # WP1.6 (K2): vekový limit znamená POZNANÝ vek – kurz bez updated aj expires je nepoužiteľný
-    return [q for q in quotes if isinstance(q.updated, (int, float)) and math.isfinite(q.updated)
-            and now - q.updated <= max_age_sec]
+    return [q for q in quotes if isinstance(q.updated, (int, float)) and not isinstance(q.updated, bool)
+            and math.isfinite(q.updated) and now - q.updated <= max_age_sec]
 
 
 def book_ok(bookmaker: str, books: list[str] | None) -> bool:
@@ -823,7 +874,8 @@ def _flipped_books_snap(parts, swap_revs, max_age_sec, now, books, exclude) -> s
                     continue
                 if exclude and book_ok(book, exclude):
                     continue
-                if check_age and not (isinstance(at, (int, float)) and math.isfinite(at) and now - at <= max_age_sec):
+                if check_age and not (isinstance(at, (int, float)) and not isinstance(at, bool)
+                                      and math.isfinite(at) and now - at <= max_age_sec):
                     continue
                 prev = target.get(book)
                 if prev is None or price > prev:
@@ -1123,7 +1175,8 @@ def _line_best_native(ev: Event, dim, keys, filt, total_stake, min_profit, max_p
                                     if not (now <= exp):
                                         el = 0
                                 if el and check_age:
-                                    if not (isinstance(at, (int, float)) and math.isfinite(at) and now - at <= max_age_sec):
+                                    if not (isinstance(at, (int, float)) and not isinstance(at, bool)
+                                            and math.isfinite(at) and now - at <= max_age_sec):
                                         el = 0
                                 up_eligible.append(el)
                             else:
@@ -1143,7 +1196,8 @@ def _line_best_native(ev: Event, dim, keys, filt, total_stake, min_profit, max_p
                                     if not (now <= exp):
                                         el = 0
                                 if el and check_age:
-                                    if not (isinstance(at, (int, float)) and math.isfinite(at) and now - at <= max_age_sec):
+                                    if not (isinstance(at, (int, float)) and not isinstance(at, bool)
+                                            and math.isfinite(at) and now - at <= max_age_sec):
                                         el = 0
                                 down_eligible.append(el)
                             else:
@@ -1167,7 +1221,8 @@ def _line_best_native(ev: Event, dim, keys, filt, total_stake, min_profit, max_p
                                     el = 0
                             if el and check_age:
                                 at = q.updated
-                                if not (isinstance(at, (int, float)) and math.isfinite(at) and now - at <= max_age_sec):
+                                if not (isinstance(at, (int, float)) and not isinstance(at, bool)
+                                        and math.isfinite(at) and now - at <= max_age_sec):
                                     el = 0
                             up_eligible.append(el)
                         else:
@@ -1187,7 +1242,8 @@ def _line_best_native(ev: Event, dim, keys, filt, total_stake, min_profit, max_p
                                     el = 0
                             if el and check_age:
                                 at = q.updated
-                                if not (isinstance(at, (int, float)) and math.isfinite(at) and now - at <= max_age_sec):
+                                if not (isinstance(at, (int, float)) and not isinstance(at, bool)
+                                        and math.isfinite(at) and now - at <= max_age_sec):
                                     el = 0
                             down_eligible.append(el)
                         else:
@@ -1398,8 +1454,7 @@ def _axis_best_native(ev: Event, dim, raw, filt, total_stake, min_profit, max_pr
     hi_append = c_hi.append
     pr_append = c_pr.append
     oid_append = c_oid.append
-    o_ids_get = _native_accel._OUTCOME_IDS.get
-    intern_o = _native_accel.intern_outcome
+    oid_map: dict[str, int] = {}
     has_left = False
     has_right = False
 
@@ -1430,12 +1485,10 @@ def _axis_best_native(ev: Event, dim, raw, filt, total_stake, min_profit, max_pr
                 has_left = True
             if hi_i == pos_inf:
                 has_right = True
-        oid = o_ids_get(o)
+        oid = oid_map.get(o)
         if oid is None:
-            try:
-                oid = intern_o(o)
-            except (TypeError, OverflowError):
-                return _FALLBACK
+            oid = len(oid_map) + 1
+            oid_map[o] = oid
         lo_append(lo_i)
         hi_append(hi_i)
         pr_append(ftop)
@@ -1510,7 +1563,8 @@ def _axis_best_native(ev: Event, dim, raw, filt, total_stake, min_profit, max_pr
                         book, price, exp, at = raw_o[idx], raw_o[idx + 1], raw_o[idx + 2], raw_o[idx + 3]
                         if _fast_valid_price(price) and _book_el(book):
                             if (exp is None or now <= exp) and (
-                                not check_age or (isinstance(at, (int, float)) and math.isfinite(at) and now - at <= max_age_sec)
+                                not check_age or (isinstance(at, (int, float)) and not isinstance(at, bool)
+                                                  and math.isfinite(at) and now - at <= max_age_sec)
                             ):
                                 fid = _fam_id(book)
                                 fp = float(price)
@@ -1543,7 +1597,9 @@ def _axis_best_native(ev: Event, dim, raw, filt, total_stake, min_profit, max_pr
                         if _fast_valid_price(price):
                             book = q.bookmaker
                             if _book_el(book) and (q.expires is None or now <= q.expires):
-                                if not check_age or (isinstance(q.updated, (int, float)) and math.isfinite(q.updated) and now - q.updated <= max_age_sec):
+                                if not check_age or (isinstance(q.updated, (int, float))
+                                                     and not isinstance(q.updated, bool)
+                                                     and math.isfinite(q.updated) and now - q.updated <= max_age_sec):
                                     fid = _fam_id(book)
                                     fp = float(price)
                                     cur = best_by_fam_q.get(fid)
@@ -1603,15 +1659,7 @@ def _axis_best_native(ev: Event, dim, raw, filt, total_stake, min_profit, max_pr
     chosen = [meta[i] for i in item_idxs]
     mkts = {m for m, _, _, _ in chosen}
     fams_m = {parse(m).family for m in mkts}
-    if len(mkts) == 1:
-        m0 = next(iter(mkts))
-        if type(ev.markets) is SnapshotMarkets:
-            outs0 = ("draw",) if ev.markets._has_role(m0, "draw") else ()
-        else:
-            outs0 = ev.markets[m0]
-        if required_outcomes(m0, outs0):
-            return None
-    if len(chosen) == 2 and len(fams_m) == 1 and fams_m <= {"totals", "ah"}:
+    if _axis_chain_excluded(ev, dim, mkts, fams_m, len(chosen)):
         return None
     legs = []
     for (m, o, rpos, q), s in zip(chosen, stakes):
@@ -1619,6 +1667,25 @@ def _axis_best_native(ev: Event, dim, raw, filt, total_stake, min_profit, max_pr
         legs.append(Leg(o, q.bookmaker, q.price, s, q.link, q.updated, q.slip, q.where, quote=q))
     market = "~".join(f"{m}={o}" for m, o, _, _ in chosen)
     return Surebet(ev, market, round(profit_unrounded, 2), round(sum(stakes), 2), legs)
+
+
+def _axis_chain_excluded(ev: Event, dim, mkts: set[str], fams: set[str], n_legs: int) -> bool:
+    """Či nájdenú reťaz osi vyradiť (počíta ju hlavná slučka, _line_pairs, _cross_dnb, alebo neplatný DC self-pair)."""
+    if len(mkts) == 1:
+        m0 = next(iter(mkts))
+        if type(ev.markets) is SnapshotMarkets:
+            outs0 = ("draw",) if ev.markets._has_role(m0, "draw") else ()
+        else:
+            outs0 = ev.markets[m0]
+        if _call_required_outcomes(m0, outs0, ev.sport):
+            return True                      # celý trh počíta hlavná slučka
+    if fams == {"dc"}:
+        return True                          # DC self-pair (1X + X2 sa prekrývajú na remíze)
+    if ev.sport == "soccer" and n_legs == 2 and fams == {"dnb", "dc"}:
+        return True                          # futbalové dnb~dc počíta _cross_dnb (duplicita)
+    if n_legs == 2 and len(fams) == 1 and fams <= {"totals", "ah"}:
+        return True                          # dve čiary jedného trhu počíta _line_pairs
+    return False
 
 
 def _axis_best(ev: Event, dim, raw, filt, total_stake, min_profit, max_profit, round_to, family) -> Surebet | None:
@@ -1643,16 +1710,8 @@ def _axis_best(ev: Event, dim, raw, filt, total_stake, min_profit, max_profit, r
         return None
     markets = {m for _, _, _, (m, _, _) in chain}
     fams = {parse(m).family for m in markets}
-    if len(markets) == 1:
-        m0 = next(iter(markets))
-        if type(ev.markets) is SnapshotMarkets:
-            outs0 = ("draw",) if ev.markets._has_role(m0, "draw") else ()
-        else:
-            outs0 = ev.markets[m0]
-        if required_outcomes(m0, outs0):
-            return None                      # celý trh počíta hlavná slučka
-    if len(chain) == 2 and len(fams) == 1 and fams <= {"totals", "ah"}:
-        return None                          # dve čiary jedného trhu počíta _line_pairs
+    if _axis_chain_excluded(ev, dim, markets, fams, len(chain)):
+        return None
     prices = [p for _, p, _, _ in chain]
     if not (min_profit <= _quick_profit(prices) <= max_profit):
         return None
@@ -1884,7 +1943,11 @@ def _cross_pairs_native(ev: Event, m_a: str, m_b: str, pairs_spec, prefix: str, 
                             expiries.append(float(exp))
                             has_expiry.append(1)
                         if check_age:
-                            updates.append(float(at) if isinstance(at, (int, float)) and math.isfinite(at) else _NAN)
+                            updates.append(
+                                float(at)
+                                if isinstance(at, (int, float)) and not isinstance(at, bool) and math.isfinite(at)
+                                else _NAN
+                            )
                     else:
                         prices.append(_NAN)
                         expiries.append(0.0)
@@ -1980,7 +2043,7 @@ def _market_surebet(ev: Event, market: str, raw: dict | None, filt, total_stake,
             if parsed.family == "h2h" and parsed.period not in _LEVEL:
                 needed = ("home", "draw", "away") if mk_snap._has_role(market, "draw") else ("home", "away")
             else:
-                needed = required_outcomes(market, {})
+                needed = _call_required_outcomes(market, _EMPTY_OUTCOMES, ev.sport)
         if not needed:
             bump("market_no_outcomes")
             return None
@@ -1989,7 +2052,11 @@ def _market_surebet(ev: Event, market: str, raw: dict | None, filt, total_stake,
             bump("market_profit_out_of_band")
             return None
     else:
-        needed = ("home", "draw", "away") if ev.sport == "soccer" and market in ("h2h", "1h_h2h") else required_outcomes(market, raw)
+        needed = (
+            ("home", "draw", "away")
+            if ev.sport == "soccer" and market in ("h2h", "1h_h2h")
+            else _call_required_outcomes(market, raw, ev.sport)
+        )
         if not needed or any(o not in raw or not raw[o] for o in needed):
             bump("market_no_outcomes")
             return None
@@ -2001,7 +2068,11 @@ def _market_surebet(ev: Event, market: str, raw: dict | None, filt, total_stake,
             return None
     bump("markets_evaluated")
     outcomes = filt(market)
-    needed = ("home", "draw", "away") if ev.sport == "soccer" and market in ("h2h", "1h_h2h") else required_outcomes(market, outcomes)
+    needed = (
+        ("home", "draw", "away")
+        if ev.sport == "soccer" and market in ("h2h", "1h_h2h")
+        else _call_required_outcomes(market, outcomes, ev.sport)
+    )
     if not needed or any(o not in outcomes or not outcomes[o] for o in needed):
         bump("market_no_fresh")
         return None
@@ -2037,33 +2108,40 @@ def _market_surebet(ev: Event, market: str, raw: dict | None, filt, total_stake,
 
 
 @lru_cache(maxsize=65536)
-def _static_needed(sport: str, market: str):
-    """Vráti (mode, needed):
-    - (0, None): trh sa sám nepočíta (preskočiť bez čítania kurzov)
-    - (1, tuple): pevné povinné výsledky nezávislé od dát
-    - (2, None): match/set h2h — závisí len od prítomnosti 'draw'
-    """
+def _static_needed_for(sport: str | None, market: str, req_fn, combo_fn):
     if market == "dnb":
         return 0, None
     if sport == "soccer" and market in ("h2h", "1h_h2h"):
         return 1, ("home", "draw", "away")
     mk = parse(market)
-    if mk.family == "h2h":
-        if mk.period in _LEVEL:
-            return 1, ("home", "draw", "away")
+    if mk.family == "h2h" and mk.period not in _LEVEL:
         return 2, None
-    if mk.family == "eh" and mk.line is not None and mk.line.is_integer():
-        return 1, ("home", "draw", "away")
-    if mk.family == "totals" and is_half(mk.line):
-        return 1, TWO_WAY_TOTALS
-    if mk.family == "ah" and is_half(mk.line):
-        return 1, ("home", "away")
-    if mk.family == "btts":
-        return 1, ("yes", "no")
-    if mk.way and mk.family.startswith("x:"):
-        co = combo_outcomes(market)
-        return (1, co) if co else (0, None)
-    return 0, None
+    if req_fn is _DEFAULT_REQUIRED_OUTCOMES:
+        needed = req_fn(market, _EMPTY_OUTCOMES, sport=sport)
+    else:
+        mode = _sport_call_mode(req_fn, 3)
+        if mode == 1:
+            needed = req_fn(market, _EMPTY_OUTCOMES, sport=sport)
+        elif mode == 2:
+            needed = req_fn(market, _EMPTY_OUTCOMES, sport)
+        else:
+            needed = req_fn(market, _EMPTY_OUTCOMES)
+    if not needed:
+        return 0, None
+    return 1, (needed if type(needed) is tuple else tuple(needed))
+
+
+def _static_needed(sport: str | None, market: str):
+    """Vráti (mode, needed):
+    - (0, None): trh sa sám nepočíta (preskočiť bez čítania kurzov)
+    - (1, tuple): pevné povinné výsledky nezávislé od dát (delegované na required_outcomes)
+    - (2, None): match/set h2h — závisí len od prítomnosti 'draw'
+    """
+    return _static_needed_for(sport, market, required_outcomes, combo_outcomes)
+
+
+_static_needed.cache_clear = _static_needed_for.cache_clear
+_static_needed.cache_info = _static_needed_for.cache_info
 
 
 @_native_guard
@@ -2306,7 +2384,11 @@ def _market_batch_scan(
                                 expiries.append(float(exp))
                                 has_expiry.append(1)
                             if check_age:
-                                updates.append(float(at) if isinstance(at, (int, float)) and math.isfinite(at) else _NAN)
+                                updates.append(
+                                    float(at)
+                                    if isinstance(at, (int, float)) and not isinstance(at, bool) and math.isfinite(at)
+                                    else _NAN
+                                )
                         else:
                             prices.append(_NAN)
                             expiries.append(0.0)
@@ -2443,7 +2525,11 @@ def _market_batch_scan(
                                 return _FALLBACK
                             if check_age:
                                 at = q.updated
-                                updates.append(float(at) if isinstance(at, (int, float)) and math.isfinite(at) else _NAN)
+                                updates.append(
+                                    float(at)
+                                    if isinstance(at, (int, float)) and not isinstance(at, bool) and math.isfinite(at)
+                                    else _NAN
+                                )
                         else:
                             prices.append(_NAN)
                             expiries.append(0.0)
@@ -2749,7 +2835,7 @@ class Opportunities:
 
 def _dated(q: Quote) -> bool:
     """WP1.6 (K2): kurz ma POZNANY vek (finite updated); bez neho nie je pri vekovom limite pouzitelny."""
-    return isinstance(q.updated, (int, float)) and math.isfinite(q.updated)
+    return isinstance(q.updated, (int, float)) and not isinstance(q.updated, bool) and math.isfinite(q.updated)
 
 
 def _undated(events, max_age_sec, books, exclude, now: float | None = None) -> int:

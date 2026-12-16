@@ -18,6 +18,8 @@ import hashlib
 import logging
 import math
 import os
+import re
+import stat
 import struct
 import sys
 import threading
@@ -261,13 +263,16 @@ for _cls, _sz in _EXPECTED_STRUCT_SIZES:
 
 
 # ---------------------------------------------------------------------------
-# Process-stable monotonic interning tables (NEVER reset between scans)
+# Process-stable bounded interning tables (NEVER reset between scans, NEVER leak)
 # ---------------------------------------------------------------------------
 
 _INTERN_LOCK = threading.Lock()
 _MARKET_IDS: dict[str, int] = {}
 _OUTCOME_IDS: dict[str, int] = {}
 _BOOK_IDS: dict[str, int] = {}
+_MAX_MARKET_IDS = 65536
+_MAX_OUTCOME_IDS = 65536
+_MAX_BOOK_IDS = 65536
 # Bounded store-name table for O(1) injective 3-tuple continuity token packing
 # (NEVER store arbitrary continuity tokens in an unbounded global dict!).
 _STORE_IDS: dict[str, int] = {}
@@ -278,42 +283,71 @@ _U32_MAX = 0xFFFF_FFFF
 
 
 def intern_market(market: str) -> int:
+    """Process-stable, bounded-memory u64 market-key interning.
+
+    - First ``_MAX_MARKET_IDS`` unique keys receive sequential IDs ``1.._MAX_MARKET_IDS``
+      (bit 63 clear, O(1) dict hit).
+    - Beyond cap, computes a deterministic stateless domain-tagged blake2b-64 with bit 63 set
+      (collision-disjoint from all sequential IDs, zero dict growth, never raises OverflowError).
+    """
     mid = _MARKET_IDS.get(market)
     if mid is not None:
         return mid
+    if not isinstance(market, str):
+        raise TypeError(f"market key must be str, got {type(market).__name__}")
     with _INTERN_LOCK:
         mid = _MARKET_IDS.get(market)
-        if mid is None:
+        if mid is not None:
+            return mid
+        if len(_MARKET_IDS) < _MAX_MARKET_IDS:
             mid = len(_MARKET_IDS) + 1
             _MARKET_IDS[market] = mid
-        return mid
+            return mid
+    h = hashlib.blake2b(b"SBMKT1", digest_size=8)
+    h.update(market.encode("utf-8", "surrogatepass"))
+    return (int.from_bytes(h.digest(), "little") & 0x7FFF_FFFF_FFFF_FFFF) | (1 << 63)
 
 
 def intern_outcome(outcome: str) -> int:
+    """Process-stable, bounded-memory u32 outcome-role interning.
+
+    Strictly collision-free: once ``_OUTCOME_IDS`` reaches ``_MAX_OUTCOME_IDS``, uncached
+    outcomes raise ``OverflowError`` so callers (e.g. ``incremental._native_sig_map``)
+    transparently fall back to exact pure-Python tuple signatures with zero u32 hash collisions.
+    """
     oid = _OUTCOME_IDS.get(outcome)
     if oid is not None:
         return oid
+    if not isinstance(outcome, str):
+        raise TypeError(f"outcome key must be str, got {type(outcome).__name__}")
     with _INTERN_LOCK:
         oid = _OUTCOME_IDS.get(outcome)
-        if oid is None:
-            oid = len(_OUTCOME_IDS) + 1
-            if oid > _U32_MAX:
-                raise OverflowError("outcome_id exceeds u32")
-            _OUTCOME_IDS[outcome] = oid
+        if oid is not None:
+            return oid
+        cap = min(_MAX_OUTCOME_IDS, _U32_MAX)
+        if len(_OUTCOME_IDS) >= cap:
+            raise OverflowError("outcome_id intern table reached cap; falling back to Python")
+        oid = len(_OUTCOME_IDS) + 1
+        _OUTCOME_IDS[outcome] = oid
         return oid
 
 
 def intern_book(book: str) -> int:
+    """Process-stable, bounded-memory u32 bookmaker-name interning (strictly collision-free)."""
     bid = _BOOK_IDS.get(book)
     if bid is not None:
         return bid
+    if not isinstance(book, str):
+        raise TypeError(f"book key must be str, got {type(book).__name__}")
     with _INTERN_LOCK:
         bid = _BOOK_IDS.get(book)
-        if bid is None:
-            bid = len(_BOOK_IDS) + 1
-            if bid > _U32_MAX:
-                raise OverflowError("book_id exceeds u32")
-            _BOOK_IDS[book] = bid
+        if bid is not None:
+            return bid
+        cap = min(_MAX_BOOK_IDS, _U32_MAX)
+        if len(_BOOK_IDS) >= cap:
+            raise OverflowError("book_id intern table reached cap; falling back to Python")
+        bid = len(_BOOK_IDS) + 1
+        _BOOK_IDS[book] = bid
         return bid
 
 
@@ -400,6 +434,14 @@ def intern_token(token: Any) -> int:
 # Thread-local reusable ctypes scratch buffers (zero per-call struct allocs)
 # ---------------------------------------------------------------------------
 
+_AX_DEFAULT_CAP = 256
+_AX_SHRINK_CAP = 1024
+_MB_HITS_DEFAULT_CAP = 64
+_MB_HITS_SHRINK_CAP = 1024
+_SIG_DIGESTS_DEFAULT_CAP = 4096 * SB_SIG_DIGEST_BYTES
+_SIG_DIGESTS_SHRINK_CAP = 16384 * SB_SIG_DIGEST_BYTES
+
+
 class _Scratch:
     __slots__ = (
         "alloc_in", "alloc_out", "alloc_in_p", "alloc_out_p",
@@ -452,23 +494,23 @@ class _Scratch:
         self.ax_pr_arr = array.array(_TC_F64)
         self.ax_fam_arr = array.array(_TC_U32)
         self.ax_oid_arr = array.array(_TC_U32)
-        self.ax_ones_fam = array.array(_TC_U32, [1] * 256)
+        self.ax_ones_fam = array.array(_TC_U32, [1] * _AX_DEFAULT_CAP)
         self.ax_ones_fam_p = self.ax_ones_fam.buffer_info()[0]
 
         self.mb_params = SurebetMarketBatchParams()
         self.mb_params_p = ctypes.byref(self.mb_params)
         self.mb_count = ctypes.c_uint32()
         self.mb_count_p = ctypes.byref(self.mb_count)
-        self.mb_hits_cap = 64
-        self.mb_hits = (SurebetMarketHit * 64)()
+        self.mb_hits_cap = _MB_HITS_DEFAULT_CAP
+        self.mb_hits = (SurebetMarketHit * _MB_HITS_DEFAULT_CAP)()
         self.mb_hits_p = ctypes.addressof(self.mb_hits)
 
         self.sig_params = SurebetSigBatchParams()
         self.sig_params_p = ctypes.byref(self.sig_params)
         self.sig_undated = ctypes.c_uint32()
         self.sig_undated_p = ctypes.byref(self.sig_undated)
-        self.sig_digests_cap = 4096 * SB_SIG_DIGEST_BYTES
-        self.sig_digests = (ctypes.c_uint8 * self.sig_digests_cap)()
+        self.sig_digests_cap = _SIG_DIGESTS_DEFAULT_CAP
+        self.sig_digests = (ctypes.c_uint8 * _SIG_DIGESTS_DEFAULT_CAP)()
         self.sig_digests_p = ctypes.addressof(self.sig_digests)
 
     def ensure_mb_hits(self, needed: int) -> None:
@@ -480,6 +522,12 @@ class _Scratch:
             self.mb_hits_cap = cap
             self.mb_hits_p = ctypes.addressof(self.mb_hits)
 
+    def maybe_shrink_mb_hits(self) -> None:
+        if self.mb_hits_cap > _MB_HITS_SHRINK_CAP:
+            self.mb_hits_cap = _MB_HITS_DEFAULT_CAP
+            self.mb_hits = (SurebetMarketHit * _MB_HITS_DEFAULT_CAP)()
+            self.mb_hits_p = ctypes.addressof(self.mb_hits)
+
     def ensure_sig_digests(self, needed_bytes: int) -> None:
         if needed_bytes > self.sig_digests_cap:
             cap = self.sig_digests_cap
@@ -488,6 +536,25 @@ class _Scratch:
             self.sig_digests = (ctypes.c_uint8 * cap)()
             self.sig_digests_cap = cap
             self.sig_digests_p = ctypes.addressof(self.sig_digests)
+
+    def maybe_shrink_sig_digests(self) -> None:
+        if self.sig_digests_cap > _SIG_DIGESTS_SHRINK_CAP:
+            self.sig_digests_cap = _SIG_DIGESTS_DEFAULT_CAP
+            self.sig_digests = (ctypes.c_uint8 * _SIG_DIGESTS_DEFAULT_CAP)()
+            self.sig_digests_p = ctypes.addressof(self.sig_digests)
+
+    def maybe_shrink_ax(self) -> None:
+        if (len(self.ax_lo_arr) > _AX_SHRINK_CAP
+                or len(self.ax_fam_arr) > _AX_SHRINK_CAP
+                or len(self.ax_ones_fam) > _AX_SHRINK_CAP):
+            self.ax_lo_arr = array.array(_TC_I32)
+            self.ax_hi_arr = array.array(_TC_I32)
+            self.ax_pr_arr = array.array(_TC_F64)
+            self.ax_fam_arr = array.array(_TC_U32)
+            self.ax_oid_arr = array.array(_TC_U32)
+            if len(self.ax_ones_fam) > _AX_SHRINK_CAP:
+                self.ax_ones_fam = array.array(_TC_U32, [1] * _AX_DEFAULT_CAP)
+                self.ax_ones_fam_p = self.ax_ones_fam.buffer_info()[0]
 
 
 _TLS = threading.local()
@@ -513,10 +580,14 @@ _LIB: ctypes.CDLL | None = None
 _LIB_PATH: str | None = None
 _ABI_VERSION: int | None = None
 _CAPABILITIES: int = 0
+_SOURCE_FINGERPRINT: str | None = None
 _ERROR: str | None = None
+
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 _fn_abi_version = None
 _fn_capabilities = None
+_fn_source_fingerprint = None
 _fn_round2 = None
 _fn_alloc = None
 _fn_calc_stakes = None
@@ -566,10 +637,72 @@ def _candidate_paths(explicit_lib: str | None) -> list[Path]:
     name = _lib_filename()
     pkg_dir = Path(__file__).resolve().parent
     repo_root = pkg_dir.parent
+    # Resolve parent directories only; keep leaf filename unresolved so os.lstat detects symlinks.
     return [
-        repo_root / "native" / "build" / name,
+        (repo_root / "native" / "build").resolve() / name,
         pkg_dir / name,
     ]
+
+
+def _check_lib_fs_safety(path: Path) -> tuple[bool, str | None, bool]:
+    """Strict pre-dlopen filesystem safety gate (covers both SUREBET_NATIVE_LIB and default paths).
+
+    Returns ``(ok, error_message, is_missing)``.
+    """
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False, f"native library not found at {path}", True
+    except OSError as exc:
+        return False, f"cannot lstat native library {path}: {exc}", False
+
+    st_mode = st.st_mode
+    if stat.S_ISLNK(st_mode):
+        return False, f"refusing to load symlink native library: {path}", False
+    if not stat.S_ISREG(st_mode):
+        return False, f"refusing to load non-regular native library: {path}", False
+    if os.name == "posix":
+        if (st_mode & 0o022) != 0:
+            return (
+                False,
+                f"refusing to load group/world-writable native library {path} (mode={oct(stat.S_IMODE(st_mode))})",
+                False,
+            )
+        uid = os.getuid()
+        if st.st_uid not in (0, uid):
+            return (
+                False,
+                f"refusing to load native library {path} with untrusted owner uid={st.st_uid} (expected 0 or {uid})",
+                False,
+            )
+    return True, None, False
+
+
+def _expected_source_fingerprint() -> str | None:
+    """Compute deterministic SHA-256 hex digest over sorted native/include/surebet_native.h
+    + native/src/*.rs. Must match tools/build_native.sh::compute_source_sha256() byte-for-byte.
+    Returns None only if the native/ source directory is absent."""
+    repo_root = Path(__file__).resolve().parent.parent
+    native_dir = repo_root / "native"
+    if not native_dir.is_dir():
+        return None
+    files: list[tuple[str, Path]] = []
+    hdr = native_dir / "include" / "surebet_native.h"
+    if hdr.is_file():
+        files.append(("native/include/surebet_native.h", hdr))
+    src_dir = native_dir / "src"
+    if src_dir.is_dir():
+        for p in sorted(src_dir.glob("*.rs"), key=lambda x: x.name):
+            if p.is_file():
+                files.append((f"native/src/{p.name}", p))
+    if not files:
+        return None
+    files.sort(key=lambda item: item[0])
+    h = hashlib.sha256()
+    for rel, fpath in files:
+        fh = hashlib.sha256(fpath.read_bytes()).hexdigest()
+        h.update(f"{fh}  {rel}\n".encode("ascii"))
+    return h.hexdigest()
 
 
 def _bind_symbols(lib: ctypes.CDLL) -> tuple:
@@ -678,7 +811,11 @@ def _bind_symbols(lib: ctypes.CDLL) -> tuple:
     ]
     fn_sig.restype = c_i32
 
-    return fn_abi, fn_caps, fn_r2, fn_alloc, fn_cs, fn_alt, fn_lb, fn_ax, fn_mb, fn_sig
+    fn_fp = lib.surebet_source_fingerprint
+    fn_fp.argtypes = []
+    fn_fp.restype = ctypes.c_char_p
+
+    return fn_abi, fn_caps, fn_r2, fn_alloc, fn_cs, fn_alt, fn_lb, fn_ax, fn_mb, fn_sig, fn_fp
 
 
 def _warn_once(kind: str, msg: str) -> None:
@@ -689,8 +826,8 @@ def _warn_once(kind: str, msg: str) -> None:
 
 
 def _clear_bindings() -> None:
-    global ENABLED, _LIB, _LIB_PATH, _ABI_VERSION, _CAPABILITIES
-    global _fn_abi_version, _fn_capabilities, _fn_round2, _fn_alloc
+    global ENABLED, _LIB, _LIB_PATH, _ABI_VERSION, _CAPABILITIES, _SOURCE_FINGERPRINT
+    global _fn_abi_version, _fn_capabilities, _fn_source_fingerprint, _fn_round2, _fn_alloc
     global _fn_calc_stakes, _fn_alt, _fn_line_best, _fn_axis_chain
     global _fn_market_batch, _fn_sig_batch
     ENABLED = False
@@ -698,14 +835,15 @@ def _clear_bindings() -> None:
     _LIB_PATH = None
     _ABI_VERSION = None
     _CAPABILITIES = 0
-    _fn_abi_version = _fn_capabilities = _fn_round2 = _fn_alloc = None
+    _SOURCE_FINGERPRINT = None
+    _fn_abi_version = _fn_capabilities = _fn_source_fingerprint = _fn_round2 = _fn_alloc = None
     _fn_calc_stakes = _fn_alt = _fn_line_best = _fn_axis_chain = None
     _fn_market_batch = _fn_sig_batch = None
 
 
 def _configure(raw_mode: str, explicit_lib: str | None = None) -> bool:
-    global ENABLED, _MODE, _LIB, _LIB_PATH, _ABI_VERSION, _CAPABILITIES, _ERROR
-    global _fn_abi_version, _fn_capabilities, _fn_round2, _fn_alloc
+    global ENABLED, _MODE, _LIB, _LIB_PATH, _ABI_VERSION, _CAPABILITIES, _SOURCE_FINGERPRINT, _ERROR
+    global _fn_abi_version, _fn_capabilities, _fn_source_fingerprint, _fn_round2, _fn_alloc
     global _fn_calc_stakes, _fn_alt, _fn_line_best, _fn_axis_chain
     global _fn_market_batch, _fn_sig_batch
 
@@ -730,8 +868,12 @@ def _configure(raw_mode: str, explicit_lib: str | None = None) -> bool:
         load_err: str | None = None
         missing_err: str | None = None
         for path in candidates:
-            if not path.is_file():
-                missing_err = f"native library not found at {path}"
+            ok_fs, fs_err, is_missing = _check_lib_fs_safety(path)
+            if not ok_fs:
+                if is_missing:
+                    missing_err = fs_err
+                else:
+                    load_err = fs_err
                 continue
             try:
                 lib = ctypes.CDLL(str(path))
@@ -743,11 +885,31 @@ def _configure(raw_mode: str, explicit_lib: str | None = None) -> bool:
                         f"expected {SUREBET_NATIVE_ABI_VERSION}"
                     )
                     continue
+                raw_fp = syms[10]()
+                if not isinstance(raw_fp, (bytes, bytearray)):
+                    load_err = f"invalid or empty source fingerprint for {path}: {raw_fp!r}"
+                    continue
+                fp_str = raw_fp.decode("ascii", "replace")
+                if not _HEX64_RE.fullmatch(fp_str):
+                    load_err = (
+                        f"invalid source fingerprint format for {path}: {fp_str!r} "
+                        f"(expected 64 lowercase hex chars)"
+                    )
+                    continue
+                expected_fp = _expected_source_fingerprint()
+                if expected_fp is not None and fp_str != expected_fp:
+                    load_err = (
+                        f"stale/mismatched source fingerprint for {path}: "
+                        f"binary={fp_str[:16]}... != source={expected_fp[:16]}... "
+                        f"(rebuild with ./tools/build_native.sh)"
+                    )
+                    continue
                 caps = int(syms[1]())
                 _LIB = lib
                 _LIB_PATH = str(path)
                 _ABI_VERSION = abi
                 _CAPABILITIES = caps
+                _SOURCE_FINGERPRINT = fp_str
                 (
                     _fn_abi_version,
                     _fn_capabilities,
@@ -759,6 +921,7 @@ def _configure(raw_mode: str, explicit_lib: str | None = None) -> bool:
                     _fn_axis_chain,
                     _fn_market_batch,
                     _fn_sig_batch,
+                    _fn_source_fingerprint,
                 ) = syms
                 ENABLED = True
                 return True
@@ -766,7 +929,7 @@ def _configure(raw_mode: str, explicit_lib: str | None = None) -> bool:
                 load_err = f"failed loading {path}: {exc}"
 
         _ERROR = load_err or missing_err or "native library unavailable"
-        if _MODE == "on":
+        if load_err is not None or _MODE == "on":
             _warn_once("load_failed", f"{_ERROR}; falling back to pure Python")
         return False
 
@@ -830,6 +993,7 @@ def status() -> dict[str, Any]:
         "lib_path": _LIB_PATH,
         "abi_version": _ABI_VERSION,
         "capabilities": _CAPABILITIES,
+        "source_fingerprint": _SOURCE_FINGERPRINT,
         "error": _ERROR,
         "calls": calls,
         "total_calls": sum(calls.values()),
@@ -1248,66 +1412,70 @@ def axis_chain_native_small(
                 return SB_OVERFLOW, None
 
     sc = _scratch()
-    alo = sc.ax_lo_arr
-    ahi = sc.ax_hi_arr
-    apr = sc.ax_pr_arr
-    aoid = sc.ax_oid_arr
-    del alo[:]
-    del ahi[:]
-    del apr[:]
-    del aoid[:]
     try:
-        alo.fromlist(lo)
-        ahi.fromlist(hi)
-        apr.fromlist(prices)
-        aoid.fromlist(outcome_ids)
-        if family_ids is None:
-            if n_items > len(sc.ax_ones_fam):
-                sc.ax_ones_fam = array.array(_TC_U32, [1] * max(n_items, len(sc.ax_ones_fam) * 2))
-                sc.ax_ones_fam_p = sc.ax_ones_fam.buffer_info()[0]
-            fam_p = sc.ax_ones_fam_p
-        else:
-            afam = sc.ax_fam_arr
-            del afam[:]
-            afam.fromlist(family_ids)
-            fam_p = afam.buffer_info()[0]
-    except (OverflowError, TypeError):
-        _FALLBACKS_AXIS_CHAIN += 1
-        return SB_OVERFLOW, None
+        alo = sc.ax_lo_arr
+        ahi = sc.ax_hi_arr
+        apr = sc.ax_pr_arr
+        aoid = sc.ax_oid_arr
+        del alo[:]
+        del ahi[:]
+        del apr[:]
+        del aoid[:]
+        try:
+            alo.fromlist(lo)
+            ahi.fromlist(hi)
+            apr.fromlist(prices)
+            aoid.fromlist(outcome_ids)
+            if family_ids is None:
+                if n_items > len(sc.ax_ones_fam):
+                    sc.ax_ones_fam = array.array(_TC_U32, [1] * max(n_items, len(sc.ax_ones_fam) * 2))
+                    sc.ax_ones_fam_p = sc.ax_ones_fam.buffer_info()[0]
+                fam_p = sc.ax_ones_fam_p
+            else:
+                afam = sc.ax_fam_arr
+                del afam[:]
+                afam.fromlist(family_ids)
+                fam_p = afam.buffer_info()[0]
+        except (OverflowError, TypeError):
+            _FALLBACKS_AXIS_CHAIN += 1
+            return SB_OVERFLOW, None
 
-    p = sc.ax_params
-    p.total_stake = total_stake
-    p.round_to = round_to
-    p.min_profit = min_profit
-    p.max_profit = max_profit
-    p.n_items = n_items
-    p.max_legs = max_legs
-    p.is_count = 1 if is_count else 0
-    p.mixed = 1 if mixed else 0
-    p.compute_stakes = 1 if compute_stakes else 0
+        p = sc.ax_params
+        p.total_stake = total_stake
+        p.round_to = round_to
+        p.min_profit = min_profit
+        p.max_profit = max_profit
+        p.n_items = n_items
+        p.max_legs = max_legs
+        p.is_count = 1 if is_count else 0
+        p.mixed = 1 if mixed else 0
+        p.compute_stakes = 1 if compute_stakes else 0
 
-    _CALLS_AXIS_CHAIN += 1
-    rc = fn(
-        sc.ax_params_p,
-        alo.buffer_info()[0],
-        ahi.buffer_info()[0],
-        apr.buffer_info()[0],
-        fam_p,
-        aoid.buffer_info()[0],
-        sc.ax_out_p,
-    )
-    if rc < 0:
-        _FALLBACKS_AXIS_CHAIN += 1
-        if rc == SB_PANIC:
-            _on_panic("axis_chain")
-        return rc, None
-    out = sc.ax_out
-    if rc == SB_NONE or not out.found:
-        return SB_NONE, None
-    nl = int(out.n_legs)
-    idxs = tuple(int(out.item_indices[i]) for i in range(nl))
-    stakes = [out.stakes[i] for i in range(nl)] if compute_stakes else []
-    return SB_OK, (nl, idxs, out.profit_pct, stakes)
+        _CALLS_AXIS_CHAIN += 1
+        rc = fn(
+            sc.ax_params_p,
+            alo.buffer_info()[0],
+            ahi.buffer_info()[0],
+            apr.buffer_info()[0],
+            fam_p,
+            aoid.buffer_info()[0],
+            sc.ax_out_p,
+        )
+        if rc < 0:
+            _FALLBACKS_AXIS_CHAIN += 1
+            if rc == SB_PANIC:
+                _on_panic("axis_chain")
+            return rc, None
+        out = sc.ax_out
+        if rc == SB_NONE or not out.found:
+            return SB_NONE, None
+        nl = int(out.n_legs)
+        idxs = tuple(int(out.item_indices[i]) for i in range(nl))
+        stakes = [out.stakes[i] for i in range(nl)] if compute_stakes else []
+        return SB_OK, (nl, idxs, out.profit_pct, stakes)
+    finally:
+        if n_items > _AX_SHRINK_CAP or len(sc.ax_ones_fam) > _AX_SHRINK_CAP:
+            sc.maybe_shrink_ax()
 
 
 def axis_chain_native(
@@ -1434,43 +1602,32 @@ def market_batch_native(
     nb = len(book_allowed) if book_allowed is not None else 0
 
     sc = _scratch()
-    p = sc.mb_params
-    p.now = now
-    p.has_max_age = 1 if max_age_sec else 0
-    p.max_age_sec = float(max_age_sec) if max_age_sec else 0.0
-    p.total_stake = total_stake
-    p.round_to = round_to
-    p.min_profit = min_profit
-    p.max_profit = max_profit
-    p.num_markets = nm
-    p.num_outcomes = no
-    p.num_quotes = nq
-    p.num_books = nb
+    try:
+        p = sc.mb_params
+        p.now = now
+        p.has_max_age = 1 if max_age_sec else 0
+        p.max_age_sec = float(max_age_sec) if max_age_sec else 0.0
+        p.total_stake = total_stake
+        p.round_to = round_to
+        p.min_profit = min_profit
+        p.max_profit = max_profit
+        p.num_markets = nm
+        p.num_outcomes = no
+        p.num_quotes = nq
+        p.num_books = nb
 
-    mo_p = market_outcome_offsets.buffer_info()[0]
-    mf_p = _arr_ptr(market_flags)
-    oq_p = outcome_quote_offsets.buffer_info()[0]
-    pr_p = _arr_ptr(prices)
-    ex_p = _arr_ptr(expiries)
-    he_p = _arr_ptr(has_expiry)
-    up_p = _arr_ptr(updates)
-    hu_p = _arr_ptr(has_updated)
-    fam_p = _arr_ptr(family_ids)
-    bid_p = _arr_ptr(book_ids)
-    bal_p = _arr_ptr(book_allowed)
+        mo_p = market_outcome_offsets.buffer_info()[0]
+        mf_p = _arr_ptr(market_flags)
+        oq_p = outcome_quote_offsets.buffer_info()[0]
+        pr_p = _arr_ptr(prices)
+        ex_p = _arr_ptr(expiries)
+        he_p = _arr_ptr(has_expiry)
+        up_p = _arr_ptr(updates)
+        hu_p = _arr_ptr(has_updated)
+        fam_p = _arr_ptr(family_ids)
+        bid_p = _arr_ptr(book_ids)
+        bal_p = _arr_ptr(book_allowed)
 
-    sc.mb_count.value = 0
-    _CALLS_MARKET_BATCH += 1
-    rc = fn(
-        sc.mb_params_p,
-        mo_p, mf_p, oq_p, pr_p, ex_p, he_p, up_p, hu_p, fam_p, bid_p, bal_p,
-        sc.mb_hits_p, sc.mb_hits_cap, sc.mb_count_p,
-    )
-    count = int(sc.mb_count.value)
-    # Only resize and retry on genuine hit-buffer capacity overflow (count in (cap, nm]);
-    # arithmetic SB_OVERFLOW leaves count == 0 and must fall back immediately without retry.
-    if rc == SB_OVERFLOW and sc.mb_hits_cap < count <= nm:
-        sc.ensure_mb_hits(count)
         sc.mb_count.value = 0
         _CALLS_MARKET_BATCH += 1
         rc = fn(
@@ -1479,29 +1636,44 @@ def market_batch_native(
             sc.mb_hits_p, sc.mb_hits_cap, sc.mb_count_p,
         )
         count = int(sc.mb_count.value)
+        # Only resize and retry on genuine hit-buffer capacity overflow (count in (cap, nm]);
+        # arithmetic SB_OVERFLOW leaves count == 0 and must fall back immediately without retry.
+        if rc == SB_OVERFLOW and sc.mb_hits_cap < count <= nm:
+            sc.ensure_mb_hits(count)
+            sc.mb_count.value = 0
+            _CALLS_MARKET_BATCH += 1
+            rc = fn(
+                sc.mb_params_p,
+                mo_p, mf_p, oq_p, pr_p, ex_p, he_p, up_p, hu_p, fam_p, bid_p, bal_p,
+                sc.mb_hits_p, sc.mb_hits_cap, sc.mb_count_p,
+            )
+            count = int(sc.mb_count.value)
 
-    if rc != SB_OK:
-        _FALLBACKS_MARKET_BATCH += 1
-        if rc == SB_PANIC:
-            _on_panic("market_batch")
-        return rc, None
+        if rc != SB_OK:
+            _FALLBACKS_MARKET_BATCH += 1
+            if rc == SB_PANIC:
+                _on_panic("market_batch")
+            return rc, None
 
-    if count == 0:
-        return SB_OK, []
+        if count == 0:
+            return SB_OK, []
 
-    hits_buf = sc.mb_hits
-    out: list = []
-    for i in range(count):
-        h = hits_buf[i]
-        nl = int(h.n_legs)
-        ovf = bool(h.overflow_legs)
-        if ovf:
-            out.append((int(h.market_idx), nl, (), h.profit_pct, h.total_stake, [], True))
-        else:
-            qis = tuple(int(h.quote_indices[j]) for j in range(nl))
-            stks = [h.stakes[j] for j in range(nl)]
-            out.append((int(h.market_idx), nl, qis, h.profit_pct, h.total_stake, stks, False))
-    return SB_OK, out
+        hits_buf = sc.mb_hits
+        out: list = []
+        for i in range(count):
+            h = hits_buf[i]
+            nl = int(h.n_legs)
+            ovf = bool(h.overflow_legs)
+            if ovf:
+                out.append((int(h.market_idx), nl, (), h.profit_pct, h.total_stake, [], True))
+            else:
+                qis = tuple(int(h.quote_indices[j]) for j in range(nl))
+                stks = [h.stakes[j] for j in range(nl)]
+                out.append((int(h.market_idx), nl, qis, h.profit_pct, h.total_stake, stks, False))
+        return SB_OK, out
+    finally:
+        if sc.mb_hits_cap > _MB_HITS_SHRINK_CAP:
+            sc.maybe_shrink_mb_hits()
 
 
 # ---------------------------------------------------------------------------
@@ -1545,43 +1717,47 @@ def sig_batch_native(
     needed_bytes = nm * SB_SIG_DIGEST_BYTES
 
     sc = _scratch()
-    sc.ensure_sig_digests(needed_bytes)
+    try:
+        sc.ensure_sig_digests(needed_bytes)
 
-    p = sc.sig_params
-    p.now = now
-    p.has_max_age = 1 if max_age_sec else 0
-    p.max_age_sec = float(max_age_sec) if max_age_sec else 0.0
-    p.num_markets = nm
-    p.num_outcomes = no
-    p.num_quotes = nq
+        p = sc.sig_params
+        p.now = now
+        p.has_max_age = 1 if max_age_sec else 0
+        p.max_age_sec = float(max_age_sec) if max_age_sec else 0.0
+        p.num_markets = nm
+        p.num_outcomes = no
+        p.num_quotes = nq
 
-    sc.sig_undated.value = 0
-    _CALLS_SIG_BATCH += 1
-    rc = fn(
-        sc.sig_params_p,
-        market_outcome_offsets.buffer_info()[0],
-        market_ids.buffer_info()[0],
-        outcome_quote_offsets.buffer_info()[0],
-        _arr_ptr(outcome_ids),
-        _arr_ptr(book_ids),
-        _arr_ptr(prices),
-        _arr_ptr(expiries),
-        _arr_ptr(has_expiry),
-        _arr_ptr(updates),
-        _arr_ptr(has_updated),
-        _arr_ptr(token_ids),
-        sc.sig_digests_p,
-        0,  # out_valid_counts unused
-        sc.sig_undated_p,
-    )
-    if rc != SB_OK:
-        _FALLBACKS_SIG_BATCH += 1
-        if rc == SB_PANIC:
-            _on_panic("sig_batch")
-        return None
+        sc.sig_undated.value = 0
+        _CALLS_SIG_BATCH += 1
+        rc = fn(
+            sc.sig_params_p,
+            market_outcome_offsets.buffer_info()[0],
+            market_ids.buffer_info()[0],
+            outcome_quote_offsets.buffer_info()[0],
+            _arr_ptr(outcome_ids),
+            _arr_ptr(book_ids),
+            _arr_ptr(prices),
+            _arr_ptr(expiries),
+            _arr_ptr(has_expiry),
+            _arr_ptr(updates),
+            _arr_ptr(has_updated),
+            _arr_ptr(token_ids),
+            sc.sig_digests_p,
+            0,  # out_valid_counts unused
+            sc.sig_undated_p,
+        )
+        if rc != SB_OK:
+            _FALLBACKS_SIG_BATCH += 1
+            if rc == SB_PANIC:
+                _on_panic("sig_batch")
+            return None
 
-    raw = ctypes.string_at(sc.sig_digests_p, needed_bytes)
-    return raw, int(sc.sig_undated.value)
+        raw = ctypes.string_at(sc.sig_digests_p, needed_bytes)
+        return raw, int(sc.sig_undated.value)
+    finally:
+        if sc.sig_digests_cap > _SIG_DIGESTS_SHRINK_CAP:
+            sc.maybe_shrink_sig_digests()
 
 
 # Initialize once at module import time according to SUREBET_NATIVE_ACCEL.

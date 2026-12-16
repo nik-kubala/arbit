@@ -71,8 +71,86 @@ resolve_rustc() {
         RUSTC="/usr/local/bin/rustc"
         return 0
     fi
-    echo "Error: required tool 'rustc' not found in PATH or /usr/local/bin/rustc. Install Rust >= 1.85.0 (e.g. apt install rustc on Debian 13, or rustup)." >&2
+    if [[ -n "${HOME:-}" ]] && [[ -x "${HOME}/.cargo/bin/rustc" ]]; then
+        RUSTC="${HOME}/.cargo/bin/rustc"
+        return 0
+    fi
+    echo "Error: required tool 'rustc' not found in PATH, /usr/local/bin/rustc, or \$HOME/.cargo/bin/rustc. Install Rust >= 1.85.0 (e.g. apt install rustc on Debian 13, or rustup)." >&2
     exit 127
+}
+
+resolve_clippy() {
+    if [[ -n "${CLIPPY_DRIVER:-}" ]] && [[ -x "${CLIPPY_DRIVER}" ]]; then
+        return 0
+    fi
+    if command -v clippy-driver >/dev/null 2>&1; then
+        CLIPPY_DRIVER="$(command -v clippy-driver)"
+        return 0
+    fi
+    if [[ -x "/usr/local/bin/clippy-driver" ]]; then
+        CLIPPY_DRIVER="/usr/local/bin/clippy-driver"
+        return 0
+    fi
+    if [[ -n "${HOME:-}" ]] && [[ -x "${HOME}/.cargo/bin/clippy-driver" ]]; then
+        CLIPPY_DRIVER="${HOME}/.cargo/bin/clippy-driver"
+        return 0
+    fi
+    echo "Error: required tool 'clippy-driver' not found in PATH, /usr/local/bin/clippy-driver, or \$HOME/.cargo/bin/clippy-driver. Install clippy (rustup component add clippy; Debian apt rustc may omit clippy-driver)." >&2
+    exit 127
+}
+
+# Deterministic SHA-256 hex digest over sorted native/include/surebet_native.h + native/src/*.rs.
+# Must match surebet/_native_accel.py::_expected_source_fingerprint() byte-for-byte.
+compute_source_sha256() {
+    local files=()
+    local rel
+    if [[ -f "${INCLUDE_DIR}/surebet_native.h" ]]; then
+        files+=("native/include/surebet_native.h")
+    fi
+    while IFS= read -r rel; do
+        [[ -n "${rel}" ]] && files+=("${rel}")
+    done < <(cd "${REPO_ROOT}" && LC_ALL=C ls -1 native/src/*.rs 2>/dev/null | LC_ALL=C sort)
+
+    if [[ ${#files[@]} -eq 0 ]]; then
+        echo "Error: no native source files found under ${NATIVE_DIR}" >&2
+        exit 1
+    fi
+
+    local hash_cmd=""
+    if command -v sha256sum >/dev/null 2>&1; then
+        hash_cmd="sha256sum"
+    elif command -v shasum >/dev/null 2>&1; then
+        hash_cmd="shasum -a 256"
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 - "${REPO_ROOT}" "${files[@]}" <<'PY'
+import hashlib, os, sys
+root = sys.argv[1]
+h = hashlib.sha256()
+for rel in sorted(sys.argv[2:]):
+    with open(os.path.join(root, rel), "rb") as f:
+        fh = hashlib.sha256(f.read()).hexdigest()
+    h.update(f"{fh}  {rel}\n".encode("ascii"))
+print(h.hexdigest())
+PY
+        return 0
+    else
+        echo "Error: required tool 'sha256sum', 'shasum', or 'python3' not found to compute source SHA-256." >&2
+        exit 127
+    fi
+
+    local manifest=""
+    local fhash
+    for rel in "${files[@]}"; do
+        fhash="$((cd "${REPO_ROOT}" && ${hash_cmd} "${rel}") | awk '{print $1}')"
+        manifest+="${fhash}  ${rel}"$'\n'
+    done
+    printf '%s' "${manifest}" | ${hash_cmd} | awk '{print $1}'
+}
+
+ensure_source_sha256() {
+    if [[ -z "${SOURCE_SHA256:-}" ]]; then
+        SOURCE_SHA256="$(compute_source_sha256)"
+    fi
 }
 
 now_ms() {
@@ -85,9 +163,10 @@ now_ms() {
 
 do_build() {
     resolve_rustc
+    ensure_source_sha256
     local t0 t1 elapsed
     t0="$(now_ms)"
-    "${RUSTC}" --edition=2021 \
+    SUREBET_NATIVE_SOURCE_SHA256="${SOURCE_SHA256}" "${RUSTC}" --edition=2021 \
         --crate-name surebet_native \
         --crate-type cdylib \
         -C opt-level=3 \
@@ -96,16 +175,18 @@ do_build() {
         -D warnings \
         -o "${OUT_LIB}" \
         "${SRC_ROOT}"
+    chmod 0755 "${OUT_LIB}"
     t1="$(now_ms)"
     elapsed=$((t1 - t0))
-    echo "[build] OK (${elapsed} ms) -> ${OUT_LIB}"
+    echo "[build] OK (${elapsed} ms, sha256=${SOURCE_SHA256:0:16}...) -> ${OUT_LIB}"
 }
 
 do_test() {
     resolve_rustc
+    ensure_source_sha256
     local t0 t1 elapsed
     t0="$(now_ms)"
-    "${RUSTC}" --edition=2021 \
+    SUREBET_NATIVE_SOURCE_SHA256="${SOURCE_SHA256}" "${RUSTC}" --edition=2021 \
         --crate-name surebet_native \
         --test \
         -C debug-assertions=yes \
@@ -120,10 +201,11 @@ do_test() {
 }
 
 do_clippy() {
-    require_tool clippy-driver "Install clippy (rustup component add clippy; Debian apt rustc may omit clippy-driver)."
+    resolve_clippy
+    ensure_source_sha256
     local t0 t1 elapsed
     t0="$(now_ms)"
-    CARGO_PKG_RUST_VERSION=1.85.0 clippy-driver --edition=2021 \
+    SUREBET_NATIVE_SOURCE_SHA256="${SOURCE_SHA256}" CARGO_PKG_RUST_VERSION=1.85.0 "${CLIPPY_DRIVER}" --edition=2021 \
         --crate-name surebet_native \
         --crate-type cdylib \
         -D warnings \
@@ -137,10 +219,11 @@ do_clippy() {
 
 do_asan() {
     resolve_rustc
+    ensure_source_sha256
     require_tool cc "Install a C11 compiler with ASan/UBSan support (clang or gcc)."
     local t0 t1 elapsed
     t0="$(now_ms)"
-    "${RUSTC}" --edition=2021 \
+    SUREBET_NATIVE_SOURCE_SHA256="${SOURCE_SHA256}" "${RUSTC}" --edition=2021 \
         --crate-name surebet_native \
         --crate-type staticlib \
         -C opt-level=1 \

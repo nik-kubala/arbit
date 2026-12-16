@@ -68,6 +68,11 @@ extern "C" {
 uint32_t surebet_native_abi_version(void);
 uint32_t surebet_native_capabilities(void);
 
+/* Returns a static NUL-terminated 64-char lowercase hex SHA-256 fingerprint
+ * computed over sorted native/include/surebet_native.h and native/src Rust sources
+ * (or "" if compiled without SUREBET_NATIVE_SOURCE_SHA256). Caller must not free. */
+const char *surebet_source_fingerprint(void);
+
 /* 100% bit-exact replica of Python round(x, 2) (IEEE-754 decimal round-half-to-even). */
 double surebet_round2(double x);
 
