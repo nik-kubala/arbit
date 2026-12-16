@@ -1761,7 +1761,7 @@ def fuzz_stake_case(rng: random.Random, idx: int) -> list[str]:
                 fx = replace(hdr, markets=mkts)
                 errs.extend(check_fixture_invariants(fx, ctx="stake.mapping", bookmaker="Stake"))
                 if oracle == "check_hcp_-1.5":
-                    hm = next((m for m in fx.markets if m.id == f"{fid}:mktm-hcp-1"), None)
+                    hm = next((m for m in fx.markets if m.id == f"{fid}:mktm-hcp-1:hcp=-1.5"), None)
                     if hm is None or hm.semantics is None or hm.semantics.line != -1.5:
                         errs.append(f"stake handicap sign oracle failed: {hm.semantics if hm else None}")
                 stake_mapping.market_review_evidence([fx], limit=10)
