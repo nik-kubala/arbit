@@ -1070,7 +1070,9 @@ class TestZeroDepCdpCliEndToEnd(unittest.TestCase):
         # 1. Direct API rejection for reserved production CDP ports
         for reserved in (9222, 9223):
             with self.subTest(reserved_port=reserved):
-                with self.assertRaises((ValueError, CdpProtocolError, OSError, RuntimeError)):
+                with self.assertRaises(
+                    (ReadOnlyLockViolationError, ValueError, CdpProtocolError, OSError, RuntimeError)
+                ):
                     with launch_readonly_cdp_browser(
                         chrome_bin=chrome_bin,
                         cdp_port=reserved,
@@ -1146,7 +1148,9 @@ class TestZeroDepCdpCliEndToEnd(unittest.TestCase):
         t = threading.Thread(target=_fake_listener, daemon=True)
         t.start()
         try:
-            with self.assertRaises((ValueError, CdpProtocolError, OSError, RuntimeError)):
+            with self.assertRaises(
+                (ReadOnlyLockViolationError, ValueError, CdpProtocolError, OSError, RuntimeError)
+            ):
                 with launch_readonly_cdp_browser(
                     chrome_bin=chrome_bin,
                     cdp_port=occupied_port,
@@ -1348,13 +1352,13 @@ class TestP1P2RegressionHardening(unittest.TestCase):
     def test_waf_fails_closed_on_chrome_error_and_navigation_errors(self) -> None:
         """P1 #2: chrome-error://, navigation errorText, and HTTP 500/502/404 fail closed."""
         chrome_err_page = _DummyReadOnlyPage("chrome-error://chromewebdata/", "chrome-error://chromewebdata/")
-        v_err = detect_access_gate("FortunaSK", chrome_err_page)
+        v_err = detect_access_gate(chrome_err_page, "FortunaSK")
         self.assertTrue(v_err.blocked, f"chrome-error:// must fail closed: {v_err!r}")
 
         ok_page = _DummyReadOnlyPage("https://www.ifortuna.sk/", "Fortuna")
         v_nav = detect_access_gate(
-            "FortunaSK",
             ok_page,
+            "FortunaSK",
             response_meta={
                 "status": None,
                 "url": "https://www.ifortuna.sk/",
@@ -1369,8 +1373,8 @@ class TestP1P2RegressionHardening(unittest.TestCase):
         for code in (404, 500, 502, 503):
             with self.subTest(http_status=code):
                 v_http = detect_access_gate(
-                    "FortunaSK",
                     ok_page,
+                    "FortunaSK",
                     response_meta={"status": code, "url": "https://www.ifortuna.sk/", "headers": {}},
                 )
                 self.assertTrue(v_http.blocked, f"HTTP {code} must fail closed: {v_http!r}")
