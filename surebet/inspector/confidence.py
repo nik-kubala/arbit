@@ -614,6 +614,11 @@ def for_legs(pairs: tuple[Pair, ...], selected: set[str]) -> tuple[int, tuple[Pa
     return min(p.score for p in checked), checked
 
 
+_ROW_MEMO_LOCK = threading.Lock()
+_STAMP_CUR: dict[tuple[str, str, bool], dict[int, tuple[object, tuple]]] = {}
+_WITNESS_CUR: dict[tuple[str, str, bool], dict[str, tuple[tuple, Event | None]]] = {}
+
+
 def witness_snapshot(snapshot, family):
     """Hlavičky všetkých dostupných autorít, aj keď ich ceny neprešli exportom."""
     out = {False: [], True: []}
@@ -626,17 +631,84 @@ def witness_snapshot(snapshot, family):
     return out
 
 
+def witness_stream_signature(snapshot, family) -> tuple:
+    """Rýchly podpis prúdov snímky (porovnáva totožnosť `st.view.fixtures`)."""
+    out = []
+    for book in sorted(family):
+        for st in snapshot.streams(book):
+            key = book, st.id
+            if st.available and (snapshot.avail.get(key) is not None or len(snapshot.owners.get(key, ())) == 1):
+                out.append((book, st.id, st.view.fixtures))
+    return tuple(out)
+
+
+def witness_streams_match(a: tuple, b: tuple) -> bool:
+    if len(a) != len(b):
+        return False
+    for x, y in zip(a, b):
+        if x[0] != y[0] or x[1] != y[1] or x[2] is not y[2]:
+            return False
+    return True
+
+
+def _stamp_row(book: str, source: str, fx) -> tuple:
+    refs = fx.refs
+    refs_t = () if not refs else (tuple(refs.items()) if len(refs) == 1 else tuple(sorted(refs.items())))
+    sr = repr(fx.extra.get("sportradar_ids")) if (book == "FortunaSK" and fx.extra) else None
+    return (book, source, fx.id, fx.sport, fx.start, fx.home, fx.away, fx.competition,
+            fx.competition_id, fx.live, fx.score if fx.live else None, fx.squad,
+            refs_t, fx.participant_ids, fx.identity_conflict,
+            fx.identity_extra_refs, fx.identity_extra_headers, sr)
+
+
+def _witness_key(book: str, fx) -> tuple:
+    """Header-only key matching every Fixture field read by `bridge.native_event` (zero Fixture retention!)."""
+    refs = fx.refs
+    refs_t = () if not refs else (tuple(refs.items()) if len(refs) == 1 else tuple(sorted(refs.items())))
+    sr = fx.extra.get("sportradar_ids") if (book == "FortunaSK" and fx.extra) else None
+    if sr is None:
+        sr_t = None
+    elif isinstance(sr, (tuple, list)):
+        sr_t = (True, tuple((type(i), i) for i in sr))
+    else:
+        sr_t = (False, repr(sr))
+    ex_esport = (tuple(sorted((k, repr(v)) for k, v in fx.extra.items()))
+                 if (fx.sport == "esports" and fx.extra) else None)
+    return (fx.id, fx.sport, fx.competition, fx.home, fx.away, fx.start, fx.live,
+            fx.score, fx.clock, fx.competition_id, refs_t, fx.squad, fx.participant_ids,
+            fx.identity_extra_refs, fx.identity_extra_headers, fx.identity_conflict, sr_t, ex_esport)
+
+
 def stamp(rows):
     """Zápas/identita, nie revízia ceny. Zahŕňa aj dôkazy z vyradených hlavičiek."""
+    if not rows:
+        return frozenset()
+    with _ROW_MEMO_LOCK:
+        cur_snap = dict(_STAMP_CUR)
+    next_by_scope: dict[tuple[str, str, bool], dict[int, tuple[object, tuple]]] = {}
     out = []
+    out_append = out.append
+    last_scope = None
+    cur_m = nxt = None
     for book, source, fx in rows:
-        refs = fx.refs
-        refs_t = () if not refs else (tuple(refs.items()) if len(refs) == 1 else tuple(sorted(refs.items())))
-        sr = repr(fx.extra.get("sportradar_ids")) if (book == "FortunaSK" and fx.extra) else None
-        out.append((book, source, fx.id, fx.sport, fx.start, fx.home, fx.away, fx.competition,
-                    fx.competition_id, fx.live, fx.score if fx.live else None, fx.squad,
-                    refs_t, fx.participant_ids, fx.identity_conflict,
-                    fx.identity_extra_refs, fx.identity_extra_headers, sr))
+        scope = (book, source, fx.live)
+        if scope != last_scope:
+            last_scope = scope
+            cur_m = cur_snap.get(scope)
+            nxt = next_by_scope.get(scope)
+            if nxt is None:
+                nxt = next_by_scope[scope] = {}
+        fid_obj = id(fx)
+        hit = cur_m.get(fid_obj) if cur_m is not None else None
+        if hit is not None and hit[0] is fx:
+            row = hit[1]
+        else:
+            row = _stamp_row(book, source, fx)
+        nxt[fid_obj] = (fx, row)
+        out_append(row)
+    with _ROW_MEMO_LOCK:
+        for scope, nxt in next_by_scope.items():
+            _STAMP_CUR[scope] = nxt
     return frozenset(out)
 
 
@@ -662,14 +734,77 @@ def same_members(old: dict, new: dict, members) -> bool:
 
 def witness_events(rows) -> tuple[list, list]:
     """(natívne udalosti svedkov, neúplné hlavičky) – nezávislé od profilu, porovnanie A/B ich zdieľa."""
+    if not rows:
+        return [], []
+    with _ROW_MEMO_LOCK:
+        cur_snap = dict(_WITNESS_CUR)
+    next_by_scope: dict[tuple[str, str, bool], dict[str, tuple[tuple, Event | None]]] = {}
     witnesses, incomplete = [], []
+    w_append = witnesses.append
+    i_append = incomplete.append
+    last_scope = None
+    cur_m = nxt = None
     for book, source, fx in rows:
-        event = bridge.native_event(fx, book, source)
-        if event is None:
-            incomplete.append((book, source, fx))
+        scope = (book, source, fx.live)
+        if scope != last_scope:
+            last_scope = scope
+            cur_m = cur_snap.get(scope)
+            nxt = next_by_scope.get(scope)
+            if nxt is None:
+                nxt = next_by_scope[scope] = {}
+        wkey = _witness_key(book, fx)
+        hit = cur_m.get(fx.id) if cur_m is not None else None
+        if hit is not None and hit[0] == wkey:
+            event = hit[1]
         else:
-            witnesses.append(event)
+            event = bridge.native_event(fx, book, source)
+        nxt[fx.id] = (wkey, event)
+        if event is None:
+            i_append((book, source, fx))
+        else:
+            w_append(event)
+    with _ROW_MEMO_LOCK:
+        for scope, nxt in next_by_scope.items():
+            _WITNESS_CUR[scope] = nxt
     return witnesses, incomplete
+
+
+def _event_fp(ev: Event) -> tuple:
+    return header_key(ev), ev.identity_source, ev.esport_game
+
+
+def _incomp_fp(book: str, source: str, fx) -> tuple:
+    refs = fx.refs
+    refs_t = () if not refs else (tuple(refs.items()) if len(refs) == 1 else tuple(sorted(refs.items())))
+    sr = fx.extra.get("sportradar_ids") if (book == "FortunaSK" and fx.extra) else None
+    sr_t = tuple(str(v) for v in sr) if isinstance(sr, (tuple, list)) else None
+    return (book, source, fx.id, fx.sport, fx.live, fx.identity_extra_headers,
+            refs_t, fx.identity_extra_refs, sr_t)
+
+
+def _ev_matches_fp(ev: Event, fp: tuple) -> bool:
+    """Zero-allocation comparison of `ev` against `_event_fp(ev)` without retaining `ev`."""
+    hk, id_src, eg = fp
+    if ev.identity_source != id_src or ev.esport_game != eg:
+        return False
+    if (ev.id != hk[0] or ev.sport != hk[1] or ev.live != hk[2] or ev.start != hk[3]
+            or ev.native_start != hk[4] or ev.start_real != hk[5]
+            or ev.home != hk[6] or ev.away != hk[7] or ev.league != hk[8]
+            or ev.competition_id != hk[9] or ev.squad != hk[10]
+            or (ev.score if ev.live else None) != hk[11]
+            or ev.participant_ids != hk[13] or ev.identity_conflict != hk[14]
+            or ev.identity_extra_refs != hk[15] or ev.identity_extra_headers != hk[16]):
+        return False
+    refs = ev.refs
+    hr = hk[12]
+    if not refs:
+        return not hr
+    if not hr:
+        return False
+    if len(refs) == 1:
+        k, v = next(iter(refs.items()))
+        return len(hr) == 1 and hr[0] == (k, v)
+    return tuple(sorted(refs.items())) == hr
 
 
 def _heads_match(sources, cached_heads: tuple, now: float) -> bool:
@@ -678,39 +813,801 @@ def _heads_match(sources, cached_heads: tuple, now: float) -> bool:
     idx = 0
     for book in sources:
         for ev in book:
-            hk, id_src, fut = cached_heads[idx]
+            fp, fut = cached_heads[idx]
             idx += 1
             ev_fut = ev.live or (ev.native_start > now if ev.native_start is not None
                                  else (ev.start is not None and ev.start.timestamp() > now))
-            if ev_fut != fut or ev.identity_source != id_src:
-                return False
-            if (ev.id != hk[0] or ev.sport != hk[1] or ev.live != hk[2] or ev.start != hk[3]
-                    or ev.native_start != hk[4] or ev.start_real != hk[5]
-                    or ev.home != hk[6] or ev.away != hk[7] or ev.league != hk[8]
-                    or ev.competition_id != hk[9] or ev.squad != hk[10]
-                    or (ev.score if ev.live else None) != hk[11]
-                    or ev.participant_ids != hk[13] or ev.identity_conflict != hk[14]
-                    or ev.identity_extra_refs != hk[15] or ev.identity_extra_headers != hk[16]):
-                return False
-            refs = ev.refs
-            hr = hk[12]
-            if not refs:
-                if hr:
-                    return False
-            elif not hr:
-                return False
-            elif len(refs) == 1:
-                k, v = next(iter(refs.items()))
-                if len(hr) != 1 or hr[0] != (k, v):
-                    return False
-            elif tuple(sorted(refs.items())) != hr:
+            if ev_fut != fut or not _ev_matches_fp(ev, fp):
                 return False
     return True
+
+
+@dataclass(slots=True)
+class _MidEntry:
+    priced_fps: tuple
+    witness_objs: tuple
+    witness_fps: tuple
+    incomp_objs: tuple
+    incomp_fps: tuple
+    has_primary: bool
+    nodes: tuple[tuple[str, int], ...]
+    anchors: frozenset
+    instances: frozenset
+    min_active_start: float
+    max_expired_start: float
+
+
+@dataclass(slots=True)
+class _CompEntry:
+    cid: int
+    first: tuple[str, int]
+    members: frozenset[tuple[str, int]]
+    group: tuple[tuple[str, ...], tuple[Pair, ...]] | None
+    outcomes: dict[str, str]
+    review_edges: tuple[tuple[tuple[str, int], tuple[str, int], Pair], ...]
+    # (groups, ambiguous, rejected, vetoed, blocked, conflict)
+    counts: tuple[int, int, int, int, int, int]
+    watched_anchors: frozenset
+    watched_instances: frozenset
+
+
+class _IncCandidateGraph:
+    """Inkrementálny diagnostický graf pre `CandidateMemo`: pri pridaní/odstránení/zmene
+    niekoľkých zápasov prepočíta iba dotknuté uzly, ich susedov v indexe a dotknuté komponenty.
+    Výsledok (`groups`, `counts`, `outcomes`, `headers`, `alternatives`) je zhodný s `candidates()`."""
+
+    __slots__ = (
+        "live", "ev_rev", "fam_t", "rules",
+        "by_mid", "primary_mids", "headers", "node_blocks",
+        "index", "graph", "ambig",
+        "anchors", "instances",
+        "comp_of", "comps", "next_cid",
+        "anchor_comps", "instance_comps",
+        "verified", "denied_members",
+        "total_comparisons", "total_pairs",
+        "cnt_groups", "cnt_ambiguous", "cnt_rejected", "cnt_vetoed", "cnt_blocked", "cnt_conflict",
+    )
+
+    def __init__(self, live: bool, ev_rev: str, fam_t: tuple, rules: Rules):
+        self.live = live
+        self.ev_rev = ev_rev
+        self.fam_t = fam_t
+        self.rules = rules
+        self.by_mid: dict[str, _MidEntry] = {}
+        self.primary_mids: set[str] = set()
+        self.headers: dict[tuple[str, int], Header] = {}
+        self.node_blocks: dict[tuple[str, int], str] = {}
+        # Compact bucket storage: single node stored directly as tuple, upgraded to set when >=2.
+        self.index: dict[tuple, tuple[str, int] | set[tuple[str, int]]] = {}
+        self.graph: dict[tuple[str, int], dict[tuple[str, int], Pair]] = {}
+        self.ambig: dict[tuple[str, int], set[tuple[str, int]]] = {}
+        self.anchors: dict[object, set[str]] = {}
+        self.instances: dict[object, set[str]] = {}
+        self.comp_of: dict[tuple[str, int], int] = {}
+        self.comps: dict[int, _CompEntry] = {}
+        self.next_cid = 0
+        self.anchor_comps: dict[object, set[int]] = {}
+        self.instance_comps: dict[object, set[int]] = {}
+        self.verified: dict[str, frozenset[str]] = {}
+        self.denied_members: set[str] = set()
+        self.total_comparisons = 0
+        self.total_pairs = 0
+        self.cnt_groups = 0
+        self.cnt_ambiguous = 0
+        self.cnt_rejected = 0
+        self.cnt_vetoed = 0
+        self.cnt_blocked = 0
+        self.cnt_conflict = 0
+
+    def _remove_mid(self, mid: str, dirty_nodes: set, dirty_cids: set) -> None:
+        entry = self.by_mid.pop(mid, None)
+        if entry is None:
+            return
+        if entry.has_primary:
+            self.primary_mids.discard(mid)
+        for anchor in entry.anchors:
+            s = self.anchors.get(anchor)
+            if s is not None:
+                s.discard(mid)
+                if not s:
+                    del self.anchors[anchor]
+            cids = self.anchor_comps.get(anchor)
+            if cids:
+                dirty_cids.update(cids)
+        for inst in entry.instances:
+            s = self.instances.get(inst)
+            if s is not None:
+                s.discard(mid)
+                if not s:
+                    del self.instances[inst]
+            cids = self.instance_comps.get(inst)
+            if cids:
+                dirty_cids.update(cids)
+        rules = self.rules
+        index = self.index
+        headers = self.headers
+        for node in entry.nodes:
+            head = headers.pop(node, None)
+            self.node_blocks.pop(node, None)
+            if head is not None:
+                sport, live_f, start_ts, _ = head.evidence.instance
+                index_win = (matcher.sport_window_sec(sport, strong_both=True, base_sec=rules.window_sec)
+                             if rules.adaptive_window else rules.window_sec)
+                keys, _, _, slot = _index_keys(head, index_win, enhanced=rules.enhanced_normalization)
+                seen_other: set[tuple[str, int]] = set()
+                for key in keys:
+                    for pos in (slot - 1, slot, slot + 1):
+                        b = index.get((sport, live_f, pos, key))
+                        if b is None:
+                            continue
+                        if type(b) is tuple:
+                            if b != node and b not in seen_other:
+                                seen_other.add(b)
+                                if abs(headers[b].evidence.instance[2] - start_ts) <= index_win:
+                                    self.total_comparisons -= 1
+                        else:
+                            for other in b:
+                                if other != node and other not in seen_other:
+                                    seen_other.add(other)
+                                    if abs(headers[other].evidence.instance[2] - start_ts) <= index_win:
+                                        self.total_comparisons -= 1
+                for key in keys:
+                    idx_key = (sport, live_f, slot, key)
+                    b = index.get(idx_key)
+                    if b is None:
+                        continue
+                    if type(b) is tuple:
+                        if b == node:
+                            del index[idx_key]
+                    else:
+                        b.discard(node)
+                        if len(b) == 1:
+                            index[idx_key] = next(iter(b))
+                        elif not b:
+                            del index[idx_key]
+            amb = self.ambig.pop(node, None)
+            if amb:
+                for other in amb:
+                    oamb = self.ambig.get(other)
+                    if oamb is not None:
+                        oamb.discard(node)
+                        if not oamb:
+                            del self.ambig[other]
+                    dirty_nodes.add(other)
+            nbrs = self.graph.pop(node, None)
+            if nbrs:
+                for other in nbrs:
+                    onbrs = self.graph.get(other)
+                    if onbrs is not None:
+                        onbrs.pop(node, None)
+                        if not onbrs:
+                            del self.graph[other]
+                    self.total_pairs -= 1
+                    dirty_nodes.add(other)
+            cid = self.comp_of.get(node)
+            if cid is not None:
+                dirty_cids.add(cid)
+            dirty_nodes.discard(node)
+
+    def _add_mid(self, mid: str, p_evs, w_evs, i_rows, p_fps, w_fps, i_fps,
+                 evidence, family, now: float, rules: Rules, assess,
+                 dirty_nodes: set, dirty_cids: set) -> bool:
+        """Pridá všetky uzly jedného `mid`. Vráti False pri prekročení `MAX_COMPARISONS`."""
+        window = rules.window_sec
+        mid_anchors: set = set()
+        mid_instances: set = set()
+        local_blocks: dict[tuple[str, int], str] = {}
+
+        def block(node, why):
+            local_blocks.setdefault(node, why)
+
+        if len(p_evs) > 1:
+            block((mid, 0), "duplicate")
+        if i_rows:
+            block((mid, 0), "incomplete")
+            for book, source, fx in i_rows:
+                scope = book, source
+                for instance in identity.header_instances(scope, fx.live, fx.identity_extra_headers, evidence):
+                    mid_instances.add(instance)
+                refs = chain(((fx.sport, ns, ref) for ns, ref in fx.refs.items()), fx.identity_extra_refs)
+                if book == "FortunaSK" and isinstance(extra := fx.extra.get("sportradar_ids"), (tuple, list)):
+                    refs = chain(refs, ((fx.sport, "sportradar", ref) for ref in extra))
+                for sport, ns, ref in refs:
+                    if sport:
+                        for anchor in identity.trusted_refs(scope, sport, ns, ref, evidence):
+                            mid_anchors.add(anchor)
+
+        primary = None
+        observed: set = set()
+        obs_ord = 0
+        yielded: list[tuple[tuple[str, int], Event, object]] = []
+
+        for ev, priced in chain(((ev, True) for ev in p_evs), ((ev, False) for ev in w_evs)):
+            sig = identity.fixture_evidence(ev, evidence)
+            if priced and primary is None:
+                primary = (header_key(ev), sig)
+                yielded.append(((mid, 0), ev, sig))
+            else:
+                key = header_key(ev)
+                if primary is not None and key == primary[0] and _evidence_key(sig) == _evidence_key(primary[1]):
+                    pass
+                else:
+                    if primary is not None:
+                        block((mid, 0), "mirror")
+                    obs_key = (key, _evidence_key(sig))
+                    if obs_key not in observed:
+                        observed.add(obs_key)
+                        obs_ord += 1
+                        node = (mid, obs_ord)
+                        block(node, "witness")
+                        yielded.append((node, ev, sig))
+            if ev.identity_extra_headers:
+                for sport, start, home, away, league in ev.identity_extra_headers:
+                    try:
+                        alternate_start = datetime.fromtimestamp(start, timezone.utc)
+                    except (ValueError, OSError, OverflowError):
+                        continue
+                    shadow = replace(ev, sport=sport, home=home, away=away, league=league,
+                                     start=alternate_start, native_start=start,
+                                     competition_id="", refs={}, participant_ids=None, squad=None,
+                                     identity_conflict=False, identity_extra_refs=(), identity_extra_headers=())
+                    skey = header_key(shadow), shadow.identity_source
+                    if skey not in observed:
+                        observed.add(skey)
+                        obs_ord += 1
+                        node = (mid, obs_ord)
+                        block(node, "alternate_header")
+                        yielded.append((node, shadow, None))
+
+        has_primary = primary is not None
+        if has_primary:
+            self.primary_mids.add(mid)
+
+        added_nodes: list[tuple[str, int]] = []
+        min_active_start = math.inf
+        max_expired_start = -math.inf
+
+        for node, ev, sig in yielded:
+            for anchor in identity.trusted_anchors(ev, evidence) if sig is None or ev.identity_extra_refs else sig.anchors:
+                mid_anchors.add(anchor)
+            if sig is None:
+                block(node, "no_signature")
+                for alt in identity.conflicting_instances(ev, evidence):
+                    mid_instances.add(alt)
+                sig = identity.fixture_evidence(ev, evidence, observed=True)
+            if sig is None or ev.identity_source[0] not in family:
+                continue
+            if not ev.live:
+                st_ts = sig.instance[2]
+                if st_ts <= now:
+                    if st_ts > max_expired_start:
+                        max_expired_start = st_ts
+                    continue
+                if st_ts < min_active_start:
+                    min_active_start = st_ts
+            mid_instances.add(sig.instance)
+            if ev.identity_extra_headers or ev.identity_extra_refs:
+                block(node, "alternate_header")
+            kind = "pair" if sig.sides[0][0][0] == "pair" else (
+                "person" if ev.sport in {"tennis", "tabletennis", "table-tennis", "badminton"} else "team")
+            game = (ev.esport_game or identity.esport_game(ev.league or "")) if ev.sport == "esports" else None
+            head = self.headers[node] = Header(
+                (ev.home, ev.away), ev.league or "", kind, matcher._league_countries(ev.league),
+                matcher._norm_score(ev.score) if ev.live else None, sig, game=game)
+            if ev.live and head.score is None:
+                block(node, "live_no_score")
+            if node in local_blocks:
+                self.node_blocks[node] = local_blocks[node]
+            added_nodes.append(node)
+
+            index_win = (matcher.sport_window_sec(ev.sport, strong_both=True, base_sec=window)
+                         if rules.adaptive_window else window)
+            keys, sport, live_f, slot = _index_keys(head, index_win, enhanced=rules.enhanced_normalization)
+            nearby: set[tuple[str, int]] = set()
+            index = self.index
+            for key in keys:
+                for pos in (slot - 1, slot, slot + 1):
+                    b = index.get((sport, live_f, pos, key))
+                    if b is not None:
+                        if type(b) is tuple:
+                            nearby.add(b)
+                        else:
+                            nearby.update(b)
+            for other in nearby:
+                prev = self.headers[other]
+                if abs(prev.evidence.instance[2] - sig.instance[2]) > index_win:
+                    continue
+                if self.total_comparisons >= MAX_COMPARISONS:
+                    return False
+                self.total_comparisons += 1
+                a, b = (other, node) if other < node else (node, other)
+                match = assess(self.headers[a], self.headers[b],
+                               witness_only=live_f and (prev.score is None or head.score is None))
+                if match == ():
+                    self.ambig.setdefault(node, set()).add(other)
+                    self.ambig.setdefault(other, set()).add(node)
+                    dirty_nodes.add(node)
+                    dirty_nodes.add(other)
+                elif match is not None:
+                    pair = Pair(a[0], b[0], *match)
+                    self.graph.setdefault(node, {})[other] = pair
+                    self.graph.setdefault(other, {})[node] = pair
+                    self.total_pairs += 1
+                    dirty_nodes.add(node)
+                    dirty_nodes.add(other)
+            for key in keys:
+                idx_key = (sport, live_f, slot, key)
+                b = index.get(idx_key)
+                if b is None:
+                    index[idx_key] = node
+                elif type(b) is tuple:
+                    if b != node:
+                        index[idx_key] = {b, node}
+                else:
+                    b.add(node)
+
+        for anchor in mid_anchors:
+            s = self.anchors.get(anchor)
+            if s is None:
+                self.anchors[anchor] = {mid}
+            else:
+                s.add(mid)
+            cids = self.anchor_comps.get(anchor)
+            if cids:
+                dirty_cids.update(cids)
+        for inst in mid_instances:
+            s = self.instances.get(inst)
+            if s is None:
+                self.instances[inst] = {mid}
+            else:
+                s.add(mid)
+            cids = self.instance_comps.get(inst)
+            if cids:
+                dirty_cids.update(cids)
+
+        shared_w_fps = p_fps if w_fps == p_fps else w_fps
+        self.by_mid[mid] = _MidEntry(
+            p_fps, tuple(w_evs), shared_w_fps, tuple(i_rows), i_fps,
+            has_primary, tuple(added_nodes), frozenset(mid_anchors), frozenset(mid_instances),
+            min_active_start, max_expired_start,
+        )
+        return True
+
+    def _retire_comp(self, cid: int, seed_nodes: set) -> None:
+        comp = self.comps.pop(cid, None)
+        if comp is None:
+            return
+        g, a, r, v, b, c = comp.counts
+        self.cnt_groups -= g
+        self.cnt_ambiguous -= a
+        self.cnt_rejected -= r
+        self.cnt_vetoed -= v
+        self.cnt_blocked -= b
+        self.cnt_conflict -= c
+        for anchor in comp.watched_anchors:
+            s = self.anchor_comps.get(anchor)
+            if s is not None:
+                s.discard(cid)
+                if not s:
+                    del self.anchor_comps[anchor]
+        for inst in comp.watched_instances:
+            s = self.instance_comps.get(inst)
+            if s is not None:
+                s.discard(cid)
+                if not s:
+                    del self.instance_comps[inst]
+        for m in comp.members:
+            if self.comp_of.get(m) == cid:
+                del self.comp_of[m]
+            if m in self.graph:
+                seed_nodes.add(m)
+
+    def _eval_component(self, members: set[tuple[str, int]], evidence, family, rules: Rules) -> _CompEntry:
+        cid = self.next_cid
+        self.next_cid += 1
+        nodes = sorted(members)
+        first = nodes[0]
+        headers = self.headers
+        graph = self.graph
+        node_blocks = self.node_blocks
+        ambig = self.ambig
+        denied_members = self.denied_members
+        primary_mids = self.primary_mids
+        verified = self.verified
+        instances = self.instances
+        anchors = self.anchors
+
+        watched_anchors = frozenset(anchor for m in nodes for anchor in headers[m].evidence.anchors)
+        watched_instances = frozenset(headers[m].evidence.instance for m in nodes)
+
+        outcomes: dict[str, str] = {}
+        rev_edges: list[tuple[tuple[str, int], tuple[str, int], Pair]] = []
+
+        def record_outcome(why: str):
+            for mid, k in nodes:
+                if not k:
+                    outcomes.setdefault(mid, why)
+            if why.startswith(("ambiguous:", "blocked:ambiguous:")) or why == "conflict":
+                for a in nodes:
+                    for b, pair in graph[a].items():
+                        if a < b:
+                            rev_edges.append((a, b, pair))
+
+        def block_reason(n: tuple[str, int]) -> str | None:
+            if n[1] == 0 and n[0] in denied_members:
+                return "veto"
+            b = node_blocks.get(n)
+            if b is not None:
+                return b
+            amb = ambig.get(n)
+            if amb:
+                return f"ambiguous:{min(o[0] for o in amb)}"
+            return None
+
+        witness = set() if rules.witness_veto else {m for m in nodes if m[1] and m[0] not in primary_mids}
+        hit_reason = None
+        for m in nodes:
+            if m in witness:
+                continue
+            r = block_reason(m)
+            if r is not None:
+                hit_reason = r
+                break
+
+        if hit_reason is not None:
+            has_veto = any(m[1] == 0 and m[0] in denied_members for m in nodes)
+            record_outcome(f"blocked:{hit_reason}")
+            return _CompEntry(
+                cid, first, frozenset(nodes), None, outcomes, tuple(rev_edges),
+                (0, 0, 1, 1 if has_veto else 0, 0 if has_veto else 1, 0),
+                watched_anchors, watched_instances,
+            )
+
+        ids = tuple(mid for mid, k in nodes if not k)
+        if len(ids) < 2 or verified.get(ids[0]) == set(ids):
+            record_outcome("verified_path" if len(ids) >= 2 else "single_price")
+            return _CompEntry(
+                cid, first, frozenset(nodes), None, outcomes, tuple(rev_edges),
+                (0, 0, 0, 0, 0, 0), watched_anchors, watched_instances,
+            )
+
+        if (len({family[headers[m].evidence.scope[0]] for m in nodes}) != len(nodes)
+                or any(len(graph[m]) != len(nodes) - 1 for m in nodes)):
+            record_outcome("ambiguous:incomplete_clique_or_family")
+            return _CompEntry(
+                cid, first, frozenset(nodes), None, outcomes, tuple(rev_edges),
+                (0, 1, 0, 0, 0, 0), watched_anchors, watched_instances,
+            )
+
+        mids = {mid for mid, _ in nodes}
+        if (matcher._denied_members(sorted(mids), evidence.denied)
+                or any(instances.get(headers[m].evidence.instance, frozenset()).difference(mids) for m in nodes)
+                or any(anchors.get(anchor, frozenset()).difference(mids)
+                       for m in nodes for anchor in headers[m].evidence.anchors)):
+            record_outcome("conflict")
+            return _CompEntry(
+                cid, first, frozenset(nodes), None, outcomes, tuple(rev_edges),
+                (0, 0, 1, 0, 0, 1), watched_anchors, watched_instances,
+            )
+
+        base = nodes[0]
+        reversed_from_base = {base[0]: False, **{n[0]: graph[base][n].orientation == "swapped" for n in nodes[1:]}}
+        if any((graph[a][b].orientation == "swapped") != (reversed_from_base[a[0]] ^ reversed_from_base[b[0]])
+               for a, b in combinations(nodes, 2)):
+            record_outcome("ambiguous:orientation")
+            return _CompEntry(
+                cid, first, frozenset(nodes), None, outcomes, tuple(rev_edges),
+                (0, 1, 0, 0, 0, 0), watched_anchors, watched_instances,
+            )
+
+        pairs = tuple(graph[a][b] for a, b in combinations([n for n in nodes if not n[1]], 2))
+        record_outcome("group")
+        return _CompEntry(
+            cid, first, frozenset(nodes), (ids, pairs), outcomes, tuple(rev_edges),
+            (1, 0, 0, 0, 0, 0), watched_anchors, watched_instances,
+        )
+
+    def _recompute_components(self, dirty_nodes: set, dirty_cids: set, evidence, family, rules: Rules) -> None:
+        for n in dirty_nodes:
+            cid = self.comp_of.get(n)
+            if cid is not None:
+                dirty_cids.add(cid)
+        seed_nodes: set[tuple[str, int]] = set()
+        for cid in dirty_cids:
+            self._retire_comp(cid, seed_nodes)
+        for n in dirty_nodes:
+            if n in self.graph:
+                seed_nodes.add(n)
+
+        visited: set[tuple[str, int]] = set()
+        for start in sorted(seed_nodes):
+            if start in visited or start not in self.graph:
+                continue
+            members = {start}
+            stack = [start]
+            while stack:
+                for other in self.graph[stack.pop()]:
+                    if other not in members:
+                        members.add(other)
+                        stack.append(other)
+            visited.update(members)
+            # Ak sa komponent spojil s doteraz čistým komponentom, retire aj ten.
+            extra_cids = {self.comp_of[m] for m in members if m in self.comp_of}
+            if extra_cids:
+                discarded: set = set()
+                for ecid in extra_cids:
+                    self._retire_comp(ecid, discarded)
+            comp = self._eval_component(members, evidence, family, rules)
+            self.comps[comp.cid] = comp
+            for m in comp.members:
+                self.comp_of[m] = comp.cid
+            for anchor in comp.watched_anchors:
+                self.anchor_comps.setdefault(anchor, set()).add(comp.cid)
+            for inst in comp.watched_instances:
+                self.instance_comps.setdefault(inst, set()).add(comp.cid)
+            g, a, r, v, b, c = comp.counts
+            self.cnt_groups += g
+            self.cnt_ambiguous += a
+            self.cnt_rejected += r
+            self.cnt_vetoed += v
+            self.cnt_blocked += b
+            self.cnt_conflict += c
+
+    def assemble(self, evidence, family) -> Candidates:
+        counts = dict(
+            comparisons=self.total_comparisons,
+            pairs=self.total_pairs,
+            groups=self.cnt_groups,
+            ambiguous=self.cnt_ambiguous,
+            rejected=self.cnt_rejected,
+            vetoed=self.cnt_vetoed,
+            blocked=self.cnt_blocked,
+            conflict=self.cnt_conflict,
+            truncated=False,
+            registry_available=evidence.available,
+        )
+        groups: list = []
+        outcomes: dict[str, str] = {}
+        alternatives: dict[str, dict[str, Pair | None]] = {}
+        headers = self.headers
+        denied_members = self.denied_members
+        review_edges = 0
+        review_truncated = False
+
+        def remember(a, b, pair):
+            nonlocal review_edges, review_truncated
+            if review_truncated:
+                return
+            if a[1] or b[1] or a[0] in denied_members or b[0] in denied_members:
+                return
+            x, y = headers[a].evidence, headers[b].evidence
+            if x.instance[1] or family[x.scope[0]] == family[y.scope[0]]:
+                return
+            if review_edges == MAX_COMPARISONS:
+                if alternatives:
+                    alternatives.clear()
+                    counts["review_truncated"] = True
+                review_truncated = True
+                return
+            review_edges += 1
+            alternatives.setdefault(a[0], {})[b[0]] = pair
+            alternatives.setdefault(b[0], {})[a[0]] = pair
+
+        for a, others in self.ambig.items():
+            for b in others:
+                if a < b:
+                    remember(a, b, None)
+
+        ordered_comps = sorted(self.comps.values(), key=lambda c: c.first)
+        if self.cnt_groups <= MAX_GROUPS:
+            for comp in ordered_comps:
+                if comp.group is not None:
+                    groups.append(comp.group)
+                outcomes.update(comp.outcomes)
+                for a, b, pair in comp.review_edges:
+                    remember(a, b, pair)
+        else:
+            for comp in ordered_comps:
+                if comp.group is not None:
+                    if len(groups) == MAX_GROUPS:
+                        counts["truncated"] = True
+                        for mid in comp.outcomes:
+                            outcomes[mid] = "truncated"
+                    else:
+                        groups.append(comp.group)
+                        outcomes.update(comp.outcomes)
+                else:
+                    outcomes.update(comp.outcomes)
+                for a, b, pair in comp.review_edges:
+                    remember(a, b, pair)
+
+        return Candidates(groups, counts, outcomes, dict(headers), alternatives)
+
+    def update(self, sources, evidence, resolved, family, now: float, witnesses, incomplete, rules: Rules) -> Candidates | None:
+        """Aplikuje inkrementálnu zmenu. Vráti None, ak prekročí `MAX_COMPARISONS` (volajúci spadne na plný beh)."""
+        priced_by_mid: dict[str, object] = {}
+        for source in sources:
+            for ev in source:
+                mid = ev.id
+                prev = priced_by_mid.get(mid)
+                if prev is None:
+                    priced_by_mid[mid] = ev
+                elif type(prev) is list:
+                    prev.append(ev)
+                else:
+                    priced_by_mid[mid] = [prev, ev]
+        witness_by_mid: dict[str, object] = {}
+        for ev in witnesses:
+            mid = ev.id
+            prev = witness_by_mid.get(mid)
+            if prev is None:
+                witness_by_mid[mid] = ev
+            elif type(prev) is list:
+                prev.append(ev)
+            else:
+                witness_by_mid[mid] = [prev, ev]
+        incomp_by_mid: dict[str, list[tuple]] = {}
+        for row in incomplete:
+            mid = f"{row[0]}:{row[2].id}"
+            lst = incomp_by_mid.get(mid)
+            if lst is None:
+                incomp_by_mid[mid] = [row]
+            else:
+                lst.append(row)
+
+        if not incomp_by_mid and len(priced_by_mid) == len(witness_by_mid) and priced_by_mid.keys() == witness_by_mid.keys():
+            all_mids = priced_by_mid.keys()
+        else:
+            all_mids = priced_by_mid.keys() | witness_by_mid.keys() | incomp_by_mid.keys()
+        by_mid = self.by_mid
+        removed_mids = by_mid.keys() - all_mids
+        dirty_mids: set[str] = set(removed_mids)
+        dirty_fps: dict[str, tuple[tuple, tuple, tuple]] = {}
+        live = self.live
+        _p_get = priced_by_mid.get
+        _w_get = witness_by_mid.get
+        _i_get = incomp_by_mid.get
+        _by_get = by_mid.get
+        _match_fp = _ev_matches_fp
+
+        def _as_seq(v):
+            if v is None:
+                return ()
+            return v if type(v) is list else (v,)
+
+        for mid in all_mids:
+            p_val = _p_get(mid)
+            w_val = _w_get(mid)
+            i_val = _i_get(mid)
+            old = _by_get(mid)
+            if old is None:
+                p_evs, w_evs, i_rows = _as_seq(p_val), _as_seq(w_val), i_val or ()
+                dirty_mids.add(mid)
+                dirty_fps[mid] = (
+                    tuple(_event_fp(e) for e in p_evs),
+                    tuple(_event_fp(e) for e in w_evs),
+                    tuple(_incomp_fp(b, s, f) for b, s, f in i_rows),
+                )
+                continue
+            if not live and (now >= old.min_active_start or now < old.max_expired_start):
+                p_evs, w_evs, i_rows = _as_seq(p_val), _as_seq(w_val), i_val or ()
+                dirty_mids.add(mid)
+                dirty_fps[mid] = (
+                    tuple(_event_fp(e) for e in p_evs),
+                    tuple(_event_fp(e) for e in w_evs),
+                    tuple(_incomp_fp(b, s, f) for b, s, f in i_rows),
+                )
+                continue
+
+            # 99.9% fast path: 1 witness identity hit, 0 incomplete, 1 priced header match (zero generator/list allocs!)
+            if (i_val is None and not old.incomp_objs
+                    and w_val is not None and len(old.witness_objs) == 1 and w_val is old.witness_objs[0]
+                    and p_val is not None and type(p_val) is not list and len(old.priced_fps) == 1
+                    and _match_fp(p_val, old.priced_fps[0])):
+                continue
+
+            p_evs, w_evs, i_rows = _as_seq(p_val), _as_seq(w_val), i_val or ()
+            changed = False
+            # 1. Priced events (neuchovávame referencie na priced `Event` s trhmi — šetrí RSS!)
+            if len(p_evs) != len(old.priced_fps):
+                changed = True
+                new_pfps = tuple(_event_fp(e) for e in p_evs)
+            else:
+                for e, fp in zip(p_evs, old.priced_fps):
+                    if not _match_fp(e, fp):
+                        changed = True
+                        break
+                new_pfps = tuple(_event_fp(e) for e in p_evs) if changed else old.priced_fps
+            # 2. Witness events
+            if not changed:
+                if len(w_evs) != len(old.witness_objs):
+                    changed = True
+                    new_wfps = tuple(_event_fp(e) for e in w_evs)
+                else:
+                    same_w = True
+                    for a, b in zip(w_evs, old.witness_objs):
+                        if a is not b:
+                            same_w = False
+                            break
+                    if same_w:
+                        new_wfps = old.witness_fps
+                    else:
+                        new_wfps = tuple(_event_fp(e) for e in w_evs)
+                        if new_wfps != old.witness_fps:
+                            changed = True
+                        else:
+                            old.witness_objs = tuple(w_evs)
+            else:
+                new_wfps = tuple(_event_fp(e) for e in w_evs)
+            # 3. Incomplete rows
+            if not changed:
+                if len(i_rows) != len(old.incomp_objs):
+                    changed = True
+                    new_ifps = tuple(_incomp_fp(b, s, f) for b, s, f in i_rows)
+                else:
+                    same_i = True
+                    for a, b in zip(i_rows, old.incomp_objs):
+                        if a[0] != b[0] or a[1] != b[1] or a[2] is not b[2]:
+                            same_i = False
+                            break
+                    if same_i:
+                        new_ifps = old.incomp_fps
+                    else:
+                        new_ifps = tuple(_incomp_fp(b, s, f) for b, s, f in i_rows)
+                        if new_ifps != old.incomp_fps:
+                            changed = True
+                        else:
+                            old.incomp_objs = tuple(i_rows)
+            else:
+                new_ifps = tuple(_incomp_fp(b, s, f) for b, s, f in i_rows)
+
+            if changed:
+                dirty_mids.add(mid)
+                dirty_fps[mid] = (new_pfps, new_wfps, new_ifps)
+
+        new_verified = {mid: frozenset(gr.members) for gr in resolved.confirmed if gr.identity_proof for mid in gr.members}
+        new_denied = {mid for dec in resolved.decisions if dec["outcome"] == "distinct" for mid in dec["members"]}
+
+        dirty_nodes: set[tuple[str, int]] = set()
+        dirty_cids: set[int] = set()
+
+        for mid in (new_verified.keys() | self.verified.keys()):
+            if new_verified.get(mid) != self.verified.get(mid):
+                cid = self.comp_of.get((mid, 0))
+                if cid is not None:
+                    dirty_cids.add(cid)
+        for mid in (new_denied ^ self.denied_members):
+            cid = self.comp_of.get((mid, 0))
+            if cid is not None:
+                dirty_cids.add(cid)
+
+        self.verified = new_verified
+        self.denied_members = new_denied
+
+        for mid in dirty_mids:
+            if mid in by_mid:
+                self._remove_mid(mid, dirty_nodes, dirty_cids)
+
+        assess = _fns(rules)[1]
+        for mid in (dirty_mids - removed_mids):
+            p_fps, w_fps, i_fps = dirty_fps[mid]
+            ok = self._add_mid(
+                mid, _as_seq(_p_get(mid)), _as_seq(_w_get(mid)), _i_get(mid) or (),
+                p_fps, w_fps, i_fps, evidence, family, now, rules, assess, dirty_nodes, dirty_cids,
+            )
+            if not ok:
+                return None
+
+        if dirty_nodes or dirty_cids:
+            self._recompute_components(dirty_nodes, dirty_cids, evidence, family, rules)
+
+        return self.assemble(evidence, family)
 
 
 class CandidateMemo:
     def __init__(self):
         self._last = {}
+        self._inc: dict[bool, _IncCandidateGraph] = {}
 
     def get(self, live, sources, evidence, resolved, family, now, rows, signature, *, rules: Rules = DEFAULT_RULES,
             natives=None):
@@ -731,19 +1628,53 @@ class CandidateMemo:
         if proof is None:
             proof = tuple(tuple(ev.members) for ev in resolved.confirmed if ev.identity_proof)
             veto = tuple(tuple(d["members"]) for d in resolved.decisions if d["outcome"] == "distinct")
-        heads = tuple(
-            (header_key(ev), ev.identity_source,
-             ev.live or (ev.native_start > now if ev.native_start is not None
-                         else (ev.start is not None and ev.start.timestamp() > now)))
-            for book in sources for ev in book
-        )
         prefix = (ev_rev, fam_t, proof, veto, signature, rules)
-        witnesses, incomplete = natives() if natives is not None else witness_events(rows)
-        out = candidates(sources, evidence, resolved, family, now, witnesses=witnesses, incomplete=incomplete,
-                         rules=rules)
-        expires = min((start for _, _, fx in rows if not live
-                       for start in chain((fx.start,), (h[1] for h in fx.identity_extra_headers))
-                       if start is not None and start > now), default=math.inf)
+        inc = None
+        if not evidence.available:
+            self._inc.pop(live, None)
+            out = candidates(sources, evidence, resolved, family, now, rules=rules)
+        else:
+            witnesses, incomplete = natives() if natives is not None else witness_events(rows)
+            inc = self._inc.get(live)
+            if inc is None or inc.ev_rev != ev_rev or inc.fam_t != fam_t or inc.rules != rules:
+                inc = _IncCandidateGraph(bool(live), ev_rev, fam_t, rules)
+                self._inc[live] = inc
+            out = inc.update(sources, evidence, resolved, family, now, witnesses, incomplete, rules)
+            if out is None:
+                # MAX_COMPARISONS truncation fallback -> presný výsledok z plného `candidates()`
+                self._inc.pop(live, None)
+                inc = None
+                out = candidates(sources, evidence, resolved, family, now,
+                                 witnesses=witnesses, incomplete=incomplete, rules=rules)
+        if inc is not None:
+            by_mid = inc.by_mid
+            heads = tuple(
+                ((m.priced_fps[0] if (m := by_mid.get(ev.id)) is not None and len(m.priced_fps) == 1
+                  else _event_fp(ev)),
+                 ev.live or (ev.native_start > now if ev.native_start is not None
+                             else (ev.start is not None and ev.start.timestamp() > now)))
+                for book in sources for ev in book
+            )
+        else:
+            heads = tuple(
+                (_event_fp(ev),
+                 ev.live or (ev.native_start > now if ev.native_start is not None
+                             else (ev.start is not None and ev.start.timestamp() > now)))
+                for book in sources for ev in book
+            )
+        if live:
+            expires = math.inf
+        else:
+            expires = math.inf
+            for _, _, fx in rows:
+                st = fx.start
+                if st is not None and now < st < expires:
+                    expires = st
+                if fx.identity_extra_headers:
+                    for h in fx.identity_extra_headers:
+                        hs = h[1]
+                        if hs is not None and now < hs < expires:
+                            expires = hs
         self._last[live] = (prefix, now, expires, out, heads)
         return out
 

@@ -269,10 +269,16 @@ def main(argv: list[str] | None = None) -> int:
         operator_origin = validate_operator_origin(a.operator_origin) if a.operator_origin is not None else None
     except ValueError as e:
         ap.error(f"--operator-origin: {e}")
+    if config.GC_FULL_SEC:
+        g0, g1, g2 = gc.get_threshold()
+        # Zriediť prechody pri dekódovaní dávok a potlačiť spontánne gen2 pauzy na veľkej pamäti
+        # (riadený `gc.collect()` beží mimo ticku v `ArbSearch._loop` / `Hub._maintain`, rovnako ako Scanner).
+        gc.set_threshold(150_000 if (a.only_export and g0 == 700) else g0,
+                         max(g1, 25), max(g2, 1_000_000))
+    elif a.only_export and gc.get_threshold()[0] == 700:
+        # Zriediť prechody pri dekódovaní dávok, všetky generácie ostávajú automatické.
+        gc.set_threshold(150_000, *gc.get_threshold()[1:])
     if a.only_export:
-        if gc.get_threshold()[0] == 700:
-            # Zriediť prechody pri dekódovaní dávok, všetky generácie ostávajú automatické.
-            gc.set_threshold(150_000, *gc.get_threshold()[1:])
         endpoints = [Endpoint(u.rstrip("/"), "--export", config.INGEST_REMOTE_TOKEN) for u in dict.fromkeys(a.export)]
         enabled = enabled_from_config(central_only=True)
     else:

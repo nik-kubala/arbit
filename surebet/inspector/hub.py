@@ -10,6 +10,7 @@ FAST_SEC, potom raz za POLL_SEC. Pohľady pre API (záložky, strom, detail, dia
 """
 from __future__ import annotations
 
+import gc
 import hashlib
 import json
 import logging
@@ -72,6 +73,79 @@ class Endpoint:
     vectors: dict = field(default_factory=dict)
 
 
+def _ident_header_sig(bookmaker: str, fx: Fixture) -> tuple:
+    """Identity-relevant fields read by `identity_index_keys(bookmaker, fx)`.
+    Price-only updates keep this identical, so cached buckets need zero mutations."""
+    refs = fx.refs
+    refs_t = () if not refs else (tuple(refs.items()) if len(refs) == 1 else tuple(sorted(refs.items())))
+    sr = fx.extra.get("sportradar_ids") if (bookmaker == "FortunaSK" and fx.extra) else None
+    sr_t = tuple(str(v) for v in sr) if isinstance(sr, (tuple, list)) else None
+    return (fx.id, fx.sport, fx.live, fx.start, fx.home, fx.away,
+            fx.identity_extra_headers, fx.participant_ids, refs_t, fx.identity_extra_refs, sr_t)
+
+
+class _StreamIdentCache:
+    """Per-(bookmaker, stream_id) incremental inverted index mirroring `identity_index_keys`.
+    O(1) hit when `view.fixtures` tuple object is unchanged; O(delta) diff when updated,
+    skipping `identity_index_keys` entirely on price-only fixture mutations.
+    Compact storage: single fid stored directly as str, upgraded to set at >=2; no separate
+    `sigs`/`keys_of` dicts (recomputed from `old_fx` only on rare header changes/drops)."""
+    __slots__ = ("fixtures_tuple", "by_fid", "buckets")
+
+    def __init__(self):
+        self.fixtures_tuple: tuple[Fixture, ...] | None = None
+        self.by_fid: dict[str, Fixture] = {}
+        self.buckets: dict[tuple, str | set[str]] = {}
+
+    def _drop_keys(self, bookmaker: str, fid: str, old_fx: Fixture) -> None:
+        buckets = self.buckets
+        for k in identity_index_keys(bookmaker, old_fx):
+            b = buckets.get(k)
+            if b is None:
+                continue
+            if type(b) is str:
+                if b == fid:
+                    del buckets[k]
+            else:
+                b.discard(fid)
+                if len(b) == 1:
+                    buckets[k] = next(iter(b))
+                elif not b:
+                    del buckets[k]
+
+    def sync(self, bookmaker: str, fixtures: tuple[Fixture, ...]) -> None:
+        if fixtures is self.fixtures_tuple:
+            return
+        by_fid = self.by_fid
+        buckets = self.buckets
+        seen_fids: set[str] = set()
+        for fx in fixtures:
+            fid = fx.id
+            seen_fids.add(fid)
+            old_fx = by_fid.get(fid)
+            if old_fx is fx:
+                continue
+            by_fid[fid] = fx
+            if old_fx is not None:
+                if _ident_header_sig(bookmaker, old_fx) == _ident_header_sig(bookmaker, fx):
+                    continue
+                self._drop_keys(bookmaker, fid, old_fx)
+            for k in identity_index_keys(bookmaker, fx):
+                b = buckets.get(k)
+                if b is None:
+                    buckets[k] = fid
+                elif type(b) is str:
+                    if b != fid:
+                        buckets[k] = {b, fid}
+                else:
+                    b.add(fid)
+        if len(seen_fids) != len(by_fid):
+            for fid in list(by_fid.keys() - seen_fids):
+                old_fx = by_fid.pop(fid)
+                self._drop_keys(bookmaker, fid, old_fx)
+        self.fixtures_tuple = fixtures
+
+
 @dataclass
 class Lane:
     """Všetko, čo patrí jednej stávkovke. Iné stávkovky sa jej stavu ani histórie nedotknú."""
@@ -89,6 +163,8 @@ class Lane:
     rlock: threading.Lock = field(default_factory=threading.Lock)   # pamäť zjednoteného pohľadu
     memo: dict = field(default_factory=dict)        # resolve: zložené trhy zápasov
     static: dict = field(default_factory=dict)      # live -> {fid: bridge._Static}
+    _ident_lock: threading.Lock = field(default_factory=threading.Lock)
+    _ident_cache: dict[str, _StreamIdentCache] = field(default_factory=dict)
 
     def stats(self) -> dict:
         h = self.history.stats()
@@ -114,6 +190,7 @@ class Snapshot:
     _index: dict | None = None
     _by_book: dict = field(default_factory=dict)
     _points: dict = field(default_factory=dict)
+    _eligible_streams: list | None = None
 
     @classmethod
     def build(cls, hub: "Hub", now: float) -> "Snapshot":
@@ -142,23 +219,62 @@ class Snapshot:
         return self._points[bookmaker].get(fid, ())
 
     def candidates(self, sport, live, start, refs, native_ids, names=()):
-        if self._index is None:
-            self._index = defaultdict(dict)
+        keys = tuple(candidate_index_keys(sport, live, start, refs, native_ids, names))
+        if not keys:
+            return
+        eligible = self._eligible_streams
+        if eligible is None:
+            eligible = []
             for book in self.views:
+                ln = self.lanes.get(book)
                 for st in self.streams(book):
                     pair = book, st.id
-                    if not st.available or not (pair in self.avail or len(self.owners.get(pair, ())) == 1):
-                        continue
-                    for fx in st.view.fixtures:
-                        for key in identity_index_keys(book, fx):
-                            self._index[key][(book, st.id, fx.id)] = fx
-        keys = candidate_index_keys(sport, live, start, refs, native_ids, names)
+                    if st.available and (pair in self.avail or len(self.owners.get(pair, ())) == 1):
+                        eligible.append((book, st.id, st.view.fixtures, ln))
+            self._eligible_streams = eligible
         seen = set()
-        for key in keys:
-            for ident, fx in self._index.get(key, {}).items():
-                if ident not in seen:
-                    seen.add(ident)
-                    yield ident[0], ident[1], fx
+        hits = []
+        for book, sid, fixtures, ln in eligible:
+            if not fixtures:
+                continue
+            ident_lock = getattr(ln, "_ident_lock", None)
+            ident_cache = getattr(ln, "_ident_cache", None)
+            if ident_lock is not None and ident_cache is not None:
+                with ident_lock:
+                    cache = ident_cache.get(sid)
+                    if cache is None:
+                        cache = ident_cache[sid] = _StreamIdentCache()
+                    cache.sync(book, fixtures)
+                    buckets = cache.buckets
+                    by_fid = cache.by_fid
+                    for key in keys:
+                        fids = buckets.get(key)
+                        if fids is None:
+                            continue
+                        if type(fids) is str:
+                            ident = (book, sid, fids)
+                            if ident not in seen:
+                                seen.add(ident)
+                                hits.append((book, sid, by_fid[fids]))
+                        else:
+                            for fid in fids:
+                                ident = (book, sid, fid)
+                                if ident not in seen:
+                                    seen.add(ident)
+                                    hits.append((book, sid, by_fid[fid]))
+            else:
+                if self._index is None:
+                    self._index = defaultdict(dict)
+                    for b2, s2, fxs2, _ in eligible:
+                        for fx in fxs2:
+                            for k2 in identity_index_keys(b2, fx):
+                                self._index[k2][(b2, s2, fx.id)] = fx
+                for key in keys:
+                    for ident, fx in self._index.get(key, {}).items():
+                        if ident[0] == book and ident[1] == sid and ident not in seen:
+                            seen.add(ident)
+                            hits.append((ident[0], ident[1], fx))
+        yield from hits
 
     def current(self, bookmaker: str, source: str, fixture_id: str, market_id: str | None = None):
         """Bodový stav (`Fixture`, deadline, token) zápasu alebo trhu – len ak je `source` jeho autorita.
@@ -295,6 +411,8 @@ class Hub:
         self._quality_sample = None
         self._quality_counters = {}
         self._quality_catalogue = {}
+        self._gc_lock = threading.Lock()
+        self._last_full_gc = time.monotonic()
         for bk in enabled:                              # história zapnutých stávkoviek je k dispozícii hneď
             self.lane(bk)
 
@@ -400,6 +518,31 @@ class Hub:
                 hot = time.monotonic() + FAST_HOLD_SEC
             self._stop.wait(self.fast_sec if time.monotonic() < hot else self.poll_sec)
 
+    def maybe_full_gc(self, *, min_interval: float | None = None) -> int | None:
+        """Riadený úplný GC pri potlačenom gen2 (`gc.get_threshold()[2] >= 1_000_000`).
+        Volá sa medzi tickmi v `ArbSearch._loop()` (interval `GC_FULL_SEC`) a ako záchranná
+        sieť v `Hub._maintain()`, keď `ArbSearch` nebeží. Na defaultnom GC (testy/bench) no-op."""
+        interval = config.GC_FULL_SEC if min_interval is None else float(min_interval)
+        if not interval or interval <= 0 or gc.get_threshold()[2] < 1_000_000:
+            return None
+        now_m = time.monotonic()
+        if now_m - self._last_full_gc < interval:
+            return None
+        if not self._gc_lock.acquire(blocking=False):
+            return None
+        try:
+            now_m = time.monotonic()
+            if now_m - self._last_full_gc < interval:
+                return None
+            t0 = time.perf_counter()
+            found = gc.collect()
+            self._last_full_gc = time.monotonic()
+            log.info("Úplný GC Inspectora: %d nedosiahnuteľných objektov, %.2f s",
+                     found, time.perf_counter() - t0)
+            return found
+        finally:
+            self._gc_lock.release()
+
     def _maintain(self) -> None:
         while not self._stop.wait(30):
             self._expire_pull()
@@ -410,6 +553,10 @@ class Hub:
                     self.fleet.maintain()
                 except Exception:  # noqa: BLE001 – údržba nesmie zastaviť čistenie histórie
                     log.exception("údržba producentov zlyhala")
+            if config.GC_FULL_SEC:
+                # Záchranná sieť len keď ArbSearch nebeží (inak zbiera medzi tickmi po GC_FULL_SEC).
+                idle_sec = max(config.GC_FULL_SEC * 1.5, config.GC_FULL_SEC + 60.0)
+                self.maybe_full_gc(min_interval=idle_sec)
 
     def _expire_pull(self) -> None:
         now = self._clock()
@@ -439,6 +586,8 @@ class Hub:
                     with ln.rlock:
                         ln.memo.clear()
                         ln.static.clear()
+                    with ln._ident_lock:
+                        ln._ident_cache.pop(pair[1], None)
                 finally:
                     lock.release()
 
