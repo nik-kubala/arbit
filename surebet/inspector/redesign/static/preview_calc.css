@@ -1,0 +1,464 @@
+/* Tab 3 (Kalkulačka) — R16 BigInt reduced-stake & live odds-move recalculator.
+   Strictly scoped .p-calc-* rules aligned 100% with preview.css mint-teal / deep-slate tokens. */
+
+.p-calc-pane {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+}
+#calculator .p-calc-pane {
+  gap: 18px;
+}
+.p-calc-pane[hidden] {
+  display: none;
+}
+
+/* Mode & submode segmented switchers (matching preview.css .segments) */
+.p-calc-tabs.segments,
+.p-calc-submode.segments {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+  padding: 4px;
+  width: 100%;
+  border-radius: 12px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+}
+.p-calc-tabs.segments button,
+.p-calc-submode.segments button {
+  min-width: 0;
+  padding: 8px 12px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--fg-2);
+  font-size: 13px;
+  font-weight: 570;
+  line-height: 1.25;
+  text-align: center;
+  overflow-wrap: anywhere;
+  transition: background-color .15s, color .15s, border-color .15s, transform .15s;
+}
+.p-calc-tabs.segments button:hover,
+.p-calc-submode.segments button:hover {
+  background: var(--surface-2);
+  color: var(--fg);
+}
+.p-calc-tabs.segments button[aria-current="true"],
+.p-calc-submode.segments button[aria-current="true"] {
+  background: var(--accent-soft);
+  border-color: #53e3b138;
+  color: var(--accent);
+}
+.p-calc-tabs.segments button:active,
+.p-calc-submode.segments button:active {
+  transform: scale(.985);
+}
+
+/* Header & swap action */
+.p-calc-head {
+  gap: 10px;
+  min-width: 0;
+}
+.p-calc-head h3 {
+  min-width: 0;
+}
+.p-calc-swap {
+  flex: none;
+  font-size: 12px;
+  padding: 5px 10px;
+}
+
+/* Standalone quick example chips */
+.p-calc-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.p-calc-chips-label {
+  font-size: 12px;
+  color: var(--muted);
+  margin-right: 2px;
+}
+.p-calc-chip {
+  padding: 5px 11px;
+  font-size: 12px;
+  font-weight: 570;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  color: var(--fg-2);
+}
+.p-calc-chip:hover {
+  background: var(--surface-3);
+  color: var(--fg);
+}
+.p-calc-chip.on {
+  background: var(--accent-soft);
+  border-color: #53e3b15c;
+  color: var(--accent);
+}
+
+/* 2-leg input cards */
+.p-calc-legs {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  min-width: 0;
+}
+.p-calc-inline .p-calc-legs {
+  grid-template-columns: minmax(0, 1fr);
+}
+.p-calc-leg {
+  display: grid;
+  gap: 10px;
+  align-content: start;
+  padding: 13px 14px;
+  border-radius: 13px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  min-width: 0;
+}
+.p-calc-leg-anchor {
+  border-color: var(--border-strong);
+}
+.p-calc-leg-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.p-calc-leg-head strong {
+  font-size: 14px;
+  color: var(--fg);
+}
+.p-calc-role {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--surface-3);
+  white-space: nowrap;
+}
+.p-calc-role.is-accepted {
+  color: var(--info);
+  background: #99c5ff1a;
+}
+.p-calc-sel {
+  font-size: 12.5px;
+  color: var(--fg-2);
+  overflow-wrap: anywhere;
+  margin-top: -4px;
+}
+.p-calc-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  min-width: 0;
+}
+.p-calc-field {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+}
+.p-calc-field > span {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.p-calc-recalc :is(input[type="text"], select) {
+  min-width: 0;
+  width: 100%;
+  height: 39px;
+  padding: 0 11px;
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--fg);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  border: 1px solid var(--border-strong);
+  transition: background-color .15s, border-color .15s, color .15s;
+}
+.p-calc-recalc :is(input[type="text"], select):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 0;
+  border-color: transparent;
+}
+.p-calc-paired-val {
+  display: flex;
+  align-items: center;
+  height: 39px;
+  padding: 0 11px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px dashed #53e3b159;
+  color: var(--accent);
+  font-size: 15px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.p-calc-paired-val.is-muted {
+  border-color: var(--border-strong);
+  color: var(--muted);
+}
+.p-calc-leg-meta {
+  font-size: 11.5px;
+  color: var(--muted);
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+.p-calc-leg-meta.is-bad {
+  color: var(--error);
+}
+
+/* Compact policy limits strip */
+.p-calc-policy {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  padding: 9px 12px;
+  border-radius: 11px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  font-size: 12.5px;
+  color: var(--fg-2);
+  font-variant-numeric: tabular-nums;
+  min-width: 0;
+}
+.p-calc-policy svg {
+  color: var(--muted);
+  flex: none;
+}
+.p-calc-policy-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+  color: var(--fg-2);
+}
+.p-calc-policy-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.p-calc-policy-field input[type="text"] {
+  width: 68px;
+  height: 31px;
+  padding: 0 8px;
+  text-align: right;
+  font-weight: 620;
+}
+.p-calc-policy-note {
+  font-size: 11.5px;
+  color: var(--muted);
+  margin-left: auto;
+}
+
+/* Verdict hero banner */
+.p-calc-output {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+.p-calc-verdict {
+  display: grid;
+  gap: 10px;
+  padding: 15px 16px;
+  border-radius: 14px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-2);
+  font-variant-numeric: tabular-nums;
+  min-width: 0;
+}
+.p-calc-verdict.p-tone-ok {
+  border-color: #53e3b15c;
+  background: linear-gradient(125deg, #112c29, #142028 65%);
+}
+.p-calc-verdict.p-tone-bad {
+  border-color: #ff829166;
+  background: linear-gradient(125deg, #2d1720, #1a1820 65%);
+}
+.p-calc-verdict.p-tone-warn {
+  border-color: #ffcf8266;
+  background: linear-gradient(125deg, #2b2317, #1b1d22 65%);
+}
+.p-calc-verdict-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.p-calc-verdict-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 16px;
+  letter-spacing: -.015em;
+  min-width: 0;
+}
+.p-calc-verdict.p-tone-ok .p-calc-verdict-title {
+  color: var(--accent);
+}
+.p-calc-verdict.p-tone-bad .p-calc-verdict-title {
+  color: var(--error);
+}
+.p-calc-verdict.p-tone-warn .p-calc-verdict-title {
+  color: var(--warning);
+}
+.p-calc-verdict-pill {
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: #53e3b121;
+  border: 1px solid #53e3b152;
+  color: var(--accent);
+  font-size: 13px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.p-calc-verdict-detail {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.4;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+
+/* Scenario net P/L breakdown */
+.p-calc-scenarios {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px 12px;
+  padding-top: 10px;
+  border-top: 1px solid #ffffff12;
+  min-width: 0;
+}
+.p-calc-metric {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.p-calc-metric small {
+  font-size: 11.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.p-calc-metric strong {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+.p-calc-metric strong.pos {
+  color: var(--accent);
+}
+.p-calc-metric strong.neg {
+  color: var(--error);
+}
+.p-calc-roi {
+  font-size: 12px;
+  font-weight: 560;
+  color: var(--fg-2);
+}
+.p-calc-totals-line {
+  font-size: 12px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.p-calc-nowrap {
+  white-space: nowrap;
+}
+
+/* Pair risk warnings / blocks */
+.p-calc-risk-list {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+.p-calc-risk {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  font-size: 12px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.p-calc-risk svg {
+  flex: none;
+  margin-top: 1px;
+}
+.p-calc-risk.p-tone-warn {
+  background: #ffcf8214;
+  border: 1px solid #ffcf824f;
+  color: var(--warning);
+}
+.p-calc-risk.p-tone-bad {
+  background: #ff829114;
+  border: 1px solid #ff829159;
+  color: var(--error);
+}
+
+/* Inline sidebar (#detail ~350-430px) compact adjustments */
+.p-calc-inline .p-calc-scenarios {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.p-calc-inline .p-calc-scenarios .p-calc-metric:last-child {
+  grid-column: 1 / -1;
+}
+
+/* Mobile (<= 580px, 0 horizontal overflow on 390px) */
+@media (max-width: 580px) {
+  .p-calc-legs {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .p-calc-tabs.segments button,
+  .p-calc-submode.segments button {
+    padding: 8px 6px;
+    font-size: 12.5px;
+  }
+  .p-calc-leg {
+    padding: 12px;
+  }
+  .p-calc-verdict {
+    padding: 13px;
+  }
+  .p-calc-scenarios {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .p-calc-scenarios .p-calc-metric:last-child {
+    grid-column: 1 / -1;
+  }
+  .p-calc-policy {
+    gap: 8px 10px;
+  }
+  .p-calc-policy-field input[type="text"] {
+    width: 62px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .p-calc-tabs.segments button,
+  .p-calc-submode.segments button,
+  .p-calc-recalc :is(input[type="text"], select) {
+    transition: none !important;
+  }
+  .p-calc-tabs.segments button:active,
+  .p-calc-submode.segments button:active {
+    transform: none !important;
+  }
+}
