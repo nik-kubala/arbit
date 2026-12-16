@@ -50,6 +50,19 @@ PSI_AVG10_RE = re.compile(r"^avg10=([0-9]+(?:\.[0-9]+)?)$")
 RESERVED_CDP_PORTS = frozenset({9222, 9223})
 RESERVED_DISPLAYS = frozenset({"91", "92", "93"})
 DEFAULT_LOCK_FILE = "/var/lib/surebet-phase-b/locks/phaseb-ro-probe.lock"
+DEFAULT_PROFILES_DIR = "/var/lib/surebet-phase-b/profiles"
+FORBIDDEN_SCRAPER_PREFIXES: tuple[str, ...] = (
+    "/var/lib/surebet-server",
+    "/etc/surebet-server",
+    "/run/surebet-server",
+    "/opt/surebet-server",
+)
+SINGLETON_LOCK_FILES: tuple[str, ...] = (
+    "SingletonLock",
+    "SingletonCookie",
+    "SingletonSocket",
+    "DevToolsActivePort",
+)
 HOST_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 FORBIDDEN_PROXY_LITERALS = frozenset(
     {"", "direct", "none", "null", "off", "false", "disabled", "no-proxy", "noproxy"}
@@ -101,11 +114,11 @@ BOOKMAKER_ALIASES: dict[str, str] = {
 }
 
 DEFAULT_BOOKMAKER_URLS: dict[str, str] = {
-    "FortunaSK": "https://www.ifortuna.sk",
+    "FortunaSK": "https://www.ifortuna.sk/stavkovanie",
     "NikeSK": "https://www.nike.sk/",
     "Tipos": "https://tipkurz.etipos.sk",
     "Synottip": "https://sport.synottip.sk/",
-    "TipsportSK": "https://www.tipsport.sk",
+    "TipsportSK": "https://www.tipsport.sk/",
     "Stake": "https://stake.com/",
     "MonacoBetSK": "https://kurzy.monacobet.sk/kurzy",
 }
@@ -793,15 +806,280 @@ def _verify_cdp_port_free(cdp_port: int) -> None:
     )
 
 
-def _validate_user_data_dir(raw_dir: str) -> str:
-    if not raw_dir:
-        return ""
-    if ".." in Path(raw_dir).parts:
+def _assert_safe_profile_path(raw_path: str, label: str) -> Path:
+    if not raw_path or any(ord(c) < 32 or ord(c) == 127 for c in raw_path):
+        raise PreflightFailure(f"Invalid {label}: empty or contains control characters.", exit_code=10)
+    p = Path(raw_path)
+    if ".." in p.parts:
         raise PreflightFailure(
-            f"Refusing path traversal in --user-data-dir: {raw_dir!r}.",
+            f"Refusing path traversal in {label}: {raw_path!r}.",
             exit_code=10,
         )
-    return raw_dir
+    # Check both lexical normalized path and resolved parent/target against scraper isolation boundaries.
+    norm_lexical = os.path.normpath(raw_path)
+    candidates = [norm_lexical]
+    try:
+        candidates.append(str(p.resolve(strict=False)))
+    except OSError:
+        pass
+    for cand in candidates:
+        for forbidden in FORBIDDEN_SCRAPER_PREFIXES:
+            if cand == forbidden or cand.startswith(forbidden + os.sep):
+                raise PreflightFailure(
+                    f"Refusing {label} inside protected production scraper path '{forbidden}'.",
+                    exit_code=10,
+                )
+    return p
+
+
+def _assert_not_symlink_path(path: Path, label: str) -> None:
+    try:
+        st = os.lstat(str(path))
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise PreflightFailure(
+            f"Cannot inspect {label} '{path}': {exc.strerror or exc}.",
+            exit_code=10,
+        ) from None
+    if stat.S_ISLNK(st.st_mode):
+        raise PreflightFailure(f"Refusing symlink for {label}: '{path}'.", exit_code=10)
+    if not stat.S_ISDIR(st.st_mode):
+        raise PreflightFailure(f"Path for {label} '{path}' exists and is not a directory.", exit_code=10)
+
+
+def resolve_profile_dir(
+    *,
+    bookmaker: str,
+    user_data_dir: str,
+    profiles_root: str,
+) -> tuple[str, str]:
+    """Resolve isolated per-bookmaker profile dir (explicit --user-data-dir OR <profiles_root>/<bookmaker>)."""
+    if user_data_dir:
+        p = _assert_safe_profile_path(user_data_dir, "--user-data-dir")
+        _assert_not_symlink_path(p, "--user-data-dir")
+        return str(p), "explicit_user_data_dir"
+
+    if profiles_root:
+        if bookmaker not in CANONICAL_BOOKMAKERS or "/" in bookmaker or "\\" in bookmaker or ".." in bookmaker:
+            raise PreflightFailure(f"Refusing invalid canonical bookmaker for profile dir: {bookmaker!r}.", exit_code=2)
+        root_path = _assert_safe_profile_path(profiles_root, "--profiles-root")
+        _assert_not_symlink_path(root_path, "--profiles-root")
+        leaf = root_path / bookmaker
+        _assert_safe_profile_path(str(leaf), "profile directory")
+        _assert_not_symlink_path(leaf, "profile directory")
+        return str(leaf), "persistent_profiles_root"
+
+    return "", "ephemeral"
+
+
+def ensure_profile_dir_0700(profile_dir: str) -> Path:
+    """Ensure isolated profile directory exists as a real 0700 directory (never a symlink)."""
+    p = _assert_safe_profile_path(profile_dir, "profile directory")
+    _assert_not_symlink_path(p.parent, "profile parent directory")
+    _assert_not_symlink_path(p, "profile directory")
+
+    old_umask = os.umask(0o077)
+    try:
+        p.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        p.mkdir(mode=0o700, exist_ok=True)
+        _assert_not_symlink_path(p, "profile directory")
+        os.chmod(str(p), 0o700)
+    except PreflightFailure:
+        raise
+    except OSError as exc:
+        raise PreflightFailure(
+            f"Cannot prepare 0700 profile directory '{p}': {exc.strerror or exc}.",
+            exit_code=10,
+        ) from None
+    finally:
+        os.umask(old_umask)
+    return p
+
+
+def _is_singleton_pid_alive(pid: int, profile_dir: Path) -> bool:
+    """Return True if ``pid`` is alive (and on Linux not provably an unrelated recycled PID)."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        # Process exists and is owned by another user -> fail closed as active.
+        return True
+    except OSError:
+        return True
+
+    # On Linux, if /proc/<pid>/cmdline is readable, confirm whether it's Chromium or references this profile.
+    proc_cmdline = Path(f"/proc/{pid}/cmdline")
+    if sys.platform.startswith("linux") and proc_cmdline.is_file():
+        try:
+            raw = proc_cmdline.read_bytes()
+            text = raw.replace(b"\x00", b" ").decode("utf-8", errors="replace").lower()
+            if text.strip():
+                if "chrom" in text or str(profile_dir).lower() in text:
+                    return True
+                # Provably a different recycled process on Linux; caller still checks SingletonSocket.
+                return False
+        except OSError:
+            return True
+    # Process is alive and we cannot safely prove it is unrelated -> fail closed.
+    return True
+
+
+def _probe_unix_socket_active(sock_path: Path) -> bool:
+    """Return True if a UNIX domain socket is actively accepting connections (or ambiguous/EACCES)."""
+    try:
+        st = os.stat(str(sock_path))
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    if not stat.S_ISSOCK(st.st_mode):
+        return False
+
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.setblocking(False)
+        sock.connect(str(sock_path))
+        return True
+    except OSError as exc:
+        if exc.errno in (errno.EISCONN, errno.EAGAIN, errno.EWOULDBLOCK, errno.EINPROGRESS):
+            return True
+        if exc.errno in (errno.ENOENT, errno.ECONNREFUSED, errno.ENOTSOCK, errno.ELOOP, errno.ENOTDIR):
+            return False
+        # Ambiguous error (e.g. EACCES/EPERM/ENAMETOOLONG): fail closed as active.
+        return True
+    finally:
+        sock.close()
+
+
+def clean_stale_singleton_locks(profile_dir: Path, *, local_hostname: str | None = None) -> dict[str, Any]:
+    """Safely remove ONLY verified-stale Chromium Singleton* locks without clobbering active sessions."""
+    my_host = local_hostname if local_hostname is not None else socket.gethostname()
+
+    # 1. Inspect SingletonLock (<hostname>-<pid> symlink created by Chromium).
+    lock_link = profile_dir / "SingletonLock"
+    try:
+        lock_st = os.lstat(str(lock_link))
+    except FileNotFoundError:
+        lock_st = None
+    except OSError as exc:
+        raise PreflightFailure(
+            f"Cannot inspect SingletonLock in '{profile_dir}': {exc.strerror or exc}.",
+            exit_code=15,
+        ) from None
+
+    if lock_st is not None:
+        if not stat.S_ISLNK(lock_st.st_mode):
+            raise PreflightFailure(
+                f"Refusing to remove non-symlink SingletonLock in '{profile_dir}' (unexpected lock format).",
+                exit_code=15,
+            )
+        try:
+            lock_target = os.readlink(str(lock_link))
+        except OSError as exc:
+            raise PreflightFailure(
+                f"Cannot read SingletonLock target in '{profile_dir}': {exc.strerror or exc}.",
+                exit_code=15,
+            ) from None
+        if "-" not in lock_target:
+            raise PreflightFailure(
+                f"Refusing to remove malformed SingletonLock target {lock_target!r} in '{profile_dir}'.",
+                exit_code=15,
+            )
+        lock_host, lock_pid_raw = lock_target.rsplit("-", 1)
+        if not lock_host or lock_host != my_host:
+            raise PreflightFailure(
+                f"Refusing to remove foreign-host SingletonLock ({lock_host!r} != local {my_host!r}) in '{profile_dir}'.",
+                exit_code=15,
+            )
+        if not _is_ascii_uint(lock_pid_raw) or int(lock_pid_raw) <= 1:
+            raise PreflightFailure(
+                f"Refusing to remove SingletonLock with invalid PID {lock_pid_raw!r} in '{profile_dir}'.",
+                exit_code=15,
+            )
+        lock_pid = int(lock_pid_raw)
+        if _is_singleton_pid_alive(lock_pid, profile_dir):
+            raise PreflightFailure(
+                f"Active Chromium session detected on profile '{profile_dir}' (SingletonLock PID {lock_pid} is alive) — refusing to clobber.",
+                exit_code=15,
+            )
+
+    # 2. Inspect SingletonSocket (even if SingletonLock was absent or PID was recycled).
+    sock_entry = profile_dir / "SingletonSocket"
+    try:
+        sock_st = os.lstat(str(sock_entry))
+    except FileNotFoundError:
+        sock_st = None
+    except OSError as exc:
+        raise PreflightFailure(
+            f"Cannot inspect SingletonSocket in '{profile_dir}': {exc.strerror or exc}.",
+            exit_code=15,
+        ) from None
+
+    if sock_st is not None:
+        if stat.S_ISLNK(sock_st.st_mode):
+            try:
+                raw_target = os.readlink(str(sock_entry))
+            except OSError as exc:
+                raise PreflightFailure(
+                    f"Cannot read SingletonSocket symlink in '{profile_dir}': {exc.strerror or exc}.",
+                    exit_code=15,
+                ) from None
+            target_path = Path(raw_target)
+            if not target_path.is_absolute():
+                target_path = profile_dir / target_path
+            if _probe_unix_socket_active(target_path):
+                raise PreflightFailure(
+                    f"Active Chromium session detected on profile '{profile_dir}' (SingletonSocket is listening) — refusing to clobber.",
+                    exit_code=15,
+                )
+        elif stat.S_ISSOCK(sock_st.st_mode):
+            if _probe_unix_socket_active(sock_entry):
+                raise PreflightFailure(
+                    f"Active Chromium session detected on profile '{profile_dir}' (SingletonSocket is listening) — refusing to clobber.",
+                    exit_code=15,
+                )
+        elif stat.S_ISDIR(sock_st.st_mode):
+            raise PreflightFailure(
+                f"Unexpected directory at SingletonSocket in '{profile_dir}'.",
+                exit_code=15,
+            )
+
+    # 3. Both PID and socket verified stale -> unlink only lock files inside profile_dir (never directories).
+    removed: list[str] = []
+    for name in SINGLETON_LOCK_FILES:
+        entry = profile_dir / name
+        try:
+            st = os.lstat(str(entry))
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise PreflightFailure(
+                f"Cannot inspect stale lock '{name}' in '{profile_dir}': {exc.strerror or exc}.",
+                exit_code=15,
+            ) from None
+        if stat.S_ISDIR(st.st_mode):
+            raise PreflightFailure(
+                f"Refusing to remove directory '{name}' in '{profile_dir}'.",
+                exit_code=15,
+            )
+        try:
+            os.unlink(str(entry))
+            removed.append(name)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise PreflightFailure(
+                f"Failed removing stale lock '{name}' in '{profile_dir}': {exc.strerror or exc}.",
+                exit_code=15,
+            ) from None
+
+    return {
+        "checked": True,
+        "status": "cleaned_stale" if removed else "clean",
+        "removed": removed,
+    }
 
 
 def _acquire_single_flight_lock(
@@ -962,7 +1240,15 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--report-out", default="", help="Explicit path for sanitized JSON report (mode 0600).")
     parser.add_argument("--screenshot-out", default="", help="Explicit path for PNG screenshot (mode 0600).")
     parser.add_argument("--no-screenshot", action="store_true", help="Skip PNG screenshot output.")
-    parser.add_argument("--user-data-dir", default="", help="Isolated per-bookmaker Chromium profile directory.")
+    parser.add_argument("--user-data-dir", default="", help="Explicit isolated Chromium profile directory override.")
+    parser.add_argument(
+        "--profiles-root",
+        default=os.environ.get("PHASE_B_RO_PROFILES_DIR", ""),
+        help=(
+            "Persistent per-bookmaker profiles root (resolves <root>/<CanonicalBookmaker> when --user-data-dir is unset; "
+            f"proxmox2 default via env PHASE_B_RO_PROFILES_DIR: {DEFAULT_PROFILES_DIR})."
+        ),
+    )
     parser.add_argument(
         "--chrome-bin",
         default=os.environ.get("PHASE_B_CHROME_BIN", ""),
@@ -1081,11 +1367,15 @@ def main(argv: list[str] | None = None) -> int:
             # 1. Immutable safety locks MUST pass first.
             locks = verify_safety_locks(env)
 
-            # 2. Canonical bookmaker & target URL & collision-free CDP port.
+            # 2. Canonical bookmaker & target URL & collision-free CDP port & isolated profile dir.
             bookmaker = normalize_bookmaker(args.bookmaker)
             target_url = _validate_target_url(args.url or DEFAULT_BOOKMAKER_URLS[bookmaker], args.offline_fixture)
             cdp_port = _validate_cdp_port(args.cdp_port)
-            user_data_dir = _validate_user_data_dir(args.user_data_dir)
+            user_data_dir, profile_mode = resolve_profile_dir(
+                bookmaker=bookmaker,
+                user_data_dir=args.user_data_dir,
+                profiles_root=args.profiles_root,
+            )
 
             # 2b. Single-flight non-blocking flock mutex (prevents concurrent @%i CDP port 9299 & CPU races).
             env_lock_file = env.get("PHASE_B_RO_LOCK_FILE", "").strip()
@@ -1123,6 +1413,12 @@ def main(argv: list[str] | None = None) -> int:
                     tcp_timeout_sec=args.proxy_tcp_timeout,
                     allow_loopback_proxy=bool(args.allow_loopback_proxy_for_test),
                 )
+
+            # 5. Prepare 0700 persistent profile dir and safely clean verified-stale Singleton* locks (live run only).
+            singleton_info: dict[str, Any] = {"checked": False, "status": "not_applicable", "removed": []}
+            if user_data_dir and not args.dry_run_preflight:
+                profile_path = ensure_profile_dir_0700(user_data_dir)
+                singleton_info = clean_stale_singleton_locks(profile_path)
         except PreflightFailure as exc:
             print(f"PHASEB-RO-PROBE FAIL-CLOSED: {exc}", file=sys.stderr)
             return exc.exit_code
@@ -1192,6 +1488,12 @@ def main(argv: list[str] | None = None) -> int:
             "headed": bool(args.headed),
             "locks": locks,
             "single_flight_lock": lock_info,
+            "profile": {
+                "dir": user_data_dir or None,
+                "mode": profile_mode,
+                "persistent": bool(user_data_dir),
+                "singleton_locks": singleton_info,
+            },
             "memory": mem_info,
             "cpu_psi": cpu_psi_info,
             "proxy": proxy_summary,
@@ -1213,12 +1515,13 @@ def main(argv: list[str] | None = None) -> int:
         child_env["PHASE_B_RO_CDP_PORT"] = str(cdp_port)
 
         # Append repo root as fallback when invoked directly from checkout without overriding explicit PYTHONPATH.
-        repo_root = Path(__file__).resolve().parents[4]
-        if (repo_root / "surebet").is_dir():
-            existing_pp = child_env.get("PYTHONPATH", "")
-            parts = [p for p in existing_pp.split(os.pathsep) if p]
-            if str(repo_root) not in parts:
-                child_env["PYTHONPATH"] = os.pathsep.join([*parts, str(repo_root)])
+        for parent in Path(__file__).resolve().parents:
+            if (parent / "surebet").is_dir():
+                existing_pp = child_env.get("PYTHONPATH", "")
+                parts = [p for p in existing_pp.split(os.pathsep) if p]
+                if str(parent) not in parts:
+                    child_env["PYTHONPATH"] = os.pathsep.join([*parts, str(parent)])
+                break
 
         if report_path is not None:
             report_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1229,20 +1532,29 @@ def main(argv: list[str] | None = None) -> int:
         received_signal: list[int] = []
 
         def _on_signal(signum: int, _frame: Any) -> None:
+            # Never call Popen.poll()/wait() inside a signal handler (CPython _waitpid_lock is non-reentrant).
             received_signal.append(signum)
-            if proc is not None:
-                _terminate_process_group(proc)
 
         prev_sigterm = signal.signal(signal.SIGTERM, _on_signal)
         prev_sigint = signal.signal(signal.SIGINT, _on_signal)
         old_umask = os.umask(0o077)
+        rc = 1
         try:
             proc = subprocess.Popen(
                 cli_cmd,
                 env=child_env,
                 start_new_session=True,
             )
-            rc = proc.wait()
+            while True:
+                polled = proc.poll()
+                if polled is not None:
+                    rc = polled
+                    break
+                if received_signal:
+                    _terminate_process_group(proc)
+                    rc = proc.returncode if proc.returncode is not None else (128 + received_signal[0])
+                    break
+                time.sleep(0.1)
         finally:
             os.umask(old_umask)
             if proc is not None:

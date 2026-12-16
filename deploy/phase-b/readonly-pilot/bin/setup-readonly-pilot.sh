@@ -35,6 +35,7 @@ VNC_PASSWD_FROM_FILE=""
 FORBIDDEN_USERS=(root surebet-server nobody daemon www-data)
 FORBIDDEN_GROUPS=(root surebet-server sudo wheel docker adm shadow disk kvm libvirt)
 STATE_SUBDIRS=(profiles reports x11 vnc locks tmp)
+CANONICAL_BOOKMAKERS=(FortunaSK NikeSK Tipos Synottip TipsportSK Stake MonacoBetSK)
 
 usage() {
   cat >&2 <<'EOF'
@@ -131,12 +132,14 @@ REQUIRED_FILES=(
   "env/readonly-pilot.env.example"
   "env/proxy-7bookmakers.json.example"
   "bin/phaseb-ro-probe"
+  "bin/vnc-login-profile"
   "bin/xvfb-ro-run.sh"
   "bin/vnc-tunnel-helper.sh"
   "systemd/surebet-phase-b.slice"
   "systemd/surebet-phase-b-ro-xvfb.service"
   "systemd/surebet-phase-b-ro-vnc.service"
   "systemd/surebet-phase-b-ro-probe@.service"
+  "systemd/surebet-phase-b-ro-login@.service"
 )
 for rel in "${REQUIRED_FILES[@]}"; do
   if [ ! -f "${PILOT_DIR}/${rel}" ]; then
@@ -395,21 +398,27 @@ else
   fi
 fi
 
-# 2. Isolated directory layout (0755 code root, 0750 state/etc roots, 0700 private subdirs).
+# 2. Isolated directory layout (0755 code root, 0750 state/etc roots, 0700 private subdirs + per-bookmaker profiles).
 run_cmd install -d -m 0755 -o root -g root "$OPT_DIR" "$RO_OPT_DIR" "$RO_OPT_DIR/bin"
 run_cmd install -d -m 0750 -o "$RO_USER" -g "$RO_GROUP" "$STATE_DIR"
 for sub in "${STATE_SUBDIRS[@]}"; do
   run_cmd install -d -m 0700 -o "$RO_USER" -g "$RO_GROUP" "${STATE_DIR}/${sub}"
 done
+for bk in "${CANONICAL_BOOKMAKERS[@]}"; do
+  run_cmd install -d -m 0700 -o "$RO_USER" -g "$RO_GROUP" "${STATE_DIR}/profiles/${bk}"
+done
 run_cmd install -d -m 0750 -o root -g "$RO_GROUP" "$ETC_DIR"
 
-# 3. Install executable helper scripts and CLI (immutable to surebet-exec: root:root 0755).
+# 3. Install executable helper scripts and CLIs (immutable to surebet-exec: root:root 0755).
 for script in \
   bin/phaseb-ro-probe \
+  bin/vnc-login-profile \
   bin/xvfb-ro-run.sh \
   bin/vnc-tunnel-helper.sh; do
   run_cmd install -m 0755 -o root -g root "${PILOT_DIR}/${script}" "${RO_OPT_DIR}/${script}"
 done
+# Install 1-command PATH symlink for owner VNC login helper (root-owned target).
+run_cmd ln -sfn "${RO_OPT_DIR}/bin/vnc-login-profile" /usr/local/bin/vnc-login-profile
 
 # 4. Install config templates only if absent (never overwrite live operator files).
 if [ "$MODE" = "dry-run" ] || [ ! -e "${ETC_DIR}/readonly-pilot.env" ]; then
@@ -424,7 +433,8 @@ for unit in \
   surebet-phase-b.slice \
   surebet-phase-b-ro-xvfb.service \
   surebet-phase-b-ro-vnc.service \
-  surebet-phase-b-ro-probe@.service; do
+  surebet-phase-b-ro-probe@.service \
+  surebet-phase-b-ro-login@.service; do
   run_cmd install -m 0644 -o root -g root "${PILOT_DIR}/systemd/${unit}" "${SYSTEMD_DIR}/${unit}"
 done
 

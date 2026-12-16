@@ -452,15 +452,15 @@ PYEOF
     ;;
   stop)
     if [ "$DRY_RUN" = "1" ]; then
-      echo "[DRY-RUN] systemctl stop surebet-phase-b-ro-vnc.service surebet-phase-b-ro-xvfb.service"
-      echo "[DRY-RUN] VNC + Xvfb stopped -> 0 RAM."
+      echo "[DRY-RUN] systemctl stop 'surebet-phase-b-ro-login@*.service' surebet-phase-b-ro-vnc.service surebet-phase-b-ro-xvfb.service"
+      echo "[DRY-RUN] Login Chromium + VNC + Xvfb stopped -> 0 RAM."
       exit 0
     fi
     if [ "$(id -u)" -ne 0 ]; then
       echo "VNC-RO FAIL-CLOSED: stop (without --dry-run) requires root." >&2
       exit 1
     fi
-    systemctl stop surebet-phase-b-ro-vnc.service surebet-phase-b-ro-xvfb.service
+    systemctl stop 'surebet-phase-b-ro-login@*.service' surebet-phase-b-ro-vnc.service surebet-phase-b-ro-xvfb.service
     exit 0
     ;;
   status)

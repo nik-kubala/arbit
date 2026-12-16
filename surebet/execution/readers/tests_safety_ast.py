@@ -2,7 +2,8 @@
 
 Verifies BOTH:
 1. Every non-test Python module in ``surebet/execution/readers/`` (plus
-   ``deploy/phase-b/readonly-pilot/bin/phaseb-ro-probe`` if Python) passes
+   every Python executable in ``deploy/phase-b/readonly-pilot/bin/``, including
+   ``phaseb-ro-probe`` and ``vnc-login-profile``) passes
    ``audit_readonly_package()`` with ZERO violations.
 2. Synthetic negative mutation tests in an isolated ``TemporaryDirectory``
    prove that ``audit_readonly_package()`` catches every forbidden Playwright
@@ -34,6 +35,7 @@ READERS_DIR = Path(__file__).resolve().parent
 FIXTURES_DIR = READERS_DIR / "fixtures"
 PILOT_BIN_DIR = REPO_ROOT / "deploy" / "phase-b" / "readonly-pilot" / "bin"
 PILOT_PROBE_BIN = PILOT_BIN_DIR / "phaseb-ro-probe"
+PILOT_VNC_LOGIN_BIN = PILOT_BIN_DIR / "vnc-login-profile"
 
 
 def _is_python_script(path: Path) -> bool:
@@ -52,7 +54,11 @@ class TestStaticSafetyAuditPackage(unittest.TestCase):
     """Verify the real ``surebet/execution/readers`` package passes with 0 violations."""
 
     def test_readers_package_passes_zero_violations(self) -> None:
-        extra: tuple[Path, ...] = (PILOT_PROBE_BIN,) if _is_python_script(PILOT_PROBE_BIN) else ()
+        extra: tuple[Path, ...] = (
+            tuple(sorted(p for p in PILOT_BIN_DIR.iterdir() if _is_python_script(p)))
+            if PILOT_BIN_DIR.is_dir()
+            else ()
+        )
         report = audit_readonly_package(package_dir=READERS_DIR, extra_paths=extra)
         self.assertIsInstance(report, SafetyAuditReport)
         self.assertTrue(
@@ -71,6 +77,8 @@ class TestStaticSafetyAuditPackage(unittest.TestCase):
             "safety_audit.py",
             "cdp.py",
             "cli.py",
+            "phaseb-ro-probe",
+            "vnc-login-profile",
         ):
             self.assertIn(
                 required_module,

@@ -2,13 +2,14 @@
 # Offline verifikácia blueprintu deploy/phase-b/ (bez root, bez SSH, bez siete).
 # 1) bash -n na všetkých *.sh skriptoch v deploy/phase-b/
 # 2) shellcheck (ak je nainštalovaný; ak chýba, presne to nahlási bez falošného pass)
-# 3) Python offline statická a behaviorálna sada deploy/phase-b/test_deploy_phase_b.py
+# 3) štrukturálny lint všetkých systemd jednotiek v deploy/phase-b/ (bez [Install])
+# 4) Python offline statická a behaviorálna sada deploy/phase-b/test_deploy_phase_b.py
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PY="${PHASE_B_PYTHON:-python3}"
 
-echo "=== [1/3] bash -n syntax check ==="
+echo "=== [1/4] bash -n syntax check ==="
 SHELL_FILES=()
 while IFS= read -r f; do
   SHELL_FILES+=("$f")
@@ -24,7 +25,7 @@ for f in "${SHELL_FILES[@]}"; do
   echo "  [PASS] bash -n ${f#"$SCRIPT_DIR"/}"
 done
 
-echo "=== [2/3] shellcheck (voliteľný) ==="
+echo "=== [2/4] shellcheck (voliteľný) ==="
 if command -v shellcheck >/dev/null 2>&1; then
   shellcheck -S warning "${SHELL_FILES[@]}"
   echo "  [PASS] shellcheck (${#SHELL_FILES[@]} súborov)"
@@ -32,7 +33,40 @@ else
   echo "  [NOT-RUN] shellcheck nie je nainštalovaný v PATH — preskočené (bash -n prešlo na ${#SHELL_FILES[@]} súboroch)"
 fi
 
-echo "=== [3/3] Offline static & behavioral suite ($("$PY" --version)) ==="
+echo "=== [3/4] systemd unit structural lint ==="
+PYTHONDONTWRITEBYTECODE=1 "$PY" -B - "$SCRIPT_DIR" <<'PYEOF'
+import pathlib
+import sys
+
+root = pathlib.Path(sys.argv[1])
+unit_files = sorted(
+    [
+        *root.glob("systemd/*"),
+        *root.glob("readonly-pilot/systemd/*"),
+    ]
+)
+assert unit_files, f"No systemd units found under {root}"
+for unit in unit_files:
+    if unit.is_dir():
+        continue
+    current = None
+    seen = set()
+    for lineno, raw in enumerate(unit.read_text(encoding="utf-8").splitlines(), start=1):
+        line = raw.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            current = line[1:-1]
+            seen.add(current)
+            continue
+        if current is None or "=" not in line:
+            raise SystemExit(f"Systemd syntax error in {unit.relative_to(root)}:{lineno}: {raw!r}")
+    if "Install" in seen:
+        raise SystemExit(f"Forbidden [Install] section in {unit.relative_to(root)}")
+    print(f"  [PASS] systemd lint {unit.relative_to(root)} ({', '.join(sorted(seen))})")
+PYEOF
+
+echo "=== [4/4] Offline static & behavioral suite ($("$PY" --version)) ==="
 PYTHONDONTWRITEBYTECODE=1 PHASE_B_PYTHON="$PY" "$PY" -B -m unittest discover -s "$SCRIPT_DIR" -p 'test_*.py' -v
 
 echo "=== OFFLINE VERIFIKÁCIA deploy/phase-b/ DOKONČENÁ ==="

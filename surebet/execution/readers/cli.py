@@ -43,6 +43,7 @@ from .cdp import (
     assert_cdp_port_allowed,
     assert_safe_chrome_args,
     assert_safe_navigation_url,
+    cleanup_stale_singleton_locks,
     detect_chrome_binary,
     launch_readonly_cdp_browser,
 )
@@ -67,6 +68,7 @@ PHASE_B_RO_PROXY_CONFIG_ENV: str = "PHASE_B_RO_PROXY_CONFIG"
 PHASE_B_ALLOW_DIRECT_ENV: str = "SUREBET_PHASE_B_ALLOW_DIRECT"
 PREFILL_PROXY_FAIL_CLOSED_ENV: str = "PREFILL_PROXY_FAIL_CLOSED"
 PHASE_B_RO_CDP_PORT_ENV: str = "PHASE_B_RO_CDP_PORT"
+PHASE_B_RO_PROFILES_DIR_ENV: str = "PHASE_B_RO_PROFILES_DIR"
 
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 _FORBIDDEN_LOCAL_HOSTNAMES: frozenset[str] = frozenset(
@@ -492,6 +494,57 @@ def _validate_offline_fixture_url(url: str) -> None:
         )
 
 
+def resolve_profile_dir(
+    canonical_book: str,
+    *,
+    user_data_dir: Optional[str] = None,
+    profiles_root: Optional[str] = None,
+) -> Optional[Path]:
+    """Validate and resolve a persistent per-bookmaker profile path fail-closed.
+
+    Rejects path traversal (``..``), control characters, unknown bookmakers, and symlinks.
+    When ``user_data_dir`` is given it takes precedence; otherwise ``profiles_root``
+    resolves strictly to ``<profiles_root>/<canonical_book>``.
+    """
+    norm_book = canonical_bookmaker(canonical_book)
+    if norm_book not in ALL_READONLY_BOOKMAKERS:
+        raise ValueError(
+            f"Unsupported bookmaker for profile resolution: {canonical_book!r}; "
+            f"expected one of {ALL_READONLY_BOOKMAKERS}"
+        )
+
+    def _validate_dir_path(raw: str, label: str) -> Path:
+        cleaned = raw.strip()
+        if not cleaned or _CTRL_RE.search(cleaned):
+            raise ReadOnlyLockViolationError(f"Invalid {label}: must be non-empty without control chars")
+        p = Path(cleaned)
+        if ".." in p.parts:
+            raise ReadOnlyLockViolationError(f"Refusing path traversal in {label}: {cleaned!r}")
+        try:
+            st = os.lstat(str(p))
+            if stat.S_ISLNK(st.st_mode):
+                raise ReadOnlyLockViolationError(f"Refusing symlinked {label}: {cleaned!r}")
+            if not stat.S_ISDIR(st.st_mode):
+                raise ReadOnlyLockViolationError(f"{label} exists and is not a directory: {cleaned!r}")
+        except FileNotFoundError:
+            pass
+        return p
+
+    if user_data_dir is not None and user_data_dir.strip():
+        return _validate_dir_path(user_data_dir, "--user-data-dir")
+
+    if profiles_root is not None and profiles_root.strip():
+        root_path = _validate_dir_path(profiles_root, "--profiles-root")
+        target = root_path / norm_book
+        if target.parent != root_path or target.name != norm_book:
+            raise ReadOnlyLockViolationError(
+                f"Resolved profile path escaped profiles root for {norm_book!r}"
+            )
+        return _validate_dir_path(str(target), "persistent profile dir")
+
+    return None
+
+
 def _write_private_json(path: str | Path, payload: Mapping[str, Any]) -> None:
     raw = (json.dumps(sanitize_payload(payload), indent=2, ensure_ascii=False) + "\n").encode("utf-8")
     _atomic_write_bytes_0600(path, raw)
@@ -576,7 +629,16 @@ def _run_playwright_probe(
         try:
             if user_data_dir:
                 pdir = Path(user_data_dir)
+                if ".." in pdir.parts:
+                    raise ReadOnlyLockViolationError(f"Refusing path traversal in user_data_dir: {pdir}")
+                if pdir.is_symlink():
+                    raise ReadOnlyLockViolationError(f"Refusing symlinked user_data_dir: {pdir}")
                 pdir.mkdir(parents=True, mode=0o700, exist_ok=True)
+                try:
+                    os.chmod(str(pdir), 0o700)
+                except OSError:
+                    pass
+                cleanup_stale_singleton_locks(pdir)
                 kwargs: dict[str, Any] = {
                     "headless": headless,
                     "args": launch_args,
@@ -685,6 +747,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional isolated browser profile directory (0700).",
     )
     parser.add_argument(
+        "--profiles-root",
+        default=None,
+        help=(
+            "Optional persistent per-bookmaker profiles root (resolves <root>/<CanonicalBookmaker> "
+            f"with 0700; fallback env {PHASE_B_RO_PROFILES_DIR_ENV} in non-offline mode when --user-data-dir is unset)."
+        ),
+    )
+    parser.add_argument(
         "--timeout-ms",
         type=int,
         default=25000,
@@ -754,6 +824,18 @@ def main(argv: Optional[Sequence[str]] = None, *, env: Optional[Mapping[str, str
             else:
                 cdp_port = assert_cdp_port_allowed(DEFAULT_CDP_PORT)
 
+        effective_profiles_root = args.profiles_root
+        if effective_profiles_root is None and not args.user_data_dir and not args.offline_fixture:
+            env_profiles_dir = environ.get(PHASE_B_RO_PROFILES_DIR_ENV)
+            if env_profiles_dir and env_profiles_dir.strip():
+                effective_profiles_root = env_profiles_dir.strip()
+        resolved_profile_dir = resolve_profile_dir(
+            canonical_book,
+            user_data_dir=args.user_data_dir,
+            profiles_root=effective_profiles_root,
+        )
+        effective_user_data_dir = str(resolved_profile_dir) if resolved_profile_dir is not None else None
+
         route: Optional[ProxyRoute] = None
         if args.offline_fixture:
             if not args.url:
@@ -787,6 +869,8 @@ def main(argv: Optional[Sequence[str]] = None, *, env: Optional[Mapping[str, str
                 "backend": args.backend,
                 "cdp_port": cdp_port,
                 "offline_fixture": bool(args.offline_fixture),
+                "profile_mode": "persistent" if effective_user_data_dir else "ephemeral",
+                "user_data_dir": effective_user_data_dir,
                 "proxy_route": (
                     {
                         "scheme": route.scheme,
@@ -830,7 +914,7 @@ def main(argv: Optional[Sequence[str]] = None, *, env: Optional[Mapping[str, str
                         url=target_url,
                         chrome_bin=args.chrome_bin,
                         cdp_port=cdp_port,
-                        user_data_dir=args.user_data_dir,
+                        user_data_dir=effective_user_data_dir,
                         headless=not bool(args.headed),
                         extra_args=extra_args,
                         timeout_ms=int(args.timeout_ms),
@@ -843,7 +927,7 @@ def main(argv: Optional[Sequence[str]] = None, *, env: Optional[Mapping[str, str
                         bookmaker=canonical_book,
                         url=target_url,
                         chrome_bin=args.chrome_bin,
-                        user_data_dir=args.user_data_dir,
+                        user_data_dir=effective_user_data_dir,
                         headless=not bool(args.headed),
                         extra_args=extra_args,
                         timeout_ms=int(args.timeout_ms),
@@ -915,6 +999,7 @@ __all__ = [
     "PHASE_B_ALLOW_DIRECT_ENV",
     "PHASE_B_PROXY_CONFIG_ENV",
     "PHASE_B_RO_CDP_PORT_ENV",
+    "PHASE_B_RO_PROFILES_DIR_ENV",
     "PHASE_B_RO_PROXY_CONFIG_ENV",
     "PREFILL_PROXY_FAIL_CLOSED_ENV",
     "ProxyRoute",
@@ -925,4 +1010,5 @@ __all__ = [
     "load_and_validate_proxy_route",
     "main",
     "preflight_proxy_tcp",
+    "resolve_profile_dir",
 ]

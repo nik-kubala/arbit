@@ -16,7 +16,8 @@
 | Cgroup slice | `surebet-server*` (`CPUWeight=20`) | `surebet-phase-b.slice` (`MemoryHigh=2560M`, `MemoryMax=3G`, `MemorySwapMax=0`, `CPUQuota=100%`, `CPUWeight=10`, `IOWeight=10`, `TasksMax=512`) |
 | Xvfb display | `:91`, `:92`, `:93` | `:99` (`StopWhenUnneeded=yes`, `MemoryMax=512M`, 0 RAM when idle) |
 | VNC port & bind | `5901`–`5903` | `127.0.0.1:5999` ONLY (`-localhost -listen 127.0.0.1 -rfbauth`, `IPAddressDeny=any`, `IPAddressAllow=localhost`, `RuntimeMaxSec=1800`) |
-| Chromium CDP port | `9223` | `127.0.0.1:9299` (forbids `9222`/`9223`) |
+| Chromium CDP port | `9223` | `127.0.0.1:9299` (forbids `9222`/`9223`; closed during manual VNC login) |
+| Persistent profiles | `/var/lib/surebet-server/profiles/...` (**UNTOUCHED**) | `/var/lib/surebet-phase-b/profiles/<CanonicalBookmaker>` (`0700 surebet-exec:surebet-exec`, strictly isolated) |
 | Proxy config | `/var/lib/surebet-server/inspector/history/proxies.json` (**UNTOUCHED**) | `/etc/surebet-phase-b/proxy.json` (`0600 surebet-exec:surebet-exec`, `"mode": "proxy"` only) |
 | Scraper filesystem access | Owned by `surebet-server` | Blocked by `InaccessiblePaths=/var/lib/surebet-server /etc/surebet-server /run/surebet-server /opt/surebet-server` |
 
@@ -42,14 +43,16 @@ Recorded live host baseline before pilot rollout:
 | `systemd/surebet-phase-b.slice` | Shared isolated cgroup ceiling (`MemoryHigh=2560M`, `MemoryMax=3G`, `MemorySwapMax=0`, `CPUQuota=100%`, `CPUWeight=10`, `IOWeight=10`, `TasksMax=512`). |
 | `systemd/surebet-phase-b-ro-xvfb.service` | On-demand `Xvfb :99` bound to `surebet-server-collection-guard.service` with `StopWhenUnneeded=yes` (`MemoryMax=512M`, `MemorySwapMax=0`, `Restart=no`, no `[Install]`). |
 | `systemd/surebet-phase-b-ro-vnc.service` | On-demand password-protected `/usr/bin/x11vnc` bound strictly to `127.0.0.1:5999` (`-localhost -listen 127.0.0.1 -rfbauth`), `IPAddressDeny=any` + `IPAddressAllow=localhost`, `RuntimeMaxSec=1800`, no `[Install]`. |
-| `systemd/surebet-phase-b-ro-probe@.service` | Templated oneshot read-only probe per bookmaker (`%i`), `MemoryMax=2G`, `MemorySwapMax=0`, `CPUQuota=100%`, immutable `PHASE_B_LIVE_EXECUTION=0`, `PHASE_B_READONLY_ONLY=1`, `SUREBET_PHASE_B_ALLOW_DIRECT=0`, `PREFILL_PROXY_FAIL_CLOSED=1` placed **after** `EnvironmentFile=`. |
-| `env/readonly-pilot.env.example` | Host configuration template for `/etc/surebet-phase-b/readonly-pilot.env` (zero secrets). |
+| `systemd/surebet-phase-b-ro-probe@.service` | Templated oneshot read-only probe per bookmaker (`%i`), runs `--headed` on Xvfb `:99` against canonical `/var/lib/surebet-phase-b/profiles/<CanonicalBookmaker>`, `MemoryMax=2G`, `MemorySwapMax=0`, `CPUQuota=100%`, `KillSignal=SIGTERM`, immutable `PHASE_B_LIVE_EXECUTION=0`, `PHASE_B_READONLY_ONLY=1`, `SUREBET_PHASE_B_ALLOW_DIRECT=0`, `PREFILL_PROXY_FAIL_CLOSED=1` placed **after** `EnvironmentFile=`. |
+| `systemd/surebet-phase-b-ro-login@.service` | Templated manual owner VNC login session per bookmaker (`%i`), `Slice=surebet-phase-b.slice`, `User=surebet-exec`, `JoinsNamespaceOf=surebet-phase-b-ro-xvfb.service`, `BindsTo=ro-vnc + ro-xvfb + collection-guard`, `MemoryMax=2G`, `MemorySwapMax=0`, `CPUQuota=100%`, `RuntimeMaxSec=1800`, `KillSignal=SIGTERM`, NO `[Install]`, NO `--remote-debugging-port`. |
+| `env/readonly-pilot.env.example` | Host configuration template for `/etc/surebet-phase-b/readonly-pilot.env` (zero secrets; includes `PHASE_B_RO_PROFILES_DIR=/var/lib/surebet-phase-b/profiles`). |
 | `env/proxy-7bookmakers.json.example` | All-7 bookmaker proxy template (`FortunaSK`, `NikeSK`, `Tipos`, `Synottip`, `TipsportSK`, `Stake`, `MonacoBetSK`), `"mode": "proxy"` only, `<redacted_*>` placeholders. |
-| `bin/setup-readonly-pilot.sh` | Idempotent root provisioning & preflight script (`--dry-run`, `--check-only`, `--apply`). Never enables or starts units. |
-| `bin/phaseb-ro-probe` | One-command pure-stdlib Python read-only smoke probe CLI (locks + `MemAvailable >= 11 GiB` + strict `0600` proxy JSON + upstream TCP preflight + delegates to `python3 -m surebet.execution.readers.cli`). |
+| `bin/setup-readonly-pilot.sh` | Idempotent root provisioning & preflight script (`--dry-run`, `--check-only`, `--apply`). Pre-creates `0700 surebet-exec:surebet-exec` profile dirs for all 7 bookmakers and links `/usr/local/bin/vnc-login-profile`. Never enables or starts units. |
+| `bin/phaseb-ro-probe` | One-command pure-stdlib Python read-only smoke probe CLI (locks + `MemAvailable >= 11 GiB` + `CPU PSI < 25.0` + strict `0600` proxy JSON + upstream TCP preflight + canonical persistent profile resolution + verified-stale `Singleton*` cleanup + delegates to `python3 -m surebet.execution.readers.cli`). |
+| `bin/vnc-login-profile` | Dead-simple 1-command owner manual VNC login helper (`sudo vnc-login-profile <bookmaker>` / `sudo vnc-login-profile stop`). Starts isolated `surebet-phase-b-ro-login@<bookmaker>.service` (`127.0.0.1:5999` only, fail-closed `tools.prefill_proxy.relay`, persistent `0700` profile, shared single-flight `flock`, verified-stale `Singleton*` cleanup, graceful `SIGTERM` cookie flush -> 0 RAM on stop). |
 | `bin/xvfb-ro-run.sh` | Atomic `MIT-MAGIC-COOKIE-1` `Xvfb :99` launcher (`-nolisten tcp`) + `--wait-ready` startup-race guard. |
 | `bin/vnc-tunnel-helper.sh` | Prints owner SSH tunnel command, validates `0600` password file, initializes hashed VNC password via `x11vnc -storepasswd` without printing it, and checks `ss`/`netstat` for `127.0.0.1`-only binding. |
-| `verify-readonly-pilot.sh` & `test_readonly_pilot.py` | Full offline lint (`bash -n`, `py_compile`, optional `shellcheck`), static systemd/AST audit, and behavioral subprocess test suite. |
+| `verify-readonly-pilot.sh` & `test_readonly_pilot.py` | Full offline lint (`bash -n`, optional `shellcheck`, Python AST check, systemd structural lint), static safety audit, and behavioral subprocess test suite. |
 
 ---
 
@@ -119,36 +122,70 @@ sudo -u surebet-exec env \
     --dry-run-preflight
 ```
 
-### Step 4 — On-Demand `127.0.0.1`-Only Password-Protected VNC (Optional Visual / Manual Login)
+### Step 4 — 1-Command Owner Manual VNC Login (`vnc-login-profile <bookmaker>`)
 
-No `websockify`, `noVNC`, or `tigervnc` is used. Access is strictly owner-only over an SSH local port-forward.
+Each of the 7 bookmakers has a dedicated, persistent, isolated Chromium profile at:
+`/var/lib/surebet-phase-b/profiles/<CanonicalBookmaker>` (`0700 surebet-exec:surebet-exec`, strictly isolated from production `/var/lib/surebet-server` profiles; aliases like `tipsport` or `synottip` normalize automatically to `TipsportSK` / `Synottip`).
 
-1. **Initialize `0600` hashed VNC password (from stdin; never passed on CLI argv, never printed):**
+No `websockify`, `noVNC`, or `tigervnc` is used. Access is strictly owner-only over an SSH local port-forward (`127.0.0.1:5999` ONLY, password-protected `-rfbauth`, fail-closed proxy via `/etc/surebet-phase-b/proxy.json`, CDP port `9299` closed during login).
+
+1. **One-time: initialize `0600` hashed VNC password (read silently from stdin; never passed on argv, never printed/logged):**
    ```bash
-   # Prompts silently or reads one line from stdin -> x11vnc -storepasswd -> 0600 surebet-exec:surebet-exec
    read -r -s -p "VNC password (classic RFB DES uses first 8 chars): " VNC_PW; echo
-   printf '%s\n' "$VNC_PW" | sudo /opt/surebet-phase-b/readonly-pilot/bin/vnc-tunnel-helper.sh init-passwd --from-stdin
+   printf '%s\n' "$VNC_PW" | sudo vnc-login-profile init-passwd --from-stdin
    unset VNC_PW
    ```
-2. **Start on-demand VNC (automatically starts Xvfb `:99` and verifies `127.0.0.1`-only binding):**
+2. **1-command start on `proxmox2` (launches Xvfb `:99` + `127.0.0.1:5999` VNC + proxied Chromium against `/var/lib/surebet-phase-b/profiles/<Bookmaker>` inside `surebet-phase-b.slice`):**
    ```bash
-   sudo /opt/surebet-phase-b/readonly-pilot/bin/vnc-tunnel-helper.sh start
-   sudo /opt/surebet-phase-b/readonly-pilot/bin/vnc-tunnel-helper.sh check-bind
+   sudo vnc-login-profile TipsportSK
    ```
-3. **Open SSH tunnel from owner's workstation (MacBook):**
+   *(Works for any of the 7 bookmakers: `FortunaSK`, `NikeSK`, `Tipos`, `Synottip`, `TipsportSK`, `Stake`, `MonacoBetSK`, or aliases like `tipsport`, `fortuna`, `synottip`. Add `--wait` to auto-stop on `Ctrl+C`.)*
+3. **1-command SSH tunnel from owner's workstation (MacBook):**
    ```bash
-   ssh -N -L 5999:127.0.0.1:5999 proxmox2
+   ssh -L 5999:127.0.0.1:5999 proxmox2
    ```
-   (Loopback-locked equivalent if local `GatewayPorts` is enabled: `ssh -N -L 127.0.0.1:5999:127.0.0.1:5999 proxmox2`.)
-4. **Connect local VNC client to `vnc://127.0.0.1:5999`.**
-5. **Stop VNC + Xvfb immediately after inspection (returns to 0 RAM):**
+   *(Non-interactive equivalent: `ssh -N -L 5999:127.0.0.1:5999 proxmox2`; loopback-exact if local `GatewayPorts` is enabled: `ssh -N -L 127.0.0.1:5999:127.0.0.1:5999 proxmox2`.)*
+4. **Connect local VNC client to `vnc://127.0.0.1:5999`, log in manually, verify the session loads, then close the VNC client.**
+5. **1-command clean teardown (graceful `SIGTERM` flushes cookies/SQLite cleanly -> 0 RAM / 0 processes / port 5999 closed):**
    ```bash
-   sudo /opt/surebet-phase-b/readonly-pilot/bin/vnc-tunnel-helper.sh stop
+   sudo vnc-login-profile stop
    ```
+   *(Disconnecting the VNC client also auto-stops `x11vnc` -> `BindsTo` stops `ro-login@` -> `StopWhenUnneeded=yes` stops `ro-xvfb`, returning to 0 RAM automatically.)*
 
-### Step 5 — One-Command Read-Only Smoke Probe Across All 7 Bookmakers
+*(Lower-level VNC-only inspection without launching a browser remains available via `sudo /opt/surebet-phase-b/readonly-pilot/bin/vnc-tunnel-helper.sh start|check-bind|stop`.)*
 
-Run **strictly 1 bookmaker / 1 tab oneshot at a time** (NEVER concurrent probes on the 6C/6T i5-8500 host; ideally sequenced after `AG-TURBO` CPU relief). Before each bookmaker, check `/proc/pressure/cpu` (`some avg10 < 25.0`, also enforced automatically fail-closed by `phaseb-ro-probe`), and have `AG-OPS` capture before/after zero-impact telemetry:
+### Step 5 — Exact `AG-MAIN` Live Read-Only Test Runbook (7/7 Readiness: `Synottip`, `FortunaSK`, `TipsportSK`)
+
+Run **strictly 1 bookmaker / 1 tab oneshot at a time** (NEVER concurrent probes on the 6C/6T i5-8500 host; ideally sequenced after `AG-TURBO` CPU relief). Before each bookmaker, check `/proc/pressure/cpu` (`some avg10 < 25.0`, also enforced fail-closed by `phaseb-ro-probe` — R19 saw 4× safe exit-11 pre-launch pauses whenever host `avg10 >= 25.0`). Both `phaseb-ro-probe` and `vnc-login-profile` share the non-blocking single-flight `flock` (`/var/lib/surebet-phase-b/locks/phaseb-ro-probe.lock`) and clean only verified-stale `Singleton*` locks without clobbering active sessions.
+
+#### Targeted R20 Verification Wave (`Synottip` -> `FortunaSK` -> `TipsportSK`)
+
+```bash
+# Wait until CPU PSI some avg10 < 25.0 before each probe, and confirm no VNC login session is active:
+sudo vnc-login-profile stop
+cat /proc/pressure/cpu
+
+# 1. SYNOTtip (disaggregated gate detection: header input[type="password"] -> has_login_input=true, gate.blocked=false; real walls/CAPTCHAs still fail closed):
+sudo systemctl start surebet-phase-b-ro-probe@Synottip.service
+sudo systemctl status --no-pager surebet-phase-b-ro-probe@Synottip.service || true
+
+# 2. FortunaSK (main-document-scoped Network.loadingFailed fixes child-iframe ERR_BLOCKED_BY_RESPONSE false positive; probes https://www.ifortuna.sk/stavkovanie):
+cat /proc/pressure/cpu
+sudo systemctl start surebet-phase-b-ro-probe@FortunaSK.service
+sudo systemctl status --no-pager surebet-phase-b-ro-probe@FortunaSK.service || true
+
+# 3. TipsportSK (now runs --headed on Xvfb :99 with persistent profile /var/lib/surebet-phase-b/profiles/TipsportSK):
+cat /proc/pressure/cpu
+sudo systemctl start surebet-phase-b-ro-probe@TipsportSK.service
+sudo systemctl status --no-pager surebet-phase-b-ro-probe@TipsportSK.service || true
+```
+
+**TipsportSK Escalation Path (Zero WAF Bypass, Fail-Closed Proxy Preserved):**
+1. If `TipsportSK` passes on `--headed` + persistent profile (`gate.blocked=false`, `http_status=200`), 7/7 is GREEN!
+2. If `TipsportSK` returns `HTTP 403` (`Tipsport.sk | Chyba`) on a fresh profile, perform the one-time owner manual VNC login (Step 4: `sudo vnc-login-profile TipsportSK` -> `ssh -L 5999:127.0.0.1:5999 proxmox2` -> log in -> `sudo vnc-login-profile stop`), then re-run `sudo systemctl start surebet-phase-b-ro-probe@TipsportSK.service`.
+3. **Upstream Proxy IP Note (`AG-OPS` Forensic Finding):** If `TipsportSK` STILL returns `HTTP 403` (`Tipsport.sk | Chyba`) after `--headed` + manual VNC login over the current shared proxy endpoint (`EP-1`), the cause is upstream proxy IP rejection by TipsportSK (consistent with why prematch disabled `EP-1` for `tipsport`). **NEVER** enable direct fallback (`SUREBET_PHASE_B_ALLOW_DIRECT=0` stays immutable); instead update **ONLY** the `"TipsportSK"` entry in `/etc/surebet-phase-b/proxy.json` (`0600 surebet-exec:surebet-exec`) to an authorized non-blocked SK/CZ residential proxy endpoint, re-run `sudo vnc-login-profile TipsportSK` once, stop VNC, and re-run `surebet-phase-b-ro-probe@TipsportSK.service`.
+
+#### Full 7/7 Sequential Smoke Sweep
 
 ```bash
 for bk in FortunaSK NikeSK Tipos Synottip TipsportSK Stake MonacoBetSK; do
@@ -161,7 +198,9 @@ done
 
 Sanitized `0600` JSON reports and PNG screenshots are written to `/var/lib/surebet-phase-b/reports/ro-probe-<Bookmaker>-<UTC>.{json,png}`.
 
-Direct one-command CLI invocation (runs inside the same `surebet-exec` user, e.g. with `--headed` while watching over SSH-tunneled VNC):
+Direct one-command headless CLI invocation from the host shell (runs inside the same `surebet-exec` user with canonical persistent profile `/var/lib/surebet-phase-b/profiles/MonacoBetSK`):
+
+> **PrivateTmp Note for `--headed` on `:99`:** `surebet-phase-b-ro-xvfb.service` runs with `PrivateTmp=yes`, so `/tmp/.X11-unix/X99` exists **only** inside Xvfb's private `/tmp` mount namespace shared via `JoinsNamespaceOf=surebet-phase-b-ro-xvfb.service`. Therefore, **headed** probes on `:99` MUST run via `sudo systemctl start surebet-phase-b-ro-probe@<Bookmaker>.service` (and manual VNC logins via `sudo vnc-login-profile <Bookmaker>`), while direct host-shell `phaseb-ro-probe` invocations run headless without `DISPLAY`/`--headed`:
 
 ```bash
 sudo -u surebet-exec env \
@@ -169,8 +208,6 @@ sudo -u surebet-exec env \
   PHASE_B_READONLY_ONLY=1 \
   SUREBET_PHASE_B_ALLOW_DIRECT=0 \
   PREFILL_PROXY_FAIL_CLOSED=1 \
-  DISPLAY=:99 \
-  XAUTHORITY=/var/lib/surebet-phase-b/x11/phase-b-ro.xauth \
   PYTHONPATH=/opt/surebet-phase-b/current \
   /usr/bin/python3 /opt/surebet-phase-b/readonly-pilot/bin/phaseb-ro-probe \
     --bookmaker MonacoBetSK \
@@ -178,11 +215,10 @@ sudo -u surebet-exec env \
     --output-dir /var/lib/surebet-phase-b/reports \
     --chrome-bin /usr/bin/chromium \
     --cdp-port 9299 \
-    --user-data-dir /var/lib/surebet-phase-b/profiles/ro-MonacoBetSK \
-    --headed
+    --profiles-root /var/lib/surebet-phase-b/profiles
 ```
 
-> **Access Gate / WAF / CAPTCHA / Login STOP:** If any bookmaker returns Cloudflare WAF, CAPTCHA, HTTP 403/401/407/429, login redirect, or MonacoBet cross-origin iframe mismatch (`FRAME_MISSING`/`FRAME_AMBIGUOUS`), the probe stops fail-closed, records sanitized diagnostics in the JSON report, and NEVER attempts to bypass or click through.
+> **Access Gate / WAF / CAPTCHA / Login STOP:** If any bookmaker returns Cloudflare WAF, CAPTCHA, HTTP 403/401/407/429, genuine blocking login wall / 302 login redirect, maintenance/geo-block, or MonacoBet cross-origin iframe mismatch (`FRAME_MISSING`/`FRAME_AMBIGUOUS`), the probe stops fail-closed, records sanitized diagnostics in the JSON report, and NEVER attempts to bypass or click through.
 
 ### Step 6 — RAM / PSI / Guard STOP Monitoring (`AG-OPS`)
 
@@ -212,6 +248,7 @@ cat /proc/pressure/cpu /proc/pressure/memory
 ```bash
 sudo systemctl stop \
   'surebet-phase-b-ro-probe@*.service' \
+  'surebet-phase-b-ro-login@*.service' \
   surebet-phase-b-ro-vnc.service \
   surebet-phase-b-ro-xvfb.service
 sudo systemctl kill --signal=SIGKILL surebet-phase-b.slice 2>/dev/null || true
@@ -223,22 +260,25 @@ sudo systemctl kill --signal=SIGKILL surebet-phase-b.slice 2>/dev/null || true
 # 1. Stop all read-only pilot units
 sudo systemctl stop \
   'surebet-phase-b-ro-probe@*.service' \
+  'surebet-phase-b-ro-login@*.service' \
   surebet-phase-b-ro-vnc.service \
   surebet-phase-b-ro-xvfb.service 2>/dev/null || true
 
 # 2. Remove read-only pilot systemd units (keep surebet-phase-b.slice if baseline Phase B uses it, or remove too)
 sudo rm -f \
   /etc/systemd/system/surebet-phase-b-ro-probe@.service \
+  /etc/systemd/system/surebet-phase-b-ro-login@.service \
   /etc/systemd/system/surebet-phase-b-ro-vnc.service \
-  /etc/systemd/system/surebet-phase-b-ro-xvfb.service
+  /etc/systemd/system/surebet-phase-b-ro-xvfb.service \
+  /usr/local/bin/vnc-login-profile
 sudo systemctl daemon-reload
 
-# 3. Remove read-only pilot scripts, env, VNC password, and sanitized reports (never touches surebet-server)
+# 3. Remove read-only pilot scripts, env, VNC password, sanitized reports, and persistent profiles (never touches surebet-server)
 sudo rm -rf /opt/surebet-phase-b/readonly-pilot
 sudo rm -f /etc/surebet-phase-b/readonly-pilot.env \
            /var/lib/surebet-phase-b/vnc/phase-b-ro.passwd \
            /var/lib/surebet-phase-b/x11/phase-b-ro.xauth
-sudo rm -rf /var/lib/surebet-phase-b/reports /var/lib/surebet-phase-b/profiles/ro-*
+sudo rm -rf /var/lib/surebet-phase-b/reports /var/lib/surebet-phase-b/profiles/*
 ```
 
 ---
@@ -249,6 +289,6 @@ sudo rm -rf /var/lib/surebet-phase-b/reports /var/lib/surebet-phase-b/profiles/r
 # Standalone Read-Only Pilot verifier:
 bash deploy/phase-b/readonly-pilot/verify-readonly-pilot.sh
 
-# Full Phase B baseline verifier (keeps all 31 baseline assertions green):
+# Full Phase B baseline verifier (keeps all 36 baseline offline assertions + systemd/shell lint green):
 bash deploy/phase-b/verify-offline.sh
 ```
