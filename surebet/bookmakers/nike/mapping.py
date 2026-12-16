@@ -8,8 +8,9 @@ from datetime import datetime
 from typing import Iterable
 
 from ...ingestion.contract import (BTTS, CLOSED, COMBO, DOUBLE_CHANCE, DRAW_NO_BET, HANDICAP, MARGIN, MATCH,
-                                   NOT_APPLICABLE, OPEN, OVERTIME, RANGE, REGULATION, SUSPENDED, TOTALS, WINNER,
-                                   ContractError, Fixture, Market, Selection, Semantics, interval_role, valid_price)
+                                   NOT_APPLICABLE, ODD_EVEN, OPEN, OVERTIME, RANGE, REGULATION, SUSPENDED, TOTALS,
+                                   WINNER, ContractError, Fixture, Market, Selection, Semantics, interval_role,
+                                   valid_price)
 from ...ingestion.deeplink import validate_bookmaker_url
 from ...ingestion.freshness import DEFAULT_PREMATCH_POLICY, PrematchFreshnessPolicy
 
@@ -41,6 +42,7 @@ _DOUBLE = {"52": "1X", "51": "12", "53": "X2"}
 _TEAMS = {"49": "home", "50": "away"}
 _TOTAL = {"49": "under", "50": "over"}
 _GOAL = {"49": "yes", "50": "no"}
+_ODD_EVEN = {"49": "even", "50": "odd"}    # 49='pár' (vrátane 0:0) -> even, 50='nepár' -> odd
 _HTFT_ROLES = {
     "49": "home+home", "50": "home+draw", "51": "home+away",
     "52": "draw+home", "53": "draw+draw", "54": "draw+away",
@@ -146,6 +148,16 @@ RULES = {
     "3732": Rule(MARGIN, _MARGIN_ROLES,
                  f"{PLAN2026} §15.1; prematch.json.gz (max |ΔP| = 0,017 proti 361); víťazný rozdiel v zápase",
                  unit="goals"),
+    # Párny/nepárny súčet gólov: overené na prematch.json.gz (4/4 zápasy, 49='pár' vrátane 0:0, 50='nepár').
+    "127": Rule(ODD_EVEN, _ODD_EVEN,
+                f"{PLAN2026} §15.1; prematch.json.gz (4/4 zápasy, 49='pár', 50='nepár'); súčet gólov v zápase",
+                unit="goals"),
+    "170": Rule(ODD_EVEN, _ODD_EVEN,
+                f"{PLAN2026} §15.1; prematch.json.gz (4/4 zápasy, 49='pár', 50='nepár'); 1. polčas súčet gólov",
+                "half1", unit="goals"),
+    "171": Rule(ODD_EVEN, _ODD_EVEN,
+                f"{PLAN2026} §15.1; prematch.json.gz (4/4 zápasy, 49='pár', 50='nepár'); 2. polčas súčet gólov",
+                "half2", unit="goals"),
 }
 
 # Pravidlo pre iný šport než futbal: kľúč (scanner šport, natívny typ). Dôkaz vždy láme pravidlá
@@ -272,9 +284,18 @@ SPORT_RULES: dict[tuple[str, str], Rule] = {
     ("volleyball", "3140"): Rule(HANDICAP, _TEAMS, _ev("§14.3", "Prvý set - handicap body", "1. set (bez vplyvu zlatého setu); betParams a opačné čiary účastníkov; jednotka body"), "set1", scope=NOT_APPLICABLE, unit="points", half_only=True),
     # Stolný tenis (61).
     ("tabletennis", "2782"): Rule(WINNER, _TEAMS, _ev(_NA_WIN, "Víťaz zápasu", "zápas"), scope=NOT_APPLICABLE, half_only=True),
-    # E-športy (174 CS2, 175 Dota 2, 176 LoL/Valorant): len 2-cestný víťaz zápasu, mapy ostávajú bez sémantiky.
+    # E-športy (174 CS2, 175 Dota 2, 176 LoL/Valorant): víťaz zápasu, víťaz 1.–3. mapy, počet máp a handicap máp
+    # (overené na pasívnych vzorkách; presné skóre máp 11494/11505 a kolá/killy ostávajú bez sémantiky).
     ("esports", "11486"): Rule(WINNER, _TEAMS, _ev(_NA_WIN, "Víťaz zápasu", "CS2 zápas (sportId 174)"), scope=NOT_APPLICABLE, half_only=True, exact_header="víťaz zápasu"),
+    ("esports", "11493"): Rule(TOTALS, _TOTAL, _ev("§15.1", "Počet máp", "CS2 počet máp v zápase (sportId 174); polová čiara"), scope=NOT_APPLICABLE, unit="maps", half_only=True, exact_header="počet máp"),
+    ("esports", "11495"): Rule(WINNER, _TEAMS, _ev(_NA_SET, "1.mapa - Víťaz", "CS2 1. mapa víťaz (sportId 174)"), "map1", scope=NOT_APPLICABLE, half_only=True, exact_header="1.mapa - víťaz"),
+    ("esports", "11496"): Rule(WINNER, _TEAMS, _ev(_NA_SET, "2.mapa - Víťaz", "CS2 2. mapa víťaz (sportId 174)"), "map2", scope=NOT_APPLICABLE, half_only=True, exact_header="2.mapa - víťaz"),
+    ("esports", "11497"): Rule(WINNER, _TEAMS, _ev(_NA_SET, "3.mapa - Víťaz", "CS2 3. mapa víťaz (sportId 174)"), "map3", scope=NOT_APPLICABLE, half_only=True, exact_header="3.mapa - víťaz"),
     ("esports", "11502"): Rule(WINNER, _TEAMS, _ev(_NA_WIN, "Víťaz zápasu", "Dota 2 zápas (sportId 175)"), scope=NOT_APPLICABLE, half_only=True, exact_header="víťaz zápasu"),
+    ("esports", "11503"): Rule(HANDICAP, _TEAMS, _ev("§14.3", "Handicap mapy", "Dota 2 handicap máp v zápase (sportId 175); polová čiara, opačné čiary účastníkov"), scope=NOT_APPLICABLE, unit="maps", half_only=True, exact_header="handicap mapy"),
+    ("esports", "11504"): Rule(TOTALS, _TOTAL, _ev("§15.1", "Počet máp", "Dota 2 počet máp v zápase (sportId 175); polová čiara"), scope=NOT_APPLICABLE, unit="maps", half_only=True, exact_header="počet máp"),
+    ("esports", "12024"): Rule(WINNER, _TEAMS, _ev(_NA_SET, "1.mapa - Víťaz", "Dota 2 1. mapa víťaz (sportId 175)"), "map1", scope=NOT_APPLICABLE, half_only=True, exact_header="1.mapa - víťaz"),
+    ("esports", "12025"): Rule(WINNER, _TEAMS, _ev(_NA_SET, "2.mapa - Víťaz", "Dota 2 2. mapa víťaz (sportId 175)"), "map2", scope=NOT_APPLICABLE, half_only=True, exact_header="2.mapa - víťaz"),
     ("esports", "11506"): Rule(WINNER, _TEAMS, _ev(_NA_WIN, "Víťaz zápasu", "e-šport zápas (sportId 176)"), scope=NOT_APPLICABLE, half_only=True, exact_header="víťaz zápasu"),
 }
 _TEAM_TOTAL_TYPES = {tid for (_, tid), rule in SPORT_RULES.items() if rule.side}
@@ -603,6 +624,10 @@ def _semantics(rule: Rule, codes: dict[str, Selection], params, teams: tuple[str
         return None, {}
     elif family == BTTS and (_ws(codes["49"].name), _ws(codes["50"].name)) != ("áno", "nie"):
         return None, {}
+    elif family == ODD_EVEN:
+        if (_ws(codes["49"].name).casefold(), _ws(codes["50"].name).casefold()) != ("pár", "nepár"):
+            return None, {}
+        unit, side = (rule.unit or "goals"), rule.side
     # Mená dvojtipov sa dokazujú len pri klasifikovanom dvojtipe: kompletná sada vždy,
     # „partial“ len ak je trojica plná (inak idú ako surové neklasifikované výbery, meno je ich vlastné).
     if rule.double is True or (rule.double == "partial" and set(_DOUBLE) <= codes.keys()):

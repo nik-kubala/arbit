@@ -310,7 +310,7 @@ def test_semantics_rules():
         got = m.semantics
         if want.family == "combo":               # pravidlo nesie časti bez čiary; trh čiaru a počet kombinácií
             got = replace(got, way=0, parts=tuple(replace(p, line=None) for p in got.parts))
-        assert replace(got, line=None) == want, (key, m.semantics)
+        assert (got == want if want.line is not None else replace(got, line=None) == want), (key, m.semantics)
         roles = [s.role for s in m.selections]
         if want.family in ("margin", "range"):
             # intervalové trhy: jediné bez roly je reziduálne „iný“; ostatné role sú platné intervaly
@@ -2979,7 +2979,7 @@ def test_wave1_expanded_classification_and_settlement_safeguards():
     """Wave 1: 4 nové pravidlá s doloženou sémantikou (28/57, 5/755, 5/756, 43/692) + zachovanie zamietnutia
     nejednoznačných typov (basketbal 46, 319; tenis/volejbal 12; futbal 54)."""
     from ...ingestion import semantics as sem
-    assert len(mapping.RULES) == 160
+    assert len(mapping.RULES) == 194
 
     # 1. Futbal 57: Oba tímy skórujú v 1. polčase / 2. polčase -> x:1h_btts&2h_btts
     soccer = dict(recorded())["events_28.json.gz"]
@@ -3421,6 +3421,148 @@ def test_fuzz_tipos_parser_and_pb_regressions():
     fx_bool = mapping.prematch("28", path, {"Id": 1, "Name": "A - B", "Date": {"Value": True}},
                                confirmed_at=CAPTURE_AT, max_age=300.0, observed_at=CAPTURE_AT)
     assert fx_bool.start is None
+
+
+def test_wave2b_oddeven_and_corners():
+    """Wave 2B: Tipos odd_even (naprieč športmi bez hokej 103 a bez basketbal 2H/Q4) + futbalové rohy
+    (209/211/212/213/214/215/216/217/219/220/221/222/223/321/519/520) – polarita, znamienko AH,
+    .5/.0/.25/.75 čiary, izolácia rohov od gólov a completed=='unverified' v settlement_tiers."""
+    from ... import arbitrage as arb
+    from ...ingestion import semantics as ing_sem
+    from ...settlement_tiers import _proof, settlement_tiers
+
+    def _sem_dict(s: Semantics) -> dict:
+        return {k: getattr(s, k) for k in Semantics.__dataclass_fields__}
+
+    def _full_leg(bk: str, tid: str, mname: str, sname: str, out: str, s: Semantics) -> dict:
+        return {
+            "bookmaker": bk, "source": "prematch", "family": bk, "type_id": tid,
+            "fixture": f"f_{bk}", "market_id": f"m_{bk}", "selection_id": f"s_{bk}_{out}",
+            "event_name": "Domáci - Hostia", "market_name": mname, "selection_name": sname,
+            "outcome": out, "semantics": _sem_dict(s),
+        }
+
+    recs = dict(recorded())
+
+    # 1. ODD_EVEN na reálnych záznamoch naprieč športmi + prísna polarita (Nepár == odd, Pár == even)
+    oe_checks = [
+        ("events_28.json.gz", "28", "soccer", "33", "oddeven"),
+        ("events_28.json.gz", "28", "soccer", "34", "home_oddeven"),
+        ("events_28.json.gz", "28", "soccer", "35", "away_oddeven"),
+        ("events_28.json.gz", "28", "soccer", "73", "1h_oddeven"),
+        ("events_28.json.gz", "28", "soccer", "93", "2h_oddeven"),
+        ("events_28.json.gz", "28", "soccer", "216", "corners_oddeven"),
+        ("events_28.json.gz", "28", "soccer", "223", "1h_corners_oddeven"),
+        ("events_31.json.gz", "31", "icehockey", "33", "rt_oddeven"),
+        ("events_31.json.gz", "31", "icehockey", "116", "p1_oddeven"),
+        ("events_5.json.gz", "5", "basketball", "73", "1h_pts_oddeven"),
+        ("events_5.json.gz", "5", "basketball", "193", "q1_pts_oddeven"),
+        ("live_1.json.gz", "5", "basketball", "33", "rt_pts_oddeven"),
+        ("events_54.json.gz", "54", "handball", "33", "rt_oddeven"),
+        ("events_54.json.gz", "54", "handball", "73", "1h_oddeven"),
+        ("events_54.json.gz", "54", "handball", "93", "2h_oddeven"),
+        ("events_2.json.gz", "2", "tennis", "174", "games_oddeven"),
+        ("hub_stream.json.gz", "2", "tennis", "347", "set1_games_oddeven"),
+        ("events_41.json.gz", "41", "volleyball", "33", "pts_oddeven"),
+        ("events_41.json.gz", "41", "volleyball", "267", "set1_pts_oddeven"),
+        ("events_43.json.gz", "43", "tabletennis", "278", "set1_pts_oddeven"),
+    ]
+    for fname, sid, sp, tid, want_key in oe_checks:
+        ms = [m for fx in recs[fname] if fx.sport_raw == sid for m in fx.markets if m.type_id == tid]
+        assert ms and all(m.semantics is not None for m in ms), (fname, sid, tid)
+        keys = {ing_sem.engine_market(sp, m.semantics)[0] for m in ms}
+        assert want_key in keys and None not in keys, (fname, sid, tid, keys)
+        for m in ms:
+            assert {s.name: s.role for s in m.selections} == {"Nepár": "odd", "Pár": "even"}, (tid, m.selections)
+        m0 = next(m for m in ms if ing_sem.engine_market(sp, m.semantics)[0] == want_key)
+        l_a = _full_leg("Tipos", tid, m0.name, "Nepár", "odd", m0.semantics)
+        l_b = _full_leg("FortunaSK", "x", m0.name, "Párny", "even", m0.semantics)
+        assert _proof(sp, l_a) is None and settlement_tiers(sp, want_key, [l_a, l_b])["completed"] == "unverified"
+
+    # 2. Negatívne OT-ambiguity strážne kontroly: hokej OT+SO 103, basketbal 2H 93, basketbal Q4 193
+    hk103 = [m for fx in recs["events_31.json.gz"] for m in fx.markets if m.type_id == "103"]
+    assert hk103 and all(m.semantics is None and m.note == mapping.KNOWN_UNMAPPED["103"] for m in hk103)
+    bb93 = [m for fx in recs["events_5.json.gz"] for m in fx.markets if m.type_id == "93"]
+    assert bb93 and all(m.semantics is None and m.note == mapping.SPORT_UNMAPPED[("5", "93")] for m in bb93)
+    q4_sem, q4_roles, q4_note = mapping.classify(
+        "5", "193", "4. štvrtina - Nepár/Pár (počet bodov)",
+        [{"TipID": "1", "Name": "Nepár"}, {"TipID": "2", "Name": "Pár"}], "A", "B",
+    )
+    assert q4_sem is None and q4_roles == {} and "predĺženia" in (q4_note or "")
+
+    # 3. Futbalové rohy: všetkých 14 ne-OE rohových typov v events_28.json.gz + .5/.0/.25/.75 čiary + znamienko AH
+    soc = recs["events_28.json.gz"]
+    corner_checks = [
+        ("209", "corners_eh_0.0"), ("211", "corners_ah_-1.5"), ("212", "corners_totals_8.5"),
+        ("213", "corners_range"), ("214", "home_corners_range"), ("215", "away_corners_range"),
+        ("217", "1h_corners_eh_0.0"), ("219", "1h_corners_totals_4.5"),
+        ("220", "home_1h_corners_range"), ("221", "away_1h_corners_range"),
+        ("222", "1h_corners_range"), ("321", "1h_corners_ah_-0.5"),
+        ("519", "home_corners_totals_4.5"), ("520", "away_corners_totals_3.5"),
+    ]
+    for tid, sample_key in corner_checks:
+        ms = [m for fx in soc for m in fx.markets if m.type_id == tid]
+        assert ms and all(m.semantics is not None for m in ms), (tid, len(ms))
+        keys = {ing_sem.engine_market("soccer", m.semantics)[0] for m in ms}
+        assert sample_key in keys and None not in keys, (tid, keys)
+        m0 = next(m for m in ms if ing_sem.engine_market("soccer", m.semantics)[0] == sample_key)
+        s0, s1 = m0.selections[0], m0.selections[1]
+        l_a = _full_leg("Tipos", tid, m0.name, s0.name, s0.role, m0.semantics)
+        l_b = _full_leg("FortunaSK", "x", m0.name, s1.name, s1.role, m0.semantics)
+        assert _proof("soccer", l_a) is None and settlement_tiers("soccer", sample_key, [l_a, l_b])["completed"] == "unverified"
+
+    # Kontrola znamienka AH rohov: Bosna vs Rumunsko 209 '1'=1.48 == 211 Tím 1 (-0.5)=1.48 (domáci -0.5)
+    bosna = next(fx for fx in soc if fx.home == "Bosna a Hercegovina")
+    m211_m05 = next(m for m in bosna.markets if m.type_id == "211" and m.semantics and m.semantics.line == -0.5)
+    assert {s.role: s.price for s in m211_m05.selections} == {"home": 1.48, "away": 2.34}
+
+    # .5 / .0 / .25 / .75 čiary pre 212 (totals) a 211 (AH) + odmietnutie nezrkadlovej čiary a cudzieho športu
+    for line_str, want_t, want_h in (
+        ("9.5", "corners_totals_9.5", "corners_ah_-9.5"),
+        ("9.0", "corners_totals_9.0", "corners_ah_-9.0"),
+        ("9.25", "corners_totals_9.25", "corners_ah_-9.25"),
+        ("9.75", "corners_totals_9.75", "corners_ah_-9.75"),
+    ):
+        st, _, _ = mapping.classify("28", "212", "Počet rohov",
+                                    [{"TipID": "1", "Name": f"Pod ({line_str})"}, {"TipID": "2", "Name": f"Nad ({line_str})"}],
+                                    "A", "B")
+        sh, _, _ = mapping.classify("28", "211", "Rohy - Handicap",
+                                    [{"TipID": "1", "Name": f"Tím 1 (-{line_str})"}, {"TipID": "2", "Name": f"Tím 2 (+{line_str})"}],
+                                    "A", "B")
+        assert ing_sem.engine_market("soccer", st) == (want_t, None)
+        assert ing_sem.engine_market("soccer", sh) == (want_h, None)
+    assert mapping.classify("31", "212", "Počet rohov",
+                            [{"TipID": "1", "Name": "Pod (9.5)"}, {"TipID": "2", "Name": "Nad (9.5)"}],
+                            "A", "B")[0] is None
+    assert mapping.classify("28", "211", "Rohy - Handicap",
+                            [{"TipID": "1", "Name": "Tím 1 (-1.5)"}, {"TipID": "2", "Name": "Tím 2 (-1.5)"}],
+                            "A", "B")[0] is None
+    # Karty a 5/10/15-min okná rohov musia ostať bez sémantiky
+    for bad_tid in ("443", "445", "2465", "529", "604", "605", "1344", "1345", "210", "2434"):
+        assert all(m.semantics is None for fxs in recs.values() for fx in fxs for m in fx.markets if m.type_id == bad_tid), bad_tid
+
+    # 4. Arbitrážna izolácia (rohy vs góly -> []) + pozitívny arb pre rohy a odd_even
+    ev_mix = arb.Event(
+        id="e_mix", sport="soccer", league="L", home="A", away="B", start=CAPTURE_AT + 3600,
+        markets={
+            "corners_totals_9.5": {"over": [arb.Quote("Tipos", 2.5)]},
+            "totals_9.5": {"under": [arb.Quote("FortunaSK", 2.5)]},
+            "corners_ah_-1.5": {"home": [arb.Quote("Tipos", 2.5)]},
+            "ah_-1.5": {"away": [arb.Quote("FortunaSK", 2.5)]},
+            "corners_oddeven": {"odd": [arb.Quote("Tipos", 2.5)]},
+            "oddeven": {"even": [arb.Quote("FortunaSK", 2.5)]},
+        },
+    )
+    assert arb.find_surebets([ev_mix]) == []
+    ev_ok = arb.Event(
+        id="e_ok", sport="soccer", league="L", home="A", away="B", start=CAPTURE_AT + 3600,
+        markets={
+            "corners_totals_9.5": {"over": [arb.Quote("Tipos", 2.15)], "under": [arb.Quote("FortunaSK", 2.15)]},
+            "corners_ah_-1.5": {"home": [arb.Quote("Tipos", 2.15)], "away": [arb.Quote("FortunaSK", 2.15)]},
+            "oddeven": {"odd": [arb.Quote("Tipos", 2.15)], "even": [arb.Quote("FortunaSK", 2.15)]},
+        },
+    )
+    assert {sb.market for sb in arb.find_surebets([ev_ok])} == {"corners_totals_9.5", "corners_ah_-1.5", "oddeven"}
 
 
 def run() -> None:

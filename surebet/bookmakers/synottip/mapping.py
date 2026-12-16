@@ -23,8 +23,9 @@ from datetime import datetime
 from typing import Any, Iterable, Mapping
 
 from ...ingestion.contract import (BTTS, CLOSED, COMBO, DOUBLE_CHANCE, DRAW_NO_BET, HANDICAP, MARGIN, MATCH,
-                                   NOT_APPLICABLE, OPEN, OVERTIME, RANGE, REGULATION, SUSPENDED, TOTALS, WINNER,
-                                   ContractError, Fixture, Market, Selection, Semantics, interval_role, valid_price)
+                                   NOT_APPLICABLE, ODD_EVEN, OPEN, OVERTIME, RANGE, REGULATION, SUSPENDED, TOTALS,
+                                   WINNER, ContractError, Fixture, Market, Selection, Semantics, interval_role,
+                                   valid_price)
 
 # Ľudské meno športu z katalógu (GetWebStandardCategories aj LIVE index menujú rovnako) -> šport scannera.
 # „E-športy“ = skutočné e-športové zápasy (30. 11. 2026: Counter-Strike, Overwatch; Fortuna aj Niké dávajú CS pod
@@ -82,6 +83,7 @@ _1X2 = {"1": "home", "0": "draw", "2": "away"}        # synottip label remízy j
 _12 = {"1": "home", "2": "away"}
 _DC = {"10": "1X", "02": "X2", "12": "12"}            # synottip dvojtip: 10/02/12 (nie Tipos 1x/x2)
 _YN = {"áno": "yes", "nie": "no"}
+_OE = {"nepár": "odd", "pár": "even"}                 # sondy: presné slovenské labely Nepár=odd, Pár=even
 _W3 = {"tím 1": "home", "remíza": "draw", "tím 2": "away"}   # slovné strany: EH aj tokeny kombinácií
 _OU_RE = re.compile(r"^(pod|nad) \(([+-]?\d+(?:\.\d+)?)\)$")      # „Pod (2.5)“ / „Nad (2.5)“
 _HC_RE = re.compile(r"^tím ([12]) \(([+-]?\d+(?:\.\d+)?)\)$")    # „Tím 1 (-1.5)“ / „Tím 2 (+1.5)“
@@ -219,6 +221,11 @@ RULES: dict[tuple[str, str], Rule] = {
                          period="half1", unit="goals"),
     ("Futbal", "92"): _r(RANGE, 1, E_PROBE, "2. polčas - presný počet gólov", shape=INTERVALS,
                          period="half2", unit="goals"),
+    ("Futbal", "33"): _r(ODD_EVEN, 2, E_PROBE, "nepár/pár (počet gólov)", _OE, unit="goals"),
+    ("Futbal", "34"): _r(ODD_EVEN, 2, E_PROBE, "{home} nepár/pár (počet gólov)", _OE, unit="goals", side="home"),
+    ("Futbal", "35"): _r(ODD_EVEN, 2, E_PROBE, "{away} nepár/pár (počet gólov)", _OE, unit="goals", side="away"),
+    ("Futbal", "73"): _r(ODD_EVEN, 2, E_PROBE, "1. polčas - nepár/pár (počet gólov)", _OE, period="half1", unit="goals"),
+    ("Futbal", "93"): _r(ODD_EVEN, 2, E_PROBE, "2. polčas - nepár/pár (počet gólov)", _OE, period="half2", unit="goals"),
     # --- Hokej: riadny čas 60 min + 1.-3. tretina (bez OT/SO 101/102!) ---
     ("Hokej", "19"): _r(WINNER, 3, f"{E_REG}; záznam: Zápas 1/0/2 (tri výsledky, lebo remíza po 60 min)", "zápas", _1X2),
     ("Hokej", "24"): _r(HANDICAP, 2, f"{E_HC} (hokej: góly, 60 min)", "handicap", shape=LINES, unit="goals"),
@@ -264,6 +271,9 @@ RULES: dict[tuple[str, str], Rule] = {
                          period="period3", unit="goals", side="home"),
     ("Hokej", "442"): _r(TOTALS, 2, E_PROBE, "3. tretina - {away} počet gólov", shape=OVER_UNDER,
                          period="period3", unit="goals", side="away"),
+    ("Hokej", "33"): _r(ODD_EVEN, 2, E_PROBE, "nepár/pár (počet gólov)", _OE, unit="goals"),
+    ("Hokej", "116"): _r(ODD_EVEN, 2, E_PROBE, "{p}. tretina - nepár/pár (počet gólov)", _OE,
+                         period="period{p}", unit="goals", periods=(1, 2, 3)),
     # --- Basketbal: výslovné OT zápasu (13/182/183/184/185) + jednoznačný 1H a Q1-Q3 (BEZ 2H a Q4!) ---
     ("Basketbal", "19"): _r(WINNER, 3, f"{E_REG}; basketbal: remíza po predĺžení nie je možná, „Zápas“ je 40 min",
                             "zápas", _1X2),
@@ -304,6 +314,12 @@ RULES: dict[tuple[str, str], Rule] = {
                              period="quarter2", unit="points"),
     ("Basketbal", "245"): _r(TOTALS, 2, E_PROBE, "3. štvrtina - počet bodov", shape=OVER_UNDER,
                              period="quarter3", unit="points"),
+    ("Basketbal", "186"): _r(ODD_EVEN, 2, f"{E_OT}; {E_PROBE}", "nepár/pár - počet bodov (vrátane predĺženia)", _OE,
+                             scope=OVERTIME, unit="points"),
+    ("Basketbal", "73"): _r(ODD_EVEN, 2, E_PROBE, "1. polčas - nepár/pár (počet bodov)", _OE,
+                            period="half1", unit="points"),
+    ("Basketbal", "193"): _r(ODD_EVEN, 2, E_PROBE, "{p}. štvrtina - nepár/pár (počet bodov)", _OE,
+                             period="quarter{p}", unit="points", periods=(1, 2, 3)),
     # --- Hádzaná ---
     ("Hádzaná", "19"): _r(WINNER, 3, f"{E_REG}; hádzaná: riadny čas", "zápas", _1X2),
     ("Hádzaná", "24"): _r(HANDICAP, 2, f"{E_HC} (hádzaná: góly)", "handicap", shape=LINES, unit="goals"),
@@ -326,6 +342,7 @@ RULES: dict[tuple[str, str], Rule] = {
     ("Tenis", "175"): _r(HANDICAP, 2, E_PROBE, "1. set - gemy handicap", shape=LINES,
                          period="set1", scope=NOT_APPLICABLE, unit="games"),
     ("Tenis", "350"): _r(TOTALS, 2, E_PROBE, "počet setov", shape=OVER_UNDER, scope=NOT_APPLICABLE, unit="sets"),
+    ("Tenis", "174"): _r(ODD_EVEN, 2, E_PROBE, "gemy - nepár/pár", _OE, scope=NOT_APPLICABLE, unit="games"),
     # --- Volejbal & Stolný tenis ---
     ("Volejbal", "2"): _r(WINNER, 2, f"{E_2WAY}; víťaz zápasu po setoch", "víťaz zápasu", _12, scope=NOT_APPLICABLE),
     ("Stolný tenis", "2"): _r(WINNER, 2, f"{E_2WAY}; víťaz zápasu po setoch", "víťaz zápasu", _12, scope=NOT_APPLICABLE),
@@ -336,6 +353,7 @@ SPORT_UNMAPPED: dict[tuple[str, str], str] = {
     ("Basketbal", "83"): _BB_Q4_NOTE,
     ("Basketbal", "85"): _BB_Q4_NOTE,
     ("Basketbal", "89"): _BB_Q4_NOTE,
+    ("Basketbal", "93"): _BB_Q4_NOTE,
     ("Basketbal", "192"): _BB_Q4_NOTE,
     ("Basketbal", "246"): _BB_Q4_NOTE,
 }
@@ -348,9 +366,9 @@ KNOWN_UNMAPPED: dict[str, str] = {
     "443": "karty (ŽK=1, ŽK/ČK=2, ČK=2 podle HP čl. 14.17): scanner karty neporovnáva",
     "445": "karty (ŽK=1, ŽK/ČK=2, ČK=2 podle HP čl. 14.17): scanner karty neporovnáva",
     "2465": "karty - handicap (HP čl. 14.17): scanner karty neporovnáva",
-    "209": "rohy: scanner neporovnáva",
-    "212": "rohy: scanner neporovnáva",
-    "211": "rohy - handicap: scanner neporovnáva",
+    "209": "rohy: neoverené bez sondy (chýba vzorka natívnych výberov)",
+    "212": "rohy: neoverené bez sondy (chýba vzorka natívnych výberov)",
+    "211": "rohy - handicap: neoverené bez sondy (chýba vzorka natívnych výberov)",
     "53": "kombinácia s dvojtipom – scanner dvojtip v súčine výsledkov neporovnáva",
     "54": "kombinácia s dvojtipom – scanner dvojtip v súčine výsledkov neporovnáva",
     "246": "kombinácia s dvojtipom – scanner dvojtip v súčine výsledkov neporovnáva",
@@ -359,6 +377,7 @@ KNOWN_UNMAPPED: dict[str, str] = {
     "483": "kombinácia s dvojtipom – scanner dvojtip v súčine výsledkov neporovnáva",
     "101": "handicap vrátane predĺženia a nájazdov: či sa nájazdový gól počíta do náskoku HP nedoložuje",
     "102": "počet gólov vrátane predĺženia a nájazdov: či sa nájazdový gól počíta do počtu HP nedoložuje",
+    "103": "nepár/pár vrátane predĺženia a nájazdov: či sa nájazdový gól počíta do párnosti HP nedoložuje",
     "55": "multigóly: pásma sa prekrývajú (1-2, 1-3, 2-3…) – nie sú rozkladom jedného počtu, scanner neporovnáva",
     "192": _BB_Q4_NOTE,
     "196": "body - handicap (volejbal/stolný tenis): neoverené bez sondy",

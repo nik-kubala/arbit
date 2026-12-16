@@ -99,7 +99,19 @@ EXPECTED_EXTRA: dict[str, set[str]] = {
                                "home_1h_totals_2.5", "home_2h_totals_0.5", "home_2h_totals_1.5", "home_2h_totals_2.5",
                                "totals_2.0", "totals_3.0", "totals_4.0", "totals_5.0", "totals_6.0",
                                "1h_dc", "1h_dnb", "1h_range", "2h_dc", "2h_dnb", "2h_range", "away_range", "home_range",
-                               "margin", "range"},
+                               "margin", "range",
+                               "oddeven", "home_oddeven", "away_oddeven", "1h_oddeven",
+                               "corners_totals_7.5", "corners_totals_8.5", "corners_totals_9.5",
+                               "corners_totals_10.5", "corners_totals_11.5",
+                               "1h_corners_totals_3.5", "1h_corners_totals_4.5", "1h_corners_totals_5.5",
+                               "home_corners_totals_2.5", "home_corners_totals_3.5", "home_corners_totals_4.5",
+                               "home_corners_totals_5.5", "home_corners_totals_6.5",
+                               "away_corners_totals_2.5", "away_corners_totals_3.5", "away_corners_totals_4.5",
+                               "away_corners_totals_5.5", "away_corners_totals_6.5",
+                               "corners_ah_-0.5", "corners_ah_+0.5", "corners_ah_+1.5",
+                               "corners_eh_0.0", "1h_corners_eh_0.0",
+                               "corners_range", "home_corners_range", "away_corners_range",
+                               "home_1h_corners_range", "away_1h_corners_range"},
     "detail_1xn-022.json": {"ah_+1.5", "ah_+2.5", "ah_+3.5", "ah_+4.5", "ah_-1.5", "away_p1_totals_0.5", "away_p1_totals_1.5",
                                "away_p1_totals_2.5", "away_p1_totals_3.5", "away_rt_totals_1.5", "away_rt_totals_2.5",
                                "away_rt_totals_3.5", "away_rt_totals_4.5", "away_rt_totals_5.5", "away_totals_2.5",
@@ -111,7 +123,7 @@ EXPECTED_EXTRA: dict[str, set[str]] = {
                                "p3_h2h", "p3_totals_1.5", "rt_ah_+0.5", "rt_ah_+1.5", "rt_ah_+2.5", "rt_ah_+3.5", "rt_ah_+4.5",
                                "rt_ah_-0.5", "rt_ah_-1.5", "rt_btts", "rt_totals_10.5", "rt_totals_6.0", "rt_totals_7.0",
                                "dnb", "p1_dc", "p1_dnb", "p2_dc", "p2_dnb", "p3_dc", "p3_dnb", "rt_margin",
-                               "x:h2h_regtime&rt_totals_5.5"},
+                               "rt_oddeven", "x:h2h_regtime&rt_totals_5.5"},
     "detail_1xn-027.json": {"1h_ah_+0.5", "1h_ah_-0.5", "1h_ah_0.0", "1h_btts", "1h_eh_+1.0", "1h_eh_-1.0", "1h_eh_-2.0",
                                "1h_totals_1.0", "1h_totals_2.0", "2h_btts", "2h_h2h", "2h_totals_0.5", "2h_totals_1.0",
                                "2h_totals_1.5", "2h_totals_2.0", "2h_totals_2.5", "ah_+1.0", "ah_-1.0", "ah_-2.0", "ah_0.0",
@@ -122,9 +134,15 @@ EXPECTED_EXTRA: dict[str, set[str]] = {
                                "1h_dc", "1h_dnb", "1h_range", "2h_dc", "2h_dnb", "2h_range", "away_range", "home_range",
                                "margin", "range", "x:1h_btts&2h_btts", "x:1h_h2h&1h_btts", "x:1h_h2h&h2h",
                                "x:h2h&btts", "x:h2h&totals_1.5", "x:h2h&totals_2.5", "x:h2h&totals_3.5",
-                               "x:h2h&totals_4.5", "x:totals_2.5&btts"},
+                               "x:h2h&totals_4.5", "x:totals_2.5&btts",
+                               "corners_totals_6.5", "corners_totals_7.5", "corners_totals_8.5",
+                               "corners_totals_9.5", "corners_totals_10.5",
+                               "1h_corners_totals_3.5", "1h_corners_totals_4.5", "1h_corners_totals_5.5",
+                               "corners_eh_0.0", "1h_corners_eh_0.0",
+                               "corners_range", "home_corners_range", "away_corners_range",
+                               "1h_corners_range", "home_1h_corners_range", "away_1h_corners_range"},
     "detail_live_1xn-28z.json": {"ah_+1.0", "ah_0.0", "away_totals_2.0", "home_totals_1.0", "home_totals_2.0", "totals_2.0",
-                               "totals_3.0", "totals_4.0"},
+                               "totals_3.0", "totals_4.0", "oddeven"},
     "detail_1xn-0bo.json[896]": {"away_p2_totals_1.5", "away_p2_totals_2.5", "away_rt_totals_1.5", "away_rt_totals_2.5",
                                "away_totals_1.5", "away_totals_2.5", "home_p2_totals_0.5", "home_p2_totals_1.5",
                                "home_rt_totals_3.5", "home_rt_totals_4.5", "home_totals_3.5", "home_totals_4.5", "p2_ah_+1.5", "p2_btts",
@@ -570,19 +588,22 @@ def test_mapping_new_half_period_and_euro_rules():
                         group="2nd_half")) is None                                  # chýbajúci výsledok
     assert _key(*_typed("Výsledok 2. polčasu", [("1", 3.4), ("0", 2.95), ("2", 2.25)], "ufo:mtyp:00-2w",
                         group="2nd_period")) is None                                 # zlá tretina
-    # 00-04 („Dvojitá šanca“ = 1. polčas alebo zápas, 1/0/2) a 00-2m (1. polčas nepárny/párny) nesmú byť
-    # mylne klasifikované ako dc alebo range – musia ostať bez sémantiky (aj v reálnom zázname 014)
+    # 00-04 („Dvojitá šanca“ = 1. polčas alebo zápas, 1/0/2) nesmie byť mylne klasifikovaná ako dc – musí ostať
+    # bez sémantiky; 00-2m (1. polčas nepárny/párny) má kanonický význam odd_even pre 1. polčas (Nepárny=odd, Párny=even).
     fx_04, m_04 = _typed("Dvojitá šanca", [("1", 2.55), ("0", 1.97), ("2", 1.67)], "ufo:mtyp:00-04",
                          "Dvojitá šanca", group="half_time_or_full_time")
     assert mapping.classify(fx_04, m_04)[0] is None
     fx_2m, m_2m = _typed("1.polčas: súčet gólov", [("Nepárny", 1.98), ("Párny", 1.77)], "ufo:mtyp:00-2m",
                          "1. polčas: súčet gólov", group="1st_half:_odd/even_goals")
-    assert mapping.classify(fx_2m, m_2m)[0] is None
+    sem_2m, roles_2m, note_2m = mapping.classify(fx_2m, m_2m)
+    assert sem_2m == Semantics("odd_even", 2, "half1", REGULATION, "goals") and note_2m is None
+    assert {o.name: roles_2m[o.id] for o in m_2m.outcomes} == {"Nepárny": "odd", "Párny": "even"}
     rec_014 = dict(recorded())["detail_1xn-014.json.gz"][0]
     m_04_rec = [m for m in rec_014.markets if m.type_id == "ufo:mtyp:00-04"]
     m_2m_rec = [m for m in rec_014.markets if m.type_id == "ufo:mtyp:00-2m"]
     assert m_04_rec and all(m.semantics is None for m in m_04_rec)
-    assert m_2m_rec and all(m.semantics is None for m in m_2m_rec)
+    assert len(m_2m_rec) == 1 and m_2m_rec[0].semantics == Semantics("odd_even", 2, "half1", REGULATION, "goals")
+    assert {s.name: s.role for s in m_2m_rec[0].selections} == {"Nepárny": "odd", "Párny": "even"}
     assert _key(*_typed("Počet gólov v 2. polčase 1.5", [("Viac ako 1.5", 1.67), ("Menej ako 1.5", 2.08)],
                         "ufo:mtyp:00-3b", group="2nd_half_total_goals/2nd_half_asian_total_goals")) == "2h_totals_1.5"
     assert _key(*_typed("Počet gólov v 2. polčase 1.5", [("Viac ako 1.5", 1.67), ("Menej ako 1.5", 2.08)],
@@ -958,8 +979,8 @@ def test_equivalence_recorded_details():
     """Všetky zachytené detaily (vrátane 1 706 trhov): nová cesta dá každý kurz oboch starých ciest rovnako.
 
     Hodnoty: (trhy, kľúče novej, kľúče referenčnej vetvy, kľúče produkčného zdroja z main)."""
-    expected = {"detail_1xn-014.json.gz": (1706, 93, 1, 26), "detail_1xn-022.json": (166, 80, 9, 16),
-                "detail_1xn-027.json": (214, 86, 1, 24), "detail_live_1xn-28z.json": (26, 23, 1, 15),
+    expected = {"detail_1xn-014.json.gz": (1706, 125, 1, 26), "detail_1xn-022.json": (166, 81, 9, 16),
+                "detail_1xn-027.json": (214, 102, 1, 24), "detail_live_1xn-28z.json": (26, 24, 1, 15),
                 "detail_1xn-0bo.json[896]": (41, 38, 6, 8), "detail_1xn-0bo.json[1371]": (41, 38, 6, 8)}
     got = {}
     for name, fid in DETAIL_FILES:
@@ -2105,6 +2126,147 @@ def test_fuzz_mapping_regressions() -> None:
         assert m.semantics is None, (mid, m.semantics)
 
 
+def test_wave2b_oddeven_and_corners() -> None:
+    """Wave 2B: Fortuna odd_even (00-19/1a/1b/2m, 0w-0a) a futbalové rohy (00-0e/0h/0i/0j/0k/0l/0m/0n/0p/0t/0v/0w/0x)
+    – polarita, znamienko AH, izolácia rohov od gólov v arbitráži a completed=='unverified' v settlement_tiers."""
+    from ... import arbitrage as arb
+    from ...ingestion.semantics import engine_market
+    from ...settlement_tiers import _proof, settlement_tiers
+
+    def _sem_dict(s: Semantics) -> dict:
+        return {k: getattr(s, k) for k in Semantics.__dataclass_fields__}
+
+    def _full_leg(bk: str, tid: str, mname: str, sname: str, out: str, s: Semantics) -> dict:
+        return {
+            "bookmaker": bk, "source": "prematch", "family": bk, "type_id": tid,
+            "fixture": f"f_{bk}", "market_id": f"m_{bk}", "selection_id": f"s_{bk}_{out}",
+            "event_name": "Turecko - Belgicko", "market_name": mname, "selection_name": sname,
+            "outcome": out, "semantics": _sem_dict(s),
+        }
+
+    recs = dict(recorded())
+    f014 = recs["detail_1xn-014.json.gz"][0]
+    f027 = recs["detail_1xn-027.json"][0]
+    f022 = recs["detail_1xn-022.json"][0]
+    f28z = recs["detail_live_1xn-28z.json"][0]
+
+    # 1. ODD_EVEN na reálnych záznamoch + prísna polarita (Nepárny == "odd", Párny == "even")
+    oe_expected = [
+        (f014, "ufo:mtyp:00-19", "soccer", "oddeven"),
+        (f014, "ufo:mtyp:00-1a", "soccer", "home_oddeven"),
+        (f014, "ufo:mtyp:00-1b", "soccer", "away_oddeven"),
+        (f014, "ufo:mtyp:00-2m", "soccer", "1h_oddeven"),
+        (f28z, "ufo:mtyp:00-19", "soccer", "oddeven"),
+        (f022, "ufo:mtyp:0w-0a", "icehockey", "rt_oddeven"),
+    ]
+    for fx, tid, sp, want_key in oe_expected:
+        ms = [m for m in fx.markets if m.type_id == tid]
+        assert len(ms) == 1 and ms[0].semantics is not None, (fx.id, tid)
+        assert engine_market(sp, ms[0].semantics) == (want_key, None), (tid, ms[0].semantics)
+        role_by_name = {s.name: s.role for s in ms[0].selections}
+        assert role_by_name == {"Nepárny": "odd", "Párny": "even"}, (tid, role_by_name)
+        la = _full_leg("FortunaSK", tid, ms[0].name, "Nepárny", "odd", ms[0].semantics)
+        lb = _full_leg("Tipos", "33", ms[0].name, "Pár", "even", ms[0].semantics)
+        assert _proof(sp, la) is None and settlement_tiers(sp, want_key, [la, lb])["completed"] == "unverified", (sp, want_key)
+
+    # Negatívne ODD_EVEN: cudzí label, zlý group, neúplný pár -> neklasifikované
+    assert mapping.classify(*_typed("zápas: súčet gólov", [("Pár", 1.9), ("Nepár", 1.9)], "ufo:mtyp:00-19",
+                                    "Súčet gólov", group="odd/even_goals"))[0] is None
+    assert mapping.classify(*_typed("zápas: súčet gólov", [("Nepárny", 1.9), ("Párny", 1.9)], "ufo:mtyp:00-19",
+                                    "Súčet gólov", group="1st_half:_odd/even_goals"))[0] is None
+    assert mapping.classify(*_typed("zápas: súčet gólov", [("Nepárny", 1.9)], "ufo:mtyp:00-19",
+                                    "Súčet gólov", group="odd/even_goals"))[0] is None
+
+    # 2. Futbalové rohy na detail_1xn-014 a detail_1xn-027
+    corners_014 = {
+        "ufo:mtyp:00-0i": (5, "corners_totals_9.5"),
+        "ufo:mtyp:00-0t": (3, "1h_corners_totals_4.5"),
+        "ufo:mtyp:00-0j": (5, "home_corners_totals_4.5"),
+        "ufo:mtyp:00-0k": (5, "away_corners_totals_5.5"),
+        "ufo:mtyp:00-0h": (3, "corners_ah_+0.5"),
+        "ufo:mtyp:00-0e": (1, "corners_eh_0.0"),
+        "ufo:mtyp:00-0p": (1, "1h_corners_eh_0.0"),
+        "ufo:mtyp:00-0l": (1, "corners_range"),
+        "ufo:mtyp:00-0m": (1, "home_corners_range"),
+        "ufo:mtyp:00-0n": (1, "away_corners_range"),
+        "ufo:mtyp:00-0v": (1, "home_1h_corners_range"),
+        "ufo:mtyp:00-0w": (1, "away_1h_corners_range"),
+    }
+    for tid, (want_n, sample_key) in corners_014.items():
+        ms = [m for m in f014.markets if m.type_id == tid]
+        assert len(ms) == want_n and all(m.semantics is not None for m in ms), (tid, len(ms))
+        keys = {engine_market("soccer", m.semantics)[0] for m in ms}
+        assert sample_key in keys and None not in keys, (tid, keys)
+        # settlement_tiers musí pre všetky nové rohové trhy vrátiť completed == "unverified"
+        m0 = ms[0]
+        k0 = engine_market("soccer", m0.semantics)[0]
+        sels = m0.selections[:2] if m0.semantics.family == "range" else m0.selections
+        legs = [_full_leg("FortunaSK" if i == 0 else "Tipos", tid, m0.name, s.name, s.role, m0.semantics)
+                for i, s in enumerate(sels)]
+        assert _proof("soccer", legs[0]) is None and settlement_tiers("soccer", k0, legs)["completed"] == "unverified", (tid, k0)
+    # 00-0x (1H corner range) na detail_1xn-027.json
+    m0x = [m for m in f027.markets if m.type_id == "ufo:mtyp:00-0x"]
+    assert len(m0x) == 1 and engine_market("soccer", m0x[0].semantics) == ("1h_corners_range", None)
+    l0x_a = _full_leg("FortunaSK", "ufo:mtyp:00-0x", m0x[0].name, "0-4", "0:4", m0x[0].semantics)
+    l0x_b = _full_leg("Tipos", "222", m0x[0].name, "5-6", "5:6", m0x[0].semantics)
+    assert _proof("soccer", l0x_a) is None and settlement_tiers("soccer", "1h_corners_range", [l0x_a, l0x_b])["completed"] == "unverified"
+
+    # Kontrola znamienka corners AH na 00-0h (Turecko vs Belgicko: Belgicko favorit na rohy 00-0e 1,88 vs 2,20;
+    # 00-0h '1 (+0.5)' = 1,80 / '2 (-0.5)' = 1,90 -> čiara domácich +0.5)
+    ah05 = next(m for m in f014.markets if m.type_id == "ufo:mtyp:00-0h" and m.semantics.line == 0.5)
+    assert {s.name: s.role for s in ah05.selections} == {"1 (+0.5)": "home", "2 (-0.5)": "away"}
+    # 00-0p (1H viac rohov s menami tímov + Rovnako)
+    m0p = next(m for m in f014.markets if m.type_id == "ufo:mtyp:00-0p")
+    assert {s.name: s.role for s in m0p.selections} == {"Turecko": "home", "Rovnako": "draw", "Belgicko": "away"}
+    m0p_27 = next(m for m in f027.markets if m.type_id == "ufo:mtyp:00-0p")
+    assert {s.name: s.role for s in m0p_27.selections} == {"Albánsko": "home", "Rovnako": "draw", "Fínsko": "away"}
+
+    # 3. Karty (00-l5/l6/lk/p4/p5) a 1. roh (00-0f) musia ostať neklasifikované!
+    for bad_tid in ("ufo:mtyp:00-l5", "ufo:mtyp:00-l6", "ufo:mtyp:00-lk", "ufo:mtyp:00-p4", "ufo:mtyp:00-p5",
+                    "ufo:mtyp:00-0f", "ufo:mtyp:00-r8", "ufo:mtyp:00-r9"):
+        bad_ms = [m for m in f014.markets if m.type_id == bad_tid]
+        assert all(m.semantics is None for m in bad_ms), (bad_tid, bad_ms)
+
+    # 4. Negatívne testy: nefutbalový šport na rohoch, nesediaci specifiers.teamId, neznámy specifier
+    fx_h, m_hc = _typed("Počet rohových kopov v zápase 9.5", [("Viac ako 9.5", 1.9), ("Menej ako 9.5", 1.9)],
+                        "ufo:mtyp:00-0i", "Počet rohových kopov v zápase", group="corners_total",
+                        sport_id="ufo:sprt:0w")
+    assert mapping.classify(fx_h, m_hc)[0] is None
+    fx_sp, m_sp = _typed("Turecko počet rohových kopov v zápase", [("Viac ako 4.5", 1.9), ("Menej ako 4.5", 1.9)],
+                         "ufo:mtyp:00-0j", "Turecko počet rohových kopov v zápase")
+    fx_with_ids = replace(fx_sp, participants=(
+        fm.Participant(id="ufo:team:home", name="Turecko", type="HOME"),
+        fm.Participant(id="ufo:team:away", name="Belgicko", type="AWAY"),
+    ))
+    assert mapping.classify(fx_with_ids, replace(m_sp, specifiers={"teamId": "ufo:team:home"}))[0] is not None
+    assert mapping.classify(fx_with_ids, replace(m_sp, specifiers={"teamId": "ufo:team:away"}))[0] is None
+    assert mapping.classify(fx_with_ids, replace(m_sp, specifiers={"teamId": "ufo:team:home", "x": "1"}))[0] is None
+
+    # 5. Arbitrážna izolácia: rohy sa NESMÚ krížovo párovať s gólmi; validný rohový/oddeven arb prejde
+    ev_mix = arb.Event(
+        id="e_mix", sport="soccer", league="L", home="Turecko", away="Belgicko", start=1700000000.0,
+        markets={
+            "corners_totals_9.5": {"over": [arb.Quote("FortunaSK", 2.50)]},
+            "totals_9.5": {"under": [arb.Quote("Tipos", 2.50)]},
+            "corners_ah_-1.5": {"home": [arb.Quote("FortunaSK", 2.50)]},
+            "ah_-1.5": {"away": [arb.Quote("Tipos", 2.50)]},
+            "corners_eh_0.0": {"home": [arb.Quote("FortunaSK", 2.50)]},
+            "dc": {"X2": [arb.Quote("Tipos", 2.50)]},
+            "oddeven": {"odd": [arb.Quote("FortunaSK", 2.50)]},
+            "1h_oddeven": {"even": [arb.Quote("Tipos", 2.50)]},
+        },
+    )
+    assert arb.find_surebets([ev_mix]) == []
+    ev_ok = arb.Event(
+        id="e_ok", sport="soccer", league="L", home="Turecko", away="Belgicko", start=1700000000.0,
+        markets={
+            "corners_totals_9.5": {"over": [arb.Quote("FortunaSK", 2.15)], "under": [arb.Quote("Tipos", 2.15)]},
+            "oddeven": {"odd": [arb.Quote("FortunaSK", 2.15)], "even": [arb.Quote("Tipos", 2.15)]},
+        },
+    )
+    assert {sb.market for sb in arb.find_surebets([ev_ok])} == {"corners_totals_9.5", "oddeven"}
+
+
 def run() -> None:
     test_mapping_name_rules_per_sport()
     test_mapping_production_rules_fail_closed()
@@ -2134,6 +2296,7 @@ def run() -> None:
     test_wave1_shared_contracts_c2_c4_c5_c7_c13()
     test_wave1_http_redirects_fail_closed()
     test_fuzz_mapping_regressions()
+    test_wave2b_oddeven_and_corners()
     labels = [label for label, _fixtures in recorded()]
     print(f"Fortuna adaptér (kontrakt, zhoda so starou cestou, správanie): testy prešli – OK; "
           f"`recorded()` pokrýva {len(labels)} zachytení")

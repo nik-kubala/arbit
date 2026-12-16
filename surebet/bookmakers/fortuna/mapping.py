@@ -19,8 +19,8 @@ from typing import Callable, Iterable
 from ...fortuna import model as fm
 from ...ingestion import deeplink, semantics
 from ...ingestion.contract import (BTTS, COMBO, DOUBLE_CHANCE, DRAW_NO_BET, HANDICAP, MARGIN, MATCH, NOT_APPLICABLE,
-                                   OPEN, OVERTIME, RANGE, REGULATION, SUSPENDED, TOTALS, WINNER, Fixture, Market,
-                                   Selection, Semantics, interval_role)
+                                   ODD_EVEN, OPEN, OVERTIME, RANGE, REGULATION, SUSPENDED, TOTALS, WINNER, Fixture,
+                                   Market, Selection, Semantics, interval_role)
 
 # ID športu Fortuny -> šport scannera. Podľa ID, nie podľa `type` (Kriket má type "baseball", eHokej
 # "unknown"). Virtuálne/e-varianty klasických športov tu zámerne nie sú: ostanú `sport_unmapped`,
@@ -43,7 +43,8 @@ FORTUNA_DEEP_LINK = deeplink.DEFAULT_CAPABILITIES["FortunaSK"]
 SCORE_SPORTS = {"soccer"}      # skóre posielame len tam, kde je jeho tvar overený proti iným zdrojom
 ACTIVE, LIVE_KIND = "ACTIVE", "LIVE"   # natívne hodnoty `status` a `kind` (zápas aj trh)
 
-NAMES, OVER_UNDER, TEAM_HANDICAP, TEAM_NAMES = "names", "over_under", "team_handicap", "team_names"
+NAMES, OVER_UNDER, TEAM_HANDICAP, TEAM_NAMES, TEAM_NAMES_3WAY = (
+    "names", "over_under", "team_handicap", "team_names", "team_names_3way")
 PERIOD_NAMES, PERIOD_OVER_UNDER, PERIOD_TEAM = "period_names", "period_over_under", "period_team"
 EURO_HANDICAP = "euro_handicap"
 SIDE_HANDICAP = "side_handicap"
@@ -79,6 +80,8 @@ _1X2 = {"1": "home", "0": "draw", "2": "away"}
 _1X2_X = {"1": "home", "X": "draw", "2": "away"}
 _12 = {"1": "home", "2": "away"}
 _DC = {"10": "1X", "02": "X2", "12": "12"}
+_ODD_EVEN = {"Nepárny": "odd", "Párny": "even"}
+_MORE_CORNERS = {"1": "home", "Rovnako": "draw", "2": "away"}
 
 _RANGE_REG = Semantics(RANGE, 1, MATCH, REGULATION, "goals")
 _MARGIN_REG = Semantics(MARGIN, 1, MATCH, REGULATION, "goals")
@@ -307,6 +310,69 @@ TYPE_RULES: dict[str, Rule] = {
     "ufo:mtyp:0w-0q": Rule(Semantics(DRAW_NO_BET, 2, MATCH, REGULATION), _12, None,
                            f"Výsledok tretiny bez remízy – group „<n>th_period_-_draw_no_bet“, výsledky 1/2; "
                            f"remíza tretiny = vrátenie vkladu ({_P})", PERIOD_NAMES),
+    "ufo:mtyp:0w-0a": Rule(Semantics(ODD_EVEN, 2, MATCH, REGULATION, "goals"), _ODD_EVEN, "odd/even_goals",
+                           "Súčet gólov v zápase (párny/nepárny) – riadny hrací čas (60 min, Párny < Nepárny "
+                           "pretože remíza má párny súčet; detail_1xn-022); " + _RULES_EVIDENCE),
+    # --- futbal: párny/nepárny súčet gólov a rohové kopy (len futbal, riadny hrací čas) ---
+    "ufo:mtyp:00-19": Rule(Semantics(ODD_EVEN, 2, MATCH, REGULATION, "goals"), _ODD_EVEN, "odd/even_goals",
+                           "Súčet gólov (párny/nepárny) – Nepárny=odd, Párny=even; "
+                           f"detail_1xn-014, detail_live_1xn-28z; {_RULES_EVIDENCE}"),
+    "ufo:mtyp:00-1a": Rule(Semantics(ODD_EVEN, 2, MATCH, REGULATION, "goals", side="home"), _ODD_EVEN, None,
+                           "Domáci tím súčet gólov (párny/nepárny) – názov typu „<tím> súčet gólov“ "
+                           f"(detail_1xn-014); {_RULES_EVIDENCE}", team="home", suffix="súčet gólov"),
+    "ufo:mtyp:00-1b": Rule(Semantics(ODD_EVEN, 2, MATCH, REGULATION, "goals", side="away"), _ODD_EVEN, None,
+                           "Hostia súčet gólov (párny/nepárny) – názov typu „<tím> súčet gólov“ "
+                           f"(detail_1xn-014); {_RULES_EVIDENCE}", team="away", suffix="súčet gólov"),
+    "ufo:mtyp:00-2m": Rule(Semantics(ODD_EVEN, 2, "half1", REGULATION, "goals"), _ODD_EVEN,
+                           "1st_half:_odd/even_goals",
+                           "1. polčas: súčet gólov (párny/nepárny) – group „1st_half:_odd/even_goals“ "
+                           f"(detail_1xn-014); {_RULES_EVIDENCE}"),
+    "ufo:mtyp:00-0i": Rule(Semantics(TOTALS, 2, MATCH, REGULATION, "corners"), None, "corners_total",
+                           f"Počet rohových kopov v zápase – group „corners_total“, riadny hrací čas ({_H1}); "
+                           + _RULES_EVIDENCE, OVER_UNDER),
+    "ufo:mtyp:00-0t": Rule(Semantics(TOTALS, 2, "half1", REGULATION, "corners"), None, "1st_half:_corners_total",
+                           f"1. polčas: počet rohových kopov – group „1st_half:_corners_total“ ({_H1}); "
+                           + _RULES_EVIDENCE, OVER_UNDER),
+    "ufo:mtyp:00-0j": Rule(Semantics(TOTALS, 2, MATCH, REGULATION, "corners", side="home"), None, None,
+                           "Domáci tím počet rohových kopov v zápase – názov typu „<tím> počet rohových kopov "
+                           f"v zápase“, specifiers.teamId (detail_1xn-014); {_RULES_EVIDENCE}",
+                           OVER_UNDER, team="home", suffix="počet rohových kopov v zápase"),
+    "ufo:mtyp:00-0k": Rule(Semantics(TOTALS, 2, MATCH, REGULATION, "corners", side="away"), None, None,
+                           "Hostia počet rohových kopov v zápase – názov typu „<tím> počet rohových kopov "
+                           f"v zápase“, specifiers.teamId (detail_1xn-014); {_RULES_EVIDENCE}",
+                           OVER_UNDER, team="away", suffix="počet rohových kopov v zápase"),
+    "ufo:mtyp:00-0h": Rule(Semantics(HANDICAP, 2, MATCH, REGULATION, "corners"), None, "corner_handicap",
+                           "Rohové kopy - handicap – group „corner_handicap“, 1 (+x) / 2 (-x), čiara patrí "
+                           "domácim (overené voči 00-0e: detail_1xn-014 2 (-0.5) 1,90 ~ 00-0e '2' 1,88); "
+                           + _RULES_EVIDENCE, SIDE_HANDICAP),
+    "ufo:mtyp:00-0e": Rule(Semantics(HANDICAP, 3, MATCH, REGULATION, "corners", line=0.0), _MORE_CORNERS,
+                           "more_corners",
+                           "Viac rohových kopov v zápase – 3-cestný rozdiel rohov (1/Rovnako/2, čiara 0); "
+                           f"({_H1}); {_RULES_EVIDENCE}"),
+    "ufo:mtyp:00-0p": Rule(Semantics(HANDICAP, 3, "half1", REGULATION, "corners", line=0.0), {"Rovnako": "draw"},
+                           "1st_half:_more_corners",
+                           "1. polčas: viac rohových kopov – mená tímov a Rovnako (3-cestný rozdiel rohov, "
+                           f"čiara 0; {_H1}); {_RULES_EVIDENCE}", TEAM_NAMES_3WAY),
+    "ufo:mtyp:00-0l": Rule(Semantics(RANGE, 1, MATCH, REGULATION, "corners"), None, "corner_range",
+                           "Rozmedzie rohových kopov v zápase – intervaly 0-8/9-11/12+ sedia s 00-0i "
+                           f"({_H1}); {_RULES_EVIDENCE}", INTERVAL),
+    "ufo:mtyp:00-0m": Rule(Semantics(RANGE, 1, MATCH, REGULATION, "corners", side="home"), None, None,
+                           f"Domáci tím rozmedzie rohových kopov – názov typu „<tím> rozmedzie rohových kopov“ "
+                           f"({_H1}); {_RULES_EVIDENCE}", INTERVAL, team="home", suffix="rozmedzie rohových kopov"),
+    "ufo:mtyp:00-0n": Rule(Semantics(RANGE, 1, MATCH, REGULATION, "corners", side="away"), None, None,
+                           f"Hostia rozmedzie rohových kopov – názov typu „<tím> rozmedzie rohových kopov“ "
+                           f"({_H1}); {_RULES_EVIDENCE}", INTERVAL, team="away", suffix="rozmedzie rohových kopov"),
+    "ufo:mtyp:00-0x": Rule(Semantics(RANGE, 1, "half1", REGULATION, "corners"), None, "1st_half:_corner_range",
+                           "1. polčas: rozmedzie rohových kopov – intervaly 0-4/5-6/7+ sedia s 00-0t "
+                           f"({_H1}); {_RULES_EVIDENCE}", INTERVAL),
+    "ufo:mtyp:00-0v": Rule(Semantics(RANGE, 1, "half1", REGULATION, "corners", side="home"), None, None,
+                           "1. polčas: domáci tím presný počet rohových kopov – intervaly 0-1/2/3/4+ "
+                           f"({_H1}); {_RULES_EVIDENCE}", INTERVAL, team="home", prefix="1. polčas:",
+                           suffix="presný počet rohových kopov"),
+    "ufo:mtyp:00-0w": Rule(Semantics(RANGE, 1, "half1", REGULATION, "corners", side="away"), None, None,
+                           "1. polčas: hostia presný počet rohových kopov – intervaly 0-1/2/3/4+ "
+                           f"({_H1}); {_RULES_EVIDENCE}", INTERVAL, team="away", prefix="1. polčas:",
+                           suffix="presný počet rohových kopov"),
     # --- futbal: multigóly, presné góly, víťazný náskok, polčasové dvojtipy/bez remízy ---
     "ufo:mtyp:00-24": Rule(_RANGE_REG, None, "multigoals",
                            "Multigóly – group „multigoals“, výsledky „Bez gólu“/„1-3“/„7+“ = počty gólov "
@@ -609,14 +675,35 @@ def _rules(fx: fm.Fixture, m: fm.Market) -> tuple[tuple[Rule, ...] | None, str |
     return None, KNOWN_UNMAPPED.get(m.market_type_id or "", UNVERIFIED)
 
 
+def _specifiers_ok(fx: fm.Fixture, m: fm.Market, rule: Rule) -> bool:
+    """Povolené sú buď žiadne specifiers, alebo pri tímovom pravidle výhradne `{"teamId": <id>}` bez rozporu s účastníkmi."""
+    if m.specifiers is None:
+        return True
+    if rule.team is None or not isinstance(m.specifiers, dict) or set(m.specifiers) != {"teamId"}:
+        return False
+    tid = m.specifiers.get("teamId")
+    if not isinstance(tid, str) or not tid.strip():
+        return False
+    want_type = "HOME" if rule.team == "home" else "AWAY"
+    other_type = "AWAY" if rule.team == "home" else "HOME"
+    by_type = {p.type: p.id for p in fx.participants if p.type in ("HOME", "AWAY") and p.id}
+    if want_type in by_type and by_type[want_type] != tid:
+        return False
+    if other_type in by_type and by_type[other_type] == tid:
+        return False
+    return True
+
+
 def classify(fx: fm.Fixture, m: fm.Market) -> tuple[Semantics | None, dict[str, str], str | None]:
     """-> (význam, id výsledku -> rola, dôvod chýbajúceho významu)."""
     rules, why = _rules(fx, m)
     if not rules:
         return None, {}, why
-    if m.specifiers is not None or m.variant not in (None, "STANDARD"):
-        return None, {}, "neznáme specifiers/variant"
     first = rules[0]
+    if not _specifiers_ok(fx, m, first) or m.variant not in (None, "STANDARD"):
+        return None, {}, "neznáme specifiers/variant"
+    if first.semantics.unit == "corners" and fx.sport_id and SPORTS.get(fx.sport_id) != "soccer":
+        return None, {}, "rohy podporované len pre futbal"
     if first.team:
         team = _norm(fx.home if first.team == "home" else fx.away)
         type_name = _norm(m.market_type_name).replace(": počet", " počet")
@@ -652,6 +739,8 @@ def classify(fx: fm.Fixture, m: fm.Market) -> tuple[Semantics | None, dict[str, 
         return _team_handicap(fx, m, first)
     if first.shape == TEAM_NAMES:
         return _team_names(fx, m, first)
+    if first.shape == TEAM_NAMES_3WAY:
+        return _team_names_3way(fx, m, first)
     if first.shape == EURO_HANDICAP:
         return _euro_handicap(m, first)
     if first.shape == COMBO_NAMES:
@@ -825,6 +914,24 @@ def _team_names(fx: fm.Fixture, m: fm.Market, rule: Rule) -> tuple[Semantics | N
             return None, {}, "neočakávaná sada výsledkov"
         roles[o.id] = who
     if set(roles.values()) != {"home", "away"}:
+        return None, {}, "neočakávaná sada výsledkov"
+    return rule.semantics, roles, None
+
+
+def _team_names_3way(fx: fm.Fixture, m: fm.Market, rule: Rule) -> tuple[Semantics | None, dict[str, str], str | None]:
+    """3-cestný trh s menami tímov a pevným označením remízy (napr. 00-0p: domáci/Rovnako/hostia)."""
+    draw_map = {_norm(k): v for k, v in (rule.roles or {}).items()}
+    teams = {_norm(fx.home): "home", _norm(fx.away): "away"}
+    if len(teams) != 2 or "" in teams or len(m.outcomes) != 3 or set(teams) & set(draw_map):
+        return None, {}, "tímy zápasu sa nedajú rozlíšiť"
+    lookup = {**teams, **draw_map}
+    roles: dict[str, str] = {}
+    for o in m.outcomes:
+        who = lookup.get(_norm(o.name))
+        if who is None or who in roles.values():
+            return None, {}, "neočakávaná sada výsledkov"
+        roles[o.id] = who
+    if set(roles.values()) != {"home", "draw", "away"}:
         return None, {}, "neočakávaná sada výsledkov"
     return rule.semantics, roles, None
 

@@ -99,30 +99,33 @@ def test_proven_rules_hold_on_production_probes():
     assert all(m.semantics is not None and m.semantics.side == "home" for m in _typed(hokej, "27"))
     assert all(m.semantics is not None and m.semantics.side == "away" for m in _typed(hokej, "28"))
     for sport, tids in (
-        ("Futbal", ("20", "21", "36", "66", "67", "82", "83")),
-        ("Hokej", ("20", "21", "23", "36", "44", "105", "107", "108", "109", "110",
-                   "112", "113", "114", "115", "117", "430", "431", "438", "439", "441", "442")),
-        ("Basketbal", ("64", "67", "68", "69", "70", "71", "183", "184", "185",
-                       "187", "188", "189", "194", "195", "243")),
-        ("Tenis", ("3", "4", "6", "170", "171", "350")),
+        ("Futbal", ("20", "21", "33", "34", "35", "36", "66", "67", "73", "82", "83", "93")),
+        ("Hokej", ("20", "21", "23", "33", "36", "44", "105", "107", "108", "109", "110",
+                   "112", "113", "114", "115", "116", "117", "430", "431", "438", "439", "441", "442")),
+        ("Basketbal", ("64", "67", "68", "69", "70", "71", "73", "183", "184", "185", "186",
+                       "187", "188", "189", "193", "194", "195", "243")),
+        ("Tenis", ("3", "4", "6", "170", "171", "174", "350")),
     ):
         fx = probe_fixture(sport)
         for tid in tids:
             ms = _typed(fx, tid)
             assert ms and all(m.semantics is not None for m in ms), (sport, tid)
+            if tid in ("33", "34", "35", "73", "93", "116", "174", "186", "193"):
+                for m in ms:
+                    assert {s.name: s.role for s in m.selections} == {"Nepár": "odd", "Pár": "even"}, (sport, tid)
 
 
 def test_unproven_families_stay_unclassified_on_probes():
     """Skutočne nejednoznačné alebo nekompatibilné rodiny ostávajú na sondách striktne bez sémantiky
-    (hokej OT+SO 102, basketbal 2. polčas 81/83/85/89, Safebet 2629, bez stávky na tím 478/479,
-    presný výsledok 45/5, nepár/pár 33/73/93/116/174/186/193)."""
+    (hokej OT+SO 102, basketbal 2. polčas 81/83/85/89/93, Safebet 2629, bez stávky na tím 478/479,
+    presný výsledok 45/5)."""
     checks = [
         # Safebet 2+ a bez stávky na tím – nekompatibilné / nedefinované
         ("Futbal", "2629"), ("Futbal", "478"), ("Futbal", "479"),
         # hokej vrátane nájazdov – či sa nájazdový gól počíta do počtu HP nedoložuje
         ("Hokej", "102"),
         # basketbal 2. polčas – nejednoznačné započítanie predĺženia (OT ambiguity!)
-        ("Basketbal", "81"), ("Basketbal", "83"), ("Basketbal", "85"), ("Basketbal", "89"),
+        ("Basketbal", "81"), ("Basketbal", "83"), ("Basketbal", "85"), ("Basketbal", "89"), ("Basketbal", "93"),
         # presný výsledok a ostatné nepodporované trhy
         ("Futbal", "45"), ("Hokej", "5"), ("Tenis", "5"), ("Tenis", "12"),
     ]
@@ -137,6 +140,7 @@ def test_unproven_families_stay_unclassified_on_probes():
     assert _typed(probe_fixture("Hokej"), "102")[0].note == mapping.KNOWN_UNMAPPED["102"]
     assert _typed(probe_fixture("Basketbal"), "81")[0].note == mapping.SPORT_UNMAPPED[("Basketbal", "81")]
     assert _typed(probe_fixture("Basketbal"), "85")[0].note == mapping.SPORT_UNMAPPED[("Basketbal", "85")]
+    assert _typed(probe_fixture("Basketbal"), "93")[0].note == mapping.SPORT_UNMAPPED[("Basketbal", "93")]
 
 
 def test_ambiguous_variants_fail_closed():
@@ -177,9 +181,10 @@ def test_market_review_evidence_shape():
     assert not any(r["type_id"] == "19" for r in rows)
     assert not any(r["type_id"] == "20" and r["sport"] == "soccer" for r in rows)
     assert not any(r["type_id"] == "25" and r["sport"] == "soccer" for r in rows)
-    # obdobie sa dá odhadnúť z natívneho prefixu názvu (nie klasifikácia): „1. tretina - Nepár/Pár“ -> „tretina“
-    third = next((r for r in rows if r["type_id"] == "116"), None)
-    assert third is not None and third["period_hint"] == "tretina"
+    assert not any(r["type_id"] == "116" and r["sport"] == "icehockey" for r in rows)
+    # obdobie sa dá odhadnúť z natívneho prefixu názvu (nie klasifikácia): „2. polčas - …“ -> „polčas“
+    half_bb_oe = next((r for r in rows if r["type_id"] == "93" and r["sport"] == "basketball"), None)
+    assert half_bb_oe is not None and half_bb_oe["period_hint"] == "polčas"
     half_bb = next((r for r in rows if r["type_id"] == "85" and r["sport"] == "basketball"), None)
     assert half_bb is not None and half_bb["period_hint"] == "polčas"
     # každá skupina je ohraničená (nie riadok na každý trh)
