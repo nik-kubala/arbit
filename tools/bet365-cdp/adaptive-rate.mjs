@@ -120,13 +120,14 @@ export class AdaptiveRate {
       this.limitAt = 0;
       this.limitSetAt = 0;
     }
+    const maxCeiling = Math.min(this.hard, this.workingCeiling);
     const savedCeiling = number(s.ceiling, NaN);
     const topBound = this.top();
     const staleCeiling = !recentCooldown && !recentBrake && this.limitStaleSec > 0 && Number.isFinite(savedCeiling)
       && savedCeiling < initialCeiling && (this.limit === null || this.limit > savedCeiling);
     this.ceiling = staleCeiling
-      ? clamp(Math.min(initialCeiling, topBound), this.initial, this.hard)
-      : clamp(number(s.ceiling, initialCeiling), this.initial, this.hard);
+      ? clamp(Math.min(initialCeiling, topBound), this.initial, maxCeiling)
+      : clamp(number(s.ceiling, initialCeiling), this.initial, maxCeiling);
     const legacyCap = clamp(number(saved.cap, this.initial), Math.min(safeLegacyFloor, this.ceiling), this.ceiling);
     const rawCurrent = number(s.current, legacyCap);
     const staleLowCurrent = !recentCooldown && !recentBrake && this.limitStaleSec > 0

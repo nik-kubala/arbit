@@ -366,5 +366,22 @@ assert.ok(starts.slice(1).every((at, i) => at - starts[i] >= 1), 'súbežná fro
   rt += 600;
   const restarted = new AdaptiveRate(rd, 'tipsport', 0.5, 1, 10);
   assert.equal(restarted.limit, 5.4, 'čerstvý limit (10 min < 6 h) musí prežiť reštart');
+  // P2-1: zníženie working_ceiling_rps musí na reštarte orezať aj perzistovaný ceiling a current
+  const loweredHigh = new AdaptiveRate({
+    now: () => rt, sleep: async () => {},
+    load: () => ({adaptive_rate: {current: 7.5, ceiling: 8.0, backoff: 0, strikes: 0, lastChange: rt - 60}}),
+    save: () => {},
+    cfg: {tipsport_initial_rps: 0.5, tipsport_hard_max_rps: 10, tipsport_working_ceiling_rps: 4.0},
+  }, 'tipsport', 0.5, 1, 10);
+  assert.equal(loweredHigh.ceiling, 4.0, 'perzistovaný ceiling > working_ceiling_rps sa na reštarte oreže');
+  assert.equal(loweredHigh.current, 4.0, 'perzistovaný current > working_ceiling_rps sa na reštarte oreže');
+  const loweredMid = new AdaptiveRate({
+    now: () => rt, sleep: async () => {},
+    load: () => ({adaptive_rate: {current: 2.5, ceiling: 8.0, backoff: 0, strikes: 0, lastChange: rt - 60}}),
+    save: () => {},
+    cfg: {tipsport_initial_rps: 0.5, tipsport_hard_max_rps: 10, tipsport_working_ceiling_rps: 4.0},
+  }, 'tipsport', 0.5, 1, 10);
+  assert.equal(loweredMid.ceiling, 4.0);
+  assert.equal(loweredMid.current, 2.5, 'current pod novým working_ceiling_rps sa zachová');
 }
 console.log('adaptive-rate: izolácia, rast, brzda, obnova, trvalý stav a zákaz overené');
