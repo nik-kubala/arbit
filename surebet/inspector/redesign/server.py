@@ -304,13 +304,15 @@ def _pilot_get_target(raw_target: str) -> tuple[str | None, bool]:
             raise ValueError("unexpected_query")
         return raw_path, False
     if segments == ["audits"]:
-        if not sep or not raw_query:
+        if not sep:
             return raw_path, False
+        if not raw_query:
+            raise ValueError("invalid_query")
         pairs = parse_qsl(raw_query, strict_parsing=True, keep_blank_values=True, max_num_fields=8, errors="strict")
         q = dict(pairs)
         if len(q) != len(pairs) or q.keys() - PILOT_AUDITS_QUERY_KEYS:
             raise ValueError("invalid_query")
-        if any(not v.isprintable() or len(v) > 128 for _, v in pairs):
+        if any(not v or not v.strip() or not v.isprintable() or len(v) > 128 for _, v in pairs):
             raise ValueError("invalid_query")
         return raw_path + "?" + urlencode(pairs), False
     if len(segments) == 2 and segments[0] == "audits":
@@ -632,12 +634,32 @@ class Upstream:
             res = conn.getresponse()
             ctype = res.getheader("Content-Type", "").split(";")[0].strip().lower()
             if res.status == 200 and ctype == "image/png":
-                body = res.read(max_bytes + 1)
-                if not body or len(body) > max_bytes or not body.startswith(b"\x89PNG\r\n\x1a\n"):
-                    raise ValueError("invalid png payload")
-                return 200, body, "image/png"
+                cl_raw = res.getheader("Content-Length")
+                if cl_raw is not None:
+                    try:
+                        declared_len = int(cl_raw)
+                    except ValueError:
+                        raise ValueError("invalid content length")
+                    if declared_len < 8 or declared_len > max_bytes:
+                        raise ValueError("invalid png content length")
+                sig = res.read(8)
+                if sig != b"\x89PNG\r\n\x1a\n":
+                    raise ValueError("invalid png signature")
+                rest_limit = max_bytes - len(sig)
+                rest = res.read(rest_limit + 1)
+                if len(rest) > rest_limit:
+                    raise ValueError("oversized png payload")
+                return 200, sig + rest, "image/png"
             if res.status in _PILOT_JSON_STATUSES and res.status != 200 and ctype == "application/json":
                 cap = min(max_bytes, PILOT_MAX_JSON_BYTES)
+                cl_raw = res.getheader("Content-Length")
+                if cl_raw is not None:
+                    try:
+                        declared_len = int(cl_raw)
+                    except ValueError:
+                        raise ValueError("invalid content length")
+                    if declared_len < 2 or declared_len > cap:
+                        raise ValueError("invalid json content length")
                 body = res.read(cap + 1)
                 if len(body) > cap or not isinstance(json.loads(body), (dict, list)):
                     raise ValueError("invalid json error payload")
@@ -844,6 +866,19 @@ def make_server(app: AppState, host: str = "127.0.0.1", port: int = 18795) -> Th
                 return False, None
             return True, auths[0]
 
+        def _pilot_bearer_auth(self) -> str | None:
+            """Vyžaduje práve jednu dobre formátovanú `Authorization: Bearer <token>` hlavičku."""
+            auths = self.headers.get_all("Authorization", [])
+            if len(auths) != 1:
+                return None
+            val = auths[0]
+            if not val.startswith("Bearer "):
+                return None
+            token = val[len("Bearer "):]
+            if not token or any(ch.isspace() or not ch.isprintable() for ch in token):
+                return None
+            return val
+
         def _get_origin_ok(self) -> bool:
             """Pre GET povoľuje chýbajúci Origin alebo presný same-origin Origin."""
             if self.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none"):
@@ -967,6 +1002,8 @@ def make_server(app: AppState, host: str = "127.0.0.1", port: int = 18795) -> Th
                 if tracker_path(path):
                     response = app.tracker.dispatch(self.command, path, q, None)
                     return self._json(*response) if response is not None else self._json(404, {"error": "not_found"})
+                if path.startswith(PILOT_PREFIX) or path == PILOT_PREFIX[:-1]:
+                    return self._json(403, {"error": "forbidden"})
                 code, body = app.upstream.get(self.path)
                 return self._send(code, body)
             if app.upstream:
@@ -1006,8 +1043,8 @@ def make_server(app: AppState, host: str = "127.0.0.1", port: int = 18795) -> Th
                     if path.startswith(PILOT_PREFIX) or path == PILOT_PREFIX[:-1]:
                         if not self._get_origin_ok():
                             return self._json(403, {"error": "origin"})
-                        ok_auth, auth = self._single_auth()
-                        if not ok_auth:
+                        auth = self._pilot_bearer_auth()
+                        if auth is None:
                             return self._json(403, {"error": "forbidden"})
                         try:
                             target, is_screenshot = _pilot_get_target(self.path)
@@ -1035,6 +1072,8 @@ def make_server(app: AppState, host: str = "127.0.0.1", port: int = 18795) -> Th
                                 return self._json(403, {"error": "forbidden"})
                         code, body = app.upstream.preview_get(target, cache_ttl=cache_ttl, auth=auth)
                         return self._send(code, body)
+                if path.startswith(PILOT_PREFIX) or path == PILOT_PREFIX[:-1]:
+                    return self._json(403, {"error": "forbidden"})
                 code, body = app.upstream.get(self.path)
                 return self._send(code, body)
             if path == "/api/app/current" and self.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none"):
@@ -1163,6 +1202,10 @@ def make_server(app: AppState, host: str = "127.0.0.1", port: int = 18795) -> Th
             if not (path.startswith(PILOT_PREFIX) or path == PILOT_PREFIX[:-1]):
                 return False
             if not (app.preview_tracker and app.upstream is not None):
+                if app.upstream is not None:
+                    self.close_connection = True
+                    self._json(403, {"error": "forbidden"})
+                    return True
                 return False
             self.close_connection = True
             if not self._host_ok():
@@ -1171,8 +1214,8 @@ def make_server(app: AppState, host: str = "127.0.0.1", port: int = 18795) -> Th
             if not self._origin_ok():
                 self._json(403, {"error": "origin", "message": "Chýba alebo nesedí Origin"})
                 return True
-            ok_auth, auth = self._single_auth()
-            if not ok_auth:
+            auth = self._pilot_bearer_auth()
+            if auth is None:
                 self._json(403, {"error": "forbidden"})
                 return True
             try:

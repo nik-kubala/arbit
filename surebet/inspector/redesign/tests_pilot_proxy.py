@@ -18,9 +18,10 @@ import json
 import socket
 import struct
 import threading
+import time
 import unittest
 import zlib
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
@@ -152,7 +153,10 @@ class PilotProxyTests(unittest.TestCase):
                 self.send_header("Content-Type", ctype)
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
-                self.wfile.write(data)
+                try:
+                    self.wfile.write(data)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
 
             def _check_auth(self) -> tuple[bool, int, dict]:
                 auths = self.headers.get_all("Authorization", [])
@@ -289,14 +293,14 @@ class PilotProxyTests(unittest.TestCase):
             ("POST", "/api/pilot/emergency-stop"),
             ("POST", "/api/pilot/session/FortunaSK/login-start"),
         ):
-            code, _, _ = self._req(
+            code, _, raw = self._req(
                 ro_srv.server_port,
                 method,
                 path,
                 body=b"{}" if method == "POST" else None,
                 headers={"Origin": ro_origin, "Authorization": VALID_AUTH},
             )
-            self.assertEqual(code, 403, (method, path))
+            self.assertEqual((code, json.loads(raw)), (403, {"error": "forbidden"}), (method, path))
         self.assertEqual(state["seen"], [])
 
         # 2) Explicit production mode
@@ -310,20 +314,16 @@ class PilotProxyTests(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertFalse(json.loads(raw)["pilot_available"])
 
-        self.assertEqual(
-            self._req(prod_srv.server_port, "GET", "/api/pilot/status", headers={"Authorization": VALID_AUTH})[0],
-            403,
+        code, _, raw = self._req(prod_srv.server_port, "GET", "/api/pilot/status", headers={"Authorization": VALID_AUTH})
+        self.assertEqual((code, json.loads(raw)), (403, {"error": "forbidden"}))
+        code, _, raw = self._req(
+            prod_srv.server_port,
+            "POST",
+            "/api/pilot/emergency-stop",
+            body=b"{}",
+            headers={"Origin": prod_origin, "Authorization": VALID_AUTH},
         )
-        self.assertEqual(
-            self._req(
-                prod_srv.server_port,
-                "POST",
-                "/api/pilot/emergency-stop",
-                body=b"{}",
-                headers={"Origin": prod_origin, "Authorization": VALID_AUTH},
-            )[0],
-            403,
-        )
+        self.assertEqual((code, json.loads(raw)), (403, {"error": "forbidden"}))
         self.assertEqual(state["seen"], [])
 
     def test_meta_pilot_available_probe_and_no_stale_false_cache(self):
@@ -384,10 +384,54 @@ class PilotProxyTests(unittest.TestCase):
         pt_srv = self._start_server(make_server(pt_app, port=0))
         pt_origin = f"http://127.0.0.1:{pt_srv.server_port}"
 
-        # 1) Locked GET -> upstream 401 verbatim; wrong key -> upstream 403 verbatim
-        code, hdrs, raw = self._req(pt_srv.server_port, "GET", "/api/pilot/status")
+        # 1) Unauthenticated / malformed Authorization -> uniform local 403 {"error":"forbidden"}
+        #    BEFORE any path/query/JSON/size parsing (zero upstream hits); wrong Bearer reaches upstream
+        for bad_hdrs in (
+            {},
+            {"Authorization": ""},
+            {"Authorization": "Basic dXNlcjpwYXNz"},
+            {"Authorization": "Bearer "},
+            {"Authorization": "Bearer    "},
+            {"Authorization": "Bearer tok with space"},
+            {"Authorization": "bearer " + VALID_KEY},
+        ):
+            for method, path, body in (
+                ("GET", "/api/pilot/status", None),
+                ("GET", "/api/pilot/status?bad=1", None),
+                ("GET", "/api/pilot/unknown", None),
+                ("GET", "/api/pilot/audits?status=", None),
+                ("GET", "/api/pilot/audits/att_20261216_01/screenshot/../../../etc/passwd", None),
+                ("POST", "/api/pilot/config", b"{}"),
+                ("POST", "/api/pilot/config?bad=1", b"{not-json"),
+                ("POST", "/api/pilot/unknown", b"{not-json"),
+                ("POST", "/api/pilot/config", b'{"x":"' + b"a" * (PILOT_MAX_POST + 64) + b'"}'),
+            ):
+                hdrs_in = dict(bad_hdrs)
+                if method == "POST":
+                    hdrs_in["Origin"] = pt_origin
+                code, hdrs, raw = self._req(pt_srv.server_port, method, path, body=body, headers=hdrs_in)
+                self.assertEqual((code, json.loads(raw)), (403, {"error": "forbidden"}), (bad_hdrs, method, path))
+                self._assert_security_headers(hdrs)
+        unauth_te_status, _, unauth_te_body = self._raw_http(
+            pt_srv.server_port,
+            (
+                f"POST /api/pilot/config HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{pt_srv.server_port}\r\n"
+                f"Origin: {pt_origin}\r\n"
+                f"Transfer-Encoding: chunked\r\n"
+                f"Connection: close\r\n\r\n"
+                f"2\r\n{{}}\r\n0\r\n\r\n"
+            ).encode("ascii"),
+        )
+        self.assertEqual((unauth_te_status, json.loads(unauth_te_body)), (403, {"error": "forbidden"}))
+        self.assertEqual(state["seen"], [])
+
+        # Syntactically valid Bearer token with wrong secret -> forwarded to upstream (401/403 preserved verbatim)
+        code, hdrs, raw = self._req(
+            pt_srv.server_port, "GET", "/api/pilot/status", headers={"Authorization": "Bearer wrong-token"}
+        )
         self.assertEqual(code, 401)
-        self.assertEqual(json.loads(raw), {"error": "unauthorized"})
+        self.assertEqual(json.loads(raw), {"error": "invalid_token"})
         self._assert_security_headers(hdrs)
 
         code, _, raw = self._req(pt_srv.server_port, "GET", "/api/pilot/status", headers={"Authorization": ALT_AUTH})
@@ -490,6 +534,14 @@ class PilotProxyTests(unittest.TestCase):
         before_bad_q = len(state["seen"])
         for bad_path in (
             "/api/pilot/status?x=1",
+            "/api/pilot/audits?",
+            "/api/pilot/audits?status=",
+            "/api/pilot/audits?limit=",
+            "/api/pilot/audits?offset=",
+            "/api/pilot/audits?mode=",
+            "/api/pilot/audits?date=",
+            "/api/pilot/audits?status=%20",
+            "/api/pilot/audits?limit=10&status=",
             "/api/pilot/audits?token=" + VALID_KEY,
             "/api/pilot/audits?limit=10&limit=20",
             "/api/pilot/audits/att_20261216_01?foo=1",
@@ -700,11 +752,21 @@ class PilotProxyTests(unittest.TestCase):
 
         shot_path = "/api/pilot/audits/att_20261216_01/screenshot/0001_submit_click_marked.png"
 
-        # 1) Locked screenshot -> upstream 401 JSON preserved verbatim
+        # 1) Missing auth on screenshot -> local 403 {"error":"forbidden"} with ZERO upstream hits
         code, hdrs, raw = self._req(pt_srv.server_port, "GET", shot_path)
+        self.assertEqual(code, 403)
+        self.assertEqual(hdrs.get("content-type"), "application/json; charset=utf-8")
+        self.assertEqual(json.loads(raw), {"error": "forbidden"})
+        self._assert_security_headers(hdrs)
+        self.assertEqual(state["seen"], [])
+
+        # Wrong Bearer token -> upstream 401 JSON preserved verbatim
+        code, hdrs, raw = self._req(
+            pt_srv.server_port, "GET", shot_path, headers={"Authorization": "Bearer wrong-token"}
+        )
         self.assertEqual(code, 401)
         self.assertEqual(hdrs.get("content-type"), "application/json; charset=utf-8")
-        self.assertEqual(json.loads(raw), {"error": "unauthorized"})
+        self.assertEqual(json.loads(raw), {"error": "invalid_token"})
         self._assert_security_headers(hdrs)
 
         # 2) Wrong key -> upstream 403 JSON preserved verbatim
@@ -793,6 +855,75 @@ class PilotProxyTests(unittest.TestCase):
             403,
         )
         self.assertEqual(len(state["seen"]), before_traversal)
+
+    def test_pilot_binary_early_content_length_and_magic_signature_rejection(self):
+        """Overuje, že `pilot_binary` odmietne nadrozmerný Content-Length PRED čítaním
+        a neplatný PNG podpis po prvých 8 bajtoch bez buffrovania zvyšku tela."""
+        release_stream = threading.Event()
+        self.addCleanup(release_stream.set)
+
+        class SlowMaliciousUpstream(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                if self.path.endswith("/huge_cl.png"):
+                    # Oznámi Content-Length > 8 MiB a nepošle ani 1 bajt tela (blokuje na evente)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(PILOT_MAX_PNG_BYTES + 1024))
+                    self.end_headers()
+                    release_stream.wait(timeout=3.0)
+                    return
+                if self.path.endswith("/tiny_cl.png"):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", "4")
+                    self.end_headers()
+                    release_stream.wait(timeout=3.0)
+                    return
+                if self.path.endswith("/early_bad_magic.png"):
+                    # Oznámi 4 MiB, odošle len prvých 8 ne-PNG bajtov a zablokuje zvyšok
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(4 * 1024 * 1024))
+                    self.end_headers()
+                    try:
+                        self.wfile.write(b"NOT_PNG!")
+                        self.wfile.flush()
+                    except OSError:
+                        return
+                    release_stream.wait(timeout=3.0)
+                    return
+                raw = b'{"error":"not_found"}'
+                self.send_response(404)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        upstream = self._start_server(ThreadingHTTPServer(("127.0.0.1", 0), SlowMaliciousUpstream))
+        tmp = Path(self.enterContext(TemporaryDirectory()))
+        pt_app = AppState(tmp / "pt", f"http://127.0.0.1:{upstream.server_port}", seed=False, preview_tracker=True)
+        pt_srv = self._start_server(make_server(pt_app, port=0))
+
+        for name in ("huge_cl.png", "tiny_cl.png", "early_bad_magic.png"):
+            t0 = time.monotonic()
+            code, hdrs, raw = self._req(
+                pt_srv.server_port,
+                "GET",
+                f"/api/pilot/audits/att_20261216_01/screenshot/{name}",
+                headers={"Authorization": VALID_AUTH},
+            )
+            elapsed = time.monotonic() - t0
+            self.assertEqual(code, 502, name)
+            self.assertEqual(json.loads(raw), {"error": "upstream_unavailable"}, name)
+            self._assert_security_headers(hdrs)
+            # Ak by proxy čakalo na zvyšok tela, trvalo by to ~3.0 s
+            self.assertLess(elapsed, 1.0, f"{name} buffered body instead of failing early ({elapsed:.2f}s)")
+        release_stream.set()
 
     def test_upstream_unavailable_and_malformed_response_return_clean_502(self):
         tmp = Path(self.enterContext(TemporaryDirectory()))
