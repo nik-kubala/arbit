@@ -100,6 +100,10 @@ function item(row) {
 async function eventLink(slot, leg, row) {
   const { bookmaker, source, fixture } = leg;
   const book = bookInfo(bookmaker);
+  if (row.deadline <= now() || leg.deep_link?.capabilities?.event_link === false) {
+    render(slot, 'Odkaz nie je dostupný');
+    return;
+  }
   const preUrl = leg.deep_link?.event_url;
   if (validEventUrl(preUrl, book.key)) {
     render(slot, h('a', { href: preUrl, target: '_blank', rel: 'noopener noreferrer',
@@ -114,7 +118,11 @@ async function eventLink(slot, leg, row) {
   try {
     const query = new URLSearchParams({ bookmaker, source, fixture });
     const data = await api.get(`/api/arb/leg?${query}`);
-    if (!slot.isConnected || row.deadline <= now()) return;
+    if (!slot.isConnected) return;
+    if (row.deadline <= now()) {
+      render(slot, 'Odkaz nie je dostupný');
+      return;
+    }
     if (validEventUrl(data?.event_url, book.key)) {
       render(slot, h('a', { href: data.event_url, target: '_blank', rel: 'noopener noreferrer',
         'aria-label': `Otvoriť zápas v ${book.name} na novej karte`,
@@ -122,7 +130,7 @@ async function eventLink(slot, leg, row) {
       return;
     }
   } catch { /* Missing navigation does not change the published odds. */ }
-  render(slot, 'Odkaz nie je dostupný');
+  if (slot.isConnected) render(slot, 'Odkaz nie je dostupný');
 }
 
 function legView(row, leg, legIndex) {

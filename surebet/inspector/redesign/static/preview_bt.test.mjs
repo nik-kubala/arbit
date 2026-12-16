@@ -498,6 +498,36 @@ describe("createBetTrackerV2Controller security, unlock, 403/lock wipe & privacy
     ctrl.unmount();
   });
 
+  it("keeps idle auto-lock active after unmount() when switching away from Tab 4", async () => {
+    const walletEvents = [];
+    const mockFetch = async (url) => {
+      if (url === "/api/bettracker/v2/overview") {
+        return jsonResponse(200, { totals_by_currency: [{ currency: "EUR", scale: 2, available: 45000 }] });
+      }
+      return jsonResponse(200, { items: [], checks: [], remediation_steps: [], totals_by_currency: [] });
+    };
+
+    const ctrl = createBetTrackerV2Controller({
+      fetchFn: mockFetch,
+      onWalletChange: (w) => walletEvents.push(w),
+      idleMs: 30,
+    });
+
+    const res = await ctrl.unlockWithKey(VALID_KEY);
+    assert.equal(res.ok, true);
+    assert.equal(ctrl.isUnlocked(), true);
+    assert.equal(walletEvents.at(-1).locked, false);
+
+    // Simulate switching to Tab 1 (unmounts Tab 4 DOM while unlocked)
+    ctrl.unmount();
+    assert.equal(ctrl.isUnlocked(), true);
+
+    // Idle timer MUST still fire off-tab and immediately lock RAM + flip #wallet to Zamknuté
+    await new Promise((r) => setTimeout(r, 70));
+    assert.equal(ctrl.isUnlocked(), false);
+    assert.deepEqual(walletEvents.at(-1), { locked: true, availableMinor: null, currency: "EUR", label: "Zamknuté" });
+  });
+
   it("contains zero browser storage or console logging of secrets", () => {
     const src = readFileSync(new URL("./preview_bt.js", import.meta.url), "utf8");
     assert.doesNotMatch(src, /\blocalStorage\b/);
@@ -800,6 +830,95 @@ describe("DOM rendering across all 5 Pro views, statement confirm & privacy wipe
       assert.doesNotMatch(root.textContent, /2 040,00|Arsenal|fortuna\.csv/);
       assert.deepEqual(walletEvents.at(-1), { locked: true, availableMinor: null, currency: "EUR", label: "Zamknuté" });
 
+      ctrl.unmount();
+    } finally {
+      globalThis.Node = prevNode;
+      globalThis.document = prevDoc;
+      globalThis.window = prevWin;
+    }
+  });
+
+  it("preserves sequential edits across action, candidate ticket_id, and note on ambiguous statement rows", async () => {
+    const dom = createMiniDom();
+    const prevNode = globalThis.Node;
+    const prevDoc = globalThis.document;
+    const prevWin = globalThis.window;
+    globalThis.Node = dom.MiniNode;
+    globalThis.document = dom.document;
+    globalThis.window = dom.window;
+
+    try {
+      const posted = [];
+      const mockFetch = async (url, init) => {
+        if (init.method === "POST") posted.push({ url, body: JSON.parse(init.body) });
+        if (url === "/api/bettracker/v2/overview") {
+          return jsonResponse(200, { stopped: false, backup_verified: true, accounts: [], totals_by_currency: [] });
+        }
+        if (url === "/api/bettracker/v2/statements/preview") {
+          return jsonResponse(200, {
+            preview_id: "b".repeat(64),
+            bookmaker: "fortuna",
+            currency: "EUR",
+            scale: 2,
+            filename: "ambig.csv",
+            row_count: 1,
+            summary: { ambiguous: 1 },
+            rows: [{
+              row_id: "r-amb-1",
+              row_number: 2,
+              classification: "ambiguous",
+              statement: { external_ticket_id: "EXT-99", stake_minor: 1500 },
+              candidates: [
+                { ticket_id: "tk-cand-1", stake_minor: 1500 },
+                { ticket_id: "tk-cand-2", stake_minor: 1500 },
+              ],
+            }],
+          });
+        }
+        if (url === "/api/bettracker/v2/statements/confirm") {
+          return jsonResponse(200, { preview_id: "b".repeat(64), applied: { attached_external_ids: 1 }, last_seq: 9 });
+        }
+        return jsonResponse(200, { items: [], checks: [], remediation_steps: [], totals_by_currency: [] });
+      };
+
+      const root = dom.document.createElement("div");
+      const ctrl = createBetTrackerV2Controller({ fetchFn: mockFetch, idleMs: 60_000 });
+      await ctrl.mount(root, "bt-statements");
+      await ctrl.unlockWithKey(VALID_KEY);
+
+      const fileInput = root.find((e) => e.attrs.id === "p-bt-stmt-file");
+      const stmtForm = root.find((e) => String(e.className || "").includes("p-bt-stmt-form"));
+      fileInput.files = [{ name: "ambig.csv", size: 12, async arrayBuffer() { return new TextEncoder().encode("id,stake\n9,15").buffer; } }];
+      stmtForm.dispatch("submit");
+      await new Promise((r) => setTimeout(r, 15));
+
+      const rowEl = root.find((e) => e.attrs["data-stmt-row"] === "r-amb-1");
+      assert.ok(rowEl);
+      const selects = rowEl.findAll((e) => e.tagName === "SELECT");
+      const noteInput = rowEl.find((e) => e.tagName === "INPUT");
+      assert.equal(selects.length, 2);
+
+      // Edit action, then candidate ticket_id, then note without intermediate re-render
+      selects[0].value = "attach_external_id";
+      selects[0].dispatch("change");
+      selects[1].value = "tk-cand-2";
+      selects[1].dispatch("change");
+      noteInput.value = "overené ručne";
+      noteInput.dispatch("input");
+
+      const confirmBtn = root.findAll((e) => e.tagName === "BUTTON").find((b) => b.textContent.includes("Potvrdiť import"));
+      confirmBtn.dispatch("click");
+      await new Promise((r) => setTimeout(r, 15));
+
+      const confirmCall = posted.find((p) => p.url === "/api/bettracker/v2/statements/confirm");
+      assert.ok(confirmCall);
+      assert.deepEqual(confirmCall.body.selections, [{
+        row_id: "r-amb-1",
+        action: "attach_external_id",
+        ticket_id: "tk-cand-2",
+        note: "overené ručne",
+      }]);
+      ctrl.lock();
       ctrl.unmount();
     } finally {
       globalThis.Node = prevNode;

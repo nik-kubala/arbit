@@ -816,6 +816,7 @@ export function createBetTrackerV2Controller({
     authKey = null;
     generation += 1;
     clearIdleTimer();
+    unbindGlobalListeners();
     idleDeadline = 0;
     unlockBusy = false;
     lockError = message || null;
@@ -985,6 +986,7 @@ export function createBetTrackerV2Controller({
       }
       cache.overview = ov;
       unlockBusy = false;
+      bindGlobalListeners();
       armIdle();
       notifyWallet(extractWalletFromOverview(ov));
       await loadViewData(currentView, { skipOverview: true });
@@ -1813,7 +1815,8 @@ export function createBetTrackerV2Controller({
                         class: "select p-bt-stmt-select",
                         "aria-label": `Akcia pre riadok ${row.row_number ?? row.row_id}`,
                         onchange: (e) => {
-                          cache.stmtSelections[row.row_id] = { ...sel, action: e.target.value };
+                          const cur = cache.stmtSelections[row.row_id] || sel;
+                          cache.stmtSelections[row.row_id] = { ...cur, action: e.target.value };
                         },
                       }, ...allowed.map((act) => h("option", { value: act, selected: sel.action === act },
                         STATEMENT_ACTION_LABELS[act] || act))),
@@ -1821,7 +1824,8 @@ export function createBetTrackerV2Controller({
                         class: "select p-bt-stmt-select",
                         "aria-label": `Kandidát tiketu pre riadok ${row.row_number ?? row.row_id}`,
                         onchange: (e) => {
-                          cache.stmtSelections[row.row_id] = { ...sel, ticket_id: e.target.value || null };
+                          const cur = cache.stmtSelections[row.row_id] || sel;
+                          cache.stmtSelections[row.row_id] = { ...cur, ticket_id: e.target.value || null };
                         },
                       },
                         h("option", { value: "", selected: !sel.ticket_id }, "— vyber tiket —"),
@@ -1838,7 +1842,8 @@ export function createBetTrackerV2Controller({
                         placeholder: "Poznámka (voliteľné)",
                         value: sel.note || "",
                         oninput: (e) => {
-                          cache.stmtSelections[row.row_id] = { ...sel, note: e.target.value };
+                          const cur = cache.stmtSelections[row.row_id] || sel;
+                          cache.stmtSelections[row.row_id] = { ...cur, note: e.target.value };
                         },
                       }),
                     ]));
@@ -1914,8 +1919,10 @@ export function createBetTrackerV2Controller({
   }
 
   function unmount() {
-    clearIdleTimer();
-    unbindGlobalListeners();
+    if (!authKey) {
+      clearIdleTimer();
+      unbindGlobalListeners();
+    }
     if (mountedRoot) {
       clear(mountedRoot);
       mountedRoot = null;

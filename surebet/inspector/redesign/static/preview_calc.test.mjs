@@ -479,6 +479,7 @@ test('calculator() inline 2-leg vs 3-leg row + opts.initialMode', () => {
   withMiniDom(doc => {
     const row2 = {
       deadline: Date.now() / 1000 + 300,
+      payout_basis: 'market_outcomes',
       scannerRow: { key: 'k1', first_seen: 1, market: 'h2h', start: 2, legs: [] },
       legs: [
         { bookmaker: 'MonacoBetSK', outcome: 'home', selection_name: 'Domáci', price: 2.15, stake: 10 },
@@ -519,5 +520,36 @@ test('calculator() inline 2-leg vs 3-leg row + opts.initialMode', () => {
     assert.equal(root3.find(el => el.classList.contains('p-calc-tabs')), null);
     assert.equal(root3.find(el => el.classList.contains('p-calc-recalc')), null);
     assert.ok(root3.find(el => el.classList.contains('p-calc-optimizer')));
+
+    // Fail-closed: 2-leg riadok bez overenej payout_basis ('market_outcomes') NIKDY nezobrazí klasický optimizer ani prepínač
+    const rowUnsupported = {
+      deadline: Date.now() / 1000 + 300,
+      payout_basis: null,
+      legs: [
+        { bookmaker: 'MonacoBetSK', outcome: 'home', selection_name: 'Domáci', price: 2.15, stake: null },
+        { bookmaker: 'FortunaSK', outcome: 'away', selection_name: 'Hostia', price: 2.05, stake: null },
+      ],
+    };
+    const rootUnsup = doc.createElement('div');
+    calculator(rootUnsup, rowUnsupported, false, { policy: { stake: 25, leg_limit: 15 }, initialMode: 'recalc' });
+    assert.equal(rootUnsup.find(el => el.classList.contains('p-calc-tabs')), null);
+    assert.equal(rootUnsup.find(el => el.classList.contains('p-calc-optimizer')), null);
+    assert.ok(rootUnsup.find(el => el.classList.contains('p-calc-recalc')));
+
+    // Podporovaný riadok bez predpočítaných vkladov (stake: null) použije policy.stake a hneď dopočíta vklady (nie 0 €)
+    const rowUnallocated = {
+      deadline: Date.now() / 1000 + 300,
+      payout_basis: 'market_outcomes',
+      legs: [
+        { bookmaker: 'Tipos', outcome: 'home', selection_name: 'Domáci', price: 2.15, stake: null },
+        { bookmaker: 'FortunaSK', outcome: 'away', selection_name: 'Hostia', price: 2.05, stake: null },
+      ],
+    };
+    const rootUnalloc = doc.createElement('div');
+    calculator(rootUnalloc, rowUnallocated, false, { policy: { stake: 40, leg_limit: 25 } });
+    const unallocOpt = rootUnalloc.find(el => el.classList.contains('p-calc-optimizer'));
+    const budgetInput = unallocOpt.find(el => el.tagName === 'INPUT' && el.getAttribute('aria-label') === 'Celkový vklad v eurách');
+    assert.equal(budgetInput.value, '40');
+    assert.match(unallocOpt.find(el => el.classList.contains('result')).textContent, /Min\. zisk/);
   });
 });

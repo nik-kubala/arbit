@@ -73,7 +73,7 @@ BETTRACKER_V2_POST_LIMITS = {
     "statements/preview": 5 * 1024 * 1024,
     "statements/confirm": 5 * 1024 * 1024 + 512 * 1024,
 }
-_PROXY_JSON_STATUSES = frozenset((200, 201, 400, 403, 404, 409, 413, 422, 503))
+_PROXY_JSON_STATUSES = frozenset((200, 201, 400, 401, 403, 404, 409, 413, 422, 429, 503))
 SCENARIOS = ("normal", "empty", "slow", "error")
 
 
@@ -612,13 +612,16 @@ def make_server(app: AppState, host: str = "127.0.0.1", port: int = 18795) -> Th
             self._send(code, json.dumps(data, ensure_ascii=False, separators=(",", ":"), default=str).encode())
 
         def _host_ok(self) -> bool:
-            return (self.headers.get("Host") or "").rsplit(":", 1)[0] in LOCAL_HOSTS
+            hosts = self.headers.get_all("Host", [])
+            return len(hosts) == 1 and hosts[0].rsplit(":", 1)[0] in LOCAL_HOSTS
 
         def _origin_ok(self) -> bool:
-            origin = self.headers.get("Origin")
-            if not origin:
+            hosts = self.headers.get_all("Host", [])
+            origins = self.headers.get_all("Origin", [])
+            if len(hosts) != 1 or len(origins) != 1:
                 return False
-            return urlparse(origin).netloc == (self.headers.get("Host") or "")
+            u = urlparse(origins[0])
+            return u.scheme == "http" and u.netloc == hosts[0] and u.path == "" and not u.query and not u.fragment
 
         def _single_auth(self) -> tuple[bool, str | None]:
             auths = self.headers.get_all("Authorization", [])

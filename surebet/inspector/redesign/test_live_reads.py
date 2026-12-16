@@ -452,8 +452,12 @@ class PreviewTrackerProxyRoutes(unittest.TestCase):
             def do_GET(self):
                 self._record("GET")
                 if self.path.startswith("/api/bettracker/v2/"):
+                    if self.headers.get_all("Authorization") == ["Bearer " + "b" * 64]:
+                        return self._reply(401, {"error": "unauthorized"})
                     if self.headers.get_all("Authorization") != [valid_token]:
                         return self._reply(403, {"error": "forbidden"})
+                    if "rate_limit=1" in self.path:
+                        return self._reply(429, {"error": "rate_limited"})
                     return self._reply(200, {"ok": True, "path": self.path, "seq": len(seen)})
                 return self._reply(200, {"ok": True, "path": self.path, "seq": len(seen)})
 
@@ -523,10 +527,12 @@ class PreviewTrackerProxyRoutes(unittest.TestCase):
         self.assertEqual(self._req(pt_srv.server_port, "GET", "/api/prefill/telemetry?limit=10")[0], 200)
         self.assertEqual(self._req(pt_srv.server_port, "GET", "/api/arb/prep/stats?sport=soccer")[0], 200)
 
-        # POST /api/arb/start + other upstream POSTs: origin check, headers, no X-Forwarded-*, body caps
+        # POST /api/arb/start + other upstream POSTs: origin check (incl. scheme), headers, no X-Forwarded-*, body caps
         self.assertEqual(self._req(pt_srv.server_port, "POST", "/api/arb/start", body=b"{}")[0], 403)
         self.assertEqual(self._req(pt_srv.server_port, "POST", "/api/arb/start",
                                    body=b"{}", headers={"Origin": "https://evil.example"})[0], 403)
+        self.assertEqual(self._req(pt_srv.server_port, "POST", "/api/arb/start",
+                                   body=b"{}", headers={"Origin": f"https://127.0.0.1:{pt_srv.server_port}"})[0], 403)
         code, _, raw = self._req(
             pt_srv.server_port, "POST", "/api/arb/start",
             body=b'{"stake":100}',
@@ -556,6 +562,15 @@ class PreviewTrackerProxyRoutes(unittest.TestCase):
         code, _, raw = self._req(pt_srv.server_port, "GET", "/api/bettracker/v2/overview")
         self.assertEqual(code, 403)
         self.assertEqual(json.loads(raw), {"error": "forbidden"})
+        # Upstream 401 and 429 pass through verbatim (never masked as 502)
+        code, _, raw = self._req(pt_srv.server_port, "GET", "/api/bettracker/v2/overview",
+                                 headers={"Authorization": "Bearer " + "b" * 64})
+        self.assertEqual(code, 401)
+        self.assertEqual(json.loads(raw), {"error": "unauthorized"})
+        code, _, raw = self._req(pt_srv.server_port, "GET", "/api/bettracker/v2/overview?rate_limit=1",
+                                 headers={"Authorization": valid_token})
+        self.assertEqual(code, 429)
+        self.assertEqual(json.loads(raw), {"error": "rate_limited"})
 
         c1, h1, b1 = self._req(pt_srv.server_port, "GET", "/api/bettracker/v2/overview?as_of_seq=1",
                                headers={"Authorization": valid_token, "X-Forwarded-For": "1.2.3.4"})
