@@ -13,23 +13,31 @@ Dokumentujú správanie vlny 2B na strane brány:
 """
 from __future__ import annotations
 
+import base64
 import copy
+import dataclasses
 import gzip
 import json
 import os
+import struct
 import tempfile
+import threading
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
+from ...cdp_gateway.gateway import Gateway
+from ...identity import SquadClass
 from ...ingestion import testkit
-from ...ingestion.contract import Health, Market, market_confirmed_at, market_confirmation_trusted
+from ...ingestion.contract import (Fixture, Health, Market, Selection, Semantics, SUSPENDED,
+                                   market_confirmed_at, market_confirmation_trusted)
 from ...ingestion.freshness import DEFAULT_PREMATCH_POLICY, PrematchFreshnessPolicy
 from ...ingestion.store import OddsStore
-from ..tipos.api import decode, walk
-from . import INFO, mapping
-from .cdp_source import CaptureSource, SOURCE, _REVIEW_BUDGET, _review_rows_cap
-from .tests import (LIST, PREMATCH, _declare, _event_at, _event_bytes, _fields, _item, _load, _pb,
-                    event_types, list_page, page_item)
+from ..tipos.api import decode, decode_event_bytes, decode_raw_events, walk, walk_raw
+from . import INFO, cdp_source, mapping
+from .cdp_source import CaptureSource, SOURCE, _REVIEW_BUDGET, _review_rows_cap, _same_fixture_content
+from .tests import (LIST, PREMATCH, _declare, _event, _event_at, _event_bytes, _fields, _item, _load, _pb,
+                    _read_varint, _varint, event_types, list_page, page_item)
 
 T0 = _load(PREMATCH)["t"]
 EXT = "/WebServices/Api/SportsBettingService.svc/GetWebStandardEventExt"
@@ -609,6 +617,502 @@ def test_fuzz_rejects_nan_bool_zero_and_overflow_captured_at():
         item = {**base, "captured_at": bad_at}
         assert src.accept(item) == "bad_capture_time", (bad_at, src.accept(item))
     assert src._last_accept is None and not src._fixtures
+
+
+# ------------------------------------------------------------------ 8. Bezstratový per-event fast-path & struct_ver
+
+def _raw_fields(buf: bytes) -> list[tuple[int, int, bytes]]:
+    """Rozloží protobuf na (field, wire, raw_value_bytes) bez straty ľubovoľného wire typu (0/1/2/5)."""
+    out: list[tuple[int, int, bytes]] = []
+    p = 0
+    while p < len(buf):
+        key, p = _read_varint(buf, p)
+        field, wire = key >> 3, key & 7
+        if wire == 0:
+            start = p
+            _, p = _read_varint(buf, p)
+            out.append((field, wire, buf[start:p]))
+        elif wire == 2:
+            n, p = _read_varint(buf, p)
+            out.append((field, wire, buf[p:p + n]))
+            p += n
+        elif wire == 5:
+            out.append((field, wire, buf[p:p + 4]))
+            p += 4
+        elif wire == 1:
+            out.append((field, wire, buf[p:p + 8]))
+            p += 8
+        else:
+            raise AssertionError(f"neočakávaný wire {wire}")
+    return out
+
+
+def _encode_raw_fields(items: list[tuple[int, int, bytes]]) -> bytes:
+    parts = []
+    for field, wire, payload in items:
+        tag = _varint((field << 3) | wire)
+        if wire == 2:
+            parts.append(tag + _varint(len(payload)) + payload)
+        else:
+            parts.append(tag + payload)
+    return b"".join(parts)
+
+
+def _mutate_first_rate(ev_bytes: bytes, new_rate: float) -> bytes:
+    """Zmení presne jeden kurz (prvý `Odds.Rate`) v surových protobuf bajtoch `Event`."""
+    def patch_odds(b: bytes) -> bytes:
+        rows = _raw_fields(b)
+        out = []
+        done = False
+        for f, w, v in rows:
+            if f == 3 and not done:
+                done = True
+                if w == 5:
+                    out.append((f, 5, struct.pack("<f", new_rate)))
+                else:
+                    out.append((f, 1, struct.pack("<d", new_rate)))
+            else:
+                out.append((f, w, v))
+        assert done, "Odds bez poľa Rate"
+        return _encode_raw_fields(out)
+
+    def descend(b: bytes, path: tuple[int, ...]) -> bytes:
+        if not path:
+            return patch_odds(b)
+        target = path[0]
+        rows = _raw_fields(b)
+        out = []
+        done = False
+        for f, w, v in rows:
+            if f == target and w == 2 and not done:
+                done = True
+                out.append((f, w, descend(v, path[1:])))
+            else:
+                out.append((f, w, v))
+        assert done, f"pole {target} sa nenašlo"
+        return _encode_raw_fields(out)
+
+    # Event(6=GameGroups) -> GameGroup(3=Games) -> Game(6=Details) -> Detail(4=OddsList) -> Odds(3=Rate)
+    return descend(ev_bytes, (6, 3, 6, 4))
+
+
+def _list_page_with_league(bodies: list[bytes], declared: int, *, league_id: str, league_name: str,
+                           sport_id: str = "28", sport_name: str = "Futbal", games: list[int] | None = None) -> str:
+    league = _pb(1, _pb(1, league_id.encode()) + _pb(2, league_name.encode()) + b"".join(_pb(5, e) for e in bodies))
+    country = _pb(1, _pb(1, b"21") + _pb(2, b"Krajina")) + _pb(2, league)
+    sport = _pb(1, _pb(1, sport_id.encode()) + _pb(2, sport_name.encode())) + _pb(4, country)
+    msg = _pb(1, _pb(1, sport)) + _pb(3, declared)
+    for g in (games or ()):
+        msg += _pb(2, _pb(1, g) + _pb(2, f"Typ {g}".encode()))
+    return base64.b64encode(msg).decode()
+
+
+def _assert_fixture_deep_equal(a: Fixture, b: Fixture) -> None:
+    assert a == b
+    assert a.extra == b.extra
+    assert len(a.markets) == len(b.markets)
+    for ma, mb in zip(a.markets, b.markets, strict=True):
+        assert ma == mb and ma.extra == mb.extra
+        assert len(ma.selections) == len(mb.selections)
+        for sa, sb in zip(ma.selections, mb.selections, strict=True):
+            assert sa == sb and sa.extra == sb.extra
+
+
+def test_fast_path_differential_equivalence_comprehensive():
+    """Vyčerpávajúci diferenciálny test `CaptureSource(fast_path=True)` vs `CaptureSource(fast_path=False)`:
+    bitovo zhodné `Batch`, `Fixture` (vrátane `.extra`), `OddsStore`, `status()` aj `plan()` naprieč
+    nezmeneným zberom, mutáciou jediného kurzu, A->B->A návratom, zmenou ligy, užším zoznamom s `_held`
+    trhmi, starším úplným detailom po novšom čiastočnom, `IsLive` (list+detail), tombstonami, `_drop_missing`,
+    neúplnou dávkou s medzerou, priamou mutáciou `_apply`/`_fixtures`, `_prune` aj `resync`."""
+    now = [T0 + 600.0]
+    fast = CaptureSource(clock=lambda: now[0], fast_path=True)
+    slow = CaptureSource(clock=lambda: now[0], fast_path=False)
+    store_f = OddsStore(clock=lambda: now[0])
+    store_s = OddsStore(clock=lambda: now[0])
+
+    def accept_both(item: dict, expected: str | None = None) -> None:
+        rf = fast.accept(item)
+        rs = slow.accept(item)
+        assert rf == rs == expected, (rf, rs, expected)
+
+    def check_identical(*, strict_sel_identity: bool = True) -> tuple:
+        (bf,) = fast.collect()
+        (bs,) = slow.collect()
+        assert bf.kind == bs.kind
+        assert bf.removed == bs.removed
+        assert bf.confirmed == bs.confirmed
+        assert bf.market_confirmed == bs.market_confirmed
+        assert bf.coverage == bs.coverage
+        assert bf.health == bs.health
+        assert len(bf.fixtures) == len(bs.fixtures)
+        for fa, fb in zip(bf.fixtures, bs.fixtures, strict=True):
+            _assert_fixture_deep_equal(fa, fb)
+        assert store_f.apply(bf).status == "applied"
+        assert store_s.apply(bs).status == "applied"
+        assert set(fast._fixtures) == set(slow._fixtures)
+        for fid in fast._fixtures:
+            _assert_fixture_deep_equal(fast._fixtures[fid], slow._fixtures[fid])
+        assert fast._held == slow._held
+        assert fast.status() == slow.status()
+        assert fast.plan(now[0]) == slow.plan(now[0])
+        sf_fx = {fx.id: fx for fx in store_f.sources(INFO.bookmaker, now[0])[0].fixtures}
+        ss_fx = {fx.id: fx for fx in store_s.sources(INFO.bookmaker, now[0])[0].fixtures}
+        assert set(sf_fx) == set(ss_fx)
+        for fid, fx in sf_fx.items():
+            for mf, cf, ms, cs in zip(fx.markets, fast._fixtures[fid].markets,
+                                      ss_fx[fid].markets, slow._fixtures[fid].markets, strict=True):
+                if ms.selections is cs.selections:
+                    assert mf.selections is cf.selections
+                if strict_sel_identity:
+                    assert mf.selections is cf.selections
+        return bf, bs
+
+    ev101 = _event_at(101, int((T0 + 7200) * 1000))
+    ev102 = _event_at(102, int((T0 + 7200) * 1000))
+    ev101_mut = _mutate_first_rate(ev101, 4.321)
+    assert ev101_mut != ev101
+
+    # 1. Počiatočná úplná stránka (miss) + 2× nezmenené opakovanie (super-fast hit + prázdna delta)
+    rv1 = list_page([], 2, bodies=[ev101, ev102], games=[19])
+    accept_both(page_item(rv1, skip=0, top=4, page=0, pass_=1, at=T0, games=[19]))
+    bf, _ = check_identical()
+    assert bf.kind == "snapshot" and len(bf.fixtures) == 2
+
+    accept_both(page_item(rv1, skip=0, top=4, page=0, pass_=2, at=T0 + 10, games=[19]))
+    bf, _ = check_identical()
+    assert not bf.fixtures and len(bf.confirmed) == 2 and bf.market_confirmed
+
+    # Druhý collect bez nového acceptu = prázdna delta
+    bf, _ = check_identical()
+    assert not bf.fixtures and not bf.confirmed and not bf.market_confirmed
+
+    # Ďalší nezmenený sweep – overenie reťazca `old is template`
+    accept_both(page_item(rv1, skip=0, top=4, page=0, pass_=3, at=T0 + 20, games=[19]))
+    bf, _ = check_identical()
+    assert not bf.fixtures and len(bf.confirmed) == 2
+
+    # 2. Mutácia jediného kurzu v 101 (102 ostáva nezmenený) -> 101 pošle Fixture, 102 len confirmed
+    rv2 = list_page([], 2, bodies=[ev101_mut, ev102], games=[19])
+    accept_both(page_item(rv2, skip=0, top=4, page=0, pass_=4, at=T0 + 30, games=[19]))
+    bf, _ = check_identical()
+    assert [f.id for f in bf.fixtures] == ["101"]
+    assert bf.confirmed == (("102", T0 + 30),)
+    assert len(fast._raw_keys_by_fid["101"]) == 1, "starý snapshot po zmene kurzu musí byť uvoľnený okamžite"
+
+    # 3. A -> B -> A medzi dvoma collect() volaniami: obsah sa vrátil na stav z posledného collect()
+    accept_both(page_item(rv1, skip=0, top=4, page=0, pass_=5, at=T0 + 35, games=[19]))
+    accept_both(page_item(rv2, skip=0, top=4, page=0, pass_=6, at=T0 + 36, games=[19]))
+    bf, _ = check_identical(strict_sel_identity=False)
+    assert not bf.fixtures and len(bf.confirmed) == 2
+
+    # 4. Zmena kategórie/ligy pri BAJTOVO ZHODNOM `Event` -> zmena `competition` a `competition_id`
+    rv_moved = _list_page_with_league([ev101_mut, ev102], 2, league_id="99", league_name="Ina Liga", games=[19])
+    accept_both(page_item(rv_moved, skip=0, top=4, page=0, pass_=7, at=T0 + 40, games=[19]))
+    bf, _ = check_identical()
+    assert sorted(f.id for f in bf.fixtures) == ["101", "102"]
+    assert fast._fixtures["101"].competition == "Krajina / Ina Liga"
+    assert fast._fixtures["101"].competition_id == "99"
+
+    # 5. Detail 3925289 (194 trhov) + užší čiastočný zoznam (GameIds=[19]) opakovane -> 193 `_held` trhov ostáva na T0+50!
+    accept_both(_full_detail_item(T0 + 50))
+    check_identical()
+    narrow_rv = list_page([], 1, games=[19], bodies=[event_types({"19"})])
+    accept_both(page_item(narrow_rv, skip=0, top=4, page=0, pass_=1, cat="29", at=T0 + 60, games=[19]))
+    check_identical()
+    accept_both(page_item(narrow_rv, skip=0, top=4, page=0, pass_=2, cat="29", at=T0 + 70, games=[19]))
+    bf, _ = check_identical()
+    fx_d = fast._fixtures["3925289"]
+    assert not bf.fixtures
+    assert all(m.confirmed_at == (T0 + 70 if m.type_id == "19" else T0 + 50) for m in fx_d.markets)
+    assert len(fast._held["3925289"]) == len(fx_d.markets) - sum(1 for m in fx_d.markets if m.type_id == "19")
+
+    # 6. Starší úplný detail (T0+65) po novšom čiastočnom (T0+70) + neskorší úplný detail (T0+80)
+    accept_both(_full_detail_item(T0 + 65))
+    check_identical()
+    assert all(m.confirmed_at == (T0 + 70 if m.type_id == "19" else T0 + 65) for m in fast._fixtures["3925289"].markets)
+    accept_both(_full_detail_item(T0 + 80))
+    check_identical()
+    assert all(m.confirmed_at == T0 + 80 for m in fast._fixtures["3925289"].markets)
+    # Opakovaný úplný detail (super-fast hit v _detail)
+    accept_both(_full_detail_item(T0 + 90))
+    bf, _ = check_identical()
+    assert not bf.fixtures and bf.confirmed == (("3925289", T0 + 90),)
+
+    # 7. Stale complete a stale partial replay -> no-op a nesmie pokaziť cache
+    accept_both(_full_detail_item(T0 + 75))
+    accept_both(page_item(narrow_rv, skip=0, top=4, page=0, pass_=2, cat="29", at=T0 + 68, games=[19]))
+    check_identical()
+
+    # 8. Zlý EventID a viac-zápasový Ext -> parse_error bez zmeny stavu
+    accept_both(_item(EXT, {"EventID": 999}, _load(PREMATCH)["response"]["ReturnValue"], at=T0 + 95), "parse_error")
+    accept_both(_item(EXT, {"EventID": 3925289}, _ext_rv([_event_bytes(), ev101]), at=T0 + 95), "parse_error")
+    check_identical()
+
+    # 9. IsLive v zozname (101) + opakovaný IsLive cache hit + starší prematch blokovaný tombstonom
+    live101 = _live_event(101, int((T0 + 7200) * 1000))
+    rv_live = list_page([], 2, bodies=[live101, ev102], games=[19])
+    accept_both(page_item(rv_live, skip=0, top=4, page=0, pass_=8, at=T0 + 100, games=[19]))
+    bf, _ = check_identical()
+    assert "101" not in fast._fixtures and "101" in bf.removed
+    accept_both(page_item(rv_live, skip=0, top=4, page=0, pass_=9, at=T0 + 110, games=[19]))
+    check_identical()
+    # Stale prematch pre 101 sa ignoruje tombstonom
+    accept_both(page_item(rv1, skip=0, top=4, page=0, pass_=10, at=T0 + 95, games=[19]))
+    check_identical()
+    assert "101" not in fast._fixtures
+    # Stale IsLive detail pre 102 (starší než T0+110) sa ignoruje a nezmaže 102
+    live102 = _live_event(102, int((T0 + 7200) * 1000))
+    accept_both(_item(EXT, {"EventID": 102}, _ext_rv([live102]), at=T0 + 50))
+    check_identical()
+    assert "102" in fast._fixtures
+    # Aktuálny IsLive detail pre 102 ho zneplatní
+    accept_both(_item(EXT, {"EventID": 102}, _ext_rv([live102]), at=T0 + 120))
+    bf, _ = check_identical()
+    assert "102" not in fast._fixtures and "102" in bf.removed
+
+    # 10. Neúplná dávka s medzerou (Skip=2) nič neodstráni; úplná prázdna dávka odstráni 3925289 z cat="29"
+    accept_both(page_item(list_page([], 2, bodies=[]), skip=2, top=4, page=1, pass_=3, cat="29", at=T0 + 130))
+    check_identical()
+    assert "3925289" in fast._fixtures
+    accept_both(page_item(list_page([], 0, bodies=[]), skip=0, top=4, page=0, pass_=4, cat="29", at=T0 + 140))
+    bf, _ = check_identical()
+    assert "3925289" not in fast._fixtures and "3925289" in bf.removed
+
+    # 11. Priama mutácia `_apply` (Selection.extra) a `_fixtures[fid] = ...`, potom cache-hit sweep
+    ev103 = _event_at(103, int((T0 + 7200) * 1000))
+    rv103 = list_page([], 1, bodies=[ev103], games=[19])
+    accept_both(page_item(rv103, skip=0, top=4, page=0, pass_=11, at=T0 + 150, games=[19]))
+    check_identical()
+    for s in (fast, slow):
+        fx = s._fixtures["103"]
+        m0 = fx.markets[0]
+        upd = replace(m0, selections=(replace(m0.selections[0], extra={"state": 9}), *m0.selections[1:]),
+                      confirmed_at=T0 + 155)
+        s._apply(replace(fx, markets=(upd,), complete=False, confirmed_at=T0 + 155), "")
+    check_identical(strict_sel_identity=False)
+    assert fast._fixtures["103"].markets[0].selections[0].extra == {"state": 9}
+    # Ďalší sweep pre 103 (cache hit v fast, pričom `old is not template` kvôli mutácii)
+    accept_both(page_item(rv103, skip=0, top=4, page=0, pass_=12, at=T0 + 160, games=[19]))
+    check_identical(strict_sel_identity=False)
+
+    # 12. `_prune` starého zápasu + `resync`
+    old_ev = _event_at(104, int((T0 - 8 * 3600) * 1000))
+    accept_both(page_item(list_page([], 2, bodies=[ev103, old_ev], games=[19]), skip=0, top=4, page=0, pass_=13,
+                          at=T0 + 170, games=[19]))
+    bf, _ = check_identical()
+    assert "104" not in fast._fixtures and "104" not in fast._raw_keys_by_fid
+    fast.resync(SOURCE)
+    slow.resync(SOURCE)
+    bf, _ = check_identical()
+    assert bf.kind == "snapshot" and [f.id for f in bf.fixtures] == ["103"]
+
+
+def test_fast_path_mid_page_corrupt_protobuf_is_atomic():
+    """Poškodený protobuf v strede stránky (zápas 0 platný aj v cache, zápas 1 poškodený) musí odmietnuť
+    celú stránku atomicky: zápas 0 sa nesmie osviežiť a `_passes`/`_requested`/`_accepted` ostanú nedotknuté."""
+    src = _fresh_src(T0)
+    ev101 = _event_at(101, int((T0 + 7200) * 1000))
+    rv_ok = list_page([], 1, bodies=[ev101], games=[19])
+    assert src.accept(page_item(rv_ok, skip=0, top=4, page=0, pass_=1, at=T0, games=[19])) is None
+    assert src._fixtures["101"].confirmed_at == T0
+    assert src._passes["28"]["pass"] == "1"
+    accepted_before = src._accepted
+
+    # 4 rôzne druhy poškodenia podsprávy `Event` (wire=7, useknutý varint, useknutá dĺžka, neplatné UTF-8)
+    bad_events = [
+        b"\x0f",                            # neznámy wire type 7
+        b"\x08\x80\x80",                    # neukončený varint
+        b"\x12\x20abc",                     # deklarovaná dĺžka 32, len 3 bajty
+        _pb(1, 102) + _pb(2, b"\xff\xfe"),  # neplatné UTF-8 v Name
+    ]
+    for idx, bad in enumerate(bad_events, start=2):
+        rv_bad = list_page([], 2, bodies=[ev101, bad], games=[25])
+        assert src.accept(page_item(rv_bad, skip=0, top=4, page=0, pass_=idx, at=T0 + 10 * idx,
+                                    games=[25])) == "parse_error"
+        assert src._fixtures["101"].confirmed_at == T0, "zápas 0 nesmie byť aplikovaný pred validáciou celej stránky"
+        assert src._passes["28"]["pass"] == "1", "neplatná stránka nesmie prepnúť pass"
+        assert src._requested["28"] == (19,), "neplatná stránka nesmie zmeniť requested GameIds"
+        assert src._accepted == accepted_before
+
+    # Poškodený Ext detail tiež nesmie nič zmeniť
+    assert src.accept(_item(EXT, {"EventID": 101}, _ext_rv([bad_events[0]]), at=T0 + 100)) == "parse_error"
+    assert src._fixtures["101"].confirmed_at == T0
+
+
+def test_fast_path_raw_cache_bounded_and_evicts():
+    """LRU cache surových `Event` je striktne ohraničená `_RAW_CACHE_MAX` a okamžite uvoľňuje staré snímky
+    pri zmene kurzov, `_drop_missing`, `_invalidate_live` aj `_prune`."""
+    src = _fresh_src(T0)
+    start_ms = int((T0 + 7200) * 1000)
+    with patch.object(cdp_source, "_RAW_CACHE_MAX", 16):
+        bodies = [_event_at(1000 + i, start_ms) for i in range(40)]
+        rv = list_page([], len(bodies), bodies=bodies)
+        assert src.accept(page_item(rv, skip=0, top=50, page=0, pass_=1, at=T0)) is None
+        assert len(src._raw_cache) == 16
+        assert sum(len(v) for v in src._raw_keys_by_fid.values()) == len(src._raw_cache)
+
+        # Zmena kurzov na zápase v cache uvoľní predošlú snímku (žiadne hromadenie historických verzií)
+        live_fid = next(iter(src._raw_keys_by_fid))
+        mut = _mutate_first_rate(_event_at(int(live_fid), start_ms), 3.777)
+        assert src.accept(_item(EXT, {"EventID": int(live_fid)}, _ext_rv([mut]), at=T0 + 5)) is None
+        assert len(src._raw_keys_by_fid[live_fid]) == 1
+        assert len(src._raw_cache) <= 16
+
+        # `_invalidate_live` uvoľní prematch snímku (nahradí ju ľahkým `fixture=None` live záznamom)
+        assert src.accept(_item(EXT, {"EventID": int(live_fid)}, _ext_rv([_live_event(int(live_fid), start_ms)]),
+                                at=T0 + 10)) is None
+        assert all(src._raw_cache[k].is_live and src._raw_cache[k].fixture is None
+                   for k in src._raw_keys_by_fid.get(live_fid, ()))
+
+        # `_drop_missing` zmaže chýbajúce zápasy aj ich cache záznamy
+        assert src.accept(page_item(list_page([], 0, bodies=[]), skip=0, top=50, page=0, pass_=2,
+                                    at=T0 + 20)) is None
+        assert not src._fixtures
+        assert all(h.fixture is None for h in src._raw_cache.values())
+
+        # `_prune` zmaže starý začatý zápas aj z cache
+        stale_ev = _event_at(9999, int((T0 - 10 * 3600) * 1000))
+        assert src.accept(_item(EXT, {"EventID": 9999}, _ext_rv([stale_ev]), at=T0 + 30)) is None
+        assert "9999" in src._raw_keys_by_fid
+        src.collect()
+        assert "9999" not in src._fixtures and "9999" not in src._raw_keys_by_fid
+
+
+def test_same_fixture_content_and_market_slots_contract_reflection():
+    """Reflexia kontraktu: `_same_fixture_content` musí pokryť KAŽDÉ `compare=True` pole na `Fixture` a `Market`
+    (okrem `confirmed_at`/`observed_at`/`markets`) a poradie `Market.__slots__` musí sedieť s pozičným
+    konštruktorom v `_restamp_markets`/`_stamp`."""
+    expected_market_slots = (
+        "id", "name", "selections", "type_id", "status", "semantics", "note",
+        "observed_at", "source_ts", "transport", "confirmed_at", "max_age", "extra",
+    )
+    assert tuple(Market.__slots__) == expected_market_slots, Market.__slots__
+
+    src = _fresh_src(T0)
+    assert src.accept(_full_detail_item(T0)) is None
+    fx = src._fixtures["3925289"]
+    assert _same_fixture_content(fx, fx)
+    # Len zmena confirmed_at / observed_at / extra -> stále rovnaký obsah (zhodné so starým tokenom)
+    fx_times = replace(
+        fx, confirmed_at=T0 + 99, observed_at=T0 + 99, extra={"x": 1},
+        markets=tuple(replace(m, confirmed_at=T0 + 99, observed_at=T0 + 99, extra={"y": 2}) for m in fx.markets),
+    )
+    assert _same_fixture_content(fx, fx_times)
+
+    fixture_mutations = {
+        "id": "other-id",
+        "name": "Iny - Zapas",
+        "sport_raw": "Hokej",
+        "max_age": fx.max_age + 1.0,
+        "sport": "icehockey",
+        "competition": "Ina sutaz",
+        "competition_id": "99999",
+        "home": "Iny Domaci",
+        "away": "Iny Hostia",
+        "start": (fx.start or 0.0) + 60.0,
+        "live": not fx.live,
+        "status": SUSPENDED,
+        "complete": not fx.complete,
+        "declared_markets": (fx.declared_markets or 0) + 1,
+        "source_ts": 123456.0,
+        "url": "https://sport.synottip.sk/test",
+        "score": "1-0",
+        "clock": "12'",
+        "refs": {"synottip-statistics": "99999999"},
+        "squad": SquadClass(gender="women"),
+        "identity_conflict": True,
+        "participant_ids": ("p1", "p2"),
+        "identity_extra_refs": (("soccer", "ns", "42"),),
+        "identity_extra_headers": (("soccer", 1795000000.0, "A", "B", "L"),),
+    }
+    fx_compare_fields = {f.name for f in dataclasses.fields(Fixture)
+                         if f.compare and f.name not in ("confirmed_at", "observed_at", "markets")}
+    assert set(fixture_mutations) == fx_compare_fields, (
+        "pridané/zmenené pole na Fixture bez pokrytia v _same_fixture_content",
+        fx_compare_fields ^ set(fixture_mutations),
+    )
+    for fname, val in fixture_mutations.items():
+        mutated = replace(fx, **{fname: val})
+        assert not _same_fixture_content(fx, mutated), f"_same_fixture_content nezachytilo Fixture.{fname}"
+
+    # Zmena počtu trhov
+    assert not _same_fixture_content(fx, replace(fx, markets=fx.markets[:-1]))
+
+    m0 = fx.markets[0]
+    market_mutations = {
+        "id": "other-mid",
+        "name": "Iny Trh",
+        "selections": (replace(m0.selections[0], price=9.876), *m0.selections[1:]),
+        "type_id": "99999",
+        "status": SUSPENDED,
+        "semantics": Semantics("btts", 2) if m0.semantics != Semantics("btts", 2) else Semantics("odd_even", 2, unit="goals"),
+        "note": "ina poznamka",
+        "source_ts": 123456.0,
+        "transport": "ws:other",
+        "max_age": 42.0,
+    }
+    mk_compare_fields = {f.name for f in dataclasses.fields(Market)
+                         if f.compare and f.name not in ("confirmed_at", "observed_at")}
+    assert set(market_mutations) == mk_compare_fields, (
+        "pridané/zmenené pole na Market bez pokrytia v _same_fixture_content",
+        mk_compare_fields ^ set(market_mutations),
+    )
+    for fname, val in market_mutations.items():
+        mutated = replace(fx, markets=(replace(m0, **{fname: val}), *fx.markets[1:]))
+        assert not _same_fixture_content(fx, mutated), f"_same_fixture_content nezachytilo Market.{fname}"
+
+
+def test_capture_source_internal_lock_and_concurrency():
+    """`CaptureSource` vlastní vlastný `RLock` (`Gateway._has_internal_lock` == True) a je bezpečný pri
+    súbežnom `accept` / `collect` / `plan` / `status` / `set_overlap` bez `RuntimeError`."""
+    now = [T0 + 600.0]
+    src = CaptureSource(clock=lambda: now[0])
+    assert Gateway._has_internal_lock(src) is True
+
+    start_ms = int((T0 + 7200) * 1000)
+    ev1 = _event_at(101, start_ms)
+    ev2 = _event_at(102, start_ms)
+    ev1_mut = _mutate_first_rate(ev1, 3.21)
+    rv_a = list_page([], 2, bodies=[ev1, ev2], games=[19])
+    rv_b = list_page([], 2, bodies=[ev1_mut, ev2], games=[19])
+    rv_empty = list_page([], 0, bodies=[], games=[19])
+
+    errors: list[Exception] = []
+    stop = threading.Event()
+
+    def writer() -> None:
+        try:
+            for i in range(1, 120):
+                rv = rv_empty if i % 15 == 0 else (rv_b if i % 5 == 0 else rv_a)
+                res = src.accept(page_item(rv, skip=0, top=4, page=0, pass_=i, at=T0 + i, games=[19]))
+                assert res is None, res
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+        finally:
+            stop.set()
+
+    def reader() -> None:
+        try:
+            i = 0
+            while not stop.is_set() or i < 20:
+                i += 1
+                batches = src.collect()
+                assert len(batches) == 1
+                st = src.status()
+                assert st["site"] == "synottip"
+                pl = src.plan(T0)
+                assert "wanted" in pl
+                src.set_overlap({"101": {"multiplier": 0.5, "active_arb_candidate": True}} if i % 2 else None)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=writer), threading.Thread(target=reader), threading.Thread(target=reader)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15.0)
+        assert not t.is_alive(), "vlákno zamrzlo (možný deadlock)"
+    assert not errors, errors
 
 
 def run() -> None:

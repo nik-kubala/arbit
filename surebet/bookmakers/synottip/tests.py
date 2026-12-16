@@ -1450,6 +1450,56 @@ def test_wave2b_oddeven_probes_isolation_and_unverified():
     assert [sb.market for sb in arb.find_surebets([ev_ok])] == ["oddeven"]
 
 
+def test_decode_raw_events_parity_across_recorded_captures():
+    """`decode_raw_events` + `walk_raw` + `decode_event_bytes` dáva identický výsledok ako `decode` + `walk`
+    na všetkých nahratých záznamoch (detail `Ext` aj reálny 20-zápasový zoznam `Events`), a fast-path
+    `CaptureSource` sa zhoduje s `fast_path=False`."""
+    from pathlib import Path
+    from ..tipos.api import available, decode_event_bytes, decode_raw_events, walk_raw
+
+    for name in (PREMATCH, "probe_ext_3906268", "probe_ext_3966550", "probe_ext_3990278", "probe_ext_3993929"):
+        resp = load(name)["response"]
+        full = decode(resp, "Ext")
+        raw = decode_raw_events(resp, "Ext")
+        assert full is not None and raw is not None
+        full_rows = list(walk(full["Event"]["EventTree"]))
+        raw_rows = list(walk_raw(raw["Event"]["EventTree"]))
+        assert len(full_rows) == len(raw_rows) == 1
+        (fp, fe), (rp, rb) = full_rows[0], raw_rows[0]
+        assert tuple((b.get("Id"), b.get("Name")) for b in fp) == tuple((b.get("Id"), b.get("Name")) for b in rp)
+        assert decode_event_bytes(rb, depth=7) == fe
+
+    # Reálny veľký zoznam `Events` (zdieľaná protobuf schéma): 20 zápasov, ~4 941 trhov
+    ev28_path = Path(__file__).resolve().parent.parent / "tipos" / "fixtures" / "events_28.json.gz"
+    with gzip.open(ev28_path, "rt", encoding="utf-8") as fh:
+        ev28 = json.load(fh)
+    resp28 = ev28["response"]
+    full28 = decode(resp28, "Events")
+    raw28 = decode_raw_events(resp28, "Events")
+    assert full28 is not None and raw28 is not None
+    assert available(raw28) == available(full28)
+    assert raw28.get("UnpaginatedEventCount") == full28.get("UnpaginatedEventCount")
+    full_rows28 = list(walk(full28["EventTree"]))
+    raw_rows28 = list(walk_raw(raw28["EventTree"]))
+    assert len(full_rows28) == len(raw_rows28) > 10
+    for (fp, fe), (rp, rb) in zip(full_rows28, raw_rows28, strict=True):
+        assert tuple((b.get("Id"), b.get("Name")) for b in fp) == tuple((b.get("Id"), b.get("Name")) for b in rp)
+        assert decode_event_bytes(rb) == fe
+
+    # End-to-end 2 po sebe idúce kolá na reálnom zozname: fast_path=True vs fast_path=False
+    t0 = float(ev28.get("t") or _load(PREMATCH)["t"])
+    fast = CaptureSource(clock=lambda: t0 + 100.0, fast_path=True)
+    slow = CaptureSource(clock=lambda: t0 + 100.0, fast_path=False)
+    rv28 = resp28["ReturnValue"]
+    for idx in (1, 2):
+        item = page_item(rv28, skip=0, top=50, page=0, pass_=idx, at=t0 + 10 * idx)
+        assert fast.accept(item) is None and slow.accept(item) is None
+        (bf,), (bs,) = fast.collect(), slow.collect()
+        assert bf.kind == bs.kind and bf.fixtures == bs.fixtures
+        assert bf.confirmed == bs.confirmed and bf.market_confirmed == bs.market_confirmed
+        assert bf.removed == bs.removed and bf.coverage == bs.coverage
+
+
 def run() -> None:
     tests = [value for name, value in sorted(globals().items()) if name.startswith("test_")]
     for test in tests:
