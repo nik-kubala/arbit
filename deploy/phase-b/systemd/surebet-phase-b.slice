@@ -1,5 +1,5 @@
 [Unit]
-Description=Surebet Phase B isolated cgroup slice (max 3 GiB RAM, 1 vCPU; preserves proxmox2 8 GiB Guard STOP margin)
+Description=Surebet Phase B isolated cgroup slice (max 4 GiB RAM, no CPUQuota; preserves proxmox2 8 GiB Guard STOP margin)
 Before=slices.target
 
 [Slice]
@@ -7,12 +7,12 @@ MemoryAccounting=yes
 CPUAccounting=yes
 IOAccounting=yes
 TasksAccounting=yes
-# Mäkší strop začne throttle pri 2.5 GiB, tvrdý strop zabije pri 3 GiB; bez swapu (pswpout spustí Guard STOP).
-MemoryHigh=2560M
-MemoryMax=3G
+# Mäkší strop začne throttle pri 3.5 GiB, tvrdý strop zabije pri 4 GiB; bez swapu (pswpout spustí Guard STOP).
+MemoryHigh=3584M
+MemoryMax=4G
 MemorySwapMax=0
-# Max 1 vCPU a nižšia váha než surebet-server zberače (CPUWeight=20), aby zber mal vždy prednosť.
-CPUQuota=100%
+# Bez CPU quota throttling (cgroup v2 CFS throttling umelo zvyšoval CPU PSI na proxmox2 až na 40.06% a spúšťal Guard STOP).
+# Nižšia priorita voči surebet-server zberačom (CPUWeight=20) je vynútená cez CPUWeight=10, IOWeight=10 a Nice=10 na službách.
 CPUWeight=10
 IOWeight=10
 TasksMax=512

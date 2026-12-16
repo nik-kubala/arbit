@@ -1,5 +1,8 @@
 [Unit]
 Description=Surebet Phase B on-demand Xvfb display (:99, 0 RAM when idle)
+# Väzba na stráž zdrojov proxmox2: ak Guard STOP zastaví pri MemAvailable < 8 GiB, systemd okamžite zastaví Xvfb.
+BindsTo=surebet-server-collection-guard.service
+After=surebet-server-collection-guard.service
 # Automatické zastavenie ihneď po ukončení VNC / manuálneho prihlásenia (0 RAM v nečinnosti).
 StopWhenUnneeded=yes
 ConditionPathExists=/etc/surebet-phase-b/phase-b.env
@@ -22,14 +25,15 @@ Restart=no
 TimeoutStartSec=20s
 TimeoutStopSec=15s
 
-# Obmedzené zdroje v rámci spoločného 3 GiB slice, bez swapu.
+# Obmedzené zdroje v rámci spoločného 4 GiB slice, bez swapu (bez CPU quota throttling kvôli CPU PSI).
 MemoryAccounting=yes
 MemoryHigh=384M
 MemoryMax=512M
 MemorySwapMax=0
 CPUAccounting=yes
-CPUQuota=50%
 CPUWeight=10
+IOWeight=10
+Nice=10
 TasksMax=64
 OOMPolicy=kill
 OOMScoreAdjust=600

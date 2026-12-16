@@ -1,0 +1,32 @@
+#!/usr/bin/env python3
+"""Fail-closed per-bookmaker session check CLI for Surebet Phase B profiles.
+
+Delegates cleanly to ``vnc-login-profile check-session`` (single source of truth).
+Pure Python stdlib (Python 3.11+). Emits structured JSON on stdout, defaults to
+zero-network offline inspection (--mode offline), and NEVER logs secrets or cookies.
+
+Usage:
+    check-session <Bookmaker> [--profiles-root DIR] [--mode offline|probe]
+                              [--probe-report PATH] [--probe-bin PATH] [--json]
+"""
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+
+def main() -> int:
+    target = Path(__file__).resolve().parent / "vnc-login-profile"
+    if not target.is_file():
+        print(f"CHECK-SESSION FAIL-CLOSED: missing '{target}'.", file=sys.stderr)
+        return 12
+    os.execv(
+        sys.executable,
+        [sys.executable, "-B", str(target), "check-session", *sys.argv[1:]],
+    )
+    return 12
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

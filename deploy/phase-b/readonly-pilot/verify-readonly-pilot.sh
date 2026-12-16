@@ -2,7 +2,7 @@
 # Offline verification suite for deploy/phase-b/readonly-pilot/ (no root, no SSH, no network).
 # 1) bash -n on all *.sh scripts under readonly-pilot/
 # 2) shellcheck (if installed; reports [NOT-RUN] accurately if absent)
-# 3) Python AST check on bin/phaseb-ro-probe, bin/vnc-login-profile & test_readonly_pilot.py
+# 3) Python AST check on bin/phaseb-ro-probe, bin/phaseb-session-probe, bin/vnc-login-profile, bin/logout-profile, bin/check-session & test_readonly_pilot.py
 # 4) Systemd unit structural lint (all units under systemd/, zero [Install] sections)
 # 5) Comprehensive offline static + behavioral unittest suite (test_readonly_pilot.py)
 set -euo pipefail
@@ -35,7 +35,13 @@ else
 fi
 
 echo "=== [3/5] Python AST syntax check ($("$PY" --version)) ==="
-PYTHONDONTWRITEBYTECODE=1 "$PY" -B - "$SCRIPT_DIR/bin/phaseb-ro-probe" "$SCRIPT_DIR/bin/vnc-login-profile" "$SCRIPT_DIR/test_readonly_pilot.py" <<'PYEOF'
+PYTHONDONTWRITEBYTECODE=1 "$PY" -B - \
+  "$SCRIPT_DIR/bin/phaseb-ro-probe" \
+  "$SCRIPT_DIR/bin/phaseb-session-probe" \
+  "$SCRIPT_DIR/bin/vnc-login-profile" \
+  "$SCRIPT_DIR/bin/logout-profile" \
+  "$SCRIPT_DIR/bin/check-session" \
+  "$SCRIPT_DIR/test_readonly_pilot.py" <<'PYEOF'
 import ast
 import pathlib
 import sys
@@ -44,7 +50,7 @@ for path_str in sys.argv[1:]:
     src = pathlib.Path(path_str).read_text(encoding="utf-8")
     ast.parse(src, filename=path_str)
 PYEOF
-echo "  [PASS] ast.parse bin/phaseb-ro-probe, bin/vnc-login-profile & test_readonly_pilot.py"
+echo "  [PASS] ast.parse bin/phaseb-ro-probe, bin/phaseb-session-probe, bin/vnc-login-profile, bin/logout-profile, bin/check-session & test_readonly_pilot.py"
 
 echo "=== [4/5] systemd unit structural lint ==="
 PYTHONDONTWRITEBYTECODE=1 "$PY" -B - "$SCRIPT_DIR/systemd" <<'PYEOF'
@@ -69,6 +75,9 @@ for unit in units:
             continue
         if current is None or "=" not in line:
             raise SystemExit(f"Systemd syntax error in {unit.name}:{lineno}: {raw!r}")
+        key = line.partition("=")[0].strip()
+        if key == "CPUQuota":
+            raise SystemExit(f"Forbidden CPUQuota= directive in {unit.name}:{lineno} (causes cgroup v2 CPU PSI Guard STOP)")
     if "Install" in seen_sections:
         raise SystemExit(f"Forbidden [Install] section in {unit.name} (units must remain disabled/on-demand)")
     print(f"  [PASS] systemd lint {unit.name} ({', '.join(sorted(seen_sections))})")

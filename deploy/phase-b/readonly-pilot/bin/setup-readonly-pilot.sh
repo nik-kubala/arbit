@@ -132,7 +132,10 @@ REQUIRED_FILES=(
   "env/readonly-pilot.env.example"
   "env/proxy-7bookmakers.json.example"
   "bin/phaseb-ro-probe"
+  "bin/phaseb-session-probe"
   "bin/vnc-login-profile"
+  "bin/logout-profile"
+  "bin/check-session"
   "bin/xvfb-ro-run.sh"
   "bin/vnc-tunnel-helper.sh"
   "systemd/surebet-phase-b.slice"
@@ -412,13 +415,18 @@ run_cmd install -d -m 0750 -o root -g "$RO_GROUP" "$ETC_DIR"
 # 3. Install executable helper scripts and CLIs (immutable to surebet-exec: root:root 0755).
 for script in \
   bin/phaseb-ro-probe \
+  bin/phaseb-session-probe \
   bin/vnc-login-profile \
+  bin/logout-profile \
+  bin/check-session \
   bin/xvfb-ro-run.sh \
   bin/vnc-tunnel-helper.sh; do
   run_cmd install -m 0755 -o root -g root "${PILOT_DIR}/${script}" "${RO_OPT_DIR}/${script}"
 done
-# Install 1-command PATH symlink for owner VNC login helper (root-owned target).
+# Install 1-command PATH symlinks for owner VNC login & session CLIs (root-owned targets).
 run_cmd ln -sfn "${RO_OPT_DIR}/bin/vnc-login-profile" /usr/local/bin/vnc-login-profile
+run_cmd ln -sfn "${RO_OPT_DIR}/bin/logout-profile" /usr/local/bin/logout-profile
+run_cmd ln -sfn "${RO_OPT_DIR}/bin/check-session" /usr/local/bin/check-session
 
 # 4. Install config templates only if absent (never overwrite live operator files).
 if [ "$MODE" = "dry-run" ] || [ ! -e "${ETC_DIR}/readonly-pilot.env" ]; then

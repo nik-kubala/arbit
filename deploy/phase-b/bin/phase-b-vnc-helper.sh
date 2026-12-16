@@ -4,7 +4,7 @@
 # BEZPEČNOSTNÉ ZÁRUKY:
 # - VNC počúva VÝHRADNE na 127.0.0.1 (žiadny wildcard bind, žiadny LAN ani Tailscale).
 # - Vyžaduje súbor s heslom (-rfbauth) s prísnymi právami 0600/0400 (nikdy bez hesla).
-# - Ohraničený idle timeout (-timeout) a bez -forever => po odpojení 0 RAM (StopWhenUnneeded=yes zastaví Xvfb).
+# - Používa -forever -shared (rieši reconnect bug macOS Screen Sharing) pri prísnom -timeout 300 a RuntimeMaxSec=1800 => po zastavení 0 RAM.
 # - Prístup operátora výhradne cez SSH lokálny port-forward.
 set -euo pipefail
 
@@ -401,6 +401,8 @@ PYEOF
       -listen 127.0.0.1
       -rfbport "${VNC_PORT}"
       -rfbauth "${PASSWD_FILE}"
+      -forever
+      -shared
       -timeout "${IDLE_TIMEOUT}"
       -noxdamage
       -quiet

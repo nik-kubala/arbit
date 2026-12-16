@@ -1,7 +1,8 @@
 [Unit]
 Description=Surebet Phase B on-demand VNC (127.0.0.1:5999 only via SSH tunnel, password-protected)
+BindsTo=surebet-phase-b-xvfb.service surebet-server-collection-guard.service
 Requires=surebet-phase-b-xvfb.service
-After=surebet-phase-b-xvfb.service
+After=surebet-phase-b-xvfb.service surebet-server-collection-guard.service
 JoinsNamespaceOf=surebet-phase-b-xvfb.service
 ConditionPathExists=/etc/surebet-phase-b/phase-b.env
 ConditionPathExists=/var/lib/surebet-phase-b/vnc/phase-b.passwd
@@ -25,14 +26,15 @@ RuntimeMaxSec=1800
 Restart=no
 TimeoutStopSec=15s
 
-# Obmedzené zdroje v rámci 3 GiB slice, bez swapu.
+# Obmedzené zdroje v rámci 4 GiB slice, bez swapu (bez CPU quota throttling kvôli CPU PSI).
 MemoryAccounting=yes
 MemoryHigh=192M
 MemoryMax=256M
 MemorySwapMax=0
 CPUAccounting=yes
-CPUQuota=50%
 CPUWeight=10
+IOWeight=10
+Nice=10
 TasksMax=64
 OOMPolicy=kill
 OOMScoreAdjust=600

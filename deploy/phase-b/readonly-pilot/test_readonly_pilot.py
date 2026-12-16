@@ -32,7 +32,10 @@ SETUP_SCRIPT = BIN_DIR / "setup-readonly-pilot.sh"
 XVFB_SCRIPT = BIN_DIR / "xvfb-ro-run.sh"
 VNC_HELPER_SCRIPT = BIN_DIR / "vnc-tunnel-helper.sh"
 PROBE_CLI = BIN_DIR / "phaseb-ro-probe"
+SESSION_PROBE_CLI = BIN_DIR / "phaseb-session-probe"
 VNC_LOGIN_CLI = BIN_DIR / "vnc-login-profile"
+LOGOUT_CLI = BIN_DIR / "logout-profile"
+CHECK_SESSION_CLI = BIN_DIR / "check-session"
 VERIFY_SCRIPT = PILOT_DIR / "verify-readonly-pilot.sh"
 
 ALL_7_BOOKMAKERS = (
@@ -166,6 +169,39 @@ def run_vnc_login(
     )
 
 
+def run_logout_cli(
+    args: list[str],
+    env_overrides: dict[str, str] | None = None,
+    cwd: Path | None = None,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-B", str(LOGOUT_CLI), *args],
+        capture_output=True,
+        text=True,
+        env=clean_env(env_overrides),
+        cwd=str(cwd) if cwd is not None else None,
+        timeout=20,
+        check=False,
+    )
+
+
+def run_check_session_cli(
+    args: list[str],
+    env_overrides: dict[str, str] | None = None,
+    cwd: Path | None = None,
+    timeout: int = 30,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-B", str(CHECK_SESSION_CLI), *args],
+        capture_output=True,
+        text=True,
+        env=clean_env(env_overrides),
+        cwd=str(cwd) if cwd is not None else None,
+        timeout=timeout,
+        check=False,
+    )
+
+
 def write_meminfo(directory: Path, avail_gib: float, name: str = "meminfo") -> Path:
     avail_kib = int(avail_gib * 1024 * 1024)
     path = directory / name
@@ -231,7 +267,7 @@ class TestStaticShellSecretsAndAst(unittest.TestCase):
             self.assertIn("bash", first_line, f"Missing bash shebang in {script}")
 
         # Verify executable Python CLIs too.
-        for py_cli in (PROBE_CLI, VNC_LOGIN_CLI):
+        for py_cli in (PROBE_CLI, SESSION_PROBE_CLI, VNC_LOGIN_CLI, LOGOUT_CLI, CHECK_SESSION_CLI):
             cli_mode = stat.S_IMODE(py_cli.stat().st_mode)
             self.assertTrue(cli_mode & 0o111, f"{py_cli.name} not executable ({oct(cli_mode)})")
             cli_first = py_cli.read_text(encoding="utf-8").splitlines()[0]
@@ -256,7 +292,7 @@ class TestStaticShellSecretsAndAst(unittest.TestCase):
             "DOM.removeNode",
             "Page.addScriptToEvaluateOnNewDocument",
         )
-        for py_cli in (PROBE_CLI, VNC_LOGIN_CLI):
+        for py_cli in (PROBE_CLI, SESSION_PROBE_CLI, VNC_LOGIN_CLI, LOGOUT_CLI, CHECK_SESSION_CLI):
             src = py_cli.read_text(encoding="utf-8")
             tree = ast.parse(src, filename=str(py_cli))
             violations: list[str] = []
@@ -267,6 +303,8 @@ class TestStaticShellSecretsAndAst(unittest.TestCase):
             self.assertEqual(violations, [], f"AST safety violations in {py_cli.name}: {violations}")
             for token in forbidden_strings:
                 self.assertNotIn(token, src, f"Forbidden string {token!r} found in {py_cli.name}")
+        self.assertNotIn("CPUQuota=", VNC_LOGIN_CLI.read_text(encoding="utf-8"))
+        self.assertNotIn("CPUQuota=", SESSION_PROBE_CLI.read_text(encoding="utf-8"))
 
     def test_xvfb_ro_pipes_xauth_cookie_via_stdin_never_argv(self) -> None:
         # P0-2 regression: xvfb-ro-run.sh must NEVER pass cookie to xauth add on CLI argv; must use source -.
@@ -323,13 +361,17 @@ class TestStaticShellSecretsAndAst(unittest.TestCase):
             "PHASE_B_READONLY_ONLY=1",
             "surebet-exec",
             "surebet-phase-b.slice",
-            "MemoryMax=3G",
-            "CPUQuota=100%",
+            "MemoryHigh=3584M",
+            "MemoryMax=4G",
+            "Nice=10",
+            "-forever -shared",
+            "logout-profile",
+            "check-session",
             "8 GiB",
             "11 GiB",
             "127.0.0.1:5999",
-            "ssh -L 5999:127.0.0.1:5999 proxmox2",
-            "ssh -N -L 5999:127.0.0.1:5999 proxmox2",
+            "ssh -N -L 127.0.0.1:5999:127.0.0.1:5999 proxmox2",
+            "phaseb-session-probe",
             "vnc-login-profile",
             "sudo vnc-login-profile stop",
             "surebet-phase-b-ro-login@.service",
@@ -368,17 +410,50 @@ class TestSystemdUnitsAndEnvTemplates(unittest.TestCase):
         "/opt/surebet-server",
     )
 
-    def test_slice_enforces_3g_ram_0_swap_and_100pct_cpu(self) -> None:
+    def test_slice_enforces_4g_ram_0_swap_and_forbids_cpu_quota(self) -> None:
         unit, _ = parse_systemd_unit(SYSTEMD_DIR / "surebet-phase-b.slice")
         self.assertIn("Slice", unit)
         sl = unit["Slice"]
-        self.assertEqual(sl["MemoryHigh"], ["2560M"])
-        self.assertEqual(sl["MemoryMax"], ["3G"])
+        self.assertEqual(sl["MemoryHigh"], ["3584M"])
+        self.assertEqual(sl["MemoryMax"], ["4G"])
         self.assertEqual(sl["MemorySwapMax"], ["0"])
-        self.assertEqual(sl["CPUQuota"], ["100%"])
+        self.assertNotIn("CPUQuota", sl, "CPUQuota= is forbidden (triggers cgroup v2 CPU PSI Guard STOP)")
         self.assertEqual(sl["CPUWeight"], ["10"])
         self.assertEqual(sl["IOWeight"], ["10"])
         self.assertEqual(sl["TasksMax"], ["512"])
+
+    def test_all_readonly_systemd_units_forbid_cpu_quota_and_keep_safety_guards(self) -> None:
+        units = sorted(p for p in SYSTEMD_DIR.iterdir() if p.is_file())
+        self.assertEqual(len(units), 5)
+        for unit_path in units:
+            parsed, _ = parse_systemd_unit(unit_path)
+            self.assertNotIn("Install", parsed, f"Forbidden [Install] section in {unit_path.name}")
+            raw_text = unit_path.read_text(encoding="utf-8")
+            self.assertNotIn("CPUQuota=", raw_text, f"Forbidden CPUQuota= found in {unit_path.name}")
+            for raw_line in raw_text.splitlines():
+                stripped = raw_line.strip()
+                if not stripped or stripped.startswith(("#", ";")):
+                    continue
+                self.assertFalse(
+                    stripped.startswith("CPUQuota="),
+                    f"Forbidden CPUQuota= in {unit_path.name}: {raw_line!r}",
+                )
+            if "Slice" in parsed:
+                sl = parsed["Slice"]
+                self.assertNotIn("CPUQuota", sl)
+                self.assertEqual(sl.get("MemoryHigh"), ["3584M"])
+                self.assertEqual(sl.get("MemoryMax"), ["4G"])
+                self.assertEqual(sl.get("MemorySwapMax"), ["0"])
+                self.assertEqual(sl.get("CPUWeight"), ["10"])
+                self.assertEqual(sl.get("IOWeight"), ["10"])
+            if "Service" in parsed:
+                svc = parsed["Service"]
+                self.assertNotIn("CPUQuota", svc)
+                self.assertEqual(svc.get("CPUWeight"), ["10"])
+                self.assertEqual(svc.get("IOWeight"), ["10"])
+                self.assertEqual(svc.get("Nice"), ["10"])
+                self.assertEqual(svc.get("MemorySwapMax"), ["0"])
+                self.assertIn("surebet-server-collection-guard.service", " ".join(parsed["Unit"].get("BindsTo", [])))
 
     def test_xvfb_service_is_on_demand_isolated_and_bound_to_guard(self) -> None:
         unit, _ = parse_systemd_unit(SYSTEMD_DIR / "surebet-phase-b-ro-xvfb.service")
@@ -395,6 +470,10 @@ class TestSystemdUnitsAndEnvTemplates(unittest.TestCase):
         self.assertEqual(svc["Restart"], ["no"])
         self.assertEqual(svc["MemoryMax"], ["512M"])
         self.assertEqual(svc["MemorySwapMax"], ["0"])
+        self.assertNotIn("CPUQuota", svc)
+        self.assertEqual(svc["CPUWeight"], ["10"])
+        self.assertEqual(svc["IOWeight"], ["10"])
+        self.assertEqual(svc["Nice"], ["10"])
         self.assertIn("PHASE_B_RO_DISPLAY=:99", svc.get("Environment", []))
         inaccessible = " ".join(svc.get("InaccessiblePaths", []))
         for d in self.SCRAPER_DIRS:
@@ -418,6 +497,10 @@ class TestSystemdUnitsAndEnvTemplates(unittest.TestCase):
         self.assertEqual(svc["RuntimeMaxSec"], ["1800"])
         self.assertEqual(svc["Restart"], ["no"])
         self.assertEqual(svc["MemorySwapMax"], ["0"])
+        self.assertNotIn("CPUQuota", svc)
+        self.assertEqual(svc["CPUWeight"], ["10"])
+        self.assertEqual(svc["IOWeight"], ["10"])
+        self.assertEqual(svc["Nice"], ["10"])
 
         exec_start = " ".join(svc.get("ExecStart", []))
         self.assertIn("/usr/bin/x11vnc", exec_start)
@@ -425,6 +508,9 @@ class TestSystemdUnitsAndEnvTemplates(unittest.TestCase):
         self.assertIn("-localhost", exec_start)
         self.assertIn("-rfbport 5999", exec_start)
         self.assertIn("-rfbauth /var/lib/surebet-phase-b/vnc/phase-b-ro.passwd", exec_start)
+        self.assertIn("-forever", exec_start)
+        self.assertIn("-shared", exec_start)
+        self.assertIn("-timeout 300", exec_start)
         self.assertNotIn("-nopw", exec_start)
         self.assertNotIn("websockify", exec_start.lower())
         self.assertNotIn("novnc", exec_start.lower())
@@ -448,7 +534,10 @@ class TestSystemdUnitsAndEnvTemplates(unittest.TestCase):
         self.assertNotIn(svc["User"][0], ("root", "surebet-server"))
         self.assertEqual(svc["MemoryMax"], ["2G"])
         self.assertEqual(svc["MemorySwapMax"], ["0"])
-        self.assertEqual(svc["CPUQuota"], ["100%"])
+        self.assertNotIn("CPUQuota", svc)
+        self.assertEqual(svc["CPUWeight"], ["10"])
+        self.assertEqual(svc["IOWeight"], ["10"])
+        self.assertEqual(svc["Nice"], ["10"])
         self.assertEqual(svc["Restart"], ["no"])
 
         # Verify immutable locks are placed AFTER EnvironmentFile= so host env cannot weaken them.
@@ -525,7 +614,10 @@ class TestSystemdUnitsAndEnvTemplates(unittest.TestCase):
         self.assertEqual(svc["Group"], ["surebet-exec"])
         self.assertEqual(svc["MemoryMax"], ["2G"])
         self.assertEqual(svc["MemorySwapMax"], ["0"])
-        self.assertEqual(svc["CPUQuota"], ["100%"])
+        self.assertNotIn("CPUQuota", svc)
+        self.assertEqual(svc["CPUWeight"], ["10"])
+        self.assertEqual(svc["IOWeight"], ["10"])
+        self.assertEqual(svc["Nice"], ["10"])
         self.assertEqual(svc["KillSignal"], ["SIGTERM"])
         self.assertEqual(svc["RuntimeMaxSec"], ["1800"])
         self.assertEqual(svc["Restart"], ["no"])
@@ -611,8 +703,13 @@ class TestSetupVncAndXvfbScripts(unittest.TestCase):
         self.assertIn("/var/lib/surebet-phase-b", res.stdout)
         self.assertIn("PHASE_B_LIVE_EXECUTION=0", res.stdout)
         self.assertIn("PHASE_B_READONLY_ONLY=1", res.stdout)
+        self.assertIn("bin/phaseb-session-probe", res.stdout)
         self.assertIn("bin/vnc-login-profile", res.stdout)
+        self.assertIn("bin/logout-profile", res.stdout)
+        self.assertIn("bin/check-session", res.stdout)
         self.assertIn("/usr/local/bin/vnc-login-profile", res.stdout)
+        self.assertIn("/usr/local/bin/logout-profile", res.stdout)
+        self.assertIn("/usr/local/bin/check-session", res.stdout)
         self.assertIn("surebet-phase-b-ro-login@.service", res.stdout)
         for bk in ALL_7_BOOKMAKERS:
             self.assertIn(f"/var/lib/surebet-phase-b/profiles/{bk}", res.stdout)
@@ -1768,7 +1865,7 @@ class TestVncLoginProfileHelper(unittest.TestCase):
         self.assertEqual(r_short.returncode, 0, r_short.stderr)
         self.assertIn("surebet-phase-b-ro-login@TipsportSK.service", r_short.stdout)
         self.assertIn(str(self.profiles_root / "TipsportSK"), r_short.stdout)
-        self.assertIn("ssh -L 5999:127.0.0.1:5999 proxmox2", r_short.stdout)
+        self.assertIn("ssh -N -L 127.0.0.1:5999:127.0.0.1:5999 proxmox2", r_short.stdout)
         self.assertIn("sudo vnc-login-profile stop", r_short.stdout)
         self.assertNotIn(self.secret_pw, r_short.stdout + r_short.stderr)
         self.assertNotIn("pilot_user_", r_short.stdout + r_short.stderr)
@@ -1787,7 +1884,7 @@ class TestVncLoginProfileHelper(unittest.TestCase):
             self.assertEqual(data["user"], "surebet-exec")
             self.assertEqual(data["vnc_bind"], "127.0.0.1:5999")
             self.assertEqual(data["profile_dir"], str(self.profiles_root / bk))
-            self.assertEqual(data["ssh_tunnel"], "ssh -L 5999:127.0.0.1:5999 proxmox2")
+            self.assertEqual(data["ssh_tunnel"], "ssh -N -L 127.0.0.1:5999:127.0.0.1:5999 proxmox2")
             self.assertNotIn(self.secret_pw, r.stdout + r.stderr)
 
         # stop & status dry-run.
@@ -1799,7 +1896,7 @@ class TestVncLoginProfileHelper(unittest.TestCase):
 
         r_st = run_vnc_login(["status", "--dry-run"], self.base_env)
         self.assertEqual(r_st.returncode, 0, r_st.stderr)
-        self.assertIn("ssh -L 5999:127.0.0.1:5999 proxmox2", r_st.stdout)
+        self.assertIn("ssh -N -L 127.0.0.1:5999:127.0.0.1:5999 proxmox2", r_st.stdout)
 
     def test_fails_closed_on_invalid_bookmaker_locks_proxy_passwd_mem_psi_or_non_loopback(self) -> None:
         # 1. Invalid / path-traversal bookmaker names.
@@ -2340,19 +2437,28 @@ class TestVncLoginProfileHelper(unittest.TestCase):
             )
             self.assertEqual(r_sys.returncode, 10, f"Should reject system root {sys_root}: {r_sys.stderr}")
 
-        # 2. Existing profile_dir.parent mode & ownership MUST NEVER be touched (even when running as root).
+        # 2. Existing profile_dir.parent mode & ownership MUST NEVER be touched (even when running as root),
+        #    and ownership/mode changes MUST use TOCTOU-safe fchown/fchmod on leaf_fd (never path-based os.chown!).
         existing_parent = self.tmp_dir / "existing_profiles_root"
         existing_parent.mkdir(mode=0o750)
         os.chmod(existing_parent, 0o750)
         leaf = existing_parent / "TipsportSK"
 
-        chowned: list[str] = []
+        fchowned_inodes: list[tuple[int, int, int, int]] = []
+        path_chowned: list[str] = []
         orig_geteuid = mod.os.geteuid
         orig_chown = mod.os.chown
+        orig_fchown = mod.os.fchown
         orig_getpwnam = mod.pwd.getpwnam
         orig_getgrnam = mod.grp.getgrnam
         mod.os.geteuid = lambda: 0
-        mod.os.chown = lambda p, _u, _g: chowned.append(str(p))
+        mod.os.chown = lambda p, _u, _g: path_chowned.append(str(p))
+
+        def _rec_fchown(fd: int, u: int, g: int) -> None:
+            st = os.fstat(fd)
+            fchowned_inodes.append((st.st_dev, st.st_ino, u, g))
+
+        mod.os.fchown = _rec_fchown
         mod.pwd.getpwnam = lambda _u: type("P", (), {"pw_uid": 999})()
         mod.grp.getgrnam = lambda _g: type("G", (), {"gr_gid": 999})()
         try:
@@ -2360,12 +2466,19 @@ class TestVncLoginProfileHelper(unittest.TestCase):
         finally:
             mod.os.geteuid = orig_geteuid
             mod.os.chown = orig_chown
+            mod.os.fchown = orig_fchown
             mod.pwd.getpwnam = orig_getpwnam
             mod.grp.getgrnam = orig_getgrnam
 
         self.assertEqual(stat.S_IMODE(existing_parent.stat().st_mode), 0o750, "Existing parent permissions must NOT be modified!")
         self.assertEqual(stat.S_IMODE(leaf.stat().st_mode), 0o700, "Leaf profile dir must be 0700!")
-        self.assertEqual(chowned, [str(leaf)], f"Only leaf profile dir may be chowned, got {chowned}")
+        self.assertEqual(path_chowned, [], "Path-based os.chown must NEVER be used (TOCTOU symlink-swap)!")
+        leaf_st = leaf.stat()
+        self.assertEqual(
+            fchowned_inodes,
+            [(leaf_st.st_dev, leaf_st.st_ino, 999, 999)],
+            f"Only leaf profile dir fd may be fchowned, got {fchowned_inodes}",
+        )
 
         # 3. Live _cmd_start MUST fail closed (exit 2) when ANY unit-bound override diverges.
         unit_cfg = mod._compute_systemd_unit_config({})
@@ -2411,7 +2524,7 @@ class TestVncLoginProfileHelper(unittest.TestCase):
         self.assertEqual(r_env.returncode, 0, r_env.stderr)
         data = json.loads(r_env.stdout)
         self.assertEqual(data["profile_dir"], str(self.profiles_root / "TipsportSK"))
-        self.assertEqual(data["ssh_tunnel"], "ssh -L 5999:127.0.0.1:5999 proxmox2-envtest")
+        self.assertEqual(data["ssh_tunnel"], "ssh -N -L 127.0.0.1:5999:127.0.0.1:5999 proxmox2-envtest")
 
         # 2. _cmd_run_session MUST refuse running Chromium as root (euid == 0).
         parser = mod._build_parser(self.base_env)
@@ -2454,6 +2567,1195 @@ class TestVncLoginProfileHelper(unittest.TestCase):
             dict(self.base_env, DISPLAY=":99", XAUTHORITY=str(sym_xauth)),
         )
         self.assertEqual(r_xsym.returncode, 12, r_xsym.stderr)
+
+
+class TestSessionLogoutAndCheckCLIs(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(dir="/tmp", prefix="pb_sesscli_")
+        self.tmp_dir = Path(self._tmp.name)
+        self.profiles_root = self.tmp_dir / "profiles"
+        self.profiles_root.mkdir(mode=0o750)
+        os.chmod(self.profiles_root, 0o750)
+        self.lock_file = self.tmp_dir / "phaseb-ro-probe.lock"
+        self.base_env = {
+            "PHASE_B_RO_PROFILES_DIR": str(self.profiles_root),
+            "PHASE_B_RO_LOCK_FILE": str(self.lock_file),
+            "PHASE_B_RO_VNC_IDLE_TIMEOUT_SEC": "300",
+        }
+        self.cookie_secret = "SUPER_SECRET_SESSION_COOKIE_TOKEN_987654"
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _load_vnc_login_module(self):
+        loader = importlib.machinery.SourceFileLoader("vnc_login_profile_sess_mod", str(VNC_LOGIN_CLI))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        assert spec is not None
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        return mod
+
+    def _seed_bookmaker_profile(self, bookmaker: str, *, mode: int = 0o700) -> Path:
+        prof = self.profiles_root / bookmaker
+        prof.mkdir(parents=True, exist_ok=True)
+        default_dir = prof / "Default"
+        (default_dir / "Network").mkdir(parents=True, exist_ok=True)
+        (default_dir / "Network" / "Cookies").write_text(f"SQLite3 {self.cookie_secret}", encoding="utf-8")
+        (default_dir / "Network" / "Cookies-journal").write_text("journal", encoding="utf-8")
+        (default_dir / "Cookies").write_text(f"legacy {self.cookie_secret}", encoding="utf-8")
+        (default_dir / "Cookies-journal").write_text("legacy-journal", encoding="utf-8")
+        (default_dir / "Local Storage" / "leveldb").mkdir(parents=True, exist_ok=True)
+        (default_dir / "Local Storage" / "leveldb" / "000003.log").write_text(self.cookie_secret, encoding="utf-8")
+        (default_dir / "Session Storage").mkdir(parents=True, exist_ok=True)
+        (default_dir / "Session Storage" / "000001.ldb").write_text(self.cookie_secret, encoding="utf-8")
+        (default_dir / "IndexedDB" / "https_www.ifortuna.sk_0.indexeddb.leveldb").mkdir(parents=True, exist_ok=True)
+        (default_dir / "IndexedDB" / "https_www.ifortuna.sk_0.indexeddb.leveldb" / "CURRENT").write_text("MANIFEST", encoding="utf-8")
+        (default_dir / "Login Data").write_text("logins", encoding="utf-8")
+        (default_dir / "Web Data").write_text("webdata", encoding="utf-8")
+        (default_dir / "Sessions").mkdir(parents=True, exist_ok=True)
+        (default_dir / "Sessions" / "Session_12345").write_text("sess", encoding="utf-8")
+        (default_dir / "Service Worker" / "CacheStorage").mkdir(parents=True, exist_ok=True)
+        (default_dir / "Service Worker" / "CacheStorage" / "index.txt").write_text("sw", encoding="utf-8")
+        # Non-session Chromium preference file should remain intact.
+        (default_dir / "Preferences").write_text('{"browser": {"check_default_browser": false}}', encoding="utf-8")
+        os.chmod(prof, mode)
+        return prof
+
+    def test_logout_profile_wipes_session_storage_preserves_0700_and_siblings_without_leaking_secrets(self) -> None:
+        fortuna_dir = self._seed_bookmaker_profile("FortunaSK", mode=0o755)
+        nike_dir = self._seed_bookmaker_profile("NikeSK", mode=0o700)
+        # Seed verified-stale SingletonLock on FortunaSK (dead PID on same host).
+        os.symlink(f"{socket.gethostname()}-99999999", fortuna_dir / "SingletonLock")
+
+        # 1. Dry-run previews targets without deleting anything or leaking secret cookie values.
+        r_dry = run_logout_cli(["fortuna", "--dry-run", "--json"], self.base_env)
+        self.assertEqual(r_dry.returncode, 0, r_dry.stderr)
+        self.assertNotIn(self.cookie_secret, r_dry.stdout + r_dry.stderr)
+        d_dry = json.loads(r_dry.stdout)
+        self.assertEqual(d_dry["schema"], "surebet.phase_b.logout_profile.v1")
+        self.assertTrue(d_dry["ok"])
+        self.assertEqual(d_dry["bookmaker"], "FortunaSK")
+        self.assertEqual(d_dry["status"], "dry_run_ok")
+        self.assertFalse(d_dry["cookies_wiped"])
+        self.assertFalse(d_dry["already_clean"])
+        self.assertTrue(d_dry["dry_run"])
+        self.assertIn("Default/Network", d_dry["would_remove_targets"])
+        self.assertIn("Default/Local Storage", d_dry["would_remove_targets"])
+        self.assertTrue((fortuna_dir / "Default" / "Network" / "Cookies").is_file())
+
+        # 2. Real logout-profile wipes all allowlisted targets, restores 0700 on FortunaSK,
+        #    keeps parent profiles_root at 0750, preserves Preferences, and never touches NikeSK.
+        r_wipe = run_logout_cli(["FortunaSK"], self.base_env)
+        self.assertEqual(r_wipe.returncode, 0, r_wipe.stderr)
+        self.assertNotIn(self.cookie_secret, r_wipe.stdout + r_wipe.stderr)
+        d_wipe = json.loads(r_wipe.stdout)
+        self.assertTrue(d_wipe["ok"])
+        self.assertEqual(d_wipe["bookmaker"], "FortunaSK")
+        self.assertEqual(d_wipe["status"], "logged_out")
+        self.assertTrue(d_wipe["cookies_wiped"])
+        self.assertFalse(d_wipe["already_clean"])
+        self.assertIs(d_wipe["logged_in"], False)
+        self.assertIsInstance(d_wipe["checked_at"], float)
+        self.assertTrue(d_wipe["last_checked_at"].endswith("Z"))
+        self.assertTrue(d_wipe["perms_ok"])
+        self.assertTrue(d_wipe["permissions_ok"])
+        self.assertEqual(d_wipe["profile_mode"], "0o700")
+        self.assertGreaterEqual(d_wipe["removed_count"], 8)
+        self.assertIn("SingletonLock", d_wipe["stale_locks_removed"])
+
+        for wiped_rel in (
+            "Default/Network",
+            "Default/Cookies",
+            "Default/Cookies-journal",
+            "Default/Local Storage",
+            "Default/Session Storage",
+            "Default/IndexedDB",
+            "Default/Login Data",
+            "Default/Web Data",
+            "Default/Sessions",
+            "Default/Service Worker",
+        ):
+            self.assertFalse((fortuna_dir / wiped_rel).exists(), f"Expected wiped target gone: {wiped_rel}")
+
+        self.assertTrue(fortuna_dir.is_dir())
+        self.assertEqual(stat.S_IMODE(fortuna_dir.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(self.profiles_root.stat().st_mode), 0o750)
+        self.assertTrue((fortuna_dir / "Default" / "Preferences").is_file())
+        self.assertTrue((nike_dir / "Default" / "Network" / "Cookies").is_file(), "Sibling NikeSK must remain untouched!")
+        self.assertEqual(stat.S_IMODE(nike_dir.stat().st_mode), 0o700)
+
+        # 3. Idempotent second logout reports already_clean=True, cookies_wiped=False, status=logged_out.
+        r_again = run_vnc_login(["logout-profile", "FortunaSK", "--json"], self.base_env)
+        self.assertEqual(r_again.returncode, 0, r_again.stderr)
+        d_again = json.loads(r_again.stdout)
+        self.assertTrue(d_again["ok"])
+        self.assertEqual(d_again["status"], "logged_out")
+        self.assertFalse(d_again["cookies_wiped"])
+        self.assertTrue(d_again["already_clean"])
+        self.assertEqual(d_again["removed_count"], 0)
+        self.assertIs(d_again["logged_in"], False)
+
+        # 4. Missing profile dir is idempotently clean without creating stray dirs.
+        r_miss = run_logout_cli(["Stake"], self.base_env)
+        self.assertEqual(r_miss.returncode, 0, r_miss.stderr)
+        d_miss = json.loads(r_miss.stdout)
+        self.assertTrue(d_miss["ok"])
+        self.assertEqual(d_miss["status"], "logged_out")
+        self.assertTrue(d_miss["already_clean"])
+        self.assertFalse(d_miss["cookies_wiped"])
+        self.assertFalse(d_miss["profile_exists"])
+        self.assertFalse((self.profiles_root / "Stake").exists())
+
+    def test_logout_profile_refuses_traversal_symlinks_and_active_locks_or_units(self) -> None:
+        fortuna_dir = self._seed_bookmaker_profile("FortunaSK", mode=0o700)
+
+        # 1. Path traversal / unknown bookmakers rejected fail-closed with exit 2 + structured error JSON.
+        for bad_bk in ("../../etc", "FortunaSK/../NikeSK", "unknownbk", "fortuna;rm -rf /", ""):
+            r_bad = run_logout_cli([bad_bk], self.base_env)
+            self.assertEqual(r_bad.returncode, 2, f"Should reject bookmaker {bad_bk!r}: {r_bad.stderr}")
+            err_json = json.loads(r_bad.stdout)
+            self.assertFalse(err_json["ok"])
+            self.assertEqual(err_json["status"], "error")
+            self.assertEqual(err_json["error_code"], 2)
+
+        # 2. Forbidden profiles root (/tmp, /var/lib/surebet-server/profiles) rejected fail-closed (exit 10).
+        for bad_root in ("/", "/tmp", "/var/lib/surebet-server/profiles", "/var/lib/surebet-phase-b"):
+            r_root = run_logout_cli(["FortunaSK", "--profiles-root", bad_root], self.base_env)
+            self.assertEqual(r_root.returncode, 10, f"Should reject profiles_root={bad_root}: {r_root.stderr}")
+
+        # 3. Active single-flight flock refuses logout (exit 14) without touching cookies!
+        fd = os.open(str(self.lock_file), os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            r_flock = run_logout_cli(["FortunaSK"], self.base_env)
+            self.assertEqual(r_flock.returncode, 14, r_flock.stderr)
+            self.assertTrue((fortuna_dir / "Default" / "Network" / "Cookies").is_file())
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+        # 4. Active Chromium SingletonLock PID refuses logout (exit 15) without touching cookies!
+        live_proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)", f"--user-data-dir={fortuna_dir}"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            os.symlink(f"{socket.gethostname()}-{live_proc.pid}", fortuna_dir / "SingletonLock")
+            r_live = run_logout_cli(["FortunaSK"], self.base_env)
+            self.assertEqual(r_live.returncode, 15, r_live.stderr)
+            self.assertTrue((fortuna_dir / "Default" / "Network" / "Cookies").is_file())
+        finally:
+            live_proc.terminate()
+            live_proc.wait(timeout=5)
+            os.unlink(fortuna_dir / "SingletonLock")
+
+        # 5. Active listening SingletonSocket refuses logout (exit 15) without touching cookies!
+        live_sock = self.tmp_dir / "fortuna_singleton.sock"
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            srv.bind(str(live_sock))
+            srv.listen(1)
+            os.symlink(str(live_sock), fortuna_dir / "SingletonSocket")
+            r_sock = run_logout_cli(["FortunaSK"], self.base_env)
+            self.assertEqual(r_sock.returncode, 15, r_sock.stderr)
+            self.assertTrue((fortuna_dir / "Default" / "Network" / "Cookies").is_file())
+        finally:
+            srv.close()
+            os.unlink(fortuna_dir / "SingletonSocket")
+
+        # 6. Symlink inside storage dir pointing outside profile refuses wipe (exit 10) & protects outside file!
+        outside_sentinel = self.tmp_dir / "outside_important.txt"
+        outside_sentinel.write_text("DO_NOT_DELETE", encoding="utf-8")
+        os.symlink(outside_sentinel, fortuna_dir / "Default" / "Local Storage" / "escape_link")
+        r_sym = run_logout_cli(["FortunaSK"], self.base_env)
+        self.assertEqual(r_sym.returncode, 10, r_sym.stderr)
+        self.assertTrue(outside_sentinel.is_file(), "Symlink target outside profile must NEVER be deleted!")
+        os.unlink(fortuna_dir / "Default" / "Local Storage" / "escape_link")
+
+        # 7. Active systemd login/probe unit refuses logout (exit 14) via unit_state_fn hook!
+        mod = self._load_vnc_login_module()
+        parser = mod._build_parser(self.base_env)
+        args = parser.parse_args(["logout-profile", "FortunaSK", "--profiles-root", str(self.profiles_root), "--lock-file", str(self.lock_file)])
+        with self.assertRaises(mod.VncLoginFailure) as ctx_unit:
+            mod._cmd_logout_profile(
+                args,
+                self.base_env,
+                unit_state_fn=lambda u: "active" if "ro-login@FortunaSK" in u else "inactive",
+            )
+        self.assertEqual(ctx_unit.exception.exit_code, 14)
+        self.assertTrue((fortuna_dir / "Default" / "Network" / "Cookies").is_file())
+
+    def test_check_session_offline_report_and_probe_modes_match_locked_contract(self) -> None:
+        # 1. Offline mode: missing profile -> logged_out, strict bool logged_in=False, zero network.
+        r_miss = run_check_session_cli(["fortuna"], self.base_env)
+        self.assertEqual(r_miss.returncode, 0, r_miss.stderr)
+        d_miss = json.loads(r_miss.stdout)
+        self.assertEqual(d_miss["schema"], "surebet.phase_b.check_session.v1")
+        self.assertTrue(d_miss["ok"])
+        self.assertEqual(d_miss["bookmaker"], "FortunaSK")
+        self.assertEqual(d_miss["status"], "logged_out")
+        self.assertIs(d_miss["logged_in"], False)
+        self.assertIs(d_miss["needs_attention"], False)
+        self.assertIsNone(d_miss["attention_reason"])
+        self.assertIs(d_miss["profile_exists"], False)
+        self.assertIs(d_miss["perms_ok"], False)
+        self.assertIsNone(d_miss["balance_minor"])
+        self.assertIsNone(d_miss["balance_eur"])
+        self.assertIsNone(d_miss["balance_display"])
+        self.assertEqual(d_miss["currency"], "EUR")
+        self.assertIsInstance(d_miss["checked_at"], float)
+        self.assertTrue(d_miss["last_checked_at"].endswith("Z"))
+        self.assertTrue(d_miss["detail"])
+
+        # 2. Offline mode: empty 0700 profile -> logged_out, perms_ok=True.
+        empty_prof = self.profiles_root / "NikeSK"
+        empty_prof.mkdir(mode=0o700)
+        os.chmod(empty_prof, 0o700)
+        r_empty = run_check_session_cli(["NikeSK"], self.base_env)
+        self.assertEqual(r_empty.returncode, 0, r_empty.stderr)
+        d_empty = json.loads(r_empty.stdout)
+        self.assertEqual(d_empty["status"], "logged_out")
+        self.assertEqual(d_empty["reason"], "no_session_artifacts")
+        self.assertIs(d_empty["logged_in"], False)
+        self.assertIs(d_empty["profile_exists"], True)
+        self.assertIs(d_empty["perms_ok"], True)
+        self.assertFalse(d_empty["cookie_store_present"])
+
+        # 2b. Offline mode: WebStorage-only artifact (observed on live proxmox2 FortunaSK/NikeSK profiles)
+        #     is detected by check-session as storage_present=True (needs_attention/unverified) and wiped by logout-profile.
+        ws_dir = empty_prof / "Default" / "WebStorage"
+        ws_dir.mkdir(parents=True, exist_ok=True)
+        (ws_dir / "QuotaManager").write_text("ws", encoding="utf-8")
+        try:
+            r_ws = run_check_session_cli(["NikeSK"], self.base_env)
+            self.assertEqual(r_ws.returncode, 0, r_ws.stderr)
+            d_ws = json.loads(r_ws.stdout)
+            self.assertTrue(d_ws["storage_present"])
+            self.assertIn("Default/WebStorage", d_ws["storage_artifacts"])
+            self.assertEqual(d_ws["status"], "needs_attention")
+            self.assertIs(d_ws["logged_in"], False)
+            r_ws_lo = run_logout_cli(["NikeSK"], self.base_env)
+            self.assertEqual(r_ws_lo.returncode, 0, r_ws_lo.stderr)
+            d_ws_lo = json.loads(r_ws_lo.stdout)
+            self.assertIn("Default/WebStorage", d_ws_lo["removed_targets"])
+            self.assertFalse(ws_dir.exists())
+        finally:
+            if ws_dir.exists():
+                shutil.rmtree(ws_dir)
+
+        # 3. Offline mode: profile with cookies -> needs_attention (never claims logged_in=True offline!), zero secret leak.
+        fortuna_dir = self._seed_bookmaker_profile("FortunaSK", mode=0o700)
+        r_art = run_check_session_cli(["FortunaSK"], self.base_env)
+        self.assertEqual(r_art.returncode, 0, r_art.stderr)
+        self.assertNotIn(self.cookie_secret, r_art.stdout + r_art.stderr)
+        d_art = json.loads(r_art.stdout)
+        self.assertEqual(d_art["status"], "needs_attention")
+        self.assertEqual(d_art["reason"], "offline_artifacts_unverified")
+        self.assertIs(d_art["logged_in"], False)
+        self.assertIs(d_art["needs_attention"], True)
+        self.assertEqual(d_art["attention_reason"], "offline_artifacts_unverified")
+        self.assertTrue(d_art["cookie_store_present"])
+        self.assertTrue(d_art["storage_present"])
+        self.assertIsNotNone(d_art["cookie_store_mtime_utc"])
+
+        # 4. Offline mode: unsafe 0755 permissions -> needs_attention / profile_permissions_invalid.
+        os.chmod(fortuna_dir, 0o755)
+        r_perm = run_check_session_cli(["FortunaSK"], self.base_env)
+        self.assertEqual(r_perm.returncode, 0, r_perm.stderr)
+        d_perm = json.loads(r_perm.stdout)
+        self.assertEqual(d_perm["status"], "needs_attention")
+        self.assertEqual(d_perm["reason"], "profile_permissions_invalid")
+        self.assertIs(d_perm["perms_ok"], False)
+        self.assertIs(d_perm["logged_in"], False)
+        os.chmod(fortuna_dir, 0o700)
+
+        # 4b. Offline mode: dead same-host SingletonLock + broken SingletonSocket + SingletonCookie
+        #     (matches live proxmox2 FortunaSK/NikeSK state from AG-OPS) must NOT trigger login_in_progress,
+        #     must report active_browser_lock=False, and must NOT delete locks (strictly read-only).
+        os.symlink(f"{socket.gethostname()}-99999999", fortuna_dir / "SingletonLock")
+        os.symlink("1234567890", fortuna_dir / "SingletonCookie")
+        os.symlink("/tmp/nonexistent-stale-chromium-sock-r21", fortuna_dir / "SingletonSocket")
+        try:
+            r_stale = run_check_session_cli(["FortunaSK"], self.base_env)
+            self.assertEqual(r_stale.returncode, 0, r_stale.stderr)
+            d_stale = json.loads(r_stale.stdout)
+            self.assertFalse(d_stale["active_browser_lock"])
+            self.assertEqual(d_stale["status"], "needs_attention")
+            self.assertEqual(d_stale["reason"], "offline_artifacts_unverified")
+            self.assertIs(d_stale["logged_in"], False)
+            self.assertTrue(os.path.lexists(fortuna_dir / "SingletonLock"), "check-session must stay strictly read-only!")
+        finally:
+            for fname in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
+                if os.path.lexists(fortuna_dir / fname):
+                    os.unlink(fortuna_dir / fname)
+
+        # 5. Offline mode: non-VNC active Chromium SingletonLock -> status="needs_attention", reason="active_browser_lock" (P1-7c).
+        live_proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)", f"--user-data-dir={fortuna_dir}"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            os.symlink(f"{socket.gethostname()}-{live_proc.pid}", fortuna_dir / "SingletonLock")
+            r_inprog = run_check_session_cli(["FortunaSK"], self.base_env)
+            self.assertEqual(r_inprog.returncode, 0, r_inprog.stderr)
+            d_inprog = json.loads(r_inprog.stdout)
+            self.assertEqual(d_inprog["status"], "needs_attention")
+            self.assertEqual(d_inprog["reason"], "active_browser_lock")
+            self.assertEqual(d_inprog["attention_reason"], "active_browser_lock")
+            self.assertIs(d_inprog["logged_in"], False)
+            self.assertIs(d_inprog["needs_attention"], True)
+            self.assertTrue(d_inprog["active_browser_lock"])
+        finally:
+            live_proc.terminate()
+            live_proc.wait(timeout=5)
+            os.unlink(fortuna_dir / "SingletonLock")
+
+        # 6. Report-backed mode: authenticated report with balance_cents -> logged_in=True + exact EUR math!
+        rep_auth = self.tmp_dir / "report_auth.json"
+        rep_auth.write_text(
+            json.dumps(
+                {
+                    "bookmaker": "FortunaSK",
+                    "gate": {"blocked": False, "kind": "none", "signals": {"has_login_input": False}},
+                    "metadata": {"logged_in": True, "balance_cents": 4250},
+                }
+            ),
+            encoding="utf-8",
+        )
+        os.chmod(rep_auth, 0o600)
+        r_rep_ok = run_check_session_cli(["FortunaSK", "--probe-report", str(rep_auth)], self.base_env)
+        self.assertEqual(r_rep_ok.returncode, 0, r_rep_ok.stderr)
+        d_rep_ok = json.loads(r_rep_ok.stdout)
+        self.assertEqual(d_rep_ok["mode"], "report")
+        self.assertEqual(d_rep_ok["status"], "logged_in")
+        self.assertIs(d_rep_ok["logged_in"], True)
+        self.assertIs(d_rep_ok["needs_attention"], False)
+        self.assertEqual(d_rep_ok["balance_minor"], 4250)
+        self.assertEqual(d_rep_ok["balance_eur"], "42.50")
+        self.assertEqual(d_rep_ok["balance_display"], "42.50 EUR")
+        self.assertEqual(d_rep_ok["currency"], "EUR")
+
+        # 7. Report-backed mode: visible header login input -> logged_out.
+        rep_login_form = self.tmp_dir / "report_login_form.json"
+        rep_login_form.write_text(
+            json.dumps(
+                {
+                    "bookmaker": "FortunaSK",
+                    "gate": {"blocked": False, "kind": "none", "signals": {"has_login_input": True}},
+                }
+            ),
+            encoding="utf-8",
+        )
+        r_rep_lo = run_check_session_cli(["FortunaSK", "--probe-report", str(rep_login_form)], self.base_env)
+        self.assertEqual(r_rep_lo.returncode, 0, r_rep_lo.stderr)
+        d_rep_lo = json.loads(r_rep_lo.stdout)
+        self.assertEqual(d_rep_lo["status"], "logged_out")
+        self.assertEqual(d_rep_lo["reason"], "session_expired_or_logged_out")
+        self.assertIs(d_rep_lo["logged_in"], False)
+
+        # 7b. Report-backed mode: verified live FortunaSK & NikeSK expired-session guest DOM markers
+        #     (from /tmp/ag-main-r21-logged-in-dom.md) ALWAYS fail closed to logged_out even when Cookies exist on disk!
+        rep_fortuna_guest = self.tmp_dir / "report_fortuna_guest.json"
+        rep_fortuna_guest.write_text(
+            json.dumps(
+                {
+                    "bookmaker": "FortunaSK",
+                    "gate": {"blocked": False, "kind": "none", "signals": {"has_login_input": False}},
+                    "warnings": ["Toast on /user/betslips: Nie ste prihlásený."],
+                    "metadata": {"guest_markers": ["button#login-btn", "div#my-account-app.w-0"]},
+                }
+            ),
+            encoding="utf-8",
+        )
+        r_fg = run_check_session_cli(["FortunaSK", "--probe-report", str(rep_fortuna_guest)], self.base_env)
+        self.assertEqual(r_fg.returncode, 0, r_fg.stderr)
+        d_fg = json.loads(r_fg.stdout)
+        self.assertEqual(d_fg["status"], "logged_out")
+        self.assertEqual(d_fg["reason"], "session_expired_or_logged_out")
+        self.assertIs(d_fg["logged_in"], False)
+        self.assertTrue(d_fg["cookie_store_present"], "Disk cookies still exist, yet live guest marker forces logged_out!")
+
+        rep_nike_guest = self.tmp_dir / "report_nike_guest.json"
+        rep_nike_guest.write_text(
+            json.dumps(
+                {
+                    "bookmaker": "NikeSK",
+                    "gate": {"blocked": False, "kind": "none"},
+                    "warnings": ["Observed div[data-atid=\"tiket-header-ico-nonregistered\"] and _guestTicketsEmptyState_mhk1k_104"],
+                }
+            ),
+            encoding="utf-8",
+        )
+        r_ng = run_check_session_cli(["NikeSK", "--probe-report", str(rep_nike_guest)], self.base_env)
+        self.assertEqual(r_ng.returncode, 0, r_ng.stderr)
+        d_ng = json.loads(r_ng.stdout)
+        self.assertEqual(d_ng["status"], "logged_out")
+        self.assertEqual(d_ng["reason"], "session_expired_or_logged_out")
+        self.assertIs(d_ng["logged_in"], False)
+
+        # 7c. Regression: ReadOnlyProbeReport with gate.blocked=False, has_login_input=False, and EMPTY
+        #     open_tickets={"tickets": []} MUST fail closed to needs_attention/logged_in=False (NEVER false-positive logged_in=True!).
+        rep_empty_tickets = self.tmp_dir / "report_empty_tickets.json"
+        rep_empty_tickets.write_text(
+            json.dumps(
+                {
+                    "bookmaker": "NikeSK",
+                    "gate": {"blocked": False, "kind": "none", "signals": {"has_login_input": False}},
+                    "open_tickets": {"tickets": []},
+                }
+            ),
+            encoding="utf-8",
+        )
+        r_et = run_check_session_cli(["NikeSK", "--probe-report", str(rep_empty_tickets)], self.base_env)
+        self.assertEqual(r_et.returncode, 0, r_et.stderr)
+        d_et = json.loads(r_et.stdout)
+        self.assertEqual(d_et["status"], "needs_attention")
+        self.assertEqual(d_et["reason"], "probe_inconclusive")
+        self.assertIs(d_et["logged_in"], False)
+        self.assertIs(d_et["needs_attention"], True)
+
+        # 8. Report-backed mode: WAF / CAPTCHA gate -> needs_attention + attention_reason.
+        rep_waf = self.tmp_dir / "report_waf.json"
+        rep_waf.write_text(
+            json.dumps(
+                {
+                    "bookmaker": "FortunaSK",
+                    "gate": {"blocked": True, "kind": "cloudflare_waf"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        r_rep_waf = run_check_session_cli(["FortunaSK", "--probe-report", str(rep_waf)], self.base_env)
+        self.assertEqual(r_rep_waf.returncode, 0, r_rep_waf.stderr)
+        d_rep_waf = json.loads(r_rep_waf.stdout)
+        self.assertEqual(d_rep_waf["status"], "needs_attention")
+        self.assertIs(d_rep_waf["logged_in"], False)
+        self.assertIs(d_rep_waf["needs_attention"], True)
+        self.assertEqual(d_rep_waf["attention_reason"], "access_gate_blocked:cloudflare_waf")
+        self.assertTrue(d_rep_waf["gate_blocked"])
+        self.assertEqual(d_rep_waf["gate_kind"], "cloudflare_waf")
+
+        # 9. Report-backed mode: bookmaker mismatch & FIFO report fail closed without hanging.
+        rep_other = self.tmp_dir / "report_other.json"
+        rep_other.write_text(json.dumps({"bookmaker": "NikeSK", "logged_in": True}), encoding="utf-8")
+        r_mismatch = run_check_session_cli(["FortunaSK", "--probe-report", str(rep_other)], self.base_env)
+        self.assertEqual(r_mismatch.returncode, 12)
+        self.assertFalse(json.loads(r_mismatch.stdout)["ok"])
+
+        rep_fifo = self.tmp_dir / "report.fifo"
+        os.mkfifo(rep_fifo, 0o600)
+        r_fifo = run_check_session_cli(["FortunaSK", "--probe-report", str(rep_fifo)], self.base_env)
+        self.assertEqual(r_fifo.returncode, 12)
+
+        # 10. Probe-backed mode (mock offline probe executable): enforces immutable read-only locks & parses balance!
+        probe_env_dump = self.tmp_dir / "mock_probe_env.json"
+        mock_probe = self.tmp_dir / "mock_probe.py"
+        mock_probe.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, pathlib, sys\n"
+            "args = sys.argv[1:]\n"
+            "rep = args[args.index('--report-out') + 1]\n"
+            "bk = args[args.index('--bookmaker') + 1]\n"
+            "pathlib.Path(" + repr(str(probe_env_dump)) + ").write_text(json.dumps({\n"
+            "  'PHASE_B_LIVE_EXECUTION': os.environ.get('PHASE_B_LIVE_EXECUTION'),\n"
+            "  'PHASE_B_READONLY_ONLY': os.environ.get('PHASE_B_READONLY_ONLY'),\n"
+            "  'SUREBET_PHASE_B_ALLOW_DIRECT': os.environ.get('SUREBET_PHASE_B_ALLOW_DIRECT'),\n"
+            "  'PREFILL_PROXY_FAIL_CLOSED': os.environ.get('PREFILL_PROXY_FAIL_CLOSED'),\n"
+            "}), encoding='utf-8')\n"
+            "pathlib.Path(rep).write_text(json.dumps({\n"
+            "  'bookmaker': bk,\n"
+            "  'logged_in': True,\n"
+            "  'balance_eur': '19.95',\n"
+            "  'gate': {'blocked': False, 'kind': 'none'},\n"
+            "}), encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        os.chmod(mock_probe, 0o755)
+        r_probe = run_check_session_cli(
+            [
+                "NikeSK",
+                "--mode",
+                "probe",
+                "--probe-bin",
+                str(mock_probe),
+                "--offline-fixture",
+                "--url",
+                "http://127.0.0.1:18080/",
+            ],
+            self.base_env,
+        )
+        self.assertEqual(r_probe.returncode, 0, r_probe.stderr)
+        d_probe = json.loads(r_probe.stdout)
+        self.assertEqual(d_probe["mode"], "probe")
+        self.assertEqual(d_probe["bookmaker"], "NikeSK")
+        self.assertEqual(d_probe["status"], "logged_in")
+        self.assertIs(d_probe["logged_in"], True)
+        self.assertEqual(d_probe["balance_minor"], 1995)
+        self.assertEqual(d_probe["balance_eur"], "19.95")
+        self.assertEqual(d_probe["balance_display"], "19.95 EUR")
+        captured_env = json.loads(probe_env_dump.read_text(encoding="utf-8"))
+        self.assertEqual(captured_env["PHASE_B_LIVE_EXECUTION"], "0")
+        self.assertEqual(captured_env["PHASE_B_READONLY_ONLY"], "1")
+        self.assertEqual(captured_env["SUREBET_PHASE_B_ALLOW_DIRECT"], "0")
+        self.assertEqual(captured_env["PREFILL_PROXY_FAIL_CLOSED"], "1")
+
+        # 11. Probe failure (no report written) fails closed with structured JSON + non-zero exit.
+        fail_probe = self.tmp_dir / "fail_probe.py"
+        fail_probe.write_text(
+            f"#!{sys.executable}\nimport sys\nprint('PHASEB-RO-PROBE FAIL-CLOSED: proxy down', file=sys.stderr)\nraise SystemExit(13)\n",
+            encoding="utf-8",
+        )
+        os.chmod(fail_probe, 0o755)
+        r_pfail = run_check_session_cli(
+            ["NikeSK", "--mode", "probe", "--probe-bin", str(fail_probe), "--offline-fixture"],
+            self.base_env,
+        )
+        self.assertEqual(r_pfail.returncode, 13)
+        d_pfail = json.loads(r_pfail.stdout)
+        self.assertFalse(d_pfail["ok"])
+        self.assertEqual(d_pfail["status"], "needs_attention")
+        self.assertEqual(d_pfail["reason"], "probe_failed")
+        self.assertIs(d_pfail["logged_in"], False)
+        self.assertIs(d_pfail["needs_attention"], True)
+
+        # 12. Invalid bookmaker & conflicting flags fail closed cleanly.
+        r_bad_bk = run_check_session_cli(["../etc/passwd"], self.base_env)
+        self.assertEqual(r_bad_bk.returncode, 2)
+        self.assertFalse(json.loads(r_bad_bk.stdout)["ok"])
+
+        r_conflict = run_check_session_cli(["FortunaSK", "--mode", "probe", "--probe-report", str(rep_auth)], self.base_env)
+        self.assertEqual(r_conflict.returncode, 2)
+
+    def test_vnc_login_profile_start_stop_status_json_contract(self) -> None:
+        # 1. stop --dry-run --json and status --dry-run --json match locked AG-PILOT-CORE schema.
+        r_stop = run_vnc_login(["stop", "fortuna", "--dry-run", "--json"], self.base_env)
+        self.assertEqual(r_stop.returncode, 0, r_stop.stderr)
+        d_stop = json.loads(r_stop.stdout)
+        self.assertTrue(d_stop["ok"])
+        self.assertEqual(d_stop["bookmaker"], "FortunaSK")
+        self.assertIs(d_stop["active"], False)
+        self.assertEqual(d_stop["bind"], "127.0.0.1:5999")
+        self.assertEqual(d_stop["port"], 5999)
+        self.assertEqual(d_stop["vnc_url"], "vnc://127.0.0.1:5999")
+        self.assertEqual(d_stop["ssh_tunnel_cmd"], "ssh -N -L 127.0.0.1:5999:127.0.0.1:5999 proxmox2")
+        self.assertIsNone(d_stop["started_at"])
+        self.assertEqual(d_stop["idle_timeout_sec"], 300)
+
+        r_status = run_vnc_login(["status", "NikeSK", "--dry-run", "--json"], self.base_env)
+        self.assertEqual(r_status.returncode, 0, r_status.stderr)
+        d_status = json.loads(r_status.stdout)
+        self.assertTrue(d_status["ok"])
+        self.assertEqual(d_status["bookmaker"], "NikeSK")
+        self.assertIs(d_status["active"], False)
+        self.assertEqual(d_status["bind"], "127.0.0.1:5999")
+        self.assertEqual(d_status["port"], 5999)
+        self.assertEqual(d_status["vnc_url"], "vnc://127.0.0.1:5999")
+        self.assertEqual(d_status["idle_timeout_sec"], 300)
+
+        # 2. Live status --json with mocked active systemd login unit reports active=True & started_at float.
+        import io
+        from contextlib import redirect_stdout
+
+        mod = self._load_vnc_login_module()
+        parser = mod._build_parser(self.base_env)
+        st_args = parser.parse_args(["status", "FortunaSK", "--json"])
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = mod._cmd_status(
+                st_args,
+                self.base_env,
+                list_login_fn=lambda: ["surebet-phase-b-ro-login@FortunaSK.service"],
+                unit_state_fn=lambda u: "active" if ("ro-login@FortunaSK" in u or "ro-vnc" in u) else "inactive",
+                started_at_fn=lambda _u: 1734350000.125,
+            )
+        self.assertEqual(rc, 0)
+        d_live_st = json.loads(buf.getvalue())
+        self.assertTrue(d_live_st["ok"])
+        self.assertEqual(d_live_st["bookmaker"], "FortunaSK")
+        self.assertIs(d_live_st["active"], True)
+        self.assertEqual(d_live_st["bind"], "127.0.0.1:5999")
+        self.assertEqual(d_live_st["port"], 5999)
+        self.assertEqual(d_live_st["vnc_url"], "vnc://127.0.0.1:5999")
+        self.assertEqual(d_live_st["started_at"], 1734350000.125)
+        self.assertEqual(d_live_st["idle_timeout_sec"], 300)
+
+    def test_p1_5_live_loopback_headless_chrome_session_probe_end_to_end(self) -> None:
+        """Real non-stub loopback headless Chromium E2E test for check-session --mode probe -> phaseb-session-probe."""
+        repo_root = PILOT_DIR.parents[2]
+        if str(repo_root) not in sys.path:
+            sys.path.insert(0, str(repo_root))
+        from surebet.execution.readers.cdp import detect_chrome_binary
+
+        chrome_bin = detect_chrome_binary()
+        if not chrome_bin:
+            self.skipTest("No local Chromium/Chrome binary available for live loopback probe test")
+
+        import http.server
+        import threading
+
+        routes: dict[str, tuple[int, dict[str, str], str]] = {
+            # 1. FortunaSK logged-in WITH dormant hidden password input (live DOM quirk from /tmp/ag-main-r21-logged-in-dom.md).
+            "/fortuna-logged-in": (
+                200,
+                {"Content-Type": "text/html; charset=utf-8"},
+                """<!doctype html><html><head><title>Fortuna Stávkovanie</title></head><body>
+                <header>
+                  <div id="my-account-app" class="flex items-center">
+                    <span data-test="header-balance">42,50 €</span>
+                    <a href="/my-account/deposit">Vklad</a>
+                  </div>
+                  <div id="notification-hub-app" class="block">0</div>
+                  <div id="uwpLoginTimeCounter" aria-label="Trvanie relácie">00:05:12</div>
+                </header>
+                <div style="display:none"><form><input type="password" name="dormant_pw"></form></div>
+                </body></html>""",
+            ),
+            # 2. FortunaSK guest/expired session.
+            "/fortuna-guest": (
+                200,
+                {"Content-Type": "text/html; charset=utf-8"},
+                """<!doctype html><html><head><title>Fortuna Stávkovanie</title></head><body>
+                <header>
+                  <button id="login-btn">Prihlásiť sa</button>
+                  <a href="/registracia">Registrácia</a>
+                  <div id="my-account-app" class="w-0"></div>
+                  <div id="notification-hub-app" class="hidden"></div>
+                </header>
+                <div class="info-card__text">Nie ste prihlásený.</div>
+                </body></html>""",
+            ),
+            # 3. FortunaSK visible password modal fails closed to logged_out even if header container exists.
+            "/fortuna-visible-pw": (
+                200,
+                {"Content-Type": "text/html; charset=utf-8"},
+                """<!doctype html><html><head><title>Fortuna</title></head><body>
+                <div id="my-account-app"><span>99,00 €</span></div>
+                <form><input type="password" name="pw" style="width:180px;height:30px"></form>
+                </body></html>""",
+            ),
+            # 4. NikeSK logged-in with ZERO open tickets (header-container + balance).
+            "/nike-logged-in-0-tickets": (
+                200,
+                {"Content-Type": "text/html; charset=utf-8"},
+                """<!doctype html><html><head><title>Niké Tipovanie</title></head><body>
+                <header data-atid="header-container">
+                  <span data-atid="header-balance">19,95 EUR</span>
+                  <div data-atid="tiket-header-ico-registered">Moje tikety</div>
+                </header>
+                <main><div class="tickets-empty">Nemáte žiadne otvorené tikety</div></main>
+                </body></html>""",
+            ),
+            # 5. NikeSK guest/expired session.
+            "/nike-guest": (
+                200,
+                {"Content-Type": "text/html; charset=utf-8"},
+                """<!doctype html><html><head><title>Niké Tipovanie</title></head><body>
+                <header data-atid="header-container">
+                  <button data-atid="header-login-button">Prihlásiť</button>
+                  <div data-atid="tiket-header-ico-nonregistered"></div>
+                </header>
+                <div class="_guestTicketsEmptyState_mhk1k_104">Prihláste sa pre zobrazenie tiketov</div>
+                </body></html>""",
+            ),
+            # 6. Explicit 302 redirect to /login -> logged_out (NOT blocking WAF gate).
+            "/fortuna-redir": (302, {"Location": "/login"}, ""),
+            "/login": (
+                200,
+                {"Content-Type": "text/html; charset=utf-8"},
+                "<!doctype html><html><head><title>Prihlásenie</title></head><body><h1>Prihlásenie</h1></body></html>",
+            ),
+            # 7. HTTP 403 WAF gate -> needs_attention + gate_blocked=True + http_403_forbidden.
+            "/fortuna-waf-403": (
+                403,
+                {"Content-Type": "text/html; charset=utf-8"},
+                "<!doctype html><html><head><title>Access Denied</title></head><body>Blocked</body></html>",
+            ),
+        }
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                code, headers, body = routes.get(self.path, (404, {"Content-Type": "text/plain"}, "not found"))
+                self.send_response(code)
+                for k, v in headers.items():
+                    self.send_header(k, v)
+                raw = body.encode("utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                if raw:
+                    self.wfile.write(raw)
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            mem_ok = write_meminfo(self.tmp_dir, 16.0, "mem_e2e")
+            psi_ok = write_cpu_psi(self.tmp_dir, 10.0, "psi_e2e")
+            probe_env = dict(
+                self.base_env,
+                PHASE_B_RO_MEMINFO_PATH=str(mem_ok),
+                PHASE_B_RO_CPU_PSI_PATH=str(psi_ok),
+            )
+            # Pre-create 0700 profile dirs so check-session perms_ok=True.
+            for bk in ("FortunaSK", "NikeSK"):
+                pdir = self.profiles_root / bk
+                pdir.mkdir(parents=True, exist_ok=True)
+                os.chmod(pdir, 0o700)
+
+            def _run_live(bk: str, path: str, extra: list[str] | None = None) -> dict[str, object]:
+                cmd = [
+                    bk,
+                    "--mode",
+                    "probe",
+                    "--offline-fixture",
+                    "--cdp-port",
+                    "0",
+                    "--url",
+                    f"http://127.0.0.1:{port}{path}",
+                    *(extra or []),
+                ]
+                res = run_check_session_cli(cmd, probe_env, timeout=45)
+                self.assertEqual(res.returncode, 0, f"{bk} {path} failed rc={res.returncode} stderr={res.stderr} stdout={res.stdout}")
+                return json.loads(res.stdout)
+
+            # 1. FortunaSK logged-in + dormant hidden password input.
+            rep_out = self.tmp_dir / "fortuna_e2e_report.json"
+            d1 = _run_live("FortunaSK", "/fortuna-logged-in", ["--report-out", str(rep_out)])
+            self.assertTrue(d1["ok"])
+            self.assertEqual(d1["status"], "logged_in")
+            self.assertIs(d1["logged_in"], True)
+            self.assertIs(d1["guest_detected"], False)
+            self.assertIs(d1["gate_blocked"], False)
+            self.assertEqual(d1["balance_minor"], 4250)
+            self.assertEqual(d1["balance_eur"], "42.50")
+            self.assertEqual(d1["balance_display"], "42.50 EUR")
+            self.assertTrue(rep_out.is_file())
+            self.assertEqual(stat.S_IMODE(rep_out.stat().st_mode), 0o600)
+
+            # 2. FortunaSK guest.
+            d2 = _run_live("FortunaSK", "/fortuna-guest")
+            self.assertEqual(d2["status"], "logged_out")
+            self.assertIs(d2["logged_in"], False)
+            self.assertIs(d2["guest_detected"], True)
+            self.assertIs(d2["gate_blocked"], False)
+            self.assertEqual(d2["gate_kind"], "none")
+            self.assertIsNone(d2["balance_minor"])
+            self.assertIsNone(d2["balance_eur"])
+            self.assertIsNone(d2["balance_display"])
+
+            # 3. FortunaSK visible password modal.
+            d3 = _run_live("FortunaSK", "/fortuna-visible-pw")
+            self.assertEqual(d3["status"], "logged_out")
+            self.assertIs(d3["logged_in"], False)
+            self.assertIs(d3["guest_detected"], True)
+            self.assertIsNone(d3["balance_minor"])
+
+            # 4. NikeSK logged-in with 0 open tickets.
+            d4 = _run_live("NikeSK", "/nike-logged-in-0-tickets")
+            self.assertEqual(d4["status"], "logged_in")
+            self.assertIs(d4["logged_in"], True)
+            self.assertIs(d4["guest_detected"], False)
+            self.assertEqual(d4["balance_minor"], 1995)
+            self.assertEqual(d4["balance_eur"], "19.95")
+            self.assertEqual(d4["balance_display"], "19.95 EUR")
+
+            # 5. NikeSK guest.
+            d5 = _run_live("NikeSK", "/nike-guest")
+            self.assertEqual(d5["status"], "logged_out")
+            self.assertIs(d5["logged_in"], False)
+            self.assertIs(d5["guest_detected"], True)
+            self.assertIs(d5["gate_blocked"], False)
+            self.assertEqual(d5["gate_kind"], "none")
+            self.assertIsNone(d5["balance_minor"])
+
+            # 6. FortunaSK 302 redirect to /login -> logged_out (gate_blocked=False, guest_detected=True).
+            d6 = _run_live("FortunaSK", "/fortuna-redir")
+            self.assertEqual(d6["status"], "logged_out")
+            self.assertIs(d6["logged_in"], False)
+            self.assertIs(d6["guest_detected"], True)
+            self.assertIs(d6["gate_blocked"], False)
+            self.assertEqual(d6["gate_kind"], "none")
+            self.assertIsNone(d6["balance_minor"])
+
+            # 7. FortunaSK HTTP 403 -> needs_attention + gate_blocked=True + http_403_forbidden.
+            d7 = _run_live("FortunaSK", "/fortuna-waf-403")
+            self.assertEqual(d7["status"], "needs_attention")
+            self.assertIs(d7["logged_in"], False)
+            self.assertIs(d7["gate_blocked"], True)
+            self.assertEqual(d7["gate_kind"], "http_403_forbidden")
+            self.assertEqual(d7["attention_reason"], "access_gate_blocked:http_403_forbidden")
+            self.assertIsNone(d7["balance_minor"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_p1_6_stale_report_out_never_causes_fail_open_on_probe_failure(self) -> None:
+        """P1-6 regression: pre-existing --report-out must NEVER be misread when child probe fails."""
+        stale_report = self.tmp_dir / "stale_report_out.json"
+        stale_body = json.dumps({"bookmaker": "NikeSK", "logged_in": True, "balance_eur": "99.00"})
+        stale_report.write_text(stale_body, encoding="utf-8")
+        os.chmod(stale_report, 0o600)
+
+        # Case A: probe exits non-zero without writing anything.
+        fail_probe_a = self.tmp_dir / "fail_probe_a.py"
+        fail_probe_a.write_text(
+            f"#!{sys.executable}\nimport sys\nprint('upstream proxy unreachable', file=sys.stderr)\nraise SystemExit(13)\n",
+            encoding="utf-8",
+        )
+        os.chmod(fail_probe_a, 0o755)
+        r_a = run_check_session_cli(
+            [
+                "NikeSK",
+                "--mode",
+                "probe",
+                "--probe-bin",
+                str(fail_probe_a),
+                "--report-out",
+                str(stale_report),
+                "--offline-fixture",
+            ],
+            self.base_env,
+        )
+        self.assertEqual(r_a.returncode, 13, r_a.stderr)
+        d_a = json.loads(r_a.stdout)
+        self.assertFalse(d_a["ok"])
+        self.assertEqual(d_a["exit_code"], 13)
+        self.assertEqual(d_a["error_code"], 13)
+        self.assertEqual(d_a["status"], "needs_attention")
+        self.assertIs(d_a["logged_in"], False)
+        self.assertIsNone(d_a["balance_minor"])
+        self.assertEqual(stale_report.read_text(encoding="utf-8"), stale_body, "Pre-existing --report-out must stay untouched!")
+
+        # Case B: probe writes a temp report saying logged_in=True, then exits non-zero -> STILL MUST FAIL CLOSED!
+        fail_probe_b = self.tmp_dir / "fail_probe_b.py"
+        fail_probe_b.write_text(
+            f"#!{sys.executable}\n"
+            "import json, pathlib, sys\n"
+            "rep = sys.argv[sys.argv.index('--report-out') + 1]\n"
+            "pathlib.Path(rep).write_text(json.dumps({'bookmaker': 'NikeSK', 'logged_in': True}), encoding='utf-8')\n"
+            "print('partial failure after write', file=sys.stderr)\n"
+            "raise SystemExit(12)\n",
+            encoding="utf-8",
+        )
+        os.chmod(fail_probe_b, 0o755)
+        r_b = run_check_session_cli(
+            [
+                "NikeSK",
+                "--mode",
+                "probe",
+                "--probe-bin",
+                str(fail_probe_b),
+                "--report-out",
+                str(stale_report),
+                "--offline-fixture",
+            ],
+            self.base_env,
+        )
+        self.assertEqual(r_b.returncode, 12, r_b.stderr)
+        d_b = json.loads(r_b.stdout)
+        self.assertFalse(d_b["ok"])
+        self.assertIs(d_b["logged_in"], False)
+        self.assertEqual(d_b["status"], "needs_attention")
+        self.assertEqual(stale_report.read_text(encoding="utf-8"), stale_body)
+
+        # Case C: succeeding probe atomically updates --report-out with 0600 permissions.
+        ok_probe = self.tmp_dir / "ok_probe.py"
+        ok_probe.write_text(
+            f"#!{sys.executable}\n"
+            "import json, pathlib, sys\n"
+            "rep = sys.argv[sys.argv.index('--report-out') + 1]\n"
+            "pathlib.Path(rep).write_text(json.dumps({'bookmaker': 'NikeSK', 'logged_in': False, 'observed_at': 1734350200.5}), encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        os.chmod(ok_probe, 0o755)
+        r_c = run_check_session_cli(
+            [
+                "NikeSK",
+                "--mode",
+                "probe",
+                "--probe-bin",
+                str(ok_probe),
+                "--report-out",
+                str(stale_report),
+                "--offline-fixture",
+            ],
+            self.base_env,
+        )
+        self.assertEqual(r_c.returncode, 0, r_c.stderr)
+        d_c = json.loads(r_c.stdout)
+        self.assertTrue(d_c["ok"])
+        self.assertEqual(d_c["status"], "logged_out")
+        self.assertEqual(d_c["observed_at"], 1734350200.5)
+        self.assertEqual(d_c["checked_at"], 1734350200.5)
+        self.assertEqual(d_c["probe_report_path"], str(stale_report))
+        self.assertEqual(stat.S_IMODE(stale_report.stat().st_mode), 0o600)
+        self.assertFalse(json.loads(stale_report.read_text(encoding="utf-8"))["logged_in"])
+
+    def test_p1_7_cli_json_parity_locks_login_gates_and_non_vnc_browser_lock(self) -> None:
+        """P1-7(a)(b)(c) parity with AG-PILOT-CORE pilot_routes.py."""
+        fortuna_dir = self._seed_bookmaker_profile("FortunaSK", mode=0o700)
+
+        # (a) logout-profile lock errors (exit 14 flock & exit 15 SingletonLock) emit exit_code + error="profile_locked".
+        fd = os.open(str(self.lock_file), os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            r14 = run_logout_cli(["FortunaSK"], self.base_env)
+            self.assertEqual(r14.returncode, 14)
+            d14 = json.loads(r14.stdout)
+            self.assertFalse(d14["ok"])
+            self.assertEqual(d14["exit_code"], 14)
+            self.assertEqual(d14["error_code"], 14)
+            self.assertEqual(d14["error"], "profile_locked")
+            self.assertTrue(d14["detail"])
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+        live_proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)", f"--user-data-dir={fortuna_dir}"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            os.symlink(f"{socket.gethostname()}-{live_proc.pid}", fortuna_dir / "SingletonLock")
+            r15 = run_logout_cli(["FortunaSK"], self.base_env)
+            self.assertEqual(r15.returncode, 15)
+            d15 = json.loads(r15.stdout)
+            self.assertFalse(d15["ok"])
+            self.assertEqual(d15["exit_code"], 15)
+            self.assertEqual(d15["error_code"], 15)
+            self.assertEqual(d15["error"], "profile_locked")
+            self.assertTrue(d15["detail"])
+
+            # (c) Non-VNC active_browser_lock in --mode probe also reports needs_attention / active_browser_lock.
+            r_probe_lock = run_check_session_cli(["FortunaSK", "--mode", "probe", "--offline-fixture"], self.base_env)
+            self.assertEqual(r_probe_lock.returncode, 0, r_probe_lock.stderr)
+            d_pl = json.loads(r_probe_lock.stdout)
+            self.assertEqual(d_pl["status"], "needs_attention")
+            self.assertEqual(d_pl["reason"], "active_browser_lock")
+            self.assertEqual(d_pl["attention_reason"], "active_browser_lock")
+            self.assertIs(d_pl["needs_attention"], True)
+            self.assertIs(d_pl["logged_in"], False)
+        finally:
+            live_proc.terminate()
+            live_proc.wait(timeout=5)
+            os.unlink(fortuna_dir / "SingletonLock")
+
+        # (c) Active VNC login unit -> login_in_progress / active_vnc_login_session (in both offline & probe).
+        import io
+        from contextlib import redirect_stdout
+
+        mod = self._load_vnc_login_module()
+        parser = mod._build_parser(self.base_env)
+        for mode_argv in (
+            ["check-session", "FortunaSK", "--profiles-root", str(self.profiles_root)],
+            ["check-session", "FortunaSK", "--mode", "probe", "--profiles-root", str(self.profiles_root), "--offline-fixture"],
+        ):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = mod._cmd_check_session(
+                    parser.parse_args(mode_argv),
+                    self.base_env,
+                    unit_state_fn=lambda u: "active" if "ro-login@FortunaSK" in u else "inactive",
+                )
+            self.assertEqual(rc, 0)
+            dv = json.loads(buf.getvalue())
+            self.assertEqual(dv["status"], "login_in_progress")
+            self.assertEqual(dv["reason"], "active_vnc_login_session")
+            self.assertIs(dv["needs_attention"], False)
+            self.assertIs(dv["logged_in"], False)
+
+        # (b) login_required / http_redirect_302 MUST emit gate_blocked=False, gate_kind="none", guest_detected=True,
+        #     status="logged_out", and clear balance_* to None!
+        for gate_k in ("login_required", "http_redirect_302"):
+            rep = self.tmp_dir / f"rep_{gate_k}.json"
+            rep.write_text(
+                json.dumps(
+                    {
+                        "bookmaker": "FortunaSK",
+                        "gate": {"blocked": True, "kind": gate_k},
+                        "balance_eur": "77.77",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            r_g = run_check_session_cli(["FortunaSK", "--probe-report", str(rep)], self.base_env)
+            self.assertEqual(r_g.returncode, 0, r_g.stderr)
+            dg = json.loads(r_g.stdout)
+            self.assertEqual(dg["status"], "logged_out")
+            self.assertIs(dg["logged_in"], False)
+            self.assertIs(dg["guest_detected"], True)
+            self.assertIs(dg["gate_blocked"], False)
+            self.assertEqual(dg["gate_kind"], "none")
+            self.assertIs(dg["needs_attention"], False)
+            self.assertIsNone(dg["balance_minor"])
+            self.assertIsNone(dg["balance_eur"])
+            self.assertIsNone(dg["balance_display"])
+
+    def test_p1_8_and_p2_dirfd_wal_shm_wipe_observed_at_and_secret_redaction(self) -> None:
+        """P1-8 dir_fd TOCTOU safety + P2 WAL/SHM wipe, observed_at preservation, balance clearing & secret redaction."""
+        mod = self._load_vnc_login_module()
+        fortuna_dir = self._seed_bookmaker_profile("FortunaSK", mode=0o755)
+        # Seed WAL/SHM companion files for Cookies, Login Data, Web Data.
+        for extra_name in ("Cookies-wal", "Cookies-shm", "Login Data-wal", "Login Data-shm", "Web Data-wal", "Web Data-shm"):
+            (fortuna_dir / "Default" / extra_name).write_text("wal-data", encoding="utf-8")
+
+        # 1. Verify logout-profile wipes WAL/SHM and uses fchmod/fchown (NEVER path-based os.chown!).
+        import io
+        from contextlib import redirect_stdout
+
+        fchowned: list[tuple[int, int, int, int]] = []
+        path_chowned: list[str] = []
+        orig_euid = mod.os.geteuid
+        orig_chown = mod.os.chown
+        orig_fchown = mod.os.fchown
+        orig_pwn = mod.pwd.getpwnam
+        orig_grn = mod.grp.getgrnam
+        mod.os.geteuid = lambda: 0
+        mod.os.chown = lambda p, _u, _g: path_chowned.append(str(p))
+
+        def _rec_logout_fchown(fd: int, u: int, g: int) -> None:
+            st = os.fstat(fd)
+            fchowned.append((st.st_dev, st.st_ino, u, g))
+
+        mod.os.fchown = _rec_logout_fchown
+        mod.pwd.getpwnam = lambda _u: type("P", (), {"pw_uid": 777})()
+        mod.grp.getgrnam = lambda _g: type("G", (), {"gr_gid": 777})()
+        try:
+            parser = mod._build_parser(self.base_env)
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = mod._cmd_logout_profile(
+                    parser.parse_args(
+                        ["logout-profile", "FortunaSK", "--profiles-root", str(self.profiles_root), "--lock-file", str(self.lock_file)]
+                    ),
+                    self.base_env,
+                    unit_state_fn=lambda _u: "inactive",
+                )
+            self.assertEqual(rc, 0)
+        finally:
+            mod.os.geteuid = orig_euid
+            mod.os.chown = orig_chown
+            mod.os.fchown = orig_fchown
+            mod.pwd.getpwnam = orig_pwn
+            mod.grp.getgrnam = orig_grn
+
+        d_lo = json.loads(buf.getvalue())
+        self.assertTrue(d_lo["ok"])
+        self.assertIn("Default/Cookies-wal", d_lo["removed_targets"])
+        self.assertIn("Default/Cookies-shm", d_lo["removed_targets"])
+        self.assertFalse((fortuna_dir / "Default" / "Cookies-wal").exists())
+        self.assertFalse((fortuna_dir / "Default" / "Cookies-shm").exists())
+        self.assertEqual(path_chowned, [], "logout-profile must NEVER use path-based os.chown!")
+        lock_st = self.lock_file.stat()
+        prof_st = fortuna_dir.stat()
+        root_st = self.profiles_root.stat()
+        self.assertEqual(
+            fchowned,
+            [(lock_st.st_dev, lock_st.st_ino, 777, 777), (prof_st.st_dev, prof_st.st_ino, 777, 777)],
+        )
+        self.assertNotIn((root_st.st_dev, root_st.st_ino, 777, 777), fchowned)
+        self.assertEqual(stat.S_IMODE(fortuna_dir.stat().st_mode), 0o700)
+
+        # 2. Symlinked Default dir is refused fail-closed via O_NOFOLLOW (exit 10).
+        outside_dir = self.tmp_dir / "outside_dir"
+        outside_dir.mkdir()
+        (outside_dir / "Cookies").write_text("keep", encoding="utf-8")
+        sym_prof = self.profiles_root / "Tipos"
+        sym_prof.mkdir(mode=0o700)
+        os.symlink(outside_dir, sym_prof / "Default")
+        r_symdef = run_logout_cli(["Tipos"], self.base_env)
+        self.assertEqual(r_symdef.returncode, 10)
+        self.assertTrue((outside_dir / "Cookies").is_file())
+
+        # 3. Report observed_at preserved, and balance_* cleared on ALL non-logged_in verdicts (incl. bad perms override).
+        rep_ts = self.tmp_dir / "rep_ts.json"
+        rep_ts.write_text(
+            json.dumps(
+                {
+                    "bookmaker": "FortunaSK",
+                    "observed_at": 1734350123.5,
+                    "logged_in": False,
+                    "balance_eur": "55.55",
+                }
+            ),
+            encoding="utf-8",
+        )
+        r_ts = run_check_session_cli(["FortunaSK", "--probe-report", str(rep_ts)], self.base_env)
+        self.assertEqual(r_ts.returncode, 0, r_ts.stderr)
+        d_ts = json.loads(r_ts.stdout)
+        self.assertEqual(d_ts["observed_at"], 1734350123.5)
+        self.assertEqual(d_ts["checked_at"], 1734350123.5)
+        self.assertEqual(d_ts["last_checked_at"], "2024-12-16T11:55:23Z")
+        self.assertIsNone(d_ts["balance_minor"])
+        self.assertIsNone(d_ts["balance_eur"])
+        self.assertIsNone(d_ts["balance_display"])
+
+        # Bad perms overriding an authenticated report with balance_cents MUST clear balance_* to None!
+        rep_auth_bal = self.tmp_dir / "rep_auth_bal.json"
+        rep_auth_bal.write_text(
+            json.dumps({"bookmaker": "FortunaSK", "logged_in": True, "metadata": {"balance_cents": 5000}}),
+            encoding="utf-8",
+        )
+        os.chmod(fortuna_dir, 0o755)
+        try:
+            r_bp = run_check_session_cli(["FortunaSK", "--probe-report", str(rep_auth_bal)], self.base_env)
+            self.assertEqual(r_bp.returncode, 0, r_bp.stderr)
+            d_bp = json.loads(r_bp.stdout)
+            self.assertEqual(d_bp["status"], "needs_attention")
+            self.assertEqual(d_bp["reason"], "profile_permissions_invalid")
+            self.assertIs(d_bp["logged_in"], False)
+            self.assertIsNone(d_bp["balance_minor"])
+            self.assertIsNone(d_bp["balance_eur"])
+            self.assertIsNone(d_bp["balance_display"])
+        finally:
+            os.chmod(fortuna_dir, 0o700)
+
+        # 4. _sanitize_short_text redacts URL creds (incl. colonless & @ in password), Telegram tokens, JWT, Bearer/Basic, KV, --rfbauth.
+        tg_tok = "123456789" + ":" + "AAFakeTelegramBotTokenSecret0123456789"
+        url_cred = "http://" + "u1" + ":" + "p@ssSecret" + "@203.0.113.9:8080/x"
+        url_colonless = "http://" + "colonlessProxyToken99" + "@203.0.113.9:8080/y"
+        jwt_tok = "eyJhbGciOiJIUzI1NiJ9" + "." + "eyJzdWIiOiIxMjM0NTY3ODkwIn0" + "." + "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+        cases = (
+            (f"proxy failed at {url_cred}", "p@ssSecret"),
+            (f"proxy failed at {url_colonless}", "colonlessProxyToken99"),
+            (f"https://api.telegram.org/bot{tg_tok}/sendMessage", "AAFakeTelegramBotTokenSecret"),
+            (f"telegram_bot_token={tg_tok} failed", "AAFakeTelegramBotTokenSecret"),
+            (f"raw {tg_tok} leaked", "AAFakeTelegramBotTokenSecret"),
+            (f"Authorization: Bearer {jwt_tok}", "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV"),
+            ("Cookie: sid=TopSecretCookieVal99; theme=dark", "TopSecretCookieVal99"),
+            ("x11vnc -rfbauth /var/lib/surebet-phase-b/vnc/secret.passwd", "secret.passwd"),
+        )
+        for raw_txt, secret_sub in cases:
+            red = mod._sanitize_short_text(raw_txt, max_len=240)
+            self.assertNotIn(secret_sub, red, f"Secret {secret_sub!r} leaked in sanitized text: {red!r}")
+
+        # Probe stderr containing synthetic secret must be redacted in BOTH stdout JSON and stderr!
+        leaky_probe = self.tmp_dir / "leaky_probe.py"
+        leaky_probe.write_text(
+            f"#!{sys.executable}\n"
+            f"import sys\n"
+            f"print('connect failed ' + {url_cred!r} + ' token=' + {tg_tok!r}, file=sys.stderr)\n"
+            "raise SystemExit(13)\n",
+            encoding="utf-8",
+        )
+        os.chmod(leaky_probe, 0o755)
+        r_leak = run_check_session_cli(
+            ["FortunaSK", "--mode", "probe", "--probe-bin", str(leaky_probe), "--offline-fixture"],
+            self.base_env,
+        )
+        self.assertEqual(r_leak.returncode, 13)
+        self.assertNotIn("p@ssSecret", r_leak.stdout + r_leak.stderr)
+        self.assertNotIn("AAFakeTelegramBotTokenSecret", r_leak.stdout + r_leak.stderr)
+        self.assertIn("<redacted>", r_leak.stdout)
 
 
 if __name__ == "__main__":

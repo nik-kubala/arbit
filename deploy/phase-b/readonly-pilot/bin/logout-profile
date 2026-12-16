@@ -1,0 +1,31 @@
+#!/usr/bin/env python3
+"""Fail-closed per-bookmaker session logout CLI for Surebet Phase B profiles.
+
+Delegates cleanly to ``vnc-login-profile logout-profile`` (single source of truth).
+Pure Python stdlib (Python 3.11+). Emits structured JSON on stdout and NEVER
+logs cookies, tokens, passwords, or secrets.
+
+Usage:
+    logout-profile <Bookmaker> [--profiles-root DIR] [--lock-file PATH] [--dry-run] [--json]
+"""
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+
+def main() -> int:
+    target = Path(__file__).resolve().parent / "vnc-login-profile"
+    if not target.is_file():
+        print(f"LOGOUT-PROFILE FAIL-CLOSED: missing '{target}'.", file=sys.stderr)
+        return 12
+    os.execv(
+        sys.executable,
+        [sys.executable, "-B", str(target), "logout-profile", *sys.argv[1:]],
+    )
+    return 12
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
