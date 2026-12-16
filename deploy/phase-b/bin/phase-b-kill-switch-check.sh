@@ -13,7 +13,7 @@
 #    root-owned adresári (oddelenom od RuntimeDirectory=surebet-phase-b) s prísnymi právami
 #    a obsahom HW_SENTINEL_PRESENT=1 (pokiaľ root v arm súbore explicitne nepodpísal HW_SENTINEL_WAIVED=1
 #    pri PHASE_B_REQUIRE_HW_SENTINEL=0).
-# 4. MemAvailable z /proc/meminfo (jednotka kB) >= 11 GiB (8 GiB prah Guard STOP na proxmox2 + 3 GiB strop Phase B).
+# 4. MemAvailable z /proc/meminfo (jednotka kB) >= 12 GiB (8 GiB prah Guard STOP na proxmox2 + 4 GiB strop Phase B).
 set -euo pipefail
 
 PY="${PHASE_B_PYTHON:-python3}"
@@ -27,7 +27,7 @@ TEST_EXPECTED_UID=""
 usage() {
   cat >&2 <<'EOF'
 Použitie: phase-b-kill-switch-check.sh [--mode live|dry-run|status] [--arm-file PATH] [--hw-sentinel PATH] [--meminfo PATH]
-  --mode=live            Predvolené: vyžaduje úplné viacnásobné ozbrojenie + 11 GiB MemAvailable (inak fail-closed).
+  --mode=live            Predvolené: vyžaduje úplné viacnásobné ozbrojenie + 12 GiB MemAvailable (inak fail-closed).
   --mode=dry-run         Povolí offline beh iba keď PHASE_B_LIVE_EXECUTION=0 (alebo nenastavené).
   --mode=status          Vypíše diagnostický stav všetkých faktorov bez chyby pri odzbrojenom stave.
   --arm-file PATH        Cesta k arm súboru kill-switchu.
@@ -89,8 +89,8 @@ import time
 mode, arm_file, hw_sentinel, meminfo_path, test_uid_raw = sys.argv[1:6]
 
 GUARD_STOP_GIB = 8
-PHASE_B_HEADROOM_GIB = 3
-HARD_MIN_GIB = GUARD_STOP_GIB + PHASE_B_HEADROOM_GIB  # 11 GiB
+PHASE_B_HEADROOM_GIB = 4
+HARD_MIN_GIB = GUARD_STOP_GIB + PHASE_B_HEADROOM_GIB  # 12 GiB
 MAX_ARM_BYTES = 16384
 MAX_HW_BYTES = 4096
 MAX_MEMINFO_BYTES = 65536

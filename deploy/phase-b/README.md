@@ -22,7 +22,7 @@
 | `env/phase-b.env.example` | Šablóna `/etc/surebet-phase-b/phase-b.env` (bez tajomstiev, `PHASE_B_LIVE_EXECUTION=0`, `SUREBET_PHASE_B_ALLOW_DIRECT=0`, `PREFILL_PROXY_FAIL_CLOSED=1`). |
 | `env/proxy.json.example` | Šablóna `/etc/surebet-phase-b/proxy.json` s nezávislým záznamom pre každú zo 7 stávkových kancelárií (`<redacted>` zástupné hodnoty). |
 | `bin/phase-b-proxy-guard.sh` | Fail-closed preflight validátor `prefill_proxy` konfigurácie (práva `0600`/`0400`, zákaz `DIRECT`, zákaz neupravených `<redacted>`, redigovaný výstup bez hesiel). |
-| `bin/phase-b-kill-switch-check.sh` | Viacnásobná fail-closed kontrola master kill-switchu (env + root arm súbor + hardvérový sentinel + `MemAvailable >= 11 GiB`). |
+| `bin/phase-b-kill-switch-check.sh` | Viacnásobná fail-closed kontrola master kill-switchu (env + root arm súbor + hardvérový sentinel + `MemAvailable >= 12 GiB`). |
 | `bin/phase-b-exec-entrypoint.sh` | Vstupný bod služby; overí proxy guard aj kill-switch a v tomto offline blueprinte vždy zablokuje živé podávanie stávok. |
 | `bin/phase-b-xvfb-run.sh` | Spúšťač `Xvfb :99` s náhodným `MIT-MAGIC-COOKIE-1` (`umask 077`, `-nolisten tcp`, bez `-ac`). |
 | `bin/phase-b-vnc-helper.sh` | Operátorský helper pre on-demand VNC (`run`, `start`, `stop`, `status`, `init-passwd`, `tunnel-cmd`, podpora `--dry-run`). |
@@ -72,9 +72,9 @@ Ochrana tohto rozpočtu pre Phase B má štyri vrstvy:
    - `MemorySwapMax=0` (nulový swap, aby Phase B nikdy nespustil `pswpout` STOP guardu).
    - **Prísny zákaz `CPUQuota=`** (cgroup v2 CFS throttling umelo zvyšoval celosystémové CPU PSI na `proxmox2` až na `40.06%` a spúšťal Guard STOP). Nižšia priorita voči zberačom (`CPUWeight=20`) je vynútená cez `CPUWeight=10`, `IOWeight=10` a `Nice=10` na službách.
    - `OOMPolicy=kill` a `OOMScoreAdjust=500` (pri pamäťovom tlaku jadro ukončí Phase B skôr než zberače alebo guard).
-2. **Preflight rezerva `12 GiB` (`8 GiB` + `4 GiB`; tvrdé minimum `11 GiB`):**
-   - `phase-b-kill-switch-check.sh` kontroluje `MemAvailable:` v `/proc/meminfo` (šablóna nastavuje `PHASE_B_MIN_MEM_AVAILABLE_GIB=12`, tvrdé minimum ostáva `11 GiB` pre spätnú kompatibilitu).
-   - Pokus znížiť `PHASE_B_MIN_MEM_AVAILABLE_GIB` pod `11` alebo chýbajúce `/proc/meminfo` skončí fail-closed STOP (rovnaká zásada ako `collection_guard.py`: chýbajúca metrika je STOP).
+2. **Tvrdá preflight rezerva `12 GiB` (`8 GiB` Guard STOP + `4 GiB` strop Phase B):**
+   - `phase-b-kill-switch-check.sh` kontroluje `MemAvailable:` v `/proc/meminfo` s tvrdým minimom `12 GiB` (zhodne s `MemoryMax=4G` a `PHASE_B_MIN_MEM_AVAILABLE_GIB=12`).
+   - Pokus znížiť `PHASE_B_MIN_MEM_AVAILABLE_GIB` pod `12` alebo chýbajúce `/proc/meminfo` skončí fail-closed STOP (rovnaká zásada ako `collection_guard.py`: chýbajúca metrika je STOP).
 3. **Väzba na `surebet-server-collection-guard.service`:**
    - Všetky Phase B služby (`exec`, `xvfb`, `vnc`) majú `BindsTo=surebet-server-collection-guard.service` a `After=surebet-server-collection-guard.service`. Ak guard na `proxmox2` spustí STOP, `systemd` okamžite zastaví aj Phase B.
 4. **Žiadne automatické reštarty (`Restart=no`):**
@@ -149,7 +149,7 @@ Pre povolenie `--mode=live` musia platiť **všetky 4 faktory súčasne**:
    EXPIRES_AT_EPOCH=<unix-timestamp-v-buducnosti>
    ```
 3. Hardvérový sentinel `/run/surebet-phase-b-hw/hw-killswitch-present` (v samostatnom root-owned adresári `0750 root:surebet-exec` mimo `RuntimeDirectory=surebet-phase-b`, napr. udev marker z fyzického USB kľúča operátora, vlastník `root`, práva bez `g+w`/`o+rwx`, veľkosť ≤ 4096 B, obsah `HW_SENTINEL_PRESENT=1`). Odvolanie sentinelu cez `PHASE_B_REQUIRE_HW_SENTINEL=0` je neplatné, pokiaľ v root arm súbore nie je explicitne zapísané `HW_SENTINEL_WAIVED=1`.
-4. `MemAvailable >= 12 GiB` v `/proc/meminfo` (jednoznačný riadok s jednotkou `kB`; `8 GiB` Guard STOP + `4 GiB` Phase B strop; tvrdé minimum `11 GiB`).
+4. `MemAvailable >= 12 GiB` v `/proc/meminfo` (jednoznačný riadok s jednotkou `kB`; `8 GiB` Guard STOP + `4 GiB` Phase B strop; tvrdé minimum `12 GiB`).
 
 > **Poznámka:** V tomto offline blueprinte `bin/phase-b-exec-entrypoint.sh` aj po prejdení kill-switchu zlyhá fail-closed s kódom `20`, pretože živý produkčný adaptér nie je v Phase B povolený.
 

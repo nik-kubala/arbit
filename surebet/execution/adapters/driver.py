@@ -998,6 +998,13 @@ class ActiveCdpPageDriver:
         except Exception as exc:
             return NavigationResponse(url=self._url or safe_url, error_text=sanitize_text(str(exc)))
         err_text = str(nav.get("errorText") or "").strip()
+        main_frame_id = str(nav.get("frameId") or "")
+        if not main_frame_id and not err_text:
+            try:
+                tree = self._send("Page.getFrameTree")
+                main_frame_id = str((tree.get("frameTree") or {}).get("frame", {}).get("id") or "")
+            except BrowserDriverError:
+                main_frame_id = ""
         deadline = time.monotonic() + timeout_s
         status: Optional[int] = None
         headers: dict[str, str] = {}
@@ -1010,6 +1017,9 @@ class ActiveCdpPageDriver:
                 m = ev.get("method")
                 p = ev.get("params") or {}
                 if m == "Network.requestWillBeSent" and p.get("type") == "Document":
+                    ev_frame_id = str(p.get("frameId") or "")
+                    if main_frame_id and ev_frame_id and ev_frame_id != main_frame_id:
+                        continue
                     redir = p.get("redirectResponse")
                     if isinstance(redir, Mapping):
                         rh = {str(k).lower(): str(v) for k, v in (redir.get("headers") or {}).items()}
@@ -1021,6 +1031,9 @@ class ActiveCdpPageDriver:
                             }
                         )
                 elif m == "Network.responseReceived" and p.get("type") == "Document":
+                    ev_frame_id = str(p.get("frameId") or "")
+                    if main_frame_id and ev_frame_id and ev_frame_id != main_frame_id:
+                        continue
                     resp = p.get("response") or {}
                     st = resp.get("status")
                     if isinstance(st, int):

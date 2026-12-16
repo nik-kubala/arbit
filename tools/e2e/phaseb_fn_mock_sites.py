@@ -82,6 +82,13 @@ SECRET_CANARIES: dict[str, str] = {
     "auth_token": "TOK_PRIVATE_99112233",
     "proxy_user": "proxyuser_secret99",
     "proxy_pass": "ProxyP@ss_7744!",
+    "colonless_proxy_token": "secret_proxy_token_8844",
+    "telegram_bot_token_url": "AAH_FakeTelegramSecretToken_1234567890xyz",
+    "telegram_bot_token_raw": "987654321:AAH_RawTelegramSecretToken_9876543210abc",
+    "telegram_bot_token_env": "AAH_EnvTelegramSecretToken_5555555555def",
+    "vnc_password": "VncSecretPass_4433!",
+    "data_test_password": "LeakPass1",
+    "data_atid_csrf": "LeakCsrf1",
     "email": "operator.secret99@example.sk",
     "iban": "SK8975000000000012345678",
 }
@@ -405,14 +412,18 @@ class MockBookmakerSiteServer:
                 auth_mode_after_select=None,
                 # Realistic Fortuna hidden login modal password input on normal logged-in pages
                 fortuna_hidden_password_modal=False,
+                # Static Slovak "Prijať zmenu kurzu" checkbox inside betslip (P1-1 regression fixture)
+                static_accept_odds_change_checkbox=False,
                 # Submit modes:
                 # "accept" | "reject" | "timeout" | "dropped_response"
                 submit_mode="accept",
                 submit_reject_reason="Kurz sa zmenil — tiket bol zamietnutý",
                 # Storno modes:
                 # "accept" | "balance_delta_only" | "missing_cancel_proof" |
-                # "reject" | "disabled" | "window_expired" | "timeout"
+                # "partial_refund" | "reject" | "disabled" | "window_expired" | "timeout"
                 storno_mode="accept",
+                partial_refund_cents=400,
+                omit_ticket_stake_dom=False,
                 storno_window_seconds=600 if is_fortuna else 300,
                 # Inject synthetic secret canaries into DOM for redaction tests
                 inject_secrets=False,
@@ -540,13 +551,20 @@ class MockBookmakerSiteServer:
         # still appearing in sanitized DOM snapshots for strict redaction verification!
         return (
             '<div id="secret-canary-fixture" style="font-size:11px;color:#475569;margin-top:8px">'
-            f'<div style="display:none" hidden>'
+            '<div style="display:none" hidden>'
             f'<input type="password" name="password" value="{_html.escape(c["password"])}" aria-label="Heslo">'
             f'<input type="hidden" name="auth_token" value="{_html.escape(c["auth_token"])}">'
+            f'<input type="text" data-test="user-password" value="{_html.escape(c["data_test_password"])}">'
+            f'<input type="hidden" data-atid="csrf-token" value="{_html.escape(c["data_atid_csrf"])}">'
             "</div>"
             f'<div data-debug-auth="Authorization: Bearer {_html.escape(c["jwt"])} Basic {_html.escape(c["basic_auth"])}">'
             f'Cookie: JSESSIONID={_html.escape(c["jsessionid"])}; sessionid={_html.escape(c["sessionid"])} '
             f'Proxy: http://{_html.escape(c["proxy_user"])}:{_html.escape(c["proxy_pass"])}@10.99.0.5:8080 '
+            f'TokenProxy: http://{_html.escape(c["colonless_proxy_token"])}@10.0.0.1:8080/path '
+            f'TgUrl: https://api.telegram.org/bot987654321:{_html.escape(c["telegram_bot_token_url"])}/sendMessage '
+            f'TgRaw: {_html.escape(c["telegram_bot_token_raw"])} '
+            f'TELEGRAM_BOT_TOKEN=987654321:{_html.escape(c["telegram_bot_token_env"])} '
+            f'vnc_password={_html.escape(c["vnc_password"])} '
             f'Email: {_html.escape(c["email"])} IBAN: {_html.escape(c["iban"])}'
             "</div>"
             "</div>"
@@ -995,6 +1013,54 @@ class MockBookmakerSiteServer:
                     {},
                 )
 
+            if mode == "partial_refund":
+                # P0-2 regression: ticket cancelled + ledger credit exists, but refunded cents
+                # is strictly LESS than ticket stake (e.g. 400c refunded on a 500c ticket)!
+                partial_cents = int(self.cfg.get("partial_refund_cents") or 400)
+                rec.status = "cancelled"
+                rec.cancellation_ref = cancel_ref
+                rec.cancelled_at = now
+                self.balance_cents += partial_cents
+                self._ledger_seq += 1
+                ledger_id = f"LDG-REF-{prefix}-{self._ledger_seq}"
+                self.ledger.append(
+                    MockLedgerEntry(
+                        ledger_entry_id=ledger_id,
+                        ticket_id=tid,
+                        amount_cents=partial_cents,
+                        entry_type="storno_refund",
+                        description=f"Čiastočné vrátenie tiketu {tid}",
+                        created_at=now,
+                    )
+                )
+                self.storno_requests.append(
+                    {
+                        "ts": now,
+                        "ticket_id": tid,
+                        "mode": mode,
+                        "outcome": "partial_refund",
+                        "cancellation_ref": cancel_ref,
+                        "ledger_entry_id": ledger_id,
+                        "refunded_cents": partial_cents,
+                    }
+                )
+                return (
+                    200,
+                    "application/json",
+                    json.dumps(
+                        {
+                            "status": "cancelled",
+                            "ticket_id": tid,
+                            "cancellation_ref": cancel_ref,
+                            "ledger_entry_id": ledger_id,
+                            "refunded_cents": partial_cents,
+                            "balance_cents": self.balance_cents,
+                            "balance_display": _format_eur_sk(self.balance_cents),
+                        }
+                    ),
+                    {},
+                )
+
             # Default: full dual-proof storno acceptance
             rec.status = "cancelled"
             rec.cancellation_ref = cancel_ref
@@ -1391,6 +1457,14 @@ class MockBookmakerSiteServer:
         </script>
         """
 
+        accept_odds_change_html = (
+            '<div class="betslip-options" style="margin-top:8px;font-size:12px">'
+            '<label><input type="checkbox" checked> Prijať zmenu kurzu</label>'
+            "</div>"
+            if cfg.get("static_accept_odds_change_checkbox")
+            else ""
+        )
+
         html = (
             f"<!doctype html><html lang='sk'><head><meta charset='utf-8'>"
             f"<title>{_html.escape(event_name)} — {_html.escape(p.bookmaker)}</title>{_base_css()}</head><body>"
@@ -1412,6 +1486,7 @@ class MockBookmakerSiteServer:
             f"<input type='text' class='stake-input' {a}='{p.betslip_stake_input_attr}' value=''>"
             "</label>"
             f"<div style='margin-top:8px'>Možná výhra: <strong {a}='{p.betslip_payout_attr}'>0,00 €</strong></div>"
+            f"{accept_odds_change_html}"
             f"{submit_btn_html}"
             "</div>"
             "<div id='submit-status-box'></div>"
@@ -1465,6 +1540,11 @@ class MockBookmakerSiteServer:
                     f'data-storno-ticket-id="{_html.escape(t.ticket_id)}">Stornovať</button>'
                 )
 
+            stake_frag = (
+                ""
+                if cfg.get("omit_ticket_stake_dom")
+                else f' · Vklad: <span data-field="stake" {a}="ticket-stake">{_html.escape(_format_eur_sk(t.stake_cents))}</span>'
+            )
             rows_html.append(
                 f'<div class="row-item" {a}="{p.open_ticket_row_attr}" '
                 f'data-ticket-id="{_html.escape(t.ticket_id)}" data-status="{_html.escape(t.status)}">'
@@ -1472,8 +1552,7 @@ class MockBookmakerSiteServer:
                 f'<div>Tiket: <strong data-field="ticket-id" {a}="ticket-id">{_html.escape(t.ticket_id)}</strong></div>'
                 f'<div data-field="match" {a}="ticket-match">{_html.escape(t.event_name)}</div>'
                 f'<div data-field="selection" {a}="ticket-selection">{_html.escape(t.selection_name)}</div>'
-                f'<div>Kurz: <span data-field="odds" {a}="ticket-odds">{_html.escape(t.odds)}</span> · '
-                f'Vklad: <span data-field="stake" {a}="ticket-stake">{_html.escape(_format_eur_sk(t.stake_cents))}</span></div>'
+                f'<div>Kurz: <span data-field="odds" {a}="ticket-odds">{_html.escape(t.odds)}</span>{stake_frag}</div>'
                 f'<div>Stav: <strong data-field="status" {a}="ticket-status">{status_label}</strong> {cancel_ref_html}</div>'
                 "</div>"
                 f'<div class="ticket-actions">{action_html}</div>'

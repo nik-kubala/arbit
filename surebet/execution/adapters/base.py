@@ -35,6 +35,12 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from enum import Enum
+try:
+    from enum import StrEnum as _StrEnum
+except ImportError:  # pragma: no cover - Python < 3.11 fallback
+    class _StrEnum(str, Enum):
+        def __str__(self) -> str:
+            return self.value
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Optional
@@ -93,7 +99,7 @@ from ..readers.selectors import (
     TICKET_STATUS_SUBSELECTORS,
 )
 from ..readers.waf import detect_access_gate
-from ..state_machine import ProviderOutcomeProof
+from ..state_machine import PHASE_B_LIVE_EXECUTION_ENV, ProviderOutcomeProof
 from ..storno import canonical_bookmaker, evaluate_storno_window, get_storno_rule
 from .driver import (
     BrowserDriver,
@@ -193,12 +199,75 @@ _SUBMIT_TRAP_LABEL_RE = re.compile(
     re.IGNORECASE,
 )
 
+_GENERIC_ALERT_SELECTORS: tuple[str, ...] = (
+    '[role="alert"]',
+    '[aria-live="assertive"]',
+    '[data-test*="error"]',
+    '[data-atid*="error"]',
+    ".toast-error",
+    ".alert-danger",
+    ".alert-error",
+    ".error-banner",
+    ".error-message",
+)
+
+_BENIGN_ODDS_ACCEPT_PHRASES: tuple[str, ...] = (
+    "prijať zmenu kurzu",
+    "prijat zmenu kurzu",
+    "prijať zmeny kurzov",
+    "prijat zmeny kurzov",
+    "prijať akúkoľvek zmenu kurzu",
+    "prijat akukolvek zmenu kurzu",
+    "prijať vyšší kurz",
+    "prijat vyssi kurz",
+    "accept odds change",
+    "accept any odds change",
+    "accept higher odds",
+)
+
+_LEDGER_DEBIT_ATTR_MARKERS: tuple[str, ...] = (
+    "debit",
+    "bet-debit",
+    "bet_debit",
+    "stake-debit",
+    "stake_debit",
+    "bet_placed",
+    "bet-placed",
+    "wager",
+    "outflow",
+    "negative",
+    "minus",
+    "withdrawal",
+    "charge",
+)
+
+_LEDGER_DEBIT_DESC_MARKERS: tuple[str, ...] = (
+    "debit",
+    "podanie tiketu",
+    "vklad na tiket",
+    "stávka podaná",
+    "stavka podana",
+    "bet placed",
+    "stake debit",
+)
+
+_LEDGER_CREDIT_DESC_MARKERS: tuple[str, ...] = (
+    "storno",
+    "vrátenie",
+    "vratenie",
+    "refund",
+    "credit",
+    "zrušenie",
+    "zrusenie",
+    "cancel",
+)
+
 
 class PilotLockError(LiveExecutionDisabledError):
     """Raised fail-closed whenever live submit/storno is attempted without a verified armed PilotArmGuard."""
 
 
-class AnomalyCode(str, Enum):
+class AnomalyCode(_StrEnum):
     """Cross-branch locked anomaly codes (aligned with ``AG-PILOT-CORE`` & ``AG-UI-SESSIONS``)."""
 
     NONE = "NONE"
@@ -216,7 +285,7 @@ class AnomalyCode(str, Enum):
     OPERATOR_EMERGENCY_STOP = "OPERATOR_EMERGENCY_STOP"
 
 
-class SessionHealthStatus(str, Enum):
+class SessionHealthStatus(_StrEnum):
     """Canonical session health status aligned 1:1 with ``check-session``, ``AG-PILOT-CORE``, & ``AG-UI-SESSIONS``."""
 
     LOGGED_IN = "logged_in"
@@ -225,7 +294,7 @@ class SessionHealthStatus(str, Enum):
     LOGIN_IN_PROGRESS = "login_in_progress"
 
 
-class AdapterPrepareStatus(str, Enum):
+class AdapterPrepareStatus(_StrEnum):
     """Fail-closed status of ``BaseBrowserExecutionAdapter.prepare_leg``."""
 
     READY = "READY"
@@ -244,7 +313,7 @@ class AdapterPrepareStatus(str, Enum):
     ERROR = "ERROR"
 
 
-class AdapterSubmitStatus(str, Enum):
+class AdapterSubmitStatus(_StrEnum):
     """Fail-closed status of ``BaseBrowserExecutionAdapter.submit_leg``."""
 
     ACCEPTED = "ACCEPTED"
@@ -255,7 +324,7 @@ class AdapterSubmitStatus(str, Enum):
     UNCERTAIN = "UNCERTAIN"
 
 
-class StornoStatus(str, Enum):
+class StornoStatus(_StrEnum):
     """Fail-closed status of ``BaseBrowserExecutionAdapter.cancel_leg_online``."""
 
     STORNO_CONFIRMED = "STORNO_CONFIRMED"
@@ -270,13 +339,18 @@ class StornoStatus(str, Enum):
 # ---------------------------------------------------------------------------
 
 
+DEFAULT_PILOT_MAX_STAKE_EUR: int = 15
+
+
 @dataclass(frozen=True)
 class PilotArmGuard:
     """Explicit master pilot lock gate required for ``dry_run=False`` submit/storno.
 
-    Defaults to DISARMED (``allow_live_submit=False``). Any ``dry_run=False`` call
-    without an explicitly armed guard raises ``PilotLockError`` or
-    ``KillSwitchEngagedError`` before any click is performed.
+    Defaults to DISARMED (``allow_live_submit=False``), enforces
+    ``PHASE_B_LIVE_EXECUTION`` fail-closed and ``PHASE_B_READONLY_ONLY != 1``,
+    and defaults ``max_stake_eur=15``. Any ``dry_run=False`` call without an
+    explicitly armed guard raises ``PilotLockError`` or ``KillSwitchEngagedError``
+    before any click is performed.
     """
 
     allow_live_submit: bool = False
@@ -285,9 +359,9 @@ class PilotArmGuard:
     reason: str = ""
     kill_switch: KillSwitch = field(default_factory=KillSwitch)
     pilot_lock_file: Optional[Path | str] = None
-    require_env_var: Optional[str] = None
+    require_env_var: str = PHASE_B_LIVE_EXECUTION_ENV
     allowed_bookmakers: tuple[str, ...] = ()
-    max_stake_eur: Optional[int] = None
+    max_stake_eur: Optional[int] = DEFAULT_PILOT_MAX_STAKE_EUR
     expires_at: Optional[float] = None
     allow_storno_when_kill_switch_engaged: bool = False
     env: Optional[Mapping[str, str]] = None
@@ -299,6 +373,9 @@ class PilotArmGuard:
             raise TypeError("PilotArmGuard.allow_storno_when_kill_switch_engaged must be a strict bool")
         if not isinstance(self.kill_switch, KillSwitch):
             raise TypeError("PilotArmGuard.kill_switch must be a KillSwitch")
+        if not isinstance(self.require_env_var, str) or not self.require_env_var.strip():
+            raise ValueError("PilotArmGuard.require_env_var must be a non-empty environment variable name")
+        object.__setattr__(self, "require_env_var", self.require_env_var.strip())
         if self.max_stake_eur is not None:
             if isinstance(self.max_stake_eur, bool) or not isinstance(self.max_stake_eur, int) or self.max_stake_eur <= 0:
                 raise ValueError("PilotArmGuard.max_stake_eur must be a positive int or None")
@@ -326,9 +403,9 @@ class PilotArmGuard:
         reason: str = "pilot_armed",
         kill_switch: Optional[KillSwitch] = None,
         pilot_lock_file: Optional[Path | str] = None,
-        require_env_var: Optional[str] = None,
+        require_env_var: str = PHASE_B_LIVE_EXECUTION_ENV,
         allowed_bookmakers: Sequence[str] = (),
-        max_stake_eur: Optional[int] = None,
+        max_stake_eur: Optional[int] = DEFAULT_PILOT_MAX_STAKE_EUR,
         expires_at: Optional[float] = None,
         allow_storno_when_kill_switch_engaged: bool = False,
         env: Optional[Mapping[str, str]] = None,
@@ -376,7 +453,9 @@ class PilotArmGuard:
             if not isinstance(parsed, Mapping) or parsed.get("armed") is not True:
                 raise PilotLockError("Pilot lock file JSON does not have armed=true")
             file_token = parsed.get("arm_token")
-            if file_token is not None and str(file_token).strip() != self.arm_token.strip():
+            if file_token is not None and not secrets.compare_digest(
+                str(file_token).strip(), self.arm_token.strip()
+            ):
                 raise PilotLockError("Pilot lock file arm_token mismatch")
             return
         low = raw.lower()
@@ -427,8 +506,13 @@ class PilotArmGuard:
         # 5. Optional lock file check.
         self._verify_pilot_lock_file()
 
-        # 6. Optional env var check.
-        if self.require_env_var:
+        # 6. Mandatory PHASE_B_LIVE_EXECUTION fail-closed env check (+ any extra require_env_var).
+        raw_live = eff_env.get(PHASE_B_LIVE_EXECUTION_ENV)
+        if raw_live is None or str(raw_live).strip().lower() not in _TRUTHY_FLAGS:
+            raise PilotLockError(
+                f"{operation!r} refused: required env lock {PHASE_B_LIVE_EXECUTION_ENV!r} is not armed"
+            )
+        if self.require_env_var and self.require_env_var != PHASE_B_LIVE_EXECUTION_ENV:
             raw_req = eff_env.get(self.require_env_var)
             if raw_req is None or str(raw_req).strip().lower() not in _TRUTHY_FLAGS:
                 raise PilotLockError(
@@ -684,6 +768,7 @@ class PrepareLegResult:
     submit_selector: Optional[str] = None
     submit_xy: Optional[tuple[int, int]] = None
     betslip_verified: bool = False
+    selection_open: Optional[bool] = None
     prepare_token: Optional[str] = None
     session_health: Optional[SessionHealthResult] = None
     stake_cap_banner: Optional[StakeCapBanner] = None
@@ -705,6 +790,15 @@ class PrepareLegResult:
             raise TypeError("PrepareLegResult.stake_eur must be an int")
         if self.observed_odds is not None:
             object.__setattr__(self, "observed_odds", coerce_exact_odds(self.observed_odds, "observed_odds"))
+        if self.selection_open is None:
+            derived_open = self.status in (
+                AdapterPrepareStatus.READY,
+                AdapterPrepareStatus.ODDS_DROPPED,
+                AdapterPrepareStatus.STAKE_CAPPED,
+            )
+            object.__setattr__(self, "selection_open", derived_open)
+        elif type(self.selection_open) is not bool:
+            raise TypeError("PrepareLegResult.selection_open must be a bool or None")
         if self.ready:
             if self.status != AdapterPrepareStatus.READY:
                 raise ValueError("PrepareLegResult.ready=True requires status=READY")
@@ -716,11 +810,17 @@ class PrepareLegResult:
                 raise ValueError("PrepareLegResult.ready=True requires observed_odds >= min_acceptable_odds")
             if not self.betslip_verified:
                 raise ValueError("PrepareLegResult.ready=True requires betslip_verified=True")
+            if not self.selection_open:
+                raise ValueError("PrepareLegResult.ready=True requires selection_open=True")
         object.__setattr__(self, "metadata", _freeze_meta(self.metadata))
 
     @property
     def stake_cents(self) -> int:
         return self.stake_eur * 100
+
+    @property
+    def observed_at(self) -> float:
+        return self.prepared_at
 
     def to_core_result(self) -> CorePrepareLegResult:
         """Bridge cleanly to ``surebet.execution.adapter.PrepareLegResult``."""
@@ -782,7 +882,7 @@ class PrepareLegResult:
                 observed_at=self.prepared_at,
                 live_odds=self.observed_odds,
                 max_stake_cents=self.max_stake_cents,
-                selection_open=False,
+                selection_open=bool(self.selection_open),
                 storno_available=rule.is_verified_online_cancellable,
                 reason=self.reason or self.status.value.lower(),
                 metadata=meta,
@@ -831,6 +931,11 @@ class SubmitLegResult:
         if not isinstance(self.anomaly_code, AnomalyCode):
             raise TypeError("SubmitLegResult.anomaly_code must be an AnomalyCode")
         object.__setattr__(self, "bookmaker", canonical_bookmaker(self.bookmaker))
+        if self.ticket_id is not None:
+            if not isinstance(self.ticket_id, str):
+                raise TypeError("SubmitLegResult.ticket_id must be a str or None")
+            stripped_tid = self.ticket_id.strip()
+            object.__setattr__(self, "ticket_id", stripped_tid or None)
         if self.accepted_odds is not None:
             object.__setattr__(self, "accepted_odds", coerce_exact_odds(self.accepted_odds, "accepted_odds"))
         if self.observed_odds is not None:
@@ -843,6 +948,10 @@ class SubmitLegResult:
                     f"SubmitLegResult.{self.status.value} requires ticket_id, accepted_stake_cents, accepted_odds"
                 )
         object.__setattr__(self, "metadata", _freeze_meta(self.metadata))
+
+    @property
+    def accepted_cents(self) -> Optional[int]:
+        return self.accepted_stake_cents
 
     @property
     def accepted_stake_eur(self) -> Optional[Decimal]:
@@ -1018,32 +1127,39 @@ class TicketQueryResult:
         if not isinstance(self.anomaly_code, AnomalyCode):
             raise TypeError("TicketQueryResult.anomaly_code must be an AnomalyCode")
         object.__setattr__(self, "bookmaker", canonical_bookmaker(self.bookmaker))
+        if isinstance(self.ticket_id, str):
+            object.__setattr__(self, "ticket_id", self.ticket_id.strip())
         if self.accepted_odds is not None:
             object.__setattr__(self, "accepted_odds", coerce_exact_odds(self.accepted_odds, "accepted_odds"))
         object.__setattr__(self, "metadata", _freeze_meta(self.metadata))
+
+    @property
+    def accepted_cents(self) -> Optional[int]:
+        return self.accepted_stake_cents
 
     def to_core_result(self) -> TicketStatusResult:
         meta = dict(self.metadata)
         meta["anomaly_code"] = self.anomaly_code.value
         meta["dual_proof_confirmed"] = self.dual_proof_confirmed
         meta["balance_delta_only"] = self.balance_delta_only
+        eff_tid = self.ticket_id or None
         provider_proof: Optional[ProviderOutcomeProof] = None
-        if self.status != TicketStatus.UNKNOWN:
+        if self.status != TicketStatus.UNKNOWN and eff_tid is not None:
             provider_proof = ProviderOutcomeProof(
                 bookmaker=self.bookmaker,
-                proof_ref=f"ticket-query:{self.bookmaker}:{self.ticket_id}:{self.status.value}",
+                proof_ref=f"ticket-query:{self.bookmaker}:{eff_tid}:{self.status.value}",
                 observed_at=self.observed_at,
-                ticket_id=self.ticket_id,
+                ticket_id=eff_tid,
                 evidence_type="account_history_ticket",
                 metadata={"status": self.status.value},
             )
         if self.status in (TicketStatus.CONFIRMED, TicketStatus.CAPPED):
-            if self.accepted_stake_cents and self.accepted_odds is not None and self.accepted_at is not None:
+            if eff_tid and self.accepted_stake_cents and self.accepted_odds is not None and self.accepted_at is not None:
                 return TicketStatusResult(
                     status=self.status,
                     bookmaker=self.bookmaker,
                     observed_at=self.observed_at,
-                    ticket_id=self.ticket_id,
+                    ticket_id=eff_tid,
                     accepted_cents=self.accepted_stake_cents,
                     accepted_odds=self.accepted_odds,
                     accepted_at=self.accepted_at,
@@ -1056,7 +1172,7 @@ class TicketQueryResult:
                 status=TicketStatus.UNKNOWN,
                 bookmaker=self.bookmaker,
                 observed_at=self.observed_at,
-                ticket_id=self.ticket_id,
+                ticket_id=eff_tid,
                 provider_proof=provider_proof,
                 dual_proof=self.dual_proof,
                 reason="confirmed_ticket_missing_required_fields",
@@ -1066,7 +1182,7 @@ class TicketQueryResult:
             status=self.status,
             bookmaker=self.bookmaker,
             observed_at=self.observed_at,
-            ticket_id=self.ticket_id,
+            ticket_id=eff_tid,
             accepted_cents=self.accepted_stake_cents if (self.accepted_stake_cents and self.accepted_stake_cents > 0) else None,
             accepted_odds=self.accepted_odds,
             accepted_at=self.accepted_at,
@@ -1192,6 +1308,194 @@ def _expected_payout_bounds_cents(stake_cents: int, odds: Decimal) -> tuple[int,
     floored = int(exact)
     rounded = int(exact.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
     return (floored, rounded)
+
+
+def _call_session_save_screenshot(
+    save_fn: Callable[..., Any],
+    *,
+    step_seq: int,
+    action: str,
+    phase: str,
+    png_bytes: bytes,
+) -> Optional[str]:
+    """Invoke ``AuditAttemptSession.save_screenshot`` cleanly and return artifact basename."""
+    kwargs: dict[str, Any] = {
+        "step_seq": step_seq,
+        "action": action,
+        "phase": phase,
+        "png_bytes": png_bytes,
+    }
+    try:
+        sig = inspect.signature(save_fn)
+        params = sig.parameters
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if has_varkw:
+            call_kw = kwargs
+        else:
+            call_kw = {k: v for k, v in kwargs.items() if k in params}
+            if "png_bytes" not in params:
+                for alt in ("data", "png", "content", "image_bytes"):
+                    if alt in params:
+                        call_kw[alt] = png_bytes
+                        break
+    except (TypeError, ValueError):
+        call_kw = kwargs
+    res = save_fn(**call_kw)
+    if res is None:
+        return None
+    if isinstance(res, Path):
+        return res.name
+    return str(res)
+
+
+def _call_session_save_dom(
+    save_dom_fn: Callable[..., Any],
+    *,
+    step_seq: int,
+    action: str,
+    clean_dom: str,
+) -> Optional[str]:
+    """Invoke optional ``AuditAttemptSession.save_dom_snapshot`` cleanly and return artifact basename."""
+    kwargs: dict[str, Any] = {
+        "step_seq": step_seq,
+        "action": action,
+        "dom_html": clean_dom,
+    }
+    try:
+        sig = inspect.signature(save_dom_fn)
+        params = sig.parameters
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if has_varkw:
+            call_kw = kwargs
+        else:
+            call_kw = {k: v for k, v in kwargs.items() if k in params}
+            if "dom_html" not in params:
+                for alt in ("html", "dom_snapshot", "content", "text"):
+                    if alt in params:
+                        call_kw[alt] = clean_dom
+                        break
+    except (TypeError, ValueError):
+        call_kw = kwargs
+    res = save_dom_fn(**call_kw)
+    if res is None:
+        return None
+    if isinstance(res, Path):
+        return res.name
+    return str(res)
+
+
+_SAFE_DOM_SNAPSHOT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}_dom\.html$")
+
+
+def _write_dom_snapshot_0600(attempt_dir: Path, filename: str, clean_dom: str) -> str:
+    """Atomically write sanitized DOM HTML inside ``attempt_dir`` with strict ``0600`` & ``O_NOFOLLOW``."""
+    if not _SAFE_DOM_SNAPSHOT_NAME_RE.fullmatch(filename):
+        raise ValueError(f"Unsafe DOM snapshot filename: {filename!r}")
+    if os.path.islink(attempt_dir) or not attempt_dir.is_dir():
+        raise ValueError(f"attempt_dir must be an existing non-symlink directory: {attempt_dir}")
+    base_real = attempt_dir.resolve(strict=True)
+    final_path = base_real / filename
+    if os.path.islink(final_path):
+        raise ValueError(f"Refusing to overwrite symlink DOM snapshot: {final_path}")
+    tmp_path = base_real / f".tmp_{os.getpid()}_{secrets.token_hex(6)}_{filename}"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    raw = clean_dom.encode("utf-8")
+    fd = os.open(tmp_path, flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        view = memoryview(raw)
+        written = 0
+        while written < len(view):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError("Short write while saving DOM snapshot")
+            written += n
+        os.fsync(fd)
+    except BaseException:
+        os.close(fd)
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    os.close(fd)
+    os.replace(tmp_path, final_path)
+    os.chmod(final_path, 0o600)
+    return filename
+
+
+def _resolve_expected_refund_cents(
+    *,
+    expected_refund_cents: Optional[int] = None,
+    expected_stake_cents: Optional[int] = None,
+    expected_stake_eur: Optional[int] = None,
+) -> Optional[int]:
+    """Validate and reconcile expected refund/stake aliases; raise ``ValueError`` on conflict."""
+    resolved: Optional[int] = None
+    if expected_stake_eur is not None:
+        valid_eur, eur_err = _validate_whole_euro_stake(expected_stake_eur)
+        if valid_eur is None:
+            raise ValueError(f"Invalid expected_stake_eur: {eur_err}")
+        resolved = valid_eur * 100
+    if expected_stake_cents is not None:
+        if (
+            isinstance(expected_stake_cents, bool)
+            or not isinstance(expected_stake_cents, int)
+            or expected_stake_cents <= 0
+        ):
+            raise ValueError("expected_stake_cents must be a positive int")
+        if resolved is not None and resolved != expected_stake_cents:
+            raise ValueError("expected_stake_cents and expected_stake_eur disagree")
+        resolved = expected_stake_cents
+    if expected_refund_cents is not None:
+        if (
+            isinstance(expected_refund_cents, bool)
+            or not isinstance(expected_refund_cents, int)
+            or expected_refund_cents <= 0
+        ):
+            raise ValueError("expected_refund_cents must be a positive int")
+        if resolved is not None and resolved != expected_refund_cents:
+            raise ValueError("expected_refund_cents and expected_stake_cents/expected_stake_eur disagree")
+        resolved = expected_refund_cents
+    return resolved
+
+
+def _is_ledger_debit_row(row: BrowserElement, desc: str, amt_txt: Optional[str]) -> bool:
+    """Return True when a ledger row has explicit debit/stake-outflow markers (even if amount is unsigned)."""
+    attr_parts: list[str] = []
+    for attr_name in (
+        "data-tx-type",
+        "data-type",
+        "data-entry-type",
+        "data-direction",
+        "data-ledger-source",
+        "data-kind",
+        "class",
+    ):
+        val = row.get_attribute(attr_name)
+        if val:
+            attr_parts.append(val.strip().lower())
+    attr_blob = " ".join(attr_parts)
+    if attr_blob:
+        attr_tokens = set(re.split(r"[^a-z0-9]+", attr_blob))
+        if attr_tokens & {"debit", "wager", "outflow", "negative", "minus", "withdrawal", "charge"}:
+            return True
+        if any(marker in attr_blob for marker in _LEDGER_DEBIT_ATTR_MARKERS):
+            return True
+
+    for raw_amt in (amt_txt, row.get_attribute("data-amount")):
+        if raw_amt:
+            stripped = _norm_text(raw_amt)
+            if stripped.startswith(("-", "−")):
+                return True
+
+    desc_low = _norm_ci(desc)
+    has_credit_hint = any(k in desc_low for k in _LEDGER_CREDIT_DESC_MARKERS) or any(
+        k in attr_blob for k in ("credit", "refund", "storno")
+    )
+    if not has_credit_hint and any(k in desc_low for k in _LEDGER_DEBIT_DESC_MARKERS):
+        return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -1361,23 +1665,131 @@ class BaseBrowserExecutionAdapter:
             "meta": dict(meta) if meta else None,
         }
 
-        # Filter cleanly against exact AuditRecorder.record_step signature (or custom test stub).
+        # Filter cleanly against exact AuditRecorder.record_step signature,
+        # AG-PILOT-CORE's duck-typed AuditAttemptSession (save_screenshot / filename-based),
+        # or custom unit-test stubs.
         try:
             sig = inspect.signature(record_fn)
             params = sig.parameters
             has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-            if has_varkw:
-                call_kwargs = candidate_kwargs
-            else:
-                call_kwargs = {k: v for k, v in candidate_kwargs.items() if k in params}
-                if "before_screenshot" in params and "before_png" not in params:
-                    call_kwargs["before_screenshot"] = before_screenshot
-                if "after_screenshot" in params and "after_png" not in params:
-                    call_kwargs["after_screenshot"] = after_screenshot
-                if "dom_snapshot" in params and "dom_html" not in params:
-                    call_kwargs["dom_snapshot"] = dom_snapshot
         except (TypeError, ValueError):
+            params = {}
+            has_varkw = True
+
+        save_screenshot_fn = getattr(target_audit, "save_screenshot", None)
+        save_dom_fn = getattr(target_audit, "save_dom_snapshot", None)
+        accepts_raw_png = ("before_png" in params) or ("after_png" in params)
+        is_filename_session = (callable(save_screenshot_fn) or callable(save_dom_fn)) and not accepts_raw_png
+
+        if is_filename_session:
+            from ..audit import render_click_marker_png, sanitize_audit_meta, sanitize_dom_html
+
+            raw_count = getattr(target_audit, "step_count", None)
+            next_seq = (
+                int(raw_count) + 1
+                if isinstance(raw_count, int) and not isinstance(raw_count, bool) and raw_count >= 0
+                else 1
+            )
+
+            before_name: Optional[str] = None
+            after_name: Optional[str] = None
+            marked_name: Optional[str] = None
+            dom_name: Optional[str] = None
+            dom_truncated = False
+
+            if before_screenshot is not None and callable(save_screenshot_fn):
+                before_name = _call_session_save_screenshot(
+                    save_screenshot_fn,
+                    step_seq=next_seq,
+                    action=action,
+                    phase="before",
+                    png_bytes=before_screenshot,
+                )
+            if after_screenshot is not None and callable(save_screenshot_fn):
+                after_name = _call_session_save_screenshot(
+                    save_screenshot_fn,
+                    step_seq=next_seq,
+                    action=action,
+                    phase="after",
+                    png_bytes=after_screenshot,
+                )
+            if eff_mark and click_dict is not None and callable(save_screenshot_fn):
+                src_png = before_screenshot if before_screenshot is not None else after_screenshot
+                if src_png is not None and src_png.startswith(b"\x89PNG\r\n\x1a\n"):
+                    marked_bytes = render_click_marker_png(src_png, click_dict)
+                    marked_name = _call_session_save_screenshot(
+                        save_screenshot_fn,
+                        step_seq=next_seq,
+                        action=action,
+                        phase="marked",
+                        png_bytes=marked_bytes,
+                    )
+            if dom_snapshot is not None:
+                clean_dom, dom_truncated = sanitize_dom_html(dom_snapshot)
+                if callable(save_dom_fn):
+                    dom_name = _call_session_save_dom(
+                        save_dom_fn,
+                        step_seq=next_seq,
+                        action=action,
+                        clean_dom=clean_dom,
+                    )
+                else:
+                    attempt_dir = getattr(target_audit, "attempt_dir", None)
+                    if attempt_dir is not None:
+                        safe_act = re.sub(r"[^A-Za-z0-9_-]+", "_", str(action or "step")).strip("_") or "step"
+                        dom_filename = f"{next_seq:03d}_{safe_act}_dom.html"
+                        dom_name = _write_dom_snapshot_0600(Path(attempt_dir), dom_filename, clean_dom)
+                    else:
+                        dom_name = clean_dom
+
+            meta_payload: dict[str, Any] = dict(meta) if meta else {}
+            if dom_truncated:
+                meta_payload["dom_truncated"] = True
+            sanitized_meta = sanitize_audit_meta(meta_payload) if meta_payload else None
+
+            session_kwargs: dict[str, Any] = {
+                "bookmaker": self._bookmaker,
+                "leg": leg,
+                "state": state,
+                "action": action,
+                "selector": selector,
+                "frame_url": frame_url,
+                "element_text": element_text,
+                "click_xy": click_dict,
+                "expected_odds": exp_str,
+                "observed_odds": obs_str,
+                "stake_eur": stake_eur,
+                "stake_cents": eff_stake_cents,
+                "ticket_id": ticket_id,
+                "outcome": outcome,
+                "error_code": error_code,
+                "error": error,
+                "before_screenshot": before_name,
+                "after_screenshot": after_name,
+                "marked_screenshot": marked_name,
+                "dom_snapshot": dom_name,
+                "meta": sanitized_meta,
+                "ts": self._now(),
+            }
+            if has_varkw:
+                call_kwargs = session_kwargs
+            else:
+                call_kwargs = {k: v for k, v in session_kwargs.items() if k in params}
+        elif has_varkw:
             call_kwargs = candidate_kwargs
+        else:
+            call_kwargs = {k: v for k, v in candidate_kwargs.items() if k in params}
+            if "before_screenshot" in params and "before_png" not in params:
+                call_kwargs["before_screenshot"] = before_screenshot
+            if "after_screenshot" in params and "after_png" not in params:
+                call_kwargs["after_screenshot"] = after_screenshot
+            if "dom_snapshot" in params and "dom_html" not in params:
+                if dom_snapshot is not None:
+                    from ..audit import sanitize_dom_html
+
+                    call_kwargs["dom_snapshot"] = sanitize_dom_html(dom_snapshot)[0]
+                else:
+                    call_kwargs["dom_snapshot"] = None
 
         res = record_fn(**call_kwargs)
         if isinstance(res, int):
@@ -1387,6 +1799,10 @@ class BaseBrowserExecutionAdapter:
             return seq
         if isinstance(res, Mapping) and isinstance(res.get("step_seq"), int):
             return int(res["step_seq"])
+        if is_filename_session:
+            after_count = getattr(target_audit, "step_count", None)
+            if isinstance(after_count, int) and not isinstance(after_count, bool) and after_count > 0:
+                return after_count
         return None
 
     # ------------------------------------------------------------------
@@ -2814,25 +3230,66 @@ class BaseBrowserExecutionAdapter:
             }
         return None
 
+    def _snapshot_visible_alert_texts(self) -> frozenset[str]:
+        """Snapshot normalized visible text of generic alert/error containers BEFORE a live click."""
+        texts: set[str] = set()
+        for sel in _GENERIC_ALERT_SELECTORS:
+            try:
+                els = self._driver.query_all(sel)
+            except Exception:
+                continue
+            for el in els:
+                try:
+                    if not el.is_visible():
+                        continue
+                    txt = _norm_ci(el.inner_text())
+                    if txt:
+                        texts.add(txt)
+                except Exception:
+                    continue
+        return frozenset(texts)
+
     def _inspect_error_banner(
         self,
         banner_selectors: Sequence[str],
         patterns: Sequence[str],
+        *,
+        pre_click_alerts: Optional[frozenset[str]] = None,
     ) -> Optional[tuple[str, str]]:
+        """Detect explicit rejection/error banners ONLY (NEVER scan unconstrained betslip text!)."""
         for sel in banner_selectors:
             els = self._driver.query_all(sel)
             for el in els:
                 if not el.is_visible():
                     continue
                 txt = _norm_text(el.inner_text())
-                if txt:
-                    return sel, sanitize_text(txt)
-        root = self._betslip_root()
-        if root is not None:
-            low = _norm_ci(root.inner_text())
-            for pat in patterns:
-                if pat.lower() in low:
-                    return "betslip_text", pat
+                if not txt:
+                    continue
+                low = txt.casefold()
+                if any(phrase in low for phrase in _BENIGN_ODDS_ACCEPT_PHRASES):
+                    continue
+                return sel, sanitize_text(txt)
+
+        # Secondary check strictly restricted to explicit alert/toast/error containers
+        # (and newly appearing after click when pre_click_alerts was snapshotted).
+        for sel in _GENERIC_ALERT_SELECTORS:
+            if sel in banner_selectors:
+                continue
+            els = self._driver.query_all(sel)
+            for el in els:
+                if not el.is_visible():
+                    continue
+                txt = _norm_text(el.inner_text())
+                if not txt:
+                    continue
+                low = txt.casefold()
+                if pre_click_alerts is not None and low in pre_click_alerts:
+                    continue
+                if any(phrase in low for phrase in _BENIGN_ODDS_ACCEPT_PHRASES):
+                    continue
+                for pat in patterns:
+                    if pat.lower() in low:
+                        return sel, sanitize_text(txt)
         return None
 
     # ------------------------------------------------------------------
@@ -3222,6 +3679,7 @@ class BaseBrowserExecutionAdapter:
             )
 
         # LIVE SUBMIT: click Submit EXACTLY ONCE — STRICTLY ZERO BLIND RETRY!
+        pre_click_alerts = self._snapshot_visible_alert_texts()
         click_timeout_ms = max(1000, min(int(receipt_timeout_s * 1000), 10000))
         click_exc: Optional[Exception] = None
         try:
@@ -3267,32 +3725,61 @@ class BaseBrowserExecutionAdapter:
                 audit_step_seq=unc_seq,
             )
 
-        # Passively poll (READ-ONLY — NEVER re-click!) for receipt, rejection, or session gate.
-        deadline = time.monotonic() + max(0.2, float(receipt_timeout_s))
-        receipt: Optional[dict[str, Any]] = None
-        rejection: Optional[tuple[str, str]] = None
-        post_gate_health: Optional[SessionHealthResult] = None
+        # Passively poll & verify (READ-ONLY — NEVER re-click!).
+        # Wrap FULL post-click polling & verification so NO exception escapes uncaught -> UNCERTAIN!
+        try:
+            deadline = time.monotonic() + max(0.2, float(receipt_timeout_s))
+            receipt: Optional[dict[str, Any]] = None
+            rejection: Optional[tuple[str, str]] = None
+            post_gate_health: Optional[SessionHealthResult] = None
 
-        while time.monotonic() < deadline:
-            try:
+            while time.monotonic() < deadline:
                 receipt = self._inspect_receipt_modal()
-            except Exception as exc:
-                after_png = self._safe_screenshot()
+                if receipt is not None:
+                    break
+
+                rejection = self._inspect_error_banner(
+                    self._selectors.submit_error_banner,
+                    self._selectors.submit_reject_patterns,
+                    pre_click_alerts=pre_click_alerts,
+                )
+                if rejection is not None:
+                    break
+
+                cur_health = self.check_session_health(
+                    observed_at=self._now(now_ts),
+                    record_audit=False,
+                    state="SUBMIT_POLL",
+                    audit=eff_audit,
+                    leg=leg,
+                )
+                if not cur_health.healthy and cur_health.anomaly_code != AnomalyCode.DOM_SELECTOR_MISSING:
+                    post_gate_health = cur_health
+                    break
+
+                self._driver.wait_ms(int(self._poll_interval_s * 1000))
+
+            after_png = self._safe_screenshot()
+
+            if post_gate_health is not None:
+                dom_after = self._capture_dom_html(self._selectors.betslip_wrapper)
                 unc_seq = self._record_audit(
                     audit=eff_audit,
                     leg=leg,
                     state="SUBMIT_UNCERTAIN",
                     action="submit_click",
                     selector=sub_sel,
+                    element_text=submit_label,
                     click_xy=submit_xy,
                     expected_odds=prepared_leg.min_acceptable_odds,
                     observed_odds=live_odds,
                     stake_eur=prepared_leg.stake_eur,
                     outcome="uncertain",
                     error_code=AnomalyCode.UNCERTAIN.value,
-                    error=f"post_click_poll_exception:{sanitize_text(str(exc))}",
+                    error=f"post_click_session_gate:{post_gate_health.status.value}:{post_gate_health.detail}",
                     before_screenshot=pre_submit_png,
                     after_screenshot=after_png,
+                    dom_snapshot=dom_after,
                     mark_click=True,
                 )
                 return SubmitLegResult(
@@ -3305,143 +3792,275 @@ class BaseBrowserExecutionAdapter:
                     submit_selector=sub_sel,
                     submit_xy=submit_xy,
                     anomaly_code=AnomalyCode.UNCERTAIN,
-                    reason=f"post_click_poll_exception:{sanitize_text(str(exc))}",
+                    reason=f"post_click_session_gate:{post_gate_health.status.value}",
+                    session_health=post_gate_health,
                     audit_step_seq=unc_seq,
                 )
-            if receipt is not None:
-                break
 
-            rejection = self._inspect_error_banner(
-                self._selectors.submit_error_banner,
-                self._selectors.submit_reject_patterns,
-            )
             if rejection is not None:
-                break
+                rej_sel, rej_text = rejection
+                err_dom = self._capture_dom_html((*self._selectors.submit_error_banner, *self._selectors.betslip_wrapper))
+                self._record_audit(
+                    audit=eff_audit,
+                    leg=leg,
+                    state="SUBMIT_REJECTED",
+                    action="submit_click",
+                    selector=sub_sel,
+                    element_text=submit_label,
+                    click_xy=submit_xy,
+                    expected_odds=prepared_leg.min_acceptable_odds,
+                    observed_odds=live_odds,
+                    stake_eur=prepared_leg.stake_eur,
+                    outcome="rejected",
+                    error=rej_text,
+                    before_screenshot=pre_submit_png,
+                    after_screenshot=after_png,
+                    dom_snapshot=err_dom,
+                    mark_click=True,
+                )
+                rec_seq = self._record_audit(
+                    audit=eff_audit,
+                    leg=leg,
+                    state="SUBMIT_REJECTED",
+                    action="read_receipt",
+                    selector=rej_sel,
+                    element_text=rej_text,
+                    expected_odds=prepared_leg.min_acceptable_odds,
+                    observed_odds=live_odds,
+                    stake_eur=prepared_leg.stake_eur,
+                    outcome="rejected",
+                    error=rej_text,
+                    after_screenshot=after_png,
+                    dom_snapshot=err_dom,
+                )
+                return SubmitLegResult(
+                    status=AdapterSubmitStatus.REJECTED,
+                    bookmaker=self._bookmaker,
+                    dry_run=False,
+                    observed_at=self._now(now_ts),
+                    observed_odds=live_odds,
+                    storno_window_seconds=self.storno_window_seconds,
+                    submit_selector=sub_sel,
+                    submit_xy=submit_xy,
+                    anomaly_code=AnomalyCode.NONE,
+                    reason=f"rejected:{rej_text}",
+                    session_health=health,
+                    audit_step_seq=rec_seq,
+                )
 
-            cur_health = self.check_session_health(
-                observed_at=self._now(now_ts),
-                record_audit=False,
-                state="SUBMIT_POLL",
-                audit=eff_audit,
-                leg=leg,
-            )
-            if not cur_health.healthy and cur_health.anomaly_code != AnomalyCode.DOM_SELECTOR_MISSING:
-                post_gate_health = cur_health
-                break
+            if receipt is None:
+                dom_after = self._capture_dom_html((*self._selectors.ticket_receipt, *self._selectors.betslip_wrapper))
+                unc_seq = self._record_audit(
+                    audit=eff_audit,
+                    leg=leg,
+                    state="SUBMIT_UNCERTAIN",
+                    action="submit_click",
+                    selector=sub_sel,
+                    element_text=submit_label,
+                    click_xy=submit_xy,
+                    expected_odds=prepared_leg.min_acceptable_odds,
+                    observed_odds=live_odds,
+                    stake_eur=prepared_leg.stake_eur,
+                    outcome="uncertain",
+                    error_code=AnomalyCode.UNCERTAIN.value,
+                    error=f"receipt_timeout_after_{receipt_timeout_s}s",
+                    before_screenshot=pre_submit_png,
+                    after_screenshot=after_png,
+                    dom_snapshot=dom_after,
+                    mark_click=True,
+                    meta={"zero_retry": True},
+                )
+                return SubmitLegResult(
+                    status=AdapterSubmitStatus.UNCERTAIN,
+                    bookmaker=self._bookmaker,
+                    dry_run=False,
+                    observed_at=self._now(now_ts),
+                    observed_odds=live_odds,
+                    storno_window_seconds=self.storno_window_seconds,
+                    submit_selector=sub_sel,
+                    submit_xy=submit_xy,
+                    anomaly_code=AnomalyCode.UNCERTAIN,
+                    reason="receipt_timeout_uncertain",
+                    session_health=health,
+                    audit_step_seq=unc_seq,
+                )
 
-            self._driver.wait_ms(int(self._poll_interval_s * 1000))
+            tid = receipt["ticket_id"]
+            acc_stake_cents = receipt["accepted_stake_cents"]
+            acc_odds = receipt["accepted_odds"]
+            rec_status: TicketReadStatus = receipt["status"]
+            rec_dom = receipt["outer_html"]
 
-        after_png = self._safe_screenshot()
-
-        if post_gate_health is not None:
-            dom_after = self._capture_dom_html(self._selectors.betslip_wrapper)
-            unc_seq = self._record_audit(
-                audit=eff_audit,
-                leg=leg,
-                state="SUBMIT_UNCERTAIN",
-                action="submit_click",
-                selector=sub_sel,
-                element_text=submit_label,
-                click_xy=submit_xy,
-                expected_odds=prepared_leg.min_acceptable_odds,
-                observed_odds=live_odds,
-                stake_eur=prepared_leg.stake_eur,
-                outcome="uncertain",
-                error_code=AnomalyCode.UNCERTAIN.value,
-                error=f"post_click_session_gate:{post_gate_health.status.value}:{post_gate_health.detail}",
-                before_screenshot=pre_submit_png,
-                after_screenshot=after_png,
-                dom_snapshot=dom_after,
-                mark_click=True,
-            )
-            return SubmitLegResult(
-                status=AdapterSubmitStatus.UNCERTAIN,
-                bookmaker=self._bookmaker,
-                dry_run=False,
-                observed_at=self._now(now_ts),
-                observed_odds=live_odds,
-                storno_window_seconds=self.storno_window_seconds,
-                submit_selector=sub_sel,
-                submit_xy=submit_xy,
-                anomaly_code=AnomalyCode.UNCERTAIN,
-                reason=f"post_click_session_gate:{post_gate_health.status.value}",
-                session_health=post_gate_health,
-                audit_step_seq=unc_seq,
-            )
-
-        if rejection is not None:
-            rej_sel, rej_text = rejection
-            err_dom = self._capture_dom_html((*self._selectors.submit_error_banner, *self._selectors.betslip_wrapper))
             self._record_audit(
                 audit=eff_audit,
                 leg=leg,
-                state="SUBMIT_REJECTED",
+                state="SUBMIT_CONFIRMING",
                 action="submit_click",
                 selector=sub_sel,
                 element_text=submit_label,
                 click_xy=submit_xy,
                 expected_odds=prepared_leg.min_acceptable_odds,
-                observed_odds=live_odds,
+                observed_odds=acc_odds or live_odds,
                 stake_eur=prepared_leg.stake_eur,
-                outcome="rejected",
-                error=rej_text,
+                ticket_id=tid,
+                outcome="clicked",
                 before_screenshot=pre_submit_png,
                 after_screenshot=after_png,
-                dom_snapshot=err_dom,
+                dom_snapshot=rec_dom,
                 mark_click=True,
+            )
+
+            if rec_status == TicketReadStatus.REJECTED:
+                rec_seq = self._record_audit(
+                    audit=eff_audit,
+                    leg=leg,
+                    state="SUBMIT_REJECTED",
+                    action="read_receipt",
+                    selector=receipt["selector"],
+                    element_text=receipt["text"],
+                    expected_odds=prepared_leg.min_acceptable_odds,
+                    observed_odds=acc_odds or live_odds,
+                    stake_eur=prepared_leg.stake_eur,
+                    ticket_id=tid,
+                    outcome="rejected",
+                    error=receipt["raw_status"] or "receipt_rejected",
+                    after_screenshot=after_png,
+                    dom_snapshot=rec_dom,
+                )
+                return SubmitLegResult(
+                    status=AdapterSubmitStatus.REJECTED,
+                    bookmaker=self._bookmaker,
+                    dry_run=False,
+                    observed_at=self._now(now_ts),
+                    ticket_id=tid,
+                    observed_odds=live_odds,
+                    storno_window_seconds=self.storno_window_seconds,
+                    submit_selector=sub_sel,
+                    submit_xy=submit_xy,
+                    anomaly_code=AnomalyCode.NONE,
+                    reason=f"receipt_rejected:{receipt['raw_status']}",
+                    session_health=health,
+                    audit_step_seq=rec_seq,
+                )
+
+            accepted_statuses = (TicketReadStatus.ACCEPTED, TicketReadStatus.OPEN)
+            if (
+                not tid
+                or acc_stake_cents is None
+                or acc_stake_cents <= 0
+                or acc_odds is None
+                or rec_status not in accepted_statuses
+            ):
+                rec_seq = self._record_audit(
+                    audit=eff_audit,
+                    leg=leg,
+                    state="SUBMIT_UNCERTAIN",
+                    action="read_receipt",
+                    selector=receipt["selector"],
+                    element_text=receipt["text"],
+                    expected_odds=prepared_leg.min_acceptable_odds,
+                    observed_odds=acc_odds or live_odds,
+                    stake_eur=prepared_leg.stake_eur,
+                    ticket_id=tid,
+                    outcome="uncertain",
+                    error_code=AnomalyCode.UNCERTAIN.value,
+                    error=f"receipt_incomplete:tid={tid!r},stake={acc_stake_cents},odds={acc_odds},status={rec_status.value}",
+                    after_screenshot=after_png,
+                    dom_snapshot=rec_dom,
+                )
+                return SubmitLegResult(
+                    status=AdapterSubmitStatus.UNCERTAIN,
+                    bookmaker=self._bookmaker,
+                    dry_run=False,
+                    observed_at=self._now(now_ts),
+                    ticket_id=tid,
+                    observed_odds=acc_odds or live_odds,
+                    storno_window_seconds=self.storno_window_seconds,
+                    submit_selector=sub_sel,
+                    submit_xy=submit_xy,
+                    anomaly_code=AnomalyCode.UNCERTAIN,
+                    reason="receipt_incomplete_or_ambiguous",
+                    session_health=health,
+                    audit_step_seq=rec_seq,
+                )
+
+            accepted_ts = self._now(now_ts)
+            storno_deadline = (
+                accepted_ts + float(self.storno_window_seconds)
+                if self.storno_window_seconds is not None
+                else None
+            )
+            final_status = (
+                AdapterSubmitStatus.CAPPED
+                if acc_stake_cents < prepared_leg.stake_cents
+                else AdapterSubmitStatus.ACCEPTED
             )
             rec_seq = self._record_audit(
                 audit=eff_audit,
                 leg=leg,
-                state="SUBMIT_REJECTED",
+                state="SUBMIT_ACCEPTED" if final_status == AdapterSubmitStatus.ACCEPTED else "SUBMIT_CAPPED",
                 action="read_receipt",
-                selector=rej_sel,
-                element_text=rej_text,
+                selector=receipt["selector"],
+                element_text=receipt["text"],
                 expected_odds=prepared_leg.min_acceptable_odds,
-                observed_odds=live_odds,
-                stake_eur=prepared_leg.stake_eur,
-                outcome="rejected",
-                error=rej_text,
+                observed_odds=acc_odds,
+                stake_eur=acc_stake_cents // 100 if acc_stake_cents % 100 == 0 else None,
+                stake_cents=acc_stake_cents,
+                ticket_id=tid,
+                outcome=final_status.value.lower(),
                 after_screenshot=after_png,
-                dom_snapshot=err_dom,
+                dom_snapshot=rec_dom,
+                meta={
+                    "accepted_stake_cents": acc_stake_cents,
+                    "storno_window_seconds": self.storno_window_seconds,
+                },
             )
             return SubmitLegResult(
-                status=AdapterSubmitStatus.REJECTED,
+                status=final_status,
                 bookmaker=self._bookmaker,
                 dry_run=False,
-                observed_at=self._now(now_ts),
+                observed_at=accepted_ts,
+                ticket_id=tid,
+                accepted_stake_cents=acc_stake_cents,
+                accepted_odds=acc_odds,
                 observed_odds=live_odds,
+                accepted_at=accepted_ts,
                 storno_window_seconds=self.storno_window_seconds,
+                storno_deadline_at=storno_deadline,
                 submit_selector=sub_sel,
                 submit_xy=submit_xy,
                 anomaly_code=AnomalyCode.NONE,
-                reason=f"rejected:{rej_text}",
+                reason="accepted" if final_status == AdapterSubmitStatus.ACCEPTED else "accepted_capped",
                 session_health=health,
                 audit_step_seq=rec_seq,
             )
-
-        if receipt is None:
-            dom_after = self._capture_dom_html((*self._selectors.ticket_receipt, *self._selectors.betslip_wrapper))
-            unc_seq = self._record_audit(
-                audit=eff_audit,
-                leg=leg,
-                state="SUBMIT_UNCERTAIN",
-                action="submit_click",
-                selector=sub_sel,
-                element_text=submit_label,
-                click_xy=submit_xy,
-                expected_odds=prepared_leg.min_acceptable_odds,
-                observed_odds=live_odds,
-                stake_eur=prepared_leg.stake_eur,
-                outcome="uncertain",
-                error_code=AnomalyCode.UNCERTAIN.value,
-                error=f"receipt_timeout_after_{receipt_timeout_s}s",
-                before_screenshot=pre_submit_png,
-                after_screenshot=after_png,
-                dom_snapshot=dom_after,
-                mark_click=True,
-                meta={"zero_retry": True},
-            )
+        except Exception as exc:
+            after_exc_png = self._safe_screenshot()
+            exc_dom = self._capture_dom_html((*self._selectors.ticket_receipt, *self._selectors.betslip_wrapper))
+            unc_seq: Optional[int] = None
+            try:
+                unc_seq = self._record_audit(
+                    audit=eff_audit,
+                    leg=leg,
+                    state="SUBMIT_UNCERTAIN",
+                    action="submit_click",
+                    selector=sub_sel,
+                    element_text=submit_label,
+                    click_xy=submit_xy,
+                    expected_odds=prepared_leg.min_acceptable_odds,
+                    observed_odds=live_odds,
+                    stake_eur=prepared_leg.stake_eur,
+                    outcome="uncertain",
+                    error_code=AnomalyCode.UNCERTAIN.value,
+                    error=f"post_click_poll_exception:{sanitize_text(str(exc))}",
+                    before_screenshot=pre_submit_png,
+                    after_screenshot=after_exc_png,
+                    dom_snapshot=exc_dom,
+                    mark_click=True,
+                    meta={"zero_retry": True},
+                )
+            except Exception:
+                unc_seq = None
             return SubmitLegResult(
                 status=AdapterSubmitStatus.UNCERTAIN,
                 bookmaker=self._bookmaker,
@@ -3452,160 +4071,10 @@ class BaseBrowserExecutionAdapter:
                 submit_selector=sub_sel,
                 submit_xy=submit_xy,
                 anomaly_code=AnomalyCode.UNCERTAIN,
-                reason="receipt_timeout_uncertain",
+                reason=f"post_click_poll_exception:{sanitize_text(str(exc))}",
                 session_health=health,
                 audit_step_seq=unc_seq,
             )
-
-        tid = receipt["ticket_id"]
-        acc_stake_cents = receipt["accepted_stake_cents"]
-        acc_odds = receipt["accepted_odds"]
-        rec_status: TicketReadStatus = receipt["status"]
-        rec_dom = receipt["outer_html"]
-
-        self._record_audit(
-            audit=eff_audit,
-            leg=leg,
-            state="SUBMIT_CONFIRMING",
-            action="submit_click",
-            selector=sub_sel,
-            element_text=submit_label,
-            click_xy=submit_xy,
-            expected_odds=prepared_leg.min_acceptable_odds,
-            observed_odds=acc_odds or live_odds,
-            stake_eur=prepared_leg.stake_eur,
-            ticket_id=tid,
-            outcome="clicked",
-            before_screenshot=pre_submit_png,
-            after_screenshot=after_png,
-            dom_snapshot=rec_dom,
-            mark_click=True,
-        )
-
-        if rec_status == TicketReadStatus.REJECTED:
-            rec_seq = self._record_audit(
-                audit=eff_audit,
-                leg=leg,
-                state="SUBMIT_REJECTED",
-                action="read_receipt",
-                selector=receipt["selector"],
-                element_text=receipt["text"],
-                expected_odds=prepared_leg.min_acceptable_odds,
-                observed_odds=acc_odds or live_odds,
-                stake_eur=prepared_leg.stake_eur,
-                ticket_id=tid,
-                outcome="rejected",
-                error=receipt["raw_status"] or "receipt_rejected",
-                after_screenshot=after_png,
-                dom_snapshot=rec_dom,
-            )
-            return SubmitLegResult(
-                status=AdapterSubmitStatus.REJECTED,
-                bookmaker=self._bookmaker,
-                dry_run=False,
-                observed_at=self._now(now_ts),
-                ticket_id=tid,
-                observed_odds=live_odds,
-                storno_window_seconds=self.storno_window_seconds,
-                submit_selector=sub_sel,
-                submit_xy=submit_xy,
-                anomaly_code=AnomalyCode.NONE,
-                reason=f"receipt_rejected:{receipt['raw_status']}",
-                session_health=health,
-                audit_step_seq=rec_seq,
-            )
-
-        accepted_statuses = (TicketReadStatus.ACCEPTED, TicketReadStatus.OPEN)
-        if (
-            not tid
-            or acc_stake_cents is None
-            or acc_stake_cents <= 0
-            or acc_odds is None
-            or rec_status not in accepted_statuses
-        ):
-            rec_seq = self._record_audit(
-                audit=eff_audit,
-                leg=leg,
-                state="SUBMIT_UNCERTAIN",
-                action="read_receipt",
-                selector=receipt["selector"],
-                element_text=receipt["text"],
-                expected_odds=prepared_leg.min_acceptable_odds,
-                observed_odds=acc_odds or live_odds,
-                stake_eur=prepared_leg.stake_eur,
-                ticket_id=tid,
-                outcome="uncertain",
-                error_code=AnomalyCode.UNCERTAIN.value,
-                error=f"receipt_incomplete:tid={tid!r},stake={acc_stake_cents},odds={acc_odds},status={rec_status.value}",
-                after_screenshot=after_png,
-                dom_snapshot=rec_dom,
-            )
-            return SubmitLegResult(
-                status=AdapterSubmitStatus.UNCERTAIN,
-                bookmaker=self._bookmaker,
-                dry_run=False,
-                observed_at=self._now(now_ts),
-                ticket_id=tid,
-                observed_odds=acc_odds or live_odds,
-                storno_window_seconds=self.storno_window_seconds,
-                submit_selector=sub_sel,
-                submit_xy=submit_xy,
-                anomaly_code=AnomalyCode.UNCERTAIN,
-                reason="receipt_incomplete_or_ambiguous",
-                session_health=health,
-                audit_step_seq=rec_seq,
-            )
-
-        accepted_ts = self._now(now_ts)
-        storno_deadline = (
-            accepted_ts + float(self.storno_window_seconds)
-            if self.storno_window_seconds is not None
-            else None
-        )
-        final_status = (
-            AdapterSubmitStatus.CAPPED
-            if acc_stake_cents < prepared_leg.stake_cents
-            else AdapterSubmitStatus.ACCEPTED
-        )
-        rec_seq = self._record_audit(
-            audit=eff_audit,
-            leg=leg,
-            state="SUBMIT_ACCEPTED" if final_status == AdapterSubmitStatus.ACCEPTED else "SUBMIT_CAPPED",
-            action="read_receipt",
-            selector=receipt["selector"],
-            element_text=receipt["text"],
-            expected_odds=prepared_leg.min_acceptable_odds,
-            observed_odds=acc_odds,
-            stake_eur=acc_stake_cents // 100 if acc_stake_cents % 100 == 0 else None,
-            stake_cents=acc_stake_cents,
-            ticket_id=tid,
-            outcome=final_status.value.lower(),
-            after_screenshot=after_png,
-            dom_snapshot=rec_dom,
-            meta={
-                "accepted_stake_cents": acc_stake_cents,
-                "storno_window_seconds": self.storno_window_seconds,
-            },
-        )
-        return SubmitLegResult(
-            status=final_status,
-            bookmaker=self._bookmaker,
-            dry_run=False,
-            observed_at=accepted_ts,
-            ticket_id=tid,
-            accepted_stake_cents=acc_stake_cents,
-            accepted_odds=acc_odds,
-            observed_odds=live_odds,
-            accepted_at=accepted_ts,
-            storno_window_seconds=self.storno_window_seconds,
-            storno_deadline_at=storno_deadline,
-            submit_selector=sub_sel,
-            submit_xy=submit_xy,
-            anomaly_code=AnomalyCode.NONE,
-            reason="accepted" if final_status == AdapterSubmitStatus.ACCEPTED else "accepted_capped",
-            session_health=health,
-            audit_step_seq=rec_seq,
-        )
 
     # ------------------------------------------------------------------
     # Ticket & ledger helpers
@@ -3810,11 +4279,14 @@ class BaseBrowserExecutionAdapter:
                 if not entry_id:
                     continue
 
+                amt_txt = _first_element_text(row, LEDGER_AMOUNT_SUBSELECTORS)
+                if _is_ledger_debit_row(row, desc, amt_txt):
+                    continue
+
                 refunded_cents = _parse_int_attr(
                     row.get_attribute("data-refunded-cents") or row.get_attribute("data-amount-cents")
                 )
                 if refunded_cents is None:
-                    amt_txt = _first_element_text(row, LEDGER_AMOUNT_SUBSELECTORS)
                     refunded_cents = parse_eur_cents(amt_txt)
                 if refunded_cents is None or refunded_cents <= 0:
                     continue
@@ -3867,9 +4339,11 @@ class BaseBrowserExecutionAdapter:
 
     def cancel_leg_online(
         self,
-        ticket_id: str,
+        ticket_id: str | CancelTicketRequest,
         *,
         accepted_at: Optional[float] = None,
+        placed_at: Optional[float] = None,
+        expected_refund_cents: Optional[int] = None,
         expected_stake_cents: Optional[int] = None,
         expected_stake_eur: Optional[int] = None,
         event_start_at: Optional[float] = None,
@@ -3886,24 +4360,59 @@ class BaseBrowserExecutionAdapter:
         if type(dry_run) is not bool:
             raise TypeError("cancel_leg_online(dry_run=...) must be a strict bool")
 
+        raw_ticket_id: Any = ticket_id
+        if not isinstance(ticket_id, str) and hasattr(ticket_id, "ticket_id"):
+            req_bm = getattr(ticket_id, "bookmaker", None)
+            if req_bm is not None and canonical_bookmaker(str(req_bm)) != self._bookmaker:
+                raise ValueError(
+                    f"CancelTicketRequest.bookmaker={req_bm!r} != adapter bookmaker={self._bookmaker!r}"
+                )
+            raw_ticket_id = getattr(ticket_id, "ticket_id", None)
+            req_exp_refund = getattr(ticket_id, "expected_refund_cents", None)
+            if req_exp_refund is not None:
+                if expected_refund_cents is not None and expected_refund_cents != req_exp_refund:
+                    raise ValueError("CancelTicketRequest.expected_refund_cents disagrees with kwarg expected_refund_cents")
+                expected_refund_cents = req_exp_refund
+            req_acc = getattr(ticket_id, "accepted_at", None)
+            if req_acc is None:
+                req_acc = getattr(ticket_id, "placed_at", None)
+            if req_acc is not None:
+                if accepted_at is not None and float(accepted_at) != float(req_acc):
+                    raise ValueError("CancelTicketRequest.accepted_at disagrees with kwarg accepted_at")
+                if accepted_at is None and placed_at is None:
+                    accepted_at = float(req_acc)
+            if event_start_at is None:
+                req_ev_start = getattr(ticket_id, "event_start_at", None)
+                if req_ev_start is not None:
+                    event_start_at = float(req_ev_start)
+            if now_ts is None:
+                req_ts = getattr(ticket_id, "requested_at", None)
+                if req_ts is not None:
+                    now_ts = float(req_ts)
+            req_meta = getattr(ticket_id, "metadata", None)
+            if isinstance(req_meta, Mapping):
+                if tickets_url is None and req_meta.get("tickets_url"):
+                    tickets_url = str(req_meta["tickets_url"])
+                if ledger_url is None and req_meta.get("ledger_url"):
+                    ledger_url = str(req_meta["ledger_url"])
+
+        if accepted_at is not None and placed_at is not None and float(accepted_at) != float(placed_at):
+            raise ValueError("accepted_at and placed_at disagree")
+        eff_accepted_at_arg: Optional[float] = (
+            float(accepted_at) if accepted_at is not None else (float(placed_at) if placed_at is not None else None)
+        )
+
         now = self._now(now_ts)
         eff_audit = self._resolve_audit(audit)
-        clean_tid = _clean_ticket_id(ticket_id) if isinstance(ticket_id, str) else None
+        clean_tid = _clean_ticket_id(raw_ticket_id) if isinstance(raw_ticket_id, str) else None
         if not clean_tid:
             raise ValueError("ticket_id must be a non-empty string")
 
-        exp_refund_cents: Optional[int] = None
-        if expected_stake_eur is not None:
-            valid_eur, eur_err = _validate_whole_euro_stake(expected_stake_eur)
-            if valid_eur is None:
-                raise ValueError(f"Invalid expected_stake_eur: {eur_err}")
-            exp_refund_cents = valid_eur * 100
-        if expected_stake_cents is not None:
-            if isinstance(expected_stake_cents, bool) or not isinstance(expected_stake_cents, int) or expected_stake_cents <= 0:
-                raise ValueError("expected_stake_cents must be a positive int")
-            if exp_refund_cents is not None and exp_refund_cents != expected_stake_cents:
-                raise ValueError("expected_stake_cents and expected_stake_eur disagree")
-            exp_refund_cents = expected_stake_cents
+        exp_refund_cents = _resolve_expected_refund_cents(
+            expected_refund_cents=expected_refund_cents,
+            expected_stake_cents=expected_stake_cents,
+            expected_stake_eur=expected_stake_eur,
+        )
 
         # 1. Enforce bookmaker storno window metadata (FortunaSK: 600s, NikeSK: 300s).
         if not self._storno_rule.is_verified_online_cancellable:
@@ -3930,10 +4439,10 @@ class BaseBrowserExecutionAdapter:
                 audit_step_seq=seq,
             )
 
-        if accepted_at is not None:
+        if eff_accepted_at_arg is not None:
             win_status = evaluate_storno_window(
                 self._bookmaker,
-                accepted_at,
+                eff_accepted_at_arg,
                 now,
                 event_start_at=event_start_at,
             )
@@ -4227,6 +4736,7 @@ class BaseBrowserExecutionAdapter:
             )
 
         # 6. LIVE STORNO: click storno trigger ONCE (ZERO blind retry!).
+        pre_storno_alerts = self._snapshot_visible_alert_texts()
         click_timeout_ms = max(1000, min(int(confirm_timeout_s * 1000), 10000))
         try:
             storno_btn.click(timeout_ms=click_timeout_ms)
@@ -4248,6 +4758,7 @@ class BaseBrowserExecutionAdapter:
                 after_screenshot=after_err_png,
                 dom_snapshot=self._capture_dom_html(self._selectors.open_ticket_row),
                 mark_click=True,
+                meta={"zero_retry": True, "dual_proof_confirmed": False},
             )
             return StornoResult(
                 status=StornoStatus.UNCERTAIN,
@@ -4265,54 +4776,203 @@ class BaseBrowserExecutionAdapter:
                 audit_step_seq=unc_seq,
             )
 
-        self._driver.wait_ms(150)
-        after_trigger_png = self._safe_screenshot()
-        self._record_audit(
-            audit=eff_audit,
-            leg=leg,
-            state="STORNO_CLICKED",
-            action="storno_click",
-            selector=storno_sel,
-            element_text=storno_label,
-            click_xy=storno_xy,
-            ticket_id=clean_tid,
-            outcome="clicked",
-            before_screenshot=before_storno_png,
-            after_screenshot=after_trigger_png,
-            dom_snapshot=self._capture_dom_html((*self._selectors.storno_confirm_button, *self._selectors.open_ticket_row)),
-            mark_click=True,
-        )
+        # Wrap ALL post-click polling, confirmation, ledger navigation, and verification
+        # in try/except Exception -> return UNCERTAIN with forensic audit step and ZERO retry!
+        try:
+            self._driver.wait_ms(150)
+            after_trigger_png = self._safe_screenshot()
+            self._record_audit(
+                audit=eff_audit,
+                leg=leg,
+                state="STORNO_CLICKED",
+                action="storno_click",
+                selector=storno_sel,
+                element_text=storno_label,
+                click_xy=storno_xy,
+                ticket_id=clean_tid,
+                outcome="clicked",
+                before_screenshot=before_storno_png,
+                after_screenshot=after_trigger_png,
+                dom_snapshot=self._capture_dom_html((*self._selectors.storno_confirm_button, *self._selectors.open_ticket_row)),
+                mark_click=True,
+            )
 
-        # 7. Handle confirmation modal if present (click confirmation ONCE; ZERO retry!).
-        if self._selectors.storno_confirm_button:
-            conf_deadline = time.monotonic() + min(3.0, float(confirm_timeout_s))
-            conf_sel: Optional[str] = None
-            conf_els: list[BrowserElement] = []
-            while time.monotonic() < conf_deadline:
-                conf_sel, conf_els = self._query_visible(self._selectors.storno_confirm_button)
-                if conf_els:
+            # 7. Handle confirmation modal if present (click confirmation ONCE; ZERO retry!).
+            if self._selectors.storno_confirm_button:
+                conf_deadline = time.monotonic() + min(3.0, float(confirm_timeout_s))
+                conf_sel: Optional[str] = None
+                conf_els: list[BrowserElement] = []
+                while time.monotonic() < conf_deadline:
+                    conf_sel, conf_els = self._query_visible(self._selectors.storno_confirm_button)
+                    if conf_els:
+                        break
+                    if self._extract_ticket_id_cancelled_proof(clean_tid, observed_at=self._now(now_ts)) is not None:
+                        break
+                    if (
+                        self._inspect_error_banner(
+                            self._selectors.storno_error_banner,
+                            self._selectors.storno_reject_patterns,
+                            pre_click_alerts=pre_storno_alerts,
+                        )
+                        is not None
+                    ):
+                        break
+                    self._driver.wait_ms(int(self._poll_interval_s * 1000))
+
+                if len(conf_els) > 1:
+                    unc_seq = self._record_audit(
+                        audit=eff_audit,
+                        leg=leg,
+                        state="STORNO_UNCERTAIN",
+                        action="storno_confirm",
+                        selector=conf_sel,
+                        ticket_id=clean_tid,
+                        outcome="uncertain",
+                        error_code=AnomalyCode.UNCERTAIN.value,
+                        error=f"storno_confirm_ambiguous:{len(conf_els)}",
+                        after_screenshot=self._safe_screenshot(),
+                        meta={"dual_proof_confirmed": False},
+                    )
+                    return StornoResult(
+                        status=StornoStatus.UNCERTAIN,
+                        bookmaker=self._bookmaker,
+                        ticket_id=clean_tid,
+                        dry_run=False,
+                        verified=False,
+                        observed_at=self._now(now_ts),
+                        storno_window_seconds=self.storno_window_seconds,
+                        storno_selector=storno_sel,
+                        storno_xy=storno_xy,
+                        anomaly_code=AnomalyCode.UNCERTAIN,
+                        reason=f"storno_confirm_ambiguous:{len(conf_els)}",
+                        session_health=health,
+                        audit_step_seq=unc_seq,
+                    )
+                if len(conf_els) == 1:
+                    conf_btn = conf_els[0]
+                    conf_xy, conf_xy_err = self._prepare_click_target(conf_btn)
+                    if conf_xy_err is not None or conf_xy is None:
+                        unc_seq = self._record_audit(
+                            audit=eff_audit,
+                            leg=leg,
+                            state="STORNO_UNCERTAIN",
+                            action="storno_confirm",
+                            selector=conf_sel,
+                            ticket_id=clean_tid,
+                            outcome="uncertain",
+                            error_code=AnomalyCode.UNCERTAIN.value,
+                            error=f"storno_confirm_unclickable:{conf_xy_err}",
+                            after_screenshot=self._safe_screenshot(),
+                            meta={"dual_proof_confirmed": False},
+                        )
+                        return StornoResult(
+                            status=StornoStatus.UNCERTAIN,
+                            bookmaker=self._bookmaker,
+                            ticket_id=clean_tid,
+                            dry_run=False,
+                            verified=False,
+                            observed_at=self._now(now_ts),
+                            storno_window_seconds=self.storno_window_seconds,
+                            storno_selector=storno_sel,
+                            storno_xy=storno_xy,
+                            anomaly_code=AnomalyCode.UNCERTAIN,
+                            reason=f"storno_confirm_unclickable:{conf_xy_err}",
+                            session_health=health,
+                            audit_step_seq=unc_seq,
+                        )
+                    conf_label = _norm_text(conf_btn.inner_text())
+                    before_conf_png = self._safe_screenshot()
+                    try:
+                        conf_btn.click(timeout_ms=click_timeout_ms)
+                    except Exception as exc:
+                        after_conf_err_png = self._safe_screenshot()
+                        unc_seq = self._record_audit(
+                            audit=eff_audit,
+                            leg=leg,
+                            state="STORNO_UNCERTAIN",
+                            action="storno_confirm",
+                            selector=conf_sel,
+                            element_text=conf_label,
+                            click_xy=conf_xy,
+                            ticket_id=clean_tid,
+                            outcome="uncertain",
+                            error_code=AnomalyCode.UNCERTAIN.value,
+                            error=f"storno_confirm_exception:{sanitize_text(str(exc))}",
+                            before_screenshot=before_conf_png,
+                            after_screenshot=after_conf_err_png,
+                            mark_click=True,
+                            meta={"zero_retry": True, "dual_proof_confirmed": False},
+                        )
+                        return StornoResult(
+                            status=StornoStatus.UNCERTAIN,
+                            bookmaker=self._bookmaker,
+                            ticket_id=clean_tid,
+                            dry_run=False,
+                            verified=False,
+                            observed_at=self._now(now_ts),
+                            storno_window_seconds=self.storno_window_seconds,
+                            storno_selector=storno_sel,
+                            storno_xy=storno_xy,
+                            anomaly_code=AnomalyCode.UNCERTAIN,
+                            reason=f"storno_confirm_exception_uncertain:{sanitize_text(str(exc))}",
+                            session_health=health,
+                            audit_step_seq=unc_seq,
+                        )
+                    self._driver.wait_ms(150)
+                    after_conf_png = self._safe_screenshot()
+                    self._record_audit(
+                        audit=eff_audit,
+                        leg=leg,
+                        state="STORNO_CONFIRMED_CLICK",
+                        action="storno_confirm",
+                        selector=conf_sel,
+                        element_text=conf_label,
+                        click_xy=conf_xy,
+                        ticket_id=clean_tid,
+                        outcome="confirmed_click",
+                        before_screenshot=before_conf_png,
+                        after_screenshot=after_conf_png,
+                        dom_snapshot=self._capture_dom_html(self._selectors.open_ticket_row),
+                        mark_click=True,
+                    )
+
+            # 8. Poll passively for Proof #1 (ticket_id_cancelled_proof) OR explicit storno rejection.
+            proof_deadline = time.monotonic() + max(0.2, float(confirm_timeout_s))
+            cancelled_proof: Optional[TicketIdCancelledProof] = None
+            storno_rejection: Optional[tuple[str, str]] = None
+            while time.monotonic() < proof_deadline:
+                cancelled_proof = self._extract_ticket_id_cancelled_proof(clean_tid, observed_at=self._now(now_ts))
+                if cancelled_proof is not None:
                     break
-                if self._extract_ticket_id_cancelled_proof(clean_tid, observed_at=self._now(now_ts)) is not None:
-                    break
-                if self._inspect_error_banner(self._selectors.storno_error_banner, self._selectors.storno_reject_patterns) is not None:
+                storno_rejection = self._inspect_error_banner(
+                    self._selectors.storno_error_banner,
+                    self._selectors.storno_reject_patterns,
+                    pre_click_alerts=pre_storno_alerts,
+                )
+                if storno_rejection is not None:
                     break
                 self._driver.wait_ms(int(self._poll_interval_s * 1000))
 
-            if len(conf_els) > 1:
-                unc_seq = self._record_audit(
+            if storno_rejection is not None and cancelled_proof is None:
+                rej_sel, rej_text = storno_rejection
+                after_rej_png = self._safe_screenshot()
+                rej_dom = self._capture_dom_html((*self._selectors.storno_error_banner, *self._selectors.open_ticket_row))
+                rej_seq = self._record_audit(
                     audit=eff_audit,
                     leg=leg,
-                    state="STORNO_UNCERTAIN",
-                    action="storno_confirm",
-                    selector=conf_sel,
+                    state="STORNO_FAILED",
+                    action="error",
+                    selector=rej_sel,
+                    element_text=rej_text,
                     ticket_id=clean_tid,
-                    outcome="uncertain",
-                    error_code=AnomalyCode.UNCERTAIN.value,
-                    error=f"storno_confirm_ambiguous:{len(conf_els)}",
-                    after_screenshot=self._safe_screenshot(),
+                    outcome="storno_rejected",
+                    error_code=AnomalyCode.STORNO_FAILED.value,
+                    error=rej_text,
+                    after_screenshot=after_rej_png,
+                    dom_snapshot=rej_dom,
                 )
                 return StornoResult(
-                    status=StornoStatus.UNCERTAIN,
+                    status=StornoStatus.STORNO_FAILED,
                     bookmaker=self._bookmaker,
                     ticket_id=clean_tid,
                     dry_run=False,
@@ -4321,335 +4981,243 @@ class BaseBrowserExecutionAdapter:
                     storno_window_seconds=self.storno_window_seconds,
                     storno_selector=storno_sel,
                     storno_xy=storno_xy,
-                    anomaly_code=AnomalyCode.UNCERTAIN,
-                    reason=f"storno_confirm_ambiguous:{len(conf_els)}",
+                    anomaly_code=AnomalyCode.STORNO_FAILED,
+                    reason=f"storno_rejected:{rej_text}",
                     session_health=health,
-                    audit_step_seq=unc_seq,
-                )
-            if len(conf_els) == 1:
-                conf_btn = conf_els[0]
-                conf_xy, conf_xy_err = self._prepare_click_target(conf_btn)
-                if conf_xy_err is not None or conf_xy is None:
-                    unc_seq = self._record_audit(
-                        audit=eff_audit,
-                        leg=leg,
-                        state="STORNO_UNCERTAIN",
-                        action="storno_confirm",
-                        selector=conf_sel,
-                        ticket_id=clean_tid,
-                        outcome="uncertain",
-                        error_code=AnomalyCode.UNCERTAIN.value,
-                        error=f"storno_confirm_unclickable:{conf_xy_err}",
-                        after_screenshot=self._safe_screenshot(),
-                    )
-                    return StornoResult(
-                        status=StornoStatus.UNCERTAIN,
-                        bookmaker=self._bookmaker,
-                        ticket_id=clean_tid,
-                        dry_run=False,
-                        verified=False,
-                        observed_at=self._now(now_ts),
-                        storno_window_seconds=self.storno_window_seconds,
-                        storno_selector=storno_sel,
-                        storno_xy=storno_xy,
-                        anomaly_code=AnomalyCode.UNCERTAIN,
-                        reason=f"storno_confirm_unclickable:{conf_xy_err}",
-                        session_health=health,
-                        audit_step_seq=unc_seq,
-                    )
-                conf_label = _norm_text(conf_btn.inner_text())
-                before_conf_png = self._safe_screenshot()
-                try:
-                    conf_btn.click(timeout_ms=click_timeout_ms)
-                except Exception as exc:
-                    after_conf_err_png = self._safe_screenshot()
-                    unc_seq = self._record_audit(
-                        audit=eff_audit,
-                        leg=leg,
-                        state="STORNO_UNCERTAIN",
-                        action="storno_confirm",
-                        selector=conf_sel,
-                        element_text=conf_label,
-                        click_xy=conf_xy,
-                        ticket_id=clean_tid,
-                        outcome="uncertain",
-                        error_code=AnomalyCode.UNCERTAIN.value,
-                        error=f"storno_confirm_exception:{sanitize_text(str(exc))}",
-                        before_screenshot=before_conf_png,
-                        after_screenshot=after_conf_err_png,
-                        mark_click=True,
-                    )
-                    return StornoResult(
-                        status=StornoStatus.UNCERTAIN,
-                        bookmaker=self._bookmaker,
-                        ticket_id=clean_tid,
-                        dry_run=False,
-                        verified=False,
-                        observed_at=self._now(now_ts),
-                        storno_window_seconds=self.storno_window_seconds,
-                        storno_selector=storno_sel,
-                        storno_xy=storno_xy,
-                        anomaly_code=AnomalyCode.UNCERTAIN,
-                        reason=f"storno_confirm_exception_uncertain:{sanitize_text(str(exc))}",
-                        session_health=health,
-                        audit_step_seq=unc_seq,
-                    )
-                self._driver.wait_ms(150)
-                after_conf_png = self._safe_screenshot()
-                self._record_audit(
-                    audit=eff_audit,
-                    leg=leg,
-                    state="STORNO_CONFIRMED_CLICK",
-                    action="storno_confirm",
-                    selector=conf_sel,
-                    element_text=conf_label,
-                    click_xy=conf_xy,
-                    ticket_id=clean_tid,
-                    outcome="confirmed_click",
-                    before_screenshot=before_conf_png,
-                    after_screenshot=after_conf_png,
-                    dom_snapshot=self._capture_dom_html(self._selectors.open_ticket_row),
-                    mark_click=True,
+                    audit_step_seq=rej_seq,
                 )
 
-        # 8. Poll passively for Proof #1 (ticket_id_cancelled_proof) OR explicit storno rejection.
-        proof_deadline = time.monotonic() + max(0.2, float(confirm_timeout_s))
-        cancelled_proof: Optional[TicketIdCancelledProof] = None
-        storno_rejection: Optional[tuple[str, str]] = None
-        while time.monotonic() < proof_deadline:
-            cancelled_proof = self._extract_ticket_id_cancelled_proof(clean_tid, observed_at=self._now(now_ts))
-            if cancelled_proof is not None:
-                break
-            storno_rejection = self._inspect_error_banner(
-                self._selectors.storno_error_banner,
-                self._selectors.storno_reject_patterns,
-            )
-            if storno_rejection is not None:
-                break
-            self._driver.wait_ms(int(self._poll_interval_s * 1000))
-
-        if storno_rejection is not None and cancelled_proof is None:
-            rej_sel, rej_text = storno_rejection
-            after_rej_png = self._safe_screenshot()
-            rej_dom = self._capture_dom_html((*self._selectors.storno_error_banner, *self._selectors.open_ticket_row))
-            rej_seq = self._record_audit(
-                audit=eff_audit,
-                leg=leg,
-                state="STORNO_FAILED",
-                action="error",
-                selector=rej_sel,
-                element_text=rej_text,
-                ticket_id=clean_tid,
-                outcome="storno_rejected",
-                error_code=AnomalyCode.STORNO_FAILED.value,
-                error=rej_text,
-                after_screenshot=after_rej_png,
-                dom_snapshot=rej_dom,
-            )
-            return StornoResult(
-                status=StornoStatus.STORNO_FAILED,
-                bookmaker=self._bookmaker,
-                ticket_id=clean_tid,
-                dry_run=False,
-                verified=False,
-                observed_at=self._now(now_ts),
-                storno_window_seconds=self.storno_window_seconds,
-                storno_selector=storno_sel,
-                storno_xy=storno_xy,
-                anomaly_code=AnomalyCode.STORNO_FAILED,
-                reason=f"storno_rejected:{rej_text}",
-                session_health=health,
-                audit_step_seq=rej_seq,
-            )
-
-        # Snapshot post-storno header balance on tickets page BEFORE navigating to ledger (diagnostic ONLY).
-        post_tickets_health = self.check_session_health(
-            observed_at=self._now(now_ts),
-            record_audit=False,
-            state="STORNO_POST_TICKETS",
-            audit=eff_audit,
-            leg=leg,
-        )
-
-        # 9. Verify Proof #2 (ledger_credit_proof): check current page first, then navigate to ledger if needed!
-        ledger_proof = self._extract_ledger_credit_proof(clean_tid, observed_at=self._now(now_ts))
-        if ledger_proof is None and self._navigate_to_ledger_view(ledger_url):
-            ledger_health = self.check_session_health(
+            # Snapshot post-storno header balance on tickets page BEFORE navigating to ledger (diagnostic ONLY).
+            post_tickets_health = self.check_session_health(
                 observed_at=self._now(now_ts),
                 record_audit=False,
-                state="STORNO_LEDGER",
+                state="STORNO_POST_TICKETS",
                 audit=eff_audit,
                 leg=leg,
             )
-            if ledger_health.healthy:
-                ledger_deadline = time.monotonic() + min(3.0, max(0.3, float(confirm_timeout_s) / 3.0))
-                while time.monotonic() < ledger_deadline:
-                    ledger_proof = self._extract_ledger_credit_proof(clean_tid, observed_at=self._now(now_ts))
-                    if ledger_proof is not None:
-                        break
-                    self._driver.wait_ms(int(self._poll_interval_s * 1000))
 
-        # Check post-storno balance ONLY for diagnostic balance-delta detection (NEVER as refund proof!).
-        post_health = self.check_session_health(
-            observed_at=self._now(now_ts),
-            record_audit=False,
-            state="STORNO_VERIFY",
-            audit=eff_audit,
-            leg=leg,
-        )
-        eff_post_balance = (
-            post_health.balance_minor
-            if post_health.balance_minor is not None
-            else post_tickets_health.balance_minor
-        )
-        balance_delta_cents = self._extract_balance_delta_cents(pre_balance_minor, eff_post_balance)
-        verify_ts = self._now(now_ts)
-        verify_png = self._safe_screenshot()
-        verify_dom = self._capture_dom_html((*self._selectors.ledger_credit_row, *self._selectors.open_ticket_row))
+            # 9. Verify Proof #2 (ledger_credit_proof): check current page first, then navigate to ledger if needed!
+            ledger_proof = self._extract_ledger_credit_proof(clean_tid, observed_at=self._now(now_ts))
+            if ledger_proof is None and self._navigate_to_ledger_view(ledger_url):
+                ledger_health = self.check_session_health(
+                    observed_at=self._now(now_ts),
+                    record_audit=False,
+                    state="STORNO_LEDGER",
+                    audit=eff_audit,
+                    leg=leg,
+                )
+                if ledger_health.healthy:
+                    ledger_deadline = time.monotonic() + min(3.0, max(0.3, float(confirm_timeout_s) / 3.0))
+                    while time.monotonic() < ledger_deadline:
+                        ledger_proof = self._extract_ledger_credit_proof(clean_tid, observed_at=self._now(now_ts))
+                        if ledger_proof is not None:
+                            break
+                        self._driver.wait_ms(int(self._poll_interval_s * 1000))
 
-        # 10. Strict Dual-Proof Validation (NEVER accept balance delta alone!).
-        obs = DualProofRefundObservation(
-            ticket_id=clean_tid,
-            bookmaker=self._bookmaker,
-            ticket_id_cancelled_proof=cancelled_proof,
-            ledger_credit_proof=ledger_proof,
-            balance_delta_cents=balance_delta_cents,
-            observed_at=verify_ts,
-        )
-        effective_expected_cents = exp_refund_cents or (
-            ledger_proof.refunded_cents if ledger_proof is not None else 0
-        )
-        effective_accepted_at = accepted_at if accepted_at is not None else 0.0
+            # Check post-storno balance ONLY for diagnostic balance-delta detection (NEVER as refund proof!).
+            post_health = self.check_session_health(
+                observed_at=self._now(now_ts),
+                record_audit=False,
+                state="STORNO_VERIFY",
+                audit=eff_audit,
+                leg=leg,
+            )
+            eff_post_balance = (
+                post_health.balance_minor
+                if post_health.balance_minor is not None
+                else post_tickets_health.balance_minor
+            )
+            balance_delta_cents = self._extract_balance_delta_cents(pre_balance_minor, eff_post_balance)
+            verify_ts = self._now(now_ts)
+            verify_png = self._safe_screenshot()
+            verify_dom = self._capture_dom_html((*self._selectors.ledger_credit_row, *self._selectors.open_ticket_row))
 
-        try:
-            if effective_expected_cents <= 0:
-                if balance_delta_cents is not None:
-                    raise BalanceDeltaInsufficientError(
-                        "Balance delta alone cannot confirm storno refund; explicit ledger_credit_proof is missing"
+            # 10. Strict Dual-Proof Validation (NEVER accept balance delta alone, NEVER copy ledger_proof.refunded_cents!).
+            obs = DualProofRefundObservation(
+                ticket_id=clean_tid,
+                bookmaker=self._bookmaker,
+                ticket_id_cancelled_proof=cancelled_proof,
+                ledger_credit_proof=ledger_proof,
+                balance_delta_cents=balance_delta_cents,
+                observed_at=verify_ts,
+            )
+            effective_expected_cents = (
+                exp_refund_cents if (exp_refund_cents is not None and exp_refund_cents > 0) else 0
+            )
+            effective_accepted_at = eff_accepted_at_arg if eff_accepted_at_arg is not None else 0.0
+
+            try:
+                if effective_expected_cents <= 0:
+                    if balance_delta_cents is not None and (cancelled_proof is None or ledger_proof is None):
+                        raise BalanceDeltaInsufficientError(
+                            "Balance delta alone cannot confirm storno refund; explicit dual-proof & expected refund amount are required"
+                        )
+                    raise StornoConfirmationError(
+                        "Missing positive expected_refund_cents/expected_stake_cents and ticket row stake; "
+                        "refusing to self-validate ledger refund amount"
                     )
-                raise StornoConfirmationError("Missing ledger_credit_proof with positive refunded_cents")
-            validated_evidence = obs.validate_or_raise(
-                expected_stake_cents=effective_expected_cents,
-                accepted_at=effective_accepted_at,
-            )
-        except BalanceDeltaInsufficientError as exc:
-            unv_seq = self._record_audit(
-                audit=eff_audit,
-                leg=leg,
-                state="STORNO_UNVERIFIED",
-                action="storno_confirm",
-                ticket_id=clean_tid,
-                outcome="storno_unverified_balance_delta_only",
-                error_code=AnomalyCode.STORNO_UNVERIFIED.value,
-                error=str(exc),
-                after_screenshot=verify_png,
-                dom_snapshot=verify_dom,
-                meta={
-                    "dual_proof_confirmed": False,
-                    "has_cancelled_proof": cancelled_proof is not None,
-                    "has_ledger_proof": ledger_proof is not None,
-                    "balance_delta_cents": balance_delta_cents,
-                },
-            )
-            return StornoResult(
-                status=StornoStatus.STORNO_UNVERIFIED,
-                bookmaker=self._bookmaker,
-                ticket_id=clean_tid,
-                dry_run=False,
-                verified=False,
-                observed_at=verify_ts,
-                storno_window_seconds=self.storno_window_seconds,
-                ticket_id_cancelled_proof=cancelled_proof,
-                ledger_credit_proof=ledger_proof,
-                dual_proof=obs.to_evidence(),
-                balance_delta_only=True,
-                balance_delta_cents=balance_delta_cents,
-                storno_selector=storno_sel,
-                storno_xy=storno_xy,
-                anomaly_code=AnomalyCode.STORNO_UNVERIFIED,
-                reason=f"balance_delta_insufficient:{exc}",
-                session_health=post_health,
-                audit_step_seq=unv_seq,
-            )
-        except (StornoConfirmationError, ExecutionError, ValueError, TypeError) as exc:
-            unv_seq = self._record_audit(
-                audit=eff_audit,
-                leg=leg,
-                state="STORNO_UNVERIFIED",
-                action="storno_confirm",
-                ticket_id=clean_tid,
-                outcome="storno_unverified",
-                error_code=AnomalyCode.STORNO_UNVERIFIED.value,
-                error=str(exc),
-                after_screenshot=verify_png,
-                dom_snapshot=verify_dom,
-                meta={
-                    "dual_proof_confirmed": False,
-                    "has_cancelled_proof": cancelled_proof is not None,
-                    "has_ledger_proof": ledger_proof is not None,
-                    "balance_delta_cents": balance_delta_cents,
-                },
-            )
-            return StornoResult(
-                status=StornoStatus.STORNO_UNVERIFIED,
-                bookmaker=self._bookmaker,
-                ticket_id=clean_tid,
-                dry_run=False,
-                verified=False,
-                observed_at=verify_ts,
-                storno_window_seconds=self.storno_window_seconds,
-                ticket_id_cancelled_proof=cancelled_proof,
-                ledger_credit_proof=ledger_proof,
-                dual_proof=obs.to_evidence(),
-                balance_delta_only=bool(
-                    balance_delta_cents is not None and (cancelled_proof is None or ledger_proof is None)
-                ),
-                balance_delta_cents=balance_delta_cents,
-                storno_selector=storno_sel,
-                storno_xy=storno_xy,
-                anomaly_code=AnomalyCode.STORNO_UNVERIFIED,
-                reason=f"dual_proof_incomplete:{exc}",
-                session_health=post_health,
-                audit_step_seq=unv_seq,
-            )
+                validated_evidence = obs.validate_or_raise(
+                    expected_stake_cents=effective_expected_cents,
+                    accepted_at=effective_accepted_at,
+                )
+            except BalanceDeltaInsufficientError as exc:
+                unv_seq = self._record_audit(
+                    audit=eff_audit,
+                    leg=leg,
+                    state="STORNO_UNVERIFIED",
+                    action="storno_confirm",
+                    ticket_id=clean_tid,
+                    outcome="storno_unverified_balance_delta_only",
+                    error_code=AnomalyCode.STORNO_UNVERIFIED.value,
+                    error=str(exc),
+                    after_screenshot=verify_png,
+                    dom_snapshot=verify_dom,
+                    meta={
+                        "dual_proof_confirmed": False,
+                        "has_cancelled_proof": cancelled_proof is not None,
+                        "has_ledger_proof": ledger_proof is not None,
+                        "balance_delta_cents": balance_delta_cents,
+                    },
+                )
+                return StornoResult(
+                    status=StornoStatus.STORNO_UNVERIFIED,
+                    bookmaker=self._bookmaker,
+                    ticket_id=clean_tid,
+                    dry_run=False,
+                    verified=False,
+                    observed_at=verify_ts,
+                    storno_window_seconds=self.storno_window_seconds,
+                    ticket_id_cancelled_proof=cancelled_proof,
+                    ledger_credit_proof=ledger_proof,
+                    dual_proof=obs.to_evidence(),
+                    balance_delta_only=True,
+                    balance_delta_cents=balance_delta_cents,
+                    storno_selector=storno_sel,
+                    storno_xy=storno_xy,
+                    anomaly_code=AnomalyCode.STORNO_UNVERIFIED,
+                    reason=f"balance_delta_insufficient:{exc}",
+                    session_health=post_health,
+                    audit_step_seq=unv_seq,
+                )
+            except (StornoConfirmationError, ExecutionError, ValueError, TypeError) as exc:
+                unv_seq = self._record_audit(
+                    audit=eff_audit,
+                    leg=leg,
+                    state="STORNO_UNVERIFIED",
+                    action="storno_confirm",
+                    ticket_id=clean_tid,
+                    outcome="storno_unverified",
+                    error_code=AnomalyCode.STORNO_UNVERIFIED.value,
+                    error=str(exc),
+                    after_screenshot=verify_png,
+                    dom_snapshot=verify_dom,
+                    meta={
+                        "dual_proof_confirmed": False,
+                        "has_cancelled_proof": cancelled_proof is not None,
+                        "has_ledger_proof": ledger_proof is not None,
+                        "balance_delta_cents": balance_delta_cents,
+                    },
+                )
+                return StornoResult(
+                    status=StornoStatus.STORNO_UNVERIFIED,
+                    bookmaker=self._bookmaker,
+                    ticket_id=clean_tid,
+                    dry_run=False,
+                    verified=False,
+                    observed_at=verify_ts,
+                    storno_window_seconds=self.storno_window_seconds,
+                    ticket_id_cancelled_proof=cancelled_proof,
+                    ledger_credit_proof=ledger_proof,
+                    dual_proof=obs.to_evidence(),
+                    balance_delta_only=bool(
+                        balance_delta_cents is not None and (cancelled_proof is None or ledger_proof is None)
+                    ),
+                    balance_delta_cents=balance_delta_cents,
+                    storno_selector=storno_sel,
+                    storno_xy=storno_xy,
+                    anomaly_code=AnomalyCode.STORNO_UNVERIFIED,
+                    reason=f"dual_proof_incomplete:{exc}",
+                    session_health=post_health,
+                    audit_step_seq=unv_seq,
+                )
 
-        # BOTH independent proofs passed strict validation!
-        conf_seq = self._record_audit(
-            audit=eff_audit,
-            leg=leg,
-            state="STORNO_CONFIRMED",
-            action="storno_confirm",
-            ticket_id=clean_tid,
-            outcome="storno_confirmed",
-            after_screenshot=verify_png,
-            dom_snapshot=verify_dom,
-            meta={
-                "dual_proof_confirmed": True,
-                "cancellation_ref": cancelled_proof.cancellation_ref if cancelled_proof else None,
-                "ledger_entry_id": ledger_proof.ledger_entry_id if ledger_proof else None,
-                "refunded_cents": ledger_proof.refunded_cents if ledger_proof else None,
-            },
-        )
-        return StornoResult(
-            status=StornoStatus.STORNO_CONFIRMED,
-            bookmaker=self._bookmaker,
-            ticket_id=clean_tid,
-            dry_run=False,
-            verified=True,
-            observed_at=verify_ts,
-            storno_window_seconds=self.storno_window_seconds,
-            ticket_id_cancelled_proof=cancelled_proof,
-            ledger_credit_proof=ledger_proof,
-            dual_proof=validated_evidence,
-            balance_delta_only=False,
-            balance_delta_cents=balance_delta_cents,
-            storno_selector=storno_sel,
-            storno_xy=storno_xy,
-            anomaly_code=AnomalyCode.NONE,
-            reason="dual_proof_confirmed",
-            session_health=post_health,
-            audit_step_seq=conf_seq,
-        )
+            # BOTH independent proofs passed strict validation!
+            conf_seq = self._record_audit(
+                audit=eff_audit,
+                leg=leg,
+                state="STORNO_CONFIRMED",
+                action="storno_confirm",
+                ticket_id=clean_tid,
+                outcome="storno_confirmed",
+                after_screenshot=verify_png,
+                dom_snapshot=verify_dom,
+                meta={
+                    "dual_proof_confirmed": True,
+                    "cancellation_ref": cancelled_proof.cancellation_ref if cancelled_proof else None,
+                    "ledger_entry_id": ledger_proof.ledger_entry_id if ledger_proof else None,
+                    "refunded_cents": ledger_proof.refunded_cents if ledger_proof else None,
+                },
+            )
+            return StornoResult(
+                status=StornoStatus.STORNO_CONFIRMED,
+                bookmaker=self._bookmaker,
+                ticket_id=clean_tid,
+                dry_run=False,
+                verified=True,
+                observed_at=verify_ts,
+                storno_window_seconds=self.storno_window_seconds,
+                ticket_id_cancelled_proof=cancelled_proof,
+                ledger_credit_proof=ledger_proof,
+                dual_proof=validated_evidence,
+                balance_delta_only=False,
+                balance_delta_cents=balance_delta_cents,
+                storno_selector=storno_sel,
+                storno_xy=storno_xy,
+                anomaly_code=AnomalyCode.NONE,
+                reason="dual_proof_confirmed",
+                session_health=post_health,
+                audit_step_seq=conf_seq,
+            )
+        except Exception as exc:
+            after_exc_png = self._safe_screenshot()
+            exc_dom = self._capture_dom_html((*self._selectors.open_ticket_row, *self._selectors.ledger_credit_row))
+            unc_seq = None
+            try:
+                unc_seq = self._record_audit(
+                    audit=eff_audit,
+                    leg=leg,
+                    state="STORNO_UNCERTAIN",
+                    action="storno_confirm",
+                    selector=storno_sel,
+                    element_text=storno_label,
+                    click_xy=storno_xy,
+                    ticket_id=clean_tid,
+                    outcome="uncertain",
+                    error_code=AnomalyCode.UNCERTAIN.value,
+                    error=f"post_storno_poll_exception:{sanitize_text(str(exc))}",
+                    before_screenshot=before_storno_png,
+                    after_screenshot=after_exc_png,
+                    dom_snapshot=exc_dom,
+                    mark_click=True,
+                    meta={"zero_retry": True, "dual_proof_confirmed": False},
+                )
+            except Exception:
+                unc_seq = None
+            return StornoResult(
+                status=StornoStatus.UNCERTAIN,
+                bookmaker=self._bookmaker,
+                ticket_id=clean_tid,
+                dry_run=False,
+                verified=False,
+                observed_at=self._now(now_ts),
+                storno_window_seconds=self.storno_window_seconds,
+                storno_selector=storno_sel,
+                storno_xy=storno_xy,
+                anomaly_code=AnomalyCode.UNCERTAIN,
+                reason=f"post_storno_poll_exception:{sanitize_text(str(exc))}",
+                session_health=health,
+                audit_step_seq=unc_seq,
+            )
 
     # ------------------------------------------------------------------
     # 5. query_ticket_status() — strictly read-only reconciliation & delayed dual-proof
@@ -4657,9 +5225,11 @@ class BaseBrowserExecutionAdapter:
 
     def query_ticket_status(
         self,
-        ticket_id: str,
+        ticket_id: str | TicketStatusRequest,
         *,
         accepted_at: Optional[float] = None,
+        placed_at: Optional[float] = None,
+        expected_refund_cents: Optional[int] = None,
         expected_stake_cents: Optional[int] = None,
         expected_stake_eur: Optional[int] = None,
         tickets_url: Optional[str] = None,
@@ -4669,25 +5239,72 @@ class BaseBrowserExecutionAdapter:
         leg: Optional[str] = None,
         now_ts: Optional[float] = None,
     ) -> TicketQueryResult:
-        """Read-only reconciliation query for ``ticket_id`` (including delayed dual-proof check)."""
+        """Read-only reconciliation query for ``ticket_id`` or ``TicketStatusRequest`` (including delayed dual-proof)."""
+        raw_ticket_id: Any = ticket_id
+        from_request_obj = False
+        if not isinstance(ticket_id, str) and hasattr(ticket_id, "ticket_id"):
+            from_request_obj = True
+            req_bm = getattr(ticket_id, "bookmaker", None)
+            if req_bm is not None and canonical_bookmaker(str(req_bm)) != self._bookmaker:
+                raise ValueError(
+                    f"TicketStatusRequest.bookmaker={req_bm!r} != adapter bookmaker={self._bookmaker!r}"
+                )
+            raw_ticket_id = getattr(ticket_id, "ticket_id", None)
+            req_exp_stake = getattr(ticket_id, "expected_stake_cents", None)
+            if req_exp_stake is not None:
+                if expected_stake_cents is not None and expected_stake_cents != req_exp_stake:
+                    raise ValueError("TicketStatusRequest.expected_stake_cents disagrees with kwarg expected_stake_cents")
+                expected_stake_cents = req_exp_stake
+            req_exp_refund = getattr(ticket_id, "expected_refund_cents", None)
+            if req_exp_refund is not None:
+                if expected_refund_cents is not None and expected_refund_cents != req_exp_refund:
+                    raise ValueError("TicketStatusRequest.expected_refund_cents disagrees with kwarg expected_refund_cents")
+                expected_refund_cents = req_exp_refund
+            if now_ts is None:
+                req_ts = getattr(ticket_id, "queried_at", None)
+                if req_ts is not None:
+                    now_ts = float(req_ts)
+            if leg is None:
+                req_leg = getattr(ticket_id, "leg_role", None)
+                if req_leg is not None:
+                    leg = req_leg.value if isinstance(req_leg, Enum) else str(req_leg)
+            req_meta = getattr(ticket_id, "metadata", None)
+            if isinstance(req_meta, Mapping):
+                if tickets_url is None and req_meta.get("tickets_url"):
+                    tickets_url = str(req_meta["tickets_url"])
+                if ledger_url is None and req_meta.get("ledger_url"):
+                    ledger_url = str(req_meta["ledger_url"])
+                if accepted_at is None and placed_at is None and req_meta.get("accepted_at") is not None:
+                    accepted_at = float(req_meta["accepted_at"])
+                if "navigate" in req_meta and navigate is True:
+                    navigate = bool(req_meta["navigate"])
+
+        if accepted_at is not None and placed_at is not None and float(accepted_at) != float(placed_at):
+            raise ValueError("accepted_at and placed_at disagree")
+        eff_accepted_at_arg: Optional[float] = (
+            float(accepted_at) if accepted_at is not None else (float(placed_at) if placed_at is not None else None)
+        )
+
         now = self._now(now_ts)
         eff_audit = self._resolve_audit(audit)
-        clean_tid = _clean_ticket_id(ticket_id) if isinstance(ticket_id, str) else None
+        clean_tid = _clean_ticket_id(raw_ticket_id) if isinstance(raw_ticket_id, str) else None
         if not clean_tid:
+            if from_request_obj:
+                return TicketQueryResult(
+                    status=TicketStatus.UNKNOWN,
+                    bookmaker=self._bookmaker,
+                    ticket_id="",
+                    observed_at=now,
+                    anomaly_code=AnomalyCode.UNCERTAIN,
+                    reason="ticket_id_missing",
+                )
             raise ValueError("ticket_id must be a non-empty string")
 
-        exp_refund_cents: Optional[int] = None
-        if expected_stake_eur is not None:
-            valid_eur, eur_err = _validate_whole_euro_stake(expected_stake_eur)
-            if valid_eur is None:
-                raise ValueError(f"Invalid expected_stake_eur: {eur_err}")
-            exp_refund_cents = valid_eur * 100
-        if expected_stake_cents is not None:
-            if isinstance(expected_stake_cents, bool) or not isinstance(expected_stake_cents, int) or expected_stake_cents <= 0:
-                raise ValueError("expected_stake_cents must be a positive int")
-            if exp_refund_cents is not None and exp_refund_cents != expected_stake_cents:
-                raise ValueError("expected_stake_cents and expected_stake_eur disagree")
-            exp_refund_cents = expected_stake_cents
+        exp_refund_cents = _resolve_expected_refund_cents(
+            expected_refund_cents=expected_refund_cents,
+            expected_stake_cents=expected_stake_cents,
+            expected_stake_eur=expected_stake_eur,
+        )
 
         nav_resp: Optional[NavigationResponse] = None
         if navigate:
@@ -4769,7 +5386,11 @@ class BaseBrowserExecutionAdapter:
             balance_delta_cents=balance_delta_cents,
             observed_at=self._now(now_ts),
         )
-        eff_expected = exp_refund_cents or row_stake_cents or (ledger_proof.refunded_cents if ledger_proof else 0)
+        eff_expected = (
+            exp_refund_cents
+            if (exp_refund_cents is not None and exp_refund_cents > 0)
+            else (row_stake_cents if (row_stake_cents is not None and row_stake_cents > 0) else 0)
+        )
         dual_confirmed = False
         validated_ev: Optional[DualProofCancellationEvidence] = None
         if cancelled_proof is not None or ledger_proof is not None or balance_delta_cents is not None:
@@ -4778,7 +5399,7 @@ class BaseBrowserExecutionAdapter:
                 try:
                     validated_ev = obs.validate_or_raise(
                         expected_stake_cents=eff_expected,
-                        accepted_at=accepted_at if accepted_at is not None else 0.0,
+                        accepted_at=eff_accepted_at_arg if eff_accepted_at_arg is not None else 0.0,
                     )
                     dual_confirmed = True
                 except (ExecutionError, ValueError, TypeError):
@@ -4826,7 +5447,7 @@ class BaseBrowserExecutionAdapter:
             observed_at=self._now(now_ts),
             accepted_stake_cents=row_stake_cents,
             accepted_odds=row_odds,
-            accepted_at=accepted_at,
+            accepted_at=eff_accepted_at_arg,
             ticket_id_cancelled_proof=cancelled_proof,
             ledger_credit_proof=ledger_proof,
             dual_proof=validated_ev,
@@ -4950,14 +5571,10 @@ class CoreExecutionAdapterBridge:
 
     def cancel_ticket(self, request: CancelTicketRequest) -> CancelTicketResult:
         res = self._adapter.cancel_leg_online(
-            request.ticket_id,
-            accepted_at=request.accepted_at,
-            expected_stake_cents=request.expected_refund_cents,
-            event_start_at=request.event_start_at,
+            request,
             dry_run=self._dry_run,
             pilot_guard=self._pilot_guard,
             audit=self._audit,
-            now_ts=request.requested_at,
         )
         return res.to_core_result()
 
@@ -4972,6 +5589,8 @@ __all__ = [
     "AnomalyCode",
     "BaseBrowserExecutionAdapter",
     "CoreExecutionAdapterBridge",
+    "DEFAULT_PILOT_MAX_STAKE_EUR",
+    "PHASE_B_LIVE_EXECUTION_ENV",
     "PilotArmGuard",
     "PilotLockError",
     "PrepareLegResult",

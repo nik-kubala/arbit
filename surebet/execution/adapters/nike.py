@@ -26,7 +26,7 @@ import re
 from types import MappingProxyType
 from typing import Any, Optional
 
-from ..readers.models import parse_odds_decimal
+from ..readers.models import parse_eur_cents, parse_odds_decimal, sanitize_text
 from ..readers.selectors import UNSAFE_ACTION_SELECTORS
 from .base import (
     ActiveSelectorMap,
@@ -284,6 +284,57 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
             if any(el.is_visible() for el in self._driver.query_all(sel)):
                 return f"nike_guest_marker:{sel}"
         return None
+
+    def _read_logged_in_and_balance(self) -> tuple[bool, Optional[int], Optional[str], Optional[str]]:
+        """Verify POSITIVE NikeSK logged-in evidence, scoping through ``NIKE_HEADER_CONTAINER`` first."""
+        headers = self._driver.query_all(NIKE_HEADER_CONTAINER)
+        if headers:
+            vis_headers = [h for h in headers if h.is_visible()]
+            if not vis_headers:
+                # Header container exists in DOM but is hidden -> fail closed!
+                return False, None, None, None
+
+            matched_sel: Optional[str] = None
+            balance_minor: Optional[int] = None
+            balance_text: Optional[str] = None
+            balance_sel: Optional[str] = None
+
+            for header_el in vis_headers:
+                if (header_el.get_attribute("data-logged-in") or "").strip().lower() == "true":
+                    matched_sel = f'{NIKE_HEADER_CONTAINER}[data-logged-in="true"]'
+                    break
+                for sel in self._selectors.logged_in_indicators:
+                    if any(el.is_visible() for el in header_el.query_all(sel)):
+                        matched_sel = f"{NIKE_HEADER_CONTAINER} {sel}"
+                        break
+                if matched_sel is not None:
+                    break
+
+            for header_el in vis_headers:
+                for sel in self._selectors.balance_display:
+                    vis = [el for el in header_el.query_all(sel) if el.is_visible()]
+                    if not vis:
+                        continue
+                    txt = _norm_text(vis[0].inner_text())
+                    if txt:
+                        parsed = parse_eur_cents(txt)
+                        if parsed is not None:
+                            balance_minor = parsed
+                            balance_text = sanitize_text(txt)
+                            balance_sel = f"{NIKE_HEADER_CONTAINER} {sel}"
+                            break
+                if balance_minor is not None:
+                    break
+
+            if matched_sel is not None or balance_minor is not None:
+                if balance_minor is None:
+                    # Fallback read for display-only balance if rendered outside header children.
+                    _in, bal_m, bal_t, _bsel = super()._read_logged_in_and_balance()
+                    balance_minor = bal_m
+                    balance_text = bal_t
+                return True, balance_minor, balance_text, (matched_sel or balance_sel)
+
+        return super()._read_logged_in_and_balance()
 
     def _is_selection_locked(
         self,

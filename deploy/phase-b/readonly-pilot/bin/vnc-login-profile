@@ -8,7 +8,7 @@ bookmaker login sessions inside the isolated ``surebet-phase-b.slice`` cgroup:
       sudo vnc-login-profile TipsportSK
 
   Owner 1-command SSH tunnel (from MacBook):
-      ssh -L 5999:127.0.0.1:5999 proxmox2
+      ssh -N -L 127.0.0.1:5999:127.0.0.1:5999 proxmox2
 
   Owner 1-command teardown (0 RAM / 0 processes / port 5999 closed):
       sudo vnc-login-profile stop
@@ -33,6 +33,7 @@ import fcntl
 import grp
 import ipaddress
 import json
+import math
 import os
 import pwd
 import re
@@ -182,6 +183,18 @@ BALANCE_NOTE_DISPLAY_ONLY = "display_only_never_for_settlement_or_storno_proof"
 MAX_PROBE_REPORT_BYTES = 524288  # 512 KiB safety cap
 DECIMAL_AMOUNT_RE = re.compile(r"^-?[0-9]+(?:\.[0-9]{1,2})?$")
 SENSITIVE_DISPLAY_RE = re.compile(r"(?i)(cookie|token|bearer|password|passwd|secret|authorization|sessionid)")
+_URL_CREDS_RE = re.compile(r"(\b(?:https?|socks5h?|socks4a?|ftp|ws|wss)://)([^\s/?#<>\"']+)@", re.IGNORECASE)
+_TELEGRAM_BOT_API_URL_RE = re.compile(r"(https?://api\.telegram\.org/(?:file/)?bot)[^\s/?#\"'<>]+", re.IGNORECASE)
+_TELEGRAM_BOT_PREFIX_TOKEN_RE = re.compile(r"\bbot\d{6,15}:[A-Za-z0-9_-]{20,}\b")
+_TELEGRAM_RAW_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_.:/-])\d{8,15}:[A-Za-z0-9_-]{30,}(?![A-Za-z0-9_-])")
+_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")
+_AUTH_HEADER_RE = re.compile(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}")
+_RFBAUTH_CLI_RE = re.compile(r"(?i)(--?rfbauth(?:\s+|=))(\S+)")
+_SENSITIVE_KV_RE = re.compile(
+    r"(?i)\b(cookie|set-cookie|authorization|proxy-authorization|password|passwd|token|secret|"
+    r"sessionid|session_id|telegram_bot_token|bot_token|telegram_token|rfbauth|vnc_password|"
+    r"api_key|apikey)(\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s;,\]\}\)]+)"
+)
 GUEST_TEXT_MARKERS: tuple[str, ...] = (
     "nie ste prihlásený",
     "nie ste prihlaseny",
@@ -198,16 +211,22 @@ GUEST_TEXT_MARKERS: tuple[str, ...] = (
 CHROMIUM_SESSION_STORAGE_NAMES: tuple[str, ...] = (
     "Cookies",
     "Cookies-journal",
+    "Cookies-wal",
+    "Cookies-shm",
     "Network",
     "Local Storage",
     "Session Storage",
     "IndexedDB",
     "Login Data",
     "Login Data-journal",
+    "Login Data-wal",
+    "Login Data-shm",
     "Login Data For Account",
     "Login Data For Account-journal",
     "Web Data",
     "Web Data-journal",
+    "Web Data-wal",
+    "Web Data-shm",
     "Account Web Data",
     "Account Web Data-journal",
     "Sessions",
@@ -903,8 +922,49 @@ def resolve_persistent_profile_dir(profiles_root: str, bookmaker: str) -> Path:
     return leaf
 
 
+def _open_dir_nofollow(name: str, *, dir_fd: int | None = None, label: str = "directory") -> int:
+    """Open an existing directory strictly without following symlinks (O_DIRECTORY|O_NOFOLLOW)."""
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        fd = os.open(name, flags, dir_fd=dir_fd) if dir_fd is not None else os.open(name, flags)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EMLINK):
+            raise VncLoginFailure(f"Refusing symlink for {label}: '{name}'.", exit_code=10) from None
+        if exc.errno == errno.ENOTDIR:
+            raise VncLoginFailure(f"Path for {label} '{name}' is not a directory.", exit_code=10) from None
+        raise VncLoginFailure(f"Cannot open {label} '{name}': {exc.strerror or exc}.", exit_code=10) from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise VncLoginFailure(f"Path for {label} '{name}' is not a directory.", exit_code=10)
+    except Exception:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _listdir_fd(dir_fd: int) -> list[str]:
+    """List directory entries from an anchored directory fd without disturbing its offset."""
+    dup_fd = os.dup(dir_fd)
+    try:
+        try:
+            os.lseek(dup_fd, 0, os.SEEK_SET)
+        except OSError:
+            pass
+        return os.listdir(dup_fd)
+    finally:
+        os.close(dup_fd)
+
+
 def ensure_profile_dir_0700(profile_dir: Path, *, owner_user: str | None = None, owner_group: str | None = None) -> Path:
-    """Create/tighten isolated 0700 profile dir; NEVER chown/chmod an already-existing parent directory."""
+    """Create/tighten isolated 0700 profile dir via O_NOFOLLOW + fchmod/fchown (zero TOCTOU symlink-swap)."""
     _assert_safe_profile_path(str(profile_dir), "profile directory")
     parent_cands = [os.path.normpath(str(profile_dir.parent))]
     try:
@@ -921,26 +981,42 @@ def ensure_profile_dir_0700(profile_dir: Path, *, owner_user: str | None = None,
     _assert_not_symlink_dir(profile_dir, "profile directory")
 
     old_umask = os.umask(0o077)
+    parent_fd: int | None = None
+    leaf_fd: int | None = None
     try:
-        parent_existed = profile_dir.parent.exists()
+        parent_existed = os.path.lexists(str(profile_dir.parent))
         if not parent_existed:
             profile_dir.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-        profile_dir.mkdir(mode=0o700, exist_ok=True)
-        _assert_not_symlink_dir(profile_dir, "profile directory")
-        os.chmod(str(profile_dir), 0o700)
+        parent_fd = _open_dir_nofollow(str(profile_dir.parent), label="profiles root directory")
+        try:
+            os.mkdir(profile_dir.name, 0o700, dir_fd=parent_fd)
+        except FileExistsError:
+            pass
+        leaf_fd = _open_dir_nofollow(profile_dir.name, dir_fd=parent_fd, label="profile directory")
+        os.fchmod(leaf_fd, 0o700)
         if os.geteuid() == 0 and owner_user and owner_group:
             verify_user_group_policy(owner_user, owner_group)
             uid = pwd.getpwnam(owner_user).pw_uid
             gid = grp.getgrnam(owner_group).gr_gid
             if not parent_existed:
-                os.chown(str(profile_dir.parent), uid, gid)
-                os.chmod(str(profile_dir.parent), 0o700)
-            os.chown(str(profile_dir), uid, gid)
+                os.fchown(parent_fd, uid, gid)
+                os.fchmod(parent_fd, 0o700)
+            os.fchown(leaf_fd, uid, gid)
     except VncLoginFailure:
         raise
     except (OSError, KeyError) as exc:
         raise VncLoginFailure(f"Cannot prepare 0700 profile directory '{profile_dir}': {exc}.", exit_code=10) from None
     finally:
+        if leaf_fd is not None:
+            try:
+                os.close(leaf_fd)
+            except OSError:
+                pass
+        if parent_fd is not None:
+            try:
+                os.close(parent_fd)
+            except OSError:
+                pass
         os.umask(old_umask)
     return profile_dir
 
@@ -993,13 +1069,33 @@ def _probe_unix_socket_active(sock_path: Path) -> bool:
         sock.close()
 
 
-def clean_stale_singleton_locks(profile_dir: Path, *, local_hostname: str | None = None) -> dict[str, Any]:
+def clean_stale_singleton_locks(
+    profile_dir: Path,
+    *,
+    local_hostname: str | None = None,
+    prof_fd: int | None = None,
+) -> dict[str, Any]:
     """Safely unlink ONLY verified-stale Chromium Singleton* locks (never clobbers live sessions)."""
     my_host = local_hostname if local_hostname is not None else socket.gethostname()
 
-    lock_link = profile_dir / "SingletonLock"
+    def _lstat_entry(name: str) -> os.stat_result:
+        if prof_fd is not None:
+            return os.lstat(name, dir_fd=prof_fd)
+        return os.lstat(str(profile_dir / name))
+
+    def _readlink_entry(name: str) -> str:
+        if prof_fd is not None:
+            return os.readlink(name, dir_fd=prof_fd)
+        return os.readlink(str(profile_dir / name))
+
+    def _unlink_entry(name: str) -> None:
+        if prof_fd is not None:
+            os.unlink(name, dir_fd=prof_fd)
+        else:
+            os.unlink(str(profile_dir / name))
+
     try:
-        lock_st = os.lstat(str(lock_link))
+        lock_st = _lstat_entry("SingletonLock")
     except FileNotFoundError:
         lock_st = None
     except OSError as exc:
@@ -1009,7 +1105,7 @@ def clean_stale_singleton_locks(profile_dir: Path, *, local_hostname: str | None
         if not stat.S_ISLNK(lock_st.st_mode):
             raise VncLoginFailure(f"Refusing to remove non-symlink SingletonLock in '{profile_dir}'.", exit_code=15)
         try:
-            lock_target = os.readlink(str(lock_link))
+            lock_target = _readlink_entry("SingletonLock")
         except OSError as exc:
             raise VncLoginFailure(f"Cannot read SingletonLock in '{profile_dir}': {exc.strerror or exc}.", exit_code=15) from None
         if "-" not in lock_target:
@@ -1031,7 +1127,7 @@ def clean_stale_singleton_locks(profile_dir: Path, *, local_hostname: str | None
 
     sock_entry = profile_dir / "SingletonSocket"
     try:
-        sock_st = os.lstat(str(sock_entry))
+        sock_st = _lstat_entry("SingletonSocket")
     except FileNotFoundError:
         sock_st = None
     except OSError as exc:
@@ -1040,7 +1136,7 @@ def clean_stale_singleton_locks(profile_dir: Path, *, local_hostname: str | None
     if sock_st is not None:
         if stat.S_ISLNK(sock_st.st_mode):
             try:
-                raw_target = os.readlink(str(sock_entry))
+                raw_target = _readlink_entry("SingletonSocket")
             except OSError as exc:
                 raise VncLoginFailure(f"Cannot read SingletonSocket symlink: {exc.strerror or exc}.", exit_code=15) from None
             target_path = Path(raw_target)
@@ -1062,9 +1158,8 @@ def clean_stale_singleton_locks(profile_dir: Path, *, local_hostname: str | None
 
     removed: list[str] = []
     for name in SINGLETON_LOCK_FILES:
-        entry = profile_dir / name
         try:
-            st = os.lstat(str(entry))
+            st = _lstat_entry(name)
         except FileNotFoundError:
             continue
         except OSError as exc:
@@ -1072,7 +1167,7 @@ def clean_stale_singleton_locks(profile_dir: Path, *, local_hostname: str | None
         if stat.S_ISDIR(st.st_mode):
             raise VncLoginFailure(f"Refusing to remove directory '{name}' in '{profile_dir}'.", exit_code=15)
         try:
-            os.unlink(str(entry))
+            _unlink_entry(name)
             removed.append(name)
         except FileNotFoundError:
             continue
@@ -1363,8 +1458,7 @@ def _print_owner_instructions(
     )
     print("")
     print("1) Open SSH tunnel from your workstation (MacBook):")
-    print(f"   ssh -L {vnc_port}:127.0.0.1:{vnc_port} {ssh_target}")
-    print(f"   (Loopback-exact: ssh -N -L 127.0.0.1:{vnc_port}:127.0.0.1:{vnc_port} {ssh_target})")
+    print(f"   ssh -N -L 127.0.0.1:{vnc_port}:127.0.0.1:{vnc_port} {ssh_target}")
     print(f"2) Connect VNC client to: vnc://127.0.0.1:{vnc_port}")
     print(f"3) Log in manually to {bookmaker}, verify session works, then close VNC/browser.")
     print("4) Clean teardown (0 RAM / 0 processes / port 5999 closed):")
@@ -1470,7 +1564,7 @@ def _build_vnc_session_json(
 ) -> dict[str, Any]:
     now_epoch = round(time.time(), 3)
     bind_str = f"{listen_addr}:{vnc_port}"
-    ssh_cmd = f"ssh -L {vnc_port}:127.0.0.1:{vnc_port} {ssh_target}"
+    ssh_cmd = f"ssh -N -L 127.0.0.1:{vnc_port}:127.0.0.1:{vnc_port} {ssh_target}"
     payload: dict[str, Any] = {
         "schema": schema,
         "ok": ok,
@@ -2120,7 +2214,7 @@ def _cmd_status(
             print(json.dumps(payload, sort_keys=True))
             return 0
         print("[DRY-RUN] systemctl status --no-pager 'surebet-phase-b-ro-login@*.service' surebet-phase-b-ro-vnc.service surebet-phase-b-ro-xvfb.service")
-        print(f"[DRY-RUN] ssh -L {vnc_port}:127.0.0.1:{vnc_port} {args.ssh_target}")
+        print(f"[DRY-RUN] ssh -N -L 127.0.0.1:{vnc_port}:127.0.0.1:{vnc_port} {args.ssh_target}")
         return 0
 
     if getattr(args, "json", False):
@@ -2173,7 +2267,7 @@ def _cmd_status(
     helper = _vnc_helper_path()
     if helper.is_file():
         subprocess.run(["bash", str(helper), "check-bind", "--allow-stopped", "--port", str(vnc_port)], check=False)
-    print(f"Owner SSH tunnel: ssh -L {vnc_port}:127.0.0.1:{vnc_port} {args.ssh_target}")
+    print(f"Owner SSH tunnel: ssh -N -L 127.0.0.1:{vnc_port}:127.0.0.1:{vnc_port} {args.ssh_target}")
     return 0
 
 
@@ -2228,6 +2322,14 @@ def _sanitize_short_text(raw: Any, *, max_len: int = 160) -> str:
     cleaned = " ".join(raw.replace("\r", " ").replace("\n", " ").split())
     if any(ord(c) < 32 or ord(c) == 127 for c in cleaned):
         cleaned = "".join(c for c in cleaned if 32 <= ord(c) < 127)
+    cleaned = _TELEGRAM_BOT_API_URL_RE.sub(r"\1<redacted>", cleaned)
+    cleaned = _URL_CREDS_RE.sub(r"\1<redacted>@", cleaned)
+    cleaned = _TELEGRAM_BOT_PREFIX_TOKEN_RE.sub("bot<redacted>", cleaned)
+    cleaned = _TELEGRAM_RAW_TOKEN_RE.sub("<redacted_token>", cleaned)
+    cleaned = _JWT_RE.sub("<redacted_jwt>", cleaned)
+    cleaned = _AUTH_HEADER_RE.sub(r"\1 <redacted>", cleaned)
+    cleaned = _RFBAUTH_CLI_RE.sub(r"\1<redacted>", cleaned)
+    cleaned = _SENSITIVE_KV_RE.sub(r"\1\2<redacted>", cleaned)
     if len(cleaned) > max_len:
         cleaned = cleaned[: max_len - 3] + "..."
     return cleaned
@@ -2255,13 +2357,27 @@ def _resolve_profile_strictly_inside_root(profiles_root: str, bookmaker: str) ->
     return root_real, profile_dir
 
 
-def _inspect_singleton_locks_active(profile_dir: Path, *, local_hostname: str | None = None) -> tuple[bool, str | None]:
+def _inspect_singleton_locks_active(
+    profile_dir: Path,
+    *,
+    local_hostname: str | None = None,
+    prof_fd: int | None = None,
+) -> tuple[bool, str | None]:
     """Read-only inspection of Chromium SingletonLock / SingletonSocket (never deletes anything)."""
     my_host = local_hostname if local_hostname is not None else socket.gethostname()
 
-    lock_link = profile_dir / "SingletonLock"
+    def _lstat_entry(name: str) -> os.stat_result:
+        if prof_fd is not None:
+            return os.lstat(name, dir_fd=prof_fd)
+        return os.lstat(str(profile_dir / name))
+
+    def _readlink_entry(name: str) -> str:
+        if prof_fd is not None:
+            return os.readlink(name, dir_fd=prof_fd)
+        return os.readlink(str(profile_dir / name))
+
     try:
-        lock_st = os.lstat(str(lock_link))
+        lock_st = _lstat_entry("SingletonLock")
     except FileNotFoundError:
         lock_st = None
     except OSError as exc:
@@ -2271,7 +2387,7 @@ def _inspect_singleton_locks_active(profile_dir: Path, *, local_hostname: str | 
         if not stat.S_ISLNK(lock_st.st_mode):
             return True, "Unexpected non-symlink SingletonLock"
         try:
-            lock_target = os.readlink(str(lock_link))
+            lock_target = _readlink_entry("SingletonLock")
         except OSError as exc:
             return True, f"Cannot read SingletonLock ({exc.strerror or exc})"
         if "-" not in lock_target:
@@ -2287,7 +2403,7 @@ def _inspect_singleton_locks_active(profile_dir: Path, *, local_hostname: str | 
 
     sock_entry = profile_dir / "SingletonSocket"
     try:
-        sock_st = os.lstat(str(sock_entry))
+        sock_st = _lstat_entry("SingletonSocket")
     except FileNotFoundError:
         sock_st = None
     except OSError as exc:
@@ -2296,7 +2412,7 @@ def _inspect_singleton_locks_active(profile_dir: Path, *, local_hostname: str | 
     if sock_st is not None:
         if stat.S_ISLNK(sock_st.st_mode):
             try:
-                raw_target = os.readlink(str(sock_entry))
+                raw_target = _readlink_entry("SingletonSocket")
             except OSError as exc:
                 return True, f"Cannot read SingletonSocket symlink ({exc.strerror or exc})"
             target_path = Path(raw_target)
@@ -2368,95 +2484,113 @@ def _assert_no_symlink_components(profile_dir: Path, rel_path: str) -> Path:
     return cur
 
 
-def _assert_subtree_has_no_symlinks(target_dir: Path) -> None:
-    """Fail-closed recursive lstat pre-scan ensuring a directory subtree contains zero symlinks."""
-    stack: list[Path] = [target_dir]
-    while stack:
-        cur = stack.pop()
+def _assert_subtree_has_no_symlinks_fd(dir_fd: int, display_label: str) -> None:
+    """Fail-closed recursive dir_fd pre-scan ensuring a directory subtree contains zero symlinks."""
+    try:
+        entries = _listdir_fd(dir_fd)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise VncLoginFailure(f"Cannot scan '{display_label}': {exc.strerror or exc}.", exit_code=10) from None
+    for entry_name in entries:
+        child_label = f"{display_label}/{entry_name}"
         try:
-            with os.scandir(str(cur)) as it:
-                for entry in it:
-                    entry_path = Path(entry.path)
-                    try:
-                        st = os.lstat(str(entry_path))
-                    except FileNotFoundError:
-                        continue
-                    except OSError as exc:
-                        raise VncLoginFailure(
-                            f"Cannot inspect '{entry_path}': {exc.strerror or exc}.",
-                            exit_code=10,
-                        ) from None
-                    if stat.S_ISLNK(st.st_mode):
-                        raise VncLoginFailure(
-                            f"Refusing symlink inside session storage target: '{entry_path}'.",
-                            exit_code=10,
-                        )
-                    if stat.S_ISDIR(st.st_mode):
-                        stack.append(entry_path)
+            st = os.lstat(entry_name, dir_fd=dir_fd)
         except FileNotFoundError:
             continue
         except OSError as exc:
-            raise VncLoginFailure(f"Cannot scan '{cur}': {exc.strerror or exc}.", exit_code=10) from None
+            raise VncLoginFailure(f"Cannot inspect '{child_label}': {exc.strerror or exc}.", exit_code=10) from None
+        if stat.S_ISLNK(st.st_mode):
+            raise VncLoginFailure(f"Refusing symlink inside session storage target: '{child_label}'.", exit_code=10)
+        if stat.S_ISDIR(st.st_mode):
+            try:
+                child_fd = _open_dir_nofollow(entry_name, dir_fd=dir_fd, label=child_label)
+            except FileNotFoundError:
+                continue
+            try:
+                _assert_subtree_has_no_symlinks_fd(child_fd, child_label)
+            finally:
+                os.close(child_fd)
 
 
-def _safe_remove_directory_no_symlinks(profile_real: str, target_dir: Path) -> None:
-    """Remove an allowlisted directory subtree bottom-up via lstat/unlink/rmdir with ZERO symlink following."""
-    _assert_subtree_has_no_symlinks(target_dir)
-    # Post-order traversal without following symlinks.
-    dirs_to_visit: list[tuple[Path, bool]] = [(target_dir, False)]
-    while dirs_to_visit:
-        cur, expanded = dirs_to_visit.pop()
-        cur_real_parent = str(cur.parent.resolve(strict=False))
-        if os.path.commonpath([profile_real, cur_real_parent]) != profile_real:
-            raise VncLoginFailure(f"Refusing out-of-root directory removal '{cur}'.", exit_code=10)
-        if not expanded:
-            st = os.lstat(str(cur))
-            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-                raise VncLoginFailure(f"Refusing unexpected non-directory/symlink during wipe: '{cur}'.", exit_code=10)
-            dirs_to_visit.append((cur, True))
-            with os.scandir(str(cur)) as it:
-                for entry in it:
-                    ep = Path(entry.path)
-                    est = os.lstat(str(ep))
-                    if stat.S_ISLNK(est.st_mode):
-                        raise VncLoginFailure(f"Refusing symlink encountered during wipe: '{ep}'.", exit_code=10)
-                    if stat.S_ISDIR(est.st_mode):
-                        dirs_to_visit.append((ep, False))
-                    else:
-                        os.unlink(str(ep))
-        else:
-            os.rmdir(str(cur))
-
-
-def _find_existing_logout_targets(profile_dir: Path) -> list[tuple[str, Path, os.stat_result]]:
-    """Return existing allowlisted session/cookie storage targets inside ``profile_dir`` (fail-closed on symlinks)."""
-    default_dir = profile_dir / "Default"
+def _safe_remove_directory_fd(parent_fd: int, name: str, display_label: str) -> None:
+    """Remove an allowlisted directory subtree bottom-up strictly via dir_fd (zero TOCTOU symlink-swap)."""
     try:
-        def_st = os.lstat(str(default_dir))
+        dir_fd = _open_dir_nofollow(name, dir_fd=parent_fd, label=display_label)
     except FileNotFoundError:
-        def_st = None
-    except OSError as exc:
-        raise VncLoginFailure(f"Cannot inspect '{default_dir}': {exc.strerror or exc}.", exit_code=10) from None
-    if def_st is not None:
-        if stat.S_ISLNK(def_st.st_mode):
-            raise VncLoginFailure(f"Refusing symlink 'Default' directory in '{profile_dir}'.", exit_code=10)
-        if not stat.S_ISDIR(def_st.st_mode):
-            raise VncLoginFailure(f"Unexpected non-directory 'Default' entry in '{profile_dir}'.", exit_code=10)
+        return
+    try:
+        _assert_subtree_has_no_symlinks_fd(dir_fd, display_label)
+        for entry_name in _listdir_fd(dir_fd):
+            child_label = f"{display_label}/{entry_name}"
+            try:
+                est = os.lstat(entry_name, dir_fd=dir_fd)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(est.st_mode):
+                raise VncLoginFailure(f"Refusing symlink encountered during wipe: '{child_label}'.", exit_code=10)
+            if stat.S_ISDIR(est.st_mode):
+                _safe_remove_directory_fd(dir_fd, entry_name, child_label)
+            else:
+                try:
+                    os.unlink(entry_name, dir_fd=dir_fd)
+                except FileNotFoundError:
+                    continue
+    finally:
+        os.close(dir_fd)
+    try:
+        os.rmdir(name, dir_fd=parent_fd)
+    except FileNotFoundError:
+        return
 
-    found: list[tuple[str, Path, os.stat_result]] = []
-    for rel in _iter_allowlisted_logout_relpaths():
-        target = _assert_no_symlink_components(profile_dir, rel)
+
+def _find_existing_logout_targets_fd(
+    prof_fd: int,
+    default_fd: int | None,
+) -> list[tuple[str, int, str, os.stat_result]]:
+    """Return existing allowlisted session/cookie targets anchored on prof_fd/default_fd (fail-closed on symlinks)."""
+    found: list[tuple[str, int, str, os.stat_result]] = []
+    if default_fd is not None:
+        for name in CHROMIUM_SESSION_STORAGE_NAMES:
+            rel = f"Default/{name}"
+            try:
+                st = os.lstat(name, dir_fd=default_fd)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise VncLoginFailure(f"Cannot inspect '{rel}': {exc.strerror or exc}.", exit_code=10) from None
+            if stat.S_ISLNK(st.st_mode):
+                raise VncLoginFailure(f"Refusing symlink session target '{rel}'.", exit_code=10)
+            if stat.S_ISDIR(st.st_mode):
+                try:
+                    sub_fd = _open_dir_nofollow(name, dir_fd=default_fd, label=rel)
+                except FileNotFoundError:
+                    continue
+                try:
+                    _assert_subtree_has_no_symlinks_fd(sub_fd, rel)
+                finally:
+                    os.close(sub_fd)
+            found.append((rel, default_fd, name, st))
+
+    for name in CHROMIUM_SESSION_STORAGE_NAMES:
         try:
-            st = os.lstat(str(target))
-        except (FileNotFoundError, NotADirectoryError):
+            st = os.lstat(name, dir_fd=prof_fd)
+        except FileNotFoundError:
             continue
         except OSError as exc:
-            raise VncLoginFailure(f"Cannot inspect '{target}': {exc.strerror or exc}.", exit_code=10) from None
+            raise VncLoginFailure(f"Cannot inspect '{name}': {exc.strerror or exc}.", exit_code=10) from None
         if stat.S_ISLNK(st.st_mode):
-            raise VncLoginFailure(f"Refusing symlink session target '{target}'.", exit_code=10)
+            raise VncLoginFailure(f"Refusing symlink session target '{name}'.", exit_code=10)
         if stat.S_ISDIR(st.st_mode):
-            _assert_subtree_has_no_symlinks(target)
-        found.append((rel, target, st))
+            try:
+                sub_fd = _open_dir_nofollow(name, dir_fd=prof_fd, label=name)
+            except FileNotFoundError:
+                continue
+            try:
+                _assert_subtree_has_no_symlinks_fd(sub_fd, name)
+            finally:
+                os.close(sub_fd)
+        found.append((name, prof_fd, name, st))
     return found
 
 
@@ -2512,6 +2646,9 @@ def _cmd_logout_profile(
     explicit_lock = bool(args.lock_file) or bool(env_lock_file)
     lock_file_path = args.lock_file or env_lock_file or DEFAULT_LOCK_FILE
     lock_fd: int | None = None
+    root_fd: int | None = None
+    prof_fd: int | None = None
+    default_fd: int | None = None
     try:
         lock_fd = _acquire_logout_lock_if_applicable(
             lock_file_path,
@@ -2522,9 +2659,7 @@ def _cmd_logout_profile(
             owner_group=args.group,
         )
 
-        try:
-            prof_st = os.lstat(str(profile_dir))
-        except FileNotFoundError:
+        def _emit_profile_missing() -> int:
             now_epoch = round(time.time(), 3)
             payload = {
                 "schema": LOGOUT_SCHEMA,
@@ -2551,13 +2686,24 @@ def _cmd_logout_profile(
             }
             print(json.dumps(payload, sort_keys=True))
             return 0
-        except OSError as exc:
-            raise VncLoginFailure(f"Cannot inspect profile directory '{profile_dir}': {exc.strerror or exc}.", exit_code=10) from None
 
-        if stat.S_ISLNK(prof_st.st_mode) or not stat.S_ISDIR(prof_st.st_mode):
-            raise VncLoginFailure(f"Refusing non-directory or symlink profile '{profile_dir}'.", exit_code=10)
+        try:
+            root_fd = _open_dir_nofollow(str(profile_dir.parent), label="profiles root directory")
+        except FileNotFoundError:
+            return _emit_profile_missing()
 
-        active_lock, lock_reason = _inspect_singleton_locks_active(profile_dir, local_hostname=local_hostname)
+        try:
+            prof_fd = _open_dir_nofollow(bookmaker, dir_fd=root_fd, label="profile directory")
+        except FileNotFoundError:
+            return _emit_profile_missing()
+
+        prof_st = os.fstat(prof_fd)
+
+        active_lock, lock_reason = _inspect_singleton_locks_active(
+            profile_dir,
+            local_hostname=local_hostname,
+            prof_fd=prof_fd,
+        )
         if active_lock:
             raise VncLoginFailure(
                 f"Active Chromium session detected on profile '{profile_dir}' ({lock_reason}) — "
@@ -2565,8 +2711,13 @@ def _cmd_logout_profile(
                 exit_code=15,
             )
 
-        targets = _find_existing_logout_targets(profile_dir)
-        target_rels = [rel for rel, _, _ in targets]
+        try:
+            default_fd = _open_dir_nofollow("Default", dir_fd=prof_fd, label="Default")
+        except FileNotFoundError:
+            default_fd = None
+
+        targets = _find_existing_logout_targets_fd(prof_fd, default_fd)
+        target_rels = [rel for rel, _, _, _ in targets]
 
         if args.dry_run:
             now_epoch = round(time.time(), 3)
@@ -2598,19 +2749,28 @@ def _cmd_logout_profile(
             print(json.dumps(payload, sort_keys=True))
             return 0
 
-        # Clean verified-stale Singleton* locks first (already proved not active above).
-        stale_info = clean_stale_singleton_locks(profile_dir, local_hostname=local_hostname)
+        # Clean verified-stale Singleton* locks first (anchored on prof_fd; already proved not active above).
+        stale_info = clean_stale_singleton_locks(profile_dir, local_hostname=local_hostname, prof_fd=prof_fd)
         stale_removed = list(stale_info.get("removed", []))
 
-        profile_real = str(profile_dir.resolve(strict=True))
         removed_targets: list[str] = []
-        for rel, target_path, target_st in targets:
-            _assert_no_symlink_components(profile_dir, rel)
+        for rel, parent_fd, entry_name, target_st in targets:
             try:
-                if stat.S_ISDIR(target_st.st_mode):
-                    _safe_remove_directory_no_symlinks(profile_real, target_path)
+                cur_st = os.lstat(entry_name, dir_fd=parent_fd)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise VncLoginFailure(
+                    f"Cannot inspect session target '{rel}' in '{profile_dir}': {exc.strerror or exc}.",
+                    exit_code=10,
+                ) from None
+            if stat.S_ISLNK(cur_st.st_mode):
+                raise VncLoginFailure(f"Refusing symlink session target '{rel}' in '{profile_dir}'.", exit_code=10)
+            try:
+                if stat.S_ISDIR(cur_st.st_mode):
+                    _safe_remove_directory_fd(parent_fd, entry_name, rel)
                 else:
-                    os.unlink(str(target_path))
+                    os.unlink(entry_name, dir_fd=parent_fd)
                 removed_targets.append(rel)
             except FileNotFoundError:
                 continue
@@ -2622,14 +2782,14 @@ def _cmd_logout_profile(
                     exit_code=10,
                 ) from None
 
-        # Preserve strict 0700 permissions (and isolated user:group if invoked as root) on profile_dir ONLY.
+        # Preserve strict 0700 permissions (and isolated user:group if invoked as root) via fchmod/fchown on prof_fd ONLY.
         try:
-            os.chmod(str(profile_dir), 0o700)
+            os.fchmod(prof_fd, 0o700)
             if os.geteuid() == 0:
                 uid = pwd.getpwnam(args.user).pw_uid
                 gid = grp.getgrnam(args.group).gr_gid
-                os.chown(str(profile_dir), uid, gid)
-            final_st = os.lstat(str(profile_dir))
+                os.fchown(prof_fd, uid, gid)
+            final_st = os.fstat(prof_fd)
             final_mode = stat.S_IMODE(final_st.st_mode)
         except (OSError, KeyError) as exc:
             raise VncLoginFailure(f"Failed preserving 0700 permissions on '{profile_dir}': {exc}.", exit_code=10) from None
@@ -2667,6 +2827,12 @@ def _cmd_logout_profile(
         print(json.dumps(payload, sort_keys=True))
         return 0
     finally:
+        for fd_to_close in (default_fd, prof_fd, root_fd):
+            if fd_to_close is not None:
+                try:
+                    os.close(fd_to_close)
+                except OSError:
+                    pass
         _release_single_flight_lock(lock_fd)
 
 
@@ -2877,11 +3043,56 @@ def _detect_guest_session_markers(report: dict[str, Any]) -> str | None:
     return None
 
 
+def _extract_report_observed_at(report: dict[str, Any]) -> float | None:
+    """Return finite positive Unix epoch seconds from report['observed_at'] if present."""
+    for key in ("observed_at", "checked_at"):
+        val = report.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            fval = float(val)
+            if math.isfinite(fval) and fval > 0:
+                return round(fval, 3)
+    return None
+
+
+def _atomic_write_0600_json(path: Path, payload: dict[str, Any]) -> None:
+    """Atomically write sanitized 0600 JSON without following symlinks."""
+    _assert_safe_profile_path(str(path), "--report-out")
+    if path.is_symlink():
+        raise VncLoginFailure(f"Refusing to overwrite symlink --report-out '{path}'.", exit_code=10)
+    if path.exists() and path.is_dir():
+        raise VncLoginFailure(f"Refusing directory path for --report-out '{path}'.", exit_code=10)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}.{time.time_ns()}")
+    old_umask = os.umask(0o077)
+    try:
+        fd = os.open(
+            str(tmp_path),
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2, sort_keys=True)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(str(tmp_path), 0o600)
+        os.replace(str(tmp_path), str(path))
+    except OSError as exc:
+        try:
+            if tmp_path.exists():
+                os.unlink(str(tmp_path))
+        except OSError:
+            pass
+        raise VncLoginFailure(f"Failed persisting --report-out '{path}': {exc.strerror or exc}.", exit_code=12) from None
+    finally:
+        os.umask(old_umask)
+
+
 def _evaluate_probe_report_session(
     report: dict[str, Any],
     bookmaker: str,
 ) -> dict[str, Any]:
-    """Map a sanitized ReadOnlyProbeReport / SessionHealth JSON dict into canonical check-session fields."""
+    """Map a sanitized SessionProbeReport / ReadOnlyProbeReport JSON dict into canonical check-session fields."""
     rep_bk_raw = report.get("bookmaker")
     if isinstance(rep_bk_raw, str) and rep_bk_raw.strip():
         rep_bk = normalize_bookmaker(rep_bk_raw)
@@ -2908,26 +3119,28 @@ def _evaluate_probe_report_session(
                 "status": "logged_out",
                 "reason": "session_expired_or_logged_out",
                 "logged_in": False,
+                "guest_detected": True,
                 "needs_attention": False,
                 "attention_reason": None,
-                "gate_blocked": True,
-                "gate_kind": gate_kind,
-                "balance_minor": balance_minor,
-                "balance_eur": balance_eur,
-                "balance_display": balance_display,
+                "gate_blocked": False,
+                "gate_kind": "none",
+                "balance_minor": None,
+                "balance_eur": None,
+                "balance_display": None,
                 "detail": f"Probe observed login required / expired session ({gate_kind}) for {bookmaker}.",
             }
         return {
             "status": "needs_attention",
             "reason": "access_gate_blocked",
             "logged_in": False,
+            "guest_detected": False,
             "needs_attention": True,
             "attention_reason": f"access_gate_blocked:{gate_kind}",
             "gate_blocked": True,
             "gate_kind": gate_kind,
-            "balance_minor": balance_minor,
-            "balance_eur": balance_eur,
-            "balance_display": balance_display,
+            "balance_minor": None,
+            "balance_eur": None,
+            "balance_display": None,
             "detail": f"Probe hit blocking access gate ({gate_kind}) for {bookmaker}.",
         }
 
@@ -2938,10 +3151,11 @@ def _evaluate_probe_report_session(
             "status": "logged_out",
             "reason": "session_expired_or_logged_out",
             "logged_in": False,
+            "guest_detected": True,
             "needs_attention": False,
             "attention_reason": None,
             "gate_blocked": False,
-            "gate_kind": gate_kind,
+            "gate_kind": "none",
             "balance_minor": None,
             "balance_eur": None,
             "balance_display": None,
@@ -2960,6 +3174,7 @@ def _evaluate_probe_report_session(
             "status": "logged_in",
             "reason": "probe_authenticated",
             "logged_in": True,
+            "guest_detected": False,
             "needs_attention": False,
             "attention_reason": None,
             "gate_blocked": False,
@@ -2974,13 +3189,14 @@ def _evaluate_probe_report_session(
             "status": "logged_out",
             "reason": "session_expired_or_logged_out",
             "logged_in": False,
+            "guest_detected": True,
             "needs_attention": False,
             "attention_reason": None,
             "gate_blocked": False,
-            "gate_kind": gate_kind,
-            "balance_minor": balance_minor,
-            "balance_eur": balance_eur,
-            "balance_display": balance_display,
+            "gate_kind": "none",
+            "balance_minor": None,
+            "balance_eur": None,
+            "balance_display": None,
             "detail": f"Probe confirmed session is logged out for {bookmaker}.",
         }
 
@@ -2989,13 +3205,14 @@ def _evaluate_probe_report_session(
             "status": "logged_out",
             "reason": "session_expired_or_logged_out",
             "logged_in": False,
+            "guest_detected": True,
             "needs_attention": False,
             "attention_reason": None,
             "gate_blocked": False,
-            "gate_kind": gate_kind,
-            "balance_minor": balance_minor,
-            "balance_eur": balance_eur,
-            "balance_display": balance_display,
+            "gate_kind": "none",
+            "balance_minor": None,
+            "balance_eur": None,
+            "balance_display": None,
             "detail": f"Probe observed visible login form for {bookmaker} (not logged in).",
         }
 
@@ -3015,6 +3232,7 @@ def _evaluate_probe_report_session(
             "status": "logged_in",
             "reason": "probe_authenticated",
             "logged_in": True,
+            "guest_detected": False,
             "needs_attention": False,
             "attention_reason": None,
             "gate_blocked": False,
@@ -3030,13 +3248,14 @@ def _evaluate_probe_report_session(
         "status": "needs_attention",
         "reason": "probe_inconclusive",
         "logged_in": False,
+        "guest_detected": False,
         "needs_attention": True,
         "attention_reason": "probe_inconclusive",
         "gate_blocked": False,
         "gate_kind": gate_kind,
-        "balance_minor": balance_minor,
-        "balance_eur": balance_eur,
-        "balance_display": balance_display,
+        "balance_minor": None,
+        "balance_eur": None,
+        "balance_display": None,
         "detail": f"Probe completed without positive authentication evidence for {bookmaker} (fail-closed).",
     }
 
@@ -3078,8 +3297,10 @@ def _cmd_check_session(
         "status": "logged_out",
         "reason": "profile_missing",
         "logged_in": False,
+        "guest_detected": False,
         "needs_attention": False,
         "attention_reason": None,
+        "observed_at": now_epoch,
         "checked_at": now_epoch,
         "last_checked_at": _format_mtime_utc(now_epoch),
         "mode": "report" if args.probe_report else args.mode,
@@ -3105,11 +3326,27 @@ def _cmd_check_session(
         "detail": "",
     }
 
+    def _finalize_and_emit(rc: int = 0) -> int:
+        if base_payload.get("logged_in") is not True:
+            base_payload["balance_minor"] = None
+            base_payload["balance_eur"] = None
+            base_payload["balance_display"] = None
+        print(json.dumps(base_payload, sort_keys=True))
+        return rc
+
+    def _apply_report_timestamp(rep: dict[str, Any]) -> None:
+        rep_obs = _extract_report_observed_at(rep)
+        if rep_obs is not None:
+            base_payload["observed_at"] = rep_obs
+            base_payload["checked_at"] = rep_obs
+            base_payload["last_checked_at"] = _format_mtime_utc(rep_obs)
+
     # Case 1: Report-backed inspection (zero network calls, parses sanitized probe JSON report).
     if args.probe_report:
         report = _read_sanitized_probe_report(args.probe_report)
         verdict = _evaluate_probe_report_session(report, bookmaker)
         base_payload.update(verdict)
+        _apply_report_timestamp(report)
         base_payload["probe_report_path"] = str(args.probe_report)
         if local_info["profile_exists"] and not local_info["perms_ok"]:
             base_payload["status"] = "needs_attention"
@@ -3120,10 +3357,9 @@ def _cmd_check_session(
             base_payload["detail"] = (
                 f"Profile directory for {bookmaker} has unsafe permissions {local_info['profile_mode']} (must be 0o700)."
             )
-        print(json.dumps(base_payload, sort_keys=True))
-        return 0
+        return _finalize_and_emit(0)
 
-    # Case 2: Probe-backed live-DOM session check hook (delegates to strictly read-only phaseb-ro-probe).
+    # Case 2: Probe-backed live-DOM session check hook (delegates to strictly read-only phaseb-session-probe).
     if args.mode == "probe":
         allow_direct = env.get("SUREBET_PHASE_B_ALLOW_DIRECT", "0").strip()
         if allow_direct != "0":
@@ -3147,20 +3383,35 @@ def _cmd_check_session(
             base_payload["detail"] = (
                 f"Profile directory for {bookmaker} has unsafe permissions {local_info['profile_mode']} (must be 0o700)."
             )
-            print(json.dumps(base_payload, sort_keys=True))
-            return 0
+            return _finalize_and_emit(0)
 
-        if local_info["active_browser_lock"] or vnc_login_active is True:
+        if vnc_login_active is True:
             base_payload["status"] = "login_in_progress"
             base_payload["reason"] = "active_vnc_login_session"
             base_payload["logged_in"] = False
             base_payload["needs_attention"] = False
             base_payload["attention_reason"] = None
-            base_payload["detail"] = f"Manual VNC login or active browser session in progress for {bookmaker}."
-            print(json.dumps(base_payload, sort_keys=True))
-            return 0
+            base_payload["detail"] = f"Manual VNC login session in progress for {bookmaker}."
+            return _finalize_and_emit(0)
 
-        default_probe_bin = str(Path(__file__).resolve().parent / "phaseb-ro-probe")
+        if local_info["active_browser_lock"]:
+            base_payload["status"] = "needs_attention"
+            base_payload["reason"] = "active_browser_lock"
+            base_payload["logged_in"] = False
+            base_payload["needs_attention"] = True
+            base_payload["attention_reason"] = "active_browser_lock"
+            base_payload["detail"] = f"Active non-VNC Chromium browser holds profile lock for {bookmaker}."
+            return _finalize_and_emit(0)
+
+        report_out_path: Path | None = None
+        if args.report_out:
+            report_out_path = _assert_safe_profile_path(args.report_out, "--report-out")
+            if report_out_path.is_symlink():
+                raise VncLoginFailure(f"Refusing symlink --report-out '{report_out_path}'.", exit_code=10)
+            if report_out_path.exists() and report_out_path.is_dir():
+                raise VncLoginFailure(f"Refusing directory --report-out '{report_out_path}'.", exit_code=10)
+
+        default_probe_bin = str(Path(__file__).resolve().parent / "phaseb-session-probe")
         probe_bin_path = _validate_probe_bin(args.probe_bin or default_probe_bin)
         do_run = run_fn if run_fn is not None else subprocess.run
 
@@ -3174,9 +3425,8 @@ def _cmd_check_session(
 
         with tempfile.TemporaryDirectory(prefix="phaseb_check_session_") as td:
             os.chmod(td, 0o700)
-            out_report = Path(args.report_out) if args.report_out else (Path(td) / f"check-session-{bookmaker}.json")
-            if args.report_out and ".." in out_report.parts:
-                raise VncLoginFailure(f"Refusing path traversal in --report-out: {args.report_out!r}.", exit_code=10)
+            # Always write child output to an isolated fresh path (never pass pre-existing --report-out to child!).
+            fresh_report = Path(td) / f"check-session-{bookmaker}.json"
 
             cmd: list[str] = [
                 sys.executable,
@@ -3187,7 +3437,7 @@ def _cmd_check_session(
                 "--profiles-root",
                 args.profiles_root,
                 "--report-out",
-                str(out_report),
+                str(fresh_report),
                 "--no-screenshot",
                 "--cdp-port",
                 str(args.cdp_port),
@@ -3221,6 +3471,7 @@ def _cmd_check_session(
                     check=False,
                 )
             except subprocess.TimeoutExpired:
+                err_msg = _sanitize_short_text(f"Session probe timed out after {args.timeout_sec}s", max_len=240)
                 base_payload["ok"] = False
                 base_payload["status"] = "needs_attention"
                 base_payload["reason"] = "probe_failed"
@@ -3228,22 +3479,27 @@ def _cmd_check_session(
                 base_payload["needs_attention"] = True
                 base_payload["attention_reason"] = "probe_failed"
                 base_payload["error_code"] = 12
-                base_payload["error"] = f"Session probe timed out after {args.timeout_sec}s"
-                base_payload["detail"] = base_payload["error"]
-                print(json.dumps(base_payload, sort_keys=True))
-                print(f"VNC-LOGIN FAIL-CLOSED: {base_payload['error']}", file=sys.stderr)
+                base_payload["exit_code"] = 12
+                base_payload["error"] = err_msg
+                base_payload["detail"] = err_msg
+                _finalize_and_emit(12)
+                print(f"VNC-LOGIN FAIL-CLOSED: {err_msg}", file=sys.stderr)
                 return 12
 
-            if out_report.is_file() and not out_report.is_symlink():
-                report = _read_sanitized_probe_report(str(out_report))
+            if res.returncode == 0 and fresh_report.is_file() and not fresh_report.is_symlink():
+                report = _read_sanitized_probe_report(str(fresh_report))
                 verdict = _evaluate_probe_report_session(report, bookmaker)
                 base_payload.update(verdict)
-                base_payload["probe_report_path"] = str(out_report) if args.report_out else None
-                print(json.dumps(base_payload, sort_keys=True))
-                return 0
+                _apply_report_timestamp(report)
+                if report_out_path is not None:
+                    _atomic_write_0600_json(report_out_path, report)
+                    base_payload["probe_report_path"] = str(report_out_path)
+                return _finalize_and_emit(0)
 
             err_code = res.returncode if (isinstance(res.returncode, int) and res.returncode > 0) else 12
-            err_line = _sanitize_short_text((res.stderr or "").splitlines()[0] if (res.stderr or "").splitlines() else "probe produced no report")
+            stderr_lines = [ln for ln in (res.stderr or "").splitlines() if ln.strip()]
+            raw_err = stderr_lines[0] if stderr_lines else f"probe exited {err_code} without fresh report"
+            err_line = _sanitize_short_text(raw_err, max_len=240)
             base_payload["ok"] = False
             base_payload["status"] = "needs_attention"
             base_payload["reason"] = "probe_failed"
@@ -3251,9 +3507,10 @@ def _cmd_check_session(
             base_payload["needs_attention"] = True
             base_payload["attention_reason"] = "probe_failed"
             base_payload["error_code"] = err_code
+            base_payload["exit_code"] = err_code
             base_payload["error"] = err_line or f"probe exited {err_code}"
             base_payload["detail"] = base_payload["error"]
-            print(json.dumps(base_payload, sort_keys=True))
+            _finalize_and_emit(err_code)
             print(f"VNC-LOGIN FAIL-CLOSED: {base_payload['error']}", file=sys.stderr)
             return err_code
 
@@ -3274,13 +3531,20 @@ def _cmd_check_session(
         base_payload["detail"] = (
             f"Profile directory for {bookmaker} has unsafe permissions {local_info['profile_mode']} (must be 0o700)."
         )
-    elif local_info["active_browser_lock"] or vnc_login_active is True:
+    elif vnc_login_active is True:
         base_payload["status"] = "login_in_progress"
         base_payload["reason"] = "active_vnc_login_session"
         base_payload["logged_in"] = False
         base_payload["needs_attention"] = False
         base_payload["attention_reason"] = None
-        base_payload["detail"] = f"Manual VNC login or active browser session in progress for {bookmaker}."
+        base_payload["detail"] = f"Manual VNC login session in progress for {bookmaker}."
+    elif local_info["active_browser_lock"]:
+        base_payload["status"] = "needs_attention"
+        base_payload["reason"] = "active_browser_lock"
+        base_payload["logged_in"] = False
+        base_payload["needs_attention"] = True
+        base_payload["attention_reason"] = "active_browser_lock"
+        base_payload["detail"] = f"Active non-VNC Chromium browser holds profile lock for {bookmaker}."
     elif local_info["cookie_store_present"] or local_info["storage_present"]:
         base_payload["status"] = "needs_attention"
         base_payload["reason"] = "offline_artifacts_unverified"
@@ -3299,8 +3563,7 @@ def _cmd_check_session(
         base_payload["attention_reason"] = None
         base_payload["detail"] = f"Profile exists (0o700) for {bookmaker} with zero cookie/session storage artifacts."
 
-    print(json.dumps(base_payload, sort_keys=True))
-    return 0
+    return _finalize_and_emit(0)
 
 
 def _add_common_network_args(p: argparse.ArgumentParser, env: dict[str, str]) -> None:
@@ -3380,10 +3643,10 @@ def _build_parser(env: dict[str, str] | None = None) -> argparse.ArgumentParser:
     p_check.add_argument("--profiles-root", default=eff_env.get("PHASE_B_RO_PROFILES_DIR", DEFAULT_PROFILES_DIR))
     p_check.add_argument("--mode", choices=("offline", "probe"), default="offline", help="Inspection mode (default: offline, zero network).")
     p_check.add_argument("--probe-report", default="", help="Path to sanitized ReadOnlyProbeReport JSON (implies report mode, zero network).")
-    p_check.add_argument("--probe-bin", "--probe-cmd", dest="probe_bin", default="", help="Executable path for --mode probe (default: sibling phaseb-ro-probe).")
+    p_check.add_argument("--probe-bin", "--probe-cmd", dest="probe_bin", default="", help="Executable path for --mode probe (default: sibling phaseb-session-probe).")
     p_check.add_argument("--report-out", default="", help="Optional path to persist sanitized probe report when using --mode probe.")
     p_check.add_argument("--proxy-config", default=eff_env.get("PHASE_B_RO_PROXY_CONFIG", DEFAULT_PROXY_CONFIG))
-    p_check.add_argument("--chrome-bin", default=eff_env.get("PHASE_B_CHROME_BIN", DEFAULT_CHROME_BIN))
+    p_check.add_argument("--chrome-bin", default=eff_env.get("PHASE_B_CHROME_BIN", ""))
     p_check.add_argument("--cdp-port", default=eff_env.get("PHASE_B_RO_CDP_PORT", "9299"))
     p_check.add_argument("--lock-file", default="")
     p_check.add_argument("--meminfo", default=eff_env.get("PHASE_B_RO_MEMINFO_PATH", ""))
@@ -3460,6 +3723,7 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_run_session(args, env)
         raise VncLoginFailure(f"Unsupported subcommand: {args.subcommand!r}", exit_code=2)
     except VncLoginFailure as exc:
+        safe_detail = _sanitize_short_text(str(exc), max_len=240)
         if args.subcommand in ("logout-profile", "check-session") or bool(getattr(args, "json", False)):
             now_epoch = round(time.time(), 3)
             schema_map = {
@@ -3469,19 +3733,25 @@ def main(argv: list[str] | None = None) -> int:
                 "stop": VNC_STOP_SCHEMA,
                 "status": VNC_STATUS_SCHEMA,
             }
+            err_code_str = (
+                "profile_locked"
+                if (args.subcommand == "logout-profile" and exc.exit_code in (14, 15))
+                else safe_detail
+            )
             err_payload = {
                 "schema": schema_map.get(args.subcommand, "surebet.phase_b.vnc_login_error.v1"),
                 "ok": False,
                 "status": "error",
+                "exit_code": exc.exit_code,
                 "error_code": exc.exit_code,
-                "error": str(exc),
-                "detail": str(exc),
+                "error": err_code_str,
+                "detail": safe_detail,
                 "bookmaker": _sanitize_error_bookmaker(getattr(args, "bookmaker", None)),
                 "checked_at": now_epoch,
                 "last_checked_at": _format_mtime_utc(now_epoch),
             }
             print(json.dumps(err_payload, sort_keys=True))
-        print(f"VNC-LOGIN FAIL-CLOSED: {exc}", file=sys.stderr)
+        print(f"VNC-LOGIN FAIL-CLOSED: {safe_detail}", file=sys.stderr)
         return exc.exit_code
 
 

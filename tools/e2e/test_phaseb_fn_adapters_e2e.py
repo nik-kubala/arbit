@@ -31,7 +31,12 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from surebet.execution.adapter import KillSwitch, KillSwitchEngagedError, TicketStatus  # noqa: E402
+from surebet.execution.adapter import (  # noqa: E402
+    KillSwitch,
+    KillSwitchEngagedError,
+    PHASE_B_LIVE_EXECUTION_ENV,
+    TicketStatus,
+)
 from surebet.execution.adapters import (  # noqa: E402
     AdapterPrepareStatus,
     AdapterSubmitStatus,
@@ -46,6 +51,7 @@ from surebet.execution.adapters import (  # noqa: E402
 )
 from surebet.execution.audit import (  # noqa: E402
     AttemptStatus,
+    AuditAction,
     AuditRecorder,
     DIR_MODE,
     FILE_MODE,
@@ -152,7 +158,14 @@ class PhaseBFNAdaptersE2ETest(unittest.TestCase):
         self._recorders.append(rec)
         return rec
 
-    def _armed_guard(self, *, max_stake_eur: int = 15, kill_switch: KillSwitch | None = None) -> PilotArmGuard:
+    def _armed_guard(
+        self,
+        *,
+        max_stake_eur: int = 15,
+        kill_switch: KillSwitch | None = None,
+        env: dict[str, str] | None = None,
+    ) -> PilotArmGuard:
+        eff_env = {PHASE_B_LIVE_EXECUTION_ENV: "1"} if env is None else env
         return PilotArmGuard.armed(
             arm_token="e2e-pilot-arm-token-001",
             armed_by="e2e-harness",
@@ -160,7 +173,7 @@ class PhaseBFNAdaptersE2ETest(unittest.TestCase):
             kill_switch=kill_switch or KillSwitch(),
             allowed_bookmakers=("FortunaSK", "NikeSK"),
             max_stake_eur=max_stake_eur,
-            env={},
+            env=eff_env,
         )
 
     def _book_urls(self, bookmaker: str) -> tuple[str, str, str]:
@@ -227,9 +240,29 @@ class PhaseBFNAdaptersE2ETest(unittest.TestCase):
     # 1. Full 2-leg success: FortunaSK Leg 1 + NikeSK Leg 2 + Forensic Audit
     # ------------------------------------------------------------------
     def test_01_full_two_leg_success_with_forensic_audit_and_red_ring_no_dom_mutation(self) -> None:
-        # Also enable Fortuna's realistic hidden modal password input to prove zero false-positive logout!
-        self.cluster.fortuna.configure(fortuna_hidden_password_modal=True, odds_initial="2.15")
-        self.cluster.nike.configure(odds_initial="2.12")
+        # [P0-4] Python 3.11+ StrEnum contract: str(enum) == enum.value
+        for enum_val in (
+            AdapterPrepareStatus.READY,
+            AdapterSubmitStatus.ACCEPTED,
+            StornoStatus.STORNO_CONFIRMED,
+            SessionHealthStatus.LOGGED_IN,
+            AnomalyCode.NONE,
+            AuditAction.SUBMIT_CLICK,
+            AttemptStatus.HEDGED,
+        ):
+            self.assertEqual(str(enum_val), enum_val.value)
+
+        # Enable Fortuna's dormant hidden modal password input (zero false-positive logout)
+        # AND [P1-1] static Slovak "Prijať zmenu kurzu" checkbox in BOTH betslips (zero false REJECTED!)
+        self.cluster.fortuna.configure(
+            fortuna_hidden_password_modal=True,
+            static_accept_odds_change_checkbox=True,
+            odds_initial="2.15",
+        )
+        self.cluster.nike.configure(
+            static_accept_odds_change_checkbox=True,
+            odds_initial="2.12",
+        )
 
         guard = self._armed_guard(max_stake_eur=15)
         rec = self._new_recorder(
@@ -462,10 +495,22 @@ class PhaseBFNAdaptersE2ETest(unittest.TestCase):
                 ro_guard = PilotArmGuard.armed(
                     arm_token="tok-ro",
                     allowed_bookmakers=(book,),
-                    env={PHASE_B_READONLY_ONLY_ENV: "1"},
+                    env={PHASE_B_LIVE_EXECUTION_ENV: "1", PHASE_B_READONLY_ONLY_ENV: "1"},
                 )
                 with self.assertRaises(PilotLockError):
                     adapter.submit_leg(prep, dry_run=False, pilot_guard=ro_guard)
+                self.assertEqual(srv.submit_hits, 0)
+                self.assertEqual(self._dom_submit_clicks(page), 0)
+
+                # [P0-1] PHASE_B_LIVE_EXECUTION unset / "0" / "false" / "maybe" -> fail-closed PilotLockError, 0 clicks!
+                for bad_env in ({}, {PHASE_B_LIVE_EXECUTION_ENV: "0"}, {PHASE_B_LIVE_EXECUTION_ENV: "false"}, {PHASE_B_LIVE_EXECUTION_ENV: "maybe"}):
+                    bad_live_guard = PilotArmGuard.armed(
+                        arm_token="tok-env-check",
+                        allowed_bookmakers=(book,),
+                        env=bad_env,
+                    )
+                    with self.assertRaises(PilotLockError, msg=f"{book} must refuse env={bad_env!r}"):
+                        adapter.submit_leg(prep, dry_run=False, pilot_guard=bad_live_guard)
                 self.assertEqual(srv.submit_hits, 0)
                 self.assertEqual(self._dom_submit_clicks(page), 0)
 
@@ -788,6 +833,40 @@ class PhaseBFNAdaptersE2ETest(unittest.TestCase):
                         accepted_at=ticket.placed_at,
                     )
 
+        # (D) [P0-2] NEGATIVE TEST (BOTH books): partial refund (400c on 500c ticket) with omitted
+        #     expected_stake_cents and NO data-stake-cents / stake text in ticket row MUST fail closed!
+        for book in ("FortunaSK", "NikeSK"):
+            with self.subTest(bookmaker=book, mode="partial_refund_omitted_expected_stake"):
+                self.cluster.reset_all()
+                srv = self.cluster.server(book)
+                srv.configure(
+                    storno_mode="partial_refund",
+                    partial_refund_cents=400,
+                    omit_ticket_stake_dom=True,
+                )
+                ticket = srv.seed_ticket(stake_cents=500, odds="2.15")
+                _, t_url, l_url = self._book_urls(book)
+                page = self._new_page()
+                p_rec = self._new_recorder(bookmaker=book, dry_run=False)
+                adapter = get_execution_adapter(book, page, audit=p_rec, pilot_guard=guard, poll_interval_s=0.05)
+                res = adapter.cancel_leg_online(
+                    ticket.ticket_id,
+                    accepted_at=ticket.placed_at,
+                    tickets_url=t_url,
+                    ledger_url=l_url,
+                    dry_run=False,
+                    confirm_timeout_s=5.0,
+                )
+                self.assertEqual(srv.storno_hits, 1)
+                self.assertEqual(
+                    res.status,
+                    StornoStatus.STORNO_UNVERIFIED,
+                    f"{book} partial refund without expected_stake_cents MUST fail closed: {res}",
+                )
+                self.assertFalse(res.verified)
+                self.assertIsNotNone(res.ledger_credit_proof)
+                self.assertEqual(res.ledger_credit_proof.refunded_cents, 400)
+
     # ------------------------------------------------------------------
     # 6. Storno failures (rejected / disabled / window expired) -> STORNO_FAILED + forensics
     # ------------------------------------------------------------------
@@ -999,6 +1078,27 @@ class PhaseBFNAdaptersE2ETest(unittest.TestCase):
                 self.assertEqual(srv.submit_hits, 0)
                 self.assertEqual(self._dom_submit_clicks(page), 0)
 
+        # FortunaSK visible password login modal MUST fail closed even if div#my-account-app is mounted!
+        with self.subTest(bookmaker="FortunaSK", auth_mode="visible_password_modal_over_account_app"):
+            self.cluster.reset_all()
+            page = self._new_page()
+            f_url, _, _ = self._book_urls("FortunaSK")
+            page.goto(f_url, wait_until="domcontentloaded")
+            page.evaluate(
+                """() => {
+                  const modal = document.createElement('div');
+                  modal.setAttribute('role', 'dialog');
+                  modal.setAttribute('aria-modal', 'true');
+                  modal.innerHTML = '<input type="password" name="pw" placeholder="Heslo">';
+                  document.body.appendChild(modal);
+                }"""
+            )
+            adapter = FortunaSKAdapter(page, pilot_guard=guard, poll_interval_s=0.05)
+            health = adapter.check_session_health()
+            self.assertFalse(health.healthy)
+            self.assertFalse(health.logged_in)
+            self.assertEqual(health.status, SessionHealthStatus.LOGGED_OUT)
+
     # ------------------------------------------------------------------
     # 9. Forensic privacy redaction (0700/0600, 0 leaked secrets) & bounded retention
     # ------------------------------------------------------------------
@@ -1016,8 +1116,13 @@ class PhaseBFNAdaptersE2ETest(unittest.TestCase):
                     dry_run=True,
                     meta={
                         "cookie_hdr": f"JSESSIONID={SECRET_CANARIES['jsessionid']}",
-                        "auth_hdr": f"Authorization: Bearer {SECRET_CANARIES['jwt']}",
+                        "auth_hdr": f"Authorization: Bearer {SECRET_CANARIES['jwt']} Basic {SECRET_CANARIES['basic_auth']}",
                         "proxy_url": f"http://{SECRET_CANARIES['proxy_user']}:{SECRET_CANARIES['proxy_pass']}@10.99.0.5:8080",
+                        "colonless_proxy_url": f"http://{SECRET_CANARIES['colonless_proxy_token']}@10.0.0.1:8080/path",
+                        "tg_url": f"https://api.telegram.org/bot987654321:{SECRET_CANARIES['telegram_bot_token_url']}/sendMessage",
+                        "telegram_bot_token": SECRET_CANARIES["telegram_bot_token_raw"],
+                        "tg_env_str": f"TELEGRAM_BOT_TOKEN=987654321:{SECRET_CANARIES['telegram_bot_token_env']}",
+                        "vnc_password": SECRET_CANARIES["vnc_password"],
                         "user_email": SECRET_CANARIES["email"],
                         "iban": SECRET_CANARIES["iban"],
                     },

@@ -105,6 +105,7 @@ FORTUNA_ACTIVE_SELECTORS = ActiveSelectorMap(
         "button#login-btn-mobile",
         'a[href="/registracia"]',
         "div#my-account-app.w-0",
+        "div#notification-hub-app.hidden",
         '[data-test="login-button"]',
         '[data-test="header-login"]',
         '[data-test="login-form"]',
@@ -284,19 +285,149 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
     def _default_selector_map(self) -> ActiveSelectorMap:
         return FORTUNA_ACTIVE_SELECTORS
 
+    @staticmethod
+    def _is_password_input_dormant(el: BrowserElement) -> bool:
+        """Return True ONLY when a password input is genuinely dormant/non-interactive.
+
+        Detects hidden, disabled, aria-hidden/inert, 0x0/1x1 collapsed, offscreen,
+        zero-opacity, and overflow-clipped-ancestor inputs while returning False
+        (fail-closed) for any genuinely visible interactive login password field.
+        """
+        if not el.is_visible() or not el.is_enabled():
+            return True
+        if el.get_attribute("hidden") is not None or el.get_attribute("inert") is not None:
+            return True
+        if (el.get_attribute("aria-hidden") or "").strip().lower() == "true":
+            return True
+        if (el.get_attribute("data-dormant") or "").strip().lower() == "true":
+            return True
+        if (el.get_attribute("data-clipped-ancestor") or "").strip().lower() == "true":
+            return True
+
+        cls_tokens = set((el.get_attribute("class") or "").split())
+        if cls_tokens & {"hidden", "sr-only", "visually-hidden", "opacity-0", "w-0", "h-0"}:
+            return True
+
+        style_compact = re.sub(r"\s+", "", (el.get_attribute("style") or "").lower())
+        if any(
+            tok in style_compact
+            for tok in (
+                "display:none",
+                "visibility:hidden",
+                "visibility:collapse",
+                "opacity:0;",
+                "clip:rect(0",
+                "clip-path:inset(100%",
+                "clip-path:inset(50%",
+            )
+        ) or style_compact.endswith("opacity:0"):
+            return True
+
+        box = el.bounding_box()
+        if box is None:
+            return True
+        if box.width <= 1.0 or box.height <= 1.0:
+            return True
+        if box.x + box.width <= 0.0 or box.y + box.height <= 0.0:
+            return True
+
+        # Real Playwright Locator: read-only ancestor & viewport clipping inspection.
+        locator = getattr(el, "_locator", None)
+        eval_fn = getattr(locator, "evaluate", None)
+        if callable(eval_fn):
+            try:
+                is_dormant_js = eval_fn(
+                    """el => {
+                        const r = el.getBoundingClientRect();
+                        const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+                        const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+                        if (!r || r.width <= 1 || r.height <= 1) return true;
+                        if (r.right <= 0 || r.bottom <= 0) return true;
+                        if (vw > 0 && r.left >= vw) return true;
+                        if (vh > 0 && r.top >= vh) return true;
+                        let cur = el;
+                        while (cur && cur.nodeType === 1) {
+                            if (
+                                cur.hasAttribute('hidden') ||
+                                cur.hasAttribute('inert') ||
+                                (cur.getAttribute('aria-hidden') || '').toLowerCase() === 'true'
+                            ) {
+                                return true;
+                            }
+                            const cs = window.getComputedStyle(cur);
+                            if (!cs) break;
+                            if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse') {
+                                return true;
+                            }
+                            if (parseFloat(cs.opacity) === 0) return true;
+                            if (cs.clip === 'rect(0px, 0px, 0px, 0px)') return true;
+                            if (cs.clipPath && /inset\\(\\s*(?:50|100)%/.test(cs.clipPath)) return true;
+                            if (cur !== el) {
+                                const cr = cur.getBoundingClientRect();
+                                const ov = (cs.overflow || '') + ' ' + (cs.overflowX || '') + ' ' + (cs.overflowY || '');
+                                if (/(?:hidden|clip)/.test(ov)) {
+                                    if (cr.width <= 1 || cr.height <= 1) return true;
+                                    if (r.right <= cr.left || r.left >= cr.right || r.bottom <= cr.top || r.top >= cr.bottom) {
+                                        return true;
+                                    }
+                                }
+                            }
+                            cur = cur.parentElement;
+                        }
+                        return false;
+                    }""",
+                    timeout=2000,
+                )
+                if bool(is_dormant_js):
+                    return True
+            except Exception:
+                pass
+
+        # Real ActiveCdpElement: read-only computed style inspection.
+        cdp_drv = getattr(el, "_driver", None)
+        node_id = getattr(el, "_node_id", None)
+        if cdp_drv is not None and isinstance(node_id, int) and callable(getattr(cdp_drv, "_send", None)):
+            try:
+                style_res = cdp_drv._send("CSS.getComputedStyleForNode", {"nodeId": node_id})
+                styles = {
+                    str(e.get("name", "")).lower(): str(e.get("value", "")).strip().lower()
+                    for e in (style_res.get("computedStyle") or ())
+                    if isinstance(e, dict)
+                }
+                if styles.get("display") == "none" or styles.get("visibility") in ("hidden", "collapse"):
+                    return True
+                if styles.get("opacity") in ("0", "0.0"):
+                    return True
+                if styles.get("clip") == "rect(0px, 0px, 0px, 0px)":
+                    return True
+                if "inset(100%" in styles.get("clip-path", "") or "inset(50%" in styles.get("clip-path", ""):
+                    return True
+            except Exception:
+                pass
+
+        return False
+
     def _should_ignore_dormant_password_gate(self, gate: AccessGateVerdict) -> bool:
         """Handle live FortunaSK false-positive dormant hidden ``<input type="password">``.
 
         Per ``/tmp/ag-main-r21-logged-in-dom.md`` L57-58, normal browsable ``ifortuna.sk``
         pages embed a hidden/modal password input in the DOM. Return ``True`` ONLY when
-        ZERO ``input[type="password"]`` elements are actually visible (fail-closed on any
-        visible login modal/form even if ``div#my-account-app`` remains mounted behind it!).
+        every ``input[type="password"]`` element is genuinely dormant (hidden, disabled,
+        0x0/1x1, offscreen, zero-opacity, or clipped by an ancestor) — ALWAYS fail closed
+        on any genuinely visible interactive login password input or explicit login URL/
+        title/copy/wall gate!
         """
-        if gate.kind != AccessGateKind.LOGIN_REQUIRED:
-            return False
-        if gate.reason not in _FORTUNA_DORMANT_PW_REASONS:
-            return False
-        return not any(el.is_visible() for el in self._driver.query_all('input[type="password"]'))
+        if gate.kind == AccessGateKind.LOGIN_REQUIRED:
+            if gate.reason not in _FORTUNA_DORMANT_PW_REASONS and not gate.reason.startswith("login_wall_modal:"):
+                return False
+            pw_els = self._driver.query_all('input[type="password"]')
+            if not pw_els:
+                return False
+            return all(self._is_password_input_dormant(el) for el in pw_els)
+        if gate.kind == AccessGateKind.NONE and gate.signals.has_login_input:
+            pw_els = self._driver.query_all('input[type="password"]')
+            return all(self._is_password_input_dormant(el) for el in pw_els)
+        return False
 
     def _detect_bookmaker_logged_out(self, body_raw: str) -> Optional[str]:
         # 1. Verified live toast on /user/betslips: <div class="info-card__text f-text-xs">Nie ste prihlásený.</div>
@@ -311,6 +442,11 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
         for el in self._driver.query_all("div#my-account-app"):
             if _has_css_class(el, "w-0"):
                 return "fortuna_header:my_account_app_w0"
+
+        # 2b. Verified live hidden notification hub mount point: div#notification-hub-app.hidden
+        for el in self._driver.query_all("div#notification-hub-app"):
+            if _has_css_class(el, "hidden"):
+                return "fortuna_header:notification_hub_hidden"
 
         # 3. Verified live desktop/mobile login buttons & registration link
         for sel in ("button#login-btn", "button#login-btn-mobile", 'a[href="/registracia"]'):

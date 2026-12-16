@@ -132,6 +132,7 @@ REQUIRED_FILES=(
   "env/readonly-pilot.env.example"
   "env/proxy-7bookmakers.json.example"
   "bin/phaseb-ro-probe"
+  "bin/phaseb-session-probe"
   "bin/vnc-login-profile"
   "bin/logout-profile"
   "bin/check-session"
@@ -414,6 +415,7 @@ run_cmd install -d -m 0750 -o root -g "$RO_GROUP" "$ETC_DIR"
 # 3. Install executable helper scripts and CLIs (immutable to surebet-exec: root:root 0755).
 for script in \
   bin/phaseb-ro-probe \
+  bin/phaseb-session-probe \
   bin/vnc-login-profile \
   bin/logout-profile \
   bin/check-session \

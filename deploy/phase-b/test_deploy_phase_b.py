@@ -863,9 +863,9 @@ class TestKillSwitchCheck(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertIn("KILL-SWITCH LIVE ARMED OK", res.stdout)
 
-            # Exact 11 GiB boundary (8 GiB Guard STOP + 3 GiB Phase B) -> allowed.
-            exact_11g = 11 * 1024 * 1024
-            mem_exact = self._make_meminfo(d, exact_11g, "meminfo_11g")
+            # Exact 12 GiB boundary (8 GiB Guard STOP + 4 GiB Phase B MemoryMax=4G) -> allowed.
+            exact_12g = 12 * 1024 * 1024
+            mem_exact = self._make_meminfo(d, exact_12g, "meminfo_12g")
             res_exact = run_script(
                 KILL_SWITCH_SCRIPT,
                 [
@@ -879,8 +879,8 @@ class TestKillSwitchCheck(unittest.TestCase):
             )
             self.assertEqual(res_exact.returncode, 0, res_exact.stderr)
 
-            # 1 KiB below 11 GiB -> DENIED.
-            mem_just_under = self._make_meminfo(d, exact_11g - 1, "meminfo_under")
+            # 1 KiB below 12 GiB -> DENIED.
+            mem_just_under = self._make_meminfo(d, exact_12g - 1, "meminfo_under")
             res_under = run_script(
                 KILL_SWITCH_SCRIPT,
                 [
@@ -910,19 +910,20 @@ class TestKillSwitchCheck(unittest.TestCase):
             )
             self.assertNotEqual(res_low.returncode, 0)
 
-            # Attempting to weaken PHASE_B_MIN_MEM_AVAILABLE_GIB below 11 -> DENIED.
-            res_weaken = run_script(
-                KILL_SWITCH_SCRIPT,
-                [
-                    "--mode=live",
-                    "--arm-file", str(arm),
-                    "--hw-sentinel", str(hw),
-                    "--meminfo", str(mem),
-                    "--test-expected-uid", uid,
-                ],
-                {"PHASE_B_LIVE_EXECUTION": "1", "PHASE_B_MIN_MEM_AVAILABLE_GIB": "8"},
-            )
-            self.assertNotEqual(res_weaken.returncode, 0)
+            # Attempting to weaken PHASE_B_MIN_MEM_AVAILABLE_GIB below 12 (e.g. 11 or 8) -> DENIED.
+            for bad_min in ("11", "8"):
+                res_weaken = run_script(
+                    KILL_SWITCH_SCRIPT,
+                    [
+                        "--mode=live",
+                        "--arm-file", str(arm),
+                        "--hw-sentinel", str(hw),
+                        "--meminfo", str(mem),
+                        "--test-expected-uid", uid,
+                    ],
+                    {"PHASE_B_LIVE_EXECUTION": "1", "PHASE_B_MIN_MEM_AVAILABLE_GIB": bad_min},
+                )
+                self.assertNotEqual(res_weaken.returncode, 0, f"Should deny PHASE_B_MIN_MEM_AVAILABLE_GIB={bad_min}")
 
     def test_partial_arm_and_tamper_cases_all_denied(self) -> None:
         uid = str(os.getuid())

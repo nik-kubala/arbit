@@ -63,6 +63,7 @@ _PNG_SIGNATURE: bytes = b"\x89PNG\r\n\x1a\n"
 _MAX_PNG_PIXELS: int = 64_000_000  # 64 MP decompression guard
 _MAX_PNG_RAW_BYTES: int = 256 * 1024 * 1024  # 256 MiB raw decompressed guard
 _ACTIVE_LOCK_FILENAME: str = ".active.lock"
+_ACTIVE_LOCK_FILENAMES: tuple[str, ...] = (".active.lock", ".audit.lock")
 _TIMELINE_FILENAME: str = "timeline.jsonl"
 _SUMMARY_FILENAME: str = "attempt.json"
 
@@ -116,6 +117,9 @@ class AuditAction(str, Enum):
     DRY_RUN_HALT = "dry_run_halt"
     ERROR = "error"
 
+    def __str__(self) -> str:
+        return self.value
+
 
 class AttemptStatus(str, Enum):
     """Canonical ``attempt.json`` status values aligned with AG-PILOT-CORE & AG-UI-SESSIONS."""
@@ -127,6 +131,9 @@ class AttemptStatus(str, Enum):
     ABORTED = "ABORTED"
     MANUAL_INTERVENTION_REQUIRED = "MANUAL_INTERVENTION_REQUIRED"
     FAILED = "FAILED"
+
+    def __str__(self) -> str:
+        return self.value
 
 
 VALID_AUDIT_ACTIONS: frozenset[str] = frozenset(action.value for action in AuditAction)
@@ -499,6 +506,19 @@ _SENSITIVE_KEY_EXACT: frozenset[str] = frozenset(
         "cvv",
         "cvc",
         "ssn",
+        "telegram_bot_token",
+        "bot_token",
+        "telegram_token",
+        "telegram_api_token",
+        "rfbauth",
+        "rfb_auth",
+        "rfbpasswd",
+        "rfb_password",
+        "vnc_password",
+        "vnc_pass",
+        "vnc_passwd",
+        "vnc_secret",
+        "vnc_token",
     }
 )
 
@@ -538,6 +558,8 @@ _SENSITIVE_KEY_TOKENS: frozenset[str] = frozenset(
         "cvc",
         "ssn",
         "auth",
+        "rfbauth",
+        "rfbpasswd",
     }
 )
 
@@ -547,6 +569,8 @@ _SECRET_KEY_ALT: str = (
     r"(?:"
     r"set[-_]cookie|cookies?|proxy[-_]authorization|authorization"
     r"|x[-_]api[-_]key|x[-_]auth[-_]token|x[-_]csrf[-_]token|x[-_]xsrf[-_]token"
+    r"|telegram_?bot_?token|bot_?token|telegram_?token|telegram_?api_?token"
+    r"|rfb_?auth|rfb_?passwd|rfb_?password|vnc_?pass(?:word|wd)?|vnc_?secret|vnc_?token"
     r"|access_?token|refresh_?token|id_?token|auth_?token|csrf_?token|xsrf_?token"
     r"|__requestverificationtoken|authenticity_?token"
     r"|session_?id|jsessionid|phpsessid|aspsessionid|cf_clearance|ssid|sid"
@@ -556,7 +580,19 @@ _SECRET_KEY_ALT: str = (
 )
 
 _URL_CREDS_RE: re.Pattern[str] = re.compile(
-    r"\b([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s/?#:<>\"']+):([^\s/?#<>\"']+)@"
+    r"\b([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s/?#<>\"']+)@"
+)
+_TELEGRAM_BOT_API_URL_RE: re.Pattern[str] = re.compile(
+    r"(?i)(https?://api\.telegram\.org/(?:file/)?bot)\d+:[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])"
+)
+_TELEGRAM_BOT_PREFIX_TOKEN_RE: re.Pattern[str] = re.compile(
+    r"(?i)(?<![A-Za-z0-9_-])bot\d+:[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])"
+)
+_TELEGRAM_RAW_TOKEN_RE: re.Pattern[str] = re.compile(
+    r"(?<![A-Za-z0-9_:-])\d{8,15}:[A-Za-z0-9_-]{30,}(?![A-Za-z0-9_-])"
+)
+_RFBAUTH_CLI_RE: re.Pattern[str] = re.compile(
+    r"(?i)(--?rfbauth(?:\s*=\s*|\s+))([^\s\"'<>]+)"
 )
 _JWT_RE: re.Pattern[str] = re.compile(
     r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}={0,2}(?![A-Za-z0-9_=-])"
@@ -619,7 +655,7 @@ _HTML_ATTR_RE: re.Pattern[str] = re.compile(
     r"""([A-Za-z_:][A-Za-z0-9_.:-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|((?:[^\s"'=<>`/]|/(?!>))+)))?"""
 )
 _HTML_DATA_SECRET_ATTR_RE: re.Pattern[str] = re.compile(
-    r"""(?i)\b(data-[A-Za-z0-9_-]*(?:token|secret|auth|csrf|xsrf|password|passwd|pwd|heslo|cookie|session|sid|jwt|apikey|api-key|email|phone|tel|iban|pin|otp|credential)[A-Za-z0-9_-]*\s*=\s*)(?:"[^"]*"|'[^']*'|((?:[^\s"'=<>`/]|/(?!>))+))"""
+    r"""(?i)\b(data-[A-Za-z0-9_-]*(?:token|secret|auth|csrf|xsrf|password|passwd|pwd|heslo|cookie|session|sid|jwt|apikey|api-key|email|phone|tel|iban|pin|otp|credential|rfbauth|rfb-auth|vnc[-_]?pass(?:word|wd)?|bot[-_]?token|telegram[-_]?token)[A-Za-z0-9_-]*\s*=\s*)(?:"[^"]*"|'[^']*'|((?:[^\s"'=<>`/]|/(?!>))+))"""
 )
 
 
@@ -692,8 +728,12 @@ def _is_sensitive_tag_attrs(attrs: dict[str, str], *, check_input_type: bool = F
             "http-equiv",
             "data-name",
             "data-field",
+            "data-test",
             "data-testid",
+            "data-atid",
             "data-qa",
+            "data-cy",
+            "data-e2e",
         ):
             if _is_sensitive_key(attr_val):
                 return True
@@ -737,10 +777,14 @@ def _redact_textarea(match: re.Match[str]) -> str:
 
 
 def sanitize_audit_text(value: str) -> str:
-    """Fail-closed text/URL/log redactor for credentials, cookies, tokens, JWTs, and basic PII."""
+    """Fail-closed text/URL/log redactor for credentials, cookies, tokens, JWTs, Telegram/VNC secrets, and PII."""
     if not isinstance(value, str) or not value:
         return value
     out = _URL_CREDS_RE.sub(r"\1<REDACTED>@", value)
+    out = _TELEGRAM_BOT_API_URL_RE.sub(r"\1<REDACTED_TELEGRAM_TOKEN>", out)
+    out = _TELEGRAM_BOT_PREFIX_TOKEN_RE.sub("<REDACTED_TELEGRAM_TOKEN>", out)
+    out = _TELEGRAM_RAW_TOKEN_RE.sub("<REDACTED_TELEGRAM_TOKEN>", out)
+    out = _RFBAUTH_CLI_RE.sub(r"\1<REDACTED>", out)
     out = _JWT_RE.sub("<REDACTED_JWT>", out)
     out = _AUTH_SCHEME_RE.sub(lambda m: f"{m.group(1)} <REDACTED>", out)
     out = _DOCUMENT_COOKIE_RE.sub(r"\1\2<REDACTED>\2", out)
@@ -1427,7 +1471,10 @@ def _safe_rmtree_no_follow(target: Path, *, audit_root_real: Path) -> int:
 
 
 def is_attempt_active(attempt_dir: Path | str) -> bool:
-    """Return True if ``attempt_dir`` is currently held active in-process or via advisory lock."""
+    """Return True if ``attempt_dir`` is currently held active in-process or via advisory lock.
+
+    Recognizes both ``.active.lock`` (canonical) and ``.audit.lock`` (AG-PILOT-CORE alias).
+    """
     path = Path(attempt_dir)
     if os.path.islink(path) or not path.exists():
         return False
@@ -1439,25 +1486,25 @@ def is_attempt_active(attempt_dir: Path | str) -> bool:
         if resolved in _ACTIVE_ATTEMPT_DIRS:
             return True
 
-    lock_path = resolved / _ACTIVE_LOCK_FILENAME
-    if os.path.islink(lock_path) or not lock_path.exists():
-        return False
-    try:
-        fd = os.open(lock_path, os.O_RDWR | _o_nofollow_flag())
-    except OSError:
-        return False
-    try:
+    for lock_name in _ACTIVE_LOCK_FILENAMES:
+        lock_path = resolved / lock_name
+        if os.path.islink(lock_path) or not lock_path.exists():
+            continue
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
-                return True
-            return False
-        else:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-            return False
-    finally:
-        os.close(fd)
+            fd = os.open(lock_path, os.O_RDWR | _o_nofollow_flag())
+        except OSError:
+            continue
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                    return True
+            else:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+    return False
 
 
 def _attempt_sort_key(attempt_dir: Path) -> tuple[str, str, int, str]:
@@ -1470,9 +1517,15 @@ def _attempt_sort_key(attempt_dir: Path) -> tuple[str, str, int, str]:
         try:
             raw = json.loads(summary_path.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
-                val = raw.get("started_at") or raw.get("started_at_utc") or raw.get("created_at") or ""
-                if isinstance(val, str):
+                val = raw.get("started_at_utc") or raw.get("created_at")
+                if isinstance(val, str) and val:
                     created_iso = val
+                else:
+                    s_val = raw.get("started_at")
+                    if isinstance(s_val, str) and s_val:
+                        created_iso = s_val
+                    elif isinstance(s_val, (int, float)) and not isinstance(s_val, bool) and math.isfinite(float(s_val)):
+                        created_iso = _utc_iso(float(s_val))
         except Exception:
             pass
     try:
@@ -1648,11 +1701,11 @@ class AuditAttemptSummary:
     schema_version: int
     attempt_id: str
     dir_name: str
-    started_at: str
+    started_at: float
     created_at: str
     started_at_utc: str
     updated_at_utc: str
-    finished_at: str | None
+    finished_at: float | None
     finished_at_utc: str | None
     duration_ms: int | None
     date_bratislava: str
@@ -1901,6 +1954,7 @@ class AuditRecorder:
 
         self._started_at_utc: str = _utc_iso(created_ts)
         self._updated_at_utc: str = self._started_at_utc
+        self._finished_ts: float | None = None
         self._finished_at_utc: str | None = None
         self._duration_ms: int | None = None
         self._date_bratislava: str = _bratislava_date(created_ts)
@@ -2094,11 +2148,11 @@ class AuditRecorder:
             schema_version=AUDIT_SCHEMA_VERSION,
             attempt_id=self._attempt_id,
             dir_name=self._dir_name,
-            started_at=self._started_at_utc,
+            started_at=self._created_ts,
             created_at=self._started_at_utc,
             started_at_utc=self._started_at_utc,
             updated_at_utc=self._updated_at_utc,
-            finished_at=self._finished_at_utc,
+            finished_at=self._finished_ts,
             finished_at_utc=self._finished_at_utc,
             duration_ms=self._duration_ms,
             date_bratislava=self._date_bratislava,
@@ -2540,6 +2594,7 @@ class AuditRecorder:
         with self._lock:
             if not self._finished:
                 self._status = resolved_status
+                self._finished_ts = fin_ts
                 self._finished_at_utc = fin_utc
                 self._updated_at_utc = fin_utc
                 self._duration_ms = duration_ms
@@ -2591,16 +2646,53 @@ class AuditRecorder:
 # Forensic Bundle Readers (AG-UI-SESSIONS & AG-PILOT-CORE Viewer Helpers)
 # ---------------------------------------------------------------------------
 
-def _parse_dir_timestamp(dir_name: str) -> tuple[str, str]:
+def _parse_dir_timestamp(dir_name: str) -> tuple[float, str, str]:
     m = _ATTEMPT_DIR_NAME_RE.fullmatch(dir_name)
     if m:
         ts_part = m.group(1)
         try:
             dt = datetime.strptime(ts_part, "%Y%m%d-%H%M%S").replace(tzinfo=timezone.utc)
-            return dt.strftime("%Y-%m-%dT%H:%M:%S.000000Z"), dt.astimezone(BRATISLAVA_TZ).strftime("%Y-%m-%d")
+            return (
+                float(dt.timestamp()),
+                dt.strftime("%Y-%m-%dT%H:%M:%S.000000Z"),
+                dt.astimezone(BRATISLAVA_TZ).strftime("%Y-%m-%d"),
+            )
         except ValueError:
             pass
-    return "", ""
+    return 0.0, "", ""
+
+
+def _parse_timestamp_value(value: Any) -> tuple[float | None, str | None, bool]:
+    """Parse an epoch float/int OR ISO-8601 UTC string into ``(epoch_float, iso_utc, is_invalid)``."""
+    if value is None:
+        return None, None, False
+    if isinstance(value, bool):
+        return None, None, True
+    if isinstance(value, (int, float)):
+        try:
+            fval = float(value)
+        except OverflowError:
+            return None, None, True
+        if not math.isfinite(fval) or fval < 0.0:
+            return None, None, True
+        try:
+            return fval, _utc_iso(fval), False
+        except (OverflowError, OSError, ValueError):
+            return None, None, True
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if not cleaned:
+            return None, None, True
+        try:
+            iso_norm = cleaned[:-1] + "+00:00" if cleaned.endswith(("Z", "z")) else cleaned
+            dt = datetime.fromisoformat(iso_norm)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            epoch = float(dt.timestamp())
+            return epoch, cleaned if cleaned.endswith("Z") else _utc_iso(epoch), False
+        except ValueError:
+            return None, None, True
+    return None, None, True
 
 
 def read_attempt(attempt_dir: Path | str) -> AuditAttemptBundle:
@@ -2645,7 +2737,7 @@ def read_attempt(attempt_dir: Path | str) -> AuditAttemptBundle:
             if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
                 continue
             name = entry.name
-            if name in (_SUMMARY_FILENAME, _TIMELINE_FILENAME, _ACTIVE_LOCK_FILENAME) or name.startswith("."):
+            if name in (_SUMMARY_FILENAME, _TIMELINE_FILENAME, *_ACTIVE_LOCK_FILENAMES) or name.startswith("."):
                 continue
             if SAFE_ARTIFACT_FILENAME_RE.fullmatch(name):
                 artifacts.append(name)
@@ -2668,7 +2760,7 @@ def read_attempt(attempt_dir: Path | str) -> AuditAttemptBundle:
     else:
         warnings.append("attempt_json_missing")
 
-    fallback_iso, fallback_date_ba = _parse_dir_timestamp(dir_real.name)
+    fallback_epoch, fallback_iso, fallback_date_ba = _parse_dir_timestamp(dir_real.name)
     derived_bookmakers: list[str] = []
     derived_tickets: list[str] = []
     for st in steps:
@@ -2714,20 +2806,60 @@ def read_attempt(attempt_dir: Path | str) -> AuditAttemptBundle:
     last_step = steps[-1] if steps else None
     if summary_raw is not None:
         att_id = str(summary_raw.get("attempt_id") or dir_real.name)
-        started_at = str(
+
+        started_epoch_parsed, started_iso_parsed, started_invalid = _parse_timestamp_value(
             summary_raw.get("started_at")
-            or summary_raw.get("started_at_utc")
-            or summary_raw.get("created_at")
-            or fallback_iso
+        )
+        if started_invalid:
+            has_invalid_summary_field = True
+            warnings.append("attempt_json_invalid_field:started_at")
+        iso_fallback_raw = summary_raw.get("started_at_utc") or summary_raw.get("created_at")
+        if started_epoch_parsed is None and iso_fallback_raw is not None:
+            fb_ep, fb_iso, fb_inv = _parse_timestamp_value(iso_fallback_raw)
+            if not fb_inv and fb_ep is not None:
+                started_epoch_parsed = fb_ep
+                started_iso_parsed = fb_iso
+        started_at_epoch = started_epoch_parsed if started_epoch_parsed is not None else fallback_epoch
+        started_at_utc = (
+            str(iso_fallback_raw)
+            if isinstance(iso_fallback_raw, str) and iso_fallback_raw.strip()
+            else (started_iso_parsed or fallback_iso)
         )
         updated_utc = str(
             summary_raw.get("updated_at_utc")
             or (last_step.get("ts_utc") if last_step else None)
-            or started_at
+            or started_at_utc
         )
-        finished_at = summary_raw.get("finished_at") or summary_raw.get("finished_at_utc")
+
+        fin_epoch_parsed, fin_iso_parsed, fin_invalid = _parse_timestamp_value(
+            summary_raw.get("finished_at")
+        )
+        if fin_invalid:
+            has_invalid_summary_field = True
+            warnings.append("attempt_json_invalid_field:finished_at")
+        fin_utc_raw = summary_raw.get("finished_at_utc")
+        if fin_epoch_parsed is None and fin_utc_raw is not None:
+            fb_fin_ep, fb_fin_iso, fb_fin_inv = _parse_timestamp_value(fin_utc_raw)
+            if fb_fin_inv:
+                has_invalid_summary_field = True
+                warnings.append("attempt_json_invalid_field:finished_at_utc")
+            else:
+                fin_epoch_parsed = fb_fin_ep
+                fin_iso_parsed = fb_fin_iso
+        finished_at_epoch = fin_epoch_parsed
+        finished_at_utc = (
+            str(fin_utc_raw)
+            if isinstance(fin_utc_raw, str) and fin_utc_raw.strip() and not fin_invalid
+            else fin_iso_parsed
+        )
+
         duration_ms = _read_int_field(summary_raw, "duration_ms", None, allow_negative=False)
-        date_ba = str(summary_raw.get("date_bratislava") or fallback_date_ba)
+        derived_date_ba = (
+            _bratislava_date(started_at_epoch)
+            if started_at_epoch > 0.0
+            else fallback_date_ba
+        )
+        date_ba = str(summary_raw.get("date_bratislava") or derived_date_ba)
         mode = str(summary_raw.get("mode") or ("DRY_RUN" if summary_raw.get("dry_run", True) else "LIVE"))
         dry_run = bool(summary_raw.get("dry_run", mode == "DRY_RUN"))
         status = str(summary_raw.get("status") or AttemptStatus.IN_PROGRESS.value)
@@ -2798,11 +2930,15 @@ def read_attempt(attempt_dir: Path | str) -> AuditAttemptBundle:
         schema_ver = parsed_schema_ver if parsed_schema_ver else AUDIT_SCHEMA_VERSION
     else:
         att_id = dir_real.name
-        started_at = (steps[0].get("ts_utc") if steps else None) or fallback_iso
-        updated_utc = (last_step.get("ts_utc") if last_step else None) or started_at
-        finished_at = None
+        first_step_ts = steps[0].get("ts_utc") if steps else None
+        st_ep, st_iso, _st_inv = _parse_timestamp_value(first_step_ts)
+        started_at_epoch = st_ep if st_ep is not None else fallback_epoch
+        started_at_utc = st_iso or fallback_iso
+        updated_utc = (last_step.get("ts_utc") if last_step else None) or started_at_utc
+        finished_at_epoch = None
+        finished_at_utc = None
         duration_ms = None
-        date_ba = fallback_date_ba
+        date_ba = _bratislava_date(started_at_epoch) if started_at_epoch > 0.0 else fallback_date_ba
         mode = "DRY_RUN"
         dry_run = True
         status = AttemptStatus.IN_PROGRESS.value
@@ -2840,7 +2976,7 @@ def read_attempt(attempt_dir: Path | str) -> AuditAttemptBundle:
 
     is_partial = (
         status == AttemptStatus.IN_PROGRESS.value
-        or finished_at is None
+        or finished_at_epoch is None
         or corrupt_lines > 0
         or summary_raw is None
         or has_invalid_summary_field
@@ -2850,12 +2986,12 @@ def read_attempt(attempt_dir: Path | str) -> AuditAttemptBundle:
         schema_version=schema_ver,
         attempt_id=att_id,
         dir_name=dir_real.name,
-        started_at=started_at,
-        created_at=started_at,
-        started_at_utc=started_at,
+        started_at=started_at_epoch,
+        created_at=started_at_utc,
+        started_at_utc=started_at_utc,
         updated_at_utc=updated_utc,
-        finished_at=finished_at if isinstance(finished_at, str) else None,
-        finished_at_utc=finished_at if isinstance(finished_at, str) else None,
+        finished_at=finished_at_epoch,
+        finished_at_utc=finished_at_utc,
         duration_ms=duration_ms,
         date_bratislava=date_ba,
         mode=mode,

@@ -271,9 +271,15 @@ class TestPermissionsAndLayout(unittest.TestCase):
             self.assertRegex(step.marked_screenshot or "", SAFE_PNG_FILENAME_RE)
             self.assertRegex(step.dom_snapshot or "", SAFE_DOM_FILENAME_RE)
 
-            # Locked #16 attempt.json fields + Europe/Bratislava timezone check.
+            # Locked #16 + #42 attempt.json fields + Europe/Bratislava timezone check.
             attempt_json = json.loads((rec.attempt_dir / "attempt.json").read_text(encoding="utf-8"))
             self.assertEqual(attempt_json["attempt_id"], rec.attempt_dir.name)
+            self.assertIsInstance(attempt_json["started_at"], float)
+            self.assertAlmostEqual(attempt_json["started_at"], 1797463800.0, places=3)
+            self.assertIsInstance(attempt_json["finished_at"], float)
+            self.assertAlmostEqual(attempt_json["finished_at"], 1797463802.5, places=3)
+            self.assertEqual(attempt_json["started_at_utc"], "2026-12-16T23:30:00.000000Z")
+            self.assertEqual(attempt_json["finished_at_utc"], "2026-12-16T23:30:02.500000Z")
             self.assertEqual(attempt_json["date_bratislava"], "2026-12-17")
             self.assertEqual(attempt_json["mode"], "DRY_RUN")
             self.assertTrue(attempt_json["dry_run"])
@@ -314,6 +320,15 @@ class TestPermissionsAndLayout(unittest.TestCase):
 
 
 class TestActionsAndTimeline(unittest.TestCase):
+    def test_enum_str_returns_value_on_python_311_plus(self) -> None:
+        # [P0-4] Python 3.11+ str(Enum) must return exact .value, never 'ClassName.MEMBER'.
+        for action in AuditAction:
+            self.assertEqual(str(action), action.value)
+            self.assertEqual(f"{action}", action.value)
+        for status in AttemptStatus:
+            self.assertEqual(str(status), status.value)
+            self.assertEqual(f"{status}", status.value)
+
     def test_all_valid_actions_and_exact_timeline_schema(self) -> None:
         expected_actions = [
             "open_match",
@@ -913,6 +928,99 @@ JWT: {jwt_sample}
         j2 = sanitize_audit_text(f"val {jwt_pad} ok")
         self.assertEqual(j2, "val <REDACTED_JWT> ok")
 
+    def test_p0_3_telegram_bot_tokens_and_vnc_secrets_redacted(self) -> None:
+        tg_secret_half = "AAH0123456789abcdefGHIJKLMNOPQRSTUV"
+        tg_bot_id = "987654321"
+        tg_raw_token = f"{tg_bot_id}:{tg_secret_half}"
+        tg_short_secret = "AAH0123456789abcdefGH"
+
+        text_in = (
+            f"api=https://api.telegram.org/bot{tg_raw_token}/sendMessage "
+            f"file=https://api.telegram.org/file/bot{tg_raw_token}/photo.png "
+            f"pref=bot{tg_bot_id}:{tg_short_secret} "
+            f"raw={tg_raw_token} "
+            f"TELEGRAM_BOT_TOKEN=tg_env_secret_1 "
+            f"bot_token=tg_env_secret_2 "
+            f"telegram_token=tg_env_secret_3 "
+            f"rfbauth=/var/lib/surebet/vnc_secret_file "
+            f"x11vnc -rfbauth /run/surebet/vnc_cli_secret -localhost "
+            f"vnc_password=VncSuperSecret99! "
+            f"ts=2026-12-16T13:19:35Z host=127.0.0.1:5999 ticket=FT20261216000001"
+        )
+        redacted_text = sanitize_audit_text(text_in)
+        for canary in (
+            tg_secret_half,
+            tg_bot_id,
+            tg_short_secret,
+            "tg_env_secret_1",
+            "tg_env_secret_2",
+            "tg_env_secret_3",
+            "vnc_secret_file",
+            "vnc_cli_secret",
+            "VncSuperSecret99!",
+        ):
+            self.assertNotIn(canary, redacted_text, f"Leaked {canary!r} in text")
+
+        # Benign timestamps, host:ports, and ticket IDs must NOT be mangled.
+        self.assertIn("2026-12-16T13:19:35Z", redacted_text)
+        self.assertIn("127.0.0.1:5999", redacted_text)
+        self.assertIn("FT20261216000001", redacted_text)
+
+        # DOM + meta redaction across all 5 sensitive keys while preserving benign vnc_url.
+        dom_in = (
+            f'<div data-rfbauth="dom_rfb_sec" data-vnc-password="dom_vnc_sec">'
+            f'<a href="https://api.telegram.org/bot{tg_raw_token}/getMe">tg</a>'
+            f'<input type="text" name="vnc_password" value="dom_vnc_input_sec">'
+            f'<input type="text" name="telegram_bot_token" value="dom_tg_input_sec">'
+            f"</div>"
+        )
+        dom_out, _ = sanitize_dom_html(dom_in)
+        for canary in (tg_secret_half, tg_bot_id, "dom_rfb_sec", "dom_vnc_sec", "dom_vnc_input_sec", "dom_tg_input_sec"):
+            self.assertNotIn(canary, dom_out, f"Leaked {canary!r} in DOM")
+
+        meta_out = sanitize_audit_meta(
+            {
+                "telegram_bot_token": "m_tg_1",
+                "bot_token": "m_tg_2",
+                "telegram_token": "m_tg_3",
+                "rfbauth": "m_rfb_1",
+                "vnc_password": "m_vnc_1",
+                "vnc_url": "vnc://127.0.0.1:5999",
+                "vnc_login_active": True,
+                "embedded_note": f"notify {tg_raw_token}",
+            }
+        )
+        for k in ("telegram_bot_token", "bot_token", "telegram_token", "rfbauth", "vnc_password"):
+            self.assertEqual(meta_out[k], "<REDACTED>")
+        self.assertEqual(meta_out["vnc_url"], "vnc://127.0.0.1:5999")
+        self.assertTrue(meta_out["vnc_login_active"])
+        self.assertNotIn(tg_secret_half, meta_out["embedded_note"])
+
+    def test_p1_3_data_test_data_atid_inputs_and_colonless_url_userinfo(self) -> None:
+        html_in = (
+            '<input type="text" data-test="user-password" value="LeakPass1">'
+            '<input type="hidden" data-atid="csrf-token" value="LeakCsrf1">'
+            '<input type="text" data-test="betslip-payin-input" value="15">'
+            '<input type="text" data-atid="te-simple-stake-input" value="15">'
+        )
+        html_out, _ = sanitize_dom_html(html_in)
+        self.assertNotIn("LeakPass1", html_out)
+        self.assertNotIn("LeakCsrf1", html_out)
+        self.assertIn('data-test="user-password" value="<REDACTED>"', html_out)
+        self.assertIn('data-atid="csrf-token" value="<REDACTED>"', html_out)
+        # Benign FortunaSK & NikeSK stake inputs preserved.
+        self.assertIn('data-test="betslip-payin-input" value="15"', html_out)
+        self.assertIn('data-atid="te-simple-stake-input" value="15"', html_out)
+
+        # Colonless URL userinfo (proxy token / single-token basic auth).
+        u1 = sanitize_audit_text("http://secret_proxy_token@10.0.0.1:8080/path")
+        self.assertEqual(u1, "http://<REDACTED>@10.0.0.1:8080/path")
+        self.assertNotIn("secret_proxy_token", u1)
+
+        u2 = sanitize_audit_text("socks5://onlytoken123@proxy.internal:1080/x")
+        self.assertEqual(u2, "socks5://<REDACTED>@proxy.internal:1080/x")
+        self.assertNotIn("onlytoken123", u2)
+
 
 class TestRetentionPruning(unittest.TestCase):
     def test_prune_by_count_preserves_non_audit_files_and_symlinks(self) -> None:
@@ -1078,6 +1186,39 @@ class TestRetentionPruning(unittest.TestCase):
             # Once child exits, stale .active.lock does NOT permanently block pruning.
             self.assertFalse(is_attempt_active(active_rec.attempt_dir))
 
+            # [P1-4(d)] Also recognize .audit.lock alias cross-process lock.
+            alias_lock_path = active_rec.attempt_dir / ".audit.lock"
+            with subprocess.Popen(
+                [
+                    sys.executable,
+                    "-c",
+                    (
+                        "import fcntl, sys; "
+                        "f = open(sys.argv[1], 'w'); "
+                        "fcntl.flock(f.fileno(), fcntl.LOCK_EX); "
+                        "print('LOCKED', flush=True); "
+                        "sys.stdin.readline()"
+                    ),
+                    str(alias_lock_path),
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                text=True,
+            ) as proc2:
+                try:
+                    assert proc2.stdout is not None
+                    self.assertEqual(proc2.stdout.readline().strip(), "LOCKED")
+                    self.assertTrue(is_attempt_active(active_rec.attempt_dir))
+                    rep_alias = prune_audit_root(root, max_attempts=1, max_total_bytes=100)
+                    self.assertIn(active_rec.dir_name, rep_alias.skipped_active)
+                    self.assertTrue(active_rec.attempt_dir.is_dir())
+                finally:
+                    if proc2.stdin is not None:
+                        proc2.stdin.write("\n")
+                        proc2.stdin.flush()
+                    proc2.wait(timeout=5)
+            self.assertFalse(is_attempt_active(active_rec.attempt_dir))
+
 
 class TestCrashAndPartialReadability(unittest.TestCase):
     def test_unfinished_attempt_and_corrupt_trailing_timeline_line_readable(self) -> None:
@@ -1168,6 +1309,57 @@ class TestCrashAndPartialReadability(unittest.TestCase):
                 "guaranteed_net_profit_cents",
             ):
                 self.assertIn(f"attempt_json_invalid_field:{field_name}", bundle.warnings)
+
+    def test_p1_4d_read_attempt_accepts_both_float_and_iso_timestamps(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            # 1. Float-only attempt.json (AG-PILOT-CORE pilot_audit.py style).
+            rec1 = AuditRecorder(audit_root=td, attempt_id="ts_float", created_at=1797463800.0)
+            rec1.finish(finished_at=1797463805.5)
+            raw1 = json.loads(rec1.summary_path.read_text(encoding="utf-8"))
+            raw1.pop("started_at_utc", None)
+            raw1.pop("finished_at_utc", None)
+            raw1.pop("created_at", None)
+            rec1.summary_path.write_text(json.dumps(raw1), encoding="utf-8")
+
+            b1 = read_attempt(rec1.attempt_dir)
+            self.assertFalse(b1.is_partial)
+            self.assertAlmostEqual(b1.summary.started_at, 1797463800.0, places=3)
+            self.assertAlmostEqual(b1.summary.finished_at or 0.0, 1797463805.5, places=3)
+            self.assertEqual(b1.summary.started_at_utc, "2026-12-16T23:30:00.000000Z")
+            self.assertEqual(b1.summary.finished_at_utc, "2026-12-16T23:30:05.500000Z")
+
+            # 2. ISO-string-only attempt.json (legacy style).
+            rec2 = AuditRecorder(audit_root=td, attempt_id="ts_iso", created_at=1797463900.0)
+            rec2.finish(finished_at=1797463903.25)
+            raw2 = json.loads(rec2.summary_path.read_text(encoding="utf-8"))
+            raw2["started_at"] = "2026-12-16T23:31:40.000000Z"
+            raw2["finished_at"] = "2026-12-16T23:31:43.250000Z"
+            raw2.pop("started_at_utc", None)
+            raw2.pop("finished_at_utc", None)
+            rec2.summary_path.write_text(json.dumps(raw2), encoding="utf-8")
+
+            b2 = read_attempt(rec2.attempt_dir)
+            self.assertFalse(b2.is_partial)
+            self.assertAlmostEqual(b2.summary.started_at, 1797463900.0, places=3)
+            self.assertAlmostEqual(b2.summary.finished_at or 0.0, 1797463903.25, places=3)
+            self.assertEqual(b2.summary.started_at_utc, "2026-12-16T23:31:40.000000Z")
+            self.assertEqual(b2.summary.finished_at_utc, "2026-12-16T23:31:43.250000Z")
+
+            # 3. Invalid started_at / finished_at falls back cleanly with warnings.
+            rec3 = AuditRecorder(audit_root=td, attempt_id="ts_bad", created_at=1797464000.0)
+            rec3.finish(finished_at=1797464001.0)
+            raw3 = json.loads(rec3.summary_path.read_text(encoding="utf-8"))
+            raw3["started_at"] = "not-a-date"
+            raw3["finished_at"] = True
+            raw3.pop("finished_at_utc", None)
+            rec3.summary_path.write_text(json.dumps(raw3), encoding="utf-8")
+
+            b3 = read_attempt(rec3.attempt_dir)
+            self.assertTrue(b3.is_partial)
+            self.assertIn("attempt_json_invalid_field:started_at", b3.warnings)
+            self.assertIn("attempt_json_invalid_field:finished_at", b3.warnings)
+            self.assertIsInstance(b3.summary.started_at, float)
+            self.assertIsNone(b3.summary.finished_at)
 
 
 if __name__ == "__main__":
