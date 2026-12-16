@@ -60,11 +60,44 @@ class Report:
                 "unsupported": dict(self.unsupported.most_common(top))}
 
 
+_EVENT_POS_FIELDS = (
+    "id", "sport", "league", "home", "away", "start", "markets", "live", "score",
+    "clock", "competition_id", "start_real", "squad", "refs", "members",
+    "canonical_id", "orient", "identity_source", "identity_proof",
+    "identity_conflict", "participant_ids", "identity_extra_refs",
+    "identity_extra_headers", "native_start", "esport_game", "registry_revision",
+)
+_EVENT_POS_OK = tuple(getattr(Event, "__dataclass_fields__", ())) == _EVENT_POS_FIELDS
+
+
+def _make_event(fx: Fixture, meta: tuple, markets, id_src: tuple[str, str]) -> Event:
+    eid, start, extra_refs, id_conflict, egame = meta
+    refs = dict(fx.refs) if fx.refs else {}
+    if _EVENT_POS_OK:
+        return Event(
+            eid, fx.sport, fx.competition, fx.home, fx.away, start, markets,
+            fx.live, fx.score, fx.clock, fx.competition_id, True, fx.squad,
+            refs, [], None, {}, id_src, None, id_conflict, fx.participant_ids,
+            extra_refs, fx.identity_extra_headers, fx.start, egame, None,
+        )
+    return Event(
+        id=eid, sport=fx.sport, league=fx.competition, home=fx.home, away=fx.away,
+        start=start, markets=markets, native_start=fx.start, live=fx.live,
+        score=fx.score, clock=fx.clock, competition_id=fx.competition_id,
+        refs=refs, squad=fx.squad, start_real=True, identity_source=id_src,
+        participant_ids=fx.participant_ids, identity_extra_refs=extra_refs,
+        identity_extra_headers=fx.identity_extra_headers,
+        identity_conflict=id_conflict, esport_game=egame,
+    )
+
+
 def _fixture_reason(fx: Fixture, now: float) -> str | None:
-    if is_srl_fixture(fx):
-        return "srl_excluded"
-    if isinstance(fx.extra, dict) and fx.extra.get("reschedule_pending") is True:
-        return "reschedule_pending"
+    fx_extra = fx.extra
+    if fx_extra:
+        if is_srl_fixture(fx):
+            return "srl_excluded"
+        if isinstance(fx_extra, dict) and fx_extra.get("reschedule_pending") is True:
+            return "reschedule_pending"
     if fx.status != OPEN:
         return f"fixture_{fx.status}"
     if not fx.sport:
@@ -89,12 +122,19 @@ def _classify(fx: Fixture, m: Market) -> tuple[str | None, str | None, str | Non
 def _availability_at(fx: Fixture, m: Market, now: float) -> tuple[str | None, float | None]:
     if m.status != OPEN:
         return f"market_{m.status}", None
-    if m.extra and market_min_multiple(m) > 1:
-        return "combo_only", None
+    me = m.extra
+    if me:
+        if type(me) is dict:
+            mv = me.get("min_multiple")
+            if mv is not None and mv != 1 and market_min_multiple(m) > 1:
+                return "combo_only", None
+        elif market_min_multiple(m) > 1:
+            return "combo_only", None
     mc = m.confirmed_at
     if type(mc) is float and 0.0 < mc < inf:
         at = mc
-    elif mc is None and not m.extra and not fx.extra:
+    elif mc is None and not fx.extra and (
+            not me or (type(me) is dict and me.get("confirmed_by_fixture") is True and me.get("unconfirmed") is not True)):
         fx_ca = fx.confirmed_at
         if type(fx_ca) is float and 0.0 < fx_ca < inf:
             at = fx_ca
@@ -113,11 +153,13 @@ def _availability_at(fx: Fixture, m: Market, now: float) -> tuple[str | None, fl
     has_offered = False
     has_single = False
     for s in m.selections:
-        if s.offered and s.role:
-            has_offered = True
-            if not s.extra or selection_min_multiple(s) <= 1:
-                has_single = True
-                break
+        if (s.status == OPEN and s.price is not None) if type(s) is Selection else s.offered:
+            if s.role:
+                has_offered = True
+                se = s.extra
+                if not se or (type(se) is dict and ((sv := se.get("min_multiple")) is None or sv == 1)) or selection_min_multiple(s) <= 1:
+                    has_single = True
+                    break
     if not has_offered:
         return "no_offered_selection", at
     if not has_single:
@@ -169,9 +211,9 @@ def _same_classification(before: tuple[Market, ...], after: tuple[Market, ...]) 
     for a, b in zip(before, after):
         if a is b:
             continue
-        if a.semantics is not b.semantics:
+        if a.semantics is not b.semantics and a.semantics != b.semantics:
             return False
-        if a.semantics is None and (a.type_id is not b.type_id or a.name is not b.name or a.note is not b.note):
+        if a.semantics is None and (a.type_id != b.type_id or a.name != b.name or a.note != b.note):
             return False
     return True
 
@@ -272,48 +314,100 @@ class _Export:
     quotes: int
     combo_filtered: bool
     meta: tuple[str, datetime, tuple, bool, str | None]
+    slot_map: tuple[tuple[int, str, str | None], ...] | None = None
+    id_src: tuple[str, str] | None = None
 
 
 _Memo = dict[str, _Static | _Export]
 
 
+def _retime_markets(old: _Export, deadline: float | None) -> SnapshotMarkets:
+    """Posunie deadline na novej nemennnej `SnapshotMarkets` bez zbytočnej alokácie `_Export`."""
+    m = old.markets
+    if m.deadlines == (deadline,):
+        return m
+    nm = m.retime(deadline)
+    old.markets = nm
+    old.deadline = deadline
+    return nm
+
+
 def _retime(old: _Export, deadline: float | None) -> _Export:
-    if old.deadline == deadline:
-        return old
-    return _Export(old.static, old.bookmaker, old.fixture, old.source, old.token, old.at,
-                   deadline, old.revision, old.markets.retime(deadline), old.until,
-                   old.rejections, old.role_less, old.exported, old.quotes, old.combo_filtered, old.meta)
+    _retime_markets(old, deadline)
+    return old
 
 
 def _reconfirm(old: _Export, fx: Fixture, st: _Static, now: float, deadline, revision,
-               meta: tuple | None = None) -> _Export | None:
-    # Iba úplný blok. Po vynechaní trhu by jeho index nemusel zodpovedať starému riadku.
-    if (old.rejections or old.role_less or old.combo_filtered or old.fixture.url != fx.url
-            or old.static.supported is not st.supported):
+               meta: tuple | None = None) -> tuple[_Export, Event] | None:
+    """Inkrementálne obnoví časy (`reconfirm`) alebo vymení iba zmenené trhy (`SnapshotMarkets.native`).
+
+    Podporuje čisté zápasy aj zápasy s nezmenenou množinou vyradených trhov (`slot_map`).
+    Ak sa zmení dostupnosť alebo vyradenie ľubovoľného trhu, vráti `None` a `_event` prepočíta celý zápas.
+    """
+    if (old.role_less or old.combo_filtered or old.static.supported is not st.supported
+            or not old.markets.single):
         return None
-    updates, ends = [], []
+    has_rej = bool(old.rejections)
+    slot_map = old.slot_map
+    if has_rej and slot_map is None:
+        return None
+    old_data = old.markets._data
+    can_patch = len(old_data) == old.exported
+    same_url = old.fixture.url == fx.url
+    reconfirm_ok = same_url
+    updates: list[float] = []
+    ends: list[float] = []
     old_markets = old.fixture.markets
     fx_markets = fx.markets
     fx_max_age = fx.max_age
     fx_extra = fx.extra
     fx_ca = fx.confirmed_at
-    fx_ca_valid = (type(fx_ca) is float and 0.0 < fx_ca < inf) or (type(fx_ca) is int and fx_ca > 0)
-    fx_ca_f = float(fx_ca) if fx_ca_valid else None
+    if type(fx_ca) is float and 0.0 < fx_ca < inf:
+        fx_ca_f: float | None = fx_ca
+    elif type(fx_ca) is int and fx_ca > 0:
+        fx_ca_f = float(fx_ca)
+    else:
+        fx_ca_f = None
     limit_ahead = now + CLOCK_AHEAD_SEC
     min_end = inf
-    for i, _ in st.supported:
+    rejected_until = inf
+    rows: dict | None = None
+    quotes = 0
+    slot_idx = 0
+    items = slot_map if has_rej else st.supported
+    for item in items:
+        if has_rej:
+            i, key, old_rej = item
+        else:
+            i, key = item
+            old_rej = None
         before, m = old_markets[i], fx_markets[i]
-        if (type(m.selections) is not tuple or before.selections is not m.selections
-                or before.id != m.id or m.status != OPEN or (m.extra and market_min_multiple(m) > 1)):
+        if old_rej is not None:
+            if before is m and old_rej.startswith("market_"):
+                continue
+            why, at = _availability_at(fx, m, now)
+            if why != old_rej:
+                return None
+            if at is not None:
+                r_end = at + (m.max_age or fx_max_age)
+                if r_end < rejected_until:
+                    rejected_until = r_end
+            continue
+        if m.status != OPEN:
             return None
-        # Obsah extra nie je zmrazený spolu s výberom.
-        for s in m.selections:
-            if type(s) is not Selection or (s.extra and selection_min_multiple(s) > 1):
+        me = m.extra
+        if me:
+            if type(me) is dict:
+                mv = me.get("min_multiple")
+                if mv is not None and mv != 1 and market_min_multiple(m) > 1:
+                    return None
+            elif market_min_multiple(m) > 1:
                 return None
         mc = m.confirmed_at
         if type(mc) is float and 0.0 < mc < inf:
             at = mc
-        elif mc is None and not m.extra and not fx_extra:
+        elif mc is None and not fx_extra and (
+                not me or (type(me) is dict and me.get("confirmed_by_fixture") is True and me.get("unconfirmed") is not True)):
             at = fx_ca_f
         else:
             at, _ = market_confirmed_at(fx, m)
@@ -322,25 +416,108 @@ def _reconfirm(old: _Export, fx: Fixture, st: _Static, now: float, deadline, rev
         end = at + (m.max_age or fx_max_age)
         if now > end:
             return None
+        if type(m.selections) is tuple and before.selections is m.selections and before.id == m.id:
+            # Obsah extra nie je zmrazený spolu s výberom.
+            for s in m.selections:
+                if type(s) is not Selection:
+                    return None
+                se = s.extra
+                if se:
+                    if type(se) is dict:
+                        sv = se.get("min_multiple")
+                        if sv is not None and sv != 1 and selection_min_multiple(s) > 1:
+                            return None
+                    elif selection_min_multiple(s) > 1:
+                        return None
+            if rows is not None:
+                old_r = old_data[key]
+                rows[key] = old_r
+                quotes += len(old_r)
+        else:
+            if not can_patch or m.semantics.family in INTERVAL:
+                return None
+            if rows is None:
+                reconfirm_ok = False
+                rows = {}
+                if has_rej:
+                    for pi, pkey, prej in slot_map:
+                        if pi == i:
+                            break
+                        if prej is None:
+                            old_r = old_data[pkey]
+                            rows[pkey] = old_r
+                            quotes += len(old_r)
+                else:
+                    for _, pkey in st.supported[:slot_idx]:
+                        old_r = old_data[pkey]
+                        rows[pkey] = old_r
+                        quotes += len(old_r)
+            outcomes = []
+            mid = m.id
+            for s in m.selections:
+                if type(s) is Selection:
+                    if s.status != OPEN or s.price is None:
+                        continue
+                elif not s.offered:
+                    continue
+                se = s.extra
+                if se:
+                    if type(se) is dict:
+                        sv = se.get("min_multiple")
+                        if sv is not None and sv != 1 and selection_min_multiple(s) > 1:
+                            return None
+                    elif selection_min_multiple(s) > 1:
+                        return None
+                sr = s.role
+                if not sr:
+                    return None
+                outcomes.append((sr, s.price, slot_idx, mid, s.id))
+            if not outcomes:
+                return None
+            rows[key] = tuple(outcomes)
+            quotes += len(outcomes)
         if end < min_end:
             min_end = end
         updates.append(at)
         ends.append(end)
+        slot_idx += 1
+    if slot_idx == 0:
+        return None
     if meta is None:
         old_fx = old.fixture
-        if (old_fx.sport == fx.sport and old_fx.start == fx.start and old_fx.refs == fx.refs
-                and old_fx.extra == fx.extra and old_fx.identity_extra_refs == fx.identity_extra_refs
-                and old_fx.identity_conflict == fx.identity_conflict and old_fx.competition == fx.competition):
+        if (old_fx.sport == fx.sport and old_fx.start == fx.start
+                and (old_fx.refs is fx.refs or old_fx.refs == fx.refs)
+                and (old_fx.extra is fx.extra or old_fx.extra == fx.extra)
+                and old_fx.identity_extra_refs == fx.identity_extra_refs
+                and old_fx.identity_conflict == fx.identity_conflict
+                and old_fx.competition == fx.competition):
             meta = old.meta
         else:
             meta = _event_header_meta(fx, old.bookmaker)
             if meta is None:
                 return None
-    key = (old.bookmaker, old.source, fx.id, old.token, revision)
-    view = old.markets.reconfirm(deadline, key, tuple(ends), tuple(updates))
-    return _Export(st, old.bookmaker, fx, old.source, old.token, now, deadline, revision,
-                   view, min_end, old.rejections, old.role_less, old.exported, old.quotes,
-                   old.combo_filtered, meta)
+    rev_key = (old.bookmaker, old.source, fx.id, old.token, revision)
+    if reconfirm_ok:
+        view = old.markets.reconfirm(deadline, rev_key, tuple(ends), tuple(updates))
+        out_quotes = old.quotes
+    else:
+        if rows is None:
+            if not can_patch:
+                return None
+            rows = old_data
+            out_quotes = old.quotes
+        else:
+            out_quotes = quotes
+        view = SnapshotMarkets.native(
+            rows, deadline, rev_key, tuple(ends), tuple(updates),
+            meta=(old.bookmaker, fx.url, fx.id, old.source, old.token))
+    until = min_end if min_end < rejected_until else rejected_until
+    id_src = old.id_src if old.id_src is not None else (old.bookmaker, old.source)
+    ev = _make_event(fx, meta, view, id_src)
+    exp = _Export(st, old.bookmaker, fx, old.source, old.token, now, deadline, revision,
+                  view, until, old.rejections, old.role_less, old.exported, out_quotes,
+                  old.combo_filtered, meta, slot_map, id_src)
+    return exp, ev
 
 
 def _event(fx: Fixture, source: str, bookmaker: str, now: float, rep: Report,
@@ -360,7 +537,40 @@ def _event(fx: Fixture, source: str, bookmaker: str, now: float, rep: Report,
             rep.unmapped_sports[fx.sport_raw] += 1
         return None
     previous = cache[0].get(fx.id) if cache else None
-    old = previous if isinstance(previous, _Export) else None
+    old = previous if type(previous) is _Export else None
+    # Store nahrádza nemenné Fixture aj pri obyčajnom confirmed. Zložené zápasy
+    # majú viac nezávislých deadline a tokenov, preto vždy prejdú celou cestou.
+    compact = cache is not None and revision is not None and token is not None and not fx.live and not origin
+    if (compact and old is not None and old.fixture is fx and old.revision == revision
+            and old.bookmaker == bookmaker and old.source == source and old.token == token
+            and old.at <= now <= old.until):
+        st = old.static
+        if st.rejections:
+            mr = rep.market_rejections
+            for k, v in st.rejections:
+                mr[k] += v
+        if st.unclassified:
+            uc = rep.unclassified
+            for k, v in st.unclassified:
+                uc[k] += v
+        if st.unsupported:
+            us = rep.unsupported
+            for k, v in st.unsupported:
+                us[k] += v
+        if old.rejections:
+            mr = rep.market_rejections
+            for k, v in old.rejections:
+                mr[k] += v
+        if old.role_less:
+            rl = rep.role_less
+            for k, v in old.role_less:
+                rl[k] += v
+        rep.markets_exported += old.exported
+        rep.quotes += old.quotes
+        cache[1][fx.id] = old
+        markets = _retime_markets(old, deadline)
+        id_src = old.id_src if old.id_src is not None else (bookmaker, source)
+        return _make_event(fx, old.meta, markets, id_src)
     st = _static(fx, old.static if old else previous)
     if cache:
         cache[1][fx.id] = st  # aj neexportovateľné zápasy si ponechajú klasifikáciu
@@ -376,48 +586,40 @@ def _event(fx: Fixture, source: str, bookmaker: str, now: float, rep: Report,
         us = rep.unsupported
         for k, v in st.unsupported:
             us[k] += v
-    # Store nahrádza nemenné Fixture aj pri obyčajnom confirmed. Zložené zápasy
-    # majú viac nezávislých deadline a tokenov, preto vždy prejdú celou cestou.
-    compact = cache is not None and revision is not None and token is not None and not fx.live and not origin
-    hit = None
-    if compact and old and old.bookmaker == bookmaker and old.source == source and old.token == token:
-        if old.fixture is fx and old.revision == revision and old.at <= now <= old.until:
-            hit = _retime(old, deadline)
-        elif old.revision != revision:
-            hit = _reconfirm(old, fx, st, now, deadline, revision)
-    if hit:
-        cache[1][fx.id] = hit
-        if hit.rejections:
-            mr = rep.market_rejections
-            for k, v in hit.rejections:
-                mr[k] += v
-        if hit.role_less:
-            rl = rep.role_less
-            for k, v in hit.role_less:
-                rl[k] += v
-        rep.markets_exported += hit.exported
-        rep.quotes += hit.quotes
-        eid, start, extra_refs, id_conflict, egame = hit.meta
-        return Event(id=eid, sport=fx.sport, league=fx.competition, home=fx.home, away=fx.away,
-                     start=start, markets=hit.markets, native_start=fx.start, live=fx.live,
-                     score=fx.score, clock=fx.clock, competition_id=fx.competition_id,
-                     refs=dict(fx.refs) if fx.refs else {}, squad=fx.squad, start_real=True,
-                     identity_source=(bookmaker, source), participant_ids=fx.participant_ids,
-                     identity_extra_refs=extra_refs,
-                     identity_extra_headers=fx.identity_extra_headers,
-                     identity_conflict=id_conflict, esport_game=egame)
-    meta = _event_header_meta(fx, bookmaker)
+    if (compact and old is not None and old.revision != revision
+            and old.bookmaker == bookmaker and old.source == source and old.token == token):
+        patched = _reconfirm(old, fx, st, now, deadline, revision)
+        if patched is not None:
+            hit, ev = patched
+            cache[1][fx.id] = hit
+            if hit.rejections:
+                mr = rep.market_rejections
+                for k, v in hit.rejections:
+                    mr[k] += v
+            if hit.role_less:
+                rl = rep.role_less
+                for k, v in hit.role_less:
+                    rl[k] += v
+            rep.markets_exported += hit.exported
+            rep.quotes += hit.quotes
+            return ev
+    meta = None
+    if old is not None and old.bookmaker == bookmaker:
+        old_fx = old.fixture
+        if (old_fx.sport == fx.sport and old_fx.start == fx.start
+                and (old_fx.refs is fx.refs or old_fx.refs == fx.refs)
+                and (old_fx.extra is fx.extra or old_fx.extra == fx.extra)
+                and old_fx.identity_extra_refs == fx.identity_extra_refs
+                and old_fx.identity_conflict == fx.identity_conflict
+                and old_fx.competition == fx.competition):
+            meta = old.meta
+    if meta is None:
+        meta = _event_header_meta(fx, bookmaker)
     if meta is None:
         rep.fixture_rejections["invalid_start"] += 1
         return None
-    eid, start, extra_refs, id_conflict, egame = meta
-    ev = Event(id=eid, sport=fx.sport, league=fx.competition, home=fx.home, away=fx.away,
-               start=start, native_start=fx.start, live=fx.live, score=fx.score,
-               clock=fx.clock, competition_id=fx.competition_id, refs=dict(fx.refs) if fx.refs else {}, squad=fx.squad,
-               start_real=True, identity_source=(bookmaker, source), participant_ids=fx.participant_ids,
-               identity_extra_refs=extra_refs,
-               identity_extra_headers=fx.identity_extra_headers,
-               identity_conflict=id_conflict, esport_game=egame)
+    id_src = (bookmaker, source)
+    ev = _make_event(fx, meta, {}, id_src)
     keys, ends = set(), []
     rejections: dict[str, int] | None = None
     role_less: dict[str, int] | None = None
@@ -426,6 +628,7 @@ def _event(fx: Fixture, source: str, bookmaker: str, now: float, rep: Report,
     reusable = compact
     rejected_until = inf
     rows = {} if compact else None
+    slot_entries: list[tuple[int, str, str | None]] | None = [] if compact else None
     updates = []
     for i, key in st.supported:
         m = fx.markets[i]
@@ -434,6 +637,8 @@ def _event(fx: Fixture, source: str, bookmaker: str, now: float, rep: Report,
             if rejections is None:
                 rejections = {}
             rejections[why] = rejections.get(why, 0) + 1
+            if slot_entries is not None:
+                slot_entries.append((i, key, why))
             # Len zamietnutie po kontrole času prejde na stale. Jeho TTL patrí
             # do platnosti reportu, nie do expirácie exportovaných kurzov.
             if at is not None:
@@ -442,6 +647,8 @@ def _event(fx: Fixture, source: str, bookmaker: str, now: float, rep: Report,
                 reusable = False
             continue
         assert at is not None
+        if slot_entries is not None:
+            slot_entries.append((i, key, None))
         expires = at + (m.max_age or fx.max_age)
         keys.add(key)
         ends.append(expires)  # aj rovnaký kľúč môže mať rôzne TTL
@@ -460,9 +667,10 @@ def _event(fx: Fixture, source: str, bookmaker: str, now: float, rep: Report,
                 expires = min(expires, dl)
             outcomes = ev.markets.setdefault(key, {})
         for s in m.selections:
-            if not s.offered:
+            if (s.status != OPEN or s.price is None) if type(s) is Selection else not s.offered:
                 continue
-            if s.extra and selection_min_multiple(s) > 1:
+            se = s.extra
+            if se and (type(se) is not dict or ((sv := se.get("min_multiple")) is not None and sv != 1)) and selection_min_multiple(s) > 1:
                 combo_filtered = True
                 continue
             if not s.role:                  # K6 (WP3.4): ponúkaný výber bez roly = nezistený význam; spočíta sa, nezmizne
@@ -512,9 +720,11 @@ def _event(fx: Fixture, source: str, bookmaker: str, now: float, rep: Report,
         rep.fixture_rejections["no_engine_markets"] += 1
         return None
     if reusable:
+        smap = tuple(slot_entries) if (rej_t and slot_entries is not None) else None
         cache[1][fx.id] = _Export(st, bookmaker, fx, source, token, now, deadline, revision, ev.markets,
                                   min(min(ends), rejected_until), rej_t, role_t,
-                                  rep.markets_exported - before, rep.quotes - count, combo_filtered, meta)
+                                  rep.markets_exported - before, rep.quotes - count, combo_filtered, meta,
+                                  smap, id_src)
     return ev
 
 

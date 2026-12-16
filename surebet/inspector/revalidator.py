@@ -18,6 +18,7 @@ import math
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable
 
@@ -153,6 +154,7 @@ class ArbRevalidator:
         total_stake: float | None = None,
         stake_round: float | None = None,
         monotonic: Callable[[], float] = time.monotonic,
+        parallel_legs: bool = True,
     ):
         self.hub = hub
         self._clock = clock
@@ -182,7 +184,13 @@ class ArbRevalidator:
             "high_roi_queued": 0,
             "refresh_calls": 0,
         }
-        self._pool = ThreadPoolExecutor(max_workers=max(1, int(max_workers)), thread_name_prefix="arb-reval")
+        workers = max(1, int(max_workers))
+        self._pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="arb-reval")
+        self._parallel_legs = bool(parallel_legs) and workers > 1
+        self._leg_pool = (
+            ThreadPoolExecutor(max_workers=min(12, max(6, workers * 2)), thread_name_prefix="arb-reval-leg")
+            if self._parallel_legs else None
+        )
         self._closed = threading.Event()
 
     def set_transition_hook(self, hook: Callable[[dict[str, Any]], None] | None) -> None:
@@ -200,6 +208,12 @@ class ArbRevalidator:
                 while self._inflight_opps and (deadline is None or time.monotonic() < deadline):
                     self._lock.wait(timeout=0.05)
         self._pool.shutdown(wait=False)
+        if self._leg_pool is not None:
+            self._leg_pool.shutdown(wait=False)
+
+    def _hub_snapshot(self, now: float):
+        snap_fn = getattr(self.hub, "snapshot", None)
+        return snap_fn(now) if callable(snap_fn) else nullcontext()
 
     def _next_generation(self, opp_key: str) -> int:
         with self._lock:
@@ -554,7 +568,8 @@ class ArbRevalidator:
                        completed_at: float, force_fresh: bool, review_id, leg_statuses: list[dict[str, Any]],
                        confirmed_profit: float | None, allocation: dict[str, Any] | None,
                        fresh_enough: bool = False, estimated_profit: float | None = None,
-                       quotes_fresh: bool = False, guarantee_verified: bool = False) -> dict[str, Any]:
+                       quotes_fresh: bool = False, guarantee_verified: bool = False,
+                       collector_roundtrip_ms: float | None = None) -> dict[str, Any]:
         """Zapíše výsledok len ak je job stále aktuálnou generáciou; inak vráti aktuálny záznam.
         Nikdy nevyrobí falošné potvrdenie pre starší/súbežný job (baseline #5)."""
         with self._lock:
@@ -572,7 +587,7 @@ class ArbRevalidator:
             rec.allocation = allocation if status in (STATE_CONFIRMED, STATE_ESTIMATED) else None
             rec.status = status
             rec.reason = reason
-            self._stamp_timings(rec, leg_statuses)
+            self._stamp_timings(rec, leg_statuses, collector_override_ms=collector_roundtrip_ms)
             if status == STATE_CONFIRMED:
                 if fresh_enough:
                     self._stats["fresh_enough"] += 1
@@ -585,21 +600,24 @@ class ArbRevalidator:
         self._emit_transition(rec)
         return result
 
-    def _stamp_timings(self, rec: RevalidationRecord, leg_statuses: list[dict[str, Any]]) -> None:
+    def _stamp_timings(self, rec: RevalidationRecord, leg_statuses: list[dict[str, Any]],
+                       *, collector_override_ms: float | None = None) -> None:
         """Record timings from monotonic stamps + per-leg fields (already stamped).
-        queue_wait = pool pickup - request; collector = SUM of leader leg roundtrips
-        (legs dispatch sequentially); total = completion - request. Per-leg queue_wait
-        already includes pool+sequential+dedup wait so legs decompose against total."""
+        queue_wait = pool pickup - request; collector = critical-path wall roundtrip across
+        parallel bookmaker branches (or sum when legs dispatch sequentially); total = completion - request."""
         now_m = self._monotonic()
         req_m = rec.requested_mono
         pool_wait = 0.0
         if req_m is not None and rec.dispatched_mono is not None:
             pool_wait = max(0.0, (rec.dispatched_mono - req_m) * 1000.0)
-        collector = 0.0
-        for ls in leg_statuses:
-            v = ls.get("collector_roundtrip_ms")
-            if isinstance(v, (int, float)) and not isinstance(v, bool):
-                collector += float(v)
+        if collector_override_ms is not None:
+            collector = max(0.0, float(collector_override_ms))
+        else:
+            collector = 0.0
+            for ls in leg_statuses:
+                v = ls.get("collector_roundtrip_ms")
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    collector += float(v)
         total = None
         if req_m is not None:
             total = max(0.0, (now_m - req_m) * 1000.0)
@@ -710,45 +728,101 @@ class ArbRevalidator:
             # 15–30 s musia ísť s force_fresh — inak koordinátor legálne vráti fresh_enough bez siete.
             mandatory: dict[tuple, bool] = {}
             to_refresh: list[dict[str, Any]] = []
-            for leg in legs:
-                needs = global_force or self._needs_leg_revalidation(
-                    leg, started_at, rec.episode_since)
-                mandatory[(str(leg.get("bookmaker") or ""), str(leg.get("source") or ""),
-                           str(leg.get("fixture") or ""), leg.get("market_id"), leg.get("selection_id"))] = bool(needs)
-                if needs:
-                    to_refresh.append(leg)
+            with self._hub_snapshot(started_at):
+                for leg in legs:
+                    needs = global_force or self._needs_leg_revalidation(
+                        leg, started_at, rec.episode_since)
+                    mandatory[(str(leg.get("bookmaker") or ""), str(leg.get("source") or ""),
+                               str(leg.get("fixture") or ""), leg.get("market_id"), leg.get("selection_id"))] = bool(needs)
+                    if needs:
+                        to_refresh.append(leg)
 
             refresh_reason = ("high_profit_recheck" if profit_pct >= self.policy.high_profit_threshold_pct
                               else "surebet_verify")
             refresh_results = {}
+            parallel_collector_ms: float | None = None
+
+            def _refresh_group(group_legs: list[dict[str, Any]],
+                               start_mono: float | None = None) -> tuple[dict, dict, float]:
+                local_results: dict[tuple, Any] = {}
+                local_timing: dict[tuple, dict[str, Any]] = {}
+                grp_t0 = self._monotonic() if start_mono is None else start_mono
+                grp_collector = 0.0
+                for leg in group_legs:
+                    bk = str(leg.get("bookmaker") or "")
+                    src = str(leg.get("source") or "")
+                    fid = str(leg.get("fixture") or "")
+                    mid = leg.get("market_id")
+                    sid = leg.get("selection_id")
+                    lkey = (bk, src, fid, mid, sid)
+                    req = refresh_mod.RefreshRequest(
+                        bookmaker=bk,
+                        fixture_id=fid,
+                        candidate_id=opp_key,
+                        market_ids=(str(mid),),
+                        selection_ids=(str(sid),),
+                        reason=refresh_reason,
+                        deadline_ms=int(self.deadline_sec * 1000),
+                        max_confirmed_age_sec=fresh_window if mandatory[lkey] else age_limit,
+                        force_fresh=True,
+                        anomaly_reasons=tuple(anom.reasons) if anom else (),
+                    )
+                    _rres, _rt_ms, _wait_ms = self._call_leg_refresh_timed(bk, src, req, started_at=started_at)
+                    _pre_wait = max(0.0, (grp_t0 - _dispatch_mono) * 1000.0)
+                    local_timing[lkey] = {
+                        "queue_wait_ms": round(_pool_wait_ms + _pre_wait + _wait_ms, 3),
+                        "collector_roundtrip_ms": round(_rt_ms, 3) if _rt_ms is not None else None,
+                        "refresh_elapsed_ms": int(getattr(_rres, "elapsed_ms", 0) or 0),
+                        "deduplicated": bool(getattr(_rres, "deduplicated", False)),
+                        "total_ms": round(_pool_wait_ms + _pre_wait + _wait_ms + (_rt_ms or 0.0), 3),
+                    }
+                    if _rt_ms is not None:
+                        grp_collector += float(_rt_ms)
+                    grp_t0 = self._monotonic()
+                    local_results[lkey] = _rres
+                return local_results, local_timing, grp_collector
+
+            book_groups: dict[str, list[dict[str, Any]]] = {}
             for leg in to_refresh:
-                bk = str(leg.get("bookmaker") or "")
-                src = str(leg.get("source") or "")
-                fid = str(leg.get("fixture") or "")
-                mid = leg.get("market_id")
-                sid = leg.get("selection_id")
-                req = refresh_mod.RefreshRequest(
-                    bookmaker=bk,
-                    fixture_id=fid,
-                    candidate_id=opp_key,
-                    market_ids=(str(mid),),
-                    selection_ids=(str(sid),),
-                    reason=refresh_reason,
-                    deadline_ms=int(self.deadline_sec * 1000),
-                    max_confirmed_age_sec=fresh_window if mandatory[(bk, src, fid, mid, sid)] else age_limit,
-                    force_fresh=True,
-                    anomaly_reasons=tuple(anom.reasons) if anom else (),
-                )
-                _rres, _rt_ms, _wait_ms = self._call_leg_refresh_timed(bk, src, req, started_at=started_at)
-                _leg_timing[(bk, src, fid, mid, sid)] = {
-                    "queue_wait_ms": round(_pool_wait_ms + max(0.0, (_seq_t0 - _dispatch_mono) * 1000.0) + _wait_ms, 3),
-                    "collector_roundtrip_ms": round(_rt_ms, 3) if _rt_ms is not None else None,
-                    "refresh_elapsed_ms": int(getattr(_rres, "elapsed_ms", 0) or 0),
-                    "deduplicated": bool(getattr(_rres, "deduplicated", False)),
-                    "total_ms": round(_pool_wait_ms + max(0.0, (_seq_t0 - _dispatch_mono) * 1000.0) + _wait_ms + (_rt_ms or 0.0), 3),
-                }
-                _seq_t0 = self._monotonic()
-                refresh_results[(bk, src, fid, mid, sid)] = _rres
+                book_groups.setdefault(str(leg.get("bookmaker") or ""), []).append(leg)
+
+            if self._parallel_legs and self._leg_pool is not None and len(book_groups) > 1:
+                groups_list = list(book_groups.values())
+                submitted_futs = []
+                inline_groups = [groups_list[0]]
+                for grp in groups_list[1:]:
+                    try:
+                        submitted_futs.append(self._leg_pool.submit(_refresh_group, grp))
+                    except RuntimeError:
+                        # Pool už mohol byť zatvorený pri shutdown -> bezpečný inline fallback
+                        inline_groups.append(grp)
+                group_outputs = []
+                first_exc: BaseException | None = None
+                for grp in inline_groups:
+                    try:
+                        group_outputs.append(_refresh_group(grp, _seq_t0))
+                        _seq_t0 = self._monotonic()
+                    except BaseException as exc:  # noqa: BLE001
+                        if first_exc is None:
+                            first_exc = exc
+                for fut in submitted_futs:
+                    try:
+                        group_outputs.append(fut.result())
+                    except BaseException as exc:  # noqa: BLE001
+                        if first_exc is None:
+                            first_exc = exc
+                if first_exc is not None:
+                    raise first_exc
+                branch_collectors: list[float] = []
+                for lres, ltim, gcol in group_outputs:
+                    refresh_results.update(lres)
+                    _leg_timing.update(ltim)
+                    branch_collectors.append(gcol)
+                parallel_collector_ms = max(branch_collectors, default=0.0)
+            elif to_refresh:
+                lres, ltim, _gcol = _refresh_group(to_refresh, _seq_t0)
+                refresh_results.update(lres)
+                _leg_timing.update(ltim)
 
             # 3. Dôkaz z konzumentného store (Hub), nie z ACK: presný zápas/trh/výber,
             # OPEN, cena > 1, dôveryhodné confirmed_at v publish okne; pri povinnej nohe
@@ -759,113 +833,114 @@ class ArbRevalidator:
             failure_reason: str | None = None
             leg_statuses: list[dict[str, Any]] = []
 
-            for leg in legs:
-                bk = str(leg.get("bookmaker") or "")
-                src = str(leg.get("source") or "")
-                fid = str(leg.get("fixture") or "")
-                mid = leg.get("market_id")
-                sid = leg.get("selection_id")
-                key = (bk, src, fid, mid, sid)
-                rres = refresh_results.get(key)
-                base = {"bookmaker": bk, "source": src, "fixture_id": fid, "market_id": mid,
-                        "selection_id": sid, "outcome": leg.get("outcome"),
-                        "quote_updated_at": leg.get("updated"), "detected_updated": leg.get("updated")}
-                _tm = _leg_timing.get(key)
-                if _tm is None:
-                    _tm = {"queue_wait_ms": round(_pool_wait_ms, 3), "collector_roundtrip_ms": None,
-                           "refresh_elapsed_ms": None, "deduplicated": False,
-                           "total_ms": round(max(0.0, (self._monotonic() - rec.requested_mono) * 1000.0), 3)
-                           if rec.requested_mono is not None else round(_pool_wait_ms, 3)}
-                base = {**base, **_tm}
-                if rres is not None and not rres.ok:
-                    # Timeout/chyba nesmie prepísať predchádzajúcu pečiatku dôkazu.
-                    # Plná natívna identita (#5), nie iba selection_id (kolízie naprieč bookmakerami).
-                    prev_leg = next((pl for pl in (rec.legs or ())
-                                     if pl.get("bookmaker") == bk and pl.get("source") == src and pl.get("fixture_id") == fid
-                                     and pl.get("market_id") == mid and pl.get("selection_id") == sid), None)
-                    if prev_leg and prev_leg.get("quote_updated_at") is not None:
-                        base["confirmed_at"] = prev_leg.get("confirmed_at")
-                        base["quote_updated_at"] = prev_leg.get("quote_updated_at")
-                    stamp = base["quote_updated_at"]
-                    base["quote_age_sec"] = (max(0.0, round(now_done - stamp, 3))
-                                             if isinstance(stamp, (int, float)) and not isinstance(stamp, bool)
-                                             and math.isfinite(stamp) and 0 < stamp <= now_done + clock_ahead else None)
-                    failure_reason = failure_reason or f"{bk}:{rres.status}"
-                    leg_statuses.append({**base, "status": rres.status, "error": rres.error,
-                                         "price": leg.get("price")})
-                    continue
-                if rres is not None and rres.status == refresh_mod.STATUS_REFRESHED:
-                    if mid and not getattr(rres, "matched_requested_markets", False):
-                        failure_reason = failure_reason or f"{bk}:refresh_market_mismatch"
-                        leg_statuses.append({**base, "status": "refresh_market_mismatch", "price": leg.get("price"),
-                                             "quote_age_sec": None, "confirmed_at": None})
+            with self._hub_snapshot(now_done):
+                for leg in legs:
+                    bk = str(leg.get("bookmaker") or "")
+                    src = str(leg.get("source") or "")
+                    fid = str(leg.get("fixture") or "")
+                    mid = leg.get("market_id")
+                    sid = leg.get("selection_id")
+                    key = (bk, src, fid, mid, sid)
+                    rres = refresh_results.get(key)
+                    base = {"bookmaker": bk, "source": src, "fixture_id": fid, "market_id": mid,
+                            "selection_id": sid, "outcome": leg.get("outcome"),
+                            "quote_updated_at": leg.get("updated"), "detected_updated": leg.get("updated")}
+                    _tm = _leg_timing.get(key)
+                    if _tm is None:
+                        _tm = {"queue_wait_ms": round(_pool_wait_ms, 3), "collector_roundtrip_ms": None,
+                               "refresh_elapsed_ms": None, "deduplicated": False,
+                               "total_ms": round(max(0.0, (self._monotonic() - rec.requested_mono) * 1000.0), 3)
+                               if rec.requested_mono is not None else round(_pool_wait_ms, 3)}
+                    base = {**base, **_tm}
+                    if rres is not None and not rres.ok:
+                        # Timeout/chyba nesmie prepísať predchádzajúcu pečiatku dôkazu.
+                        # Plná natívna identita (#5), nie iba selection_id (kolízie naprieč bookmakerami).
+                        prev_leg = next((pl for pl in (rec.legs or ())
+                                         if pl.get("bookmaker") == bk and pl.get("source") == src and pl.get("fixture_id") == fid
+                                         and pl.get("market_id") == mid and pl.get("selection_id") == sid), None)
+                        if prev_leg and prev_leg.get("quote_updated_at") is not None:
+                            base["confirmed_at"] = prev_leg.get("confirmed_at")
+                            base["quote_updated_at"] = prev_leg.get("quote_updated_at")
+                        stamp = base["quote_updated_at"]
+                        base["quote_age_sec"] = (max(0.0, round(now_done - stamp, 3))
+                                                 if isinstance(stamp, (int, float)) and not isinstance(stamp, bool)
+                                                 and math.isfinite(stamp) and 0 < stamp <= now_done + clock_ahead else None)
+                        failure_reason = failure_reason or f"{bk}:{rres.status}"
+                        leg_statuses.append({**base, "status": rres.status, "error": rres.error,
+                                             "price": leg.get("price")})
                         continue
-                    if sid and not getattr(rres, "matched_requested_selections", False):
-                        failure_reason = failure_reason or f"{bk}:refresh_selection_mismatch"
-                        leg_statuses.append({**base, "status": "refresh_selection_mismatch", "price": leg.get("price"),
-                                             "quote_age_sec": None, "confirmed_at": None})
-                        continue
+                    if rres is not None and rres.status == refresh_mod.STATUS_REFRESHED:
+                        if mid and not getattr(rres, "matched_requested_markets", False):
+                            failure_reason = failure_reason or f"{bk}:refresh_market_mismatch"
+                            leg_statuses.append({**base, "status": "refresh_market_mismatch", "price": leg.get("price"),
+                                                 "quote_age_sec": None, "confirmed_at": None})
+                            continue
+                        if sid and not getattr(rres, "matched_requested_selections", False):
+                            failure_reason = failure_reason or f"{bk}:refresh_selection_mismatch"
+                            leg_statuses.append({**base, "status": "refresh_selection_mismatch", "price": leg.get("price"),
+                                                 "quote_age_sec": None, "confirmed_at": None})
+                            continue
 
-                cur = self.hub.current_fixture(bk, src, fid, now_done, market_id=mid) if src else None
-                fx = cur[0] if cur else None
-                m = next((x for x in fx.markets if x.id == mid), None) if (fx and mid) else None
-                s = next((x for x in m.selections if x.id == sid), None) if (m and sid) else None
-                if fx is None or m is None or s is None:
-                    # Klasifikácia (#7): fixture existuje, chýba trh/výber = odstránené.
-                    # Fixture chýba: silent keď zdroj NIE je usable (ttl pretečie),
-                    # fixture_removed keď zdravý autoritatívny zdroj zápas skutočne nemá.
-                    if fx is not None:
-                        st_status = "selection_removed"
+                    cur = self.hub.current_fixture(bk, src, fid, now_done, market_id=mid) if src else None
+                    fx = cur[0] if cur else None
+                    m = next((x for x in fx.markets if x.id == mid), None) if (fx and mid) else None
+                    s = next((x for x in m.selections if x.id == sid), None) if (m and sid) else None
+                    if fx is None or m is None or s is None:
+                        # Klasifikácia (#7): fixture existuje, chýba trh/výber = odstránené.
+                        # Fixture chýba: silent keď zdroj NIE je usable (ttl pretečie),
+                        # fixture_removed keď zdravý autoritatívny zdroj zápas skutočne nemá.
+                        if fx is not None:
+                            st_status = "selection_removed"
+                        else:
+                            st = self.hub.source_state(bk, src, now_done) if hasattr(self.hub, "source_state") else None
+                            usable = bool(st and st.get("usable"))
+                            st_status = "fixture_removed" if usable else "source_silent"
+                        failure_reason = failure_reason or f"{bk}:{st_status}"
+                        leg_statuses.append({**base, "status": st_status, "price": None,
+                                             "quote_age_sec": None, "confirmed_at": None})
+                        continue
+                    if m.status != contract.OPEN or s.status != contract.OPEN or not contract.valid_price(s.price):
+                        failure_reason = failure_reason or f"{bk}:market_suspended"
+                        leg_statuses.append({**base, "status": "market_suspended", "price": s.price,
+                                             "quote_age_sec": None, "confirmed_at": None})
+                        continue
+                    cat, _prov = contract.market_confirmed_at(fx, m, strict=True)
+                    # Skutočný čas citácie: po refreshe autoritatívne pozorovanie zo store
+                    # (`m.observed_at`/`confirmed_at` aktuálneho trhu); kandidátny `leg.updated`
+                    # (Quote.updated z detekcie) je fallback len keď store čas chýba/je starší
+                    # než refresh začiatok a noha nebola povinne refreshovaná.
+                    market_obs = m.observed_at if isinstance(m.observed_at, (int, float)) and m.observed_at > 0 else None
+                    store_at = cat if cat is not None else market_obs
+                    leg_upd = leg.get("updated")
+                    if not (isinstance(leg_upd, (int, float)) and not isinstance(leg_upd, bool)
+                            and math.isfinite(leg_upd) and leg_upd > 0 and leg_upd <= now_done + clock_ahead):
+                        leg_upd = None
+                    if store_at is not None and (mandatory.get(key, False) or leg_upd is None or store_at >= leg_upd):
+                        quote_updated = store_at
                     else:
-                        st = self.hub.source_state(bk, src, now_done) if hasattr(self.hub, "source_state") else None
-                        usable = bool(st and st.get("usable"))
-                        st_status = "fixture_removed" if usable else "source_silent"
-                    failure_reason = failure_reason or f"{bk}:{st_status}"
-                    leg_statuses.append({**base, "status": st_status, "price": None,
-                                         "quote_age_sec": None, "confirmed_at": None})
-                    continue
-                if m.status != contract.OPEN or s.status != contract.OPEN or not contract.valid_price(s.price):
-                    failure_reason = failure_reason or f"{bk}:market_suspended"
-                    leg_statuses.append({**base, "status": "market_suspended", "price": s.price,
-                                         "quote_age_sec": None, "confirmed_at": None})
-                    continue
-                cat, _prov = contract.market_confirmed_at(fx, m, strict=True)
-                # Skutočný čas citácie: po refreshe autoritatívne pozorovanie zo store
-                # (`m.observed_at`/`confirmed_at` aktuálneho trhu); kandidátny `leg.updated`
-                # (Quote.updated z detekcie) je fallback len keď store čas chýba/je starší
-                # než refresh začiatok a noha nebola povinne refreshovaná.
-                market_obs = m.observed_at if isinstance(m.observed_at, (int, float)) and m.observed_at > 0 else None
-                store_at = cat if cat is not None else market_obs
-                leg_upd = leg.get("updated")
-                if not (isinstance(leg_upd, (int, float)) and not isinstance(leg_upd, bool)
-                        and math.isfinite(leg_upd) and leg_upd > 0 and leg_upd <= now_done + clock_ahead):
-                    leg_upd = None
-                if store_at is not None and (mandatory.get(key, False) or leg_upd is None or store_at >= leg_upd):
-                    quote_updated = store_at
-                else:
-                    quote_updated = leg_upd
-                if isinstance(quote_updated, (int, float)) and not isinstance(quote_updated, bool) and math.isfinite(quote_updated):
-                    raw_age = round(now_done - quote_updated, 3)
-                    quote_age = None if raw_age < -clock_ahead else max(0.0, raw_age)
-                else:
-                    quote_age = None
-                cat_age = (
-                    round(now_done - cat, 3)
-                    if isinstance(cat, (int, float)) and not isinstance(cat, bool) and math.isfinite(cat)
-                    else None
-                )
-                publishable, _why = self.policy.check_publish_freshness(
-                    cat_age, trusted_confirmation=cat_age is not None, profit_pct=profit_pct)
-                stale = (not publishable) or (mandatory.get(key, False) and (cat is None or cat < started_at))
-                if stale:
-                    failure_reason = failure_reason or f"{bk}:stale_after_refresh"
-                    leg_statuses.append({**base, "quote_updated_at": quote_updated, "status": "stale_after_refresh", "price": float(s.price),
-                                         "confirmed_at": cat, "quote_age_sec": quote_age})
-                    continue
-                refreshed_prices.append(float(s.price))
-                leg_statuses.append({**base, "quote_updated_at": quote_updated,
-                                     "status": rres.status if rres is not None else refresh_mod.STATUS_FRESH_ENOUGH,
-                                     "price": float(s.price), "confirmed_at": cat, "quote_age_sec": quote_age})
+                        quote_updated = leg_upd
+                    if isinstance(quote_updated, (int, float)) and not isinstance(quote_updated, bool) and math.isfinite(quote_updated):
+                        raw_age = round(now_done - quote_updated, 3)
+                        quote_age = None if raw_age < -clock_ahead else max(0.0, raw_age)
+                    else:
+                        quote_age = None
+                    cat_age = (
+                        round(now_done - cat, 3)
+                        if isinstance(cat, (int, float)) and not isinstance(cat, bool) and math.isfinite(cat)
+                        else None
+                    )
+                    publishable, _why = self.policy.check_publish_freshness(
+                        cat_age, trusted_confirmation=cat_age is not None, profit_pct=profit_pct)
+                    stale = (not publishable) or (mandatory.get(key, False) and (cat is None or cat < started_at))
+                    if stale:
+                        failure_reason = failure_reason or f"{bk}:stale_after_refresh"
+                        leg_statuses.append({**base, "quote_updated_at": quote_updated, "status": "stale_after_refresh", "price": float(s.price),
+                                             "confirmed_at": cat, "quote_age_sec": quote_age})
+                        continue
+                    refreshed_prices.append(float(s.price))
+                    leg_statuses.append({**base, "quote_updated_at": quote_updated,
+                                         "status": rres.status if rres is not None else refresh_mod.STATUS_FRESH_ENOUGH,
+                                         "price": float(s.price), "confirmed_at": cat, "quote_age_sec": quote_age})
 
             confirmed_profit: float | None = None
             estimated_profit: float | None = None
@@ -916,7 +991,8 @@ class ArbRevalidator:
                     reason="fresh_estimate_not_guaranteed",
                     completed_at=now_done, force_fresh=global_force, review_id=review_id,
                     leg_statuses=leg_statuses, confirmed_profit=None, allocation=allocation,
-                    estimated_profit=estimated_profit, quotes_fresh=True, guarantee_verified=False)
+                    estimated_profit=estimated_profit, quotes_fresh=True, guarantee_verified=False,
+                    collector_roundtrip_ms=parallel_collector_ms)
             if failure_reason is None:
                 return self._finish_record(
                     rec, generation, status=STATE_CONFIRMED,
@@ -924,12 +1000,14 @@ class ArbRevalidator:
                     completed_at=now_done, force_fresh=global_force, review_id=review_id,
                     leg_statuses=leg_statuses, confirmed_profit=confirmed_profit, allocation=allocation,
                     estimated_profit=confirmed_profit, quotes_fresh=True, guarantee_verified=True,
-                    fresh_enough=not to_refresh)
+                    fresh_enough=not to_refresh,
+                    collector_roundtrip_ms=parallel_collector_ms)
             return self._finish_record(
                 rec, generation, status=STATE_INVALIDATED, reason=failure_reason,
                 completed_at=now_done, force_fresh=global_force, review_id=review_id,
                 leg_statuses=leg_statuses, confirmed_profit=confirmed_profit,
-                estimated_profit=estimated_profit, allocation=None)
+                estimated_profit=estimated_profit, allocation=None,
+                collector_roundtrip_ms=parallel_collector_ms)
         except Exception as e:
             log.debug("revalidácia príležitosti %s zlyhala", opp_key, exc_info=True)
             try:

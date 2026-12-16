@@ -122,6 +122,103 @@ class ReviewQueue:
         c.execute("PRAGMA busy_timeout=5000")
         return c
 
+    @staticmethod
+    def _prepare_submit(
+        *,
+        category: str,
+        entity_type: str,
+        bookmaker: str,
+        source: str,
+        sport: str = "",
+        competition: str = "",
+        native_identifiers: Mapping[str, Any] | None = None,
+        raw_labels: Mapping[str, Any] | None = None,
+        suggested_canonical: str = "",
+        alternative_candidates: Sequence[str] = (),
+        existing_evidence: Mapping[str, Any] | None = None,
+        reason: str = "",
+        fixture_example: Mapping[str, Any] | None = None,
+        impact_score: float = 1.0,
+        dedup_key: str | None = None,
+        once: bool = False,
+        now: float | None = None,
+        default_now: float | None = None,
+    ) -> tuple:
+        if category not in CATEGORIES:
+            raise ValueError(f"neznáma kategória Review Queue: {category!r}")
+        if now is not None:
+            t = float(now)
+        elif default_now is not None:
+            t = float(default_now)
+        else:
+            t = time.time()
+        nat_ids = dict(native_identifiers or {})
+        raw_l = dict(raw_labels or {})
+        scope_id = _json_compact(nat_ids) if nat_ids else _json_compact(raw_l)
+        dkey = dedup_key or "|".join([
+            category, entity_type, bookmaker, source, sport, scope_id,
+        ])
+        pid = _stable_id(dkey)
+        return (
+            pid, dkey, category, entity_type, sport, competition, bookmaker, source,
+            nat_ids, raw_l, suggested_canonical, list(alternative_candidates),
+            dict(existing_evidence or {}), reason,
+            dict(fixture_example) if fixture_example else None,
+            float(impact_score), bool(once), t,
+        )
+
+    @staticmethod
+    def _apply_prepared_in_tx(c: sqlite3.Connection, item: tuple) -> dict[str, Any]:
+        (
+            pid, dkey, category, entity_type, sport, competition, bookmaker, source,
+            nat_ids, raw_l, suggested_canonical, alt_cands, existing_ev, reason,
+            fixture_example, impact_score, once, t,
+        ) = item
+        row = c.execute(
+            "SELECT proposal_id, status, decision_revision, observation_count, "
+            "examples_json, impact_score FROM review_proposal WHERE dedup_key=?",
+            (dkey,),
+        ).fetchone()
+        if once and row is not None:
+            return {"proposal_id": row["proposal_id"], "created": False,
+                    "decision_revision": row["decision_revision"],
+                    "observation_count": row["observation_count"]}
+        if row is None:
+            examples = [fixture_example] if fixture_example else []
+            c.execute(
+                "INSERT INTO review_proposal("
+                "proposal_id, dedup_key, category, entity_type, sport, competition, bookmaker, source, "
+                "native_identifiers_json, raw_labels_json, suggested_canonical, alternative_candidates_json, "
+                "existing_evidence_json, reason, examples_json, status, decision_revision, "
+                "observation_count, impact_score, created_at, last_seen_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',1,1,?,?,?)",
+                (pid, dkey, category, entity_type, sport, competition, bookmaker, source,
+                 _json_compact(nat_ids), _json_compact(raw_l), suggested_canonical,
+                 _json_compact(alt_cands), _json_compact(existing_ev),
+                 reason, _json_compact(examples[:5]), impact_score, t, t),
+            )
+            return {"proposal_id": pid, "created": True, "decision_revision": 1, "observation_count": 1}
+
+        examples = json.loads(row["examples_json"] or "[]")
+        if fixture_example:
+            ex_s = _json_compact(fixture_example)
+            if all(_json_compact(x) != ex_s for x in examples):
+                examples = (examples + [fixture_example])[-5:]
+        obs = int(row["observation_count"]) + 1
+        imp = max(float(row["impact_score"]), impact_score)
+        # Kľúčový invariant C10: rutinné pozorovanie NEMENÍ decision_revision!
+        c.execute(
+            "UPDATE review_proposal SET observation_count=?, examples_json=?, "
+            "impact_score=?, last_seen_at=? WHERE proposal_id=?",
+            (obs, _json_compact(examples), imp, t, row["proposal_id"]),
+        )
+        return {
+            "proposal_id": row["proposal_id"],
+            "created": False,
+            "decision_revision": int(row["decision_revision"]),
+            "observation_count": obs,
+        }
+
     def submit(
         self,
         *,
@@ -149,66 +246,51 @@ class ReviewQueue:
         (max 5 ukážok), ale NEZVÝŠI `decision_revision` — exporty zostanú platné!
         Pri `once=True` je `dedup_key` ID pôvodného hlásenia: retry nie je nové pozorovanie.
         """
-        if category not in CATEGORIES:
-            raise ValueError(f"neznáma kategória Review Queue: {category!r}")
-        t = time.time() if now is None else float(now)
-        nat_ids = dict(native_identifiers or {})
-        raw_l = dict(raw_labels or {})
-        scope_id = _json_compact(nat_ids) if nat_ids else _json_compact(raw_l)
-        dkey = dedup_key or "|".join([
-            category, entity_type, bookmaker, source, sport, scope_id,
-        ])
-        pid = _stable_id(dkey)
+        prepared = self._prepare_submit(
+            category=category, entity_type=entity_type, bookmaker=bookmaker, source=source,
+            sport=sport, competition=competition, native_identifiers=native_identifiers,
+            raw_labels=raw_labels, suggested_canonical=suggested_canonical,
+            alternative_candidates=alternative_candidates, existing_evidence=existing_evidence,
+            reason=reason, fixture_example=fixture_example, impact_score=impact_score,
+            dedup_key=dedup_key, once=once, now=now,
+        )
         c = self._connect()
         try:
             c.execute("BEGIN IMMEDIATE")
-            row = c.execute(
-                "SELECT proposal_id, status, decision_revision, observation_count, "
-                "examples_json, impact_score FROM review_proposal WHERE dedup_key=?",
-                (dkey,),
-            ).fetchone()
-            if once and row is not None:
-                c.execute("COMMIT")
-                return {"proposal_id": row["proposal_id"], "created": False,
-                        "decision_revision": row["decision_revision"], "observation_count": row["observation_count"]}
-            if row is None:
-                examples = [dict(fixture_example)] if fixture_example else []
-                c.execute(
-                    "INSERT INTO review_proposal("
-                    "proposal_id, dedup_key, category, entity_type, sport, competition, bookmaker, source, "
-                    "native_identifiers_json, raw_labels_json, suggested_canonical, alternative_candidates_json, "
-                    "existing_evidence_json, reason, examples_json, status, decision_revision, "
-                    "observation_count, impact_score, created_at, last_seen_at) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',1,1,?,?,?)",
-                    (pid, dkey, category, entity_type, sport, competition, bookmaker, source,
-                     _json_compact(nat_ids), _json_compact(raw_l), suggested_canonical,
-                     _json_compact(list(alternative_candidates)),
-                     _json_compact(dict(existing_evidence or {})),
-                     reason, _json_compact(examples[:5]), float(impact_score), t, t),
-                )
-                c.execute("COMMIT")
-                return {"proposal_id": pid, "created": True, "decision_revision": 1, "observation_count": 1}
-
-            examples = json.loads(row["examples_json"] or "[]")
-            if fixture_example:
-                ex_s = _json_compact(dict(fixture_example))
-                if all(_json_compact(x) != ex_s for x in examples):
-                    examples = (examples + [dict(fixture_example)])[-5:]
-            obs = int(row["observation_count"]) + 1
-            imp = max(float(row["impact_score"]), float(impact_score))
-            # Kľúčový invariant C10: rutinné pozorovanie NEMENÍ decision_revision!
-            c.execute(
-                "UPDATE review_proposal SET observation_count=?, examples_json=?, "
-                "impact_score=?, last_seen_at=? WHERE proposal_id=?",
-                (obs, _json_compact(examples), imp, t, row["proposal_id"]),
-            )
+            res = self._apply_prepared_in_tx(c, prepared)
             c.execute("COMMIT")
-            return {
-                "proposal_id": row["proposal_id"],
-                "created": False,
-                "decision_revision": int(row["decision_revision"]),
-                "observation_count": obs,
-            }
+            return res
+        except Exception:
+            try:
+                c.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            c.close()
+
+    def submit_many(
+        self,
+        items: Iterable[Mapping[str, Any]],
+        *,
+        now: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Atomicky zapíše dávku položiek v jedinej WAL transakcii (`BEGIN IMMEDIATE ... COMMIT`).
+
+        Zachováva presne rovnakú dedup/idempotency/C10 `decision_revision` sémantiku ako
+        postupné volania `submit()`, ale bez per-row `connect`+`COMMIT` fsync čakania."""
+        prepared = [
+            self._prepare_submit(default_now=now, **dict(spec))
+            for spec in (items or ())
+        ]
+        if not prepared:
+            return []
+        c = self._connect()
+        try:
+            c.execute("BEGIN IMMEDIATE")
+            out = [self._apply_prepared_in_tx(c, item) for item in prepared]
+            c.execute("COMMIT")
+            return out
         except Exception:
             try:
                 c.execute("ROLLBACK")
@@ -222,10 +304,10 @@ class ReviewQueue:
         """Načíta CANDIDATE a QUARANTINED mapovania z `match_store` do kategórie `identity`."""
         if self._registry_path is None or not self._registry_path.exists():
             return 0
-        count = 0
+        batch = []
         for state in ("CANDIDATE", "QUARANTINED"):
             for item in match_store.list_mapping_states(self._registry_path, state=state, limit=2000):
-                self.submit(
+                batch.append(dict(
                     category="identity",
                     entity_type=item["kind"],
                     bookmaker=item["bookmaker"],
@@ -239,9 +321,11 @@ class ReviewQueue:
                     impact_score=10.0 if state == "QUARANTINED" else 2.0,
                     dedup_key=f"identity|{item['kind']}|{item['bookmaker']}|{item['source']}|{item['sport']}|{item['native']}",
                     now=now,
-                )
-                count += 1
-        return count
+                ))
+        if not batch:
+            return 0
+        self.submit_many(batch, now=now)
+        return len(batch)
 
     def list_proposals(
         self,
@@ -785,28 +869,21 @@ def _row_labels(row: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
-def submit_adapter_review_evidence(
-    queue: ReviewQueue,
+def _adapter_review_payloads(
     bookmaker: str,
     items: Iterable[dict[str, Any]],
     *,
     source: str = "prematch",
     now: float | None = None,
-) -> int:
-    """Zjednotí zoskupené dôkazy neklasifikovaných trhov z adaptérov (Fortuna, Nike, Stake, Tipos,
-    SYNOTtip, Tipsport) a uloží ich do zdieľanej `ReviewQueue` pod kategóriou `market_classification`.
-    Natívne identifikátory (`type_id`/`game_id`/`native_type_id`, `period`/`period_hint`, `sport_raw`,
-    natívne ID zápasu/trhu) a natívne označenia musia prejsť do XLSX exportu – reviewer rozhoduje
-    podľa nich, nie podľa preložených mien. `dedup_key` od adaptéra má prednosť (nesie natívny rozsah
-    vrátane `sport_raw`), inak sa odvodí z natívnych identifikátorov."""
-    submitted = 0
+) -> list[dict[str, Any]]:
+    payloads: list[dict[str, Any]] = []
     for row in items or ():
         if not isinstance(row, dict):
             continue
         sport_raw = str(row.get("sport_raw") or "")
         sport = str(row.get("sport") or row.get("sport_id") or sport_raw)
         type_id = str(row.get("type_id") or row.get("native_type_id") or row.get("game_id")
-                     or row.get("market_type") or "")
+                      or row.get("market_type") or "")
         period = str(row.get("period") or row.get("period_hint") or "")
         reason = str(row.get("reason") or row.get("note") or "unclassified")
         samples = row.get("sample_names")
@@ -829,7 +906,7 @@ def submit_adapter_review_evidence(
         if name and "name" not in labels:
             labels["name"] = name
         labels["reason"] = reason
-        queue.submit(
+        payloads.append(dict(
             category="market_classification",
             entity_type="market",
             bookmaker=bookmaker,
@@ -843,9 +920,33 @@ def submit_adapter_review_evidence(
             impact_score=float(max(1, occ)),
             dedup_key=dedup_key,
             now=now,
-        )
-        submitted += 1
-    return submitted
+        ))
+    return payloads
+
+
+def submit_adapter_review_evidence(
+    queue: ReviewQueue,
+    bookmaker: str,
+    items: Iterable[dict[str, Any]],
+    *,
+    source: str = "prematch",
+    now: float | None = None,
+) -> int:
+    """Zjednotí zoskupené dôkazy neklasifikovaných trhov z adaptérov (Fortuna, Nike, Stake, Tipos,
+    SYNOTtip, Tipsport) a uloží ich do zdieľanej `ReviewQueue` pod kategóriou `market_classification`.
+    Natívne identifikátory (`type_id`/`game_id`/`native_type_id`, `period`/`period_hint`, `sport_raw`,
+    natívne ID zápasu/trhu) a natívne označenia musia prejsť do XLSX exportu – reviewer rozhoduje
+    podľa nich, nie podľa preložených mien. `dedup_key` od adaptéra má prednosť (nesie natívny rozsah
+    vrátane `sport_raw`), inak sa odvodí z natívnych identifikátorov."""
+    payloads = _adapter_review_payloads(bookmaker, items, source=source, now=now)
+    if not payloads:
+        return 0
+    if hasattr(queue, "submit_many"):
+        queue.submit_many(payloads, now=now)
+    else:
+        for spec in payloads:
+            queue.submit(**spec)
+    return len(payloads)
 
 
 def _evidence_items(data: Mapping[str, Any] | None) -> list:
@@ -853,18 +954,18 @@ def _evidence_items(data: Mapping[str, Any] | None) -> list:
     return list(items) if isinstance(items, list) and items else []
 
 
-def _sync_one(seen: set[tuple[str, str]], queue: ReviewQueue, book_key: str, items: list,
-              *, now: float | None) -> int:
+def _collect_one(seen: set[tuple[str, str]], out: list[dict[str, Any]], book_key: str, items: list,
+                 *, now: float | None) -> None:
     """Jeden producent (kanonická stávkovka) x zdroj prematch; v rámci jedného sync prechodu sa
     neopakuje – ops-file `fortuna` a stránka brány s `bookmaker=FortunaSK` sú ten istý producent."""
     key = str(book_key or "").strip()
     if not key or not items:
-        return 0
+        return
     canon = _canonical_bookmaker(key)
     if (canon.casefold(), "prematch") in seen:
-        return 0
+        return
     seen.add((canon.casefold(), "prematch"))
-    return submit_adapter_review_evidence(queue, canon, items, source="prematch", now=now)
+    out.extend(_adapter_review_payloads(canon, items, source="prematch", now=now))
 
 
 def sync_ops_review_evidence(
@@ -874,7 +975,7 @@ def sync_ops_review_evidence(
     now: float | None = None,
 ) -> int:
     """Extrahuje `market_review`/`review_evidence` z `OpsMonitor` snímky a uloží ich do spoločnej
-    `ReviewQueue` bez akýchkoľvek dodatočných požiadaviek na stávkovky.
+    `ReviewQueue` bez akýchkoľvek dodatočných požiadaviek na stávkovky (v jednej WAL transakcii).
 
     Pokrýva všetky tri produkčné tvary ops riadkov:
     1. HTTP riadok brány (`summary.sites.<site>.package.market_review` po `summarize()`;
@@ -885,20 +986,19 @@ def sync_ops_review_evidence(
        do `summary.adapter_review`, fallback `summary.bookmakers.<key>.adapter`)."""
     if not isinstance(ops_snapshot, Mapping):
         return 0
-    submitted = 0
+    batch: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
 
-    def from_container(container: Mapping[str, Any], fallback_key: str) -> int:
+    def from_container(container: Mapping[str, Any], fallback_key: str) -> None:
         """Dôkazy v jednom statuse: priamo, v `adapter`, alebo vnorené v `bookmakers.<key>`."""
-        n = 0
         items = _evidence_items(container)
         if items:
-            n += _sync_one(seen, queue, fallback_key, items, now=now)
+            _collect_one(seen, batch, fallback_key, items, now=now)
         adapter = container.get("adapter")
         if not items and isinstance(adapter, Mapping):
             items = _evidence_items(adapter)
             if items:
-                n += _sync_one(seen, queue, fallback_key, items, now=now)
+                _collect_one(seen, batch, fallback_key, items, now=now)
         books = container.get("bookmakers")
         if isinstance(books, Mapping):
             for bkey, bdata in books.items():
@@ -908,8 +1008,7 @@ def sync_ops_review_evidence(
                 if not b_items and isinstance(bdata.get("adapter"), Mapping):
                     b_items = _evidence_items(bdata["adapter"])
                 if b_items:
-                    n += _sync_one(seen, queue, str(bkey), b_items, now=now)
-        return n
+                    _collect_one(seen, batch, str(bkey), b_items, now=now)
 
     for ep in (ops_snapshot.get("ops") or ()):
         if not isinstance(ep, Mapping) or not ep.get("reachable", ep.get("ok")):
@@ -929,14 +1028,22 @@ def sync_ops_review_evidence(
                     items = _evidence_items(sdata["package"])
                 if items:
                     book = str(sdata.get("bookmaker") or site).strip()
-                    submitted += _sync_one(seen, queue, book, items, now=now)
+                    _collect_one(seen, batch, book, items, now=now)
         # 2. Generické nestovanie nie-bránového HTTP statusu
         raw = data.get("raw")
         if isinstance(raw, Mapping):
-            submitted += from_container(raw, name)
+            from_container(raw, name)
         # 3. ops-file: vybrané dôkazy adaptéra alebo celý runtime kontajner
         direct = data.get("adapter_review")
         if isinstance(direct, list) and direct:
-            submitted += _sync_one(seen, queue, name, direct, now=now)
-        submitted += from_container(data, name)
-    return submitted
+            _collect_one(seen, batch, name, direct, now=now)
+        from_container(data, name)
+
+    if not batch:
+        return 0
+    if hasattr(queue, "submit_many"):
+        queue.submit_many(batch, now=now)
+    else:
+        for spec in batch:
+            queue.submit(**spec)
+    return len(batch)

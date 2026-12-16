@@ -934,11 +934,12 @@ class Input:
     observed: dict
     revision: dict
     _cache: dict = field(default_factory=dict)
+    witness_streams: tuple = ()
 
     def natives(self, live: bool):
         key = ("natives", live)
         if key not in self._cache:
-            self._cache[key] = confidence.witness_events(self.witnesses.get(live, ()))
+            self._cache[key] = confidence.witness_events(self.witnesses.get(live, ()), prune_live=bool(live))
         return self._cache[key]
 
     def observed_index(self, live: bool) -> dict:
@@ -962,13 +963,24 @@ class Check:
     same_registry: bool
     family: dict
     _stamps: dict = field(default_factory=dict)
+    base_inp: Input | None = field(default=None, repr=False)
     _witness_rows: dict | None = field(default=None, init=False, repr=False)
+    _stream_match: bool | None = field(default=None, init=False, repr=False)
 
     def stamps(self, live: bool) -> dict:
         if live not in self._stamps:
+            if (self.base_inp is not None and live in self.base_inp.observed
+                    and self.base_inp.witness_streams):
+                if self._stream_match is None:
+                    cur_sig = confidence.witness_stream_signature(self.snapshot, self.family)
+                    self._stream_match = confidence.witness_streams_match(cur_sig, self.base_inp.witness_streams)
+                if self._stream_match:
+                    self._stamps[live] = self.base_inp.observed_index(live)
+                    return self._stamps[live]
             if self._witness_rows is None:
                 self._witness_rows = confidence.witness_snapshot(self.snapshot, self.family)
-            self._stamps[live] = confidence.stamp_index(confidence.stamp(self._witness_rows[live]))
+            self._stamps[live] = confidence.stamp_index(
+                confidence.stamp(self._witness_rows[live], prune_live=bool(live)))
         return self._stamps[live]
 
 
@@ -1994,6 +2006,11 @@ class ArbSearch:
         self._reval_runs: dict[str, str] = {}   # dispatch run per key (neskoré callbacky po compare.end)
         self.revalidator.set_transition_hook(self._on_revalidation_transition)
         self._last_ops_review_sync = 0.0
+        self._ops_sync_lock = threading.Lock()
+        self._ops_sync_thread: threading.Thread | None = None
+        self._ops_sync_running = False
+        self._ops_sync_pending_now: float | None = None
+        self._ops_sync_stop = threading.Event()
         self._next_identity_review = 0.0
         self._lock = threading.Lock()
         self._stats_lock = threading.Lock()
@@ -2579,6 +2596,9 @@ class ArbSearch:
                 self.revalidator._total_stake = stake
             now = self._clock()
             self._end_run(now)           # nové parametre výpočtu = nový beh štatistík
+            ops_stop = getattr(self, "_ops_sync_stop", None)
+            if ops_stop is not None:
+                ops_stop.clear()
             self.running, self.started_at, self.stopped_at, self.error = True, now, None, None
             self._begin_run(self.profiles.snapshot(), now)
             if self._archive_ram_blocked():
@@ -2642,7 +2662,71 @@ class ArbSearch:
                     if self._thread is thread:
                         log.error("arb worker sa nezastavil do %ss — fail-closed, DB sa nezatvára", join_timeout)
                 return False
+        self._stop_ops_review_sync(timeout=join_timeout)
         return True
+
+    def _trigger_ops_review_sync(self, now: float) -> None:
+        """Spustí synchronizáciu review dôkazov z `ops` na pozadí (single-flight, bez blokovania ArbSearch).
+        Ak práve beží predchádzajúci beh, zlučuje požiadavku a spustí ešte jeden prechod po dokončení."""
+        lock = getattr(self, "_ops_sync_lock", None)
+        if lock is None:
+            lock = self._ops_sync_lock = threading.Lock()
+            self._ops_sync_thread = None
+            self._ops_sync_running = False
+            self._ops_sync_pending_now = None
+            self._ops_sync_stop = threading.Event()
+        with lock:
+            if self._ops_sync_stop.is_set():
+                return
+            self._ops_sync_pending_now = now
+            if self._ops_sync_running:
+                return
+            self._ops_sync_running = True
+            t = threading.Thread(target=self._run_ops_review_sync, daemon=True, name="inspector-ops-review-sync")
+            self._ops_sync_thread = t
+            t.start()
+
+    def _run_ops_review_sync(self) -> None:
+        while True:
+            with self._ops_sync_lock:
+                if self._ops_sync_stop.is_set() or self._ops_sync_pending_now is None:
+                    self._ops_sync_running = False
+                    self._ops_sync_thread = None
+                    return
+                sync_now = self._ops_sync_pending_now
+                self._ops_sync_pending_now = None
+            try:
+                from ..review_queue import sync_ops_review_evidence
+                ops_snap = self.hub.ops_view()
+                if not self._ops_sync_stop.is_set():
+                    sync_ops_review_evidence(ops_snap, self.review_queue, now=sync_now)
+            except Exception:
+                log.debug("synchronizácia review_evidence z ops zlyhala", exc_info=True)
+
+    def wait_ops_review_sync(self, timeout: float | None = 5.0) -> bool:
+        """Počká na dobehnutie aktuálneho background `ops` review sync vlákna (pre testy/diagnostiku)."""
+        lock = getattr(self, "_ops_sync_lock", None)
+        if lock is None:
+            return True
+        with lock:
+            t = getattr(self, "_ops_sync_thread", None)
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=timeout)
+            return not t.is_alive()
+        return True
+
+    def _stop_ops_review_sync(self, timeout: float | None = 5.0) -> None:
+        ops_stop = getattr(self, "_ops_sync_stop", None)
+        if ops_stop is not None:
+            ops_stop.set()
+        lock = getattr(self, "_ops_sync_lock", None)
+        if lock is None:
+            return
+        with lock:
+            self._ops_sync_pending_now = None
+            t = getattr(self, "_ops_sync_thread", None)
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=timeout)
 
     def _archive_gate_stop(self) -> None:
         """Dvojitá porucha (writer len RAM): pauza fail-closed na ďalšom ticku.
@@ -2723,6 +2807,9 @@ class ArbSearch:
                     self._archive_gate_stop()
                     return
                 self._save_run(self._clock())
+                maybe_gc = getattr(self.hub, "maybe_full_gc", None)
+                if maybe_gc is not None:
+                    maybe_gc()
                 self._wake.wait(max(0.0, self.interval - spent))
                 self._wake.clear()
         except Exception as e:  # noqa: BLE001 - nečakaná chyba (vrátane priameho zapisu bez writera)
@@ -2746,14 +2833,16 @@ class ArbSearch:
         if mark:
             mark("registry")
         self._seq += 1
-        phases, events, witnesses = {}, {}, {}
+        phases, events, witnesses, witness_streams = {}, {}, {}, ()
         with self.hub.snapshot(now) as snapshot:              # jeden lokálny okamih pre celý výpočet
             if mark:
                 mark("snapshot")
             el = self.eligibility()
             family = {bk: fam for fam, members in el["families"].items() for bk in members}   # raz za cyklus
             if el["ok"]:
-                witnesses = confidence.witness_snapshot(snapshot, family) if evidence.available else {}
+                if evidence.available:
+                    witnesses = confidence.witness_snapshot(snapshot, family)
+                    witness_streams = confidence.witness_stream_signature(snapshot, family)
                 for live in (False, True):
                     sports = frozenset(config.LIVE_SPORTS) if live and config.LIVE_SPORTS else None
                     exports, families = [], set()
@@ -2775,17 +2864,22 @@ class ArbSearch:
                                    now=now)
                     phases[live] = Phase(live, exports, options, max_age)
             versions = {bk: self.hub.version(bk) for bk in sorted(family)}
-        observed = {live: confidence.stamp(witnesses.get(live, ())) for live in phases}
+        observed = {live: confidence.stamp(witnesses.get(live, ()), prune_live=bool(live)) for live in phases}
+        for live in (False, True):
+            if live not in phases and not witnesses.get(live):
+                confidence.prune_row_caches(live)
         revision = {"seq": self._seq, "at": now, "registry": evidence.revision, "books": versions}
         revision["digest"] = hashlib.sha256(json.dumps(revision, sort_keys=True, default=str).encode()).hexdigest()[:12]
-        return Input(self._seq, now, evidence, el, family, phases, events, witnesses, observed, revision)
+        return Input(self._seq, now, evidence, el, family, phases, events, witnesses, observed, revision,
+                     witness_streams=witness_streams)
 
     def _check(self, inp: Input) -> Check:
         checked_at = self._clock()
         final = evidence_snapshot(now=checked_at)             # I/O registra: pred zámkom aj pred kontrolami
         with self.hub.snapshot(checked_at) as snapshot:
             pass                                               # snímka sa ponechá pre obe dráhy
-        return Check(checked_at, final, snapshot, inp.evidence.revision == final.revision, inp.family)
+        return Check(checked_at, final, snapshot, inp.evidence.revision == final.revision, inp.family,
+                     base_inp=inp)
 
     def _route_tipsport_review(self, comp: Computation, inp: Input) -> None:
         if self.review_queue is None or inp.now < self._next_identity_review:
@@ -2800,11 +2894,18 @@ class ArbSearch:
             return
         try:
             known = self.review_queue.existing_keys([c[0] for c in cases])
+            batch = []
             for i, proposal in enumerate(_review_proposals(cases, native, known), 1):
-                self.review_queue.submit(now=inp.now, **proposal)
+                batch.append(proposal)
                 known.add(proposal["dedup_key"])
                 if i == 8:
                     break
+            if batch:
+                if hasattr(self.review_queue, "submit_many"):
+                    self.review_queue.submit_many(batch, now=inp.now)
+                else:
+                    for proposal in batch:
+                        self.review_queue.submit(now=inp.now, **proposal)
         except Exception:
             log.warning("Návrhy identity: zápis odložený do ďalšej minúty", exc_info=True)
 
@@ -2866,7 +2967,7 @@ class ArbSearch:
                                                  worker_id=int(getattr(self, "_worker_id", 0) or 0))
                 except Exception:
                     log.debug("odložený revalidation trigger zlyhal", exc_info=True)
-        summary = summarize(lane.key, inp.seq, lane.params, comp)
+        summary = summarize(lane.key, inp.seq, lane.params, comp, lightweight=("B" not in self.lanes))
         with self._stats_lock:
             self.compare.processed(lane.key, inp, summary, metrics, active, comp.counts, run_id)
         if lane.key == "A":
@@ -2895,11 +2996,7 @@ class ArbSearch:
         now = self._clock()
         if self.review_queue is not None and (now - self._last_ops_review_sync) >= 60.0:
             self._last_ops_review_sync = now
-            try:
-                from ..review_queue import sync_ops_review_evidence
-                sync_ops_review_evidence(self.hub.ops_view(), self.review_queue, now=now)
-            except Exception:
-                log.debug("synchronizácia review_evidence z ops zlyhala", exc_info=True)
+            self._trigger_ops_review_sync(now)
         mark("ops")
         inp = self._input(mark)
         mark("export")

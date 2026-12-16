@@ -11,6 +11,7 @@ trhov na zápas).
 from __future__ import annotations
 
 import json
+import math
 import threading
 import time
 from collections import deque
@@ -18,9 +19,12 @@ from dataclasses import dataclass, field, replace
 
 from ..ingestion.contract import (CLOCK_AHEAD_SEC, CLOSED, OPEN, SNAPSHOT, SUSPENDED, Batch, Fixture, Market,
                                   Selection, valid_price)
-from ..ingestion.store import APPLIED, GAP, REJECTED
+from ..ingestion.store import APPLIED, GAP, REJECTED, _clone_fixture
 from .history import History
 from .quality import MinuteCounts, market_time
+
+_INF = math.inf
+_encode_event = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"), default=str).encode
 
 RECENT_MAX = 5000
 GONE_SEC = 1800.0
@@ -122,7 +126,7 @@ class Tracker:
             e["rs"] = True
         if msg:
             e["x"] = msg
-        j = json.dumps(e, ensure_ascii=False, separators=(",", ":"), default=str)
+        j = _encode_event(e)
         self._recent.append((self._seq, j))
         self.history.add((self._seq, e["t"], kind, src, e.get("f"), e.get("sp"),
                           None if fx is None else int(bool(fx.live)), j))
@@ -266,14 +270,25 @@ class Tracker:
                 f = tr.fx
                 if state.quality_since is not None and f.status == OPEN and at <= t + CLOCK_AHEAD_SEC:
                     q = state.counts(f.live, t)
-                    markets = [m for m in f.markets if m.status == OPEN]
-                    n = sum(s.offered for m in markets if m.confirmed_at is None for s in m.selections)
+                    n = 0
+                    all_refreshed = tr.quality_complete
+                    for m in f.markets:
+                        if m.status != OPEN:
+                            continue
+                        if m.confirmed_at is None:
+                            for s in m.selections:
+                                if s.status == OPEN and s.price is not None:
+                                    n += 1
+                        elif all_refreshed:
+                            for s in m.selections:
+                                if s.status == OPEN and s.price is not None:
+                                    all_refreshed = False
+                                    break
                     q.add(t, "unchanged", n)
                     q.add(t, "confirmed_selections", n)
-                    if n and tr.quality_complete and all(m.confirmed_at is None or not any(s.offered for s in m.selections)
-                                                for m in markets):
+                    if n and all_refreshed:
                         q.add(t, "refreshed")
-                tr.fx = replace(tr.fx, confirmed_at=at)
+                tr.fx = _clone_fixture(f, confirmed_at=at)
         for fid, fx in validated.items():
             if fx is None:
                 tr = self.tracks.get((bk, src, fid))
@@ -352,30 +367,110 @@ class Tracker:
         if old.markets is new.markets and (q is None or new.confirmed_at <= old.confirmed_at):
             return
         unchanged = confirmed = 0
+        can_advance = q is not None and new.status == OPEN
         complete_refresh = complete and new.status == OPEN
+        limit_ahead = t + CLOCK_AHEAD_SEC
+        if can_advance:
+            same_fx_confirm = (
+                new.confirmed_at == old.confirmed_at
+                and new.complete == old.complete
+                and new.observed_at == old.observed_at
+                and new.extra == old.extra
+            )
+            nca = new.confirmed_at
+            new_fx_ca = nca if (type(nca) is float and 0.0 < nca < _INF and not new.extra) else None
+            oca = old.confirmed_at
+            old_fx_ca = oca if (type(oca) is float and 0.0 < oca < _INF and not old.extra) else None
+        else:
+            same_fx_confirm = True
+            new_fx_ca = old_fx_ca = None
         # Po validácii v store sú ID jedinečné. Po pop ostanú iba odstránené položky.
         om = {m.id: m for m in old.markets}
         for m in new.markets:
             o = om.pop(m.id, None)
-            advancing = (q is not None and new.status == OPEN and m.status == OPEN and
-                         0 < market_time(new, m) <= t + CLOCK_AHEAD_SEC and
-                         (tr.quality_complete if o is None else market_time(new, m) > market_time(old, o)))
+            if o is m:
+                if not can_advance or m.status != OPEN or m.confirmed_at is not None or same_fx_confirm:
+                    advancing = False
+                else:
+                    me = m.extra
+                    if new_fx_ca is not None and (not me or (type(me) is dict and me.get("confirmed_by_fixture") is True and me.get("unconfirmed") is not True)):
+                        mt_new = new_fx_ca
+                    else:
+                        mt_new = market_time(new, m)
+                    if 0 < mt_new <= limit_ahead:
+                        if old_fx_ca is not None and (not me or (type(me) is dict and me.get("confirmed_by_fixture") is True and me.get("unconfirmed") is not True)):
+                            mt_old = old_fx_ca
+                        else:
+                            mt_old = market_time(old, o)
+                        advancing = mt_new > mt_old
+                    else:
+                        advancing = False
+                if advancing:
+                    n = 0
+                    for s in m.selections:
+                        if s.status == OPEN and s.price is not None:
+                            n += 1
+                    confirmed += n
+                    if old.status == OPEN:
+                        unchanged += n
+                elif q is not None and complete_refresh and m.status == OPEN:
+                    for s in m.selections:
+                        if s.status == OPEN and s.price is not None:
+                            complete_refresh = False
+                            break
+                continue
+            if can_advance and m.status == OPEN:
+                mc = m.confirmed_at
+                if type(mc) is float and 0.0 < mc < _INF:
+                    mt_new = mc
+                elif mc is None and new_fx_ca is not None and (
+                        not (me := m.extra) or (type(me) is dict and me.get("confirmed_by_fixture") is True
+                                                and me.get("unconfirmed") is not True)):
+                    mt_new = new_fx_ca
+                else:
+                    mt_new = market_time(new, m)
+                if 0 < mt_new <= limit_ahead:
+                    if o is None:
+                        advancing = tr.quality_complete
+                    else:
+                        oc = o.confirmed_at
+                        if type(oc) is float and 0.0 < oc < _INF:
+                            mt_old = oc
+                        elif oc is None and old_fx_ca is not None and (
+                                not (oe := o.extra) or (type(oe) is dict and oe.get("confirmed_by_fixture") is True
+                                                        and oe.get("unconfirmed") is not True)):
+                            mt_old = old_fx_ca
+                        else:
+                            mt_old = market_time(old, o)
+                        advancing = mt_new > mt_old
+                else:
+                    advancing = False
+            else:
+                advancing = False
             if q is not None and complete_refresh and m.status == OPEN and not advancing:
-                complete_refresh = not any(s.offered for s in m.selections)
+                for s in m.selections:
+                    if s.status == OPEN and s.price is not None:
+                        complete_refresh = False
+                        break
             if o is None:
                 tr.mseen[m.id] = m.observed_at or t
                 tr.gone.pop(m.id, None)
                 if advancing:
-                    confirmed += sum(s.offered for s in m.selections)
+                    for s in m.selections:
+                        if s.status == OPEN and s.price is not None:
+                            confirmed += 1
                 emit("market_new", m, msg=f"{len(m.selections)} výberov")
                 continue
             # Nový čas potvrdenia nie je zmena ponuky. Pri znovuotvorení zápasu
             # ponechaj pôvodné rozlíšenie úplnej zhody trhu a zmeneného trhu.
-            if o is m or (o == m if old.status != OPEN else
-                          o.status == m.status and o.type_id == m.type_id and o.name == m.name and
-                          o.semantics == m.semantics and o.selections == m.selections):
+            if (o == m if old.status != OPEN else
+                    o.status == m.status and o.type_id == m.type_id and o.name == m.name and
+                    o.semantics == m.semantics and (o.selections is m.selections or o.selections == m.selections)):
                 if advancing:
-                    n = sum(s.offered for s in m.selections)
+                    n = 0
+                    for s in m.selections:
+                        if s.status == OPEN and s.price is not None:
+                            n += 1
                     confirmed += n
                     if old.status == OPEN:
                         unchanged += n

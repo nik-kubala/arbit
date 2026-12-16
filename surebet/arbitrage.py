@@ -8,22 +8,34 @@ Tým pádom je výplata rovnaká nech skončí zápas akokoľvek.
 """
 from __future__ import annotations
 
+import array
+import inspect
 import math
 from decimal import Decimal
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
+from types import MappingProxyType
 
-from . import consistency, settlement, settlement_rules
+from . import _native_accel, consistency, settlement, settlement_rules
 from . import providers
 from .ingestion import registry
 from .ingestion.semantics import SPORTS
 from .markets import combo_outcomes, combo_parts, is_half, leg_key, parse, role_interval, side_free
-from .models import CONFIRMED, PROVISIONAL, Event, Leg, ProvisionalGroup, Quote, SnapshotMarkets, Surebet, _SnapRef
+from .models import (CONFIRMED, PROVISIONAL, Event, Leg, ProvisionalGroup, Quote, SnapshotMarkets, Surebet,
+                     _SnapRef, _swapped_outcome)
 
 
 def _resolve_quote(ev: Event, market: str, outcome: str, q):
     return ev.markets[market][outcome][q.idx] if type(q) is _SnapRef else q
+
+
+_INF = math.inf
+_NAN = math.nan
+_AXIS_BOUND_MAX = 100_000_000
+# Python int -> C double je presný len do 2^53; väčšie int ceny/vklady idú cez čistý Python (Decimal(str(p))).
+_INT_MAX_F64 = 1 << 53
+_FALLBACK = object()
 
 # Ktoré výsledky musí trh mať, aby pokrýval všetky možnosti
 TWO_WAY_TOTALS = ("over", "under")
@@ -32,7 +44,36 @@ _LEVEL = frozenset({"regtime", "half1", "half2", *(f"quarter{i}" for i in range(
                     *(f"period{i}" for i in range(1, 4))})
 
 
-def required_outcomes(market: str, outcomes: dict[str, list[Quote]], sport: str | None = None) -> tuple[str, ...] | None:
+_EMPTY_OUTCOMES = MappingProxyType({})
+
+
+@lru_cache(maxsize=64)
+def _sport_call_mode(fn, min_pos: int) -> int:
+    """Detect how callable ``fn`` accepts an optional ``sport`` argument:
+    0 = does not accept sport, 1 = accepts ``sport=`` keyword, 2 = positional-only."""
+    target = getattr(fn, "side_effect", None)
+    if callable(target):
+        fn = target
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return 0
+    params = list(sig.parameters.values())
+    sp_param = sig.parameters.get("sport")
+    if sp_param is not None:
+        if sp_param.kind == inspect.Parameter.POSITIONAL_ONLY:
+            return 2
+        return 1
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params):
+        return 1
+    pos = [p for p in params if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)]
+    if len(pos) >= min_pos or any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params):
+        return 2
+    return 0
+
+
+def required_outcomes(market: str, outcomes: dict[str, list[Quote]],
+                      sport: str | None = None) -> tuple[str, ...] | None:
     """Výsledky, ktoré spolu pokrývajú každý koniec trhu bez vrátenia vkladu; None = trh sa sám nepočíta."""
     mk = parse(market)               # jediný kodek kľúča (WP3.2)
     if mk.family == "h2h":
@@ -53,8 +94,28 @@ def required_outcomes(market: str, outcomes: dict[str, list[Quote]], sport: str 
     if mk.family == "oddeven":       # párny / nepárny počet
         return ("odd", "even")
     if mk.way and mk.family.startswith("x:"):      # kombinovaný trh: celý súčin výsledkov častí
-        return combo_outcomes(market, sport=sport)
+        mode = _sport_call_mode(combo_outcomes, 2)
+        if mode == 1:
+            return combo_outcomes(market, sport=sport)
+        if mode == 2:
+            return combo_outcomes(market, sport)
+        return combo_outcomes(market)
     return None  # neznámy trh -> preskočiť
+
+
+_DEFAULT_REQUIRED_OUTCOMES = required_outcomes
+
+
+def _call_required_outcomes(market: str, outcomes, sport: str | None = None) -> tuple[str, ...] | None:
+    fn = required_outcomes
+    if fn is _DEFAULT_REQUIRED_OUTCOMES:
+        return fn(market, outcomes, sport=sport)
+    mode = _sport_call_mode(fn, 3)
+    if mode == 1:
+        return fn(market, outcomes, sport=sport)
+    if mode == 2:
+        return fn(market, outcomes, sport)
+    return fn(market, outcomes)
 
 
 @lru_cache(maxsize=65536)
@@ -156,6 +217,22 @@ def calc_stakes(prices: list[float], total_stake: float, round_to: float = 0) ->
     Nefinite/≤1 cena, nekladné/non-finite total alebo round_to, alebo total < n*0,01
     -> ValueError (predtým delenie nulou / nan-limbo / tichý zlom súčtu);
     volajúci filtre (_fresh) ceny drží platné, surové vstupy si treba overiť valid_price."""
+    if _native_accel.ENABLED and type(prices) in (list, tuple) and prices:
+        tt = type(total_stake)
+        rt = type(round_to)
+        if ((tt is float or (tt is int and total_stake <= _INT_MAX_F64))
+                and (rt is float or (rt is int and round_to <= _INT_MAX_F64))
+                and 0 < total_stake < _INF and 0 <= round_to < _INF):
+            ok = True
+            for p in prices:
+                tp = type(p)
+                if not ((tp is float or (tp is int and p <= _INT_MAX_F64)) and 1 < p < _INF):
+                    ok = False
+                    break
+            if ok:
+                res = _native_accel.calc_stakes_native(prices, float(total_stake), float(round_to))
+                if res is not None:
+                    return res
     if not prices or not all(valid_price(p) for p in prices) \
             or not isinstance(total_stake, (int, float)) or isinstance(total_stake, bool) \
             or not math.isfinite(total_stake) or total_stake <= 0 \
@@ -322,7 +399,7 @@ def _leg_payouts(market: str, legs: list[dict], sport: str | None = None) -> tup
             else:
                 needed = required_outcomes(market, {o: [None] for o in names}, sport=canon_sport or None)
         else:
-            needed = required_outcomes(market, {o: [None] for o in names}, sport=canon_sport or None)
+            needed = _call_required_outcomes(market, {o: [None] for o in names}, canon_sport or None)
     except Exception:
         needed = None
     if needed and set(names) == set(needed) and len(names) == len(needed):
@@ -576,8 +653,8 @@ def _fresh(quotes: list[Quote], max_age_sec: float | None, now: float,
     if not max_age_sec:
         return quotes
     # WP1.6 (K2): vekový limit znamená POZNANÝ vek – kurz bez updated aj expires je nepoužiteľný
-    return [q for q in quotes if isinstance(q.updated, (int, float)) and math.isfinite(q.updated)
-            and now - q.updated <= max_age_sec]
+    return [q for q in quotes if isinstance(q.updated, (int, float)) and not isinstance(q.updated, bool)
+            and math.isfinite(q.updated) and now - q.updated <= max_age_sec]
 
 
 def book_ok(bookmaker: str, books: list[str] | None) -> bool:
@@ -665,11 +742,182 @@ FLIP_RATIO = 1.5          # o koľko musí byť jeden tím jasný favorit, aby s
 _MAIN_MARKETS = ("h2h_regtime", "h2h")
 
 
+class _NativeUnsafe(TypeError):
+    """Platná cena, ktorú nemožno presne odovzdať ako C double (int > 2^53, podtriedy int/float):
+    celý natívny pokus sa vzdá (_FALLBACK) a rozhodne čistý Python s Decimal(str(p)). Cenu nikdy nezahodí."""
+
+
+def _native_guard(fn):
+    """Natívny pokus pri _NativeUnsafe vráti _FALLBACK (čistý Python), nikdy nevynechá kurz."""
+    import functools
+
+    @functools.wraps(fn)
+    def wrapper(*a, **kw):
+        try:
+            return fn(*a, **kw)
+        except _NativeUnsafe:
+            return _FALLBACK
+    return wrapper
+
+
+def _snap_parts(mk):
+    """Vráti (ploché časti, swapped_any) pre SnapshotMarkets, inak None.
+
+    Časti sú `mk._flat_parts()` (single pohľady v poradí `_get_market`, aj z vnorených skupín);
+    `swapped_any` je None, ak žiadna časť nie je prehodená (rýchla cesta), inak True –
+    prehodený kľúč sa vtedy hľadá cez `src._swap_map()`. Riadky môžu byť 8-tice aj kompaktné
+    5-tice `(role, price, slot, mid, sid)` s `src._meta = (book, link, fid, src, token)`."""
+    if type(mk) is not SnapshotMarkets:
+        return None
+    parts = mk._flat_parts()
+    return parts, (True if any(sw for _, sw in parts) else None)
+
+
+def _row_view(src, rows):
+    """(index ceny, index slotu, kniha pre kompaktné riadky alebo None) pre riadky jednej single časti."""
+    meta = src._meta
+    if meta is not None and len(rows[0]) == 5:
+        return 1, 2, meta[0]
+    return 2, 4, None
+
+
+def _fast_valid_price(p) -> bool:
+    tp = type(p)
+    if tp is float:
+        return 1.0 < p < _INF
+    if tp is int:
+        if p > _INT_MAX_F64:
+            raise _NativeUnsafe(p)
+        return 1 < p
+    if valid_price(p):
+        raise _NativeUnsafe(p)
+    return False
+
+
+def _fast_num_ok(x) -> bool:
+    tx = type(x)
+    if tx is float:
+        return not math.isnan(x)
+    if tx is int:
+        return -_INT_MAX_F64 <= x <= _INT_MAX_F64
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and not math.isnan(x)
+
+
+def _fast_finite_ok(x) -> bool:
+    tx = type(x)
+    if tx is float:
+        return math.isfinite(x)
+    if tx is int:
+        return -_INT_MAX_F64 <= x <= _INT_MAX_F64
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+
+
+def _snap_raw_outcomes(parts, swap_revs, key: str) -> dict[str, list]:
+    """Zoskupí surové riadky trhu `key` podľa role bez tvorby _SnapshotQuote.
+    Každý záznam v zozname je plochá pätica za sebou: (book, price, expires, updated) v presnom poradí _build."""
+    outs: dict[str, list] = {}
+    for src, swapped in parts:
+        if swapped:
+            raw_m = src._swap_map().get(key)
+            if raw_m is None:
+                continue
+            rows = src._data.get(raw_m)
+        else:
+            rows = src._data.get(key)
+        if not rows:
+            continue
+        dl = src.deadlines[0]
+        s_exp = src._slot_expiries
+        s_upd = src._slot_updates
+        meta = src._meta
+        if meta is not None and len(rows[0]) == 5:
+            cbook = meta[0]
+            for role, price, slot, _, _ in rows:
+                o = _swapped_outcome(raw_m, role) if swapped else role
+                end = s_exp[slot]
+                exp = end if dl is None or end <= dl else dl
+                at = s_upd[slot]
+                bucket = outs.get(o)
+                if bucket is None:
+                    outs[o] = [cbook, price, exp, at]
+                else:
+                    bucket.append(cbook)
+                    bucket.append(price)
+                    bucket.append(exp)
+                    bucket.append(at)
+        else:
+            for role, book, price, _, slot, _, _, _ in rows:
+                o = _swapped_outcome(raw_m, role) if swapped else role
+                end = s_exp[slot]
+                exp = end if dl is None or end <= dl else dl
+                at = s_upd[slot]
+                bucket = outs.get(o)
+                if bucket is None:
+                    outs[o] = [book, price, exp, at]
+                else:
+                    bucket.append(book)
+                    bucket.append(price)
+                    bucket.append(exp)
+                    bucket.append(at)
+    return outs
+
+
+def _flipped_books_snap(parts, swap_revs, max_age_sec, now, books, exclude) -> set[str]:
+    for market in _MAIN_MARKETS:
+        outs = _snap_raw_outcomes(parts, swap_revs, market)
+        h_raw = outs.get("home")
+        a_raw = outs.get("away")
+        if not h_raw or not a_raw:
+            continue
+        h_max: dict[str, float] = {}
+        a_max: dict[str, float] = {}
+        check_age = bool(max_age_sec)
+        for target, raw in ((h_max, h_raw), (a_max, a_raw)):
+            for idx in range(0, len(raw), 4):
+                book, price, exp, at = raw[idx], raw[idx + 1], raw[idx + 2], raw[idx + 3]
+                if not _fast_valid_price(price):
+                    continue
+                if exp is not None and not (now <= exp):
+                    continue
+                if books and not book_ok(book, books):
+                    continue
+                if exclude and book_ok(book, exclude):
+                    continue
+                if check_age and not (isinstance(at, (int, float)) and not isinstance(at, bool)
+                                      and math.isfinite(at) and now - at <= max_age_sec):
+                    continue
+                prev = target.get(book)
+                if prev is None or price > prev:
+                    target[book] = price
+        side: dict[str, int] = {}
+        ratio = FLIP_RATIO
+        for book in h_max.keys() & a_max.keys():
+            h, a = h_max[book], a_max[book]
+            if h > 1 and a > 1:
+                side[book] = 1 if a >= h * ratio else -1 if h >= a * ratio else 0
+        home_fav = {b for b, s in side.items() if s == 1}
+        away_fav = {b for b, s in side.items() if s == -1}
+        if home_fav and away_fav:
+            if len(home_fav) == len(away_fav):
+                return home_fav | away_fav
+            return home_fav if len(home_fav) < len(away_fav) else away_fav
+    return set()
+
+
 def flipped_books(ev: Event, quotes_of=None) -> set[str]:
     """Stávkovky, ktoré majú pri zápase favorita na OPAČNEJ strane než ostatné – tímy sú u nich prehodené
     (12. 11. 2026: hokej ženy Japonsko – Rakúsko, Tipsport domáci 3.89 vs Fortuna hostia 4.2 = falošný surebet 36 %).
     Skutočný trh sa v tom, kto je jasný favorit, nelíši; pri nerozhodnom pomere (1 : 1) sa vyradia obe strany.
     `quotes_of` = kurzy po filtroch hľadania (čerstvosť, stávkovky); hlasovať smie len to, čo by hľadanie použilo."""
+    if _native_accel.ENABLED and quotes_of is not None and not getattr(quotes_of, "_has_stats", True):
+        meta = getattr(quotes_of, "_meta", None)
+        if meta is not None:
+            sp = _snap_parts(ev.markets)
+            if sp is not None:
+                try:
+                    return _flipped_books_snap(sp[0], sp[1], meta[0], meta[1], meta[2], meta[3])
+                except _NativeUnsafe:
+                    pass
     mk = ev.markets
     for market in _MAIN_MARKETS:
         if quotes_of is not None:
@@ -724,8 +972,364 @@ def _line_groups(ev: Event) -> dict:
     return groups
 
 
+@_native_guard
+def _line_best_native(ev: Event, dim, keys, filt, total_stake, min_profit, max_profit, round_to, family):
+    k_len = len(keys)
+    if (k_len < 2 or getattr(filt, "_has_stats", False)
+            or not _fast_finite_ok(total_stake) or total_stake <= 0
+            or not _fast_finite_ok(round_to) or round_to < 0
+            or not _fast_num_ok(min_profit) or not _fast_num_ok(max_profit)):
+        return _FALLBACK
+    up, down = ("over", "under") if dim.family == "totals" else ("home", "away")
+    lo_list: list[int] = []
+    hi_list: list[int] = []
+    for k in keys:
+        lv = full_win(k, up)[0]
+        hv = full_win(k, down)[1]
+        if not (-_AXIS_BOUND_MAX <= lv <= _AXIS_BOUND_MAX and -_AXIS_BOUND_MAX <= hv <= _AXIS_BOUND_MAX):
+            return _FALLBACK
+        lo_list.append(int(lv))
+        hi_list.append(int(hv))
+
+    fmeta = getattr(filt, "_meta", None)
+    inv_cut = (1.0 / (1.0 + (min_profit - 1e-3) / 100.0)) if -99.0 < min_profit < 1e9 else _INF
+    sp = _snap_parts(ev.markets)
+
+    # Fast scalar ceiling precheck BEFORE any array packing / book filtering / FFI:
+    # ~96% of line ladders have ZERO viable (ka, kb) pairs!
+    tu_list: list[float] = []
+    td_list: list[float] = []
+    max_up = 0.0
+    max_dn = 0.0
+    if sp is not None:
+        parts, swap_any = sp
+        if swap_any is None:
+            datas = tuple(src._data for src, _ in parts)
+            for k in keys:
+                mu = 0.0
+                md = 0.0
+                for data in datas:
+                    rows = data.get(k)
+                    if not rows:
+                        continue
+                    if len(rows[0]) == 5:
+                        for role, p, _, _, _ in rows:
+                            if role == up:
+                                if (1.0 < p < _INF) if type(p) is float else _fast_valid_price(p):
+                                    if p > mu:
+                                        mu = float(p)
+                            elif role == down:
+                                if (1.0 < p < _INF) if type(p) is float else _fast_valid_price(p):
+                                    if p > md:
+                                        md = float(p)
+                    else:
+                        for role, _, p, _, _, _, _, _ in rows:
+                            if role == up:
+                                if (1.0 < p < _INF) if type(p) is float else _fast_valid_price(p):
+                                    if p > mu:
+                                        mu = float(p)
+                            elif role == down:
+                                if (1.0 < p < _INF) if type(p) is float else _fast_valid_price(p):
+                                    if p > md:
+                                        md = float(p)
+                tu_list.append(mu)
+                td_list.append(md)
+                if mu > max_up:
+                    max_up = mu
+                if md > max_dn:
+                    max_dn = md
+        else:
+            part_maps = tuple((src._data, sw, src._swap_map() if sw else None) for src, sw in parts)
+            for k in keys:
+                mu = 0.0
+                md = 0.0
+                for data, swapped, smap in part_maps:
+                    if swapped:
+                        raw_m = smap.get(k)
+                        if raw_m is None:
+                            continue
+                        rows = data.get(raw_m)
+                    else:
+                        rows = data.get(k)
+                    if not rows:
+                        continue
+                    pi = 1 if len(rows[0]) == 5 else 2
+                    for row in rows:
+                        role = _swapped_outcome(raw_m, row[0]) if swapped else row[0]
+                        if role == up:
+                            p = row[pi]
+                            if (1.0 < p < _INF) if type(p) is float else _fast_valid_price(p):
+                                if p > mu:
+                                    mu = float(p)
+                        elif role == down:
+                            p = row[pi]
+                            if (1.0 < p < _INF) if type(p) is float else _fast_valid_price(p):
+                                if p > md:
+                                    md = float(p)
+                tu_list.append(mu)
+                td_list.append(md)
+                if mu > max_up:
+                    max_up = mu
+                if md > max_dn:
+                    max_dn = md
+    else:
+        ev_mkts = ev.markets
+        for k in keys:
+            mk = ev_mkts[k]
+            mu = 0.0
+            qs_u = mk.get(up)
+            if qs_u:
+                for q in qs_u:
+                    p = q.price
+                    if (1.0 < p < _INF) if type(p) is float else _fast_valid_price(p):
+                        if p > mu:
+                            mu = float(p)
+            md = 0.0
+            qs_d = mk.get(down)
+            if qs_d:
+                for q in qs_d:
+                    p = q.price
+                    if (1.0 < p < _INF) if type(p) is float else _fast_valid_price(p):
+                        if p > md:
+                            md = float(p)
+            tu_list.append(mu)
+            td_list.append(md)
+            if mu > max_up:
+                max_up = mu
+            if md > max_dn:
+                max_dn = md
+
+    if max_up <= 1.0 or max_dn <= 1.0 or (1.0 / max_up + 1.0 / max_dn) > inv_cut:
+        return None
+    if k_len <= 64:
+        any_viable = False
+        for i in range(k_len):
+            ta = tu_list[i]
+            if ta <= 1.0:
+                continue
+            la = lo_list[i]
+            inva = 1.0 / ta
+            if inva + 1.0 / max_dn > inv_cut:
+                continue
+            for j in range(k_len):
+                if i == j or la > hi_list[j] + 1:
+                    continue
+                tb = td_list[j]
+                if tb > 1.0 and inva + 1.0 / tb <= inv_cut:
+                    any_viable = True
+                    break
+            if any_viable:
+                break
+        if not any_viable:
+            return None
+
+    lo_arr = array.array("i", lo_list)
+    hi_arr = array.array("i", hi_list)
+    top_up_arr = array.array("d", tu_list)
+    top_down_arr = array.array("d", td_list)
+
+    fam_map: dict = {}
+    book_fam_cache: dict[str, int] = {}
+
+    def _fam_id(book: str) -> int:
+        fid = book_fam_cache.get(book)
+        if fid is not None:
+            return fid
+        f = family(book)
+        fid = fam_map.get(f)
+        if fid is None:
+            fid = len(fam_map) + 1
+            fam_map[f] = fid
+        book_fam_cache[book] = fid
+        return fid
+
+    up_offsets = array.array("I", [0])
+    up_prices = array.array("d")
+    up_fams = array.array("I")
+    down_offsets = array.array("I", [0])
+    down_prices = array.array("d")
+    down_fams = array.array("I")
+
+    try:
+        if fmeta is not None:
+            max_age_sec, now, books, exclude, bad = fmeta
+            if not _fast_num_ok(now) or (max_age_sec and not _fast_num_ok(max_age_sec)):
+                return _FALLBACK
+            check_age = bool(max_age_sec)
+            book_el_cache: dict[str, int] = {}
+
+            def _book_el(book: str) -> int:
+                v = book_el_cache.get(book)
+                if v is not None:
+                    return v
+                ok = 0 if (book in bad or (books and not book_ok(book, books)) or (exclude and book_ok(book, exclude))) else 1
+                book_el_cache[book] = ok
+                return ok
+
+            up_eligible = array.array("B")
+            down_eligible = array.array("B")
+            if sp is not None:
+                parts, swap_any = sp
+                for k in keys:
+                    outs = _snap_raw_outcomes(parts, swap_any, k)
+                    raw_u = outs.get(up)
+                    if raw_u:
+                        for idx in range(0, len(raw_u), 4):
+                            book, price, exp, at = raw_u[idx], raw_u[idx + 1], raw_u[idx + 2], raw_u[idx + 3]
+                            if (1.0 < price < _INF) if type(price) is float else _fast_valid_price(price):
+                                up_prices.append(float(price))
+                                up_fams.append(_fam_id(book))
+                                el = _book_el(book)
+                                if el and exp is not None:
+                                    if not (now <= exp):
+                                        el = 0
+                                if el and check_age:
+                                    if not (isinstance(at, (int, float)) and not isinstance(at, bool)
+                                            and math.isfinite(at) and now - at <= max_age_sec):
+                                        el = 0
+                                up_eligible.append(el)
+                            else:
+                                up_prices.append(_NAN)
+                                up_fams.append(0)
+                                up_eligible.append(0)
+                    up_offsets.append(len(up_prices))
+                    raw_d = outs.get(down)
+                    if raw_d:
+                        for idx in range(0, len(raw_d), 4):
+                            book, price, exp, at = raw_d[idx], raw_d[idx + 1], raw_d[idx + 2], raw_d[idx + 3]
+                            if (1.0 < price < _INF) if type(price) is float else _fast_valid_price(price):
+                                down_prices.append(float(price))
+                                down_fams.append(_fam_id(book))
+                                el = _book_el(book)
+                                if el and exp is not None:
+                                    if not (now <= exp):
+                                        el = 0
+                                if el and check_age:
+                                    if not (isinstance(at, (int, float)) and not isinstance(at, bool)
+                                            and math.isfinite(at) and now - at <= max_age_sec):
+                                        el = 0
+                                down_eligible.append(el)
+                            else:
+                                down_prices.append(_NAN)
+                                down_fams.append(0)
+                                down_eligible.append(0)
+                    down_offsets.append(len(down_prices))
+            else:
+                ev_mkts = ev.markets
+                for k in keys:
+                    mk = ev_mkts[k]
+                    for q in mk.get(up, ()):
+                        price = q.price
+                        if (1.0 < price < _INF) if type(price) is float else _fast_valid_price(price):
+                            up_prices.append(float(price))
+                            book = q.bookmaker
+                            up_fams.append(_fam_id(book))
+                            el = _book_el(book)
+                            if el and q.expires is not None:
+                                if not (now <= q.expires):
+                                    el = 0
+                            if el and check_age:
+                                at = q.updated
+                                if not (isinstance(at, (int, float)) and not isinstance(at, bool)
+                                        and math.isfinite(at) and now - at <= max_age_sec):
+                                    el = 0
+                            up_eligible.append(el)
+                        else:
+                            up_prices.append(_NAN)
+                            up_fams.append(0)
+                            up_eligible.append(0)
+                    up_offsets.append(len(up_prices))
+                    for q in mk.get(down, ()):
+                        price = q.price
+                        if (1.0 < price < _INF) if type(price) is float else _fast_valid_price(price):
+                            down_prices.append(float(price))
+                            book = q.bookmaker
+                            down_fams.append(_fam_id(book))
+                            el = _book_el(book)
+                            if el and q.expires is not None:
+                                if not (now <= q.expires):
+                                    el = 0
+                            if el and check_age:
+                                at = q.updated
+                                if not (isinstance(at, (int, float)) and not isinstance(at, bool)
+                                        and math.isfinite(at) and now - at <= max_age_sec):
+                                    el = 0
+                            down_eligible.append(el)
+                        else:
+                            down_prices.append(_NAN)
+                            down_fams.append(0)
+                            down_eligible.append(0)
+                    down_offsets.append(len(down_prices))
+
+            rc, hit = _native_accel.line_best_native(
+                lo_arr, hi_arr, top_up_arr, top_down_arr,
+                up_offsets, up_prices, up_fams, up_eligible,
+                down_offsets, down_prices, down_fams, down_eligible,
+                float(total_stake), float(round_to), float(min_profit), float(max_profit),
+            )
+            if rc < 0:
+                return _FALLBACK
+            if rc == _native_accel.SB_NONE or hit is None:
+                return None
+            key_a, key_b, quote_a, quote_b, profit_pct, total_out, stake_a, stake_b = hit
+            ka, kb = keys[key_a], keys[key_b]
+            qa = ev.markets[ka][up][quote_a]
+            qb = ev.markets[kb][down][quote_b]
+            legs = [
+                Leg(up, qa.bookmaker, qa.price, stake_a, qa.link, qa.updated, qa.slip, qa.where, quote=qa),
+                Leg(down, qb.bookmaker, qb.price, stake_b, qb.link, qb.updated, qb.slip, qb.where, quote=qb),
+            ]
+            return Surebet(ev, f"{ka}~{kb}", profit_pct, total_out, legs)
+
+        # Custom filt closure (no _meta): pack filt(k) with precomputed raw top_up / top_down
+        filt_up_lists: list = []
+        filt_down_lists: list = []
+        for k in keys:
+            fk = filt(k)
+            f_up = fk.get(up) or ()
+            f_dn = fk.get(down) or ()
+            filt_up_lists.append(f_up)
+            filt_down_lists.append(f_dn)
+            for q in f_up:
+                p = q.price
+                up_prices.append(float(p) if ((1.0 < p < _INF) if type(p) is float else _fast_valid_price(p)) else _NAN)
+                up_fams.append(_fam_id(q.bookmaker))
+            up_offsets.append(len(up_prices))
+            for q in f_dn:
+                p = q.price
+                down_prices.append(float(p) if ((1.0 < p < _INF) if type(p) is float else _fast_valid_price(p)) else _NAN)
+                down_fams.append(_fam_id(q.bookmaker))
+            down_offsets.append(len(down_prices))
+
+        rc, hit = _native_accel.line_best_native(
+            lo_arr, hi_arr, top_up_arr, top_down_arr,
+            up_offsets, up_prices, up_fams, None,
+            down_offsets, down_prices, down_fams, None,
+            float(total_stake), float(round_to), float(min_profit), float(max_profit),
+        )
+        if rc < 0:
+            return _FALLBACK
+        if rc == _native_accel.SB_NONE or hit is None:
+            return None
+        key_a, key_b, quote_a, quote_b, profit_pct, total_out, stake_a, stake_b = hit
+        ka, kb = keys[key_a], keys[key_b]
+        qa = _resolve_quote(ev, ka, up, filt_up_lists[key_a][quote_a])
+        qb = _resolve_quote(ev, kb, down, filt_down_lists[key_b][quote_b])
+        legs = [
+            Leg(up, qa.bookmaker, qa.price, stake_a, qa.link, qa.updated, qa.slip, qa.where, quote=qa),
+            Leg(down, qb.bookmaker, qb.price, stake_b, qb.link, qb.updated, qb.slip, qb.where, quote=qb),
+        ]
+        return Surebet(ev, f"{ka}~{kb}", profit_pct, total_out, legs)
+    except (TypeError, ValueError, OverflowError):
+        return _FALLBACK
+
+
 def _line_best(ev: Event, dim, keys, filt, total_stake, min_profit, max_profit, round_to, family) -> Surebet | None:
     """Najlepšia dvojica čiar jednej dimenzie; číta len trhy `keys`."""
+    if _native_accel.ENABLED:
+        res = _line_best_native(ev, dim, keys, filt, total_stake, min_profit, max_profit, round_to, family)
+        if res is not _FALLBACK:
+            return res
     up, down = ("over", "under") if dim.family == "totals" else ("home", "away")
     # hranice a stropy raz na kľúč (predtým O(K²·B) prepočtov v dvojitej slučke)
     lo = {k: full_win(k, up)[0] for k in keys}
@@ -797,14 +1401,34 @@ def _axis_covers(ev: Event, filt, total_stake, min_profit, max_profit, round_to,
     return found
 
 
-def _axis_groups(ev: Event, markets=None) -> dict:
+def _axis_groups(ev: Event, markets=None, known_dim=None) -> dict:
     """Nohy osí: dim -> [(trh, výsledok, interval, najlepšia cena)] v poradí ev.markets (alebo `markets`);
     os bez nohy s platnou cenou chýba, preto poradie osí závisí od cien."""
     if type(ev.markets) is SnapshotMarkets:
-        return ev.markets._raw_axis_groups(ev.sport, axis_dim, leg_interval, markets)
+        return ev.markets._raw_axis_groups(ev.sport, axis_dim, leg_interval, markets, known_dim)
     groups: dict = {}
+    if _native_accel.ENABLED:
+        sport = ev.sport
+        ev_mkts = ev.markets
+        for market in (ev_mkts if markets is None else markets):
+            dim = known_dim if known_dim is not None else axis_dim(sport, market)
+            if dim is None:
+                continue
+            for o, quotes in ev_mkts[market].items():
+                iv = leg_interval(market, o)
+                if iv is None:
+                    continue
+                top = 0
+                for q in quotes:
+                    p = q.price
+                    if (1.0 < p < _INF) if type(p) is float else valid_price(p):
+                        if p > top:
+                            top = p
+                if top > 1:
+                    groups.setdefault(dim, []).append((market, o, iv, top))
+        return groups
     for market in (ev.markets if markets is None else markets):
-        dim = axis_dim(ev.sport, market)
+        dim = known_dim if known_dim is not None else axis_dim(ev.sport, market)
         if dim is None:
             continue
         for o, quotes in ev.markets[market].items():
@@ -815,8 +1439,270 @@ def _axis_groups(ev: Event, markets=None) -> dict:
     return groups
 
 
+@_native_guard
+def _axis_best_native(ev: Event, dim, raw, filt, total_stake, min_profit, max_profit, round_to, family):
+    max_legs = MAX_LEGS
+    if (not (1 <= max_legs <= 4) or getattr(filt, "_has_stats", False)
+            or not _fast_finite_ok(total_stake) or total_stake <= 0
+            or not _fast_finite_ok(round_to) or round_to < 0
+            or not _fast_num_ok(min_profit) or not _fast_num_ok(max_profit)):
+        return _FALLBACK
+    n_raw = len(raw)
+    if n_raw < 2:
+        return None
+
+    is_count = dim[0] == "count"
+    neg_inf = _native_accel.SB_NEG_INF
+    pos_inf = _native_accel.SB_POS_INF
+    start_p1 = 0 if is_count else neg_inf
+    c_lo: list[int] = []
+    c_hi: list[int] = []
+    c_pr: list[float] = []
+    c_oid: list[int] = []
+    lo_append = c_lo.append
+    hi_append = c_hi.append
+    pr_append = c_pr.append
+    oid_append = c_oid.append
+    oid_map: dict[str, int] = {}
+    has_left = False
+    has_right = False
+
+    for _m, o, (lo_v, hi_v), top in raw:
+        if lo_v == -_INF:
+            lo_i = neg_inf
+        elif -_AXIS_BOUND_MAX <= lo_v <= _AXIS_BOUND_MAX:
+            lo_i = int(lo_v)
+        else:
+            return _FALLBACK
+        if hi_v == _INF:
+            hi_i = pos_inf
+        elif -_AXIS_BOUND_MAX <= hi_v <= _AXIS_BOUND_MAX:
+            hi_i = int(hi_v)
+        else:
+            return _FALLBACK
+        if type(top) is float:
+            if not (1.0 < top < _INF):
+                return _FALLBACK
+            ftop = top
+        else:
+            if not _fast_valid_price(top):
+                return _FALLBACK
+            ftop = float(top)
+        # Check non-always-winning coverage anchors
+        if not (lo_i <= start_p1 and hi_i == pos_inf):
+            if lo_i <= start_p1:
+                has_left = True
+            if hi_i == pos_inf:
+                has_right = True
+        oid = oid_map.get(o)
+        if oid is None:
+            oid = len(oid_map) + 1
+            oid_map[o] = oid
+        lo_append(lo_i)
+        hi_append(hi_i)
+        pr_append(ftop)
+        oid_append(oid)
+
+    if not (has_left and has_right):
+        return None
+
+    rc_c, hit_c = _native_accel.axis_chain_native_small(
+        n_raw, c_lo, c_hi, c_pr, None, c_oid,
+        max_legs=max_legs, is_count=is_count, mixed=False, compute_stakes=False,
+        prices_validated=True,
+    )
+    if rc_c < 0:
+        return _FALLBACK
+    if rc_c == _native_accel.SB_NONE or hit_c is None or hit_c[2] < min_profit:
+        return None
+
+    # Ceiling passed: gather mixed family leaders per (m, o)
+    m_lo: list[int] = []
+    m_hi: list[int] = []
+    m_pr: list[float] = []
+    m_fam: list[int] = []
+    m_oid: list[int] = []
+    meta: list[tuple[str, str, int, object]] = []
+    fam_map: dict = {}
+    book_fam_cache: dict[str, int] = {}
+    fmeta = getattr(filt, "_meta", None)
+
+    try:
+        def _fam_id(book: str) -> int:
+            fid = book_fam_cache.get(book)
+            if fid is not None:
+                return fid
+            f = family(book)
+            fid = fam_map.get(f)
+            if fid is None:
+                fid = len(fam_map) + 1
+                fam_map[f] = fid
+            book_fam_cache[book] = fid
+            return fid
+
+        if fmeta is not None:
+            max_age_sec, now, books, exclude, bad = fmeta
+            if not _fast_num_ok(now) or (max_age_sec and not _fast_num_ok(max_age_sec)):
+                return _FALLBACK
+            check_age = bool(max_age_sec)
+            book_el_cache: dict[str, bool] = {}
+
+            def _book_el(book: str) -> bool:
+                v = book_el_cache.get(book)
+                if v is not None:
+                    return v
+                ok = not (book in bad or (books and not book_ok(book, books)) or (exclude and book_ok(book, exclude)))
+                book_el_cache[book] = ok
+                return ok
+
+            sp = _snap_parts(ev.markets)
+            if sp is not None:
+                parts, swap_any = sp
+                mkt_cache: dict[str, dict] = {}
+                for (m, o, _, _), lo_i, hi_i, oid in zip(raw, c_lo, c_hi, c_oid):
+                    outs = mkt_cache.get(m)
+                    if outs is None:
+                        outs = mkt_cache[m] = _snap_raw_outcomes(parts, swap_any, m)
+                    raw_o = outs.get(o)
+                    if not raw_o:
+                        continue
+                    best_by_fam: dict[int, tuple[float, int, int]] = {}
+                    raw_pos = 0
+                    for idx in range(0, len(raw_o), 4):
+                        book, price, exp, at = raw_o[idx], raw_o[idx + 1], raw_o[idx + 2], raw_o[idx + 3]
+                        if _fast_valid_price(price) and _book_el(book):
+                            if (exp is None or now <= exp) and (
+                                not check_age or (isinstance(at, (int, float)) and not isinstance(at, bool)
+                                                  and math.isfinite(at) and now - at <= max_age_sec)
+                            ):
+                                fid = _fam_id(book)
+                                fp = float(price)
+                                cur = best_by_fam.get(fid)
+                                if cur is None or fp > cur[0]:
+                                    best_by_fam[fid] = (fp, raw_pos, raw_pos)
+                        raw_pos += 1
+                    if not best_by_fam:
+                        continue
+                    ranked = sorted(best_by_fam.items(), key=lambda kv: (-kv[1][0], kv[1][1]))
+                    if len(ranked) > 2:
+                        cut = ranked[1][1][0]
+                        ranked = [it for it in ranked if it[1][0] >= cut]
+                    for fid, (fp, _, rpos) in ranked:
+                        m_lo.append(lo_i)
+                        m_hi.append(hi_i)
+                        m_pr.append(fp)
+                        m_fam.append(fid)
+                        m_oid.append(oid)
+                        meta.append((m, o, rpos, None))
+            else:
+                ev_mkts = ev.markets
+                for (m, o, _, _), lo_i, hi_i, oid in zip(raw, c_lo, c_hi, c_oid):
+                    qs = ev_mkts[m].get(o, ())
+                    if not qs:
+                        continue
+                    best_by_fam_q: dict[int, tuple[float, int, Quote]] = {}
+                    for q_idx, q in enumerate(qs):
+                        price = q.price
+                        if _fast_valid_price(price):
+                            book = q.bookmaker
+                            if _book_el(book) and (q.expires is None or now <= q.expires):
+                                if not check_age or (isinstance(q.updated, (int, float))
+                                                     and not isinstance(q.updated, bool)
+                                                     and math.isfinite(q.updated) and now - q.updated <= max_age_sec):
+                                    fid = _fam_id(book)
+                                    fp = float(price)
+                                    cur = best_by_fam_q.get(fid)
+                                    if cur is None or fp > cur[0]:
+                                        best_by_fam_q[fid] = (fp, q_idx, q)
+                    if not best_by_fam_q:
+                        continue
+                    ranked = sorted(best_by_fam_q.items(), key=lambda kv: (-kv[1][0], kv[1][1]))
+                    if len(ranked) > 2:
+                        cut = ranked[1][1][0]
+                        ranked = [it for it in ranked if it[1][0] >= cut]
+                    for fid, (fp, _, q) in ranked:
+                        m_lo.append(lo_i)
+                        m_hi.append(hi_i)
+                        m_pr.append(fp)
+                        m_fam.append(fid)
+                        m_oid.append(oid)
+                        meta.append((m, o, -1, q))
+        else:
+            for (m, o, _, _), lo_i, hi_i, oid in zip(raw, c_lo, c_hi, c_oid):
+                per_family: dict = {}
+                for q in sorted(filt(m).get(o, ()), key=lambda q: q.price, reverse=True):
+                    per_family.setdefault(family(q.bookmaker), q)
+                best = _family_leaders(list(per_family.items()))
+                for fam, q in best:
+                    if not _fast_valid_price(q.price):
+                        return _FALLBACK
+                    fid = fam_map.get(fam)
+                    if fid is None:
+                        fid = len(fam_map) + 1
+                        fam_map[fam] = fid
+                    m_lo.append(lo_i)
+                    m_hi.append(hi_i)
+                    m_pr.append(float(q.price))
+                    m_fam.append(fid)
+                    m_oid.append(oid)
+                    meta.append((m, o, -1, q))
+    except TypeError:
+        return _FALLBACK
+
+    if not m_pr:
+        return None
+
+    rc_m, hit_m = _native_accel.axis_chain_native_small(
+        len(m_pr), m_lo, m_hi, m_pr, m_fam, m_oid,
+        max_legs=max_legs, is_count=is_count, mixed=True, compute_stakes=True,
+        total_stake=float(total_stake), round_to=float(round_to),
+        min_profit=float(min_profit), max_profit=float(max_profit),
+        prices_validated=True,
+    )
+    if rc_m < 0:
+        return _FALLBACK
+    if rc_m == _native_accel.SB_NONE or hit_m is None:
+        return None
+
+    _, item_idxs, profit_unrounded, stakes = hit_m
+    chosen = [meta[i] for i in item_idxs]
+    mkts = {m for m, _, _, _ in chosen}
+    fams_m = {parse(m).family for m in mkts}
+    if _axis_chain_excluded(ev, dim, mkts, fams_m, len(chosen)):
+        return None
+    legs = []
+    for (m, o, rpos, q), s in zip(chosen, stakes):
+        q = ev.markets[m][o][rpos] if q is None else _resolve_quote(ev, m, o, q)
+        legs.append(Leg(o, q.bookmaker, q.price, s, q.link, q.updated, q.slip, q.where, quote=q))
+    market = "~".join(f"{m}={o}" for m, o, _, _ in chosen)
+    return Surebet(ev, market, round(profit_unrounded, 2), round(sum(stakes), 2), legs)
+
+
+def _axis_chain_excluded(ev: Event, dim, mkts: set[str], fams: set[str], n_legs: int) -> bool:
+    """Či nájdenú reťaz osi vyradiť (počíta ju hlavná slučka, _line_pairs, _cross_dnb, alebo neplatný DC self-pair)."""
+    if len(mkts) == 1:
+        m0 = next(iter(mkts))
+        if type(ev.markets) is SnapshotMarkets:
+            outs0 = ("draw",) if ev.markets._has_role(m0, "draw") else ()
+        else:
+            outs0 = ev.markets[m0]
+        if _call_required_outcomes(m0, outs0, ev.sport):
+            return True                      # celý trh počíta hlavná slučka
+    if fams == {"dc"}:
+        return True                          # DC self-pair (1X + X2 sa prekrývajú na remíze)
+    if ev.sport == "soccer" and n_legs == 2 and fams == {"dnb", "dc"} and dim[1] == "match":
+        return True                          # futbalové full-match dnb~dc počíta _cross_dnb (duplicita)
+    if n_legs == 2 and len(fams) == 1 and fams <= {"totals", "ah"}:
+        return True                          # dve čiary jedného trhu počíta _line_pairs
+    return False
+
+
 def _axis_best(ev: Event, dim, raw, filt, total_stake, min_profit, max_profit, round_to, family) -> Surebet | None:
     """Najlacnejšia zmiešaná reťaz jednej osi; číta len trhy z `raw`."""
+    if _native_accel.ENABLED:
+        res = _axis_best_native(ev, dim, raw, filt, total_stake, min_profit, max_profit, round_to, family)
+        if res is not _FALLBACK:
+            return res
     count = dim[0] == "count"
     ceiling = _chain([(lo_hi, top, "*", (m, o, None)) for m, o, lo_hi, top in raw], count, mixed=False)
     if ceiling is None or _quick_profit([p for _, p, _, _ in ceiling]) < min_profit:
@@ -833,20 +1719,8 @@ def _axis_best(ev: Event, dim, raw, filt, total_stake, min_profit, max_profit, r
         return None
     markets = {m for _, _, _, (m, _, _) in chain}
     fams = {parse(m).family for m in markets}
-    if fams == {"dc"}:
-        return None                          # dvojtip sa sám so sebou nepáruje (semantics.py:50)
-    if len(markets) == 1:
-        m0 = next(iter(markets))
-        if type(ev.markets) is SnapshotMarkets:
-            outs0 = ("draw",) if ev.markets._has_role(m0, "draw") else ()
-        else:
-            outs0 = ev.markets[m0]
-        if required_outcomes(m0, outs0, sport=ev.sport):
-            return None                      # celý trh počíta hlavná slučka
-    if len(chain) == 2 and len(fams) == 1 and fams <= {"totals", "ah"}:
-        return None                          # dve čiary jedného trhu počíta _line_pairs
-    if ev.sport == "soccer" and len(chain) == 2 and fams == {"dnb", "dc"} and dim[1] == "match":
-        return None                          # futbalový zápas DNB vs DC počíta _cross_dnb
+    if _axis_chain_excluded(ev, dim, markets, fams, len(chain)):
+        return None
     prices = [p for _, p, _, _ in chain]
     if not (min_profit <= _quick_profit(prices) <= max_profit):
         return None
@@ -955,6 +1829,9 @@ def _fresh_view(ev: Event, max_age_sec, now: float, books, exclude, stats: Count
             if res is None:
                 res = cache[m] = mk._raw_fresh(m, max_age_sec, now, books_t, excl_t, _book_ok)
             return res
+        # Natívne cesty (search kernely) čítajú filtre z `_meta`; bez stats sú počítadlá nepotrebné.
+        fresh._meta = (max_age_sec, now, books, exclude)
+        fresh._has_stats = False
         return fresh
 
     def fresh(m):
@@ -963,6 +1840,8 @@ def _fresh_view(ev: Event, max_age_sec, now: float, books, exclude, stats: Count
             if stats is not None:
                 stats["quotes_candidate"] += sum(len(qs) for qs in cache[m].values())
         return cache[m]
+    fresh._meta = (max_age_sec, now, books, exclude)
+    fresh._has_stats = stats is not None
     return fresh
 
 
@@ -974,11 +1853,160 @@ def _filt_view(fresh, bad):
         if m not in cache:
             cache[m] = {o: [x for x in qs if x.bookmaker not in bad] for o, qs in fresh(m).items()}
         return cache[m]
+    fmeta = getattr(fresh, "_meta", None)
+    if fmeta is not None:
+        filt._meta = (*fmeta, bad)
+        filt._has_stats = getattr(fresh, "_has_stats", False)
     return filt
+
+
+def _raw_has_fresh(raw_o, max_age_sec, now, books, exclude) -> bool:
+    """Je v plochom zozname (book, price, expires, updated) aspoň jeden kurz, ktorý prejde filtrami
+    `_fresh` (platná cena, neexpirovaný, stávkovky, vek)? Zodpovedá prítomnosti výsledku vo výstupe
+    `SnapshotMarkets._raw_fresh` (výsledok bez čerstvého kurzu tam chýba)."""
+    check_age = bool(max_age_sec)
+    for idx in range(0, len(raw_o), 4):
+        book, price, exp, at = raw_o[idx], raw_o[idx + 1], raw_o[idx + 2], raw_o[idx + 3]
+        if not ((1.0 < price < _INF) if type(price) is float else _fast_valid_price(price)):
+            continue
+        if exp is not None and now > exp:
+            continue
+        if books and not book_ok(book, books):
+            continue
+        if exclude and book_ok(book, exclude):
+            continue
+        if check_age and not (isinstance(at, (int, float)) and not isinstance(at, bool)
+                              and math.isfinite(at) and now - at <= max_age_sec):
+            continue
+        return True
+    return False
+
+
+@_native_guard
+def _cross_pairs_native(ev: Event, m_a: str, m_b: str, pairs_spec, prefix: str, filt,
+                        total_stake, min_profit, max_profit, round_to, family, *, require_no_draw: bool = False):
+    fmeta = getattr(filt, "_meta", None)
+    if (fmeta is None or getattr(filt, "_has_stats", False)
+            or not _fast_finite_ok(total_stake) or total_stake <= 0
+            or not _fast_finite_ok(round_to) or round_to < 0
+            or not _fast_num_ok(min_profit) or not _fast_num_ok(max_profit)):
+        return _FALLBACK
+    sp = _snap_parts(ev.markets)
+    if sp is None:
+        return _FALLBACK
+    max_age_sec, now, books, exclude, bad = fmeta
+    if not _fast_num_ok(now) or (max_age_sec and not _fast_num_ok(max_age_sec)):
+        return _FALLBACK
+    parts, swap_any = sp
+    outs_a = _snap_raw_outcomes(parts, swap_any, m_a)
+    outs_b = _snap_raw_outcomes(parts, swap_any, m_b)
+    if not outs_a or not outs_b:
+        return []
+    # Python nad SnapshotMarkets testuje `"draw" not in filt("h2h")`: výsledok je tam len s čerstvým kurzom.
+    if require_no_draw and "draw" in outs_a and _raw_has_fresh(outs_a["draw"], max_age_sec, now, books, exclude):
+        return []
+
+    check_age = bool(max_age_sec)
+    mo_offsets = array.array("I", [0])
+    m_flags = array.array("B")
+    oq_offsets = array.array("I", [0])
+    prices = array.array("d")
+    expiries = array.array("d")
+    has_expiry = array.array("B")
+    updates = array.array("d") if check_age else None
+    family_ids = array.array("I")
+    book_ids = array.array("I")
+    book_allowed = array.array("B")
+    book_map: dict[str, tuple[int, int]] = {}
+    fam_map: dict = {}
+    spec_meta: list[tuple[str, str]] = []
+
+    try:
+        for single, double in pairs_spec:
+            ra = outs_a.get(single)
+            rb = outs_b.get(double)
+            if not ra or not rb:
+                continue
+            spec_meta.append((single, double))
+            for raw_o in (ra, rb):
+                for idx in range(0, len(raw_o), 4):
+                    book, price, exp, at = raw_o[idx], raw_o[idx + 1], raw_o[idx + 2], raw_o[idx + 3]
+                    bm = book_map.get(book)
+                    if bm is None:
+                        bid = len(book_allowed)
+                        ok = 0 if (book in bad or (books and not book_ok(book, books)) or (exclude and book_ok(book, exclude))) else 1
+                        book_allowed.append(ok)
+                        f = family(book)
+                        fid = fam_map.get(f)
+                        if fid is None:
+                            fid = len(fam_map) + 1
+                            fam_map[f] = fid
+                        bm = (bid, fid)
+                        book_map[book] = bm
+                    if _fast_valid_price(price):
+                        prices.append(float(price))
+                        if exp is None:
+                            expiries.append(0.0)
+                            has_expiry.append(0)
+                        else:
+                            expiries.append(float(exp))
+                            has_expiry.append(1)
+                        if check_age:
+                            updates.append(
+                                float(at)
+                                if isinstance(at, (int, float)) and not isinstance(at, bool) and math.isfinite(at)
+                                else _NAN
+                            )
+                    else:
+                        prices.append(_NAN)
+                        expiries.append(0.0)
+                        has_expiry.append(0)
+                        if check_age:
+                            updates.append(_NAN)
+                    book_ids.append(bm[0])
+                    family_ids.append(bm[1])
+                oq_offsets.append(len(prices))
+            mo_offsets.append(len(oq_offsets) - 1)
+            m_flags.append(_native_accel.SB_MKT_PAIR_MODE)
+    except (TypeError, ValueError, OverflowError):
+        return _FALLBACK
+
+    if not spec_meta:
+        return []
+    rc, hits = _native_accel.market_batch_native(
+        float(now), max_age_sec, float(total_stake), float(round_to), float(min_profit), float(max_profit),
+        mo_offsets, m_flags, oq_offsets, prices, expiries, has_expiry, updates, None,
+        family_ids, book_ids, book_allowed,
+    )
+    if rc != _native_accel.SB_OK or hits is None:
+        return _FALLBACK
+    if not hits:
+        return []
+    ev_a = ev.markets[m_a]
+    ev_b = ev.markets[m_b]
+    found: list[Surebet] = []
+    for midx, _nl, qis, profit_pct, total_out, stakes, _ovf in hits:
+        single, double = spec_meta[midx]
+        qa = ev_a[single][qis[0]]
+        qb = ev_b[double][qis[1]]
+        legs = [
+            Leg(single, qa.bookmaker, qa.price, stakes[0], qa.link, qa.updated, qa.slip, qa.where, quote=qa),
+            Leg(double, qb.bookmaker, qb.price, stakes[1], qb.link, qb.updated, qb.slip, qb.where, quote=qb),
+        ]
+        found.append(Surebet(ev, f"{prefix}{single}", profit_pct, total_out, legs))
+    return found
 
 
 def _cross_ot(ev: Event, filt, total_stake, min_profit, max_profit, round_to, family) -> list[Surebet]:
     """Víťaz zápasu s predĺžením proti dvojitej šanci (CROSS_OT); filt sa volá aj mimo hokeja (počítadlá)."""
+    if _native_accel.ENABLED and not getattr(filt, "_has_stats", True):
+        if ev.sport != "icehockey":
+            return []
+        res = _cross_pairs_native(ev, "h2h", "dc", CROSS_OT, "crossot_", filt,
+                                  total_stake, min_profit, max_profit, round_to, family,
+                                  require_no_draw=True)
+        if res is not _FALLBACK:
+            return res
     h2h, dc = filt("h2h"), filt("dc")
     found = []
     if ev.sport == "icehockey" and h2h and dc and "draw" not in h2h:
@@ -992,6 +2020,11 @@ def _cross_ot(ev: Event, filt, total_stake, min_profit, max_profit, round_to, fa
 
 def _cross_dnb(ev: Event, filt, total_stake, min_profit, max_profit, round_to, family) -> list[Surebet]:
     """Futbal: stávka bez remízy proti dvojitej šanci (DNB_CROSS)."""
+    if _native_accel.ENABLED and not getattr(filt, "_has_stats", True):
+        res = _cross_pairs_native(ev, "dnb", "dc", DNB_CROSS, "dnb_", filt,
+                                  total_stake, min_profit, max_profit, round_to, family)
+        if res is not _FALLBACK:
+            return res
     dnb_q, dc_q = filt("dnb"), filt("dc")
     found = []
     for single, double in DNB_CROSS:
@@ -1019,7 +2052,7 @@ def _market_surebet(ev: Event, market: str, raw: dict | None, filt, total_stake,
             if parsed.family == "h2h" and parsed.period not in _LEVEL:
                 needed = ("home", "draw", "away") if mk_snap._has_role(market, "draw") else ("home", "away")
             else:
-                needed = required_outcomes(market, {}, sport=ev.sport)
+                needed = _call_required_outcomes(market, _EMPTY_OUTCOMES, ev.sport)
         if not needed:
             bump("market_no_outcomes")
             return None
@@ -1028,7 +2061,11 @@ def _market_surebet(ev: Event, market: str, raw: dict | None, filt, total_stake,
             bump("market_profit_out_of_band")
             return None
     else:
-        needed = ("home", "draw", "away") if ev.sport == "soccer" and market in ("h2h", "1h_h2h") else required_outcomes(market, raw, sport=ev.sport)
+        needed = (
+            ("home", "draw", "away")
+            if ev.sport == "soccer" and market in ("h2h", "1h_h2h")
+            else _call_required_outcomes(market, raw, ev.sport)
+        )
         if not needed or any(o not in raw or not raw[o] for o in needed):
             bump("market_no_outcomes")
             return None
@@ -1040,7 +2077,11 @@ def _market_surebet(ev: Event, market: str, raw: dict | None, filt, total_stake,
             return None
     bump("markets_evaluated")
     outcomes = filt(market)
-    needed = ("home", "draw", "away") if ev.sport == "soccer" and market in ("h2h", "1h_h2h") else required_outcomes(market, outcomes, sport=ev.sport)
+    needed = (
+        ("home", "draw", "away")
+        if ev.sport == "soccer" and market in ("h2h", "1h_h2h")
+        else _call_required_outcomes(market, outcomes, ev.sport)
+    )
     if not needed or any(o not in outcomes or not outcomes[o] for o in needed):
         bump("market_no_fresh")
         return None
@@ -1073,6 +2114,472 @@ def _market_surebet(ev: Event, market: str, raw: dict | None, filt, total_stake,
         legs.append(Leg(o, qr.bookmaker, qr.price, s, qr.link, qr.updated, qr.slip, qr.where, quote=qr))
     bump("surebets")
     return Surebet(ev, market, round(profit, 2), round(sum(stakes), 2), legs)
+
+
+@lru_cache(maxsize=65536)
+def _static_needed_for(sport: str | None, market: str, req_fn, combo_fn):
+    if market == "dnb":
+        return 0, None
+    if sport == "soccer" and market in ("h2h", "1h_h2h"):
+        return 1, ("home", "draw", "away")
+    mk = parse(market)
+    if mk.family == "h2h" and mk.period not in _LEVEL:
+        return 2, None
+    if req_fn is _DEFAULT_REQUIRED_OUTCOMES:
+        needed = req_fn(market, _EMPTY_OUTCOMES, sport=sport)
+    else:
+        mode = _sport_call_mode(req_fn, 3)
+        if mode == 1:
+            needed = req_fn(market, _EMPTY_OUTCOMES, sport=sport)
+        elif mode == 2:
+            needed = req_fn(market, _EMPTY_OUTCOMES, sport)
+        else:
+            needed = req_fn(market, _EMPTY_OUTCOMES)
+    if not needed:
+        return 0, None
+    return 1, (needed if type(needed) is tuple else tuple(needed))
+
+
+def _static_needed(sport: str | None, market: str):
+    """Vráti (mode, needed):
+    - (0, None): trh sa sám nepočíta (preskočiť bez čítania kurzov)
+    - (1, tuple): pevné povinné výsledky nezávislé od dát (delegované na required_outcomes)
+    - (2, None): match/set h2h — závisí len od prítomnosti 'draw'
+    """
+    return _static_needed_for(sport, market, required_outcomes, combo_outcomes)
+
+
+_static_needed.cache_clear = _static_needed_for.cache_clear
+_static_needed.cache_info = _static_needed_for.cache_info
+
+
+@_native_guard
+def _market_batch_scan(
+    ev: Event,
+    market_names,
+    filt,
+    max_age_sec,
+    now: float,
+    books,
+    exclude,
+    bad,
+    total_stake,
+    min_profit,
+    max_profit,
+    round_to,
+    family,
+) -> dict[str, Surebet] | object:
+    """Dávkový natívny sken `_market_surebet` pre zvolené trhy jedného zápasu.
+    Vráti dict {market: Surebet} (iba víťazné trhy), alebo _FALLBACK pri chybe/nepodporovanom vstupe."""
+    if (not _fast_num_ok(now)
+            or (max_age_sec and not _fast_num_ok(max_age_sec))
+            or not _fast_finite_ok(total_stake) or total_stake <= 0
+            or not _fast_finite_ok(round_to) or round_to < 0
+            or not _fast_num_ok(min_profit) or not _fast_num_ok(max_profit)):
+        return _FALLBACK
+
+    sport = ev.sport
+    check_age = bool(max_age_sec)
+    inv_cut = (1.0 / (1.0 + (min_profit - 1e-3) / 100.0)) if -99.0 < min_profit < 1e9 else _INF
+    sp = _snap_parts(ev.markets)
+
+    mo_offsets = None
+    oq_offsets = None
+    prices = None
+    expiries = None
+    has_expiry = None
+    updates = None
+    family_ids = None
+    book_ids = None
+    book_allowed = None
+    book_map: dict[str, tuple[int, int]] | None = None
+    fam_map: dict | None = None
+    packed_meta: list[tuple[str, tuple[str, ...]]] = []
+
+    try:
+        if sp is not None:
+            parts, swap_any = sp
+            unswapped = swap_any is None
+            datas = tuple(src._data for src, _ in parts) if unswapped else ()
+            for m in market_names:
+                mode, needed = _static_needed(sport, m)
+                if mode == 0:
+                    continue
+                # Fast scalar ceiling precheck for 2-way and 3-way unswapped markets (~97% rejected with ZERO dict/array work!)
+                if unswapped and mode == 1:
+                    nl = len(needed)
+                    if nl == 2:
+                        o0, o1 = needed
+                        m0 = 0.0
+                        m1 = 0.0
+                        for data in datas:
+                            rows = data.get(m)
+                            if not rows:
+                                continue
+                            if len(rows[0]) == 5:
+                                for r, p, _, _, _ in rows:
+                                    if r == o0:
+                                        if (1.0 < p < _INF) if type(p) is float else _fast_valid_price(p):
+                                            if p > m0:
+                                                m0 = float(p)
+                                    elif r == o1:
+                                        if (1.0 < p < _INF) if type(p) is float else _fast_valid_price(p):
+                                            if p > m1:
+                                                m1 = float(p)
+                            else:
+                                for r, _, p, _, _, _, _, _ in rows:
+                                    if r == o0:
+                                        if (1.0 < p < _INF) if type(p) is float else _fast_valid_price(p):
+                                            if p > m0:
+                                                m0 = float(p)
+                                    elif r == o1:
+                                        if (1.0 < p < _INF) if type(p) is float else _fast_valid_price(p):
+                                            if p > m1:
+                                                m1 = float(p)
+                        if m0 <= 1.0 or m1 <= 1.0 or (1.0 / m0 + 1.0 / m1) > inv_cut:
+                            continue
+                    elif nl == 3:
+                        o0, o1, o2 = needed
+                        m0 = 0.0
+                        m1 = 0.0
+                        m2 = 0.0
+                        for data in datas:
+                            rows = data.get(m)
+                            if not rows:
+                                continue
+                            if len(rows[0]) == 5:
+                                for r, p, _, _, _ in rows:
+                                    if r == o0:
+                                        if (1.0 < p < _INF) if type(p) is float else _fast_valid_price(p):
+                                            if p > m0:
+                                                m0 = float(p)
+                                    elif r == o1:
+                                        if (1.0 < p < _INF) if type(p) is float else _fast_valid_price(p):
+                                            if p > m1:
+                                                m1 = float(p)
+                                    elif r == o2:
+                                        if (1.0 < p < _INF) if type(p) is float else _fast_valid_price(p):
+                                            if p > m2:
+                                                m2 = float(p)
+                            else:
+                                for r, _, p, _, _, _, _, _ in rows:
+                                    if r == o0:
+                                        if (1.0 < p < _INF) if type(p) is float else _fast_valid_price(p):
+                                            if p > m0:
+                                                m0 = float(p)
+                                    elif r == o1:
+                                        if (1.0 < p < _INF) if type(p) is float else _fast_valid_price(p):
+                                            if p > m1:
+                                                m1 = float(p)
+                                    elif r == o2:
+                                        if (1.0 < p < _INF) if type(p) is float else _fast_valid_price(p):
+                                            if p > m2:
+                                                m2 = float(p)
+                        if m0 <= 1.0 or m1 <= 1.0 or m2 <= 1.0 or (1.0 / m0 + 1.0 / m1 + 1.0 / m2) > inv_cut:
+                            continue
+                elif unswapped and mode == 2:
+                    m_h = 0.0
+                    m_d = 0.0
+                    m_a = 0.0
+                    has_draw = False
+                    for data in datas:
+                        rows = data.get(m)
+                        if not rows:
+                            continue
+                        pi = 1 if len(rows[0]) == 5 else 2
+                        for row in rows:
+                            r = row[0]
+                            if r == "home":
+                                p = row[pi]
+                                if (1.0 < p < _INF) if type(p) is float else _fast_valid_price(p):
+                                    if p > m_h:
+                                        m_h = float(p)
+                            elif r == "away":
+                                p = row[pi]
+                                if (1.0 < p < _INF) if type(p) is float else _fast_valid_price(p):
+                                    if p > m_a:
+                                        m_a = float(p)
+                            elif r == "draw":
+                                has_draw = True
+                                p = row[pi]
+                                if (1.0 < p < _INF) if type(p) is float else _fast_valid_price(p):
+                                    if p > m_d:
+                                        m_d = float(p)
+                    if has_draw:
+                        if m_h <= 1.0 or m_d <= 1.0 or m_a <= 1.0 or (1.0 / m_h + 1.0 / m_d + 1.0 / m_a) > inv_cut:
+                            continue
+                        needed = ("home", "draw", "away")
+                    else:
+                        if m_h <= 1.0 or m_a <= 1.0 or (1.0 / m_h + 1.0 / m_a) > inv_cut:
+                            continue
+                        needed = ("home", "away")
+                outs = _snap_raw_outcomes(parts, swap_any, m)
+                if not outs:
+                    continue
+                if mode == 2 and not unswapped:
+                    needed = ("home", "draw", "away") if "draw" in outs else ("home", "away")
+                if any(o not in outs or not outs[o] for o in needed):
+                    continue
+                draw_stale = (mode == 2 and len(needed) == 3
+                              and not _raw_has_fresh(outs["draw"], max_age_sec, now, books, exclude))
+                if not unswapped or len(needed) > 3:
+                    inv_s = 0.0
+                    ok_c = True
+                    for o in needed:
+                        raw_o = outs[o]
+                        mx = 0.0
+                        for idx in range(1, len(raw_o), 4):
+                            p = raw_o[idx]
+                            if (1.0 < p < _INF) if type(p) is float else _fast_valid_price(p):
+                                if p > mx:
+                                    mx = float(p)
+                        if mx <= 1.0:
+                            ok_c = False
+                            break
+                        inv_s += 1.0 / mx
+                    if not ok_c or inv_s > inv_cut:
+                        continue
+                if draw_stale:
+                    # Zhoda s Python cestou nad SnapshotMarkets: strop z 3 výsledkov (_has_role, presný
+                    # _quick_profit(ceilings) >= min_profit), ale povinné výsledky z čerstvých kurzov
+                    # (required_outcomes nad filt) – bez čerstvej remízy 2-cestne.
+                    ceil3 = []
+                    for o in ("home", "draw", "away"):
+                        raw_o = outs[o]
+                        mx = 0
+                        for idx in range(1, len(raw_o), 4):
+                            p = raw_o[idx]
+                            if ((1.0 < p < _INF) if type(p) is float else _fast_valid_price(p)) and p > mx:
+                                mx = p
+                        ceil3.append(mx)
+                    if any(c <= 1 for c in ceil3) or _quick_profit(ceil3) < min_profit:
+                        continue
+                    needed = ("home", "away")
+                if mo_offsets is None:
+                    mo_offsets = array.array("I", [0])
+                    oq_offsets = array.array("I", [0])
+                    prices = array.array("d")
+                    expiries = array.array("d")
+                    has_expiry = array.array("B")
+                    updates = array.array("d") if check_age else None
+                    family_ids = array.array("I")
+                    book_ids = array.array("I")
+                    book_allowed = array.array("B")
+                    book_map = {}
+                    fam_map = {}
+                packed_meta.append((m, needed))
+                for o in needed:
+                    raw_o = outs[o]
+                    for idx in range(0, len(raw_o), 4):
+                        book, price, exp, at = raw_o[idx], raw_o[idx + 1], raw_o[idx + 2], raw_o[idx + 3]
+                        bm = book_map.get(book)
+                        if bm is None:
+                            bid = len(book_allowed)
+                            ok = 0 if (book in bad or (books and not book_ok(book, books)) or (exclude and book_ok(book, exclude))) else 1
+                            book_allowed.append(ok)
+                            f = family(book)
+                            fid = fam_map.get(f)
+                            if fid is None:
+                                fid = len(fam_map) + 1
+                                fam_map[f] = fid
+                            bm = (bid, fid)
+                            book_map[book] = bm
+                        if (1.0 < price < _INF) if type(price) is float else _fast_valid_price(price):
+                            prices.append(float(price))
+                            if exp is None:
+                                expiries.append(0.0)
+                                has_expiry.append(0)
+                            else:
+                                expiries.append(float(exp))
+                                has_expiry.append(1)
+                            if check_age:
+                                updates.append(
+                                    float(at)
+                                    if isinstance(at, (int, float)) and not isinstance(at, bool) and math.isfinite(at)
+                                    else _NAN
+                                )
+                        else:
+                            prices.append(_NAN)
+                            expiries.append(0.0)
+                            has_expiry.append(0)
+                            if check_age:
+                                updates.append(_NAN)
+                        book_ids.append(bm[0])
+                        family_ids.append(bm[1])
+                    oq_offsets.append(len(prices))
+                mo_offsets.append(len(oq_offsets) - 1)
+        else:
+            ev_mkts = ev.markets
+            for m in market_names:
+                mode, needed = _static_needed(sport, m)
+                if mode == 0:
+                    continue
+                raw = ev_mkts[m]
+                if not raw:
+                    continue
+                if mode == 2:
+                    needed = ("home", "draw", "away") if "draw" in raw else ("home", "away")
+                nl = len(needed)
+                # Fast scalar ceiling precheck before array packing (~97% rejected here!)
+                if nl == 2:
+                    q0 = raw.get(needed[0])
+                    q1 = raw.get(needed[1])
+                    if not q0 or not q1:
+                        continue
+                    m0 = 0.0
+                    for q in q0:
+                        p = q.price
+                        if (1.0 < p < _INF) if type(p) is float else _fast_valid_price(p):
+                            if p > m0:
+                                m0 = float(p)
+                    if m0 <= 1.0:
+                        continue
+                    m1 = 0.0
+                    for q in q1:
+                        p = q.price
+                        if (1.0 < p < _INF) if type(p) is float else _fast_valid_price(p):
+                            if p > m1:
+                                m1 = float(p)
+                    if m1 <= 1.0 or (1.0 / m0 + 1.0 / m1) > inv_cut:
+                        continue
+                elif nl == 3:
+                    q0 = raw.get(needed[0])
+                    q1 = raw.get(needed[1])
+                    q2 = raw.get(needed[2])
+                    if not q0 or not q1 or not q2:
+                        continue
+                    m0 = 0.0
+                    for q in q0:
+                        p = q.price
+                        if (1.0 < p < _INF) if type(p) is float else _fast_valid_price(p):
+                            if p > m0:
+                                m0 = float(p)
+                    if m0 <= 1.0:
+                        continue
+                    m1 = 0.0
+                    for q in q1:
+                        p = q.price
+                        if (1.0 < p < _INF) if type(p) is float else _fast_valid_price(p):
+                            if p > m1:
+                                m1 = float(p)
+                    if m1 <= 1.0:
+                        continue
+                    m2 = 0.0
+                    for q in q2:
+                        p = q.price
+                        if (1.0 < p < _INF) if type(p) is float else _fast_valid_price(p):
+                            if p > m2:
+                                m2 = float(p)
+                    if m2 <= 1.0 or (1.0 / m0 + 1.0 / m1 + 1.0 / m2) > inv_cut:
+                        continue
+                else:
+                    inv_s = 0.0
+                    ok_c = True
+                    for o in needed:
+                        qs = raw.get(o)
+                        if not qs:
+                            ok_c = False
+                            break
+                        mx = 0.0
+                        for q in qs:
+                            p = q.price
+                            if (1.0 < p < _INF) if type(p) is float else _fast_valid_price(p):
+                                if p > mx:
+                                    mx = float(p)
+                        if mx <= 1.0:
+                            ok_c = False
+                            break
+                        inv_s += 1.0 / mx
+                    if not ok_c or inv_s > inv_cut:
+                        continue
+                if mo_offsets is None:
+                    mo_offsets = array.array("I", [0])
+                    oq_offsets = array.array("I", [0])
+                    prices = array.array("d")
+                    expiries = array.array("d")
+                    has_expiry = array.array("B")
+                    updates = array.array("d") if check_age else None
+                    family_ids = array.array("I")
+                    book_ids = array.array("I")
+                    book_allowed = array.array("B")
+                    book_map = {}
+                    fam_map = {}
+                packed_meta.append((m, needed))
+                for o in needed:
+                    for q in raw[o]:
+                        book = q.bookmaker
+                        bm = book_map.get(book)
+                        if bm is None:
+                            bid = len(book_allowed)
+                            ok = 0 if (book in bad or (books and not book_ok(book, books)) or (exclude and book_ok(book, exclude))) else 1
+                            book_allowed.append(ok)
+                            f = family(book)
+                            fid = fam_map.get(f)
+                            if fid is None:
+                                fid = len(fam_map) + 1
+                                fam_map[f] = fid
+                            bm = (bid, fid)
+                            book_map[book] = bm
+                        price = q.price
+                        if (1.0 < price < _INF) if type(price) is float else _fast_valid_price(price):
+                            prices.append(float(price))
+                            exp = q.expires
+                            if exp is None:
+                                expiries.append(0.0)
+                                has_expiry.append(0)
+                            elif isinstance(exp, (int, float)) and not isinstance(exp, bool):
+                                expiries.append(float(exp))
+                                has_expiry.append(1)
+                            else:
+                                return _FALLBACK
+                            if check_age:
+                                at = q.updated
+                                updates.append(
+                                    float(at)
+                                    if isinstance(at, (int, float)) and not isinstance(at, bool) and math.isfinite(at)
+                                    else _NAN
+                                )
+                        else:
+                            prices.append(_NAN)
+                            expiries.append(0.0)
+                            has_expiry.append(0)
+                            if check_age:
+                                updates.append(_NAN)
+                        book_ids.append(bm[0])
+                        family_ids.append(bm[1])
+                    oq_offsets.append(len(prices))
+                mo_offsets.append(len(oq_offsets) - 1)
+    except (TypeError, ValueError, OverflowError):
+        return _FALLBACK
+
+    if not packed_meta:
+        return {}
+
+    rc, hits = _native_accel.market_batch_native(
+        float(now), max_age_sec, float(total_stake), float(round_to), float(min_profit), float(max_profit),
+        mo_offsets, None, oq_offsets, prices, expiries, has_expiry, updates, None,
+        family_ids, book_ids, book_allowed,
+    )
+    if rc != _native_accel.SB_OK or hits is None:
+        return _FALLBACK
+    if not hits:
+        return {}
+
+    results: dict[str, Surebet] = {}
+    for midx, _nl, qis, profit_pct, total_out, stakes, ovf in hits:
+        m, needed = packed_meta[midx]
+        if ovf:
+            sb = _market_surebet(ev, m, ev.markets[m], filt, total_stake, min_profit, max_profit, round_to, family)
+            if sb is not None:
+                results[m] = sb
+            continue
+        outs = ev.markets[m]
+        legs = []
+        for o, qi, s in zip(needed, qis, stakes):
+            q = outs[o][qi]
+            legs.append(Leg(o, q.bookmaker, q.price, s, q.link, q.updated, q.slip, q.where, quote=q))
+        results[m] = Surebet(ev, m, profit_pct, total_out, legs)
+    return results
 
 
 def _event_surebets(ev: Event, total_stake, min_profit, max_profit, max_age_sec, round_to, books, exclude,
@@ -1122,7 +2629,19 @@ def _event_surebets(ev: Event, total_stake, min_profit, max_profit, max_age_sec,
         for sb in _cross_dnb(ev, filt, total_stake, min_profit, max_profit, round_to, family):
             found.append(sb)
             bump("surebets")
-    if stats is None and is_snap:
+    batch_hits = _FALLBACK
+    if _native_accel.ENABLED and stats is None:
+        batch_hits = _market_batch_scan(
+            ev, ev.markets, filt, max_age_sec, now, books, exclude, bad,
+            total_stake, min_profit, max_profit, round_to, family,
+        )
+    if batch_hits is not _FALLBACK:
+        if batch_hits:
+            for m in ev.markets:
+                sb = batch_hits.get(m)
+                if sb is not None:
+                    found.append(sb)
+    elif stats is None and is_snap:
         for market in ev.markets:
             sb = _market_surebet(ev, market, None, filt, total_stake, min_profit, max_profit, round_to, family, bump)
             if sb:
@@ -1239,6 +2758,49 @@ def alternative(sb: Surebet, total_stake: float = 100.0, max_age_sec: float | No
         if not cands:
             return None
         per_leg.append(cands)
+    if (_native_accel.ENABLED
+            and _fast_num_ok(min_profit) and _fast_num_ok(max_profit)
+            and _fast_finite_ok(total_stake) and _fast_finite_ok(round_to)):
+        try:
+            n_legs = len(legs)
+            cand_offsets = [0]
+            cand_prices: list[float] = []
+            cand_fams: list[int] = []
+            top_cand_idx: list[int] = []
+            fam_map: dict = {}
+            for leg, cands in zip(legs, per_leg):
+                top_i = -1
+                for j, q in enumerate(cands):
+                    cand_prices.append(q.price)
+                    f = family(q.bookmaker)
+                    fid = fam_map.get(f)
+                    if fid is None:
+                        fid = len(fam_map) + 1
+                        fam_map[f] = fid
+                    cand_fams.append(fid)
+                    if top_i == -1 and q.bookmaker == leg.bookmaker and q.price == leg.price:
+                        top_i = j
+                top_cand_idx.append(top_i)
+                cand_offsets.append(len(cand_prices))
+            rc, best_idxs, profit_unrounded, stakes_n = _native_accel.find_alternative_native(
+                n_legs, cand_offsets, cand_prices, cand_fams, top_cand_idx,
+                1 if duplicate_top else 0,
+                float(total_stake), float(round_to), float(min_profit), float(max_profit),
+            )
+            if rc == _native_accel.SB_NONE:
+                return None
+            if rc == _native_accel.SB_OK and best_idxs is not None and stakes_n is not None:
+                qs = [_resolve_quote(ev, leg_market(market, l.outcome), l.outcome, per_leg[i][best_idxs[i]])
+                      for i, l in enumerate(legs)]
+                out_legs = [Leg(l.outcome, q.bookmaker, q.price, s, q.link, q.updated, q.slip, q.where, quote=q)
+                            for l, q, s in zip(legs, qs, stakes_n)]
+                alt = Surebet(ev, market, round(profit_unrounded, 2), round(sum(stakes_n), 2), out_legs)
+                alt.identity_verified, alt.identity_valid_until = False, None
+                alt.klass, alt.settlement, alt.basis = "confirmed", "unverified", "unknown"
+                alt.reasons, alt.risks, alt.assumptions = [], [], []
+                return alt
+        except TypeError:
+            pass
     top_sig = tuple((l.outcome, l.bookmaker, l.price) for l in legs)
     best = None
     for combo in itertools.product(*per_leg):
@@ -1282,7 +2844,7 @@ class Opportunities:
 
 def _dated(q: Quote) -> bool:
     """WP1.6 (K2): kurz ma POZNANY vek (finite updated); bez neho nie je pri vekovom limite pouzitelny."""
-    return isinstance(q.updated, (int, float)) and math.isfinite(q.updated)
+    return isinstance(q.updated, (int, float)) and not isinstance(q.updated, bool) and math.isfinite(q.updated)
 
 
 def _undated(events, max_age_sec, books, exclude, now: float | None = None) -> int:

@@ -232,8 +232,13 @@ def open_default() -> "MatchStore | None":
 
 # ---------- overené scoped identity: read-only snapshot (oba procesy) ----------
 
+class _EvidenceVersionCache:
+    """Non-field slot so dataclasses.fields/asdict/astuple/replace/eq/hash stay unchanged."""
+    __slots__ = ("_version_cache",)
+
+
 @dataclass(frozen=True, slots=True)
-class EvidenceRecord:
+class EvidenceRecord(_EvidenceVersionCache):
     """Jeden explicitne overený scoped binding. `active` je odvodené od now
     snapshotu (revokácia / valid_until), takže aj hash/version sa mení pri
     revokácii a expirácii. `canonical` je presne to, čo overil človek."""
@@ -252,14 +257,25 @@ class EvidenceRecord:
     active: bool
     lineage: str = ""
 
+    def __post_init__(self):
+        object.__setattr__(self, "_version_cache", None)
+
     @property
     def version(self) -> str:
+        try:
+            cached = self._version_cache
+        except AttributeError:
+            cached = None
+        if cached is not None:
+            return cached
         raw = json.dumps([self.kind, self.bookmaker, self.source, self.sport, self.native,
                           self.canonical, self.confidence, self.provenance, self.author,
                           self.verified_at, self.valid_until, self.revoked_at, self.active,
                           self.lineage],
                          ensure_ascii=False, separators=(",", ":"))
-        return hashlib.sha1(raw.encode()).hexdigest()
+        digest = hashlib.sha1(raw.encode()).hexdigest()
+        object.__setattr__(self, "_version_cache", digest)
+        return digest
 
 
 class _ScopeBindings:

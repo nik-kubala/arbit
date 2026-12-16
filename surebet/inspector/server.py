@@ -13,6 +13,7 @@ import os
 from .. import execution_policy
 from .arb_analytics import analytics
 from .bookmaker_scorecard import (
+    ScorecardCache,
     _is_explicitly_unlocked as _bt_explicitly_unlocked,
     scorecard as bookmaker_scorecard_view,
 )
@@ -333,6 +334,7 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
     operator_origin = validate_operator_origin(operator_origin) if operator_origin is not None else None
     operator_netloc = urlparse(operator_origin).netloc if operator_origin else None
     browse = ArchiveBrowse()
+    _scorecard_cache = ScorecardCache()
 
     def _history_path() -> str | None:
         hist = getattr(arb, "history", None) if arb is not None else None
@@ -576,9 +578,10 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
                     low_n = _strict_pos_int(aq, "low_sample_n", 20, low=1, high=10000)
                 except ValueError as exc:
                     return self._json(400, {"error": str(exc)})
-                return self._json(200, bookmaker_scorecard_view(
+                return self._send(200, _scorecard_cache.get_json_bytes(
                     _history_path(),
                     low_sample_threshold=low_n,
+                    history_obj=getattr(arb, "history", None) if arb is not None else None,
                     **_bettracker_scorecard_kwargs(self.headers),
                 ))
             if path == "/api/analytics/market-prioritizer":
@@ -1183,6 +1186,17 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
 
     if host not in ("127.0.0.1", "localhost", "::1"):
         raise SystemExit("Inšpektor počúva len na localhoste (bez prihlasovania).")
-    server = ThreadingHTTPServer((host, port), Handler)
-    server.daemon_threads = True
+
+    class _InspectorHTTPServer(ThreadingHTTPServer):
+        daemon_threads = True
+        request_queue_size = 128
+
+        def server_close(self) -> None:
+            try:
+                _scorecard_cache.close()
+            finally:
+                super().server_close()
+
+    server = _InspectorHTTPServer((host, port), Handler)
+    server._scorecard_cache = _scorecard_cache  # type: ignore[attr-defined]
     return server

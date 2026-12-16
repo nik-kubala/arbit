@@ -14,7 +14,11 @@ import time
 from decimal import Decimal
 from fractions import Fraction
 
+from .. import _native_accel
+
 SEARCH_STEP_LIMIT = 1_000_000
+_I64_SAFE = 1 << 62
+_ALLOC_FALLBACK = object()
 SEARCH_TIME_LIMIT_S = 2.0
 _GRID_BASE = (1, 100, 500)
 _COMPLEMENT = {"home": "away", "away": "home", "over": "under", "under": "over",
@@ -362,6 +366,123 @@ def _admissible_orders(legs_for_rank, history, partial_limit, accounts, forced=N
     return adm
 
 
+def _solve_grid_native(fractions, steps, mins, maxs, budget, threshold_bp, partial_limit, forced,
+                       deadline_mono, budget_steps, proof_deadline_mono, stats):
+    n = len(fractions)
+    if n < 2 or n > 4:
+        return _ALLOC_FALLBACK
+    if (not isinstance(budget, int) or isinstance(budget, bool) or budget < 0 or budget > _I64_SAFE
+            or not isinstance(threshold_bp, int) or isinstance(threshold_bp, bool)
+            or threshold_bp < -_I64_SAFE or threshold_bp > _I64_SAFE):
+        return _ALLOC_FALLBACK
+
+    if partial_limit is None:
+        has_pl, pl_val = 0, 0
+    elif (isinstance(partial_limit, int) and not isinstance(partial_limit, bool)
+          and -_I64_SAFE <= partial_limit <= _I64_SAFE):
+        has_pl, pl_val = 1, partial_limit
+    else:
+        return _ALLOC_FALLBACK
+
+    if forced is None:
+        has_forced, forced_list = 0, None
+    else:
+        if len(forced) != n or any(not isinstance(x, int) or isinstance(x, bool) for x in forced):
+            return _ALLOC_FALLBACK
+        if sorted(forced) != list(range(n)):
+            return _ALLOC_FALLBACK
+        has_forced, forced_list = 1, list(forced)
+
+    num: list[int] = []
+    den: list[int] = []
+    st_l: list[int] = []
+    mn_l: list[int] = []
+    mx_l: list[int] = []
+    for i in range(n):
+        fr = fractions[i]
+        ni, di = fr.numerator, fr.denominator
+        si, mni, mxi = steps[i], mins[i], maxs[i]
+        if (ni <= 0 or ni > _I64_SAFE or di <= 0 or di > _I64_SAFE
+                or not isinstance(si, int) or isinstance(si, bool) or si <= 0 or si > _I64_SAFE
+                or not isinstance(mni, int) or isinstance(mni, bool) or mni < 0 or mni > _I64_SAFE
+                or not isinstance(mxi, int) or isinstance(mxi, bool) or mxi < -_I64_SAFE or mxi > _I64_SAFE):
+            return _ALLOC_FALLBACK
+        num.append(ni)
+        den.append(di)
+        st_l.append(si)
+        mn_l.append(mni)
+        mx_l.append(mxi)
+
+    if budget_steps is not None:
+        bs_val = budget_steps[0]
+        if not isinstance(bs_val, int) or isinstance(bs_val, bool) or bs_val < 0 or bs_val > _I64_SAFE:
+            return _ALLOC_FALLBACK
+    else:
+        bs_val = SEARCH_STEP_LIMIT
+        if not isinstance(bs_val, int) or isinstance(bs_val, bool) or bs_val < 0 or bs_val > _I64_SAFE:
+            return _ALLOC_FALLBACK
+
+    now_mono = time.monotonic()
+    if proof_deadline_mono is None:
+        has_proof, proof_rem_ns = 0, 0
+    elif (isinstance(proof_deadline_mono, (int, float)) and not isinstance(proof_deadline_mono, bool)
+          and not math.isnan(proof_deadline_mono)):
+        if proof_deadline_mono == math.inf:
+            has_proof, proof_rem_ns = 0, 0
+        elif proof_deadline_mono < now_mono:
+            has_proof, proof_rem_ns = 1, -1
+        else:
+            has_proof = 1
+            rem = (proof_deadline_mono - now_mono) * 1_000_000_000.0
+            proof_rem_ns = _I64_SAFE if rem >= _I64_SAFE else int(rem)
+    else:
+        return _ALLOC_FALLBACK
+
+    if deadline_mono is None:
+        has_dl, dl_rem_ns = 0, 0
+    elif (isinstance(deadline_mono, (int, float)) and not isinstance(deadline_mono, bool)
+          and not math.isnan(deadline_mono)):
+        if deadline_mono == math.inf:
+            has_dl, dl_rem_ns = 0, 0
+        elif deadline_mono < now_mono:
+            has_dl, dl_rem_ns = 1, -1
+        else:
+            has_dl = 1
+            rem = (deadline_mono - now_mono) * 1_000_000_000.0
+            dl_rem_ns = _I64_SAFE if rem >= _I64_SAFE else int(rem)
+    else:
+        return _ALLOC_FALLBACK
+
+    rc, stakes, best_z, steps_rem, partial_rej = _native_accel.alloc_solve_grid(
+        n, num, den, st_l, mn_l, mx_l, budget, threshold_bp,
+        has_pl, pl_val, has_forced, forced_list,
+        bs_val, has_dl, dl_rem_ns, has_proof, proof_rem_ns,
+    )
+    if rc < 0:
+        return _ALLOC_FALLBACK
+    if budget_steps is not None:
+        budget_steps[0] = steps_rem
+    if partial_rej and stats is not None:
+        stats["partial_rejected"] = True
+    if rc == _native_accel.SB_EXPIRED:
+        return None, "expired"
+    if rc == _native_accel.SB_STEP_LIMIT or rc == _native_accel.SB_DEADLINE:
+        return None, "search_limit"
+    if rc == _native_accel.SB_NONE or stakes is None:
+        return None, None
+    total = sum(stakes)
+    if forced is not None:
+        run, max_partial = 0, 0
+        for k in forced[:-1]:
+            run += stakes[k]
+            if run > max_partial:
+                max_partial = run
+    else:
+        max_partial = total - max(stakes)
+    key = (-best_z, -Fraction(10000 * best_z, total), max_partial, total, tuple(stakes))
+    return (key, stakes, best_z), None
+
+
 # ---------------------------------------------------------------- solver (§7.2)
 def _solve_grid(fractions, steps, mins, maxs, budget, threshold_bp, partial_limit, forced,
                 deadline_mono, budget_steps=None, proof_deadline_mono=None, stats=None):
@@ -369,6 +490,11 @@ def _solve_grid(fractions, steps, mins, maxs, budget, threshold_bp, partial_limi
     cez všetky mriežky požiadavky (globálny strop 1M); timeout vyhľadávania
     vracia ``search_limit``, vypršanie dôkazu (``proof_deadline_mono``) ``expired``.
     ``stats`` (voliteľný dict) zaznamená ``partial_rejected``."""
+    if _native_accel.ENABLED:
+        res = _solve_grid_native(fractions, steps, mins, maxs, budget, threshold_bp, partial_limit, forced,
+                                 deadline_mono, budget_steps, proof_deadline_mono, stats)
+        if res is not _ALLOC_FALLBACK:
+            return res
     n = len(fractions)
     caps = []
     sum_min = sum(mins)

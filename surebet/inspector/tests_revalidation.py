@@ -470,10 +470,10 @@ def test_failed_pool_submit_preserves_concurrent_manual_record():
     assert stats["triggered"] == 2 and stats["by_status"]["confirmed"] == 1, stats
     rev.close(wait=False)
 def test_timings_sync_roundtrip_total_and_no_refresh_leg():
-    """Sync: two refreshed legs run SEQUENTIALLY, so record collector_roundtrip_ms =
-    SUM of leg roundtrips (1 s + 2 s), queue_wait=0. Per-leg queue_wait_ms carries the
-    prior sequential wait (leg B waited 1 s behind leg A). refresh_elapsed_ms keeps the
-    collector/coordinator-reported value distinct from Inspector wall time."""
+    """Sync (sequential mode via parallel_legs=False): two refreshed legs run SEQUENTIALLY,
+    so record collector_roundtrip_ms = SUM of leg roundtrips (1 s + 2 s), queue_wait=0.
+    Per-leg queue_wait_ms carries the prior sequential wait (leg B waited 1 s behind leg A).
+    refresh_elapsed_ms keeps the collector/coordinator-reported value distinct from Inspector wall time."""
     mono = [0.0]
     clock = _Clock()
     now = clock.t
@@ -498,7 +498,7 @@ def test_timings_sync_roundtrip_total_and_no_refresh_leg():
                                          matched_requested_selections=True)
     hub.on_refresh = slower
     rev = ArbRevalidator(hub, clock=clock, auto_enabled=False,
-                         monotonic=lambda: mono[0])
+                         monotonic=lambda: mono[0], parallel_legs=False)
     res = rev.revalidate_sync(_opp(now), None, now=now, force=True)
     assert res["status"] == "confirmed", res
     tm = res["timings"]

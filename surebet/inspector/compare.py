@@ -125,9 +125,70 @@ class Summary:
     candidates: int = 0             # posúdené páry (hrany grafu kandidátov)
     groups: int = 0
     verified_groups: int = 0
+    lightweight: bool = False
+    decision_counts: Counter | None = None
+    verified_pairs_count: int | None = None
+    unverified_pairs_count: int | None = None
 
 
-def summarize(lane: str, seq: int, params: dict, comp) -> Summary:
+def summarize(lane: str, seq: int, params: dict, comp, *, lightweight: bool = False) -> Summary:
+    if lightweight:
+        # Tieňová dráha B je vypnutá: vynechaj stavbu 10k+ slovníkov `pairs`/`decisions` aj retenciu `plans`,
+        # ale zachovaj presné počty pre `LaneStats.last` a `LaneStats.decisions` vrátane vylúčenia už
+        # overených párov pri 3-knihových diagnostických klikách obsahujúcich overenú 2-knihovú podmnožinu.
+        verified_groups = verified_pairs = candidates = groups = unverified_pairs = 0
+        dec_counts: Counter = Counter()
+        verified_gid: dict[str, int | set[int]] = {}
+        gid = 0
+        for resolved in comp.resolved.values():
+            for ev in resolved.confirmed:
+                n = len(ev.members)
+                if ev.identity_proof and n > 1:
+                    verified_groups += 1
+                    verified_pairs += n * (n - 1) // 2
+                    gid += 1
+                    for mid in ev.members:
+                        prev = verified_gid.get(mid)
+                        if prev is None:
+                            verified_gid[mid] = gid
+                        elif type(prev) is int:
+                            if prev != gid:
+                                verified_gid[mid] = {prev, gid}
+                        else:
+                            prev.add(gid)
+            for dec in resolved.decisions:
+                n_mem = len(dec["members"])
+                if n_mem:
+                    dec_counts[f"{dec['outcome']}:{dec['reasons'][0]}"] += n_mem
+        for plan in comp.plans.values():
+            candidates += plan.counts.get("pairs", 0)
+            groups += len(plan.groups)
+            if plan.groups:
+                min_conf = params["min_confidence"]
+                for _ids, gpairs in plan.groups:
+                    for p in gpairs:
+                        if p.score < min_conf:
+                            continue
+                        if verified_gid:
+                            ga = verified_gid.get(p.a)
+                            if ga is not None:
+                                gb = verified_gid.get(p.b)
+                                if gb is not None:
+                                    if type(ga) is int and type(gb) is int:
+                                        if ga == gb:
+                                            continue
+                                    else:
+                                        sa = {ga} if type(ga) is int else ga
+                                        sb = {gb} if type(gb) is int else gb
+                                        if not sa.isdisjoint(sb):
+                                            continue
+                        unverified_pairs += 1
+        return Summary(
+            lane, seq, params, {}, dict(comp.sigs), {}, {},
+            candidates, groups, verified_groups,
+            lightweight=True, decision_counts=dec_counts,
+            verified_pairs_count=verified_pairs, unverified_pairs_count=unverified_pairs,
+        )
     pairs, decisions, sigs = {}, {}, {}
     verified_groups = candidates = groups = 0
     for live, resolved in comp.resolved.items():
@@ -349,6 +410,7 @@ class LaneStats:
         self.cpu_total = self.seconds_total = 0.0
         self.distinct, self.distinct_verified, self.distinct_diagnostic = BoundedSet(), BoundedSet(), BoundedSet()
         self.pairs_verified, self.pairs_diagnostic = BoundedSet(), BoundedSet()
+        self.pairs_tracked: bool = True
         self.lifetimes: deque = deque(maxlen=LIFETIMES)
         self.closed = self.censored = 0
         self.life_total = self.life_max = 0.0
@@ -378,7 +440,8 @@ class LaneStats:
             "distinct": {"all": len(self.distinct), "verified": len(self.distinct_verified),
                          "diagnostic": len(self.distinct_diagnostic),
                          "truncated": self.distinct.truncated},
-            "pairs": {"verified": len(self.pairs_verified), "diagnostic": len(self.pairs_diagnostic)},
+            "pairs": ({"verified": len(self.pairs_verified), "diagnostic": len(self.pairs_diagnostic), "tracked": True}
+                      if self.pairs_tracked else {"verified": None, "diagnostic": None, "tracked": False}),
             "lifetimes": {"closed": self.closed, "censored": self.censored,
                           "mean": round(self.life_total / self.closed, 1) if self.closed else None,
                           "p50": _pct(life, .5), "p90": _pct(life, .9), "max": round(self.life_max, 1) or None},
@@ -469,19 +532,29 @@ class Comparison:
                 (st.distinct_verified if info["verified"] else st.distinct_diagnostic).add(sig)
             else:
                 st.rejections[re.sub(r"\d+(?:[.,]\d+)?", "#", info["stage"])[:80]] += 1
-        for pair, (cls, _score) in summary.pairs.items():
-            (st.pairs_verified if cls == "verified" else st.pairs_diagnostic).add(pair)
         for phase, diag in (counts.get("diagnostic") or {}).items():
             for key in ("rejected", "vetoed", "blocked", "conflict", "ambiguous", "truncated"):
                 if diag.get(key):
                     st.rejections[f"{phase}:{key}"] += int(diag[key])
-        for reasons in summary.decisions.values():
-            for reason, outcome, _ in reasons:
-                st.decisions[f"{outcome}:{reason}"] += 1
+        if summary.lightweight:
+            st.pairs_tracked = False
+            if summary.decision_counts:
+                st.decisions.update(summary.decision_counts)
+            verified_pairs = summary.verified_pairs_count or 0
+            unverified_pairs = summary.unverified_pairs_count or 0
+        else:
+            if st.pairs_tracked:
+                for pair, (cls, _score) in summary.pairs.items():
+                    (st.pairs_verified if cls == "verified" else st.pairs_diagnostic).add(pair)
+            for reasons in summary.decisions.values():
+                for reason, outcome, _ in reasons:
+                    st.decisions[f"{outcome}:{reason}"] += 1
+            verified_pairs = sum(1 for c, _ in summary.pairs.values() if c == "verified")
+            unverified_pairs = sum(1 for c, _ in summary.pairs.values() if c == "diagnostic")
         st.last = {"seq": inp.seq, "candidates": summary.candidates, "groups": summary.groups,
                    "verified_groups": summary.verified_groups,
-                   "verified_pairs": sum(1 for c, _ in summary.pairs.values() if c == "verified"),
-                   "unverified_pairs": sum(1 for c, _ in summary.pairs.values() if c == "diagnostic"),
+                   "verified_pairs": verified_pairs,
+                   "unverified_pairs": unverified_pairs,
                    "found": len(summary.sigs),
                    "accepted": sum(1 for i in summary.sigs.values() if i["stage"] == "accepted"),
                    "active": active, "seconds": round(metrics["seconds"], 3), "cpu": round(metrics["cpu"], 3),
