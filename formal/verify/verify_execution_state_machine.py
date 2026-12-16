@@ -310,6 +310,7 @@ def _make_policy(ex: Any, **overrides: Any) -> Any:
         require_online_cancellable_leg1=True,
         enforce_storno_window_before_leg2=True,
         storno_safety_margin_sec=0.0,
+        block_jurisdiction_blocked=False,
     )
     defaults.update(overrides)
     return ex.ExecutionPolicy(**defaults)
