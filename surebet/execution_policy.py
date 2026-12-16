@@ -263,14 +263,12 @@ def _double_no_storno_message(pair: str, *, blocked: bool) -> str:
     prefix = "Blokovaný" if blocked else "Rizikový"
     if pair == _STAKE_SYNOTTIP_PAIR:
         return (
-            f"{prefix} pár {pair} bez overeného online storna na oboch stranách "
-            "(kalibrovaná 30-dňová simulácia, nie garancia live zisku: "
-            "záporná očakávaná EV -2,70 % / -0,15 € v R16 a 28,6–50,0 % nehedgovaná expozícia)."
+            f"{prefix} pár {pair} bez overeného online storna na oboch stranách — "
+            "pri zlyhaní 2. nohy hrozí nehedgovaná expozícia."
         )
     return (
-        f"{prefix} pár {pair} bez overeného online storna ani na jednej strane "
-        "(kalibrovaná 30-dňová simulácia, nie garancia live zisku: "
-        "dvojice bez online storna vykazujú 28,6–50,0 % nehedgovanú expozíciu pri zlyhaní 2. nohy)."
+        f"{prefix} pár {pair} bez overeného online storna ani na jednej strane — "
+        "pri zlyhaní 2. nohy hrozí nehedgovaná expozícia."
     )
 
 
@@ -400,41 +398,81 @@ def _cutoff_number(value, default: float) -> float:
     return float(default)
 
 
-def evaluate_latency_cutoff(age_sec: float | None, policy_dict: dict | None = None) -> list[dict]:
-    """Evaluate quote age / reaction latency against soft (10s) and hard (15s) cutoffs."""
+def _format_age_sk(age_sec: float) -> str:
+    """Format a non-negative age in seconds cleanly (e.g. '12 s', '1 m 30 s')."""
+    total = int(round(float(age_sec)))
+    if total < 60:
+        return f"{total} s"
+    if total < 3600:
+        minutes, rem = divmod(total, 60)
+        return f"{minutes} m" if rem == 0 else f"{minutes} m {rem} s"
+    hours, rem = divmod(total, 3600)
+    minutes = rem // 60
+    return f"{hours} h" if minutes == 0 else f"{hours} h {minutes} m"
+
+
+def _format_threshold_sk(sec: float) -> str:
+    if sec >= 60.0 and abs(sec - round(sec)) < 1e-9 and int(round(sec)) % 60 == 0:
+        return f"{int(round(sec)) // 60} m"
+    if abs(sec - round(sec)) < 1e-9:
+        return f"{int(round(sec))} s"
+    return f"{sec:g}".replace(".", ",") + " s"
+
+
+_PASSIVE_AGE_KINDS = frozenset({"passive", "catalog", "passive_catalog"})
+
+
+def evaluate_latency_cutoff(
+    age_sec: float | None,
+    policy_dict: dict | None = None,
+    *,
+    age_kind: str = "confirmed",
+) -> list[dict]:
+    """Evaluate post-revalidation confirmation age against soft (10s) and hard (15s) cutoffs.
+
+    Passive catalog quote age (`age_kind="passive"` / `"catalog"`) NEVER triggers
+    a post-revalidation reaction-window alarm.
+    """
+    if isinstance(age_kind, str) and age_kind.strip().lower() in _PASSIVE_AGE_KINDS:
+        return []
     if type(age_sec) not in (int, float) or not math.isfinite(age_sec) or age_sec < 0:
         return []
     age_val = float(age_sec)
     p = policy_dict if isinstance(policy_dict, dict) else {}
     soft = _cutoff_number(p.get("latency_warn_soft_sec"), OPTIONAL_DEFAULTS["latency_warn_soft_sec"])
     hard = _cutoff_number(p.get("latency_warn_hard_sec"), OPTIONAL_DEFAULTS["latency_warn_hard_sec"])
+    age_lbl = _format_age_sk(age_val)
 
     if hard > 0 and age_val > hard:
+        hard_lbl = _format_threshold_sk(hard)
         return [{
             "field": "policy_latency_hard_warn",
             "severity": "hard_warn",
+            "age_kind": "confirmed",
             "age_sec": round(age_val, 2),
+            "age_label": age_lbl,
             "threshold_sec": hard,
             "soft_threshold_sec": soft,
             "breakeven_sim_sec": SIM_BREAKEVEN_LATENCY_SEC,
             "message": (
-                f"Kritické oneskorenie/vek kurzu ({age_val:.1f} s > {hard:g} s): "
-                "kalibrovaná 30-dňová simulácia (nie garancia live zisku) ukazuje silný pokles "
-                "zachytenia ROI nad 15 s a zápornú očakávanú EV okolo 18,7–19,0 s."
+                f"Potvrdenie vypršalo ({age_lbl} > {hard_lbl}) — "
+                "nutná nová kontrola kurzu pred podaním."
             ),
         }]
     if soft > 0 and age_val > soft:
+        soft_lbl = _format_threshold_sk(soft)
         return [{
             "field": "policy_latency_soft_warn",
             "severity": "warn",
+            "age_kind": "confirmed",
             "age_sec": round(age_val, 2),
+            "age_label": age_lbl,
             "threshold_sec": soft,
             "hard_threshold_sec": hard,
             "breakeven_sim_sec": SIM_BREAKEVEN_LATENCY_SEC,
             "message": (
-                f"Zvýšené oneskorenie/vek kurzu ({age_val:.1f} s > {soft:g} s): "
-                "kalibrovaná 30-dňová simulácia (nie garancia live zisku) ukazuje pokles "
-                "zachytenia ROI pod 50 % pri 10 s (cieľ <= 5 s, break-even ~18,7–19,0 s)."
+                f"Potvrdené pred {age_lbl} · spomaľuje sa (> {soft_lbl}) — "
+                "sledujte zmenu kurzu alebo znova overte."
             ),
         }]
     return []

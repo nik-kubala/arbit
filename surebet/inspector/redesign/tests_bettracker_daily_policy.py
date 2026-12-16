@@ -842,6 +842,44 @@ def test_latency_cutoffs_in_policy_check_and_legacy_inactive():
             # Explicit reaction_latency_sec parameter works too
             b4, w4 = P.policy_check(fx.db, row_plain, now_us, stakes_cents=[1000, 1000], reaction_latency_sec=11.0)
             assert b4 == [] and w4[0]["field"] == "policy_latency_soft_warn", (b4, w4)
+            assert "simulácia" not in w4[0]["message"], w4
+
+            # Passive catalog updated (150.34 s) MUST NOT poison fresh confirmed_at (2 s)
+            row_mixed_ts = {
+                "legs": [
+                    {**LEG("fortuna", "home"), "confirmed_at": now_s - 2.0, "updated": now_s - 150.34},
+                    {**LEG("nike", "away"), "confirmed_at": now_s - 3.0, "updated": now_s - 120.0},
+                ]
+            }
+            b5, w5 = P.policy_check(fx.db, row_mixed_ts, now_us, stakes_cents=[1000, 1000])
+            assert b5 == [] and w5 == [], (b5, w5)
+
+            # Passive-only row without confirmed_at MUST NOT fire reaction-window latency warnings
+            row_passive_only = {
+                "legs": [
+                    {**LEG("fortuna", "home"), "updated": now_s - 150.34},
+                    {**LEG("nike", "away"), "updated": now_s - 40.0},
+                ]
+            }
+            b6, w6 = P.policy_check(fx.db, row_passive_only, now_us, stakes_cents=[1000, 1000])
+            assert b6 == [] and w6 == [], (b6, w6)
+
+            # Live prod ep 4974/4959 regression: fresh confirmed_at (0.48s) + stale scanner_updated (526.75s)
+            # and passive leg.updated (123.62s) MUST NOT trigger latency warning
+            row_4974 = {
+                "legs": [
+                    {**LEG("fortuna", "home"), "updated": now_s - 123.62},
+                    {**LEG("nike", "away"), "updated": now_s - 9.04},
+                ]
+            }
+            ages_4974 = {
+                "legs": [
+                    {"ordinal": 0, "confirmed_at": now_s - 0.48, "quote_updated_at": now_s - 0.48, "scanner_updated": now_s - 526.75},
+                    {"ordinal": 1, "confirmed_at": now_s - 0.14, "quote_updated_at": now_s - 0.14, "scanner_updated": now_s - 406.65},
+                ]
+            }
+            b7, w7_4974 = P.policy_check(fx.db, row_4974, now_us, stakes_cents=[1000, 1000], ages=ages_4974)
+            assert b7 == [] and w7_4974 == [], (b7, w7_4974)
 
     # Custom latency thresholds (and disabling via 0)
     with tempfile.TemporaryDirectory() as tmp:
