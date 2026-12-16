@@ -42,7 +42,7 @@ import time
 from typing import Any, Callable, Mapping
 
 ALLOWED_BOOKMAKERS: frozenset[str] = frozenset(("FortunaSK", "NikeSK"))
-ALLOWED_SESSION_ACTIONS: frozenset[str] = frozenset(("login-start", "login-stop", "check", "logout"))
+ALLOWED_SESSION_ACTIONS: frozenset[str] = frozenset(("login-start", "login-stop", "check", "logout", "keepalive", "relogin"))
 ALLOWED_CHECK_MODES: frozenset[str] = frozenset(("probe", "offline"))
 ALLOWED_AUDIT_ACTIONS: frozenset[str] = frozenset(
     ("count_attempts", "list_attempts", "read_attempt", "read_screenshot")
@@ -70,14 +70,20 @@ MAX_TIMELINE_STEPS: int = 500
 DEFAULT_READ_DEADLINE_SEC: float = 2.0
 DEFAULT_WRITE_DEADLINE_SEC: float = 5.0
 DEFAULT_SESSION_TIMEOUT_SEC: float = 38.0
+DEFAULT_RELOGIN_TIMEOUT_SEC: float = 52.0
 DEFAULT_PROBE_INNER_TIMEOUT_SEC: int = 32
 DEFAULT_PROBE_RUNTIME_MAX_SEC: int = 36
+DEFAULT_RELOGIN_RUNTIME_MAX_SEC: int = 46
+DEFAULT_KEEPALIVE_MAX_CPU_PSI_AVG10: float = 28.0
+DEFAULT_KEEPALIVE_MIN_MEM_GIB: int = 11
 
 DEFAULT_VNC_HELPER: str = "/opt/surebet-phase-b/readonly-pilot/bin/vnc-login-profile"
+DEFAULT_RELOGIN_HELPER: str = str(Path(__file__).resolve().parent / "phaseb-session-relogin")
 DEFAULT_AUDIT_DIR: str = "/var/lib/surebet-phase-b/audit"
 DEFAULT_PROBE_USER: str = "surebet-exec"
 DEFAULT_PROBE_GROUP: str = "surebet-exec"
 DEFAULT_PROBE_PYTHONPATH: str = "/opt/surebet-phase-b/current"
+_PSI_AVG10_RE = re.compile(r"^avg10=([0-9]+(?:\.[0-9]+)?)$")
 
 _ATTEMPT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{1,127}$")
 _SCREENSHOT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}\.png$")
@@ -620,18 +626,26 @@ class SessionBrokerHandler:
         self,
         helper_path: str | Path = DEFAULT_VNC_HELPER,
         *,
+        relogin_helper_path: str | Path | None = None,
         python_bin: str | None = None,
         timeout_sec: float = DEFAULT_SESSION_TIMEOUT_SEC,
+        relogin_timeout_sec: float = DEFAULT_RELOGIN_TIMEOUT_SEC,
         probe_inner_timeout_sec: int = DEFAULT_PROBE_INNER_TIMEOUT_SEC,
         run_fn: Callable[..., subprocess.CompletedProcess[str]] | None = None,
         use_systemd_run_for_probe: bool | None = None,
         probe_user: str = DEFAULT_PROBE_USER,
         probe_group: str = DEFAULT_PROBE_GROUP,
         probe_pythonpath: str = DEFAULT_PROBE_PYTHONPATH,
+        cpu_psi_path: str | None = None,
+        meminfo_path: str | None = None,
+        keepalive_max_cpu_psi: float = DEFAULT_KEEPALIVE_MAX_CPU_PSI_AVG10,
+        keepalive_min_mem_gib: int = DEFAULT_KEEPALIVE_MIN_MEM_GIB,
     ) -> None:
         self._helper = Path(helper_path)
+        self._relogin_helper = Path(relogin_helper_path) if relogin_helper_path else Path(DEFAULT_RELOGIN_HELPER)
         self._python = python_bin or sys.executable
         self._timeout = float(timeout_sec)
+        self._relogin_timeout = float(relogin_timeout_sec)
         self._probe_inner_timeout = int(probe_inner_timeout_sec)
         self._run = run_fn or subprocess.run
         if use_systemd_run_for_probe is None:
@@ -641,6 +655,181 @@ class SessionBrokerHandler:
         self._probe_user = probe_user
         self._probe_group = probe_group
         self._probe_pythonpath = probe_pythonpath
+        self._cpu_psi_path = cpu_psi_path
+        self._meminfo_path = meminfo_path
+        self._keepalive_max_cpu_psi = min(float(keepalive_max_cpu_psi), DEFAULT_KEEPALIVE_MAX_CPU_PSI_AVG10)
+        self._keepalive_min_mem_gib = max(int(keepalive_min_mem_gib), DEFAULT_KEEPALIVE_MIN_MEM_GIB)
+
+    def _check_keepalive_headroom(self) -> tuple[bool, str, str]:
+        """Pre-spawn CPU PSI & MemAvailable guard so high load skips with 0 subprocess overhead."""
+        psi_path = self._cpu_psi_path or ("/proc/pressure/cpu" if sys.platform.startswith("linux") else "")
+        if psi_path and os.path.isfile(psi_path):
+            try:
+                content = Path(psi_path).read_text(encoding="utf-8")
+                for line in content.splitlines():
+                    parts = line.split()
+                    if parts and parts[0] == "some":
+                        for tok in parts[1:]:
+                            m = _PSI_AVG10_RE.match(tok)
+                            if m:
+                                val = float(m.group(1))
+                                if val >= self._keepalive_max_cpu_psi:
+                                    return (
+                                        False,
+                                        "cpu_psi_high",
+                                        f"CPU PSI some avg10={val:.2f} >= ceiling {self._keepalive_max_cpu_psi:.2f}",
+                                    )
+            except OSError:
+                pass
+        mem_path = self._meminfo_path or ("/proc/meminfo" if sys.platform.startswith("linux") else "")
+        if mem_path and os.path.isfile(mem_path):
+            try:
+                content = Path(mem_path).read_text(encoding="utf-8")
+                for line in content.splitlines():
+                    if line.startswith("MemAvailable:"):
+                        parts = line.split()
+                        if len(parts) >= 2 and parts[1].isascii() and parts[1].isdigit():
+                            avail_gib = int(parts[1]) / (1024.0 * 1024.0)
+                            if avail_gib < float(self._keepalive_min_mem_gib):
+                                return (
+                                    False,
+                                    "mem_low",
+                                    f"MemAvailable={avail_gib:.2f} GiB < required {self._keepalive_min_mem_gib} GiB",
+                                )
+            except OSError:
+                pass
+        return True, "", ""
+
+    def _wrap_systemd_run_transient(
+        self,
+        *,
+        unit_prefix: str,
+        bookmaker: str,
+        inner: list[str],
+        runtime_max: int,
+        extra_env: list[str] | None = None,
+    ) -> tuple[list[str], str]:
+        sd_run = shutil.which("systemd-run")
+        if not sd_run:
+            raise RuntimeError("systemd_run_unavailable")
+        unit_name = f"{unit_prefix}-{bookmaker}-{secrets.token_hex(4)}.service"
+        cmd = [
+            sd_run,
+            f"--unit={unit_name}",
+            "--wait",
+            "--pipe",
+            "--collect",
+            "--quiet",
+            "-p",
+            "Slice=surebet-phase-b.slice",
+            "-p",
+            "BindsTo=surebet-server-collection-guard.service",
+            "-p",
+            "After=surebet-server-collection-guard.service",
+            "-p",
+            f"User={self._probe_user}",
+            "-p",
+            f"Group={self._probe_group}",
+            "-p",
+            "WorkingDirectory=/var/lib/surebet-phase-b",
+            "-p",
+            f"RuntimeMaxSec={runtime_max}",
+            "-p",
+            "TimeoutStopSec=10s",
+            "-p",
+            "KillSignal=SIGTERM",
+            "-p",
+            "MemoryAccounting=yes",
+            "-p",
+            "MemoryHigh=1792M",
+            "-p",
+            "MemoryMax=2G",
+            "-p",
+            "MemorySwapMax=0",
+            "-p",
+            "CPUAccounting=yes",
+            "-p",
+            "CPUWeight=10",
+            "-p",
+            "IOWeight=10",
+            "-p",
+            "Nice=10",
+            "-p",
+            "TasksMax=256",
+            "-p",
+            "OOMPolicy=kill",
+            "-p",
+            "OOMScoreAdjust=550",
+            "-p",
+            "UMask=0077",
+            "-p",
+            "NoNewPrivileges=yes",
+            "-p",
+            "PrivateTmp=yes",
+            "-p",
+            "PrivateDevices=yes",
+            "-p",
+            "ProtectSystem=strict",
+            "-p",
+            "ProtectHome=yes",
+            "-p",
+            "ProtectKernelTunables=yes",
+            "-p",
+            "ProtectKernelModules=yes",
+            "-p",
+            "ProtectKernelLogs=yes",
+            "-p",
+            "ProtectControlGroups=yes",
+            "-p",
+            "ProtectClock=yes",
+            "-p",
+            "ProtectHostname=yes",
+            "-p",
+            "RestrictSUIDSGID=yes",
+            "-p",
+            "RestrictRealtime=yes",
+            "-p",
+            "LockPersonality=yes",
+            "-p",
+            "CapabilityBoundingSet=",
+            "-p",
+            "AmbientCapabilities=",
+            "-p",
+            "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX",
+            "-p",
+            "SystemCallArchitectures=native",
+            "-p",
+            "ReadOnlyPaths=/etc/surebet-phase-b /opt/surebet-phase-b",
+            "-p",
+            "ReadWritePaths=/var/lib/surebet-phase-b/profiles /var/lib/surebet-phase-b/locks /var/lib/surebet-phase-b/tmp",
+            "-p",
+            "InaccessiblePaths=/var/lib/surebet-server /etc/surebet-server /run/surebet-server /opt/surebet-server -/var/lib/surebet-phase-b/vnc -/var/lib/surebet-phase-b/x11 -/var/lib/surebet-phase-b/audit",
+            "-E",
+            f"PYTHONPATH={self._probe_pythonpath}",
+            "-E",
+            "PYTHONUNBUFFERED=1",
+            "-E",
+            "PYTHONDONTWRITEBYTECODE=1",
+            "-E",
+            "HOME=/var/lib/surebet-phase-b/tmp",
+            "-E",
+            "XDG_CONFIG_HOME=/var/lib/surebet-phase-b/tmp/.config",
+            "-E",
+            "XDG_CACHE_HOME=/var/lib/surebet-phase-b/tmp/.cache",
+            "-E",
+            "PHASE_B_LIVE_EXECUTION=0",
+            "-E",
+            "SUREBET_PHASE_B_ALLOW_DIRECT=0",
+            "-E",
+            "PREFILL_PROXY_FAIL_CLOSED=1",
+            "-E",
+            "PREFILL_PROXY_RELAY_HOST=127.0.0.1",
+        ]
+        for kv in extra_env or ():
+            cmd.extend(["-E", kv])
+        cmd.append("--")
+        cmd.extend(inner)
+        return cmd, unit_name
 
     def _build_cmd(self, action: str, bookmaker: str, mode: str) -> tuple[list[str], str | None]:
         base = [self._python, "-B", str(self._helper)]
@@ -660,127 +849,48 @@ class SessionBrokerHandler:
                 "--json",
             ]
             if mode == "probe" and self._use_systemd_run:
-                sd_run = shutil.which("systemd-run")
-                if not sd_run:
-                    raise RuntimeError("systemd_run_unavailable")
-                unit_name = f"surebet-phase-b-sess-probe-{bookmaker}-{secrets.token_hex(4)}.service"
                 runtime_max = max(self._probe_inner_timeout + 4, DEFAULT_PROBE_RUNTIME_MAX_SEC)
-                return [
-                    sd_run,
-                    f"--unit={unit_name}",
-                    "--wait",
-                    "--pipe",
-                    "--collect",
-                    "--quiet",
-                    "-p",
-                    "Slice=surebet-phase-b.slice",
-                    "-p",
-                    "BindsTo=surebet-server-collection-guard.service",
-                    "-p",
-                    "After=surebet-server-collection-guard.service",
-                    "-p",
-                    f"User={self._probe_user}",
-                    "-p",
-                    f"Group={self._probe_group}",
-                    "-p",
-                    "WorkingDirectory=/var/lib/surebet-phase-b",
-                    "-p",
-                    f"RuntimeMaxSec={runtime_max}",
-                    "-p",
-                    "TimeoutStopSec=10s",
-                    "-p",
-                    "KillSignal=SIGTERM",
-                    "-p",
-                    "MemoryAccounting=yes",
-                    "-p",
-                    "MemoryHigh=1792M",
-                    "-p",
-                    "MemoryMax=2G",
-                    "-p",
-                    "MemorySwapMax=0",
-                    "-p",
-                    "CPUAccounting=yes",
-                    "-p",
-                    "CPUWeight=10",
-                    "-p",
-                    "IOWeight=10",
-                    "-p",
-                    "Nice=10",
-                    "-p",
-                    "TasksMax=256",
-                    "-p",
-                    "OOMPolicy=kill",
-                    "-p",
-                    "OOMScoreAdjust=550",
-                    "-p",
-                    "UMask=0077",
-                    "-p",
-                    "NoNewPrivileges=yes",
-                    "-p",
-                    "PrivateTmp=yes",
-                    "-p",
-                    "PrivateDevices=yes",
-                    "-p",
-                    "ProtectSystem=strict",
-                    "-p",
-                    "ProtectHome=yes",
-                    "-p",
-                    "ProtectKernelTunables=yes",
-                    "-p",
-                    "ProtectKernelModules=yes",
-                    "-p",
-                    "ProtectKernelLogs=yes",
-                    "-p",
-                    "ProtectControlGroups=yes",
-                    "-p",
-                    "ProtectClock=yes",
-                    "-p",
-                    "ProtectHostname=yes",
-                    "-p",
-                    "RestrictSUIDSGID=yes",
-                    "-p",
-                    "RestrictRealtime=yes",
-                    "-p",
-                    "LockPersonality=yes",
-                    "-p",
-                    "CapabilityBoundingSet=",
-                    "-p",
-                    "AmbientCapabilities=",
-                    "-p",
-                    "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX",
-                    "-p",
-                    "SystemCallArchitectures=native",
-                    "-p",
-                    "ReadOnlyPaths=/etc/surebet-phase-b /opt/surebet-phase-b",
-                    "-p",
-                    "ReadWritePaths=/var/lib/surebet-phase-b/profiles /var/lib/surebet-phase-b/locks /var/lib/surebet-phase-b/tmp",
-                    "-p",
-                    "InaccessiblePaths=/var/lib/surebet-server /etc/surebet-server /run/surebet-server /opt/surebet-server -/var/lib/surebet-phase-b/vnc -/var/lib/surebet-phase-b/x11 -/var/lib/surebet-phase-b/audit",
-                    "-E",
-                    f"PYTHONPATH={self._probe_pythonpath}",
-                    "-E",
-                    "PYTHONUNBUFFERED=1",
-                    "-E",
-                    "PYTHONDONTWRITEBYTECODE=1",
-                    "-E",
-                    "HOME=/var/lib/surebet-phase-b/tmp",
-                    "-E",
-                    "XDG_CONFIG_HOME=/var/lib/surebet-phase-b/tmp/.config",
-                    "-E",
-                    "XDG_CACHE_HOME=/var/lib/surebet-phase-b/tmp/.cache",
-                    "-E",
-                    "PHASE_B_LIVE_EXECUTION=0",
-                    "-E",
-                    "PHASE_B_READONLY_ONLY=1",
-                    "-E",
-                    "SUREBET_PHASE_B_ALLOW_DIRECT=0",
-                    "-E",
-                    "PREFILL_PROXY_FAIL_CLOSED=1",
-                    "-E",
-                    "PREFILL_PROXY_RELAY_HOST=127.0.0.1",
-                    "--",
-                    *inner,
-                ], unit_name
+                return self._wrap_systemd_run_transient(
+                    unit_prefix="surebet-phase-b-sess-probe",
+                    bookmaker=bookmaker,
+                    inner=inner,
+                    runtime_max=runtime_max,
+                    extra_env=["PHASE_B_READONLY_ONLY=1"],
+                )
+            return inner, None
+        if action in ("keepalive", "relogin"):
+            inner = [
+                self._python,
+                "-B",
+                str(self._relogin_helper),
+                "--action",
+                action,
+                "--bookmaker",
+                bookmaker,
+                "--max-cpu-psi",
+                f"{self._keepalive_max_cpu_psi:.1f}",
+                "--min-mem-gib",
+                str(self._keepalive_min_mem_gib),
+            ]
+            if self._use_systemd_run:
+                runtime_max = (
+                    DEFAULT_RELOGIN_RUNTIME_MAX_SEC
+                    if action == "relogin"
+                    else max(self._probe_inner_timeout + 4, DEFAULT_PROBE_RUNTIME_MAX_SEC)
+                )
+                extra_env = [
+                    f"PHASE_B_KEEPALIVE_CPU_PSI_MAX_AVG10={self._keepalive_max_cpu_psi:.1f}",
+                    f"PHASE_B_RO_MEM_MIN_GIB={self._keepalive_min_mem_gib}",
+                ]
+                if action == "keepalive":
+                    extra_env.append("PHASE_B_READONLY_ONLY=1")
+                return self._wrap_systemd_run_transient(
+                    unit_prefix=f"surebet-phase-b-sess-{action}",
+                    bookmaker=bookmaker,
+                    inner=inner,
+                    runtime_max=runtime_max,
+                    extra_env=extra_env,
+                )
             return inner, None
         if action == "logout":
             return [*base, "logout-profile", bookmaker, "--json"], None
@@ -815,7 +925,22 @@ class SessionBrokerHandler:
             return _json_err(400, "invalid_request", "Nepovolený režim kontroly relácie.")
         mode = raw_mode
 
-        if not self._helper.is_file():
+        if action in ("keepalive", "relogin"):
+            ok_hr, defer_code, defer_detail = self._check_keepalive_headroom()
+            if not ok_hr:
+                return {
+                    "ok": True,
+                    "http_status": 200,
+                    "deferred": True,
+                    "defer_reason": defer_code,
+                    "keepalive_status": "deferred_cpu_psi",
+                    "bookmaker": bookmaker,
+                    "action": action,
+                    "detail": _redact_text(defer_detail)[:240],
+                }
+            if not self._relogin_helper.is_file():
+                return _json_err(503, "vnc_helper_unavailable", "Helper phaseb-session-relogin neexistuje.")
+        elif not self._helper.is_file():
             return _json_err(503, "vnc_helper_unavailable", "Helper vnc-login-profile neexistuje.")
 
         try:
@@ -828,17 +953,21 @@ class SessionBrokerHandler:
             "PYTHONUNBUFFERED": "1",
             "PYTHONDONTWRITEBYTECODE": "1",
             "PHASE_B_LIVE_EXECUTION": "0",
-            "PHASE_B_READONLY_ONLY": "1",
             "SUREBET_PHASE_B_ALLOW_DIRECT": "0",
             "PREFILL_PROXY_FAIL_CLOSED": "1",
             "PREFILL_PROXY_RELAY_HOST": "127.0.0.1",
+            "PHASE_B_KEEPALIVE_CPU_PSI_MAX_AVG10": f"{self._keepalive_max_cpu_psi:.1f}",
+            "PHASE_B_RO_MEM_MIN_GIB": str(self._keepalive_min_mem_gib),
         }
+        if action != "relogin":
+            env["PHASE_B_READONLY_ONLY"] = "1"
+        eff_timeout = max(self._timeout, self._relogin_timeout) if action == "relogin" else self._timeout
         try:
             res = self._run(
                 cmd,
                 capture_output=True,
                 text=True,
-                timeout=self._timeout,
+                timeout=eff_timeout,
                 check=False,
                 shell=False,
                 env=env,
@@ -878,6 +1007,18 @@ class SessionBrokerHandler:
             return out
 
         if res.returncode in (14, 15):
+            if action in ("keepalive", "relogin"):
+                reason = str((parsed or {}).get("detail") or (parsed or {}).get("error") or "lock_busy")
+                return {
+                    "ok": True,
+                    "http_status": 200,
+                    "deferred": True,
+                    "defer_reason": "lock_busy",
+                    "keepalive_status": "deferred_busy",
+                    "bookmaker": bookmaker,
+                    "action": action,
+                    "detail": _redact_text(reason)[:240],
+                }
             err_code = "profile_locked" if action == "logout" else "session_conflict"
             reason = str(
                 (parsed or {}).get("detail")
@@ -891,6 +1032,19 @@ class SessionBrokerHandler:
             return _json_err(409, err_code, reason, extra=extra)
 
         if res.returncode == 11:
+            if action in ("keepalive", "relogin"):
+                defer_code = str((parsed or {}).get("error") or "cpu_psi_high")
+                reason = str((parsed or {}).get("detail") or defer_code)
+                return {
+                    "ok": True,
+                    "http_status": 200,
+                    "deferred": True,
+                    "defer_reason": _redact_text(defer_code)[:64],
+                    "keepalive_status": "deferred_cpu_psi",
+                    "bookmaker": bookmaker,
+                    "action": action,
+                    "detail": _redact_text(reason)[:240],
+                }
             if action == "check":
                 # Single bounded cooldown retry when check-session runs right after VNC stop
                 # and host CPU PSI is transiently decaying.
@@ -1027,6 +1181,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--socket-mode", default="0660", help="Octal chmod mode when --socket is used")
     ap.add_argument("--audit-dir", default=DEFAULT_AUDIT_DIR)
     ap.add_argument("--vnc-helper", default=DEFAULT_VNC_HELPER)
+    ap.add_argument("--relogin-helper", default=DEFAULT_RELOGIN_HELPER)
     ap.add_argument("--allowed-users", default="surebet-server,root")
     ap.add_argument("--allow-current-uid", action="store_true")
     ap.add_argument("--timeout-sec", type=float, default=DEFAULT_SESSION_TIMEOUT_SEC)
@@ -1043,7 +1198,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.mode == "audit":
         handler: Any = AuditBrokerHandler(args.audit_dir)
     else:
-        handler = SessionBrokerHandler(args.vnc_helper, timeout_sec=args.timeout_sec)
+        handler = SessionBrokerHandler(
+            args.vnc_helper,
+            relogin_helper_path=args.relogin_helper,
+            timeout_sec=args.timeout_sec,
+        )
 
     stopping = False
 

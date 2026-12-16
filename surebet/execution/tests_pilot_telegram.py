@@ -550,6 +550,37 @@ class PilotTelegramNotifierTests(unittest.TestCase):
         self.assertIn(DIAGNOSTIC_IDENTITY_WARNING_SK, r2.text)
         self.assertIn(UNVERIFIED_OVERRIDE_WARNING_SK, r2.text)
 
+    def test_r22_notify_session_vnc_required_formatting_and_redaction(self) -> None:
+        sent: list[str] = []
+        n = PilotTelegramNotifier(transport=lambda t: (sent.append(t) or True))
+
+        r1 = n.notify_session_vnc_required(
+            "NikeSK",
+            "challenge_2fa",
+            auto_relogin_attempted=True,
+            pilot_halted=True,
+            cooldown_minutes=20,
+        )
+        self.assertTrue(r1.ok)
+        self.assertEqual(r1.alert_type, "session_vnc_required")
+        self.assertIn("Niké", r1.text)
+        self.assertIn("VNC", r1.text)
+        self.assertIn("2FA", r1.text)
+        self.assertIn("20 min", r1.text)
+        self.assertIn("HALTED", r1.text)
+
+        # Ensure secrets in custom reason text are always redacted
+        r2 = n.notify_session_vnc_required(
+            "FortunaSK",
+            "login_failed password=TopSecret999 cookie=sid=abc123",
+            auto_relogin_attempted=True,
+            pilot_halted=False,
+        )
+        self.assertTrue(r2.ok)
+        self.assertNotIn("TopSecret999", r2.text)
+        self.assertNotIn("abc123", r2.text)
+        self.assertIn("[REDACTED]", r2.text)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1553,6 +1553,7 @@ class PilotEngine:
         pilot_guard_factory: Callable[[str], Any] | None = None,
         ledger_bridge: Any | None = None,
         telegram_notifier: Any | None = None,
+        session_keeper: Any | None = None,
         kill_switch: KillSwitch | None = None,
         env: Mapping[str, str] | None = None,
         clock: Callable[[], float] | None = None,
@@ -1566,6 +1567,8 @@ class PilotEngine:
         self._env = env
         self._clock = clock or time.time
         self._pilot_guard_factory = pilot_guard_factory
+        self.session_keeper = session_keeper
+        self._preflight_alert_sent_ts: float | None = None
         self.kill_switch = kill_switch if kill_switch is not None else KillSwitch()
         self.max_storno_proof_polls = max(0, int(max_storno_proof_polls))
         # Always verify live sessions actively via check_session_health() before Leg 1 submit
@@ -1916,6 +1919,41 @@ class PilotEngine:
                 vnc_idle_timeout_sec=health.vnc_idle_timeout_sec,
                 detail=health.detail,
             )
+            # Layer B pre-execution hook: if clean logged_out & auto_relogin_enabled & not in cooldown,
+            # attempt strictly 1 Chrome-autofill relogin BEFORE halting live pilot.
+            if (
+                self.session_keeper is not None
+                and not fresh_health.logged_in
+                and fresh_health.status == PilotSessionStatus.LOGGED_OUT
+                and not fresh_health.needs_attention
+                and not fresh_health.login_active
+                and fresh_health.anomaly_code in (PilotAnomalyCode.NONE, PilotAnomalyCode.LOGGED_OUT)
+            ):
+                recovered, tg_sent = self.session_keeper.attempt_preexec_relogin(bm, now_ts=now)
+                if recovered is not None:
+                    if tg_sent:
+                        self._preflight_alert_sent_ts = now
+                    if recovered.logged_in and recovered.status == PilotSessionStatus.LOGGED_IN:
+                        balances[bm] = recovered.balance_minor
+                        continue
+                    anom = (
+                        PilotAnomalyCode.CHALLENGE_2FA_CAPTCHA
+                        if any(
+                            tok in str(recovered.attention_reason or "").lower()
+                            for tok in ("2fa", "captcha", "otp", "sms")
+                        )
+                        else (
+                            PilotAnomalyCode.ACCESS_DENIED_WAF
+                            if any(
+                                tok in str(recovered.attention_reason or "").lower()
+                                for tok in ("waf", "403", "429", "cloudflare")
+                            )
+                            else PilotAnomalyCode.LOGGED_OUT
+                        )
+                    )
+                    reason_tag = recovered.attention_reason or recovered.detail or recovered.status.value
+                    return (False, anom, bm, f"{bm} session unhealthy: {reason_tag}", balances)
+
             self.store.update_session_state(bm, fresh_health, now_ts=now)
             # P1-6: strictly require clean LOGGED_IN session without attention/login_active/anomaly flags
             if (
@@ -2093,6 +2131,7 @@ class PilotEngine:
 
         # 3. Live preflight session health & known balance pre-check before reserving slot
         if not is_dry_run and self.check_session_before_live:
+            self._preflight_alert_sent_ts = None
             try:
                 ok_sess, sess_anom, sess_bm, sess_msg, live_balances = self._preflight_live_sessions(now)
             except PilotDeferError as exc:
@@ -2108,13 +2147,23 @@ class PilotEngine:
                     reason=exc.detail or exc.code,
                 )
             if not ok_sess:
-                self._trigger_halt(
-                    code=sess_anom,
-                    reason=sess_msg,
-                    now_ts=now,
-                    bookmaker=sess_bm,
-                    match=match_name,
-                )
+                if self._preflight_alert_sent_ts == now:
+                    # SessionKeeper already latched halt and sent 1 Slovak VNC Telegram alert (no duplicate!)
+                    self.store.latch_halt(
+                        code=sess_anom,
+                        reason=sess_msg,
+                        preserve_existing_if_more_severe=True,
+                        now_ts=now,
+                        env=self._env,
+                    )
+                else:
+                    self._trigger_halt(
+                        code=sess_anom,
+                        reason=sess_msg,
+                        now_ts=now,
+                        bookmaker=sess_bm,
+                        match=match_name,
+                    )
                 return PilotAttemptResult(
                     attempt_id="",
                     execution_id="",

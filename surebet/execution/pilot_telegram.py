@@ -111,6 +111,22 @@ _ANOMALY_LABELS_SK: dict[str, str] = {
     "OPERATOR_EMERGENCY_STOP": "Núdzové zastavenie operátorom (Emergency STOP)",
 }
 
+_VNC_REQUIRED_REASONS_SK: dict[str, str] = {
+    "autofill_empty": "Chrome Password Manager nevyplnil prihlasovacie údaje (prázdne polia)",
+    "login_form_not_found": "Prihlasovací formulár sa na stránke nenašiel",
+    "login_failed": "Automatické prihlásenie zlyhalo (účet ostal odhlásený)",
+    "challenge_2fa": "Vyžadované 2FA / SMS overenie",
+    "captcha": "Vyžadovaná CAPTCHA / anti-bot výzva",
+    "waf_blocked": "Prístup zablokovaný WAF / Cloudflare",
+    "cloudflare_waf": "Prístup zablokovaný WAF / Cloudflare",
+    "http_403_forbidden": "Prístup zamietnutý (HTTP 403)",
+    "http_429_rate_limit": "Obmedzenie požiadaviek (HTTP 429)",
+    "http_407_proxy_auth": "Chyba autentifikácie proxy (HTTP 407)",
+    "session_logged_out": "Relácia vypršala — vyžaduje sa opätovné prihlásenie",
+    "relogin_timeout": "Časový limit automatického prihlásenia vypršal",
+    "relogin_error": "Chyba pri pokuse o automatické prihlásenie",
+}
+
 _SHORT_BOOK: dict[str, str] = {
     "FortunaSK": "Fortuna",
     "NikeSK": "Niké",
@@ -736,3 +752,37 @@ class PilotTelegramNotifier:
         lines.append("⛔ <b>Žiadne automatické opakovanie. Pred opätovným spustením skontroluj účet a potvrď stav v BetTrackeri.</b>")
         lines.extend(self._footer(audit_attempt_id))
         return self._send("anomaly_stop", _clip_message(lines))
+
+    # -- Alert #7: Session requires manual VNC login -------------------------
+
+    def notify_session_vnc_required(
+        self,
+        bookmaker: str,
+        reason: str,
+        *,
+        auto_relogin_attempted: bool = False,
+        pilot_halted: bool = False,
+        cooldown_minutes: int | None = None,
+    ) -> NotificationResult:
+        """Single Slovak alert when auto-relogin fails or 2FA/CAPTCHA/WAF requires manual VNC login."""
+        bm_disp = _book_display(bookmaker)
+        raw_code = str(_unwrap_enum(reason) or "session_logged_out").strip()
+        code_low = raw_code.lower()
+        reason_label = _VNC_REQUIRED_REASONS_SK.get(code_low, sanitize_telegram_text(raw_code, max_len=200))
+        lines: list[str] = [
+            f"🔐 <b>PILOT · Vyžaduje sa ručné VNC prihlásenie ({bm_disp})</b>",
+            f"<b>Stávkovka:</b> {bm_disp}",
+            f"<b>Dôvod:</b> {reason_label} (<code>{sanitize_telegram_text(raw_code, max_len=64)}</code>)",
+        ]
+        if auto_relogin_attempted:
+            cd_txt = f" (cooldown {int(cooldown_minutes)} min)" if cooldown_minutes is not None and cooldown_minutes > 0 else ""
+            lines.append(
+                f"<b>Auto-relogin:</b> 1 pokus zlyhal — ďalšie automatické pokusy sú zablokované{cd_txt}, bez opakovania."
+            )
+        if pilot_halted:
+            lines.append("⛔ <b>Živý pilot bol automaticky zastavený (HALTED) a odzbrojený.</b>")
+        lines.append(
+            f"👉 <b>Postup:</b> Otvor BetTracker → Automat → klikni <b>Prihlásiť (VNC)</b> pre {bm_disp} a prihlás sa ručne."
+        )
+        lines.extend(self._footer(None))
+        return self._send("session_vnc_required", _clip_message(lines))

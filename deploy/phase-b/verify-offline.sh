@@ -33,8 +33,9 @@ else
   echo "  [NOT-RUN] shellcheck nie je nainštalovaný v PATH — preskočené (bash -n prešlo na ${#SHELL_FILES[@]} súboroch)"
 fi
 
-echo "=== [3/4] systemd unit structural lint ==="
+echo "=== [3/4] systemd unit structural lint & broker AST check ==="
 PYTHONDONTWRITEBYTECODE=1 "$PY" -B - "$SCRIPT_DIR" <<'PYEOF'
+import ast
 import pathlib
 import sys
 
@@ -68,6 +69,25 @@ for unit in unit_files:
     if "Install" in seen:
         raise SystemExit(f"Forbidden [Install] section in {unit.relative_to(root)}")
     print(f"  [PASS] systemd lint {unit.relative_to(root)} ({', '.join(sorted(seen))})")
+
+for broker_script in (
+    root / "pilot-broker" / "phaseb-pilot-broker",
+    root / "pilot-broker" / "phaseb-session-relogin",
+    root / "pilot-broker" / "phaseb-exec-broker",
+):
+    src = broker_script.read_text(encoding="utf-8")
+    tree = ast.parse(src, filename=str(broker_script))
+    doc_nodes = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and node.body:
+            first = node.body[0]
+            if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
+                doc_nodes.add(id(first.value))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in doc_nodes:
+            if "CPUQuota=" in node.value:
+                raise SystemExit(f"Forbidden CPUQuota= literal in {broker_script.relative_to(root)}")
+    print(f"  [PASS] AST & 0-CPUQuota check {broker_script.relative_to(root)}")
 PYEOF
 
 echo "=== [4/4] Offline static & behavioral suite ($("$PY" --version)) ==="

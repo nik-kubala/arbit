@@ -534,6 +534,209 @@ class TestPilotBroker(unittest.TestCase):
         ):
             self.assertIn(req, exec_svc)
 
+    def test_r22_session_broker_keepalive_relogin_hardened_systemd_and_headroom_defers(self) -> None:
+        """R22 Fix #2: verify keepalive/relogin transient systemd-run unit (0 CPUQuota=) + pre-spawn & rc11/rc14 defers."""
+        relogin_bin = BROKER_DIR / "phaseb-session-relogin"
+        self.assertTrue(relogin_bin.is_file(), "phaseb-session-relogin script missing")
+        self.assertTrue(os.access(str(relogin_bin), os.X_OK), "phaseb-session-relogin must be executable")
+
+        with tempfile.TemporaryDirectory(prefix="pilot_broker_r22_") as td:
+            td_p = Path(td)
+            fake_vnc = td_p / "vnc-login-profile"
+            fake_vnc.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            os.chmod(str(fake_vnc), 0o700)
+
+            fake_relogin = td_p / "phaseb-session-relogin"
+            fake_relogin.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            os.chmod(str(fake_relogin), 0o700)
+
+            psi_hi = td_p / "psi_hi"
+            psi_ok = td_p / "psi_ok"
+            mem_lo = td_p / "mem_lo"
+            mem_ok = td_p / "mem_ok"
+            psi_hi.write_text("some avg10=29.50 avg60=20.00 avg300=15.00 total=1\n", encoding="utf-8")
+            psi_ok.write_text("some avg10=8.10 avg60=6.00 avg300=5.00 total=1\n", encoding="utf-8")
+            mem_lo.write_text("MemAvailable:   8388608 kB\n", encoding="utf-8")
+            mem_ok.write_text("MemAvailable:   16777216 kB\n", encoding="utf-8")
+
+            # 1) Pre-spawn CPU PSI >= 28.0 -> defers cleanly with 0 subprocess calls!
+            calls: list[list[str]] = []
+
+            def _fake_run(cmd, **_kw):
+                calls.append(cmd)
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps({"ok": True, "bookmaker": "FortunaSK", "status": "logged_in", "logged_in": True}),
+                    stderr="",
+                )
+
+            h_hi = BROKER.SessionBrokerHandler(
+                fake_vnc,
+                relogin_helper_path=fake_relogin,
+                run_fn=_fake_run,
+                use_systemd_run_for_probe=False,
+                cpu_psi_path=str(psi_hi),
+                meminfo_path=str(mem_ok),
+            )
+            res_psi = h_hi.handle({"action": "keepalive", "bookmaker": "FortunaSK"})
+            self.assertEqual(res_psi["http_status"], 200)
+            self.assertTrue(res_psi["deferred"])
+            self.assertEqual(res_psi["defer_reason"], "cpu_psi_high")
+            self.assertEqual(res_psi["keepalive_status"], "deferred_cpu_psi")
+            self.assertEqual(calls, [])
+
+            # 2) Pre-spawn MemAvailable < 11 GiB -> defers cleanly with 0 subprocess calls!
+            h_mem = BROKER.SessionBrokerHandler(
+                fake_vnc,
+                relogin_helper_path=fake_relogin,
+                run_fn=_fake_run,
+                use_systemd_run_for_probe=False,
+                cpu_psi_path=str(psi_ok),
+                meminfo_path=str(mem_lo),
+            )
+            res_mem = h_mem.handle({"action": "relogin", "bookmaker": "NikeSK"})
+            self.assertEqual(res_mem["http_status"], 200)
+            self.assertTrue(res_mem["deferred"])
+            self.assertEqual(res_mem["defer_reason"], "mem_low")
+            self.assertEqual(calls, [])
+
+            # 3) Hardened transient systemd-run unit for keepalive & relogin (0 CPUQuota=, surebet-exec, Guard-bound)
+            orig_which = BROKER.shutil.which
+            BROKER.shutil.which = lambda name: "/usr/bin/systemd-run" if name == "systemd-run" else orig_which(name)
+            try:
+                h_sd = BROKER.SessionBrokerHandler(
+                    fake_vnc,
+                    relogin_helper_path=fake_relogin,
+                    run_fn=_fake_run,
+                    use_systemd_run_for_probe=True,
+                    cpu_psi_path=str(psi_ok),
+                    meminfo_path=str(mem_ok),
+                )
+                for act in ("keepalive", "relogin"):
+                    calls.clear()
+                    out = h_sd.handle({"action": act, "bookmaker": "NikeSK"})
+                    self.assertEqual(out["http_status"], 200)
+                    self.assertEqual(len(calls), 1)
+                    argv = calls[0]
+                    joined = " ".join(argv)
+                    self.assertIn("Slice=surebet-phase-b.slice", argv)
+                    self.assertIn("BindsTo=surebet-server-collection-guard.service", argv)
+                    self.assertIn("User=surebet-exec", argv)
+                    self.assertIn("MemoryMax=2G", argv)
+                    self.assertIn("MemorySwapMax=0", argv)
+                    self.assertIn("Nice=10", argv)
+                    self.assertIn("PHASE_B_LIVE_EXECUTION=0", argv)
+                    self.assertNotIn("CPUQuota=", joined)
+                    self.assertIn(act, argv)
+            finally:
+                BROKER.shutil.which = orig_which
+
+            # 4) Child rc=11 (PSI) and rc=14 (single-flight lock busy) -> immediate non-erroring defer (0 retries!)
+            for rc, expected_st, expected_reason in (
+                (11, "deferred_cpu_psi", "cpu_psi_high"),
+                (14, "deferred_busy", "lock_busy"),
+            ):
+                rc_calls: list[list[str]] = []
+
+                def _rc_run(cmd, _rc=rc, _er=expected_reason, **_kw):
+                    rc_calls.append(cmd)
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        _rc,
+                        stdout=json.dumps({"ok": False, "error": _er, "detail": _er}),
+                        stderr="",
+                    )
+
+                h_rc = BROKER.SessionBrokerHandler(
+                    fake_vnc,
+                    relogin_helper_path=fake_relogin,
+                    run_fn=_rc_run,
+                    use_systemd_run_for_probe=False,
+                    cpu_psi_path=str(psi_ok),
+                    meminfo_path=str(mem_ok),
+                )
+                resp = h_rc.handle({"action": "keepalive", "bookmaker": "FortunaSK"})
+                self.assertEqual(resp["http_status"], 200)
+                self.assertTrue(resp["deferred"])
+                self.assertEqual(resp["keepalive_status"], expected_st)
+                self.assertEqual(len(rc_calls), 1)  # Zero retry sleeps!
+
+    def test_r22_bare_stdlib_session_broker_keepalive_and_relogin_roundtrip(self) -> None:
+        """Verify bare python3 -B -S session broker serves keepalive & relogin over AF_UNIX."""
+        with tempfile.TemporaryDirectory(prefix="pilot_broker_r22_bare_") as td:
+            td_p = Path(td)
+            fake_vnc = td_p / "vnc-login-profile"
+            fake_vnc.write_text("#!/usr/bin/env python3\nimport json; print(json.dumps({'ok': True}))\n", encoding="utf-8")
+            os.chmod(str(fake_vnc), 0o700)
+
+            fake_relogin = td_p / "phaseb-session-relogin"
+            fake_relogin.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "act = sys.argv[sys.argv.index('--action') + 1]\n"
+                "bm = sys.argv[sys.argv.index('--bookmaker') + 1]\n"
+                "print(json.dumps({'ok': True, 'action': act, 'bookmaker': bm, 'status': 'logged_in', 'logged_in': True, 'balance_minor': 7700, 'relogin_attempted': act == 'relogin'}))\n",
+                encoding="utf-8",
+            )
+            os.chmod(str(fake_relogin), 0o700)
+
+            sock_path = Path("/tmp") / f"sb_bare_sess_r22_{os.getpid()}.sock"
+            if sock_path.exists():
+                sock_path.unlink()
+            clean_env = {"PATH": "/usr/bin:/bin", "PYTHONDONTWRITEBYTECODE": "1"}
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-B",
+                    "-S",
+                    str(BROKER_BIN),
+                    "--mode",
+                    "session",
+                    "--socket",
+                    str(sock_path),
+                    "--socket-mode",
+                    "0600",
+                    "--vnc-helper",
+                    str(fake_vnc),
+                    "--relogin-helper",
+                    str(fake_relogin),
+                    "--allowed-users",
+                    "",
+                    "--allow-current-uid",
+                ],
+                env=clean_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                deadline = time.monotonic() + 5.0
+                while not sock_path.exists() and time.monotonic() < deadline:
+                    if proc.poll() is not None:
+                        _, err = proc.communicate(timeout=2)
+                        self.fail(f"Bare -S session broker exited early rc={proc.returncode}: {err}")
+                    time.sleep(0.05)
+                self.assertTrue(sock_path.exists())
+                bridge = UnixSocketSessionBridge(sock_path)
+                ka = bridge.keepalive("FortunaSK")
+                self.assertTrue(ka["logged_in"])
+                self.assertEqual(ka["balance_minor"], 7700)
+                self.assertEqual(ka["action"], "keepalive")
+                rl = bridge.relogin("NikeSK")
+                self.assertTrue(rl["logged_in"])
+                self.assertTrue(rl["relogin_attempted"])
+                self.assertEqual(rl["action"], "relogin")
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+                if sock_path.exists():
+                    sock_path.unlink()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
