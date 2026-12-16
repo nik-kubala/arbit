@@ -1,0 +1,1692 @@
+"""Full-stack offline Headless Chromium E2E test suite for AG-UI-SESSIONS (R21 Micro-Pilot & Sessions).
+
+Boots a real, strictly isolated local stack on 127.0.0.1:0:
+1. Real isolated upstream Inspector + BetTracker v2 server (`surebet.inspector.server.make_server`)
+   extended with `_PilotRouteRegistry` serving the exact locked `AG-PILOT-CORE` v1 `/api/pilot/*`
+   contract (stateful sessions for `FortunaSK`/`NikeSK`, VNC login-start/login-stop/check/logout,
+   config/live-enable/acknowledge-halt/allow_unverified_pilot, 1-click emergency-stop, forensic
+   audits list/detail with `timeline.jsonl` rows, and real PNG bytes for
+   `/api/pilot/audits/{attempt_id}/screenshot/{filename}`).
+2. Local mock prefill helper server on 127.0.0.1:0.
+3. Real `surebet.inspector.redesign.server` (`preview_tracker=True`, `upstream=...`, `helper_url=...`).
+
+Network policy:
+- Chromium launches with `--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1`
+  and every browser context installs a reject-all `context.route("**/*", ...)` guard
+  that aborts and fails the test on any request outside the isolated preview origin
+  (and rejects any URL leaking the BetTracker owner key).
+- Zero external network egress, zero live bookmakers, zero proxmox2, zero real DBs.
+
+Run:
+    /Library/Frameworks/Python.framework/Versions/3.15/bin/python3 -m unittest -v tools/e2e/test_preview_18796_pilot_e2e.py
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import http.client
+import json
+import os
+import re
+import struct
+import threading
+import time
+import unittest
+import zlib
+from copy import deepcopy
+from datetime import datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from urllib.parse import urlparse
+from zoneinfo import ZoneInfo
+
+from playwright.sync_api import expect, sync_playwright
+
+from surebet.ingestion.adapter import BookmakerInfo
+from surebet.inspector import bettracker_http, hub as hub_mod
+from surebet.inspector.bettracker import register_bettracker_routes
+from surebet.inspector.bettracker_test_server import _guard as bt_guard
+from surebet.inspector.server import RouteRegistry, make_server as make_inspector_server
+from tools.e2e.test_preview_18796_e2e import (
+    ALL_SEVEN_BOOKS,
+    VIEWPORTS,
+    Preview18796E2EStack,
+    _free_port,
+    _silence_peer_reset,
+    chromium_exe,
+)
+
+CANONICAL_PILOT_BOOKS = ("FortunaSK", "NikeSK")
+_ATTEMPT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{1,127}$")
+_SCREENSHOT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}\.png$")
+_FORWARDED_HEADERS = ("X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "Forwarded")
+
+MODE_LABELS_SK = {
+    "off": "VYPNUTÝ",
+    "dry_run": "DRY-RUN",
+    "live": "AKTÍVNY",
+    "halted": "ZASTAVENÝ CHYBOU",
+}
+
+SESSION_STATUS_LABELS_SK = {
+    "logged_in": "Prihlásený",
+    "logged_out": "Odhlásený",
+    "needs_attention": "Vyžaduje kontrolu",
+    "login_in_progress": "Prebieha prihlásenie (VNC)",
+}
+
+
+def _iso_utc(ts: float | None = None) -> str:
+    dt = datetime.fromtimestamp(time.time() if ts is None else ts, tz=timezone.utc)
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _today_bratislava() -> str:
+    return datetime.now(ZoneInfo("Europe/Bratislava")).strftime("%Y-%m-%d")
+
+
+def make_synthetic_png(
+    width: int = 320,
+    height: int = 180,
+    *,
+    variant: str = "before",
+    click_xy: tuple[int, int] | None = None,
+) -> bytes:
+    """Generate a valid RGB PNG image (pure stdlib) with distinct forensic visuals."""
+    bg = (15, 23, 42)          # dark slate #0f172a
+    card = (30, 41, 59)        # slate card #1e293b
+    accent = (16, 185, 129)    # emerald #10b981
+    banner = (5, 150, 105) if variant == "after" else (37, 99, 235)
+    ring = (239, 68, 68)       # red click ring #ef4444
+    cx, cy = click_xy if click_xy is not None else (int(width * 0.68), int(height * 0.56))
+
+    rows: list[bytes] = []
+    for y in range(height):
+        row = bytearray(1 + width * 3)
+        row[0] = 0  # filter type None
+        in_banner = 10 <= y <= 34
+        in_card_y = 48 <= y <= height - 18
+        in_btn_y = int(height * 0.44) <= y <= int(height * 0.68)
+        for x in range(width):
+            r, g, b = bg
+            if in_banner and 14 <= x <= width - 14:
+                r, g, b = banner
+            elif in_card_y and 14 <= x <= width - 14:
+                r, g, b = card
+                if in_btn_y and int(width * 0.52) <= x <= width - 28:
+                    r, g, b = accent
+                elif variant == "after" and 54 <= y <= 76 and 26 <= x <= width - 26:
+                    r, g, b = accent
+            if variant == "marked":
+                dx = x - cx
+                dy = y - cy
+                d2 = dx * dx + dy * dy
+                if 196 <= d2 <= 324 or (abs(dx) <= 1 and abs(dy) <= 10) or (abs(dy) <= 1 and abs(dx) <= 10):
+                    r, g, b = ring
+            idx = 1 + x * 3
+            row[idx] = r
+            row[idx + 1] = g
+            row[idx + 2] = b
+        rows.append(bytes(row))
+
+    raw = b"".join(rows)
+
+    def _chunk(ctype: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    idat = zlib.compress(raw, level=6)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", ihdr)
+        + _chunk(b"IDAT", idat)
+        + _chunk(b"IEND", b"")
+    )
+
+
+class MockPilotUpstream:
+    """Stateful mock `:18790` `/api/pilot/*` handler implementing `AG-PILOT-CORE` v1 contract."""
+
+    def __init__(self, expected_netloc: str, expected_origin: str, bt_auth_path: Path) -> None:
+        self.expected_netloc = expected_netloc
+        self.expected_origin = expected_origin
+        self.bt_auth_path = bt_auth_path
+        self._lock = threading.Lock()
+        self.calls: list[dict[str, Any]] = []
+        self._png_cache: dict[str, bytes] = {
+            "before": make_synthetic_png(320, 180, variant="before"),
+            "after": make_synthetic_png(320, 180, variant="after"),
+            "marked": make_synthetic_png(320, 180, variant="marked", click_xy=(216, 102)),
+        }
+        self._seed_audits()
+        self.reset()
+
+    def _seed_audits(self) -> None:
+        today = _today_bratislava()
+        t_start_1 = _iso_utc(time.time() - 1800)
+        t_end_1 = _iso_utc(time.time() - 1792)
+        t_start_2 = _iso_utc(time.time() - 3600)
+        t_end_2 = _iso_utc(time.time() - 3594)
+
+        att1_id = "att_20261216_121000_fn01"
+        att2_id = "att_20261216_114500_fn02"
+
+        att1_summary = {
+            "attempt_id": att1_id,
+            "started_at": t_start_1,
+            "finished_at": t_end_1,
+            "duration_ms": 8120,
+            "date_bratislava": today,
+            "mode": "live",
+            "status": "completed",
+            "execution_state": "both_accepted",
+            "match": "Slovan Bratislava – Spartak Trnava",
+            "sport": "soccer",
+            "market": "Obaja dajú gól",
+            "roi_pct": 3.85,
+            "unverified_pilot_override": False,
+            "total_stake_eur": 14,
+            "guaranteed_net_profit_eur": 0.54,
+            "leg1": {
+                "bookmaker": "FortunaSK",
+                "selection": "Áno",
+                "expected_odds": 2.15,
+                "observed_odds": 2.15,
+                "stake_eur": 7,
+                "ticket_id": "FT-992841",
+                "outcome": "accepted",
+            },
+            "leg2": {
+                "bookmaker": "NikeSK",
+                "selection": "Nie",
+                "expected_odds": 2.02,
+                "observed_odds": 2.02,
+                "stake_eur": 7,
+                "ticket_id": "NK-774120",
+                "outcome": "accepted",
+            },
+            "storno": {
+                "triggered": False,
+                "status": "not_needed",
+                "dual_proof_confirmed": False,
+                "ticket_id": None,
+            },
+            "error_code": None,
+            "error_message": None,
+            "step_count": 4,
+            "screenshot_count": 7,
+        }
+
+        att1_timeline = [
+            {
+                "step_seq": 1,
+                "ts_utc": _iso_utc(time.time() - 1800),
+                "elapsed_ms": 420,
+                "bookmaker": "FortunaSK",
+                "leg": 1,
+                "state": "leg1_opening",
+                "action": "click_selection",
+                "selector": "button.odds-btn[data-sel='btts-yes']",
+                "frame_url": "https://www.ifortuna.sk/stavkovanie/futbal/slovan-spartak",
+                "element_text": "Áno 2.15",
+                "click_xy": {"x": 412, "y": 268},
+                "expected_odds": 2.15,
+                "observed_odds": 2.15,
+                "stake_cents": 700,
+                "stake_eur": 7.0,
+                "ticket_id": None,
+                "outcome": "ok",
+                "error_code": None,
+                "error": None,
+                "before_screenshot": "0001_click_selection_before.png",
+                "after_screenshot": "0001_click_selection_after.png",
+                "marked_screenshot": "0001_click_selection_marked.png",
+                "before_screenshot_url": f"/api/pilot/audits/{att1_id}/screenshot/0001_click_selection_before.png",
+                "after_screenshot_url": f"/api/pilot/audits/{att1_id}/screenshot/0001_click_selection_after.png",
+                "marked_screenshot_url": f"/api/pilot/audits/{att1_id}/screenshot/0001_click_selection_marked.png",
+                "dom_snapshot": "0001_click_selection_dom.html",
+                "meta": {"leg": 1},
+            },
+            {
+                "step_seq": 2,
+                "ts_utc": _iso_utc(time.time() - 1798),
+                "elapsed_ms": 1950,
+                "bookmaker": "FortunaSK",
+                "leg": 1,
+                "state": "leg1_submitted",
+                "action": "submit_click",
+                "selector": "button[data-testid='betslip-submit']",
+                "frame_url": "https://www.ifortuna.sk/stavkovanie/futbal/slovan-spartak",
+                "element_text": "Podať tiket 7 €",
+                "click_xy": {"x": 1185, "y": 640},
+                "expected_odds": 2.15,
+                "observed_odds": 2.15,
+                "stake_cents": 700,
+                "stake_eur": 7.0,
+                "ticket_id": "FT-992841",
+                "outcome": "ok",
+                "error_code": None,
+                "error": None,
+                "before_screenshot": None,
+                "after_screenshot": "0002_submit_click_after.png",
+                "marked_screenshot": None,
+                "before_screenshot_url": None,
+                "after_screenshot_url": f"/api/pilot/audits/{att1_id}/screenshot/0002_submit_click_after.png",
+                "marked_screenshot_url": None,
+                "dom_snapshot": None,
+                "meta": {"receipt": "FT-992841"},
+            },
+            {
+                "step_seq": 3,
+                "ts_utc": _iso_utc(time.time() - 1795),
+                "elapsed_ms": 4820,
+                "bookmaker": "NikeSK",
+                "leg": 2,
+                "state": "leg2_opening",
+                "action": "click_selection",
+                "selector": "div.bet-offer button[data-outcome='btts-no']",
+                "frame_url": "https://www.nike.sk/tipovanie/futbal/slovan-spartak",
+                "element_text": "Nie 2.02",
+                "click_xy": {"x": 528, "y": 314},
+                "expected_odds": 2.02,
+                "observed_odds": 2.02,
+                "stake_cents": 700,
+                "stake_eur": 7.0,
+                "ticket_id": None,
+                "outcome": "ok",
+                "error_code": None,
+                "error": None,
+                "before_screenshot": "0003_click_selection_before.png",
+                "after_screenshot": None,
+                "marked_screenshot": "0003_click_selection_marked.png",
+                "before_screenshot_url": f"/api/pilot/audits/{att1_id}/screenshot/0003_click_selection_before.png",
+                "after_screenshot_url": None,
+                "marked_screenshot_url": f"/api/pilot/audits/{att1_id}/screenshot/0003_click_selection_marked.png",
+                "dom_snapshot": None,
+                "meta": {"leg": 2},
+            },
+            {
+                "step_seq": 4,
+                "ts_utc": _iso_utc(time.time() - 1792),
+                "elapsed_ms": 8120,
+                "bookmaker": "NikeSK",
+                "leg": 2,
+                "state": "completed",
+                "action": "read_receipt",
+                "selector": "section.ticket-receipt .ticket-code",
+                "frame_url": "https://www.nike.sk/tipovanie/futbal/slovan-spartak",
+                "element_text": "NK-774120",
+                "click_xy": None,
+                "expected_odds": 2.02,
+                "observed_odds": 2.02,
+                "stake_cents": 700,
+                "stake_eur": 7.0,
+                "ticket_id": "NK-774120",
+                "outcome": "ok",
+                "error_code": None,
+                "error": None,
+                "before_screenshot": None,
+                "after_screenshot": "0004_read_receipt_after.png",
+                "marked_screenshot": None,
+                "before_screenshot_url": None,
+                "after_screenshot_url": f"/api/pilot/audits/{att1_id}/screenshot/0004_read_receipt_after.png",
+                "marked_screenshot_url": None,
+                "dom_snapshot": None,
+                "meta": {"receipt": "NK-774120"},
+            },
+        ]
+
+        att2_summary = {
+            "attempt_id": att2_id,
+            "started_at": t_start_2,
+            "finished_at": t_end_2,
+            "duration_ms": 5940,
+            "date_bratislava": today,
+            "mode": "dry_run",
+            "status": "dry_run_ok",
+            "execution_state": "dry_run_halted_pre_submit",
+            "match": "HC Košice – HK Nitra",
+            "sport": "icehockey",
+            "market": "Víťaz zápasu",
+            "roi_pct": 2.94,
+            "unverified_pilot_override": True,
+            "total_stake_eur": 10,
+            "guaranteed_net_profit_eur": 0.29,
+            "leg1": {
+                "bookmaker": "FortunaSK",
+                "selection": "HC Košice",
+                "expected_odds": 2.10,
+                "observed_odds": 2.08,
+                "stake_eur": 5,
+                "ticket_id": "DRY-FT-01",
+                "outcome": "dry_run_halt",
+            },
+            "leg2": {
+                "bookmaker": "NikeSK",
+                "selection": "HK Nitra",
+                "expected_odds": 2.04,
+                "observed_odds": 2.04,
+                "stake_eur": 5,
+                "ticket_id": None,
+                "outcome": "skipped",
+            },
+            "storno": {
+                "triggered": False,
+                "status": "not_needed",
+                "dual_proof_confirmed": False,
+                "ticket_id": None,
+            },
+            "error_code": None,
+            "error_message": None,
+            "step_count": 1,
+            "screenshot_count": 2,
+        }
+
+        att2_timeline = [
+            {
+                "step_seq": 1,
+                "ts_utc": t_start_2,
+                "elapsed_ms": 1100,
+                "bookmaker": "FortunaSK",
+                "leg": 1,
+                "state": "dry_run_halt",
+                "action": "dry_run_halt",
+                "selector": "input.stake-input",
+                "frame_url": "https://www.ifortuna.sk/stavkovanie/hokej/kosice-nitra",
+                "element_text": "5 €",
+                "click_xy": {"x": 1120, "y": 510},
+                "expected_odds": 2.10,
+                "observed_odds": 2.08,
+                "stake_cents": 500,
+                "stake_eur": 5.0,
+                "ticket_id": "DRY-FT-01",
+                "outcome": "dry_run_halt",
+                "error_code": None,
+                "error": None,
+                "before_screenshot": "0001_dry_run_before.png",
+                "after_screenshot": None,
+                "marked_screenshot": "0001_dry_run_marked.png",
+                "before_screenshot_url": f"/api/pilot/audits/{att2_id}/screenshot/0001_dry_run_before.png",
+                "after_screenshot_url": None,
+                "marked_screenshot_url": f"/api/pilot/audits/{att2_id}/screenshot/0001_dry_run_marked.png",
+                "dom_snapshot": None,
+                "meta": {"dry_run": True},
+            },
+        ]
+
+        self.audits: dict[str, dict[str, Any]] = {
+            att1_id: {
+                "summary": att1_summary,
+                "timeline": att1_timeline,
+                "screenshots": {
+                    "0001_click_selection_before.png": self._png_cache["before"],
+                    "0001_click_selection_after.png": self._png_cache["after"],
+                    "0001_click_selection_marked.png": self._png_cache["marked"],
+                    "0002_submit_click_after.png": self._png_cache["after"],
+                    "0003_click_selection_before.png": self._png_cache["before"],
+                    "0003_click_selection_marked.png": self._png_cache["marked"],
+                    "0004_read_receipt_after.png": self._png_cache["after"],
+                },
+            },
+            att2_id: {
+                "summary": att2_summary,
+                "timeline": att2_timeline,
+                "screenshots": {
+                    "0001_dry_run_before.png": self._png_cache["before"],
+                    "0001_dry_run_marked.png": self._png_cache["marked"],
+                },
+            },
+        }
+        self.audit_order = [att1_id, att2_id]
+
+    def reset(
+        self,
+        *,
+        fortuna_status: str = "logged_in",
+        nike_status: str = "logged_out",
+        live_enabled: bool = False,
+        dry_run: bool = False,
+        master_env_live_allowed: bool = True,
+        allow_unverified_pilot: bool = False,
+        halted: bool = False,
+        halted_code: str | None = None,
+        halted_reason: str | None = None,
+        today_count: int = 1,
+        max_stake_eur: int = 15,
+    ) -> None:
+        with self._lock:
+            self.calls.clear()
+            self.live_enabled = live_enabled
+            self.dry_run = dry_run
+            self.master_env_live_allowed = master_env_live_allowed
+            self.allow_unverified_pilot = allow_unverified_pilot
+            self.halted = halted
+            self.halted_code = halted_code
+            self.halted_reason = halted_reason
+            self.halted_at = _iso_utc() if halted else None
+            self.halted_attempt_id = self.audit_order[0] if halted else None
+            self.active_attempt_id = None
+            self.today_count = today_count
+            self.daily_limit = 3
+            self.max_stake_eur = max_stake_eur
+            self.hard_max_stake_eur = 15
+
+            now_iso = _iso_utc(time.time() - 45)
+            login_iso = _iso_utc(time.time() - 7200)
+            self.sessions: dict[str, dict[str, Any]] = {
+                "FortunaSK": self._make_session(
+                    "FortunaSK",
+                    fortuna_status,
+                    balance_minor=48500 if fortuna_status == "logged_in" else None,
+                    last_checked_at=now_iso,
+                    last_login_at=login_iso if fortuna_status == "logged_in" else None,
+                ),
+                "NikeSK": self._make_session(
+                    "NikeSK",
+                    nike_status,
+                    balance_minor=31250 if nike_status == "logged_in" else None,
+                    last_checked_at=now_iso,
+                    last_login_at=login_iso if nike_status == "logged_in" else None,
+                ),
+            }
+
+    @staticmethod
+    def _make_session(
+        bookmaker: str,
+        status: str,
+        *,
+        balance_minor: int | None,
+        last_checked_at: str | None,
+        last_login_at: str | None,
+        needs_attention: bool = False,
+        attention_reason: str | None = None,
+    ) -> dict[str, Any]:
+        logged_in = status == "logged_in"
+        bal_eur = f"{balance_minor / 100:.2f}" if balance_minor is not None else None
+        bal_disp = (
+            f"{balance_minor // 100},{balance_minor % 100:02d} €"
+            if balance_minor is not None
+            else None
+        )
+        return {
+            "bookmaker": bookmaker,
+            "status": status,
+            "status_label_sk": SESSION_STATUS_LABELS_SK[status],
+            "logged_in": logged_in,
+            "needs_attention": needs_attention or status == "needs_attention",
+            "attention_reason": attention_reason,
+            "balance_minor": balance_minor,
+            "balance_eur": bal_eur,
+            "balance_display": bal_disp,
+            "currency": "EUR",
+            "last_checked_at": last_checked_at,
+            "last_login_at": last_login_at,
+            "login_active": status == "login_in_progress",
+            "vnc": {
+                "active": False,
+                "bind": None,
+                "port": None,
+                "vnc_url": None,
+                "ssh_tunnel_cmd": None,
+                "started_at": None,
+                "idle_timeout_sec": 300,
+            },
+        }
+
+    def _compute_mode_and_blockers(self) -> tuple[str, list[str], str | None]:
+        vnc_bk = next(
+            (bk for bk in CANONICAL_PILOT_BOOKS if self.sessions[bk]["vnc"]["active"]),
+            None,
+        )
+        blockers: list[str] = []
+        if not self.master_env_live_allowed:
+            blockers.append("master_env_disabled")
+        if self.halted:
+            blockers.append("halted")
+        if not self.sessions["FortunaSK"]["logged_in"]:
+            blockers.append("session_FortunaSK_not_logged_in")
+        if not self.sessions["NikeSK"]["logged_in"]:
+            blockers.append("session_NikeSK_not_logged_in")
+        if vnc_bk is not None:
+            blockers.append("vnc_login_active")
+        if self.today_count >= self.daily_limit:
+            blockers.append("daily_limit_reached")
+
+        if self.halted:
+            mode = "halted"
+        elif self.live_enabled:
+            mode = "live"
+        elif self.dry_run:
+            mode = "dry_run"
+        else:
+            mode = "off"
+        return mode, blockers, vnc_bk
+
+    def _status_view_locked(self) -> dict[str, Any]:
+        mode, blockers, vnc_bk = self._compute_mode_and_blockers()
+        return {
+            "schema": "surebet.pilot.status.v1",
+            "now": _iso_utc(),
+            "mode": mode,
+            "mode_label_sk": MODE_LABELS_SK[mode],
+            "live_enabled": self.live_enabled,
+            "dry_run": self.dry_run,
+            "master_env_live_allowed": self.master_env_live_allowed,
+            "allow_unverified_pilot": self.allow_unverified_pilot,
+            "halted": self.halted,
+            "halted_code": self.halted_code,
+            "halted_reason": self.halted_reason,
+            "halted_at": self.halted_at,
+            "halted_attempt_id": self.halted_attempt_id,
+            "active_attempt_id": self.active_attempt_id,
+            "allowed_pair": list(CANONICAL_PILOT_BOOKS),
+            "leg_order": list(CANONICAL_PILOT_BOOKS),
+            "timezone": "Europe/Bratislava",
+            "today_date": _today_bratislava(),
+            "today_count": self.today_count,
+            "daily_limit": self.daily_limit,
+            "max_stake_eur": self.max_stake_eur,
+            "hard_max_stake_eur": self.hard_max_stake_eur,
+            "whole_euro_only": True,
+            "can_enable_live": len(blockers) == 0,
+            "enable_live_blockers": blockers,
+            "vnc_active_bookmaker": vnc_bk,
+            "recent_audit_count": len(self.audit_order),
+            "sessions": {
+                "FortunaSK": deepcopy(self.sessions["FortunaSK"]),
+                "NikeSK": deepcopy(self.sessions["NikeSK"]),
+            },
+        }
+
+    def snapshot_calls(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return deepcopy(self.calls)
+
+    def clear_calls(self) -> None:
+        with self._lock:
+            self.calls.clear()
+
+    def _check_auth(self, headers, *, post: bool) -> tuple[int, dict[str, Any]] | None:
+        if headers.get_all("Host") != [self.expected_netloc]:
+            return 403, {"error": "forbidden"}
+        if any(headers.get_all(name) for name in _FORWARDED_HEADERS):
+            return 403, {"error": "forbidden"}
+        origins = headers.get_all("Origin", [])
+        if post:
+            if origins != [self.expected_origin]:
+                return 403, {"error": "origin"}
+        elif origins not in ([], [self.expected_origin]):
+            return 403, {"error": "origin"}
+        auth = headers.get_all("Authorization", [])
+        if not auth:
+            return 401, {"error": "auth_required"}
+        if len(auth) != 1 or not auth[0].startswith("Bearer "):
+            return 403, {"error": "forbidden"}
+        candidate = auth[0][len("Bearer "):]
+        if not re.fullmatch(r"[0-9a-f]{64}", candidate):
+            return 403, {"error": "forbidden"}
+        expected_hash = self.bt_auth_path.read_text(encoding="ascii").strip()
+        digest = hashlib.sha256(candidate.encode("ascii")).hexdigest()
+        if not hmac.compare_digest(digest, expected_hash):
+            return 403, {"error": "forbidden"}
+        return None
+
+    def handle_get(self, path: str, q: dict[str, str], headers):
+        auth_err = self._check_auth(headers, post=False)
+        with self._lock:
+            self.calls.append({
+                "method": "GET",
+                "path": path,
+                "query": dict(q),
+                "auth_ok": auth_err is None,
+                "host": headers.get("Host"),
+                "origin": headers.get("Origin"),
+            })
+        if auth_err is not None:
+            return auth_err
+
+        with self._lock:
+            if path == "/api/pilot/status":
+                if q:
+                    return 400, {"error": "unexpected_query"}
+                return 200, self._status_view_locked()
+
+            if path == "/api/pilot/audits":
+                try:
+                    limit = int(q.get("limit", "50"))
+                    offset = int(q.get("offset", "0"))
+                except ValueError:
+                    return 400, {"error": "invalid_query"}
+                if not (1 <= limit <= 200) or offset < 0:
+                    return 400, {"error": "invalid_query"}
+                status_f = q.get("status", "all")
+                mode_f = q.get("mode", "all")
+                date_f = q.get("date")
+                items = [deepcopy(self.audits[aid]["summary"]) for aid in self.audit_order]
+                if status_f != "all":
+                    items = [it for it in items if it["status"] == status_f]
+                if mode_f != "all":
+                    items = [it for it in items if it["mode"] == mode_f]
+                if date_f:
+                    items = [it for it in items if it["date_bratislava"] == date_f]
+                total = len(items)
+                page_items = items[offset : offset + limit]
+                return 200, {
+                    "schema": "surebet.pilot.audits.list.v1",
+                    "total": total,
+                    "limit": limit,
+                    "offset": offset,
+                    "items": page_items,
+                }
+
+            m_shot = re.fullmatch(r"/api/pilot/audits/([^/]+)/screenshot/([^/]+)", path)
+            if m_shot:
+                aid, fname = m_shot.group(1), m_shot.group(2)
+                if not _ATTEMPT_ID_RE.fullmatch(aid) or not _SCREENSHOT_NAME_RE.fullmatch(fname):
+                    return 400, {"error": "invalid_path"}
+                rec = self.audits.get(aid)
+                if rec is None or fname not in rec["screenshots"]:
+                    return 404, {"error": "screenshot_not_found"}
+                return (
+                    200,
+                    rec["screenshots"][fname],
+                    "image/png",
+                    {
+                        "Cache-Control": "no-store",
+                        "X-Content-Type-Options": "nosniff",
+                        "Referrer-Policy": "no-referrer",
+                    },
+                )
+
+            m_detail = re.fullmatch(r"/api/pilot/audits/([^/]+)", path)
+            if m_detail:
+                if q:
+                    return 400, {"error": "unexpected_query"}
+                aid = m_detail.group(1)
+                if not _ATTEMPT_ID_RE.fullmatch(aid):
+                    return 400, {"error": "invalid_attempt_id"}
+                rec = self.audits.get(aid)
+                if rec is None:
+                    return 404, {"error": "audit_not_found"}
+                return 200, {
+                    "schema": "surebet.pilot.audit.detail.v1",
+                    "attempt_id": aid,
+                    "summary": deepcopy(rec["summary"]),
+                    "screenshots": sorted(rec["screenshots"].keys()),
+                    "timeline_truncated": False,
+                    "timeline": deepcopy(rec["timeline"]),
+                }
+
+        return 404, {"error": "not_found"}
+
+    def handle_post(self, path: str, body: Any, q: dict[str, str], headers):
+        auth_err = self._check_auth(headers, post=True)
+        with self._lock:
+            self.calls.append({
+                "method": "POST",
+                "path": path,
+                "query": dict(q),
+                "body": deepcopy(body),
+                "auth_ok": auth_err is None,
+                "host": headers.get("Host"),
+                "origin": headers.get("Origin"),
+            })
+        if auth_err is not None:
+            return auth_err
+        if q:
+            return 400, {"error": "unexpected_query"}
+        if not isinstance(body, dict):
+            return 400, {"error": "invalid_body"}
+
+        with self._lock:
+            if path == "/api/pilot/emergency-stop":
+                reason = body.get("reason")
+                if reason is not None and (not isinstance(reason, str) or len(reason) > 256):
+                    return 400, {"error": "invalid_field"}
+                self.live_enabled = False
+                self.dry_run = False
+                self.halted = True
+                self.halted_code = "emergency_stop"
+                self.halted_reason = (reason or "").strip() or "Núdzové zastavenie operátorom"
+                self.halted_at = _iso_utc()
+                self.active_attempt_id = None
+                return 200, {"ok": True, "halted": True, "status": self._status_view_locked()}
+
+            if path == "/api/pilot/config":
+                if not body:
+                    return 400, {"error": "empty_config"}
+                immutable = {"daily_limit", "hard_max_stake_eur", "allowed_pair", "leg_order", "whole_euro_only"}
+                allowed = {
+                    "mode",
+                    "live_enabled",
+                    "dry_run",
+                    "max_stake_eur",
+                    "allow_unverified_pilot",
+                    "acknowledge_halt",
+                    "acknowledge_reason",
+                }
+                if set(body) & immutable:
+                    return 400, {"error": "immutable_cap_field"}
+                if set(body) - allowed:
+                    return 400, {"error": "invalid_field"}
+
+                req_ack = body.get("acknowledge_halt")
+                req_live = body.get("live_enabled")
+                req_mode = body.get("mode")
+                req_dry = body.get("dry_run")
+
+                if req_ack is True and (req_live is True or req_mode == "live"):
+                    return 400, {"error": "cannot_resume_and_enable_together"}
+
+                if "acknowledge_reason" in body:
+                    ar = body["acknowledge_reason"]
+                    if not isinstance(ar, str) or len(ar) > 256:
+                        return 400, {"error": "invalid_field"}
+
+                if "max_stake_eur" in body:
+                    ms = body["max_stake_eur"]
+                    if isinstance(ms, bool) or not isinstance(ms, int):
+                        return 400, {"error": "invalid_field"}
+                    if ms < 2 or ms > self.hard_max_stake_eur:
+                        return 422, {"error": "cap_exceeded"}
+
+                if "allow_unverified_pilot" in body and not isinstance(body["allow_unverified_pilot"], bool):
+                    return 400, {"error": "invalid_field"}
+
+                if req_mode is not None and req_mode not in ("off", "dry_run", "live"):
+                    return 400, {"error": "invalid_field"}
+
+                want_live = req_live is True or req_mode == "live"
+                if want_live:
+                    _, blockers, _ = self._compute_mode_and_blockers()
+                    if self.halted:
+                        return 409, {"error": "pilot_halted", "blockers": blockers}
+                    if not self.master_env_live_allowed:
+                        return 422, {"error": "live_locked_by_env", "blockers": blockers}
+                    if blockers:
+                        return 422, {"error": "precondition_failed", "blockers": blockers}
+
+                if req_ack is True:
+                    self.halted = False
+                    self.halted_code = None
+                    self.halted_reason = None
+                    self.halted_at = None
+                    self.halted_attempt_id = None
+                    self.live_enabled = False
+                    self.dry_run = False
+                if "max_stake_eur" in body:
+                    self.max_stake_eur = int(body["max_stake_eur"])
+                if "allow_unverified_pilot" in body:
+                    self.allow_unverified_pilot = bool(body["allow_unverified_pilot"])
+                if want_live:
+                    self.live_enabled = True
+                    self.dry_run = False
+                elif req_mode == "dry_run" or req_dry is True:
+                    self.live_enabled = False
+                    self.dry_run = True
+                elif req_mode == "off" or req_live is False:
+                    self.live_enabled = False
+                    if req_mode == "off":
+                        self.dry_run = False
+
+                return 200, {"ok": True, "status": self._status_view_locked()}
+
+            m_sess = re.fullmatch(r"/api/pilot/session/([^/]+)/([^/]+)", path)
+            if m_sess:
+                bookmaker, action = m_sess.group(1), m_sess.group(2)
+                if bookmaker not in CANONICAL_PILOT_BOOKS:
+                    return 400, {
+                        "error": "invalid_bookmaker",
+                        "allowed": list(CANONICAL_PILOT_BOOKS),
+                    }
+                if action not in ("login-start", "login-stop", "check", "logout"):
+                    return 404, {"error": "not_found"}
+
+                sess = self.sessions[bookmaker]
+                now_iso = _iso_utc()
+
+                if action == "login-start":
+                    self.live_enabled = False
+                    vnc = {
+                        "active": True,
+                        "bind": "127.0.0.1:5999",
+                        "port": 5999,
+                        "vnc_url": "vnc://127.0.0.1:5999",
+                        "ssh_tunnel_cmd": "ssh -N -L 127.0.0.1:5999:127.0.0.1:5999 proxmox2",
+                        "started_at": now_iso,
+                        "idle_timeout_sec": 300,
+                    }
+                    sess["status"] = "login_in_progress"
+                    sess["status_label_sk"] = SESSION_STATUS_LABELS_SK["login_in_progress"]
+                    sess["login_active"] = True
+                    sess["vnc"] = vnc
+                    return 200, {
+                        "ok": True,
+                        "bookmaker": bookmaker,
+                        "action": "login-start",
+                        "vnc": deepcopy(vnc),
+                        "session": deepcopy(sess),
+                        "status": self._status_view_locked(),
+                    }
+
+                if action == "login-stop":
+                    sess["login_active"] = False
+                    sess["vnc"] = {
+                        "active": False,
+                        "bind": None,
+                        "port": None,
+                        "vnc_url": None,
+                        "ssh_tunnel_cmd": None,
+                        "started_at": None,
+                        "idle_timeout_sec": 300,
+                    }
+                    if sess["status"] == "login_in_progress":
+                        next_st = "logged_in" if sess["logged_in"] else "logged_out"
+                        sess["status"] = next_st
+                        sess["status_label_sk"] = SESSION_STATUS_LABELS_SK[next_st]
+                    return 200, {
+                        "ok": True,
+                        "bookmaker": bookmaker,
+                        "action": "login-stop",
+                        "stopped": True,
+                        "session": deepcopy(sess),
+                        "status": self._status_view_locked(),
+                    }
+
+                if action == "check":
+                    if sess["vnc"]["active"]:
+                        return 409, {"error": "vnc_session_active"}
+                    bal_minor = 48500 if bookmaker == "FortunaSK" else 31250
+                    sess.update(
+                        self._make_session(
+                            bookmaker,
+                            "logged_in",
+                            balance_minor=bal_minor,
+                            last_checked_at=now_iso,
+                            last_login_at=sess.get("last_login_at") or now_iso,
+                        )
+                    )
+                    return 200, {
+                        "ok": True,
+                        "bookmaker": bookmaker,
+                        "action": "check",
+                        "checked_at": now_iso,
+                        "session": deepcopy(sess),
+                        "status": self._status_view_locked(),
+                    }
+
+                if action == "logout":
+                    self.live_enabled = False
+                    sess.update(
+                        self._make_session(
+                            bookmaker,
+                            "logged_out",
+                            balance_minor=None,
+                            last_checked_at=now_iso,
+                            last_login_at=None,
+                        )
+                    )
+                    return 200, {
+                        "ok": True,
+                        "bookmaker": bookmaker,
+                        "action": "logout",
+                        "cookies_wiped": True,
+                        "pilot_disabled": True,
+                        "session": deepcopy(sess),
+                        "status": self._status_view_locked(),
+                    }
+
+        return 404, {"error": "not_found"}
+
+
+class _PilotRouteRegistry(RouteRegistry):
+    """RouteRegistry subclass adding `/api/pilot/*` dynamic dispatch to the upstream Inspector."""
+
+    def __init__(self, pilot: MockPilotUpstream) -> None:
+        super().__init__()
+        self._pilot = pilot
+
+    def get_handler(self, path: str):
+        fn = super().get_handler(path)
+        if fn is not None:
+            return fn
+        if path.startswith("/api/pilot/"):
+            return lambda q, h, p=path: self._pilot.handle_get(p, q, h)
+        return None
+
+    def post_handler(self, path: str):
+        entry = super().post_handler(path)
+        if entry is not None:
+            return entry
+        if path.startswith("/api/pilot/"):
+            return (
+                lambda body, q, h, p=path: self._pilot.handle_post(p, body, q, h),
+                False,
+                8192,
+                None,
+            )
+        return None
+
+
+class Pilot18796E2EStack(Preview18796E2EStack):
+    """Full `:18796` preview stack backed by real BetTracker v2 + mock `/api/pilot/*` upstream."""
+
+    def _start_upstream_inspector(self) -> None:
+        enabled = {bk: BookmakerInfo(bk.lower(), bk, bk, "") for bk in ALL_SEVEN_BOOKS}
+        self.hub = hub_mod.Hub(
+            [], enabled, clock=time.time, history_dir=str(self.root / "hub_history")
+        )
+        last_err = None
+        for _ in range(5):
+            port = _free_port()
+            netloc = f"127.0.0.1:{port}"
+            origin = f"http://{netloc}"
+            self.pilot = MockPilotUpstream(netloc, origin, self.bt_auth_path)
+            routes = _PilotRouteRegistry(self.pilot)
+            routes.add_get("/api/collection", lambda _q, _h: bt_guard())
+            register_bettracker_routes(routes, self.coordinator, origin, self.bt_auth_path)
+            try:
+                self.upstream_server = make_inspector_server(
+                    self.hub,
+                    self.arb,
+                    "127.0.0.1",
+                    port,
+                    routes=routes,
+                    operator_origin=origin,
+                    bettracker_enabled=True,
+                )
+                self.upstream_port = port
+                self.upstream_origin = origin
+                _silence_peer_reset(self.upstream_server)
+                break
+            except OSError as exc:
+                last_err = exc
+        else:
+            raise RuntimeError(f"Could not bind upstream Inspector+Pilot server: {last_err}")
+
+        self._prev_guest_origin = bettracker_http._GUEST_ORIGIN
+        bettracker_http._GUEST_ORIGIN = self.upstream_origin
+        self._upstream_thread = threading.Thread(
+            target=self.upstream_server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+        )
+        self._upstream_thread.start()
+
+
+class Preview18796PilotE2ETest(unittest.TestCase):
+    """Headless Chromium E2E tests for AG-UI-SESSIONS (Micro-Pilot, VNC Sessions & Forensic Viewer)."""
+
+    SHOT_DIR = os.environ.get("PILOT_E2E_SHOTS", "")
+    BRAIN_SHOT_DIR = os.environ.get("PILOT_E2E_BRAIN_SHOTS", "")
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.stack = Pilot18796E2EStack()
+        cls._pw = sync_playwright().start()
+        try:
+            cls._browser = cls._pw.chromium.launch(
+                executable_path=chromium_exe(cls._pw),
+                headless=True,
+                args=[
+                    "--no-first-run",
+                    "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+                ],
+            )
+        except Exception:
+            cls._pw.stop()
+            cls.stack.close()
+            raise
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        try:
+            cls._browser.close()
+        finally:
+            cls._pw.stop()
+            cls.stack.close()
+
+    def _new_guarded_page(self, viewport_name: str, *, track_blobs: bool = False):
+        target_origin = self.stack.preview_origin
+        vp = VIEWPORTS[viewport_name]
+        ctx = self._browser.new_context(
+            viewport=vp,
+            service_workers="block",
+            timezone_id="Europe/Bratislava",
+        )
+        self.addCleanup(ctx.close)
+
+        if track_blobs:
+            ctx.add_init_script(
+                """
+                (() => {
+                  const created = [];
+                  const revoked = [];
+                  const origCreate = URL.createObjectURL.bind(URL);
+                  const origRevoke = URL.revokeObjectURL.bind(URL);
+                  URL.createObjectURL = (blob) => {
+                    const u = origCreate(blob);
+                    created.push(u);
+                    return u;
+                  };
+                  URL.revokeObjectURL = (u) => {
+                    revoked.push(u);
+                    return origRevoke(u);
+                  };
+                  window.__pilotBlobSpy = { created, revoked };
+                })();
+                """
+            )
+
+        external_requests: list[str] = []
+        console_errors: list[str] = []
+        page_errors: list[str] = []
+        bad_responses: list[tuple[int, str]] = []
+        requests_log: list[tuple[str, str]] = []
+
+        def guard(route):
+            req = route.request
+            parsed = urlparse(req.url)
+            if req.url.startswith("blob:") or req.url.startswith("data:"):
+                route.continue_()
+                return
+            if req.url.startswith(target_origin + "/") or req.url == target_origin:
+                if self.stack.bt_key in req.url:
+                    external_requests.append(f"KEY_IN_URL:{req.url}")
+                    route.abort()
+                    return
+                requests_log.append(
+                    (req.method, parsed.path + (f"?{parsed.query}" if parsed.query else ""))
+                )
+                route.continue_()
+            else:
+                external_requests.append(f"{req.method} {req.url}")
+                route.abort()
+
+        ctx.route("**/*", guard)
+        page = ctx.new_page()
+        page.set_default_timeout(10_000)
+        page.on(
+            "console",
+            lambda msg: console_errors.append(msg.text) if msg.type == "error" else None,
+        )
+        page.on("pageerror", lambda exc: page_errors.append(str(exc)))
+        page.on(
+            "response",
+            lambda resp: bad_responses.append((resp.status, resp.url)) if resp.status >= 400 else None,
+        )
+        return SimpleNamespace(
+            page=page,
+            external=external_requests,
+            console_errors=console_errors,
+            page_errors=page_errors,
+            bad_responses=bad_responses,
+            requests=requests_log,
+        )
+
+    def _assert_clean_telemetry(self, rec) -> None:
+        self.assertEqual(rec.external, [], f"Blocked external requests: {rec.external}")
+        self.assertEqual(rec.console_errors, [], f"Console errors: {rec.console_errors}")
+        self.assertEqual(rec.page_errors, [], f"Uncaught pageerrors: {rec.page_errors}")
+        self.assertEqual(rec.bad_responses, [], f"Unexpected 4xx/5xx responses: {rec.bad_responses}")
+
+    def _assert_no_horizontal_overflow(self, page, label: str) -> None:
+        dims = page.evaluate(
+            "() => ({ sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth, iw: window.innerWidth })"
+        )
+        self.assertLessEqual(
+            dims["sw"],
+            dims["cw"],
+            f"Horizontal overflow on {label}: scrollWidth={dims['sw']} > clientWidth={dims['cw']} (innerWidth={dims['iw']})",
+        )
+
+    def _unlock_bettracker(self, page) -> None:
+        page.goto(f"{self.stack.preview_origin}/static/preview.html#tracker", wait_until="networkidle")
+        expect(page.locator('[data-bt-state="locked"]')).to_be_visible()
+        page.locator("#p-bt-key-input").fill(self.stack.bt_key)
+        page.locator('.p-bt-unlock-form button[type="submit"]').click()
+        expect(page.locator('[data-bt-state="unlocked"]')).to_be_visible()
+        expect(page.locator("#p-bt-pilot-section")).to_be_visible()
+
+    def _save_shot(
+        self,
+        page,
+        filename: str,
+        *,
+        brain_name: str | None = None,
+        full_page: bool = True,
+        scroll_selector: str | None = None,
+        wait_modal_settled: bool = False,
+    ) -> None:
+        if scroll_selector:
+            page.locator(scroll_selector).scroll_into_view_if_needed()
+        if wait_modal_settled:
+            page.wait_for_function(
+                """() => {
+                  const modals = Array.from(document.querySelectorAll('.p-pl-modal'));
+                  return modals.every((m) => getComputedStyle(m).opacity === '1');
+                }"""
+            )
+        if self.SHOT_DIR:
+            out = Path(self.SHOT_DIR)
+            out.mkdir(parents=True, exist_ok=True)
+            page.screenshot(path=str(out / filename), full_page=full_page)
+        if brain_name and self.BRAIN_SHOT_DIR:
+            bout = Path(self.BRAIN_SHOT_DIR)
+            bout.mkdir(parents=True, exist_ok=True)
+            page.screenshot(path=str(bout / brain_name), full_page=False)
+
+    # ------------------------------------------------------------------ 1. CSP & Proxy Security
+    def test_01_csp_headers_meta_probe_and_proxy_security(self) -> None:
+        self.stack.pilot.reset()
+        origin = self.stack.preview_origin
+        auth = f"Bearer {self.stack.bt_key}"
+
+        def req(method: str, path: str, body: bytes | None = None, headers: dict | None = None):
+            conn = http.client.HTTPConnection("127.0.0.1", self.stack.preview_port, timeout=5)
+            try:
+                conn.request(method, path, body=body, headers=headers or {})
+                res = conn.getresponse()
+                return res.status, {k.lower(): v for k, v in res.getheaders()}, res.read()
+            finally:
+                conn.close()
+
+        for doc_path in ("/", "/index.html", "/static/preview.html"):
+            st, hdrs, _ = req("GET", doc_path)
+            self.assertEqual(st, 200, doc_path)
+            self.assertEqual(hdrs.get("x-frame-options"), "DENY")
+            csp = hdrs.get("content-security-policy", "")
+            self.assertIn("frame-ancestors 'none'", csp)
+            self.assertIn("img-src 'self' data: blob:", csp)
+            self.assertIn("script-src 'self'", csp)
+            self.assertIn("connect-src 'self'", csp)
+
+        st, _, raw = req("GET", "/api/app/meta")
+        self.assertEqual(st, 200)
+        self.assertTrue(json.loads(raw)["pilot_available"])
+
+        # Locked GET -> upstream 401, strict security headers, zero CORS
+        st, hdrs, _ = req("GET", "/api/pilot/status")
+        self.assertEqual(st, 401)
+        self.assertEqual(hdrs.get("cache-control"), "no-store")
+        self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
+        self.assertEqual(hdrs.get("referrer-policy"), "no-referrer")
+        self.assertFalse(any(k.startswith("access-control-") for k in hdrs))
+
+        # Auth-before-400 on invalid bookmaker slug
+        st, _, _ = req("POST", "/api/pilot/session/fortuna/login-start", b"{}", {"Origin": origin})
+        self.assertEqual(st, 401)
+        st, _, raw = req(
+            "POST",
+            "/api/pilot/session/fortuna/login-start",
+            b"{}",
+            {"Origin": origin, "Authorization": auth},
+        )
+        self.assertEqual(st, 400)
+        self.assertEqual(json.loads(raw), {"error": "invalid_bookmaker", "allowed": ["FortunaSK", "NikeSK"]})
+
+        # Authenticated raw binary PNG passthrough + path traversal block
+        shot_url = "/api/pilot/audits/att_20261216_121000_fn01/screenshot/0001_click_selection_marked.png"
+        st, hdrs, raw = req("GET", shot_url, headers={"Authorization": auth})
+        self.assertEqual(st, 200)
+        self.assertEqual(hdrs.get("content-type"), "image/png")
+        self.assertTrue(raw.startswith(b"\x89PNG\r\n\x1a\n"))
+
+        st, _, _ = req(
+            "GET",
+            "/api/pilot/audits/att_20261216_121000_fn01/screenshot/..%2f..%2fsecret.png",
+            headers={"Authorization": auth},
+        )
+        self.assertEqual(st, 400)
+
+    # ------------------------------------------------------------------ 2. Locked Gate, Sessions, Metrics, Unverified
+    def test_02_locked_gate_unlocked_sessions_metrics_and_unverified_toggle(self) -> None:
+        for vp in ("desktop", "mobile"):
+            with self.subTest(viewport=vp):
+                self.stack.pilot.reset(
+                    fortuna_status="logged_in",
+                    nike_status="logged_out",
+                    today_count=1,
+                    max_stake_eur=15,
+                    allow_unverified_pilot=False,
+                )
+                rec = self._new_guarded_page(vp)
+                page = rec.page
+                page.goto(f"{self.stack.preview_origin}/static/preview.html#tracker", wait_until="networkidle")
+
+                # 4 tabs intact, zero operator-tab leakage
+                nav_texts = [t.strip() for t in page.locator("nav a").all_inner_texts()]
+                self.assertEqual(nav_texts, ["Arbitráže", "Archív", "Kalkulačka", "BetTracker"])
+                locked_html = page.content()
+                for forbidden in ("Kvalita zberu", "Prevádzka", "Identita", "Revízia"):
+                    self.assertNotIn(forbidden, locked_html)
+
+                # Locked BetTracker MUST completely hide pilot & session controls and fire 0 /api/pilot/* calls
+                expect(page.locator('[data-bt-state="locked"]')).to_be_visible()
+                expect(page.locator("#p-bt-pilot-section")).to_have_count(0)
+                expect(page.locator('[data-pilot-action="emergency-stop"]')).to_have_count(0)
+                self.assertNotIn("485,00 €", locked_html)
+                self.assertNotIn("FT-992841", locked_html)
+                self.assertFalse(
+                    any(p.startswith("/api/pilot/") for _, p in rec.requests),
+                    f"Must fire zero /api/pilot/* requests while locked: {rec.requests}",
+                )
+                self._assert_no_horizontal_overflow(page, f"pilot-locked-{vp}")
+
+                # Unlock BetTracker -> pilot section mounts cleanly
+                page.locator("#p-bt-key-input").fill(self.stack.bt_key)
+                page.locator('.p-bt-unlock-form button[type="submit"]').click()
+                expect(page.locator('[data-bt-state="unlocked"]')).to_be_visible()
+
+                pilot_sec = page.locator("#p-bt-pilot-section")
+                expect(pilot_sec).to_be_visible()
+                expect(pilot_sec).to_have_attribute("data-pilot-mode", "off")
+                expect(pilot_sec.locator(".p-pl-mode-badge")).to_contain_text("VYPNUTÝ")
+                expect(pilot_sec.locator('input[type="password"]')).to_have_count(0)
+                expect(page.locator('[data-pilot-action="emergency-stop-compact"]')).to_have_count(0)
+
+                # FortunaSK logged_in + NikeSK logged_out cards (dots, labels, timestamps, balances)
+                fn_card = pilot_sec.locator('[data-pilot-session="FortunaSK"]')
+                expect(fn_card).to_have_attribute("data-session-status", "logged_in")
+                expect(fn_card.locator(".dot.ok")).to_be_visible()
+                expect(fn_card.locator("[data-session-label]")).to_contain_text("Prihlásený")
+                expect(fn_card.locator("[data-session-checked]")).not_to_have_text("–")
+                expect(fn_card.locator("[data-session-balance]")).to_have_text("485,00 €")
+
+                nk_card = pilot_sec.locator('[data-pilot-session="NikeSK"]')
+                expect(nk_card).to_have_attribute("data-session-status", "logged_out")
+                expect(nk_card.locator(".dot.bad")).to_be_visible()
+                expect(nk_card.locator("[data-session-label]")).to_contain_text("Odhlásený")
+                expect(nk_card.locator("[data-session-checked]")).not_to_have_text("–")
+                expect(nk_card.locator("[data-session-balance]")).to_have_text("–")
+
+                # Live toggle disabled when NikeSK logged out + clear gate hint
+                live_sw = pilot_sec.locator("#p-pl-live-switch")
+                expect(live_sw).to_be_disabled()
+                expect(live_sw).to_have_attribute("aria-checked", "false")
+                expect(pilot_sec.locator("#p-pl-gate-hint")).to_contain_text("NikeSK")
+
+                # Metrics pills
+                expect(pilot_sec.locator('[data-pilot-metric="daily"]')).to_have_text("Dnes: 1 / 3 arbitráží")
+                expect(pilot_sec.locator('[data-pilot-metric="max-stake"]')).to_have_text("Max vklad: 15 €")
+
+                # Capture pristine unlocked pilot section before mutating checkbox
+                self._assert_no_horizontal_overflow(page, f"pilot-unlocked-{vp}")
+                if vp == "desktop":
+                    self._save_shot(
+                        page,
+                        "desktop-pilot-unlocked.png",
+                        brain_name="after-desktop-pilot-unlocked.png",
+                        scroll_selector="#p-bt-pilot-section",
+                    )
+                else:
+                    self._save_shot(page, "mobile-pilot-unlocked.png")
+
+                # Unverified toggle + INCOMPATIBLE tooltip
+                tip_btn = pilot_sec.locator(".p-pl-tip-btn")
+                tip_note = pilot_sec.locator("#p-pl-unverified-tip")
+                expect(tip_note).to_be_hidden()
+                tip_btn.click()
+                expect(tip_note).to_be_visible()
+                expect(tip_note).to_contain_text("INCOMPATIBLE")
+                tip_btn.click()
+                expect(tip_note).to_be_hidden()
+
+                unv_chk = pilot_sec.locator("#p-pl-allow-unverified")
+                expect(unv_chk).not_to_be_checked()
+                unv_chk.check()
+                expect(unv_chk).to_be_checked()
+                cfg_posts = [c for c in self.stack.pilot.snapshot_calls() if c["method"] == "POST" and c["path"] == "/api/pilot/config"]
+                self.assertEqual(cfg_posts[-1]["body"], {"allow_unverified_pilot": True})
+                unv_chk.uncheck()
+                expect(unv_chk).not_to_be_checked()
+                self._assert_clean_telemetry(rec)
+
+    # ------------------------------------------------------------------ 3. VNC Login, Live Confirm, 1-Click E-STOP, Halt Ack, Logout
+    def test_03_vnc_login_live_confirm_emergency_stop_halt_ack_and_logout(self) -> None:
+        for vp in ("desktop", "mobile"):
+            with self.subTest(viewport=vp):
+                self.stack.pilot.reset(fortuna_status="logged_in", nike_status="logged_out")
+                rec = self._new_guarded_page(vp)
+                page = rec.page
+                self._unlock_bettracker(page)
+
+                pilot_sec = page.locator("#p-bt-pilot-section")
+                nk_card = pilot_sec.locator('[data-pilot-session="NikeSK"]')
+                fn_card = pilot_sec.locator('[data-pilot-session="FortunaSK"]')
+                live_sw = pilot_sec.locator("#p-pl-live-switch")
+                expect(live_sw).to_be_disabled()
+
+                # 1) Click Prihlásiť on NikeSK -> VNC panel with clickable/copyable vnc://127.0.0.1:5999 + 0 password inputs
+                self.stack.pilot.clear_calls()
+                nk_card.get_by_role("button", name="Prihlásiť").click()
+                vnc_panel = nk_card.locator('[data-pilot-vnc="NikeSK"]')
+                expect(vnc_panel).to_be_visible()
+                expect(vnc_panel.locator(".p-pl-vnc-steps li")).to_have_count(3)
+                vnc_link = vnc_panel.locator('a[data-pilot-vnc-link="NikeSK"]')
+                expect(vnc_link).to_have_attribute("href", "vnc://127.0.0.1:5999")
+                expect(vnc_link).to_have_text("vnc://127.0.0.1:5999")
+                expect(vnc_panel.locator(".p-pl-ssh-cmd")).to_contain_text("ssh -N -L 127.0.0.1:5999:127.0.0.1:5999 proxmox2")
+                expect(pilot_sec.locator('input[type="password"]')).to_have_count(0)
+                expect(live_sw).to_be_disabled()
+
+                # Capture VNC panel screenshot cleanly, then verify Kopírovať button feedback
+                self._assert_no_horizontal_overflow(page, f"pilot-vnc-{vp}")
+                if vp == "desktop":
+                    self._save_shot(
+                        page,
+                        "desktop-pilot-vnc.png",
+                        brain_name="after-desktop-pilot-vnc.png",
+                        scroll_selector='[data-pilot-vnc="NikeSK"]',
+                    )
+                else:
+                    self._save_shot(page, "mobile-pilot-vnc.png")
+
+                vnc_panel.get_by_role("button", name="Kopírovať").click()
+                expect(vnc_panel.get_by_role("button", name="Skopírované")).to_be_visible()
+
+                # 2) Hotovo / Skontrolovať -> strictly sequential POST login-stop THEN POST check
+                self.stack.pilot.clear_calls()
+                vnc_panel.get_by_role("button", name="Hotovo / Skontrolovať").click()
+                expect(vnc_panel).to_have_count(0)
+                expect(nk_card).to_have_attribute("data-session-status", "logged_in")
+                expect(nk_card.locator("[data-session-label]")).to_contain_text("Prihlásený")
+                expect(nk_card.locator("[data-session-balance]")).to_have_text("312,50 €")
+                expect(live_sw).to_be_enabled()
+
+                post_paths = [c["path"] for c in self.stack.pilot.snapshot_calls() if c["method"] == "POST"]
+                self.assertEqual(
+                    post_paths[:2],
+                    ["/api/pilot/session/NikeSK/login-stop", "/api/pilot/session/NikeSK/check"],
+                    f"Expected 2-step login-stop -> check order, got: {post_paths}",
+                )
+
+                # 3) OFF -> ON opens confirmation dialog with exact limits summary BEFORE calling /api/pilot/config
+                self.stack.pilot.clear_calls()
+                live_sw.click()
+                confirm_live = page.locator('[data-pilot-modal="confirm-live"]')
+                expect(confirm_live).to_be_visible()
+                expect(confirm_live.locator(".p-pl-confirm-summary")).to_have_text(
+                    "FortunaSK × NikeSK · max 15 € · max 3/deň · okamžitý STOP pri chybe"
+                )
+                self.assertEqual(
+                    [c for c in self.stack.pilot.snapshot_calls() if c["path"] == "/api/pilot/config"],
+                    [],
+                    "Opening confirmation modal must NOT post /api/pilot/config prematurely",
+                )
+                self._assert_no_horizontal_overflow(page, f"pilot-confirm-live-{vp}")
+                if vp == "desktop":
+                    self._save_shot(
+                        page,
+                        "desktop-pilot-confirm-live.png",
+                        brain_name="after-desktop-pilot-confirm-live.png",
+                        full_page=False,
+                        wait_modal_settled=True,
+                    )
+                else:
+                    self._save_shot(
+                        page,
+                        "mobile-pilot-confirm-live.png",
+                        full_page=False,
+                        wait_modal_settled=True,
+                    )
+
+                # ESC cancels cleanly without activating
+                page.keyboard.press("Escape")
+                expect(confirm_live).to_have_count(0)
+                expect(live_sw).to_have_attribute("aria-checked", "false")
+
+                # Re-open and confirm live activation
+                live_sw.click()
+                expect(confirm_live).to_be_visible()
+                confirm_live.get_by_role("button", name="Aktivovať živý pilot (ON)").click()
+                expect(confirm_live).to_have_count(0)
+                expect(pilot_sec).to_have_attribute("data-pilot-mode", "live")
+                expect(pilot_sec.locator(".p-pl-mode-badge")).to_contain_text("AKTÍVNY")
+                expect(live_sw).to_have_attribute("aria-checked", "true")
+                expect(live_sw).to_contain_text("ON")
+
+                # Compact header NÚDZOVÝ STOP pill visible even on Bankroll sub-tab
+                compact_estop = page.locator('[data-pilot-action="emergency-stop-compact"]')
+                expect(compact_estop).to_be_visible()
+                if vp == "desktop":
+                    self._save_shot(page, "desktop-pilot-live.png", scroll_selector="#p-bt-pilot-section")
+                page.locator('a[data-bt-view="bt-bankroll"]').click()
+                expect(compact_estop).to_be_visible()
+                page.locator('a[data-bt-view="tracker"]').click()
+                expect(pilot_sec).to_be_visible()
+
+                # 4) 1-click red NÚDZOVÝ STOP -> ZERO confirmation modal, immediate POST /api/pilot/emergency-stop
+                self.stack.pilot.clear_calls()
+                pilot_sec.locator('[data-pilot-action="emergency-stop"]').click()
+                expect(page.locator("[data-pilot-modal]")).to_have_count(0)
+                expect(pilot_sec).to_have_attribute("data-pilot-mode", "halted")
+                expect(pilot_sec.locator(".p-pl-mode-badge")).to_contain_text("ZASTAVENÝ CHYBOU")
+                expect(pilot_sec.locator('[data-pilot-halt-banner="true"]')).to_be_visible()
+                expect(compact_estop).to_have_count(0)
+                expect(live_sw).to_be_disabled()
+                expect(pilot_sec.locator("#p-pl-gate-hint")).to_contain_text("potvrď zastavenie")
+
+                estop_posts = [
+                    c for c in self.stack.pilot.snapshot_calls()
+                    if c["method"] == "POST" and c["path"] == "/api/pilot/emergency-stop"
+                ]
+                self.assertEqual(len(estop_posts), 1)
+                self._assert_no_horizontal_overflow(page, f"pilot-halted-{vp}")
+                if vp == "desktop":
+                    self._save_shot(page, "desktop-pilot-halted.png", scroll_selector="#p-bt-pilot-section")
+
+                # 5) Acknowledge circuit-breaker halt -> standalone {acknowledge_halt: true} -> OFF
+                self.stack.pilot.clear_calls()
+                pilot_sec.locator('[data-pilot-halt-banner="true"]').get_by_role("button", name="Potvrdiť zastavenie").click()
+                expect(pilot_sec.locator('[data-pilot-halt-banner="true"]')).to_have_count(0)
+                expect(pilot_sec).to_have_attribute("data-pilot-mode", "off")
+                expect(pilot_sec.locator(".p-pl-mode-badge")).to_contain_text("VYPNUTÝ")
+                expect(live_sw).to_be_enabled()
+                ack_posts = [
+                    c for c in self.stack.pilot.snapshot_calls()
+                    if c["method"] == "POST" and c["path"] == "/api/pilot/config"
+                ]
+                self.assertEqual(len(ack_posts), 1)
+                self.assertEqual(ack_posts[0]["body"], {"acknowledge_halt": True})
+
+                # 6) Odhlásiť on FortunaSK -> confirmation modal -> POST /api/pilot/session/FortunaSK/logout
+                self.stack.pilot.clear_calls()
+                fn_card.get_by_role("button", name="Odhlásiť").click()
+                confirm_logout = page.locator('[data-pilot-modal="confirm-logout"]')
+                expect(confirm_logout).to_be_visible()
+                self.assertEqual(
+                    [c for c in self.stack.pilot.snapshot_calls() if c["path"].endswith("/logout")],
+                    [],
+                    "Opening logout confirmation modal must NOT post /logout prematurely",
+                )
+                confirm_logout.get_by_role("button", name="Odhlásiť FortunaSK").click()
+                expect(confirm_logout).to_have_count(0)
+                expect(fn_card).to_have_attribute("data-session-status", "logged_out")
+                expect(fn_card.locator("[data-session-label]")).to_contain_text("Odhlásený")
+                expect(fn_card.locator("[data-session-balance]")).to_have_text("–")
+                expect(live_sw).to_be_disabled()
+                logout_posts = [
+                    c for c in self.stack.pilot.snapshot_calls()
+                    if c["method"] == "POST" and c["path"] == "/api/pilot/session/FortunaSK/logout"
+                ]
+                self.assertEqual(len(logout_posts), 1)
+
+                self._assert_no_horizontal_overflow(page, f"pilot-after-logout-{vp}")
+                self._assert_clean_telemetry(rec)
+
+    # ------------------------------------------------------------------ 4. Forensic Viewer, Authenticated PNGs, Lightbox, Blob Revocation & Re-Lock Wipe
+    def test_04_forensic_viewer_timeline_png_lightbox_and_relock_wipe(self) -> None:
+        for vp in ("desktop", "mobile"):
+            with self.subTest(viewport=vp):
+                self.stack.pilot.reset(fortuna_status="logged_in", nike_status="logged_in")
+                rec = self._new_guarded_page(vp, track_blobs=True)
+                page = rec.page
+                self._unlock_bettracker(page)
+
+                pilot_sec = page.locator("#p-bt-pilot-section")
+                audits_box = pilot_sec.locator('[data-pilot-audits="true"]')
+                expect(audits_box).to_be_visible()
+                expect(audits_box).to_contain_text("História pokusov & klikov")
+
+                row1 = audits_box.locator('button[data-pilot-audit-id="att_20261216_121000_fn01"]')
+                row2 = audits_box.locator('button[data-pilot-audit-id="att_20261216_114500_fn02"]')
+                expect(row1).to_be_visible()
+                expect(row1).to_contain_text("Slovan Bratislava – Spartak Trnava")
+                expect(row1).to_contain_text("L1: FT-992841")
+                expect(row1).to_contain_text("L2: NK-774120")
+                expect(row2).to_be_visible()
+                expect(row2).to_contain_text("HC Košice – HK Nitra")
+                expect(row2).to_contain_text("L1: DRY-FT-01")
+
+                # Open forensic drawer for attempt 1
+                row1.click()
+                drawer = page.locator('[data-pilot-modal="audit-detail"]')
+                expect(drawer).to_be_visible()
+                expect(drawer).to_contain_text("FT-992841")
+                expect(drawer).to_contain_text("NK-774120")
+
+                steps = drawer.locator('[data-pilot-timeline="true"] article[data-step-seq]')
+                expect(steps).to_have_count(4)
+                step1 = steps.nth(0)
+                expect(step1).to_contain_text("button.odds-btn[data-sel='btts-yes']")
+                expect(step1).to_contain_text("(412, 268)")
+                expect(step1).to_contain_text("2.15 → 2.15")
+                expect(step1).to_contain_text("OK")
+
+                # Wait for all authenticated PNG thumbnails (before, marked, after) to load with naturalWidth > 0
+                thumb_imgs = drawer.locator("img.p-pl-thumb-img")
+                expect(thumb_imgs).to_have_count(7)
+                page.wait_for_function(
+                    """() => {
+                      const imgs = Array.from(document.querySelectorAll('[data-pilot-modal="audit-detail"] img.p-pl-thumb-img'));
+                      return imgs.length === 7 && imgs.every((img) => img.complete && img.naturalWidth > 0 && img.src.startsWith('blob:'));
+                    }"""
+                )
+                thumb_dims = page.evaluate(
+                    """() => Array.from(document.querySelectorAll('[data-pilot-modal="audit-detail"] img.p-pl-thumb-img')).map((img) => ({
+                      w: img.naturalWidth, h: img.naturalHeight, blob: img.src.startsWith('blob:')
+                    }))"""
+                )
+                self.assertTrue(all(d["w"] == 320 and d["h"] == 180 and d["blob"] for d in thumb_dims), thumb_dims)
+
+                self._assert_no_horizontal_overflow(page, f"pilot-forensic-drawer-{vp}")
+                if vp == "desktop":
+                    self._save_shot(
+                        page,
+                        "desktop-pilot-forensic-drawer.png",
+                        brain_name="after-desktop-pilot-forensic-drawer.png",
+                        full_page=False,
+                        wait_modal_settled=True,
+                    )
+                else:
+                    self._save_shot(
+                        page,
+                        "mobile-pilot-forensic-drawer.png",
+                        full_page=False,
+                        wait_modal_settled=True,
+                    )
+
+                # Verify forensic modal node & scrollTop survive lightbox open/ESC-close without teardown
+                page.evaluate(
+                    """() => {
+                      const modal = document.querySelector('[data-pilot-modal="audit-detail"] .p-pl-modal');
+                      const body = document.querySelector('[data-pilot-modal="audit-detail"] .p-pl-modal-body');
+                      window.__pilotDetailModalRef = modal;
+                      if (body) body.scrollTop = 48;
+                    }"""
+                )
+
+                # Click marked red-ring thumbnail -> click-to-zoom lightbox
+                drawer.locator('button[data-pilot-thumb="0001_click_selection_marked.png"]').click()
+                lb = page.locator('[data-pilot-lightbox="true"]')
+                expect(lb).to_be_visible()
+                lb_img = lb.locator("img.p-pl-lightbox-img")
+                expect(lb_img).to_be_visible()
+                page.wait_for_function(
+                    """() => {
+                      const img = document.querySelector('[data-pilot-lightbox="true"] img.p-pl-lightbox-img');
+                      return Boolean(img && img.complete && img.naturalWidth === 320 && img.naturalHeight === 180 && img.src.startsWith('blob:'));
+                    }"""
+                )
+                if vp == "desktop":
+                    self._save_shot(
+                        page,
+                        "desktop-pilot-lightbox.png",
+                        brain_name="after-desktop-pilot-lightbox.png",
+                        full_page=False,
+                    )
+                else:
+                    self._save_shot(page, "mobile-pilot-lightbox.png", full_page=False)
+
+                # Layered ESC: 1st ESC closes lightbox only (preserving detail modal DOM identity & scrollTop)
+                page.keyboard.press("Escape")
+                expect(lb).to_have_count(0)
+                expect(drawer).to_be_visible()
+                same_node = page.evaluate(
+                    "() => document.querySelector('[data-pilot-modal=\"audit-detail\"] .p-pl-modal') === window.__pilotDetailModalRef"
+                )
+                self.assertTrue(same_node, "Forensic detail modal DOM node must not be torn down on lightbox open/close")
+
+                page.keyboard.press("Escape")
+                expect(drawer).to_have_count(0)
+                spy = page.evaluate("() => window.__pilotBlobSpy")
+                self.assertEqual(len(spy["created"]), 7, spy)
+                self.assertEqual(set(spy["revoked"]), set(spy["created"]), spy)
+
+                # Re-lock BetTracker -> complete pilot DOM & state wipe, zero subsequent /api/pilot/* calls
+                req_count_before_lock = len(rec.requests)
+                page.locator(".p-bt-lock-btn").click()
+                expect(page.locator('[data-bt-state="locked"]')).to_be_visible()
+                expect(page.locator("#p-bt-pilot-section")).to_have_count(0)
+                expect(page.locator("#p-pl-overlays")).to_have_count(0)
+                relocked_html = page.content()
+                for secret in ("485,00 €", "312,50 €", "FT-992841", "NK-774120", "Slovan Bratislava – Spartak Trnava"):
+                    self.assertNotIn(secret, relocked_html, f"Pilot data leaked after re-lock: {secret}")
+                post_lock_pilot_reqs = [
+                    r for r in rec.requests[req_count_before_lock:] if r[1].startswith("/api/pilot/")
+                ]
+                self.assertEqual(post_lock_pilot_reqs, [], f"Unexpected /api/pilot/* after re-lock: {post_lock_pilot_reqs}")
+
+                self._assert_no_horizontal_overflow(page, f"pilot-relocked-{vp}")
+                self._assert_clean_telemetry(rec)
+
+    # ------------------------------------------------------------------ 5. Needs-Attention State & Compact Header E-STOP from Sub-Tab
+    def test_05_needs_attention_status_and_compact_header_estop_on_subtab(self) -> None:
+        # (a) needs_attention session status renders amber dot + "Vyžaduje kontrolu" + disables live switch
+        self.stack.pilot.reset(fortuna_status="logged_in", nike_status="needs_attention")
+        rec_warn = self._new_guarded_page("desktop")
+        page = rec_warn.page
+        self._unlock_bettracker(page)
+        nk_card = page.locator('#p-bt-pilot-section [data-pilot-session="NikeSK"]')
+        expect(nk_card).to_have_attribute("data-session-status", "needs_attention")
+        expect(nk_card.locator(".dot.warn")).to_be_visible()
+        expect(nk_card.locator("[data-session-label]")).to_contain_text("Vyžaduje kontrolu")
+        expect(page.locator("#p-pl-live-switch")).to_be_disabled()
+        self._assert_clean_telemetry(rec_warn)
+
+        # (b) When live, clicking compact header NÚDZOVÝ STOP from Bankroll sub-tab immediately halts pilot
+        self.stack.pilot.reset(fortuna_status="logged_in", nike_status="logged_in", live_enabled=True)
+        rec_live = self._new_guarded_page("mobile")
+        p2 = rec_live.page
+        self._unlock_bettracker(p2)
+        p2.locator('a[data-bt-view="bt-bankroll"]').click()
+        compact_estop = p2.locator('[data-pilot-action="emergency-stop-compact"]')
+        expect(compact_estop).to_be_visible()
+        self.stack.pilot.clear_calls()
+        compact_estop.click()
+        expect(p2.locator("[data-pilot-modal]")).to_have_count(0)
+        expect(compact_estop).to_have_count(0)
+        estop_posts = [
+            c for c in self.stack.pilot.snapshot_calls()
+            if c["method"] == "POST" and c["path"] == "/api/pilot/emergency-stop"
+        ]
+        self.assertEqual(len(estop_posts), 1)
+        p2.locator('a[data-bt-view="tracker"]').click()
+        expect(p2.locator("#p-bt-pilot-section")).to_have_attribute("data-pilot-mode", "halted")
+        self._assert_no_horizontal_overflow(p2, "pilot-mobile-compact-estop")
+        self._assert_clean_telemetry(rec_live)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
