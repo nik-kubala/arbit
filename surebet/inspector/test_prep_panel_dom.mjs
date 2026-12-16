@@ -1027,3 +1027,263 @@ test("Origin gate (#32): non-18790 origins emit zero background /status fetches;
   assert.equal(overrideUrls.length, 1, "SUREBET_HELPER_ORIGIN enables auto-poll on init()");
   assert.equal(res2.consoleErrors.length, 0);
 });
+
+test("AG-PREFILL-M7: prefill_stake_input opt-in guard, MonacoBetSK 7/7 en-dash & iframe_cdp_dom, additive response fields", async () => {
+  const helperPosts = [];
+  let stakeGuardOn = false;
+  let helperResponseExtra = {};
+  const matrix7 = {
+    ...sampleMatrix(),
+    bookmakers: [...sampleMatrix().bookmakers, "MonacoBetSK"],
+    stake_input_prefill_default: false,
+    entries: [
+      ...sampleMatrix().entries.map((e) => ({ ...e, stake_input_prefill: e.bookmaker === "FortunaSK", transport: "direct_url_dom" })),
+      {
+        bookmaker: "MonacoBetSK", sport: "soccer", market_family: "Totals",
+        open: true, prefill: true, verify: true, hud_verify: true,
+        profile_empty_slip_click: false, stake_input_prefill: true,
+        transport: "iframe_cdp_dom", last_verified: "2026-12-16", version: "2026-12-15.1",
+        notes: "DualSoft iframe CDP",
+      },
+    ],
+  };
+
+  const { ctx, body, consoleErrors, storage } = await bootFull(async (url, opts) => {
+    const u = String(url);
+    if (opts?.method === "POST") helperPosts.push([u, JSON.parse(opts.body)]);
+    if (u.includes("/api/prefill/support-matrix")) return { ok: true, status: 200, json: async () => matrix7 };
+    if (u.includes("/api/prefill/telemetry")) return { ok: true, status: 200, json: async () => ({ ok: true, entries: [], summary: {} }) };
+    if (u.includes("/status")) {
+      return {
+        ok: true, status: 200,
+        json: async () => ({
+          status: "ok", ok: true, version: "1.0.0", support_matrix_version: "2026-12-15.1",
+          chrome_ready: true, busy: false, open_guest_windows: 0, open_guest_window_warning: false,
+          empty_slip_guard: true, profile_empty_slip_click_supported: { FortunaSK: true, NikeSK: false, MonacoBetSK: true },
+          stake_input_guard: stakeGuardOn,
+          stake_input_prefill_supported: stakeGuardOn ? { FortunaSK: true, NikeSK: false, MonacoBetSK: true } : false,
+        }),
+      };
+    }
+    if (u.includes("18791/prefill") || u.includes("18791/hud") || u.includes("18791/hud-pair") || u.includes("18791/attempt")) {
+      return { ok: true, status: 200, json: async () => ({ ok: true, price: 2.08, message: "Helper OK", ...helperResponseExtra }) };
+    }
+    if (u.includes("/api/books")) return { ok: true, status: 200, json: async () => ({ now: NOW0 + 100, books: [], ingest: false }) };
+    if (u.includes("/api/arb/history")) return { ok: true, status: 200, json: async () => ({ enabled: true, rows: [], total: 0 }) };
+    if (u === "/api/arb" || u.endsWith("/api/arb")) return { ok: true, status: 200, json: async () => EMPTY_ARB };
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  });
+
+  await new Promise((r) => setTimeout(r, 25));
+
+  // 1) Default OFF even before opt-in and when stake_input_guard is false
+  assert.equal(ctx.PrepPanel.helperSupportsStakeInputPrefill("FortunaSK"), false);
+  assert.equal(ctx.PrepPanel.allowStakeInputPrefill("FortunaSK"), false);
+  ctx.PrepPanel.setAllowStakeInputPrefillPref(true);
+  assert.equal(storage.get("surebet.inspector.prefill_stake_input"), "1");
+  assert.equal(ctx.PrepPanel.allowStakeInputPrefill("FortunaSK"), false, "must stay false while helper stake_input_guard !== true");
+
+  // Enable guard in helper /status -> per-book map honored
+  ctx.PrepPanel.setAllowStakeInputPrefillPref(false);
+  assert.equal(storage.get("surebet.inspector.prefill_stake_input"), "0");
+  stakeGuardOn = true;
+  await ctx.PrepPanel.pollHelperStatus({ force: true });
+  assert.equal(ctx.PrepPanel.helperSupportsStakeInputPrefill("FortunaSK"), true);
+  assert.equal(ctx.PrepPanel.helperSupportsStakeInputPrefill("MonacoBetSK"), true);
+  assert.equal(ctx.PrepPanel.helperSupportsStakeInputPrefill("NikeSK"), false);
+  assert.equal(ctx.PrepPanel.allowStakeInputPrefill("FortunaSK"), false, "default OFF until user opts in");
+
+  // Support Matrix modal: #sm-optin-stake-input + exact preserved #sm-optin-empty-slip text + iframe_cdp_dom label
+  ctx.PrepPanel.openSupportModal("matrix");
+  await new Promise((r) => setTimeout(r, 20));
+  const smHtml = body.querySelector("#sm-body").innerHTML;
+  assert.ok(smHtml.includes('id="sm-optin-stake-input"') && smHtml.includes("data-optin-stake-input"));
+  assert.ok(smHtml.includes("data-optin-stake-input-status"));
+  assert.ok(smHtml.includes("klikne IBA pri 100 % prázdnom tikete, max 1 klik, nikdy nevkladá vklad a nikdy nepodáva tiket."));
+  assert.ok(smHtml.includes("Iframe CDP + DOM"), "iframe_cdp_dom Slovak transport label must render");
+  assert.ok(smHtml.includes("Vklad (€)"), "stake_input_prefill column header must render");
+  assert.equal(ctx.PrepPanel.transportLabel("iframe_cdp_dom"), "Iframe CDP + DOM");
+
+  // Profile tools has #arb-optin-stake-input and MonacoBetSK option in #profile-book
+  ctx.renderArbShell();
+  const appHtml = body.querySelector("#app").innerHTML;
+  assert.ok(appHtml.includes('id="arb-optin-stake-input"') && appHtml.includes("data-optin-stake-input"));
+  assert.ok(appHtml.includes('value="MonacoBetSK"'), "#profile-book must include MonacoBetSK");
+
+  // 2) Payload guard: OMIT prefill_stake_input when false; include true ONLY when opted in AND supported
+  const opp = makeOpp({ key: "stake-optin-opp" });
+  vm.runInContext("S.off = (1800000100) - Date.now()/1000;", ctx);
+  vm.runInContext("S.arb = globalThis.__arb;", Object.assign(ctx, {
+    __arb: {
+      now: NOW0 + 100, running: true, runs: 1, params: { stake: 25 }, config: { stake: 25 },
+      execution: { stake: 25, leg_limit: 15, daily_cap: 0, start: "00:00", end: "23:59" },
+      opportunities: [opp],
+    },
+  }));
+  await ctx.PrepPanel.openPrepPanel("stake-optin-opp");
+  const ov = body.querySelector("#prep-panel-overlay");
+  helperPosts.length = 0;
+
+  // Pref OFF -> key MUST be omitted from /prefill, /hud, /hud-pair
+  ov.querySelector('button[data-pp-action="prefill"][data-pp-leg-idx="0"]').dispatch("click");
+  await new Promise((r) => setTimeout(r, 20));
+  ov.querySelector('button[data-pp-action="hud"][data-pp-leg-idx="0"]').dispatch("click");
+  await new Promise((r) => setTimeout(r, 20));
+  ov.querySelector("#pp-hud-pair").dispatch("click");
+  await new Promise((r) => setTimeout(r, 20));
+  for (const [u, b] of helperPosts.filter(([url]) => /\/(prefill|hud|hud-pair)$/.test(url))) {
+    assert.ok(!("prefill_stake_input" in b), `${u} MUST omit prefill_stake_input when opt-in is OFF`);
+  }
+
+  // Pref ON -> FortunaSK gets prefill_stake_input:true; NikeSK & pair [FortunaSK, NikeSK] omit it; /attempt omits it; /prefill omits empty_slip
+  ctx.PrepPanel.setAllowStakeInputPrefillPref(true);
+  helperPosts.length = 0;
+  helperResponseExtra = {
+    stake_prefill: { attempted: true, filled: true, planned_stake_eur: 13, readback_stake_eur: 13, payout_verified: true },
+    iframe_target: { origin: "https://dualsoft.monacobet.sk/hidden/path?token=supersecret", attached: true },
+  };
+  ov.querySelector('button[data-pp-action="prefill"][data-pp-leg-idx="0"]').dispatch("click");
+  await new Promise((r) => setTimeout(r, 20));
+  const prefillOn = helperPosts.find(([u]) => u.endsWith("/prefill"));
+  assert.equal(prefillOn[1].prefill_stake_input, true, "/prefill sends prefill_stake_input:true when opted in & supported");
+  assert.ok(!("allow_profile_empty_slip_click" in prefillOn[1]), "/prefill STILL never sends allow_profile_empty_slip_click");
+
+  // Additive helper response fields rendered cleanly without secrets
+  const leg0Html = body.querySelector("#prep-panel-overlay").innerHTML;
+  assert.ok(leg0Html.includes("Vklad predvyplnený: 13 €"), "renders filled stake_prefill readback");
+  assert.ok(leg0Html.includes("výplata overená"), "renders payout_verified");
+  assert.ok(leg0Html.includes("Iframe https://dualsoft.monacobet.sk · pripojený"), "renders origin-only iframe_target");
+  assert.ok(!leg0Html.includes("supersecret") && !leg0Html.includes("/hidden/path"), "iframe_target strips path/query secrets");
+
+  // Skipped reason rendering
+  helperResponseExtra = {
+    stake_prefill: { attempted: true, filled: false, planned_stake_eur: 12, skipped_reason: "aborted_multi_leg" },
+  };
+  ov.querySelector('button[data-pp-action="hud"][data-pp-leg-idx="1"]').dispatch("click");
+  await new Promise((r) => setTimeout(r, 20));
+  const hudLeg1 = helperPosts.find(([u]) => u.endsWith("/hud"));
+  assert.ok(!("prefill_stake_input" in hudLeg1[1]), "NikeSK unsupported -> omits prefill_stake_input");
+  assert.ok(body.querySelector("#prep-panel-overlay").innerHTML.includes("zrušené — na tikete je viac nôh"));
+
+  ov.querySelector('button[data-pp-action="attempt"][data-pp-leg-idx="0"]').dispatch("click");
+  await new Promise((r) => setTimeout(r, 20));
+  const attemptPost = helperPosts.find(([u]) => u.endsWith("/attempt"));
+  assert.ok(!("prefill_stake_input" in attemptPost[1]), "/attempt never sends prefill_stake_input");
+
+  // 3) Poll stability: syncFromArb() must NOT wipe #pp-lifecycle-slot when lifecycle state is unchanged
+  const lcSlot = body.querySelector("#pp-lifecycle-slot");
+  const sentinel = { marker: "keep-me" };
+  lcSlot.children[0]._sentinel = sentinel;
+  ctx.PrepPanel.syncFromArb(vm.runInContext("S.arb", ctx), NOW0 + 102);
+  assert.equal(lcSlot.children[0]._sentinel, sentinel, "syncFromArb must NOT wipe #pp-lifecycle-slot when unchanged");
+
+  // 4) MonacoBetSK 7/7 supportsMatrixPick + en-dash split + portal-only URL + eventAction
+  const monacoLeg = {
+    bookmaker: "MonacoBetSK", source: "prematch",
+    fixture: "987654", type_id: "610", market_id: "610:total=2.5", selection_id: "321",
+    outcome: "over", price: 2.15,
+    event_name: "Slovan Bratislava – Spartak Trnava",
+    market_name: "Počet gólov", selection_name: "Viac ako 2.5", native_competition: "Niké liga",
+    native_start: NOW0 + 3600,
+    deep_link: {
+      schema: "surebet-deeplink/1", bookmaker: "MonacoBetSK",
+      native_event_id: "987654", native_market_id: "610:total=2.5", native_selection_id: "321",
+      event_url: "https://kurzy.monacobet.sk/kurzy",
+      capabilities: { event_link: true }, limitations: [],
+    },
+  };
+  const monacoOpp = {
+    key: "k-monaco", active_since: NOW0, actionable_until: NOW0 + 200, identity_valid_until: NOW0 + 200,
+    event: { sport: "soccer" }, market: "totals_2.5", legs: [monacoLeg],
+  };
+  assert.equal(ctx.PrepPanel.validatedEventUrl(monacoLeg), "https://kurzy.monacobet.sk/kurzy");
+  assert.equal(ctx.PrepPanel.supportsMatrixPick(monacoLeg, monacoOpp, monacoLeg.deep_link.event_url), true);
+  const monacoAct = ctx.eventAction(monacoLeg, monacoOpp, 0, NOW0);
+  assert.ok(monacoAct && monacoAct.includes("data-slip=") && monacoAct.includes("data-hud"), "MonacoBetSK eventAction emits HUD/slip when matrixPick is true");
+
+  // Negative validations for MonacoBetSK
+  assert.equal(ctx.PrepPanel.supportsMatrixPick({ ...monacoLeg, fixture: "matchCode-9" }, monacoOpp, ""), false, "non-integer fixture rejected");
+  assert.equal(ctx.PrepPanel.supportsMatrixPick({ ...monacoLeg, market_id: "552:NULL" }, monacoOpp, ""), false, "market_id prefix mismatch rejected");
+  assert.equal(ctx.PrepPanel.supportsMatrixPick({ ...monacoLeg, native_competition: "" }, monacoOpp, ""), false, "empty native_competition rejected");
+  assert.equal(ctx.PrepPanel.supportsMatrixPick({ ...monacoLeg, event_name: "Slovan Bratislava" }, monacoOpp, ""), false, "single-team event_name rejected");
+  assert.equal(ctx.PrepPanel.validatedEventUrl({ ...monacoLeg, deep_link: { ...monacoLeg.deep_link, event_url: "https://kurzy.monacobet.sk/kurzy/987654" } }), null, "non-portal MonacoBet URL rejected");
+
+  assert.equal(consoleErrors.length, 0);
+});
+
+test("AG-TELEGRAM: strict lazy-load zero-404 guard, 17-field save, and passive #/ops Telegram card", async () => {
+  const tgRequests = [];
+  let tgMode = "404";
+  const { ctx, body, consoleErrors } = await bootFull(async (url, opts) => {
+    const u = String(url);
+    if (u.includes("/api/telegram/config")) {
+      tgRequests.push([opts?.method || "GET", u, opts?.body ? JSON.parse(opts.body) : null]);
+      if (tgMode === "404") return { ok: false, status: 404, json: async () => ({ error: "not_found" }) };
+      if (opts?.method === "POST") {
+        const b = JSON.parse(opts.body);
+        return { ok: true, status: 200, json: async () => ({ ok: true, configured: true, config: b, defaults: b, telemetry: { digest: { schedule: "08:05 / 21:55", sent_count: 2, failed_count: 0 } } }) };
+      }
+      return {
+        ok: true, status: 200,
+        json: async () => ({
+          configured: true,
+          config: { alerts_enabled: true, quiet_hours_enabled: true, active_hours_start: "08:00", active_hours_end: "22:00", two_leg_only: true, block_high_risk_pairs: true, blocked_pairs: ["Stake × Synottip"], enforce_daily_limit: true, min_ttl_sec: 5.0, return_dedup_cooldown_sec: 3600, roi_jump_delta_pct: 3.0, manual_review: true, digest_enabled: true, digest_morning_enabled: true, digest_morning_time: "08:05", digest_evening_enabled: true, digest_evening_time: "21:55" },
+          defaults: {},
+          telemetry: { alerts: null, digest: { schedule: "08:05 / 21:55", sent_count: 2, failed_count: 0 } },
+        }),
+      };
+    }
+    if (u.includes("/api/prefill/support-matrix")) return { ok: true, status: 200, json: async () => sampleMatrix() };
+    if (u.includes("/api/books")) return { ok: true, status: 200, json: async () => ({ now: NOW0 + 100, books: [], ingest: false }) };
+    if (u.includes("/api/arb/history")) return { ok: true, status: 200, json: async () => ({ enabled: true, rows: [], total: 0 }) };
+    if (u === "/api/arb" || u.endsWith("/api/arb")) return { ok: true, status: 200, json: async () => EMPTY_ARB };
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  }, { href: "http://127.0.0.1:54321/#/arb" });
+
+  await new Promise((r) => setTimeout(r, 25));
+  ctx.renderArbShell();
+  ctx.renderArbBody();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(tgRequests.length, 0, "MUST NOT auto-fetch /api/telegram/config on #/arb load (zero-404 guard)");
+
+  // Expand #telegram-v2-panel -> triggers lazy GET, handles 404 gracefully
+  const panel = body.querySelector("#telegram-v2-panel");
+  assert.ok(panel, "#telegram-v2-panel must exist");
+  panel.open = true;
+  panel.dispatch("toggle");
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(tgRequests.length, 1);
+  assert.equal(tgRequests[0][0], "GET");
+  assert.ok(body.querySelector("#telegram-v2-body").innerHTML.includes("Telegram v2 API zatiaľ nie je aktívne na tomto serveri"));
+
+  // Switch backend stub to 200 -> refresh + submit sends exact 17 locked keys, zero secrets
+  tgMode = "200";
+  body.querySelector("#tg-v2-refresh").dispatch("click");
+  await new Promise((r) => setTimeout(r, 25));
+  const form = body.querySelector("#telegram-v2-form");
+  assert.ok(form, "#telegram-v2-form rendered");
+  form.dispatch("submit");
+  await new Promise((r) => setTimeout(r, 25));
+  const postCall = tgRequests.find(([m]) => m === "POST");
+  assert.ok(postCall, "POST /api/telegram/config dispatched");
+  const expected17 = [
+    "active_hours_end", "active_hours_start", "alerts_enabled", "block_high_risk_pairs",
+    "blocked_pairs", "digest_enabled", "digest_evening_enabled", "digest_evening_time",
+    "digest_morning_enabled", "digest_morning_time", "enforce_daily_limit", "manual_review",
+    "min_ttl_sec", "quiet_hours_enabled", "return_dedup_cooldown_sec", "roi_jump_delta_pct", "two_leg_only",
+  ];
+  assert.deepEqual(Object.keys(postCall[2]).sort(), expected17, "POST must carry exact 17 locked keys with zero secrets");
+
+  // Passive #/ops Telegram card (zero extra HTTP calls!)
+  const reqBeforeOps = tgRequests.length;
+  const opsHost = body.querySelector("#app");
+  opsHost.innerHTML = '<div id="opsbody"></div>';
+  vm.runInContext('renderOpsBody({ telegram: null, ops: [], collectors: [], modes: {}, conflicts: [] })', ctx);
+  assert.ok(body.querySelector("#opsbody").innerHTML.includes("Telegram nekonfigurovaný"));
+
+  vm.runInContext('renderOpsBody({ telegram: { attempted: 12, successes: 9, http_errors: 1, errors: 0, cooldown: 2, gate_rejections: { quiet_hours: 4, pair_blocked: 2, window_too_short: 1 }, last_digest_at: 1800000000 }, ops: [], collectors: [], modes: {}, conflicts: [] })', ctx);
+  const opsHtml = body.querySelector("#opsbody").innerHTML;
+  assert.ok(opsHtml.includes("Tiché hodiny") && opsHtml.includes("Blokovaný pár") && opsHtml.includes("Krátke okno (TTL)"));
+  assert.equal(tgRequests.length, reqBeforeOps, "Passive #/ops Telegram card must emit ZERO extra HTTP calls");
+  assert.equal(consoleErrors.length, 0);
+});

@@ -246,6 +246,10 @@ const S = {
   analytics: { tab: "scorecard", loading: false, shadowSource: "auto", data: {}, errors: {}, req: 0 },
   policyPresets: null,
   policyDraft: { blockedPairs: [], overrides: {}, presetId: null, initialized: false },
+  telegramV2: {
+    loaded: false, loading: false, saving: false, unavailable: false, configured: null,
+    config: null, defaults: null, telemetry: null, statusText: "", statusCls: "",
+  },
   pane: "nav",
 };
 const now = () => Date.now() / 1000 + S.off;
@@ -700,6 +704,40 @@ function renderOpsView() {
   if (!$("#opsbody")) $("#app").innerHTML = `<div class="ws">${adminSubnavHtml("ops")}<div class="arb"><div class="arb-in"><div id="opsbody" class="stack"><div class="feed-foot">Načítavam...</div></div></div></div></div>`;
   loadOps();
 }
+const TELEGRAM_GATE_SK = {
+  alerts_disabled: "Upozornenia vypnuté",
+  quiet_hours: "Tiché hodiny",
+  two_leg_only: "Len 2 nohy",
+  pair_blocked: "Blokovaný pár",
+  daily_limit: "Denný limit",
+  window_too_short: "Krátke okno (TTL)",
+};
+
+function renderOpsTelegramCard(tg) {
+  if (!tg || typeof tg !== "object") {
+    return `<div class="card" id="ops-telegram-card"><div class="ops-tg-head"><h3>Telegram v2 (notifikácie &amp; súhrny)</h3><a class="btn btn-sm" href="#/arb">Nastaviť v Arbitráži</a></div><p class="note" style="margin:0">Telegram nekonfigurovaný</p></div>`;
+  }
+  const rej = tg.gate_rejections && typeof tg.gate_rejections === "object" ? Object.entries(tg.gate_rejections) : [];
+  const rejChips = rej.length
+    ? rej.map(([k, v]) => `<span class="tag ${Number(v) > 0 ? "warn" : "stale"}">${esc(TELEGRAM_GATE_SK[k] || k)}: <b class="mono">${esc(v)}</b></span>`).join("")
+    : '<span class="note">Žiadne odmietnutia bránami.</span>';
+  const lastDigest = tg.last_digest_at != null && Number.isFinite(Number(tg.last_digest_at))
+    ? esc(fmtFull(Number(tg.last_digest_at)))
+    : "–";
+  return `<div class="card" id="ops-telegram-card">
+    <div class="ops-tg-head"><h3>Telegram v2 (notifikácie &amp; súhrny)</h3><a class="btn btn-sm" href="#/arb">Nastaviť v Arbitráži</a></div>
+    <div class="bw-tiles ops-tg-tiles">
+      <div class="bw-tile"><span>Pokusy</span><b>${esc(tg.attempted ?? 0)}</b></div>
+      <div class="bw-tile"><span>Úspešné</span><b class="up">${esc(tg.successes ?? 0)}</b></div>
+      <div class="bw-tile"><span>HTTP chyby</span><b class="${Number(tg.http_errors || 0) > 0 ? "down" : ""}">${esc(tg.http_errors ?? 0)}</b></div>
+      <div class="bw-tile"><span>Chyby</span><b class="${Number(tg.errors || 0) > 0 ? "down" : ""}">${esc(tg.errors ?? 0)}</b></div>
+      <div class="bw-tile"><span>Cooldown</span><b class="mono">${esc(tg.cooldown ?? 0)}</b></div>
+      <div class="bw-tile"><span>Posledný súhrn</span><b class="mono ops-tg-ts">${lastDigest}</b></div>
+    </div>
+    <div class="ops-tg-gates"><span class="note">Odmietnutia bránami:</span>${rejChips}</div>
+  </div>`;
+}
+
 function renderOpsBody(d) {
   const el = $("#opsbody");
   if (!d || !el) return;
@@ -771,6 +809,7 @@ function renderOpsBody(d) {
     ${freshLine}
     <div class="an-scroll"><table class="tbl"><tr><th>Stávkovka / producent</th><th>Režim</th><th class="num">Tempo /s</th><th class="num">Vyťaženie</th><th class="num">Latencia</th><th class="num">Objav/obnova · front</th><th>Backoff · dôvody</th><th>Stav hlásenia</th></tr>${rateRows || '<tr><td colspan="8" class="dim">zberače nehlásia tempo</td></tr>'}</table></div></div>
     <div class="card"><h3>Konflikty producentov</h3>${conf || '<p class="note">Žiadny duplicate_producer ani multiple_producers.</p>'}</div>
+    ${renderOpsTelegramCard(d.telegram)}
     <div class="card"><h3>Host (--host-status)</h3>${host.error ? `<div class="banner bad">${esc(host.error)}</div>` : h.host ? `<div class="kv"><div><span>Hostname</span><b>${esc(h.host.hostname || "")}</b></div><div><span>CPU</span><b>${esc(h.host.cpu_count ?? "–")} · load ${esc((h.host.load || []).join(", "))}</b></div><div><span>RAM</span><b>voľných ${esc(h.host.mem_available_mb ?? "–")} / ${esc(h.host.mem_total_mb ?? "–")} MB</b></div>${disks}</div>${units}` : '<p class="note">--host-status nenakonfigurovaný.</p>'}${(h.alerts || []).length ? `<div class="banner warn">${esc(h.alerts.join(" · "))}</div>` : ""}</div>
     ${collHtml(d)}
     ${memCardHtml(d.host && d.host.host && d.host.host.memory)}`;
@@ -3101,54 +3140,333 @@ function collectExecutionFromForm(form) {
   };
 }
 
+// ------------------------------------------------------------------ Smart Telegram v2 (striktne lazy fetch)
+
+const TELEGRAM_V2_DEFAULTS = {
+  alerts_enabled: true,
+  quiet_hours_enabled: true,
+  active_hours_start: "08:00",
+  active_hours_end: "22:00",
+  two_leg_only: true,
+  block_high_risk_pairs: true,
+  blocked_pairs: ["Stake × Synottip"],
+  enforce_daily_limit: true,
+  min_ttl_sec: 5.0,
+  return_dedup_cooldown_sec: 3600,
+  roi_jump_delta_pct: 3.0,
+  manual_review: true,
+  digest_enabled: true,
+  digest_morning_enabled: true,
+  digest_morning_time: "08:05",
+  digest_evening_enabled: true,
+  digest_evening_time: "21:55",
+};
+
+function tgV2EffectiveConfig() {
+  return {
+    ...TELEGRAM_V2_DEFAULTS,
+    ...(S.telegramV2.defaults || {}),
+    ...(S.telegramV2.config || {}),
+  };
+}
+
+function renderTelegramV2Body() {
+  const host = $("#telegram-v2-body");
+  if (!host) return;
+  const st = S.telegramV2;
+  const cfg = tgV2EffectiveConfig();
+  const pairsText = Array.isArray(cfg.blocked_pairs) ? cfg.blocked_pairs.join(", ") : "";
+  const dig = st.telemetry?.digest || null;
+  const digHtml = dig ? `<div class="pol-block tg-digest-meta">
+      <div class="pol-block-head"><b>Stav súhrnov (digest)</b></div>
+      <div class="note mono">Plán: ${esc(dig.schedule || "–")} · odoslané: ${esc(dig.sent_count ?? 0)} · zlyhané: ${esc(dig.failed_count ?? 0)} · posledný: ${dig.last_digest_at ? esc(fmtFull(Number(dig.last_digest_at))) : "–"}${dig.last_digest_slot ? ` (${esc(dig.last_digest_slot)})` : ""} · ďalší: ${dig.next_digest_at ? esc(fmtFull(Number(dig.next_digest_at))) : "–"}${dig.next_digest_slot ? ` (${esc(dig.next_digest_slot)})` : ""}${dig.last_error ? ` · chyba: ${esc(dig.last_error)}` : ""}</div>
+    </div>` : "";
+  const cfgBadge = st.configured === true
+    ? '<span class="tag ok">Telegram nakonfigurovaný</span>'
+    : st.configured === false
+      ? '<span class="tag stale">Telegram nekonfigurovaný (env)</span>'
+      : st.unavailable
+        ? '<span class="tag warn">API neaktívne (404)</span>'
+        : '<span class="tag stale">Nenačítané</span>';
+
+  host.innerHTML = `<form class="pol-form tg-v2-form" id="telegram-v2-form">
+    <div class="tg-v2-top">
+      ${cfgBadge}
+      <span class="note">Token a chat_id sú výhradne v premenných prostredia servera (nikdy sa neposielajú cez UI).</span>
+      <span class="spacer"></span>
+      <button type="button" class="btn btn-sm" id="tg-v2-refresh" ${st.loading ? "disabled" : ""}>${st.loading ? "Načítavam…" : "Obnoviť z API"}</button>
+    </div>
+    ${st.statusText ? `<div class="banner ${st.statusCls || "info"}" id="tg-v2-status" role="status">${esc(st.statusText)}</div>` : '<div id="tg-v2-status"></div>'}
+    <div class="tg-v2-grid">
+      <div class="pol-block">
+        <div class="pol-block-head"><b>Upozornenia &amp; tiché hodiny (Europe/Bratislava)</b></div>
+        <div class="tg-v2-checks">
+          <label class="chk"><input type="checkbox" name="alerts_enabled" ${cfg.alerts_enabled ? "checked" : ""}> Upozornenia zapnuté</label>
+          <label class="chk"><input type="checkbox" name="quiet_hours_enabled" ${cfg.quiet_hours_enabled ? "checked" : ""}> Tiché hodiny aktívne</label>
+          <label class="chk"><input type="checkbox" name="manual_review" ${cfg.manual_review ? "checked" : ""}> Povoliť ručnú kontrolu (manual review)</label>
+        </div>
+        <div class="ctl pol-row">
+          <label class="field">Aktívne od<input type="time" name="active_hours_start" value="${esc(cfg.active_hours_start)}" required></label>
+          <label class="field">Aktívne do<input type="time" name="active_hours_end" value="${esc(cfg.active_hours_end)}" required></label>
+        </div>
+      </div>
+
+      <div class="pol-block">
+        <div class="pol-block-head"><b>Brány kvality &amp; deduplikácia</b></div>
+        <div class="tg-v2-checks">
+          <label class="chk"><input type="checkbox" name="two_leg_only" ${cfg.two_leg_only ? "checked" : ""}> Iba 2 nohy</label>
+          <label class="chk"><input type="checkbox" name="block_high_risk_pairs" ${cfg.block_high_risk_pairs ? "checked" : ""}> Blokovať rizikové páry (2× bez online storna)</label>
+          <label class="chk"><input type="checkbox" name="enforce_daily_limit" ${cfg.enforce_daily_limit ? "checked" : ""}> Vynútiť denný limit</label>
+        </div>
+        <div class="ctl pol-row">
+          <label class="field">Min. TTL (s)<input type="number" name="min_ttl_sec" min="0" max="60" step="0.5" value="${esc(cfg.min_ttl_sec)}"></label>
+          <label class="field">Cooldown návratu (s)<input type="number" name="return_dedup_cooldown_sec" min="0" max="86400" step="1" value="${esc(cfg.return_dedup_cooldown_sec)}"></label>
+          <label class="field">Skok ROI (%)<input type="number" name="roi_jump_delta_pct" min="0" max="50" step="0.5" value="${esc(cfg.roi_jump_delta_pct)}"></label>
+        </div>
+        <div class="ctl pol-row">
+          <label class="field tg-v2-wide">Blokované páry (oddelené čiarkou)<input type="text" name="blocked_pairs" value="${esc(pairsText)}" placeholder="Stake × Synottip"></label>
+        </div>
+      </div>
+
+      <div class="pol-block">
+        <div class="pol-block-head"><b>Denné súhrny (digest)</b></div>
+        <div class="tg-v2-checks">
+          <label class="chk"><input type="checkbox" name="digest_enabled" ${cfg.digest_enabled ? "checked" : ""}> Súhrny zapnuté</label>
+          <label class="chk"><input type="checkbox" name="digest_morning_enabled" ${cfg.digest_morning_enabled ? "checked" : ""}> Ranný súhrn</label>
+          <label class="chk"><input type="checkbox" name="digest_evening_enabled" ${cfg.digest_evening_enabled ? "checked" : ""}> Večerný súhrn</label>
+        </div>
+        <div class="ctl pol-row">
+          <label class="field">Ranný čas<input type="time" name="digest_morning_time" value="${esc(cfg.digest_morning_time)}" required></label>
+          <label class="field">Večerný čas<input type="time" name="digest_evening_time" value="${esc(cfg.digest_evening_time)}" required></label>
+        </div>
+      </div>
+    </div>
+    ${digHtml}
+    <div class="pol-actions">
+      <button type="submit" class="btn primary" id="tg-v2-save" ${st.saving || st.unavailable ? "disabled" : ""}>${st.saving ? "Ukladám…" : "Uložiť nastavenia Telegram v2"}</button>
+      <span class="note">Uloženie okamžite aplikuje pravidlá bez odoslania živej správy.</span>
+    </div>
+  </form>`;
+
+  const refBtn = host.querySelector?.("#tg-v2-refresh");
+  if (refBtn && typeof refBtn.addEventListener === "function") {
+    refBtn.addEventListener("click", () => loadTelegramV2Config(true));
+  }
+  const form = host.querySelector?.("#telegram-v2-form");
+  if (form && typeof form.addEventListener === "function") {
+    form.addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      saveTelegramV2Config(form);
+    });
+  }
+}
+
+async function loadTelegramV2Config(force = false) {
+  const st = S.telegramV2;
+  if (st.loading || (st.loaded && !force)) return;
+  st.loading = true;
+  st.statusText = "";
+  st.statusCls = "";
+  renderTelegramV2Body();
+  try {
+    const res = await fetch("/api/telegram/config", { cache: "no-store" });
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 404) {
+      st.unavailable = true;
+      st.loaded = true;
+      st.configured = null;
+      st.statusCls = "warn";
+      st.statusText = "Telegram v2 API zatiaľ nie je aktívne na tomto serveri";
+    } else if (!res.ok) {
+      st.statusCls = "bad";
+      st.statusText = `Chyba načítania (HTTP ${res.status}): ${data.detail || data.error || "neznáma chyba"}`;
+    } else {
+      st.unavailable = false;
+      st.loaded = true;
+      st.configured = typeof data.configured === "boolean" ? data.configured : null;
+      if (data.defaults && typeof data.defaults === "object") st.defaults = data.defaults;
+      if (data.config && typeof data.config === "object") st.config = data.config;
+      st.telemetry = data.telemetry || null;
+      st.statusText = "";
+      st.statusCls = "";
+    }
+  } catch (err) {
+    st.statusCls = "bad";
+    st.statusText = `Konfiguráciu Telegramu sa nepodarilo načítať: ${err?.message || "chyba siete"}`;
+  } finally {
+    st.loading = false;
+    renderTelegramV2Body();
+  }
+}
+
+function collectTelegramV2FromForm(form) {
+  const chk = (name) => Boolean(form.querySelector(`[name="${name}"]`)?.checked);
+  const str = (name) => String(form.querySelector(`[name="${name}"]`)?.value ?? "").trim();
+  const num = (name, fallback) => {
+    const raw = form.querySelector(`[name="${name}"]`)?.value;
+    const v = Number(raw);
+    return Number.isFinite(v) ? v : fallback;
+  };
+  const pairsRaw = str("blocked_pairs");
+  const blocked_pairs = pairsRaw ? pairsRaw.split(",").map((s) => s.trim()).filter(Boolean) : [];
+  return {
+    alerts_enabled: chk("alerts_enabled"),
+    quiet_hours_enabled: chk("quiet_hours_enabled"),
+    active_hours_start: str("active_hours_start") || TELEGRAM_V2_DEFAULTS.active_hours_start,
+    active_hours_end: str("active_hours_end") || TELEGRAM_V2_DEFAULTS.active_hours_end,
+    two_leg_only: chk("two_leg_only"),
+    block_high_risk_pairs: chk("block_high_risk_pairs"),
+    blocked_pairs,
+    enforce_daily_limit: chk("enforce_daily_limit"),
+    min_ttl_sec: num("min_ttl_sec", TELEGRAM_V2_DEFAULTS.min_ttl_sec),
+    return_dedup_cooldown_sec: Math.round(num("return_dedup_cooldown_sec", TELEGRAM_V2_DEFAULTS.return_dedup_cooldown_sec)),
+    roi_jump_delta_pct: num("roi_jump_delta_pct", TELEGRAM_V2_DEFAULTS.roi_jump_delta_pct),
+    manual_review: chk("manual_review"),
+    digest_enabled: chk("digest_enabled"),
+    digest_morning_enabled: chk("digest_morning_enabled"),
+    digest_morning_time: str("digest_morning_time") || TELEGRAM_V2_DEFAULTS.digest_morning_time,
+    digest_evening_enabled: chk("digest_evening_enabled"),
+    digest_evening_time: str("digest_evening_time") || TELEGRAM_V2_DEFAULTS.digest_evening_time,
+  };
+}
+
+async function saveTelegramV2Config(form) {
+  const st = S.telegramV2;
+  if (st.saving) return;
+  const payload = collectTelegramV2FromForm(form);
+  if (payload.quiet_hours_enabled && payload.active_hours_start === payload.active_hours_end) {
+    st.statusCls = "bad";
+    st.statusText = "Aktívne hodiny: čas začiatku a konca sa nesmú zhodovať.";
+    renderTelegramV2Body();
+    return;
+  }
+  if (payload.digest_enabled && payload.digest_morning_enabled && payload.digest_evening_enabled
+      && payload.digest_morning_time === payload.digest_evening_time) {
+    st.statusCls = "bad";
+    st.statusText = "Súhrny: ranný a večerný čas sa nesmú zhodovať.";
+    renderTelegramV2Body();
+    return;
+  }
+  if (payload.min_ttl_sec < 0 || payload.min_ttl_sec > 60
+      || payload.return_dedup_cooldown_sec < 0 || payload.return_dedup_cooldown_sec > 86400
+      || payload.roi_jump_delta_pct < 0 || payload.roi_jump_delta_pct > 50) {
+    st.statusCls = "bad";
+    st.statusText = "Skontrolujte číselné rozsahy (TTL 0–60 s, cooldown 0–86400 s, skok ROI 0–50 %).";
+    renderTelegramV2Body();
+    return;
+  }
+  st.saving = true;
+  st.config = payload;
+  st.statusText = "";
+  st.statusCls = "";
+  renderTelegramV2Body();
+  try {
+    const res = await fetch("/api/telegram/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 404) {
+      st.unavailable = true;
+      st.statusCls = "warn";
+      st.statusText = "Telegram v2 API zatiaľ nie je aktívne na tomto serveri";
+    } else if (!res.ok || data.ok === false) {
+      st.statusCls = "bad";
+      st.statusText = `Uloženie zlyhalo (HTTP ${res.status}): ${data.detail || data.error || "neplatné dáta"}`;
+    } else {
+      st.unavailable = false;
+      st.loaded = true;
+      if (typeof data.configured === "boolean") st.configured = data.configured;
+      if (data.config && typeof data.config === "object") st.config = data.config;
+      if (data.defaults && typeof data.defaults === "object") st.defaults = data.defaults;
+      if (data.telemetry) st.telemetry = data.telemetry;
+      st.statusCls = "ok";
+      st.statusText = "Nastavenia Telegram v2 uložené (bez odoslania živej správy).";
+    }
+  } catch (err) {
+    st.statusCls = "bad";
+    st.statusText = `Uloženie sa nepodarilo odoslať: ${err?.message || "chyba siete"}`;
+  } finally {
+    st.saving = false;
+    renderTelegramV2Body();
+  }
+}
+
 // ------------------------------------------------------------------ arbitráž
 
 // Jedna stabilná príležitosť = skupina epizód s rovnakým kľúčom. Aktívne epizódy žijú v stave
 // /api/arb; história (vrátane zaniknutých epizód) príde z /api/arb/history. Nikdy sa nemieša:
 // zaniknutá epizóda sa nikdy nerenderuje ako akčná a nemá tlačidlá ani odkazy na stávky.
 function renderArbShell() {
-  $("#app").innerHTML = `<div class="arb"><div class="arb-in">
-    <div class="card" id="arbctl"><div class="feed-foot">Načítavam…</div></div>
-    <details class="card" id="rules-panel" hidden><summary>Pravidlá ručného podania, rizikové páry a predvoľby</summary>
-      <form class="pol-form" id="plan-rules"></form>
-      <p class="note">Čas Bratislavy. Nula vypína finančný limit, odstup alebo prah latencie. Každý prijatý tiket sa počíta zvlášť. Na dvojicu potrebuješ dve voľné miesta. Pri zamknutom BetTrackeri skontroluj čerpanie a expozíciu ručne.</p>
-    </details>
-    <details class="card" id="arb-analytics-panel"><summary>Analytika príležitostí, scorecard a simulácia</summary>
-      <div class="ctl an-arb-actions">
-        <button type="button" class="btn" id="load-analytics">Načítať analytiku (len na čítanie)</button>
-        <a class="btn" href="#/analytics">Otvoriť celú sekciu Analytika</a>
-      </div>
-      <div id="analytics-body"></div>
-    </details>
-    <div class="card" id="manual-calc" hidden></div>
-    <div class="card ctl" id="profile-tools">
-      <label class="field">Profil Chrome<select id="profile-book">
-        <option value="FortunaSK">Fortuna</option><option value="NikeSK">Niké</option>
-        <option>Tipos</option><option value="Synottip">SYNOTtip</option>
-        <option>Stake</option><option value="TipsportSK">Tipsport</option>
-      </select></label>
-      <button type="button" class="btn" data-tool="profile">Otvoriť profil</button>
-      <button type="button" class="btn" data-tool="preview">Test HUD (ukážka)</button>
-      <button type="button" class="btn" id="open-support-matrix">Matica podpory &amp; telemetria</button>
-      <span id="arb-helper-inline" class="chip"></span>
-      <span class="note" role="status">Prihlásenie je ručné. Ukážka nepoužíva účet ani živé kurzy.</span>
-      <label class="chk" style="flex-basis:100%" title="Klikne IBA pri 100 % prázdnom tikete, max 1 klik, nikdy nevkladá vklad a nikdy nepodáva tiket.">
-        <input type="checkbox" id="arb-optin-empty-slip" data-optin-empty-slip disabled>
-        <span>Prázdny tiket v profile (opt-in, predvolene vypnuté): klikne IBA pri 100 % prázdnom tikete, max 1 klik, nikdy nevkladá vklad a nikdy nepodáva tiket.</span>
-      </label>
+  $("#app").innerHTML = `<div class="arb"><div class="arb-in arb-workspace">
+    <div class="card arb-cmd" id="arbctl"><div class="feed-foot">Načítavam…</div></div>
+    <div class="arb-drawers" id="arb-drawers">
+      <details class="card arb-drawer" id="rules-panel" hidden><summary class="arb-drawer-sum">Pravidlá &amp; limity R16</summary>
+        <form class="pol-form" id="plan-rules"></form>
+        <p class="note">Čas Bratislavy. Nula vypína finančný limit, odstup alebo prah latencie. Každý prijatý tiket sa počíta zvlášť. Na dvojicu potrebuješ dve voľné miesta. Pri zamknutom BetTrackeri skontroluj čerpanie a expozíciu ručne.</p>
+      </details>
+      <details class="card arb-drawer" id="telegram-v2-panel"><summary class="arb-drawer-sum">Telegram v2 &amp; tiché hodiny</summary>
+        <div id="telegram-v2-body"></div>
+      </details>
+      <details class="card arb-drawer" id="profile-tools"><summary class="arb-drawer-sum"><span>Chrome &amp; pomocník</span><span id="arb-helper-inline" class="chip"></span></summary>
+        <div class="arb-tools-body">
+          <div class="ctl">
+            <label class="field">Profil Chrome<select id="profile-book">
+              <option value="FortunaSK">Fortuna</option><option value="NikeSK">Niké</option>
+              <option>Tipos</option><option value="Synottip">SYNOTtip</option>
+              <option>Stake</option><option value="TipsportSK">Tipsport</option>
+              <option value="MonacoBetSK">MonacoBet</option>
+            </select></label>
+            <button type="button" class="btn" data-tool="profile">Otvoriť profil</button>
+            <button type="button" class="btn" data-tool="preview">Test HUD (ukážka)</button>
+            <button type="button" class="btn" id="open-support-matrix">Matica podpory &amp; telemetria</button>
+            <span class="note" role="status">Prihlásenie je ručné. Ukážka nepoužíva účet ani živé kurzy.</span>
+          </div>
+          <div class="arb-optin-stack">
+            <div class="arb-optin-item">
+              <label class="chk" title="Klikne IBA pri 100 % prázdnom tikete, max 1 klik, nikdy nevkladá vklad a nikdy nepodáva tiket.">
+                <input type="checkbox" id="arb-optin-empty-slip" data-optin-empty-slip disabled>
+                <span>Prázdny tiket v profile (opt-in, predvolene vypnuté): klikne IBA pri 100 % prázdnom tikete, max 1 klik, nikdy nevkladá vklad a nikdy nepodáva tiket.</span>
+              </label>
+              <span class="tag stale" data-optin-empty-slip-status>pomocník nepodporuje / stráž prázdneho tiketu vypnutá</span>
+            </div>
+            <div class="arb-optin-item">
+              <label class="chk" title="Vpíše len celé eurá do poľa vkladu IBA na overenom prázdnom/jednonohovom tikete a nikdy nepodáva tiket.">
+                <input type="checkbox" id="arb-optin-stake-input" data-optin-stake-input disabled>
+                <span>Predvyplnenie poľa vkladu (<code>prefill_stake_input</code>, predvolene vypnuté): vpíše len celé eurá na overenom prázdnom tikete a nikdy nepodáva tiket.</span>
+              </label>
+              <span class="tag stale" data-optin-stake-input-status>pomocník nepodporuje / stráž vkladu vypnutá</span>
+            </div>
+          </div>
+        </div>
+      </details>
+      <details class="card arb-drawer" id="arb-analytics-panel"><summary class="arb-drawer-sum">Analytika príležitostí</summary>
+        <div class="ctl an-arb-actions">
+          <button type="button" class="btn" id="load-analytics">Načítať analytiku (len na čítanie)</button>
+          <a class="btn" href="#/analytics">Otvoriť celú sekciu Analytika</a>
+        </div>
+        <div id="analytics-body"></div>
+      </details>
     </div>
-    <div class="card" id="arbfilters">
-      <div class="ctl" id="arbflt">
+    <div class="card" id="manual-calc" hidden></div>
+    <div class="card arb-filters-card" id="arbfilters">
+      <div class="ctl arb-flt-bar" id="arbflt">
         <div class="seg" id="afmode"><button data-v="all">Všetko</button><button data-v="prematch">PREMATCH</button><button data-v="live">LIVE</button></div>
-        <label class="field">Min. zisk %<input id="afmin" type="number" step="0.1" min="0" value="${esc(S.af.min)}" placeholder="0"></label>
-        <label class="field" title="Skóre dôkazov 0–100, nie pravdepodobnosť. Filter mení iba zobrazenie.">Minimálna istota párovania %
+        <label class="field arb-fld-sm">Min. %<input id="afmin" type="number" step="0.1" min="0" value="${esc(S.af.min)}" placeholder="0"></label>
+        <label class="field arb-fld-conf" title="Skóre dôkazov 0–100, nie pravdepodobnosť. Filter mení iba zobrazenie.">Istota %
           <span class="conf-ctl"><input id="afconf" type="number" step="1" min="0" max="100" value="${esc(S.af.conf)}" placeholder="0">
           <input id="afconfr" type="range" min="0" max="100" step="1" value="${esc(S.af.conf === "" ? "0" : S.af.conf)}" aria-label="Minimálna istota párovania"></span></label>
-        <label class="field">Zoradiť<select class="sel" id="afsort"><option value="profit">podľa zisku</option><option value="conf">podľa istoty párovania</option><option value="fresh">podľa čerstvosti</option><option value="new">najnovšie</option></select></label>
-        <label class="chk" id="afrealizable-wrap" title="Zobrazí iba príležitosti, ktoré prešli matematickou platnosťou, overením aj technickou realizovateľnosťou."><input type="checkbox" id="afrealizable" ${S.af.onlyRealizable ? "checked" : ""}> Zobraziť iba realizovateľné</label>
-        <span class="spacer"></span><span class="muted" id="afcount"></span>
+        <label class="field arb-fld-sort">Zoradiť<select class="sel" id="afsort"><option value="profit">podľa zisku</option><option value="conf">podľa istoty párovania</option><option value="fresh">podľa čerstvosti</option><option value="new">najnovšie</option></select></label>
+        <label class="chk" id="afrealizable-wrap" title="Zobrazí iba príležitosti, ktoré prešli matematickou platnosťou, overením aj technickou realizovateľnosťou."><input type="checkbox" id="afrealizable" ${S.af.onlyRealizable ? "checked" : ""}> Iba realizovateľné</label>
+        <span class="spacer"></span><span class="muted mono arb-flt-cnt" id="afcount"></span>
       </div>
-      <div class="ctl" style="margin-top:8px">
+    </div>
+    <div class="arb-sec-head"><h3>Aktívne príležitosti</h3></div>
+    <div id="arblist" class="arb-list"></div>
+    <div class="arb-sec-head arb-sec-hist"><h3>História príležitostí</h3></div>
+    <div class="card hist-filters" id="histfilters">
+      <div class="ctl">
         <label class="field">Hľadať v histórii<input id="hfq" type="search" value="${esc(S.hist.q)}" placeholder="zápas, liga, stávkovka, trh…"></label>
         <label class="field">Stav epizód<select class="sel" id="hfstate"><option value="terminated">Ukončené (bez aktívnych)</option><option value="all">Všetky epizódy</option><option value="active">Len aktívne</option><option value="invalid">Zaniknuté</option><option value="interrupted">Prerušené</option></select></label>
         <label class="field">Dôvod konca<select class="sel" id="hfend"><option value="all">Všetky konce</option><option value="expired">Expirované</option><option value="ended">Ukončené</option><option value="rejected">Zamietnuté</option><option value="active">Aktívne</option><option value="interrupted">Prerušené</option></select></label>
@@ -3161,13 +3479,14 @@ function renderArbShell() {
       </div>
       <p class="note" style="margin:6px 0 0">V histórii môžete hodnotiť pravidlá aj zhodu zápasu. Hodnotenie nemení pravidlá ani aktívne príležitosti.</p>
     </div>
-    <h3 style="margin:2px 0 0">Aktívne príležitosti</h3>
-    <div id="arblist" style="display:flex;flex-direction:column;gap:10px"></div>
-    <h3 style="margin:10px 0 0">História príležitostí</h3>
     <div id="histbody"><div class="card"><div class="feed-foot">Načítavam históriu…</div></div></div>
   </div></div>`;
   segSet($("#afmode"), S.af.mode); $("#afsort").value = S.af.sort;
   $("#hfstate").value = S.hist.state; $("#hfend").value = S.hist.endKind || "all"; $("#hflive").value = S.hist.live;
+  renderTelegramV2Body();
+  $("#telegram-v2-panel")?.addEventListener?.("toggle", (ev) => {
+    if (ev.currentTarget?.open && !S.telegramV2.loaded) loadTelegramV2Config(false);
+  });
   $('#load-analytics').onclick = async function () {
     this.disabled = true;
     try { await loadAnalyticsTab('history', true); }
@@ -3265,6 +3584,7 @@ function renderArbShell() {
   $("#afrealizable")?.addEventListener("change", (e) => { S.af.onlyRealizable = Boolean(e.target.checked); applyActive(); });
   $("#open-support-matrix")?.addEventListener("click", () => globalThis.PrepPanel?.openSupportModal?.("matrix"));
   $("#arb-optin-empty-slip")?.addEventListener("change", (e) => globalThis.PrepPanel?.setAllowEmptySlipPref?.(Boolean(e.target.checked)));
+  $("#arb-optin-stake-input")?.addEventListener("change", (e) => globalThis.PrepPanel?.setAllowStakeInputPrefillPref?.(Boolean(e.target.checked)));
   globalThis.PrepPanel?.paintHelperBadge?.();
   $("#arbctl").addEventListener("click", async (e) => {
     const b = e.target.closest("button[data-act]");
@@ -3410,6 +3730,7 @@ async function imRetryToken(tokIn, btn) {
 function renderArbBody() {
   const a = S.arb, el = $("#arbctl");
   if (!a || !el) return;
+  tickedExpiredProofs.clear();
   const form = $('#plan-rules');
   if (form && a.execution && !form.childElementCount) {
     buildRulesForm(form, a.execution);
@@ -3430,23 +3751,26 @@ function renderArbBody() {
   if (keepInputs) { renderArbStatus(); renderArbList(); return; }
   const minv = $("#arbmin") ? $("#arbmin").value : (a.params.min_profit ?? "");
   const stakev = $("#arbstake") ? $("#arbstake").value : (a.execution?.stake ?? a.params.stake ?? "");
-  el.innerHTML = `<div style="display:flex;gap:16px;flex-wrap:wrap;align-items:flex-start">
-      <div style="flex:1;min-width:280px"><h3>Ručné hľadanie arbitráží</h3>
-        <p class="note" style="margin:0">Akčná je len príležitosť potvrdená čerstvou revalidáciou s presnou alokáciou. Zisk sa počíta z výplat po zaokrúhlení; bez potvrdenia ide o diagnostický odhad, nie garanciu. Telegram môže upozorniť aj na ručnú kontrolu. Stávku vždy potvrdzujete sami.</p>
-        <div class="fams">${fams.length ? fams.map(([f, bks]) => `<span class="chip ok"><i class="dot ok"></i><b>${esc(f)}</b>${bks.length > 1 || bks[0] !== f ? ` ${esc(bks.join(", "))}` : ""}</span>`).join("") : '<span class="chip bad">žiadna použiteľná stávkovka</span>'}</div>
-        ${(el2.excluded || []).length ? `<div class="fams">${el2.excluded.map((x) => `<span class="chip bad" title="${esc(JSON.stringify(x.claims || {}))}"><b>${esc(x.bookmaker)}</b> mimo arbitráže: ${esc(x.reason)}</span>`).join("")}</div>` : ""}
-        ${!el2.ok ? `<div class="banner warn" style="margin-top:8px">${I.warn}<div>${esc(el2.reason || "Hľadanie nie je povolené.")}</div></div>` : ""}
-        ${S.arbMsg ? `<div class="banner bad" style="margin-top:8px">${esc(S.arbMsg)}</div>` : ""}
-        ${S.arbNotice ? `<div class="banner info" style="margin-top:8px">${esc(S.arbNotice)}</div>` : ""}
-        ${imPendingBanner()}
+  el.innerHTML = `<div class="arb-cmd-top">
+      <div class="arb-cmd-info">
+        <div class="arb-cmd-title-row">
+          <h3>Ručné hľadanie</h3>
+          <div class="fams arb-cmd-fams">${fams.length ? fams.map(([f, bks]) => `<span class="chip ok"><i class="dot ok"></i><b>${esc(f)}</b>${bks.length > 1 || bks[0] !== f ? ` ${esc(bks.join(", "))}` : ""}</span>`).join("") : '<span class="chip bad">žiadna použiteľná stávkovka</span>'}
+            ${(el2.excluded || []).map((x) => `<span class="chip bad" title="${esc(JSON.stringify(x.claims || {}))}"><b>${esc(x.bookmaker)}</b> mimo: ${esc(x.reason)}</span>`).join("")}</div>
+        </div>
+        <div id="arbstatus" class="arb-status-inline"></div>
       </div>
-      <div class="ctl">
-        <label class="field">Min. zisk %<input id="arbmin" type="number" step="0.1" value="${esc(minv)}" placeholder="${esc(a.config.min_profit)} / LIVE ${esc(a.config.live_min_profit)}"></label>
-        <label class="field">Vklad spolu<input id="arbstake" type="number" step="1" min="1" value="${esc(stakev)}" placeholder="${esc(a.config.stake)}"></label>
-        <button class="btn primary" data-act="start" ${canStart ? "" : "disabled"} title="${esc(canStart ? "Spustiť hľadanie" : a.running ? "Hľadanie už beží" : el2.reason || "")}">${I.play}Spustiť hľadanie</button>
+      <div class="ctl arb-cmd-inputs">
+        <label class="field arb-fld-sm">Min. zisk %<input id="arbmin" type="number" step="0.1" value="${esc(minv)}" placeholder="${esc(a.config.min_profit)}" title="Predvolené: ${esc(a.config.min_profit)} % / LIVE ${esc(a.config.live_min_profit)} %"></label>
+        <label class="field arb-fld-sm">Vklad spolu<input id="arbstake" type="number" step="1" min="1" value="${esc(stakev)}" placeholder="${esc(a.config.stake)}"></label>
+        <button class="btn primary" data-act="start" ${canStart ? "" : "disabled"} title="${esc(canStart ? "Spustiť hľadanie" : a.running ? "Hľadanie už beží" : el2.reason || "")}">${I.play}Spustiť</button>
         <button class="btn danger" data-act="stop" ${a.running ? "" : "disabled"}>${I.pause}Zastaviť</button>
-      </div></div>
-    <div id="arbstatus" style="margin-top:10px"></div>`;
+      </div>
+    </div>
+    ${!el2.ok ? `<div class="banner warn arb-cmd-alert">${I.warn}<div>${esc(el2.reason || "Hľadanie nie je povolené.")}</div></div>` : ""}
+    ${S.arbMsg ? `<div class="banner bad arb-cmd-alert">${esc(S.arbMsg)}</div>` : ""}
+    ${S.arbNotice ? `<div class="banner info arb-cmd-alert">${esc(S.arbNotice)}</div>` : ""}
+    ${imPendingBanner()}`;
   renderArbStatus();
   renderArbList();
 }
@@ -3456,10 +3780,10 @@ function renderArbStatus() {
   if (!el) return;
   const c = a.counts || {};
   el.innerHTML = a.running
-    ? `<div class="banner info"><span class="conn live"><i></i></span><div>Beží od ${esc(fmtT(a.started_at))} · ${a.runs} behov · posledný ${agoEl(a.last_run)} · nájdené PREMATCH ${c.prematch ?? 0}, LIVE ${c.live ?? 0}</div></div>`
-    : a.runs ? `<div class="banner warn">${I.warn}<div>Hľadanie je zastavené ${agoEl(a.stopped_at)} – zobrazené výsledky sa už neaktualizujú (posledný beh ${esc(fmtT(a.last_run))}).</div></div>`
-    : `<div class="note">Hľadanie ešte nebolo spustené.</div>`;
-  if (a.error) el.innerHTML += `<div class="banner bad" style="margin-top:6px">Chyba behu: ${esc(a.error)}</div>`;
+    ? `<div class="arb-run-pill"><span class="conn live"><i></i></span><span>Beží od ${esc(fmtT(a.started_at))} · ${a.runs} behov · posledný ${agoEl(a.last_run)} · PREMATCH <b>${c.prematch ?? 0}</b>, LIVE <b>${c.live ?? 0}</b></span></div>`
+    : a.runs ? `<div class="banner warn arb-cmd-alert">${I.warn}<div>Hľadanie je zastavené ${agoEl(a.stopped_at)} – zobrazené výsledky sa už neaktualizujú (posledný beh ${esc(fmtT(a.last_run))}).</div></div>`
+    : `<div class="note">Hľadanie ešte nebolo spustené. Stávku vždy potvrdzujete sami.</div>`;
+  if (a.error) el.innerHTML += `<div class="banner bad arb-cmd-alert">Chyba behu: ${esc(a.error)}</div>`;
   const archive = a.archive_writer;
   if (archive && archive.status !== "ok") {
     const failed = archive.status === "failed";
@@ -3467,7 +3791,7 @@ function renderArbStatus() {
       : archive.quarantined > 0 ? `Nečitateľné zápisy zostali v karanténe na kontrolu: ${archive.quarantined}.`
       : failed ? "Históriu nemožno bezpečne uložiť. Skontrolujte úložisko Inspectora."
       : "História mešká. Čakajúce zápisy sa po obnovení úložiska prenesú automaticky.";
-    el.innerHTML += `<div class="banner ${failed ? "bad" : "warn"}" role="status">${esc(message)}${Number.isInteger(archive.pending) ? ` Čaká: ${archive.pending}.` : ""}</div>`;
+    el.innerHTML += `<div class="banner ${failed ? "bad" : "warn"} arb-cmd-alert" role="status">${esc(message)}${Number.isInteger(archive.pending) ? ` Čaká: ${archive.pending}.` : ""}</div>`;
   }
 }
 // RoundedStakes: allocation_presentation(...) -> worst_payout/profit_pct/profit_eur/states/guarantee_safe.
@@ -3656,7 +3980,11 @@ function paintVotes() {
   for (const box of $$('[data-feedback]')) {
     const saved = votes.get(box.dataset.feedback);
     if (!saved) continue;
-    box.querySelector('[data-saved]').textContent = savedLabels(saved);
+    const lbl = savedLabels(saved);
+    const savedEl = box.querySelector('[data-saved]');
+    if (savedEl) savedEl.textContent = lbl;
+    const sumTag = box.closest?.("details.opp-fb-d")?.querySelector?.("[data-saved-summary]");
+    if (sumTag) sumTag.textContent = lbl;
     for (const b of box.querySelectorAll('[data-vote]')) b.setAttribute('aria-pressed', String(saved[b.dataset.dimension]?.decision === b.dataset.vote));
   }
 }
@@ -3684,11 +4012,85 @@ function pairLegs(o) {
   return o.legs.map(x => [x.bookmaker, x.source, x.fixture, x.market_id, x.selection_id, x.outcome, x.price,
     x.event_name, x.market_name, x.selection_name, x.native_start, x.native_competition]);
 }
+function captureArbFocus(container) {
+  try {
+    const ae = document.activeElement;
+    if (!ae || ae === document.body || !container?.contains?.(ae)) return null;
+    const oppEl = ae.closest?.(".opp");
+    const oppKey = oppEl?.dataset?.oppKey || oppEl?.getAttribute?.("data-opp-key") || "";
+    if (!oppKey) return null;
+    const det = ae.closest?.("details[data-panel]");
+    const tr = ae.closest?.("tr[data-leg-idx]");
+    return {
+      oppKey,
+      tag: String(ae.tagName || "").toLowerCase(),
+      panel: det?.dataset?.panel || det?.getAttribute?.("data-panel") || "",
+      legIdx: tr?.dataset?.legIdx ?? tr?.getAttribute?.("data-leg-idx") ?? "",
+      openPrep: ae.getAttribute?.("data-open-prep"),
+      calc: ae.getAttribute?.("data-calc"),
+      reval: ae.getAttribute?.("data-reval-opp"),
+      incorrect: ae.getAttribute?.("data-incorrect-match"),
+      vote: ae.getAttribute?.("data-vote"),
+      dim: ae.getAttribute?.("data-dimension"),
+      note: ae.hasAttribute?.("data-note") ? true : false,
+      pair: ae.hasAttribute?.("data-pair") ? true : false,
+      hud: ae.hasAttribute?.("data-hud") ? true : false,
+      slip: ae.hasAttribute?.("data-slip") ? true : false,
+      attempt: ae.getAttribute?.("data-attempt"),
+      href: ae.getAttribute?.("href"),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function restoreArbFocus(container, spec) {
+  if (!spec || !container) return;
+  try {
+    const cards = Array.from(container.querySelectorAll?.(".opp") || []);
+    const card = cards.find((c) => (c.dataset?.oppKey || c.getAttribute?.("data-opp-key")) === spec.oppKey);
+    if (!card) return;
+    let target = null;
+    if (spec.tag === "summary" && spec.panel) {
+      target = card.querySelector?.(`details[data-panel="${spec.panel}"] > summary`) || card.querySelector?.(`details[data-panel="${spec.panel}"] summary`);
+    } else if (spec.openPrep != null) {
+      target = card.querySelector?.("[data-open-prep]");
+    } else if (spec.calc != null) {
+      target = card.querySelector?.("[data-calc]");
+    } else if (spec.reval != null) {
+      target = card.querySelector?.("[data-reval-opp]");
+    } else if (spec.incorrect != null) {
+      target = card.querySelector?.("[data-incorrect-match]");
+    } else if (spec.pair) {
+      target = card.querySelector?.("[data-pair]");
+    } else if (spec.vote && spec.dim) {
+      target = card.querySelector?.(`[data-vote="${spec.vote}"][data-dimension="${spec.dim}"]`);
+    } else if (spec.note) {
+      target = card.querySelector?.("[data-note]");
+    } else if (spec.legIdx !== "") {
+      const row = card.querySelector?.(`tr[data-leg-idx="${spec.legIdx}"]`);
+      if (row) {
+        if (spec.hud) target = row.querySelector?.("button[data-hud]");
+        else if (spec.slip) target = row.querySelector?.("button[data-slip]:not([data-hud])") || row.querySelector?.("button[data-slip]");
+        else if (spec.attempt) target = row.querySelector?.(`button[data-attempt="${spec.attempt}"]`);
+        else if (spec.href) target = Array.from(row.querySelectorAll?.("a") || []).find((a) => a.getAttribute?.("href") === spec.href) || null;
+      }
+    } else if (spec.href) {
+      target = Array.from(card.querySelectorAll?.("a") || []).find((a) => a.getAttribute?.("href") === spec.href) || null;
+    }
+    if (target && typeof target.focus === "function") {
+      try { target.focus({ preventScroll: true }); }
+      catch { target.focus(); }
+    }
+  } catch { /* Node VM safe */ }
+}
+
 function renderArbList() {
   const a = S.arb, el = $("#arblist");
   if (!a || !el) return;
   const n = now();
-  const opened = new Set($$("#arblist details.conf-d[open]").map(d => `${d.closest(".opp")?.dataset.oppKey || ""}\0${d.dataset.panel || "conf"}`));
+  const opened = new Set($$("#arblist details.conf-d[open]").map(d => `${d.closest?.(".opp")?.dataset?.oppKey || ""}\0${d.dataset?.panel || "conf"}`));
+  const focusSpec = captureArbFocus(el);
   const allActive = (a.opportunities || []).filter((o) => o.state === "active");
   const list = arbFiltered(a.opportunities, a, n);
   const pend = S.af.onlyRealizable ? [] : arbPendingFiltered(a.pending).filter(o => !a.execution?.two_only || !(o.legs?.length > 2));
@@ -3705,12 +4107,20 @@ function renderArbList() {
   }
   const realCount = a.feasibility_summary && Number.isFinite(Number(a.feasibility_summary.realizable_count))
     ? ` · realizovateľné ${Number(a.feasibility_summary.realizable_count)}` : "";
-  if (cnt) cnt.textContent = `${list.length} z ${allActive.length} príležitostí${realCount} · ${pend.length} zo Scannera`;
+  if (cnt) cnt.textContent = `${list.length}/${allActive.length}${realCount} · ${pend.length} Scanner`;
   const cards = rows => rows.map(o => oppCard(o, a, n, opened)).join("");
-  el.innerHTML = `<h4>Potvrdené a ručne kontrolovateľné aktívne príležitosti (${ready.length})</h4>
-    ${cards(ready) || '<div class="card note">Žiadne čerstvo preverené kurzy pre zvolené filtre.</div>'}
-    <h4>Čaká na revalidáciu (${waiting.length})</h4>${cards(waiting)}
-    <h4>Zachytené kandidáty (${detected.length + pend.length})</h4>${cards(detected)}${pend.map(p => pendingCard(p, n)).join("")}`;
+  const parts = [
+    `<h4 class="arb-group-h">Potvrdené a ručne kontrolovateľné aktívne príležitosti (${ready.length})</h4>`,
+    cards(ready) || '<div class="card note arb-empty-note">Žiadne čerstvo preverené kurzy pre zvolené filtre.</div>',
+  ];
+  if (waiting.length) {
+    parts.push(`<h4 class="arb-group-h">Čaká na revalidáciu (${waiting.length})</h4>`, cards(waiting));
+  }
+  if (detected.length || pend.length) {
+    parts.push(`<h4 class="arb-group-h">Zachytené kandidáty (${detected.length + pend.length})</h4>`, cards(detected), pend.map(p => pendingCard(p, n)).join(""));
+  }
+  el.innerHTML = parts.join("");
+  restoreArbFocus(el, focusSpec);
   loadVotes(el);
 }
 
@@ -3737,7 +4147,7 @@ function pendingCard(p, n) {
       <div style="flex:1;min-width:220px"><div class="t">${title}</div>
         <div class="s">${esc(ev.sport || "")}${ev.league ? ` · ${esc(ev.league)}` : ""} · trh <b>${esc(p.label || p.market || "")}</b>${ev.start ? ` · začiatok ${esc(fmtFull(+ev.start))}` : ""}</div></div>
       <span class="tag warn">Scanner · bez overenia kurzov</span>${proofBadges(p, p.identity_verified && p.identity_valid_until > n)}</div>
-    <table class="tbl arb-legs reference"><tr><th>Výsledok</th><th>Stávkovka</th><th>Kurz</th><th>Čerstvosť</th><th>Akcia</th></tr>${legs}</table>
+    <table class="tbl arb-legs reference"><thead><tr><th>Výsledok</th><th>Stávkovka</th><th>Kurz</th><th>Čerstvosť</th><th>Akcia</th></tr></thead><tbody>${legs}</tbody></table>
     <div class="opp-f">aktívne od ${esc(fmtFull(+p.since))} · zdroj Scanner · nie je to overená ani akčná arbitráž</div></div>`;
 }
 
@@ -3749,6 +4159,7 @@ const eventSites = {
   Synottip: ["SYNOTtip", /^https:\/\/sport\.synottip\.sk\/zapas\/([1-9]\d*)cxx\d+$/],
   Stake: ["Stake", /^https:\/\/stake\.com\/sports\/(?:[a-z0-9_-]+\/){3}[a-z0-9_-]+$/],
   TipsportSK: ["Tipsport", /^https:\/\/www\.tipsport\.sk\/kurzy\/zapas\/[a-z0-9-]+\/([1-9]\d*)$/],
+  MonacoBetSK: ["MonacoBet", /^https:\/\/kurzy\.monacobet\.sk\/kurzy$/],
 };
 function validSlip(l, dl) {
   if (dl.capabilities.prefill_betslip !== true || !dl.betslip_url) return false;
@@ -3802,7 +4213,7 @@ function eventAction(l, o, index, n) {
         || (l.bookmaker === "Synottip" && l.selection_name === "0" && l.outcome === "draw"))
       && l.native_competition && [l.market_id, l.selection_id].every(id => /^[1-9]\d*$/.test(id)));
   const guestOk = matrixPick !== null
-    ? (["TipsportSK", "Stake"].includes(l.bookmaker) && matrixPick)
+    ? (["TipsportSK", "Stake", "MonacoBetSK"].includes(l.bookmaker) && matrixPick)
     : guestPick(l, dl.event_url);
   const episode = imEpisodeOf(o);
   if (!episode || (!nativePick && !guestOk && !validSlip(l, dl))) return event;
@@ -3922,7 +4333,23 @@ function oppCard(o, a, n, opened) {
   const canNavigate = actionable && o.actionable === true && o.identity_verified === true
     && !isLive && !o.pending_recheck && settStatus === "compatible" && !nums.preliminary;
   let hasEventLink = false;
-  const legRows = (o.legs || []).map((l, i) => {
+  const rawLegs = o.legs || [];
+  const techOrder = !isLive && settStatus !== "incompatible"
+    && Array.isArray(o.feasibility?.technical?.storno_order)
+    && o.feasibility.technical.storno_order.length === rawLegs.length
+    ? o.feasibility.technical.storno_order : null;
+  const assistedOrder = !isLive && settStatus !== "incompatible" && typeof Assisted !== "undefined" && rawLegs.length
+    ? Assisted.ordered(rawLegs) : null;
+  let legEntries = rawLegs.map((l, idx) => ({ l, idx, order: null }));
+  if (techOrder) {
+    legEntries = techOrder.map((so, pos) => {
+      const origIdx = Number.isInteger(so.leg_index) && rawLegs[so.leg_index] ? so.leg_index : pos;
+      return { l: rawLegs[origIdx] || rawLegs[pos], idx: origIdx, order: Number(so.order) || (pos + 1) };
+    }).filter((e) => e.l);
+  } else if (assistedOrder && assistedOrder.length === rawLegs.length) {
+    legEntries = assistedOrder.map((al) => ({ l: rawLegs[al.index], idx: al.index, order: al.order })).filter((e) => e.l);
+  }
+  const legRows = legEntries.map(({ l, idx: i, order }) => {
     const al = allocLegFor(alloc, l);
     const rl = rvLegFor(l, i);
     const legPriceEarly = (al && al.price != null ? al.price : l.price);
@@ -3935,14 +4362,15 @@ function oppCard(o, a, n, opened) {
     const legAction = attemptActions({...l, price:legPriceEarly}, ev, [warning, o.reason || o.revalidation?.reason].filter(Boolean).join(" "), link, isLive);
     const legPrice = legPriceEarly;
     const age = quoteAgeHtml(legQuoteTs(l, rl, al), n);
-    return `<tr><td class="mono">${esc(l.outcome)}</td><td><b>${esc(l.bookmaker)}</b></td>
+    const ordBadge = order ? `<span class="leg-ord leg-ord-${order === 1 ? "1" : "2"}" title="Storno poradie: ${order}. noha">${order}.</span> ` : "";
+    return `<tr data-leg-idx="${i}"><td class="mono">${ordBadge}${esc(l.outcome)}</td><td><b>${esc(l.bookmaker)}</b></td>
       <td>${l.fixture ? `<a href="#/b/${enc(l.bookmaker)}/${enc(l.source)}/${enc(l.fixture)}">${esc(l.market_name || "?")} › ${esc(l.selection_name || "?")}</a>` : esc(l.selection_name || l.outcome || "?")}</td>
       <td class="num mono"><b>${price(legPrice)}</b></td>
-      <td class="num mono">${stake !== null ? fmtMoney(stake) : "–"}${prelim && stake !== null ? ' <span class="dim">*</span>' : ""}</td>
+      <td class="num mono"><b class="leg-stake">${stake !== null ? fmtMoney(stake) : "–"}</b>${prelim && stake !== null ? ' <span class="dim">*</span>' : ""}</td>
       <td class="num mono">${payout !== null ? fmtMoney(payout) : "–"}</td>
       <td class="mono">${age}</td><td>${legAction}</td></tr>`;
   }).join("");
-  const prelimFoot = prelim ? `<div class="note" style="padding:0 14px 6px">* ${manual ? "Kurzy preverené. Over zápas, pravidlá a výšku vkladu. Bez garancie." : estimated ? "Odhadnutý vklad – vypočítaný z čerstvých (repriced) kurzov pri presnej zhode nôh, nepotvrdený revalidáciou. Bez garancie." : "Podmienený vklad – vypočítaný z aktuálnych kurzov, nepotvrdený revalidáciou. Bez garancie."}</div>` : "";
+  const prelimFoot = prelim ? `<div class="note opp-prelim-foot">* ${manual ? "Kurzy preverené. Over zápas, pravidlá a výšku vkladu. Bez garancie." : estimated ? "Odhadnutý vklad – vypočítaný z čerstvých (repriced) kurzov pri presnej zhode nôh, nepotvrdený revalidáciou. Bez garancie." : "Podmienený vklad – vypočítaný z aktuálnych kurzov, nepotvrdený revalidáciou. Bez garancie."}</div>` : "";
   const pairRisk = !isLive && a.execution && window.SurebetExecution?.calc?.evaluatePairRisk
     ? window.SurebetExecution.calc.evaluatePairRisk(o.legs || [], a.execution)
     : { blocks: [], warnings: [] };
@@ -3957,43 +4385,72 @@ function oppCard(o, a, n, opened) {
   const policySignalsHtml = (pairRisk.blocks.length || pairRisk.warnings.length || latEval.warning)
     ? `<div class="pol-opp-alerts">${pairRisk.blocks.map((b) => `<div class="banner bad">${I.warn}<div><b>Blokované pravidlom:</b> ${esc(b.message)}</div></div>`).join("")}${pairRisk.warnings.map((w) => `<div class="banner warn">${I.warn}<div>${esc(w.message)}</div></div>`).join("")}${latEval.warning ? `<div class="banner ${latEval.level === "hard_warn" ? "bad" : "warn"}">${I.warn}<div>${esc(latEval.warning.message)}</div></div>` : ""}</div>`
     : "";
+  const showStornoBar = !isLive && o.state === "active" && a.execution && a.running && !S.arbPollErr && !expiredCard && settStatus !== "incompatible" && !!assistedOrder;
+  const stornoBarHtml = showStornoBar
+    ? `<div class="opp-storno-bar">
+        <div class="opp-storno-steps">${assistedOrder.map((l, idx) => `${idx > 0 ? '<span class="storno-arrow" aria-hidden="true">→</span>' : ""}<span class="storno-step"><span class="leg-ord leg-ord-${l.order === 1 ? "1" : "2"}">${l.order}.</span> <b>${esc(l.bookmaker)} · ${esc(l.instruction)}</b></span>`).join("")}</div>
+        ${Assisted.hours(a.execution, n) ? "" : '<span class="tag bad">Mimo hodín podávania — nepodávať.</span>'}
+        ${showStakes && rawLegs.length === 2 && rawLegs[0].bookmaker !== rawLegs[1].bookmaker ? `<button type="button" class="btn btn-sm" data-calc="${esc(o.key)}">Prepočítať celé eurá</button>` : ""}
+      </div>`
+    : "";
+  const stornoLegalHtml = showStornoBar
+    ? `<details class="conf-d opp-storno-legal" data-panel="storno"${opened && opened.has(`${o.key}\0storno`) ? " open" : ""}><summary>Podmienky storna</summary>
+        <div class="opp-storno-legal-body">${assistedOrder.map((l) => `<div><b>${esc(l.bookmaker)} (${l.order}.):</b> ${esc(l.storno)}</div>`).join("")}</div></details>`
+    : "";
+  const confDetailsHtml = mcf
+    ? `<details class="conf-d" data-panel="conf"${opened && (opened.has(`${o.key}\0conf`) || opened.has(o.key)) ? " open" : ""}><summary>istota párovania <b class="mono">${score === null ? "–" : esc(score)} %</b> · ${pairs.length} ${pairs.length === 1 ? "dvojica dôkazov" : "dvojíc dôkazov"}${prov ? " · diagnostické" : ""}</summary>
+        <p class="note" style="margin:4px 0 6px">100 % = aktuálne overená identita zápasu. Nižšie skóre je iba diagnostické hodnotenie dôkazov, nie nameraná pravdepodobnosť, čerstvosť kurzu ani povolenie stávky.</p>
+        ${pairs.length && !demoted ? `<table class="tbl"><tr><th>Natívny zápas A</th><th>Natívny zápas B</th><th class="num">Skóre</th><th>Orientácia</th><th class="num">Domáci</th><th class="num">Hostia</th><th class="num">Výkop</th><th>Dôkazy</th><th>Chýba</th></tr>${pairs.map(pairRow).join("")}</table>` : '<span class="dim">Žiadna aktuálna dvojica dôkazov.</span>'}</details>`
+    : "";
+  const fbId = !isLive && imEpisodeOf(o) ? { key: o.key, episode_since: imEpisodeOf(o) } : null;
+  const fbSavedLbl = fbId ? savedLabels(votes.get(JSON.stringify(fbId)) || {}) : "";
+  const feedbackDetailsHtml = fbId
+    ? `<details class="conf-d opp-fb-d" data-panel="feedback"${opened && opened.has(`${o.key}\0feedback`) ? " open" : ""}><summary>Hodnotenie pravidiel a zhody${fbSavedLbl ? ` <span class="tag" data-saved-summary>${esc(fbSavedLbl)}</span>` : ' <span class="tag" data-saved-summary></span>'}</summary>${feedbackControls(fbId)}</details>`
+    : "";
+  const detailsStripHtml = (statesTable || confDetailsHtml || stornoLegalHtml || feedbackDetailsHtml)
+    ? `<div class="opp-details-strip">${statesTable}${confDetailsHtml}${stornoLegalHtml}${feedbackDetailsHtml}</div>`
+    : "";
   const proofUntil = manual ? o.manual_review_until : actionable ? Math.min(Number(o.identity_valid_until), actionUntil) : (verified ? Number(o.identity_valid_until) : null);
-  return `<div class="opp ${o.state}" data-opp-key="${esc(o.key)}" ${proofUntil !== null && Number.isFinite(proofUntil) ? `data-proof-until="${Number(proofUntil)}" data-action-until="${actionUntil !== null ? Number(actionUntil) : ""}"` : ""}>
-      <div class="opp-h"><span class="pct">${fmtN2(displayProfit)} %</span>
-        <div style="flex:1;min-width:220px"><div class="t">${o.live ? '<span class="live-b">LIVE</span> ' : ""}${esc(ev.home)} – ${esc(ev.away)}</div>
-          <div class="s">${esc(sportName(ev.sport))} · ${esc(ev.league)} · ${o.live ? esc(ev.score || "") : esc(fmtFull(ev.start))} · trh <b>${esc(o.label)}</b>${o.live ? ' · <span class="dim">LIVE – manuálne overenie sa neponúka</span>' : ""}</div></div>
-        ${manual ? '<span class="tag warn">Kurzy preverené · iba ručná kontrola</span>' : rvTag}
-        ${settBanner}
-        ${pairRisk.blocks.length ? '<span class="tag bad">pár blokovaný pravidlom</span>' : pairRisk.warnings.length ? '<span class="tag warn">rizikový pár · bez online storna</span>' : ""}
-        ${latEval.level === "hard_warn" ? `<span class="tag bad">latencia &gt;${esc(latEval.warning.threshold_sec)} s</span>` : latEval.level === "soft_warn" ? `<span class="tag warn">latencia &gt;${esc(latEval.warning.threshold_sec)} s</span>` : ""}
-        ${stale ? '<span class="tag stale">hľadanie zastavené</span>' : ""}
-        ${prov ? `<span class="tag warn" title="Diagnostický riadok – pár nie je potvrdený overeným resolverom.">diagnostické</span>` : ""}
-        ${o.high_roi_review ? `<span class="tag warn" title="ROI ≥ 20 %: automaticky zaradené do Review Queue s vynútenou revalidáciou.">ROI ≥ 20 % · review</span>` : ""}
-        ${o.anomalies && o.anomalies.has_anomaly ? `<span class="tag warn" title="Cenová anomália vyžaduje čerstvé overenie: ${esc((o.anomalies.reasons || []).join(", "))}">${o.pending_recheck && !manual && !actionable ? "čaká na re-check" : "cenová anomália"}</span>` : ""}
-        ${typeof PrepPanel !== "undefined" ? PrepPanel.renderReturnBadge(o, n) : ""}
-        <span class="conf ${confCls}" title="${esc(confTitle)}">istota <b>${score === null ? "–" : esc(score)}</b> %</span></div>
-      ${typeof PrepPanel !== "undefined" ? PrepPanel.renderFeasibilityStrip(o, a, n) + PrepPanel.renderActionableWindow(o, a, n) : ""}
+  const liveProofUntil = proofUntil !== null && Number.isFinite(proofUntil) && proofUntil > n ? Number(proofUntil) : null;
+  return `<div class="opp ${o.state}" data-opp-key="${esc(o.key)}" ${liveProofUntil !== null ? `data-proof-until="${liveProofUntil}" data-action-until="${actionUntil !== null ? Number(actionUntil) : ""}"` : ""}>
+      <div class="opp-h">
+        <span class="pct">${fmtN2(displayProfit)} %</span>
+        <div class="opp-head-main">
+          <div class="opp-title-line">
+            <span class="t">${o.live ? '<span class="live-b">LIVE</span> ' : ""}${esc(ev.home)} – ${esc(ev.away)}</span>
+            ${typeof PrepPanel !== "undefined" ? PrepPanel.renderReturnBadge(o, n) : ""}
+          </div>
+          <div class="s">${esc(sportName(ev.sport))} · ${esc(ev.league)} · ${o.live ? esc(ev.score || "") : esc(fmtFull(ev.start))} · trh <b>${esc(o.label)}</b>${o.live ? ' · <span class="dim">LIVE – manuálne overenie sa neponúka</span>' : ""}</div>
+        </div>
+        <div class="opp-head-tags">
+          ${manual ? '<span class="tag warn">Kurzy preverené · iba ručná kontrola</span>' : rvTag}
+          ${pairRisk.blocks.length ? '<span class="tag bad">pár blokovaný pravidlom</span>' : pairRisk.warnings.length ? '<span class="tag warn">rizikový pár · bez online storna</span>' : ""}
+          ${latEval.level === "hard_warn" ? `<span class="tag bad">latencia &gt;${esc(latEval.warning.threshold_sec)} s</span>` : latEval.level === "soft_warn" ? `<span class="tag warn">latencia &gt;${esc(latEval.warning.threshold_sec)} s</span>` : ""}
+          ${stale ? '<span class="tag stale">hľadanie zastavené</span>' : ""}
+          ${prov ? `<span class="tag warn" title="Diagnostický riadok – pár nie je potvrdený overeným resolverom.">diagnostické</span>` : ""}
+          ${o.high_roi_review ? `<span class="tag warn" title="ROI ≥ 20 %: automaticky zaradené do Review Queue s vynútenou revalidáciou.">ROI ≥ 20 % · review</span>` : ""}
+          ${o.anomalies && o.anomalies.has_anomaly ? `<span class="tag warn" title="Cenová anomália vyžaduje čerstvé overenie: ${esc((o.anomalies.reasons || []).join(", "))}">${o.pending_recheck && !manual && !actionable ? "čaká na re-check" : "cenová anomália"}</span>` : ""}
+          <span class="conf ${confCls}" title="${esc(confTitle)}">istota <b>${score === null ? "–" : esc(score)}</b> %</span>
+        </div>
+      </div>
+      ${typeof PrepPanel !== "undefined" ? PrepPanel.renderActionableWindow(o, a, n) + PrepPanel.renderFeasibilityStrip(o, a, n) : ""}
+      <div class="opp-proof-bar">${settBanner}</div>
+      ${stornoBarHtml}
       ${allocSummary}
       ${policySignalsHtml}
-      ${!isLive && o.state === 'active' && a.execution && a.running && !S.arbPollErr && !expiredCard && settStatus !== 'incompatible' ? `<div class="note">${Assisted.ordered(o.legs).map(l => `<b>${esc(l.bookmaker)} · ${esc(l.instruction)}</b> ${esc(l.storno)}`).join('<br>')}
-        ${Assisted.hours(a.execution,n) ? '' : '<br>Mimo hodín podávania — nepodávať.'}
-        ${showStakes && o.legs.length === 2 && o.legs[0].bookmaker !== o.legs[1].bookmaker ? `<button class="btn" data-calc="${esc(o.key)}">Prepočítať celé eurá</button>` : ''}</div>` : ''}
-      <table class="tbl arb-legs"><tr><th>Výsledok</th><th>Stávkovka</th><th>Trh › výber</th><th class="num">Kurz</th><th class="num">Vklad</th><th class="num">Výplata</th><th>Vek kurzu</th><th>Akcia</th></tr>${legRows}</table>${prelimFoot}
+      <table class="tbl arb-legs"><thead><tr><th>Výsledok</th><th>Stávkovka</th><th>Trh › výber</th><th class="num">Kurz</th><th class="num">Vklad</th><th class="num">Výplata</th><th>Vek kurzu</th><th>Akcia</th></tr></thead><tbody>${legRows}</tbody></table>${prelimFoot}
       ${hasEventLink ? '<div class="note event-note">„Otvoriť“ zobrazí iba zápas. Pred podaním skontroluj výber, kurz a vklad aj po prihlásení.</div>' : ""}
-      ${statesTable}
-      ${mcf ? `<details class="conf-d" data-panel="conf"${opened && (opened.has(`${o.key}\0conf`) || opened.has(o.key)) ? " open" : ""}><summary>istota párovania <b class="mono">${score === null ? "–" : esc(score)} %</b> · ${pairs.length} ${pairs.length === 1 ? "dvojica dôkazov" : "dvojíc dôkazov"}${prov ? " · diagnostické" : ""}</summary>
-        <p class="note" style="margin:4px 0 6px">100 % = aktuálne overená identita zápasu. Nižšie skóre je iba diagnostické hodnotenie dôkazov, nie nameraná pravdepodobnosť, čerstvosť kurzu ani povolenie stávky.</p>
-        ${pairs.length && !demoted ? `<table class="tbl"><tr><th>Natívny zápas A</th><th>Natívny zápas B</th><th class="num">Skóre</th><th>Orientácia</th><th class="num">Domáci</th><th class="num">Hostia</th><th class="num">Výkop</th><th>Dôkazy</th><th>Chýba</th></tr>${pairs.map(pairRow).join("")}</table>` : '<span class="dim">Žiadna aktuálna dvojica dôkazov.</span>'}</details>` : ""}
-        ${rv.timings?.total_ms != null ? `<span class="dim">Front ${fmtN2(rv.timings.queue_wait_ms,0)} ms · zberače ${fmtN2(rv.timings.collector_roundtrip_ms,0)} ms · spolu ${fmtN2(rv.timings.total_ms,0)} ms</span>` : ""}
-        <div class="opp-f">
+      <div class="opp-f">
         ${!isLive && o.state === "active" && typeof PrepPanel !== "undefined" ? `<button type="button" class="btn primary" data-open-prep="${esc(o.key)}" title="Otvoriť jednotný panel prípravy arbitráže pre všetky nohy">Pripraviť arbitráž</button>` : ""}
-        ${!isLive && (manual || actionable) && o.legs.length === 2 && imEpisodeOf(o) ? `<button class="btn primary" data-pair="${esc(JSON.stringify({mode:"MANUAL",key:o.key,episode:imEpisodeOf(o),until:proofUntil,legs:pairLegs(o)}))}" title="Iba okná s kontrolnými kartami, bez zmeny tiketu a bez podania">Otvoriť obe nohy naraz</button>` : ""}
-        ${rv.completed_at ? `<span class="dim">${rvStatus === "invalidated" ? "overenie zlyhalo" : estimated ? "odhad z" : rvStatus === "confirmed" ? "overené" : "pokus o overenie"} ${esc(fmtFull(+rv.completed_at))}</span>` : ""}
+        ${!isLive && (manual || actionable) && o.legs.length === 2 && imEpisodeOf(o) ? `<button type="button" class="btn" data-pair="${esc(JSON.stringify({mode:"MANUAL",key:o.key,episode:imEpisodeOf(o),until:proofUntil,legs:pairLegs(o)}))}" title="Iba okná s kontrolnými kartami, bez zmeny tiketu a bez podania">Otvoriť obe nohy naraz</button>` : ""}
+        ${(!isLive && actionable && (() => { try { return document.querySelector('meta[name="surebet-bettracker"]')?.content === "enabled"; } catch { return false; } })()) ? `<a class="btn btn-accent-ghost" href="/operator/bettracker/#bt=${enc(JSON.stringify({ key: o.key, inspector_since: imEpisodeOf(o) ?? o.first_seen ?? null, legs: (o.legs || []).map((x) => [x.bookmaker, x.source, x.fixture, x.market_id, x.selection_id, x.outcome, x.price, x.event_name, x.market_name, x.selection_name, x.native_start, x.native_competition]) }))}" title="Prenesie verejnú ponuku ako nedôveryhodný návrh do BetTrackera. Nič sa ešte nevyhodnotí ani nezapíše.">Skontrolovať vklady</a>` : ""}
+        ${isLive ? "" : `<button type="button" class="btn" data-reval-opp="${esc(o.key)}" ${rvStatus === "refreshing" ? "disabled" : ""} title="Okamžite vyžiadať čerstvé potvrdenie kurzov dotknutých trhov">Overiť kurzy</button>`}
+        ${rv.completed_at ? `<span class="dim opp-rv-meta">${rvStatus === "invalidated" ? "overenie zlyhalo" : estimated ? "odhad z" : rvStatus === "confirmed" ? "overené" : "pokus o overenie"} ${esc(fmtFull(+rv.completed_at))}${rv.timings?.total_ms != null ? ` · ${fmtN2(rv.timings.total_ms,0)} ms` : ""}</span>` : (rv.timings?.total_ms != null ? `<span class="dim opp-rv-meta">Front ${fmtN2(rv.timings.queue_wait_ms,0)} ms · zberače ${fmtN2(rv.timings.collector_roundtrip_ms,0)} ms · spolu ${fmtN2(rv.timings.total_ms,0)} ms</span>` : "")}
         <span class="spacer"></span>
-        ${(!isLive && actionable && (() => { try { return document.querySelector('meta[name="surebet-bettracker"]')?.content === "enabled"; } catch { return false; } })()) ? `<a class="btn primary" href="/operator/bettracker/#bt=${enc(JSON.stringify({ key: o.key, inspector_since: imEpisodeOf(o) ?? o.first_seen ?? null, legs: (o.legs || []).map((x) => [x.bookmaker, x.source, x.fixture, x.market_id, x.selection_id, x.outcome, x.price, x.event_name, x.market_name, x.selection_name, x.native_start, x.native_competition]) }))}" title="Prenesie verejnú ponuku ako nedôveryhodný návrh do BetTrackera. Nič sa ešte nevyhodnotí ani nezapíše.">Skontrolovať vklady</a>` : ""}
-        ${isLive ? "" : `<button class="btn" data-reval-opp="${esc(o.key)}" ${rvStatus === "refreshing" ? "disabled" : ""} title="Okamžite vyžiadať čerstvé potvrdenie kurzov dotknutých trhov">Overiť kurzy</button>`}
-        <button class="btn" data-incorrect-match="${esc(o.key)}" title="Nahlásiť chybnú zhodu zápasu do Review Queue a zabrániť opätovnému spárovaniu">Blokovať chybné párovanie…</button></div>
-        ${!isLive && imEpisodeOf(o) ? feedbackControls({key:o.key, episode_since:imEpisodeOf(o)}) : ""}</div>`;
+        <button type="button" class="btn btn-ghost" data-incorrect-match="${esc(o.key)}" title="Nahlásiť chybnú zhodu zápasu do Review Queue a zabrániť opätovnému spárovaniu">Blokovať chybné párovanie…</button>
+      </div>
+      ${detailsStripHtml}
+    </div>`;
 }
 // ------------------------------------------------------------------ história epizód (len na čítanie)
 // Skupina = stabilná príležitosť (group_key). Epizódy sa nikdy nemiešajú s aktívnym stavom:
@@ -4500,6 +4957,9 @@ document.addEventListener("click", async e => {
       ...request,
       allow_profile_empty_slip_click: globalThis.PrepPanel?.allowProfileEmptySlipClick?.(pairBooks) ?? false,
     };
+    if (globalThis.PrepPanel?.allowStakeInputPrefill?.(pairBooks) === true) {
+      pairPayload.prefill_stake_input = true;
+    }
     try {
       const {status, data} = await post("http://127.0.0.1:18791/hud-pair", pairPayload);
       if (typeof PrepPanel !== "undefined") {
@@ -4600,7 +5060,10 @@ document.addEventListener("click", async e => {
     const slipBook = slipReq?.legs?.[slipReq.index]?.[0] || "";
     const reqBody = hud
       ? { ...slipReq, allow_profile_empty_slip_click: globalThis.PrepPanel?.allowProfileEmptySlipClick?.(slipBook) ?? false }
-      : slipReq;
+      : { ...slipReq };
+    if (globalThis.PrepPanel?.allowStakeInputPrefill?.(slipBook) === true) {
+      reqBody.prefill_stake_input = true;
+    }
     try {
       const {status, data} = await post(`http://127.0.0.1:18791/${hud ? "hud" : "prefill"}`, reqBody);
       if (typeof PrepPanel !== "undefined") {
@@ -4805,10 +5268,19 @@ document.addEventListener("click", async e => {
     }
   }
 }, true);
+const tickedExpiredProofs = new Set();
 function tick() {
   const n = now();
   if (S.arb) $('#manual-calc')?.refresh?.(S.arb,n);
-  if ($$("[data-proof-until]").some(el => !(+el.dataset.proofUntil > n))) renderArbList();
+  const expiredProofs = $$("[data-proof-until]").filter((el) => {
+    const pu = +(el.dataset?.proofUntil ?? el.getAttribute?.("data-proof-until"));
+    if (!Number.isFinite(pu) || pu > n) return false;
+    const sig = `${el.dataset?.oppKey || el.getAttribute?.("data-opp-key") || ""}|${pu}`;
+    if (tickedExpiredProofs.has(sig)) return false;
+    tickedExpiredProofs.add(sig);
+    return true;
+  });
+  if (expiredProofs.length) renderArbList();
   globalThis.PrepPanel?.tick?.(n);
   for (const el of $$("[data-ago]")) el.textContent = ago(n - +el.dataset.ago);
   for (const el of $$("[data-quote-ts]")) el.textContent = ago(Math.max(0, n - +el.dataset.quoteTs)); // dynamický vek: now − confirmed_at

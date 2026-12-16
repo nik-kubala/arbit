@@ -7,6 +7,7 @@
   const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ESC_MAP[c]);
 
   const EMPTY_SLIP_PREF_KEY = "surebet.inspector.allow_profile_empty_slip_click";
+  const STAKE_INPUT_PREF_KEY = "surebet.inspector.prefill_stake_input";
   const TELEMETRY_ALLOWLIST = [
     "event_kind", "bookmaker", "sport", "market_family", "opportunity_key",
     "group_key", "episode_since", "duration_ms", "expected_odds", "observed_odds",
@@ -119,6 +120,63 @@
     open_only: "Iba otvorenie",
     unsupported: "Nepodporované",
   };
+  const TRANSPORT_SK = {
+    direct_url_dom: "Priamy odkaz + DOM",
+    direct_url_only: "Iba priamy odkaz",
+    guest_search_dom: "Vyhľadanie + DOM",
+    iframe_cdp_dom: "Iframe CDP + DOM",
+    manual: "Ručne",
+  };
+  const STAKE_SKIP_REASON_SK = {
+    disabled: "vypnuté (opt-in)",
+    not_added: "výber nebol pridaný na tiket",
+    manual_review: "iba ručná kontrola",
+    unverified: "neoverená príležitosť",
+    aborted_multi_leg: "zrušené — na tikete je viac nôh",
+    aborted_odds_drift: "zrušené — kurz sa zmenil",
+    input_not_editable: "pole vkladu nie je upraviteľné",
+    readback_mismatch: "zrušené — nezhoda prečítaného vkladu",
+    payout_mismatch: "zrušené — nezhoda výplaty",
+    iframe_not_found: "iframe sa nenašiel",
+    iframe_ambiguous: "nejednoznačný iframe",
+    selectors_unverified: "neoverené selektory vkladu",
+  };
+  function transportLabel(t) {
+    if (!t) return "–";
+    return TRANSPORT_SK[String(t)] || String(t);
+  }
+  function sanitizeOriginOnly(raw) {
+    if (typeof raw !== "string" || !raw.trim()) return null;
+    try {
+      const u = new URL(raw.trim());
+      if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+      return u.origin;
+    } catch {
+      return null;
+    }
+  }
+  function normalizeStakePrefillInfo(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const num = (v) => (v != null && Number.isFinite(Number(v)) ? Number(v) : null);
+    return {
+      attempted: Boolean(raw.attempted),
+      filled: Boolean(raw.filled),
+      plannedStakeEur: num(raw.planned_stake_eur),
+      readbackStakeEur: num(raw.readback_stake_eur),
+      observedOdds: num(raw.observed_odds),
+      payoutReadback: num(raw.payout_readback),
+      payoutVerified: raw.payout_verified === true ? true : (raw.payout_verified === false ? false : null),
+      slipCount: num(raw.slip_count),
+      worstNetCents: num(raw.worst_net_cents),
+      skippedReason: typeof raw.skipped_reason === "string" && raw.skipped_reason ? raw.skipped_reason : null,
+    };
+  }
+  function normalizeIframeTargetInfo(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const origin = sanitizeOriginOnly(raw.origin);
+    if (!origin && raw.attached === undefined) return null;
+    return { origin, attached: Boolean(raw.attached) };
+  }
 
   function translateBlocker(code) {
     if (!code) return "";
@@ -191,7 +249,23 @@
     Synottip: ["SYNOTtip", /^https:\/\/sport\.synottip\.sk\/zapas\/([1-9]\d*)cxx\d+$/],
     Stake: ["Stake", /^https:\/\/stake\.com\/sports\/(?:[a-z0-9_-]+\/){3}[a-z0-9_-]+$/],
     TipsportSK: ["Tipsport", /^https:\/\/www\.tipsport\.sk\/kurzy\/zapas\/[a-z0-9-]+\/([1-9]\d*)$/],
+    MonacoBetSK: ["MonacoBet", /^https:\/\/kurzy\.monacobet\.sk\/kurzy$/],
   };
+
+  function isValidMonacoBetLeg(l) {
+    if (!l || l.bookmaker !== "MonacoBetSK") return false;
+    const posInt = (v) => typeof v === "string" && /^[1-9]\d*$/.test(v);
+    if (!posInt(l.fixture) || !posInt(l.type_id) || !posInt(l.selection_id)) return false;
+    const mid = typeof l.market_id === "string" ? l.market_id : "";
+    if (!/^[1-9]\d*:.+$/.test(mid) || !mid.startsWith(`${l.type_id}:`)) return false;
+    const nonEmpty = (v) => typeof v === "string" && v.trim().length > 0;
+    if (!nonEmpty(l.market_name) || !nonEmpty(l.selection_name) || !nonEmpty(l.native_competition)) return false;
+    const teams = typeof l.event_name === "string"
+      ? l.event_name.split(/\s+[–-]\s+/).map((x) => x.trim())
+      : null;
+    if (!teams || teams.length !== 2 || !teams.every(Boolean) || teams[0] === teams[1]) return false;
+    return true;
+  }
 
   function validatedEventUrl(l) {
     if (!l || !l.deep_link) return null;
@@ -394,6 +468,7 @@
       familyFilter: "",
     },
     allowEmptySlipPref: false,
+    allowStakeInputPref: false,
     prep: {
       open: false,
       oppKey: null,
@@ -412,6 +487,9 @@
       busy: false,
       lastPrepStats: null,
       oppSnapshot: null,
+      lastLifecycleSig: "",
+      lastCalcSig: "",
+      lastHeaderSig: "",
     },
   };
 
@@ -428,7 +506,21 @@
       localStorage.setItem(EMPTY_SLIP_PREF_KEY, state.allowEmptySlipPref ? "1" : "0");
     } catch { /* ignore */ }
   }
+  function loadStakeInputPref() {
+    try {
+      state.allowStakeInputPref = localStorage.getItem(STAKE_INPUT_PREF_KEY) === "1";
+    } catch {
+      state.allowStakeInputPref = false;
+    }
+  }
+  function saveStakeInputPref(val) {
+    state.allowStakeInputPref = Boolean(val);
+    try {
+      localStorage.setItem(STAKE_INPUT_PREF_KEY, state.allowStakeInputPref ? "1" : "0");
+    } catch { /* ignore */ }
+  }
   loadEmptySlipPref();
+  loadStakeInputPref();
 
   function helperSupportsEmptySlipClick(bookmakers) {
     const st = state.helper.status;
@@ -447,6 +539,25 @@
   function allowProfileEmptySlipClick(bookmakers) {
     // Predvolene VŽDY false; aktívne iba pri explicitnom súhlase operátora A podpore zo /status (empty_slip_guard === true).
     return Boolean(state.allowEmptySlipPref && helperSupportsEmptySlipClick(bookmakers));
+  }
+
+  function helperSupportsStakeInputPrefill(bookmakers) {
+    const st = state.helper.status;
+    if (!state.helper.reachable || !st || st.stake_input_guard !== true) return false;
+    const sup = st.stake_input_prefill_supported;
+    if (sup === true) return true;
+    if (sup && typeof sup === "object") {
+      const list = Array.isArray(bookmakers) ? bookmakers.filter(Boolean)
+        : (typeof bookmakers === "string" && bookmakers ? [bookmakers] : null);
+      if (list && list.length) return list.every((bk) => Boolean(sup[bk]));
+      return Object.values(sup).some(Boolean);
+    }
+    return false;
+  }
+
+  function allowStakeInputPrefill(bookmakers) {
+    // Predvolene VŽDY false; aktívne iba pri explicitnom súhlase operátora A podpore zo /status (stake_input_guard === true).
+    return Boolean(state.allowStakeInputPref && helperSupportsStakeInputPrefill(bookmakers));
   }
 
   function supportsMatrixPick(l, o, url) {
@@ -480,6 +591,9 @@
       const mid = String(l.market_id || "");
       const fidPrefix = `${l.fixture}:mkt`;
       return Boolean(l.fixture && mid.startsWith(fidPrefix) && /^\d+$/.test(mid.slice(fidPrefix.length)));
+    }
+    if (l.bookmaker === "MonacoBetSK") {
+      return isValidMonacoBetLeg(l);
     }
     return null;
   }
@@ -590,6 +704,16 @@
     for (const tag of document.querySelectorAll("[data-optin-empty-slip-status]")) {
       tag.className = `tag ${supported ? "ok" : "stale"}`;
       tag.textContent = supported ? "podporované pomocníkom" : "pomocník nepodporuje / stráž prázdneho tiketu vypnutá";
+    }
+    const stakeSupported = helperSupportsStakeInputPrefill();
+    const stakeChecked = allowStakeInputPrefill();
+    for (const chk of document.querySelectorAll("[data-optin-stake-input]")) {
+      chk.disabled = !stakeSupported;
+      chk.checked = stakeChecked;
+    }
+    for (const tag of document.querySelectorAll("[data-optin-stake-input-status]")) {
+      tag.className = `tag ${stakeSupported ? "ok" : "stale"}`;
+      tag.textContent = stakeSupported ? "podporované pomocníkom" : "pomocník nepodporuje / stráž vkladu vypnutá";
     }
   }
 
@@ -1172,6 +1296,9 @@
     p.error = "";
     p.busy = false;
     p.oppSnapshot = o;
+    p.lastLifecycleSig = "";
+    p.lastCalcSig = "";
+    p.lastHeaderSig = "";
 
     renderPrepPanelFull();
 
@@ -1265,8 +1392,39 @@
       ${cap(s.prefill, "Predvyplniť")}
       ${cap(s.hud_verify, "HUD")}
       ${cap(s.profile_empty_slip_click && allowProfileEmptySlipClick(s.bookmaker), "Prázdny tiket")}
+      ${cap(s.stake_input_prefill && allowStakeInputPrefill(s.bookmaker), "Predvyplniť vklad")}
+      ${s.transport ? `<span class="tag" title="Transport">${esc(transportLabel(s.transport))}</span>` : ""}
       ${s.last_verified ? `<span class="dim mono">overené ${esc(s.last_verified)}</span>` : '<span class="dim">neoverené</span>'}
     </div>`;
+  }
+
+  function renderAttemptExtrasHtml(att) {
+    if (!att) return "";
+    const badges = [];
+    const sp = att.stakePrefill;
+    if (sp) {
+      if (sp.filled) {
+        const rb = sp.readbackStakeEur != null ? `${fmtDecimalSk(sp.readbackStakeEur, 0)} €` : (sp.plannedStakeEur != null ? `${fmtDecimalSk(sp.plannedStakeEur, 0)} €` : "");
+        const plan = sp.plannedStakeEur != null && sp.readbackStakeEur != null && sp.plannedStakeEur !== sp.readbackStakeEur
+          ? ` (plán ${fmtDecimalSk(sp.plannedStakeEur, 0)} €)` : "";
+        const pay = sp.payoutVerified === true ? " · výplata overená" : (sp.payoutVerified === false ? " · výplata neoverená" : "");
+        badges.push(`<span class="tag ok" data-pp-stake-prefill="filled">Vklad predvyplnený${rb ? `: ${esc(rb)}` : ""}${esc(plan)}${esc(pay)}</span>`);
+      } else if (sp.skippedReason) {
+        const reasonSk = STAKE_SKIP_REASON_SK[sp.skippedReason] || sp.skippedReason;
+        const plan = sp.plannedStakeEur != null ? ` (plán ${fmtDecimalSk(sp.plannedStakeEur, 0)} €)` : "";
+        const cls = sp.skippedReason === "disabled" ? "stale" : "warn";
+        badges.push(`<span class="tag ${cls}" data-pp-stake-prefill="skipped">Vklad nevpísaný: ${esc(reasonSk)}${esc(plan)}</span>`);
+      } else if (sp.attempted) {
+        const plan = sp.plannedStakeEur != null ? ` (plán ${fmtDecimalSk(sp.plannedStakeEur, 0)} €)` : "";
+        badges.push(`<span class="tag stale" data-pp-stake-prefill="attempted">Vklad nevpísaný${esc(plan)}</span>`);
+      }
+    }
+    const ifr = att.iframeTarget;
+    if (ifr) {
+      const origTxt = ifr.origin ? ` ${esc(ifr.origin)}` : "";
+      badges.push(`<span class="tag ${ifr.attached ? "ok" : "warn"}" data-pp-iframe-target>Iframe${origTxt} · ${ifr.attached ? "pripojený" : "nepripojený"}</span>`);
+    }
+    return badges.length ? `<div class="pp-attempt-extras">${badges.join("")}</div>` : "";
   }
 
   function renderPrepCalculatorHtml(o, a, n) {
@@ -1443,7 +1601,7 @@
         ${hasHudCap ? `<button type="button" class="btn" data-pp-action="hud" data-pp-leg-idx="${pos}" ${!isActionable || state.prep.busy ? "disabled" : ""} title="Kontrola v trvalom profile bez podania stávky">Kontrola v profile (HUD)</button>` : ""}
         ${hasPrefillCap ? `<button type="button" class="btn" data-pp-action="prefill" data-pp-leg-idx="${pos}" ${!isActionable || state.prep.busy ? "disabled" : ""} title="Otvoriť samostatné hosťovské okno s prázdnym tiketom">Predvyplniť ako hosť</button>` : ""}
       </div>
-      ${leg.lastAttempt ? `<div class="pp-attempt-note ${leg.lastAttempt.ok ? "info" : "warn"}">${esc(leg.lastAttempt.text)}</div>` : ""}
+      ${leg.lastAttempt ? `<div class="pp-attempt-note ${leg.lastAttempt.ok ? "info" : "warn"}"><div>${esc(leg.lastAttempt.text)}</div>${renderAttemptExtrasHtml(leg.lastAttempt)}</div>` : ""}
     </article>`;
   }
 
@@ -1462,6 +1620,26 @@
     const elapsed = p.prepStartedAt ? Math.max(0, Math.round(n - p.prepStartedAt)) : 0;
     const hm = helperSummaryModel();
 
+    const sig = [
+      validUntil ?? "",
+      policySec,
+      cd.remSec === 0 ? "1" : "0",
+      ps.insufficient ? "1" : "0",
+      ps.sampleCount,
+      ps.minReq,
+      ps.medianSec ?? "",
+      hm.cls,
+      hm.shortText,
+    ].join("|");
+    const cdEl = hdrMeta.querySelector?.("[data-pp-countdown]");
+    const elpEl = hdrMeta.querySelector?.("[data-pp-elapsed]");
+    if (p.lastHeaderSig === sig && cdEl && elpEl) {
+      cdEl.textContent = `Platnosť potvrdenia: ${cd.text}`;
+      cdEl.className = `tag ${cd.cls} mono`;
+      elpEl.textContent = `Čas v paneli: ${elapsed} s`;
+      return;
+    }
+    p.lastHeaderSig = sig;
     hdrMeta.innerHTML = `<div class="pp-meta-strip">
       <span class="tag ${cd.cls} mono" data-pp-countdown data-aw-until="${validUntil ?? ""}" data-aw-policy="${policySec}">Platnosť potvrdenia: ${esc(cd.text)}</span>
       <span class="tag ${ps.insufficient ? "stale" : "ok"}">${ps.insufficient ? `Medián prípravy: Nedostatok meraní (n=${ps.sampleCount}/${ps.minReq})` : `Medián prípravy: ${fmtDecimalSk(ps.medianSec, 1)} s (n=${ps.sampleCount})`}</span>
@@ -1487,7 +1665,11 @@
     const title = `${ev.home || "?"} – ${ev.away || "?"}`;
     const isActionable = isRealizableLive(o, a, n);
     const emptySlipOn = allowProfileEmptySlipClick();
+    const stakeInputOn = allowStakeInputPrefill();
 
+    p.lastHeaderSig = "";
+    p.lastLifecycleSig = "";
+    p.lastCalcSig = "";
     overlay.className = "pp-overlay";
     overlay.innerHTML = `<div class="pp-backdrop" data-pp-close></div>
       <div class="pp-drawer" role="dialog" aria-modal="true" aria-labelledby="pp-title">
@@ -1515,7 +1697,7 @@
                 <button type="button" class="btn" id="pp-open-matrix">Matica podpory</button>
               </div>
             </div>
-            <div class="note" style="margin-bottom:8px">Postupuj v poradí storno priority. Prázdny tiket v profile (opt-in): <b>${emptySlipOn ? "ZAPNUTÉ" : "VYPNUTÉ"}</b>. Nikdy sa nepodáva automaticky.</div>
+            <div class="note" style="margin-bottom:8px">Postupuj v poradí storno priority. Prázdny tiket v profile (opt-in): <b>${emptySlipOn ? "ZAPNUTÉ" : "VYPNUTÉ"}</b> · Predvyplnenie vkladu (opt-in): <b>${stakeInputOn ? "ZAPNUTÉ" : "VYPNUTÉ"}</b>. Nikdy sa nepodáva automaticky.</div>
             <div class="pp-legs-list" id="pp-legs-list">
               ${p.legs.map((l, idx) => renderPrepLegCard(l, idx, o, a, n)).join("")}
             </div>
@@ -1527,22 +1709,60 @@
       </div>`;
     renderPrepPanelHeaderMeta();
     wirePrepPanelEvents();
-    refreshPrepCalcAndLifecycle();
+    refreshPrepCalcAndLifecycle({ force: true });
   }
 
-  function refreshPrepCalcAndLifecycle() {
+  function lifecycleRenderSig() {
+    const p = state.prep;
+    const totalChecks = p.legs.length * 3;
+    const doneChecks = p.legs.reduce((acc, l) => acc + (l.matchOpened ? 1 : 0) + (l.marketConfirmed ? 1 : 0) + (l.selectionConfirmed ? 1 : 0), 0);
+    return [
+      p.oppKey || "",
+      p.stage || "",
+      p.busy ? "1" : "0",
+      p.acceptedConfirmChecked ? "1" : "0",
+      doneChecks,
+      totalChecks,
+      p.prepDurationSec == null ? "" : String(p.prepDurationSec),
+    ].join("|");
+  }
+
+  function calcRenderSig(o, a, n) {
+    const p = state.prep;
+    const pol = calcPolicyFor(a);
+    const expired = isVerificationExpiredLive(o, a, n);
+    const realizable = isRealizableLive(o, a, n);
+    return [
+      p.oppKey || "",
+      expired ? "1" : "0",
+      realizable ? "1" : "0",
+      pol?.stake ?? "",
+      pol?.leg_limit ?? "",
+      ...p.legs.map((l) => `${l.bookmaker}:${l.livePrice ?? ""}:${l.stakeCents}:${l.accepted ? 1 : 0}`),
+    ].join("|");
+  }
+
+  function refreshPrepCalcAndLifecycle(opts = {}) {
     const p = state.prep;
     if (!p.open) return;
+    const force = Boolean(opts.force);
     const o = currentPrepOpp();
     const a = currentArbState();
     const n = currentNow();
     const calcSlot = document.querySelector("#pp-calc-slot");
     if (calcSlot && o) {
       const activeAttr = document.activeElement?.getAttribute?.("data-pp-stake");
+      const activeId = document.activeElement?.id || "";
+      const cSig = calcRenderSig(o, a, n);
+      const calcEmpty = !(calcSlot.children && calcSlot.children.length);
       if (activeAttr == null) {
-        calcSlot.innerHTML = renderPrepCalculatorHtml(o, a, n);
-        wirePrepCalcEvents();
+        if (force || calcEmpty || (activeId !== "pp-calc-mode" && cSig !== p.lastCalcSig)) {
+          calcSlot.innerHTML = renderPrepCalculatorHtml(o, a, n);
+          p.lastCalcSig = cSig;
+          wirePrepCalcEvents();
+        }
       } else {
+        p.lastCalcSig = cSig;
         // Iba aktualizuj výsledkové polia a neaktívny input, nech fokus ostane stabilný.
         const calc = globalThis.SurebetExecution?.calc;
         if (calc && p.legs.length === 2) {
@@ -1597,8 +1817,13 @@
     }
     const lcSlot = document.querySelector("#pp-lifecycle-slot");
     if (lcSlot) {
-      lcSlot.innerHTML = renderPrepLifecycleHtml();
-      wirePrepLifecycleEvents();
+      const lcSig = lifecycleRenderSig();
+      const lcEmpty = !(lcSlot.children && lcSlot.children.length);
+      if (force || lcEmpty || lcSig !== p.lastLifecycleSig) {
+        lcSlot.innerHTML = renderPrepLifecycleHtml();
+        p.lastLifecycleSig = lcSig;
+        wirePrepLifecycleEvents();
+      }
     }
   }
 
@@ -1832,6 +2057,9 @@
         if (action === "hud") {
           payload.allow_profile_empty_slip_click = allowProfileEmptySlipClick(leg.bookmaker);
         }
+        if (allowStakeInputPrefill(leg.bookmaker) === true) {
+          payload.prefill_stake_input = true;
+        }
       } else if (action === "hud-pair") {
         const until = effectiveValidUntil(o);
         if (until === null || !Number.isFinite(until) || until <= n) {
@@ -1840,14 +2068,18 @@
           renderPrepPanelFull();
           return;
         }
+        const pairBooks = p.legs.map((l) => l.bookmaker);
         payload = {
           mode: "MANUAL",
           key: o.key,
           episode: p.episodeSince,
           until,
           legs: b && typeof b.pairLegs === "function" ? b.pairLegs(o) : [],
-          allow_profile_empty_slip_click: allowProfileEmptySlipClick(p.legs.map((l) => l.bookmaker)),
+          allow_profile_empty_slip_click: allowProfileEmptySlipClick(pairBooks),
         };
+        if (allowStakeInputPrefill(pairBooks) === true) {
+          payload.prefill_stake_input = true;
+        }
       }
 
       const res = await apiPostJson(url, payload, 15000);
@@ -1868,9 +2100,28 @@
         leg.lastAttempt = {
           ok: Boolean(res.ok),
           text: `${prefix}${d.message || (res.ok ? "Dokončené — skontroluj okno stávkovky." : `Chyba HTTP ${res.status}`)}`,
+          stakePrefill: normalizeStakePrefillInfo(d.stake_prefill),
+          iframeTarget: normalizeIframeTargetInfo(d.iframe_target),
         };
       } else {
         p.notice = d.message || (res.ok ? "Obe nohy otvorené na ručnú kontrolu." : `Chyba HTTP ${res.status}`);
+        if (Array.isArray(d.legs)) {
+          for (const respLeg of d.legs) {
+            if (!respLeg || typeof respLeg !== "object") continue;
+            const targetLeg = p.legs.find((x) => x.bookmaker === respLeg.bookmaker);
+            if (!targetLeg) continue;
+            const spInfo = normalizeStakePrefillInfo(respLeg.stake_prefill);
+            const ifrInfo = normalizeIframeTargetInfo(respLeg.iframe_target);
+            if (spInfo || ifrInfo || respLeg.message) {
+              targetLeg.lastAttempt = {
+                ok: Boolean(res.ok && respLeg.ok !== false),
+                text: respLeg.message || targetLeg.lastAttempt?.text || (res.ok ? "HUD otvorený." : `Chyba HTTP ${res.status}`),
+                stakePrefill: spInfo,
+                iframeTarget: ifrInfo,
+              };
+            }
+          }
+        }
       }
 
       await logTelemetry({
@@ -2058,6 +2309,7 @@
     const guestCnt = Number(st.open_guest_windows || 0);
     const guestWarn = Boolean(h.reachable && (st.open_guest_window_warning || guestCnt > 0));
     const emptySlipCap = helperSupportsEmptySlipClick();
+    const stakeInputCap = helperSupportsStakeInputPrefill();
     const activeBooks = Array.isArray(st.active_books) && st.active_books.length ? st.active_books.map(bookLabel).join(", ") : "žiadne";
 
     return `<div class="sm-health-card" data-helper-health-panel>
@@ -2106,6 +2358,13 @@
         </label>
         <span class="tag ${emptySlipCap ? "ok" : "stale"}" data-optin-empty-slip-status>${emptySlipCap ? "podporované pomocníkom" : "pomocník nepodporuje / stráž prázdneho tiketu vypnutá"}</span>
       </div>
+      <div class="sm-optin-row">
+        <label class="chk">
+          <input type="checkbox" id="sm-optin-stake-input" data-optin-stake-input ${allowStakeInputPrefill() ? "checked" : ""} ${stakeInputCap ? "" : "disabled"}>
+          <span>Povoliť predvyplnenie poľa vkladu (<code>prefill_stake_input</code>, predvolene VYPNUTÉ) — vpíše len celé eurá do poľa vkladu IBA na overenom prázdnom/jednonohovom tikete a nikdy nepodáva tiket.</span>
+        </label>
+        <span class="tag ${stakeInputCap ? "ok" : "stale"}" data-optin-stake-input-status>${stakeInputCap ? "podporované pomocníkom" : "pomocník nepodporuje / stráž vkladu vypnutá"}</span>
+      </div>
     </div>`;
   }
 
@@ -2147,7 +2406,7 @@
           <thead>
             <tr>
               <th>Stávkovka</th><th>Šport</th><th>Rodina trhu</th>
-              <th>Otvoriť</th><th>Predvyplniť</th><th>HUD</th><th>Prázdny tiket</th>
+              <th>Otvoriť</th><th>Predvyplniť</th><th>HUD</th><th>Prázdny tiket</th><th>Vklad (€)</th><th>Transport</th>
               <th>Posledné overenie</th><th>Poznámka</th>
             </tr>
           </thead>
@@ -2160,9 +2419,11 @@
               <td>${yesNo(e.prefill)}</td>
               <td>${yesNo(e.hud_verify)}</td>
               <td>${yesNo(e.profile_empty_slip_click)}</td>
+              <td>${yesNo(Boolean(e.stake_input_prefill))}</td>
+              <td><span class="tag">${esc(transportLabel(e.transport))}</span></td>
               <td class="mono dim">${esc(e.last_verified || "neoverené")}</td>
               <td class="note">${esc(e.notes || "–")}</td>
-            </tr>`).join("") : '<tr><td colspan="9" class="muted">Žiadne záznamy pre zvolený filter.</td></tr>'}
+            </tr>`).join("") : '<tr><td colspan="11" class="muted">Žiadne záznamy pre zvolený filter.</td></tr>'}
           </tbody>
         </table>
       </div>
@@ -2240,6 +2501,12 @@
     const optChk = body.querySelector("#sm-optin-empty-slip");
     if (optChk) optChk.addEventListener("change", () => {
       saveEmptySlipPref(optChk.checked);
+      paintOptInToggles();
+      if (state.prep.open) renderPrepPanelFull();
+    });
+    const optStakeChk = body.querySelector("#sm-optin-stake-input");
+    if (optStakeChk) optStakeChk.addEventListener("change", () => {
+      saveStakeInputPref(optStakeChk.checked);
       paintOptInToggles();
       if (state.prep.open) renderPrepPanelFull();
     });
@@ -2340,11 +2607,16 @@
     paintHelperBadge,
     paintOptInToggles,
     setAllowEmptySlipPref: (val) => { saveEmptySlipPref(val); paintOptInToggles(); if (state.prep.open) renderPrepPanelFull(); },
+    setAllowStakeInputPrefillPref: (val) => { saveStakeInputPref(val); paintOptInToggles(); if (state.prep.open) renderPrepPanelFull(); },
     logTelemetry,
     sanitizeTelemetryPayload,
     allowProfileEmptySlipClick,
     helperSupportsEmptySlipClick,
+    allowStakeInputPrefill,
+    helperSupportsStakeInputPrefill,
     supportsMatrixPick,
+    isValidMonacoBetLeg,
+    transportLabel,
     validatedEventUrl,
     normalizeMarketFamily,
     translateCause,
