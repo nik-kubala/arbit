@@ -2825,11 +2825,11 @@ def cohort_compatible(event: Event, evidence, candidates, *, spelling: bool = Tr
         return bool(not refs.intersection(outside) and observed == proof.native.keys()
                     and verify_event_group(event, evidence)
                     and not _denied_members(sorted(ev.id for ev, _ in items), evidence.denied))
-    if fx and other_inst:
-        anchor_outsiders = [(ev, s) for ev, s in other_inst if s.anchors & refs]
+    if fx:
+        proof_legacy_sigs = {ev.id: _identity.fixture_evidence(ev, evidence, fixture_proof=False)
+                             for ev, _ in items}
+        anchor_outsiders = [(ev, s) for ev, s in other_inst if s.anchors & refs] if other_inst else []
         if anchor_outsiders:
-            proof_legacy_sigs = {ev.id: _identity.fixture_evidence(ev, evidence, fixture_proof=False)
-                                 for ev, _ in items}
             if not _fx_anchor_outsiders_safe(items, proof_legacy_sigs, anchor_outsiders,
                                              evidence, evidence.denied, spelling=spelling):
                 return False
@@ -2868,46 +2868,47 @@ def cohort_compatible(event: Event, evidence, candidates, *, spelling: bool = Tr
                                 pw = set(re.findall(r"[^\W_]{3,}", ptext)) or set(re.findall(r"[^\W_]+", ptext))
                                 if pw and not (uw & pw):
                                     return False
-            # Rekonštrukcia legacy verified kohort nad items + relevantnými other_inst:
-            # 2+ legacy skupiny (dual-group konflikt typu Wolfsburg/Konyaspor) alebo
-            # neopravená evikcia ne-zrotovaného člena (St. Pauli + Stake) musí fail-closed.
-            item_ids = {ev.id for ev, _ in items}
-            outsider_id_set = {ev.id for ev, _ in anchor_outsiders}
-            watched_ids = item_ids | outsider_id_set
-            leg_by_inst: dict[tuple, list[tuple[Event, _identity.FixtureEvidence]]] = defaultdict(list)
-            for ev, _ in items:
-                lsig = proof_legacy_sigs.get(ev.id)
-                if lsig is not None:
-                    leg_by_inst[lsig.instance].append((ev, lsig))
-            for u_ev, u_sig in other_inst:
-                leg_by_inst[u_sig.instance].append((u_ev, u_sig))
-            legacy_cohorts = []
-            for litems in leg_by_inst.values():
-                if len(litems) < 2 or not any(ev.id in watched_ids for ev, _ in litems):
-                    continue
-                lproven = [(ev, lsig) for ev, lsig in litems if lsig.contexts]
-                if (len(lproven) >= 2 and _cohort_evidence(litems)
-                        and not _denied_members(sorted(ev.id for ev, _ in litems), evidence.denied)):
-                    legacy_cohorts.append(lproven)
-            if len(legacy_cohorts) > 1:
+        # Rekonštrukcia legacy verified kohort nad items + relevantnými other_inst (bez ohľadu
+        # na prítomnosť outsiderov): 2+ legacy skupiny (dual-group konflikt typu Wolfsburg/Konyaspor
+        # aj vnútorné dual-group), nesúlad relatívnej orientácie fx vs legacy, alebo neoprávnená
+        # evikcia ne-zrotovaného člena (St. Pauli + Stake) musia fail-closed.
+        item_ids = {ev.id for ev, _ in items}
+        outsider_id_set = {ev.id for ev, _ in anchor_outsiders}
+        watched_ids = item_ids | outsider_id_set
+        leg_by_inst: dict[tuple, list[tuple[Event, _identity.FixtureEvidence]]] = defaultdict(list)
+        for ev, _ in items:
+            lsig = proof_legacy_sigs.get(ev.id)
+            if lsig is not None:
+                leg_by_inst[lsig.instance].append((ev, lsig))
+        for u_ev, u_sig in other_inst:
+            leg_by_inst[u_sig.instance].append((u_ev, u_sig))
+        legacy_cohorts = []
+        for litems in leg_by_inst.values():
+            if len(litems) < 2 or not any(ev.id in watched_ids for ev, _ in litems):
+                continue
+            lproven = [(ev, lsig) for ev, lsig in litems if lsig.contexts]
+            if (len(lproven) >= 2 and _cohort_evidence(litems)
+                    and not _denied_members(sorted(ev.id for ev, _ in litems), evidence.denied)):
+                legacy_cohorts.append(lproven)
+        if len(legacy_cohorts) > 1:
+            return False
+        if len(legacy_cohorts) == 1:
+            lc_ids = {ev.id for ev, _ in legacy_cohorts[0]}
+            if not (lc_ids & item_ids):
                 return False
-            if len(legacy_cohorts) == 1:
-                lc_ids = {ev.id for ev, _ in legacy_cohorts[0]}
-                if not (lc_ids & item_ids):
-                    return False
-                fx_sig_by_id = {ev.id: sig for ev, sig in items}
-                shared_leg = [(ev, lsig) for ev, lsig in legacy_cohorts[0] if ev.id in item_ids]
-                if len(shared_leg) >= 2:
-                    ref_ev, ref_lsig = shared_leg[0]
-                    ref_fxsig = fx_sig_by_id[ref_ev.id]
-                    for m_ev, m_lsig in shared_leg[1:]:
-                        if _verified_orientation(ref_lsig, m_lsig) != _verified_orientation(ref_fxsig, fx_sig_by_id[m_ev.id]):
-                            return False
-                evicted_items = [(ev, lsig) for ev, lsig in legacy_cohorts[0] if ev.id not in item_ids]
-                if evicted_items:
-                    absent_books = {m.partition(":")[0].lower() for m in (active_approved - item_ids)}
-                    if not _fx_is_rotated_legacy_eviction_allowed(evicted_items, outsider_id_set, absent_books):
+            fx_sig_by_id = {ev.id: sig for ev, sig in items}
+            shared_leg = [(ev, lsig) for ev, lsig in legacy_cohorts[0] if ev.id in item_ids]
+            if len(shared_leg) >= 2:
+                ref_ev, ref_lsig = shared_leg[0]
+                ref_fxsig = fx_sig_by_id[ref_ev.id]
+                for m_ev, m_lsig in shared_leg[1:]:
+                    if _verified_orientation(ref_lsig, m_lsig) != _verified_orientation(ref_fxsig, fx_sig_by_id[m_ev.id]):
                         return False
+            evicted_items = [(ev, lsig) for ev, lsig in legacy_cohorts[0] if ev.id not in item_ids]
+            if evicted_items:
+                absent_books = {m.partition(":")[0].lower() for m in (active_approved - item_ids)}
+                if not _fx_is_rotated_legacy_eviction_allowed(evicted_items, outsider_id_set, absent_books):
+                    return False
     return bool(not refs.intersection(outside) and observed == proof.native.keys()
                 and _identity_claims_compatible(items + mirrors) and _cohort_evidence(items)
                 and not _denied_members(sorted(ev.id for ev, _ in items), evidence.denied))
@@ -3000,15 +3001,22 @@ def _spelling_only(sigs) -> bool:
     """Spoločná dôveryhodná kotva na hlavičkách, ktoré sa líšia iba nezamapovaným natívnym zápisom mien
     (rovnaký šport, fáza, výkop, triedy tímov a tvar dvojíc; jeden zápas na stávkovku), nie je konflikt:
     nič jej neodporuje, je len neoverená. Zamapovaní účastníci si nesmú odporovať."""
-    if any(s is None for s in sigs) or len({s.scope[0] for s in sigs}) != len(sigs):
+    if any(s is None for s in sigs) or len({s.scope[0].lower() for s in sigs}) != len(sigs):
         return False
     if len({s.instance[:3] for s in sigs}) != 1:
         return False
     if len({tuple(sorted((side[0] == "pair", cls) for side, cls in s.sides)) for s in sigs}) != 1:
         return False
     persons = [[person for side, _ in s.sides for person in (side[1:] if side[0] == "pair" else (side,))] for s in sigs]
-    # iný zápis, nie iný zápas: neoverené mená členov zdieľajú aspoň jedno slovo (Hull – Hull City)
-    words = [{w for kind, key in ps if kind == "name" for w in re.findall(r"[^\W_]{3,}", key)} for ps in persons]
+    # iný zápis, nie iný zápas: neoverené mená členov zdieľajú aspoň jedno slovo (Hull – Hull City);
+    # pri krátkych 1-2 znakových menách (napr. "XX" / "YY") fallback na [^\W_]+ zabráni prázdnemu prieniku.
+    words = [
+        (
+            {w for kind, key in ps if kind == "name" for w in re.findall(r"[^\W_]{3,}", key)}
+            or {w for kind, key in ps if kind == "name" for w in re.findall(r"[^\W_]+", key)}
+        )
+        for ps in persons
+    ]
     if any(a and b and not a & b for a, b in combinations(words, 2)):
         return False
     mapped = sorted(({key for kind, key in ps if kind == "mapped"} for ps in persons), key=len)
@@ -3255,7 +3263,9 @@ def resolve_verified(sources: list[list[Event]], *, evidence, memo=None, overrid
                 else:
                     blocked.update(members)
                     decision(members, "identity_anchor_conflict", "distinct")
-            elif spelling and len(set(members)) == len(members) and _spelling_only([sigs.get(mid) for mid in members]):
+            elif (spelling and len(set(members)) == len(members)
+                  and not _denied_members(sorted(members), distinct)
+                  and _spelling_only([sigs.get(mid) for mid in members])):
                 # Rovnaké externé ID, rozdiel len v nezamapovanom zápise mien: neoverené, nie iný zápas.
                 decision(members, "identity_anchor_unverified_names")
             else:
@@ -3446,6 +3456,22 @@ def resolve_verified(sources: list[list[Event]], *, evidence, memo=None, overrid
                     outsider_items = [(by_id[u], sigs[u]) for u in outsiders]
                     if not _fx_anchor_outsiders_safe(items, sigs, outsider_items, evidence, distinct,
                                                      spelling=spelling):
+                        continue
+                    # 2-hop sekundárne kotvy outsiderov (zhoda s cohort_compatible aj pri rovnakých inštanciách):
+                    # duplicitná stávkovka alebo zakázaný pár na sekundárnej kotve outsidera -> fail-closed.
+                    outsider_anchors = {ref for _, u_sig in outsider_items for ref in u_sig.anchors}
+                    sec_conflict = False
+                    for anc in outsider_anchors:
+                        peers = anchors.get((False, *anc), ())
+                        if len(peers) <= 1:
+                            continue
+                        if (len(set(peers)) != len(peers)
+                                or any(p not in by_id or sigs.get(p) is None for p in peers)
+                                or len({sigs[p].scope[0].lower() for p in peers}) != len(peers)
+                                or _denied_members(sorted(peers), distinct)):
+                            sec_conflict = True
+                            break
+                    if sec_conflict:
                         continue
                 # Kontrola legacy skupín naprieč mids AJ kotvovými outsidermi:
                 # 2+ legacy skupiny = dual-group konflikt (Wolfsburg / Konyaspor -> HOLD).

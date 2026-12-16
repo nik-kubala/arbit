@@ -949,6 +949,115 @@ def opportunity_identity_control() -> dict:
             reg.close()
 
 
+def r19_subset_identity_soundness_regressions() -> None:
+    """Regresie R19 Lean-audit divergencií medzi `resolve_verified` a `cohort_compatible`:
+    - A1: fx vs legacy konflikt relatívnej orientácie bez outsiderov (`other_inst == []`);
+    - A2: vnútorný dual-legacy-group konflikt schválenej dávky bez outsiderov (`other_inst == []`);
+    - B1/B1b: 2-hop zakázaný pár na sekundárnej kotve (odlišná aj rovnaká inštancia);
+    - B2: 2-hop 2-znakové nesúvisiace mená ("XX"/"YY") na sekundárnej kotve;
+    - B3/B3b: 2-hop tá istá stávkovka s odlišnou veľkosťou písmen ("MonacoBetSK" vs "monacobetsk")."""
+    from dataclasses import replace as _replace
+    from .identity_r13_fragility_tests import (
+        NOW as _NOW,
+        T_SABADELL as _T,
+        _entry as _fx_entry,
+        _ev as _fx_ev,
+        _fx_entries,
+        _r13_dataset,
+        _registry as _fx_registry,
+        _resolve as _fx_resolve,
+        _tips_general,
+        _tips_group,
+    )
+    from .match_store import import_verified_bindings
+
+    def _fx_only(res):
+        return [
+            g for g in res.confirmed
+            if g.identity_proof is not None and g.identity_proof.fixture_scoped and len(g.members) >= 2
+        ]
+
+    # A1: fx vs legacy orientation conflict with zero outsiders (other_inst == [])
+    tips_a1 = _fx_ev("TipsportSK", "9201", "Alpha", "Beta", _T, league="L", comp="1", pids=("p1", "p2"))
+    fort_a1 = _fx_ev("FortunaSK", "fa1", "Alpha", "Beta", _T, league="L", comp="f", refs={"sportradar": "701"})
+    nike_a1 = _fx_ev("NikeSK", "na1", "Alpha", "Beta", _T, league="L", comp="n", refs={"nike-betradar": "701"})
+    entries_a1 = (
+        _tips_general(tips_a1, "CH", "CA", "CC")
+        + _fx_entries(tips_a1, "CH", "CA", "CC", "rq_reg_a1")
+        + _fx_entries(fort_a1, "CH", "CA", "CC", "rq_reg_a1")
+        + _fx_entries(nike_a1, "CA", "CH", "CC", "rq_reg_a1")
+    )
+    with tempfile.TemporaryDirectory(prefix="vi-r19-a1-") as td:
+        p = Path(td) / "registry.sqlite3"
+        MatchStore(path=str(p)).close()
+        import_verified_bindings(p, entries_a1, author="test")
+        snap_a1 = evidence_snapshot(path=p, now=_NOW)
+        g2 = _tips_group(_fx_resolve([tips_a1, fort_a1], snap_a1), "TipsportSK:9201")
+        assert g2 is not None and g2.identity_proof is not None and g2.identity_proof.fixture_scoped
+        assert not _fx_only(_fx_resolve([tips_a1, fort_a1, nike_a1], snap_a1))
+        assert not matcher.cohort_compatible(g2, snap_a1, [tips_a1, fort_a1, nike_a1])
+
+    # A2: internal dual-legacy-group conflict with zero outsiders (other_inst == [])
+    grp_a2 = {
+        "proposal": "rq_reg_a2",
+        "canon": ("Alpha Club", "Beta Club", "Test League"),
+        "approved": {
+            "TipsportSK": _fx_ev("TipsportSK", "9202", "Alpha", "Beta", _T, league="L", comp="1", pids=("p1", "p2")),
+            "FortunaSK": _fx_ev("FortunaSK", "fa2", "Alpha", "Beta", _T, league="L", comp="f", refs={"sportradar": "702"}),
+            "NikeSK": _fx_ev("NikeSK", "na2", "Alpha", "Beta", _T, league="L", comp="n", refs={"nike-betradar": "702"}),
+            "Tipos": _fx_ev("Tipos", "ta2", "Alpha FC", "Beta FC", _T, league="L", comp="t", refs={"sportradar": "702"}),
+            "Stake": _fx_ev("Stake", "sa2", "Alpha FC", "Beta FC", _T, league="L", comp="s", refs={"stake-betradar": "702"}),
+        },
+        "rotated_monaco": None,
+        "extra": [],
+    }
+    with _fx_registry({"a2": grp_a2}) as (snap_a2, _):
+        evs4 = [grp_a2["approved"][b] for b in ("TipsportSK", "FortunaSK", "NikeSK", "Tipos")]
+        evs5 = list(grp_a2["approved"].values())
+        g4 = _tips_group(_fx_resolve(evs4, snap_a2), "TipsportSK:9202")
+        assert g4 is not None and g4.identity_proof is not None and g4.identity_proof.fixture_scoped
+        assert not _fx_only(_fx_resolve(evs5, snap_a2))
+        assert not matcher.cohort_compatible(g4, snap_a2, evs5)
+
+    # B1/B1b, B2, B3/B3b: 2-hop secondary anchor conflicts must fail closed in BOTH resolve_verified & cohort_compatible
+    ds = _r13_dataset()
+    sab = ds["sabadell"]
+    untouched = [e for b, e in sab["approved"].items() if b not in ("Synottip", "MonacoBetSK")]
+    rot_2hop = _replace(sab["rotated_monaco"], refs={"sportradar": "72477708", "ext-ns": "99"})
+    ext_other = [
+        _fx_entry("external", "MonacoBetSK", "prematch", "soccer", "ext-ns:99", "canon_ext_99"),
+        _fx_entry("external", "OtherBook", "prematch", "soccer", "ext-ns:99", "canon_ext_99"),
+    ]
+    for tag, home, away in (("diff_inst", "Sabadell CF", "Las Palmas UD"), ("same_inst", "Sabadell", "Las Palmas")):
+        other = _fx_ev("OtherBook", f"ob_{tag}", home, away, _T, league="2. Spain", comp="O1", refs={"ext-ns": "99"})
+        den = "|".join(sorted((rot_2hop.id, other.id)))
+        with _fx_registry({"sabadell": sab}, extra_entries=ext_other, denied=[den]) as (snap, _):
+            g_base = _tips_group(_fx_resolve(untouched, snap), "TipsportSK:8325360")
+            assert g_base is not None
+            assert not _fx_only(_fx_resolve(untouched + [rot_2hop, other], snap)), f"B1 {tag}"
+            assert not matcher.cohort_compatible(g_base, snap, untouched + [rot_2hop, other]), f"B1 {tag}"
+
+    short_2hop = _fx_ev("OtherBook", "ob_short", "XX", "YY", _T, league="2. Spain", comp="O2", refs={"ext-ns": "99"})
+    with _fx_registry({"sabadell": sab}, extra_entries=ext_other) as (snap, _):
+        g_base = _tips_group(_fx_resolve(untouched, snap), "TipsportSK:8325360")
+        assert g_base is not None
+        assert not _fx_only(_fx_resolve(untouched + [rot_2hop, short_2hop], snap)), "B2"
+        assert not matcher.cohort_compatible(g_base, snap, untouched + [rot_2hop, short_2hop]), "B2"
+
+    ext_case = [
+        _fx_entry("external", "MonacoBetSK", "prematch", "soccer", "ext-ns:99", "canon_ext_99"),
+        _fx_entry("external", "monacobetsk", "prematch", "soccer", "ext-ns:99", "canon_ext_99"),
+    ]
+    for tag, home, away in (("diff_inst", "Sabadell CF", "Las Palmas"), ("same_inst", "Sabadell", "Las Palmas")):
+        same_book = _fx_ev("monacobetsk", f"513809_{tag}", home, away, _T,
+                           league="2. Spain", comp="2529486", refs={"ext-ns": "99"})
+        with _fx_registry({"sabadell": sab}, extra_entries=ext_case) as (snap, _):
+            g_base = _tips_group(_fx_resolve(untouched, snap), "TipsportSK:8325360")
+            assert g_base is not None
+            assert not _fx_only(_fx_resolve(untouched + [rot_2hop, same_book], snap)), f"B3 {tag}"
+            assert not matcher.cohort_compatible(g_base, snap, untouched + [rot_2hop, same_book]), f"B3 {tag}"
+
+
 # ---------------------------------------------------------------- runner
 
 def run() -> None:
@@ -963,6 +1072,7 @@ def run() -> None:
     duplicate_source_events()
     memo_identity_stability()
     control = opportunity_identity_control()
+    r19_subset_identity_soundness_regressions()
     from .identity_resolver_tests import run as run_identity_resolver
     run_identity_resolver()
     fp = sum(m["fp"] for m in metrics)

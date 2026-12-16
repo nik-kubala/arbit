@@ -85,7 +85,7 @@ private theorem nat_mul_lt_mul_right {a b c : Nat} (h : a < b) (hc : 0 < c) : a 
       exact h
     | succ m =>
       have h1 : a * (m + 1) < b * (m + 1) := ih (by omega)
-      rw [Nat.mul_succ, Nat.mul_succ]
+      rw [Nat.mul_succ a (m + 1), Nat.mul_succ b (m + 1)]
       omega
 
 private theorem nat_mul_lt_mul_left {a b c : Nat} (h : a < b) (hc : 0 < c) : c * a < c * b := by
@@ -524,7 +524,7 @@ theorem counterexample_subcent_raw_profit_zero_floor :
     floorPayout o 5000 = 10000 ∧
     (floorPayout o 5000 : Int) - ((5000 + 5000 : Nat) : Int) = 0 := by
   intro o
-  dsimp [o, arb2, profitable2, floorPayout]
+  dsimp only [o, arb2, profitable2, floorPayout]
   decide
 
 /-- Counterexample 2 (Naive floor/ceil rounding on capped leg destroys valid arb):
@@ -540,7 +540,7 @@ theorem counterexample_naive_floor_ceil_destroys_arb :
     worst2 ((floorPayout o1 1500 : Int) - 2300) ((floorPayout o2 800 : Int) - 2300) = -20 ∧
     worst2 ((floorPayout o1 1400 : Int) - 2100) ((floorPayout o2 700 : Int) - 2100) = 28 := by
   intro o1 o2
-  dsimp [o1, o2, arb2, worst2, floorPayout]
+  dsimp only [o1, o2, arb2, worst2, floorPayout]
   decide
 
 /-- Counterexample 3 (Nearest-euro rounding on odd budget destroys valid arb):
@@ -554,18 +554,18 @@ theorem counterexample_odd_budget_whole_euro_loss :
     ∀ e1 e2 : Nat, 0 < e1 → 0 < e2 → e1 + e2 = 3 →
       worst2 ((floorPayout o (100 * e1) : Int) - 300) ((floorPayout o (100 * e2) : Int) - 300) = -99 := by
   intro o
-  refine ⟨by dsimp [o, arb2]; decide, ?_⟩
+  refine ⟨by dsimp only [o, arb2]; decide, ?_⟩
   intro e1 e2 h1 h2 hsum
   have hcases : (e1 = 1 ∧ e2 = 2) ∨ (e1 = 2 ∧ e2 = 1) := by omega
   cases hcases with
   | inl h =>
     have ⟨he1, he2⟩ := h
     subst he1; subst he2
-    dsimp [o, worst2, floorPayout]; decide
+    dsimp only [o, worst2, floorPayout]; decide
   | inr h =>
     have ⟨he1, he2⟩ := h
     subst he1; subst he2
-    dsimp [o, worst2, floorPayout]; decide
+    dsimp only [o, worst2, floorPayout]; decide
 
 /-- Minimum grid-aligned stake achieving floored payout `≥ P` (matches `allocation.py:406-407`). -/
 def minStakeForPayout (o : ValidOdds) (step smin P : Nat) : Nat :=
@@ -740,7 +740,7 @@ theorem fixed_leg1_profitable_integer_bounds (o1 o2' : ValidOdds) (s1 e : Nat) :
     have hlo_lt : (s1 * o2'.den) / (100 * (o2'.num - o2'.den)) < e := by omega
     have hlo_mul : s1 * o2'.den < e * (100 * (o2'.num - o2'.den)) :=
       (nat_div_lt_iff hD2).mp hlo_lt
-    have he_pos : 1 ≤ e := by omega
+    have he_pos : 1 ≤ e := Nat.succ_le_of_lt (Nat.lt_of_le_of_lt (Nat.zero_le _) hlo_lt)
     have hA_pos : 0 < s1 * (o1.num - o1.den) := by
       by_cases hA : s1 * (o1.num - o1.den) = 0
       · rw [hA] at hhi
@@ -1116,15 +1116,15 @@ theorem example_413_odds_move_storno_and_minimax :
      worstFloorNet 413 o1 o2' 4 = -53 ∧
      worstFloorNet 413 o1 o2' 5 = -87) := by
   intro o1 o2 o2'
-  refine ⟨by dsimp [o1, o2, minProfitableEuro, maxProfitableEuro, worstFloorNet, worst2,
-                    leg1FloorNet, leg2FloorNet, floorPayout]; decide,
-          ⟨by dsimp [o2', minProfitableEuro]; decide,
-           by dsimp [o1, maxProfitableEuro]; decide,
+  refine ⟨by dsimp only [o1, o2, minProfitableEuro, maxProfitableEuro, worstFloorNet, worst2,
+                         leg1FloorNet, leg2FloorNet, floorPayout]; decide,
+          ⟨by dsimp only [o2', minProfitableEuro],
+           by dsimp only [o1, maxProfitableEuro],
            (fixed_leg1_no_profitable_euro_iff_storno o1 o2' 413).mpr
-             (by dsimp [o1, o2', minProfitableEuro, maxProfitableEuro]; decide)⟩,
-          by dsimp [o1, o2', minimaxEuro, clampNat, nmin, nmax, equalizedEuroFloor,
-                    equalizedEuroCeil, ceilDiv, worstFloorNet, worst2,
-                    leg1FloorNet, leg2FloorNet, floorPayout]; decide⟩
+             (by dsimp only [o1, o2', minProfitableEuro, maxProfitableEuro]; decide)⟩,
+          by dsimp only [o1, o2', minimaxEuro, clampNat, nmin, nmax, equalizedEuroFloor,
+                         equalizedEuroCeil, ceilDiv, worstFloorNet, worst2,
+                         leg1FloorNet, leg2FloorNet, floorPayout]; decide⟩
 
 /-- Concrete Counterexample Certifying `execution.js` Bug #1 (`floorCent` `1e-6` epsilon):
     Leg 1 fixed at `1.00 €` (`100` cents) @ `3.01`, Leg 2 live odds `2.009999995` (`401999999/200000000`):
@@ -1140,9 +1140,9 @@ theorem counterexample_execution_js_epsilon_suboptimal :
     maxFloorEuro 100 o1 = 2 ∧
     minimaxEuro 100 o1 o2' 15 = 2 := by
   intro o1 o2'
-  dsimp [o1, o2', worstFloorNet, worst2, leg1FloorNet, leg2FloorNet, floorPayout,
-         minFloorEuro, maxFloorEuro, ceilDiv, minimaxEuro, clampNat, nmin, nmax,
-         equalizedEuroFloor, equalizedEuroCeil]
+  dsimp only [o1, o2', worstFloorNet, worst2, leg1FloorNet, leg2FloorNet, floorPayout,
+              minFloorEuro, maxFloorEuro, ceilDiv, minimaxEuro, clampNat, nmin, nmax,
+              equalizedEuroFloor, equalizedEuroCeil]
   decide
 
 end WholeEuroAlloc
