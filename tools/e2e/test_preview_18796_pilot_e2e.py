@@ -628,6 +628,14 @@ class MockPilotUpstream:
         dry_run: bool = False,
         master_env_live_allowed: bool = True,
         allow_unverified_pilot: bool = False,
+        auto_keepalive_enabled: bool = True,
+        auto_relogin_enabled: bool = False,
+        keepalive_interval_sec: int = 1200,
+        keepalive_stagger_sec: int = 25,
+        relogin_cooldown_sec: int = 1200,
+        fortuna_extra: dict[str, Any] | None = None,
+        nike_extra: dict[str, Any] | None = None,
+        keepalive_mode: str = "ok",
         halted: bool = False,
         halted_code: str | None = None,
         halted_reason: str | None = None,
@@ -640,6 +648,12 @@ class MockPilotUpstream:
             self.dry_run = dry_run
             self.master_env_live_allowed = master_env_live_allowed
             self.allow_unverified_pilot = allow_unverified_pilot
+            self.auto_keepalive_enabled = auto_keepalive_enabled
+            self.auto_relogin_enabled = auto_relogin_enabled
+            self.keepalive_interval_sec = keepalive_interval_sec
+            self.keepalive_stagger_sec = keepalive_stagger_sec
+            self.relogin_cooldown_sec = relogin_cooldown_sec
+            self.keepalive_mode = keepalive_mode
             self.halted = halted
             self.halted_code = halted_code
             self.halted_reason = halted_reason
@@ -651,25 +665,36 @@ class MockPilotUpstream:
             self.max_stake_eur = max_stake_eur
             self.hard_max_stake_eur = 15
 
-            now_iso = _iso_utc(time.time() - 45)
-            login_iso = _iso_utc(time.time() - 7200)
+            now_sec = time.time()
+            now_iso = _iso_utc(now_sec - 45)
+            login_iso = _iso_utc(now_sec - 7200)
+            fn_sess = self._make_session(
+                "FortunaSK",
+                fortuna_status,
+                balance_minor=48500 if fortuna_status == "logged_in" else None,
+                last_checked_at=now_iso,
+                last_login_at=login_iso if fortuna_status == "logged_in" else None,
+                session_stale=fortuna_stale,
+                last_keepalive_at=int(now_sec - 240) if fortuna_status == "logged_in" else None,
+                keepalive_status="ok" if fortuna_status == "logged_in" else "idle",
+            )
+            nk_sess = self._make_session(
+                "NikeSK",
+                nike_status,
+                balance_minor=31250 if nike_status == "logged_in" else None,
+                last_checked_at=now_iso,
+                last_login_at=login_iso if nike_status == "logged_in" else None,
+                session_stale=nike_stale,
+                last_keepalive_at=int(now_sec - 180) if nike_status == "logged_in" else None,
+                keepalive_status="ok" if nike_status == "logged_in" else "idle",
+            )
+            if fortuna_extra:
+                fn_sess.update(fortuna_extra)
+            if nike_extra:
+                nk_sess.update(nike_extra)
             self.sessions: dict[str, dict[str, Any]] = {
-                "FortunaSK": self._make_session(
-                    "FortunaSK",
-                    fortuna_status,
-                    balance_minor=48500 if fortuna_status == "logged_in" else None,
-                    last_checked_at=now_iso,
-                    last_login_at=login_iso if fortuna_status == "logged_in" else None,
-                    session_stale=fortuna_stale,
-                ),
-                "NikeSK": self._make_session(
-                    "NikeSK",
-                    nike_status,
-                    balance_minor=31250 if nike_status == "logged_in" else None,
-                    last_checked_at=now_iso,
-                    last_login_at=login_iso if nike_status == "logged_in" else None,
-                    session_stale=nike_stale,
-                ),
+                "FortunaSK": fn_sess,
+                "NikeSK": nk_sess,
             }
 
     @staticmethod
@@ -683,6 +708,15 @@ class MockPilotUpstream:
         needs_attention: bool = False,
         attention_reason: str | None = None,
         session_stale: bool = False,
+        last_keepalive_at: float | None = None,
+        keepalive_status: str = "idle",
+        keepalive_reason: str | None = None,
+        auto_relogin_status: str = "idle",
+        auto_relogin_reason: str | None = None,
+        auto_relogin_attempted_at: float | None = None,
+        auto_relogin_cooldown_until: float | None = None,
+        auto_relogin_cooldown_remaining_sec: int = 0,
+        manual_vnc_required: bool = False,
     ) -> dict[str, Any]:
         logged_in = status == "logged_in"
         bal_eur = f"{balance_minor / 100:.2f}" if balance_minor is not None else None
@@ -696,7 +730,7 @@ class MockPilotUpstream:
             "status": status,
             "status_label_sk": SESSION_STATUS_LABELS_SK[status],
             "logged_in": logged_in,
-            "needs_attention": needs_attention or status == "needs_attention",
+            "needs_attention": needs_attention or status == "needs_attention" or bool(manual_vnc_required),
             "attention_reason": attention_reason,
             "session_stale": bool(session_stale),
             "balance_minor": balance_minor,
@@ -706,6 +740,15 @@ class MockPilotUpstream:
             "last_checked_at": last_checked_at,
             "last_login_at": last_login_at,
             "login_active": status == "login_in_progress",
+            "last_keepalive_at": last_keepalive_at,
+            "keepalive_status": keepalive_status,
+            "keepalive_reason": keepalive_reason,
+            "auto_relogin_status": auto_relogin_status,
+            "auto_relogin_reason": auto_relogin_reason,
+            "auto_relogin_attempted_at": auto_relogin_attempted_at,
+            "auto_relogin_cooldown_until": auto_relogin_cooldown_until,
+            "auto_relogin_cooldown_remaining_sec": int(auto_relogin_cooldown_remaining_sec),
+            "manual_vnc_required": bool(manual_vnc_required),
             "vnc": {
                 "active": False,
                 "bind": None,
@@ -761,6 +804,11 @@ class MockPilotUpstream:
             "dry_run": self.dry_run,
             "master_env_live_allowed": self.master_env_live_allowed,
             "allow_unverified_pilot": self.allow_unverified_pilot,
+            "auto_keepalive_enabled": self.auto_keepalive_enabled,
+            "auto_relogin_enabled": self.auto_relogin_enabled,
+            "keepalive_interval_sec": self.keepalive_interval_sec,
+            "keepalive_stagger_sec": self.keepalive_stagger_sec,
+            "relogin_cooldown_sec": self.relogin_cooldown_sec,
             "halted": self.halted,
             "halted_code": self.halted_code,
             "halted_reason": self.halted_reason,
@@ -950,6 +998,9 @@ class MockPilotUpstream:
                     "dry_run",
                     "max_stake_eur",
                     "allow_unverified_pilot",
+                    "auto_keepalive_enabled",
+                    "auto_relogin_enabled",
+                    "keepalive_interval_sec",
                     "acknowledge_halt",
                     "acknowledge_reason",
                 }
@@ -981,6 +1032,19 @@ class MockPilotUpstream:
                 if "allow_unverified_pilot" in body and not isinstance(body["allow_unverified_pilot"], bool):
                     return 400, {"error": "invalid_field"}
 
+                if "auto_keepalive_enabled" in body and not isinstance(body["auto_keepalive_enabled"], bool):
+                    return 400, {"error": "invalid_field"}
+
+                if "auto_relogin_enabled" in body and not isinstance(body["auto_relogin_enabled"], bool):
+                    return 400, {"error": "invalid_field"}
+
+                if "keepalive_interval_sec" in body:
+                    ki = body["keepalive_interval_sec"]
+                    if isinstance(ki, bool) or not isinstance(ki, int):
+                        return 400, {"error": "invalid_field"}
+                    if ki < 300 or ki > 3600:
+                        return 422, {"error": "invalid_field"}
+
                 if req_mode is not None and req_mode not in ("off", "dry_run", "live"):
                     return 400, {"error": "invalid_field"}
 
@@ -1006,6 +1070,12 @@ class MockPilotUpstream:
                     self.max_stake_eur = int(body["max_stake_eur"])
                 if "allow_unverified_pilot" in body:
                     self.allow_unverified_pilot = bool(body["allow_unverified_pilot"])
+                if "auto_keepalive_enabled" in body:
+                    self.auto_keepalive_enabled = bool(body["auto_keepalive_enabled"])
+                if "auto_relogin_enabled" in body:
+                    self.auto_relogin_enabled = bool(body["auto_relogin_enabled"])
+                if "keepalive_interval_sec" in body:
+                    self.keepalive_interval_sec = int(body["keepalive_interval_sec"])
                 if want_live:
                     self.live_enabled = True
                     self.dry_run = False
@@ -1018,6 +1088,107 @@ class MockPilotUpstream:
                         self.dry_run = False
 
                 return 200, {"ok": True, "status": self._status_view_locked()}
+
+            if path == "/api/pilot/sessions/keepalive":
+                if any(self.sessions[bk]["vnc"]["active"] for bk in CANONICAL_PILOT_BOOKS):
+                    return 409, {"error": "vnc_session_active"}
+                if self.active_attempt_id is not None:
+                    return 409, {"error": "execution_in_progress"}
+                req_bk = body.get("bookmaker")
+                if req_bk is not None and req_bk not in CANONICAL_PILOT_BOOKS:
+                    return 400, {"error": "invalid_bookmaker", "allowed": list(CANONICAL_PILOT_BOOKS)}
+                targets = (req_bk,) if req_bk else CANONICAL_PILOT_BOOKS
+                now_sec = int(time.time())
+                now_iso = _iso_utc(now_sec)
+                results: dict[str, dict[str, Any]] = {}
+                for bk in targets:
+                    sess = self.sessions[bk]
+                    if bk == "NikeSK" and not sess["logged_in"] and self.auto_relogin_enabled:
+                        if self.keepalive_mode == "manual_vnc":
+                            sess.update(
+                                self._make_session(
+                                    bk,
+                                    "needs_attention",
+                                    balance_minor=None,
+                                    last_checked_at=now_iso,
+                                    last_login_at=sess.get("last_login_at"),
+                                    needs_attention=True,
+                                    attention_reason="challenge_2fa",
+                                    last_keepalive_at=now_sec,
+                                    keepalive_status="relogin_failed",
+                                    keepalive_reason="challenge_2fa",
+                                    auto_relogin_status="manual_vnc_required",
+                                    auto_relogin_reason="challenge_2fa",
+                                    auto_relogin_attempted_at=now_sec,
+                                    auto_relogin_cooldown_until=now_sec + self.relogin_cooldown_sec,
+                                    auto_relogin_cooldown_remaining_sec=self.relogin_cooldown_sec,
+                                    manual_vnc_required=True,
+                                )
+                            )
+                            results[bk] = {
+                                "bookmaker": bk,
+                                "outcome": "relogin_failed",
+                                "logged_in": False,
+                                "relogin_attempted": True,
+                                "manual_vnc_required": True,
+                                "detail": "challenge_2fa",
+                            }
+                        else:
+                            sess.update(
+                                self._make_session(
+                                    bk,
+                                    "logged_in",
+                                    balance_minor=31250,
+                                    last_checked_at=now_iso,
+                                    last_login_at=now_iso,
+                                    last_keepalive_at=now_sec,
+                                    keepalive_status="relogin_ok",
+                                    auto_relogin_status="ok",
+                                    auto_relogin_reason="ok",
+                                    auto_relogin_attempted_at=now_sec,
+                                    manual_vnc_required=False,
+                                )
+                            )
+                            results[bk] = {
+                                "bookmaker": bk,
+                                "outcome": "relogin_ok",
+                                "logged_in": True,
+                                "relogin_attempted": True,
+                                "manual_vnc_required": False,
+                                "detail": "ok",
+                            }
+                    elif sess["logged_in"]:
+                        sess["last_checked_at"] = now_iso
+                        sess["session_stale"] = False
+                        sess["last_keepalive_at"] = now_sec
+                        sess["keepalive_status"] = "ok"
+                        sess["manual_vnc_required"] = False
+                        results[bk] = {
+                            "bookmaker": bk,
+                            "outcome": "ok",
+                            "logged_in": True,
+                            "relogin_attempted": False,
+                            "manual_vnc_required": False,
+                            "detail": "ok",
+                        }
+                    else:
+                        sess["last_checked_at"] = now_iso
+                        sess["last_keepalive_at"] = now_sec
+                        sess["keepalive_status"] = "logged_out"
+                        results[bk] = {
+                            "bookmaker": bk,
+                            "outcome": "logged_out",
+                            "logged_in": False,
+                            "relogin_attempted": False,
+                            "manual_vnc_required": bool(sess.get("manual_vnc_required")),
+                            "detail": "logged_out",
+                        }
+                return 200, {
+                    "ok": True,
+                    "action": "keepalive",
+                    "results": results,
+                    "status": self._status_view_locked(),
+                }
 
             m_sess = re.fullmatch(r"/api/pilot/session/([^/]+)/([^/]+)", path)
             if m_sess:
@@ -1399,6 +1570,8 @@ class Preview18796PilotE2ETest(unittest.TestCase):
             ("GET", "/api/pilot/audits?status=", None, {}),
             ("GET", "/api/pilot/audits/att_20261216_121000_fn01/screenshot/..%2f..%2fsecret.png", None, {}),
             ("POST", "/api/pilot/session/fortuna/login-start", b"{}", {"Origin": origin}),
+            ("POST", "/api/pilot/sessions/keepalive", b"{}", {"Origin": origin}),
+            ("POST", "/api/pilot/sessions/keepalive?bad=1", b"{bad-json", {"Origin": origin}),
             ("POST", "/api/pilot/config", b"{bad-json", {"Origin": origin}),
             ("POST", "/api/pilot/config", b'{"x":"' + (b"a" * 9000) + b'"}', {"Origin": origin}),
         )
@@ -1425,6 +1598,20 @@ class Preview18796PilotE2ETest(unittest.TestCase):
         )
         self.assertEqual(st, 400)
         self.assertEqual(json.loads(raw), {"error": "invalid_bookmaker", "allowed": ["FortunaSK", "NikeSK"]})
+
+        # Authenticated manual keep-alive passthrough
+        st, hdrs, raw = req(
+            "POST",
+            "/api/pilot/sessions/keepalive",
+            b"{}",
+            {"Origin": origin, "Authorization": auth},
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(hdrs.get("cache-control"), "no-store")
+        ka_body = json.loads(raw)
+        self.assertTrue(ka_body["ok"])
+        self.assertEqual(ka_body["action"], "keepalive")
+        self.assertEqual(sorted(ka_body["results"].keys()), ["FortunaSK", "NikeSK"])
 
         # Authenticated empty query value -> local 400 invalid_request (P2)
         st, _, raw = req("GET", "/api/pilot/audits?status=", headers={"Authorization": auth})
@@ -1944,6 +2131,148 @@ class Preview18796PilotE2ETest(unittest.TestCase):
         expect(p2.locator("#p-bt-pilot-section")).to_have_attribute("data-pilot-mode", "halted")
         self._assert_no_horizontal_overflow(p2, "pilot-mobile-compact-estop")
         self._assert_clean_telemetry(rec_live)
+
+    # ------------------------------------------------------------------ 6. R22 Keep-Alive, Chrome Autofill Auto-Relogin & Manual VNC Alert
+    def test_06_session_keepalive_auto_relogin_controls_and_manual_vnc_alert(self) -> None:
+        for vp in ("desktop", "mobile"):
+            with self.subTest(viewport=vp):
+                self.stack.pilot.reset(
+                    fortuna_status="logged_in",
+                    nike_status="logged_out",
+                    auto_keepalive_enabled=True,
+                    auto_relogin_enabled=False,
+                    keepalive_interval_sec=1200,
+                    keepalive_mode="ok",
+                )
+                rec = self._new_guarded_page(vp)
+                page = rec.page
+                self._unlock_bettracker(page)
+
+                pilot_sec = page.locator("#p-bt-pilot-section")
+                res_bar = pilot_sec.locator('[data-pilot-resilience-bar="true"]')
+                expect(res_bar).to_be_visible()
+                expect(pilot_sec.locator('input[type="password"]')).to_have_count(0)
+
+                ka_chk = res_bar.locator("#p-pl-auto-keepalive")
+                rl_chk = res_bar.locator("#p-pl-auto-relogin")
+                expect(ka_chk).to_be_checked()
+                expect(rl_chk).not_to_be_checked()
+                expect(res_bar.locator('[data-keepalive-interval="1200"]')).to_have_text("každých 20 min")
+
+                # FortunaSK shows Keep-alive OK · pred 4 min; NikeSK shows idle keep-alive subline
+                fn_card = pilot_sec.locator('[data-pilot-session="FortunaSK"]')
+                nk_card = pilot_sec.locator('[data-pilot-session="NikeSK"]')
+                expect(fn_card.locator('[data-session-resilience="keepalive_ok"]')).to_contain_text("Keep-alive OK · pred 4 min")
+                expect(nk_card.locator('[data-session-resilience="idle_out"]')).to_contain_text("Keep-alive neaktívny")
+
+                # Info tooltip explains 1-attempt Chrome autofill, zero stored passwords, and instant VNC fallback
+                rl_tip_btn = res_bar.locator("#p-pl-auto-relogin-tip-btn")
+                rl_tip = res_bar.locator("#p-pl-auto-relogin-tip")
+                expect(rl_tip).to_be_hidden()
+                rl_tip_btn.click()
+                expect(rl_tip).to_be_visible()
+                expect(rl_tip).to_contain_text("1 pokus")
+                expect(rl_tip).to_contain_text("Chrome autofill")
+                expect(rl_tip).to_contain_text("Žiadne heslá")
+                expect(rl_tip).to_contain_text("2FA")
+                expect(rl_tip).to_contain_text("VNC")
+                self._assert_no_horizontal_overflow(page, f"pilot-r22-tip-{vp}")
+                rl_tip_btn.click()
+                expect(rl_tip).to_be_hidden()
+
+                # Toggle keep-alive OFF then ON, and opt-in auto-relogin ON -> exact /api/pilot/config payloads
+                self.stack.pilot.clear_calls()
+                ka_chk.uncheck()
+                expect(ka_chk).not_to_be_checked()
+                ka_chk.check()
+                expect(ka_chk).to_be_checked()
+                rl_chk.check()
+                expect(rl_chk).to_be_checked()
+                cfg_bodies = [
+                    c["body"] for c in self.stack.pilot.snapshot_calls()
+                    if c["method"] == "POST" and c["path"] == "/api/pilot/config"
+                ]
+                self.assertEqual(
+                    cfg_bodies,
+                    [
+                        {"auto_keepalive_enabled": False},
+                        {"auto_keepalive_enabled": True},
+                        {"auto_relogin_enabled": True},
+                    ],
+                )
+
+                # Manual Obnoviť relácie -> POST /api/pilot/sessions/keepalive {} -> NikeSK recovers with Auto-relogin OK
+                self.stack.pilot.clear_calls()
+                res_bar.locator('[data-pilot-action="sessions-keepalive"]').click()
+                expect(nk_card).to_have_attribute("data-session-status", "logged_in")
+                expect(nk_card.locator('[data-session-resilience="relogin_ok"]')).to_contain_text("Auto-relogin OK")
+                expect(fn_card.locator('[data-session-resilience="keepalive_ok"]')).to_contain_text("Keep-alive OK")
+                ka_posts = [
+                    c for c in self.stack.pilot.snapshot_calls()
+                    if c["method"] == "POST" and c["path"] == "/api/pilot/sessions/keepalive"
+                ]
+                self.assertEqual(len(ka_posts), 1)
+                self.assertEqual(ka_posts[0]["body"], {})
+                self._assert_no_horizontal_overflow(page, f"pilot-r22-relogin-ok-{vp}")
+                self._assert_clean_telemetry(rec)
+
+                # Now verify urgent manual_vnc_required badge + cooldown alert (2FA / failed auto-relogin)
+                now_sec = int(time.time())
+                self.stack.pilot.reset(
+                    fortuna_status="logged_in",
+                    nike_status="needs_attention",
+                    auto_keepalive_enabled=True,
+                    auto_relogin_enabled=True,
+                    keepalive_interval_sec=1200,
+                    nike_extra={
+                        "needs_attention": True,
+                        "attention_reason": "challenge_2fa",
+                        "keepalive_status": "relogin_failed",
+                        "keepalive_reason": "challenge_2fa",
+                        "auto_relogin_status": "manual_vnc_required",
+                        "auto_relogin_reason": "challenge_2fa",
+                        "auto_relogin_attempted_at": now_sec - 120,
+                        "auto_relogin_cooldown_until": now_sec + 1080,
+                        "auto_relogin_cooldown_remaining_sec": 1080,
+                        "manual_vnc_required": True,
+                    },
+                )
+                rec_vnc = self._new_guarded_page(vp)
+                p_vnc = rec_vnc.page
+                self._unlock_bettracker(p_vnc)
+
+                sec_vnc = p_vnc.locator("#p-bt-pilot-section")
+                nk_vnc = sec_vnc.locator('[data-pilot-session="NikeSK"]')
+                fn_vnc = sec_vnc.locator('[data-pilot-session="FortunaSK"]')
+                expect(fn_vnc.locator('[data-session-resilience="keepalive_ok"]')).to_contain_text("Keep-alive OK · pred 4 min")
+                expect(nk_vnc).to_have_attribute("data-manual-vnc-required", "true")
+                expect(nk_vnc).to_have_class(re.compile(r"\bis-bad\b"))
+                expect(nk_vnc.locator('[data-session-vnc-required-badge="true"].pill.bad')).to_have_text("Vyžaduje VNC")
+                alert_box = nk_vnc.locator('[data-manual-vnc-alert="true"]')
+                expect(alert_box).to_be_visible()
+                expect(alert_box).to_contain_text("Vyžaduje VNC (2FA / zlyhal auto-relogin)")
+                expect(alert_box).to_contain_text("2FA / SMS")
+                expect(alert_box).to_contain_text("cooldown ešte 18 min")
+                expect(sec_vnc.locator("#p-pl-live-switch")).to_be_disabled()
+                expect(sec_vnc.locator("#p-pl-gate-hint")).to_contain_text("NikeSK")
+                expect(sec_vnc.locator("#p-pl-gate-hint")).to_contain_text("VNC")
+                expect(sec_vnc.locator('input[type="password"]')).to_have_count(0)
+                self._assert_no_horizontal_overflow(p_vnc, f"pilot-r22-manual-vnc-{vp}")
+                if vp == "desktop":
+                    self._save_shot(
+                        p_vnc,
+                        "desktop-pilot-r22-manual-vnc.png",
+                        brain_name="after-desktop-pilot-r22-manual-vnc.png",
+                        scroll_selector="#p-bt-pilot-section",
+                    )
+                else:
+                    self._save_shot(
+                        p_vnc,
+                        "mobile-pilot-r22-manual-vnc.png",
+                        brain_name="after-mobile-pilot-r22-manual-vnc.png",
+                        scroll_selector="#p-bt-pilot-section",
+                    )
+                self._assert_clean_telemetry(rec_vnc)
 
 
 if __name__ == "__main__":

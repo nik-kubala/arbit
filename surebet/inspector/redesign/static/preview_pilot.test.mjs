@@ -14,8 +14,14 @@ import {
   buildScreenshotUrl,
   formatClickCoords,
   formatOddsComparison,
+  parsePilotEpochMs,
+  formatRelativeAgeSk,
+  formatCooldownSk,
+  formatAutoReloginReasonSk,
   derivePilotMode,
   normalizeSessionEntry,
+  deriveSessionResilienceDisplay,
+  buildKeepaliveFeedback,
   normalizePilotStatus,
   evaluateLiveToggleGate,
   buildLiveConfirmSummary,
@@ -53,6 +59,11 @@ function makeStatusPayload({
   halted_attempt_id = null,
   master_env_live_allowed = true,
   allow_unverified_pilot = false,
+  auto_keepalive_enabled = true,
+  auto_relogin_enabled = false,
+  keepalive_interval_sec = 1200,
+  keepalive_stagger_sec = 25,
+  relogin_cooldown_sec = 1200,
   today_count = 1,
   daily_limit = 3,
   max_stake_eur = 15,
@@ -110,6 +121,11 @@ function makeStatusPayload({
     dry_run,
     master_env_live_allowed,
     allow_unverified_pilot,
+    auto_keepalive_enabled,
+    auto_relogin_enabled,
+    keepalive_interval_sec,
+    keepalive_stagger_sec,
+    relogin_cooldown_sec,
     halted,
     halted_code: halted ? "CIRCUIT_BREAKER" : null,
     halted_reason,
@@ -1406,6 +1422,364 @@ describe("AG-REVIEW NO-GO remediation regressions (P1-1..P1-3 & P2-1..P2-5)", ()
     await new Promise((r) => setTimeout(r, 15));
     assert.deepEqual(configCalls[1], { dry_run: false });
     assert.equal(pilot.getStatus().dryRun, false);
+    pilot.wipe();
+  }));
+});
+
+describe("R22 Fix #2: Session keep-alive, Chrome autofill auto-relogin & manual VNC fallback", () => {
+  it("normalizes all R22 top-level config fields, per-session resilience fields, ages, cooldowns, and displays", () => {
+    const nowSec = 1765884600;
+    assert.equal(parsePilotEpochMs(nowSec), nowSec * 1000);
+    assert.equal(formatRelativeAgeSk(nowSec - 25, nowSec), "pred chvíľou");
+    assert.equal(formatRelativeAgeSk(nowSec - 240, nowSec), "pred 4 min");
+    assert.equal(formatRelativeAgeSk(nowSec - 3900, nowSec), "pred 1 h 5 min");
+    assert.equal(formatCooldownSk(0, nowSec + 600, nowSec), null);
+    assert.match(formatCooldownSk(1080, nowSec + 1080, nowSec), /^cooldown ešte 18 min \(do \d{2}:\d{2}\)$/);
+    assert.equal(formatAutoReloginReasonSk("challenge_2fa"), "Vyžaduje 2FA / SMS overenie");
+    assert.equal(formatAutoReloginReasonSk("autofill_empty"), "Chrome autofill nevyplnil prihlasovacie údaje");
+    assert.equal(formatAutoReloginReasonSk("captcha"), "Zachytila sa CAPTCHA");
+
+    // Backward-compatible defaults when older upstream omits R22 keys
+    const legacy = normalizePilotStatus({ mode: "off", sessions: {} });
+    assert.equal(legacy.autoKeepaliveEnabled, true);
+    assert.equal(legacy.autoReloginEnabled, false);
+    assert.equal(legacy.keepaliveIntervalSec, 1200);
+    assert.equal(legacy.keepaliveStaggerSec, 25);
+    assert.equal(legacy.reloginCooldownSec, 1200);
+    assert.equal(legacy.sessions.FortunaSK.manualVncRequired, false);
+
+    // Full R22 payload: FortunaSK Keep-alive OK · pred 4 min, NikeSK manual_vnc_required with 2FA + cooldown
+    const st = normalizePilotStatus(makeStatusPayload({
+      auto_keepalive_enabled: true,
+      auto_relogin_enabled: true,
+      keepalive_interval_sec: 900,
+      keepalive_stagger_sec: 30,
+      relogin_cooldown_sec: 1200,
+      fortuna: {
+        status: "logged_in",
+        logged_in: true,
+        last_keepalive_at: nowSec - 240,
+        keepalive_status: "ok",
+        keepalive_reason: null,
+        auto_relogin_status: "idle",
+        auto_relogin_reason: null,
+        auto_relogin_attempted_at: null,
+        auto_relogin_cooldown_until: null,
+        auto_relogin_cooldown_remaining_sec: 0,
+        manual_vnc_required: false,
+      },
+      nike: {
+        status: "needs_attention",
+        logged_in: false,
+        needs_attention: true,
+        attention_reason: "challenge_2fa",
+        last_keepalive_at: nowSec - 1800,
+        keepalive_status: "relogin_failed",
+        keepalive_reason: "challenge_2fa",
+        auto_relogin_status: "manual_vnc_required",
+        auto_relogin_reason: "challenge_2fa",
+        auto_relogin_attempted_at: nowSec - 120,
+        auto_relogin_cooldown_until: nowSec + 1080,
+        auto_relogin_cooldown_remaining_sec: 1080,
+        manual_vnc_required: true,
+      },
+    }));
+
+    assert.equal(st.autoKeepaliveEnabled, true);
+    assert.equal(st.autoReloginEnabled, true);
+    assert.equal(st.keepaliveIntervalSec, 900);
+    assert.equal(st.keepaliveStaggerSec, 30);
+
+    const fnDisp = deriveSessionResilienceDisplay(st.sessions.FortunaSK, st);
+    assert.equal(fnDisp.kind, "keepalive_ok");
+    assert.equal(fnDisp.tone, "ok");
+    assert.equal(fnDisp.urgent, false);
+    assert.equal(fnDisp.headline, "Keep-alive OK · pred 4 min");
+
+    const nkDisp = deriveSessionResilienceDisplay(st.sessions.NikeSK, st);
+    assert.equal(nkDisp.kind, "manual_vnc_required");
+    assert.equal(nkDisp.tone, "bad");
+    assert.equal(nkDisp.urgent, true);
+    assert.equal(nkDisp.headline, "Vyžaduje VNC (2FA / zlyhal auto-relogin)");
+    assert.match(nkDisp.detail, /Vyžaduje 2FA \/ SMS overenie/);
+    assert.match(nkDisp.detail, /cooldown ešte 18 min/);
+
+    // Live gate explicitly names manual VNC requirement on NikeSK
+    const gate = evaluateLiveToggleGate(st);
+    assert.equal(gate.allowed, false);
+    assert.ok(gate.blockers.includes("session_NikeSK_manual_vnc_required"));
+    assert.match(gate.reasonSk, /NikeSK.*VNC/i);
+
+    // Auto-relogin OK & deferred_cpu_psi states
+    const relogOk = normalizeSessionEntry("NikeSK", {
+      status: "logged_in",
+      logged_in: true,
+      keepalive_status: "relogin_ok",
+      auto_relogin_status: "ok",
+      auto_relogin_reason: "ok",
+      auto_relogin_attempted_at: nowSec - 180,
+      manual_vnc_required: false,
+    }, nowSec);
+    assert.equal(deriveSessionResilienceDisplay(relogOk, st).headline, "Auto-relogin OK · pred 3 min");
+
+    const deferred = normalizeSessionEntry("FortunaSK", {
+      status: "logged_in",
+      logged_in: true,
+      keepalive_status: "deferred_cpu_psi",
+      last_keepalive_at: nowSec - 600,
+    }, nowSec);
+    assert.match(deriveSessionResilienceDisplay(deferred, st).headline, /odložené \(zaťaženie CPU\).*pred 10 min/i);
+
+    // Feedback helper distinguishes manual VNC, relogin OK, deferred, and plain OK
+    assert.equal(
+      buildKeepaliveFeedback({
+        results: {
+          FortunaSK: { bookmaker: "FortunaSK", outcome: "ok", logged_in: true, relogin_attempted: false, manual_vnc_required: false },
+          NikeSK: { bookmaker: "NikeSK", outcome: "relogin_failed", logged_in: false, relogin_attempted: true, manual_vnc_required: true },
+        },
+      }).tone,
+      "bad",
+    );
+    assert.match(
+      buildKeepaliveFeedback({
+        results: {
+          NikeSK: { bookmaker: "NikeSK", outcome: "relogin_ok", logged_in: true, relogin_attempted: true, manual_vnc_required: false },
+        },
+      }).text,
+      /Auto-relogin cez Chrome autofill úspešný \(NikeSK\)/,
+    );
+  });
+
+  it("wires keep-alive & auto-relogin toggles (even when HALTED), tooltip, manual POST /api/pilot/sessions/keepalive, 409 conflicts, and E-STOP race guard", withDomAndBlobMocks(async (dom) => {
+    const calls = [];
+    const nowSec = 1765884600;
+    let keepaliveBehavior = "ok_relogin";
+    let resolveSlowKeepalive = null;
+    let resolveSlowConfig = null;
+    let currentStatus = makeStatusPayload({
+      mode: "halted",
+      halted: true,
+      halted_reason: "Manual halt test",
+      auto_keepalive_enabled: true,
+      auto_relogin_enabled: false,
+      keepalive_interval_sec: 1200,
+      fortuna: {
+        status: "logged_in",
+        logged_in: true,
+        last_keepalive_at: nowSec - 300,
+        keepalive_status: "ok",
+        auto_relogin_status: "idle",
+        manual_vnc_required: false,
+      },
+      nike: {
+        status: "logged_out",
+        logged_in: false,
+        keepalive_status: "idle",
+        auto_relogin_status: "idle",
+        manual_vnc_required: false,
+      },
+    });
+
+    const mockFetch = (url, init = {}) => {
+      const method = init.method || "GET";
+      const body = init.body ? JSON.parse(init.body) : null;
+      calls.push({ method, url, body });
+
+      if (url === "/api/pilot/status") return Promise.resolve(jsonResponse(200, currentStatus));
+      if (url.startsWith("/api/pilot/audits")) return Promise.resolve(jsonResponse(200, { items: [] }));
+      if (url === "/api/pilot/config" && method === "POST") {
+        if (keepaliveBehavior === "slow_race") {
+          return new Promise((resolve) => { resolveSlowConfig = resolve; });
+        }
+        currentStatus = {
+          ...currentStatus,
+          ...(typeof body.auto_keepalive_enabled === "boolean" ? { auto_keepalive_enabled: body.auto_keepalive_enabled } : {}),
+          ...(typeof body.auto_relogin_enabled === "boolean" ? { auto_relogin_enabled: body.auto_relogin_enabled } : {}),
+        };
+        return Promise.resolve(jsonResponse(200, { ok: true, status: currentStatus }));
+      }
+      if (url === "/api/pilot/sessions/keepalive" && method === "POST") {
+        if (keepaliveBehavior === "slow_race") {
+          return new Promise((resolve) => { resolveSlowKeepalive = resolve; });
+        }
+        if (keepaliveBehavior === "409_exec") {
+          return Promise.resolve(jsonResponse(409, { error: "execution_in_progress" }));
+        }
+        if (keepaliveBehavior === "manual_vnc") {
+          currentStatus = {
+            ...currentStatus,
+            sessions: {
+              ...currentStatus.sessions,
+              NikeSK: {
+                ...currentStatus.sessions.NikeSK,
+                status: "needs_attention",
+                status_label_sk: "Vyžaduje kontrolu",
+                logged_in: false,
+                needs_attention: true,
+                attention_reason: "challenge_2fa",
+                keepalive_status: "relogin_failed",
+                auto_relogin_status: "manual_vnc_required",
+                auto_relogin_reason: "challenge_2fa",
+                auto_relogin_cooldown_until: nowSec + 1200,
+                auto_relogin_cooldown_remaining_sec: 1200,
+                manual_vnc_required: true,
+              },
+            },
+          };
+          return Promise.resolve(jsonResponse(200, {
+            ok: true,
+            action: "keepalive",
+            results: {
+              FortunaSK: { bookmaker: "FortunaSK", outcome: "ok", logged_in: true, relogin_attempted: false, manual_vnc_required: false, detail: "ok" },
+              NikeSK: { bookmaker: "NikeSK", outcome: "relogin_failed", logged_in: false, relogin_attempted: true, manual_vnc_required: true, detail: "challenge_2fa" },
+            },
+            status: currentStatus,
+          }));
+        }
+        currentStatus = {
+          ...currentStatus,
+          sessions: {
+            FortunaSK: {
+              ...currentStatus.sessions.FortunaSK,
+              last_keepalive_at: nowSec,
+              keepalive_status: "ok",
+            },
+            NikeSK: {
+              ...currentStatus.sessions.NikeSK,
+              status: "logged_in",
+              status_label_sk: "Prihlásený",
+              logged_in: true,
+              balance_display: "310,00 €",
+              last_keepalive_at: nowSec,
+              keepalive_status: "relogin_ok",
+              auto_relogin_status: "ok",
+              auto_relogin_reason: "ok",
+              auto_relogin_attempted_at: nowSec,
+              manual_vnc_required: false,
+            },
+          },
+        };
+        return Promise.resolve(jsonResponse(200, {
+          ok: true,
+          action: "keepalive",
+          results: {
+            FortunaSK: { bookmaker: "FortunaSK", outcome: "ok", logged_in: true, relogin_attempted: false, manual_vnc_required: false, detail: "ok" },
+            NikeSK: { bookmaker: "NikeSK", outcome: "relogin_ok", logged_in: true, relogin_attempted: true, manual_vnc_required: false, detail: "ok" },
+          },
+          status: currentStatus,
+        }));
+      }
+      if (url === "/api/pilot/emergency-stop" && method === "POST") {
+        currentStatus = makeStatusPayload({
+          mode: "halted",
+          live_enabled: false,
+          halted: true,
+          halted_reason: "Núdzové zastavenie",
+          auto_keepalive_enabled: currentStatus.auto_keepalive_enabled,
+          auto_relogin_enabled: currentStatus.auto_relogin_enabled,
+        });
+        return Promise.resolve(jsonResponse(200, { ok: true, halted: true, status: currentStatus }));
+      }
+      return Promise.resolve(jsonResponse(404, { error: "not_found" }));
+    };
+
+    const root = dom.document.createElement("section");
+    const pilot = createPilotController({
+      getAuthKey: () => VALID_KEY,
+      fetchFn: mockFetch,
+      onChange: () => {
+        const sec = pilot.renderSection();
+        if (sec) { root.childNodes = []; root.appendChild(sec); }
+      },
+    });
+    await pilot.load({ includeAudits: false });
+
+    // Both resilience checkboxes are enabled even while pilot is HALTED!
+    const kaChk = root.find((e) => e.attrs.id === "p-pl-auto-keepalive");
+    const rlChk = root.find((e) => e.attrs.id === "p-pl-auto-relogin");
+    assert.ok(kaChk && rlChk);
+    assert.equal(kaChk.getAttribute("disabled"), null);
+    assert.equal(rlChk.getAttribute("disabled"), null);
+    assert.equal(kaChk.checked, true);
+    assert.equal(rlChk.checked, false);
+    assert.match(root.textContent, /Keep-alive OK · pred 5 min/);
+
+    // Info tooltip explains 1-attempt autofill, zero passwords, cooldown, VNC fallback
+    const tipBtn = root.find((e) => e.attrs.id === "p-pl-auto-relogin-tip-btn");
+    const tipNote = root.find((e) => e.attrs.id === "p-pl-auto-relogin-tip");
+    assert.equal(tipNote.getAttribute("hidden"), "");
+    tipBtn.dispatch("click");
+    const tipOpen = root.find((e) => e.attrs.id === "p-pl-auto-relogin-tip");
+    assert.equal(tipOpen.getAttribute("hidden"), null);
+    assert.match(tipOpen.textContent, /1 pokus.*Chrome autofill/i);
+    assert.match(tipOpen.textContent, /Žiadne heslá/);
+    assert.match(tipOpen.textContent, /2FA.*CAPTCHA.*VNC/i);
+
+    // Toggle keep-alive OFF -> POST /api/pilot/config {auto_keepalive_enabled: false}
+    root.find((e) => e.attrs.id === "p-pl-auto-keepalive").checked = false;
+    root.find((e) => e.attrs.id === "p-pl-auto-keepalive").dispatch("change");
+    await new Promise((r) => setTimeout(r, 15));
+    assert.deepEqual(calls.at(-1), { method: "POST", url: "/api/pilot/config", body: { auto_keepalive_enabled: false } });
+    assert.equal(pilot.getStatus().autoKeepaliveEnabled, false);
+
+    // Toggle auto-relogin ON -> POST /api/pilot/config {auto_relogin_enabled: true}
+    root.find((e) => e.attrs.id === "p-pl-auto-relogin").checked = true;
+    root.find((e) => e.attrs.id === "p-pl-auto-relogin").dispatch("change");
+    await new Promise((r) => setTimeout(r, 15));
+    assert.deepEqual(calls.at(-1), { method: "POST", url: "/api/pilot/config", body: { auto_relogin_enabled: true } });
+    assert.equal(pilot.getStatus().autoReloginEnabled, true);
+
+    // Manual Obnoviť relácie -> POST /api/pilot/sessions/keepalive {} -> Auto-relogin OK
+    root.find((e) => e.attrs["data-pilot-action"] === "sessions-keepalive").dispatch("click");
+    await new Promise((r) => setTimeout(r, 15));
+    assert.deepEqual(calls.at(-1), { method: "POST", url: "/api/pilot/sessions/keepalive", body: {} });
+    assert.match(root.textContent, /Auto-relogin OK/);
+    assert.match(root.textContent, /Auto-relogin cez Chrome autofill úspešný \(NikeSK\)/);
+
+    // Manual trigger returns manual_vnc_required -> urgent red alert + cooldown on NikeSK card
+    keepaliveBehavior = "manual_vnc";
+    root.find((e) => e.attrs["data-pilot-action"] === "sessions-keepalive").dispatch("click");
+    await new Promise((r) => setTimeout(r, 15));
+    const nkCard = root.find((e) => e.attrs["data-pilot-session"] === "NikeSK");
+    assert.equal(nkCard.attrs["data-manual-vnc-required"], "true");
+    assert.ok(String(nkCard.className).includes("is-bad"));
+    assert.ok(nkCard.find((e) => e.attrs["data-session-vnc-required-badge"] === "true"));
+    const vncAlert = nkCard.find((e) => e.attrs["data-manual-vnc-alert"] === "true");
+    assert.ok(vncAlert);
+    assert.match(vncAlert.textContent, /Vyžaduje VNC \(2FA \/ zlyhal auto-relogin\)/);
+    assert.match(vncAlert.textContent, /cooldown ešte 20 min/);
+
+    // 409 execution_in_progress handled cleanly with Slovak warning feedback
+    keepaliveBehavior = "409_exec";
+    root.find((e) => e.attrs["data-pilot-action"] === "sessions-keepalive").dispatch("click");
+    await new Promise((r) => setTimeout(r, 15));
+    assert.match(root.textContent, /Prebieha pokus mikro-pilota/);
+
+    // E-STOP race guard: slow in-flight POST /api/pilot/sessions/keepalive MUST NOT overwrite emergency-stop!
+    keepaliveBehavior = "slow_race";
+    root.find((e) => e.attrs["data-pilot-action"] === "sessions-keepalive").dispatch("click");
+    assert.ok(resolveSlowKeepalive);
+
+    root.find((e) => e.attrs["data-pilot-action"] === "emergency-stop").dispatch("click");
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(pilot.getStatus().mode.code, "halted");
+    assert.match(root.textContent, /NÚDZOVÝ STOP aktivovaný/);
+
+    // Late keepalive response claiming LIVE mode MUST be dropped!
+    resolveSlowKeepalive(jsonResponse(200, {
+      ok: true,
+      action: "keepalive",
+      results: {},
+      status: makeStatusPayload({ mode: "live", live_enabled: true }),
+    }));
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(pilot.getStatus().mode.code, "halted");
+    assert.equal(pilot.isLive(), false);
+    assert.doesNotMatch(root.textContent, /AKTÍVNY/);
+    assert.equal(resolveSlowConfig, null);
+
+    // Zero password inputs anywhere
+    assert.equal(root.findAll((e) => e.tagName === "INPUT" && e.attrs.type === "password").length, 0);
     pilot.wipe();
   }));
 });
