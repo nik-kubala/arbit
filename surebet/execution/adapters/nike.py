@@ -68,8 +68,8 @@ NIKE_SELECTOR_PROVENANCE = MappingProxyType(
         "betslip_empty_and_sticky_submit": "verified_live_r21",
         "betslip_core": "verified_r18",
         "tickets_nav_and_filter_tabs": "verified_live_r21",
-        "logged_in_inner_widget": "provisional_unobserved_authenticated",
-        "balance_display": "provisional_unobserved_authenticated",
+        "logged_in_inner_widget": "verified_live_r21_2",
+        "balance_display": "verified_live_r21_2",
         "ticket_receipt": "provisional_unobserved_authenticated",
         "open_ticket_row": "provisional_unobserved_authenticated",
         "storno_controls": "provisional_unobserved_authenticated",
@@ -80,11 +80,15 @@ NIKE_SELECTOR_PROVENANCE = MappingProxyType(
 NIKE_ACTIVE_SELECTORS = ActiveSelectorMap(
     bookmaker="NikeSK",
     selector_status=SELECTOR_STATUS_HYBRID_LIVE_R21,
-    dom_source="/tmp/ag-main-r21-logged-in-dom.md (2026-12-16 live proxmox2) + verified_r18 tools/prefill.js",
+    dom_source="/tmp/ag-main-r21-logged-in-dom.md + R21.2 live logged-in proxmox2 capture + verified_r18 tools/prefill.js",
     default_tickets_url=NIKE_TICKETS_URL,
     default_ledger_url="/moj-ucet/transakcie",
-    # Session health — provisional inner authenticated header selectors (overridable)
+    # Session health — verified live R21.2 header infobox + overridable fallbacks
     logged_in_indicators=(
+        '[data-atid="infobox-username"]',
+        '[data-atid="infobox-deposit-value"]',
+        '[data-atid="infobox-avatar"]',
+        '[data-atid="infobox-deposit"]',
         '[data-atid="header-user"]',
         '[data-atid="user-balance"]',
         '[data-atid="account-balance"]',
@@ -93,6 +97,9 @@ NIKE_ACTIVE_SELECTORS = ActiveSelectorMap(
         '[data-logged-in="true"]',
     ),
     balance_display=(
+        '[data-atid="infobox-deposit-value"]',
+        '[data-atid="infobox-deposit"]',
+        ".infobox-user-wallet .infobox-value",
         '[data-atid="user-balance"]',
         '[data-atid="account-balance"]',
         '[data-atid="header-balance"]',

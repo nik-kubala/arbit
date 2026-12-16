@@ -59,13 +59,13 @@ _FORTUNA_DORMANT_PW_REASONS: frozenset[str] = frozenset(
 
 FORTUNA_SELECTOR_PROVENANCE = MappingProxyType(
     {
-        "logged_out_indicators": "verified_live_r21",
-        "logged_in_mount_points": "verified_live_r21",
+        "logged_out_indicators": "verified_live_r21_2",
+        "logged_in_mount_points": "verified_live_r21_2",
         "selection_candidates": "verified_live_r21",
         "betslip_clear_and_empty": "verified_live_r21",
         "betslip_core": "verified_r18",
         "tickets_mfe_shell": "verified_live_r21",
-        "balance_display": "provisional_unobserved_authenticated",
+        "balance_display": "verified_live_r21_2",
         "ticket_receipt": "provisional_unobserved_authenticated",
         "open_ticket_row": "provisional_unobserved_authenticated",
         "storno_controls": "provisional_unobserved_authenticated",
@@ -76,11 +76,16 @@ FORTUNA_SELECTOR_PROVENANCE = MappingProxyType(
 FORTUNA_ACTIVE_SELECTORS = ActiveSelectorMap(
     bookmaker="FortunaSK",
     selector_status=SELECTOR_STATUS_HYBRID_LIVE_R21,
-    dom_source="/tmp/ag-main-r21-logged-in-dom.md (2026-12-16 live proxmox2) + verified_r18 tools/prefill.js",
+    dom_source="/tmp/ag-main-r21-logged-in-dom.md + R21.2 live logged-in proxmox2 capture + verified_r18 tools/prefill.js",
     default_tickets_url=FORTUNA_TICKETS_URL,
     default_ledger_url="/my-account/transactions",
-    # Session health — verified live R21 mount points + provisional authenticated inner selectors
+    # Session health — verified live R21.2 authenticated header + R21 mount points
     logged_in_indicators=(
+        "div#user-box-view",
+        "button#my-account-button",
+        "div#user-box",
+        "div#user-box-view-mobile",
+        'header#header a[href="/my-account/deposit"]',
         "div#my-account-app",
         'div#uwpLoginTimeCounter[aria-label="Trvanie relácie"]',
         "div#notification-hub-app",
@@ -92,6 +97,11 @@ FORTUNA_ACTIVE_SELECTORS = ActiveSelectorMap(
         '[data-logged-in="true"]',
     ),
     balance_display=(
+        "#user-box .money",
+        "#user-box .money-container",
+        "#user-box-view .money",
+        "button#my-account-button .money",
+        "#user-box-view",
         'div#my-account-app [data-test="user-balance"]',
         '[data-test="user-balance"]',
         '[data-test="account-balance"]',
@@ -99,14 +109,14 @@ FORTUNA_ACTIVE_SELECTORS = ActiveSelectorMap(
         ".user-balance",
         ".account-balance",
     ),
-    # Verified live R21/R21.1 guest/logged-out markers (FAIL CLOSED if ANY visible!)
-    # Note: div#notification-hub-app stays .hidden even when logged in (R21.1 live capture),
-    # so it must NOT be treated as a logged-out marker.
+    # Verified live R21/R21.1/R21.2 guest/logged-out markers (FAIL CLOSED if ANY visible!)
+    # Note: BOTH div#notification-hub-app (.hidden) and div#my-account-app (.w-0) remain
+    # collapsed in the DOM even when genuinely logged in (verified R21.1/R21.2 live capture),
+    # so neither may be treated as a logged-out marker.
     logged_out_indicators=(
         "button#login-btn",
         "button#login-btn-mobile",
         'a[href="/registracia"]',
-        "div#my-account-app.w-0",
         '[data-test="login-button"]',
         '[data-test="header-login"]',
         '[data-test="login-form"]',
@@ -438,20 +448,17 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
             if "nie ste prihlásený" in txt or "nie ste prihlaseny" in txt:
                 return "fortuna_toast:nie_ste_prihlaseny"
 
-        # 2. Verified live empty 0-width mount point: div#my-account-app.w-0
-        for el in self._driver.query_all("div#my-account-app"):
-            if _has_css_class(el, "w-0"):
-                return "fortuna_header:my_account_app_w0"
+        # Note (R21.1 / R21.2 live logged-in capture):
+        # - div#notification-hub-app stays `.hidden` even when genuinely logged in.
+        # - div#my-account-app stays `.w-0` even when genuinely logged in (collapsed account drawer!).
+        # Neither may be classified as logged out.
 
-        # Note (R21.1): div#notification-hub-app remains `.hidden` even when genuinely logged in
-        # on live ifortuna.sk (when no notification badge is active), so never classify it as logged out.
-
-        # 3. Verified live desktop/mobile login buttons & registration link
+        # 2. Verified live desktop/mobile login buttons & registration link
         for sel in ("button#login-btn", "button#login-btn-mobile", 'a[href="/registracia"]'):
             if any(el.is_visible() for el in self._driver.query_all(sel)):
                 return f"fortuna_guest_marker:{sel}"
 
-        # 4. Fallback body-text toast match
+        # 3. Fallback body-text toast match
         low_body = _norm_ci(body_raw)
         if "nie ste prihlásený." in low_body or "nie ste prihlaseny." in low_body:
             return "fortuna_body:nie_ste_prihlaseny"
@@ -461,13 +468,20 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
         """Verify POSITIVE FortunaSK logged-in header evidence (fail-closed on empty shells!)."""
         matched_sel: Optional[str] = None
 
-        # 1. Verified live mount point: div#my-account-app populated and NOT .w-0
-        for el in self._driver.query_all("div#my-account-app"):
-            if not el.is_visible() or _has_css_class(el, "w-0"):
-                continue
-            if _norm_text(el.inner_text()) or any(c.is_visible() for c in el.query_all("a, button, [data-test]")):
-                matched_sel = "div#my-account-app"
+        # 0. Verified live R21.2 authenticated header box (#user-box-view / #my-account-button / #user-box)
+        for sel in ("div#user-box-view", "button#my-account-button", "div#user-box", "div#user-box-view-mobile"):
+            if any(el.is_visible() for el in self._driver.query_all(sel)):
+                matched_sel = sel
                 break
+
+        # 1. Verified live mount point: div#my-account-app populated and NOT .w-0
+        if matched_sel is None:
+            for el in self._driver.query_all("div#my-account-app"):
+                if not el.is_visible() or _has_css_class(el, "w-0"):
+                    continue
+                if _norm_text(el.inner_text()) or any(c.is_visible() for c in el.query_all("a, button, [data-test]")):
+                    matched_sel = "div#my-account-app"
+                    break
 
         # 2. Verified live URHH session timer: div#uwpLoginTimeCounter[aria-label="Trvanie relácie"] populated
         if matched_sel is None:
@@ -488,15 +502,20 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
 
         # 3b. Header-scoped deposit link ONLY (NEVER match the 17 footer payment icons linking to /my-account/deposit!)
         if matched_sel is None:
-            for el in self._driver.query_all('header a[href="/my-account/deposit"]'):
-                if el.is_visible():
-                    matched_sel = 'header a[href="/my-account/deposit"]'
+            for sel in ('header#header a[href="/my-account/deposit"]', 'header a[href="/my-account/deposit"]'):
+                if any(el.is_visible() for el in self._driver.query_all(sel)):
+                    matched_sel = sel
                     break
 
         # 4. Provisional inner authenticated selectors (also usable in mocks / overrides)
         if matched_sel is None:
             for sel in self._selectors.logged_in_indicators:
                 if sel in (
+                    "div#user-box-view",
+                    "button#my-account-button",
+                    "div#user-box",
+                    "div#user-box-view-mobile",
+                    'header#header a[href="/my-account/deposit"]',
                     "div#my-account-app",
                     'div#uwpLoginTimeCounter[aria-label="Trvanie relácie"]',
                     "div#notification-hub-app",

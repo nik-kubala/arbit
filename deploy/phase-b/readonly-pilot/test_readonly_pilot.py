@@ -3834,6 +3834,135 @@ class TestSessionLogoutAndCheckCLIs(unittest.TestCase):
         self.assertIn("surebet-phase-b-ro-xvfb.service", sys_stops[1])
         self.assertNotIn("surebet-phase-b-ro-login@FortunaSK.service", sys_stops[1])
 
+    def test_r21_2_single_tab_cleanup_and_live_fortuna_nike_logged_in_probe_e2e(self) -> None:
+        """R21.2: verify Default/Sessions tab cleanup preserves Cookies & real live FortunaSK/NikeSK DOMs return logged_in + balance + 1 tab."""
+        import http.server
+        import threading
+
+        mod = self._load_vnc_login_module()
+        prof = self.tmp_dir / "prof_r212_tabs"
+        (prof / "Default" / "Sessions").mkdir(parents=True, mode=0o700)
+        (prof / "Default" / "Sessions" / "Session_123").write_bytes(b"snss")
+        (prof / "Default" / "Sessions" / "Tabs_123").write_bytes(b"tabs")
+        (prof / "Default" / "Last Tabs").write_bytes(b"legacy")
+        (prof / "Default" / "Cookies").write_bytes(b"cookies-must-survive")
+        mod._ensure_persist_session_cookies_pref(prof)
+        removed = mod._clear_saved_session_tabs(prof)
+        self.assertIn("Default/Sessions", removed)
+        self.assertIn("Default/Last Tabs", removed)
+        self.assertFalse((prof / "Default" / "Sessions").exists())
+        self.assertEqual((prof / "Default" / "Cookies").read_bytes(), b"cookies-must-survive")
+        prefs = json.loads((prof / "Default" / "Preferences").read_text(encoding="utf-8"))
+        self.assertEqual(prefs["session"]["restore_on_startup"], 1)
+        self.assertEqual(prefs["profile"]["exit_type"], "Normal")
+        self.assertTrue(prefs["profile"]["exited_cleanly"])
+
+        # Real Chrome loopback E2E against live-faithful FortunaSK & NikeSK logged-in headers (incl. Fortuna #my-account-app.w-0!)
+        from surebet.execution.readers.cdp import detect_chrome_binary
+
+        chrome_bin = detect_chrome_binary(None)
+        if not chrome_bin:
+            self.skipTest("No Chrome/Chromium binary installed for loopback E2E")
+
+        fortuna_html = (
+            "<!doctype html><html><head><title>Fortuna</title></head><body>"
+            '<header id="header" class="platform-header">'
+            '<div id="notification-hub-app" class="flex size-10 hidden"></div>'
+            '<div class="contents"><div class="hidden h-full md:flex">'
+            '<a href="/my-account/deposit">VKLAD</a>'
+            '<div id="user-box-view"><button id="my-account-button">'
+            '<div id="user-box"><div class="username">demo_u</div>'
+            '<div class="money-container"><div class="money"><span class="amount">51,20</span><span class="currency">€</span></div></div>'
+            '</div></button></div>'
+            '<div id="my-account-app" class="w-0"></div>'
+            "</div></div></header>"
+            "<div>Tiket je prázdny</div></body></html>"
+        ).encode("utf-8")
+        nike_html = (
+            "<!doctype html><html><head><title>Niké</title></head><body>"
+            '<header data-atid="header-container">'
+            '<a data-atid="infobox-username" href="/osobna-zona">demo_u</a>'
+            '<div class="infobox-user-wallet">'
+            '<div data-atid="infobox-deposit"><a data-atid="infobox-deposit-value" href="/osobna-zona/vklad-na-ucet">28,40 €</a></div>'
+            "</div></header></body></html>"
+        ).encode("utf-8")
+
+        class _H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_a):
+                pass
+
+            def do_GET(self):
+                body = fortuna_html if self.path.startswith("/fortuna") else nike_html
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _H)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            # Pre-seed accumulated Sessions files in FortunaSK profile and verify 2 consecutive runs keep tab_count==1 & Sessions cleared!
+            f_prof = self.profiles_root / "FortunaSK"
+            (f_prof / "Default" / "Sessions").mkdir(parents=True, mode=0o700, exist_ok=True)
+            os.chmod(f_prof, 0o700)
+            os.chmod(f_prof / "Default", 0o700)
+            (f_prof / "Default" / "Sessions" / "Session_old").write_bytes(b"stale-tabs")
+            (f_prof / "Default" / "Cookies").write_bytes(b"sqlite-placeholder")
+
+            for run_idx in (1, 2):
+                rep_f = self.tmp_dir / f"r212_fortuna_rep_{run_idx}.json"
+                r_f = run_check_session_cli(
+                    [
+                        "FortunaSK",
+                        "--mode",
+                        "probe",
+                        "--offline-fixture",
+                        "--url",
+                        f"http://127.0.0.1:{port}/fortuna",
+                        "--chrome-bin",
+                        chrome_bin,
+                        "--cdp-port",
+                        "0",
+                        "--report-out",
+                        str(rep_f),
+                    ],
+                    self.base_env,
+                )
+                self.assertEqual(r_f.returncode, 0, f"run {run_idx} failed: {r_f.stderr}")
+                p_f = json.loads(r_f.stdout)
+                self.assertTrue(p_f["logged_in"], f"run {run_idx}: {p_f}")
+                self.assertEqual(p_f["status"], "logged_in")
+                self.assertEqual(p_f["balance_minor"], 5120)
+                raw_rep_f = json.loads(rep_f.read_text(encoding="utf-8"))
+                self.assertEqual(raw_rep_f["metadata"]["tab_count"], 1, f"run {run_idx}: {raw_rep_f}")
+                self.assertFalse((f_prof / "Default" / "Sessions").exists(), f"run {run_idx}: Sessions dir must be cleaned!")
+
+            r_n = run_check_session_cli(
+                [
+                    "NikeSK",
+                    "--mode",
+                    "probe",
+                    "--offline-fixture",
+                    "--url",
+                    f"http://127.0.0.1:{port}/nike",
+                    "--chrome-bin",
+                    chrome_bin,
+                    "--cdp-port",
+                    "0",
+                ],
+                self.base_env,
+            )
+            self.assertEqual(r_n.returncode, 0, r_n.stderr)
+            p_n = json.loads(r_n.stdout)
+            self.assertTrue(p_n["logged_in"], p_n)
+            self.assertEqual(p_n["status"], "logged_in")
+            self.assertEqual(p_n["balance_minor"], 2840)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

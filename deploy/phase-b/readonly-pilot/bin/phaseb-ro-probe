@@ -1239,6 +1239,43 @@ def _write_sanitized_0600_json(path: Path, payload: dict[str, Any]) -> None:
         os.umask(old_umask)
 
 
+def _clear_saved_session_tabs(profile_path: Path | None) -> None:
+    """Remove Chromium saved-tab restore files WITHOUT touching cookies/storage."""
+    if profile_path is None or not profile_path.exists() or profile_path.is_symlink():
+        return
+    default_dir = profile_path / "Default"
+    if not default_dir.is_dir() or default_dir.is_symlink():
+        return
+    sessions_dir = default_dir / "Sessions"
+    try:
+        st_sess = os.lstat(str(sessions_dir))
+    except FileNotFoundError:
+        st_sess = None
+    if st_sess is not None and not stat.S_ISLNK(st_sess.st_mode) and stat.S_ISDIR(st_sess.st_mode):
+        try:
+            for entry in os.scandir(str(sessions_dir)):
+                try:
+                    if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                        os.unlink(entry.path)
+                except OSError:
+                    pass
+            os.rmdir(str(sessions_dir))
+        except OSError:
+            pass
+    for legacy_name in ("Current Session", "Current Tabs", "Last Session", "Last Tabs"):
+        fp = default_dir / legacy_name
+        try:
+            st_fp = os.lstat(str(fp))
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(st_fp.st_mode) or stat.S_ISDIR(st_fp.st_mode):
+            continue
+        try:
+            os.unlink(str(fp))
+        except OSError:
+            pass
+
+
 def _enforce_0600_if_exists(path: Path | None) -> None:
     if path is not None and path.is_file() and not path.is_symlink():
         try:
@@ -1568,6 +1605,8 @@ def main(argv: list[str] | None = None) -> int:
         prev_sigint = signal.signal(signal.SIGINT, _on_signal)
         old_umask = os.umask(0o077)
         rc = 1
+        if user_data_dir:
+            _clear_saved_session_tabs(Path(user_data_dir))
         try:
             proc = subprocess.Popen(
                 cli_cmd,
@@ -1588,6 +1627,8 @@ def main(argv: list[str] | None = None) -> int:
             os.umask(old_umask)
             if proc is not None:
                 _terminate_process_group(proc)
+            if user_data_dir:
+                _clear_saved_session_tabs(Path(user_data_dir))
             signal.signal(signal.SIGTERM, prev_sigterm)
             signal.signal(signal.SIGINT, prev_sigint)
             _enforce_0600_if_exists(report_path)

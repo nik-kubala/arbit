@@ -1390,12 +1390,66 @@ def assert_safe_login_chrome_args(chrome_args: list[str]) -> None:
             raise VncLoginFailure("CDP remote debugging port must stay closed during manual VNC login.", exit_code=10)
 
 
+def _clear_saved_session_tabs(profile_dir: Path) -> tuple[str, ...]:
+    """Remove Chromium saved-tab restore files WITHOUT touching cookies or storage.
+
+    With ``session.restore_on_startup = 1`` active (required on Linux Chromium so
+    ``is_persistent=0`` session cookies stay in ``Default/Cookies``), leaving
+    ``Default/Sessions/{Session_*,Tabs_*}`` on disk causes Chromium to restore
+    all prior tabs AND append the CLI startup URL on every launch (accumulating
+    6+ tabs and spiking CPU PSI). Clearing ONLY saved tab-restore files preserves
+    100% of persistent and session cookies while guaranteeing strictly 1 tab.
+    Refuses symlinks; never touches ``Cookies``, ``Local Storage``, or ``Preferences``.
+    """
+    if not profile_dir.exists() or profile_dir.is_symlink():
+        return ()
+    default_dir = profile_dir / "Default"
+    if not default_dir.is_dir() or default_dir.is_symlink():
+        return ()
+    removed: list[str] = []
+    sessions_dir = default_dir / "Sessions"
+    try:
+        st_sess = os.lstat(str(sessions_dir))
+    except FileNotFoundError:
+        st_sess = None
+    if st_sess is not None and not stat.S_ISLNK(st_sess.st_mode) and stat.S_ISDIR(st_sess.st_mode):
+        try:
+            for entry in os.scandir(str(sessions_dir)):
+                try:
+                    if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                        os.unlink(entry.path)
+                        removed.append(f"Default/Sessions/{entry.name}")
+                except OSError:
+                    pass
+            os.rmdir(str(sessions_dir))
+            removed.append("Default/Sessions")
+        except OSError:
+            pass
+    for legacy_name in ("Current Session", "Current Tabs", "Last Session", "Last Tabs"):
+        fp = default_dir / legacy_name
+        try:
+            st_fp = os.lstat(str(fp))
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(st_fp.st_mode) or stat.S_ISDIR(st_fp.st_mode):
+            continue
+        try:
+            os.unlink(str(fp))
+            removed.append(f"Default/{legacy_name}")
+        except OSError:
+            pass
+    return tuple(removed)
+
+
 def _ensure_persist_session_cookies_pref(profile_dir: Path) -> None:
     """Ensure Chromium ``Default/Preferences`` sets ``session.restore_on_startup = 1``.
 
     On Linux Chromium, ``is_persistent=0`` (``expires_utc=0``) session cookies such as
     FortunaSK ``api.ifortuna.sk`` / ``www.ifortuna.sk`` auth cookies are only written to
     and retained across launches in ``Default/Cookies`` when ``restore_on_startup == 1``.
+    Also normalizes ``profile.exit_type = "Normal"`` and ``profile.exited_cleanly = True``
+    (called strictly after ``clean_stale_singleton_locks`` proves no live browser owns the
+    profile) so Chromium never prompts to restore stale tabs.
     Refuses symlinks and preserves all existing preference keys atomically (``0600``).
     """
     if not profile_dir.exists() or profile_dir.is_symlink():
@@ -1416,12 +1470,25 @@ def _ensure_persist_session_cookies_pref(profile_dir: Path) -> None:
         except (OSError, ValueError):
             prefs = {}
     sess = prefs.get("session")
-    if isinstance(sess, dict) and sess.get("restore_on_startup") == 1:
+    prof_section = prefs.get("profile")
+    already_ok = (
+        isinstance(sess, dict)
+        and sess.get("restore_on_startup") == 1
+        and isinstance(prof_section, dict)
+        and prof_section.get("exit_type") == "Normal"
+        and prof_section.get("exited_cleanly") is True
+    )
+    if already_ok:
         return
     if not isinstance(sess, dict):
         sess = {}
         prefs["session"] = sess
     sess["restore_on_startup"] = 1
+    if not isinstance(prof_section, dict):
+        prof_section = {}
+        prefs["profile"] = prof_section
+    prof_section["exit_type"] = "Normal"
+    prof_section["exited_cleanly"] = True
     tmp_path = default_dir / f".Preferences.tmp.{os.getpid()}.{time.time_ns()}"
     old_umask = os.umask(0o077)
     try:
@@ -2164,6 +2231,7 @@ def _cmd_run_session(args: argparse.Namespace, env: dict[str, str]) -> int:
         ensure_profile_dir_0700(profile_dir)
         clean_stale_singleton_locks(profile_dir)
         _ensure_persist_session_cookies_pref(profile_dir)
+        _clear_saved_session_tabs(profile_dir)
 
         chrome_bin = args.chrome_bin or env.get("PHASE_B_CHROME_BIN", DEFAULT_CHROME_BIN).strip()
         if not chrome_bin or not os.path.isfile(chrome_bin) or not os.access(chrome_bin, os.X_OK):
@@ -2263,6 +2331,7 @@ def _cmd_run_session(args: argparse.Namespace, env: dict[str, str]) -> int:
             os.umask(old_umask)
             if proc is not None:
                 _terminate_chromium_gracefully(proc)
+            _clear_saved_session_tabs(profile_dir)
             signal.signal(signal.SIGTERM, prev_term)
             signal.signal(signal.SIGINT, prev_int)
 

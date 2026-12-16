@@ -970,12 +970,14 @@ class TestSessionHealth(unittest.TestCase):
         self.assertEqual(r_f_vis_pw.status, SessionHealthStatus.LOGGED_OUT)
         self.assertEqual(r_f_vis_pw.anomaly_code, AnomalyCode.LOGGED_OUT)
 
-        # 2. FortunaSK logged-out expired session (/user/betslips toast "Nie ste prihlásený." + #login-btn + div#my-account-app.w-0)
+        # 2. FortunaSK logged-out expired session (/user/betslips toast "Nie ste prihlásený." + #login-btn + #registracia)
+        # Note (R21.2 live logged-in capture): div#my-account-app keeps class="w-0" even when genuinely
+        # logged in (collapsed account drawer), so an empty w-0 alone is inconclusive (NEEDS_ATTENTION),
+        # never LOGGED_IN and never a false LOGGED_OUT override when #user-box-view is present!
         for label, extra_els in (
             ("login-btn", {"button#login-btn": [FakeElement(text="Prihlásiť")]}),
             ("login-btn-mobile", {"button#login-btn-mobile": [FakeElement(text="Prihlásiť")]}),
             ("registracia", {'a[href="/registracia"]': [FakeElement(text="Registrácia")]}),
-            ("my-account-w0", {"div#my-account-app": [FakeElement(text="", attrs={"class": "w-0"}, visible=False)]}),
             ("toast-nie-ste-prihlaseny", {".info-card__text": [FakeElement(text="Nie ste prihlásený.")]}),
             ("blocking-login-modal", {'[aria-modal="true"] input[type="password"]': [FakeElement(text="")], "div#my-account-app": [FakeElement(text="Acc")]}),
         ):
@@ -987,6 +989,62 @@ class TestSessionHealth(unittest.TestCase):
                 self.assertFalse(r.logged_in)
                 self.assertEqual(r.status, SessionHealthStatus.LOGGED_OUT)
                 self.assertEqual(r.anomaly_code, AnomalyCode.LOGGED_OUT)
+
+        # 2b. R21.2 live logged-in FortunaSK DOM: div#my-account-app.w-0 + div#notification-hub-app.hidden
+        #     coexist with #user-box-view / #my-account-button / #user-box .money -> MUST detect LOGGED_IN + balance!
+        drv_f_r212 = FakeDriver(
+            url="https://www.ifortuna.sk/stavkovanie",
+            elements={
+                "body": [FakeElement(text="Stávkovanie\nTiket je prázdny")],
+                "div#my-account-app": [FakeElement(text="", attrs={"class": "w-0"}, visible=False)],
+                "div#notification-hub-app": [FakeElement(text="", attrs={"class": "flex size-10 hidden"}, visible=False)],
+                "div#user-box-view": [FakeElement(text="user 42,50 €", visible=True)],
+                "button#my-account-button": [FakeElement(text="user 42,50 €", visible=True)],
+                "div#user-box": [FakeElement(text="user 42,50 €", visible=True)],
+                "#user-box .money": [FakeElement(text="42,50 €", visible=True)],
+            },
+        )
+        r_f_r212 = FortunaSKAdapter(drv_f_r212).check_session_health(observed_at=1000.0)
+        self.assertTrue(r_f_r212.healthy)
+        self.assertTrue(r_f_r212.logged_in)
+        self.assertEqual(r_f_r212.status, SessionHealthStatus.LOGGED_IN)
+        self.assertEqual(r_f_r212.balance_minor, 4250)
+
+        # 2c. R21.2 fail-closed: div#my-account-app.w-0 ALONE without positive auth markers MUST stay logged_in=False!
+        drv_f_w0_only = FakeDriver(
+            url="https://www.ifortuna.sk/stavkovanie",
+            elements={
+                "body": [FakeElement(text="Stávkovanie")],
+                "div#my-account-app": [FakeElement(text="", attrs={"class": "w-0"}, visible=False)],
+            },
+        )
+        r_f_w0_only = FortunaSKAdapter(drv_f_w0_only).check_session_health(observed_at=1000.0)
+        self.assertFalse(r_f_w0_only.healthy)
+        self.assertFalse(r_f_w0_only.logged_in)
+        self.assertEqual(r_f_w0_only.status, SessionHealthStatus.NEEDS_ATTENTION)
+
+        # 2d. R21.2 live logged-in NikeSK DOM: header[data-atid="header-container"] + infobox-username + infobox-deposit-value
+        drv_n_r212 = FakeDriver(
+            url="https://www.nike.sk/tipovanie",
+            elements={
+                "body": [FakeElement(text="Tipovanie")],
+                'header[data-atid="header-container"]': [
+                    FakeElement(
+                        text="u 37,25 €",
+                        visible=True,
+                        children={
+                            '[data-atid="infobox-username"]': [FakeElement(text="u", visible=True)],
+                            '[data-atid="infobox-deposit-value"]': [FakeElement(text="37,25 €", visible=True)],
+                        },
+                    )
+                ],
+            },
+        )
+        r_n_r212 = NikeSKAdapter(drv_n_r212).check_session_health(observed_at=1000.0)
+        self.assertTrue(r_n_r212.healthy)
+        self.assertTrue(r_n_r212.logged_in)
+        self.assertEqual(r_n_r212.status, SessionHealthStatus.LOGGED_IN)
+        self.assertEqual(r_n_r212.balance_minor, 3725)
 
         # 3. NikeSK live R21 expired-session guest markers
         for label, extra_els in (
@@ -1539,7 +1597,9 @@ class TestDriverSecurityAndProfileLocks(unittest.TestCase):
         self.assertEqual(NIKE_TICKETS_URL, "/moje-tikety")
         self.assertEqual(FORTUNA_ACTIVE_SELECTORS.selector_status, SELECTOR_STATUS_HYBRID_LIVE_R21)
         self.assertEqual(NIKE_ACTIVE_SELECTORS.selector_status, SELECTOR_STATUS_HYBRID_LIVE_R21)
-        self.assertEqual(FORTUNA_ACTIVE_SELECTORS.selector_provenance["logged_out_indicators"], "verified_live_r21")
+        self.assertEqual(FORTUNA_ACTIVE_SELECTORS.selector_provenance["logged_out_indicators"], "verified_live_r21_2")
+        self.assertEqual(FORTUNA_ACTIVE_SELECTORS.selector_provenance["balance_display"], "verified_live_r21_2")
+        self.assertEqual(NIKE_ACTIVE_SELECTORS.selector_provenance["balance_display"], "verified_live_r21_2")
         self.assertEqual(
             FORTUNA_ACTIVE_SELECTORS.selector_provenance["storno_controls"],
             "provisional_unobserved_authenticated",
@@ -1559,6 +1619,57 @@ class TestDriverSecurityAndProfileLocks(unittest.TestCase):
         # Verify per-call audit= override records to the passed recorder (not self.audit)
         drv, _ = _build_fortuna_match_driver(odds="2.15")
         with tempfile.TemporaryDirectory() as tmp:
+            # Verify R21.2 single-tab saved-session cleanup preserves Cookies & restore_on_startup=1
+            from surebet.execution.adapters.driver import (
+                clear_saved_session_tabs,
+                enforce_single_cdp_tab,
+                ensure_persist_session_cookies_pref,
+            )
+
+            prof = Path(tmp) / "FortunaSK"
+            (prof / "Default" / "Sessions").mkdir(parents=True, mode=0o700)
+            (prof / "Default" / "Sessions" / "Session_1").write_bytes(b"tabs")
+            (prof / "Default" / "Sessions" / "Tabs_1").write_bytes(b"tabs")
+            (prof / "Default" / "Last Session").write_bytes(b"legacy")
+            (prof / "Default" / "Cookies").write_bytes(b"keep-my-cookies")
+            ensure_persist_session_cookies_pref(prof)
+            removed = clear_saved_session_tabs(prof)
+            self.assertIn("Default/Sessions", removed)
+            self.assertIn("Default/Last Session", removed)
+            self.assertFalse((prof / "Default" / "Sessions").exists())
+            self.assertFalse((prof / "Default" / "Last Session").exists())
+            self.assertEqual((prof / "Default" / "Cookies").read_bytes(), b"keep-my-cookies")
+            prefs = json.loads((prof / "Default" / "Preferences").read_text(encoding="utf-8"))
+            self.assertEqual(prefs["session"]["restore_on_startup"], 1)
+            self.assertEqual(prefs["profile"]["exit_type"], "Normal")
+            self.assertTrue(prefs["profile"]["exited_cleanly"])
+
+            # Verify enforce_single_cdp_tab closes extra page targets and leaves strictly 1
+            class _FakeCdp:
+                def __init__(self) -> None:
+                    self.targets = [
+                        {"targetId": "keep", "type": "page", "url": "https://www.ifortuna.sk/"},
+                        {"targetId": "extra1", "type": "page", "url": "about:blank"},
+                        {"targetId": "extra2", "type": "page", "url": "https://www.ifortuna.sk/stavkovanie"},
+                        {"targetId": "sw1", "type": "service_worker", "url": "https://www.ifortuna.sk/sw.js"},
+                    ]
+                    self.closed: list[str] = []
+
+                def send(self, method: str, params=None):
+                    if method == "Target.getTargets":
+                        return {"targetInfos": list(self.targets)}
+                    if method == "Target.closeTarget":
+                        tid = params["targetId"]
+                        self.closed.append(tid)
+                        self.targets = [t for t in self.targets if t["targetId"] != tid]
+                        return {"success": True}
+                    raise AssertionError(method)
+
+            fc = _FakeCdp()
+            rem_count = enforce_single_cdp_tab(fc, "keep")
+            self.assertEqual(rem_count, 1)
+            self.assertEqual(fc.closed, ["extra1", "extra2"])
+
             rec_a = AuditRecorder(audit_root=Path(tmp) / "a", bookmaker="FortunaSK", dry_run=True)
             rec_b = AuditRecorder(audit_root=Path(tmp) / "b", bookmaker="FortunaSK", dry_run=True)
             try:

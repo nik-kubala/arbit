@@ -963,7 +963,9 @@ class ActiveCdpPageDriver:
         if self._cached_root_id is not None:
             return self._cached_root_id
         try:
-            res = self._send("DOM.getDocument", {"depth": -1, "pierce": False})
+            # depth=0 returns the document root nodeId in ~1ms (vs ~1.5s for depth=-1 on large SPAs);
+            # Blink executes DOM.querySelectorAll / DOM.getOuterHTML natively against root nodeId.
+            res = self._send("DOM.getDocument", {"depth": 0, "pierce": False})
             root = res.get("root") or {}
             nid = root.get("nodeId")
             if isinstance(nid, int) and nid > 0:
@@ -1204,6 +1206,138 @@ def cleanup_stale_profile_locks(profile_path: Path | str) -> tuple[str, ...]:
     return tuple(removed)
 
 
+def ensure_persist_session_cookies_pref(profile_path: Path | str) -> None:
+    """Atomically set ``session.restore_on_startup=1`` + clean exit_type in ``Default/Preferences``.
+
+    Preserves ``is_persistent=0`` (``expires_utc=0``) session cookies across Chromium launches
+    without leaving a crashed-exit prompt. Call only when no live Chromium owns the profile.
+    """
+    p = Path(profile_path)
+    if ".." in p.parts or not p.exists() or p.is_symlink():
+        return
+    default_dir = p / "Default"
+    if default_dir.is_symlink():
+        return
+    default_dir.mkdir(mode=0o700, exist_ok=True)
+    prefs_path = default_dir / "Preferences"
+    if prefs_path.is_symlink():
+        return
+    try:
+        prefs = json.loads(prefs_path.read_text(encoding="utf-8")) if prefs_path.is_file() else {}
+        if not isinstance(prefs, dict):
+            prefs = {}
+        sess = prefs.get("session")
+        prof_section = prefs.get("profile")
+        if (
+            isinstance(sess, dict)
+            and sess.get("restore_on_startup") == 1
+            and isinstance(prof_section, dict)
+            and prof_section.get("exit_type") == "Normal"
+            and prof_section.get("exited_cleanly") is True
+        ):
+            return
+        if not isinstance(sess, dict):
+            sess = {}
+            prefs["session"] = sess
+        sess["restore_on_startup"] = 1
+        if not isinstance(prof_section, dict):
+            prof_section = {}
+            prefs["profile"] = prof_section
+        prof_section["exit_type"] = "Normal"
+        prof_section["exited_cleanly"] = True
+        tmp_path = default_dir / f".Preferences.tmp.{os.getpid()}.{time.time_ns()}"
+        fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(prefs, fh, separators=(",", ":"))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(str(tmp_path), 0o600)
+        os.replace(str(tmp_path), str(prefs_path))
+    except (OSError, ValueError):
+        pass
+
+
+def clear_saved_session_tabs(profile_path: Path | str) -> tuple[str, ...]:
+    """Remove Chromium saved-tab restore files WITHOUT touching cookies or storage.
+
+    Prevents tab accumulation when ``session.restore_on_startup == 1`` is active so every
+    browser launch opens strictly 1 tab while retaining both persistent and session cookies.
+    Refuses symlinks and path traversal.
+    """
+    p = Path(profile_path)
+    if ".." in p.parts:
+        raise BrowserDriverError(f"Refusing path traversal in profile_path: {p}")
+    if not p.exists() or p.is_symlink():
+        return ()
+    default_dir = p / "Default"
+    if not default_dir.is_dir() or default_dir.is_symlink():
+        return ()
+    removed: list[str] = []
+    sessions_dir = default_dir / "Sessions"
+    try:
+        st_sess = os.lstat(str(sessions_dir))
+    except FileNotFoundError:
+        st_sess = None
+    if st_sess is not None and not stat.S_ISLNK(st_sess.st_mode) and stat.S_ISDIR(st_sess.st_mode):
+        try:
+            for entry in os.scandir(str(sessions_dir)):
+                try:
+                    if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                        os.unlink(entry.path)
+                        removed.append(f"Default/Sessions/{entry.name}")
+                except OSError:
+                    pass
+            os.rmdir(str(sessions_dir))
+            removed.append("Default/Sessions")
+        except OSError:
+            pass
+    for legacy_name in ("Current Session", "Current Tabs", "Last Session", "Last Tabs"):
+        fp = default_dir / legacy_name
+        try:
+            st_fp = os.lstat(str(fp))
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(st_fp.st_mode) or stat.S_ISDIR(st_fp.st_mode):
+            continue
+        try:
+            os.unlink(str(fp))
+            removed.append(f"Default/{legacy_name}")
+        except OSError:
+            pass
+    return tuple(removed)
+
+
+def enforce_single_cdp_tab(client: ActiveCdpClient, keep_target_id: str) -> int:
+    """Close every CDP ``page`` target except ``keep_target_id`` and return remaining page count."""
+    infos = client.send("Target.getTargets").get("targetInfos") or ()
+    extras = [
+        str(t.get("targetId") or "")
+        for t in infos
+        if isinstance(t, Mapping) and t.get("type") == "page" and t.get("targetId") and t.get("targetId") != keep_target_id
+    ]
+    for tid in extras:
+        try:
+            client.send("Target.closeTarget", {"targetId": tid})
+        except Exception:
+            pass
+    if extras:
+        for _ in range(10):
+            rem = [
+                t
+                for t in (client.send("Target.getTargets").get("targetInfos") or ())
+                if isinstance(t, Mapping) and t.get("type") == "page"
+            ]
+            if len(rem) <= 1:
+                return len(rem)
+            time.sleep(0.05)
+    final_pages = [
+        t
+        for t in (client.send("Target.getTargets").get("targetInfos") or ())
+        if isinstance(t, Mapping) and t.get("type") == "page"
+    ]
+    return len(final_pages)
+
+
 def ensure_driver(page_or_driver: Any) -> BrowserDriver:
     """Accept either a ``BrowserDriver`` or a Playwright sync ``Page`` and return a ``BrowserDriver``."""
     if isinstance(page_or_driver, BrowserDriver):
@@ -1236,5 +1370,8 @@ __all__ = [
     "UnsafeNavigationUrlError",
     "assert_safe_http_url",
     "cleanup_stale_profile_locks",
+    "clear_saved_session_tabs",
+    "enforce_single_cdp_tab",
     "ensure_driver",
+    "ensure_persist_session_cookies_pref",
 ]
