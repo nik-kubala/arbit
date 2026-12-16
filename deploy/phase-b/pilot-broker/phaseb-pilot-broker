@@ -1,0 +1,509 @@
+#!/usr/bin/env python3
+"""Hardened least-privilege AF_UNIX broker for Surebet Phase B Pilot (R21).
+
+Bridges the unprivileged ``surebet-server`` Inspector process and the isolated
+``surebet-exec`` Phase B pilot domain WITHOUT weakening ``0700`` profile/audit
+permissions or granting ``sudo`` to Inspector:
+
+- ``--mode audit`` (runs as ``surebet-exec``, ``InaccessiblePaths`` blocks
+  ``profiles/`` and ``/etc/surebet-phase-b``): serves strictly read-only
+  ``count_attempts``, ``list_attempts``, ``read_attempt``, ``read_screenshot``
+  over ``/run/surebet-phase-b/audit-broker.sock`` matching
+  ``surebet.inspector.pilot_routes.UnixSocketAuditReader``.
+- ``--mode session`` (runs as ``root``): accepts ONLY allowlisted
+  ``{action, bookmaker}`` requests (``login-start``, ``login-stop``, ``check``,
+  ``logout`` for ``FortunaSK`` / ``NikeSK``) and invokes the fixed, hardcoded
+  ``vnc-login-profile`` CLI with ``shell=False``, returning sanitized JSON
+  matching ``surebet.inspector.pilot_routes.UnixSocketSessionBridge``.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import pwd
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Callable, Mapping
+
+ALLOWED_BOOKMAKERS: frozenset[str] = frozenset(("FortunaSK", "NikeSK"))
+ALLOWED_SESSION_ACTIONS: frozenset[str] = frozenset(("login-start", "login-stop", "check", "logout"))
+ALLOWED_CHECK_MODES: frozenset[str] = frozenset(("probe", "offline"))
+ALLOWED_AUDIT_ACTIONS: frozenset[str] = frozenset(
+    ("count_attempts", "list_attempts", "read_attempt", "read_screenshot")
+)
+MAX_REQUEST_BYTES: int = 16 * 1024
+PNG_MAGIC: bytes = b"\x89PNG\r\n\x1a\n"
+MAX_PNG_BYTES: int = 8 * 1024 * 1024
+DEFAULT_VNC_HELPER: str = "/opt/surebet-phase-b/readonly-pilot/bin/vnc-login-profile"
+DEFAULT_AUDIT_DIR: str = "/var/lib/surebet-phase-b/audit"
+DEFAULT_PROBE_USER: str = "surebet-exec"
+DEFAULT_PROBE_GROUP: str = "surebet-exec"
+DEFAULT_PROBE_PYTHONPATH: str = "/opt/surebet-phase-b/current"
+
+
+def _resolve_allowed_uids(usernames: list[str], *, allow_current_uid: bool) -> set[int]:
+    uids: set[int] = set()
+    if allow_current_uid:
+        uids.add(os.geteuid())
+    for name in usernames:
+        cleaned = name.strip()
+        if not cleaned:
+            continue
+        if cleaned.isdigit():
+            uids.add(int(cleaned))
+            continue
+        try:
+            uids.add(pwd.getpwnam(cleaned).pw_uid)
+        except KeyError:
+            continue
+    return uids
+
+
+def _check_peer_cred(conn: socket.socket, allowed_uids: set[int]) -> tuple[bool, str]:
+    """Verify Linux SO_PEERCRED UID against allowlist; always fail closed on empty allowlist or error."""
+    if not allowed_uids:
+        return False, "empty_allowlist"
+    so_peercred = getattr(socket, "SO_PEERCRED", None)
+    if so_peercred is None:
+        if sys.platform.startswith("linux"):
+            return False, "peercred_unavailable"
+        # Non-Linux (macOS) loopback unit tests: require explicit --allow-current-uid match.
+        return (os.geteuid() in allowed_uids), f"non_linux_euid={os.geteuid()}"
+    try:
+        raw = conn.getsockopt(socket.SOL_SOCKET, so_peercred, struct.calcsize("3i"))
+        pid, uid, _gid = struct.unpack("3i", raw)
+    except OSError:
+        return False, "peercred_error"
+    if uid not in allowed_uids:
+        return False, f"uid_denied:{uid}"
+    return True, f"pid={pid},uid={uid}"
+
+
+def _parse_json_line(raw: bytes) -> dict[str, Any] | None:
+    if not raw or len(raw) > MAX_REQUEST_BYTES or not raw.endswith(b"\n"):
+        return None
+    try:
+        obj = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(obj, dict):
+        return None
+    return obj
+
+
+def _json_err(http_status: int, code: str, detail: str, extra: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    out: dict[str, Any] = {"ok": False, "http_status": http_status, "error": code, "detail": detail}
+    if extra:
+        for k, v in extra.items():
+            if k not in out:
+                out[k] = v
+    return out
+
+
+class AuditBrokerHandler:
+    """Strictly read-only handler backed by ``FilesystemAuditReader``."""
+
+    def __init__(self, audit_dir: str | Path) -> None:
+        from surebet.inspector.pilot_routes import FilesystemAuditReader, PilotApiError
+
+        self._reader = FilesystemAuditReader(audit_dir)
+        self._api_err = PilotApiError
+
+    def handle(self, req: Mapping[str, Any]) -> dict[str, Any]:
+        action = req.get("action")
+        if not isinstance(action, str) or action not in ALLOWED_AUDIT_ACTIONS:
+            return _json_err(400, "invalid_request", "Nepovolená akcia audit brokera.")
+        try:
+            if action == "count_attempts":
+                return {"ok": True, "http_status": 200, "total": int(self._reader.count_attempts())}
+            if action == "list_attempts":
+                limit = req.get("limit", 50)
+                offset = req.get("offset", 0)
+                if isinstance(limit, bool) or not isinstance(limit, int) or not (1 <= limit <= 200):
+                    return _json_err(400, "invalid_request", "limit musí byť 1..200.")
+                if isinstance(offset, bool) or not isinstance(offset, int) or not (0 <= offset <= 100_000):
+                    return _json_err(400, "invalid_request", "offset musí byť 0..100000.")
+                status = req.get("status")
+                mode = req.get("mode")
+                date = req.get("date")
+                res = self._reader.list_attempts(
+                    limit=limit,
+                    offset=offset,
+                    status=str(status) if isinstance(status, str) else None,
+                    mode=str(mode) if isinstance(mode, str) else None,
+                    date=str(date) if isinstance(date, str) else None,
+                )
+                return {"ok": True, "http_status": 200, "total": res["total"], "items": res["items"]}
+            if action == "read_attempt":
+                aid = req.get("attempt_id")
+                if not isinstance(aid, str) or not aid:
+                    return _json_err(400, "invalid_request", "Chýba attempt_id.")
+                detail = self._reader.read_attempt(aid)
+                if detail is None:
+                    return {"ok": True, "found": False, "http_status": 404, "error": "not_found"}
+                return {
+                    "ok": True,
+                    "found": True,
+                    "http_status": 200,
+                    "attempt_id": detail["attempt_id"],
+                    "summary": detail["summary"],
+                    "screenshots": detail["screenshots"],
+                    "timeline": detail["timeline"],
+                    "timeline_truncated": bool(detail.get("timeline_truncated", False)),
+                }
+            if action == "read_screenshot":
+                aid = req.get("attempt_id")
+                fname = req.get("filename")
+                if not isinstance(aid, str) or not isinstance(fname, str):
+                    return _json_err(400, "invalid_request", "Chýba attempt_id alebo filename.")
+                raw = self._reader.read_screenshot_bytes(aid, fname)
+                if raw is None:
+                    return {"ok": True, "found": False, "http_status": 404, "error": "not_found"}
+                if not raw.startswith(PNG_MAGIC) or len(raw) > MAX_PNG_BYTES:
+                    return _json_err(502, "invalid_screenshot", "Neplatný PNG súbor.")
+                return {
+                    "ok": True,
+                    "found": True,
+                    "http_status": 200,
+                    "png_base64": base64.b64encode(raw).decode("ascii"),
+                }
+        except self._api_err as exc:
+            return _json_err(exc.status, exc.code, exc.detail or exc.code)
+        except Exception:
+            return _json_err(503, "audit_broker_error", "Interná chyba audit brokera.")
+        return _json_err(400, "invalid_request", "Neznáma akcia.")
+
+
+class SessionBrokerHandler:
+    """Strictly allowlisted session CLI dispatcher for FortunaSK & NikeSK."""
+
+    def __init__(
+        self,
+        helper_path: str | Path = DEFAULT_VNC_HELPER,
+        *,
+        python_bin: str | None = None,
+        timeout_sec: float = 40.0,
+        run_fn: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+        use_systemd_run_for_probe: bool | None = None,
+        probe_user: str = DEFAULT_PROBE_USER,
+        probe_group: str = DEFAULT_PROBE_GROUP,
+        probe_pythonpath: str = DEFAULT_PROBE_PYTHONPATH,
+    ) -> None:
+        self._helper = Path(helper_path)
+        self._python = python_bin or sys.executable
+        self._timeout = float(timeout_sec)
+        self._run = run_fn or subprocess.run
+        if use_systemd_run_for_probe is None:
+            self._use_systemd_run = sys.platform.startswith("linux") and os.geteuid() == 0
+        else:
+            self._use_systemd_run = bool(use_systemd_run_for_probe)
+        self._probe_user = probe_user
+        self._probe_group = probe_group
+        self._probe_pythonpath = probe_pythonpath
+
+    def _build_cmd(self, action: str, bookmaker: str, mode: str) -> list[str]:
+        base = [self._python, "-B", str(self._helper)]
+        if action == "login-start":
+            return [*base, "start", bookmaker, "--json"]
+        if action == "login-stop":
+            return [*base, "stop", "--json"]
+        if action == "check":
+            inner = [*base, "check-session", bookmaker, "--mode", mode, "--json"]
+            if mode == "probe" and self._use_systemd_run:
+                sd_run = shutil.which("systemd-run")
+                if not sd_run:
+                    raise RuntimeError("systemd_run_unavailable")
+                # Isolate live Chromium session probe as unprivileged surebet-exec inside surebet-phase-b.slice
+                # (2G MemoryMax, 0 swap, Nice=10, 0 CPUQuota, never root Chromium, never escapes 128M broker cgroup).
+                return [
+                    sd_run,
+                    "--wait",
+                    "--pipe",
+                    "--collect",
+                    "--quiet",
+                    "-p",
+                    "Slice=surebet-phase-b.slice",
+                    "-p",
+                    f"User={self._probe_user}",
+                    "-p",
+                    f"Group={self._probe_group}",
+                    "-p",
+                    "WorkingDirectory=/var/lib/surebet-phase-b",
+                    "-p",
+                    "MemoryAccounting=yes",
+                    "-p",
+                    "MemoryHigh=1792M",
+                    "-p",
+                    "MemoryMax=2G",
+                    "-p",
+                    "MemorySwapMax=0",
+                    "-p",
+                    "CPUAccounting=yes",
+                    "-p",
+                    "CPUWeight=10",
+                    "-p",
+                    "IOWeight=10",
+                    "-p",
+                    "Nice=10",
+                    "-p",
+                    "TasksMax=256",
+                    "-p",
+                    "NoNewPrivileges=yes",
+                    "-p",
+                    "PrivateTmp=yes",
+                    "-p",
+                    "PrivateDevices=yes",
+                    "-p",
+                    "ProtectSystem=strict",
+                    "-p",
+                    "ProtectHome=yes",
+                    "-p",
+                    "ReadOnlyPaths=/etc/surebet-phase-b /opt/surebet-phase-b",
+                    "-p",
+                    "ReadWritePaths=/var/lib/surebet-phase-b/profiles /var/lib/surebet-phase-b/locks /var/lib/surebet-phase-b/tmp",
+                    "-p",
+                    "InaccessiblePaths=/var/lib/surebet-server /etc/surebet-server /run/surebet-server /opt/surebet-server",
+                    "-E",
+                    f"PYTHONPATH={self._probe_pythonpath}",
+                    "-E",
+                    "PYTHONUNBUFFERED=1",
+                    "-E",
+                    "PYTHONDONTWRITEBYTECODE=1",
+                    "-E",
+                    "HOME=/var/lib/surebet-phase-b/tmp",
+                    "-E",
+                    "XDG_CONFIG_HOME=/var/lib/surebet-phase-b/tmp/.config",
+                    "-E",
+                    "XDG_CACHE_HOME=/var/lib/surebet-phase-b/tmp/.cache",
+                    "-E",
+                    "PHASE_B_LIVE_EXECUTION=0",
+                    "-E",
+                    "PHASE_B_READONLY_ONLY=1",
+                    "-E",
+                    "SUREBET_PHASE_B_ALLOW_DIRECT=0",
+                    "-E",
+                    "PREFILL_PROXY_FAIL_CLOSED=1",
+                    "-E",
+                    "PREFILL_PROXY_RELAY_HOST=127.0.0.1",
+                    "--",
+                    *inner,
+                ]
+            return inner
+        if action == "logout":
+            return [*base, "logout-profile", bookmaker, "--json"]
+        raise ValueError(f"Unsupported action: {action}")
+
+    def handle(self, req: Mapping[str, Any]) -> dict[str, Any]:
+        action = req.get("action")
+        bookmaker = req.get("bookmaker")
+        if not isinstance(action, str) or action not in ALLOWED_SESSION_ACTIONS:
+            return _json_err(400, "invalid_request", "Nepovolená akcia relácie.")
+        if not isinstance(bookmaker, str) or bookmaker not in ALLOWED_BOOKMAKERS:
+            return _json_err(400, "invalid_bookmaker", "Povolené sú len FortunaSK a NikeSK.")
+        raw_mode = req.get("mode", "probe")
+        if not isinstance(raw_mode, str) or raw_mode not in ALLOWED_CHECK_MODES:
+            return _json_err(400, "invalid_request", "Nepovolený režim kontroly relácie.")
+        mode = raw_mode
+
+        if not self._helper.is_file():
+            return _json_err(503, "vnc_helper_unavailable", "Helper vnc-login-profile neexistuje.")
+
+        try:
+            cmd = self._build_cmd(action, bookmaker, mode)
+        except RuntimeError:
+            return _json_err(503, "vnc_helper_unavailable", "Izolovaný probe runner (systemd-run) nie je dostupný.")
+        env = {
+            "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            "PYTHONPATH": self._probe_pythonpath,
+            "PYTHONUNBUFFERED": "1",
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PHASE_B_LIVE_EXECUTION": "0",
+            "PHASE_B_READONLY_ONLY": "1",
+            "SUREBET_PHASE_B_ALLOW_DIRECT": "0",
+            "PREFILL_PROXY_FAIL_CLOSED": "1",
+            "PREFILL_PROXY_RELAY_HOST": "127.0.0.1",
+        }
+        try:
+            res = self._run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=self._timeout,
+                check=False,
+                shell=False,
+                env=env,
+            )
+        except subprocess.TimeoutExpired:
+            return _json_err(504, "vnc_helper_timeout", "Časový limit akcie relácie vypršal.")
+        except OSError:
+            return _json_err(503, "vnc_helper_unavailable", "Nepodarilo sa spustiť session helper.")
+
+        stdout = (res.stdout or "").strip()
+        parsed: dict[str, Any] | None = None
+        if stdout:
+            for line in reversed(stdout.splitlines()):
+                line_s = line.strip()
+                if not line_s.startswith("{"):
+                    continue
+                try:
+                    cand = json.loads(line_s)
+                    if isinstance(cand, dict):
+                        parsed = cand
+                        break
+                except ValueError:
+                    continue
+            if parsed is None:
+                try:
+                    cand = json.loads(stdout)
+                    if isinstance(cand, dict):
+                        parsed = cand
+                except ValueError:
+                    parsed = None
+
+        if res.returncode == 0 and parsed is not None:
+            out = dict(parsed)
+            out.setdefault("http_status", 200)
+            return out
+
+        if res.returncode in (14, 15):
+            err_code = "profile_locked" if action == "logout" else "session_conflict"
+            reason = str(
+                (parsed or {}).get("detail")
+                or (parsed or {}).get("reason")
+                or (parsed or {}).get("error")
+                or err_code
+            )
+            extra: dict[str, Any] = {}
+            if parsed and isinstance(parsed.get("active_bookmaker"), str):
+                extra["active_bookmaker"] = parsed["active_bookmaker"]
+            return _json_err(409, err_code, reason[:240], extra=extra)
+
+        if res.returncode == 11:
+            reason = str((parsed or {}).get("detail") or (parsed or {}).get("reason") or "host_headroom_pause")
+            return _json_err(503, "host_headroom_pause", reason[:240])
+
+        if parsed is not None and action == "check":
+            # check-session returns non-zero on probe_failed/timeout while carrying structured fail-closed JSON.
+            out = dict(parsed)
+            out.setdefault("http_status", 200)
+            return out
+
+        reason = str(
+            (parsed or {}).get("detail")
+            or (parsed or {}).get("reason")
+            or (parsed or {}).get("error")
+            or f"helper_rc_{res.returncode}"
+        )
+        return _json_err(503, "vnc_helper_error", reason[:200])
+
+
+def serve_forever(
+    listener: socket.socket,
+    handler: Any,
+    *,
+    allowed_uids: set[int],
+    stop_flag: Callable[[], bool] | None = None,
+) -> None:
+    listener.settimeout(0.5)
+    while True:
+        if stop_flag is not None and stop_flag():
+            break
+        try:
+            conn, _ = listener.accept()
+        except socket.timeout:
+            continue
+        except OSError:
+            break
+        with conn:
+            conn.settimeout(5.0)
+            ok_peer, peer_info = _check_peer_cred(conn, allowed_uids)
+            if not ok_peer:
+                reply = _json_err(403, "forbidden", f"Peer denied ({peer_info})")
+            else:
+                try:
+                    with conn.makefile("rb") as reader:
+                        raw = reader.readline(MAX_REQUEST_BYTES + 1)
+                    req = _parse_json_line(raw)
+                    if req is None:
+                        reply = _json_err(400, "invalid_request", "Neplatná JSON požiadavka.")
+                    else:
+                        reply = handler.handle(req)
+                except OSError:
+                    reply = _json_err(503, "broker_io_error", "Chyba čítania požiadavky.")
+            try:
+                wire = json.dumps(reply, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
+                conn.sendall(wire)
+            except OSError:
+                pass
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Surebet Phase B least-privilege AF_UNIX pilot broker")
+    ap.add_argument("--mode", required=True, choices=["audit", "session"])
+    ap.add_argument("--socket", default=None, help="Explicit AF_UNIX socket path (else systemd LISTEN_FDS=1)")
+    ap.add_argument("--socket-mode", default="0660", help="Octal chmod mode when --socket is used")
+    ap.add_argument("--audit-dir", default=DEFAULT_AUDIT_DIR)
+    ap.add_argument("--vnc-helper", default=DEFAULT_VNC_HELPER)
+    ap.add_argument("--allowed-users", default="surebet-server,root")
+    ap.add_argument("--allow-current-uid", action="store_true")
+    ap.add_argument("--timeout-sec", type=float, default=40.0)
+    args = ap.parse_args(argv)
+
+    allowed_uids = _resolve_allowed_uids(
+        args.allowed_users.split(","),
+        allow_current_uid=bool(args.allow_current_uid),
+    )
+    if not allowed_uids:
+        print("PILOT-BROKER FAIL-CLOSED: prázdny zoznam povolených UID (--allowed-users).", file=sys.stderr)
+        return 2
+
+    if args.mode == "audit":
+        handler: Any = AuditBrokerHandler(args.audit_dir)
+    else:
+        handler = SessionBrokerHandler(args.vnc_helper, timeout_sec=args.timeout_sec)
+
+    stopping = False
+
+    def _on_sig(_signum: int, _frame: Any) -> None:
+        nonlocal stopping
+        stopping = True
+
+    signal.signal(signal.SIGTERM, _on_sig)
+    signal.signal(signal.SIGINT, _on_sig)
+
+    if args.socket:
+        sock_path = Path(args.socket)
+        sock_path.parent.mkdir(parents=True, exist_ok=True)
+        if sock_path.exists():
+            sock_path.unlink()
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(str(sock_path))
+        os.chmod(str(sock_path), int(args.socket_mode, 8))
+        listener.listen(16)
+        try:
+            serve_forever(listener, handler, allowed_uids=allowed_uids, stop_flag=lambda: stopping)
+        finally:
+            listener.close()
+            try:
+                sock_path.unlink()
+            except OSError:
+                pass
+        return 0
+
+    if os.environ.get("LISTEN_PID") != str(os.getpid()) or os.environ.get("LISTEN_FDS") != "1":
+        print("Spúšťa sa cez systemd socket (LISTEN_FDS=1) alebo s --socket PATH.", file=sys.stderr)
+        return 2
+    with socket.socket(fileno=3) as listener:
+        serve_forever(listener, handler, allowed_uids=allowed_uids, stop_flag=lambda: stopping)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

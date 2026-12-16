@@ -1,0 +1,36 @@
+[Unit]
+Description=Surebet Phase B Session Broker (fixed allowlisted vnc-login-profile / check-session / logout-profile for FortunaSK & NikeSK)
+Requires=surebet-phase-b-session-broker.socket
+After=surebet-phase-b-session-broker.socket
+
+[Service]
+Type=simple
+User=root
+Group=root
+Environment=PYTHONPATH=/opt/surebet-phase-b/current PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/python3 -B /opt/surebet-phase-b/current/deploy/phase-b/pilot-broker/phaseb-pilot-broker --mode session --vnc-helper /opt/surebet-phase-b/readonly-pilot/bin/vnc-login-profile --allowed-users surebet-server,root
+Restart=on-failure
+RestartSec=3s
+MemoryAccounting=yes
+MemoryHigh=96M
+MemoryMax=128M
+MemorySwapMax=0
+CPUAccounting=yes
+CPUWeight=10
+IOWeight=10
+Nice=10
+TasksMax=64
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ReadOnlyPaths=/opt/surebet-phase-b /etc/surebet-phase-b
+ReadWritePaths=/var/lib/surebet-phase-b/profiles /var/lib/surebet-phase-b/locks /var/lib/surebet-phase-b/tmp
+InaccessiblePaths=/var/lib/surebet-server /etc/surebet-server /run/surebet-server /opt/surebet-server
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=200

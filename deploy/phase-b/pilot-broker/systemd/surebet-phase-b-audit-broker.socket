@@ -1,0 +1,14 @@
+[Unit]
+Description=Surebet Phase B Read-Only Audit Broker Socket (surebet-exec -> surebet-server, 0 profile/proxy access)
+
+[Socket]
+ListenStream=/run/surebet-phase-b/audit-broker.sock
+SocketUser=surebet-exec
+SocketGroup=surebet-server
+SocketMode=0660
+DirectoryMode=0755
+Backlog=16
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target
