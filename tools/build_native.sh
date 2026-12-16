@@ -11,6 +11,7 @@
 #   ./tools/build_native.sh --all    # Run release build + --test + --clippy + --asan
 
 set -euo pipefail
+unset SOURCE_SHA256 SUREBET_NATIVE_SOURCE_SHA256
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -99,17 +100,19 @@ resolve_clippy() {
     exit 127
 }
 
-# Deterministic SHA-256 hex digest over sorted native/include/surebet_native.h + native/src/*.rs.
+# Deterministic SHA-256 hex digest over sorted native/include/surebet_native.h + native/src/**/*.rs.
 # Must match surebet/_native_accel.py::_expected_source_fingerprint() byte-for-byte.
 compute_source_sha256() {
     local files=()
     local rel
-    if [[ -f "${INCLUDE_DIR}/surebet_native.h" ]]; then
+    if [[ -f "${INCLUDE_DIR}/surebet_native.h" ]] && [[ ! -L "${INCLUDE_DIR}/surebet_native.h" ]]; then
         files+=("native/include/surebet_native.h")
     fi
-    while IFS= read -r rel; do
-        [[ -n "${rel}" ]] && files+=("${rel}")
-    done < <(cd "${REPO_ROOT}" && LC_ALL=C ls -1 native/src/*.rs 2>/dev/null | LC_ALL=C sort)
+    if [[ -d "${NATIVE_DIR}/src" ]]; then
+        while IFS= read -r rel; do
+            [[ -n "${rel}" ]] && files+=("${rel}")
+        done < <(cd "${REPO_ROOT}" && LC_ALL=C find native/src -type f -name '*.rs' 2>/dev/null | LC_ALL=C sort)
+    fi
 
     if [[ ${#files[@]} -eq 0 ]]; then
         echo "Error: no native source files found under ${NATIVE_DIR}" >&2
@@ -148,9 +151,7 @@ PY
 }
 
 ensure_source_sha256() {
-    if [[ -z "${SOURCE_SHA256:-}" ]]; then
-        SOURCE_SHA256="$(compute_source_sha256)"
-    fi
+    SOURCE_SHA256="$(compute_source_sha256)"
 }
 
 now_ms() {

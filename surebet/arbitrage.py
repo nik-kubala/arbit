@@ -1681,8 +1681,8 @@ def _axis_chain_excluded(ev: Event, dim, mkts: set[str], fams: set[str], n_legs:
             return True                      # celý trh počíta hlavná slučka
     if fams == {"dc"}:
         return True                          # DC self-pair (1X + X2 sa prekrývajú na remíze)
-    if ev.sport == "soccer" and n_legs == 2 and fams == {"dnb", "dc"}:
-        return True                          # futbalové dnb~dc počíta _cross_dnb (duplicita)
+    if ev.sport == "soccer" and n_legs == 2 and fams == {"dnb", "dc"} and dim[1] == "match":
+        return True                          # futbalové full-match dnb~dc počíta _cross_dnb (duplicita)
     if n_legs == 2 and len(fams) == 1 and fams <= {"totals", "ah"}:
         return True                          # dve čiary jedného trhu počíta _line_pairs
     return False

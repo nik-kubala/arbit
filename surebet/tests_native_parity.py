@@ -2921,6 +2921,89 @@ class TestNativeParitySuite(unittest.TestCase):
             self.assertIsNone(ax_on)
             cases += 2
 
+        # 2b. Soccer half-period 1h_dnb~1h_dc and 2h_dnb~2h_dc MUST NOT be dropped (dim[1] != "match"),
+        #     while full-match dnb~dc and all dc~dc self-pairs remain excluded (ON == OFF parity).
+        orig_axis_dim = arbitrage.axis_dim
+
+        def _ag_markets_axis_dim(sport: str, market: str):
+            # Matches AG-MARKETS axis_dim semantics (enables soccer dc on margin axis)
+            # to verify end-to-end find_surebets parity for 1h/2h dnb~dc, full-match dnb~dc, and dc~dc.
+            if sport == "soccer":
+                mk = arbitrage.parse(market)
+                if mk.family == "dc":
+                    return ("margin", mk.period, "", mk.side)
+            return orig_axis_dim(sport, market)
+
+        for prefix, period in (("1h", "half1"), ("2h", "half2")):
+            dnb_m, dc_m = f"{prefix}_dnb", f"{prefix}_dc"
+            dim_h = ("margin", period, "", "")
+            ev_hd = Event(f"soc_{prefix}_dnb_dc", "soccer", "Liga", "A", "B", T0)
+            ev_hd.add_quote(dnb_m, "home", Quote("FortunaSK", 2.30, updated=BASE_NOW))
+            ev_hd.add_quote(dc_m, "X2", Quote("NikeSK", 2.30, updated=BASE_NOW))
+            self.assertFalse(
+                arbitrage._axis_chain_excluded(ev_hd, dim_h, {dnb_m, dc_m}, {"dnb", "dc"}, 2)
+            )
+            self.assertTrue(
+                arbitrage._axis_chain_excluded(ev_hd, dim_h, {dc_m}, {"dc"}, 2)
+            )
+            expected_mkt = f"{dnb_m}=home~{dc_m}=X2"
+            for e_cur in (ev_hd, _event_to_snapshot(ev_hd), _event_to_snapshot(ev_hd, swap_second=True)):
+                # Direct _axis_best parity (works independently of axis_dim)
+                fresh = arbitrage._fresh_view(e_cur, None, BASE_NOW, None, None)
+                filt = arbitrage._filt_view(fresh, set())
+                raw_hd = [
+                    (dnb_m, "home", (1, math.inf), 2.30),
+                    (dc_m, "X2", (-math.inf, 0), 2.30),
+                ]
+                ax_calls_before = _native_accel.status()["calls"]["axis_chain"]
+                ax_on, ax_off = _both(
+                    lambda: arbitrage._axis_best(
+                        e_cur, dim_h, raw_hd, filt,
+                        100.0, 0.5, math.inf, 0, arbitrage.book_family,
+                    )
+                )
+                self.assertGreater(_native_accel.status()["calls"]["axis_chain"], ax_calls_before)
+                self.assertIsNotNone(ax_off, (prefix, type(e_cur.markets)))
+                self.assertEqual(ax_off.market, expected_mkt)
+                self.assertEqual(ax_off.profit_pct, 15.0)
+                self.assertEqual(_surebet_tuple(ax_on), _surebet_tuple(ax_off))
+                _verify_leg_quote_identity(e_cur, ax_on)
+                # End-to-end find_surebets parity under AG-MARKETS axis_dim
+                with mock.patch.object(arbitrage, "axis_dim", side_effect=_ag_markets_axis_dim):
+                    r_on, r_off = _both(lambda: arbitrage.find_surebets([e_cur], 100.0, 0.5, now=BASE_NOW))
+                self.assertEqual([sb.market for sb in r_off], [expected_mkt])
+                self.assertEqual(r_off[0].profit_pct, 15.0)
+                self.assertEqual(_surebets_list(r_on), _surebets_list(r_off))
+                _verify_leg_quote_identity(e_cur, r_on[0])
+                cases += 2
+
+            # Half-period DC self-pair (1h_dc=1X + 1h_dc=X2, 2h_dc=1X + 2h_dc=X2) must STILL be excluded
+            ev_hdc_self = Event(f"soc_{prefix}_dc_self", "soccer", "Liga", "A", "B", T0)
+            ev_hdc_self.add_quote(dc_m, "1X", Quote("FortunaSK", 2.40, updated=BASE_NOW))
+            ev_hdc_self.add_quote(dc_m, "X2", Quote("NikeSK", 2.40, updated=BASE_NOW))
+            for e_cur in (ev_hdc_self, _event_to_snapshot(ev_hdc_self)):
+                with mock.patch.object(arbitrage, "axis_dim", side_effect=_ag_markets_axis_dim):
+                    r_on, r_off = _both(lambda: arbitrage.find_surebets([e_cur], 100.0, 0.5, now=BASE_NOW))
+                self.assertEqual(r_off, [], f"{prefix}_dc self-pair must be excluded")
+                self.assertEqual(_surebets_list(r_on), _surebets_list(r_off))
+                cases += 1
+
+        # Full-match soccer dnb~dc & dc~dc remain excluded in find_surebets even when axis_dim exposes soccer dc
+        ev_soc_dc_self = Event("soc_dc_self", "soccer", "Liga", "A", "B", T0)
+        ev_soc_dc_self.add_quote("dc", "1X", Quote("FortunaSK", 2.40, updated=BASE_NOW))
+        ev_soc_dc_self.add_quote("dc", "X2", Quote("NikeSK", 2.40, updated=BASE_NOW))
+        with mock.patch.object(arbitrage, "axis_dim", side_effect=_ag_markets_axis_dim):
+            for e_cur in (ev_dnb_dc, _event_to_snapshot(ev_dnb_dc)):
+                r_on, r_off = _both(lambda: arbitrage.find_surebets([e_cur], 100.0, 0.5, now=BASE_NOW))
+                self.assertEqual([sb.market for sb in r_off], ["dnb_home"])
+                self.assertEqual(_surebets_list(r_on), _surebets_list(r_off))
+                cases += 1
+            for e_cur in (ev_soc_dc_self, _event_to_snapshot(ev_soc_dc_self)):
+                r_on, r_off = _both(lambda: arbitrage.find_surebets([e_cur], 100.0, 0.5, now=BASE_NOW))
+                self.assertEqual(r_off, [])
+                self.assertEqual(_surebets_list(r_on), _surebets_list(r_off))
+                cases += 1
+
         # 3. Legitimate icehockey mixed axis involving dc still matches identically on vs off
         ev_ice_ok = Event("ice_dc_mix", "icehockey", "NHL", "A", "B", T0)
         ev_ice_ok.add_quote("dc", "X2", Quote("FortunaSK", 2.60, updated=BASE_NOW))
@@ -2996,6 +3079,76 @@ class TestNativeParitySuite(unittest.TestCase):
             self.assertIn("surebet_source_fingerprint", _native_accel.status()["error"] or "")
             self.assertTrue(any("surebet_source_fingerprint" in m for m in cm.output), cm.output)
             cases += 1
+
+            # --- P2-a: Missing native/ source dir fails closed (rejects .so/.dylib with warning)
+            #           and _expected_source_fingerprint() recurses native/src/**/*.rs ---
+            import hashlib as _hashlib
+
+            with tempfile.TemporaryDirectory() as tmp_src_dir:
+                tmp_root = Path(tmp_src_dir)
+                pkg_dir = tmp_root / "surebet"
+                pkg_dir.mkdir()
+                fake_mod_file = str(pkg_dir / "_native_accel.py")
+                # Also drop a valid copy in pkg_dir to verify default candidate path fails closed too
+                pkg_lib = pkg_dir / Path(real_lib_path).name
+                shutil.copy2(real_lib_path, pkg_lib)
+                os.chmod(pkg_lib, 0o755)
+
+                with mock.patch.object(_native_accel, "__file__", fake_mod_file):
+                    self.assertIsNone(_native_accel._expected_source_fingerprint())
+                    for mode_name in ("auto", "on"):
+                        for lib_arg in (real_lib_path, None):
+                            _native_accel._LOAD_WARNED_KEYS.clear()
+                            with mock.patch.dict(os.environ, {"SUREBET_NATIVE_LIB": ""}):
+                                with mock.patch.object(
+                                    ctypes, "CDLL", side_effect=AssertionError("CDLL must not be called")
+                                ):
+                                    with self.assertLogs("surebet._native_accel", level="WARNING") as cm:
+                                        ok = _native_accel.set_override(mode_name, lib_arg)
+                            self.assertFalse(ok, (mode_name, lib_arg))
+                            self.assertFalse(_native_accel.is_enabled(), (mode_name, lib_arg))
+                            err_msg = (_native_accel.status()["error"] or "").lower()
+                            self.assertIn("fingerprint", err_msg)
+                            self.assertIn("native/", err_msg)
+                            self.assertTrue(
+                                any("fingerprint" in m.lower() and "native/" in m.lower() for m in cm.output),
+                                cm.output,
+                            )
+                            # Pure Python fallback remains exact
+                            p, s = arbitrage.calc_stakes([2.2, 2.73], 100.0)
+                            self.assertEqual(s, [55.38, 44.62])
+                            self.assertEqual(round(p, 2), 21.81)
+                            cases += 1
+
+                    # Recursive native/src/**/*.rs hashing in sorted POSIX relative path order
+                    (tmp_root / "native" / "include").mkdir(parents=True)
+                    (tmp_root / "native" / "src" / "sub").mkdir(parents=True)
+                    hdr_p = tmp_root / "native" / "include" / "surebet_native.h"
+                    lib_p = tmp_root / "native" / "src" / "lib.rs"
+                    sub_p = tmp_root / "native" / "src" / "sub" / "nested.rs"
+                    hdr_p.write_bytes(b"/* header */\n")
+                    lib_p.write_bytes(b"pub mod sub;\n")
+                    sub_p.write_bytes(b"pub fn v() -> u32 { 1 }\n")
+
+                    fp_nested_1 = _native_accel._expected_source_fingerprint()
+                    self.assertIsNotNone(fp_nested_1)
+                    # Verify byte-exact manifest match with sorted relative POSIX paths
+                    exp_h = _hashlib.sha256()
+                    for rel, fp_path in (
+                        ("native/include/surebet_native.h", hdr_p),
+                        ("native/src/lib.rs", lib_p),
+                        ("native/src/sub/nested.rs", sub_p),
+                    ):
+                        fh = _hashlib.sha256(fp_path.read_bytes()).hexdigest()
+                        exp_h.update(f"{fh}  {rel}\n".encode("ascii"))
+                    self.assertEqual(fp_nested_1, exp_h.hexdigest())
+
+                    # Mutating nested .rs file MUST change the fingerprint
+                    sub_p.write_bytes(b"pub fn v() -> u32 { 2 }\n")
+                    fp_nested_2 = _native_accel._expected_source_fingerprint()
+                    self.assertIsNotNone(fp_nested_2)
+                    self.assertNotEqual(fp_nested_2, fp_nested_1)
+                    cases += 2
 
             # --- P1-2: Strict filesystem safety gate (symlink, 0o664, 0o666, directory, non-regular, untrusted uid) ---
             with tempfile.TemporaryDirectory() as tmpdir:

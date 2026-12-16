@@ -680,21 +680,21 @@ def _check_lib_fs_safety(path: Path) -> tuple[bool, str | None, bool]:
 
 def _expected_source_fingerprint() -> str | None:
     """Compute deterministic SHA-256 hex digest over sorted native/include/surebet_native.h
-    + native/src/*.rs. Must match tools/build_native.sh::compute_source_sha256() byte-for-byte.
-    Returns None only if the native/ source directory is absent."""
+    + native/src/**/*.rs. Must match tools/build_native.sh::compute_source_sha256() byte-for-byte.
+    Returns None if the native/ source directory or source files are absent."""
     repo_root = Path(__file__).resolve().parent.parent
     native_dir = repo_root / "native"
     if not native_dir.is_dir():
         return None
     files: list[tuple[str, Path]] = []
     hdr = native_dir / "include" / "surebet_native.h"
-    if hdr.is_file():
+    if hdr.is_file() and not hdr.is_symlink():
         files.append(("native/include/surebet_native.h", hdr))
     src_dir = native_dir / "src"
     if src_dir.is_dir():
-        for p in sorted(src_dir.glob("*.rs"), key=lambda x: x.name):
-            if p.is_file():
-                files.append((f"native/src/{p.name}", p))
+        for p in src_dir.rglob("*.rs"):
+            if p.is_file() and not p.is_symlink():
+                files.append((p.relative_to(repo_root).as_posix(), p))
     if not files:
         return None
     files.sort(key=lambda item: item[0])
@@ -876,6 +876,13 @@ def _configure(raw_mode: str, explicit_lib: str | None = None) -> bool:
                     load_err = fs_err
                 continue
             try:
+                expected_fp = _expected_source_fingerprint()
+                if expected_fp is None:
+                    load_err = (
+                        f"cannot verify source fingerprint for {path}: "
+                        f"native/ source directory missing; failing closed"
+                    )
+                    continue
                 lib = ctypes.CDLL(str(path))
                 syms = _bind_symbols(lib)
                 abi = int(syms[0]())
@@ -896,8 +903,7 @@ def _configure(raw_mode: str, explicit_lib: str | None = None) -> bool:
                         f"(expected 64 lowercase hex chars)"
                     )
                     continue
-                expected_fp = _expected_source_fingerprint()
-                if expected_fp is not None and fp_str != expected_fp:
+                if fp_str != expected_fp:
                     load_err = (
                         f"stale/mismatched source fingerprint for {path}: "
                         f"binary={fp_str[:16]}... != source={expected_fp[:16]}... "
