@@ -41,6 +41,22 @@ export const listBody = ({limit = 3000, page = 1} = {}) => {
 export const viewBody = (view, sportIds) => ({filterByDate: false, results: false, limit: 3000,
   matchViewFilters: sportIds.map(id => ({matchView: view, id: {superSportId: Number(id)}}))});
 export const detailPath = id => `/rest/offer/v3/matches/${encodeURIComponent(id)}?fromResults=false`;
+// Per-endpoint trieda latencie pre AdaptiveRate (oddeľuje multi-MB v2/v3 ponuky od rýchlych detailov,
+// aby miešaný p95 nespúšťal falošnú latency brzdu; neznáme/cudzie URL vrátia undefined).
+export function tipsportLatencyClass(request) {
+  if (!request || typeof request !== 'object') return undefined;
+  const rawUrl = request.url;
+  if (typeof rawUrl !== 'string' || !rawUrl) return undefined;
+  let u;
+  try { u = new URL(rawUrl); } catch { return undefined; }
+  if (u.protocol !== 'https:' || (u.hostname !== 'www.tipsport.sk' && u.hostname !== 'tipsport.sk')) return undefined;
+  const method = typeof request.method === 'string' ? request.method.toUpperCase() : '';
+  const path = u.pathname;
+  if (path === '/rest/offer/v2/offer' && (!method || method === 'POST')) return 'discovery';
+  if (path === '/rest/offer/v3/offer' && (!method || method === 'POST')) return 'view';
+  if (path.startsWith('/rest/offer/v3/matches/') && path.length > '/rest/offer/v3/matches/'.length && (!method || method === 'GET')) return 'detail';
+  return undefined;
+}
 const arr = v => Array.isArray(v) ? v : [];
 export const countMatches = d => arr(d && d.offerSuperSports).reduce((n, ss) => !ss || typeof ss !== 'object' ? n : n + arr(ss.tabs).reduce((k, t) =>
   !t || typeof t !== 'object' ? k : k + [t, ...arr(t.subTabs)].reduce((j, x) => !x || typeof x !== 'object' ? j : j + arr(x.offerCompetitionAnnuals).reduce((q, ca) => !ca || typeof ca !== 'object' ? q : q + arr(ca.matches).length, 0), 0), 0), 0);
@@ -112,6 +128,7 @@ export class TipsportCollector {
     // a persistovaný strop regulátora nie je skryto orezaný.
     const rateCfg = {...c, tipsport_hard_max_rps: hard, tipsport_initial_rps: initial, tipsport_adaptive_ceiling_rps: hard};
     this.adaptive = new AdaptiveRate({...d, cfg: rateCfg}, 'tipsport', initial, 1.0, hard, false);
+    this.adaptive.latencyClass = tipsportLatencyClass;
     if (d.networkPaced) this.networkPaced = true;   // echo pre main.mjs: kolektor networkPaced reálne implementuje
     this.hardRps = hard;
     this.workers = Math.max(1, Math.min(4, Math.floor(bc && Number.isInteger(bc.workers) ? bc.workers : cfgNum(c, 'tipsport_workers', 1))));
@@ -120,7 +137,7 @@ export class TipsportCollector {
       viewSec: cfgNum(c, 'tipsport_view_sec', 180),
       neverShare: num(Number(c.tipsport_never_share)) ?? 0.25,
       backgroundShare: bc && num(bc.background_reserve_share) ? num(bc.background_reserve_share) : 0.15,
-      farShare: num(Number(c.tipsport_far_share)) ?? 0.33,
+      farShare: num(Number(c.tipsport_far_share)) ?? 0.10,
       zeroStreakLimit: Math.max(1, Math.floor(cfgNum(c, 'tipsport_zero_streak', 5))),
       slowFactor: cfgNum(c, 'tipsport_slow_factor', 6),
       diagnosticProbe: c.tipsport_diagnostic_probe === true,
@@ -143,6 +160,7 @@ export class TipsportCollector {
     this.verifyViewTried = new Set();             // zápasy, pre ktoré už raz skúsil potvrdzujúci pohľad
     this.fails = new Map();                       // zápas -> chyby detailu za sebou; pauza medzi pokusmi rastie
     this.failAt = new Map();
+    this.notFoundAt = new Map();                  // zápas -> epoch detailu HTTP 404 (potlačené do čerstvého v2/offer)
     this.discovery = {complete: false, finishedAt: 0, passes: 0, completePasses: 0, repeats: 0, failures: 0,
       pass: null, incompletePauseUntil: 0, capped: 0, malformed: 0, partial: 0, pageExhausted: false};
     this.last = 0;
@@ -403,6 +421,7 @@ export class TipsportCollector {
     if (!settled) await this.d.upload(makeItem());
     // katalóg a registry zápasov (čiastková stránka nikdy nekompletuje pass)
     const ing = ingestList(scan, r.capturedAt, this.matches, this.views, this.catalogue, {complete: false});
+    for (const id of ing.seenIds) this.notFoundAt.delete(id);
     this.srlFiltered += ing.stats.srl;
     // rozhodnutie o pokračovaní passu
     if (repeated) {
@@ -529,8 +548,8 @@ export class TipsportCollector {
     const vs = this.scanVerify(scan, 'list', r.startedAt);
     const settled = await this.settleVerify(vs, makeItem);
     if (!settled) await this.d.upload(makeItem());
-    // zápasy z odpovede sú platné katalógové pozorovania (štart, url, počet tabuliek) – deklarácie nie
-    ingestList(scan, r.capturedAt, this.matches, this.views, {sports: new Map()}, {complete: false});
+    // zápasy z odpovede sú platné katalógové pozorovania (štart, url, počet tabuliek) – deklarácie ani zrušenie 404 absencie nie
+    ingestList(scan, r.capturedAt, this.matches, this.views, {sports: new Map()}, {complete: false, resetAbsent: false});
     return r;
   }
 
@@ -552,6 +571,11 @@ export class TipsportCollector {
           }
         }
         this.verifyReg.remove(fresh);
+        // Zastav 404 opakovaciu slučku (aj pre wanted-only ID): zápas sa znova naplánuje až po tom,
+        // čo ho čerstvý v2/offer zoznam opätovne pozoruje (404 ostáva v ops.detail.codes a telemetrii).
+        const m404 = this.matches.get(id);
+        if (m404) m404.absent = true;
+        this.notFoundAt.set(id, r.capturedAt ?? now);
       }
       if (r.outcome !== 'no_request' && r.outcome !== 'denied') {
         this.fails.set(id, Math.min(8, (this.fails.get(id) || 0) + 1));
@@ -570,9 +594,9 @@ export class TipsportCollector {
       if (m) m.detailBackoffUntil = now + Math.min(900, 5 * 2 ** (this.fails.get(id) || 1));
       return {...r, outcome: 'invalid'};
     }
-    this.fails.delete(id); this.failAt.delete(id);
+    this.fails.delete(id); this.failAt.delete(id); this.notFoundAt.delete(id);
     const m = this.matches.get(id);
-    if (m) m.detailBackoffUntil = 0;
+    if (m) { m.detailBackoffUntil = 0; m.absent = false; }
     op.rows += scan.tables;
     op.cells += scan.cells.length;
     op.open_cells += scan.cells.filter(c => c.open).length;
@@ -634,6 +658,7 @@ export class TipsportCollector {
         discovery: {complete: this.discovery.complete, finishedAt: this.discovery.finishedAt,
           incompletePauseUntil: this.discovery.incompletePauseUntil},
         verifyFixtureIds: new Set(pending.keys()), verifyTargets, plan, cfg: this.cfgPlan,
+        notFoundIds: this.notFoundAt,
       });
 
       // in-flight pohľad pokrývajúci čakajúci exact: neposielať duplicitný detail pre tie isté zápasy
@@ -649,14 +674,15 @@ export class TipsportCollector {
       const viewDue = work.viewJobs.find(vj => !this.busy.has('view:' + vj.view));
       const detailPick = pickDetail(
         work.detailJobs.filter(j => !this.busy.has('detail:' + j.id) && this.detailBackoffOk(j.id, now)
-          && !(this.matches.get(j.id) || {}).absent && !busyCover.has(j.id)),
+          && !(this.matches.get(j.id) || {}).absent && !this.notFoundAt.has(j.id) && !busyCover.has(j.id)),
         this.detailHistory, work.shares);
       const discoveryDue = !!(this.discovery.pass || work.discoverJob) && !this.busy.has('discovery');
       const verifyDetailDue = verifyDue.filter(x => !busyCover.has(x.fid));
+      const viewPriority = !!(viewDue && (viewDue.verify.length > 0 || viewDue.unprobed || viewDue.measured > 0));
 
       const lane = pickLane({
         verify: verifyDetailDue.length > 0, discovery: discoveryDue,
-        view: !!viewDue, detail: !!detailPick || !!viewForVerify,
+        view: !!viewDue, viewPriority, detail: !!detailPick || !!viewForVerify,
       }, this.laneHistory, this.cfgPlan);
       this.laneHistory.push(lane);
       if (this.laneHistory.length > 40) this.laneHistory.shift();
@@ -709,7 +735,7 @@ export class TipsportCollector {
     } finally {
       this.stat.rounds++;
       this.matches.prune(this.d.now());
-      for (const m of [this.fails, this.failAt]) while (m.size > 5000) m.delete(m.keys().next().value);
+      for (const m of [this.fails, this.failAt, this.notFoundAt]) while (m.size > 5000) m.delete(m.keys().next().value);
     }
   }
 
@@ -775,6 +801,7 @@ export class TipsportCollector {
         ops: opOut,
         coverage: {sports, declared_fixtures: declared, collected_fixtures: this.matches.size,
           absent: [...this.matches.all()].filter(m => m.absent).length,
+          not_found_suppressed: this.notFoundAt.size,
           srl_filtered: this.srlFiltered,
           discovery: {complete: this.discovery.complete, passes: this.discovery.passes,
             complete_passes: this.discovery.completePasses, repeats: this.discovery.repeats,

@@ -307,7 +307,9 @@ def test_cdp_trimmed_detail_rejected_trimmed_list_registers_metadata():
     assert negative > 0, "riadky s archívnym inLive=true ostávajú nejednoznačné (fail closed)"
     assert open_count + negative == 21
     wanted = src.plan(CAPTURE_AT + 20.0)["wanted"]
-    assert len(wanted) == 21, "bez cien si plán vypýta detail každého zápasu"
+    suspended_ids = {fx.id for fx in fixtures if fx.status != "open"}
+    assert len(wanted) == open_count == 11, "plán pýta detail len pre spôsobilé OPEN zápasy"
+    assert suspended_ids.isdisjoint(wanted), "SUSPENDED zápasy nepatria do wanted"
 
 
 def test_cdp_bulk_view_parses_native_identity_and_keeps_every_cell():
@@ -381,19 +383,33 @@ def test_cdp_status_and_plan():
     src.accept(_list())
     plan = src.plan(CAPTURE_AT + 20.0)
     listed = {fx.id: fx for fx in src.collect()[0].fixtures}
+    open_ids = {eid for eid, fx in listed.items() if fx.status == "open"}
+    suspended_ids = {eid for eid, fx in listed.items() if fx.status != "open"}
     starts = [listed[eid].start for eid in plan["wanted"]]
-    assert len(plan["wanted"]) == 21 and starts == sorted(starts), "najskôr začínajúce idú prvé"
+    assert len(open_ids) == 11 and len(suspended_ids) == 10
+    assert len(plan["wanted"]) == 11 and set(plan["wanted"]) == open_ids and starts == sorted(starts), \
+        "plán pýta iba spôsobilé OPEN zápasy, najskôr začínajúce idú prvé"
+    assert suspended_ids.isdisjoint(plan["wanted"]), "10 SUSPENDED zápasov z archívu sa z wanted vylúči"
     src.accept(_detail())
-    fresh = src.plan(CAPTURE_AT + 30.0)["wanted"]
-    assert EID not in fresh and len(fresh) == 20, "čerstvý detail sa znova nepýta"
-    stale = src.plan(CAPTURE_AT + 1.0 + 300.0 + 1.0)["wanted"]
-    assert EID in stale, "po max_age sa detail pýta znova"
     status = src.status()
     assert status["sports"] == {"20": 21}, status["sports"]
     assert status["accepted"] == 2 and status["last_accept_at"] == CAPTURE_AT + 2.0, \
         "horizont prunovania drží najnovšie prijaté capture, nie poradie uploadov"
     assert isinstance(status.get("telemetry"), dict) and status["telemetry"]["native_markets_count"] > 0
     assert isinstance(status.get("scopes"), dict)
+    # Čerstvý detail spôsobilého OPEN zápasu vypadne z wanted a po max_age sa doň vráti.
+    src_open = CaptureSource(clock=_clock())
+    open_list = _list()
+    open_list["data"] = _rebase(open_list["data"], CAPTURE_AT + 7200.0)
+    open_detail = _detail()
+    open_detail["data"] = _rebase(open_detail["data"], CAPTURE_AT + 7200.0)
+    src_open.accept(open_list)
+    assert len(src_open.plan(CAPTURE_AT + 20.0)["wanted"]) == 21
+    src_open.accept(open_detail)
+    fresh = src_open.plan(CAPTURE_AT + 30.0)["wanted"]
+    assert EID not in fresh and len(fresh) == 20, "čerstvý detail sa znova nepýta"
+    stale = src_open.plan(CAPTURE_AT + 1.0 + 300.0 + 1.0)["wanted"]
+    assert EID in stale, "po max_age sa detail pýta znova"
 
 
 def test_cdp_collect_is_delta_until_resync():

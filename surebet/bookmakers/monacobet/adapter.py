@@ -9,6 +9,7 @@ from urllib.parse import quote
 
 from ...ingestion.adapter import Adapter, BatchBuilder, Item, market_times
 from ...ingestion.contract import OPEN, Coverage, Health
+from ...ingestion.freshness import PrematchFreshnessPolicy, UNIFIED_300S_MODE
 from ...ingestion.refresh import (RefreshResult, STATUS_ERROR, STATUS_NOT_FOUND, STATUS_REFRESHED,
                                  STATUS_SOURCE_UNAVAILABLE, STATUS_TIMEOUT)
 from ...ingestion.transport.http import PoliteHTTP
@@ -26,8 +27,11 @@ class MonacoBet(Adapter):
     info = INFO
 
     def __init__(self, client, clock=time.time, stop_file=Path("ACCESS-STOP"), *,
-                 overlap=None, revalidation=True):
+                 overlap=None, revalidation=True,
+                 freshness_policy: PrematchFreshnessPolicy | None = None):
         self.client, self.clock, self.stop_file = client, clock, stop_file
+        self._freshness = freshness_policy or PrematchFreshnessPolicy(mode=UNIFIED_300S_MODE)
+        self.max_age = self._freshness.effective_candidate_max_age(mapping.MAX_AGE)
         self.builder = BatchBuilder(INFO.bookmaker, "prematch", clock)
         self.lock = threading.Lock()
         self.done = threading.Event()
@@ -66,8 +70,14 @@ class MonacoBet(Adapter):
         return live or self.finished
 
     def status(self):
-        return {**self.client.stats(), "access_stop": self._blocked(), "stopped": self.done.is_set(),
-                "revalidation_enabled": self.revalidation, "pending_refresh": len(self.waiting)}
+        stats = self.client.stats()
+        raw = stats if isinstance(stats, dict) else {}
+        # `adaptive_rate` patrí výhradne pod `prematch.http` (rates.py SAFE_PATH / quality.py request_rate),
+        # aby Inspector naplnil `observed_rps`/`current_rps` bez duplicitného koreňového záznamu s path=None.
+        top = {k: v for k, v in raw.items() if k != "adaptive_rate"}
+        return {**top, "prematch": {"http": stats}, "access_stop": self._blocked(), "stopped": self.done.is_set(),
+                "revalidation_enabled": self.revalidation, "pending_refresh": len(self.waiting),
+                "freshness_policy": self._freshness.as_dict(), "effective_prematch_max_age": self.max_age}
 
     def boost(self, fixture_ids):
         until = self.clock() + 120
@@ -170,7 +180,7 @@ class MonacoBet(Adapter):
                 health = Health(False, "blocked")
             if health.usable and (self.done.is_set() or (self.thread.ident and not self.thread.is_alive())):
                 health = Health(False, "stopped")
-            if health.usable and not any(it.confirmed_at + mapping.MAX_AGE >= self.clock()
+            if health.usable and not any(it.confirmed_at + self.max_age >= self.clock()
                                          for it in self.items.values()):
                 health = Health(False, "stale")
             return [self.builder.build(self._identity_items(), health, self.coverage)]
@@ -248,11 +258,13 @@ class MonacoBet(Adapter):
         token = (self.label_version, row)
         if previous and previous.token == token:
             old = previous.make()
-            fx = replace(old, confirmed_at=at,
+            fx = replace(old, confirmed_at=at, max_age=self.max_age,
                          markets=tuple(replace(m, confirmed_at=at) for m in old.markets))
             token = previous.token
         else:
             fx = mapping.fixture(row, self.labels, at, True)
+            if fx.max_age != self.max_age:
+                fx = replace(fx, max_age=self.max_age)
         return Item(fx.id, token, at, lambda: fx, market_times(fx))
 
     def _details(self, ids, endpoint, overview=None, overview_at=None, *, stale=None):
@@ -278,13 +290,15 @@ class MonacoBet(Adapter):
                 updates[key] = self._detail_item(row, at, previous)
             elif overview and key in overview:
                 fx = mapping.fixture(overview[key], self.labels, overview_at, False)
+                if fx.max_age != self.max_age:
+                    fx = replace(fx, max_age=self.max_age)
                 if old and (fx.source_ts < old.source_ts or overview_at < old.confirmed_at):
                     continue
                 if old and (old.sport_raw, old.home, old.away, old.start) == (
                         fx.sport_raw, fx.home, fx.away, fx.start):
                     present = {m.id for m in fx.markets}
                     retained = tuple(m for m in old.markets if m.id not in present
-                                     and m.confirmed_at + mapping.MAX_AGE >= overview_at)
+                                     and m.confirmed_at + self.max_age >= overview_at)
                     fx = replace(fx, markets=fx.markets + retained)
                 updates[key] = Item.of(fx)
         with self.lock:
@@ -346,7 +360,7 @@ class MonacoBet(Adapter):
         with self.lock:
             self.items = {k: item for k, item in self.items.items()
                           if k in seen or (item.make().sport_raw in incomplete
-                                           and item.confirmed_at + mapping.MAX_AGE >= self.clock())}
+                                           and item.confirmed_at + self.max_age >= self.clock())}
             self.last_attempt = {k: t for k, t in self.last_attempt.items() if k in self.items}
             self.coverage = Coverage(declared, {"fixtures": max(0, declared["fixtures"] - confirmed)},
                                      not gaps, tuple(gaps + ["počet trhov neoverený; LIVE sa nezbiera"]))
@@ -373,4 +387,4 @@ def build():
         rate_operator_desired_max_rps=eff.operator_desired_max_rps, rate_technical_max_rps=1.)
     return MonacoBet(client, stop_file=client._stop_file or Path("ACCESS-STOP"),
                      overlap=default_overlap_consumer() if eff.overlap_enabled else None,
-                     revalidation=eff.revalidation_enabled)
+                     revalidation=eff.revalidation_enabled, freshness_policy=eff.freshness)

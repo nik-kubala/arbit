@@ -90,6 +90,7 @@ _CONTENT_COALESCE_SEC = 60.0
 # Horizont „blížiacej sa expirácie" pre plánovacie počty `dk`: obnova má dobehnúť skôr,
 # než kurz prekročí max_age; nie je to nová platnosť kurzu, len cieľový predstih plánovača.
 _PLAN_LEAD_SEC = 120.0
+_REVIEW_REFRESH_SEC = 30.0     # recompute market_review najviac 1×/30 s (full scan trhov mimo zámku)
 _PRICE_FIELDS = ("price", "enabled", "winning", "date_closed")
 _IDENTITY_FIELDS = ("label", "name", "type")
 
@@ -223,6 +224,9 @@ def _meta(match: Mapping[str, Any], match_id: int, fallback: str | None) -> dict
         "in_live": match.get("inLive") if isinstance(match.get("inLive"), bool) else None,
         "ended": match.get("ended") if isinstance(match.get("ended"), bool) else None,
         "postponed": any(match.get(k) is True for k in ("postponed", "canceled", "cancelled", "abandoned")),
+        "match_offer_type": match.get("matchOfferType") if isinstance(match.get("matchOfferType"), str) else None,
+        "connect_to_live_score": match.get("connectToLiveScore") if isinstance(match.get("connectToLiveScore"), bool) else None,
+        "has_live_score": bool(match.get("liveScore")) if ("liveScore" in match or "matchOfferType" in match) else None,
     }
     if not out["name"]:
         home_name = match.get("participantHome") if isinstance(match.get("participantHome"), str) else None
@@ -464,6 +468,8 @@ class CaptureSource:
         self._scopes: dict[str, dict] = {}               # posledné natívne rozsahy objavovania podľa op
         self._exported = False
         self._exports: Counter[str] = Counter()          # prestavby podľa dôvodu + lacné posuny časov
+        self._mutations = 0                              # každá zmena stavu zápasov (cache market_review)
+        self._review_cache: dict[int, tuple[int, float, list[dict[str, Any]]]] = {}
 
     # ------------------------------------------------------------------------ vstup
     def accept(self, item: Mapping[str, Any]) -> str | None:
@@ -530,6 +536,7 @@ class CaptureSource:
     def _accepted_at(self, at: float) -> None:
         with self._lock:
             self._accepted += 1
+            self._mutations += 1
             # Requeued starší upload nesmie posunúť horizont prunovania dozadu.
             self._last_accept_at = at if self._last_accept_at is None else max(self._last_accept_at, at)
 
@@ -960,9 +967,15 @@ class CaptureSource:
         # (zbiera sa pre diagnostiku, ale neexportuje sa do arbitráže ani neverifikuje).
         now = self._clock()
         phase, reason = _phase(meta, now)
+        phase_evidence = {
+            "reason": reason,
+            "match_offer_type": meta.get("match_offer_type"),
+            "connect_to_live_score": meta.get("connect_to_live_score"),
+            "has_live_score": meta.get("has_live_score"),
+        }
         fixture = replace(fixture, markets=tuple(markets), status=phase,
                           observed_at=max((m.observed_at for m in markets), default=0.0),
-                          extra={**fixture.extra, "phase_evidence": reason})
+                          extra={**fixture.extra, "phase_evidence": phase_evidence})
         return fixture
 
     def _sparse_export(self, eid: str, state: dict) -> Fixture | None:
@@ -1073,6 +1086,7 @@ class CaptureSource:
             if fixture is not None and fixture.start is not None and fixture.start < horizon:
                 del self._fixtures[eid]
                 self._manifest.drop_fixture(eid)       # skončený zápas: hint už nič neplánuje
+                self._mutations += 1
 
     def collect(self) -> list[Batch]:
         with self._lock:
@@ -1154,14 +1168,13 @@ class CaptureSource:
                 stats = self._manifest.fixture_stats(eid, state["meta"], detail_key)
                 if stats:
                     structure_stats[eid] = stats
-                if not self._detail_fresh(state, now):
-                    if fixture is None or fixture.status != CLOSED:
-                        started = fixture.start if fixture is not None else None
-                        wanted.append(((0, started) if started is not None else (1, math.inf), eid))
                 if fixture is None or fixture.live or _fixture_reason(fixture, now):
                     if mk and fixture is None:
                         rows[eid] = [0, 0, 0, None, 0, mk]   # zápas bez exportu: prioritný signál prežije
                     continue
+                if not self._detail_fresh(state, now):
+                    started = fixture.start
+                    wanted.append(((0, started) if started is not None else (1, math.inf), eid))
                 elig = self._eligibility(state)
                 if elig is None:
                     continue                            # bez exportu: splnenosť je neznáma, žiadna fikcia
@@ -1278,22 +1291,38 @@ class CaptureSource:
 
 
     # ------------------------------------------------------------------------ review a telemetria
+    def _market_review(self, now: float, *, limit: int = 200, use_ttl: bool = True) -> tuple[bool, list[dict[str, Any]]]:
+        """Stavové dopyty nemajú opakovane prechádzať celú ponuku pod zámkom brány."""
+        helper = getattr(mapping, "collect_review_evidence", None)
+        if not callable(helper):
+            return False, []
+        with self._lock:
+            cached = self._review_cache.get(limit)
+            if cached is not None:
+                if cached[0] == self._mutations:
+                    return True, list(cached[2])
+                if use_ttl and cached[0] > 0 and 0.0 <= now - cached[1] < _REVIEW_REFRESH_SEC:
+                    return True, list(cached[2])
+            self._rebuild_due()
+            mutations = self._mutations
+            fixtures = [state["export"] for state in self._fixtures.values() if state["export"] is not None]
+        rows = list(helper(fixtures, max_groups=limit))
+        with self._lock:
+            cur = self._review_cache.get(limit)
+            if cur is None or (mutations, now) >= (cur[0], cur[1]):
+                if limit not in self._review_cache and len(self._review_cache) >= 8:
+                    self._review_cache.clear()
+                self._review_cache[limit] = (mutations, now, list(rows))
+        return True, list(rows)
+
     def review_evidence(self, *, limit: int = 200) -> list[dict[str, Any]]:
         """Zoskupená natívna evidencia neklasifikovaných trhov pre zdieľanú Review Queue (C10).
 
         Implementácia je v `mapping.collect_review_evidence` (vlastní ju NativeMeaning) – tu sa len
         dodávajú exportované zápasy. Bez helpera vracia prázdny zoznam (žiadna duplicitná logika).
         """
-        helper = getattr(mapping, "collect_review_evidence", None)
-        if not callable(helper):
-            return []
-        with self._lock:
-            fixtures = []
-            self._rebuild_due()
-            for state in self._fixtures.values():
-                if state["export"] is not None:
-                    fixtures.append(state["export"])
-        return helper(fixtures, max_groups=limit)
+        _available, rows = self._market_review(self._clock(), limit=limit, use_ttl=False)
+        return rows
 
     def _telemetry(self, now: float) -> dict:
         """C12 slovník v rozsahu, ktorý zdroj vie podložiť; `eligible` je source-side aproximácia
@@ -1344,15 +1373,14 @@ class CaptureSource:
                 "eligible_note": "source-side aproximácia; presné vyradenie robí bridge export"}
 
     def status(self) -> dict:
+        now = self._clock()
+        market_review_available, market_review = self._market_review(now)
         with self._lock:
-            now = self._clock()
             self._rebuild_due()
             fixtures = [state["export"] for state in self._fixtures.values() if state["export"] is not None]
             sports: Counter[str] = Counter(str(fx.sport_raw) for fx in fixtures)
             last_detail = max((state["detail"]["captured"] for state in self._fixtures.values()
                                if state["detail"]), default=None)
-            helper = getattr(mapping, "collect_review_evidence", None)
-            market_review = self.review_evidence() if callable(helper) else []
             return {"accepted": self._accepted, "rejected": dict(self._rejected),
                     "last_accept_at": self._last_accept_at, "last_error": self._last_error,
                     "last_detail_at": last_detail,
@@ -1367,7 +1395,7 @@ class CaptureSource:
                     "identity_conflicts": sum(state["identity_conflicts"] for state in self._fixtures.values()),
                     "scopes": dict(self._scopes),
                     "market_review": market_review,
-                    "market_review_available": callable(helper),
+                    "market_review_available": market_review_available,
                     "exports": dict(self._exports),
                     "structure_manifest": self._manifest.stats(),
                     "telemetry": self._telemetry(now)}

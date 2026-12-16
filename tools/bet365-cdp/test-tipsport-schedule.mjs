@@ -179,20 +179,27 @@ function world(handler, extra = {}) {
   assert.equal(vb.get('P').state, 'active');
 }
 
-// --- 4. férovosť lane-ov ---
+// --- 4. férovosť lane-ov: verify (C4) nesmie byť vytlačené férovosťou; discovery/backfill ostávajú férové ---
 {
   assert.equal(pickLane({verify: true, discovery: true, view: true, detail: true}, [], {}), 'verify');
   const twelve = Array.from({length: 12}, () => 'verify');
-  assert.equal(pickLane({verify: true, discovery: true, view: false, detail: false}, twelve, {}), 'discovery');
+  assert.equal(pickLane({verify: true, discovery: true, view: false, detail: false}, twelve, {}), 'verify',
+    'verify má absolútnu prednosť pred discoveryShare');
+  assert.equal(pickLane({verify: true, discovery: false, view: false, detail: true}, twelve, {}), 'verify',
+    'verify má absolútnu prednosť pred backfillShare');
   assert.equal(pickLane({verify: true, discovery: false, view: false, detail: false}, twelve, {}), 'verify');
+  // Bez verify si discovery aj detail (backfillShare) udržia férový podiel pri záplave prioritných pohľadov.
   const counts = {}, hist = [];
   for (let i = 0; i < 48; i++) {
-    const lane = pickLane({verify: true, discovery: true, view: true, detail: true}, hist, {});
+    const lane = pickLane({verify: false, discovery: true, view: true, viewPriority: true, detail: true}, hist, {});
     counts[lane] = (counts[lane] || 0) + 1;
     hist.push(lane);
   }
-  assert.ok(counts.discovery >= 3 && counts.detail >= 3 && counts.verify >= 3,
-    'discovery, backfill aj verify dostanú kapacitu: ' + JSON.stringify(counts));
+  assert.ok(counts.discovery >= 3 && counts.detail >= 3,
+    'discovery aj backfill dostanú kapacitu pri záplave pohľadov: ' + JSON.stringify(counts));
+  // Pohľad bez meraného výnosu / sondy / verify (viewPriority: false) nikdy nepredbehne detail.
+  assert.equal(pickLane({verify: false, discovery: false, view: true, viewPriority: false, detail: true}, [], {}), 'detail');
+  assert.equal(pickLane({verify: false, discovery: false, view: true, viewPriority: false, detail: false}, [], {}), 'view');
 }
 
 // --- 5. vzdialené zápasy (far) sa nezablokujú natrvalo ---

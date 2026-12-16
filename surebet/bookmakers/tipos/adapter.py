@@ -58,6 +58,8 @@ RECONNECT_SEC = 10.0       # ako web po výpadku spojenia
 INVOKE_TIMEOUT = 20.0      # web: subscriptionTimeoutMs
 MAX_IN_FLIGHT = 5          # súbežné volania hubu (odbery sa tak rozložia v čase)
 LIST_LAG_SEC = 5.0         # zoznam býva o 1 s za detailom aj o 2,3 s pred ním; dlhšia nezhoda bez správy = strata
+_REVIEW_CACHE_TTL_SEC = 30.0  # strop prepočtu collect_review_evidence pri opakovaných status() volaniach
+REPAIR_SHORT_BATCH = 6     # ohraničená dávka opráv neúplných detailov za plný prechod (rešpektuje tempo)
 
 
 class Detail(NamedTuple):
@@ -398,6 +400,9 @@ class TiposAdapter(Adapter):
         self._last_repair = ""
         self._repair_error: str | None = None
         self._repair_result: dict | None = None
+        self._state_version = 0
+        self._review_lock = threading.Lock()
+        self._review_cache: dict[int, tuple[int, float, list[dict[str, Any]]]] = {}
         self._list: dict[str, tuple[str, dict, float]] = {}   # LIVE zoznam: zápas -> (šport, zápas, čas)
         self._live_sports = 0
         self._passes = self._polls = self._fast_passes = 0
@@ -730,7 +735,8 @@ class TiposAdapter(Adapter):
             items = self._items["prematch"]
             for fid in [f for f, it in items.items() if it.token[0] not in sports]:
                 del items[fid]
-                self._prematch_state.pop(fid, None)
+                if self._prematch_state.pop(fid, None) is not None:
+                    self._state_version += 1
             for sport in [s for s in self._declared if s not in sports]:
                 del self._declared[sport]
                 self._short.pop(sport, None)
@@ -781,15 +787,24 @@ class TiposAdapter(Adapter):
             self._pressure("http", now - started, self.fast_cycle_sec, pending, overdue)
 
     def _repair_short(self, sports: dict[str, str]) -> None:
-        """Nanajvýš jeden detail za plný prechod, rotácia aj pri trvalej medzere."""
+        """Opraví najviac `REPAIR_SHORT_BATCH` neúplných detailov za plný prechod s férovou rotáciou."""
         candidates = sorted((fid, s) for s in sports for fid in self._short.get(s, ()))
         if not candidates or self._is_access_stopped() or self._is_paused():
             return
-        fid, sport = next((pair for pair in candidates if pair[0] > self._last_repair), candidates[0])
+        start_idx = next((i for i, pair in enumerate(candidates) if pair[0] > self._last_repair), 0)
+        rotated = candidates[start_idx:] + candidates[:start_idx]
+        for fid, sport in rotated[:REPAIR_SHORT_BATCH]:
+            if self._stop.is_set() or self._is_access_stopped() or self._is_paused():
+                break
+            self._repair_one(fid, sport)
+
+    def _repair_one(self, fid: str, sport: str) -> None:
         self._last_repair = fid
         with self._lock:
             old = self._prematch_state.get(fid)
-            gap = self._short[sport][fid]
+            gap = self._short.get(sport, {}).get(fid)
+            if gap is None:
+                return
             before = self.clock()
             result = {"fixture": fid, "pass": self._passes + 1, "bulk_at": gap["at"],
                       "bulk_unique": gap["received"], "bulk_declared": gap["declared"]}
@@ -927,7 +942,8 @@ class TiposAdapter(Adapter):
                         self._filtered_srl_events += 1
                         if fid in self._items["prematch"]:
                             del self._items["prematch"][fid]
-                            self._prematch_state.pop(fid, None)
+                            if self._prematch_state.pop(fid, None) is not None:
+                                self._state_version += 1
                             self._scheduler_stats["srl_withdrawn"] += 1
                     continue
                 seen[fid] = int(event.get("DetailCount") or 0)
@@ -986,7 +1002,8 @@ class TiposAdapter(Adapter):
                     items = self._items["prematch"]
                     for fid in [f for f, it in items.items() if it.token[0] == sport and f not in seen]:
                         del items[fid]
-                        self._prematch_state.pop(fid, None)
+                        if self._prematch_state.pop(fid, None) is not None:
+                            self._state_version += 1
                     self._pass_failed.pop(sport, None)
                     self._declared[sport] = (declared, sum(seen.values()), 0)
         return True
@@ -1050,6 +1067,7 @@ class TiposAdapter(Adapter):
                 sig = _content_signature(incoming)
                 token = (sport, league, sig)
                 self._prematch_state[fid] = _PrematchState(sport, league, incoming, obs, req_started, at, False)
+                self._state_version += 1
                 items[fid] = Item(fid, token, at, lambda fx=incoming: fx)
                 self._scheduler_stats["full_markets_confirmed"] += len(incoming.markets)
                 return
@@ -1079,6 +1097,7 @@ class TiposAdapter(Adapter):
                 token = (sport, league, object())
                 self._prematch_state[fid] = _PrematchState(sport, league, merged_fx, final_obs,
                                                            new_auth_started, at, True)
+                self._state_version += 1
                 items[fid] = Item(fid, token, fx_confirmed, lambda fx=merged_fx: fx, market_times(merged_fx))
                 self._scheduler_stats["full_markets_confirmed"] += sum(
                     1 for o in final_obs.values() if o.authoritative)
@@ -1096,12 +1115,14 @@ class TiposAdapter(Adapter):
                     kept_obs = {m.id: MarketObservation(m, req_started, True) for m in kept_fx.markets}
                     self._prematch_state[fid] = _PrematchState(sport, league, kept_fx, kept_obs,
                                                                new_auth_started, at, False)
+                    self._state_version += 1
                     items[fid] = Item(fid, old_item.token, at, lambda fx=kept_fx: fx)
                     self._scheduler_stats["full_markets_confirmed"] += len(kept_fx.markets)
                 return
             token = (sport, league, sig)
             self._prematch_state[fid] = _PrematchState(sport, league, merged_fx, merged_obs,
                                                        new_auth_started, at, False)
+            self._state_version += 1
             items[fid] = Item(fid, token, at, lambda fx=merged_fx: fx)
             self._scheduler_stats["full_markets_confirmed"] += len(merged_fx.markets)
             return
@@ -1121,6 +1142,7 @@ class TiposAdapter(Adapter):
             obs = {m.id: MarketObservation(m, req_started, False) for m in incoming.markets}
             token = (sport, league, object())
             self._prematch_state[fid] = _PrematchState(sport, league, incoming, obs, 0.0, 0.0, True)
+            self._state_version += 1
             items[fid] = Item(fid, token, at, lambda fx=incoming: fx, market_times(incoming))
             self._scheduler_stats[counter] += len(incoming.markets)
             return
@@ -1190,6 +1212,7 @@ class TiposAdapter(Adapter):
             sport, league, merged_fx, merged_obs,
             old_state.last_auth_started_at, old_state.last_auth_at, True,
         )
+        self._state_version += 1
         items[fid] = Item(fid, token, fx_confirmed, lambda fx=merged_fx: fx, market_times(merged_fx))
         self._scheduler_stats[counter] += updated_count
     # ------------------------------------------------------------------ LIVE: zoznam
@@ -1483,6 +1506,7 @@ class TiposAdapter(Adapter):
                 if st.fixture.extra.get("srl") is True or mapping.is_srl_category(st.fixture.competition):
                     self._items["prematch"].pop(fid, None)
                     self._prematch_state.pop(fid, None)
+                    self._state_version += 1
                     removed.append(fid)
             self._scheduler_stats["srl_withdrawn"] += len(removed)
         return removed
@@ -1551,7 +1575,8 @@ class TiposAdapter(Adapter):
                 self._filtered_srl_events += 1
                 if fixture_id in self._items["prematch"]:
                     del self._items["prematch"][fixture_id]
-                    self._prematch_state.pop(fixture_id, None)
+                    if self._prematch_state.pop(fixture_id, None) is not None:
+                        self._state_version += 1
                     self._scheduler_stats["srl_withdrawn"] += 1
             return None
         with self._lock:
@@ -1589,9 +1614,31 @@ class TiposAdapter(Adapter):
             return "DEGRADED", h.reasons[0]
         return "HEALTHY", None
 
+    def _cached_review_evidence(self, now: float, *, max_groups: int = 40) -> list[dict[str, Any]]:
+        """Kešovaný prepočet dôkazov mimo `self._lock`, aby `status()` neblokoval zber pri ~118k trhoch."""
+        with self._lock:
+            ver = self._state_version
+        with self._review_lock:
+            cached = self._review_cache.get(max_groups)
+            if cached is not None and (
+                cached[0] == ver
+                or (cached[0] > 0 and 0.0 <= now - cached[1] < _REVIEW_CACHE_TTL_SEC)
+            ):
+                return list(cached[2])
+        with self._lock:
+            ver = self._state_version
+            fixtures = [st.fixture for st in self._prematch_state.values()]
+        rows = mapping.collect_review_evidence(fixtures, max_groups=max_groups)
+        with self._review_lock:
+            cur = self._review_cache.get(max_groups)
+            if cur is None or (ver, now) >= (cur[0], cur[1]):
+                self._review_cache[max_groups] = (ver, now, rows)
+        return list(rows)
+
     def status(self) -> dict:
         now = self.clock()
         access_stop = self._is_access_stopped()
+        market_review = self._cached_review_evidence(now, max_groups=40)
         with self._lock:
             op_state, op_reason = self._operational_state(now)
             hub = {"up": self._hub_up, "frame_age": round(now - self._hub_at, 1) if self._hub_at else None,
@@ -1626,9 +1673,7 @@ class TiposAdapter(Adapter):
                 "repair_error": self._repair_error,
                 "last_repair": self._repair_result,
                 "proxy": proxy_info, "live_detail_disabled": self._live_detail_disabled,
-                "market_review": mapping.collect_review_evidence(
-                    [st.fixture for st in self._prematch_state.values()], max_groups=40,
-                ),
+                "market_review": market_review,
                 "capabilities": self.capabilities().as_dict(),
                 "deep_link_capabilities": self.deep_link_capabilities().as_dict(),
                 "sports": len(self._sports), "game_types": len(self._games),

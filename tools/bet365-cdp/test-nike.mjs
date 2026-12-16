@@ -1041,7 +1041,7 @@ assert.ok(w.sent.some(x => /search\/portal/.test(x.url) && x.data.extra === 'x' 
     w.plan.detail = {nike: Array.from({length: 24}, (_, i) => [`hi${i}`, 0, 1, at + 3600 + i, 5, at - 500 - i, 0, 0, 5])};
     const c = new NikeCollector(w.d);
     c.recordRtt(0.2);
-    assert.equal(c.detailWorkers(), 3, 'aktivácia 8 × 0.2 × 1.5 ≈ 3 workery (strop 4)');
+    assert.equal(c.detailWorkers(), 4, 'aktivácia pri 8 req/s využije plný nakonfigurovaný strop 4 (bez priškrtenia ewmaRtt)');
     const pool1 = c.ensurePool();
     await c.details();
     assert.equal(c.ensurePool(), pool1, 'pool sa za behu nevymieňa (dedup priestor kľúčov zostáva)');
@@ -1073,6 +1073,81 @@ assert.ok(w.sent.some(x => /search\/portal/.test(x.url) && x.data.extra === 'x' 
   const rows = c.rows();
   assert.equal(rows[1].capture, 0, 'krátky riadok pri zmiešanom pláne musí mať konečné capture');
   assert.ok(c.nextPriority(rows, w.t, new Set()) !== null);
+}
+
+// -----------------------------------------------------------------------------------------------
+// R19 Fleet coverage: 8-worker odomknutie (bez ewmaRtt clampu na 2), asynchrónny bulk detail vs
+// synchrónny verify receipt ({waitForReceipt: true}), a bez 1 s spánku pri zostávajúcej splatnej práci.
+{
+  // 1) Produkčné parametre: nike_rps=8.35, nike_workers=8, nízke HTTP ewmaRtt=11 ms -> plných 8 workerov!
+  let inFlight = 0, maxInFlight = 0;
+  const uploadOpts = [];
+  const w = world(async (path, ww) => {
+    inFlight++; maxInFlight = Math.max(maxInFlight, inFlight);
+    await new Promise(r => setImmediate(() => { ww.t += 0.05; r(); }));
+    inFlight--;
+    return page(1, false, 0);
+  }, {cfg: {nike_rps: 8.35, nike_hard_max_rps: 20, nike_workers: 8}});
+  // Asynchrónny produkčný upload pre bežný detail vracia undefined (nie true) a bez waitForReceipt.
+  w.d.upload = async (item, opts) => {
+    w.sent.push(item);
+    uploadOpts.push({url: item.url, opts});
+    return opts?.waitForReceipt ? true : undefined;
+  };
+  const at = w.t;
+  w.plan.detail = {nike: Array.from({length: 32}, (_, i) => [`prod${i}`, at - 100, 1, at + 1800 + i, 5, at - 200, 0, 0, 5])};
+  const c = new NikeCollector({...w.d, networkPaced: true});
+  c.ewmaRtt = 0.011;
+  assert.equal(c.detailWorkers(), 8, 'produkčné 8.35 req/s + workers=8 + 11 ms RTT musí odomknúť všetkých 8 workerov');
+  await c.details();
+  assert.equal(c.stat.details, 32, 'asynchrónny bulk detail (upload vracia undefined) sa normálne započíta');
+  assert.ok(maxInFlight >= 4 && maxInFlight <= 8, `paralelných workerov: ${maxInFlight} (strop 8)`);
+  const bulkUploads = uploadOpts.filter(x => x.url.includes('/boxes/extended/sport-event-id?'));
+  assert.equal(bulkUploads.length, 32);
+  assert.ok(bulkUploads.every(x => !x.opts?.waitForReceipt), 'bežné bulk detaily nesmú čakať na waitForReceipt');
+
+  // Verify cesta MUSÍ poslať {waitForReceipt: true} a vyžadovať potvrdenie true.
+  uploadOpts.length = 0;
+  const vr = await c.verifyFixture({fixture_id: 'ver99', force_fresh: true, deadline_at: w.t + 10});
+  assert.equal(vr.ok, true);
+  assert.equal(uploadOpts.length, 1);
+  assert.deepEqual(uploadOpts[0].opts, {waitForReceipt: true}, 'verifyFixture musí vyžiadať synchrónny receipt');
+
+  // Verify pri súbežnom bežnom detaile (ešte pred uploadom) povýši upload na {waitForReceipt: true}.
+  let releaseFetch;
+  const fetchGate = new Promise(r => { releaseFetch = r; });
+  const wRace = world(async () => { await fetchGate; return page(1, false, 0); }, {cfg: {nike_rps: 8, nike_workers: 4}});
+  const raceOpts = [];
+  wRace.d.upload = async (item, opts) => { raceOpts.push(opts); wRace.sent.push(item); return opts?.waitForReceipt ? true : undefined; };
+  const cRace = new NikeCollector({...wRace.d, networkPaced: true});
+  const pBulk = cRace.detail('shared1');
+  await new Promise(r => setImmediate(r));
+  const pVerify = cRace.verifyFixture({fixture_id: 'shared1', force_fresh: true, deadline_at: wRace.t + 10});
+  await new Promise(r => setImmediate(r));
+  releaseFetch();
+  const [bRes, vRes] = await Promise.all([pBulk, pVerify]);
+  assert.ok(bRes && vRes.ok, 'zdieľaný let povýšený na receipt uspokojí oba');
+  assert.equal(wRace.calls.length, 1, 'deduplikácia drží jedinú HTTP požiadavku');
+  assert.deepEqual(raceOpts, [{waitForReceipt: true}], 'povýšený upload nesie waitForReceipt: true');
+
+  // 2) runRounds(): čiastočne zlyhaná dávka (< batch úspechov) so zostávajúcou splatnou prácou nesmie spať 1 s;
+  //    keď už práca neostáva, spí 1 s; keď zlyhá celá dávka (0 úspechov), tiež spí 1 s (žiadny spin).
+  const wPartial = world((path, ww) => {
+    ww.t += 0.05;
+    if (/sportEventId=fail0/.test(path)) return 404;
+    return page(1, false, 0);
+  }, {cfg: {nike_rps: 20, nike_workers: 4}});
+  const cPartial = new NikeCollector({...wPartial.d, networkPaced: true});
+  cPartial.listAt = wPartial.t;
+  wPartial.plan.detail = {nike: [
+    ['fail0', 0, 1, wPartial.t + 3600, 5, wPartial.t - 400, 0, 0, 5],
+    ...Array.from({length: cPartial.batch + 1}, (_, i) => [`ok${i}`, 0, 1, wPartial.t + 3600, 5, wPartial.t - 400, 0, 0, 5]),
+  ]};
+  await cPartial.run(() => cPartial.stat.rounds >= 2);
+  // Kolo 1 spravilo 59 úspechov (< batch=60 kvôli fail0), ostali ok59..ok60 -> kolo 2 bez 1 s pauzy!
+  assert.equal(wPartial.calls.length, cPartial.batch + 2);
+  assert.ok(wPartial.calls[cPartial.batch].t - wPartial.calls[cPartial.batch - 1].t < 0.2,
+    'čiastočne zlyhaná dávka s ostávajúcou splatnou prácou nesmie spať 1 s');
 }
 
 console.log('nike: všetky testy prešli ✅ (vrátane Wave 1 v2)');

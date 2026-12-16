@@ -190,7 +190,10 @@ export class NikeCollector {
     this.stat = {ok: 0, fail: 0, timeout: 0, requests: 0, lastOk: 0, lastFail: 0, lastStatus: 0, rounds: 0, roundAt: 0, roundEnd: 0, born: d.now(), err: '',
       lists: 0, details: 0, events: 0, ends: {}, cut: 0, singleSkipped: 0, incompleteRetries: 0, verifyOk: 0, verifyFail: 0, missedDeadlines: 0,
       staleKeysVetoes: 0, recheckAborts: 0, inflightSkips: 0};
-    if (this.site === 'nike') this.inflightDetails = new Set();   // čakajúci detail nesmie spotrebovať druhý slot
+    if (this.site === 'nike') {
+      this.inflightDetails = new Set();   // čakajúci detail nesmie spotrebovať druhý slot
+      this.verifyWanted = new Map();      // ID -> počet aktívnych C4 verify požiadaviek čakajúcich na receipt
+    }
     this.lanes = {fair: 0, first: 0, useful: 0, incomplete: 0};
     this.turn = 0;
     this.wrongHost = 0;
@@ -210,9 +213,15 @@ export class NikeCollector {
     return MAX_DETAIL_WORKERS;
   }
   detailWorkers() {
-    if (this.site !== 'nike' && Number.isFinite(this.configuredWorkers) && this.configuredWorkers >= 1) return this.workerCap();
+    const cap = this.workerCap();
+    if (this.site !== 'nike' && Number.isFinite(this.configuredWorkers) && this.configuredWorkers >= 1) return cap;
+    const rate = this.paceRate();
+    if (!Number.isFinite(rate) || rate <= 0) return 1;
+    // Nakonfigurovaný strop nesmie byť priškrtený na 2 čisto HTTP ewmaRtt Littleho zákonom (CDP evaluate,
+    // kompresia a fronta pridávajú réžiu mimo sieťového RTT). Pri nízkom tempe (<1 req/s) ostáva 1 worker,
+    // pri vyššom tempe sa povolí až workerCap() súbežných workerov pod jedným AdaptiveRate / sieťovým permitom.
     const rtt = Math.max(0.15, Math.min(0.6, this.ewmaRtt || 0.25));
-    return Math.max(1, Math.min(this.workerCap(), Math.ceil(this.paceRate() * rtt * 1.5)));
+    return Math.max(1, Math.min(cap, Math.ceil(Math.max(rate, rate * rtt * 1.5))));
   }
   ensurePool() {
     // Niké mení počet aktívnych slučiek, nie pool: výmena by rozdelila deduplikáciu s publish_verify.
@@ -261,7 +270,7 @@ export class NikeCollector {
     await this.d.upload({url: this.origin + '/__surebet_blocked', body: null, data: {status, until: this.blockedUntil * 1000}});
     this.d.say?.(`${this.label}: ${status === 'challenge' ? 'overenie' : 'HTTP ' + status} – zber zastavený.`);
   }
-  async get(path, note, stillEligible) {
+  async get(path, note, stillEligible, opts) {
     // networkPaced: povolenie vystavuje sieťová vrstva automatu (jediný pace bod vrátane pozadia stránky);
     // vlastné čakanie sa preskočí, learning pre vlastné požiadavky ostáva v observe().
     if (!this.d.networkPaced && !await this.adaptive.pace(() => this.blocked())) return null;
@@ -311,9 +320,20 @@ export class NikeCollector {
     this.stat.ok++; this.stat.lastOk = this.d.now(); this.pageFail = 0;
     const out = this.collectAll ? data : this.trim(path, data);
     // `note(out)` = diagnostické značky pre bránu (pass/strana/počet reťazcov/koniec); do požiadavky nejdú
-    const delivered = await this.d.upload({url: this.full(path) + (note ? note(out) : ''), body: this.body(path), data: out, captured_at: capturedAt});
+    const needReceipt = this.site === 'nike' && kind === 'refresh'
+      && (opts?.waitForReceipt === true || (opts?.fixtureId != null && (this.verifyWanted?.get(String(opts.fixtureId)) || 0) > 0));
+    const payload = {url: this.full(path) + (note ? note(out) : ''), body: this.body(path), data: out, captured_at: capturedAt};
+    const delivered = needReceipt
+      ? await this.d.upload(payload, {waitForReceipt: true})
+      : await this.d.upload(payload);
     if (this.site === 'nike' && kind === 'refresh') {
-      if (delivered !== true) return null;
+      if (needReceipt) {
+        if (delivered !== true) return null;
+        this.receiptConfirmed ??= new WeakSet();
+        this.receiptConfirmed.add(out);
+      } else if (delivered === false) {
+        return null;
+      }
       this.captureTimes ??= new WeakMap();
       this.captureTimes.set(out, capturedAt);
     }
@@ -456,7 +476,7 @@ export class NikeCollector {
   due(id, sec, n = this.d.now()) {
     return !this.pending.has(id) && n - (this.lastDetail.get(id) || 0) >= sec && n - (this.attempt.get(id) || 0) >= RETRY_SEC;
   }
-  detail(id, stillEligible) {
+  detail(id, stillEligible, opts) {
     id = String(id);
     if (this.pending.has(id)) return this.pending.get(id);
     if (!stillEligible) this.attempt.set(id, this.d.now());
@@ -464,7 +484,7 @@ export class NikeCollector {
       if (!stillEligible()) return false;
       this.attempt.set(id, this.d.now());
       return true;
-    }))
+    }), {fixtureId: id, waitForReceipt: Boolean(opts?.waitForReceipt)})
       .then(data => {
         if (data) {
           this.lastDetail.set(id, this.captureTimes?.get(data) ?? this.d.now());
@@ -553,7 +573,7 @@ export class NikeCollector {
     const elapsed = Math.max(0, now - Math.max(row.capture || 0, this.attempt.get(row.id) || 0));
     return elapsed >= goal || (row.keys > 0 && this.keysTrusted(row)) || this.spareDue(row, now, overlap, elapsed);
   }
-  nextPriority(rows, now, tried) {
+  nextPriority(rows, now, tried, {dryRun = false} = {}) {
     let first, fair, useful, usefulBg, spare, score = 0, scoreBg = 0;
     const overlap = overlapSnapshot(this.d.plan(), this.site);
     // Zastaraný signál nesmie zrýchliť skóre cez `overlapTier` (nemá vlastnú kontrolu stale):
@@ -572,7 +592,7 @@ export class NikeCollector {
       // Úloha už čaká vo fronte poolu (v zahltení cez 10 s): re-pick by spálil slot dávky duplicitou.
       if (this.inflightDetails.has(r.id)) { skips++; continue; }
       // 1-trhový zápas potvrdený zoznamom: preskočí detail až do periodickej kontroly (`row.target`).
-      if (r.singleOk && now < r.target) { this.stat.singleSkipped++; continue; }
+      if (r.singleOk && now < r.target) { if (!dryRun) this.stat.singleSkipped++; continue; }
       const lastAt = ageOf(r);
       const elapsed = Math.max(0, now - lastAt);
       // Opakovane neúplný detail má exponenciálny backoff a nesmie vyžrať rezervu pre naozaj nové zápasy.
@@ -621,9 +641,11 @@ export class NikeCollector {
         usefulBg = r; scoreBg = gain;
       }
     }
-    this.stat.missedDeadlines = missed;
-    this.stat.staleKeysVetoes += vetoes;
-    this.stat.inflightSkips += skips;
+    if (!dryRun) {
+      this.stat.missedDeadlines = missed;
+      this.stat.staleKeysVetoes += vetoes;
+      this.stat.inflightSkips += skips;
+    }
     const refresh = useful || usefulBg;
     const turn = this.turn % PRIORITY_SHARE;
     if (turn === 0 && fair) return [fair, 'fair'];
@@ -671,6 +693,11 @@ export class NikeCollector {
     };
     await Promise.all(Array.from({length: Math.min(workers, this.batch)}, runWorker));
   }
+  hasDueWork() {
+    const now = this.d.now(), rows = this.rows();
+    if (rows[0]?.capture !== undefined) return this.nextPriority(rows, now, undefined, {dryRun: true}) !== null;
+    return rows.some(r => this.eligible(r, now) && (!r.prior || r.target <= now) && this.due(r.id, REFRESH_SEC, now));
+  }
   // Cielené overenie / revalidácia jedného zápasu pred publikáciou (Wave 0 C4 verify hook).
   async verifyFixture(item) {
     const id = String(item?.fixture_id ?? item?.id ?? '');
@@ -679,22 +706,33 @@ export class NikeCollector {
     const now = this.d.now();
     const deadline = Number.isFinite(item?.deadline_at) ? item.deadline_at : Infinity;
     if (now >= deadline) return {ok: false, status: 'timeout', deduplicated: false};
-    // Gateway už vylúčil lokálny shortcut. Aj neforcerovaný lístok potrebuje capture po dispatchi.
+    // Gateway už vylúčil lokálny shortcut. Aj neforcerovaný lístok potrebuje capture po dispatchi
+    // a synchrónne potvrdenie prijatia bránou (`waitForReceipt: true`) pred `/api/ingest-verify-result`.
+    this.verifyWanted ??= new Map();
+    this.verifyWanted.set(id, (this.verifyWanted.get(id) || 0) + 1);
     const pool = this.ensurePool();
     const submit = () => pool.submit('detail:' + id, () => this.detail(id,
-      () => !this.disposed && !this.blocked() && this.d.now() < deadline), {
+      () => !this.disposed && !this.blocked() && this.d.now() < deadline,
+      {waitForReceipt: true}), {
       layer: 'publish_verify', priority: 1, deadline: Number.isFinite(deadline) ? deadline : null,
     });
-    const sub = submit();
-    const dedup = sub.deduplicated || this.pending.has(id);
-    let data = await sub.promise.catch(() => null);
-    // Bežný detail ešte čakal na receipt, ale jeho capture predchádzal lístku.
-    if (data && this.captureTimes?.get(data) < now && !this.disposed && !this.blocked() && this.d.now() < deadline) {
-      data = await submit().promise.catch(() => null);
+    let dedup = false, data = null;
+    try {
+      const sub = submit();
+      dedup = sub.deduplicated || this.pending.has(id);
+      data = await sub.promise.catch(() => null);
+      // Bežný detail mohol mať capture pred lístkom alebo odišiel asynchrónne bez receipt potvrdenia.
+      if (data && (this.captureTimes?.get(data) < now || !this.receiptConfirmed?.has(data))
+          && !this.disposed && !this.blocked() && this.d.now() < deadline) {
+        data = await submit().promise.catch(() => null);
+      }
+    } finally {
+      const left = (this.verifyWanted.get(id) || 1) - 1;
+      if (left <= 0) this.verifyWanted.delete(id); else this.verifyWanted.set(id, left);
     }
     if (this.blocked()) { this.stat.verifyFail++; return {ok: false, status: 'source_unavailable', deduplicated: dedup}; }
     if (this.d.now() >= deadline) { this.stat.verifyFail++; return {ok: false, status: 'timeout', deduplicated: dedup}; }
-    if (!this.disposed && data && this.captureTimes?.get(data) >= now) {
+    if (!this.disposed && data && this.captureTimes?.get(data) >= now && this.receiptConfirmed?.has(data)) {
       this.stat.verifyOk++;
       return {ok: true, status: 'refreshed', confirmed_at: this.lastDetail.get(id) || this.d.now(), deduplicated: dedup};
     }
@@ -849,8 +887,9 @@ export class NikeCollector {
         if (!hotBusy) { hotBusy = true; this.hotOnce().catch(() => {}).finally(() => { hotBusy = false; }); }
         const before = this.stat.details;
         await this.round();
-        // Po celej úspešnej dávke ďalší štart stále riadi spoločný sieťový permit.
-        if (this.site === 'nike' && this.networkPaced && this.stat.details - before >= this.batch) continue;
+        // Kým ostáva splatná práca v detailoch a kolo spravilo pokrok, neuspi slučku na 1 s;
+        // tempo drží AdaptiveRate / sieťový permit. Pri prázdnom kole alebo chybe spánok ostáva.
+        if (this.site === 'nike' && this.stat.details > before && this.hasDueWork()) continue;
       }
       await this.d.sleep(1000);
     }

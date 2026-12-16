@@ -24,6 +24,7 @@ Zásady:
 """
 from __future__ import annotations
 
+import contextlib
 import logging
 import math
 import threading
@@ -477,6 +478,11 @@ class PrematchEngine:
         self._srl_excluded_tournaments: set[str] = set()
         self._srl_excluded_fixtures: set[str] = set()
         self._refresh_inflight: dict[str, tuple[float, threading.Event, dict]] = {}
+        self._market_version = 0
+
+    def market_version(self) -> int:
+        """Monotónne číslo verzie trhov/zápasov pre lacné cachovanie `review_evidence` v adaptéri."""
+        return self._market_version
 
     # ---------------------------------------------------------------- verejné API
     def _view_of(self, st: _FixtureState) -> FixtureView:
@@ -576,34 +582,54 @@ class PrematchEngine:
             out["elapsed_ms"] = elapsed
             out["view"] = self.view(fixture_id)
             return out
+        res: dict | None = None
         try:
-            outcomes, _ = self._fetch_unit(_Task(endpoint, fixtures=(fixture_id,), probe=probe))
+            prio_cm = getattr(self.http, "priority", None)
+            if deadline_at is not None and self.clock() >= deadline_at:
+                outcomes = [_FetchOutcome(fixture_id, False, (), endpoint, req_start, self.clock(), "timeout")]
+            else:
+                rem_ms = None if deadline_at is None else max(0.0, (deadline_at - self.clock()) * 1000.0)
+                ctx = prio_cm(rem_ms, deadline_at=deadline_at) if callable(prio_cm) else contextlib.nullcontext()
+                with ctx:
+                    outcomes, _ = self._fetch_unit(
+                        _Task(endpoint, fixtures=(fixture_id,), probe=probe),
+                        deadline_at=deadline_at,
+                    )
+            applied, failed, _skipped = self._apply_outcomes(outcomes)
+            elapsed = int(max(0.0, (self.clock() - req_start) * 1000.0))
+            paused_now = self.http.paused()
+            first_err = next((o.error for o in outcomes if o.error), None)
+            if applied > 0:
+                res = {"ok": True, "status": "refreshed", "deduplicated": False, "elapsed_ms": elapsed,
+                       "view": self.view(fixture_id), "error": None,
+                       "source_state": "BLOCKED" if paused_now else "HEALTHY"}
+            elif paused_now or first_err in ("paused", "blocked"):
+                res = {"ok": False, "status": "source_unavailable", "deduplicated": False, "elapsed_ms": elapsed,
+                       "view": self.view(fixture_id), "error": first_err or "http_paused", "source_state": "BLOCKED"}
+            elif first_err == "timeout" or (deadline_at is not None and self.clock() >= deadline_at):
+                res = {"ok": False, "status": "timeout", "deduplicated": False, "elapsed_ms": elapsed,
+                       "view": self.view(fixture_id), "error": "deadline_exceeded", "source_state": "HEALTHY"}
+            else:
+                res = {"ok": False, "status": "error", "deduplicated": False, "elapsed_ms": elapsed,
+                       "view": self.view(fixture_id), "error": first_err or ("refresh_failed" if failed else "outdated"),
+                       "source_state": "DEGRADED" if failed else "HEALTHY"}
+            return res
         finally:
             with self._lock:
                 self._release_fixtures((fixture_id,))
-        applied, failed, _skipped = self._apply_outcomes(outcomes)
-        elapsed = int(max(0.0, (self.clock() - req_start) * 1000.0))
-        paused_now = self.http.paused()
-        first_err = next((o.error for o in outcomes if o.error), None)
-        if applied > 0:
-            res = {"ok": True, "status": "refreshed", "deduplicated": False, "elapsed_ms": elapsed,
-                   "view": self.view(fixture_id), "error": None,
-                   "source_state": "BLOCKED" if paused_now else "HEALTHY"}
-        elif paused_now or first_err in ("paused", "blocked"):
-            res = {"ok": False, "status": "source_unavailable", "deduplicated": False, "elapsed_ms": elapsed,
-                   "view": self.view(fixture_id), "error": first_err or "http_paused", "source_state": "BLOCKED"}
-        else:
-            res = {"ok": False, "status": "error", "deduplicated": False, "elapsed_ms": elapsed,
-                   "view": self.view(fixture_id), "error": first_err or ("refresh_failed" if failed else "outdated"),
-                   "source_state": "DEGRADED" if failed else "HEALTHY"}
-        if my_ev is not None and my_box is not None:
-            my_box.update(res)
-            with self._lock:
-                cur = self._refresh_inflight.get(fixture_id)
-                if cur is not None and cur[1] is my_ev:
-                    del self._refresh_inflight[fixture_id]
-            my_ev.set()
-        return res
+                if my_ev is not None:
+                    cur = self._refresh_inflight.get(fixture_id)
+                    if cur is not None and cur[1] is my_ev:
+                        del self._refresh_inflight[fixture_id]
+            if my_ev is not None and my_box is not None:
+                if res is not None:
+                    my_box.update(res)
+                else:
+                    my_box.update({"ok": False, "status": "error", "deduplicated": False,
+                                   "elapsed_ms": int(max(0.0, (self.clock() - req_start) * 1000.0)),
+                                   "view": self.view(fixture_id), "error": "refresh_failed",
+                                   "source_state": "DEGRADED"})
+                my_ev.set()
 
     def refresh_fixture(self, fixture_id: str) -> bool:
         """Obnoví trhy jedného zápasu (overenie pred alertom) vlastnou požiadavkou. True = aplikované čerstvé trhy.
@@ -2292,6 +2318,7 @@ class PrematchEngine:
                 self._totals = _counts_shift(self._totals, self._fixtures[fid].counts, empty)
                 del self._fixtures[fid]
                 self._removed_fixtures += 1
+                self._market_version += 1
 
         for sid in list(self._codebooks):            # codebook športu bez zápasov sa už neobnovuje
             if sid not in self._codebook_sports():
@@ -2319,17 +2346,20 @@ class PrematchEngine:
         log.debug("Fortuna PREMATCH: turnaje športu %s zlyhali: %s", sid, res.error or "invalid_payload")
 
     # ---------------------------------------------------------------- trhy
-    def _fetch_unit(self, task: _Task) -> tuple[list[_FetchOutcome], list[str]]:
+    def _fetch_unit(self, task: _Task, *, deadline_at: float | None = None) -> tuple[list[_FetchOutcome], list[str]]:
         """Vykoná požiadavky trhovej úlohy (beží v pracovnom vlákne, nesmie meniť stav).
         Vracia (výsledky, ID chýbajúce v dávkovej odpovedi)."""
+        if deadline_at is not None and self.clock() >= deadline_at:
+            now = self.clock()
+            return [_FetchOutcome(fid, False, (), task.kind, now, now, "timeout") for fid in task.fixtures], []
         if task.kind == "detail":
-            return self._fetch_detail(task.fixtures[0]), []
+            return self._fetch_detail(task.fixtures[0], deadline_at=deadline_at), []
         ids = list(task.fixtures)
         params = {"fixtureIds": ",".join(ids)}
         if task.types:
             params["marketTypeIds"] = ",".join(task.types)
         if len(ids) == 1:
-            return self._fetch_overview(ids, task.types), []
+            return self._fetch_overview(ids, task.types, deadline_at=deadline_at), []
         res = self.http.get(OVERVIEW_PATH, params, endpoint="overview")
         if res.ok and not isinstance(res.data, dict):
             return [], ids
@@ -2337,7 +2367,10 @@ class PrematchEngine:
         present = [fid for fid in ids if fid not in missing]
         return self._overview_outcomes(res, present, bool(task.types)), missing
 
-    def _fetch_detail(self, fid: str) -> list[_FetchOutcome]:
+    def _fetch_detail(self, fid: str, *, deadline_at: float | None = None) -> list[_FetchOutcome]:
+        if deadline_at is not None and self.clock() >= deadline_at:
+            now = self.clock()
+            return [_FetchOutcome(fid, False, (), "detail", now, now, "timeout")]
         res = self.http.get(DETAIL_PATH.format(fid=fid), None, endpoint="detail")
         if res.error in ("paused", "blocked"):
             return [self._fail_outcome(fid, res.error, res, "detail")]
@@ -2353,14 +2386,20 @@ class PrematchEngine:
                                   None, issues, replace=True,
                                   detail_result=(res.started_at, "nonempty" if res.data else "empty"))]
         if res.not_found:                                 # chýbajúci detail → dočasne hlavný prehľad
-            outcomes = self._fetch_overview([fid])
+            if deadline_at is not None and self.clock() >= deadline_at:
+                now = self.clock()
+                return [_FetchOutcome(fid, False, (), "detail", res.started_at, now, "timeout")]
+            outcomes = self._fetch_overview([fid], deadline_at=deadline_at)
             for o in outcomes:
                 o.unsupported_detail = True
                 o.detail_result = (res.started_at, "failed")
             return outcomes
         return [self._fail_outcome(fid, "invalid_payload" if res.ok else res.error or f"http_{res.status}", res, "detail")]
 
-    def _fetch_overview(self, ids: list[str], types: tuple = ()) -> list[_FetchOutcome]:
+    def _fetch_overview(self, ids: list[str], types: tuple = (), *, deadline_at: float | None = None) -> list[_FetchOutcome]:
+        if deadline_at is not None and self.clock() >= deadline_at:
+            now = self.clock()
+            return [_FetchOutcome(fid, False, (), "overview", now, now, "timeout") for fid in ids]
         params = {"fixtureIds": ids[0]}
         if types:
             params["marketTypeIds"] = ",".join(types)
@@ -2488,6 +2527,7 @@ class PrematchEngine:
                         st.markets_endpoint = o.endpoint
                     st._view = None
                     st.fetch_ok += 1
+                    self._market_version += 1
                     if o.issues is not None:
                         self._issues.merge(o.issues)
                     applied += 1

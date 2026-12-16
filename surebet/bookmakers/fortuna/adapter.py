@@ -15,15 +15,18 @@ Konštruktor je injektovateľný (engine, live, clock, threads=False) – testy 
 """
 from __future__ import annotations
 
+import collections
 import functools
 import logging
 import math
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import replace
 from typing import Any, Callable, Iterable
 
 from ...bookmaker_config import BookmakerEffectiveConfig, ProxySpec, load_bookmaker_config
+from ...fortuna.api import FortunaHTTP
 from ...fortuna.prematch import NON_MATCH_PREFIXES
 from ...ingestion.adapter import Adapter, BatchBuilder, BookmakerInfo, Item, Same
 from ...ingestion.contract import Batch, Coverage, Fixture, Health
@@ -39,7 +42,9 @@ from ...ingestion.refresh import (
     STATUS_TIMEOUT,
     extract_market_confirmations,
 )
+from ...ingestion.transport.http import Result
 from ...ingestion.transport.pool import SourceCapabilities
+from ...providers import RateLimiter
 from . import INFO
 from .mapping import FORTUNA_DEEP_LINK, SPORTS, prematch_priority, review_evidence, useful_overview_types
 from .mapping import fixture as map_fixture
@@ -50,6 +55,241 @@ log = logging.getLogger("surebet.bookmakers.fortuna")
 HEALTH_TTL = 30.0          # po tomto čase bez dávky je zdroj v store stale
 ERROR_PAUSE_SEC = 5.0      # pauza po výnimke v kole zberu
 PAUSED_PAUSE_SEC = 30.0    # pauza, keď je HTTP klient v blokovacej pauze (run_cycle sa vracia hneď)
+_REVIEW_CACHE_TTL_SEC = 30.0  # strop prepočtu review_evidence(limit=40) v status()
+
+
+class _YieldFortuna(Exception):
+    """Uvoľní HTTP slot pred odoslaním (preempce C4, zmena intervalu alebo vypršanie deadlinu)."""
+
+    def __init__(self, reason: str = "yield"):
+        super().__init__(reason)
+        self.reason = reason
+
+
+class _PriorityFortunaHTTP(FortunaHTTP):
+    """Prioritná fronta nad `FortunaHTTP` pre C4 cielenú revalidáciu.
+
+    Urgentné overenia (`with http.priority(deadline_ms, deadline_at=...):`) predbiehajú bežné
+    úlohy pri obsadzovaní HTTP slotu aj pri pacing-u (`_pace`), pri plnom zachovaní
+    `AdaptiveRate`, `max_in_flight`, `allow_redirects=False` a ACCESS-STOP ochrany.
+    """
+
+    _C4_LIMIT = 4  # max. séria C4 pri čakajúcom pozadí (ochrana proti vyhladovaniu)
+
+    def __init__(self, *args, rate_wait=None, **kwargs):
+        self._base_rate_wait = rate_wait or RateLimiter.wait
+        super().__init__(*args, rate_wait=self._pace, **kwargs)
+        self._closing = False
+        self._turn = threading.Condition()
+        self._urgent: collections.deque = collections.deque()
+        self._waiting: collections.deque = collections.deque()
+        self._bg: collections.deque = collections.deque()
+        self._active = 0
+        self._local = threading.local()
+        self._dispatch = None
+        self._paid = False
+        self._burst = 0
+        self._last = -math.inf
+        self._stats: collections.Counter = collections.Counter()
+
+    @contextmanager
+    def priority(self, deadline_ms: float | None = None, *, deadline_at: float | None = None):
+        prev_mono = getattr(self._local, "deadline_mono", None)
+        prev_clock = getattr(self._local, "deadline_clock", None)
+        if deadline_ms is not None:
+            self._local.deadline_mono = time.monotonic() + max(0.0, float(deadline_ms)) / 1000.0
+        elif deadline_at is not None:
+            rem = max(0.0, float(deadline_at) - self.clock())
+            self._local.deadline_mono = time.monotonic() + rem
+        else:
+            self._local.deadline_mono = time.monotonic() + 10.0
+        self._local.deadline_clock = deadline_at
+        try:
+            yield
+        finally:
+            if prev_mono is None:
+                try:
+                    del self._local.deadline_mono
+                except AttributeError:
+                    pass
+            else:
+                self._local.deadline_mono = prev_mono
+            if prev_clock is None:
+                try:
+                    del self._local.deadline_clock
+                except AttributeError:
+                    pass
+            else:
+                self._local.deadline_clock = prev_clock
+
+    def close_queue(self) -> None:
+        with self._turn:
+            self._closing = True
+            self._turn.notify_all()
+
+    def _access_stopped(self) -> bool:
+        return self._closing or super()._access_stopped()
+
+    def _unavailable(self, endpoint: str) -> Result | None:
+        now = self.clock()
+        if self._access_stopped():
+            return Result(False, error="blocked", started_at=now, finished_at=now)
+        if now < self.paused_until or self.rate.paused():
+            return self._paused(endpoint, now)
+        return None
+
+    def _deadline_expired(self, mono_now: float) -> bool:
+        d_mono = getattr(self._local, "deadline_mono", None)
+        if d_mono is not None and mono_now >= d_mono:
+            return True
+        d_clock = getattr(self._local, "deadline_clock", None)
+        if d_clock is not None and self.clock() >= d_clock:
+            return True
+        return False
+
+    def _remaining_sec(self, mono_now: float) -> float:
+        rem = math.inf
+        d_mono = getattr(self._local, "deadline_mono", None)
+        if d_mono is not None:
+            rem = min(rem, d_mono - mono_now)
+        d_clock = getattr(self._local, "deadline_clock", None)
+        if d_clock is not None:
+            rem = min(rem, d_clock - self.clock())
+        return rem
+
+    def _pace(self, key: str, interval: float) -> None:
+        with self._turn:
+            mono_now = time.monotonic()
+            if self._deadline_expired(mono_now):
+                self._stats["expired"] += 1
+                raise _YieldFortuna("timeout")
+            if self._last + interval > mono_now:
+                raise _YieldFortuna("interval")
+        if not self._paid:
+            self._base_rate_wait(key, interval)
+        with self._turn:
+            self._paid = True
+            mono_now = time.monotonic()
+            if self._deadline_expired(mono_now):
+                self._stats["expired"] += 1
+                raise _YieldFortuna("timeout")
+            if self._urgent and self._dispatch is not self._urgent[0]:
+                self._stats["preempted"] += 1
+                raise _YieldFortuna("preempted")
+            self._paid = False
+            self._active += 1
+            self._last = mono_now
+            if self._urgent and self._dispatch is self._urgent[0]:
+                self._urgent.popleft()
+                self._stats["admitted"] += 1
+            elif self._bg and self._dispatch is self._bg[0]:
+                self._bg.popleft()
+                self._stats["background_admitted"] += 1
+                if self._waiting:
+                    self._urgent.extend(self._waiting)
+                    self._waiting.clear()
+                self._burst = len(self._urgent) if self._bg else 0
+            self._dispatch = None
+            self._turn.notify_all()
+
+    def get(self, path: str, params: dict | list | None = None, endpoint: str = "other") -> Result:
+        if self._proxy_error is not None:
+            return super().get(path, params, endpoint)
+        d_mono = getattr(self._local, "deadline_mono", None)
+        d_clock = getattr(self._local, "deadline_clock", None)
+        urgent = d_mono is not None or d_clock is not None
+        queue = self._urgent if urgent else self._bg
+        ticket = object()
+        with self._turn:
+            unavailable = self._unavailable(endpoint)
+            if unavailable is not None:
+                return unavailable
+            mono_now = time.monotonic()
+            if urgent and self._deadline_expired(mono_now):
+                self._stats["expired"] += 1
+                now = self.clock()
+                return Result(False, error="timeout", started_at=now, finished_at=now)
+            if urgent and self._bg:
+                if self._burst >= self._C4_LIMIT:
+                    queue = self._waiting
+                    self._stats["deferred"] += 1
+                else:
+                    self._burst += 1
+            elif not urgent and not self._bg:
+                self._burst = len(self._urgent)
+            queue.append(ticket)
+            self._turn.notify_all()
+        try:
+            while True:
+                with self._turn:
+                    while True:
+                        unavailable = self._unavailable(endpoint)
+                        if unavailable is not None:
+                            return unavailable
+                        mono_now = time.monotonic()
+                        if urgent and self._deadline_expired(mono_now):
+                            self._stats["expired"] += 1
+                            now = self.clock()
+                            return Result(False, error="timeout", started_at=now, finished_at=now)
+                        wait_s = self._remaining_sec(mono_now) if urgent else math.inf
+                        if (self._dispatch is None and self._active < self.max_in_flight
+                                and (self._urgent or self._bg)[0] is ticket):
+                            delay = self._last + self.interval - mono_now
+                            if delay <= 0:
+                                self._dispatch = ticket
+                                break
+                            wait_s = min(wait_s, delay)
+                        if wait_s <= 0:
+                            continue
+                        cap_wait = min(wait_s, 0.25) if self._stop_file is not None else (
+                            None if wait_s == math.inf else wait_s)
+                        self._turn.wait(cap_wait)
+                rem = self._remaining_sec(time.monotonic()) if urgent else math.inf
+                req_timeout = min(self.timeout, max(0.05, rem)) if urgent and rem < math.inf else self.timeout
+                try:
+                    result = self._request(
+                        endpoint,
+                        lambda: self.session.get(
+                            self.base + path, params=params, timeout=req_timeout,
+                            stream=True, **self._redirects,
+                        ),
+                    )
+                except _YieldFortuna as exc:
+                    with self._turn:
+                        if self._dispatch is ticket:
+                            self._dispatch = None
+                        self._turn.notify_all()
+                    if exc.reason == "timeout":
+                        now = self.clock()
+                        return Result(False, error="timeout", started_at=now, finished_at=now)
+                    continue
+                if urgent:
+                    with self._turn:
+                        self._stats["http_ms"] += round(result.elapsed * 1000)
+                return result
+        finally:
+            with self._turn:
+                if self._dispatch is ticket:
+                    self._dispatch = None
+                for pending in (self._urgent, self._waiting, self._bg):
+                    if ticket in pending:
+                        pending.remove(ticket)
+                        if pending is self._urgent and self._bg:
+                            if self._waiting:
+                                self._urgent.append(self._waiting.popleft())
+                            else:
+                                self._burst = max(0, self._burst - 1)
+                        break
+                else:
+                    self._active = max(0, self._active - 1)
+                if not self._bg and self._waiting:
+                    self._urgent.extend(self._waiting)
+                    self._waiting.clear()
+                self._turn.notify_all()
+
+    def c4_stats(self) -> dict[str, int]:
+        with self._turn:
+            return dict(self._stats, pending=len(self._urgent), waiting=len(self._waiting), background=len(self._bg))
 
 
 def sport_ids(names: Iterable[str]) -> tuple[str, ...]:
@@ -110,6 +350,8 @@ class FortunaAdapter(Adapter):
         self._cycle_error: str | None = None
         self._cycle_at = 0.0
         self._last_report: dict | None = None
+        self._review_lock = threading.Lock()
+        self._review_cache: dict[int, tuple[int | None, float, list[dict[str, Any]]]] = {}
     # ------------------------------------------------------------------ životný cyklus
     def start(self) -> None:
         if self._started:
@@ -123,6 +365,10 @@ class FortunaAdapter(Adapter):
 
     def stop(self) -> None:
         self._stop.set()
+        http = getattr(self._engine, "http", None)
+        close_q = getattr(http, "close_queue", None)
+        if callable(close_q):
+            close_q()
         closer = getattr(self._engine, "close", None)     # ukončí pool enginu (rozpracované požiadavky dobehnú)
         if callable(closer):
             closer()
@@ -224,6 +470,36 @@ class FortunaAdapter(Adapter):
         """Zoskupené dôkazy neklasifikovaných trhov pre spoločnú Review Queue (Matching)."""
         return review_evidence(self._engine.views(), limit=limit)
 
+    def _cached_review_evidence(self, *, limit: int = 40) -> list[dict[str, Any]]:
+        """Stavové dopyty (`status()`) nemajú pre každú revalidáciu dvakrát skenovať ~116k trhov."""
+        now = self.clock()
+        ver_fn = getattr(self._engine, "market_version", None)
+        ver = ver_fn() if callable(ver_fn) else None
+        with self._review_lock:
+            cached = self._review_cache.get(limit)
+            if cached is not None:
+                c_ver, c_at, c_rows = cached
+                if ver is not None and c_ver == ver:
+                    return list(c_rows)
+                if (c_rows or (ver is not None and c_ver is not None and c_ver > 0)) and 0.0 <= now - c_at < _REVIEW_CACHE_TTL_SEC:
+                    return list(c_rows)
+        rows = self.review_evidence(limit=limit)
+        with self._review_lock:
+            cur = self._review_cache.get(limit)
+            if cur is None:
+                store = True
+            elif ver is not None and cur[0] is not None:
+                store = (ver, now) >= (cur[0], cur[1])
+            elif ver is not None:
+                store = True
+            elif cur[0] is not None:
+                store = False
+            else:
+                store = now >= cur[1]
+            if store:
+                self._review_cache[limit] = (ver, now, rows)
+        return list(rows)
+
     def refresh(self, fixture_id: str, *, market_ids: Any = _UNSET, deadline_ms: Any = _UNSET,
                 force_fresh: Any = _UNSET) -> bool | RefreshResult:
         """Cielená obnova zápasu: 1-argumentové volanie vracia `bool` (spätná kompatibilita),
@@ -284,16 +560,18 @@ class FortunaAdapter(Adapter):
         self._engine.boost(fixture_ids)
 
     def status(self) -> dict:
+        http = getattr(self._engine, "http", None)
         return {"cycle": {"cycles": self._cycles, "errors": self._cycle_errors, "last_error": self._cycle_error,
                           "last_at": self._cycle_at or None, "running": self._prematch_running(),
                           "last_report": self._last_report, "ready": self._ready},
                 "prematch": self._engine.status(),
+                "c4": http.c4_stats() if isinstance(http, _PriorityFortunaHTTP) else None,
                 "live": self._live.status() if self._live is not None else None,
                 "capabilities": self.capabilities().as_dict(),
                 "deep_link": self.deep_link_capabilities().as_dict(),
                 "freshness_policy": self._freshness.as_dict(),
                 "proxy": self._proxy.redacted_dict(),
-                "market_review": self.review_evidence(limit=40),
+                "market_review": self._cached_review_evidence(limit=40),
                 "config": self._effective_config.as_redacted_dict() if self._effective_config is not None else None}
     def _prematch_status(self, now: float) -> dict:
         status = self._engine.status(now)
@@ -561,15 +839,15 @@ def build(*, bookmaker_config: BookmakerEffectiveConfig | None = None,
             "rate_operator_desired_max_rps": bcfg.operator_desired_max_rps,
             "rate_technical_max_rps": bcfg.technical_max_rps,
         }
-    http = FortunaHTTP(config.FORTUNA_API_BASE, interval, lane="prematch",
-                       max_in_flight=workers,
-                       rate_initial_rps=initial_rps,
-                       rate_adaptive_ceiling_rps=adaptive_ceiling,
-                       rate_hard_max_rps=hard,
-                       rate_window_sec=window_sec,
-                       rate_state=config.FORTUNA_RATE_STATE,
-                       proxy=resolved_proxy,
-                       **rate_meta)
+    http = _PriorityFortunaHTTP(config.FORTUNA_API_BASE, interval, lane="prematch",
+                                max_in_flight=workers,
+                                rate_initial_rps=initial_rps,
+                                rate_adaptive_ceiling_rps=adaptive_ceiling,
+                                rate_hard_max_rps=hard,
+                                rate_window_sec=window_sec,
+                                rate_state=config.FORTUNA_RATE_STATE,
+                                proxy=resolved_proxy,
+                                **rate_meta)
     engine = PrematchEngine(
         http,
         PrematchConfig(

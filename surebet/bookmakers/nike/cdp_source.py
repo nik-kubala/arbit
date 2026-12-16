@@ -65,6 +65,7 @@ _TARGET_AGE = PRE_MAX_AGE / 2.0   # legacy cieľ plánovania (polovica 120 s)
 _REFRESH_LEAD = 15.0              # pred skutočným vypršaním, nie nová platnosť kurzu
 _START_MARGIN = 2.0               # zápas, ktorý začne skôr, kurz nestihne byť použiteľný
 _SINGLE_MARKET_VERIFY_SEC = 900.0 # periodická kontrola 1-trhového zápasu (15 min)
+_REVIEW_REFRESH_SEC = 30.0        # strop prepočtu market_review_evidence pri opakovaných status dopytoch
 
 def _newer(pid: str, current: str) -> bool | None:
     """`pass` je ms čas prechodu: True = novší, False = starší (requeue). None = nedá sa porovnať."""
@@ -296,6 +297,12 @@ class CaptureSource:
         self._overview_reconfirmed = 0
         self._overview_reconfirmed_eligible = 0
         self._single_market_skipped = 0
+        self._mutations = 0
+        self._review_cache: tuple[int, float, list] | None = None
+        self._fx_cache: dict[str, tuple[Fixture | None, float, float, float, bool, Fixture | None, float, Fixture]] = {}
+        self._last_prune_key: tuple[int, float | None] | None = None
+        self._last_settle_mut = -1
+        self._last_collect_meta: tuple[int, dict[str, int], tuple[str, ...]] | None = None
 
     def _ttl(self) -> float:
         return effective_max_age(self._freshness)
@@ -373,6 +380,7 @@ class CaptureSource:
         with self._lock:
             if at >= self._declared_at:
                 self._declared, self._declared_at = declared, at
+                self._mutations += 1
         return self._ok(at)
 
     def _list(self, url: str, data: dict, at: float) -> str | None:
@@ -428,6 +436,7 @@ class CaptureSource:
                     self._listed.pop(eid, None)
                     self._details.pop(eid, None)
                     self._incomplete_attempts.pop(eid, None)
+                    self._fx_cache.pop(eid, None)
                     srl_seen_ids.add(eid)
                     continue
                 ev_slug = slug or sid_to_slug.get(str(e["sportId"]), "")
@@ -474,6 +483,8 @@ class CaptureSource:
                 stored_day = day if day is not None else (old.day if old is not None and old.slug == ev_slug else None)
                 updates[eid] = _Listing(fx, ev_slug, special_bets, stored_day, closed_at)
             self._listed.update(updates)
+            if valid:
+                self._mutations += 1
         valid_page = len(valid) == len(events) and sum(map(len, grouped.values())) == len(bets)
         if valid_page and "pass" in query:
             bet_ids = {b["betId"] for b in bets}
@@ -535,6 +546,7 @@ class CaptureSource:
                 current["menus"][s] += 1
             current["seen"] |= ids
             current["start"] = declared_start if declared_start is not None else min(current["start"], at)
+            self._mutations += 1
     def _detail(self, url: str, data: dict, at: float) -> str | None:
         events, bets = data.get("sportEvents"), data.get("bets")
         if not isinstance(events, list) or not isinstance(bets, list):
@@ -557,6 +569,8 @@ class CaptureSource:
                 self._listed.pop(eid, None)
                 self._details.pop(eid, None)
                 self._incomplete_attempts.pop(eid, None)
+                self._fx_cache.pop(eid, None)
+                self._mutations += 1
             return self._ok(at)
         with self._lock:
             listed = self._listed.get(eid)
@@ -642,6 +656,7 @@ class CaptureSource:
             self._details[eid] = _Detail(fixture, complete_at, schedule_pending, closed_at, missing_at)
             if listed is not None and listed.fixture.markets and not _schedule_differs(fixture, listed.fixture):
                 listed.fixture = replace(listed.fixture, markets=())
+            self._mutations += 1
         return self._ok(at)
     # ------------------------------------------------------------------------ výstup
     def _fixture(self, eid: str) -> Fixture:
@@ -649,27 +664,53 @@ class CaptureSource:
         listed = self._listed.get(eid)
         if detail is None:
             return self._listed[eid].fixture
-        fx = detail.fixture
-        head = listed.fixture if listed is not None else None
-        if max(detail.closed_at, listed.closed_at if listed is not None else 0.0) > detail.complete_at:
+        d_fx = detail.fixture
+        l_fx = listed.fixture if listed is not None else None
+        l_closed = listed.closed_at if listed is not None else 0.0
+        cached = self._fx_cache.get(eid)
+        if (cached is not None
+                and cached[0] is d_fx
+                and cached[5] is l_fx
+                and cached[1] == detail.complete_at
+                and cached[2] == detail.closed_at
+                and cached[3] == detail.missing_at
+                and cached[4] == detail.schedule_pending
+                and cached[6] == l_closed):
+            return cached[7]
+        fx = d_fx
+        head = l_fx
+        if max(detail.closed_at, l_closed) > detail.complete_at:
             fx = replace(fx, status=CLOSED)
         elif detail.missing_at:
             fx = replace(fx, status=SUSPENDED)
         if (head is not None and head.confirmed_at >= detail.complete_at and _schedule_differs(fx, head)):
             # Zoznam vie zápas uzavrieť, nie posunúť platnosť starého detailu na neskorší štart.
             starts = [at for at in (fx.start, head.start) if at is not None]
-            return replace(_with_conflict(fx, head), start=min(starts) if starts else None)
-        return replace(fx, identity_conflict=True) if detail.schedule_pending else fx
+            out = replace(_with_conflict(fx, head), start=min(starts) if starts else None)
+        else:
+            out = replace(fx, identity_conflict=True) if detail.schedule_pending else fx
+        self._fx_cache[eid] = (d_fx, detail.complete_at, detail.closed_at, detail.missing_at,
+                               detail.schedule_pending, l_fx, l_closed, out)
+        return out
 
     def _prune(self) -> None:
         # Odrezanie podľa času posledného capture (nie hodín steny): záznamy s historickým
         # začiatkom prežijú, lebo aj capture je historický; živé staré zápasy padnú samé.
+        key = (self._mutations, self._last_accept_at)
+        if self._last_prune_key == key:
+            return
         horizon = (self._last_accept_at or 0.0) - _PRUNE_AGE
+        removed = False
         for eid in set(self._listed) | set(self._details):
             started = self._start_of(eid)
             if started is not None and started < horizon:
                 self._listed.pop(eid, None)
                 self._details.pop(eid, None)
+                self._fx_cache.pop(eid, None)
+                removed = True
+        if removed:
+            self._mutations += 1
+        self._last_prune_key = (self._mutations, self._last_accept_at)
 
     def _start_of(self, eid: str) -> float | None:
         detail, listed = self._details.get(eid), self._listed.get(eid)
@@ -698,13 +739,17 @@ class CaptureSource:
         Po prvom výpadku detail pozastavíme bez obnovy cien. Odstránenie vyžaduje ďalší
         úplný prechod po TTL; obnoviť ponuku môže iba novší úplný PREMATCH detail.
         """
+        if self._last_settle_mut == self._mutations:
+            return
         swept = self._swept()
         if not swept:
+            self._last_settle_mut = self._mutations
             return
         seen = self._pass["seen"]
         chains = self._pass["chains"]
         all_date_slugs = {s for (_, d), ch in chains.items() if d == "" for s in ch.get("slugs", ())}
         ttl = self._ttl()
+        changed = False
         for eid, listed in list(self._listed.items()):
             in_date_chain = (listed.slug, listed.day) in chains
             in_all_chain = listed.slug in all_date_slugs
@@ -720,6 +765,7 @@ class CaptureSource:
                 if detail.complete_at:
                     if not detail.missing_at:
                         detail.missing_at = self._pass["last_at"]
+                        changed = True
                         continue
                     if start < detail.missing_at + ttl:
                         continue
@@ -728,6 +774,11 @@ class CaptureSource:
             del self._listed[eid]
             self._details.pop(eid, None)
             self._incomplete_attempts.pop(eid, None)
+            self._fx_cache.pop(eid, None)
+            changed = True
+        if changed:
+            self._mutations += 1
+        self._last_settle_mut = self._mutations
     def _gaps(self) -> tuple[str, ...]:
         """Pokrytie katalógu: čo stránka deklaruje, čo prechod zozbieral a kde nedobehol."""
         p = self._pass or {}
@@ -771,22 +822,42 @@ class CaptureSource:
             now = self._clock()
             self._prune()
             self._settle()
-            fixtures = {eid: self._fixture(eid) for eid in set(self._listed) | set(self._details)}
-            if not fixtures and not self._exported:
-                return []
             ttl = self._ttl()
-            pending = 0
-            for eid in fixtures:
-                last = self._observed(eid)
-                if last is None or now - last >= ttl:
-                    pending += 1
-            listed = [v.fixture for v in self._listed.values()]
-            declared = {"sports": len({fx.sport_raw for fx in listed}),
-                        "competitions": len({fx.competition_id for fx in listed if fx.competition_id is not None}),
-                        "fixtures": len(fixtures),
-                        "markets": sum(fx.declared_markets or 0 for fx in listed)}
-            coverage = Coverage(declared, {"fixtures": pending}, False, self._gaps())
-            self._items = {eid: self._item(fx) for eid, fx in fixtures.items()}
+            meta = self._last_collect_meta
+            if meta is not None and meta[0] == self._mutations:
+                if not self._items and not self._exported:
+                    return []
+                declared, gaps = meta[1], meta[2]
+                pending = 0
+                for eid in self._items:
+                    last = self._observed(eid)
+                    if last is None or now - last >= ttl:
+                        pending += 1
+            else:
+                ids = set(self._listed) | set(self._details)
+                if not ids and not self._exported:
+                    self._items.clear()
+                    self._fx_cache.clear()
+                    self._last_collect_meta = (self._mutations, {"sports": 0, "competitions": 0, "fixtures": 0, "markets": 0}, self._gaps())
+                    return []
+                fixtures = {eid: self._fixture(eid) for eid in ids}
+                if len(self._fx_cache) > len(self._details):
+                    for stale_eid in [k for k in self._fx_cache if k not in self._details]:
+                        del self._fx_cache[stale_eid]
+                pending = 0
+                for eid in fixtures:
+                    last = self._observed(eid)
+                    if last is None or now - last >= ttl:
+                        pending += 1
+                listed = [v.fixture for v in self._listed.values()]
+                declared = {"sports": len({fx.sport_raw for fx in listed}),
+                            "competitions": len({fx.competition_id for fx in listed if fx.competition_id is not None}),
+                            "fixtures": len(fixtures),
+                            "markets": sum(fx.declared_markets or 0 for fx in listed)}
+                gaps = self._gaps()
+                self._items = {eid: self._item(fx) for eid, fx in fixtures.items()}
+                self._last_collect_meta = (self._mutations, declared, gaps)
+            coverage = Coverage(declared, {"fixtures": pending}, False, gaps)
             items = (item for _, item in self._items.values())
             batch = self._builder.build(items, Health(True, "ok", (), 60.0), coverage)
             self._exported = True
@@ -906,6 +977,18 @@ class CaptureSource:
                 "freshness_mode": self._freshness.mode,
             }
 
+    def _market_review(self, fixtures: Sequence[Fixture], now: float) -> list:
+        """Stavové dopyty nemajú opakovane prechádzať celú ponuku pod zámkom brány."""
+        cached = self._review_cache
+        if cached is not None and (
+            cached[0] == self._mutations
+            or (cached[0] > 0 and 0.0 <= now - cached[1] < _REVIEW_REFRESH_SEC)
+        ):
+            return list(cached[2])
+        rows = market_review_evidence(fixtures, limit=25)
+        self._review_cache = (self._mutations, now, rows)
+        return list(rows)
+
     def status(self) -> dict:
         with self._lock:
             now = self._clock()
@@ -933,7 +1016,7 @@ class CaptureSource:
                     "incomplete_events": len(self._incomplete_attempts),
                     "overview_reconfirmed_markets": self._overview_reconfirmed,
                     "overview_reconfirmed_eligible": self._overview_reconfirmed_eligible,
-                    "market_review": market_review_evidence(fixtures, limit=25),
+                    "market_review": self._market_review(fixtures, now),
                     # katalóg: deklarované menu vs. menu posledného prechodu, strany a dôvody konca reťazcov
                     "menus_declared": len(self._declared), "menus_listed": len(p.get("menus") or {}),
                     "pass": p.get("id"), "chains": len(chains), "chains_declared": p.get("total", 0),

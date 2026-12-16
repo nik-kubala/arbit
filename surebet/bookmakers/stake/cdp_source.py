@@ -52,6 +52,7 @@ _PRUNE_AGE = 6 * 3600.0      # zápasy začaté viac než 6 h dozadu už zdroj n
 _FULL_LIMIT = 50
 _PAGES_MAX = 32              # strop indexu stránky jedného prechodu
 _PASS_KEEP = 600.0           # neúplný prechod sa po 10 min zahodí (nikdy sa nespojí, nič nemazal)
+_REVIEW_REFRESH_SEC = 30.0   # recompute market_review najviac 1×/30 s (full scan trhov pod zámkom brány)
 
 
 
@@ -69,7 +70,8 @@ class _Entry:
     """Stav jedného zápasu: hlavička z najnovšieho pozorovania + trhy per-market z najnovších pozorovaní."""
 
     __slots__ = ("fid", "sport", "path", "header_key", "header_at", "raw", "tournament", "transport",
-                 "markets", "tour_key", "fixture", "betradar_ids", "foreign", "page_conflict")
+                 "markets", "tour_key", "fixture", "betradar_ids", "foreign", "page_conflict",
+                 "max_any_at", "max_open_offered_at", "start")
 
     def __init__(self, fid: str, sport: str, path: str, tour_key: tuple[str, str]) -> None:
         self.fid = fid
@@ -86,6 +88,9 @@ class _Entry:
         self.betradar_ids: set[tuple[str, str]] = set()
         self.foreign = False
         self.page_conflict = False
+        self.max_any_at = -math.inf
+        self.max_open_offered_at = -math.inf
+        self.start: float | None = None
 
     @property
     def conflicting(self) -> bool:
@@ -96,7 +101,7 @@ class _Entry:
                        refs={k: v for k, v in fx.refs.items() if k != "stake-betradar"},
                        identity_extra_refs=tuple((s, "stake-betradar", r) for s, r in self.betradar_ids))
 
-    def observe_identity(self, sport: str, row: Mapping[str, Any]) -> None:
+    def observe_identity(self, sport: str, row: Mapping[str, Any]) -> bool:
         # Veto patrí UUID až do odstránenia, nie poslednej stránke, stavu ani ceste turnaja.
         ref = mapping.betradar_id(sport, row)
         if ref and (sport, ref) not in self.betradar_ids:
@@ -109,10 +114,11 @@ class _Entry:
             self.foreign = True
             self.fixture = None
         else:
-            return
+            return False
         if self.conflicting:
             # Po oneskorenom rozpore poznáme pôvod len pri trhoch z aktuálnej odpovede.
             self.markets = {key: pair for key, pair in self.markets.items() if pair[0] == self.header_key}
+        return True
 
 
 class CaptureSource:
@@ -141,6 +147,24 @@ class CaptureSource:
         self._dropped_rows = 0
         self._filtered_srl = 0
         self._live_exits = 0
+        self._mutations = 0
+        self._built_cache: dict[str, Fixture] | None = None
+        self._items_cache: list[Item] | None = None
+        self._min_start = math.inf
+        self._min_start_dirty = False
+        self._min_exit_order = math.inf
+        self._review_cache: tuple[int, float, bool, list[dict[str, Any]]] | None = None
+
+    def _mutated(self) -> None:
+        self._mutations += 1
+        self._built_cache = None
+        self._items_cache = None
+        self._min_start_dirty = True
+
+    def _record_exit(self, fid: str, order: float) -> None:
+        self._exit_order[fid] = order
+        if order < self._min_exit_order:
+            self._min_exit_order = order
 
     # ------------------------------------------------------------------ vstup
     def accept(self, item: Mapping[str, Any]) -> str | None:
@@ -249,7 +273,8 @@ class CaptureSource:
         if duplicate:
             # Druhý riadok na jednej stránke je len dôkaz, nikdy hlavička, ceny ani LIVE prechod.
             if entry is not None:
-                entry.observe_identity(sport, row)
+                if entry.observe_identity(sport, row):
+                    self._mutated()
                 if order == entry.header_key and entry.raw and (
                         entry.raw.get("status") != row.get("status")
                         or entry.raw["data"].get("isOutright") != row["data"].get("isOutright")
@@ -257,29 +282,43 @@ class CaptureSource:
                     entry.page_conflict = True
                     entry.markets.clear()
                     entry.fixture = None
+                    self._mutated()
             return
         if live:
             if entry and order < entry.header_key:
-                entry.observe_identity(sport, row)
+                if entry.observe_identity(sport, row):
+                    self._mutated()
                 return
-            self._exit_order[fid] = order
+            self._record_exit(fid, order)
             # Začatý zápas nepatrí do PREMATCH: jeho prematch život končí (builder odošle removed).
             if self._fx.pop(fid, None) is not None:
                 self._live_exits += 1
+                self._mutated()
             return
+        changed = False
         if entry is None:
             entry = _Entry(fid, sport, path, tour_key)
             self._fx[fid] = entry
-        entry.observe_identity(sport, row)
+            changed = True
+        if entry.observe_identity(sport, row):
+            changed = True
         if order <= entry.header_key and (entry.conflicting or entry.page_conflict or entry.tour_key != tour_key):
+            if changed:
+                self._mutated()
             return
         if entry.tour_key != tour_key:
             entry.sport, entry.path, entry.tour_key = sport, path, tour_key
             entry.tournament = None
             entry.markets.clear()
+            entry.fixture = None
+            changed = True
         elif entry.conflicting:
-            entry.markets.clear()  # V karanténe nikdy neskladáme ceny z rôznych odpovedí.
-        if order >= entry.header_key:
+            if entry.markets:
+                entry.markets.clear()  # V karanténe nikdy neskladáme ceny z rôznych odpovedí.
+                entry.fixture = None
+                changed = True
+        is_latest = order >= entry.header_key
+        if is_latest:
             entry.page_conflict = False
             entry.fixture = None
             entry.header_key = order
@@ -289,7 +328,10 @@ class CaptureSource:
                 entry.tournament = {**(entry.tournament or {}),
                                     **{k: v for k, v in tournament.items() if v is not None}}
             entry.transport = "cdp:graphql-light" if light else ("cdp:graphql-detail" if detail else "cdp:graphql")
+            changed = True
         if light:
+            if changed:
+                self._mutated()
             return                                      # katalóg: žiadne ceny, žiadne potvrdenie trhov
         ttl = mapping.effective_max_age(self._freshness)
         scanner = mapping.SPORTS.get(sport) or ("esports" if sport in mapping.ESPORT_GAMES else None)
@@ -297,13 +339,29 @@ class CaptureSource:
             scanner = None
         built = mapping.fixture_markets(fid, scanner, row, confirmed_at=order, observed_at=at,
                                         transport=entry.transport or "cdp:graphql", max_age=ttl)
+        present: set[str] = set()
         for m in built:
             mkey = m.id
+            present.add(mkey)
             old = entry.markets.get(mkey)
             if old is not None and old[0] > order:
                 continue                                # staršie pozorovanie neprebije novšiu cenu/potvrdenie
             entry.fixture = None
             entry.markets[mkey] = (order, m)
+            changed = True
+        # Úplný novší plný prechod (`Q_FULL`: light=False, detail=False, order >= header_key):
+        # trhy zmiznuté z odpovede s časom <= order sa odstránia (bráni duchom na dlhom behu a kolíziám
+        # kľúčov); novšie out-of-order pozorovania (> order) aj aditívny detail ostávajú nedotknuté.
+        if not detail and is_latest and isinstance(row.get("group"), list):
+            stale_keys = [mkey for mkey, (m_order, _) in entry.markets.items()
+                          if mkey not in present and m_order <= order]
+            if stale_keys:
+                for mkey in stale_keys:
+                    del entry.markets[mkey]
+                entry.fixture = None
+                changed = True
+        if changed:
+            self._mutated()
 
     def _apply_rows(self, sport: str, path: str, tournament: Mapping[str, Any] | None,
                     rows: Sequence[Any], at: float, order: float, light: bool, detail: bool) -> tuple[set[str], int]:
@@ -349,9 +407,12 @@ class CaptureSource:
         if self._tour_auth.get(key, -math.inf) > order:
             return                                      # oneskorený starší prechod nikdy nemaže
         self._tour_auth[key] = order
-        for fid in [fid for fid, e in self._fx.items() if e.tour_key == key and e.header_key <= order and fid not in kept]:
-            self._exit_order[fid] = order
+        removed = [fid for fid, e in self._fx.items() if e.tour_key == key and e.header_key <= order and fid not in kept]
+        for fid in removed:
+            self._record_exit(fid, order)
             del self._fx[fid]
+        if removed:
+            self._mutated()
 
     def _page(self, sport: str, path: str, tournament: Mapping[str, Any] | None, rows: Sequence[Any],
               at: float, order: float, light: bool, total: int | None, page: int, more: bool,
@@ -391,28 +452,68 @@ class CaptureSource:
         if entry.conflicting or entry.page_conflict or (fx.identity_conflict and entry.betradar_ids):
             fx = entry.veto(fx)
         markets = tuple(m for _, m in entry.markets.values())
+        max_any = -math.inf
+        max_open_offered = -math.inf
+        for m in markets:
+            cat = m.confirmed_at
+            if cat is not None:
+                if cat > max_any:
+                    max_any = cat
+                if m.status == "open" and any(s.offered for s in m.selections) and cat > max_open_offered:
+                    max_open_offered = cat
         extra = dict(fx.extra or {})
         extra["header_only_confirm"] = True             # hlavička/katalóg nikdy nepotvrdzuje trhy
         entry.fixture = replace(fx, markets=markets, declared_markets=None, complete=False, extra=extra)
+        entry.max_any_at = max_any
+        entry.max_open_offered_at = max_open_offered
+        entry.start = entry.fixture.start
         return entry.fixture
 
     def _built(self) -> dict[str, Fixture]:
+        if self._built_cache is not None:
+            return self._built_cache
         built = {fid: fx for fid, e in self._fx.items() if (fx := self._build(e)) is not None}
         counts = Counter(ref for e in self._fx.values() for _, ref in e.betradar_ids)
         for fid, fx in built.items():
             entry = self._fx[fid]
             if not fx.identity_conflict and any(counts[ref] > 1 for _, ref in entry.betradar_ids):
                 built[fid] = entry.veto(fx)
+        self._built_cache = built
         return built
 
     def _prune(self, now: float) -> None:
-        for fid in [fid for fid, e in self._fx.items()
-                    if (fx := self._build(e)) is not None and fx.start is not None and fx.start <= now]:
-            self._exit_order[fid] = self._fx[fid].header_key
-            del self._fx[fid]
-        for key in [k for k, (first, _p) in self._pages.items() if now - first > _PASS_KEEP]:
-            del self._pages[key]                        # neúplný prechod: nikdy sa nespojí, nič nemazal
-        self._exit_order = {fid: at for fid, at in self._exit_order.items() if now - at <= _PRUNE_AGE}
+        if self._min_start_dirty:
+            earliest = math.inf
+            for e in self._fx.values():
+                fx = self._build(e)
+                if fx is not None and fx.start is not None and fx.start < earliest:
+                    earliest = fx.start
+            self._min_start = earliest
+            self._min_start_dirty = False
+        if self._fx and now >= self._min_start:
+            earliest = math.inf
+            removed = False
+            for fid in list(self._fx):
+                e = self._fx[fid]
+                fx = self._build(e)
+                if fx is None or fx.start is None:
+                    continue
+                if fx.start <= now:
+                    self._record_exit(fid, e.header_key)
+                    del self._fx[fid]
+                    removed = True
+                elif fx.start < earliest:
+                    earliest = fx.start
+            self._min_start = earliest
+            if removed:
+                self._mutated()
+                self._min_start_dirty = False
+        if self._pages:
+            for key in [k for k, (first, _p) in self._pages.items() if now - first > _PASS_KEEP]:
+                del self._pages[key]                    # neúplný prechod: nikdy sa nespojí, nič nemazal
+        if self._exit_order and now - self._min_exit_order > _PRUNE_AGE:
+            self._exit_order = {fid: at for fid, at in self._exit_order.items() if now - at <= _PRUNE_AGE}
+            self._min_exit_order = min(self._exit_order.values(), default=math.inf)
 
     def collect(self) -> list[Batch]:
         with self._lock:
@@ -422,21 +523,34 @@ class CaptureSource:
             if not built and not self._accepted:
                 return []                       # zdroj ešte nič neprijal: prázdna snímka by tvrdila známy zdroj
             ttl = mapping.effective_max_age(self._freshness)
-            usable = any(fx.status == "open" and m.status == "open" and m.confirmed_at is not None
-                         and 0 <= now - m.confirmed_at < ttl and any(s.offered for s in m.selections)
-                         for fx in built.values() for m in fx.markets)
+            usable = False
             pending = 0
-            for fx in built.values():
-                if not any(m.confirmed_at is not None and 0 <= now - m.confirmed_at < ttl for m in fx.markets):
+            for fid, fx in built.items():
+                e = self._fx[fid]
+                if e.max_any_at <= now:
+                    has_fresh_any = e.max_any_at > -math.inf and (now - e.max_any_at < ttl)
+                    if not usable and fx.status == "open" and e.max_open_offered_at > -math.inf and now - e.max_open_offered_at < ttl:
+                        usable = True
+                else:
+                    # Zriedkavý clock-skew (budúci confirmed_at > now): presný per-market prechod.
+                    has_fresh_any = any(m.confirmed_at is not None and 0 <= now - m.confirmed_at < ttl for m in fx.markets)
+                    if not usable and fx.status == "open":
+                        usable = any(m.status == "open" and m.confirmed_at is not None
+                                     and 0 <= now - m.confirmed_at < ttl and any(s.offered for s in m.selections)
+                                     for m in fx.markets)
+                if not has_fresh_any:
                     pending += 1
             declared = {"fixtures": sum(n for _, n in self._counts.values())} if self._counts else {}
             coverage = Coverage(declared, {"fixtures": pending}, False, self._gaps())
             # Veto duplikátu závisí aj od ostatných UUID, nie len od zmeny vlastnej hlavičky.
-            items = [Item(fid, Same((self._fx[fid].fixture,), fx.identity_conflict), fx.confirmed_at, lambda fx=fx: fx)
-                     for fid, fx in built.items()]
+            if self._items_cache is None:
+                self._items_cache = [
+                    Item(fid, Same((self._fx[fid].fixture,), fx.identity_conflict), fx.confirmed_at, lambda fx=fx: fx)
+                    for fid, fx in built.items()
+                ]
             health = Health(usable, "ok" if usable else "syncing",
                             () if usable else ("žiadny otvorený trh s čerstvou cenou",), 30.0)
-            return [self._builder.build(items, health, coverage)]
+            return [self._builder.build(self._items_cache, health, coverage)]
 
     def resync(self, source: str) -> None:
         with self._lock:
@@ -446,6 +560,19 @@ class CaptureSource:
     def plan(self, now: float, peers: Sequence[Fixture] = ()) -> dict[str, list]:
         # C3 prichádza cez spoločný Gateway.overlap; mená a podobný výkop nie sú dôkaz prekrytia.
         return {}
+
+    def _market_review(self, now: float, fixtures: Sequence[Fixture]) -> list[dict[str, Any]]:
+        """Stavové dopyty nemajú opakovane prechádzať celú ponuku pod zámkom brány."""
+        has_fixtures = bool(fixtures)
+        cached = self._review_cache
+        if cached is not None and (
+            cached[0] == self._mutations
+            or (cached[2] == has_fixtures and 0.0 <= now - cached[1] < _REVIEW_REFRESH_SEC)
+        ):
+            return list(cached[3])
+        rows = mapping.market_review_evidence(fixtures, limit=25)
+        self._review_cache = (self._mutations, now, has_fixtures, rows)
+        return list(rows)
 
     def status(self) -> dict:
         with self._lock:
@@ -488,7 +615,7 @@ class CaptureSource:
                     "candidate_ttl_sec": ttl,
                     "partial_passes": len(self._pages),
                     "sports": dict(Counter(fx.sport_raw for fx in fixtures)),
-                    "market_review": mapping.market_review_evidence(fixtures, limit=25)}
+                    "market_review": self._market_review(now, fixtures)}
 
     def _gaps(self) -> tuple[str, ...]:
         gaps = ["plné kurzy čítajú všetky skupiny, ale capy šablón/trhov v dotaze (150/40) môžu odrezať"
