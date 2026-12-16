@@ -325,16 +325,21 @@ export class StakeCollector {
       const frame = await this.d.evalAsync(fetchExpression(query, variables));
       r = frame.startsWith('+') ? {s: 200, t: frame.slice(1)} : JSON.parse(frame);
     } catch (e) {
+      // Zastavený sieťový permit (429/backoff/zákaz): zlyhanie čakajúceho workera nie je strata karty ani transient chyba.
+      if (this.adaptive.paused() || this.blocked()) return null;
       // CDP_NOT_SENT = požiadavka sa do stránky nedostala (zavretá karta) – nepočíta sa medzi requests stránky.
       if (e?.code !== 'CDP_NOT_SENT') observe('transient');
       this.last = this.d.now(); this.stat.timeout++; this.stat.lastFail = this.last; this.stat.lastStatus = -1; this.pageFail++;
       return null;
     }
     this.last = this.d.now();
-    this.stat.lastStatus = r.s;
     // Iný hostiteľ = stránka fetch vôbec nespustila (výraz sa vrátil skôr): nie je to požiadavka voči Stake
     // a nesmie sa počítať do vlastného tempa (inak by pozadie karty vyšlo menšie, než je).
-    if (r.s === -2) { this.wrongHost++; return null; }
+    if (r.s === -2) { this.stat.lastStatus = r.s; this.wrongHost++; return null; }
+    // Zastavený sieťový permit (`Fetch.failRequest` pri 429/backoff/zákaze): požiadavka na Stake neodišla,
+    // nesmie otráviť `AdaptiveRate`, `pageFail`, `stat.requests` ani prepísať `lastStatus`.
+    if (r.s === 0 && (this.adaptive.paused() || this.blocked())) return null;
+    this.stat.lastStatus = r.s;
     this.stat.requests++;
     if (r.s === -3) { this.stat.oversize++; observe('invalid'); this.stat.fail++; this.stat.err = 'odpoveď nad stropom veľkosti'; return null; }
     const retry = retryAfter(r.retry, this.last);
@@ -1056,9 +1061,13 @@ export class StakeCollector {
           this.stat.fast++;
           const r = await this.execDetail({id: job.id, ...found});
           // Pauza sa viaže na kanonický záznam katalógu: nepotvrdený detail (žiadne vlastné pozorovanie,
-          // napr. zápas už je live) oddiali ďalší pokus; úspech pauzu zruší.
+          // napr. zápas už je live) oddiali ďalší pokus; úspech pauzu zruší. Pri pauze/zákaze zdroja
+          // (permit abort) nesmie detail falošne označiť zápas ako `fastFailAt`.
           const live = this.fxIndex.get(job.id);
-          if (live) { if (r) delete live.fastFailAt; else live.fastFailAt = this.d.now(); }
+          if (live) {
+            if (r) delete live.fastFailAt;
+            else if (!this.blocked() && !this.adaptive.paused()) live.fastFailAt = this.d.now();
+          }
           return r;
         });
         continue;

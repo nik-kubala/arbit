@@ -196,6 +196,8 @@ export class NikeCollector {
     this.workerPool = null;
     this.workerPoolSize = 0;
     this.listsPromise = null;
+    this._stopping = false;
+    this._stopped = null;
     this.verifyPoller = d.api && this.site === 'nike' ? this.attachVerifyPoller(d.api) : null;
     this.stat = {ok: 0, fail: 0, timeout: 0, requests: 0, lastOk: 0, lastFail: 0, lastStatus: 0, rounds: 0, roundAt: 0, roundEnd: 0, born: d.now(), err: '',
       lists: 0, details: 0, events: 0, ends: {}, cut: 0, singleSkipped: 0, incompleteRetries: 0, verifyOk: 0, verifyFail: 0, missedDeadlines: 0,
@@ -256,6 +258,7 @@ export class NikeCollector {
     return {p50: q(0.50), p90: q(0.90), p95: q(0.95), p99: q(0.99)};
   }
   blocked() { return this.adaptive.paused() || this.d.now() < this.blockedUntil || siteOff(this.d, this.site); }
+  halted() { return Boolean(this.disposed || this._stopping || this._stopped?.()); }
   // Pozadie vlastnej stránky čerpá ten istý rozpočet: main.mjs ho volá z traffic flush.
   observeBackground(rps) { if (this.adaptive.setBackground) this.adaptive.setBackground(rps); }
   get collectAll() { return !!(this.d.cfg && this.d.cfg.collect_all === true); }      // collect_all: posielať surové odpovede
@@ -283,9 +286,10 @@ export class NikeCollector {
   async get(path, note, stillEligible, opts) {
     // networkPaced: povolenie vystavuje sieťová vrstva automatu (jediný pace bod vrátane pozadia stránky);
     // vlastné čakanie sa preskočí, learning pre vlastné požiadavky ostáva v observe().
-    if (!this.d.networkPaced && !await this.adaptive.pace(() => this.blocked())) return null;
+    const kind = this.isRefresh(path) ? 'refresh' : 'discovery';
+    if (!this.d.networkPaced && !await this.adaptive.pace(() => this.blocked() || (kind === 'discovery' && this.halted()))) return null;
     if (this.blocked() || (stillEligible && !stillEligible())) return null;
-    const startedAt = this.d.now(), kind = this.isRefresh(path) ? 'refresh' : 'discovery';
+    const startedAt = this.d.now();
     const observe = (outcome, retry = 0) => this.adaptive.observe(startedAt, outcome, kind, outcome === 'ok' && (this.pressure?.() ?? false), retry);
     let r;
     try {
@@ -360,8 +364,10 @@ export class NikeCollector {
   async catalogue() {
     const n = this.d.now();
     if (this.menuAt && n - this.menuAt < CATALOGUE_SEC) return this.menus;
+    if (this.halted()) return [];
+    const found = menuSlugs(await this.get(cataloguePath(), undefined, () => !this.halted()));
+    if (this.halted()) return [];
     this.menuAt = n;
-    const found = menuSlugs(await this.get(cataloguePath()));
     if (found.length) this.menus = found;                    // chyba/starší katalóg: ostáva posledný známy
     return this.menus;
   }
@@ -438,8 +444,9 @@ export class NikeCollector {
     const d = await this.get(reqPath, out => {
       end = this.step(out, chain);
       return `${scopeTag}&pass=${pass.id}&pass_started_at=${pass.started}&page=${chain.page}&chains=${pass.total}` + (end === 'more' ? '' : '&end=' + end);
-    });
+    }, () => !this.halted());
     if (!d) {
+      if (this.halted()) return 'stopped';
       this.stat.cut++;
       if (chain.day === '') for (const m of chain.menus || [chain.menu]) this.dateFallbackUntil.set(m, this.d.now() + DATE_FALLBACK_TTL_SEC);
       return 'cut';
@@ -471,15 +478,18 @@ export class NikeCollector {
   }
   async lists() {
     let budget = this.discoveryBudget();
+    if (this.halted() || this.blocked()) return;
     if (!this.pass) {
       const menus = await this.catalogue();
-      if (!menus.length) return;
+      if (!menus.length || this.halted() || this.blocked()) return;
       this.pass = this.newPass(menus);
       this.stat.events = 0;
     }
     const pass = this.pass;
-    while (budget-- > 0 && pass.cursor < pass.chains.length && !this.blocked() && !this.disposed) {
-      if (await this.page(pass.chains[pass.cursor], pass) !== 'more') pass.cursor++;
+    while (budget-- > 0 && pass.cursor < pass.chains.length && !this.blocked() && !this.halted()) {
+      const res = await this.page(pass.chains[pass.cursor], pass);
+      if (res === 'stopped') return;
+      if (res !== 'more') pass.cursor++;
     }
     if (pass.cursor >= pass.chains.length) this.pass = null;
   }
@@ -959,6 +969,8 @@ export class NikeCollector {
   }
   async runRounds(stopped) {
     let stateAt = 0, hotBusy = false, previousPhase;
+    this._stopping = false;
+    this._stopped = stopped;
     try {
       for (;;) {
         if (stopped()) return 'stopped';
@@ -984,12 +996,18 @@ export class NikeCollector {
           await this.round({asyncLists: this.site === 'nike'});
           // Kým ostáva splatná práca v detailoch a kolo spravilo pokrok, neuspi slučku na 1 s;
           // tempo drží AdaptiveRate / sieťový permit. Pri prázdnom kole alebo chybe spánok ostáva.
-          if (this.site === 'nike' && this.stat.details > before && this.hasDueWork()) continue;
+          if (this.site === 'nike' && this.stat.details > before && !stopped() && this.hasDueWork()) continue;
         }
         await this.d.sleep(1000);
       }
     } finally {
-      if (this.listsPromise) await this.listsPromise.catch(() => {});
+      this._stopping = true;
+      try {
+        if (this.listsPromise) await this.listsPromise.catch(() => {});
+      } finally {
+        this._stopping = false;
+        this._stopped = null;
+      }
     }
   }
 }

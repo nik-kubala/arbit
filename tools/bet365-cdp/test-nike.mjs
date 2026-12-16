@@ -409,10 +409,19 @@ assert.ok(w.sent.some(x => /search\/portal/.test(x.url) && x.data.extra === 'x' 
     p.pages++; if (m[6] === 'done') p.ends++;
     byPass.set(m[1], p);
   }
+  const openPassId = col.pass?.id;
+  let completedPasses = 0;
   for (const [pid, p] of byPass) {
+    if (pid === openPassId) {
+      assert.ok(p.pages > 0 && p.pages < p.chains, `prerušený prechod ${pid} sa zastavil pri stopped()`);
+      assert.equal(p.ends, p.pages, `každá dokončená 1-stranová vetva prerušeného prechodu má end=done`);
+      continue;
+    }
+    completedPasses++;
     assert.equal(p.pages, p.chains, `prechod ${pid}: ${p.pages} z ${p.chains} strán`);
     assert.equal(p.ends, p.chains, `prechod ${pid}: každý reťazec má end=done`);
   }
+  assert.ok(completedPasses >= 35, 'prechody pred stopom dobehli celé: ' + completedPasses);
   assert.equal(col.stat.cut, 0);
   const menus = new Set(lists.map(x => decodeURIComponent(/[?&]menu=([^&]*)/.exec(x.url)[1])));
   assert.equal(menus.size, 31, 'rotácia prejde celý katalóg');
@@ -1340,6 +1349,64 @@ assert.ok(w.sent.some(x => /search\/portal/.test(x.url) && x.data.extra === 'x' 
   assert.equal(await runP, 'stopped');
   assert.equal(c.listsPromise, null, 'po skončení run() nezostáva visiaci listsPromise');
   assert.ok(c.stat.lists >= 1, 'lists() čisto dobehlo pri ukončení');
+}
+
+{
+  // 5) AG-REVIEW P1-3: multi-menu asyncLists sa okamžite zastaví pri stopped() (displaced generation /
+  //    ledger.incomplete / tab failure) aj bez disposed=true a bez blocked() – najviac 1 rozbehnutá strana
+  //    dobehne, 0 nových strán po stopNow=true, stat.cut ostáva 0 (žiadny falošný date fallback).
+  const manyMenus = catOf(Array.from({length: 12}, (_, i) => ['/sport' + i, i + 1]));
+  let releaseFirstPage;
+  let listCalls = 0;
+  const firstPageGate = new Promise(r => { releaseFirstPage = r; });
+  const w = world(async (path, ww) => {
+    if (/init-data\/portal/.test(path)) return manyMenus;
+    if (/search\/portal/.test(path)) {
+      listCalls++;
+      if (listCalls === 1) await firstPageGate;
+      return page(0, false, 0);
+    }
+    ww.t += 0.02;
+    return page(1, false, 0);
+  }, {cfg: {freshness_mode: 'unified_300s', nike_rps: 20, nike_workers: 4, nike_list_mode: 'optimized', nike_list_interval_sec: 60}});
+  w.plan.detail = {nike: Array.from({length: 6}, (_, i) => [`d${i}`, w.t - 100, 1, w.t + 1800, 5, w.t - 200, 0, 0, 5])};
+  const c = new NikeCollector({...w.d, networkPaced: true});
+  let stopNow = false;
+  const runP = c.run(() => stopNow);
+  for (let i = 0; i < 40 && listCalls < 1; i++) await new Promise(r => setImmediate(r));
+  assert.equal(listCalls, 1, 'prvá strana z 12-menu prechodu je práve rozbehnutá');
+  assert.equal(c.blocked(), false);
+  assert.ok(!c.disposed);
+  // Simuluj stratu generácie / ledger.incomplete: iba stopped() prejde na true (disposed=false, blocked=false).
+  stopNow = true;
+  releaseFirstPage();
+  assert.equal(await runP, 'stopped');
+  assert.equal(listCalls, 1, 'po stopNow=true nesmie odštartovať žiadna nová strana zoznamu (<=1 rozbehnutá dobehla)');
+  assert.equal(c.stat.cut, 0, 'čisté zastavenie pri stopped() nesmie inkrementovať stat.cut');
+  assert.equal(c.dateFallbackUntil.size, 0, 'čisté zastavenie nesmie spustiť falošný date fallback');
+  assert.equal(c.listsPromise, null);
+  assert.equal(c._stopping, false);
+  assert.equal(c._stopped, null);
+
+  // stopped() počas rozbehnutého catalogue(): 0 strán zoznamu po dokončení katalógu.
+  let releaseCat;
+  const catGate = new Promise(r => { releaseCat = r; });
+  let catEntered = false, listAfterCat = 0;
+  const wCat = world(async (path) => {
+    if (/init-data\/portal/.test(path)) { catEntered = true; await catGate; return manyMenus; }
+    if (/search\/portal/.test(path)) { listAfterCat++; return page(0, false, 0); }
+    return page(1, false, 0);
+  }, {cfg: {freshness_mode: 'unified_300s', nike_rps: 20, nike_workers: 4, nike_list_mode: 'optimized'}});
+  const cCat = new NikeCollector({...wCat.d, networkPaced: true});
+  let stopCat = false;
+  const runCat = cCat.run(() => stopCat);
+  for (let i = 0; i < 40 && !catEntered; i++) await new Promise(r => setImmediate(r));
+  assert.equal(catEntered, true);
+  stopCat = true;
+  releaseCat();
+  assert.equal(await runCat, 'stopped');
+  assert.equal(listAfterCat, 0, 'po stopped() počas catalogue() nesmie odštartovať žiadna strana zoznamu');
+  assert.equal(cCat.listsPromise, null);
 }
 
 console.log('nike: všetky testy prešli ✅ (vrátane Wave 1 v2 + R20)');

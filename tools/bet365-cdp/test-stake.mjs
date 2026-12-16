@@ -1817,4 +1817,92 @@ const richFixture = (i, markets, opts = {}) => {
   cStop.stop();
 }
 
+// --- 55. AG-REVIEW P1-2: Multi-worker networkPaced=true permit-aborted {s:0} / catch počas 429/backoff
+// nesmie otráviť AdaptiveRate (transient/streak), pageFail (teardown karty), stat.requests ani fastFailAt
+{
+  const pending = [];
+  const w = world(() => null, {stake_disc_sec: 1e9, freshness_mode: 'unified_300s'});
+  w.d.networkPaced = true;
+  w.d.generation = 0;
+  w.d.evalAsync = expr => {
+    const body = JSON.parse(JSON.parse(/body: ("(?:[^"\\]|\\.)*")/.exec(expr)[1]));
+    w.calls.push({query: body.query, vars: body.variables, t: w.t});
+    return new Promise((resolve, reject) => pending.push({body, resolve, reject}));
+  };
+  const c = new StakeCollector(w.d);
+  c.configuredWorkers = 2;
+  c.adaptive.current = 10.0;
+  c.adaptive.hard = 10.0;
+  c.ewmaRtt = 0.5;
+  assert.equal(c.workers(), 8, '8 paralelných workerov pre test permit-abort kaskády');
+  const tourKeys = Array.from({length: 7}, (_, i) => `soccer|cat/p${i}`);
+  seed(c, w, tourKeys);
+  c.fxIndex.set('1000001', {slug: 'a-b-1', key: 'soccer|cat/fast', start: w.t + 1800, at: w.t - 100});
+  w.plan = {at: w.t, disabled: [], overlap: {stake: {signal_version: 1, stale: false, fixtures: {'1000001': {active_arb: true}}}}};
+  c.bgWindow = new Array(64).fill(1);
+  // Naplánuj 1 fast detail + 7 prechodov naraz na všetkých 8 workerov.
+  await c.schedule();
+  for (let i = 0; i < 15 && pending.length < 8; i++) await new Promise(r => setImmediate(r));
+  assert.equal(pending.length, 8, 'všetkých 8 workerov je súbežne vo vzduchu (1 fast + 7 pass)');
+
+  // Worker 0 (pass) dostane 429 -> zastaví zdroj aj permit; súrodenci 1..6 dostanú permit-aborted {s:0}, worker 7 throw.
+  const firstPass = pending.find(p => isPass(p.body.query));
+  const siblings = pending.filter(p => p !== firstPass);
+  firstPass.resolve(JSON.stringify({s: 429, retry: '600'}));
+  for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r));
+  assert.equal(c.blocked(), true);
+  for (let i = 0; i < siblings.length - 1; i++) {
+    siblings[i].resolve(JSON.stringify({s: 0, e: 'TypeError: Failed to fetch'}));
+  }
+  siblings.at(-1).reject(new Error('CDP permit aborted'));
+  for (let i = 0; i < 15; i++) await new Promise(r => setImmediate(r));
+
+  assert.equal(c.pageFail, 0, 'permit-aborted {s:0}/catch nesmie zvýšiť pageFail (žiadny falošný teardown karty)');
+  assert.equal(c.adaptive.transient, 0, 'permit-aborted {s:0}/catch nesmie otráviť AdaptiveRate.transient');
+  assert.equal(c.adaptive.streak, 0, 'permit-aborted {s:0}/catch nesmie otráviť AdaptiveRate.streak');
+  assert.equal(c.stat.requests, 1, 'počíta sa iba 1 skutočne odoslaná 429 požiadavka, nie 7 permit-abortov');
+  assert.equal(c.stat.lastStatus, 429, 'permit-abort {s:0} nesmie prepísať viditeľný status 429');
+  assert.equal(c.fxIndex.get('1000001').fastFailAt, undefined, 'permit-abort nesmie uložiť 60 s fastFailAt');
+  assert.ok(tourKeys.every(k => (c.tours.get(k).passFail || 0) === 0), 'permit-abort nesmie pridať passFail');
+  // R17b generation=0 verify poller ostáva fail-closed pri blokovanom zdroji.
+  let verifyPolls = 0;
+  const poller = c.attachVerifyPoller(async () => { verifyPolls++; return {ok: true, text: async () => '{}'}; });
+  assert.equal((await poller.pollOnce()).polled, false);
+  assert.equal(verifyPolls, 0);
+
+  // Rovnaká ochrana pri 503 + Retry-After (adaptive.paused() === true): súrodenci {s:0} nesmú zvýšiť pageFail ani transient.
+  const pend503 = [];
+  const w503 = world(() => null, {stake_disc_sec: 1e9, freshness_mode: 'unified_300s'});
+  w503.d.networkPaced = true;
+  w503.d.evalAsync = expr => {
+    const body = JSON.parse(JSON.parse(/body: ("(?:[^"\\]|\\.)*")/.exec(expr)[1]));
+    return new Promise(resolve => pend503.push({body, resolve}));
+  };
+  const c503 = new StakeCollector(w503.d);
+  c503.configuredWorkers = 2; c503.adaptive.current = 10.0; c503.adaptive.hard = 10.0; c503.ewmaRtt = 0.5;
+  seed(c503, w503, Array.from({length: 4}, (_, i) => `soccer|cat/q${i}`));
+  await c503.schedule();
+  for (let i = 0; i < 12 && pend503.length < 4; i++) await new Promise(r => setImmediate(r));
+  assert.equal(pend503.length, 4);
+  pend503[0].resolve(JSON.stringify({s: 503, retry: '60'}));
+  for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r));
+  assert.equal(c503.adaptive.paused(), true, '503 Retry-After prepne AdaptiveRate do pauzy');
+  for (const p of pend503.slice(1)) p.resolve(JSON.stringify({s: 0, e: 'permit denied'}));
+  for (let i = 0; i < 12; i++) await new Promise(r => setImmediate(r));
+  assert.equal(c503.pageFail, 0, 'počas 503 backoffu permit-abort {s:0} nezvyšuje pageFail');
+  assert.equal(c503.adaptive.transient, 0, 'po 503 brake (reset okna) permit-aborty nepridajú transient');
+  assert.equal(c503.stat.requests, 1);
+  assert.equal(c503.stat.lastStatus, 503);
+
+  // Skutočná sieťová chyba {s:0} MIMO pauzy/zákazu sa naďalej normálne započíta (žiadne oslabenie).
+  const wReal = world(() => null, {stake_disc_sec: 1e9});
+  wReal.d.networkPaced = true;
+  wReal.d.evalAsync = async () => JSON.stringify({s: 0, e: 'network down'});
+  const cReal = new StakeCollector(wReal.d);
+  assert.equal(await cReal.gql(Q_DETAIL, {f: 'x'}, 'refresh'), null);
+  assert.equal(cReal.pageFail, 1, 'skutočné {s:0} mimo pauzy zvyšuje pageFail');
+  assert.equal(cReal.adaptive.transient, 1, 'skutočné {s:0} mimo pauzy hlási transient do AdaptiveRate');
+  assert.equal(cReal.stat.requests, 1);
+}
+
 console.log('stake: všetky testy prešli ✅');
