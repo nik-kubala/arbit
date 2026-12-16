@@ -544,9 +544,9 @@ class Upstream:
             conn.close()
 
     def pilot_available(self, *, timeout: float = 1.5) -> bool:
-        """Ľahká sonda, či upstream vystavuje `/api/pilot/status` (404 => False; iné HTTP => True).
+        """Ľahká sonda, či upstream vystavuje `/api/pilot/status` (200/401/403 => True; inak False).
 
-        Pozitívny výsledok sa krátko kešuje (30 s); `False` sa nikdy nekešuje, aby sa
+        Pozitívny výsledok sa krátko kešuje (5 s); `False` sa nikdy nekešuje, aby sa
         pri neskoršom štarte upstreamu sekcia okamžite sprístupnila.
         """
         with self.lock:
@@ -561,7 +561,7 @@ class Upstream:
             })
             res = conn.getresponse()
             res.read(64 * 1024)
-            if res.status != 404 and res.status in _PILOT_JSON_STATUSES:
+            if res.status in (200, 401, 403):
                 with self.lock:
                     self._pilot_available_until = time.monotonic() + 5.0
                 return True
@@ -633,7 +633,7 @@ class Upstream:
             ctype = res.getheader("Content-Type", "").split(";")[0].strip().lower()
             if res.status == 200 and ctype == "image/png":
                 body = res.read(max_bytes + 1)
-                if not body or len(body) > max_bytes:
+                if not body or len(body) > max_bytes or not body.startswith(b"\x89PNG\r\n\x1a\n"):
                     raise ValueError("invalid png payload")
                 return 200, body, "image/png"
             if res.status in _PILOT_JSON_STATUSES and res.status != 200 and ctype == "application/json":
@@ -1006,15 +1006,15 @@ def make_server(app: AppState, host: str = "127.0.0.1", port: int = 18795) -> Th
                     if path.startswith(PILOT_PREFIX) or path == PILOT_PREFIX[:-1]:
                         if not self._get_origin_ok():
                             return self._json(403, {"error": "origin"})
+                        ok_auth, auth = self._single_auth()
+                        if not ok_auth:
+                            return self._json(403, {"error": "forbidden"})
                         try:
                             target, is_screenshot = _pilot_get_target(self.path)
                         except ValueError:
                             return self._json(400, {"error": "invalid_request"})
                         if target is None:
                             return self._json(403, {"error": "unsupported_read"})
-                        ok_auth, auth = self._single_auth()
-                        if not ok_auth:
-                            return self._json(403, {"error": "forbidden"})
                         if is_screenshot:
                             code, body, ctype = app.upstream.pilot_binary(target, auth=auth)
                             return self._send(code, body, ctype)
@@ -1171,6 +1171,10 @@ def make_server(app: AppState, host: str = "127.0.0.1", port: int = 18795) -> Th
             if not self._origin_ok():
                 self._json(403, {"error": "origin", "message": "Chýba alebo nesedí Origin"})
                 return True
+            ok_auth, auth = self._single_auth()
+            if not ok_auth:
+                self._json(403, {"error": "forbidden"})
+                return True
             try:
                 target = _pilot_post_target(self.path)
             except ValueError:
@@ -1178,10 +1182,6 @@ def make_server(app: AppState, host: str = "127.0.0.1", port: int = 18795) -> Th
                 return True
             if target is None:
                 self._json(403, {"error": "read_only"})
-                return True
-            ok_auth, auth = self._single_auth()
-            if not ok_auth:
-                self._json(403, {"error": "forbidden"})
                 return True
             raw, err_code, err_body = self._read_proxy_json_body(PILOT_MAX_POST, require_cl=False)
             if raw is None:

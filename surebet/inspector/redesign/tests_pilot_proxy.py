@@ -224,6 +224,9 @@ class PilotProxyTests(unittest.TestCase):
                 if self.path == "/api/pilot/audits/att_20261216_01/screenshot/bad_html.png":
                     return self._send_bytes(200, "text/html", b"<script>alert(1)</script>")
 
+                if self.path == "/api/pilot/audits/att_20261216_01/screenshot/fake_png.png":
+                    return self._send_bytes(200, "image/png", b"NOT_A_REAL_PNG_HEADER")
+
                 if self.path == "/api/pilot/audits/att_20261216_01/screenshot/missing.png":
                     return self._send_json(404, {"error": "screenshot_not_found"})
 
@@ -353,6 +356,15 @@ class PilotProxyTests(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertTrue(json.loads(raw)["pilot_available"])
 
+        # Upstream vráti 503/502 bez auth -> pilot_available: false (nekešuje sa ako True)
+        for bad_st in (502, 503):
+            state["unauth_status"] = bad_st
+            bad_app = AppState(tmp / f"pt{bad_st}", up_url, seed=False, preview_tracker=True)
+            bad_srv = self._start_server(make_server(bad_app, port=0))
+            code, _, raw = self._req(bad_srv.server_port, "GET", "/api/app/meta")
+            self.assertEqual(code, 200, bad_st)
+            self.assertFalse(json.loads(raw)["pilot_available"], bad_st)
+
         # Nedostupný upstream -> pilot_available: false bez chyby
         dead_port = _unused_loopback_port()
         dead_app = AppState(tmp / "dead", f"http://127.0.0.1:{dead_port}", seed=False, preview_tracker=True)
@@ -441,17 +453,33 @@ class PilotProxyTests(unittest.TestCase):
             )[0],
             403,
         )
-        dup_auth_status, _, _ = self._raw_http(
-            pt_srv.server_port,
+        for raw_req in (
             (
                 f"GET /api/pilot/status HTTP/1.1\r\n"
                 f"Host: 127.0.0.1:{pt_srv.server_port}\r\n"
                 f"Authorization: {VALID_AUTH}\r\n"
                 f"Authorization: {ALT_AUTH}\r\n"
                 f"Connection: close\r\n\r\n"
-            ).encode("ascii"),
-        )
-        self.assertEqual(dup_auth_status, 403)
+            ),
+            (
+                f"GET /api/pilot/status?bad=1 HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{pt_srv.server_port}\r\n"
+                f"Authorization: {VALID_AUTH}\r\n"
+                f"Authorization: {ALT_AUTH}\r\n"
+                f"Connection: close\r\n\r\n"
+            ),
+            (
+                f"POST /api/pilot/config?bad=1 HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{pt_srv.server_port}\r\n"
+                f"Origin: {pt_origin}\r\n"
+                f"Authorization: {VALID_AUTH}\r\n"
+                f"Authorization: {ALT_AUTH}\r\n"
+                f"Content-Length: 2\r\n"
+                f"Connection: close\r\n\r\n{{}}"
+            ),
+        ):
+            dup_auth_status, _, _ = self._raw_http(pt_srv.server_port, raw_req.encode("ascii"))
+            self.assertEqual(dup_auth_status, 403)
 
         # 4) GET /api/pilot/audits query preservation + rejection of query-string tokens / unknown keys
         q_path = "/api/pilot/audits?limit=50&offset=0&status=all&mode=all&date=2026-12-16"
@@ -717,6 +745,16 @@ class PilotProxyTests(unittest.TestCase):
             pt_srv.server_port,
             "GET",
             "/api/pilot/audits/att_20261216_01/screenshot/bad_html.png",
+            headers={"Authorization": VALID_AUTH},
+        )
+        self.assertEqual(code, 502)
+        self.assertEqual(json.loads(raw), {"error": "upstream_unavailable"})
+
+        # Spoofed Content-Type: image/png without valid PNG magic signature -> rejected with 502
+        code, _, raw = self._req(
+            pt_srv.server_port,
+            "GET",
+            "/api/pilot/audits/att_20261216_01/screenshot/fake_png.png",
             headers={"Authorization": VALID_AUTH},
         )
         self.assertEqual(code, 502)
