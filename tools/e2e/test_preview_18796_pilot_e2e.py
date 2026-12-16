@@ -1134,16 +1134,16 @@ class _PilotRouteRegistry(RouteRegistry):
         super().__init__()
         self._pilot = pilot
 
-    def get_handler(self, path: str):
-        fn = super().get_handler(path)
+    def get_handler(self, path: str, *, raw_query: str = ""):
+        fn = super().get_handler(path, raw_query=raw_query)
         if fn is not None:
             return fn
         if path.startswith("/api/pilot/"):
             return lambda q, h, p=path: self._pilot.handle_get(p, q, h)
         return None
 
-    def post_handler(self, path: str):
-        entry = super().post_handler(path)
+    def post_handler(self, path: str, *, raw_query: str = ""):
+        entry = super().post_handler(path, raw_query=raw_query)
         if entry is not None:
             return entry
         if path.startswith("/api/pilot/"):
