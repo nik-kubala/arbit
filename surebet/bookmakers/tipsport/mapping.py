@@ -639,15 +639,23 @@ def _yn_names(labels: list[str], names: list[str]) -> dict[str, str] | None:
 
 def _offer_name_roles(known: Mapping[str, str | None], teams: tuple[str | None, str | None] | None,
                       *, allow_draw: bool) -> dict[str, str]:
-    """Roly pre ponukové pohľady bez detailu: prednosť má `known` z 1/0/2, inak `teams` z hlavičky zápasu."""
+    """Roly pre ponukové pohľady bez detailu: prednosť má `known` z 1/0/2, inak `teams` z hlavičky zápasu.
+
+    Ak `known` obsahuje rozpor (`None`) alebo už doložilo roly z `want` či meno jedného z tímov
+    bez úplnej sady `want`, zlyhá uzavreto (vráti `{}`) a nikdy ticho nespadne na `teams`.
+    """
     want = {"home", "away", "draw"} if allow_draw else {"home", "away"}
+    if any(v is None for v in known.values()):
+        return {}
     from_known = {k: v for k, v in known.items() if v in want}
     if want <= set(from_known.values()):
         return from_known
-    if teams is None:
+    if from_known or teams is None:
         return {}
     h, a = (teams[0].strip() if teams[0] else None), (teams[1].strip() if teams[1] else None)
     if not h or not a or h == a:
+        return {}
+    if h in known or a in known:
         return {}
     if allow_draw and (h == "Remíza" or a == "Remíza"):
         return {}
@@ -1231,16 +1239,17 @@ def fixture(match: Mapping[str, Any], *, live: bool, confirmed_at: float, max_ag
         else:
             conflict = True
 
-    teams_pair = (home, away)
+    teams_pair = None if conflict else (home, away)
 
-    def mapped(item: Mapping[str, Any], known: Mapping[str, str | None] | None = None) -> Market:
+    def mapped(item: Mapping[str, Any], known: Mapping[str, str | None] | None = None,
+               teams_arg: tuple[str | None, str | None] | None = None) -> Market:
         at, age = market_times(item) if market_times is not None else (None, None)
         if at is None:
             at = _latest(item)
         return market(item, sport_name=sport_name, transport=transport,
                       observed_at=at or 0.0,   # bez času zmeny ostáva 0.0: token sa nesmie hýbať
                       confirmed_at=at if market_times is not None else None, max_age=age,
-                      known=known, teams=teams_pair)
+                      known=known, teams=teams_arg)
 
     raw_markets: list[Mapping[str, Any]] = []
     seen_mids: set[str] = set()
@@ -1253,8 +1262,10 @@ def fixture(match: Mapping[str, Any], *, live: bool, confirmed_at: float, max_ag
         seen_mids.add(mid)
         raw_markets.append(item)
 
-    # Tabuľky bez kódov výsledkov (NAMED/detail) dostanú roly z mien, ktoré v tom istom zápase doložil
-    # trh s kódmi (WINNER/DOUBLE_CHANCE); rozpor medzi dvoma trhmi meno zneplatní (None), nikdy sa nehádá.
+    # 1. priechod: iba trhy s natívnymi kódmi výsledkov (`known=None, teams_arg=None`), z ktorých sa
+    # vyťaží `known` (WINNER/DOUBLE_CHANCE); rozpor medzi dvoma trhmi meno zneplatní (`None`), nikdy sa nehádá.
+    # 2. priechod: detailové/ponukové trhy bez kódov (NAMED, DRAW_NO_BET, WINNER_FIRST_GAME_PART) dostanú
+    # `known` (s prednosťou pred hlavičkovým `teams_pair`), aby nikdy nevznikla opačná orientácia strán.
     markets = [mapped(item) for item in raw_markets]
     known: dict[str, str | None] = {}
     for item in markets:
@@ -1266,8 +1277,8 @@ def fixture(match: Mapping[str, Any], *, live: bool, confirmed_at: float, max_ag
             sname = sel.name.strip()
             if sel.role and sname:
                 known[sname] = sel.role if known.get(sname, sel.role) == sel.role else None
-    if known:
-        markets = [m if m.semantics is not None else mapped(raw, known)
+    if known or (teams_pair is not None and home and away):
+        markets = [m if m.semantics is not None else mapped(raw, known, teams_pair)
                    for raw, m in zip(raw_markets, markets)]
     score = match.get("score")
     if sport_name in SCORE_SPORTS and isinstance(score, str) and ":" in score:

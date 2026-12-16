@@ -1244,6 +1244,108 @@ def test_fuzz_mapping_and_native_detail_regressions():
     assert all(s["odd"] is None for m in row["markets"] for s in m["selections"])
 
 
+def test_offer_views_respect_coded_known_and_fail_closed_on_conflict():
+    """Regresia (#47): ponukové pohľady DRAW_NO_BET / WINNER_FIRST_GAME_PART musia v 2. priechode
+    rešpektovať `known` z kódovaného 1/0/2 trhu (žiadne prehodenie strán v rámci jedného zápasu)
+    a pri rozpore alebo neúplnom `known` zlyhať uzavreto namiesto tichého pádu na `teams`."""
+    # 1. Kódovaný trh má 1=Beta, 2=Alpha napriek hlavičke „Alpha - Beta“ -> DNB a 1H musia zhodne Beta=home, Alpha=away
+    fx_coded = mapping.fixture({
+        "match_id": "999", "super_sport_id": 16, "name": "Alpha - Beta",
+        "markets": [
+            {"event_id": "m1", "event_group_id": "WINNER_WHOLE_MATCH", "name": "Výsledok zápasu", "selections": [
+                {"opp_id": "1", "label": "1", "name": "Beta", "odd": 2.1, "betting_enabled": True},
+                {"opp_id": "2", "label": "0", "name": "Remíza", "odd": 3.3, "betting_enabled": True},
+                {"opp_id": "3", "label": "2", "name": "Alpha", "odd": 3.5, "betting_enabled": True},
+            ]},
+            {"event_id": "m2", "event_group_id": "WINNER_FIRST_GAME_PART", "name": "", "selections": [
+                {"opp_id": "4", "label": "Beta", "name": "Beta", "odd": 2.5, "betting_enabled": True},
+                {"opp_id": "5", "label": "Remíza", "name": "Remíza", "odd": 2.2, "betting_enabled": True},
+                {"opp_id": "6", "label": "Alpha", "name": "Alpha", "odd": 3.8, "betting_enabled": True},
+            ]},
+            {"event_id": "m3", "event_group_id": "DRAW_NO_BET", "name": "", "selections": [
+                {"opp_id": "7", "label": "Beta", "name": "Beta", "odd": 1.6, "betting_enabled": True},
+                {"opp_id": "8", "label": "Alpha", "name": "Alpha", "odd": 2.3, "betting_enabled": True},
+            ]},
+        ],
+    }, live=False, confirmed_at=1_700_000_000.0, max_age=60.0, complete=False, transport="cdp")
+    by_id = {m.id: m for m in fx_coded.markets}
+    for mid in ("m1", "m2", "m3"):
+        roles = {s.name: s.role for s in by_id[mid].selections}
+        assert by_id[mid].semantics is not None, mid
+        assert roles["Beta"] == "home" and roles["Alpha"] == "away", (mid, roles)
+    assert {s.name: s.role for s in by_id["m2"].selections}["Remíza"] == "draw"
+
+    # 2. Rozpor dvoch kódovaných trhov (`known` dostane `None`) -> DNB aj 1H zlyhajú uzavreto (nikdy nepadnú na teams)
+    fx_conflict = mapping.fixture({
+        "match_id": "998", "super_sport_id": 16, "name": "Alpha - Beta",
+        "markets": [
+            {"event_id": "m1a", "event_group_id": "WINNER_WHOLE_MATCH", "name": "Výsledok zápasu", "selections": [
+                {"opp_id": "1", "label": "1", "name": "Alpha", "odd": 2.1, "betting_enabled": True},
+                {"opp_id": "2", "label": "0", "name": "Remíza", "odd": 3.3, "betting_enabled": True},
+                {"opp_id": "3", "label": "2", "name": "Beta", "odd": 3.5, "betting_enabled": True},
+            ]},
+            {"event_id": "m1b", "event_group_id": "WINNER_3W-1/1", "name": "Výsledok zápasu", "selections": [
+                {"opp_id": "11", "label": "1", "name": "Beta", "odd": 2.1, "betting_enabled": True},
+                {"opp_id": "12", "label": "0", "name": "Remíza", "odd": 3.3, "betting_enabled": True},
+                {"opp_id": "13", "label": "2", "name": "Alpha", "odd": 3.5, "betting_enabled": True},
+            ]},
+            {"event_id": "m2", "event_group_id": "WINNER_FIRST_GAME_PART", "name": "", "selections": [
+                {"opp_id": "4", "label": "Alpha", "name": "Alpha", "odd": 2.5, "betting_enabled": True},
+                {"opp_id": "5", "label": "Remíza", "name": "Remíza", "odd": 2.2, "betting_enabled": True},
+                {"opp_id": "6", "label": "Beta", "name": "Beta", "odd": 3.8, "betting_enabled": True},
+            ]},
+            {"event_id": "m3", "event_group_id": "DRAW_NO_BET", "name": "", "selections": [
+                {"opp_id": "7", "label": "Alpha", "name": "Alpha", "odd": 1.6, "betting_enabled": True},
+                {"opp_id": "8", "label": "Beta", "name": "Beta", "odd": 2.3, "betting_enabled": True},
+            ]},
+        ],
+    }, live=False, confirmed_at=1_700_000_000.0, max_age=60.0, complete=False, transport="cdp")
+    c_by = {m.id: m for m in fx_conflict.markets}
+    assert c_by["m2"].semantics is None and c_by["m3"].semantics is None
+
+    # 3. Priamy test `_offer_name_roles` pri čiastočnom alebo rozpornom `known`
+    assert mapping.classify("soccer", "DRAW_NO_BET", "DRAW_NO_BET", ["Alpha", "Beta"],
+                            known={"Alpha": None, "Beta": "away"}, teams=("Alpha", "Beta"))[0] is None
+    assert mapping.classify("soccer", "DRAW_NO_BET", "DRAW_NO_BET", ["Alpha", "Beta"],
+                            known={"Alpha": "home"}, teams=("Alpha", "Beta"))[0] is None
+    assert mapping.classify("soccer", "WINNER_FIRST_GAME_PART", "WINNER_FIRST_GAME_PART",
+                            ["Alpha", "Remíza", "Beta"], known={"Alpha": "home", "Beta": "away"},
+                            teams=("Alpha", "Beta"))[0] is None
+
+    # 4. Rozpor hlavičky `native_teams` bez kódovaného trhu -> zlyhá uzavreto
+    fx_hdr_conflict = mapping.fixture({
+        "match_id": "996", "super_sport_id": 16, "name": "Alpha - Beta",
+        "native_teams": [("Beta", "1"), ("Alpha", "2")],
+        "markets": [
+            {"event_id": "m3", "event_group_id": "DRAW_NO_BET", "name": "", "selections": [
+                {"opp_id": "7", "label": "Alpha", "name": "Alpha", "odd": 1.6, "betting_enabled": True},
+                {"opp_id": "8", "label": "Beta", "name": "Beta", "odd": 2.3, "betting_enabled": True},
+            ]},
+        ],
+    }, live=False, confirmed_at=1_700_000_000.0, max_age=60.0, complete=False, transport="cdp")
+    assert fx_hdr_conflict.identity_conflict is True and fx_hdr_conflict.markets[0].semantics is None
+
+    # 5. Samostatný ponukový pohľad (bez kódovaného trhu, čistá hlavička) stále použije `teams`
+    fx_solo = mapping.fixture({
+        "match_id": "997", "super_sport_id": 16, "name": "Alpha - Beta",
+        "markets": [
+            {"event_id": "m2", "event_group_id": "WINNER_FIRST_GAME_PART", "name": "", "selections": [
+                {"opp_id": "4", "label": "Alpha", "name": "Alpha", "odd": 2.5, "betting_enabled": True},
+                {"opp_id": "5", "label": "Remíza", "name": "Remíza", "odd": 2.2, "betting_enabled": True},
+                {"opp_id": "6", "label": "Beta", "name": "Beta", "odd": 3.8, "betting_enabled": True},
+            ]},
+            {"event_id": "m3", "event_group_id": "DRAW_NO_BET", "name": "", "selections": [
+                {"opp_id": "7", "label": "Alpha", "name": "Alpha", "odd": 1.6, "betting_enabled": True},
+                {"opp_id": "8", "label": "Beta", "name": "Beta", "odd": 2.3, "betting_enabled": True},
+            ]},
+        ],
+    }, live=False, confirmed_at=1_700_000_000.0, max_age=60.0, complete=False, transport="cdp")
+    for m in fx_solo.markets:
+        assert m.semantics is not None
+        roles = {s.name: s.role for s in m.selections}
+        assert roles["Alpha"] == "home" and roles["Beta"] == "away", (m.id, roles)
+
+
 def run() -> None:
     tests = [value for name, value in sorted(globals().items()) if name.startswith("test_")]
     for test in tests:
