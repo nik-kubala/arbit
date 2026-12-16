@@ -1077,6 +1077,117 @@ class PilotLedgerBridgeTests(unittest.TestCase):
             self.assertEqual(json.loads(ev["data"])["pilot_status"], "STORNO_FAILED")
         _assert_conservation(self.ledger, self.acc_ids, "after_enum_iso8601")
 
+    def test_ag_review_p1_4_and_p1_6_jwt_html_clock_skew_and_version_retry(self) -> None:
+        """AG-REVIEW (#41) P1-4 (JWT + HTML data-test/data-atid redaction) & P1-6 (storno clock skew + version retry)."""
+        # 1) P1-4: Raw JWT and HTML data-test / data-atid secret <input> values MUST be redacted in _safe_bt_text
+        fake_jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwidXNlciI6ImFsaWNlIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+        dirty = (
+            f"jwt={fake_jwt} "
+            '<input data-test="password-input" value="MyTopSecret123"> '
+            '<input data-atid="login-token" value="LoginTok999"> '
+            "<input value='CsrfSecret777' data-testid='csrf-field'> "
+            '<input type="password" value="Hunter2Pass">'
+        )
+        fill_sec = self._leg1_fill(attempt_id="20261216-122000_jwt1", ticket_id="FT-JWT-1", stake_cents=500)
+        fill_sec = PilotLegFill(**{**fill_sec.__dict__, "description": dirty})
+        r_sec = self.bridge.record_leg1_placed(fill_sec)
+        stored_desc = self.ledger.read("operations", {"id": r_sec.op_id})["items"][0]["tickets"][0]["native"]["description"]
+        for leaked in (fake_jwt, "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c", "MyTopSecret123", "LoginTok999", "CsrfSecret777", "Hunter2Pass"):
+            self.assertNotIn(leaked, stored_desc)
+
+        # 2) P1-6a: Wallet clock skew (refunded_us < cancelled_us, both >= accepted_us) clamps refunded_us = cancelled_us
+        t_cancel = self.clock.advance_sec(15)
+        t_refund_skewed = t_cancel - 3_000_000  # 3s behind ticket clock, still >= accepted_us
+        st_res = self.bridge.record_leg1_storno_confirmed(PilotStornoConfirmed(
+            audit_attempt_id=fill_sec.audit_attempt_id,
+            leg1_op_id=r_sec.op_id,
+            leg1_bt_ticket_id=r_sec.ticket_id,
+            leg1_ticket_id=fill_sec.ticket_id,
+            bookmaker="FortunaSK",
+            refunded_cents=500,
+            cancelled_us=t_cancel,
+            refunded_us=t_refund_skewed,
+            cancellation_ref="FORTUNA-SKEW-C1",
+            ledger_refund_ref="FORTUNA-SKEW-L1",
+        ))
+        self.assertEqual(st_res.status, "storno_confirmed")
+        self.assertEqual(st_res.state, "fully_refunded")
+        op_st = self.ledger.read("operations", {"id": r_sec.op_id})["items"][0]
+        self.assertEqual(op_st["tickets"][0]["result"], "cancelled")
+        self.assertEqual(op_st["tickets"][0]["open_minor"], 0)
+        _assert_conservation(self.ledger, self.acc_ids, "after_storno_clock_skew_clamp")
+
+        # Pre-acceptance refunded_us MUST STILL fail closed!
+        fill_pre = self._leg1_fill(attempt_id="20261216-122100_pre1", ticket_id="FT-PRE-1", stake_cents=500)
+        r_pre = self.bridge.record_leg1_placed(fill_pre)
+        with self.assertRaises(StornoConfirmationError):
+            self.bridge.record_leg1_storno_confirmed(PilotStornoConfirmed(
+                audit_attempt_id=fill_pre.audit_attempt_id,
+                leg1_op_id=r_pre.op_id,
+                leg1_bt_ticket_id=r_pre.ticket_id,
+                leg1_ticket_id=fill_pre.ticket_id,
+                bookmaker="FortunaSK",
+                refunded_cents=500,
+                cancelled_us=self.clock.advance_sec(5),
+                refunded_us=fill_pre.accepted_us - 1,
+                cancellation_ref="FORTUNA-PRE-C1",
+                ledger_refund_ref="FORTUNA-PRE-L1",
+            ))
+
+        # 3) P1-6b: Bounded retry on stale_version / version_conflict in _replay_or_apply
+        real_apply = self.ledger.apply
+        calls = {"n": 0}
+
+        def _flaky_apply(actor: str, command: dict, **kw):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                # Simulate concurrent deposit bumping account version mid-flight -> real stale_version!
+                f_ver = self._account_row(self.fortuna_acc)["version"]
+                real_apply(
+                    "owner",
+                    request(
+                        "cash",
+                        dict(
+                            account=self.fortuna_acc,
+                            kind="deposit",
+                            amount_minor=100,
+                            effective_us=self.clock(),
+                            evidence=dict(type="account_statement", reference="conc-dep-1", at_us=self.clock()),
+                        ),
+                        accounts={self.fortuna_acc: f_ver},
+                    ),
+                )
+                return real_apply(actor, command, **kw)  # raises BetError('stale_version', 409)
+            if calls["n"] == 2:
+                raise BetError("version_conflict", 409, "synthetic version conflict")
+            return real_apply(actor, command, **kw)
+
+        fill_retry = self._leg1_fill(attempt_id="20261216-122200_ret1", ticket_id="FT-RET-1", stake_cents=500)
+        orig_apply = self.ledger.apply
+        self.ledger.apply = _flaky_apply  # type: ignore[method-assign]
+        try:
+            r_ret = self.bridge.record_leg1_placed(fill_retry)
+        finally:
+            self.ledger.apply = orig_apply  # type: ignore[method-assign]
+        self.assertEqual(calls["n"], 3)
+        self.assertEqual(r_ret.status, "leg1_placed")
+        self.assertEqual(r_ret.external_ticket_id, "FT-RET-1")
+        _assert_conservation(self.ledger, self.acc_ids, "after_version_conflict_retry")
+
+        # Exhausting all 3 retries MUST raise BetError (strictly bounded, no infinite loop)
+        def _always_conflict(_actor: str, _command: dict, **_kw):
+            raise BetError("version_conflict", 409, "persistent conflict")
+
+        fill_exhaust = self._leg1_fill(attempt_id="20261216-122300_exh1", ticket_id="FT-EXH-1", stake_cents=500)
+        self.ledger.apply = _always_conflict  # type: ignore[method-assign]
+        try:
+            with self.assertRaises(BetError) as ctx_exh:
+                self.bridge.record_leg1_placed(fill_exhaust)
+            self.assertEqual(ctx_exh.exception.code, "version_conflict")
+        finally:
+            self.ledger.apply = orig_apply  # type: ignore[method-assign]
+        _assert_conservation(self.ledger, self.acc_ids, "after_exhausted_version_retry")
+
 
 if __name__ == "__main__":
     unittest.main()

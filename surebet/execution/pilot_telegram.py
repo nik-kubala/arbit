@@ -41,11 +41,32 @@ log = logging.getLogger("surebet.execution.pilot_telegram")
 MAX_TELEGRAM_CHARS = 4000
 UNVERIFIED_OVERRIDE_WARNING_SK = "⚠️ Neoverený settlement — skontroluj v okne storna (5–10 min)"
 
+_HTML_INPUT_TAG_RE = re.compile(r"(?i)<input\b[^>]*>")
+_HTML_INPUT_SECRET_ATTR_RE = re.compile(
+    r"(?i)\b(?:type\s*=\s*[\"']?password\b|(?:name|id|data-test|data-testid|data-atid|autocomplete)\s*=\s*[\"']?[^\"'\s>]*"
+    r"(?:password|passwd|pwd|secret|token|csrf|xsrf|auth|otp|pin|iban|session|cookie|api[-_]?key|login[-_]?token))"
+)
+_HTML_INPUT_VALUE_RE = re.compile(r"(?i)\b(value\s*=\s*)(?:\"[^\"]*\"|'[^']*'|[^\s>]+)")
+
+
+def _redact_html_secret_inputs(text: str, replacement: str = "[REDACTED]") -> str:
+    """Redact `value=...` on HTML `<input>` tags with password/secret/token/data-test/data-atid markers."""
+    def _sub_tag(match: re.Match[str]) -> str:
+        tag = match.group(0)
+        if not _HTML_INPUT_SECRET_ATTR_RE.search(tag):
+            return tag
+        return _HTML_INPUT_VALUE_RE.sub(rf'\1"{replacement}"', tag)
+
+    return _HTML_INPUT_TAG_RE.sub(_sub_tag, text)
+
+
 _SECRET_PATTERNS = (
     # URLs carrying credentials (http/https/socks4/socks5/ftp/ws/vnc)
     re.compile(r"(?i)(?:https?|socks5h?|socks4a?|socks5|socks4|ftp|wss?|vnc)://[^\s/@]+@[^\s\"'<>]+"),
     # Telegram Bot API URLs
     re.compile(r"(?i)https?://api\.telegram\.org/bot[^\s\"'<>]+"),
+    # Raw JWT tokens (3 base64url segments starting with eyJ)
+    re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])"),
     # Telegram Bot tokens (including trailing '-' or '_')
     re.compile(r"(?<![A-Za-z0-9_-])(?:bot)?\d{6,14}:[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])"),
     # Multi-pair Cookie / Set-Cookie headers
@@ -59,7 +80,7 @@ _SECRET_PATTERNS = (
     re.compile(
         r"(?i)\b(?:x-api-key|x-auth-token|x-access-token|api[-_]?key|auth[-_]?key|private[-_]?key|"
         r"access[-_]?token|refresh[-_]?token|bot[-_]?token|csrf[-_]?token|session[-_]?id|"
-        r"token|password|passwd|pwd|secret)\s*[:=]\s*[^\s,;\"']+"
+        r"token|password|passwd|pwd|secret)\s*[:=]\s*[^\s,;\"'<>}\]]+"
     ),
     # 64-hex keys/digests
     re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{64}(?![0-9a-fA-F])"),
@@ -145,6 +166,7 @@ def sanitize_telegram_text(value: Any, *, max_len: int = 300, fallback: str = "?
     value = _unwrap_enum(value)
     raw = str(value if value is not None else "").strip()
     raw = _CTRL_RE.sub(" ", raw)
+    raw = _redact_html_secret_inputs(raw, replacement="[REDACTED]")
     for pat in _SECRET_PATTERNS:
         raw = pat.sub("[REDACTED]", raw)
     raw = " ".join(raw.split())
@@ -626,6 +648,8 @@ class PilotTelegramNotifier:
         *,
         bookmaker: str | None = None,
         ticket_id: str | None = None,
+        secondary_bookmaker: str | None = None,
+        secondary_ticket_id: str | None = None,
         match: str | None = None,
         audit_attempt_id: str | None = None,
         remaining_storno_minutes: float | Decimal | int | None = None,
@@ -639,11 +663,34 @@ class PilotTelegramNotifier:
             f"<b>Anomália:</b> {label_sk} (<code>{sanitize_telegram_text(code, max_len=64)}</code>)",
         ]
         if bookmaker:
-            lines.append(f"<b>Stávkovka:</b> {_book_display(bookmaker)}")
+            if secondary_bookmaker:
+                lines.append(f"<b>Stávkovky:</b> {_book_display(bookmaker)} × {_book_display(secondary_bookmaker)}")
+            else:
+                lines.append(f"<b>Stávkovka:</b> {_book_display(bookmaker)}")
+        elif secondary_bookmaker:
+            lines.append(f"<b>Stávkovka:</b> {_book_display(secondary_bookmaker)}")
         if match:
             lines.append(f"<b>Zápas:</b> {sanitize_telegram_text(match, max_len=200)}")
         if ticket_id:
-            lines.append(f"<b>Tiket ID:</b> <code>{sanitize_telegram_text(ticket_id, max_len=128)}</code>")
+            if bookmaker:
+                lines.append(
+                    f"<b>Tiket ID ({_book_display(bookmaker)}):</b> "
+                    f"<code>{sanitize_telegram_text(ticket_id, max_len=128)}</code>"
+                )
+            else:
+                lines.append(f"<b>Tiket ID:</b> <code>{sanitize_telegram_text(ticket_id, max_len=128)}</code>")
+        if secondary_ticket_id:
+            if secondary_bookmaker:
+                lines.append(
+                    f"<b>Tiket ID ({_book_display(secondary_bookmaker)}):</b> "
+                    f"<code>{sanitize_telegram_text(secondary_ticket_id, max_len=128)}</code>"
+                )
+            else:
+                lines.append(f"<b>2. Tiket ID:</b> <code>{sanitize_telegram_text(secondary_ticket_id, max_len=128)}</code>")
+        elif secondary_bookmaker:
+            lines.append(
+                f"<b>Tiket ID ({_book_display(secondary_bookmaker)}):</b> neznáme — okamžite over ručne!"
+            )
         if remaining_storno_minutes is not None:
             lines.append(f"<b>Zostávajúce okno storna:</b> <b>{_format_remaining_minutes(remaining_storno_minutes)}</b>")
         lines.append(f"<b>Detail:</b> {sanitize_telegram_text(reason, max_len=260)}")

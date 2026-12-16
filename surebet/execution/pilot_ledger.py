@@ -86,10 +86,31 @@ _BALANCE_DELTA_LABELS = frozenset({
     "account_balance_delta",
     "account_delta",
 })
+_HTML_INPUT_TAG_RE = re.compile(r"(?i)<input\b[^>]*>")
+_HTML_INPUT_SECRET_ATTR_RE = re.compile(
+    r"(?i)\b(?:type\s*=\s*[\"']?password\b|(?:name|id|data-test|data-testid|data-atid|autocomplete)\s*=\s*[\"']?[^\"'\s>]*"
+    r"(?:password|passwd|pwd|secret|token|csrf|xsrf|auth|otp|pin|iban|session|cookie|api[-_]?key|login[-_]?token))"
+)
+_HTML_INPUT_VALUE_RE = re.compile(r"(?i)\b(value\s*=\s*)(?:\"[^\"]*\"|'[^']*'|[^\s>]+)")
+
+
+def _redact_html_secret_inputs(text: str, replacement: str = "[redacted]") -> str:
+    """Redact `value=...` on HTML `<input>` elements with password/secret/token/data-test/data-atid markers."""
+    def _sub_tag(match: re.Match[str]) -> str:
+        tag = match.group(0)
+        if not _HTML_INPUT_SECRET_ATTR_RE.search(tag):
+            return tag
+        return _HTML_INPUT_VALUE_RE.sub(rf'\1"{replacement}"', tag)
+
+    return _HTML_INPUT_TAG_RE.sub(_sub_tag, text)
+
+
 _SECRET_PATTERNS = (
     re.compile(r"(?i)(?:https?|socks5h?|socks4a?|socks5|socks4|ftp|wss?|vnc)://[^\s/@]+@[^\s\"'<>]+"),
     re.compile(r"(?i)(?:https?|socks5h?|socks4a?|socks5|socks4|ftp|wss?|vnc)://\S+"),
     re.compile(r"(?i)\bwww\.\S+"),
+    # Raw JWT tokens (3 base64url segments starting with eyJ)
+    re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])"),
     re.compile(r"(?<![A-Za-z0-9_-])(?:bot)?\d{6,14}:[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])"),
     re.compile(r"(?i)\b(?:set-)?cookie\s*[:=]\s*[^;\r\n]+(?:\s*;\s*[^;\r\n]+)*"),
     re.compile(r"(?i)\b(?:proxy-)?authorization\s*[:=]\s*(?:(?:basic|bearer|digest|negotiate|ntlm)\s+)?[^\s,;]+"),
@@ -98,7 +119,7 @@ _SECRET_PATTERNS = (
     re.compile(
         r"(?i)\b(?:x-api-key|x-auth-token|x-access-token|api[-_]?key|auth[-_]?key|private[-_]?key|"
         r"access[-_]?token|refresh[-_]?token|bot[-_]?token|csrf[-_]?token|session[-_]?id|"
-        r"token|password|passwd|pwd|secret)\s*[:=]\s*[^\s,;\"']+"
+        r"token|password|passwd|pwd|secret)\s*[:=]\s*[^\s,;\"'<>}\]]+"
     ),
     re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{64}(?![0-9a-fA-F])"),
 )
@@ -212,7 +233,7 @@ def _normalize_bt_book(bookmaker: str) -> tuple[str, str]:
 def _safe_bt_text(value: Any, *, fallback: str, max_len: int = 512) -> str:
     """Sanitize a descriptive string to satisfy `bettracker_commands._text` without leaking secrets."""
     value = _unwrap_enum(value)
-    text = str(value or "").strip()
+    text = _redact_html_secret_inputs(str(value or "").strip(), replacement="[redacted]")
     for pat in _SECRET_PATTERNS:
         text = pat.sub("[redacted]", text)
     text = _CTRL_RE.sub(" ", text)
@@ -966,19 +987,31 @@ class PilotLedgerBridge:
         whether `request_id` was already committed; if so, we verify semantic payload equality
         against the committed event(s) and return `duplicate=True` with 0 DB diff (or raise 409
         `idempotency_conflict` on any semantic mismatch).
+
+        Also performs bounded optimistic-concurrency retry (up to 3 attempts) if a concurrent
+        writer bumps `control`/`account`/`op`/`ticket` version between reading `expected` and
+        committing `Ledger.apply` (`stale_version` / `version_conflict`).
         """
-        existing = self._check_existing_command_semantic(request_id, action, semantic_key)
-        if existing is not None:
-            return existing
-        expected = self._current_expected(account_id=account_id, op_id=op_id, ticket_id=ticket_id)
-        command = {
-            "request_id": request_id,
-            "action": action,
-            "confirmed": True,
-            "expected": expected,
-            "data": data,
-        }
-        return self._ledger.apply("owner", command)
+        max_attempts = 3
+        for attempt in range(max_attempts):
+            existing = self._check_existing_command_semantic(request_id, action, semantic_key)
+            if existing is not None:
+                return existing
+            expected = self._current_expected(account_id=account_id, op_id=op_id, ticket_id=ticket_id)
+            command = {
+                "request_id": request_id,
+                "action": action,
+                "confirmed": True,
+                "expected": expected,
+                "data": data,
+            }
+            try:
+                return self._ledger.apply("owner", command)
+            except BetError as exc:
+                if exc.code in ("stale_version", "version_conflict") and attempt + 1 < max_attempts:
+                    continue
+                raise
+        raise PilotLedgerError("version_conflict", "Exceeded version conflict retry limit", status=409)
 
     def _check_existing_command_semantic(
         self,
@@ -1546,8 +1579,6 @@ class PilotLedgerBridge:
         refunded_cents = _require_pos_cents(storno.refunded_cents, "refunded_cents")
         cancelled_us = _require_us(storno.cancelled_us, "cancelled_us")
         refunded_us = _require_us(storno.refunded_us, "refunded_us")
-        if refunded_us < cancelled_us:
-            raise StornoConfirmationError("refunded_us must be >= cancelled_us")
 
         # Defense-in-depth dual-proof validation (NEVER accept balance delta alone or single/duplicate proof)
         if not isinstance(storno.cancellation_ref, str) or not storno.cancellation_ref.strip():
@@ -1599,6 +1630,10 @@ class PilotLedgerBridge:
             )
         if cancelled_us < int(t1["accepted_us"]):
             raise StornoConfirmationError("cancelled_us cannot precede Leg 1 accepted_us")
+        if refunded_us < int(t1["accepted_us"]):
+            raise StornoConfirmationError("refunded_us cannot precede Leg 1 accepted_us")
+        # Clamp wallet clock skew (confirmed_at < cancelled_at) so confirmed storno never leaves Leg 1 OPEN
+        refunded_us = max(refunded_us, cancelled_us)
         account_id = str(t1["account"])
 
         # Step 1: decision(result='cancelled') backed by provider cancellation receipt

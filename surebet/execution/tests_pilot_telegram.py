@@ -451,6 +451,61 @@ class PilotTelegramNotifierTests(unittest.TestCase):
         self.assertIn("<code>UNCERTAIN</code>", res_st.text)
         self.assertNotIn("_StornoEnum", res_st.text)
 
+    def test_ag_review_p1_3_dual_ticket_stop_and_p1_4_jwt_html_input_redaction(self) -> None:
+        """AG-REVIEW (#41) P1-3 (both Ticket IDs + bookmaker labels) & P1-4 (raw JWT + HTML data-test/data-atid inputs)."""
+        sent: list[str] = []
+        n = PilotTelegramNotifier(transport=lambda t: (sent.append(t), True)[1], clock=lambda: NOW)
+
+        # P1-3a: LEG2_UNHEDGED_PARTIAL with BOTH FortunaSK and NikeSK Ticket IDs clearly labeled
+        r_unh = n.notify_anomaly_stop(
+            "LEG2_UNHEDGED_PARTIAL",
+            "Niké skrátila vklad na 3 € — otvorená nezaistená pozícia",
+            bookmaker="FortunaSK",
+            ticket_id="FT-UNH-101",
+            secondary_bookmaker="NikeSK",
+            secondary_ticket_id="NK-UNH-202",
+            match="Slovan – Trnava",
+            audit_attempt_id="att-unh-1",
+            remaining_storno_minutes=Decimal("8.5"),
+        )
+        self.assertTrue(r_unh.ok)
+        for must in (
+            "Fortuna × Niké",
+            "Tiket ID (Fortuna):</b> <code>FT-UNH-101</code>",
+            "Tiket ID (Niké):</b> <code>NK-UNH-202</code>",
+            "8.5 min",
+            "att-unh-1",
+        ):
+            self.assertIn(must, r_unh.text)
+
+        # P1-3b: LEG2_UNCERTAIN with Fortuna Ticket ID known and NikeSK Ticket ID unknown
+        r_unc = n.notify_anomaly_stop(
+            "LEG2_SUBMIT_UNCERTAIN",
+            "Timeout po kliknutí na Niké",
+            bookmaker="FortunaSK",
+            ticket_id="FT-UNC-303",
+            secondary_bookmaker="NikeSK",
+            secondary_ticket_id=None,
+            audit_attempt_id="att-unc-2",
+        )
+        self.assertTrue(r_unc.ok)
+        self.assertIn("Tiket ID (Fortuna):</b> <code>FT-UNC-303</code>", r_unc.text)
+        self.assertIn("Tiket ID (Niké):</b> neznáme", r_unc.text)
+
+        # P1-4: Raw JWT + HTML data-test / data-atid secret <input> values MUST be redacted
+        fake_jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwidXNlciI6ImFsaWNlIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+        dirty = (
+            f"Raw JWT {fake_jwt} "
+            '<input data-test="password-input" value="MyTopSecret123"> '
+            '<input data-atid="login-token" value="LoginTok999"> '
+            "<input value='CsrfSecret777' data-testid='csrf-field'> "
+            '<input type="password" value="Hunter2Pass">'
+        )
+        san = sanitize_telegram_text(dirty, max_len=600)
+        for leaked in (fake_jwt, "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c", "MyTopSecret123", "LoginTok999", "CsrfSecret777", "Hunter2Pass"):
+            self.assertNotIn(leaked, san, f"Leaked {leaked!r} in {san!r}")
+        self.assertIn("[REDACTED]", san)
+
 
 if __name__ == "__main__":
     unittest.main()
