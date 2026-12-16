@@ -27,12 +27,19 @@ from typing import Any
 
 from .pilot_contracts import (
     PILOT_BOOKMAKERS,
+    PILOT_DEFAULT_KEEPALIVE_INTERVAL_SEC,
     PILOT_HARD_DAILY_LIMIT,
     PILOT_HARD_MAX_STAKE_EUR,
+    PILOT_KEEPALIVE_STAGGER_SEC,
+    PILOT_KEEPALIVE_STATUSES,
     PILOT_LEG1_BOOKMAKER,
     PILOT_LEG2_BOOKMAKER,
+    PILOT_MAX_KEEPALIVE_INTERVAL_SEC,
+    PILOT_MIN_KEEPALIVE_INTERVAL_SEC,
     PILOT_MIN_STAKE_EUR,
     PILOT_MODE_LABELS_SK,
+    PILOT_RELOGIN_COOLDOWN_SEC,
+    PILOT_RELOGIN_STATUSES,
     PILOT_STATUS_SCHEMA,
     PILOT_TIMEZONE,
     PilotAnomalyCode,
@@ -65,6 +72,9 @@ _ALLOWED_CONFIG_FIELDS: frozenset[str] = frozenset(
         "max_stake_eur",
         "acknowledge_halt",
         "acknowledge_reason",
+        "auto_keepalive_enabled",
+        "auto_relogin_enabled",
+        "keepalive_interval_sec",
     }
 )
 _CONFIG_MODES: frozenset[str] = frozenset({PilotMode.OFF.value, PilotMode.DRY_RUN.value, PilotMode.LIVE.value})
@@ -86,6 +96,9 @@ _PILOT_DDL: tuple[str, ...] = (
         halted_at REAL,
         halted_attempt_id TEXT,
         active_attempt_id TEXT,
+        auto_keepalive_enabled INTEGER NOT NULL DEFAULT 1 CHECK (auto_keepalive_enabled IN (0, 1)),
+        auto_relogin_enabled INTEGER NOT NULL DEFAULT 0 CHECK (auto_relogin_enabled IN (0, 1)),
+        keepalive_interval_sec INTEGER NOT NULL DEFAULT 1200 CHECK (keepalive_interval_sec BETWEEN 300 AND 3600),
         updated_at REAL NOT NULL
     ) STRICT""",
     """CREATE TABLE IF NOT EXISTS pilot_sessions (
@@ -105,6 +118,14 @@ _PILOT_DDL: tuple[str, ...] = (
         vnc_url TEXT,
         vnc_ssh_tunnel_cmd TEXT,
         vnc_idle_timeout_sec INTEGER CHECK (vnc_idle_timeout_sec IS NULL OR (vnc_idle_timeout_sec BETWEEN 30 AND 3600)),
+        last_keepalive_at REAL,
+        keepalive_status TEXT NOT NULL DEFAULT 'idle',
+        keepalive_reason TEXT,
+        auto_relogin_status TEXT NOT NULL DEFAULT 'idle',
+        auto_relogin_reason TEXT,
+        auto_relogin_attempted_at REAL,
+        auto_relogin_cooldown_until REAL,
+        manual_vnc_required INTEGER NOT NULL DEFAULT 0 CHECK (manual_vnc_required IN (0, 1)),
         detail TEXT NOT NULL,
         updated_at REAL NOT NULL
     ) STRICT""",
@@ -188,6 +209,9 @@ class PilotConfigState:
     halted_attempt_id: str | None
     active_attempt_id: str | None
     updated_at: float
+    auto_keepalive_enabled: bool = True
+    auto_relogin_enabled: bool = False
+    keepalive_interval_sec: int = PILOT_DEFAULT_KEEPALIVE_INTERVAL_SEC
 
 
 def _ensure_private_path(db_path: Path) -> None:
@@ -285,7 +309,20 @@ class PilotStore:
                 for stmt in _PILOT_DDL:
                     self._conn.execute(stmt)
 
-                # Forward-compatible migration for existing pilot_sessions tables missing VNC persistence columns
+                # Forward-compatible migration for existing pilot_config tables missing R22 session resilience columns
+                cfg_cols = {
+                    str(r["name"])
+                    for r in self._conn.execute("PRAGMA table_info(pilot_config)").fetchall()
+                }
+                for col_name, col_ddl in (
+                    ("auto_keepalive_enabled", "INTEGER NOT NULL DEFAULT 1"),
+                    ("auto_relogin_enabled", "INTEGER NOT NULL DEFAULT 0"),
+                    ("keepalive_interval_sec", f"INTEGER NOT NULL DEFAULT {PILOT_DEFAULT_KEEPALIVE_INTERVAL_SEC}"),
+                ):
+                    if col_name not in cfg_cols:
+                        self._conn.execute(f"ALTER TABLE pilot_config ADD COLUMN {col_name} {col_ddl}")
+
+                # Forward-compatible migration for existing pilot_sessions tables missing VNC / R22 keepalive columns
                 sess_cols = {
                     str(r["name"])
                     for r in self._conn.execute("PRAGMA table_info(pilot_sessions)").fetchall()
@@ -296,6 +333,14 @@ class PilotStore:
                     ("vnc_url", "TEXT"),
                     ("vnc_ssh_tunnel_cmd", "TEXT"),
                     ("vnc_idle_timeout_sec", "INTEGER"),
+                    ("last_keepalive_at", "REAL"),
+                    ("keepalive_status", "TEXT NOT NULL DEFAULT 'idle'"),
+                    ("keepalive_reason", "TEXT"),
+                    ("auto_relogin_status", "TEXT NOT NULL DEFAULT 'idle'"),
+                    ("auto_relogin_reason", "TEXT"),
+                    ("auto_relogin_attempted_at", "REAL"),
+                    ("auto_relogin_cooldown_until", "REAL"),
+                    ("manual_vnc_required", "INTEGER NOT NULL DEFAULT 0"),
                 ):
                     if col_name not in sess_cols:
                         self._conn.execute(f"ALTER TABLE pilot_sessions ADD COLUMN {col_name} {col_ddl}")
@@ -305,9 +350,10 @@ class PilotStore:
                     self._conn.execute(
                         "INSERT INTO pilot_config("
                         "id, live_enabled, dry_run, allow_unverified_pilot, max_stake_eur, daily_limit, "
-                        "halted, halted_code, halted_reason, halted_at, halted_attempt_id, active_attempt_id, updated_at"
-                        ") VALUES (1, 0, 0, 0, ?, ?, 0, NULL, NULL, NULL, NULL, NULL, ?)",
-                        (PILOT_HARD_MAX_STAKE_EUR, PILOT_HARD_DAILY_LIMIT, now),
+                        "halted, halted_code, halted_reason, halted_at, halted_attempt_id, active_attempt_id, "
+                        "auto_keepalive_enabled, auto_relogin_enabled, keepalive_interval_sec, updated_at"
+                        ") VALUES (1, 0, 0, 0, ?, ?, 0, NULL, NULL, NULL, NULL, NULL, 1, 0, ?, ?)",
+                        (PILOT_HARD_MAX_STAKE_EUR, PILOT_HARD_DAILY_LIMIT, PILOT_DEFAULT_KEEPALIVE_INTERVAL_SEC, now),
                     )
                     self._append_event_tx("store_initialized", now, {"max_stake_eur": PILOT_HARD_MAX_STAKE_EUR})
                 elif reset_live_on_boot and int(cfg_row["live_enabled"]) != 0:
@@ -383,6 +429,9 @@ class PilotStore:
             halted_attempt_id=row["halted_attempt_id"],
             active_attempt_id=row["active_attempt_id"],
             updated_at=float(row["updated_at"]),
+            auto_keepalive_enabled=bool(row["auto_keepalive_enabled"]),
+            auto_relogin_enabled=bool(row["auto_relogin_enabled"]),
+            keepalive_interval_sec=int(row["keepalive_interval_sec"]),
         )
 
     def get_config(self) -> PilotConfigState:
@@ -413,6 +462,14 @@ class PilotStore:
             vnc_ssh_tunnel_cmd=row["vnc_ssh_tunnel_cmd"],
             vnc_idle_timeout_sec=row["vnc_idle_timeout_sec"],
             detail=row["detail"] or "",
+            last_keepalive_at=row["last_keepalive_at"],
+            keepalive_status=row["keepalive_status"] or "idle",
+            keepalive_reason=row["keepalive_reason"],
+            auto_relogin_status=row["auto_relogin_status"] or "idle",
+            auto_relogin_reason=row["auto_relogin_reason"],
+            auto_relogin_attempted_at=row["auto_relogin_attempted_at"],
+            auto_relogin_cooldown_until=row["auto_relogin_cooldown_until"],
+            manual_vnc_required=bool(row["manual_vnc_required"]),
         )
 
     def get_session(self, bookmaker: str) -> SessionHealthResult:
@@ -535,6 +592,11 @@ class PilotStore:
                 "dry_run": cfg.dry_run and (not cfg.halted),
                 "master_env_live_allowed": master_env_ok,
                 "allow_unverified_pilot": cfg.allow_unverified_pilot,
+                "auto_keepalive_enabled": cfg.auto_keepalive_enabled,
+                "auto_relogin_enabled": cfg.auto_relogin_enabled,
+                "keepalive_interval_sec": cfg.keepalive_interval_sec,
+                "keepalive_stagger_sec": PILOT_KEEPALIVE_STAGGER_SEC,
+                "relogin_cooldown_sec": PILOT_RELOGIN_COOLDOWN_SEC,
                 "halted": cfg.halted,
                 "halted_code": cfg.halted_code,
                 "halted_reason": cfg.halted_reason,
@@ -555,7 +617,7 @@ class PilotStore:
                 "can_enable_live": len(blockers) == 0,
                 "enable_live_blockers": blockers,
                 "vnc_active_bookmaker": vnc_active_bm,
-                "sessions": {bm: sessions[bm].to_api_dict() for bm in PILOT_BOOKMAKERS},
+                "sessions": {bm: sessions[bm].to_api_dict(now_ts=now) for bm in PILOT_BOOKMAKERS},
                 "recent_audit_count": int(recent_audit_count),
                 "last_skip": recent_skips[0] if recent_skips else None,
                 "recent_skips": recent_skips,
@@ -609,7 +671,14 @@ class PilotStore:
                 )
             req_mode = raw_m
 
-        for bfield in ("live_enabled", "dry_run", "allow_unverified_pilot", "acknowledge_halt"):
+        for bfield in (
+            "live_enabled",
+            "dry_run",
+            "allow_unverified_pilot",
+            "acknowledge_halt",
+            "auto_keepalive_enabled",
+            "auto_relogin_enabled",
+        ):
             if bfield in patch and type(patch[bfield]) is not bool:
                 raise PilotValidationError(
                     "invalid_field",
@@ -621,7 +690,25 @@ class PilotStore:
         req_dry: bool | None = patch.get("dry_run")
         req_unver: bool | None = patch.get("allow_unverified_pilot")
         req_ack: bool | None = patch.get("acknowledge_halt")
+        req_keepalive: bool | None = patch.get("auto_keepalive_enabled")
+        req_relogin: bool | None = patch.get("auto_relogin_enabled")
         req_ack_reason: str | None = None
+
+        req_ka_interval: int | None = None
+        if "keepalive_interval_sec" in patch:
+            raw_ka = patch["keepalive_interval_sec"]
+            if (
+                isinstance(raw_ka, bool)
+                or not isinstance(raw_ka, int)
+                or raw_ka < PILOT_MIN_KEEPALIVE_INTERVAL_SEC
+                or raw_ka > PILOT_MAX_KEEPALIVE_INTERVAL_SEC
+            ):
+                raise PilotValidationError(
+                    "invalid_field",
+                    f"keepalive_interval_sec must be an integer in {PILOT_MIN_KEEPALIVE_INTERVAL_SEC}..{PILOT_MAX_KEEPALIVE_INTERVAL_SEC}",
+                    extra={"fields": ["keepalive_interval_sec"]},
+                )
+            req_ka_interval = raw_ka
 
         if "acknowledge_reason" in patch:
             if req_ack is not True:
@@ -696,6 +783,9 @@ class PilotStore:
                 new_dry = cfg.dry_run
                 new_unver = cfg.allow_unverified_pilot if req_unver is None else req_unver
                 new_max_stake = cfg.max_stake_eur if req_max_stake is None else req_max_stake
+                new_keepalive = cfg.auto_keepalive_enabled if req_keepalive is None else req_keepalive
+                new_relogin = cfg.auto_relogin_enabled if req_relogin is None else req_relogin
+                new_ka_interval = cfg.keepalive_interval_sec if req_ka_interval is None else req_ka_interval
 
                 if req_ack is True:
                     new_halted = False
@@ -763,6 +853,7 @@ class PilotStore:
                     "UPDATE pilot_config SET "
                     "live_enabled = ?, dry_run = ?, allow_unverified_pilot = ?, max_stake_eur = ?, "
                     "halted = ?, halted_code = ?, halted_reason = ?, halted_at = ?, halted_attempt_id = ?, "
+                    "auto_keepalive_enabled = ?, auto_relogin_enabled = ?, keepalive_interval_sec = ?, "
                     "updated_at = ? WHERE id = 1",
                     (
                         int(new_live),
@@ -774,6 +865,9 @@ class PilotStore:
                         new_halted_reason,
                         new_halted_at,
                         new_halted_attempt_id,
+                        int(new_keepalive),
+                        int(new_relogin),
+                        new_ka_interval,
                         now,
                     ),
                 )
@@ -786,6 +880,9 @@ class PilotStore:
                         "allow_unverified_pilot": new_unver,
                         "max_stake_eur": new_max_stake,
                         "halted": new_halted,
+                        "auto_keepalive_enabled": new_keepalive,
+                        "auto_relogin_enabled": new_relogin,
+                        "keepalive_interval_sec": new_ka_interval,
                         "acknowledge_halt": bool(req_ack),
                         "acknowledge_reason": req_ack_reason,
                     },
@@ -896,11 +993,29 @@ class PilotStore:
         with self._lock:
             now = self._now(now_ts)
             explicit_clear_last_login = False
+            explicit_keys: set[str] = set()
             if isinstance(snapshot, SessionHealthResult):
                 if snapshot.bookmaker != bm:
                     raise PilotValidationError("invalid_bookmaker", "SessionHealthResult bookmaker mismatch")
                 sess = snapshot
+                if sess.last_keepalive_at is not None:
+                    explicit_keys.add("last_keepalive_at")
+                if sess.keepalive_status != "idle":
+                    explicit_keys.add("keepalive_status")
+                if sess.keepalive_reason is not None:
+                    explicit_keys.add("keepalive_reason")
+                if sess.auto_relogin_status != "idle":
+                    explicit_keys.add("auto_relogin_status")
+                if sess.auto_relogin_reason is not None:
+                    explicit_keys.add("auto_relogin_reason")
+                if sess.auto_relogin_attempted_at is not None:
+                    explicit_keys.add("auto_relogin_attempted_at")
+                if sess.auto_relogin_cooldown_until is not None:
+                    explicit_keys.add("auto_relogin_cooldown_until")
+                if sess.manual_vnc_required:
+                    explicit_keys.add("manual_vnc_required")
             elif isinstance(snapshot, Mapping):
+                explicit_keys = set(snapshot.keys())
                 raw_st_val = snapshot.get("status", "logged_out")
                 if isinstance(raw_st_val, Enum):
                     raw_st_val = raw_st_val.value
@@ -978,6 +1093,16 @@ class PilotStore:
                 vnc_bind_val = str(raw_vnc_bind).strip() if (login_active and isinstance(raw_vnc_bind, str) and raw_vnc_bind.strip()) else None
                 vnc_url_val = str(raw_vnc_url).strip() if (login_active and isinstance(raw_vnc_url, str) and raw_vnc_url.strip()) else None
                 vnc_ssh_val = str(raw_vnc_ssh).strip() if (login_active and isinstance(raw_vnc_ssh, str) and raw_vnc_ssh.strip()) else None
+                ka_ts = parse_timestamp_float(snapshot.get("last_keepalive_at"))
+                ka_st_raw = str(snapshot.get("keepalive_status") or "idle").strip().lower()
+                ka_st = ka_st_raw if ka_st_raw in PILOT_KEEPALIVE_STATUSES else "idle"
+                ka_reason = str(snapshot["keepalive_reason"]) if snapshot.get("keepalive_reason") is not None else None
+                ar_st_raw = str(snapshot.get("auto_relogin_status") or "idle").strip().lower()
+                ar_st = ar_st_raw if ar_st_raw in PILOT_RELOGIN_STATUSES else "idle"
+                ar_reason = str(snapshot["auto_relogin_reason"]) if snapshot.get("auto_relogin_reason") is not None else None
+                ar_att_ts = parse_timestamp_float(snapshot.get("auto_relogin_attempted_at"))
+                ar_cd_ts = parse_timestamp_float(snapshot.get("auto_relogin_cooldown_until"))
+                manual_vnc_val = bool(snapshot.get("manual_vnc_required", False))
                 sess = SessionHealthResult(
                     bookmaker=bm,
                     status=st_enum,
@@ -996,6 +1121,14 @@ class PilotStore:
                     vnc_idle_timeout_sec=vnc_idle_val,
                     profile_exists=profile_exists,
                     detail=str(snapshot.get("detail", snapshot.get("reason", "")) or ""),
+                    last_keepalive_at=ka_ts,
+                    keepalive_status=ka_st,
+                    keepalive_reason=ka_reason,
+                    auto_relogin_status=ar_st,
+                    auto_relogin_reason=ar_reason,
+                    auto_relogin_attempted_at=ar_att_ts,
+                    auto_relogin_cooldown_until=ar_cd_ts,
+                    manual_vnc_required=manual_vnc_val,
                 )
             else:
                 raise PilotValidationError("invalid_field", "snapshot must be SessionHealthResult or mapping")
@@ -1026,12 +1159,62 @@ class PilotStore:
                 eff_vnc_ssh = sess.vnc_ssh_tunnel_cmd if sess.login_active else None
                 eff_vnc_idle = sess.vnc_idle_timeout_sec if sess.login_active else None
 
+                is_explicit_logout = sess.status == PilotSessionStatus.LOGGED_OUT and sess.detail == "logout"
+                if is_explicit_logout:
+                    eff_last_ka = None
+                    eff_ka_status = "idle"
+                    eff_ka_reason = None
+                    eff_ar_status = "idle"
+                    eff_ar_reason = None
+                    eff_ar_attempted = None
+                    eff_ar_cooldown = None
+                    eff_manual_vnc = False
+                else:
+                    eff_last_ka = sess.last_keepalive_at if "last_keepalive_at" in explicit_keys else prev.last_keepalive_at
+                    eff_ka_status = sess.keepalive_status if "keepalive_status" in explicit_keys else prev.keepalive_status
+                    eff_ka_reason = sess.keepalive_reason if "keepalive_reason" in explicit_keys else prev.keepalive_reason
+                    eff_ar_status = sess.auto_relogin_status if "auto_relogin_status" in explicit_keys else prev.auto_relogin_status
+                    eff_ar_reason = sess.auto_relogin_reason if "auto_relogin_reason" in explicit_keys else prev.auto_relogin_reason
+                    eff_ar_attempted = (
+                        sess.auto_relogin_attempted_at
+                        if "auto_relogin_attempted_at" in explicit_keys
+                        else prev.auto_relogin_attempted_at
+                    )
+                    eff_ar_cooldown = (
+                        sess.auto_relogin_cooldown_until
+                        if "auto_relogin_cooldown_until" in explicit_keys
+                        else prev.auto_relogin_cooldown_until
+                    )
+                    eff_manual_vnc = (
+                        sess.manual_vnc_required
+                        if "manual_vnc_required" in explicit_keys
+                        else prev.manual_vnc_required
+                    )
+                    # Confirmed logged_in (manual VNC check, keepalive, or successful auto-relogin)
+                    # automatically clears manual_vnc_required and stale anti-lockout cooldown.
+                    if sess.logged_in:
+                        eff_manual_vnc = False
+                        eff_ar_cooldown = None
+                        if "auto_relogin_status" not in explicit_keys and eff_ar_status in (
+                            "manual_vnc_required",
+                            "failed",
+                            "cooldown",
+                        ):
+                            eff_ar_status = "idle"
+                            eff_ar_reason = None
+                        if "keepalive_status" not in explicit_keys and eff_ka_status in ("relogin_failed", "logged_out"):
+                            eff_ka_status = "idle"
+                            eff_ka_reason = None
+
                 self._conn.execute(
                     "UPDATE pilot_sessions SET "
                     "status = ?, logged_in = ?, needs_attention = ?, attention_reason = ?, "
                     "balance_minor = ?, currency = 'EUR', last_checked_at = ?, last_login_at = ?, "
                     "login_active = ?, vnc_started_at = ?, vnc_bind = ?, vnc_port = ?, "
-                    "vnc_url = ?, vnc_ssh_tunnel_cmd = ?, vnc_idle_timeout_sec = ?, detail = ?, updated_at = ? "
+                    "vnc_url = ?, vnc_ssh_tunnel_cmd = ?, vnc_idle_timeout_sec = ?, "
+                    "last_keepalive_at = ?, keepalive_status = ?, keepalive_reason = ?, "
+                    "auto_relogin_status = ?, auto_relogin_reason = ?, auto_relogin_attempted_at = ?, "
+                    "auto_relogin_cooldown_until = ?, manual_vnc_required = ?, detail = ?, updated_at = ? "
                     "WHERE bookmaker = ?",
                     (
                         sess.status.value,
@@ -1048,6 +1231,14 @@ class PilotStore:
                         eff_vnc_url,
                         eff_vnc_ssh,
                         eff_vnc_idle,
+                        eff_last_ka,
+                        eff_ka_status,
+                        eff_ka_reason,
+                        eff_ar_status,
+                        eff_ar_reason,
+                        eff_ar_attempted,
+                        eff_ar_cooldown,
+                        int(eff_manual_vnc),
                         sess.detail,
                         now,
                         bm,
@@ -1085,6 +1276,122 @@ class PilotStore:
                     self._conn.execute("ROLLBACK")
                 raise
 
+            return (self._read_session_tx(bm), halt_triggered)
+
+    def record_keepalive_defer(
+        self,
+        bookmaker: str,
+        *,
+        status: str,
+        reason: str | None = None,
+        now_ts: float | None = None,
+    ) -> SessionHealthResult:
+        """Record a clean non-halting keep-alive skip (CPU PSI / MemAvailable / busy lock).
+
+        NEVER overwrites ``logged_in``, ``last_checked_at``, ``balance_minor``, or ``halted``.
+        """
+        bm = validate_pilot_bookmaker(bookmaker)
+        st_clean = str(status or "deferred_busy").strip().lower()
+        if st_clean not in ("deferred_cpu_psi", "deferred_busy", "error"):
+            st_clean = "deferred_busy"
+        clean_reason = sanitize_pilot_text(str(reason or st_clean))[:256]
+        with self._lock:
+            now = self._now(now_ts)
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute(
+                    "UPDATE pilot_sessions SET keepalive_status = ?, keepalive_reason = ?, updated_at = ? "
+                    "WHERE bookmaker = ?",
+                    (st_clean, clean_reason, now, bm),
+                )
+                self._conn.execute("COMMIT")
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
+            return self._read_session_tx(bm)
+
+    def record_relogin_failure(
+        self,
+        bookmaker: str,
+        *,
+        reason: str,
+        attempted_at: float | None = None,
+        cooldown_sec: int = PILOT_RELOGIN_COOLDOWN_SEC,
+        auto_relogin_attempted: bool = True,
+        now_ts: float | None = None,
+    ) -> tuple[SessionHealthResult, bool]:
+        """Atomically latch durable cooldown + ``manual_vnc_required`` + HALT if live pilot armed."""
+        bm = validate_pilot_bookmaker(bookmaker)
+        clean_reason = sanitize_pilot_text(str(reason or "login_failed").strip())[:256] or "login_failed"
+        eff_cd_sec = max(PILOT_RELOGIN_COOLDOWN_SEC, int(cooldown_sec))
+        with self._lock:
+            now = self._now(now_ts)
+            att_ts = require_finite_ts(attempted_at, "attempted_at") if attempted_at is not None else now
+            cooldown_until = now + float(eff_cd_sec)
+            halt_triggered = False
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                prev = self._read_session_tx(bm)
+                cfg = self._read_config_tx()
+                eff_attempted = att_ts if auto_relogin_attempted else prev.auto_relogin_attempted_at
+                self._conn.execute(
+                    "UPDATE pilot_sessions SET "
+                    "status = 'needs_attention', logged_in = 0, needs_attention = 1, attention_reason = ?, "
+                    "balance_minor = NULL, last_checked_at = ?, "
+                    "keepalive_status = 'relogin_failed', keepalive_reason = ?, "
+                    "auto_relogin_status = 'manual_vnc_required', auto_relogin_reason = ?, "
+                    "auto_relogin_attempted_at = ?, auto_relogin_cooldown_until = ?, "
+                    "manual_vnc_required = 1, detail = ?, updated_at = ? "
+                    "WHERE bookmaker = ?",
+                    (
+                        clean_reason,
+                        now,
+                        clean_reason,
+                        clean_reason,
+                        eff_attempted,
+                        cooldown_until,
+                        clean_reason,
+                        now,
+                        bm,
+                    ),
+                )
+                self._append_event_tx(
+                    "session_manual_vnc_required",
+                    now,
+                    {
+                        "bookmaker": bm,
+                        "reason": clean_reason,
+                        "auto_relogin_attempted": bool(auto_relogin_attempted),
+                        "cooldown_sec": eff_cd_sec,
+                    },
+                )
+                if cfg.live_enabled:
+                    halt_triggered = True
+                    low_r = clean_reason.lower()
+                    if any(tok in low_r for tok in ("2fa", "captcha", "otp", "sms")):
+                        anom = PilotAnomalyCode.CHALLENGE_2FA_CAPTCHA.value
+                    elif any(tok in low_r for tok in ("waf", "403", "429", "cloudflare")):
+                        anom = PilotAnomalyCode.ACCESS_DENIED_WAF.value
+                    else:
+                        anom = PilotAnomalyCode.LOGGED_OUT.value
+                    hreason = f"Manual VNC login required on {bm}: {clean_reason}"
+                    self._conn.execute(
+                        "UPDATE pilot_config SET "
+                        "live_enabled = 0, dry_run = 0, halted = 1, "
+                        "halted_code = ?, halted_reason = ?, halted_at = ?, updated_at = ? WHERE id = 1",
+                        (anom, sanitize_pilot_text(hreason)[:512], now, now),
+                    )
+                    self._append_event_tx(
+                        "session_relogin_failed_halt",
+                        now,
+                        {"bookmaker": bm, "code": anom, "reason": clean_reason},
+                    )
+                self._conn.execute("COMMIT")
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
             return (self._read_session_tx(bm), halt_triggered)
 
     # ------------------------------------------------------------------

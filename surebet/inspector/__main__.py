@@ -93,10 +93,11 @@ def _setup_bettracker(args, routes, operator_origin, host, log, arb):
 class _PilotRuntimeHandle:
     """Backwards-compatible handle returned by `_setup_pilot` (supports `.close()` and `PilotStore` delegation)."""
 
-    def __init__(self, *, store, journal=None, dispatcher=None, engine=None, arb=None) -> None:
+    def __init__(self, *, store, journal=None, dispatcher=None, session_keeper=None, engine=None, arb=None) -> None:
         self.store = store
         self.journal = journal
         self.dispatcher = dispatcher
+        self.session_keeper = session_keeper
         self.engine = engine
         self._arb = arb
 
@@ -104,6 +105,12 @@ class _PilotRuntimeHandle:
         return getattr(self.store, name)
 
     def close(self) -> None:
+        if self.session_keeper is not None:
+            try:
+                self.session_keeper.stop(timeout=5.0)
+            except Exception:
+                pass
+            self.session_keeper = None
         if self.dispatcher is not None:
             try:
                 if self._arb is not None and getattr(self._arb, "pilot_dispatcher", None) is self.dispatcher:
@@ -170,7 +177,10 @@ def _setup_pilot(args, routes, operator_origin, host, log, bettracker_enabled, b
     store = None
     journal = None
     dispatcher = None
+    session_keeper = None
     try:
+        import threading as _threading
+
         from ..execution.journal import ExecutionJournal
         from ..execution.pilot_engine import PilotEngine
         from ..execution.pilot_exec_bridge import (
@@ -179,6 +189,7 @@ def _setup_pilot(args, routes, operator_origin, host, log, bettracker_enabled, b
             UnixSocketExecAuditStore,
             UnixSocketExecClient,
         )
+        from ..execution.pilot_session_keeper import PilotSessionKeeper
         from ..execution.pilot_store import PilotStore
         from .pilot_routes import UnixSocketAuditReader, UnixSocketSessionBridge, register_pilot_routes
 
@@ -231,6 +242,15 @@ def _setup_pilot(args, routes, operator_origin, host, log, bettracker_enabled, b
         except Exception as tg_exc:
             log.warning("Pilot Telegram notifikátor nedostupný (%s)", type(tg_exc).__name__)
 
+        session_lock = _threading.Lock()
+        if bridge is not None:
+            session_keeper = PilotSessionKeeper(
+                store,
+                bridge,
+                telegram_notifier=pilot_tg,
+                session_lock=session_lock,
+            )
+
         engine = PilotEngine(
             store=store,
             journal=journal,
@@ -239,6 +259,7 @@ def _setup_pilot(args, routes, operator_origin, host, log, bettracker_enabled, b
             nike_adapter=nike_adapter,
             ledger_bridge=ledger_bridge,
             telegram_notifier=pilot_tg,
+            session_keeper=session_keeper,
         )
         register_pilot_routes(
             routes,
@@ -246,16 +267,25 @@ def _setup_pilot(args, routes, operator_origin, host, log, bettracker_enabled, b
             operator_origin,
             bt_auth,
             session_bridge=bridge,
+            session_keeper=session_keeper,
+            session_lock=session_lock,
             audit_reader=audit_reader,
             telegram_notifier=pilot_tg,
             exec_client=exec_client,
         )
+        if session_keeper is not None:
+            session_keeper.start()
         if exec_client is not None and arb is not None:
             dispatcher = PilotArbDispatcher(engine)
             dispatcher.start()
             arb.pilot_dispatcher = dispatcher
     except Exception as e:
         log.warning("Pilot API nedostupné (%s)", type(e).__name__)
+        if session_keeper is not None:
+            try:
+                session_keeper.stop()
+            except Exception:
+                pass
         if dispatcher is not None:
             try:
                 dispatcher.stop()
@@ -273,11 +303,19 @@ def _setup_pilot(args, routes, operator_origin, host, log, bettracker_enabled, b
                 pass
         return None
     log.info(
-        "Pilot API: registrované (live_enabled=False pri štarte; exec_broker=%s; dispatcher=%s)",
+        "Pilot API: registrované (live_enabled=False pri štarte; exec_broker=%s; dispatcher=%s; keeper=%s)",
         "zapnutý" if pilot_exec_sock else "vypnutý",
         "aktívny" if dispatcher is not None else "vypnutý",
+        "aktívny" if session_keeper is not None else "vypnutý",
     )
-    return _PilotRuntimeHandle(store=store, journal=journal, dispatcher=dispatcher, engine=engine, arb=arb)
+    return _PilotRuntimeHandle(
+        store=store,
+        journal=journal,
+        dispatcher=dispatcher,
+        session_keeper=session_keeper,
+        engine=engine,
+        arb=arb,
+    )
 
 
 

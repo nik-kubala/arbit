@@ -55,6 +55,18 @@ PREFIX_SLASH = "/api/pilot/"
 ALLOWED_BOOKMAKERS: tuple[str, str] = ("FortunaSK", "NikeSK")
 ALLOWED_BOOKMAKER_SET: frozenset[str] = frozenset(ALLOWED_BOOKMAKERS)
 ALLOWED_SESSION_ACTIONS: frozenset[str] = frozenset(("login-start", "login-stop", "check", "logout"))
+ALLOWED_BRIDGE_SESSION_ACTIONS: frozenset[str] = frozenset(
+    ("login-start", "login-stop", "check", "logout", "keepalive", "relogin")
+)
+KEEPALIVE_STATUSES: frozenset[str] = frozenset(
+    ("idle", "ok", "deferred_cpu_psi", "deferred_busy", "logged_out", "relogin_ok", "relogin_failed", "error")
+)
+AUTO_RELOGIN_STATUSES: frozenset[str] = frozenset(("idle", "ok", "failed", "manual_vnc_required", "cooldown"))
+DEFAULT_KEEPALIVE_INTERVAL_SEC: int = 1200
+MIN_KEEPALIVE_INTERVAL_SEC: int = 300
+MAX_KEEPALIVE_INTERVAL_SEC: int = 3600
+DEFAULT_KEEPALIVE_STAGGER_SEC: int = 25
+DEFAULT_RELOGIN_COOLDOWN_SEC: int = 1200
 
 PILOT_MODES: frozenset[str] = frozenset(("off", "dry_run", "live", "halted"))
 CONFIG_MODES: frozenset[str] = frozenset(("off", "dry_run", "live"))
@@ -131,12 +143,16 @@ _CONFIG_ALLOWED_KEYS: frozenset[str] = frozenset(
         "allow_unverified_pilot",
         "acknowledge_halt",
         "acknowledge_reason",
+        "auto_keepalive_enabled",
+        "auto_relogin_enabled",
+        "keepalive_interval_sec",
     )
 )
 _IMMUTABLE_CAP_KEYS: frozenset[str] = frozenset(
     ("daily_limit", "hard_max_stake_eur", "allowed_pair", "leg_order", "whole_euro_only")
 )
 _STOP_ALLOWED_KEYS: frozenset[str] = frozenset(("reason",))
+_KEEPALIVE_ALLOWED_KEYS: frozenset[str] = frozenset(("bookmaker",))
 
 _ATTEMPT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{1,127}$")
 _SCREENSHOT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}\.png$")
@@ -663,6 +679,15 @@ def _default_session_obj(bookmaker: str) -> dict[str, Any]:
         "last_checked_at": None,
         "last_login_at": None,
         "login_active": False,
+        "last_keepalive_at": None,
+        "keepalive_status": "idle",
+        "keepalive_reason": None,
+        "auto_relogin_status": "idle",
+        "auto_relogin_reason": None,
+        "auto_relogin_attempted_at": None,
+        "auto_relogin_cooldown_until": None,
+        "auto_relogin_cooldown_remaining_sec": 0,
+        "manual_vnc_required": False,
         "vnc": normalize_vnc_info(None, active=False),
     }
 
@@ -869,6 +894,19 @@ def _normalize_session_snapshot(bookmaker: str, raw: Any) -> dict[str, Any]:
         vnc = normalize_vnc_info(None, active=False)
 
     attn = raw.get("attention_reason")
+    ka_st_raw = _enum_str(raw.get("keepalive_status")).strip().lower()
+    ka_st = ka_st_raw if ka_st_raw in KEEPALIVE_STATUSES else "idle"
+    ka_reason_raw = raw.get("keepalive_reason")
+    ar_st_raw = _enum_str(raw.get("auto_relogin_status")).strip().lower()
+    ar_st = ar_st_raw if ar_st_raw in AUTO_RELOGIN_STATUSES else "idle"
+    ar_reason_raw = raw.get("auto_relogin_reason")
+    cooldown_until = _parse_timestamp(raw.get("auto_relogin_cooldown_until"))
+    raw_cd_rem = raw.get("auto_relogin_cooldown_remaining_sec")
+    cd_rem = (
+        raw_cd_rem
+        if isinstance(raw_cd_rem, int) and not isinstance(raw_cd_rem, bool) and raw_cd_rem >= 0
+        else 0
+    )
     base.update(
         {
             "status": status,
@@ -883,6 +921,23 @@ def _normalize_session_snapshot(bookmaker: str, raw: Any) -> dict[str, Any]:
             "last_checked_at": _parse_timestamp(raw.get("last_checked_at")),
             "last_login_at": _parse_timestamp(raw.get("last_login_at")),
             "login_active": login_active,
+            "last_keepalive_at": _parse_timestamp(raw.get("last_keepalive_at")),
+            "keepalive_status": ka_st,
+            "keepalive_reason": (
+                _redact_text(str(ka_reason_raw))[:256]
+                if isinstance(ka_reason_raw, str) and ka_reason_raw.strip()
+                else None
+            ),
+            "auto_relogin_status": ar_st,
+            "auto_relogin_reason": (
+                _redact_text(str(ar_reason_raw))[:256]
+                if isinstance(ar_reason_raw, str) and ar_reason_raw.strip()
+                else None
+            ),
+            "auto_relogin_attempted_at": _parse_timestamp(raw.get("auto_relogin_attempted_at")),
+            "auto_relogin_cooldown_until": cooldown_until,
+            "auto_relogin_cooldown_remaining_sec": cd_rem,
+            "manual_vnc_required": bool(raw.get("manual_vnc_required", False)),
             "vnc": vnc,
         }
     )
@@ -961,6 +1016,11 @@ def _normalize_status_response(
         )
         sess["session_age_sec"] = age_sec
         sess["session_stale"] = is_stale
+        cd_until = sess.get("auto_relogin_cooldown_until")
+        if isinstance(cd_until, (int, float)) and math.isfinite(cd_until):
+            sess["auto_relogin_cooldown_remaining_sec"] = max(0, int(math.ceil(float(cd_until) - now_val)))
+        else:
+            sess["auto_relogin_cooldown_remaining_sec"] = 0
         if is_stale:
             stale_books.append(bk)
 
@@ -1011,6 +1071,27 @@ def _normalize_status_response(
     )
     recent_audits = audit_count if isinstance(audit_count, int) and audit_count >= 0 else raw_recent_int
 
+    ka_int_raw = raw.get("keepalive_interval_sec", DEFAULT_KEEPALIVE_INTERVAL_SEC)
+    keepalive_interval_sec = (
+        ka_int_raw
+        if isinstance(ka_int_raw, int)
+        and not isinstance(ka_int_raw, bool)
+        and MIN_KEEPALIVE_INTERVAL_SEC <= ka_int_raw <= MAX_KEEPALIVE_INTERVAL_SEC
+        else DEFAULT_KEEPALIVE_INTERVAL_SEC
+    )
+    ka_stag_raw = raw.get("keepalive_stagger_sec", DEFAULT_KEEPALIVE_STAGGER_SEC)
+    keepalive_stagger_sec = (
+        ka_stag_raw
+        if isinstance(ka_stag_raw, int) and not isinstance(ka_stag_raw, bool) and ka_stag_raw >= 20
+        else DEFAULT_KEEPALIVE_STAGGER_SEC
+    )
+    rl_cd_raw = raw.get("relogin_cooldown_sec", DEFAULT_RELOGIN_COOLDOWN_SEC)
+    relogin_cooldown_sec = (
+        rl_cd_raw
+        if isinstance(rl_cd_raw, int) and not isinstance(rl_cd_raw, bool) and rl_cd_raw >= 60
+        else DEFAULT_RELOGIN_COOLDOWN_SEC
+    )
+
     out = {
         "schema": "surebet.pilot.status.v1",
         "now": now_val,
@@ -1020,6 +1101,11 @@ def _normalize_status_response(
         "dry_run": dry_run,
         "master_env_live_allowed": master_env_live,
         "allow_unverified_pilot": bool(raw.get("allow_unverified_pilot", False)),
+        "auto_keepalive_enabled": bool(raw.get("auto_keepalive_enabled", True)),
+        "auto_relogin_enabled": bool(raw.get("auto_relogin_enabled", False)),
+        "keepalive_interval_sec": keepalive_interval_sec,
+        "keepalive_stagger_sec": keepalive_stagger_sec,
+        "relogin_cooldown_sec": relogin_cooldown_sec,
         "halted": halted,
         "halted_code": (_enum_str(raw["halted_code"]).strip().upper() or None) if raw.get("halted_code") else None,
         "halted_reason": _redact_text(str(raw["halted_reason"]))[:256] if raw.get("halted_reason") else None,
@@ -1078,9 +1164,15 @@ class UnconfiguredSessionBridge:
     def logout(self, bookmaker: str) -> dict[str, Any]:
         raise PilotApiError(503, "vnc_helper_unavailable", "Helper na odhlásenie nie je nakonfigurovaný.")
 
+    def keepalive(self, bookmaker: str) -> dict[str, Any]:
+        raise PilotApiError(503, "vnc_helper_unavailable", "Helper na keep-alive relácie nie je nakonfigurovaný.")
+
+    def relogin(self, bookmaker: str) -> dict[str, Any]:
+        raise PilotApiError(503, "vnc_helper_unavailable", "Helper na auto-relogin nie je nakonfigurovaný.")
+
 
 class UnixSocketSessionBridge:
-    """Loopback-only `AF_UNIX` broker client for `vnc-login-profile` / `check-session` / `logout-profile`.
+    """Loopback-only `AF_UNIX` broker client for `vnc-login-profile` / `check-session` / `keepalive` / `relogin` / `logout-profile`.
 
     Mirrors `collection_routes.py`: unprivileged Inspector never invokes `sudo` or
     shells out directly; it sends strictly allowlisted `{action, bookmaker}` JSON
@@ -1091,8 +1183,15 @@ class UnixSocketSessionBridge:
         self._path = str(socket_path)
         self._timeout = float(timeout_sec)
 
-    def _call(self, action: str, bookmaker: str, *, extra: Mapping[str, Any] | None = None) -> dict[str, Any]:
-        if action not in ALLOWED_SESSION_ACTIONS:
+    def _call(
+        self,
+        action: str,
+        bookmaker: str,
+        *,
+        extra: Mapping[str, Any] | None = None,
+        timeout_sec: float | None = None,
+    ) -> dict[str, Any]:
+        if action not in ALLOWED_BRIDGE_SESSION_ACTIONS:
             raise PilotApiError(400, "invalid_request", "Nepovolená akcia relácie.")
         if bookmaker not in ALLOWED_BOOKMAKER_SET:
             raise PilotApiError(400, "invalid_bookmaker", extra={"allowed": list(ALLOWED_BOOKMAKERS)})
@@ -1102,12 +1201,13 @@ class UnixSocketSessionBridge:
                 if k not in payload_obj and not _is_secret_key(str(k)):
                     payload_obj[k] = v
         wire = json.dumps(payload_obj, separators=(",", ":")).encode("utf-8") + b"\n"
+        eff_timeout = self._timeout if timeout_sec is None else float(timeout_sec)
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
                 client.settimeout(2.0)
                 client.connect(self._path)
                 client.sendall(wire)
-                client.settimeout(self._timeout)
+                client.settimeout(eff_timeout)
                 with client.makefile("rb") as reader:
                     reply = reader.readline(MAX_BRIDGE_RESPONSE_BYTES + 1)
         except OSError:
@@ -1128,8 +1228,8 @@ class UnixSocketSessionBridge:
         if isinstance(status, int) and not isinstance(status, bool) and status != 200:
             code = str(parsed.get("error") or "vnc_helper_error")
             detail = _redact_text(str(parsed.get("detail") or parsed.get("reason") or ""))[:256] or None
-            extra = {k: v for k, v in parsed.items() if k in ("active_bookmaker", "reasons") and not _is_secret_key(k)}
-            raise PilotApiError(status if status in _ALLOWED_ERROR_STATUSES else 503, code, detail, extra)
+            extra_out = {k: v for k, v in parsed.items() if k in ("active_bookmaker", "reasons") and not _is_secret_key(k)}
+            raise PilotApiError(status if status in _ALLOWED_ERROR_STATUSES else 503, code, detail, extra_out)
         return _sanitize_payload(parsed)
 
     def login_start(self, bookmaker: str) -> dict[str, Any]:
@@ -1143,6 +1243,12 @@ class UnixSocketSessionBridge:
 
     def logout(self, bookmaker: str) -> dict[str, Any]:
         return self._call("logout", bookmaker)
+
+    def keepalive(self, bookmaker: str) -> dict[str, Any]:
+        return self._call("keepalive", bookmaker)
+
+    def relogin(self, bookmaker: str) -> dict[str, Any]:
+        return self._call("relogin", bookmaker, timeout_sec=max(self._timeout, 55.0))
 
 
 # ------------------------------------------------------------------ Hardened Filesystem Audit Reader
@@ -1831,12 +1937,34 @@ def _validate_config_patch(payload: dict[str, Any]) -> dict[str, Any]:
             raise PilotApiError(400, "invalid_field", "Povolené režimy sú: off, dry_run, live.", {"field": "mode"})
         out["mode"] = m
 
-    for bfield in ("live_enabled", "dry_run", "allow_unverified_pilot", "acknowledge_halt"):
+    for bfield in (
+        "live_enabled",
+        "dry_run",
+        "allow_unverified_pilot",
+        "acknowledge_halt",
+        "auto_keepalive_enabled",
+        "auto_relogin_enabled",
+    ):
         if bfield in payload:
             val = payload[bfield]
             if not isinstance(val, bool):
                 raise PilotApiError(400, "invalid_field", f"Pole {bfield} musí byť boolean.", {"field": bfield})
             out[bfield] = val
+
+    if "keepalive_interval_sec" in payload:
+        val = payload["keepalive_interval_sec"]
+        if (
+            isinstance(val, bool)
+            or not isinstance(val, int)
+            or not (MIN_KEEPALIVE_INTERVAL_SEC <= val <= MAX_KEEPALIVE_INTERVAL_SEC)
+        ):
+            raise PilotApiError(
+                400,
+                "invalid_field",
+                f"keepalive_interval_sec musí byť celé číslo ({MIN_KEEPALIVE_INTERVAL_SEC}..{MAX_KEEPALIVE_INTERVAL_SEC} s).",
+                {"field": "keepalive_interval_sec"},
+            )
+        out["keepalive_interval_sec"] = val
 
     if "max_stake_eur" in payload:
         val = payload["max_stake_eur"]
@@ -1944,6 +2072,25 @@ def _validate_empty_session_body(payload: dict[str, Any]) -> None:
         raise PilotApiError(400, "unknown_field", "Tento endpoint neprijíma polia tela.", {"fields": sorted(payload)})
 
 
+def _validate_keepalive_body(payload: dict[str, Any]) -> list[str]:
+    if _contains_secret_key(payload):
+        raise PilotApiError(400, "secret_field_disallowed", "Citlivé polia nie sú cez API povolené.")
+    unknown = sorted(set(payload) - _KEEPALIVE_ALLOWED_KEYS)
+    if unknown:
+        raise PilotApiError(400, "unknown_field", "Neznáme polia.", {"fields": unknown})
+    if "bookmaker" not in payload or payload["bookmaker"] is None:
+        return list(ALLOWED_BOOKMAKERS)
+    bm = payload["bookmaker"]
+    if not isinstance(bm, str) or bm not in ALLOWED_BOOKMAKER_SET:
+        raise PilotApiError(
+            400,
+            "invalid_bookmaker",
+            "Povolené stávkovky sú výhradne FortunaSK a NikeSK.",
+            {"allowed": list(ALLOWED_BOOKMAKERS)},
+        )
+    return [bm]
+
+
 # ------------------------------------------------------------------ Route Registration
 
 
@@ -1974,6 +2121,8 @@ def register_pilot_routes(
     auth_file: str | os.PathLike[str],
     *,
     session_bridge: Any = None,
+    session_keeper: Any = None,
+    session_lock: threading.Lock | None = None,
     audit_reader: Any = None,
     audit_root: str | os.PathLike[str] | None = None,
     telegram_notifier: Any = None,
@@ -1995,7 +2144,7 @@ def register_pilot_routes(
     else:
         audits = None
 
-    session_lock = threading.Lock()
+    session_lock = session_lock if session_lock is not None else threading.Lock()
     vnc_cache_lock = threading.Lock()
     active_vnc_cache: dict[str, dict[str, Any]] = {}
     exec_health_cache: dict[str, Any] = {"ts": 0.0, "data": None}
@@ -2351,7 +2500,11 @@ def register_pilot_routes(
         if not re.fullmatch(r"[0-9]{1,12}", raw_cl):
             return _json_reply(400, {"error": "invalid_request"})
         cl_val = int(raw_cl)
-        max_len = MAX_SESSION_POST_BYTES if path.startswith(f"{PREFIX}/session/") else MAX_POST_BYTES
+        max_len = (
+            MAX_SESSION_POST_BYTES
+            if (path.startswith(f"{PREFIX}/session/") or path == f"{PREFIX}/sessions/keepalive")
+            else MAX_POST_BYTES
+        )
         if cl_val > max_len:
             return _json_reply(413, {"error": "size"})
         return None
@@ -2437,6 +2590,74 @@ def register_pilot_routes(
                 status = _format_status(updated) if isinstance(updated, Mapping) else _read_status()
                 log.info("pilot emergency-stop latched")
                 return _json_reply(200, {"ok": True, "halted": True, "status": status})
+
+            if path == f"{PREFIX}/sessions/keepalive":
+                try:
+                    payload = _parse_json_object(bytes(raw_bytes or b"{}"))
+                except (ValueError, UnicodeDecodeError, RecursionError):
+                    return _json_reply(400, {"error": "invalid_request", "detail": "Neplatný JSON objekt."})
+                target_books = _validate_keepalive_body(payload)
+                with session_lock:
+                    auth_cb()
+                    cur = _read_status()
+                    if cur["active_attempt_id"] is not None:
+                        return _json_reply(
+                            409,
+                            {
+                                "error": "execution_in_progress",
+                                "detail": "Nemožno spustiť keep-alive počas aktívneho pokusu.",
+                            },
+                        )
+                    if cur["vnc_active_bookmaker"] is not None:
+                        return _json_reply(
+                            409,
+                            {
+                                "error": "vnc_session_active",
+                                "active_bookmaker": cur["vnc_active_bookmaker"],
+                                "detail": f"Najprv ukonči aktívne VNC prihlásenie pre {cur['vnc_active_bookmaker']}.",
+                            },
+                        )
+                    if isinstance(bridge, UnconfiguredSessionBridge) and session_keeper is None:
+                        raise PilotApiError(
+                            503,
+                            "vnc_helper_unavailable",
+                            "Helper na keep-alive relácie nie je nakonfigurovaný.",
+                        )
+                    keeper = session_keeper
+                    if keeper is None:
+                        from ..execution.pilot_session_keeper import PilotSessionKeeper
+
+                        store_obj = getattr(pilot_service, "store", pilot_service)
+                        if not callable(getattr(store_obj, "get_config", None)) or not callable(
+                            getattr(store_obj, "record_keepalive_defer", None)
+                        ):
+                            raise PilotApiError(503, "unavailable", "Session keeper nie je dostupný.")
+                        keeper = PilotSessionKeeper(
+                            store_obj,
+                            bridge,
+                            telegram_notifier=telegram_notifier,
+                            session_lock=session_lock,
+                            manual_stagger_sec=0.0,
+                            clock=clock,
+                        )
+                    auth_cb()
+                    results = keeper.run_cycle(
+                        now_ts=float(clock()),
+                        force=True,
+                        bookmakers=target_books,
+                        acquire_lock=False,
+                    )
+                    fresh = _read_status()
+                    log.info("pilot sessions keepalive done books=%s", ",".join(target_books))
+                    return _json_reply(
+                        200,
+                        {
+                            "ok": True,
+                            "action": "keepalive",
+                            "results": results,
+                            "status": fresh,
+                        },
+                    )
 
             if path.startswith(f"{PREFIX}/session/"):
                 rest = path[len(f"{PREFIX}/session/") :]
@@ -2582,6 +2803,10 @@ def register_pilot_routes(
                         sess_to_store = copy.deepcopy(norm_sess)
                         sess_to_store.update(_flat_vnc_fields(norm_sess["vnc"], active=bool(norm_sess["login_active"])))
                         pilot_service.update_session_state(bookmaker, sess_to_store)
+                        if norm_sess["logged_in"] and session_keeper is not None:
+                            clr_fn = getattr(session_keeper, "clear_alerted", None)
+                            if callable(clr_fn):
+                                clr_fn(bookmaker)
                         # Defense-in-depth (#17): if pilot was armed LIVE and probe sees logout/guest/needs_attention,
                         # guarantee live_enabled=False + HALTED + urgent Telegram alert even with minimal services.
                         if cur["live_enabled"] and not norm_sess["logged_in"]:
@@ -2651,6 +2876,10 @@ def register_pilot_routes(
                     logout_to_store = copy.deepcopy(logged_out_sess)
                     logout_to_store.update(_flat_vnc_fields(None, active=False))
                     pilot_service.update_session_state(bookmaker, logout_to_store)
+                    if session_keeper is not None:
+                        clr_fn = getattr(session_keeper, "clear_alerted", None)
+                        if callable(clr_fn):
+                            clr_fn(bookmaker)
                     fresh = _read_status()
                     log.info("pilot session logout ok bookmaker=%s", bookmaker)
                     return _json_reply(

@@ -1960,6 +1960,159 @@ class PilotRoutesTest(unittest.TestCase):
                 )
                 self.assertEqual((st_unauth, json.loads(raw_unauth)), (403, {"error": "forbidden"}))
 
+    def test_r22_session_keepalive_config_and_endpoint_contract(self):
+        """R22 Fix #2: verify status schema, config toggles, POST /api/pilot/sessions/keepalive auth & relogin."""
+        t_now = [1797440000.0]
+
+        class _R22Bridge(_FakeSessionBridge):
+            def __init__(self) -> None:
+                super().__init__()
+                self.ka_map = {
+                    "FortunaSK": {"ok": True, "bookmaker": "FortunaSK", "status": "logged_in", "logged_in": True, "balance_minor": 6420},
+                    "NikeSK": {"ok": True, "bookmaker": "NikeSK", "status": "logged_in", "logged_in": True, "balance_minor": 9150},
+                }
+                self.relogin_map = {
+                    "FortunaSK": {"ok": True, "bookmaker": "FortunaSK", "status": "logged_in", "logged_in": True, "balance_minor": 6500, "relogin_attempted": True},
+                    "NikeSK": {"ok": True, "bookmaker": "NikeSK", "status": "needs_attention", "logged_in": False, "needs_attention": True, "manual_vnc_required": True, "relogin_attempted": True, "auto_relogin_status": "manual_vnc_required", "auto_relogin_reason": "challenge_2fa"},
+                }
+
+            def keepalive(self, bookmaker: str) -> dict:
+                self.calls.append(("keepalive", bookmaker))
+                return dict(self.ka_map[bookmaker])
+
+            def relogin(self, bookmaker: str) -> dict:
+                self.calls.append(("relogin", bookmaker))
+                return dict(self.relogin_map[bookmaker])
+
+        class _TgStub:
+            def __init__(self) -> None:
+                self.vnc_alerts: list[dict] = []
+
+            def notify_session_vnc_required(self, **kwargs):
+                self.vnc_alerts.append(dict(kwargs))
+                return {"ok": True}
+
+            def notify_anomaly_stop(self, **kwargs):
+                return {"ok": True}
+
+        with _tmp_dir() as tmp:
+            root = Path(tmp).resolve()
+            os.chmod(root, 0o700)
+            auth = root / "bettracker.key.sha256"
+            _write_auth(auth)
+            store = PilotStore(root / "pilot_state.sqlite3", env={"PHASE_B_LIVE_EXECUTION": "0"}, clock=lambda: t_now[0])
+            bridge = _R22Bridge()
+            tg = _TgStub()
+            routes = RouteRegistry()
+            register_pilot_routes(
+                routes,
+                store,
+                ORIGIN,
+                auth,
+                session_bridge=bridge,
+                telegram_notifier=tg,
+                clock=lambda: t_now[0],
+            )
+            try:
+                with _running_server(routes) as port:
+                    # 1) Unauth POST /api/pilot/sessions/keepalive -> uniform 403 {"error":"forbidden"}
+                    st_u, _, raw_u = _call(port, "POST", "/api/pilot/sessions/keepalive", body={}, headers={"Host": NETLOC, "Origin": ORIGIN, "Content-Type": "application/json"})
+                    self.assertEqual((st_u, json.loads(raw_u)), (403, {"error": "forbidden"}))
+                    st_xf, _, raw_xf = _call(port, "POST", "/api/pilot/sessions/keepalive", body={}, headers={**POST_CREDS, "X-Forwarded-For": "1.2.3.4"})
+                    self.assertEqual((st_xf, json.loads(raw_xf)), (403, {"error": "forbidden"}))
+
+                    # 2) GET /api/pilot/status exposes locked R22 contract defaults
+                    st_s, _, raw_s = _call(port, "GET", "/api/pilot/status", headers=GET_CREDS)
+                    self.assertEqual(st_s, 200)
+                    sd = json.loads(raw_s)
+                    self.assertTrue(sd["auto_keepalive_enabled"])
+                    self.assertFalse(sd["auto_relogin_enabled"])
+                    self.assertEqual(sd["keepalive_interval_sec"], 1200)
+                    self.assertEqual(sd["keepalive_stagger_sec"], 25)
+                    self.assertEqual(sd["relogin_cooldown_sec"], 1200)
+                    for bm in ("FortunaSK", "NikeSK"):
+                        self.assertFalse(sd["sessions"][bm]["manual_vnc_required"])
+                        self.assertEqual(sd["sessions"][bm]["keepalive_status"], "idle")
+                        self.assertEqual(sd["sessions"][bm]["auto_relogin_status"], "idle")
+                        self.assertEqual(sd["sessions"][bm]["auto_relogin_cooldown_remaining_sec"], 0)
+
+                    # 3) POST /api/pilot/config updates keepalive/relogin toggles & validates bounds
+                    st_c, _, raw_c = _call(
+                        port,
+                        "POST",
+                        "/api/pilot/config",
+                        body={"auto_keepalive_enabled": False, "auto_relogin_enabled": True, "keepalive_interval_sec": 900},
+                        headers=POST_CREDS,
+                    )
+                    self.assertEqual(st_c, 200)
+                    cd = json.loads(raw_c)["status"]
+                    self.assertFalse(cd["auto_keepalive_enabled"])
+                    self.assertTrue(cd["auto_relogin_enabled"])
+                    self.assertEqual(cd["keepalive_interval_sec"], 900)
+                    self.assertEqual(_call(port, "POST", "/api/pilot/config", body={"keepalive_interval_sec": 60}, headers=POST_CREDS)[0], 400)
+                    self.assertEqual(_call(port, "POST", "/api/pilot/config", body={"auto_relogin_enabled": "true"}, headers=POST_CREDS)[0], 400)
+
+                    # 4) Validation errors on POST /api/pilot/sessions/keepalive
+                    self.assertEqual(_call(port, "POST", "/api/pilot/sessions/keepalive", body={"bookmaker": "TipsportSK"}, headers=POST_CREDS)[0], 400)
+                    self.assertEqual(_call(port, "POST", "/api/pilot/sessions/keepalive", body={"password": "x"}, headers=POST_CREDS)[0], 400)
+                    self.assertEqual(_call(port, "POST", "/api/pilot/sessions/keepalive", body={"extra": 1}, headers=POST_CREDS)[0], 400)
+
+                    # 5) Manual keepalive for both bookmakers -> updates balances & last_keepalive_at
+                    st_k, _, raw_k = _call(port, "POST", "/api/pilot/sessions/keepalive", body={}, headers=POST_CREDS)
+                    self.assertEqual(st_k, 200)
+                    kd = json.loads(raw_k)
+                    self.assertTrue(kd["ok"])
+                    self.assertEqual(kd["action"], "keepalive")
+                    self.assertEqual(kd["results"]["FortunaSK"]["outcome"], "ok")
+                    self.assertEqual(kd["results"]["NikeSK"]["outcome"], "ok")
+                    self.assertEqual(kd["status"]["sessions"]["FortunaSK"]["balance_minor"], 6420)
+                    self.assertEqual(kd["status"]["sessions"]["NikeSK"]["balance_minor"], 9150)
+                    self.assertEqual(kd["status"]["sessions"]["FortunaSK"]["last_keepalive_at"], t_now[0])
+
+                    # 6) NikeSK logs out -> auto_relogin hits 2FA -> manual_vnc_required + cooldown + 1 TG alert!
+                    bridge.ka_map["NikeSK"] = {"ok": True, "bookmaker": "NikeSK", "status": "logged_out", "logged_in": False, "guest_detected": True}
+                    t_now[0] += 30.0
+                    st_r, _, raw_r = _call(port, "POST", "/api/pilot/sessions/keepalive", body={"bookmaker": "NikeSK"}, headers=POST_CREDS)
+                    self.assertEqual(st_r, 200)
+                    rd = json.loads(raw_r)
+                    self.assertEqual(rd["results"]["NikeSK"]["outcome"], "manual_vnc_required")
+                    nk = rd["status"]["sessions"]["NikeSK"]
+                    self.assertTrue(nk["manual_vnc_required"])
+                    self.assertEqual(nk["auto_relogin_status"], "manual_vnc_required")
+                    self.assertEqual(nk["auto_relogin_reason"], "challenge_2fa")
+                    self.assertGreaterEqual(nk["auto_relogin_cooldown_remaining_sec"], 1200)
+                    self.assertEqual(len(tg.vnc_alerts), 1)
+
+                    # 7) Active VNC blocks manual keepalive with 409 vnc_session_active
+                    st_v, _, _ = _call(port, "POST", "/api/pilot/session/NikeSK/login-start", body={}, headers=POST_CREDS)
+                    self.assertEqual(st_v, 200)
+                    st_kb, _, raw_kb = _call(port, "POST", "/api/pilot/sessions/keepalive", body={}, headers=POST_CREDS)
+                    self.assertEqual(st_kb, 409)
+                    self.assertEqual(json.loads(raw_kb)["error"], "vnc_session_active")
+
+                    # 8) Stopping VNC + verifying check logged_in clears manual_vnc_required & cooldown!
+                    self.assertEqual(_call(port, "POST", "/api/pilot/session/NikeSK/login-stop", body={}, headers=POST_CREDS)[0], 200)
+                    st_chk, _, raw_chk = _call(port, "POST", "/api/pilot/session/NikeSK/check", body={}, headers=POST_CREDS)
+                    self.assertEqual(st_chk, 200)
+                    nk_after = json.loads(raw_chk)["session"]
+                    self.assertTrue(nk_after["logged_in"])
+                    self.assertFalse(nk_after["manual_vnc_required"])
+                    self.assertEqual(nk_after["auto_relogin_cooldown_remaining_sec"], 0)
+
+                    # 9) Deferred CPU PSI / busy lock emit exact UI-parity outcomes ("deferred_cpu_psi" / "deferred_busy")
+                    bridge.ka_map["FortunaSK"] = {"ok": True, "deferred": True, "defer_reason": "cpu_psi_high", "keepalive_status": "deferred_cpu_psi"}
+                    bridge.ka_map["NikeSK"] = {"ok": True, "deferred": True, "defer_reason": "lock_busy", "keepalive_status": "deferred_busy"}
+                    t_now[0] += 10.0
+                    st_def, _, raw_def = _call(port, "POST", "/api/pilot/sessions/keepalive", body={}, headers=POST_CREDS)
+                    self.assertEqual(st_def, 200)
+                    dfd = json.loads(raw_def)
+                    self.assertEqual(dfd["results"]["FortunaSK"]["outcome"], "deferred_cpu_psi")
+                    self.assertEqual(dfd["results"]["NikeSK"]["outcome"], "deferred_busy")
+                    self.assertEqual(dfd["status"]["sessions"]["FortunaSK"]["keepalive_status"], "deferred_cpu_psi")
+                    self.assertEqual(dfd["status"]["sessions"]["NikeSK"]["keepalive_status"], "deferred_busy")
+            finally:
+                store.close()
+
 
 def run() -> None:
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(PilotRoutesTest)

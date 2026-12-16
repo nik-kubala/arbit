@@ -10,6 +10,7 @@ import math
 import os
 import re
 import secrets
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field, is_dataclass
 from datetime import datetime, timezone
@@ -62,6 +63,33 @@ PILOT_VNC_PORT: int = 5999
 PILOT_VNC_URL: str = "vnc://127.0.0.1:5999"
 PILOT_VNC_SSH_TUNNEL_CMD: str = "ssh -N -L 127.0.0.1:5999:127.0.0.1:5999 proxmox2"
 PILOT_VNC_IDLE_TIMEOUT_SEC: int = 300
+
+PILOT_DEFAULT_KEEPALIVE_INTERVAL_SEC: int = 1200  # 20 min (well below NikeSK ~60-75m & FortunaSK ~3h idle logout)
+PILOT_MIN_KEEPALIVE_INTERVAL_SEC: int = 300
+PILOT_MAX_KEEPALIVE_INTERVAL_SEC: int = 3600
+PILOT_KEEPALIVE_STAGGER_SEC: int = 25  # >= 20s stagger between FortunaSK and NikeSK
+PILOT_RELOGIN_COOLDOWN_SEC: int = 1200  # >= 20 min durable anti-lockout cooldown per bookmaker
+PILOT_KEEPALIVE_STATUSES: frozenset[str] = frozenset(
+    {
+        "idle",
+        "ok",
+        "deferred_cpu_psi",
+        "deferred_busy",
+        "logged_out",
+        "relogin_ok",
+        "relogin_failed",
+        "error",
+    }
+)
+PILOT_RELOGIN_STATUSES: frozenset[str] = frozenset(
+    {
+        "idle",
+        "ok",
+        "failed",
+        "manual_vnc_required",
+        "cooldown",
+    }
+)
 
 PILOT_STATUS_SCHEMA: str = "surebet.pilot.status.v1"
 PILOT_AUDITS_LIST_SCHEMA: str = "surebet.pilot.audits.list.v1"
@@ -670,6 +698,14 @@ class SessionHealthResult:
     vnc_ssh_tunnel_cmd: str | None = None
     vnc_idle_timeout_sec: int | None = None
     detail: str = ""
+    last_keepalive_at: float | None = None
+    keepalive_status: str = "idle"
+    keepalive_reason: str | None = None
+    auto_relogin_status: str = "idle"
+    auto_relogin_reason: str | None = None
+    auto_relogin_attempted_at: float | None = None
+    auto_relogin_cooldown_until: float | None = None
+    manual_vnc_required: bool = False
 
     def __post_init__(self) -> None:
         validate_pilot_bookmaker(self.bookmaker)
@@ -681,12 +717,38 @@ class SessionHealthResult:
             raise TypeError("needs_attention must be a bool")
         if type(self.login_active) is not bool:
             raise TypeError("login_active must be a bool")
+        if type(self.manual_vnc_required) is not bool:
+            raise TypeError("manual_vnc_required must be a bool")
         if self.checked_at is not None:
             object.__setattr__(self, "checked_at", require_finite_ts(self.checked_at, "checked_at"))
         if self.last_login_at is not None:
             object.__setattr__(self, "last_login_at", require_finite_ts(self.last_login_at, "last_login_at"))
         if self.vnc_started_at is not None:
             object.__setattr__(self, "vnc_started_at", require_finite_ts(self.vnc_started_at, "vnc_started_at"))
+        if self.last_keepalive_at is not None:
+            object.__setattr__(
+                self, "last_keepalive_at", require_finite_ts(self.last_keepalive_at, "last_keepalive_at")
+            )
+        if self.auto_relogin_attempted_at is not None:
+            object.__setattr__(
+                self,
+                "auto_relogin_attempted_at",
+                require_finite_ts(self.auto_relogin_attempted_at, "auto_relogin_attempted_at"),
+            )
+        if self.auto_relogin_cooldown_until is not None:
+            object.__setattr__(
+                self,
+                "auto_relogin_cooldown_until",
+                require_finite_ts(self.auto_relogin_cooldown_until, "auto_relogin_cooldown_until"),
+            )
+        ka_st = str(self.keepalive_status or "idle").strip().lower()
+        if ka_st not in PILOT_KEEPALIVE_STATUSES:
+            ka_st = "idle"
+        object.__setattr__(self, "keepalive_status", ka_st)
+        ar_st = str(self.auto_relogin_status or "idle").strip().lower()
+        if ar_st not in PILOT_RELOGIN_STATUSES:
+            ar_st = "idle"
+        object.__setattr__(self, "auto_relogin_status", ar_st)
         if self.vnc_port is not None:
             require_strict_int(self.vnc_port, "vnc_port", min_val=5900, max_val=5999)
         if self.vnc_idle_timeout_sec is not None:
@@ -706,6 +768,10 @@ class SessionHealthResult:
         object.__setattr__(self, "detail", sanitize_pilot_text(self.detail))
         if self.attention_reason is not None:
             object.__setattr__(self, "attention_reason", sanitize_pilot_text(self.attention_reason))
+        if self.keepalive_reason is not None:
+            object.__setattr__(self, "keepalive_reason", sanitize_pilot_text(self.keepalive_reason)[:256] or None)
+        if self.auto_relogin_reason is not None:
+            object.__setattr__(self, "auto_relogin_reason", sanitize_pilot_text(self.auto_relogin_reason)[:256] or None)
         if self.vnc_bind is not None:
             object.__setattr__(self, "vnc_bind", sanitize_pilot_text(self.vnc_bind))
         if self.vnc_url is not None:
@@ -721,13 +787,19 @@ class SessionHealthResult:
     def balance_display(self) -> str | None:
         return format_eur_exact(self.balance_minor)[1]
 
-    def to_api_dict(self) -> dict[str, Any]:
+    def to_api_dict(self, *, now_ts: float | None = None) -> dict[str, Any]:
         bal_eur, bal_disp = format_eur_exact(self.balance_minor)
         eff_port = self.vnc_port if self.vnc_port is not None else PILOT_VNC_PORT
         eff_bind = self.vnc_bind or f"127.0.0.1:{eff_port}"
         eff_url = self.vnc_url or f"vnc://{eff_bind}"
         eff_ssh = self.vnc_ssh_tunnel_cmd or f"ssh -N -L 127.0.0.1:{eff_port}:127.0.0.1:{eff_port} proxmox2"
         eff_idle = self.vnc_idle_timeout_sec if self.vnc_idle_timeout_sec is not None else PILOT_VNC_IDLE_TIMEOUT_SEC
+        ref_now = time.time() if now_ts is None else float(now_ts)
+        cooldown_rem = (
+            max(0, int(math.ceil(float(self.auto_relogin_cooldown_until) - ref_now)))
+            if self.auto_relogin_cooldown_until is not None
+            else 0
+        )
         return {
             "bookmaker": self.bookmaker,
             "status": self.status.value,
@@ -742,6 +814,15 @@ class SessionHealthResult:
             "last_checked_at": self.checked_at,
             "last_login_at": self.last_login_at,
             "login_active": self.login_active,
+            "last_keepalive_at": self.last_keepalive_at,
+            "keepalive_status": self.keepalive_status,
+            "keepalive_reason": self.keepalive_reason,
+            "auto_relogin_status": self.auto_relogin_status,
+            "auto_relogin_reason": self.auto_relogin_reason,
+            "auto_relogin_attempted_at": self.auto_relogin_attempted_at,
+            "auto_relogin_cooldown_until": self.auto_relogin_cooldown_until,
+            "auto_relogin_cooldown_remaining_sec": cooldown_rem,
+            "manual_vnc_required": self.manual_vnc_required,
             "vnc": {
                 "active": self.login_active,
                 "bind": eff_bind,
@@ -2216,6 +2297,10 @@ class NullPilotTelegramNotifier:
         self.messages.append(("anomaly_stop", {"args": args, "kwargs": kwargs}))
         return {"ok": True, "kind": "noop", "alert_type": "anomaly_stop"}
 
+    def notify_session_vnc_required(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        self.messages.append(("session_vnc_required", {"args": args, "kwargs": kwargs}))
+        return {"ok": True, "kind": "noop", "alert_type": "session_vnc_required"}
+
 
 # ---------------------------------------------------------------------------
 # Deterministic Offline MockPilotAdapter (For Unit & Adversarial Tests)
@@ -2672,13 +2757,20 @@ __all__ = [
     "PILOT_BOOKMAKERS",
     "PILOT_BOOKMAKERS_SET",
     "PILOT_DEFAULT_AUDIT_ROOT",
+    "PILOT_DEFAULT_KEEPALIVE_INTERVAL_SEC",
     "PILOT_HARD_DAILY_LIMIT",
     "PILOT_HARD_MAX_STAKE_CENTS",
     "PILOT_HARD_MAX_STAKE_EUR",
+    "PILOT_KEEPALIVE_STAGGER_SEC",
+    "PILOT_KEEPALIVE_STATUSES",
     "PILOT_LEG1_BOOKMAKER",
     "PILOT_LEG2_BOOKMAKER",
+    "PILOT_MAX_KEEPALIVE_INTERVAL_SEC",
+    "PILOT_MIN_KEEPALIVE_INTERVAL_SEC",
     "PILOT_MIN_STAKE_EUR",
     "PILOT_MODE_LABELS_SK",
+    "PILOT_RELOGIN_COOLDOWN_SEC",
+    "PILOT_RELOGIN_STATUSES",
     "PILOT_SESSION_LABELS_SK",
     "PILOT_STATUS_SCHEMA",
     "PILOT_TIMEZONE",

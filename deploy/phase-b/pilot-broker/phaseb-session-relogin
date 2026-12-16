@@ -1,0 +1,809 @@
+#!/usr/bin/env python3
+"""Isolated Surebet Phase B session keep-alive & 1-attempt Chrome-autofill relogin CLI (R22).
+
+Runs strictly as ``surebet-exec`` inside a Guard-bound transient ``systemd-run`` unit
+in ``surebet-phase-b.slice`` (``0 CPUQuota=``, ``MemoryMax=2G``, ``MemorySwapMax=0``,
+``Nice=10``).
+
+Security & resource invariants:
+- ZERO credential exposure: NEVER imports ``sqlite3``, NEVER opens/queries/logs
+  Chromium ``Login Data`` or ``Cookies`` DBs, NEVER reads password ``.value`` over
+  CDP, NEVER captures screenshots or raw DOM dumps.
+- Enforces ``PHASE_B_LIVE_EXECUTION=0``, ``SUREBET_PHASE_B_ALLOW_DIRECT=0``,
+  ``PREFILL_PROXY_FAIL_CLOSED=1``, ``PREFILL_PROXY_RELAY_HOST=127.0.0.1``.
+- Shared single-flight lock ``/var/lib/surebet-phase-b/locks/phaseb-ro-probe.lock``
+  (non-blocking ``LOCK_EX | LOCK_NB`` -> exit code 14 if busy).
+- Conservative host headroom preflight: ``CPU PSI some avg10 < 28.0`` and
+  ``MemAvailable >= 11 GiB`` (exit code 11 -> clean non-halting defer).
+- Strictly 1 CDP tab + ``clear_saved_session_tabs`` before & after + clean
+  ``SIGINT`` flush on main Chromium PID to preserve session & persistent cookies.
+"""
+from __future__ import annotations
+
+import argparse
+from contextlib import ExitStack, contextmanager
+import errno
+import fcntl
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import time
+import urllib.request
+from typing import Any
+from urllib.parse import urlsplit
+
+HARD_MIN_MEM_GIB = 11
+HARD_MAX_CPU_PSI_AVG10 = 28.0  # Conservative launch ceiling protecting proxmox2 Guard STOP
+MAX_MEMINFO_BYTES = 65536
+MAX_PSI_BYTES = 65536
+PSI_AVG10_RE = re.compile(r"^avg10=([0-9]+(?:\.[0-9]+)?)$")
+
+ALLOWED_BOOKMAKERS: frozenset[str] = frozenset(("FortunaSK", "NikeSK"))
+ALLOWED_ACTIONS: frozenset[str] = frozenset(("keepalive", "relogin"))
+RESERVED_CDP_PORTS: frozenset[int] = frozenset((9222, 9223))
+RESERVED_DISPLAYS: frozenset[str] = frozenset(("91", "92", "93"))
+DEFAULT_LOCK_FILE = "/var/lib/surebet-phase-b/locks/phaseb-ro-probe.lock"
+DEFAULT_PROFILES_DIR = "/var/lib/surebet-phase-b/profiles"
+DEFAULT_PROXY_CONFIG = "/etc/surebet-phase-b/proxy.json"
+LOOPBACK_HOSTS: frozenset[str] = frozenset(("127.0.0.1", "localhost", "::1"))
+LOOPBACK_BYPASS_ALLOWED: frozenset[str] = frozenset(("", "127.0.0.1", "localhost", "::1"))
+FORBIDDEN_PROXY_LITERALS: frozenset[str] = frozenset(
+    {"", "direct", "none", "null", "off", "false", "disabled", "no-proxy", "noproxy"}
+)
+FORBIDDEN_SCRAPER_PREFIXES: tuple[str, ...] = (
+    "/var/lib/surebet-server",
+    "/etc/surebet-server",
+    "/run/surebet-server",
+    "/opt/surebet-server",
+)
+FORBIDDEN_PROFILES_ROOTS: frozenset[str] = frozenset(
+    {
+        "/",
+        "/tmp",
+        "/private/tmp",
+        "/var",
+        "/private/var",
+        "/var/lib",
+        "/etc",
+        "/private/etc",
+        "/opt",
+        "/usr",
+        "/run",
+        "/home",
+        "/root",
+        "/var/lib/surebet-phase-b",
+    }
+)
+
+
+class SessionReloginFailure(RuntimeError):
+    """Fail-closed preflight or runtime error with deterministic exit code."""
+
+    def __init__(self, message: str, *, exit_code: int = 12, code: str = "relogin_error") -> None:
+        super().__init__(message)
+        self.exit_code = int(exit_code)
+        self.code = str(code)
+
+
+def _is_ascii_uint(raw: str) -> bool:
+    return bool(raw) and raw.isascii() and raw.isdigit()
+
+
+def _ensure_repo_on_syspath() -> None:
+    for parent in Path(__file__).resolve().parents:
+        if (parent / "surebet").is_dir() and (parent / "tools").is_dir():
+            if str(parent) not in sys.path:
+                sys.path.insert(0, str(parent))
+            break
+
+
+def verify_safety_locks(env: dict[str, str]) -> None:
+    live_exec = env.get("PHASE_B_LIVE_EXECUTION", "0").strip()
+    if live_exec != "0":
+        raise SessionReloginFailure(
+            f"PHASE_B_LIVE_EXECUTION={live_exec!r} is forbidden (must be '0').",
+            exit_code=10,
+            code="safety_lock_violation",
+        )
+    allow_direct = env.get("SUREBET_PHASE_B_ALLOW_DIRECT", "0").strip()
+    if allow_direct != "0":
+        raise SessionReloginFailure(
+            f"SUREBET_PHASE_B_ALLOW_DIRECT={allow_direct!r} must be '0'.",
+            exit_code=10,
+            code="safety_lock_violation",
+        )
+    fail_closed = env.get("PREFILL_PROXY_FAIL_CLOSED", "1").strip()
+    if fail_closed != "1":
+        raise SessionReloginFailure(
+            f"PREFILL_PROXY_FAIL_CLOSED={fail_closed!r} must be '1'.",
+            exit_code=10,
+            code="safety_lock_violation",
+        )
+    relay_host = env.get("PREFILL_PROXY_RELAY_HOST", "127.0.0.1").strip()
+    if relay_host != "127.0.0.1":
+        raise SessionReloginFailure(
+            f"PREFILL_PROXY_RELAY_HOST={relay_host!r} must be '127.0.0.1'.",
+            exit_code=10,
+            code="safety_lock_violation",
+        )
+    for env_name in ("NO_PROXY", "no_proxy"):
+        raw_np = env.get(env_name, "").strip()
+        if raw_np:
+            tokens = [t.strip().lower() for t in raw_np.split(",") if t.strip()]
+            if any(t not in LOOPBACK_BYPASS_ALLOWED for t in tokens):
+                raise SessionReloginFailure(
+                    f"{env_name} contains a non-loopback bypass entry.",
+                    exit_code=10,
+                    code="safety_lock_violation",
+                )
+    for env_name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        raw_p = env.get(env_name, "").strip()
+        if raw_p and raw_p.lower() in FORBIDDEN_PROXY_LITERALS:
+            raise SessionReloginFailure(
+                f"{env_name} is set to forbidden direct/none value.",
+                exit_code=10,
+                code="safety_lock_violation",
+            )
+    display_raw = env.get("DISPLAY", "").strip()
+    if display_raw:
+        disp_num = display_raw.lstrip(":").split(".", 1)[0]
+        if disp_num in RESERVED_DISPLAYS:
+            raise SessionReloginFailure(
+                f"Display {display_raw!r} collides with production displays (:91-:93).",
+                exit_code=10,
+                code="safety_lock_violation",
+            )
+
+
+def _verify_meminfo(meminfo_path: str | None, min_mem_gib_raw: str) -> None:
+    if not _is_ascii_uint(min_mem_gib_raw):
+        raise SessionReloginFailure(f"Invalid min mem GiB {min_mem_gib_raw!r}.", exit_code=11, code="mem_low")
+    min_gib = int(min_mem_gib_raw)
+    if min_gib < HARD_MIN_MEM_GIB:
+        raise SessionReloginFailure(
+            f"Min mem {min_gib} GiB below hard floor {HARD_MIN_MEM_GIB} GiB.",
+            exit_code=11,
+            code="mem_low",
+        )
+    effective_path = meminfo_path or ("/proc/meminfo" if sys.platform.startswith("linux") else "")
+    if not effective_path:
+        return
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(effective_path, flags)
+    except OSError as exc:
+        raise SessionReloginFailure(
+            f"Cannot read meminfo '{effective_path}': {exc.strerror}.",
+            exit_code=11,
+            code="mem_low",
+        ) from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise SessionReloginFailure("Meminfo is not a regular file.", exit_code=11, code="mem_low")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(MAX_MEMINFO_BYTES + 1)
+        if len(raw) > MAX_MEMINFO_BYTES:
+            raise SessionReloginFailure("Meminfo exceeds safety cap.", exit_code=11, code="mem_low")
+        content = raw.decode("utf-8", errors="strict")
+    except SessionReloginFailure:
+        raise
+    except (OSError, UnicodeDecodeError) as exc:
+        raise SessionReloginFailure(f"Failed reading meminfo: {exc}.", exit_code=11, code="mem_low") from None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    found: list[int] = []
+    for line in content.splitlines():
+        if line.startswith("MemAvailable:"):
+            parts = line.split()
+            if len(parts) != 3 or parts[0] != "MemAvailable:" or not _is_ascii_uint(parts[1]) or parts[2] != "kB":
+                raise SessionReloginFailure("Malformed MemAvailable line.", exit_code=11, code="mem_low")
+            found.append(int(parts[1]))
+    if len(found) != 1:
+        raise SessionReloginFailure("Missing unambiguous MemAvailable entry.", exit_code=11, code="mem_low")
+    if found[0] < min_gib * 1024 * 1024:
+        avail_gib = found[0] / (1024.0 * 1024.0)
+        raise SessionReloginFailure(
+            f"MemAvailable {avail_gib:.2f} GiB < required {min_gib} GiB.",
+            exit_code=11,
+            code="mem_low",
+        )
+
+
+def _verify_cpu_psi(psi_path: str | None, max_avg10_raw: str) -> None:
+    cleaned = max_avg10_raw.strip()
+    if not re.match(r"^[0-9]+(?:\.[0-9]+)?$", cleaned):
+        raise SessionReloginFailure(f"Invalid CPU PSI ceiling {max_avg10_raw!r}.", exit_code=11, code="cpu_psi_high")
+    max_avg10 = float(cleaned)
+    if max_avg10 <= 0.0 or max_avg10 > HARD_MAX_CPU_PSI_AVG10:
+        raise SessionReloginFailure(
+            f"CPU PSI ceiling {max_avg10} outside (0, {HARD_MAX_CPU_PSI_AVG10}].",
+            exit_code=11,
+            code="cpu_psi_high",
+        )
+    effective_path = psi_path or ("/proc/pressure/cpu" if sys.platform.startswith("linux") else "")
+    if not effective_path:
+        return
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(effective_path, flags)
+    except OSError as exc:
+        raise SessionReloginFailure(
+            f"Cannot read CPU PSI '{effective_path}': {exc.strerror}.",
+            exit_code=11,
+            code="cpu_psi_high",
+        ) from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise SessionReloginFailure("CPU PSI path is not a regular file.", exit_code=11, code="cpu_psi_high")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(MAX_PSI_BYTES + 1)
+        if len(raw) > MAX_PSI_BYTES:
+            raise SessionReloginFailure("CPU PSI exceeds safety cap.", exit_code=11, code="cpu_psi_high")
+        content = raw.decode("utf-8", errors="strict")
+    except SessionReloginFailure:
+        raise
+    except (OSError, UnicodeDecodeError) as exc:
+        raise SessionReloginFailure(f"Failed reading CPU PSI: {exc}.", exit_code=11, code="cpu_psi_high") from None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    found: list[float] = []
+    for line in content.splitlines():
+        parts = line.split()
+        if parts and parts[0] == "some":
+            toks = [t for t in parts[1:] if t.startswith("avg10=")]
+            if len(toks) != 1:
+                raise SessionReloginFailure("Malformed 'some' line in CPU PSI.", exit_code=11, code="cpu_psi_high")
+            m = PSI_AVG10_RE.match(toks[0])
+            if not m:
+                raise SessionReloginFailure("Malformed avg10 value in CPU PSI.", exit_code=11, code="cpu_psi_high")
+            found.append(float(m.group(1)))
+    if len(found) != 1:
+        raise SessionReloginFailure("Missing unambiguous 'some avg10=' in CPU PSI.", exit_code=11, code="cpu_psi_high")
+    if found[0] >= max_avg10:
+        raise SessionReloginFailure(
+            f"CPU PSI some avg10={found[0]:.2f} >= ceiling {max_avg10:.2f}.",
+            exit_code=11,
+            code="cpu_psi_high",
+        )
+
+
+def _validate_target_url(url: str, *, offline_fixture: bool) -> str:
+    parsed = urlsplit(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise SessionReloginFailure(f"Invalid target URL {url!r}.", exit_code=2, code="invalid_url")
+    if parsed.username is not None or parsed.password is not None:
+        raise SessionReloginFailure("Target URL must not embed credentials.", exit_code=2, code="invalid_url")
+    if offline_fixture and parsed.hostname.lower() not in LOOPBACK_HOSTS:
+        raise SessionReloginFailure(
+            "--offline-fixture is strictly restricted to loopback URLs.",
+            exit_code=12,
+            code="invalid_url",
+        )
+    return url
+
+
+def _resolve_profile_dir(bookmaker: str, user_data_dir: str, profiles_root: str) -> Path:
+    def _assert_safe(raw: str, label: str) -> Path:
+        if not raw or any(ord(c) < 32 or ord(c) == 127 for c in raw):
+            raise SessionReloginFailure(f"Invalid {label}.", exit_code=10, code="invalid_profile")
+        p = Path(raw)
+        if ".." in p.parts:
+            raise SessionReloginFailure(f"Refusing path traversal in {label}.", exit_code=10, code="invalid_profile")
+        for cand in (os.path.normpath(raw), str(p.resolve(strict=False))):
+            for forbidden in FORBIDDEN_SCRAPER_PREFIXES:
+                if cand == forbidden or cand.startswith(forbidden + os.sep):
+                    raise SessionReloginFailure(
+                        f"Refusing {label} inside protected scraper path.",
+                        exit_code=10,
+                        code="invalid_profile",
+                    )
+        return p
+
+    if user_data_dir:
+        p = _assert_safe(user_data_dir, "--user-data-dir")
+        if p.is_symlink():
+            raise SessionReloginFailure(f"Refusing symlink --user-data-dir '{p}'.", exit_code=10, code="invalid_profile")
+        return p
+    rp = _assert_safe(profiles_root or DEFAULT_PROFILES_DIR, "--profiles-root")
+    for rcand in (os.path.normpath(str(rp)), str(rp.resolve(strict=False))):
+        if rcand in FORBIDDEN_PROFILES_ROOTS:
+            raise SessionReloginFailure(
+                f"Refusing system/shared directory as --profiles-root: {rp!r}.",
+                exit_code=10,
+                code="invalid_profile",
+            )
+    if rp.is_symlink():
+        raise SessionReloginFailure(f"Refusing symlink --profiles-root '{rp}'.", exit_code=10, code="invalid_profile")
+    leaf = rp / bookmaker
+    if leaf.is_symlink():
+        raise SessionReloginFailure(f"Refusing symlink profile dir '{leaf}'.", exit_code=10, code="invalid_profile")
+    return leaf
+
+
+def _acquire_single_flight_lock(lock_file_path: str, *, bookmaker: str, action: str, explicit_override: bool) -> int | None:
+    cleaned = (lock_file_path or "").strip()
+    if not cleaned:
+        return None
+    lp = Path(cleaned)
+    if ".." in lp.parts:
+        raise SessionReloginFailure("Refusing path traversal in --lock-file.", exit_code=14, code="lock_busy")
+    if not explicit_override and not sys.platform.startswith("linux") and not lp.parent.exists():
+        return None
+    try:
+        lp.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    except OSError as exc:
+        raise SessionReloginFailure(
+            f"Cannot prepare lock dir '{lp.parent}': {exc.strerror}.",
+            exit_code=14,
+            code="lock_busy",
+        ) from None
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    old_umask = os.umask(0o077)
+    try:
+        fd = os.open(str(lp), flags, 0o600)
+    except OSError as exc:
+        raise SessionReloginFailure(
+            f"Cannot open single-flight lock '{lp}': {exc.strerror}.",
+            exit_code=14,
+            code="lock_busy",
+        ) from None
+    finally:
+        os.umask(old_umask)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise SessionReloginFailure("Single-flight lock is not a regular file.", exit_code=14, code="lock_busy")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                raise SessionReloginFailure(
+                    f"Single-flight lock '{lp}' is held by another session.",
+                    exit_code=14,
+                    code="lock_busy",
+                ) from None
+            raise SessionReloginFailure(
+                f"Failed acquiring single-flight lock '{lp}': {exc.strerror}.",
+                exit_code=14,
+                code="lock_busy",
+            ) from None
+        try:
+            os.fchmod(fd, 0o600)
+            os.ftruncate(fd, 0)
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.write(fd, f"pid={os.getpid()} mode=session-{action} bookmaker={bookmaker}\n".encode("utf-8"))
+        except OSError:
+            pass
+        return fd
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
+def _release_lock(fd: int | None) -> None:
+    if fd is None:
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+def _load_proxy_route_fail_closed(proxy_config: str, bookmaker: str, *, allow_loopback: bool = False) -> dict[str, Any]:
+    """Reuse phaseb-session-probe's strict 0600/0400 proxy config & TCP validator."""
+    probe_script = Path(__file__).resolve().parent.parent / "readonly-pilot" / "bin" / "phaseb-session-probe"
+    if not probe_script.is_file():
+        probe_script = Path("/opt/surebet-phase-b/readonly-pilot/bin/phaseb-session-probe")
+    if not probe_script.is_file():
+        raise SessionReloginFailure("Proxy validator phaseb-session-probe missing.", exit_code=12, code="proxy_error")
+    loader = importlib.machinery.SourceFileLoader("_relogin_probe_proxy_mod", str(probe_script))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    try:
+        return mod._load_and_verify_proxy_route(proxy_config, bookmaker, allow_loopback=allow_loopback)
+    except Exception as exc:
+        ec = getattr(exc, "exit_code", 12)
+        raise SessionReloginFailure(str(exc), exit_code=int(ec), code="proxy_error") from None
+
+
+def _detect_chrome_binary(explicit: str) -> str:
+    candidates = (
+        explicit,
+        os.environ.get("PHASE_B_CHROME_BIN", ""),
+        shutil.which("chromium") or "",
+        shutil.which("chromium-browser") or "",
+        shutil.which("google-chrome") or "",
+        "/usr/bin/chromium",
+        "/usr/bin/google-chrome",
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    )
+    for cand in candidates:
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    raise SessionReloginFailure("No Chromium/Chrome binary found.", exit_code=12, code="chrome_missing")
+
+
+def _pick_free_cdp_port(requested: int) -> int:
+    if requested != 0:
+        if not (1024 <= requested <= 65535) or requested in RESERVED_CDP_PORTS:
+            raise SessionReloginFailure(f"CDP port {requested} is invalid or reserved.", exit_code=10, code="invalid_cdp_port")
+        return requested
+    for _ in range(16):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = int(s.getsockname()[1])
+        if port not in RESERVED_CDP_PORTS:
+            return port
+    raise SessionReloginFailure("Could not allocate safe ephemeral CDP port.", exit_code=12, code="invalid_cdp_port")
+
+
+def _wait_cdp_ws(port: int, proc: subprocess.Popen[Any], timeout_s: float = 15.0) -> str:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            raise SessionReloginFailure(
+                f"Chromium exited early rc={proc.returncode}.",
+                exit_code=12,
+                code="chrome_exited",
+            )
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=1.0) as r:
+                data = json.loads(r.read().decode("utf-8"))
+                ws = data.get("webSocketDebuggerUrl")
+                if ws:
+                    return str(ws)
+        except Exception:
+            pass
+        time.sleep(0.15)
+    raise SessionReloginFailure("CDP /json/version timed out.", exit_code=12, code="cdp_timeout")
+
+
+@contextmanager
+def _ephemeral_xvfb_display():
+    """Launch a private ephemeral Xvfb on :95-:98 (never :91-:93 or :99)."""
+    xvfb_bin = shutil.which("Xvfb") or ("/usr/bin/Xvfb" if os.path.isfile("/usr/bin/Xvfb") else "")
+    if not xvfb_bin:
+        yield None
+        return
+    chosen_disp: str | None = None
+    for num in (96, 97, 98, 95):
+        if not os.path.exists(f"/tmp/.X11-unix/X{num}"):
+            chosen_disp = f":{num}"
+            break
+    if chosen_disp is None:
+        yield None
+        return
+    disp_num = chosen_disp.lstrip(":")
+    proc = subprocess.Popen(
+        [xvfb_bin, chosen_disp, "-screen", "0", "1280x920x16", "-nolisten", "tcp"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+    )
+    old_disp = os.environ.get("DISPLAY")
+    try:
+        sock_path = f"/tmp/.X11-unix/X{disp_num}"
+        ready = False
+        for _ in range(40):
+            if proc.poll() is not None:
+                break
+            if os.path.exists(sock_path):
+                ready = True
+                break
+            time.sleep(0.05)
+        if not ready:
+            yield None
+            return
+        os.environ["DISPLAY"] = chosen_disp
+        yield chosen_disp
+    finally:
+        if old_disp is None:
+            os.environ.pop("DISPLAY", None)
+        else:
+            os.environ["DISPLAY"] = old_disp
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3.0)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    pass
+
+
+def _graceful_sigint_shutdown(proc: subprocess.Popen[Any] | None) -> None:
+    """Send SIGINT ONLY to main Chromium PID so CookieMonster flushes session+persistent cookies cleanly."""
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        proc.send_signal(signal.SIGINT)
+        proc.wait(timeout=10.0)
+    except Exception:
+        try:
+            proc.terminate()
+            proc.wait(timeout=4.0)
+        except Exception:
+            try:
+                proc.kill()
+                proc.wait(timeout=2.0)
+            except Exception:
+                pass
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="phaseb-session-relogin",
+        description="Isolated session keep-alive & 1-attempt Chrome-autofill relogin for FortunaSK / NikeSK.",
+    )
+    p.add_argument("--action", required=True, choices=sorted(ALLOWED_ACTIONS))
+    p.add_argument("--bookmaker", required=True, choices=sorted(ALLOWED_BOOKMAKERS))
+    p.add_argument("--url", default="")
+    p.add_argument(
+        "--proxy-config",
+        default=os.environ.get("PHASE_B_RO_PROXY_CONFIG") or DEFAULT_PROXY_CONFIG,
+    )
+    p.add_argument("--profiles-root", default=os.environ.get("PHASE_B_RO_PROFILES_DIR") or DEFAULT_PROFILES_DIR)
+    p.add_argument("--user-data-dir", default="")
+    p.add_argument("--chrome-bin", default=os.environ.get("PHASE_B_CHROME_BIN", ""))
+    p.add_argument("--cdp-port", type=int, default=0)
+    p.add_argument("--headed", action="store_true")
+    p.add_argument("--timeout-ms", type=int, default=25000)
+    p.add_argument("--settle-sec", type=float, default=6.0)
+    p.add_argument("--autofill-wait-sec", type=float, default=5.0)
+    p.add_argument("--post-submit-wait-sec", type=float, default=10.0)
+    p.add_argument("--lock-file", default="")
+    p.add_argument("--meminfo", default=os.environ.get("PHASE_B_RO_MEMINFO_PATH", ""))
+    p.add_argument("--cpu-psi", default=os.environ.get("PHASE_B_RO_CPU_PSI_PATH", ""))
+    p.add_argument("--max-cpu-psi", default=os.environ.get("PHASE_B_KEEPALIVE_CPU_PSI_MAX_AVG10", str(HARD_MAX_CPU_PSI_AVG10)))
+    p.add_argument("--min-mem-gib", default=os.environ.get("PHASE_B_RO_MEM_MIN_GIB", str(HARD_MIN_MEM_GIB)))
+    p.add_argument("--offline-fixture", action="store_true")
+    p.add_argument("--allow-loopback-proxy-for-test", action="store_true")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _build_parser().parse_args(argv)
+    env = dict(os.environ)
+    lock_fd: int | None = None
+    proc: subprocess.Popen[Any] | None = None
+    client: Any = None
+    try:
+        verify_safety_locks(env)
+        bookmaker = args.bookmaker
+        action = args.action
+
+        _ensure_repo_on_syspath()
+        from surebet.execution.adapters.driver import (
+            ActiveCdpClient,
+            ActiveCdpPageDriver,
+            cleanup_stale_profile_locks,
+            clear_saved_session_tabs,
+            enforce_single_cdp_tab,
+            ensure_persist_session_cookies_pref,
+        )
+        from surebet.execution.adapters.relogin import (
+            DEFAULT_BOOKMAKER_SESSION_URLS,
+            run_autofill_relogin,
+            run_session_keepalive,
+        )
+        from tools.prefill_proxy import relay as prefill_relay
+
+        target_url = _validate_target_url(
+            args.url or DEFAULT_BOOKMAKER_SESSION_URLS[bookmaker],
+            offline_fixture=bool(args.offline_fixture),
+        )
+        profile_dir = _resolve_profile_dir(bookmaker, args.user_data_dir, args.profiles_root)
+        if not args.offline_fixture and not profile_dir.is_dir():
+            raise SessionReloginFailure(
+                f"Profile directory missing for {bookmaker}.",
+                exit_code=12,
+                code="profile_missing",
+            )
+        if args.offline_fixture:
+            profile_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+
+        env_lock = env.get("PHASE_B_RO_LOCK_FILE", "").strip()
+        explicit_lock = bool(args.lock_file) or bool(env_lock)
+        lock_file_path = args.lock_file or env_lock or DEFAULT_LOCK_FILE
+        lock_fd = _acquire_single_flight_lock(
+            lock_file_path,
+            bookmaker=bookmaker,
+            action=action,
+            explicit_override=explicit_lock,
+        )
+
+        _verify_meminfo(args.meminfo or None, str(args.min_mem_gib).strip())
+        _verify_cpu_psi(args.cpu_psi or None, str(args.max_cpu_psi).strip())
+
+        route: dict[str, Any] | None = None
+        if not args.offline_fixture:
+            route = _load_proxy_route_fail_closed(
+                args.proxy_config,
+                bookmaker,
+                allow_loopback=bool(args.allow_loopback_proxy_for_test),
+            )
+
+        chrome_bin = _detect_chrome_binary(args.chrome_bin)
+        cdp_port = _pick_free_cdp_port(int(args.cdp_port))
+
+        with ExitStack() as stack:
+            cleanup_stale_profile_locks(profile_dir)
+            ensure_persist_session_cookies_pref(profile_dir)
+            clear_saved_session_tabs(profile_dir)
+            stack.callback(clear_saved_session_tabs, profile_dir)
+
+            # Use headed Chromium on ephemeral Xvfb on Linux (required for both FortunaSK
+            # header MFE hydration, session-cookie persistence with restore_on_startup=1,
+            # and Chrome Password Manager autofill for both FortunaSK & NikeSK).
+            use_headed = bool(args.headed)
+            if not use_headed and not args.offline_fixture and sys.platform.startswith("linux"):
+                if os.environ.get("DISPLAY"):
+                    use_headed = True
+                else:
+                    disp = stack.enter_context(_ephemeral_xvfb_display())
+                    if disp:
+                        use_headed = True
+            elif use_headed and not os.environ.get("DISPLAY") and sys.platform.startswith("linux"):
+                stack.enter_context(_ephemeral_xvfb_display())
+
+            cmd: list[str] = [
+                chrome_bin,
+                "--remote-debugging-address=127.0.0.1",
+                f"--remote-debugging-port={cdp_port}",
+                f"--user-data-dir={profile_dir}",
+                "--disable-gpu",
+                "--disable-dev-shm-usage",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--password-store=basic",
+                "--disable-extensions",
+                "--disable-background-networking",
+                "--disable-component-update",
+                "--disable-sync",
+                "--metrics-recording-only",
+                "--renderer-process-limit=1",
+                "--num-raster-threads=1",
+                "--js-flags=--max-old-space-size=256",
+                "--mute-audio",
+                "--window-size=1280,920",
+            ]
+            if route is not None:
+                rh = stack.enter_context(
+                    prefill_relay(
+                        route["scheme"],
+                        route["host"],
+                        route["port"],
+                        route["username"],
+                        route["password"],
+                    )
+                )
+                cmd.extend(
+                    [
+                        f"--proxy-server=http://127.0.0.1:{rh.port}",
+                        "--proxy-bypass-list=<-loopback>",
+                        "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+                        "--disable-quic",
+                        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+                    ]
+                )
+            if not use_headed:
+                cmd.append("--headless=new")
+            cmd.append("about:blank")
+
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                close_fds=True,
+            )
+            try:
+                ws_url = _wait_cdp_ws(cdp_port, proc)
+                client = ActiveCdpClient(ws_url, timeout=18.0)
+                targets = [
+                    t
+                    for t in (client.send("Target.getTargets").get("targetInfos") or ())
+                    if isinstance(t, dict) and t.get("type") == "page"
+                ]
+                if targets:
+                    target_id = str(targets[0]["targetId"])
+                else:
+                    target_id = str(client.send("Target.createTarget", {"url": "about:blank"})["targetId"])
+                tab_count = enforce_single_cdp_tab(client, target_id)
+                session_id = str(
+                    client.send("Target.attachToTarget", {"targetId": target_id, "flatten": True})["sessionId"]
+                )
+                driver = ActiveCdpPageDriver(client, session_id=session_id)
+                if action == "keepalive":
+                    report = run_session_keepalive(
+                        driver,
+                        bookmaker,
+                        target_url=target_url,
+                        timeout_ms=args.timeout_ms,
+                        settle_sec=args.settle_sec,
+                        tab_count=tab_count,
+                    )
+                else:
+                    report = run_autofill_relogin(
+                        driver,
+                        bookmaker,
+                        target_url=target_url,
+                        timeout_ms=args.timeout_ms,
+                        settle_sec=args.settle_sec,
+                        autofill_wait_sec=args.autofill_wait_sec,
+                        post_submit_wait_sec=args.post_submit_wait_sec,
+                        tab_count=tab_count,
+                    )
+                report["tab_count"] = enforce_single_cdp_tab(client, target_id)
+            finally:
+                if client is not None:
+                    try:
+                        client.close()
+                    except Exception:
+                        pass
+                    client = None
+                # Clean SIGINT flush on main Chromium PID preserves both persistent & session cookies!
+                _graceful_sigint_shutdown(proc)
+                proc = None
+
+        print(json.dumps(report, ensure_ascii=False, sort_keys=True))
+        return 0
+    except SessionReloginFailure as exc:
+        err_payload = {
+            "ok": False,
+            "action": args.action,
+            "bookmaker": args.bookmaker,
+            "error": exc.code,
+            "exit_code": exc.exit_code,
+            "detail": str(exc)[:240],
+        }
+        print(json.dumps(err_payload, ensure_ascii=False, sort_keys=True))
+        print(f"PHASEB-SESSION-RELOGIN FAIL-CLOSED: {exc}", file=sys.stderr)
+        return exc.exit_code
+    except Exception as exc:
+        err_payload = {
+            "ok": False,
+            "action": args.action,
+            "bookmaker": args.bookmaker,
+            "error": "relogin_error",
+            "exit_code": 12,
+            "detail": f"{type(exc).__name__}",
+        }
+        print(json.dumps(err_payload, ensure_ascii=False, sort_keys=True))
+        print(f"PHASEB-SESSION-RELOGIN FAIL-CLOSED: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 12
+    finally:
+        _graceful_sigint_shutdown(proc)
+        _release_lock(lock_fd)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
