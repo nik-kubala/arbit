@@ -637,3 +637,325 @@ class PreviewTrackerProxyRoutes(unittest.TestCase):
             cwd=root, capture_output=True, text=True, timeout=10,
         )
         self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
+
+    def test_prefill_build_pair_legs_python_node_contract(self):
+        """P1-1: Real Python tools/prefill.py:checked_pair() & checked_pick() accept Node buildPairLegs()."""
+        import importlib.util
+        import time as _time
+
+        from ..betproof import checked_row
+
+        root = Path(__file__).resolve().parents[3]
+        spec = importlib.util.spec_from_file_location("surebet_tools_prefill_contract", root / "tools" / "prefill.py")
+        assert spec and spec.loader
+        prefill = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(prefill)
+
+        now = _time.time()
+        episode = now - 30.0
+        start = now + 7200.0
+        conf_at = now - 3.0
+        fort_url = "https://www.ifortuna.sk/stavkovanie/futbal/slovensko/slovan-trnava?filter=all&tab=offer"
+        fort_sid = "ufo:opt:ab12-cd34-ef56-gh78"
+        nike_url = "https://www.nike.sk/tipovanie/zapas/987654"
+
+        confirmed_opp = {
+            "key": "arb:contract-confirmed",
+            "live": False,
+            "state": "active",
+            "market": "h2h",
+            "canonical_market": "h2h",
+            "label": "Víťaz zápasu",
+            "payout_basis": "market_outcomes",
+            "profit": 3.85,
+            "first_seen": episode,
+            "active_since": episode,
+            "confirmed_at": conf_at,
+            "actionable": True,
+            "actionable_until": now + 27.0,
+            "identity_verified": True,
+            "identity_provisional": False,
+            "identity_valid_until": now + 300.0,
+            "settlement": "verified",
+            "settlement_status": "compatible",
+            "event": {
+                "id": "ev-c1",
+                "sport": "soccer",
+                "league": "Fallback League That Must Not Overwrite Empty String",
+                "home": "Slovan Bratislava",
+                "away": "Spartak Trnava",
+                "start": start + 60.0,
+                "live": False,
+            },
+            "legs": [
+                {
+                    "bookmaker": "FortunaSK",
+                    "source": "prematch",
+                    "fixture": "ufo:mtch:ab12-cd34",
+                    "market_id": "ufo:mkt:ab12-cd34-ef56",
+                    "selection_id": fort_sid,
+                    "outcome": "home",
+                    "price": 2.15,
+                    "stake": 12.0,
+                    "updated": conf_at,
+                    "confirmed_at": conf_at,
+                    "event_name": "Slovan Bratislava - Spartak Trnava",
+                    "market_name": "Víťaz zápasu",
+                    "selection_name": "Slovan Bratislava",
+                    "native_start": start,
+                    "native_competition": "",  # empty string MUST stay "" (not None / not event.league!)
+                    "deep_link": {
+                        "schema": "surebet-deeplink/1",
+                        "bookmaker": "FortunaSK",
+                        "native_event_id": "ufo:mtch:ab12-cd34",
+                        "native_market_id": "ufo:mkt:ab12-cd34-ef56",
+                        "native_selection_id": fort_sid,
+                        "event_url": fort_url,
+                        "betslip_url": fort_url + "&productSelections=PREMATCH-" + fort_sid.replace(":", "%3A"),
+                        "capabilities": {"event_link": True, "prefill_betslip": True},
+                    },
+                },
+                {
+                    "bookmaker": "NikeSK",
+                    "source": "prematch",
+                    "fixture": "987654",
+                    "market_id": "112233",
+                    "selection_id": "445566",
+                    "outcome": "away",
+                    "price": 2.05,
+                    "stake": 13.0,
+                    "updated": conf_at,
+                    "confirmed_at": conf_at,
+                    "event_name": "Slovan Bratislava - Spartak Trnava",
+                    "market_name": "Víťaz zápasu",
+                    "selection_name": "Spartak Trnava",
+                    "native_start": start,
+                    "native_competition": None,
+                    "deep_link": {
+                        "schema": "surebet-deeplink/1",
+                        "bookmaker": "NikeSK",
+                        "native_event_id": "987654",
+                        "native_market_id": "112233",
+                        "native_selection_id": "445566",
+                        "event_url": nike_url,
+                        "betslip_url": f"{nike_url}?betId=112233&selectionCode=445566",
+                        "capabilities": {"event_link": True, "prefill_betslip": True},
+                    },
+                },
+            ],
+            "allocation": {
+                "valid": True,
+                "guarantee_safe": True,
+                "preliminary": False,
+                "payout_basis": "market_outcomes",
+                "profit_pct": 3.85,
+                "legs": [
+                    {"bookmaker": "FortunaSK", "fixture": "ufo:mtch:ab12-cd34", "market_id": "ufo:mkt:ab12-cd34-ef56",
+                     "selection_id": fort_sid, "outcome": "home", "price": 2.15, "stake": 12.0},
+                    {"bookmaker": "NikeSK", "fixture": "987654", "market_id": "112233",
+                     "selection_id": "445566", "outcome": "away", "price": 2.05, "stake": 13.0},
+                ],
+            },
+            "revalidation": {
+                "status": "confirmed",
+                "force_fresh": True,
+                "guarantee_verified": True,
+                "quotes_fresh": True,
+                "generation": 7,
+                "episode_since": episode,
+                "completed_at": conf_at,
+                "legs": [
+                    {"bookmaker": "FortunaSK", "fixture_id": "ufo:mtch:ab12-cd34", "market_id": "ufo:mkt:ab12-cd34-ef56",
+                     "selection_id": fort_sid, "outcome": "home", "price": 2.15, "confirmed_at": conf_at, "quote_updated_at": conf_at},
+                    {"bookmaker": "NikeSK", "fixture_id": "987654", "market_id": "112233",
+                     "selection_id": "445566", "outcome": "away", "price": 2.05, "confirmed_at": conf_at, "quote_updated_at": conf_at},
+                ],
+            },
+        }
+
+        estimated_opp = {
+            "key": "arb:contract-estimated",
+            "live": False,
+            "state": "active",
+            "klass": "confirmed",
+            "market": "h2h",
+            "canonical_market": "h2h",
+            "label": "Víťaz zápasu",
+            "payout_basis": "market_outcomes",
+            "profit": 4.10,
+            "first_seen": episode,
+            "active_since": episode,
+            "confirmed_at": conf_at,
+            "actionable": False,
+            "manual_review_until": now + 27.0,
+            "identity_verified": True,
+            "identity_provisional": False,
+            "identity_valid_until": now + 300.0,
+            "settlement": "unverified",
+            "settlement_status": "unknown",
+            "event": {
+                "id": "ev-e1",
+                "sport": "icehockey",
+                "league": "Tipos Extraliga",
+                "home": "HC Slovan",
+                "away": "HC Košice",
+                "start": start,
+                "live": False,
+            },
+            "legs": [
+                {
+                    "bookmaker": "FortunaSK",
+                    "source": "prematch",
+                    "fixture": "ufo:mtch:ab12-cd34",
+                    "market_id": "ufo:mkt:ab12-cd34-ef56",
+                    "selection_id": fort_sid,
+                    "outcome": "home",
+                    "price": 2.18,
+                    "stake": 12.0,
+                    "updated": conf_at,
+                    "confirmed_at": conf_at,
+                    "event_name": "HC Slovan - HC Košice",
+                    "market_name": "Víťaz zápasu",
+                    "selection_name": "",  # empty string MUST stay "" (never synthesized!)
+                    "native_start": start,
+                    "native_competition": "",
+                    "deep_link": {
+                        "schema": "surebet-deeplink/1",
+                        "bookmaker": "FortunaSK",
+                        "native_event_id": "ufo:mtch:ab12-cd34",
+                        "native_market_id": "ufo:mkt:ab12-cd34-ef56",
+                        "native_selection_id": fort_sid,
+                        "event_url": fort_url,
+                        "capabilities": {"event_link": True, "prefill_betslip": False},
+                    },
+                },
+                {
+                    "bookmaker": "MonacoBetSK",
+                    "source": "prematch",
+                    "fixture": "mb-1001",
+                    "market_id": "mb-m-1",
+                    "selection_id": "mb-s-2",
+                    "outcome": "away",
+                    "price": 2.08,
+                    "stake": 13.0,
+                    "updated": conf_at,
+                    "confirmed_at": conf_at,
+                    "event_name": "HC Slovan - HC Košice",
+                    "market_name": "Víťaz zápasu",
+                    "selection_name": "HC Košice",
+                    "native_start": start,
+                    "native_competition": "",
+                    "deep_link": {
+                        "schema": "surebet-deeplink/1",
+                        "bookmaker": "MonacoBetSK",
+                        "native_event_id": "mb-1001",
+                        "native_market_id": "mb-m-1",
+                        "native_selection_id": "mb-s-2",
+                        "event_url": None,
+                        "capabilities": {"event_link": False, "prefill_betslip": False},
+                    },
+                },
+            ],
+            "revalidation": {
+                "status": "estimated",
+                "guarantee_verified": False,
+                "quotes_fresh": True,
+                "episode_since": episode,
+                "completed_at": conf_at,
+                "estimated_profit": 4.10,
+                "allocation": {
+                    "valid": True,
+                    "preliminary": True,
+                    "guarantee_safe": False,
+                    "payout_basis": "market_outcomes",
+                    "states": [{"net": 1.0}],
+                    "profit_pct": 4.10,
+                    "legs": [
+                        {"bookmaker": "FortunaSK", "fixture": "ufo:mtch:ab12-cd34", "market_id": "ufo:mkt:ab12-cd34-ef56",
+                         "selection_id": fort_sid, "outcome": "home", "price": 2.18, "stake": 12.0},
+                        {"bookmaker": "MonacoBetSK", "fixture": "mb-1001", "market_id": "mb-m-1",
+                         "selection_id": "mb-s-2", "outcome": "away", "price": 2.08, "stake": 13.0},
+                    ],
+                },
+                "legs": [
+                    {"bookmaker": "FortunaSK", "fixture_id": "ufo:mtch:ab12-cd34", "market_id": "ufo:mkt:ab12-cd34-ef56",
+                     "selection_id": fort_sid, "outcome": "home", "price": 2.18, "confirmed_at": conf_at, "quote_updated_at": conf_at},
+                    {"bookmaker": "MonacoBetSK", "fixture_id": "mb-1001", "market_id": "mb-m-1",
+                     "selection_id": "mb-s-2", "outcome": "away", "price": 2.08, "confirmed_at": conf_at, "quote_updated_at": conf_at},
+                ],
+            },
+        }
+
+        state = {
+            "now": now,
+            "running": True,
+            "error": None,
+            "eligibility": {"ok": True},
+            "opportunities": [confirmed_opp, estimated_opp],
+        }
+
+        node_script = (
+            "import { normalizeArbPayload, buildPairLegs } from './surebet/inspector/redesign/static/preview_arb.js';\n"
+            "let buf = '';\n"
+            "for await (const c of process.stdin) buf += c;\n"
+            "const state = JSON.parse(buf);\n"
+            "const rows = normalizeArbPayload(state, state.now);\n"
+            "const out = Object.fromEntries(rows.map(r => [r.key, buildPairLegs(r)]));\n"
+            "process.stdout.write(JSON.stringify(out));\n"
+        )
+        proc = subprocess.run(
+            ["node", "--input-type=module", "-e", node_script],
+            input=json.dumps(state),
+            cwd=root,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=True,
+        )
+        emitted = json.loads(proc.stdout)
+
+        # 1) Confirmed pair -> checked_pair() AND checked_row() AND checked_pick() (both legs!) MUST pass
+        conf_legs = emitted["arb:contract-confirmed"]
+        self.assertEqual(conf_legs[0][11], "")
+        self.assertIsNone(conf_legs[1][11])
+        pair_req_conf = {
+            "mode": "MANUAL",
+            "key": "arb:contract-confirmed",
+            "episode": episode,
+            "until": now + 25.0,
+            "legs": conf_legs,
+        }
+        checked = prefill.checked_pair(pair_req_conf, state)
+        self.assertEqual(len(checked["legs"]), 2)
+        self.assertIs(checked["manual_review"], False)
+        self.assertEqual(checked["row"]["key"], "arb:contract-confirmed")
+
+        rv_result = {"ok": True, "key": "arb:contract-confirmed", "revalidation": confirmed_opp["revalidation"], "state": state}
+        for idx in (0, 1):
+            pick_req = {
+                "key": "arb:contract-confirmed",
+                "episode": episode,
+                "until": now + 25.0,
+                "index": idx,
+                "legs": conf_legs,
+            }
+            cr = checked_row(pick_req, rv_result, now)
+            self.assertEqual(cr["row"]["key"], "arb:contract-confirmed")
+            target = prefill.checked_pick(pick_req, rv_result)
+            self.assertEqual(target["bookmaker"], confirmed_opp["legs"][idx]["bookmaker"])
+
+        # 2) Estimated pair with "" selection_name & "" native_competition -> checked_pair() MUST pass
+        est_legs = emitted["arb:contract-estimated"]
+        self.assertEqual(est_legs[0][9], "")
+        self.assertEqual(est_legs[0][11], "")
+        pair_req_est = {
+            "mode": "MANUAL",
+            "key": "arb:contract-estimated",
+            "episode": episode,
+            "until": now + 25.0,
+            "legs": est_legs,
+        }
+        est_checked = prefill.checked_pair(pair_req_est, state)
+        self.assertEqual(len(est_checked["legs"]), 2)
+        self.assertIs(est_checked["manual_review"], True)
+        self.assertEqual(est_checked["row"]["key"], "arb:contract-estimated")

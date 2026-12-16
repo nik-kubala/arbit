@@ -29,6 +29,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import secrets
 import shutil
 import socket
@@ -36,11 +37,13 @@ import tempfile
 import threading
 import time
 import unittest
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import urlparse
+from zoneinfo import ZoneInfo
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -245,11 +248,13 @@ class _PreviewFixtureArb:
         self.execution = execution_policy.validate(dict(DEFAULT_POLICY))
         self.start_calls: list[dict] = []
         self.leg_calls: list[tuple[str, str, str]] = []
+        self.state_override = None
         self._base_start = time.time() + 7200.0
         self.revalidator = SimpleNamespace(min_profit_pct=0.5, state_for=lambda _k: None)
 
     def start(self, min_profit=None, stake=None, execution=None):
         with self._stats_lock:
+            raw_min_profit = min_profit
             if min_profit is not None:
                 self.min_profit = float(min_profit)
             if stake is not None:
@@ -261,6 +266,7 @@ class _PreviewFixtureArb:
                     {"total_stake": self.stake, "execution": dict(self.execution)},
                 )
             self.start_calls.append({
+                "raw_min_profit": raw_min_profit,
                 "min_profit": self.min_profit,
                 "stake": self.stake,
                 "execution": dict(self.execution),
@@ -483,7 +489,7 @@ class _PreviewFixtureArb:
             ],
         }
 
-        # 3) Confirmed 12s (warn / elevated reaction window) — NikeSK x TipsportSK
+        # 3) Confirmed 11.5s (warn / elevated reaction window) — NikeSK x TipsportSK
         opp_confirmed_warn = {
             "key": "arb:confirmed-12s-nt",
             "live": False,
@@ -495,11 +501,11 @@ class _PreviewFixtureArb:
             "profit": 3.45,
             "first_seen": now - 55.0,
             "active_since": now - 55.0,
-            "confirmed_at": now - 12.0,
-            "confirmed_age_sec": 12.0,
+            "confirmed_at": now - 11.5,
+            "confirmed_age_sec": 11.5,
             "realizable": True,
             "actionable": True,
-            "actionable_until": now + 18.0,
+            "actionable_until": now + 18.5,
             "identity_verified": True,
             "settlement": "unverified",
             "settlement_status": "unknown",
@@ -507,7 +513,7 @@ class _PreviewFixtureArb:
             "revalidation": {
                 "status": "confirmed",
                 "quotes_fresh": True,
-                "completed_at": now - 12.0,
+                "completed_at": now - 11.5,
                 "confirmed_profit": 3.45,
             },
             "feasibility": {
@@ -516,8 +522,8 @@ class _PreviewFixtureArb:
                 "verification": {
                     "freshness_status": "confirmed",
                     "quotes_confirmed": True,
-                    "confirmed_at": now - 12.0,
-                    "valid_until": now + 18.0,
+                    "confirmed_at": now - 11.5,
+                    "valid_until": now + 18.5,
                 },
             },
             "event": {
@@ -539,8 +545,8 @@ class _PreviewFixtureArb:
                     "outcome": "home",
                     "price": 2.12,
                     "stake": 12.0,
-                    "updated": now - 12.0,
-                    "confirmed_at": now - 12.0,
+                    "updated": now - 11.5,
+                    "confirmed_at": now - 11.5,
                     "event_name": "Carlos Alcaraz - Jannik Sinner",
                     "market_name": "Víťaz zápasu",
                     "selection_name": "Carlos Alcaraz",
@@ -554,8 +560,8 @@ class _PreviewFixtureArb:
                     "outcome": "away",
                     "price": 2.04,
                     "stake": 13.0,
-                    "updated": now - 12.0,
-                    "confirmed_at": now - 12.0,
+                    "updated": now - 11.5,
+                    "confirmed_at": now - 11.5,
                     "event_name": "Carlos Alcaraz - Jannik Sinner",
                     "market_name": "Víťaz zápasu",
                     "selection_name": "Jannik Sinner",
@@ -736,6 +742,8 @@ class _PreviewFixtureArb:
         return [opp_passive, opp_confirmed_ok, opp_confirmed_warn, opp_expired_bad, opp_three_leg]
 
     def state(self) -> dict:
+        if callable(self.state_override):
+            return self.state_override()
         now = time.time()
         opps = self._build_opportunities(now)
         with self._stats_lock:
@@ -992,6 +1000,7 @@ class Preview18796E2EStack:
 
         # Op 1 (Day -2): Settled WIN on Fortuna (+12.00 EUR) — equity peak #1
         t1 = now_us - 2 * day_us
+        self._bt_t1_us = t1
         r1 = send(
             "record_external",
             {
@@ -1053,6 +1062,7 @@ class Preview18796E2EStack:
 
         # Op 2 (Day -1): Settled LOSS on Tipos (-6.00 EUR) — real drawdown trough on equity curve!
         t2 = now_us - day_us
+        self._bt_t2_us = t2
         r2 = send(
             "record_external",
             {
@@ -1241,14 +1251,17 @@ class Preview18796E2EStack:
         return coordinator
 
     def _write_statement_csvs(self) -> None:
+        tz = ZoneInfo("Europe/Bratislava")
+        ts1 = datetime.fromtimestamp(self._bt_t1_us / 1_000_000, tz=tz).strftime("%Y-%m-%d %H:%M")
+        ts2 = datetime.fromtimestamp(self._bt_t2_us / 1_000_000, tz=tz).strftime("%Y-%m-%d %H:%M")
         self.csv_fortuna_path.write_text(
             "ticket_id,stake,payout,odds,status,timestamp\n"
-            "FORT-SYNTH-101,10.00,22.00,2.20,won,2026-12-14 10:00\n",
+            f"FORT-SYNTH-101,10.00,22.00,2.20,won,{ts1}\n",
             encoding="utf-8",
         )
         self.csv_tipos_path.write_text(
             "ticket_id,stake,payout,odds,status,timestamp\n"
-            "TIPOS-SYNTH-202,6.00,0.00,2.10,lost,2026-12-15 11:00\n",
+            f"TIPOS-SYNTH-202,6.00,0.00,2.10,lost,{ts2}\n",
             encoding="utf-8",
         )
 
@@ -1443,9 +1456,20 @@ class Preview18796E2ETest(unittest.TestCase):
 
     # ------------------------------------------------------------------ 1. Nav & Leakage
     def test_01_navigation_zero_operator_tab_leakage_and_support_matrix(self) -> None:
-        # Verify 7/7 support matrix through preview proxy
+        # Verify P2-1 CSP & X-Frame-Options security headers + 7/7 support matrix through preview proxy
         conn = http.client.HTTPConnection("127.0.0.1", self.stack.preview_port, timeout=5)
         try:
+            for doc_path in ("/", "/index.html", "/static/preview.html"):
+                conn.request("GET", doc_path)
+                dres = conn.getresponse()
+                dres.read()
+                self.assertEqual(dres.status, 200)
+                self.assertEqual(dres.getheader("X-Frame-Options"), "DENY")
+                csp = dres.getheader("Content-Security-Policy") or ""
+                self.assertIn("default-src 'self'", csp)
+                self.assertIn("script-src 'self'", csp)
+                self.assertIn("frame-ancestors 'none'", csp)
+                self.assertIn("form-action 'self'", csp)
             conn.request("GET", "/api/prefill/support-matrix")
             res = conn.getresponse()
             raw = res.read()
@@ -1517,12 +1541,12 @@ class Preview18796E2ETest(unittest.TestCase):
                 expect(leg_cards.nth(1)).to_contain_text("2. po prijatí")
                 expect(leg_cards.nth(1).locator(".destination")).to_have_text("Odkaz nie je dostupný")
 
-                # R20 freshness badge for passive 150.34s candidate
+                # R20 freshness badge for passive 150.34s candidate (advances live, zero raw float)
                 fresh_badge = page.locator("#detail .p-arb-summary-badges .p-arb-freshness")
                 expect(fresh_badge).to_have_attribute("data-freshness-phase", "passive_catalog")
                 expect(fresh_badge).to_have_attribute("data-reaction-zone", "waiting")
                 expect(fresh_badge).to_have_class(r"p-pill p-tone-neutral p-arb-freshness")
-                expect(fresh_badge).to_contain_text("Čaká na potvrdenie · vek v ponuke 2 m 30 s")
+                expect(fresh_badge).to_contain_text(re.compile(r"Čaká na potvrdenie · vek v ponuke 2 m 3[0-5] s"))
                 expect(page.locator("#detail .p-arb-banner")).to_have_count(0)
 
                 detail_text = page.locator("#detail").inner_text()
@@ -1541,34 +1565,42 @@ class Preview18796E2ETest(unittest.TestCase):
                 expect(ret_badge).to_have_attribute("data-return-count", "3")
                 expect(ret_badge).to_contain_text("Návrat č. 3")
 
+                # P1-7: Inline calculator leg 0 MUST match Storno leg 1 (Fortuna / HC Slovan Bratislava)
+                opt_rows = page.locator("#detail .p-calc-optimizer .calc-row[data-leg-index]")
+                expect(opt_rows).to_have_count(2)
+                expect(opt_rows.nth(0)).to_have_attribute("data-bookmaker", "FortunaSK")
+                expect(opt_rows.nth(0)).to_contain_text("HC Slovan Bratislava")
+                expect(opt_rows.nth(1)).to_have_attribute("data-bookmaker", "MonacoBetSK")
+                expect(opt_rows.nth(1)).to_contain_text("HC Košice")
+
+                # Check recalc tab leg 1 == FortunaSK (2.18), leg 2 == MonacoBetSK (2.08), then switch back for clean shot
+                page.locator('#detail button[data-mode="recalc"]').click()
+                expect(page.locator("#detail .p-calc-recalc")).to_be_visible()
+                expect(page.locator('#detail .p-calc-recalc select[aria-label="Stávkovka 1. nohy"]')).to_have_value("FortunaSK")
+                expect(page.locator('#detail .p-calc-recalc select[aria-label="Stávkovka 2. nohy"]')).to_have_value("MonacoBetSK")
+                expect(page.locator('#detail .p-calc-recalc input[aria-label="Kurz 1. nohy"]')).to_have_value("2,18")
+                expect(page.locator('#detail .p-calc-recalc input[aria-label="Kurz 2. nohy"]')).to_have_value("2,08")
+                page.locator('#detail button[data-mode="optimizer"]').click()
+
+                # P1-2: Passive candidate MUST disable pair & single-leg prefill buttons with zero POSTs
+                expect(page.locator("#detail .p-arb-prefill-pair")).to_be_disabled()
+                expect(page.locator('#detail .p-arb-prefill-leg[data-bookmaker="MonacoBetSK"]')).to_be_disabled()
+                expect(page.locator("#detail .p-arb-prefill-reason")).to_be_visible()
+                self.assertEqual(self.stack.helper.snapshot_post_calls(), [])
+
                 self._assert_no_horizontal_overflow(page, f"tab1-passive-{vp}")
                 if vp == "desktop":
+                    page.locator("#detail").evaluate("el => { el.scrollTop = 0; }")
                     self._save_shot(page, "desktop-arb.png", brain_name="after-desktop-arb.png")
                 else:
                     self._save_shot(page, "mobile-arb.png")
-
-                # Unified 7/7 quick prefill (incl. MonacoBetSK with event_url: null) -> /hud-pair & /hud
-                page.locator("#detail .p-arb-prefill-pair").click()
-                expect(page.locator("#detail .p-arb-prefill-msg")).to_have_text("ok")
-
-                page.locator('#detail .p-arb-prefill-leg[data-bookmaker="MonacoBetSK"]').click()
-                expect(page.locator("#detail .p-arb-prefill-msg")).to_have_text("ok")
-
-                helper_posts = self.stack.helper.snapshot_post_calls()
-                self.assertGreaterEqual(len(helper_posts), 2)
-                pair_call = next(c for c in helper_posts if c["path"] == "/hud-pair")
-                leg_call = next(c for c in helper_posts if c["path"] == "/hud")
-                self.assertEqual(pair_call["origin"], "http://127.0.0.1:18790")
-                self.assertEqual(leg_call["origin"], "http://127.0.0.1:18790")
-                self.assertIn("MonacoBetSK", [leg[0] for leg in pair_call["body"]["legs"]])
-                self.assertEqual(leg_call["body"]["legs"][leg_call["body"]["index"]][0], "MonacoBetSK")
 
                 # Mobile back button to return to list before clicking other cards
                 if vp == "mobile":
                     page.locator("#detail .back").click()
                     expect(page.locator("#list")).to_be_visible()
 
-                # Confirmed 4s (ok) + FortunaSK -> Tipos storno + /api/arb/leg resolution
+                # Confirmed 4s (ok) + FortunaSK -> Tipos storno + /api/arb/leg resolution + enabled prefill
                 page.locator('#list .offer[data-key="arb:confirmed-4s-ft"]').click()
                 expect(page.locator("#detail .p-arb-summary-badges .p-arb-freshness")).to_have_attribute(
                     "data-freshness-phase", "confirmed_window"
@@ -1580,7 +1612,7 @@ class Preview18796E2ETest(unittest.TestCase):
                     r"p-pill p-tone-ok p-arb-freshness"
                 )
                 expect(page.locator("#detail .p-arb-summary-badges .p-arb-freshness")).to_contain_text(
-                    "Potvrdené pred 4 s · reakčné okno OK"
+                    re.compile(r"Potvrdené pred [4-9] s · reakčné okno OK")
                 )
                 expect(page.locator("#detail .p-arb-storno-step").nth(0)).to_contain_text("Fortuna")
                 expect(page.locator("#detail .p-arb-storno-step").nth(1)).to_contain_text("Tipos")
@@ -1589,10 +1621,27 @@ class Preview18796E2ETest(unittest.TestCase):
                     "href", "https://tipkurz.etipos.sk/zapas/tipos-8802"
                 )
 
+                # Confirmed 2-leg row: BOTH pair prefill & single-leg prefill are ENABLED and hit /hud-pair & /hud
+                expect(page.locator("#detail .p-arb-prefill-pair")).to_be_enabled()
+                page.locator("#detail .p-arb-prefill-pair").click()
+                expect(page.locator("#detail .p-arb-prefill-msg")).to_have_text("ok")
+
+                page.locator('#detail .p-arb-prefill-leg[data-bookmaker="Tipos"]').click()
+                expect(page.locator("#detail .p-arb-prefill-msg")).to_have_text("ok")
+
+                helper_posts = self.stack.helper.snapshot_post_calls()
+                self.assertGreaterEqual(len(helper_posts), 2)
+                pair_call = next(c for c in helper_posts if c["path"] == "/hud-pair")
+                leg_call = next(c for c in helper_posts if c["path"] == "/hud")
+                self.assertEqual(pair_call["origin"], "http://127.0.0.1:18790")
+                self.assertEqual(leg_call["origin"], "http://127.0.0.1:18790")
+                self.assertIn("Tipos", [leg[0] for leg in pair_call["body"]["legs"]])
+                self.assertEqual(leg_call["body"]["legs"][leg_call["body"]["index"]][0], "Tipos")
+
                 if vp == "mobile":
                     page.locator("#detail .back").click()
 
-                # Confirmed 12s (warn)
+                # Confirmed 11.5s (warn / elevated)
                 page.locator('#list .offer[data-key="arb:confirmed-12s-nt"]').click()
                 expect(page.locator("#detail .p-arb-summary-badges .p-arb-freshness")).to_have_attribute(
                     "data-freshness-phase", "confirmed_window"
@@ -1604,14 +1653,14 @@ class Preview18796E2ETest(unittest.TestCase):
                     r"p-pill p-tone-warn p-arb-freshness"
                 )
                 expect(page.locator("#detail .p-arb-summary-badges .p-arb-freshness")).to_contain_text(
-                    "Potvrdené pred 12 s · spomaľuje sa"
+                    re.compile(r"Potvrdené pred 1[1-5] s · spomaľuje sa")
                 )
                 expect(page.locator("#detail .p-arb-banner.p-tone-warn")).to_be_visible()
 
                 if vp == "mobile":
                     page.locator("#detail .back").click()
 
-                # Expired 18s (bad)
+                # Expired 18s (bad) + P1-2 disabled prefill & suppressed links
                 page.locator('#list .offer[data-key="arb:expired-18s-sf"]').click()
                 expect(page.locator("#detail .p-arb-summary-badges .p-arb-freshness")).to_have_attribute(
                     "data-freshness-phase", "expired"
@@ -1625,7 +1674,19 @@ class Preview18796E2ETest(unittest.TestCase):
                 expect(page.locator("#detail .p-arb-summary-badges .p-arb-freshness")).to_contain_text(
                     "Potvrdenie vypršalo (> 15 s) — nutná nová kontrola"
                 )
-                expect(page.locator("#detail .p-arb-banner.p-tone-bad")).to_contain_text("18 s > 15 s")
+                expect(page.locator("#detail .p-arb-banner.p-tone-bad")).to_contain_text(
+                    re.compile(r"(?:1[89]|2[0-9]) s > 15 s")
+                )
+                expect(page.locator("#detail .p-arb-prefill-pair")).to_be_disabled()
+                expect(page.locator("#detail .breakdown .leg").nth(0).locator(".destination")).to_have_text("Odkaz nie je dostupný")
+
+                if vp == "mobile":
+                    page.locator("#detail .back").click()
+
+                # 3-leg confirmed row: pair prefill disabled (legs != 2), single-leg allowed
+                page.locator('#list .offer[data-key="arb:three-leg-h2h"]').click()
+                expect(page.locator("#detail .p-arb-prefill-pair")).to_be_disabled()
+                expect(page.locator('#detail .p-arb-prefill-leg[data-bookmaker="FortunaSK"]')).to_be_enabled()
 
                 if vp == "mobile":
                     page.locator("#detail .back").click()
@@ -1669,12 +1730,13 @@ class Preview18796E2ETest(unittest.TestCase):
 
                 self._assert_no_horizontal_overflow(page, f"tab1-policy-{vp}")
 
-                # Save via POST /api/arb/start (then restore daily_limit=4 for subsequent tests)
+                # Save via POST /api/arb/start (verify P1-4 preserves min_profit, then restore daily_limit=4)
                 before_starts = len(self.stack.arb.start_calls)
                 page.locator('#policyPanel input[aria-label="Denný limit tiketov"]').fill("5")
                 page.locator("#policyPanel .p-policy-save").click()
                 expect(page.locator("#policyPanel .p-policy-status")).to_have_text("Pravidlá uložené.")
                 self.assertEqual(len(self.stack.arb.start_calls), before_starts + 1)
+                self.assertEqual(self.stack.arb.start_calls[-1]["raw_min_profit"], 0.5)
                 self.assertEqual(self.stack.arb.start_calls[-1]["stake"], 25.0)
                 self.assertEqual(self.stack.arb.start_calls[-1]["execution"]["daily_limit"], 5)
 
@@ -1979,6 +2041,263 @@ class Preview18796E2ETest(unittest.TestCase):
 
                 self._assert_no_horizontal_overflow(page, f"tab4-relocked-{vp}")
                 self._assert_clean_telemetry(rec)
+
+    # ------------------------------------------------------------------ 7. AG-REVIEW P1 Gates & Lifecycle
+    def test_07_ag_review_prefill_gates_monacobet_confirmed_running_false_and_live_expiry(self) -> None:
+        base_start = time.time() + 7200.0
+
+        def _make_state(mode: str) -> dict:
+            now = time.time()
+            if mode == "stopped":
+                return {
+                    "now": now,
+                    "running": False,
+                    "error": None,
+                    "params": {"min_profit": 0.5, "stake": 25.0},
+                    "counts": {"prematch": 0, "live": 0},
+                    "opportunities": [],
+                    "pending": [],
+                }
+            if mode == "expiring":
+                exp_at = now + 0.9
+                return {
+                    "now": now,
+                    "running": True,
+                    "error": None,
+                    "params": {"min_profit": 0.5, "stake": 25.0},
+                    "counts": {"prematch": 1, "live": 0},
+                    "opportunities": [{
+                        "key": "arb:expiring-soon",
+                        "live": False,
+                        "state": "active",
+                        "market": "h2h",
+                        "canonical_market": "h2h",
+                        "label": "Víťaz zápasu",
+                        "payout_basis": "market_outcomes",
+                        "profit": 3.5,
+                        "first_seen": now - 20.0,
+                        "active_since": now - 20.0,
+                        "confirmed_at": now - 3.0,
+                        "actionable": True,
+                        "actionable_until": exp_at,
+                        "identity_verified": True,
+                        "settlement": "verified",
+                        "settlement_status": "compatible",
+                        "settlement_tiers": {"completed": "verified", "postponement": "verified"},
+                        "revalidation": {"status": "confirmed", "quotes_fresh": True, "completed_at": now - 3.0},
+                        "event": {"id": "ev-exp", "sport": "soccer", "league": "Test", "home": "A", "away": "B", "start": base_start, "live": False},
+                        "legs": [
+                            {
+                                "bookmaker": "FortunaSK", "source": "prematch", "fixture": "ufo:mtch:e1",
+                                "market_id": "m1", "selection_id": "s1", "outcome": "home", "price": 2.15, "stake": 12.0,
+                                "updated": now - 3.0, "confirmed_at": now - 3.0,
+                                "event_name": "A - B", "market_name": "Víťaz zápasu", "selection_name": "A",
+                                "native_start": base_start, "native_competition": "Test",
+                                "deep_link": {"schema": "surebet-deeplink/1", "bookmaker": "FortunaSK",
+                                              "event_url": "https://www.ifortuna.sk/stavkovanie/futbal/a-b",
+                                              "capabilities": {"event_link": True}},
+                            },
+                            {
+                                "bookmaker": "Tipos", "source": "prematch", "fixture": "9001",
+                                "market_id": "m2", "selection_id": "s2", "outcome": "away", "price": 2.05, "stake": 13.0,
+                                "updated": now - 3.0, "confirmed_at": now - 3.0,
+                                "event_name": "A - B", "market_name": "Víťaz zápasu", "selection_name": "B",
+                                "native_start": base_start, "native_competition": "Test",
+                            },
+                        ],
+                    }],
+                    "pending": [],
+                }
+            # Default "gates": confirmed MonacoBetSK x FortunaSK + pending + incompatible + invalidated
+            return {
+                "now": now,
+                "running": True,
+                "error": None,
+                "params": {"min_profit": 0.5, "stake": 25.0},
+                "counts": {"prematch": 4, "live": 0},
+                "opportunities": [
+                    {
+                        "key": "arb:confirmed-mb",
+                        "live": False,
+                        "state": "active",
+                        "market": "h2h",
+                        "canonical_market": "h2h",
+                        "label": "Víťaz zápasu",
+                        "payout_basis": "market_outcomes",
+                        "profit": 4.5,
+                        "first_seen": now - 30.0,
+                        "active_since": now - 30.0,
+                        "confirmed_at": now - 3.0,
+                        "actionable": True,
+                        "actionable_until": now + 27.0,
+                        "identity_verified": True,
+                        "settlement": "verified",
+                        "settlement_status": "compatible",
+                        "settlement_tiers": {"completed": "verified", "postponement": "verified"},
+                        "revalidation": {"status": "confirmed", "quotes_fresh": True, "completed_at": now - 3.0},
+                        "event": {"id": "ev-mb", "sport": "icehockey", "league": "Extraliga", "home": "Slovan", "away": "Nitra", "start": base_start, "live": False},
+                        "legs": [
+                            {
+                                "bookmaker": "MonacoBetSK", "source": "prematch", "fixture": "mb-701",
+                                "market_id": "mb-m-7", "selection_id": "mb-s-7", "outcome": "away", "price": 2.1, "stake": 13.0,
+                                "updated": now - 3.0, "confirmed_at": now - 3.0,
+                                "event_name": "Slovan - Nitra", "market_name": "Víťaz zápasu", "selection_name": "Nitra",
+                                "native_start": base_start, "native_competition": "",
+                                "deep_link": {"schema": "surebet-deeplink/1", "bookmaker": "MonacoBetSK",
+                                              "event_url": None, "capabilities": {"event_link": False}},
+                            },
+                            {
+                                "bookmaker": "FortunaSK", "source": "prematch", "fixture": "ufo:mtch:mb7",
+                                "market_id": "ufo:mkt:mb7", "selection_id": "ufo:opt:mb7-1", "outcome": "home", "price": 2.15, "stake": 12.0,
+                                "updated": now - 3.0, "confirmed_at": now - 3.0,
+                                "event_name": "Slovan - Nitra", "market_name": "Víťaz zápasu", "selection_name": "Slovan",
+                                "native_start": base_start, "native_competition": "",
+                                "deep_link": {"schema": "surebet-deeplink/1", "bookmaker": "FortunaSK",
+                                              "event_url": "https://www.ifortuna.sk/stavkovanie/hokej/slovan-nitra",
+                                              "capabilities": {"event_link": True}},
+                            },
+                        ],
+                    },
+                    {
+                        "key": "arb:blocked-pending",
+                        "live": False,
+                        "state": "pending",
+                        "market": "h2h",
+                        "label": "Víťaz zápasu",
+                        "payout_basis": "market_outcomes",
+                        "profit": 3.2,
+                        "first_seen": now - 25.0,
+                        "active_since": now - 25.0,
+                        "actionable": False,
+                        "identity_verified": False,
+                        "settlement": "unverified",
+                        "revalidation": {"status": "detected"},
+                        "event": {"id": "ev-p", "sport": "soccer", "league": "Liga", "home": "PendA", "away": "PendB", "start": base_start, "live": False},
+                        "legs": [
+                            {"bookmaker": "FortunaSK", "source": "prematch", "fixture": "pend-1", "market_id": "m1", "selection_id": "s1",
+                             "outcome": "home", "price": 2.1, "stake": 12.0, "updated": now - 20.0,
+                             "event_name": "PendA - PendB", "market_name": "Víťaz", "selection_name": "PendA", "native_start": base_start},
+                            {"bookmaker": "Tipos", "source": "prematch", "fixture": "pend-2", "market_id": "m2", "selection_id": "s2",
+                             "outcome": "away", "price": 2.1, "stake": 13.0, "updated": now - 20.0,
+                             "event_name": "PendA - PendB", "market_name": "Víťaz", "selection_name": "PendB", "native_start": base_start},
+                        ],
+                    },
+                    {
+                        "key": "arb:blocked-incompatible",
+                        "live": False,
+                        "state": "active",
+                        "market": "h2h",
+                        "label": "Víťaz zápasu",
+                        "payout_basis": "market_outcomes",
+                        "profit": 3.1,
+                        "first_seen": now - 24.0,
+                        "active_since": now - 24.0,
+                        "confirmed_at": now - 3.0,
+                        "actionable": True,
+                        "actionable_until": now + 27.0,
+                        "identity_verified": True,
+                        "settlement": "incompatible",
+                        "settlement_status": "incompatible",
+                        "settlement_tiers": {"completed": "incompatible", "postponement": "different"},
+                        "revalidation": {"status": "confirmed", "quotes_fresh": True, "completed_at": now - 3.0},
+                        "event": {"id": "ev-inc", "sport": "soccer", "league": "Liga", "home": "IncA", "away": "IncB", "start": base_start, "live": False},
+                        "legs": [
+                            {"bookmaker": "FortunaSK", "source": "prematch", "fixture": "inc-1", "market_id": "m1", "selection_id": "s1",
+                             "outcome": "home", "price": 2.1, "stake": 12.0, "updated": now - 3.0, "confirmed_at": now - 3.0,
+                             "event_name": "IncA - IncB", "market_name": "Víťaz", "selection_name": "IncA", "native_start": base_start},
+                            {"bookmaker": "Tipos", "source": "prematch", "fixture": "inc-2", "market_id": "m2", "selection_id": "s2",
+                             "outcome": "away", "price": 2.1, "stake": 13.0, "updated": now - 3.0, "confirmed_at": now - 3.0,
+                             "event_name": "IncA - IncB", "market_name": "Víťaz", "selection_name": "IncB", "native_start": base_start},
+                        ],
+                    },
+                    {
+                        "key": "arb:blocked-invalidated",
+                        "live": False,
+                        "state": "active",
+                        "market": "h2h",
+                        "label": "Víťaz zápasu",
+                        "payout_basis": "market_outcomes",
+                        "profit": 3.0,
+                        "first_seen": now - 23.0,
+                        "active_since": now - 23.0,
+                        "actionable": False,
+                        "identity_verified": True,
+                        "settlement": "verified",
+                        "revalidation": {"status": "invalidated"},
+                        "event": {"id": "ev-inv", "sport": "soccer", "league": "Liga", "home": "InvA", "away": "InvB", "start": base_start, "live": False},
+                        "legs": [
+                            {"bookmaker": "FortunaSK", "source": "prematch", "fixture": "inv-1", "market_id": "m1", "selection_id": "s1",
+                             "outcome": "home", "price": 2.1, "stake": 12.0, "updated": now - 10.0,
+                             "event_name": "InvA - InvB", "market_name": "Víťaz", "selection_name": "InvA", "native_start": base_start},
+                            {"bookmaker": "Tipos", "source": "prematch", "fixture": "inv-2", "market_id": "m2", "selection_id": "s2",
+                             "outcome": "away", "price": 2.1, "stake": 13.0, "updated": now - 10.0,
+                             "event_name": "InvA - InvB", "market_name": "Víťaz", "selection_name": "InvB", "native_start": base_start},
+                        ],
+                    },
+                ],
+                "pending": [],
+            }
+
+        try:
+            # (a) Confirmed MonacoBetSK (event_url: null) prefill + blocked states (pending / incompatible / invalidated)
+            self.stack.helper.clear_calls()
+            self.stack.arb.state_override = lambda: _make_state("gates")
+            rec = self._new_guarded_page("desktop")
+            page = rec.page
+            page.goto(f"{self.stack.preview_origin}/", wait_until="networkidle")
+            expect(page.locator("#list .offer")).to_have_count(4)
+
+            page.locator('#list .offer[data-key="arb:confirmed-mb"]').click()
+            expect(page.locator("#detail .p-arb-prefill-pair")).to_be_enabled()
+            page.locator("#detail .p-arb-prefill-pair").click()
+            expect(page.locator("#detail .p-arb-prefill-msg")).to_have_text("ok")
+            page.locator('#detail .p-arb-prefill-leg[data-bookmaker="MonacoBetSK"]').click()
+            expect(page.locator("#detail .p-arb-prefill-msg")).to_have_text("ok")
+            posts = self.stack.helper.snapshot_post_calls()
+            pair_call = next(c for c in posts if c["path"] == "/hud-pair")
+            leg_call = next(c for c in posts if c["path"] == "/hud")
+            self.assertEqual(pair_call["body"]["legs"][0][11], "")
+            self.assertEqual(leg_call["body"]["legs"][leg_call["body"]["index"]][0], "MonacoBetSK")
+
+            # Blocked rows MUST disable prefill AND suppress eventLink without calling /api/arb/leg
+            self.stack.arb.leg_calls.clear()
+            for key in ("arb:blocked-pending", "arb:blocked-incompatible", "arb:blocked-invalidated"):
+                page.locator(f'#list .offer[data-key="{key}"]').click()
+                expect(page.locator("#detail .p-arb-prefill-pair")).to_be_disabled()
+                for leg_btn in page.locator("#detail .p-arb-prefill-leg").all():
+                    expect(leg_btn).to_be_disabled()
+                for dest in page.locator("#detail .breakdown .leg .destination").all():
+                    expect(dest).to_have_text("Odkaz nie je dostupný")
+            self.assertEqual(self.stack.arb.leg_calls, [], "Blocked rows must never query /api/arb/leg")
+            self._assert_clean_telemetry(rec)
+
+            # (b) P1-5: running=False & empty opportunities -> 'unavailable' (NOT 'empty')
+            self.stack.arb.state_override = lambda: _make_state("stopped")
+            rec_stop = self._new_guarded_page("desktop")
+            p_stop = rec_stop.page
+            p_stop.goto(f"{self.stack.preview_origin}/", wait_until="networkidle")
+            expect(p_stop.locator("#notice")).to_be_visible()
+            expect(p_stop.locator("#notice")).to_have_attribute("data-state", "unavailable")
+            expect(p_stop.locator("#notice")).to_contain_text("Aktuálne kurzy sa nepodarilo overiť")
+            expect(p_stop.locator("#stamp")).to_contain_text("Bez aktuálnych údajov")
+            self._assert_clean_telemetry(rec_stop)
+
+            # (c) P1-5: Live expiry timer transitions confirmed -> expired WITHOUT polling and disables controls
+            self.stack.arb.state_override = lambda: _make_state("expiring")
+            rec_exp = self._new_guarded_page("desktop")
+            p_exp = rec_exp.page
+            p_exp.goto(f"{self.stack.preview_origin}/", wait_until="networkidle")
+            expect(p_exp.locator("#detail .p-arb-prefill-pair")).to_be_enabled()
+            expect(p_exp.locator("#detail .breakdown .leg").nth(0).locator(".destination a")).to_be_visible()
+            # Wait for client-side expiry timer (actionable_until was now + 0.9s) to auto-rebuild detail!
+            expect(p_exp.locator("#detail .p-arb-summary-badges .p-arb-freshness")).to_have_attribute(
+                "data-freshness-phase", "expired", timeout=4000
+            )
+            expect(p_exp.locator("#detail .p-arb-prefill-pair")).to_be_disabled()
+            expect(p_exp.locator("#detail .breakdown .leg").nth(0).locator(".destination")).to_have_text("Odkaz nie je dostupný")
+            self._assert_clean_telemetry(rec_exp)
+        finally:
+            self.stack.arb.state_override = None
 
 
 if __name__ == "__main__":
