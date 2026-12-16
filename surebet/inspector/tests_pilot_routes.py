@@ -8,6 +8,7 @@ and real `PilotAuditStore`, plus a loopback `AF_UNIX` mock session broker.
 """
 from __future__ import annotations
 
+import base64
 from contextlib import contextmanager
 import hashlib
 from http.client import HTTPConnection
@@ -20,6 +21,7 @@ import tempfile
 from threading import Thread
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from ..execution.pilot_audit import PilotAuditStore
 from ..execution.pilot_contracts import PilotAttemptStatus
@@ -30,7 +32,10 @@ from .pilot_routes import (
     FilesystemAuditReader,
     PNG_MAGIC,
     PilotApiError,
+    UnixSocketAuditReader,
     UnixSocketSessionBridge,
+    _normalize_status_response,
+    _normalize_timeline_row,
     normalize_check_session_payload,
     normalize_logout_payload,
     normalize_vnc_info,
@@ -240,6 +245,7 @@ def _create_sample_audit(audit_root: Path, attempt_id: str, *, started_at: float
             "selection": "Slovan",
             "expected_odds": "2.15",
             "observed_odds": "2.15",
+            "stake_cents": 700,
             "stake_eur": 7,
             "ticket_id": "FT-1001",
             "outcome": "ACCEPTED",
@@ -283,6 +289,7 @@ def _create_sample_audit(audit_root: Path, attempt_id: str, *, started_at: float
             "click_xy": [412, 288],
             "expected_odds": "2.15",
             "observed_odds": "2.15",
+            "stake_cents": 700,
             "stake_eur": 7,
             "ticket_id": None,
             "outcome": "ok",
@@ -1397,6 +1404,561 @@ class PilotRoutesTest(unittest.TestCase):
             finally:
                 plog.removeHandler(lh)
             self.assertNotIn("UNTRUSTED_SEG_999", "\n".join(captured))
+
+    def test_p1_7_non_default_vnc_metadata_persists_and_clears(self):
+        """AG-REVIEW P1-7: non-default VNC port/idle_timeout/ssh_tunnel_cmd must persist across status & clear on stop/logout."""
+        with _tmp_dir() as tmp:
+            root = Path(tmp).resolve()
+            os.chmod(root, 0o700)
+            _auth, _store, _wrapper, bridge, _audit_dir, routes = self._make_stack(root, env_live="1")
+            bridge.vnc_response = {
+                "bind": "127.0.0.1:5998",
+                "port": 5998,
+                "vnc_url": "vnc://127.0.0.1:5998",
+                "ssh_tunnel_cmd": "ssh -N -L 5998:127.0.0.1:5998 admin@proxmox2",
+                "idle_timeout_sec": 180,
+            }
+            with _running_server(routes) as port:
+                st, _, raw = _call(port, "POST", "/api/pilot/session/FortunaSK/login-start", {}, headers=POST_CREDS)
+                self.assertEqual(st, 200, raw)
+                d = json.loads(raw)
+                for vnc_obj in (
+                    d["vnc"],
+                    d["session"]["vnc"],
+                    d["status"]["sessions"]["FortunaSK"]["vnc"],
+                ):
+                    self.assertTrue(vnc_obj["active"])
+                    self.assertEqual(vnc_obj["port"], 5998)
+                    self.assertEqual(vnc_obj["bind"], "127.0.0.1:5998")
+                    self.assertEqual(vnc_obj["vnc_url"], "vnc://127.0.0.1:5998")
+                    self.assertEqual(vnc_obj["idle_timeout_sec"], 180)
+                    self.assertEqual(vnc_obj["ssh_tunnel_cmd"], "ssh -N -L 5998:127.0.0.1:5998 admin@proxmox2")
+
+                # Subsequent GET /api/pilot/status must NOT revert to hardcoded 5999 / 300
+                st2, _, raw2 = _call(port, "GET", "/api/pilot/status", headers=GET_CREDS)
+                self.assertEqual(st2, 200, raw2)
+                fv = json.loads(raw2)["sessions"]["FortunaSK"]["vnc"]
+                self.assertTrue(fv["active"])
+                self.assertEqual(fv["port"], 5998)
+                self.assertEqual(fv["idle_timeout_sec"], 180)
+                self.assertEqual(fv["ssh_tunnel_cmd"], "ssh -N -L 5998:127.0.0.1:5998 admin@proxmox2")
+
+                # login-stop clears active VNC metadata back to inactive defaults
+                st3, _, raw3 = _call(port, "POST", "/api/pilot/session/FortunaSK/login-stop", {}, headers=POST_CREDS)
+                self.assertEqual(st3, 200, raw3)
+                stopped_vnc = json.loads(raw3)["session"]["vnc"]
+                self.assertFalse(stopped_vnc["active"])
+                self.assertIsNone(stopped_vnc["vnc_url"])
+                self.assertIsNone(stopped_vnc["ssh_tunnel_cmd"])
+                self.assertIsNone(stopped_vnc["started_at"])
+
+                st4, _, raw4 = _call(port, "GET", "/api/pilot/status", headers=GET_CREDS)
+                self.assertEqual(st4, 200)
+                self.assertFalse(json.loads(raw4)["sessions"]["FortunaSK"]["vnc"]["active"])
+                self.assertIsNone(json.loads(raw4)["sessions"]["FortunaSK"]["vnc"]["ssh_tunnel_cmd"])
+
+                # Logout also clears active custom VNC metadata cleanly
+                bridge.vnc_response = {
+                    "bind": "127.0.0.1:5997",
+                    "port": 5997,
+                    "vnc_url": "vnc://127.0.0.1:5997",
+                    "idle_timeout_sec": 240,
+                }
+                self.assertEqual(
+                    _call(port, "POST", "/api/pilot/session/NikeSK/login-start", {}, headers=POST_CREDS)[0], 200
+                )
+                st5, _, raw5 = _call(port, "POST", "/api/pilot/session/NikeSK/logout", {}, headers=POST_CREDS)
+                self.assertEqual(st5, 200, raw5)
+                nv = json.loads(raw5)["session"]["vnc"]
+                self.assertFalse(nv["active"])
+                self.assertIsNone(nv["vnc_url"])
+                self.assertIsNone(nv["ssh_tunnel_cmd"])
+
+    def test_p1_8a_emergency_stop_telegram_notifier_and_no_duplicate_with_engine(self):
+        """AG-REVIEW P1-8(a): emergency-stop & armed session drop notify Telegram on PilotStore, zero duplicates with PilotEngine."""
+        with _tmp_dir() as tmp:
+            root = Path(tmp).resolve()
+            os.chmod(root, 0o700)
+            auth_file = root / "owner.sha256"
+            _write_auth(auth_file)
+            eff_clock = lambda: 1797424230.0
+            store = PilotStore(
+                root / "p18a" / "pilot.sqlite3",
+                reset_live_on_boot=True,
+                env={"PHASE_B_LIVE_EXECUTION": "1"},
+                clock=eff_clock,
+            )
+            self.addCleanup(store.close)
+            bridge = _FakeSessionBridge()
+            alerts: list[dict] = []
+
+            class _MockTelegram:
+                enabled = True
+
+                def notify_anomaly_stop(self, anomaly_kind: str, reason: str, **kwargs):
+                    alerts.append({"anomaly_kind": anomaly_kind, "reason": reason, **kwargs})
+                    return {"ok": True}
+
+            mock_tg = _MockTelegram()
+            routes = RouteRegistry()
+            register_pilot_routes(
+                routes,
+                store,
+                ORIGIN,
+                auth_file,
+                session_bridge=bridge,
+                telegram_notifier=mock_tg,
+                clock=eff_clock,
+            )
+            with _running_server(routes) as port:
+                # 1) Emergency stop directly against PilotStore -> fires notify_anomaly_stop ONCE
+                st, _, raw = _call(
+                    port, "POST", "/api/pilot/emergency-stop", {"reason": "Ručný STOP test"}, headers=POST_CREDS
+                )
+                self.assertEqual(st, 200, raw)
+                self.assertEqual(len(alerts), 1)
+                self.assertEqual(alerts[0]["anomaly_kind"], "OPERATOR_EMERGENCY_STOP")
+                self.assertIn("Ručný STOP test", alerts[0]["reason"])
+
+                # 2) Clear halt, arm LIVE, then session probe sees logout -> fires LOGGED_OUT ONCE
+                self.assertEqual(
+                    _call(port, "POST", "/api/pilot/config", {"acknowledge_halt": True}, headers=POST_CREDS)[0], 200
+                )
+                self.assertEqual(_call(port, "POST", "/api/pilot/session/FortunaSK/check", {}, headers=POST_CREDS)[0], 200)
+                self.assertEqual(_call(port, "POST", "/api/pilot/session/NikeSK/check", {}, headers=POST_CREDS)[0], 200)
+                self.assertEqual(_call(port, "POST", "/api/pilot/config", {"mode": "live"}, headers=POST_CREDS)[0], 200)
+                bridge.check_responses["FortunaSK"] = {
+                    "logged_in": False,
+                    "status": "logged_out",
+                    "guest_detected": True,
+                    "reason": "idle_logout",
+                }
+                st2, _, raw2 = _call(port, "POST", "/api/pilot/session/FortunaSK/check", {}, headers=POST_CREDS)
+                self.assertEqual(st2, 200, raw2)
+                self.assertEqual(len(alerts), 2)
+                self.assertEqual(alerts[1]["anomaly_kind"], "LOGGED_OUT")
+                self.assertEqual(alerts[1]["bookmaker"], "FortunaSK")
+
+            # 3) Raising telegram_notifier must NEVER break emergency-stop HTTP 200
+            class _BoomTelegram:
+                enabled = True
+
+                def notify_anomaly_stop(self, *args, **kwargs):
+                    raise RuntimeError("telegram transport failure")
+
+            routes_boom = RouteRegistry()
+            register_pilot_routes(
+                routes_boom, store, ORIGIN, auth_file, telegram_notifier=_BoomTelegram(), clock=eff_clock
+            )
+            with _running_server(routes_boom) as port_b:
+                st_b, _, raw_b = _call(port_b, "POST", "/api/pilot/emergency-stop", {}, headers=POST_CREDS)
+                self.assertEqual(st_b, 200, raw_b)
+                self.assertTrue(json.loads(raw_b)["halted"])
+
+            # 4) Engine-style service that owns `.telegram` & `.emergency_stop` -> ZERO duplicate sends!
+            engine_alerts: list[dict] = []
+
+            class _EngineTg:
+                enabled = True
+
+                def notify_anomaly_stop(self, anomaly_kind: str, reason: str, **kwargs):
+                    engine_alerts.append({"anomaly_kind": anomaly_kind, "reason": reason, **kwargs})
+                    return {"ok": True}
+
+            shared_tg = _EngineTg()
+
+            class _FakeEngineService:
+                def __init__(self, st_obj, tg_obj):
+                    self._store = st_obj
+                    self.telegram = tg_obj
+
+                def get_status(self):
+                    return self._store.build_status()
+
+                def emergency_stop(self, reason=None, *, authorize=None):
+                    out = self._store.latch_halt(
+                        code="OPERATOR_EMERGENCY_STOP",
+                        reason=reason or "engine_stop",
+                        preserve_existing_if_more_severe=True,
+                        authorize=authorize,
+                    )
+                    self.telegram.notify_anomaly_stop("OPERATOR_EMERGENCY_STOP", reason or "engine_stop")
+                    return out
+
+            routes_eng = RouteRegistry()
+            register_pilot_routes(
+                routes_eng,
+                _FakeEngineService(store, shared_tg),
+                ORIGIN,
+                auth_file,
+                telegram_notifier=shared_tg,
+                clock=eff_clock,
+            )
+            with _running_server(routes_eng) as port_e:
+                st_e, _, raw_e = _call(
+                    port_e, "POST", "/api/pilot/emergency-stop", {"reason": "no_dup"}, headers=POST_CREDS
+                )
+                self.assertEqual(st_e, 200, raw_e)
+                self.assertEqual(len(engine_alerts), 1)
+
+            # 5) _setup_pilot wires PilotTelegramNotifier.from_env() cleanly when enabled
+            setup_alerts: list[dict] = []
+
+            class _EnvMockTg:
+                enabled = True
+
+                def notify_anomaly_stop(self, anomaly_kind: str, reason: str, **kwargs):
+                    setup_alerts.append({"anomaly_kind": anomaly_kind, "reason": reason, **kwargs})
+                    return {"ok": True}
+
+            setup_routes = RouteRegistry()
+            setup_args = SimpleNamespace(
+                pilot_state_db=str(root / "setup_tg" / "state.sqlite3"),
+                pilot_audit_dir=str(root / "setup_tg_audits"),
+                pilot_session_socket=None,
+                pilot_audit_socket=None,
+                bettracker_auth_file=str(auth_file),
+                history_dir=str(root),
+            )
+            with patch(
+                "surebet.execution.pilot_telegram.PilotTelegramNotifier.from_env",
+                return_value=_EnvMockTg(),
+            ):
+                setup_store = _setup_pilot(
+                    setup_args, setup_routes, ORIGIN, "127.0.0.1", logging.getLogger("test"), True
+                )
+            self.assertIsNotNone(setup_store)
+            self.addCleanup(setup_store.close)
+            with _running_server(setup_routes) as port_s:
+                st_s, _, _ = _call(
+                    port_s, "POST", "/api/pilot/emergency-stop", {"reason": "from_setup"}, headers=POST_CREDS
+                )
+                self.assertEqual(st_s, 200)
+                self.assertEqual(len(setup_alerts), 1)
+                self.assertEqual(setup_alerts[0]["anomaly_kind"], "OPERATOR_EMERGENCY_STOP")
+
+    def test_p1_8b_unix_socket_audit_reader_and_setup_cli_flag(self):
+        """AG-REVIEW P1-8(b): UnixSocketAuditReader enforces regex, secret stripping, PNG magic & size over AF_UNIX."""
+        with _tmp_dir() as tmp:
+            root = Path(tmp).resolve()
+            os.chmod(root, 0o700)
+            auth_file = root / "owner.sha256"
+            _write_auth(auth_file)
+            sock_path = root / "pilot_audit.sock"
+            seen_reqs: list[dict] = []
+            stop_flag = [False]
+
+            srv_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv_sock.bind(str(sock_path))
+            srv_sock.listen(16)
+            srv_sock.settimeout(0.2)
+
+            def _serve_audit_broker():
+                try:
+                    while not stop_flag[0]:
+                        try:
+                            conn, _ = srv_sock.accept()
+                        except socket.timeout:
+                            continue
+                        except OSError:
+                            break
+                        with conn:
+                            line = conn.makefile("rb").readline(16384)
+                            if not line:
+                                continue
+                            req = json.loads(line.decode("utf-8"))
+                            seen_reqs.append(req)
+                            act = req.get("action")
+                            if act == "count_attempts":
+                                rep = {"ok": True, "total": 1}
+                            elif act == "list_attempts":
+                                rep = {
+                                    "ok": True,
+                                    "total": 1,
+                                    "items": [
+                                        {
+                                            "attempt_id": "20261216-160000_ipc01",
+                                            "started_at": 1797424200.0,
+                                            "mode": "DRY_RUN",
+                                            "status": "DRY_RUN_COMPLETE",
+                                            "date_bratislava": "2026-12-16",
+                                            "password": "IPC_SECRET_PASSWORD_STRIP",
+                                        },
+                                        {
+                                            "attempt_id": "../evil_attempt_id",
+                                            "mode": "DRY_RUN",
+                                            "status": "DRY_RUN_COMPLETE",
+                                        },
+                                    ],
+                                }
+                            elif act == "read_attempt":
+                                if req.get("attempt_id") == "20261216-160000_ipc01":
+                                    rep = {
+                                        "ok": True,
+                                        "summary": {
+                                            "attempt_id": "20261216-160000_ipc01",
+                                            "started_at": 1797424200.0,
+                                            "mode": "DRY_RUN",
+                                            "status": "DRY_RUN_COMPLETE",
+                                            "cookies": "IPC_SECRET_COOKIE_STRIP",
+                                        },
+                                        "screenshots": ["0001_step_before.png", "../evil.png", "bad.html"],
+                                        "timeline": [
+                                            {
+                                                "step_seq": 1,
+                                                "ts_utc": "2026-12-16T12:30:01Z",
+                                                "bookmaker": "FortunaSK",
+                                                "action": "prepare_leg",
+                                                "frame_url": "https://www.ifortuna.sk/p?token=IPC_URL_SECRET",
+                                                "stake_cents": 700,
+                                                "stake_eur": 7,
+                                                "authorization": "Bearer IPC_AUTH_SECRET",
+                                            }
+                                        ],
+                                    }
+                                else:
+                                    rep = {"ok": False, "http_status": 404, "error": "not_found"}
+                            elif act == "read_screenshot":
+                                fn = req.get("filename")
+                                if req.get("attempt_id") == "20261216-160000_ipc01" and fn == "0001_step_before.png":
+                                    rep = {
+                                        "ok": True,
+                                        "png_base64": base64.b64encode(VALID_PNG).decode("ascii"),
+                                    }
+                                elif fn == "0002_fake.png":
+                                    rep = {
+                                        "ok": True,
+                                        "png_base64": base64.b64encode(b"NOT_A_PNG_AT_ALL").decode("ascii"),
+                                    }
+                                elif fn == "0003_badb64.png":
+                                    rep = {"ok": True, "png_base64": "!!!not-valid-base64!!!"}
+                                else:
+                                    rep = {"ok": False, "http_status": 404, "error": "not_found"}
+                            else:
+                                rep = {"ok": False, "http_status": 400, "error": "invalid_request"}
+                            conn.sendall(json.dumps(rep).encode("utf-8") + b"\n")
+                finally:
+                    srv_sock.close()
+
+            t = Thread(target=_serve_audit_broker, daemon=True)
+            t.start()
+            try:
+                # 1) Direct client-side traversal rejection BEFORE any IPC send
+                reader = UnixSocketAuditReader(sock_path, timeout_sec=5.0)
+                with self.assertRaises(PilotApiError):
+                    reader.read_attempt("../etc")
+                with self.assertRaises(PilotApiError):
+                    reader.read_screenshot_bytes("20261216-160000_ipc01", "../secret.png")
+                with self.assertRaises(PilotApiError):
+                    reader.read_screenshot_bytes("20261216-160000_ipc01", "dom.html")
+                self.assertEqual(seen_reqs, [])
+
+                # 2) _setup_pilot with --pilot-audit-socket wires UnixSocketAuditReader end-to-end
+                setup_routes = RouteRegistry()
+                setup_args = SimpleNamespace(
+                    pilot_state_db=str(root / "ipc_pilot" / "state.sqlite3"),
+                    pilot_audit_dir=str(root / "unreadable_never_used"),
+                    pilot_session_socket=None,
+                    pilot_audit_socket=str(sock_path),
+                    bettracker_auth_file=str(auth_file),
+                    history_dir=str(root),
+                )
+                setup_store = _setup_pilot(
+                    setup_args, setup_routes, ORIGIN, "127.0.0.1", logging.getLogger("test"), True
+                )
+                self.assertIsNotNone(setup_store)
+                self.addCleanup(setup_store.close)
+
+                with _running_server(setup_routes) as port:
+                    # status pulls recent_audit_count via count_attempts IPC
+                    st, _, raw = _call(port, "GET", "/api/pilot/status", headers=GET_CREDS)
+                    self.assertEqual(st, 200, raw)
+                    self.assertEqual(json.loads(raw)["recent_audit_count"], 1)
+
+                    # list_attempts strips secrets and drops invalid attempt_id rows
+                    st, _, raw = _call(port, "GET", "/api/pilot/audits", headers=GET_CREDS)
+                    self.assertEqual(st, 200, raw)
+                    self.assertNotIn(b"IPC_SECRET_PASSWORD_STRIP", raw)
+                    lst = json.loads(raw)
+                    self.assertEqual([it["attempt_id"] for it in lst["items"]], ["20261216-160000_ipc01"])
+
+                    # read_attempt strips secrets, filters non-PNG/traversal screenshots, preserves stake_cents
+                    st, _, raw = _call(port, "GET", "/api/pilot/audits/20261216-160000_ipc01", headers=GET_CREDS)
+                    self.assertEqual(st, 200, raw)
+                    for sec in (b"IPC_SECRET_COOKIE_STRIP", b"IPC_URL_SECRET", b"IPC_AUTH_SECRET"):
+                        self.assertNotIn(sec, raw, sec)
+                    det = json.loads(raw)
+                    self.assertEqual(det["screenshots"], ["0001_step_before.png"])
+                    self.assertEqual(det["timeline"][0]["stake_cents"], 700)
+                    self.assertEqual(det["timeline"][0]["frame_url"], "https://www.ifortuna.sk/p")
+
+                    # Valid PNG screenshot returns exact bytes
+                    st, hdrs, raw = _call(
+                        port,
+                        "GET",
+                        "/api/pilot/audits/20261216-160000_ipc01/screenshot/0001_step_before.png",
+                        headers=GET_CREDS,
+                    )
+                    self.assertEqual((st, hdrs.get("content-type"), raw), (200, "image/png", VALID_PNG))
+
+                    # Fake PNG header, invalid base64, missing attempt -> 404
+                    self.assertEqual(
+                        _call(
+                            port,
+                            "GET",
+                            "/api/pilot/audits/20261216-160000_ipc01/screenshot/0002_fake.png",
+                            headers=GET_CREDS,
+                        )[0],
+                        404,
+                    )
+                    self.assertEqual(
+                        _call(
+                            port,
+                            "GET",
+                            "/api/pilot/audits/20261216-160000_ipc01/screenshot/0003_badb64.png",
+                            headers=GET_CREDS,
+                        )[0],
+                        404,
+                    )
+                    self.assertEqual(
+                        _call(port, "GET", "/api/pilot/audits/20261216-999999_missing", headers=GET_CREDS)[0], 404
+                    )
+
+                # Explicit --pilot-audit-socket without BetTracker auth fails closed with ValueError
+                with self.assertRaises(ValueError):
+                    _setup_pilot(
+                        SimpleNamespace(
+                            pilot_state_db=None,
+                            pilot_audit_dir=None,
+                            pilot_session_socket=None,
+                            pilot_audit_socket=str(sock_path),
+                            bettracker_auth_file=None,
+                            history_dir=str(root),
+                        ),
+                        RouteRegistry(),
+                        ORIGIN,
+                        "127.0.0.1",
+                        logging.getLogger("test"),
+                        False,
+                    )
+            finally:
+                stop_flag[0] = True
+                t.join(timeout=5.0)
+
+    def test_p2_round2_hardening_ssh_guest_timeout_stake_cents_urlsplit_content_length(self):
+        """AG-REVIEW P2s: SSH regex, guest vs gate_kind precedence, 45s timeout, uppercase halted_code, stake_cents, urlsplit & Content-Length."""
+        # P2-a: _SAFE_SSH_CMD_RE rejects mismatched ports, tabs, newlines, leading '-' option injection, multi-'@'
+        for bad_ssh in (
+            "ssh -N -L 5998:127.0.0.1:5999 proxmox2",
+            "ssh -N -L 5999:127.0.0.1:5999 -oProxyCommand=id",
+            "ssh -N -L 5999:127.0.0.1:5999 user@-evil",
+            "ssh -N -L 5999:127.0.0.1:5999\tproxmox2",
+            "ssh -N -L 5999:127.0.0.1:5999 proxmox2\n",
+            "ssh -N -L 5999:127.0.0.1:5999 a@b@c",
+        ):
+            v = normalize_vnc_info({"port": 5999, "ssh_tunnel_cmd": bad_ssh}, active=True)
+            self.assertEqual(
+                v["ssh_tunnel_cmd"],
+                "ssh -N -L 127.0.0.1:5999:127.0.0.1:5999 proxmox2",
+                bad_ssh,
+            )
+        good_v = normalize_vnc_info(
+            {"port": 5998, "ssh_tunnel_cmd": "ssh -N -L 127.0.0.1:5998:127.0.0.1:5998 ops@proxmox2"},
+            active=True,
+        )
+        self.assertEqual(good_v["ssh_tunnel_cmd"], "ssh -N -L 127.0.0.1:5998:127.0.0.1:5998 ops@proxmox2")
+
+        # P2-b: guest_detected / logged_out / login_required takes precedence over generic gate_kind/gate_blocked
+        guest_login_gate = normalize_check_session_payload(
+            "FortunaSK",
+            {
+                "logged_in": False,
+                "status": "logged_out",
+                "guest_detected": True,
+                "gate_blocked": True,
+                "gate_kind": "login_required",
+            },
+        )
+        self.assertEqual(guest_login_gate["status"], "logged_out")
+        self.assertFalse(guest_login_gate["needs_attention"])
+
+        # Real captcha/WAF gate still yields needs_attention
+        captcha_gate = normalize_check_session_payload(
+            "NikeSK",
+            {
+                "logged_in": False,
+                "guest_detected": True,
+                "gate_blocked": True,
+                "gate_kind": "captcha",
+            },
+        )
+        self.assertEqual(captcha_gate["status"], "needs_attention")
+        self.assertTrue(captcha_gate["needs_attention"])
+
+        # P2-c: UnixSocketSessionBridge default timeout is 45.0s; halted_code normalized uppercase
+        self.assertEqual(UnixSocketSessionBridge("/tmp/nonexistent.sock")._timeout, 45.0)
+        norm_st = _normalize_status_response(
+            {"halted": True, "halted_code": "operator_emergency_stop", "halted_reason": "test"},
+            now_ts=1797424230.0,
+        )
+        self.assertEqual(norm_st["halted_code"], "OPERATOR_EMERGENCY_STOP")
+
+        # P2-d: _normalize_timeline_row preserves exact stake_cents (whole & fractional; rejects bool/neg)
+        row_whole = _normalize_timeline_row("20261216-120000_t1", {"stake_cents": 700, "action": "submit"}, 1)
+        self.assertEqual((row_whole["stake_cents"], row_whole["stake_eur"]), (700, 7))
+        row_frac = _normalize_timeline_row(
+            "20261216-120000_t1", {"stake_cents": 750, "stake_eur": "7.50", "action": "submit"}, 2
+        )
+        self.assertEqual((row_frac["stake_cents"], row_frac["stake_eur"]), (750, "7.50"))
+        row_bad = _normalize_timeline_row("20261216-120000_t1", {"stake_cents": True, "action": "submit"}, 3)
+        self.assertIsNone(row_bad["stake_cents"])
+
+        # P2-e: server.py urlsplit rejects ';params' smuggling & malformed/duplicate Content-Length returns 400 (and 403 unauth)
+        with _tmp_dir() as tmp:
+            root = Path(tmp).resolve()
+            os.chmod(root, 0o700)
+            _auth, _store, _wrapper, _bridge, _audit_dir, routes = self._make_stack(root, env_live="0")
+            with _running_server(routes) as port:
+                # ';params' path smuggling must NOT match /api/pilot/status
+                st_smug, _, _ = _call(port, "GET", "/api/pilot/status;foo=bar", headers=GET_CREDS)
+                self.assertEqual(st_smug, 404)
+
+                # Malformed & duplicate Content-Length on authenticated POST -> 400
+                for cl_pairs in (
+                    [("Content-Length", "1_000")],
+                    [("Content-Length", "-5")],
+                    [("Content-Length", "notanint")],
+                    [("Content-Length", "2"), ("Content-Length", "2")],
+                ):
+                    st_cl, _, _ = _call_raw(
+                        port,
+                        "POST",
+                        "/api/pilot/config",
+                        [
+                            ("Host", NETLOC),
+                            ("Origin", ORIGIN),
+                            ("Authorization", f"Bearer {KEY}"),
+                            ("Content-Type", "application/json"),
+                            *cl_pairs,
+                        ],
+                        b"{}",
+                    )
+                    self.assertEqual(st_cl, 400, cl_pairs)
+
+                # Unauthenticated POST with malformed Content-Length still fails closed with 403 (auth-before-parse!)
+                st_unauth, _, raw_unauth = _call_raw(
+                    port,
+                    "POST",
+                    "/api/pilot/config",
+                    [
+                        ("Host", NETLOC),
+                        ("Origin", ORIGIN),
+                        ("Content-Type", "application/json"),
+                        ("Content-Length", "1_000"),
+                    ],
+                    b"{}",
+                )
+                self.assertEqual((st_unauth, json.loads(raw_unauth)), (403, {"error": "forbidden"}))
 
 
 def run() -> None:

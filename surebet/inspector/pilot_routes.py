@@ -20,6 +20,7 @@ Strict security invariants:
 """
 from __future__ import annotations
 
+import base64
 import calendar
 import copy
 from datetime import datetime, timezone
@@ -106,6 +107,11 @@ MAX_TIMELINE_STEPS: int = 500
 MAX_TIMELINE_BYTES: int = 4 * 1024 * 1024
 MAX_ATTEMPT_JSON_BYTES: int = 512 * 1024
 MAX_BRIDGE_RESPONSE_BYTES: int = 64 * 1024
+MAX_AUDIT_IPC_JSON_BYTES: int = 6 * 1024 * 1024
+MAX_AUDIT_IPC_SCREENSHOT_BYTES: int = 12 * 1024 * 1024
+_AUDIT_IPC_ACTIONS: frozenset[str] = frozenset(
+    ("count_attempts", "list_attempts", "read_attempt", "read_screenshot")
+)
 
 DEFAULT_VNC_PORT: int = 5999
 RESERVED_VNC_PORTS: frozenset[int] = frozenset((5901, 5902, 5903))
@@ -136,7 +142,8 @@ _ATTEMPT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{1,127}$")
 _SCREENSHOT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}\.png$")
 _DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
 _SAFE_SSH_CMD_RE = re.compile(
-    r"^ssh\s+(?:-N\s+)?-L\s+(?:127\.0\.0\.1:)?\d{4}:127\.0\.0\.1:\d{4}\s+[A-Za-z0-9._@-]{1,64}$"
+    r"\Assh (?:-N )?-L (?:127\.0\.0\.1:)?(?P<p1>\d{4}):127\.0\.0\.1:(?P=p1) "
+    r"(?:[A-Za-z0-9][A-Za-z0-9._-]{0,31}@)?[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z"
 )
 _VNC_BIND_RE = re.compile(r"^127\.0\.0\.1:(\d{4})$")
 _VNC_URL_RE = re.compile(r"^vnc://127\.0\.0\.1:(\d{4})$")
@@ -607,7 +614,11 @@ def normalize_vnc_info(raw: Mapping[str, Any] | None, *, active: bool) -> dict[s
 
     default_ssh = f"ssh -N -L 127.0.0.1:{port}:127.0.0.1:{port} {DEFAULT_SSH_TARGET}"
     raw_ssh = src.get("ssh_tunnel_cmd") if src.get("ssh_tunnel_cmd") is not None else src.get("ssh_tunnel")
-    ssh_cmd = raw_ssh.strip() if isinstance(raw_ssh, str) and _SAFE_SSH_CMD_RE.fullmatch(raw_ssh.strip()) else default_ssh
+    ssh_cmd = default_ssh
+    if isinstance(raw_ssh, str) and "\n" not in raw_ssh and "\r" not in raw_ssh and "\t" not in raw_ssh:
+        ssh_m = _SAFE_SSH_CMD_RE.fullmatch(raw_ssh)
+        if ssh_m and int(ssh_m.group("p1")) == port:
+            ssh_cmd = raw_ssh
 
     return {
         "active": bool(active),
@@ -618,6 +629,23 @@ def normalize_vnc_info(raw: Mapping[str, Any] | None, *, active: bool) -> dict[s
         "started_at": started_at,
         "idle_timeout_sec": idle_sec,
     }
+
+
+def _extract_vnc_raw(raw: Mapping[str, Any]) -> dict[str, Any] | None:
+    vnc_src: dict[str, Any] = {}
+    if isinstance(raw.get("vnc"), Mapping):
+        vnc_src.update(raw["vnc"])
+    for flat_k, vnc_k in (
+        ("vnc_port", "port"),
+        ("vnc_bind", "bind"),
+        ("vnc_url", "vnc_url"),
+        ("vnc_ssh_tunnel_cmd", "ssh_tunnel_cmd"),
+        ("vnc_idle_timeout_sec", "idle_timeout_sec"),
+        ("vnc_started_at", "started_at"),
+    ):
+        if raw.get(flat_k) is not None and vnc_src.get(vnc_k) is None:
+            vnc_src[vnc_k] = raw[flat_k]
+    return vnc_src or None
 
 
 def _default_session_obj(bookmaker: str) -> dict[str, Any]:
@@ -679,8 +707,20 @@ def normalize_check_session_payload(
         "error",
         "unhealthy",
     }
+    blocking_gate_kinds = {
+        "captcha",
+        "challenge_2fa",
+        "cloudflare_waf",
+        "waf_blocked",
+        "maintenance",
+        "geo_block",
+        "http_403_forbidden",
+        "http_429_rate_limit",
+        "http_407_proxy_auth",
+    }
     logged_out_statuses = {"logged_out", "guest", "expired", "session_expired", "anonymous"}
     healthy_statuses = {"logged_in", "healthy", "ok"}
+    gate_kind_low = gate_kind.lower()
 
     attention_reason: str | None = None
     if vnc_active:
@@ -701,15 +741,20 @@ def normalize_check_session_payload(
         logged_in = False
         needs_attention = True
         attention_reason = _redact_text(_enum_str(reason) or "active_browser_lock")[:256]
-    elif gate_blocked or (gate_kind and gate_kind.lower() not in ("none", "ok")) or raw_status_low in attention_statuses:
+    elif raw_status_low in attention_statuses or gate_kind_low in blocking_gate_kinds:
         status = "needs_attention"
         logged_in = False
         needs_attention = True
         attention_reason = _redact_text(str(reason or gate_kind or raw_status or "session_needs_attention"))[:256]
-    elif guest_detected or raw_status_low in logged_out_statuses:
+    elif guest_detected or raw_status_low in logged_out_statuses or gate_kind_low == "login_required":
         status = "logged_out"
         logged_in = False
         needs_attention = False
+    elif gate_blocked or (gate_kind and gate_kind_low not in ("none", "ok")):
+        status = "needs_attention"
+        logged_in = False
+        needs_attention = True
+        attention_reason = _redact_text(str(reason or gate_kind or raw_status or "session_needs_attention"))[:256]
     elif healthy_flag is False:
         status = "needs_attention"
         logged_in = False
@@ -737,7 +782,7 @@ def normalize_check_session_payload(
     else:
         bal_minor, bal_eur, bal_display = None, None, None
 
-    vnc_obj = normalize_vnc_info(raw.get("vnc") if isinstance(raw.get("vnc"), Mapping) else None, active=vnc_active)
+    vnc_obj = normalize_vnc_info(_extract_vnc_raw(raw), active=vnc_active)
     return {
         "bookmaker": bookmaker,
         "status": status,
@@ -819,7 +864,7 @@ def _normalize_session_snapshot(bookmaker: str, raw: Any) -> dict[str, Any]:
 
     bal_minor, bal_eur, bal_display = _parse_balance(raw) if logged_in else (None, None, None)
     try:
-        vnc = normalize_vnc_info(raw.get("vnc") if isinstance(raw.get("vnc"), Mapping) else None, active=login_active)
+        vnc = normalize_vnc_info(_extract_vnc_raw(raw), active=login_active)
     except PilotApiError:
         vnc = normalize_vnc_info(None, active=False)
 
@@ -950,7 +995,7 @@ def _normalize_status_response(
         "master_env_live_allowed": master_env_live,
         "allow_unverified_pilot": bool(raw.get("allow_unverified_pilot", False)),
         "halted": halted,
-        "halted_code": _enum_str(raw["halted_code"]) if raw.get("halted_code") else None,
+        "halted_code": (_enum_str(raw["halted_code"]).strip().upper() or None) if raw.get("halted_code") else None,
         "halted_reason": _redact_text(str(raw["halted_reason"]))[:256] if raw.get("halted_reason") else None,
         "halted_at": _parse_timestamp(raw.get("halted_at")),
         "halted_attempt_id": str(raw["halted_attempt_id"]) if raw.get("halted_attempt_id") else None,
@@ -1006,7 +1051,7 @@ class UnixSocketSessionBridge:
     lines to the local broker socket and validates every response field fail-closed.
     """
 
-    def __init__(self, socket_path: str | os.PathLike[str], *, timeout_sec: float = 30.0) -> None:
+    def __init__(self, socket_path: str | os.PathLike[str], *, timeout_sec: float = 45.0) -> None:
         self._path = str(socket_path)
         self._timeout = float(timeout_sec)
 
@@ -1087,13 +1132,46 @@ def _validate_screenshot_name(filename: str) -> str:
     return filename
 
 
-def _open_regular_nofollow(path: Path, max_bytes: int) -> bytes | None:
-    """Read a bounded regular file strictly without following symlinks on the leaf."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+def _open_dir_nofollow(path: Path) -> int | None:
+    """Open an existing non-symlink directory as a file descriptor."""
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(str(path), flags)
     except OSError:
         return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode):
+            os.close(fd)
+            return None
+        return fd
+    except OSError:
+        os.close(fd)
+        return None
+
+
+def _open_child_dir_nofollow(parent_fd: int, name: str) -> int | None:
+    """Open a single-segment non-symlink child directory via `dir_fd` (TOCTOU-safe)."""
+    if not name or "/" in name or "\\" in name or name in (".", ".."):
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(name, flags, dir_fd=parent_fd)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode):
+            os.close(fd)
+            return None
+        return fd
+    except OSError:
+        os.close(fd)
+        return None
+
+
+def _read_regular_fd(fd: int, max_bytes: int) -> bytes | None:
+    """Read a bounded regular file from an already-opened fd and always close it."""
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
@@ -1113,6 +1191,28 @@ def _open_regular_nofollow(path: Path, max_bytes: int) -> bytes | None:
         return None
     finally:
         os.close(fd)
+
+
+def _open_regular_nofollow(path: Path, max_bytes: int) -> bytes | None:
+    """Read a bounded regular file strictly without following symlinks on the leaf."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError:
+        return None
+    return _read_regular_fd(fd, max_bytes)
+
+
+def _open_regular_nofollow_at(dir_fd: int, filename: str, max_bytes: int) -> bytes | None:
+    """Read a bounded single-segment regular file relative to `dir_fd` without following symlinks."""
+    if not filename or "/" in filename or "\\" in filename or filename in (".", ".."):
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(filename, flags, dir_fd=dir_fd)
+    except OSError:
+        return None
+    return _read_regular_fd(fd, max_bytes)
 
 
 def _normalize_click_xy(raw: Any) -> dict[str, int] | None:
@@ -1179,6 +1279,22 @@ def _normalize_timeline_row(attempt_id: str, row: Mapping[str, Any], fallback_se
     else:
         ts_utc_out = None
 
+    raw_stake_cents = clean.get("stake_cents")
+    stake_cents = (
+        raw_stake_cents
+        if isinstance(raw_stake_cents, int) and not isinstance(raw_stake_cents, bool) and raw_stake_cents >= 0
+        else None
+    )
+    raw_stake_eur = clean.get("stake_eur")
+    if isinstance(raw_stake_eur, int) and not isinstance(raw_stake_eur, bool) and raw_stake_eur >= 0:
+        stake_eur: int | str | None = raw_stake_eur
+    elif isinstance(raw_stake_eur, str) and raw_stake_eur.strip():
+        stake_eur = raw_stake_eur.strip()[:32]
+    elif stake_cents is not None and stake_cents % 100 == 0:
+        stake_eur = stake_cents // 100
+    else:
+        stake_eur = None
+
     out: dict[str, Any] = {
         "step_seq": step_seq,
         "ts_utc": ts_utc_out,
@@ -1197,11 +1313,8 @@ def _normalize_timeline_row(attempt_id: str, row: Mapping[str, Any], fallback_se
         "click_xy": _normalize_click_xy(clean.get("click_xy")),
         "expected_odds": str(clean["expected_odds"]) if clean.get("expected_odds") is not None else None,
         "observed_odds": str(clean["observed_odds"]) if clean.get("observed_odds") is not None else None,
-        "stake_eur": (
-            clean["stake_eur"]
-            if isinstance(clean.get("stake_eur"), int) and not isinstance(clean.get("stake_eur"), bool)
-            else None
-        ),
+        "stake_cents": stake_cents,
+        "stake_eur": stake_eur,
         "ticket_id": str(clean["ticket_id"])[:128] if clean.get("ticket_id") is not None else None,
         "outcome": str(clean["outcome"]) if clean.get("outcome") is not None else None,
         "error_code": str(clean["error_code"]) if clean.get("error_code") is not None else None,
@@ -1232,63 +1345,35 @@ def _normalize_attempt_summary(attempt_id: str, raw: Mapping[str, Any]) -> dict[
 
 
 class FilesystemAuditReader:
-    """Hardened read-only forensic audit directory reader (zero symlink traversal, PNG-only)."""
+    """Hardened read-only forensic audit directory reader (`dir_fd`, `O_NOFOLLOW`, PNG-only)."""
 
     def __init__(self, audit_root: str | os.PathLike[str]) -> None:
         self._root = Path(audit_root)
 
-    def _safe_root(self) -> Path | None:
-        try:
-            st = os.lstat(str(self._root))
-        except OSError:
-            return None
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-            return None
-        try:
-            return self._root.resolve(strict=True)
-        except OSError:
-            return None
+    def _open_root_fd(self) -> int | None:
+        return _open_dir_nofollow(self._root)
 
-    def _safe_attempt_dir(self, attempt_id: str) -> Path | None:
-        aid = _validate_attempt_id(attempt_id)
-        root = self._safe_root()
-        if root is None:
-            return None
-        cand = root / aid
-        try:
-            st = os.lstat(str(cand))
-        except OSError:
-            return None
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-            return None
-        try:
-            resolved = cand.resolve(strict=True)
-        except OSError:
-            return None
-        if resolved.parent != root or resolved.name != aid:
-            return None
-        return resolved
-
-    def _list_png_names(self, attempt_dir: Path) -> list[str]:
+    def _list_png_names_fd(self, attempt_fd: int) -> list[str]:
         names: list[str] = []
         try:
-            with os.scandir(attempt_dir) as it:
-                for entry in it:
-                    if not _SCREENSHOT_NAME_RE.fullmatch(entry.name):
-                        continue
-                    try:
-                        if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
-                            continue
-                    except OSError:
-                        continue
-                    names.append(entry.name)
+            entries = os.listdir(attempt_fd)
         except OSError:
             return []
+        for name in entries:
+            if not _SCREENSHOT_NAME_RE.fullmatch(name):
+                continue
+            try:
+                st = os.lstat(name, dir_fd=attempt_fd)
+            except OSError:
+                continue
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                continue
+            names.append(name)
         names.sort()
         return names
 
-    def _read_summary(self, attempt_dir: Path) -> dict[str, Any] | None:
-        raw = _open_regular_nofollow(attempt_dir / "attempt.json", MAX_ATTEMPT_JSON_BYTES)
+    def _read_summary_fd(self, attempt_fd: int, attempt_id: str) -> dict[str, Any] | None:
+        raw = _open_regular_nofollow_at(attempt_fd, "attempt.json", MAX_ATTEMPT_JSON_BYTES)
         if raw is None:
             return None
         try:
@@ -1297,29 +1382,31 @@ class FilesystemAuditReader:
             return None
         if not isinstance(parsed, dict):
             return None
-        summary = _normalize_attempt_summary(attempt_dir.name, parsed)
+        summary = _normalize_attempt_summary(attempt_id, parsed)
         if "screenshot_count" not in summary:
-            summary["screenshot_count"] = len(self._list_png_names(attempt_dir))
+            summary["screenshot_count"] = len(self._list_png_names_fd(attempt_fd))
         return summary
 
     def count_attempts(self) -> int:
-        root = self._safe_root()
-        if root is None:
+        root_fd = self._open_root_fd()
+        if root_fd is None:
             return 0
         count = 0
         try:
-            with os.scandir(root) as it:
-                for entry in it:
-                    if not _ATTEMPT_ID_RE.fullmatch(entry.name):
-                        continue
-                    try:
-                        if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
-                            continue
-                    except OSError:
-                        continue
-                    count += 1
+            for name in os.listdir(root_fd):
+                if not _ATTEMPT_ID_RE.fullmatch(name):
+                    continue
+                try:
+                    st = os.lstat(name, dir_fd=root_fd)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                    continue
+                count += 1
         except OSError:
             return 0
+        finally:
+            os.close(root_fd)
         return count
 
     def list_attempts(
@@ -1331,8 +1418,8 @@ class FilesystemAuditReader:
         mode: str | None = None,
         date: str | None = None,
     ) -> dict[str, Any]:
-        root = self._safe_root()
-        if root is None:
+        root_fd = self._open_root_fd()
+        if root_fd is None:
             return {
                 "schema": "surebet.pilot.audits.list.v1",
                 "total": 0,
@@ -1342,28 +1429,29 @@ class FilesystemAuditReader:
             }
         items: list[dict[str, Any]] = []
         try:
-            with os.scandir(root) as it:
-                for entry in it:
-                    if not _ATTEMPT_ID_RE.fullmatch(entry.name):
-                        continue
-                    try:
-                        if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
-                            continue
-                    except OSError:
-                        continue
-                    adir = root / entry.name
-                    summary = self._read_summary(adir)
-                    if summary is None:
-                        continue
-                    if status and status != "all" and str(summary.get("status") or "") != status:
-                        continue
-                    if mode and mode.lower() != "all" and str(summary.get("mode") or "").upper() != mode.upper():
-                        continue
-                    if date and str(summary.get("date_bratislava") or "") != date:
-                        continue
-                    items.append(summary)
+            for name in os.listdir(root_fd):
+                if not _ATTEMPT_ID_RE.fullmatch(name):
+                    continue
+                attempt_fd = _open_child_dir_nofollow(root_fd, name)
+                if attempt_fd is None:
+                    continue
+                try:
+                    summary = self._read_summary_fd(attempt_fd, name)
+                finally:
+                    os.close(attempt_fd)
+                if summary is None:
+                    continue
+                if status and status != "all" and str(summary.get("status") or "") != status:
+                    continue
+                if mode and mode.lower() != "all" and str(summary.get("mode") or "").upper() != mode.upper():
+                    continue
+                if date and str(summary.get("date_bratislava") or "") != date:
+                    continue
+                items.append(summary)
         except OSError:
             items = []
+        finally:
+            os.close(root_fd)
 
         items.sort(
             key=lambda x: (
@@ -1383,16 +1471,27 @@ class FilesystemAuditReader:
         }
 
     def read_attempt(self, attempt_id: str) -> dict[str, Any] | None:
-        adir = self._safe_attempt_dir(attempt_id)
-        if adir is None:
+        aid = _validate_attempt_id(attempt_id)
+        root_fd = self._open_root_fd()
+        if root_fd is None:
             return None
-        summary = self._read_summary(adir)
-        if summary is None:
-            return None
-        screenshots = self._list_png_names(adir)
-        timeline: list[dict[str, Any]] = []
-        truncated = False
-        raw_tl = _open_regular_nofollow(adir / "timeline.jsonl", MAX_TIMELINE_BYTES)
+        attempt_fd: int | None = None
+        try:
+            attempt_fd = _open_child_dir_nofollow(root_fd, aid)
+            if attempt_fd is None:
+                return None
+            summary = self._read_summary_fd(attempt_fd, aid)
+            if summary is None:
+                return None
+            screenshots = self._list_png_names_fd(attempt_fd)
+            timeline: list[dict[str, Any]] = []
+            truncated = False
+            raw_tl = _open_regular_nofollow_at(attempt_fd, "timeline.jsonl", MAX_TIMELINE_BYTES)
+        finally:
+            if attempt_fd is not None:
+                os.close(attempt_fd)
+            os.close(root_fd)
+
         if raw_tl is not None:
             for idx, line in enumerate(raw_tl.splitlines(), start=1):
                 stripped = line.strip()
@@ -1406,13 +1505,13 @@ class FilesystemAuditReader:
                 except (UnicodeDecodeError, ValueError):
                     continue
                 if isinstance(row, dict):
-                    timeline.append(_normalize_timeline_row(adir.name, row, idx))
+                    timeline.append(_normalize_timeline_row(aid, row, idx))
         if "step_count" not in summary:
             summary["step_count"] = len(timeline)
         summary["screenshot_count"] = len(screenshots)
         return {
             "schema": "surebet.pilot.audit.detail.v1",
-            "attempt_id": adir.name,
+            "attempt_id": aid,
             "summary": summary,
             "screenshots": screenshots,
             "timeline_truncated": truncated,
@@ -1420,27 +1519,223 @@ class FilesystemAuditReader:
         }
 
     def read_screenshot_bytes(self, attempt_id: str, filename: str) -> bytes | None:
+        aid = _validate_attempt_id(attempt_id)
         fname = _validate_screenshot_name(filename)
-        adir = self._safe_attempt_dir(attempt_id)
-        if adir is None:
+        root_fd = self._open_root_fd()
+        if root_fd is None:
             return None
-        target = adir / fname
+        attempt_fd: int | None = None
         try:
-            st = os.lstat(str(target))
-        except OSError:
-            return None
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-            return None
-        try:
-            resolved = target.resolve(strict=True)
-        except OSError:
-            return None
-        if resolved.parent != adir or resolved.name != fname:
-            return None
-        raw = _open_regular_nofollow(resolved, MAX_SCREENSHOT_BYTES)
+            attempt_fd = _open_child_dir_nofollow(root_fd, aid)
+            if attempt_fd is None:
+                return None
+            raw = _open_regular_nofollow_at(attempt_fd, fname, MAX_SCREENSHOT_BYTES)
+        finally:
+            if attempt_fd is not None:
+                os.close(attempt_fd)
+            os.close(root_fd)
         if raw is None or len(raw) < len(PNG_MAGIC) or not raw.startswith(PNG_MAGIC):
             return None
         return raw
+
+
+class UnixSocketAuditReader:
+    """Read-only `AF_UNIX` IPC audit reader for cross-user `0700` audit directories.
+
+    Enforces strict client-side `attempt_id`/`filename` regex validation before
+    IPC, secret sanitization on JSON responses, bounded replies, and strict
+    base64 + PNG magic + `<= 8 MiB` verification on screenshots.
+    """
+
+    def __init__(self, socket_path: str | os.PathLike[str], *, timeout_sec: float = 15.0) -> None:
+        self._path = str(socket_path)
+        self._timeout = float(timeout_sec)
+
+    def _call(
+        self,
+        action: str,
+        params: Mapping[str, Any] | None = None,
+        *,
+        max_reply_bytes: int = MAX_AUDIT_IPC_JSON_BYTES,
+        sanitize_response: bool = True,
+    ) -> dict[str, Any]:
+        if action not in _AUDIT_IPC_ACTIONS:
+            raise PilotApiError(400, "invalid_request", "Nepovolená akcia audit brokera.")
+        req: dict[str, Any] = {"action": action}
+        if params:
+            for k, v in params.items():
+                if k != "action" and not _is_secret_key(str(k)):
+                    req[k] = v
+        wire = json.dumps(req, separators=(",", ":")).encode("utf-8") + b"\n"
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                client.settimeout(2.0)
+                client.connect(self._path)
+                client.sendall(wire)
+                client.settimeout(self._timeout)
+                with client.makefile("rb") as reader:
+                    reply = reader.readline(max_reply_bytes + 1)
+        except OSError:
+            raise PilotApiError(
+                503,
+                "audit_broker_unavailable",
+                "Lokálny audit broker nie je dostupný.",
+            ) from None
+        if not reply or len(reply) > max_reply_bytes or not reply.endswith(b"\n"):
+            raise PilotApiError(503, "audit_broker_unavailable", "Neplatná odpoveď audit brokera.")
+        try:
+            parsed = json.loads(reply.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            raise PilotApiError(503, "audit_broker_unavailable", "Neplatný JSON z audit brokera.") from None
+        if not isinstance(parsed, dict):
+            raise PilotApiError(503, "audit_broker_unavailable", "Neplatná štruktúra odpovede audit brokera.")
+        http_status = parsed.get("http_status")
+        if isinstance(http_status, int) and not isinstance(http_status, bool) and http_status not in (200, 404):
+            code = str(parsed.get("error") or "audit_broker_error")
+            detail = _redact_text(str(parsed.get("detail") or parsed.get("reason") or ""))[:256] or None
+            raise PilotApiError(http_status if http_status in _ALLOWED_ERROR_STATUSES else 503, code, detail)
+        if sanitize_response:
+            return _sanitize_payload(parsed)
+        return parsed
+
+    def count_attempts(self) -> int:
+        parsed = self._call("count_attempts")
+        for key in ("total", "count"):
+            val = parsed.get(key)
+            if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+                return val
+        raise PilotApiError(503, "audit_broker_unavailable", "Neplatný počet auditov z brokera.")
+
+    def list_attempts(
+        self,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+        status: str | None = None,
+        mode: str | None = None,
+        date: str | None = None,
+    ) -> dict[str, Any]:
+        if isinstance(limit, bool) or not isinstance(limit, int) or not (1 <= limit <= 200):
+            raise PilotApiError(400, "invalid_request", "limit musí byť 1..200.")
+        if isinstance(offset, bool) or not isinstance(offset, int) or not (0 <= offset <= 100_000):
+            raise PilotApiError(400, "invalid_request", "offset musí byť 0..100000.")
+        st_clean = status or "all"
+        if st_clean not in AUDIT_STATUS_FILTERS:
+            raise PilotApiError(400, "invalid_request", "Neplatný filter status.")
+        mode_clean = "all" if not mode or mode.lower() == "all" else mode.upper()
+        if mode is not None and mode not in AUDIT_MODE_FILTERS:
+            raise PilotApiError(400, "invalid_request", "Neplatný filter mode.")
+        date_clean = _validate_iso_date(date) if date is not None else None
+
+        parsed = self._call(
+            "list_attempts",
+            {
+                "limit": limit,
+                "offset": offset,
+                "status": st_clean,
+                "mode": mode_clean,
+                "date": date_clean,
+            },
+        )
+        if parsed.get("ok") is False:
+            detail = _redact_text(str(parsed.get("detail") or "Chyba audit brokera."))[:256]
+            raise PilotApiError(503, str(parsed.get("error") or "audit_broker_error"), detail)
+        raw_items = parsed.get("items")
+        if not isinstance(raw_items, list):
+            raise PilotApiError(503, "audit_broker_unavailable", "Neplatný zoznam auditov z brokera.")
+        items: list[dict[str, Any]] = []
+        for it in raw_items[:limit]:
+            if not isinstance(it, Mapping):
+                continue
+            aid = str(it.get("attempt_id") or "")
+            if not _ATTEMPT_ID_RE.fullmatch(aid):
+                continue
+            items.append(_normalize_attempt_summary(aid, it))
+        raw_total = parsed.get("total", len(items))
+        total = raw_total if isinstance(raw_total, int) and not isinstance(raw_total, bool) and raw_total >= 0 else len(items)
+        return {
+            "schema": "surebet.pilot.audits.list.v1",
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "items": items,
+        }
+
+    def read_attempt(self, attempt_id: str) -> dict[str, Any] | None:
+        aid = _validate_attempt_id(attempt_id)
+        parsed = self._call("read_attempt", {"attempt_id": aid})
+        if (
+            parsed.get("http_status") == 404
+            or parsed.get("found") is False
+            or parsed.get("error") == "not_found"
+        ):
+            return None
+        if parsed.get("ok") is False:
+            detail = _redact_text(str(parsed.get("detail") or "Chyba audit brokera."))[:256]
+            raise PilotApiError(503, str(parsed.get("error") or "audit_broker_error"), detail)
+        summary_raw = parsed.get("summary")
+        if not isinstance(summary_raw, Mapping):
+            return None
+        screenshots_raw = parsed.get("screenshots") if isinstance(parsed.get("screenshots"), list) else []
+        screenshots = sorted(
+            s for s in screenshots_raw if isinstance(s, str) and _SCREENSHOT_NAME_RE.fullmatch(s)
+        )
+        tl_raw = parsed.get("timeline") if isinstance(parsed.get("timeline"), list) else []
+        timeline = [
+            _normalize_timeline_row(aid, row, idx)
+            for idx, row in enumerate(tl_raw[:MAX_TIMELINE_STEPS], start=1)
+            if isinstance(row, Mapping)
+        ]
+        truncated = bool(parsed.get("timeline_truncated")) or len(tl_raw) > MAX_TIMELINE_STEPS
+        summary = _normalize_attempt_summary(aid, summary_raw)
+        if "step_count" not in summary:
+            summary["step_count"] = len(timeline)
+        summary["screenshot_count"] = len(screenshots)
+        return {
+            "schema": "surebet.pilot.audit.detail.v1",
+            "attempt_id": aid,
+            "summary": summary,
+            "screenshots": screenshots,
+            "timeline_truncated": truncated,
+            "timeline": timeline,
+        }
+
+    def read_screenshot_bytes(self, attempt_id: str, filename: str) -> bytes | None:
+        aid = _validate_attempt_id(attempt_id)
+        fname = _validate_screenshot_name(filename)
+        parsed = self._call(
+            "read_screenshot",
+            {"attempt_id": aid, "filename": fname},
+            max_reply_bytes=MAX_AUDIT_IPC_SCREENSHOT_BYTES,
+            sanitize_response=False,
+        )
+        if (
+            parsed.get("http_status") == 404
+            or parsed.get("found") is False
+            or parsed.get("error") == "not_found"
+        ):
+            return None
+        if parsed.get("ok") is False:
+            return None
+        raw_b64 = (
+            parsed.get("png_base64")
+            if parsed.get("png_base64") is not None
+            else (
+                parsed.get("data_base64")
+                if parsed.get("data_base64") is not None
+                else parsed.get("content_base64")
+            )
+        )
+        max_b64_len = ((MAX_SCREENSHOT_BYTES + 2) // 3) * 4 + 16
+        if not isinstance(raw_b64, str) or not raw_b64 or len(raw_b64) > max_b64_len:
+            return None
+        try:
+            raw_bytes = base64.b64decode(raw_b64.encode("ascii"), validate=True)
+        except (ValueError, UnicodeEncodeError):
+            return None
+        if len(raw_bytes) < len(PNG_MAGIC) or len(raw_bytes) > MAX_SCREENSHOT_BYTES or not raw_bytes.startswith(PNG_MAGIC):
+            return None
+        return raw_bytes
 
 
 # ------------------------------------------------------------------ Request Validators
@@ -1616,6 +1911,26 @@ def _validate_empty_session_body(payload: dict[str, Any]) -> None:
 # ------------------------------------------------------------------ Route Registration
 
 
+def _flat_vnc_fields(vnc_info: Mapping[str, Any] | None, *, active: bool) -> dict[str, Any]:
+    if not active or not isinstance(vnc_info, Mapping):
+        return {
+            "vnc_port": None,
+            "vnc_bind": None,
+            "vnc_url": None,
+            "vnc_ssh_tunnel_cmd": None,
+            "vnc_idle_timeout_sec": None,
+            "vnc_started_at": None,
+        }
+    return {
+        "vnc_port": vnc_info.get("port"),
+        "vnc_bind": vnc_info.get("bind"),
+        "vnc_url": vnc_info.get("vnc_url"),
+        "vnc_ssh_tunnel_cmd": vnc_info.get("ssh_tunnel_cmd"),
+        "vnc_idle_timeout_sec": vnc_info.get("idle_timeout_sec"),
+        "vnc_started_at": vnc_info.get("started_at"),
+    }
+
+
 def register_pilot_routes(
     routes: Any,
     pilot_service: Any,
@@ -1625,6 +1940,7 @@ def register_pilot_routes(
     session_bridge: Any = None,
     audit_reader: Any = None,
     audit_root: str | os.PathLike[str] | None = None,
+    telegram_notifier: Any = None,
     session_max_age_sec: float = DEFAULT_SESSION_CHECK_MAX_AGE_SEC,
     clock: Callable[[], float] = time.time,
 ) -> None:
@@ -1643,6 +1959,47 @@ def register_pilot_routes(
         audits = None
 
     session_lock = threading.Lock()
+    vnc_cache_lock = threading.Lock()
+    active_vnc_cache: dict[str, dict[str, Any]] = {}
+
+    def _service_handles_telegram() -> bool:
+        """Return True iff `pilot_service` itself dispatches urgent Telegram STOP alerts."""
+        if not callable(getattr(pilot_service, "emergency_stop", None)):
+            return False
+        svc_tg = getattr(pilot_service, "telegram", None)
+        if svc_tg is None:
+            svc_tg = getattr(pilot_service, "telegram_notifier", None)
+        if svc_tg is None:
+            return False
+        if svc_tg is telegram_notifier:
+            return True
+        if type(svc_tg).__name__ == "NullPilotTelegramNotifier":
+            return False
+        return callable(getattr(svc_tg, "notify_anomaly_stop", None)) and bool(getattr(svc_tg, "enabled", True))
+
+    def _safe_notify_stop(
+        anomaly_kind: str,
+        reason: str,
+        *,
+        bookmaker: str | None = None,
+    ) -> None:
+        """Fire urgent STOP alert via `telegram_notifier` when `pilot_service` does not already send one."""
+        if telegram_notifier is None or _service_handles_telegram():
+            return
+        fn = getattr(telegram_notifier, "notify_anomaly_stop", None)
+        if not callable(fn):
+            return
+        try:
+            kwargs: dict[str, Any] = {}
+            if bookmaker is not None:
+                kwargs["bookmaker"] = bookmaker
+            fn(
+                anomaly_kind=str(anomaly_kind).strip().upper() or "OPERATOR_EMERGENCY_STOP",
+                reason=_redact_text(str(reason or ""))[:256] or "Manuálny STOP operátorom",
+                **kwargs,
+            )
+        except Exception as exc:
+            log.warning("pilot telegram notify error %s", type(exc).__name__)
 
     def _authorize_for(headers: Any) -> Callable[[], None]:
         def _authorize() -> None:
@@ -1673,12 +2030,47 @@ def register_pilot_routes(
         return None
 
     def _format_status(raw: Mapping[str, Any]) -> dict[str, Any]:
-        return _normalize_status_response(
+        status = _normalize_status_response(
             raw,
             audit_count=_audit_count(),
             session_max_age_sec=session_max_age_sec,
             now_ts=float(clock()),
         )
+        raw_sessions = raw.get("sessions") if isinstance(raw.get("sessions"), Mapping) else {}
+        with vnc_cache_lock:
+            for bk in ALLOWED_BOOKMAKERS:
+                sess = status["sessions"][bk]
+                if not sess["login_active"]:
+                    active_vnc_cache.pop(bk, None)
+                    continue
+                cached = active_vnc_cache.get(bk)
+                if cached is None:
+                    continue
+                raw_bk = raw_sessions.get(bk) if isinstance(raw_sessions.get(bk), Mapping) else {}
+                raw_vnc_map = raw_bk.get("vnc") if isinstance(raw_bk.get("vnc"), Mapping) else {}
+                explicit_non_default = (
+                    raw_bk.get("vnc_port") is not None
+                    or raw_bk.get("vnc_ssh_tunnel_cmd") is not None
+                    or raw_bk.get("vnc_idle_timeout_sec") is not None
+                    or (
+                        raw_vnc_map
+                        and (
+                            raw_vnc_map.get("port") not in (None, DEFAULT_VNC_PORT)
+                            or raw_vnc_map.get("idle_timeout_sec") not in (None, DEFAULT_VNC_IDLE_TIMEOUT_SEC)
+                            or (
+                                isinstance(raw_vnc_map.get("ssh_tunnel_cmd"), str)
+                                and raw_vnc_map["ssh_tunnel_cmd"]
+                                != f"ssh -N -L 127.0.0.1:{DEFAULT_VNC_PORT}:127.0.0.1:{DEFAULT_VNC_PORT} {DEFAULT_SSH_TARGET}"
+                            )
+                        )
+                    )
+                )
+                if not explicit_non_default:
+                    cur_started = sess["vnc"].get("started_at")
+                    cached_started = cached.get("started_at")
+                    if cur_started is None or cached_started is None or abs(float(cur_started) - float(cached_started)) <= 1.0:
+                        sess["vnc"] = copy.deepcopy(cached)
+        return status
 
     def _read_status() -> dict[str, Any]:
         get_fn = getattr(pilot_service, "get_status", None)
@@ -1875,13 +2267,11 @@ def register_pilot_routes(
         cls = _header_values(headers, "Content-Length")
         if len(cls) != 1:
             return _json_reply(400, {"error": "invalid_request", "detail": "Chýba alebo duplicitná Content-Length."})
-        try:
-            cl_val = int(cls[0].strip())
-        except ValueError:
+        raw_cl = cls[0].strip()
+        if not re.fullmatch(r"[0-9]{1,12}", raw_cl):
             return _json_reply(400, {"error": "invalid_request"})
+        cl_val = int(raw_cl)
         max_len = MAX_SESSION_POST_BYTES if path.startswith(f"{PREFIX}/session/") else MAX_POST_BYTES
-        if cl_val < 0:
-            return _json_reply(400, {"error": "invalid_request"})
         if cl_val > max_len:
             return _json_reply(413, {"error": "size"})
         return None
@@ -1950,6 +2340,7 @@ def register_pilot_routes(
                 reason = _validate_stop_body(payload)
                 auth_cb()
                 stop_fn = getattr(pilot_service, "emergency_stop", None)
+                stop_reason = reason or "Manuálny STOP operátorom"
                 if callable(stop_fn):
                     updated = stop_fn(reason, authorize=auth_cb)
                 else:
@@ -1958,10 +2349,11 @@ def register_pilot_routes(
                         raise PilotApiError(503, "unavailable", "Emergency stop nie je podporovaný.")
                     updated = latch_fn(
                         code="OPERATOR_EMERGENCY_STOP",
-                        reason=reason or "Manuálny STOP operátorom",
+                        reason=stop_reason,
                         preserve_existing_if_more_severe=True,
                         authorize=auth_cb,
                     )
+                _safe_notify_stop("OPERATOR_EMERGENCY_STOP", stop_reason)
                 status = _format_status(updated) if isinstance(updated, Mapping) else _read_status()
                 log.info("pilot emergency-stop latched")
                 return _json_reply(200, {"ok": True, "halted": True, "status": status})
@@ -2031,8 +2423,11 @@ def register_pilot_routes(
                             "needs_attention": False,
                             "login_active": True,
                             "last_checked_at": now_ts,
-                            "vnc": vnc_info,
+                            "vnc": copy.deepcopy(vnc_info),
+                            **_flat_vnc_fields(vnc_info, active=True),
                         }
+                        with vnc_cache_lock:
+                            active_vnc_cache[bookmaker] = copy.deepcopy(vnc_info)
                         pilot_service.update_session_state(bookmaker, copy.deepcopy(sess_snap))
                         fresh = _read_status()
                         log.info("pilot session login-start ok bookmaker=%s", bookmaker)
@@ -2051,10 +2446,13 @@ def register_pilot_routes(
                     if action == "login-stop":
                         auth_cb()
                         bridge.login_stop(bookmaker)
+                        with vnc_cache_lock:
+                            active_vnc_cache.pop(bookmaker, None)
                         prev = cur["sessions"][bookmaker]
                         stopped_snap = copy.deepcopy(prev)
                         stopped_snap["login_active"] = False
                         stopped_snap["vnc"] = normalize_vnc_info(None, active=False)
+                        stopped_snap.update(_flat_vnc_fields(None, active=False))
                         if stopped_snap["status"] == "login_in_progress":
                             stopped_snap["status"] = "logged_out"
                             stopped_snap["status_label_sk"] = SESSION_STATUS_LABELS_SK["logged_out"]
@@ -2096,22 +2494,29 @@ def register_pilot_routes(
                         if not isinstance(raw_check, Mapping):
                             raise PilotApiError(503, "vnc_helper_unavailable", "Neplatná odpoveď kontroly relácie.")
                         norm_sess = normalize_check_session_payload(bookmaker, raw_check, now_ts=now_ts)
-                        pilot_service.update_session_state(bookmaker, copy.deepcopy(norm_sess))
+                        with vnc_cache_lock:
+                            if norm_sess["login_active"]:
+                                active_vnc_cache[bookmaker] = copy.deepcopy(norm_sess["vnc"])
+                            else:
+                                active_vnc_cache.pop(bookmaker, None)
+                        sess_to_store = copy.deepcopy(norm_sess)
+                        sess_to_store.update(_flat_vnc_fields(norm_sess["vnc"], active=bool(norm_sess["login_active"])))
+                        pilot_service.update_session_state(bookmaker, sess_to_store)
                         # Defense-in-depth (#17): if pilot was armed LIVE and probe sees logout/guest/needs_attention,
-                        # guarantee live_enabled=False + HALTED even with minimal pilot_service implementations.
+                        # guarantee live_enabled=False + HALTED + urgent Telegram alert even with minimal services.
                         if cur["live_enabled"] and not norm_sess["logged_in"]:
+                            halt_code = (
+                                "CHALLENGE_2FA_CAPTCHA"
+                                if norm_sess["status"] == "needs_attention"
+                                else "LOGGED_OUT"
+                            )
+                            halt_reason = (
+                                norm_sess.get("attention_reason")
+                                or f"Relácia {bookmaker} prestala byť prihlásená ({norm_sess['status']})."
+                            )
                             pilot_service.force_pilot_off(f"session_check_failed:{bookmaker}:{norm_sess['status']}")
                             post_chk = _read_status()
                             if not post_chk["halted"]:
-                                halt_code = (
-                                    "CHALLENGE_2FA_CAPTCHA"
-                                    if norm_sess["status"] == "needs_attention"
-                                    else "LOGGED_OUT"
-                                )
-                                halt_reason = (
-                                    norm_sess.get("attention_reason")
-                                    or f"Relácia {bookmaker} prestala byť prihlásená ({norm_sess['status']})."
-                                )
                                 latch_fn = getattr(pilot_service, "latch_halt", None)
                                 stop_fn = getattr(pilot_service, "emergency_stop", None)
                                 if callable(latch_fn):
@@ -2122,6 +2527,7 @@ def register_pilot_routes(
                                     )
                                 elif callable(stop_fn):
                                     stop_fn(halt_reason)
+                            _safe_notify_stop(halt_code, halt_reason, bookmaker=bookmaker)
                         fresh = _read_status()
                         log.info(
                             "pilot session check ok bookmaker=%s status=%s",
@@ -2160,7 +2566,11 @@ def register_pilot_routes(
                     raw_logout = bridge.logout(bookmaker)
                     logout_map = raw_logout if isinstance(raw_logout, Mapping) else {}
                     logged_out_sess = normalize_logout_payload(bookmaker, logout_map, now_ts=now_ts)
-                    pilot_service.update_session_state(bookmaker, copy.deepcopy(logged_out_sess))
+                    with vnc_cache_lock:
+                        active_vnc_cache.pop(bookmaker, None)
+                    logout_to_store = copy.deepcopy(logged_out_sess)
+                    logout_to_store.update(_flat_vnc_fields(None, active=False))
+                    pilot_service.update_session_state(bookmaker, logout_to_store)
                     fresh = _read_status()
                     log.info("pilot session logout ok bookmaker=%s", bookmaker)
                     return _json_reply(

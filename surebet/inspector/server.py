@@ -26,7 +26,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import threading
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlparse, urlsplit
 from .. import match_profiles
 from . import bandwidth
 from .arb import ArbSearch
@@ -527,7 +527,7 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
         def do_GET(self):
             if not self._host_ok():
                 return self._json(403, {"error": "host"})
-            url = urlparse(self.path)
+            url = urlsplit(self.path)
             q = {k: v[0] for k, v in parse_qs(url.query).items()}
             path = url.path
             if path in FILES:
@@ -939,17 +939,26 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
             if not self._host_ok() or (origin is not None and urlparse(origin).netloc != host):
                 self.close_connection = True
                 return self._json(403, {"error": "origin"})
-            url = urlparse(self.path)
+            url = urlsplit(self.path)
             path = url.path
             if path == "/api/bettracker/v2/command" and url.query:
                 self.close_connection = True
                 return self._json(400, {"error": "invalid_request"})
             q = {k: v[0] for k, v in parse_qs(url.query).items()}
-            try:
-                length = int(self.headers.get("Content-Length") or 0)
-            except ValueError:
-                self.close_connection = True
-                return self._json(400, {"error": "size"})
+            cl_headers = self.headers.get_all("Content-Length", [])
+            cl_invalid = False
+            if len(cl_headers) > 1:
+                cl_invalid = True
+                length = 0
+            elif len(cl_headers) == 1:
+                raw_cl = cl_headers[0].strip()
+                if not re.fullmatch(r"[0-9]{1,12}", raw_cl):
+                    cl_invalid = True
+                    length = 0
+                else:
+                    length = int(raw_cl)
+            else:
+                length = 0
             if path in ("/api/prefill/telemetry", "/api/arb/prep/start", "/api/arb/prep/finish"):
                 # Povinný rovnaký Origin, žiadne query parametre, strop 8 KiB a striktný JSON.
                 if origin is None or urlparse(origin).netloc != host:
@@ -958,6 +967,9 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
                 if url.query:
                     self.close_connection = True
                     return self._json(400, {"ok": False, "error": "parameters"})
+                if cl_invalid:
+                    self.close_connection = True
+                    return self._json(400, {"ok": False, "error": "size"})
                 if length < 0 or length > MAX_TELEMETRY_POST_BYTES:
                     self.close_connection = True
                     return self._json(413, {"ok": False, "error": "size"})
@@ -1018,6 +1030,9 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
                 if url.query:
                     self.close_connection = True
                     return self._json(400, {"error": "parameters"})
+                if cl_invalid:
+                    self.close_connection = True
+                    return self._json(400, {"error": "size"})
                 if length < 0 or length > MAX_FEEDBACK_POST_BYTES:
                     self.close_connection = True
                     return self._json(413, {"error": "size"})
@@ -1051,6 +1066,9 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
                     if preflight is not None and (failure := preflight(q, self.headers)) is not None:
                         self.close_connection = True
                         return self._reply_plugin(failure)
+                    if cl_invalid:
+                        self.close_connection = True
+                        return self._json(400, {"error": "size"})
                     if length < 0 or length > max_bytes:
                         self.close_connection = True
                         return self._json(413, {"error": "size"})
@@ -1062,6 +1080,9 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
                     except ValueError:
                         return self._json(400, {"error": "json"})
                     return self._reply_plugin(fn(payload, q, self.headers))
+            if cl_invalid:
+                self.close_connection = True
+                return self._json(400, {"error": "size"})
             try:
                 body = json.loads(self.rfile.read(length) or b"{}") if length else {}
             except ValueError:

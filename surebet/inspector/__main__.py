@@ -99,7 +99,7 @@ def _setup_pilot(args, routes, operator_origin, host, log, bettracker_enabled):
     """
     explicit = any(
         getattr(args, name, None) is not None
-        for name in ("pilot_state_db", "pilot_audit_dir", "pilot_session_socket")
+        for name in ("pilot_state_db", "pilot_audit_dir", "pilot_session_socket", "pilot_audit_socket")
     )
     bt_auth = Path(args.bettracker_auth_file) if args.bettracker_auth_file else None
     if explicit and (not bettracker_enabled or bt_auth is None or not operator_origin or not _loopback_host(host)):
@@ -115,6 +115,7 @@ def _setup_pilot(args, routes, operator_origin, host, log, bettracker_enabled):
         or os.environ.get("SUREBET_PILOT_STATE_DB")
         or os.path.join(args.history_dir, "pilot", "pilot_state.sqlite3")
     )
+    pilot_audit_sock = getattr(args, "pilot_audit_socket", None) or os.environ.get("SUREBET_PILOT_AUDIT_SOCKET")
     pilot_audit_dir = (
         args.pilot_audit_dir
         or os.environ.get("SUREBET_PILOT_AUDIT_DIR")
@@ -124,20 +125,34 @@ def _setup_pilot(args, routes, operator_origin, host, log, bettracker_enabled):
 
     store = None
     try:
-        from ..execution.pilot_audit import PilotAuditStore
         from ..execution.pilot_store import PilotStore
-        from .pilot_routes import UnixSocketSessionBridge, register_pilot_routes
+        from .pilot_routes import UnixSocketAuditReader, UnixSocketSessionBridge, register_pilot_routes
 
         store = PilotStore(pilot_db, reset_live_on_boot=True)
-        audit_store = PilotAuditStore(pilot_audit_dir)
+        if pilot_audit_sock:
+            audit_reader = UnixSocketAuditReader(pilot_audit_sock)
+        else:
+            from ..execution.pilot_audit import PilotAuditStore
+
+            audit_reader = PilotAuditStore(pilot_audit_dir)
         bridge = UnixSocketSessionBridge(pilot_sock) if pilot_sock else None
+        pilot_tg = None
+        try:
+            from ..execution.pilot_telegram import PilotTelegramNotifier
+
+            cand_tg = PilotTelegramNotifier.from_env()
+            if getattr(cand_tg, "enabled", False):
+                pilot_tg = cand_tg
+        except Exception as tg_exc:
+            log.warning("Pilot Telegram notifikátor nedostupný (%s)", type(tg_exc).__name__)
         register_pilot_routes(
             routes,
             store,
             operator_origin,
             bt_auth,
             session_bridge=bridge,
-            audit_reader=audit_store,
+            audit_reader=audit_reader,
+            telegram_notifier=pilot_tg,
         )
     except Exception as e:
         log.warning("Pilot API nedostupné (%s)", type(e).__name__)
@@ -331,6 +346,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="adresár forenzných auditov mikro-pilota (len na čítanie cez /api/pilot/audits)")
     ap.add_argument("--pilot-session-socket", default=None, metavar="SOCKET",
                     help="lokálny AF_UNIX broker pre VNC login / check-session / logout-profile")
+    ap.add_argument("--pilot-audit-socket", default=None, metavar="SOCKET",
+                    help="lokálny AF_UNIX broker na čítanie forenzných auditov mikro-pilota")
     a = ap.parse_args(args)
     try:
         operator_origin = validate_operator_origin(a.operator_origin) if a.operator_origin is not None else None
