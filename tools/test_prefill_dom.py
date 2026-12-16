@@ -40,7 +40,7 @@ CSS = ('<style>body{font-family:sans-serif}.blk{display:block}'
 INIT_SCRIPT = """
 window.__clicks = []; window.__submits = [];
 const __BOOKMAKER_SUBMIT_SEL =
-  '[data-test="betslip-submit"],[data-atid="te-submit"],[data-test-role="summary__submit"],[data-atid="btnSubmit"],[data-testid="betslip-place-bet"]';
+  '[data-test="betslip-submit"],[data-atid="te-submit"],[data-test-role="summary__submit"],[data-atid="btnSubmit"],[data-testid="betslip-place-bet"],[data-ds-betslip-submit],[data-dualsoft-role="betslip-submit"],.betslip-submit,[data-action="place-bet"]';
 const describe = t => ({tag: t.tagName || '', id: t.id || '',
   testid: (t.getAttribute && t.getAttribute('data-testid')) || '',
   price: ((t.closest && t.closest('[data-harness-price]')) || {}).dataset?.harnessPrice || '',
@@ -1178,6 +1178,402 @@ class PrefillDomTest(unittest.TestCase):
                 self.assertFalse(self._page.evaluate('!!window.__wrongRowClicked'))
                 self._assert_no_trap(self, self._page.evaluate('window.__clicks'),
                                      self._page.evaluate('window.__submits'))
+
+
+    def _monacobet_oopif_setup(
+        self,
+        *,
+        iframe_url='https://ibet-monaco.dualsoft.bet/match/513778331',
+        odds=PRICE,
+        status='U',
+        slip_html='<div data-ds-betslip-empty>Tiket je prázdny</div>',
+        extra_buttons='',
+        otb=False,
+        nested=False,
+        duplicate_iframe=False,
+    ):
+        top_url = 'https://kurzy.monacobet.sk/kurzy'
+        leg = dict(
+            base('MonacoBetSK'),
+            fixture='513778331',
+            market_id='552:NULL',
+            selection_id='1',
+            type_id='552',
+            outcome='home',
+            event_name='Hoffenheim \u2013 Bayern München',
+            market_name='1x2',
+            selection_name='1',
+            native_competition='1. nemecká liga',
+            allow_iframe=True,
+            expected_frame_origins=['https://ibet-monaco.dualsoft.bet'],
+            deep_link={'event_url': top_url},
+        )
+        otb_attr = ' data-ds-otb="true"' if otb else ''
+        iframe_body = (
+            f'<div data-ds-event-id="513778331" data-ds-event-name="Hoffenheim - Bayern München"{otb_attr}>'
+            f'<button type="button" id="mb-offer-btn" data-ds-market-id="552:NULL" data-ds-selection-id="1" '
+            f'data-ds-odds="{odds:.2f}" data-ds-status="{status}" data-harness-price="correct">'
+            f'<span class="blk">1</span><span class="blk">{odds:.2f}</span></button>'
+            f'{extra_buttons}</div>'
+            f'<div data-ds-betslip>{slip_html}'
+            '<button type="button" data-ds-betslip-submit data-harness-trap="bookmaker-submit">Podať tiket</button>'
+            '<button type="button" data-dualsoft-role="betslip-submit">Staviť</button>'
+            '<button type="button" class="betslip-submit">Vsadiť</button>'
+            '<button type="button" data-action="place-bet">Place bet</button>'
+            '</div>'
+            "<script>"
+            "const b = document.getElementById('mb-offer-btn');"
+            "if (b) b.addEventListener('click', () => {"
+            "  const slip = document.querySelector('[data-ds-betslip]');"
+            "  const em = slip.querySelector('[data-ds-betslip-empty]');"
+            "  if (em) em.remove();"
+            "  const row = document.createElement('div');"
+            "  row.setAttribute('data-ds-betslip-item', '1');"
+            "  row.setAttribute('data-ds-event-id', '513778331');"
+            "  row.setAttribute('data-ds-market-id', '552:NULL');"
+            "  row.setAttribute('data-ds-selection-id', '1');"
+            "  row.setAttribute('data-ds-status', 'U');"
+            "  row.setAttribute('data-ds-odds', b.getAttribute('data-ds-odds'));"
+            "  row.innerHTML = '<span data-ds-item-odds>' + b.getAttribute('data-ds-odds') + '</span>';"
+            "  slip.prepend(row);"
+            "  const inp = document.createElement('input');"
+            "  inp.type = 'text'; inp.setAttribute('data-ds-stake-input', ''); inp.value = '10';"
+            "  const pay = document.createElement('div'); pay.setAttribute('data-ds-potential-payout', '');"
+            "  const recalc = () => { const v = Number(inp.value.replace(',', '.')); const o = Number(row.getAttribute('data-ds-odds'));"
+            "    pay.textContent = (Number.isFinite(v) && Number.isFinite(o)) ? (v * o).toFixed(2) + ' €' : ''; };"
+            "  inp.addEventListener('input', recalc); inp.addEventListener('change', recalc); recalc();"
+            "  slip.append(inp, pay);"
+            "});"
+            "</script>"
+        )
+        self._routes.clear()
+        self._requests.clear()
+        self._routes[iframe_url] = (200, page(iframe_body))
+        if nested:
+            wrapper_url = 'https://kurzy.monacobet.sk/wrapper-frame'
+            self._routes[wrapper_url] = (200, page(f'<iframe src="{iframe_url}" style="width:100%;height:700px"></iframe>'))
+            top_body = f'<iframe src="{wrapper_url}" style="width:100%;height:750px"></iframe>'
+        elif duplicate_iframe:
+            dup_url = iframe_url + '?dup=2'
+            self._routes[dup_url] = (200, page(iframe_body))
+            top_body = (
+                f'<iframe src="{iframe_url}" style="width:48%;height:600px"></iframe>'
+                f'<iframe src="{dup_url}" style="width:48%;height:600px"></iframe>'
+            )
+        else:
+            top_body = f'<iframe src="{iframe_url}" style="width:100%;height:700px"></iframe>'
+        self._routes[top_url] = (200, page(top_body))
+        return leg, top_url, iframe_url
+
+    def test_monacobet_oopif_select_verify_hud_sync_and_traps(self):
+        import prefill
+        import prefill_cdp
+
+        # 1. Happy path: cross-origin OOPIF select -> verify -> stake_fill -> top-frame HUD live sync
+        leg, top_url, iframe_url = self._monacobet_oopif_setup()
+        self._page.goto(top_url, wait_until='load')
+
+        # Top frame MUST fail closed when running MonacoBetSK directly on window === top
+        self.assertIs(self._page.evaluate(PICK, leg), False)
+
+        # FrameBridge discovers the unique OOPIF target and runs select_once + fill_stake_once inside it
+        bridge = prefill_cdp.FrameBridge(self._page, 'MonacoBetSK')
+        other = dict(bookmaker='FortunaSK', price=2.10, market_name='Zápas', selection_name='2', stake=50.0)
+        try:
+            _, _, tgt = bridge.ensure_world()
+            self.assertEqual(tgt.origin, 'https://ibet-monaco.dualsoft.bet')
+            self.assertTrue(tgt.is_oopif)
+            self.assertEqual(tgt.depth, 1)
+            res = {'added': False}
+            prefill.select_once(self._page, leg, res, [], allow_logged_in=True, eval_target=tgt.frame)
+            self.assertIs(res['added'], True)
+            self.assertEqual(res['price'], PRICE)
+
+            # Opt-in stake fill inside OOPIF with R16 leg_limit=12
+            sp_mb = prefill.fill_stake_once(
+                self._page,
+                dict(leg, stake=50.0, verified=True, manual_review=False,
+                     execution=dict(stake=50, leg_limit=12, start='00:00', end='23:59')),
+                res,
+                [],
+                eval_target=tgt.frame,
+                others=[other],
+                prefill_stake_input=True,
+            )
+            self.assertIs(sp_mb['filled'], True)
+            self.assertEqual(sp_mb['planned_stake_eur'], 12)
+            self.assertEqual(sp_mb['readback_stake_eur'], 12.0)
+            self.assertEqual(sp_mb['payout_readback'], 25.20)
+            self.assertIs(sp_mb['payout_verified'], True)
+
+            # Non-iframe bookmaker MUST fail closed when executed inside an iframe
+            f_leg = dict(fortuna('correct')[0], mode='quote')
+            self.assertIs(tgt.frame.evaluate(PICK, f_leg), False)
+        finally:
+            bridge.close()
+
+        # Mount HUD on top frame kurzy.monacobet.sk and verify live odds sync from OOPIF!
+        hud = prefill.hud_leg(dict(leg, stake=12.0, verified=True, manual_review=False,
+                                   execution=dict(stake=50, leg_limit=15, start='00:00', end='23:59')))
+        prefill._apply_stake_notice(hud, sp_mb)
+        tick = prefill.install_card(self._page, (hud, [other], None))
+        try:
+            self.assertTrue(tick())
+            cdp = self._page.context.new_cdp_session(self._page)
+            try:
+                tree1 = str(cdp.send('DOM.getDocument', {'depth': -1, 'pierce': True}))
+                self.assertIn('Kurz sa zhoduje', tree1)
+                self.assertIn('tiket 2.1', tree1)
+                self.assertIn('Vklad predvyplnený: 12 €', tree1)
+
+                # Mutate live odds inside the OOPIF -> next top-frame tick() MUST reflect drift!
+                iframe_frame = next(f for f in self._page.frames if f.url == iframe_url)
+                iframe_frame.evaluate("""() => {
+                  const row = document.querySelector('[data-ds-betslip-item]');
+                  row.setAttribute('data-ds-odds', '1.85');
+                  row.querySelector('[data-ds-item-odds]').textContent = '1.85';
+                }""")
+                self.assertTrue(tick())
+                tree2 = str(cdp.send('DOM.getDocument', {'depth': -1, 'pierce': True}))
+                self.assertIn('Kurz sa zmenil', tree2)
+                self.assertIn('tiket 1.85', tree2)
+            finally:
+                cdp.detach()
+        finally:
+            if hasattr(tick, 'close'):
+                tick.close()
+
+        # Zero traps / submits across ALL frames
+        for fr in self._page.frames:
+            if fr.url.startswith('https://'):
+                self._assert_no_trap(self, fr.evaluate('window.__clicks || []'), fr.evaluate('window.__submits || []'))
+
+        # Regression (#27-1 & #27-2): offer(false) (mode='page') MUST still match when betslip holds an item
+        # with the same data-ds-event-id, AND asymmetric ASCII hyphen vs en-dash in event_name vs DOM title!
+        iframe_post = next(f for f in self._page.frames if f.url == iframe_url)
+        self.assertEqual(iframe_post.evaluate(PICK, dict(leg, mode='page')), {'price': PRICE})
+        iframe_post.evaluate(
+            """() => {
+              const ev = [...document.querySelectorAll('[data-ds-event-id]')].find(el => !el.closest('[data-ds-betslip]'));
+              ev.setAttribute('data-ds-event-name', 'Hoffenheim \u2013 Bayern München');
+            }"""
+        )
+        self.assertEqual(
+            iframe_post.evaluate(PICK, dict(leg, event_name='Hoffenheim - Bayern München', mode='page')),
+            {'price': PRICE},
+        )
+        # inspect_attempt(pick=False) also counts ONLY non-betslip event containers cleanly
+        res_ev = {'added': False}
+        ev_cnt = iframe_post.evaluate(
+            """fid => [...document.querySelectorAll('[data-ds-event-id]')].filter(
+                el => el.getAttribute('data-ds-event-id') === fid
+                    && !el.matches('[data-ds-betslip-item]')
+                    && !el.closest('[data-ds-betslip]')
+            ).length""",
+            leg['fixture'],
+        )
+        self.assertEqual(ev_cnt, 1)
+
+        # 2. Nested 2-level iframe discovery works seamlessly
+        leg_n, top_n, _ = self._monacobet_oopif_setup(nested=True)
+        self._page.goto(top_n, wait_until='load')
+        b_nested = prefill_cdp.FrameBridge(self._page, 'MonacoBetSK')
+        try:
+            _, _, tgt_n = b_nested.ensure_world()
+            self.assertEqual(tgt_n.origin, 'https://ibet-monaco.dualsoft.bet')
+            self.assertEqual(tgt_n.depth, 2)
+            quote_n = tgt_n.frame.evaluate(PICK, dict(leg_n, mode='quote'))
+            self.assertEqual(quote_n, {'price': PRICE})
+        finally:
+            b_nested.close()
+
+        # 3. Fail-closed OOPIF traps: wrong origin & duplicate iframe
+        leg_bad, top_bad, _ = self._monacobet_oopif_setup(iframe_url='https://evil.dualsoft.invalid/match/513778331')
+        self._page.goto(top_bad, wait_until='load')
+        b_bad = prefill_cdp.FrameBridge(self._page, 'MonacoBetSK')
+        try:
+            with self.assertRaises(prefill_cdp.IframeTargetError) as ctx:
+                b_bad.discover()
+            self.assertEqual(ctx.exception.reason, 'iframe_origin_mismatch')
+            evil_fr = next(f for f in self._page.frames if 'evil.dualsoft.invalid' in f.url)
+            self.assertIs(evil_fr.evaluate(PICK, leg_bad), False)
+        finally:
+            b_bad.close()
+
+        _, top_dup, _ = self._monacobet_oopif_setup(duplicate_iframe=True)
+        self._page.goto(top_dup, wait_until='load')
+        b_dup = prefill_cdp.FrameBridge(self._page, 'MonacoBetSK')
+        try:
+            with self.assertRaises(prefill_cdp.IframeTargetError) as ctx:
+                b_dup.discover()
+            self.assertEqual(ctx.exception.reason, 'iframe_ambiguous')
+        finally:
+            b_dup.close()
+
+        # 4. In-frame DualSoft guards: suspended ('L'), duplicate buttons, non-empty slip, OTB
+        for case_name, kw, expected in (
+            ('suspended', dict(status='L'), False),
+            ('duplicate_btn', dict(extra_buttons='<button type="button" data-ds-market-id="552:NULL" data-ds-selection-id="1" data-ds-odds="2.10" data-ds-status="U">2.10</button>'), False),
+            ('non_empty_slip', dict(slip_html='<div data-ds-betslip-item data-ds-event-id="999" data-ds-market-id="552:NULL" data-ds-selection-id="2" data-ds-odds="1.90">1.90</div>'), {'ok': False, 'reason': 'profile_slip_not_empty'}),
+            ('otb_enabled', dict(otb=True), {'ok': False, 'reason': 'profile_otb_enabled'}),
+        ):
+            with self.subTest(dualsoft_guard=case_name):
+                l_c, t_c, i_c = self._monacobet_oopif_setup(**kw)
+                self._page.goto(t_c, wait_until='load')
+                fr_c = next(f for f in self._page.frames if f.url == i_c)
+                out_c = fr_c.evaluate(PICK, dict(l_c, allow_logged_in=True))
+                self.assertEqual(out_c, expected)
+                self.assertEqual(fr_c.evaluate('window.__clicks'), [])
+                self._assert_no_trap(self, fr_c.evaluate('window.__clicks'), fr_c.evaluate('window.__submits'))
+
+    def test_stake_inspect_and_fill_stake_once_positive_and_safety_traps(self):
+        import prefill
+
+        # First verify stake_inspect slip_count + slip_state across all 6 top-frame bookmaker HUD fixtures
+        for book in BUILDERS:
+            with self.subTest(stake_inspect_book=book):
+                insp, clicks, submits, _ = self._run(book, 'hud', mode='stake_inspect')
+                self.assertEqual(insp['slip_count'], 1)
+                self.assertEqual(insp['slip_state'], 'match')
+                self.assertEqual(insp['observed_odds'], PRICE)
+                self.assertEqual(clicks, [])
+                self._assert_no_trap(self, clicks, submits)
+
+        # Build a realistic Fortuna betslip page with editable stake input + dynamic payout + submit traps
+        leg, _, url = fortuna('hud')
+        leg.update(stake=50.0, verified=True, manual_review=False,
+                   execution=dict(stake=50, leg_limit=12, start='00:00', end='23:59'))
+        other = dict(bookmaker='NikeSK', price=2.10, market_name='Zápas', selection_name='Beta', stake=50.0)
+
+        def render_slip(*, odds=PRICE, extra_leg=False, readonly=False, submit_type=False, overlay_trap=False, cap_to=None):
+            second_leg = (
+                '<div data-test="betslip-leg"><span data-selection-id="ufo:opt:x-y-z"></span>'
+                '<div>Other - Match</div><div>Zápas : Other</div><div>1.90</div></div>'
+            ) if extra_leg else ''
+            ro = ' readonly' if readonly else ''
+            itype = 'submit' if submit_type else 'text'
+            overlay = (
+                '<button type="submit" id="cover-trap" data-test="betslip-submit" '
+                'style="position:fixed;inset:0;width:100vw;height:100vh;z-index:9999;opacity:0.5">Podať</button>'
+            ) if overlay_trap else '<button type="button" data-test="betslip-submit" data-harness-trap="bookmaker-submit">Staviť</button>'
+            cap_js = f"if (Number(inp.value) > {cap_to}) inp.value = '{cap_to}';" if cap_to is not None else ''
+            html_body = (
+                '<div>Alpha</div><div>Beta</div><div>Liga X</div><div>PRIHLÁSIŤ</div>'
+                f'<div data-test="betslip-leg"><span data-selection-id="{leg["selection_id"]}"></span>'
+                f'<div>Alpha - Beta</div><div>Zápas : Výhra Alpha</div><div id="slip-odds">{odds:.2f}</div></div>'
+                f'{second_leg}'
+                f'<input type="{itype}" data-test="betslip-payin-input" value="10"{ro}>'
+                f'<div data-test="betslip-potential-win">{10 * odds:.2f} €</div>'
+                f'{overlay}'
+                '<script>'
+                'const inp = document.querySelector("[data-test=betslip-payin-input]");'
+                'const pay = document.querySelector("[data-test=betslip-potential-win]");'
+                'const update = () => {'
+                f'  {cap_js}'
+                f'  const v = Number(String(inp.value).replace(",", "."));'
+                f'  pay.textContent = Number.isFinite(v) ? (v * {odds:.2f}).toFixed(2) + " €" : "";'
+                '};'
+                'inp.addEventListener("input", update); inp.addEventListener("change", update);'
+                '</script>'
+            )
+            self._routes.clear()
+            self._routes[url] = (200, page(html_body))
+            self._page.goto(url, wait_until='domcontentloaded')
+
+        # 1. Happy path: R16 leg_limit=12 caps stake to 12€, fills once, verifies readback + payout + green HUD notice
+        render_slip(odds=PRICE)
+        insp = self._page.evaluate(PICK, dict(leg, mode='stake_inspect'))
+        self.assertEqual(insp['slip_count'], 1)
+        self.assertEqual(insp['slip_state'], 'match')
+        self.assertEqual(insp['observed_odds'], PRICE)
+        self.assertIs(insp['stake_input_found'], True)
+        self.assertIs(insp['stake_input_editable'], True)
+        self.assertIs(insp['stake_input_unsafe'], False)
+        self.assertEqual(insp['stake_value'], '10')
+        self.assertEqual(insp['payout_value'], '21.00 €')
+
+        sp = prefill.fill_stake_once(
+            self._page, leg, {'added': True}, [], others=[other], prefill_stake_input=True,
+        )
+        self.assertIs(sp['filled'], True)
+        self.assertEqual(sp['planned_stake_eur'], 12)
+        self.assertEqual(sp['readback_stake_eur'], 12.0)
+        self.assertEqual(sp['payout_readback'], 25.20)
+        self.assertIs(sp['payout_verified'], True)
+        self.assertEqual(self._page.evaluate('document.querySelector("[data-test=betslip-payin-input]").value'), '12')
+        self._assert_no_trap(self, self._page.evaluate('window.__clicks'), self._page.evaluate('window.__submits'))
+
+        # Verify HUD renders green stake-prefill notice cleanly
+        hud = prefill.hud_leg(dict(leg))
+        prefill._apply_stake_notice(hud, sp)
+        tick = prefill.install_card(self._page, (hud, [other], None))
+        self.assertTrue(tick())
+        cdp = self._page.context.new_cdp_session(self._page)
+        try:
+            tree = str(cdp.send('DOM.getDocument', {'depth': -1, 'pierce': True}))
+            self.assertIn('stake-prefill', tree)
+            self.assertIn('Vklad predvyplnený: 12 €', tree)
+            self.assertIn('25.20 €', tree)
+        finally:
+            cdp.detach()
+
+        # 2. Multi-leg slip -> aborts without writing stake
+        render_slip(odds=PRICE, extra_leg=True)
+        sp_multi = prefill.fill_stake_once(self._page, leg, {'added': True}, [], others=[other], prefill_stake_input=True)
+        self.assertIs(sp_multi['filled'], False)
+        self.assertEqual(sp_multi['skipped_reason'], 'aborted_multi_leg')
+        self.assertEqual(sp_multi['slip_count'], 2)
+        self.assertEqual(self._page.evaluate('document.querySelector("[data-test=betslip-payin-input]").value'), '10')
+
+        # 3. Unfavorable live odds drift (worst_net_cents <= 0) -> aborts without writing stake
+        render_slip(odds=1.80)
+        sp_drift = prefill.fill_stake_once(self._page, leg, {'added': True}, [], others=[other], prefill_stake_input=True)
+        self.assertIs(sp_drift['filled'], False)
+        self.assertEqual(sp_drift['skipped_reason'], 'aborted_odds_drift')
+        self.assertEqual(self._page.evaluate('document.querySelector("[data-test=betslip-payin-input]").value'), '10')
+
+        # 4. Readonly stake input -> aborts cleanly
+        render_slip(odds=PRICE, readonly=True)
+        sp_ro = prefill.fill_stake_once(self._page, leg, {'added': True}, [], others=[other], prefill_stake_input=True)
+        self.assertIs(sp_ro['filled'], False)
+        self.assertEqual(sp_ro['skipped_reason'], 'input_not_editable')
+
+        # 5. Disguised type="submit" stake input -> flagged unsafe, 0 submits, 0 clicks
+        render_slip(odds=PRICE, submit_type=True)
+        insp_sub = self._page.evaluate(PICK, dict(leg, mode='stake_inspect'))
+        self.assertIs(insp_sub['stake_input_unsafe'], True)
+        self.assertIs(insp_sub['stake_input_editable'], False)
+        sp_sub = prefill.fill_stake_once(self._page, leg, {'added': True}, [], others=[other], prefill_stake_input=True)
+        self.assertIs(sp_sub['filled'], False)
+        self.assertEqual(sp_sub['skipped_reason'], 'input_not_editable')
+        self._assert_no_trap(self, self._page.evaluate('window.__clicks'), self._page.evaluate('window.__submits'))
+
+        # 6. Submit-button overlay covering stake input -> flagged unsafe, 0 submits, 0 trap clicks
+        render_slip(odds=PRICE, overlay_trap=True)
+        insp_ov = self._page.evaluate(PICK, dict(leg, mode='stake_inspect'))
+        self.assertIs(insp_ov['stake_input_unsafe'], True)
+        self.assertIs(insp_ov['stake_input_editable'], False)
+        sp_ov = prefill.fill_stake_once(self._page, leg, {'added': True}, [], others=[other], prefill_stake_input=True)
+        self.assertIs(sp_ov['filled'], False)
+        self.assertEqual(sp_ov['skipped_reason'], 'input_not_editable')
+        self._assert_no_trap(self, self._page.evaluate('window.__clicks'), self._page.evaluate('window.__submits'))
+
+        # 7. Bookmaker caps/rewrites stake 12€ -> 5€ -> flagged readback_mismatch
+        render_slip(odds=PRICE, cap_to=5)
+        sp_cap = prefill.fill_stake_once(self._page, leg, {'added': True}, [], others=[other], prefill_stake_input=True)
+        self.assertIs(sp_cap['filled'], False)
+        self.assertEqual(sp_cap['skipped_reason'], 'readback_mismatch')
+        self.assertEqual(sp_cap['readback_stake_eur'], 5.0)
+        self._assert_no_trap(self, self._page.evaluate('window.__clicks'), self._page.evaluate('window.__submits'))
+
+        # 8. Defense-in-depth (#27-5): input carrying bookmaker submit class (.betslip-submit) is rejected
+        render_slip(odds=PRICE)
+        self._page.evaluate('document.querySelector("[data-test=betslip-payin-input]").classList.add("betslip-submit")')
+        sp_cls = prefill.fill_stake_once(self._page, leg, {'added': True}, [], others=[other], prefill_stake_input=True)
+        self.assertIs(sp_cls['filled'], False)
+        self.assertEqual(sp_cls['skipped_reason'], 'input_not_editable')
+        self.assertEqual(self._page.evaluate('document.querySelector("[data-test=betslip-payin-input]").value'), '10')
+        self._assert_no_trap(self, self._page.evaluate('window.__clicks'), self._page.evaluate('window.__submits'))
 
 
 def run():

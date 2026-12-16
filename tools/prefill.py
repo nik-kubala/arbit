@@ -22,6 +22,15 @@ from zoneinfo import ZoneInfo
 from playwright.sync_api import Error, TimeoutError as BrowserTimeout, sync_playwright
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from surebet.inspector.betproof import BetproofError, FIELDS, checked_row
+from surebet.execution_policy import BOOKMAKER_STORNO, evaluate_pair_risk
+try:
+    import prefill_selectors
+    import prefill_cdp
+except ModuleNotFoundError:
+    if __package__:
+        from . import prefill_selectors, prefill_cdp
+    else:
+        from tools import prefill_selectors, prefill_cdp
 
 ORIGIN = 'http://127.0.0.1:18790'
 HOST = '127.0.0.1:18791'
@@ -43,10 +52,11 @@ MATCH_SPORTS = {
 }
 HOME = {'FortunaSK': 'https://www.ifortuna.sk/', 'NikeSK': 'https://www.nike.sk/tipovanie',
         'Tipos': 'https://tipkurz.etipos.sk/', 'Synottip': 'https://sport.synottip.sk/',
-        'Stake': 'https://stake.com/', 'TipsportSK': 'https://www.tipsport.sk/'}
+        'Stake': 'https://stake.com/', 'TipsportSK': 'https://www.tipsport.sk/',
+        'MonacoBetSK': 'https://kurzy.monacobet.sk/kurzy'}
 WINDOWS = {book: Lock() for book in HOME}
 HELPER_VERSION = '1.0.0'
-_DEFAULT_SUPPORT_MATRIX_VERSION = '2026-12-15.2'
+_DEFAULT_SUPPORT_MATRIX_VERSION = '2026-12-16.1'
 try:
     from surebet.inspector.prefill_support import MATRIX_VERSION as SUPPORT_MATRIX_VERSION
 except Exception:
@@ -58,12 +68,25 @@ PROFILE_EMPTY_SLIP_CLICK_SUPPORTED = {
     'Synottip': True,
     'TipsportSK': True,
     'Stake': True,
+    'MonacoBetSK': True,
+}
+STAKE_INPUT_PREFILL_SUPPORTED = {
+    'FortunaSK': True,
+    'NikeSK': True,
+    'Tipos': True,
+    'Synottip': True,
+    'TipsportSK': True,
+    'Stake': True,
+    'MonacoBetSK': True,
 }
 _STATUS_LOCK = Lock()
 _OPEN_GUEST_WINDOWS = 0
 _ACTIVE_BOOKS: dict[str, int] = {}
 _FORTUNA_EVENT_URL_RE = re.compile(
     r'https://www\.ifortuna\.sk/stavkovanie/[a-z0-9-]+(?:/[a-z0-9-]+)+\?filter=all&tab=offer'
+)
+_MONACOBET_EVENT_URL_RE = re.compile(
+    r'https://kurzy\.monacobet\.sk/kurzy(?:/[a-z0-9_/-]+)?'
 )
 _NIKE_LINE_RE = re.compile(r' [+-]?\d+(?:[.,]\d+)?$')
 _NIKE_HANDICAP_LINE_RE = re.compile(r' [+-]\d+(?:[.,]\d+)?$')
@@ -119,7 +142,37 @@ PROFILE_CLICK_NOTES = {
     'access_denied': 'Stávkovka odmietla načítanie — len HUD náhľad bez kliknutia.',
     'unconfirmed': 'Výber sa nepodarilo jednoznačne overiť — len HUD náhľad bez kliknutia.',
     'click_unconfirmed': 'Klik prebehol, ale obsah tiketu sa nepodarilo potvrdiť — skontroluj okno ručne, klik sa nezopakuje.',
+    'iframe_not_found': 'Rámec stávkovky (DualSoft) sa nenašiel — len HUD náhľad bez kliknutia.',
+    'iframe_ambiguous': 'Nájdených viacero rámcov stávkovky — z bezpečnostných dôvodov bez kliknutia.',
+    'iframe_origin_mismatch': 'Neoverený pôvod rámca stávkovky — len HUD náhľad bez kliknutia.',
+    'iframe_detached': 'Rámec stávkovky bol odpojený — len HUD náhľad bez kliknutia.',
 }
+STAKE_PREFILL_NOTES = {
+    'aborted_odds_drift': 'R16 varovanie: kurz na tikete klesol (najhorší čistý výsledok ≤ 0 €) — vklad nebol zadaný, skontroluj a nepodávaj.',
+    'aborted_multi_leg': 'Tiket nemá práve 1 overený výber — vklad nebol zadaný. Skontroluj tiket ručne.',
+    'input_not_editable': 'Pole vkladu nie je upraviteľné alebo je chránené — vklad nebol zadaný.',
+    'readback_mismatch': 'Overenie zadaného vkladu nesedí (možný limit stávkovky) — skontroluj sumu na tikete ručne.',
+    'readback_unparseable': 'Zadaný vklad sa nepodarilo prečítať späť z tiketu — skontroluj sumu ručne.',
+    'payout_mismatch': 'Možná výhra na tikete nesedí s očakávaným výpočtom — skontroluj kurz a vklad ručne.',
+    'not_added': 'Výber nebol potvrdený na tikete — vklad nebol zadaný.',
+    'manual_review': 'Manuálna kontrola — vklad sa automaticky nevkladá.',
+    'unverified': 'Výber nie je plne overený — vklad sa automaticky nevkladá.',
+    'expired': 'Návrh Inspectora vypršal — vklad nebol zadaný.',
+    'pair_blocked': 'Blokované pravidlom rizika páru — vklad nebol zadaný.',
+    'access_denied': 'Stávkovka odmietla načítanie — vklad nebol zadaný.',
+    'stake_unavailable': 'Nepodarilo sa vypočítať bezpečný celoeurový vklad — zadaj vklad ručne.',
+    'exceeds_leg_cap': 'Vklad prekračuje R16 limit na nohu — vklad nebol zadaný.',
+    'exceeds_total_cap': 'Vklad prekračuje R16 celkový limit — vklad nebol zadaný.',
+    'iframe_not_found': 'Rámec stávkovky sa nenašiel — vklad nebol zadaný.',
+    'iframe_ambiguous': 'Nájdených viacero rámcov stávkovky — vklad nebol zadaný.',
+    'iframe_origin_mismatch': 'Neoverený pôvod rámca stávkovky — vklad nebol zadaný.',
+    'iframe_detached': 'Rámec stávkovky bol odpojený — vklad nebol zadaný.',
+}
+_STAKE_ABORT_REASONS = frozenset({
+    'aborted_odds_drift', 'aborted_multi_leg', 'readback_mismatch', 'readback_unparseable',
+    'payout_mismatch', 'pair_blocked', 'exceeds_leg_cap', 'exceeds_total_cap',
+    'iframe_ambiguous', 'iframe_origin_mismatch',
+})
 _PROOF_TIMEOUT_MS = 8000
 _PAIR_LAUNCH_TIMEOUT = 30.0
 _ACTIVE_PROXY_FAILED: ContextVar[Event | None] = ContextVar('_active_proxy_failed', default=None)
@@ -697,6 +750,183 @@ def parse_allow_profile_click(request):
     return isinstance(request, dict) and request.get('allow_profile_empty_slip_click') is True
 
 
+def parse_prefill_stake_input(request):
+    """Strictly fail-closed parser for opt-in whole-euro stake input prefill."""
+    return isinstance(request, dict) and request.get('prefill_stake_input') is True
+
+
+def _monacobet_ids_ok(leg):
+    fid = leg.get('fixture')
+    mid = leg.get('market_id')
+    sid = leg.get('selection_id')
+    tid = str(leg.get('type_id') or '')
+    if not all(isinstance(x, str) for x in (fid, mid, sid)):
+        return False
+    return (
+        bool(re.fullmatch(r'[1-9][0-9]*', fid))
+        and bool(re.fullmatch(r'[1-9][0-9]*', sid))
+        and bool(re.fullmatch(r'[1-9][0-9]*', tid))
+        and bool(re.fullmatch(r'[1-9][0-9]*:.+', mid))
+        and mid.startswith(tid + ':')
+    )
+
+
+def _monacobet_frame_leg(leg, origins=None):
+    allowed = list(origins if origins is not None else prefill_selectors.iframe_origins('MonacoBetSK'))
+    return dict(leg, allow_iframe=True, expected_frame_origins=allowed)
+
+
+def _stake_prefill_dict(
+    *,
+    attempted=False,
+    filled=False,
+    planned_stake_eur=None,
+    readback_stake_eur=None,
+    observed_odds=None,
+    payout_readback=None,
+    payout_verified=False,
+    slip_count=None,
+    worst_net_cents=None,
+    skipped_reason=None,
+):
+    return {
+        'attempted': bool(attempted),
+        'filled': bool(filled),
+        'planned_stake_eur': planned_stake_eur,
+        'readback_stake_eur': readback_stake_eur,
+        'observed_odds': observed_odds,
+        'payout_readback': payout_readback,
+        'payout_verified': bool(payout_verified),
+        'slip_count': slip_count,
+        'worst_net_cents': worst_net_cents,
+        'skipped_reason': skipped_reason,
+    }
+
+
+def _format_stake_prefill_notice(sp):
+    if not isinstance(sp, dict):
+        return None, None
+    reason = sp.get('skipped_reason')
+    if reason == 'disabled':
+        return None, None
+    if sp.get('filled') is True:
+        eur = sp.get('planned_stake_eur')
+        payout = sp.get('payout_readback')
+        if _num(payout):
+            note = (f'Vklad predvyplnený: {eur} € (overené čítaním · možná výhra '
+                    f'{payout:.2f} €). Skontroluj tiket a podaj ručne.')
+        else:
+            note = f'Vklad predvyplnený: {eur} € (overené čítaním). Skontroluj tiket a podaj ručne.'
+        return note, 'filled'
+    if not reason:
+        return None, None
+    status = 'aborted' if reason in _STAKE_ABORT_REASONS else 'skipped'
+    if reason == 'readback_mismatch' and sp.get('planned_stake_eur') is not None:
+        rb = sp.get('readback_stake_eur')
+        rb_txt = f'{rb:g} €' if _num(rb) else 'neznáma hodnota'
+        note = (f'Overenie zadaného vkladu nesedí (plán {sp["planned_stake_eur"]} €, '
+                f'na tikete {rb_txt}) — skontroluj sumu na tikete ručne.')
+    else:
+        note = STAKE_PREFILL_NOTES.get(
+            reason,
+            'Predvyplnenie vkladu bolo preskočené — zadaj vklad ručne.',
+        )
+    return note, status
+
+
+def _apply_stake_notice(hud, sp):
+    if not isinstance(hud, dict):
+        return
+    note, status = _format_stake_prefill_notice(sp)
+    if note:
+        hud['stake_prefill_note'] = note
+        hud['stake_prefill_status'] = status
+    else:
+        hud.pop('stake_prefill_note', None)
+        hud.pop('stake_prefill_status', None)
+
+
+def _storno_sort_key(book):
+    rule = BOOKMAKER_STORNO.get(str(book or '')) or {}
+    return int(rule.get('rank', 99)), str(book or '')
+
+
+def _resolve_r16_stake_plan(target, others, policy, allocation):
+    """Derive server-authoritative R16 whole-euro stakes consistent with Assisted.ordered + execution.js."""
+    counterparts = [o for o in (others or ()) if isinstance(o, dict)]
+    if len(counterparts) == 1:
+        other = counterparts[0]
+        pair = [
+            (0, target.get('bookmaker'), target.get('price'), target.get('stake')),
+            (1, other.get('bookmaker'), other.get('price'), other.get('stake')),
+        ]
+        ordered = sorted(pair, key=lambda item: (_storno_sort_key(item[1]), item[0]))
+        local_idx = next(i for i, item in enumerate(ordered) if item[0] == 0)
+        prices = [item[2] for item in ordered]
+        alloc_arg = allocation
+        if alloc_arg is None and all(_num(item[3]) and item[3] > 0 for item in ordered):
+            alloc_arg = {'legs': [{'stake': item[3], 'price': item[2]} for item in ordered]}
+        return prefill_cdp.compute_whole_euro_stakes(prices, local_idx, policy, allocation=alloc_arg)
+    if len(counterparts) > 1:
+        # Fail closed on 3+ leg opportunities: R16 whole-euro/worst-net math is strictly 2-leg.
+        return {'ok': False, 'reason': 'stake_unavailable', 'local_stake_eur': None,
+                'other_stake_eur': None, 'local_price': target.get('price'),
+                'other_price': None, 'worst_net_cents': None}
+    # Single-leg fallback (strictly len(counterparts) == 0): require positive whole-euro
+    # server allocation stake within R16 policy caps.
+    raw_stake = target.get('stake')
+    if not _num(raw_stake) or raw_stake < 1:
+        return {'ok': False, 'reason': 'stake_unavailable', 'local_stake_eur': None,
+                'other_stake_eur': None, 'local_price': target.get('price'),
+                'other_price': None, 'worst_net_cents': None}
+    whole = int(raw_stake)
+    caps = prefill_cdp.caps_whole(policy)
+    if caps['leg_cap_eur'] is not None:
+        whole = min(whole, caps['leg_cap_eur'])
+    if caps['total_cap_eur'] is not None:
+        whole = min(whole, caps['total_cap_eur'])
+    if whole < 1:
+        return {'ok': False, 'reason': 'cap_too_small', 'local_stake_eur': None,
+                'other_stake_eur': None, 'local_price': target.get('price'),
+                'other_price': None, 'worst_net_cents': None}
+    return {'ok': True, 'reason': None, 'local_stake_eur': whole, 'other_stake_eur': None,
+            'local_price': target.get('price'), 'other_price': None, 'worst_net_cents': None}
+
+
+def _ensure_iframe_attached(page, bridge, deadline, denied, *, max_wait_s=6.0):
+    """Wait up to bounded deadline for the unique allowlisted sportsbook iframe; fail closed."""
+    now = time.time()
+    rem = (deadline - now) if _num(deadline) else max_wait_s
+    budget = max(0.2, min(max_wait_s, rem))
+    end = time.monotonic() + budget
+    mismatch_deadline = None
+    last_exc = None
+    while True:
+        require(not denied and (not _num(deadline) or time.time() < deadline))
+        try:
+            _, _, target = bridge.ensure_world()
+            return target
+        except prefill_cdp.IframeTargetError as exc:
+            last_exc = exc
+            if exc.reason == 'iframe_ambiguous':
+                raise
+            now_mono = time.monotonic()
+            if exc.reason == 'iframe_origin_mismatch':
+                # Nested iframes may briefly expose an outer wrapper before the inner sportsbook iframe mounts.
+                if mismatch_deadline is None:
+                    mismatch_deadline = min(end, now_mono + 1.0)
+                if now_mono >= mismatch_deadline:
+                    raise
+            if now_mono >= end:
+                raise
+            wait_ms = min(150, max(20, int((end - now_mono) * 1000)))
+            try:
+                page.wait_for_timeout(wait_ms)
+            except Exception:
+                time.sleep(wait_ms / 1000.0)
+    raise last_exc or prefill_cdp.IframeTargetError('iframe_not_found')
+
+
 def _profile_skip_note(reason):
     return PROFILE_CLICK_NOTES.get(
         reason,
@@ -856,6 +1086,11 @@ def checked_pick(request, result, *, with_card=False):
         require(all(re.fullmatch('[1-9][0-9]*', x) for x in (fid, mid, sid)))
         require(re.fullmatch(re.escape(f'https://{host}/zapas/{fid}') + 'cxx[0-9]+', link['event_url']))
         require(_betsys_market_kind(leg, sport=row['event']['sport']) is not None)
+    elif book == 'MonacoBetSK':
+        require(_monacobet_ids_ok(leg))
+        require(isinstance(link.get('event_url'), str) and _MONACOBET_EVENT_URL_RE.fullmatch(link['event_url']))
+        teams = _split_teams(leg.get('event_name') or '')
+        require(len(teams) == 2 and all(t.strip() for t in teams) and teams[0] != teams[1])
     else:
         require(book in ('FortunaSK', 'NikeSK') and link['capabilities']['prefill_betslip'] is True)
         if book == 'NikeSK':
@@ -984,6 +1219,9 @@ def _pair_card(request, row, legs, stakes, i, deadline, manual):
     elif book == 'NikeSK':
         require(re.fullmatch('[1-9][0-9]*', fid))
         require(link['event_url'] == f'https://www.nike.sk/tipovanie/zapas/{fid}')
+    elif book == 'MonacoBetSK':
+        require(_monacobet_ids_ok(leg))
+        require(isinstance(link.get('event_url'), str) and _MONACOBET_EVENT_URL_RE.fullmatch(link['event_url']))
     else:
         require(book == 'FortunaSK' and _FORTUNA_EVENT_URL_RE.fullmatch(link['event_url']))
     target = dict(leg, until=deadline, pick=False, verified=not manual, manual_review=manual,
@@ -1123,6 +1361,9 @@ def hud_leg(leg):
             target['selection_long'] = sl
     elif book in ('Tipos', 'Synottip') and leg['selection_name'] == '0' and (leg.get('outcome') or leg.get('role')) == 'draw':
         target['selection_name'] = 'X'
+    elif book == 'MonacoBetSK':
+        target['allow_iframe'] = True
+        target['expected_frame_origins'] = list(prefill_selectors.iframe_origins('MonacoBetSK'))
     return target
 
 
@@ -1148,28 +1389,106 @@ def card_data(request, row, leg):
 def card_route(url, leg):
     if leg.get('bookmaker') in ('Tipos', 'Synottip'):
         url = re.sub(r'\?gameGroup=\d+$', '', url)
+    if leg.get('bookmaker') == 'MonacoBetSK':
+        return url in leg['routes'] or bool(isinstance(url, str) and _MONACOBET_EVENT_URL_RE.fullmatch(url))
     return url in leg['routes']
+
+
+def _probe_iframe_hud(bridge, top_cdp, iframe_probe_leg):
+    try:
+        expr = f'({PICK})({json.dumps(iframe_probe_leg)})'
+        obs = bridge.evaluate(expr, top_cdp=top_cdp)
+        if isinstance(obs, dict) and isinstance(obs.get('state'), str):
+            return obs
+    except (prefill_cdp.IframeTargetError, Error, KeyError, TypeError, ValueError):
+        pass
+    return {'state': 'unknown'}
 
 
 def install_card(page, card):
     leg, others, url = card
     require(card_route(page.url, leg))
     cdp = page.context.new_cdp_session(page)
-    frame = cdp.send('Page.getFrameTree')['frameTree']['frame']['id']
-    world = cdp.send('Page.createIsolatedWorld', {'frameId': frame, 'worldName': 'manual-check'})
-    expr = CALCULATOR + f'\n({HUD})({json.dumps(leg)}, {json.dumps(others)}, ({PICK}))'
-    result = cdp.send('Runtime.evaluate', {'expression': expr, 'contextId': world['executionContextId']})
-    require('exceptionDetails' not in result)
-    poll = dict(objectId=result['result']['objectId'], functionDeclaration='function(){ return this(); }')
+    is_iframe = prefill_selectors.is_iframe_bookmaker(leg.get('bookmaker')) and not leg.get('demo')
+    bridge = None
+    iframe_probe_leg = None
+    initial_obs = None
+    closed = False
 
-    def tick():
+    def _cleanup():
+        nonlocal closed
+        if closed:
+            return
+        closed = True
+        if bridge is not None:
+            try:
+                bridge.close()
+            except Exception:
+                pass
         try:
-            state = cdp.send('Runtime.callFunctionOn', poll)['result'].get('value')
+            cdp.detach()
+        except Exception:
+            pass
+
+    try:
+        frame = cdp.send('Page.getFrameTree')['frameTree']['frame']['id']
+        world = cdp.send('Page.createIsolatedWorld', {'frameId': frame, 'worldName': 'manual-check'})
+        if is_iframe:
+            allowed_origins = leg.get('expected_frame_origins') or prefill_selectors.iframe_origins(leg['bookmaker'])
+            iframe_probe_leg = _monacobet_frame_leg(dict(leg, mode='hud'), origins=allowed_origins)
+            bridge = prefill_cdp.FrameBridge(page, leg['bookmaker'], allowed_origins=allowed_origins)
+            initial_obs = _probe_iframe_hud(bridge, cdp, iframe_probe_leg)
+        if initial_obs is not None:
+            expr = CALCULATOR + f'\n({HUD})({json.dumps(leg)}, {json.dumps(others)}, ({PICK}), {json.dumps(initial_obs)})'
+        else:
+            expr = CALCULATOR + f'\n({HUD})({json.dumps(leg)}, {json.dumps(others)}, ({PICK}))'
+        result = cdp.send('Runtime.evaluate', {'expression': expr, 'contextId': world['executionContextId']})
+        require('exceptionDetails' not in result)
+        hud_obj_id = result['result']['objectId']
+    except Exception:
+        _cleanup()
+        raise
+    poll = dict(objectId=hud_obj_id, functionDeclaration='function(){ return this(); }')
+
+    def tick(stake_notice=None):
+        try:
+            if is_iframe:
+                obs = _probe_iframe_hud(bridge, cdp, iframe_probe_leg) if card_route(page.url, leg) else {'state': 'unknown'}
+                if stake_notice is not None:
+                    call = dict(
+                        objectId=hud_obj_id,
+                        functionDeclaration='function(o, s){ return this(o, s); }',
+                        arguments=[{'value': obs}, {'value': stake_notice}],
+                    )
+                else:
+                    call = dict(
+                        objectId=hud_obj_id,
+                        functionDeclaration='function(o){ return this(o); }',
+                        arguments=[{'value': obs}],
+                    )
+                state = cdp.send('Runtime.callFunctionOn', call)['result'].get('value')
+            elif stake_notice is not None:
+                call = dict(
+                    objectId=hud_obj_id,
+                    functionDeclaration='function(s){ return this(undefined, s); }',
+                    arguments=[{'value': stake_notice}],
+                )
+                state = cdp.send('Runtime.callFunctionOn', call)['result'].get('value')
+            else:
+                state = cdp.send('Runtime.callFunctionOn', poll)['result'].get('value')
         except Error:
+            _cleanup()
             return False  # navigation destroys the isolated world
         if state == 'record' and url:
             subprocess.run(['/usr/bin/open', url], timeout=5, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        return state in ('watch', 'record')
+        alive = state in ('watch', 'record')
+        if not alive:
+            _cleanup()
+        return alive
+
+    if bridge is not None:
+        tick.bridge = bridge
+    tick.close = _cleanup
     return tick
 
 
@@ -1244,6 +1563,8 @@ def status_payload():
         'active_books': active_books,
         'profile_empty_slip_click_supported': dict(PROFILE_EMPTY_SLIP_CLICK_SUPPORTED),
         'empty_slip_guard': True,
+        'stake_input_guard': True,
+        'stake_input_prefill_supported': dict(STAKE_INPUT_PREFILL_SUPPORTED),
     }
 
 
@@ -1585,7 +1906,7 @@ def watch_access(page, leg):
     return denied
 
 
-def select_once(page, target, result, denied, *, allow_logged_in=False):
+def select_once(page, target, result, denied, *, allow_logged_in=False, eval_target=None):
     # Read twice, click at most once. A price change after preview cancels the click.
     # The quote wait polls the whole PICK readiness condition (hydrated offer +
     # empty slip + exact identity), so its budget follows the leg deadline
@@ -1597,6 +1918,13 @@ def select_once(page, target, result, denied, *, allow_logged_in=False):
         target['allow_logged_in'] = True
     else:
         target.pop('allow_logged_in', None)
+    frame = eval_target if eval_target is not None else page
+
+    def _ensure_attached():
+        if eval_target is not None:
+            is_det = getattr(eval_target, 'is_detached', None)
+            if callable(is_det) and is_det():
+                raise prefill_cdp.IframeTargetError('iframe_detached', 'Iframe detached during selection')
 
     def _refused(val):
         if isinstance(val, dict) and val.get('ok') is False:
@@ -1605,11 +1933,13 @@ def select_once(page, target, result, denied, *, allow_logged_in=False):
             return True
         return False
 
+    _ensure_attached()
     preview = dict(target, mode='quote')
     until = target.get('until')
     remaining = until - time.time() if _num(until) else 10.0
     timeout = int(max(1000, min(20000, remaining * 1000)))
-    quote = page.wait_for_function(PICK, arg=preview, polling=200, timeout=timeout).json_value()
+    quote = frame.wait_for_function(PICK, arg=preview, polling=200, timeout=timeout).json_value()
+    _ensure_attached()
     require(not denied)
     if _refused(quote):
         return
@@ -1619,13 +1949,15 @@ def select_once(page, target, result, denied, *, allow_logged_in=False):
         result.update(added=False, skipped_reason='price_changed', message='Kurz sa zmenil. Nič som nepridal.')
         return
     target = dict(target, price=quote['price'], mode='select')
-    preview_val = page.wait_for_function(PICK, arg=dict(target, mode='preview'), polling=150, timeout=4000).json_value()
+    preview_val = frame.wait_for_function(PICK, arg=dict(target, mode='preview'), polling=150, timeout=4000).json_value()
+    _ensure_attached()
     require(not denied)
     if _refused(preview_val):
         return
     require(preview_val is True)
     result['added'] = None
-    click_val = page.evaluate(PICK, target)
+    click_val = frame.evaluate(PICK, target)
+    _ensure_attached()
     if _refused(click_val):
         return
     if click_val != 'clicked':
@@ -1634,13 +1966,258 @@ def select_once(page, target, result, denied, *, allow_logged_in=False):
         return
     require(not denied)
     proof = dict(target, verify=True)
-    proof_val = page.wait_for_function(PICK, arg=proof, timeout=_PROOF_TIMEOUT_MS).json_value()
+    proof_val = frame.wait_for_function(PICK, arg=proof, timeout=_PROOF_TIMEOUT_MS).json_value()
+    _ensure_attached()
     require(not denied and proof_val is True)
     page.wait_for_timeout(300)
-    require(not denied and page.evaluate(PICK, proof) is True and not denied)
+    _ensure_attached()
+    require(not denied and frame.evaluate(PICK, proof) is True and not denied)
     result.update(added=True, editable=True, message=f"Tiket: {target['market_name']} · "
                   f"{target.get('label') or target['selection_name']} · {quote['price']:.2f}. "
                   "Výber je na tikete, vklad je upraviteľný. Skontroluj predvolenú sumu.")
+
+
+def fill_stake_once(
+    page,
+    target,
+    result,
+    denied,
+    *,
+    eval_target=None,
+    others=None,
+    policy=None,
+    allocation=None,
+    prefill_stake_input=False,
+):
+    """Opt-in whole-euro stake typing + readback + payout verification with strict safety guards.
+
+    IRONCLAD INVARIANTS:
+    - Strictly disabled unless ``prefill_stake_input is True``.
+    - Never runs on demo, manual_review, unverified, expired, pair-blocked, or unadded legs.
+    - Never types unless ``slip_count == 1`` and ``slip_state == 'match'``.
+    - Never types if live slip odds drifted unfavorably (``live_price < planned_price``) or
+      ``worst_net_cents <= 0`` (R16 rational-cent guard).
+    - Never clicks submit / place-bet / any button, never presses Enter, never submits any form.
+    """
+    if prefill_stake_input is not True:
+        return _stake_prefill_dict(skipped_reason='disabled')
+    if not isinstance(target, dict):
+        return _stake_prefill_dict(skipped_reason='unverified')
+    if target.get('demo') or target.get('manual_review') is True:
+        return _stake_prefill_dict(skipped_reason='manual_review')
+    if target.get('verified') is not True:
+        return _stake_prefill_dict(skipped_reason='unverified')
+    if not isinstance(result, dict) or result.get('added') is not True:
+        return _stake_prefill_dict(skipped_reason='not_added')
+    if denied:
+        return _stake_prefill_dict(skipped_reason='access_denied')
+    now = time.time()
+    until = target.get('until')
+    native_start = target.get('native_start')
+    if not _num(until) or now >= until or (_num(native_start) and now >= native_start):
+        return _stake_prefill_dict(skipped_reason='expired')
+
+    book = target.get('bookmaker')
+    stake_sel = prefill_selectors.stake_input_selector(book)
+    if not stake_sel:
+        return _stake_prefill_dict(skipped_reason='input_not_editable')
+
+    eff_policy = policy if isinstance(policy, dict) else (
+        target.get('execution') if isinstance(target.get('execution'), dict) else None
+    )
+    pair_books = [book] + [
+        o.get('bookmaker') for o in (others or ()) if isinstance(o, dict) and o.get('bookmaker')
+    ]
+    if len(pair_books) >= 2 and eff_policy is not None:
+        blocks, _ = evaluate_pair_risk(pair_books, eff_policy)
+        if blocks:
+            return _stake_prefill_dict(attempted=True, filled=False, skipped_reason='pair_blocked')
+
+    plan = _resolve_r16_stake_plan(target, others, eff_policy, allocation)
+    if not plan.get('ok'):
+        reason = plan.get('reason') or 'stake_unavailable'
+        if reason == 'unprofitable':
+            reason = 'aborted_odds_drift'
+        return _stake_prefill_dict(
+            attempted=True,
+            filled=False,
+            planned_stake_eur=plan.get('local_stake_eur'),
+            worst_net_cents=plan.get('worst_net_cents'),
+            skipped_reason=reason,
+        )
+
+    planned_eur = plan['local_stake_eur']
+    other_eur = plan.get('other_stake_eur')
+    other_price = plan.get('other_price')
+    planned_price = target.get('price')
+
+    bridge = None
+    frame = eval_target if eval_target is not None else page
+    inspect_leg = dict(target)
+    try:
+        if prefill_selectors.is_iframe_bookmaker(book):
+            allowed_origins = target.get('expected_frame_origins') or prefill_selectors.iframe_origins(book)
+            inspect_leg = _monacobet_frame_leg(target, origins=allowed_origins)
+            if eval_target is None:
+                bridge = prefill_cdp.FrameBridge(page, book, allowed_origins=allowed_origins)
+                iframe_tgt = _ensure_iframe_attached(page, bridge, until, denied, max_wait_s=4.0)
+                frame = iframe_tgt.frame
+
+        insp = frame.evaluate(PICK, dict(inspect_leg, mode='stake_inspect'))
+        if not isinstance(insp, dict):
+            return _stake_prefill_dict(
+                attempted=True, filled=False, planned_stake_eur=planned_eur,
+                skipped_reason='input_not_editable',
+            )
+        slip_count = insp.get('slip_count')
+        slip_state = insp.get('slip_state')
+        live_price = insp.get('observed_odds')
+        if slip_count != 1 or slip_state != 'match':
+            return _stake_prefill_dict(
+                attempted=True, filled=False, planned_stake_eur=planned_eur,
+                observed_odds=live_price, slip_count=slip_count,
+                skipped_reason='aborted_multi_leg',
+            )
+
+        guard = prefill_cdp.evaluate_live_stake_guard(
+            planned_eur, planned_price, live_price, other_eur, other_price, policy=eff_policy,
+        )
+        if not guard.get('ok'):
+            return _stake_prefill_dict(
+                attempted=True, filled=False, planned_stake_eur=planned_eur,
+                observed_odds=live_price, slip_count=slip_count,
+                worst_net_cents=guard.get('worst_net_cents'),
+                skipped_reason=guard.get('reason') or 'aborted_odds_drift',
+            )
+
+        if (insp.get('stake_input_found') is not True
+                or insp.get('stake_input_editable') is not True
+                or insp.get('stake_input_unsafe') is not False):
+            return _stake_prefill_dict(
+                attempted=True, filled=False, planned_stake_eur=planned_eur,
+                observed_odds=live_price, slip_count=slip_count,
+                worst_net_cents=guard.get('worst_net_cents'),
+                skipped_reason='input_not_editable',
+            )
+
+        if denied or time.time() >= until or (_num(native_start) and time.time() >= native_start):
+            return _stake_prefill_dict(
+                attempted=True, filled=False, planned_stake_eur=planned_eur,
+                observed_odds=live_price, slip_count=slip_count,
+                worst_net_cents=guard.get('worst_net_cents'),
+                skipped_reason='access_denied' if denied else 'expired',
+            )
+
+        loc = frame.locator(stake_sel)
+        if loc.count() != 1:
+            return _stake_prefill_dict(
+                attempted=True, filled=False, planned_stake_eur=planned_eur,
+                observed_odds=live_price, slip_count=slip_count,
+                worst_net_cents=guard.get('worst_net_cents'),
+                skipped_reason='input_not_editable',
+            )
+        trap_sel = ','.join((
+            'button', 'a', '[role=button]', '[type=submit]', '[type=button]',
+            '[type=image]', '[type=reset]', '[data-harness-trap]',
+            *prefill_selectors.submit_trap_selectors(),
+        ))
+        safe_el = loc.evaluate(
+            """(el, traps) => el.tagName === 'INPUT' &&
+              ['text','number','tel',''].includes((el.getAttribute('type') || 'text').toLowerCase()) &&
+              !el.disabled && !el.readOnly &&
+              !el.matches(traps) && !el.closest(traps)""",
+            trap_sel,
+        )
+        if safe_el is not True:
+            return _stake_prefill_dict(
+                attempted=True, filled=False, planned_stake_eur=planned_eur,
+                observed_odds=live_price, slip_count=slip_count,
+                worst_net_cents=guard.get('worst_net_cents'),
+                skipped_reason='input_not_editable',
+            )
+
+        # Fill whole-euro stake ONLY; NEVER press Enter, NEVER click any submit/place-bet button.
+        loc.fill(str(planned_eur), timeout=3000)
+        page.wait_for_timeout(250)
+        if denied:
+            return _stake_prefill_dict(
+                attempted=True, filled=False, planned_stake_eur=planned_eur,
+                observed_odds=live_price, slip_count=slip_count,
+                skipped_reason='access_denied',
+            )
+
+        after = frame.evaluate(PICK, dict(inspect_leg, mode='stake_inspect'))
+        if not isinstance(after, dict):
+            return _stake_prefill_dict(
+                attempted=True, filled=False, planned_stake_eur=planned_eur,
+                skipped_reason='readback_unparseable',
+            )
+        after_count = after.get('slip_count')
+        after_state = after.get('slip_state')
+        after_price = after.get('observed_odds')
+        if after_count != 1 or after_state != 'match':
+            return _stake_prefill_dict(
+                attempted=True, filled=False, planned_stake_eur=planned_eur,
+                observed_odds=after_price, slip_count=after_count,
+                skipped_reason='aborted_multi_leg',
+            )
+
+        guard2 = prefill_cdp.evaluate_live_stake_guard(
+            planned_eur, planned_price, after_price, other_eur, other_price, policy=eff_policy,
+        )
+        if not guard2.get('ok'):
+            return _stake_prefill_dict(
+                attempted=True, filled=False, planned_stake_eur=planned_eur,
+                observed_odds=after_price, slip_count=after_count,
+                worst_net_cents=guard2.get('worst_net_cents'),
+                skipped_reason=guard2.get('reason') or 'aborted_odds_drift',
+            )
+
+        rb = prefill_cdp.verify_stake_readback(
+            planned_eur,
+            after.get('stake_value'),
+            after_price,
+            readback_payout_raw=after.get('payout_value'),
+        )
+        if not rb.get('ok'):
+            return _stake_prefill_dict(
+                attempted=True,
+                filled=False,
+                planned_stake_eur=planned_eur,
+                readback_stake_eur=rb.get('readback_stake_eur'),
+                observed_odds=after_price,
+                payout_readback=rb.get('payout_readback'),
+                payout_verified=bool(rb.get('payout_verified')),
+                slip_count=after_count,
+                worst_net_cents=guard2.get('worst_net_cents'),
+                skipped_reason=rb.get('reason') or 'readback_mismatch',
+            )
+
+        return _stake_prefill_dict(
+            attempted=True,
+            filled=True,
+            planned_stake_eur=planned_eur,
+            readback_stake_eur=rb.get('readback_stake_eur'),
+            observed_odds=after_price,
+            payout_readback=rb.get('payout_readback'),
+            payout_verified=bool(rb.get('payout_verified')),
+            slip_count=after_count,
+            worst_net_cents=guard2.get('worst_net_cents'),
+            skipped_reason=None,
+        )
+    except prefill_cdp.IframeTargetError as exc:
+        return _stake_prefill_dict(
+            attempted=True, filled=False, planned_stake_eur=planned_eur,
+            skipped_reason=exc.reason,
+        )
+    except (Error, BrowserTimeout, ValueError, TypeError, KeyError):
+        return _stake_prefill_dict(
+            attempted=True, filled=False, planned_stake_eur=planned_eur,
+            skipped_reason='input_not_editable',
+        )
+    finally:
+        if bridge is not None:
+            bridge.close()
 
 
 def nike_detail(response, leg):
@@ -1737,10 +2314,62 @@ def inspect_attempt(page, leg, *, allow_logged_in=False, denied=None):
         denied = watch_access(page, leg)
     response = None
     try:
-        if url == HOME[book]:
+        if url == HOME[book] and not (book == 'MonacoBetSK' and leg.get('pick')):
             response = page.goto(url, wait_until='domcontentloaded', timeout=12000)
             require(response and response.ok and not denied)
             result['message'] = 'Zápas sa nedá potvrdiť. Otvorená ponuka na ručné vyhľadanie.'
+        elif book == 'MonacoBetSK':
+            response = page.goto(url, wait_until='domcontentloaded', timeout=12000)
+            if response and (not card_route(page.url, {'bookmaker': 'MonacoBetSK', 'routes': [url]})
+                             or response.request.redirected_from):
+                result.update(event=False, message='Presmerovanie mimo pôvodného detailu. Tiket som nezmenil.')
+            require(response and response.ok and not denied
+                    and card_route(page.url, {'bookmaker': 'MonacoBetSK', 'routes': [url]})
+                    and not response.request.redirected_from)
+            try:
+                page.wait_for_load_state('load', timeout=4000)
+            except BrowserTimeout:
+                pass
+            require(not denied)
+            allowed_origins = leg.get('expected_frame_origins') or prefill_selectors.iframe_origins('MonacoBetSK')
+            bridge = prefill_cdp.FrameBridge(page, 'MonacoBetSK', allowed_origins=allowed_origins)
+            try:
+                iframe_tgt = _ensure_iframe_attached(page, bridge, leg.get('until'), denied)
+                result['iframe_target'] = bridge.target_info()
+                if leg['pick']:
+                    require(_monacobet_ids_ok(leg))
+                    target = _monacobet_frame_leg(dict(leg, verify=False), origins=allowed_origins)
+                    require(not denied)
+                    if logged_in:
+                        select_once(page, target, result, denied, allow_logged_in=True, eval_target=iframe_tgt.frame)
+                    else:
+                        select_once(page, target, result, denied, eval_target=iframe_tgt.frame)
+                else:
+                    ev_count = iframe_tgt.frame.evaluate(
+                        """fid => [...document.querySelectorAll('[data-ds-event-id]')].filter(
+                            el => el.getAttribute('data-ds-event-id') === fid
+                                && !el.matches('[data-ds-betslip-item]')
+                                && !el.closest('[data-ds-betslip]')
+                        ).length""",
+                        leg['fixture'],
+                    )
+                    result['event'] = ev_count == 1
+            except prefill_cdp.IframeTargetError as exc:
+                result['iframe_target'] = bridge.target_info()
+                if result['added'] is None:
+                    result.update(
+                        skipped_reason='click_unconfirmed',
+                        message='Obsah tiketu nepotvrdený. Skontroluj okno, klik sa nezopakuje.',
+                    )
+                else:
+                    result.update(
+                        added=False,
+                        skipped_reason=exc.reason,
+                        message=_profile_skip_note(exc.reason),
+                    )
+                return result
+            finally:
+                bridge.close()
         elif book in GUEST:
             if logged_in:
                 open_guest(page, leg, denied, result, allow_logged_in=True)
@@ -1891,11 +2520,11 @@ def current_leg(leg):
     return current
 
 
-def open_pick(page, leg):
+def open_pick(page, leg, *, denied=None):
     require(time.time() < leg['until'])
     if leg['bookmaker'] in ('FortunaSK', 'NikeSK', 'Synottip', 'Tipos'):
         leg = dict(leg, **current_leg(leg))
-    return inspect_attempt(page, leg)
+    return inspect_attempt(page, leg, denied=denied) if denied is not None else inspect_attempt(page, leg)
 
 
 def attempt_profile_click(page, card, *, allow_profile_empty_slip_click=False, denied=None, leg=None):
@@ -1975,11 +2604,17 @@ def attempt_profile_click(page, card, *, allow_profile_empty_slip_click=False, d
 
     if result.get('added') is True:
         hud.pop('profile_click_note', None)
-        return {'attempted': True, 'clicked': True, 'skipped_reason': None}
+        out = {'attempted': True, 'clicked': True, 'skipped_reason': None}
+        if 'iframe_target' in result:
+            out['iframe_target'] = result['iframe_target']
+        return out
 
     reason = result.get('skipped_reason') or 'unconfirmed'
     hud['profile_click_note'] = _profile_skip_note(reason)
-    return {'attempted': True, 'clicked': False, 'skipped_reason': reason}
+    out = {'attempted': True, 'clicked': False, 'skipped_reason': reason}
+    if 'iframe_target' in result:
+        out['iframe_target'] = result['iframe_target']
+    return out
 
 
 class ProfileBusy(Exception):
@@ -1994,7 +2629,7 @@ class ProxyFailure(ValueError):
 PROXY_FAIL_MESSAGE = 'Proxy zlyhalo, skontroluj proxy.json a prihlásenie; bez priameho spojenia.'
 
 
-def open_cards(items, *, allow_profile_empty_slip_click=False):
+def open_cards(items, *, allow_profile_empty_slip_click=False, prefill_stake_input=False):
     """Start one thread per supported leg; each owns its Playwright + context.
 
     Returns (results, threads). Threads run concurrently (leg 2 never waits
@@ -2007,6 +2642,7 @@ def open_cards(items, *, allow_profile_empty_slip_click=False):
     seen = set()
     state_lock = Lock()
     batch_allow = allow_profile_empty_slip_click is True
+    batch_stake = prefill_stake_input is True
     for idx, item in enumerate(items):
         leg, card = item['leg'], item.get('card')
         book = leg['bookmaker']
@@ -2025,10 +2661,14 @@ def open_cards(items, *, allow_profile_empty_slip_click=False):
         if leg.get('demo'):
             item = dict(item, slot=Lock())
         item_allow = (not leg.get('demo')) and (batch_allow or (item.get('allow_profile_empty_slip_click') is True))
+        item_stake = (not leg.get('demo')) and (batch_stake or (item.get('prefill_stake_input') is True))
         done = Event()
         cancel = Event()
         thread = Thread(target=_card_worker, args=(idx, item, results, done, cancel, state_lock),
-                        kwargs={'allow_profile_empty_slip_click': item_allow},
+                        kwargs={
+                            'allow_profile_empty_slip_click': item_allow,
+                            'prefill_stake_input': item_stake,
+                        },
                         daemon=True, name=f'prefill-{book}')
         thread._done = done
         thread._cancel = cancel
@@ -2039,7 +2679,10 @@ def open_cards(items, *, allow_profile_empty_slip_click=False):
     return results, threads
 
 
-def _card_worker(idx, item, results, done, cancel=None, state_lock=None, *, allow_profile_empty_slip_click=False):
+def _card_worker(
+    idx, item, results, done, cancel=None, state_lock=None,
+    *, allow_profile_empty_slip_click=False, prefill_stake_input=False,
+):
     leg, card = item['leg'], item.get('card')
     book = leg['bookmaker']
     is_demo = bool(leg.get('demo'))
@@ -2105,6 +2748,9 @@ def _card_worker(idx, item, results, done, cancel=None, state_lock=None, *, allo
                 item_allow = (allow_profile_empty_slip_click is True) or (
                     item.get('allow_profile_empty_slip_click') is True
                 )
+                item_stake = (prefill_stake_input is True) or (
+                    item.get('prefill_stake_input') is True
+                )
                 with private_page(pw, book) as page:
                     if cancelled():
                         return
@@ -2114,16 +2760,41 @@ def _card_worker(idx, item, results, done, cancel=None, state_lock=None, *, allo
                     )
                     if cancelled():
                         return
+                    stake_prefill = None
+                    if item_stake:
+                        stake_prefill = fill_stake_once(
+                            page,
+                            card[0],
+                            {'added': profile_click.get('clicked') is True},
+                            denied,
+                            others=card[1],
+                            policy=card[0].get('execution') or leg.get('execution'),
+                            prefill_stake_input=True,
+                        )
+                        _apply_stake_notice(card[0], stake_prefill)
+                    if cancelled():
+                        return
                     tick = install_card(page, card)
-                    if profile_click['clicked'] is True:
+                    if stake_prefill and stake_prefill.get('filled') is True:
+                        msg = (f'{book}: výber pridaný na prázdny tiket a vklad '
+                               f'{stake_prefill["planned_stake_eur"]} € predvyplnený. Podanie je ručné.')
+                    elif profile_click['clicked'] is True:
                         msg = f'{book}: výber pridaný na prázdny tiket v profile. Podanie aj vklad sú ručné.'
                     elif profile_click['skipped_reason']:
                         note = card[0].get('profile_click_note') or _profile_skip_note(profile_click['skipped_reason'])
                         msg = f'{book}: {note}'
                     else:
                         msg = f'{book}: kontrola otvorená, výber aj podanie sú ručné.'
-                    if not set_outcome(dict(bookmaker=book, status='launched', message=msg,
-                                            profile_click=profile_click)):
+                    outcome_dict = dict(bookmaker=book, status='launched', message=msg,
+                                        profile_click=profile_click)
+                    if stake_prefill is not None:
+                        outcome_dict['stake_prefill'] = stake_prefill
+                    if prefill_selectors.is_iframe_bookmaker(book):
+                        if 'iframe_target' in profile_click:
+                            outcome_dict['iframe_target'] = profile_click['iframe_target']
+                        elif getattr(tick, 'bridge', None) is not None:
+                            outcome_dict['iframe_target'] = tick.bridge.target_info()
+                    if not set_outcome(outcome_dict):
                         return
                     done.set()
                     _watch(tick, cancel)
@@ -2153,8 +2824,16 @@ def _watch(tick, cancel=None):
     'watch' while the panel exists (expired state is shown inside the HUD);
     only 'closed'/'record' or a destroyed world ends the watch.
     """
-    while tick and not (cancel is not None and cancel.is_set()) and tick():
-        time.sleep(0.4)
+    try:
+        while tick and not (cancel is not None and cancel.is_set()) and tick():
+            time.sleep(0.4)
+    finally:
+        close_fn = getattr(tick, 'close', None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
 
 def preview_items():
     def card(book, other_book, me, other):
@@ -2216,12 +2895,20 @@ class Handler(BaseHTTPRequestHandler):
             pair = self.path == '/hud-pair'
             if pair or preview:
                 allow_click = parse_allow_profile_click(request) if pair else False
+                allow_stake = parse_prefill_stake_input(request) if pair else False
                 if pair:
                     require(isinstance(request.get('key'), str) and request['key']
                             and _num(request.get('until')))
                     items = checked_pair(request, inspector_get('/api/arb'))['legs']
-                    if allow_click:
-                        items = [dict(it, allow_profile_empty_slip_click=True) for it in items]
+                    if allow_click or allow_stake:
+                        items = [
+                            dict(
+                                it,
+                                **({'allow_profile_empty_slip_click': True} if allow_click else {}),
+                                **({'prefill_stake_input': True} if allow_stake else {}),
+                            )
+                            for it in items
+                        ]
                 else:
                     require(request == {})
                     items = preview_items()
@@ -2252,13 +2939,16 @@ class Handler(BaseHTTPRequestHandler):
                 if pair:
                     clicked_books = [r['bookmaker'] for r in launched if (r.get('profile_click') or {}).get('clicked') is True]
                     unconfirmed_books = [r['bookmaker'] for r in launched if (r.get('profile_click') or {}).get('clicked') is None]
-                    if launched and (clicked_books or unconfirmed_books):
+                    filled_books = [r['bookmaker'] for r in launched if (r.get('stake_prefill') or {}).get('filled') is True]
+                    if launched and (clicked_books or unconfirmed_books or filled_books):
                         parts = [f'Otvorené nohy: {", ".join(r["bookmaker"] for r in launched)}.']
                         if clicked_books:
                             parts.append(f'Pridané na prázdny tiket: {", ".join(clicked_books)}.')
+                        if filled_books:
+                            parts.append(f'Predvyplnený vklad: {", ".join(filled_books)}.')
                         if unconfirmed_books:
                             parts.append(f'Nepotvrdený klik (skontroluj ručne, klik sa nezopakuje): {", ".join(unconfirmed_books)}.')
-                        parts.append('Vklad aj podanie sú ručné.')
+                        parts.append('Podanie je ručné.' if filled_books else 'Vklad aj podanie sú ručné.')
                         if notes:
                             parts.append(notes)
                         message = ' '.join(parts)
@@ -2297,12 +2987,28 @@ class Handler(BaseHTTPRequestHandler):
                         message = f'{book}: prihlás sa ručne. Pred kontrolou tiketu zatvor okno profilu.'
                     elif private:
                         allow_click = parse_allow_profile_click(request)
+                        allow_stake = parse_prefill_stake_input(request)
                         denied = watch_access(page, leg)
                         profile_click = attempt_profile_click(
                             page, card, allow_profile_empty_slip_click=allow_click, denied=denied, leg=leg,
                         )
+                        stake_prefill = None
+                        if allow_stake:
+                            stake_prefill = fill_stake_once(
+                                page,
+                                card[0],
+                                {'added': profile_click.get('clicked') is True},
+                                denied,
+                                others=card[1],
+                                policy=card[0].get('execution') or leg.get('execution'),
+                                prefill_stake_input=True,
+                            )
+                            _apply_stake_notice(card[0], stake_prefill)
                         tick = install_card(page, card)
-                        if profile_click['clicked'] is True:
+                        if stake_prefill and stake_prefill.get('filled') is True:
+                            msg_text = (f'{book}: výber pridaný na prázdny tiket a vklad '
+                                        f'{stake_prefill["planned_stake_eur"]} € predvyplnený. Podanie je ručné.')
+                        elif profile_click['clicked'] is True:
                             msg_text = f'{book}: výber pridaný na prázdny tiket v profile. Podanie aj vklad sú ručné.'
                         elif profile_click['skipped_reason']:
                             note = card[0].get('profile_click_note') or _profile_skip_note(profile_click['skipped_reason'])
@@ -2310,10 +3016,40 @@ class Handler(BaseHTTPRequestHandler):
                         else:
                             msg_text = 'Kontrola v súkromnom profile. Výber aj podanie sú ručné.'
                         message = {'message': msg_text, 'profile_click': profile_click}
+                        if stake_prefill is not None:
+                            message['stake_prefill'] = stake_prefill
+                        if prefill_selectors.is_iframe_bookmaker(book):
+                            if 'iframe_target' in profile_click:
+                                message['iframe_target'] = profile_click['iframe_target']
+                            elif getattr(tick, 'bridge', None) is not None:
+                                message['iframe_target'] = tick.bridge.target_info()
                     else:
                         # POST /prefill and POST /attempt ALWAYS stay guest-only (ignore allow_profile_empty_slip_click).
-                        message = inspect_attempt(page, leg) if attempt else open_pick(page, leg)
+                        # POST /attempt ALWAYS ignores prefill_stake_input (unverified reference).
+                        allow_stake = (not attempt) and parse_prefill_stake_input(request)
+                        denied = None
+                        if allow_stake:
+                            denied = watch_access(page, leg)
+                            message = open_pick(page, leg, denied=denied)
+                        else:
+                            message = inspect_attempt(page, leg) if attempt else open_pick(page, leg)
                         _check_proxy_failure()
+                        if allow_stake and isinstance(message, dict):
+                            stake_target = card[0] if card else leg
+                            stake_others = card[1] if card else []
+                            stake_policy = stake_target.get('execution') or leg.get('execution')
+                            stake_prefill = fill_stake_once(
+                                page,
+                                stake_target,
+                                message,
+                                denied or [],
+                                others=stake_others,
+                                policy=stake_policy,
+                                prefill_stake_input=True,
+                            )
+                            message['stake_prefill'] = stake_prefill
+                            if card:
+                                _apply_stake_notice(card[0], stake_prefill)
                         # Losing a page context or an unsupported HUD cannot undo a slip click.
                         try:
                             if attempt and leg.get('until') and not leg.get('mismatch') and leg.get('market_name'):
@@ -2324,6 +3060,9 @@ class Handler(BaseHTTPRequestHandler):
                                 tick = install_card(page, card)
                         except (Error, KeyError, TypeError, ValueError, OSError, http.client.HTTPException):
                             message['message'] += ' HUD nie je dostupný. Skontroluj tiket v okne.'
+                        if prefill_selectors.is_iframe_bookmaker(book) and isinstance(message, dict):
+                            if 'iframe_target' not in message and getattr(tick, 'bridge', None) is not None:
+                                message['iframe_target'] = tick.bridge.target_info()
                 except ProxyFailure:
                     raise
                 except (Error, ValueError):
@@ -2338,10 +3077,18 @@ class Handler(BaseHTTPRequestHandler):
                         return  # Do not keep a stalled navigation or its window lock alive.
                 locked = False
                 BUSY.release()
-                while page.context.pages:
-                    page.context.pages[0].wait_for_timeout(400)
-                    if tick and not tick():
-                        tick = None
+                try:
+                    while page.context.pages:
+                        page.context.pages[0].wait_for_timeout(400)
+                        if tick and not tick():
+                            tick = None
+                finally:
+                    close_fn = getattr(tick, 'close', None)
+                    if callable(close_fn):
+                        try:
+                            close_fn()
+                        except Exception:
+                            pass
         except BrowserTimeout:
             if locked:
                 self.reply(409, 'Vypršal čas otvorenia. Skontroluj Chrome a proxy.')

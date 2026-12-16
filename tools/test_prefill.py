@@ -1546,6 +1546,7 @@ class PrefillTest(unittest.TestCase):
             'chrome_ready', 'busy', 'state', 'open_guest_windows',
             'open_guest_window_warning', 'active_books',
             'profile_empty_slip_click_supported', 'empty_slip_guard',
+            'stake_input_guard', 'stake_input_prefill_supported',
         }
         handler = object.__new__(Handler)
         handler.path, handler.headers = '/status', HTTPMessage()
@@ -1571,10 +1572,14 @@ class PrefillTest(unittest.TestCase):
         self.assertTrue(payload['support_matrix_version'])
         self.assertIsInstance(payload['chrome_ready'], bool)
         self.assertIs(payload['empty_slip_guard'], True)
-        self.assertEqual(payload['profile_empty_slip_click_supported'], {
+        self.assertIs(payload['stake_input_guard'], True)
+        expected_books = {
             'FortunaSK': True, 'NikeSK': True, 'Tipos': True,
             'Synottip': True, 'TipsportSK': True, 'Stake': True,
-        })
+            'MonacoBetSK': True,
+        }
+        self.assertEqual(payload['profile_empty_slip_click_supported'], expected_books)
+        self.assertEqual(payload['stake_input_prefill_supported'], expected_books)
         serialized = _json.dumps(payload)
         for forbidden in ('proxy.json', 'surebet-private', '/Applications/', '/Users/', 'password'):
             self.assertNotIn(forbidden, serialized)
@@ -2019,6 +2024,456 @@ class PrefillTest(unittest.TestCase):
                     open_guest(p_og, tp_leg, [], {}, allow_logged_in=bad_flag)
                 mock_og_sel.assert_called_once()
                 self.assertNotIn('allow_logged_in', mock_og_sel.call_args.kwargs)
+
+    def test_monacobet_checked_pick_pair_card_hud_leg_and_card_route(self):
+        import prefill as P
+
+        now = time.time()
+        mb_url = 'https://kurzy.monacobet.sk/kurzy'
+        mb_sub = 'https://kurzy.monacobet.sk/kurzy/zapas/513778331'
+        f_url = 'https://www.ifortuna.sk/stavkovanie/futbal/nemecko/liga/hoffenheim-bayern?filter=all&tab=offer'
+        f_sid = 'ufo:opt:abcd1234-ef56-mkt9-s1'
+
+        mb_leg = dict(
+            bookmaker='MonacoBetSK', source='prematch', fixture='513778331',
+            market_id='552:NULL', selection_id='1', type_id='552', outcome='home',
+            price=2.10, event_name='Hoffenheim – Bayern München',
+            market_name='1x2', selection_name='1',
+            native_start=now + 3600, native_competition='1. nemecká liga',
+            deep_link=dict(
+                bookmaker='MonacoBetSK', native_event_id='513778331',
+                native_market_id='552:NULL', native_selection_id='1',
+                event_url=mb_url, capabilities=dict(prefill_betslip=False),
+            ),
+        )
+        f_leg = dict(
+            bookmaker='FortunaSK', source='prematch', fixture='ufo:mtch:abcd1234-ef56',
+            market_id='ufo:mkt:abcd1234-ef56-mkt9', selection_id=f_sid, type_id='00-00',
+            outcome='away', price=2.10, event_name='Hoffenheim - Bayern München',
+            market_name='Zápas', selection_name='Bayern', selection_long='Výhra Bayern',
+            native_start=now + 3600, native_competition='1. nemecká liga',
+            deep_link=dict(
+                bookmaker='FortunaSK', native_event_id='ufo:mtch:abcd1234-ef56',
+                native_market_id='ufo:mkt:abcd1234-ef56-mkt9', native_selection_id=f_sid,
+                event_url=f_url,
+                betslip_url=f_url + '&productSelections=PREMATCH-' + f_sid.replace(':', '%3A'),
+                capabilities=dict(prefill_betslip=True),
+            ),
+        )
+        row = dict(
+            key='mb-arb-1', state='active', live=False, actionable=True,
+            identity_verified=True, identity_provisional=False, pending_recheck=False,
+            settlement='verified', settlement_status='compatible', klass='confirmed',
+            active_since=now - 5, identity_valid_until=now + 120, actionable_until=now + 60,
+            event=dict(sport='soccer'),
+            legs=[mb_leg, f_leg],
+            revalidation=dict(
+                status='confirmed', generation=3, force_fresh=True, guarantee_verified=True,
+                quotes_fresh=True, episode_since=now - 5,
+                legs=[
+                    dict(bookmaker='MonacoBetSK', fixture_id='513778331', market_id='552:NULL',
+                         selection_id='1', price=2.10, confirmed_at=now - 1, quote_updated_at=now - 1),
+                    dict(bookmaker='FortunaSK', fixture_id='ufo:mtch:abcd1234-ef56',
+                         market_id='ufo:mkt:abcd1234-ef56-mkt9', selection_id=f_sid,
+                         price=2.10, confirmed_at=now - 1, quote_updated_at=now - 1),
+                ],
+            ),
+            allocation=dict(
+                valid=True, guarantee_safe=True, preliminary=False,
+                legs=[dict(mb_leg, stake=50.0), dict(f_leg, stake=50.0)],
+            ),
+        )
+        state = dict(running=True, now=now, eligibility=dict(ok=True), opportunities=[row],
+                     execution=dict(stake=50, leg_limit=15, start='08:00', end='22:00'))
+        req = dict(
+            key='mb-arb-1', episode=now - 5, until=now + 60, index=0,
+            legs=[[l.get(k) for k in P.FIELDS] for l in (mb_leg, f_leg)],
+        )
+        target, card = P.checked_pick(req, dict(ok=True, key='mb-arb-1', revalidation=row['revalidation'], state=state), with_card=True)
+        self.assertEqual(target['bookmaker'], 'MonacoBetSK')
+        self.assertIs(card[0]['allow_iframe'], True)
+        self.assertEqual(card[0]['expected_frame_origins'], ['https://ibet-monaco.dualsoft.bet'])
+        self.assertTrue(P.card_route(mb_url, card[0]))
+        self.assertTrue(P.card_route(mb_sub, card[0]))
+        self.assertFalse(P.card_route('https://kurzy.monacobet.sk/konto', card[0]))
+        self.assertFalse(P.card_route('https://evil.example/kurzy', card[0]))
+
+        # checked_pair supports MonacoBetSK + FortunaSK cleanly
+        pair_req = dict(key='mb-arb-1', episode=now - 5, until=now + 60, legs=req['legs'])
+        pair = P.checked_pair(pair_req, state)
+        self.assertEqual([it['status'] for it in pair['legs']], ['supported', 'supported'])
+        self.assertIs(pair['legs'][0]['card'][0]['allow_iframe'], True)
+
+        # Reject mismatched type_id prefix in market_id or disallowed URL
+        bad_mb = dict(mb_leg, market_id='610:total=2.5')
+        bad_row = dict(row, legs=[bad_mb, f_leg],
+                       allocation=dict(row['allocation'], legs=[dict(bad_mb, stake=50.0), dict(f_leg, stake=50.0)]))
+        bad_state = dict(state, opportunities=[bad_row])
+        bad_req = dict(req, legs=[[l.get(k) for k in P.FIELDS] for l in (bad_mb, f_leg)])
+        with self.assertRaises(ValueError):
+            P.checked_pick(bad_req, dict(ok=True, key='mb-arb-1', revalidation=row['revalidation'], state=bad_state))
+
+    def test_monacobet_inspect_attempt_oopif_happy_and_fail_closed(self):
+        import prefill as P
+        import prefill_cdp
+
+        now = time.time()
+        mb_url = 'https://kurzy.monacobet.sk/kurzy'
+        leg = dict(
+            bookmaker='MonacoBetSK', source='prematch', fixture='513778331',
+            market_id='552:NULL', selection_id='1', type_id='552', outcome='home',
+            price=2.10, event_name='Hoffenheim – Bayern München',
+            market_name='1x2', selection_name='1',
+            native_start=now + 3600, native_competition='1. nemecká liga',
+            until=now + 60, pick=True, verified=True,
+            deep_link=dict(event_url=mb_url),
+        )
+
+        # (a) Happy path attaches via FrameBridge and routes select_once to iframe target frame
+        iframe_frame = Mock()
+        iframe_frame.is_detached.return_value = False
+        target_obj = prefill_cdp.IframeTarget(
+            frame=iframe_frame, frame_id='F1', origin='https://ibet-monaco.dualsoft.bet', is_oopif=True, depth=1,
+        )
+        fake_bridge = Mock()
+        fake_bridge.ensure_world.return_value = (Mock(), 42, target_obj)
+        fake_bridge.target_info.return_value = {'origin': 'https://ibet-monaco.dualsoft.bet', 'attached': True}
+
+        page = Mock(url=mb_url)
+        page.goto.return_value = Mock(ok=True, request=SimpleNamespace(redirected_from=None))
+        with patch('prefill.prefill_cdp.FrameBridge', return_value=fake_bridge), \
+             patch('prefill.select_once') as mock_sel:
+            res = P.inspect_attempt(page, leg, allow_logged_in=True, denied=[])
+        mock_sel.assert_called_once()
+        self.assertIs(mock_sel.call_args.kwargs['eval_target'], iframe_frame)
+        self.assertIs(mock_sel.call_args.args[1]['allow_iframe'], True)
+        self.assertEqual(res['iframe_target'], {'origin': 'https://ibet-monaco.dualsoft.bet', 'attached': True})
+        fake_bridge.close.assert_called_once()
+
+        # (b) Fail-closed reasons: iframe_not_found, iframe_ambiguous, iframe_origin_mismatch, iframe_detached
+        for reason in ('iframe_not_found', 'iframe_ambiguous', 'iframe_origin_mismatch', 'iframe_detached'):
+            with self.subTest(reason=reason):
+                bad_bridge = Mock()
+                bad_bridge.ensure_world.side_effect = prefill_cdp.IframeTargetError(reason)
+                bad_bridge.target_info.return_value = {'origin': None, 'attached': False}
+                p = Mock(url=mb_url)
+                p.goto.return_value = Mock(ok=True, request=SimpleNamespace(redirected_from=None))
+                with patch('prefill.prefill_cdp.FrameBridge', return_value=bad_bridge), \
+                     patch('prefill._ensure_iframe_attached', side_effect=prefill_cdp.IframeTargetError(reason)), \
+                     patch('prefill.select_once', side_effect=AssertionError('must never select on iframe error')):
+                    out = P.inspect_attempt(p, leg, allow_logged_in=True, denied=[])
+                self.assertIs(out['added'], False)
+                self.assertEqual(out['skipped_reason'], reason)
+                self.assertEqual(out['iframe_target'], {'origin': None, 'attached': False})
+                bad_bridge.close.assert_called_once()
+
+        # (c) Detach AFTER click -> truthful click_unconfirmed (added stays None, never retried)
+        def click_then_detach(page_arg, tgt, res_arg, denied_arg, **kw):
+            res_arg['added'] = None
+            raise prefill_cdp.IframeTargetError('iframe_detached')
+
+        p_det = Mock(url=mb_url)
+        p_det.goto.return_value = Mock(ok=True, request=SimpleNamespace(redirected_from=None))
+        with patch('prefill.prefill_cdp.FrameBridge', return_value=fake_bridge), \
+             patch('prefill.select_once', side_effect=click_then_detach):
+            out_det = P.inspect_attempt(p_det, leg, allow_logged_in=True, denied=[])
+        self.assertIsNone(out_det['added'])
+        self.assertEqual(out_det['skipped_reason'], 'click_unconfirmed')
+
+    def test_parse_prefill_stake_input_and_endpoint_isolation(self):
+        import json as _json
+        from contextlib import nullcontext
+        import prefill as P
+
+        self.assertIs(P.parse_prefill_stake_input({'prefill_stake_input': True}), True)
+        for bad in ({}, {'prefill_stake_input': False}, {'prefill_stake_input': None},
+                    {'prefill_stake_input': 'true'}, {'prefill_stake_input': 1},
+                    {'prefill_stake_input': [True]}, None):
+            self.assertIs(P.parse_prefill_stake_input(bad), False, repr(bad))
+
+        now = time.time()
+        f_url = 'https://www.ifortuna.sk/stavkovanie/futbal/a-b?filter=all&tab=offer'
+        leg = dict(
+            bookmaker='FortunaSK', source='prematch', fixture='ufo:mtch:a1-b1',
+            market_id='ufo:mkt:a1-b1-m1', selection_id='ufo:opt:a1-b1-m1-s1',
+            price=2.10, outcome='home', until=now + 60, pick=True, verified=True,
+            stake=50.0, execution=dict(stake=50, leg_limit=12),
+            deep_link=dict(event_url=f_url),
+        )
+        card = (
+            dict(leg, mode='hud', routes=[f_url]),
+            [dict(bookmaker='NikeSK', price=2.10, market_name='Zápas', selection_name='B', stake=50.0)],
+            'http://127.0.0.1:18790/bt',
+        )
+
+        # (a) POST /attempt MUST ignore prefill_stake_input=True and never call fill_stake_once
+        p_att = Mock(url=f_url)
+        p_att.context.pages = []
+        h_att = self._handler('/attempt', _json.dumps(dict(leg=leg, live=False, pick=True, prefill_stake_input=True)).encode())
+        with patch('prefill.attempt_leg', return_value=leg), \
+             patch('prefill.sync_playwright', return_value=nullcontext()), \
+             patch('prefill.guest_page', return_value=nullcontext(p_att)), \
+             patch('prefill.inspect_attempt', return_value=dict(added=True, message='ok')), \
+             patch('prefill.fill_stake_once', side_effect=AssertionError('/attempt must never fill stake')), \
+             patch('prefill.install_card', return_value=lambda: False):
+            h_att.do_POST()
+        self.assertEqual(h_att.reply.call_args.args[0], 200)
+
+        # (b) POST /prefill with prefill_stake_input=True calls fill_stake_once & attaches stake_prefill + HUD notice
+        p_pre = Mock(url=f_url)
+        p_pre.context.pages = []
+        stake_ok = P._stake_prefill_dict(
+            attempted=True, filled=True, planned_stake_eur=12, readback_stake_eur=12.0,
+            observed_odds=2.10, payout_readback=25.20, payout_verified=True, slip_count=1, worst_net_cents=120,
+        )
+        h_pre = self._handler('/prefill', _json.dumps(dict(key='k', until=now + 60, prefill_stake_input=True)).encode())
+        with patch('prefill.revalidate', return_value={}), \
+             patch('prefill.checked_pick', return_value=(leg, card)), \
+             patch('prefill.sync_playwright', return_value=nullcontext()), \
+             patch('prefill.guest_page', return_value=nullcontext(p_pre)), \
+             patch('prefill.watch_access', return_value=[]), \
+             patch('prefill.open_pick', return_value=dict(added=True, message='ok')), \
+             patch('prefill.fill_stake_once', return_value=stake_ok) as mock_fs, \
+             patch('prefill.install_card', return_value=lambda: False):
+            h_pre.do_POST()
+        code, body = h_pre.reply.call_args.args
+        self.assertEqual(code, 200)
+        self.assertEqual(body['stake_prefill'], stake_ok)
+        mock_fs.assert_called_once()
+        self.assertEqual(card[0]['stake_prefill_status'], 'filled')
+        self.assertIn('12 €', card[0]['stake_prefill_note'])
+        self.assertIn('25.20 €', card[0]['stake_prefill_note'])
+
+        # (c) POST /hud with prefill_stake_input=True calls fill_stake_once and exposes stake_prefill
+        card2 = (dict(leg, mode='hud', routes=[f_url]), list(card[1]), card[2])
+        p_hud = Mock(url=f_url)
+        p_hud.context.pages = []
+        h_hud = self._handler('/hud', _json.dumps(dict(
+            key='k', until=now + 60, allow_profile_empty_slip_click=True, prefill_stake_input=True,
+        )).encode())
+        with patch('prefill.revalidate', return_value={}), \
+             patch('prefill.checked_pick', return_value=(leg, card2)), \
+             patch('prefill.sync_playwright', return_value=nullcontext()), \
+             patch('prefill.private_page', return_value=nullcontext(p_hud)), \
+             patch('prefill.watch_access', return_value=[]), \
+             patch('prefill.attempt_profile_click', return_value={'attempted': True, 'clicked': True, 'skipped_reason': None}), \
+             patch('prefill.fill_stake_once', return_value=stake_ok) as mock_fs2, \
+             patch('prefill.install_card', return_value=lambda: False):
+            h_hud.do_POST()
+        code2, body2 = h_hud.reply.call_args.args
+        self.assertEqual(code2, 200)
+        self.assertEqual(body2['stake_prefill'], stake_ok)
+        mock_fs2.assert_called_once()
+
+    def test_fill_stake_once_positive_and_all_negative_safety_guards(self):
+        import prefill as P
+
+        now = time.time()
+        base_target = dict(
+            bookmaker='FortunaSK', source='prematch', fixture='ufo:mtch:a1-b1',
+            market_id='ufo:mkt:a1-b1-m1', selection_id='ufo:opt:a1-b1-m1-s1',
+            price=2.10, stake=50.0, until=now + 60, native_start=now + 3600,
+            verified=True, manual_review=False,
+            execution=dict(stake=50, leg_limit=12, start='08:00', end='22:00'),
+        )
+        others = [dict(bookmaker='NikeSK', price=2.10, market_name='Zápas', selection_name='B', stake=50.0)]
+
+        def make_page(pre_insp, post_insp=None, *, loc_count=1, safe_el=True):
+            p = Mock()
+            p.evaluate.side_effect = [pre_insp] if post_insp is None else [pre_insp, post_insp]
+            loc = Mock()
+            loc.count.return_value = loc_count
+            loc.evaluate.return_value = safe_el
+            p.locator.return_value = loc
+            return p, loc
+
+        good_pre = dict(
+            slip_count=1, slip_state='match', observed_odds=2.10,
+            stake_input_found=True, stake_input_editable=True, stake_input_unsafe=False,
+            stake_value='10', payout_value='21.00',
+        )
+        good_post = dict(good_pre, stake_value='12', payout_value='25,20 €')
+
+        # 1. Positive path: R16 leg_limit=12 caps 50€ allocation to 12€, fills once, verifies readback + payout
+        p_ok, loc_ok = make_page(good_pre, good_post)
+        res_ok = P.fill_stake_once(p_ok, base_target, {'added': True}, [], others=others, prefill_stake_input=True)
+        self.assertIs(res_ok['attempted'], True)
+        self.assertIs(res_ok['filled'], True)
+        self.assertEqual(res_ok['planned_stake_eur'], 12)
+        self.assertEqual(res_ok['readback_stake_eur'], 12.0)
+        self.assertEqual(res_ok['payout_readback'], 25.20)
+        self.assertIs(res_ok['payout_verified'], True)
+        self.assertEqual(res_ok['slip_count'], 1)
+        self.assertGreater(res_ok['worst_net_cents'], 0)
+        self.assertIsNone(res_ok['skipped_reason'])
+        loc_ok.fill.assert_called_once_with('12', timeout=3000)
+
+        # 2. Negative pre-fill guards: ALL must never call loc.fill
+        neg_cases = [
+            ('disabled', base_target, {'added': True}, others, False, good_pre, True, 'disabled'),
+            ('manual_review', dict(base_target, manual_review=True), {'added': True}, others, True, good_pre, True, 'manual_review'),
+            ('unverified', dict(base_target, verified=False), {'added': True}, others, True, good_pre, True, 'unverified'),
+            ('not_added', base_target, {'added': False}, others, True, good_pre, True, 'not_added'),
+            ('expired', dict(base_target, until=now - 5), {'added': True}, others, True, good_pre, True, 'expired'),
+            ('pair_blocked', dict(base_target, bookmaker='Stake', execution=dict(stake=50, leg_limit=12, double_no_storno_action='block')),
+             {'added': True}, [dict(others[0], bookmaker='Synottip')], True, good_pre, True, 'pair_blocked'),
+            ('multi_leg', base_target, {'added': True}, others, True, dict(good_pre, slip_count=2, slip_state='unknown'), True, 'aborted_multi_leg'),
+            ('odds_drift_unprofitable', base_target, {'added': True}, others, True, dict(good_pre, observed_odds=1.80), True, 'aborted_odds_drift'),
+            ('input_readonly', base_target, {'added': True}, others, True, dict(good_pre, stake_input_editable=False), True, 'input_not_editable'),
+            ('input_unsafe_trap', base_target, {'added': True}, others, True, dict(good_pre, stake_input_unsafe=True), True, 'input_not_editable'),
+            ('locator_unsafe_submit', base_target, {'added': True}, others, True, good_pre, False, 'input_not_editable'),
+        ]
+        for label, tgt, add_res, oth, optin, pre, safe_el, exp_reason in neg_cases:
+            with self.subTest(case=label):
+                p_neg, loc_neg = make_page(pre, safe_el=safe_el)
+                out = P.fill_stake_once(p_neg, tgt, add_res, [], others=oth, prefill_stake_input=optin)
+                self.assertIs(out['filled'], False)
+                self.assertEqual(out['skipped_reason'], exp_reason)
+                loc_neg.fill.assert_not_called()
+
+        # 3. Post-type readback mismatch (bookmaker caps 12€ -> 5€)
+        p_cap, _ = make_page(good_pre, dict(good_post, stake_value='5', payout_value='10.50'))
+        out_cap = P.fill_stake_once(p_cap, base_target, {'added': True}, [], others=others, prefill_stake_input=True)
+        self.assertIs(out_cap['filled'], False)
+        self.assertEqual(out_cap['skipped_reason'], 'readback_mismatch')
+        self.assertEqual(out_cap['readback_stake_eur'], 5.0)
+
+        # 4. Post-type payout mismatch
+        p_pay, _ = make_page(good_pre, dict(good_post, payout_value='99.00'))
+        out_pay = P.fill_stake_once(p_pay, base_target, {'added': True}, [], others=others, prefill_stake_input=True)
+        self.assertIs(out_pay['filled'], False)
+        self.assertEqual(out_pay['skipped_reason'], 'payout_mismatch')
+
+        # 5. Post-type live odds drift during settle
+        p_dr, _ = make_page(good_pre, dict(good_post, observed_odds=1.85))
+        out_dr = P.fill_stake_once(p_dr, base_target, {'added': True}, [], others=others, prefill_stake_input=True)
+        self.assertIs(out_dr['filled'], False)
+        self.assertEqual(out_dr['skipped_reason'], 'aborted_odds_drift')
+
+    def test_install_card_iframe_cross_frame_hud_sync_and_detach_fallback(self):
+        import prefill as P
+        import prefill_cdp
+
+        now = time.time()
+        mb_url = 'https://kurzy.monacobet.sk/kurzy'
+        leg = P.hud_leg(dict(
+            bookmaker='MonacoBetSK', fixture='513778331', market_id='552:NULL',
+            selection_id='1', type_id='552', price=2.10, stake=12.0, until=now + 60,
+            event_name='Hoffenheim – Bayern München', market_name='1x2', selection_name='1',
+            deep_link=dict(event_url=mb_url),
+        ))
+        card = (leg, [], None)
+        page = Mock(url=mb_url)
+        top_cdp = Mock()
+
+        def fake_send(method, params=None):
+            if method == 'Page.getFrameTree':
+                return {'frameTree': {'frame': {'id': 'TOP'}}}
+            if method == 'Page.createIsolatedWorld':
+                return {'executionContextId': 7}
+            if method == 'Runtime.evaluate':
+                return {'result': {'objectId': 'hud-fn-1'}}
+            if method == 'Runtime.callFunctionOn':
+                return {'result': {'value': 'watch'}}
+            return {}
+
+        top_cdp.send.side_effect = fake_send
+        page.context.new_cdp_session.return_value = top_cdp
+
+        fake_bridge = Mock()
+        fake_bridge.evaluate.side_effect = [
+            {'state': 'match', 'price': 2.10},
+            {'state': 'match', 'price': 1.92},
+            prefill_cdp.IframeTargetError('iframe_detached'),
+            {'state': 'unknown'},
+        ]
+        with patch('prefill.prefill_cdp.FrameBridge', return_value=fake_bridge):
+            tick = P.install_card(page, card)
+            self.assertTrue(tick())
+            self.assertTrue(tick())
+            # Closing returns False and closes the bridge
+            top_cdp.send.side_effect = lambda m, p=None: {'result': {'value': 'closed'}}
+            self.assertFalse(tick())
+
+        call_args = [
+            c.args[1]['arguments'][0]['value']
+            for c in top_cdp.send.call_args_list
+            if c.args[0] == 'Runtime.callFunctionOn'
+        ]
+        self.assertEqual(call_args[0], {'state': 'match', 'price': 1.92})
+        self.assertEqual(call_args[1], {'state': 'unknown'})
+        fake_bridge.close.assert_called_once()
+        top_cdp.detach.assert_called_once()
+
+        # Setup failure (exceptionDetails in Runtime.evaluate) MUST clean up BOTH bridge and top_cdp!
+        top_cdp2 = Mock()
+        def fail_eval(method, params=None):
+            if method == 'Page.getFrameTree':
+                return {'frameTree': {'frame': {'id': 'TOP'}}}
+            if method == 'Page.createIsolatedWorld':
+                return {'executionContextId': 8}
+            if method == 'Runtime.evaluate':
+                return {'exceptionDetails': {'text': 'boom'}}
+            return {}
+        top_cdp2.send.side_effect = fail_eval
+        page2 = Mock(url=mb_url)
+        page2.context.new_cdp_session.return_value = top_cdp2
+        fake_bridge2 = Mock()
+        fake_bridge2.evaluate.return_value = {'state': 'match', 'price': 2.10}
+        with patch('prefill.prefill_cdp.FrameBridge', return_value=fake_bridge2):
+            with self.assertRaises(ValueError):
+                P.install_card(page2, card)
+        fake_bridge2.close.assert_called_once()
+        top_cdp2.detach.assert_called_once()
+
+    def test_verifier_regressions_3way_fail_closed_and_submit_trap_locator_guard(self):
+        import prefill as P
+        import prefill_selectors
+
+        now = time.time()
+        target = dict(
+            bookmaker='FortunaSK', source='prematch', fixture='ufo:mtch:a1-b1',
+            market_id='ufo:mkt:a1-b1-m1', selection_id='ufo:opt:a1-b1-m1-s1',
+            price=3.10, stake=30.0, until=now + 60, native_start=now + 3600,
+            verified=True, manual_review=False,
+            execution=dict(stake=50, leg_limit=15, start='08:00', end='22:00'),
+        )
+        three_way_others = [
+            dict(bookmaker='NikeSK', price=3.20, market_name='Zápas', selection_name='X', stake=30.0),
+            dict(bookmaker='Tipos', price=3.30, market_name='Zápas', selection_name='2', stake=30.0),
+        ]
+        # 3+ leg opportunity MUST fail closed (never fall through to single-leg fallback)
+        plan3 = P._resolve_r16_stake_plan(target, three_way_others, target['execution'], None)
+        self.assertIs(plan3['ok'], False)
+        self.assertEqual(plan3['reason'], 'stake_unavailable')
+        p3 = Mock()
+        res3 = P.fill_stake_once(p3, target, {'added': True}, [], others=three_way_others, prefill_stake_input=True)
+        self.assertIs(res3['filled'], False)
+        self.assertEqual(res3['skipped_reason'], 'stake_unavailable')
+        p3.locator.return_value.fill.assert_not_called()
+
+        # Defense-in-depth: fill_stake_once passes all bookmaker submit trap selectors into loc.evaluate
+        two_way_other = [dict(bookmaker='NikeSK', price=2.10, market_name='Zápas', selection_name='2', stake=50.0)]
+        good_pre = dict(
+            slip_count=1, slip_state='match', observed_odds=2.10,
+            stake_input_found=True, stake_input_editable=True, stake_input_unsafe=False,
+            stake_value='10', payout_value='21.00',
+        )
+        p_tr = Mock()
+        p_tr.evaluate.return_value = good_pre
+        loc_tr = Mock()
+        loc_tr.count.return_value = 1
+        loc_tr.evaluate.return_value = False
+        p_tr.locator.return_value = loc_tr
+        res_tr = P.fill_stake_once(
+            p_tr, dict(target, price=2.10), {'added': True}, [], others=two_way_other, prefill_stake_input=True,
+        )
+        self.assertIs(res_tr['filled'], False)
+        self.assertEqual(res_tr['skipped_reason'], 'input_not_editable')
+        loc_tr.fill.assert_not_called()
+        passed_traps = loc_tr.evaluate.call_args.args[1]
+        for sel in prefill_selectors.submit_trap_selectors():
+            self.assertIn(sel, passed_traps)
 
 
 if __name__ == '__main__':

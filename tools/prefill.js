@@ -17,6 +17,11 @@ leg => {
     const price = Number(t.replace(',', '.'));
     return /^\d+[.,]\d{2}$/.test(t) && price > 1 ? {price} : false;
   };
+  const observedFlex = text => {
+    const t = typeof text === 'string' ? text.trim() : '';
+    const price = Number(t.replace(',', '.'));
+    return /^\d+[.,]\d{1,2}$/.test(t) && Number.isFinite(price) && price > 1 ? {price} : false;
+  };
   const norm = s => (typeof s === 'string' ? s : '').trim().normalize('NFC')
     .replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').replace(/−/g, '-').replace(/(\d),(\d)/g, '$1.$2');
   const exposed = element => {
@@ -30,14 +35,35 @@ leg => {
     if (!exposed(field)) field.scrollIntoView({block:'center', behavior:'instant'});
     return exposed(field) && exposed(row);
   };
-  const UNSAFE_SEL = 'form,[form],[type=submit],[inert],[hidden],[aria-disabled=true],.disabled,:disabled,' +
-    'input,textarea,select,[data-harness-trap],[data-test="betslip-submit"],[data-atid="te-submit"],' +
-    '[data-test-role="summary__submit"],[data-atid="btnSubmit"],[data-testid="betslip-place-bet"]';
+  const SUBMIT_TRAP_SEL = '[data-harness-trap],[type=submit],button[type="submit"],form [type="submit"],' +
+    '[data-test="betslip-submit"],[data-atid="te-submit"],' +
+    '[data-test-role="summary__submit"],[data-atid="btnSubmit"],[data-testid="betslip-place-bet"],' +
+    '[data-ds-betslip-submit],[data-dualsoft-role="betslip-submit"],.betslip-submit,[data-action="place-bet"]';
+  const UNSAFE_SEL = 'form,[form],[inert],[hidden],[aria-disabled=true],.disabled,:disabled,' +
+    'input,textarea,select,' + SUBMIT_TRAP_SEL;
+  const STAKE_UNSAFE_SEL = 'button,a,[role=button],[type=submit],[type=button],[type=image],[type=reset],' +
+    SUBMIT_TRAP_SEL;
+  const SUBMIT_LABEL_RE = /^(?:podať(?:\s+tiket|\s+stávku)?|staviť|vsadiť|place\s+bet|submit(?:\s+bet)?)$/i;
+  const hasSubmitLabel = el => {
+    if (!el) return false;
+    const aria = norm(el.getAttribute?.('aria-label') || '');
+    const txt = norm(el.innerText || el.textContent || '');
+    return SUBMIT_LABEL_RE.test(aria) || SUBMIT_LABEL_RE.test(txt);
+  };
+  const frameOk = () => {
+    if (document.visibilityState !== 'visible') return false;
+    if (leg?.bookmaker === 'MonacoBetSK' || leg?.allow_iframe === true) {
+      return leg?.allow_iframe === true && window !== top &&
+        Array.isArray(leg.expected_frame_origins) &&
+        leg.expected_frame_origins.includes(location.origin);
+    }
+    return top === window;
+  };
   const visible = el => el?.checkVisibility({visibilityProperty:true, opacityProperty:true}) &&
     !el.closest('[inert],[hidden],[aria-disabled=true],.disabled,:disabled,[data-harness-trap]');
   const clickPrice = button => {
     if (!button?.checkVisibility({visibilityProperty:true, opacityProperty:true}) ||
-        button.matches(UNSAFE_SEL) || button.closest(UNSAFE_SEL)) return false;
+        button.matches(UNSAFE_SEL) || button.closest(UNSAFE_SEL) || hasSubmitLabel(button)) return false;
     button.scrollIntoView({block:'center', behavior:'instant'});
     if (!exposed(button) || !(Date.now() < Math.min(leg.until, leg.native_start) * 1000)) return false;
     if (leg.mode !== 'select') return leg.mode === 'preview';
@@ -71,6 +97,7 @@ leg => {
     return [base, base + '/markets/all'];
   };
   const atEvent = (select = false) => {
+    if (leg.bookmaker === 'MonacoBetSK') return frameOk();
     const base = leg.deep_link?.event_url;
     if (!base) return false;
     if (leg.bookmaker === 'TipsportSK') {
@@ -80,6 +107,15 @@ leg => {
     return location.href === base || (isBetsys &&
       /^\?gameGroup=\d+$/.test(location.search) &&
       location.origin + location.pathname === base && !location.hash);
+  };
+  const monacobetIdsOk = () => {
+    const fid = String(leg.fixture || '');
+    const mid = String(leg.market_id || '');
+    const sid = String(leg.selection_id || '');
+    const tid = String(leg.type_id || '');
+    return /^[1-9]\d*$/.test(fid) && /^[1-9]\d*$/.test(sid) &&
+      /^[1-9]\d*$/.test(tid) && /^[1-9]\d*:.+$/.test(mid) &&
+      mid.startsWith(tid + ':');
   };
   const fortunaIdsOk = () => {
     const ids = typeof leg.selection_id === 'string' &&
@@ -407,6 +443,36 @@ leg => {
       }
       return labelOk && priceFor(button, value);
     }
+    if (leg.bookmaker === 'MonacoBetSK') {
+      if (!monacobetIdsOk()) return false;
+      const evSel = `[data-ds-event-id="${CSS.escape(leg.fixture)}"]`;
+      const evNodes = [...document.querySelectorAll(evSel)].filter(
+        el => !el.matches('[data-ds-betslip-item]') && !el.closest('[data-ds-betslip]')
+      );
+      if (evNodes.length !== 1) return false;
+      const ev = evNodes[0];
+      const evTitle = ev.getAttribute('data-ds-event-name');
+      const normEventTitle = s => norm(s).replace(/\s+[–—-]\s+/g, ' - ');
+      if (evTitle && normEventTitle(evTitle) !== normEventTitle(leg.event_name)) return false;
+      const btnSel = `button[data-ds-market-id="${CSS.escape(leg.market_id)}"][data-ds-selection-id="${CSS.escape(leg.selection_id)}"]`;
+      const buttons = [...ev.querySelectorAll(btnSel)];
+      if (buttons.length !== 1) return false;
+      const button = buttons[0];
+      if (button.getAttribute('data-ds-status') !== 'U') return false;
+      if (!visible(button) || button.closest(UNSAFE_SEL) || hasSubmitLabel(button)) return false;
+      if (select && button.matches('[aria-pressed=true],.selected,.active')) return false;
+      const attrRaw = button.getAttribute('data-ds-odds');
+      const attrQuote = attrRaw != null ? observedFlex(attrRaw) : null;
+      if (attrRaw != null && !attrQuote) return false;
+      const textPrices = [...new Set(
+        (button.innerText || '').trim().split('\n').map(s => observedFlex(s)).filter(Boolean).map(q => q.price)
+      )];
+      if (textPrices.length > 1) return false;
+      if (attrQuote && textPrices.length === 1 && textPrices[0] !== attrQuote.price) return false;
+      const quote = attrQuote || (textPrices.length === 1 ? {price: textPrices[0]} : false);
+      if (!quote) return false;
+      return priceFor(button, quote.price.toFixed(2));
+    }
     return false;
   }
   // HUD: pure slip observation. Never clicks, scrolls or reads account/session
@@ -414,7 +480,7 @@ leg => {
   function hudObs() {
     const unknown = {state: 'unknown'};
     try {
-      if (top !== window || document.visibilityState !== 'visible') return unknown;
+      if (!frameOk()) return unknown;
       if (leg.bookmaker === 'NikeSK') {
         const rows = [...document.querySelectorAll('[data-atid=ts-pick-view]')];
         if (rows.length !== 1) return unknown;
@@ -498,6 +564,35 @@ leg => {
         const quote = observed(one(row, 'div.tip-rate')?.innerText.trim());
         return quote ? {state: 'match', price: quote.price} : unknown;
       }
+      if (leg.bookmaker === 'MonacoBetSK') {
+        if (!monacobetIdsOk()) return unknown;
+        const slip = one(document, '[data-ds-betslip]');
+        if (!slip) return unknown;
+        const rows = [...slip.querySelectorAll('[data-ds-betslip-item]')];
+        if (rows.length !== 1) return unknown;
+        const row = rows[0];
+        const rFid = row.getAttribute('data-ds-event-id');
+        const rMid = row.getAttribute('data-ds-market-id');
+        const rSid = row.getAttribute('data-ds-selection-id');
+        if (!rFid || !rMid || !rSid) return unknown;
+        if (rFid !== leg.fixture || rMid !== leg.market_id || rSid !== leg.selection_id) return {state: 'mismatch'};
+        const rStatus = row.getAttribute('data-ds-status');
+        if (rStatus != null && rStatus !== 'U') return unknown;
+        const oddsAttr = row.getAttribute('data-ds-odds') ?? one(row, '[data-ds-odds]')?.getAttribute('data-ds-odds') ?? null;
+        const attrQ = oddsAttr != null ? observedFlex(oddsAttr) : null;
+        if (oddsAttr != null && !attrQ) return unknown;
+        const oddsEl = one(row, '[data-ds-item-odds],[data-ds-odds],.ds-item-odds');
+        const textQ = oddsEl ? observedFlex(oddsEl.innerText) : null;
+        if (attrQ && textQ && attrQ.price !== textQ.price) return unknown;
+        let q = attrQ || textQ;
+        if (!q) {
+          const linePrices = [...new Set(
+            (row.innerText || '').split('\n').map(s => observed(s)).filter(Boolean).map(x => x.price)
+          )];
+          if (linePrices.length === 1) q = {price: linePrices[0]};
+        }
+        return q ? {state: 'match', price: q.price} : unknown;
+      }
       return unknown;
     } catch {
       return unknown;
@@ -510,10 +605,133 @@ leg => {
     Synottip: '[data-test-role="tips__item"]',
     TipsportSK: '[data-atid^="oppRow||"]',
     Stake: '[data-testid=betslip-odds-payout],[data-testid=neo-betslip-count],[data-testid=betslip-bet-remove]',
+    MonacoBetSK: '[data-ds-betslip-item]',
   };
-  if (leg?.mode === 'page') return top === window && document.visibilityState === 'visible' && offer(false);
+  const STAKE_INPUT_SEL = {
+    FortunaSK: 'input[data-test="betslip-payin-input"]',
+    NikeSK: 'input[data-atid=te-simple-stake-input]',
+    Tipos: '.ticket-main-wrapper input[data-test-role="summary__total-stake"]',
+    Synottip: '.ticket-main-wrapper input[data-test-role="summary__total-stake"]',
+    TipsportSK: 'input[data-atid=txtAmountPaid]',
+    Stake: 'input[aria-label=Stake][type=number]',
+    MonacoBetSK: '[data-ds-betslip] input[data-ds-stake-input]',
+  };
+  const PAYOUT_SEL = {
+    FortunaSK: '[data-test="betslip-potential-win"]',
+    NikeSK: '[data-atid="te-simple-possible-win"]',
+    Tipos: '[data-test-role="summary__possible-win"]',
+    Synottip: '[data-test-role="summary__possible-win"]',
+    TipsportSK: '[data-atid="txtPossibleWin"]',
+    Stake: '[data-testid="betslip-potential-payout"]',
+    MonacoBetSK: '[data-ds-betslip] [data-ds-potential-payout]',
+  };
+  function stakeInspect() {
+    const emptyRes = {
+      slip_count: 0,
+      slip_state: 'unknown',
+      observed_odds: null,
+      stake_input_found: false,
+      stake_input_editable: false,
+      stake_input_unsafe: false,
+      stake_value: null,
+      payout_value: null,
+    };
+    try {
+      if (!frameOk()) return emptyRes;
+      let slipCount = 0;
+      let slipRow = null;
+      if (leg.bookmaker === 'FortunaSK') {
+        const rows = [...document.querySelectorAll('[data-test="betslip-leg"]')];
+        slipCount = rows.length;
+        if (rows.length === 1) slipRow = rows[0];
+      } else if (leg.bookmaker === 'NikeSK') {
+        const rows = [...document.querySelectorAll('[data-atid=ts-pick-view]')];
+        slipCount = rows.length;
+        if (rows.length === 1) slipRow = rows[0];
+      } else if (isBetsys) {
+        const slip = one(document, '.ticket-main-wrapper');
+        const rows = slip ? [...slip.querySelectorAll('[data-test-role="tips__item"]')] : [];
+        const wrapper = slip && props(slip, 'ticketWrapper')?.ticketWrapper;
+        const active = wrapper?.tickets?.[wrapper.activeTicketIndex ?? 0];
+        const fiberCount = Array.isArray(active?.selections) ? active.selections.length : 0;
+        slipCount = Math.max(rows.length, fiberCount);
+        if (rows.length === 1) slipRow = rows[0];
+      } else if (leg.bookmaker === 'TipsportSK') {
+        const rows = [...document.querySelectorAll('[data-atid^="oppRow||"]')];
+        slipCount = rows.length;
+        if (rows.length === 1) slipRow = rows[0];
+      } else if (leg.bookmaker === 'Stake') {
+        const rows = [...document.querySelectorAll('[data-testid=betslip-odds-payout]')];
+        const badgeEl = one(document, '[data-testid=neo-betslip-count]');
+        const badgeTxt = badgeEl ? badgeEl.innerText.trim() : '';
+        const badgeCount = /^\d+$/.test(badgeTxt) ? Number(badgeTxt) : 0;
+        const removeCount = document.querySelectorAll('[data-testid=betslip-bet-remove]').length;
+        slipCount = Math.max(rows.length, badgeCount, removeCount);
+        if (rows.length === 1) slipRow = rows[0];
+      } else if (leg.bookmaker === 'MonacoBetSK') {
+        const slip = one(document, '[data-ds-betslip]');
+        const rows = slip ? [...slip.querySelectorAll('[data-ds-betslip-item]')]
+          : [...document.querySelectorAll('[data-ds-betslip-item]')];
+        slipCount = rows.length;
+        if (rows.length === 1) slipRow = rows[0];
+      }
+      const obs = hudObs();
+      const observedOdds = typeof obs.price === 'number' && Number.isFinite(obs.price) ? obs.price : null;
+
+      const stakeSel = STAKE_INPUT_SEL[leg.bookmaker];
+      const fields = stakeSel ? [...document.querySelectorAll(stakeSel)] : [];
+      let stakeFound = false, stakeEditable = false, stakeUnsafe = false, stakeValue = null;
+      if (fields.length > 1) {
+        stakeUnsafe = true;
+      } else if (fields.length === 1) {
+        const field = fields[0];
+        stakeFound = true;
+        const inputType = (field.getAttribute('type') || 'text').toLowerCase();
+        const badType = !['text', 'number', 'tel', ''].includes(inputType);
+        stakeUnsafe = field.tagName !== 'INPUT' || badType ||
+          field.matches(STAKE_UNSAFE_SEL) || !!field.closest(STAKE_UNSAFE_SEL) ||
+          hasSubmitLabel(field);
+        if (!stakeUnsafe && field.checkVisibility({visibilityProperty: true, opacityProperty: true})) {
+          if (!exposed(field)) field.scrollIntoView({block: 'center', behavior: 'instant'});
+          const rect = field.getBoundingClientRect();
+          const hit = rect.width > 0 && rect.height > 0
+            ? document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2)
+            : null;
+          if (hit && (hit.matches(SUBMIT_TRAP_SEL) || hit.closest(SUBMIT_TRAP_SEL) || hasSubmitLabel(hit))) {
+            stakeUnsafe = true;
+          } else if (field.matches('input:enabled:read-write') &&
+              !field.closest('[inert],[aria-disabled=true],[aria-readonly=true]') &&
+              exposed(field) && (!slipRow || exposed(slipRow))) {
+            stakeEditable = true;
+          }
+        }
+        stakeValue = typeof field.value === 'string' ? field.value.trim() : null;
+      }
+
+      const payoutSel = PAYOUT_SEL[leg.bookmaker];
+      const payoutEl = payoutSel ? one(document, payoutSel) : null;
+      const payoutValue = payoutEl && visible(payoutEl)
+        ? (payoutEl.innerText || payoutEl.textContent || '').trim() || null
+        : null;
+
+      return {
+        slip_count: slipCount,
+        slip_state: obs.state,
+        observed_odds: observedOdds,
+        stake_input_found: stakeFound,
+        stake_input_editable: stakeEditable,
+        stake_input_unsafe: stakeUnsafe,
+        stake_value: stakeValue,
+        payout_value: payoutValue,
+      };
+    } catch {
+      return emptyRes;
+    }
+  }
+  if (leg?.mode === 'stake_inspect') return stakeInspect();
+  if (leg?.mode === 'page') return frameOk() && offer(false);
   if (leg?.mode === 'hud') {
-    if (top !== window || document.visibilityState !== 'visible') return {state: 'unknown'};
+    if (!frameOk()) return {state: 'unknown'};
     const slip = hudObs();
     const slipSel = SLIP_ITEM_SEL[leg.bookmaker];
     if (slip.state !== 'unknown' || (slipSel && document.querySelector(slipSel))) return slip;
@@ -527,7 +745,28 @@ leg => {
     return offerPrice ? {state: 'page', price: offerPrice.price} : slip;
   }
   const lines = document.body.innerText.split('\n');
-  if (top !== window || document.visibilityState !== 'visible') return false;
+  if (!frameOk()) return false;
+  if (leg.bookmaker === 'MonacoBetSK') {
+    if (!monacobetIdsOk() || Date.now() >= leg.native_start * 1000) return false;
+    if (!allowLoggedIn && document.querySelector('[data-ds-user-balance],[data-ds-logged-in="true"]')) return false;
+    const slip = one(document, '[data-ds-betslip]');
+    if (!slip) return false;
+    if (leg.verify) {
+      const row = one(slip, '[data-ds-betslip-item]');
+      const field = one(slip, 'input[data-ds-stake-input]');
+      const obs = hudObs();
+      return !!(editable(field, row) && obs.state === 'match' && obs.price === leg.price);
+    }
+    if (document.querySelector('[data-ds-otb="true"],[data-ds-quick-bet="true"]')) return otbEnabled();
+    if (slip.querySelector('[data-ds-betslip-item]') ||
+        document.querySelector('[data-ds-betslip-item]') ||
+        document.querySelector('[data-ds-event-id] button[aria-pressed="true"]')) return slipNotEmpty();
+    const empty = one(slip, '[data-ds-betslip-empty]');
+    if (!empty || !visible(empty)) {
+      return (empty || offer(false)) ? slipNotEmpty() : false;
+    }
+    return offer(true);
+  }
   if (leg.bookmaker === 'NikeSK' || leg.bookmaker === 'FortunaSK') {
     if (location.href !== leg.deep_link?.event_url) return false;
     const price = leg.price.toFixed(2);

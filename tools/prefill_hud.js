@@ -1,5 +1,5 @@
 // Runs in a CDP isolated world. No DOM bridge, network, URLs or account data.
-(leg, others, probe) => {
+(leg, others, probe, initialObs) => {
   const host = document.createElement('aside');
   const root = host.attachShadow({mode:'closed'});
   const node = (parent, tag, text, css) => {
@@ -28,6 +28,33 @@
     note.setAttribute('role', 'status');
     note.dataset.hudNotice = 'profile-click';
   }
+  let stakeNoticeEl = null;
+  const applyStakeNotice = (note, status) => {
+    const text = typeof note === 'string' ? note.trim() : '';
+    if (!text) {
+      if (stakeNoticeEl) { stakeNoticeEl.remove(); stakeNoticeEl = null; }
+      return;
+    }
+    if (!stakeNoticeEl) {
+      stakeNoticeEl = document.createElement('p');
+      stakeNoticeEl.setAttribute('role', 'status');
+      stakeNoticeEl.dataset.hudNotice = 'stake-prefill';
+      const anchor = body.querySelector('[data-hud-notice="profile-click"]') || stake;
+      anchor.insertAdjacentElement('afterend', stakeNoticeEl);
+    }
+    const st = status === 'filled' || status === 'aborted' || status === 'skipped' ? status : 'skipped';
+    const colors = st === 'filled'
+      ? 'background:#dcf6e8;color:#065a3a;border:1px solid #8bd4ae'
+      : st === 'aborted'
+        ? 'background:#fee2df;color:#971b16;border:1px solid #f2a39b'
+        : 'background:#eef2f8;color:#435575;border:1px solid #c5cfe0';
+    stakeNoticeEl.style.cssText = 'margin:8px 0;padding:7px 9px;font-size:12px;line-height:1.4;border-radius:6px;' + colors;
+    stakeNoticeEl.dataset.stakeStatus = st;
+    if (stakeNoticeEl.textContent !== text) stakeNoticeEl.textContent = text;
+  };
+  if (typeof leg.stake_prefill_note === 'string' && leg.stake_prefill_note.trim()) {
+    applyStakeNotice(leg.stake_prefill_note, leg.stake_prefill_status);
+  }
   for (const l of others) node(body, 'div', `${l.bookmaker} · ${pick(l)} · ${amount(l)}`, 'margin:8px 0;color:#435575');
   const ordered = globalThis.Assisted?.ordered([leg, ...others]) || [];
   for (const l of ordered) node(body, 'div', `${l.bookmaker} · ${l.instruction}. ${l.storno}`, 'margin:5px 0;font-size:12px');
@@ -37,7 +64,16 @@
   const record = others.length && node(body, 'button', 'Ručný záznam v BetTrackeri', 'width:100%;padding:10px;color:white;background:#19499b;border:0;border-radius:6px;font-weight:600;cursor:pointer');
   node(body, 'small', leg.demo ? 'Otvorí len ukážku formulára bez možnosti uloženia.' : 'Nič nepodáva ani neukladá. Skontroluj tiket.', 'display:block;margin-top:8px');
   let requested = false;
-  const update = () => {
+  const update = (externalObs, stakeNotice) => {
+    if (stakeNotice !== undefined) {
+      if (stakeNotice && typeof stakeNotice === 'object') {
+        applyStakeNotice(stakeNotice.note, stakeNotice.status);
+      } else if (typeof stakeNotice === 'string') {
+        applyStakeNotice(stakeNotice, 'skipped');
+      } else if (stakeNotice === null) {
+        applyStakeNotice('', '');
+      }
+    }
     if (leg.demo) {
       quote.textContent = 'Ukážkové kurzy · bez skutočného tiketu';
       stake.textContent = `Príklad vkladu: ${amount(leg)}`;
@@ -46,21 +82,32 @@
     const expired = Date.now() >= leg.until * 1000;
     const route = ['Tipos', 'Synottip'].includes(leg.bookmaker)
       ? location.href.replace(/\?gameGroup=\d+$/, '') : location.href;
-    const r = leg.routes.includes(route) ? probe(leg) : {state:'unknown'};
-    const mismatch = r.state !== 'match' || r.price !== leg.price;
+    const onRoute = (Array.isArray(leg.routes) && leg.routes.includes(route)) ||
+      (leg.bookmaker === 'MonacoBetSK' && /^https:\/\/kurzy\.monacobet\.sk\/kurzy(?:\/[a-z0-9_/-]+)?$/.test(route));
+    let r;
+    if (!onRoute) {
+      r = {state: 'unknown'};
+    } else if (externalObs !== undefined) {
+      r = externalObs && typeof externalObs === 'object' && typeof externalObs.state === 'string'
+        ? externalObs : {state: 'unknown'};
+    } else {
+      r = typeof probe === 'function' ? probe(leg) : {state: 'unknown'};
+    }
+    const hasPrice = typeof r.price === 'number' && Number.isFinite(r.price) && r.price > 1;
+    const mismatch = r.state !== 'match' || !hasPrice || r.price !== leg.price;
     if (calc) {
-      if (['match','page'].includes(r.state) && observed !== r.price && !calc.snapshot().fixed[local]) {
+      if (['match','page'].includes(r.state) && hasPrice && observed !== r.price && !calc.snapshot().fixed[local]) {
         calc.update(local, r.price);
         observed = r.price;
       }
       calc.allow(!expired && !mismatch && leg.verified && !leg.manual_review &&
         !ordered.some(l => l.bookmaker === 'Stake') && Assisted.hours(leg.execution, Date.now()/1000));
     }
-    const label = r.state === 'page' ? (r.price === leg.price ? 'Tiket nepotvrdený' :
+    const label = r.state === 'page' && hasPrice ? (r.price === leg.price ? 'Tiket nepotvrdený' :
       'Kurz sa zmenil · tiket nepotvrdený') : r.state === 'mismatch' ? 'Iný výber' :
-      r.state !== 'match' ? 'Tiket neoverený' : mismatch ? 'Kurz sa zmenil' : 'Kurz sa zhoduje';
-    const shown = r.state === 'page' ? `na stránke ${r.price.toFixed(2)}` :
-      r.state === 'match' ? `tiket ${r.price}` : 'bez potvrdeného kurzu';
+      r.state !== 'match' || !hasPrice ? 'Tiket neoverený' : mismatch ? 'Kurz sa zmenil' : 'Kurz sa zhoduje';
+    const shown = r.state === 'page' && hasPrice ? `na stránke ${r.price.toFixed(2)}` :
+      r.state === 'match' && hasPrice ? `tiket ${r.price}` : 'bez potvrdeného kurzu';
     const text = `Inspector ${leg.price} · ${shown}\n${expired ? 'Návrh Inspectora vypršal · ' : ''}${label}`;
     if (quote.textContent !== text) {
       quote.textContent = text;
@@ -75,10 +122,10 @@
   close.onclick = () => host.remove();
   if (record) record.onclick = e => { if (e.isTrusted && navigator.userActivation.isActive) requested = true; };
   document.documentElement.append(host);
-  update();
-  return () => {
+  update(initialObs);
+  return (externalObs, stakeNotice) => {
     if (!host.isConnected) return 'closed';
-    update();
+    update(externalObs, stakeNotice);
     if (requested) { requested = false; return 'record'; }
     return 'watch';
   };
