@@ -158,6 +158,7 @@ globalThis.document = {
 
 const mod = await import('./preview_arb.js');
 const {
+  BETPROOF_FIELDS,
   CANONICAL_BOOKS,
   DEFAULT_POLICY,
   EMPTY_SLIP_PREF_KEY,
@@ -167,9 +168,11 @@ const {
   classifySettlement,
   createHelperController,
   createPolicyController,
+  evaluatePrefillEligibility,
   filterArbRows,
   formatAgeSk,
   getReturnCount,
+  isEventLinkAllowed,
   legStornoTag,
   normalizeArbPayload,
   orderLegsForStorno,
@@ -426,18 +429,25 @@ test('classifyFreshness covers all 7 phases with zero 150.34 float and zero kali
   assert.ok(renderedWarn.bannerEl.textContent.includes('> 10 s'));
 });
 
-test('classifyFreshness reads R20 row.freshness directly and delegates to globalThis.SurebetFreshness', () => {
+test('classifyFreshness reads R20 row.freshness with live advancing ages and delegates to globalThis.SurebetFreshness', () => {
   const r20Row = sampleRow({
+    actionable: true,
+    actionable_until: T + 30,
     freshness: {
       schema_version: 1,
+      as_of: T,
       phase: 'confirmed_window',
       reaction_zone: 'optimal',
       severity: 'ok',
       badge_sk: 'Potvrdené pred 3 s · reakčné okno OK',
       banner_sk: null,
+      passive_oldest_updated_at: T - 148.9,
       passive_age_sec: 148.9,
       confirmed_age_sec: 3.1,
-      legs: [{ bookmaker: 'FortunaSK', confirmed_age_sec: 3.1 }],
+      legs: [
+        { bookmaker: 'FortunaSK', confirmed_age_sec: 3.1 },
+        { bookmaker: 'MonacoBetSK', confirmed_age_sec: 3.1 },
+      ],
     },
   });
   const direct = classifyFreshness(r20Row, null, T);
@@ -448,7 +458,17 @@ test('classifyFreshness reads R20 row.freshness directly and delegates to global
   assert.equal(direct.banner, null);
   assert.equal(direct.passiveAgeSec, 148.9);
   assert.equal(direct.confirmedAgeSec, 3.1);
-  assert.equal(direct.legs.length, 1);
+  assert.equal(direct.legs.length, 2);
+
+  // Advancing nowSec to T + 50 MUST advance ages and transition to expired (never freeze at 3.1s!)
+  const directAged = classifyFreshness(r20Row, null, T + 50);
+  assert.equal(directAged.phase, 'expired');
+  assert.equal(directAged.reactionZone, 'expired');
+  assert.equal(directAged.tone, 'bad');
+  assert.equal(directAged.confirmedAgeSec, 53.1);
+  assert.equal(directAged.passiveAgeSec, 198.9);
+  assert.equal(directAged.quotesRevalidated, false);
+  assert.ok(directAged.badge.includes('Potvrdenie vypršalo'));
 
   let calledWith = null;
   const rawArbObj = { key: 'raw_key', legs: r20Row.legs };
@@ -1142,8 +1162,22 @@ test('createHelperController handles silent offline polling, strict opt-in gatin
   assert.equal(helper.canStakePrefill('MonacoBetSK'), false);
   assert.equal(helper.canStakePrefill(['FortunaSK', 'MonacoBetSK']), false);
 
-  // prefillPair sends POST /api/helper/hud-pair with exact gated flags
-  const row = sampleRow({ deadline: T + 30 });
+  // prefillPair sends POST /api/helper/hud-pair with exact gated flags on a confirmed eligible row
+  const row = sampleRow({
+    confirmed_at: T - 4,
+    actionable: true,
+    actionable_until: T + 30,
+    identity_verified: true,
+    identity_valid_until: T + 300,
+    settlement: 'verified',
+    settlement_status: 'compatible',
+    revalidation: { status: 'confirmed', completed_at: T - 4 },
+    legs: [
+      sampleLeg('FortunaSK', { outcome: 'home', price: 2.15, confirmed_at: T - 4 }),
+      sampleLeg('MonacoBetSK', { outcome: 'away', price: 2.02, selection_name: 'Hostia', confirmed_at: T - 4 }),
+    ],
+    deadline: T + 30,
+  });
   const pairRes = await helper.prefillPair(row);
   assert.equal(pairRes.ok, true);
   assert.equal(posts[0].url, '/api/helper/hud-pair');
@@ -1161,8 +1195,20 @@ test('createHelperController handles silent offline polling, strict opt-in gatin
   assert.equal(posts[1].body.allow_profile_empty_slip_click, true);
   assert.equal(posts[1].body.prefill_stake_input, true);
 
-  // Expired row blocked cleanly before posting
-  const expRes = await helper.prefillPair(sampleRow({ deadline: T - 1 }));
+  // Passive unconfirmed row blocked cleanly before posting
+  const passiveRes = await helper.prefillPair(sampleRow({ deadline: T + 30, revalidation: { status: 'detected' } }));
+  assert.equal(passiveRes.ok, false);
+  assert.equal(passiveRes.error, 'unconfirmed');
+  assert.equal(posts.length, 2);
+
+  // Expired confirmed row blocked cleanly before posting
+  const expRes = await helper.prefillPair(sampleRow({
+    confirmed_at: T - 4,
+    actionable: true,
+    actionable_until: T - 1,
+    revalidation: { status: 'confirmed', completed_at: T - 4 },
+    deadline: T - 1,
+  }));
   assert.equal(expRes.ok, false);
   assert.equal(expRes.error, 'confirmation_expired');
   assert.equal(posts.length, 2);
@@ -1332,4 +1378,578 @@ test('renderArbRowChips and renderArbDetailBlocks render valid, accessible DOM w
   assert.equal(endedBlocks.prefillBar, null);
 
   helper.stop();
+});
+
+// =========================================================================
+// 7. AG-REVIEW Round 1 Regression Tests (P1-1, P1-2, P1-3, P1-4, P2-3)
+// =========================================================================
+
+function loadRealSurebetFreshness() {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const diskPath = join(here, '../../static/freshness.js');
+  let src = null;
+  if (existsSync(diskPath)) {
+    src = readFileSync(diskPath, 'utf8');
+  } else {
+    src = execFileSync(
+      'git',
+      ['show', '66278e85955f:surebet/inspector/static/freshness.js'],
+      { cwd: here, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] },
+    );
+  }
+  const ctx = { globalThis: {} };
+  ctx.globalThis = ctx;
+  vm.runInNewContext(src, ctx);
+  return ctx.SurebetFreshness;
+}
+
+function confirmedActionableRow(extra = {}) {
+  return sampleRow({
+    running: true,
+    state: 'active',
+    live: false,
+    confirmed_at: T - 4,
+    actionable: true,
+    actionable_until: T + 25,
+    identity_verified: true,
+    identity_provisional: false,
+    identity_valid_until: T + 300,
+    pending_recheck: false,
+    settlement: 'verified',
+    settlement_status: 'compatible',
+    settlement_tiers: { completed: 'verified', postponement: 'verified' },
+    revalidation: { status: 'confirmed', completed_at: T - 4, quotes_fresh: true, guarantee_verified: true },
+    allocation: { valid: true, guarantee_safe: true, preliminary: false },
+    deadline: T + 25,
+    legs: [
+      sampleLeg('FortunaSK', { outcome: 'home', price: 2.15, confirmed_at: T - 4 }),
+      sampleLeg('MonacoBetSK', { outcome: 'away', price: 2.02, selection_name: 'Hostia', confirmed_at: T - 4 }),
+    ],
+    ...extra,
+  });
+}
+
+test('[P1-1] buildPairLegs reads verbatim betproof.FIELDS from untouched rawArb.legs without coercing "" or synthesizing fields', () => {
+  assert.deepEqual(BETPROOF_FIELDS, [
+    'bookmaker',
+    'source',
+    'fixture',
+    'market_id',
+    'selection_id',
+    'outcome',
+    'price',
+    'event_name',
+    'market_name',
+    'selection_name',
+    'native_start',
+    'native_competition',
+  ]);
+
+  const rawLeg0 = Object.freeze({
+    bookmaker: 'FortunaSK',
+    source: 'prematch',
+    fixture: 'ufo:mtch:101',
+    market_id: 'ufo:mkt:101-1',
+    selection_id: 'ufo:opt:101-1-1',
+    outcome: 'home',
+    price: 2.15,
+    updated: T - 5,
+    event_name: 'Slovan - Trnava',
+    market_name: 'Víťaz zápasu',
+    selection_name: '', // empty string MUST NOT be coerced to null or synthesized!
+    native_start: T + 7200,
+    native_competition: '', // empty string MUST NOT be coerced to null or backfilled!
+  });
+  const rawLeg1 = Object.freeze({
+    bookmaker: 'MonacoBetSK',
+    source: 'prematch',
+    fixture: '1002',
+    market_id: '19:1002',
+    selection_id: '9002',
+    outcome: 'away',
+    price: 2.04,
+    updated: T - 5,
+    event_name: 'Slovan - Trnava',
+    market_name: 'Víťaz zápasu',
+    // selection_name omitted (undefined) -> null (NOT synthesized!)
+    // native_start omitted (undefined) -> null (NOT backfilled from row.event.start!)
+    native_competition: null,
+  });
+  const frozenOpp = Object.freeze({
+    key: 'opp_verbatim',
+    profit: 3.1,
+    market: 'h2h',
+    state: 'active',
+    live: false,
+    event: Object.freeze({ sport: 'soccer', league: 'Niké liga', home: 'Slovan', away: 'Trnava', start: T + 7200, live: false }),
+    legs: Object.freeze([rawLeg0, rawLeg1]),
+  });
+
+  // normalizeArbPayload MUST NOT mutate rawArb or rawArb.legs (Object.freeze enforces this!)
+  const [normalized] = normalizeArbPayload({ now: T, running: true, opportunities: [frozenOpp] }, T);
+  assert.ok(normalized);
+  assert.equal(normalized.rawArb, frozenOpp);
+  assert.equal(normalized.rawArb.legs[0].selection_name, '');
+  assert.equal(normalized.rawArb.legs[0].native_competition, '');
+  assert.equal('selection_name' in normalized.rawArb.legs[1], false);
+  assert.equal('native_start' in normalized.rawArb.legs[1], false);
+  // Display leg may have display fallback without corrupting rawArb
+  assert.ok(normalized.legs[0].selection_name);
+
+  // buildPairLegs MUST read verbatim from rawArb.legs matching Python [leg.get(k) for k in FIELDS]
+  const tuples = buildPairLegs(normalized);
+  assert.deepEqual(tuples, [
+    [
+      'FortunaSK',
+      'prematch',
+      'ufo:mtch:101',
+      'ufo:mkt:101-1',
+      'ufo:opt:101-1-1',
+      'home',
+      2.15,
+      'Slovan - Trnava',
+      'Víťaz zápasu',
+      '',
+      T + 7200,
+      '',
+    ],
+    [
+      'MonacoBetSK',
+      'prematch',
+      '1002',
+      '19:1002',
+      '9002',
+      'away',
+      2.04,
+      'Slovan - Trnava',
+      'Víťaz zápasu',
+      null,
+      null,
+      null,
+    ],
+  ]);
+
+  // Fallback when rawArb is genuinely absent still preserves "" vs undefined->null verbatim
+  const noRaw = {
+    event: { start: T + 9999, league: 'Should Not Backfill' },
+    legs: [
+      {
+        bookmaker: 'Tipos',
+        source: 'prematch',
+        fixture: '1',
+        market_id: '2',
+        selection_id: '3',
+        outcome: 'home',
+        price: 2.1,
+        event_name: '',
+        market_name: 'M',
+        selection_name: '',
+        native_competition: '',
+      },
+    ],
+  };
+  assert.deepEqual(buildPairLegs(noRaw), [
+    ['Tipos', 'prematch', '1', '2', '3', 'home', 2.1, '', 'M', '', null, ''],
+  ]);
+});
+
+test('[P1-2] evaluatePrefillEligibility, isEventLinkAllowed, renderArbDetailBlocks & helperCtrl enforce strict gates across all blocked states', async () => {
+  delete globalThis.SurebetFreshness;
+
+  const posts = [];
+  const helper = createHelperController({
+    storage: makeMemoryStorage(),
+    now: () => T,
+    fetchJson: async (url, opts) => {
+      if (opts?.method === 'POST') {
+        posts.push({ url, body: opts.body });
+        return { ok: true, message: 'OK' };
+      }
+      return { ok: true, reachable: true, version: '1.0.0', chrome_ready: true };
+    },
+  });
+
+  // Happy path: confirmed 2-leg active actionable identity_verified compatible row
+  const good = confirmedActionableRow();
+  const eligGood = evaluatePrefillEligibility(good, null, T);
+  assert.equal(eligGood.pairAllowed, true);
+  assert.equal(eligGood.legAllowed, true);
+  assert.equal(isEventLinkAllowed(good, null, T), true);
+
+  // Estimated 2-leg manual review row: pairAllowed=true, legAllowed=false (strict betproof.checked_row!)
+  const estRow = sampleRow({
+    running: true,
+    state: 'active',
+    live: false,
+    confirmed_at: T - 4,
+    actionable: false,
+    actionable_until: null,
+    manual_review_until: T + 18,
+    identity_verified: true,
+    identity_valid_until: T + 300,
+    settlement: 'unverified',
+    settlement_status: 'unknown',
+    settlement_tiers: { completed: 'verified', postponement: 'different' },
+    revalidation: { status: 'estimated', completed_at: T - 4, quotes_fresh: true },
+    legs: [
+      sampleLeg('FortunaSK', { outcome: 'home', confirmed_at: T - 4 }),
+      sampleLeg('MonacoBetSK', { outcome: 'away', confirmed_at: T - 4 }),
+    ],
+    deadline: T + 18,
+  });
+  const eligEst = evaluatePrefillEligibility(estRow, null, T);
+  assert.equal(eligEst.pairAllowed, true);
+  assert.equal(eligEst.legAllowed, false);
+  assert.equal(eligEst.legCode, 'estimated_only');
+  assert.equal(isEventLinkAllowed(estRow, null, T), true);
+  // Programmatic prefillLeg on estimated MUST NOT post; prefillPair MUST succeed
+  const estLegRes = await helper.prefillLeg(estRow, 0);
+  assert.equal(estLegRes.ok, false);
+  assert.equal(posts.length, 0);
+  const estPairRes = await helper.prefillPair(estRow);
+  assert.equal(estPairRes.ok, true);
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].url, '/api/helper/hud-pair');
+  posts.length = 0;
+
+  // 3-leg confirmed actionable row: pairAllowed=false, legAllowed=true, isEventLinkAllowed=true
+  const threeLeg = confirmedActionableRow({
+    legs: [
+      sampleLeg('FortunaSK', { outcome: 'home', confirmed_at: T - 4 }),
+      sampleLeg('NikeSK', { outcome: 'draw', confirmed_at: T - 4 }),
+      sampleLeg('Tipos', { outcome: 'away', confirmed_at: T - 4 }),
+    ],
+  });
+  const elig3 = evaluatePrefillEligibility(threeLeg, null, T);
+  assert.equal(elig3.pairAllowed, false);
+  assert.equal(elig3.pairCode, 'not_two_leg');
+  assert.equal(elig3.legAllowed, true);
+  assert.equal(isEventLinkAllowed(threeLeg, null, T), true);
+  const res3Pair = await helper.prefillPair(threeLeg);
+  assert.equal(res3Pair.ok, false);
+  assert.equal(posts.length, 0);
+  const res3Leg = await helper.prefillLeg(threeLeg, 0);
+  assert.equal(res3Leg.ok, true);
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].url, '/api/helper/hud');
+  posts.length = 0;
+
+  // All 8 fully-blocked states for pairAllowed, legAllowed, AND isEventLinkAllowed
+  const blockedCases = [
+    ['running:false', confirmedActionableRow({ running: false }), 'not_running'],
+    ['running:false on rawArb', confirmedActionableRow({ running: true, rawArb: { ...confirmedActionableRow(), running: false } }), 'not_running'],
+    ['state:pending', confirmedActionableRow({ state: 'pending', actionable: false }), 'inactive_state'],
+    ['settlement:incompatible', confirmedActionableRow({ settlement: 'incompatible' }), 'incompatible_settlement'],
+    ['settlement_tiers.completed:incompatible', confirmedActionableRow({ settlement: 'unverified', settlement_tiers: { completed: 'incompatible', postponement: 'different' } }), 'incompatible_settlement'],
+    ['passive_catalog', sampleRow({ actionable: false, revalidation: { status: 'detected' } }), 'unconfirmed'],
+    ['revalidation_pending', sampleRow({ actionable: false, revalidation: { status: 'refreshing' } }), 'revalidation_pending'],
+    ['expired (>15s)', confirmedActionableRow({ confirmed_at: T - 20, revalidation: { status: 'confirmed', completed_at: T - 20 }, legs: [sampleLeg('FortunaSK', { confirmed_at: T - 20 }), sampleLeg('MonacoBetSK', { outcome: 'away', confirmed_at: T - 20 })] }), 'confirmation_expired'],
+    ['expired actionable_until', confirmedActionableRow({ actionable_until: T - 1, deadline: T - 1 }), 'confirmation_expired'],
+    ['invalidated', confirmedActionableRow({ revalidation: { status: 'invalidated' } }), 'invalidated'],
+    ['live', confirmedActionableRow({ live: true }), 'live'],
+  ];
+
+  for (const [label, row, expectedCode] of blockedCases) {
+    const elig = evaluatePrefillEligibility(row, null, T);
+    assert.equal(elig.pairAllowed, false, `${label}: pairAllowed must be false`);
+    assert.equal(elig.legAllowed, false, `${label}: legAllowed must be false`);
+    assert.equal(elig.pairCode, expectedCode, `${label}: unexpected pairCode ${elig.pairCode}`);
+    assert.ok(elig.pairReason && elig.pairReason.length > 5, `${label}: missing Slovak reason`);
+    assert.equal(isEventLinkAllowed(row, null, T), false, `${label}: isEventLinkAllowed must be false`);
+
+    // Programmatic helper calls MUST NOT fire any POST
+    const pRes = await helper.prefillPair(row);
+    const lRes = await helper.prefillLeg(row, 0);
+    assert.equal(pRes.ok, false, `${label}: prefillPair must fail`);
+    assert.equal(lRes.ok, false, `${label}: prefillLeg must fail`);
+    assert.equal(posts.length, 0, `${label}: helper must never POST on blocked row`);
+
+    // DOM renderArbDetailBlocks MUST disable pair + leg buttons and show Slovak reason
+    const blocks = renderArbDetailBlocks(row, { helper, nowSec: T });
+    assert.ok(blocks.prefillBar, `${label}: prefillBar present`);
+    const pairBtn = blocks.prefillBar.querySelector('.p-arb-prefill-pair');
+    const legBtns = blocks.prefillBar.querySelectorAll('.p-arb-prefill-leg');
+    const reasonEl = blocks.prefillBar.querySelector('.p-arb-prefill-reason');
+    assert.equal(pairBtn.disabled, true, `${label}: pairBtn must be disabled`);
+    assert.equal(pairBtn.getAttribute('aria-disabled'), 'true');
+    assert.ok(legBtns.length >= 2 && legBtns.every((b) => b.disabled === true), `${label}: all legBtns must be disabled`);
+    assert.ok(reasonEl && reasonEl.textContent.length > 5, `${label}: Slovak blocker reason must be shown`);
+
+    // Clicking disabled buttons MUST NOT trigger POST
+    pairBtn.click();
+    legBtns[0].click();
+    await Promise.resolve();
+    assert.equal(posts.length, 0, `${label}: clicking disabled buttons must never POST`);
+  }
+
+  // Strict betproof.checked_row single-leg checks (confirmed_window but failing leg-only requirements)
+  const legOnlyBlocked = [
+    ['actionable:false', confirmedActionableRow({ actionable: false }), 'not_actionable'],
+    ['identity_verified:false', confirmedActionableRow({ identity_verified: false }), 'identity_unverified'],
+    ['identity_provisional:true', confirmedActionableRow({ identity_provisional: true }), 'identity_unverified'],
+    ['settlement_status:unknown', confirmedActionableRow({ settlement: 'unverified', settlement_status: 'unknown' }), 'settlement_unverified'],
+    ['allocation.guarantee_safe:false', confirmedActionableRow({ allocation: { valid: true, guarantee_safe: false, preliminary: false } }), 'unconfirmed_allocation'],
+    ['missing actionable_until', confirmedActionableRow({ actionable_until: null }), 'confirmation_expired'],
+  ];
+  for (const [label, row, expectedLegCode] of legOnlyBlocked) {
+    const elig = evaluatePrefillEligibility(row, null, T);
+    assert.equal(elig.legAllowed, false, `${label}: legAllowed must be false`);
+    assert.equal(elig.legCode, expectedLegCode, `${label}: unexpected legCode ${elig.legCode}`);
+    const lRes = await helper.prefillLeg(row, 0);
+    assert.equal(lRes.ok, false, `${label}: prefillLeg must fail`);
+    assert.equal(posts.length, 0, `${label}: prefillLeg must not POST`);
+  }
+
+  helper.stop();
+});
+
+test('[P1-3] Freshness parity & stale-badge fixes across BOTH delegated (66278e85955f) AND fallback modes', () => {
+  const realFreshness = loadRealSurebetFreshness();
+
+  // (a) Compact badge when delegated 66278e85955f returns { phase: 'confirmed_window', reaction_zone: 'expired', tone: 'bad' }
+  //     (age=20s, hard=15s, publishMax=30s) MUST render "Vypršalo (> 15 s)" — NEVER "Potvrdené 20 s"!
+  const age20Row = confirmedActionableRow({
+    profit: 3.5, // publishMax = 30s, default hard = 15s -> age 20s is hard-only expired!
+    confirmed_at: T - 20,
+    actionable_until: T + 10,
+    revalidation: { status: 'confirmed', completed_at: T - 20 },
+    legs: [
+      sampleLeg('FortunaSK', { outcome: 'home', confirmed_at: T - 20 }),
+      sampleLeg('MonacoBetSK', { outcome: 'away', confirmed_at: T - 20 }),
+    ],
+  });
+
+  for (const mode of ['fallback', 'delegated']) {
+    if (mode === 'delegated') globalThis.SurebetFreshness = realFreshness;
+    else delete globalThis.SurebetFreshness;
+
+    try {
+      const info20 = classifyFreshness(age20Row, null, T);
+      assert.equal(info20.reactionZone, 'expired', `${mode}: reactionZone must be expired`);
+      assert.equal(info20.tone, 'bad', `${mode}: tone must be bad`);
+      assert.equal(info20.quotesRevalidated, false, `${mode}: quotesRevalidated must be false`);
+
+      const compact = renderFreshnessBadge(age20Row, null, T, { compact: true });
+      assert.equal(compact.badgeEl.textContent, 'Vypršalo (> 15 s)', `${mode}: compact badge must not say Potvrdené 20 s`);
+      assert.ok(!compact.badgeEl.textContent.includes('Potvrdené'), `${mode}: compact badge leaked Potvrdené`);
+
+      const chips = renderArbRowChips(age20Row, null, T);
+      assert.ok(chips.textContent.includes('Vypršalo (> 15 s)'), `${mode}: row chips must say Vypršalo (> 15 s)`);
+
+      // (e) filterArbRows realizableOnly MUST exclude reactionZone === 'expired' even when phase === 'confirmed_window'!
+      assert.deepEqual(
+        filterArbRows([age20Row], { realizableOnly: true }, T, null),
+        [],
+        `${mode}: filterArbRows must exclude reactionZone=expired row`,
+      );
+
+      // Prefill & event link gates also block hard-only expired row
+      const elig20 = evaluatePrefillEligibility(age20Row, null, T);
+      assert.equal(elig20.pairAllowed, false, `${mode}: pairAllowed blocked on reactionZone=expired`);
+      assert.equal(elig20.legAllowed, false, `${mode}: legAllowed blocked on reactionZone=expired`);
+      assert.equal(isEventLinkAllowed(age20Row, null, T), false, `${mode}: isEventLinkAllowed blocked on reactionZone=expired`);
+
+      // (c) src.max_age is a policy max-age limit, NEVER an observed quote age!
+      const maxAgeOnlyRow = sampleRow({
+        actionable: false,
+        max_age: 300,
+        revalidation: { status: 'detected' },
+        legs: [
+          sampleLeg('FortunaSK', { updated: null }),
+          sampleLeg('MonacoBetSK', { outcome: 'away', updated: null }),
+        ],
+      });
+      const fMaxAge = classifyFreshness(maxAgeOnlyRow, null, T);
+      assert.equal(fMaxAge.phase, 'passive_catalog', `${mode}: max_age row must stay passive_catalog`);
+      assert.equal(fMaxAge.passiveAgeSec, null, `${mode}: src.max_age must NEVER become passiveAgeSec`);
+      assert.equal(fMaxAge.badge, 'Čaká na potvrdenie', `${mode}: badge must not fabricate 5 m from max_age`);
+
+      // (d) Passive detected row with guarantee_verified: false MUST stay passive_catalog (never estimated/expired!)
+      const passiveNoGuarantee = sampleRow({
+        actionable: false,
+        guarantee_verified: false,
+        revalidation: { status: 'detected' },
+        legs: [
+          sampleLeg('FortunaSK', { updated: T - 60 }),
+          sampleLeg('MonacoBetSK', { outcome: 'away', updated: T - 30 }),
+        ],
+      });
+      const fPassNg = classifyFreshness(passiveNoGuarantee, null, T);
+      assert.equal(fPassNg.phase, 'passive_catalog', `${mode}: guarantee_verified:false on detected row must stay passive_catalog`);
+      assert.equal(fPassNg.reactionZone, 'waiting', `${mode}: reactionZone must be waiting`);
+      assert.equal(fPassNg.tone, 'neutral', `${mode}: tone must be neutral`);
+    } finally {
+      delete globalThis.SurebetFreshness;
+    }
+  }
+
+  // (b) Fallback mode live advancement: direct row.freshness & static confirmed_age_sec/passive_age_sec
+  //     MUST advance with nowSec and re-check all deadlines (never freeze at T!)
+  delete globalThis.SurebetFreshness;
+
+  const directSnapRow = sampleRow({
+    actionable: true,
+    actionable_until: T + 25,
+    freshness: {
+      schema_version: 1,
+      as_of: T,
+      phase: 'confirmed_window',
+      reaction_zone: 'optimal',
+      confirmed_age_sec: 3,
+      passive_age_sec: 280,
+      badge_sk: 'Potvrdené pred 3 s · reakčné okno OK',
+    },
+    legs: [
+      sampleLeg('FortunaSK', { updated: null }),
+      sampleLeg('MonacoBetSK', { outcome: 'away', updated: null }),
+    ],
+  });
+  assert.equal(classifyFreshness(directSnapRow, null, T).reactionZone, 'optimal');
+  assert.equal(classifyFreshness(directSnapRow, null, T + 9).reactionZone, 'elevated');
+  const agedDirect = classifyFreshness(directSnapRow, null, T + 50);
+  assert.equal(agedDirect.phase, 'expired');
+  assert.equal(agedDirect.reactionZone, 'expired');
+  assert.equal(agedDirect.confirmedAgeSec, 53);
+  assert.equal(agedDirect.passiveAgeSec, 330);
+  assert.equal(agedDirect.quotesRevalidated, false);
+
+  // Direct row.freshness with feasibility.verification.valid_until / actionable_window.valid_until / manual_review_until
+  const directVerExp = sampleRow({
+    actionable: true,
+    actionable_until: T + 60,
+    feasibility: { verification: { valid_until: T + 6 } },
+    freshness: { as_of: T, phase: 'confirmed_window', reaction_zone: 'optimal', confirmed_age_sec: 2 },
+    legs: [sampleLeg('FortunaSK', { updated: null }), sampleLeg('MonacoBetSK', { outcome: 'away', updated: null })],
+  });
+  assert.equal(classifyFreshness(directVerExp, null, T + 5).phase, 'confirmed_window');
+  assert.equal(classifyFreshness(directVerExp, null, T + 7).phase, 'expired');
+
+  const directAwExp = sampleRow({
+    actionable: true,
+    actionable_until: T + 60,
+    actionable_window: { valid_until: T + 5 },
+    freshness: { as_of: T, phase: 'confirmed_window', reaction_zone: 'optimal', confirmed_age_sec: 2 },
+    legs: [sampleLeg('FortunaSK', { updated: null }), sampleLeg('MonacoBetSK', { outcome: 'away', updated: null })],
+  });
+  assert.equal(classifyFreshness(directAwExp, null, T + 6).phase, 'expired');
+
+  // Static top-level confirmed_age_sec / passive_age_sec MUST NOT shadow live confirmed_at / leg.updated at T + 50!
+  const staticFieldsRow = sampleRow({
+    confirmed_at: T - 4,
+    confirmed_age_sec: 4,
+    passive_age_sec: 100,
+    actionable: true,
+    actionable_until: T + 100,
+    revalidation: { status: 'confirmed', completed_at: T - 4 },
+    legs: [
+      sampleLeg('FortunaSK', { updated: T - 100, confirmed_at: T - 4 }),
+      sampleLeg('MonacoBetSK', { outcome: 'away', updated: T - 80, confirmed_at: T - 4 }),
+    ],
+  });
+  const staticAtT50 = classifyFreshness(staticFieldsRow, null, T + 50);
+  assert.equal(staticAtT50.phase, 'expired');
+  assert.equal(staticAtT50.confirmedAgeSec, 54);
+  assert.equal(staticAtT50.passiveAgeSec, 150);
+
+  // (e) filterArbRows respects custom policy hard cutoff and settlement_tiers.completed === 'incompatible'
+  const fresh7s = confirmedActionableRow({
+    confirmed_at: T - 7,
+    revalidation: { status: 'confirmed', completed_at: T - 7 },
+    legs: [
+      sampleLeg('FortunaSK', { outcome: 'home', confirmed_at: T - 7 }),
+      sampleLeg('MonacoBetSK', { outcome: 'away', confirmed_at: T - 7 }),
+    ],
+  });
+  assert.equal(filterArbRows([fresh7s], { realizableOnly: true }, T, { latency_warn_soft_sec: 3, latency_warn_hard_sec: 15 }).length, 1);
+  assert.equal(filterArbRows([fresh7s], { realizableOnly: true }, T, { latency_warn_soft_sec: 3, latency_warn_hard_sec: 5 }).length, 0);
+
+  const tierIncomp = confirmedActionableRow({
+    settlement: 'unverified',
+    settlement_status: 'unknown',
+    settlement_tiers: { completed: 'incompatible', postponement: 'different' },
+  });
+  assert.deepEqual(filterArbRows([tierIncomp], { realizableOnly: true }, T), []);
+});
+
+test('[P1-4] createPolicyController preserves scanner min_profit on save() across syncs', async () => {
+  const sent = [];
+  const ctrl = createPolicyController({
+    postJson: async (url, body) => {
+      sent.push({ url, body });
+      return { ok: true, message: 'OK' };
+    },
+  });
+
+  // Never seen -> min_profit defaults to null (explicitly present on payload)
+  assert.equal(ctrl.buildSavePayload().min_profit, null);
+
+  // Sync with active min_profit -> preserved on save()!
+  ctrl.syncFromArb({
+    params: { stake: 25, min_profit: 1.5 },
+    execution: { leg_limit: 15, daily_limit: 4, start: '08:00', end: '22:00', two_only: true },
+  });
+  assert.equal(ctrl.getPolicy().min_profit, 1.5);
+
+  const res1 = await ctrl.save({ stake: 40, leg_limit: 20 });
+  assert.equal(res1.ok, true);
+  assert.equal(sent[0].url, '/api/arb/start');
+  assert.equal(sent[0].body.min_profit, 1.5);
+  assert.equal(sent[0].body.stake, 40);
+
+  // Subsequent sync without params MUST preserve previous min_profit (1.5)
+  ctrl.syncFromArb({ execution: { leg_limit: 20, daily_limit: 5, start: '08:00', end: '22:00', two_only: true } });
+  assert.equal(ctrl.buildSavePayload().min_profit, 1.5);
+
+  // Zero min_profit is preserved as 0 (not coerced to null)
+  ctrl.syncFromArb({ params: { stake: 40, min_profit: 0 } });
+  const res2 = await ctrl.save({ daily_limit: 6 });
+  assert.equal(res2.ok, true);
+  assert.equal(sent[1].body.min_profit, 0);
+
+  // Explicit null in params resets to null
+  ctrl.syncFromArb({ params: { stake: 40, min_profit: null } });
+  assert.equal(ctrl.buildSavePayload().min_profit, null);
+});
+
+test('[P2-3] normalizeArbPayload copies manual_review_until, running, identity_verified, actionable, actionable_until, identity_valid_until', () => {
+  const estPayload = {
+    now: T,
+    running: true,
+    opportunities: [
+      {
+        key: 'opp_est_manual',
+        profit: 3.2,
+        market: 'h2h',
+        state: 'active',
+        live: false,
+        actionable: false,
+        actionable_until: null,
+        manual_review_until: T + 18,
+        identity_verified: true,
+        identity_valid_until: T + 600,
+        confirmed_at: T - 4,
+        revalidation: { status: 'estimated', completed_at: T - 4, quotes_fresh: true },
+        event: { sport: 'tennis', league: 'ATP', home: 'A', away: 'B', start: T + 3600 },
+        legs: [
+          sampleLeg('FortunaSK', { outcome: 'home', confirmed_at: T - 4 }),
+          sampleLeg('MonacoBetSK', { outcome: 'away', confirmed_at: T - 4 }),
+        ],
+      },
+    ],
+  };
+
+  const [estRow] = normalizeArbPayload(estPayload, T);
+  assert.equal(estRow.running, true);
+  assert.equal(estRow.actionable, false);
+  assert.equal(estRow.actionable_until, null);
+  assert.equal(estRow.manual_review_until, T + 18);
+  assert.equal(estRow.identity_verified, true);
+  assert.equal(estRow.identity_valid_until, T + 600);
+  assert.equal(estRow.deadline, T + 18);
+
+  // Stopped scanner (running: false) propagates onto every normalized row and blocks prefill & links
+  const [stoppedRow] = normalizeArbPayload({ ...estPayload, running: false }, T);
+  assert.equal(stoppedRow.running, false);
+  assert.equal(evaluatePrefillEligibility(stoppedRow, null, T).pairAllowed, false);
+  assert.equal(isEventLinkAllowed(stoppedRow, null, T), false);
 });

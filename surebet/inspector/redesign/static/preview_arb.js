@@ -419,22 +419,35 @@ function findRvLeg(rvLegs, leg) {
   ) || rvLegs.find((r) => r && canonicalBookmaker(r.bookmaker) === bk) || null;
 }
 
+function findDirectLegFreshness(directLegs, leg, idx) {
+  if (leg?.freshness && typeof leg.freshness === 'object') return leg.freshness;
+  if (!Array.isArray(directLegs) || !directLegs.length) return null;
+  const bk = canonicalBookmaker(leg?.bookmaker);
+  if (idx >= 0 && directLegs[idx] && (!bk || canonicalBookmaker(directLegs[idx].bookmaker) === bk)) {
+    return directLegs[idx];
+  }
+  return directLegs.find((x) => x && canonicalBookmaker(x.bookmaker) === bk) || null;
+}
+
 export function classifyFreshness(row, policy = null, nowSec = Date.now() / 1000) {
   const now = toNum(nowSec) ?? (Date.now() / 1000);
   const src = (row && typeof row === 'object') ? (row.rawArb && typeof row.rawArb === 'object' ? row.rawArb : row) : null;
+  const direct = (row?.freshness && typeof row.freshness === 'object')
+    ? row.freshness
+    : (src?.freshness && typeof src.freshness === 'object' ? src.freshness : null);
 
-  const softRaw = toNum(policy?.latency_warn_soft_sec);
-  const hardRaw = toNum(policy?.latency_warn_hard_sec);
+  const softRaw = toNum(policy?.latency_warn_soft_sec ?? direct?.reaction_soft_sec);
+  const hardRaw = toNum(policy?.latency_warn_hard_sec ?? direct?.reaction_hard_sec);
   const softSec = softRaw != null && softRaw >= 0 ? softRaw : 10;
   const hardSec = hardRaw != null && hardRaw >= 0 ? hardRaw : Math.max(15, softSec);
   const candidateTtlSec = toNum(
-    src?.freshness?.candidate_ttl_sec
+    direct?.candidate_ttl_sec
     ?? src?.feasibility?.verification?.candidate_ttl_sec
     ?? src?.actionable_window?.candidate_ttl_sec
   ) ?? 300;
   const highRoi = Boolean(src && (src.high_roi_review || (toNum(src.profit) !== null && toNum(src.profit) >= 10)));
   const publishMaxRaw = toNum(
-    src?.freshness?.publish_max_age_sec
+    direct?.publish_max_age_sec
     ?? src?.actionable_window?.policy_max_age_sec
     ?? src?.feasibility?.verification?.policy_max_age_sec
   );
@@ -442,7 +455,7 @@ export function classifyFreshness(row, policy = null, nowSec = Date.now() / 1000
     ? publishMaxRaw
     : (highRoi ? DEFAULT_HIGH_ROI_MAX_AGE_SEC : DEFAULT_PUBLISH_MAX_AGE_SEC);
   const effectiveHardSec = effectiveHardLimit(hardSec, publishMaxAgeSec);
-  const clockAheadRaw = toNum(policy?.clock_ahead_sec ?? src?.freshness?.clock_ahead_sec);
+  const clockAheadRaw = toNum(policy?.clock_ahead_sec ?? direct?.clock_ahead_sec);
   const clockAheadSec = clockAheadRaw != null && clockAheadRaw >= 0 ? clockAheadRaw : DEFAULT_CLOCK_AHEAD_SEC;
   const thresholds = { candidateTtlSec, softSec, hardSec, publishMaxAgeSec, effectiveHardSec };
 
@@ -471,25 +484,13 @@ export function classifyFreshness(row, policy = null, nowSec = Date.now() / 1000
     }
   }
 
-  // 2) Direct R20 /api/arb `freshness` object fallback
-  const direct = (row?.freshness && typeof row.freshness === 'object')
-    ? row.freshness
-    : (src.freshness && typeof src.freshness === 'object' ? src.freshness : null);
-  if (direct && typeof direct.phase === 'string') {
-    const dPublishMax = toNum(direct.publish_max_age_sec) ?? publishMaxAgeSec;
-    const dHard = toNum(direct.reaction_hard_sec) ?? hardSec;
-    const dEffHard = toNum(direct.effective_hard_sec) ?? effectiveHardLimit(dHard, dPublishMax);
-    return normalizeDelegatedFreshness(direct, {
-      candidateTtlSec: toNum(direct.candidate_ttl_sec) ?? candidateTtlSec,
-      softSec: toNum(direct.reaction_soft_sec) ?? softSec,
-      hardSec: dHard,
-      publishMaxAgeSec: dPublishMax,
-      effectiveHardSec: dEffHard,
-    });
-  }
-
-  // 3) Locked R20 fallback from R19 fields (strict separation: passive leg.updated vs confirmed_at,
-  //    fail-closed on clock-ahead > 5s, missing timestamps, manual_review_until / identity_valid_until)
+  // 2) Unified locked R20 fallback (handles BOTH direct server `row.freshness` AND R19 payloads):
+  //    ALWAYS recomputes/advances live ages & deadlines against `now`, strictly separates passive
+  //    vs. confirmed timestamps, never reads policy `src.max_age` as quote age, and fails closed
+  //    on clock-ahead (> 5s), missing timestamps, or elapsed deadlines.
+  const asOf = finitePos(direct?.as_of) ?? finitePos(row?.as_of) ?? finitePos(src.as_of);
+  const directPhase = typeof direct?.phase === 'string' ? direct.phase : null;
+  const directLegs = Array.isArray(direct?.legs) ? direct.legs : null;
   const legs = Array.isArray(src.legs) ? src.legs : (Array.isArray(row?.legs) ? row.legs : []);
   const rv = src.revalidation || row?.revalidation || null;
   const rvStatus = String(rv?.status || '').toLowerCase();
@@ -501,108 +502,143 @@ export function classifyFreshness(row, policy = null, nowSec = Date.now() / 1000
     ? src.allocation.legs
     : (rvStatus === 'confirmed' && Array.isArray(rv?.allocation?.legs) ? rv.allocation.legs : []);
 
-  const isLive = src.live === true || src.event?.live === true || row?.live === true || row?.event?.live === true;
-  const isInvalidated = rvStatus === 'invalidated' || verStatus === 'invalidated' || src.state === 'invalidated';
-  const isRefreshing = rvStatus === 'refreshing' || verStatus === 'refreshing' || src.pending_recheck === true;
+  const isLive = src.live === true || src.event?.live === true || row?.live === true || row?.event?.live === true || directPhase === 'live';
+  const isInvalidated = rvStatus === 'invalidated' || verStatus === 'invalidated'
+    || src.state === 'invalidated' || row?.state === 'invalidated' || directPhase === 'invalidated';
+  const isRefreshing = rvStatus === 'refreshing' || verStatus === 'refreshing'
+    || src.pending_recheck === true || row?.pending_recheck === true || directPhase === 'revalidation_pending';
 
-  // Passive catalog age comes strictly from passive feed timestamps (leg.updated)
+  // Passive catalog age comes strictly from passive feed timestamps (never policy src.max_age!)
   const passiveTimestamps = [];
   const legConfirmedAges = [];
   let legConfirmedCount = 0;
   let anyLegClockAhead = false;
-  const legsOut = legs.map((leg) => {
-    const passiveTs = finitePos(leg?.updated);
+  let anyLegBadPhase = false;
+  const legsOut = legs.map((leg, idx) => {
+    const lf = findDirectLegFreshness(directLegs, leg, idx);
+    const passiveTs = finitePos(lf?.passive_updated_at) ?? finitePos(leg?.updated);
     if (passiveTs !== null) passiveTimestamps.push(passiveTs);
     const rvLeg = findRvLeg(rvLegs, leg);
     const allocLeg = findRvLeg(allocLegs, leg);
-    const legConfirmedTs = (!isRefreshing && !isInvalidated)
-      ? (finitePos(leg?.confirmed_at) ?? finitePos(rvLeg?.confirmed_at) ?? finitePos(allocLeg?.confirmed_at))
-      : null;
+    const legConfirmedTs = (lf && Object.prototype.hasOwnProperty.call(lf, 'confirmed_at'))
+      ? finitePos(lf.confirmed_at)
+      : ((!isRefreshing && !isInvalidated)
+          ? (finitePos(leg?.confirmed_at) ?? finitePos(rvLeg?.confirmed_at) ?? finitePos(allocLeg?.confirmed_at))
+          : null);
+    if (lf && (lf.phase === 'stale' || lf.phase === 'invalidated' || lf.phase === 'passive_catalog' || lf.phase === 'missing')) {
+      anyLegBadPhase = true;
+    }
     let legConfirmedAge = null;
     if (legConfirmedTs !== null) {
       legConfirmedCount += 1;
-      legConfirmedAge = ageFromTsOrSnapshot(legConfirmedTs, null, null, now, clockAheadSec);
+      legConfirmedAge = ageFromTsOrSnapshot(legConfirmedTs, null, asOf, now, clockAheadSec);
       if (legConfirmedAge === null) {
         anyLegClockAhead = true;
       } else {
         legConfirmedAges.push(legConfirmedAge);
       }
+    } else if (lf && toNum(lf.confirmed_age_sec) !== null && toNum(lf.confirmed_age_sec) >= 0) {
+      legConfirmedAge = ageFromTsOrSnapshot(null, lf.confirmed_age_sec, asOf, now, clockAheadSec);
+      if (legConfirmedAge === null) {
+        anyLegClockAhead = true;
+      }
     }
     return {
-      bookmaker: canonicalBookmaker(leg?.bookmaker),
-      passiveAgeSec: passiveTs !== null ? ageFromTsOrSnapshot(passiveTs, null, null, now, clockAheadSec) : null,
-      confirmedAgeSec: legConfirmedAge,
+      bookmaker: canonicalBookmaker(leg?.bookmaker || lf?.bookmaker),
+      passiveAgeSec: (() => {
+        const a = ageFromTsOrSnapshot(passiveTs, lf?.passive_age_sec, asOf, now, clockAheadSec);
+        return a !== null ? round2(a) : null;
+      })(),
+      confirmedAgeSec: legConfirmedAge !== null ? round2(legConfirmedAge) : null,
     };
   });
 
   const anyLegMissingConfirmed = legs.length > 0 && legConfirmedCount > 0 && legConfirmedCount < legs.length;
 
-  const directPassiveAge = toNum(src.passive_age_sec ?? row?.passive_age_sec);
-  const oldestPassiveTs = passiveTimestamps.length ? Math.min(...passiveTimestamps) : null;
-  const passiveClockAhead = oldestPassiveTs !== null
-    && ageFromTsOrSnapshot(oldestPassiveTs, null, null, now, clockAheadSec) === null;
-  const passiveAgeSec = passiveClockAhead
-    ? null
-    : (directPassiveAge != null && directPassiveAge >= 0
-      ? directPassiveAge
-      : ageFromTsOrSnapshot(oldestPassiveTs, toNum(src.max_age), null, now, clockAheadSec));
+  const directPassiveTs = finitePos(direct?.passive_oldest_updated_at);
+  const oldestLegPassiveTs = passiveTimestamps.length ? Math.min(...passiveTimestamps) : null;
+  const oldestPassiveTs = directPassiveTs ?? oldestLegPassiveTs;
+  const snapPassiveAge = toNum(direct?.passive_age_sec ?? src.passive_age_sec ?? row?.passive_age_sec);
+  // Strictly prefer live timestamp over snapshot age; when falling back to snapshot age, advance by (now - asOf).
+  // Never fall back to policy limit `src.max_age`.
+  const passiveAgeSec = ageFromTsOrSnapshot(oldestPassiveTs, snapPassiveAge, asOf, now, clockAheadSec);
 
   // Post-revalidation confirmation timestamp (NEVER falls back to passive leg.updated!)
-  const directConfirmedAge = toNum(src.confirmed_age_sec ?? row?.confirmed_age_sec);
+  const snapConfirmedAge = toNum(direct?.confirmed_age_sec ?? src.confirmed_age_sec ?? row?.confirmed_age_sec);
   const rvCompletedTs = (rvStatus === 'confirmed' || rvStatus === 'estimated') ? finitePos(rv?.completed_at) : null;
-  const oppConfirmedAt = finitePos(src.confirmed_at ?? row?.confirmed_at)
+  const oppConfirmedAt = finitePos(direct?.confirmed_at)
+    ?? finitePos(src.confirmed_at ?? row?.confirmed_at)
     ?? finitePos(ver?.confirmed_at)
     ?? finitePos(aw?.confirmed_at)
     ?? rvCompletedTs
     ?? (rvStatus === 'confirmed' ? finitePos(src.verified_at ?? aw?.verified_at) : null);
   const oppConfirmedClockAhead = oppConfirmedAt !== null
-    && ageFromTsOrSnapshot(oppConfirmedAt, null, null, now, clockAheadSec) === null;
+    && ageFromTsOrSnapshot(oppConfirmedAt, null, asOf, now, clockAheadSec) === null;
 
   let confirmedAgeSec = null;
   if (anyLegClockAhead || anyLegMissingConfirmed || oppConfirmedClockAhead) {
     confirmedAgeSec = null;
-  } else if (directConfirmedAge != null && directConfirmedAge >= 0) {
-    confirmedAgeSec = directConfirmedAge;
   } else if (legs.length > 0 && legConfirmedCount === legs.length && legConfirmedAges.length === legs.length) {
     confirmedAgeSec = Math.max(...legConfirmedAges);
-  } else {
-    confirmedAgeSec = ageFromTsOrSnapshot(oppConfirmedAt, null, null, now, clockAheadSec);
+  } else if (oppConfirmedAt !== null) {
+    confirmedAgeSec = ageFromTsOrSnapshot(oppConfirmedAt, null, asOf, now, clockAheadSec);
+  } else if (snapConfirmedAge !== null && snapConfirmedAge >= 0) {
+    confirmedAgeSec = ageFromTsOrSnapshot(null, snapConfirmedAge, asOf, now, clockAheadSec);
   }
 
-  const isEstimated = rvStatus === 'estimated' || verStatus === 'estimated'
-    || src.guarantee_verified === false || row?.guarantee_verified === false;
+  // Restrict isEstimated strictly to explicit estimated status (never from guarantee_verified === false on passive detected rows!)
+  const isEstimated = directPhase === 'estimated_window'
+    || (directPhase !== 'confirmed_window' && (rvStatus === 'estimated' || verStatus === 'estimated'));
   const isConfirmed = !isEstimated && (
-    rvStatus === 'confirmed'
+    directPhase === 'confirmed_window'
+    || rvStatus === 'confirmed'
     || verStatus === 'confirmed'
-    || oppConfirmedAt !== null
-    || legConfirmedCount > 0
-    || (directConfirmedAge !== null && directConfirmedAge >= 0)
+    || (directPhase === null && (
+      oppConfirmedAt !== null
+      || legConfirmedCount > 0
+      || (snapConfirmedAge !== null && snapConfirmedAge >= 0)
+    ))
   );
 
   const actionUntil = finitePos(src.actionable_until ?? row?.actionable_until);
   const manualUntil = finitePos(src.manual_review_until ?? row?.manual_review_until);
   const identUntil = finitePos(src.identity_valid_until ?? row?.identity_valid_until);
+  const verValidUntil = finitePos(ver?.valid_until);
+  const awValidUntil = finitePos(aw?.valid_until);
+  const directEffUntil = finitePos(direct?.effective_until);
+  const isActionable = src.actionable === true || row?.actionable === true;
   const validUntilCands = [
-    finitePos(aw?.valid_until),
-    finitePos(ver?.valid_until),
-    (isConfirmed || src.actionable === true) ? actionUntil : null,
+    awValidUntil,
+    verValidUntil,
+    directEffUntil,
+    (isConfirmed || isActionable) ? actionUntil : null,
     isEstimated ? manualUntil : null,
     identUntil,
   ].filter((v) => v !== null);
   const validUntil = validUntilCands.length ? Math.min(...validUntilCands) : null;
 
-  const actionExpired = (isConfirmed || src.actionable === true) && actionUntil !== null && actionUntil <= now;
+  const actionExpired = (isConfirmed || isActionable) && actionUntil !== null && actionUntil <= now;
   const manualExpired = isEstimated && manualUntil !== null && manualUntil <= now;
   const identityExpired = identUntil !== null && identUntil <= now;
-  const stateInactive = src.state != null && src.state !== 'active';
-  const isExplicitExpired = verStatus === 'expired'
+  const stateVal = row?.state ?? src.state;
+  const stateInactive = stateVal != null && stateVal !== 'active';
+  const isExplicitExpired = directPhase === 'expired'
+    || verStatus === 'expired'
     || actionExpired
     || manualExpired
-    || ((isConfirmed || isEstimated) && (identityExpired || stateInactive || (validUntil !== null && validUntil <= now)));
+    || ((isConfirmed || isEstimated) && (
+      identityExpired
+      || stateInactive
+      || anyLegBadPhase
+      || (verValidUntil !== null && verValidUntil <= now)
+      || (awValidUntil !== null && awValidUntil <= now)
+      || (directEffUntil !== null && directEffUntil <= now)
+      || (validUntil !== null && validUntil <= now)
+    ));
 
   let phase = 'passive_catalog';
   let reactionZone = 'waiting';
-  let guaranteeVerified = !isEstimated;
+  let guaranteeVerified = !isEstimated && direct?.guarantee_verified !== false;
 
   if (isLive) {
     phase = 'live';
@@ -667,8 +703,8 @@ export function classifyFreshness(row, policy = null, nowSec = Date.now() / 1000
     tone: copy.tone,
     badge: copy.badge,
     banner: copy.banner,
-    passiveAgeSec,
-    confirmedAgeSec,
+    passiveAgeSec: passiveAgeSec !== null ? round2(passiveAgeSec) : null,
+    confirmedAgeSec: confirmedAgeSec !== null ? round2(confirmedAgeSec) : null,
     effectiveHardSec,
     effectiveUntil: (isConfirmed || isEstimated || isExplicitExpired) ? validUntil : null,
     quotesRevalidated,
@@ -681,7 +717,19 @@ function compactFreshnessText(info, policy) {
   const pAge = info.passiveAgeSec != null ? formatAgeSk(info.passiveAgeSec) : null;
   const cAge = info.confirmedAgeSec != null ? formatAgeSk(info.confirmedAgeSec) : null;
   const hardRaw = toNum(info.effectiveHardSec ?? policy?.latency_warn_hard_sec);
-  const hardInt = hardRaw != null && hardRaw > 0 ? roundHalfUp(hardRaw) : 15;
+  const hardLimit = hardRaw != null && hardRaw > 0 ? hardRaw : 15;
+  const hardInt = roundHalfUp(hardLimit);
+
+  if (info.phase === 'live') return 'LIVE';
+  if (info.phase === 'invalidated' || info.reactionZone === 'invalidated') return 'Neplatné';
+  // Check expired reactionZone BEFORE phase so delegated { phase: 'confirmed_window', reactionZone: 'expired' }
+  // never renders "Potvrdené 20 s" on a red/expired badge.
+  if (info.reactionZone === 'expired' || info.phase === 'expired') {
+    return info.confirmedAgeSec != null && info.confirmedAgeSec <= hardLimit
+      ? `Vypršalo (${formatAgeSk(info.confirmedAgeSec)})`
+      : `Vypršalo (> ${hardInt} s)`;
+  }
+
   switch (info.phase) {
     case 'passive_catalog':
       return pAge ? `Čaká na potvrdenie · ${pAge}` : 'Čaká na potvrdenie';
@@ -691,15 +739,8 @@ function compactFreshnessText(info, policy) {
       if (info.reactionZone === 'elevated') return cAge ? `Potvrdené ${cAge} · pomalšie` : 'Potvrdené · pomalšie';
       return cAge ? `Potvrdené ${cAge}` : 'Potvrdené';
     case 'estimated_window':
+      if (info.reactionZone === 'elevated') return cAge ? `Odhad ${cAge} · pomalšie` : 'Odhad · pomalšie';
       return cAge ? `Odhad ${cAge} · bez garancie` : 'Odhad · bez garancie';
-    case 'expired':
-      return info.confirmedAgeSec != null && info.confirmedAgeSec <= hardInt
-        ? `Vypršalo (${formatAgeSk(info.confirmedAgeSec)})`
-        : `Vypršalo (> ${hardInt} s)`;
-    case 'invalidated':
-      return 'Neplatné';
-    case 'live':
-      return 'LIVE';
     default:
       return info.badge;
   }
@@ -1097,18 +1138,25 @@ function sanitizeDeepLink(leg, book) {
 
 function effectiveValidUntil(row) {
   if (!row || typeof row !== 'object') return null;
+  const raw = row.rawArb && typeof row.rawArb === 'object' ? row.rawArb : null;
+  const rvStatus = String(row.revalidation?.status ?? raw?.revalidation?.status ?? '').toLowerCase();
+  const verStatus = String(row.feasibility?.verification?.freshness_status ?? raw?.feasibility?.verification?.freshness_status ?? '').toLowerCase();
+  const fPhase = row.freshness?.phase ?? raw?.freshness?.phase ?? null;
+  const isEst = rvStatus === 'estimated' || verStatus === 'estimated' || fPhase === 'estimated_window';
+  const isActionable = (row.actionable ?? raw?.actionable) === true;
   const quoteCands = [
-    toNum(row.actionable_window?.valid_until),
-    toNum(row.feasibility?.verification?.valid_until),
-    row.actionable === true ? toNum(row.actionable_until) : null,
+    finitePos(row.actionable_window?.valid_until ?? raw?.actionable_window?.valid_until),
+    finitePos(row.feasibility?.verification?.valid_until ?? raw?.feasibility?.verification?.valid_until),
+    isActionable ? finitePos(row.actionable_until ?? raw?.actionable_until) : null,
+    isEst ? finitePos(row.manual_review_until ?? raw?.manual_review_until) : null,
   ].filter((v) => v !== null);
   let vu = quoteCands.length ? Math.min(...quoteCands) : null;
-  const idUntil = toNum(row.identity_valid_until);
+  const idUntil = finitePos(row.identity_valid_until ?? raw?.identity_valid_until);
   if (vu !== null && idUntil !== null) vu = Math.min(vu, idUntil);
   return vu;
 }
 
-function normalizeOneArb(opp, sourceBucket, nowSec, running) {
+function normalizeOneArb(opp, sourceBucket, nowSec, running = true, arbNow = null) {
   if (!opp || typeof opp !== 'object') return null;
   if (opp.live === true || opp.event?.live === true) return null;
   if (!Array.isArray(opp.legs) || opp.legs.length < 2) return null;
@@ -1124,6 +1172,8 @@ function normalizeOneArb(opp, sourceBucket, nowSec, running) {
     : (typeof opp.market === 'string' ? opp.market : '');
   const allocLegs = opp.allocation?.legs || opp.preliminary_allocation?.legs || null;
 
+  // Never mutate opp or opp.legs: rawArb keeps verbatim server payloads for betproof.FIELDS,
+  // while normalized display legs carry synthesized display fallbacks only.
   const legs = [];
   for (let i = 0; i < opp.legs.length; i += 1) {
     const rawLeg = opp.legs[i];
@@ -1167,6 +1217,7 @@ function normalizeOneArb(opp, sourceBucket, nowSec, running) {
   const firstSeen = toNum(opp.first_seen) ?? toNum(opp.detected_at) ?? nowSec;
   const activeSince = toNum(opp.active_since) ?? firstSeen;
   const state = typeof opp.state === 'string' && opp.state ? opp.state : (sourceBucket === 'pending' ? 'pending' : 'active');
+  const isRunning = running !== false && opp.running !== false;
 
   const vu = effectiveValidUntil(opp);
   const legExpires = legs.map((l) => l.expires).filter((v) => v !== null);
@@ -1211,8 +1262,9 @@ function normalizeOneArb(opp, sourceBucket, nowSec, running) {
     ended: null,
     state,
     sourceBucket,
-    running,
+    running: isRunning,
     rawArb: opp,
+    as_of: finitePos(opp.as_of ?? opp.freshness?.as_of ?? arbNow),
     freshness: opp.freshness ?? null,
     freshness_phase: opp.freshness_phase ?? opp.freshness?.phase ?? null,
     passive_age_sec: toNum(opp.passive_age_sec ?? opp.freshness?.passive_age_sec),
@@ -1231,8 +1283,13 @@ function normalizeOneArb(opp, sourceBucket, nowSec, running) {
       : (typeof opp.feasibility?.realizable === 'boolean' ? opp.feasibility.realizable : null),
     actionable: opp.actionable === true,
     actionable_until: toNum(opp.actionable_until),
+    manual_review_until: toNum(opp.manual_review_until),
     identity_verified: opp.identity_verified === true,
+    identity_provisional: opp.identity_provisional === true,
     identity_valid_until: toNum(opp.identity_valid_until),
+    pending_recheck: opp.pending_recheck === true,
+    allocation: opp.allocation ?? null,
+    preliminary_allocation: opp.preliminary_allocation ?? null,
     confirmed_at: toNum(opp.confirmed_at),
     deadline,
   };
@@ -1240,7 +1297,8 @@ function normalizeOneArb(opp, sourceBucket, nowSec, running) {
 
 export function normalizeArbPayload(arbData, nowSec = Date.now() / 1000) {
   if (!arbData || typeof arbData !== 'object') return [];
-  const now = toNum(nowSec) ?? toNum(arbData.now) ?? (Date.now() / 1000);
+  const arbNow = finitePos(arbData.now);
+  const now = toNum(nowSec) ?? arbNow ?? (Date.now() / 1000);
   const running = arbData.running !== false;
   const seen = new Set();
   const rows = [];
@@ -1248,7 +1306,7 @@ export function normalizeArbPayload(arbData, nowSec = Date.now() / 1000) {
   for (const [bucket, list] of [['opportunities', arbData.opportunities], ['pending', arbData.pending]]) {
     if (!Array.isArray(list)) continue;
     for (const opp of list) {
-      const row = normalizeOneArb(opp, bucket, now, running);
+      const row = normalizeOneArb(opp, bucket, now, running, arbNow);
       if (!row || seen.has(row.key)) continue;
       seen.add(row.key);
       rows.push(row);
@@ -1265,7 +1323,7 @@ function hasJurisdictionBlockedLeg(row) {
   return false;
 }
 
-export function filterArbRows(rows, { twoLegOnly = false, realizableOnly = false } = {}, nowSec = Date.now() / 1000) {
+export function filterArbRows(rows, { twoLegOnly = false, realizableOnly = false } = {}, nowSec = Date.now() / 1000, policy = null) {
   if (!Array.isArray(rows)) return [];
   const now = toNum(nowSec) ?? (Date.now() / 1000);
 
@@ -1274,18 +1332,33 @@ export function filterArbRows(rows, { twoLegOnly = false, realizableOnly = false
     if (twoLegOnly && row.legs.length > 2) return false;
     if (!realizableOnly) return true;
 
-    if (row.live === true || row.event?.live === true) return false;
-    if (row.ended) return false;
-    if (row.running === false) return false;
-    if (row.state && row.state !== 'active') return false;
-    if (row.realizable === false || row.feasibility?.realizable === false) return false;
-    if (row.feasibility?.technical?.valid === false) return false;
-    if (row.settlement === 'incompatible' || row.settlement_status === 'incompatible') return false;
+    const raw = row.rawArb && typeof row.rawArb === 'object' ? row.rawArb : null;
+    if (row.live === true || row.event?.live === true || raw?.live === true || raw?.event?.live === true) return false;
+    if (row.ended || raw?.ended) return false;
+    if (row.running === false || raw?.running === false) return false;
+    const state = row.state ?? raw?.state;
+    if (state && state !== 'active') return false;
+    if (row.realizable === false || row.feasibility?.realizable === false || raw?.realizable === false) return false;
+    if (row.feasibility?.technical?.valid === false || raw?.feasibility?.technical?.valid === false) return false;
+    if (
+      row.settlement === 'incompatible'
+      || row.settlement_status === 'incompatible'
+      || row.settlement_tiers?.completed === 'incompatible'
+      || raw?.settlement === 'incompatible'
+      || raw?.settlement_status === 'incompatible'
+      || raw?.settlement_tiers?.completed === 'incompatible'
+    ) {
+      return false;
+    }
     if (hasJurisdictionBlockedLeg(row)) return false;
 
-    const phase = row.freshness?.phase ?? row.freshness_phase ?? row.revalidation?.status;
-    if (phase === 'expired' || phase === 'invalidated' || phase === 'live') return false;
-    if (row.feasibility?.verification?.freshness_status === 'expired' || row.feasibility?.verification?.freshness_status === 'invalidated') {
+    const freshness = classifyFreshness(row, policy, now);
+    if (
+      freshness.reactionZone === 'expired'
+      || freshness.phase === 'expired'
+      || freshness.phase === 'invalidated'
+      || freshness.phase === 'live'
+    ) {
       return false;
     }
 
@@ -1302,30 +1375,256 @@ export function filterArbRows(rows, { twoLegOnly = false, realizableOnly = false
 }
 
 // =========================================================================
-// 5. Unified Quick Prefill (7/7 Bookmakers) + Passive Helper Status
+// 5. Unified Quick Prefill (7/7 Bookmakers) + Strict Eligibility Gates + Helper
 // =========================================================================
 
+export const BETPROOF_FIELDS = Object.freeze([
+  'bookmaker',
+  'source',
+  'fixture',
+  'market_id',
+  'selection_id',
+  'outcome',
+  'price',
+  'event_name',
+  'market_name',
+  'selection_name',
+  'native_start',
+  'native_competition',
+]);
+
 export function buildPairLegs(row) {
-  const legs = Array.isArray(row?.legs) ? row.legs : (Array.isArray(row?.rawArb?.legs) ? row.rawArb.legs : []);
-  return legs.map((x) => {
-    const bk = canonicalBookmaker(x?.bookmaker);
-    const nativeStart = parseEpoch(x?.native_start ?? x?.native_event?.start_at ?? x?.start_at);
-    const nativeComp = x?.native_competition ?? x?.native_event?.competition ?? x?.competition ?? null;
-    return [
-      bk,
-      x?.source ?? null,
-      x?.fixture ?? null,
-      x?.market_id ?? null,
-      x?.selection_id ?? null,
-      x?.outcome ?? null,
-      toNum(x?.price),
-      x?.event_name ?? null,
-      x?.market_name ?? null,
-      x?.selection_name ?? null,
-      nativeStart,
-      nativeComp,
-    ];
-  });
+  const legs = Array.isArray(row?.rawArb?.legs)
+    ? row.rawArb.legs
+    : (Array.isArray(row?.legs) ? row.legs : []);
+  return legs.map((x) => BETPROOF_FIELDS.map((k) => (x && x[k] !== undefined ? x[k] : null)));
+}
+
+function isRowIncompatibleSettlement(row, raw) {
+  const settlement = row?.settlement ?? raw?.settlement ?? null;
+  const settlementStatus = row?.settlement_status ?? raw?.settlement_status ?? null;
+  const settlementTiers = row?.settlement_tiers ?? raw?.settlement_tiers ?? null;
+  return settlement === 'incompatible'
+    || settlementStatus === 'incompatible'
+    || settlementTiers?.completed === 'incompatible';
+}
+
+export function evaluatePrefillEligibility(row, policy = null, nowSec = Date.now() / 1000) {
+  const now = toNum(nowSec) ?? (Date.now() / 1000);
+  if (!row || typeof row !== 'object') {
+    const freshness = classifyFreshness(null, policy, now);
+    return {
+      pairAllowed: false,
+      legAllowed: false,
+      pairCode: 'invalid_row',
+      legCode: 'invalid_row',
+      pairReason: 'Chýbajú údaje príležitosti.',
+      legReason: 'Chýbajú údaje príležitosti.',
+      pairUntil: null,
+      legUntil: null,
+      freshness,
+    };
+  }
+
+  const raw = row.rawArb && typeof row.rawArb === 'object' ? row.rawArb : null;
+  const legs = Array.isArray(raw?.legs) ? raw.legs : (Array.isArray(row.legs) ? row.legs : []);
+  const running = row.running !== false && raw?.running !== false;
+  const ended = Boolean(row.ended || raw?.ended);
+  const isLive = row.live === true || row.event?.live === true || raw?.live === true || raw?.event?.live === true;
+  const state = row.state ?? raw?.state ?? 'active';
+  const isIncompatible = isRowIncompatibleSettlement(row, raw);
+  const settlementStatus = row.settlement_status ?? raw?.settlement_status ?? null;
+  const freshness = classifyFreshness(row, policy, now);
+
+  const actionable = (row.actionable ?? raw?.actionable) === true;
+  const identityVerified = (row.identity_verified ?? raw?.identity_verified) === true;
+  const identityProvisional = (row.identity_provisional ?? raw?.identity_provisional) === true;
+  const pendingRecheck = (row.pending_recheck ?? raw?.pending_recheck) === true;
+  const allocation = row.allocation ?? raw?.allocation ?? null;
+
+  const actionableUntil = finitePos(row.actionable_until ?? raw?.actionable_until);
+  const manualReviewUntil = finitePos(row.manual_review_until ?? raw?.manual_review_until);
+  const identityValidUntil = finitePos(row.identity_valid_until ?? raw?.identity_valid_until);
+  const awValidUntil = finitePos(row.actionable_window?.valid_until ?? raw?.actionable_window?.valid_until);
+  const verValidUntil = finitePos(row.feasibility?.verification?.valid_until ?? raw?.feasibility?.verification?.valid_until);
+  const effUntil = finitePos(freshness.effectiveUntil);
+  const rowDeadline = finitePos(row.deadline ?? raw?.deadline);
+  const eventStart = finitePos(row.event?.start ?? raw?.event?.start);
+  const legStarts = legs.map((l) => finitePos(l?.native_start)).filter((v) => v !== null);
+  const minLegStart = legStarts.length ? Math.min(...legStarts) : null;
+
+  const pairDeadlineTerms = [
+    freshness.phase === 'estimated_window' ? manualReviewUntil : actionableUntil,
+    identityValidUntil,
+    awValidUntil,
+    verValidUntil,
+    effUntil,
+    rowDeadline,
+  ].filter((v) => v !== null);
+  const pairUntil = pairDeadlineTerms.length
+    ? Math.min(...pairDeadlineTerms, ...[minLegStart, eventStart].filter((v) => v !== null))
+    : null;
+
+  const legDeadlineTerms = [
+    actionableUntil,
+    identityValidUntil,
+    awValidUntil,
+    verValidUntil,
+    effUntil,
+    rowDeadline,
+    minLegStart,
+    eventStart,
+  ].filter((v) => v !== null);
+  const legUntil = actionableUntil !== null ? Math.min(...legDeadlineTerms) : null;
+
+  // --- Pair prefill (/api/helper/hud-pair -> checked_pair) ---
+  let pairAllowed = false;
+  let pairCode = null;
+  let pairReason = null;
+
+  if (ended) {
+    pairCode = 'ended';
+    pairReason = 'Ukončená príležitosť — príprava tiketu nie je dostupná.';
+  } else if (isLive || freshness.phase === 'live') {
+    pairCode = 'live';
+    pairReason = 'LIVE ponuka — PREMATCH príprava tiketu nie je dostupná.';
+  } else if (!running) {
+    pairCode = 'not_running';
+    pairReason = 'Skenovanie je zastavené — príprava tiketu je pozastavená.';
+  } else if (isIncompatible) {
+    pairCode = 'incompatible_settlement';
+    pairReason = 'Nekompatibilné pravidlá vyhodnotenia — príprava je zablokovaná.';
+  } else if (state !== 'active') {
+    pairCode = 'inactive_state';
+    pairReason = 'Príležitosť nie je aktívna — príprava tiketu je zablokovaná.';
+  } else if (legs.length !== 2) {
+    pairCode = 'not_two_leg';
+    pairReason = 'Párová príprava je dostupná iba pre 2-nohové arbitráže.';
+  } else if (freshness.phase === 'invalidated' || freshness.reactionZone === 'invalidated') {
+    pairCode = 'invalidated';
+    pairReason = 'Kurz bol zneplatnený — pred prípravou znova overte ponuku.';
+  } else if (freshness.phase === 'passive_catalog') {
+    pairCode = 'unconfirmed';
+    pairReason = 'Kurzy ešte nie sú potvrdené — pred prípravou ich overte.';
+  } else if (freshness.phase === 'revalidation_pending') {
+    pairCode = 'revalidation_pending';
+    pairReason = 'Prebieha overenie kurzov — počkajte na potvrdenie.';
+  } else if (
+    (freshness.phase !== 'confirmed_window' && freshness.phase !== 'estimated_window')
+    || freshness.reactionZone === 'expired'
+    || pairUntil === null
+    || pairUntil <= now
+  ) {
+    pairCode = 'confirmation_expired';
+    pairReason = 'Platnosť potvrdenia vypršala — najprv znova overte kurzy.';
+  } else {
+    pairAllowed = true;
+  }
+
+  // --- Single-leg prefill (/api/helper/hud -> checked_pick -> betproof.checked_row) ---
+  let legAllowed = false;
+  let legCode = null;
+  let legReason = null;
+
+  if (ended) {
+    legCode = 'ended';
+    legReason = 'Ukončená príležitosť — príprava tiketu nie je dostupná.';
+  } else if (isLive || freshness.phase === 'live') {
+    legCode = 'live';
+    legReason = 'LIVE ponuka — PREMATCH príprava tiketu nie je dostupná.';
+  } else if (!running) {
+    legCode = 'not_running';
+    legReason = 'Skenovanie je zastavené — príprava tiketu je pozastavená.';
+  } else if (isIncompatible) {
+    legCode = 'incompatible_settlement';
+    legReason = 'Nekompatibilné pravidlá vyhodnotenia — príprava je zablokovaná.';
+  } else if (state !== 'active') {
+    legCode = 'inactive_state';
+    legReason = 'Príležitosť nie je aktívna — príprava tiketu je zablokovaná.';
+  } else if (legs.length < 2) {
+    legCode = 'invalid_row';
+    legReason = 'Chýbajú nohy arbitráže.';
+  } else if (freshness.phase === 'invalidated' || freshness.reactionZone === 'invalidated') {
+    legCode = 'invalidated';
+    legReason = 'Kurz bol zneplatnený — pred prípravou znova overte ponuku.';
+  } else if (freshness.phase === 'passive_catalog') {
+    legCode = 'unconfirmed';
+    legReason = 'Kurzy ešte nie sú potvrdené — pred prípravou ich overte.';
+  } else if (freshness.phase === 'revalidation_pending') {
+    legCode = 'revalidation_pending';
+    legReason = 'Prebieha overenie kurzov — počkajte na potvrdenie.';
+  } else if (freshness.phase === 'estimated_window') {
+    legCode = 'estimated_only';
+    legReason = 'Jednotlivé nohy vyžadujú potvrdené a overené kurzy — použite párovú prípravu na ručnú kontrolu.';
+  } else if (freshness.phase !== 'confirmed_window' || freshness.reactionZone === 'expired') {
+    legCode = 'confirmation_expired';
+    legReason = 'Platnosť potvrdenia vypršala — najprv znova overte kurzy.';
+  } else if (!actionable) {
+    legCode = 'not_actionable';
+    legReason = 'Príležitosť nie je akčná — jednotlivá noha vyžaduje overené akčné potvrdenie.';
+  } else if (!identityVerified || identityProvisional) {
+    legCode = 'identity_unverified';
+    legReason = 'Identita zápasu nie je plne overená — jednotlivá noha nie je povolená.';
+  } else if (pendingRecheck) {
+    legCode = 'pending_recheck';
+    legReason = 'Prebieha opätovná kontrola anomálie — jednotlivá noha nie je povolená.';
+  } else if (settlementStatus != null && settlementStatus !== 'compatible') {
+    legCode = 'settlement_unverified';
+    legReason = 'Pravidlá vyhodnotenia nie sú potvrdené ako kompatibilné.';
+  } else if (allocation && (allocation.valid === false || allocation.guarantee_safe === false || allocation.preliminary === true)) {
+    legCode = 'unconfirmed_allocation';
+    legReason = 'Alokácia nie je garantovaná — jednotlivá noha nie je povolená.';
+  } else if (actionableUntil === null || actionableUntil <= now || legUntil === null || legUntil <= now) {
+    legCode = 'confirmation_expired';
+    legReason = 'Platnosť potvrdenia vypršala — najprv znova overte kurzy.';
+  } else {
+    legAllowed = true;
+  }
+
+  return {
+    pairAllowed,
+    legAllowed,
+    pairCode,
+    legCode,
+    pairReason,
+    legReason,
+    pairUntil,
+    legUntil,
+    freshness,
+  };
+}
+
+export function isEventLinkAllowed(row, policy = null, nowSec = Date.now() / 1000) {
+  if (!row || typeof row !== 'object') return false;
+  const now = toNum(nowSec) ?? (Date.now() / 1000);
+  const raw = row.rawArb && typeof row.rawArb === 'object' ? row.rawArb : null;
+  if (row.ended || raw?.ended) return false;
+  if (row.running === false || raw?.running === false) return false;
+  if (row.live === true || row.event?.live === true || raw?.live === true || raw?.event?.live === true) return false;
+  if (isRowIncompatibleSettlement(row, raw)) return false;
+
+  const state = row.state ?? raw?.state ?? 'active';
+  if (state !== 'active') return false;
+
+  const freshness = classifyFreshness(row, policy, now);
+  if (
+    freshness.phase === 'invalidated'
+    || freshness.reactionZone === 'invalidated'
+    || freshness.phase === 'live'
+    || freshness.phase === 'expired'
+    || freshness.reactionZone === 'expired'
+  ) {
+    return false;
+  }
+
+  const actionable = (row.actionable ?? raw?.actionable) === true;
+  if ((freshness.phase === 'passive_catalog' || freshness.phase === 'revalidation_pending') && !actionable) {
+    return false;
+  }
+
+  const deadline = finitePos(row.deadline ?? raw?.deadline);
+  if (deadline !== null && deadline <= now) return false;
+  return true;
 }
 
 function getSafeStorage(customStorage) {
@@ -1351,9 +1650,10 @@ function writeBoolPref(storage, key, val) {
   } catch { /* ignore private mode / Node */ }
 }
 
-export function createHelperController({ fetchJson, postJson, onChange, storage, now } = {}) {
+export function createHelperController({ fetchJson, postJson, onChange, storage, now, getPolicy } = {}) {
   const store = getSafeStorage(storage);
   const nowFn = typeof now === 'function' ? now : () => Date.now() / 1000;
+  const policyFn = typeof getPolicy === 'function' ? getPolicy : () => null;
   const doGet = typeof fetchJson === 'function' ? fetchJson : (path) => api.get(path);
   const doPost = typeof postJson === 'function'
     ? postJson
@@ -1488,29 +1788,30 @@ export function createHelperController({ fetchJson, postJson, onChange, storage,
     pollTimer = null;
   }
 
-  function resolveUntil(row) {
-    const cands = [
-      effectiveValidUntil(row),
-      toNum(row?.deadline),
-      toNum(row?.event?.start),
-    ].filter((v) => v !== null);
-    return cands.length ? Math.min(...cands) : null;
-  }
-
-  async function prefillPair(row) {
-    if (!row || !Array.isArray(row.legs) || row.legs.length < 2) {
-      return { ok: false, error: 'invalid_row', message: 'Chýbajú nohy arbitráže.' };
-    }
-    const until = resolveUntil(row);
-    if (until === null || until <= nowFn()) {
-      return { ok: false, error: 'confirmation_expired', message: 'Platnosť potvrdenia vypršala — najprv znova overte kurzy.' };
+  async function prefillPair(row, policy = null) {
+    const nowVal = nowFn();
+    const effectivePolicy = policy ?? policyFn();
+    const elig = evaluatePrefillEligibility(row, effectivePolicy, nowVal);
+    if (!elig.pairAllowed) {
+      return {
+        ok: false,
+        error: elig.pairCode || 'not_eligible',
+        message: elig.pairReason || 'Párová príprava nie je pre túto príležitosť dostupná.',
+      };
     }
     const legs = buildPairLegs(row);
+    if (legs.length !== 2) {
+      return { ok: false, error: 'not_two_leg', message: 'Párová príprava je dostupná iba pre 2-nohové arbitráže.' };
+    }
+    const until = elig.pairUntil;
+    if (until === null || until <= nowVal) {
+      return { ok: false, error: 'confirmation_expired', message: 'Platnosť potvrdenia vypršala — najprv znova overte kurzy.' };
+    }
     const books = legs.map((l) => l[0]).filter(Boolean);
     const payload = {
       mode: 'MANUAL',
-      key: row.key,
-      episode: row.active_since ?? row.first_seen ?? null,
+      key: row.rawArb?.key ?? row.key,
+      episode: row.rawArb?.active_since ?? row.active_since ?? row.first_seen ?? null,
       until,
       legs,
       allow_profile_empty_slip_click: canEmptySlip(books),
@@ -1531,19 +1832,29 @@ export function createHelperController({ fetchJson, postJson, onChange, storage,
     }
   }
 
-  async function prefillLeg(row, legIdx) {
+  async function prefillLeg(row, legIdx, policy = null) {
+    const nowVal = nowFn();
     const legs = buildPairLegs(row);
     if (!Number.isInteger(legIdx) || legIdx < 0 || legIdx >= legs.length) {
       return { ok: false, error: 'invalid_leg', message: 'Neplatný výber nohy.' };
     }
-    const until = resolveUntil(row);
-    if (until === null || until <= nowFn()) {
+    const effectivePolicy = policy ?? policyFn();
+    const elig = evaluatePrefillEligibility(row, effectivePolicy, nowVal);
+    if (!elig.legAllowed) {
+      return {
+        ok: false,
+        error: elig.legCode || 'not_eligible',
+        message: elig.legReason || 'Príprava jednotlivej nohy nie je pre túto príležitosť dostupná.',
+      };
+    }
+    const until = elig.legUntil;
+    if (until === null || until <= nowVal) {
       return { ok: false, error: 'confirmation_expired', message: 'Platnosť potvrdenia vypršala — najprv znova overte kurzy.' };
     }
     const book = legs[legIdx][0];
     const payload = {
-      key: row.key,
-      episode: row.active_since ?? row.first_seen ?? null,
+      key: row.rawArb?.key ?? row.key,
+      episode: row.rawArb?.active_since ?? row.active_since ?? row.first_seen ?? null,
       index: legIdx,
       until,
       legs,
@@ -1664,13 +1975,14 @@ export function createPolicyController({ fetchJson, postJson, onSaved, helper } 
   const doPost = typeof postJson === 'function' ? postJson : (path, body) => api.post(path, body);
 
   let stake = DEFAULT_POLICY.stake;
+  let minProfit = null;
   let execution = { ...BASE_EXECUTION_DEFAULTS };
   let presetsData = null;
   let saving = false;
   const panels = new Set();
 
   function getPolicy() {
-    return { ...BASE_EXECUTION_DEFAULTS, ...execution, stake };
+    return { ...BASE_EXECUTION_DEFAULTS, ...execution, stake, min_profit: minProfit };
   }
 
   function syncFromArb(arbData) {
@@ -1678,6 +1990,11 @@ export function createPolicyController({ fetchJson, postJson, onSaved, helper } 
     const incomingStake = toNum(arbData.params?.stake ?? arbData.config?.stake ?? arbData.execution?.stake);
     if (incomingStake !== null && incomingStake >= 1) {
       stake = round2(incomingStake);
+    }
+    if (arbData.params && Object.prototype.hasOwnProperty.call(arbData.params, 'min_profit')) {
+      minProfit = arbData.params.min_profit;
+    } else if (minProfit === null && arbData.config && Object.prototype.hasOwnProperty.call(arbData.config, 'min_profit')) {
+      minProfit = arbData.config.min_profit;
     }
     if (arbData.execution && typeof arbData.execution === 'object') {
       const { stake: _ignoredStake, ...rest } = arbData.execution;
@@ -1733,7 +2050,12 @@ export function createPolicyController({ fetchJson, postJson, onSaved, helper } 
       nextExec.two_only = edits.two_only;
     }
 
+    const nextMinProfit = Object.prototype.hasOwnProperty.call(edits, 'min_profit')
+      ? edits.min_profit
+      : minProfit;
+
     return {
+      min_profit: nextMinProfit,
       stake: round2(nextStake),
       execution: nextExec,
     };
@@ -1754,6 +2076,7 @@ export function createPolicyController({ fetchJson, postJson, onSaved, helper } 
       if (res?.ok === false) {
         return { ok: false, error: res.error || 'rejected', message: res.message || res.error || 'Uloženie pravidiel zlyhalo.' };
       }
+      minProfit = payload.min_profit;
       stake = payload.stake;
       execution = { ...payload.execution };
       syncPanels();
@@ -2013,12 +2336,14 @@ export function renderArbDetailBlocks(row, { policy = null, helper = null, nowSe
       )
     : null;
 
-  // 3) Unified quick prefill bar across 7/7 bookmakers (active prematch only, strictly manual)
+  // 3) Unified quick prefill bar across 7/7 bookmakers (strictly eligibility-gated, manual only)
+  const eligibility = evaluatePrefillEligibility(row, policy, nowSec);
   let prefillBar = null;
   if (!row.ended && Array.isArray(row.legs) && row.legs.length >= 2) {
     const ordered = orderLegsForStorno(row);
     const feedback = h('span', { class: 'p-arb-prefill-msg', role: 'status', 'aria-live': 'polite' });
-    const runAction = async (btn, fn) => {
+    const runAction = async (btn, allowed, fn) => {
+      if (!allowed || btn.disabled) return;
       if (!helper) {
         feedback.textContent = 'Lokálny pomocník nie je pripojený.';
         feedback.dataset.tone = 'warn';
@@ -2028,7 +2353,7 @@ export function renderArbDetailBlocks(row, { policy = null, helper = null, nowSe
       feedback.textContent = 'Pripravujem tiket…';
       feedback.dataset.tone = 'info';
       const res = await fn();
-      btn.disabled = false;
+      btn.disabled = !allowed;
       feedback.textContent = res.message || (res.ok ? 'Pripravené.' : 'Akcia zlyhala.');
       feedback.dataset.tone = res.ok ? 'ok' : 'warn';
       try {
@@ -2043,7 +2368,12 @@ export function renderArbDetailBlocks(row, { policy = null, helper = null, nowSe
       {
         type: 'button',
         class: 'btn primary sm p-arb-prefill-pair',
-        onclick: () => runAction(pairBtn, () => helper.prefillPair(row)),
+        disabled: !eligibility.pairAllowed,
+        'aria-disabled': String(!eligibility.pairAllowed),
+        title: eligibility.pairAllowed
+          ? 'Otvoriť a pripraviť obe nohy arbitráže na kontrolu'
+          : (eligibility.pairReason || 'Párová príprava nie je dostupná.'),
+        onclick: () => runAction(pairBtn, eligibility.pairAllowed, () => helper.prefillPair(row, policy)),
       },
       ico('external', { size: 14 }),
       h('span', 'Predvyplniť pár'),
@@ -2055,18 +2385,45 @@ export function renderArbDetailBlocks(row, { policy = null, helper = null, nowSe
         {
           type: 'button',
           class: 'btn sm p-arb-prefill-leg',
-          title: `Otvoriť a pripraviť nohu ${entry.order}. (${entry.bookName})`,
+          disabled: !eligibility.legAllowed,
+          'aria-disabled': String(!eligibility.legAllowed),
+          title: eligibility.legAllowed
+            ? `Otvoriť a pripraviť nohu ${entry.order}. (${entry.bookName})`
+            : (eligibility.legReason || 'Príprava jednotlivej nohy nie je dostupná.'),
           dataset: { legIndex: String(entry.legIndex), bookmaker: entry.bookmaker },
-          onclick: () => runAction(b, () => helper.prefillLeg(row, entry.legIndex)),
+          onclick: () => runAction(b, eligibility.legAllowed, () => helper.prefillLeg(row, entry.legIndex, policy)),
         },
         h('span', `${entry.order}. ${entry.bookName}`),
       );
       return b;
     });
 
+    const gateReason = (!eligibility.pairAllowed && !eligibility.legAllowed)
+      ? (eligibility.pairReason || eligibility.legReason)
+      : (!eligibility.pairAllowed ? eligibility.pairReason : (!eligibility.legAllowed ? eligibility.legReason : null));
+    const gateCode = (!eligibility.pairAllowed && !eligibility.legAllowed)
+      ? (eligibility.pairCode || eligibility.legCode)
+      : (!eligibility.pairAllowed ? eligibility.pairCode : (!eligibility.legAllowed ? eligibility.legCode : null));
+    const reasonEl = gateReason
+      ? h(
+          'span',
+          {
+            class: 'p-arb-prefill-reason',
+            dataset: { prefillReason: gateCode || 'blocked' },
+          },
+          gateReason,
+        )
+      : null;
+
     prefillBar = h(
       'div',
-      { class: 'p-arb-prefill-bar' },
+      {
+        class: 'p-arb-prefill-bar',
+        dataset: {
+          prefillPairAllowed: String(eligibility.pairAllowed),
+          prefillLegAllowed: String(eligibility.legAllowed),
+        },
+      },
       h(
         'div',
         { class: 'p-arb-prefill-head' },
@@ -2074,10 +2431,11 @@ export function renderArbDetailBlocks(row, { policy = null, helper = null, nowSe
         helper ? helper.renderStatusPill() : null,
       ),
       h('div', { class: 'p-arb-prefill-actions' }, pairBtn, ...legBtns),
+      reasonEl,
       feedback,
       h('span', { class: 'p-arb-prefill-note' }, 'Len otvorenie a príprava tiketu — stávku vždy podávate ručne.'),
     );
   }
 
-  return { summaryBadges, stornoBar, prefillBar };
+  return { summaryBadges, stornoBar, prefillBar, eligibility };
 }
