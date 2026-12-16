@@ -25,6 +25,13 @@ const bet = (start, profit, legs, extra = {}) => ({
   source: extra.source,
 });
 
+// Scanner posiela začiatok zápasu v ISO, nie čas vytvorenia záznamu.
+{
+  const record = bet(NOW, 6, []);
+  record.opportunity.start = "2023-11-14T23:13:20.000000+01:00";
+  assert.equal(cumulativeSeries([record])[0][0], NOW * 1000);
+}
+
 // 1) súhrn: ROI = zisk / obrat vyhodnotených; pending sa nezapočítava
 {
   const bets = [

@@ -14,6 +14,7 @@ const BOOK_ALIASES = {
   fortunask: "fortuna", fortuna: "fortuna", nikesk: "nike", nike: "nike",
   tipos: "tipos", etipos: "tipos", synottip: "synottip", stake: "stake",
   tipsportsk: "tipsport", tipsportcz: "tipsport", tipsport: "tipsport",
+  monacobet: "monacobet", monacobetsk: "monacobet",
 };
 const bookKey = (name) => BOOK_ALIASES[String(name ?? "").toLowerCase().replace(/[^a-z]/g, "")] || null;
 const TEAM_MARKET = /^(?:.*_)?(?:h2h|btts|dnb|dc|eh)(?:_.+)?$/;
@@ -32,16 +33,23 @@ export const selectionLabel = (outcome, canonicalMarket) => {
 };
 
 // Match the event URL restrictions in ingestion/deeplink.py; never navigate to raw Scanner URLs.
-const DOMAINS = { fortuna: "ifortuna.sk", nike: "nike.sk", tipos: "etipos.sk",
-  synottip: "synottip.sk", stake: "stake.com", tipsport: "tipsport.sk" };
+const DOMAINS = {
+  fortuna: ["ifortuna.sk"],
+  nike: ["nike.sk"],
+  tipos: ["etipos.sk"],
+  synottip: ["synottip.sk"],
+  stake: ["stake.com"],
+  tipsport: ["tipsport.sk"],
+  monacobet: ["kurzy.monacobet.sk", "monacobet.sk", "ibet-monaco.dualsoft.bet"],
+};
 const SECRET_PARAMS = new Set("token access_token auth authorization sid session sessionid session_id jsessionid phpsessid cookie jwt apikey api_key password passwd pwd secret csrf xsrf".split(" "));
 export const validEventUrl = (v, book) => {
-  const domain = DOMAINS[book];
-  if (!domain || !isStr(v) || /[\s\\\x00-\x1f]/.test(v)) return false;
+  const domains = DOMAINS[book];
+  if (!domains || !isStr(v) || /[\s\\\x00-\x1f]/.test(v)) return false;
   try {
     const u = new URL(v);
     if (u.protocol !== "https:" || u.username || u.password || u.port || u.pathname === "/") return false;
-    if (u.hostname !== domain && !u.hostname.endsWith(`.${domain}`)) return false;
+    if (!domains.some((domain) => u.hostname === domain || u.hostname.endsWith(`.${domain}`))) return false;
     return [...u.searchParams.keys(), ...new URLSearchParams(u.hash.slice(1)).keys()]
       .every((key) => !SECRET_PARAMS.has(key.toLowerCase()));
   } catch { return false; }
@@ -51,6 +59,7 @@ const deepLink = (leg) => {
   const dl = leg && typeof leg === "object" ? leg.deep_link : null;
   const book = bookKey(leg.bookmaker);
   if (!dl || dl.schema !== "surebet-deeplink/1" || !book || bookKey(dl.bookmaker) !== book
+      || (dl.capabilities != null && dl.capabilities.event_link !== true)
       || !validEventUrl(dl.event_url, book)
       || (Array.isArray(dl.limitations) && dl.limitations.includes("unverified_or_not_actionable"))) return null;
   if (dl.native_event_id !== leg.fixture || dl.native_market_id !== leg.market_id

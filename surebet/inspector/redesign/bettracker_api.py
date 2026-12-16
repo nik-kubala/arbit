@@ -52,6 +52,10 @@ def _current_snapshot(data, now):
 def resolve_current(scanner_state_path, key, original_first_seen, now, *, classic=False):
     """Nekachovaný Scanner-final dôkaz; pri replays ho ledger vôbec nezavolá."""
     data, stamp = _read_final(scanner_state_path)
+    return resolve_snapshot(data, key, original_first_seen, now, classic=classic, stamp=stamp)
+
+
+def resolve_snapshot(data, key, original_first_seen, now, *, classic=False, stamp=None):
     view = _current_snapshot(data, now)
     if view["source"] != "scanner.prematch" or view["state"] != "available" or view["expires_at"] <= now:
         if classic:

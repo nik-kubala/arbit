@@ -79,4 +79,10 @@ import {
   assert.doesNotMatch(stateLabel("active"), /akčná|vkladaj/i);
 }
 
+// 7) 7. stávkovka MonacoBetSK v natívnom mapovaní filtra archívu
+{
+  const p = browseParams({ ...DEFAULT_FILTERS, excludeBooks: ["monacobet", "fortuna"] });
+  assert.equal(p.exclude_books, "FortunaSK,MonacoBetSK");
+}
+
 console.log("archive_model.test.mjs OK");

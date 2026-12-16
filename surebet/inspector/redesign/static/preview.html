@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="sk">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Arbitráže · Surebet</title>
+  <base href="/">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 34 34'%3E%3Cpath fill='%2353e3b1' d='M1 22 13 3h10L11 22zM11 31 23 12h10L21 31z'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="static/app.css">
+  <link rel="stylesheet" href="static/bettracker.css">
+  <link rel="stylesheet" href="static/preview.css">
+  <script src="static/shared/execution.js"></script>
+  <script src="static/shared/assisted.js"></script>
+  <script src="static/shared/freshness.js"></script>
+  <script type="module" src="static/preview.js"></script>
+</head>
+<body>
+  <header id="mast"><div class="wrap bar">
+    <a class="brand" href="static/preview.html#ponuky">
+      <svg width="34" height="34" viewBox="0 0 34 34" aria-hidden="true">
+        <path fill="currentColor" d="M1 22 13 3h10L11 22zM11 31 23 12h10L21 31z"/>
+      </svg>Surebet
+    </a>
+    <nav aria-label="Hlavné menu"></nav>
+    <a id="wallet" hidden href="static/preview.html#zostatky">Zostatky</a>
+  </div></header>
+  <main class="wrap">
+    <div class="bar title"><h1>Arbitráže</h1><div id="stamp"></div></div>
+    <section id="offers">
+      <div id="notice" role="status"><i class="radar"></i>Načítavam aktuálne kurzy…</div>
+      <div class="bar tools">
+        <h2 id="heading"></h2>
+        <div id="filters" hidden>
+          <label id="search"><input type="search" placeholder="Hľadať zápas" maxlength="100" aria-label="Hľadať zápas alebo ligu"></label>
+          <select id="sort" aria-label="Zoradiť arbitráže">
+            <option value="newest">Najnovšie</option>
+            <option value="roi">Najvyšší výnos</option>
+            <option value="start">Začiatok zápasu</option>
+          </select>
+          <button id="refine" aria-expanded="false" aria-controls="advanced">Filtre</button>
+        </div>
+      </div>
+      <div id="advanced" hidden>
+        <label>Šport<select id="sport"></select></label>
+        <label>Stávkovka<select id="book"><option value="">Všetky stávkovky</option></select></label>
+        <label>Výnos od (%)<input type="number" step="any" id="minimum" placeholder="0"></label>
+        <label>Výnos do (%)<input type="number" step="any" id="maximum" placeholder="Bez limitu"></label>
+        <label id="startField">Začiatok<select id="start"><option value="">Kedykoľvek</option><option value="1">Do hodiny</option><option value="6">Do 6 hodín</option><option value="24">Do 24 hodín</option></select></label>
+        <button id="reset">Zrušiť filtre</button>
+      </div>
+      <div id="board"><div id="list"></div><article id="detail" hidden tabindex="-1" aria-labelledby="match"></article></div>
+    </section>
+    <section id="calculator" hidden></section>
+    <section id="tracker" hidden></section>
+  </main>
+</body>
+</html>
