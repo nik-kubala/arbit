@@ -531,6 +531,32 @@ class LatencyUxBrowserE2ETest(unittest.TestCase):
         overflow = page.evaluate("() => document.documentElement.scrollWidth - window.innerWidth")
         self.assertLessEqual(overflow, 1, f"{label}: horizontal overflow {overflow}px")
 
+    def _assert_no_freshness_pill_clipping(self, page, label: str) -> None:
+        clipped = page.evaluate(
+            """() => {
+                const vw = window.innerWidth;
+                const bad = [];
+                for (const card of document.querySelectorAll('.opp')) {
+                    const cr = card.getBoundingClientRect();
+                    for (const el of card.querySelectorAll('[data-fresh-pill], [data-leg-fresh-pill], [data-leg-cell-pill], .leg-fresh-pill')) {
+                        const r = el.getBoundingClientRect();
+                        if (r.width === 0 && r.height === 0) continue;
+                        if (r.right > cr.right - 1 || r.right > vw - 1 || r.left < cr.left) {
+                            bad.push({
+                                card: card.getAttribute('data-opp-key'),
+                                text: (el.textContent || '').trim(),
+                                pillRight: Math.round(r.right),
+                                cardRight: Math.round(cr.right),
+                                vw,
+                            });
+                        }
+                    }
+                }
+                return bad;
+            }"""
+        )
+        self.assertEqual(clipped, [], f"{label}: clipped freshness pills: {clipped}")
+
     def test_four_latency_freshness_scenarios_desktop_and_mobile(self) -> None:
         with tempfile.TemporaryDirectory(prefix="r20-latency-ux-") as td:
             with _latency_ux_server(Path(td)) as origin:
@@ -658,8 +684,10 @@ class LatencyUxBrowserE2ETest(unittest.TestCase):
                             self.assertNotIn("150.34", all_cards_text)
 
                             self._assert_no_horizontal_overflow(page, f"#/arb ({vp_name})")
+                            self._assert_no_freshness_pill_clipping(page, f"#/arb ({vp_name})")
                             if SHOTS_DIR is not None:
                                 SHOTS_DIR.mkdir(parents=True, exist_ok=True)
+                                page.evaluate("() => { const box = document.querySelector('div.arb'); if (box) box.scrollTop = 0; window.scrollTo(0, 0); }")
                                 page.screenshot(path=str(SHOTS_DIR / f"r20-arb-{vp_name}.png"), full_page=False)
 
                             # --- SCENARIO 4: Honest simulation disclaimer stays neatly in Analytics / Shadow Replay ---

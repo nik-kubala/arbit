@@ -659,16 +659,17 @@ main > .arb, div.arb, section.arb { flex: 1; min-height: 0; min-width: 0; overfl
 @media (max-width: 900px) {
   .arb-legs, .arb-legs tbody { display: block; }
   .arb-legs thead { display: none; }
-  .arb-legs tr { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); padding: 8px 10px; gap: 6px; border-top: 1px solid var(--line); }
-  .opp .arb-legs td, .opp .arb-legs td:first-child, .opp .arb-legs td:last-child { padding: 0; border: 0; text-align: left; overflow-wrap: anywhere; }
-  .arb-legs td:nth-child(-n+2) { grid-column: span 2; }
-  .arb-legs td:nth-child(3), .arb-legs td:last-child { grid-column: 1 / -1; }
+  .arb-legs tr { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); padding: 8px 10px; gap: 6px; border-top: 1px solid var(--line); }
+  .opp .arb-legs td, .opp .arb-legs td:first-child, .opp .arb-legs td:last-child { padding: 0; border: 0; text-align: left; overflow-wrap: anywhere; min-width: 0; }
+  .arb-legs td:nth-child(-n+2) { grid-column: span 3; }
+  .arb-legs td:nth-child(3), .arb-legs td:nth-child(7), .arb-legs td:last-child { grid-column: 1 / -1; }
+  .arb-legs td:nth-child(4), .arb-legs td:nth-child(5), .arb-legs td:nth-child(6) { grid-column: span 2; }
   .arb-legs td:nth-child(4)::before { content: "Kurz"; }
   .arb-legs td:nth-child(5)::before { content: "Vklad"; }
   .arb-legs td:nth-child(6)::before { content: "Výplata"; }
   .arb-legs td:nth-child(7)::before { content: "Vek kurzu"; }
   .arb-legs td::before { display: block; color: var(--muted); font: 11px var(--font-sans); }
-  .reference td:nth-child(3), .reference td:nth-child(4) { grid-column: span 2; }
+  .reference td:nth-child(3), .reference td:nth-child(4) { grid-column: span 3; }
   .reference td:nth-child(3)::before { content: "Kurz"; }
   .reference td:nth-child(4)::before { content: "Vklad"; }
   .pending .reference td:nth-child(4)::before, .reference td:nth-child(5)::before { content: none; }
@@ -1136,6 +1137,8 @@ select.sel.an-filter-sel, .pol-form select.sel {
 .pp-leg-fresh { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 @media (max-width: 900px) {
   .opp-fresh-strip { padding: 5px 10px; }
+  .opp-head-tags .tag, .leg-fresh-pill { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+  .leg-age-cell { max-width: 100%; }
 }
 @media (max-width: 760px) {
   .an-head-actions { margin-left: 0; }
