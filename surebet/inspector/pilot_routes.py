@@ -1,0 +1,2191 @@
+"""Authenticated HTTP API boundary for the R21 Micro-Pilot (`/api/pilot/*`).
+
+Strict security invariants:
+- Every `/api/pilot/*` GET and POST endpoint is gated behind the existing
+  BetTracker v2 owner key / session auth (`Authorization: Bearer <64-hex>`
+  verified against the `0600` SHA-256 file on every request), exact `Host`,
+  exact `Origin` (mandatory on POST, optional/exact on GET), zero CORS,
+  and rejection of all `X-Forwarded-*` / `Forwarded` headers.
+- Auth check executes FIRST on every path (before path parameter validation)
+  so unauthenticated probes receive a uniform `403 {"error":"forbidden"}`.
+- Mutating POST endpoints enforce double-auth (in preflight and again right
+  before state mutation or side effects) so mid-request key revocation fails
+  closed with zero writes.
+- Strict bookmaker allowlist: exact canonical `"FortunaSK"` and `"NikeSK"` ONLY.
+- Strict path-traversal & symlink defense-in-depth on `/api/pilot/audits*`
+  and `/api/pilot/audits/{attempt_id}/screenshot/{filename}` (`.png` only,
+  PNG magic verification, `O_NOFOLLOW`, bounded size).
+- Zero secrets, cookies, passwords, tokens, proxy credentials, or raw auth
+  env values are ever returned by any endpoint or written to logs.
+"""
+from __future__ import annotations
+
+import calendar
+import copy
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
+from enum import Enum
+import hashlib
+import hmac
+import json
+import logging
+import math
+import os
+from pathlib import Path
+import re
+import socket
+import stat
+import threading
+import time
+from typing import Any, Callable, Mapping, Protocol, runtime_checkable
+from urllib.parse import parse_qsl, urlsplit
+from zoneinfo import ZoneInfo
+
+from .bettracker_http import _KEY_RE, _load_hash, _parse_json_object
+from .server import validate_operator_origin
+
+BRATISLAVA_TZ = ZoneInfo("Europe/Bratislava")
+
+log = logging.getLogger("surebet.inspector.pilot")
+
+PREFIX = "/api/pilot"
+PREFIX_SLASH = "/api/pilot/"
+
+ALLOWED_BOOKMAKERS: tuple[str, str] = ("FortunaSK", "NikeSK")
+ALLOWED_BOOKMAKER_SET: frozenset[str] = frozenset(ALLOWED_BOOKMAKERS)
+ALLOWED_SESSION_ACTIONS: frozenset[str] = frozenset(("login-start", "login-stop", "check", "logout"))
+
+PILOT_MODES: frozenset[str] = frozenset(("off", "dry_run", "live", "halted"))
+CONFIG_MODES: frozenset[str] = frozenset(("off", "dry_run", "live"))
+MODE_LABELS_SK: dict[str, str] = {
+    "off": "VYPNUTÝ",
+    "dry_run": "DRY-RUN",
+    "live": "AKTÍVNY",
+    "halted": "ZASTAVENÝ CHYBOU",
+}
+_MODE_NORMALIZE_MAP: dict[str, str] = {
+    "off": "off",
+    "dry_run": "dry_run",
+    "dry-run": "dry_run",
+    "live": "live",
+    "active": "live",
+    "halted": "halted",
+}
+
+SESSION_STATUSES: frozenset[str] = frozenset(("logged_in", "logged_out", "needs_attention", "login_in_progress"))
+SESSION_STATUS_LABELS_SK: dict[str, str] = {
+    "logged_in": "Prihlásený",
+    "logged_out": "Odhlásený",
+    "needs_attention": "Vyžaduje kontrolu",
+    "login_in_progress": "Prebieha prihlásenie (VNC)",
+}
+
+AUDIT_STATUS_FILTERS: frozenset[str] = frozenset(
+    (
+        "all",
+        "HEDGED",
+        "STORNO_CONFIRMED",
+        "ABORTED",
+        "MANUAL_INTERVENTION_REQUIRED",
+        "DRY_RUN_COMPLETE",
+        "IN_PROGRESS",
+        "FAILED",
+    )
+)
+AUDIT_MODE_FILTERS: frozenset[str] = frozenset(("all", "ALL", "live", "LIVE", "dry_run", "DRY_RUN"))
+
+HARD_MAX_STAKE_EUR: int = 15
+MIN_STAKE_EUR: int = 2
+HARD_DAILY_LIMIT: int = 3
+DEFAULT_SESSION_CHECK_MAX_AGE_SEC: float = 900.0  # 15 min (safely below ~22 min live idle expiry)
+
+MAX_POST_BYTES: int = 8 * 1024
+MAX_SESSION_POST_BYTES: int = 4 * 1024
+MAX_SCREENSHOT_BYTES: int = 8 * 1024 * 1024
+MAX_TIMELINE_STEPS: int = 500
+MAX_TIMELINE_BYTES: int = 4 * 1024 * 1024
+MAX_ATTEMPT_JSON_BYTES: int = 512 * 1024
+MAX_BRIDGE_RESPONSE_BYTES: int = 64 * 1024
+
+DEFAULT_VNC_PORT: int = 5999
+RESERVED_VNC_PORTS: frozenset[int] = frozenset((5901, 5902, 5903))
+DEFAULT_VNC_IDLE_TIMEOUT_SEC: int = 300
+DEFAULT_SSH_TARGET: str = "proxmox2"
+PNG_MAGIC: bytes = b"\x89PNG\r\n\x1a\n"
+
+_ALLOWED_ERROR_STATUSES: frozenset[int] = frozenset((400, 401, 403, 404, 409, 413, 422, 429, 503))
+_FORWARDED_HEADERS: tuple[str, ...] = ("X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "Forwarded")
+
+_CONFIG_ALLOWED_KEYS: frozenset[str] = frozenset(
+    (
+        "mode",
+        "live_enabled",
+        "dry_run",
+        "max_stake_eur",
+        "allow_unverified_pilot",
+        "acknowledge_halt",
+        "acknowledge_reason",
+    )
+)
+_IMMUTABLE_CAP_KEYS: frozenset[str] = frozenset(
+    ("daily_limit", "hard_max_stake_eur", "allowed_pair", "leg_order", "whole_euro_only")
+)
+_STOP_ALLOWED_KEYS: frozenset[str] = frozenset(("reason",))
+
+_ATTEMPT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{1,127}$")
+_SCREENSHOT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}\.png$")
+_DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
+_SAFE_SSH_CMD_RE = re.compile(
+    r"^ssh\s+(?:-N\s+)?-L\s+(?:127\.0\.0\.1:)?\d{4}:127\.0\.0\.1:\d{4}\s+[A-Za-z0-9._@-]{1,64}$"
+)
+_VNC_BIND_RE = re.compile(r"^127\.0\.0\.1:(\d{4})$")
+_VNC_URL_RE = re.compile(r"^vnc://127\.0\.0\.1:(\d{4})$")
+
+_SECRET_KEY_EXACT: frozenset[str] = frozenset(
+    (
+        "token",
+        "bot_token",
+        "telegram_token",
+        "telegram_bot_token",
+        "chat_id",
+        "telegram_chat_id",
+        "password",
+        "passwd",
+        "vnc_password",
+        "vnc_passwd",
+        "rfbauth",
+        "secret",
+        "bearer",
+        "authorization",
+        "api_key",
+        "apikey",
+        "cookie",
+        "cookies",
+        "set_cookie",
+        "set-cookie",
+        "auth_key",
+        "auth_file",
+        "owner_key",
+        "private_key",
+        "proxy_auth",
+        "proxy_user",
+        "proxy_username",
+        "proxy_pass",
+        "proxy_password",
+        "proxy_url",
+        "session_id",
+        "sessionid",
+        "session_cookie",
+        "session_token",
+        "csrf",
+        "csrf_token",
+        "raw_headers",
+        "headers",
+        "raw_env",
+        "env",
+        "credentials",
+        "creds",
+    )
+)
+_SECRET_KEY_RE = re.compile(
+    r"(?:token|chat_?id|password|passwd|secret|bearer|authorization|api_?key|cookie|private_?key|"
+    r"auth_?key|auth_?file|owner_?key|proxy_(?:auth|user|pass|url)|session_(?:id|cookie|token)|"
+    r"set[-_]?cookie|rfbauth|vnc_?pass|csrf|raw_?headers|raw_?env|credential)",
+    re.IGNORECASE,
+)
+
+_BEARER_BASIC_VAL_RE = re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{4,}(?![A-Za-z0-9._~+/=-])", re.IGNORECASE)
+_JWT_VAL_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])")
+_TG_BOT_URL_RE = re.compile(r"https?://api\.telegram\.org/bot[^\s\"'<>]+", re.IGNORECASE)
+_TG_BOT_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_-])(?:bot)?\d{6,15}:[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])")
+_HEX64_VAL_RE = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{64}(?![0-9a-fA-F])")
+_URL_USERINFO_RE = re.compile(
+    r"(https?|socks5h?|socks4a?|socks5|socks4|ftp|wss?|vnc)://[^\s/@]+@",
+    re.IGNORECASE,
+)
+_COOKIE_HDR_VAL_RE = re.compile(
+    r"(?i)\b(cookie|set-cookie|authorization|proxy-authorization|x-api-key|x-auth-token)\s*:\s*[^\r\n]+"
+)
+_COOKIE_PAIR_VAL_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_-])((?:set-)?cookie)\s*[:=]\s*[^;\r\n]+(?:\s*;\s*[^;\r\n]+)*"
+)
+_SENSITIVE_KV_RE = re.compile(
+    r"(?i)\b(token|password|passwd|secret|cookie|session_?id|api_?key|auth_?key|csrf|access_token)\s*=\s*[^\s&;\"',]+"
+)
+
+_JSON_HEADERS: dict[str, str] = {"Referrer-Policy": "no-referrer"}
+
+
+class PilotApiError(Exception):
+    """Typed HTTP error raised by pilot route handlers or bridges."""
+
+    def __init__(
+        self,
+        status: int,
+        code: str,
+        detail: str | None = None,
+        extra: Mapping[str, Any] | None = None,
+    ) -> None:
+        super().__init__(detail or code)
+        self.status = int(status)
+        self.code = str(code)
+        self.detail = detail
+        self.extra: dict[str, Any] = dict(extra or {})
+
+
+@runtime_checkable
+class PilotService(Protocol):
+    """Duck-typed protocol implemented by `PilotEngine` / `PilotStore`."""
+
+    def get_status(self) -> dict[str, Any]: ...
+
+    def update_config(
+        self,
+        patch: dict[str, Any],
+        *,
+        authorize: Callable[[], None] | None = None,
+    ) -> dict[str, Any]: ...
+
+    def emergency_stop(
+        self,
+        reason: str | None = None,
+        *,
+        authorize: Callable[[], None] | None = None,
+    ) -> dict[str, Any]: ...
+
+    def force_pilot_off(self, reason: str) -> None: ...
+
+    def update_session_state(self, bookmaker: str, session_snapshot: dict[str, Any]) -> None: ...
+
+
+@runtime_checkable
+class PilotSessionBridge(Protocol):
+    """Loopback-only bridge for VNC login start/stop, session check, and logout."""
+
+    def login_start(self, bookmaker: str) -> dict[str, Any]: ...
+
+    def login_stop(self, bookmaker: str) -> dict[str, Any]: ...
+
+    def check(self, bookmaker: str) -> dict[str, Any]: ...
+
+    def logout(self, bookmaker: str) -> dict[str, Any]: ...
+
+
+@runtime_checkable
+class PilotAuditReader(Protocol):
+    """Read-only forensic audit reader protocol."""
+
+    def list_attempts(
+        self,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+        status: str | None = None,
+        mode: str | None = None,
+        date: str | None = None,
+    ) -> dict[str, Any]: ...
+
+    def read_attempt(self, attempt_id: str) -> dict[str, Any] | None: ...
+
+    def read_screenshot_bytes(self, attempt_id: str, filename: str) -> bytes | None: ...
+
+
+# ------------------------------------------------------------------ Helpers: headers, auth & replies
+
+
+def _header_values(headers: Any, name: str) -> list[str]:
+    if headers is None:
+        return []
+    get_all = getattr(headers, "get_all", None)
+    if callable(get_all):
+        vals = get_all(name)
+        return [str(v) for v in vals] if vals else []
+    target = name.lower()
+    out: list[str] = []
+    if isinstance(headers, Mapping):
+        for k, v in headers.items():
+            if str(k).lower() == target and v is not None:
+                if isinstance(v, (list, tuple)):
+                    out.extend(str(item) for item in v)
+                else:
+                    out.append(str(v))
+    return out
+
+
+def _no_forwarded(headers: Any) -> bool:
+    return all(not _header_values(headers, name) for name in _FORWARDED_HEADERS)
+
+
+def _is_authorized(headers: Any, netloc: str, origin: str, auth_file: Path, *, post: bool) -> bool:
+    """Strict BetTracker v2 owner auth + exact Host + Origin + zero X-Forwarded-*."""
+    try:
+        if not _no_forwarded(headers):
+            return False
+        if _header_values(headers, "Host") != [netloc]:
+            return False
+        origins = _header_values(headers, "Origin")
+        if post:
+            if origins != [origin]:
+                return False
+        elif origins not in ([], [origin]):
+            return False
+        auth = _header_values(headers, "Authorization")
+        if len(auth) != 1 or not auth[0].startswith("Bearer "):
+            return False
+        candidate = auth[0][len("Bearer ") :]
+        if not _KEY_RE.fullmatch(candidate):
+            return False
+        expected = _load_hash(auth_file)
+        if expected is None:
+            return False
+        digest = hashlib.sha256(candidate.encode("ascii")).hexdigest()
+        return hmac.compare_digest(digest, expected)
+    except Exception:
+        return False
+
+
+def _json_reply(code: int, payload: Mapping[str, Any]) -> tuple[int, bytes, str, dict[str, str]]:
+    safe = _sanitize_payload(dict(payload)) if code != 403 else {"error": "forbidden"}
+    raw = json.dumps(safe, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    return int(code), raw, "application/json; charset=utf-8", dict(_JSON_HEADERS)
+
+
+def _forbidden_reply() -> tuple[int, bytes, str, dict[str, str]]:
+    return 403, b'{"error":"forbidden"}', "application/json; charset=utf-8", dict(_JSON_HEADERS)
+
+
+def _error_from_exc(exc: Exception) -> tuple[int, bytes, str, dict[str, str]]:
+    if isinstance(exc, PilotApiError):
+        status = exc.status if exc.status in _ALLOWED_ERROR_STATUSES else 503
+        if status == 403:
+            return _forbidden_reply()
+        body: dict[str, Any] = {"error": exc.code}
+        if exc.detail:
+            body["detail"] = _redact_text(str(exc.detail))
+        for k, v in exc.extra.items():
+            if k != "error" and not _is_secret_key(str(k)):
+                body[k] = v
+        return _json_reply(status, body)
+
+    raw_status = getattr(exc, "http_status", None)
+    if raw_status is None:
+        raw_status = getattr(exc, "status", None)
+    raw_code = getattr(exc, "code", None)
+    if isinstance(raw_status, int) and not isinstance(raw_status, bool) and isinstance(raw_code, str) and raw_code:
+        status = raw_status if raw_status in _ALLOWED_ERROR_STATUSES else 503
+        if status == 403:
+            return _forbidden_reply()
+        to_dict = getattr(exc, "to_error_dict", None)
+        if callable(to_dict):
+            raw_body = to_dict()
+            if isinstance(raw_body, Mapping):
+                body = {k: v for k, v in raw_body.items() if not _is_secret_key(str(k))}
+                body.setdefault("error", raw_code)
+                return _json_reply(status, body)
+        body = {"error": raw_code}
+        detail = getattr(exc, "detail", None)
+        if isinstance(detail, str) and detail.strip():
+            body["detail"] = _redact_text(detail.strip())
+        elif str(exc).strip() and str(exc).strip() != raw_code:
+            body["detail"] = _redact_text(str(exc).strip()[:300])
+        extra = getattr(exc, "extra", None)
+        if isinstance(extra, Mapping):
+            for k, v in extra.items():
+                if k != "error" and not _is_secret_key(str(k)):
+                    body[k] = v
+        reasons = getattr(exc, "reasons", None)
+        if isinstance(reasons, (list, tuple)) and reasons and "reasons" not in body:
+            body["reasons"] = list(reasons)
+        return _json_reply(status, body)
+
+    return _json_reply(503, {"error": "unavailable", "detail": "Služba pilota je dočasne nedostupná."})
+
+
+# ------------------------------------------------------------------ Helpers: sanitization
+
+
+_NON_SECRET_FIELD_EXACT: frozenset[str] = frozenset(("cookies_wiped",))
+
+
+def _is_secret_key(key: str) -> bool:
+    low = str(key).strip().lower()
+    if low in _NON_SECRET_FIELD_EXACT:
+        return False
+    return low in _SECRET_KEY_EXACT or bool(_SECRET_KEY_RE.search(low))
+
+
+def _contains_secret_key(obj: Any) -> bool:
+    if isinstance(obj, Mapping):
+        for k, v in obj.items():
+            if _is_secret_key(str(k)) or _contains_secret_key(v):
+                return True
+    elif isinstance(obj, (list, tuple)):
+        for item in obj:
+            if _contains_secret_key(item):
+                return True
+    return False
+
+
+def _redact_text(text: str) -> str:
+    out = _TG_BOT_URL_RE.sub("https://api.telegram.org/bot[REDACTED]", text)
+    out = _COOKIE_HDR_VAL_RE.sub(lambda m: f"{m.group(1)}: [REDACTED]", out)
+    out = _COOKIE_PAIR_VAL_RE.sub(lambda m: f"{m.group(1)}: [REDACTED]", out)
+    out = _URL_USERINFO_RE.sub(lambda m: f"{m.group(1)}://[REDACTED]@", out)
+    out = _BEARER_BASIC_VAL_RE.sub(lambda m: f"{m.group(1)} [REDACTED]", out)
+    out = _JWT_VAL_RE.sub("[REDACTED_JWT]", out)
+    out = _TG_BOT_TOKEN_RE.sub("[REDACTED_TOKEN]", out)
+    out = _HEX64_VAL_RE.sub("[REDACTED_KEY]", out)
+    out = _SENSITIVE_KV_RE.sub(lambda m: f"{m.group(1)}=[REDACTED]", out)
+    return out
+
+
+def _sanitize_url_no_query(url: Any) -> str | None:
+    if not isinstance(url, str) or not url.strip():
+        return None
+    cleaned = _redact_text(url.strip())
+    try:
+        parts = urlsplit(cleaned)
+    except ValueError:
+        return None
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        return None
+    host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
+    port_s = f":{parts.port}" if parts.port is not None else ""
+    return f"{parts.scheme}://{host}{port_s}{parts.path}"
+
+
+def _enum_str(value: Any) -> str:
+    """Safely extract Enum `.value` (Python 3.11+ `(str, Enum)` compatibility)."""
+    if isinstance(value, Enum):
+        value = value.value
+    return "" if value is None else str(value)
+
+
+def _sanitize_payload(obj: Any) -> Any:
+    if isinstance(obj, Enum):
+        return _sanitize_payload(obj.value)
+    if isinstance(obj, Mapping):
+        clean: dict[str, Any] = {}
+        for k, v in obj.items():
+            ks = _enum_str(k)
+            if _is_secret_key(ks):
+                continue
+            if ks == "frame_url":
+                clean[ks] = _sanitize_url_no_query(v)
+            else:
+                clean[ks] = _sanitize_payload(v)
+        return clean
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_payload(item) for item in obj]
+    if isinstance(obj, str):
+        return _redact_text(obj)
+    if isinstance(obj, Decimal):
+        return str(obj) if obj.is_finite() else None
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    return obj
+
+
+# ------------------------------------------------------------------ Helpers: money, time & normalization
+
+
+def _parse_timestamp(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        fval = float(value)
+        return fval if math.isfinite(fval) else None
+    if isinstance(value, str):
+        s = value.strip()
+        if not s:
+            return None
+        try:
+            fval = float(s)
+            return fval if math.isfinite(fval) else None
+        except ValueError:
+            pass
+        try:
+            iso = s[:-1] + "+00:00" if s.endswith("Z") else s
+            dt = datetime.fromisoformat(iso)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+def _parse_balance(raw: Mapping[str, Any]) -> tuple[int | None, str | None, str | None]:
+    """Extract exact `(balance_minor, balance_eur, balance_display)` with zero float drift."""
+    minor: int | None = None
+    for key in ("balance_minor", "balance_cents"):
+        val = raw.get(key)
+        if isinstance(val, int) and not isinstance(val, bool) and abs(val) <= 10**12:
+            minor = val
+            break
+
+    if minor is None and raw.get("balance_eur") is not None:
+        raw_eur = raw.get("balance_eur")
+        if not isinstance(raw_eur, bool) and isinstance(raw_eur, (str, int, Decimal)):
+            try:
+                text = str(raw_eur).strip().replace("€", "").replace("EUR", "").replace(" ", "").replace(",", ".")
+                if len(text) <= 32:
+                    dec = Decimal(text)
+                    if dec.is_finite() and abs(dec) <= Decimal("10000000000"):
+                        scaled = dec * Decimal(100)
+                        if scaled == scaled.to_integral_value():
+                            minor = int(scaled)
+            except (InvalidOperation, ValueError):
+                minor = None
+
+    if minor is None:
+        raw_disp = raw.get("balance_display")
+        if isinstance(raw_disp, str) and raw_disp.strip():
+            # Keep safe sanitized display string only if explicitly provided without numeric value.
+            clean_disp = _redact_text(raw_disp.strip())[:48]
+            return None, None, clean_disp
+        return None, None, None
+
+    sign = "-" if minor < 0 else ""
+    abs_m = abs(minor)
+    eur_str = f"{sign}{abs_m // 100}.{abs_m % 100:02d}"
+    display_raw = raw.get("balance_display")
+    if isinstance(display_raw, str) and display_raw.strip():
+        display = _redact_text(display_raw.strip())[:48]
+    else:
+        display = f"{eur_str} €"
+    return minor, eur_str, display
+
+
+def _validate_vnc_port(port_raw: Any) -> int:
+    if isinstance(port_raw, bool) or not isinstance(port_raw, int):
+        raise PilotApiError(503, "vnc_unsafe_bind", "Neplatný VNC port.")
+    if not (5900 <= port_raw <= 5999) or port_raw in RESERVED_VNC_PORTS:
+        raise PilotApiError(503, "vnc_unsafe_bind", "VNC port je mimo povoleného loopback rozsahu.")
+    return port_raw
+
+
+def normalize_vnc_info(raw: Mapping[str, Any] | None, *, active: bool) -> dict[str, Any]:
+    """Validate and normalize loopback-only VNC connection metadata (NEVER returns passwords)."""
+    src = raw if isinstance(raw, Mapping) else {}
+    ports_seen: list[int] = []
+    for pkey in ("port", "vnc_port"):
+        if src.get(pkey) is not None:
+            raw_p = src[pkey]
+            if isinstance(raw_p, str) and raw_p.strip().isdigit():
+                raw_p = int(raw_p.strip())
+            ports_seen.append(_validate_vnc_port(raw_p))
+    for bkey in ("bind", "vnc_bind"):
+        if src.get(bkey) is not None:
+            bind_s = _enum_str(src[bkey]).strip()
+            m = _VNC_BIND_RE.fullmatch(bind_s)
+            if not m:
+                raise PilotApiError(503, "vnc_unsafe_bind", "VNC musí počúvať výhradne na 127.0.0.1.")
+            ports_seen.append(_validate_vnc_port(int(m.group(1))))
+    if src.get("vnc_url") is not None:
+        url_s = _enum_str(src["vnc_url"]).strip()
+        m = _VNC_URL_RE.fullmatch(url_s)
+        if not m:
+            raise PilotApiError(503, "vnc_unsafe_bind", "VNC URL musí smerovať výhradne na 127.0.0.1.")
+        ports_seen.append(_validate_vnc_port(int(m.group(1))))
+    if len(set(ports_seen)) > 1:
+        raise PilotApiError(503, "vnc_unsafe_bind", "Nekonzistentný VNC port v odpovedi helpera.")
+    port = ports_seen[0] if ports_seen else DEFAULT_VNC_PORT
+
+    idle_raw = src.get("idle_timeout_sec", DEFAULT_VNC_IDLE_TIMEOUT_SEC)
+    idle_sec = (
+        idle_raw
+        if isinstance(idle_raw, int) and not isinstance(idle_raw, bool) and 30 <= idle_raw <= 1800
+        else DEFAULT_VNC_IDLE_TIMEOUT_SEC
+    )
+    started_at = (
+        _parse_timestamp(src.get("started_at"))
+        or _parse_timestamp(src.get("started_at_utc"))
+        if active
+        else None
+    )
+
+    default_ssh = f"ssh -N -L 127.0.0.1:{port}:127.0.0.1:{port} {DEFAULT_SSH_TARGET}"
+    raw_ssh = src.get("ssh_tunnel_cmd") if src.get("ssh_tunnel_cmd") is not None else src.get("ssh_tunnel")
+    ssh_cmd = raw_ssh.strip() if isinstance(raw_ssh, str) and _SAFE_SSH_CMD_RE.fullmatch(raw_ssh.strip()) else default_ssh
+
+    return {
+        "active": bool(active),
+        "bind": f"127.0.0.1:{port}",
+        "port": port,
+        "vnc_url": f"vnc://127.0.0.1:{port}" if active else None,
+        "ssh_tunnel_cmd": ssh_cmd if active else None,
+        "started_at": started_at,
+        "idle_timeout_sec": idle_sec,
+    }
+
+
+def _default_session_obj(bookmaker: str) -> dict[str, Any]:
+    return {
+        "bookmaker": bookmaker,
+        "status": "logged_out",
+        "status_label_sk": SESSION_STATUS_LABELS_SK["logged_out"],
+        "logged_in": False,
+        "needs_attention": False,
+        "attention_reason": None,
+        "balance_minor": None,
+        "balance_eur": None,
+        "balance_display": None,
+        "currency": "EUR",
+        "last_checked_at": None,
+        "last_login_at": None,
+        "login_active": False,
+        "vnc": normalize_vnc_info(None, active=False),
+    }
+
+
+def normalize_check_session_payload(
+    bookmaker: str,
+    raw: Mapping[str, Any],
+    *,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """Normalize `check-session` CLI (`surebet.phase_b.check_session.v1`) or adapter health result fail-closed."""
+    if bookmaker not in ALLOWED_BOOKMAKER_SET:
+        raise PilotApiError(400, "invalid_bookmaker", extra={"allowed": list(ALLOWED_BOOKMAKERS)})
+    ts_now = time.time() if now_ts is None else float(now_ts)
+    checked_at = _parse_timestamp(raw.get("checked_at")) or _parse_timestamp(raw.get("last_checked_at")) or ts_now
+    last_login_at = _parse_timestamp(raw.get("last_login_at"))
+
+    perms_ok = raw.get("permissions_ok")
+    if perms_ok is None:
+        perms_ok = raw.get("perms_ok")
+    profile_exists = raw.get("profile_exists")
+    healthy_flag = raw.get("healthy")
+    vnc_active = bool(raw.get("vnc_login_active") or raw.get("login_active"))
+    active_lock = bool(raw.get("active_browser_lock"))
+    gate_blocked = bool(raw.get("gate_blocked"))
+    guest_detected = bool(raw.get("guest_detected") or raw.get("session_expired"))
+    gate_kind = _enum_str(raw.get("gate_kind")).strip()
+    reason = raw.get("reason") or raw.get("attention_reason")
+    raw_status = _enum_str(raw.get("status") if raw.get("status") is not None else raw.get("session_state")).strip()
+    raw_status_low = raw_status.lower()
+    raw_logged_in = raw.get("logged_in")
+
+    attention_statuses = {
+        "needs_attention",
+        "challenge_2fa",
+        "captcha",
+        "waf_blocked",
+        "maintenance",
+        "geo_block",
+        "http_blocked",
+        "unknown",
+        "error",
+        "unhealthy",
+    }
+    logged_out_statuses = {"logged_out", "guest", "expired", "session_expired", "anonymous"}
+    healthy_statuses = {"logged_in", "healthy", "ok"}
+
+    attention_reason: str | None = None
+    if vnc_active:
+        status = "login_in_progress"
+        logged_in = False
+        needs_attention = False
+    elif profile_exists is False:
+        status = "logged_out"
+        logged_in = False
+        needs_attention = False
+    elif perms_ok is False:
+        status = "needs_attention"
+        logged_in = False
+        needs_attention = True
+        attention_reason = _redact_text(str(reason or "profile_permissions_invalid"))[:256]
+    elif active_lock:
+        status = "needs_attention"
+        logged_in = False
+        needs_attention = True
+        attention_reason = _redact_text(_enum_str(reason) or "active_browser_lock")[:256]
+    elif gate_blocked or (gate_kind and gate_kind.lower() not in ("none", "ok")) or raw_status_low in attention_statuses:
+        status = "needs_attention"
+        logged_in = False
+        needs_attention = True
+        attention_reason = _redact_text(str(reason or gate_kind or raw_status or "session_needs_attention"))[:256]
+    elif guest_detected or raw_status_low in logged_out_statuses:
+        status = "logged_out"
+        logged_in = False
+        needs_attention = False
+    elif healthy_flag is False:
+        status = "needs_attention"
+        logged_in = False
+        needs_attention = True
+        attention_reason = _redact_text(str(reason or raw_status or "session_unhealthy"))[:256]
+    elif (
+        raw_logged_in is True
+        and profile_exists is not False
+        and healthy_flag is not False
+        and not active_lock
+        and (not raw_status_low or raw_status_low in healthy_statuses)
+    ):
+        status = "logged_in"
+        logged_in = True
+        needs_attention = False
+        if last_login_at is None:
+            last_login_at = checked_at
+    else:
+        status = "logged_out"
+        logged_in = False
+        needs_attention = False
+
+    if logged_in:
+        bal_minor, bal_eur, bal_display = _parse_balance(raw)
+    else:
+        bal_minor, bal_eur, bal_display = None, None, None
+
+    vnc_obj = normalize_vnc_info(raw.get("vnc") if isinstance(raw.get("vnc"), Mapping) else None, active=vnc_active)
+    return {
+        "bookmaker": bookmaker,
+        "status": status,
+        "status_label_sk": SESSION_STATUS_LABELS_SK[status],
+        "logged_in": logged_in,
+        "needs_attention": needs_attention,
+        "attention_reason": attention_reason,
+        "balance_minor": bal_minor,
+        "balance_eur": bal_eur,
+        "balance_display": bal_display,
+        "currency": "EUR",
+        "last_checked_at": checked_at,
+        "last_login_at": last_login_at if logged_in else None,
+        "login_active": vnc_active,
+        "vnc": vnc_obj,
+    }
+
+
+def normalize_logout_payload(
+    bookmaker: str,
+    raw: Mapping[str, Any],
+    *,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """Normalize `logout-profile` CLI (`surebet.phase_b.logout_profile.v1`) response fail-closed."""
+    if bookmaker not in ALLOWED_BOOKMAKER_SET:
+        raise PilotApiError(400, "invalid_bookmaker", extra={"allowed": list(ALLOWED_BOOKMAKERS)})
+    exit_code = raw.get("exit_code")
+    raw_err_code = raw.get("error_code")
+    err_code = _enum_str(raw.get("error")).strip().lower()
+    if (
+        exit_code in (14, 15)
+        or raw_err_code in (14, 15, "14", "15", "profile_locked")
+        or err_code in ("profile_locked", "active_lock", "busy")
+    ):
+        raw_detail = raw.get("detail") or raw.get("reason")
+        detail = (
+            _redact_text(_enum_str(raw_detail).strip())[:256]
+            if raw_detail
+            else f"Profil {bookmaker} je momentálne zamknutý aktívnym procesom."
+        )
+        raise PilotApiError(409, "profile_locked", detail)
+    status = _enum_str(raw.get("status")).strip().lower()
+    if raw.get("ok") is False or (status and status not in ("logged_out", "already_clean", "ok")):
+        detail = _redact_text(str(raw.get("detail") or raw.get("reason") or "Odhlásenie zlyhalo."))[:256]
+        raise PilotApiError(503, err_code or "logout_failed", detail)
+    ts_now = time.time() if now_ts is None else float(now_ts)
+    sess = _default_session_obj(bookmaker)
+    sess["last_checked_at"] = ts_now
+    sess["detail"] = "logout"
+    return sess
+
+
+def _normalize_session_snapshot(bookmaker: str, raw: Any) -> dict[str, Any]:
+    base = _default_session_obj(bookmaker)
+    if not isinstance(raw, Mapping):
+        return base
+    status_raw = _enum_str(raw.get("status")).strip().lower()
+    if status_raw in SESSION_STATUSES:
+        status = status_raw
+    elif raw.get("login_active"):
+        status = "login_in_progress"
+    elif raw.get("needs_attention"):
+        status = "needs_attention"
+    elif raw.get("logged_in") is True:
+        status = "logged_in"
+    else:
+        status = "logged_out"
+
+    login_active = status == "login_in_progress" or bool(raw.get("login_active"))
+    logged_in = status == "logged_in" and not login_active and bool(raw.get("logged_in", True))
+    needs_attention = status == "needs_attention" or bool(raw.get("needs_attention"))
+    if needs_attention:
+        status = "needs_attention"
+        logged_in = False
+    elif login_active:
+        status = "login_in_progress"
+        logged_in = False
+
+    bal_minor, bal_eur, bal_display = _parse_balance(raw) if logged_in else (None, None, None)
+    try:
+        vnc = normalize_vnc_info(raw.get("vnc") if isinstance(raw.get("vnc"), Mapping) else None, active=login_active)
+    except PilotApiError:
+        vnc = normalize_vnc_info(None, active=False)
+
+    attn = raw.get("attention_reason")
+    base.update(
+        {
+            "status": status,
+            "status_label_sk": SESSION_STATUS_LABELS_SK[status],
+            "logged_in": logged_in,
+            "needs_attention": needs_attention,
+            "attention_reason": _redact_text(str(attn))[:256] if isinstance(attn, str) and attn.strip() else None,
+            "balance_minor": bal_minor,
+            "balance_eur": bal_eur,
+            "balance_display": bal_display,
+            "currency": "EUR",
+            "last_checked_at": _parse_timestamp(raw.get("last_checked_at")),
+            "last_login_at": _parse_timestamp(raw.get("last_login_at")),
+            "login_active": login_active,
+            "vnc": vnc,
+        }
+    )
+    return base
+
+
+def _normalize_status_response(
+    raw: Mapping[str, Any],
+    *,
+    audit_count: int | None = None,
+    session_max_age_sec: float = DEFAULT_SESSION_CHECK_MAX_AGE_SEC,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    now_val = float(now_ts) if now_ts is not None else (_parse_timestamp(raw.get("now")) or time.time())
+    halted = bool(raw.get("halted", False))
+    live_enabled = False if halted else bool(raw.get("live_enabled", False))
+    dry_run = False if (halted or live_enabled) else bool(raw.get("dry_run", False))
+    master_env_live = bool(raw.get("master_env_live_allowed", False))
+    if live_enabled and not master_env_live:
+        live_enabled = False
+
+    raw_mode = _enum_str(raw.get("mode")).strip().lower()
+    if halted:
+        mode = "halted"
+    elif live_enabled:
+        mode = "live"
+    elif dry_run:
+        mode = "dry_run"
+    else:
+        mode = _MODE_NORMALIZE_MAP.get(raw_mode, "off")
+        if mode == "live" and not (live_enabled and master_env_live):
+            mode = "off"
+        if mode == "halted" and not halted:
+            mode = "off"
+
+    raw_sessions = raw.get("sessions") if isinstance(raw.get("sessions"), Mapping) else {}
+    sessions = {bk: _normalize_session_snapshot(bk, raw_sessions.get(bk)) for bk in ALLOWED_BOOKMAKERS}
+    max_age = float(session_max_age_sec)
+    stale_books: list[str] = []
+    for bk in ALLOWED_BOOKMAKERS:
+        sess = sessions[bk]
+        lca = sess.get("last_checked_at")
+        if isinstance(lca, (int, float)) and math.isfinite(lca):
+            age_sec = round(now_val - float(lca), 1)
+        else:
+            age_sec = None
+        is_stale = bool(
+            sess["logged_in"]
+            and (age_sec is None or age_sec > max_age or age_sec < -60.0)
+        )
+        sess["session_age_sec"] = age_sec
+        sess["session_stale"] = is_stale
+        if is_stale:
+            stale_books.append(bk)
+
+    vnc_active_bk = raw.get("vnc_active_bookmaker")
+    if vnc_active_bk not in ALLOWED_BOOKMAKER_SET:
+        vnc_active_bk = next((bk for bk in ALLOWED_BOOKMAKERS if sessions[bk]["login_active"]), None)
+
+    today_count_raw = raw.get("today_count", 0)
+    today_count = (
+        today_count_raw
+        if isinstance(today_count_raw, int) and not isinstance(today_count_raw, bool) and today_count_raw >= 0
+        else 0
+    )
+    max_stake_raw = raw.get("max_stake_eur", HARD_MAX_STAKE_EUR)
+    max_stake_eur = (
+        max_stake_raw
+        if isinstance(max_stake_raw, int)
+        and not isinstance(max_stake_raw, bool)
+        and MIN_STAKE_EUR <= max_stake_raw <= HARD_MAX_STAKE_EUR
+        else HARD_MAX_STAKE_EUR
+    )
+
+    blockers: list[str] = []
+    if not master_env_live:
+        blockers.append("master_env_disabled")
+    if halted:
+        blockers.append("halted")
+    if vnc_active_bk is not None:
+        blockers.append("vnc_login_active")
+    for bk in ALLOWED_BOOKMAKERS:
+        if not sessions[bk]["logged_in"]:
+            blockers.append(f"session_{bk}_not_logged_in")
+        elif bk in stale_books:
+            blockers.append(f"session_{bk}_stale")
+    if today_count >= HARD_DAILY_LIMIT:
+        blockers.append("daily_limit_reached")
+
+    if isinstance(raw.get("enable_live_blockers"), list):
+        for item in raw["enable_live_blockers"]:
+            if isinstance(item, str) and item and item not in blockers:
+                blockers.append(item)
+
+    can_enable_live = not blockers
+
+    raw_recent = raw.get("recent_audit_count")
+    raw_recent_int = (
+        raw_recent if isinstance(raw_recent, int) and not isinstance(raw_recent, bool) and raw_recent >= 0 else 0
+    )
+    recent_audits = audit_count if isinstance(audit_count, int) and audit_count >= 0 else raw_recent_int
+
+    out = {
+        "schema": "surebet.pilot.status.v1",
+        "now": now_val,
+        "mode": mode,
+        "mode_label_sk": MODE_LABELS_SK[mode],
+        "live_enabled": live_enabled,
+        "dry_run": dry_run,
+        "master_env_live_allowed": master_env_live,
+        "allow_unverified_pilot": bool(raw.get("allow_unverified_pilot", False)),
+        "halted": halted,
+        "halted_code": _enum_str(raw["halted_code"]) if raw.get("halted_code") else None,
+        "halted_reason": _redact_text(str(raw["halted_reason"]))[:256] if raw.get("halted_reason") else None,
+        "halted_at": _parse_timestamp(raw.get("halted_at")),
+        "halted_attempt_id": str(raw["halted_attempt_id"]) if raw.get("halted_attempt_id") else None,
+        "active_attempt_id": str(raw["active_attempt_id"]) if raw.get("active_attempt_id") else None,
+        "allowed_pair": list(ALLOWED_BOOKMAKERS),
+        "leg_order": list(ALLOWED_BOOKMAKERS),
+        "timezone": "Europe/Bratislava",
+        "today_date": str(
+            raw.get("today_date") or datetime.fromtimestamp(now_val, tz=BRATISLAVA_TZ).strftime("%Y-%m-%d")
+        ),
+        "today_count": today_count,
+        "daily_limit": HARD_DAILY_LIMIT,
+        "max_stake_eur": max_stake_eur,
+        "hard_max_stake_eur": HARD_MAX_STAKE_EUR,
+        "whole_euro_only": True,
+        "can_enable_live": can_enable_live,
+        "enable_live_blockers": blockers,
+        "vnc_active_bookmaker": vnc_active_bk,
+        "sessions": sessions,
+        "recent_audit_count": recent_audits,
+    }
+    for opt_int_key in ("today_dry_run_count", "today_storno_count"):
+        opt_val = raw.get(opt_int_key)
+        if isinstance(opt_val, int) and not isinstance(opt_val, bool) and opt_val >= 0:
+            out[opt_int_key] = opt_val
+    return out
+
+
+# ------------------------------------------------------------------ Loopback Session Bridges
+
+
+class UnconfiguredSessionBridge:
+    """Fail-closed default session bridge when no loopback VNC helper socket is configured."""
+
+    def login_start(self, bookmaker: str) -> dict[str, Any]:
+        raise PilotApiError(503, "vnc_helper_unavailable", "VNC prihlasovací helper nie je nakonfigurovaný.")
+
+    def login_stop(self, bookmaker: str) -> dict[str, Any]:
+        raise PilotApiError(503, "vnc_helper_unavailable", "VNC prihlasovací helper nie je nakonfigurovaný.")
+
+    def check(self, bookmaker: str) -> dict[str, Any]:
+        raise PilotApiError(503, "vnc_helper_unavailable", "Helper na kontrolu relácie nie je nakonfigurovaný.")
+
+    def logout(self, bookmaker: str) -> dict[str, Any]:
+        raise PilotApiError(503, "vnc_helper_unavailable", "Helper na odhlásenie nie je nakonfigurovaný.")
+
+
+class UnixSocketSessionBridge:
+    """Loopback-only `AF_UNIX` broker client for `vnc-login-profile` / `check-session` / `logout-profile`.
+
+    Mirrors `collection_routes.py`: unprivileged Inspector never invokes `sudo` or
+    shells out directly; it sends strictly allowlisted `{action, bookmaker}` JSON
+    lines to the local broker socket and validates every response field fail-closed.
+    """
+
+    def __init__(self, socket_path: str | os.PathLike[str], *, timeout_sec: float = 30.0) -> None:
+        self._path = str(socket_path)
+        self._timeout = float(timeout_sec)
+
+    def _call(self, action: str, bookmaker: str, *, extra: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        if action not in ALLOWED_SESSION_ACTIONS:
+            raise PilotApiError(400, "invalid_request", "Nepovolená akcia relácie.")
+        if bookmaker not in ALLOWED_BOOKMAKER_SET:
+            raise PilotApiError(400, "invalid_bookmaker", extra={"allowed": list(ALLOWED_BOOKMAKERS)})
+        payload_obj: dict[str, Any] = {"action": action, "bookmaker": bookmaker}
+        if extra:
+            for k, v in extra.items():
+                if k not in payload_obj and not _is_secret_key(str(k)):
+                    payload_obj[k] = v
+        wire = json.dumps(payload_obj, separators=(",", ":")).encode("utf-8") + b"\n"
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                client.settimeout(2.0)
+                client.connect(self._path)
+                client.sendall(wire)
+                client.settimeout(self._timeout)
+                with client.makefile("rb") as reader:
+                    reply = reader.readline(MAX_BRIDGE_RESPONSE_BYTES + 1)
+        except OSError:
+            raise PilotApiError(
+                503,
+                "vnc_helper_unavailable",
+                "Lokálny VNC/session helper nie je dostupný.",
+            ) from None
+        if not reply or len(reply) > MAX_BRIDGE_RESPONSE_BYTES or not reply.endswith(b"\n"):
+            raise PilotApiError(503, "vnc_helper_unavailable", "Neplatná odpoveď lokálneho helpera.")
+        try:
+            parsed = json.loads(reply.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            raise PilotApiError(503, "vnc_helper_unavailable", "Neplatný JSON z lokálneho helpera.") from None
+        if not isinstance(parsed, dict):
+            raise PilotApiError(503, "vnc_helper_unavailable", "Neplatná štruktúra odpovede helpera.")
+        status = parsed.get("http_status")
+        if isinstance(status, int) and not isinstance(status, bool) and status != 200:
+            code = str(parsed.get("error") or "vnc_helper_error")
+            detail = _redact_text(str(parsed.get("detail") or parsed.get("reason") or ""))[:256] or None
+            extra = {k: v for k, v in parsed.items() if k in ("active_bookmaker", "reasons") and not _is_secret_key(k)}
+            raise PilotApiError(status if status in _ALLOWED_ERROR_STATUSES else 503, code, detail, extra)
+        return _sanitize_payload(parsed)
+
+    def login_start(self, bookmaker: str) -> dict[str, Any]:
+        return self._call("login-start", bookmaker)
+
+    def login_stop(self, bookmaker: str) -> dict[str, Any]:
+        return self._call("login-stop", bookmaker)
+
+    def check(self, bookmaker: str) -> dict[str, Any]:
+        return self._call("check", bookmaker, extra={"mode": "probe"})
+
+    def logout(self, bookmaker: str) -> dict[str, Any]:
+        return self._call("logout", bookmaker)
+
+
+# ------------------------------------------------------------------ Hardened Filesystem Audit Reader
+
+
+def _has_unsafe_path_chars(raw_path: str) -> bool:
+    if not isinstance(raw_path, str) or not raw_path:
+        return True
+    if "%" in raw_path or "\\" in raw_path or ".." in raw_path or "//" in raw_path:
+        return True
+    return any(ord(c) < 32 or ord(c) == 127 for c in raw_path)
+
+
+def _validate_attempt_id(attempt_id: str) -> str:
+    if not isinstance(attempt_id, str) or not _ATTEMPT_ID_RE.fullmatch(attempt_id):
+        raise PilotApiError(400, "invalid_request", "Neplatný identifikátor auditu.")
+    return attempt_id
+
+
+def _validate_screenshot_name(filename: str) -> str:
+    if not isinstance(filename, str) or not _SCREENSHOT_NAME_RE.fullmatch(filename):
+        raise PilotApiError(400, "invalid_request", "Neplatný názov snímky.")
+    return filename
+
+
+def _open_regular_nofollow(path: Path, max_bytes: int) -> bytes | None:
+    """Read a bounded regular file strictly without following symlinks on the leaf."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            return None
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            buf = os.read(fd, min(65536, max_bytes - total + 1))
+            if not buf:
+                break
+            total += len(buf)
+            if total > max_bytes:
+                return None
+            chunks.append(buf)
+        return b"".join(chunks)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _normalize_click_xy(raw: Any) -> dict[str, int] | None:
+    if isinstance(raw, Mapping):
+        x, y = raw.get("x"), raw.get("y")
+        if (
+            isinstance(x, (int, float))
+            and not isinstance(x, bool)
+            and math.isfinite(x)
+            and isinstance(y, (int, float))
+            and not isinstance(y, bool)
+            and math.isfinite(y)
+        ):
+            return {"x": int(round(x)), "y": int(round(y))}
+        return None
+    if isinstance(raw, (list, tuple)) and len(raw) == 2:
+        x, y = raw[0], raw[1]
+        if (
+            isinstance(x, (int, float))
+            and not isinstance(x, bool)
+            and math.isfinite(x)
+            and isinstance(y, (int, float))
+            and not isinstance(y, bool)
+            and math.isfinite(y)
+        ):
+            return {"x": int(round(x)), "y": int(round(y))}
+    return None
+
+
+def _safe_screenshot_ref(attempt_id: str, raw_name: Any) -> tuple[str | None, str | None]:
+    if not isinstance(raw_name, str) or not _SCREENSHOT_NAME_RE.fullmatch(raw_name.strip()):
+        return None, None
+    clean = raw_name.strip()
+    return clean, f"/api/pilot/audits/{attempt_id}/screenshot/{clean}"
+
+
+def _normalize_timeline_row(attempt_id: str, row: Mapping[str, Any], fallback_seq: int) -> dict[str, Any]:
+    clean = _sanitize_payload(dict(row))
+    seq_raw = clean.get("step_seq", clean.get("seq", fallback_seq))
+    step_seq = seq_raw if isinstance(seq_raw, int) and not isinstance(seq_raw, bool) and seq_raw >= 1 else fallback_seq
+
+    before_name, before_url = _safe_screenshot_ref(attempt_id, clean.get("before_screenshot"))
+    after_name, after_url = _safe_screenshot_ref(attempt_id, clean.get("after_screenshot"))
+    marked_name, marked_url = _safe_screenshot_ref(attempt_id, clean.get("marked_screenshot"))
+
+    dom_raw = clean.get("dom_snapshot")
+    dom_name = (
+        dom_raw.strip()
+        if isinstance(dom_raw, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}\.html", dom_raw.strip())
+        else None
+    )
+
+    ts_utc_raw = clean.get("ts_utc")
+    if isinstance(ts_utc_raw, (int, float)) and not isinstance(ts_utc_raw, bool) and math.isfinite(ts_utc_raw):
+        ts_utc_out: str | None = (
+            datetime.fromtimestamp(float(ts_utc_raw), tz=timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        )
+    elif ts_utc_raw is not None:
+        ts_utc_out = _enum_str(ts_utc_raw)
+    elif (ts_fallback := _parse_timestamp(clean.get("ts"))) is not None:
+        ts_utc_out = (
+            datetime.fromtimestamp(ts_fallback, tz=timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        )
+    else:
+        ts_utc_out = None
+
+    out: dict[str, Any] = {
+        "step_seq": step_seq,
+        "ts_utc": ts_utc_out,
+        "elapsed_ms": (
+            clean["elapsed_ms"]
+            if isinstance(clean.get("elapsed_ms"), int) and not isinstance(clean.get("elapsed_ms"), bool)
+            else None
+        ),
+        "bookmaker": clean.get("bookmaker") if clean.get("bookmaker") in ALLOWED_BOOKMAKER_SET else None,
+        "leg": clean.get("leg") if clean.get("leg") in ("LEG1", "LEG2", "STORNO") else None,
+        "state": str(clean["state"]) if clean.get("state") is not None else None,
+        "action": str(clean.get("action") or clean.get("step") or ""),
+        "selector": str(clean["selector"])[:256] if isinstance(clean.get("selector"), str) else None,
+        "frame_url": clean.get("frame_url"),
+        "element_text": str(clean["element_text"])[:256] if isinstance(clean.get("element_text"), str) else None,
+        "click_xy": _normalize_click_xy(clean.get("click_xy")),
+        "expected_odds": str(clean["expected_odds"]) if clean.get("expected_odds") is not None else None,
+        "observed_odds": str(clean["observed_odds"]) if clean.get("observed_odds") is not None else None,
+        "stake_eur": (
+            clean["stake_eur"]
+            if isinstance(clean.get("stake_eur"), int) and not isinstance(clean.get("stake_eur"), bool)
+            else None
+        ),
+        "ticket_id": str(clean["ticket_id"])[:128] if clean.get("ticket_id") is not None else None,
+        "outcome": str(clean["outcome"]) if clean.get("outcome") is not None else None,
+        "error_code": str(clean["error_code"]) if clean.get("error_code") is not None else None,
+        "error": str(clean["error"])[:512] if clean.get("error") is not None else None,
+        "before_screenshot": before_name,
+        "after_screenshot": after_name,
+        "marked_screenshot": marked_name,
+        "before_screenshot_url": before_url,
+        "after_screenshot_url": after_url,
+        "marked_screenshot_url": marked_url,
+        "dom_snapshot": dom_name,
+        "meta": clean["meta"] if isinstance(clean.get("meta"), Mapping) else {},
+    }
+    return _sanitize_payload(out)
+
+
+def _normalize_attempt_summary(attempt_id: str, raw: Mapping[str, Any]) -> dict[str, Any]:
+    clean = _sanitize_payload(dict(raw))
+    clean["attempt_id"] = attempt_id
+    for ts_key, utc_alias in (("started_at", "started_at_utc"), ("finished_at", "finished_at_utc")):
+        raw_ts = clean.get(ts_key)
+        if raw_ts is None and clean.get(utc_alias) is not None:
+            raw_ts = clean.get(utc_alias)
+        parsed = _parse_timestamp(raw_ts)
+        if parsed is not None:
+            clean[ts_key] = parsed
+    return clean
+
+
+class FilesystemAuditReader:
+    """Hardened read-only forensic audit directory reader (zero symlink traversal, PNG-only)."""
+
+    def __init__(self, audit_root: str | os.PathLike[str]) -> None:
+        self._root = Path(audit_root)
+
+    def _safe_root(self) -> Path | None:
+        try:
+            st = os.lstat(str(self._root))
+        except OSError:
+            return None
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            return None
+        try:
+            return self._root.resolve(strict=True)
+        except OSError:
+            return None
+
+    def _safe_attempt_dir(self, attempt_id: str) -> Path | None:
+        aid = _validate_attempt_id(attempt_id)
+        root = self._safe_root()
+        if root is None:
+            return None
+        cand = root / aid
+        try:
+            st = os.lstat(str(cand))
+        except OSError:
+            return None
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            return None
+        try:
+            resolved = cand.resolve(strict=True)
+        except OSError:
+            return None
+        if resolved.parent != root or resolved.name != aid:
+            return None
+        return resolved
+
+    def _list_png_names(self, attempt_dir: Path) -> list[str]:
+        names: list[str] = []
+        try:
+            with os.scandir(attempt_dir) as it:
+                for entry in it:
+                    if not _SCREENSHOT_NAME_RE.fullmatch(entry.name):
+                        continue
+                    try:
+                        if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                            continue
+                    except OSError:
+                        continue
+                    names.append(entry.name)
+        except OSError:
+            return []
+        names.sort()
+        return names
+
+    def _read_summary(self, attempt_dir: Path) -> dict[str, Any] | None:
+        raw = _open_regular_nofollow(attempt_dir / "attempt.json", MAX_ATTEMPT_JSON_BYTES)
+        if raw is None:
+            return None
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return None
+        if not isinstance(parsed, dict):
+            return None
+        summary = _normalize_attempt_summary(attempt_dir.name, parsed)
+        if "screenshot_count" not in summary:
+            summary["screenshot_count"] = len(self._list_png_names(attempt_dir))
+        return summary
+
+    def count_attempts(self) -> int:
+        root = self._safe_root()
+        if root is None:
+            return 0
+        count = 0
+        try:
+            with os.scandir(root) as it:
+                for entry in it:
+                    if not _ATTEMPT_ID_RE.fullmatch(entry.name):
+                        continue
+                    try:
+                        if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                            continue
+                    except OSError:
+                        continue
+                    count += 1
+        except OSError:
+            return 0
+        return count
+
+    def list_attempts(
+        self,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+        status: str | None = None,
+        mode: str | None = None,
+        date: str | None = None,
+    ) -> dict[str, Any]:
+        root = self._safe_root()
+        if root is None:
+            return {
+                "schema": "surebet.pilot.audits.list.v1",
+                "total": 0,
+                "limit": limit,
+                "offset": offset,
+                "items": [],
+            }
+        items: list[dict[str, Any]] = []
+        try:
+            with os.scandir(root) as it:
+                for entry in it:
+                    if not _ATTEMPT_ID_RE.fullmatch(entry.name):
+                        continue
+                    try:
+                        if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                            continue
+                    except OSError:
+                        continue
+                    adir = root / entry.name
+                    summary = self._read_summary(adir)
+                    if summary is None:
+                        continue
+                    if status and status != "all" and str(summary.get("status") or "") != status:
+                        continue
+                    if mode and mode.lower() != "all" and str(summary.get("mode") or "").upper() != mode.upper():
+                        continue
+                    if date and str(summary.get("date_bratislava") or "") != date:
+                        continue
+                    items.append(summary)
+        except OSError:
+            items = []
+
+        items.sort(
+            key=lambda x: (
+                _parse_timestamp(x.get("started_at")) or 0.0,
+                str(x.get("attempt_id") or ""),
+            ),
+            reverse=True,
+        )
+        total = len(items)
+        page = items[offset : offset + limit]
+        return {
+            "schema": "surebet.pilot.audits.list.v1",
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "items": page,
+        }
+
+    def read_attempt(self, attempt_id: str) -> dict[str, Any] | None:
+        adir = self._safe_attempt_dir(attempt_id)
+        if adir is None:
+            return None
+        summary = self._read_summary(adir)
+        if summary is None:
+            return None
+        screenshots = self._list_png_names(adir)
+        timeline: list[dict[str, Any]] = []
+        truncated = False
+        raw_tl = _open_regular_nofollow(adir / "timeline.jsonl", MAX_TIMELINE_BYTES)
+        if raw_tl is not None:
+            for idx, line in enumerate(raw_tl.splitlines(), start=1):
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                if len(timeline) >= MAX_TIMELINE_STEPS:
+                    truncated = True
+                    break
+                try:
+                    row = json.loads(stripped.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError):
+                    continue
+                if isinstance(row, dict):
+                    timeline.append(_normalize_timeline_row(adir.name, row, idx))
+        if "step_count" not in summary:
+            summary["step_count"] = len(timeline)
+        summary["screenshot_count"] = len(screenshots)
+        return {
+            "schema": "surebet.pilot.audit.detail.v1",
+            "attempt_id": adir.name,
+            "summary": summary,
+            "screenshots": screenshots,
+            "timeline_truncated": truncated,
+            "timeline": timeline,
+        }
+
+    def read_screenshot_bytes(self, attempt_id: str, filename: str) -> bytes | None:
+        fname = _validate_screenshot_name(filename)
+        adir = self._safe_attempt_dir(attempt_id)
+        if adir is None:
+            return None
+        target = adir / fname
+        try:
+            st = os.lstat(str(target))
+        except OSError:
+            return None
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            return None
+        try:
+            resolved = target.resolve(strict=True)
+        except OSError:
+            return None
+        if resolved.parent != adir or resolved.name != fname:
+            return None
+        raw = _open_regular_nofollow(resolved, MAX_SCREENSHOT_BYTES)
+        if raw is None or len(raw) < len(PNG_MAGIC) or not raw.startswith(PNG_MAGIC):
+            return None
+        return raw
+
+
+# ------------------------------------------------------------------ Request Validators
+
+
+def _parse_strict_query(raw_query: str, allowed: frozenset[str]) -> dict[str, str]:
+    if not raw_query:
+        return {}
+    if len(raw_query) > 1024:
+        raise PilotApiError(400, "invalid_request", "Query reťazec je príliš dlhý.")
+    try:
+        pairs = parse_qsl(raw_query, strict_parsing=True, keep_blank_values=True, max_num_fields=12, errors="strict")
+    except ValueError:
+        raise PilotApiError(400, "invalid_request", "Neplatné query parametre.") from None
+    out: dict[str, str] = {}
+    for k, v in pairs:
+        if k in out or k not in allowed or not v or not v.isprintable() or len(v) > 128:
+            raise PilotApiError(400, "invalid_request", "Neplatné alebo duplicitné query parametre.")
+        out[k] = v
+    return out
+
+
+def _validate_iso_date(value: str) -> str:
+    m = _DATE_RE.fullmatch(value)
+    if not m:
+        raise PilotApiError(400, "invalid_request", "Parameter date musí mať formát YYYY-MM-DD.")
+    year, month, day = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    if not (2020 <= year <= 2100 and 1 <= month <= 12 and 1 <= day <= calendar.monthrange(year, month)[1]):
+        raise PilotApiError(400, "invalid_request", "Neplatný kalendárny dátum.")
+    return value
+
+
+def _validate_config_patch(payload: dict[str, Any]) -> dict[str, Any]:
+    if not payload:
+        raise PilotApiError(400, "invalid_request", "Požiadavka musí obsahovať aspoň jedno pole.")
+    if _contains_secret_key(payload):
+        raise PilotApiError(400, "secret_field_disallowed", "Citlivé polia nie sú cez API povolené.")
+
+    keys = set(payload)
+    immutable = sorted(keys & _IMMUTABLE_CAP_KEYS)
+    if immutable:
+        raise PilotApiError(
+            400,
+            "immutable_cap_field",
+            "Tvrdé limity pilota nemožno meniť cez API.",
+            {"fields": immutable},
+        )
+    unknown = sorted(keys - _CONFIG_ALLOWED_KEYS)
+    if unknown:
+        raise PilotApiError(400, "unknown_field", "Neznáme konfiguračné polia.", {"fields": unknown})
+
+    out: dict[str, Any] = {}
+
+    if "mode" in payload:
+        m = payload["mode"]
+        if not isinstance(m, str) or m not in CONFIG_MODES:
+            raise PilotApiError(400, "invalid_field", "Povolené režimy sú: off, dry_run, live.", {"field": "mode"})
+        out["mode"] = m
+
+    for bfield in ("live_enabled", "dry_run", "allow_unverified_pilot", "acknowledge_halt"):
+        if bfield in payload:
+            val = payload[bfield]
+            if not isinstance(val, bool):
+                raise PilotApiError(400, "invalid_field", f"Pole {bfield} musí byť boolean.", {"field": bfield})
+            out[bfield] = val
+
+    if "max_stake_eur" in payload:
+        val = payload["max_stake_eur"]
+        if isinstance(val, bool) or not isinstance(val, int):
+            raise PilotApiError(
+                400,
+                "invalid_field",
+                "max_stake_eur musí byť celé číslo (2..15 EUR).",
+                {"field": "max_stake_eur"},
+            )
+        if val < MIN_STAKE_EUR:
+            raise PilotApiError(
+                400,
+                "invalid_field",
+                f"Minimálny vklad je {MIN_STAKE_EUR} EUR.",
+                {"field": "max_stake_eur"},
+            )
+        if val > HARD_MAX_STAKE_EUR:
+            raise PilotApiError(
+                422,
+                "cap_exceeded",
+                f"Tvrdý strop pilota je {HARD_MAX_STAKE_EUR} EUR.",
+                {"field": "max_stake_eur", "max_allowed": HARD_MAX_STAKE_EUR},
+            )
+        out["max_stake_eur"] = val
+
+    if "acknowledge_reason" in payload:
+        reason = payload["acknowledge_reason"]
+        if not isinstance(reason, str) or len(reason) > 256 or not reason.isprintable():
+            raise PilotApiError(
+                400,
+                "invalid_field",
+                "acknowledge_reason musí byť tlačiteľný text do 256 znakov.",
+                {"field": "acknowledge_reason"},
+            )
+        if out.get("acknowledge_halt") is not True:
+            raise PilotApiError(
+                400,
+                "invalid_field",
+                "acknowledge_reason vyžaduje acknowledge_halt=true.",
+                {"field": "acknowledge_reason"},
+            )
+        out["acknowledge_reason"] = _redact_text(reason.strip())
+
+    # Contradictory mode / boolean combinations
+    mode_val = out.get("mode")
+    live_val = out.get("live_enabled")
+    dry_val = out.get("dry_run")
+    if live_val is True and dry_val is True:
+        raise PilotApiError(400, "conflicting_fields", "live_enabled a dry_run nemôžu byť súčasne true.")
+    if mode_val == "live" and (live_val is False or dry_val is True):
+        raise PilotApiError(400, "conflicting_fields", "mode='live' je v rozpore s live_enabled/dry_run.")
+    if mode_val == "dry_run" and (live_val is True or dry_val is False):
+        raise PilotApiError(400, "conflicting_fields", "mode='dry_run' je v rozpore s live_enabled/dry_run.")
+    if mode_val == "off" and (live_val is True or dry_val is True):
+        raise PilotApiError(400, "conflicting_fields", "mode='off' je v rozpore s live_enabled/dry_run.")
+
+    # Force 2-step safety interlock: never clear HALTED and arm LIVE in one request
+    if out.get("acknowledge_halt") is True and (mode_val == "live" or live_val is True):
+        raise PilotApiError(
+            400,
+            "cannot_resume_and_enable_together",
+            "Najprv potvrď a odomkni zastavenie (acknowledge_halt), až potom zapni živý režim.",
+        )
+
+    # Expand explicit mode -> booleans cleanly
+    if mode_val == "live":
+        out["live_enabled"] = True
+        out["dry_run"] = False
+    elif mode_val == "dry_run":
+        out["live_enabled"] = False
+        out["dry_run"] = True
+    elif mode_val == "off":
+        out["live_enabled"] = False
+        out["dry_run"] = False
+    elif live_val is True and "dry_run" not in out:
+        out["dry_run"] = False
+        out["mode"] = "live"
+    elif dry_val is True and "live_enabled" not in out:
+        out["live_enabled"] = False
+        out["mode"] = "dry_run"
+
+    return out
+
+
+def _validate_stop_body(payload: dict[str, Any]) -> str | None:
+    if _contains_secret_key(payload):
+        raise PilotApiError(400, "secret_field_disallowed", "Citlivé polia nie sú cez API povolené.")
+    unknown = sorted(set(payload) - _STOP_ALLOWED_KEYS)
+    if unknown:
+        raise PilotApiError(400, "unknown_field", "Neznáme polia.", {"fields": unknown})
+    if "reason" not in payload or payload["reason"] is None:
+        return None
+    reason = payload["reason"]
+    if not isinstance(reason, str) or len(reason) > 256 or not reason.isprintable():
+        raise PilotApiError(400, "invalid_field", "reason musí byť tlačiteľný text do 256 znakov.", {"field": "reason"})
+    cleaned = _redact_text(reason.strip())
+    return cleaned or None
+
+
+def _validate_empty_session_body(payload: dict[str, Any]) -> None:
+    if _contains_secret_key(payload):
+        raise PilotApiError(400, "secret_field_disallowed", "Citlivé polia nie sú cez API povolené.")
+    if payload:
+        raise PilotApiError(400, "unknown_field", "Tento endpoint neprijíma polia tela.", {"fields": sorted(payload)})
+
+
+# ------------------------------------------------------------------ Route Registration
+
+
+def register_pilot_routes(
+    routes: Any,
+    pilot_service: Any,
+    operator_origin: str,
+    auth_file: str | os.PathLike[str],
+    *,
+    session_bridge: Any = None,
+    audit_reader: Any = None,
+    audit_root: str | os.PathLike[str] | None = None,
+    session_max_age_sec: float = DEFAULT_SESSION_CHECK_MAX_AGE_SEC,
+    clock: Callable[[], float] = time.time,
+) -> None:
+    """Register all `/api/pilot/*` authenticated endpoints on `RouteRegistry`."""
+    if pilot_service is None:
+        raise ValueError("pilot_service je povinný")
+    origin = validate_operator_origin(operator_origin)
+    netloc = origin.split("://", 1)[1]
+    auth_path = Path(auth_file)
+    bridge = session_bridge if session_bridge is not None else UnconfiguredSessionBridge()
+    if audit_reader is not None:
+        audits = audit_reader
+    elif audit_root is not None:
+        audits = FilesystemAuditReader(audit_root)
+    else:
+        audits = None
+
+    session_lock = threading.Lock()
+
+    def _authorize_for(headers: Any) -> Callable[[], None]:
+        def _authorize() -> None:
+            if not _is_authorized(headers, netloc, origin, auth_path, post=True):
+                log.warning("pilot POST auth denied")
+                raise PilotApiError(403, "forbidden")
+
+        return _authorize
+
+    def _audit_count() -> int | None:
+        if audits is None:
+            return None
+        cnt_fn = getattr(audits, "count_attempts", None)
+        if callable(cnt_fn):
+            try:
+                val = cnt_fn()
+                return int(val) if isinstance(val, int) and not isinstance(val, bool) and val >= 0 else None
+            except Exception:
+                return None
+        list_fn = getattr(audits, "list_attempts", None)
+        if callable(list_fn):
+            try:
+                res = list_fn(limit=1, offset=0)
+                if isinstance(res, Mapping) and isinstance(res.get("total"), int):
+                    return int(res["total"])
+            except Exception:
+                return None
+        return None
+
+    def _format_status(raw: Mapping[str, Any]) -> dict[str, Any]:
+        return _normalize_status_response(
+            raw,
+            audit_count=_audit_count(),
+            session_max_age_sec=session_max_age_sec,
+            now_ts=float(clock()),
+        )
+
+    def _read_status() -> dict[str, Any]:
+        get_fn = getattr(pilot_service, "get_status", None)
+        if callable(get_fn):
+            raw = get_fn()
+        else:
+            build_fn = getattr(pilot_service, "build_status", None)
+            if not callable(build_fn):
+                raise PilotApiError(503, "unavailable", "Stav pilota nie je dostupný.")
+            raw = build_fn()
+        if not isinstance(raw, Mapping):
+            raise PilotApiError(503, "unavailable", "Stav pilota nie je dostupný.")
+        return _format_status(raw)
+
+    def _handle_get(path: str, raw_query: str, q: dict[str, str], headers: Any):
+        # 1) Auth ALWAYS runs first (uniform 403 on any /api/pilot/* path).
+        if not _is_authorized(headers, netloc, origin, auth_path, post=False):
+            log.warning("pilot GET auth denied")
+            return _forbidden_reply()
+
+        try:
+            if _has_unsafe_path_chars(path):
+                return _json_reply(400, {"error": "invalid_request", "detail": "Neplatná cesta."})
+
+            # GET /api/pilot/status
+            if path == f"{PREFIX}/status":
+                if raw_query or q:
+                    return _json_reply(400, {"error": "invalid_request", "detail": "Tento endpoint neprijíma parametre."})
+                status = _read_status()
+                return _json_reply(200, status)
+
+            # GET /api/pilot/audits
+            if path == f"{PREFIX}/audits":
+                params = _parse_strict_query(raw_query, frozenset(("limit", "offset", "status", "mode", "date")))
+                limit = 50
+                offset = 0
+                if "limit" in params:
+                    if not re.fullmatch(r"[0-9]{1,4}", params["limit"]):
+                        raise PilotApiError(400, "invalid_request", "Neplatný parameter limit.")
+                    limit = int(params["limit"])
+                    if not (1 <= limit <= 200):
+                        raise PilotApiError(400, "invalid_request", "limit musí byť 1..200.")
+                if "offset" in params:
+                    if not re.fullmatch(r"[0-9]{1,7}", params["offset"]):
+                        raise PilotApiError(400, "invalid_request", "Neplatný parameter offset.")
+                    offset = int(params["offset"])
+                    if not (0 <= offset <= 100_000):
+                        raise PilotApiError(400, "invalid_request", "offset musí byť 0..100000.")
+                st_filter = params.get("status")
+                if st_filter is not None and st_filter not in AUDIT_STATUS_FILTERS:
+                    raise PilotApiError(400, "invalid_request", "Neplatný filter status.")
+                mode_filter = params.get("mode")
+                if mode_filter is not None and mode_filter not in AUDIT_MODE_FILTERS:
+                    raise PilotApiError(400, "invalid_request", "Neplatný filter mode.")
+                mode_norm = "all" if not mode_filter or mode_filter.lower() == "all" else mode_filter.upper()
+                date_filter = _validate_iso_date(params["date"]) if "date" in params else None
+
+                if audits is None:
+                    return _json_reply(
+                        200,
+                        {
+                            "schema": "surebet.pilot.audits.list.v1",
+                            "total": 0,
+                            "limit": limit,
+                            "offset": offset,
+                            "items": [],
+                        },
+                    )
+                res = audits.list_attempts(
+                    limit=limit,
+                    offset=offset,
+                    status=st_filter or "all",
+                    mode=mode_norm,
+                    date=date_filter,
+                )
+                if not isinstance(res, Mapping):
+                    raise PilotApiError(503, "unavailable")
+                items = [
+                    _normalize_attempt_summary(str(it.get("attempt_id") or ""), it)
+                    for it in (res.get("items") or [])
+                    if isinstance(it, Mapping)
+                ]
+                return _json_reply(
+                    200,
+                    {
+                        "schema": "surebet.pilot.audits.list.v1",
+                        "total": int(res.get("total", len(items))),
+                        "limit": limit,
+                        "offset": offset,
+                        "items": items,
+                    },
+                )
+
+            # GET /api/pilot/audits/{attempt_id}[/screenshot/{filename}]
+            if path.startswith(f"{PREFIX}/audits/"):
+                if raw_query or q:
+                    return _json_reply(400, {"error": "invalid_request", "detail": "Tento endpoint neprijíma parametre."})
+                rest = path[len(f"{PREFIX}/audits/") :]
+                parts = rest.split("/")
+                if len(parts) == 1:
+                    attempt_id = _validate_attempt_id(parts[0])
+                    if audits is None:
+                        return _json_reply(404, {"error": "not_found"})
+                    detail = audits.read_attempt(attempt_id)
+                    if detail is None:
+                        return _json_reply(404, {"error": "not_found"})
+                    if not isinstance(detail, Mapping):
+                        raise PilotApiError(503, "unavailable")
+                    summary_raw = detail.get("summary") if isinstance(detail.get("summary"), Mapping) else {}
+                    screenshots_raw = detail.get("screenshots") if isinstance(detail.get("screenshots"), list) else []
+                    screenshots = sorted(
+                        s for s in screenshots_raw if isinstance(s, str) and _SCREENSHOT_NAME_RE.fullmatch(s)
+                    )
+                    tl_raw = detail.get("timeline") if isinstance(detail.get("timeline"), list) else []
+                    timeline = [
+                        _normalize_timeline_row(attempt_id, row, idx)
+                        for idx, row in enumerate(tl_raw[:MAX_TIMELINE_STEPS], start=1)
+                        if isinstance(row, Mapping)
+                    ]
+                    truncated = bool(detail.get("timeline_truncated")) or len(tl_raw) > MAX_TIMELINE_STEPS
+                    return _json_reply(
+                        200,
+                        {
+                            "schema": "surebet.pilot.audit.detail.v1",
+                            "attempt_id": attempt_id,
+                            "summary": _normalize_attempt_summary(attempt_id, summary_raw),
+                            "screenshots": screenshots,
+                            "timeline_truncated": truncated,
+                            "timeline": timeline,
+                        },
+                    )
+                if len(parts) == 3 and parts[1] == "screenshot":
+                    attempt_id = _validate_attempt_id(parts[0])
+                    filename = _validate_screenshot_name(parts[2])
+                    if audits is None:
+                        return _json_reply(404, {"error": "not_found"})
+                    read_fn = getattr(audits, "read_screenshot_bytes", None)
+                    if callable(read_fn):
+                        png_bytes = read_fn(attempt_id, filename)
+                    else:
+                        resolve_fn = getattr(audits, "resolve_screenshot_path", None)
+                        if not callable(resolve_fn):
+                            return _json_reply(404, {"error": "not_found"})
+                        resolved_path = resolve_fn(attempt_id, filename)
+                        if resolved_path is not None:
+                            rp = Path(resolved_path)
+                            try:
+                                rst = os.lstat(str(rp))
+                                png_bytes = (
+                                    _open_regular_nofollow(rp, MAX_SCREENSHOT_BYTES)
+                                    if (not stat.S_ISLNK(rst.st_mode) and stat.S_ISREG(rst.st_mode))
+                                    else None
+                                )
+                            except OSError:
+                                png_bytes = None
+                        else:
+                            png_bytes = None
+                    if (
+                        not isinstance(png_bytes, (bytes, bytearray))
+                        or len(png_bytes) < len(PNG_MAGIC)
+                        or len(png_bytes) > MAX_SCREENSHOT_BYTES
+                        or not bytes(png_bytes).startswith(PNG_MAGIC)
+                    ):
+                        return _json_reply(404, {"error": "not_found"})
+                    hdrs = {
+                        "Referrer-Policy": "no-referrer",
+                        "Content-Disposition": f'inline; filename="{filename}"',
+                    }
+                    return 200, bytes(png_bytes), "image/png", hdrs
+                return _json_reply(400, {"error": "invalid_request", "detail": "Neplatná cesta auditu."})
+
+            return _json_reply(404, {"error": "not_found"})
+        except Exception as exc:
+            safe_seg = (
+                "status"
+                if path == f"{PREFIX}/status"
+                else ("audits" if path == f"{PREFIX}/audits" or path.startswith(f"{PREFIX}/audits/") else "other")
+            )
+            log.warning("pilot GET %s error %s", safe_seg, type(exc).__name__)
+            return _error_from_exc(exc)
+
+    def _preflight_post(path: str, raw_query: str, q: dict[str, str], headers: Any):
+        # 1) Auth ALWAYS runs first (uniform 403 before header/query/path validation).
+        if not _is_authorized(headers, netloc, origin, auth_path, post=True):
+            log.warning("pilot POST auth denied")
+            return _forbidden_reply()
+        if raw_query or q:
+            return _json_reply(400, {"error": "invalid_request", "detail": "Query parametre nie sú povolené."})
+        if _header_values(headers, "Transfer-Encoding"):
+            return _json_reply(400, {"error": "invalid_request", "detail": "Transfer-Encoding nie je povolený."})
+        cts = _header_values(headers, "Content-Type")
+        if len(cts) != 1 or cts[0].split(";", 1)[0].strip().lower() != "application/json":
+            return _json_reply(400, {"error": "invalid_request", "detail": "Vyžaduje Content-Type: application/json."})
+        cls = _header_values(headers, "Content-Length")
+        if len(cls) != 1:
+            return _json_reply(400, {"error": "invalid_request", "detail": "Chýba alebo duplicitná Content-Length."})
+        try:
+            cl_val = int(cls[0].strip())
+        except ValueError:
+            return _json_reply(400, {"error": "invalid_request"})
+        max_len = MAX_SESSION_POST_BYTES if path.startswith(f"{PREFIX}/session/") else MAX_POST_BYTES
+        if cl_val < 0:
+            return _json_reply(400, {"error": "invalid_request"})
+        if cl_val > max_len:
+            return _json_reply(413, {"error": "size"})
+        return None
+
+    def _handle_post(path: str, raw_query: str, raw_bytes: bytes, q: dict[str, str], headers: Any):
+        auth_cb = _authorize_for(headers)
+        try:
+            auth_cb()
+            if _has_unsafe_path_chars(path):
+                return _json_reply(400, {"error": "invalid_request", "detail": "Neplatná cesta."})
+            if raw_query or q:
+                return _json_reply(400, {"error": "invalid_request"})
+
+            # Route match BEFORE parsing body only for unknown paths? Parse strict JSON first for valid endpoints.
+            if path == f"{PREFIX}/config":
+                try:
+                    payload = _parse_json_object(bytes(raw_bytes or b""))
+                except (ValueError, UnicodeDecodeError, RecursionError):
+                    return _json_reply(400, {"error": "invalid_request", "detail": "Neplatný JSON objekt."})
+                patch = _validate_config_patch(payload)
+                arming_live = patch.get("live_enabled") is True or patch.get("mode") == "live"
+                if arming_live:
+                    with session_lock:
+                        auth_cb()
+                        cur = _read_status()
+                        if cur["halted"]:
+                            return _json_reply(
+                                409,
+                                {
+                                    "error": "pilot_halted",
+                                    "detail": "Pilot je zastavený chybou. Najprv potvrď a odomkni zastavenie.",
+                                    "reasons": ["halted"],
+                                },
+                            )
+                        if not cur["master_env_live_allowed"]:
+                            return _json_reply(
+                                422,
+                                {
+                                    "error": "live_locked_by_env",
+                                    "detail": "Živý režim je uzamknutý konfiguráciou servera (PHASE_B_LIVE_EXECUTION=0).",
+                                    "reasons": ["master_env_disabled"],
+                                },
+                            )
+                        if cur["enable_live_blockers"]:
+                            return _json_reply(
+                                422,
+                                {
+                                    "error": "precondition_failed",
+                                    "detail": "Nie sú splnené podmienky na zapnutie živého režimu.",
+                                    "reasons": list(cur["enable_live_blockers"]),
+                                },
+                            )
+                        updated = pilot_service.update_config(patch, authorize=auth_cb)
+                else:
+                    auth_cb()
+                    updated = pilot_service.update_config(patch, authorize=auth_cb)
+                status = _format_status(updated) if isinstance(updated, Mapping) else _read_status()
+                log.info("pilot config updated mode=%s", status["mode"])
+                return _json_reply(200, {"ok": True, "status": status})
+
+            if path == f"{PREFIX}/emergency-stop":
+                try:
+                    payload = _parse_json_object(bytes(raw_bytes or b"{}"))
+                except (ValueError, UnicodeDecodeError, RecursionError):
+                    return _json_reply(400, {"error": "invalid_request", "detail": "Neplatný JSON objekt."})
+                reason = _validate_stop_body(payload)
+                auth_cb()
+                stop_fn = getattr(pilot_service, "emergency_stop", None)
+                if callable(stop_fn):
+                    updated = stop_fn(reason, authorize=auth_cb)
+                else:
+                    latch_fn = getattr(pilot_service, "latch_halt", None)
+                    if not callable(latch_fn):
+                        raise PilotApiError(503, "unavailable", "Emergency stop nie je podporovaný.")
+                    updated = latch_fn(
+                        code="OPERATOR_EMERGENCY_STOP",
+                        reason=reason or "Manuálny STOP operátorom",
+                        preserve_existing_if_more_severe=True,
+                        authorize=auth_cb,
+                    )
+                status = _format_status(updated) if isinstance(updated, Mapping) else _read_status()
+                log.info("pilot emergency-stop latched")
+                return _json_reply(200, {"ok": True, "halted": True, "status": status})
+
+            if path.startswith(f"{PREFIX}/session/"):
+                rest = path[len(f"{PREFIX}/session/") :]
+                parts = rest.split("/")
+                if len(parts) != 2:
+                    return _json_reply(404, {"error": "not_found"})
+                bookmaker, action = parts[0], parts[1]
+                if action not in ALLOWED_SESSION_ACTIONS:
+                    return _json_reply(404, {"error": "not_found"})
+                if bookmaker not in ALLOWED_BOOKMAKER_SET:
+                    return _json_reply(
+                        400,
+                        {
+                            "error": "invalid_bookmaker",
+                            "detail": "Povolené stávkovky sú výhradne FortunaSK a NikeSK.",
+                            "allowed": list(ALLOWED_BOOKMAKERS),
+                        },
+                    )
+                try:
+                    payload = _parse_json_object(bytes(raw_bytes or b"{}"))
+                except (ValueError, UnicodeDecodeError, RecursionError):
+                    return _json_reply(400, {"error": "invalid_request", "detail": "Neplatný JSON objekt."})
+                _validate_empty_session_body(payload)
+
+                with session_lock:
+                    # Double-auth right before state mutation / bridge side effects.
+                    auth_cb()
+                    cur = _read_status()
+                    now_ts = float(clock())
+
+                    if action == "login-start":
+                        if cur["active_attempt_id"] is not None:
+                            return _json_reply(
+                                409,
+                                {
+                                    "error": "execution_in_progress",
+                                    "detail": "Nemožno spustiť VNC prihlásenie počas aktívneho pokusu.",
+                                },
+                            )
+                        active_vnc_bk = cur["vnc_active_bookmaker"]
+                        if active_vnc_bk is not None and active_vnc_bk != bookmaker:
+                            return _json_reply(
+                                409,
+                                {
+                                    "error": "vnc_session_already_active",
+                                    "active_bookmaker": active_vnc_bk,
+                                    "detail": f"VNC prihlásenie už beží pre {active_vnc_bk}. Najprv ho ukonči.",
+                                },
+                            )
+                        # Safety: opening manual VNC login always forces pilot live OFF.
+                        pilot_service.force_pilot_off(f"vnc_login_start:{bookmaker}")
+                        auth_cb()
+                        res = bridge.login_start(bookmaker)
+                        res_map = res if isinstance(res, Mapping) else {}
+                        vnc_raw = res_map.get("vnc") if isinstance(res_map.get("vnc"), Mapping) else res_map
+                        vnc_info = normalize_vnc_info(vnc_raw, active=True)
+                        if vnc_info["started_at"] is None:
+                            vnc_info["started_at"] = now_ts
+                        sess_snap = {
+                            **_default_session_obj(bookmaker),
+                            "status": "login_in_progress",
+                            "status_label_sk": SESSION_STATUS_LABELS_SK["login_in_progress"],
+                            "logged_in": False,
+                            "needs_attention": False,
+                            "login_active": True,
+                            "last_checked_at": now_ts,
+                            "vnc": vnc_info,
+                        }
+                        pilot_service.update_session_state(bookmaker, copy.deepcopy(sess_snap))
+                        fresh = _read_status()
+                        log.info("pilot session login-start ok bookmaker=%s", bookmaker)
+                        return _json_reply(
+                            200,
+                            {
+                                "ok": True,
+                                "bookmaker": bookmaker,
+                                "action": "login-start",
+                                "vnc": vnc_info,
+                                "session": fresh["sessions"][bookmaker],
+                                "status": fresh,
+                            },
+                        )
+
+                    if action == "login-stop":
+                        auth_cb()
+                        bridge.login_stop(bookmaker)
+                        prev = cur["sessions"][bookmaker]
+                        stopped_snap = copy.deepcopy(prev)
+                        stopped_snap["login_active"] = False
+                        stopped_snap["vnc"] = normalize_vnc_info(None, active=False)
+                        if stopped_snap["status"] == "login_in_progress":
+                            stopped_snap["status"] = "logged_out"
+                            stopped_snap["status_label_sk"] = SESSION_STATUS_LABELS_SK["logged_out"]
+                            stopped_snap["logged_in"] = False
+                        pilot_service.update_session_state(bookmaker, stopped_snap)
+                        fresh = _read_status()
+                        log.info("pilot session login-stop ok bookmaker=%s", bookmaker)
+                        return _json_reply(
+                            200,
+                            {
+                                "ok": True,
+                                "bookmaker": bookmaker,
+                                "action": "login-stop",
+                                "stopped": True,
+                                "session": fresh["sessions"][bookmaker],
+                                "status": fresh,
+                            },
+                        )
+
+                    if action == "check":
+                        if cur["active_attempt_id"] is not None:
+                            return _json_reply(
+                                409,
+                                {
+                                    "error": "execution_in_progress",
+                                    "detail": "Nemožno spustiť kontrolu relácie počas aktívneho pokusu.",
+                                },
+                            )
+                        if cur["vnc_active_bookmaker"] == bookmaker or cur["sessions"][bookmaker]["login_active"]:
+                            return _json_reply(
+                                409,
+                                {
+                                    "error": "vnc_session_active",
+                                    "detail": "Najprv ukonči VNC prihlásenie (login-stop).",
+                                },
+                            )
+                        auth_cb()
+                        raw_check = bridge.check(bookmaker)
+                        if not isinstance(raw_check, Mapping):
+                            raise PilotApiError(503, "vnc_helper_unavailable", "Neplatná odpoveď kontroly relácie.")
+                        norm_sess = normalize_check_session_payload(bookmaker, raw_check, now_ts=now_ts)
+                        pilot_service.update_session_state(bookmaker, copy.deepcopy(norm_sess))
+                        # Defense-in-depth (#17): if pilot was armed LIVE and probe sees logout/guest/needs_attention,
+                        # guarantee live_enabled=False + HALTED even with minimal pilot_service implementations.
+                        if cur["live_enabled"] and not norm_sess["logged_in"]:
+                            pilot_service.force_pilot_off(f"session_check_failed:{bookmaker}:{norm_sess['status']}")
+                            post_chk = _read_status()
+                            if not post_chk["halted"]:
+                                halt_code = (
+                                    "CHALLENGE_2FA_CAPTCHA"
+                                    if norm_sess["status"] == "needs_attention"
+                                    else "LOGGED_OUT"
+                                )
+                                halt_reason = (
+                                    norm_sess.get("attention_reason")
+                                    or f"Relácia {bookmaker} prestala byť prihlásená ({norm_sess['status']})."
+                                )
+                                latch_fn = getattr(pilot_service, "latch_halt", None)
+                                stop_fn = getattr(pilot_service, "emergency_stop", None)
+                                if callable(latch_fn):
+                                    latch_fn(
+                                        code=halt_code,
+                                        reason=halt_reason,
+                                        preserve_existing_if_more_severe=True,
+                                    )
+                                elif callable(stop_fn):
+                                    stop_fn(halt_reason)
+                        fresh = _read_status()
+                        log.info(
+                            "pilot session check ok bookmaker=%s status=%s",
+                            bookmaker,
+                            fresh["sessions"][bookmaker]["status"],
+                        )
+                        return _json_reply(
+                            200,
+                            {
+                                "ok": True,
+                                "bookmaker": bookmaker,
+                                "action": "check",
+                                "checked_at": norm_sess["last_checked_at"],
+                                "session": fresh["sessions"][bookmaker],
+                                "status": fresh,
+                            },
+                        )
+
+                    # action == "logout"
+                    if cur["active_attempt_id"] is not None:
+                        return _json_reply(
+                            409,
+                            {
+                                "error": "execution_in_progress",
+                                "detail": "Nemožno sa odhlásiť počas aktívneho pokusu.",
+                            },
+                        )
+                    # Mandatory safety rule: logout ALWAYS forces pilot OFF BEFORE wiping cookies.
+                    pilot_service.force_pilot_off(f"session_logout:{bookmaker}")
+                    if cur["vnc_active_bookmaker"] == bookmaker or cur["sessions"][bookmaker]["login_active"]:
+                        try:
+                            bridge.login_stop(bookmaker)
+                        except PilotApiError:
+                            pass
+                    auth_cb()
+                    raw_logout = bridge.logout(bookmaker)
+                    logout_map = raw_logout if isinstance(raw_logout, Mapping) else {}
+                    logged_out_sess = normalize_logout_payload(bookmaker, logout_map, now_ts=now_ts)
+                    pilot_service.update_session_state(bookmaker, copy.deepcopy(logged_out_sess))
+                    fresh = _read_status()
+                    log.info("pilot session logout ok bookmaker=%s", bookmaker)
+                    return _json_reply(
+                        200,
+                        {
+                            "ok": True,
+                            "bookmaker": bookmaker,
+                            "action": "logout",
+                            "cookies_wiped": True,
+                            "pilot_disabled": True,
+                            "session": fresh["sessions"][bookmaker],
+                            "status": fresh,
+                        },
+                    )
+
+            return _json_reply(404, {"error": "not_found"})
+        except Exception as exc:
+            log.warning("pilot POST error %s", type(exc).__name__)
+            return _error_from_exc(exc)
+
+    routes.add_get_prefix(PREFIX_SLASH, _handle_get)
+    routes.add_post_prefix(
+        PREFIX_SLASH,
+        _handle_post,
+        raw_body=True,
+        max_bytes=MAX_POST_BYTES,
+        preflight=_preflight_post,
+    )

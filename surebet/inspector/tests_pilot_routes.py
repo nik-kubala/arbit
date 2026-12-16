@@ -1,0 +1,1410 @@
+"""Offline HTTP security, contract & integration tests for `/api/pilot/*` (`pilot_routes.py`).
+
+Spins up real `surebet.inspector.server.make_server` + `RouteRegistry` on loopback
+(`127.0.0.1:0`) with real `PilotStore` (SQLite WAL) and both `FilesystemAuditReader`
+and real `PilotAuditStore`, plus a loopback `AF_UNIX` mock session broker.
+
+100% offline: ZERO live bookmaker, Telegram, SSH, or network calls.
+"""
+from __future__ import annotations
+
+from contextlib import contextmanager
+import hashlib
+from http.client import HTTPConnection
+import json
+import logging
+import os
+from pathlib import Path
+import socket
+import tempfile
+from threading import Thread
+from types import SimpleNamespace
+import unittest
+
+from ..execution.pilot_audit import PilotAuditStore
+from ..execution.pilot_contracts import PilotAttemptStatus
+from ..execution.pilot_store import PilotStore
+from . import server as srv_mod
+from .__main__ import _setup_pilot
+from .pilot_routes import (
+    FilesystemAuditReader,
+    PNG_MAGIC,
+    PilotApiError,
+    UnixSocketSessionBridge,
+    normalize_check_session_payload,
+    normalize_logout_payload,
+    normalize_vnc_info,
+    register_pilot_routes,
+)
+from .server import RouteRegistry, make_server
+
+KEY = "a1" * 32
+KEY_ALT = "b2" * 32
+ORIGIN = "http://127.0.0.1:18790"
+NETLOC = "127.0.0.1:18790"
+GET_CREDS = {"Host": NETLOC, "Authorization": f"Bearer {KEY}"}
+POST_CREDS = {
+    "Host": NETLOC,
+    "Origin": ORIGIN,
+    "Authorization": f"Bearer {KEY}",
+    "Content-Type": "application/json",
+}
+VALID_PNG = PNG_MAGIC + b"\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde"
+
+
+def _tmp_dir():
+    base = "/private/tmp" if Path("/private/tmp").is_dir() else None
+    return tempfile.TemporaryDirectory(dir=base)
+
+
+def _write_auth(path: Path, key: str = KEY) -> None:
+    path.write_text(hashlib.sha256(key.encode("ascii")).hexdigest() + "\n", encoding="ascii")
+    os.chmod(path, 0o600)
+
+
+def _call(port: int, method: str, path: str, body=None, headers=None, raw: bytes | None = None):
+    conn = HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        payload = raw if raw is not None else (json.dumps(body).encode("utf-8") if body is not None else None)
+        conn.request(method, path, payload, headers or {})
+        resp = conn.getresponse()
+        data = resp.read()
+        hdrs = {k.lower(): v for k, v in resp.getheaders()}
+        return resp.status, hdrs, data
+    finally:
+        conn.close()
+
+
+def _call_raw(port: int, method: str, path: str, header_pairs: list[tuple[str, str]], body: bytes = b""):
+    conn = HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        conn.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
+        for k, v in header_pairs:
+            conn.putheader(k, v)
+        if method == "POST" and not any(k.lower() == "content-length" for k, _ in header_pairs):
+            conn.putheader("Content-Length", str(len(body)))
+        conn.endheaders(body)
+        resp = conn.getresponse()
+        data = resp.read()
+        hdrs = {k.lower(): v for k, v in resp.getheaders()}
+        return resp.status, hdrs, data
+    finally:
+        conn.close()
+
+
+@contextmanager
+def _running_server(routes: RouteRegistry):
+    hub = SimpleNamespace(books=lambda: [{"name": "FortunaSK"}])
+    arb = SimpleNamespace()
+    server = make_server(hub, arb, "127.0.0.1", 0, routes=routes, operator_origin=ORIGIN, bettracker_enabled=True)
+    thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    thread.start()
+    try:
+        yield server.server_address[1]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+class _FakeSessionBridge:
+    """Offline mock session bridge returning configurable CLI/VNC payloads."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str]] = []
+        self.vnc_response: dict = {
+            "bind": "127.0.0.1:5999",
+            "port": 5999,
+            "vnc_url": "vnc://127.0.0.1:5999",
+            "ssh_tunnel_cmd": "ssh -N -L 127.0.0.1:5999:127.0.0.1:5999 proxmox2",
+            "vnc_password": "SUPER_SECRET_VNC_PASSWORD",
+            "proxy_url": "http://proxyuser:proxypass@1.2.3.4:8080",
+        }
+        self.check_responses: dict[str, dict] = {
+            "FortunaSK": {
+                "schema": "surebet.phase_b.check_session.v1",
+                "logged_in": True,
+                "status": "logged_in",
+                "permissions_ok": True,
+                "last_checked_at": "2026-12-16T12:30:00Z",
+                "balance_eur": "124.50",
+                "balance_display": "124.50 €",
+                "vnc_login_active": False,
+                "active_browser_lock": False,
+                "gate_blocked": False,
+                "cookie": "SECRET-COOKIE-FORTUNA",
+            },
+            "NikeSK": {
+                "schema": "surebet.phase_b.check_session.v1",
+                "logged_in": True,
+                "status": "logged_in",
+                "perms_ok": True,
+                "checked_at": 1797424200.0,
+                "balance_eur": "85.00",
+                "vnc_login_active": False,
+                "active_browser_lock": False,
+                "gate_blocked": False,
+                "token": "Bearer SECRET-NIKE-TOKEN",
+            },
+        }
+        self.logout_responses: dict[str, dict] = {
+            "FortunaSK": {"schema": "surebet.phase_b.logout_profile.v1", "status": "logged_out"},
+            "NikeSK": {"schema": "surebet.phase_b.logout_profile.v1", "status": "already_clean"},
+        }
+        self.on_before_call = None
+
+    def _hook(self, action: str, bookmaker: str) -> None:
+        if callable(self.on_before_call):
+            fn, self.on_before_call = self.on_before_call, None
+            fn(action, bookmaker)
+        self.calls.append((action, bookmaker))
+
+    def login_start(self, bookmaker: str) -> dict:
+        self._hook("login-start", bookmaker)
+        return dict(self.vnc_response)
+
+    def login_stop(self, bookmaker: str) -> dict:
+        self._hook("login-stop", bookmaker)
+        return {"ok": True, "stopped": True}
+
+    def check(self, bookmaker: str) -> dict:
+        self._hook("check", bookmaker)
+        return dict(self.check_responses[bookmaker])
+
+    def logout(self, bookmaker: str) -> dict:
+        self._hook("logout", bookmaker)
+        return dict(self.logout_responses[bookmaker])
+
+
+class _RevokingPilotServiceWrapper:
+    """Wraps a real PilotStore to trigger mid-request key rotation right before commit."""
+
+    def __init__(self, store: PilotStore, rotate_once=None) -> None:
+        self._store = store
+        self.rotate_once = rotate_once
+        self.config_writes = 0
+        self.stop_writes = 0
+
+    def get_status(self) -> dict:
+        return self._store.build_status()
+
+    def update_config(self, patch: dict, *, authorize=None) -> dict:
+        if self.rotate_once is not None:
+            fn, self.rotate_once = self.rotate_once, None
+            fn()
+        res = self._store.update_config(patch, authorize=authorize)
+        self.config_writes += 1
+        return res
+
+    def emergency_stop(self, reason: str | None = None, *, authorize=None) -> dict:
+        if self.rotate_once is not None:
+            fn, self.rotate_once = self.rotate_once, None
+            fn()
+        res = self._store.latch_halt(
+            code="OPERATOR_EMERGENCY_STOP",
+            reason=reason or "Manuálny STOP operátorom",
+            preserve_existing_if_more_severe=True,
+            authorize=authorize,
+        )
+        self.stop_writes += 1
+        return res
+
+    def force_pilot_off(self, reason: str) -> None:
+        self._store.force_pilot_off(reason)
+
+    def update_session_state(self, bookmaker: str, session_snapshot: dict) -> None:
+        self._store.update_session_state(bookmaker, session_snapshot)
+
+
+def _create_sample_audit(audit_root: Path, attempt_id: str, *, started_at: float, mode: str, status: str, date_sk: str) -> Path:
+    adir = audit_root / attempt_id
+    adir.mkdir(parents=True, exist_ok=True)
+    summary = {
+        "attempt_id": attempt_id,
+        "started_at": started_at,
+        "finished_at": started_at + 4.2,
+        "duration_ms": 4200,
+        "date_bratislava": date_sk,
+        "mode": mode,
+        "status": status,
+        "execution_state": "ABORTED" if mode == "DRY_RUN" else "HEDGED",
+        "match": "Slovan Bratislava – Spartak Trnava",
+        "sport": "soccer",
+        "market": "Víťaz zápasu (1X2)",
+        "roi_pct": 3.45,
+        "unverified_pilot_override": True,
+        "total_stake_eur": 15,
+        "guaranteed_net_profit_eur": "0.52",
+        "leg1": {
+            "bookmaker": "FortunaSK",
+            "selection": "Slovan",
+            "expected_odds": "2.15",
+            "observed_odds": "2.15",
+            "stake_eur": 7,
+            "ticket_id": "FT-1001",
+            "outcome": "ACCEPTED",
+        },
+        "leg2": {
+            "bookmaker": "NikeSK",
+            "selection": "X2",
+            "expected_odds": "2.00",
+            "observed_odds": "2.00",
+            "stake_eur": 8,
+            "ticket_id": "NK-2002" if mode == "LIVE" else None,
+            "outcome": "ACCEPTED" if mode == "LIVE" else "DRY_RUN_STOPPED_BEFORE_SUBMIT",
+        },
+        "storno": {"triggered": False, "status": None, "dual_proof_confirmed": False, "ticket_id": None},
+        "error_code": None,
+        "error_message": None,
+        # Planted synthetic secrets to assert zero leakage:
+        "cookies": "SHOULD_BE_STRIPPED_COOKIE=1",
+        "password": "SHOULD_BE_STRIPPED_PASSWORD",
+        "proxy_url": "http://u:p@9.9.9.9:8080",
+    }
+    (adir / "attempt.json").write_text(json.dumps(summary), encoding="utf-8")
+    (adir / "0001_prepare_before.png").write_bytes(VALID_PNG)
+    (adir / "0001_prepare_after.png").write_bytes(VALID_PNG)
+    (adir / "0001_prepare_marked.png").write_bytes(VALID_PNG)
+    (adir / "0001_prepare_dom.html").write_text("<html><body>secret dom</body></html>", encoding="utf-8")
+    (adir / "fake_not_png.png").write_bytes(b"NOT_A_REAL_PNG_HEADER")
+
+    tl_rows = [
+        {
+            "step_seq": 1,
+            "ts_utc": "2026-12-16T12:30:01.000Z",
+            "elapsed_ms": 120,
+            "bookmaker": "FortunaSK",
+            "leg": "LEG1",
+            "state": "PLANNED",
+            "action": "prepare_leg",
+            "selector": "[data-testid='odd']",
+            "frame_url": "https://www.ifortuna.sk/stavkovanie/futbal?token=SECRET_URL_TOK&sid=99",
+            "element_text": "2.15 Bearer SECRET_BEARER_IN_TEXT",
+            "click_xy": [412, 288],
+            "expected_odds": "2.15",
+            "observed_odds": "2.15",
+            "stake_eur": 7,
+            "ticket_id": None,
+            "outcome": "ok",
+            "before_screenshot": "0001_prepare_before.png",
+            "after_screenshot": "0001_prepare_after.png",
+            "marked_screenshot": "0001_prepare_marked.png",
+            "dom_snapshot": "0001_prepare_dom.html",
+            "authorization": "Bearer MUST_BE_STRIPPED_HDR",
+            "meta": {"session_cookie": "MUST_BE_STRIPPED_META", "safe_note": "ok"},
+        }
+    ]
+    (adir / "timeline.jsonl").write_text("\n".join(json.dumps(r) for r in tl_rows) + "\n", encoding="utf-8")
+    return adir
+
+
+class PilotRoutesTest(unittest.TestCase):
+    def _make_stack(
+        self,
+        root: Path,
+        *,
+        env_live: str = "0",
+        use_pilot_audit_store: bool = False,
+        clock=None,
+    ):
+        auth_file = root / "owner.sha256"
+        _write_auth(auth_file)
+        pilot_db = root / "pilot_dir" / "pilot.sqlite3"
+        audit_dir = root / "audits"
+        audit_dir.mkdir(mode=0o700, exist_ok=True)
+        # Default test clock aligned with 2026-12-16T12:30:30Z (1797424230.0) so fresh checks are 30s old
+        eff_clock = clock if clock is not None else (lambda: 1797424230.0)
+        store = PilotStore(
+            pilot_db,
+            reset_live_on_boot=True,
+            env={"PHASE_B_LIVE_EXECUTION": env_live},
+            clock=eff_clock,
+        )
+        self.addCleanup(store.close)
+        wrapper = _RevokingPilotServiceWrapper(store)
+        bridge = _FakeSessionBridge()
+        routes = RouteRegistry()
+        audit_reader = PilotAuditStore(audit_dir) if use_pilot_audit_store else FilesystemAuditReader(audit_dir)
+        register_pilot_routes(
+            routes,
+            wrapper,
+            ORIGIN,
+            auth_file,
+            session_bridge=bridge,
+            audit_reader=audit_reader,
+            clock=eff_clock,
+        )
+        return auth_file, store, wrapper, bridge, audit_dir, routes
+
+    def test_unregistered_pilot_returns_404_and_setup_fails_closed_without_bt_auth(self):
+        with _running_server(RouteRegistry()) as port:
+            st, _, _ = _call(port, "GET", "/api/pilot/status", headers=GET_CREDS)
+            self.assertEqual(st, 404)
+            st, _, _ = _call(port, "POST", "/api/pilot/config", {"mode": "dry_run"}, headers=POST_CREDS)
+            self.assertEqual(st, 404)
+
+        # _setup_pilot without BetTracker auth: implicit -> None; explicit --pilot-* -> ValueError
+        log = logging.getLogger("surebet.test.pilot_setup")
+        routes = RouteRegistry()
+        args_none = SimpleNamespace(
+            pilot_state_db=None,
+            pilot_audit_dir=None,
+            pilot_session_socket=None,
+            bettracker_auth_file=None,
+            history_dir="/tmp",
+        )
+        self.assertIsNone(_setup_pilot(args_none, routes, ORIGIN, "127.0.0.1", log, False))
+        args_explicit = SimpleNamespace(
+            pilot_state_db="/tmp/x.sqlite3",
+            pilot_audit_dir=None,
+            pilot_session_socket=None,
+            bettracker_auth_file=None,
+            history_dir="/tmp",
+        )
+        with self.assertRaises(ValueError):
+            _setup_pilot(args_explicit, routes, ORIGIN, "127.0.0.1", log, False)
+
+    def test_strict_auth_csrf_origin_forwarded_revocation_on_all_endpoints(self):
+        with _tmp_dir() as tmp:
+            root = Path(tmp).resolve()
+            os.chmod(root, 0o700)
+            auth_file, _store, wrapper, bridge, audit_dir, routes = self._make_stack(root, env_live="1")
+            _create_sample_audit(
+                audit_dir, "20261216-123000_att01", started_at=1765888200.0, mode="DRY_RUN", status="DRY_RUN_COMPLETE", date_sk="2026-12-16"
+            )
+
+            get_paths = (
+                "/api/pilot/status",
+                "/api/pilot/audits",
+                "/api/pilot/audits/20261216-123000_att01",
+                "/api/pilot/audits/20261216-123000_att01/screenshot/0001_prepare_before.png",
+                # Invalid / traversal paths MUST still fail closed with 403 when locked!
+                "/api/pilot/audits/..%2fetc/screenshot/passwd.png",
+                "/api/pilot/status?token=" + KEY,
+            )
+            post_paths = (
+                "/api/pilot/config",
+                "/api/pilot/emergency-stop",
+                "/api/pilot/session/FortunaSK/login-start",
+                "/api/pilot/session/FortunaSK/login-stop",
+                "/api/pilot/session/FortunaSK/check",
+                "/api/pilot/session/FortunaSK/logout",
+                "/api/pilot/session/TipsportSK/login-start",
+            )
+
+            with _running_server(routes) as port:
+                for p in get_paths:
+                    for bad_hdrs in (
+                        {"Host": NETLOC},
+                        {"Host": NETLOC, "Authorization": "Bearer " + "00" * 32},
+                        {"Host": NETLOC, "Authorization": "Bearer not-hex"},
+                        {"Host": "127.0.0.1:9999", "Authorization": f"Bearer {KEY}"},
+                        {**GET_CREDS, "Origin": "http://127.0.0.1:9999"},
+                        {**GET_CREDS, "X-Forwarded-For": "1.2.3.4"},
+                        {**GET_CREDS, "X-Forwarded-Host": NETLOC},
+                        {**GET_CREDS, "Forwarded": "for=1.2.3.4"},
+                    ):
+                        st, hdrs, raw = _call(port, "GET", p, headers=bad_hdrs)
+                        self.assertEqual(st, 403, (p, bad_hdrs, st, raw))
+                        self.assertEqual(json.loads(raw), {"error": "forbidden"}, (p, raw))
+                        self.assertNotIn("access-control-allow-origin", hdrs)
+                        self.assertEqual(hdrs.get("cache-control"), "no-store")
+                        self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
+                        self.assertEqual(hdrs.get("referrer-policy"), "no-referrer")
+
+                # Duplicate Authorization header on GET -> 403
+                st, _, raw = _call_raw(
+                    port,
+                    "GET",
+                    "/api/pilot/status",
+                    [("Host", NETLOC), ("Authorization", f"Bearer {KEY}"), ("Authorization", f"Bearer {KEY}")],
+                )
+                self.assertEqual(st, 403)
+                self.assertEqual(json.loads(raw), {"error": "forbidden"})
+
+                for p in post_paths:
+                    for bad_hdrs in (
+                        {"Host": NETLOC, "Origin": ORIGIN, "Content-Type": "application/json"},
+                        {**GET_CREDS, "Content-Type": "application/json"},  # missing Origin!
+                        {**POST_CREDS, "Origin": "http://localhost:18790"},
+                        {**POST_CREDS, "Authorization": "Bearer " + "ff" * 32},
+                        {**POST_CREDS, "X-Forwarded-Proto": "https"},
+                    ):
+                        st, hdrs, raw = _call(port, "POST", p, {}, headers=bad_hdrs)
+                        self.assertEqual(st, 403, (p, bad_hdrs, st, raw))
+                        self.assertNotIn("access-control-allow-origin", hdrs)
+                        self.assertEqual(set(json.loads(raw).keys()), {"error"})
+
+                # Bad auth file permissions (0644) and symlink -> 403
+                os.chmod(auth_file, 0o644)
+                st, _, raw = _call(port, "GET", "/api/pilot/status", headers=GET_CREDS)
+                self.assertEqual((st, json.loads(raw)), (403, {"error": "forbidden"}))
+                os.chmod(auth_file, 0o600)
+
+                real_auth = root / "real.sha256"
+                _write_auth(real_auth)
+                auth_file.unlink()
+                auth_file.symlink_to(real_auth)
+                st, _, raw = _call(port, "GET", "/api/pilot/status", headers=GET_CREDS)
+                self.assertEqual((st, json.loads(raw)), (403, {"error": "forbidden"}))
+                auth_file.unlink()
+                _write_auth(auth_file)
+
+                # Double-auth: key revoked mid-request before config write -> 403, 0 writes
+                wrapper.rotate_once = lambda: _write_auth(auth_file, KEY_ALT)
+                st, _, raw = _call(port, "POST", "/api/pilot/config", {"dry_run": True}, headers=POST_CREDS)
+                self.assertEqual((st, json.loads(raw)), (403, {"error": "forbidden"}))
+                self.assertEqual(wrapper.config_writes, 0)
+                _write_auth(auth_file, KEY)
+
+                # Double-auth: key revoked mid-request before emergency-stop -> 403, 0 writes
+                wrapper.rotate_once = lambda: _write_auth(auth_file, KEY_ALT)
+                st, _, raw = _call(port, "POST", "/api/pilot/emergency-stop", {"reason": "test"}, headers=POST_CREDS)
+                self.assertEqual((st, json.loads(raw)), (403, {"error": "forbidden"}))
+                self.assertEqual(wrapper.stop_writes, 0)
+                _write_auth(auth_file, KEY)
+
+                # Verify no bridge actions occurred during any denied request
+                self.assertEqual(bridge.calls, [])
+
+    def test_status_config_caps_interlocks_and_emergency_stop(self):
+        with _tmp_dir() as tmp:
+            root = Path(tmp).resolve()
+            os.chmod(root, 0o700)
+            _auth, _store, _wrapper, _bridge, _audit_dir, routes = self._make_stack(root, env_live="0")
+
+            with _running_server(routes) as port:
+                # Passive GET /api/pilot/status default state (env PHASE_B_LIVE_EXECUTION=0)
+                st, hdrs, raw = _call(port, "GET", "/api/pilot/status", headers=GET_CREDS)
+                self.assertEqual(st, 200, raw)
+                self.assertEqual(hdrs.get("cache-control"), "no-store")
+                data = json.loads(raw)
+                self.assertEqual(data["schema"], "surebet.pilot.status.v1")
+                self.assertEqual(data["mode"], "off")
+                self.assertEqual(data["mode_label_sk"], "VYPNUTÝ")
+                self.assertFalse(data["live_enabled"])
+                self.assertFalse(data["dry_run"])
+                self.assertFalse(data["master_env_live_allowed"])
+                self.assertEqual(data["max_stake_eur"], 15)
+                self.assertEqual(data["hard_max_stake_eur"], 15)
+                self.assertEqual(data["daily_limit"], 3)
+                self.assertTrue(data["whole_euro_only"])
+                self.assertEqual(data["allowed_pair"], ["FortunaSK", "NikeSK"])
+                self.assertEqual(set(data["sessions"].keys()), {"FortunaSK", "NikeSK"})
+                self.assertIn("balance_display", data["sessions"]["FortunaSK"])
+                self.assertIn("master_env_disabled", data["enable_live_blockers"])
+
+                # Query params rejected on status
+                self.assertEqual(_call(port, "GET", "/api/pilot/status?foo=1", headers=GET_CREDS)[0], 400)
+                self.assertEqual(_call(port, "GET", "/api/pilot/status?foo=", headers=GET_CREDS)[0], 400)
+
+                # Malformed / oversized / duplicate-key / NaN / wrong Content-Type / query POSTs
+                self.assertEqual(
+                    _call(port, "POST", "/api/pilot/config?x=1", {"dry_run": True}, headers=POST_CREDS)[0], 400
+                )
+                self.assertEqual(
+                    _call(
+                        port,
+                        "POST",
+                        "/api/pilot/config",
+                        {"dry_run": True},
+                        headers={**POST_CREDS, "Content-Type": "text/plain"},
+                    )[0],
+                    400,
+                )
+                self.assertEqual(_call(port, "POST", "/api/pilot/config", {}, headers=POST_CREDS)[0], 400)
+                self.assertEqual(
+                    _call(port, "POST", "/api/pilot/config", headers=POST_CREDS, raw=b'{"dry_run":true,"dry_run":false}')[0],
+                    400,
+                )
+                self.assertEqual(
+                    _call(port, "POST", "/api/pilot/config", headers=POST_CREDS, raw=b'{"max_stake_eur":NaN}')[0],
+                    400,
+                )
+                self.assertEqual(
+                    _call(
+                        port,
+                        "POST",
+                        "/api/pilot/config",
+                        headers=POST_CREDS,
+                        raw=b'{"acknowledge_reason":"' + (b"x" * 9000) + b'"}',
+                    )[0],
+                    413,
+                )
+
+                # Secret & immutable cap & unknown field rejection
+                st, _, raw = _call(port, "POST", "/api/pilot/config", {"password": "abc"}, headers=POST_CREDS)
+                self.assertEqual((st, json.loads(raw)["error"]), (400, "secret_field_disallowed"))
+
+                for imm in ("daily_limit", "hard_max_stake_eur", "allowed_pair", "leg_order", "whole_euro_only"):
+                    st, _, raw = _call(port, "POST", "/api/pilot/config", {imm: 99}, headers=POST_CREDS)
+                    self.assertEqual((st, json.loads(raw)["error"]), (400, "immutable_cap_field"), imm)
+
+                st, _, raw = _call(port, "POST", "/api/pilot/config", {"bogus_key": 1}, headers=POST_CREDS)
+                self.assertEqual((st, json.loads(raw)["error"]), (400, "unknown_field"))
+
+                # max_stake_eur configurable downwards (2..15); >15 -> 422 cap_exceeded; <2/non-int -> 400 invalid_field
+                st, _, raw = _call(port, "POST", "/api/pilot/config", {"max_stake_eur": 16}, headers=POST_CREDS)
+                self.assertEqual((st, json.loads(raw)["error"]), (422, "cap_exceeded"))
+                for bad_stake in (1, 0, -5, 10.5, "10", True, None):
+                    st, _, raw = _call(port, "POST", "/api/pilot/config", {"max_stake_eur": bad_stake}, headers=POST_CREDS)
+                    self.assertEqual((st, json.loads(raw)["error"]), (400, "invalid_field"), bad_stake)
+                st, _, raw = _call(port, "POST", "/api/pilot/config", {"max_stake_eur": 10}, headers=POST_CREDS)
+                self.assertEqual(st, 200)
+                self.assertEqual(json.loads(raw)["status"]["max_stake_eur"], 10)
+                self.assertEqual(json.loads(raw)["status"]["hard_max_stake_eur"], 15)
+
+                # Uppercase legacy mode rejected; lowercase off/dry_run/live accepted
+                self.assertEqual(_call(port, "POST", "/api/pilot/config", {"mode": "DRY_RUN"}, headers=POST_CREDS)[0], 400)
+                self.assertEqual(_call(port, "POST", "/api/pilot/config", {"mode": "halted"}, headers=POST_CREDS)[0], 400)
+
+                # Conflicting booleans / mode
+                st, _, raw = _call(
+                    port, "POST", "/api/pilot/config", {"live_enabled": True, "dry_run": True}, headers=POST_CREDS
+                )
+                self.assertEqual((st, json.loads(raw)["error"]), (400, "conflicting_fields"))
+
+                # Trying to arm live while PHASE_B_LIVE_EXECUTION=0 -> 422 live_locked_by_env
+                st, _, raw = _call(port, "POST", "/api/pilot/config", {"mode": "live"}, headers=POST_CREDS)
+                self.assertEqual((st, json.loads(raw)["error"]), (422, "live_locked_by_env"))
+
+                # Switch to dry_run + allow_unverified_pilot
+                st, _, raw = _call(
+                    port,
+                    "POST",
+                    "/api/pilot/config",
+                    {"mode": "dry_run", "allow_unverified_pilot": True},
+                    headers=POST_CREDS,
+                )
+                self.assertEqual(st, 200, raw)
+                d = json.loads(raw)["status"]
+                self.assertEqual((d["mode"], d["mode_label_sk"], d["dry_run"], d["allow_unverified_pilot"]), ("dry_run", "DRY-RUN", True, True))
+
+                # Emergency stop latches HALTED & disables dry_run/live
+                st, _, raw = _call(
+                    port, "POST", "/api/pilot/emergency-stop", {"reason": "Ručný test stop"}, headers=POST_CREDS
+                )
+                self.assertEqual(st, 200, raw)
+                sd = json.loads(raw)
+                self.assertTrue(sd["ok"] and sd["halted"])
+                self.assertEqual(sd["status"]["mode"], "halted")
+                self.assertEqual(sd["status"]["mode_label_sk"], "ZASTAVENÝ CHYBOU")
+                self.assertEqual(sd["status"]["halted_code"], "OPERATOR_EMERGENCY_STOP")
+                self.assertFalse(sd["status"]["dry_run"])
+
+                # Cannot unhalt and arm live in one single request (2-step safety interlock)
+                st, _, raw = _call(
+                    port,
+                    "POST",
+                    "/api/pilot/config",
+                    {"acknowledge_halt": True, "live_enabled": True},
+                    headers=POST_CREDS,
+                )
+                self.assertEqual((st, json.loads(raw)["error"]), (400, "cannot_resume_and_enable_together"))
+
+                # Step 1: acknowledge_halt clears halt into mode="off"
+                st, _, raw = _call(
+                    port,
+                    "POST",
+                    "/api/pilot/config",
+                    {"acknowledge_halt": True, "acknowledge_reason": "Skontrolované operátorom"},
+                    headers=POST_CREDS,
+                )
+                self.assertEqual(st, 200, raw)
+                ad = json.loads(raw)["status"]
+                self.assertFalse(ad["halted"])
+                self.assertEqual(ad["mode"], "off")
+
+    def test_session_lifecycle_allowlist_vnc_loopback_and_live_arming(self):
+        with _tmp_dir() as tmp:
+            root = Path(tmp).resolve()
+            os.chmod(root, 0o700)
+            _auth, _store, _wrapper, bridge, _audit_dir, routes = self._make_stack(root, env_live="1")
+
+            with _running_server(routes) as port:
+                # Strict bookmaker allowlist: ONLY exact FortunaSK / NikeSK
+                for bad_bk in ("fortuna", "nike", "fortunask", "nikesk", "TipsportSK", "Tipos", "Stake", "Synottip"):
+                    st, _, raw = _call(port, "POST", f"/api/pilot/session/{bad_bk}/check", {}, headers=POST_CREDS)
+                    self.assertEqual(st, 400, (bad_bk, st, raw))
+                    self.assertEqual(json.loads(raw)["error"], "invalid_bookmaker")
+                    self.assertEqual(json.loads(raw)["allowed"], ["FortunaSK", "NikeSK"])
+
+                # Unknown action -> 404
+                self.assertEqual(_call(port, "POST", "/api/pilot/session/FortunaSK/delete", {}, headers=POST_CREDS)[0], 404)
+
+                # Arming live before sessions logged in -> 422 precondition_failed
+                st, _, raw = _call(port, "POST", "/api/pilot/config", {"live_enabled": True}, headers=POST_CREDS)
+                self.assertEqual(st, 422, raw)
+                self.assertEqual(json.loads(raw)["error"], "precondition_failed")
+                self.assertIn("session_FortunaSK_not_logged_in", json.loads(raw)["reasons"])
+                self.assertIn("session_NikeSK_not_logged_in", json.loads(raw)["reasons"])
+
+                # VNC login-start on FortunaSK
+                st, _, raw = _call(port, "POST", "/api/pilot/session/FortunaSK/login-start", {}, headers=POST_CREDS)
+                self.assertEqual(st, 200, raw)
+                self.assertNotIn(b"SUPER_SECRET_VNC_PASSWORD", raw)
+                self.assertNotIn(b"proxypass", raw)
+                d = json.loads(raw)
+                self.assertEqual(d["vnc"]["vnc_url"], "vnc://127.0.0.1:5999")
+                self.assertEqual(d["vnc"]["bind"], "127.0.0.1:5999")
+                self.assertEqual(d["session"]["status"], "login_in_progress")
+                self.assertEqual(d["status"]["vnc_active_bookmaker"], "FortunaSK")
+
+                # Second bookmaker login-start while FortunaSK VNC active -> 409 collision
+                st, _, raw = _call(port, "POST", "/api/pilot/session/NikeSK/login-start", {}, headers=POST_CREDS)
+                self.assertEqual(st, 409, raw)
+                self.assertEqual(json.loads(raw)["error"], "vnc_session_already_active")
+                self.assertEqual(json.loads(raw)["active_bookmaker"], "FortunaSK")
+
+                # Check while VNC open -> 409 vnc_session_active
+                st, _, raw = _call(port, "POST", "/api/pilot/session/FortunaSK/check", {}, headers=POST_CREDS)
+                self.assertEqual((st, json.loads(raw)["error"]), (409, "vnc_session_active"))
+
+                # Step 1 of "Hotovo / Skontrolovat": login-stop
+                st, _, raw = _call(port, "POST", "/api/pilot/session/FortunaSK/login-stop", {}, headers=POST_CREDS)
+                self.assertEqual(st, 200, raw)
+                self.assertTrue(json.loads(raw)["stopped"])
+                self.assertIsNone(json.loads(raw)["status"]["vnc_active_bookmaker"])
+
+                # Step 2 of "Hotovo / Skontrolovat": check (normalizes check-session v1 schema, strips secrets)
+                st, _, raw = _call(port, "POST", "/api/pilot/session/FortunaSK/check", {}, headers=POST_CREDS)
+                self.assertEqual(st, 200, raw)
+                self.assertNotIn(b"SECRET-COOKIE-FORTUNA", raw)
+                fc = json.loads(raw)["session"]
+                self.assertEqual((fc["status"], fc["status_label_sk"], fc["logged_in"]), ("logged_in", "Prihlásený", True))
+                self.assertEqual((fc["balance_minor"], fc["balance_eur"], fc["balance_display"]), (12450, "124.50", "124.50 €"))
+
+                # Check NikeSK too
+                st, _, raw = _call(port, "POST", "/api/pilot/session/NikeSK/check", {}, headers=POST_CREDS)
+                self.assertEqual(st, 200, raw)
+                self.assertNotIn(b"SECRET-NIKE-TOKEN", raw)
+                nc = json.loads(raw)["session"]
+                self.assertEqual((nc["balance_minor"], nc["balance_eur"], nc["balance_display"]), (8500, "85.00", "85.00 €"))
+
+                # Now all preconditions met -> arming live SUCCEEDS!
+                st, _, raw = _call(port, "POST", "/api/pilot/config", {"mode": "live"}, headers=POST_CREDS)
+                self.assertEqual(st, 200, raw)
+                ls = json.loads(raw)["status"]
+                self.assertEqual((ls["mode"], ls["mode_label_sk"], ls["live_enabled"]), ("live", "AKTÍVNY", True))
+
+                # Logout MUST cleanly wipe cookies, clear last_login_at (P2-1), AND force pilot OFF!
+                st, _, raw = _call(port, "POST", "/api/pilot/session/FortunaSK/logout", {}, headers=POST_CREDS)
+                self.assertEqual(st, 200, raw)
+                lo = json.loads(raw)
+                self.assertTrue(lo["cookies_wiped"] and lo["pilot_disabled"])
+                self.assertFalse(lo["status"]["live_enabled"])
+                self.assertEqual(lo["status"]["mode"], "off")
+                self.assertEqual(lo["session"]["status"], "logged_out")
+                self.assertIsNone(lo["session"]["last_login_at"])
+                self.assertIsNone(lo["session"]["balance_minor"])
+                self.assertIsNone(lo["session"]["balance_display"])
+
+                # Logout when profile locked (exit_code=14) -> 409 profile_locked
+                bridge.logout_responses["NikeSK"] = {"status": "error", "exit_code": 14, "error": "profile_locked"}
+                st, _, raw = _call(port, "POST", "/api/pilot/session/NikeSK/logout", {}, headers=POST_CREDS)
+                self.assertEqual((st, json.loads(raw)["error"]), (409, "profile_locked"))
+
+                # Non-loopback VNC bind from rogue helper -> 503 vnc_unsafe_bind
+                bridge.vnc_response = {"bind": "0.0.0.0:5999", "port": 5999, "vnc_url": "vnc://0.0.0.0:5999"}
+                st, _, raw = _call(port, "POST", "/api/pilot/session/FortunaSK/login-start", {}, headers=POST_CREDS)
+                self.assertEqual((st, json.loads(raw)["error"]), (503, "vnc_unsafe_bind"))
+
+                # Unexpected 2FA/CAPTCHA during check while armed -> needs_attention + auto HALT!
+                bridge.vnc_response = {"bind": "127.0.0.1:5999", "port": 5999}
+                bridge.check_responses["FortunaSK"] = {"logged_in": True, "status": "logged_in", "balance_eur": "50.00"}
+                self.assertEqual(_call(port, "POST", "/api/pilot/session/FortunaSK/check", {}, headers=POST_CREDS)[0], 200)
+                self.assertEqual(_call(port, "POST", "/api/pilot/config", {"live_enabled": True}, headers=POST_CREDS)[0], 200)
+                bridge.check_responses["NikeSK"] = {
+                    "schema": "surebet.phase_b.check_session.v1",
+                    "logged_in": False,
+                    "status": "CHALLENGE_2FA",
+                    "gate_blocked": True,
+                    "gate_kind": "CAPTCHA",
+                    "reason": "captcha_required",
+                }
+                st, _, raw = _call(port, "POST", "/api/pilot/session/NikeSK/check", {}, headers=POST_CREDS)
+                self.assertEqual(st, 200, raw)
+                chk = json.loads(raw)
+                self.assertEqual(chk["session"]["status"], "needs_attention")
+                self.assertEqual(chk["session"]["status_label_sk"], "Vyžaduje kontrolu")
+                self.assertTrue(chk["status"]["halted"])
+                self.assertFalse(chk["status"]["live_enabled"])
+
+    def test_audits_timeline_screenshots_path_traversal_and_zero_secret_leak(self):
+        for use_pilot_store in (False, True):
+            with self.subTest(use_pilot_audit_store=use_pilot_store), _tmp_dir() as tmp:
+                root = Path(tmp).resolve()
+                os.chmod(root, 0o700)
+                _auth, _store, _wrapper, _bridge, audit_dir, routes = self._make_stack(
+                    root, env_live="0", use_pilot_audit_store=use_pilot_store
+                )
+                a1 = _create_sample_audit(
+                    audit_dir, "20261216-120000_first", started_at=1765886400.0, mode="DRY_RUN", status="DRY_RUN_COMPLETE", date_sk="2026-12-16"
+                )
+                _create_sample_audit(
+                    audit_dir, "20261216-130000_second", started_at=1765890000.0, mode="LIVE", status="HEDGED", date_sk="2026-12-16"
+                )
+                # Plant symlink attacks inside audit_dir and attempt_dir
+                secret_outside = root / "outside_secret.png"
+                secret_outside.write_bytes(VALID_PNG + b"OUTSIDE_SECRET")
+                (a1 / "evil_link.png").symlink_to(secret_outside)
+                outside_dir = root / "outside_attempt"
+                outside_dir.mkdir()
+                (outside_dir / "attempt.json").write_text('{"attempt_id":"outside_attempt"}')
+                (outside_dir / "0001_leak.png").write_bytes(VALID_PNG)
+                (audit_dir / "20261216-140000_symlink").symlink_to(outside_dir)
+
+                logs: list[str] = []
+                lh = logging.Handler(logging.DEBUG)
+                lh.emit = lambda rec: logs.append(rec.getMessage())
+                plog = logging.getLogger("surebet.inspector.pilot")
+                plog.addHandler(lh)
+                plog.setLevel(logging.DEBUG)
+                try:
+                    with _running_server(routes) as port:
+                        # List audits: newest first, symlink attempt excluded, secrets stripped
+                        st, _, raw = _call(port, "GET", "/api/pilot/audits?limit=10&offset=0", headers=GET_CREDS)
+                        self.assertEqual(st, 200, raw)
+                        self.assertNotIn(b"SHOULD_BE_STRIPPED", raw)
+                        self.assertNotIn(b"9.9.9.9", raw)
+                        lst = json.loads(raw)
+                        self.assertEqual(lst["total"], 2)
+                        self.assertEqual([i["attempt_id"] for i in lst["items"]], ["20261216-130000_second", "20261216-120000_first"])
+
+                        # Filters (status, mode uppercase & lowercase per #22 P1-3, date) + invalid query rejection
+                        for mode_q, expected_id in (
+                            ("LIVE", "20261216-130000_second"),
+                            ("live", "20261216-130000_second"),
+                            ("DRY_RUN", "20261216-120000_first"),
+                            ("dry_run", "20261216-120000_first"),
+                        ):
+                            st, _, raw = _call(port, "GET", f"/api/pilot/audits?mode={mode_q}&date=2026-12-16", headers=GET_CREDS)
+                            self.assertEqual(st, 200, (mode_q, raw))
+                            self.assertEqual([i["attempt_id"] for i in json.loads(raw)["items"]], [expected_id])
+                        st, _, raw = _call(port, "GET", "/api/pilot/audits?status=HEDGED&mode=live&date=2026-12-16", headers=GET_CREDS)
+                        self.assertEqual(st, 200)
+                        self.assertEqual([i["attempt_id"] for i in json.loads(raw)["items"]], ["20261216-130000_second"])
+                        for bad_qs in (
+                            "limit=0",
+                            "limit=201",
+                            "offset=-1",
+                            "status=BOGUS",
+                            "mode=BAD",
+                            "date=2026-02-30",
+                            "limit=1&limit=2",
+                            "unknown=1",
+                        ):
+                            self.assertEqual(_call(port, "GET", f"/api/pilot/audits?{bad_qs}", headers=GET_CREDS)[0], 400, bad_qs)
+
+                        # Audit detail with inline timeline, normalized click_xy, redacted frame_url & zero secrets
+                        st, _, raw = _call(port, "GET", "/api/pilot/audits/20261216-120000_first", headers=GET_CREDS)
+                        self.assertEqual(st, 200, raw)
+                        for forbidden_marker in (
+                            b"SECRET_URL_TOK",
+                            b"SECRET_BEARER_IN_TEXT",
+                            b"MUST_BE_STRIPPED_HDR",
+                            b"MUST_BE_STRIPPED_META",
+                            b"SHOULD_BE_STRIPPED",
+                            KEY.encode(),
+                        ):
+                            self.assertNotIn(forbidden_marker, raw, forbidden_marker)
+                        det = json.loads(raw)
+                        self.assertEqual(det["attempt_id"], "20261216-120000_first")
+                        self.assertNotIn("evil_link.png", det["screenshots"])
+                        self.assertIn("0001_prepare_before.png", det["screenshots"])
+                        row = det["timeline"][0]
+                        self.assertEqual(row["click_xy"], {"x": 412, "y": 288})
+                        self.assertEqual(row["frame_url"], "https://www.ifortuna.sk/stavkovanie/futbal")
+                        self.assertEqual(
+                            row["marked_screenshot_url"],
+                            "/api/pilot/audits/20261216-120000_first/screenshot/0001_prepare_marked.png",
+                        )
+
+                        # Valid screenshot fetch -> 200 image/png
+                        st, hdrs, raw = _call(
+                            port,
+                            "GET",
+                            "/api/pilot/audits/20261216-120000_first/screenshot/0001_prepare_marked.png",
+                            headers=GET_CREDS,
+                        )
+                        self.assertEqual(st, 200)
+                        self.assertEqual(hdrs.get("content-type"), "image/png")
+                        self.assertEqual(hdrs.get("cache-control"), "no-store")
+                        self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
+                        self.assertEqual(hdrs.get("referrer-policy"), "no-referrer")
+                        self.assertEqual(raw, VALID_PNG)
+
+                        # Path traversal, non-PNG, fake PNG, symlink PNG, symlink attempt -> strictly blocked!
+                        traversal_paths = (
+                            "/api/pilot/audits/../owner.sha256",
+                            "/api/pilot/audits/..%2fowner.sha256",
+                            "/api/pilot/audits/20261216-120000_first/screenshot/../attempt.json",
+                            "/api/pilot/audits/20261216-120000_first/screenshot/..%2fattempt.json",
+                            "/api/pilot/audits/20261216-120000_first/screenshot/0001_prepare_dom.html",
+                            "/api/pilot/audits/20261216-120000_first/screenshot/attempt.json",
+                            "/api/pilot/audits/20261216-120000_first/screenshot/timeline.jsonl",
+                            "/api/pilot/audits/20261216-120000_first/screenshot/a.b.png",
+                            "/api/pilot/audits/20261216-120000_first/screenshot/0001_prepare_before.png?token=" + KEY,
+                        )
+                        for tp in traversal_paths:
+                            st, _, raw = _call(port, "GET", tp, headers=GET_CREDS)
+                            self.assertEqual(st, 400, (tp, st, raw))
+                            self.assertNotIn(b"OUTSIDE_SECRET", raw)
+                            self.assertNotIn(b"secret dom", raw)
+
+                        # Symlink PNG, non-PNG header, symlink attempt dir, nonexistent -> 404 (or 400), never 200
+                        for blocked in (
+                            "/api/pilot/audits/20261216-120000_first/screenshot/evil_link.png",
+                            "/api/pilot/audits/20261216-120000_first/screenshot/fake_not_png.png",
+                            "/api/pilot/audits/20261216-140000_symlink",
+                            "/api/pilot/audits/20261216-140000_symlink/screenshot/0001_leak.png",
+                            "/api/pilot/audits/20261216-999999_missing",
+                        ):
+                            st, _, raw = _call(port, "GET", blocked, headers=GET_CREDS)
+                            self.assertIn(st, (400, 404), (blocked, st, raw))
+                            self.assertNotIn(b"OUTSIDE_SECRET", raw)
+
+                        # Ensure zero secrets leaked into logs
+                        joined_logs = "\n".join(logs)
+                        self.assertNotIn(KEY, joined_logs)
+                        self.assertNotIn("SECRET", joined_logs)
+                finally:
+                    plog.removeHandler(lh)
+
+    def test_unix_socket_session_bridge_and_normalizers(self):
+        # Unit checks on normalizers
+        with self.assertRaises(PilotApiError) as cm:
+            normalize_vnc_info({"bind": "127.0.0.1:5901"}, active=True)
+        self.assertEqual(cm.exception.code, "vnc_unsafe_bind")
+        with self.assertRaises(PilotApiError):
+            normalize_vnc_info({"port": 5999, "bind": "127.0.0.1:5998"}, active=True)
+
+        # CLI check-session normalizer fail-closed when permissions_ok=False or active_browser_lock=True
+        bad_perm = normalize_check_session_payload(
+            "FortunaSK", {"logged_in": True, "status": "logged_in", "permissions_ok": False, "balance_eur": "10.00"}
+        )
+        self.assertFalse(bad_perm["logged_in"])
+        self.assertEqual(bad_perm["status"], "needs_attention")
+        self.assertIsNone(bad_perm["balance_minor"])
+
+        locked_out = normalize_logout_payload("FortunaSK", {"status": "already_clean"})
+        self.assertEqual(locked_out["status"], "logged_out")
+        with self.assertRaises(PilotApiError) as cm2:
+            normalize_logout_payload("FortunaSK", {"exit_code": 15, "status": "error"})
+        self.assertEqual(cm2.exception.status, 409)
+        self.assertEqual(cm2.exception.code, "profile_locked")
+
+        # Real local AF_UNIX broker socket round-trip (100% offline)
+        with _tmp_dir() as tmp:
+            sock_path = Path(tmp) / "pilot_session.sock"
+            received: list[dict] = []
+            srv_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv_sock.bind(str(sock_path))
+            srv_sock.listen(4)
+            srv_sock.settimeout(5.0)
+
+            def _serve_one():
+                try:
+                    conn, _ = srv_sock.accept()
+                    with conn:
+                        line = conn.makefile("rb").readline(4096)
+                        req = json.loads(line.decode("utf-8"))
+                        received.append(req)
+                        reply = {
+                            "http_status": 200,
+                            "bind": "127.0.0.1:5999",
+                            "port": 5999,
+                            "vnc_url": "vnc://127.0.0.1:5999",
+                            "vnc_password": "MUST_NOT_PASS_THROUGH",
+                        }
+                        conn.sendall(json.dumps(reply).encode("utf-8") + b"\n")
+                finally:
+                    srv_sock.close()
+
+            t = Thread(target=_serve_one, daemon=True)
+            t.start()
+            bridge = UnixSocketSessionBridge(sock_path, timeout_sec=5.0)
+            out = bridge.login_start("FortunaSK")
+            t.join(timeout=5.0)
+            self.assertEqual(received, [{"action": "login-start", "bookmaker": "FortunaSK"}])
+            self.assertEqual(out["bind"], "127.0.0.1:5999")
+            self.assertNotIn("vnc_password", out)
+
+    def test_adversarial_edge_cases_in_flight_truncation_revocation_boot_reset_and_setup(self):
+        with _tmp_dir() as tmp:
+            root = Path(tmp).resolve()
+            os.chmod(root, 0o700)
+            auth_file, store, _wrapper, bridge, audit_dir, routes = self._make_stack(root, env_live="1")
+
+            # Verify RouteRegistry.paths() & 1-arg get_handler/post_handler backwards compatibility
+            self.assertIn("/api/pilot/*", routes.paths()["GET"])
+            self.assertIn("/api/pilot/*", routes.paths()["POST"])
+            self.assertIsNotNone(routes.get_handler("/api/pilot/status"))
+            self.assertIsNotNone(routes.post_handler("/api/pilot/config"))
+
+            # Build audit with 505 timeline rows -> timeline_truncated=True, len==500
+            adir = _create_sample_audit(
+                audit_dir,
+                "20261216-150000_bigtl",
+                started_at=1765895000.0,
+                mode="DRY_RUN",
+                status="DRY_RUN_COMPLETE",
+                date_sk="2026-12-16",
+            )
+            big_lines = [
+                json.dumps(
+                    {
+                        "step_seq": i,
+                        "ts_utc": "2026-12-16T15:00:00Z",
+                        "bookmaker": "FortunaSK",
+                        "action": "step",
+                        "outcome": "ok",
+                    }
+                )
+                for i in range(1, 506)
+            ]
+            (adir / "timeline.jsonl").write_text("\n".join(big_lines) + "\n", encoding="utf-8")
+
+            with _running_server(routes) as port:
+                # >500 timeline rows truncated cleanly
+                st, _, raw = _call(port, "GET", "/api/pilot/audits/20261216-150000_bigtl", headers=GET_CREDS)
+                self.assertEqual(st, 200, raw)
+                det = json.loads(raw)
+                self.assertTrue(det["timeline_truncated"])
+                self.assertEqual(len(det["timeline"]), 500)
+
+                # Transfer-Encoding & session body caps & non-empty session body
+                st, _, _ = _call_raw(
+                    port,
+                    "POST",
+                    "/api/pilot/config",
+                    [
+                        ("Host", NETLOC),
+                        ("Origin", ORIGIN),
+                        ("Authorization", f"Bearer {KEY}"),
+                        ("Content-Type", "application/json"),
+                        ("Transfer-Encoding", "chunked"),
+                    ],
+                    b'{"dry_run":true}',
+                )
+                self.assertEqual(st, 400)
+                st, _, _ = _call(
+                    port,
+                    "POST",
+                    "/api/pilot/session/FortunaSK/login-start",
+                    headers=POST_CREDS,
+                    raw=b'{"x":"' + (b"a" * 5000) + b'"}',
+                )
+                self.assertEqual(st, 413)
+                st, _, raw = _call(
+                    port,
+                    "POST",
+                    "/api/pilot/session/FortunaSK/login-start",
+                    {"bookmaker": "NikeSK"},
+                    headers=POST_CREDS,
+                )
+                self.assertEqual((st, json.loads(raw)["error"]), (400, "unknown_field"))
+
+                # Empty 0-byte body on emergency-stop works and preserves more severe anomaly halt
+                store.latch_halt(code="STORNO_FAILED", reason="Kritické zlyhanie storna")
+                st, _, raw = _call(port, "POST", "/api/pilot/emergency-stop", headers=POST_CREDS, raw=b"")
+                self.assertEqual(st, 200, raw)
+                self.assertEqual(json.loads(raw)["status"]["halted_code"], "STORNO_FAILED")
+
+                # Clear halt, check both sessions, arm LIVE
+                self.assertEqual(
+                    _call(port, "POST", "/api/pilot/config", {"acknowledge_halt": True}, headers=POST_CREDS)[0], 200
+                )
+                self.assertEqual(_call(port, "POST", "/api/pilot/session/FortunaSK/check", {}, headers=POST_CREDS)[0], 200)
+                self.assertEqual(_call(port, "POST", "/api/pilot/session/NikeSK/check", {}, headers=POST_CREDS)[0], 200)
+                self.assertEqual(
+                    _call(
+                        port,
+                        "POST",
+                        "/api/pilot/config",
+                        {"mode": "live", "max_stake_eur": 12, "allow_unverified_pilot": True},
+                        headers=POST_CREDS,
+                    )[0],
+                    200,
+                )
+
+                # Starting VNC login while LIVE forces pilot OFF; second login-start on same bookmaker is idempotent 200
+                st, _, raw = _call(port, "POST", "/api/pilot/session/FortunaSK/login-start", {}, headers=POST_CREDS)
+                self.assertEqual(st, 200, raw)
+                self.assertFalse(json.loads(raw)["status"]["live_enabled"])
+                st2, _, _ = _call(port, "POST", "/api/pilot/session/FortunaSK/login-start", {}, headers=POST_CREDS)
+                self.assertEqual(st2, 200)
+                self.assertEqual(_call(port, "POST", "/api/pilot/session/FortunaSK/login-stop", {}, headers=POST_CREDS)[0], 200)
+
+                # Mid-request key revocation before bridge.logout -> 403, 0 logout calls!
+                before_calls = list(bridge.calls)
+                orig_force_off = store.force_pilot_off
+
+                def _revoke_during_force_off(reason: str):
+                    orig_force_off(reason)
+                    _write_auth(auth_file, KEY_ALT)
+
+                store.force_pilot_off = _revoke_during_force_off  # type: ignore[method-assign]
+                try:
+                    st, _, raw = _call(port, "POST", "/api/pilot/session/FortunaSK/logout", {}, headers=POST_CREDS)
+                    self.assertEqual((st, json.loads(raw)), (403, {"error": "forbidden"}))
+                    self.assertEqual(bridge.calls, before_calls)
+                finally:
+                    store.force_pilot_off = orig_force_off  # type: ignore[method-assign]
+                    _write_auth(auth_file, KEY)
+
+                # Active in-flight attempt blocks login-start, check, and logout with 409 execution_in_progress
+                store.reserve_attempt(
+                    attempt_id="20261216-151000_inflight",
+                    execution_id="exec-inflight-1",
+                    mode="LIVE",
+                    started_at=1797424230.0,
+                    match_name="A - B",
+                    sport="soccer",
+                    market="1X2",
+                    unverified_pilot_override=False,
+                )
+                for action in ("login-start", "check", "logout"):
+                    st, _, raw = _call(port, "POST", f"/api/pilot/session/FortunaSK/{action}", {}, headers=POST_CREDS)
+                    self.assertEqual((st, json.loads(raw)["error"]), (409, "execution_in_progress"), action)
+                store.finalize_attempt(
+                    attempt_id="20261216-151000_inflight",
+                    status=PilotAttemptStatus.ABORTED,
+                    execution_state="ABORTED",
+                    finished_at=1797424235.0,
+                    counts_toward_daily_cap=False,
+                )
+
+            # Boot safety: re-check FortunaSK, arm live, reopen DB with reset_live_on_boot=True -> live_enabled=False, config persisted!
+            store.update_session_state(
+                "FortunaSK",
+                {"status": "logged_in", "logged_in": True, "balance_minor": 12450, "last_checked_at": 1797424230.0},
+            )
+            store.update_config({"mode": "live"}, env={"PHASE_B_LIVE_EXECUTION": "1"})
+            self.assertTrue(store.get_config().live_enabled)
+            db_path = store.db_path
+            store.close()
+            reopened = PilotStore(db_path, reset_live_on_boot=True, env={"PHASE_B_LIVE_EXECUTION": "1"})
+            self.addCleanup(reopened.close)
+            re_st = reopened.build_status()
+            self.assertFalse(re_st["live_enabled"])
+            self.assertEqual(re_st["mode"], "off")
+            self.assertEqual(re_st["max_stake_eur"], 12)
+            self.assertTrue(re_st["allow_unverified_pilot"])
+
+            # Symlink audit_root fails closed (404 on screenshot, empty list on audits)
+            sym_audit = root / "sym_audits"
+            sym_audit.symlink_to(audit_dir)
+            r_sym = RouteRegistry()
+            register_pilot_routes(r_sym, reopened, ORIGIN, auth_file, audit_root=sym_audit)
+            with _running_server(r_sym) as port2:
+                st, _, raw = _call(port2, "GET", "/api/pilot/audits", headers=GET_CREDS)
+                self.assertEqual((st, json.loads(raw)["total"]), (200, 0))
+                st, _, _ = _call(
+                    port2,
+                    "GET",
+                    "/api/pilot/audits/20261216-150000_bigtl/screenshot/0001_prepare_before.png",
+                    headers=GET_CREDS,
+                )
+                self.assertEqual(st, 404)
+                # UnconfiguredSessionBridge fails closed with 503 vnc_helper_unavailable
+                st, _, raw = _call(port2, "POST", "/api/pilot/session/FortunaSK/login-start", {}, headers=POST_CREDS)
+                self.assertEqual((st, json.loads(raw)["error"]), (503, "vnc_helper_unavailable"))
+
+            # Happy-path _setup_pilot wires real PilotStore + PilotAuditStore into RouteRegistry
+            setup_routes = RouteRegistry()
+            setup_args = SimpleNamespace(
+                pilot_state_db=str(root / "setup_pilot" / "state.sqlite3"),
+                pilot_audit_dir=str(audit_dir),
+                pilot_session_socket=None,
+                bettracker_auth_file=str(auth_file),
+                history_dir=str(root),
+            )
+            setup_store = _setup_pilot(setup_args, setup_routes, ORIGIN, "127.0.0.1", logging.getLogger("test"), True)
+            self.assertIsNotNone(setup_store)
+            self.addCleanup(setup_store.close)
+            with _running_server(setup_routes) as port3:
+                self.assertEqual(_call(port3, "GET", "/api/pilot/status", headers={"Host": NETLOC})[0], 403)
+                st, _, raw = _call(port3, "GET", "/api/pilot/status", headers=GET_CREDS)
+                self.assertEqual(st, 200)
+                self.assertEqual(json.loads(raw)["mode"], "off")
+                self.assertEqual(json.loads(raw)["recent_audit_count"], 1)
+
+
+    def test_stale_expired_session_ttl_and_guest_probe_safeguards(self):
+        """#17 regression: 22-min idle expiry TTL fails closed on live arming; guest/logout probe halts armed pilot."""
+        now_box = [1797424230.0]  # 2026-12-16T12:30:30Z
+        with _tmp_dir() as tmp:
+            root = Path(tmp).resolve()
+            os.chmod(root, 0o700)
+            _auth, _store, _wrapper, bridge, _audit_dir, routes = self._make_stack(
+                root, env_live="1", clock=lambda: now_box[0]
+            )
+            with _running_server(routes) as port:
+                # Fresh probe checks on both bookmakers -> arming succeeds
+                self.assertEqual(_call(port, "POST", "/api/pilot/session/FortunaSK/check", {}, headers=POST_CREDS)[0], 200)
+                self.assertEqual(_call(port, "POST", "/api/pilot/session/NikeSK/check", {}, headers=POST_CREDS)[0], 200)
+                st, _, raw = _call(port, "GET", "/api/pilot/status", headers=GET_CREDS)
+                self.assertEqual(st, 200)
+                s0 = json.loads(raw)
+                self.assertTrue(s0["can_enable_live"])
+                self.assertFalse(s0["sessions"]["FortunaSK"]["session_stale"])
+                self.assertFalse(s0["sessions"]["NikeSK"]["session_stale"])
+
+                # Advance clock by 22 minutes (1320s > 900s stale TTL) -> both sessions stale, live arming BLOCKED!
+                now_box[0] += 1320.0
+                st, _, raw = _call(port, "GET", "/api/pilot/status", headers=GET_CREDS)
+                self.assertEqual(st, 200)
+                s_stale = json.loads(raw)
+                self.assertFalse(s_stale["can_enable_live"])
+                self.assertTrue(s_stale["sessions"]["FortunaSK"]["session_stale"])
+                self.assertTrue(s_stale["sessions"]["NikeSK"]["session_stale"])
+                self.assertIn("session_FortunaSK_stale", s_stale["enable_live_blockers"])
+                self.assertIn("session_NikeSK_stale", s_stale["enable_live_blockers"])
+
+                st, _, raw = _call(port, "POST", "/api/pilot/config", {"live_enabled": True}, headers=POST_CREDS)
+                self.assertEqual(st, 422, raw)
+                err = json.loads(raw)
+                self.assertEqual(err["error"], "precondition_failed")
+                self.assertIn("session_FortunaSK_stale", err["reasons"])
+                self.assertIn("session_NikeSK_stale", err["reasons"])
+
+                # Fresh probe refreshes timestamps -> live arming succeeds
+                bridge.check_responses["FortunaSK"]["last_checked_at"] = now_box[0]
+                bridge.check_responses["NikeSK"]["checked_at"] = now_box[0]
+                self.assertEqual(_call(port, "POST", "/api/pilot/session/FortunaSK/check", {}, headers=POST_CREDS)[0], 200)
+                self.assertEqual(_call(port, "POST", "/api/pilot/session/NikeSK/check", {}, headers=POST_CREDS)[0], 200)
+                self.assertEqual(_call(port, "POST", "/api/pilot/config", {"mode": "live"}, headers=POST_CREDS)[0], 200)
+
+                # Live probe sees guest marker / idle logout on FortunaSK while armed -> forces pilot OFF + HALTED!
+                bridge.check_responses["FortunaSK"] = {
+                    "schema": "surebet.phase_b.check_session.v1",
+                    "logged_in": False,
+                    "status": "guest",
+                    "guest_detected": True,
+                    "last_checked_at": now_box[0] + 10.0,
+                    "reason": "guest_marker:#login-btn",
+                }
+                st, _, raw = _call(port, "POST", "/api/pilot/session/FortunaSK/check", {}, headers=POST_CREDS)
+                self.assertEqual(st, 200, raw)
+                res = json.loads(raw)
+                self.assertEqual(res["session"]["status"], "logged_out")
+                self.assertFalse(res["session"]["logged_in"])
+                self.assertIsNone(res["session"]["balance_minor"])
+                self.assertTrue(res["status"]["halted"])
+                self.assertFalse(res["status"]["live_enabled"])
+                self.assertEqual(res["status"]["mode"], "halted")
+
+        # Verify UnixSocketSessionBridge.check sends mode="probe"
+        with _tmp_dir() as tmp:
+            sock_path = Path(tmp) / "probe.sock"
+            seen_reqs: list[dict] = []
+            srv_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv_sock.bind(str(sock_path))
+            srv_sock.listen(2)
+            srv_sock.settimeout(5.0)
+
+            def _serve():
+                try:
+                    conn, _ = srv_sock.accept()
+                    with conn:
+                        seen_reqs.append(json.loads(conn.makefile("rb").readline(4096).decode("utf-8")))
+                        conn.sendall(b'{"http_status":200,"logged_in":false,"status":"logged_out"}\n')
+                finally:
+                    srv_sock.close()
+
+            t = Thread(target=_serve, daemon=True)
+            t.start()
+            br = UnixSocketSessionBridge(sock_path, timeout_sec=5.0)
+            br.check("NikeSK")
+            t.join(timeout=5.0)
+            self.assertEqual(seen_reqs, [{"action": "check", "bookmaker": "NikeSK", "mode": "probe"}])
+
+        # Hardened redaction & huge-exponent balance DoS guard (#18 proactive checks)
+        huge_bal = normalize_check_session_payload(
+            "FortunaSK",
+            {
+                "logged_in": True,
+                "status": "logged_in",
+                "balance_eur": "1e50000",
+                "reason": (
+                    "err Cookie: sid=abc; auth=MySecretCookieVal99 | "
+                    "Authorization: Basic dXNlcjpwYXNz== | "
+                    "X-API-Key: superSecretApiKey99 | "
+                    "socks5://user:MySocksPass123@1.2.3.4:1080 | "
+                    "123456789:AAAAAAAAAAAAAAAAAAAA-"
+                ),
+            },
+        )
+        self.assertIsNone(huge_bal["balance_minor"])
+        redacted_att = normalize_check_session_payload(
+            "FortunaSK",
+            {
+                "logged_in": False,
+                "status": "needs_attention",
+                "reason": (
+                    "inline Cookie: sid=abc; auth=MySecretCookieVal99\n"
+                    "Basic dXNlcjpwYXNz== X-API-Key: superSecretApiKey99 "
+                    "socks5://user:MySocksPass123@1.2.3.4:1080 123456789:AAAAAAAAAAAAAAAAAAAA-"
+                ),
+            },
+        )["attention_reason"]
+        for leaked in ("MySecretCookieVal99", "dXNlcjpwYXNz==", "superSecretApiKey99", "MySocksPass123", "AAAAAAAAAAAAAAAAAAAA-"):
+            self.assertNotIn(leaked, redacted_att or "", (leaked, redacted_att))
+
+        # #22 P1-1 redaction counterexamples (Telegram URL/bot-prefix, raw 64-hex key, socks4/ftp/wss/user-only, cookie= pairs)
+        from .pilot_routes import _redact_text
+
+        p1_samples = [
+            ("https://api.telegram.org/bot123456789:SecretBotTok9876543210/sendMessage", "SecretBotTok9876543210"),
+            ("bot123456789:SecretBotTok9876543210", "SecretBotTok9876543210"),
+            (f"raw key {KEY} leaked", KEY),
+            ("socks4://u:SecretSocks4@1.2.3.4:1080", "SecretSocks4"),
+            ("socks4a://u:SecretSocks4a@1.2.3.4:1080", "SecretSocks4a"),
+            ("ftp://u:SecretFtp@1.2.3.4/path", "SecretFtp"),
+            ("wss://u:SecretWss@example.com/ws", "SecretWss"),
+            ("http://OnlyUserSecretTok@example.com/api", "OnlyUserSecretTok"),
+            ("cookie=sid=abc; auth=MySecretCookieVal; theme=1", "MySecretCookieVal"),
+        ]
+        for raw_txt, secret_part in p1_samples:
+            cleaned = _redact_text(raw_txt)
+            self.assertNotIn(secret_part, cleaned, (raw_txt, cleaned))
+
+        # #22 P1-2 fail-closed check-session counterexamples (profile_exists=False, healthy=False)
+        no_profile = normalize_check_session_payload(
+            "FortunaSK", {"profile_exists": False, "logged_in": True, "status": "logged_in", "balance_eur": "50.00"}
+        )
+        self.assertFalse(no_profile["logged_in"])
+        self.assertEqual(no_profile["status"], "logged_out")
+        self.assertIsNone(no_profile["balance_minor"])
+
+        unhealthy = normalize_check_session_payload(
+            "NikeSK", {"healthy": False, "logged_in": True, "balance_eur": "50.00"}
+        )
+        self.assertFalse(unhealthy["logged_in"])
+        self.assertEqual(unhealthy["status"], "needs_attention")
+        self.assertIsNone(unhealthy["balance_minor"])
+
+        # #29 cross-branch sync: Python 3.11+ (str, Enum) coercion, vnc_bind/ssh_tunnel aliases, ISO-8601 timestamps
+        from enum import Enum as _Enum
+        from .pilot_routes import _normalize_attempt_summary
+
+        class _FakeHealthStatus(str, _Enum):
+            HEALTHY = "HEALTHY"
+            CHALLENGE_2FA = "CHALLENGE_2FA"
+
+        enum_ok = normalize_check_session_payload(
+            "FortunaSK",
+            {
+                "logged_in": True,
+                "status": _FakeHealthStatus.HEALTHY,
+                "last_checked_at": "2026-12-16T12:30:00Z",
+                "balance_cents": 1500,
+            },
+        )
+        self.assertTrue(enum_ok["logged_in"])
+        self.assertEqual(enum_ok["status"], "logged_in")
+        self.assertEqual(enum_ok["balance_minor"], 1500)
+        self.assertEqual(enum_ok["last_checked_at"], 1797424200.0)
+
+        enum_2fa = normalize_check_session_payload(
+            "NikeSK", {"logged_in": False, "status": _FakeHealthStatus.CHALLENGE_2FA}
+        )
+        self.assertEqual(enum_2fa["status"], "needs_attention")
+
+        vnc_alias = normalize_vnc_info(
+            {
+                "vnc_bind": "127.0.0.1:5999",
+                "ssh_tunnel": "ssh -L 5999:127.0.0.1:5999 proxmox2",
+                "started_at": "2026-12-16T12:30:00Z",
+            },
+            active=True,
+        )
+        self.assertEqual(vnc_alias["vnc_url"], "vnc://127.0.0.1:5999")
+        self.assertEqual(vnc_alias["ssh_tunnel_cmd"], "ssh -L 5999:127.0.0.1:5999 proxmox2")
+        self.assertEqual(vnc_alias["started_at"], 1797424200.0)
+
+        iso_summary = _normalize_attempt_summary(
+            "20261216-123000_iso01",
+            {"started_at": "2026-12-16T12:30:00Z", "finished_at": "2026-12-16T12:30:05Z"},
+        )
+        self.assertEqual(iso_summary["started_at"], 1797424200.0)
+        self.assertEqual(iso_summary["finished_at"], 1797424205.0)
+
+        # #32 P1-7 locked AG-ADAPTERS-FN CLI JSON checks
+        cli_both_ts = normalize_check_session_payload(
+            "FortunaSK",
+            {
+                "logged_in": True,
+                "status": "logged_in",
+                "checked_at": 1797424211.5,
+                "last_checked_at": "2026-12-16T12:30:00Z",
+                "balance_eur": "42.00",
+            },
+        )
+        self.assertEqual(cli_both_ts["last_checked_at"], 1797424211.5)
+
+        cli_guest = normalize_check_session_payload(
+            "FortunaSK",
+            {"logged_in": True, "guest_detected": True, "balance_eur": "42.00"},
+        )
+        self.assertEqual((cli_guest["status"], cli_guest["logged_in"], cli_guest["balance_minor"]), ("logged_out", False, None))
+
+        cli_lock = normalize_check_session_payload(
+            "NikeSK",
+            {"logged_in": True, "vnc_login_active": False, "active_browser_lock": True, "balance_eur": "42.00"},
+        )
+        self.assertEqual(cli_lock["status"], "needs_attention")
+        self.assertEqual(cli_lock["attention_reason"], "active_browser_lock")
+        self.assertFalse(cli_lock["logged_in"])
+        self.assertIsNone(cli_lock["balance_minor"])
+
+        with self.assertRaises(PilotApiError) as cm_l14:
+            normalize_logout_payload(
+                "FortunaSK",
+                {"ok": False, "exit_code": 14, "error_code": 14, "error": "profile_locked", "detail": "Chromium lock held"},
+            )
+        self.assertEqual((cm_l14.exception.status, cm_l14.exception.code), (409, "profile_locked"))
+        self.assertIn("Chromium lock held", cm_l14.exception.detail or "")
+
+        with self.assertRaises(PilotApiError) as cm_l15:
+            normalize_logout_payload(
+                "NikeSK",
+                {"ok": False, "error_code": 15, "detail": "VNC session active"},
+            )
+        self.assertEqual((cm_l15.exception.status, cm_l15.exception.code), (409, "profile_locked"))
+
+        # #22 P2-2 log hygiene: untrusted GET path segments are never logged verbatim
+        with _tmp_dir() as tmp:
+            root = Path(tmp).resolve()
+            os.chmod(root, 0o700)
+            auth_file = root / "owner.sha256"
+            _write_auth(auth_file)
+            boom_svc = SimpleNamespace(get_status=lambda: (_ for _ in ()).throw(RuntimeError("boom")))
+            r_log = RouteRegistry()
+            register_pilot_routes(r_log, boom_svc, ORIGIN, auth_file)
+            captured: list[str] = []
+            lh = logging.Handler(logging.DEBUG)
+            lh.emit = lambda rec: captured.append(rec.getMessage())
+            plog = logging.getLogger("surebet.inspector.pilot")
+            plog.addHandler(lh)
+            try:
+                with _running_server(r_log) as port:
+                    st, _, _ = _call(port, "GET", "/api/pilot/status", headers=GET_CREDS)
+                    self.assertEqual(st, 503)
+                    st2, _, _ = _call(port, "GET", "/api/pilot/UNTRUSTED_SEG_999", headers=GET_CREDS)
+                    self.assertEqual(st2, 404)
+            finally:
+                plog.removeHandler(lh)
+            self.assertNotIn("UNTRUSTED_SEG_999", "\n".join(captured))
+
+
+def run() -> None:
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(PilotRoutesTest)
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    if not result.wasSuccessful():
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    run()

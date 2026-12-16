@@ -90,6 +90,67 @@ def _setup_bettracker(args, routes, operator_origin, host, log, arb):
     return coordinator, True
 
 
+def _setup_pilot(args, routes, operator_origin, host, log, bettracker_enabled):
+    """Nepovinné autentifikované API mikro-pilota (`/api/pilot/*`).
+
+    Striktné pravidlo: registruje sa VÝHRADNE pri aktívnom BetTracker v2 auth
+    (`--bettracker-auth-file` + `--operator-origin` + loopback `--host`).
+    Pri štarte vždy nuluje `live_enabled=False` (reset_live_on_boot=True).
+    """
+    explicit = any(
+        getattr(args, name, None) is not None
+        for name in ("pilot_state_db", "pilot_audit_dir", "pilot_session_socket")
+    )
+    bt_auth = Path(args.bettracker_auth_file) if args.bettracker_auth_file else None
+    if explicit and (not bettracker_enabled or bt_auth is None or not operator_origin or not _loopback_host(host)):
+        raise ValueError(
+            "Pilot API vyžaduje BetTracker auth (--bettracker-auth-file), "
+            "--operator-origin a loopback bind (--host)"
+        )
+    if not bettracker_enabled or bt_auth is None or not operator_origin or not _loopback_host(host):
+        return None
+
+    pilot_db = (
+        args.pilot_state_db
+        or os.environ.get("SUREBET_PILOT_STATE_DB")
+        or os.path.join(args.history_dir, "pilot", "pilot_state.sqlite3")
+    )
+    pilot_audit_dir = (
+        args.pilot_audit_dir
+        or os.environ.get("SUREBET_PILOT_AUDIT_DIR")
+        or "/var/lib/surebet-phase-b/audit"
+    )
+    pilot_sock = args.pilot_session_socket or os.environ.get("SUREBET_PILOT_SESSION_SOCKET")
+
+    store = None
+    try:
+        from ..execution.pilot_audit import PilotAuditStore
+        from ..execution.pilot_store import PilotStore
+        from .pilot_routes import UnixSocketSessionBridge, register_pilot_routes
+
+        store = PilotStore(pilot_db, reset_live_on_boot=True)
+        audit_store = PilotAuditStore(pilot_audit_dir)
+        bridge = UnixSocketSessionBridge(pilot_sock) if pilot_sock else None
+        register_pilot_routes(
+            routes,
+            store,
+            operator_origin,
+            bt_auth,
+            session_bridge=bridge,
+            audit_reader=audit_store,
+        )
+    except Exception as e:
+        log.warning("Pilot API nedostupné (%s)", type(e).__name__)
+        if store is not None:
+            try:
+                store.close()
+            except Exception:
+                pass
+        return None
+    log.info("Pilot API: registrované (live_enabled=False pri štarte)")
+    return store
+
+
 
 def _interrupt(*_):
     raise KeyboardInterrupt
@@ -264,6 +325,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--bettracker-backups", default=None, metavar="ADRESÁR",
                     help="súkromný adresár pre zálohy BetTrackera (napr. šifrovaný mount mimo disku); "
                          "bez neho BetTracker povoľuje len evidenciu známych faktov, nie novú expozíciu")
+    ap.add_argument("--pilot-state-db", default=None, metavar="SÚBOR",
+                    help="SQLite stav R21 mikro-pilota (vyžaduje aktívny BetTracker auth)")
+    ap.add_argument("--pilot-audit-dir", default=None, metavar="ADRESÁR",
+                    help="adresár forenzných auditov mikro-pilota (len na čítanie cez /api/pilot/audits)")
+    ap.add_argument("--pilot-session-socket", default=None, metavar="SOCKET",
+                    help="lokálny AF_UNIX broker pre VNC login / check-session / logout-profile")
     a = ap.parse_args(args)
     try:
         operator_origin = validate_operator_origin(a.operator_origin) if a.operator_origin is not None else None
@@ -356,6 +423,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         bettracker, bettracker_enabled = _setup_bettracker(a, routes, operator_origin,
                                                            a.host, log, arb)
+        pilot_store = _setup_pilot(a, routes, operator_origin, a.host, log, bettracker_enabled)
     except ValueError as e:
         ap.error(str(e))
     _tg_bt_ref[0] = bettracker
@@ -436,6 +504,11 @@ def main(argv: list[str] | None = None) -> int:
                 bettracker.close()       # dokončí transakcie, zastaví údržbu, uvoľní zámok
             except Exception as e:
                 log.error("BetTracker sa nezatvoril čisto (%s)", type(e).__name__)
+        if pilot_store is not None:
+            try:
+                pilot_store.close()
+            except Exception as e:
+                log.error("PilotStore sa nezatvoril čisto (%s)", type(e).__name__)
         if ingest is not None:
             ingest.shutdown()
             fleet.maintain()             # uloží známe servery na zobrazenie po reštarte
