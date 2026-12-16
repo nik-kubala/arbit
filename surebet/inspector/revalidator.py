@@ -742,10 +742,11 @@ class ArbRevalidator:
             refresh_results = {}
             parallel_collector_ms: float | None = None
 
-            def _refresh_group(group_legs: list[dict[str, Any]], start_mono: float) -> tuple[dict, dict, float]:
+            def _refresh_group(group_legs: list[dict[str, Any]],
+                               start_mono: float | None = None) -> tuple[dict, dict, float]:
                 local_results: dict[tuple, Any] = {}
                 local_timing: dict[tuple, dict[str, Any]] = {}
-                grp_t0 = start_mono
+                grp_t0 = self._monotonic() if start_mono is None else start_mono
                 grp_collector = 0.0
                 for leg in group_legs:
                     bk = str(leg.get("bookmaker") or "")
@@ -791,7 +792,7 @@ class ArbRevalidator:
                 inline_groups = [groups_list[0]]
                 for grp in groups_list[1:]:
                     try:
-                        submitted_futs.append(self._leg_pool.submit(_refresh_group, grp, self._monotonic()))
+                        submitted_futs.append(self._leg_pool.submit(_refresh_group, grp))
                     except RuntimeError:
                         # Pool už mohol byť zatvorený pri shutdown -> bezpečný inline fallback
                         inline_groups.append(grp)

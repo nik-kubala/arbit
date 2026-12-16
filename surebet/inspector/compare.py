@@ -410,6 +410,7 @@ class LaneStats:
         self.cpu_total = self.seconds_total = 0.0
         self.distinct, self.distinct_verified, self.distinct_diagnostic = BoundedSet(), BoundedSet(), BoundedSet()
         self.pairs_verified, self.pairs_diagnostic = BoundedSet(), BoundedSet()
+        self.pairs_tracked: bool = True
         self.lifetimes: deque = deque(maxlen=LIFETIMES)
         self.closed = self.censored = 0
         self.life_total = self.life_max = 0.0
@@ -439,7 +440,8 @@ class LaneStats:
             "distinct": {"all": len(self.distinct), "verified": len(self.distinct_verified),
                          "diagnostic": len(self.distinct_diagnostic),
                          "truncated": self.distinct.truncated},
-            "pairs": {"verified": len(self.pairs_verified), "diagnostic": len(self.pairs_diagnostic)},
+            "pairs": ({"verified": len(self.pairs_verified), "diagnostic": len(self.pairs_diagnostic), "tracked": True}
+                      if self.pairs_tracked else {"verified": None, "diagnostic": None, "tracked": False}),
             "lifetimes": {"closed": self.closed, "censored": self.censored,
                           "mean": round(self.life_total / self.closed, 1) if self.closed else None,
                           "p50": _pct(life, .5), "p90": _pct(life, .9), "max": round(self.life_max, 1) or None},
@@ -535,13 +537,15 @@ class Comparison:
                 if diag.get(key):
                     st.rejections[f"{phase}:{key}"] += int(diag[key])
         if summary.lightweight:
+            st.pairs_tracked = False
             if summary.decision_counts:
                 st.decisions.update(summary.decision_counts)
             verified_pairs = summary.verified_pairs_count or 0
             unverified_pairs = summary.unverified_pairs_count or 0
         else:
-            for pair, (cls, _score) in summary.pairs.items():
-                (st.pairs_verified if cls == "verified" else st.pairs_diagnostic).add(pair)
+            if st.pairs_tracked:
+                for pair, (cls, _score) in summary.pairs.items():
+                    (st.pairs_verified if cls == "verified" else st.pairs_diagnostic).add(pair)
             for reasons in summary.decisions.values():
                 for reason, outcome, _ in reasons:
                     st.decisions[f"{outcome}:{reason}"] += 1

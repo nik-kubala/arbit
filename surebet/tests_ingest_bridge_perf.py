@@ -354,51 +354,55 @@ class TrackerDiffEquivalenceTests(unittest.TestCase):
     def test_tracker_diff_counts_and_events_exact(self):
         with tempfile.TemporaryDirectory() as tmp:
             clock = _Clock(NOW)
-            tr = Tracker(History(f"{tmp}/h.sqlite", clock=clock, min_free_mb=0), clock=clock)
-            st = OddsStore(clock)
-            m_fixed = _w3("m1", 2.0, 3.2, 3.8, confirmed_at=NOW)
-            m_fx_ts = _tot("m2", 2.5, 1.9, 1.95, confirmed_at=None)
-            m_hdr_block = _btts("m3", 1.8, 2.0, confirmed_at=None, extra={"confirmed_by_fixture": False})
-            fx0 = _fx("f1", (m_fixed, m_fx_ts, m_hdr_block), NOW)
+            hist = History(f"{tmp}/h.sqlite", clock=clock, min_free_mb=0)
+            try:
+                tr = Tracker(hist, clock=clock)
+                st = OddsStore(clock)
+                m_fixed = _w3("m1", 2.0, 3.2, 3.8, confirmed_at=NOW)
+                m_fx_ts = _tot("m2", 2.5, 1.9, 1.95, confirmed_at=None)
+                m_hdr_block = _btts("m3", 1.8, 2.0, confirmed_at=None, extra={"confirmed_by_fixture": False})
+                fx0 = _fx("f1", (m_fixed, m_fx_ts, m_hdr_block), NOW)
 
-            def push(b: Batch):
-                validated: dict = {}
-                res = st.apply(b, validated=validated)
-                self.assertEqual(res.status, APPLIED)
-                tr.ingest(b, res.status, validated)
+                def push(b: Batch):
+                    validated: dict = {}
+                    res = st.apply(b, validated=validated)
+                    self.assertEqual(res.status, APPLIED)
+                    tr.ingest(b, res.status, validated)
 
-            push(Batch("BookA", "prematch", "e1", 1, SNAPSHOT, NOW, Health(True, "ok", (), 60.0), fixtures=(fx0,)))
+                push(Batch("BookA", "prematch", "e1", 1, SNAPSHOT, NOW, Health(True, "ok", (), 60.0), fixtures=(fx0,)))
 
-            # Delta 1: fixture confirmed_at advances (+5s), m1 unchanged object (own confirmed_at=NOW),
-            # m2 unchanged object (inherits fx.confirmed_at -> ADVANCES! 2 selections confirmed+unchanged),
-            # m3 unchanged object (confirmed_by_fixture=False -> NOT advancing).
-            clock.t = NOW + 5.0
-            fx1 = replace(fx0, confirmed_at=NOW + 5.0, markets=(m_fixed, m_fx_ts, m_hdr_block))
-            push(Batch("BookA", "prematch", "e1", 2, DELTA, clock.t, Health(True, "ok", (), 60.0), after=1, fixtures=(fx1,)))
-            q = tr.sources[("BookA", "prematch")].counts(False, clock.t)
-            self.assertEqual(q.totals["confirmed_selections"], 2)
-            self.assertEqual(q.totals["unchanged"], 2)
-            self.assertEqual(q.totals["refreshed"], 0)
+                # Delta 1: fixture confirmed_at advances (+5s), m1 unchanged object (own confirmed_at=NOW),
+                # m2 unchanged object (inherits fx.confirmed_at -> ADVANCES! 2 selections confirmed+unchanged),
+                # m3 unchanged object (confirmed_by_fixture=False -> NOT advancing).
+                clock.t = NOW + 5.0
+                fx1 = replace(fx0, confirmed_at=NOW + 5.0, markets=(m_fixed, m_fx_ts, m_hdr_block))
+                push(Batch("BookA", "prematch", "e1", 2, DELTA, clock.t, Health(True, "ok", (), 60.0), after=1, fixtures=(fx1,)))
+                q = tr.sources[("BookA", "prematch")].counts(False, clock.t)
+                self.assertEqual(q.totals["confirmed_selections"], 2)
+                self.assertEqual(q.totals["unchanged"], 2)
+                self.assertEqual(q.totals["refreshed"], 0)
 
-            # Delta 2: m1 advances its own confirmed_at (+10s) reusing same selections tuple,
-            # m2 changes one selection price (1.9 -> 2.05) with fx.confirmed_at +10s.
-            clock.t = NOW + 10.0
-            m1_adv = replace(m_fixed, confirmed_at=NOW + 10.0)
-            m2_price = replace(m_fx_ts, selections=(_sel("m2-o", 2.05, "over"), m_fx_ts.selections[1]))
-            fx2 = replace(fx1, confirmed_at=NOW + 10.0, markets=(m1_adv, m2_price, m_hdr_block))
-            push(Batch("BookA", "prematch", "e1", 3, DELTA, clock.t, Health(True, "ok", (), 60.0), after=2, fixtures=(fx2,)))
-            # m1_adv: +3 confirmed, +3 unchanged; m2_price: +2 confirmed, +1 unchanged, +1 price
-            self.assertEqual(q.totals["confirmed_selections"], 2 + 5)
-            self.assertEqual(q.totals["unchanged"], 2 + 4)
-            self.assertEqual(q.totals["price"], 1)
+                # Delta 2: m1 advances its own confirmed_at (+10s) reusing same selections tuple,
+                # m2 changes one selection price (1.9 -> 2.05) with fx.confirmed_at +10s.
+                clock.t = NOW + 10.0
+                m1_adv = replace(m_fixed, confirmed_at=NOW + 10.0)
+                m2_price = replace(m_fx_ts, selections=(_sel("m2-o", 2.05, "over"), m_fx_ts.selections[1]))
+                fx2 = replace(fx1, confirmed_at=NOW + 10.0, markets=(m1_adv, m2_price, m_hdr_block))
+                push(Batch("BookA", "prematch", "e1", 3, DELTA, clock.t, Health(True, "ok", (), 60.0), after=2, fixtures=(fx2,)))
+                # m1_adv: +3 confirmed, +3 unchanged; m2_price: +2 confirmed, +1 unchanged, +1 price
+                self.assertEqual(q.totals["confirmed_selections"], 2 + 5)
+                self.assertEqual(q.totals["unchanged"], 2 + 4)
+                self.assertEqual(q.totals["price"], 1)
 
-            # Delta 3: clock_ahead market timestamp (> t + CLOCK_AHEAD_SEC) MUST NOT count as advancing!
-            clock.t = NOW + 15.0
-            m1_ahead = replace(m1_adv, confirmed_at=clock.t + CLOCK_AHEAD_SEC + 10.0)
-            fx3 = replace(fx2, confirmed_at=NOW + 10.0, markets=(m1_ahead, m2_price, m_hdr_block))
-            push(Batch("BookA", "prematch", "e1", 4, DELTA, clock.t, Health(True, "ok", (), 60.0), after=3, fixtures=(fx3,)))
-            self.assertEqual(q.totals["confirmed_selections"], 7)
-            self.assertEqual(q.totals["unchanged"], 6)
+                # Delta 3: clock_ahead market timestamp (> t + CLOCK_AHEAD_SEC) MUST NOT count as advancing!
+                clock.t = NOW + 15.0
+                m1_ahead = replace(m1_adv, confirmed_at=clock.t + CLOCK_AHEAD_SEC + 10.0)
+                fx3 = replace(fx2, confirmed_at=NOW + 10.0, markets=(m1_ahead, m2_price, m_hdr_block))
+                push(Batch("BookA", "prematch", "e1", 4, DELTA, clock.t, Health(True, "ok", (), 60.0), after=3, fixtures=(fx3,)))
+                self.assertEqual(q.totals["confirmed_selections"], 7)
+                self.assertEqual(q.totals["unchanged"], 6)
+            finally:
+                hist.close()
 
 
 class ResolveSingleStreamTests(unittest.TestCase):

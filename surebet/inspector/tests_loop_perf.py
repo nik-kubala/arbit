@@ -564,7 +564,13 @@ def test_lightweight_compare_summarize_parity() -> None:
     assert v_lite["decisions"] == v_full["decisions"]
     assert v_lite["distinct"] == v_full["distinct"]
     assert v_lite["rejections"] == v_full["rejections"]
-    assert set(v_lite["pairs"].keys()) == {"verified", "diagnostic"}
+    assert v_full["pairs"] == {"verified": 3, "diagnostic": 1, "tracked": True}, v_full["pairs"]
+    assert v_lite["pairs"] == {"verified": None, "diagnostic": None, "tracked": False}, v_lite["pairs"]
+    assert v_lite["last"]["verified_pairs"] == 3 and v_lite["last"]["unverified_pairs"] == 1
+    # Mixed full -> lightweight on the same lane flips tracked=False instead of reporting stale/partial counts
+    cmp_full.processed("A", SimpleNamespace(seq=2, now=BASE_T + 2.0), s_lite, metrics, 1, comp.counts)
+    v_mixed = cmp_full.record(BASE_T + 3.0)["lanes"]["A"]
+    assert v_mixed["pairs"] == {"verified": None, "diagnostic": None, "tracked": False}, v_mixed["pairs"]
 
 
 def test_lightweight_compare_summarize_excludes_verified_subset_in_3book_clique() -> None:
@@ -923,6 +929,101 @@ def test_parallel_revalidation_preserves_high_roi_post_detection_cutoff() -> Non
             rev.close(wait=False)
 
 
+def test_parallel_revalidation_saturated_leg_pool_pickup_timing() -> None:
+    """When `_leg_pool` workers are saturated, a queued bookmaker group's `start_mono`
+    MUST be stamped at worker pickup (not submit time) so `queue_wait_ms` captures leg-pool
+    queue delay and `collector_roundtrip_ms` measures only leg refresh execution."""
+    clock = _Clock(BASE_T)
+    hub = _SnapFakeHub(clock)
+    now = clock.t
+    hub.fixtures[("BookA", "prematch", "f1")] = _reval_fx("f1", "m1", "s1", 2.20, now - 20)
+    hub.fixtures[("BookB", "prematch", "f2")] = _reval_fx("f2", "m2", "s2", 2.20, now - 20)
+
+    book_a_started = threading.Event()
+    book_b_started = threading.Event()
+
+    def handler(req):
+        if req.bookmaker == "BookA":
+            book_a_started.set()
+            time.sleep(0.02)
+        else:
+            book_b_started.set()
+            time.sleep(0.04)
+        t = now + 0.30
+        with hub._lock:
+            key = (req.bookmaker, "prematch", req.fixture_id)
+            m = hub.fixtures[key].markets[0]
+            hub.fixtures[key] = _reval_fx(req.fixture_id, m.id, m.selections[0].id, 2.20, t)
+        return refresh_mod.RefreshResult(
+            req.request_id, req.candidate_id, req.bookmaker, req.fixture_id,
+            refresh_mod.STATUS_REFRESHED, elapsed_ms=40,
+            matched_requested_markets=True, matched_requested_selections=True,
+        )
+
+    hub.on_refresh = handler
+    opp = {
+        "key": "opp-sat-pool", "live": False, "profit": 10.0, "market": "h2h",
+        "settlement": "verified", "klass": "confirmed", "event": {"sport": "tennis"}, "stake": 100.0,
+        "legs": [
+            {"bookmaker": "BookA", "source": "prematch", "fixture": "f1", "market_id": "m1",
+             "selection_id": "s1", "price": 2.20, "outcome": "home"},
+            {"bookmaker": "BookB", "source": "prematch", "fixture": "f2", "market_id": "m2",
+             "selection_id": "s2", "price": 2.20, "outcome": "away"},
+        ],
+    }
+
+    rev = ArbRevalidator(hub, clock=clock, auto_enabled=False, max_workers=2)
+    assert rev._leg_pool is not None
+    pool_size = getattr(rev._leg_pool, "_max_workers", 6)
+    barrier = threading.Barrier(pool_size + 1, timeout=5.0)
+    release = threading.Event()
+
+    def blocker():
+        barrier.wait()
+        release.wait(timeout=5.0)
+
+    blocker_futs = [rev._leg_pool.submit(blocker) for _ in range(pool_size)]
+    result_box: dict = {}
+
+    def run_reval():
+        try:
+            result_box["res"] = rev.revalidate_sync(opp, None, now=now, force=True)
+        except BaseException as exc:  # noqa: BLE001
+            result_box["err"] = exc
+
+    try:
+        # Ensure every `_leg_pool` worker thread is actively occupied before submitting opp
+        barrier.wait()
+        th = threading.Thread(target=run_reval)
+        th.start()
+        # BookB is submitted to `_leg_pool` before BookA starts running inline
+        assert book_a_started.wait(timeout=3.0), "inline BookA refresh did not start"
+        time.sleep(0.18)
+        assert not book_b_started.is_set(), "BookB should still be queued while `_leg_pool` is saturated"
+        release.set()
+        th.join(timeout=5.0)
+        assert not th.is_alive(), "revalidation thread hung after releasing `_leg_pool`"
+        assert "err" not in result_box, result_box.get("err")
+        res = result_box["res"]
+        assert res["status"] == "confirmed", res
+        legs = {l["bookmaker"]: l for l in res["legs"]}
+        leg_a, leg_b = legs["BookA"], legs["BookB"]
+        # BookA ran inline immediately; BookB waited >=150 ms in `_leg_pool` then executed ~40 ms refresh
+        assert leg_a["queue_wait_ms"] < 50.0, leg_a
+        assert leg_b["queue_wait_ms"] >= 150.0, f"expected leg_pool queue delay in queue_wait_ms, got {leg_b}"
+        assert 30.0 <= leg_b["collector_roundtrip_ms"] < leg_b["queue_wait_ms"], leg_b
+        assert abs(leg_b["total_ms"] - (leg_b["queue_wait_ms"] + leg_b["collector_roundtrip_ms"])) <= 0.01, leg_b
+        assert leg_b["total_ms"] >= 190.0, leg_b
+        # Record collector_roundtrip_ms measures critical-path collector work (excludes leg_pool queue wait)
+        assert res["timings"]["collector_roundtrip_ms"] < leg_b["queue_wait_ms"], res["timings"]
+        assert res["timings"]["total_ms"] >= leg_b["total_ms"] - 5.0, res["timings"]
+    finally:
+        release.set()
+        for f in blocker_futs:
+            f.result(timeout=5.0)
+        rev.close(wait=False)
+
+
 # ------------------------------------------------------------------ 6. P0 #1 Gen-2 GC guard
 
 
@@ -962,8 +1063,9 @@ def run() -> None:
     test_parallel_revalidation_distinct_books_speedup_and_snapshot_reuse()
     test_parallel_revalidation_serializes_same_bookmaker()
     test_parallel_revalidation_preserves_high_roi_post_detection_cutoff()
+    test_parallel_revalidation_saturated_leg_pool_pickup_timing()
     test_hub_maybe_full_gc_guard()
-    print("tests_loop_perf: ALL OK (13 scenarios)")
+    print("tests_loop_perf: ALL OK (14 scenarios)")
 
 
 if __name__ == "__main__":
