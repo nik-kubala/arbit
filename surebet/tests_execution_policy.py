@@ -223,12 +223,21 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(soft_w[0]['severity'], 'warn')
         self.assertEqual(soft_w[0]['age_kind'], 'confirmed')
         self.assertEqual(soft_w[0]['age_sec'], 10.5)
-        self.assertEqual(soft_w[0]['age_label'], '10 s')
+        self.assertEqual(soft_w[0]['age_label'], '11 s')
         self.assertEqual(soft_w[0]['threshold_sec'], 10.0)
+        self.assertIn('11 s', soft_w[0]['message'])
         self.assertIn('spomaľuje sa', soft_w[0]['message'])
         self.assertNotIn('simulácia', soft_w[0]['message'])
 
+        # Boundary 10.2s rounds to 10s -> must NOT emit self-contradictory "10 s" + "(> 10 s)"
+        soft_edge = evaluate_latency_cutoff(10.2, DEFAULTS)
+        self.assertEqual(soft_edge[0]['field'], 'policy_latency_soft_warn')
+        self.assertEqual(soft_edge[0]['age_label'], '10 s')
+        self.assertNotIn('pred 10 s', soft_edge[0]['message'])
+        self.assertIn('spomaľuje sa (> 10 s)', soft_edge[0]['message'])
+
         # Boundary 15.0s is still soft (>10, not >15); 15.01s escalates to single hard warning
+        # without tautological "15 s > 15 s"
         self.assertEqual(evaluate_latency_cutoff(15.0, DEFAULTS)[0]['field'], 'policy_latency_soft_warn')
         hard_w = evaluate_latency_cutoff(15.01, DEFAULTS)
         self.assertEqual(len(hard_w), 1)
@@ -238,7 +247,8 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(hard_w[0]['age_label'], '15 s')
         self.assertEqual(hard_w[0]['threshold_sec'], 15.0)
         self.assertEqual(hard_w[0]['breakeven_sim_sec'], 19.0)
-        self.assertIn('Potvrdenie vypršalo', hard_w[0]['message'])
+        self.assertIn('Potvrdenie vypršalo (> 15 s)', hard_w[0]['message'])
+        self.assertNotIn('15 s > 15 s', hard_w[0]['message'])
         self.assertNotIn('simulácia', hard_w[0]['message'])
         self.assertNotIn('15.01', hard_w[0]['message'])
 

@@ -64,7 +64,7 @@ def _cutoff_sec(value: Any, default: float) -> float:
 
 
 def _age_from_ts(ts: Any, now: float | None, *, clock_ahead: float) -> tuple[float | None, float | None]:
-    """Return (valid_ts, age_sec_1dp) bounded by clock-ahead tolerance."""
+    """Return (valid_ts, exact_age_sec) bounded by clock-ahead tolerance (never pre-rounded)."""
     t = _num(ts)
     if t is None or t <= 0.0:
         return None, None
@@ -73,19 +73,28 @@ def _age_from_ts(ts: Any, now: float | None, *, clock_ahead: float) -> tuple[flo
     raw = float(now) - t
     if raw < -clock_ahead:
         return t, None
-    return t, round(max(0.0, raw), 1)
+    return t, max(0.0, raw)
+
+
+def _age_1dp(age: float | None) -> float | None:
+    return round(age, 1) if age is not None else None
+
+
+def _round_half_up(val: float) -> int:
+    """Round non-negative float half-up (10.5 -> 11), matching JS Math.round."""
+    return int(math.floor(float(val) + 0.5))
 
 
 def format_age_sk(sec: float | int | None) -> str | None:
     """Format a non-negative duration in seconds into clean Slovak text.
 
-    Examples: 0 -> "0 s", 4.2 -> "4 s", 59.6 -> "1 m", 90 -> "1 m 30 s",
-    150.34 -> "2 m 30 s", 3900 -> "1 h 5 m". Never emits raw floats.
+    Examples: 0 -> "0 s", 4.2 -> "4 s", 10.5 -> "11 s", 59.5 -> "1 m", 90 -> "1 m 30 s",
+    150.34 -> "2 m 30 s", 3900 -> "1 h 5 m", 86400 -> "1 d". Never emits raw floats.
     """
     val = _finite_nonneg(sec)
     if val is None:
         return None
-    total = int(round(val))
+    total = _round_half_up(val)
     if total < 60:
         return f"{total} s"
     if total < 3600:
@@ -129,6 +138,18 @@ def _evaluate_zone(
     return "optimal", "ok"
 
 
+def _effective_hard_ref(hard_sec: float, publish_max_age_sec: float | None) -> float:
+    """Return the binding hard cutoff: min(hard_sec, publish_max_age_sec) when both > 0."""
+    pub = float(publish_max_age_sec) if (publish_max_age_sec is not None and publish_max_age_sec > 0.0) else 0.0
+    if hard_sec > 0.0 and pub > 0.0:
+        return min(hard_sec, pub)
+    if hard_sec > 0.0:
+        return hard_sec
+    if pub > 0.0:
+        return pub
+    return 15.0
+
+
 def _expired_copy(
     confirmed_age_sec: float | None,
     confirmed_age_label: str | None,
@@ -136,14 +157,22 @@ def _expired_copy(
     hard_ref: float,
     hard_lbl: str,
 ) -> tuple[str, str, str]:
-    """Build truthful expired copy — only cites `> hard_lbl` when age actually exceeds hard_ref."""
+    """Build truthful expired copy — only cites `age > hard_lbl` when rounded age > hard_ref."""
     exceeded_hard = (
         confirmed_age_sec is not None
         and hard_ref > 0.0
         and confirmed_age_sec > hard_ref
     )
-    if confirmed_age_label is not None and exceeded_hard:
+    rounded_exceeds = (
+        exceeded_hard
+        and confirmed_age_sec is not None
+        and _round_half_up(confirmed_age_sec) > hard_ref
+    )
+    if confirmed_age_label is not None and rounded_exceeds:
         paren: str | None = f"{confirmed_age_label} > {hard_lbl}"
+    elif exceeded_hard and hard_ref > 0.0:
+        # Avoid tautological "15 s > 15 s" at boundary like 15.01 s
+        paren = f"> {hard_lbl}"
     elif confirmed_age_label is not None:
         paren = confirmed_age_label
     elif hard_ref > 0.0:
@@ -186,11 +215,14 @@ def _copy_for_opportunity(
 ) -> tuple[str, str, str, str | None, str | None]:
     """Return (severity, status_sk, badge_sk, banner_sk, reason)."""
     soft_lbl = format_threshold_sk(soft_sec)
-    hard_ref = hard_sec if hard_sec > 0.0 else (
-        float(publish_max_age_sec) if (publish_max_age_sec is not None and publish_max_age_sec > 0.0) else 15.0
-    )
+    hard_ref = _effective_hard_ref(hard_sec, publish_max_age_sec)
     hard_lbl = format_threshold_sk(hard_ref)
     ttl_lbl = format_threshold_sk(candidate_ttl_sec)
+    rounded_exceeds_soft = (
+        confirmed_age_sec is not None
+        and soft_sec > 0.0
+        and _round_half_up(confirmed_age_sec) > soft_sec
+    )
 
     if phase == "live":
         status = f"LIVE kurz · {passive_age_label}" if passive_age_label else "LIVE kurz"
@@ -202,7 +234,7 @@ def _copy_for_opportunity(
             "critical",
             "Overenie kurzu zlyhalo",
             "Overenie kurzu zlyhalo — nutná nová kontrola",
-            "Overenie kurzu zlyhalo — príležitosť nie je platná.",
+            None,
             rv_reason or "revalidation_invalidated",
         )
 
@@ -240,11 +272,12 @@ def _copy_for_opportunity(
             )
             return "ok", txt, txt, None, None
         if reaction_zone == "elevated":
-            age_part = f"pred {confirmed_age_label}" if confirmed_age_label else ""
-            txt = f"Potvrdené {age_part} · spomaľuje sa".replace("  ", " ")
-            banner = (
-                f"{txt} (> {soft_lbl}) — sledujte zmenu kurzu alebo znova overte."
-            )
+            if confirmed_age_label and (rounded_exceeds_soft or soft_sec <= 0.0):
+                txt = f"Potvrdené pred {confirmed_age_label} · spomaľuje sa"
+                banner = f"{txt} (> {soft_lbl}) — sledujte zmenu kurzu alebo znova overte."
+            else:
+                txt = f"Potvrdené · spomaľuje sa (> {soft_lbl})"
+                banner = f"{txt} — sledujte zmenu kurzu alebo znova overte."
             return "warn", txt, txt, banner, "reaction_window_elevated"
         status, badge, banner = _expired_copy(
             confirmed_age_sec, confirmed_age_label, hard_ref=hard_ref, hard_lbl=hard_lbl
@@ -260,11 +293,15 @@ def _copy_for_opportunity(
             )
             return "ok", txt, txt, None, None
         if reaction_zone == "elevated":
-            age_part = f"pred {confirmed_age_label}" if confirmed_age_label else ""
-            txt = f"Overené {age_part} · spomaľuje sa (bez garancie)".replace("  ", " ")
-            banner = (
-                f"Overené {age_part} · spomaľuje sa (> {soft_lbl}, bez garancie) — sledujte zmenu kurzu alebo znova overte."
-            ).replace("  ", " ")
+            if confirmed_age_label and (rounded_exceeds_soft or soft_sec <= 0.0):
+                txt = f"Overené pred {confirmed_age_label} · spomaľuje sa (bez garancie)"
+                banner = (
+                    f"Overené pred {confirmed_age_label} · spomaľuje sa (> {soft_lbl}, bez garancie) — "
+                    "sledujte zmenu kurzu alebo znova overte."
+                )
+            else:
+                txt = f"Overené · spomaľuje sa (> {soft_lbl}, bez garancie)"
+                banner = f"{txt} — sledujte zmenu kurzu alebo znova overte."
             return "warn", txt, txt, banner, "reaction_window_elevated"
         status, badge, banner = _expired_copy(
             confirmed_age_sec, confirmed_age_label, hard_ref=hard_ref, hard_lbl=hard_lbl
@@ -555,11 +592,11 @@ def build_opportunity_freshness(
             "bookmaker": bk,
             "phase": leg_phase,
             "passive_updated_at": passive_ts,
-            "passive_age_sec": passive_age,
+            "passive_age_sec": _age_1dp(passive_age),
             "passive_age_label": passive_age_lbl,
             "passive_within_ttl": passive_within,
             "confirmed_at": leg_confirmed_at,
-            "confirmed_age_sec": leg_confirmed_age,
+            "confirmed_age_sec": _age_1dp(leg_confirmed_age),
             "confirmed_age_label": leg_confirmed_lbl,
             "reaction_zone": leg_zone,
             "severity": leg_sev,
@@ -591,8 +628,32 @@ def build_opportunity_freshness(
     opp_confirmed_age: float | None = None
     opp_confirmed_lbl: str | None = None
     confirmed_bottleneck: str | None = None
+    leg_missing_or_clock_ahead = False
+    leg_expired_any = False
 
-    if opp_phase in ("confirmed_window", "estimated_window", "expired") and confirmed_ts_list:
+    if opp_phase in ("confirmed_window", "estimated_window"):
+        bad_age_leg = next((lf for lf in per_leg_out if lf["confirmed_age_sec"] is None), None)
+        leg_missing_or_clock_ahead = (not per_leg_out) or (bad_age_leg is not None)
+        leg_expired_any = any(lf["reaction_zone"] == "expired" for lf in per_leg_out)
+        if bad_age_leg is not None:
+            # Fail-closed: never let another leg's fresh confirmation mask a missing/clock-ahead leg
+            opp_confirmed_at = None
+            opp_confirmed_age = None
+            opp_confirmed_lbl = None
+            confirmed_bottleneck = bad_age_leg.get("bookmaker") or None
+        elif confirmed_ts_list:
+            opp_confirmed_at, confirmed_bottleneck = min(confirmed_ts_list, key=lambda x: x[0])
+            _, opp_confirmed_age = _age_from_ts(opp_confirmed_at, now, clock_ahead=clock_ahead)
+            if confirmed_ages:
+                max_c_age, max_c_bk = max(confirmed_ages, key=lambda x: x[0])
+                if opp_confirmed_age is None or max_c_age >= opp_confirmed_age:
+                    opp_confirmed_age = max_c_age
+                    confirmed_bottleneck = max_c_bk
+            opp_confirmed_lbl = format_age_sk(opp_confirmed_age)
+        elif isinstance(rv, dict):
+            opp_confirmed_at, opp_confirmed_age = _age_from_ts(rv.get("completed_at"), now, clock_ahead=clock_ahead)
+            opp_confirmed_lbl = format_age_sk(opp_confirmed_age)
+    elif opp_phase == "expired" and confirmed_ts_list:
         opp_confirmed_at, confirmed_bottleneck = min(confirmed_ts_list, key=lambda x: x[0])
         _, opp_confirmed_age = _age_from_ts(opp_confirmed_at, now, clock_ahead=clock_ahead)
         if confirmed_ages:
@@ -600,10 +661,6 @@ def build_opportunity_freshness(
             if opp_confirmed_age is None or max_c_age >= opp_confirmed_age:
                 opp_confirmed_age = max_c_age
                 confirmed_bottleneck = max_c_bk
-        opp_confirmed_lbl = format_age_sk(opp_confirmed_age)
-    elif opp_phase in ("confirmed_window", "estimated_window") and isinstance(rv, dict):
-        # Defensive fallback only when proved/est_live is True without per-leg timestamps
-        opp_confirmed_at, opp_confirmed_age = _age_from_ts(rv.get("completed_at"), now, clock_ahead=clock_ahead)
         opp_confirmed_lbl = format_age_sk(opp_confirmed_age)
 
     quotes_revalidated = opp_phase in ("confirmed_window", "estimated_window")
@@ -619,11 +676,16 @@ def build_opportunity_freshness(
     elif opp_phase == "expired":
         opp_zone = "expired"
     else:
+        over_pub = bool(
+            publish_max_age_sec is not None
+            and opp_confirmed_age is not None
+            and opp_confirmed_age > publish_max_age_sec
+        )
         opp_zone, _ = _evaluate_zone(
             opp_confirmed_age,
             soft_sec=soft_sec,
             hard_sec=hard_sec,
-            expired_override=False,
+            expired_override=(over_pub or leg_missing_or_clock_ahead or leg_expired_any),
         )
 
     opp_sev, status_sk, badge_sk, banner_sk, reason = _copy_for_opportunity(
@@ -648,12 +710,12 @@ def build_opportunity_freshness(
         "as_of": float(now) if (now is not None and math.isfinite(now)) else None,
         "phase": opp_phase,
         "passive_oldest_updated_at": passive_oldest_ts,
-        "passive_age_sec": passive_max_age,
+        "passive_age_sec": _age_1dp(passive_max_age),
         "passive_age_label": passive_max_lbl,
         "passive_within_ttl": passive_within_ttl,
         "candidate_ttl_sec": candidate_ttl_sec,
         "confirmed_at": opp_confirmed_at,
-        "confirmed_age_sec": opp_confirmed_age,
+        "confirmed_age_sec": _age_1dp(opp_confirmed_age),
         "confirmed_age_label": opp_confirmed_lbl,
         "quotes_revalidated": quotes_revalidated,
         "guarantee_verified": guarantee_verified,
@@ -694,32 +756,15 @@ def apply_latency_thresholds(opp_view: dict[str, Any], policy_dict: dict[str, An
     publish_max = _num(old_f.get("publish_max_age_sec"))
     cand_ttl = float(_num(old_f.get("candidate_ttl_sec")) or 300.0)
     is_active = opp_view.get("state") == "active"
+    as_of = _num(old_f.get("as_of"))
+    clock_ahead = float(ingestion_freshness.DEFAULT_PREMATCH_POLICY.clock_ahead_sec)
 
-    if phase in ("confirmed_window", "estimated_window"):
-        opp_zone, _ = _evaluate_zone(
-            _finite_nonneg(old_f.get("confirmed_age_sec")),
-            soft_sec=soft_sec,
-            hard_sec=hard_sec,
-            expired_override=False,
-        )
-    else:
-        opp_zone = str(old_f.get("reaction_zone") or "waiting")
-
-    rv_reason = old_f.get("reason") if phase == "invalidated" else None
-    opp_sev, status_sk, badge_sk, banner_sk, reason = _copy_for_opportunity(
-        phase=phase,
-        reaction_zone=opp_zone,
-        passive_age_label=old_f.get("passive_age_label"),
-        passive_within_ttl=old_f.get("passive_within_ttl"),
-        candidate_ttl_sec=cand_ttl,
-        confirmed_age_sec=_finite_nonneg(old_f.get("confirmed_age_sec")),
-        confirmed_age_label=old_f.get("confirmed_age_label"),
-        publish_max_age_sec=publish_max,
-        soft_sec=soft_sec,
-        hard_sec=hard_sec,
-        rv_reason=rv_reason,
-        is_active=is_active,
-    )
+    def _exact_or_stored_age(entry: dict[str, Any]) -> float | None:
+        cat_val = _num(entry.get("confirmed_at"))
+        if as_of is not None and cat_val is not None and cat_val > 0.0:
+            _, exact = _age_from_ts(cat_val, as_of, clock_ahead=clock_ahead)
+            return exact
+        return _finite_nonneg(entry.get("confirmed_age_sec"))
 
     new_legs_f: list[dict[str, Any]] = []
     for lf in old_f.get("legs") or ():
@@ -727,7 +772,7 @@ def apply_latency_thresholds(opp_view: dict[str, Any], policy_dict: dict[str, An
             continue
         lphase = str(lf.get("phase") or "passive_catalog")
         if lphase in ("confirmed", "estimated"):
-            cage = _finite_nonneg(lf.get("confirmed_age_sec"))
+            cage = _exact_or_stored_age(lf)
             over_pub = bool(publish_max is not None and cage is not None and cage > publish_max)
             lzone, lsev = _evaluate_zone(cage, soft_sec=soft_sec, hard_sec=hard_sec, expired_override=over_pub)
             new_legs_f.append({
@@ -744,6 +789,38 @@ def apply_latency_thresholds(opp_view: dict[str, Any], policy_dict: dict[str, An
             })
         else:
             new_legs_f.append(dict(lf))
+
+    opp_cage = _exact_or_stored_age(old_f)
+    if phase in ("confirmed_window", "estimated_window"):
+        any_leg_bad = (
+            (not new_legs_f and opp_cage is None)
+            or any(lf.get("confirmed_age_sec") is None or lf.get("reaction_zone") == "expired" for lf in new_legs_f)
+        )
+        over_pub_opp = bool(publish_max is not None and opp_cage is not None and opp_cage > publish_max)
+        opp_zone, _ = _evaluate_zone(
+            opp_cage,
+            soft_sec=soft_sec,
+            hard_sec=hard_sec,
+            expired_override=(over_pub_opp or any_leg_bad),
+        )
+    else:
+        opp_zone = str(old_f.get("reaction_zone") or "waiting")
+
+    rv_reason = old_f.get("reason") if phase == "invalidated" else None
+    opp_sev, status_sk, badge_sk, banner_sk, reason = _copy_for_opportunity(
+        phase=phase,
+        reaction_zone=opp_zone,
+        passive_age_label=old_f.get("passive_age_label"),
+        passive_within_ttl=old_f.get("passive_within_ttl"),
+        candidate_ttl_sec=cand_ttl,
+        confirmed_age_sec=opp_cage,
+        confirmed_age_label=old_f.get("confirmed_age_label"),
+        publish_max_age_sec=publish_max,
+        soft_sec=soft_sec,
+        hard_sec=hard_sec,
+        rv_reason=rv_reason,
+        is_active=is_active,
+    )
 
     new_f = {
         **old_f,

@@ -31,6 +31,7 @@ from .arb import Lane
 from .freshness_ux import (
     SCHEMA_VERSION,
     apply_latency_thresholds,
+    build_opportunity_freshness,
     format_age_sk,
 )
 from .revalidator import _opp_fingerprint
@@ -265,10 +266,12 @@ class FreshnessUxTests(unittest.TestCase):
     def test_format_age_sk_clean_and_never_raw_float(self):
         self.assertEqual(format_age_sk(0), "0 s")
         self.assertEqual(format_age_sk(0.4), "0 s")
+        self.assertEqual(format_age_sk(0.5), "1 s")
         self.assertEqual(format_age_sk(4.2), "4 s")
+        self.assertEqual(format_age_sk(10.5), "11 s")
         self.assertEqual(format_age_sk(12), "12 s")
         self.assertEqual(format_age_sk(59.4), "59 s")
-        self.assertEqual(format_age_sk(59.6), "1 m")
+        self.assertEqual(format_age_sk(59.5), "1 m")
         self.assertEqual(format_age_sk(60), "1 m")
         self.assertEqual(format_age_sk(90), "1 m 30 s")
         self.assertEqual(format_age_sk(150.34), "2 m 30 s")
@@ -362,16 +365,137 @@ class FreshnessUxTests(unittest.TestCase):
         self.assertNotIn("5 s > 15 s", f1["banner_sk"])
 
         # Case 2: ROI >= 10% expired at 16 s (> 15 s publish limit) while operator sets reaction_hard_sec = 25 s
+        # Binding effective_hard = min(25, 15) = 15 s -> cites "16 s > 15 s", NEVER "16 s > 25 s"
         row_12 = _make_row(clock, price_a=2.30, price_b=2.20, profit=12.0, age_a=40.0, age_b=10.0)
         rv_16 = _make_reval(row_12, status="confirmed", confirmed_ats=(clock.t - 16.0, clock.t - 2.0), profit=12.0)
         v_16 = _lane_view(clock, row_12, rv_16)
         v_16_custom = apply_latency_thresholds(v_16, {"latency_warn_soft_sec": 10.0, "latency_warn_hard_sec": 25.0})
         f2 = v_16_custom["freshness"]
         self.assertEqual(f2["phase"], "expired")
-        self.assertEqual(f2["badge_sk"], "Potvrdenie vypršalo (16 s) — nutná nová kontrola")
-        self.assertEqual(f2["banner_sk"], "Potvrdenie vypršalo (16 s) — nutná nová kontrola kurzu pred podaním.")
+        self.assertEqual(f2["reaction_zone"], "expired")
+        self.assertEqual(f2["badge_sk"], "Potvrdenie vypršalo (16 s > 15 s) — nutná nová kontrola")
+        self.assertEqual(f2["banner_sk"], "Potvrdenie vypršalo (16 s > 15 s) — nutná nová kontrola kurzu pred podaním.")
         self.assertNotIn("16 s > 25 s", f2["badge_sk"])
         self.assertNotIn("16 s > 25 s", f2["banner_sk"])
+
+        # Case 3: apply_latency_thresholds on confirmed_window with confirmed_age=16 s > publish_max=15 s
+        # and hard=25 s -> BOTH opp and leg MUST stay expired (opp/leg parity, binding 15 s cap)
+        opp_f_raw, legs_f_raw = build_opportunity_freshness(
+            raw_row=row_12,
+            view_legs=row_12["legs"],
+            reval=rv_16,
+            now=clock.t,
+            proved=True,
+            est_live=False,
+            actionable=True,
+            actionable_until=clock.t + 5.0,
+            manual_review_until=None,
+            profit_pct=12.0,
+        )
+        synthetic_view = {
+            **row_12,
+            "legs": [dict(l, freshness=lf) for l, lf in zip(row_12["legs"], legs_f_raw)],
+            "freshness": opp_f_raw,
+        }
+        v_par = apply_latency_thresholds(synthetic_view, {"latency_warn_soft_sec": 10.0, "latency_warn_hard_sec": 25.0})
+        self.assertEqual(v_par["freshness"]["reaction_zone"], "expired")
+        self.assertEqual(v_par["freshness"]["severity"], "critical")
+        self.assertEqual(v_par["legs"][0]["freshness"]["reaction_zone"], "expired")
+        self.assertEqual(v_par["freshness"]["badge_sk"], "Potvrdenie vypršalo (16 s > 15 s) — nutná nová kontrola")
+        self.assertNotIn("16 s > 25 s", v_par["freshness"]["badge_sk"])
+
+        # Case 4: Boundary ages 15.01 s and 10.2 s never emit tautological "15 s > 15 s" or "10 s (> 10 s)"
+        row_b = _make_row(clock, age_a=50.0, age_b=10.0, profit=5.0)
+        rv_1501 = _make_reval(row_b, status="confirmed", confirmed_ats=(clock.t - 15.01, clock.t - 2.0))
+        opp_1501, _ = build_opportunity_freshness(
+            raw_row=row_b,
+            view_legs=row_b["legs"],
+            reval=rv_1501,
+            now=clock.t,
+            proved=True,
+            est_live=False,
+            actionable=True,
+            actionable_until=clock.t + 14.9,
+            manual_review_until=None,
+            profit_pct=5.0,
+        )
+        self.assertEqual(opp_1501["reaction_zone"], "expired")
+        self.assertEqual(opp_1501["badge_sk"], "Potvrdenie vypršalo (> 15 s) — nutná nová kontrola")
+        self.assertNotIn("15 s > 15 s", opp_1501["badge_sk"])
+        self.assertNotIn("15 s > 15 s", opp_1501["banner_sk"])
+
+        rv_102 = _make_reval(row_b, status="confirmed", confirmed_ats=(clock.t - 10.2, clock.t - 2.0))
+        opp_102, _ = build_opportunity_freshness(
+            raw_row=row_b,
+            view_legs=row_b["legs"],
+            reval=rv_102,
+            now=clock.t,
+            proved=True,
+            est_live=False,
+            actionable=True,
+            actionable_until=clock.t + 19.8,
+            manual_review_until=None,
+            profit_pct=5.0,
+        )
+        self.assertEqual(opp_102["reaction_zone"], "elevated")
+        self.assertNotIn("pred 10 s", opp_102["badge_sk"])
+        self.assertIn("spomaľuje sa (> 10 s)", opp_102["banner_sk"])
+
+    def test_multi_leg_fail_closed_clock_ahead_and_missing_confirmed_at(self):
+        clock = _Clock(1_700_000_200.0)
+        row = _make_row(clock, book_a="NikeSK", book_b="Tipos", age_a=20.0, age_b=10.0, profit=5.0)
+
+        # Sub-case 1: Leg 0 is clock-ahead (+60 s -> confirmed_age_sec=None), Leg 1 is fresh 2 s
+        rv_skew = _make_reval(row, status="confirmed", confirmed_ats=(clock.t + 60.0, clock.t - 2.0))
+        opp_skew, legs_skew = build_opportunity_freshness(
+            raw_row=row,
+            view_legs=row["legs"],
+            reval=rv_skew,
+            now=clock.t,
+            proved=True,
+            est_live=False,
+            actionable=True,
+            actionable_until=clock.t + 25.0,
+            manual_review_until=None,
+            profit_pct=5.0,
+        )
+        self.assertIsNone(legs_skew[0]["confirmed_age_sec"])
+        self.assertEqual(legs_skew[0]["reaction_zone"], "expired")
+        self.assertEqual(legs_skew[1]["reaction_zone"], "optimal")
+        self.assertEqual(opp_skew["reaction_zone"], "expired")
+        self.assertEqual(opp_skew["severity"], "critical")
+        self.assertIsNone(opp_skew["confirmed_age_sec"])
+        self.assertEqual(opp_skew["bottleneck_bookmaker"], "NikeSK")
+
+        # Sub-case 2: Leg 0 missing confirmed_at (None), Leg 1 is fresh 2 s in confirmed_window
+        rv_miss = _make_reval(row, status="confirmed", confirmed_ats=(None, clock.t - 2.0))
+        opp_miss, legs_miss = build_opportunity_freshness(
+            raw_row=row,
+            view_legs=row["legs"],
+            reval=rv_miss,
+            now=clock.t,
+            proved=True,
+            est_live=False,
+            actionable=True,
+            actionable_until=clock.t + 25.0,
+            manual_review_until=None,
+            profit_pct=5.0,
+        )
+        self.assertIsNone(legs_miss[0]["confirmed_age_sec"])
+        self.assertEqual(opp_miss["reaction_zone"], "expired")
+        self.assertEqual(opp_miss["severity"], "critical")
+        self.assertIsNone(opp_miss["confirmed_age_sec"])
+        self.assertEqual(opp_miss["bottleneck_bookmaker"], "NikeSK")
+
+        # apply_latency_thresholds must preserve fail-closed expired when a leg has confirmed_age_sec=None
+        syn = {
+            **row,
+            "legs": [dict(l, freshness=lf) for l, lf in zip(row["legs"], legs_skew)],
+            "freshness": opp_skew,
+        }
+        over = apply_latency_thresholds(syn, {"latency_warn_soft_sec": 20.0, "latency_warn_hard_sec": 25.0})
+        self.assertEqual(over["freshness"]["reaction_zone"], "expired")
+        self.assertEqual(over["freshness"]["severity"], "critical")
 
     def test_refreshing_ignores_stale_prev_legs(self):
         clock = _Clock(1_700_000_200.0)
@@ -535,6 +659,7 @@ class FreshnessUxTests(unittest.TestCase):
         self.assertFalse(v_mix["actionable"])
         self.assertEqual(v_mix["freshness_phase"], "invalidated")
         self.assertEqual(v_mix["freshness"]["reaction_zone"], "invalidated")
+        self.assertIsNone(v_mix["freshness"]["banner_sk"])
         self.assertEqual(v_mix["legs"][0]["freshness"]["phase"], "confirmed")
         self.assertEqual(v_mix["legs"][0]["freshness"]["reaction_zone"], "optimal")
         self.assertEqual(v_mix["legs"][0]["freshness"]["badge_sk"], "NikeSK · potvrdené 4 s")
@@ -579,6 +704,7 @@ class FreshnessUxTests(unittest.TestCase):
         self.assertFalse(v_5300["actionable"])
         self.assertEqual(v_5300["freshness_phase"], "invalidated")
         self.assertEqual(v_5300["freshness"]["reaction_zone"], "invalidated")
+        self.assertIsNone(v_5300["freshness"]["banner_sk"])
         self.assertFalse(v_5300["freshness"]["reaction_window_applicable"])
         self.assertIsNone(v_5300["legs"][0]["confirmed_at"])
         self.assertIsNone(v_5300["legs"][0]["freshness"]["confirmed_at"])

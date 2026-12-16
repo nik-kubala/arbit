@@ -398,9 +398,14 @@ def _cutoff_number(value, default: float) -> float:
     return float(default)
 
 
+def _round_half_up(val: float) -> int:
+    """Round non-negative float half-up (10.5 -> 11), matching JS Math.round."""
+    return int(math.floor(float(val) + 0.5))
+
+
 def _format_age_sk(age_sec: float) -> str:
-    """Format a non-negative age in seconds cleanly (e.g. '12 s', '1 m 30 s')."""
-    total = int(round(float(age_sec)))
+    """Format a non-negative age in seconds cleanly (e.g. '11 s', '1 m 30 s', '1 d')."""
+    total = _round_half_up(float(age_sec))
     if total < 60:
         return f"{total} s"
     if total < 3600:
@@ -445,10 +450,12 @@ def evaluate_latency_cutoff(
     p = policy_dict if isinstance(policy_dict, dict) else {}
     soft = _cutoff_number(p.get("latency_warn_soft_sec"), OPTIONAL_DEFAULTS["latency_warn_soft_sec"])
     hard = _cutoff_number(p.get("latency_warn_hard_sec"), OPTIONAL_DEFAULTS["latency_warn_hard_sec"])
+    rounded_age = _round_half_up(age_val)
     age_lbl = _format_age_sk(age_val)
 
     if hard > 0 and age_val > hard:
         hard_lbl = _format_threshold_sk(hard)
+        paren = f"{age_lbl} > {hard_lbl}" if rounded_age > hard else f"> {hard_lbl}"
         return [{
             "field": "policy_latency_hard_warn",
             "severity": "hard_warn",
@@ -459,12 +466,19 @@ def evaluate_latency_cutoff(
             "soft_threshold_sec": soft,
             "breakeven_sim_sec": SIM_BREAKEVEN_LATENCY_SEC,
             "message": (
-                f"Potvrdenie vypršalo ({age_lbl} > {hard_lbl}) — "
+                f"Potvrdenie vypršalo ({paren}) — "
                 "nutná nová kontrola kurzu pred podaním."
             ),
         }]
     if soft > 0 and age_val > soft:
         soft_lbl = _format_threshold_sk(soft)
+        soft_msg = (
+            f"Potvrdené pred {age_lbl} · spomaľuje sa (> {soft_lbl}) — "
+            "sledujte zmenu kurzu alebo znova overte."
+            if rounded_age > soft
+            else f"Potvrdené · spomaľuje sa (> {soft_lbl}) — "
+            "sledujte zmenu kurzu alebo znova overte."
+        )
         return [{
             "field": "policy_latency_soft_warn",
             "severity": "warn",
@@ -474,10 +488,7 @@ def evaluate_latency_cutoff(
             "threshold_sec": soft,
             "hard_threshold_sec": hard,
             "breakeven_sim_sec": SIM_BREAKEVEN_LATENCY_SEC,
-            "message": (
-                f"Potvrdené pred {age_lbl} · spomaľuje sa (> {soft_lbl}) — "
-                "sledujte zmenu kurzu alebo znova overte."
-            ),
+            "message": soft_msg,
         }]
     return []
 
