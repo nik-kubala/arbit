@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 from ..ingestion.contract import DELTA, SNAPSHOT, Batch, Fixture, Health, Market, Selection, Semantics
 from ..ingestion.store import OddsStore
 from .history import History
-from .quality import MinuteCounts, QualityHistory, request_yield, summarize
+from .quality import MinuteCounts, QualityHistory, native_inputs, request_yield, row_state, summarize
 from .tracker import Tracker
 
 
@@ -110,6 +110,201 @@ def test_confirmation_then_redefinition():
         history.close()
 
 
+def test_row_state_and_native_inputs():
+    now = 1_000_000.0
+    body = {
+        "updated": now - 5.0,
+        "bookmakers": {
+            "fortuna": {
+                "bookmaker": "FortunaSK",
+                "adapter": {
+                    "prematch": {
+                        "http": {
+                            "requests": 5000,
+                            "bytes_body": 25_000_000,
+                            "consecutive_failures": 0,
+                            "terminal": False,
+                            "paused_until": None,
+                        },
+                        "coverage": {"eligible": 1847, "with_detail": 1846, "discovery_complete": False},
+                        "fixtures": {"overdue": 1},
+                        "tournaments": {"listed": 400, "fetched_ok": 399, "failed": 1},
+                        "sports": {"error": None, "tournaments": {"ok": 25, "failed": 0}},
+                    },
+                },
+            },
+        },
+    }
+    ni = native_inputs(body, "fortuna", now - 5.0)["prematch"]
+    assert ni["requests"] == 5000 and ni["overdue"] == 1
+    assert (ni["discovery_done"], ni["tournaments_failed"]) == (399, 1)
+    assert (ni["sports_ok"], ni["sports_failed"], ni["sports_error"]) == (25, 0, False)
+    assert (ni["consecutive_failures"], ni["http_terminal"], ni["http_paused_until"]) == (0, False, None)
+    # prázdna dráha bez requests/coverage/fixtures/tournaments sa naďalej preskočí
+    assert native_inputs({"bookmakers": {"fortuna": {"adapter": {"prematch": {"http": {"adaptive_rate": {}}}}}}},
+                         "fortuna", now) == {}
+
+    healthy_freshness = {
+        "selection": {"fresh": 263_601, "expired": 0, "unknown": 0},
+        "market": {"fresh": 115_043, "expired": 0, "unknown": 4},
+    }
+    healthy_cov = {"received": 1847, "overdue": 1}
+    healthy_rate = {"stale": False, "observed_rps": 15.375, "error_rate": 0.0, "backoff_until": None}
+    kw = dict(available=True, usable=True, v_reasons=(), collector_state=None,
+              freshness=healthy_freshness, coverage=healthy_cov, rate=healthy_rate, native=ni, now=now)
+
+    # 1. Zdravá FortunaSK s drobným posunom katalógu (0 expirovaných, 15.38 rps, 115k trhov) -> ok.
+    assert row_state("degraded", **kw) == "ok"
+    # 2. Skutočná expirácia výberov alebo trhov -> degraded ostáva.
+    assert row_state("degraded", **{**kw, "freshness": {**healthy_freshness,
+                                                        "selection": {"fresh": 263_600, "expired": 1, "unknown": 0}}}) == "degraded"
+    assert row_state("degraded", **{**kw, "freshness": {**healthy_freshness,
+                                                        "market": {"fresh": 115_042, "expired": 1, "unknown": 4}}}) == "degraded"
+    # 3. Zastavený príjem / chýbajúce čerstvé dáta / veľa neznámych časov -> degraded ostáva.
+    assert row_state("degraded", **{**kw, "freshness": {**healthy_freshness,
+                                                        "selection": {"fresh": 0, "expired": 0, "unknown": 0}}}) == "degraded"
+    assert row_state("degraded", **{**kw, "freshness": {**healthy_freshness,
+                                                        "market": {"fresh": 100, "expired": 0, "unknown": 20}}}) == "degraded"
+    assert row_state("degraded", **{**kw, "rate": {**healthy_rate, "observed_rps": 0.0}}) == "degraded"
+    # 4. Chýbajúca alebo stale telemetria tempa, HTTP chyby alebo aktívny backoff -> degraded ostáva.
+    assert row_state("degraded", **{**kw, "rate": None}) == "degraded"
+    assert row_state("degraded", **{**kw, "rate": {**healthy_rate, "stale": True}}) == "degraded"
+    assert row_state("degraded", **{**kw, "rate": {**healthy_rate, "error_rate": 0.05}}) == "degraded"
+    assert row_state("degraded", **{**kw, "rate": {**healthy_rate, "backoff_until": now + 30.0}}) == "degraded"
+    assert row_state("degraded", **{**kw, "rate": {**healthy_rate, "backoff_until": now - 1.0}}) == "ok"
+    # 5. Skutočný backlog po lehote (>= 25 alebo >= 5 %) -> degraded ostáva.
+    assert row_state("degraded", **{**kw, "coverage": {"received": 1847, "overdue": 25}}) == "degraded"
+    assert row_state("degraded", **{**kw, "coverage": {"received": 50, "overdue": 3}}) == "degraded"
+    # 6. Natívne HTTP/štruktúrne zlyhania -> degraded ostáva.
+    assert row_state("degraded", **{**kw, "native": {**ni, "http_terminal": True}}) == "degraded"
+    assert row_state("degraded", **{**kw, "native": {**ni, "sports_error": True}}) == "degraded"
+    assert row_state("degraded", **{**kw, "native": {**ni, "http_paused_until": now + 10.0}}) == "degraded"
+    assert row_state("degraded", **{**kw, "native": {**ni, "consecutive_failures": 5}}) == "degraded"
+    assert row_state("degraded", **{**kw, "native": {**ni, "discovery_done": 300, "tournaments_failed": 100}}) == "degraded"
+    assert row_state("degraded", **{**kw, "native": {**ni, "sports_ok": 5, "sports_failed": 5}}) == "degraded"
+    # 7. Nepoužiteľný / nedostupný prúd / dôvody zdravia -> degraded ostáva.
+    assert row_state("degraded", **{**kw, "available": False}) == "degraded"
+    assert row_state("degraded", **{**kw, "usable": False}) == "degraded"
+    assert row_state("degraded", **{**kw, "v_reasons": ("silent",)}) == "degraded"
+    # 8. Terminálny stav brány má vždy prednosť; ostatné stavy prejdú nezmenené.
+    for term in ("denied", "rate_limited", "auth_required", "blocked", "stopped"):
+        assert row_state("degraded", **{**kw, "collector_state": term}) == term
+        assert row_state("ok", **{**kw, "collector_state": term}) == term
+    for passthrough in ("ok", "connected", "paused", "stopped", "error", "stale"):
+        assert row_state(passthrough, **kw) == passthrough
+
+
+def test_hub_ops_quality_row_fortuna_degraded_reconciliation():
+    import json
+    import requests
+    from ..ingestion import wire
+    from .devsource import DevSource, _x12
+    from .hub import Endpoint, Hub
+    from .ops import OpsMonitor, parse_ops_files
+
+    now = [1_000_000.0]
+    clock = lambda: now[0]
+    dev = DevSource(clock)
+    base_url = "http://fortuna-test.local"
+
+    class _FakeHTTP:
+        def get(self, url, params=None, headers=None, timeout=None):
+            code, body = wire.respond(dev.store, url[len(base_url):], {k: str(v) for k, v in (params or {}).items()})
+            r = requests.Response()
+            r.status_code, r._content, r.url = code, json.dumps(body).encode(), url
+            return r
+
+    def make_fxs(at: float, count: int = 25):
+        return [
+            Fixture(
+                f"ufo:mtch:{i}", f"Domáci {i} – Hostia {i}", "soccer", at, 300.0,
+                (replace(_x12(2.0, 3.3, 3.8), confirmed_at=at),),
+                sport="soccer", competition="Liga", competition_id="liga",
+                home=f"Domáci {i}", away=f"Hostia {i}", start=at + 7200.0,
+            )
+            for i in range(count)
+        ]
+
+    with TemporaryDirectory() as tmp:
+        status_path = Path(tmp) / "fortuna_status.json"
+
+        def write_status(*, overdue=1, failed_t=1, err_rate=0.0):
+            status_path.write_text(json.dumps({
+                "updated": clock() - 2.0,
+                "bookmakers": {
+                    "fortuna": {
+                        "bookmaker": "FortunaSK",
+                        "adapter": {
+                            "prematch": {
+                                "http": {
+                                    "requests": 5000,
+                                    "bytes_body": 25_000_000,
+                                    "consecutive_failures": 0,
+                                    "terminal": False,
+                                    "paused_until": None,
+                                    "adaptive_rate": {
+                                        "initial_rps": 4.0, "current_rps": 20.0,
+                                        "adaptive_ceiling_rps": 20.0, "hard_max_rps": 20.0,
+                                        "observed_rps": 15.375, "utilization": 0.77,
+                                        "success_rate": 1.0 - err_rate, "error_rate": err_rate,
+                                        "sample_count": 200, "sample_sec": 60.0,
+                                        "backoff_until": None,
+                                    },
+                                },
+                                "coverage": {"eligible": 1847, "with_detail": 1846, "discovery_complete": False},
+                                "fixtures": {"overdue": overdue},
+                                "tournaments": {"listed": 400, "fetched_ok": 400 - failed_t, "failed": failed_t},
+                                "sports": {"error": None, "tournaments": {"ok": 25, "failed": 0}},
+                            },
+                        },
+                    },
+                },
+            }), encoding="utf-8")
+
+        write_status(overdue=1)
+        ops = OpsMonitor([], clock=clock, ops_files=parse_ops_files([f"fortuna={status_path}"]))
+        ops.poll_once()
+        ep = Endpoint(base_url, "fortuna")
+        hub = Hub([ep], {}, history_dir=str(Path(tmp) / "hist"), clock=clock, http=_FakeHTTP(),
+                  min_free_mb=0, ops=ops, ops_exports={"fortuna": base_url})
+        try:
+            # 1. Legacy producent pošle Health(True, "degraded", ()), ale dáta sú čerstvé (0 exp, 15.38 rps, 1/25 overdue) -> ok.
+            t0 = clock()
+            dev.publish("FortunaSK", "prematch", make_fxs(t0, 25), health=Health(True, "degraded", (), ttl=600.0))
+            hub.poll(ep)
+            row = next(r for r in hub.ops_view()["quality"]["rows"] if r["bookmaker"] == "FortunaSK")
+            assert row["state"] == "ok" and row["stale"] is False and row["reason"] is None, row
+            assert row["freshness"]["selection"]["expired"] == 0 and row["rate"]["observed_rps"] == 15.375, row
+
+            # 2. Skutočný backlog po lehote (3/25 = 12 % >= 5 %) pri v.state="degraded" -> ostáva degraded!
+            write_status(overdue=3)
+            ops.poll_once()
+            row_od = next(r for r in hub.ops_view()["quality"]["rows"] if r["bookmaker"] == "FortunaSK")
+            assert row_od["state"] == "degraded" and row_od["coverage"]["overdue"] == 3, row_od
+
+            # 3. Skutočná expirácia kurzov (vek > 300 s) pri rovnakom v.state="degraded" -> ostáva degraded!
+            now[0] = t0 + 350.0
+            write_status(overdue=0)
+            ops.poll_once()
+            dev.publish("FortunaSK", "prematch", make_fxs(t0, 25), health=Health(True, "degraded", (), ttl=600.0))
+            hub.poll(ep)
+            row_exp = next(r for r in hub.ops_view()["quality"]["rows"] if r["bookmaker"] == "FortunaSK")
+            assert row_exp["state"] == "degraded" and row_exp["freshness"]["selection"]["expired"] > 0, row_exp
+
+            # 4. Skutočné zablokovanie (usable=False) -> stale=True a dôvod z natívneho zdroja sa prenesie.
+            now[0] = t0 + 360.0
+            write_status(overdue=0)
+            ops.poll_once()
+            dev.publish("FortunaSK", "prematch", make_fxs(now[0], 25),
+                        health=Health(False, "paused", ("blokované: HTTP 403",), ttl=600.0))
+            hub.poll(ep)
+            row_blk = next(r for r in hub.ops_view()["quality"]["rows"] if r["bookmaker"] == "FortunaSK")
+            assert row_blk["stale"] is True and row_blk["state"] != "ok", row_blk
+            assert row_blk["reason"] and "403" in row_blk["reason"], row_blk
+        finally:
+            hub.close()
+
+
 def run():
     f = Fixture("f", "Fixture", "1", 995, 20, markets=(
         Market("a", "A", (Selection("1", "A", 2), Selection("2", "B", 3))),
@@ -138,6 +333,8 @@ def run():
     test_throughput()
     test_catalogue_price_after_detail_expiry()
     test_confirmation_then_redefinition()
+    test_row_state_and_native_inputs()
+    test_hub_ops_quality_row_fortuna_degraded_reconciliation()
     efficiency = {}
     request_yield((60, 100, 0, {"price": 2}), (120, 115, 0, {"price": 5}), efficiency)
     assert efficiency["changes_per_request"] == .2

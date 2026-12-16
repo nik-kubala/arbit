@@ -312,6 +312,83 @@ def _info_url(ws_base: str) -> str:
     return f"{base}/info"
 
 
+def _finite_float(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    f = float(value)
+    return f if math.isfinite(f) else None
+
+
+def _nonneg_int(value: Any) -> int | None:
+    f = _finite_float(value)
+    return int(f) if f is not None and f >= 0 else None
+
+
+def _prematch_degraded_reasons(status: dict[str, Any], *, ready: bool, now: float | None = None) -> tuple[str, ...]:
+    """Identify genuine operational degradation in Fortuna `PrematchEngine.status()`.
+
+    `PrematchEngine._state()` reports `"DEGRADED"` on any strict catalogue-completeness gap
+    (e.g. a newly discovered fixture awaiting first detail, a single tournament count drift,
+    or a withdrawn tournament 404 shell). Completeness gaps are carried in `Coverage`;
+    operational `Health.state` only degrades on real HTTP errors/backoff, systemic structure
+    failures, stalled ingestion, or severe overdue backlog.
+    """
+    reasons: list[str] = []
+    sports = status.get("sports") if isinstance(status.get("sports"), dict) else {}
+    tournaments = status.get("tournaments") if isinstance(status.get("tournaments"), dict) else {}
+    fixtures = status.get("fixtures") if isinstance(status.get("fixtures"), dict) else {}
+    http_stat = status.get("http") if isinstance(status.get("http"), dict) else {}
+    ar = http_stat.get("adaptive_rate") if isinstance(http_stat.get("adaptive_rate"), dict) else {}
+
+    if sports.get("error"):
+        reasons.append(f"sports_error:{sports['error']}")
+
+    consec = _nonneg_int(http_stat.get("consecutive_failures"))
+    if consec is not None and consec >= 5:
+        reasons.append(f"http_consecutive_failures:{consec}")
+    paused_until = _finite_float(http_stat.get("paused_until"))
+    if paused_until is not None and (now is None or paused_until > now):
+        reasons.append("http_paused_until")
+    backoff_until = _finite_float(ar.get("backoff_until"))
+    if backoff_until is not None and (now is None or backoff_until > now):
+        reasons.append("http_backoff")
+    err_rate = _finite_float(ar.get("error_rate"))
+    samples = _nonneg_int(ar.get("sample_count"))
+    if err_rate is not None and err_rate >= 0.25 and (samples is None or samples >= 10):
+        reasons.append(f"http_error_rate:{err_rate:.2f}")
+
+    sp_t = sports.get("tournaments") if isinstance(sports.get("tournaments"), dict) else {}
+    sp_ok = _nonneg_int(sp_t.get("ok"))
+    sp_fail = _nonneg_int(sp_t.get("failed"))
+    if sp_fail is not None and sp_fail > 0:
+        sp_total = (sp_ok or 0) + sp_fail
+        if (sp_ok or 0) == 0 or (sp_fail / sp_total) >= 0.25:
+            reasons.append(f"sport_tournaments_failed:{sp_fail}/{sp_total}")
+
+    t_ok = _nonneg_int(tournaments.get("fetched_ok"))
+    t_fail = _nonneg_int(tournaments.get("failed"))
+    if t_fail is not None and t_fail > 0:
+        t_total = (t_ok or 0) + t_fail
+        if (t_ok or 0) == 0 or (t_fail / t_total) >= 0.25:
+            reasons.append(f"tournaments_failed:{t_fail}/{t_total}")
+
+    prematch = _nonneg_int(fixtures.get("prematch"))
+    fresh = _nonneg_int(fixtures.get("fresh"))
+    overdue = _nonneg_int(fixtures.get("overdue"))
+    max_overdue = _finite_float(fixtures.get("max_overdue_sec"))
+    if fresh is not None or overdue is not None:
+        fresh_n = fresh or 0
+        overdue_n = overdue or 0
+        covered_n = fresh_n + overdue_n
+        if (prematch or 0) > 0 and fresh_n == 0 and (overdue_n > 0 or ready):
+            reasons.append(f"stalled_no_fresh_fixtures:overdue={overdue_n}")
+        elif covered_n > 0 and (overdue_n / covered_n) >= 0.25 and (max_overdue is None or max_overdue >= 60.0):
+            over_s = f",max={max_overdue:.0f}s" if max_overdue is not None else ""
+            reasons.append(f"overdue_backlog:{overdue_n}/{covered_n}{over_s}")
+
+    return tuple(reasons)
+
+
 class FortunaAdapter(Adapter):
     """PRE-MATCH aj LIVE Fortuna nad jednotným kontraktom.
 
@@ -583,7 +660,7 @@ class FortunaAdapter(Adapter):
             return False
         return not self._threads or (self._thread is not None and self._thread.is_alive())
 
-    def _prematch_health(self, status: dict) -> Health:
+    def _prematch_health(self, status: dict, now: float | None = None) -> Health:
         if not self._started:
             return Health(False, "stopped", ("zber nebol spustený",), HEALTH_TTL)
         if self._stop.is_set():
@@ -594,9 +671,41 @@ class FortunaAdapter(Adapter):
         if callable(getattr(http, "paused", None)) and http.paused():
             reason = getattr(http, "pause_reason", None) or "HTTP pauza"
             return Health(False, "paused", (f"blokované: {reason}",), HEALTH_TTL)
-        if str(status.get("state") or "") == "PAUSED":
-            return Health(False, "paused", ("HTTP klient je v pauze",), HEALTH_TTL)
-        state = str(status.get("state") or "").lower()
+        http_stat = status.get("http") if isinstance(status.get("http"), dict) else {}
+        if http_stat.get("terminal"):
+            reason = http_stat.get("pause_reason") or "HTTP klient je zastavený"
+            return Health(False, "paused", (f"blokované: {reason}",), HEALTH_TTL)
+        raw_state = str(status.get("state") or "").upper()
+        if raw_state == "PAUSED":
+            reason = http_stat.get("pause_reason") or "HTTP klient je v pauze"
+            return Health(False, "paused", (reason,), HEALTH_TTL)
+        if raw_state == "ERROR":
+            reasons = tuple(str(r) for r in (status.get("reasons") or ()) if r)
+            return Health(False, "error", reasons or ("chyba PRE-MATCH štruktúry",), HEALTH_TTL)
+        t = self._clock() if now is None else now
+        if raw_state in ("OK", "DEGRADED"):
+            degraded = _prematch_degraded_reasons(status, ready=self._ready, now=t)
+            if degraded:
+                return Health(True, "degraded", degraded, HEALTH_TTL)
+            if raw_state == "DEGRADED":
+                sports = status.get("sports") if isinstance(status.get("sports"), dict) else {}
+                tournaments = status.get("tournaments") if isinstance(status.get("tournaments"), dict) else {}
+                fixtures = status.get("fixtures") if isinstance(status.get("fixtures"), dict) else {}
+                sp_t = sports.get("tournaments") if isinstance(sports.get("tournaments"), dict) else {}
+                prematch = _nonneg_int(fixtures.get("prematch")) or 0
+                fresh = _nonneg_int(fixtures.get("fresh"))
+                overdue = _nonneg_int(fixtures.get("overdue")) or 0
+                t_pending = _nonneg_int(tournaments.get("pending")) or 0
+                t_never = _nonneg_int(tournaments.get("never_fetched")) or 0
+                sp_pending = _nonneg_int(sp_t.get("pending")) or 0
+                if not self._ready and (
+                    (prematch == 0 and ((sports.get("ok_at") is None and "ok_at" in sports)
+                                        or t_pending > 0 or t_never > 0 or sp_pending > 0))
+                    or (prematch > 0 and fresh == 0 and overdue == 0)
+                ):
+                    return Health(True, "syncing", (), HEALTH_TTL)
+            return Health(True, "ok", (), HEALTH_TTL)
+        state = raw_state.lower()
         if not state:
             state = "ok" if self._cycle_at else "syncing"
         return Health(True, state, (), HEALTH_TTL)
@@ -624,7 +733,7 @@ class FortunaAdapter(Adapter):
             seen.add(view.fixture.id)
             items.append(Item(view.fixture.id, token, view.markets_at,
                               functools.partial(self._map_prematch, view, ages, token)))
-        batch = self._prematch.build(items, self._prematch_health(status), self._prematch_coverage(status))
+        batch = self._prematch.build(items, self._prematch_health(status, now), self._prematch_coverage(status))
         self._mapped = {i: v for i, v in self._mapped.items() if i in seen}
         return batch
 

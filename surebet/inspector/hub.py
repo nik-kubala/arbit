@@ -1093,7 +1093,6 @@ class Hub:
                            and (c.get("source") or {}).get("name") == source]
                 collector = matched[0] if len(matched) == 1 else None
                 state = (collector or {}).get("state")
-                status = state if state in quality.TERMINAL else v.state
                 if not groups:
                     live = source == "live" or source.endswith(":live")
                     groups = {live: {"coverage": None, "freshness": None}}
@@ -1125,6 +1124,18 @@ class Hub:
                             self._quality_catalogue[key] = cov["catalogue_at"]
                         elif key in self._quality_catalogue:
                             cov["catalogue_at"] = cov["cycle_at"] = self._quality_catalogue[key]
+                    status = quality.row_state(
+                        v.state,
+                        available=st.available,
+                        usable=v.usable,
+                        v_reasons=st.why,
+                        collector_state=state,
+                        freshness=freshness,
+                        coverage=cov,
+                        rate=rate,
+                        native=report,
+                        now=now,
+                    )
                     stale = not st.available or status in quality.TERMINAL
                     window, measured = ln.tracker.quality_view(book, source, live, now)
                     if window and (quality.passive_source(book, source) or book == "Stake"):
@@ -1138,8 +1149,9 @@ class Hub:
                         if generation is not None and abs(now - report["at"]) <= 35:
                             sample = report["at"], report["requests"], generation, counts
                             counters[key] = quality.request_yield(earlier, sample, efficiency)
+                    reason = (collector or {}).get("reason") or ("; ".join(st.why) if st.why else None)
                     result.append({"bookmaker": book, "source": source, "mode": mode, "state": status,
-                                   "stale": stale, "reason": (collector or {}).get("reason"),
+                                   "stale": stale, "reason": reason,
                                    "coverage": cov, "freshness": freshness, "rate": rate,
                                    "throughput": None if stale else window, "efficiency": efficiency})
                 key = f"{book}/{source}"
