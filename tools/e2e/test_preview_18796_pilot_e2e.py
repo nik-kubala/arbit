@@ -169,9 +169,15 @@ class MockPilotUpstream:
         t_end_1 = _iso_utc(time.time() - 1792)
         t_start_2 = _iso_utc(time.time() - 3600)
         t_end_2 = _iso_utc(time.time() - 3594)
+        t_start_3 = _iso_utc(time.time() - 5400)
+        t_end_3 = _iso_utc(time.time() - 5389)
+        t_start_4 = _iso_utc(time.time() - 7200)
+        t_end_4 = _iso_utc(time.time() - 7188)
 
         att1_id = "att_20261216_121000_fn01"
         att2_id = "att_20261216_114500_fn02"
+        att3_id = "att_20261216_113000_fn03"
+        att4_id = "att_20261216_111500_fn04"
 
         att1_summary = {
             "attempt_id": att1_id,
@@ -180,8 +186,8 @@ class MockPilotUpstream:
             "duration_ms": 8120,
             "date_bratislava": today,
             "mode": "live",
-            "status": "completed",
-            "execution_state": "both_accepted",
+            "status": "HEDGED",
+            "execution_state": "HEDGED",
             "match": "Slovan Bratislava – Spartak Trnava",
             "sport": "soccer",
             "market": "Obaja dajú gól",
@@ -225,7 +231,7 @@ class MockPilotUpstream:
                 "ts_utc": _iso_utc(time.time() - 1800),
                 "elapsed_ms": 420,
                 "bookmaker": "FortunaSK",
-                "leg": 1,
+                "leg": "LEG1",
                 "state": "leg1_opening",
                 "action": "click_selection",
                 "selector": "button.odds-btn[data-sel='btts-yes']",
@@ -247,14 +253,14 @@ class MockPilotUpstream:
                 "after_screenshot_url": f"/api/pilot/audits/{att1_id}/screenshot/0001_click_selection_after.png",
                 "marked_screenshot_url": f"/api/pilot/audits/{att1_id}/screenshot/0001_click_selection_marked.png",
                 "dom_snapshot": "0001_click_selection_dom.html",
-                "meta": {"leg": 1},
+                "meta": {"leg": "LEG1"},
             },
             {
                 "step_seq": 2,
                 "ts_utc": _iso_utc(time.time() - 1798),
                 "elapsed_ms": 1950,
                 "bookmaker": "FortunaSK",
-                "leg": 1,
+                "leg": "LEG1",
                 "state": "leg1_submitted",
                 "action": "submit_click",
                 "selector": "button[data-testid='betslip-submit']",
@@ -283,7 +289,7 @@ class MockPilotUpstream:
                 "ts_utc": _iso_utc(time.time() - 1795),
                 "elapsed_ms": 4820,
                 "bookmaker": "NikeSK",
-                "leg": 2,
+                "leg": "LEG2",
                 "state": "leg2_opening",
                 "action": "click_selection",
                 "selector": "div.bet-offer button[data-outcome='btts-no']",
@@ -305,14 +311,14 @@ class MockPilotUpstream:
                 "after_screenshot_url": None,
                 "marked_screenshot_url": f"/api/pilot/audits/{att1_id}/screenshot/0003_click_selection_marked.png",
                 "dom_snapshot": None,
-                "meta": {"leg": 2},
+                "meta": {"leg": "LEG2"},
             },
             {
                 "step_seq": 4,
                 "ts_utc": _iso_utc(time.time() - 1792),
                 "elapsed_ms": 8120,
                 "bookmaker": "NikeSK",
-                "leg": 2,
+                "leg": "LEG2",
                 "state": "completed",
                 "action": "read_receipt",
                 "selector": "section.ticket-receipt .ticket-code",
@@ -345,8 +351,8 @@ class MockPilotUpstream:
             "duration_ms": 5940,
             "date_bratislava": today,
             "mode": "dry_run",
-            "status": "dry_run_ok",
-            "execution_state": "dry_run_halted_pre_submit",
+            "status": "DRY_RUN_COMPLETE",
+            "execution_state": "DRY_RUN_COMPLETE",
             "match": "HC Košice – HK Nitra",
             "sport": "icehockey",
             "market": "Víťaz zápasu",
@@ -390,7 +396,7 @@ class MockPilotUpstream:
                 "ts_utc": t_start_2,
                 "elapsed_ms": 1100,
                 "bookmaker": "FortunaSK",
-                "leg": 1,
+                "leg": "LEG1",
                 "state": "dry_run_halt",
                 "action": "dry_run_halt",
                 "selector": "input.stake-input",
@@ -416,6 +422,162 @@ class MockPilotUpstream:
             },
         ]
 
+        att3_summary = {
+            "attempt_id": att3_id,
+            "started_at": t_start_3,
+            "finished_at": t_end_3,
+            "duration_ms": 11200,
+            "date_bratislava": today,
+            "mode": "live",
+            "status": "STORNO_CONFIRMED",
+            "execution_state": "STORNO_CONFIRMED",
+            "match": "MŠK Žilina – DAC Dunajská Streda",
+            "sport": "soccer",
+            "market": "Víťaz zápasu",
+            "roi_pct": 2.65,
+            "unverified_pilot_override": False,
+            "total_stake_eur": 12,
+            "guaranteed_net_profit_eur": 0.0,
+            "leg1": {
+                "bookmaker": "FortunaSK",
+                "selection": "Žilina",
+                "expected_odds": 2.20,
+                "observed_odds": 2.20,
+                "stake_eur": 6,
+                "ticket_id": "FT-881204",
+                "outcome": "storno_confirmed",
+            },
+            "leg2": {
+                "bookmaker": "NikeSK",
+                "selection": "DAC",
+                "expected_odds": 1.98,
+                "observed_odds": 1.85,
+                "stake_eur": 6,
+                "ticket_id": None,
+                "outcome": "drift",
+            },
+            "storno": {
+                "triggered": True,
+                "status": "confirmed",
+                "dual_proof_confirmed": True,
+                "ticket_id": "FT-881204",
+            },
+            "error_code": None,
+            "error_message": None,
+            "step_count": 1,
+            "screenshot_count": 1,
+        }
+
+        att3_timeline = [
+            {
+                "step_seq": 1,
+                "ts_utc": t_end_3,
+                "elapsed_ms": 11200,
+                "bookmaker": "FortunaSK",
+                "leg": "STORNO",
+                "state": "storno_confirmed",
+                "action": "storno_confirm",
+                "selector": "button.storno-confirm",
+                "frame_url": "https://www.ifortuna.sk/moje-tikety",
+                "element_text": "Stornovať tiket",
+                "click_xy": {"x": 860, "y": 412},
+                "expected_odds": 2.20,
+                "observed_odds": 2.20,
+                "stake_cents": 600,
+                "stake_eur": 6.0,
+                "ticket_id": "FT-881204",
+                "outcome": "ok",
+                "error_code": None,
+                "error": None,
+                "before_screenshot": None,
+                "after_screenshot": "0001_storno_after.png",
+                "marked_screenshot": None,
+                "before_screenshot_url": None,
+                "after_screenshot_url": f"/api/pilot/audits/{att3_id}/screenshot/0001_storno_after.png",
+                "marked_screenshot_url": None,
+                "dom_snapshot": None,
+                "meta": {"dual_proof": True},
+            },
+        ]
+
+        att4_summary = {
+            "attempt_id": att4_id,
+            "started_at": t_start_4,
+            "finished_at": t_end_4,
+            "duration_ms": 12450,
+            "date_bratislava": today,
+            "mode": "live",
+            "status": "MANUAL_INTERVENTION_REQUIRED",
+            "execution_state": "MANUAL_INTERVENTION_REQUIRED",
+            "match": "Real Madrid – FC Barcelona",
+            "sport": "basketball",
+            "market": "Počet bodov 178.5",
+            "roi_pct": 4.10,
+            "unverified_pilot_override": False,
+            "total_stake_eur": 14,
+            "guaranteed_net_profit_eur": 0.0,
+            "leg1": {
+                "bookmaker": "FortunaSK",
+                "selection": "Viac ako 178.5",
+                "expected_odds": 2.12,
+                "observed_odds": 2.12,
+                "stake_eur": 7,
+                "ticket_id": "FT-771009",
+                "outcome": "accepted",
+            },
+            "leg2": {
+                "bookmaker": "NikeSK",
+                "selection": "Menej ako 178.5",
+                "expected_odds": 2.05,
+                "observed_odds": 1.90,
+                "stake_eur": 7,
+                "ticket_id": None,
+                "outcome": "rejected",
+            },
+            "storno": {
+                "triggered": True,
+                "status": "unconfirmed",
+                "dual_proof_confirmed": False,
+                "ticket_id": "FT-771009",
+            },
+            "error_code": "storno_unconfirmed",
+            "error_message": "Storno 1. nohy sa nepodarilo potvrdiť — skontroluj tiket FT-771009 ručne.",
+            "step_count": 1,
+            "screenshot_count": 1,
+        }
+
+        att4_timeline = [
+            {
+                "step_seq": 1,
+                "ts_utc": t_end_4,
+                "elapsed_ms": 12450,
+                "bookmaker": "FortunaSK",
+                "leg": "STORNO",
+                "state": "manual_intervention_required",
+                "action": "storno_confirm",
+                "selector": "button.storno-confirm",
+                "frame_url": "https://www.ifortuna.sk/moje-tikety",
+                "element_text": "Stornovať tiket",
+                "click_xy": {"x": 860, "y": 412},
+                "expected_odds": 2.12,
+                "observed_odds": 2.12,
+                "stake_cents": 700,
+                "stake_eur": 7.0,
+                "ticket_id": "FT-771009",
+                "outcome": "halted",
+                "error_code": "storno_unconfirmed",
+                "error": "Okno na storno vypršalo pred dvojitým potvrdením.",
+                "before_screenshot": None,
+                "after_screenshot": "0001_storno_halted_after.png",
+                "marked_screenshot": None,
+                "before_screenshot_url": None,
+                "after_screenshot_url": f"/api/pilot/audits/{att4_id}/screenshot/0001_storno_halted_after.png",
+                "marked_screenshot_url": None,
+                "dom_snapshot": None,
+                "meta": {"manual_intervention": True},
+            },
+        ]
+
         self.audits: dict[str, dict[str, Any]] = {
             att1_id: {
                 "summary": att1_summary,
@@ -438,14 +600,30 @@ class MockPilotUpstream:
                     "0001_dry_run_marked.png": self._png_cache["marked"],
                 },
             },
+            att3_id: {
+                "summary": att3_summary,
+                "timeline": att3_timeline,
+                "screenshots": {
+                    "0001_storno_after.png": self._png_cache["after"],
+                },
+            },
+            att4_id: {
+                "summary": att4_summary,
+                "timeline": att4_timeline,
+                "screenshots": {
+                    "0001_storno_halted_after.png": self._png_cache["after"],
+                },
+            },
         }
-        self.audit_order = [att1_id, att2_id]
+        self.audit_order = [att1_id, att2_id, att3_id, att4_id]
 
     def reset(
         self,
         *,
         fortuna_status: str = "logged_in",
         nike_status: str = "logged_out",
+        fortuna_stale: bool = False,
+        nike_stale: bool = False,
         live_enabled: bool = False,
         dry_run: bool = False,
         master_env_live_allowed: bool = True,
@@ -482,6 +660,7 @@ class MockPilotUpstream:
                     balance_minor=48500 if fortuna_status == "logged_in" else None,
                     last_checked_at=now_iso,
                     last_login_at=login_iso if fortuna_status == "logged_in" else None,
+                    session_stale=fortuna_stale,
                 ),
                 "NikeSK": self._make_session(
                     "NikeSK",
@@ -489,6 +668,7 @@ class MockPilotUpstream:
                     balance_minor=31250 if nike_status == "logged_in" else None,
                     last_checked_at=now_iso,
                     last_login_at=login_iso if nike_status == "logged_in" else None,
+                    session_stale=nike_stale,
                 ),
             }
 
@@ -502,6 +682,7 @@ class MockPilotUpstream:
         last_login_at: str | None,
         needs_attention: bool = False,
         attention_reason: str | None = None,
+        session_stale: bool = False,
     ) -> dict[str, Any]:
         logged_in = status == "logged_in"
         bal_eur = f"{balance_minor / 100:.2f}" if balance_minor is not None else None
@@ -517,6 +698,7 @@ class MockPilotUpstream:
             "logged_in": logged_in,
             "needs_attention": needs_attention or status == "needs_attention",
             "attention_reason": attention_reason,
+            "session_stale": bool(session_stale),
             "balance_minor": balance_minor,
             "balance_eur": bal_eur,
             "balance_display": bal_disp,
@@ -547,8 +729,12 @@ class MockPilotUpstream:
             blockers.append("halted")
         if not self.sessions["FortunaSK"]["logged_in"]:
             blockers.append("session_FortunaSK_not_logged_in")
+        elif self.sessions["FortunaSK"].get("session_stale"):
+            blockers.append("session_FortunaSK_stale")
         if not self.sessions["NikeSK"]["logged_in"]:
             blockers.append("session_NikeSK_not_logged_in")
+        elif self.sessions["NikeSK"].get("session_stale"):
+            blockers.append("session_NikeSK_stale")
         if vnc_bk is not None:
             blockers.append("vnc_login_active")
         if self.today_count >= self.daily_limit:
@@ -1205,17 +1391,32 @@ class Preview18796PilotE2ETest(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertTrue(json.loads(raw)["pilot_available"])
 
-        # Locked GET -> upstream 401, strict security headers, zero CORS
-        st, hdrs, _ = req("GET", "/api/pilot/status")
-        self.assertEqual(st, 401)
-        self.assertEqual(hdrs.get("cache-control"), "no-store")
-        self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
-        self.assertEqual(hdrs.get("referrer-policy"), "no-referrer")
-        self.assertFalse(any(k.startswith("access-control-") for k in hdrs))
+        # [P1-4] Uniform 403 {"error":"forbidden"} BEFORE parse (0 upstream hits) on ALL unauthenticated probes:
+        # missing auth, traversal, empty query values, invalid bookmaker, malformed JSON, oversized (>8192 B) body
+        self.stack.pilot.clear_calls()
+        unauth_probes = (
+            ("GET", "/api/pilot/status", None, {}),
+            ("GET", "/api/pilot/audits?status=", None, {}),
+            ("GET", "/api/pilot/audits/att_20261216_121000_fn01/screenshot/..%2f..%2fsecret.png", None, {}),
+            ("POST", "/api/pilot/session/fortuna/login-start", b"{}", {"Origin": origin}),
+            ("POST", "/api/pilot/config", b"{bad-json", {"Origin": origin}),
+            ("POST", "/api/pilot/config", b'{"x":"' + (b"a" * 9000) + b'"}', {"Origin": origin}),
+        )
+        for method, path, body, hdrs_in in unauth_probes:
+            st, hdrs, raw = req(method, path, body, hdrs_in)
+            self.assertEqual(st, 403, (method, path, raw))
+            self.assertEqual(json.loads(raw), {"error": "forbidden"}, (method, path, raw))
+            self.assertEqual(hdrs.get("cache-control"), "no-store")
+            self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
+            self.assertEqual(hdrs.get("referrer-policy"), "no-referrer")
+            self.assertFalse(any(k.startswith("access-control-") for k in hdrs))
+        self.assertEqual(
+            self.stack.pilot.snapshot_calls(),
+            [],
+            f"Unauthenticated /api/pilot/* probes must NEVER reach upstream: {self.stack.pilot.snapshot_calls()}",
+        )
 
-        # Auth-before-400 on invalid bookmaker slug
-        st, _, _ = req("POST", "/api/pilot/session/fortuna/login-start", b"{}", {"Origin": origin})
-        self.assertEqual(st, 401)
+        # Authenticated invalid bookmaker slug -> upstream 400 invalid_bookmaker
         st, _, raw = req(
             "POST",
             "/api/pilot/session/fortuna/login-start",
@@ -1224,6 +1425,11 @@ class Preview18796PilotE2ETest(unittest.TestCase):
         )
         self.assertEqual(st, 400)
         self.assertEqual(json.loads(raw), {"error": "invalid_bookmaker", "allowed": ["FortunaSK", "NikeSK"]})
+
+        # Authenticated empty query value -> local 400 invalid_request (P2)
+        st, _, raw = req("GET", "/api/pilot/audits?status=", headers={"Authorization": auth})
+        self.assertEqual(st, 400)
+        self.assertEqual(json.loads(raw), {"error": "invalid_request"})
 
         # Authenticated raw binary PNG passthrough + path traversal block
         shot_url = "/api/pilot/audits/att_20261216_121000_fn01/screenshot/0001_click_selection_marked.png"
@@ -1531,13 +1737,25 @@ class Preview18796PilotE2ETest(unittest.TestCase):
 
                 row1 = audits_box.locator('button[data-pilot-audit-id="att_20261216_121000_fn01"]')
                 row2 = audits_box.locator('button[data-pilot-audit-id="att_20261216_114500_fn02"]')
+                row3 = audits_box.locator('button[data-pilot-audit-id="att_20261216_113000_fn03"]')
+                row4 = audits_box.locator('button[data-pilot-audit-id="att_20261216_111500_fn04"]')
                 expect(row1).to_be_visible()
                 expect(row1).to_contain_text("Slovan Bratislava – Spartak Trnava")
+                expect(row1.locator(".pill.ok", has_text="Zaistené")).to_be_visible()
                 expect(row1).to_contain_text("L1: FT-992841")
                 expect(row1).to_contain_text("L2: NK-774120")
+
                 expect(row2).to_be_visible()
                 expect(row2).to_contain_text("HC Košice – HK Nitra")
+                expect(row2.locator(".pill.info", has_text="Dry-run dokončený")).to_be_visible()
                 expect(row2).to_contain_text("L1: DRY-FT-01")
+
+                expect(row3).to_be_visible()
+                expect(row3.locator(".pill.warn", has_text="Storno potvrdené")).to_be_visible()
+
+                # [P1-3] MANUAL_INTERVENTION_REQUIRED renders urgent red "bad" pill!
+                expect(row4).to_be_visible()
+                expect(row4.locator(".pill.bad", has_text="Vyžaduje ručný zásah")).to_be_visible()
 
                 # Open forensic drawer for attempt 1
                 row1.click()
@@ -1549,10 +1767,12 @@ class Preview18796PilotE2ETest(unittest.TestCase):
                 steps = drawer.locator('[data-pilot-timeline="true"] article[data-step-seq]')
                 expect(steps).to_have_count(4)
                 step1 = steps.nth(0)
+                expect(step1.locator('[data-step-leg="LEG1"]')).to_have_text("Leg 1")
                 expect(step1).to_contain_text("button.odds-btn[data-sel='btts-yes']")
                 expect(step1).to_contain_text("(412, 268)")
                 expect(step1).to_contain_text("2.15 → 2.15")
                 expect(step1).to_contain_text("OK")
+                expect(steps.nth(2).locator('[data-step-leg="LEG2"]')).to_have_text("Leg 2")
 
                 # Wait for all authenticated PNG thumbnails (before, marked, after) to load with naturalWidth > 0
                 thumb_imgs = drawer.locator("img.p-pl-thumb-img")
@@ -1634,6 +1854,17 @@ class Preview18796PilotE2ETest(unittest.TestCase):
                 self.assertEqual(len(spy["created"]), 7, spy)
                 self.assertEqual(set(spy["revoked"]), set(spy["created"]), spy)
 
+                # [P1-3] Open MANUAL_INTERVENTION_REQUIRED attempt -> urgent red badge + STORNO leg + halted outcome ("bad")
+                row4.click()
+                expect(drawer).to_be_visible()
+                expect(drawer.locator(".pill.bad", has_text="Vyžaduje ručný zásah")).to_be_visible()
+                storno_step = drawer.locator('[data-pilot-timeline="true"] article[data-step-seq="1"]')
+                expect(storno_step).to_have_class(re.compile(r"\bis-bad\b"))
+                expect(storno_step.locator('[data-step-leg="STORNO"].pill.warn')).to_have_text("Storno")
+                expect(storno_step.locator(".pill.bad", has_text="Zastavené")).to_be_visible()
+                page.keyboard.press("Escape")
+                expect(drawer).to_have_count(0)
+
                 # Re-lock BetTracker -> complete pilot DOM & state wipe, zero subsequent /api/pilot/* calls
                 req_count_before_lock = len(rec.requests)
                 page.locator(".p-bt-lock-btn").click()
@@ -1651,21 +1882,48 @@ class Preview18796PilotE2ETest(unittest.TestCase):
                 self._assert_no_horizontal_overflow(page, f"pilot-relocked-{vp}")
                 self._assert_clean_telemetry(rec)
 
-    # ------------------------------------------------------------------ 5. Needs-Attention State & Compact Header E-STOP from Sub-Tab
-    def test_05_needs_attention_status_and_compact_header_estop_on_subtab(self) -> None:
-        # (a) needs_attention session status renders amber dot + "Vyžaduje kontrolu" + disables live switch
-        self.stack.pilot.reset(fortuna_status="logged_in", nike_status="needs_attention")
+    # ------------------------------------------------------------------ 5. Stale / Needs-Attention States & Compact Header E-STOP
+    def test_05_stale_needs_attention_status_and_compact_header_estop_on_subtab(self) -> None:
+        # (a) [P1-2] FortunaSK session_stale=True + NikeSK needs_attention -> amber stale badge/hint, amber dot, live switch disabled
+        self.stack.pilot.reset(
+            fortuna_status="logged_in",
+            fortuna_stale=True,
+            nike_status="needs_attention",
+        )
         rec_warn = self._new_guarded_page("desktop")
         page = rec_warn.page
         self._unlock_bettracker(page)
+        fn_card = page.locator('#p-bt-pilot-section [data-pilot-session="FortunaSK"]')
+        expect(fn_card).to_have_attribute("data-session-status", "logged_in")
+        expect(fn_card).to_have_attribute("data-session-stale", "true")
+        expect(fn_card).to_have_class(re.compile(r"\bis-warn\b"))
+        expect(fn_card.locator('[data-session-stale-badge="true"].pill.warn')).to_have_text("Zastaraná kontrola")
+        expect(fn_card.locator('[data-session-stale-hint="true"]')).to_contain_text("zastaraná")
+
         nk_card = page.locator('#p-bt-pilot-section [data-pilot-session="NikeSK"]')
         expect(nk_card).to_have_attribute("data-session-status", "needs_attention")
         expect(nk_card.locator(".dot.warn")).to_be_visible()
         expect(nk_card.locator("[data-session-label]")).to_contain_text("Vyžaduje kontrolu")
         expect(page.locator("#p-pl-live-switch")).to_be_disabled()
+        self._save_shot(
+            page,
+            "desktop-pilot-stale-and-manual-intervention.png",
+            brain_name="after-desktop-pilot-stale-and-manual-intervention.png",
+            scroll_selector="#p-bt-pilot-section",
+        )
         self._assert_clean_telemetry(rec_warn)
 
-        # (b) When live, clicking compact header NÚDZOVÝ STOP from Bankroll sub-tab immediately halts pilot
+        # (b) [P1-2] Single stale session (both logged in, FortunaSK stale) -> blocker hint explicitly names FortunaSK stale
+        self.stack.pilot.reset(fortuna_status="logged_in", fortuna_stale=True, nike_status="logged_in")
+        rec_stale = self._new_guarded_page("desktop")
+        p_stale = rec_stale.page
+        self._unlock_bettracker(p_stale)
+        expect(p_stale.locator("#p-pl-live-switch")).to_be_disabled()
+        expect(p_stale.locator("#p-pl-gate-hint")).to_contain_text("FortunaSK")
+        expect(p_stale.locator("#p-pl-gate-hint")).to_contain_text("zastaraná")
+        self._assert_clean_telemetry(rec_stale)
+
+        # (c) When live, clicking compact header NÚDZOVÝ STOP from Bankroll sub-tab immediately halts pilot
         self.stack.pilot.reset(fortuna_status="logged_in", nike_status="logged_in", live_enabled=True)
         rec_live = self._new_guarded_page("mobile")
         p2 = rec_live.page
