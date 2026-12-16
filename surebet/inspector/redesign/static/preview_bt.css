@@ -30,6 +30,16 @@
   min-width: 0;
 }
 
+.p-bt-root .bt-card-head {
+  flex-wrap: wrap;
+}
+
+.p-bt-root .bt-card-head > div {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
 .p-bt-mono {
   font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   font-size: 12px;
