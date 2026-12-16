@@ -1,5 +1,5 @@
 [Unit]
-Description=Surebet Phase B isolated cgroup slice (max 3 GiB RAM, 1 vCPU; preserves proxmox2 8 GiB Guard STOP margin)
+Description=Surebet Phase B isolated cgroup slice (max 4 GiB RAM, no CPUQuota; preserves proxmox2 8 GiB Guard STOP margin)
 Before=slices.target
 
 [Slice]
@@ -7,12 +7,12 @@ MemoryAccounting=yes
 CPUAccounting=yes
 IOAccounting=yes
 TasksAccounting=yes
-# Soft throttle at 2.5 GiB, hard kill at 3 GiB, zero swap (pswpout triggers proxmox2 Guard STOP).
-MemoryHigh=2560M
-MemoryMax=3G
+# Soft throttle at 3.5 GiB (3584M), hard kill at 4 GiB, zero swap (pswpout triggers proxmox2 Guard STOP).
+MemoryHigh=3584M
+MemoryMax=4G
 MemorySwapMax=0
-# Max 1 vCPU and lower scheduling weight than surebet-server scrapers (CPUWeight=20).
-CPUQuota=100%
+# Intentionally NO CPU quota throttling (cgroup v2 CFS throttling inflated system-wide CPU PSI to 40.06% and triggered Guard STOP).
+# Lower scheduling priority than surebet-server scrapers (CPUWeight=20) is enforced via CPUWeight=10, IOWeight=10, and service Nice=10.
 CPUWeight=10
 IOWeight=10
 TasksMax=512

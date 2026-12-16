@@ -56,15 +56,15 @@ RuntimeMaxSec=1800
 Restart=no
 TimeoutStopSec=30s
 
-# Hard resource caps within surebet-phase-b.slice (3G slice total; 2G browser ceiling; 0 swap).
+# Hard resource caps within surebet-phase-b.slice (4G slice total; 2G browser ceiling; 0 swap; no CPU quota throttling to avoid CPU PSI spikes).
 MemoryAccounting=yes
 MemoryHigh=1792M
 MemoryMax=2G
 MemorySwapMax=0
 CPUAccounting=yes
-CPUQuota=100%
 CPUWeight=10
 IOWeight=10
+Nice=10
 TasksMax=256
 OOMPolicy=kill
 OOMScoreAdjust=550

@@ -61,6 +61,9 @@ for unit in unit_files:
             continue
         if current is None or "=" not in line:
             raise SystemExit(f"Systemd syntax error in {unit.relative_to(root)}:{lineno}: {raw!r}")
+        key = line.partition("=")[0].strip()
+        if key == "CPUQuota":
+            raise SystemExit(f"Forbidden CPUQuota= directive in {unit.relative_to(root)}:{lineno} (causes cgroup v2 CPU PSI Guard STOP)")
     if "Install" in seen:
         raise SystemExit(f"Forbidden [Install] section in {unit.relative_to(root)}")
     print(f"  [PASS] systemd lint {unit.relative_to(root)} ({', '.join(sorted(seen))})")

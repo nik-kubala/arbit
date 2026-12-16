@@ -1,0 +1,534 @@
+"""Active browser execution adapter for FortunaSK (R16 Rank 1 — 10 min / 600s online storno).
+
+Selector provenance (bound to ``/tmp/ag-main-r21-logged-in-dom.md``, 2026-12-16 live
+read-only DOM capture on ``proxmox2``, plus verified R18 ``tools/prefill.js``):
+- **Verified live R21:** Header guest/auth mount points (``button#login-btn``,
+  ``button#login-btn-mobile``, ``a[href="/registracia"]``, ``div#my-account-app.w-0``,
+  ``div#notification-hub-app.hidden``, ``.info-card__text`` ``"Nie ste prihlásený."``,
+  ``div#my-account-app``, ``div#uwpLoginTimeCounter[aria-label="Trvanie relácie"]``,
+  ``a[href="/my-account/deposit"]``, ``a[href="/user/betslips"]``), match odds buttons
+  (``button.odds-button[data-id]``, ``span.odds-button__name``,
+  ``span.odds-button__value-current``), betslip clear/slots
+  (``button[data-test="betslip-clear-open-button"]``, ``[data-test="betslip-slot-selector-0..3"]``),
+  and ``/user/betslips`` MFE shell (``mfe-wc#betslip-history-overview-app``,
+  ``div#betslip-history-detail-wrapper``, ``[data-test="betslip-history-overview_no-tickets"]``).
+- **Verified R18:** Betslip leg/stake/payout/submit (``[data-test="betslip"]``,
+  ``[data-test="betslip-leg"]``, ``[data-selection-id]``, ``input[data-test="betslip-payin-input"]``,
+  ``[data-test="betslip-potential-win"]``, ``[data-test="betslip-submit"]``).
+- **Provisional (not yet observed authenticated — fail-closed ``DOM_SELECTOR_MISSING`` / ``STORNO_FAILED``):**
+  Inner authenticated balance amount, open ticket row internals, post-submit receipt modal,
+  storno trigger/confirm modal, and ledger credit rows.
+"""
+from __future__ import annotations
+
+import json
+import re
+from types import MappingProxyType
+from typing import Any, Optional
+
+from ..readers.models import AccessGateKind, AccessGateVerdict, parse_eur_cents, parse_odds_decimal, sanitize_text
+from ..readers.selectors import UNSAFE_ACTION_SELECTORS
+from .base import (
+    ActiveSelectorMap,
+    BaseBrowserExecutionAdapter,
+    SELECTOR_STATUS_HYBRID_LIVE_R21,
+    _extract_odds_from_text,
+    _first_element_text,
+    _is_unsafe_control,
+    _norm_ci,
+    _norm_text,
+)
+from .driver import BrowserElement
+
+FORTUNA_STORNO_WINDOW_SECONDS: int = 600
+FORTUNA_TICKETS_URL: str = "/user/betslips"
+FORTUNA_HISTORY_MFE_ROOT: str = "mfe-wc#betslip-history-overview-app"
+FORTUNA_HISTORY_DETAIL_WRAPPER: str = "div#betslip-history-detail-wrapper"
+FORTUNA_HISTORY_NO_TICKETS_SELECTOR: str = '[data-test="betslip-history-overview_no-tickets"]'
+FORTUNA_BETSLIP_SLOT_SELECTORS: tuple[str, ...] = tuple(
+    f'[data-test="betslip-slot-selector-{idx}"]' for idx in range(4)
+)
+
+_FORTUNA_STORNO_LABEL_RE = re.compile(r"^\s*(?:storno(?:va[tť])?|zru[sš]i[tť]\s+tiket)\b", re.IGNORECASE)
+_FORTUNA_DORMANT_PW_REASONS: frozenset[str] = frozenset(
+    {
+        "login_wall_blocking_content:password_in_content_area",
+        "login_wall_blocking_content:non_header_password_input",
+    }
+)
+
+FORTUNA_SELECTOR_PROVENANCE = MappingProxyType(
+    {
+        "logged_out_indicators": "verified_live_r21",
+        "logged_in_mount_points": "verified_live_r21",
+        "selection_candidates": "verified_live_r21",
+        "betslip_clear_and_empty": "verified_live_r21",
+        "betslip_core": "verified_r18",
+        "tickets_mfe_shell": "verified_live_r21",
+        "balance_display": "provisional_unobserved_authenticated",
+        "ticket_receipt": "provisional_unobserved_authenticated",
+        "open_ticket_row": "provisional_unobserved_authenticated",
+        "storno_controls": "provisional_unobserved_authenticated",
+        "ledger_credit_row": "provisional_unobserved_authenticated",
+    }
+)
+
+FORTUNA_ACTIVE_SELECTORS = ActiveSelectorMap(
+    bookmaker="FortunaSK",
+    selector_status=SELECTOR_STATUS_HYBRID_LIVE_R21,
+    dom_source="/tmp/ag-main-r21-logged-in-dom.md (2026-12-16 live proxmox2) + verified_r18 tools/prefill.js",
+    default_tickets_url=FORTUNA_TICKETS_URL,
+    default_ledger_url="/my-account/transactions",
+    # Session health — verified live R21 mount points + provisional authenticated inner selectors
+    logged_in_indicators=(
+        "div#my-account-app",
+        'div#uwpLoginTimeCounter[aria-label="Trvanie relácie"]',
+        "div#notification-hub-app",
+        '[data-test="user-menu"]',
+        '[data-test="user-balance"]',
+        '[data-test="account-balance"]',
+        '[data-test="header-user"]',
+        '[data-test="logout-button"]',
+        '[data-logged-in="true"]',
+    ),
+    balance_display=(
+        'div#my-account-app [data-test="user-balance"]',
+        '[data-test="user-balance"]',
+        '[data-test="account-balance"]',
+        '[data-test="header-balance"]',
+        ".user-balance",
+        ".account-balance",
+    ),
+    # Verified live R21 guest/logged-out markers (FAIL CLOSED if ANY visible!)
+    logged_out_indicators=(
+        "button#login-btn",
+        "button#login-btn-mobile",
+        'a[href="/registracia"]',
+        "div#my-account-app.w-0",
+        '[data-test="login-button"]',
+        '[data-test="header-login"]',
+        '[data-test="login-form"]',
+    ),
+    guest_text_markers=("PRIHLÁSIŤ", "Prihlásiť", "Nie ste prihlásený.", "Nie ste prihlaseny."),
+    # Match offer selection (verified live R21 + R18 tools/prefill.js)
+    selection_candidates=(
+        "button.odds-button",
+        '[data-test="odds-button"]',
+        '[data-test="selection-button"]',
+    ),
+    selection_label_subselectors=(
+        "span.odds-button__name",
+        '[data-test="odds-button-name"]',
+        ".odds-name",
+        ".selection-name",
+    ),
+    selection_odds_subselectors=(
+        "span.odds-button__value-current",
+        "span.odds-button__value",
+        '[data-test="odds-button-value"]',
+        ".odds-value",
+    ),
+    market_container_selectors=(
+        '[data-test="market-group"]',
+        '[data-test="market-box"]',
+        ".market-group",
+        "section[data-market]",
+    ),
+    market_heading_subselectors=(
+        "h2",
+        "h3",
+        '[data-test="market-name"]',
+        ".market-title",
+    ),
+    # Betslip (verified live R21 clear/empty + R18 core selectors)
+    betslip_wrapper=('[data-test="betslip"]', ".betslip-container"),
+    betslip_leg=('[data-test="betslip-leg"]',),
+    betslip_selection_id=("[data-selection-id]",),
+    betslip_match=(
+        '[data-test="betslip-leg-event"]',
+        '[data-test="betslip-event-name"]',
+        ".event-name",
+        ".match-name",
+    ),
+    betslip_selection=(
+        '[data-test="betslip-leg-selection"]',
+        '[data-test="betslip-selection-name"]',
+        ".selection-name",
+    ),
+    betslip_odds=(
+        '[data-test="betslip-leg-odds"]',
+        '[data-test="betslip-odds"]',
+        ".betslip-leg-odds",
+        ".odds-value",
+        "[data-odds]",
+    ),
+    betslip_suspended=(
+        '[data-test="betslip-leg-suspended"]',
+        ".suspended",
+        ".is-suspended",
+        '[data-suspended="true"]',
+    ),
+    betslip_empty_markers=('[data-test="betslip-empty"]', ".betslip-empty"),
+    betslip_empty_texts=("Tiket je prázdny",),
+    betslip_count=('[data-test="betslip-count"]',),
+    betslip_remove_marker=('[data-test="betslip-leg-remove"]',),
+    betslip_clear_button=(
+        'button[data-test="betslip-clear-open-button"]',
+        '[data-test="betslip-clear"]',
+        '[data-test="betslip-remove-all"]',
+    ),
+    betslip_stake_input=('input[data-test="betslip-payin-input"]',),
+    betslip_payout=(
+        '[data-test="betslip-potential-win"]',
+        '[data-test="betslip-payout"]',
+        '[data-test="betslip-potential-payout"]',
+        '[data-test="betslip-win"]',
+        ".potential-payout",
+        ".betslip-payout",
+    ),
+    stake_cap_banner=(
+        '[data-test="stake-cap-banner"]',
+        '[data-test="betslip-stake-cap"]',
+        '[data-test="max-stake-banner"]',
+        '[data-test="betslip-limit-warning"]',
+        ".stake-cap-banner",
+        ".max-stake-banner",
+        "[data-stake-cap]",
+    ),
+    submit_button=('[data-test="betslip-submit"]',),
+    # Post-submit receipt & rejection (provisional authenticated)
+    ticket_receipt=(
+        '[data-test="ticket-receipt"]',
+        '[data-test="betslip-receipt"]',
+        ".ticket-receipt",
+        "[data-ticket-receipt]",
+    ),
+    submit_error_banner=(
+        '[data-test="betslip-error"]',
+        '[data-test="submit-error"]',
+        ".betslip-error",
+        '[role="alert"][data-error]',
+    ),
+    # Open tickets (/user/betslips verified live R21 + provisional authenticated rows/storno)
+    open_tickets_nav=(
+        'a[href="/user/betslips"]',
+        '[data-test="my-tickets-link"]',
+        '[data-test="nav-my-tickets"]',
+        'a[href*="betslips"]',
+        'a[href*="tiket"]',
+    ),
+    open_ticket_row=(
+        "div#betslip-history-detail-wrapper [data-ticket-id]",
+        "mfe-wc#betslip-history-overview-app [data-ticket-id]",
+        '[data-test="open-ticket-row"]',
+        '[data-test="open-ticket"]',
+        '[data-test="ticket-row"]',
+        ".open-ticket-row",
+        ".open-ticket",
+        ".ticket-row[data-ticket-id]",
+    ),
+    storno_button=(
+        '[data-test="storno-button"]',
+        '[data-test="ticket-storno-btn"]',
+        '[data-test="cancel-ticket"]',
+        ".storno-button",
+        ".storno-btn",
+        "[data-storno-button]",
+    ),
+    storno_confirm_button=(
+        '[data-test="confirm-storno"]',
+        '[data-test="storno-confirm"]',
+        "[data-confirm-storno]",
+    ),
+    storno_countdown=(
+        '[data-test="storno-countdown"]',
+        '[data-test="ticket-storno-countdown"]',
+        ".storno-countdown",
+        "[data-storno-countdown]",
+    ),
+    storno_error_banner=(
+        '[data-test="storno-error"]',
+        ".storno-error",
+    ),
+    # Ledger / transactions (provisional authenticated)
+    ledger_nav=(
+        'a[href*="/my-account/transactions"]',
+        '[data-test="ledger-link"]',
+        '[data-test="transactions-link"]',
+        'a[href*="transakc"]',
+        'a[href*="ledger"]',
+    ),
+    ledger_credit_row=(
+        '[data-test="ledger-credit-row"]',
+        '[data-test="ledger-entry"]',
+        '[data-test="account-ledger-row"]',
+        ".ledger-credit-row",
+        ".ledger-entry",
+        "[data-ledger-entry-id]",
+    ),
+    unsafe_action_selectors=UNSAFE_ACTION_SELECTORS["FortunaSK"],
+    selector_provenance=FORTUNA_SELECTOR_PROVENANCE,
+)
+
+
+def _has_css_class(el: BrowserElement, class_name: str) -> bool:
+    cls = el.get_attribute("class") or ""
+    return class_name in cls.split()
+
+
+class FortunaSKAdapter(BaseBrowserExecutionAdapter):
+    """Active browser execution adapter for FortunaSK (600s / 10 min online storno)."""
+
+    BOOKMAKER = "FortunaSK"
+
+    def _default_selector_map(self) -> ActiveSelectorMap:
+        return FORTUNA_ACTIVE_SELECTORS
+
+    def _should_ignore_dormant_password_gate(self, gate: AccessGateVerdict) -> bool:
+        """Handle live FortunaSK false-positive dormant hidden ``<input type="password">``.
+
+        Per ``/tmp/ag-main-r21-logged-in-dom.md`` L57-58, normal browsable ``ifortuna.sk``
+        pages embed a hidden/modal password input in the DOM. Return ``True`` ONLY when
+        ZERO ``input[type="password"]`` elements are actually visible (fail-closed on any
+        visible login modal/form even if ``div#my-account-app`` remains mounted behind it!).
+        """
+        if gate.kind != AccessGateKind.LOGIN_REQUIRED:
+            return False
+        if gate.reason not in _FORTUNA_DORMANT_PW_REASONS:
+            return False
+        return not any(el.is_visible() for el in self._driver.query_all('input[type="password"]'))
+
+    def _detect_bookmaker_logged_out(self, body_raw: str) -> Optional[str]:
+        # 1. Verified live toast on /user/betslips: <div class="info-card__text f-text-xs">Nie ste prihlásený.</div>
+        for el in self._driver.query_all(".info-card__text"):
+            if not el.is_visible():
+                continue
+            txt = _norm_ci(el.inner_text())
+            if "nie ste prihlásený" in txt or "nie ste prihlaseny" in txt:
+                return "fortuna_toast:nie_ste_prihlaseny"
+
+        # 2. Verified live empty 0-width mount point: div#my-account-app.w-0
+        for el in self._driver.query_all("div#my-account-app"):
+            if _has_css_class(el, "w-0"):
+                return "fortuna_header:my_account_app_w0"
+
+        # 3. Verified live desktop/mobile login buttons & registration link
+        for sel in ("button#login-btn", "button#login-btn-mobile", 'a[href="/registracia"]'):
+            if any(el.is_visible() for el in self._driver.query_all(sel)):
+                return f"fortuna_guest_marker:{sel}"
+
+        # 4. Fallback body-text toast match
+        low_body = _norm_ci(body_raw)
+        if "nie ste prihlásený." in low_body or "nie ste prihlaseny." in low_body:
+            return "fortuna_body:nie_ste_prihlaseny"
+        return None
+
+    def _read_logged_in_and_balance(self) -> tuple[bool, Optional[int], Optional[str], Optional[str]]:
+        """Verify POSITIVE FortunaSK logged-in header evidence (fail-closed on empty shells!)."""
+        matched_sel: Optional[str] = None
+
+        # 1. Verified live mount point: div#my-account-app populated and NOT .w-0
+        for el in self._driver.query_all("div#my-account-app"):
+            if not el.is_visible() or _has_css_class(el, "w-0"):
+                continue
+            if _norm_text(el.inner_text()) or any(c.is_visible() for c in el.query_all("a, button, [data-test]")):
+                matched_sel = "div#my-account-app"
+                break
+
+        # 2. Verified live URHH session timer: div#uwpLoginTimeCounter[aria-label="Trvanie relácie"] populated
+        if matched_sel is None:
+            for sel in ('div#uwpLoginTimeCounter[aria-label="Trvanie relácie"]', "div#uwpLoginTimeCounter"):
+                for el in self._driver.query_all(sel):
+                    if el.is_visible() and _norm_text(el.inner_text()):
+                        matched_sel = sel
+                        break
+                if matched_sel is not None:
+                    break
+
+        # 3. Verified live notification hub: div#notification-hub-app visible and NOT .hidden
+        if matched_sel is None:
+            for el in self._driver.query_all("div#notification-hub-app"):
+                if el.is_visible() and not _has_css_class(el, "hidden"):
+                    matched_sel = "div#notification-hub-app"
+                    break
+
+        # 4. Provisional inner authenticated selectors (also usable in mocks / overrides)
+        if matched_sel is None:
+            for sel in self._selectors.logged_in_indicators:
+                if sel in (
+                    "div#my-account-app",
+                    'div#uwpLoginTimeCounter[aria-label="Trvanie relácie"]',
+                    "div#notification-hub-app",
+                ):
+                    continue
+                if any(el.is_visible() for el in self._driver.query_all(sel)):
+                    matched_sel = sel
+                    break
+
+        # Display-only balance extraction (provisional inner selector; NEVER used for storno dual-proof!)
+        balance_minor: Optional[int] = None
+        balance_text: Optional[str] = None
+        balance_sel: Optional[str] = None
+        for sel in self._selectors.balance_display:
+            vis = [el for el in self._driver.query_all(sel) if el.is_visible()]
+            if not vis:
+                continue
+            txt = _norm_text(vis[0].inner_text())
+            if txt:
+                parsed = parse_eur_cents(txt)
+                if parsed is not None:
+                    balance_minor = parsed
+                    balance_text = sanitize_text(txt)
+                    balance_sel = sel
+                    break
+
+        is_logged_in = bool(matched_sel is not None or balance_minor is not None)
+        return is_logged_in, balance_minor, balance_text, (matched_sel or balance_sel)
+
+    def _find_scoped_storno_button(self, ticket_row: BrowserElement) -> tuple[Optional[str], list[BrowserElement]]:
+        sel, btns = super()._find_scoped_storno_button(ticket_row)
+        if btns:
+            return sel, btns
+        # Scoped fallback strictly INSIDE the matched ticket row / detail container:
+        # match explicit "Storno" / "Stornovať" button text/aria-label (NEVER page-wide!).
+        text_matches: list[BrowserElement] = []
+        for el in ticket_row.query_all("button"):
+            if not el.is_visible():
+                continue
+            label = _norm_text(el.inner_text())
+            aria = _norm_text(el.get_attribute("aria-label"))
+            if (label and _FORTUNA_STORNO_LABEL_RE.match(label)) or (aria and _FORTUNA_STORNO_LABEL_RE.match(aria)):
+                text_matches.append(el)
+        if text_matches:
+            return "button[text~=Storno]", text_matches
+        return None, []
+
+    def _is_fortuna_button_selectable(self, el: BrowserElement) -> bool:
+        if not el.is_visible() or _is_unsafe_control(el):
+            return False
+        if (el.get_attribute("aria-pressed") or "").strip().lower() == "true":
+            return False
+        raw_outcome = el.get_attribute("data-outcome")
+        if raw_outcome:
+            try:
+                parsed = json.loads(raw_outcome)
+            except ValueError:
+                return False
+            if isinstance(parsed, dict):
+                disp = parsed.get("displayType")
+                if disp is not None and str(disp).upper() != "OPEN":
+                    return False
+        return True
+
+    def _selection_matches_target(
+        self,
+        el: BrowserElement,
+        *,
+        market: str,
+        selection: str,
+        selection_id: Optional[str],
+        market_id: Optional[str],
+    ) -> bool:
+        raw_outcome = el.get_attribute("data-outcome")
+        if raw_outcome:
+            try:
+                outcome = json.loads(raw_outcome)
+            except ValueError:
+                return False
+            if isinstance(outcome, dict):
+                if selection_id and str(outcome.get("id") or "") != selection_id:
+                    return False
+                if market_id and str(outcome.get("marketId") or "") != market_id:
+                    return False
+                if selection_id and str(outcome.get("id") or "") == selection_id:
+                    return True
+                target_sel = _norm_ci(selection)
+                if target_sel and target_sel in (
+                    _norm_ci(str(outcome.get("name") or "")),
+                    _norm_ci(str(outcome.get("longName") or "")),
+                ):
+                    return True
+        # Also support verified live R21 aria-label="<name>: <odds>" on button.odds-button
+        aria = _norm_text(el.get_attribute("aria-label"))
+        if aria and ":" in aria and not selection_id:
+            aria_name = _norm_ci(aria.split(":", 1)[0])
+            if aria_name and aria_name == _norm_ci(selection):
+                return True
+        return super()._selection_matches_target(
+            el,
+            market=market,
+            selection=selection,
+            selection_id=selection_id,
+            market_id=market_id,
+        )
+
+    def _find_selection_candidates(
+        self,
+        *,
+        market: str,
+        selection: str,
+        selection_id: Optional[str] = None,
+        market_id: Optional[str] = None,
+        event_name: Optional[str] = None,
+    ) -> tuple[Optional[str], list[BrowserElement]]:
+        if selection_id:
+            safe_id = selection_id.replace("\\", "\\\\").replace('"', '\\"')
+            sel = f'button.odds-button[data-id="{safe_id}"]'
+            matches = [el for el in self._driver.query_all(sel) if self._is_fortuna_button_selectable(el)]
+            if matches:
+                return sel, matches
+        sel_css, candidates = super()._find_selection_candidates(
+            market=market,
+            selection=selection,
+            selection_id=selection_id,
+            market_id=market_id,
+            event_name=event_name,
+        )
+        filtered = [el for el in candidates if self._is_fortuna_button_selectable(el)]
+        return sel_css, filtered
+
+    def _read_betslip_leg_info(self, leg_el: BrowserElement) -> dict[str, Any]:
+        info = super()._read_betslip_leg_info(leg_el)
+        if not info["selection_id"]:
+            sub = leg_el.query_all("[data-selection-id]")
+            if sub:
+                info["selection_id"] = sub[0].get_attribute("data-selection-id")
+        if info["live_odds"] is None:
+            info["live_odds"] = _extract_odds_from_text(leg_el.inner_text())
+        if not info["selection_text"]:
+            txt = _first_element_text(leg_el, self._selectors.betslip_selection)
+            if txt:
+                info["selection_text"] = txt
+        return info
+
+    def _read_candidate_odds(self, el: BrowserElement) -> Optional[Any]:
+        # Prefer verified live span.odds-button__value-current first, then data-outcome JSON.
+        sub_txt = _first_element_text(el, self._selectors.selection_odds_subselectors)
+        if sub_txt:
+            parsed = parse_odds_decimal(sub_txt)
+            if parsed is not None:
+                return parsed
+        raw_outcome = el.get_attribute("data-outcome")
+        if raw_outcome:
+            try:
+                outcome = json.loads(raw_outcome)
+            except ValueError:
+                outcome = None
+            if isinstance(outcome, dict) and outcome.get("odds") is not None:
+                parsed = parse_odds_decimal(str(outcome["odds"]))
+                if parsed is not None:
+                    return parsed
+        return super()._read_candidate_odds(el)
+
+
+__all__ = [
+    "FORTUNA_ACTIVE_SELECTORS",
+    "FORTUNA_BETSLIP_SLOT_SELECTORS",
+    "FORTUNA_HISTORY_DETAIL_WRAPPER",
+    "FORTUNA_HISTORY_MFE_ROOT",
+    "FORTUNA_HISTORY_NO_TICKETS_SELECTOR",
+    "FORTUNA_SELECTOR_PROVENANCE",
+    "FORTUNA_STORNO_WINDOW_SECONDS",
+    "FORTUNA_TICKETS_URL",
+    "FortunaSKAdapter",
+]

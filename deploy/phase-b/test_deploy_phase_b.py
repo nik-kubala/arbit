@@ -220,8 +220,12 @@ class TestStaticShellAndSecrets(unittest.TestCase):
             "OFFLINE",
             "surebet-exec",
             "8 GiB",
-            "MemoryMax=3G",
-            "CPUQuota=100%",
+            "MemoryHigh=3584M",
+            "MemoryMax=4G",
+            "CPUWeight=10",
+            "IOWeight=10",
+            "Nice=10",
+            "-forever -shared",
             "127.0.0.1:5999",
             "ssh -N -L 127.0.0.1:5999:127.0.0.1:5999",
             "prefill_proxy",
@@ -231,19 +235,66 @@ class TestStaticShellAndSecrets(unittest.TestCase):
         )
         for marker in required_markers:
             self.assertIn(marker, readme, f"README.md missing required operational detail: {marker}")
+        self.assertNotIn("CPUQuota=100%", readme, "README.md must not prescribe forbidden CPUQuota=100%")
 
 
 class TestStaticSystemdAndEnvTemplates(unittest.TestCase):
-    def test_phase_b_slice_enforces_3g_ram_and_100pct_cpu(self) -> None:
+    def test_phase_b_slice_enforces_4g_ram_and_forbids_cpu_quota(self) -> None:
         unit = parse_systemd_unit(SYSTEMD_DIR / "surebet-phase-b.slice")
         self.assertIn("Slice", unit)
         sl = unit["Slice"]
-        self.assertEqual(sl["MemoryMax"], ["3G"])
-        self.assertEqual(sl["MemoryHigh"], ["2560M"])
+        self.assertEqual(sl["MemoryMax"], ["4G"])
+        self.assertEqual(sl["MemoryHigh"], ["3584M"])
         self.assertEqual(sl["MemorySwapMax"], ["0"])
-        self.assertEqual(sl["CPUQuota"], ["100%"])
+        self.assertNotIn("CPUQuota", sl, "CPUQuota= is forbidden (triggers cgroup v2 CPU PSI Guard STOP)")
         self.assertEqual(sl["CPUWeight"], ["10"])
+        self.assertEqual(sl["IOWeight"], ["10"])
         self.assertTrue(int(sl["TasksMax"][0]) <= 1024)
+
+    def test_all_phase_b_systemd_units_forbid_cpu_quota_and_preserve_safety_guards(self) -> None:
+        all_units = sorted(
+            [
+                *SYSTEMD_DIR.glob("*"),
+                *(PHASE_B_DIR / "readonly-pilot" / "systemd").glob("*"),
+            ]
+        )
+        self.assertGreaterEqual(len(all_units), 9)
+        for unit_path in all_units:
+            if unit_path.is_dir():
+                continue
+            parsed = parse_systemd_unit(unit_path)
+            self.assertNotIn("Install", parsed, f"Forbidden [Install] section in {unit_path}")
+            raw_text = unit_path.read_text(encoding="utf-8")
+            self.assertNotIn("CPUQuota=", raw_text, f"Forbidden CPUQuota= found in {unit_path}")
+            for raw_line in raw_text.splitlines():
+                stripped = raw_line.strip()
+                if not stripped or stripped.startswith(("#", ";")):
+                    continue
+                self.assertFalse(
+                    stripped.startswith("CPUQuota="),
+                    f"Forbidden CPUQuota= directive in {unit_path}: {raw_line!r}",
+                )
+            if "Slice" in parsed:
+                sl = parsed["Slice"]
+                self.assertNotIn("CPUQuota", sl, f"Forbidden CPUQuota in {unit_path}")
+                self.assertEqual(sl.get("MemoryHigh"), ["3584M"], f"Wrong MemoryHigh in {unit_path}")
+                self.assertEqual(sl.get("MemoryMax"), ["4G"], f"Wrong MemoryMax in {unit_path}")
+                self.assertEqual(sl.get("MemorySwapMax"), ["0"], f"Wrong MemorySwapMax in {unit_path}")
+                self.assertEqual(sl.get("CPUWeight"), ["10"], f"Wrong CPUWeight in {unit_path}")
+                self.assertEqual(sl.get("IOWeight"), ["10"], f"Wrong IOWeight in {unit_path}")
+            if "Service" in parsed:
+                svc = parsed["Service"]
+                self.assertNotIn("CPUQuota", svc, f"Forbidden CPUQuota in {unit_path}")
+                self.assertEqual(svc.get("CPUWeight"), ["10"], f"Missing/wrong CPUWeight in {unit_path}")
+                self.assertEqual(svc.get("IOWeight"), ["10"], f"Missing/wrong IOWeight in {unit_path}")
+                self.assertEqual(svc.get("Nice"), ["10"], f"Missing/wrong Nice=10 in {unit_path}")
+                self.assertEqual(svc.get("MemorySwapMax"), ["0"], f"Missing/wrong MemorySwapMax in {unit_path}")
+                binds = " ".join(parsed["Unit"].get("BindsTo", []))
+                self.assertIn(
+                    "surebet-server-collection-guard.service",
+                    binds,
+                    f"Missing BindsTo=surebet-server-collection-guard.service in {unit_path}",
+                )
 
     def test_exec_service_caps_sandboxing_isolation_and_kill_switch_defaults(self) -> None:
         unit = parse_systemd_unit(SYSTEMD_DIR / "surebet-phase-b-exec.service")
@@ -263,11 +314,14 @@ class TestStaticSystemdAndEnvTemplates(unittest.TestCase):
         self.assertNotEqual(svc["User"][0], "root")
         self.assertNotEqual(svc["User"][0], "surebet-server")
 
-        # Hard resource caps respecting 8 GiB Guard STOP.
-        self.assertEqual(svc["MemoryMax"], ["3G"])
-        self.assertEqual(svc["MemoryHigh"], ["2560M"])
+        # Hard resource caps respecting 8 GiB Guard STOP (4G slice ceiling; zero CPUQuota=).
+        self.assertEqual(svc["MemoryMax"], ["4G"])
+        self.assertEqual(svc["MemoryHigh"], ["3584M"])
         self.assertEqual(svc["MemorySwapMax"], ["0"])
-        self.assertEqual(svc["CPUQuota"], ["100%"])
+        self.assertNotIn("CPUQuota", svc)
+        self.assertEqual(svc["CPUWeight"], ["10"])
+        self.assertEqual(svc["IOWeight"], ["10"])
+        self.assertEqual(svc["Nice"], ["10"])
         self.assertEqual(svc["OOMPolicy"], ["kill"])
         self.assertEqual(svc["Restart"], ["no"])
         self.assertTrue(int(svc["TasksMax"][0]) <= 512)
@@ -326,11 +380,16 @@ class TestStaticSystemdAndEnvTemplates(unittest.TestCase):
     def test_xvfb_and_vnc_services_are_on_demand_loopback_and_isolated(self) -> None:
         xvfb = parse_systemd_unit(SYSTEMD_DIR / "surebet-phase-b-xvfb.service")
         self.assertNotIn("Install", xvfb)
+        self.assertIn("surebet-server-collection-guard.service", " ".join(xvfb["Unit"].get("BindsTo", [])))
         self.assertEqual(xvfb["Unit"].get("StopWhenUnneeded"), ["yes"])
         self.assertEqual(xvfb["Service"]["Slice"], ["surebet-phase-b.slice"])
         self.assertEqual(xvfb["Service"]["User"], ["surebet-exec"])
         self.assertEqual(xvfb["Service"]["Group"], ["surebet-exec"])
         self.assertEqual(xvfb["Service"]["MemorySwapMax"], ["0"])
+        self.assertNotIn("CPUQuota", xvfb["Service"])
+        self.assertEqual(xvfb["Service"]["CPUWeight"], ["10"])
+        self.assertEqual(xvfb["Service"]["IOWeight"], ["10"])
+        self.assertEqual(xvfb["Service"]["Nice"], ["10"])
         self.assertEqual(xvfb["Service"]["PrivateTmp"], ["yes"])
         self.assertEqual(xvfb["Service"]["NoNewPrivileges"], ["yes"])
         self.assertEqual(xvfb["Service"]["ProtectSystem"], ["strict"])
@@ -339,6 +398,7 @@ class TestStaticSystemdAndEnvTemplates(unittest.TestCase):
 
         vnc = parse_systemd_unit(SYSTEMD_DIR / "surebet-phase-b-vnc.service")
         self.assertNotIn("Install", vnc)
+        self.assertIn("surebet-server-collection-guard.service", " ".join(vnc["Unit"].get("BindsTo", [])))
         self.assertEqual(vnc["Unit"].get("Requires"), ["surebet-phase-b-xvfb.service"])
         self.assertEqual(vnc["Unit"].get("JoinsNamespaceOf"), ["surebet-phase-b-xvfb.service"])
         self.assertIn("/var/lib/surebet-phase-b/vnc/phase-b.passwd", vnc["Unit"].get("ConditionPathExists", []))
@@ -346,10 +406,15 @@ class TestStaticSystemdAndEnvTemplates(unittest.TestCase):
         self.assertEqual(svc["Slice"], ["surebet-phase-b.slice"])
         self.assertEqual(svc["User"], ["surebet-exec"])
         self.assertEqual(svc["Group"], ["surebet-exec"])
+        self.assertNotIn("CPUQuota", svc)
+        self.assertEqual(svc["CPUWeight"], ["10"])
+        self.assertEqual(svc["IOWeight"], ["10"])
+        self.assertEqual(svc["Nice"], ["10"])
+        self.assertEqual(svc["MemorySwapMax"], ["0"])
         self.assertEqual(svc["IPAddressDeny"], ["any"])
         self.assertEqual(svc["IPAddressAllow"], ["localhost"])
         self.assertEqual(svc["Restart"], ["no"])
-        self.assertTrue(int(svc["RuntimeMaxSec"][0]) <= 3600)
+        self.assertEqual(svc["RuntimeMaxSec"], ["1800"])
         self.assertIn("PHASE_B_VNC_LISTEN=127.0.0.1", svc.get("Environment", []))
 
     def test_env_and_proxy_templates(self) -> None:
@@ -362,8 +427,8 @@ class TestStaticSystemdAndEnvTemplates(unittest.TestCase):
         self.assertEqual(env["PHASE_B_USER"], "surebet-exec")
         self.assertEqual(env["PHASE_B_GROUP"], "surebet-exec")
         self.assertEqual(env["PHASE_B_GUARD_MIN_AVAILABLE_GIB"], "8")
-        self.assertEqual(env["PHASE_B_MEMORY_MAX_GIB"], "3")
-        self.assertEqual(env["PHASE_B_MIN_MEM_AVAILABLE_GIB"], "11")
+        self.assertEqual(env["PHASE_B_MEMORY_MAX_GIB"], "4")
+        self.assertEqual(env["PHASE_B_MIN_MEM_AVAILABLE_GIB"], "12")
         self.assertEqual(env["PHASE_B_VNC_LISTEN"], "127.0.0.1")
         self.assertEqual(env["PHASE_B_VNC_PORT"], "5999")
         self.assertEqual(env["PHASE_B_XVFB_DISPLAY"], "99")
@@ -1046,11 +1111,12 @@ class TestVncXvfbAndEntrypoint(unittest.TestCase):
             self.assertIn("-listen 127.0.0.1", out)
             self.assertIn("-rfbport 5999", out)
             self.assertIn(f"-rfbauth {pw}", out)
+            self.assertIn("-forever", out)
+            self.assertIn("-shared", out)
             self.assertIn("-timeout 300", out)
             self.assertIn("ssh -N -L 127.0.0.1:5999:127.0.0.1:5999", out)
             self.assertNotIn("-nopw", out)
             self.assertNotIn("0.0.0.0", out)
-            self.assertNotIn("-forever", out)
 
             # Missing passwd file -> FAIL CLOSED.
             res_missing = run_script(VNC_HELPER_SCRIPT, ["--dry-run", "--passwd-file", str(d / "missing.passwd")])

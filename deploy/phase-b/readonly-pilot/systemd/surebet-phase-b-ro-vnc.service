@@ -24,8 +24,8 @@ EnvironmentFile=/etc/surebet-phase-b/readonly-pilot.env
 Environment=PHASE_B_RO_VNC_BIND=127.0.0.1
 # Fail-closed validation of 0600/0400 password file, loopback bind, and non-colliding port/display.
 ExecStartPre=/opt/surebet-phase-b/readonly-pilot/bin/vnc-tunnel-helper.sh validate --passwd-file /var/lib/surebet-phase-b/vnc/phase-b-ro.passwd --listen 127.0.0.1 --port 5999 --display 99
-# Strictly loopback-only password-protected x11vnc (reachable only via owner SSH tunnel; zero websockify/novnc).
-ExecStart=/usr/bin/x11vnc -display :99 -auth /var/lib/surebet-phase-b/x11/phase-b-ro.xauth -localhost -listen 127.0.0.1 -rfbport 5999 -rfbauth /var/lib/surebet-phase-b/vnc/phase-b-ro.passwd -timeout 300 -noxdamage -quiet
+# Strictly loopback-only password-protected x11vnc (-forever -shared fixes macOS Screen Sharing reconnect bug; reachable only via owner SSH tunnel; zero websockify/novnc).
+ExecStart=/usr/bin/x11vnc -display :99 -auth /var/lib/surebet-phase-b/x11/phase-b-ro.xauth -localhost -listen 127.0.0.1 -rfbport 5999 -rfbauth /var/lib/surebet-phase-b/vnc/phase-b-ro.passwd -forever -shared -timeout 300 -noxdamage -quiet
 # x11vnc exits 2 on SIGTERM.
 SuccessExitStatus=2
 # Hard 30-minute session ceiling and zero auto-restart (returns to 0 RAM on exit).
@@ -33,15 +33,15 @@ RuntimeMaxSec=1800
 Restart=no
 TimeoutStopSec=15s
 
-# Hard resource caps within surebet-phase-b.slice (0 swap).
+# Hard resource caps within surebet-phase-b.slice (4G slice total, 0 swap; no CPU quota throttling to avoid CPU PSI spikes).
 MemoryAccounting=yes
 MemoryHigh=192M
 MemoryMax=256M
 MemorySwapMax=0
 CPUAccounting=yes
-CPUQuota=50%
 CPUWeight=10
 IOWeight=10
+Nice=10
 TasksMax=64
 OOMPolicy=kill
 OOMScoreAdjust=600

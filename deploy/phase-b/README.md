@@ -15,10 +15,10 @@
 | Súbor | Účel |
 |---|---|
 | `provision-phase-b.sh` | Idempotentná príprava izolovaného účtu `surebet-exec`, adresárov (`0750`/`0700`), skriptov a `systemd` šablón. Predvolený režim je `--dry-run`; zmeny na serveri vyžadujú explicitné `--apply` ako `root`. |
-| `systemd/surebet-phase-b.slice` | Vyhradený cgroup slice pre celý Phase B stack: `MemoryHigh=2560M`, `MemoryMax=3G`, `MemorySwapMax=0`, `CPUQuota=100%`, `CPUWeight=10`, `TasksMax=512`. |
-| `systemd/surebet-phase-b-exec.service` | Hlavná služba exekúcie (bez `[Install]`, `Restart=no`, `User=surebet-exec`, `Environment=PHASE_B_LIVE_EXECUTION=0`, väzba na `surebet-server-collection-guard.service` a plný `systemd` sandbox). |
-| `systemd/surebet-phase-b-xvfb.service` | On-demand `Xvfb` displej `:99` so `StopWhenUnneeded=yes` (0 RAM v nečinnosti). |
-| `systemd/surebet-phase-b-vnc.service` | On-demand `x11vnc` výhradne na `127.0.0.1:5999` cez SSH tunel s povinným `-rfbauth`, `RuntimeMaxSec=1800` a jadrovým `IPAddressDeny=any` + `IPAddressAllow=localhost`. |
+| `systemd/surebet-phase-b.slice` | Vyhradený cgroup slice pre celý Phase B stack: `MemoryHigh=3584M`, `MemoryMax=4G`, `MemorySwapMax=0`, `CPUWeight=10`, `IOWeight=10`, `TasksMax=512` (zámerne **bez** `CPUQuota=`). |
+| `systemd/surebet-phase-b-exec.service` | Hlavná služba exekúcie (bez `[Install]`, `Restart=no`, `User=surebet-exec`, `Nice=10`, `CPUWeight=10`, `IOWeight=10`, `Environment=PHASE_B_LIVE_EXECUTION=0`, väzba na `surebet-server-collection-guard.service` a plný `systemd` sandbox). |
+| `systemd/surebet-phase-b-xvfb.service` | On-demand `Xvfb` displej `:99` so `StopWhenUnneeded=yes`, `BindsTo=surebet-server-collection-guard.service`, `Nice=10` (0 RAM v nečinnosti). |
+| `systemd/surebet-phase-b-vnc.service` | On-demand `x11vnc` výhradne na `127.0.0.1:5999` cez SSH tunel s povinným `-rfbauth`, `-forever -shared -timeout 300`, `RuntimeMaxSec=1800`, `BindsTo=surebet-server-collection-guard.service`, `Nice=10` a jadrovým `IPAddressDeny=any` + `IPAddressAllow=localhost`. |
 | `env/phase-b.env.example` | Šablóna `/etc/surebet-phase-b/phase-b.env` (bez tajomstiev, `PHASE_B_LIVE_EXECUTION=0`, `SUREBET_PHASE_B_ALLOW_DIRECT=0`, `PREFILL_PROXY_FAIL_CLOSED=1`). |
 | `env/proxy.json.example` | Šablóna `/etc/surebet-phase-b/proxy.json` s nezávislým záznamom pre každú zo 7 stávkových kancelárií (`<redacted>` zástupné hodnoty). |
 | `bin/phase-b-proxy-guard.sh` | Fail-closed preflight validátor `prefill_proxy` konfigurácie (práva `0600`/`0400`, zákaz `DIRECT`, zákaz neupravených `<redacted>`, redigovaný výstup bez hesiel). |
@@ -68,15 +68,15 @@ Podľa `AGENTS.md` §9 a `surebet/server/collection_guard.py` na `proxmox2` plat
 Ochrana tohto rozpočtu pre Phase B má štyri vrstvy:
 
 1. **Tvrdý cgroup slice (`surebet-phase-b.slice`) aj limity na `surebet-phase-b-exec.service`:**
-   - `MemoryHigh=2560M` (mäkký throttle pri 2,5 GiB) a `MemoryMax=3G` (tvrdý strop 3 GiB pre celý Phase B stack dokopy vrátane on-demand Xvfb/VNC).
+   - `MemoryHigh=3584M` (mäkký throttle pri 3,5 GiB) a `MemoryMax=4G` (tvrdý strop 4 GiB pre celý Phase B stack dokopy vrátane on-demand Xvfb/VNC).
    - `MemorySwapMax=0` (nulový swap, aby Phase B nikdy nespustil `pswpout` STOP guardu).
-   - `CPUQuota=100%` (max. 1 vCPU) a `CPUWeight=10` (polovičná priorita oproti zberačom `CPUWeight=20`, takže zberače majú vždy prednosť).
+   - **Prísny zákaz `CPUQuota=`** (cgroup v2 CFS throttling umelo zvyšoval celosystémové CPU PSI na `proxmox2` až na `40.06%` a spúšťal Guard STOP). Nižšia priorita voči zberačom (`CPUWeight=20`) je vynútená cez `CPUWeight=10`, `IOWeight=10` a `Nice=10` na službách.
    - `OOMPolicy=kill` a `OOMScoreAdjust=500` (pri pamäťovom tlaku jadro ukončí Phase B skôr než zberače alebo guard).
-2. **Preflight rezerva `11 GiB` (`8 GiB` + `3 GiB`):**
-   - `phase-b-kill-switch-check.sh` kontroluje `MemAvailable:` v `/proc/meminfo` a vyžaduje minimálne `11 GiB` (`8 GiB` prah Guard STOP + `3 GiB` plný strop Phase B).
+2. **Preflight rezerva `12 GiB` (`8 GiB` + `4 GiB`; tvrdé minimum `11 GiB`):**
+   - `phase-b-kill-switch-check.sh` kontroluje `MemAvailable:` v `/proc/meminfo` (šablóna nastavuje `PHASE_B_MIN_MEM_AVAILABLE_GIB=12`, tvrdé minimum ostáva `11 GiB` pre spätnú kompatibilitu).
    - Pokus znížiť `PHASE_B_MIN_MEM_AVAILABLE_GIB` pod `11` alebo chýbajúce `/proc/meminfo` skončí fail-closed STOP (rovnaká zásada ako `collection_guard.py`: chýbajúca metrika je STOP).
 3. **Väzba na `surebet-server-collection-guard.service`:**
-   - `surebet-phase-b-exec.service` má `BindsTo=surebet-server-collection-guard.service` a `After=surebet-server-collection-guard.service`. Ak guard na `proxmox2` spustí STOP, `systemd` okamžite zastaví aj Phase B.
+   - Všetky Phase B služby (`exec`, `xvfb`, `vnc`) majú `BindsTo=surebet-server-collection-guard.service` a `After=surebet-server-collection-guard.service`. Ak guard na `proxmox2` spustí STOP, `systemd` okamžite zastaví aj Phase B.
 4. **Žiadne automatické reštarty (`Restart=no`):**
    - Zabráni reštartovej slučke pod tlakom aj zakázanému opakovanému podaniu po `*_UNCERTAIN`.
 
@@ -86,8 +86,8 @@ Ochrana tohto rozpočtu pre Phase B má štyri vrstvy:
 
 Automatické riešenie alebo obchádzanie CAPTCHA / 2FA je prísne zakázané. Keď operátor potrebuje manuálne prihlásenie, 2FA alebo CAPTCHA v izolovanom profile:
 
-- **0 RAM v nečinnosti a bez startup race:** `surebet-phase-b-xvfb.service` má `StopWhenUnneeded=yes` a `ExecStartPost=.../phase-b-xvfb-run.sh --wait-ready --timeout 15` (čaká na UNIX socket `/tmp/.X11-unix/X99` aj atómicky zapísaný `phase-b.xauth` pred štartom VNC). Obe jednotky (`xvfb`, `vnc`) sú bez `[Install]` a s `Restart=no`. Po zatvorení VNC klienta alebo uplynutí `-timeout 300` (prípadne stropu `RuntimeMaxSec=1800`) sa zastaví `x11vnc` aj `Xvfb`.
-- **Výhradne loopback + heslo:** `x11vnc` dostáva `-localhost -listen 127.0.0.1 -rfbport 5999 -rfbauth /var/lib/surebet-phase-b/vnc/phase-b.passwd` (súbor s právami `0600` vlastnený `surebet-exec`). `init-passwd` načítava heslo výhradne cez `--from-stdin` alebo `--from-file` (`0600`/`0400`, klasický RFB/VNC DES limit 8 znakov), odovzdáva ho do `x11vnc -storepasswd` výhradne cez PTY/stdin (nikdy cez CLI argument v `/proc/<pid>/cmdline`) a heslo nikdy nevypisuje do stdout ani stderr. Jednotka navyše v jadre vynucuje `IPAddressDeny=any` + `IPAddressAllow=localhost`. Nepočúva na LAN, WAN ani Tailscale a odmietne akúkoľvek inú adresu než `127.0.0.1`.
+- **0 RAM v nečinnosti a bez startup race:** `surebet-phase-b-xvfb.service` má `StopWhenUnneeded=yes` a `ExecStartPost=.../phase-b-xvfb-run.sh --wait-ready --timeout 15` (čaká na UNIX socket `/tmp/.X11-unix/X99` aj atómicky zapísaný `phase-b.xauth` pred štartom VNC). Obe jednotky (`xvfb`, `vnc`) sú bez `[Install]` a s `Restart=no`. Po uplynutí `-timeout 300` (ak sa nikto nepripojí), stropu `RuntimeMaxSec=1800` alebo explicitnom `stop` sa zastaví `x11vnc` aj `Xvfb`.
+- **Výhradne loopback + heslo + oprava macOS Screen Sharing:** `x11vnc` dostáva `-localhost -listen 127.0.0.1 -rfbport 5999 -rfbauth /var/lib/surebet-phase-b/vnc/phase-b.passwd -forever -shared -timeout 300` (`-forever -shared` opravuje okamžité odpojenie macOS Screen Sharing; súbor s heslom má práva `0600` vlastnený `surebet-exec`). `init-passwd` načítava heslo výhradne cez `--from-stdin` alebo `--from-file` (`0600`/`0400`, klasický RFB/VNC DES limit 8 znakov), odovzdáva ho do `x11vnc -storepasswd` výhradne cez PTY/stdin (nikdy cez CLI argument v `/proc/<pid>/cmdline`) a heslo nikdy nevypisuje do stdout ani stderr. Jednotka navyše v jadre vynucuje `IPAddressDeny=any` + `IPAddressAllow=localhost`. Nepočúva na LAN, WAN ani Tailscale a odmietne akúkoľvek inú adresu než `127.0.0.1`.
 
 ### Postup operátora (po budúcom nasadení na `proxmox2`)
 
@@ -133,7 +133,7 @@ Automatické riešenie alebo obchádzanie CAPTCHA / 2FA je prísne zakázané. K
 
 ### Skutočná priorita konfigurácie (od predvolenej po konečnú bránu)
 
-1. **Predvolené hodnoty v `surebet-phase-b-exec.service`:** `Environment=PHASE_B_LIVE_EXECUTION=0`, `Environment=PHASE_B_EXECUTION_MODE=dry-run`, `Environment=SUREBET_PHASE_B_ALLOW_DIRECT=0`, `Environment=PREFILL_PROXY_FAIL_CLOSED=1`, `Environment=PHASE_B_REQUIRE_HW_SENTINEL=1`, `Environment=PHASE_B_MIN_MEM_AVAILABLE_GIB=11`.
+1. **Predvolené hodnoty v `surebet-phase-b-exec.service`:** `Environment=PHASE_B_LIVE_EXECUTION=0`, `Environment=PHASE_B_EXECUTION_MODE=dry-run`, `Environment=SUREBET_PHASE_B_ALLOW_DIRECT=0`, `Environment=PREFILL_PROXY_FAIL_CLOSED=1`, `Environment=PHASE_B_REQUIRE_HW_SENTINEL=1`, `Environment=PHASE_B_MIN_MEM_AVAILABLE_GIB=12`.
 2. **Konfiguračný súbor hostiteľa:** `EnvironmentFile=/etc/surebet-phase-b/phase-b.env` (`0600 root:root`, predvolene z `phase-b.env.example` tiež `PHASE_B_LIVE_EXECUTION=0`).
 3. **Podmienka jednotky (`systemd`):** `ConditionPathExists=/etc/surebet-phase-b/kill-switch/live-armed` — bez súboru sa služba ani nespustí.
 4. **Viacnásobná preflight kontrola (`ExecStartPre`):** `phase-b-proxy-guard.sh` + `phase-b-kill-switch-check.sh --mode=live`.
@@ -149,7 +149,7 @@ Pre povolenie `--mode=live` musia platiť **všetky 4 faktory súčasne**:
    EXPIRES_AT_EPOCH=<unix-timestamp-v-buducnosti>
    ```
 3. Hardvérový sentinel `/run/surebet-phase-b-hw/hw-killswitch-present` (v samostatnom root-owned adresári `0750 root:surebet-exec` mimo `RuntimeDirectory=surebet-phase-b`, napr. udev marker z fyzického USB kľúča operátora, vlastník `root`, práva bez `g+w`/`o+rwx`, veľkosť ≤ 4096 B, obsah `HW_SENTINEL_PRESENT=1`). Odvolanie sentinelu cez `PHASE_B_REQUIRE_HW_SENTINEL=0` je neplatné, pokiaľ v root arm súbore nie je explicitne zapísané `HW_SENTINEL_WAIVED=1`.
-4. `MemAvailable >= 11 GiB` v `/proc/meminfo` (jednoznačný riadok s jednotkou `kB`; `8 GiB` Guard STOP + `3 GiB` Phase B strop).
+4. `MemAvailable >= 12 GiB` v `/proc/meminfo` (jednoznačný riadok s jednotkou `kB`; `8 GiB` Guard STOP + `4 GiB` Phase B strop; tvrdé minimum `11 GiB`).
 
 > **Poznámka:** V tomto offline blueprinte `bin/phase-b-exec-entrypoint.sh` aj po prejdení kill-switchu zlyhá fail-closed s kódom `20`, pretože živý produkčný adaptér nie je v Phase B povolený.
 
@@ -179,7 +179,7 @@ python3.11 -m unittest discover -s deploy/phase-b -p 'test_*.py' -v
 
 Testovacia sada overuje:
 - syntax všetkých `.sh` skriptov (`bash -n`, a ak je dostupný `shellcheck`, spustí ho; ak chýba, presne to nahlási bez falošného pass),
-- statické limity všetkých `systemd` jednotiek a šablón (`MemoryMax=3G`, `CPUQuota=100%`, izolácia `surebet-exec`, `127.0.0.1` VNC, `PHASE_B_LIVE_EXECUTION=0`, nula tajomstiev),
+- statické limity všetkých `systemd` jednotiek a šablón (`MemoryHigh=3584M`, `MemoryMax=4G`, prísny zákaz `CPUQuota=`, zachované `CPUWeight=10`, `IOWeight=10`, `Nice=10`, `MemorySwapMax=0`, `BindsTo=surebet-server-collection-guard.service`, izolácia `surebet-exec`, `127.0.0.1` VNC s `-forever -shared`, `PHASE_B_LIVE_EXECUTION=0`, nula tajomstiev),
 - pozitívne aj negatívne behaviorálne testy pre `provision-phase-b.sh --dry-run`, `phase-b-proxy-guard.sh`, `phase-b-kill-switch-check.sh`, `phase-b-vnc-helper.sh --dry-run`, `phase-b-xvfb-run.sh --dry-run` a `phase-b-exec-entrypoint.sh`.
 
 ---

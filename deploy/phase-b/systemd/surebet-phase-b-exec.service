@@ -23,7 +23,7 @@ Environment=SUREBET_PHASE_B_ALLOW_DIRECT=0
 Environment=PREFILL_PROXY_FAIL_CLOSED=1
 Environment=PHASE_B_REQUIRE_HW_SENTINEL=1
 Environment=PHASE_B_HW_SENTINEL_PATH=/run/surebet-phase-b-hw/hw-killswitch-present
-Environment=PHASE_B_MIN_MEM_AVAILABLE_GIB=11
+Environment=PHASE_B_MIN_MEM_AVAILABLE_GIB=12
 Environment=PHASE_B_BOOKMAKERS=fortuna,nike,tipos,synottip,stake,tipsport,monacobet
 Environment=PYTHONPATH=/opt/surebet-phase-b/current
 Environment=PYTHONUNBUFFERED=1
@@ -44,15 +44,15 @@ Restart=no
 TimeoutStartSec=30s
 TimeoutStopSec=30s
 
-# Cgroup limity rešpektujúce 8 GiB Guard STOP na proxmox2 (3 GiB max + 0 swap + 1 vCPU).
+# Cgroup limity rešpektujúce 8 GiB Guard STOP na proxmox2 (4 GiB slice max + 0 swap; bez CPU quota throttling kvôli CPU PSI).
 MemoryAccounting=yes
-MemoryHigh=2560M
-MemoryMax=3G
+MemoryHigh=3584M
+MemoryMax=4G
 MemorySwapMax=0
 CPUAccounting=yes
-CPUQuota=100%
 CPUWeight=10
 IOWeight=10
+Nice=10
 TasksMax=256
 OOMPolicy=kill
 OOMScoreAdjust=500

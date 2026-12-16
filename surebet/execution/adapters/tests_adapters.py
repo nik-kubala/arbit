@@ -1,0 +1,1546 @@
+"""Comprehensive unit tests for Phase B active browser execution adapters (FortunaSK & NikeSK).
+
+Covers:
+- Master ``PilotArmGuard`` fail-closed lock gate (default ``dry_run=True``, disarmed,
+  ``PHASE_B_READONLY_ONLY=1``, ``KillSwitch``, expired token, lock file, stake cap).
+- ``check_session_health()`` (logged-in + display-only balance, logout, 2FA, CAPTCHA,
+  WAF/Cloudflare, HTTP 403/407/429, missing logged-in indicator fail-closed).
+- ``prepare_leg()`` (FortunaSK & NikeSK happy paths, whole-EUR stake validation,
+  empty betslip check + safe opt-in clear, missing/ambiguous/suspended selection,
+  odds drop, max-stake cap banner, insufficient balance, payout mismatch, unsafe URL).
+- ``submit_leg()`` (``dry_run=True`` = 0 submit clicks + marked PNG red-ring overlay
+  via real ``AuditRecorder``, live ACCEPTED / CAPPED / REJECTED, pre-submit odds drop /
+  cap / logout abort with 0 clicks, timeout / click error / post-click gate / incomplete
+  receipt -> ``UNCERTAIN`` with strictly ZERO retry).
+- ``cancel_leg_online()`` (FortunaSK 600s & NikeSK 300s storno windows, ``dry_run=True``
+  = 0 clicks, exact ``ticket_id`` matching without substring collision, disabled/expired
+  storno -> ``STORNO_FAILED``, dual-proof ``STORNO_CONFIRMED``, balance-delta-only ->
+  ``STORNO_UNVERIFIED``, single-proof-only -> ``STORNO_UNVERIFIED``, amount/ref mismatch ->
+  ``STORNO_UNVERIFIED``, click exception -> ``UNCERTAIN`` with ZERO retry).
+- ``query_ticket_status()`` read-only reconciliation + delayed dual-proof check.
+- ``CoreExecutionAdapterBridge`` compatibility with ``BookmakerExecutionAdapter`` Protocol.
+- ``cleanup_stale_profile_locks()`` dead-PID vs live-PID vs foreign-host safety.
+"""
+from __future__ import annotations
+
+import json
+import os
+import socket
+import struct
+import sys
+import tempfile
+import unittest
+import zlib
+from collections.abc import Callable
+from decimal import Decimal
+from pathlib import Path
+from typing import Any, Optional
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+
+from surebet.execution.adapter import (
+    BookmakerExecutionAdapter,
+    CancelStatus,
+    CancelTicketRequest,
+    KillSwitch,
+    KillSwitchEngagedError,
+    LegRole,
+    PrepareLegRequest,
+    PrepareStatus,
+    SubmitLegRequest,
+    SubmitStatus,
+    TicketStatus,
+    TicketStatusRequest,
+)
+from surebet.execution.adapters import (
+    AdapterPrepareStatus,
+    AdapterSubmitStatus,
+    AnomalyCode,
+    BoundingBox,
+    BrowserDriverError,
+    CoreExecutionAdapterBridge,
+    FORTUNA_STORNO_WINDOW_SECONDS,
+    FortunaSKAdapter,
+    NIKE_STORNO_WINDOW_SECONDS,
+    NikeSKAdapter,
+    NavigationResponse,
+    PilotArmGuard,
+    PilotLockError,
+    ReadOnlyDriverPageView,
+    SessionHealthStatus,
+    StornoStatus,
+    UnsafeNavigationUrlError,
+    assert_safe_http_url,
+    cleanup_stale_profile_locks,
+    get_execution_adapter,
+)
+from surebet.execution.audit import AuditRecorder, read_attempt
+
+
+def _make_solid_png(width: int = 80, height: int = 60, rgb: tuple[int, int, int] = (240, 240, 240)) -> bytes:
+    """Create a valid minimal 8-bit RGB PNG using pure stdlib (for real AuditRecorder tests)."""
+    sig = b"\x89PNG\r\n\x1a\n"
+
+    def _chunk(ctype: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+        return struct.pack("!I", len(data)) + ctype + data + struct.pack("!I", crc)
+
+    ihdr = struct.pack("!IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    row = b"\x00" + bytes(rgb) * width
+    raw = row * height
+    idat = zlib.compress(raw)
+    return sig + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
+
+
+SAMPLE_PNG = _make_solid_png(120, 90, (245, 245, 245))
+
+
+class FakeElement:
+    """Deterministic in-memory ``BrowserElement`` for fast offline adapter unit tests."""
+
+    def __init__(
+        self,
+        *,
+        text: str = "",
+        attrs: Optional[dict[str, str]] = None,
+        visible: bool = True,
+        enabled: bool = True,
+        value: str = "",
+        html: Optional[str] = None,
+        bbox: Optional[BoundingBox] = None,
+        children: Optional[dict[str, list[FakeElement]]] = None,
+        on_click: Optional[Callable[[FakeElement], None]] = None,
+        on_fill: Optional[Callable[[FakeElement, str], None]] = None,
+    ) -> None:
+        self.text = text
+        self.attrs = dict(attrs or {})
+        self.visible = visible
+        self.enabled = enabled
+        self.value = value
+        self.html = html if html is not None else f"<div>{text}</div>"
+        self.bbox = bbox if bbox is not None else BoundingBox(10.0, 10.0, 40.0, 20.0)
+        self.children: dict[str, list[FakeElement]] = dict(children or {})
+        self.on_click = on_click
+        self.on_fill = on_fill
+        self.click_count = 0
+        self.fill_history: list[str] = []
+
+    def is_visible(self) -> bool:
+        return self.visible
+
+    def is_enabled(self) -> bool:
+        if "disabled" in self.attrs or self.attrs.get("aria-disabled") == "true":
+            return False
+        return self.enabled
+
+    def inner_text(self) -> str:
+        return self.text
+
+    def text_content(self) -> Optional[str]:
+        return self.text
+
+    def input_value(self) -> str:
+        return self.value
+
+    def get_attribute(self, name: str) -> Optional[str]:
+        return self.attrs.get(name)
+
+    def outer_html(self) -> str:
+        return self.html
+
+    def bounding_box(self) -> Optional[BoundingBox]:
+        return self.bbox
+
+    def scroll_into_view(self) -> None:
+        pass
+
+    def click(self, *, timeout_ms: int = 5000) -> None:
+        del timeout_ms
+        self.click_count += 1
+        if self.on_click is not None:
+            self.on_click(self)
+
+    def fill(self, value: str, *, timeout_ms: int = 5000) -> None:
+        del timeout_ms
+        self.value = str(value)
+        self.fill_history.append(self.value)
+        if self.on_fill is not None:
+            self.on_fill(self, self.value)
+
+    def query_all(self, selector: str) -> list[FakeElement]:
+        # Support comma-separated selectors cleanly.
+        if selector in self.children:
+            return list(self.children[selector])
+        if "," in selector:
+            out: list[FakeElement] = []
+            for part in selector.split(","):
+                out.extend(self.children.get(part.strip(), ()))
+            return out
+        return []
+
+
+class FakeDriver:
+    """Deterministic in-memory ``BrowserDriver`` with page routes & DOM state."""
+
+    def __init__(
+        self,
+        *,
+        url: str = "https://www.ifortuna.sk/match/123",
+        title: str = "FortunaSK Match",
+        elements: Optional[dict[str, list[FakeElement]]] = None,
+        routes: Optional[dict[str, Callable[[FakeDriver, str], NavigationResponse]]] = None,
+        png_bytes: bytes = SAMPLE_PNG,
+    ) -> None:
+        self._url = url
+        self._title = title
+        self.elements: dict[str, list[FakeElement]] = dict(elements or {})
+        self.routes = dict(routes or {})
+        self.png_bytes = png_bytes
+        self.nav_history: list[str] = []
+        self.screenshot_count = 0
+
+    @property
+    def url(self) -> str:
+        return self._url
+
+    def title(self) -> str:
+        return self._title
+
+    def goto(self, url: str, *, timeout_ms: int = 20000) -> NavigationResponse:
+        del timeout_ms
+        safe = assert_safe_http_url(url)
+        self._url = safe
+        self.nav_history.append(safe)
+        handler = self.routes.get(safe)
+        if handler is not None:
+            return handler(self, safe)
+        for prefix, h in self.routes.items():
+            if safe.endswith(prefix):
+                return h(self, safe)
+        return NavigationResponse(url=safe, status=200, headers={"content-type": "text/html"})
+
+    def query_all(self, selector: str) -> list[FakeElement]:
+        if selector in self.elements:
+            return list(self.elements[selector])
+        if "," in selector:
+            out: list[FakeElement] = []
+            for part in selector.split(","):
+                out.extend(self.elements.get(part.strip(), ()))
+            return out
+        return []
+
+    def screenshot(self, *, full_page: bool = False) -> bytes:
+        del full_page
+        self.screenshot_count += 1
+        return self.png_bytes
+
+    def outer_html(self, selector: Optional[str] = None) -> str:
+        if selector:
+            els = self.query_all(selector)
+            return els[0].outer_html() if els else ""
+        body = self.elements.get("body", [])
+        return body[0].outer_html() if body else "<html><body>ok</body></html>"
+
+    def wait_ms(self, ms: int) -> None:
+        del ms
+
+    def readonly_page_view(self) -> Any:
+        return ReadOnlyDriverPageView(self)
+
+
+# ---------------------------------------------------------------------------
+# Builders for FortunaSK & NikeSK realistic fake pages
+# ---------------------------------------------------------------------------
+
+
+def _build_fortuna_match_driver(
+    *,
+    odds: str = "2.15",
+    balance_text: str = "45,00 €",
+    stake_cap_text: Optional[str] = None,
+    stale_leg: bool = False,
+    submit_mode: str = "accept",  # accept | cap | reject | timeout | click_error | post_logout | incomplete
+    accepted_stake_cents: Optional[int] = None,
+    selection_id: str = "ufo:opt:m1-k1-1",
+    market_id: str = "ufo:mkt:m1-k1",
+) -> tuple[FakeDriver, dict[str, Any]]:
+    state: dict[str, Any] = {"submit_clicks": 0, "selection_clicks": 0, "payout_override": None}
+
+    driver = FakeDriver(
+        url="https://www.ifortuna.sk/stavkovanie/futbal/slovan-trnav",
+        title="Slovan - Trnava | Fortuna",
+    )
+
+    payout_el = FakeElement(text="0,00 €", html='<span data-test="betslip-potential-win">0,00 €</span>')
+    stake_el = FakeElement(
+        value="",
+        attrs={"data-test": "betslip-payin-input", "type": "text"},
+        bbox=BoundingBox(50, 40, 40, 20),
+    )
+
+    def _on_fill(_el: FakeElement, val: str) -> None:
+        if state["payout_override"] is not None:
+            payout_el.text = state["payout_override"]
+            return
+        try:
+            eur = Decimal(val)
+            cur_odds = Decimal(leg_odds_el.text.replace(",", "."))
+            win = (eur * cur_odds).quantize(Decimal("0.01"))
+            payout_el.text = f"{win:.2f} €".replace(".", ",")
+        except Exception:
+            payout_el.text = ""
+        if stake_cap_text:
+            driver.elements['[data-test="stake-cap-banner"]'] = [
+                FakeElement(text=stake_cap_text, html=f'<div data-test="stake-cap-banner">{stake_cap_text}</div>')
+            ]
+
+    stake_el.on_fill = _on_fill
+
+    leg_odds_el = FakeElement(text=odds)
+    leg_sel_el = FakeElement(text="Slovan")
+    leg_el = FakeElement(
+        text=f"Slovan - Trnava\nZápas : Slovan\n{odds}",
+        attrs={"data-selection-id": selection_id},
+        children={
+            '[data-test="betslip-leg-odds"]': [leg_odds_el],
+            '[data-test="betslip-leg-selection"]': [leg_sel_el],
+            "[data-selection-id]": [FakeElement(attrs={"data-selection-id": selection_id})],
+        },
+        html=f'<div data-test="betslip-leg" data-selection-id="{selection_id}">Slovan {odds}</div>',
+    )
+
+    def _on_submit(_el: FakeElement) -> None:
+        state["submit_clicks"] += 1
+        if submit_mode == "click_error":
+            raise TimeoutError("simulated network drop on click")
+        if submit_mode == "timeout":
+            return
+        if submit_mode == "post_logout":
+            driver.elements['[data-test="user-menu"]'] = []
+            driver.elements['[data-test="user-balance"]'] = []
+            driver.elements['[data-test="login-button"]'] = [FakeElement(text="PRIHLÁSIŤ")]
+            return
+        if submit_mode == "reject":
+            driver.elements['[data-test="betslip-error"]'] = [
+                FakeElement(text="Stávka bola zamietnutá - kurz sa zmenil")
+            ]
+            return
+        if submit_mode == "incomplete":
+            driver.elements['[data-test="ticket-receipt"]'] = [
+                FakeElement(
+                    text="Tiket prijatý",
+                    attrs={"data-status": "prijatý"},
+                    html='<div data-test="ticket-receipt">Tiket prijatý</div>',
+                )
+            ]
+            return
+        stake_c = accepted_stake_cents if accepted_stake_cents is not None else int(Decimal(stake_el.value) * 100)
+        if submit_mode == "cap":
+            stake_c = min(stake_c, 300)
+        driver.elements['[data-test="ticket-receipt"]'] = [
+            FakeElement(
+                text=f"Tiket FT-9001 prijatý {stake_c/100:.2f} € @ {leg_odds_el.text}",
+                attrs={
+                    "data-ticket-id": "FT-9001",
+                    "data-ticket-status": "prijatý",
+                    "data-stake-cents": str(stake_c),
+                    "data-odds": leg_odds_el.text,
+                },
+                html=f'<div data-test="ticket-receipt" data-ticket-id="FT-9001">Tiket FT-9001 prijatý</div>',
+            )
+        ]
+
+    submit_btn = FakeElement(
+        text="Podať tiket",
+        attrs={"data-test": "betslip-submit", "type": "button"},
+        bbox=BoundingBox(60, 50, 40, 24),
+        on_click=_on_submit,
+    )
+
+    betslip_wrapper = FakeElement(
+        text="Tiket je prázdny",
+        html='<aside data-test="betslip">Betslip</aside>',
+        children={
+            '[data-test="betslip-leg"]': [leg_el] if stale_leg else [],
+            'input[data-test="betslip-payin-input"]': [stake_el] if stale_leg else [],
+            '[data-test="betslip-potential-win"]': [payout_el] if stale_leg else [],
+            '[data-test="betslip-submit"]': [submit_btn] if stale_leg else [],
+        },
+    )
+
+    def _on_pick(_el: FakeElement) -> None:
+        state["selection_clicks"] += 1
+        driver.elements['[data-test="betslip-empty"]'] = []
+        betslip_wrapper.text = f"Slovan - Trnava {odds}"
+        betslip_wrapper.children['[data-test="betslip-leg"]'] = [leg_el]
+        betslip_wrapper.children['input[data-test="betslip-payin-input"]'] = [stake_el]
+        betslip_wrapper.children['[data-test="betslip-potential-win"]'] = [payout_el]
+        betslip_wrapper.children['[data-test="betslip-submit"]'] = [submit_btn]
+
+    outcome_json = json.dumps(
+        {
+            "id": selection_id,
+            "marketId": market_id,
+            "name": "1",
+            "longName": "Slovan",
+            "displayType": "OPEN",
+            "odds": float(odds),
+        }
+    )
+    pick_btn = FakeElement(
+        text=f"Slovan\n{odds}",
+        attrs={
+            "data-id": selection_id,
+            "data-outcome": outcome_json,
+            "data-market": "Zápas",
+            "data-selection": "Slovan",
+        },
+        bbox=BoundingBox(20, 20, 40, 20),
+        on_click=_on_pick,
+    )
+
+    clear_btn = FakeElement(
+        text="Vymazať tiket",
+        attrs={"data-test": "betslip-clear", "type": "button"},
+        bbox=BoundingBox(15, 60, 30, 16),
+    )
+
+    def _on_clear(_el: FakeElement) -> None:
+        betslip_wrapper.children['[data-test="betslip-leg"]'] = []
+        driver.elements['[data-test="betslip-empty"]'] = [FakeElement(text="Tiket je prázdny")]
+
+    clear_btn.on_click = _on_clear
+
+    driver.elements = {
+        "body": [FakeElement(text="Slovan - Trnava\nZápas\nSlovan\n" + odds, html="<body>Slovan - Trnava</body>")],
+        '[data-test="user-menu"]': [FakeElement(text="Môj účet")],
+        '[data-test="user-balance"]': [FakeElement(text=balance_text)],
+        '[data-test="betslip"]': [betslip_wrapper],
+        '[data-test="betslip-empty"]': [] if stale_leg else [FakeElement(text="Tiket je prázdny")],
+        '[data-test="betslip-clear"]': [clear_btn],
+        f'button.odds-button[data-id="{selection_id}"]': [pick_btn],
+        "button.odds-button": [pick_btn],
+    }
+    state["leg_odds_el"] = leg_odds_el
+    state["submit_btn"] = submit_btn
+    state["pick_btn"] = pick_btn
+    state["stake_el"] = stake_el
+    state["payout_el"] = payout_el
+    state["betslip_wrapper"] = betslip_wrapper
+    return driver, state
+
+
+def _build_nike_match_driver(
+    *,
+    odds: str = "1.95",
+    balance_text: str = "60,00 €",
+    submit_mode: str = "accept",
+    selection_id: str = "777",
+    market_id: str = "555",
+) -> tuple[FakeDriver, dict[str, Any]]:
+    state: dict[str, Any] = {"submit_clicks": 0, "selection_clicks": 0}
+    driver = FakeDriver(
+        url="https://www.nike.sk/tipovanie/futbal/slovan-trnava",
+        title="Slovan - Trnava | Niké",
+    )
+
+    payout_el = FakeElement(text="0,00 €")
+    stake_el = FakeElement(
+        value="",
+        attrs={"data-atid": "te-simple-stake-input", "type": "text"},
+        bbox=BoundingBox(50, 40, 40, 20),
+    )
+    leg_odds_el = FakeElement(text=odds)
+
+    def _on_fill(_el: FakeElement, val: str) -> None:
+        eur = Decimal(val)
+        win = (eur * Decimal(leg_odds_el.text)).quantize(Decimal("0.01"))
+        payout_el.text = f"{win:.2f} €".replace(".", ",")
+
+    stake_el.on_fill = _on_fill
+
+    leg_el = FakeElement(
+        text=f"Slovan vs Trnava\nZápas Trnava\n1234 Niké Liga\nPrematch\n{odds}",
+        attrs={"id": f"te-pick-simple-{market_id}-{selection_id}"},
+        children={'[data-atid="ts-pick-odd"]': [leg_odds_el]},
+    )
+
+    def _on_submit(_el: FakeElement) -> None:
+        state["submit_clicks"] += 1
+        if submit_mode == "reject":
+            driver.elements['[data-atid="te-error"]'] = [FakeElement(text="Tiket zamietnutý")]
+            return
+        if submit_mode == "timeout":
+            return
+        stake_c = int(Decimal(stake_el.value) * 100)
+        driver.elements['[data-atid="ticket-receipt"]'] = [
+            FakeElement(
+                text=f"Tiket NK-2002 prijatý",
+                attrs={
+                    "data-ticket-id": "NK-2002",
+                    "data-ticket-status": "prijatý",
+                    "data-stake-cents": str(stake_c),
+                    "data-odds": leg_odds_el.text,
+                },
+            )
+        ]
+
+    submit_btn = FakeElement(
+        text="Staviť",
+        attrs={"data-atid": "te-submit", "type": "button"},
+        bbox=BoundingBox(60, 50, 40, 24),
+        on_click=_on_submit,
+    )
+
+    slip_wrapper = FakeElement(
+        text="Váš tiket je prázdny",
+        children={
+            '[data-atid="ts-pick-view"]': [],
+            'input[data-atid="te-simple-stake-input"]': [],
+            '[data-atid="te-simple-possible-win"]': [],
+            '[data-atid="te-submit"]': [],
+        },
+    )
+
+    def _on_pick(_el: FakeElement) -> None:
+        state["selection_clicks"] += 1
+        driver.elements[".te-empty .te-empty-text"] = []
+        slip_wrapper.text = f"Slovan vs Trnava {odds}"
+        slip_wrapper.children['[data-atid="ts-pick-view"]'] = [leg_el]
+        slip_wrapper.children['input[data-atid="te-simple-stake-input"]'] = [stake_el]
+        slip_wrapper.children['[data-atid="te-simple-possible-win"]'] = [payout_el]
+        slip_wrapper.children['[data-atid="te-submit"]'] = [submit_btn]
+
+    bet_box = FakeElement(
+        text=f"Trnava\n{odds}",
+        attrs={"data-atid": "n1-bet-box", "data-selection-id": selection_id},
+        children={
+            ".bet-left": [FakeElement(text="Trnava")],
+            '[data-atid="n1-bet-odd"]': [FakeElement(text=odds)],
+        },
+        bbox=BoundingBox(25, 25, 40, 20),
+        on_click=_on_pick,
+    )
+    prematch_row = FakeElement(
+        text=f"Zápas | Trnava {odds}",
+        attrs={"data-game-state": "PREMATCH", "title": f"Zápas | Bet ID: {market_id}"},
+        children={'a[data-atid="n1-bet-box"]': [bet_box], '[data-atid="n1-bet-box"]': [bet_box]},
+    )
+
+    driver.elements = {
+        "body": [FakeElement(text="Slovan - Trnava\nZápas\nTrnava " + odds)],
+        '[data-atid="header-user"]': [FakeElement(text="Môj účet")],
+        '[data-atid="user-balance"]': [FakeElement(text=balance_text)],
+        '[data-atid="te-slip"]': [slip_wrapper],
+        ".te-empty .te-empty-text": [FakeElement(text="Váš tiket je prázdny")],
+        '[data-game-state="PREMATCH"]': [prematch_row],
+    }
+    state["leg_odds_el"] = leg_odds_el
+    state["submit_btn"] = submit_btn
+    return driver, state
+
+
+def _build_storno_driver(
+    *,
+    bookmaker: str = "FortunaSK",
+    ticket_id: str = "FT-9001",
+    stake_cents: int = 500,
+    mode: str = "dual_proof",  # dual_proof | balance_delta_only | cancel_only | ledger_only | wrong_amount | same_ref | rejected | disabled | click_error | expired_countdown
+) -> tuple[FakeDriver, dict[str, Any]]:
+    is_fortuna = bookmaker == "FortunaSK"
+    attr_key = "data-test" if is_fortuna else "data-atid"
+    storno_btn_sel = '[data-test="storno-button"]' if is_fortuna else '[data-atid="ticket-storno-btn"]'
+    confirm_btn_sel = '[data-test="confirm-storno"]' if is_fortuna else '[data-atid="confirm-storno"]'
+    row_sel = '[data-test="open-ticket-row"]' if is_fortuna else '[data-atid="open-ticket-row"]'
+    ledger_sel = '[data-test="ledger-credit-row"]' if is_fortuna else '[data-atid="ledger-credit-row"]'
+    err_sel = '[data-test="storno-error"]' if is_fortuna else '[data-atid="storno-error"]'
+    countdown_sel = '[data-test="storno-countdown"]' if is_fortuna else '[data-atid="ticket-storno-countdown"]'
+    user_sel = '[data-test="user-menu"]' if is_fortuna else '[data-atid="header-user"]'
+    bal_sel = '[data-test="user-balance"]' if is_fortuna else '[data-atid="user-balance"]'
+
+    base_url = "https://www.ifortuna.sk" if is_fortuna else "https://www.nike.sk"
+    state: dict[str, Any] = {"storno_clicks": 0, "confirm_clicks": 0, "ledger_rows": []}
+
+    bal_el = FakeElement(text="40,00 €")
+    driver = FakeDriver(url=f"{base_url}/tickets")
+
+    def _apply_storno_result() -> None:
+        if mode == "rejected":
+            driver.elements[err_sel] = [FakeElement(text="Čas na storno vypršal")]
+            return
+        if mode == "balance_delta_only":
+            bal_el.text = "45,00 €"
+            ticket_row.attrs["data-ticket-status"] = "stornovaný"
+            ticket_row.attrs["data-cancellation-ref"] = "ST-REF-1"
+            return
+        if mode == "cancel_only":
+            ticket_row.attrs["data-ticket-status"] = "stornovaný"
+            ticket_row.attrs["data-cancellation-ref"] = "ST-REF-1"
+            return
+        if mode == "ledger_only":
+            state["ledger_rows"] = [
+                FakeElement(
+                    text=f"Storno vrátenie {ticket_id} +{stake_cents/100:.2f} €",
+                    attrs={
+                        "data-ticket-id": ticket_id,
+                        "data-ledger-entry-id": "LEDGER-9001",
+                        "data-refunded-cents": str(stake_cents),
+                        "data-ledger-source": "ledger_credit",
+                    },
+                )
+            ]
+            return
+        if mode == "wrong_amount":
+            ticket_row.attrs["data-ticket-status"] = "stornovaný"
+            ticket_row.attrs["data-cancellation-ref"] = "ST-REF-1"
+            state["ledger_rows"] = [
+                FakeElement(
+                    text=f"Storno {ticket_id}",
+                    attrs={
+                        "data-ticket-id": ticket_id,
+                        "data-ledger-entry-id": "LEDGER-9001",
+                        "data-refunded-cents": str(stake_cents - 100),
+                        "data-ledger-source": "ledger_credit",
+                    },
+                )
+            ]
+            return
+        if mode == "same_ref":
+            ticket_row.attrs["data-ticket-status"] = "stornovaný"
+            ticket_row.attrs["data-cancellation-ref"] = "DUP-REF-1"
+            state["ledger_rows"] = [
+                FakeElement(
+                    text=f"Storno {ticket_id}",
+                    attrs={
+                        "data-ticket-id": ticket_id,
+                        "data-ledger-entry-id": "DUP-REF-1",
+                        "data-refunded-cents": str(stake_cents),
+                        "data-ledger-source": "ledger_credit",
+                    },
+                )
+            ]
+            return
+        # dual_proof happy path
+        bal_el.text = "45,00 €"
+        ticket_row.attrs["data-ticket-status"] = "stornovaný"
+        ticket_row.attrs["data-cancellation-ref"] = f"CANCEL-{ticket_id}"
+        state["ledger_rows"] = [
+            FakeElement(
+                text=f"Vrátenie storno {ticket_id} +{stake_cents/100:.2f} €",
+                attrs={
+                    "data-ticket-id": ticket_id,
+                    "data-ledger-entry-id": f"LEDGER-{ticket_id}",
+                    "data-refunded-cents": str(stake_cents),
+                    "data-ledger-source": "ledger_credit",
+                },
+            )
+        ]
+
+    def _on_confirm(_el: FakeElement) -> None:
+        state["confirm_clicks"] += 1
+        driver.elements[confirm_btn_sel] = []
+        _apply_storno_result()
+
+    confirm_btn = FakeElement(
+        text="Potvrdiť storno",
+        attrs={attr_key: "confirm-storno"},
+        bbox=BoundingBox(55, 55, 30, 18),
+        on_click=_on_confirm,
+    )
+
+    def _on_storno(_el: FakeElement) -> None:
+        state["storno_clicks"] += 1
+        if mode == "click_error":
+            raise TimeoutError("simulated timeout clicking storno")
+        driver.elements[confirm_btn_sel] = [confirm_btn]
+
+    storno_btn = FakeElement(
+        text="Storno tiketu",
+        attrs={"type": "button"},
+        enabled=(mode != "disabled"),
+        bbox=BoundingBox(40, 40, 35, 18),
+        on_click=_on_storno,
+    )
+
+    countdown_txt = "00:00" if mode == "expired_countdown" else "04:30"
+    ticket_row = FakeElement(
+        text=f"Tiket {ticket_id} otvorený {stake_cents/100:.2f} €",
+        attrs={
+            "data-ticket-id": ticket_id,
+            "data-ticket-status": "otvorený",
+            "data-stake-cents": str(stake_cents),
+            "data-odds": "2.15",
+        },
+        children={
+            storno_btn_sel: [storno_btn],
+            countdown_sel: [FakeElement(text=countdown_txt)],
+        },
+    )
+    # Include a lookalike substring ticket row (e.g. FT-90010) to prove strict exact ID matching!
+    lookalike_row = FakeElement(
+        text=f"Tiket {ticket_id}0 otvorený",
+        attrs={"data-ticket-id": f"{ticket_id}0", "data-ticket-status": "otvorený", "data-stake-cents": "1000"},
+        children={storno_btn_sel: [FakeElement(text="Storno", bbox=BoundingBox(10, 10, 20, 10))]},
+    )
+
+    def _ledger_route(drv: FakeDriver, u: str) -> NavigationResponse:
+        drv.elements[ledger_sel] = list(state["ledger_rows"])
+        return NavigationResponse(url=u, status=200, headers={"content-type": "text/html"})
+
+    driver.routes["/moj-ucet/transakcie"] = _ledger_route
+    driver.routes["/my-account/transactions"] = _ledger_route
+    driver.elements = {
+        "body": [FakeElement(text="Moje tikety")],
+        user_sel: [FakeElement(text="Môj účet")],
+        bal_sel: [bal_el],
+        row_sel: [lookalike_row, ticket_row],
+    }
+    return driver, state
+
+
+# ---------------------------------------------------------------------------
+# Test Cases
+# ---------------------------------------------------------------------------
+
+
+class TestPilotArmGuard(unittest.TestCase):
+    def test_disarmed_refuses_live_submit_and_storno(self) -> None:
+        guard = PilotArmGuard.disarmed()
+        with self.assertRaises(PilotLockError):
+            guard.assert_armed(bookmaker="FortunaSK", operation="submit_leg", stake_eur=5)
+        with self.assertRaises(PilotLockError):
+            guard.assert_armed(bookmaker="FortunaSK", operation="cancel_leg_online", stake_eur=5)
+
+    def test_readonly_env_blocks_even_armed_guard(self) -> None:
+        guard = PilotArmGuard.armed(
+            arm_token="tok-123",
+            env={"PHASE_B_READONLY_ONLY": "1"},
+        )
+        with self.assertRaises(PilotLockError):
+            guard.assert_armed(bookmaker="FortunaSK", operation="submit_leg", stake_eur=5)
+
+    def test_kill_switch_blocks_armed_guard(self) -> None:
+        ks = KillSwitch(engaged=True)
+        guard = PilotArmGuard.armed(arm_token="tok-123", kill_switch=ks)
+        with self.assertRaises(KillSwitchEngagedError):
+            guard.assert_armed(bookmaker="FortunaSK", operation="submit_leg", stake_eur=5)
+        with self.assertRaises(KillSwitchEngagedError):
+            guard.assert_armed(bookmaker="FortunaSK", operation="cancel_leg_online", stake_eur=5)
+
+    def test_lock_file_and_bounds_enforced(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_file = Path(tmp) / "pilot.lock"
+            guard = PilotArmGuard.armed(
+                arm_token="secret-arm-tok",
+                pilot_lock_file=lock_file,
+                allowed_bookmakers=("FortunaSK",),
+                max_stake_eur=10,
+                expires_at=2000.0,
+                env={},
+            )
+            # Missing lock file -> fail closed.
+            with self.assertRaises(PilotLockError):
+                guard.assert_armed(bookmaker="FortunaSK", operation="submit_leg", stake_eur=5, now_ts=1500.0)
+
+            # Valid armed JSON lock file passes within bounds.
+            lock_file.write_text(json.dumps({"armed": True, "arm_token": "secret-arm-tok"}), encoding="utf-8")
+            guard.assert_armed(bookmaker="FortunaSK", operation="submit_leg", stake_eur=10, now_ts=1500.0)
+
+            # Expired token fails.
+            with self.assertRaises(PilotLockError):
+                guard.assert_armed(bookmaker="FortunaSK", operation="submit_leg", stake_eur=5, now_ts=2001.0)
+
+            # Wrong bookmaker fails.
+            with self.assertRaises(PilotLockError):
+                guard.assert_armed(bookmaker="NikeSK", operation="submit_leg", stake_eur=5, now_ts=1500.0)
+
+            # Stake > max_stake_eur fails.
+            with self.assertRaises(PilotLockError):
+                guard.assert_armed(bookmaker="FortunaSK", operation="submit_leg", stake_eur=11, now_ts=1500.0)
+
+            # Disarmed lock file fails.
+            lock_file.write_text(json.dumps({"armed": False}), encoding="utf-8")
+            with self.assertRaises(PilotLockError):
+                guard.assert_armed(bookmaker="FortunaSK", operation="submit_leg", stake_eur=5, now_ts=1500.0)
+
+
+class TestSessionHealth(unittest.TestCase):
+    def test_fortuna_and_nike_healthy_logged_in(self) -> None:
+        drv_f, _ = _build_fortuna_match_driver(balance_text="42,50 €")
+        res_f = FortunaSKAdapter(drv_f).check_session_health(observed_at=1000.0)
+        self.assertTrue(res_f.healthy)
+        self.assertTrue(res_f.logged_in)
+        self.assertEqual(res_f.status, SessionHealthStatus.LOGGED_IN)
+        self.assertFalse(res_f.needs_attention)
+        self.assertEqual(res_f.balance_minor, 4250)
+        self.assertEqual(res_f.balance_display, "42.50 EUR")
+        self.assertEqual(res_f.anomaly_code, AnomalyCode.NONE)
+        d = res_f.to_dict()
+        self.assertEqual(d["status"], "logged_in")
+        self.assertEqual(d["balance_minor"], 4250)
+        self.assertEqual(d["balance_eur"], "42.50")
+
+        drv_n, _ = _build_nike_match_driver(balance_text="19,00 €")
+        res_n = NikeSKAdapter(drv_n).check_session_health(observed_at=1000.0)
+        self.assertTrue(res_n.healthy)
+        self.assertEqual(res_n.balance_minor, 1900)
+
+    def test_logged_out_detected_fail_closed(self) -> None:
+        drv = FakeDriver(
+            url="https://www.ifortuna.sk/stavkovanie",
+            elements={
+                "body": [FakeElement(text="PRIHLÁSIŤ\nPonuka")],
+                '[data-test="login-button"]': [FakeElement(text="PRIHLÁSIŤ")],
+            },
+        )
+        res = FortunaSKAdapter(drv).check_session_health(observed_at=1000.0)
+        self.assertFalse(res.healthy)
+        self.assertFalse(res.logged_in)
+        self.assertEqual(res.status, SessionHealthStatus.LOGGED_OUT)
+        self.assertEqual(res.anomaly_code, AnomalyCode.LOGGED_OUT)
+
+    def test_2fa_captcha_waf_and_missing_indicator_fail_closed(self) -> None:
+        # 2FA
+        drv_2fa = FakeDriver(
+            url="https://www.ifortuna.sk/verify",
+            elements={
+                "body": [FakeElement(text="Zadajte SMS kód pre overenie")],
+                'input[autocomplete="one-time-code"]': [FakeElement(text="")],
+            },
+        )
+        r_2fa = FortunaSKAdapter(drv_2fa).check_session_health(observed_at=1000.0)
+        self.assertFalse(r_2fa.healthy)
+        self.assertEqual(r_2fa.status, SessionHealthStatus.NEEDS_ATTENTION)
+        self.assertEqual(r_2fa.anomaly_code, AnomalyCode.CHALLENGE_2FA_CAPTCHA)
+
+        # CAPTCHA
+        drv_cap = FakeDriver(
+            url="https://www.nike.sk/tipovanie",
+            elements={
+                "body": [FakeElement(text="Verify")],
+                ".cf-turnstile": [FakeElement(text="")],
+            },
+        )
+        r_cap = NikeSKAdapter(drv_cap).check_session_health(observed_at=1000.0)
+        self.assertFalse(r_cap.healthy)
+        self.assertEqual(r_cap.anomaly_code, AnomalyCode.CHALLENGE_2FA_CAPTCHA)
+
+        # Cloudflare WAF
+        drv_waf = FakeDriver(
+            url="https://www.ifortuna.sk/stavkovanie",
+            title="Just a moment...",
+            elements={"body": [FakeElement(text="Checking if the site connection is secure")]},
+        )
+        r_waf = FortunaSKAdapter(drv_waf).check_session_health(observed_at=1000.0)
+        self.assertFalse(r_waf.healthy)
+        self.assertEqual(r_waf.anomaly_code, AnomalyCode.ACCESS_DENIED_WAF)
+
+        # HTTP 407 Proxy auth
+        drv_407 = FakeDriver(url="https://www.ifortuna.sk/stavkovanie", elements={"body": [FakeElement(text="Proxy")]})
+        r_407 = FortunaSKAdapter(drv_407).check_session_health(
+            response_meta={"status": 407, "headers": {}, "url": drv_407.url},
+            observed_at=1000.0,
+        )
+        self.assertFalse(r_407.healthy)
+        self.assertEqual(r_407.anomaly_code, AnomalyCode.PROXY_ERROR)
+
+        # Ambiguous page with no login button AND no logged-in indicator -> FAIL CLOSED!
+        drv_ambig = FakeDriver(url="https://www.ifortuna.sk/stavkovanie", elements={"body": [FakeElement(text="Welcome")]})
+        r_ambig = FortunaSKAdapter(drv_ambig).check_session_health(observed_at=1000.0)
+        self.assertFalse(r_ambig.healthy)
+        self.assertFalse(r_ambig.logged_in)
+        self.assertEqual(r_ambig.status, SessionHealthStatus.NEEDS_ATTENTION)
+        self.assertEqual(r_ambig.anomaly_code, AnomalyCode.DOM_SELECTOR_MISSING)
+
+    def test_r21_live_dom_fortuna_and_nike_expired_session_and_dormant_password_rules(self) -> None:
+        # 1a. FortunaSK logged-in page with HIDDEN dormant <input type="password"> (visible=False)
+        #     MUST pass when #login-btn is absent and #my-account-app / #uwpLoginTimeCounter are populated!
+        drv_f_in = FakeDriver(
+            url="https://www.ifortuna.sk/stavkovanie/futbal/match-1",
+            elements={
+                "body": [FakeElement(text="Slovan - Trnava\nPonuka\nTiket je prázdny")],
+                'input[type="password"]': [FakeElement(text="", visible=False)],
+                'main input[type="password"]': [FakeElement(text="", visible=False)],
+                "div#my-account-app": [FakeElement(text="Môj účet 42,50 €", attrs={"class": "account-ready"})],
+                'div#uwpLoginTimeCounter[aria-label="Trvanie relácie"]': [FakeElement(text="00:14:22")],
+            },
+        )
+        r_f_in = FortunaSKAdapter(drv_f_in).check_session_health(observed_at=1000.0)
+        self.assertTrue(r_f_in.healthy)
+        self.assertTrue(r_f_in.logged_in)
+        self.assertEqual(r_f_in.status, SessionHealthStatus.LOGGED_IN)
+
+        # 1b. Regression: VISIBLE <input type="password"> MUST fail closed as LOGGED_OUT even when
+        #     div#my-account-app and #uwpLoginTimeCounter are still mounted behind it and #login-btn is absent!
+        drv_f_vis_pw = FakeDriver(
+            url="https://www.ifortuna.sk/stavkovanie/futbal/match-1",
+            elements={
+                "body": [FakeElement(text="Slovan - Trnava\nPonuka\nTiket je prázdny")],
+                'input[type="password"]': [FakeElement(text="", visible=True)],
+                'main input[type="password"]': [FakeElement(text="", visible=True)],
+                "div#my-account-app": [FakeElement(text="Môj účet 42,50 €", attrs={"class": "account-ready"})],
+                'div#uwpLoginTimeCounter[aria-label="Trvanie relácie"]': [FakeElement(text="00:14:22")],
+            },
+        )
+        r_f_vis_pw = FortunaSKAdapter(drv_f_vis_pw).check_session_health(observed_at=1000.0)
+        self.assertFalse(r_f_vis_pw.healthy)
+        self.assertFalse(r_f_vis_pw.logged_in)
+        self.assertEqual(r_f_vis_pw.status, SessionHealthStatus.LOGGED_OUT)
+        self.assertEqual(r_f_vis_pw.anomaly_code, AnomalyCode.LOGGED_OUT)
+
+        # 2. FortunaSK logged-out expired session (/user/betslips toast "Nie ste prihlásený." + #login-btn + div#my-account-app.w-0)
+        for label, extra_els in (
+            ("login-btn", {"button#login-btn": [FakeElement(text="Prihlásiť")]}),
+            ("login-btn-mobile", {"button#login-btn-mobile": [FakeElement(text="Prihlásiť")]}),
+            ("registracia", {'a[href="/registracia"]': [FakeElement(text="Registrácia")]}),
+            ("my-account-w0", {"div#my-account-app": [FakeElement(text="", attrs={"class": "w-0"}, visible=False)]}),
+            ("toast-nie-ste-prihlaseny", {".info-card__text": [FakeElement(text="Nie ste prihlásený.")]}),
+            ("blocking-login-modal", {'[aria-modal="true"] input[type="password"]': [FakeElement(text="")], "div#my-account-app": [FakeElement(text="Acc")]}),
+        ):
+            with self.subTest(fortuna_case=label):
+                els = {"body": [FakeElement(text="Betslip | Fortuna")]}
+                els.update(extra_els)
+                r = FortunaSKAdapter(FakeDriver(url="https://www.ifortuna.sk/user/betslips", elements=els)).check_session_health(observed_at=1000.0)
+                self.assertFalse(r.healthy)
+                self.assertFalse(r.logged_in)
+                self.assertEqual(r.status, SessionHealthStatus.LOGGED_OUT)
+                self.assertEqual(r.anomaly_code, AnomalyCode.LOGGED_OUT)
+
+        # 3. NikeSK live R21 expired-session guest markers
+        for label, extra_els in (
+            ("header-login-button", {'button[data-atid="header-login-button"]': [FakeElement(text="Prihlásiť sa")]}),
+            ("registracia", {'button[data-atid="registracia"]': [FakeElement(text="Registrovať")]}),
+            ("nonregistered-icon", {'div[data-atid="tiket-header-ico-nonregistered"]': [FakeElement(text="")]}),
+            ("guest-tickets-empty", {'div[class*="guestTicketsEmptyState"]': [FakeElement(text="Prihlásiť sa")]}),
+        ):
+            with self.subTest(nike_case=label):
+                els = {
+                    "body": [FakeElement(text="Moje tikety")],
+                    'header[data-atid="header-container"]': [FakeElement(text="Niké")],
+                }
+                els.update(extra_els)
+                r = NikeSKAdapter(FakeDriver(url="https://www.nike.sk/moje-tikety", elements=els)).check_session_health(observed_at=1000.0)
+                self.assertFalse(r.healthy)
+                self.assertFalse(r.logged_in)
+                self.assertEqual(r.status, SessionHealthStatus.LOGGED_OUT)
+                self.assertEqual(r.anomaly_code, AnomalyCode.LOGGED_OUT)
+
+    def test_nike_locked_bet_box_fails_closed_as_selection_suspended(self) -> None:
+        drv = FakeDriver(
+            url="https://www.nike.sk/tipovanie/futbal/slovan-trnava",
+            elements={
+                "body": [FakeElement(text="Slovan - Trnava")],
+                '[data-atid="header-user"]': [FakeElement(text="Môj účet")],
+                '[data-atid="user-balance"]': [FakeElement(text="40,00 €")],
+                ".te-empty .te-empty-text": [FakeElement(text="Váš tiket je prázdny")],
+                '[data-atid="n1-bet-box-locked"]': [
+                    FakeElement(
+                        text="Trnava\n1.95",
+                        attrs={"data-selection-id": "777", "data-atid": "n1-bet-box-locked"},
+                        children={".bet-left": [FakeElement(text="Trnava")]},
+                    )
+                ],
+            },
+        )
+        res = NikeSKAdapter(drv, poll_interval_s=0.01).prepare_leg(
+            "https://www.nike.sk/tipovanie/futbal/slovan-trnava",
+            "Zápas",
+            "Trnava",
+            5,
+            Decimal("1.90"),
+            selection_id="777",
+        )
+        self.assertFalse(res.ready)
+        self.assertEqual(res.status, AdapterPrepareStatus.SELECTION_SUSPENDED)
+
+
+class TestPrepareAndSubmitLeg(unittest.TestCase):
+    def test_fortuna_prepare_and_dry_run_halt_zero_submit_clicks_with_real_audit(self) -> None:
+        drv, state = _build_fortuna_match_driver(odds="2.15")
+        with tempfile.TemporaryDirectory() as tmp:
+            audit_root = Path(tmp) / "audit"
+            with AuditRecorder(audit_root=audit_root, bookmaker="FortunaSK", dry_run=True) as rec:
+                adapter = FortunaSKAdapter(drv, audit=rec, poll_interval_s=0.01)
+                prep = adapter.prepare_leg(
+                    match_url="https://www.ifortuna.sk/stavkovanie/futbal/slovan-trnav",
+                    market="Zápas",
+                    selection="Slovan",
+                    stake_eur=5,
+                    min_acceptable_odds=Decimal("2.10"),
+                    selection_id="ufo:opt:m1-k1-1",
+                    market_id="ufo:mkt:m1-k1",
+                    leg="LEG1",
+                )
+                self.assertTrue(prep.ready)
+                self.assertEqual(prep.status, AdapterPrepareStatus.READY)
+                self.assertEqual(prep.observed_odds, Decimal("2.15"))
+                self.assertEqual(prep.potential_payout_cents, 1075)
+                self.assertEqual(state["selection_clicks"], 1)
+                self.assertEqual(state["submit_clicks"], 0)
+
+                # Default dry_run=True -> MUST halt before submit click!
+                sub = adapter.submit_leg(prep, leg="LEG1")
+                self.assertEqual(sub.status, AdapterSubmitStatus.DRY_RUN_HALT)
+                self.assertTrue(sub.dry_run)
+                self.assertEqual(state["submit_clicks"], 0)
+                self.assertIsNotNone(sub.submit_xy)
+
+                # Calling dry_run=False without armed pilot guard MUST raise PilotLockError with 0 clicks!
+                with self.assertRaises(PilotLockError):
+                    adapter.submit_leg(prep, dry_run=False, leg="LEG1")
+                self.assertEqual(state["submit_clicks"], 0)
+
+                bundle = read_attempt(rec.attempt_dir)
+                actions = [s["action"] for s in bundle.steps]
+                self.assertIn("open_match", actions)
+                self.assertIn("check_login", actions)
+                self.assertIn("click_selection", actions)
+                self.assertIn("read_odds", actions)
+                self.assertIn("fill_stake", actions)
+                self.assertIn("pre_submit_check", actions)
+                self.assertIn("dry_run_halt", actions)
+                halt_step = [s for s in bundle.steps if s["action"] == "dry_run_halt"][0]
+                self.assertIsNotNone(halt_step["before_screenshot"])
+                self.assertIsNotNone(halt_step["marked_screenshot"])
+                self.assertIsNotNone(halt_step["dom_snapshot"])
+                self.assertIsNotNone(halt_step["click_xy"])
+                # Confirm marked PNG differs from raw before PNG (red ring drawn on copy ONLY).
+                raw_bytes = (rec.attempt_dir / halt_step["before_screenshot"]).read_bytes()
+                marked_bytes = (rec.attempt_dir / halt_step["marked_screenshot"]).read_bytes()
+                self.assertNotEqual(raw_bytes, marked_bytes)
+
+    def test_nike_prepare_and_armed_live_submit_accepted(self) -> None:
+        drv, state = _build_nike_match_driver(odds="1.95")
+        guard = PilotArmGuard.armed(arm_token="pilot-arm-nike", max_stake_eur=15, env={})
+        adapter = NikeSKAdapter(drv, pilot_guard=guard, poll_interval_s=0.01)
+        prep = adapter.prepare_leg(
+            match_url="https://www.nike.sk/tipovanie/futbal/slovan-trnava",
+            market="Zápas",
+            selection="Trnava",
+            stake_eur=5,
+            min_acceptable_odds=Decimal("1.90"),
+            selection_id="777",
+            market_id="555",
+        )
+        self.assertTrue(prep.ready)
+        self.assertEqual(prep.observed_odds, Decimal("1.95"))
+        self.assertEqual(prep.potential_payout_cents, 975)
+
+        res = adapter.submit_leg(prep, dry_run=False)
+        self.assertEqual(res.status, AdapterSubmitStatus.ACCEPTED)
+        self.assertEqual(res.ticket_id, "NK-2002")
+        self.assertEqual(res.accepted_stake_cents, 500)
+        self.assertEqual(res.accepted_odds, Decimal("1.95"))
+        self.assertEqual(res.storno_window_seconds, NIKE_STORNO_WINDOW_SECONDS)
+        self.assertEqual(state["submit_clicks"], 1)
+
+    def test_prepare_rejects_invalid_stake_and_non_empty_betslip_and_odds_drop_and_cap(self) -> None:
+        # Float stake rejected fail-closed
+        drv, state = _build_fortuna_match_driver()
+        adapter = FortunaSKAdapter(drv, poll_interval_s=0.01)
+        bad_float = adapter.prepare_leg(
+            "https://www.ifortuna.sk/match/1", "Zápas", "Slovan", 5.5, Decimal("2.00")  # type: ignore[arg-type]
+        )
+        self.assertFalse(bad_float.ready)
+        self.assertEqual(bad_float.status, AdapterPrepareStatus.INVALID_STAKE)
+        self.assertEqual(state["selection_clicks"], 0)
+
+        # Stale betslip rejected by default
+        drv_stale, state_stale = _build_fortuna_match_driver(stale_leg=True)
+        res_stale = FortunaSKAdapter(drv_stale, poll_interval_s=0.01).prepare_leg(
+            "https://www.ifortuna.sk/match/1", "Zápas", "Slovan", 5, Decimal("2.00")
+        )
+        self.assertFalse(res_stale.ready)
+        self.assertEqual(res_stale.status, AdapterPrepareStatus.BETSLIP_NOT_EMPTY)
+        self.assertEqual(state_stale["selection_clicks"], 0)
+
+        # Opt-in safe clear succeeds
+        res_cleared = FortunaSKAdapter(drv_stale, poll_interval_s=0.01).prepare_leg(
+            "https://www.ifortuna.sk/match/1",
+            "Zápas",
+            "Slovan",
+            5,
+            Decimal("2.00"),
+            selection_id="ufo:opt:m1-k1-1",
+            clear_betslip_if_non_empty=True,
+        )
+        self.assertTrue(res_cleared.ready)
+
+        # Odds drop before click
+        drv_drop, state_drop = _build_fortuna_match_driver(odds="1.85")
+        res_drop = FortunaSKAdapter(drv_drop, poll_interval_s=0.01).prepare_leg(
+            "https://www.ifortuna.sk/match/1", "Zápas", "Slovan", 5, Decimal("2.00"), selection_id="ufo:opt:m1-k1-1"
+        )
+        self.assertFalse(res_drop.ready)
+        self.assertEqual(res_drop.status, AdapterPrepareStatus.ODDS_DROPPED)
+        self.assertEqual(state_drop["selection_clicks"], 0)
+
+        # Stake-cap banner below requested stake
+        drv_cap, _ = _build_fortuna_match_driver(odds="2.15", stake_cap_text="Maximálny vklad: 3,00 €")
+        res_cap = FortunaSKAdapter(drv_cap, poll_interval_s=0.01).prepare_leg(
+            "https://www.ifortuna.sk/match/1", "Zápas", "Slovan", 5, Decimal("2.00"), selection_id="ufo:opt:m1-k1-1"
+        )
+        self.assertFalse(res_cap.ready)
+        self.assertEqual(res_cap.status, AdapterPrepareStatus.STAKE_CAPPED)
+        self.assertEqual(res_cap.max_stake_cents, 300)
+
+        # Insufficient balance
+        drv_bal, state_bal = _build_fortuna_match_driver(balance_text="3,00 €")
+        res_bal = FortunaSKAdapter(drv_bal, poll_interval_s=0.01).prepare_leg(
+            "https://www.ifortuna.sk/match/1", "Zápas", "Slovan", 5, Decimal("2.00"), selection_id="ufo:opt:m1-k1-1"
+        )
+        self.assertFalse(res_bal.ready)
+        self.assertEqual(res_bal.status, AdapterPrepareStatus.INSUFFICIENT_BALANCE)
+        self.assertEqual(res_bal.anomaly_code, AnomalyCode.INSUFFICIENT_BALANCE)
+        self.assertEqual(state_bal["selection_clicks"], 0)
+
+        # Payout mismatch
+        drv_pay, state_pay = _build_fortuna_match_driver(odds="2.15")
+        state_pay["payout_override"] = "99,00 €"
+        res_pay = FortunaSKAdapter(drv_pay, poll_interval_s=0.01).prepare_leg(
+            "https://www.ifortuna.sk/match/1", "Zápas", "Slovan", 5, Decimal("2.00"), selection_id="ufo:opt:m1-k1-1"
+        )
+        self.assertFalse(res_pay.ready)
+        self.assertEqual(res_pay.status, AdapterPrepareStatus.PAYOUT_MISMATCH)
+
+    def test_submit_pre_check_odds_drop_aborts_with_zero_clicks(self) -> None:
+        drv, state = _build_fortuna_match_driver(odds="2.15")
+        guard = PilotArmGuard.armed(arm_token="arm-1", env={})
+        adapter = FortunaSKAdapter(drv, pilot_guard=guard, poll_interval_s=0.01)
+        prep = adapter.prepare_leg(
+            "https://www.ifortuna.sk/match/1", "Zápas", "Slovan", 5, Decimal("2.10"), selection_id="ufo:opt:m1-k1-1"
+        )
+        self.assertTrue(prep.ready)
+        # Drop live betslip odds right before submit!
+        state["leg_odds_el"].text = "1.90"
+        res = adapter.submit_leg(prep, dry_run=False)
+        self.assertEqual(res.status, AdapterSubmitStatus.ABORTED)
+        self.assertEqual(state["submit_clicks"], 0)
+
+    def test_submit_timeout_click_error_post_logout_incomplete_return_uncertain_zero_retry(self) -> None:
+        guard = PilotArmGuard.armed(arm_token="arm-1", env={})
+        for mode in ("timeout", "click_error", "post_logout", "incomplete"):
+            with self.subTest(mode=mode):
+                drv, state = _build_fortuna_match_driver(odds="2.15", submit_mode=mode)
+                adapter = FortunaSKAdapter(drv, pilot_guard=guard, poll_interval_s=0.01)
+                prep = adapter.prepare_leg(
+                    "https://www.ifortuna.sk/match/1",
+                    "Zápas",
+                    "Slovan",
+                    5,
+                    Decimal("2.10"),
+                    selection_id="ufo:opt:m1-k1-1",
+                )
+                self.assertTrue(prep.ready)
+                res = adapter.submit_leg(prep, dry_run=False, receipt_timeout_s=0.05)
+                self.assertEqual(res.status, AdapterSubmitStatus.UNCERTAIN)
+                self.assertEqual(res.anomaly_code, AnomalyCode.UNCERTAIN)
+                # CRITICAL INVARIANT: strictly 1 click, ZERO blind retries!
+                self.assertEqual(state["submit_clicks"], 1)
+
+    def test_submit_capped_and_rejected(self) -> None:
+        guard = PilotArmGuard.armed(arm_token="arm-1", env={})
+        # Fractional capped acceptance (413 cents = 4.13 EUR on a 10 EUR leg) must write
+        # consistent stake_cents=413 and stake_eur="4.13" (never 10!) into timeline.jsonl.
+        drv_cap, state_cap = _build_fortuna_match_driver(
+            odds="2.15", submit_mode="accept", accepted_stake_cents=413
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            with AuditRecorder(audit_root=Path(tmp) / "audit", bookmaker="FortunaSK", dry_run=False) as rec:
+                ad_cap = FortunaSKAdapter(drv_cap, audit=rec, pilot_guard=guard, poll_interval_s=0.01)
+                prep = ad_cap.prepare_leg(
+                    "https://www.ifortuna.sk/match/1",
+                    "Zápas",
+                    "Slovan",
+                    10,
+                    Decimal("2.10"),
+                    selection_id="ufo:opt:m1-k1-1",
+                )
+                res_cap = ad_cap.submit_leg(prep, dry_run=False)
+                self.assertEqual(res_cap.status, AdapterSubmitStatus.CAPPED)
+                self.assertEqual(res_cap.accepted_stake_cents, 413)
+                self.assertEqual(res_cap.storno_window_seconds, FORTUNA_STORNO_WINDOW_SECONDS)
+                self.assertEqual(state_cap["submit_clicks"], 1)
+                receipt_steps = [s for s in read_attempt(rec.attempt_dir).steps if s["action"] == "read_receipt"]
+                self.assertEqual(len(receipt_steps), 1)
+                self.assertEqual(receipt_steps[0]["stake_cents"], 413)
+                self.assertEqual(receipt_steps[0]["stake_eur"], "4.13")
+
+        drv_rej, state_rej = _build_fortuna_match_driver(odds="2.15", submit_mode="reject")
+        ad_rej = FortunaSKAdapter(drv_rej, pilot_guard=guard, poll_interval_s=0.01)
+        prep2 = ad_rej.prepare_leg(
+            "https://www.ifortuna.sk/match/1", "Zápas", "Slovan", 5, Decimal("2.10"), selection_id="ufo:opt:m1-k1-1"
+        )
+        res_rej = ad_rej.submit_leg(prep2, dry_run=False)
+        self.assertEqual(res_rej.status, AdapterSubmitStatus.REJECTED)
+        self.assertEqual(state_rej["submit_clicks"], 1)
+
+
+class TestCancelLegOnlineAndDualProof(unittest.TestCase):
+    def test_storno_dry_run_zero_clicks_and_armed_dual_proof_confirmed(self) -> None:
+        for bm, tid, win_sec in (
+            ("FortunaSK", "FT-9001", FORTUNA_STORNO_WINDOW_SECONDS),
+            ("NikeSK", "NK-2002", NIKE_STORNO_WINDOW_SECONDS),
+        ):
+            with self.subTest(bookmaker=bm):
+                drv, state = _build_storno_driver(bookmaker=bm, ticket_id=tid, stake_cents=500, mode="dual_proof")
+                guard = PilotArmGuard.armed(arm_token="arm-storno", env={})
+                adapter = get_execution_adapter(bm, drv, pilot_guard=guard, poll_interval_s=0.01)
+
+                # Default dry_run=True -> 0 clicks!
+                dry = adapter.cancel_leg_online(tid, accepted_at=1000.0, expected_stake_eur=5, now_ts=1050.0)
+                self.assertEqual(dry.status, StornoStatus.DRY_RUN_HALT)
+                self.assertTrue(dry.dry_run)
+                self.assertFalse(dry.verified)
+                self.assertEqual(dry.storno_window_seconds, win_sec)
+                self.assertIsNotNone(dry.storno_xy)
+                self.assertEqual(state["storno_clicks"], 0)
+                self.assertEqual(state["confirm_clicks"], 0)
+
+                # Armed live dual-proof storno -> STORNO_CONFIRMED + attempt.json storno.dual_proof_confirmed=True!
+                with tempfile.TemporaryDirectory() as tmp:
+                    with AuditRecorder(audit_root=Path(tmp) / "audit", bookmaker=bm, dry_run=False) as rec:
+                        live = adapter.cancel_leg_online(
+                            tid,
+                            accepted_at=1000.0,
+                            expected_stake_eur=5,
+                            dry_run=False,
+                            audit=rec,
+                            now_ts=1050.0,
+                        )
+                        self.assertEqual(live.status, StornoStatus.STORNO_CONFIRMED)
+                        self.assertTrue(live.verified)
+                        self.assertFalse(live.balance_delta_only)
+                        self.assertIsNotNone(live.ticket_id_cancelled_proof)
+                        self.assertIsNotNone(live.ledger_credit_proof)
+                        self.assertIsNotNone(live.dual_proof)
+                        self.assertEqual(state["storno_clicks"], 1)
+                        self.assertEqual(state["confirm_clicks"], 1)
+                        summary = read_attempt(rec.attempt_dir).summary
+                        self.assertTrue(summary.storno["triggered"])
+                        self.assertEqual(summary.storno["ticket_id"], tid)
+                        self.assertEqual(summary.storno["status"], "storno_confirmed")
+                        self.assertTrue(summary.storno["dual_proof_confirmed"])
+
+    def test_balance_delta_only_and_incomplete_proofs_fail_closed(self) -> None:
+        guard = PilotArmGuard.armed(arm_token="arm-storno", env={})
+        for mode, expect_bal_only in (
+            ("balance_delta_only", True),
+            ("cancel_only", False),
+            ("ledger_only", False),
+            ("wrong_amount", False),
+            ("same_ref", False),
+        ):
+            with self.subTest(mode=mode):
+                drv, _ = _build_storno_driver(bookmaker="FortunaSK", ticket_id="FT-9001", stake_cents=500, mode=mode)
+                adapter = FortunaSKAdapter(drv, pilot_guard=guard, poll_interval_s=0.01)
+                res = adapter.cancel_leg_online(
+                    "FT-9001",
+                    accepted_at=1000.0,
+                    expected_stake_eur=5,
+                    dry_run=False,
+                    confirm_timeout_s=0.05,
+                    now_ts=1050.0,
+                )
+                self.assertEqual(res.status, StornoStatus.STORNO_UNVERIFIED)
+                self.assertFalse(res.verified)
+                self.assertEqual(res.anomaly_code, AnomalyCode.STORNO_UNVERIFIED)
+                if expect_bal_only:
+                    self.assertTrue(res.balance_delta_only)
+                    self.assertEqual(res.balance_delta_cents, 500)
+
+        # Also verify attempt.json keeps dual_proof_confirmed=False on balance-delta-only!
+        drv_bd, _ = _build_storno_driver(bookmaker="FortunaSK", ticket_id="FT-9001", stake_cents=500, mode="balance_delta_only")
+        with tempfile.TemporaryDirectory() as tmp:
+            with AuditRecorder(audit_root=Path(tmp) / "audit", bookmaker="FortunaSK", dry_run=False) as rec:
+                res_bd = FortunaSKAdapter(drv_bd, audit=rec, pilot_guard=guard, poll_interval_s=0.01).cancel_leg_online(
+                    "FT-9001",
+                    accepted_at=1000.0,
+                    expected_stake_eur=5,
+                    dry_run=False,
+                    confirm_timeout_s=0.05,
+                    now_ts=1050.0,
+                )
+                self.assertEqual(res_bd.status, StornoStatus.STORNO_UNVERIFIED)
+                summary_bd = read_attempt(rec.attempt_dir).summary
+                self.assertTrue(summary_bd.storno["triggered"])
+                self.assertFalse(summary_bd.storno["dual_proof_confirmed"])
+                self.assertEqual(summary_bd.storno["status"], "storno_unverified_balance_delta_only")
+
+    def test_storno_window_expired_disabled_rejected_and_uncertain(self) -> None:
+        guard = PilotArmGuard.armed(arm_token="arm-storno", env={})
+
+        # Window expired by timestamp (NikeSK > 300s, FortunaSK > 600s) -> 0 clicks!
+        drv_n, st_n = _build_storno_driver(bookmaker="NikeSK", ticket_id="NK-2002")
+        res_exp_n = NikeSKAdapter(drv_n, pilot_guard=guard).cancel_leg_online(
+            "NK-2002", accepted_at=1000.0, expected_stake_eur=5, dry_run=False, now_ts=1305.0
+        )
+        self.assertEqual(res_exp_n.status, StornoStatus.STORNO_FAILED)
+        self.assertEqual(res_exp_n.anomaly_code, AnomalyCode.STORNO_WINDOW_EXPIRED)
+        self.assertEqual(st_n["storno_clicks"], 0)
+
+        drv_f, st_f = _build_storno_driver(bookmaker="FortunaSK", ticket_id="FT-9001")
+        res_exp_f = FortunaSKAdapter(drv_f, pilot_guard=guard).cancel_leg_online(
+            "FT-9001", accepted_at=1000.0, expected_stake_eur=5, dry_run=False, now_ts=1605.0
+        )
+        self.assertEqual(res_exp_f.status, StornoStatus.STORNO_FAILED)
+        self.assertEqual(res_exp_f.anomaly_code, AnomalyCode.STORNO_WINDOW_EXPIRED)
+        self.assertEqual(st_f["storno_clicks"], 0)
+
+        # Countdown 00:00 -> STORNO_FAILED, 0 clicks
+        drv_cd, st_cd = _build_storno_driver(bookmaker="FortunaSK", ticket_id="FT-9001", mode="expired_countdown")
+        res_cd = FortunaSKAdapter(drv_cd, pilot_guard=guard).cancel_leg_online(
+            "FT-9001", accepted_at=1000.0, expected_stake_eur=5, dry_run=False, now_ts=1050.0
+        )
+        self.assertEqual(res_cd.status, StornoStatus.STORNO_FAILED)
+        self.assertEqual(res_cd.anomaly_code, AnomalyCode.STORNO_WINDOW_EXPIRED)
+        self.assertEqual(st_cd["storno_clicks"], 0)
+
+        # Disabled storno button -> STORNO_FAILED, 0 clicks
+        drv_dis, st_dis = _build_storno_driver(bookmaker="FortunaSK", ticket_id="FT-9001", mode="disabled")
+        res_dis = FortunaSKAdapter(drv_dis, pilot_guard=guard).cancel_leg_online(
+            "FT-9001", dry_run=False, now_ts=1050.0
+        )
+        self.assertEqual(res_dis.status, StornoStatus.STORNO_FAILED)
+        self.assertEqual(st_dis["storno_clicks"], 0)
+
+        # Explicit storno rejection banner -> STORNO_FAILED
+        drv_rej, _ = _build_storno_driver(bookmaker="FortunaSK", ticket_id="FT-9001", mode="rejected")
+        res_rej = FortunaSKAdapter(drv_rej, pilot_guard=guard, poll_interval_s=0.01).cancel_leg_online(
+            "FT-9001", dry_run=False, confirm_timeout_s=0.05, now_ts=1050.0
+        )
+        self.assertEqual(res_rej.status, StornoStatus.STORNO_FAILED)
+        self.assertEqual(res_rej.anomaly_code, AnomalyCode.STORNO_FAILED)
+
+        # Click exception -> UNCERTAIN, strictly 1 click (ZERO retry!)
+        drv_err, st_err = _build_storno_driver(bookmaker="FortunaSK", ticket_id="FT-9001", mode="click_error")
+        res_err = FortunaSKAdapter(drv_err, pilot_guard=guard, poll_interval_s=0.01).cancel_leg_online(
+            "FT-9001", dry_run=False, now_ts=1050.0
+        )
+        self.assertEqual(res_err.status, StornoStatus.UNCERTAIN)
+        self.assertEqual(res_err.anomaly_code, AnomalyCode.UNCERTAIN)
+        self.assertEqual(st_err["storno_clicks"], 1)
+
+
+class TestQueryTicketStatusAndCoreBridge(unittest.TestCase):
+    def test_query_ticket_status_read_only_and_dual_proof(self) -> None:
+        drv, state = _build_storno_driver(bookmaker="FortunaSK", ticket_id="FT-9001", stake_cents=500)
+        adapter = FortunaSKAdapter(drv, poll_interval_s=0.01)
+        q1 = adapter.query_ticket_status("FT-9001", navigate=False, now_ts=1050.0)
+        self.assertEqual(q1.status, TicketStatus.PENDING)
+        self.assertEqual(q1.accepted_stake_cents, 500)
+        self.assertEqual(state["storno_clicks"], 0)
+
+        # Mutate to cancelled + ledger credit -> delayed dual-proof confirmed!
+        row = drv.elements['[data-test="open-ticket-row"]'][1]
+        row.attrs["data-ticket-status"] = "stornovaný"
+        row.attrs["data-cancellation-ref"] = "C-9001"
+        drv.elements['[data-test="ledger-credit-row"]'] = [
+            FakeElement(
+                text="Storno FT-9001",
+                attrs={
+                    "data-ticket-id": "FT-9001",
+                    "data-ledger-entry-id": "L-9001",
+                    "data-refunded-cents": "500",
+                    "data-ledger-source": "ledger_credit",
+                },
+            )
+        ]
+        q2 = adapter.query_ticket_status("FT-9001", accepted_at=1000.0, expected_stake_eur=5, navigate=False, now_ts=1060.0)
+        self.assertEqual(q2.status, TicketStatus.CANCELLED)
+        self.assertTrue(q2.dual_proof_confirmed)
+        core_ts = q2.to_core_result()
+        self.assertEqual(core_ts.status, TicketStatus.CANCELLED)
+        self.assertIsNotNone(core_ts.dual_proof)
+
+    def test_core_execution_adapter_bridge_protocol(self) -> None:
+        drv, state = _build_fortuna_match_driver(odds="2.15")
+        guard = PilotArmGuard.armed(arm_token="bridge-tok", env={})
+        adapter = FortunaSKAdapter(drv, pilot_guard=guard, poll_interval_s=0.01)
+        bridge = CoreExecutionAdapterBridge(adapter, dry_run=False, pilot_guard=guard)
+        self.assertIsInstance(bridge, BookmakerExecutionAdapter)
+
+        p_req = PrepareLegRequest(
+            execution_id="exec-1",
+            command_id="cmd-1",
+            leg_role=LegRole.LEG1,
+            bookmaker="FortunaSK",
+            requested_stake_cents=500,
+            expected_odds=Decimal("2.15"),
+            requested_at=1000.0,
+            outcome="Slovan",
+            market_id="ufo:mkt:m1-k1",
+            selection_id="ufo:opt:m1-k1-1",
+            metadata={
+                "match_url": "https://www.ifortuna.sk/stavkovanie/futbal/slovan-trnav",
+                "market": "Zápas",
+                "selection": "Slovan",
+                "min_acceptable_odds": Decimal("2.10"),
+            },
+        )
+        p_res = bridge.prepare_leg(p_req)
+        self.assertEqual(p_res.status, PrepareStatus.READY)
+        self.assertIsNotNone(p_res.prepare_token)
+
+        s_req = SubmitLegRequest(
+            execution_id="exec-1",
+            intent_id="intent-1",
+            command_id="cmd-2",
+            leg_role=LegRole.LEG1,
+            bookmaker="FortunaSK",
+            stake_cents=500,
+            expected_odds=Decimal("2.15"),
+            submitted_at=1001.0,
+            prepare_token=p_res.prepare_token,
+        )
+        s_res = bridge.submit_leg(s_req)
+        self.assertEqual(s_res.status, SubmitStatus.ACCEPTED)
+        self.assertEqual(s_res.ticket_id, "FT-9001")
+        self.assertEqual(state["submit_clicks"], 1)
+
+
+class TestDriverSecurityAndProfileLocks(unittest.TestCase):
+    def test_assert_safe_http_url(self) -> None:
+        self.assertEqual(assert_safe_http_url("https://www.ifortuna.sk/test"), "https://www.ifortuna.sk/test")
+        for bad in (
+            "",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "https://user:pass@www.ifortuna.sk/",
+            "https://www.ifortuna.sk/\nheader",
+        ):
+            with self.assertRaises(UnsafeNavigationUrlError):
+                assert_safe_http_url(bad)
+
+    def test_cleanup_stale_profile_locks_dead_vs_live_vs_foreign(self) -> None:
+        host = socket.gethostname()
+        with tempfile.TemporaryDirectory() as tmp:
+            prof = Path(tmp) / "FortunaSK"
+            prof.mkdir(mode=0o700)
+            # Dead same-host PID symlink -> safely cleaned!
+            (prof / "SingletonLock").symlink_to(f"{host}-99999999")
+            (prof / "SingletonCookie").symlink_to("dead-cookie")
+            (prof / "DevToolsActivePort").write_text("9299\n/devtools/browser/abc\n", encoding="utf-8")
+            removed = cleanup_stale_profile_locks(prof)
+            self.assertIn("SingletonLock", removed)
+            self.assertIn("DevToolsActivePort", removed)
+            self.assertFalse((prof / "SingletonLock").exists())
+
+            # Live current PID -> REFUSED!
+            (prof / "SingletonLock").symlink_to(f"{host}-{os.getpid()}")
+            with self.assertRaises(BrowserDriverError):
+                cleanup_stale_profile_locks(prof)
+            (prof / "SingletonLock").unlink()
+
+            # Foreign hostname -> REFUSED!
+            (prof / "SingletonLock").symlink_to("other-host-99999999")
+            with self.assertRaises(BrowserDriverError):
+                cleanup_stale_profile_locks(prof)
+            (prof / "SingletonLock").unlink()
+
+            # Path traversal -> REFUSED!
+            with self.assertRaises(BrowserDriverError):
+                cleanup_stale_profile_locks(Path(tmp) / ".." / "FortunaSK")
+
+    def test_per_call_audit_override_and_selector_provenance_and_scoped_storno_text(self) -> None:
+        from surebet.execution.adapters import (
+            FORTUNA_ACTIVE_SELECTORS,
+            FORTUNA_TICKETS_URL,
+            NIKE_ACTIVE_SELECTORS,
+            NIKE_TICKETS_URL,
+            SELECTOR_STATUS_HYBRID_LIVE_R21,
+        )
+
+        self.assertEqual(FORTUNA_ACTIVE_SELECTORS.default_tickets_url, "/user/betslips")
+        self.assertEqual(FORTUNA_TICKETS_URL, "/user/betslips")
+        self.assertEqual(NIKE_ACTIVE_SELECTORS.default_tickets_url, "/moje-tikety")
+        self.assertEqual(NIKE_TICKETS_URL, "/moje-tikety")
+        self.assertEqual(FORTUNA_ACTIVE_SELECTORS.selector_status, SELECTOR_STATUS_HYBRID_LIVE_R21)
+        self.assertEqual(NIKE_ACTIVE_SELECTORS.selector_status, SELECTOR_STATUS_HYBRID_LIVE_R21)
+        self.assertEqual(FORTUNA_ACTIVE_SELECTORS.selector_provenance["logged_out_indicators"], "verified_live_r21")
+        self.assertEqual(
+            FORTUNA_ACTIVE_SELECTORS.selector_provenance["storno_controls"],
+            "provisional_unobserved_authenticated",
+        )
+        self.assertEqual(
+            NIKE_ACTIVE_SELECTORS.selector_provenance["header_and_logged_out_indicators"],
+            "verified_live_r21",
+        )
+        self.assertEqual(
+            NIKE_ACTIVE_SELECTORS.selector_provenance["storno_controls"],
+            "provisional_unobserved_authenticated",
+        )
+        self.assertIn('button[data-test="betslip-clear-open-button"]', FORTUNA_ACTIVE_SELECTORS.betslip_clear_button)
+        self.assertIn("span.odds-button__name", FORTUNA_ACTIVE_SELECTORS.selection_label_subselectors)
+        self.assertIn("span.odds-button__value-current", FORTUNA_ACTIVE_SELECTORS.selection_odds_subselectors)
+
+        # Verify per-call audit= override records to the passed recorder (not self.audit)
+        drv, _ = _build_fortuna_match_driver(odds="2.15")
+        with tempfile.TemporaryDirectory() as tmp:
+            rec_a = AuditRecorder(audit_root=Path(tmp) / "a", bookmaker="FortunaSK", dry_run=True)
+            rec_b = AuditRecorder(audit_root=Path(tmp) / "b", bookmaker="FortunaSK", dry_run=True)
+            try:
+                adapter = FortunaSKAdapter(drv, audit=rec_a, poll_interval_s=0.01)
+                prep = adapter.prepare_leg(
+                    "https://www.ifortuna.sk/match/1",
+                    "Zápas",
+                    "Slovan",
+                    5,
+                    Decimal("2.10"),
+                    selection_id="ufo:opt:m1-k1-1",
+                    audit=rec_b,
+                    leg="LEG1",
+                )
+                self.assertTrue(prep.ready)
+                self.assertEqual(len(read_attempt(rec_a.attempt_dir).steps), 0)
+                self.assertGreaterEqual(len(read_attempt(rec_b.attempt_dir).steps), 4)
+            finally:
+                rec_a.close()
+                rec_b.close()
+
+        # Verify Fortuna scoped "Storno" text button fallback strictly inside matched ticket row ONLY
+        other_clicks = {"n": 0}
+        target_clicks = {"n": 0}
+        other_row = FakeElement(
+            text="Tiket FT-OTHER",
+            attrs={"data-ticket-id": "FT-OTHER", "data-ticket-status": "otvorený", "data-stake-cents": "500"},
+            children={
+                "button": [
+                    FakeElement(
+                        text="Stornovať",
+                        on_click=lambda _: other_clicks.__setitem__("n", other_clicks["n"] + 1),
+                    )
+                ]
+            },
+        )
+        target_row = FakeElement(
+            text="Tiket FT-TARGET",
+            attrs={"data-ticket-id": "FT-TARGET", "data-ticket-status": "otvorený", "data-stake-cents": "500"},
+            children={
+                "button": [
+                    FakeElement(
+                        text="Stornovať",
+                        bbox=BoundingBox(30, 30, 40, 20),
+                        on_click=lambda _: target_clicks.__setitem__("n", target_clicks["n"] + 1),
+                    )
+                ]
+            },
+        )
+        drv_s = FakeDriver(
+            url="https://www.ifortuna.sk/user/betslips",
+            elements={
+                "body": [FakeElement(text="Moje tikety")],
+                "div#my-account-app": [FakeElement(text="Môj účet 40,00 €")],
+                '[data-test="open-ticket-row"]': [other_row, target_row],
+            },
+        )
+        dry_s = FortunaSKAdapter(drv_s).cancel_leg_online("FT-TARGET", dry_run=True, now_ts=1050.0)
+        self.assertEqual(dry_s.status, StornoStatus.DRY_RUN_HALT)
+        self.assertEqual(dry_s.storno_xy, (50, 40))
+        self.assertEqual(other_clicks["n"], 0)
+        self.assertEqual(target_clicks["n"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

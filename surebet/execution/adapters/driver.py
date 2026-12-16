@@ -1,0 +1,1227 @@
+"""Active browser driver abstraction for Phase B execution adapters.
+
+Provides:
+- ``BrowserDriver`` / ``BrowserElement`` runtime-checkable protocols so adapters
+  run identically on real headless Chromium (Playwright sync ``Page`` OR pure-stdlib
+  active CDP) and deterministic in-memory fake drivers in unit tests.
+- ``PlaywrightPageDriver``: wraps any Playwright sync ``Page`` with zero DOM mutation
+  for inspection/screenshots and explicit single-action clicks/fills.
+- ``ActiveCdpPageDriver``: pure-stdlib active CDP Chromium driver for minimal
+  environments (e.g. Debian 13 ``/usr/bin/python3`` + ``/usr/bin/chromium``),
+  completely separate from ``surebet/execution/readers/cdp.py`` (which remains
+  100% AST-verified read-only and untouched).
+"""
+from __future__ import annotations
+
+import base64
+import errno
+import hashlib
+import html.parser
+import json
+import math
+import os
+import re
+import socket
+import stat
+import struct
+import time
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Optional, Protocol, runtime_checkable
+from urllib.parse import urlsplit
+
+from ..journal import ExecutionError
+from ..readers.models import sanitize_text
+
+_URL_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+_WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+RESERVED_CDP_PORTS: frozenset[int] = frozenset({9222, 9223})
+
+
+class BrowserDriverError(ExecutionError):
+    """Raised on browser transport, navigation, or unsafe URL errors."""
+
+
+class UnsafeNavigationUrlError(BrowserDriverError):
+    """Raised when a non-http(s), credential-bearing, or malformed URL is supplied."""
+
+
+def assert_safe_http_url(url: Any) -> str:
+    """Validate strictly that ``url`` is a clean ``http://`` or ``https://`` URL without credentials."""
+    if not isinstance(url, str) or not url:
+        raise UnsafeNavigationUrlError("Navigation URL must be a non-empty http:// or https:// string")
+    if _URL_CTRL_RE.search(url) or url != url.strip():
+        raise UnsafeNavigationUrlError("Navigation URL must not contain control chars or surrounding whitespace")
+    parsed = urlsplit(url)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        raise UnsafeNavigationUrlError(
+            f"Forbidden navigation URL scheme {scheme!r}: only http:// and https:// are permitted"
+        )
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise UnsafeNavigationUrlError("Navigation URL must not contain embedded credentials")
+    if not parsed.hostname:
+        raise UnsafeNavigationUrlError(f"Navigation URL missing hostname: {sanitize_text(url)!r}")
+    try:
+        _ = parsed.port
+    except ValueError:
+        raise UnsafeNavigationUrlError(f"Navigation URL has invalid port: {sanitize_text(url)!r}") from None
+    return url
+
+
+@dataclass(frozen=True)
+class BoundingBox:
+    """Viewport bounding box of a visible DOM element in CSS pixels."""
+
+    x: float
+    y: float
+    width: float
+    height: float
+
+    def __post_init__(self) -> None:
+        for name in ("x", "y", "width", "height"):
+            val = getattr(self, name)
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+                raise ValueError(f"BoundingBox.{name} must be a finite number, got {val!r}")
+
+    @property
+    def is_valid(self) -> bool:
+        return self.width > 0 and self.height > 0
+
+    @property
+    def center_xy(self) -> tuple[int, int]:
+        return (
+            int(round(float(self.x) + float(self.width) / 2.0)),
+            int(round(float(self.y) + float(self.height) / 2.0)),
+        )
+
+
+@dataclass(frozen=True)
+class NavigationResponse:
+    """Safe HTTP metadata captured from a main-document navigation."""
+
+    url: str
+    status: Optional[int] = None
+    headers: Mapping[str, str] = field(default_factory=dict)
+    redirect_chain: tuple[dict[str, Any], ...] = ()
+    content_type: str = ""
+    error_text: str = ""
+
+    def to_response_meta(self) -> dict[str, Any]:
+        return {
+            "url": self.url,
+            "status": self.status,
+            "headers": dict(self.headers),
+            "redirect_chain": [dict(hop) for hop in self.redirect_chain],
+            "content_type": self.content_type or self.headers.get("content-type", ""),
+            "error_text": self.error_text,
+            "is_subresource": False,
+        }
+
+
+@runtime_checkable
+class BrowserElement(Protocol):
+    """Minimal interactive + read element handle for active browser execution adapters."""
+
+    def is_visible(self) -> bool: ...
+    def is_enabled(self) -> bool: ...
+    def inner_text(self) -> str: ...
+    def text_content(self) -> Optional[str]: ...
+    def input_value(self) -> str: ...
+    def get_attribute(self, name: str) -> Optional[str]: ...
+    def outer_html(self) -> str: ...
+    def bounding_box(self) -> Optional[BoundingBox]: ...
+    def scroll_into_view(self) -> None: ...
+    def click(self, *, timeout_ms: int = 5000) -> None: ...
+    def fill(self, value: str, *, timeout_ms: int = 5000) -> None: ...
+    def query_all(self, selector: str) -> list[BrowserElement]: ...
+
+
+@runtime_checkable
+class BrowserDriver(Protocol):
+    """Minimal browser page abstraction supporting Playwright, active CDP, and unit-test fakes."""
+
+    @property
+    def url(self) -> str: ...
+
+    def title(self) -> str: ...
+    def goto(self, url: str, *, timeout_ms: int = 20000) -> NavigationResponse: ...
+    def query_all(self, selector: str) -> list[BrowserElement]: ...
+    def screenshot(self, *, full_page: bool = False) -> bytes: ...
+    def outer_html(self, selector: Optional[str] = None) -> str: ...
+    def wait_ms(self, ms: int) -> None: ...
+    def readonly_page_view(self) -> Any: ...
+
+
+# ---------------------------------------------------------------------------
+# Read-only Page/Locator shim for ``surebet.execution.readers.waf.detect_access_gate``
+# ---------------------------------------------------------------------------
+
+
+class _ReadOnlyElementLocatorShim:
+    """Strictly read-only Playwright-compatible Locator shim over ``BrowserElement`` list."""
+
+    def __init__(
+        self,
+        resolver: Any,
+        *,
+        index: Optional[int] = None,
+    ) -> None:
+        self._resolver = resolver
+        self._index = index
+
+    def _elements(self) -> list[BrowserElement]:
+        try:
+            items = list(self._resolver())
+        except Exception:
+            return []
+        if self._index is not None:
+            if 0 <= self._index < len(items):
+                return [items[self._index]]
+            return []
+        return items
+
+    def _first_element(self) -> Optional[BrowserElement]:
+        items = self._elements()
+        return items[0] if items else None
+
+    def count(self) -> int:
+        return len(self._elements())
+
+    def nth(self, index: int) -> _ReadOnlyElementLocatorShim:
+        return _ReadOnlyElementLocatorShim(self._resolver, index=index)
+
+    @property
+    def first(self) -> _ReadOnlyElementLocatorShim:
+        return self.nth(0)
+
+    def locator(self, selector: str) -> _ReadOnlyElementLocatorShim:
+        def _sub() -> list[BrowserElement]:
+            out: list[BrowserElement] = []
+            for el in self._elements():
+                try:
+                    out.extend(el.query_all(selector))
+                except Exception:
+                    continue
+            return out
+
+        return _ReadOnlyElementLocatorShim(_sub)
+
+    def is_visible(self) -> bool:
+        el = self._first_element()
+        if el is None:
+            return False
+        try:
+            return bool(el.is_visible())
+        except Exception:
+            return False
+
+    def is_enabled(self) -> bool:
+        el = self._first_element()
+        if el is None:
+            return False
+        try:
+            return bool(el.is_enabled())
+        except Exception:
+            return False
+
+    def is_disabled(self) -> bool:
+        return not self.is_enabled()
+
+    def inner_text(self, *, timeout: Optional[int] = None) -> str:
+        del timeout
+        el = self._first_element()
+        if el is None:
+            return ""
+        try:
+            return str(el.inner_text() or "")
+        except Exception:
+            return ""
+
+    def text_content(self, *, timeout: Optional[int] = None) -> Optional[str]:
+        del timeout
+        el = self._first_element()
+        if el is None:
+            return None
+        try:
+            val = el.text_content()
+            return str(val) if val is not None else None
+        except Exception:
+            return None
+
+    def input_value(self, *, timeout: Optional[int] = None) -> str:
+        del timeout
+        el = self._first_element()
+        if el is None:
+            return ""
+        try:
+            return str(el.input_value() or "")
+        except Exception:
+            return ""
+
+    def get_attribute(self, name: str, *, timeout: Optional[int] = None) -> Optional[str]:
+        del timeout
+        el = self._first_element()
+        if el is None:
+            return None
+        try:
+            return el.get_attribute(name)
+        except Exception:
+            return None
+
+
+class ReadOnlyDriverPageView:
+    """Playwright-compatible strictly read-only ``Page`` view over any ``BrowserDriver``."""
+
+    def __init__(self, driver: BrowserDriver) -> None:
+        self._driver = driver
+
+    @property
+    def url(self) -> str:
+        return self._driver.url
+
+    def title(self) -> str:
+        return self._driver.title()
+
+    def locator(self, selector: str) -> _ReadOnlyElementLocatorShim:
+        return _ReadOnlyElementLocatorShim(lambda: self._driver.query_all(selector))
+
+
+# ---------------------------------------------------------------------------
+# Playwright sync Page driver
+# ---------------------------------------------------------------------------
+
+
+class PlaywrightElement:
+    """``BrowserElement`` wrapper around a Playwright sync ``Locator``."""
+
+    def __init__(self, locator: Any) -> None:
+        self._locator = locator
+
+    def is_visible(self) -> bool:
+        try:
+            return bool(self._locator.is_visible())
+        except Exception:
+            return False
+
+    def is_enabled(self) -> bool:
+        try:
+            aria = self.get_attribute("aria-disabled")
+            if aria is not None and aria.strip().lower() == "true":
+                return False
+            if self.get_attribute("disabled") is not None:
+                return False
+            return bool(self._locator.is_enabled())
+        except Exception:
+            return False
+
+    def inner_text(self) -> str:
+        try:
+            txt = self._locator.inner_text(timeout=2000)
+            return str(txt) if txt is not None else ""
+        except Exception:
+            tc = self.text_content()
+            return tc if tc is not None else ""
+
+    def text_content(self) -> Optional[str]:
+        try:
+            txt = self._locator.text_content(timeout=2000)
+            return str(txt) if txt is not None else None
+        except Exception:
+            return None
+
+    def input_value(self) -> str:
+        try:
+            val = self._locator.input_value(timeout=2000)
+            return str(val) if val is not None else ""
+        except Exception:
+            attr = self.get_attribute("value")
+            return attr if attr is not None else ""
+
+    def get_attribute(self, name: str) -> Optional[str]:
+        try:
+            val = self._locator.get_attribute(name, timeout=2000)
+            return str(val) if val is not None else None
+        except Exception:
+            return None
+
+    def outer_html(self) -> str:
+        try:
+            raw = self._locator.evaluate("el => el.outerHTML", timeout=2000)
+            return str(raw or "")
+        except Exception:
+            return ""
+
+    def bounding_box(self) -> Optional[BoundingBox]:
+        try:
+            raw = self._locator.bounding_box(timeout=2000)
+        except Exception:
+            return None
+        if not isinstance(raw, Mapping):
+            return None
+        try:
+            return BoundingBox(
+                x=float(raw["x"]),
+                y=float(raw["y"]),
+                width=float(raw["width"]),
+                height=float(raw["height"]),
+            )
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    def scroll_into_view(self) -> None:
+        try:
+            self._locator.scroll_into_view_if_needed(timeout=2000)
+        except Exception:
+            pass
+
+    def click(self, *, timeout_ms: int = 5000) -> None:
+        self._locator.click(timeout=timeout_ms)
+
+    def fill(self, value: str, *, timeout_ms: int = 5000) -> None:
+        self._locator.fill(str(value), timeout=timeout_ms)
+
+    def query_all(self, selector: str) -> list[BrowserElement]:
+        try:
+            sub = self._locator.locator(selector)
+            cnt = int(sub.count())
+            return [PlaywrightElement(sub.nth(i)) for i in range(cnt)]
+        except Exception:
+            return []
+
+
+class PlaywrightPageDriver:
+    """``BrowserDriver`` wrapper around a Playwright sync ``Page``."""
+
+    def __init__(self, page: Any) -> None:
+        self._page = page
+
+    @property
+    def raw_page(self) -> Any:
+        return self._page
+
+    @property
+    def url(self) -> str:
+        try:
+            return str(getattr(self._page, "url", "") or "")
+        except Exception:
+            return ""
+
+    def title(self) -> str:
+        try:
+            return str(self._page.title() or "")
+        except Exception:
+            return ""
+
+    def goto(self, url: str, *, timeout_ms: int = 20000) -> NavigationResponse:
+        safe_url = assert_safe_http_url(url)
+        try:
+            resp = self._page.goto(safe_url, wait_until="domcontentloaded", timeout=timeout_ms)
+        except Exception as exc:
+            return NavigationResponse(
+                url=self.url or safe_url,
+                status=None,
+                headers={},
+                redirect_chain=(),
+                content_type="",
+                error_text=sanitize_text(str(exc)),
+            )
+        if resp is None:
+            return NavigationResponse(url=self.url or safe_url)
+
+        status_val = getattr(resp, "status", None)
+        status = int(status_val) if isinstance(status_val, int) and not isinstance(status_val, bool) else None
+        raw_headers = getattr(resp, "headers", None)
+        if callable(raw_headers):
+            try:
+                raw_headers = raw_headers()
+            except Exception:
+                raw_headers = {}
+        headers: dict[str, str] = {}
+        if isinstance(raw_headers, Mapping):
+            headers = {str(k).strip().lower(): str(v).strip() for k, v in raw_headers.items()}
+
+        redirect_chain: list[dict[str, Any]] = []
+        req = getattr(resp, "request", None)
+        if req is not None:
+            prev = getattr(req, "redirected_from", None)
+            depth = 0
+            while prev is not None and depth < 10:
+                prev_url = str(getattr(prev, "url", "") or "")
+                prev_status = None
+                try:
+                    prev_resp = prev.response() if callable(getattr(prev, "response", None)) else None
+                    prev_status = getattr(prev_resp, "status", None) if prev_resp is not None else None
+                except Exception:
+                    prev_status = None
+                redirect_chain.append({"url": prev_url, "status": prev_status})
+                prev = getattr(prev, "redirected_from", None)
+                depth += 1
+            redirect_chain.reverse()
+
+        final_url = str(getattr(resp, "url", None) or self.url or safe_url)
+        return NavigationResponse(
+            url=final_url,
+            status=status,
+            headers=headers,
+            redirect_chain=tuple(redirect_chain),
+            content_type=headers.get("content-type", ""),
+            error_text="",
+        )
+
+    def query_all(self, selector: str) -> list[BrowserElement]:
+        try:
+            loc = self._page.locator(selector)
+            cnt = int(loc.count())
+            return [PlaywrightElement(loc.nth(i)) for i in range(cnt)]
+        except Exception:
+            return []
+
+    def screenshot(self, *, full_page: bool = False) -> bytes:
+        data = self._page.screenshot(type="png", full_page=full_page)
+        return bytes(data)
+
+    def outer_html(self, selector: Optional[str] = None) -> str:
+        if selector:
+            els = self.query_all(selector)
+            if els:
+                return els[0].outer_html()
+            return ""
+        try:
+            return str(self._page.content() or "")
+        except Exception:
+            return ""
+
+    def wait_ms(self, ms: int) -> None:
+        if ms <= 0:
+            return
+        wait_fn = getattr(self._page, "wait_for_timeout", None)
+        if callable(wait_fn):
+            wait_fn(int(ms))
+        else:
+            time.sleep(float(ms) / 1000.0)
+
+    def readonly_page_view(self) -> Any:
+        return self._page
+
+
+# ---------------------------------------------------------------------------
+# Pure-stdlib Active CDP driver (completely separate from readers/cdp.py)
+# ---------------------------------------------------------------------------
+
+_BLOCK_TAGS: frozenset[str] = frozenset(
+    {
+        "article", "aside", "blockquote", "br", "dd", "div", "dl", "dt",
+        "fieldset", "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6",
+        "header", "hr", "li", "main", "nav", "ol", "p", "pre", "section",
+        "table", "tbody", "td", "tfoot", "th", "thead", "tr", "ul",
+    }
+)
+_IGNORED_TEXT_TAGS: frozenset[str] = frozenset({"script", "style", "noscript", "template"})
+
+
+class _MinimalHtmlTextExtractor(html.parser.HTMLParser):
+    def __init__(self, *, preserve_newlines: bool = True) -> None:
+        super().__init__(convert_charrefs=True)
+        self._preserve_newlines = preserve_newlines
+        self._ignore_depth = 0
+        self._parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, Optional[str]]]) -> None:
+        t = tag.lower()
+        if t in _IGNORED_TEXT_TAGS:
+            self._ignore_depth += 1
+        elif self._preserve_newlines and t in _BLOCK_TAGS:
+            self._parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in _IGNORED_TEXT_TAGS:
+            if self._ignore_depth > 0:
+                self._ignore_depth -= 1
+        elif self._preserve_newlines and t in _BLOCK_TAGS:
+            self._parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._ignore_depth == 0 and data:
+            self._parts.append(data)
+
+    def get_text(self) -> str:
+        raw = "".join(self._parts)
+        if not self._preserve_newlines:
+            return raw
+        lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+        return "\n".join(lines)
+
+
+def _html_to_text(outer_html: str, *, inner_mode: bool = True) -> str:
+    parser = _MinimalHtmlTextExtractor(preserve_newlines=inner_mode)
+    parser.feed(outer_html)
+    parser.close()
+    return parser.get_text()
+
+
+class _LoopbackWebSocket:
+    """Minimal loopback-only RFC 6455 WebSocket for active CDP execution."""
+
+    def __init__(self, ws_url: str, *, timeout: float = 15.0) -> None:
+        parsed = urlsplit(ws_url)
+        if parsed.scheme != "ws":
+            raise BrowserDriverError(f"Only ws:// loopback CDP URLs are supported, got {parsed.scheme!r}")
+        host = (parsed.hostname or "").lower()
+        if host not in _LOOPBACK_HOSTS:
+            raise BrowserDriverError(f"Refusing non-loopback CDP WebSocket host: {host!r}")
+        port = parsed.port or 80
+        if port in RESERVED_CDP_PORTS:
+            raise BrowserDriverError(f"Refusing reserved production CDP port {port}")
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+
+        self._sock = socket.create_connection((host, port), timeout=timeout)
+        self._sock.settimeout(timeout)
+        self._buf = bytearray()
+        self._closed = False
+        self._handshake(host, port, path)
+
+    def _handshake(self, host: str, port: int, path: str) -> None:
+        key_str = base64.b64encode(os.urandom(16)).decode("ascii")
+        req = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key_str}\r\n"
+            "Sec-WebSocket-Version: 13\r\n"
+            "\r\n"
+        ).encode("ascii")
+        self._sock.sendall(req)
+
+        while b"\r\n\r\n" not in self._buf:
+            chunk = self._sock.recv(4096)
+            if not chunk:
+                raise BrowserDriverError("CDP WebSocket closed during handshake")
+            self._buf.extend(chunk)
+            if len(self._buf) > 65536:
+                raise BrowserDriverError("CDP WebSocket handshake header too large")
+
+        head_end = self._buf.index(b"\r\n\r\n")
+        head_raw = bytes(self._buf[:head_end]).decode("latin-1")
+        del self._buf[: head_end + 4]
+        lines = head_raw.split("\r\n")
+        if not lines or " 101 " not in lines[0]:
+            raise BrowserDriverError("CDP WebSocket handshake rejected")
+        hdrs: dict[str, str] = {}
+        for line in lines[1:]:
+            if ":" in line:
+                k, _, v = line.partition(":")
+                hdrs[k.strip().lower()] = v.strip()
+        expected = base64.b64encode(
+            hashlib.sha1((key_str + _WS_MAGIC_GUID).encode("ascii")).digest()
+        ).decode("ascii")
+        if hdrs.get("sec-websocket-accept") != expected:
+            raise BrowserDriverError("CDP WebSocket Sec-WebSocket-Accept mismatch")
+
+    def _recv_exact(self, n: int) -> bytes:
+        while len(self._buf) < n:
+            chunk = self._sock.recv(max(4096, n - len(self._buf)))
+            if not chunk:
+                raise BrowserDriverError("CDP WebSocket closed unexpectedly")
+            self._buf.extend(chunk)
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out
+
+    def _send_frame(self, opcode: int, payload: bytes) -> None:
+        if self._closed:
+            raise BrowserDriverError("CDP WebSocket is closed")
+        mask_key = os.urandom(4)
+        length = len(payload)
+        header = bytearray([0x80 | (opcode & 0x0F)])
+        if length < 126:
+            header.append(0x80 | length)
+        elif length < 65536:
+            header.append(0x80 | 126)
+            header.extend(struct.pack("!H", length))
+        else:
+            header.append(0x80 | 127)
+            header.extend(struct.pack("!Q", length))
+        header.extend(mask_key)
+        masked = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+        self._sock.sendall(bytes(header) + masked)
+
+    def send_text(self, text: str) -> None:
+        self._send_frame(0x1, text.encode("utf-8"))
+
+    def recv_text(self, *, timeout: Optional[float] = None) -> str:
+        if timeout is not None:
+            self._sock.settimeout(timeout)
+        fragments: list[bytes] = []
+        while True:
+            first2 = self._recv_exact(2)
+            fin = bool(first2[0] & 0x80)
+            opcode = first2[0] & 0x0F
+            masked = bool(first2[1] & 0x80)
+            length = first2[1] & 0x7F
+            if length == 126:
+                (length,) = struct.unpack("!H", self._recv_exact(2))
+            elif length == 127:
+                (length,) = struct.unpack("!Q", self._recv_exact(8))
+            mask_key = self._recv_exact(4) if masked else b""
+            payload = self._recv_exact(length) if length else b""
+            if masked:
+                payload = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+            if opcode == 0x9:
+                self._send_frame(0xA, payload)
+                continue
+            if opcode == 0xA:
+                continue
+            if opcode == 0x8:
+                self._closed = True
+                raise BrowserDriverError("CDP WebSocket closed by browser")
+            if opcode in (0x1, 0x2, 0x0):
+                fragments.append(payload)
+                if fin:
+                    return b"".join(fragments).decode("utf-8", errors="replace")
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            try:
+                self._send_frame(0x8, b"")
+            except Exception:
+                pass
+        try:
+            self._sock.close()
+        except Exception:
+            pass
+
+
+class ActiveCdpClient:
+    """Loopback-only active CDP JSON-RPC transport (separate from read-only readers)."""
+
+    def __init__(self, ws_url: str, *, timeout: float = 15.0) -> None:
+        self._ws = _LoopbackWebSocket(ws_url, timeout=timeout)
+        self._next_id = 1
+        self._events: list[dict[str, Any]] = []
+        self._default_timeout = timeout
+
+    def send(
+        self,
+        method: str,
+        params: Optional[Mapping[str, Any]] = None,
+        *,
+        session_id: Optional[str] = None,
+        timeout: Optional[float] = None,
+    ) -> dict[str, Any]:
+        if method == "Page.navigate":
+            nav_url = params.get("url") if isinstance(params, Mapping) else None
+            assert_safe_http_url(nav_url)
+        req_id = self._next_id
+        self._next_id += 1
+        payload: dict[str, Any] = {"id": req_id, "method": method}
+        if params:
+            payload["params"] = dict(params)
+        if session_id:
+            payload["sessionId"] = session_id
+        self._ws.send_text(json.dumps(payload))
+        deadline = time.monotonic() + (timeout if timeout is not None else self._default_timeout)
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError(f"Active CDP command {method!r} timed out")
+            msg = json.loads(self._ws.recv_text(timeout=rem))
+            if "id" not in msg:
+                self._events.append(msg)
+                continue
+            if msg.get("id") != req_id:
+                continue
+            if "error" in msg:
+                err = msg["error"]
+                raise BrowserDriverError(f"CDP {method} error: {err.get('message', err)}")
+            result = msg.get("result")
+            return result if isinstance(result, dict) else {}
+
+    def pump_events(self, *, duration: float = 0.1) -> list[dict[str, Any]]:
+        deadline = time.monotonic() + max(0.0, duration)
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            try:
+                raw = self._ws.recv_text(timeout=rem)
+            except (socket.timeout, TimeoutError, BrowserDriverError):
+                break
+            msg = json.loads(raw)
+            if "id" not in msg:
+                self._events.append(msg)
+        out = list(self._events)
+        self._events.clear()
+        return out
+
+    def drain_events(self) -> list[dict[str, Any]]:
+        out = list(self._events)
+        self._events.clear()
+        return out
+
+    def close(self) -> None:
+        self._ws.close()
+
+
+class ActiveCdpElement:
+    """``BrowserElement`` backed by active CDP DOM/Input commands."""
+
+    def __init__(self, driver: ActiveCdpPageDriver, node_id: int) -> None:
+        self._driver = driver
+        self._node_id = node_id
+
+    def get_attribute(self, name: str) -> Optional[str]:
+        try:
+            res = self._driver._send("DOM.getAttributes", {"nodeId": self._node_id})
+        except BrowserDriverError:
+            return None
+        attrs = res.get("attributes") or ()
+        target = name.lower()
+        for i in range(0, len(attrs) - 1, 2):
+            if str(attrs[i]).lower() == target:
+                return str(attrs[i + 1])
+        return None
+
+    def outer_html(self) -> str:
+        try:
+            res = self._driver._send("DOM.getOuterHTML", {"nodeId": self._node_id})
+            return str(res.get("outerHTML") or "")
+        except BrowserDriverError:
+            return ""
+
+    def inner_text(self) -> str:
+        return _html_to_text(self.outer_html(), inner_mode=True)
+
+    def text_content(self) -> Optional[str]:
+        raw = self.outer_html()
+        return _html_to_text(raw, inner_mode=False) if raw else None
+
+    def input_value(self) -> str:
+        try:
+            desc = self._driver._send("DOM.describeNode", {"nodeId": self._node_id})
+            backend_id = (desc.get("node") or {}).get("backendNodeId")
+            if isinstance(backend_id, int) and backend_id > 0:
+                snap = self._driver._send("DOMSnapshot.captureSnapshot", {"computedStyles": []})
+                strings = snap.get("strings") or ()
+                for doc in snap.get("documents") or ():
+                    nodes = doc.get("nodes") or {}
+                    backend_ids = nodes.get("backendNodeId") or ()
+                    if backend_id in backend_ids:
+                        idx = backend_ids.index(backend_id)
+                        iv = nodes.get("inputValue") or {}
+                        iv_idx = iv.get("index") or ()
+                        iv_vals = iv.get("value") or ()
+                        if idx in iv_idx:
+                            s_idx = iv_vals[iv_idx.index(idx)]
+                            if isinstance(s_idx, int) and 0 <= s_idx < len(strings):
+                                return str(strings[s_idx])
+                        break
+        except BrowserDriverError:
+            pass
+        return self.get_attribute("value") or ""
+
+    def is_enabled(self) -> bool:
+        if self.get_attribute("disabled") is not None:
+            return False
+        aria = self.get_attribute("aria-disabled")
+        if aria is not None and aria.strip().lower() == "true":
+            return False
+        return True
+
+    def bounding_box(self) -> Optional[BoundingBox]:
+        try:
+            res = self._driver._send("DOM.getBoxModel", {"nodeId": self._node_id})
+            model = res.get("model") or {}
+            quad = model.get("border") or model.get("content")
+            if isinstance(quad, Sequence) and len(quad) >= 8:
+                xs = [float(quad[i]) for i in (0, 2, 4, 6)]
+                ys = [float(quad[i]) for i in (1, 3, 5, 7)]
+                min_x, max_x = min(xs), max(xs)
+                min_y, max_y = min(ys), max(ys)
+                return BoundingBox(x=min_x, y=min_y, width=max_x - min_x, height=max_y - min_y)
+        except (BrowserDriverError, ValueError, TypeError):
+            return None
+        return None
+
+    def is_visible(self) -> bool:
+        if self.get_attribute("hidden") is not None:
+            return False
+        try:
+            style_res = self._driver._send("CSS.getComputedStyleForNode", {"nodeId": self._node_id})
+            styles = {
+                str(e.get("name", "")).lower(): str(e.get("value", "")).strip().lower()
+                for e in (style_res.get("computedStyle") or ())
+                if isinstance(e, Mapping)
+            }
+            if styles.get("display") == "none":
+                return False
+            if styles.get("visibility") in ("hidden", "collapse"):
+                return False
+            if styles.get("opacity") == "0":
+                return False
+        except BrowserDriverError:
+            pass
+        box = self.bounding_box()
+        return bool(box is not None and box.is_valid)
+
+    def scroll_into_view(self) -> None:
+        try:
+            self._driver._send("DOM.scrollIntoViewIfNeeded", {"nodeId": self._node_id})
+        except BrowserDriverError:
+            pass
+
+    def click(self, *, timeout_ms: int = 5000) -> None:
+        del timeout_ms
+        self.scroll_into_view()
+        box = self.bounding_box()
+        if box is None or not box.is_valid:
+            raise BrowserDriverError("Cannot click element without a valid visible bounding box")
+        cx, cy = box.center_xy
+        self._driver._send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": cx, "y": cy})
+        self._driver._send(
+            "Input.dispatchMouseEvent",
+            {"type": "mousePressed", "x": cx, "y": cy, "button": "left", "clickCount": 1},
+        )
+        self._driver._send(
+            "Input.dispatchMouseEvent",
+            {"type": "mouseReleased", "x": cx, "y": cy, "button": "left", "clickCount": 1},
+        )
+        self._driver._invalidate_doc_cache()
+
+    def fill(self, value: str, *, timeout_ms: int = 5000) -> None:
+        self.click(timeout_ms=timeout_ms)
+        self._driver._send("DOM.focus", {"nodeId": self._node_id})
+        # Clear existing value via Ctrl+A / Backspace, then insert text cleanly.
+        self._driver._send(
+            "Input.dispatchKeyEvent",
+            {"type": "rawKeyDown", "modifiers": 2, "windowsVirtualKeyCode": 65, "key": "a"},
+        )
+        self._driver._send(
+            "Input.dispatchKeyEvent",
+            {"type": "keyUp", "modifiers": 2, "windowsVirtualKeyCode": 65, "key": "a"},
+        )
+        self._driver._send(
+            "Input.dispatchKeyEvent",
+            {"type": "rawKeyDown", "windowsVirtualKeyCode": 8, "key": "Backspace"},
+        )
+        self._driver._send(
+            "Input.dispatchKeyEvent",
+            {"type": "keyUp", "windowsVirtualKeyCode": 8, "key": "Backspace"},
+        )
+        if value:
+            self._driver._send("Input.insertText", {"text": str(value)})
+        self._driver._invalidate_doc_cache()
+
+    def query_all(self, selector: str) -> list[BrowserElement]:
+        try:
+            res = self._driver._send(
+                "DOM.querySelectorAll",
+                {"nodeId": self._node_id, "selector": selector},
+            )
+            return [
+                ActiveCdpElement(self._driver, nid)
+                for nid in (res.get("nodeIds") or ())
+                if isinstance(nid, int) and nid > 0
+            ]
+        except BrowserDriverError:
+            return []
+
+
+class ActiveCdpPageDriver:
+    """Pure-stdlib active CDP ``BrowserDriver`` over an already-attached page session."""
+
+    def __init__(self, client: ActiveCdpClient, *, session_id: str, url: str = "about:blank") -> None:
+        self._client = client
+        self._session_id = session_id
+        self._url = url
+        self._cached_root_id: Optional[int] = None
+        self._send("Page.enable")
+        self._send("Network.enable")
+        self._send("DOM.enable")
+        self._send("CSS.enable")
+
+    def _send(
+        self,
+        method: str,
+        params: Optional[Mapping[str, Any]] = None,
+        *,
+        timeout: Optional[float] = None,
+    ) -> dict[str, Any]:
+        return self._client.send(method, params, session_id=self._session_id, timeout=timeout)
+
+    def _invalidate_doc_cache(self) -> None:
+        self._cached_root_id = None
+
+    def _root_node_id(self) -> Optional[int]:
+        if self._cached_root_id is not None:
+            return self._cached_root_id
+        try:
+            res = self._send("DOM.getDocument", {"depth": -1, "pierce": False})
+            root = res.get("root") or {}
+            nid = root.get("nodeId")
+            if isinstance(nid, int) and nid > 0:
+                self._cached_root_id = nid
+                return nid
+        except BrowserDriverError:
+            return None
+        return None
+
+    @property
+    def url(self) -> str:
+        try:
+            tree = self._send("Page.getFrameTree")
+            u = (tree.get("frameTree") or {}).get("frame", {}).get("url")
+            if u:
+                self._url = str(u)
+        except BrowserDriverError:
+            pass
+        return self._url
+
+    def title(self) -> str:
+        els = self.query_all("title")
+        return els[0].inner_text() if els else ""
+
+    def goto(self, url: str, *, timeout_ms: int = 20000) -> NavigationResponse:
+        safe_url = assert_safe_http_url(url)
+        self._invalidate_doc_cache()
+        self._client.drain_events()
+        timeout_s = max(1.0, float(timeout_ms) / 1000.0)
+        try:
+            nav = self._send("Page.navigate", {"url": safe_url}, timeout=timeout_s)
+        except Exception as exc:
+            return NavigationResponse(url=self._url or safe_url, error_text=sanitize_text(str(exc)))
+        err_text = str(nav.get("errorText") or "").strip()
+        deadline = time.monotonic() + timeout_s
+        status: Optional[int] = None
+        headers: dict[str, str] = {}
+        redirect_chain: list[dict[str, Any]] = []
+        loaded = False
+        while time.monotonic() < deadline and not err_text:
+            for ev in self._client.pump_events(duration=0.1):
+                if ev.get("sessionId") and ev.get("sessionId") != self._session_id:
+                    continue
+                m = ev.get("method")
+                p = ev.get("params") or {}
+                if m == "Network.requestWillBeSent" and p.get("type") == "Document":
+                    redir = p.get("redirectResponse")
+                    if isinstance(redir, Mapping):
+                        rh = {str(k).lower(): str(v) for k, v in (redir.get("headers") or {}).items()}
+                        redirect_chain.append(
+                            {
+                                "url": str(redir.get("url") or ""),
+                                "status": redir.get("status"),
+                                "location": rh.get("location", ""),
+                            }
+                        )
+                elif m == "Network.responseReceived" and p.get("type") == "Document":
+                    resp = p.get("response") or {}
+                    st = resp.get("status")
+                    if isinstance(st, int):
+                        status = st
+                    headers = {str(k).lower(): str(v) for k, v in (resp.get("headers") or {}).items()}
+                elif m in ("Page.loadEventFired", "Page.domContentEventFired"):
+                    loaded = True
+            if loaded:
+                break
+        self._invalidate_doc_cache()
+        final_url = self.url or safe_url
+        return NavigationResponse(
+            url=final_url,
+            status=status,
+            headers=headers,
+            redirect_chain=tuple(redirect_chain),
+            content_type=headers.get("content-type", ""),
+            error_text=err_text,
+        )
+
+    def query_all(self, selector: str) -> list[BrowserElement]:
+        # Always query fresh document root so DOM updates after clicks are immediately observed.
+        self._invalidate_doc_cache()
+        root_id = self._root_node_id()
+        if root_id is None:
+            return []
+        try:
+            res = self._send("DOM.querySelectorAll", {"nodeId": root_id, "selector": selector})
+            return [
+                ActiveCdpElement(self, nid)
+                for nid in (res.get("nodeIds") or ())
+                if isinstance(nid, int) and nid > 0
+            ]
+        except BrowserDriverError:
+            return []
+
+    def screenshot(self, *, full_page: bool = False) -> bytes:
+        params: dict[str, Any] = {"format": "png"}
+        if full_page:
+            params["captureBeyondViewport"] = True
+        res = self._send("Page.captureScreenshot", params)
+        return base64.b64decode(str(res.get("data") or ""))
+
+    def outer_html(self, selector: Optional[str] = None) -> str:
+        if selector:
+            els = self.query_all(selector)
+            return els[0].outer_html() if els else ""
+        self._invalidate_doc_cache()
+        root_id = self._root_node_id()
+        if root_id is None:
+            return ""
+        try:
+            res = self._send("DOM.getOuterHTML", {"nodeId": root_id})
+            return str(res.get("outerHTML") or "")
+        except BrowserDriverError:
+            return ""
+
+    def wait_ms(self, ms: int) -> None:
+        if ms > 0:
+            time.sleep(float(ms) / 1000.0)
+
+    def readonly_page_view(self) -> Any:
+        return ReadOnlyDriverPageView(self)
+
+
+def _probe_unix_socket_active(socket_path: str) -> bool:
+    """Return True if ``socket_path`` has an active listener (fail closed on ambiguity)."""
+    af_unix = getattr(socket, "AF_UNIX", None)
+    if af_unix is None:
+        return False
+    sock = socket.socket(af_unix, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(0.3)
+        sock.connect(socket_path)
+        return True
+    except OSError as exc:
+        if exc.errno in (errno.ECONNREFUSED, errno.ENOENT, errno.ENOTSOCK, errno.ENOTDIR):
+            return False
+        if exc.errno in (errno.EACCES, errno.EPERM, errno.EAGAIN, errno.EWOULDBLOCK, errno.EINPROGRESS):
+            return True
+        return os.path.exists(socket_path)
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+def cleanup_stale_profile_locks(profile_path: Path | str) -> tuple[str, ...]:
+    """Remove ONLY verified-stale dead same-host Chromium Singleton* / DevToolsActivePort locks.
+
+    Fail-closed guarantees:
+    - Refuses path traversal (``..``) and symlinked profile directories.
+    - Inspects ``SingletonLock`` symlink target ``<hostname>-<pid>`` without following it:
+      removes ONLY when ``<hostname> == socket.gethostname()`` and PID is confirmed dead
+      (``ProcessLookupError``). Any live PID, ``PermissionError``, foreign host, or
+      unexpected lock type raises ``BrowserDriverError``.
+    - Refuses to unlink ``SingletonSocket`` if an active UNIX socket listener responds.
+    """
+    p = Path(profile_path)
+    if ".." in p.parts:
+        raise BrowserDriverError(f"Refusing path traversal in profile_path: {p}")
+    try:
+        st_dir = os.lstat(str(p))
+    except FileNotFoundError:
+        return ()
+    if stat.S_ISLNK(st_dir.st_mode) or not stat.S_ISDIR(st_dir.st_mode):
+        raise BrowserDriverError(f"Profile path must be a real non-symlink directory: {p}")
+
+    lock_path = p / "SingletonLock"
+    try:
+        st_lock = os.lstat(str(lock_path))
+    except FileNotFoundError:
+        st_lock = None
+
+    if st_lock is not None:
+        if not stat.S_ISLNK(st_lock.st_mode):
+            raise BrowserDriverError(f"Refusing to clobber non-symlink SingletonLock in {p}")
+        target = os.readlink(str(lock_path))
+        lock_host, sep, pid_str = target.rpartition("-")
+        if not sep or not lock_host or not pid_str.isascii() or not pid_str.isdigit():
+            raise BrowserDriverError(f"Refusing to clobber unrecognized SingletonLock target {target!r}")
+        pid = int(pid_str)
+        if pid <= 0:
+            raise BrowserDriverError(f"Refusing to clobber invalid SingletonLock PID {pid}")
+        local_host = socket.gethostname()
+        if lock_host != local_host:
+            raise BrowserDriverError(
+                f"SingletonLock belongs to foreign host {lock_host!r} (local={local_host!r}); refusing cleanup"
+            )
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            raise BrowserDriverError(f"SingletonLock points to live PID {pid} (EPERM); refusing cleanup") from None
+        else:
+            raise BrowserDriverError(f"SingletonLock points to live Chromium PID {pid}; refusing cleanup")
+
+    sock_path = p / "SingletonSocket"
+    try:
+        st_sock = os.lstat(str(sock_path))
+    except FileNotFoundError:
+        st_sock = None
+    if st_sock is not None:
+        if stat.S_ISLNK(st_sock.st_mode):
+            raw_t = os.readlink(str(sock_path))
+            probe_t = raw_t if os.path.isabs(raw_t) else str(p / raw_t)
+        elif stat.S_ISSOCK(st_sock.st_mode):
+            probe_t = str(sock_path)
+        else:
+            raise BrowserDriverError(f"Refusing to clobber non-socket SingletonSocket in {p}")
+        if _probe_unix_socket_active(probe_t):
+            raise BrowserDriverError(f"SingletonSocket has an active Chromium listener in {p}; refusing cleanup")
+
+    removed: list[str] = []
+    for name in ("SingletonLock", "SingletonSocket", "SingletonCookie", "DevToolsActivePort"):
+        item = p / name
+        try:
+            os.lstat(str(item))
+        except FileNotFoundError:
+            continue
+        try:
+            item.unlink()
+            removed.append(name)
+        except FileNotFoundError:
+            continue
+    return tuple(removed)
+
+
+def ensure_driver(page_or_driver: Any) -> BrowserDriver:
+    """Accept either a ``BrowserDriver`` or a Playwright sync ``Page`` and return a ``BrowserDriver``."""
+    if isinstance(page_or_driver, BrowserDriver):
+        return page_or_driver
+    if (
+        hasattr(page_or_driver, "goto")
+        and hasattr(page_or_driver, "locator")
+        and hasattr(page_or_driver, "screenshot")
+        and hasattr(page_or_driver, "url")
+    ):
+        return PlaywrightPageDriver(page_or_driver)
+    raise TypeError(
+        f"Expected a BrowserDriver or Playwright sync Page, got {type(page_or_driver).__name__}"
+    )
+
+
+__all__ = [
+    "ActiveCdpClient",
+    "ActiveCdpElement",
+    "ActiveCdpPageDriver",
+    "BoundingBox",
+    "BrowserDriver",
+    "BrowserDriverError",
+    "BrowserElement",
+    "NavigationResponse",
+    "PlaywrightElement",
+    "PlaywrightPageDriver",
+    "RESERVED_CDP_PORTS",
+    "ReadOnlyDriverPageView",
+    "UnsafeNavigationUrlError",
+    "assert_safe_http_url",
+    "cleanup_stale_profile_locks",
+    "ensure_driver",
+]
