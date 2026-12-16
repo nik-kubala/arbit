@@ -149,8 +149,11 @@ export class TipsportCollector {
       tipsport_ramp_factor: (bc && num(bc.ramp_factor)) ?? cfgNum(c, 'tipsport_ramp_factor', 1.25),
       tipsport_ramp_add: (bc && num(bc.ramp_add)) ?? cfgNum(c, 'tipsport_ramp_add', 0.75),
       tipsport_ramp_windows: (bc && num(bc.ramp_windows)) ?? cfgNum(c, 'tipsport_ramp_windows', 1),
-      tipsport_limit_relax_sec: (bc && num(bc.limit_relax_sec)) ?? cfgNum(c, 'tipsport_limit_relax_sec', 3600),
-      tipsport_limit_relax_factor: (bc && num(bc.limit_relax_factor)) ?? cfgNum(c, 'tipsport_limit_relax_factor', 1.15),
+      // Konzervatívne uvoľňovanie naučeného 429 limitu (7200 s / +4 % namiesto 3600 s / +15 %):
+      // pri skutočnom upstream strope ~0,68–0,70 req/s sa tempo ustáli na ~0,63–0,66 req/s bez
+      // hodinových 429 výpadkov a 60 s čiernych okien, pričom tvrdý strop 10 req/s aj 429 brzda ostávajú.
+      tipsport_limit_relax_sec: (bc && num(bc.limit_relax_sec)) ?? cfgNum(c, 'tipsport_limit_relax_sec', 7200),
+      tipsport_limit_relax_factor: (bc && num(bc.limit_relax_factor)) ?? cfgNum(c, 'tipsport_limit_relax_factor', 1.04),
       tipsport_limit_stale_sec: (bc && num(bc.limit_stale_sec)) ?? cfgNonNeg(c, 'tipsport_limit_stale_sec', 21600),
       // Tolerancia latencie pre Tipsport (prod detail baseline 174 ms, bežný jitter p95 ~277-380 ms):
       // predchádza falošným 3× latency brzdám (05:39-06:24Z) a pritom okamžite brzdí na skutočné preťaženie (>524 ms).
@@ -192,6 +195,8 @@ export class TipsportCollector {
     this.detailHistory = [];                      // posledné detailné voľby pre férové rezervy
     this.laneHistory = [];                        // posledné zvolené lane-y pre férové rezervy (discovery/backfill)
     this.viewRepeats = 0;
+    this.lastJunkProbeAt = 0;                     // obmedzenie diagnostických re-sond (<= 1 / 60 s)
+    this.lastDetailBudget = null;                 // telemetria poslednej rozpočtovej pracovnej množiny detailov
     this.verifyViewTried = new Set();             // zápasy, pre ktoré už raz skúsil potvrdzujúci pohľad
     this.fails = new Map();                       // zápas -> chyby detailu za sebou; pauza medzi pokusmi rastie
     this.failAt = new Map();
@@ -714,15 +719,19 @@ export class TipsportCollector {
       }
 
       const plan = this.d.plan && this.d.plan();
+      const effRps = this.adaptive.effective();
       const work = planNext({
         now, matches: this.matches, views: this.views,
         discovery: {complete: this.discovery.complete, finishedAt: this.discovery.finishedAt,
           incompletePauseUntil: this.discovery.incompletePauseUntil},
         verifyFixtureIds: new Set(pending.keys()), verifyTargets, plan, cfg: this.cfgPlan,
         notFoundIds: this.notFoundAt,
+        budgetRps: effRps > 0 ? effRps : null,
       });
-      // Živý signál dopytu pre AdaptiveRate: nečakaj 20 s na state() heartbeat.
-      this.refreshPressure = work.detailJobs.length > 0;
+      this.lastDetailBudget = work.detailBudget || null;
+      // Živý signál dopytu pre AdaptiveRate: nečakaj 20 s na state() heartbeat; aj odložené detaily mimo
+      // pracovného rozpočtu sú skutočný dopyt (ak upstream dovolí vyššie tempo, set sa automaticky rozšíri).
+      this.refreshPressure = work.detailJobs.length > 0 || (work.detailBudget ? work.detailBudget.deferred > 0 : false);
 
       // in-flight pohľad pokrývajúci čakajúci exact: neposielať duplicitný detail pre tie isté zápasy
       const verifyIds = new Set(verifyDue.map(x => x.fid));
@@ -741,7 +750,11 @@ export class TipsportCollector {
         this.detailHistory, work.shares);
       const discoveryDue = !!(this.discovery.pass || work.discoverJob) && !this.busy.has('discovery');
       const verifyDetailDue = verifyDue.filter(x => !busyCover.has(x.fid));
-      const viewPriority = !!(viewDue && (viewDue.verify.length > 0 || viewDue.unprobed || viewDue.v3due > 0 || viewDue.measured >= 5));
+      const junkProbeReady = !!(viewDue && viewDue.junkProbeDue && (now - this.lastJunkProbeAt >= 60));
+      const viewPriority = !!(viewDue && (
+        viewDue.verify.length > 0 || viewDue.unprobed || viewDue.v3due > 0 || viewDue.measured >= 5
+        || viewDue.highYieldBulk || junkProbeReady
+      ));
 
       const lane = pickLane({
         verify: verifyDetailDue.length > 0, discovery: discoveryDue,
@@ -761,7 +774,7 @@ export class TipsportCollector {
       if ((lane === 'verify' || lane === 'view') && viewForVerify) { markVerifyView(); return await execView(viewForVerify); }
       if (lane === 'view' && viewDue) {
         // Vek pridáva skóre najviac 1, preto trvalý dopyt dokáže úplne vytlačiť staršie pohľady.
-        if (viewDue.verify.length || viewDue.unprobed || viewDue.measured) return await execView(viewDue);
+        if (viewDue.verify.length || viewDue.unprobed || viewDue.measured || viewDue.highYieldBulk) return await execView(viewDue);
         this.viewRepeats++;
         if (this.viewRepeats % 6 === 0) {
           let oldest;
@@ -773,8 +786,12 @@ export class TipsportCollector {
             oldest = job;
             cutoff = v.refreshAt;
           }
-          if (oldest) return await execView(oldest);
+          if (oldest) {
+            if (oldest.junkProbeDue) this.lastJunkProbeAt = now;
+            return await execView(oldest);
+          }
         }
+        if (viewDue.junkProbeDue) this.lastJunkProbeAt = now;
         return await execView(viewDue);
       }
       if (lane === 'detail') {
@@ -889,6 +906,7 @@ export class TipsportCollector {
             views_measured: sch.views && typeof sch.views === 'object' ? Object.keys(sch.views).length : 0};
         })(),
         workload,
+        detail_budget: this.lastDetailBudget,
         wire_bytes: null,                          // upstream wire bajty tento transport nemeria; len dekódované v ops[].bytes
       }};
   }

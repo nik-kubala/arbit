@@ -1130,6 +1130,117 @@ def test_phase_evidence_records_passive_offer_fields_while_staying_fail_closed()
     assert pe_det["has_live_score"] is False
 
 
+def test_started_clean_fixture_transitions_to_closed_without_new_upload():
+    """R22 Root Cause B: začatý OPEN zápas s `dirty=False, content=False` (bez ďalšieho uploadu)
+    musí prejsť na CLOSED okamžite po uplynutí štartu; odložený zápas necyklí prestavby."""
+    from ...ingestion.contract import CLOSED
+    t0 = CAPTURE_AT + 4000.0
+    clock = [t0]
+    src = CaptureSource(clock=lambda: clock[0])
+    start = t0 + 100.0
+    assert src.accept(_detail(t0 - 1.0, started=t0 - 2.0, start=start)) is None
+    [snap] = src.collect()
+    assert len(snap.fixtures) == 1 and snap.fixtures[0].status == OPEN
+    # Stav je čistý (`dirty=False, content=False`); pred štartom nič nevychádza.
+    clock[0] = t0 + 50.0
+    [idle] = src.collect()
+    assert idle.fixtures == () and src.status()["exports"].get("phase", 0) == 0
+    # Po štarte bez akéhokoľvek nového uploadu musí `_rebuild_due()` zápas okamžite uzavrieť.
+    clock[0] = t0 + 120.0
+    [closed_batch] = src.collect()
+    assert len(closed_batch.fixtures) == 1 and closed_batch.fixtures[0].status == CLOSED
+    assert src.status()["exports"]["phase"] == 1
+    assert EID not in src.plan(clock[0])["wanted"]
+    # Ďalšie volania už neprestavujú (žiadna slučka).
+    clock[0] = t0 + 180.0
+    [quiet] = src.collect()
+    assert quiet.fixtures == () and src.status()["exports"]["phase"] == 1
+
+    # Odložený zápas po pôvodnom štarte ostáva SUSPENDED a nespúšťa opakované prestavby.
+    clock2 = [t0]
+    src_post = CaptureSource(clock=lambda: clock2[0])
+    def mark_postponed(data):
+        data["match"]["postponed"] = True
+    assert src_post.accept(_detail(t0 - 1.0, started=t0 - 2.0, start=t0 + 100.0, mutate=mark_postponed)) is None
+    assert src_post.collect()[0].fixtures[0].status == SUSPENDED
+    clock2[0] = t0 + 200.0
+    assert src_post.collect()[0].fixtures == ()
+    assert src_post.status()["exports"].get("phase", 0) == 0
+
+    # Nejednoznačný SUSPENDED (inLive=true, nie postponed) po štarte čisto prejde na CLOSED raz.
+    clock3 = [t0]
+    src_amb = CaptureSource(clock=lambda: clock3[0])
+    def mark_ambig(data):
+        data["match"]["inLive"] = True
+        data["match"].pop("ended", None)
+    assert src_amb.accept(_detail(t0 - 1.0, started=t0 - 2.0, start=t0 + 100.0, mutate=mark_ambig)) is None
+    assert src_amb.collect()[0].fixtures[0].status == SUSPENDED
+    clock3[0] = t0 + 200.0
+    [amb_closed] = src_amb.collect()
+    assert len(amb_closed.fixtures) == 1 and amb_closed.fixtures[0].status == CLOSED
+    assert src_amb.status()["exports"]["phase"] == 1
+    clock3[0] = t0 + 260.0
+    assert src_amb.collect()[0].fixtures == () and src_amb.status()["exports"]["phase"] == 1
+
+
+def test_v3_view_attribution_survives_detail_overwrite_and_revokes_when_dropped():
+    """R22 Root Cause C: v3/offer pohľad (napr. ASIAN_HANDICAP_MOST_BALANCED_ALL) stiahnutý pred
+    detailom nesmie stratiť meraný výnos, keď detail prepíše `channel='v3/matches'`. Ak novšia
+    odpoveď toho istého pohľadu bunky prestane vracať, atribúcia okamžite zanikne."""
+    n = CAPTURE_AT + 4000.0
+    start = n + 7200.0
+    ah_event = 2295367309
+    ah_opp1, ah_opp2 = 2766116542, 2766116543
+    view_name = "ASIAN_HANDICAP_MOST_BALANCED_ALL"
+    src = CaptureSource(clock=_clock(n))
+    # 1. Štartová sonda v3 pohľadu PRED detailom: view-only handicap nie je klasifikovaný -> views prázdne.
+    assert src.accept(_bulk(n - 200.0, started=n - 200.0, view=view_name,
+                            event=ah_event, opp_over=ah_opp1, opp_under=ah_opp2,
+                            odd_over=1.91, odd_under=1.80, start=start)) is None
+    assert view_name not in src.plan(n - 150.0)["scheduling"]["views"]
+    # 2. Detail príde neskôr, klasifikuje handicap a prepíše channel buniek na v3/matches.
+    assert src.accept(_detail(n - 100.0, started=n - 100.0, start=start)) is None
+    sched = src.plan(n)["scheduling"]
+    assert view_name in sched["views"], f"pohľad nesmie stratiť meraný výnos po detaile: {sched['views']}"
+    assert sched["views"][view_name][0] == 1.0, sched["views"][view_name]
+    # Keď je trh splatný (n + 200: expiry n+200 <= n+320) a pohľad bol nedávny (<600 s), bulk=1.
+    assert src.plan(n + 200.0)["scheduling"]["rows"][EID][2] == 1
+    # Ak pohľad starne (> 2*TTL = 600 s bez obnovy), views stále hlási zmeraný výnos (auto-promócia),
+    # ale bulk fail-closed spadne na 0, aby detail neostal bez obnovy pri mŕtvom pohľade.
+    sched_old = src.plan(n + 500.0)["scheduling"]
+    assert sched_old["views"][view_name][0] == 1.0
+    assert sched_old["rows"][EID][2] == 0
+    # 3. Novší v3/offer pre ten istý pohľad a šport 20 už bunky 2766116542/43 neobsahuje (čiara sa posunula)
+    # -> atribúcia musí okamžite zaniknúť!
+    shifted = _bulk(n + 50.0, started=n + 50.0, view=view_name,
+                    event=999888777, opp_over=999888778, opp_under=999888779, start=start)
+    assert src.accept(shifted) is None
+    sched_after = src.plan(n + 60.0)["scheduling"]
+    assert view_name not in sched_after["views"], f"posunutá čiara musí zrušiť atribúciu: {sched_after['views']}"
+    assert sched_after["rows"][EID][2] == 0
+
+
+def test_prune_age_matches_six_hour_window():
+    """R22 Root Cause B: `_PRUNE_AGE` je zarovnané na 6 h (synottip/stake/doxxbet) namiesto 24 h."""
+    t0 = CAPTURE_AT + 4000.0
+    clock = [t0]
+    src = CaptureSource(clock=lambda: clock[0])
+    start = t0 + 3600.0
+    assert src.accept(_detail(t0, started=t0, start=start)) is None
+    assert [fx.id for fx in src.collect()[0].fixtures] == [EID]
+    # 5 h po štarte: iný zápas posunie `_last_accept_at`, začatý zápas je CLOSED ale ešte ostáva.
+    clock[0] = start + 5 * 3600.0
+    assert src.accept(_bulk(clock[0], started=clock[0], match=9555001, start=clock[0] + 7200.0)) is None
+    b5, = src.collect()
+    assert EID not in b5.removed
+    assert EID in src._fixtures and src._fixtures[EID]["export"].status == "closed"
+    # 6 h + 60 s po štarte: čistí sa a odchádza v `batch.removed`.
+    clock[0] = start + 6 * 3600.0 + 60.0
+    assert src.accept(_bulk(clock[0], started=clock[0], match=9555001, start=clock[0] + 7200.0)) is None
+    b6, = src.collect()
+    assert EID in b6.removed and EID not in src._fixtures
+
+
 def run() -> None:
     tests = [value for name, value in sorted(globals().items()) if name.startswith("test_")]
     for fn in tests:

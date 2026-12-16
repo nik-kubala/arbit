@@ -82,7 +82,7 @@ _LIST_SUFFIX = "/rest/offer/v2/offer"
 _BULK_SUFFIX = "/rest/offer/v3/offer"
 _DETAIL_MARK = "/rest/offer/v3/matches/"
 _SKIP_MARKERS = ("__surebet_blocked", "__surebet_state")
-_PRUNE_AGE = 86400.0                        # zápasy so štartom viac než deň pred posledným capture
+_PRUNE_AGE = 6 * 3600.0                     # zápasy so štartom viac než 6 h pred posledným capture (ako synottip/stake/doxxbet)
 # Samotné potvrdenie trhu ide von hneď ako `market_confirmed` (bez prestavby a bez celého zápasu).
 # Zmena hlavičky bez vplyvu na fázu (názov, súťaž, počet tabuliek…) prestaví zápas najviac raz
 # za minútu: každá prestavba znamená odoslanie celého zápasu, čo pri ~45 tis. trhoch zahltilo bránu.
@@ -466,6 +466,7 @@ class CaptureSource:
         self._last_accept_at: float | None = None
         self._last_error: str | None = None
         self._scopes: dict[str, dict] = {}               # posledné natívne rozsahy objavovania podľa op
+        self._view_last_at: dict[tuple[str, int | None], float] = {}  # posledný order_key (view, ss_id) v v3/offer
         self._exported = False
         self._exports: Counter[str] = Counter()          # prestavby podľa dôvodu + lacné posuny časov
         self._mutations = 0                              # každá zmena stavu zápasov (cache market_review)
@@ -544,7 +545,8 @@ class CaptureSource:
     def _fx(self, eid: str) -> dict[str, Any]:
         state = self._fixtures.get(eid)
         if state is None:
-            state = {"meta": None, "meta_key": -1.0, "meta_rank": -1, "cells": {}, "identity": {},
+            state = {"meta": None, "meta_key": -1.0, "meta_rank": -1, "start_ts": None,
+                     "cells": {}, "v3_seen": {}, "identity": {},
                      "events": {}, "detail": None, "tombstones": {}, "dirty": True, "urgent": True,
                      "content": False, "export": None, "built_at": None, "token": None, "opps": None,
                      "mtimes": None, "identity_conflicts": 0}
@@ -561,6 +563,7 @@ class CaptureSource:
             state["teams_key"], state["native_teams"] = (key, rank), teams
         if state["meta"] is None:
             state["meta"], state["meta_key"], state["meta_rank"] = meta, key, rank
+            state["start_ts"] = _start_ts(state["meta"])
             state["urgent"] = True
         elif key >= state["meta_key"]:
             previous = state["meta"]
@@ -568,6 +571,7 @@ class CaptureSource:
             for field in ("in_live", "ended", "date_closed", "postponed"):
                 state["meta"][field] = meta.get(field)
             state["meta_key"], state["meta_rank"] = key, rank
+            state["start_ts"] = _start_ts(state["meta"])
             if state["meta"] == previous:
                 return
             now = self._clock()
@@ -600,8 +604,16 @@ class CaptureSource:
                 # prvé viazanie ostáva, konflikt sa počíta (žiaden dôkaz sa nedomýšľa).
                 state["identity_conflicts"] += 1
                 return
+            if channel == _CH_BULK and view:
+                vmap = state["v3_seen"].setdefault(opp_id, {})
+                if key > vmap.get(view, -math.inf):
+                    vmap[view] = key
             if not _newer(ev, old):
                 return                                     # starší alebo rovnocenný dôkaz: nič nemení
+        elif channel == _CH_BULK and view:
+            vmap = state["v3_seen"].setdefault(opp_id, {})
+            if key > vmap.get(view, -math.inf):
+                vmap[view] = key
         urgent = old is None or any(old[k] != ev[k] for k in _PRICE_FIELDS)
         if old is not None and (old["price"], old["enabled"]) == (ev["price"], ev["enabled"]):
             ev["changed_at"] = old["changed_at"]           # obsah sa nezmenil – zostáva čas zmeny
@@ -764,6 +776,7 @@ class CaptureSource:
             for event_id in dropped:
                 for opp in list(state["events"][event_id]["view_opps"]):
                     state["cells"].pop(opp, None)
+                    state["v3_seen"].pop(opp, None)
                 del state["events"][event_id]
                 # Tombstone drží len dovtedy, kým trh neznovuožije v novšom detaile.
                 state["tombstones"][event_id] = key
@@ -793,6 +806,7 @@ class CaptureSource:
             return self._reject("parse_error")           # telo nemá tvar ponuky vôbec
         key = started if started is not None else at
         rank = 2 if channel == _CH_V2 else 1
+        seen_view_sports: set[tuple[str, int | None]] = set()
         with self._lock:
             for match, view, tab_name, ss_id, ss_name, annual in rows:
                 match_id = _num(match.get("id"))
@@ -802,6 +816,8 @@ class CaptureSource:
                 meta["competition_id"] = meta["competition_id"] or _num(annual.get("competitionId"))
                 if meta["super_sport_id"] is None:
                     meta["super_sport_id"] = ss_id
+                if channel == _CH_BULK and view:
+                    seen_view_sports.add((view, meta["super_sport_id"]))
                 if _is_srl(meta):
                     self._filtered_srl += 1
                     continue
@@ -820,6 +836,15 @@ class CaptureSource:
                             continue
                         self._apply_cell(state, cell, started=started, captured=at,
                                          channel=channel, view=view, eid=eid)
+            if channel == _CH_BULK:
+                req_view = scope.get("match_view") if scope else None
+                if isinstance(req_view, str) and req_view:
+                    for sid in _seq(scope.get("super_sport_ids")):
+                        if type(sid) is int:
+                            seen_view_sports.add((req_view, sid))
+                for vpair in seen_view_sports:
+                    if key > self._view_last_at.get(vpair, -math.inf):
+                        self._view_last_at[vpair] = key
             if scope:
                 # Natívne deklarované počty: matchesTotalCount videných supersportov + stránkovanie.
                 # Čestný denominator pokrytia – nič sa nedopočítava, len čo server sám tvrdí.
@@ -1056,14 +1081,25 @@ class CaptureSource:
 
     def _rebuild_due(self) -> None:
         # Mimo collect() je to bezpečné: BatchBuilder porovná token aj časy pri najbližšom collect().
+        # Fáza zápasu sa mení aj plynutím času bez nového uploadu (začatý zápas -> CLOSED), preto
+        # prechod fázy kontrolujeme ešte pred preskočením čistého (`not dirty and not content`) stavu.
         now = self._clock()
         for eid, state in self._fixtures.items():
-            if not (state["dirty"] or state["content"]):
-                continue
             export = state["export"]
+            start_ts = state.get("start_ts")
+            phase_due = (
+                export is not None
+                and export.status != CLOSED
+                and start_ts is not None
+                and start_ts <= now
+                and not (state["meta"] or {}).get("postponed")
+                and export.status != _phase(state["meta"], now)[0]
+            )
+            if not (state["dirty"] or state["content"] or phase_due):
+                continue
             if state["urgent"] or export is None or state["opps"] is None:
                 reason = "change"
-            elif export.status != _phase(state["meta"], now)[0]:
+            elif phase_due or export.status != _phase(state["meta"], now)[0]:
                 reason = "phase"
             elif state["content"] and now - state["built_at"] >= _CONTENT_COALESCE_SEC:
                 reason = "content"
@@ -1182,7 +1218,7 @@ class CaptureSource:
                 if not structural:
                     rows[eid] = [0, 0, 0, None, 0, mk]  # meraná nula: žiadny použiteľný trh
                     continue
-                entries = self._fixture_scheduling(fixture, state, structural)
+                entries = self._fixture_scheduling(fixture, state, structural, now)
                 ek = len(entries)
                 due = 0
                 bulk_due = 0
@@ -1249,15 +1285,32 @@ class CaptureSource:
         state["elig_cache"] = (token, result)
         return result
 
-    def _fixture_scheduling(self, fixture: Fixture, state: dict, structural: list) -> list:
+    def _fixture_scheduling(self, fixture: Fixture, state: dict, structural: list, now: float) -> list:
         """Časovo aktuálne expirácie a MERANÁ kanálová atribúcia použiteľných trhov.
 
         Pre každý štrukturálne použiteľný trh: (expiry, bulk, v3_views, v2_views) –
-        `bulk` len keď VŠETKY spôsobilé bunky potvrdzuje bulk kanál (v2/v3), `v3_views` pohľady,
-        z ktorých posledný dôkaz prišiel v3 fetchom (meraný výnos toho fatchu), `v2_views` len
-        v2 záznamy (dôkaz prítomnosti zápasu v riadku zoznamu, NIE dôkaz v3 výnosu).
+        `bulk` len keď VŠETKY bunky potvrdzuje bulk kanál (v2/v3 alebo čerstvý posledný fetch v3 pohľadu),
+        `v3_views` pohľady, ktoré bunku skutočne dodali vo svojej poslednej odpovedi (nestratia sa len preto,
+        že medzitým prišiel novší detail), `v2_views` len v2 záznamy (NIE dôkaz v3 výnosu).
         """
         cells = state["cells"]
+        v3_seen = state["v3_seen"]
+        ss_id = (state["meta"] or {}).get("super_sport_id")
+        recent_cutoff = now - self._ttl * 2
+
+        def _opp_v3_views(opp_id: int) -> tuple[list[str], bool]:
+            seen = v3_seen.get(opp_id)
+            if not seen:
+                return [], False
+            active = []
+            recent = False
+            for vname, seen_at in seen.items():
+                if seen_at >= self._view_last_at.get((vname, ss_id), 0.0):
+                    active.append(vname)
+                    if seen_at >= recent_cutoff:
+                        recent = True
+            return active, recent
+
         entries = []
         for idx, max_age, qual in structural:
             opps = state["opps"][idx] if idx < len(state["opps"]) else ()
@@ -1265,24 +1318,32 @@ class CaptureSource:
             at, _prov = market_confirmed_at(fixture, market)
             expiry = (at + (market.max_age or max_age)) if at is not None else None
             # Trhový timestamp drží minimum VŠETKÝCH buniek vrátane zamknutých. Ak niektorú
-            # zatiaľ priniesol len detail, samotným pohľadom nemožno sľúbiť obnovu celého trhu.
-            bulk = bool(opps) and all(opp in cells and cells[opp]["channel"] in (_CH_V2, _CH_BULK) for opp in opps)
-            hits = []
-            for opp in qual:
-                ev = cells.get(opp)
-                if ev is not None:
-                    hits.append((ev["channel"], ev["view"]))
-                if ev is None or ev["channel"] not in (_CH_V2, _CH_BULK):
-                    bulk = False
+            # nepotvrdzuje aktuálny bulk kanál (v2 alebo čerstvá posledná odpoveď v3 pohľadu),
+            # samotným pohľadom nemožno sľúbiť obnovu celého trhu.
+            bulk = bool(opps)
+            if bulk:
+                for opp in opps:
+                    ev = cells.get(opp)
+                    if ev is None:
+                        bulk = False
+                        break
+                    if ev["channel"] != _CH_V2:
+                        _, has_recent_v3 = _opp_v3_views(opp)
+                        if not has_recent_v3 and not (ev["channel"] == _CH_BULK and not ev["view"]):
+                            bulk = False
+                            break
             v3: Counter[str] = Counter()
             v2: Counter[str] = Counter()
-            for ch, view in hits:
-                if not view:
-                    continue
-                if ch == _CH_BULK:
-                    v3[view] += 1
-                elif ch == _CH_V2:
-                    v2[view] += 1
+            for opp in qual:
+                ev = cells.get(opp)
+                active_v3, has_recent_v3 = _opp_v3_views(opp)
+                for vname in active_v3:
+                    v3[vname] += 1
+                if ev is not None and ev["channel"] == _CH_V2 and ev["view"]:
+                    v2[ev["view"]] += 1
+                if ev is None or (ev["channel"] != _CH_V2 and not has_recent_v3
+                                  and not (ev["channel"] == _CH_BULK and not ev["view"])):
+                    bulk = False
             denom = len(qual)
             entries.append((expiry, bulk,
                             [(view, count / denom) for view, count in v3.items()],

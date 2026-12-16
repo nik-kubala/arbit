@@ -176,7 +176,7 @@ export class ViewBook {
 // lanes: verifyFixtures (Set id, okamžitá priorita z C4), hot/boost/overlap/wanted z plánu brány.
 export function planNext({
   now, matches, views, discovery, verifyFixtureIds = new Set(), verifyTargets = new Map(),
-  plan = null, cfg = {}, notFoundIds = null,
+  plan = null, cfg = {}, notFoundIds = null, budgetRps = null,
 }) {
   // 1. discovery je splatná, keď katalóg nemáme alebo je starší než cieľ.
   const discSec = Math.max(15, num(cfg.discoverySec) ?? 60);
@@ -235,6 +235,39 @@ export function planNext({
   const viewBase = Math.max(30, num(cfg.viewSec) ?? 180);
   const discoveryFresh = !!(discovery.complete && Number.isFinite(discovery.finishedAt) && (now - discovery.finishedAt) < discSec * 2);
   const junkCadence = num(cfg.junkViewSec) ?? Math.max(views.slowFactor, 10) * viewBase;
+  const hasBudget = typeof budgetRps === 'number' && Number.isFinite(budgetRps) && budgetRps > 0;
+  // Pri aktívnom rozpočte tempa (produkčný AdaptiveRate): veľké natívne v3 pohľady (>=200 otvorených
+  // buniek/req > ~192 buniek jedného detailu) sa obnovujú v 240 s kadencii pod ohraničeným podielom
+  // rozpočtu (<=12 %), aby prvá sonda neponechávala tisíce expirovaných trhov a pritom nemohli vycicať
+  // detailný ani klasifikovaný rozpočet. Bez budgetRps ostáva prísne provenJunk správanie nezmenené.
+  const highYieldMinCells = Math.max(50, num(cfg.highYieldViewCells) ?? 200);
+  const highYieldSec = Math.max(viewBase, num(cfg.highYieldViewSec) ?? 240);
+  const highYieldShare = Math.min(0.20, Math.max(0, num(cfg.highYieldViewShare) ?? 0.12));
+  const highYieldViews = new Set();
+  if (hasBudget && schedViews && highYieldShare > 0) {
+    const hyMaxRps = budgetRps * highYieldShare;
+    const hyPool = [];
+    for (const v of views.views.values()) {
+      if (!v.declaredSports.size && !cfg.diagnosticProbe) continue;
+      if (v.state !== 'active' || v.completions <= 0 || v.openCells < highYieldMinCells) continue;
+      const sv = schedViews[v.view];
+      const v3c = Array.isArray(sv) ? num(sv[0]) ?? 0 : 0;
+      const v3d = Array.isArray(sv) ? num(sv[1]) ?? 0 : 0;
+      const v2c = Array.isArray(sv) ? num(sv[2]) ?? 0 : 0;
+      const meas = v3c * 0.6 + v3d * 3 + v2c * 0.15;
+      if (meas > 0) continue;
+      if (v.view === 'WINNER_WHOLE_MATCH' && discoveryFresh && v3c === 0) continue;
+      hyPool.push(v);
+    }
+    hyPool.sort((a, b) => (b.openCells - a.openCells) || (a.view < b.view ? -1 : 1));
+    let hyRps = 0;
+    const cost = 1 / highYieldSec;
+    for (const v of hyPool) {
+      if (hyRps + cost > hyMaxRps + 1e-9) break;
+      highYieldViews.add(v.view);
+      hyRps += cost;
+    }
+  }
   // Kanonický server multiplier (verified-only, rodiny trhov v cene; boost aj pri stale) –
   // zaisťuje overlapFactor centrálne, žiadna duplicitná tier matematika.
   const multi = id => overlapFactor(snapUse, String(id));
@@ -246,9 +279,9 @@ export function planNext({
     const m = multi(id);
     return cap(m < 1 ? Math.max(base, 1) / m : base);   // overený vysoký dopyt aj mimo tier/hot (nie surové wanted)
   };
+  let rawViewRps = 0;
   const candidates = [];
   for (const v of views.views.values()) {
-    if (!views.due(v.view, now, viewBase)) continue;
     if (!v.declaredSports.size && !cfg.diagnosticProbe) continue;
     // Výnos pohľadu sa skóruje LEN z meranej klasifikácie brány: v3 bunky/splatné kľúče sú merané
     // z reálnych v3 fetchov toho pohľadu (plná váha), v2 bunky sú slabý dôkaz prítomnosti v riadkoch
@@ -262,12 +295,17 @@ export function planNext({
     // Redundantný WINNER_WHOLE_MATCH v3/offer pri čerstvom v2/offer (ktorý už tú istú záložku obnovuje)
     // a nulovom v3 výnose: neposielaj duplicitný 3 MB pohľad.
     if (schedViews && v.view === 'WINNER_WHOLE_MATCH' && discoveryFresh && v3cells === 0) continue;
+    const isHighYieldBulk = highYieldViews.has(v.view);
     // Dokázaný junk: so signálom brány má pohľad minimálne jednu dokončenú odpoveď a meraný použiteľný
     // výnos je nula. Dopyt pokrytých zápasov ho nesmie držať v rýchlej kadencii – inak ~50 nulových
     // pohľadov spáli väčšinu rozpočtu. Taký pohľad ide do pomalej diagnostickej kadencie (>=1800 s);
     // akonáhle klasifikácia začne v pohľade rozpoznávať trhy (measured > 0), automaticky sa vráti na viewBase.
-    const provenJunk = !!(schedViews && v.completions > 0 && measured === 0);
+    const provenJunk = !!(schedViews && v.completions > 0 && measured === 0 && !isHighYieldBulk);
+    const effCadence = provenJunk ? junkCadence : views.cadence(v.view, isHighYieldBulk ? highYieldSec : viewBase);
+    if (effCadence > 0) rawViewRps += 1 / effCadence;
+    if (!views.due(v.view, now, isHighYieldBulk ? highYieldSec : viewBase)) continue;
     if (provenJunk && now - (v.refreshAt || 0) < junkCadence) continue;
+    const junkProbeDue = !!(provenJunk && now - (v.refreshAt || 0) >= junkCadence);
     // poradie z REÁLNEHO pokrytia (coveredMatches/knownTargets) váženého zdieľaným multiplierom
     // a spôsobilosťou riadkov brány (nie surovým wanted); neznámy pohľad dostane ohraničenú rezervu.
     let demand = 0;
@@ -289,7 +327,8 @@ export function planNext({
     // pohľad s measured===0 nikdy neprebije meraný pohľad. Bez signálu brány ostáva neutrálny dopyt.
     const effDemand = schedViews ? (measured > 0 ? measured * (1 + Math.min(1, demand / 20)) : 0) : demand;
     const score = effDemand + dataAge / 86400;
-    candidates.push({view: v.view, demand: effDemand, measured, v3cells, v3due, openCells: v.openCells, dataAge, cover: seen.size, score, unprobed, sportIds: [...v.declaredSports],
+    candidates.push({view: v.view, demand: effDemand, measured, v3cells, v3due, openCells: v.openCells, dataAge, cover: seen.size, score, unprobed,
+      highYieldBulk: isHighYieldBulk, junkProbeDue, sportIds: [...v.declaredSports],
       zero: v.state === 'zero', declared: v.declaredSports, known: v.knownTargets});
   }
   // Presné pokrytie čakajúceho exact: pohľad musí mať pozorované VŠETKY žiadané oppId (ak sú zadané)
@@ -314,14 +353,69 @@ export function planNext({
     // (pokým sa nenaučí jeho výnos); skúška je ohraničená tým, že prvý completion rezervu ruší.
     ((a.unprobed ? 0 : 1) - (b.unprobed ? 0 : 1)) ||
     ((b.measured > 0 ? 1 : 0) - (a.measured > 0 ? 1 : 0)) ||
+    ((b.highYieldBulk ? 1 : 0) - (a.highYieldBulk ? 1 : 0)) ||
     (b.score - a.score) || (a.view < b.view ? -1 : 1));
 
   // 3. detaily: splatné podľa veku vlastného detailu voči efektívnemu cieľu (horizont × vrstva).
-  // Všetky budúce zápasy ostávajú spôsobilé (aj jediná tabuľka); vzdialené len nesmú preplniť rozpočet.
+  // Pri známom efektívnom rozpočte (`budgetRps > 0`) držíme pracovnú množinu detailov ohraničenú
+  // kapacitou `detailRps * detailCycleSec` (< 300 s TTL), aby ďaleké zápasy (>12 h / >48 h) nehromadili
+  // desaťtisíce expirovaných detail-only trhov, ktoré udržateľné tempo nedokáže obnoviť. Všetky zápasy
+  // naďalej ostávajú objavené a čerstvo obnovované hromadnými v2/v3 pohľadmi aj cieleným C4 verify.
   const neverShare = Math.min(0.8, Math.max(0, num(cfg.neverShare) ?? 0.25));
   const bgShare = Math.min(0.8, Math.max(0, num(cfg.backgroundShare) ?? 0.15));
   const farShare = Math.min(1, Math.max(0, num(cfg.farShare) ?? 0.10));
   const targets = Array.isArray(cfg.detailTargets) && cfg.detailTargets.length ? cfg.detailTargets : DEFAULT_DETAIL_TARGETS;
+  const detailCycleSec = Math.max(60, Math.min(260, num(cfg.detailCycleSec) ?? 210));
+  let workingSet = null;
+  let detailBudget = null;
+  let detailRps = 0;
+  if (hasBudget) {
+    const discRps = 1 / discSec;
+    const cappedViewRps = Math.min(rawViewRps, budgetRps * 0.35);
+    detailRps = Math.max(0.01, budgetRps - discRps - cappedViewRps);
+    const wsCap = Math.max(1, Math.floor(detailRps * detailCycleSec));
+    const pool = [];
+    const pinned = new Set();
+    for (const m of matches.all()) {
+      if (m.srl || m.absent || (notFoundIds && notFoundIds.has(m.id))) continue;
+      const start = num(m.start);
+      const startIn = start !== null ? start - now : Infinity;
+      if (start !== null && startIn <= 0) continue;
+      const isHot = hot.has(m.id);
+      if (isHot) {
+        pinned.add(m.id);
+        continue;
+      }
+      const verified = verifiedOf(m.id);
+      const tier = tierOf(m.id);
+      const row = rowOf(m.id);
+      const eligible = !schedRows || !!row;
+      const hasDetail = Boolean(m.detailAt || gatewayRead(m.id));
+      // Hladké posuvné okno podľa štartu s 30 min hysterézou pre už čítané detaily proti kmitaniu na hrane.
+      const effStartIn = Number.isFinite(startIn) ? startIn - (hasDetail ? 1800 : 0) : Infinity;
+      const singleTableOnly = m.countTables === 1 && !(row?.dd > 0) && !(row?.mk > 0);
+      const rankGroup = verified ? 0 : (tier !== 'unmatched' ? 1 : (eligible ? (singleTableOnly ? 3 : 2) : 4));
+      pool.push({id: m.id, rankGroup, effStartIn, countTables: m.countTables ?? 0});
+    }
+    pool.sort((a, b) =>
+      (a.rankGroup - b.rankGroup) ||
+      (a.effStartIn - b.effStartIn) ||
+      (b.countTables - a.countTables) ||
+      (a.id < b.id ? -1 : 1));
+    workingSet = new Set(pinned);
+    const remaining = Math.max(0, wsCap - workingSet.size);
+    for (let i = 0; i < pool.length && i < remaining; i++) workingSet.add(pool[i].id);
+    detailBudget = {
+      rps: +detailRps.toFixed(3),
+      cap: wsCap,
+      working_set: workingSet.size,
+      deferred: Math.max(0, pool.length - Math.min(pool.length, remaining)),
+    };
+  }
+  const wsRefreshSec = Math.min(200, Math.max(60, Math.floor(detailCycleSec * 0.9)));
+  const wsPaceFloor = workingSet && workingSet.size > 0
+    ? Math.min(wsRefreshSec, Math.floor((workingSet.size / Math.max(0.01, detailRps)) * 0.85))
+    : 0;
 
   const due = [];
   for (const m of matches.all()) {
@@ -330,6 +424,7 @@ export function planNext({
     const startIn = start !== null ? start - now : Infinity;
     if (start !== null && startIn < -300) continue;
     if ((m.detailBackoffUntil || 0) > now) continue;
+    if (workingSet !== null && !workingSet.has(m.id)) continue;
     const tier = tierOf(m.id);
     const isHot = hot.has(m.id);
     const baseTarget = startIn >= 0 && startIn !== Infinity ? targetFor(startIn, targets) : FAR_TARGET_SEC;
@@ -349,6 +444,15 @@ export function planNext({
         eff = Math.min(eff, 300);
       } else {
         eff = Math.min(eff, 900);
+      }
+    }
+    // Zápas prijatý do rozpočtovej pracovnej množiny detailov sa obnovuje v rámci <300 s cyklu
+    // (aj pre 3–12 h / 12–48 h a neklasifikované detailové trhy), aby žiadny prijatý detail neexpiroval;
+    // paceFloor pri naplnenom rozpočte vyrovná 1–3 h kadenciu, aby nehladovala zvyšok pracovnej množiny.
+    if (workingSet !== null) {
+      eff = Math.min(eff, wsRefreshSec);
+      if (!isHot && !verified && !(Number.isFinite(startIn) && startIn < 3600)) {
+        eff = Math.max(eff, wsPaceFloor);
       }
     }
     eff = Math.max(15, eff);
@@ -387,6 +491,14 @@ export function planNext({
   // z riadku sa nestráca (zápas mimo katalógu stále môže mať zaznamenanú štruktúru z minulého behu).
   for (const id of wanted) {
     if (matches.get(id) || due.some(x => x.id === id) || verifyFixtureIds.has(id) || verifyTargets.has(String(id)) || (notFoundIds && notFoundIds.has(id))) continue;
+    if (workingSet !== null && !workingSet.has(id)) {
+      if (!hot.has(id) && !verifiedOf(id) && workingSet.size >= detailBudget.cap) {
+        detailBudget.deferred++;
+        continue;
+      }
+      workingSet.add(id);
+      detailBudget.working_set = workingSet.size;
+    }
     const urow = rowOf(id);
     const umk = urow ? urow.mk : 0;
     due.push({id, score: 3, baseScore: 3, cls: umk > 0 ? 1 : 0, lead: umk > 0 ? -Infinity : null, viewCovered: false,
@@ -402,7 +514,7 @@ export function planNext({
     (a.cls >= 1 ? compareActiveDetail(a, b) : ((a.lead === null ? Infinity : a.lead) - (b.lead === null ? Infinity : b.lead))) ||
     (b.score - a.score) || (a.start - b.start) || (a.id < b.id ? -1 : 1));
 
-  return {discoverJob, viewJobs: candidates, detailJobs: due,
+  return {discoverJob, viewJobs: candidates, detailJobs: due, detailBudget,
     verifyFixtureIds, shares: {neverShare, bgShare, farShare}, tierOf, hot, wanted, snapshot: snap};
 }
 
@@ -524,7 +636,7 @@ export function pickLane(avail, history, {discoveryShare = 0.2, backfillShare = 
   const viewHigh = typeof avail.viewPriority === 'boolean'
     ? avail.viewPriority
     : (avail.view && typeof avail.view === 'object'
-        ? Boolean((avail.view.verify && avail.view.verify.length > 0) || avail.view.unprobed || (avail.view.v3due > 0) || (avail.view.measured >= 5))
+        ? Boolean((avail.view.verify && avail.view.verify.length > 0) || avail.view.unprobed || (avail.view.v3due > 0) || (avail.view.measured >= 5) || avail.view.highYieldBulk)
         : Boolean(avail.view));
   const recent = history.slice(-window);
   if (recent.length >= window) {
