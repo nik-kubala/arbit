@@ -3,6 +3,7 @@
 // Bezpečnostné pravidlo: kľúč existuje výhradne v lokálnej pamäti modulu; žiadne úložisko ani auto-podávanie.
 import { h, render, clear, fmt, ico, btn, bookBadge, bookInfo, sportInfo, emptyState, skeleton } from "./core.js";
 import { lineChart } from "./charts.js";
+import { createPilotController } from "./preview_pilot.js";
 
 const V2_PREFIX = "/api/bettracker/v2";
 const TZ = "Europe/Bratislava";
@@ -716,8 +717,10 @@ function kpiCard(label, value, sub, iconName, { valueCls = "", cardCls = "" } = 
 
 export function createBetTrackerV2Controller({
   fetchFn = null,
+  metaFetchFn = null,
   onWalletChange = null,
   idleMs = DEFAULT_IDLE_MS,
+  pilotAvailable = null,
 } = {}) {
   // Kľúč vlastníka existuje VÝHRADNE v tejto uzatvorenej premennej v RAM.
   let authKey = null;
@@ -734,6 +737,20 @@ export function createBetTrackerV2Controller({
   let idleTimer = null;
   let idleDeadline = 0;
   let listenersBound = false;
+
+  const initialPilotAvailable = typeof pilotAvailable === "boolean" ? pilotAvailable : null;
+  let resolvedPilotAvailable = initialPilotAvailable;
+  let pilotMetaChecked = initialPilotAvailable !== null;
+  let pilotProbePromise = null;
+
+  const pilotCtrl = createPilotController({
+    getAuthKey: () => authKey,
+    fetchFn,
+    onChange: () => { if (mountedRoot) paint(); },
+    onAuthRejected: () => {
+      if (authKey) wipeState("Oprávnenie bolo odmietnuté. Zadaj kľúč znova.");
+    },
+  });
 
   const cache = {
     overview: null,
@@ -858,10 +875,57 @@ export function createBetTrackerV2Controller({
     idleDeadline = 0;
     unlockBusy = false;
     lockError = message || null;
+    resolvedPilotAvailable = initialPilotAvailable;
+    pilotMetaChecked = initialPilotAvailable !== null;
+    pilotProbePromise = null;
+    pilotCtrl.wipe();
     resetCache();
     if (mountedRoot) clear(mountedRoot);
     notifyLockedWallet();
     if (mountedRoot) paint();
+  }
+
+  async function ensurePilotAvailability() {
+    if (!authKey) return false;
+    if (pilotMetaChecked) return resolvedPilotAvailable === true;
+    const metaFetcher = metaFetchFn || (fetchFn ? null : globalThis.fetch);
+    if (typeof metaFetcher !== "function") {
+      pilotMetaChecked = true;
+      resolvedPilotAvailable = false;
+      return false;
+    }
+    if (!pilotProbePromise) {
+      const gen = generation;
+      pilotProbePromise = (async () => {
+        try {
+          // Verejný /api/app/meta — kľúč vlastníka sa sem nikdy neposiela.
+          const res = await metaFetcher("/api/app/meta", {
+            method: "GET",
+            cache: "no-store",
+            redirect: "error",
+            credentials: "omit",
+            headers: { Accept: "application/json" },
+          });
+          let data = null;
+          try {
+            if (res && typeof res.json === "function") data = await res.json();
+          } catch { /* ignore */ }
+          if (!authKey || gen !== generation) return false;
+          resolvedPilotAvailable = Boolean(res?.ok && data?.pilot_available === true);
+          pilotMetaChecked = true;
+          return resolvedPilotAvailable;
+        } catch {
+          if (gen === generation) {
+            resolvedPilotAvailable = false;
+            pilotMetaChecked = true;
+          }
+          return false;
+        } finally {
+          pilotProbePromise = null;
+        }
+      })();
+    }
+    return pilotProbePromise;
   }
 
   async function apiRequest(method, path, { query = null, body = undefined, token = null } = {}) {
@@ -949,12 +1013,17 @@ export function createBetTrackerV2Controller({
 
     try {
       if (view === "tracker") {
+        const pilotTask = ensurePilotAvailability().then((avail) => {
+          if (!isStale() && avail) return pilotCtrl.load({ includeAudits: true });
+          return null;
+        });
         const [ov, daily, readiness, ops, opsAttr] = await Promise.all([
           !force && skipOverview && cache.overview ? Promise.resolve(cache.overview) : apiRequest("GET", "/overview"),
           safeOptionalGet("/daily"),
           safeOptionalGet("/readiness"),
           safeOptionalGet("/operations", { query: { limit: 20 } }),
           safeOptionalGet("/attribution", { query: { limit: 20 } }),
+          pilotTask,
         ]);
         if (isStale()) return;
         cache.overview = ov;
@@ -964,11 +1033,18 @@ export function createBetTrackerV2Controller({
         if (opsAttr !== null) cache.overviewAttribution = opsAttr;
         notifyWallet(extractWalletFromOverview(ov));
       } else if (view === "bt-bankroll") {
+        const pilotTask = (force || !pilotMetaChecked || (resolvedPilotAvailable && !pilotCtrl.getStatus()))
+          ? ensurePilotAvailability().then((avail) => {
+            if (!isStale() && avail) return pilotCtrl.load({ includeAudits: false });
+            return null;
+          })
+          : Promise.resolve(null);
         const [bankroll, readiness, ov, daily] = await Promise.all([
           apiRequest("GET", "/bankroll"),
           force || !cache.readiness ? safeOptionalGet("/readiness") : Promise.resolve(cache.readiness),
           force ? safeOptionalGet("/overview") : Promise.resolve(null),
           force ? safeOptionalGet("/daily") : Promise.resolve(null),
+          pilotTask,
         ]);
         if (isStale()) return;
         cache.bankroll = bankroll;
@@ -979,11 +1055,18 @@ export function createBetTrackerV2Controller({
         }
         if (daily !== null) cache.daily = daily;
       } else if (view === "bt-actions") {
+        const pilotTask = (force || !pilotMetaChecked || (resolvedPilotAvailable && !pilotCtrl.getStatus()))
+          ? ensurePilotAvailability().then((avail) => {
+            if (!isStale() && avail) return pilotCtrl.load({ includeAudits: false });
+            return null;
+          })
+          : Promise.resolve(null);
         const [actions, readiness, ov, daily] = await Promise.all([
           apiRequest("GET", "/actions"),
           force || !cache.readiness ? safeOptionalGet("/readiness") : Promise.resolve(cache.readiness),
           force ? safeOptionalGet("/overview") : Promise.resolve(null),
           force ? safeOptionalGet("/daily") : Promise.resolve(null),
+          pilotTask,
         ]);
         if (isStale()) return;
         cache.actions = actions;
@@ -994,11 +1077,18 @@ export function createBetTrackerV2Controller({
         }
         if (daily !== null) cache.daily = daily;
       } else if (view === "bt-attribution") {
+        const pilotTask = (force || !pilotMetaChecked || (resolvedPilotAvailable && !pilotCtrl.getStatus()))
+          ? ensurePilotAvailability().then((avail) => {
+            if (!isStale() && avail) return pilotCtrl.load({ includeAudits: false });
+            return null;
+          })
+          : Promise.resolve(null);
         const [attribution, readiness, ov, daily] = await Promise.all([
           apiRequest("GET", "/attribution"),
           force || !cache.readiness ? safeOptionalGet("/readiness") : Promise.resolve(cache.readiness),
           force ? safeOptionalGet("/overview") : Promise.resolve(null),
           force ? safeOptionalGet("/daily") : Promise.resolve(null),
+          pilotTask,
         ]);
         if (isStale()) return;
         cache.attribution = attribution;
@@ -1009,11 +1099,18 @@ export function createBetTrackerV2Controller({
         }
         if (daily !== null) cache.daily = daily;
       } else if (view === "bt-statements") {
-        if (force || !cache.readiness) {
+        if (force || !cache.readiness || !pilotMetaChecked) {
+          const pilotTask = (force || !pilotMetaChecked || (resolvedPilotAvailable && !pilotCtrl.getStatus()))
+            ? ensurePilotAvailability().then((avail) => {
+              if (!isStale() && avail) return pilotCtrl.load({ includeAudits: false });
+              return null;
+            })
+            : Promise.resolve(null);
           const [readiness, ov, daily] = await Promise.all([
-            safeOptionalGet("/readiness"),
+            force || !cache.readiness ? safeOptionalGet("/readiness") : Promise.resolve(null),
             force ? safeOptionalGet("/overview") : Promise.resolve(null),
             force ? safeOptionalGet("/daily") : Promise.resolve(null),
+            pilotTask,
           ]);
           if (isStale()) return;
           if (readiness !== null) cache.readiness = readiness;
@@ -1206,6 +1303,7 @@ export function createBetTrackerV2Controller({
             `Pripravenosť: ${rdSum.labelSk}`,
             ico(readinessOpen ? "up" : "down", { size: 13 }))),
         h("div", { class: "p-bt-header-actions" },
+          resolvedPilotAvailable ? pilotCtrl.renderCompactEmergencyStop() : null,
           btn("Obnoviť", {
             icon: "refresh",
             cls: "sm ghost",
@@ -1321,7 +1419,8 @@ export function createBetTrackerV2Controller({
           }))
         : emptyState("Zatiaľ žiadne operácie", "Po zaevidovaní prvej operácie v knihe BetTrackera sa zobrazí v tomto prehľade.", "ticket"));
 
-    return h("div", { class: "p-bt-stack" }, kpis, opsSection);
+    const pilotSection = resolvedPilotAvailable ? pilotCtrl.renderSection() : null;
+    return h("div", { class: "p-bt-stack" }, kpis, opsSection, pilotSection);
   }
 
   function renderBankrollView() {
@@ -2101,6 +2200,7 @@ export function createBetTrackerV2Controller({
   }
 
   function unmount() {
+    pilotCtrl.unmountOverlays();
     if (!authKey) {
       clearIdleTimer();
       unbindGlobalListeners();
