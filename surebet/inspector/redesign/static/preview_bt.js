@@ -554,19 +554,22 @@ function extractWalletFromOverview(overview) {
   };
 }
 
-function opTitle(op) {
+function opTitle(op, attr = null) {
   if (op?.event_label) return op.event_label;
   const s = op?.snapshot;
   if (s?.home && s?.away) return `${s.home} – ${s.away}`;
   if (s?.event_name) return s.event_name;
   if (Array.isArray(s?.legs) && s.legs[0]?.event_name) return s.legs[0].event_name;
+  if (attr?.event_label) return attr.event_label;
   return op?.id || "Operácia";
 }
 
-function opStakeMinor(op) {
+function opStakeMinor(op, attr = null) {
   if (Number.isSafeInteger(op?.actual_stake_minor)) return op.actual_stake_minor;
   if (Number.isSafeInteger(op?.stake_minor)) return op.stake_minor;
   if (Number.isSafeInteger(op?.plan_stake_minor)) return op.plan_stake_minor;
+  if (Number.isSafeInteger(attr?.actual_stake_minor) && attr.actual_stake_minor > 0) return attr.actual_stake_minor;
+  if (Number.isSafeInteger(attr?.plan_stake_minor) && attr.plan_stake_minor > 0) return attr.plan_stake_minor;
   if (Array.isArray(op?.tickets) && op.tickets.length) {
     let sum = 0;
     let found = false;
@@ -580,10 +583,18 @@ function opStakeMinor(op) {
   return null;
 }
 
-function opRealizedPnl(op) {
+function opRealizedPnl(op, attr = null) {
   const st = OP_STATE_META[op?.state] || { label: op?.state || "Otvorené", tone: "", open: !op?.closed_us };
-  const cur = op?.currency || "EUR";
-  const sc = Number.isInteger(op?.scale) ? op.scale : 2;
+  const cur = op?.currency || attr?.currency || "EUR";
+  const sc = Number.isInteger(op?.scale) ? op.scale : (Number.isInteger(attr?.scale) ? attr.scale : 2);
+  if (attr && typeof attr === "object") {
+    if (attr.status === "settled" && Number.isSafeInteger(attr.final_pnl_minor)) {
+      return { text: formatMinor(attr.final_pnl_minor, sc, cur, { sign: true }), cls: pnlToneClass(attr.final_pnl_minor) };
+    }
+    if (attr.status === "unsettled") {
+      return { text: st.open ? "Otvorené" : "Nevyhodnotené", cls: "muted" };
+    }
+  }
   if (!st.open) {
     const raw = Number.isSafeInteger(op?.final_pnl_minor) ? op.final_pnl_minor
       : Number.isSafeInteger(op?.realized_pnl_minor) ? op.realized_pnl_minor
@@ -705,6 +716,7 @@ export function createBetTrackerV2Controller({
     daily: null,
     readiness: null,
     operations: null,
+    overviewAttribution: null,
     bankroll: null,
     actions: null,
     attribution: null,
@@ -793,6 +805,7 @@ export function createBetTrackerV2Controller({
     cache.daily = null;
     cache.readiness = null;
     cache.operations = null;
+    cache.overviewAttribution = null;
     cache.bankroll = null;
     cache.actions = null;
     cache.attribution = null;
@@ -908,17 +921,19 @@ export function createBetTrackerV2Controller({
 
     try {
       if (view === "tracker") {
-        const [ov, daily, readiness, ops] = await Promise.all([
+        const [ov, daily, readiness, ops, opsAttr] = await Promise.all([
           skipOverview && cache.overview ? Promise.resolve(cache.overview) : apiRequest("GET", "/overview"),
           safeOptionalGet("/daily"),
           safeOptionalGet("/readiness"),
           safeOptionalGet("/operations", { query: { limit: 20 } }),
+          safeOptionalGet("/attribution", { query: { limit: 20 } }),
         ]);
         if (!authKey || gen !== generation) return;
         cache.overview = ov;
         if (daily !== null) cache.daily = daily;
         if (readiness !== null) cache.readiness = readiness;
         if (ops !== null) cache.operations = ops;
+        if (opsAttr !== null) cache.overviewAttribution = opsAttr;
         notifyWallet(extractWalletFromOverview(ov));
       } else if (view === "bt-bankroll") {
         const [bankroll, readiness] = await Promise.all([
@@ -1209,6 +1224,14 @@ export function createBetTrackerV2Controller({
       ),
     );
 
+    const attrByOpId = new Map();
+    for (const src of [cache.attribution?.items, cache.overviewAttribution?.items]) {
+      if (!Array.isArray(src)) continue;
+      for (const it of src) {
+        if (it && typeof it.op_id === "string" && it.op_id) attrByOpId.set(it.op_id, it);
+      }
+    }
+
     const ops = Array.isArray(cache.operations?.items) ? cache.operations.items.slice(0, 15) : [];
     const opsSection = h("section", { class: "card card-pad p-bt-panel" },
       h("div", { class: "bt-card-head" },
@@ -1218,21 +1241,23 @@ export function createBetTrackerV2Controller({
       ops.length
         ? h("div", { class: "p-bt-op-list" },
           ...ops.map((op) => {
+            const attr = attrByOpId.get(op.id || op.op_id) || null;
             const st = OP_STATE_META[op.state] || { label: op.state || "Otvorené", tone: "", open: !op.closed_us };
-            const cur = op.currency || wCur;
-            const sc = Number.isInteger(op.scale) ? op.scale : wSc;
-            const stake = opStakeMinor(op);
-            const realized = opRealizedPnl(op);
-            const sport = op.snapshot?.sport ? sportInfo(op.snapshot.sport).label : "";
-            const market = op.snapshot?.canonical_market || "";
+            const cur = op.currency || attr?.currency || wCur;
+            const sc = Number.isInteger(op.scale) ? op.scale : (Number.isInteger(attr?.scale) ? attr.scale : wSc);
+            const stake = opStakeMinor(op, attr);
+            const realized = opRealizedPnl(op, attr);
+            const sportKey = op.snapshot?.sport || attr?.sport;
+            const sport = sportKey ? sportInfo(sportKey).label : "";
+            const market = op.snapshot?.canonical_market || attr?.market || "";
             const meta = [sport, market, op.created_us ? fmtUsShort(op.created_us) : ""].filter(Boolean).join(" · ");
-            return h("div", { class: "p-bt-op-row" },
+            return h("div", { class: "p-bt-op-row", "data-op-id": op.id || op.op_id || "" },
               h("div", { class: "p-bt-op-main" },
-                h("strong", { class: "p-bt-op-title" }, opTitle(op)),
+                h("strong", { class: "p-bt-op-title" }, opTitle(op, attr)),
                 meta ? h("span", { class: "muted p-bt-op-meta" }, meta) : null),
               h("span", { class: `pill ${st.tone}` }, st.label),
               h("div", { class: "p-bt-op-nums" },
-                h("span", { class: "muted p-bt-op-stake num" }, stake != null ? `Vklad ${formatMinor(stake, sc, cur)}` : "Vklad –"),
+                stake != null ? h("span", { class: "muted p-bt-op-stake num" }, `Vklad ${formatMinor(stake, sc, cur)}`) : null,
                 h("strong", { class: `num ${realized.cls}` }, realized.text)));
           }))
         : emptyState("Zatiaľ žiadne operácie", "Po zaevidovaní prvej operácie v knihe BetTrackera sa zobrazí v tomto prehľade.", "ticket"));

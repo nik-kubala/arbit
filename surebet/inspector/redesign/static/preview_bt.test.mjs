@@ -926,5 +926,107 @@ describe("DOM rendering across all 5 Pro views, statement confirm & privacy wipe
       globalThis.window = prevWin;
     }
   });
+
+  it("enriches Prehľad operations with stake and realized P/L from /attribution?limit=20", async () => {
+    const dom = createMiniDom();
+    const prevNode = globalThis.Node;
+    const prevDoc = globalThis.document;
+    const prevWin = globalThis.window;
+    globalThis.Node = dom.MiniNode;
+    globalThis.document = dom.document;
+    globalThis.window = dom.window;
+
+    try {
+      const seenUrls = [];
+      const nowUs = 1_765_800_000_000_000;
+      const mockFetch = async (url) => {
+        seenUrls.push(url);
+        if (url === "/api/bettracker/v2/overview") {
+          return jsonResponse(200, {
+            stopped: false,
+            backup_verified: true,
+            accounts: [],
+            totals_by_currency: [{ currency: "EUR", scale: 2, cash: 200000, held: 0, available: 200000 }],
+          });
+        }
+        if (url === "/api/bettracker/v2/daily") {
+          return jsonResponse(200, {
+            date: "2026-12-16",
+            placed_vs_limit: { count: 2, limit: 4, remaining: 2, exceeded: false },
+            totals_by_currency: [{ currency: "EUR", scale: 2, pnl_minor: 600, turnover_minor: 1600, roi_pct: "37.50", open_count: 1, active_exposure_minor: 1200 }],
+          });
+        }
+        if (url === "/api/bettracker/v2/readiness") {
+          return jsonResponse(200, { mode_label: "MANUAL_BACKUP_VERIFIED", new_exposure_allowed: true, checks: [], remediation_steps: [] });
+        }
+        if (url.startsWith("/api/bettracker/v2/operations")) {
+          // Raw operations rows from v2 API without aggregated stake/PnL fields
+          return jsonResponse(200, {
+            items: [
+              { id: "op-win", state: "closed", snapshot: { home: "Liverpool", away: "Everton", sport: "soccer", canonical_market: "btts" }, created_us: nowUs },
+              { id: "op-loss", state: "closed", snapshot: { home: "HC Slovan", away: "HC Košice", sport: "hockey", canonical_market: "h2h" }, created_us: nowUs - 1000 },
+              { id: "op-open", state: "all_accepted", snapshot: { home: "Slavia", away: "Sparta", sport: "soccer", canonical_market: "h2h" }, created_us: nowUs - 2000 },
+              { id: "op-unpaid", state: "fully_settled", snapshot: { home: "Arsenal", away: "Chelsea", sport: "soccer", canonical_market: "h2h" }, created_us: nowUs - 3000 },
+              { id: "op-empty", state: "abandoned", snapshot: { home: "Real", away: "Barca", sport: "soccer", canonical_market: "h2h" }, created_us: nowUs - 4000 },
+            ],
+          });
+        }
+        if (url === "/api/bettracker/v2/attribution?limit=20") {
+          return jsonResponse(200, {
+            items: [
+              { op_id: "op-win", status: "settled", currency: "EUR", scale: 2, actual_stake_minor: 1000, plan_stake_minor: null, final_pnl_minor: 1200 },
+              { op_id: "op-loss", status: "settled", currency: "EUR", scale: 2, actual_stake_minor: 600, plan_stake_minor: null, final_pnl_minor: -600 },
+              { op_id: "op-open", status: "unsettled", currency: "EUR", scale: 2, actual_stake_minor: 0, plan_stake_minor: 2500, final_pnl_minor: null },
+              { op_id: "op-unpaid", status: "unsettled", currency: "EUR", scale: 2, actual_stake_minor: 1200, plan_stake_minor: null, final_pnl_minor: null },
+            ],
+          });
+        }
+        return jsonResponse(404, { error: "not_found" });
+      };
+
+      const root = dom.document.createElement("div");
+      const ctrl = createBetTrackerV2Controller({ fetchFn: mockFetch, idleMs: 60_000 });
+      await ctrl.mount(root, "tracker");
+      const res = await ctrl.unlockWithKey(VALID_KEY);
+      assert.equal(res.ok, true);
+      assert.ok(seenUrls.includes("/api/bettracker/v2/attribution?limit=20"));
+
+      const rowById = (id) => root.find((e) => e.attrs["data-op-id"] === id);
+
+      const winRow = rowById("op-win");
+      assert.ok(winRow);
+      assert.match(winRow.textContent, /Vklad 10,00 €/);
+      assert.match(winRow.textContent, /\+12,00 €/);
+
+      const lossRow = rowById("op-loss");
+      assert.ok(lossRow);
+      assert.match(lossRow.textContent, /Vklad 6,00 €/);
+      assert.match(lossRow.textContent, /-6,00 €/);
+
+      const openRow = rowById("op-open");
+      assert.ok(openRow);
+      assert.match(openRow.textContent, /Vklad 25,00 €/);
+      assert.match(openRow.textContent, /Otvorené/);
+      assert.doesNotMatch(openRow.textContent, /0,00 €/);
+
+      const unpaidRow = rowById("op-unpaid");
+      assert.ok(unpaidRow);
+      assert.match(unpaidRow.textContent, /Vklad 12,00 €/);
+      assert.match(unpaidRow.textContent, /Nevyhodnotené/);
+      assert.doesNotMatch(unpaidRow.textContent, /0,00 €/);
+
+      const emptyRow = rowById("op-empty");
+      assert.ok(emptyRow);
+      assert.doesNotMatch(emptyRow.textContent, /Vklad –/);
+      assert.equal(emptyRow.find((e) => String(e.className || "").includes("p-bt-op-stake")), null);
+
+      ctrl.lock();
+      ctrl.unmount();
+    } finally {
+      globalThis.Node = prevNode;
+      globalThis.document = prevDoc;
+      globalThis.window = prevWin;
+    }
+  });
 });
 
