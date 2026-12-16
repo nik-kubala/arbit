@@ -360,22 +360,61 @@ def _prematch_degraded_reasons(status: dict[str, Any], *, ready: bool, now: floa
     sp_t = sports.get("tournaments") if isinstance(sports.get("tournaments"), dict) else {}
     sp_ok = _nonneg_int(sp_t.get("ok"))
     sp_fail = _nonneg_int(sp_t.get("failed"))
+    sp_pending = _nonneg_int(sp_t.get("pending"))
     if sp_fail is not None and sp_fail > 0:
         sp_total = (sp_ok or 0) + sp_fail
         if (sp_ok or 0) == 0 or (sp_fail / sp_total) >= 0.25:
             reasons.append(f"sport_tournaments_failed:{sp_fail}/{sp_total}")
+    if ready and sp_pending is not None and sp_pending > 0:
+        sp_all = (sp_ok or 0) + sp_pending + (sp_fail or 0)
+        if (sp_ok or 0) == 0 or (sp_pending / sp_all) >= 0.25:
+            reasons.append(f"sport_tournaments_pending:{sp_pending}/{sp_all}")
 
+    t_listed = _nonneg_int(tournaments.get("listed")) or 0
     t_ok = _nonneg_int(tournaments.get("fetched_ok"))
     t_fail = _nonneg_int(tournaments.get("failed"))
+    t_pending = _nonneg_int(tournaments.get("pending"))
     if t_fail is not None and t_fail > 0:
         t_total = (t_ok or 0) + t_fail
         if (t_ok or 0) == 0 or (t_fail / t_total) >= 0.25:
             reasons.append(f"tournaments_failed:{t_fail}/{t_total}")
+    if ready and t_pending is not None and t_pending > 0:
+        t_all = (t_ok or 0) + t_pending + (t_fail or 0)
+        if (t_ok or 0) == 0 or (t_pending / t_all) >= 0.25:
+            reasons.append(f"tournaments_pending:{t_pending}/{t_all}")
+
+    raw_mismatches = tournaments.get("count_mismatches")
+    if isinstance(raw_mismatches, list) and raw_mismatches:
+        incomplete_mm = 0
+        for item in raw_mismatches:
+            if not isinstance(item, dict):
+                continue
+            cls = item.get("classification")
+            decl = _nonneg_int(item.get("declared"))
+            recv = _nonneg_int(item.get("received"))
+            if cls == "incomplete" or (decl is not None and recv is not None and recv < decl):
+                incomplete_mm += 1
+        active_t = (t_ok or 0) + (t_pending or 0) + (t_fail or 0)
+        t_denom = max(1, active_t if active_t > 0 else t_listed)
+        if incomplete_mm >= max(10, 0.25 * t_denom):
+            reasons.append(f"incomplete_count_mismatches:{incomplete_mm}/{t_denom}")
 
     prematch = _nonneg_int(fixtures.get("prematch"))
     fresh = _nonneg_int(fixtures.get("fresh"))
     overdue = _nonneg_int(fixtures.get("overdue"))
+    never_fetched = _nonneg_int(fixtures.get("never_fetched"))
     max_overdue = _finite_float(fixtures.get("max_overdue_sec"))
+    sp_with_matches = _nonneg_int(sports.get("with_matches")) or 0
+    cov = status.get("coverage") if isinstance(status.get("coverage"), dict) else {}
+    eligible = _nonneg_int(cov.get("eligible"))
+    partial_denom = (min(eligible, prematch)
+                     if eligible is not None and eligible > 0 and prematch is not None
+                     else (eligible if eligible is not None and eligible > 0 else prematch))
+    if ready and prematch == 0 and (t_listed > 0 or (t_ok or 0) > 0 or (t_pending or 0) > 0 or sp_with_matches > 0):
+        reasons.append("empty_prematch_catalogue")
+    if ready and (partial_denom or 0) > 0 and never_fetched is not None:
+        if never_fetched >= 10 and (never_fetched / partial_denom) >= 0.25:
+            reasons.append(f"partial_never_fetched:{never_fetched}/{partial_denom}")
     if fresh is not None or overdue is not None:
         fresh_n = fresh or 0
         overdue_n = overdue or 0

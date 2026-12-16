@@ -238,13 +238,23 @@ def native_inputs(body, name, at):
         if not (n is not None or c or f or t):
             continue
         eligible, detailed = number(c.get("eligible")), number(c.get("with_detail"))
+        mm = t.get("count_mismatches")
+        incomplete_mm = (sum(1 for item in mm if isinstance(item, dict) and (
+            item.get("classification") == "incomplete" or (
+                (decl := number(item.get("declared"))) is not None
+                and (recv := number(item.get("received"))) is not None and recv < decl
+            )
+        )) if isinstance(mm, list) else None)
         result[mode] = {"at": at, "requests": n,
                         "bytes_per_request": body_bytes / n if n and body_bytes is not None else None,
                         "discovered": eligible,
                         "discovery_complete": c.get("discovery_complete"),
                         "discovery_done": number(t.get("fetched_ok")), "discovery_total": number(t.get("listed")),
                         "tournaments_failed": number(t.get("failed")),
+                        "tournaments_pending": number(t.get("pending")),
+                        "incomplete_mismatches": incomplete_mm,
                         "sports_ok": number(st.get("ok")), "sports_failed": number(st.get("failed")),
+                        "sports_pending": number(st.get("pending")),
                         "sports_error": bool(s.get("error")) if "error" in s else False,
                         "consecutive_failures": number(http.get("consecutive_failures")),
                         "http_terminal": bool(http.get("terminal")) if "terminal" in http else False,
@@ -275,7 +285,8 @@ def row_state(
     `"degraded"` (e.g. Fortuna PrematchEngine minor catalogue-completeness drift) normalizes to
     `"ok"` ONLY when Inspector observes positive proof of healthy ingestion and zero genuine
     degradation signals (fresh quotes active, zero expired quotes, fresh rate without errors
-    or backoff, no overdue backlog, no systemic structure failures, no health reasons).
+    or backoff, no overdue backlog, no severe partial/empty catalogue, no systemic structure
+    failures/stalls, no health reasons).
     """
     if collector_state in TERMINAL:
         return collector_state
@@ -310,6 +321,13 @@ def row_state(
     cov = coverage if isinstance(coverage, dict) else {}
     overdue = number(cov.get("overdue"))
     received = number(cov.get("received")) or 0
+    discovered = number(cov.get("discovered"))
+    first_pending = number(cov.get("first_pending"))
+    if discovered is not None and discovered > 0:
+        if received <= 0:
+            return "degraded"
+        if first_pending is not None and first_pending >= 25 and (first_pending / discovered) >= 0.25:
+            return "degraded"
     if overdue is not None and overdue > 0:
         if received <= 0 or overdue >= 25 or (overdue / received) >= 0.05:
             return "degraded"
@@ -324,15 +342,36 @@ def row_state(
             return "degraded"
         t_fail = number(native.get("tournaments_failed"))
         t_ok = number(native.get("discovery_done"))
+        t_pend = number(native.get("tournaments_pending"))
+        t_listed = number(native.get("discovery_total"))
+        if discovered is not None and discovered == 0 and (
+            (t_listed or 0) > 0 or (t_ok or 0) > 0 or (t_pend or 0) > 0
+        ):
+            return "degraded"
         if t_fail is not None and t_fail > 0:
             t_total = (t_ok or 0) + t_fail
             if (t_ok or 0) == 0 or (t_fail / t_total) >= 0.25:
                 return "degraded"
+        if t_pend is not None and t_pend > 0:
+            t_all = (t_ok or 0) + t_pend + (t_fail or 0)
+            if (t_ok or 0) == 0 or (t_pend / t_all) >= 0.25:
+                return "degraded"
+        inc_mm = number(native.get("incomplete_mismatches"))
+        if inc_mm is not None and inc_mm > 0:
+            active_t = (t_ok or 0) + (t_pend or 0) + (t_fail or 0)
+            t_denom = max(1, active_t if active_t > 0 else (t_listed or 0))
+            if inc_mm >= max(10, 0.25 * t_denom):
+                return "degraded"
         sp_fail = number(native.get("sports_failed"))
         sp_ok = number(native.get("sports_ok"))
+        sp_pend = number(native.get("sports_pending"))
         if sp_fail is not None and sp_fail > 0:
             sp_total = (sp_ok or 0) + sp_fail
             if (sp_ok or 0) == 0 or (sp_fail / sp_total) >= 0.25:
+                return "degraded"
+        if sp_pend is not None and sp_pend > 0:
+            sp_all = (sp_ok or 0) + sp_pend + (sp_fail or 0)
+            if (sp_ok or 0) == 0 or (sp_pend / sp_all) >= 0.25:
                 return "degraded"
     return "ok"
 

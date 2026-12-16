@@ -128,8 +128,12 @@ def test_row_state_and_native_inputs():
                         },
                         "coverage": {"eligible": 1847, "with_detail": 1846, "discovery_complete": False},
                         "fixtures": {"overdue": 1},
-                        "tournaments": {"listed": 400, "fetched_ok": 399, "failed": 1},
-                        "sports": {"error": None, "tournaments": {"ok": 25, "failed": 0}},
+                        "tournaments": {"listed": 400, "fetched_ok": 398, "failed": 1, "pending": 1,
+                                        "count_mismatches": [
+                                            {"tournament": "t1", "declared": 5, "received": 4, "classification": "incomplete"},
+                                            {"tournament": "t2", "declared": 5, "received": 6, "classification": "flagged"},
+                                        ]},
+                        "sports": {"error": None, "tournaments": {"ok": 24, "failed": 0, "pending": 1}},
                     },
                 },
             },
@@ -137,8 +141,9 @@ def test_row_state_and_native_inputs():
     }
     ni = native_inputs(body, "fortuna", now - 5.0)["prematch"]
     assert ni["requests"] == 5000 and ni["overdue"] == 1
-    assert (ni["discovery_done"], ni["tournaments_failed"]) == (399, 1)
-    assert (ni["sports_ok"], ni["sports_failed"], ni["sports_error"]) == (25, 0, False)
+    assert (ni["discovery_done"], ni["tournaments_failed"], ni["tournaments_pending"]) == (398, 1, 1)
+    assert ni["incomplete_mismatches"] == 1
+    assert (ni["sports_ok"], ni["sports_failed"], ni["sports_pending"], ni["sports_error"]) == (24, 0, 1, False)
     assert (ni["consecutive_failures"], ni["http_terminal"], ni["http_paused_until"]) == (0, False, None)
     # prázdna dráha bez requests/coverage/fixtures/tournaments sa naďalej preskočí
     assert native_inputs({"bookmakers": {"fortuna": {"adapter": {"prematch": {"http": {"adaptive_rate": {}}}}}}},
@@ -148,12 +153,13 @@ def test_row_state_and_native_inputs():
         "selection": {"fresh": 263_601, "expired": 0, "unknown": 0},
         "market": {"fresh": 115_043, "expired": 0, "unknown": 4},
     }
-    healthy_cov = {"received": 1847, "overdue": 1}
+    healthy_cov = {"received": 1847, "discovered": 1852, "first_pending": 5, "overdue": 1}
     healthy_rate = {"stale": False, "observed_rps": 15.375, "error_rate": 0.0, "backoff_until": None}
     kw = dict(available=True, usable=True, v_reasons=(), collector_state=None,
               freshness=healthy_freshness, coverage=healthy_cov, rate=healthy_rate, native=ni, now=now)
 
-    # 1. Zdravá FortunaSK s drobným posunom katalógu (0 expirovaných, 15.38 rps, 115k trhov) -> ok.
+    # 1. Zdravá FortunaSK s drobným posunom katalógu (0 expirovaných, 15.38 rps, 115k trhov,
+    #    5 first_pending, 1 pending/failed turnaj, 1 incomplete mismatch) -> ok.
     assert row_state("degraded", **kw) == "ok"
     # 2. Skutočná expirácia výberov alebo trhov -> degraded ostáva.
     assert row_state("degraded", **{**kw, "freshness": {**healthy_freshness,
@@ -172,16 +178,22 @@ def test_row_state_and_native_inputs():
     assert row_state("degraded", **{**kw, "rate": {**healthy_rate, "error_rate": 0.05}}) == "degraded"
     assert row_state("degraded", **{**kw, "rate": {**healthy_rate, "backoff_until": now + 30.0}}) == "degraded"
     assert row_state("degraded", **{**kw, "rate": {**healthy_rate, "backoff_until": now - 1.0}}) == "ok"
-    # 5. Skutočný backlog po lehote (>= 25 alebo >= 5 %) -> degraded ostáva.
+    # 5. Skutočný backlog po lehote (>= 25 alebo >= 5 %) a prázdny/čiastočný katalóg -> degraded ostáva.
     assert row_state("degraded", **{**kw, "coverage": {"received": 1847, "overdue": 25}}) == "degraded"
     assert row_state("degraded", **{**kw, "coverage": {"received": 50, "overdue": 3}}) == "degraded"
-    # 6. Natívne HTTP/štruktúrne zlyhania -> degraded ostáva.
+    assert row_state("degraded", **{**kw, "coverage": {"received": 0, "discovered": 1847, "first_pending": 0, "overdue": 0}}) == "degraded"
+    assert row_state("degraded", **{**kw, "coverage": {"received": 1847, "discovered": 0, "first_pending": 0, "overdue": 0}}) == "degraded"
+    assert row_state("degraded", **{**kw, "coverage": {"received": 500, "discovered": 2000, "first_pending": 1500, "overdue": 0}}) == "degraded"
+    # 6. Natívne HTTP/štruktúrne zlyhania, zaseknuté pending objavovanie a systémové mismatches -> degraded ostáva.
     assert row_state("degraded", **{**kw, "native": {**ni, "http_terminal": True}}) == "degraded"
     assert row_state("degraded", **{**kw, "native": {**ni, "sports_error": True}}) == "degraded"
     assert row_state("degraded", **{**kw, "native": {**ni, "http_paused_until": now + 10.0}}) == "degraded"
     assert row_state("degraded", **{**kw, "native": {**ni, "consecutive_failures": 5}}) == "degraded"
     assert row_state("degraded", **{**kw, "native": {**ni, "discovery_done": 300, "tournaments_failed": 100}}) == "degraded"
+    assert row_state("degraded", **{**kw, "native": {**ni, "discovery_done": 0, "tournaments_pending": 374, "tournaments_failed": 0}}) == "degraded"
+    assert row_state("degraded", **{**kw, "native": {**ni, "incomplete_mismatches": 120}}) == "degraded"
     assert row_state("degraded", **{**kw, "native": {**ni, "sports_ok": 5, "sports_failed": 5}}) == "degraded"
+    assert row_state("degraded", **{**kw, "native": {**ni, "sports_ok": 0, "sports_pending": 25, "sports_failed": 0}}) == "degraded"
     # 7. Nepoužiteľný / nedostupný prúd / dôvody zdravia -> degraded ostáva.
     assert row_state("degraded", **{**kw, "available": False}) == "degraded"
     assert row_state("degraded", **{**kw, "usable": False}) == "degraded"
@@ -228,7 +240,11 @@ def test_hub_ops_quality_row_fortuna_degraded_reconciliation():
     with TemporaryDirectory() as tmp:
         status_path = Path(tmp) / "fortuna_status.json"
 
-        def write_status(*, overdue=1, failed_t=1, err_rate=0.0):
+        def write_status(*, overdue=1, failed_t=1, pending_t=0, err_rate=0.0,
+                         eligible=1847, with_detail=1846, incomplete_mm=0):
+            mm = [{"tournament": f"t{i}", "declared": 5, "received": 0, "classification": "incomplete"}
+                  for i in range(incomplete_mm)]
+            fetched_ok = max(0, 400 - failed_t - pending_t)
             status_path.write_text(json.dumps({
                 "updated": clock() - 2.0,
                 "bookmakers": {
@@ -251,10 +267,11 @@ def test_hub_ops_quality_row_fortuna_degraded_reconciliation():
                                         "backoff_until": None,
                                     },
                                 },
-                                "coverage": {"eligible": 1847, "with_detail": 1846, "discovery_complete": False},
+                                "coverage": {"eligible": eligible, "with_detail": with_detail, "discovery_complete": False},
                                 "fixtures": {"overdue": overdue},
-                                "tournaments": {"listed": 400, "fetched_ok": 400 - failed_t, "failed": failed_t},
-                                "sports": {"error": None, "tournaments": {"ok": 25, "failed": 0}},
+                                "tournaments": {"listed": 400, "fetched_ok": fetched_ok, "failed": failed_t,
+                                                "pending": pending_t, "count_mismatches": mm},
+                                "sports": {"error": None, "tournaments": {"ok": 25, "failed": 0, "pending": 0}},
                             },
                         },
                     },
@@ -281,6 +298,27 @@ def test_hub_ops_quality_row_fortuna_degraded_reconciliation():
             ops.poll_once()
             row_od = next(r for r in hub.ops_view()["quality"]["rows"] if r["bookmaker"] == "FortunaSK")
             assert row_od["state"] == "degraded" and row_od["coverage"]["overdue"] == 3, row_od
+
+            # 2b. Závažný čiastočný výpadok detailov (75 % first_pending = 1500/2000) -> ostáva degraded!
+            write_status(overdue=0, eligible=2000, with_detail=500)
+            ops.poll_once()
+            row_part = next(r for r in hub.ops_view()["quality"]["rows"] if r["bookmaker"] == "FortunaSK")
+            assert row_part["state"] == "degraded" and row_part["coverage"]["first_pending"] == 1500, row_part
+
+            # 2c. Prázdny katalóg (eligible=0 pri listed=400, aj kým staré kurzy neexpirovali),
+            #     zaseknuté objavovanie štruktúry (pending=400, fetched_ok=0) a systémové count_mismatches -> ostáva degraded!
+            write_status(overdue=0, failed_t=0, pending_t=0, eligible=0, with_detail=0, incomplete_mm=0)
+            ops.poll_once()
+            row_empty = next(r for r in hub.ops_view()["quality"]["rows"] if r["bookmaker"] == "FortunaSK")
+            assert row_empty["state"] == "degraded" and row_empty["coverage"]["discovered"] == 0, row_empty
+            write_status(overdue=0, failed_t=0, pending_t=400)
+            ops.poll_once()
+            row_pend = next(r for r in hub.ops_view()["quality"]["rows"] if r["bookmaker"] == "FortunaSK")
+            assert row_pend["state"] == "degraded", row_pend
+            write_status(overdue=0, failed_t=0, pending_t=0, incomplete_mm=120)
+            ops.poll_once()
+            row_mm = next(r for r in hub.ops_view()["quality"]["rows"] if r["bookmaker"] == "FortunaSK")
+            assert row_mm["state"] == "degraded", row_mm
 
             # 3. Skutočná expirácia kurzov (vek > 300 s) pri rovnakom v.state="degraded" -> ostáva degraded!
             now[0] = t0 + 350.0
