@@ -395,8 +395,10 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
                 row_title = _norm_text(row.get_attribute("title"))
                 row_mkt_attr = _norm_ci(row.get_attribute("data-market") or row.get_attribute("data-market-name"))
                 heading = _norm_ci(_first_element_text(row, self._selectors.market_heading_subselectors))
-                if market_id and row_title and f"Bet ID: {market_id}" not in row_title:
-                    continue
+                if market_id and row_title:
+                    bet_id_re = re.compile(rf"\bBet ID:\s*{re.escape(market_id)}(?![A-Za-z0-9_-])")
+                    if bet_id_re.search(row_title) is None:
+                        continue
                 market_ok = False
                 if not target_mkt:
                     market_ok = True

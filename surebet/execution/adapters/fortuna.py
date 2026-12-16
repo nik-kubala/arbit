@@ -324,12 +324,11 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
             return True
 
         box = el.bounding_box()
-        if box is None:
-            return True
-        if box.width <= 1.0 or box.height <= 1.0:
-            return True
-        if box.x + box.width <= 0.0 or box.y + box.height <= 0.0:
-            return True
+        if box is not None:
+            if box.width <= 1.0 or box.height <= 1.0:
+                return True
+            if box.x + box.width <= 0.0 or box.y + box.height <= 0.0:
+                return True
 
         # Real Playwright Locator: read-only ancestor & viewport clipping inspection.
         locator = getattr(el, "_locator", None)

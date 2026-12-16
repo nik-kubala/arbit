@@ -83,6 +83,7 @@ from surebet.execution.adapters import (
     get_execution_adapter,
 )
 from surebet.execution.audit import AuditRecorder, read_attempt
+from surebet.execution.readers.models import AccessGateKind
 
 
 def _make_solid_png(width: int = 80, height: int = 60, rgb: tuple[int, int, int] = (240, 240, 240)) -> bytes:
@@ -930,6 +931,26 @@ class TestSessionHealth(unittest.TestCase):
         self.assertTrue(r_f_in.healthy)
         self.assertTrue(r_f_in.logged_in)
         self.assertEqual(r_f_in.status, SessionHealthStatus.LOGGED_IN)
+        self.assertEqual(r_f_in.gate, AccessGateKind.NONE)
+
+        # 1a-bis. Dormant 0x0 password input that triggers waf.py gate.blocked -> gate MUST reset to AccessGateKind.NONE!
+        pw_zero = FakeElement(text="", visible=True, bbox=BoundingBox(0.0, 0.0, 0.0, 0.0))
+        drv_f_dormant_gate = FakeDriver(
+            url="https://www.ifortuna.sk/stavkovanie/futbal/match-1",
+            elements={
+                "body": [FakeElement(text="Slovan - Trnava\nPonuka\nTiket je prázdny")],
+                'input[type="password"]': [pw_zero],
+                'main input[type="password"]': [pw_zero],
+                "div#my-account-app": [FakeElement(text="Môj účet 42,50 €", attrs={"class": "account-ready"})],
+                'div#uwpLoginTimeCounter[aria-label="Trvanie relácie"]': [FakeElement(text="00:14:22")],
+            },
+        )
+        r_f_dormant = FortunaSKAdapter(drv_f_dormant_gate).check_session_health(observed_at=1000.0)
+        self.assertTrue(r_f_dormant.healthy)
+        self.assertTrue(r_f_dormant.logged_in)
+        self.assertEqual(r_f_dormant.status, SessionHealthStatus.LOGGED_IN)
+        self.assertEqual(r_f_dormant.gate, AccessGateKind.NONE)
+        self.assertEqual(r_f_dormant.to_dict()["gate"], "none")
 
         # 1b. Regression: VISIBLE <input type="password"> MUST fail closed as LOGGED_OUT even when
         #     div#my-account-app and #uwpLoginTimeCounter are still mounted behind it and #login-btn is absent!
@@ -2033,6 +2054,57 @@ class TestAgReviewHardeningRegressions(unittest.TestCase):
                 r = FortunaSKAdapter(drv).check_session_health(observed_at=1000.0)
                 self.assertTrue(r.healthy)
                 self.assertEqual(r.status, SessionHealthStatus.LOGGED_IN)
+                self.assertEqual(r.gate, AccessGateKind.NONE)
+
+        # Conservative box=None handling: visible password input whose bounding_box() returns None
+        # without any hidden/dormant attribute/style MUST fail closed as LOGGED_OUT!
+        pw_none_box = FakeElement(text="", visible=True)
+        pw_none_box.bbox = None  # type: ignore[assignment]
+        drv_none_box = FakeDriver(
+            url="https://www.ifortuna.sk/stavkovanie/futbal/match-1",
+            elements={
+                "body": [FakeElement(text="Slovan - Trnava")],
+                'input[type="password"]': [pw_none_box],
+                'main input[type="password"]': [pw_none_box],
+                "div#my-account-app": [FakeElement(text="Môj účet 42,50 €", attrs={"class": "account-ready"})],
+            },
+        )
+        r_none_box = FortunaSKAdapter(drv_none_box).check_session_health(observed_at=1000.0)
+        self.assertFalse(r_none_box.healthy)
+        self.assertEqual(r_none_box.status, SessionHealthStatus.LOGGED_OUT)
+
+        # NikeSK Bet ID word-boundary regex: market_id="555" must NOT falsely match "Bet ID: 5550".
+        box_wrong = FakeElement(
+            text="Trnava\n1.95",
+            attrs={"data-atid": "n1-bet-box"},
+            children={".bet-left": [FakeElement(text="Trnava")]},
+        )
+        box_right = FakeElement(
+            text="Trnava\n2.05",
+            attrs={"data-atid": "n1-bet-box"},
+            children={".bet-left": [FakeElement(text="Trnava")]},
+        )
+        drv_bet_id = FakeDriver(
+            url="https://www.nike.sk/tipovanie/futbal/slovan-trnava",
+            elements={
+                '[data-game-state="PREMATCH"]': [
+                    FakeElement(
+                        text="Zápas | Trnava 1.95",
+                        attrs={"data-game-state": "PREMATCH", "title": "Zápas | Bet ID: 5550"},
+                        children={'a[data-atid="n1-bet-box"]': [box_wrong]},
+                    ),
+                    FakeElement(
+                        text="Zápas | Trnava 2.05",
+                        attrs={"data-game-state": "PREMATCH", "title": "Zápas | Bet ID: 555"},
+                        children={'a[data-atid="n1-bet-box"]': [box_right]},
+                    ),
+                ]
+            },
+        )
+        _sel_bid, cands_bid = NikeSKAdapter(drv_bet_id)._find_selection_candidates(
+            market="Zápas", selection="Trnava", market_id="555"
+        )
+        self.assertEqual(cands_bid, [box_right])
 
         # Dormant + genuine visible interactive password input together -> STILL fails closed LOGGED_OUT!
         drv_mixed_pw = FakeDriver(
@@ -2237,6 +2309,141 @@ class TestAgReviewHardeningRegressions(unittest.TestCase):
         nav = cdp_drv.goto("https://www.ifortuna.sk/match/1")
         self.assertEqual(nav.status, 200)
         self.assertEqual(nav.redirect_chain, ())
+
+    def test_p0_a_p1_a_audit_attempt_session_5a345aa2_signature_redacts_marks_and_sets_ts(self) -> None:
+        # Matches AG-PILOT-CORE commit 5a345aa2 AuditAttemptSession.record_step() signature:
+        # accepts before_png, after_png, marked_png, dom_html, before_screenshot, after_screenshot,
+        # marked_screenshot, dom_snapshot, ts, meta — and NO mark_click!
+        with tempfile.TemporaryDirectory() as tmp:
+            attempt_dir = Path(tmp) / "attempt_5a345aa2"
+            attempt_dir.mkdir(mode=0o700)
+            started_ts = 1700000000.0
+            tick = {"t": started_ts}
+
+            def _mono_clock() -> float:
+                tick["t"] += 0.25
+                return tick["t"]
+
+            class FakeAuditAttemptSession5a345aa2:
+                def __init__(self, root: Path) -> None:
+                    self.attempt_dir = root
+                    self.started_at = started_ts
+                    self.step_count = 0
+                    self.steps: list[dict[str, Any]] = []
+
+                def save_screenshot(self, *, step_seq: int, action: str, phase: str, png_bytes: bytes) -> str:
+                    fname = f"{step_seq:03d}_{action}_{phase}.png"
+                    (self.attempt_dir / fname).write_bytes(png_bytes)
+                    return fname
+
+                def record_step(
+                    self,
+                    *,
+                    state: str,
+                    action: str,
+                    bookmaker: Optional[str] = None,
+                    leg: Optional[str] = None,
+                    selector: Optional[str] = None,
+                    click_xy: Optional[dict[str, int]] = None,
+                    outcome: Optional[str] = None,
+                    error_code: Optional[str] = None,
+                    error: Optional[str] = None,
+                    before_screenshot: Optional[str] = None,
+                    after_screenshot: Optional[str] = None,
+                    marked_screenshot: Optional[str] = None,
+                    dom_snapshot: Optional[str] = None,
+                    before_png: Optional[bytes] = None,
+                    after_png: Optional[bytes] = None,
+                    marked_png: Optional[bytes] = None,
+                    dom_html: Optional[str] = None,
+                    meta: Optional[dict[str, Any]] = None,
+                    ts: Optional[float] = None,
+                ) -> int:
+                    self.step_count += 1
+                    elapsed_ms = int(round((ts - self.started_at) * 1000)) if ts is not None else 0
+                    # Deliberately do NOT sanitize dom_html here (like pilot-core 5a345aa2) to prove
+                    # adapter takes is_filename_session AND defense-in-depth redacts before disk write!
+                    if dom_html is not None and dom_snapshot is None:
+                        raw_name = f"{self.step_count:03d}_{action}_raw_dom.html"
+                        (self.attempt_dir / raw_name).write_text(dom_html, encoding="utf-8")
+                        dom_snapshot = raw_name
+                    self.steps.append(
+                        {
+                            "step_seq": self.step_count,
+                            "state": state,
+                            "action": action,
+                            "bookmaker": bookmaker,
+                            "leg": leg,
+                            "selector": selector,
+                            "click_xy": click_xy,
+                            "outcome": outcome,
+                            "error_code": error_code,
+                            "error": error,
+                            "before_screenshot": before_screenshot,
+                            "after_screenshot": after_screenshot,
+                            "marked_screenshot": marked_screenshot,
+                            "dom_snapshot": dom_snapshot,
+                            "before_png": before_png,
+                            "after_png": after_png,
+                            "marked_png": marked_png,
+                            "dom_html": dom_html,
+                            "meta": meta,
+                            "ts": ts,
+                            "elapsed_ms": elapsed_ms,
+                        }
+                    )
+                    return self.step_count
+
+            session = FakeAuditAttemptSession5a345aa2(attempt_dir)
+            drv, state = _build_fortuna_match_driver(odds="2.15")
+            state["betslip_wrapper"].html = (
+                '<aside data-test="betslip" data-auth="AuthSec777">'
+                '<input type="text" data-test="login-password-input" value="SuperSecretPwd999">'
+                '<input type="text" autocomplete="current-password" value="CurrPwd888">'
+                "</aside>"
+            )
+            adapter = FortunaSKAdapter(drv, audit=session, clock=_mono_clock, poll_interval_s=0.01)
+            prep = adapter.prepare_leg(
+                "https://www.ifortuna.sk/match/1",
+                "Zápas",
+                "Slovan",
+                5,
+                Decimal("2.10"),
+                selection_id="ufo:opt:m1-k1-1",
+                leg="LEG1",
+            )
+            self.assertTrue(prep.ready)
+            halt = adapter.submit_leg(prep, dry_run=True, leg="LEG1")
+            self.assertEqual(halt.status, AdapterSubmitStatus.DRY_RUN_HALT)
+
+            halt_steps = [s for s in session.steps if s["action"] == "dry_run_halt"]
+            self.assertEqual(len(halt_steps), 1)
+            hs = halt_steps[0]
+
+            # (a) Zero plaintext secret leaks on disk (0600 sanitized DOM files only!).
+            dom_files = list(attempt_dir.glob("*_dom.html"))
+            self.assertGreater(len(dom_files), 0)
+            for df in dom_files:
+                self.assertEqual(stat.S_IMODE(os.lstat(df).st_mode), 0o600)
+                txt = df.read_text(encoding="utf-8")
+                for secret in ("SuperSecretPwd999", "CurrPwd888", "AuthSec777"):
+                    self.assertNotIn(secret, txt)
+            halt_dom_txt = (attempt_dir / hs["dom_snapshot"]).read_text(encoding="utf-8")
+            self.assertIn("<REDACTED>", halt_dom_txt)
+
+            # (b) marked_screenshot generated via render_click_marker_png (not raw before_png bypass!).
+            self.assertIsNotNone(hs["before_screenshot"])
+            self.assertIsNotNone(hs["marked_screenshot"])
+            self.assertIsNone(hs["before_png"])
+            self.assertIsNone(hs["dom_html"])
+            self.assertNotEqual(
+                (attempt_dir / hs["before_screenshot"]).read_bytes(),
+                (attempt_dir / hs["marked_screenshot"]).read_bytes(),
+            )
+
+            # (c) Monotonic ts passed -> elapsed_ms > 0 on every recorded step.
+            self.assertTrue(all(isinstance(s["ts"], float) and s["elapsed_ms"] > 0 for s in session.steps))
+            self.assertGreater(hs["elapsed_ms"], session.steps[0]["elapsed_ms"])
 
 
 if __name__ == "__main__":

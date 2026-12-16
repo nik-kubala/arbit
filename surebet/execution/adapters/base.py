@@ -1639,6 +1639,14 @@ class BaseBrowserExecutionAdapter:
 
         eff_mark = bool(mark_click and click_dict is not None)
         marker_source = "before" if before_screenshot is not None else "after"
+        step_ts = self._now()
+
+        sanitized_dom: Optional[str] = None
+        dom_truncated = False
+        if dom_snapshot is not None:
+            from ..audit import sanitize_dom_html
+
+            sanitized_dom, dom_truncated = sanitize_dom_html(dom_snapshot)
 
         candidate_kwargs: dict[str, Any] = {
             "bookmaker": self._bookmaker,
@@ -1659,14 +1667,16 @@ class BaseBrowserExecutionAdapter:
             "error": error,
             "before_png": before_screenshot,
             "after_png": after_screenshot,
-            "dom_html": dom_snapshot,
+            "dom_html": sanitized_dom,
             "mark_click": eff_mark,
             "marker_source": marker_source,
             "meta": dict(meta) if meta else None,
+            "ts": step_ts,
         }
 
         # Filter cleanly against exact AuditRecorder.record_step signature,
-        # AG-PILOT-CORE's duck-typed AuditAttemptSession (save_screenshot / filename-based),
+        # AG-PILOT-CORE's duck-typed AuditAttemptSession (save_screenshot / filename-based,
+        # including 5a345aa2 which accepts before_png/dom_html/ts without mark_click),
         # or custom unit-test stubs.
         try:
             sig = inspect.signature(record_fn)
@@ -1678,11 +1688,13 @@ class BaseBrowserExecutionAdapter:
 
         save_screenshot_fn = getattr(target_audit, "save_screenshot", None)
         save_dom_fn = getattr(target_audit, "save_dom_snapshot", None)
-        accepts_raw_png = ("before_png" in params) or ("after_png" in params)
-        is_filename_session = (callable(save_screenshot_fn) or callable(save_dom_fn)) and not accepts_raw_png
+        is_native_audit_recorder = ("before_png" in params) and ("mark_click" in params)
+        is_filename_session = (
+            callable(save_screenshot_fn) or callable(save_dom_fn)
+        ) and not is_native_audit_recorder
 
         if is_filename_session:
-            from ..audit import render_click_marker_png, sanitize_audit_meta, sanitize_dom_html
+            from ..audit import render_click_marker_png, sanitize_audit_meta
 
             raw_count = getattr(target_audit, "step_count", None)
             next_seq = (
@@ -1695,7 +1707,6 @@ class BaseBrowserExecutionAdapter:
             after_name: Optional[str] = None
             marked_name: Optional[str] = None
             dom_name: Optional[str] = None
-            dom_truncated = False
 
             if before_screenshot is not None and callable(save_screenshot_fn):
                 before_name = _call_session_save_screenshot(
@@ -1724,23 +1735,22 @@ class BaseBrowserExecutionAdapter:
                         phase="marked",
                         png_bytes=marked_bytes,
                     )
-            if dom_snapshot is not None:
-                clean_dom, dom_truncated = sanitize_dom_html(dom_snapshot)
+            if sanitized_dom is not None:
                 if callable(save_dom_fn):
                     dom_name = _call_session_save_dom(
                         save_dom_fn,
                         step_seq=next_seq,
                         action=action,
-                        clean_dom=clean_dom,
+                        clean_dom=sanitized_dom,
                     )
                 else:
                     attempt_dir = getattr(target_audit, "attempt_dir", None)
                     if attempt_dir is not None:
                         safe_act = re.sub(r"[^A-Za-z0-9_-]+", "_", str(action or "step")).strip("_") or "step"
                         dom_filename = f"{next_seq:03d}_{safe_act}_dom.html"
-                        dom_name = _write_dom_snapshot_0600(Path(attempt_dir), dom_filename, clean_dom)
+                        dom_name = _write_dom_snapshot_0600(Path(attempt_dir), dom_filename, sanitized_dom)
                     else:
-                        dom_name = clean_dom
+                        dom_name = sanitized_dom
 
             meta_payload: dict[str, Any] = dict(meta) if meta else {}
             if dom_truncated:
@@ -1769,7 +1779,7 @@ class BaseBrowserExecutionAdapter:
                 "marked_screenshot": marked_name,
                 "dom_snapshot": dom_name,
                 "meta": sanitized_meta,
-                "ts": self._now(),
+                "ts": step_ts,
             }
             if has_varkw:
                 call_kwargs = session_kwargs
@@ -1784,12 +1794,7 @@ class BaseBrowserExecutionAdapter:
             if "after_screenshot" in params and "after_png" not in params:
                 call_kwargs["after_screenshot"] = after_screenshot
             if "dom_snapshot" in params and "dom_html" not in params:
-                if dom_snapshot is not None:
-                    from ..audit import sanitize_dom_html
-
-                    call_kwargs["dom_snapshot"] = sanitize_dom_html(dom_snapshot)[0]
-                else:
-                    call_kwargs["dom_snapshot"] = None
+                call_kwargs["dom_snapshot"] = sanitized_dom
 
         res = record_fn(**call_kwargs)
         if isinstance(res, int):
@@ -1958,8 +1963,11 @@ class BaseBrowserExecutionAdapter:
         detail = ""
         resolved = False
 
+        ignored_dormant_pw_gate = bool(gate.blocked and self._should_ignore_dormant_password_gate(gate))
+        effective_gate = AccessGateKind.NONE if ignored_dormant_pw_gate else gate.kind
+
         # 1. Hard access gates (Cloudflare/WAF/CAPTCHA/login wall/HTTP 401/403/407/429/etc.)
-        if gate.blocked and not self._should_ignore_dormant_password_gate(gate):
+        if gate.blocked and not ignored_dormant_pw_gate:
             resolved = True
             detail = f"{gate.kind.value}:{gate.reason}"
             if gate.kind in (AccessGateKind.LOGIN_REQUIRED, AccessGateKind.HTTP_REDIRECT_302):
@@ -2075,7 +2083,7 @@ class BaseBrowserExecutionAdapter:
                     "logged_in": logged_in,
                     "status": status.value,
                     "anomaly_code": anomaly.value,
-                    "gate_kind": gate.kind.value,
+                    "gate_kind": effective_gate.value,
                     "balance_minor": balance_minor,
                 },
             )
@@ -2091,7 +2099,7 @@ class BaseBrowserExecutionAdapter:
             balance_text=balance_text,
             currency="EUR",
             checked_at=now,
-            gate=gate.kind,
+            gate=effective_gate,
             anomaly_code=anomaly,
             detail=detail,
             page_url=page_url,
