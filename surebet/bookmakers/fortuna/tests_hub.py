@@ -125,14 +125,15 @@ def test_golden_detail_reaches_remote_store_in_full() -> None:
     events, report = wire.export_events(live=False, now=clock())
     assert len(events) == 1, report.as_dict()
     assert report.markets == feed.GOLDEN_MARKETS
-    # 63 trhov má doložený význam (1X2, polčasy 1./2., dvojtip a bez remízy aj polčasové, BTTS, počty gólov,
+    # 78 trhov má doložený význam (1X2, polčasy 1./2., dvojtip a bez remízy aj polčasové, BTTS, počty gólov,
     # polčasové handicapy a tímové góly, európske handicapy vrátane polčasov, multigóly/presné góly,
-    # víťazný náskok a kombinované trhy: výsledok×góly, polčas/zápas, výsledok×BTTS a polčasové kombinácie);
-    # všetky exportuje (intervalové trhy s jedným kľúčom sa zlúčia do jedného kľúča). Tímové trhy sa
-    # NEzaradia: syntetický zápas má iné mená tímov než telo detailu (Turecko – Belgicko).
+    # víťazný náskok, kombinované trhy: výsledok×góly, polčas/zápas, výsledok×BTTS a polčasové kombinácie,
+    # plus R19 pár/nepár a futbalové rohy); všetky exportuje (intervalové trhy s jedným kľúčom sa zlúčia
+    # do jedného kľúča). Tímové trhy sa NEzaradia: syntetický zápas má iné mená tímov než telo detailu
+    # (Turecko – Belgicko).
     classified = sum(1 for market in fixture.markets if market.semantics is not None)
-    assert classified == 63 and "engine_unsupported" not in report.market_rejections, dict(report.market_rejections)
-    assert report.markets_exported == 63 and report.quotes == 212
+    assert classified == 78 and "engine_unsupported" not in report.market_rejections, dict(report.market_rejections)
+    assert report.markets_exported == 78 and report.quotes == 244
     assert set(events[0].markets) >= {"h2h", "1h_h2h", "dc", "dnb", "btts", "totals_2.5", "1h_totals_0.5",
                                       "totals_2.0", "2h_totals_1.5", "1h_btts", "eh_-1.0", "1h_ah_+0.5",
                                       "1h_eh_-1.0", "2h_eh_+1.0", "range", "1h_range", "2h_range", "margin",
@@ -272,8 +273,8 @@ def test_prematch_stale_beyond_double_tier_is_reported() -> None:
     clock.set(1000.0 + fixture.max_age + 1)
     feed.Flow(feed._source(tab=9), at=clock()).connect(at=clock()).heartbeat(at=clock()).ingest(hub)
     events, report = wire.export_events(live=False, now=clock())
-    assert events == [] and report.market_rejections["stale"] == 63     # všetky porovnateľné trhy (pozri vyššie)
-    assert sum(report.unclassified.values()) == feed.GOLDEN_MARKETS - 63
+    assert events == [] and report.market_rejections["stale"] == 78     # všetky porovnateľné trhy (pozri vyššie)
+    assert sum(report.unclassified.values()) == feed.GOLDEN_MARKETS - 78
     # zápas ostáva v zdroji, len jeho trhy nesú dôvod – nie tiché zmiznutie
     assert next(view for view in wire.store.sources(INFO.bookmaker) if view.source == PREMATCH).fixtures
     assert hub.status()["fixtures_total"] == 1
