@@ -1,0 +1,1261 @@
+"""Crash-safe SQLite WAL durable state store for the R21 micro-pilot engine.
+
+Persists pilot configuration, circuit-breaker STOP halt latch, per-bookmaker
+session snapshots (FortunaSK / NikeSK), in-flight exclusion lock, and DST-safe
+``Europe/Bratislava`` daily cap (3/day).
+
+Hard safety lock on boot (R21 lock #4):
+- Persists ``today_count``, ``halted`` latch, ``max_stake_eur``,
+  ``allow_unverified_pilot``, and session snapshots durably across restarts.
+- ALWAYS resets ``live_enabled = False`` on fresh boot/init
+  (``reset_live_on_boot=True`` default) so a deploy/restart NEVER auto-arms live betting.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import stat
+import threading
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from enum import Enum
+from pathlib import Path
+from typing import Any
+
+from .pilot_contracts import (
+    PILOT_BOOKMAKERS,
+    PILOT_HARD_DAILY_LIMIT,
+    PILOT_HARD_MAX_STAKE_EUR,
+    PILOT_LEG1_BOOKMAKER,
+    PILOT_LEG2_BOOKMAKER,
+    PILOT_MIN_STAKE_EUR,
+    PILOT_MODE_LABELS_SK,
+    PILOT_STATUS_SCHEMA,
+    PILOT_TIMEZONE,
+    PilotAnomalyCode,
+    PilotAttemptStatus,
+    PilotConflictError,
+    PilotMode,
+    PilotPreconditionError,
+    PilotSessionStatus,
+    PilotUnavailableError,
+    PilotValidationError,
+    SessionHealthResult,
+    is_pilot_env_live_allowed,
+    parse_timestamp_float,
+    require_finite_ts,
+    sanitize_pilot_payload,
+    sanitize_pilot_text,
+    validate_pilot_bookmaker,
+)
+from .policy import bratislava_day_bounds, bratislava_local_dt
+
+_IMMUTABLE_CAP_FIELDS: frozenset[str] = frozenset(
+    {"daily_limit", "hard_max_stake_eur", "allowed_pair", "leg_order", "whole_euro_only"}
+)
+_ALLOWED_CONFIG_FIELDS: frozenset[str] = frozenset(
+    {
+        "mode",
+        "live_enabled",
+        "dry_run",
+        "allow_unverified_pilot",
+        "max_stake_eur",
+        "acknowledge_halt",
+        "acknowledge_reason",
+    }
+)
+_CONFIG_MODES: frozenset[str] = frozenset({PilotMode.OFF.value, PilotMode.DRY_RUN.value, PilotMode.LIVE.value})
+_SECRET_FORBIDDEN_FIELDS: frozenset[str] = frozenset(
+    {"password", "passwd", "token", "cookie", "cookies", "secret", "auth", "authorization", "api_key", "proxy_password"}
+)
+
+_PILOT_DDL: tuple[str, ...] = (
+    """CREATE TABLE IF NOT EXISTS pilot_config (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        live_enabled INTEGER NOT NULL CHECK (live_enabled IN (0, 1)),
+        dry_run INTEGER NOT NULL CHECK (dry_run IN (0, 1)),
+        allow_unverified_pilot INTEGER NOT NULL CHECK (allow_unverified_pilot IN (0, 1)),
+        max_stake_eur INTEGER NOT NULL CHECK (max_stake_eur BETWEEN 2 AND 15),
+        daily_limit INTEGER NOT NULL CHECK (daily_limit = 3),
+        halted INTEGER NOT NULL CHECK (halted IN (0, 1)),
+        halted_code TEXT,
+        halted_reason TEXT,
+        halted_at REAL,
+        halted_attempt_id TEXT,
+        active_attempt_id TEXT,
+        updated_at REAL NOT NULL
+    ) STRICT""",
+    """CREATE TABLE IF NOT EXISTS pilot_sessions (
+        bookmaker TEXT PRIMARY KEY CHECK (bookmaker IN ('FortunaSK', 'NikeSK')),
+        status TEXT NOT NULL CHECK (status IN ('logged_in', 'logged_out', 'needs_attention', 'login_in_progress')),
+        logged_in INTEGER NOT NULL CHECK (logged_in IN (0, 1)),
+        needs_attention INTEGER NOT NULL CHECK (needs_attention IN (0, 1)),
+        attention_reason TEXT,
+        balance_minor INTEGER CHECK (balance_minor IS NULL OR balance_minor >= 0),
+        currency TEXT NOT NULL CHECK (currency = 'EUR'),
+        last_checked_at REAL,
+        last_login_at REAL,
+        login_active INTEGER NOT NULL CHECK (login_active IN (0, 1)),
+        vnc_started_at REAL,
+        detail TEXT NOT NULL,
+        updated_at REAL NOT NULL
+    ) STRICT""",
+    """CREATE TABLE IF NOT EXISTS pilot_attempts (
+        attempt_id TEXT PRIMARY KEY CHECK (length(attempt_id) > 0),
+        execution_id TEXT NOT NULL UNIQUE CHECK (length(execution_id) > 0),
+        mode TEXT NOT NULL CHECK (mode IN ('LIVE', 'DRY_RUN')),
+        status TEXT NOT NULL CHECK (status IN (
+            'IN_PROGRESS', 'DRY_RUN_COMPLETE', 'HEDGED', 'STORNO_CONFIRMED',
+            'ABORTED', 'MANUAL_INTERVENTION_REQUIRED', 'FAILED'
+        )),
+        execution_state TEXT,
+        started_at REAL NOT NULL,
+        finished_at REAL,
+        bratislava_date TEXT NOT NULL CHECK (length(bratislava_date) = 10),
+        match_name TEXT NOT NULL,
+        sport TEXT NOT NULL,
+        market TEXT NOT NULL,
+        leg1_bookmaker TEXT NOT NULL CHECK (leg1_bookmaker = 'FortunaSK'),
+        leg2_bookmaker TEXT NOT NULL CHECK (leg2_bookmaker = 'NikeSK'),
+        leg1_ticket_id TEXT,
+        leg2_ticket_id TEXT,
+        leg1_bt_op_id TEXT,
+        leg1_bt_ticket_id TEXT,
+        leg1_stake_cents INTEGER CHECK (leg1_stake_cents IS NULL OR leg1_stake_cents >= 0),
+        leg2_stake_cents INTEGER CHECK (leg2_stake_cents IS NULL OR leg2_stake_cents >= 0),
+        total_stake_cents INTEGER CHECK (total_stake_cents IS NULL OR total_stake_cents >= 0),
+        guaranteed_net_cents INTEGER,
+        unverified_pilot_override INTEGER NOT NULL CHECK (unverified_pilot_override IN (0, 1)),
+        anomaly_code TEXT NOT NULL,
+        halt_triggered INTEGER NOT NULL CHECK (halt_triggered IN (0, 1)),
+        counts_toward_daily_cap INTEGER NOT NULL CHECK (counts_toward_daily_cap IN (0, 1)),
+        reason TEXT NOT NULL,
+        audit_dir TEXT,
+        meta_json TEXT NOT NULL CHECK (json_valid(meta_json))
+    ) STRICT""",
+    """CREATE TABLE IF NOT EXISTS pilot_config_events (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        event_type TEXT NOT NULL CHECK (length(event_type) > 0),
+        recorded_at REAL NOT NULL,
+        details_json TEXT NOT NULL CHECK (json_valid(details_json))
+    ) STRICT""",
+    "CREATE INDEX IF NOT EXISTS idx_pilot_attempts_started ON pilot_attempts(started_at, mode, counts_toward_daily_cap)",
+    "CREATE INDEX IF NOT EXISTS idx_pilot_attempts_status ON pilot_attempts(status)",
+    """CREATE TRIGGER IF NOT EXISTS pilot_config_events_no_update
+       BEFORE UPDATE ON pilot_config_events
+       BEGIN SELECT RAISE(ABORT, 'pilot_config_events is append-only'); END""",
+    """CREATE TRIGGER IF NOT EXISTS pilot_config_events_no_delete
+       BEFORE DELETE ON pilot_config_events
+       BEGIN SELECT RAISE(ABORT, 'pilot_config_events is append-only'); END""",
+)
+
+
+@dataclass(frozen=True)
+class PilotConfigState:
+    """Immutable snapshot of persisted ``pilot_config`` row."""
+
+    live_enabled: bool
+    dry_run: bool
+    allow_unverified_pilot: bool
+    max_stake_eur: int
+    daily_limit: int
+    halted: bool
+    halted_code: str | None
+    halted_reason: str | None
+    halted_at: float | None
+    halted_attempt_id: str | None
+    active_attempt_id: str | None
+    updated_at: float
+
+
+def _ensure_private_path(db_path: Path) -> None:
+    """Enforce non-symlink private 0700 parent directory and non-symlink DB file."""
+    parent = db_path.parent
+    if parent.is_symlink():
+        raise PilotUnavailableError("unavailable", "Pilot store parent directory must not be a symlink")
+    parent.mkdir(parents=True, exist_ok=True)
+    if parent.is_symlink():
+        raise PilotUnavailableError("unavailable", "Pilot store parent directory must not be a symlink")
+    try:
+        os.chmod(parent, 0o700)
+    except OSError:
+        pass
+    if db_path.exists() and db_path.is_symlink():
+        raise PilotUnavailableError("unavailable", "Pilot store DB path must not be a symlink")
+
+
+def _chmod_private_file(path: Path) -> None:
+    try:
+        st = os.lstat(path)
+        if stat.S_ISREG(st.st_mode):
+            os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def _is_printable_text(value: str, max_len: int = 256) -> bool:
+    if len(value) > max_len:
+        return False
+    return all(ord(ch) >= 32 and ord(ch) != 127 for ch in value)
+
+
+class PilotStore:
+    """SQLite WAL durable state store for R21 micro-pilot configuration, sessions, halts, and daily cap."""
+
+    def __init__(
+        self,
+        db_path: str | Path,
+        *,
+        reset_live_on_boot: bool = True,
+        max_session_age_sec: float = 900.0,
+        env: Mapping[str, str] | None = None,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self.db_path = str(db_path)
+        self._is_memory = self.db_path == ":memory:" or self.db_path.startswith("file::memory:")
+        self.max_session_age_sec = float(max_session_age_sec)
+        if self.max_session_age_sec <= 0:
+            raise ValueError("max_session_age_sec must be positive")
+        self._env = env
+        self._clock = clock or time.time
+        self._lock = threading.RLock()
+
+        if not self._is_memory:
+            _ensure_private_path(Path(self.db_path))
+
+        self._conn = sqlite3.connect(
+            self.db_path,
+            isolation_level=None,
+            timeout=5.0,
+            check_same_thread=False,
+        )
+        self._conn.row_factory = sqlite3.Row
+        self._init_db(reset_live_on_boot=reset_live_on_boot)
+
+        if not self._is_memory:
+            _chmod_private_file(Path(self.db_path))
+
+    def _now(self, now_ts: float | None = None) -> float:
+        return require_finite_ts(self._clock() if now_ts is None else now_ts, "now_ts")
+
+    def _init_db(self, *, reset_live_on_boot: bool) -> None:
+        with self._lock:
+            self._conn.execute("PRAGMA foreign_keys = ON")
+            self._conn.execute("PRAGMA busy_timeout = 5000")
+            if not self._is_memory:
+                mode = str(self._conn.execute("PRAGMA journal_mode = WAL").fetchone()[0]).lower()
+                if mode != "wal":
+                    raise PilotUnavailableError("unavailable", f"Expected SQLite WAL mode, got {mode!r}")
+                self._conn.execute("PRAGMA synchronous = FULL")
+                sync_val = int(self._conn.execute("PRAGMA synchronous").fetchone()[0])
+                if sync_val < 2:
+                    raise PilotUnavailableError("unavailable", f"Expected synchronous >= FULL, got {sync_val!r}")
+
+            now = self._now()
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                for stmt in _PILOT_DDL:
+                    self._conn.execute(stmt)
+
+                cfg_row = self._conn.execute("SELECT * FROM pilot_config WHERE id = 1").fetchone()
+                if cfg_row is None:
+                    self._conn.execute(
+                        "INSERT INTO pilot_config("
+                        "id, live_enabled, dry_run, allow_unverified_pilot, max_stake_eur, daily_limit, "
+                        "halted, halted_code, halted_reason, halted_at, halted_attempt_id, active_attempt_id, updated_at"
+                        ") VALUES (1, 0, 0, 0, ?, ?, 0, NULL, NULL, NULL, NULL, NULL, ?)",
+                        (PILOT_HARD_MAX_STAKE_EUR, PILOT_HARD_DAILY_LIMIT, now),
+                    )
+                    self._append_event_tx("store_initialized", now, {"max_stake_eur": PILOT_HARD_MAX_STAKE_EUR})
+                elif reset_live_on_boot and int(cfg_row["live_enabled"]) != 0:
+                    # R21 Lock #4: ALWAYS force live_enabled=False on fresh boot/init!
+                    self._conn.execute(
+                        "UPDATE pilot_config SET live_enabled = 0, updated_at = ? WHERE id = 1",
+                        (now,),
+                    )
+                    self._append_event_tx("boot_live_reset", now, {"previous_live_enabled": True})
+
+                for bm in PILOT_BOOKMAKERS:
+                    existing = self._conn.execute(
+                        "SELECT 1 FROM pilot_sessions WHERE bookmaker = ?", (bm,)
+                    ).fetchone()
+                    if existing is None:
+                        self._conn.execute(
+                            "INSERT INTO pilot_sessions("
+                            "bookmaker, status, logged_in, needs_attention, attention_reason, "
+                            "balance_minor, currency, last_checked_at, last_login_at, login_active, "
+                            "vnc_started_at, detail, updated_at"
+                            ") VALUES (?, 'logged_out', 0, 0, NULL, NULL, 'EUR', NULL, NULL, 0, NULL, '', ?)",
+                            (bm, now),
+                        )
+
+                self._conn.execute("COMMIT")
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
+
+    def _append_event_tx(self, event_type: str, recorded_at: float, details: Mapping[str, Any]) -> None:
+        clean = sanitize_pilot_payload(dict(details))
+        self._conn.execute(
+            "INSERT INTO pilot_config_events(event_type, recorded_at, details_json) VALUES (?, ?, ?)",
+            (event_type, float(recorded_at), json.dumps(clean, ensure_ascii=False, sort_keys=True)),
+        )
+
+    @property
+    def journal_mode(self) -> str:
+        with self._lock:
+            return str(self._conn.execute("PRAGMA journal_mode").fetchone()[0])
+
+    def close(self) -> None:
+        with self._lock:
+            if getattr(self, "_conn", None) is not None:
+                self._conn.close()
+                self._conn = None  # type: ignore[assignment]
+
+    def __enter__(self) -> PilotStore:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    # ------------------------------------------------------------------
+    # State Reads
+    # ------------------------------------------------------------------
+
+    def _read_config_tx(self) -> PilotConfigState:
+        row = self._conn.execute("SELECT * FROM pilot_config WHERE id = 1").fetchone()
+        if row is None:
+            raise PilotUnavailableError("unavailable", "pilot_config singleton row missing")
+        return PilotConfigState(
+            live_enabled=bool(row["live_enabled"]),
+            dry_run=bool(row["dry_run"]),
+            allow_unverified_pilot=bool(row["allow_unverified_pilot"]),
+            max_stake_eur=int(row["max_stake_eur"]),
+            daily_limit=int(row["daily_limit"]),
+            halted=bool(row["halted"]),
+            halted_code=row["halted_code"],
+            halted_reason=row["halted_reason"],
+            halted_at=row["halted_at"],
+            halted_attempt_id=row["halted_attempt_id"],
+            active_attempt_id=row["active_attempt_id"],
+            updated_at=float(row["updated_at"]),
+        )
+
+    def get_config(self) -> PilotConfigState:
+        with self._lock:
+            return self._read_config_tx()
+
+    def _read_session_tx(self, bookmaker: str) -> SessionHealthResult:
+        bm = validate_pilot_bookmaker(bookmaker)
+        row = self._conn.execute("SELECT * FROM pilot_sessions WHERE bookmaker = ?", (bm,)).fetchone()
+        if row is None:
+            raise PilotUnavailableError("unavailable", f"Missing session row for {bm}")
+        status = PilotSessionStatus(row["status"])
+        return SessionHealthResult(
+            bookmaker=bm,
+            status=status,
+            logged_in=bool(row["logged_in"]),
+            checked_at=row["last_checked_at"],
+            balance_minor=row["balance_minor"],
+            currency=row["currency"],
+            needs_attention=bool(row["needs_attention"]),
+            attention_reason=row["attention_reason"],
+            last_login_at=row["last_login_at"],
+            login_active=bool(row["login_active"]),
+            vnc_started_at=row["vnc_started_at"],
+            detail=row["detail"] or "",
+        )
+
+    def get_session(self, bookmaker: str) -> SessionHealthResult:
+        with self._lock:
+            return self._read_session_tx(bookmaker)
+
+    def get_all_sessions(self) -> dict[str, SessionHealthResult]:
+        with self._lock:
+            return {bm: self._read_session_tx(bm) for bm in PILOT_BOOKMAKERS}
+
+    def _today_counts_tx(self, now_ts: float) -> tuple[str, int, int, int]:
+        """Return (today_date_sk, live_daily_count, dry_run_count, storno_count) using DST-safe Bratislava bounds."""
+        day_start, day_end = bratislava_day_bounds(now_ts)
+        today_date = bratislava_local_dt(now_ts).strftime("%Y-%m-%d")
+        live_count = int(
+            self._conn.execute(
+                "SELECT COUNT(*) FROM pilot_attempts "
+                "WHERE mode = 'LIVE' AND counts_toward_daily_cap = 1 AND started_at >= ? AND started_at < ?",
+                (day_start, day_end),
+            ).fetchone()[0]
+        )
+        dry_count = int(
+            self._conn.execute(
+                "SELECT COUNT(*) FROM pilot_attempts "
+                "WHERE mode = 'DRY_RUN' AND started_at >= ? AND started_at < ?",
+                (day_start, day_end),
+            ).fetchone()[0]
+        )
+        storno_count = int(
+            self._conn.execute(
+                "SELECT COUNT(*) FROM pilot_attempts "
+                "WHERE mode = 'LIVE' AND status = 'STORNO_CONFIRMED' AND started_at >= ? AND started_at < ?",
+                (day_start, day_end),
+            ).fetchone()[0]
+        )
+        return (today_date, live_count, dry_count, storno_count)
+
+    def get_today_live_count(self, *, now_ts: float | None = None) -> int:
+        with self._lock:
+            _, count, _, _ = self._today_counts_tx(self._now(now_ts))
+            return count
+
+    def _compute_live_blockers_tx(
+        self,
+        cfg: PilotConfigState,
+        sessions: Mapping[str, SessionHealthResult],
+        today_count: int,
+        *,
+        now_ts: float,
+        env: Mapping[str, str] | None = None,
+    ) -> tuple[bool, list[str], str | None]:
+        eff_env = self._env if env is None else env
+        master_env_ok = is_pilot_env_live_allowed(eff_env)
+        blockers: list[str] = []
+        if not master_env_ok:
+            blockers.append("master_env_disabled")
+        if cfg.halted:
+            blockers.append("halted")
+        vnc_active_bm: str | None = None
+        for bm in PILOT_BOOKMAKERS:
+            s = sessions[bm]
+            if s.login_active:
+                vnc_active_bm = bm
+            if not s.logged_in or s.status != PilotSessionStatus.LOGGED_IN:
+                blockers.append(f"session_{bm}_not_logged_in")
+            elif s.checked_at is None or (now_ts - float(s.checked_at)) > self.max_session_age_sec:
+                # Fail closed against ~22-min idle session expiry on FortunaSK & NikeSK
+                blockers.append(f"session_{bm}_stale")
+        if vnc_active_bm is not None:
+            blockers.append("vnc_login_active")
+        if today_count >= cfg.daily_limit:
+            blockers.append("daily_limit_reached")
+        return (master_env_ok, blockers, vnc_active_bm)
+
+    def effective_mode(
+        self,
+        cfg: PilotConfigState,
+        *,
+        master_env_live_allowed: bool,
+    ) -> PilotMode:
+        if cfg.halted:
+            return PilotMode.HALTED
+        if cfg.live_enabled and not cfg.dry_run and master_env_live_allowed:
+            return PilotMode.LIVE
+        if cfg.dry_run and not cfg.live_enabled:
+            return PilotMode.DRY_RUN
+        return PilotMode.OFF
+
+    def build_status(
+        self,
+        *,
+        now_ts: float | None = None,
+        env: Mapping[str, str] | None = None,
+        recent_audit_count: int | None = None,
+    ) -> dict[str, Any]:
+        """Build exact ``surebet.pilot.status.v1`` response dict (R21 locks #1-#4 + #10 §3.1)."""
+        with self._lock:
+            now = self._now(now_ts)
+            cfg = self._read_config_tx()
+            sessions = {bm: self._read_session_tx(bm) for bm in PILOT_BOOKMAKERS}
+            today_date, today_count, today_dry_count, today_storno_count = self._today_counts_tx(now)
+            master_env_ok, blockers, vnc_active_bm = self._compute_live_blockers_tx(
+                cfg, sessions, today_count, now_ts=now, env=env
+            )
+            mode = self.effective_mode(cfg, master_env_live_allowed=master_env_ok)
+            if recent_audit_count is None:
+                recent_audit_count = int(self._conn.execute("SELECT COUNT(*) FROM pilot_attempts").fetchone()[0])
+
+            return {
+                "schema": PILOT_STATUS_SCHEMA,
+                "now": now,
+                "mode": mode.value,
+                "mode_label_sk": PILOT_MODE_LABELS_SK[mode],
+                "live_enabled": cfg.live_enabled and (not cfg.halted) and master_env_ok,
+                "dry_run": cfg.dry_run and (not cfg.halted),
+                "master_env_live_allowed": master_env_ok,
+                "allow_unverified_pilot": cfg.allow_unverified_pilot,
+                "halted": cfg.halted,
+                "halted_code": cfg.halted_code,
+                "halted_reason": cfg.halted_reason,
+                "halted_at": cfg.halted_at,
+                "halted_attempt_id": cfg.halted_attempt_id,
+                "active_attempt_id": cfg.active_attempt_id,
+                "allowed_pair": [PILOT_LEG1_BOOKMAKER, PILOT_LEG2_BOOKMAKER],
+                "leg_order": [PILOT_LEG1_BOOKMAKER, PILOT_LEG2_BOOKMAKER],
+                "timezone": PILOT_TIMEZONE,
+                "today_date": today_date,
+                "today_count": today_count,
+                "today_dry_run_count": today_dry_count,
+                "today_storno_count": today_storno_count,
+                "daily_limit": cfg.daily_limit,
+                "max_stake_eur": cfg.max_stake_eur,
+                "hard_max_stake_eur": PILOT_HARD_MAX_STAKE_EUR,
+                "whole_euro_only": True,
+                "can_enable_live": len(blockers) == 0,
+                "enable_live_blockers": blockers,
+                "vnc_active_bookmaker": vnc_active_bm,
+                "sessions": {bm: sessions[bm].to_api_dict() for bm in PILOT_BOOKMAKERS},
+                "recent_audit_count": int(recent_audit_count),
+            }
+
+    # ------------------------------------------------------------------
+    # Config Mutation, Halt Latch, Emergency Stop, Session Updates
+    # ------------------------------------------------------------------
+
+    def update_config(
+        self,
+        patch: Mapping[str, Any],
+        *,
+        authorize: Callable[[], None] | None = None,
+        now_ts: float | None = None,
+        env: Mapping[str, str] | None = None,
+        recent_audit_count: int | None = None,
+    ) -> dict[str, Any]:
+        """Validate & atomically persist ``POST /api/pilot/config`` updates (R21 locks #1-#4)."""
+        if not isinstance(patch, Mapping) or len(patch) == 0:
+            raise PilotValidationError("invalid_field", "Config patch must be a non-empty JSON object")
+
+        keys = set(patch.keys())
+        immutable_hit = sorted(keys & _IMMUTABLE_CAP_FIELDS)
+        if immutable_hit:
+            raise PilotValidationError(
+                "immutable_cap_field",
+                f"Immutable pilot cap fields cannot be changed: {', '.join(immutable_hit)}",
+                extra={"fields": immutable_hit},
+            )
+        secret_hit = sorted(k for k in keys if str(k).strip().lower() in _SECRET_FORBIDDEN_FIELDS)
+        if secret_hit:
+            raise PilotValidationError("unknown_field", "Secret or unsupported fields are forbidden")
+        unknown_hit = sorted(keys - _ALLOWED_CONFIG_FIELDS)
+        if unknown_hit:
+            raise PilotValidationError(
+                "unknown_field",
+                f"Unknown config fields: {', '.join(unknown_hit)}",
+                extra={"fields": unknown_hit},
+            )
+
+        # Validate field types strictly
+        req_mode: str | None = None
+        if "mode" in patch:
+            raw_m = patch["mode"]
+            if not isinstance(raw_m, str) or raw_m not in _CONFIG_MODES:
+                raise PilotValidationError(
+                    "invalid_field",
+                    f"mode must be one of {sorted(_CONFIG_MODES)}, got {raw_m!r}",
+                    extra={"fields": ["mode"]},
+                )
+            req_mode = raw_m
+
+        for bfield in ("live_enabled", "dry_run", "allow_unverified_pilot", "acknowledge_halt"):
+            if bfield in patch and type(patch[bfield]) is not bool:
+                raise PilotValidationError(
+                    "invalid_field",
+                    f"{bfield} must be a boolean",
+                    extra={"fields": [bfield]},
+                )
+
+        req_live: bool | None = patch.get("live_enabled")
+        req_dry: bool | None = patch.get("dry_run")
+        req_unver: bool | None = patch.get("allow_unverified_pilot")
+        req_ack: bool | None = patch.get("acknowledge_halt")
+        req_ack_reason: str | None = None
+
+        if "acknowledge_reason" in patch:
+            if req_ack is not True:
+                raise PilotValidationError(
+                    "invalid_field",
+                    "acknowledge_reason is only allowed when acknowledge_halt=true",
+                    extra={"fields": ["acknowledge_reason"]},
+                )
+            raw_ar = patch["acknowledge_reason"]
+            if raw_ar is not None:
+                if not isinstance(raw_ar, str) or not _is_printable_text(raw_ar, 256):
+                    raise PilotValidationError(
+                        "invalid_field",
+                        "acknowledge_reason must be printable string <= 256 chars",
+                        extra={"fields": ["acknowledge_reason"]},
+                    )
+                req_ack_reason = sanitize_pilot_text(raw_ar.strip())
+
+        req_max_stake: int | None = None
+        if "max_stake_eur" in patch:
+            raw_ms = patch["max_stake_eur"]
+            if isinstance(raw_ms, bool) or not isinstance(raw_ms, int) or raw_ms < PILOT_MIN_STAKE_EUR:
+                raise PilotValidationError(
+                    "invalid_field",
+                    f"max_stake_eur must be an integer in {PILOT_MIN_STAKE_EUR}..{PILOT_HARD_MAX_STAKE_EUR}",
+                    extra={"fields": ["max_stake_eur"]},
+                )
+            if raw_ms > PILOT_HARD_MAX_STAKE_EUR:
+                raise PilotPreconditionError(
+                    "cap_exceeded",
+                    f"max_stake_eur={raw_ms} exceeds immutable hard ceiling {PILOT_HARD_MAX_STAKE_EUR} EUR",
+                    reasons=["max_stake_exceeds_hard_cap"],
+                    extra={"hard_max_stake_eur": PILOT_HARD_MAX_STAKE_EUR},
+                )
+            req_max_stake = raw_ms
+
+        # Check contradictory combinations
+        if req_live is True and req_dry is True:
+            raise PilotValidationError("conflicting_fields", "live_enabled=true and dry_run=true conflict")
+        if req_mode is not None:
+            if req_mode == PilotMode.LIVE.value and (req_live is False or req_dry is True):
+                raise PilotValidationError("conflicting_fields", "mode='live' conflicts with live_enabled/dry_run")
+            if req_mode == PilotMode.DRY_RUN.value and (req_live is True or req_dry is False):
+                raise PilotValidationError("conflicting_fields", "mode='dry_run' conflicts with live_enabled/dry_run")
+            if req_mode == PilotMode.OFF.value and (req_live is True or req_dry is True):
+                raise PilotValidationError("conflicting_fields", "mode='off' conflicts with live_enabled/dry_run")
+
+        wants_live = (req_mode == PilotMode.LIVE.value) or (req_live is True)
+        if req_ack is True and wants_live:
+            raise PilotValidationError(
+                "cannot_resume_and_enable_together",
+                "Cannot clear halt and enable live in the same request; acknowledge halt first, then arm live",
+            )
+
+        with self._lock:
+            now = self._now(now_ts)
+            if authorize is not None:
+                authorize()
+
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                cfg = self._read_config_tx()
+                sessions = {bm: self._read_session_tx(bm) for bm in PILOT_BOOKMAKERS}
+                _, today_count, _, _ = self._today_counts_tx(now)
+
+                new_halted = cfg.halted
+                new_halted_code = cfg.halted_code
+                new_halted_reason = cfg.halted_reason
+                new_halted_at = cfg.halted_at
+                new_halted_attempt_id = cfg.halted_attempt_id
+                new_live = cfg.live_enabled
+                new_dry = cfg.dry_run
+                new_unver = cfg.allow_unverified_pilot if req_unver is None else req_unver
+                new_max_stake = cfg.max_stake_eur if req_max_stake is None else req_max_stake
+
+                if req_ack is True:
+                    new_halted = False
+                    new_halted_code = None
+                    new_halted_reason = None
+                    new_halted_at = None
+                    new_halted_attempt_id = None
+                    new_live = False
+                    if req_mode is None and req_dry is None:
+                        new_dry = False
+
+                if req_mode == PilotMode.OFF.value:
+                    new_live = False
+                    new_dry = False
+                elif req_mode == PilotMode.DRY_RUN.value:
+                    new_live = False
+                    new_dry = True
+                elif req_mode == PilotMode.LIVE.value:
+                    new_live = True
+                    new_dry = False
+                else:
+                    if req_live is True:
+                        new_live = True
+                        new_dry = False
+                    elif req_live is False:
+                        new_live = False
+                    if req_dry is True:
+                        new_dry = True
+                        new_live = False
+                    elif req_dry is False:
+                        new_dry = False
+
+                # Enforce strict preconditions when arming live (or trying dry_run/live while halted)
+                if new_live and (wants_live or not cfg.live_enabled):
+                    if new_halted:
+                        raise PilotConflictError(
+                            "pilot_halted",
+                            "Pilot is halted; acknowledge_halt=true required before arming live",
+                            reasons=["halted"],
+                        )
+                    master_env_ok, blockers, _ = self._compute_live_blockers_tx(
+                        cfg, sessions, today_count, now_ts=now, env=env
+                    )
+                    if not master_env_ok:
+                        raise PilotPreconditionError(
+                            "live_locked_by_env",
+                            "Live execution is locked by PHASE_B_LIVE_EXECUTION!=1",
+                            reasons=["master_env_disabled"],
+                        )
+                    non_env_blockers = [b for b in blockers if b != "master_env_disabled"]
+                    if non_env_blockers:
+                        raise PilotPreconditionError(
+                            "precondition_failed",
+                            f"Cannot enable live execution: {', '.join(non_env_blockers)}",
+                            reasons=non_env_blockers,
+                        )
+                elif new_dry and new_halted:
+                    raise PilotConflictError(
+                        "pilot_halted",
+                        "Pilot is halted; acknowledge_halt=true required before enabling dry_run",
+                        reasons=["halted"],
+                    )
+
+                self._conn.execute(
+                    "UPDATE pilot_config SET "
+                    "live_enabled = ?, dry_run = ?, allow_unverified_pilot = ?, max_stake_eur = ?, "
+                    "halted = ?, halted_code = ?, halted_reason = ?, halted_at = ?, halted_attempt_id = ?, "
+                    "updated_at = ? WHERE id = 1",
+                    (
+                        int(new_live),
+                        int(new_dry),
+                        int(new_unver),
+                        new_max_stake,
+                        int(new_halted),
+                        new_halted_code,
+                        new_halted_reason,
+                        new_halted_at,
+                        new_halted_attempt_id,
+                        now,
+                    ),
+                )
+                self._append_event_tx(
+                    "config_updated",
+                    now,
+                    {
+                        "live_enabled": new_live,
+                        "dry_run": new_dry,
+                        "allow_unverified_pilot": new_unver,
+                        "max_stake_eur": new_max_stake,
+                        "halted": new_halted,
+                        "acknowledge_halt": bool(req_ack),
+                        "acknowledge_reason": req_ack_reason,
+                    },
+                )
+                self._conn.execute("COMMIT")
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
+
+            return self.build_status(now_ts=now, env=env, recent_audit_count=recent_audit_count)
+
+    def latch_halt(
+        self,
+        *,
+        code: str | PilotAnomalyCode,
+        reason: str,
+        attempt_id: str | None = None,
+        preserve_existing_if_more_severe: bool = False,
+        authorize: Callable[[], None] | None = None,
+        now_ts: float | None = None,
+        env: Mapping[str, str] | None = None,
+        recent_audit_count: int | None = None,
+    ) -> dict[str, Any]:
+        """Atomically latch circuit-breaker STOP (`halted=True`, `live_enabled=False`, `dry_run=False`)."""
+        code_str = code.value if isinstance(code, PilotAnomalyCode) else str(code).strip()
+        if not code_str:
+            code_str = PilotAnomalyCode.UNHANDLED_EXCEPTION.value
+        clean_reason = sanitize_pilot_text((reason or code_str).strip())[:512]
+
+        with self._lock:
+            now = self._now(now_ts)
+            if authorize is not None:
+                authorize()
+
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                cfg = self._read_config_tx()
+                if (
+                    preserve_existing_if_more_severe
+                    and cfg.halted
+                    and cfg.halted_code
+                    and cfg.halted_code.strip().lower() != PilotAnomalyCode.OPERATOR_EMERGENCY_STOP.value
+                ):
+                    # Preserve earlier more severe anomaly code/reason while ensuring live/dry are OFF.
+                    self._conn.execute(
+                        "UPDATE pilot_config SET live_enabled = 0, dry_run = 0, updated_at = ? WHERE id = 1",
+                        (now,),
+                    )
+                    self._append_event_tx(
+                        "halt_reinforced",
+                        now,
+                        {"existing_code": cfg.halted_code, "incoming_code": code_str, "reason": clean_reason},
+                    )
+                else:
+                    self._conn.execute(
+                        "UPDATE pilot_config SET "
+                        "live_enabled = 0, dry_run = 0, halted = 1, "
+                        "halted_code = ?, halted_reason = ?, halted_at = ?, halted_attempt_id = ?, "
+                        "updated_at = ? WHERE id = 1",
+                        (code_str, clean_reason, now, attempt_id, now),
+                    )
+                    self._append_event_tx(
+                        "circuit_breaker_halt",
+                        now,
+                        {"code": code_str, "reason": clean_reason, "attempt_id": attempt_id},
+                    )
+                self._conn.execute("COMMIT")
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
+
+            return self.build_status(now_ts=now, env=env, recent_audit_count=recent_audit_count)
+
+    def force_pilot_off(self, reason: str, *, now_ts: float | None = None) -> None:
+        """Immediately force live_enabled=False and dry_run=False without clearing any existing halt."""
+        clean_reason = sanitize_pilot_text((reason or "forced_off").strip())[:256]
+        with self._lock:
+            now = self._now(now_ts)
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute(
+                    "UPDATE pilot_config SET live_enabled = 0, dry_run = 0, updated_at = ? WHERE id = 1",
+                    (now,),
+                )
+                self._append_event_tx("pilot_forced_off", now, {"reason": clean_reason})
+                self._conn.execute("COMMIT")
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
+
+    def update_session_state(
+        self,
+        bookmaker: str,
+        snapshot: SessionHealthResult | Mapping[str, Any],
+        *,
+        now_ts: float | None = None,
+    ) -> tuple[SessionHealthResult, bool]:
+        """Persist per-bookmaker session snapshot.
+
+        Returns ``(session, halt_triggered)``. If live mode was armed and the
+        session unexpectedly dropped (logged_out or needs_attention), immediately
+        latches circuit-breaker HALT and returns ``halt_triggered=True``.
+        """
+        bm = validate_pilot_bookmaker(bookmaker)
+        with self._lock:
+            now = self._now(now_ts)
+            explicit_clear_last_login = False
+            if isinstance(snapshot, SessionHealthResult):
+                if snapshot.bookmaker != bm:
+                    raise PilotValidationError("invalid_bookmaker", "SessionHealthResult bookmaker mismatch")
+                sess = snapshot
+            elif isinstance(snapshot, Mapping):
+                raw_st_val = snapshot.get("status", "logged_out")
+                if isinstance(raw_st_val, Enum):
+                    raw_st_val = raw_st_val.value
+                raw_st = str(raw_st_val if raw_st_val is not None else "logged_out").strip().lower()
+                try:
+                    st_enum = PilotSessionStatus(raw_st)
+                except ValueError:
+                    st_enum = PilotSessionStatus.LOGGED_OUT
+                profile_exists = snapshot.get("profile_exists") is not False
+                healthy_flag = snapshot.get("healthy") is not False
+                logged_in = (
+                    bool(snapshot.get("logged_in", False))
+                    and st_enum == PilotSessionStatus.LOGGED_IN
+                    and profile_exists
+                    and healthy_flag
+                )
+                if not profile_exists and st_enum != PilotSessionStatus.LOGIN_IN_PROGRESS:
+                    st_enum = PilotSessionStatus.LOGGED_OUT
+                    logged_in = False
+                elif not healthy_flag and st_enum == PilotSessionStatus.LOGGED_IN:
+                    st_enum = PilotSessionStatus.NEEDS_ATTENTION if snapshot.get("needs_attention") else PilotSessionStatus.LOGGED_OUT
+                    logged_in = False
+                elif st_enum == PilotSessionStatus.LOGGED_IN and not logged_in:
+                    st_enum = PilotSessionStatus.LOGGED_OUT
+                bal_minor = snapshot.get("balance_minor", snapshot.get("balance_cents"))
+                if isinstance(bal_minor, bool) or (bal_minor is not None and (not isinstance(bal_minor, int) or bal_minor < 0)):
+                    bal_minor = None
+                if not logged_in:
+                    bal_minor = None
+                needs_att = bool(snapshot.get("needs_attention", st_enum == PilotSessionStatus.NEEDS_ATTENTION))
+                att_reason = snapshot.get("attention_reason")
+                login_active = bool(snapshot.get("login_active", st_enum == PilotSessionStatus.LOGIN_IN_PROGRESS))
+                raw_checked = snapshot.get("last_checked_at")
+                if raw_checked is None:
+                    raw_checked = snapshot.get("checked_at")
+                checked_at = parse_timestamp_float(raw_checked)
+                if checked_at is None:
+                    checked_at = now
+                last_login_at = parse_timestamp_float(snapshot.get("last_login_at"))
+                explicit_clear_last_login = (
+                    "last_login_at" in snapshot
+                    and snapshot["last_login_at"] is None
+                    and not logged_in
+                    and st_enum == PilotSessionStatus.LOGGED_OUT
+                )
+                raw_vnc_started = snapshot.get("vnc_started_at")
+                if raw_vnc_started is None and isinstance(snapshot.get("vnc"), Mapping):
+                    raw_vnc_started = snapshot["vnc"].get("started_at")
+                    if "active" in snapshot["vnc"]:
+                        login_active = bool(snapshot["vnc"]["active"])
+                vnc_started_at = parse_timestamp_float(raw_vnc_started)
+                sess = SessionHealthResult(
+                    bookmaker=bm,
+                    status=st_enum,
+                    logged_in=logged_in,
+                    checked_at=checked_at,
+                    balance_minor=bal_minor,
+                    needs_attention=needs_att,
+                    attention_reason=str(att_reason) if att_reason is not None else None,
+                    last_login_at=last_login_at,
+                    login_active=login_active,
+                    vnc_started_at=vnc_started_at,
+                    profile_exists=profile_exists,
+                    detail=str(snapshot.get("detail", snapshot.get("reason", "")) or ""),
+                )
+            else:
+                raise PilotValidationError("invalid_field", "snapshot must be SessionHealthResult or mapping")
+
+            halt_triggered = False
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                prev = self._read_session_tx(bm)
+                cfg = self._read_config_tx()
+                last_login = sess.last_login_at
+                if last_login is None:
+                    last_login = now if (sess.logged_in and not prev.logged_in) else prev.last_login_at
+                    if explicit_clear_last_login or (sess.status == PilotSessionStatus.LOGGED_OUT and sess.detail == "logout"):
+                        last_login = None
+
+                self._conn.execute(
+                    "UPDATE pilot_sessions SET "
+                    "status = ?, logged_in = ?, needs_attention = ?, attention_reason = ?, "
+                    "balance_minor = ?, currency = 'EUR', last_checked_at = ?, last_login_at = ?, "
+                    "login_active = ?, vnc_started_at = ?, detail = ?, updated_at = ? "
+                    "WHERE bookmaker = ?",
+                    (
+                        sess.status.value,
+                        int(sess.logged_in),
+                        int(sess.needs_attention),
+                        sess.attention_reason,
+                        sess.balance_minor,
+                        sess.checked_at,
+                        last_login,
+                        int(sess.login_active),
+                        sess.vnc_started_at,
+                        sess.detail,
+                        now,
+                        bm,
+                    ),
+                )
+
+                # If live mode was armed and session dropped unexpectedly -> immediate STOP latch!
+                if cfg.live_enabled and not sess.logged_in and sess.status != PilotSessionStatus.LOGIN_IN_PROGRESS:
+                    halt_triggered = True
+                    anom = (
+                        sess.anomaly_code.value
+                        if sess.anomaly_code != PilotAnomalyCode.NONE
+                        else (
+                            PilotAnomalyCode.CHALLENGE_2FA_CAPTCHA.value
+                            if sess.needs_attention
+                            else PilotAnomalyCode.LOGGED_OUT.value
+                        )
+                    )
+                    hreason = f"Unexpected session loss on {bm}: {sess.attention_reason or sess.status.value}"
+                    self._conn.execute(
+                        "UPDATE pilot_config SET "
+                        "live_enabled = 0, dry_run = 0, halted = 1, "
+                        "halted_code = ?, halted_reason = ?, halted_at = ?, updated_at = ? WHERE id = 1",
+                        (anom, sanitize_pilot_text(hreason), now, now),
+                    )
+                    self._append_event_tx(
+                        "session_drop_halt",
+                        now,
+                        {"bookmaker": bm, "status": sess.status.value, "code": anom},
+                    )
+
+                self._conn.execute("COMMIT")
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
+
+            return (self._read_session_tx(bm), halt_triggered)
+
+    # ------------------------------------------------------------------
+    # Attempt Reservation, Lifecycle, & Crash Recovery
+    # ------------------------------------------------------------------
+
+    def reserve_attempt(
+        self,
+        *,
+        attempt_id: str,
+        execution_id: str,
+        mode: str,  # "LIVE" | "DRY_RUN"
+        started_at: float,
+        match_name: str,
+        sport: str,
+        market: str,
+        unverified_pilot_override: bool,
+        audit_dir: str | None = None,
+        require_mode_armed: bool = False,
+    ) -> None:
+        """Atomically acquire single-attempt lock and enforce DST-safe 3/day cap for LIVE mode."""
+        if mode not in ("LIVE", "DRY_RUN"):
+            raise PilotValidationError("invalid_field", f"Invalid attempt mode: {mode!r}")
+        ts = require_finite_ts(started_at, "started_at")
+        bdate = bratislava_local_dt(ts).strftime("%Y-%m-%d")
+
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                cfg = self._read_config_tx()
+                if cfg.halted:
+                    raise PilotConflictError("pilot_halted", "Pilot is halted", reasons=["halted"])
+                if cfg.active_attempt_id is not None:
+                    raise PilotConflictError(
+                        "execution_in_progress",
+                        f"Another pilot attempt is already active: {cfg.active_attempt_id}",
+                        extra={"active_attempt_id": cfg.active_attempt_id},
+                    )
+                if mode == "LIVE":
+                    if require_mode_armed and not cfg.live_enabled:
+                        raise PilotConflictError("pilot_not_live", "Pilot live mode is not enabled")
+                    _, today_count, _, _ = self._today_counts_tx(ts)
+                    if today_count >= cfg.daily_limit:
+                        raise PilotPreconditionError(
+                            "daily_limit_reached",
+                            f"Daily pilot limit {today_count}/{cfg.daily_limit} reached ({bdate} {PILOT_TIMEZONE})",
+                            reasons=["daily_limit_reached"],
+                        )
+                elif require_mode_armed and not cfg.dry_run:
+                    raise PilotConflictError("pilot_not_dry_run", "Pilot dry_run mode is not enabled")
+
+                self._conn.execute(
+                    "INSERT INTO pilot_attempts("
+                    "attempt_id, execution_id, mode, status, execution_state, started_at, finished_at, "
+                    "bratislava_date, match_name, sport, market, leg1_bookmaker, leg2_bookmaker, "
+                    "unverified_pilot_override, anomaly_code, halt_triggered, counts_toward_daily_cap, "
+                    "reason, audit_dir, meta_json"
+                    ") VALUES (?, ?, ?, 'IN_PROGRESS', 'PLANNED', ?, NULL, ?, ?, ?, ?, ?, ?, ?, 'none', 0, ?, '', ?, '{}')",
+                    (
+                        attempt_id,
+                        execution_id,
+                        mode,
+                        ts,
+                        bdate,
+                        sanitize_pilot_text(match_name),
+                        sanitize_pilot_text(sport),
+                        sanitize_pilot_text(market),
+                        PILOT_LEG1_BOOKMAKER,
+                        PILOT_LEG2_BOOKMAKER,
+                        int(bool(unverified_pilot_override)),
+                        1 if mode == "LIVE" else 0,
+                        audit_dir,
+                    ),
+                )
+                self._conn.execute(
+                    "UPDATE pilot_config SET active_attempt_id = ?, updated_at = ? WHERE id = 1",
+                    (attempt_id, ts),
+                )
+                self._conn.execute("COMMIT")
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
+
+    def update_attempt_leg1(
+        self,
+        attempt_id: str,
+        *,
+        execution_state: str,
+        leg1_ticket_id: str | None = None,
+        leg1_bt_op_id: str | None = None,
+        leg1_bt_ticket_id: str | None = None,
+        leg1_stake_cents: int | None = None,
+    ) -> None:
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute(
+                    "UPDATE pilot_attempts SET "
+                    "execution_state = ?, "
+                    "leg1_ticket_id = COALESCE(?, leg1_ticket_id), "
+                    "leg1_bt_op_id = COALESCE(?, leg1_bt_op_id), "
+                    "leg1_bt_ticket_id = COALESCE(?, leg1_bt_ticket_id), "
+                    "leg1_stake_cents = COALESCE(?, leg1_stake_cents) "
+                    "WHERE attempt_id = ?",
+                    (
+                        execution_state,
+                        leg1_ticket_id,
+                        leg1_bt_op_id,
+                        leg1_bt_ticket_id,
+                        leg1_stake_cents,
+                        attempt_id,
+                    ),
+                )
+                self._conn.execute("COMMIT")
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
+
+    def finalize_attempt(
+        self,
+        attempt_id: str,
+        *,
+        status: PilotAttemptStatus,
+        execution_state: str | None,
+        finished_at: float,
+        counts_toward_daily_cap: bool,
+        leg1_ticket_id: str | None = None,
+        leg2_ticket_id: str | None = None,
+        leg1_stake_cents: int | None = None,
+        leg2_stake_cents: int | None = None,
+        total_stake_cents: int | None = None,
+        guaranteed_net_cents: int | None = None,
+        anomaly_code: PilotAnomalyCode = PilotAnomalyCode.NONE,
+        halt_triggered: bool = False,
+        reason: str = "",
+        meta: Mapping[str, Any] | None = None,
+    ) -> None:
+        ts = require_finite_ts(finished_at, "finished_at")
+        clean_meta = json.dumps(sanitize_pilot_payload(dict(meta or {})), ensure_ascii=False, sort_keys=True)
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute(
+                    "UPDATE pilot_attempts SET "
+                    "status = ?, execution_state = ?, finished_at = ?, "
+                    "leg1_ticket_id = COALESCE(?, leg1_ticket_id), "
+                    "leg2_ticket_id = COALESCE(?, leg2_ticket_id), "
+                    "leg1_stake_cents = COALESCE(?, leg1_stake_cents), "
+                    "leg2_stake_cents = COALESCE(?, leg2_stake_cents), "
+                    "total_stake_cents = COALESCE(?, total_stake_cents), "
+                    "guaranteed_net_cents = COALESCE(?, guaranteed_net_cents), "
+                    "anomaly_code = ?, halt_triggered = ?, counts_toward_daily_cap = ?, "
+                    "reason = ?, meta_json = ? "
+                    "WHERE attempt_id = ?",
+                    (
+                        status.value,
+                        execution_state,
+                        ts,
+                        leg1_ticket_id,
+                        leg2_ticket_id,
+                        leg1_stake_cents,
+                        leg2_stake_cents,
+                        total_stake_cents,
+                        guaranteed_net_cents,
+                        anomaly_code.value,
+                        int(bool(halt_triggered)),
+                        int(bool(counts_toward_daily_cap)),
+                        sanitize_pilot_text(reason)[:512],
+                        clean_meta,
+                        attempt_id,
+                    ),
+                )
+                self._conn.execute(
+                    "UPDATE pilot_config SET active_attempt_id = NULL, updated_at = ? "
+                    "WHERE id = 1 AND active_attempt_id = ?",
+                    (ts, attempt_id),
+                )
+                self._conn.execute("COMMIT")
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
+
+    def recover_crashed_in_flight(self, *, now_ts: float | None = None) -> list[dict[str, Any]]:
+        """Detect & recover any ``IN_PROGRESS`` attempt left behind by a hard crash.
+
+        - Any crashed ``LIVE`` attempt immediately transitions to ``MANUAL_INTERVENTION_REQUIRED``
+          and latches circuit-breaker HALT (``crash_recovery_uncertain``) with 0 retries.
+        - Any crashed ``DRY_RUN`` attempt transitions cleanly to ``ABORTED`` and clears active lock.
+        """
+        with self._lock:
+            now = self._now(now_ts)
+            recovered: list[dict[str, Any]] = []
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                rows = self._conn.execute(
+                    "SELECT * FROM pilot_attempts WHERE status = 'IN_PROGRESS' ORDER BY started_at ASC"
+                ).fetchall()
+                for row in rows:
+                    aid = str(row["attempt_id"])
+                    mode = str(row["mode"])
+                    if mode == "LIVE":
+                        self._conn.execute(
+                            "UPDATE pilot_attempts SET "
+                            "status = 'MANUAL_INTERVENTION_REQUIRED', finished_at = ?, "
+                            "anomaly_code = ?, halt_triggered = 1, counts_toward_daily_cap = 1, "
+                            "reason = 'process_crash_in_flight_recovered' WHERE attempt_id = ?",
+                            (now, PilotAnomalyCode.CRASH_RECOVERY_UNCERTAIN.value, aid),
+                        )
+                        self._conn.execute(
+                            "UPDATE pilot_config SET "
+                            "live_enabled = 0, dry_run = 0, halted = 1, "
+                            "halted_code = ?, halted_reason = ?, halted_at = ?, halted_attempt_id = ?, "
+                            "active_attempt_id = NULL, updated_at = ? WHERE id = 1",
+                            (
+                                PilotAnomalyCode.CRASH_RECOVERY_UNCERTAIN.value,
+                                f"Recovered crashed in-flight LIVE attempt {aid}; manual check required",
+                                now,
+                                aid,
+                                now,
+                            ),
+                        )
+                        self._append_event_tx("crash_recovery_halt", now, {"attempt_id": aid})
+                        recovered.append({"attempt_id": aid, "mode": mode, "halted": True})
+                    else:
+                        self._conn.execute(
+                            "UPDATE pilot_attempts SET "
+                            "status = 'ABORTED', finished_at = ?, counts_toward_daily_cap = 0, "
+                            "reason = 'dry_run_interrupted_by_restart' WHERE attempt_id = ?",
+                            (now, aid),
+                        )
+                        self._conn.execute(
+                            "UPDATE pilot_config SET active_attempt_id = NULL, updated_at = ? "
+                            "WHERE id = 1 AND active_attempt_id = ?",
+                            (now, aid),
+                        )
+                        recovered.append({"attempt_id": aid, "mode": mode, "halted": False})
+
+                # Also clear orphaned active_attempt_id if the referenced row is no longer IN_PROGRESS
+                cfg = self._read_config_tx()
+                if cfg.active_attempt_id is not None:
+                    still_open = self._conn.execute(
+                        "SELECT 1 FROM pilot_attempts WHERE attempt_id = ? AND status = 'IN_PROGRESS'",
+                        (cfg.active_attempt_id,),
+                    ).fetchone()
+                    if still_open is None:
+                        self._conn.execute(
+                            "UPDATE pilot_config SET active_attempt_id = NULL, updated_at = ? WHERE id = 1",
+                            (now,),
+                        )
+                self._conn.execute("COMMIT")
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
+            return recovered
+
+    def get_attempt(self, attempt_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM pilot_attempts WHERE attempt_id = ?", (attempt_id,)
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def list_attempts(self, *, limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM pilot_attempts ORDER BY started_at DESC, attempt_id DESC LIMIT ? OFFSET ?",
+                (int(limit), int(offset)),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+
+__all__ = [
+    "PilotConfigState",
+    "PilotStore",
+]

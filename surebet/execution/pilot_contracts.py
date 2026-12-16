@@ -1,0 +1,2638 @@
+"""Micro-pilot contracts, exact-math DTOs, Protocols, errors, and offline mock adapter (R21).
+
+Pure Python stdlib + frozen ``surebet.execution`` core types only.
+ZERO modifications to frozen Phase B modules, ZERO network I/O, ZERO float drift.
+"""
+from __future__ import annotations
+
+import inspect
+import math
+import os
+import re
+from collections.abc import Callable, Mapping
+from dataclasses import asdict, dataclass, field, is_dataclass
+from datetime import datetime, timezone
+from decimal import Decimal
+from enum import Enum
+from fractions import Fraction
+from pathlib import Path
+from types import MappingProxyType
+from typing import Any, Protocol, runtime_checkable
+from urllib.parse import urlsplit, urlunsplit
+
+from .adapter import (
+    CancelTicketRequest,
+    DualProofCancellationEvidence,
+    LegRole,
+    PrepareStatus,
+    TicketStatus,
+    TicketStatusRequest,
+    coerce_exact_odds,
+)
+from .journal import ExecutionState
+from .policy import EventIdentity
+from .readers.models import AccessGateKind
+from .state_machine import (
+    BalanceDeltaObservation,
+    CancellationProof,
+    LedgerRefundConfirmation,
+    PHASE_B_LIVE_EXECUTION_ENV,
+    ProviderOutcomeProof,
+)
+
+# ---------------------------------------------------------------------------
+# Canonical R21 Micro-Pilot Constants (Immutable Hard Safety Bounds)
+# ---------------------------------------------------------------------------
+
+PILOT_LEG1_BOOKMAKER: str = "FortunaSK"
+PILOT_LEG2_BOOKMAKER: str = "NikeSK"
+PILOT_BOOKMAKERS: tuple[str, str] = (PILOT_LEG1_BOOKMAKER, PILOT_LEG2_BOOKMAKER)
+PILOT_BOOKMAKERS_SET: frozenset[str] = frozenset(PILOT_BOOKMAKERS)
+
+PILOT_MIN_STAKE_EUR: int = 2
+PILOT_HARD_MAX_STAKE_EUR: int = 15
+PILOT_HARD_MAX_STAKE_CENTS: int = PILOT_HARD_MAX_STAKE_EUR * 100
+PILOT_HARD_DAILY_LIMIT: int = 3
+PILOT_TIMEZONE: str = "Europe/Bratislava"
+
+PILOT_DEFAULT_AUDIT_ROOT: Path = Path("/var/lib/surebet-phase-b/audit")
+PILOT_VNC_BIND: str = "127.0.0.1:5999"
+PILOT_VNC_PORT: int = 5999
+PILOT_VNC_URL: str = "vnc://127.0.0.1:5999"
+PILOT_VNC_SSH_TUNNEL_CMD: str = "ssh -N -L 127.0.0.1:5999:127.0.0.1:5999 proxmox2"
+PILOT_VNC_IDLE_TIMEOUT_SEC: int = 300
+
+PILOT_STATUS_SCHEMA: str = "surebet.pilot.status.v1"
+PILOT_AUDITS_LIST_SCHEMA: str = "surebet.pilot.audits.list.v1"
+PILOT_AUDIT_DETAIL_SCHEMA: str = "surebet.pilot.audit.detail.v1"
+
+_EMPTY_META: Mapping[str, Any] = MappingProxyType({})
+_ENV_TRUTHY: frozenset[str] = frozenset({"1", "true", "yes", "on"})
+_ENV_FALSEY: frozenset[str] = frozenset({"", "0", "false", "no", "off"})
+
+
+# ---------------------------------------------------------------------------
+# Canonical Enums
+# ---------------------------------------------------------------------------
+
+class PilotMode(str, Enum):
+    """Canonical lowercase micro-pilot operating mode (R21 contract lock #1)."""
+
+    OFF = "off"
+    DRY_RUN = "dry_run"
+    LIVE = "live"
+    HALTED = "halted"
+
+    def __str__(self) -> str:
+        return self.value
+
+
+PILOT_MODE_LABELS_SK: dict[PilotMode, str] = {
+    PilotMode.OFF: "VYPNUTÝ",
+    PilotMode.DRY_RUN: "DRY-RUN",
+    PilotMode.LIVE: "AKTÍVNY",
+    PilotMode.HALTED: "ZASTAVENÝ CHYBOU",
+}
+
+
+class PilotSessionStatus(str, Enum):
+    """Per-bookmaker browser session status exposed to UI / status endpoint."""
+
+    LOGGED_IN = "logged_in"
+    LOGGED_OUT = "logged_out"
+    NEEDS_ATTENTION = "needs_attention"
+    LOGIN_IN_PROGRESS = "login_in_progress"
+
+    def __str__(self) -> str:
+        return self.value
+
+
+PILOT_SESSION_LABELS_SK: dict[PilotSessionStatus, str] = {
+    PilotSessionStatus.LOGGED_IN: "Prihlásený",
+    PilotSessionStatus.LOGGED_OUT: "Odhlásený",
+    PilotSessionStatus.NEEDS_ATTENTION: "Vyžaduje kontrolu",
+    PilotSessionStatus.LOGIN_IN_PROGRESS: "Prebieha prihlásenie (VNC)",
+}
+
+
+class PilotAnomalyCode(str, Enum):
+    """Structured anomaly classification for circuit-breaker STOP latch & audit trail."""
+
+    NONE = "none"
+    UNCERTAIN = "uncertain"
+    LOGGED_OUT = "logged_out"
+    CHALLENGE_2FA_CAPTCHA = "challenge_2fa_captcha"
+    ACCESS_DENIED_WAF = "access_denied_waf"
+    PROXY_ERROR = "proxy_error"
+    INSUFFICIENT_BALANCE = "insufficient_balance"
+    DOM_SELECTOR_MISSING = "dom_selector_missing"
+    STORNO_WINDOW_EXPIRED = "storno_window_expired"
+    STORNO_FAILED = "storno_failed"
+    STORNO_UNVERIFIED = "storno_unverified"
+    LEG2_UNHEDGED_PARTIAL = "leg2_unhedged_partial"
+    CRASH_RECOVERY_UNCERTAIN = "crash_recovery_uncertain"
+    UNHANDLED_EXCEPTION = "unhandled_exception"
+    OPERATOR_EMERGENCY_STOP = "operator_emergency_stop"
+
+    def __str__(self) -> str:
+        return self.value
+
+
+CRITICAL_HALT_ANOMALIES: frozenset[PilotAnomalyCode] = frozenset(
+    {
+        PilotAnomalyCode.UNCERTAIN,
+        PilotAnomalyCode.LOGGED_OUT,
+        PilotAnomalyCode.CHALLENGE_2FA_CAPTCHA,
+        PilotAnomalyCode.ACCESS_DENIED_WAF,
+        PilotAnomalyCode.PROXY_ERROR,
+        PilotAnomalyCode.STORNO_WINDOW_EXPIRED,
+        PilotAnomalyCode.STORNO_FAILED,
+        PilotAnomalyCode.STORNO_UNVERIFIED,
+        PilotAnomalyCode.LEG2_UNHEDGED_PARTIAL,
+        PilotAnomalyCode.CRASH_RECOVERY_UNCERTAIN,
+        PilotAnomalyCode.UNHANDLED_EXCEPTION,
+        PilotAnomalyCode.OPERATOR_EMERGENCY_STOP,
+    }
+)
+
+
+class PilotSubmitStatus(str, Enum):
+    """Outcome of a single micro-pilot leg submit call (never blindly retried)."""
+
+    ACCEPTED = "ACCEPTED"
+    CAPPED = "CAPPED"
+    REJECTED = "REJECTED"
+    UNCERTAIN = "UNCERTAIN"
+    DRY_RUN_STOPPED = "DRY_RUN_STOPPED"
+
+    def __str__(self) -> str:
+        return self.value
+
+
+class PilotCancelStatus(str, Enum):
+    """Outcome of a single micro-pilot online storno cancellation call."""
+
+    CANCELLED = "CANCELLED"
+    REJECTED_WINDOW_EXPIRED = "REJECTED_WINDOW_EXPIRED"
+    REJECTED_UNAVAILABLE = "REJECTED_UNAVAILABLE"
+    REJECTED = "REJECTED"
+    STORNO_UNVERIFIED = "STORNO_UNVERIFIED"
+    UNCERTAIN = "UNCERTAIN"
+    DRY_RUN_STOPPED = "DRY_RUN_STOPPED"
+
+    def __str__(self) -> str:
+        return self.value
+
+
+class PilotAttemptStatus(str, Enum):
+    """High-level audit / attempt status aligned with GET /api/pilot/audits filter."""
+
+    IN_PROGRESS = "IN_PROGRESS"
+    DRY_RUN_COMPLETE = "DRY_RUN_COMPLETE"
+    HEDGED = "HEDGED"
+    STORNO_CONFIRMED = "STORNO_CONFIRMED"
+    ABORTED = "ABORTED"
+    MANUAL_INTERVENTION_REQUIRED = "MANUAL_INTERVENTION_REQUIRED"
+    FAILED = "FAILED"
+
+    def __str__(self) -> str:
+        return self.value
+
+
+# ---------------------------------------------------------------------------
+# Typed Pilot Errors (Clean 1-to-1 HTTP mapping for pilot-api)
+# ---------------------------------------------------------------------------
+
+class PilotError(Exception):
+    """Base error with structured HTTP status, code, sanitized detail, and reasons."""
+
+    http_status: int = 500
+
+    def __init__(
+        self,
+        code: str,
+        detail: str = "",
+        *,
+        reasons: tuple[str, ...] | list[str] = (),
+        extra: Mapping[str, Any] | None = None,
+        http_status: int | None = None,
+    ) -> None:
+        self.code = str(code)
+        self.detail = sanitize_pilot_text(str(detail)) if detail else ""
+        self.reasons = tuple(str(r) for r in reasons)
+        self.extra = dict(sanitize_pilot_payload(extra)) if extra else {}
+        if http_status is not None:
+            self.http_status = int(http_status)
+        super().__init__(f"{self.code}: {self.detail}" if self.detail else self.code)
+
+    def to_error_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"error": self.code}
+        if self.detail:
+            out["detail"] = self.detail
+        if self.reasons:
+            out["reasons"] = list(self.reasons)
+        for k, v in self.extra.items():
+            if k not in out:
+                out[k] = v
+        return out
+
+
+class PilotValidationError(PilotError):
+    """HTTP 400 — malformed/invalid/conflicting/immutable field or bad identifier."""
+
+    http_status: int = 400
+
+
+class PilotNotFoundError(PilotError):
+    """HTTP 404 — missing audit attempt or screenshot."""
+
+    http_status: int = 404
+
+
+class PilotConflictError(PilotError):
+    """HTTP 409 — state conflict (halted without ack, active execution, VNC collision)."""
+
+    http_status: int = 409
+
+
+class PilotPreconditionError(PilotError):
+    """HTTP 422 — policy/precondition/cap failure (env locked, cap exceeded, session logged out)."""
+
+    http_status: int = 422
+
+
+class PilotUnavailableError(PilotError):
+    """HTTP 503 — pilot store/audit/session backend unavailable."""
+
+    http_status: int = 503
+
+
+class PilotAdapterAnomalyError(PilotError):
+    """Raised by a bookmaker adapter on critical runtime anomaly (logout/2FA/CAPTCHA/WAF/proxy)."""
+
+    http_status: int = 503
+
+    def __init__(
+        self,
+        anomaly_code: PilotAnomalyCode,
+        detail: str = "",
+        *,
+        bookmaker: str | None = None,
+    ) -> None:
+        if not isinstance(anomaly_code, PilotAnomalyCode):
+            raise TypeError("anomaly_code must be a PilotAnomalyCode")
+        self.anomaly_code = anomaly_code
+        self.bookmaker = bookmaker
+        super().__init__(
+            anomaly_code.value,
+            detail or anomaly_code.value,
+            extra={"bookmaker": bookmaker} if bookmaker else None,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Strict Validation & Exact-Math Helpers
+# ---------------------------------------------------------------------------
+
+def validate_pilot_bookmaker(bookmaker: Any) -> str:
+    """Strictly validate exact canonical pilot bookmaker ('FortunaSK' or 'NikeSK' ONLY)."""
+    if not isinstance(bookmaker, str) or bookmaker not in PILOT_BOOKMAKERS_SET:
+        raise PilotValidationError(
+            "invalid_bookmaker",
+            f"Unsupported pilot bookmaker: {bookmaker!r}",
+            extra={"allowed": list(PILOT_BOOKMAKERS)},
+        )
+    return bookmaker
+
+
+def require_strict_int(value: Any, name: str, *, min_val: int = 1, max_val: int | None = None) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be a strict int (no bool/float), got {type(value).__name__}")
+    if value < min_val:
+        raise ValueError(f"{name} must be >= {min_val}, got {value}")
+    if max_val is not None and value > max_val:
+        raise ValueError(f"{name} must be <= {max_val}, got {value}")
+    return value
+
+
+def require_finite_ts(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite numeric timestamp, got {value!r}")
+    f = float(value)
+    if not math.isfinite(f):
+        raise ValueError(f"{name} must be a finite numeric timestamp, got {value!r}")
+    return 0.0 if f == 0.0 else f
+
+
+def format_eur_exact(cents: int | None) -> tuple[str | None, str | None]:
+    """Format exact integer EUR cents to (balance_eur '124.50', balance_display '124.50 €').
+
+    Zero floating-point arithmetic.
+    """
+    if cents is None:
+        return (None, None)
+    if isinstance(cents, bool) or not isinstance(cents, int):
+        raise TypeError(f"cents must be strict int or None, got {type(cents).__name__}")
+    sign = "-" if cents < 0 else ""
+    a = abs(cents)
+    eur_str = f"{sign}{a // 100}.{a % 100:02d}"
+    return (eur_str, f"{eur_str} €")
+
+
+def format_eur_cents_short(cents: int) -> str:
+    """Exact EUR string without trailing zeros for whole euros or 2 decimals for cents."""
+    if isinstance(cents, bool) or not isinstance(cents, int):
+        raise TypeError("cents must be strict int")
+    sign = "-" if cents < 0 else ""
+    a = abs(cents)
+    if a % 100 == 0:
+        return f"{sign}{a // 100} €"
+    return f"{sign}{a // 100}.{a % 100:02d} €"
+
+
+def is_pilot_env_live_allowed(env: Mapping[str, str] | None = None) -> bool:
+    """Fail-closed inspection of ``PHASE_B_LIVE_EXECUTION`` for R21 micro-pilot live arming.
+
+    Returns ``True`` ONLY when ``PHASE_B_LIVE_EXECUTION`` is explicitly ``"1"|"true"|"yes"|"on"``.
+    Returns ``False`` when unset, ``"0"|"false"|"off"|"no"``, or any invalid/non-string value.
+    Never modifies ``surebet.execution.state_machine.assert_offline_only``.
+    """
+    source = os.environ if env is None else env
+    raw = source.get(PHASE_B_LIVE_EXECUTION_ENV)
+    if raw is None or not isinstance(raw, str):
+        return False
+    norm = raw.strip().lower()
+    if norm in _ENV_TRUTHY:
+        return True
+    if norm in _ENV_FALSEY:
+        return False
+    # Fail closed on unrecognized garbage values (e.g. "maybe")
+    return False
+
+
+_PILOT_SECRET_KEY_EXACT: frozenset[str] = frozenset(
+    {
+        "token",
+        "bot_token",
+        "telegram_token",
+        "telegram_bot_token",
+        "chat_id",
+        "telegram_chat_id",
+        "password",
+        "passwd",
+        "pwd",
+        "vnc_password",
+        "vnc_passwd",
+        "rfbauth",
+        "secret",
+        "bearer",
+        "authorization",
+        "proxy_authorization",
+        "api_key",
+        "apikey",
+        "x_api_key",
+        "x_auth_token",
+        "cookie",
+        "cookies",
+        "set_cookie",
+        "cf_clearance",
+        "session_id",
+        "sessionid",
+        "phpsessid",
+        "jsessionid",
+        "jwt",
+        "proxy_url",
+        "proxy_pass",
+        "proxy_password",
+        "proxy_auth",
+        "credential",
+        "credentials",
+        "private_key",
+        "owner_key",
+    }
+)
+_PILOT_SECRET_KEY_TOKENS: frozenset[str] = frozenset(
+    {
+        "cookie",
+        "cookies",
+        "authorization",
+        "token",
+        "password",
+        "passwd",
+        "pwd",
+        "rfbauth",
+        "secret",
+        "apikey",
+        "credential",
+        "credentials",
+        "sessionid",
+        "phpsessid",
+        "jsessionid",
+        "jwt",
+        "bearer",
+    }
+)
+
+_TG_API_BOT_URL_RE = re.compile(r"https?://api\.telegram\.org/bot[^\s\"'<>]+", re.IGNORECASE)
+_TG_BOT_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_-])(?:bot)?\d{6,15}:[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])")
+_URL_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^\s/@]+@")
+_AUTH_SCHEME_EXT_RE = re.compile(
+    r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{4,}(?![A-Za-z0-9._~+/=-])"
+)
+_JWT_EXT_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{6,}\.eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}(?![A-Za-z0-9_-])"
+)
+_HEX64_KEY_RE = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{64}(?![0-9a-fA-F])")
+_QUERY_SECRET_EXT_RE = re.compile(
+    r"([?&](?:token|access_token|refresh_token|id_token|auth|auth_token|csrf|csrf_token|xsrf_token|password|passwd|pwd|secret|session|session_id|session_token|sid|phpsessid|jsessionid|cookie|api_key|apikey|jwt)=)[^&#\s\"'<>}\]]+",
+    re.IGNORECASE,
+)
+_INLINE_COOKIE_HEADER_RE = re.compile(
+    r"(?i)\b((?:set-)?cookie\s*[:=]\s*)[^;\r\n<>\"']+(?:\s*;\s*[^;\r\n<>\"']+)*"
+)
+_INLINE_AUTH_HEADER_RE = re.compile(
+    r"(?i)\b((?:proxy-)?authorization|x-api-key|x-auth-token)\s*[:=]\s*[^\r\n,;<>\"']+"
+)
+_HTML_INPUT_SECRET_NAME_THEN_VAL_RE = re.compile(
+    r"(?i)(<input\b[^>]*\b(?:(?:name|id)\s*=\s*[\"'][^\"']*(?:csrf|xsrf|token|secret|pass(?:word|wd)?|auth|session)[^\"']*[\"']|type\s*=\s*[\"']password[\"'])[^>]*\bvalue\s*=\s*[\"'])([^\"']*)([\"'])"
+)
+_HTML_INPUT_VAL_THEN_SECRET_NAME_RE = re.compile(
+    r"(?i)(<input\b[^>]*\bvalue\s*=\s*[\"'])([^\"']*)([\"'][^>]*\b(?:(?:name|id)\s*=\s*[\"'][^\"']*(?:csrf|xsrf|token|secret|pass(?:word|wd)?|auth|session)[^\"']*[\"']|type\s*=\s*[\"']password[\"']))"
+)
+_JSON_SECRET_KV_RE = re.compile(
+    r"(?i)([\"'][A-Za-z0-9_.-]*(?:csrf|xsrf|token|secret|pass(?:word|wd)?|cookie|authorization|api_?key|session_?id|phpsessid|jsessionid|rfbauth|cf_clearance)[A-Za-z0-9_.-]*[\"']\s*:\s*[\"'])([^\"'\\]*(?:\\.[^\"'\\]*)*)([\"'])"
+)
+_INLINE_KV_EXT_RE = re.compile(
+    r"(?i)\b((?:vnc_?pass(?:word|wd)?|bot_?token|telegram_?(?:bot_?)?token|rfbauth|proxy_?pass(?:word)?|x_?api_?key|api_?key|apikey|password|passwd|pwd|csrf_?token|xsrf_?token|csrf|auth_?token|session_?token|access_token|refresh_token|id_token|token|secret|session_?id|phpsessid|jsessionid|cf_clearance)\s*[:=]\s*)([^\s,;\"'<>}\]]+)"
+)
+
+
+def _is_pilot_secret_key(key: str) -> bool:
+    norm = re.sub(r"[^a-z0-9]+", "_", key.strip().lower()).strip("_")
+    if norm in _PILOT_SECRET_KEY_EXACT:
+        return True
+    parts = [p for p in norm.split("_") if p]
+    return any(p in _PILOT_SECRET_KEY_TOKENS for p in parts)
+
+
+def safe_decimal_str(value: Decimal, *, max_abs_exp: int = 18) -> str:
+    """Safely format a finite ``Decimal`` without huge-exponent CPU/RAM expansion."""
+    if not isinstance(value, Decimal) or not value.is_finite():
+        return "?"
+    if abs(value.adjusted()) > max_abs_exp:
+        return "?"
+    return format(value, "f")
+
+
+def strip_url_query(url: str) -> str:
+    """Strip credentials, query string, and fragment from a URL for safe forensic logging."""
+    if not isinstance(url, str) or not url:
+        return ""
+    redacted = sanitize_pilot_text(url.strip())
+    try:
+        parts = urlsplit(redacted)
+        if parts.scheme and parts.netloc:
+            netloc = parts.netloc.rsplit("@", 1)[-1]
+            return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+    except ValueError:
+        pass
+    return redacted.split("?", 1)[0].split("#", 1)[0]
+
+
+def sanitize_pilot_text(value: str) -> str:
+    """Hardened secret redactor covering proxy URLs, Telegram tokens, Basic/Bearer, Cookie, X-API-Key, DOM/JSON secrets, 64-hex keys."""
+    if not isinstance(value, str) or not value:
+        return value
+    out = _TG_API_BOT_URL_RE.sub("https://api.telegram.org/bot<REDACTED>", value)
+    out = _URL_USERINFO_RE.sub(r"\1<REDACTED>@", out)
+    out = _JWT_EXT_RE.sub("<REDACTED_JWT>", out)
+    out = _TG_BOT_TOKEN_RE.sub("<REDACTED_TG_TOKEN>", out)
+    out = _HTML_INPUT_SECRET_NAME_THEN_VAL_RE.sub(r"\1<REDACTED>\3", out)
+    out = _HTML_INPUT_VAL_THEN_SECRET_NAME_RE.sub(r"\1<REDACTED>\3", out)
+    out = _JSON_SECRET_KV_RE.sub(r"\1<REDACTED>\3", out)
+    out = _QUERY_SECRET_EXT_RE.sub(r"\1<REDACTED>", out)
+    out = _INLINE_COOKIE_HEADER_RE.sub(r"\1<REDACTED>", out)
+    out = _INLINE_AUTH_HEADER_RE.sub(lambda m: f"{m.group(1)}: <REDACTED>", out)
+    out = _AUTH_SCHEME_EXT_RE.sub(lambda m: f"{m.group(1)} <REDACTED>", out)
+    out = _INLINE_KV_EXT_RE.sub(r"\1<REDACTED>", out)
+    out = _HEX64_KEY_RE.sub("<REDACTED_KEY>", out)
+    return out
+
+
+def sanitize_pilot_payload(value: Any, *, _depth: int = 0) -> Any:
+    """Recursively sanitize any payload/dataclass into JSON-safe secret-free data (bounded depth & Decimal exp)."""
+    if _depth > 24:
+        return "<TRUNCATED>"
+    if value is None or isinstance(value, (bool, int)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, Decimal):
+        return safe_decimal_str(value)
+    if isinstance(value, Fraction):
+        return f"{value.numerator}/{value.denominator}"
+    if isinstance(value, Enum):
+        return sanitize_pilot_payload(value.value, _depth=_depth + 1)
+    if isinstance(value, str):
+        return sanitize_pilot_text(value)
+    if isinstance(value, (bytes, bytearray)):
+        return "<REDACTED_BYTES>"
+    if is_dataclass(value) and not isinstance(value, type):
+        return sanitize_pilot_payload(asdict(value), _depth=_depth + 1)
+    if isinstance(value, Mapping):
+        clean: dict[str, Any] = {}
+        for k, v in value.items():
+            ks = str(k)
+            if _is_pilot_secret_key(ks):
+                clean[ks] = "<REDACTED>"
+            else:
+                clean[ks] = sanitize_pilot_payload(v, _depth=_depth + 1)
+        return clean
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [sanitize_pilot_payload(item, _depth=_depth + 1) for item in value]
+    return sanitize_pilot_text(str(value))
+
+
+def _freeze_meta(meta: Mapping[str, Any] | None) -> Mapping[str, Any]:
+    if not meta:
+        return _EMPTY_META
+    if not isinstance(meta, Mapping):
+        raise TypeError(f"metadata must be a Mapping, got {type(meta).__name__}")
+    return MappingProxyType({str(k): v for k, v in meta.items()})
+
+
+def _parse_balance_to_cents(raw: Any) -> int | None:
+    """Parse exact EUR balance (int cents or Decimal/str EUR) into non-negative integer cents without floats."""
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise TypeError("balance must not be bool")
+    if isinstance(raw, int):
+        return raw if 0 <= raw <= 10**12 else None
+    if isinstance(raw, Decimal):
+        if not raw.is_finite() or raw < 0 or raw.adjusted() > 10 or raw.adjusted() < -10:
+            return None
+        f = Fraction(raw)
+        return (f.numerator * 100) // f.denominator
+    if isinstance(raw, str):
+        s = raw.strip().replace("€", "").replace("EUR", "").replace(" ", "").replace(",", ".")
+        if not s or len(s) > 48:
+            return None
+        try:
+            d = Decimal(s)
+        except Exception:
+            return None
+        if not d.is_finite() or d < 0 or d.adjusted() > 10 or d.adjusted() < -10:
+            return None
+        f = Fraction(d)
+        return (f.numerator * 100) // f.denominator
+    if isinstance(raw, float):
+        if not math.isfinite(raw) or raw < 0 or raw > 1e10:
+            return None
+        d = Decimal(str(raw))
+        if not d.is_finite() or d.adjusted() > 10 or d.adjusted() < -10:
+            return None
+        f = Fraction(d)
+        return (f.numerator * 100) // f.denominator
+    return None
+
+
+def anomaly_from_access_gate(gate: AccessGateKind) -> PilotAnomalyCode:
+    """Map read-only ``AccessGateKind`` to canonical ``PilotAnomalyCode``."""
+    if gate == AccessGateKind.NONE:
+        return PilotAnomalyCode.NONE
+    if gate in (AccessGateKind.LOGIN_REQUIRED, AccessGateKind.HTTP_401_UNAUTHORIZED):
+        return PilotAnomalyCode.LOGGED_OUT
+    if gate in (AccessGateKind.CAPTCHA, AccessGateKind.CLOUDFLARE_WAF):
+        return PilotAnomalyCode.CHALLENGE_2FA_CAPTCHA
+    if gate == AccessGateKind.HTTP_407_PROXY_AUTH:
+        return PilotAnomalyCode.PROXY_ERROR
+    return PilotAnomalyCode.ACCESS_DENIED_WAF
+
+
+# ---------------------------------------------------------------------------
+# Adapter & Session Immutable DTOs
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class SessionHealthResult:
+    """Typed session & display-only balance snapshot for FortunaSK or NikeSK."""
+
+    bookmaker: str
+    status: PilotSessionStatus
+    logged_in: bool
+    checked_at: float | None = None
+    balance_minor: int | None = None
+    currency: str = "EUR"
+    needs_attention: bool = False
+    attention_reason: str | None = None
+    gate: AccessGateKind = AccessGateKind.NONE
+    anomaly_code: PilotAnomalyCode = PilotAnomalyCode.NONE
+    profile_exists: bool = True
+    perms_ok: bool = True
+    last_login_at: float | None = None
+    login_active: bool = False
+    vnc_started_at: float | None = None
+    detail: str = ""
+
+    def __post_init__(self) -> None:
+        validate_pilot_bookmaker(self.bookmaker)
+        if not isinstance(self.status, PilotSessionStatus):
+            raise TypeError("status must be a PilotSessionStatus")
+        if type(self.logged_in) is not bool:
+            raise TypeError("logged_in must be a bool")
+        if type(self.needs_attention) is not bool:
+            raise TypeError("needs_attention must be a bool")
+        if type(self.login_active) is not bool:
+            raise TypeError("login_active must be a bool")
+        if self.checked_at is not None:
+            object.__setattr__(self, "checked_at", require_finite_ts(self.checked_at, "checked_at"))
+        if self.last_login_at is not None:
+            object.__setattr__(self, "last_login_at", require_finite_ts(self.last_login_at, "last_login_at"))
+        if self.vnc_started_at is not None:
+            object.__setattr__(self, "vnc_started_at", require_finite_ts(self.vnc_started_at, "vnc_started_at"))
+        if self.balance_minor is not None:
+            require_strict_int(self.balance_minor, "balance_minor", min_val=0)
+        if self.currency != "EUR":
+            raise ValueError(f"Only EUR currency is supported, got {self.currency!r}")
+        if not isinstance(self.gate, AccessGateKind):
+            raise TypeError("gate must be an AccessGateKind")
+        if not isinstance(self.anomaly_code, PilotAnomalyCode):
+            raise TypeError("anomaly_code must be a PilotAnomalyCode")
+        if self.status == PilotSessionStatus.LOGGED_IN and not self.logged_in:
+            raise ValueError("status=LOGGED_IN requires logged_in=True")
+        if self.status != PilotSessionStatus.LOGGED_IN and self.logged_in:
+            raise ValueError(f"logged_in=True is inconsistent with status={self.status.value}")
+        object.__setattr__(self, "detail", sanitize_pilot_text(self.detail))
+        if self.attention_reason is not None:
+            object.__setattr__(self, "attention_reason", sanitize_pilot_text(self.attention_reason))
+
+    @property
+    def balance_eur(self) -> str | None:
+        return format_eur_exact(self.balance_minor)[0]
+
+    @property
+    def balance_display(self) -> str | None:
+        return format_eur_exact(self.balance_minor)[1]
+
+    def to_api_dict(self) -> dict[str, Any]:
+        bal_eur, bal_disp = format_eur_exact(self.balance_minor)
+        return {
+            "bookmaker": self.bookmaker,
+            "status": self.status.value,
+            "status_label_sk": PILOT_SESSION_LABELS_SK[self.status],
+            "logged_in": self.logged_in,
+            "needs_attention": self.needs_attention,
+            "attention_reason": self.attention_reason,
+            "balance_minor": self.balance_minor,
+            "balance_eur": bal_eur,
+            "balance_display": bal_disp,
+            "currency": self.currency,
+            "last_checked_at": self.checked_at,
+            "last_login_at": self.last_login_at,
+            "login_active": self.login_active,
+            "vnc": {
+                "active": self.login_active,
+                "bind": PILOT_VNC_BIND,
+                "port": PILOT_VNC_PORT,
+                "vnc_url": PILOT_VNC_URL if self.login_active else None,
+                "ssh_tunnel_cmd": PILOT_VNC_SSH_TUNNEL_CMD if self.login_active else None,
+                "started_at": self.vnc_started_at if self.login_active else None,
+                "idle_timeout_sec": PILOT_VNC_IDLE_TIMEOUT_SEC,
+            },
+        }
+
+
+@dataclass(frozen=True)
+class PilotPrepareRequest:
+    """Typed immutable request for ``PilotBookmakerAdapter.prepare_leg``."""
+
+    attempt_id: str
+    execution_id: str
+    command_id: str
+    leg_role: LegRole
+    bookmaker: str
+    stake_cents: int
+    expected_odds: Decimal
+    requested_at: float
+    min_acceptable_odds: Decimal | None = None
+    match_url: str | None = None
+    match_name: str = ""
+    market: str = ""
+    selection: str = ""
+    outcome: str = ""
+    fixture: str = ""
+    market_id: str = ""
+    selection_id: str = ""
+    currency: str = "EUR"
+    event_start_at: float | None = None
+    metadata: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_META)
+
+    def __post_init__(self) -> None:
+        validate_pilot_bookmaker(self.bookmaker)
+        if not isinstance(self.leg_role, LegRole):
+            raise TypeError("leg_role must be a LegRole")
+        require_strict_int(self.stake_cents, "stake_cents", min_val=1, max_val=PILOT_HARD_MAX_STAKE_CENTS)
+        object.__setattr__(self, "expected_odds", coerce_exact_odds(self.expected_odds, "expected_odds"))
+        if self.min_acceptable_odds is not None:
+            object.__setattr__(
+                self,
+                "min_acceptable_odds",
+                coerce_exact_odds(self.min_acceptable_odds, "min_acceptable_odds"),
+            )
+        object.__setattr__(self, "requested_at", require_finite_ts(self.requested_at, "requested_at"))
+        if self.event_start_at is not None:
+            object.__setattr__(self, "event_start_at", require_finite_ts(self.event_start_at, "event_start_at"))
+        if self.currency != "EUR":
+            raise ValueError(f"Only EUR currency supported, got {self.currency!r}")
+        object.__setattr__(self, "metadata", _freeze_meta(self.metadata))
+
+    @property
+    def stake_eur(self) -> int:
+        return self.stake_cents // 100
+
+
+@dataclass(frozen=True)
+class PilotPrepareResult:
+    """Typed immutable response from ``PilotBookmakerAdapter.prepare_leg``."""
+
+    status: PrepareStatus
+    bookmaker: str
+    observed_at: float
+    live_odds: Decimal | None = None
+    max_stake_cents: int | None = None
+    selection_open: bool = True
+    storno_available: bool | None = None
+    ticket_storno_deadline_at: float | None = None
+    prepare_token: str | None = None
+    anomaly_code: PilotAnomalyCode = PilotAnomalyCode.NONE
+    reason: str = ""
+    metadata: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_META)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.status, PrepareStatus):
+            raise TypeError("status must be a PrepareStatus")
+        validate_pilot_bookmaker(self.bookmaker)
+        object.__setattr__(self, "observed_at", require_finite_ts(self.observed_at, "observed_at"))
+        if self.live_odds is not None:
+            object.__setattr__(self, "live_odds", coerce_exact_odds(self.live_odds, "live_odds"))
+        if self.max_stake_cents is not None:
+            require_strict_int(self.max_stake_cents, "max_stake_cents", min_val=0)
+        if type(self.selection_open) is not bool:
+            raise TypeError("selection_open must be bool")
+        if self.storno_available is not None and type(self.storno_available) is not bool:
+            raise TypeError("storno_available must be bool or None")
+        if self.ticket_storno_deadline_at is not None:
+            object.__setattr__(
+                self,
+                "ticket_storno_deadline_at",
+                require_finite_ts(self.ticket_storno_deadline_at, "ticket_storno_deadline_at"),
+            )
+        if not isinstance(self.anomaly_code, PilotAnomalyCode):
+            raise TypeError("anomaly_code must be a PilotAnomalyCode")
+        if self.status in (PrepareStatus.READY, PrepareStatus.ODDS_SHIFTED, PrepareStatus.CAPPED):
+            if self.live_odds is None:
+                raise ValueError(f"PrepareStatus.{self.status.value} requires live_odds")
+            if not self.selection_open:
+                raise ValueError(f"PrepareStatus.{self.status.value} requires selection_open=True")
+        if self.status == PrepareStatus.CAPPED and self.max_stake_cents is None:
+            raise ValueError("PrepareStatus.CAPPED requires max_stake_cents")
+        object.__setattr__(self, "reason", sanitize_pilot_text(self.reason))
+        object.__setattr__(self, "metadata", _freeze_meta(self.metadata))
+
+
+@dataclass(frozen=True)
+class PilotSubmitRequest:
+    """Typed immutable request for ``PilotBookmakerAdapter.submit_leg``."""
+
+    attempt_id: str
+    execution_id: str
+    intent_id: str
+    command_id: str
+    leg_role: LegRole
+    bookmaker: str
+    stake_cents: int
+    expected_odds: Decimal
+    submitted_at: float
+    min_acceptable_odds: Decimal | None = None
+    prepare_token: str | None = None
+    armed_token: str | None = None
+    match_url: str | None = None
+    match_name: str = ""
+    market: str = ""
+    selection: str = ""
+    outcome: str = ""
+    fixture: str = ""
+    market_id: str = ""
+    selection_id: str = ""
+    currency: str = "EUR"
+    metadata: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_META)
+
+    def __post_init__(self) -> None:
+        validate_pilot_bookmaker(self.bookmaker)
+        if not isinstance(self.leg_role, LegRole):
+            raise TypeError("leg_role must be a LegRole")
+        require_strict_int(self.stake_cents, "stake_cents", min_val=1, max_val=PILOT_HARD_MAX_STAKE_CENTS)
+        if self.stake_cents % 100 != 0:
+            raise ValueError(f"Pilot submit stake_cents must be whole euros (multiple of 100), got {self.stake_cents}")
+        object.__setattr__(self, "expected_odds", coerce_exact_odds(self.expected_odds, "expected_odds"))
+        if self.min_acceptable_odds is not None:
+            object.__setattr__(
+                self,
+                "min_acceptable_odds",
+                coerce_exact_odds(self.min_acceptable_odds, "min_acceptable_odds"),
+            )
+        object.__setattr__(self, "submitted_at", require_finite_ts(self.submitted_at, "submitted_at"))
+        if self.currency != "EUR":
+            raise ValueError(f"Only EUR currency supported, got {self.currency!r}")
+        object.__setattr__(self, "metadata", _freeze_meta(self.metadata))
+
+    @property
+    def stake_eur(self) -> int:
+        return self.stake_cents // 100
+
+
+@dataclass(frozen=True)
+class PilotSubmitResult:
+    """Typed immutable response from ``PilotBookmakerAdapter.submit_leg``."""
+
+    status: PilotSubmitStatus
+    bookmaker: str
+    observed_at: float
+    ticket_id: str | None = None
+    accepted_cents: int | None = None
+    accepted_odds: Decimal | None = None
+    accepted_at: float | None = None
+    storno_activated: bool | None = None
+    ticket_storno_deadline_at: float | None = None
+    anomaly_code: PilotAnomalyCode = PilotAnomalyCode.NONE
+    reason: str = ""
+    metadata: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_META)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.status, PilotSubmitStatus):
+            raise TypeError("status must be a PilotSubmitStatus")
+        validate_pilot_bookmaker(self.bookmaker)
+        object.__setattr__(self, "observed_at", require_finite_ts(self.observed_at, "observed_at"))
+        if self.ticket_id is not None:
+            tid = self.ticket_id.strip()
+            if not tid:
+                raise ValueError("ticket_id must not be empty string")
+            object.__setattr__(self, "ticket_id", tid)
+        if self.accepted_cents is not None:
+            require_strict_int(self.accepted_cents, "accepted_cents", min_val=1)
+        if self.accepted_odds is not None:
+            object.__setattr__(self, "accepted_odds", coerce_exact_odds(self.accepted_odds, "accepted_odds"))
+        if self.accepted_at is not None:
+            object.__setattr__(self, "accepted_at", require_finite_ts(self.accepted_at, "accepted_at"))
+        if not isinstance(self.anomaly_code, PilotAnomalyCode):
+            raise TypeError("anomaly_code must be a PilotAnomalyCode")
+        if self.status in (PilotSubmitStatus.ACCEPTED, PilotSubmitStatus.CAPPED):
+            if not self.ticket_id or self.accepted_cents is None or self.accepted_odds is None or self.accepted_at is None:
+                raise ValueError(
+                    f"PilotSubmitStatus.{self.status.value} requires ticket_id, accepted_cents, accepted_odds, accepted_at"
+                )
+        if self.status in (PilotSubmitStatus.REJECTED, PilotSubmitStatus.DRY_RUN_STOPPED) and self.accepted_cents is not None:
+            raise ValueError(f"PilotSubmitStatus.{self.status.value} must not report accepted_cents")
+        object.__setattr__(self, "reason", sanitize_pilot_text(self.reason))
+        object.__setattr__(self, "metadata", _freeze_meta(self.metadata))
+
+
+@dataclass(frozen=True)
+class PilotCancelResult:
+    """Typed immutable response from ``PilotBookmakerAdapter.cancel_leg_online``."""
+
+    status: PilotCancelStatus
+    bookmaker: str
+    ticket_id: str
+    observed_at: float
+    evidence: DualProofCancellationEvidence = field(default_factory=DualProofCancellationEvidence)
+    anomaly_code: PilotAnomalyCode = PilotAnomalyCode.NONE
+    reason: str = ""
+    metadata: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_META)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.status, PilotCancelStatus):
+            raise TypeError("status must be a PilotCancelStatus")
+        validate_pilot_bookmaker(self.bookmaker)
+        if not isinstance(self.ticket_id, str) or not self.ticket_id.strip():
+            raise ValueError("ticket_id must be non-empty")
+        object.__setattr__(self, "ticket_id", self.ticket_id.strip())
+        object.__setattr__(self, "observed_at", require_finite_ts(self.observed_at, "observed_at"))
+        if not isinstance(self.evidence, DualProofCancellationEvidence):
+            raise TypeError("evidence must be a DualProofCancellationEvidence")
+        if not isinstance(self.anomaly_code, PilotAnomalyCode):
+            raise TypeError("anomaly_code must be a PilotAnomalyCode")
+        object.__setattr__(self, "reason", sanitize_pilot_text(self.reason))
+        object.__setattr__(self, "metadata", _freeze_meta(self.metadata))
+
+
+@dataclass(frozen=True)
+class PilotTicketStatusResult:
+    """Typed immutable response from ``PilotBookmakerAdapter.query_ticket_status``."""
+
+    status: TicketStatus
+    bookmaker: str
+    observed_at: float
+    ticket_id: str | None = None
+    accepted_cents: int | None = None
+    accepted_odds: Decimal | None = None
+    accepted_at: float | None = None
+    provider_proof: ProviderOutcomeProof | None = None
+    dual_proof: DualProofCancellationEvidence | None = None
+    anomaly_code: PilotAnomalyCode = PilotAnomalyCode.NONE
+    reason: str = ""
+    metadata: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_META)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.status, TicketStatus):
+            raise TypeError("status must be a TicketStatus")
+        validate_pilot_bookmaker(self.bookmaker)
+        object.__setattr__(self, "observed_at", require_finite_ts(self.observed_at, "observed_at"))
+        if self.accepted_cents is not None:
+            require_strict_int(self.accepted_cents, "accepted_cents", min_val=1)
+        if self.accepted_odds is not None:
+            object.__setattr__(self, "accepted_odds", coerce_exact_odds(self.accepted_odds, "accepted_odds"))
+        if self.accepted_at is not None:
+            object.__setattr__(self, "accepted_at", require_finite_ts(self.accepted_at, "accepted_at"))
+        if not isinstance(self.anomaly_code, PilotAnomalyCode):
+            raise TypeError("anomaly_code must be a PilotAnomalyCode")
+        object.__setattr__(self, "reason", sanitize_pilot_text(self.reason))
+        object.__setattr__(self, "metadata", _freeze_meta(self.metadata))
+
+
+# ---------------------------------------------------------------------------
+# Opportunity Input & Gate Decision DTOs
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class PilotLegInput:
+    """Single leg of a candidate 2-leg micro-pilot opportunity."""
+
+    bookmaker: str
+    price: Decimal | Fraction | str | int
+    outcome: str
+    fixture: str
+    market_id: str
+    selection_id: str
+    confirmed_at: float | None = None
+    status: str = "open"
+    currency: str = "EUR"
+    semantics: Mapping[str, Any] | None = None
+    event_start_at: float | None = None
+    is_live: bool = False
+    storno_verified: bool = True
+    storno_activated: bool = True
+    ticket_storno_deadline_at: float | None = None
+    match_url: str | None = None
+    event_name: str = ""
+    home: str = ""
+    away: str = ""
+    sport: str = ""
+    league: str = ""
+    market_name: str = ""
+    selection_name: str = ""
+    type_id: str = ""
+    extra: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_META)
+
+
+@dataclass(frozen=True)
+class PilotOpportunity:
+    """Candidate opportunity evaluated and executed by ``PilotEngine``.
+
+    Preserves Scanner/Inspector's raw identity and settlement statuses verbatim
+    without ever mutating or weakening upstream classifications.
+    """
+
+    opportunity_id: str
+    sport: str
+    market: str
+    legs: tuple[PilotLegInput, ...]
+    home: str = ""
+    away: str = ""
+    match_name: str = ""
+    competition: str = ""
+    event: EventIdentity | Mapping[str, Any] | None = None
+    detected_at: float | None = None
+    event_start_at: float | None = None
+    is_live: bool = False
+    # Raw Scanner/Inspector classifications (NEVER mutated by pilot!)
+    settlement: str | None = None              # "verified" | "unverified" | "incompatible" | None
+    settlement_status: str | None = None       # "compatible" | "verified" | "incompatible" | "unknown" | None
+    settlement_completed: str | None = None    # Tier-1 completed
+    settlement_tiers: Mapping[str, Any] | None = None  # {"completed": ..., "postponement": ...}
+    identity_verified: bool = False
+    identity_status: str = "unverified"        # "verified" | "unverified" | "provisional" | "expired" | "conflict" | "mismatch" | "revoked"
+    identity_conflict: bool = False
+    identity_valid_until: float | None = None
+    extra: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_META)
+
+    def resolved_match_name(self) -> str:
+        if self.match_name.strip():
+            return self.match_name.strip()
+        if self.home.strip() and self.away.strip():
+            return f"{self.home.strip()} - {self.away.strip()}"
+        for lg in self.legs:
+            if lg.event_name.strip():
+                return lg.event_name.strip()
+        return self.opportunity_id
+
+
+@dataclass(frozen=True)
+class PilotGateDecision:
+    """Deterministic result of R21 micro-pilot pre-execution gate."""
+
+    allowed: bool
+    blocks: tuple[str, ...]
+    warnings: tuple[str, ...]
+    unverified_pilot_override: bool
+    unverified_override_reasons: tuple[str, ...]
+    leg1: PilotLegInput | None = None
+    leg2: PilotLegInput | None = None
+    leg1_stake_cents: int = 0
+    leg2_stake_cents: int = 0
+    worst_net_cents: int | None = None
+    actual_roi_pct: Decimal | None = None
+
+
+@dataclass(frozen=True)
+class PilotAttemptResult:
+    """Structured final result of ``PilotEngine.execute_opportunity``."""
+
+    attempt_id: str
+    execution_id: str
+    mode: str                                 # "DRY_RUN" | "LIVE"
+    status: PilotAttemptStatus
+    execution_state: ExecutionState | None
+    allowed: bool
+    blocks: tuple[str, ...] = ()
+    unverified_pilot_override: bool = False
+    unverified_override_reasons: tuple[str, ...] = ()
+    leg1_ticket_id: str | None = None
+    leg2_ticket_id: str | None = None
+    leg1_accepted_cents: int | None = None
+    leg2_accepted_cents: int | None = None
+    leg1_accepted_odds: Decimal | None = None
+    leg2_accepted_odds: Decimal | None = None
+    guaranteed_net_cents: int | None = None
+    storno_triggered: bool = False
+    storno_confirmed: bool = False
+    anomaly_code: PilotAnomalyCode = PilotAnomalyCode.NONE
+    halt_triggered: bool = False
+    reason: str = ""
+    audit_dir: str | None = None
+
+
+# ---------------------------------------------------------------------------
+# Protocols (Audit Sink, Adapters, Ledger Bridge, Telegram Notifier)
+# ---------------------------------------------------------------------------
+
+@runtime_checkable
+class AuditStepRecorder(Protocol):
+    """Per-attempt forensic audit recorder passed to adapters & used by PilotEngine."""
+
+    @property
+    def attempt_id(self) -> str: ...
+
+    @property
+    def attempt_dir(self) -> Path: ...
+
+    def record_step(
+        self,
+        *,
+        bookmaker: str,
+        state: str,
+        action: str,
+        outcome: str,
+        leg: str | None = None,
+        selector: str | None = None,
+        frame_url: str | None = None,
+        element_text: str | None = None,
+        click_xy: tuple[int, int] | Mapping[str, int] | None = None,
+        expected_odds: Decimal | str | None = None,
+        observed_odds: Decimal | str | None = None,
+        stake_cents: int | None = None,
+        ticket_id: str | None = None,
+        error_code: str | None = None,
+        error: str | None = None,
+        before_screenshot: str | None = None,
+        after_screenshot: str | None = None,
+        marked_screenshot: str | None = None,
+        dom_snapshot: str | None = None,
+        meta: Mapping[str, Any] | None = None,
+        ts: float | None = None,
+    ) -> dict[str, Any]: ...
+
+    def save_screenshot(
+        self,
+        *,
+        step_seq: int,
+        action: str,
+        phase: str,
+        png_bytes: bytes,
+    ) -> str: ...
+
+    def save_dom_snapshot(
+        self,
+        *,
+        step_seq: int,
+        action: str,
+        dom_html: str | bytes | None = None,
+    ) -> str: ...
+
+
+@runtime_checkable
+class PilotBookmakerAdapter(Protocol):
+    """Strict micro-pilot adapter contract implemented by FortunaSKAdapter & NikeSKAdapter."""
+
+    @property
+    def bookmaker(self) -> str:
+        """Exact canonical bookmaker: 'FortunaSK' or 'NikeSK'."""
+        ...
+
+    @property
+    def adapter_name(self) -> str:
+        """Stable identifier of the adapter implementation."""
+        ...
+
+    @property
+    def is_offline_mock(self) -> bool:
+        """True strictly for offline test/mock adapters."""
+        ...
+
+    def check_session_health(self, *, timeout_sec: float = 15.0) -> SessionHealthResult:
+        """Read-only check of login state, access gates, and display-only balance."""
+        ...
+
+    def prepare_leg(
+        self,
+        request: PilotPrepareRequest,
+        *,
+        audit: AuditStepRecorder | None = None,
+    ) -> PilotPrepareResult:
+        """Live odds/cap/storno re-verification & betslip preparation (0 submit clicks)."""
+        ...
+
+    def submit_leg(
+        self,
+        request: PilotSubmitRequest,
+        *,
+        dry_run: bool = True,
+        audit: AuditStepRecorder | None = None,
+    ) -> PilotSubmitResult:
+        """Single-attempt leg submission. Default dry_run=True halts before Submit with 0 clicks."""
+        ...
+
+    def cancel_leg_online(
+        self,
+        request: CancelTicketRequest,
+        *,
+        dry_run: bool = True,
+        audit: AuditStepRecorder | None = None,
+    ) -> PilotCancelResult:
+        """Online storno cancellation returning DualProofCancellationEvidence (never balance delta alone)."""
+        ...
+
+    def query_ticket_status(
+        self,
+        request: TicketStatusRequest,
+        *,
+        audit: AuditStepRecorder | None = None,
+    ) -> PilotTicketStatusResult:
+        """Read-only ticket status / delayed dual-proof verification query."""
+        ...
+
+
+# ---------------------------------------------------------------------------
+# Compatibility Adapter Wrapper for AG-ADAPTERS-FN kwarg-style methods
+# ---------------------------------------------------------------------------
+
+def _enum_val(val: Any) -> Any:
+    """Unwrap Python 3.11+ ``(str, Enum)`` members safely (``str(MyStrEnum.X)`` -> ``'MyStrEnum.X'``!)."""
+    return val.value if isinstance(val, Enum) else val
+
+
+def _enum_str(val: Any, default: str = "") -> str:
+    unwrapped = _enum_val(val)
+    if unwrapped is None:
+        return default
+    return str(unwrapped)
+
+
+def _coerce_prepare_status(val: Any) -> PrepareStatus:
+    if isinstance(val, PrepareStatus):
+        return val
+    s = _enum_str(val, "UNCERTAIN").strip().upper() or "UNCERTAIN"
+    mapping = {
+        "READY": PrepareStatus.READY,
+        "OK": PrepareStatus.READY,
+        "ODDS_SHIFTED": PrepareStatus.ODDS_SHIFTED,
+        "ODDS_DROPPED": PrepareStatus.ODDS_SHIFTED,
+        "CAPPED": PrepareStatus.CAPPED,
+        "STAKE_CAPPED": PrepareStatus.CAPPED,
+        "REJECTED": PrepareStatus.REJECTED,
+        "INVALID_STAKE": PrepareStatus.REJECTED,
+        "BETSLIP_NOT_EMPTY": PrepareStatus.REJECTED,
+        "SELECTION_NOT_FOUND": PrepareStatus.REJECTED,
+        "SELECTION_SUSPENDED": PrepareStatus.REJECTED,
+        "PAYOUT_MISMATCH": PrepareStatus.REJECTED,
+        "SUBMIT_UNAVAILABLE": PrepareStatus.REJECTED,
+        "SELECTION_AMBIGUOUS": PrepareStatus.UNCERTAIN,
+        "SESSION_UNHEALTHY": PrepareStatus.UNCERTAIN,
+        "NAVIGATION_ERROR": PrepareStatus.UNCERTAIN,
+        "ERROR": PrepareStatus.UNCERTAIN,
+        "UNCERTAIN": PrepareStatus.UNCERTAIN,
+    }
+    return mapping.get(s, PrepareStatus.UNCERTAIN)
+
+
+def _coerce_submit_status(val: Any) -> PilotSubmitStatus:
+    if isinstance(val, PilotSubmitStatus):
+        return val
+    s = _enum_str(val, "UNCERTAIN").strip().upper() or "UNCERTAIN"
+    mapping = {
+        "ACCEPTED": PilotSubmitStatus.ACCEPTED,
+        "CONFIRMED": PilotSubmitStatus.ACCEPTED,
+        "CAPPED": PilotSubmitStatus.CAPPED,
+        "REJECTED": PilotSubmitStatus.REJECTED,
+        "ABORTED": PilotSubmitStatus.REJECTED,
+        "UNCERTAIN": PilotSubmitStatus.UNCERTAIN,
+        "DRY_RUN_STOPPED": PilotSubmitStatus.DRY_RUN_STOPPED,
+        "DRY_RUN_HALT": PilotSubmitStatus.DRY_RUN_STOPPED,
+        "DRY_RUN": PilotSubmitStatus.DRY_RUN_STOPPED,
+        "STOPPED_BEFORE_SUBMIT": PilotSubmitStatus.DRY_RUN_STOPPED,
+    }
+    return mapping.get(s, PilotSubmitStatus.UNCERTAIN)
+
+
+def _coerce_cancel_status(val: Any) -> PilotCancelStatus:
+    if isinstance(val, PilotCancelStatus):
+        return val
+    s = _enum_str(val, "UNCERTAIN").strip().upper() or "UNCERTAIN"
+    mapping = {
+        "CANCELLED": PilotCancelStatus.CANCELLED,
+        "CONFIRMED": PilotCancelStatus.CANCELLED,
+        "STORNO_CONFIRMED": PilotCancelStatus.CANCELLED,
+        "REJECTED_WINDOW_EXPIRED": PilotCancelStatus.REJECTED_WINDOW_EXPIRED,
+        "WINDOW_EXPIRED": PilotCancelStatus.REJECTED_WINDOW_EXPIRED,
+        "REJECTED_UNAVAILABLE": PilotCancelStatus.REJECTED_UNAVAILABLE,
+        "REJECTED": PilotCancelStatus.REJECTED,
+        "STORNO_FAILED": PilotCancelStatus.REJECTED,
+        "STORNO_UNVERIFIED": PilotCancelStatus.STORNO_UNVERIFIED,
+        "UNCERTAIN": PilotCancelStatus.UNCERTAIN,
+        "DRY_RUN_STOPPED": PilotCancelStatus.DRY_RUN_STOPPED,
+        "DRY_RUN_HALT": PilotCancelStatus.DRY_RUN_STOPPED,
+    }
+    return mapping.get(s, PilotCancelStatus.UNCERTAIN)
+
+
+def _coerce_ticket_status(val: Any) -> TicketStatus:
+    if isinstance(val, TicketStatus):
+        return val
+    s = _enum_str(val, "UNKNOWN").strip().upper() or "UNKNOWN"
+    mapping = {
+        "ACCEPTED": TicketStatus.CONFIRMED,
+        "CONFIRMED": TicketStatus.CONFIRMED,
+        "OPEN": TicketStatus.CONFIRMED,
+        "CAPPED": TicketStatus.CAPPED,
+        "REJECTED": TicketStatus.REJECTED,
+        "CANCELLED": TicketStatus.CANCELLED,
+        "STORNO_CONFIRMED": TicketStatus.CANCELLED,
+        "VOID": TicketStatus.CANCELLED,
+        "NOT_FOUND": TicketStatus.UNKNOWN,
+        "PENDING": TicketStatus.PENDING,
+        "UNKNOWN": TicketStatus.UNKNOWN,
+    }
+    if s in mapping:
+        return mapping[s]
+    for member in TicketStatus:
+        if member.value.upper() == s or member.name.upper() == s:
+            return member
+    return TicketStatus.UNKNOWN
+
+
+def _coerce_anomaly_code(val: Any) -> PilotAnomalyCode:
+    if isinstance(val, PilotAnomalyCode):
+        return val
+    if val is None or val == "":
+        return PilotAnomalyCode.NONE
+    norm = _enum_str(val, "").strip().lower()
+    if not norm:
+        return PilotAnomalyCode.NONE
+    explicit = {
+        "none": PilotAnomalyCode.NONE,
+        "healthy": PilotAnomalyCode.NONE,
+        "ok": PilotAnomalyCode.NONE,
+        "logged_out": PilotAnomalyCode.LOGGED_OUT,
+        "session_unhealthy": PilotAnomalyCode.LOGGED_OUT,
+        "challenge_2fa": PilotAnomalyCode.CHALLENGE_2FA_CAPTCHA,
+        "captcha": PilotAnomalyCode.CHALLENGE_2FA_CAPTCHA,
+        "challenge_2fa_captcha": PilotAnomalyCode.CHALLENGE_2FA_CAPTCHA,
+        "waf_blocked": PilotAnomalyCode.ACCESS_DENIED_WAF,
+        "http_blocked": PilotAnomalyCode.ACCESS_DENIED_WAF,
+        "maintenance": PilotAnomalyCode.ACCESS_DENIED_WAF,
+        "geo_block": PilotAnomalyCode.ACCESS_DENIED_WAF,
+        "access_denied_waf": PilotAnomalyCode.ACCESS_DENIED_WAF,
+        "proxy_error": PilotAnomalyCode.PROXY_ERROR,
+        "unknown": PilotAnomalyCode.UNCERTAIN,
+        "uncertain": PilotAnomalyCode.UNCERTAIN,
+        "navigation_error": PilotAnomalyCode.UNCERTAIN,
+        "selection_ambiguous": PilotAnomalyCode.DOM_SELECTOR_MISSING,
+        "submit_unavailable": PilotAnomalyCode.DOM_SELECTOR_MISSING,
+        "storno_failed": PilotAnomalyCode.STORNO_FAILED,
+        "storno_unverified": PilotAnomalyCode.STORNO_UNVERIFIED,
+    }
+    if norm in explicit:
+        return explicit[norm]
+    for member in PilotAnomalyCode:
+        if member.value == norm or member.name.lower() == norm:
+            return member
+    return PilotAnomalyCode.UNCERTAIN
+
+
+def _coerce_access_gate_kind(val: Any) -> AccessGateKind:
+    if isinstance(val, AccessGateKind):
+        return val
+    if val is None or val == "":
+        return AccessGateKind.NONE
+    norm = _enum_str(val, "").strip().lower()
+    if not norm:
+        return AccessGateKind.NONE
+    for member in AccessGateKind:
+        if member.value == norm or member.name.lower() == norm:
+            return member
+    return AccessGateKind.NONE
+
+
+def _filter_kwargs(fn: Callable[..., Any], kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Pass only kwargs accepted by ``fn`` (unless ``fn`` accepts ``**kwargs``)."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return kwargs
+    params = sig.parameters
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return kwargs
+    return {k: v for k, v in kwargs.items() if k in params}
+
+
+def _attr(obj: Any, name: str, default: Any = None) -> Any:
+    if isinstance(obj, Mapping):
+        return obj.get(name, default)
+    return getattr(obj, name, default)
+
+
+def _first_attr(obj: Any, *names: str, default: Any = None) -> Any:
+    """Return the first non-None attribute/key across ``names``, or ``default``."""
+    for name in names:
+        val = obj.get(name) if isinstance(obj, Mapping) else getattr(obj, name, None)
+        if val is not None:
+            return val
+    return default
+
+
+def parse_timestamp_float(val: Any) -> float | None:
+    """Parse finite Unix epoch int/float OR ISO-8601 UTC string into epoch float seconds."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        f = float(val)
+        return (0.0 if f == 0.0 else f) if math.isfinite(f) else None
+    if isinstance(val, str):
+        s = val.strip()
+        if not s or len(s) > 64:
+            return None
+        try:
+            f = float(s)
+            return (0.0 if f == 0.0 else f) if math.isfinite(f) else None
+        except ValueError:
+            pass
+        iso = s[:-1] + "+00:00" if s.endswith(("Z", "z")) else s
+        try:
+            dt = datetime.fromisoformat(iso)
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        ts = dt.timestamp()
+        return (0.0 if ts == 0.0 else ts) if math.isfinite(ts) else None
+    return None
+
+
+def _safe_ts(val: Any, fallback: float) -> float:
+    parsed = parse_timestamp_float(val)
+    return parsed if parsed is not None else float(fallback)
+
+
+def _coerce_cancellation_proof(
+    raw_cp: Any,
+    *,
+    default_bookmaker: str,
+    default_ticket_id: str,
+    default_ts: float,
+) -> CancellationProof | None:
+    if raw_cp is None:
+        return None
+    if isinstance(raw_cp, CancellationProof):
+        return raw_cp
+    to_cp = getattr(raw_cp, "to_cancellation_proof", None)
+    if callable(to_cp):
+        try:
+            built = to_cp()
+            if isinstance(built, CancellationProof):
+                return built
+        except Exception:
+            return None
+    ref = _first_attr(raw_cp, "cancellation_ref", "provider_reference", "reference", "ref", "receipt_id")
+    if not isinstance(ref, str) or not ref.strip():
+        return None
+    tid = _first_attr(raw_cp, "ticket_id", default=default_ticket_id)
+    bm = _first_attr(raw_cp, "bookmaker", default=default_bookmaker)
+    ts = _safe_ts(_first_attr(raw_cp, "cancelled_at", "observed_at", "timestamp"), default_ts)
+    ev_type = _enum_str(_first_attr(raw_cp, "evidence_type", "source", "kind", default="provider_storno_receipt"))
+    try:
+        return CancellationProof(
+            ticket_id=str(tid),
+            bookmaker=str(bm),
+            cancellation_ref=ref.strip(),
+            cancelled_at=ts,
+            evidence_type=ev_type.strip() or "provider_storno_receipt",
+        )
+    except Exception:
+        return None
+
+
+def _coerce_ledger_refund(
+    raw_lr: Any,
+    *,
+    default_bookmaker: str,
+    default_ticket_id: str,
+    default_ts: float,
+) -> LedgerRefundConfirmation | None:
+    if raw_lr is None:
+        return None
+    if isinstance(raw_lr, LedgerRefundConfirmation):
+        return raw_lr
+    to_lr = getattr(raw_lr, "to_ledger_refund_confirmation", None)
+    if callable(to_lr):
+        try:
+            built = to_lr()
+            if isinstance(built, LedgerRefundConfirmation):
+                return built
+        except Exception:
+            return None
+    entry_id = _first_attr(raw_lr, "ledger_entry_id", "ledger_refund_ref", "entry_id", "transaction_id", "ref")
+    if not isinstance(entry_id, str) or not entry_id.strip():
+        return None
+    cents = _first_attr(raw_lr, "refunded_cents", "amount_cents", "credited_cents")
+    if cents is None:
+        eur_val = _first_attr(raw_lr, "refunded_eur", "amount_eur")
+        if eur_val is not None:
+            cents = _parse_balance_to_cents(eur_val)
+    if isinstance(cents, bool) or not isinstance(cents, int) or cents <= 0:
+        return None
+    tid = _first_attr(raw_lr, "ticket_id", default=default_ticket_id)
+    bm = _first_attr(raw_lr, "bookmaker", default=default_bookmaker)
+    ts = _safe_ts(_first_attr(raw_lr, "confirmed_at", "observed_at", "timestamp"), default_ts)
+    currency = _enum_str(_first_attr(raw_lr, "currency", default="EUR")).strip().upper() or "EUR"
+    source = _enum_str(_first_attr(raw_lr, "source", "evidence_type", "kind", default="ledger_refund")).strip() or "ledger_refund"
+    try:
+        return LedgerRefundConfirmation(
+            ticket_id=str(tid),
+            bookmaker=str(bm),
+            ledger_entry_id=entry_id.strip(),
+            refunded_cents=cents,
+            confirmed_at=ts,
+            currency=currency,
+            source=source,
+        )
+    except Exception:
+        return None
+
+
+def _coerce_dual_proof(
+    raw_ev: Any,
+    *,
+    default_bookmaker: str,
+    default_ticket_id: str,
+    default_ts: float,
+) -> DualProofCancellationEvidence | None:
+    if raw_ev is None:
+        return None
+    if isinstance(raw_ev, DualProofCancellationEvidence):
+        return raw_ev
+    to_ev = getattr(raw_ev, "to_evidence", None)
+    if callable(to_ev):
+        try:
+            built = to_ev()
+            if isinstance(built, DualProofCancellationEvidence):
+                return built
+        except Exception:
+            return None
+    cp = _coerce_cancellation_proof(
+        _first_attr(raw_ev, "cancellation_proof", "ticket_id_cancelled_proof"),
+        default_bookmaker=default_bookmaker,
+        default_ticket_id=default_ticket_id,
+        default_ts=default_ts,
+    )
+    lr = _coerce_ledger_refund(
+        _first_attr(raw_ev, "ledger_refund", "ledger_credit_proof"),
+        default_bookmaker=default_bookmaker,
+        default_ticket_id=default_ticket_id,
+        default_ts=default_ts,
+    )
+    bd = _first_attr(raw_ev, "balance_delta")
+    if cp is None and lr is None and not isinstance(bd, BalanceDeltaObservation):
+        return None
+    return DualProofCancellationEvidence(
+        cancellation_proof=cp,
+        ledger_refund=lr,
+        balance_delta=bd if isinstance(bd, BalanceDeltaObservation) else None,
+    )
+
+
+class KwargPilotAdapterWrapper:
+    """Thin compatibility bridge adapting AG-ADAPTERS-FN kwarg-style adapters to ``PilotBookmakerAdapter``.
+
+    Handles BOTH dataclass-based and AG-ADAPTERS-FN ``BaseBrowserExecutionAdapter`` /
+    ``FortunaSKAdapter`` / ``NikeSKAdapter`` signatures & finalized status enums (including
+    ``PilotArmGuard`` factory, ``HEALTHY|CHALLENGE_2FA|CAPTCHA|WAF_BLOCKED``,
+    ``ODDS_DROPPED|STAKE_CAPPED|SESSION_UNHEALTHY``, ``DRY_RUN_HALT``, ``accepted_stake_cents``,
+    ``STORNO_CONFIRMED|STORNO_UNVERIFIED|balance_delta_only``).
+    """
+
+    def __init__(
+        self,
+        inner: Any,
+        *,
+        bookmaker: str,
+        clock: Callable[[], float] | None = None,
+        pilot_guard_factory: Callable[[str], Any] | None = None,
+    ) -> None:
+        self._inner = inner
+        self._bookmaker = validate_pilot_bookmaker(bookmaker)
+        self._clock = clock or (lambda: 0.0)
+        self._pilot_guard_factory = pilot_guard_factory
+        self._prepared_cache: dict[str, Any] = {}
+
+    @property
+    def bookmaker(self) -> str:
+        return self._bookmaker
+
+    @property
+    def adapter_name(self) -> str:
+        return str(getattr(self._inner, "adapter_name", type(self._inner).__name__))
+
+    @property
+    def is_offline_mock(self) -> bool:
+        return bool(getattr(self._inner, "is_offline_mock", False))
+
+    def _build_pilot_guard(self, armed_token: str | None) -> Any:
+        if not armed_token:
+            return None
+        if self._pilot_guard_factory is not None:
+            return self._pilot_guard_factory(armed_token)
+        return None
+
+    def check_session_health(self, *, timeout_sec: float = 15.0) -> SessionHealthResult:
+        raw = self._inner.check_session_health(
+            **_filter_kwargs(self._inner.check_session_health, {"timeout_sec": timeout_sec, "audit": None, "leg": None})
+        )
+        if isinstance(raw, SessionHealthResult):
+            return raw
+
+        raw_logged_in = _first_attr(raw, "logged_in", default=False) is True
+        raw_healthy = _first_attr(raw, "healthy", default=None)
+        profile_exists = _first_attr(raw, "profile_exists", default=True) is not False
+        perms_ok = _first_attr(raw, "perms_ok", "permissions_ok", default=True) is not False
+        guest_detected = _first_attr(raw, "guest_detected", default=False) is True
+        session_expired = _first_attr(raw, "session_expired", default=False) is True
+        active_browser_lock = _first_attr(raw, "active_browser_lock", default=False) is True
+        vnc_login_active = _first_attr(raw, "vnc_login_active", "login_active", default=False) is True
+        raw_status = _enum_str(_first_attr(raw, "status", default=""), "").strip().lower()
+        gate = _coerce_access_gate_kind(_first_attr(raw, "gate", "gate_kind", default=AccessGateKind.NONE))
+
+        anom = _coerce_anomaly_code(_first_attr(raw, "anomaly_code", default=None))
+        if anom == PilotAnomalyCode.NONE and raw_status and raw_status not in ("healthy", "logged_in", "login_in_progress"):
+            anom = _coerce_anomaly_code(raw_status)
+        if anom == PilotAnomalyCode.NONE and gate != AccessGateKind.NONE:
+            anom = anomaly_from_access_gate(gate)
+
+        is_healthy_status = (not raw_status) or raw_status in ("healthy", "logged_in")
+        if raw_status == PilotSessionStatus.LOGIN_IN_PROGRESS.value and vnc_login_active:
+            status = PilotSessionStatus.LOGIN_IN_PROGRESS
+            logged_in = False
+        elif active_browser_lock and not vnc_login_active:
+            status = PilotSessionStatus.NEEDS_ATTENTION
+            logged_in = False
+            if anom == PilotAnomalyCode.NONE:
+                anom = PilotAnomalyCode.UNCERTAIN
+        elif guest_detected or session_expired or not profile_exists:
+            status = PilotSessionStatus.LOGGED_OUT
+            logged_in = False
+            if anom == PilotAnomalyCode.NONE:
+                anom = PilotAnomalyCode.LOGGED_OUT
+        elif not perms_ok:
+            status = PilotSessionStatus.NEEDS_ATTENTION
+            logged_in = False
+            if anom == PilotAnomalyCode.NONE:
+                anom = PilotAnomalyCode.ACCESS_DENIED_WAF
+        elif raw_logged_in and (raw_healthy is not False) and is_healthy_status and anom == PilotAnomalyCode.NONE:
+            status = PilotSessionStatus.LOGGED_IN
+            logged_in = True
+        elif anom in (
+            PilotAnomalyCode.CHALLENGE_2FA_CAPTCHA,
+            PilotAnomalyCode.ACCESS_DENIED_WAF,
+            PilotAnomalyCode.PROXY_ERROR,
+        ) or raw_status == "needs_attention":
+            status = PilotSessionStatus.NEEDS_ATTENTION
+            logged_in = False
+        else:
+            status = PilotSessionStatus.LOGGED_OUT
+            logged_in = False
+            if anom == PilotAnomalyCode.NONE:
+                anom = PilotAnomalyCode.LOGGED_OUT
+
+        bal_minor = _first_attr(raw, "balance_minor", "balance_cents", default=None)
+        if bal_minor is not None:
+            bal_minor = _parse_balance_to_cents(bal_minor)
+        if bal_minor is None:
+            bal_minor = _parse_balance_to_cents(_first_attr(raw, "balance_eur", "balance_display", default=None))
+        if not logged_in:
+            bal_minor = None
+        checked_at = _safe_ts(_first_attr(raw, "checked_at", "last_checked_at", default=None), self._clock())
+        att_reason_val = (
+            "active_browser_lock"
+            if (active_browser_lock and not vnc_login_active)
+            else (_enum_str(_first_attr(raw, "attention_reason", "reason", default=anom.value), anom.value) or anom.value)
+        )
+        return SessionHealthResult(
+            bookmaker=self._bookmaker,
+            status=status,
+            logged_in=logged_in,
+            checked_at=checked_at,
+            balance_minor=bal_minor,
+            needs_attention=(status == PilotSessionStatus.NEEDS_ATTENTION),
+            attention_reason=att_reason_val if status == PilotSessionStatus.NEEDS_ATTENTION else None,
+            gate=gate,
+            anomaly_code=anom,
+            profile_exists=profile_exists,
+            perms_ok=perms_ok,
+            login_active=vnc_login_active and status == PilotSessionStatus.LOGIN_IN_PROGRESS,
+            detail=_enum_str(_first_attr(raw, "detail", "reason", default=""), ""),
+        )
+
+    def prepare_leg(
+        self,
+        request: PilotPrepareRequest,
+        *,
+        audit: AuditStepRecorder | None = None,
+    ) -> PilotPrepareResult:
+        kwargs = _filter_kwargs(
+            self._inner.prepare_leg,
+            {
+                "match_url": request.match_url,
+                "market": request.market,
+                "selection": request.selection or request.outcome,
+                "stake_eur": request.stake_eur,
+                "min_acceptable_odds": request.min_acceptable_odds or request.expected_odds,
+                "audit": audit,
+                "leg": request.leg_role.value,
+            },
+        )
+        raw = self._inner.prepare_leg(**kwargs)
+        if isinstance(raw, PilotPrepareResult):
+            return raw
+        token = _first_attr(raw, "prepare_token", default=None) or f"prep:{request.command_id}"
+        self._prepared_cache[str(token)] = raw
+        raw_status_str = _enum_str(_first_attr(raw, "status", default="UNCERTAIN"), "UNCERTAIN").strip().upper() or "UNCERTAIN"
+        status = _coerce_prepare_status(raw_status_str)
+        max_cents = _first_attr(raw, "max_stake_cents", default=None)
+        if max_cents is None:
+            max_eur = _first_attr(raw, "max_stake_eur", default=None)
+            if max_eur is not None:
+                max_cents = _parse_balance_to_cents(max_eur)
+        live_odds_raw = _first_attr(raw, "live_odds", "observed_odds", default=None)
+        live_odds = coerce_exact_odds(live_odds_raw, "live_odds") if live_odds_raw is not None else None
+        anom = _coerce_anomaly_code(_first_attr(raw, "anomaly_code", default=None))
+        if anom == PilotAnomalyCode.NONE and raw_status_str in (
+            "SESSION_UNHEALTHY",
+            "NAVIGATION_ERROR",
+            "SELECTION_AMBIGUOUS",
+            "ERROR",
+        ):
+            anom = _coerce_anomaly_code(raw_status_str)
+        sel_open = bool(
+            _first_attr(
+                raw,
+                "selection_open",
+                "ready",
+                default=(status in (PrepareStatus.READY, PrepareStatus.ODDS_SHIFTED, PrepareStatus.CAPPED)),
+            )
+        )
+        if status in (PrepareStatus.READY, PrepareStatus.ODDS_SHIFTED, PrepareStatus.CAPPED) and (live_odds is None or not sel_open):
+            status = PrepareStatus.UNCERTAIN
+            sel_open = False
+        if status == PrepareStatus.CAPPED and max_cents is None:
+            max_cents = _first_attr(raw, "stake_cents", default=None)
+            if max_cents is None:
+                status = PrepareStatus.UNCERTAIN
+                sel_open = False
+        raw_dl = _first_attr(raw, "ticket_storno_deadline_at", "storno_deadline_at", default=None)
+        return PilotPrepareResult(
+            status=status,
+            bookmaker=self._bookmaker,
+            observed_at=_safe_ts(_first_attr(raw, "observed_at", default=None), request.requested_at),
+            live_odds=live_odds,
+            max_stake_cents=max_cents,
+            selection_open=sel_open,
+            storno_available=_first_attr(raw, "storno_available", default=None),
+            ticket_storno_deadline_at=_safe_ts(raw_dl, request.requested_at) if raw_dl is not None else None,
+            prepare_token=str(token),
+            anomaly_code=anom,
+            reason=_enum_str(_first_attr(raw, "reason", default=raw_status_str.lower()), ""),
+            metadata=_first_attr(raw, "metadata", default=None) or {},
+        )
+
+    def submit_leg(
+        self,
+        request: PilotSubmitRequest,
+        *,
+        dry_run: bool = True,
+        audit: AuditStepRecorder | None = None,
+    ) -> PilotSubmitResult:
+        prepared = self._prepared_cache.get(request.prepare_token or "")
+        pilot_guard = None if dry_run else self._build_pilot_guard(request.armed_token)
+        kwargs = _filter_kwargs(
+            self._inner.submit_leg,
+            {
+                "prepared_leg": prepared,
+                "stake_eur": request.stake_eur,
+                "expected_odds": request.expected_odds,
+                "min_acceptable_odds": request.min_acceptable_odds,
+                "armed_token": request.armed_token,
+                "pilot_guard": pilot_guard,
+                "dry_run": dry_run,
+                "audit": audit,
+                "leg": request.leg_role.value,
+            },
+        )
+        raw = self._inner.submit_leg(**kwargs)
+        if isinstance(raw, PilotSubmitResult):
+            return raw
+        acc_cents = _first_attr(raw, "accepted_cents", "accepted_stake_cents", default=None)
+        if acc_cents is None:
+            acc_eur = _first_attr(raw, "accepted_stake_eur", default=None)
+            if acc_eur is not None:
+                acc_cents = _parse_balance_to_cents(acc_eur)
+        acc_odds_raw = _first_attr(raw, "accepted_odds", "observed_odds", default=None)
+        acc_odds = coerce_exact_odds(acc_odds_raw, "accepted_odds") if acc_odds_raw is not None else None
+        obs = _safe_ts(_first_attr(raw, "observed_at", default=None), request.submitted_at)
+        status = _coerce_submit_status(_first_attr(raw, "status", default=PilotSubmitStatus.UNCERTAIN))
+        acc_at_raw = _first_attr(raw, "accepted_at", default=None)
+        acc_at = (
+            _safe_ts(acc_at_raw, obs)
+            if acc_at_raw is not None
+            else (obs if status in (PilotSubmitStatus.ACCEPTED, PilotSubmitStatus.CAPPED) else None)
+        )
+        if status in (PilotSubmitStatus.REJECTED, PilotSubmitStatus.DRY_RUN_STOPPED):
+            acc_cents = None
+        anom = _coerce_anomaly_code(_first_attr(raw, "anomaly_code", default=None))
+        if status == PilotSubmitStatus.UNCERTAIN and anom == PilotAnomalyCode.NONE:
+            anom = PilotAnomalyCode.UNCERTAIN
+        deadline_at = _first_attr(raw, "ticket_storno_deadline_at", "storno_deadline_at", default=None)
+        if deadline_at is None and acc_at is not None:
+            win_s = _first_attr(raw, "storno_window_seconds", default=None)
+            if isinstance(win_s, (int, float)) and not isinstance(win_s, bool) and win_s > 0:
+                deadline_at = float(acc_at) + float(win_s)
+        return PilotSubmitResult(
+            status=status,
+            bookmaker=self._bookmaker,
+            observed_at=obs,
+            ticket_id=_first_attr(raw, "ticket_id", default=None),
+            accepted_cents=acc_cents,
+            accepted_odds=acc_odds,
+            accepted_at=acc_at,
+            storno_activated=_first_attr(raw, "storno_activated", default=None),
+            ticket_storno_deadline_at=_safe_ts(deadline_at, obs) if deadline_at is not None else None,
+            anomaly_code=anom,
+            reason=_enum_str(_first_attr(raw, "reason", default=""), ""),
+            metadata=_first_attr(raw, "metadata", default=None) or {},
+        )
+
+    def cancel_leg_online(
+        self,
+        request: CancelTicketRequest,
+        *,
+        dry_run: bool = True,
+        audit: AuditStepRecorder | None = None,
+    ) -> PilotCancelResult:
+        # P0-2: ALWAYS enforce positive integer refund cents (never allow partial-refund tautology!)
+        exp_refund = request.expected_refund_cents
+        if isinstance(exp_refund, bool) or not isinstance(exp_refund, int) or exp_refund <= 0:
+            raise PilotValidationError(
+                "invalid_refund_cents",
+                f"expected_refund_cents must be a strict positive integer, got {exp_refund!r}",
+            )
+        pilot_guard = None if dry_run else self._build_pilot_guard("storno_armed")
+        cancel_fn = self._inner.cancel_leg_online
+        try:
+            c_params = list(inspect.signature(cancel_fn).parameters.values())
+            c_names = {p.name for p in c_params}
+        except (TypeError, ValueError):
+            c_params = []
+            c_names = set()
+        kw_pool = {
+            "expected_refund_cents": exp_refund,
+            "expected_stake_cents": exp_refund,
+            "accepted_at": request.accepted_at,
+            "placed_at": request.accepted_at,
+            "event_start_at": request.event_start_at,
+            "dry_run": dry_run,
+            "pilot_guard": pilot_guard,
+            "audit": audit,
+            "leg": "LEG1",
+        }
+        if c_params and c_params[0].name == "ticket_id_or_request":
+            raw = cancel_fn(request.ticket_id, **_filter_kwargs(cancel_fn, kw_pool))
+        elif c_params and c_params[0].name == "request":
+            raw = cancel_fn(request, **_filter_kwargs(cancel_fn, kw_pool))
+        elif "ticket_id" in c_names:
+            kw_pool["ticket_id"] = request.ticket_id
+            raw = cancel_fn(**_filter_kwargs(cancel_fn, kw_pool))
+        else:
+            raw = cancel_fn(request.ticket_id, **_filter_kwargs(cancel_fn, kw_pool))
+        if isinstance(raw, PilotCancelResult):
+            return raw
+
+        obs = _safe_ts(_first_attr(raw, "observed_at", default=None), request.requested_at)
+        core_res: Any = None
+        to_core = getattr(raw, "to_core_result", None)
+        if callable(to_core):
+            try:
+                core_res = to_core()
+            except Exception:
+                core_res = None
+
+        ev: DualProofCancellationEvidence | None = None
+        if core_res is not None:
+            ev = _coerce_dual_proof(
+                _first_attr(core_res, "evidence", "dual_proof", default=None),
+                default_bookmaker=self._bookmaker,
+                default_ticket_id=request.ticket_id,
+                default_ts=obs,
+            )
+        if ev is None:
+            ev = _coerce_dual_proof(
+                _first_attr(raw, "evidence", "dual_proof", default=None),
+                default_bookmaker=self._bookmaker,
+                default_ticket_id=request.ticket_id,
+                default_ts=obs,
+            )
+        if ev is None:
+            cp = _coerce_cancellation_proof(
+                _first_attr(raw, "cancellation_proof", "ticket_id_cancelled_proof", default=None),
+                default_bookmaker=self._bookmaker,
+                default_ticket_id=request.ticket_id,
+                default_ts=obs,
+            )
+            lr = _coerce_ledger_refund(
+                _first_attr(raw, "ledger_refund", "ledger_credit_proof", default=None),
+                default_bookmaker=self._bookmaker,
+                default_ticket_id=request.ticket_id,
+                default_ts=obs,
+            )
+            bd = _first_attr(raw, "balance_delta", default=None)
+            if bd is None and _first_attr(raw, "balance_delta_only", default=False) is True:
+                bd = BalanceDeltaObservation(
+                    bookmaker=self._bookmaker,
+                    delta_cents=request.expected_refund_cents,
+                    observed_at=obs,
+                    ticket_id=request.ticket_id,
+                )
+            ev = DualProofCancellationEvidence(
+                cancellation_proof=cp,
+                ledger_refund=lr,
+                balance_delta=bd if isinstance(bd, BalanceDeltaObservation) else None,
+            )
+
+        raw_status = _first_attr(raw, "status", default=None)
+        if raw_status is None and core_res is not None:
+            raw_status = _first_attr(core_res, "status", default=None)
+        status = _coerce_cancel_status(raw_status if raw_status is not None else PilotCancelStatus.UNCERTAIN)
+        anom = _coerce_anomaly_code(_first_attr(raw, "anomaly_code", default=None))
+        # Fail-closed: balance_delta_only or verified=False NEVER confirms storno!
+        if _first_attr(raw, "balance_delta_only", default=False) is True or (
+            status == PilotCancelStatus.CANCELLED and _first_attr(raw, "verified", default=None) is False
+        ):
+            status = PilotCancelStatus.STORNO_UNVERIFIED
+            anom = PilotAnomalyCode.STORNO_UNVERIFIED
+        if status == PilotCancelStatus.STORNO_UNVERIFIED and anom == PilotAnomalyCode.NONE:
+            anom = PilotAnomalyCode.STORNO_UNVERIFIED
+        elif status == PilotCancelStatus.UNCERTAIN and anom == PilotAnomalyCode.NONE:
+            anom = PilotAnomalyCode.UNCERTAIN
+        elif status in (PilotCancelStatus.REJECTED, PilotCancelStatus.REJECTED_UNAVAILABLE, PilotCancelStatus.REJECTED_WINDOW_EXPIRED) and anom == PilotAnomalyCode.NONE:
+            anom = PilotAnomalyCode.STORNO_WINDOW_EXPIRED if status == PilotCancelStatus.REJECTED_WINDOW_EXPIRED else PilotAnomalyCode.STORNO_FAILED
+
+        return PilotCancelResult(
+            status=status,
+            bookmaker=self._bookmaker,
+            ticket_id=request.ticket_id,
+            observed_at=obs,
+            evidence=ev,
+            anomaly_code=anom,
+            reason=_enum_str(_first_attr(raw, "reason", default=""), ""),
+            metadata=_first_attr(raw, "metadata", default=None) or {},
+        )
+
+    def query_ticket_status(
+        self,
+        request: TicketStatusRequest,
+        *,
+        audit: AuditStepRecorder | None = None,
+    ) -> PilotTicketStatusResult:
+        fn = getattr(self._inner, "query_ticket_status", None)
+        if not callable(fn):
+            return PilotTicketStatusResult(
+                status=TicketStatus.UNKNOWN,
+                bookmaker=self._bookmaker,
+                observed_at=request.queried_at,
+                ticket_id=request.ticket_id,
+                anomaly_code=PilotAnomalyCode.UNCERTAIN,
+                reason="query_ticket_status_not_supported",
+            )
+        try:
+            q_params = list(inspect.signature(fn).parameters.values())
+            q_names = {p.name for p in q_params}
+        except (TypeError, ValueError):
+            q_params = []
+            q_names = set()
+        q_pool = {
+            "execution_id": request.execution_id,
+            "intent_id": request.intent_id,
+            "expected_stake_cents": request.expected_stake_cents,
+            "expected_refund_cents": request.expected_stake_cents,
+            "for_cancellation": request.for_cancellation,
+            "audit": audit,
+            "leg": "LEG1" if request.for_cancellation else None,
+        }
+        if q_params and q_params[0].name == "ticket_id_or_request":
+            first_arg: Any = request.ticket_id if request.ticket_id else request
+            raw = fn(first_arg, **_filter_kwargs(fn, q_pool))
+        elif "ticket_id" in q_names and not (q_params and q_params[0].name == "request"):
+            q_pool["ticket_id"] = request.ticket_id
+            raw = fn(**_filter_kwargs(fn, q_pool))
+        else:
+            raw = fn(request, **_filter_kwargs(fn, {"audit": audit}))
+        if isinstance(raw, PilotTicketStatusResult):
+            return raw
+        obs = _safe_ts(_first_attr(raw, "observed_at", default=None), request.queried_at)
+        tid = _first_attr(raw, "ticket_id", default=request.ticket_id)
+        dp = _coerce_dual_proof(
+            _first_attr(raw, "dual_proof", "evidence", default=None),
+            default_bookmaker=self._bookmaker,
+            default_ticket_id=str(tid or ""),
+            default_ts=obs,
+        )
+        if dp is None and (_first_attr(raw, "cancellation_proof", "ticket_id_cancelled_proof", "ledger_refund", "ledger_credit_proof") is not None):
+            dp = _coerce_dual_proof(
+                raw,
+                default_bookmaker=self._bookmaker,
+                default_ticket_id=str(tid or ""),
+                default_ts=obs,
+            )
+        acc_at_raw = _first_attr(raw, "accepted_at", default=None)
+        return PilotTicketStatusResult(
+            status=_coerce_ticket_status(_first_attr(raw, "status", default=TicketStatus.UNKNOWN)),
+            bookmaker=self._bookmaker,
+            observed_at=obs,
+            ticket_id=tid,
+            accepted_cents=_first_attr(raw, "accepted_cents", "accepted_stake_cents", default=None),
+            accepted_odds=_first_attr(raw, "accepted_odds", "observed_odds", default=None),
+            accepted_at=_safe_ts(acc_at_raw, obs) if acc_at_raw is not None else None,
+            provider_proof=_first_attr(raw, "provider_proof", default=None),
+            dual_proof=dp,
+            anomaly_code=_coerce_anomaly_code(_first_attr(raw, "anomaly_code", default=None)),
+            reason=_enum_str(_first_attr(raw, "reason", default=""), ""),
+            metadata=_first_attr(raw, "metadata", default=None) or {},
+        )
+
+
+def _uses_request_dataclass_api(adapter: Any) -> bool:
+    """Distinguish native ``PilotBookmakerAdapter`` (1 positional request DTO) from kwarg-style AG-ADAPTERS-FN adapters."""
+    prep = getattr(adapter, "prepare_leg", None)
+    sub = getattr(adapter, "submit_leg", None)
+    if not callable(prep) or not callable(sub):
+        return False
+    try:
+        p_params = list(inspect.signature(prep).parameters.values())
+        s_params = list(inspect.signature(sub).parameters.values())
+    except (TypeError, ValueError):
+        return False
+    p_names = {p.name for p in p_params}
+    s_names = {p.name for p in s_params}
+    if ({"match_url", "market", "selection", "stake_eur"} & p_names) or (
+        {"prepared_leg", "pilot_guard"} & s_names
+    ):
+        return False
+    pos_kinds = (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    p_pos = [p for p in p_params if p.kind in pos_kinds]
+    s_pos = [p for p in s_params if p.kind in pos_kinds]
+    return len(p_pos) == 1 and len(s_pos) == 1
+
+
+def adapt_kwarg_adapter(
+    adapter: Any,
+    *,
+    bookmaker: str,
+    clock: Callable[[], float] | None = None,
+    pilot_guard_factory: Callable[[str], Any] | None = None,
+) -> PilotBookmakerAdapter:
+    """Return ``adapter`` directly if it already satisfies ``PilotBookmakerAdapter``'s request API, else wrap it."""
+    if isinstance(adapter, PilotBookmakerAdapter) and _uses_request_dataclass_api(adapter):
+        validate_pilot_bookmaker(adapter.bookmaker)
+        return adapter
+    return KwargPilotAdapterWrapper(
+        adapter,
+        bookmaker=bookmaker,
+        clock=clock,
+        pilot_guard_factory=pilot_guard_factory,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Null No-Op Fallbacks for Ledger Bridge & Telegram Notifier
+# ---------------------------------------------------------------------------
+
+class NullPilotLedgerBridge:
+    """Offline no-op BetTracker v2 bridge used when ledger integration is not wired."""
+
+    def __init__(self) -> None:
+        self.events: list[tuple[str, Any]] = []
+
+    def record_leg1_placed(self, fill: Any) -> dict[str, Any]:
+        self.events.append(("leg1_placed", fill))
+        return {"op_id": f"noop-op-{len(self.events)}", "ticket_id": f"noop-tk-{len(self.events)}", "status": "noop"}
+
+    def record_arb_complete(self, arb: Any) -> dict[str, Any]:
+        self.events.append(("arb_complete", arb))
+        return {"op_id": f"noop-op-{len(self.events)}", "ticket_id": f"noop-tk-{len(self.events)}", "status": "noop"}
+
+    def record_leg2_unhedged(self, fill: Any) -> dict[str, Any]:
+        self.events.append(("leg2_unhedged", fill))
+        return {"op_id": f"noop-op-{len(self.events)}", "ticket_id": f"noop-tk-{len(self.events)}", "status": "noop"}
+
+    def record_leg1_storno_confirmed(self, storno: Any) -> dict[str, Any]:
+        self.events.append(("storno_confirmed", storno))
+        return {"op_id": f"noop-op-{len(self.events)}", "status": "noop"}
+
+    def record_submit_uncertain(self, rec: Any) -> dict[str, Any]:
+        self.events.append(("submit_uncertain", rec))
+        return {"op_id": f"noop-op-{len(self.events)}", "status": "noop"}
+
+    def record_needs_manual(self, req: Any) -> dict[str, Any]:
+        self.events.append(("needs_manual", req))
+        return {"op_id": f"noop-op-{len(self.events)}", "status": "noop"}
+
+
+class NullPilotTelegramNotifier:
+    """Offline no-op Telegram notifier recording calls without network I/O."""
+
+    def __init__(self) -> None:
+        self.messages: list[tuple[str, dict[str, Any]]] = []
+
+    def notify_leg1_placed(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        self.messages.append(("leg1_placed", {"args": args, "kwargs": kwargs}))
+        return {"ok": True, "kind": "noop", "alert_type": "leg1_placed"}
+
+    def notify_leg2_complete(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        self.messages.append(("leg2_complete", {"args": args, "kwargs": kwargs}))
+        return {"ok": True, "kind": "noop", "alert_type": "leg2_complete"}
+
+    def notify_storno_starting(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        self.messages.append(("storno_starting", {"args": args, "kwargs": kwargs}))
+        return {"ok": True, "kind": "noop", "alert_type": "storno_starting"}
+
+    def notify_storno_confirmed(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        self.messages.append(("storno_confirmed", {"args": args, "kwargs": kwargs}))
+        return {"ok": True, "kind": "noop", "alert_type": "storno_confirmed"}
+
+    def notify_storno_failed(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        self.messages.append(("storno_failed", {"args": args, "kwargs": kwargs}))
+        return {"ok": True, "kind": "noop", "alert_type": "storno_failed"}
+
+    def notify_anomaly_stop(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        self.messages.append(("anomaly_stop", {"args": args, "kwargs": kwargs}))
+        return {"ok": True, "kind": "noop", "alert_type": "anomaly_stop"}
+
+
+# ---------------------------------------------------------------------------
+# Deterministic Offline MockPilotAdapter (For Unit & Adversarial Tests)
+# ---------------------------------------------------------------------------
+
+# Minimal valid 1x1 transparent PNG for offline forensic screenshot tests
+TINY_VALID_PNG: bytes = (
+    b"\x89PNG\r\n\x1a\n"
+    b"\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89"
+    b"\x00\x00\x00\nIDATx\x9cc\x00\x01\x00\x00\x05\x00\x01\r\n-\xb4"
+    b"\x00\x00\x00\x00IEND\xaeB`\x82"
+)
+
+
+class MockPilotAdapter:
+    """100% offline deterministic mock implementing ``PilotBookmakerAdapter``."""
+
+    def __init__(
+        self,
+        bookmaker: str,
+        *,
+        logged_in: bool = True,
+        balance_minor: int | None = 25000,
+        session_anomaly: PilotAnomalyCode = PilotAnomalyCode.NONE,
+        prepare_status: PrepareStatus = PrepareStatus.READY,
+        prepare_odds: Decimal | str | None = None,
+        prepare_max_stake_cents: int | None = None,
+        prepare_anomaly: PilotAnomalyCode = PilotAnomalyCode.NONE,
+        prepare_exception: Exception | None = None,
+        submit_status: PilotSubmitStatus = PilotSubmitStatus.ACCEPTED,
+        submit_accepted_cents: int | None = None,
+        submit_accepted_odds: Decimal | str | None = None,
+        submit_anomaly: PilotAnomalyCode = PilotAnomalyCode.NONE,
+        submit_exception: Exception | None = None,
+        storno_activated: bool = True,
+        cancel_status: PilotCancelStatus = PilotCancelStatus.CANCELLED,
+        cancel_mode: str = "valid_dual_proof",  # valid_dual_proof | balance_delta_only | cancel_only | ledger_only | recycled_ref | wrong_amount | split_then_dual_proof
+        cancel_anomaly: PilotAnomalyCode = PilotAnomalyCode.NONE,
+        cancel_exception: Exception | None = None,
+        query_status: TicketStatus = TicketStatus.UNKNOWN,
+        emit_screenshots: bool = True,
+    ) -> None:
+        self._bookmaker = validate_pilot_bookmaker(bookmaker)
+        self.logged_in = logged_in
+        self.balance_minor = balance_minor
+        self.session_anomaly = session_anomaly
+        self.prepare_status = prepare_status
+        self.prepare_odds = coerce_exact_odds(prepare_odds, "prepare_odds") if prepare_odds is not None else None
+        self.prepare_max_stake_cents = prepare_max_stake_cents
+        self.prepare_anomaly = prepare_anomaly
+        self.prepare_exception = prepare_exception
+        self.submit_status = submit_status
+        self.submit_accepted_cents = submit_accepted_cents
+        self.submit_accepted_odds = (
+            coerce_exact_odds(submit_accepted_odds, "submit_accepted_odds")
+            if submit_accepted_odds is not None
+            else None
+        )
+        self.submit_anomaly = submit_anomaly
+        self.submit_exception = submit_exception
+        self.storno_activated = storno_activated
+        self.cancel_status = cancel_status
+        self.cancel_mode = cancel_mode
+        self.cancel_anomaly = cancel_anomaly
+        self.cancel_exception = cancel_exception
+        self.query_status = query_status
+        self.emit_screenshots = emit_screenshots
+
+        self.prepare_calls: list[PilotPrepareRequest] = []
+        self.submit_calls: list[tuple[PilotSubmitRequest, bool]] = []
+        self.cancel_calls: list[tuple[CancelTicketRequest, bool]] = []
+        self.query_calls: list[TicketStatusRequest] = []
+        self._ticket_seq = 0
+        self._step_seq = 10
+
+    @property
+    def bookmaker(self) -> str:
+        return self._bookmaker
+
+    @property
+    def adapter_name(self) -> str:
+        return f"mock_pilot_{self._bookmaker.lower()}"
+
+    @property
+    def is_offline_mock(self) -> bool:
+        return True
+
+    def check_session_health(self, *, timeout_sec: float = 15.0) -> SessionHealthResult:
+        if self.session_anomaly != PilotAnomalyCode.NONE:
+            is_att = self.session_anomaly in (
+                PilotAnomalyCode.CHALLENGE_2FA_CAPTCHA,
+                PilotAnomalyCode.ACCESS_DENIED_WAF,
+                PilotAnomalyCode.PROXY_ERROR,
+            )
+            return SessionHealthResult(
+                bookmaker=self._bookmaker,
+                status=PilotSessionStatus.NEEDS_ATTENTION if is_att else PilotSessionStatus.LOGGED_OUT,
+                logged_in=False,
+                checked_at=1.0,
+                balance_minor=None,
+                needs_attention=is_att,
+                attention_reason=self.session_anomaly.value if is_att else None,
+                anomaly_code=self.session_anomaly,
+                detail=f"mock_session_{self.session_anomaly.value}",
+            )
+        if not self.logged_in:
+            return SessionHealthResult(
+                bookmaker=self._bookmaker,
+                status=PilotSessionStatus.LOGGED_OUT,
+                logged_in=False,
+                checked_at=1.0,
+                balance_minor=None,
+                anomaly_code=PilotAnomalyCode.LOGGED_OUT,
+                detail="logged_out",
+            )
+        return SessionHealthResult(
+            bookmaker=self._bookmaker,
+            status=PilotSessionStatus.LOGGED_IN,
+            logged_in=True,
+            checked_at=1.0,
+            balance_minor=self.balance_minor,
+            detail="ok",
+        )
+
+    def _next_step_seq(self) -> int:
+        self._step_seq += 1
+        return self._step_seq
+
+    def prepare_leg(
+        self,
+        request: PilotPrepareRequest,
+        *,
+        audit: AuditStepRecorder | None = None,
+    ) -> PilotPrepareResult:
+        self.prepare_calls.append(request)
+        if self.prepare_exception is not None:
+            raise self.prepare_exception
+        obs = request.requested_at + 0.1
+        live_odds = self.prepare_odds or request.expected_odds
+        before_png = after_png = None
+        if audit is not None and self.emit_screenshots:
+            s = self._next_step_seq()
+            before_png = audit.save_screenshot(step_seq=s, action=f"prepare_{request.leg_role.value.lower()}", phase="before", png_bytes=TINY_VALID_PNG)
+            after_png = audit.save_screenshot(step_seq=s, action=f"prepare_{request.leg_role.value.lower()}", phase="after", png_bytes=TINY_VALID_PNG)
+            audit.record_step(
+                bookmaker=self._bookmaker,
+                leg=request.leg_role.value,
+                state="PLANNED" if request.leg_role == LegRole.LEG1 else "LEG2_RECALC",
+                action="prepare_leg",
+                selector="[data-testid='odd-btn']",
+                click_xy=(412, 288),
+                expected_odds=request.expected_odds,
+                observed_odds=live_odds if self.prepare_status in (PrepareStatus.READY, PrepareStatus.ODDS_SHIFTED, PrepareStatus.CAPPED) else None,
+                stake_cents=request.stake_cents,
+                outcome=self.prepare_status.value.lower(),
+                error_code=None if self.prepare_anomaly == PilotAnomalyCode.NONE else self.prepare_anomaly.value,
+                before_screenshot=before_png,
+                after_screenshot=after_png,
+                ts=obs,
+            )
+        if self.prepare_anomaly != PilotAnomalyCode.NONE:
+            return PilotPrepareResult(
+                status=PrepareStatus.UNCERTAIN,
+                bookmaker=self._bookmaker,
+                observed_at=obs,
+                selection_open=False,
+                anomaly_code=self.prepare_anomaly,
+                reason=self.prepare_anomaly.value,
+            )
+        if self.prepare_status in (PrepareStatus.REJECTED, PrepareStatus.UNCERTAIN):
+            return PilotPrepareResult(
+                status=self.prepare_status,
+                bookmaker=self._bookmaker,
+                observed_at=obs,
+                selection_open=False,
+                reason=f"mock_prepare_{self.prepare_status.value.lower()}",
+            )
+        return PilotPrepareResult(
+            status=self.prepare_status,
+            bookmaker=self._bookmaker,
+            observed_at=obs,
+            live_odds=live_odds,
+            max_stake_cents=self.prepare_max_stake_cents,
+            selection_open=True,
+            storno_available=self.storno_activated,
+            prepare_token=f"tok:{request.command_id}",
+            reason="ok",
+        )
+
+    def submit_leg(
+        self,
+        request: PilotSubmitRequest,
+        *,
+        dry_run: bool = True,
+        audit: AuditStepRecorder | None = None,
+    ) -> PilotSubmitResult:
+        self.submit_calls.append((request, dry_run))
+        if self.submit_exception is not None:
+            raise self.submit_exception
+        obs = request.submitted_at + 0.2
+        if dry_run:
+            if audit is not None and self.emit_screenshots:
+                s = self._next_step_seq()
+                b = audit.save_screenshot(step_seq=s, action=f"dry_run_{request.leg_role.value.lower()}", phase="before", png_bytes=TINY_VALID_PNG)
+                m = audit.save_screenshot(step_seq=s, action=f"dry_run_{request.leg_role.value.lower()}", phase="marked", png_bytes=TINY_VALID_PNG)
+                audit.record_step(
+                    bookmaker=self._bookmaker,
+                    leg=request.leg_role.value,
+                    state="PLANNED",
+                    action="dry_run_stop_before_submit",
+                    selector="[data-testid='betslip-submit']",
+                    click_xy=(1180, 640),
+                    expected_odds=request.expected_odds,
+                    observed_odds=request.expected_odds,
+                    stake_cents=request.stake_cents,
+                    outcome="dry_run_stopped_before_submit",
+                    before_screenshot=b,
+                    marked_screenshot=m,
+                    ts=obs,
+                )
+            return PilotSubmitResult(
+                status=PilotSubmitStatus.DRY_RUN_STOPPED,
+                bookmaker=self._bookmaker,
+                observed_at=obs,
+                reason="dry_run_stop_before_submit",
+                metadata={"dry_run": True, "submit_clicks": 0},
+            )
+        if not request.armed_token:
+            raise PilotPreconditionError("missing_armed_token", "Refusing live submit without armed_token")
+        if self.submit_anomaly != PilotAnomalyCode.NONE:
+            return PilotSubmitResult(
+                status=PilotSubmitStatus.UNCERTAIN,
+                bookmaker=self._bookmaker,
+                observed_at=obs,
+                anomaly_code=self.submit_anomaly,
+                reason=self.submit_anomaly.value,
+            )
+        if self.submit_status in (PilotSubmitStatus.ACCEPTED, PilotSubmitStatus.CAPPED):
+            self._ticket_seq += 1
+            prefix = "FT" if self._bookmaker == PILOT_LEG1_BOOKMAKER else "NK"
+            tid = f"{prefix}-{self._ticket_seq:06d}"
+            acc_cents = self.submit_accepted_cents if self.submit_accepted_cents is not None else request.stake_cents
+            acc_odds = self.submit_accepted_odds or request.expected_odds
+            if audit is not None and self.emit_screenshots:
+                s = self._next_step_seq()
+                b = audit.save_screenshot(step_seq=s, action=f"submit_{request.leg_role.value.lower()}", phase="before", png_bytes=TINY_VALID_PNG)
+                a = audit.save_screenshot(step_seq=s, action=f"submit_{request.leg_role.value.lower()}", phase="after", png_bytes=TINY_VALID_PNG)
+                audit.record_step(
+                    bookmaker=self._bookmaker,
+                    leg=request.leg_role.value,
+                    state="LEG1_SUBMITTING" if request.leg_role == LegRole.LEG1 else "LEG2_SUBMITTING",
+                    action="submit_leg",
+                    selector="[data-testid='betslip-submit']",
+                    click_xy=(1180, 640),
+                    expected_odds=request.expected_odds,
+                    observed_odds=acc_odds,
+                    stake_cents=acc_cents,
+                    ticket_id=tid,
+                    outcome=self.submit_status.value.lower(),
+                    before_screenshot=b,
+                    after_screenshot=a,
+                    ts=obs,
+                )
+            return PilotSubmitResult(
+                status=self.submit_status,
+                bookmaker=self._bookmaker,
+                observed_at=obs,
+                ticket_id=tid,
+                accepted_cents=acc_cents,
+                accepted_odds=acc_odds,
+                accepted_at=obs,
+                storno_activated=self.storno_activated,
+                reason="ok",
+            )
+        if self.submit_status == PilotSubmitStatus.REJECTED:
+            return PilotSubmitResult(
+                status=PilotSubmitStatus.REJECTED,
+                bookmaker=self._bookmaker,
+                observed_at=obs,
+                reason="mock_provider_rejected",
+            )
+        return PilotSubmitResult(
+            status=PilotSubmitStatus.UNCERTAIN,
+            bookmaker=self._bookmaker,
+            observed_at=obs,
+            anomaly_code=PilotAnomalyCode.UNCERTAIN,
+            reason="mock_submit_timeout",
+        )
+
+    def cancel_leg_online(
+        self,
+        request: CancelTicketRequest,
+        *,
+        dry_run: bool = True,
+        audit: AuditStepRecorder | None = None,
+    ) -> PilotCancelResult:
+        self.cancel_calls.append((request, dry_run))
+        if self.cancel_exception is not None:
+            raise self.cancel_exception
+        obs = request.requested_at + 0.3
+        if dry_run:
+            return PilotCancelResult(
+                status=PilotCancelStatus.DRY_RUN_STOPPED,
+                bookmaker=self._bookmaker,
+                ticket_id=request.ticket_id,
+                observed_at=obs,
+                reason="dry_run_stop_before_cancel",
+            )
+        if self.cancel_anomaly != PilotAnomalyCode.NONE:
+            return PilotCancelResult(
+                status=PilotCancelStatus.UNCERTAIN,
+                bookmaker=self._bookmaker,
+                ticket_id=request.ticket_id,
+                observed_at=obs,
+                anomaly_code=self.cancel_anomaly,
+                reason=self.cancel_anomaly.value,
+            )
+        if self.cancel_status != PilotCancelStatus.CANCELLED:
+            return PilotCancelResult(
+                status=self.cancel_status,
+                bookmaker=self._bookmaker,
+                ticket_id=request.ticket_id,
+                observed_at=obs,
+                anomaly_code=PilotAnomalyCode.STORNO_FAILED,
+                reason=f"mock_cancel_{self.cancel_status.value.lower()}",
+            )
+
+        cp = CancellationProof(
+            ticket_id=request.ticket_id,
+            bookmaker=self._bookmaker,
+            cancellation_ref=f"CREF-{request.ticket_id}",
+            cancelled_at=obs,
+            evidence_type="provider_storno_receipt",
+        )
+        lr = LedgerRefundConfirmation(
+            ticket_id=request.ticket_id,
+            bookmaker=self._bookmaker,
+            ledger_entry_id=f"LREF-{request.ticket_id}",
+            refunded_cents=request.expected_refund_cents,
+            confirmed_at=obs,
+            currency="EUR",
+            source="ledger_refund",
+        )
+        bd = BalanceDeltaObservation(
+            bookmaker=self._bookmaker,
+            delta_cents=request.expected_refund_cents,
+            observed_at=obs,
+            ticket_id=request.ticket_id,
+        )
+
+        if self.cancel_mode == "valid_dual_proof":
+            ev = DualProofCancellationEvidence(cancellation_proof=cp, ledger_refund=lr, balance_delta=bd)
+        elif self.cancel_mode == "balance_delta_only":
+            ev = DualProofCancellationEvidence(balance_delta=bd)
+        elif self.cancel_mode == "cancel_only":
+            ev = DualProofCancellationEvidence(cancellation_proof=cp, balance_delta=bd)
+        elif self.cancel_mode == "ledger_only":
+            ev = DualProofCancellationEvidence(ledger_refund=lr, balance_delta=bd)
+        elif self.cancel_mode == "recycled_ref":
+            bad_lr = LedgerRefundConfirmation(
+                ticket_id=request.ticket_id,
+                bookmaker=self._bookmaker,
+                ledger_entry_id=cp.cancellation_ref,
+                refunded_cents=request.expected_refund_cents,
+                confirmed_at=obs,
+                currency="EUR",
+                source="ledger_refund",
+            )
+            ev = DualProofCancellationEvidence(cancellation_proof=cp, ledger_refund=bad_lr)
+        elif self.cancel_mode == "wrong_amount":
+            bad_lr = LedgerRefundConfirmation(
+                ticket_id=request.ticket_id,
+                bookmaker=self._bookmaker,
+                ledger_entry_id=f"LREF-{request.ticket_id}",
+                refunded_cents=max(1, request.expected_refund_cents - 100),
+                confirmed_at=obs,
+                currency="EUR",
+                source="ledger_refund",
+            )
+            ev = DualProofCancellationEvidence(cancellation_proof=cp, ledger_refund=bad_lr)
+        elif self.cancel_mode == "split_then_dual_proof":
+            ev = DualProofCancellationEvidence(cancellation_proof=cp)
+        else:
+            ev = DualProofCancellationEvidence()
+
+        if audit is not None and self.emit_screenshots:
+            s = self._next_step_seq()
+            p = audit.save_screenshot(step_seq=s, action="storno_leg1", phase="proof", png_bytes=TINY_VALID_PNG)
+            audit.record_step(
+                bookmaker=self._bookmaker,
+                leg="LEG1",
+                state="STORNO_SUBMITTING",
+                action="cancel_leg_online",
+                ticket_id=request.ticket_id,
+                stake_cents=request.expected_refund_cents,
+                outcome=self.cancel_mode,
+                after_screenshot=p,
+                ts=obs,
+            )
+
+        return PilotCancelResult(
+            status=PilotCancelStatus.CANCELLED,
+            bookmaker=self._bookmaker,
+            ticket_id=request.ticket_id,
+            observed_at=obs,
+            evidence=ev,
+            reason="ok",
+        )
+
+    def query_ticket_status(
+        self,
+        request: TicketStatusRequest,
+        *,
+        audit: AuditStepRecorder | None = None,
+    ) -> PilotTicketStatusResult:
+        self.query_calls.append(request)
+        obs = request.queried_at + 0.1
+        if request.for_cancellation and self.cancel_mode == "split_then_dual_proof" and request.ticket_id:
+            lr = LedgerRefundConfirmation(
+                ticket_id=request.ticket_id,
+                bookmaker=self._bookmaker,
+                ledger_entry_id=f"LREF-DELAYED-{request.ticket_id}",
+                refunded_cents=int(request.expected_stake_cents or 100),
+                confirmed_at=obs,
+                currency="EUR",
+                source="ledger_credit",
+            )
+            return PilotTicketStatusResult(
+                status=TicketStatus.CANCELLED,
+                bookmaker=self._bookmaker,
+                observed_at=obs,
+                ticket_id=request.ticket_id,
+                dual_proof=DualProofCancellationEvidence(ledger_refund=lr),
+                reason="delayed_ledger_credit_confirmed",
+            )
+        return PilotTicketStatusResult(
+            status=self.query_status,
+            bookmaker=self._bookmaker,
+            observed_at=obs,
+            ticket_id=request.ticket_id,
+            reason=f"mock_query_{self.query_status.value.lower()}",
+        )
+
+
+__all__ = [
+    "AuditStepRecorder",
+    "CRITICAL_HALT_ANOMALIES",
+    "KwargPilotAdapterWrapper",
+    "MockPilotAdapter",
+    "NullPilotLedgerBridge",
+    "NullPilotTelegramNotifier",
+    "PILOT_AUDITS_LIST_SCHEMA",
+    "PILOT_AUDIT_DETAIL_SCHEMA",
+    "PILOT_BOOKMAKERS",
+    "PILOT_BOOKMAKERS_SET",
+    "PILOT_DEFAULT_AUDIT_ROOT",
+    "PILOT_HARD_DAILY_LIMIT",
+    "PILOT_HARD_MAX_STAKE_CENTS",
+    "PILOT_HARD_MAX_STAKE_EUR",
+    "PILOT_LEG1_BOOKMAKER",
+    "PILOT_LEG2_BOOKMAKER",
+    "PILOT_MIN_STAKE_EUR",
+    "PILOT_MODE_LABELS_SK",
+    "PILOT_SESSION_LABELS_SK",
+    "PILOT_STATUS_SCHEMA",
+    "PILOT_TIMEZONE",
+    "PILOT_VNC_BIND",
+    "PILOT_VNC_IDLE_TIMEOUT_SEC",
+    "PILOT_VNC_PORT",
+    "PILOT_VNC_SSH_TUNNEL_CMD",
+    "PILOT_VNC_URL",
+    "PilotAdapterAnomalyError",
+    "PilotAnomalyCode",
+    "PilotAttemptResult",
+    "PilotAttemptStatus",
+    "PilotBookmakerAdapter",
+    "PilotCancelResult",
+    "PilotCancelStatus",
+    "PilotConflictError",
+    "PilotError",
+    "PilotGateDecision",
+    "PilotLegInput",
+    "PilotMode",
+    "PilotNotFoundError",
+    "PilotOpportunity",
+    "PilotPreconditionError",
+    "PilotPrepareRequest",
+    "PilotPrepareResult",
+    "PilotSessionStatus",
+    "PilotSubmitRequest",
+    "PilotSubmitResult",
+    "PilotSubmitStatus",
+    "PilotTicketStatusResult",
+    "PilotUnavailableError",
+    "PilotValidationError",
+    "SessionHealthResult",
+    "TINY_VALID_PNG",
+    "adapt_kwarg_adapter",
+    "anomaly_from_access_gate",
+    "format_eur_cents_short",
+    "format_eur_exact",
+    "is_pilot_env_live_allowed",
+    "parse_timestamp_float",
+    "require_finite_ts",
+    "require_strict_int",
+    "safe_decimal_str",
+    "sanitize_pilot_payload",
+    "sanitize_pilot_text",
+    "strip_url_query",
+    "validate_pilot_bookmaker",
+]
