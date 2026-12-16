@@ -430,9 +430,19 @@ def test_semantics_rules():
                                (("1", "0", "2"), "WINNER_3W-1/1", "Výsledok zápasu (predĺženie)")):
         semantics, role_map, note = classified("soccer", code, name, labels)
         assert semantics is None and note and not role_map, (code, name, labels, note)
-    # Detail hádzanej: rozsah (riadny čas vs. predĺženie) nie je doložený, preto trh zostáva bez významu.
-    assert "rozsah" in (classified("soccer", "ASIAN_TOTAL-1/1", "Počet gólov v zápase",
-                                   ["- 2.5", "+ 2.5"])[2] or "")
+    # Detail ASIAN_TOTAL-1/1: bez mien („Menej/Viac ako x.5“) sa neklasifikuje; s menami .5 áno; .0/quarterLine nie.
+    assert classified("soccer", "ASIAN_TOTAL-1/1", "Počet gólov v zápase", ["- 2.5", "+ 2.5"])[0] is None
+    sem_at, roles_at, note_at = mapping.classify(
+        "soccer", "ASIAN_TOTAL-1/1", "Počet gólov v zápase", ["1010", "1210"],
+        names=["Menej ako 2.5", "Viac ako 2.5"])
+    assert note_at is None and sem_at == mapping.Semantics("totals", 2, "match", "regulation", "goals", 2.5)
+    assert roles_at == {"1010": "under", "1210": "over"}
+    assert mapping.classify("soccer", "ASIAN_TOTAL-1/1", "Počet gólov v zápase", ["1008", "1208"],
+                            names=["Menej ako 2.0", "Viac ako 2.0"])[0] is None
+    assert mapping.classify("soccer", "ASIAN_TOTAL-1/1", "Počet gólov v zápase", ["1011", "1211"],
+                            names=["Menej ako 2.5", "Viac ako 2.5"], quarter_line=True)[0] is None
+    assert mapping.classify("icehockey", "ASIAN_TOTAL-1/0", "Počet gólov do rozhodnutia", ["1", "2"],
+                            names=["Menej ako 4.5", "Viac ako 4.5"])[0] is None
     # Reálne trhy zo záznamov, nie vymyslené: hodnoty sedia s fixtures.
     detail = _body("prematch/match_detail_8424987.json")["match"]
     table = next(t for t in detail["eventTables"] if t["eventStatId"] == "WINNER_3W-1/1")
@@ -612,9 +622,10 @@ def test_named_half_markets():
         "Neprehra Viborg Ž": "1X", "Nebude remíza": "12", "Neprehra Esbjerg Ž": "X2"}
     assert engine_market("handball", winner.semantics)[0] == "1h_h2h"
     assert engine_market("handball", chance.semantics)[0] == "1h_dc"
-    # Detail má teraz 4 trhy s významom (1X2 a dvojitá šanca zápasu aj 1. polčasu); polčas je iný kľúč.
+    # Detail 8424987 má 12 klasifikovaných trhov (1X2/DC zápasu aj 1H, 3× total, 2× tímový total, DNB, AH, HT/FT);
+    # neklasifikované ostávajú len BOTH_SHOOTS_X_GOALS („28 a viac gólov“) a HALFTIME_OR_FULLTIME.
     classified = [m for m in detail.markets if m.semantics is not None]
-    assert len(classified) == 4, [(m.type_id, m.name) for m in classified]
+    assert len(classified) == 12, [(m.type_id, m.name) for m in classified]
     match_winner = next(m for m in classified if m.name == "Výsledok zápasu" and m.semantics.family == "winner")
     assert engine_market("handball", match_winner.semantics)[0] == "h2h_regtime"
     assert winner.semantics != match_winner.semantics
@@ -642,6 +653,169 @@ def test_named_half_markets():
                                names=names, known=known)
     assert swapped[0] == winner.semantics
     assert swapped[1] == {labels[2]: "home", labels[1]: "draw", labels[0]: "away"}, swapped[1]
+
+
+def test_prematch_detail_and_offer_view_expansion():
+    """R19 PREMATCH rozšírenie: Q1–Q4/P1–P3, zrkadlové AH bez zámeny znamienka, prísne prahy BTTS,
+    úplné combo, tímové totaly, intervaly a ponukové pohľady (v2/offer) vrátane zábran."""
+    from ...markets import combo_outcomes
+
+    # 1. _PERIOD_RESULT: Q1..Q4 basketbal a P1..P3 hokej (1X2 aj DC), zlé čísla/športy odmietnuté
+    b_known = {"Domáci": "home", "Remíza": "draw", "Hostia": "away",
+               "Neprehra Domáci": "1X", "Nebude remíza": "12", "Neprehra Hostia": "X2"}
+    for q in range(1, 5):
+        sem, _, note = mapping.classify("basketball", f"WINNER_3W-{q}/4", f"Výsledok {q}. štvrtiny",
+                                        ["1", "2", "3"], names=["Domáci", "Remíza", "Hostia"], known=b_known)
+        assert note is None and engine_market("basketball", sem) == (f"q{q}_h2h", None)
+        sem_dc, _, note_dc = mapping.classify("basketball", f"WINNER_3W-{q}/4", f"Výsledok {q}. štvrtiny",
+                                              ["4", "5", "6"],
+                                              names=["Neprehra Domáci", "Nebude remíza", "Neprehra Hostia"],
+                                              known=b_known)
+        assert note_dc is None and engine_market("basketball", sem_dc) == (f"q{q}_dc", None)
+    assert mapping.classify("basketball", "WINNER_3W-5/4", "Výsledok 5. štvrtiny",
+                            ["1", "2", "3"], names=["Domáci", "Remíza", "Hostia"], known=b_known)[0] is None
+    for p in range(1, 4):
+        sem, _, note = mapping.classify("icehockey", f"WINNER_3W-{p}/3", f"Výsledok {p}. tretiny",
+                                        ["1", "2", "3"], names=["Domáci", "Remíza", "Hostia"], known=b_known)
+        assert note is None and engine_market("icehockey", sem) == (f"p{p}_h2h", None)
+        sem_dc, _, note_dc = mapping.classify("icehockey", f"WINNER_3W-{p}/3", f"Výsledok {p}. tretiny",
+                                              ["4", "5", "6"],
+                                              names=["Neprehra Domáci", "Nebude remíza", "Neprehra Hostia"],
+                                              known=b_known)
+        assert note_dc is None and engine_market("icehockey", sem_dc) == (f"p{p}_dc", None)
+    assert mapping.classify("icehockey", "WINNER_3W-4/3", "Výsledok 4. tretiny",
+                            ["1", "2", "3"], names=["Domáci", "Remíza", "Hostia"], known=b_known)[0] is None
+    assert mapping.classify("basketball", "WINNER_3W-1/3", "Výsledok 1. tretiny",
+                            ["1", "2", "3"], names=["Domáci", "Remíza", "Hostia"], known=b_known)[0] is None
+
+    # 2. ASIAN_HANDICAP_2W_HOME / _AWAY: nulové riziko zámeny znamienka + basketbal OT -1/0
+    s_known = {"Bodö Glimt": "home", "Remíza": "draw", "LASK Linz": "away"}
+    for code, names, want_key in (
+        ("ASIAN_HANDICAP_2W_HOME-1/1", ["Bodö Glimt -1.5", "LASK Linz +1.5"], "ah_-1.5"),
+        ("ASIAN_HANDICAP_2W_HOME-1/1", ["Bodö Glimt +1.5", "LASK Linz -1.5"], "ah_+1.5"),
+        ("ASIAN_HANDICAP_2W_AWAY-1/1", ["Bodö Glimt +2.5", "LASK Linz -2.5"], "ah_+2.5"),
+        ("ASIAN_HANDICAP_2W_AWAY-1/1", ["LASK Linz +1.5", "Bodö Glimt -1.5"], "ah_-1.5"),
+    ):
+        sem, roles, note = mapping.classify("soccer", code, "Handicap v zápase", ["a", "b"],
+                                            names=names, known=s_known)
+        assert note is None and engine_market("soccer", sem) == (want_key, None), (code, names, sem, note)
+        assert set(roles.values()) == {"home", "away"}
+    # polčasový handicap
+    sem_1h_ah, _, note = mapping.classify("soccer", "ASIAN_HANDICAP_2W_HOME-1/2", "Handicap 1. polčas",
+                                          ["a", "b"], names=["Bodö Glimt -0.5", "LASK Linz +0.5"], known=s_known)
+    assert note is None and engine_market("soccer", sem_1h_ah) == ("1h_ah_-0.5", None)
+    # basketbal OT handicap -1/0
+    sem_b_ah, roles_b_ah, note = mapping.classify(
+        "basketball", "ASIAN_HANDICAP_2W_HOME-1/0", "Handicap v zápase vrátane predĺženia", ["a", "b"],
+        names=["Baskonia +7.5", "Barcelona -7.5"], known={"Baskonia": "home", "Barcelona": "away"})
+    assert note is None and engine_market("basketball", sem_b_ah) == ("pts_ah_+7.5", None)
+    assert roles_b_ah == {"a": "home", "b": "away"}
+    # nezrkadlové / rovnaké znamienko / celá čiara / quarter_line / neznámy tím -> odmietnuté
+    for bad_names, ql in (
+        (["Bodö Glimt -1.5", "LASK Linz +2.5"], None),
+        (["Bodö Glimt -1.5", "LASK Linz -1.5"], None),
+        (["Bodö Glimt -1.0", "LASK Linz +1.0"], None),
+        (["Bodö Glimt -1.5", "LASK Linz +1.5"], True),
+        (["Bodö Glimt -1.5", "Cudzí +1.5"], None),
+    ):
+        assert mapping.classify("soccer", "ASIAN_HANDICAP_2W_HOME-1/1", "Handicap v zápase",
+                                ["a", "b"], names=bad_names, known=s_known, quarter_line=ql)[0] is None
+
+    # 3. BOTH_SHOOTS_X_GOALS: prísne len „1 a viac gólov“ (futbal/hokej); 2+ / 28+ / hádzaná zamietnuté
+    sem, roles, note = mapping.classify("soccer", "BOTH_SHOOTS_X_GOALS-1/1", "Každý tím dá v zápase",
+                                        ["301", "326"], segment="1 a viac gólov", names=["Áno", "Nie"])
+    assert note is None and engine_market("soccer", sem) == ("btts", None) and roles == {"301": "yes", "326": "no"}
+    sem, _, note = mapping.classify("soccer", "BOTH_SHOOTS_X_GOALS-1/2", "Každý tím dá v 1. polčase",
+                                    ["10301", "10326"], segment="1 a viac gólov", names=["Áno", "Nie"])
+    assert note is None and engine_market("soccer", sem) == ("1h_btts", None)
+    sem, _, note = mapping.classify("icehockey", "BOTH_SHOOTS_X_GOALS-1/1", "Každý tím dá v zápase",
+                                    ["301", "326"], segment="1 a viac gólov", names=["Áno", "Nie"])
+    assert note is None and engine_market("icehockey", sem) == ("rt_btts", None)
+    for sp, seg in (("soccer", "2 a viac gólov"), ("soccer", None), ("handball", "1 a viac gólov"),
+                    ("handball", "28 a viac gólov")):
+        assert mapping.classify(sp, "BOTH_SHOOTS_X_GOALS-1/1", "Každý tím dá v zápase",
+                                ["1", "2"], segment=seg, names=["Áno", "Nie"])[0] is None
+
+    # 4. Hokej TOTAL_PARTICIPANT-1/3 a tenis ASIAN_TOTAL-1/1 (gamy)
+    h_known = {"Slovan": "home", "Remíza": "draw", "Košice": "away"}
+    sem, _, note = mapping.classify("icehockey", "TOTAL_PARTICIPANT-1/3", "Počet gólov tímu v 1. tretine",
+                                    ["1", "2"], segment="Slovan", names=["Menej ako 0.5", "Viac ako 0.5"],
+                                    known=h_known)
+    assert note is None and engine_market("icehockey", sem) == ("home_p1_totals_0.5", None)
+    sem, _, note = mapping.classify("tennis", "ASIAN_TOTAL-1/1", "Počet gamov v zápase",
+                                    ["1", "2"], names=["Menej ako 17.5", "Viac ako 17.5"])
+    assert note is None and engine_market("tennis", sem) == ("games_totals_17.5", None)
+
+    # 5. Combo: úplné 6-way MATCH_BET_AND_TOTALS, čiastočné zamietnuté; HT/FT aj s tímom obsahujúcim „ a “
+    full6_names = ["Bodö Glimt a Menej ako 3.5", "Remíza a Menej ako 3.5", "LASK Linz a Menej ako 3.5",
+                   "Bodö Glimt a Viac ako 3.5", "Remíza a Viac ako 3.5", "LASK Linz a Viac ako 3.5"]
+    sem, roles, note = mapping.classify("soccer", "MATCH_BET_AND_TOTALS-1/1",
+                                        "Výsledok zápasu a počet gólov v zápase",
+                                        [str(i) for i in range(6)], names=full6_names, known=s_known)
+    assert note is None and engine_market("soccer", sem) == ("x:h2h&totals_3.5", None)
+    assert set(roles.values()) == set(combo_outcomes("x:h2h&totals_3.5"))
+    # čiastočných 5/6 zamietnuté
+    assert mapping.classify("soccer", "MATCH_BET_AND_TOTALS-1/1", "Výsledok zápasu a počet gólov v zápase",
+                            [str(i) for i in range(5)], names=full6_names[:5], known=s_known)[0] is None
+    # HT/FT s tímom obsahujúcim „ a “
+    tricky = {"Brighton a Hove": "home", "Remíza": "draw", "Arsenal": "away"}
+    htft_names = [f"{a} a {b}" for a in ("Brighton a Hove", "Remíza", "Arsenal")
+                  for b in ("Brighton a Hove", "Remíza", "Arsenal")]
+    sem, roles, note = mapping.classify("soccer", "HALFTIME_VS_FULLTIME-1/1",
+                                        "Výsledok 1. polčasu a výsledok zápasu",
+                                        [str(i) for i in range(9)], names=htft_names, known=tricky)
+    assert note is None and engine_market("soccer", sem) == ("x:1h_h2h&h2h", None)
+    assert set(roles.values()) == set(combo_outcomes("x:1h_h2h&h2h"))
+    # TOTAL_GOALS_AND_BOTH_TEAMS_TO_SCORE 1.5 (3 možné bunky) vs 4 (nemožná under+yes)
+    ou15_names = ["Menej ako 1.5 a každý tím dá gól - nie",
+                  "Viac ako 1.5 a každý tím dá gól - áno",
+                  "Viac ako 1.5 a každý tím dá gól - nie"]
+    sem, roles, note = mapping.classify("soccer", "TOTAL_GOALS_AND_BOTH_TEAMS_TO_SCORE-1/1",
+                                        "Počet gólov v zápase a góly tímov",
+                                        ["1", "2", "3"], names=ou15_names, known=s_known)
+    assert note is None and engine_market("soccer", sem) == ("x:totals_1.5&btts", None)
+    assert set(roles.values()) == set(combo_outcomes("x:totals_1.5&btts"))
+    assert mapping.classify("soccer", "TOTAL_GOALS_AND_BOTH_TEAMS_TO_SCORE-1/1",
+                            "Počet gólov v zápase a góly tímov", ["1", "2", "3", "4"],
+                            names=[*ou15_names, "Menej ako 1.5 a každý tím dá gól - áno"], known=s_known)[0] is None
+
+    # 6. Ponukové pohľady (v2/offer): presné čiary, trailing spaces, basketbal WINNER_FIRST_GAME_PART zamietnutý
+    for view, line, want_key in (
+        ("ASIAN_TOTAL_15", "1.5", "totals_1.5"),
+        ("ASIAN_TOTAL_25", "2.5", "totals_2.5"),
+        ("ASIAN_TOTAL_35", "3.5", "totals_3.5"),
+        ("ASIAN_TOTAL_05_FIRST_GAME_PART", "0.5", "1h_totals_0.5"),
+        ("ASIAN_TOTAL_15_FIRST_GAME_PART", "1.5", "1h_totals_1.5"),
+    ):
+        sem, roles, note = mapping.classify("soccer", view, view, [f"Viac ako {line}", f"Menej ako {line}"])
+        assert note is None and engine_market("soccer", sem) == (want_key, None), (view, sem, note)
+        assert roles == {f"Viac ako {line}": "over", f"Menej ako {line}": "under"}
+    # nezhodná čiara pre ASIAN_TOTAL_25 (napr. 59.5) zamietnutá; hokej ASIAN_TOTAL_55 zamietnutý
+    assert mapping.classify("soccer", "ASIAN_TOTAL_25", "ASIAN_TOTAL_25",
+                            ["Viac ako 59.5", "Menej ako 59.5"])[0] is None
+    assert mapping.classify("icehockey", "ASIAN_TOTAL_55", "ASIAN_TOTAL_55",
+                            ["Viac ako 5.5", "Menej ako 5.5"])[0] is None
+    assert mapping.classify("soccer", "BOTH_SHOOT_GOALS_1", "BOTH_SHOOT_GOALS_1", ["Áno", "Nie"])[0] == (
+        mapping.Semantics("btts", 2, "match", "regulation"))
+    assert mapping.classify("soccer", "BOTH_SHOOT_GOALS_2", "BOTH_SHOOT_GOALS_2", ["Áno", "Nie"])[0] is None
+    # DRAW_NO_BET a WINNER_FIRST_GAME_PART s medzerami na konci mena tímu
+    sem, roles, note = mapping.classify("soccer", "DRAW_NO_BET", "DRAW_NO_BET", ["Belgicko ", "Nemecko "],
+                                        teams=("Belgicko", "Nemecko"))
+    assert note is None and engine_market("soccer", sem) == ("dnb", None)
+    assert roles == {"Belgicko ": "home", "Nemecko ": "away"}
+    for sp, labels_v, teams_v, want_key in (
+        ("soccer", ["Belgicko ", "Nemecko ", "Remíza"], ("Belgicko", "Nemecko"), "1h_h2h"),
+        ("handball", ["Viborg Ž", "Esbjerg Ž", "Remíza"], ("Viborg Ž", "Esbjerg Ž"), "1h_h2h"),
+        ("icehockey", ["Eisbären", "Pardubice", "Remíza"], ("Eisbären", "Pardubice"), "p1_h2h"),
+        ("tennis", ["Br.Braga", "Bataljin"], ("Br.Braga", "Bataljin"), "set1_h2h"),
+    ):
+        sem, roles, note = mapping.classify(sp, "WINNER_FIRST_GAME_PART", "WINNER_FIRST_GAME_PART",
+                                            labels_v, teams=teams_v)
+        assert note is None and engine_market(sp, sem) == (want_key, None), (sp, sem, note)
+    # basketbal WINNER_FIRST_GAME_PART musí ostať bez významu (Q1 vs 1H nejednoznačnosť!)
+    assert mapping.classify("basketball", "WINNER_FIRST_GAME_PART", "WINNER_FIRST_GAME_PART",
+                            ["Brooklyn Nets", "Remíza", "Boston Celtics"],
+                            teams=("Brooklyn Nets", "Boston Celtics"))[0] is None
 
 
 def test_half_period_is_not_interchangeable():

@@ -329,11 +329,18 @@ def test_detail_pipeline_classifies_committed_match():
     assert by_event[2295367314].semantics == Semantics("double_chance", 3, "match", "regulation")
     assert by_event[2295367310].semantics == Semantics("winner", 3, "half1", "regulation")
     assert by_event[2295367311].semantics == Semantics("double_chance", 3, "half1", "regulation")
+    # R19 detail: DNB, polovičné totaly, tímové totaly, zrkadlový handicap a HT/FT sú klasifikované
+    assert by_event[2295367319].semantics == Semantics("draw_no_bet", 2, "match", "regulation")
+    assert by_event[2295367316].semantics == Semantics("totals", 2, "match", "regulation", "goals", 59.5)
+    assert by_event[2295367318].semantics == Semantics("totals", 2, "match", "regulation", "goals", 27.5, side="home")
+    assert by_event[2295367320].semantics == Semantics("totals", 2, "match", "regulation", "goals", 32.5, side="away")
+    assert by_event[2295367309].semantics == Semantics("handicap", 2, "match", "regulation", "goals", 4.5)
+    assert by_event[2295367313].semantics is not None and by_event[2295367313].semantics.family == "combo"
     # trhy bez doloženého významu zostávajú bez významu a s konkrétnym dôvodom
-    dnb = by_event[2295367319]
-    assert dnb.semantics is None and "remíze" in (dnb.note or "")
-    total = by_event[2295367316]
-    assert total.semantics is None and "rozsah" in (total.note or "")
+    both28 = by_event[2295367312]
+    assert both28.semantics is None and both28.note
+    ht_or_ft = by_event[2295367315]
+    assert ht_or_ft.semantics is None and "alebo" in (ht_or_ft.note or "")
 
 
 # ---------------------------------------------------------------------- review evidence
@@ -351,7 +358,7 @@ def test_collect_review_evidence_groups_and_documents():
     assert len({item["dedup_key"] for item in items}) == len(items)
     # typ bez rozhodnutia má všeobecný dôvod; známy typ konkrétny
     by_type = {item["type_id"].split("-", 1)[0]: item for item in items}
-    assert "DRAW_NO_BET" in by_type and "remíze" in by_type["DRAW_NO_BET"]["reason"]
+    assert "HALFTIME_OR_FULLTIME" in by_type and "alebo" in by_type["HALFTIME_OR_FULLTIME"]["reason"]
     # natívne doklady vo vzorke: podmienkový box a tabuľkové ID
     both = next(item for item in items if item["type_id"].startswith("BOTH_SHOOTS_X_GOALS"))
     sample = both["representative"][0] if both.get("representative") else both
@@ -386,11 +393,17 @@ def test_review_evidence_counts_occurrences_not_fixtures():
     fx2 = mapping.fixture(row, live=False, confirmed_at=1_700_000_001.0, max_age=300.0,
                           complete=True, transport="rest")
     items = mapping.collect_review_evidence([fx1, fx2], max_groups=50)
-    dnb = next(item for item in items if item["type_id"].startswith("DRAW_NO_BET"))
-    assert dnb["occurrences"] == 2 and len(dnb["sample_event_ids"]) == 2
-    # vzorky sú ohraničené
-    capped = mapping.collect_review_evidence([fx1, fx2] * 10, max_groups=3)
-    assert len(capped) == 3 and all(len(item["sample_event_ids"]) <= 5 for item in capped)
+    ht_or_ft = next(item for item in items if item["type_id"].startswith("HALFTIME_OR_FULLTIME"))
+    assert ht_or_ft["occurrences"] == 2 and len(ht_or_ft["sample_event_ids"]) == 2
+    # vzorky sú ohraničené (max_groups aj počet sample_event_ids)
+    capped_1 = mapping.collect_review_evidence([fx1, fx2] * 10, max_groups=1)
+    assert len(capped_1) == 1 and len(capped_1[0]["sample_event_ids"]) <= 5
+    env = _replay_envelope("detail_control_8485447.trim.json")
+    _, row_soc = parse_detail(env["body"], env["received_at"])
+    fx_soc = mapping.fixture(row_soc, live=False, confirmed_at=env["received_at"], max_age=300.0,
+                             complete=True, transport="rest")
+    capped_3 = mapping.collect_review_evidence([fx_soc], max_groups=3)
+    assert len(capped_3) == 3 and all(len(item["sample_event_ids"]) <= 5 for item in capped_3)
 
 
 # ---------------------------------------------------------------------- settlement cesta
@@ -465,17 +478,45 @@ def test_committed_replay_details_preserve_native_fields():
             for sel in mkt.selections:
                 assert sel.extra.get("opp_number") is not None, (name, sel.id)
                 assert sel.extra.get("date_closed"), (name, sel.id)
-        # futbalový detail: žiadny total/handicap sa neklasifikuje binárne (rozsah nie je doložený)
-        for mkt in fx.markets:
-            fam = mapping.family(mkt.type_id or "")
-            if fam.startswith("ASIAN_TOTAL") or fam.startswith("ASIAN_HANDICAP"):
-                assert mkt.semantics is None, (name, mkt.type_id)
+        # futbalový detail: polovičné (.5) neštvrťové totaly/handicapy/DNB/BTTS/úplné combo sa klasifikujú,
+        # zatiaľ čo celé (.0), štvrťové (quarter_line=True), čiastočné combo a „2 a viac gólov“ ostávajú None!
+        classified = [m for m in fx.markets if m.semantics is not None]
+        assert len(classified) == 54, (name, len(classified))
+        for mkt in classified:
+            assert mkt.extra.get("quarter_line") is not True, (name, mkt.id, mkt.type_id)
+            if mkt.semantics.line is not None:
+                assert abs((mkt.semantics.line * 2) % 2 - 1) < 1e-9, (name, mkt.type_id, mkt.semantics.line)
+            key, why = engine_market("soccer", mkt.semantics)
+            assert key and not why, (name, mkt.type_id, mkt.semantics, why)
         quarter = [m for m in fx.markets if m.extra.get("quarter_line") is True]
         assert quarter, f"{name}: záznam má doložené štvrťové čiary"
         assert all(m.semantics is None for m in quarter)
+        # iba úplná 6-cestná kombinácia 3.5 je klasifikovaná; 6 čiastočných riadkov ostáva bez významu
+        mbt = [m for m in fx.markets if (m.type_id or "").startswith("MATCH_BET_AND_TOTALS")]
+        mbt_cls = [m for m in mbt if m.semantics is not None]
+        assert len(mbt_cls) == 1 and len(mbt) - len(mbt_cls) == 6, (name, len(mbt_cls), len(mbt))
+        # BOTH_SHOOTS_X_GOALS: „1 a viac gólov“ (zápas + 1H) áno, „2 a viac gólov“ nie
+        b2 = [m for m in fx.markets if (m.type_id or "").startswith("BOTH_SHOOTS_X_GOALS")
+              and m.extra.get("box_name") == "2 a viac gólov"]
+        assert b2 and all(m.semantics is None for m in b2)
         periods = {m.semantics.period for m in fx.markets
                    if m.semantics is not None and m.semantics.family == "winner"}
         assert periods == {"match", "half1", "half2"}, (name, periods)
+
+    # ponukový pohľad ASIAN_TOTAL_25: všetky 3 zápasy klasifikované ako totals_2.5
+    from .cdp_source import CaptureSource
+    ov = _replay_envelope("offer_view_asian_total_25.trim.json")
+    src = CaptureSource(clock=lambda: ov["received_at"] + 1.0)
+    assert src.accept({
+        "url": "https://www.tipsport.sk" + ov["path"], "host": "www.tipsport.sk",
+        "method": ov["method"], "request_body": ov["request_body"],
+        "started_at": ov["started_at"], "captured_at": ov["received_at"], "data": ov["body"],
+    }) is None
+    ov_fxs = [fx for b in src.collect() for fx in b.fixtures]
+    assert len(ov_fxs) == 3
+    for fx in ov_fxs:
+        assert len(fx.markets) == 1
+        assert engine_market(fx.sport, fx.markets[0].semantics) == ("totals_2.5", None)
 
 
 def run() -> None:

@@ -106,16 +106,17 @@ def test_mapping_roles_and_semantics():
     assert m1x2.semantics.period == "match" and m1x2.semantics.scope == "regulation"
     assert [(s.role) for s in m1x2.selections] == ["home", "draw", "away"]
     assert [s.price for s in m1x2.selections] == [2.1, 3.4, 3.2]
-    hcp = by_id["mkt88000016"]
+    hcp = by_id["mkt88000016:hcp=-0.5"]
     assert hcp.semantics.family == "handicap" and hcp.semantics.line == -0.5 and hcp.semantics.unit == "goals"
     assert [s.role for s in hcp.selections] == ["home", "away"]
-    tot = by_id["mkt88000018"]
+    tot = by_id["mkt88000018:total=2.5"]
     assert tot.semantics.family == "totals" and tot.semantics.line == 2.5
     assert [s.role for s in tot.selections] == ["over", "under"]
-    assert by_id["mkt88000019"].semantics.side == "home" and by_id["mkt88000020"].semantics.side == "away"
+    assert by_id["mkt88000019:total=1.5"].semantics.side == "home"
+    assert by_id["mkt88000020:total=1.5"].semantics.side == "away"
     half = by_id["mkt88000060"]
     assert half.semantics.period == "half1" and engine_market("soccer", half.semantics)[0] == "1h_h2h"
-    assert engine_market("soccer", by_id["mkt88000068"].semantics)[0] == "1h_totals_0.5"
+    assert engine_market("soccer", by_id["mkt88000068:total=0.5"].semantics)[0] == "1h_totals_0.5"
     btts = by_id["mkt88000029"]
     assert btts.semantics.family == "btts" and [s.role for s in btts.selections] == ["yes", "no"]
 
@@ -123,7 +124,7 @@ def test_mapping_roles_and_semantics():
 def test_quarter_and_push_lines_stay_unclassified():
     """Celá čiara (push) aj štvrťová čiara (delený vklad) nemajú settlement dôkaz – len raw."""
     fx = prematch_fixture(skip_detail=True)
-    push = next(m for m in fx.markets if m.id.endswith(":mkt88000017"))
+    push = next(m for m in fx.markets if m.id.endswith(":mkt88000017:hcp=1"))
     quarter = next(m for m in fx.markets if m.type_id == "9")
     assert push.semantics is None and push.note == mapping.PUSH_LINE
     assert quarter.semantics is None and quarter.note == mapping.UNKNOWN_TPL
@@ -133,15 +134,19 @@ def test_quarter_and_push_lines_stay_unclassified():
 
 
 def test_unknown_spec_and_bad_setnr_stay_unclassified():
-    """Neznámy špecifikátor (exactorder) a `setnr=2` = bez významu s dôvodom, ale zozbierané."""
+    """Neznámy špecifikátor (exactorder) a `setnr=6` = bez významu s dôvodom; sety 1..5 sú klasifikované."""
     ez = prematch_fixture(EZ, skip_detail=True)
     odd = next(m for m in ez.markets if "exactorder" in str(m.extra.get("specifiers")))
     assert odd.semantics is None and odd.note and odd.note.startswith(mapping.UNKNOWN_SPEC)
     ten = prematch_fixture(TEN, skip_detail=True)
-    set2 = next(m for m in ten.markets if m.extra.get("specifiers") == "setnr=2")
-    assert set2.semantics is None and set2.note == mapping.BAD_SPEC
     set1 = next(m for m in ten.markets if m.extra.get("specifiers") == "setnr=1")
+    set2 = next(m for m in ten.markets if m.extra.get("specifiers") == "setnr=2")
     assert set1.semantics is not None and set1.semantics.period == "set1"
+    assert set2.semantics is not None and set2.semantics.period == "set2"
+    assert engine_market("tennis", set2.semantics) == ("set2_h2h", None)
+    for bad_set in ("0", "6", "abc"):
+        sem, roles, note = mapping.classify("tennis", 202, {"setnr": bad_set}, (4, 5))
+        assert sem is None and not roles and note == mapping.BAD_SPEC
 
 
 def test_mapping_is_equivalent_to_the_legacy_oracle():
@@ -193,18 +198,18 @@ def test_overtime_regulation_and_scope_lookalikes_never_share_a_key():
     assert ot.scope == "overtime" and rt.scope == "regulation"
     assert engine_market("icehockey", ot)[0] == "h2h"
     assert engine_market("icehockey", rt)[0] == "h2h_regtime"
-    assert engine_market("icehockey", by_id["mkt88000412"].semantics)[0] == "totals_6.5"
-    assert engine_market("icehockey", by_id["mkt88000410"].semantics)[0] == "ah_+0.5"
+    assert engine_market("icehockey", by_id["mkt88000412:total=6.5"].semantics)[0] == "totals_6.5"
+    assert engine_market("icehockey", by_id["mkt88000410:hcp=0.5"].semantics)[0] == "ah_+0.5"
 
 
 def test_volleyball_units_and_periods():
     fx = prematch_fixture(VOL, skip_detail=True)
     by_id = {m.id.split(":", 1)[1]: m for m in fx.markets}
     assert engine_market("volleyball", by_id["mkt88009186"].semantics)[0] == "h2h"
-    assert engine_market("volleyball", by_id["mkt88009202"].semantics)[0] == "set1_h2h"
-    assert engine_market("volleyball", by_id["mkt88009314"].semantics)[0] == "sets_totals_4.5"
-    assert engine_market("volleyball", by_id["mkt88009188"].semantics)[0] == "sets_ah_-1.5"
-    assert engine_market("volleyball", by_id["mkt88009238"].semantics)[0] == "pts_totals_180.5"
+    assert engine_market("volleyball", by_id["mkt88009202:setnr=1"].semantics)[0] == "set1_h2h"
+    assert engine_market("volleyball", by_id["mkt88009314:total=4.5"].semantics)[0] == "sets_totals_4.5"
+    assert engine_market("volleyball", by_id["mkt88009188:hcp=-1.5"].semantics)[0] == "sets_ah_-1.5"
+    assert engine_market("volleyball", by_id["mkt88009238:total=180.5"].semantics)[0] == "pts_totals_180.5"
 
 
 # ---------------------------------------------------------------------- natívna identita a dôkazy
@@ -699,15 +704,15 @@ def test_started_fixture_is_not_prematch():
 
 
 def test_unknown_sport_is_collected_raw():
-    """Šport mimo tabuľky pravidiel (basketbal): zozbiera sa, zápas/trhy sú raw, bez významu."""
+    """Šport mimo tabuľky pravidiel (stolný tenis): zozbiera sa, zápas/trhy sú raw, bez významu."""
     item = copy.deepcopy(_item(light=False, detail=False, fid=AB))
-    item["data"]["sport"] = "basketball"
-    item["data"]["path"] = "usa/nba"
-    item["data"]["tournament"]["slug"] = "nba"
+    item["data"]["sport"] = "table-tennis"
+    item["data"]["path"] = "international/tt-cup"
+    item["data"]["tournament"]["slug"] = "tt-cup"
     src = CaptureSource(clock=lambda: FULL_AT)
     _feed(src, item)
     fx = _fixtures(src)[AB]
-    assert fx.sport_raw == "basketball"
+    assert fx.sport_raw == "table-tennis"
     assert all(m.semantics is None for m in fx.markets)
     assert all(m.note for m in fx.markets)
 
@@ -735,7 +740,7 @@ def test_per_market_confirmed_at_and_header_isolation():
     v inej odpovedi ho neobnoví. Detail potvrdí len vrátené trhy."""
     fx = prematch_fixture()
     m1x2 = next(m for m in fx.markets if m.id.endswith(":mkt88000001"))
-    other = next(m for m in fx.markets if m.id.endswith(":mkt88000018"))
+    other = next(m for m in fx.markets if m.id.endswith(":mkt88000018:total=2.5"))
     # detail (started 44.5) potvrdil 1x2; totals zostali na plnom prechode (started 29.5)
     assert m1x2.confirmed_at == 1795500044.5
     assert other.confirmed_at == 1795500029.5
@@ -1142,6 +1147,222 @@ def test_fuzz_mapping_and_cdp_regressions():
     src = CaptureSource(clock=lambda: DETAIL_AT)
     bad_it = {**items()[0], "started_at": 10**400, "captured_at": DETAIL_AT}
     assert src.accept(bad_it) == "bad_capture_time"
+
+
+def test_multiline_shared_market_extid_no_collision_and_same_spec_still_conflicts():
+    """Naživo má každý trh `market.extId == template.extId`; rôzne čiary nesmú kolidovať na `mkt<tpl>`,
+    zatiaľ čo rozporná cena na rovnakej dvojici `(extId, specifiers)` naďalej vyvolá CONFLICTING_INSTANCE."""
+    assert mapping.market_key(18, "total=2.5", 18) == "mkt18:total=2.5"
+    assert mapping.market_key(1, "", 1) == "mkt1"
+    assert mapping.market_key(1, "  ", 1) == "mkt1"
+    assert mapping.market_key(446, "periodnr=1|total=1.5", 446) == "mkt446:periodnr=1/total=1.5"
+    assert mapping.market_key(18, "total=2.5", None) == "tpl18:total=2.5"
+
+    row = {
+        "group": [
+            {"name": "main", "templates": [
+                {"extId": 18, "name": "Asian Total", "markets": [
+                    {"extId": 18, "status": "active", "specifiers": "total=1.5", "outcomes": [
+                        {"extId": 12, "name": "Over 1.5", "odds": 1.32, "active": True},
+                        {"extId": 13, "name": "Under 1.5", "odds": 3.40, "active": True},
+                    ]},
+                    {"extId": 18, "status": "active", "specifiers": "total=2.5", "outcomes": [
+                        {"extId": 12, "name": "Over 2.5", "odds": 1.95, "active": True},
+                        {"extId": 13, "name": "Under 2.5", "odds": 1.85, "active": True},
+                    ]},
+                    {"extId": 18, "status": "active", "specifiers": "total=3.5", "outcomes": [
+                        {"extId": 12, "name": "Over 3.5", "odds": 3.20, "active": True},
+                        {"extId": 13, "name": "Under 3.5", "odds": 1.34, "active": True},
+                    ]},
+                ]},
+                {"extId": 16, "name": "Asian Handicap", "markets": [
+                    {"extId": 16, "status": "active", "specifiers": "hcp=-0.5", "outcomes": [
+                        {"extId": 1714, "name": "A (-0.5)", "odds": 2.05, "active": True},
+                        {"extId": 1715, "name": "B (0.5)", "odds": 1.80, "active": True},
+                    ]},
+                    {"extId": 16, "status": "active", "specifiers": "hcp=0.5", "outcomes": [
+                        {"extId": 1714, "name": "A (0.5)", "odds": 1.42, "active": True},
+                        {"extId": 1715, "name": "B (-0.5)", "odds": 2.85, "active": True},
+                    ]},
+                ]},
+            ]},
+            {"name": "goals", "templates": [
+                {"extId": 18, "name": "Asian Total", "markets": [
+                    # rovnaká cena pre 2.5 -> zlúči sa bez konfliktu
+                    {"extId": 18, "status": "active", "specifiers": "total=2.5", "outcomes": [
+                        {"extId": 12, "name": "Over 2.5", "odds": 1.95, "active": True},
+                        {"extId": 13, "name": "Under 2.5", "odds": 1.85, "active": True},
+                    ]},
+                    # odlišná cena pre 3.5 -> konflikt len na 3.5, ostatné čiary ostávajú platné
+                    {"extId": 18, "status": "active", "specifiers": "total=3.5", "outcomes": [
+                        {"extId": 12, "name": "Over 3.5", "odds": 3.35, "active": True},
+                        {"extId": 13, "name": "Under 3.5", "odds": 1.34, "active": True},
+                    ]},
+                ]},
+            ]},
+        ],
+    }
+    mkts = {m.id.split(":", 1)[1]: m for m in mapping.fixture_markets(
+        "fx1", "soccer", row, confirmed_at=FULL_AT, observed_at=FULL_AT, transport="cdp:graphql", max_age=300.0
+    )}
+    assert set(mkts) == {
+        "mkt18:total=1.5", "mkt18:total=2.5", "mkt18:total=3.5",
+        "mkt16:hcp=-0.5", "mkt16:hcp=0.5",
+    }
+    assert engine_market("soccer", mkts["mkt18:total=1.5"].semantics) == ("totals_1.5", None)
+    assert engine_market("soccer", mkts["mkt18:total=2.5"].semantics) == ("totals_2.5", None)
+    assert sorted(mkts["mkt18:total=2.5"].extra["groups"]) == ["goals", "main"]
+    assert mkts["mkt18:total=2.5"].extra["instances"] == 2
+    assert engine_market("soccer", mkts["mkt16:hcp=-0.5"].semantics) == ("ah_-0.5", None)
+    assert engine_market("soccer", mkts["mkt16:hcp=0.5"].semantics) == ("ah_+0.5", None)
+    # 3.5 mal konflikt v skupine goals -> bez významu a bez cien
+    c35 = mkts["mkt18:total=3.5"]
+    assert c35.semantics is None and c35.note == mapping.CONFLICTING_INSTANCE
+    assert all(s.price is None for s in c35.selections)
+
+
+def test_partial_outcomes_rejected_and_setnr_1_to_5():
+    """Neúplná sada výberov (chýbajúca remíza, 1 z 2, 5 zo 6 v combo) musí vrátiť BAD_OUTCOMES."""
+    sem, roles, note = mapping.classify("soccer", 1, {}, (1, 3))
+    assert sem is None and not roles and note == mapping.BAD_OUTCOMES
+    sem, roles, note = mapping.classify("soccer", 18, {"total": "2.5"}, (12,))
+    assert sem is None and not roles and note == mapping.BAD_OUTCOMES
+    sem, roles, note = mapping.classify("soccer", 37, {"total": "2.5"}, (794, 796, 798, 800, 802))
+    assert sem is None and not roles and note == mapping.BAD_OUTCOMES
+    # setnr 1..5 pre tenis aj volejbal
+    for sport in ("tennis", "volleyball"):
+        for n in range(1, 6):
+            sem, roles, note = mapping.classify(sport, 202, {"setnr": str(n)}, (4, 5))
+            assert note is None and sem is not None and not sem.problems()
+            assert engine_market(sport, sem) == (f"set{n}_h2h", None)
+            assert roles == {4: "home", 5: "away"}
+
+
+def test_live_verified_soccer_basketball_handball_hockey_esports_rules():
+    """Všetky nové pravidlá doložené zo živých pasívnych vzoriek vrátane negatívnych zábran."""
+    from ...markets import combo_outcomes
+
+    exact_cases = [
+        # Soccer
+        ("soccer", 14, {"hcp": "0:1"}, (1711, 1712, 1713), "eh_-1.0", {1711: "home", 1712: "draw", 1713: "away"}),
+        ("soccer", 14, {"hcp": "1:0"}, (1711, 1712, 1713), "eh_+1.0", {1711: "home", 1712: "draw", 1713: "away"}),
+        ("soccer", 64, {}, (4, 5), "1h_dnb", {4: "home", 5: "away"}),
+        ("soccer", 66, {"hcp": "-0.5"}, (1714, 1715), "1h_ah_-0.5", {1714: "home", 1715: "away"}),
+        ("soccer", 83, {}, (1, 2, 3), "2h_h2h", {1: "home", 2: "draw", 3: "away"}),
+        ("soccer", 85, {}, (9, 10, 11), "2h_dc", {9: "1X", 10: "12", 11: "X2"}),
+        ("soccer", 86, {}, (4, 5), "2h_dnb", {4: "home", 5: "away"}),
+        ("soccer", 88, {"hcp": "0.5"}, (1714, 1715), "2h_ah_+0.5", {1714: "home", 1715: "away"}),
+        ("soccer", 90, {"total": "1.5"}, (12, 13), "2h_totals_1.5", {12: "over", 13: "under"}),
+        ("soccer", 35, {}, (78, 80, 82, 84, 86, 88), "x:h2h&btts", None),
+        ("soccer", 36, {"total": "2.5"}, (90, 92, 94, 96), "x:totals_2.5&btts",
+         {90: "over+yes", 92: "under+yes", 94: "over+no", 96: "under+no"}),
+        ("soccer", 36, {"total": "1.5"}, (90, 94, 96), "x:totals_1.5&btts",
+         {90: "over+yes", 94: "over+no", 96: "under+no"}),
+        ("soccer", 37, {"total": "2.5"}, (794, 796, 798, 800, 802, 804), "x:h2h&totals_2.5", None),
+        ("soccer", 37, {"total": "0.5"}, (796, 798, 800, 804), "x:h2h&totals_0.5", None),
+        ("soccer", 47, {}, (418, 420, 422, 424, 426, 428, 430, 432, 434), "x:1h_h2h&h2h", None),
+        ("soccer", 78, {}, (78, 80, 82, 84, 86, 88), "x:1h_h2h&1h_btts", None),
+        ("soccer", 79, {"total": "1.5"}, (794, 796, 798, 800, 802, 804), "x:1h_h2h&1h_totals_1.5", None),
+        ("soccer", 23, {"variant": "sr:exact_goals:3+"},
+         ("sr:exact_goals:3+:88", "sr:exact_goals:3+:89", "sr:exact_goals:3+:90", "sr:exact_goals:3+:91"),
+         "home_range", None),
+        ("soccer", 24, {"variant": "sr:exact_goals:3+"},
+         ("sr:exact_goals:3+:88", "sr:exact_goals:3+:89", "sr:exact_goals:3+:90", "sr:exact_goals:3+:91"),
+         "away_range", None),
+        ("soccer", 25, {"variant": "sr:point_range:6+"},
+         ("sr:point_range:6+:1121", "sr:point_range:6+:1122", "sr:point_range:6+:1123", "sr:point_range:6+:1124"),
+         "range", None),
+        ("soccer", 549, {}, (1746, 1747, 1748, 1749, 1805), "home_range", None),
+        ("soccer", 550, {}, (1746, 1747, 1748, 1749, 1805), "away_range", None),
+        # Basketball
+        ("basketball", 219, {}, (4, 5), "h2h", {4: "home", 5: "away"}),
+        ("basketball", 223, {"hcp": "-1.5"}, (1714, 1715), "pts_ah_-1.5", None),
+        ("basketball", 225, {"total": "231.5"}, (12, 13), "pts_totals_231.5", None),
+        ("basketball", 227, {"total": "114.5"}, (12, 13), "home_pts_totals_114.5", None),
+        ("basketball", 228, {"total": "116.5"}, (12, 13), "away_pts_totals_116.5", None),
+        ("basketball", 290, {"variant": "sr:winning_margin_no_draw:11+"},
+         ("sr:winning_margin_no_draw:11+:137", "sr:winning_margin_no_draw:11+:138",
+          "sr:winning_margin_no_draw:11+:139", "sr:winning_margin_no_draw:11+:140",
+          "sr:winning_margin_no_draw:11+:141", "sr:winning_margin_no_draw:11+:142"), "pts_margin", None),
+        ("basketball", 37, {"total": "233.5"}, (794, 796, 798, 800, 802, 804),
+         "x:h2h_regtime&rt_pts_totals_233.5", None),
+        ("basketball", 47, {}, (418, 420, 422, 424, 426, 428, 430, 432, 434), "x:1h_h2h&h2h_regtime", None),
+        ("basketball", 1177, {"total": "114.5"}, (794, 796, 798, 800, 802, 804),
+         "x:1h_h2h&1h_pts_totals_114.5", None),
+        ("basketball", 1175, {"total": "57.5"}, (794, 796, 798, 800, 802, 804),
+         "x:q1_h2h&q1_pts_totals_57.5", None),
+        ("basketball", 60, {}, (1, 2, 3), "1h_h2h", None),
+        ("basketball", 64, {}, (4, 5), "1h_dnb", None),
+        ("basketball", 66, {"hcp": "-0.5"}, (1714, 1715), "1h_pts_ah_-0.5", None),
+        ("basketball", 68, {"total": "113.5"}, (12, 13), "1h_pts_totals_113.5", None),
+        ("basketball", 69, {"total": "55.5"}, (12, 13), "home_1h_pts_totals_55.5", None),
+        ("basketball", 70, {"total": "56.5"}, (12, 13), "away_1h_pts_totals_56.5", None),
+        ("basketball", 235, {"quarternr": "1"}, (1, 2, 3), "q1_h2h", None),
+        ("basketball", 235, {"quarternr": "3"}, (1, 2, 3), "q3_h2h", None),
+        ("basketball", 302, {"quarternr": "2"}, (4, 5), "q2_dnb", None),
+        ("basketball", 303, {"quarternr": "1", "hcp": "0.5"}, (1714, 1715), "q1_pts_ah_+0.5", None),
+        ("basketball", 236, {"quarternr": "3", "total": "57.5"}, (12, 13), "q3_pts_totals_57.5", None),
+        ("basketball", 756, {"quarternr": "1", "total": "28.5"}, (12, 13), "home_q1_pts_totals_28.5", None),
+        ("basketball", 757, {"quarternr": "2", "total": "29.5"}, (12, 13), "away_q2_pts_totals_29.5", None),
+        # Handball
+        ("handball", 1, {}, (1, 2, 3), "h2h_regtime", None),
+        ("handball", 10, {}, (9, 10, 11), "dc", None),
+        ("handball", 15, {"variant": "sr:winning_margin:11+"},
+         ("sr:winning_margin:11+:123", "sr:winning_margin:11+:124", "sr:winning_margin:11+:125",
+          "sr:winning_margin:11+:126", "sr:winning_margin:11+:127", "sr:winning_margin:11+:128",
+          "sr:winning_margin:11+:129"), "rt_margin", None),
+        ("handball", 16, {"hcp": "-0.5"}, (1714, 1715), "rt_ah_-0.5", None),
+        ("handball", 18, {"total": "59.5"}, (12, 13), "rt_totals_59.5", None),
+        ("handball", 19, {"total": "29.5"}, (12, 13), "home_rt_totals_29.5", None),
+        ("handball", 20, {"total": "29.5"}, (12, 13), "away_rt_totals_29.5", None),
+        ("handball", 37, {"total": "59.5"}, (794, 796, 798, 800, 802, 804), "x:h2h_regtime&rt_totals_59.5", None),
+        ("handball", 60, {}, (1, 2, 3), "1h_h2h", None),
+        ("handball", 63, {}, (9, 10, 11), "1h_dc", None),
+        ("handball", 64, {}, (4, 5), "1h_dnb", None),
+        ("handball", 66, {"hcp": "-0.5"}, (1714, 1715), "1h_ah_-0.5", None),
+        ("handball", 68, {"total": "29.5"}, (12, 13), "1h_totals_29.5", None),
+        ("handball", 83, {}, (1, 2, 3), "2h_h2h", None),
+        # Ice Hockey
+        ("icehockey", 10, {}, (9, 10, 11), "dc", None),
+        ("icehockey", 29, {}, (74, 76), "rt_btts", None),
+        ("icehockey", 37, {"total": "5.5"}, (794, 796, 798, 800, 802, 804), "x:h2h_regtime&rt_totals_5.5", None),
+        ("icehockey", 443, {"periodnr": "1"}, (1, 2, 3), "p1_h2h", None),
+        ("icehockey", 443, {"periodnr": "3"}, (1, 2, 3), "p3_h2h", None),
+        ("icehockey", 446, {"periodnr": "2", "total": "1.5"}, (12, 13), "p2_totals_1.5", None),
+        # Esports
+        ("esports", 1, {"variant": "way:two", "way": "two"}, (1, 2), "h2h", {1: "home", 2: "away"}),
+    ]
+    for sport, tpl, spec, outs, want_key, want_roles in exact_cases:
+        sem, roles, note = mapping.classify(sport, tpl, spec, outs)
+        assert note is None and sem is not None, (sport, tpl, spec, note)
+        assert not sem.problems(), (sport, tpl, sem.problems())
+        key, why = engine_market(sport, sem)
+        assert why is None and key == want_key, (sport, tpl, spec, key, want_key, why)
+        assert all(sem.role_ok(r) for r in roles.values()), (sport, tpl, roles)
+        if want_roles is not None:
+            assert roles == want_roles, (sport, tpl, roles, want_roles)
+        if sem.family == "combo":
+            assert set(roles.values()) == set(combo_outcomes(key)), (sport, tpl, key, roles)
+
+    # Negatívne zábrany: nejednoznačné / neoverené trhy MUSIA zostať neklasifikované
+    for sport, tpl, spec, outs in (
+        ("soccer", 1601, {"xup": "1"}, (1, 2, 3)),                          # skorá výplata 1up/2up
+        ("soccer", 14, {"hcp": "0:0"}, (1711, 1712, 1713)),                 # nulový EH
+        ("soccer", 14, {"hcp": "0.5"}, (1711, 1712, 1713)),                 # neplatný tvar EH
+        ("soccer", 36, {"total": "1.5"}, (90, 92, 94, 96)),                 # nemožná bunka under+yes
+        ("soccer", 15, {"variant": "sr:winning_margin:3+"},
+         ("sr:winning_margin:3+:113", "sr:winning_margin:3+:114")),         # chýba overené Draw ID
+        ("basketball", 83, {}, (1, 2, 3)),                                  # 2H v basketbale (OT nejednoznačnosť)
+        ("basketball", 235, {"quarternr": "4"}, (1, 2, 3)),                 # Q4 v basketbale (OT nejednoznačnosť)
+        ("basketball", 236, {"quarternr": "4", "total": "57.5"}, (12, 13)),
+        ("basketball", 292, {"total": "221.5"}, (973, 974, 975, 976)),      # 2-way Winner & Total
+        ("basketball", 290, {"variant": "sr:winning_margin_no_draw:26+"},
+         ("sr:winning_margin_no_draw:11+:137",)),                           # iný variant
+        ("icehockey", 443, {"periodnr": "4"}, (1, 2, 3)),                   # neplatná tretina
+        ("esports", 1, {"variant": "way:three", "way": "three"}, (1, 2, 3)),  # 3-way esport
+    ):
+        sem, roles, note = mapping.classify(sport, tpl, spec, outs)
+        assert sem is None and not roles and note is not None, (sport, tpl, spec, sem, note)
 
 
 def run() -> None:
