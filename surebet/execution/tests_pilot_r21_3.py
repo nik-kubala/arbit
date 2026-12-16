@@ -1,0 +1,572 @@
+"""R21.3 comprehensive tests: ArbSearch -> PilotArbDispatcher -> isolated exec-broker,
+skip diagnostics, double-locked dry_run enforcement, CPU PSI defer, and SQLite concurrency.
+"""
+from __future__ import annotations
+
+from decimal import Decimal
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import socket
+import tempfile
+import threading
+import time
+import unittest
+from typing import Any
+
+from surebet.execution.adapters.base import (
+    AdapterPrepareStatus,
+    AdapterSubmitStatus,
+    AnomalyCode,
+    PrepareLegResult,
+    SessionHealthResult as AdapterSessionHealth,
+    SessionHealthStatus,
+    SubmitLegResult,
+)
+from surebet.execution.journal import ExecutionJournal
+from surebet.execution.pilot_contracts import PilotAttemptStatus, PilotSessionStatus, SessionHealthResult
+from surebet.execution.pilot_engine import PilotEngine
+from surebet.execution.pilot_exec_bridge import (
+    PilotArbDispatcher,
+    PilotDeferError,
+    UnixSocketBookmakerAdapter,
+    UnixSocketExecAuditStore,
+    UnixSocketExecClient,
+    arb_opp_to_pilot_opportunity,
+    classify_skip_reason,
+)
+from surebet.execution.pilot_store import PilotStore
+from surebet.inspector.arb_history import ArbHistory
+from surebet.inspector.archive_writer import ArchiveWriter
+from surebet.inspector.pilot_routes import _normalize_status_response
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+EXEC_BROKER_PATH = REPO_ROOT / "deploy" / "phase-b" / "pilot-broker" / "phaseb-exec-broker"
+
+
+def _load_exec_broker_mod():
+    loader = importlib.machinery.SourceFileLoader("_test_phaseb_exec_broker", str(EXEC_BROKER_PATH))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+EXEC_BROKER = _load_exec_broker_mod()
+
+
+class _FakeAdapter:
+    def __init__(self, bookmaker: str, *, balance_minor: int = 5000, live_odds: str = "2.05") -> None:
+        self.bookmaker = bookmaker
+        self.balance_minor = balance_minor
+        self.live_odds = Decimal(live_odds)
+        self.submit_calls: list[dict[str, Any]] = []
+        self.prepare_calls: list[dict[str, Any]] = []
+        self._pilot_guard = None
+
+    def check_session_health(self, *, response_meta=None, audit=None, leg=None):
+        del response_meta, audit, leg
+        return AdapterSessionHealth(
+            bookmaker=self.bookmaker,
+            healthy=True,
+            status=SessionHealthStatus.LOGGED_IN,
+            logged_in=True,
+            checked_at=time.time(),
+            balance_minor=self.balance_minor,
+            detail="fake_logged_in",
+        )
+
+    def prepare_leg(
+        self,
+        match_url: str,
+        market: str,
+        selection: str,
+        stake_eur: int,
+        min_acceptable_odds: Decimal,
+        *,
+        selection_id=None,
+        market_id=None,
+        event_name=None,
+        expected_odds=None,
+        clear_betslip_if_non_empty=False,
+        allow_balance_below_stake=False,
+        audit=None,
+        leg=None,
+    ) -> PrepareLegResult:
+        self.prepare_calls.append(
+            {
+                "match_url": match_url,
+                "market": market,
+                "selection": selection,
+                "stake_eur": stake_eur,
+                "selection_id": selection_id,
+                "market_id": market_id,
+                "allow_balance_below_stake": allow_balance_below_stake,
+            }
+        )
+        now = time.time()
+        sh = self.check_session_health()
+        if audit is not None:
+            audit.record_step(
+                bookmaker=self.bookmaker,
+                leg=leg,
+                state="PREPARE",
+                action="fill_stake",
+                outcome="ok",
+                expected_odds=expected_odds or min_acceptable_odds,
+                observed_odds=self.live_odds,
+                stake_cents=stake_eur * 100,
+                ts=now,
+            )
+        return PrepareLegResult(
+            ready=True,
+            status=AdapterPrepareStatus.READY,
+            bookmaker=self.bookmaker,
+            match_url=match_url,
+            market=market,
+            selection=selection,
+            stake_eur=stake_eur,
+            min_acceptable_odds=min_acceptable_odds,
+            prepared_at=now,
+            observed_odds=self.live_odds,
+            betslip_verified=True,
+            selection_open=True,
+            prepare_token=f"tok-{self.bookmaker}-{stake_eur}",
+            session_health=sh,
+            reason="ok",
+        )
+
+    def submit_leg(self, prepared_leg: PrepareLegResult, *, dry_run: bool = True, pilot_guard=None, audit=None, leg=None) -> SubmitLegResult:
+        self.submit_calls.append({"dry_run": dry_run, "has_guard": pilot_guard is not None, "stake_eur": prepared_leg.stake_eur})
+        now = time.time()
+        if audit is not None:
+            audit.record_step(
+                bookmaker=self.bookmaker,
+                leg=leg,
+                state="SUBMIT",
+                action="dry_run_halt" if dry_run else "submit_click",
+                outcome="dry_run_halt" if dry_run else "ok",
+                observed_odds=prepared_leg.observed_odds,
+                stake_cents=prepared_leg.stake_cents,
+                ts=now,
+            )
+        if dry_run:
+            return SubmitLegResult(
+                status=AdapterSubmitStatus.DRY_RUN_HALT,
+                bookmaker=self.bookmaker,
+                dry_run=True,
+                observed_at=now,
+                observed_odds=prepared_leg.observed_odds,
+                reason="dry_run_stop_before_submit",
+            )
+        raise AssertionError("LIVE submit must NEVER happen in R21.3 verification tests!")
+
+
+class _FakeDriver:
+    def goto(self, url: str, *, timeout_ms: int = 25000):
+        del url, timeout_ms
+
+        class _Nav:
+            def to_response_meta(self):
+                return None
+
+        return _Nav()
+
+    def query_all(self, sel: str):
+        del sel
+        return []
+
+
+class _FakeBrowserManager:
+    def __init__(self, *, guard_ok: bool = True, guard_code: str = "", guard_msg: str = "") -> None:
+        self.adapters = {
+            "FortunaSK": _FakeAdapter("FortunaSK", balance_minor=2500, live_odds="2.04"),
+            "NikeSK": _FakeAdapter("NikeSK", balance_minor=3000, live_odds="2.06"),
+        }
+        self.driver = _FakeDriver()
+        self.active_bookmaker: str | None = None
+        self.tab_count = 1
+        self.close_calls = 0
+        self.guard_ok = guard_ok
+        self.guard_code = guard_code
+        self.guard_msg = guard_msg
+
+    def check_host_guard(self):
+        return self.guard_ok, self.guard_code, self.guard_msg
+
+    def ensure_adapter(self, bookmaker: str, *, pilot_guard=None):
+        if not self.guard_ok:
+            raise RuntimeError(f"{self.guard_code}:{self.guard_msg}")
+        self.active_bookmaker = bookmaker
+        ad = self.adapters[bookmaker]
+        ad._pilot_guard = pilot_guard
+        return ad, self.driver
+
+    def close_browser(self):
+        self.close_calls += 1
+        self.active_bookmaker = None
+
+
+class _ExecBrokerThread:
+    def __init__(self, sock_path: Path, handler: Any) -> None:
+        self.sock_path = sock_path
+        self.handler = handler
+        self._sock: socket.socket | None = None
+        self._stop = False
+        self._thread: threading.Thread | None = None
+
+    def __enter__(self):
+        self._sock = EXEC_BROKER._acquire_listen_socket(str(self.sock_path))
+        self._sock.settimeout(0.1)
+        allowed = {os.geteuid()}
+
+        def _run():
+            assert self._sock is not None
+            while not self._stop:
+                try:
+                    conn, _ = self._sock.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                with conn:
+                    ok_c, _ = EXEC_BROKER._check_peer_cred(conn, allowed)
+                    if not ok_c:
+                        continue
+                    raw, err = EXEC_BROKER._recv_json_line(conn)
+                    if err or raw is None:
+                        continue
+                    req = json.loads(raw.decode("utf-8"))
+                    reply = self.handler.handle(req)
+                    EXEC_BROKER._sendall_bounded(conn, (json.dumps(reply, default=str) + "\n").encode("utf-8"))
+
+        self._thread = threading.Thread(target=_run, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_a):
+        self._stop = True
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+        self.handler.cleanup_all(reason="test_exit")
+        if self.sock_path.exists():
+            self.sock_path.unlink()
+
+
+def _make_skjern_opp(
+    now: float,
+    *,
+    identity_verified: bool = True,
+    identity_provisional: bool = False,
+    settlement: str = "unverified",
+    fortuna_url: str | None = "https://www.ifortuna.sk/stavkovanie/hadzana/skjern-nordsjaelland?filter=all",
+    nike_url: str | None = "https://www.nike.sk/tipovanie/zapas/1020661393",
+) -> dict[str, Any]:
+    return {
+        "key": "handball|skjern|nordsjaelland|totals_60.5",
+        "state": "active",
+        "klass": "confirmed" if identity_verified else "provisional",
+        "market": "totals_60.5",
+        "label": "Skjern - Nordsjaelland",
+        "profit": 1.72,
+        "live": False,
+        "detected_at": now - 5.0,
+        "identity_verified": identity_verified,
+        "identity_provisional": identity_provisional,
+        "settlement": settlement,
+        "settlement_status": "incompatible" if settlement == "incompatible" else "unknown",
+        "settlement_tiers": {"completed": settlement, "postponement": "unknown"},
+        "event": {
+            "id": "ev-skjern-1",
+            "sport": "handball",
+            "league": "Dánsko 1. liga",
+            "home": "Skjern",
+            "away": "Nordsjaelland",
+            "start": now + 7200.0,
+            "live": False,
+        },
+        "legs": [
+            {
+                "bookmaker": "FortunaSK",
+                "price": 2.04,
+                "outcome": "over",
+                "fixture": "ufo:mtch:skjern-1",
+                "market_id": "ufo:mkt:tot-605",
+                "selection_id": "ufo:opt:over-605",
+                "market_name": "Počet gólov v zápase",
+                "selection_name": "Viac ako 60.5",
+                "event_name": "Skjern - Nordsjaelland",
+                "confirmed_at": now - 2.0,
+                "hud_event_url": fortuna_url,
+                "native_start": now + 7200.0,
+                "semantics": {"family": "totals", "total": 60.5, "period": "ft", "ot": False},
+            },
+            {
+                "bookmaker": "NikeSK",
+                "price": 2.06,
+                "outcome": "under",
+                "fixture": "1020661393",
+                "market_id": "973426131",
+                "selection_id": "50",
+                "market_name": "Počet gólov",
+                "selection_name": "Menej ako 60.5",
+                "event_name": "Skjern - Nordsjaelland",
+                "confirmed_at": now - 2.0,
+                "hud_event_url": nike_url,
+                "native_start": now + 7200.0,
+                "semantics": {"family": "totals", "total": 60.5, "period": "ft", "ot": False},
+            },
+        ],
+    }
+
+
+class TestPilotR213Integration(unittest.TestCase):
+    def test_end_to_end_dispatcher_to_exec_broker_dry_run_skjern_and_skips(self) -> None:
+        now = time.time()
+        with tempfile.TemporaryDirectory(prefix="pilot_r213_") as td:
+            td_p = Path(td)
+            sock_path = Path("/tmp") / f"sb_exec_r213_{os.getpid()}.sock"
+            audit_dir = td_p / "audit"
+            lock_file = td_p / "locks" / "probe.lock"
+            bm_mgr = _FakeBrowserManager()
+            handler = EXEC_BROKER.ExecBrokerHandler(
+                audit_dir=audit_dir,
+                lock_file=str(lock_file),
+                env={"PHASE_B_LIVE_EXECUTION": "0"},
+                browser_manager=bm_mgr,
+            )
+            with _ExecBrokerThread(sock_path, handler):
+                store = PilotStore(td_p / "pilot_state.sqlite3", reset_live_on_boot=True, env={"PHASE_B_LIVE_EXECUTION": "0"})
+                journal = ExecutionJournal(td_p / "pilot_journal.sqlite3")
+                client = UnixSocketExecClient(sock_path)
+                self.assertTrue(client.health()["ok"])
+                self.assertFalse(client.health()["exec_broker_live_allowed"])
+
+                audit_store = UnixSocketExecAuditStore(client, audit_root=audit_dir)
+                engine = PilotEngine(
+                    store=store,
+                    journal=journal,
+                    audit_store=audit_store,
+                    fortuna_adapter=UnixSocketBookmakerAdapter("FortunaSK", client),
+                    nike_adapter=UnixSocketBookmakerAdapter("NikeSK", client),
+                    env={"PHASE_B_LIVE_EXECUTION": "0"},
+                )
+                # Mark sessions logged in but stale (45 min old) — DRY_RUN must NOT deadlock!
+                for bk in ("FortunaSK", "NikeSK"):
+                    store.update_session_state(
+                        bk,
+                        SessionHealthResult(
+                            bookmaker=bk,
+                            status=PilotSessionStatus.LOGGED_IN,
+                            logged_in=True,
+                            checked_at=now - 2700.0,
+                            balance_minor=2000,
+                        ),
+                        now_ts=now,
+                    )
+                # Enable DRY-RUN + allow_unverified_pilot=True
+                store.update_config({"dry_run": True, "allow_unverified_pilot": True}, now_ts=now)
+
+                disp = PilotArbDispatcher(engine, attempt_cooldown_sec=0.0, skip_dedup_sec=0.0)
+
+                # 1. Vilnius-like diagnostic/provisional identity -> HARD-BLOCKED & recorded as diagnostic_identity!
+                vilnius = _make_skjern_opp(now, identity_verified=False, identity_provisional=True, settlement="unverified")
+                vilnius["key"] = "basketball|vilnius|galatasaray|totals_140.5"
+                vilnius["event"]["home"] = "Vilnius Kibirkstis"
+                vilnius["event"]["away"] = "Galatasaray"
+                res_v = disp.process_batch([vilnius], now_ts=now)
+                self.assertIsNone(res_v)
+                st_v = store.build_status(now_ts=now)
+                self.assertIsNotNone(st_v["last_skip"])
+                self.assertEqual(st_v["last_skip"]["reason_code"], "diagnostic_identity")
+                self.assertEqual(len(bm_mgr.adapters["FortunaSK"].submit_calls), 0)
+
+                # 2. INCOMPATIBLE settlement -> HARD-BLOCKED & recorded as incompatible_settlement!
+                incompat = _make_skjern_opp(now, identity_verified=True, settlement="incompatible")
+                res_i = disp.process_batch([incompat], now_ts=now)
+                self.assertIsNone(res_i)
+                st_i = store.build_status(now_ts=now)
+                self.assertEqual(st_i["last_skip"]["reason_code"], "incompatible_settlement")
+
+                # 3. Missing match_url -> skipped cleanly before touching browser!
+                no_url = _make_skjern_opp(now, fortuna_url=None)
+                res_u = disp.process_batch([no_url], now_ts=now)
+                self.assertIsNone(res_u)
+                self.assertEqual(store.build_status(now_ts=now)["last_skip"]["reason_code"], "missing_match_url")
+
+                # 4. Eligible Skjern-like unverified arb -> executes FULL DRY-RUN through exec-broker!
+                skjern = _make_skjern_opp(now, identity_verified=True, settlement="unverified")
+                res_ok = disp.process_batch([skjern], now_ts=now)
+                self.assertIsNotNone(res_ok)
+                assert res_ok is not None
+                self.assertTrue(res_ok.allowed)
+                self.assertEqual(res_ok.mode, "DRY_RUN")
+                self.assertEqual(res_ok.status, PilotAttemptStatus.DRY_RUN_COMPLETE)
+                self.assertFalse(res_ok.halt_triggered)
+                # Zero real bets: both adapter submits had dry_run=True and no live guard
+                for bk in ("FortunaSK", "NikeSK"):
+                    self.assertEqual(len(bm_mgr.adapters[bk].submit_calls), 1)
+                    self.assertTrue(bm_mgr.adapters[bk].submit_calls[0]["dry_run"])
+                    self.assertFalse(bm_mgr.adapters[bk].submit_calls[0]["has_guard"])
+                # Native market names forwarded to adapters!
+                self.assertEqual(bm_mgr.adapters["FortunaSK"].prepare_calls[0]["market"], "Počet gólov v zápase")
+                self.assertEqual(bm_mgr.adapters["NikeSK"].prepare_calls[0]["market"], "Počet gólov")
+                # Audit bundle written inside exec-broker audit_dir with attempt.json + timeline.jsonl
+                att_dir = audit_dir / res_ok.attempt_id
+                self.assertTrue((att_dir / "attempt.json").is_file())
+                self.assertTrue((att_dir / "timeline.jsonl").is_file())
+                summary = json.loads((att_dir / "attempt.json").read_text(encoding="utf-8"))
+                self.assertEqual(summary["status"], "DRY_RUN_COMPLETE")
+                self.assertEqual(summary["mode"], "DRY_RUN")
+                # Stale sessions were refreshed automatically by prepare_leg!
+                st_after = store.build_status(now_ts=now + 1.0)
+                self.assertGreaterEqual(st_after["sessions"]["FortunaSK"]["last_checked_at"], now - 5.0)
+                self.assertGreaterEqual(st_after["sessions"]["NikeSK"]["last_checked_at"], now - 5.0)
+                self.assertEqual(st_after["sessions"]["FortunaSK"]["balance_minor"], 2500)
+                # Browser closed cleanly at finish_attempt
+                self.assertGreaterEqual(bm_mgr.close_calls, 1)
+
+                # Normalized status preserves last_skip & recent_skips
+                norm = _normalize_status_response(st_after, now_ts=now + 1.0)
+                self.assertIsNotNone(norm["last_skip"])
+                self.assertGreaterEqual(len(norm["recent_skips"]), 3)
+
+                journal.close()
+                store.close()
+
+    def test_double_lock_and_cpu_psi_guard_defer_without_halt(self) -> None:
+        now = time.time()
+        with tempfile.TemporaryDirectory(prefix="pilot_r213_psi_") as td:
+            td_p = Path(td)
+            sock_path = Path("/tmp") / f"sb_exec_psi_{os.getpid()}.sock"
+            bm_mgr = _FakeBrowserManager(
+                guard_ok=False,
+                guard_code="cpu_psi_guard",
+                guard_msg="CPU PSI some avg10=37.40 >= ceiling 35.00",
+            )
+            handler = EXEC_BROKER.ExecBrokerHandler(
+                audit_dir=td_p / "audit",
+                lock_file=str(td_p / "locks" / "probe.lock"),
+                env={"PHASE_B_LIVE_EXECUTION": "0"},
+                browser_manager=bm_mgr,
+            )
+            # Direct double-lock check: PHASE_B_LIVE_EXECUTION=0 refuses dry_run=False!
+            refuse = handler.handle({"op": "start_attempt", "attempt_id": "20261216-180000_abcd1234", "dry_run": False})
+            self.assertFalse(refuse["ok"])
+            self.assertEqual(refuse["error"], "live_locked_by_exec_broker_env")
+
+            with _ExecBrokerThread(sock_path, handler):
+                store = PilotStore(td_p / "pilot_state.sqlite3", reset_live_on_boot=True, env={"PHASE_B_LIVE_EXECUTION": "0"})
+                journal = ExecutionJournal(td_p / "pilot_journal.sqlite3")
+                client = UnixSocketExecClient(sock_path)
+                engine = PilotEngine(
+                    store=store,
+                    journal=journal,
+                    audit_store=UnixSocketExecAuditStore(client, audit_root=td_p / "audit"),
+                    fortuna_adapter=UnixSocketBookmakerAdapter("FortunaSK", client),
+                    nike_adapter=UnixSocketBookmakerAdapter("NikeSK", client),
+                    env={"PHASE_B_LIVE_EXECUTION": "0"},
+                )
+                store.update_config({"dry_run": True, "allow_unverified_pilot": True}, now_ts=now)
+                disp = PilotArbDispatcher(engine, attempt_cooldown_sec=0.0, skip_dedup_sec=0.0)
+                res = disp.process_batch([_make_skjern_opp(now)], now_ts=now)
+                self.assertIsNotNone(res)
+                assert res is not None
+                self.assertFalse(res.allowed)
+                self.assertFalse(res.halt_triggered, "cpu_psi_guard MUST defer cleanly without latching HALT!")
+                self.assertIn("cpu_psi_guard", res.blocks)
+                st = store.build_status(now_ts=now)
+                self.assertFalse(st["halted"])
+                self.assertEqual(st["last_skip"]["reason_code"], "cpu_psi_guard")
+                journal.close()
+                store.close()
+
+    def test_sqlite_concurrent_writes_zero_database_is_locked(self) -> None:
+        """Concurrent writers/readers on ArbHistory(timeout=15.0), ArchiveWriter(timeout=15.0),
+        PilotStore, and ExecutionJournal produce ZERO sqlite3.OperationalError: database is locked."""
+        with tempfile.TemporaryDirectory(prefix="pilot_r213_sql_") as td:
+            td_p = Path(td)
+            hist = ArbHistory(str(td_p / "arb_history.sqlite3"), defer_recovery=True, timeout=15.0)
+            writer = ArchiveWriter(hist, str(td_p / "pending.sqlite3"), timeout=15.0)
+            pstore = PilotStore(td_p / "pilot_state.sqlite3", reset_live_on_boot=True)
+            errors: list[Exception] = []
+
+            def _hist_worker(idx: int) -> None:
+                try:
+                    now = time.time()
+                    for n in range(15):
+                        key = f"k-{idx}-{n}"
+                        hist.record(
+                            "inspector",
+                            "A",
+                            "run-1",
+                            {
+                                "key": key,
+                                "state": "active",
+                                "profit": 1.2,
+                                "market": "totals_2.5",
+                                "label": f"Match {idx}-{n}",
+                                "first_seen": now,
+                                "last_seen": now,
+                                "event": {"sport": "soccer", "home": "A", "away": "B", "start": now + 3600},
+                                "legs": [],
+                            },
+                            {"seq": n, "digest": "d", "at": now, "checked_at": now},
+                        )
+                        hist.active_episode_context([], producer="inspector", lane="A", now=now)
+                except Exception as exc:
+                    errors.append(exc)
+
+            def _pilot_worker(idx: int) -> None:
+                try:
+                    for n in range(25):
+                        pstore.record_skip(
+                            opportunity_key=f"opp-{idx}-{n}",
+                            match_name=f"Team {idx} - Team {n}",
+                            reason_code="diagnostic_identity",
+                            reason_label_sk="Neoverená identita",
+                            detail="test",
+                        )
+                        pstore.build_status()
+                except Exception as exc:
+                    errors.append(exc)
+
+            threads = [
+                threading.Thread(target=_hist_worker, args=(0,)),
+                threading.Thread(target=_hist_worker, args=(1,)),
+                threading.Thread(target=_pilot_worker, args=(0,)),
+                threading.Thread(target=_pilot_worker, args=(1,)),
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=20.0)
+            self.assertEqual(errors, [], f"Unexpected SQLite concurrency errors: {errors!r}")
+            # Bounded skip ring buffer retains <= 10 entries
+            self.assertLessEqual(len(pstore.get_recent_skips(limit=20)), 10)
+            pstore.close()
+            writer.close()
+            hist.close()
+
+    def test_non_fortuna_nike_opportunities_ignored_and_skip_classifier(self) -> None:
+        now = time.time()
+        opp = _make_skjern_opp(now)
+        opp["legs"][0]["bookmaker"] = "Tipos"
+        self.assertIsNone(arb_opp_to_pilot_opportunity(opp, now_ts=now))
+        self.assertEqual(classify_skip_reason(["identity_unverified"])[0], "diagnostic_identity")
+        self.assertEqual(classify_skip_reason(["settlement_incompatible"])[0], "incompatible_settlement")
+        self.assertEqual(classify_skip_reason(["no_profitable_whole_euro_allocation"])[0], "below_min_profit")
+        self.assertEqual(classify_skip_reason(["daily_cap_reached"])[0], "daily_limit")
+        self.assertEqual(classify_skip_reason(["freshness_stale"])[0], "freshness_stale")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -1319,4 +1319,91 @@ describe("AG-REVIEW NO-GO remediation regressions (P1-1..P1-3 & P2-1..P2-5)", ()
     btCtrl.lock();
     btCtrl.unmount();
   }));
+
+  it("[R21.3] renders Test (DRY-RUN) toggle alongside live switch, toggles dry_run=true even with PHASE_B_LIVE_EXECUTION=0, and displays last_skip diagnostics", withDomAndBlobMocks(async (dom) => {
+    const configCalls = [];
+    let currentStatus = {
+      ...makeStatusPayload({
+        mode: "off",
+        live_enabled: false,
+        dry_run: false,
+        master_env_live_allowed: false,
+        enable_live_blockers: ["master_env_disabled", "exec_broker_live_disabled"],
+      }),
+      exec_broker_configured: true,
+      exec_broker_ok: true,
+      exec_broker_live_allowed: false,
+      last_skip: {
+        skipped_at: 1797440000,
+        opportunity_key: "basket|vilnius|galatasaray|totals_140.5",
+        match: "Vilnius Kibirkstis - Galatasaray",
+        sport: "basketball",
+        market: "totals_140.5",
+        roi_pct: 2.15,
+        mode: "DRY_RUN",
+        reason_code: "diagnostic_identity",
+        reason_label_sk: "Neoverená / diagnostická identita zápasu",
+        detail: "identity_unverified",
+      },
+    };
+    const mockFetch = async (url, init = {}) => {
+      if (url === "/api/pilot/status") return jsonResponse(200, currentStatus);
+      if (url === "/api/pilot/config" && init.method === "POST") {
+        const body = JSON.parse(init.body);
+        configCalls.push(body);
+        currentStatus = {
+          ...currentStatus,
+          mode: body.dry_run ? "dry_run" : "off",
+          dry_run: Boolean(body.dry_run),
+          live_enabled: false,
+        };
+        return jsonResponse(200, currentStatus);
+      }
+      if (url.startsWith("/api/pilot/audits")) return jsonResponse(200, { items: [] });
+      return jsonResponse(404, { error: "not_found" });
+    };
+
+    const root = dom.document.createElement("section");
+    const pilot = createPilotController({
+      getAuthKey: () => VALID_KEY,
+      fetchFn: mockFetch,
+      onChange: () => {
+        const sec = pilot.renderSection();
+        if (sec) { root.childNodes = []; root.appendChild(sec); }
+      },
+    });
+    await pilot.load({ includeAudits: false });
+
+    // Last skip diagnostics rendered cleanly
+    const skipEl = root.find((e) => e.attrs["data-pilot-last-skip"] === "true");
+    assert.ok(skipEl, "Posledná preskočená príležitosť must be rendered");
+    assert.equal(skipEl.attrs["data-skip-reason"], "diagnostic_identity");
+    assert.match(skipEl.textContent, /Vilnius Kibirkstis - Galatasaray/);
+    assert.match(skipEl.textContent, /diagnostic_identity/);
+
+    // Live switch disabled (PHASE_B_LIVE_EXECUTION=0), DRY-RUN switch enabled!
+    const liveSw = root.find((e) => e.attrs.id === "p-pl-live-switch");
+    const drySw = root.find((e) => e.attrs.id === "p-pl-dryrun-switch");
+    assert.ok(drySw, "Test (DRY-RUN) switch must be rendered");
+    assert.notEqual(liveSw.getAttribute("disabled"), null);
+    assert.equal(drySw.getAttribute("disabled"), null);
+    assert.equal(drySw.attrs["aria-checked"], "false");
+
+    // Toggle DRY-RUN ON -> POST /api/pilot/config {dry_run: true, live_enabled: false}
+    drySw.dispatch("click");
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(configCalls.length, 1);
+    assert.deepEqual(configCalls[0], { dry_run: true, live_enabled: false });
+    assert.equal(pilot.getStatus().dryRun, true);
+    assert.equal(pilot.getStatus().mode.code, "dry_run");
+    const drySwOn = root.find((e) => e.attrs.id === "p-pl-dryrun-switch");
+    assert.equal(drySwOn.attrs["aria-checked"], "true");
+
+    // Toggle DRY-RUN OFF -> POST /api/pilot/config {dry_run: false}
+    drySwOn.dispatch("click");
+    await new Promise((r) => setTimeout(r, 15));
+    assert.deepEqual(configCalls[1], { dry_run: false });
+    assert.equal(pilot.getStatus().dryRun, false);
+    pilot.wipe();
+  }));
 });

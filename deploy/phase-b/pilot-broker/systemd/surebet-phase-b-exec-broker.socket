@@ -1,0 +1,11 @@
+[Unit]
+Description=Surebet Phase B Isolated Execution Broker Socket (dedicated root-owned dir, FortunaSK x NikeSK)
+
+[Socket]
+ListenStream=/run/surebet-phase-b-broker/exec-broker.sock
+SocketUser=surebet-exec
+SocketGroup=surebet-server
+SocketMode=0660
+DirectoryMode=0755
+Backlog=8
+RemoveOnStop=yes

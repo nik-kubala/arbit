@@ -30,6 +30,8 @@ const VNC_LOOPBACK_RE = /^vnc:\/\/(127\.0\.0\.1|localhost)(?::([1-9][0-9]{0,4}))
 
 const BLOCKER_LABELS_SK = Object.freeze({
   master_env_disabled: "Živý režim je uzamknutý konfiguráciou servera (master env vypnuté).",
+  exec_broker_live_disabled: "Izolovaný exec-broker má PHASE_B_LIVE_EXECUTION=0 — najprv odomkni exec-broker (Test DRY-RUN funguje).",
+  exec_broker_unavailable: "Izolovaný exec-broker (surebet-exec) momentálne nebeží.",
   halted: "Mikro-pilot je zastavený bezpečnostným spínačom — najprv potvrď zastavenie.",
   session_FortunaSK_not_logged_in: "Účet FortunaSK nie je prihlásený.",
   session_NikeSK_not_logged_in: "Účet NikeSK nie je prihlásený.",
@@ -314,6 +316,7 @@ export function derivePilotMode(raw) {
       labelSk: "ZASTAVENÝ CHYBOU",
       tone: "bad",
       isLive: false,
+      isDryRun: false,
       isHalted: true,
       haltedCode,
       haltedReason: haltedReason || "Bezpečnostný spínač zastavil mikro-pilot po chybe.",
@@ -327,6 +330,7 @@ export function derivePilotMode(raw) {
       labelSk: "AKTÍVNY",
       tone: "ok",
       isLive: true,
+      isDryRun: false,
       isHalted: false,
       haltedCode: null,
       haltedReason: null,
@@ -340,6 +344,7 @@ export function derivePilotMode(raw) {
       labelSk: "DRY-RUN",
       tone: "info",
       isLive: false,
+      isDryRun: true,
       isHalted: false,
       haltedCode: null,
       haltedReason: null,
@@ -352,6 +357,7 @@ export function derivePilotMode(raw) {
     labelSk: "VYPNUTÝ",
     tone: "",
     isLive: false,
+    isDryRun: false,
     isHalted: false,
     haltedCode: null,
     haltedReason: null,
@@ -466,18 +472,58 @@ export function normalizePilotStatus(raw) {
     : [];
   const vncActiveBookmaker = normalizeBookmakerSlug(data.vnc_active_bookmaker);
 
+  const normalizeSkip = (rawSkip) => {
+    if (!rawSkip || typeof rawSkip !== "object") return null;
+    const match = typeof rawSkip.match === "string" && rawSkip.match.trim()
+      ? rawSkip.match.trim()
+      : (typeof rawSkip.match_name === "string" && rawSkip.match_name.trim() ? rawSkip.match_name.trim() : "FortunaSK × NikeSK");
+    const reasonCode = typeof rawSkip.reason_code === "string" && rawSkip.reason_code.trim()
+      ? rawSkip.reason_code.trim().toLowerCase()
+      : "other";
+    const reasonLabelSk = typeof rawSkip.reason_label_sk === "string" && rawSkip.reason_label_sk.trim()
+      ? rawSkip.reason_label_sk.trim()
+      : reasonCode;
+    const roiNum = Number(rawSkip.roi_pct);
+    const roiText = rawSkip.roi_pct != null && Number.isFinite(roiNum)
+      ? `${roiNum.toFixed(2).replace(".", ",")} %`
+      : null;
+    return {
+      match,
+      sport: typeof rawSkip.sport === "string" ? rawSkip.sport.trim() : "",
+      market: typeof rawSkip.market === "string" ? rawSkip.market.trim() : "",
+      roiText,
+      mode: String(rawSkip.mode || "DRY_RUN").toUpperCase() === "LIVE" ? "LIVE" : "DRY_RUN",
+      reasonCode,
+      reasonLabelSk,
+      detail: typeof rawSkip.detail === "string" ? rawSkip.detail.trim() : "",
+      skippedAt: rawSkip.skipped_at ?? null,
+      skippedAtText: formatPilotTimestamp(rawSkip.skipped_at ?? null, { seconds: true }),
+    };
+  };
+
+  const recentSkips = Array.isArray(data.recent_skips)
+    ? data.recent_skips.slice(0, 10).map(normalizeSkip).filter(Boolean)
+    : [];
+  const lastSkip = normalizeSkip(data.last_skip) || recentSkips[0] || null;
+
   return {
     mode,
     liveEnabled: mode.isLive,
+    dryRun: mode.isDryRun,
     todayCount,
     dailyLimit,
     maxStakeEur,
     allowUnverified,
     masterEnvLiveAllowed,
+    execBrokerConfigured: data.exec_broker_configured === true,
+    execBrokerOk: data.exec_broker_ok === true,
+    execBrokerLiveAllowed: data.exec_broker_live_allowed === true,
     canEnableLive,
     enableLiveBlockers,
     vncActiveBookmaker,
     sessions,
+    lastSkip,
+    recentSkips,
     updatedAt: data.updated_at ?? data.now ?? null,
   };
 }
@@ -1216,6 +1262,24 @@ export function createPilotController({
 
   // ---------------------------------------------------------------------------------------------- ovládanie mikro-pilota (ON/OFF, halt ack, unverified, EMERGENCY STOP)
 
+  function handleDryRunToggleClick() {
+    if (!isUnlocked() || busyAction || !status) return;
+    if (status.mode?.isHalted) {
+      feedback = { tone: "warn", text: BLOCKER_LABELS_SK.halted };
+      notify();
+      return;
+    }
+    if (status.dryRun) {
+      updatePilotConfig({ dry_run: false }, "Testovací režim (DRY-RUN) bol vypnutý.", "dryrun-toggle");
+      return;
+    }
+    updatePilotConfig(
+      { dry_run: true, live_enabled: false },
+      "Testovací režim (DRY-RUN) zapnutý — 0 € riziko, zastaví sa 1 mm pred podaním.",
+      "dryrun-toggle",
+    );
+  }
+
   function handleLiveToggleClick() {
     if (!isUnlocked() || busyAction || !status) return;
     if (status.liveEnabled) {
@@ -1775,7 +1839,9 @@ export function createPilotController({
           h("span", { class: "p-pl-meta-val num", "data-session-balance": "true" }, sess.balanceText))),
       sess.sessionStale
         ? h("div", { class: "p-pl-session-reason", "data-session-stale-hint": "true" },
-          "Kontrola relácie je zastaraná — over ju tlačidlom „Skontrolovať“.")
+          (status?.liveEnabled || status?.dryRun)
+            ? "Kontrola relácie je staršia — pri pokuse sa automaticky obnoví, alebo klikni na „Skontrolovať“."
+            : "Kontrola relácie je zastaraná — over ju tlačidlom „Skontrolovať“.")
         : null,
       sess.reason
         ? h("div", { class: "p-pl-session-reason" }, sess.reason)
@@ -1867,6 +1933,7 @@ export function createPilotController({
       ? { allowed: false, reasonSk: "Načítavam stav mikro-pilota…", blockers: ["loading"] }
       : evaluateLiveToggleGate(st);
     const liveSwitchDisabled = Boolean(busyAction) || (!st.liveEnabled && !gate.allowed);
+    const dryRunSwitchDisabled = Boolean(busyAction) || !status || Boolean(mode.isHalted);
     const limitReached = st.todayCount >= st.dailyLimit;
     const maxStakeStr = Number.isInteger(st.maxStakeEur) ? String(st.maxStakeEur) : st.maxStakeEur.toFixed(2).replace(".", ",");
     const sectionStateCls = mode.isLive ? "is-live" : mode.isHalted ? "is-halted" : "";
@@ -1903,6 +1970,16 @@ export function createPilotController({
     });
     unverifiedCheckbox.checked = Boolean(st.allowUnverified);
 
+    const lastSkipRow = st.lastSkip
+      ? h("div", { class: "p-pl-last-skip", "data-pilot-last-skip": "true", "data-skip-reason": st.lastSkip.reasonCode },
+        h("span", { class: "p-pl-last-skip-lbl" }, "Posledná preskočená príležitosť:"),
+        h("strong", { class: "p-pl-last-skip-match" }, st.lastSkip.match),
+        st.lastSkip.roiText ? h("span", { class: "pill" }, st.lastSkip.roiText) : null,
+        h("span", { class: "pill warn" }, st.lastSkip.reasonLabelSk),
+        h("code", { class: "p-pl-last-skip-code" }, st.lastSkip.reasonCode),
+        h("span", { class: "p-pl-last-skip-time" }, st.lastSkip.skippedAtText))
+      : null;
+
     const controlStrip = h("div", { class: "p-pl-control-strip" },
       h("div", { class: "p-pl-switch-row" },
         h("div", { class: "p-pl-live-control" },
@@ -1921,11 +1998,27 @@ export function createPilotController({
               h("span", { class: "p-pl-switch-thumb" })),
             h("span", "Živý mikro-pilot"),
             h("span", { class: "p-pl-switch-state" }, st.liveEnabled ? "ON" : "OFF")),
+          h("button", {
+            type: "button",
+            role: "switch",
+            class: "p-pl-switch is-dryrun",
+            id: "p-pl-dryrun-switch",
+            "aria-checked": String(st.dryRun),
+            "data-pilot-action": "dry-run-toggle",
+            disabled: dryRunSwitchDisabled,
+            title: "Testovací režim bez reálnych peňazí — otvorí zápas, vyberie kurz, vyplní vklad a zastaví sa 1 mm pred podaním.",
+            onclick: handleDryRunToggleClick,
+          },
+            h("span", { class: "p-pl-switch-track", "aria-hidden": "true" },
+              h("span", { class: "p-pl-switch-thumb" })),
+            h("span", "Test (DRY-RUN)"),
+            h("span", { class: "p-pl-switch-state" }, st.dryRun ? "ON" : "OFF")),
           !st.liveEnabled && !gate.allowed
             ? h("span", { class: "p-pl-gate-hint", id: "p-pl-gate-hint", "data-pilot-gate-hint": "true" },
               ico("warn", { size: 14 }),
               gate.reasonSk)
             : null)),
+      lastSkipRow,
       h("div", { class: "p-pl-metrics-row" },
         h("div", { class: "p-pl-pills" },
           h("span", {

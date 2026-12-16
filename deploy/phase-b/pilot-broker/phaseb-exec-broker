@@ -1,0 +1,1286 @@
+#!/usr/bin/env python3
+"""Isolated least-privilege AF_UNIX execution broker for Surebet Phase B (R21.3).
+
+Runs strictly as ``surebet-exec`` inside ``surebet-phase-b.slice`` (Guard-bound,
+``0 CPUQuota=``, ``MemoryMax=3584M``, ``MemorySwapMax=0``) so ``surebet-server``
+(Inspector) NEVER touches ``/var/lib/surebet-phase-b/profiles/*``,
+``/etc/surebet-phase-b/proxy.json``, or ``/var/lib/surebet-phase-b/audit/*`` directly.
+
+Hard financial & safety guarantees:
+- ``SO_PEERCRED`` strict UID allowlist (only ``surebet-server`` / explicitly allowed UIDs).
+- Defense-in-depth double lock: ANY live action (``dry_run=False``) on ``submit_leg``
+  or ``cancel_leg_online`` is REFUSED fail-closed unless BOTH caller requests live AND
+  ``PHASE_B_LIVE_EXECUTION=1`` is explicitly set in this broker's own environment.
+- Single-flight lock on ``/var/lib/surebet-phase-b/locks/phaseb-ro-probe.lock`` (never
+  collides with manual VNC login or read-only session probes).
+- Serial 1-browser-at-a-time lifecycle: closes the previous bookmaker cleanly via
+  ``SIGINT`` (flushing Chromium cookies) + ``clear_saved_session_tabs`` before opening
+  the next bookmaker, enforcing strictly 1 CDP tab per launch.
+- CPU PSI (``some avg10 < 35.0``) + MemAvailable (``>= 11 GiB``) preflight before every
+  Chromium launch (returns clean non-halting ``cpu_psi_guard`` / ``mem_guard`` defer).
+- Fail-closed proxy relay via ``tools.prefill_proxy.relay`` (ZERO direct fallback).
+- Never logs or returns cookies, passwords, proxy credentials, or tokens.
+"""
+from __future__ import annotations
+
+import argparse
+from decimal import Decimal, InvalidOperation
+import errno
+import fcntl
+import importlib.machinery
+import importlib.util
+import json
+import math
+import os
+from pathlib import Path
+import pwd
+import re
+import shutil
+import signal
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import time
+import urllib.request
+from typing import Any, Callable, Mapping
+
+ALLOWED_BOOKMAKERS: frozenset[str] = frozenset(("FortunaSK", "NikeSK"))
+ALLOWED_OPS: frozenset[str] = frozenset(
+    (
+        "health",
+        "start_attempt",
+        "record_step",
+        "finish_attempt",
+        "check_session_health",
+        "prepare_leg",
+        "submit_leg",
+        "cancel_leg_online",
+        "query_ticket_status",
+    )
+)
+
+DEFAULT_AUDIT_DIR: str = "/var/lib/surebet-phase-b/audit"
+DEFAULT_PROFILES_DIR: str = "/var/lib/surebet-phase-b/profiles"
+DEFAULT_PROXY_CONFIG: str = "/etc/surebet-phase-b/proxy.json"
+DEFAULT_LOCK_FILE: str = "/var/lib/surebet-phase-b/locks/phaseb-ro-probe.lock"
+DEFAULT_CHROME_BIN: str = "/usr/bin/chromium"
+DEFAULT_SESSION_URLS: dict[str, str] = {
+    "FortunaSK": "https://www.ifortuna.sk/stavkovanie",
+    "NikeSK": "https://www.nike.sk/tipovanie",
+}
+
+MAX_REQUEST_BYTES: int = 128 * 1024
+DEFAULT_READ_DEADLINE_SEC: float = 5.0
+DEFAULT_WRITE_DEADLINE_SEC: float = 10.0
+DEFAULT_ATTEMPT_IDLE_SEC: float = 150.0
+HARD_MIN_MEM_GIB: int = 11
+HARD_MAX_CPU_PSI_AVG10: float = 35.0
+
+_ATTEMPT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{1,127}$")
+_PSI_AVG10_RE = re.compile(r"^avg10=([0-9]+(?:\.[0-9]+)?)$")
+_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(https?|socks5h?|socks4a?|ftp|wss?|vnc)://[^\s/@]+@", re.IGNORECASE),
+    re.compile(r"https?://api\.telegram\.org/bot[^\s\"'<>]+", re.IGNORECASE),
+    re.compile(r"(?<![A-Za-z0-9_-])(?:bot)?\d{6,15}:[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])"),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),
+    re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{4,}", re.IGNORECASE),
+    re.compile(r"(?i)\b(cookie|set-cookie|authorization|proxy-authorization)\s*:\s*[^\r\n]+"),
+)
+
+
+def _ensure_repo_on_syspath() -> None:
+    for parent in Path(__file__).resolve().parents:
+        if (parent / "surebet").is_dir() and (parent / "tools").is_dir():
+            if str(parent) not in sys.path:
+                sys.path.insert(0, str(parent))
+            break
+
+
+def _redact(text: str) -> str:
+    out = str(text or "")
+    for pat in _SECRET_PATTERNS:
+        out = pat.sub("<redacted>", out)
+    return out
+
+
+def _resolve_allowed_uids(raw: str) -> set[int]:
+    uids: set[int] = set()
+    for token in (raw or "").split(","):
+        cleaned = token.strip()
+        if not cleaned:
+            continue
+        if cleaned.isascii() and cleaned.isdigit():
+            uids.add(int(cleaned))
+            continue
+        try:
+            uids.add(pwd.getpwnam(cleaned).pw_uid)
+        except KeyError:
+            continue
+    return uids
+
+
+def _check_peer_cred(conn: socket.socket, allowed_uids: set[int]) -> tuple[bool, str]:
+    if not allowed_uids:
+        return False, "empty_allowlist"
+    so_peercred = getattr(socket, "SO_PEERCRED", None)
+    if so_peercred is None:
+        if sys.platform.startswith("linux"):
+            return False, "peercred_unavailable"
+        return (os.geteuid() in allowed_uids), f"non_linux_euid={os.geteuid()}"
+    try:
+        raw = conn.getsockopt(socket.SOL_SOCKET, so_peercred, struct.calcsize("iII"))
+        pid, uid, _gid = struct.unpack("iII", raw)
+    except OSError:
+        return False, "peercred_error"
+    if pid <= 0:
+        return False, f"invalid_pid:{pid}"
+    if uid not in allowed_uids:
+        return False, f"uid_denied:{uid}"
+    return True, f"pid={pid},uid={uid}"
+
+
+def _recv_json_line(conn: socket.socket, *, max_bytes: int = MAX_REQUEST_BYTES, deadline_sec: float = DEFAULT_READ_DEADLINE_SEC) -> tuple[bytes | None, str | None]:
+    deadline = time.monotonic() + max(0.05, float(deadline_sec))
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return None, "read_deadline_exceeded"
+        conn.settimeout(rem)
+        try:
+            chunk = conn.recv(min(8192, max_bytes - total + 1))
+        except socket.timeout:
+            return None, "read_deadline_exceeded"
+        except OSError:
+            return None, "read_io_error"
+        if not chunk:
+            break
+        nl = chunk.find(b"\n")
+        if nl != -1:
+            part = chunk[: nl + 1]
+            total += len(part)
+            if total > max_bytes:
+                return None, "request_too_large"
+            chunks.append(part)
+            return b"".join(chunks), None
+        total += len(chunk)
+        if total > max_bytes:
+            return None, "request_too_large"
+        chunks.append(chunk)
+    return None, "incomplete_request"
+
+
+def _sendall_bounded(conn: socket.socket, data: bytes, *, deadline_sec: float = DEFAULT_WRITE_DEADLINE_SEC) -> bool:
+    deadline = time.monotonic() + max(0.05, float(deadline_sec))
+    view = memoryview(data)
+    sent = 0
+    while sent < len(data):
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return False
+        conn.settimeout(rem)
+        try:
+            n = conn.send(view[sent:])
+        except (socket.timeout, OSError):
+            return False
+        if n <= 0:
+            return False
+        sent += n
+    return True
+
+
+def _json_err(http_status: int, code: str, detail: str, extra: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "ok": False,
+        "http_status": int(http_status),
+        "error": str(code),
+        "detail": _redact(detail)[:300],
+    }
+    if extra:
+        for k, v in extra.items():
+            if k not in out:
+                out[k] = v
+    return out
+
+
+def _read_cpu_psi_avg10(psi_path: str | None = None) -> float | None:
+    path = psi_path or ("/proc/pressure/cpu" if sys.platform.startswith("linux") else "")
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        content = Path(path).read_text(encoding="utf-8")
+        for line in content.splitlines():
+            parts = line.split()
+            if parts and parts[0] == "some":
+                for tok in parts[1:]:
+                    m = _PSI_AVG10_RE.match(tok)
+                    if m:
+                        return float(m.group(1))
+    except OSError:
+        return None
+    return None
+
+
+def _read_mem_avail_gib(meminfo_path: str | None = None) -> float | None:
+    path = meminfo_path or ("/proc/meminfo" if sys.platform.startswith("linux") else "")
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        content = Path(path).read_text(encoding="utf-8")
+        for line in content.splitlines():
+            if line.startswith("MemAvailable:"):
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    return round(int(parts[1]) / (1024.0 * 1024.0), 2)
+    except OSError:
+        return None
+    return None
+
+
+def _is_broker_live_allowed(env: Mapping[str, str] | None = None) -> bool:
+    src = os.environ if env is None else env
+    return str(src.get("PHASE_B_LIVE_EXECUTION", "0")).strip() == "1"
+
+
+def _validate_attempt_id(raw: Any) -> str | None:
+    if not isinstance(raw, str) or not _ATTEMPT_ID_RE.fullmatch(raw):
+        return None
+    return raw
+
+
+def _pick_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _wait_cdp_ws(port: int, proc: subprocess.Popen[Any], timeout_s: float = 15.0) -> str:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(f"Chromium exited early rc={proc.returncode}")
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=1.0) as r:
+                data = json.loads(r.read().decode("utf-8"))
+                ws = data.get("webSocketDebuggerUrl")
+                if ws:
+                    return str(ws)
+        except Exception:
+            pass
+        time.sleep(0.15)
+    raise TimeoutError("CDP /json/version timed out")
+
+
+def _load_proxy_route_fail_closed(proxy_config: str, bookmaker: str) -> dict[str, Any]:
+    """Load and verify fail-closed proxy route using phaseb-session-probe's strict validator."""
+    probe_script = Path(__file__).resolve().parent.parent / "readonly-pilot" / "bin" / "phaseb-session-probe"
+    if not probe_script.is_file():
+        probe_script = Path("/opt/surebet-phase-b/readonly-pilot/bin/phaseb-session-probe")
+    loader = importlib.machinery.SourceFileLoader("_exec_broker_probe_mod", str(probe_script))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod._load_and_verify_proxy_route(proxy_config, bookmaker)
+
+
+class _SingleBrowserSessionManager:
+    """Manages strictly ONE active Chromium browser at a time (serial FortunaSK / NikeSK)."""
+
+    def __init__(
+        self,
+        *,
+        profiles_dir: Path,
+        proxy_config: str,
+        chrome_bin: str = DEFAULT_CHROME_BIN,
+        cpu_psi_path: str | None = None,
+        meminfo_path: str | None = None,
+        max_cpu_psi: float = HARD_MAX_CPU_PSI_AVG10,
+        min_mem_gib: int = HARD_MIN_MEM_GIB,
+    ) -> None:
+        self._profiles_dir = profiles_dir
+        self._proxy_config = proxy_config
+        self._chrome_bin = chrome_bin
+        self._cpu_psi_path = cpu_psi_path
+        self._meminfo_path = meminfo_path
+        self._max_cpu_psi = min(float(max_cpu_psi), HARD_MAX_CPU_PSI_AVG10)
+        self._min_mem_gib = max(int(min_mem_gib), HARD_MIN_MEM_GIB)
+
+        self._active_bookmaker: str | None = None
+        self._active_profile: Path | None = None
+        self._proc: subprocess.Popen[Any] | None = None
+        self._xvfb: subprocess.Popen[Any] | None = None
+        self._old_disp: str | None = None
+        self._relay_cm: Any = None
+        self._client: Any = None
+        self._driver: Any = None
+        self._adapter: Any = None
+        self._last_prepared: Any = None
+        self._tab_count: int = 0
+
+    @property
+    def active_bookmaker(self) -> str | None:
+        return self._active_bookmaker
+
+    @property
+    def tab_count(self) -> int:
+        return self._tab_count
+
+    def check_host_guard(self) -> tuple[bool, str, str]:
+        psi = _read_cpu_psi_avg10(self._cpu_psi_path)
+        if psi is not None and psi >= self._max_cpu_psi:
+            return False, "cpu_psi_guard", f"CPU PSI some avg10={psi:.2f} >= ceiling {self._max_cpu_psi:.2f}"
+        mem = _read_mem_avail_gib(self._meminfo_path)
+        if mem is not None and mem < float(self._min_mem_gib):
+            return False, "mem_guard", f"MemAvailable={mem:.2f} GiB < required {self._min_mem_gib} GiB"
+        return True, "", ""
+
+    def close_browser(self) -> None:
+        _ensure_repo_on_syspath()
+        from surebet.execution.adapters.driver import clear_saved_session_tabs
+
+        prof = self._active_profile
+        self._last_prepared = None
+        self._adapter = None
+        self._driver = None
+        self._active_bookmaker = None
+        self._active_profile = None
+        self._tab_count = 0
+
+        if self._client is not None:
+            try:
+                self._client.close()
+            except Exception:
+                pass
+            self._client = None
+
+        if self._proc is not None and self._proc.poll() is None:
+            try:
+                self._proc.send_signal(signal.SIGINT)
+                self._proc.wait(timeout=10.0)
+            except Exception:
+                try:
+                    self._proc.terminate()
+                    self._proc.wait(timeout=4.0)
+                except Exception:
+                    try:
+                        self._proc.kill()
+                        self._proc.wait(timeout=2.0)
+                    except Exception:
+                        pass
+        self._proc = None
+
+        if self._relay_cm is not None:
+            try:
+                self._relay_cm.__exit__(None, None, None)
+            except Exception:
+                pass
+            self._relay_cm = None
+
+        if self._xvfb is not None:
+            if self._old_disp is None:
+                os.environ.pop("DISPLAY", None)
+            else:
+                os.environ["DISPLAY"] = self._old_disp
+            if self._xvfb.poll() is None:
+                try:
+                    self._xvfb.terminate()
+                    self._xvfb.wait(timeout=3.0)
+                except Exception:
+                    try:
+                        self._xvfb.kill()
+                        self._xvfb.wait(timeout=2.0)
+                    except Exception:
+                        pass
+            self._xvfb = None
+
+        if prof is not None:
+            try:
+                clear_saved_session_tabs(prof)
+            except Exception:
+                pass
+
+    def ensure_adapter(self, bookmaker: str, *, pilot_guard: Any = None) -> tuple[Any, Any]:
+        """Return ``(adapter, driver)`` for ``bookmaker``, switching browsers serially if needed."""
+        if (
+            self._active_bookmaker == bookmaker
+            and self._adapter is not None
+            and self._proc is not None
+            and self._proc.poll() is None
+        ):
+            if pilot_guard is not None:
+                self._adapter._pilot_guard = pilot_guard
+            return self._adapter, self._driver
+
+        # Close any other open bookmaker cleanly BEFORE launching this one (strictly 1 browser at a time!)
+        self.close_browser()
+
+        ok_guard, g_code, g_msg = self.check_host_guard()
+        if not ok_guard:
+            raise RuntimeError(f"{g_code}:{g_msg}")
+
+        _ensure_repo_on_syspath()
+        from surebet.execution.adapters.driver import (
+            ActiveCdpClient,
+            ActiveCdpPageDriver,
+            cleanup_stale_profile_locks,
+            clear_saved_session_tabs,
+            enforce_single_cdp_tab,
+            ensure_persist_session_cookies_pref,
+        )
+        from surebet.execution.adapters.fortuna import FortunaSKAdapter
+        from surebet.execution.adapters.nike import NikeSKAdapter
+        from tools.prefill_proxy import relay as prefill_relay
+
+        prof = self._profiles_dir / bookmaker
+        if prof.is_symlink() or not prof.is_dir():
+            raise RuntimeError(f"profile_missing:{bookmaker} profile directory missing or unsafe")
+
+        cleanup_stale_profile_locks(prof)
+        ensure_persist_session_cookies_pref(prof)
+        clear_saved_session_tabs(prof)
+        route = _load_proxy_route_fail_closed(self._proxy_config, bookmaker)
+
+        class _SettlingDriver(ActiveCdpPageDriver):
+            def __init__(self, client_obj: Any, *, session_id: str, bk: str) -> None:
+                super().__init__(client_obj, session_id=session_id)
+                self._bk = bk
+
+            def goto(self, url: str, *, timeout_ms: int = 25000):
+                resp = super().goto(url, timeout_ms=timeout_ms)
+                deadline = time.monotonic() + 7.0
+                while time.monotonic() < deadline:
+                    if self._bk == "FortunaSK":
+                        spinner = len(self.query_all("header#header svg.spinner")) > 0
+                        has_auth = any(el.is_visible() for el in self.query_all("div#user-box-view"))
+                        has_guest = any(el.is_visible() for el in self.query_all("button#login-btn"))
+                        has_odds = len(self.query_all("button.odds-button[data-id]")) > 0
+                        if not spinner and ((has_auth and has_odds) or has_guest):
+                            break
+                    else:
+                        has_auth = any(el.is_visible() for el in self.query_all('[data-atid="infobox-username"]'))
+                        has_guest = any(el.is_visible() for el in self.query_all('button[data-atid="header-login-button"]'))
+                        has_odds = len(self.query_all('a[data-atid="n1-bet-box"]')) > 0
+                        if (has_auth and has_odds) or has_guest:
+                            break
+                    time.sleep(0.25)
+                time.sleep(0.35)
+                return resp
+
+        cdp_port = _pick_free_port()
+        self._active_profile = prof
+        try:
+            use_headed = bookmaker == "FortunaSK" and sys.platform.startswith("linux")
+            if use_headed:
+                xvfb_bin = shutil.which("Xvfb") or ("/usr/bin/Xvfb" if os.path.isfile("/usr/bin/Xvfb") else "")
+                if xvfb_bin:
+                    chosen = None
+                    for num in (96, 97, 98, 95):
+                        if not os.path.exists(f"/tmp/.X11-unix/X{num}"):
+                            chosen = f":{num}"
+                            break
+                    if chosen:
+                        self._old_disp = os.environ.get("DISPLAY")
+                        self._xvfb = subprocess.Popen(
+                            [xvfb_bin, chosen, "-screen", "0", "1280x920x16", "-nolisten", "tcp"],
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            close_fds=True,
+                        )
+                        dnum = chosen.lstrip(":")
+                        for _ in range(40):
+                            if os.path.exists(f"/tmp/.X11-unix/X{dnum}"):
+                                break
+                            time.sleep(0.05)
+                        os.environ["DISPLAY"] = chosen
+
+            relay_cm = prefill_relay(route["scheme"], route["host"], route["port"], route["username"], route["password"])
+            rh = relay_cm.__enter__()
+            self._relay_cm = relay_cm
+
+            cmd = [
+                self._chrome_bin,
+                "--remote-debugging-address=127.0.0.1",
+                f"--remote-debugging-port={cdp_port}",
+                f"--user-data-dir={prof}",
+                f"--proxy-server=http://127.0.0.1:{rh.port}",
+                "--proxy-bypass-list=<-loopback>",
+                "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+                "--disable-quic",
+                "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+                "--disable-gpu",
+                "--disable-dev-shm-usage",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--password-store=basic",
+                "--disable-extensions",
+                "--disable-background-networking",
+                "--disable-component-update",
+                "--disable-sync",
+                "--metrics-recording-only",
+                "--renderer-process-limit=1",
+                "--num-raster-threads=1",
+                "--js-flags=--max-old-space-size=256",
+                "--mute-audio",
+                "--window-size=1280,920",
+            ]
+            if not use_headed:
+                cmd.append("--headless=new")
+            cmd.append("about:blank")
+
+            self._proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                close_fds=True,
+            )
+            ws_url = _wait_cdp_ws(cdp_port, self._proc)
+            self._client = ActiveCdpClient(ws_url, timeout=18.0)
+            targets = [
+                t
+                for t in (self._client.send("Target.getTargets").get("targetInfos") or ())
+                if isinstance(t, Mapping) and t.get("type") == "page"
+            ]
+            if targets:
+                target_id = str(targets[0]["targetId"])
+            else:
+                target_id = str(self._client.send("Target.createTarget", {"url": "about:blank"})["targetId"])
+            self._tab_count = enforce_single_cdp_tab(self._client, target_id)
+            session_id = str(
+                self._client.send("Target.attachToTarget", {"targetId": target_id, "flatten": True})["sessionId"]
+            )
+            self._driver = _SettlingDriver(self._client, session_id=session_id, bk=bookmaker)
+            if bookmaker == "FortunaSK":
+                self._adapter = FortunaSKAdapter(self._driver, pilot_guard=pilot_guard, poll_interval_s=0.25)
+            else:
+                self._adapter = NikeSKAdapter(self._driver, pilot_guard=pilot_guard, poll_interval_s=0.25)
+            self._active_bookmaker = bookmaker
+            return self._adapter, self._driver
+        except Exception:
+            self.close_browser()
+            raise
+
+
+def _dec_or_none(val: Any) -> Decimal | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        d = Decimal(str(val).strip())
+        return d if d.is_finite() else None
+    except (InvalidOperation, ValueError):
+        return None
+
+
+def _enum_str(val: Any) -> str:
+    if val is None:
+        return ""
+    if hasattr(val, "value"):
+        return str(val.value)
+    return str(val)
+
+
+def _serialize_session_health(h: Any) -> dict[str, Any]:
+    return {
+        "bookmaker": str(getattr(h, "bookmaker", "")),
+        "status": _enum_str(getattr(h, "status", "logged_out")),
+        "logged_in": bool(getattr(h, "logged_in", False)),
+        "healthy": bool(getattr(h, "healthy", False)),
+        "checked_at": getattr(h, "checked_at", getattr(h, "observed_at", time.time())),
+        "balance_minor": getattr(h, "balance_minor", None),
+        "currency": str(getattr(h, "currency", "EUR") or "EUR"),
+        "needs_attention": bool(getattr(h, "needs_attention", False)),
+        "attention_reason": getattr(h, "attention_reason", None),
+        "gate": _enum_str(getattr(h, "gate", "none")) or "none",
+        "anomaly_code": _enum_str(getattr(h, "anomaly_code", "none")) or "none",
+        "detail": _redact(str(getattr(h, "detail", getattr(h, "reason", "")) or ""))[:240],
+    }
+
+
+def _serialize_dual_proof(res: Any) -> dict[str, Any] | None:
+    core_ev = None
+    to_core = getattr(res, "to_core_result", None)
+    if callable(to_core):
+        try:
+            core = to_core()
+            core_ev = getattr(core, "evidence", None) or getattr(core, "dual_proof", None)
+        except Exception:
+            core_ev = None
+    if core_ev is None:
+        core_ev = getattr(res, "dual_proof", None) or getattr(res, "evidence", None)
+    if core_ev is None:
+        return None
+    cp = getattr(core_ev, "cancellation_proof", None)
+    lr = getattr(core_ev, "ledger_refund", None)
+    bd = getattr(core_ev, "balance_delta", None)
+    return {
+        "cancellation_proof": (
+            {
+                "ticket_id": getattr(cp, "ticket_id", ""),
+                "bookmaker": getattr(cp, "bookmaker", ""),
+                "cancellation_ref": getattr(cp, "cancellation_ref", ""),
+                "cancelled_at": getattr(cp, "cancelled_at", None),
+                "evidence_type": getattr(cp, "evidence_type", "provider_cancellation_receipt"),
+            }
+            if cp is not None
+            else None
+        ),
+        "ledger_refund": (
+            {
+                "ticket_id": getattr(lr, "ticket_id", ""),
+                "bookmaker": getattr(lr, "bookmaker", ""),
+                "ledger_entry_id": getattr(lr, "ledger_entry_id", ""),
+                "refunded_cents": getattr(lr, "refunded_cents", None),
+                "confirmed_at": getattr(lr, "confirmed_at", None),
+                "currency": getattr(lr, "currency", "EUR"),
+                "source": getattr(lr, "source", "ledger_payment"),
+            }
+            if lr is not None
+            else None
+        ),
+        "balance_delta": (
+            {
+                "bookmaker": getattr(bd, "bookmaker", ""),
+                "delta_cents": getattr(bd, "delta_cents", None),
+                "observed_at": getattr(bd, "observed_at", None),
+                "ticket_id": getattr(bd, "ticket_id", None),
+            }
+            if bd is not None
+            else None
+        ),
+    }
+
+
+def _serialize_prepare_result(res: Any, *, tab_count: int = 1) -> dict[str, Any]:
+    obs_odds = getattr(res, "observed_odds", getattr(res, "live_odds", None))
+    exp_odds = getattr(res, "expected_odds", None)
+    max_cents = getattr(res, "max_stake_cents", getattr(res, "max_stake_cap_cents", None))
+    storno_avail = getattr(res, "storno_available", None)
+    if storno_avail is None:
+        try:
+            _ensure_repo_on_syspath()
+            from surebet.execution.storno import get_storno_rule
+
+            storno_avail = get_storno_rule(str(getattr(res, "bookmaker", ""))).is_verified_online_cancellable
+        except Exception:
+            storno_avail = True
+    return {
+        "ready": bool(getattr(res, "ready", False)),
+        "status": _enum_str(getattr(res, "status", "ERROR")),
+        "bookmaker": str(getattr(res, "bookmaker", "")),
+        "observed_at": getattr(res, "observed_at", getattr(res, "prepared_at", time.time())),
+        "observed_odds": str(obs_odds) if obs_odds is not None else None,
+        "live_odds": str(obs_odds) if obs_odds is not None else None,
+        "expected_odds": str(exp_odds) if exp_odds is not None else None,
+        "stake_eur": getattr(res, "stake_eur", None),
+        "stake_cents": getattr(res, "stake_cents", None),
+        "max_stake_cents": max_cents,
+        "selection_open": getattr(res, "selection_open", None),
+        "prepare_token": getattr(res, "prepare_token", None),
+        "storno_available": storno_avail,
+        "storno_deadline_at": getattr(res, "storno_deadline_at", getattr(res, "ticket_storno_deadline_at", None)),
+        "anomaly_code": _enum_str(getattr(res, "anomaly_code", "NONE")) or "NONE",
+        "reason": _redact(str(getattr(res, "reason", "") or ""))[:240],
+        "metadata": dict(getattr(res, "metadata", None) or {}),
+        "session_health": (
+            _serialize_session_health(getattr(res, "session_health"))
+            if getattr(res, "session_health", None) is not None
+            else None
+        ),
+        "tab_count": int(tab_count),
+    }
+
+
+def _serialize_submit_result(res: Any) -> dict[str, Any]:
+    obs_odds = getattr(res, "observed_odds", getattr(res, "accepted_odds", None))
+    acc_odds = getattr(res, "accepted_odds", obs_odds)
+    acc_cents = getattr(res, "accepted_stake_cents", getattr(res, "accepted_cents", None))
+    return {
+        "status": _enum_str(getattr(res, "status", "REJECTED")),
+        "bookmaker": str(getattr(res, "bookmaker", "")),
+        "dry_run": bool(getattr(res, "dry_run", True)),
+        "observed_at": getattr(res, "observed_at", time.time()),
+        "ticket_id": getattr(res, "ticket_id", None),
+        "accepted_stake_cents": acc_cents,
+        "accepted_cents": acc_cents,
+        "accepted_odds": str(acc_odds) if acc_odds is not None else None,
+        "observed_odds": str(obs_odds) if obs_odds is not None else None,
+        "accepted_at": getattr(res, "accepted_at", None),
+        "storno_window_seconds": getattr(res, "storno_window_seconds", None),
+        "storno_deadline_at": getattr(res, "storno_deadline_at", getattr(res, "ticket_storno_deadline_at", None)),
+        "storno_activated": getattr(res, "storno_activated", None),
+        "submit_selector": getattr(res, "submit_selector", None),
+        "submit_xy": list(res.submit_xy) if getattr(res, "submit_xy", None) else None,
+        "anomaly_code": _enum_str(getattr(res, "anomaly_code", "NONE")) or "NONE",
+        "reason": _redact(str(getattr(res, "reason", "") or ""))[:240],
+        "metadata": dict(getattr(res, "metadata", None) or {}),
+    }
+
+
+def _serialize_cancel_result(res: Any) -> dict[str, Any]:
+    return {
+        "status": _enum_str(getattr(res, "status", "STORNO_FAILED")),
+        "bookmaker": str(getattr(res, "bookmaker", "")),
+        "ticket_id": getattr(res, "ticket_id", None),
+        "dry_run": bool(getattr(res, "dry_run", True)),
+        "verified": bool(getattr(res, "verified", False)),
+        "observed_at": getattr(res, "observed_at", time.time()),
+        "balance_delta_only": bool(getattr(res, "balance_delta_only", False)),
+        "balance_delta_cents": getattr(res, "balance_delta_cents", None),
+        "evidence": _serialize_dual_proof(res),
+        "anomaly_code": _enum_str(getattr(res, "anomaly_code", "NONE")) or "NONE",
+        "reason": _redact(str(getattr(res, "reason", "") or ""))[:240],
+        "metadata": dict(getattr(res, "metadata", None) or {}),
+    }
+
+
+class ExecBrokerHandler:
+    """Allowlisted stateful single-flight execution broker handler (runs as ``surebet-exec``)."""
+
+    def __init__(
+        self,
+        *,
+        audit_dir: Path | str = DEFAULT_AUDIT_DIR,
+        profiles_dir: Path | str = DEFAULT_PROFILES_DIR,
+        proxy_config: str = DEFAULT_PROXY_CONFIG,
+        lock_file: str = DEFAULT_LOCK_FILE,
+        chrome_bin: str = DEFAULT_CHROME_BIN,
+        cpu_psi_path: str | None = None,
+        meminfo_path: str | None = None,
+        max_cpu_psi: float = HARD_MAX_CPU_PSI_AVG10,
+        min_mem_gib: int = HARD_MIN_MEM_GIB,
+        env: Mapping[str, str] | None = None,
+        browser_manager: Any | None = None,
+    ) -> None:
+        _ensure_repo_on_syspath()
+        from surebet.execution.pilot_audit import PilotAuditStore
+
+        self._audit_dir = Path(audit_dir)
+        self._audit_store = PilotAuditStore(self._audit_dir)
+        self._lock_file = Path(lock_file) if lock_file else None
+        self._env = env
+        self._cpu_psi_path = cpu_psi_path
+        self._meminfo_path = meminfo_path
+        self._browsers = (
+            browser_manager
+            if browser_manager is not None
+            else _SingleBrowserSessionManager(
+                profiles_dir=Path(profiles_dir),
+                proxy_config=proxy_config,
+                chrome_bin=chrome_bin,
+                cpu_psi_path=cpu_psi_path,
+                meminfo_path=meminfo_path,
+                max_cpu_psi=max_cpu_psi,
+                min_mem_gib=min_mem_gib,
+            )
+        )
+        self._lock_fd: int | None = None
+        self._active_attempt_id: str | None = None
+        self._active_audit_session: Any = None
+        self._active_dry_run: bool = True
+        self._last_activity_ts: float = 0.0
+        self._prepared_cache: dict[str, Any] = {}
+
+    def _acquire_lock(self, attempt_id: str) -> bool:
+        if self._lock_file is None:
+            return True
+        if self._lock_fd is not None:
+            return True
+        self._lock_file.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        fd = os.open(str(self._lock_file), flags, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            os.fchmod(fd, 0o600)
+            os.ftruncate(fd, 0)
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.write(fd, f"pid={os.getpid()} mode=exec-broker attempt={attempt_id}\n".encode("utf-8"))
+            self._lock_fd = fd
+            return True
+        except OSError:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            return False
+
+    def _release_lock(self) -> None:
+        if self._lock_fd is not None:
+            try:
+                fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(self._lock_fd)
+            except OSError:
+                pass
+            self._lock_fd = None
+
+    def cleanup_all(self, *, reason: str = "shutdown") -> None:
+        self._prepared_cache.clear()
+        try:
+            self._browsers.close_browser()
+        except Exception:
+            pass
+        if self._active_audit_session is not None:
+            try:
+                self._active_audit_session.close()
+            except Exception:
+                pass
+            self._active_audit_session = None
+        self._active_attempt_id = None
+        self._active_dry_run = True
+        self._release_lock()
+        del reason
+
+    def check_idle_expiry(self) -> None:
+        if self._active_attempt_id is not None and (time.monotonic() - self._last_activity_ts) > DEFAULT_ATTEMPT_IDLE_SEC:
+            self.cleanup_all(reason="idle_timeout")
+
+    def _make_live_guard_if_authorized(
+        self,
+        bookmaker: str,
+        attempt_id: str | None,
+        *,
+        dry_run: bool,
+        arm_token: str | None = None,
+    ) -> Any:
+        if dry_run:
+            return None
+        if not _is_broker_live_allowed(self._env):
+            return None
+        _ensure_repo_on_syspath()
+        from surebet.execution.adapters.base import PilotArmGuard
+
+        tok = str(arm_token or "").strip() or f"pilot-{attempt_id or 'broker'}-{bookmaker}"
+        return PilotArmGuard.armed(
+            arm_token=tok,
+            armed_by="exec-broker",
+            reason="pilot_armed",
+            allowed_bookmakers=(bookmaker,),
+            max_stake_eur=15,
+            env=dict(os.environ if self._env is None else self._env),
+        )
+
+    def _clear_betslip_after_dry_run(self, bookmaker: str, drv: Any) -> None:
+        try:
+            if bookmaker == "FortunaSK":
+                sels = ('button[data-test="betslip-clear-open-button"]', '[data-test="betslip-leg-remove"]')
+            else:
+                sels = ('[data-atid="ts-pick-remove"]', '[data-atid="te-clear-slip"]')
+            for sel in sels:
+                for btn in drv.query_all(sel):
+                    if btn.is_visible():
+                        btn.click()
+                        time.sleep(0.35)
+                        return
+        except Exception:
+            pass
+
+    def handle(self, req: Mapping[str, Any]) -> dict[str, Any]:
+        self.check_idle_expiry()
+        op = req.get("op")
+        if not isinstance(op, str) or op not in ALLOWED_OPS:
+            return _json_err(400, "invalid_request", "Nepovolená operácia exec-brokera.")
+
+        if op == "health":
+            return {
+                "ok": True,
+                "exec_broker_live_allowed": _is_broker_live_allowed(self._env),
+                "active_attempt_id": self._active_attempt_id,
+                "active_bookmaker": self._browsers.active_bookmaker,
+                "cpu_psi_avg10": _read_cpu_psi_avg10(self._cpu_psi_path),
+                "mem_avail_gib": _read_mem_avail_gib(self._meminfo_path),
+            }
+
+        if op == "start_attempt":
+            attempt_id = _validate_attempt_id(req.get("attempt_id"))
+            if attempt_id is None:
+                return _json_err(400, "invalid_request", "Neplatné attempt_id.")
+            dry_run = bool(req.get("dry_run", True))
+            if not dry_run and not _is_broker_live_allowed(self._env):
+                return _json_err(
+                    422,
+                    "live_locked_by_exec_broker_env",
+                    "Exec-broker má PHASE_B_LIVE_EXECUTION=0 — živé pokusy sú zablokované.",
+                )
+            if self._active_attempt_id is not None and self._active_attempt_id != attempt_id:
+                return _json_err(409, "single_flight_busy", "Iný pokus práve beží v exec-brokeri.")
+            ok_g, g_code, g_msg = self._browsers.check_host_guard()
+            if not ok_g:
+                return _json_err(503, g_code, g_msg)
+            if not self._acquire_lock(attempt_id):
+                return _json_err(409, "single_flight_busy", "Single-flight zámok drží iná VNC alebo probe relácia.")
+            started_at = req.get("started_at")
+            st_ts = float(started_at) if isinstance(started_at, (int, float)) and not isinstance(started_at, bool) else time.time()
+            try:
+                sess = self._audit_store.start_attempt(attempt_id=attempt_id, started_at=st_ts)
+            except Exception as exc:
+                self._release_lock()
+                return _json_err(503, "audit_init_failed", f"Audit start zlyhal: {type(exc).__name__}")
+            self._active_attempt_id = attempt_id
+            self._active_audit_session = sess
+            self._active_dry_run = dry_run
+            self._prepared_cache.clear()
+            self._last_activity_ts = time.monotonic()
+            return {"ok": True, "attempt_id": attempt_id, "audit_dir": str(sess.attempt_dir), "dry_run": dry_run}
+
+        if op == "record_step":
+            attempt_id = _validate_attempt_id(req.get("attempt_id"))
+            if attempt_id is None or self._active_attempt_id != attempt_id or self._active_audit_session is None:
+                return _json_err(409, "no_active_attempt", "Neexistuje aktívny audit pokus.")
+            step = req.get("step")
+            if not isinstance(step, Mapping):
+                return _json_err(400, "invalid_request", "Chýba step objekt.")
+            self._last_activity_ts = time.monotonic()
+            try:
+                rec = self._active_audit_session.record_step(
+                    bookmaker=str(step.get("bookmaker") or "Pilot"),
+                    state=str(step.get("state") or "PILOT"),
+                    action=str(step.get("action") or "event"),
+                    outcome=str(step.get("outcome") or "ok"),
+                    leg=step.get("leg"),
+                    selector=step.get("selector"),
+                    frame_url=step.get("frame_url"),
+                    element_text=step.get("element_text"),
+                    click_xy=step.get("click_xy"),
+                    expected_odds=step.get("expected_odds"),
+                    observed_odds=step.get("observed_odds"),
+                    stake_cents=step.get("stake_cents"),
+                    ticket_id=step.get("ticket_id"),
+                    error_code=step.get("error_code"),
+                    error=step.get("error"),
+                    before_screenshot=step.get("before_screenshot") if isinstance(step.get("before_screenshot"), str) else None,
+                    after_screenshot=step.get("after_screenshot") if isinstance(step.get("after_screenshot"), str) else None,
+                    marked_screenshot=step.get("marked_screenshot") if isinstance(step.get("marked_screenshot"), str) else None,
+                    dom_snapshot=step.get("dom_snapshot") if isinstance(step.get("dom_snapshot"), str) else None,
+                    meta=step.get("meta") if isinstance(step.get("meta"), Mapping) else None,
+                    ts=step.get("ts"),
+                )
+                return {"ok": True, "step_seq": rec.get("step_seq") if isinstance(rec, Mapping) else None}
+            except Exception as exc:
+                return _json_err(503, "audit_step_failed", f"Zápis kroku zlyhal: {type(exc).__name__}")
+
+        if op == "finish_attempt":
+            attempt_id = _validate_attempt_id(req.get("attempt_id"))
+            if attempt_id is None:
+                return _json_err(400, "invalid_request", "Neplatné attempt_id.")
+            summary = req.get("summary")
+            try:
+                if self._active_attempt_id == attempt_id and self._active_audit_session is not None:
+                    if isinstance(summary, Mapping):
+                        self._active_audit_session.write_summary(dict(summary))
+                    self._active_audit_session.close()
+                    self._audit_store.enforce_retention(protect_attempt_ids={attempt_id})
+            finally:
+                self.cleanup_all(reason="attempt_finished")
+            return {"ok": True, "attempt_id": attempt_id}
+
+        # Bookmaker operations
+        bookmaker = req.get("bookmaker")
+        if not isinstance(bookmaker, str) or bookmaker not in ALLOWED_BOOKMAKERS:
+            return _json_err(400, "invalid_bookmaker", "Povolené sú len FortunaSK a NikeSK.")
+        attempt_id = _validate_attempt_id(req.get("attempt_id")) if req.get("attempt_id") is not None else self._active_attempt_id
+        self._last_activity_ts = time.monotonic()
+
+        if op == "check_session_health":
+            temp_lock = False
+            if self._lock_fd is None:
+                if not self._acquire_lock(attempt_id or f"check-{bookmaker}"):
+                    return _json_err(409, "single_flight_busy", "Single-flight zámok je obsadený.")
+                temp_lock = True
+            try:
+                adapter, drv = self._browsers.ensure_adapter(bookmaker)
+                target_url = str(req.get("url") or DEFAULT_SESSION_URLS[bookmaker])
+                nav = drv.goto(target_url, timeout_ms=25000)
+                health = adapter.check_session_health(
+                    response_meta=nav.to_response_meta(),
+                    audit=self._active_audit_session if self._active_attempt_id == attempt_id else None,
+                    leg=req.get("leg"),
+                )
+                return {
+                    "ok": True,
+                    "health": _serialize_session_health(health),
+                    "tab_count": self._browsers.tab_count,
+                }
+            except RuntimeError as exc:
+                msg = str(exc)
+                if msg.startswith("cpu_psi_guard:") or msg.startswith("mem_guard:"):
+                    code, _, detail = msg.partition(":")
+                    return _json_err(503, code, detail)
+                return _json_err(503, "exec_browser_error", msg)
+            except Exception as exc:
+                return _json_err(503, "exec_browser_error", f"{type(exc).__name__}: {exc}")
+            finally:
+                if temp_lock:
+                    self._browsers.close_browser()
+                    self._release_lock()
+
+        if op == "prepare_leg":
+            if not attempt_id or self._active_attempt_id != attempt_id:
+                return _json_err(409, "no_active_attempt", "prepare_leg vyžaduje aktívny attempt.")
+            p = req.get("request")
+            if not isinstance(p, Mapping):
+                return _json_err(400, "invalid_request", "Chýba request objekt.")
+            match_url = str(p.get("match_url") or DEFAULT_SESSION_URLS[bookmaker])
+            stake_eur = p.get("stake_eur")
+            if isinstance(stake_eur, bool) or not isinstance(stake_eur, int) or not (1 <= stake_eur <= 15):
+                return _json_err(400, "invalid_stake", "stake_eur musí byť celé číslo 1..15.")
+            min_odds = _dec_or_none(p.get("min_acceptable_odds"))
+            exp_odds = _dec_or_none(p.get("expected_odds"))
+            if min_odds is None:
+                return _json_err(400, "invalid_odds", "Chýba platný min_acceptable_odds.")
+            try:
+                adapter, _drv = self._browsers.ensure_adapter(bookmaker)
+                prep = adapter.prepare_leg(
+                    match_url,
+                    str(p.get("market") or ""),
+                    str(p.get("selection") or ""),
+                    int(stake_eur),
+                    min_odds,
+                    selection_id=p.get("selection_id"),
+                    market_id=p.get("market_id"),
+                    event_name=p.get("event_name"),
+                    expected_odds=exp_odds,
+                    clear_betslip_if_non_empty=bool(p.get("clear_betslip_if_non_empty", False)),
+                    allow_balance_below_stake=bool(self._active_dry_run),
+                    audit=self._active_audit_session,
+                    leg=p.get("leg"),
+                )
+                self._prepared_cache[bookmaker] = prep
+                return {"ok": True, "result": _serialize_prepare_result(prep, tab_count=self._browsers.tab_count)}
+            except RuntimeError as exc:
+                msg = str(exc)
+                if msg.startswith("cpu_psi_guard:") or msg.startswith("mem_guard:"):
+                    code, _, detail = msg.partition(":")
+                    return _json_err(503, code, detail)
+                return _json_err(503, "prepare_failed", msg)
+            except Exception as exc:
+                return _json_err(503, "prepare_failed", f"{type(exc).__name__}: {exc}")
+
+        if op == "submit_leg":
+            if not attempt_id or self._active_attempt_id != attempt_id:
+                return _json_err(409, "no_active_attempt", "submit_leg vyžaduje aktívny attempt.")
+            req_dry = bool(req.get("dry_run", True))
+            eff_dry = req_dry or self._active_dry_run
+            if not eff_dry and not _is_broker_live_allowed(self._env):
+                return _json_err(
+                    422,
+                    "live_locked_by_exec_broker_env",
+                    "Exec-broker odmietol LIVE submit: PHASE_B_LIVE_EXECUTION!=1.",
+                )
+            p = req.get("request") if isinstance(req.get("request"), Mapping) else {}
+            prep = self._prepared_cache.get(bookmaker)
+            if prep is None or self._browsers.active_bookmaker != bookmaker:
+                return _json_err(409, "not_prepared", f"Noha {bookmaker} nie je pripravená v aktívnom prehliadači.")
+            try:
+                guard = self._make_live_guard_if_authorized(
+                    bookmaker,
+                    attempt_id,
+                    dry_run=eff_dry,
+                    arm_token=p.get("armed_token"),
+                )
+                adapter, drv = self._browsers.ensure_adapter(bookmaker, pilot_guard=guard)
+                sub = adapter.submit_leg(
+                    prep,
+                    dry_run=eff_dry,
+                    pilot_guard=guard,
+                    audit=self._active_audit_session,
+                    leg=p.get("leg"),
+                )
+                if eff_dry:
+                    self._clear_betslip_after_dry_run(bookmaker, drv)
+                return {"ok": True, "result": _serialize_submit_result(sub)}
+            except Exception as exc:
+                return _json_err(503, "submit_failed", f"{type(exc).__name__}: {exc}")
+
+        if op == "cancel_leg_online":
+            if not attempt_id or self._active_attempt_id != attempt_id:
+                return _json_err(409, "no_active_attempt", "cancel_leg_online vyžaduje aktívny attempt.")
+            req_dry = bool(req.get("dry_run", True))
+            eff_dry = req_dry or self._active_dry_run
+            if not eff_dry and not _is_broker_live_allowed(self._env):
+                return _json_err(
+                    422,
+                    "live_locked_by_exec_broker_env",
+                    "Exec-broker odmietol LIVE storno: PHASE_B_LIVE_EXECUTION!=1.",
+                )
+            p = req.get("request") if isinstance(req.get("request"), Mapping) else {}
+            ticket_id = str(p.get("ticket_id") or "").strip()
+            if not ticket_id:
+                return _json_err(400, "invalid_request", "Chýba ticket_id.")
+            try:
+                guard = self._make_live_guard_if_authorized(
+                    bookmaker,
+                    attempt_id,
+                    dry_run=eff_dry,
+                    arm_token=p.get("armed_token"),
+                )
+                adapter, _drv = self._browsers.ensure_adapter(bookmaker, pilot_guard=guard)
+                res = adapter.cancel_leg_online(
+                    ticket_id,
+                    expected_refund_cents=p.get("expected_refund_cents"),
+                    expected_stake_cents=p.get("expected_stake_cents"),
+                    accepted_at=p.get("accepted_at"),
+                    event_start_at=p.get("event_start_at"),
+                    dry_run=eff_dry,
+                    pilot_guard=guard,
+                    audit=self._active_audit_session,
+                    leg="STORNO",
+                )
+                return {"ok": True, "result": _serialize_cancel_result(res)}
+            except Exception as exc:
+                return _json_err(503, "cancel_failed", f"{type(exc).__name__}: {exc}")
+
+        if op == "query_ticket_status":
+            p = req.get("request") if isinstance(req.get("request"), Mapping) else {}
+            ticket_id = str(p.get("ticket_id") or "").strip()
+            if not ticket_id:
+                return _json_err(400, "invalid_request", "Chýba ticket_id.")
+            try:
+                adapter, _drv = self._browsers.ensure_adapter(bookmaker)
+                res = adapter.query_ticket_status(
+                    ticket_id,
+                    expected_refund_cents=p.get("expected_refund_cents"),
+                    expected_stake_cents=p.get("expected_stake_cents"),
+                    accepted_at=p.get("accepted_at"),
+                    audit=self._active_audit_session,
+                    leg=p.get("leg"),
+                )
+                acc_odds = getattr(res, "accepted_odds", None)
+                return {
+                    "ok": True,
+                    "result": {
+                        "bookmaker": bookmaker,
+                        "ticket_id": ticket_id,
+                        "status": _enum_str(getattr(res, "status", "UNKNOWN")),
+                        "observed_at": getattr(res, "observed_at", time.time()),
+                        "accepted_stake_cents": getattr(res, "accepted_stake_cents", None),
+                        "accepted_odds": str(acc_odds) if acc_odds is not None else None,
+                        "accepted_at": getattr(res, "accepted_at", None),
+                        "dual_proof_confirmed": bool(getattr(res, "dual_proof_confirmed", False)),
+                        "balance_delta_only": bool(getattr(res, "balance_delta_only", False)),
+                        "evidence": _serialize_dual_proof(res),
+                        "anomaly_code": _enum_str(getattr(res, "anomaly_code", "NONE")) or "NONE",
+                        "reason": _redact(str(getattr(res, "reason", "") or ""))[:240],
+                    },
+                }
+            except Exception as exc:
+                return _json_err(503, "query_failed", f"{type(exc).__name__}: {exc}")
+
+        return _json_err(400, "invalid_request", "Neznáma operácia.")
+
+
+def _acquire_listen_socket(manual_path: str | None) -> socket.socket:
+    if os.environ.get("LISTEN_FDS") == "1" and os.environ.get("LISTEN_PID") == str(os.getpid()):
+        return socket.socket(fileno=3)
+    if not manual_path:
+        raise RuntimeError("Missing --socket and no systemd socket activation (LISTEN_FDS=1).")
+    p = Path(manual_path)
+    p.parent.mkdir(parents=True, mode=0o755, exist_ok=True)
+    try:
+        st = os.lstat(str(p))
+    except FileNotFoundError:
+        st = None
+    if st is not None:
+        if not stat.S_ISSOCK(st.st_mode):
+            raise RuntimeError(f"Refusing to unlink non-socket path: {p}")
+        p.unlink()
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    old_umask = os.umask(0o177)
+    try:
+        sock.bind(str(p))
+        os.chmod(str(p), 0o660)
+    finally:
+        os.umask(old_umask)
+    sock.listen(8)
+    return sock
+
+
+def serve_forever(listen_sock: socket.socket, handler: ExecBrokerHandler, allowed_uids: set[int]) -> int:
+    stop = False
+
+    def _on_sig(_signum: int, _frame: Any) -> None:
+        nonlocal stop
+        stop = True
+
+    signal.signal(signal.SIGTERM, _on_sig)
+    signal.signal(signal.SIGINT, _on_sig)
+    listen_sock.settimeout(1.0)
+    try:
+        while not stop:
+            handler.check_idle_expiry()
+            try:
+                conn, _ = listen_sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                if stop:
+                    break
+                continue
+            with conn:
+                ok_cred, _why = _check_peer_cred(conn, allowed_uids)
+                if not ok_cred:
+                    _sendall_bounded(conn, (json.dumps(_json_err(403, "forbidden", "Peer UID zamietnutý.")) + "\n").encode("utf-8"))
+                    continue
+                raw, err = _recv_json_line(conn)
+                if err or raw is None:
+                    code = 408 if err == "read_deadline_exceeded" else 400
+                    _sendall_bounded(conn, (json.dumps(_json_err(code, err or "bad_request", "Neplatná požiadavka.")) + "\n").encode("utf-8"))
+                    continue
+                try:
+                    req = json.loads(raw.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError):
+                    _sendall_bounded(conn, (json.dumps(_json_err(400, "invalid_json", "Neplatný JSON.")) + "\n").encode("utf-8"))
+                    continue
+                if not isinstance(req, dict):
+                    _sendall_bounded(conn, (json.dumps(_json_err(400, "invalid_json", "Očakávaný JSON objekt.")) + "\n").encode("utf-8"))
+                    continue
+                try:
+                    reply = handler.handle(req)
+                except Exception as exc:
+                    reply = _json_err(503, "broker_error", f"Interná chyba brokera: {type(exc).__name__}")
+                _sendall_bounded(conn, (json.dumps(reply, sort_keys=True, default=str) + "\n").encode("utf-8"))
+    finally:
+        handler.cleanup_all(reason="broker_exit")
+        try:
+            listen_sock.close()
+        except OSError:
+            pass
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="phaseb-exec-broker")
+    ap.add_argument("--socket", default="")
+    ap.add_argument("--audit-dir", default=DEFAULT_AUDIT_DIR)
+    ap.add_argument("--profiles-dir", default=DEFAULT_PROFILES_DIR)
+    ap.add_argument("--proxy-config", default=DEFAULT_PROXY_CONFIG)
+    ap.add_argument("--lock-file", default=DEFAULT_LOCK_FILE)
+    ap.add_argument("--chrome-bin", default=DEFAULT_CHROME_BIN)
+    ap.add_argument("--allowed-users", default="surebet-server,root")
+    ap.add_argument("--cpu-psi-path", default="")
+    ap.add_argument("--meminfo-path", default="")
+    args = ap.parse_args(argv)
+
+    allowed_uids = _resolve_allowed_uids(args.allowed_users)
+    handler = ExecBrokerHandler(
+        audit_dir=args.audit_dir,
+        profiles_dir=args.profiles_dir,
+        proxy_config=args.proxy_config,
+        lock_file=args.lock_file,
+        chrome_bin=args.chrome_bin,
+        cpu_psi_path=args.cpu_psi_path or None,
+        meminfo_path=args.meminfo_path or None,
+    )
+    sock = _acquire_listen_socket(args.socket or None)
+    return serve_forever(sock, handler, allowed_uids)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

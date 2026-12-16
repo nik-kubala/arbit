@@ -397,14 +397,18 @@ class TestPilotBroker(unittest.TestCase):
 
     def test_systemd_units_p0_p1_hardening_invariants(self) -> None:
         units = sorted(SYSTEMD_DIR.glob("surebet-phase-b-*-broker.*"))
-        self.assertEqual(len(units), 4)
+        self.assertEqual(len(units), 6)
         for u in units:
             txt = u.read_text(encoding="utf-8")
             self.assertNotIn("CPUQuota=", txt, f"CPUQuota= forbidden in {u.name}")
             self.assertNotIn("[Install]", txt, f"[Install] forbidden in {u.name}")
 
         # P0-1: dedicated root-owned socket dir, NEVER /run/surebet-phase-b/
-        for sock_name in ("surebet-phase-b-audit-broker.socket", "surebet-phase-b-session-broker.socket"):
+        for sock_name in (
+            "surebet-phase-b-audit-broker.socket",
+            "surebet-phase-b-session-broker.socket",
+            "surebet-phase-b-exec-broker.socket",
+        ):
             stxt = (SYSTEMD_DIR / sock_name).read_text(encoding="utf-8")
             self.assertNotIn("/run/surebet-phase-b/", stxt)
             self.assertIn("ListenStream=/run/surebet-phase-b-broker/", stxt)
@@ -493,6 +497,42 @@ class TestPilotBroker(unittest.TestCase):
                 self.assertEqual(len(calls), 2)
             finally:
                 BROKER.time.sleep = orig_sleep
+
+    def test_exec_broker_systemd_hardening_and_double_lock(self) -> None:
+        """R21.3: isolated surebet-exec exec-broker socket/service hardening & PHASE_B_LIVE_EXECUTION=0 default."""
+        exec_bin = BROKER_DIR / "phaseb-exec-broker"
+        self.assertTrue(exec_bin.is_file(), "phaseb-exec-broker script missing")
+        self.assertTrue(os.access(str(exec_bin), os.X_OK), "phaseb-exec-broker must be executable")
+
+        exec_sock = (SYSTEMD_DIR / "surebet-phase-b-exec-broker.socket").read_text(encoding="utf-8")
+        self.assertIn("ListenStream=/run/surebet-phase-b-broker/exec-broker.sock", exec_sock)
+        self.assertNotIn("/run/surebet-phase-b/", exec_sock)
+        self.assertIn("SocketUser=surebet-exec", exec_sock)
+        self.assertIn("SocketGroup=surebet-server", exec_sock)
+        self.assertIn("SocketMode=0660", exec_sock)
+
+        exec_svc = (SYSTEMD_DIR / "surebet-phase-b-exec-broker.service").read_text(encoding="utf-8")
+        for line in exec_svc.splitlines():
+            s = line.strip()
+            if s and not s.startswith("#"):
+                self.assertFalse(s.startswith("CPUQuota="), f"Forbidden CPUQuota= in exec-broker.service: {s}")
+        for req in (
+            "Slice=surebet-phase-b.slice",
+            "User=surebet-exec",
+            "Group=surebet-exec",
+            "BindsTo=surebet-server-collection-guard.service",
+            "Environment=PHASE_B_LIVE_EXECUTION=0",
+            "Environment=SUREBET_PHASE_B_ALLOW_DIRECT=0",
+            "Environment=PREFILL_PROXY_FAIL_CLOSED=1",
+            "MemorySwapMax=0",
+            "Nice=10",
+            "NoNewPrivileges=yes",
+            "ProtectSystem=strict",
+            "CapabilityBoundingSet=",
+            "/var/lib/surebet-server",
+            "/etc/surebet-server",
+        ):
+            self.assertIn(req, exec_svc)
 
 
 if __name__ == "__main__":

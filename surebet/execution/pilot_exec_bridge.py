@@ -1,0 +1,1221 @@
+"""Isolated Unix-socket execution bridge and ArbSearch -> MicroPilotEngine dispatcher (R21.3).
+
+Maintains strict least-privilege isolation between ``surebet-server`` (Inspector) and
+``surebet-exec`` (browser execution inside ``surebet-phase-b.slice``):
+- ``surebet-server`` NEVER touches ``/var/lib/surebet-phase-b/profiles/*``,
+  ``/etc/surebet-phase-b/proxy.json``, or ``/var/lib/surebet-phase-b/audit/*`` directly.
+- All browser execution & forensic audit writes cross ``exec-broker.sock`` to
+  ``surebet-phase-b-exec-broker.service`` running as ``surebet-exec`` with its own
+  independent ``PHASE_B_LIVE_EXECUTION`` environment lock.
+- ``PilotArbDispatcher`` runs a single-flight background worker thread fed non-blockingly
+  from ``ArbSearch`` updates, never holding SQLite locks or blocking scan cycles.
+
+Pure Python stdlib only. Zero secret leakage.
+"""
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from decimal import Decimal, InvalidOperation
+import json
+import logging
+import math
+from pathlib import Path
+import socket
+import threading
+import time
+from typing import Any
+
+from .adapter import CancelStatus, DualProofCancellationEvidence, LegRole, PrepareStatus, TicketStatus
+from .pilot_contracts import (
+    PILOT_BOOKMAKERS,
+    PILOT_LEG1_BOOKMAKER,
+    PILOT_LEG2_BOOKMAKER,
+    AuditStepRecorder,
+    CancelTicketRequest,
+    PilotAnomalyCode,
+    PilotAttemptResult,
+    PilotCancelResult,
+    PilotCancelStatus,
+    PilotError,
+    PilotLegInput,
+    PilotMode,
+    PilotOpportunity,
+    PilotPrepareRequest,
+    PilotPrepareResult,
+    PilotSessionStatus,
+    PilotSubmitRequest,
+    PilotSubmitResult,
+    PilotSubmitStatus,
+    PilotTicketStatusResult,
+    PilotUnavailableError,
+    SessionHealthResult,
+    TicketStatusRequest,
+    _coerce_access_gate_kind,
+    _coerce_anomaly_code,
+    _coerce_cancel_status,
+    _coerce_prepare_status,
+    _coerce_submit_status,
+    _parse_minor_cents,
+    coerce_exact_odds,
+    sanitize_pilot_payload,
+    sanitize_pilot_text,
+)
+from .state_machine import BalanceDeltaObservation, CancellationProof, LedgerRefundConfirmation
+from .storno import canonical_bookmaker
+
+log = logging.getLogger("surebet.pilot_exec_bridge")
+
+DEFER_BROKER_ERROR_CODES: frozenset[str] = frozenset(
+    {
+        "cpu_psi_guard",
+        "mem_guard",
+        "single_flight_busy",
+        "live_locked_by_exec_broker_env",
+        "exec_broker_unavailable",
+    }
+)
+
+SKIP_REASON_LABELS_SK: dict[str, str] = {
+    "diagnostic_identity": "Neoverená / diagnostická identita zápasu",
+    "identity_conflict": "Konflikt identity zápasu medzi stávkovkami",
+    "identity_expired": "Platnosť overenia identity zápasu vypršala",
+    "incompatible_settlement": "Nekompatibilné pravidlá vyhodnotenia (INCOMPATIBLE)",
+    "unverified_settlement": "Neoverený settlement (povoliť v nastaveniach pilota)",
+    "daily_limit": "Denný limit mikro-pilota (3/deň) bol vyčerpaný",
+    "stale_session": "Zastaraná kontrola prihlásenia účtu",
+    "session_not_logged_in": "Účet FortunaSK alebo NikeSK nie je prihlásený",
+    "freshness_stale": "Zastaraný kurz (prekročil limit čerstvosti)",
+    "below_min_profit": "Bez kladného zisku po zaokrúhlení na celé € (<= 15 €)",
+    "missing_match_url": "Chýba priamy odkaz na zápas (FortunaSK alebo NikeSK)",
+    "cpu_psi_guard": "Odložené: vysoký CPU PSI na serveri (ochrana Guardu)",
+    "mem_guard": "Odložené: nízka dostupná RAM na serveri",
+    "single_flight_busy": "Prebieha iný pokus alebo VNC/kontrola relácie",
+    "live_locked_by_exec_broker_env": "Exec-broker je zamknutý (PHASE_B_LIVE_EXECUTION=0)",
+    "exec_broker_unavailable": "Izolovaný exec-broker nie je dostupný",
+    "non_exhaustive_market": "Trh nie je úplný 2-cestný arbitrážny pár",
+    "event_already_started": "Zápas už začal (povolený len PREMATCH)",
+    "live_not_allowed": "LIVE zápasy sú v mikro-pilote zakázané",
+    "insufficient_balance": "Nedostatočný zostatok na účte pre plánovaný vklad",
+    "cooldown_active": "Čakacia doba medzi pokusmi (ochrana CPU PSI)",
+    "missing_native_ids": "Chýbajú natívne ID zápasu / trhu / výberu",
+    "master_env_disabled": "Živý režim je zamknutý v prostredí Inspectora (PHASE_B_LIVE_EXECUTION=0)",
+    "pilot_halted": "Mikro-pilot je zastavený (HALT)",
+    "pilot_mode_off": "Mikro-pilot je vypnutý (OFF)",
+    "other": "Príležitosť nespĺňa podmienky mikro-pilota",
+}
+
+
+class PilotDeferError(PilotError):
+    """Non-halting pre-submit defer (e.g. ``cpu_psi_guard``, ``mem_guard``, ``single_flight_busy``)."""
+
+    def __init__(self, code: str, detail: str = "") -> None:
+        super().__init__(str(code or "deferred"), sanitize_pilot_text(detail or code), http_status=503)
+
+
+def classify_skip_reason(blocks: Sequence[str], *, fallback: str = "") -> tuple[str, str]:
+    """Map raw ``PilotGate``/``PilotEngine``/broker block codes to ``(reason_code, label_sk)``."""
+    cleaned = [str(b or "").strip().lower() for b in blocks if str(b or "").strip()]
+    joined = ",".join(cleaned)
+    fb = str(fallback or "").strip().lower()
+
+    def _pick(code: str) -> tuple[str, str]:
+        return code, SKIP_REASON_LABELS_SK.get(code, SKIP_REASON_LABELS_SK["other"])
+
+    for exact in (
+        "cpu_psi_guard",
+        "mem_guard",
+        "single_flight_busy",
+        "live_locked_by_exec_broker_env",
+        "exec_broker_unavailable",
+        "missing_match_url",
+        "cooldown_active",
+    ):
+        if exact in cleaned or exact in fb:
+            return _pick(exact)
+
+    if any(b in ("identity_conflict", "identity_mismatch", "event_sport_mismatch", "event_start_mismatch", "identity_esport_game_mismatch") for b in cleaned):
+        return _pick("identity_conflict")
+    if "identity_expired" in cleaned:
+        return _pick("identity_expired")
+    if any(b in ("identity_unverified", "diagnostic_identity", "identity_missing_leg_teams") for b in cleaned) or "team_" in joined:
+        return _pick("diagnostic_identity")
+    if "settlement_incompatible" in cleaned or "incompatible_settlement" in cleaned:
+        return _pick("incompatible_settlement")
+    if "settlement_unverified" in cleaned or "unverified_settlement" in cleaned:
+        return _pick("unverified_settlement")
+    if any("daily_cap" in b or "daily_limit" in b for b in cleaned):
+        return _pick("daily_limit")
+    if any(b.startswith("freshness_") or "missing_confirmed_at" in b or "invalid_confirmed_at" in b for b in cleaned):
+        return _pick("freshness_stale")
+    if any("no_profitable_whole_euro" in b or "below_min_profit" in b for b in cleaned):
+        return _pick("below_min_profit")
+    if any(b in ("three_way_market_not_exhaustive", "non_exhaustive_market_partition", "same_outcome_not_hedge", "invalid_market_outcomes") for b in cleaned):
+        return _pick("non_exhaustive_market")
+    if "event_already_started" in cleaned:
+        return _pick("event_already_started")
+    if "live_not_allowed" in cleaned:
+        return _pick("live_not_allowed")
+    if any("insufficient_balance" in b for b in cleaned):
+        return _pick("insufficient_balance")
+    if any("missing_native_ids" in b for b in cleaned):
+        return _pick("missing_native_ids")
+    if any(b.endswith("_stale") for b in cleaned) or "stale_session" in cleaned:
+        return _pick("stale_session")
+    if any(b.startswith("session_") for b in cleaned):
+        return _pick("session_not_logged_in")
+    if "master_env_disabled" in cleaned:
+        return _pick("master_env_disabled")
+    if "pilot_halted" in cleaned:
+        return _pick("pilot_halted")
+    if "pilot_mode_off" in cleaned:
+        return _pick("pilot_mode_off")
+    if cleaned:
+        code = cleaned[0]
+        return code, SKIP_REASON_LABELS_SK.get(code, f"Preskočené ({code})")
+    return _pick("other")
+
+
+def _dec_or_none(val: Any) -> Decimal | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        d = Decimal(str(val).strip())
+        return d if d.is_finite() else None
+    except (InvalidOperation, ValueError):
+        return None
+
+
+def _finite_float_or_none(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        fv = float(val)
+        return fv if math.isfinite(fv) else None
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return None
+        try:
+            fv = float(s)
+            return fv if math.isfinite(fv) else None
+        except ValueError:
+            return None
+    return None
+
+
+def _safe_https_url(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if s.startswith("https://") or s.startswith("http://"):
+        return s
+    return None
+
+
+def _build_dual_proof_from_dict(raw_ev: Any) -> DualProofCancellationEvidence:
+    if not isinstance(raw_ev, Mapping):
+        return DualProofCancellationEvidence()
+    cp = None
+    raw_cp = raw_ev.get("cancellation_proof")
+    if isinstance(raw_cp, Mapping):
+        try:
+            cp = CancellationProof(
+                ticket_id=str(raw_cp.get("ticket_id") or ""),
+                bookmaker=str(raw_cp.get("bookmaker") or ""),
+                cancellation_ref=str(raw_cp.get("cancellation_ref") or ""),
+                cancelled_at=float(raw_cp.get("cancelled_at")),
+                evidence_type=str(raw_cp.get("evidence_type") or "provider_cancellation_receipt"),
+            )
+        except Exception:
+            cp = None
+    lr = None
+    raw_lr = raw_ev.get("ledger_refund")
+    if isinstance(raw_lr, Mapping):
+        try:
+            lr = LedgerRefundConfirmation(
+                ticket_id=str(raw_lr.get("ticket_id") or ""),
+                bookmaker=str(raw_lr.get("bookmaker") or ""),
+                ledger_entry_id=str(raw_lr.get("ledger_entry_id") or ""),
+                refunded_cents=int(raw_lr.get("refunded_cents")),
+                confirmed_at=float(raw_lr.get("confirmed_at")),
+                currency=str(raw_lr.get("currency") or "EUR"),
+                source=str(raw_lr.get("source") or "ledger_payment"),
+            )
+        except Exception:
+            lr = None
+    bd = None
+    raw_bd = raw_ev.get("balance_delta")
+    if isinstance(raw_bd, Mapping):
+        try:
+            bd = BalanceDeltaObservation(
+                bookmaker=str(raw_bd.get("bookmaker") or ""),
+                delta_cents=int(raw_bd.get("delta_cents")),
+                observed_at=float(raw_bd.get("observed_at")),
+                ticket_id=raw_bd.get("ticket_id"),
+            )
+        except Exception:
+            bd = None
+    return DualProofCancellationEvidence(cancellation_proof=cp, ledger_refund=lr, balance_delta=bd)
+
+
+def _deserialize_session_health(bookmaker: str, raw: Mapping[str, Any], *, now_ts: float | None = None) -> SessionHealthResult:
+    now = time.time() if now_ts is None else float(now_ts)
+    logged_in = bool(raw.get("logged_in", False))
+    healthy = raw.get("healthy")
+    raw_status = str(raw.get("status") or "logged_out").strip().lower()
+    gate = _coerce_access_gate_kind(raw.get("gate"))
+    anom = _coerce_anomaly_code(raw.get("anomaly_code"))
+    needs_att = bool(raw.get("needs_attention", False))
+    if logged_in and healthy is not False and raw_status in ("logged_in", "healthy", "") and not needs_att and anom == PilotAnomalyCode.NONE:
+        status = PilotSessionStatus.LOGGED_IN
+        eff_in = True
+    elif needs_att or raw_status == "needs_attention" or anom in (
+        PilotAnomalyCode.CHALLENGE_2FA_CAPTCHA,
+        PilotAnomalyCode.ACCESS_DENIED_WAF,
+        PilotAnomalyCode.PROXY_ERROR,
+    ):
+        status = PilotSessionStatus.NEEDS_ATTENTION
+        eff_in = False
+        needs_att = True
+    elif raw_status == "login_in_progress":
+        status = PilotSessionStatus.LOGIN_IN_PROGRESS
+        eff_in = False
+    else:
+        status = PilotSessionStatus.LOGGED_OUT
+        eff_in = False
+    bal_minor = _parse_minor_cents(raw.get("balance_minor")) if eff_in else None
+    checked_at = _finite_float_or_none(raw.get("checked_at")) or now
+    return SessionHealthResult(
+        bookmaker=bookmaker,
+        status=status,
+        logged_in=eff_in,
+        checked_at=checked_at,
+        balance_minor=bal_minor,
+        currency="EUR",
+        needs_attention=needs_att,
+        attention_reason=str(raw.get("attention_reason")) if (needs_att and raw.get("attention_reason")) else None,
+        gate=gate,
+        anomaly_code=anom,
+        detail=sanitize_pilot_text(str(raw.get("detail") or "")),
+    )
+
+
+class UnixSocketExecClient:
+    """Line-delimited JSON RPC client for ``surebet-phase-b-exec-broker.service``."""
+
+    def __init__(self, socket_path: str | Path, *, default_timeout_sec: float = 120.0) -> None:
+        self.socket_path = str(socket_path)
+        self.default_timeout_sec = float(default_timeout_sec)
+
+    def call(self, payload: Mapping[str, Any], *, timeout_sec: float | None = None) -> dict[str, Any]:
+        timeout = self.default_timeout_sec if timeout_sec is None else float(timeout_sec)
+        wire = (json.dumps(sanitize_pilot_payload(dict(payload)), ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(timeout)
+                s.connect(self.socket_path)
+                s.sendall(wire)
+                chunks: list[bytes] = []
+                total = 0
+                while True:
+                    chunk = s.recv(65536)
+                    if not chunk:
+                        break
+                    nl = chunk.find(b"\n")
+                    if nl != -1:
+                        chunks.append(chunk[:nl])
+                        break
+                    chunks.append(chunk)
+                    total += len(chunk)
+                    if total > 4 * 1024 * 1024:
+                        raise PilotUnavailableError("exec_broker_response_too_large", "Odpoveď exec-brokera presiahla limit.")
+        except PilotError:
+            raise
+        except socket.timeout as exc:
+            raise PilotUnavailableError("exec_broker_timeout", f"Exec-broker timeout ({timeout:.0f}s)") from exc
+        except OSError as exc:
+            raise PilotDeferError("exec_broker_unavailable", f"Exec-broker nedostupný: {exc.strerror or type(exc).__name__}") from exc
+        raw = b"".join(chunks).decode("utf-8", errors="replace").strip()
+        if not raw:
+            raise PilotUnavailableError("exec_broker_empty_reply", "Exec-broker vrátil prázdnu odpoveď.")
+        try:
+            data = json.loads(raw)
+        except ValueError as exc:
+            raise PilotUnavailableError("exec_broker_invalid_json", "Exec-broker vrátil neplatný JSON.") from exc
+        if not isinstance(data, dict):
+            raise PilotUnavailableError("exec_broker_invalid_json", "Exec-broker vrátil neplatný objekt.")
+        return data
+
+    def health(self, *, timeout_sec: float = 2.5) -> dict[str, Any]:
+        try:
+            res = self.call({"op": "health"}, timeout_sec=timeout_sec)
+            if res.get("ok") is True:
+                return res
+            return {"ok": False, "exec_broker_live_allowed": False, "error": res.get("error", "unhealthy")}
+        except Exception as exc:
+            return {"ok": False, "exec_broker_live_allowed": False, "error": type(exc).__name__}
+
+
+class RemoteExecAuditSession:
+    """Proxy ``AuditStepRecorder`` that streams steps/summary over ``exec-broker.sock``."""
+
+    def __init__(self, client: UnixSocketExecClient, attempt_id: str, attempt_dir: Path) -> None:
+        self._client = client
+        self._attempt_id = attempt_id
+        self._attempt_dir = Path(attempt_dir)
+        self._lock = threading.RLock()
+        self._closed = False
+        self._step_seq = 0
+
+    @property
+    def attempt_id(self) -> str:
+        return self._attempt_id
+
+    @property
+    def attempt_dir(self) -> Path:
+        return self._attempt_dir
+
+    def record_step(
+        self,
+        *,
+        bookmaker: str,
+        state: str,
+        action: str,
+        outcome: str,
+        leg: str | None = None,
+        selector: str | None = None,
+        frame_url: str | None = None,
+        element_text: str | None = None,
+        click_xy: tuple[int, int] | Mapping[str, int] | None = None,
+        expected_odds: Decimal | str | None = None,
+        observed_odds: Decimal | str | None = None,
+        stake_cents: int | None = None,
+        ticket_id: str | None = None,
+        error_code: str | None = None,
+        error: str | None = None,
+        before_screenshot: str | None = None,
+        after_screenshot: str | None = None,
+        marked_screenshot: str | None = None,
+        dom_snapshot: str | None = None,
+        mark_click: bool | None = None,
+        marker_source: str | None = None,
+        meta: Mapping[str, Any] | None = None,
+        ts: float | str | None = None,
+    ) -> dict[str, Any]:
+        del mark_click, marker_source
+        with self._lock:
+            if self._closed:
+                return {"step_seq": self._step_seq}
+            step_payload = {
+                "bookmaker": str(bookmaker),
+                "state": str(state),
+                "action": str(action),
+                "outcome": str(outcome),
+                "leg": leg,
+                "selector": selector,
+                "frame_url": frame_url,
+                "element_text": element_text,
+                "click_xy": list(click_xy) if isinstance(click_xy, tuple) else click_xy,
+                "expected_odds": str(expected_odds) if expected_odds is not None else None,
+                "observed_odds": str(observed_odds) if observed_odds is not None else None,
+                "stake_cents": stake_cents,
+                "ticket_id": ticket_id,
+                "error_code": error_code,
+                "error": error,
+                "before_screenshot": before_screenshot if isinstance(before_screenshot, str) else None,
+                "after_screenshot": after_screenshot if isinstance(after_screenshot, str) else None,
+                "marked_screenshot": marked_screenshot if isinstance(marked_screenshot, str) else None,
+                "dom_snapshot": dom_snapshot if isinstance(dom_snapshot, str) else None,
+                "meta": dict(meta or {}),
+                "ts": ts,
+            }
+            resp = self._client.call(
+                {"op": "record_step", "attempt_id": self._attempt_id, "step": step_payload},
+                timeout_sec=10.0,
+            )
+            seq = resp.get("step_seq")
+            if isinstance(seq, int):
+                self._step_seq = seq
+            else:
+                self._step_seq += 1
+            return {"step_seq": self._step_seq}
+
+    def save_screenshot(self, *, step_seq: int, action: str, phase: str, png_bytes: bytes) -> str:
+        del step_seq, action, phase, png_bytes
+        raise PilotUnavailableError("remote_audit_only", "Screenshots are captured exclusively inside surebet-exec.")
+
+    def save_dom_snapshot(self, *, step_seq: int, action: str, dom_html: str | bytes | None = None) -> str:
+        del step_seq, action, dom_html
+        raise PilotUnavailableError("remote_audit_only", "DOM snapshots are captured exclusively inside surebet-exec.")
+
+    def write_summary(self, summary: Mapping[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            clean = sanitize_pilot_payload(dict(summary))
+            if self._closed:
+                return clean if isinstance(clean, dict) else {}
+            self._closed = True
+            try:
+                self._client.call(
+                    {"op": "finish_attempt", "attempt_id": self._attempt_id, "summary": clean},
+                    timeout_sec=25.0,
+                )
+            except Exception as exc:
+                log.warning("finish_attempt summary call failed for %s: %s", self._attempt_id, type(exc).__name__)
+            return clean if isinstance(clean, dict) else {}
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            try:
+                self._client.call(
+                    {"op": "finish_attempt", "attempt_id": self._attempt_id, "summary": None},
+                    timeout_sec=25.0,
+                )
+            except Exception:
+                pass
+
+    def __enter__(self) -> RemoteExecAuditSession:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+
+class UnixSocketExecAuditStore:
+    """Audit store adapter delegating writes to ``exec-broker.sock`` and reads to ``audit_reader``."""
+
+    def __init__(
+        self,
+        client: UnixSocketExecClient,
+        *,
+        audit_root: str | Path = "/var/lib/surebet-phase-b/audit",
+        audit_reader: Any | None = None,
+    ) -> None:
+        self._client = client
+        self.audit_root = Path(audit_root)
+        self._audit_reader = audit_reader
+
+    def start_attempt(
+        self,
+        *,
+        attempt_id: str | None = None,
+        started_at: float | None = None,
+        dry_run: bool = True,
+    ) -> RemoteExecAuditSession:
+        from .pilot_audit import generate_attempt_id, validate_attempt_id
+
+        if self._client is None:
+            raise PilotDeferError("exec_broker_unavailable", "Exec-broker nie je nakonfigurovaný.")
+        ts = time.time() if started_at is None else float(started_at)
+        aid = generate_attempt_id(ts) if attempt_id is None else validate_attempt_id(attempt_id)
+        resp = self._client.call(
+            {"op": "start_attempt", "attempt_id": aid, "started_at": ts, "dry_run": bool(dry_run)},
+            timeout_sec=15.0,
+        )
+        if not resp.get("ok"):
+            err = str(resp.get("error") or "audit_init_failed")
+            detail = str(resp.get("detail") or err)
+            if err in DEFER_BROKER_ERROR_CODES:
+                raise PilotDeferError(err, detail)
+            raise PilotUnavailableError(err, detail)
+        adir = Path(str(resp.get("audit_dir") or (self.audit_root / aid)))
+        return RemoteExecAuditSession(self._client, aid, adir)
+
+    def enforce_retention(self, *, protect_attempt_ids: set[str] | frozenset[str] = frozenset()) -> list[str]:
+        # Retention is executed inside surebet-exec during finish_attempt.
+        del protect_attempt_ids
+        return []
+
+    def count_attempts(self) -> int:
+        if self._audit_reader is None:
+            return 0
+        cnt_fn = getattr(self._audit_reader, "count_attempts", None)
+        if callable(cnt_fn):
+            try:
+                val = cnt_fn()
+                if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+                    return val
+            except Exception:
+                return 0
+        list_fn = getattr(self._audit_reader, "list_attempts", None)
+        if callable(list_fn):
+            try:
+                res = list_fn(limit=1, offset=0)
+                if isinstance(res, Mapping) and isinstance(res.get("total"), int):
+                    return int(res["total"])
+            except Exception:
+                return 0
+        return 0
+
+    def list_attempts(self, **kwargs: Any) -> dict[str, Any]:
+        if self._audit_reader is None:
+            raise PilotUnavailableError("unavailable", "Audit reader not configured")
+        return self._audit_reader.list_attempts(**kwargs)
+
+    def read_attempt(self, attempt_id: str) -> dict[str, Any]:
+        if self._audit_reader is None:
+            raise PilotUnavailableError("unavailable", "Audit reader not configured")
+        fn = getattr(self._audit_reader, "read_attempt", None) or getattr(self._audit_reader, "get_attempt_detail", None)
+        if not callable(fn):
+            raise PilotUnavailableError("unavailable", "Audit reader lacks read_attempt")
+        return fn(attempt_id)
+
+    def get_attempt_detail(self, attempt_id: str) -> dict[str, Any]:
+        return self.read_attempt(attempt_id)
+
+    def read_screenshot_bytes(self, attempt_id: str, filename: str) -> bytes:
+        if self._audit_reader is None:
+            raise PilotUnavailableError("unavailable", "Audit reader not configured")
+        fn = getattr(self._audit_reader, "read_screenshot_bytes", None) or getattr(self._audit_reader, "read_screenshot", None)
+        if not callable(fn):
+            raise PilotUnavailableError("unavailable", "Audit reader lacks read_screenshot")
+        return fn(attempt_id, filename)
+
+    def read_screenshot(self, attempt_id: str, filename: str) -> bytes:
+        return self.read_screenshot_bytes(attempt_id, filename)
+
+
+class UnixSocketBookmakerAdapter:
+    """``PilotBookmakerAdapter`` speaking exclusively to ``surebet-phase-b-exec-broker.service``."""
+
+    def __init__(self, bookmaker: str, client: UnixSocketExecClient) -> None:
+        canon = canonical_bookmaker(bookmaker)
+        if canon not in PILOT_BOOKMAKERS:
+            raise ValueError(f"Unsupported pilot bookmaker: {bookmaker!r}")
+        self._bookmaker = canon
+        self._client = client
+
+    @property
+    def bookmaker(self) -> str:
+        return self._bookmaker
+
+    @property
+    def adapter_name(self) -> str:
+        return f"UnixSocketExecBroker({self._bookmaker})"
+
+    @property
+    def is_offline_mock(self) -> bool:
+        return False
+
+    def _raise_if_broker_error(self, resp: Mapping[str, Any], *, defer_allowed: bool) -> None:
+        if resp.get("ok") is True:
+            return
+        err = str(resp.get("error") or "broker_error")
+        detail = str(resp.get("detail") or err)
+        if defer_allowed and err in DEFER_BROKER_ERROR_CODES:
+            raise PilotDeferError(err, detail)
+        raise PilotUnavailableError(err, detail)
+
+    def check_session_health(self, *, timeout_sec: float = 45.0) -> SessionHealthResult:
+        resp = self._client.call(
+            {"op": "check_session_health", "bookmaker": self._bookmaker},
+            timeout_sec=max(20.0, float(timeout_sec)),
+        )
+        self._raise_if_broker_error(resp, defer_allowed=True)
+        h = resp.get("health")
+        if not isinstance(h, Mapping):
+            raise PilotUnavailableError("invalid_broker_reply", "Chýba health objekt v odpovedi exec-brokera.")
+        return _deserialize_session_health(self._bookmaker, h)
+
+    def prepare_leg(
+        self,
+        request: PilotPrepareRequest,
+        *,
+        audit: AuditStepRecorder | None = None,
+    ) -> PilotPrepareResult:
+        del audit
+        resp = self._client.call(
+            {
+                "op": "prepare_leg",
+                "attempt_id": request.attempt_id,
+                "bookmaker": self._bookmaker,
+                "request": {
+                    "match_url": request.match_url,
+                    "market": request.market,
+                    "selection": request.selection or request.outcome,
+                    "stake_eur": request.stake_eur,
+                    "min_acceptable_odds": str(request.min_acceptable_odds or request.expected_odds),
+                    "expected_odds": str(request.expected_odds),
+                    "selection_id": request.selection_id or None,
+                    "market_id": request.market_id or None,
+                    "event_name": request.match_name or None,
+                    "clear_betslip_if_non_empty": bool(request.clear_betslip_if_non_empty),
+                    "leg": request.leg_role.value,
+                },
+            },
+            timeout_sec=90.0,
+        )
+        self._raise_if_broker_error(resp, defer_allowed=(request.leg_role == LegRole.LEG1))
+        raw = resp.get("result")
+        if not isinstance(raw, Mapping):
+            raise PilotUnavailableError("invalid_broker_reply", "Chýba prepare_leg result.")
+        raw_status = str(raw.get("status") or "UNCERTAIN").strip().upper()
+        status = _coerce_prepare_status(raw_status)
+        live_odds = _dec_or_none(raw.get("live_odds") or raw.get("observed_odds"))
+        max_cents = _parse_minor_cents(raw.get("max_stake_cents"))
+        anom = _coerce_anomaly_code(raw.get("anomaly_code"))
+        if anom == PilotAnomalyCode.NONE and raw_status in ("SESSION_UNHEALTHY", "NAVIGATION_ERROR", "SELECTION_AMBIGUOUS", "ERROR"):
+            anom = _coerce_anomaly_code(raw_status)
+        sel_open_raw = raw.get("selection_open")
+        sel_open = bool(sel_open_raw) if isinstance(sel_open_raw, bool) else (status in (PrepareStatus.READY, PrepareStatus.ODDS_SHIFTED, PrepareStatus.CAPPED))
+        if status in (PrepareStatus.READY, PrepareStatus.ODDS_SHIFTED, PrepareStatus.CAPPED) and (live_odds is None or not sel_open):
+            status = PrepareStatus.UNCERTAIN
+            sel_open = False
+        if status == PrepareStatus.CAPPED and max_cents is None:
+            status = PrepareStatus.UNCERTAIN
+            sel_open = False
+        obs_at = _finite_float_or_none(raw.get("observed_at")) or request.requested_at
+        dl = _finite_float_or_none(raw.get("storno_deadline_at"))
+        meta = dict(raw.get("metadata") or {}) if isinstance(raw.get("metadata"), Mapping) else {}
+        prep_stake_c = _parse_minor_cents(raw.get("stake_cents"))
+        meta["prepared_stake_cents"] = prep_stake_c if prep_stake_c is not None else request.stake_cents
+        if isinstance(raw.get("session_health"), Mapping):
+            meta["session_health"] = dict(raw["session_health"])
+        if raw.get("tab_count") is not None:
+            meta["tab_count"] = raw.get("tab_count")
+        return PilotPrepareResult(
+            status=status,
+            bookmaker=self._bookmaker,
+            observed_at=obs_at,
+            live_odds=live_odds,
+            max_stake_cents=max_cents,
+            selection_open=sel_open,
+            storno_available=raw.get("storno_available") if isinstance(raw.get("storno_available"), bool) else None,
+            ticket_storno_deadline_at=dl,
+            prepare_token=str(raw.get("prepare_token") or f"prep:{request.command_id}"),
+            anomaly_code=anom,
+            reason=str(raw.get("reason") or raw_status.lower()),
+            metadata=meta,
+        )
+
+    def submit_leg(
+        self,
+        request: PilotSubmitRequest,
+        *,
+        dry_run: bool = True,
+        audit: AuditStepRecorder | None = None,
+    ) -> PilotSubmitResult:
+        del audit
+        resp = self._client.call(
+            {
+                "op": "submit_leg",
+                "attempt_id": request.attempt_id,
+                "bookmaker": self._bookmaker,
+                "dry_run": bool(dry_run),
+                "request": {
+                    "stake_eur": request.stake_eur,
+                    "expected_odds": str(request.expected_odds),
+                    "armed_token": request.armed_token,
+                    "leg": request.leg_role.value,
+                },
+            },
+            timeout_sec=60.0,
+        )
+        self._raise_if_broker_error(resp, defer_allowed=(dry_run and request.leg_role == LegRole.LEG1))
+        raw = resp.get("result")
+        if not isinstance(raw, Mapping):
+            raise PilotUnavailableError("invalid_broker_reply", "Chýba submit_leg result.")
+        obs = _finite_float_or_none(raw.get("observed_at")) or request.submitted_at
+        status = _coerce_submit_status(raw.get("status") or PilotSubmitStatus.UNCERTAIN)
+        acc_cents = _parse_minor_cents(raw.get("accepted_cents") if raw.get("accepted_cents") is not None else raw.get("accepted_stake_cents"))
+        acc_odds = _dec_or_none(raw.get("accepted_odds") or raw.get("observed_odds"))
+        acc_at = _finite_float_or_none(raw.get("accepted_at"))
+        if acc_at is None and status in (PilotSubmitStatus.ACCEPTED, PilotSubmitStatus.CAPPED):
+            acc_at = obs
+        if status in (PilotSubmitStatus.REJECTED, PilotSubmitStatus.DRY_RUN_STOPPED):
+            acc_cents = None
+        anom = _coerce_anomaly_code(raw.get("anomaly_code"))
+        if status == PilotSubmitStatus.UNCERTAIN and anom == PilotAnomalyCode.NONE:
+            anom = PilotAnomalyCode.UNCERTAIN
+        dl = _finite_float_or_none(raw.get("storno_deadline_at"))
+        if dl is None and acc_at is not None:
+            win = raw.get("storno_window_seconds")
+            if isinstance(win, (int, float)) and not isinstance(win, bool) and win > 0:
+                dl = acc_at + float(win)
+        return PilotSubmitResult(
+            status=status,
+            bookmaker=self._bookmaker,
+            observed_at=obs,
+            ticket_id=raw.get("ticket_id") if isinstance(raw.get("ticket_id"), str) else None,
+            accepted_cents=acc_cents,
+            accepted_odds=acc_odds,
+            accepted_at=acc_at,
+            storno_activated=raw.get("storno_activated") if isinstance(raw.get("storno_activated"), bool) else None,
+            ticket_storno_deadline_at=dl,
+            anomaly_code=anom,
+            reason=str(raw.get("reason") or ""),
+            metadata=dict(raw.get("metadata") or {}) if isinstance(raw.get("metadata"), Mapping) else {},
+        )
+
+    def cancel_leg_online(
+        self,
+        request: CancelTicketRequest,
+        *,
+        dry_run: bool = True,
+        audit: AuditStepRecorder | None = None,
+    ) -> PilotCancelResult:
+        attempt_id = audit.attempt_id if audit is not None else None
+        resp = self._client.call(
+            {
+                "op": "cancel_leg_online",
+                "attempt_id": attempt_id,
+                "bookmaker": self._bookmaker,
+                "dry_run": bool(dry_run),
+                "request": {
+                    "ticket_id": request.ticket_id,
+                    "expected_refund_cents": request.expected_refund_cents,
+                    "expected_stake_cents": request.expected_refund_cents,
+                    "accepted_at": request.accepted_at,
+                    "event_start_at": request.event_start_at,
+                },
+            },
+            timeout_sec=60.0,
+        )
+        self._raise_if_broker_error(resp, defer_allowed=False)
+        raw = resp.get("result")
+        if not isinstance(raw, Mapping):
+            raise PilotUnavailableError("invalid_broker_reply", "Chýba cancel_leg_online result.")
+        obs = _finite_float_or_none(raw.get("observed_at")) or request.requested_at
+        ev = _build_dual_proof_from_dict(raw.get("evidence"))
+        status = _coerce_cancel_status(raw.get("status") or PilotCancelStatus.UNCERTAIN)
+        anom = _coerce_anomaly_code(raw.get("anomaly_code"))
+        # Fail-closed: NEVER confirm storno on balance_delta_only or verified=False!
+        if raw.get("balance_delta_only") is True or (status == PilotCancelStatus.CANCELLED and raw.get("verified") is False):
+            status = PilotCancelStatus.STORNO_UNVERIFIED
+            anom = PilotAnomalyCode.STORNO_UNVERIFIED
+        if status == PilotCancelStatus.STORNO_UNVERIFIED and anom == PilotAnomalyCode.NONE:
+            anom = PilotAnomalyCode.STORNO_UNVERIFIED
+        elif status == PilotCancelStatus.UNCERTAIN and anom == PilotAnomalyCode.NONE:
+            anom = PilotAnomalyCode.UNCERTAIN
+        return PilotCancelResult(
+            status=status,
+            bookmaker=self._bookmaker,
+            ticket_id=request.ticket_id,
+            observed_at=obs,
+            evidence=ev,
+            anomaly_code=anom,
+            reason=str(raw.get("reason") or ""),
+            metadata=dict(raw.get("metadata") or {}) if isinstance(raw.get("metadata"), Mapping) else {},
+        )
+
+    def query_ticket_status(
+        self,
+        request: TicketStatusRequest,
+        *,
+        audit: AuditStepRecorder | None = None,
+    ) -> PilotTicketStatusResult:
+        attempt_id = audit.attempt_id if audit is not None else None
+        resp = self._client.call(
+            {
+                "op": "query_ticket_status",
+                "attempt_id": attempt_id,
+                "bookmaker": self._bookmaker,
+                "request": {
+                    "ticket_id": request.ticket_id,
+                    "expected_refund_cents": request.expected_refund_cents,
+                    "expected_stake_cents": request.expected_stake_cents,
+                    "leg": request.leg_role.value if request.leg_role else None,
+                },
+            },
+            timeout_sec=45.0,
+        )
+        self._raise_if_broker_error(resp, defer_allowed=False)
+        raw = resp.get("result")
+        if not isinstance(raw, Mapping):
+            raise PilotUnavailableError("invalid_broker_reply", "Chýba query_ticket_status result.")
+        obs = _finite_float_or_none(raw.get("observed_at")) or request.queried_at
+        try:
+            st = TicketStatus(str(raw.get("status") or "UNKNOWN").strip().upper())
+        except ValueError:
+            st = TicketStatus.UNKNOWN
+        return PilotTicketStatusResult(
+            status=st,
+            bookmaker=self._bookmaker,
+            observed_at=obs,
+            ticket_id=request.ticket_id,
+            accepted_cents=_parse_minor_cents(raw.get("accepted_stake_cents")),
+            accepted_odds=_dec_or_none(raw.get("accepted_odds")),
+            accepted_at=_finite_float_or_none(raw.get("accepted_at")),
+            dual_proof=_build_dual_proof_from_dict(raw.get("evidence")) if raw.get("evidence") else None,
+            anomaly_code=_coerce_anomaly_code(raw.get("anomaly_code")),
+            reason=str(raw.get("reason") or ""),
+        )
+
+
+def arb_opp_to_pilot_opportunity(
+    raw_opp: Mapping[str, Any],
+    *,
+    now_ts: float | None = None,
+) -> PilotOpportunity | None:
+    """Convert a live ``ArbSearch`` opportunity dict to ``PilotOpportunity`` iff it is ``FortunaSK × NikeSK``.
+
+    Returns ``None`` for any non-(FortunaSK, NikeSK) or non-2-leg opportunity so unrelated
+    bookmaker pairs never pollute micro-pilot skip diagnostics.
+    Preserves ALL Scanner/Inspector identity and settlement classifications verbatim.
+    """
+    del now_ts
+    if not isinstance(raw_opp, Mapping):
+        return None
+    raw_legs = raw_opp.get("legs")
+    if not isinstance(raw_legs, Sequence) or isinstance(raw_legs, (str, bytes)) or len(raw_legs) != 2:
+        return None
+
+    canon_books: list[str] = []
+    for lg in raw_legs:
+        if not isinstance(lg, Mapping):
+            return None
+        try:
+            canon_books.append(canonical_bookmaker(str(lg.get("bookmaker") or "")))
+        except Exception:
+            return None
+    if set(canon_books) != {PILOT_LEG1_BOOKMAKER, PILOT_LEG2_BOOKMAKER}:
+        return None
+
+    ev = raw_opp.get("event") if isinstance(raw_opp.get("event"), Mapping) else {}
+    sport = str(ev.get("sport") or raw_opp.get("sport") or "").strip()
+    home = str(ev.get("home") or raw_opp.get("home") or "").strip()
+    away = str(ev.get("away") or raw_opp.get("away") or "").strip()
+    league = str(ev.get("league") or raw_opp.get("competition") or "").strip()
+    ev_start = _finite_float_or_none(ev.get("start") if ev.get("start") is not None else raw_opp.get("event_start_at"))
+    detected_at = _finite_float_or_none(raw_opp.get("detected_at"))
+    is_live = bool(raw_opp.get("live") or ev.get("live") or raw_opp.get("is_live"))
+    market = str(raw_opp.get("market") or "").strip()
+    opp_id = str(raw_opp.get("key") or raw_opp.get("opportunity_id") or f"arb:{ev.get('id') or 'x'}:{market}").strip()
+    match_name = f"{home} - {away}" if (home and away) else str(raw_opp.get("label") or opp_id).strip()
+
+    # Preserve raw identity classification verbatim (NEVER weaken or upgrade diagnostic/provisional!)
+    raw_id_verified = raw_opp.get("identity_verified") is True
+    raw_id_provisional = raw_opp.get("identity_provisional") is True
+    raw_id_conflict = bool(raw_opp.get("identity_conflict")) or str(raw_opp.get("klass") or "").strip().lower() == "conflict"
+    raw_klass = str(raw_opp.get("klass") or "").strip().lower()
+    raw_id_status = str(raw_opp.get("identity_status") or "").strip().lower()
+    if raw_id_conflict:
+        id_status = "conflict"
+        id_verified = False
+    elif raw_id_status:
+        id_status = raw_id_status
+        id_verified = raw_id_verified and id_status == "verified" and not raw_id_provisional
+    elif raw_id_verified and not raw_id_provisional and raw_klass not in ("provisional", "diagnostic"):
+        id_status = "verified"
+        id_verified = True
+    elif raw_id_provisional or raw_klass in ("provisional", "diagnostic"):
+        id_status = "provisional"
+        id_verified = False
+    else:
+        id_status = "unverified"
+        id_verified = False
+
+    # Preserve raw settlement classification verbatim
+    sett_tiers = raw_opp.get("settlement_tiers") if isinstance(raw_opp.get("settlement_tiers"), Mapping) else None
+    sett_raw = raw_opp.get("settlement")
+    sett_status = raw_opp.get("settlement_status")
+    sett_completed = (
+        sett_tiers.get("completed")
+        if isinstance(sett_tiers, Mapping) and sett_tiers.get("completed") is not None
+        else sett_raw
+    )
+
+    legs_out: list[PilotLegInput] = []
+    for lg, cbm in zip(raw_legs, canon_books):
+        price_dec = _dec_or_none(lg.get("price"))
+        price_val: Any = price_dec if price_dec is not None else str(lg.get("price") or "0")
+        leg_start = _finite_float_or_none(lg.get("native_start"))
+        if leg_start is None:
+            leg_start = _finite_float_or_none(lg.get("event_start_at"))
+        if leg_start is None:
+            leg_start = ev_start
+        conf_at = _finite_float_or_none(lg.get("confirmed_at"))
+        if conf_at is None:
+            conf_at = _finite_float_or_none(lg.get("observed_at"))
+        match_url = (
+            _safe_https_url(lg.get("hud_event_url"))
+            or _safe_https_url(lg.get("match_url"))
+            or _safe_https_url(lg.get("event_link"))
+            or _safe_https_url(lg.get("url"))
+        )
+        sem = dict(lg["semantics"]) if isinstance(lg.get("semantics"), Mapping) else None
+        legs_out.append(
+            PilotLegInput(
+                bookmaker=cbm,
+                price=price_val,
+                outcome=str(lg.get("outcome") or "").strip(),
+                fixture=str(lg.get("fixture") or "").strip(),
+                market_id=str(lg.get("market_id") or "").strip(),
+                selection_id=str(lg.get("selection_id") or "").strip(),
+                confirmed_at=conf_at,
+                status=str(lg.get("status") or "open").strip().lower() or "open",
+                currency=str(lg.get("currency") or "EUR").strip().upper() or "EUR",
+                semantics=sem,
+                event_start_at=leg_start,
+                is_live=bool(lg.get("live") or lg.get("is_live") or is_live),
+                storno_verified=True,
+                storno_activated=True,
+                match_url=match_url,
+                event_name=str(lg.get("event_name") or "").strip(),
+                home=str(lg.get("home") or "").strip(),
+                away=str(lg.get("away") or "").strip(),
+                sport=str(lg.get("sport") or sport).strip(),
+                league=str(lg.get("native_competition") or lg.get("league") or league).strip(),
+                market_name=str(lg.get("market_name") or "").strip(),
+                selection_name=str(lg.get("selection_name") or "").strip(),
+                type_id=str(lg.get("type_id") or "").strip(),
+            )
+        )
+
+    return PilotOpportunity(
+        opportunity_id=opp_id,
+        sport=sport,
+        market=market,
+        legs=tuple(legs_out),
+        home=home,
+        away=away,
+        match_name=match_name,
+        competition=league,
+        event=dict(ev) if ev else None,
+        detected_at=detected_at,
+        event_start_at=ev_start,
+        is_live=is_live,
+        settlement=str(sett_raw).strip() if isinstance(sett_raw, str) else None,
+        settlement_status=str(sett_status).strip() if isinstance(sett_status, str) else None,
+        settlement_completed=str(sett_completed).strip() if isinstance(sett_completed, str) else None,
+        settlement_tiers=dict(sett_tiers) if sett_tiers else None,
+        identity_verified=id_verified,
+        identity_status=id_status,
+        identity_conflict=raw_id_conflict,
+        identity_valid_until=_finite_float_or_none(raw_opp.get("identity_valid_until")),
+        extra={"profit": _finite_float_or_none(raw_opp.get("profit")), "klass": raw_klass},
+    )
+
+
+class PilotArbDispatcher:
+    """Single-flight non-blocking dispatcher connecting ``ArbSearch`` -> ``PilotEngine``."""
+
+    def __init__(
+        self,
+        engine: Any,
+        *,
+        attempt_cooldown_sec: float = 30.0,
+        skip_dedup_sec: float = 30.0,
+        require_match_urls: bool = True,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self._engine = engine
+        self._attempt_cooldown_sec = max(0.0, float(attempt_cooldown_sec))
+        self._skip_dedup_sec = max(0.0, float(skip_dedup_sec))
+        self._require_match_urls = bool(require_match_urls)
+        self._clock = clock or time.time
+
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._pending: list[dict[str, Any]] = []
+        self._has_work = False
+        self._stop = False
+        self._busy = False
+        self._last_attempt_finished_ts: float = 0.0
+        self._last_skip_seen: dict[tuple[str, str], float] = {}
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop = False
+            self._thread = threading.Thread(
+                target=self._worker_loop,
+                name="pilot-arb-dispatcher",
+                daemon=True,
+            )
+            self._thread.start()
+
+    def stop(self, *, timeout: float = 5.0) -> None:
+        with self._cond:
+            self._stop = True
+            self._cond.notify_all()
+            th = self._thread
+        if th is not None and th.is_alive():
+            th.join(timeout=timeout)
+
+    def notify_opportunities(self, opps: Sequence[Mapping[str, Any]]) -> None:
+        """Non-blocking notification from ``ArbSearch`` (MUST NEVER hold ``ArbSearch._lock``!)."""
+        fn_candidates: list[dict[str, Any]] = []
+        for opp in opps:
+            if not isinstance(opp, Mapping):
+                continue
+            if opp.get("state") not in (None, "active"):
+                continue
+            legs = opp.get("legs")
+            if not isinstance(legs, Sequence) or isinstance(legs, (str, bytes)) or len(legs) != 2:
+                continue
+            bks: set[str] = set()
+            for lg in legs:
+                if isinstance(lg, Mapping):
+                    try:
+                        bks.add(canonical_bookmaker(str(lg.get("bookmaker") or "")))
+                    except Exception:
+                        pass
+            if bks == {PILOT_LEG1_BOOKMAKER, PILOT_LEG2_BOOKMAKER}:
+                fn_candidates.append(dict(opp))
+        if not fn_candidates:
+            return
+        with self._cond:
+            self._pending = fn_candidates
+            self._has_work = True
+            self._cond.notify()
+
+    def _record_skip_dedup(
+        self,
+        *,
+        opp: PilotOpportunity,
+        mode: str,
+        blocks: Sequence[str],
+        detail: str,
+        now: float,
+    ) -> None:
+        reason_code, label_sk = classify_skip_reason(blocks, fallback=detail)
+        key = (opp.opportunity_id, reason_code)
+        if self._skip_dedup_sec > 0:
+            prev = self._last_skip_seen.get(key, 0.0)
+            if (now - prev) < self._skip_dedup_sec:
+                return
+        self._last_skip_seen[key] = now
+        if len(self._last_skip_seen) > 256:
+            cutoff = now - max(60.0, self._skip_dedup_sec * 2.0)
+            self._last_skip_seen = {k: v for k, v in self._last_skip_seen.items() if v >= cutoff}
+        roi = _finite_float_or_none(opp.extra.get("profit") if isinstance(opp.extra, Mapping) else None)
+        try:
+            self._engine.record_skip(
+                opportunity_key=opp.opportunity_id,
+                match_name=opp.resolved_match_name(),
+                sport=opp.sport,
+                market=opp.market,
+                roi_pct=roi,
+                mode=mode,
+                reason_code=reason_code,
+                reason_label_sk=label_sk,
+                detail=detail or ",".join(blocks),
+                skipped_at=now,
+            )
+        except Exception as exc:
+            log.debug("record_skip failed: %s", type(exc).__name__)
+
+    def process_batch(self, candidates: Sequence[Mapping[str, Any]], *, now_ts: float | None = None) -> PilotAttemptResult | None:
+        """Synchronously evaluate one batch of ``FortunaSK × NikeSK`` candidates (max 1 execution)."""
+        now = self._clock() if now_ts is None else float(now_ts)
+        try:
+            st = self._engine.get_status(now_ts=now)
+        except Exception as exc:
+            log.warning("PilotArbDispatcher get_status error: %s", type(exc).__name__)
+            return None
+        mode = str(st.get("mode") or "off")
+        if mode not in (PilotMode.DRY_RUN.value, PilotMode.LIVE.value):
+            return None
+
+        # Sort eligible/verified & highest ROI candidates first so we execute the best opportunity first.
+        parsed: list[tuple[tuple[int, float], PilotOpportunity]] = []
+        for raw in candidates:
+            opp = arb_opp_to_pilot_opportunity(raw, now_ts=now)
+            if opp is None:
+                continue
+            roi = _finite_float_or_none(opp.extra.get("profit")) or 0.0
+            prio = (1 if opp.identity_verified else 0, roi)
+            parsed.append((prio, opp))
+        parsed.sort(key=lambda item: item[0], reverse=True)
+
+        run_mode = "LIVE" if mode == PilotMode.LIVE.value else "DRY_RUN"
+        for _prio, opp in parsed:
+            if self._require_match_urls:
+                missing_urls = [lg.bookmaker for lg in opp.legs if not _safe_https_url(lg.match_url)]
+                if missing_urls:
+                    self._record_skip_dedup(
+                        opp=opp,
+                        mode=run_mode,
+                        blocks=("missing_match_url",),
+                        detail=f"Chýba match_url pre {', '.join(missing_urls)}",
+                        now=now,
+                    )
+                    continue
+
+            if self._attempt_cooldown_sec > 0 and self._last_attempt_finished_ts > 0:
+                rem = self._attempt_cooldown_sec - (now - self._last_attempt_finished_ts)
+                if rem > 0:
+                    self._record_skip_dedup(
+                        opp=opp,
+                        mode=run_mode,
+                        blocks=("cooldown_active",),
+                        detail=f"Cooldown {rem:.0f}s medzi pokusmi",
+                        now=now,
+                    )
+                    return None
+
+            res = self._engine.execute_opportunity(opp, now_ts=now)
+            if res.allowed:
+                self._last_attempt_finished_ts = self._clock()
+                log.info(
+                    "Pilot %s attempt %s finished: status=%s reason=%s",
+                    res.mode,
+                    res.attempt_id,
+                    res.status.value,
+                    res.reason,
+                )
+                return res
+
+            # Cleanly record why this FortunaSK x NikeSK candidate was skipped (never silent!)
+            self._record_skip_dedup(
+                opp=opp,
+                mode=run_mode,
+                blocks=res.blocks,
+                detail=res.reason,
+                now=now,
+            )
+            if any(b in ("cpu_psi_guard", "mem_guard", "single_flight_busy", "daily_cap_reached") for b in res.blocks):
+                return res
+        return None
+
+    def trigger_dry_run_for_opportunity(
+        self,
+        raw_opp: Mapping[str, Any],
+        *,
+        now_ts: float | None = None,
+    ) -> PilotAttemptResult:
+        """Run one explicit DRY-RUN through the exact same conversion + engine path."""
+        now = self._clock() if now_ts is None else float(now_ts)
+        opp = arb_opp_to_pilot_opportunity(raw_opp, now_ts=now)
+        if opp is None:
+            raise ValueError("Opportunity is not a 2-leg FortunaSK x NikeSK pair")
+        return self._engine.execute_opportunity(opp, now_ts=now)
+
+    def _worker_loop(self) -> None:
+        while True:
+            with self._cond:
+                while not self._has_work and not self._stop:
+                    self._cond.wait(timeout=2.0)
+                if self._stop:
+                    return
+                batch = list(self._pending)
+                self._pending = []
+                self._has_work = False
+                self._busy = True
+            try:
+                if batch:
+                    self.process_batch(batch)
+            except Exception as exc:
+                log.warning("PilotArbDispatcher worker error: %s: %s", type(exc).__name__, sanitize_pilot_text(str(exc)))
+            finally:
+                with self._lock:
+                    self._busy = False
+
+
+__all__ = [
+    "DEFER_BROKER_ERROR_CODES",
+    "PilotArbDispatcher",
+    "PilotDeferError",
+    "RemoteExecAuditSession",
+    "SKIP_REASON_LABELS_SK",
+    "UnixSocketBookmakerAdapter",
+    "UnixSocketExecAuditStore",
+    "UnixSocketExecClient",
+    "arb_opp_to_pilot_opportunity",
+    "classify_skip_reason",
+]

@@ -104,6 +104,7 @@ from .pilot_contracts import (
     sanitize_pilot_text,
     validate_pilot_bookmaker,
 )
+from .pilot_exec_bridge import PilotDeferError
 from .pilot_store import PilotStore
 from .policy import EventIdentity, ExecutionPolicy, LegQuote, bratislava_local_dt
 from .state_machine import ExecutionStateMachine
@@ -1639,7 +1640,7 @@ class PilotEngine:
         )
         self._safe_notify(
             "notify_anomaly_stop",
-            PilotAnomalyCode.OPERATOR_EMERGENCY_STOP.value,
+            PilotAnomalyCode.OPERATOR_EMERGENCY_STOP.value.upper(),
             clean_reason,
         )
         return status
@@ -1696,6 +1697,33 @@ class PilotEngine:
     # ------------------------------------------------------------------
     # Safe Bridge Invocations (Never crash core safety latches)
     # ------------------------------------------------------------------
+
+    def record_skip(self, **kwargs: Any) -> dict[str, Any]:
+        """Persist a bounded FortunaSK × NikeSK candidate skip diagnostic."""
+        return self.store.record_skip(**kwargs)
+
+    def _refresh_session_from_prepare_meta(self, bookmaker: str, prep: PilotPrepareResult, now: float) -> None:
+        meta = prep.metadata if isinstance(prep.metadata, Mapping) else None
+        raw_sh = meta.get("session_health") if meta is not None else None
+        if not isinstance(raw_sh, Mapping):
+            return
+        if raw_sh.get("logged_in") is not True or raw_sh.get("healthy") is False:
+            return
+        try:
+            self.store.update_session_state(
+                bookmaker,
+                {
+                    "status": "logged_in",
+                    "logged_in": True,
+                    "healthy": True,
+                    "balance_minor": raw_sh.get("balance_minor"),
+                    "last_checked_at": now,
+                    "detail": str(raw_sh.get("detail") or "prepare_leg_verified"),
+                },
+                now_ts=now,
+            )
+        except Exception:
+            pass
 
     def _safe_notify(self, method: str, *args: Any, **kwargs: Any) -> None:
         fn = getattr(self.telegram, method, None)
@@ -1807,6 +1835,8 @@ class PilotEngine:
                 return (False, PilotAnomalyCode.UNHANDLED_EXCEPTION, bm, f"Missing adapter for {bm}", balances)
             try:
                 health = adapter.check_session_health()
+            except PilotDeferError:
+                raise
             except PilotAdapterAnomalyError as exc:
                 self._persist_dropped_session(bm, exc.anomaly_code, exc.detail, now)
                 return (False, exc.anomaly_code, bm, exc.detail, balances)
@@ -2026,7 +2056,20 @@ class PilotEngine:
 
         # 3. Live preflight session health & known balance pre-check before reserving slot
         if not is_dry_run and self.check_session_before_live:
-            ok_sess, sess_anom, sess_bm, sess_msg, live_balances = self._preflight_live_sessions(now)
+            try:
+                ok_sess, sess_anom, sess_bm, sess_msg, live_balances = self._preflight_live_sessions(now)
+            except PilotDeferError as exc:
+                return PilotAttemptResult(
+                    attempt_id="",
+                    execution_id="",
+                    mode="LIVE",
+                    status=PilotAttemptStatus.ABORTED,
+                    execution_state=None,
+                    allowed=False,
+                    blocks=(exc.code,),
+                    halt_triggered=False,
+                    reason=exc.detail or exc.code,
+                )
             if not ok_sess:
                 self._trigger_halt(
                     code=sess_anom,
@@ -2102,7 +2145,33 @@ class PilotEngine:
                 audit_dir=None,
             )
         try:
-            audit = self.audit_store.start_attempt(attempt_id=attempt_id, started_at=now)
+            try:
+                audit = self.audit_store.start_attempt(attempt_id=attempt_id, started_at=now, dry_run=is_dry_run)
+            except TypeError:
+                audit = self.audit_store.start_attempt(attempt_id=attempt_id, started_at=now)
+        except PilotDeferError as exc:
+            self.store.finalize_attempt(
+                attempt_id,
+                status=PilotAttemptStatus.ABORTED,
+                execution_state=None,
+                finished_at=now,
+                counts_toward_daily_cap=False,
+                anomaly_code=PilotAnomalyCode.NONE,
+                halt_triggered=False,
+                reason=exc.detail or exc.code,
+            )
+            return PilotAttemptResult(
+                attempt_id=attempt_id,
+                execution_id=execution_id,
+                mode=run_mode,
+                status=PilotAttemptStatus.ABORTED,
+                execution_state=None,
+                allowed=False,
+                blocks=(exc.code,),
+                halt_triggered=False,
+                reason=exc.detail or exc.code,
+                audit_dir=None,
+            )
         except Exception as exc:
             self.store.finalize_attempt(
                 attempt_id,
@@ -2375,7 +2444,7 @@ class PilotEngine:
                     requested_at=clock_now,
                     match_url=leg1_in.match_url,
                     match_name=match_name,
-                    market=opportunity.market,
+                    market=leg1_in.market_name or opportunity.market,
                     selection=leg1_in.selection_name or leg1_in.outcome,
                     outcome=leg1_in.outcome,
                     fixture=leg1_in.fixture,
@@ -2386,6 +2455,7 @@ class PilotEngine:
                 audit=audit,
             )
             clock_now = max(clock_now, prep1.observed_at)
+            self._refresh_session_from_prepare_meta(PILOT_LEG1_BOOKMAKER, prep1, clock_now)
             leg1_obs_odds = prep1.live_odds
             if prep1.storno_available is not None:
                 leg1_storno_activated = prep1.storno_available
@@ -2575,7 +2645,7 @@ class PilotEngine:
                         armed_token=None,
                         match_url=leg1_in.match_url,
                         match_name=match_name,
-                        market=opportunity.market,
+                        market=leg1_in.market_name or opportunity.market,
                         selection=leg1_in.selection_name or leg1_in.outcome,
                         outcome=leg1_in.outcome,
                         fixture=leg1_in.fixture,
@@ -2620,7 +2690,7 @@ class PilotEngine:
                             requested_at=clock_now,
                             match_url=leg2_in.match_url,
                             match_name=match_name,
-                            market=opportunity.market,
+                            market=leg2_in.market_name or opportunity.market,
                             selection=leg2_in.selection_name or leg2_in.outcome,
                             outcome=leg2_in.outcome,
                             fixture=leg2_in.fixture,
@@ -2631,6 +2701,7 @@ class PilotEngine:
                         audit=audit,
                     )
                     clock_now = max(clock_now, prep2_dry.observed_at)
+                    self._refresh_session_from_prepare_meta(PILOT_LEG2_BOOKMAKER, prep2_dry, clock_now)
                     leg2_obs_odds = prep2_dry.live_odds
                     if prep2_dry.anomaly_code in CRITICAL_HALT_ANOMALIES:
                         final_anomaly = prep2_dry.anomaly_code
@@ -2669,7 +2740,7 @@ class PilotEngine:
                                 armed_token=None,
                                 match_url=leg2_in.match_url,
                                 match_name=match_name,
-                                market=opportunity.market,
+                                market=leg2_in.market_name or opportunity.market,
                                 selection=leg2_in.selection_name or leg2_in.outcome,
                                 outcome=leg2_in.outcome,
                                 fixture=leg2_in.fixture,
@@ -3184,7 +3255,7 @@ class PilotEngine:
                             requested_at=clock_now,
                             match_url=leg2_in.match_url,
                             match_name=match_name,
-                            market=opportunity.market,
+                            market=leg2_in.market_name or opportunity.market,
                             selection=leg2_in.selection_name or leg2_in.outcome,
                             outcome=leg2_in.outcome,
                             fixture=leg2_in.fixture,
@@ -3330,7 +3401,7 @@ class PilotEngine:
                                                 requested_at=clock_now,
                                                 match_url=leg2_in.match_url,
                                                 match_name=match_name,
-                                                market=opportunity.market,
+                                                market=leg2_in.market_name or opportunity.market,
                                                 selection=leg2_in.selection_name or leg2_in.outcome,
                                                 outcome=leg2_in.outcome,
                                                 fixture=leg2_in.fixture,
@@ -4125,6 +4196,39 @@ class PilotEngine:
             )
 
         except Exception as exc:  # noqa: BLE001 — fail-closed immediate circuit-breaker STOP latch
+            if isinstance(exc, PilotDeferError) and not (leg1_submit_dispatched or leg1_ticket_id is not None):
+                defer_reason = exc.detail or exc.code
+                if sm is not None and not sm.is_terminal:
+                    try:
+                        sm.abort(next_cmd("abort_on_defer"), clock_now, reason=defer_reason)
+                    except Exception:
+                        pass
+                return self._finish(
+                    attempt_id=attempt_id,
+                    execution_id=execution_id,
+                    run_mode=run_mode,
+                    status=PilotAttemptStatus.ABORTED,
+                    sm=sm,
+                    allowed=False,
+                    gate=gate,
+                    counts_for_daily=False,
+                    finished_ts=clock_now,
+                    write_summary=_write_final_summary,
+                    leg1_ticket_id=None,
+                    leg2_ticket_id=None,
+                    leg1_acc_cents=None,
+                    leg2_acc_cents=None,
+                    leg1_acc_odds=None,
+                    leg2_acc_odds=None,
+                    guaranteed_net_cents=None,
+                    storno_triggered=False,
+                    storno_confirmed=False,
+                    anomaly=PilotAnomalyCode.NONE,
+                    halt_triggered=False,
+                    reason=defer_reason,
+                    audit_dir=str(audit.attempt_dir),
+                    extra_blocks=(exc.code,),
+                )
             if isinstance(exc, PilotAdapterAnomalyError):
                 final_anomaly = exc.anomaly_code
                 err_bm = exc.bookmaker
@@ -4303,6 +4407,11 @@ class PilotEngine:
                 reason=final_reason,
                 audit_dir=str(audit.attempt_dir),
             )
+        finally:
+            try:
+                audit.close()
+            except Exception:
+                pass
 
     def _handle_storno_result(
         self,
@@ -4457,6 +4566,7 @@ class PilotEngine:
         halt_triggered: bool,
         reason: str,
         audit_dir: str,
+        extra_blocks: tuple[str, ...] = (),
     ) -> PilotAttemptResult:
         tot_cents: int | None = None
         if leg1_acc_cents is not None and leg2_acc_cents is not None:
@@ -4510,7 +4620,7 @@ class PilotEngine:
             status=status,
             execution_state=sm.state if sm is not None else None,
             allowed=allowed,
-            blocks=gate.blocks,
+            blocks=tuple(dict.fromkeys((*gate.blocks, *extra_blocks))),
             unverified_pilot_override=gate.unverified_pilot_override,
             unverified_override_reasons=gate.unverified_override_reasons,
             leg1_ticket_id=leg1_ticket_id,

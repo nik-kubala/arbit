@@ -1,0 +1,65 @@
+[Unit]
+Description=Surebet Phase B Isolated Execution Broker (surebet-exec only, double-locked PHASE_B_LIVE_EXECUTION=0 default, Guard-bound)
+Requires=surebet-phase-b-exec-broker.socket
+After=surebet-phase-b-exec-broker.socket surebet-server-collection-guard.service
+BindsTo=surebet-server-collection-guard.service
+
+[Service]
+Type=simple
+Slice=surebet-phase-b.slice
+User=surebet-exec
+Group=surebet-exec
+WorkingDirectory=/var/lib/surebet-phase-b
+Environment=PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONPATH=/opt/surebet-phase-b/current
+Environment=HOME=/var/lib/surebet-phase-b/tmp
+Environment=XDG_CONFIG_HOME=/var/lib/surebet-phase-b/tmp/.config
+Environment=XDG_CACHE_HOME=/var/lib/surebet-phase-b/tmp/.cache
+Environment=PHASE_B_LIVE_EXECUTION=0
+Environment=SUREBET_PHASE_B_ALLOW_DIRECT=0
+Environment=PREFILL_PROXY_FAIL_CLOSED=1
+Environment=PREFILL_PROXY_RELAY_HOST=127.0.0.1
+Environment=PHASE_B_RO_PROFILES_DIR=/var/lib/surebet-phase-b/profiles
+Environment=PHASE_B_RO_PROXY_CONFIG=/etc/surebet-phase-b/proxy.json
+Environment=PHASE_B_RO_LOCK_FILE=/var/lib/surebet-phase-b/locks/phaseb-ro-probe.lock
+Environment=PHASE_B_RO_CPU_PSI_MAX_AVG10=35.0
+Environment=PHASE_B_RO_MEM_MIN_GIB=11
+ExecStart=/usr/bin/python3 -B /opt/surebet-phase-b/current/deploy/phase-b/pilot-broker/phaseb-exec-broker --audit-dir /var/lib/surebet-phase-b/audit --profiles-dir /var/lib/surebet-phase-b/profiles --proxy-config /etc/surebet-phase-b/proxy.json --lock-file /var/lib/surebet-phase-b/locks/phaseb-ro-probe.lock --allowed-users surebet-server,root
+Restart=no
+TimeoutStopSec=15s
+KillSignal=SIGTERM
+MemoryAccounting=yes
+MemoryHigh=3072M
+MemoryMax=3584M
+MemorySwapMax=0
+CPUAccounting=yes
+CPUWeight=10
+IOWeight=10
+Nice=10
+TasksMax=256
+OOMPolicy=kill
+OOMScoreAdjust=500
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+ReadOnlyPaths=/etc/surebet-phase-b /opt/surebet-phase-b
+ReadWritePaths=/var/lib/surebet-phase-b/profiles /var/lib/surebet-phase-b/locks /var/lib/surebet-phase-b/tmp -/var/lib/surebet-phase-b/audit
+InaccessiblePaths=/var/lib/surebet-server /etc/surebet-server /run/surebet-server /opt/surebet-server -/var/lib/surebet-phase-b/vnc -/var/lib/surebet-phase-b/x11
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=200

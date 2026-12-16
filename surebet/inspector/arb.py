@@ -2075,8 +2075,24 @@ class ArbSearch:
         self._seq = 0
         self._saved_run = 0.0
         self._state_rev = None
+        self.pilot_dispatcher = None
         self.lanes: dict[str, Lane] = {}
         self._sync(self.profiles.snapshot(), self._clock())
+
+    def _notify_pilot_dispatcher(self) -> None:
+        """Ne-blokujúco odovzdá aktuálne príležitosti dráhy A mikro-pilot dispečeru (mimo _lock)."""
+        disp = getattr(self, "pilot_dispatcher", None)
+        if disp is None:
+            return
+        try:
+            with self._lock:
+                lane = self.lanes.get("A")
+                if lane is None or not self.running:
+                    return
+                opps = list(lane.view(self.running, history_ctx={}))
+            disp.notify_opportunities(opps)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Pilot dispatcher notify zlyhal: %s", type(exc).__name__)
 
     def _alert(self, key: str, episode=None) -> None:
         """Telegram pre aktuálne preverené PREMATCH kurzy. Volá sa VÝLUČNE mimo
@@ -2381,6 +2397,7 @@ class ArbSearch:
                     self._wake.set()
         if _alert_key is not None:
             self._alert(_alert_key, episode=_alert_episode)
+            self._notify_pilot_dispatcher()
 
     @property
     def runs(self) -> int:
@@ -3011,6 +3028,7 @@ class ArbSearch:
             self.compare.processed(lane.key, inp, summary, metrics, active, comp.counts, run_id)
         if lane.key == "A":
             self._route_tipsport_review(comp, inp)
+            self._notify_pilot_dispatcher()
         return check, summary, metrics
 
     def run_once(self) -> float:

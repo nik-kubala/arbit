@@ -889,6 +889,32 @@ def _normalize_session_snapshot(bookmaker: str, raw: Any) -> dict[str, Any]:
     return base
 
 
+def _sanitize_skip_entry(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, Mapping):
+        return None
+    ts = _parse_timestamp(raw.get("skipped_at"))
+    if ts is None:
+        return None
+    roi_raw = raw.get("roi_pct")
+    roi_val = (
+        round(float(roi_raw), 2)
+        if isinstance(roi_raw, (int, float)) and not isinstance(roi_raw, bool) and math.isfinite(float(roi_raw))
+        else None
+    )
+    return {
+        "skipped_at": ts,
+        "opportunity_key": _redact_text(str(raw.get("opportunity_key") or ""))[:160],
+        "match": _redact_text(str(raw.get("match") or raw.get("match_name") or ""))[:160],
+        "sport": _redact_text(str(raw.get("sport") or ""))[:64],
+        "market": _redact_text(str(raw.get("market") or ""))[:96],
+        "roi_pct": roi_val,
+        "mode": "LIVE" if str(raw.get("mode") or "").upper() == "LIVE" else "DRY_RUN",
+        "reason_code": _redact_text(str(raw.get("reason_code") or "other")).strip().lower()[:64] or "other",
+        "reason_label_sk": _redact_text(str(raw.get("reason_label_sk") or raw.get("reason_code") or ""))[:160],
+        "detail": _redact_text(str(raw.get("detail") or ""))[:240],
+    }
+
+
 def _normalize_status_response(
     raw: Mapping[str, Any],
     *,
@@ -1021,6 +1047,16 @@ def _normalize_status_response(
         opt_val = raw.get(opt_int_key)
         if isinstance(opt_val, int) and not isinstance(opt_val, bool) and opt_val >= 0:
             out[opt_int_key] = opt_val
+    raw_skips = raw.get("recent_skips")
+    clean_skips: list[dict[str, Any]] = []
+    if isinstance(raw_skips, list):
+        for entry in raw_skips[:10]:
+            norm_s = _sanitize_skip_entry(entry)
+            if norm_s is not None:
+                clean_skips.append(norm_s)
+    last_skip = _sanitize_skip_entry(raw.get("last_skip")) if raw.get("last_skip") is not None else (clean_skips[0] if clean_skips else None)
+    out["last_skip"] = last_skip
+    out["recent_skips"] = clean_skips
     return out
 
 
@@ -1941,6 +1977,7 @@ def register_pilot_routes(
     audit_reader: Any = None,
     audit_root: str | os.PathLike[str] | None = None,
     telegram_notifier: Any = None,
+    exec_client: Any = None,
     session_max_age_sec: float = DEFAULT_SESSION_CHECK_MAX_AGE_SEC,
     clock: Callable[[], float] = time.time,
 ) -> None:
@@ -1961,6 +1998,34 @@ def register_pilot_routes(
     session_lock = threading.Lock()
     vnc_cache_lock = threading.Lock()
     active_vnc_cache: dict[str, dict[str, Any]] = {}
+    exec_health_cache: dict[str, Any] = {"ts": 0.0, "data": None}
+
+    def _get_exec_broker_health() -> dict[str, Any] | None:
+        if exec_client is None:
+            return None
+        now_m = time.monotonic()
+        cached = exec_health_cache.get("data")
+        if cached is not None and (now_m - float(exec_health_cache.get("ts", 0.0))) < 4.0:
+            return cached
+        fn = getattr(exec_client, "health", None)
+        if not callable(fn):
+            return None
+        try:
+            res = fn(timeout_sec=1.0)
+            if isinstance(res, Mapping):
+                snap = {
+                    "ok": bool(res.get("ok")),
+                    "exec_broker_live_allowed": bool(res.get("exec_broker_live_allowed")),
+                }
+                exec_health_cache["ts"] = now_m
+                exec_health_cache["data"] = snap
+                return snap
+        except Exception:
+            pass
+        snap = {"ok": False, "exec_broker_live_allowed": False}
+        exec_health_cache["ts"] = now_m
+        exec_health_cache["data"] = snap
+        return snap
 
     def _service_handles_telegram() -> bool:
         """Return True iff `pilot_service` itself dispatches urgent Telegram STOP alerts."""
@@ -2070,6 +2135,21 @@ def register_pilot_routes(
                     cached_started = cached.get("started_at")
                     if cur_started is None or cached_started is None or abs(float(cur_started) - float(cached_started)) <= 1.0:
                         sess["vnc"] = copy.deepcopy(cached)
+        eb_health = _get_exec_broker_health()
+        if eb_health is not None:
+            status["exec_broker_configured"] = True
+            status["exec_broker_ok"] = bool(eb_health.get("ok"))
+            status["exec_broker_live_allowed"] = bool(eb_health.get("exec_broker_live_allowed"))
+            if not status["exec_broker_ok"]:
+                if "exec_broker_unavailable" not in status["enable_live_blockers"]:
+                    status["enable_live_blockers"].append("exec_broker_unavailable")
+                status["can_enable_live"] = False
+            elif not status["exec_broker_live_allowed"]:
+                if "exec_broker_live_disabled" not in status["enable_live_blockers"]:
+                    status["enable_live_blockers"].append("exec_broker_live_disabled")
+                status["can_enable_live"] = False
+        else:
+            status["exec_broker_configured"] = False
         return status
 
     def _read_status() -> dict[str, Any]:

@@ -395,13 +395,13 @@ class ExecutionJournal:
         self._is_memory = self.db_path == ":memory:" or self.db_path.startswith("file::memory:")
         if not self._is_memory:
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(self.db_path, isolation_level=None, timeout=5.0)
+        self._conn = sqlite3.connect(self.db_path, isolation_level=None, timeout=15.0, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._init_db()
 
     def _init_db(self) -> None:
         self._conn.execute("PRAGMA foreign_keys = ON")
-        self._conn.execute("PRAGMA busy_timeout = 5000")
+        self._conn.execute("PRAGMA busy_timeout = 15000")
         if not self._is_memory:
             mode = self._conn.execute("PRAGMA journal_mode = WAL").fetchone()[0]
             if str(mode).lower() != "wal":

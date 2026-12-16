@@ -13,6 +13,7 @@ Hard safety lock on boot (R21 lock #4):
 from __future__ import annotations
 
 import json
+import math
 import os
 import sqlite3
 import stat
@@ -146,8 +147,22 @@ _PILOT_DDL: tuple[str, ...] = (
         recorded_at REAL NOT NULL,
         details_json TEXT NOT NULL CHECK (json_valid(details_json))
     ) STRICT""",
+    """CREATE TABLE IF NOT EXISTS pilot_skips (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        skipped_at REAL NOT NULL,
+        opportunity_key TEXT NOT NULL,
+        match_name TEXT NOT NULL,
+        sport TEXT NOT NULL,
+        market TEXT NOT NULL,
+        roi_pct REAL,
+        mode TEXT NOT NULL,
+        reason_code TEXT NOT NULL,
+        reason_label_sk TEXT NOT NULL,
+        detail TEXT NOT NULL
+    ) STRICT""",
     "CREATE INDEX IF NOT EXISTS idx_pilot_attempts_started ON pilot_attempts(started_at, mode, counts_toward_daily_cap)",
     "CREATE INDEX IF NOT EXISTS idx_pilot_attempts_status ON pilot_attempts(status)",
+    "CREATE INDEX IF NOT EXISTS idx_pilot_skips_at ON pilot_skips(skipped_at DESC, seq DESC)",
     """CREATE TRIGGER IF NOT EXISTS pilot_config_events_no_update
        BEFORE UPDATE ON pilot_config_events
        BEGIN SELECT RAISE(ABORT, 'pilot_config_events is append-only'); END""",
@@ -239,7 +254,7 @@ class PilotStore:
         self._conn = sqlite3.connect(
             self.db_path,
             isolation_level=None,
-            timeout=5.0,
+            timeout=15.0,
             check_same_thread=False,
         )
         self._conn.row_factory = sqlite3.Row
@@ -254,7 +269,7 @@ class PilotStore:
     def _init_db(self, *, reset_live_on_boot: bool) -> None:
         with self._lock:
             self._conn.execute("PRAGMA foreign_keys = ON")
-            self._conn.execute("PRAGMA busy_timeout = 5000")
+            self._conn.execute("PRAGMA busy_timeout = 15000")
             if not self._is_memory:
                 mode = str(self._conn.execute("PRAGMA journal_mode = WAL").fetchone()[0]).lower()
                 if mode != "wal":
@@ -510,6 +525,7 @@ class PilotStore:
             if recent_audit_count is None:
                 recent_audit_count = int(self._conn.execute("SELECT COUNT(*) FROM pilot_attempts").fetchone()[0])
 
+            recent_skips = self._read_recent_skips_tx(limit=10)
             return {
                 "schema": PILOT_STATUS_SCHEMA,
                 "now": now,
@@ -541,6 +557,8 @@ class PilotStore:
                 "vnc_active_bookmaker": vnc_active_bm,
                 "sessions": {bm: sessions[bm].to_api_dict() for bm in PILOT_BOOKMAKERS},
                 "recent_audit_count": int(recent_audit_count),
+                "last_skip": recent_skips[0] if recent_skips else None,
+                "recent_skips": recent_skips,
             }
 
     # ------------------------------------------------------------------
@@ -1332,6 +1350,107 @@ class PilotStore:
                 "SELECT * FROM pilot_attempts WHERE attempt_id = ?", (attempt_id,)
             ).fetchone()
             return dict(row) if row is not None else None
+
+    def _read_recent_skips_tx(self, *, limit: int = 10) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT skipped_at, opportunity_key, match_name, sport, market, roi_pct, mode, "
+            "reason_code, reason_label_sk, detail FROM pilot_skips "
+            "ORDER BY skipped_at DESC, seq DESC LIMIT ?",
+            (max(1, min(int(limit), 20)),),
+        ).fetchall()
+        return [
+            {
+                "skipped_at": float(r["skipped_at"]),
+                "opportunity_key": str(r["opportunity_key"]),
+                "match": str(r["match_name"]),
+                "sport": str(r["sport"]),
+                "market": str(r["market"]),
+                "roi_pct": float(r["roi_pct"]) if r["roi_pct"] is not None else None,
+                "mode": str(r["mode"]),
+                "reason_code": str(r["reason_code"]),
+                "reason_label_sk": str(r["reason_label_sk"]),
+                "detail": str(r["detail"]),
+            }
+            for r in rows
+        ]
+
+    def record_skip(
+        self,
+        *,
+        opportunity_key: str,
+        match_name: str,
+        sport: str = "",
+        market: str = "",
+        roi_pct: float | None = None,
+        mode: str = "DRY_RUN",
+        reason_code: str = "other",
+        reason_label_sk: str = "",
+        detail: str = "",
+        skipped_at: float | None = None,
+        max_rows: int = 10,
+    ) -> dict[str, Any]:
+        """Record a bounded FortunaSK × NikeSK candidate skip diagnostic (keeps latest 10)."""
+        with self._lock:
+            now = self._now(skipped_at)
+            clean_key = sanitize_pilot_text(str(opportunity_key or ""))[:160]
+            clean_match = sanitize_pilot_text(str(match_name or ""))[:160]
+            clean_sport = sanitize_pilot_text(str(sport or ""))[:64]
+            clean_market = sanitize_pilot_text(str(market or ""))[:96]
+            clean_mode = "LIVE" if str(mode).upper() == "LIVE" else "DRY_RUN"
+            clean_code = sanitize_pilot_text(str(reason_code or "other")).strip().lower()[:64] or "other"
+            clean_label = sanitize_pilot_text(str(reason_label_sk or clean_code))[:160]
+            clean_detail = sanitize_pilot_text(str(detail or ""))[:240]
+            roi_val: float | None = None
+            if isinstance(roi_pct, (int, float)) and not isinstance(roi_pct, bool) and math.isfinite(float(roi_pct)):
+                roi_val = round(float(roi_pct), 2)
+            keep = max(1, min(int(max_rows), 50))
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute(
+                    "INSERT INTO pilot_skips("
+                    "skipped_at, opportunity_key, match_name, sport, market, roi_pct, mode, "
+                    "reason_code, reason_label_sk, detail"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        now,
+                        clean_key,
+                        clean_match,
+                        clean_sport,
+                        clean_market,
+                        roi_val,
+                        clean_mode,
+                        clean_code,
+                        clean_label,
+                        clean_detail,
+                    ),
+                )
+                self._conn.execute(
+                    "DELETE FROM pilot_skips WHERE seq NOT IN ("
+                    "SELECT seq FROM pilot_skips ORDER BY skipped_at DESC, seq DESC LIMIT ?"
+                    ")",
+                    (keep,),
+                )
+                self._conn.execute("COMMIT")
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
+            return {
+                "skipped_at": now,
+                "opportunity_key": clean_key,
+                "match": clean_match,
+                "sport": clean_sport,
+                "market": clean_market,
+                "roi_pct": roi_val,
+                "mode": clean_mode,
+                "reason_code": clean_code,
+                "reason_label_sk": clean_label,
+                "detail": clean_detail,
+            }
+
+    def get_recent_skips(self, *, limit: int = 10) -> list[dict[str, Any]]:
+        with self._lock:
+            return self._read_recent_skips_tx(limit=limit)
 
     def list_attempts(self, *, limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
         with self._lock:
