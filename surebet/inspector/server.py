@@ -26,7 +26,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import threading
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlparse, urlsplit
 from .. import match_profiles
 from . import bandwidth
 from .arb import ArbSearch
@@ -304,11 +304,19 @@ class RouteRegistry:
     def __init__(self) -> None:
         self._get: dict[str, Any] = {}
         self._post: dict[str, tuple[Any, bool, int, Any]] = {}
+        self._get_prefixes: list[tuple[str, Any]] = []
+        self._post_prefixes: list[tuple[str, Any, bool, int, Any]] = []
 
     def add_get(self, path: str, handler) -> None:
         if not path.startswith("/api/"):
             raise ValueError(f"cesta musí začínať na /api/: {path!r}")
         self._get[path] = handler
+
+    def add_get_prefix(self, prefix: str, handler) -> None:
+        if not prefix.startswith("/api/") or not prefix.endswith("/"):
+            raise ValueError(f"prefix musí začínať na /api/ a končiť na /: {prefix!r}")
+        self._get_prefixes = [(p, h) for p, h in self._get_prefixes if p != prefix]
+        self._get_prefixes.append((prefix, handler))
 
     def add_post(self, path: str, handler, *, raw_body: bool = False,
                  max_bytes: int = MAX_PLUGIN_POST_BYTES, preflight=None) -> None:
@@ -316,14 +324,44 @@ class RouteRegistry:
             raise ValueError(f"cesta musí začínať na /api/: {path!r}")
         self._post[path] = (handler, bool(raw_body), max_bytes, preflight)
 
-    def get_handler(self, path: str):
-        return self._get.get(path)
+    def add_post_prefix(self, prefix: str, handler, *, raw_body: bool = False,
+                        max_bytes: int = MAX_PLUGIN_POST_BYTES, preflight=None) -> None:
+        if not prefix.startswith("/api/") or not prefix.endswith("/"):
+            raise ValueError(f"prefix musí začínať na /api/ a končiť na /: {prefix!r}")
+        self._post_prefixes = [item for item in self._post_prefixes if item[0] != prefix]
+        self._post_prefixes.append((prefix, handler, bool(raw_body), max_bytes, preflight))
 
-    def post_handler(self, path: str):
-        return self._post.get(path)
+    def get_handler(self, path: str, *, raw_query: str = ""):
+        fn = self._get.get(path)
+        if fn is not None:
+            return fn
+        for prefix, handler in self._get_prefixes:
+            if path.startswith(prefix):
+                return lambda q, headers, _h=handler, _p=path, _rq=raw_query: _h(_p, _rq, q, headers)
+        return None
+
+    def post_handler(self, path: str, *, raw_query: str = ""):
+        entry = self._post.get(path)
+        if entry is not None:
+            return entry
+        for prefix, handler, is_raw, max_bytes, preflight in self._post_prefixes:
+            if path.startswith(prefix):
+                wrapped_fn = (
+                    lambda body, q, headers, _h=handler, _p=path, _rq=raw_query: _h(_p, _rq, body, q, headers)
+                )
+                wrapped_pre = (
+                    (lambda q, headers, _pf=preflight, _p=path, _rq=raw_query: _pf(_p, _rq, q, headers))
+                    if preflight is not None
+                    else None
+                )
+                return (wrapped_fn, is_raw, max_bytes, wrapped_pre)
+        return None
 
     def paths(self) -> dict[str, list[str]]:
-        return {"GET": sorted(self._get), "POST": sorted(self._post)}
+        return {
+            "GET": sorted([*self._get, *(f"{p}*" for p, _ in self._get_prefixes)]),
+            "POST": sorted([*self._post, *(f"{p}*" for p, *_ in self._post_prefixes)]),
+        }
 
 
 def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8790,
@@ -489,7 +527,7 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
         def do_GET(self):
             if not self._host_ok():
                 return self._json(403, {"error": "host"})
-            url = urlparse(self.path)
+            url = urlsplit(self.path)
             q = {k: v[0] for k, v in parse_qs(url.query).items()}
             path = url.path
             if path in FILES:
@@ -890,7 +928,7 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
             if path == "/api/stream":
                 return self._stream(q)
             if routes is not None:
-                fn = routes.get_handler(path)
+                fn = routes.get_handler(path, raw_query=url.query)
                 if fn is not None:
                     return self._reply_plugin(fn(q, self.headers))
             return self._json(404, {"error": "not_found"})
@@ -901,17 +939,26 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
             if not self._host_ok() or (origin is not None and urlparse(origin).netloc != host):
                 self.close_connection = True
                 return self._json(403, {"error": "origin"})
-            url = urlparse(self.path)
+            url = urlsplit(self.path)
             path = url.path
             if path == "/api/bettracker/v2/command" and url.query:
                 self.close_connection = True
                 return self._json(400, {"error": "invalid_request"})
             q = {k: v[0] for k, v in parse_qs(url.query).items()}
-            try:
-                length = int(self.headers.get("Content-Length") or 0)
-            except ValueError:
-                self.close_connection = True
-                return self._json(400, {"error": "size"})
+            cl_headers = self.headers.get_all("Content-Length", [])
+            cl_invalid = False
+            if len(cl_headers) > 1:
+                cl_invalid = True
+                length = 0
+            elif len(cl_headers) == 1:
+                raw_cl = cl_headers[0].strip()
+                if not re.fullmatch(r"[0-9]{1,12}", raw_cl):
+                    cl_invalid = True
+                    length = 0
+                else:
+                    length = int(raw_cl)
+            else:
+                length = 0
             if path in ("/api/prefill/telemetry", "/api/arb/prep/start", "/api/arb/prep/finish"):
                 # Povinný rovnaký Origin, žiadne query parametre, strop 8 KiB a striktný JSON.
                 if origin is None or urlparse(origin).netloc != host:
@@ -920,6 +967,9 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
                 if url.query:
                     self.close_connection = True
                     return self._json(400, {"ok": False, "error": "parameters"})
+                if cl_invalid:
+                    self.close_connection = True
+                    return self._json(400, {"ok": False, "error": "size"})
                 if length < 0 or length > MAX_TELEMETRY_POST_BYTES:
                     self.close_connection = True
                     return self._json(413, {"ok": False, "error": "size"})
@@ -980,6 +1030,9 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
                 if url.query:
                     self.close_connection = True
                     return self._json(400, {"error": "parameters"})
+                if cl_invalid:
+                    self.close_connection = True
+                    return self._json(400, {"error": "size"})
                 if length < 0 or length > MAX_FEEDBACK_POST_BYTES:
                     self.close_connection = True
                     return self._json(413, {"error": "size"})
@@ -1007,12 +1060,15 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
                     return self._json(503, {"error": "feedback_unavailable"})
                 return self._json(200, {"ok": True, "feedback": row})
             if routes is not None:
-                entry = routes.post_handler(path)
+                entry = routes.post_handler(path, raw_query=url.query)
                 if entry is not None:
                     fn, is_raw, max_bytes, preflight = entry
                     if preflight is not None and (failure := preflight(q, self.headers)) is not None:
                         self.close_connection = True
                         return self._reply_plugin(failure)
+                    if cl_invalid:
+                        self.close_connection = True
+                        return self._json(400, {"error": "size"})
                     if length < 0 or length > max_bytes:
                         self.close_connection = True
                         return self._json(413, {"error": "size"})
@@ -1024,6 +1080,9 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
                     except ValueError:
                         return self._json(400, {"error": "json"})
                     return self._reply_plugin(fn(payload, q, self.headers))
+            if cl_invalid:
+                self.close_connection = True
+                return self._json(400, {"error": "size"})
             try:
                 body = json.loads(self.rfile.read(length) or b"{}") if length else {}
             except ValueError:

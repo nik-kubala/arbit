@@ -1,0 +1,2131 @@
+"""Real-time BetTracker v2 ledger bridge for the R21 micro-pilot engine.
+
+Records micro-pilot executions directly into the authoritative BetTracker v2
+SQLite STRICT ledger (`surebet.inspector.redesign.bettracker_store.Ledger` /
+`surebet.inspector.bettracker.Coordinator`) WITHOUT duplicating storage and
+WITHOUT weakening any BetTracker v2 conservation or schema invariants:
+
+- Leg 1 (`FortunaSK`) placed/open: stock `Ledger.apply('owner', record_external)`
+  (`submission='accepted'`, `result='open'`, exact integer cents & canonical odds)
+  + non-financial `pilot_meta` audit event carrying `unverified_pilot_override`
+  and `audit_attempt_id`.
+- Complete 2-leg arb (`NikeSK` Leg 2 placed): stock `record_external` linked to
+  Leg 1 via `parent=leg1_op_id` + non-financial `pilot_arb_complete` audit event
+  carrying both Ticket IDs, total stake, and exact guaranteed net profit cents.
+- Storno CONFIRMED (dual-proof verified): strict defense-in-depth dual-proof
+  validation (provider `cancellation_ref` + distinct independent
+  `ledger_refund_ref`, exact full stake match, NEVER balance-delta-only), then
+  stock `decision(result='cancelled')` + `credit(gross=stake, fee=0)` ->
+  `tickets.result='cancelled'`, `operations.state='fully_refunded'`, `pnl=0`.
+- Submit UNCERTAIN (Leg 1 or Leg 2): stock `record_external(submission='unknown')`
+  with `upper_minor=stake_cents` -> `tickets.submission='unknown'`,
+  `holds(kind='unknown_upper')`, unresolved `reviews(reason='unknown')`,
+  `operations.state='submission_unknown'`.
+- Storno FAILED/UNCERTAIN or post-accept NEEDS_MANUAL: keeps Leg 1 accepted open
+  exposure untouched (`open_cost=stake_cents`), writes an idempotent
+  `pilot_needs_manual` audit event + `reviews(reason='recovery_required', due_us=...)`
+  under `Ledger.locked(write=True)` (mirroring `bettracker_statements.py`) and
+  runs `bettracker_journal.derive()` + `bettracker_journal.verify(db)` ->
+  `operations.state='recovery_required'` (surfaces immediately as `critical` in
+  Action Center with `auto_retry_allowed=False` and blocks premature P/L).
+
+Pure Python stdlib + existing BetTracker v2 modules. 100% offline.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import re
+import unicodedata
+import uuid
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal, InvalidOperation
+from enum import Enum
+from typing import Any
+
+from ..inspector.redesign import bettracker_commands as _bt_cmd
+from ..inspector.redesign import bettracker_journal as _bt_journal
+from ..inspector.redesign.bettracker_store import BetError, _BOOK_ALIASES, _json
+from .journal import BalanceDeltaInsufficientError, StornoConfirmationError
+from .storno import canonical_bookmaker
+
+__all__ = [
+    "LedgerWriteResult",
+    "PilotArbComplete",
+    "PilotLedgerBridge",
+    "PilotLedgerError",
+    "PilotLeg2Unhedged",
+    "PilotLegFill",
+    "PilotManualRequired",
+    "PilotStornoConfirmed",
+    "PilotUncertainRecord",
+    "canonical_bt_odds",
+    "deterministic_pilot_uuid4",
+]
+
+_CANON_TO_BT_BOOK: dict[str, str] = {
+    "FortunaSK": "fortuna",
+    "NikeSK": "nike",
+}
+_BT_BOOK_TO_CANON: dict[str, str] = {
+    "fortuna": "FortunaSK",
+    "nike": "NikeSK",
+}
+_ODDS_RE = re.compile(r"^[1-9][0-9]*(?:\.[0-9]*[1-9])?$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_STRONG_EVIDENCE_TYPES = frozenset({"operator_receipt", "account_history", "account_statement", "support", "legacy"})
+_ALL_EVIDENCE_TYPES = _STRONG_EVIDENCE_TYPES | frozenset({"operator_attestation", "helper_observation"})
+_BALANCE_DELTA_LABELS = frozenset({
+    "balance_delta",
+    "balance_change",
+    "balance_diff",
+    "wallet_delta",
+    "account_balance_delta",
+    "account_delta",
+})
+_HTML_INPUT_TAG_RE = re.compile(r"(?i)<input\b[^>]*>")
+_HTML_INPUT_SECRET_ATTR_RE = re.compile(
+    r"(?i)\b(?:type\s*=\s*[\"']?password\b|(?:name|id|data-test|data-testid|data-atid|autocomplete)\s*=\s*[\"']?[^\"'\s>]*"
+    r"(?:password|passwd|pwd|secret|token|csrf|xsrf|auth|otp|pin|iban|session|cookie|api[-_]?key|login[-_]?token))"
+)
+_HTML_INPUT_VALUE_RE = re.compile(r"(?i)\b(value\s*=\s*)(?:\"[^\"]*\"|'[^']*'|[^\s>]+)")
+
+
+def _redact_html_secret_inputs(text: str, replacement: str = "[redacted]") -> str:
+    """Redact `value=...` on HTML `<input>` elements with password/secret/token/data-test/data-atid markers."""
+    def _sub_tag(match: re.Match[str]) -> str:
+        tag = match.group(0)
+        if not _HTML_INPUT_SECRET_ATTR_RE.search(tag):
+            return tag
+        return _HTML_INPUT_VALUE_RE.sub(rf'\1"{replacement}"', tag)
+
+    return _HTML_INPUT_TAG_RE.sub(_sub_tag, text)
+
+
+_SECRET_PATTERNS = (
+    re.compile(r"(?i)(?:https?|socks5h?|socks4a?|socks5|socks4|ftp|wss?|vnc)://[^\s/@]+@[^\s\"'<>]+"),
+    re.compile(r"(?i)(?:https?|socks5h?|socks4a?|socks5|socks4|ftp|wss?|vnc)://\S+"),
+    re.compile(r"(?i)\bwww\.\S+"),
+    # Raw JWT tokens (3 base64url segments starting with eyJ)
+    re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])"),
+    re.compile(r"(?<![A-Za-z0-9_-])(?:bot)?\d{6,14}:[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])"),
+    re.compile(r"(?i)\b(?:set-)?cookie\s*[:=]\s*[^;\r\n]+(?:\s*;\s*[^;\r\n]+)*"),
+    re.compile(r"(?i)\b(?:proxy-)?authorization\s*[:=]\s*(?:(?:basic|bearer|digest|negotiate|ntlm)\s+)?[^\s,;]+"),
+    re.compile(r"(?i)\bbearer\s+[^\s,;]+"),
+    re.compile(r"(?i)\bbasic\s+[A-Za-z0-9+/=_-]{8,}"),
+    re.compile(
+        r"(?i)\b(?:x-api-key|x-auth-token|x-access-token|api[-_]?key|auth[-_]?key|private[-_]?key|"
+        r"access[-_]?token|refresh[-_]?token|bot[-_]?token|csrf[-_]?token|session[-_]?id|"
+        r"token|password|passwd|pwd|secret)\s*[:=]\s*[^\s,;\"'<>}\]]+"
+    ),
+    re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{64}(?![0-9a-fA-F])"),
+)
+_CTRL_RE = re.compile(r"[<>\x00-\x1f\x7f]")
+
+
+class PilotLedgerError(Exception):
+    """Error raised when PilotLedgerBridge cannot validate or record a pilot ledger step."""
+
+    def __init__(self, code: str, message: str, *, status: int = 422, cause: Exception | None = None):
+        super().__init__(message)
+        self.code = code
+        self.status = status
+        self.message = message
+        self.cause = cause
+
+
+def deterministic_pilot_uuid4(attempt_id: str, step_key: str) -> str:
+    """Derive a deterministic RFC 4122 UUIDv4 string accepted by `bettracker_commands.check_id`."""
+    if not isinstance(attempt_id, str) or not attempt_id.strip():
+        raise PilotLedgerError("invalid_attempt_id", "audit_attempt_id must be a non-empty string")
+    if not isinstance(step_key, str) or not step_key.strip():
+        raise PilotLedgerError("invalid_step_key", "step_key must be a non-empty string")
+    raw = bytearray(hashlib.sha256(f"pilot-ledger:v1:{attempt_id.strip()}:{step_key.strip()}".encode("utf-8")).digest()[:16])
+    raw[6] = (raw[6] & 0x0F) | 0x40  # UUID version 4
+    raw[8] = (raw[8] & 0x3F) | 0x80  # RFC 4122 variant
+    return str(uuid.UUID(bytes=bytes(raw)))
+
+
+def canonical_bt_odds(value: Decimal | str | int) -> str:
+    """Convert exact Decimal/str/int odds (> 1) to BetTracker v2 canonical decimal string (no trailing zeros, no float)."""
+    if isinstance(value, bool):
+        raise TypeError("odds must not be a bool")
+    if isinstance(value, float):
+        raise TypeError("odds must not be a raw float (pass Decimal, str, or int)")
+    if not isinstance(value, (Decimal, str, int)):
+        raise TypeError(f"odds must be Decimal, str, or int, got {type(value).__name__}")
+    raw = str(value).strip()
+    if not raw or "e" in raw.lower():
+        raise PilotLedgerError("invalid_odds", f"Invalid odds format: {value!r}")
+    try:
+        dec = Decimal(raw)
+    except InvalidOperation as exc:
+        raise PilotLedgerError("invalid_odds", f"Unparseable odds: {value!r}") from exc
+    if not dec.is_finite() or dec <= 1:
+        raise PilotLedgerError("invalid_odds", f"Odds must be finite and > 1, got {value!r}")
+    # Strip trailing fractional zeros without scientific notation (e.g. 2.20 -> "2.2", 2.00 -> "2")
+    fixed = format(dec, "f")
+    if "." in fixed:
+        fixed = fixed.rstrip("0").rstrip(".")
+    if len(fixed) > 25 or not _ODDS_RE.fullmatch(fixed):
+        raise PilotLedgerError("invalid_odds", f"Odds cannot be formatted for BetTracker v2: {fixed!r}")
+    return fixed
+
+
+def _require_pos_cents(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be a strict int (no bool/float), got {type(value).__name__}")
+    if value <= 0 or value > _bt_cmd.MAX_INT:
+        raise PilotLedgerError("invalid_amount", f"{name} must be a positive integer <= MAX_INT, got {value}")
+    return value
+
+
+def _require_int_cents(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be a strict int (no bool/float), got {type(value).__name__}")
+    if abs(value) > _bt_cmd.MAX_INT:
+        raise PilotLedgerError("invalid_amount", f"{name} exceeds MAX_INT")
+    return value
+
+
+def _require_us(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an int timestamp in microseconds, got {type(value).__name__}")
+    if value < 1 or value > _bt_cmd.MAX_INT:
+        raise PilotLedgerError("invalid_timestamp", f"{name} must be positive epoch microseconds, got {value}")
+    return value
+
+
+def _is_balance_delta_label(label: str) -> bool:
+    norm = re.sub(r"[^a-z0-9]+", "_", label.strip().lower()).strip("_")
+    if norm in _BALANCE_DELTA_LABELS:
+        return True
+    return "balance" in norm and any(tok in norm for tok in ("delta", "diff", "change"))
+
+
+def _unwrap_enum(value: Any) -> Any:
+    """Extract `.value` from `Enum` (prevents Python 3.11+ `str(StrEnum)` -> `'Cls.VAL'`)."""
+    return value.value if isinstance(value, Enum) else value
+
+
+def _normalize_bt_book(bookmaker: str) -> tuple[str, str]:
+    """Return `(canonical_name, bt_book_key)` for FortunaSK / NikeSK only."""
+    bookmaker = _unwrap_enum(bookmaker)
+    if not isinstance(bookmaker, str) or not bookmaker.strip():
+        raise PilotLedgerError("invalid_bookmaker", "bookmaker must be a non-empty string")
+    canon = canonical_bookmaker(bookmaker)
+    bt_key = _CANON_TO_BT_BOOK.get(canon)
+    if bt_key is None:
+        norm = unicodedata.normalize("NFKD", bookmaker)
+        alpha = "".join(c for c in norm.lower() if "a" <= c <= "z")
+        alias = _BOOK_ALIASES.get(alpha)
+        if alias in _BT_BOOK_TO_CANON:
+            bt_key = alias
+            canon = _BT_BOOK_TO_CANON[alias]
+    if bt_key is None:
+        raise PilotLedgerError("unsupported_bookmaker", f"Micro-pilot only allows FortunaSK/NikeSK, got {bookmaker!r}")
+    return canon, bt_key
+
+
+def _safe_bt_text(value: Any, *, fallback: str, max_len: int = 512) -> str:
+    """Sanitize a descriptive string to satisfy `bettracker_commands._text` without leaking secrets."""
+    value = _unwrap_enum(value)
+    text = _redact_html_secret_inputs(str(value or "").strip(), replacement="[redacted]")
+    for pat in _SECRET_PATTERNS:
+        text = pat.sub("[redacted]", text)
+    text = _CTRL_RE.sub(" ", text)
+    text = " ".join(text.split())
+    if not text:
+        text = fallback
+    text = text[:max_len].strip()
+    if not text or _bt_cmd._SENSITIVE.search(text):
+        text = fallback
+    return text
+
+
+def _require_strict_bt_id(value: Any, name: str) -> str:
+    """Require an exact non-secret identifier (ticket_id, attempt_id, proof ref) without silent alteration."""
+    value = _unwrap_enum(value)
+    if not isinstance(value, str) or not value.strip():
+        raise PilotLedgerError(f"invalid_{name}", f"{name} must be a non-empty string")
+    cleaned = value.strip()
+    if len(cleaned) > 512 or _bt_cmd._SENSITIVE.search(cleaned):
+        raise PilotLedgerError(f"invalid_{name}", f"{name} contains disallowed/sensitive characters or exceeds length")
+    return cleaned
+
+
+def _normalize_evidence_type(value: str, *, require_strong: bool) -> str:
+    ev_type = str(_unwrap_enum(value) or "").strip()
+    allowed = _STRONG_EVIDENCE_TYPES if require_strong else _ALL_EVIDENCE_TYPES
+    if ev_type not in allowed:
+        raise PilotLedgerError(
+            "invalid_evidence_type",
+            f"evidence type {ev_type!r} is not allowed (strong_required={require_strong})",
+        )
+    return ev_type
+
+
+def _build_snapshot(
+    *,
+    sport: str,
+    home: str,
+    away: str,
+    canonical_market: str,
+    start: float | int | None = None,
+    competition: str | None = None,
+    event_id: str | None = None,
+) -> dict[str, Any]:
+    snap: dict[str, Any] = {
+        "sport": _safe_bt_text(sport, fallback="other", max_len=64),
+        "home": _safe_bt_text(home, fallback="Home", max_len=160),
+        "away": _safe_bt_text(away, fallback="Away", max_len=160),
+        "canonical_market": _safe_bt_text(canonical_market, fallback="unknown", max_len=128),
+    }
+    if start is not None and not isinstance(start, bool) and isinstance(start, (int, float)):
+        if math.isfinite(float(start)) and 0 < float(start) <= _bt_cmd.MAX_INT:
+            snap["start"] = start
+    if competition:
+        snap["competition"] = _safe_bt_text(competition, fallback="league", max_len=160)
+    if event_id:
+        snap["event_id"] = _safe_bt_text(event_id, fallback="event", max_len=160)
+    return snap
+
+
+def _build_native(
+    *,
+    bookmaker_canon: str,
+    outcome: str,
+    description: str,
+    audit_attempt_id: str,
+    unverified_pilot_override: bool,
+    source: str = "prematch",
+    fixture: str | None = None,
+    market_id: str | None = None,
+    selection_id: str | None = None,
+    market_name: str | None = None,
+    selection_name: str | None = None,
+    event_name: str | None = None,
+    extra_tag: str | None = None,
+) -> dict[str, Any]:
+    src = _safe_bt_text(source, fallback="prematch", max_len=64)
+    cond_parts = [
+        "pilot",
+        f"attempt={audit_attempt_id}",
+        f"unverified_pilot_override={'1' if unverified_pilot_override else '0'}",
+    ]
+    if extra_tag:
+        cond_parts.append(_safe_bt_text(extra_tag, fallback="tag", max_len=80))
+    native: dict[str, Any] = {
+        "bookmaker": bookmaker_canon,
+        "outcome": _safe_bt_text(outcome, fallback="selection", max_len=128),
+        "description": _safe_bt_text(description, fallback=f"{bookmaker_canon} {outcome}", max_len=256),
+        "source": src,
+        "conditions": _safe_bt_text("|".join(cond_parts), fallback="pilot", max_len=512),
+    }
+    if fixture:
+        native["fixture"] = _safe_bt_text(fixture, fallback="fx", max_len=160)
+    if market_id:
+        native["market_id"] = _safe_bt_text(market_id, fallback="mkt", max_len=160)
+    if selection_id:
+        native["selection_id"] = _safe_bt_text(selection_id, fallback="sel", max_len=160)
+    if fixture and market_id and selection_id:
+        native["trace"] = _safe_bt_text(f"{src}|{market_id}|{selection_id}", fallback="trace", max_len=320)
+    if market_name:
+        native["market_name"] = _safe_bt_text(market_name, fallback="market", max_len=160)
+    if selection_name:
+        native["selection_name"] = _safe_bt_text(selection_name, fallback="selection", max_len=160)
+    if event_name:
+        native["event_name"] = _safe_bt_text(event_name, fallback="event", max_len=200)
+    return native
+
+
+# ---------------------------------------------------------------------------
+# Immutable DTOs
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class PilotLegFill:
+    """Confirmed placement of one micro-pilot leg (FortunaSK Leg 1 or NikeSK Leg 2)."""
+
+    audit_attempt_id: str
+    bookmaker: str
+    ticket_id: str
+    stake_cents: int
+    odds: Decimal | str | int
+    accepted_us: int
+    submitted_us: int | None = None
+    sport: str = "soccer"
+    home: str = ""
+    away: str = ""
+    canonical_market: str = "unknown"
+    outcome: str = "home"
+    description: str = ""
+    unverified_pilot_override: bool = False
+    unverified_override_reasons: tuple[str, ...] = ()
+    source: str = "prematch"
+    fixture: str | None = None
+    market_id: str | None = None
+    selection_id: str | None = None
+    market_name: str | None = None
+    selection_name: str | None = None
+    event_name: str | None = None
+    event_id: str | None = None
+    competition: str | None = None
+    start: float | int | None = None
+    capped: bool = False
+    evidence_type: str = "operator_receipt"
+    evidence_reference: str | None = None
+    evidence_sha256: str | None = None
+
+
+@dataclass(frozen=True)
+class PilotArbComplete:
+    """Completed 2-leg micro-pilot arbitrage (Leg 1 FortunaSK + Leg 2 NikeSK)."""
+
+    audit_attempt_id: str
+    leg1_op_id: str
+    leg1_bt_ticket_id: str
+    leg1_ticket_id: str
+    leg1_stake_cents: int
+    leg1_odds: Decimal | str | int
+    leg2_fill: PilotLegFill
+    guaranteed_net_profit_cents: int
+    worst_payout_cents: int | None = None
+    roi_pct_str: str | None = None
+    unverified_pilot_override: bool = False
+    daily_count: int | None = None
+    daily_limit: int = 3
+
+
+@dataclass(frozen=True)
+class PilotStornoConfirmed:
+    """Dual-proof confirmed online cancellation + ledger refund of Leg 1 (FortunaSK)."""
+
+    audit_attempt_id: str
+    leg1_op_id: str
+    leg1_bt_ticket_id: str
+    leg1_ticket_id: str
+    bookmaker: str
+    refunded_cents: int
+    cancelled_us: int
+    refunded_us: int
+    cancellation_ref: str
+    ledger_refund_ref: str
+    cancellation_evidence_type: str = "operator_receipt"
+    ledger_evidence_type: str = "account_statement"
+    reason: str = "leg2_rejected_storno_confirmed"
+
+
+@dataclass(frozen=True)
+class PilotUncertainRecord:
+    """Uncertain submit outcome for Leg 1 or Leg 2 (never retried; holds upper-bound exposure)."""
+
+    audit_attempt_id: str
+    bookmaker: str
+    phase: str  # "LEG1" | "LEG2"
+    stake_cents: int
+    effective_us: int
+    reason: str
+    sport: str = "soccer"
+    home: str = ""
+    away: str = ""
+    canonical_market: str = "unknown"
+    outcome: str = "home"
+    description: str = ""
+    leg1_op_id: str | None = None
+    unverified_pilot_override: bool = False
+    source: str = "prematch"
+    fixture: str | None = None
+    market_id: str | None = None
+    selection_id: str | None = None
+    market_name: str | None = None
+    selection_name: str | None = None
+    event_name: str | None = None
+    event_id: str | None = None
+    competition: str | None = None
+    start: float | int | None = None
+    submitted_us: int | None = None
+    observed_ticket_id: str | None = None
+    observed_odds: Decimal | str | int | None = None
+
+
+@dataclass(frozen=True)
+class PilotManualRequired:
+    """Manual intervention required after accepted Leg 1 (e.g., storno FAILED/UNCERTAIN)."""
+
+    audit_attempt_id: str
+    leg1_op_id: str
+    leg1_bt_ticket_id: str
+    leg1_ticket_id: str
+    bookmaker: str
+    status: str  # e.g. "STORNO_FAILED" | "STORNO_UNCERTAIN" | "STORNO_UNVERIFIED" | "NEEDS_MANUAL"
+    reason: str
+    effective_us: int
+    remaining_storno_sec: int | None = None
+    storno_deadline_us: int | None = None
+    leg2_op_id: str | None = None
+    leg2_bt_ticket_id: str | None = None
+    unverified_pilot_override: bool = False
+
+
+@dataclass(frozen=True)
+class PilotLeg2Unhedged:
+    """Accepted or capped Leg 2 (`NikeSK`) that left the 2-leg arb unhedged (`MANUAL_INTERVENTION_REQUIRED`)."""
+
+    audit_attempt_id: str
+    leg1_op_id: str
+    ticket_id: str
+    stake_cents: int
+    odds: Decimal | str | int
+    accepted_us: int
+    bookmaker: str = "NikeSK"
+    submitted_us: int | None = None
+    reason: str = "leg2_unhedged_manual_required"
+    sport: str = "soccer"
+    home: str = ""
+    away: str = ""
+    canonical_market: str = "unknown"
+    outcome: str = "away"
+    description: str = ""
+    unverified_pilot_override: bool = False
+    source: str = "prematch"
+    fixture: str | None = None
+    market_id: str | None = None
+    selection_id: str | None = None
+    market_name: str | None = None
+    selection_name: str | None = None
+    event_name: str | None = None
+    event_id: str | None = None
+    competition: str | None = None
+    start: float | int | None = None
+    capped: bool = False
+    storno_deadline_us: int | None = None
+    evidence_type: str = "operator_receipt"
+    evidence_reference: str | None = None
+    evidence_sha256: str | None = None
+
+
+@dataclass(frozen=True)
+class LedgerWriteResult:
+    """Structured result returned to `PilotEngine` after a BetTracker v2 ledger write."""
+
+    op_id: str
+    ticket_id: str
+    account_id: str
+    seq: int | None
+    state: str | None
+    duplicate: bool
+    status: str
+    external_ticket_id: str | None = None
+    review_id: str | None = None
+    leg1_op_id: str | None = None
+    leg1_bt_ticket_id: str | None = None
+    decision_seq: int | None = None
+    credit_seq: int | None = None
+    meta_seq: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "op_id": self.op_id,
+            "ticket_id": self.ticket_id,
+            "account_id": self.account_id,
+            "seq": self.seq,
+            "state": self.state,
+            "duplicate": self.duplicate,
+            "status": self.status,
+            "external_ticket_id": self.external_ticket_id,
+            "review_id": self.review_id,
+            "leg1_op_id": self.leg1_op_id,
+            "leg1_bt_ticket_id": self.leg1_bt_ticket_id,
+            "decision_seq": self.decision_seq,
+            "credit_seq": self.credit_seq,
+            "meta_seq": self.meta_seq,
+        }
+
+    def __getitem__(self, key: str) -> Any:
+        d = self.to_dict()
+        if key not in d:
+            raise KeyError(key)
+        return d[key]
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return self.to_dict().get(key, default)
+
+
+def _sec_to_us(value: Any, name: str) -> int:
+    """Convert positive epoch seconds (`int`/`float`) OR timezone-aware ISO-8601 string to floor microseconds."""
+    value = _unwrap_enum(value)
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            raise PilotLedgerError("invalid_timestamp", f"{name} must be a non-empty ISO-8601 timestamp")
+        try:
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00").replace("z", "+00:00"))
+        except ValueError as exc:
+            raise PilotLedgerError("invalid_timestamp", f"{name} is not a valid ISO-8601 timestamp") from exc
+        if dt.tzinfo is None:
+            raise PilotLedgerError("invalid_timestamp", f"{name} ISO-8601 timestamp must be timezone-aware")
+        fval = float(dt.timestamp())
+    elif isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{name} must be a finite numeric timestamp or ISO-8601 string")
+    else:
+        fval = float(value)
+    if not math.isfinite(fval) or fval <= 0:
+        raise PilotLedgerError("invalid_timestamp", f"{name} must be finite positive epoch seconds")
+    return int(math.floor(fval * 1_000_000))
+
+
+def _pick_us(m: Mapping[str, Any], us_key: str, sec_key: str, *, required: bool, default_us: int | None = None) -> int | None:
+    if m.get(us_key) is not None:
+        return m[us_key]
+    if m.get(sec_key) is not None:
+        return _sec_to_us(m[sec_key], sec_key)
+    if default_us is not None:
+        return default_us
+    if required:
+        raise PilotLedgerError("missing_timestamp", f"Missing required {us_key} (or {sec_key})")
+    return None
+
+
+def _coerce_leg_fill(raw: PilotLegFill | Mapping[str, Any], *, now_us: int) -> PilotLegFill:
+    if isinstance(raw, PilotLegFill):
+        return raw
+    if not isinstance(raw, Mapping):
+        raise TypeError(f"Expected PilotLegFill or Mapping, got {type(raw).__name__}")
+    accepted_us = _pick_us(raw, "accepted_us", "accepted_at", required=True, default_us=now_us)
+    submitted_us = _pick_us(raw, "submitted_us", "submitted_at", required=False)
+    reasons = raw.get("unverified_override_reasons") or ()
+    return PilotLegFill(
+        audit_attempt_id=raw.get("audit_attempt_id") or raw.get("attempt_id") or "",
+        bookmaker=raw.get("bookmaker", ""),
+        ticket_id=raw.get("ticket_id") or raw.get("external_id") or "",
+        stake_cents=raw["stake_cents"] if "stake_cents" in raw else raw["accepted_cents"],
+        odds=raw["odds"] if "odds" in raw else raw["accepted_odds"],
+        accepted_us=int(accepted_us),
+        submitted_us=int(submitted_us) if submitted_us is not None else None,
+        sport=raw.get("sport", "soccer"),
+        home=raw.get("home", ""),
+        away=raw.get("away", ""),
+        canonical_market=raw.get("canonical_market") or raw.get("market") or "unknown",
+        outcome=raw.get("outcome") or raw.get("selection") or "home",
+        description=raw.get("description") or raw.get("selection_name") or "",
+        unverified_pilot_override=bool(raw.get("unverified_pilot_override", False)),
+        unverified_override_reasons=tuple(str(r) for r in reasons),
+        source=raw.get("source", "prematch"),
+        fixture=raw.get("fixture"),
+        market_id=raw.get("market_id"),
+        selection_id=raw.get("selection_id"),
+        market_name=raw.get("market_name"),
+        selection_name=raw.get("selection_name"),
+        event_name=raw.get("event_name") or raw.get("match"),
+        event_id=raw.get("event_id"),
+        competition=raw.get("competition") or raw.get("league"),
+        start=raw.get("start") if raw.get("start") is not None else raw.get("event_start_at"),
+        capped=bool(raw.get("capped", False)),
+        evidence_type=raw.get("evidence_type", "operator_receipt"),
+        evidence_reference=raw.get("evidence_reference"),
+        evidence_sha256=raw.get("evidence_sha256"),
+    )
+
+
+def _coerce_arb_complete(raw: PilotArbComplete | Mapping[str, Any], *, now_us: int) -> PilotArbComplete:
+    if isinstance(raw, PilotArbComplete):
+        return raw
+    if not isinstance(raw, Mapping):
+        raise TypeError(f"Expected PilotArbComplete or Mapping, got {type(raw).__name__}")
+    return PilotArbComplete(
+        audit_attempt_id=raw.get("audit_attempt_id") or raw.get("attempt_id") or "",
+        leg1_op_id=raw["leg1_op_id"],
+        leg1_bt_ticket_id=raw["leg1_bt_ticket_id"],
+        leg1_ticket_id=raw["leg1_ticket_id"],
+        leg1_stake_cents=raw["leg1_stake_cents"],
+        leg1_odds=raw["leg1_odds"],
+        leg2_fill=_coerce_leg_fill(raw["leg2_fill"], now_us=now_us),
+        guaranteed_net_profit_cents=raw["guaranteed_net_profit_cents"],
+        worst_payout_cents=raw.get("worst_payout_cents"),
+        roi_pct_str=raw.get("roi_pct_str"),
+        unverified_pilot_override=bool(raw.get("unverified_pilot_override", False)),
+        daily_count=raw.get("daily_count"),
+        daily_limit=int(raw.get("daily_limit", 3)),
+    )
+
+
+def _coerce_storno_confirmed(raw: PilotStornoConfirmed | Mapping[str, Any], *, now_us: int) -> PilotStornoConfirmed:
+    if isinstance(raw, PilotStornoConfirmed):
+        return raw
+    if not isinstance(raw, Mapping):
+        raise TypeError(f"Expected PilotStornoConfirmed or Mapping, got {type(raw).__name__}")
+    cancelled_us = _pick_us(raw, "cancelled_us", "cancelled_at", required=True, default_us=now_us)
+    refunded_us = _pick_us(raw, "refunded_us", "refunded_at", required=True, default_us=int(cancelled_us))
+    return PilotStornoConfirmed(
+        audit_attempt_id=raw.get("audit_attempt_id") or raw.get("attempt_id") or "",
+        leg1_op_id=raw["leg1_op_id"],
+        leg1_bt_ticket_id=raw["leg1_bt_ticket_id"],
+        leg1_ticket_id=raw["leg1_ticket_id"],
+        bookmaker=raw.get("bookmaker", "FortunaSK"),
+        refunded_cents=raw["refunded_cents"],
+        cancelled_us=int(cancelled_us),
+        refunded_us=int(refunded_us),
+        cancellation_ref=raw["cancellation_ref"],
+        ledger_refund_ref=raw["ledger_refund_ref"],
+        cancellation_evidence_type=raw.get("cancellation_evidence_type", "operator_receipt"),
+        ledger_evidence_type=raw.get("ledger_evidence_type", "account_statement"),
+        reason=raw.get("reason", "leg2_rejected_storno_confirmed"),
+    )
+
+
+def _coerce_uncertain_record(raw: PilotUncertainRecord | Mapping[str, Any], *, now_us: int) -> PilotUncertainRecord:
+    if isinstance(raw, PilotUncertainRecord):
+        return raw
+    if not isinstance(raw, Mapping):
+        raise TypeError(f"Expected PilotUncertainRecord or Mapping, got {type(raw).__name__}")
+    effective_us = _pick_us(raw, "effective_us", "effective_at", required=True, default_us=now_us)
+    submitted_us = _pick_us(raw, "submitted_us", "submitted_at", required=False)
+    return PilotUncertainRecord(
+        audit_attempt_id=raw.get("audit_attempt_id") or raw.get("attempt_id") or "",
+        bookmaker=raw.get("bookmaker", ""),
+        phase=raw.get("phase", ""),
+        stake_cents=raw["stake_cents"],
+        effective_us=int(effective_us),
+        reason=raw.get("reason", "submit_uncertain"),
+        sport=raw.get("sport", "soccer"),
+        home=raw.get("home", ""),
+        away=raw.get("away", ""),
+        canonical_market=raw.get("canonical_market") or raw.get("market") or "unknown",
+        outcome=raw.get("outcome") or raw.get("selection") or "home",
+        description=raw.get("description") or raw.get("selection_name") or "",
+        leg1_op_id=raw.get("leg1_op_id"),
+        unverified_pilot_override=bool(raw.get("unverified_pilot_override", False)),
+        source=raw.get("source", "prematch"),
+        fixture=raw.get("fixture"),
+        market_id=raw.get("market_id"),
+        selection_id=raw.get("selection_id"),
+        market_name=raw.get("market_name"),
+        selection_name=raw.get("selection_name"),
+        event_name=raw.get("event_name") or raw.get("match"),
+        event_id=raw.get("event_id"),
+        competition=raw.get("competition") or raw.get("league"),
+        start=raw.get("start") if raw.get("start") is not None else raw.get("event_start_at"),
+        submitted_us=int(submitted_us) if submitted_us is not None else None,
+        observed_ticket_id=raw.get("observed_ticket_id"),
+        observed_odds=raw.get("observed_odds"),
+    )
+
+
+def _coerce_manual_required(raw: PilotManualRequired | Mapping[str, Any], *, now_us: int) -> PilotManualRequired:
+    if isinstance(raw, PilotManualRequired):
+        return raw
+    if not isinstance(raw, Mapping):
+        raise TypeError(f"Expected PilotManualRequired or Mapping, got {type(raw).__name__}")
+    effective_us = _pick_us(raw, "effective_us", "effective_at", required=True, default_us=now_us)
+    deadline_us = _pick_us(raw, "storno_deadline_us", "storno_deadline_at", required=False)
+    return PilotManualRequired(
+        audit_attempt_id=raw.get("audit_attempt_id") or raw.get("attempt_id") or "",
+        leg1_op_id=raw["leg1_op_id"],
+        leg1_bt_ticket_id=raw["leg1_bt_ticket_id"],
+        leg1_ticket_id=raw["leg1_ticket_id"],
+        bookmaker=raw.get("bookmaker", "FortunaSK"),
+        status=raw.get("status", "NEEDS_MANUAL"),
+        reason=raw.get("reason", "needs_manual"),
+        effective_us=int(effective_us),
+        remaining_storno_sec=raw.get("remaining_storno_sec"),
+        storno_deadline_us=int(deadline_us) if deadline_us is not None else None,
+        leg2_op_id=raw.get("leg2_op_id"),
+        leg2_bt_ticket_id=raw.get("leg2_bt_ticket_id"),
+        unverified_pilot_override=bool(raw.get("unverified_pilot_override", False)),
+    )
+
+
+def _coerce_leg2_unhedged(
+    raw: PilotLeg2Unhedged | PilotLegFill | Mapping[str, Any],
+    *,
+    now_us: int,
+    leg1_op_id: str | None = None,
+    reason: str | None = None,
+) -> PilotLeg2Unhedged:
+    if isinstance(raw, PilotLeg2Unhedged):
+        return raw
+    if isinstance(raw, PilotLegFill):
+        resolved_parent = leg1_op_id
+        if not resolved_parent:
+            raise PilotLedgerError("missing_leg1_op_id", "leg1_op_id is required when passing PilotLegFill to record_leg2_unhedged")
+        return PilotLeg2Unhedged(
+            audit_attempt_id=raw.audit_attempt_id,
+            leg1_op_id=resolved_parent,
+            bookmaker=raw.bookmaker,
+            ticket_id=raw.ticket_id,
+            stake_cents=raw.stake_cents,
+            odds=raw.odds,
+            accepted_us=raw.accepted_us,
+            submitted_us=raw.submitted_us,
+            reason=reason or "leg2_unhedged_manual_required",
+            sport=raw.sport,
+            home=raw.home,
+            away=raw.away,
+            canonical_market=raw.canonical_market,
+            outcome=raw.outcome,
+            description=raw.description,
+            unverified_pilot_override=raw.unverified_pilot_override,
+            source=raw.source,
+            fixture=raw.fixture,
+            market_id=raw.market_id,
+            selection_id=raw.selection_id,
+            market_name=raw.market_name,
+            selection_name=raw.selection_name,
+            event_name=raw.event_name,
+            event_id=raw.event_id,
+            competition=raw.competition,
+            start=raw.start,
+            capped=raw.capped,
+            evidence_type=raw.evidence_type,
+            evidence_reference=raw.evidence_reference,
+            evidence_sha256=raw.evidence_sha256,
+        )
+    if not isinstance(raw, Mapping):
+        raise TypeError(f"Expected PilotLeg2Unhedged, PilotLegFill, or Mapping, got {type(raw).__name__}")
+    nested = raw.get("leg2_fill")
+    if isinstance(nested, (PilotLegFill, Mapping)):
+        fill = _coerce_leg_fill(nested, now_us=now_us)
+        parent = leg1_op_id or raw.get("leg1_op_id")
+        if not parent:
+            raise PilotLedgerError("missing_leg1_op_id", "leg1_op_id is required for record_leg2_unhedged")
+        deadline_us = _pick_us(raw, "storno_deadline_us", "storno_deadline_at", required=False)
+        return PilotLeg2Unhedged(
+            audit_attempt_id=raw.get("audit_attempt_id") or raw.get("attempt_id") or fill.audit_attempt_id,
+            leg1_op_id=str(parent),
+            bookmaker=fill.bookmaker,
+            ticket_id=fill.ticket_id,
+            stake_cents=fill.stake_cents,
+            odds=fill.odds,
+            accepted_us=fill.accepted_us,
+            submitted_us=fill.submitted_us,
+            reason=reason or raw.get("reason") or "leg2_unhedged_manual_required",
+            sport=fill.sport,
+            home=fill.home,
+            away=fill.away,
+            canonical_market=fill.canonical_market,
+            outcome=fill.outcome,
+            description=fill.description,
+            unverified_pilot_override=bool(raw.get("unverified_pilot_override", fill.unverified_pilot_override)),
+            source=fill.source,
+            fixture=fill.fixture,
+            market_id=fill.market_id,
+            selection_id=fill.selection_id,
+            market_name=fill.market_name,
+            selection_name=fill.selection_name,
+            event_name=fill.event_name,
+            event_id=fill.event_id,
+            competition=fill.competition,
+            start=fill.start,
+            capped=bool(raw.get("capped", fill.capped)),
+            storno_deadline_us=int(deadline_us) if deadline_us is not None else None,
+            evidence_type=fill.evidence_type,
+            evidence_reference=fill.evidence_reference,
+            evidence_sha256=fill.evidence_sha256,
+        )
+    parent = leg1_op_id or raw.get("leg1_op_id")
+    if not parent:
+        raise PilotLedgerError("missing_leg1_op_id", "leg1_op_id is required for record_leg2_unhedged")
+    accepted_us = _pick_us(raw, "accepted_us", "accepted_at", required=True, default_us=now_us)
+    submitted_us = _pick_us(raw, "submitted_us", "submitted_at", required=False)
+    deadline_us = _pick_us(raw, "storno_deadline_us", "storno_deadline_at", required=False)
+    return PilotLeg2Unhedged(
+        audit_attempt_id=raw.get("audit_attempt_id") or raw.get("attempt_id") or "",
+        leg1_op_id=str(parent),
+        bookmaker=raw.get("bookmaker", "NikeSK"),
+        ticket_id=raw.get("ticket_id") or raw.get("external_id") or "",
+        stake_cents=raw["stake_cents"] if "stake_cents" in raw else raw["accepted_cents"],
+        odds=raw["odds"] if "odds" in raw else raw["accepted_odds"],
+        accepted_us=int(accepted_us),
+        submitted_us=int(submitted_us) if submitted_us is not None else None,
+        reason=reason or raw.get("reason") or "leg2_unhedged_manual_required",
+        sport=raw.get("sport", "soccer"),
+        home=raw.get("home", ""),
+        away=raw.get("away", ""),
+        canonical_market=raw.get("canonical_market") or raw.get("market") or "unknown",
+        outcome=raw.get("outcome") or raw.get("selection") or "away",
+        description=raw.get("description") or raw.get("selection_name") or "",
+        unverified_pilot_override=bool(raw.get("unverified_pilot_override", False)),
+        source=raw.get("source", "prematch"),
+        fixture=raw.get("fixture"),
+        market_id=raw.get("market_id"),
+        selection_id=raw.get("selection_id"),
+        market_name=raw.get("market_name"),
+        selection_name=raw.get("selection_name"),
+        event_name=raw.get("event_name") or raw.get("match"),
+        event_id=raw.get("event_id"),
+        competition=raw.get("competition") or raw.get("league"),
+        start=raw.get("start") if raw.get("start") is not None else raw.get("event_start_at"),
+        capped=bool(raw.get("capped", False)),
+        storno_deadline_us=int(deadline_us) if deadline_us is not None else None,
+        evidence_type=raw.get("evidence_type", "operator_receipt"),
+        evidence_reference=raw.get("evidence_reference"),
+        evidence_sha256=raw.get("evidence_sha256"),
+    )
+
+
+# ---------------------------------------------------------------------------
+# PilotLedgerBridge
+# ---------------------------------------------------------------------------
+
+
+class PilotLedgerBridge:
+    """Real-time bridge from micro-pilot execution outcomes to BetTracker v2 `Ledger`."""
+
+    def __init__(
+        self,
+        ledger_or_coordinator: Any,
+        *,
+        account_ids: Mapping[str, str] | None = None,
+        now_us: Callable[[], int] | None = None,
+    ) -> None:
+        if ledger_or_coordinator is None:
+            raise ValueError("ledger_or_coordinator is required")
+        self._ledger = getattr(ledger_or_coordinator, "store", ledger_or_coordinator)
+        if not callable(getattr(self._ledger, "apply", None)) or not callable(getattr(self._ledger, "locked", None)):
+            raise TypeError("ledger_or_coordinator must be a BetTracker v2 Ledger or Coordinator")
+        self._now_us = now_us if callable(now_us) else self._ledger.now
+        self._explicit_accounts: dict[str, str] = {}
+        if account_ids:
+            for raw_bk, aid in account_ids.items():
+                _canon, bt_book = _normalize_bt_book(str(raw_bk))
+                _bt_cmd.check_id(aid)
+                self._explicit_accounts[bt_book] = aid
+
+    @property
+    def ledger(self) -> Any:
+        return self._ledger
+
+    # -- account & version resolution ----------------------------------------
+
+    def resolve_account_id(self, bookmaker: str) -> str:
+        """Resolve the EUR/scale=2 BetTracker v2 account UUID for FortunaSK or NikeSK."""
+        canon, bt_book = _normalize_bt_book(bookmaker)
+        if bt_book in self._explicit_accounts:
+            aid = self._explicit_accounts[bt_book]
+            with self._ledger.locked() as db:
+                row = db.execute("SELECT id, book, currency, scale FROM accounts WHERE id=?", (aid,)).fetchone()
+            if row is None:
+                raise PilotLedgerError("account_not_found", f"Configured account {aid} for {canon} does not exist", status=404)
+            if row["book"] != bt_book or row["currency"] != "EUR" or row["scale"] != 2:
+                raise PilotLedgerError(
+                    "account_mismatch",
+                    f"Account {aid} is {row['book']}/{row['currency']}/{row['scale']}, expected {bt_book}/EUR/2",
+                )
+            return aid
+
+        overview = self._ledger.read("overview")
+        matches = [
+            a for a in (overview.get("accounts") or ())
+            if a.get("book") == bt_book and a.get("currency") == "EUR" and a.get("scale") == 2 and a.get("status") != "closed"
+        ]
+        active = [a for a in matches if a.get("status") == "active"]
+        pool = active if active else matches
+        if not pool:
+            raise PilotLedgerError(
+                "account_not_found",
+                f"No EUR BetTracker v2 account found for {canon} (book={bt_book})",
+                status=404,
+            )
+        if len(pool) > 1:
+            raise PilotLedgerError(
+                "ambiguous_account",
+                f"Multiple EUR accounts exist for {canon}; pass explicit account_ids mapping",
+                status=409,
+            )
+        return str(pool[0]["id"])
+
+    def _current_expected(
+        self,
+        *,
+        account_id: str | None = None,
+        op_id: str | None = None,
+        ticket_id: str | None = None,
+    ) -> dict[str, Any]:
+        with self._ledger.locked() as db:
+            ctl = db.execute("SELECT version FROM control WHERE id=1").fetchone()
+            if ctl is None:
+                raise PilotLedgerError("unavailable", "BetTracker control row missing", status=503)
+            expected: dict[str, Any] = {"control": int(ctl["version"])}
+            if account_id is not None:
+                arow = db.execute("SELECT version FROM accounts WHERE id=?", (account_id,)).fetchone()
+                if arow is None:
+                    raise PilotLedgerError("account_not_found", f"Account {account_id} not found", status=404)
+                expected["accounts"] = {account_id: int(arow["version"])}
+            if op_id is not None:
+                orow = db.execute("SELECT version FROM operations WHERE id=?", (op_id,)).fetchone()
+                if orow is None:
+                    raise PilotLedgerError("not_found", f"Operation {op_id} not found", status=404)
+                expected["op"] = int(orow["version"])
+            if ticket_id is not None:
+                trow = db.execute("SELECT version FROM tickets WHERE id=?", (ticket_id,)).fetchone()
+                if trow is None:
+                    raise PilotLedgerError("not_found", f"Ticket {ticket_id} not found", status=404)
+                expected["ticket"] = int(trow["version"])
+            return expected
+
+    def _replay_or_apply(
+        self,
+        *,
+        request_id: str,
+        action: str,
+        data: dict[str, Any],
+        semantic_key: dict[str, Any],
+        account_id: str | None = None,
+        op_id: str | None = None,
+        ticket_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Apply a stock BetTracker v2 FACT command with version-independent semantic idempotency.
+
+        `Ledger.lookup` hashes `expected` versions into `commands.digest`, so retrying the same
+        `request_id` after subsequent writes bumped `control`/`account`/`op` versions would fail
+        with `idempotency_conflict` if we blindly sent fresh versions. Here we first inspect
+        whether `request_id` was already committed; if so, we verify semantic payload equality
+        against the committed event(s) and return `duplicate=True` with 0 DB diff (or raise 409
+        `idempotency_conflict` on any semantic mismatch).
+
+        Also performs bounded optimistic-concurrency retry (up to 3 attempts) if a concurrent
+        writer bumps `control`/`account`/`op`/`ticket` version between reading `expected` and
+        committing `Ledger.apply` (`stale_version` / `version_conflict`).
+        """
+        max_attempts = 3
+        for attempt in range(max_attempts):
+            existing = self._check_existing_command_semantic(request_id, action, semantic_key)
+            if existing is not None:
+                return existing
+            expected = self._current_expected(account_id=account_id, op_id=op_id, ticket_id=ticket_id)
+            command = {
+                "request_id": request_id,
+                "action": action,
+                "confirmed": True,
+                "expected": expected,
+                "data": data,
+            }
+            try:
+                return self._ledger.apply("owner", command)
+            except BetError as exc:
+                if exc.code in ("stale_version", "version_conflict") and attempt + 1 < max_attempts:
+                    continue
+                raise
+        raise PilotLedgerError("version_conflict", "Exceeded version conflict retry limit", status=409)
+
+    def _check_existing_command_semantic(
+        self,
+        request_id: str,
+        action: str,
+        semantic_key: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        with self._ledger.locked() as db:
+            row = db.execute("SELECT reply FROM commands WHERE request_id=?", (request_id,)).fetchone()
+            if row is None:
+                return None
+            reply = json.loads(row["reply"])
+            if "error" in reply:
+                raise BetError(reply["error"], reply["status"], "Nepovolený krok.", **reply.get("extra", {}))
+            ev_row = db.execute(
+                "SELECT kind, op, ticket, account, effective_us, data, evidence FROM events"
+                " WHERE request_id=? AND kind=? ORDER BY n ASC LIMIT 1",
+                (request_id, action),
+            ).fetchone()
+            if ev_row is None:
+                raise BetError("idempotency_conflict", 409, "Toto ID už patrí inému príkazu.")
+            ev_data = json.loads(ev_row["data"])
+            ev_evidence = json.loads(ev_row["evidence"])
+            actual_semantic = self._extract_event_semantic(action, ev_row, ev_data, ev_evidence)
+            if actual_semantic != semantic_key:
+                raise BetError("idempotency_conflict", 409, "Toto ID už patrí inému príkazu.")
+            out = dict(reply)
+            out["duplicate"] = True
+            return out
+
+    @staticmethod
+    def _extract_event_semantic(
+        action: str,
+        ev_row: Any,
+        ev_data: dict[str, Any],
+        ev_evidence: dict[str, Any],
+    ) -> dict[str, Any]:
+        if action == "record_external":
+            sub = ev_data.get("submission")
+            base: dict[str, Any] = {
+                "action": "record_external",
+                "account": ev_row["account"],
+                "submission": sub,
+                "evidence_ref": ev_evidence.get("reference"),
+            }
+            if sub == "accepted":
+                base.update({
+                    "external_id": ev_data.get("external_id"),
+                    "accepted_minor": ev_data.get("accepted_minor"),
+                    "accepted_odds": ev_data.get("accepted_odds"),
+                    "accepted_us": ev_data.get("accepted_us"),
+                })
+            elif sub == "unknown":
+                base.update({
+                    "reason": ev_data.get("reason"),
+                    "effective_us": ev_data.get("effective_us"),
+                    "upper_minor": ev_data.get("upper_minor"),
+                    "attempted_minor": ev_data.get("attempted_minor"),
+                })
+            return base
+        if action == "decision":
+            return {
+                "action": "decision",
+                "op": ev_row["op"],
+                "ticket": ev_row["ticket"],
+                "result": ev_data.get("result"),
+                "cost_minor": ev_data.get("cost_minor"),
+                "decided_us": ev_data.get("decided_us"),
+                "evidence_ref": ev_evidence.get("reference"),
+            }
+        if action == "credit":
+            return {
+                "action": "credit",
+                "op": ev_row["op"],
+                "ticket": ev_row["ticket"],
+                "decision_seq": ev_data.get("decision_seq"),
+                "cost_minor": ev_data.get("cost_minor"),
+                "gross_minor": ev_data.get("gross_minor"),
+                "fee_minor": ev_data.get("fee_minor"),
+                "credited_us": ev_data.get("credited_us"),
+                "evidence_ref": ev_evidence.get("reference"),
+            }
+        return {"action": action, "data": ev_data}
+
+    def _append_pilot_event(
+        self,
+        *,
+        request_id: str,
+        event_kind: str,
+        event_data: dict[str, Any],
+        op_id: str | None = None,
+        ticket_id: str | None = None,
+        account_id: str | None = None,
+        effective_us: int | None = None,
+        evidence: dict[str, Any] | None = None,
+        review_reason: str | None = None,
+        review_due_us: int | None = None,
+    ) -> dict[str, Any]:
+        """Append a non-financial pilot audit event (and optional review) inside `Ledger.locked(write=True)`.
+
+        Mirrors `bettracker_statements.py:3703-4103`:
+        - ZERO mutation to `entries`, `holds`, `tickets.submission`, `tickets.result`, `payments`.
+        - Strict idempotency in `commands` (matching digest -> `duplicate=True` with 0 DB diff;
+          differing digest -> `409 idempotency_conflict`).
+        - Re-derives open operation state (`bettracker_journal.derive`), bumps `version` + writes
+          `versions` event, and verifies full DB integrity & balances (`bettracker_journal.verify`).
+        """
+        _bt_cmd.check_id(request_id)
+        digest_val = _bt_cmd.digest([
+            "pilot_ledger_event/v1",
+            event_kind,
+            op_id,
+            ticket_id,
+            account_id,
+            effective_us,
+            event_data,
+            evidence or {},
+            review_reason,
+            review_due_us,
+        ])
+        with self._ledger.locked(write=True) as db:
+            prev = db.execute("SELECT digest, reply FROM commands WHERE request_id=?", (request_id,)).fetchone()
+            if prev is not None:
+                if prev["digest"] != digest_val:
+                    raise BetError("idempotency_conflict", 409, "Toto ID už patrí inému príkazu.")
+                cached = json.loads(prev["reply"])
+                return {**cached, "duplicate": True}
+
+            ts_now = int(self._now_us())
+            eff_us = ts_now if effective_us is None else int(effective_us)
+            n_counter = 0
+            touched: dict[str, set[str]] = {"accounts": set(), "tickets": set(), "operations": set()}
+
+            def _ins_event(
+                kind: str,
+                payload: dict[str, Any],
+                *,
+                op: str | None = None,
+                ticket: str | None = None,
+                account: str | None = None,
+                ev_us: int | None = None,
+                evd: dict[str, Any] | None = None,
+            ) -> int:
+                nonlocal n_counter
+                n_counter += 1
+                if op:
+                    touched["operations"].add(op)
+                if ticket:
+                    touched["tickets"].add(ticket)
+                if account:
+                    touched["accounts"].add(account)
+                cur = db.execute(
+                    """INSERT INTO events(event_id, request_id, n, kind, actor, op, ticket, account,
+                       effective_us, recorded_us, evidence, data, reverses)
+                       VALUES(?, ?, ?, ?, 'owner', ?, ?, ?, ?, ?, ?, ?, NULL)""",
+                    (
+                        str(uuid.uuid4()),
+                        request_id,
+                        n_counter,
+                        kind,
+                        op,
+                        ticket,
+                        account,
+                        ts_now if ev_us is None else ev_us,
+                        ts_now,
+                        _json(evd or {}),
+                        _json(payload),
+                    ),
+                )
+                return int(cur.lastrowid)
+
+            seq = _ins_event(
+                event_kind,
+                event_data,
+                op=op_id,
+                ticket=ticket_id,
+                account=account_id,
+                ev_us=eff_us,
+                evd=evidence,
+            )
+
+            review_id: str | None = None
+            if review_reason is not None:
+                if not (op_id or ticket_id or account_id):
+                    raise PilotLedgerError("invalid_review", "Review requires op_id, ticket_id, or account_id")
+                review_id = str(uuid.uuid4())
+                db.execute(
+                    "INSERT INTO reviews(id, op, ticket, account, reason, opened_seq, resolved_seq, due_us)"
+                    " VALUES(?, ?, ?, ?, ?, ?, NULL, ?)",
+                    (review_id, op_id, ticket_id, account_id, review_reason, seq, review_due_us),
+                )
+                if op_id:
+                    touched["operations"].add(op_id)
+                if ticket_id:
+                    touched["tickets"].add(ticket_id)
+                if account_id:
+                    touched["accounts"].add(account_id)
+
+            new_op_state: str | None = None
+            for oid in sorted(touched["operations"]):
+                op_row = db.execute("SELECT * FROM operations WHERE id=?", (oid,)).fetchone()
+                if op_row is None:
+                    raise PilotLedgerError("not_found", f"Operation {oid} not found", status=404)
+                op_dict = dict(op_row)
+                derived = _bt_journal.derive(db, op_dict)
+                if derived != op_dict["state"]:
+                    _ins_event("state", {"before": op_dict["state"], "after": derived}, op=oid)
+                    db.execute(
+                        "UPDATE operations SET state=?, closed_us=? WHERE id=?",
+                        (derived, ts_now if derived == "abandoned" else None, oid),
+                    )
+                if oid == op_id:
+                    new_op_state = derived
+
+            versions_changes: dict[str, dict[str, list[int]]] = {}
+            for table in ("accounts", "tickets", "operations"):
+                ids = sorted(touched[table])
+                if not ids:
+                    continue
+                versions_changes[table] = {}
+                for ident in ids:
+                    before = int(db.execute(f"SELECT version FROM {table} WHERE id=?", (ident,)).fetchone()[0])
+                    db.execute(f"UPDATE {table} SET version=version+1 WHERE id=?", (ident,))
+                    versions_changes[table][ident] = [before, before + 1]
+            ctl_ver = int(db.execute("SELECT version FROM control WHERE id=1").fetchone()[0])
+            _ins_event("versions", {"changes": versions_changes, "control": ctl_ver})
+
+            # Verify balance invariants before writing command receipt, then full verify(db)
+            # (including PRAGMA foreign_key_check) immediately after commands row exists.
+            _bt_journal.balances(db)
+
+            reply_payload: dict[str, Any] = {
+                "request_id": request_id,
+                "duplicate": False,
+                "seq": seq,
+                "op": op_id,
+                "ticket": ticket_id,
+                "account": account_id,
+                "state": new_op_state,
+                "review_id": review_id,
+                "detail": {
+                    "seq": seq,
+                    "op": op_id,
+                    "ticket": ticket_id,
+                    "account": account_id,
+                    "review_id": review_id,
+                },
+            }
+            db.execute(
+                "INSERT INTO commands(request_id, actor, digest, committed_us, reply) VALUES(?, 'owner', ?, ?, ?)",
+                (request_id, digest_val, ts_now, _json(reply_payload)),
+            )
+            _bt_journal.verify(db)
+            return reply_payload
+
+    # -- public recording API ------------------------------------------------
+
+    def record_leg1_placed(self, fill: PilotLegFill | Mapping[str, Any]) -> LedgerWriteResult:
+        """Record Leg 1 (`FortunaSK`) immediately after submit as `accepted` / `open`."""
+        fill = _coerce_leg_fill(fill, now_us=int(self._now_us()))
+        attempt_id = _require_strict_bt_id(fill.audit_attempt_id, "audit_attempt_id")
+        canon_book, _bt_book = _normalize_bt_book(fill.bookmaker)
+        if canon_book != "FortunaSK":
+            raise PilotLedgerError("invalid_leg1_bookmaker", f"Leg 1 must be FortunaSK, got {canon_book}")
+        ticket_ext_id = _require_strict_bt_id(fill.ticket_id, "ticket_id")
+        stake_cents = _require_pos_cents(fill.stake_cents, "stake_cents")
+        odds_str = canonical_bt_odds(fill.odds)
+        accepted_us = _require_us(fill.accepted_us, "accepted_us")
+        submitted_us = _require_us(fill.submitted_us, "submitted_us") if fill.submitted_us is not None else accepted_us
+        if submitted_us > accepted_us:
+            raise PilotLedgerError("invalid_timestamp", "submitted_us must be <= accepted_us")
+        ev_type = _normalize_evidence_type(fill.evidence_type, require_strong=True)
+        ev_ref = _require_strict_bt_id(
+            fill.evidence_reference or f"pilot:{attempt_id}:leg1:{ticket_ext_id}",
+            "evidence_reference",
+        )
+        account_id = self.resolve_account_id(canon_book)
+
+        evidence: dict[str, Any] = {"type": ev_type, "reference": ev_ref, "at_us": accepted_us}
+        if fill.evidence_sha256 is not None:
+            if not isinstance(fill.evidence_sha256, str) or not _SHA256_RE.fullmatch(fill.evidence_sha256):
+                raise PilotLedgerError("invalid_sha256", "evidence_sha256 must be 64 lowercase hex chars")
+            evidence["sha256"] = fill.evidence_sha256
+
+        snapshot = _build_snapshot(
+            sport=fill.sport,
+            home=fill.home,
+            away=fill.away,
+            canonical_market=fill.canonical_market,
+            start=fill.start,
+            competition=fill.competition,
+            event_id=fill.event_id,
+        )
+        native = _build_native(
+            bookmaker_canon=canon_book,
+            outcome=fill.outcome,
+            description=fill.description or f"{fill.home} - {fill.away}: {fill.outcome}",
+            audit_attempt_id=attempt_id,
+            unverified_pilot_override=bool(fill.unverified_pilot_override),
+            source=fill.source,
+            fixture=fill.fixture,
+            market_id=fill.market_id,
+            selection_id=fill.selection_id,
+            market_name=fill.market_name,
+            selection_name=fill.selection_name,
+            event_name=fill.event_name or (f"{fill.home} - {fill.away}" if fill.home and fill.away else None),
+            extra_tag="leg1|capped" if fill.capped else "leg1",
+        )
+        details: dict[str, Any] = {
+            "external_id": ticket_ext_id,
+            "accepted_minor": stake_cents,
+            "accepted_odds": odds_str,
+            "accepted_us": accepted_us,
+            "submitted_us": submitted_us,
+            "evidence": evidence,
+        }
+        cmd_data: dict[str, Any] = {
+            "account": account_id,
+            "snapshot": snapshot,
+            "native": native,
+            "submission": "accepted",
+            "details": details,
+        }
+        semantic = {
+            "action": "record_external",
+            "account": account_id,
+            "submission": "accepted",
+            "evidence_ref": ev_ref,
+            "external_id": ticket_ext_id,
+            "accepted_minor": stake_cents,
+            "accepted_odds": odds_str,
+            "accepted_us": accepted_us,
+        }
+        req_id = deterministic_pilot_uuid4(attempt_id, "leg1_placed")
+        reply = self._replay_or_apply(
+            request_id=req_id,
+            action="record_external",
+            data=cmd_data,
+            semantic_key=semantic,
+            account_id=account_id,
+        )
+        detail = reply["detail"]
+        op_id = str(detail["op"])
+        bt_ticket_id = str(detail["ticket"])
+
+        meta_reply = self._append_pilot_event(
+            request_id=deterministic_pilot_uuid4(attempt_id, "leg1_meta"),
+            event_kind="pilot_meta",
+            event_data={
+                "phase": "LEG1",
+                "audit_attempt_id": attempt_id,
+                "bookmaker": canon_book,
+                "external_id": ticket_ext_id,
+                "stake_cents": stake_cents,
+                "odds": odds_str,
+                "capped": bool(fill.capped),
+                "unverified_pilot_override": bool(fill.unverified_pilot_override),
+                "unverified_override_reasons": list(fill.unverified_override_reasons),
+            },
+            op_id=op_id,
+            ticket_id=bt_ticket_id,
+            account_id=account_id,
+            effective_us=accepted_us,
+            evidence=evidence,
+        )
+        return LedgerWriteResult(
+            op_id=op_id,
+            ticket_id=bt_ticket_id,
+            account_id=account_id,
+            seq=detail.get("seq"),
+            state=meta_reply.get("state") or reply.get("state"),
+            duplicate=bool(reply.get("duplicate")) and bool(meta_reply.get("duplicate")),
+            status="leg1_placed",
+            external_ticket_id=ticket_ext_id,
+            leg1_op_id=op_id,
+            leg1_bt_ticket_id=bt_ticket_id,
+            meta_seq=meta_reply.get("seq"),
+        )
+
+    def record_arb_complete(self, arb: PilotArbComplete | Mapping[str, Any]) -> LedgerWriteResult:
+        """Record Leg 2 (`NikeSK`) linked via `parent=leg1_op_id` + complete 2-leg arb audit event."""
+        arb = _coerce_arb_complete(arb, now_us=int(self._now_us()))
+        attempt_id = _require_strict_bt_id(arb.audit_attempt_id, "audit_attempt_id")
+        _bt_cmd.check_id(arb.leg1_op_id)
+        _bt_cmd.check_id(arb.leg1_bt_ticket_id)
+        leg1_ext_id = _require_strict_bt_id(arb.leg1_ticket_id, "leg1_ticket_id")
+        leg1_stake = _require_pos_cents(arb.leg1_stake_cents, "leg1_stake_cents")
+        leg1_odds_str = canonical_bt_odds(arb.leg1_odds)
+        net_profit_cents = _require_int_cents(arb.guaranteed_net_profit_cents, "guaranteed_net_profit_cents")
+        worst_payout = (
+            _require_pos_cents(arb.worst_payout_cents, "worst_payout_cents")
+            if arb.worst_payout_cents is not None
+            else None
+        )
+
+        fill = arb.leg2_fill
+        if fill.audit_attempt_id.strip() != attempt_id:
+            raise PilotLedgerError("attempt_mismatch", "leg2_fill.audit_attempt_id must match arb.audit_attempt_id")
+        canon_book, _bt_book = _normalize_bt_book(fill.bookmaker)
+        if canon_book != "NikeSK":
+            raise PilotLedgerError("invalid_leg2_bookmaker", f"Leg 2 must be NikeSK, got {canon_book}")
+        leg2_ext_id = _require_strict_bt_id(fill.ticket_id, "leg2_ticket_id")
+        leg2_stake = _require_pos_cents(fill.stake_cents, "leg2_stake_cents")
+        leg2_odds_str = canonical_bt_odds(fill.odds)
+        accepted_us = _require_us(fill.accepted_us, "accepted_us")
+        submitted_us = _require_us(fill.submitted_us, "submitted_us") if fill.submitted_us is not None else accepted_us
+        if submitted_us > accepted_us:
+            raise PilotLedgerError("invalid_timestamp", "submitted_us must be <= accepted_us")
+        ev_type = _normalize_evidence_type(fill.evidence_type, require_strong=True)
+        ev_ref = _require_strict_bt_id(
+            fill.evidence_reference or f"pilot:{attempt_id}:leg2:{leg2_ext_id}",
+            "evidence_reference",
+        )
+
+        # Verify Leg 1 exists, belongs to FortunaSK, is accepted, and matches external_id & stake
+        with self._ledger.locked() as db:
+            t1 = db.execute(
+                """SELECT t.id, t.op, t.submission, t.external_id, t.accepted_minor, a.book
+                   FROM tickets t JOIN accounts a ON a.id = t.account WHERE t.id=?""",
+                (arb.leg1_bt_ticket_id,),
+            ).fetchone()
+            if t1 is None or t1["op"] != arb.leg1_op_id:
+                raise PilotLedgerError("not_found", "Leg 1 ticket/operation not found in BetTracker v2", status=404)
+            if t1["book"] != "fortuna":
+                raise PilotLedgerError(
+                    "leg1_mismatch",
+                    f"Leg 1 ticket {arb.leg1_bt_ticket_id} belongs to book={t1['book']!r}, expected 'fortuna'",
+                    status=409,
+                )
+            if t1["submission"] != "accepted" or t1["external_id"] != leg1_ext_id:
+                raise PilotLedgerError(
+                    "leg1_mismatch",
+                    f"Leg 1 ticket {arb.leg1_bt_ticket_id} is not accepted with external_id={leg1_ext_id!r}",
+                    status=409,
+                )
+            if t1["accepted_minor"] != leg1_stake:
+                raise PilotLedgerError(
+                    "leg1_mismatch",
+                    f"Leg 1 stake mismatch: ledger has {t1['accepted_minor']}, arb has {leg1_stake}",
+                    status=409,
+                )
+
+        account_id = self.resolve_account_id(canon_book)
+        evidence: dict[str, Any] = {"type": ev_type, "reference": ev_ref, "at_us": accepted_us}
+        if fill.evidence_sha256 is not None:
+            if not isinstance(fill.evidence_sha256, str) or not _SHA256_RE.fullmatch(fill.evidence_sha256):
+                raise PilotLedgerError("invalid_sha256", "evidence_sha256 must be 64 lowercase hex chars")
+            evidence["sha256"] = fill.evidence_sha256
+
+        unverified = bool(arb.unverified_pilot_override or fill.unverified_pilot_override)
+        snapshot = _build_snapshot(
+            sport=fill.sport,
+            home=fill.home,
+            away=fill.away,
+            canonical_market=fill.canonical_market,
+            start=fill.start,
+            competition=fill.competition,
+            event_id=fill.event_id,
+        )
+        native = _build_native(
+            bookmaker_canon=canon_book,
+            outcome=fill.outcome,
+            description=fill.description or f"{fill.home} - {fill.away}: {fill.outcome}",
+            audit_attempt_id=attempt_id,
+            unverified_pilot_override=unverified,
+            source=fill.source,
+            fixture=fill.fixture,
+            market_id=fill.market_id,
+            selection_id=fill.selection_id,
+            market_name=fill.market_name,
+            selection_name=fill.selection_name,
+            event_name=fill.event_name or (f"{fill.home} - {fill.away}" if fill.home and fill.away else None),
+            extra_tag="leg2",
+        )
+        cmd_data: dict[str, Any] = {
+            "account": account_id,
+            "parent": arb.leg1_op_id,
+            "snapshot": snapshot,
+            "native": native,
+            "submission": "accepted",
+            "details": {
+                "external_id": leg2_ext_id,
+                "accepted_minor": leg2_stake,
+                "accepted_odds": leg2_odds_str,
+                "accepted_us": accepted_us,
+                "submitted_us": submitted_us,
+                "evidence": evidence,
+            },
+        }
+        semantic = {
+            "action": "record_external",
+            "account": account_id,
+            "submission": "accepted",
+            "evidence_ref": ev_ref,
+            "external_id": leg2_ext_id,
+            "accepted_minor": leg2_stake,
+            "accepted_odds": leg2_odds_str,
+            "accepted_us": accepted_us,
+        }
+        reply = self._replay_or_apply(
+            request_id=deterministic_pilot_uuid4(attempt_id, "leg2_placed"),
+            action="record_external",
+            data=cmd_data,
+            semantic_key=semantic,
+            account_id=account_id,
+        )
+        detail = reply["detail"]
+        leg2_op_id = str(detail["op"])
+        leg2_bt_ticket_id = str(detail["ticket"])
+
+        summary_data: dict[str, Any] = {
+            "audit_attempt_id": attempt_id,
+            "leg1_op_id": arb.leg1_op_id,
+            "leg1_bt_ticket_id": arb.leg1_bt_ticket_id,
+            "leg1_external_id": leg1_ext_id,
+            "leg1_stake_cents": leg1_stake,
+            "leg1_odds": leg1_odds_str,
+            "leg2_op_id": leg2_op_id,
+            "leg2_bt_ticket_id": leg2_bt_ticket_id,
+            "leg2_external_id": leg2_ext_id,
+            "leg2_stake_cents": leg2_stake,
+            "leg2_odds": leg2_odds_str,
+            "total_stake_cents": leg1_stake + leg2_stake,
+            "guaranteed_net_profit_cents": net_profit_cents,
+            "worst_payout_cents": worst_payout,
+            "roi_pct_str": arb.roi_pct_str,
+            "unverified_pilot_override": unverified,
+            "daily_count": arb.daily_count,
+            "daily_limit": arb.daily_limit,
+        }
+        meta_reply = self._append_pilot_event(
+            request_id=deterministic_pilot_uuid4(attempt_id, "arb_complete_meta"),
+            event_kind="pilot_arb_complete",
+            event_data=summary_data,
+            op_id=leg2_op_id,
+            ticket_id=leg2_bt_ticket_id,
+            account_id=account_id,
+            effective_us=accepted_us,
+            evidence=evidence,
+        )
+        return LedgerWriteResult(
+            op_id=leg2_op_id,
+            ticket_id=leg2_bt_ticket_id,
+            account_id=account_id,
+            seq=detail.get("seq"),
+            state=meta_reply.get("state") or reply.get("state"),
+            duplicate=bool(reply.get("duplicate")) and bool(meta_reply.get("duplicate")),
+            status="arb_complete",
+            external_ticket_id=leg2_ext_id,
+            leg1_op_id=arb.leg1_op_id,
+            leg1_bt_ticket_id=arb.leg1_bt_ticket_id,
+            meta_seq=meta_reply.get("seq"),
+        )
+
+    def record_leg1_storno_confirmed(self, storno: PilotStornoConfirmed | Mapping[str, Any]) -> LedgerWriteResult:
+        """Record dual-proof confirmed Leg 1 storno (`decision='cancelled'` + `credit` full stake)."""
+        storno = _coerce_storno_confirmed(storno, now_us=int(self._now_us()))
+        attempt_id = _require_strict_bt_id(storno.audit_attempt_id, "audit_attempt_id")
+        _bt_cmd.check_id(storno.leg1_op_id)
+        _bt_cmd.check_id(storno.leg1_bt_ticket_id)
+        leg1_ext_id = _require_strict_bt_id(storno.leg1_ticket_id, "leg1_ticket_id")
+        canon_book, bt_book = _normalize_bt_book(storno.bookmaker)
+        if canon_book != "FortunaSK":
+            raise StornoConfirmationError(f"Leg 1 storno must be FortunaSK, got {canon_book!r}")
+        refunded_cents = _require_pos_cents(storno.refunded_cents, "refunded_cents")
+        cancelled_us = _require_us(storno.cancelled_us, "cancelled_us")
+        refunded_us = _require_us(storno.refunded_us, "refunded_us")
+
+        # Defense-in-depth dual-proof validation (NEVER accept balance delta alone or single/duplicate proof)
+        if not isinstance(storno.cancellation_ref, str) or not storno.cancellation_ref.strip():
+            raise StornoConfirmationError("cancellation_ref is required for dual-proof storno recording")
+        if not isinstance(storno.ledger_refund_ref, str) or not storno.ledger_refund_ref.strip():
+            raise StornoConfirmationError("ledger_refund_ref is required for dual-proof storno recording")
+        for label in (
+            storno.cancellation_ref,
+            storno.ledger_refund_ref,
+            str(_unwrap_enum(storno.cancellation_evidence_type) or ""),
+            str(_unwrap_enum(storno.ledger_evidence_type) or ""),
+        ):
+            if _is_balance_delta_label(label):
+                raise BalanceDeltaInsufficientError(
+                    "Balance delta alone cannot confirm Leg 1 storno; both cancellation receipt and ledger refund entry are required"
+                )
+        cancel_ref = _require_strict_bt_id(storno.cancellation_ref, "cancellation_ref")
+        refund_ref = _require_strict_bt_id(storno.ledger_refund_ref, "ledger_refund_ref")
+        if cancel_ref.casefold() == refund_ref.casefold():
+            raise StornoConfirmationError(
+                "Dual-proof storno requires distinct cancellation_ref and ledger_refund_ref"
+            )
+
+        cancel_ev_type = _normalize_evidence_type(storno.cancellation_evidence_type, require_strong=True)
+        ledger_ev_type = _normalize_evidence_type(storno.ledger_evidence_type, require_strong=True)
+
+        # Verify Leg 1 ticket exists, matches bookmaker account, is accepted, and matches exact stake & external_id
+        with self._ledger.locked() as db:
+            trow = db.execute(
+                "SELECT t.*, a.book AS account_book FROM tickets t JOIN accounts a ON a.id = t.account WHERE t.id=?",
+                (storno.leg1_bt_ticket_id,),
+            ).fetchone()
+            if trow is None or trow["op"] != storno.leg1_op_id:
+                raise PilotLedgerError("not_found", "Leg 1 ticket/operation not found", status=404)
+            t1 = dict(trow)
+        if t1["account_book"] != bt_book:
+            raise StornoConfirmationError(
+                f"Leg 1 bookmaker mismatch: ledger account book is {t1['account_book']!r}, storno has {bt_book!r}"
+            )
+        if t1["submission"] != "accepted":
+            raise StornoConfirmationError(f"Leg 1 ticket is in state {t1['submission']!r}, expected 'accepted'")
+        if t1["external_id"] != leg1_ext_id:
+            raise StornoConfirmationError(
+                f"Leg 1 external_id mismatch: ledger has {t1['external_id']!r}, storno has {leg1_ext_id!r}"
+            )
+        if t1["accepted_minor"] != refunded_cents:
+            raise StornoConfirmationError(
+                f"Storno refunded_cents ({refunded_cents}) must exactly equal accepted_minor ({t1['accepted_minor']})"
+            )
+        if cancelled_us < int(t1["accepted_us"]):
+            raise StornoConfirmationError("cancelled_us cannot precede Leg 1 accepted_us")
+        if refunded_us < int(t1["accepted_us"]):
+            raise StornoConfirmationError("refunded_us cannot precede Leg 1 accepted_us")
+        # Clamp wallet clock skew (confirmed_at < cancelled_at) so confirmed storno never leaves Leg 1 OPEN
+        refunded_us = max(refunded_us, cancelled_us)
+        account_id = str(t1["account"])
+
+        # Step 1: decision(result='cancelled') backed by provider cancellation receipt
+        dec_evidence = {"type": cancel_ev_type, "reference": cancel_ref, "at_us": cancelled_us}
+        dec_data = {
+            "op": storno.leg1_op_id,
+            "ticket": storno.leg1_bt_ticket_id,
+            "result": "cancelled",
+            "decided_us": cancelled_us,
+            "cost_minor": refunded_cents,
+            "evidence": dec_evidence,
+        }
+        dec_semantic = {
+            "action": "decision",
+            "op": storno.leg1_op_id,
+            "ticket": storno.leg1_bt_ticket_id,
+            "result": "cancelled",
+            "cost_minor": refunded_cents,
+            "decided_us": cancelled_us,
+            "evidence_ref": cancel_ref,
+        }
+        dec_reply = self._replay_or_apply(
+            request_id=deterministic_pilot_uuid4(attempt_id, "leg1_storno_decision"),
+            action="decision",
+            data=dec_data,
+            semantic_key=dec_semantic,
+            account_id=account_id,
+            op_id=storno.leg1_op_id,
+            ticket_id=storno.leg1_bt_ticket_id,
+        )
+        decision_seq = int(dec_reply["detail"]["seq"])
+
+        # Step 2: credit(gross=stake, fee=0) backed by independent ledger refund entry -> pnl=0, state='fully_refunded'
+        cred_evidence = {"type": ledger_ev_type, "reference": refund_ref, "at_us": refunded_us}
+        cred_data = {
+            "op": storno.leg1_op_id,
+            "ticket": storno.leg1_bt_ticket_id,
+            "decision_seq": decision_seq,
+            "cost_minor": refunded_cents,
+            "gross_minor": refunded_cents,
+            "fee_minor": 0,
+            "credited_us": refunded_us,
+            "evidence": cred_evidence,
+        }
+        cred_semantic = {
+            "action": "credit",
+            "op": storno.leg1_op_id,
+            "ticket": storno.leg1_bt_ticket_id,
+            "decision_seq": decision_seq,
+            "cost_minor": refunded_cents,
+            "gross_minor": refunded_cents,
+            "fee_minor": 0,
+            "credited_us": refunded_us,
+            "evidence_ref": refund_ref,
+        }
+        cred_reply = self._replay_or_apply(
+            request_id=deterministic_pilot_uuid4(attempt_id, "leg1_storno_credit"),
+            action="credit",
+            data=cred_data,
+            semantic_key=cred_semantic,
+            account_id=account_id,
+            op_id=storno.leg1_op_id,
+            ticket_id=storno.leg1_bt_ticket_id,
+        )
+        credit_seq = int(cred_reply["detail"]["seq"])
+
+        meta_reply = self._append_pilot_event(
+            request_id=deterministic_pilot_uuid4(attempt_id, "leg1_storno_meta"),
+            event_kind="pilot_storno_confirmed",
+            event_data={
+                "audit_attempt_id": attempt_id,
+                "bookmaker": canon_book,
+                "external_id": leg1_ext_id,
+                "refunded_cents": refunded_cents,
+                "cancellation_ref": cancel_ref,
+                "ledger_refund_ref": refund_ref,
+                "decision_seq": decision_seq,
+                "credit_seq": credit_seq,
+                "reason": _safe_bt_text(storno.reason, fallback="storno_confirmed", max_len=256),
+            },
+            op_id=storno.leg1_op_id,
+            ticket_id=storno.leg1_bt_ticket_id,
+            account_id=account_id,
+            effective_us=refunded_us,
+            evidence=cred_evidence,
+        )
+        return LedgerWriteResult(
+            op_id=storno.leg1_op_id,
+            ticket_id=storno.leg1_bt_ticket_id,
+            account_id=account_id,
+            seq=credit_seq,
+            state=meta_reply.get("state") or cred_reply.get("state"),
+            duplicate=bool(dec_reply.get("duplicate")) and bool(cred_reply.get("duplicate")),
+            status="storno_confirmed",
+            external_ticket_id=leg1_ext_id,
+            leg1_op_id=storno.leg1_op_id,
+            leg1_bt_ticket_id=storno.leg1_bt_ticket_id,
+            decision_seq=decision_seq,
+            credit_seq=credit_seq,
+            meta_seq=meta_reply.get("seq"),
+        )
+
+    def record_submit_uncertain(self, rec: PilotUncertainRecord | Mapping[str, Any]) -> LedgerWriteResult:
+        """Record an UNCERTAIN Leg 1 or Leg 2 submit (`submission='unknown'`, hold + critical review)."""
+        rec = _coerce_uncertain_record(rec, now_us=int(self._now_us()))
+        attempt_id = _require_strict_bt_id(rec.audit_attempt_id, "audit_attempt_id")
+        canon_book, _bt_book = _normalize_bt_book(rec.bookmaker)
+        phase = str(_unwrap_enum(rec.phase) or "").strip().upper()
+        if phase not in ("LEG1", "LEG2"):
+            raise PilotLedgerError("invalid_phase", f"phase must be LEG1 or LEG2, got {rec.phase!r}")
+        expected_book = "FortunaSK" if phase == "LEG1" else "NikeSK"
+        if canon_book != expected_book:
+            raise PilotLedgerError(
+                "invalid_phase_bookmaker",
+                f"Phase {phase} requires {expected_book}, got {canon_book}",
+            )
+        if rec.leg1_op_id is not None:
+            _bt_cmd.check_id(rec.leg1_op_id)
+        stake_cents = _require_pos_cents(rec.stake_cents, "stake_cents")
+        effective_us = _require_us(rec.effective_us, "effective_us")
+        reason = _safe_bt_text(rec.reason, fallback=f"pilot_{phase.lower()}_submit_uncertain", max_len=256)
+        account_id = self.resolve_account_id(canon_book)
+
+        ev_ref = _require_strict_bt_id(f"pilot:{attempt_id}:{phase.lower()}:uncertain", "evidence_reference")
+        evidence = {"type": "operator_attestation", "reference": ev_ref, "at_us": effective_us}
+
+        details: dict[str, Any] = {
+            "reason": reason,
+            "effective_us": effective_us,
+            "upper_minor": stake_cents,
+            "attempted_minor": stake_cents,
+            "evidence": evidence,
+        }
+        observed: dict[str, Any] = {}
+        if rec.observed_ticket_id:
+            observed["external_id"] = _require_strict_bt_id(rec.observed_ticket_id, "observed_ticket_id")
+        if rec.observed_odds is not None:
+            observed["accepted_odds"] = canonical_bt_odds(rec.observed_odds)
+        if rec.submitted_us is not None:
+            observed["submitted_us"] = _require_us(rec.submitted_us, "submitted_us")
+        if observed:
+            details["observed"] = observed
+
+        snapshot = _build_snapshot(
+            sport=rec.sport,
+            home=rec.home,
+            away=rec.away,
+            canonical_market=rec.canonical_market,
+            start=rec.start,
+            competition=rec.competition,
+            event_id=rec.event_id,
+        )
+        native = _build_native(
+            bookmaker_canon=canon_book,
+            outcome=rec.outcome,
+            description=rec.description or f"{rec.home} - {rec.away}: {rec.outcome}",
+            audit_attempt_id=attempt_id,
+            unverified_pilot_override=bool(rec.unverified_pilot_override),
+            source=rec.source,
+            fixture=rec.fixture,
+            market_id=rec.market_id,
+            selection_id=rec.selection_id,
+            market_name=rec.market_name,
+            selection_name=rec.selection_name,
+            event_name=rec.event_name or (f"{rec.home} - {rec.away}" if rec.home and rec.away else None),
+            extra_tag=f"{phase.lower()}|uncertain",
+        )
+        cmd_data: dict[str, Any] = {
+            "account": account_id,
+            "snapshot": snapshot,
+            "native": native,
+            "submission": "unknown",
+            "details": details,
+        }
+        if rec.leg1_op_id is not None:
+            cmd_data["parent"] = rec.leg1_op_id
+
+        semantic = {
+            "action": "record_external",
+            "account": account_id,
+            "submission": "unknown",
+            "evidence_ref": ev_ref,
+            "reason": reason,
+            "effective_us": effective_us,
+            "upper_minor": stake_cents,
+            "attempted_minor": stake_cents,
+        }
+        reply = self._replay_or_apply(
+            request_id=deterministic_pilot_uuid4(attempt_id, f"{phase.lower()}_submit_uncertain"),
+            action="record_external",
+            data=cmd_data,
+            semantic_key=semantic,
+            account_id=account_id,
+        )
+        detail = reply["detail"]
+        op_id = str(detail["op"])
+        bt_ticket_id = str(detail["ticket"])
+
+        with self._ledger.locked() as db:
+            rrow = db.execute(
+                "SELECT id FROM reviews WHERE ticket=? AND reason='unknown' AND resolved_seq IS NULL ORDER BY opened_seq DESC LIMIT 1",
+                (bt_ticket_id,),
+            ).fetchone()
+            review_id = str(rrow["id"]) if rrow is not None else None
+
+        meta_reply = self._append_pilot_event(
+            request_id=deterministic_pilot_uuid4(attempt_id, f"{phase.lower()}_uncertain_meta"),
+            event_kind="pilot_submit_uncertain",
+            event_data={
+                "audit_attempt_id": attempt_id,
+                "phase": phase,
+                "bookmaker": canon_book,
+                "stake_cents": stake_cents,
+                "reason": reason,
+                "unverified_pilot_override": bool(rec.unverified_pilot_override),
+            },
+            op_id=op_id,
+            ticket_id=bt_ticket_id,
+            account_id=account_id,
+            effective_us=effective_us,
+            evidence=evidence,
+        )
+        return LedgerWriteResult(
+            op_id=op_id,
+            ticket_id=bt_ticket_id,
+            account_id=account_id,
+            seq=detail.get("seq"),
+            state=meta_reply.get("state") or reply.get("state"),
+            duplicate=bool(reply.get("duplicate")) and bool(meta_reply.get("duplicate")),
+            status="submit_uncertain",
+            external_ticket_id=observed.get("external_id"),
+            review_id=review_id,
+            leg1_op_id=rec.leg1_op_id or (op_id if phase == "LEG1" else None),
+            meta_seq=meta_reply.get("seq"),
+        )
+
+    def record_needs_manual(self, req: PilotManualRequired | Mapping[str, Any]) -> LedgerWriteResult:
+        """Flag an already-accepted Leg 1 as `recovery_required` (`NEEDS_MANUAL`) without altering open exposure."""
+        req = _coerce_manual_required(req, now_us=int(self._now_us()))
+        attempt_id = _require_strict_bt_id(req.audit_attempt_id, "audit_attempt_id")
+        _bt_cmd.check_id(req.leg1_op_id)
+        _bt_cmd.check_id(req.leg1_bt_ticket_id)
+        leg1_ext_id = _require_strict_bt_id(req.leg1_ticket_id, "leg1_ticket_id")
+        canon_book, bt_book = _normalize_bt_book(req.bookmaker)
+        if canon_book != "FortunaSK":
+            raise PilotLedgerError("invalid_leg1_bookmaker", f"Leg 1 manual intervention must be FortunaSK, got {canon_book}")
+        effective_us = _require_us(req.effective_us, "effective_us")
+        due_us = _require_us(req.storno_deadline_us, "storno_deadline_us") if req.storno_deadline_us is not None else None
+        status_tag = _safe_bt_text(req.status, fallback="NEEDS_MANUAL", max_len=64)
+        reason = _safe_bt_text(req.reason, fallback="storno_failed_needs_manual", max_len=320)
+        if req.leg2_op_id is not None:
+            _bt_cmd.check_id(req.leg2_op_id)
+        if req.leg2_bt_ticket_id is not None:
+            _bt_cmd.check_id(req.leg2_bt_ticket_id)
+
+        with self._ledger.locked() as db:
+            trow = db.execute(
+                """SELECT t.id, t.op, t.account, t.submission, t.external_id, t.accepted_minor,
+                          o.closed_us, o.state AS op_state, a.book AS account_book
+                   FROM tickets t
+                   JOIN operations o ON o.id = t.op
+                   JOIN accounts a ON a.id = t.account
+                   WHERE t.id=?""",
+                (req.leg1_bt_ticket_id,),
+            ).fetchone()
+            if trow is None or trow["op"] != req.leg1_op_id:
+                raise PilotLedgerError("not_found", "Leg 1 ticket/operation not found", status=404)
+            if trow["account_book"] != bt_book:
+                raise PilotLedgerError(
+                    "bookmaker_mismatch",
+                    f"Leg 1 account book is {trow['account_book']!r}, request has {bt_book!r}",
+                    status=409,
+                )
+            if trow["submission"] != "accepted":
+                raise PilotLedgerError(
+                    "invalid_ticket_state",
+                    f"Leg 1 ticket submission is {trow['submission']!r}, expected 'accepted'",
+                    status=409,
+                )
+            if trow["external_id"] != leg1_ext_id:
+                raise PilotLedgerError(
+                    "ticket_mismatch",
+                    f"Leg 1 external_id mismatch: ledger has {trow['external_id']!r}, request has {leg1_ext_id!r}",
+                    status=409,
+                )
+            if trow["closed_us"] is not None or trow["op_state"] in ("fully_refunded", "fully_settled", "closed"):
+                raise PilotLedgerError(
+                    "operation_already_resolved",
+                    f"Leg 1 operation {req.leg1_op_id} is already {trow['op_state']!r}/closed",
+                    status=409,
+                )
+            open_cost = int(
+                db.execute(
+                    "SELECT COALESCE(SUM(open_cost), 0) FROM entries WHERE ticket=?",
+                    (req.leg1_bt_ticket_id,),
+                ).fetchone()[0]
+            )
+            if open_cost <= 0:
+                raise PilotLedgerError(
+                    "operation_already_resolved",
+                    f"Leg 1 ticket {req.leg1_bt_ticket_id} has zero open exposure",
+                    status=409,
+                )
+            account_id = str(trow["account"])
+
+        ev_ref = _require_strict_bt_id(f"pilot:{attempt_id}:needs_manual:{leg1_ext_id}", "evidence_reference")
+        evidence = {"type": "operator_attestation", "reference": ev_ref, "at_us": effective_us}
+        event_data: dict[str, Any] = {
+            "audit_attempt_id": attempt_id,
+            "bookmaker": canon_book,
+            "external_id": leg1_ext_id,
+            "pilot_status": status_tag,
+            "reason": reason,
+            "remaining_storno_sec": req.remaining_storno_sec,
+            "storno_deadline_us": due_us,
+            "leg2_op_id": req.leg2_op_id,
+            "leg2_bt_ticket_id": req.leg2_bt_ticket_id,
+            "unverified_pilot_override": bool(req.unverified_pilot_override),
+        }
+        reply = self._append_pilot_event(
+            request_id=deterministic_pilot_uuid4(attempt_id, f"needs_manual:{status_tag}"),
+            event_kind="pilot_needs_manual",
+            event_data=event_data,
+            op_id=req.leg1_op_id,
+            ticket_id=req.leg1_bt_ticket_id,
+            account_id=account_id,
+            effective_us=effective_us,
+            evidence=evidence,
+            review_reason="recovery_required",
+            review_due_us=due_us,
+        )
+        return LedgerWriteResult(
+            op_id=req.leg1_op_id,
+            ticket_id=req.leg1_bt_ticket_id,
+            account_id=account_id,
+            seq=reply.get("seq"),
+            state=reply.get("state"),
+            duplicate=bool(reply.get("duplicate")),
+            status="needs_manual",
+            external_ticket_id=leg1_ext_id,
+            review_id=reply.get("review_id"),
+            leg1_op_id=req.leg1_op_id,
+            leg1_bt_ticket_id=req.leg1_bt_ticket_id,
+            meta_seq=reply.get("seq"),
+        )
+
+    def record_leg2_unhedged(
+        self,
+        fill_or_mapping: PilotLeg2Unhedged | PilotLegFill | Mapping[str, Any],
+        *,
+        leg1_op_id: str | None = None,
+        reason: str | None = None,
+    ) -> LedgerWriteResult:
+        """Record an accepted/capped NikeSK Leg 2 that left the arb unhedged (`recovery_required`).
+
+        Ensures real NikeSK spend is recorded in BetTracker v2 via stock
+        `record_external(submission='accepted', parent=leg1_op_id)` and immediately
+        opens a `recovery_required` review (`pilot_leg2_unhedged` audit event) so
+        Action Center surfaces both legs and attribution blocks premature P/L.
+        """
+        rec = _coerce_leg2_unhedged(
+            fill_or_mapping,
+            now_us=int(self._now_us()),
+            leg1_op_id=leg1_op_id,
+            reason=reason,
+        )
+        attempt_id = _require_strict_bt_id(rec.audit_attempt_id, "audit_attempt_id")
+        _bt_cmd.check_id(rec.leg1_op_id)
+        canon_book, _bt_book = _normalize_bt_book(rec.bookmaker)
+        if canon_book != "NikeSK":
+            raise PilotLedgerError("invalid_leg2_bookmaker", f"Unhedged Leg 2 must be NikeSK, got {canon_book}")
+        leg2_ext_id = _require_strict_bt_id(rec.ticket_id, "ticket_id")
+        leg2_stake = _require_pos_cents(rec.stake_cents, "stake_cents")
+        leg2_odds_str = canonical_bt_odds(rec.odds)
+        accepted_us = _require_us(rec.accepted_us, "accepted_us")
+        submitted_us = _require_us(rec.submitted_us, "submitted_us") if rec.submitted_us is not None else accepted_us
+        if submitted_us > accepted_us:
+            raise PilotLedgerError("invalid_timestamp", "submitted_us must be <= accepted_us")
+        due_us = _require_us(rec.storno_deadline_us, "storno_deadline_us") if rec.storno_deadline_us is not None else None
+        ev_type = _normalize_evidence_type(rec.evidence_type, require_strong=True)
+        ev_ref = _require_strict_bt_id(
+            rec.evidence_reference or f"pilot:{attempt_id}:leg2_unhedged:{leg2_ext_id}",
+            "evidence_reference",
+        )
+        safe_reason = _safe_bt_text(rec.reason, fallback="leg2_unhedged_manual_required", max_len=320)
+
+        with self._ledger.locked() as db:
+            parent_op = db.execute("SELECT id FROM operations WHERE id=?", (rec.leg1_op_id,)).fetchone()
+            if parent_op is None:
+                raise PilotLedgerError("not_found", f"Leg 1 operation {rec.leg1_op_id} not found", status=404)
+
+        account_id = self.resolve_account_id(canon_book)
+        evidence: dict[str, Any] = {"type": ev_type, "reference": ev_ref, "at_us": accepted_us}
+        if rec.evidence_sha256 is not None:
+            if not isinstance(rec.evidence_sha256, str) or not _SHA256_RE.fullmatch(rec.evidence_sha256):
+                raise PilotLedgerError("invalid_sha256", "evidence_sha256 must be 64 lowercase hex chars")
+            evidence["sha256"] = rec.evidence_sha256
+
+        snapshot = _build_snapshot(
+            sport=rec.sport,
+            home=rec.home,
+            away=rec.away,
+            canonical_market=rec.canonical_market,
+            start=rec.start,
+            competition=rec.competition,
+            event_id=rec.event_id,
+        )
+        native = _build_native(
+            bookmaker_canon=canon_book,
+            outcome=rec.outcome,
+            description=rec.description or f"{rec.home} - {rec.away}: {rec.outcome}",
+            audit_attempt_id=attempt_id,
+            unverified_pilot_override=bool(rec.unverified_pilot_override),
+            source=rec.source,
+            fixture=rec.fixture,
+            market_id=rec.market_id,
+            selection_id=rec.selection_id,
+            market_name=rec.market_name,
+            selection_name=rec.selection_name,
+            event_name=rec.event_name or (f"{rec.home} - {rec.away}" if rec.home and rec.away else None),
+            extra_tag="leg2|unhedged|capped" if rec.capped else "leg2|unhedged",
+        )
+        cmd_data: dict[str, Any] = {
+            "account": account_id,
+            "parent": rec.leg1_op_id,
+            "snapshot": snapshot,
+            "native": native,
+            "submission": "accepted",
+            "details": {
+                "external_id": leg2_ext_id,
+                "accepted_minor": leg2_stake,
+                "accepted_odds": leg2_odds_str,
+                "accepted_us": accepted_us,
+                "submitted_us": submitted_us,
+                "evidence": evidence,
+            },
+        }
+        semantic = {
+            "action": "record_external",
+            "account": account_id,
+            "submission": "accepted",
+            "evidence_ref": ev_ref,
+            "external_id": leg2_ext_id,
+            "accepted_minor": leg2_stake,
+            "accepted_odds": leg2_odds_str,
+            "accepted_us": accepted_us,
+        }
+        reply = self._replay_or_apply(
+            request_id=deterministic_pilot_uuid4(attempt_id, "leg2_unhedged"),
+            action="record_external",
+            data=cmd_data,
+            semantic_key=semantic,
+            account_id=account_id,
+        )
+        detail = reply["detail"]
+        leg2_op_id = str(detail["op"])
+        leg2_bt_ticket_id = str(detail["ticket"])
+
+        meta_reply = self._append_pilot_event(
+            request_id=deterministic_pilot_uuid4(attempt_id, "leg2_unhedged_meta"),
+            event_kind="pilot_leg2_unhedged",
+            event_data={
+                "phase": "LEG2",
+                "audit_attempt_id": attempt_id,
+                "leg1_op_id": rec.leg1_op_id,
+                "bookmaker": canon_book,
+                "external_id": leg2_ext_id,
+                "stake_cents": leg2_stake,
+                "odds": leg2_odds_str,
+                "capped": bool(rec.capped),
+                "unverified_pilot_override": bool(rec.unverified_pilot_override),
+                "reason": safe_reason,
+                "storno_deadline_us": due_us,
+            },
+            op_id=leg2_op_id,
+            ticket_id=leg2_bt_ticket_id,
+            account_id=account_id,
+            effective_us=accepted_us,
+            evidence=evidence,
+            review_reason="recovery_required",
+            review_due_us=due_us,
+        )
+        return LedgerWriteResult(
+            op_id=leg2_op_id,
+            ticket_id=leg2_bt_ticket_id,
+            account_id=account_id,
+            seq=detail.get("seq"),
+            state=meta_reply.get("state") or reply.get("state"),
+            duplicate=bool(reply.get("duplicate")) and bool(meta_reply.get("duplicate")),
+            status="leg2_unhedged",
+            external_ticket_id=leg2_ext_id,
+            review_id=meta_reply.get("review_id"),
+            leg1_op_id=rec.leg1_op_id,
+            meta_seq=meta_reply.get("seq"),
+        )
