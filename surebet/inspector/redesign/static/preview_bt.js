@@ -326,7 +326,7 @@ export function deriveDailySummary(daily) {
     ? pv.exceeded
     : dailyLimit != null ? placedCount >= dailyLimit : false;
   const limitText = dailyLimit != null ? `${placedCount} / ${dailyLimit}` : `${placedCount} / –`;
-  const roiNum = row?.roi_pct != null && row.roi_pct !== "" ? Number(row.roi_pct) : null;
+  const roiNum = parseFiniteNum(row?.roi_pct);
 
   return {
     date: daily?.date || null,
@@ -334,7 +334,7 @@ export function deriveDailySummary(daily) {
     scale,
     pnlMinor: Number.isSafeInteger(row?.pnl_minor) ? row.pnl_minor : null,
     turnoverMinor: Number.isSafeInteger(row?.turnover_minor) ? row.turnover_minor : null,
-    roiPct: roiNum != null && Number.isFinite(roiNum) ? roiNum : null,
+    roiPct: roiNum,
     openCount: Number.isSafeInteger(row?.open_count) ? row.open_count : 0,
     activeExposureMinor: Number.isSafeInteger(row?.active_exposure_minor)
       ? row.active_exposure_minor
@@ -514,13 +514,18 @@ function fmtDateShort(us) {
   }
 }
 
-function fmtPct(pct, bps) {
-  if (pct != null && pct !== "" && Number.isFinite(Number(pct))) {
-    return fmt.pct(Number(pct));
-  }
-  if (Number.isFinite(Number(bps))) {
-    return fmt.pct(Number(bps) / 100);
-  }
+function parseFiniteNum(v) {
+  if (v == null || v === "" || typeof v === "boolean") return null;
+  if (typeof v === "string" && v.trim() === "") return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+export function fmtPct(pct, bps) {
+  const p = parseFiniteNum(pct);
+  if (p !== null) return fmt.pct(p);
+  const b = parseFiniteNum(bps);
+  if (b !== null) return fmt.pct(b / 100);
   return "–";
 }
 
@@ -609,34 +614,49 @@ function opRealizedPnl(op, attr = null) {
   return { text: "Otvorené", cls: "muted" };
 }
 
-function allowedActionsForRow(row) {
+function isAcceptedTicket(rec) {
+  if (!rec || typeof rec !== "object") return false;
+  if (rec.kind === "cashflow") return false;
+  return !rec.submission || rec.submission === "accepted";
+}
+
+function canAttachExternalId(row, selectedTicketId = null) {
+  if (!row || row.classification === "balance_only_row" || row.informational_only === true) return false;
+  const stmtHasExt = Boolean(row.statement && (row.statement.external_ticket_id || row.statement.ticket_id));
+  if (!stmtHasExt) return false;
+  if (row.classification === "ambiguous") {
+    const cands = Array.isArray(row.candidates) ? row.candidates : [];
+    if (selectedTicketId) {
+      const cand = cands.find((c) => (c.ticket_id || c.id) === selectedTicketId);
+      return isAcceptedTicket(cand);
+    }
+    return cands.some((c) => isAcceptedTicket(c));
+  }
+  return isAcceptedTicket(row.ledger_match);
+}
+
+function allowedActionsForRow(row, selectedTicketId = null) {
   if (row?.classification === "balance_only_row") return ["ignore"];
+  const allowAttach = canAttachExternalId(row, selectedTicketId);
+  let base = null;
   if (Array.isArray(row?.allowed_actions) && row.allowed_actions.length) {
     const filtered = row.allowed_actions.filter((a) => VALID_STATEMENT_ACTION_SET.has(a));
-    if (filtered.length) return filtered;
+    if (filtered.length) base = filtered;
   }
-  const cls = row?.classification;
-  const lm = row?.ledger_match || null;
-  const stmtHasExt = Boolean(row?.statement && (row.statement.external_ticket_id || row.statement.ticket_id));
-  const lmAccepted = !lm || !lm.submission || lm.submission === "accepted";
-  const cands = Array.isArray(row?.candidates) ? row.candidates : [];
-  const anyAcceptedCand = cls !== "ambiguous" || cands.some((c) => !c.submission || c.submission === "accepted");
-  const allowAttach = stmtHasExt && ((Boolean(lm) && lmAccepted) || (cls === "ambiguous" && anyAcceptedCand));
-
-  if (cls === "exact_match") {
-    return allowAttach ? ["attach_external_id", "acknowledge_match", "ignore"] : ["acknowledge_match", "ignore"];
+  if (!base) {
+    const cls = row?.classification;
+    if (cls === "exact_match") {
+      base = ["attach_external_id", "acknowledge_match", "ignore"];
+    } else if (cls === "discrepancy") {
+      base = ["flag_review", "attach_external_id", "acknowledge_match", "ignore"];
+    } else if (cls === "ambiguous") {
+      base = ["ignore", "attach_external_id", "acknowledge_match", "flag_review"];
+    } else {
+      base = ["flag_review", "ignore"];
+    }
   }
-  if (cls === "discrepancy") {
-    return allowAttach
-      ? ["flag_review", "attach_external_id", "acknowledge_match", "ignore"]
-      : ["flag_review", "acknowledge_match", "ignore"];
-  }
-  if (cls === "ambiguous") {
-    return allowAttach
-      ? ["ignore", "attach_external_id", "acknowledge_match", "flag_review"]
-      : ["ignore", "acknowledge_match", "flag_review"];
-  }
-  return ["flag_review", "ignore"];
+  const guarded = allowAttach ? base : base.filter((a) => a !== "attach_external_id");
+  return guarded.length ? guarded : ["ignore"];
 }
 
 function defaultSelectionForRow(row) {
@@ -667,13 +687,16 @@ function formatStatementSide(obj, cur, sc) {
   const bits = [];
   const ext = obj.external_ticket_id || obj.ticket_id || obj.external_id;
   if (ext) bits.push(String(ext));
-  if (Number.isSafeInteger(obj.stake_minor)) bits.push(`vklad ${formatMinor(obj.stake_minor, sc, cur)}`);
+  const stakeVal = Number.isSafeInteger(obj.stake_minor) ? obj.stake_minor
+    : Number.isSafeInteger(obj.accepted_minor) ? obj.accepted_minor : null;
+  if (stakeVal != null) bits.push(`vklad ${formatMinor(stakeVal, sc, cur)}`);
   if (Number.isSafeInteger(obj.payout_minor)) bits.push(`výplata ${formatMinor(obj.payout_minor, sc, cur)}`);
   if (Number.isSafeInteger(obj.amount_minor) && obj.stake_minor == null && obj.payout_minor == null) {
     bits.push(`suma ${formatMinor(obj.amount_minor, sc, cur)}`);
   }
   if (obj.odds != null) bits.push(`@ ${obj.odds}`);
-  if (obj.status) bits.push(String(obj.status));
+  const stLabel = obj.status || obj.canonical_status || obj.submission;
+  if (stLabel) bits.push(String(stLabel));
   if (Number.isSafeInteger(obj.balance_minor)) bits.push(`zostatok ${formatMinor(obj.balance_minor, sc, cur)}`);
   if (obj.timestamp_iso || obj.timestamp) bits.push(String(obj.timestamp_iso || obj.timestamp));
   else if (Number.isSafeInteger(obj.timestamp_us)) bits.push(fmtUsShort(obj.timestamp_us));
@@ -699,6 +722,7 @@ export function createBetTrackerV2Controller({
   // Kľúč vlastníka existuje VÝHRADNE v tejto uzatvorenej premennej v RAM.
   let authKey = null;
   let generation = 0;
+  let viewRequestSeq = 0;
   let mountedRoot = null;
   let currentView = "tracker";
   let readinessOpen = false;
@@ -773,7 +797,7 @@ export function createBetTrackerV2Controller({
     if (authKey) armIdle();
   };
   const onPageHide = () => {
-    if (authKey) wipeState(null);
+    if (authKey || unlockBusy) wipeState(null);
   };
 
   function bindGlobalListeners() {
@@ -828,6 +852,7 @@ export function createBetTrackerV2Controller({
   function wipeState(message = null) {
     authKey = null;
     generation += 1;
+    viewRequestSeq += 1;
     clearIdleTimer();
     unbindGlobalListeners();
     idleDeadline = 0;
@@ -839,9 +864,10 @@ export function createBetTrackerV2Controller({
     if (mountedRoot) paint();
   }
 
-  async function apiRequest(method, path, { query = null, body = undefined } = {}) {
+  async function apiRequest(method, path, { query = null, body = undefined, token = null } = {}) {
     const gen = generation;
-    const key = authKey;
+    const explicitToken = typeof token === "string" && token.length > 0 ? token : null;
+    const key = explicitToken || authKey;
     if (!key) {
       const err = new Error("Zamknuté");
       err.locked = true;
@@ -878,19 +904,19 @@ export function createBetTrackerV2Controller({
       if (res && typeof res.json === "function") data = await res.json();
     } catch { /* ne-JSON odpoveď */ }
 
-    if (!authKey || gen !== generation) {
+    if ((!explicitToken && !authKey) || gen !== generation) {
       const err = new Error("Zamknuté");
       err.stale = true;
       throw err;
     }
     if (res.status === 401 || res.status === 403) {
-      wipeState("Oprávnenie bolo odmietnuté. Zadaj kľúč znova.");
+      wipeState(explicitToken ? "Kľúč bol odmietnutý." : "Oprávnenie bolo odmietnuté. Zadaj kľúč znova.");
       const err = new Error("Kľúč bol odmietnutý.");
       err.status = res.status;
       err.data = data;
       throw err;
     }
-    if (!res.ok) {
+    if (!res.ok || (explicitToken && res.status !== 200)) {
       const msg = (data && (data.message || data.error)) || `HTTP ${res.status}`;
       const err = new Error(msg);
       err.status = res.status;
@@ -912,9 +938,11 @@ export function createBetTrackerV2Controller({
     }
   }
 
-  async function loadViewData(view, { skipOverview = false } = {}) {
+  async function loadViewData(view, { skipOverview = false, force = false } = {}) {
     if (!authKey) return;
     const gen = generation;
+    const seq = ++viewRequestSeq;
+    const isStale = () => !authKey || gen !== generation || seq !== viewRequestSeq;
     viewLoading = true;
     viewError = null;
     if (mountedRoot) paint();
@@ -922,13 +950,13 @@ export function createBetTrackerV2Controller({
     try {
       if (view === "tracker") {
         const [ov, daily, readiness, ops, opsAttr] = await Promise.all([
-          skipOverview && cache.overview ? Promise.resolve(cache.overview) : apiRequest("GET", "/overview"),
+          !force && skipOverview && cache.overview ? Promise.resolve(cache.overview) : apiRequest("GET", "/overview"),
           safeOptionalGet("/daily"),
           safeOptionalGet("/readiness"),
           safeOptionalGet("/operations", { query: { limit: 20 } }),
           safeOptionalGet("/attribution", { query: { limit: 20 } }),
         ]);
-        if (!authKey || gen !== generation) return;
+        if (isStale()) return;
         cache.overview = ov;
         if (daily !== null) cache.daily = daily;
         if (readiness !== null) cache.readiness = readiness;
@@ -936,41 +964,71 @@ export function createBetTrackerV2Controller({
         if (opsAttr !== null) cache.overviewAttribution = opsAttr;
         notifyWallet(extractWalletFromOverview(ov));
       } else if (view === "bt-bankroll") {
-        const [bankroll, readiness] = await Promise.all([
+        const [bankroll, readiness, ov, daily] = await Promise.all([
           apiRequest("GET", "/bankroll"),
-          cache.readiness ? Promise.resolve(cache.readiness) : safeOptionalGet("/readiness"),
+          force || !cache.readiness ? safeOptionalGet("/readiness") : Promise.resolve(cache.readiness),
+          force ? safeOptionalGet("/overview") : Promise.resolve(null),
+          force ? safeOptionalGet("/daily") : Promise.resolve(null),
         ]);
-        if (!authKey || gen !== generation) return;
+        if (isStale()) return;
         cache.bankroll = bankroll;
         if (readiness !== null) cache.readiness = readiness;
+        if (ov !== null) {
+          cache.overview = ov;
+          notifyWallet(extractWalletFromOverview(ov));
+        }
+        if (daily !== null) cache.daily = daily;
       } else if (view === "bt-actions") {
-        const [actions, readiness] = await Promise.all([
+        const [actions, readiness, ov, daily] = await Promise.all([
           apiRequest("GET", "/actions"),
-          cache.readiness ? Promise.resolve(cache.readiness) : safeOptionalGet("/readiness"),
+          force || !cache.readiness ? safeOptionalGet("/readiness") : Promise.resolve(cache.readiness),
+          force ? safeOptionalGet("/overview") : Promise.resolve(null),
+          force ? safeOptionalGet("/daily") : Promise.resolve(null),
         ]);
-        if (!authKey || gen !== generation) return;
+        if (isStale()) return;
         cache.actions = actions;
         if (readiness !== null) cache.readiness = readiness;
+        if (ov !== null) {
+          cache.overview = ov;
+          notifyWallet(extractWalletFromOverview(ov));
+        }
+        if (daily !== null) cache.daily = daily;
       } else if (view === "bt-attribution") {
-        const [attribution, readiness] = await Promise.all([
+        const [attribution, readiness, ov, daily] = await Promise.all([
           apiRequest("GET", "/attribution"),
-          cache.readiness ? Promise.resolve(cache.readiness) : safeOptionalGet("/readiness"),
+          force || !cache.readiness ? safeOptionalGet("/readiness") : Promise.resolve(cache.readiness),
+          force ? safeOptionalGet("/overview") : Promise.resolve(null),
+          force ? safeOptionalGet("/daily") : Promise.resolve(null),
         ]);
-        if (!authKey || gen !== generation) return;
+        if (isStale()) return;
         cache.attribution = attribution;
         if (readiness !== null) cache.readiness = readiness;
+        if (ov !== null) {
+          cache.overview = ov;
+          notifyWallet(extractWalletFromOverview(ov));
+        }
+        if (daily !== null) cache.daily = daily;
       } else if (view === "bt-statements") {
-        if (!cache.readiness) {
-          const readiness = await safeOptionalGet("/readiness");
-          if (!authKey || gen !== generation) return;
+        if (force || !cache.readiness) {
+          const [readiness, ov, daily] = await Promise.all([
+            safeOptionalGet("/readiness"),
+            force ? safeOptionalGet("/overview") : Promise.resolve(null),
+            force ? safeOptionalGet("/daily") : Promise.resolve(null),
+          ]);
+          if (isStale()) return;
           if (readiness !== null) cache.readiness = readiness;
+          if (ov !== null) {
+            cache.overview = ov;
+            notifyWallet(extractWalletFromOverview(ov));
+          }
+          if (daily !== null) cache.daily = daily;
         }
       }
     } catch (err) {
-      if (!authKey || gen !== generation || err?.status === 401 || err?.status === 403 || err?.stale) return;
+      if (isStale() || err?.status === 401 || err?.status === 403 || err?.stale) return;
       viewError = err?.message || "Nepodarilo sa načítať dáta BetTrackera.";
     } finally {
-      if (authKey && gen === generation) {
+      if (!isStale()) {
         viewLoading = false;
         if (mountedRoot) paint();
       }
@@ -992,14 +1050,14 @@ export function createBetTrackerV2Controller({
     if (mountedRoot) paint();
 
     generation += 1;
-    authKey = norm.key;
     const gen = generation;
     try {
-      const ov = await apiRequest("GET", "/overview");
-      if (!authKey || gen !== generation) {
+      const ov = await apiRequest("GET", "/overview", { token: norm.key });
+      if (gen !== generation) {
         return { ok: false, error: "Zamknuté." };
       }
       cache.overview = ov;
+      authKey = norm.key;
       unlockBusy = false;
       bindGlobalListeners();
       armIdle();
@@ -1010,7 +1068,7 @@ export function createBetTrackerV2Controller({
       }
       return { ok: true, overview: ov };
     } catch (err) {
-      if (gen === generation && authKey !== null) {
+      if (gen === generation) {
         const msg = err?.status === 401 || err?.status === 403
           ? "Kľúč bol odmietnutý."
           : `BetTracker sa nepodarilo odomknúť: ${err?.message || "chyba siete"}`;
@@ -1024,10 +1082,11 @@ export function createBetTrackerV2Controller({
     const target = normalizeView(nextView);
     currentView = target;
     viewError = null;
+    viewRequestSeq += 1;
     if (typeof window !== "undefined" && window.location?.pathname?.endsWith("preview.html")) {
       try { window.history?.replaceState?.(null, "", `static/preview.html#${target}`); } catch { /* ignore */ }
     }
-    if (authKey) {
+    if (authKey && !unlockBusy) {
       armIdle();
       loadViewData(target);
     } else if (mountedRoot) {
@@ -1151,7 +1210,7 @@ export function createBetTrackerV2Controller({
             icon: "refresh",
             cls: "sm ghost",
             disabled: viewLoading,
-            onClick: () => loadViewData(currentView),
+            onClick: () => loadViewData(currentView, { force: true }),
           }),
           btn("Zamknúť", {
             icon: "lock",
@@ -1324,7 +1383,6 @@ export function createBetTrackerV2Controller({
       Number.isSafeInteger(pt.betting_equity_minor) ? pt.betting_equity_minor / scaleDiv : null,
     ]).filter(([, y]) => y != null);
     const chartWidth = Math.min(760, Math.max(280, (mountedRoot?.clientWidth || 640) - 56));
-    const spanMs = pts.length >= 2 ? pts[pts.length - 1][0] - pts[0][0] : 0;
 
     const chartCard = h("section", { class: "card card-pad p-bt-panel" },
       h("div", { class: "bt-card-head" },
@@ -1342,8 +1400,8 @@ export function createBetTrackerV2Controller({
             zero: true,
             label: `Krivka herného equity v mene ${cur}`,
             xTicks: pts.length <= 1 ? 1 : Math.min(5, pts.length),
-            xFmt: (x) => spanMs > 0 && x > 1e11
-              ? fmtDateShort(Math.round(x * 1000))
+            xFmt: (x) => x > 1e11
+              ? fmtDateShort(x > 1e14 ? Math.round(x) : Math.round(x * 1000))
               : `#${Math.round(x)}`,
             yFmt: (y) => formatMinor(Math.round(y * scaleDiv), sc, cur),
           },
@@ -1373,8 +1431,9 @@ export function createBetTrackerV2Controller({
       conc.length
         ? h("div", { class: "p-bt-conc-list" },
           ...conc.map((r) => {
-            const pct = Number.isFinite(Number(r.share_bps))
-              ? Math.max(0, Math.min(100, Number(r.share_bps) / 100))
+            const rawShare = parseFiniteNum(r.share_bps);
+            const pct = rawShare !== null
+              ? Math.max(0, Math.min(100, rawShare / 100))
               : 0;
             const barTone = pct >= 55 ? "bad" : pct >= 35 ? "warn" : "ok";
             const rCur = r.currency || cur;
@@ -1618,7 +1677,28 @@ export function createBetTrackerV2Controller({
         ? { action: "ignore", ticket_id: null, note: "" }
         : (cache.stmtSelections[row.row_id] || defaultSelectionForRow(row));
       const allowed = allowedActionsForRow(row);
-      const action = allowed.includes(sel.action) ? sel.action : allowed[0];
+      const rawAction = sel.action || allowed[0];
+      if (!isBalance && rawAction === "attach_external_id") {
+        if (row.classification === "ambiguous" && !sel.ticket_id) {
+          cache.stmtError = `Nejednoznačný riadok #${row.row_number ?? row.row_id}: vyber konkrétny tiket alebo zvoľ „Ignorovať“.`;
+          if (mountedRoot) paint();
+          return;
+        }
+        const target = row.classification === "ambiguous"
+          ? (row.candidates || []).find((c) => (c.ticket_id || c.id) === sel.ticket_id)
+          : row.ledger_match;
+        if (target && target.submission && target.submission !== "accepted") {
+          cache.stmtError = `Riadok #${row.row_number ?? row.row_id}: externé ID možno pripojiť len k prijatému tiketu (stav ${target.submission}). Najprv potvrď prijatie štandardným dokladom alebo otvor revíziu.`;
+          if (mountedRoot) paint();
+          return;
+        }
+        if (!canAttachExternalId(row, sel.ticket_id || null)) {
+          cache.stmtError = `Riadok #${row.row_number ?? row.row_id}: externé ID nemožno pripojiť pre tento riadok (vyžaduje prijatý tiket a externé ID vo výpise).`;
+          if (mountedRoot) paint();
+          return;
+        }
+      }
+      const action = allowed.includes(rawAction) ? rawAction : allowed[0];
       const ticketId = sel.ticket_id || (row.ledger_match && (row.ledger_match.ticket_id || row.ledger_match.id)) || null;
       if (row.classification === "ambiguous" && (action === "attach_external_id" || action === "acknowledge_match") && !sel.ticket_id) {
         cache.stmtError = `Nejednoznačný riadok #${row.row_number ?? row.row_id}: vyber konkrétny tiket alebo zvoľ „Ignorovať“.`;
@@ -1763,6 +1843,7 @@ export function createBetTrackerV2Controller({
       const sc = Number.isInteger(prev.scale) ? prev.scale : 2;
       const sum = prev.summary || {};
       const allRows = Array.isArray(prev.rows) ? prev.rows : [];
+      const unmatchedLedger = Array.isArray(prev.unmatched_ledger_tickets) ? prev.unmatched_ledger_tickets : [];
       const shownRows = cache.stmtFilter === "all"
         ? allRows
         : allRows.filter((r) => r.classification === cache.stmtFilter);
@@ -1812,6 +1893,31 @@ export function createBetTrackerV2Controller({
               const cands = Array.isArray(row.candidates) ? row.candidates : [];
               const lm = row.ledger_match || null;
               const diffs = Array.isArray(row.diffs) ? row.diffs : [];
+              const stmtHasExt = Boolean(row.statement && (row.statement.external_ticket_id || row.statement.ticket_id));
+              const lmNotAccepted = Boolean(lm && lm.submission && lm.submission !== "accepted");
+              const ambigNoAccepted = isAmbig && cands.length > 0 && !cands.some((c) => isAcceptedTicket(c));
+              const showDisabledAttach = !isBalanceOnly && stmtHasExt && !allowed.includes("attach_external_id") && (lmNotAccepted || ambigNoAccepted);
+              const initialGuardMsg = lmNotAccepted && stmtHasExt
+                ? `Externé ID nemožno pripojiť k neprijatému tiketu (stav ${lm.submission}) — prijatie nemožno odvodiť z výpisu.`
+                : ambigNoAccepted && stmtHasExt
+                  ? "Žiadny kandidát nie je v stave prijatý (accepted) — externé ID nemožno pripojiť."
+                  : "";
+              const guardHint = !isBalanceOnly
+                ? h("div", {
+                  class: "muted p-bt-op-meta",
+                  "data-stmt-guard": showDisabledAttach ? "not-accepted" : "candidate",
+                }, initialGuardMsg)
+                : null;
+              const syncCandidateGuard = () => {
+                if (!guardHint || !isAmbig) return;
+                const curSel = cache.stmtSelections[row.row_id] || sel;
+                const picked = cands.find((c) => (c.ticket_id || c.id) === curSel.ticket_id);
+                if (curSel.action === "attach_external_id" && picked && picked.submission && picked.submission !== "accepted") {
+                  guardHint.textContent = `Vybraný tiket má stav ${picked.submission} — externé ID možno pripojiť len k prijatému tiketu (accepted).`;
+                } else {
+                  guardHint.textContent = initialGuardMsg;
+                }
+              };
 
               return h("div", { class: "p-bt-stmt-row", "data-stmt-row": row.row_id, "data-stmt-class": row.classification },
                 h("div", { class: "p-bt-stmt-row-head" },
@@ -1834,32 +1940,47 @@ export function createBetTrackerV2Controller({
                       `${d.field}: výpis ${Number.isSafeInteger(d.statement) && String(d.field).endsWith("_minor") ? formatMinor(d.statement, sc, cur) : String(d.statement ?? "–")} ≠ kniha ${Number.isSafeInteger(d.ledger) && String(d.field).endsWith("_minor") ? formatMinor(d.ledger, sc, cur) : String(d.ledger ?? "–")}`))) : null),
                 h("div", { class: "p-bt-stmt-ctrl" },
                   isBalanceOnly
-                    ? h("span", { class: "pill" }, "Len informačné")
+                    ? [
+                      h("span", { class: "pill" }, "Len informačné"),
+                      h("div", { class: "muted p-bt-op-meta" }, "Zostatok nikdy nepotvrdzuje prijatie tiketu (can_infer_acceptance = false)."),
+                    ]
                     : [
                       h("select", {
                         class: "select p-bt-stmt-select",
                         "aria-label": `Akcia pre riadok ${row.row_number ?? row.row_id}`,
                         onchange: (e) => {
-                          const cur = cache.stmtSelections[row.row_id] || sel;
-                          cache.stmtSelections[row.row_id] = { ...cur, action: e.target.value };
+                          const curSel = cache.stmtSelections[row.row_id] || sel;
+                          cache.stmtSelections[row.row_id] = { ...curSel, action: e.target.value };
+                          syncCandidateGuard();
                         },
-                      }, ...allowed.map((act) => h("option", { value: act, selected: sel.action === act },
-                        STATEMENT_ACTION_LABELS[act] || act))),
+                      },
+                        ...allowed.map((act) => h("option", { value: act, selected: sel.action === act },
+                          STATEMENT_ACTION_LABELS[act] || act)),
+                        showDisabledAttach
+                          ? h("option", { value: "attach_external_id", disabled: true }, "Pripojiť externé ID (len prijatý tiket)")
+                          : null),
                       isAmbig ? h("select", {
                         class: "select p-bt-stmt-select",
                         "aria-label": `Kandidát tiketu pre riadok ${row.row_number ?? row.row_id}`,
                         onchange: (e) => {
-                          const cur = cache.stmtSelections[row.row_id] || sel;
-                          cache.stmtSelections[row.row_id] = { ...cur, ticket_id: e.target.value || null };
+                          const curSel = cache.stmtSelections[row.row_id] || sel;
+                          cache.stmtSelections[row.row_id] = { ...curSel, ticket_id: e.target.value || null };
+                          syncCandidateGuard();
                         },
                       },
                         h("option", { value: "", selected: !sel.ticket_id }, "— vyber tiket —"),
                         ...cands.map((c) => {
                           const cid = c.ticket_id || c.id || "";
                           const stake = c.stake_minor ?? c.accepted_minor;
-                          const lbl = [cid, c.external_ticket_id || c.external_id, Number.isSafeInteger(stake) ? formatMinor(stake, sc, cur) : ""].filter(Boolean).join(" · ");
+                          const lbl = [
+                            cid,
+                            c.external_ticket_id || c.external_id,
+                            Number.isSafeInteger(stake) ? formatMinor(stake, sc, cur) : "",
+                            c.submission || "",
+                          ].filter(Boolean).join(" · ");
                           return h("option", { value: cid, selected: sel.ticket_id === cid }, lbl);
                         })) : null,
+                      showDisabledAttach || isAmbig ? guardHint : null,
                       h("input", {
                         class: "input p-bt-stmt-note",
                         type: "text",
@@ -1867,13 +1988,49 @@ export function createBetTrackerV2Controller({
                         placeholder: "Poznámka (voliteľné)",
                         value: sel.note || "",
                         oninput: (e) => {
-                          const cur = cache.stmtSelections[row.row_id] || sel;
-                          cache.stmtSelections[row.row_id] = { ...cur, note: e.target.value };
+                          const curSel = cache.stmtSelections[row.row_id] || sel;
+                          cache.stmtSelections[row.row_id] = { ...curSel, note: e.target.value };
                         },
                       }),
                     ]));
             }))
           : h("p", { class: "muted" }, "Žiadne riadky pre zvolený filter."),
+        unmatchedLedger.length
+          ? h("div", {
+            class: "p-bt-stack",
+            id: "p-bt-stmt-unmatched-ledger",
+            "data-stmt-unmatched-ledger": String(unmatchedLedger.length),
+            style: { marginTop: "16px", paddingTop: "14px", borderTop: "1px solid var(--border)" },
+          },
+            h("div", { class: "bt-card-head" },
+              h("div", null,
+                h("h4", `Tikety v knihe mimo výpisu (${unmatchedLedger.length})`),
+                h("div", { class: "sub" }, "Tikety z evidencie v období výpisu, ktoré chýbajú v nahranom výpise")),
+              h("span", { class: "pill info" }, `Len v knihe: ${unmatchedLedger.length}`)),
+            h("div", { class: "p-bt-op-list" },
+              ...unmatchedLedger.map((t) => {
+                const tid = t.ticket_id || t.id || "–";
+                const ext = t.external_ticket_id || t.external_id || null;
+                const tCur = t.currency || cur;
+                const tSc = Number.isInteger(t.scale) ? t.scale : sc;
+                const uStake = t.stake_minor ?? t.accepted_minor;
+                const uTs = t.timestamp_us ?? t.accepted_us;
+                const statusText = [t.submission, t.result || t.canonical_status].filter(Boolean).join(" / ");
+                const metaBits = [
+                  ext ? `Externé ID: ${ext}` : "Bez externého ID",
+                  t.event_label || "",
+                  Number.isSafeInteger(uTs) ? fmtUsShort(uTs) : "",
+                ].filter(Boolean);
+                return h("div", { class: "p-bt-op-row", "data-unmatched-ticket": String(tid) },
+                  h("div", { class: "p-bt-op-main" },
+                    h("strong", { class: "p-bt-op-title p-bt-mono" }, String(tid)),
+                    h("span", { class: "muted p-bt-op-meta" }, metaBits.join(" · "))),
+                  h("span", { class: "pill info" }, statusText || "Len v knihe"),
+                  h("div", { class: "p-bt-op-nums" },
+                    h("span", { class: "muted p-bt-op-stake" }, "Vklad"),
+                    h("strong", { class: "num" }, Number.isSafeInteger(uStake) ? formatMinor(uStake, tSc, tCur) : "–")));
+              })))
+          : null,
         h("div", { class: "p-bt-confirm-bar" },
           h("span", { class: "muted p-bt-confirm-hint" },
             "Potvrdenie zapíše len tebou zvolené akcie s confirmed: true. Nikdy nepodáva stávky u stávkovky."),
@@ -1892,7 +2049,7 @@ export function createBetTrackerV2Controller({
     if (viewError) {
       return h("section", { class: "card card-pad" },
         h("div", { class: "banner bad", role: "alert" }, ico("warn", { size: 16 }), h("span", viewError)),
-        h("div", { class: "bt-center" }, btn("Skúsiť znova", { icon: "refresh", onClick: () => loadViewData(currentView) })));
+        h("div", { class: "bt-center" }, btn("Skúsiť znova", { icon: "refresh", onClick: () => loadViewData(currentView, { force: true }) })));
     }
     if (viewLoading && (
       (currentView === "tracker" && !cache.daily && !cache.operations)
@@ -1911,7 +2068,7 @@ export function createBetTrackerV2Controller({
 
   function paint() {
     if (!mountedRoot) return;
-    if (!authKey) {
+    if (!authKey || unlockBusy) {
       render(mountedRoot, h("div", { class: "bt-page p-bt-root" }, renderLockView()));
       return;
     }
@@ -1925,17 +2082,17 @@ export function createBetTrackerV2Controller({
   function mount(root, initialView = "tracker") {
     mountedRoot = root || null;
     currentView = normalizeView(initialView);
-    bindGlobalListeners();
 
     if (authKey && idleDeadline > 0 && Date.now() >= idleDeadline) {
       wipeState("Relácia sa po 10 minútach nečinnosti zamkla. Zadaj kľúč znova.");
       return Promise.resolve();
     }
-    if (!authKey) {
+    if (!authKey || unlockBusy) {
       notifyLockedWallet();
       if (mountedRoot) paint();
       return Promise.resolve();
     }
+    bindGlobalListeners();
     const remaining = idleDeadline > 0 ? Math.max(1, idleDeadline - Date.now()) : idleMs;
     armIdle(remaining);
     if (cache.overview) notifyWallet(extractWalletFromOverview(cache.overview));
