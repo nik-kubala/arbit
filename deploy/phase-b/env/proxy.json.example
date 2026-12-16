@@ -1,0 +1,51 @@
+{
+  "fortuna": {
+    "type": "http",
+    "host": "<redacted-fortuna-proxy-host>",
+    "port": 8080,
+    "username": "<redacted-fortuna-user>",
+    "password": "<redacted-fortuna-pass>"
+  },
+  "nike": {
+    "type": "http",
+    "host": "<redacted-nike-proxy-host>",
+    "port": 8080,
+    "username": "<redacted-nike-user>",
+    "password": "<redacted-nike-pass>"
+  },
+  "tipos": {
+    "type": "http",
+    "host": "<redacted-tipos-proxy-host>",
+    "port": 8080,
+    "username": "<redacted-tipos-user>",
+    "password": "<redacted-tipos-pass>"
+  },
+  "synottip": {
+    "type": "http",
+    "host": "<redacted-synottip-proxy-host>",
+    "port": 8080,
+    "username": "<redacted-synottip-user>",
+    "password": "<redacted-synottip-pass>"
+  },
+  "stake": {
+    "type": "http",
+    "host": "<redacted-stake-proxy-host>",
+    "port": 8080,
+    "username": "<redacted-stake-user>",
+    "password": "<redacted-stake-pass>"
+  },
+  "tipsport": {
+    "type": "http",
+    "host": "<redacted-tipsport-proxy-host>",
+    "port": 8080,
+    "username": "<redacted-tipsport-user>",
+    "password": "<redacted-tipsport-pass>"
+  },
+  "monacobet": {
+    "type": "http",
+    "host": "<redacted-monacobet-proxy-host>",
+    "port": 8080,
+    "username": "<redacted-monacobet-user>",
+    "password": "<redacted-monacobet-pass>"
+  }
+}

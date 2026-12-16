@@ -1,0 +1,69 @@
+[Unit]
+Description=Surebet Phase B on-demand VNC (127.0.0.1:5999 only via SSH tunnel, password-protected)
+Requires=surebet-phase-b-xvfb.service
+After=surebet-phase-b-xvfb.service
+JoinsNamespaceOf=surebet-phase-b-xvfb.service
+ConditionPathExists=/etc/surebet-phase-b/phase-b.env
+ConditionPathExists=/var/lib/surebet-phase-b/vnc/phase-b.passwd
+
+[Service]
+Type=simple
+Slice=surebet-phase-b.slice
+User=surebet-exec
+Group=surebet-exec
+Environment=PHASE_B_XVFB_DISPLAY=99
+Environment=PHASE_B_VNC_LISTEN=127.0.0.1
+Environment=PHASE_B_VNC_PORT=5999
+Environment=PHASE_B_VNC_PASSWD_FILE=/var/lib/surebet-phase-b/vnc/phase-b.passwd
+Environment=PHASE_B_VNC_IDLE_TIMEOUT_SEC=300
+EnvironmentFile=/etc/surebet-phase-b/phase-b.env
+ExecStart=/opt/surebet-phase-b/bin/phase-b-vnc-helper.sh run
+# x11vnc po SIGTERM končí kódom 2 (overená konvencia z deploy/systemd/surebet-server-vnc@.service).
+SuccessExitStatus=2
+# Tvrdý strop dĺžky sedenia (30 minút) a žiadny reštart: po odpojení alebo limite 0 RAM.
+RuntimeMaxSec=1800
+Restart=no
+TimeoutStopSec=15s
+
+# Obmedzené zdroje v rámci 3 GiB slice, bez swapu.
+MemoryAccounting=yes
+MemoryHigh=192M
+MemoryMax=256M
+MemorySwapMax=0
+CPUAccounting=yes
+CPUQuota=50%
+CPUWeight=10
+TasksMax=64
+OOMPolicy=kill
+OOMScoreAdjust=600
+
+# Tvrdé sieťové obmedzenie na úrovni jadra: VNC smie komunikovať iba cez loopback (127.0.0.1).
+IPAddressDeny=any
+IPAddressAllow=localhost
+RestrictAddressFamilies=AF_INET AF_UNIX
+
+# Systemd sandbox a izolácia od surebet-server.
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+ReadOnlyPaths=/etc/surebet-phase-b /opt/surebet-phase-b /var/lib/surebet-phase-b/vnc /var/lib/surebet-phase-b/x11
+InaccessiblePaths=/var/lib/surebet-server /etc/surebet-server /run/surebet-server /opt/surebet-server
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=200
+
+# Bez [Install]: VNC sa nespúšťa pri štarte servera; iba na požiadanie operátora cez SSH tunel.

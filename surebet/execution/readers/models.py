@@ -1,0 +1,1464 @@
+"""Strictly read-only Phase B browser inspection models, parsers, dual-proof schema, and locks.
+
+Pure Python stdlib + ``surebet.execution`` frozen core types only.
+ZERO browser mutation, ZERO submission capability, ZERO float odds drift, ZERO secret leakage.
+"""
+from __future__ import annotations
+
+import math
+import os
+import re
+from collections.abc import Mapping, Sequence
+from dataclasses import asdict, dataclass, field, is_dataclass
+from decimal import Decimal
+from enum import Enum
+from fractions import Fraction
+from typing import Any, Optional
+
+from ..adapter import (
+    DualProofCancellationEvidence,
+    ExecutionSafetyError,
+    PrepareLegResult,
+    PrepareStatus,
+    TicketStatus,
+    TicketStatusResult,
+    coerce_exact_odds,
+)
+from ..journal import (
+    BalanceDeltaInsufficientError,
+    ExecutionError,
+    LiveExecutionForbiddenError,
+    StornoConfirmationError,
+)
+from ..state_machine import (
+    BalanceDeltaObservation,
+    CancellationProof,
+    LedgerRefundConfirmation,
+    PHASE_B_LIVE_EXECUTION_ENV,
+    ProviderOutcomeProof,
+    assert_offline_only,
+)
+from ..storno import (
+    StornoRule,
+    canonical_bookmaker,
+    get_storno_rule,
+)
+
+PHASE_B_READONLY_ONLY_ENV: str = "PHASE_B_READONLY_ONLY"
+
+ALL_READONLY_BOOKMAKERS: tuple[str, ...] = (
+    "FortunaSK",
+    "NikeSK",
+    "Tipos",
+    "Synottip",
+    "TipsportSK",
+    "Stake",
+    "MonacoBetSK",
+)
+
+SELECTOR_STATUS_VERIFIED_R18: str = "verified_r18"
+SELECTOR_STATUS_PROVISIONAL_PILOT: str = "provisional_pilot"
+
+
+class ReadOnlyLockViolationError(ExecutionSafetyError):
+    """Raised when Phase B read-only pilot master locks are missing or violated."""
+
+
+class ReadOnlyProxyConfigError(ExecutionSafetyError):
+    """Raised when fail-closed proxy configuration or preflight verification fails."""
+
+
+class TicketReadStatus(str, Enum):
+    """Normalized read-only ticket lifecycle status observed in bookmaker DOM."""
+
+    OPEN = "open"
+    ACCEPTED = "accepted"
+    REJECTED = "rejected"
+    CANCELLED = "cancelled"
+    VOID = "void"
+    SETTLED = "settled"
+    UNKNOWN = "unknown"
+
+
+class AccessGateKind(str, Enum):
+    """Fail-closed access gate / WAF / frame-safety classification."""
+
+    NONE = "none"
+    CLOUDFLARE_WAF = "cloudflare_waf"
+    CAPTCHA = "captcha"
+    LOGIN_REQUIRED = "login_required"
+    HTTP_REDIRECT_302 = "http_redirect_302"
+    HTTP_403_FORBIDDEN = "http_403_forbidden"
+    HTTP_401_UNAUTHORIZED = "http_401_unauthorized"
+    HTTP_407_PROXY_AUTH = "http_407_proxy_auth"
+    HTTP_429_RATE_LIMIT = "http_429_rate_limit"
+    FRAME_AMBIGUOUS = "frame_ambiguous"
+    FRAME_MISSING = "frame_missing"
+    UNEXPECTED_HTML = "unexpected_html"
+
+
+@dataclass(frozen=True)
+class AccessGateVerdict:
+    """Fail-closed verdict indicating whether read-only inspection must stop immediately."""
+
+    blocked: bool
+    kind: AccessGateKind = AccessGateKind.NONE
+    reason: str = ""
+    http_status: Optional[int] = None
+    url: Optional[str] = None
+    header_hints: dict[str, str] = field(default_factory=dict)
+    observed_at: float = 0.0
+
+    def __post_init__(self) -> None:
+        if type(self.blocked) is not bool:
+            raise TypeError("AccessGateVerdict.blocked must be a bool")
+        if not isinstance(self.kind, AccessGateKind):
+            raise TypeError("AccessGateVerdict.kind must be an AccessGateKind")
+        if self.http_status is not None and (
+            isinstance(self.http_status, bool) or not isinstance(self.http_status, int)
+        ):
+            raise TypeError("AccessGateVerdict.http_status must be an int or None")
+        if not _is_finite_number(self.observed_at):
+            raise ValueError("AccessGateVerdict.observed_at must be a finite number")
+
+    @classmethod
+    def clear(
+        cls,
+        *,
+        url: Optional[str] = None,
+        http_status: Optional[int] = None,
+        header_hints: Optional[dict[str, str]] = None,
+        observed_at: float = 0.0,
+    ) -> AccessGateVerdict:
+        return cls(
+            blocked=False,
+            kind=AccessGateKind.NONE,
+            reason="ok",
+            http_status=http_status,
+            url=url,
+            header_hints=dict(header_hints) if header_hints else {},
+            observed_at=observed_at,
+        )
+
+    def raise_if_blocked(self) -> None:
+        if self.blocked:
+            raise AccessGateBlockedError(self)
+
+
+class AccessGateBlockedError(ExecutionSafetyError):
+    """Optional fail-closed helper error carrying the blocking ``AccessGateVerdict``."""
+
+    def __init__(self, verdict: AccessGateVerdict, message: Optional[str] = None) -> None:
+        if not isinstance(verdict, AccessGateVerdict):
+            raise TypeError("verdict must be an AccessGateVerdict")
+        self.verdict = verdict
+        detail = message or f"Access gate blocked ({verdict.kind.value}): {verdict.reason}"
+        super().__init__(detail)
+
+
+def _is_finite_number(value: Any) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
+
+
+def _require_optional_strict_int(value: Any, name: str, *, allow_zero: bool = True) -> Optional[int]:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an int or None (no bool/float), got {type(value).__name__}")
+    if allow_zero:
+        if value < 0:
+            raise ValueError(f"{name} must be >= 0, got {value}")
+    else:
+        if value <= 0:
+            raise ValueError(f"{name} must be > 0, got {value}")
+    return value
+
+
+def assert_readonly_pilot_locks(env: Optional[Mapping[str, str]] = None) -> None:
+    """Enforce Phase B read-only pilot master locks fail-closed.
+
+    Requires BOTH:
+    1. ``PHASE_B_LIVE_EXECUTION`` is unset or explicitly ``"0"`` (NEVER ``"1"``/truthy/invalid).
+    2. ``PHASE_B_READONLY_ONLY`` is explicitly ``"1"``.
+    """
+    environ: Mapping[str, str] = os.environ if env is None else env
+    raw_live = environ.get(PHASE_B_LIVE_EXECUTION_ENV)
+    if raw_live is not None:
+        if not isinstance(raw_live, str) or raw_live.strip() != "0":
+            raise ReadOnlyLockViolationError(
+                f"Read-only pilot lock violated: {PHASE_B_LIVE_EXECUTION_ENV} must be '0' or unset, "
+                f"got {raw_live!r}"
+            )
+    try:
+        assert_offline_only(env=environ)
+    except LiveExecutionForbiddenError as exc:
+        raise ReadOnlyLockViolationError(str(exc)) from exc
+
+    raw_ro = environ.get(PHASE_B_READONLY_ONLY_ENV)
+    if not isinstance(raw_ro, str) or raw_ro.strip() != "1":
+        raise ReadOnlyLockViolationError(
+            f"Read-only pilot lock violated: {PHASE_B_READONLY_ONLY_ENV} must be '1', "
+            f"got {raw_ro!r}"
+        )
+
+
+def get_storno_capability(bookmaker: str) -> StornoRule:
+    """Return the canonical R16 ``StornoRule`` capability from ``surebet.execution.storno``."""
+    return get_storno_rule(bookmaker)
+
+
+def build_storno_policy_summary(bookmaker: str) -> tuple[bool, str]:
+    """Return ``(online_storno_supported, policy_note)`` cross-checked against R16 storno matrix."""
+    canonical = canonical_bookmaker(bookmaker)
+    rule = get_storno_rule(canonical)
+    supported = rule.is_verified_online_cancellable
+    if rule.phone_only:
+        note = (
+            f"phone_only: {canonical} online storno unavailable (rank {rule.rank}); "
+            f"{rule.conditions}"
+        )
+    elif rule.jurisdiction_blocked:
+        note = (
+            f"jurisdiction_blocked: {canonical} online storno unavailable (rank {rule.rank}); "
+            f"{rule.conditions}"
+        )
+    elif supported and rule.online_conditional:
+        min_s = rule.min_window_seconds if rule.min_window_seconds is not None else 30
+        note = (
+            f"conditional_online_storno: {canonical} verified conditional online storno "
+            f"(min_window={min_s}s, rank {rule.rank}); {rule.conditions}"
+        )
+    elif supported:
+        win_s = rule.window_seconds if rule.window_seconds is not None else 0
+        note = (
+            f"verified_online_storno: {canonical} online storno supported "
+            f"(window={win_s}s, rank {rule.rank}); {rule.conditions}"
+        )
+    else:
+        note = f"unverified_storno: {canonical} online storno unverified (rank {rule.rank})"
+    return supported, note
+
+
+# ---------------------------------------------------------------------------
+# Exact integer-cent, Decimal odds, stake-cap, countdown, and status parsers
+# ---------------------------------------------------------------------------
+
+_NBSP_RE = re.compile(r"[\u00a0\u202f\u2009]")
+_AMOUNT_TOKEN_RE = re.compile(
+    r"(?:€|EUR)\s*([0-9]{1,3}(?:[ .][0-9]{3})*(?:[.,][0-9]{1,2})?|[0-9]+(?:[.,][0-9]{1,2})?)"
+    r"|([0-9]{1,3}(?:[ .][0-9]{3})*(?:[.,][0-9]{1,2})?|[0-9]+(?:[.,][0-9]{1,2})?)\s*(?:€|EUR)\b",
+    re.IGNORECASE,
+)
+_PLAIN_AMOUNT_RE = re.compile(
+    r"(?<![0-9.,])([0-9]{1,3}(?:[ .][0-9]{3})*(?:[.,][0-9]{1,2})?|[0-9]+(?:[.,][0-9]{1,2})?)(?![0-9.,])"
+)
+_ARROW_CAP_RE = re.compile(
+    r"(?:(?:€|EUR)\s*)?([0-9]+(?:[ .][0-9]{3})*(?:[.,][0-9]{1,2})?)\s*(?:€|EUR)?\s*"
+    r"(?:->|→|⇒|=>|➔|➜|➡)\s*"
+    r"(?:(?:€|EUR)\s*)?([0-9]+(?:[ .][0-9]{3})*(?:[.,][0-9]{1,2})?)\s*(?:€|EUR)?",
+    re.IGNORECASE,
+)
+_FROM_TO_CAP_RE = re.compile(
+    r"(?:\bz\b|\bfrom\b)\s*(?:(?:€|EUR)\s*)?([0-9]+(?:[ .][0-9]{3})*(?:[.,][0-9]{1,2})?)\s*(?:€|EUR)?\s*"
+    r"(?:\bna\b|\bto\b)\s*(?:(?:€|EUR)\s*)?([0-9]+(?:[ .][0-9]{3})*(?:[.,][0-9]{1,2})?)\s*(?:€|EUR)?",
+    re.IGNORECASE,
+)
+_CAP_KEYWORDS_RE = re.compile(
+    r"(?:"
+    r"max(?:im[aá]ln[aáyeéy]?|\.)?\s*(?:vklad|st[aá]vk[aey]|stake|bet|limit|povolen[aáey])"
+    r"|vklad\s*(?:znížen[ýy]|znizen[ýy]|obmedzen[ýy]|upraven[ýy]|limit)"
+    r"|limit\s*(?:vkladu|st[aá]vky|stake)"
+    r"|povolen[ýy]\s*vklad"
+    r"|akceptovan[ýy]\s*vklad"
+    r"|stake\s*(?:cap|limit|reduced|exceeded)"
+    r"|offered\s*(?:max\s*)?stake"
+    r"|maximum\s*(?:stake|bet|allowed)"
+    r")",
+    re.IGNORECASE,
+)
+_ODDS_EXTRACT_RE = re.compile(r"(?<![0-9.,])([0-9]+[.,][0-9]{1,4})(?![0-9.,])")
+_HMS_RE = re.compile(r"\b([0-9]{1,2}):([0-5][0-9]):([0-5][0-9])\b")
+_MS_RE = re.compile(r"\b([0-9]{1,3}):([0-5][0-9])\b")
+_MIN_SEC_RE = re.compile(
+    r"\b([0-9]{1,3})\s*(?:min(?:ut[ay]?|út[ay]?)?\.?|m)\s*([0-9]{1,2})\s*(?:sek(?:und[ay]?|únd)?\.?|sec(?:onds?)?\.?|s)\b",
+    re.IGNORECASE,
+)
+_MIN_ONLY_RE = re.compile(
+    r"\b([0-9]{1,3})\s*(?:min(?:ut[ay]?|út[ay]?)?\.?|m)\b",
+    re.IGNORECASE,
+)
+_SEC_ONLY_RE = re.compile(
+    r"\b([0-9]{1,4})\s*(?:sek(?:und[ay]?|únd)?\.?|sec(?:onds?)?\.?|s)\b",
+    re.IGNORECASE,
+)
+
+
+def _normalize_whitespace(text: str) -> str:
+    return re.sub(r"\s+", " ", _NBSP_RE.sub(" ", text)).strip()
+
+
+def _raw_number_token_to_cents(token: str) -> Optional[int]:
+    """Convert a cleaned numeric token (European or US separators) to exact integer cents."""
+    s = _NBSP_RE.sub(" ", token).strip()
+    if not s:
+        return None
+    s = s.replace(" ", "")
+    if not s:
+        return None
+
+    # Handle thousands vs decimal separators unambiguously:
+    # e.g. "1.250,50" -> thousands '.', decimal ','
+    # e.g. "1,250.50" -> thousands ',', decimal '.'
+    # e.g. "4,00" -> decimal ','
+    # e.g. "4.00" -> decimal '.'
+    # e.g. "1.250" -> thousands '.' (3 trailing digits)
+    if "." in s and "," in s:
+        if s.rfind(",") > s.rfind("."):
+            s = s.replace(".", "").replace(",", ".")
+        else:
+            s = s.replace(",", "")
+    elif "," in s:
+        parts = s.split(",")
+        if len(parts) == 2 and len(parts[1]) in (1, 2):
+            s = parts[0] + "." + parts[1]
+        elif (
+            parts[0]
+            and parts[0] != "0"
+            and not parts[0].startswith("0")
+            and len(parts[0]) <= 3
+            and all(len(p) == 3 for p in parts[1:])
+        ):
+            s = "".join(parts)
+        else:
+            return None
+    elif "." in s:
+        parts = s.split(".")
+        if len(parts) == 2 and len(parts[1]) in (1, 2):
+            pass
+        elif (
+            parts[0]
+            and parts[0] != "0"
+            and not parts[0].startswith("0")
+            and len(parts[0]) <= 3
+            and all(len(p) == 3 for p in parts[1:])
+        ):
+            s = "".join(parts)
+        else:
+            return None
+
+    if not re.fullmatch(r"[0-9]+(?:\.[0-9]{1,2})?", s):
+        return None
+    if "." in s:
+        whole_s, frac_s = s.split(".", 1)
+        frac_s = (frac_s + "00")[:2]
+        return int(whole_s) * 100 + int(frac_s)
+    return int(s) * 100
+
+
+def parse_eur_cents(text: Optional[str]) -> Optional[int]:
+    """Parse a European or US EUR amount string into exact integer cents (no float)."""
+    if text is None or not isinstance(text, str):
+        return None
+    cleaned = _normalize_whitespace(text)
+    if not cleaned:
+        return None
+    # Reject explicit negative values for stakes/payouts.
+    if re.search(r"(?:^|[\s:(])-[0-9]", cleaned):
+        return None
+    m = _AMOUNT_TOKEN_RE.search(cleaned)
+    if m:
+        token = m.group(1) or m.group(2)
+        if token is not None:
+            return _raw_number_token_to_cents(token)
+    m2 = _PLAIN_AMOUNT_RE.search(cleaned)
+    if m2:
+        return _raw_number_token_to_cents(m2.group(1))
+    return None
+
+
+def parse_odds_decimal(value: Any) -> Optional[Decimal]:
+    """Parse decimal odds > 1 as exact ``Decimal``. Raw ``float`` is strictly forbidden."""
+    if value is None:
+        return None
+    if isinstance(value, float):
+        raise TypeError("odds must not be a raw float (use Decimal, Fraction, int, or str)")
+    if isinstance(value, bool):
+        raise TypeError("odds must not be a bool")
+    if isinstance(value, (Decimal, Fraction, int)):
+        try:
+            return coerce_exact_odds(value, "odds")
+        except ValueError:
+            return None
+    if not isinstance(value, str):
+        return None
+    cleaned = _normalize_whitespace(value)
+    if not cleaned:
+        return None
+    # Try direct exact parse first, then extract decimal token (e.g. '@ 2,15' or 'Kurz: 1.95').
+    direct = cleaned.lstrip("@").strip()
+    try:
+        return coerce_exact_odds(direct, "odds")
+    except (ValueError, TypeError):
+        pass
+    m = _ODDS_EXTRACT_RE.search(cleaned)
+    if not m:
+        return None
+    try:
+        return coerce_exact_odds(m.group(1), "odds")
+    except (ValueError, TypeError):
+        return None
+
+
+def parse_countdown_seconds(text: Optional[str]) -> Optional[int]:
+    """Parse storno countdown formats ('09:45', '00:52', '45 s', '5 min 12 s', '30s') to exact int seconds."""
+    if text is None or not isinstance(text, str):
+        return None
+    cleaned = _normalize_whitespace(text)
+    if not cleaned:
+        return None
+    if re.search(r"(?:^|[\s(])-[0-9]", cleaned):
+        return None
+
+    m_hms = _HMS_RE.search(cleaned)
+    if m_hms:
+        return int(m_hms.group(1)) * 3600 + int(m_hms.group(2)) * 60 + int(m_hms.group(3))
+
+    m_ms = _MS_RE.search(cleaned)
+    if m_ms:
+        return int(m_ms.group(1)) * 60 + int(m_ms.group(2))
+
+    m_min_sec = _MIN_SEC_RE.search(cleaned)
+    if m_min_sec:
+        return int(m_min_sec.group(1)) * 60 + int(m_min_sec.group(2))
+
+    m_min = _MIN_ONLY_RE.search(cleaned)
+    if m_min:
+        return int(m_min.group(1)) * 60
+
+    m_sec = _SEC_ONLY_RE.search(cleaned)
+    if m_sec:
+        return int(m_sec.group(1))
+
+    return None
+
+
+_STORNO_NON_CANCEL_RE = re.compile(
+    r"(?:"
+    r"mo[zž]n[eéaá]?\s+storno"
+    r"|storno\s+(?:do|je|mo[zž]n|dostupn|aktiv|okno|window|vypnut|nepodpor)"
+    r"|bez\s+storn[aey]"
+    r"|dostupn[eéaá]?\s+storno"
+    r"|online\s+storno"
+    r")",
+    re.IGNORECASE,
+)
+_CANCELLED_STRICT_RE = re.compile(
+    r"(?:\b(?:cancelled|canceled)\b|\bstornovan\w*|\bzru[sš]en\w*)",
+    re.IGNORECASE,
+)
+_SETTLED_WORD_RE = re.compile(
+    r"(?:\b(?:settled|won|lost|paid|cashed\s+out)\b|\bvyhodnoten\w*|\bvyhran\w*|\bprehran\w*|\bvyplaten\w*)",
+    re.IGNORECASE,
+)
+_OPEN_WORD_RE = re.compile(
+    r"(?:\b(?:open|active|pending|v\s+hre)\b|\bnevyhodnot\w*|\botvoren\w*|\bakt[ií]vn\w*|\b[cč]ak[aá]\w*)",
+    re.IGNORECASE,
+)
+_ACCEPTED_WORD_RE = re.compile(
+    r"(?:\b(?:accepted|confirmed|placed)\b|\bprijat\w*|\bpotvrden\w*)",
+    re.IGNORECASE,
+)
+_REJECTED_WORD_RE = re.compile(
+    r"(?:\b(?:rejected|declined)\b|\bzamietnut\w*|\bodmietnut\w*|\bneprijat\w*)",
+    re.IGNORECASE,
+)
+_VOID_WORD_RE = re.compile(
+    r"(?:\bvoid\b|\bneplatn\w*|\banulovan\w*|\bvr[aá]ten\w*)",
+    re.IGNORECASE,
+)
+
+
+def parse_ticket_status(text: Optional[str]) -> TicketReadStatus:
+    """Normalize Slovak/English DOM ticket status labels into ``TicketReadStatus`` (fail-closed UNKNOWN)."""
+    if not isinstance(text, str) or not text.strip():
+        return TicketReadStatus.UNKNOWN
+    low = _normalize_whitespace(text).lower()
+
+    # 1. Explicit cancellation status (never confuse "možné storno" / "storno do 60s" / "bez storna").
+    if _CANCELLED_STRICT_RE.search(low):
+        return TicketReadStatus.CANCELLED
+    if low == "storno":
+        return TicketReadStatus.CANCELLED
+    stripped_storno = _STORNO_NON_CANCEL_RE.sub(" ", low)
+    if re.search(r"\bstorno\b", stripped_storno) and not (
+        _OPEN_WORD_RE.search(stripped_storno) or _ACCEPTED_WORD_RE.search(stripped_storno)
+    ):
+        return TicketReadStatus.CANCELLED
+
+    # 2. Explicit void / rejected.
+    if _VOID_WORD_RE.search(low):
+        return TicketReadStatus.VOID
+    if _REJECTED_WORD_RE.search(low):
+        return TicketReadStatus.REJECTED
+
+    # 3. Check "nevyhodnot*" (OPEN) strictly BEFORE "vyhodnoten*" (SETTLED), and use word boundaries
+    #    so "Unpaid" is never misclassified as SETTLED.
+    if "nevyhodnot" in low:
+        return TicketReadStatus.OPEN
+    if _SETTLED_WORD_RE.search(low):
+        return TicketReadStatus.SETTLED
+    if _ACCEPTED_WORD_RE.search(low):
+        return TicketReadStatus.ACCEPTED
+    if _OPEN_WORD_RE.search(low):
+        return TicketReadStatus.OPEN
+    return TicketReadStatus.UNKNOWN
+
+
+@dataclass(frozen=True)
+class StakeCapBanner:
+    """Structured observation of an offered max-stake cap banner (exact integer cents)."""
+
+    detected: bool = False
+    raw_text: Optional[str] = None
+    requested_stake_cents: Optional[int] = None
+    offered_max_stake_cents: Optional[int] = None
+    currency: str = "EUR"
+    selector_used: Optional[str] = None
+    selector_status: str = SELECTOR_STATUS_PROVISIONAL_PILOT
+
+    def __post_init__(self) -> None:
+        if type(self.detected) is not bool:
+            raise TypeError("StakeCapBanner.detected must be a bool")
+        _require_optional_strict_int(self.requested_stake_cents, "requested_stake_cents", allow_zero=True)
+        _require_optional_strict_int(self.offered_max_stake_cents, "offered_max_stake_cents", allow_zero=True)
+
+    @classmethod
+    def none(cls, *, selector_status: str = SELECTOR_STATUS_PROVISIONAL_PILOT) -> StakeCapBanner:
+        return cls(detected=False, selector_status=selector_status)
+
+    @classmethod
+    def from_text(
+        cls,
+        raw_text: Optional[str],
+        *,
+        currency: str = "EUR",
+        selector_used: Optional[str] = None,
+        selector_status: str = SELECTOR_STATUS_PROVISIONAL_PILOT,
+    ) -> StakeCapBanner:
+        return parse_stake_cap_text(
+            raw_text,
+            currency=currency,
+            selector_used=selector_used,
+            selector_status=selector_status,
+        )
+
+
+def parse_stake_cap_text(
+    raw_text: Optional[str],
+    *,
+    currency: str = "EUR",
+    selector_used: Optional[str] = None,
+    selector_status: str = SELECTOR_STATUS_PROVISIONAL_PILOT,
+) -> StakeCapBanner:
+    """Parse European/English stake-cap banner text into exact integer cents.
+
+    Supports formats such as:
+    - ``20 € -> 4 €``
+    - ``20,00 € → 4,00 €``
+    - ``Maximálny vklad znížený: 20,00 € → 4,00 €``
+    - ``Max. vklad: 4,00 €``
+    - ``Maximálna stávka 4 €``
+    - ``Max stake: €4.00``
+    """
+    if not isinstance(raw_text, str):
+        return StakeCapBanner.none(selector_status=selector_status)
+    cleaned = _normalize_whitespace(raw_text)
+    if not cleaned:
+        return StakeCapBanner.none(selector_status=selector_status)
+
+    # 1. Explicit reduction arrow ("20 € -> 4 €", "20,00 € → 4,00 €").
+    m_arrow = _ARROW_CAP_RE.search(cleaned)
+    if m_arrow:
+        req = _raw_number_token_to_cents(m_arrow.group(1))
+        offered = _raw_number_token_to_cents(m_arrow.group(2))
+        if req is not None and offered is not None:
+            return StakeCapBanner(
+                detected=True,
+                raw_text=cleaned,
+                requested_stake_cents=req,
+                offered_max_stake_cents=offered,
+                currency=currency,
+                selector_used=selector_used,
+                selector_status=selector_status,
+            )
+
+    # 2. Explicit "from X to Y" / "z X na Y" reduction phrasing.
+    m_from_to = _FROM_TO_CAP_RE.search(cleaned)
+    if m_from_to:
+        req = _raw_number_token_to_cents(m_from_to.group(1))
+        offered = _raw_number_token_to_cents(m_from_to.group(2))
+        if req is not None and offered is not None:
+            return StakeCapBanner(
+                detected=True,
+                raw_text=cleaned,
+                requested_stake_cents=req,
+                offered_max_stake_cents=offered,
+                currency=currency,
+                selector_used=selector_used,
+                selector_status=selector_status,
+            )
+
+    # 3. Single-value cap banner ("Max. vklad: 4,00 €", "Maximálna stávka 4 €", "Max stake: €4.00").
+    if _CAP_KEYWORDS_RE.search(cleaned):
+        offered = parse_eur_cents(cleaned)
+        return StakeCapBanner(
+            detected=True,
+            raw_text=cleaned,
+            requested_stake_cents=None,
+            offered_max_stake_cents=offered,
+            currency=currency,
+            selector_used=selector_used,
+            selector_status=selector_status,
+        )
+
+    return StakeCapBanner.none(selector_status=selector_status)
+
+
+@dataclass(frozen=True)
+class BetslipSelection:
+    """Single selection observed read-only inside a bookmaker betslip."""
+
+    match_text: str
+    selection_text: str
+    live_odds: Optional[Decimal]
+    selection_id: Optional[str] = None
+    suspended: bool = False
+    raw_odds_text: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        if self.live_odds is not None:
+            object.__setattr__(self, "live_odds", coerce_exact_odds(self.live_odds, "live_odds"))
+        if type(self.suspended) is not bool:
+            raise TypeError("BetslipSelection.suspended must be a bool")
+
+
+@dataclass(frozen=True)
+class StornoButtonState:
+    """Read-only observation of online storno button visibility, countdown, and R16 policy."""
+
+    bookmaker: str
+    ticket_id: Optional[str]
+    observed_at: float
+    visible: bool
+    enabled: bool
+    remaining_seconds: Optional[int]
+    countdown_text: Optional[str]
+    button_label: Optional[str]
+    online_storno_supported: bool
+    policy_note: str
+    gate: AccessGateVerdict
+    selector_status: str = SELECTOR_STATUS_PROVISIONAL_PILOT
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "bookmaker", canonical_bookmaker(self.bookmaker))
+        if not _is_finite_number(self.observed_at):
+            raise ValueError("StornoButtonState.observed_at must be a finite number")
+        if type(self.visible) is not bool:
+            raise TypeError("StornoButtonState.visible must be a bool")
+        if type(self.enabled) is not bool:
+            raise TypeError("StornoButtonState.enabled must be a bool")
+        if type(self.online_storno_supported) is not bool:
+            raise TypeError("StornoButtonState.online_storno_supported must be a bool")
+        _require_optional_strict_int(self.remaining_seconds, "remaining_seconds", allow_zero=True)
+        if not isinstance(self.gate, AccessGateVerdict):
+            raise TypeError("StornoButtonState.gate must be an AccessGateVerdict")
+
+
+@dataclass(frozen=True)
+class BetslipSnapshot:
+    """Read-only snapshot of a bookmaker betslip DOM."""
+
+    bookmaker: str
+    observed_at: float
+    selections: tuple[BetslipSelection, ...]
+    is_empty: bool
+    current_stake_cents: Optional[int]
+    potential_payout_cents: Optional[int]
+    stake_cap_banner: StakeCapBanner
+    gate: AccessGateVerdict
+    page_url: str
+    frame_origin: Optional[str] = None
+    selector_status: str = SELECTOR_STATUS_VERIFIED_R18
+    warnings: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "bookmaker", canonical_bookmaker(self.bookmaker))
+        if not _is_finite_number(self.observed_at):
+            raise ValueError("BetslipSnapshot.observed_at must be a finite number")
+        object.__setattr__(self, "selections", tuple(self.selections))
+        if type(self.is_empty) is not bool:
+            raise TypeError("BetslipSnapshot.is_empty must be a bool")
+        _require_optional_strict_int(self.current_stake_cents, "current_stake_cents", allow_zero=True)
+        _require_optional_strict_int(self.potential_payout_cents, "potential_payout_cents", allow_zero=True)
+        if not isinstance(self.stake_cap_banner, StakeCapBanner):
+            raise TypeError("BetslipSnapshot.stake_cap_banner must be a StakeCapBanner")
+        if not isinstance(self.gate, AccessGateVerdict):
+            raise TypeError("BetslipSnapshot.gate must be an AccessGateVerdict")
+        object.__setattr__(self, "warnings", tuple(self.warnings))
+
+    def to_prepare_leg_result(
+        self,
+        *,
+        requested_stake_cents: Optional[int] = None,
+        expected_odds: Optional[Decimal] = None,
+        storno_state: Optional[StornoButtonState] = None,
+    ) -> PrepareLegResult:
+        """Convert this read-only betslip snapshot into a ``PrepareLegResult`` DTO."""
+        meta = {
+            "page_url": sanitize_text(self.page_url),
+            "frame_origin": self.frame_origin,
+            "selector_status": self.selector_status,
+            "gate_kind": self.gate.kind.value,
+            "warnings": list(self.warnings),
+        }
+        rule = get_storno_rule(self.bookmaker)
+        storno_avail: Optional[bool] = (
+            storno_state.online_storno_supported if storno_state is not None else rule.is_verified_online_cancellable
+        )
+        deadline_at: Optional[float] = None
+        if storno_state is not None and storno_state.remaining_seconds is not None:
+            deadline_at = float(self.observed_at) + float(storno_state.remaining_seconds)
+
+        if self.gate.blocked:
+            return PrepareLegResult(
+                status=PrepareStatus.UNCERTAIN,
+                bookmaker=self.bookmaker,
+                observed_at=self.observed_at,
+                selection_open=False,
+                storno_available=storno_avail,
+                reason=f"access_gate_blocked:{self.gate.kind.value}:{self.gate.reason}",
+                metadata=meta,
+            )
+        if self.is_empty or not self.selections:
+            return PrepareLegResult(
+                status=PrepareStatus.REJECTED,
+                bookmaker=self.bookmaker,
+                observed_at=self.observed_at,
+                selection_open=False,
+                storno_available=storno_avail,
+                reason="betslip_empty",
+                metadata=meta,
+            )
+        if len(self.selections) > 1:
+            return PrepareLegResult(
+                status=PrepareStatus.UNCERTAIN,
+                bookmaker=self.bookmaker,
+                observed_at=self.observed_at,
+                selection_open=False,
+                storno_available=storno_avail,
+                reason=f"betslip_multiple_selections:{len(self.selections)}",
+                metadata=meta,
+            )
+
+        sel = self.selections[0]
+        if sel.suspended:
+            return PrepareLegResult(
+                status=PrepareStatus.REJECTED,
+                bookmaker=self.bookmaker,
+                observed_at=self.observed_at,
+                live_odds=sel.live_odds,
+                selection_open=False,
+                storno_available=storno_avail,
+                reason="selection_suspended",
+                metadata=meta,
+            )
+        if sel.live_odds is None:
+            return PrepareLegResult(
+                status=PrepareStatus.UNCERTAIN,
+                bookmaker=self.bookmaker,
+                observed_at=self.observed_at,
+                selection_open=False,
+                storno_available=storno_avail,
+                reason="live_odds_missing",
+                metadata=meta,
+            )
+
+        cap_cents = (
+            self.stake_cap_banner.offered_max_stake_cents
+            if self.stake_cap_banner.detected
+            else None
+        )
+        if (
+            self.stake_cap_banner.detected
+            and cap_cents is not None
+            and (requested_stake_cents is None or cap_cents < requested_stake_cents)
+        ):
+            return PrepareLegResult(
+                status=PrepareStatus.CAPPED,
+                bookmaker=self.bookmaker,
+                observed_at=self.observed_at,
+                live_odds=sel.live_odds,
+                max_stake_cents=cap_cents,
+                selection_open=True,
+                storno_available=storno_avail,
+                ticket_storno_deadline_at=deadline_at,
+                reason="stake_cap_banner_detected",
+                metadata=meta,
+            )
+
+        if expected_odds is not None:
+            expected_dec = coerce_exact_odds(expected_odds, "expected_odds")
+            if sel.live_odds != expected_dec:
+                return PrepareLegResult(
+                    status=PrepareStatus.ODDS_SHIFTED,
+                    bookmaker=self.bookmaker,
+                    observed_at=self.observed_at,
+                    live_odds=sel.live_odds,
+                    max_stake_cents=cap_cents,
+                    selection_open=True,
+                    storno_available=storno_avail,
+                    ticket_storno_deadline_at=deadline_at,
+                    reason=f"odds_shifted:{expected_dec}->{sel.live_odds}",
+                    metadata=meta,
+                )
+
+        return PrepareLegResult(
+            status=PrepareStatus.READY,
+            bookmaker=self.bookmaker,
+            observed_at=self.observed_at,
+            live_odds=sel.live_odds,
+            max_stake_cents=cap_cents,
+            selection_open=True,
+            storno_available=storno_avail,
+            ticket_storno_deadline_at=deadline_at,
+            reason="ok",
+            metadata=meta,
+        )
+
+
+@dataclass(frozen=True)
+class OpenTicketRecord:
+    """Single open/active ticket row observed read-only in account history."""
+
+    ticket_id: str
+    status: TicketReadStatus
+    match_text: str
+    selection_text: str
+    odds: Optional[Decimal]
+    stake_cents: Optional[int]
+    potential_payout_cents: Optional[int]
+    storno_state: Optional[StornoButtonState] = None
+    placed_at_text: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.status, TicketReadStatus):
+            raise TypeError("OpenTicketRecord.status must be a TicketReadStatus")
+        if self.odds is not None:
+            object.__setattr__(self, "odds", coerce_exact_odds(self.odds, "odds"))
+        _require_optional_strict_int(self.stake_cents, "stake_cents", allow_zero=True)
+        _require_optional_strict_int(self.potential_payout_cents, "potential_payout_cents", allow_zero=True)
+
+
+@dataclass(frozen=True)
+class OpenTicketsSnapshot:
+    """Read-only snapshot of open tickets list."""
+
+    bookmaker: str
+    observed_at: float
+    tickets: tuple[OpenTicketRecord, ...]
+    gate: AccessGateVerdict
+    page_url: str
+    frame_origin: Optional[str] = None
+    selector_status: str = SELECTOR_STATUS_PROVISIONAL_PILOT
+    warnings: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "bookmaker", canonical_bookmaker(self.bookmaker))
+        if not _is_finite_number(self.observed_at):
+            raise ValueError("OpenTicketsSnapshot.observed_at must be a finite number")
+        object.__setattr__(self, "tickets", tuple(self.tickets))
+        if not isinstance(self.gate, AccessGateVerdict):
+            raise TypeError("OpenTicketsSnapshot.gate must be an AccessGateVerdict")
+        object.__setattr__(self, "warnings", tuple(self.warnings))
+
+
+# ---------------------------------------------------------------------------
+# Dual-Proof Refund Schema (ticket_id_cancelled_proof + ledger_credit_proof)
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class TicketIdCancelledProof:
+    """Independent proof #1: provider-level ticket-ID cancellation record."""
+
+    ticket_id: str
+    bookmaker: str
+    cancellation_ref: str
+    cancelled_at: float
+    evidence_type: str = "provider_ticket_cancelled"
+    raw_status_text: str = ""
+    source_url: str = ""
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "bookmaker", canonical_bookmaker(self.bookmaker))
+        if not _is_finite_number(self.cancelled_at):
+            raise ValueError("TicketIdCancelledProof.cancelled_at must be a finite number")
+
+    def to_cancellation_proof(self) -> CancellationProof:
+        return CancellationProof(
+            ticket_id=self.ticket_id,
+            bookmaker=self.bookmaker,
+            cancellation_ref=self.cancellation_ref,
+            cancelled_at=self.cancelled_at,
+            evidence_type=self.evidence_type,
+            metadata={
+                "raw_status_text": self.raw_status_text,
+                "source_url": sanitize_text(self.source_url),
+            },
+        )
+
+
+@dataclass(frozen=True)
+class LedgerCreditProof:
+    """Independent proof #2: accounting ledger credit row bound to ticket_id and exact cents."""
+
+    ticket_id: str
+    bookmaker: str
+    ledger_entry_id: str
+    refunded_cents: int
+    confirmed_at: float
+    currency: str = "EUR"
+    source: str = "ledger_credit"
+    raw_description: str = ""
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "bookmaker", canonical_bookmaker(self.bookmaker))
+        if isinstance(self.refunded_cents, bool) or not isinstance(self.refunded_cents, int):
+            raise TypeError("LedgerCreditProof.refunded_cents must be an int")
+        if not _is_finite_number(self.confirmed_at):
+            raise ValueError("LedgerCreditProof.confirmed_at must be a finite number")
+
+    def to_ledger_refund_confirmation(self) -> LedgerRefundConfirmation:
+        return LedgerRefundConfirmation(
+            ticket_id=self.ticket_id,
+            bookmaker=self.bookmaker,
+            ledger_entry_id=self.ledger_entry_id,
+            refunded_cents=self.refunded_cents,
+            confirmed_at=self.confirmed_at,
+            currency=self.currency,
+            source=self.source,
+            metadata={"raw_description": self.raw_description},
+        )
+
+
+@dataclass(frozen=True)
+class DualProofRefundObservation:
+    """Strictly separates ``ticket_id_cancelled_proof`` from ``ledger_credit_proof``.
+
+    ``balance_delta_cents`` alone NEVER confirms a refund and raises ``BalanceDeltaInsufficientError``.
+    """
+
+    ticket_id: str
+    bookmaker: str
+    ticket_id_cancelled_proof: Optional[TicketIdCancelledProof]
+    ledger_credit_proof: Optional[LedgerCreditProof]
+    balance_delta_cents: Optional[int] = None
+    observed_at: float = 0.0
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "bookmaker", canonical_bookmaker(self.bookmaker))
+        if self.balance_delta_cents is not None and (
+            isinstance(self.balance_delta_cents, bool)
+            or not isinstance(self.balance_delta_cents, int)
+        ):
+            raise TypeError("DualProofRefundObservation.balance_delta_cents must be an int or None")
+        if not _is_finite_number(self.observed_at):
+            raise ValueError("DualProofRefundObservation.observed_at must be a finite number")
+
+    def to_evidence(self) -> DualProofCancellationEvidence:
+        """Convert observed fields into ``DualProofCancellationEvidence`` without bypassing validation."""
+        c_proof = (
+            self.ticket_id_cancelled_proof.to_cancellation_proof()
+            if self.ticket_id_cancelled_proof is not None
+            else None
+        )
+        l_proof = (
+            self.ledger_credit_proof.to_ledger_refund_confirmation()
+            if self.ledger_credit_proof is not None
+            else None
+        )
+        b_delta = (
+            BalanceDeltaObservation(
+                bookmaker=self.bookmaker,
+                delta_cents=self.balance_delta_cents,
+                observed_at=self.observed_at,
+                ticket_id=self.ticket_id,
+            )
+            if self.balance_delta_cents is not None
+            else None
+        )
+        return DualProofCancellationEvidence(
+            cancellation_proof=c_proof,
+            ledger_refund=l_proof,
+            balance_delta=b_delta,
+        )
+
+    def validate_or_raise(
+        self,
+        expected_stake_cents: int,
+        accepted_at: float,
+    ) -> DualProofCancellationEvidence:
+        """Validate BOTH independent proofs strictly or raise fail-closed storno/balance-delta error."""
+        if (
+            self.balance_delta_cents is not None
+            and (self.ticket_id_cancelled_proof is None or self.ledger_credit_proof is None)
+        ):
+            raise BalanceDeltaInsufficientError(
+                "Balance delta alone cannot confirm storno refund; both ticket_id_cancelled_proof "
+                "and independent ledger_credit_proof are required"
+            )
+        if self.ticket_id_cancelled_proof is None:
+            raise StornoConfirmationError(
+                "Missing ticket_id_cancelled_proof; independent ledger credit alone is insufficient"
+            )
+        if self.ledger_credit_proof is None:
+            raise StornoConfirmationError(
+                "Missing ledger_credit_proof; ticket-ID cancellation proof alone is insufficient"
+            )
+
+        evidence = self.to_evidence()
+        evidence.validate_complete(
+            ticket_id=self.ticket_id,
+            bookmaker=canonical_bookmaker(self.bookmaker),
+            expected_refund_cents=expected_stake_cents,
+            accepted_at=accepted_at,
+        )
+        return evidence
+
+    def is_dual_proof_complete(self, expected_stake_cents: int, accepted_at: float) -> bool:
+        try:
+            self.validate_or_raise(
+                expected_stake_cents=expected_stake_cents,
+                accepted_at=accepted_at,
+            )
+        except (ExecutionError, ValueError, TypeError):
+            return False
+        return True
+
+
+@dataclass(frozen=True)
+class TicketReceiptSnapshot:
+    """Read-only snapshot of a ticket receipt, storno state, cap banner, and dual-proof refund evidence."""
+
+    bookmaker: str
+    observed_at: float
+    ticket_id: Optional[str]
+    status: TicketReadStatus
+    match_text: Optional[str]
+    selection_text: Optional[str]
+    odds: Optional[Decimal]
+    stake_cents: Optional[int]
+    offered_max_stake_cents: Optional[int]
+    stake_cap_banner: StakeCapBanner
+    storno_state: StornoButtonState
+    ticket_id_cancelled_proof: Optional[TicketIdCancelledProof]
+    ledger_credit_proof: Optional[LedgerCreditProof]
+    dual_proof_refund: Optional[DualProofRefundObservation]
+    gate: AccessGateVerdict
+    page_url: str
+    frame_origin: Optional[str] = None
+    selector_status: str = SELECTOR_STATUS_PROVISIONAL_PILOT
+    warnings: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "bookmaker", canonical_bookmaker(self.bookmaker))
+        if not _is_finite_number(self.observed_at):
+            raise ValueError("TicketReceiptSnapshot.observed_at must be a finite number")
+        if not isinstance(self.status, TicketReadStatus):
+            raise TypeError("TicketReceiptSnapshot.status must be a TicketReadStatus")
+        if self.odds is not None:
+            object.__setattr__(self, "odds", coerce_exact_odds(self.odds, "odds"))
+        _require_optional_strict_int(self.stake_cents, "stake_cents", allow_zero=True)
+        _require_optional_strict_int(
+            self.offered_max_stake_cents, "offered_max_stake_cents", allow_zero=True
+        )
+        if not isinstance(self.stake_cap_banner, StakeCapBanner):
+            raise TypeError("TicketReceiptSnapshot.stake_cap_banner must be a StakeCapBanner")
+        if not isinstance(self.storno_state, StornoButtonState):
+            raise TypeError("TicketReceiptSnapshot.storno_state must be a StornoButtonState")
+        if not isinstance(self.gate, AccessGateVerdict):
+            raise TypeError("TicketReceiptSnapshot.gate must be an AccessGateVerdict")
+        object.__setattr__(self, "warnings", tuple(self.warnings))
+
+    def to_provider_outcome_proof(
+        self,
+        *,
+        proof_ref: Optional[str] = None,
+        evidence_type: str = "provider_receipt",
+    ) -> Optional[ProviderOutcomeProof]:
+        """Build a ``ProviderOutcomeProof`` if the receipt was read cleanly without an access gate."""
+        if self.gate.blocked:
+            return None
+        ref = proof_ref or (
+            f"ro-receipt:{self.bookmaker}:{self.ticket_id}" if self.ticket_id else None
+        )
+        if not ref:
+            return None
+        return ProviderOutcomeProof(
+            bookmaker=self.bookmaker,
+            proof_ref=ref,
+            observed_at=self.observed_at,
+            ticket_id=self.ticket_id,
+            evidence_type=evidence_type,
+            metadata={
+                "status": self.status.value,
+                "page_url": sanitize_text(self.page_url),
+                "frame_origin": self.frame_origin,
+                "selector_status": self.selector_status,
+            },
+        )
+
+    def to_ticket_status_result(
+        self,
+        *,
+        accepted_at: Optional[float] = None,
+    ) -> TicketStatusResult:
+        """Convert this read-only receipt snapshot into a ``TicketStatusResult`` DTO."""
+        meta = {
+            "page_url": sanitize_text(self.page_url),
+            "frame_origin": self.frame_origin,
+            "selector_status": self.selector_status,
+            "gate_kind": self.gate.kind.value,
+            "warnings": list(self.warnings),
+        }
+        if self.gate.blocked:
+            return TicketStatusResult(
+                status=TicketStatus.UNKNOWN,
+                bookmaker=self.bookmaker,
+                observed_at=self.observed_at,
+                ticket_id=self.ticket_id,
+                reason=f"access_gate_blocked:{self.gate.kind.value}:{self.gate.reason}",
+                metadata=meta,
+            )
+
+        dual_ev: Optional[DualProofCancellationEvidence] = None
+        if self.dual_proof_refund is not None:
+            try:
+                dual_ev = self.dual_proof_refund.to_evidence()
+            except ExecutionError:
+                dual_ev = None
+
+        provider_proof = self.to_provider_outcome_proof()
+
+        has_confirmed_fields = (
+            bool(self.ticket_id)
+            and self.stake_cents is not None
+            and self.stake_cents > 0
+            and self.odds is not None
+            and accepted_at is not None
+        )
+
+        if self.status == TicketReadStatus.CANCELLED:
+            return TicketStatusResult(
+                status=TicketStatus.CANCELLED,
+                bookmaker=self.bookmaker,
+                observed_at=self.observed_at,
+                ticket_id=self.ticket_id,
+                provider_proof=provider_proof,
+                dual_proof=dual_ev,
+                reason="ticket_cancelled",
+                metadata=meta,
+            )
+        if self.status == TicketReadStatus.REJECTED:
+            return TicketStatusResult(
+                status=TicketStatus.REJECTED,
+                bookmaker=self.bookmaker,
+                observed_at=self.observed_at,
+                ticket_id=self.ticket_id,
+                provider_proof=provider_proof,
+                reason="ticket_rejected",
+                metadata=meta,
+            )
+        if self.status == TicketReadStatus.ACCEPTED:
+            if has_confirmed_fields:
+                is_capped = (
+                    self.stake_cap_banner.detected
+                    and self.offered_max_stake_cents is not None
+                    and self.stake_cents is not None
+                    and self.stake_cents <= self.offered_max_stake_cents
+                )
+                return TicketStatusResult(
+                    status=TicketStatus.CAPPED if is_capped else TicketStatus.CONFIRMED,
+                    bookmaker=self.bookmaker,
+                    observed_at=self.observed_at,
+                    ticket_id=self.ticket_id,
+                    accepted_cents=self.stake_cents,
+                    accepted_odds=self.odds,
+                    accepted_at=accepted_at,
+                    provider_proof=provider_proof,
+                    reason="ticket_capped" if is_capped else "ticket_confirmed",
+                    metadata=meta,
+                )
+            return TicketStatusResult(
+                status=TicketStatus.UNKNOWN,
+                bookmaker=self.bookmaker,
+                observed_at=self.observed_at,
+                ticket_id=self.ticket_id,
+                provider_proof=provider_proof,
+                reason="accepted_receipt_missing_required_fields",
+                metadata=meta,
+            )
+        if self.status == TicketReadStatus.OPEN:
+            return TicketStatusResult(
+                status=TicketStatus.PENDING,
+                bookmaker=self.bookmaker,
+                observed_at=self.observed_at,
+                ticket_id=self.ticket_id,
+                accepted_cents=self.stake_cents if (self.stake_cents and self.stake_cents > 0) else None,
+                accepted_odds=self.odds,
+                accepted_at=accepted_at,
+                provider_proof=provider_proof,
+                reason="ticket_open",
+                metadata=meta,
+            )
+        if self.status == TicketReadStatus.SETTLED and has_confirmed_fields:
+            return TicketStatusResult(
+                status=TicketStatus.CONFIRMED,
+                bookmaker=self.bookmaker,
+                observed_at=self.observed_at,
+                ticket_id=self.ticket_id,
+                accepted_cents=self.stake_cents,
+                accepted_odds=self.odds,
+                accepted_at=accepted_at,
+                provider_proof=provider_proof,
+                reason="ticket_settled",
+                metadata=meta,
+            )
+        return TicketStatusResult(
+            status=TicketStatus.UNKNOWN,
+            bookmaker=self.bookmaker,
+            observed_at=self.observed_at,
+            ticket_id=self.ticket_id,
+            provider_proof=provider_proof,
+            dual_proof=dual_ev,
+            reason=f"ticket_status_{self.status.value}",
+            metadata=meta,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Secret sanitization & ReadOnlyProbeReport
+# ---------------------------------------------------------------------------
+
+_SENSITIVE_KEY_EXACT: frozenset[str] = frozenset(
+    {
+        "cookie",
+        "cookies",
+        "set-cookie",
+        "set_cookie",
+        "authorization",
+        "proxy-authorization",
+        "proxy_authorization",
+        "token",
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "auth_token",
+        "csrf_token",
+        "xsrf_token",
+        "session",
+        "session_id",
+        "sessionid",
+        "phpsessid",
+        "jsessionid",
+        "cf_clearance",
+        "password",
+        "passwd",
+        "pwd",
+        "pass",
+        "secret",
+        "client_secret",
+        "api_key",
+        "apikey",
+        "x-api-key",
+        "x-auth-token",
+        "private_key",
+        "credential",
+        "credentials",
+        "proxy_password",
+        "proxy_pass",
+        "proxy_auth",
+        "jwt",
+        "bearer",
+    }
+)
+_SENSITIVE_KEY_TOKENS: frozenset[str] = frozenset(
+    {
+        "cookie",
+        "cookies",
+        "authorization",
+        "token",
+        "password",
+        "passwd",
+        "pwd",
+        "secret",
+        "apikey",
+        "credential",
+        "credentials",
+        "sessionid",
+        "phpsessid",
+        "jsessionid",
+        "jwt",
+        "bearer",
+    }
+)
+
+_URL_CREDS_RE = re.compile(
+    r"\b([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s/@:]+):([^\s/@]+)@"
+)
+_AUTH_SCHEME_RE = re.compile(
+    r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{4,}\b",
+    re.IGNORECASE,
+)
+_JWT_RE = re.compile(
+    r"\beyJ[A-Za-z0-9_-]{6,}\.eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b"
+)
+_QUERY_SECRET_RE = re.compile(
+    r"([?&](?:token|access_token|refresh_token|id_token|auth|password|passwd|pwd|secret|session|session_id|sid|cookie|api_key|apikey|jwt)=)[^&#\s]+",
+    re.IGNORECASE,
+)
+_HEADER_SECRET_LINE_RE = re.compile(
+    r"(?im)^((?:set-cookie|cookie|authorization|proxy-authorization)\s*:\s*).+$"
+)
+_INLINE_KV_SECRET_RE = re.compile(
+    r"(?i)\b((?:password|passwd|pwd|cookie|set-cookie|authorization|proxy-authorization|access_token|refresh_token|api_key|apikey|session_id|sessionid|cf_clearance)\s*[:=]\s*)([^\s,;\"']+)"
+)
+
+
+def _is_sensitive_key(key: str) -> bool:
+    norm = key.strip().lower()
+    if norm in _SENSITIVE_KEY_EXACT:
+        return True
+    parts = [p for p in re.split(r"[^a-z0-9]+", norm) if p]
+    return any(p in _SENSITIVE_KEY_TOKENS for p in parts)
+
+
+def sanitize_text(value: str) -> str:
+    """Strip proxy credentials, Bearer/Basic tokens, JWTs, cookies, and passwords from text."""
+    if not isinstance(value, str) or not value:
+        return value
+    out = _URL_CREDS_RE.sub(r"\1<REDACTED>@", value)
+    out = _JWT_RE.sub("<REDACTED_JWT>", out)
+    out = _AUTH_SCHEME_RE.sub(lambda m: f"{m.group(1)} <REDACTED>", out)
+    out = _QUERY_SECRET_RE.sub(r"\1<REDACTED>", out)
+    out = _HEADER_SECRET_LINE_RE.sub(r"\1<REDACTED>", out)
+    out = _INLINE_KV_SECRET_RE.sub(r"\1<REDACTED>", out)
+    return out
+
+
+def sanitize_payload(value: Any) -> Any:
+    """Recursively serialize and sanitize any payload/dataclass into JSON-safe secret-free data."""
+    if value is None or isinstance(value, (bool, int)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, Decimal):
+        return format(value, "f")
+    if isinstance(value, Fraction):
+        return f"{value.numerator}/{value.denominator}"
+    if isinstance(value, Enum):
+        return sanitize_payload(value.value)
+    if isinstance(value, str):
+        return sanitize_text(value)
+    if isinstance(value, bytes):
+        return "<REDACTED_BYTES>"
+    if is_dataclass(value) and not isinstance(value, type):
+        return sanitize_payload(asdict(value))
+    if isinstance(value, Mapping):
+        clean: dict[str, Any] = {}
+        for k, v in value.items():
+            ks = str(k)
+            if _is_sensitive_key(ks):
+                clean[ks] = "<REDACTED>"
+            else:
+                clean[ks] = sanitize_payload(v)
+        return clean
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [sanitize_payload(item) for item in value]
+    return sanitize_text(str(value))
+
+
+@dataclass(frozen=True)
+class ReadOnlyProbeReport:
+    """Full structured read-only inspection report emitted by ``probe_readonly_page``."""
+
+    bookmaker: str
+    page_url: str
+    observed_at: float
+    readonly_mode: bool = True
+    gate: AccessGateVerdict = field(default_factory=AccessGateVerdict.clear)
+    betslip: Optional[BetslipSnapshot] = None
+    open_tickets: Optional[OpenTicketsSnapshot] = None
+    ticket_receipt: Optional[TicketReceiptSnapshot] = None
+    storno_state: Optional[StornoButtonState] = None
+    stake_cap_banner: Optional[StakeCapBanner] = None
+    frame_origin: Optional[str] = None
+    page_title: str = ""
+    warnings: tuple[str, ...] = ()
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "bookmaker", canonical_bookmaker(self.bookmaker))
+        if not _is_finite_number(self.observed_at):
+            raise ValueError("ReadOnlyProbeReport.observed_at must be a finite number")
+        if self.readonly_mode is not True:
+            raise ReadOnlyLockViolationError("ReadOnlyProbeReport.readonly_mode must be True")
+        if not isinstance(self.gate, AccessGateVerdict):
+            raise TypeError("ReadOnlyProbeReport.gate must be an AccessGateVerdict")
+        object.__setattr__(self, "warnings", tuple(self.warnings))
+
+    def to_sanitized_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable dict with all secrets/tokens/cookies/proxy creds stripped."""
+        result = sanitize_payload(self)
+        assert isinstance(result, dict)
+        return result
+
+
+__all__ = [
+    "ALL_READONLY_BOOKMAKERS",
+    "AccessGateBlockedError",
+    "AccessGateKind",
+    "AccessGateVerdict",
+    "BetslipSelection",
+    "BetslipSnapshot",
+    "DualProofRefundObservation",
+    "LedgerCreditProof",
+    "OpenTicketRecord",
+    "OpenTicketsSnapshot",
+    "PHASE_B_LIVE_EXECUTION_ENV",
+    "PHASE_B_READONLY_ONLY_ENV",
+    "ReadOnlyLockViolationError",
+    "ReadOnlyProbeReport",
+    "ReadOnlyProxyConfigError",
+    "SELECTOR_STATUS_PROVISIONAL_PILOT",
+    "SELECTOR_STATUS_VERIFIED_R18",
+    "StakeCapBanner",
+    "StornoButtonState",
+    "TicketIdCancelledProof",
+    "TicketReadStatus",
+    "TicketReceiptSnapshot",
+    "assert_readonly_pilot_locks",
+    "build_storno_policy_summary",
+    "get_storno_capability",
+    "parse_countdown_seconds",
+    "parse_eur_cents",
+    "parse_odds_decimal",
+    "parse_stake_cap_text",
+    "parse_ticket_status",
+    "sanitize_payload",
+    "sanitize_text",
+]

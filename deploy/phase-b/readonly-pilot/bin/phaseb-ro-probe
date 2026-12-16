@@ -1,0 +1,1263 @@
+#!/usr/bin/env python3
+"""One-command fail-closed Read-Only Smoke Probe wrapper for Surebet Phase B Pilot.
+
+Pure Python stdlib (Python 3.11+, zero pip dependencies). Enforces all Phase B
+Read-Only Pilot invariants BEFORE delegating to ``surebet.execution.readers.cli``:
+
+1. Immutable safety locks:
+   - PHASE_B_LIVE_EXECUTION == "0"
+   - PHASE_B_READONLY_ONLY == "1"
+   - SUREBET_PHASE_B_ALLOW_DIRECT == "0"
+   - PREFILL_PROXY_FAIL_CLOSED == "1"
+   - PREFILL_PROXY_RELAY_HOST == "127.0.0.1"
+2. proxmox2 Guard STOP RAM headroom:
+   - MemAvailable >= 11 GiB (8 GiB Guard STOP + 3 GiB slice ceiling)
+3. Strict fail-closed proxy configuration & live TCP reachability:
+   - Regular file, mode 0600 or 0400, no symlink/FIFO, no placeholders,
+     no DIRECT entries, all-7 alias normalization with duplicate-alias rejection,
+     and verified TCP reachability to upstream proxy host:port (ZERO direct fallback).
+4. Clean process-group teardown on exit/SIGTERM/SIGINT and 0600 sanitized outputs.
+"""
+from __future__ import annotations
+
+import argparse
+import errno
+import fcntl
+import ipaddress
+import json
+import os
+import re
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import time
+import unicodedata
+from pathlib import Path
+from typing import Any
+from urllib.parse import unquote, urlsplit
+
+GUARD_STOP_GIB = 8
+SLICE_HEADROOM_GIB = 3
+HARD_MIN_MEM_GIB = GUARD_STOP_GIB + SLICE_HEADROOM_GIB  # 11 GiB
+HARD_MAX_CPU_PSI_AVG10 = 25.0  # Well below proxmox2 30% CPU PSI Guard STOP threshold
+MAX_CONFIG_BYTES = 65536
+MAX_MEMINFO_BYTES = 65536
+MAX_PSI_BYTES = 65536
+PSI_AVG10_RE = re.compile(r"^avg10=([0-9]+(?:\.[0-9]+)?)$")
+
+RESERVED_CDP_PORTS = frozenset({9222, 9223})
+RESERVED_DISPLAYS = frozenset({"91", "92", "93"})
+DEFAULT_LOCK_FILE = "/var/lib/surebet-phase-b/locks/phaseb-ro-probe.lock"
+HOST_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+FORBIDDEN_PROXY_LITERALS = frozenset(
+    {"", "direct", "none", "null", "off", "false", "disabled", "no-proxy", "noproxy"}
+)
+PLACEHOLDER_MARKERS = (
+    "<redacted",
+    "change_me",
+    "changeme",
+    "replace_me",
+    "replaceme",
+    "example-proxy",
+)
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+LOOPBACK_BYPASS_ALLOWED = frozenset({"", "127.0.0.1", "localhost", "::1"})
+FORBIDDEN_PRIVATE_NETWORKS = (
+    ipaddress.IPv4Network((10 << 24, 8)),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("fc00::/7"),
+)
+
+CANONICAL_BOOKMAKERS: tuple[str, ...] = (
+    "FortunaSK",
+    "NikeSK",
+    "Tipos",
+    "Synottip",
+    "TipsportSK",
+    "Stake",
+    "MonacoBetSK",
+)
+
+BOOKMAKER_ALIASES: dict[str, str] = {
+    "fortuna": "FortunaSK",
+    "fortunask": "FortunaSK",
+    "nike": "NikeSK",
+    "nikesk": "NikeSK",
+    "tipos": "Tipos",
+    "tipossk": "Tipos",
+    "etipos": "Tipos",
+    "synottip": "Synottip",
+    "synottipsk": "Synottip",
+    "tipsport": "TipsportSK",
+    "tipsportsk": "TipsportSK",
+    "stake": "Stake",
+    "stakecom": "Stake",
+    "monacobet": "MonacoBetSK",
+    "monacobetsk": "MonacoBetSK",
+}
+
+DEFAULT_BOOKMAKER_URLS: dict[str, str] = {
+    "FortunaSK": "https://www.ifortuna.sk",
+    "NikeSK": "https://www.nike.sk/",
+    "Tipos": "https://tipkurz.etipos.sk",
+    "Synottip": "https://sport.synottip.sk/",
+    "TipsportSK": "https://www.tipsport.sk",
+    "Stake": "https://stake.com/",
+    "MonacoBetSK": "https://kurzy.monacobet.sk/kurzy",
+}
+
+DEFAULT_ALLOWED_FRAME_ORIGINS: dict[str, tuple[str, ...]] = {
+    "MonacoBetSK": ("https://ibet-monaco.dualsoft.bet",),
+}
+
+
+class PreflightFailure(RuntimeError):
+    """Fail-closed preflight refusal with deterministic exit code."""
+
+    def __init__(self, message: str, exit_code: int = 10) -> None:
+        super().__init__(message)
+        self.exit_code = exit_code
+
+
+def _is_ascii_uint(raw: str) -> bool:
+    return bool(raw) and raw.isascii() and raw.isdigit()
+
+
+def normalize_bookmaker(raw: str) -> str:
+    """Normalize known bookmaker aliases to one of the 7 canonical names."""
+    if not isinstance(raw, str) or not raw.strip():
+        raise PreflightFailure("Bookmaker name must be non-empty.", exit_code=2)
+    cleaned = raw.strip()
+    norm = unicodedata.normalize("NFKD", cleaned)
+    alpha = "".join(c for c in norm.lower() if "a" <= c <= "z")
+    canonical = BOOKMAKER_ALIASES.get(alpha)
+    if canonical is None or canonical not in DEFAULT_BOOKMAKER_URLS:
+        raise PreflightFailure(
+            f"Unsupported bookmaker {raw!r}; expected one of: {', '.join(CANONICAL_BOOKMAKERS)}",
+            exit_code=2,
+        )
+    return canonical
+
+
+def verify_safety_locks(env: dict[str, str]) -> dict[str, str]:
+    """Fail closed unless all read-only & fail-closed proxy environment locks hold."""
+    live_exec = env.get("PHASE_B_LIVE_EXECUTION", "0").strip()
+    if live_exec != "0":
+        raise PreflightFailure(
+            f"PHASE_B_LIVE_EXECUTION={live_exec!r} is forbidden (must be '0').",
+            exit_code=10,
+        )
+
+    readonly_only = env.get("PHASE_B_READONLY_ONLY", "").strip()
+    if readonly_only != "1":
+        raise PreflightFailure(
+            f"PHASE_B_READONLY_ONLY={readonly_only!r} must be explicitly set to '1'.",
+            exit_code=10,
+        )
+
+    allow_direct = env.get("SUREBET_PHASE_B_ALLOW_DIRECT", "0").strip()
+    if allow_direct != "0":
+        raise PreflightFailure(
+            f"SUREBET_PHASE_B_ALLOW_DIRECT={allow_direct!r} is forbidden (DIRECT fallback disabled; must be '0').",
+            exit_code=10,
+        )
+
+    fail_closed = env.get("PREFILL_PROXY_FAIL_CLOSED", "1").strip()
+    if fail_closed != "1":
+        raise PreflightFailure(
+            f"PREFILL_PROXY_FAIL_CLOSED={fail_closed!r} must be '1'.",
+            exit_code=10,
+        )
+
+    relay_host = env.get("PREFILL_PROXY_RELAY_HOST", "127.0.0.1").strip()
+    if relay_host != "127.0.0.1":
+        raise PreflightFailure(
+            f"PREFILL_PROXY_RELAY_HOST={relay_host!r} must be strictly '127.0.0.1'.",
+            exit_code=10,
+        )
+
+    for env_name in ("NO_PROXY", "no_proxy"):
+        raw_np = env.get(env_name, "").strip()
+        if raw_np:
+            tokens = [t.strip().lower() for t in raw_np.split(",") if t.strip()]
+            if any(t not in LOOPBACK_BYPASS_ALLOWED for t in tokens):
+                raise PreflightFailure(
+                    f"{env_name} contains a non-loopback bypass entry that could leak direct traffic.",
+                    exit_code=10,
+                )
+
+    for env_name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        raw_p = env.get(env_name, "").strip()
+        if raw_p and raw_p.lower() in FORBIDDEN_PROXY_LITERALS:
+            raise PreflightFailure(
+                f"{env_name} is set to forbidden direct/none value.",
+                exit_code=10,
+            )
+
+    display_raw = env.get("DISPLAY", env.get("PHASE_B_RO_DISPLAY", "")).strip()
+    if display_raw:
+        disp_num = display_raw.lstrip(":").split(".", 1)[0]
+        if disp_num in RESERVED_DISPLAYS:
+            raise PreflightFailure(
+                f"Display {display_raw!r} collides with production surebet-server displays (:91-:93).",
+                exit_code=10,
+            )
+
+    return {
+        "PHASE_B_LIVE_EXECUTION": "0",
+        "PHASE_B_READONLY_ONLY": "1",
+        "SUREBET_PHASE_B_ALLOW_DIRECT": "0",
+        "PREFILL_PROXY_FAIL_CLOSED": "1",
+        "PREFILL_PROXY_RELAY_HOST": "127.0.0.1",
+    }
+
+
+def verify_meminfo(meminfo_path: str | None, min_mem_gib_raw: str) -> dict[str, Any]:
+    """Verify MemAvailable >= min_mem_gib (hard floor 11 GiB)."""
+    if not _is_ascii_uint(min_mem_gib_raw):
+        raise PreflightFailure(
+            f"Invalid PHASE_B_RO_MEM_MIN_GIB={min_mem_gib_raw!r} (must be integer >= {HARD_MIN_MEM_GIB}).",
+            exit_code=11,
+        )
+    min_gib = int(min_mem_gib_raw)
+    if min_gib < HARD_MIN_MEM_GIB:
+        raise PreflightFailure(
+            f"PHASE_B_RO_MEM_MIN_GIB={min_gib} is below hard floor {HARD_MIN_MEM_GIB} GiB "
+            f"({GUARD_STOP_GIB} GiB Guard STOP + {SLICE_HEADROOM_GIB} GiB slice).",
+            exit_code=11,
+        )
+
+    effective_path = meminfo_path
+    if not effective_path:
+        if sys.platform.startswith("linux"):
+            effective_path = "/proc/meminfo"
+        else:
+            return {
+                "checked": False,
+                "status": "non_linux_host_no_override",
+                "min_gib": min_gib,
+                "available_gib": None,
+            }
+
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(effective_path, flags)
+    except OSError as exc:
+        raise PreflightFailure(
+            f"Cannot read meminfo '{effective_path}': {exc.strerror} (missing memory metric is STOP).",
+            exit_code=11,
+        ) from None
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PreflightFailure(
+                f"Meminfo path '{effective_path}' is not a regular file (STOP).",
+                exit_code=11,
+            )
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(MAX_MEMINFO_BYTES + 1)
+        if len(raw) > MAX_MEMINFO_BYTES:
+            raise PreflightFailure(
+                f"Meminfo path '{effective_path}' exceeds {MAX_MEMINFO_BYTES} B safety cap.",
+                exit_code=11,
+            )
+        content = raw.decode("utf-8", errors="strict")
+    except PreflightFailure:
+        raise
+    except (OSError, UnicodeDecodeError) as exc:
+        raise PreflightFailure(
+            f"Failed reading meminfo '{effective_path}': {exc}",
+            exit_code=11,
+        ) from None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+    found_kib: list[int] = []
+    for line in content.splitlines():
+        if line.startswith("MemAvailable:"):
+            parts = line.split()
+            if len(parts) != 3 or parts[0] != "MemAvailable:" or not _is_ascii_uint(parts[1]) or parts[2] != "kB":
+                raise PreflightFailure(
+                    f"Malformed MemAvailable line in '{effective_path}' (expected '<ASCII-int> kB').",
+                    exit_code=11,
+                )
+            found_kib.append(int(parts[1]))
+
+    if len(found_kib) != 1:
+        raise PreflightFailure(
+            f"Missing unambiguous MemAvailable entry in '{effective_path}' (found {len(found_kib)}).",
+            exit_code=11,
+        )
+
+    avail_kib = found_kib[0]
+    avail_gib = avail_kib / (1024.0 * 1024.0)
+    req_kib = min_gib * 1024 * 1024
+    if avail_kib < req_kib:
+        raise PreflightFailure(
+            f"MemAvailable {avail_gib:.2f} GiB < required {min_gib} GiB "
+            f"({GUARD_STOP_GIB} GiB Guard STOP + {SLICE_HEADROOM_GIB} GiB slice headroom).",
+            exit_code=11,
+        )
+
+    return {
+        "checked": True,
+        "status": "ok",
+        "path": effective_path,
+        "min_gib": min_gib,
+        "available_gib": round(avail_gib, 3),
+    }
+
+
+def _parse_nonneg_ascii_float(raw: str, label: str) -> float:
+    cleaned = raw.strip()
+    if not re.match(r"^[0-9]+(?:\.[0-9]+)?$", cleaned):
+        raise PreflightFailure(f"Invalid {label}={raw!r} (expected non-negative ASCII decimal).", exit_code=11)
+    val = float(cleaned)
+    if val != val or val == float("inf"):
+        raise PreflightFailure(f"Invalid non-finite {label}={raw!r}.", exit_code=11)
+    return val
+
+
+def verify_cpu_psi(psi_path: str | None, max_avg10_raw: str) -> dict[str, Any]:
+    """Fail closed if Linux /proc/pressure/cpu `some avg10` >= max_avg10 (hard cap 25.0)."""
+    max_avg10 = _parse_nonneg_ascii_float(max_avg10_raw, "PHASE_B_RO_CPU_PSI_MAX_AVG10")
+    if max_avg10 <= 0.0 or max_avg10 > HARD_MAX_CPU_PSI_AVG10:
+        raise PreflightFailure(
+            f"PHASE_B_RO_CPU_PSI_MAX_AVG10={max_avg10} outside allowed range (0, {HARD_MAX_CPU_PSI_AVG10}] "
+            f"(hard ceiling below proxmox2 30% Guard STOP).",
+            exit_code=11,
+        )
+
+    effective_path = psi_path
+    if not effective_path:
+        if sys.platform.startswith("linux"):
+            effective_path = "/proc/pressure/cpu"
+        else:
+            return {
+                "checked": False,
+                "status": "non_linux_host_no_override",
+                "max_avg10": max_avg10,
+                "some_avg10": None,
+            }
+
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(effective_path, flags)
+    except OSError as exc:
+        raise PreflightFailure(
+            f"Cannot read CPU PSI '{effective_path}': {exc.strerror} (missing pressure metric is STOP).",
+            exit_code=11,
+        ) from None
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PreflightFailure(
+                f"CPU PSI path '{effective_path}' is not a regular file (STOP).",
+                exit_code=11,
+            )
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(MAX_PSI_BYTES + 1)
+        if len(raw) > MAX_PSI_BYTES:
+            raise PreflightFailure(
+                f"CPU PSI path '{effective_path}' exceeds {MAX_PSI_BYTES} B safety cap.",
+                exit_code=11,
+            )
+        content = raw.decode("utf-8", errors="strict")
+    except PreflightFailure:
+        raise
+    except (OSError, UnicodeDecodeError) as exc:
+        raise PreflightFailure(
+            f"Failed reading CPU PSI '{effective_path}': {exc}",
+            exit_code=11,
+        ) from None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+    found_avg10: list[float] = []
+    for line in content.splitlines():
+        parts = line.split()
+        if parts and parts[0] == "some":
+            avg10_tokens = [tok for tok in parts[1:] if tok.startswith("avg10=")]
+            if len(avg10_tokens) != 1:
+                raise PreflightFailure(
+                    f"Malformed 'some' line in CPU PSI '{effective_path}' (expected single avg10= token).",
+                    exit_code=11,
+                )
+            m = PSI_AVG10_RE.match(avg10_tokens[0])
+            if not m:
+                raise PreflightFailure(
+                    f"Malformed avg10 value in CPU PSI '{effective_path}': {avg10_tokens[0]!r}.",
+                    exit_code=11,
+                )
+            found_avg10.append(float(m.group(1)))
+
+    if len(found_avg10) != 1:
+        raise PreflightFailure(
+            f"Missing unambiguous 'some avg10=' entry in CPU PSI '{effective_path}' (found {len(found_avg10)}).",
+            exit_code=11,
+        )
+
+    some_avg10 = found_avg10[0]
+    if some_avg10 >= max_avg10:
+        raise PreflightFailure(
+            f"CPU PSI some avg10={some_avg10:.2f} >= ceiling {max_avg10:.2f} "
+            f"(refusing launch to protect proxmox2 30% CPU PSI Guard STOP).",
+            exit_code=11,
+        )
+
+    return {
+        "checked": True,
+        "status": "ok",
+        "path": effective_path,
+        "max_avg10": max_avg10,
+        "some_avg10": round(some_avg10, 2),
+    }
+
+
+def _unique_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return obj
+
+
+def _reject_placeholder(value: str, field_name: str) -> None:
+    low = value.lower()
+    for marker in PLACEHOLDER_MARKERS:
+        if marker in low:
+            raise PreflightFailure(
+                f"Proxy field '{field_name}' contains an unedited placeholder ({marker}...).",
+                exit_code=12,
+            )
+
+
+def _check_proxy_ip_allowed(
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    *,
+    allow_loopback: bool = False,
+) -> None:
+    effective_ip = (
+        ip_obj.ipv4_mapped
+        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None
+        else ip_obj
+    )
+    if effective_ip.is_unspecified or (
+        isinstance(effective_ip, ipaddress.IPv4Address) and (int(effective_ip) >> 24) == 0
+    ):
+        raise PreflightFailure("Proxy host cannot be an unspecified wildcard address.", exit_code=12)
+    if effective_ip.is_loopback:
+        if allow_loopback:
+            return
+        raise PreflightFailure(
+            "Proxy host cannot be a loopback address in production mode "
+            "(pass --allow-loopback-proxy-for-test for offline tests).",
+            exit_code=12,
+        )
+    if effective_ip.is_link_local or effective_ip.is_multicast:
+        raise PreflightFailure("Proxy host cannot be a link-local or multicast address.", exit_code=12)
+    for net in FORBIDDEN_PRIVATE_NETWORKS:
+        if effective_ip.version == net.version and effective_ip in net:
+            raise PreflightFailure(
+                "Proxy host cannot be an RFC1918 private, ULA, or CGNAT address.",
+                exit_code=12,
+            )
+
+
+def _validate_proxy_host(host: Any, *, allow_loopback: bool = False) -> str:
+    if not isinstance(host, str) or not host.strip():
+        raise PreflightFailure("Proxy host is missing or empty.", exit_code=12)
+    cleaned = host.strip()
+    if cleaned.lower() in FORBIDDEN_PROXY_LITERALS:
+        raise PreflightFailure("Proxy host is set to forbidden DIRECT/empty value.", exit_code=12)
+    _reject_placeholder(cleaned, "host")
+
+    low_host = cleaned.rstrip(".").lower()
+    if low_host == "localhost" or low_host.endswith(".localhost") or low_host in ("ip6-localhost", "ip6-loopback"):
+        if allow_loopback and low_host == "localhost":
+            return cleaned
+        raise PreflightFailure(
+            "Proxy host cannot be loopback/localhost in production mode "
+            "(pass --allow-loopback-proxy-for-test for offline tests).",
+            exit_code=12,
+        )
+
+    inner = cleaned[1:-1] if (cleaned.startswith("[") and cleaned.endswith("]")) else cleaned
+    try:
+        ip = ipaddress.ip_address(inner)
+    except ValueError:
+        ip = None
+    if ip is not None:
+        _check_proxy_ip_allowed(ip, allow_loopback=allow_loopback)
+        return inner
+
+    labels = cleaned.rstrip(".").split(".")
+    if labels and all(lbl and (lbl.isdigit() or lbl.lower().startswith("0x")) for lbl in labels):
+        raise PreflightFailure("Proxy host uses an invalid numeric IP representation.", exit_code=12)
+
+    if not HOST_RE.match(cleaned):
+        raise PreflightFailure("Proxy host contains invalid characters.", exit_code=12)
+    return cleaned
+
+
+def _validate_proxy_credentials(username: Any, password: Any) -> bool:
+    if username is None or password is None:
+        raise PreflightFailure(
+            "Proxy authentication is required (non-empty username and password are mandatory).",
+            exit_code=12,
+        )
+    if not isinstance(username, str) or not isinstance(password, str) or not username.strip() or not password:
+        raise PreflightFailure("Proxy username/password must be non-empty strings.", exit_code=12)
+    _reject_placeholder(username, "username")
+    _reject_placeholder(password, "password")
+    if ":" in username:
+        raise PreflightFailure("Proxy username must not contain ':'.", exit_code=12)
+    if any(ord(c) < 32 or ord(c) == 127 for c in username + password):
+        raise PreflightFailure("Proxy credentials contain control characters.", exit_code=12)
+    return True
+
+
+def _parse_proxy_entry(raw_entry: Any, label: str, *, allow_loopback: bool = False) -> dict[str, Any]:
+    if raw_entry is None:
+        raise PreflightFailure(f"Proxy route[{label}] is null (DIRECT routing is strictly forbidden).", exit_code=12)
+
+    if isinstance(raw_entry, str):
+        stripped = raw_entry.strip()
+        if stripped.lower() in FORBIDDEN_PROXY_LITERALS:
+            raise PreflightFailure(f"Proxy route[{label}] uses forbidden DIRECT/empty literal.", exit_code=12)
+        if re.search(r"[\s\x00-\x1f]|%(?![0-9a-fA-F]{2})", stripped):
+            raise PreflightFailure(f"Proxy route[{label}] contains malformed characters or percent encoding.", exit_code=12)
+        parsed = urlsplit(stripped)
+        if parsed.scheme not in ("http", "https"):
+            raise PreflightFailure(
+                f"Proxy route[{label}] must use http or https scheme (DIRECT/unsupported scheme forbidden).",
+                exit_code=12,
+            )
+        if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+            raise PreflightFailure(f"Proxy route[{label}] URL must not include path, query, or fragment.", exit_code=12)
+        try:
+            port = parsed.port
+        except ValueError:
+            raise PreflightFailure(f"Proxy route[{label}] has invalid port.", exit_code=12) from None
+        if not isinstance(port, int) or isinstance(port, bool) or not (1 <= port <= 65535):
+            raise PreflightFailure(f"Proxy route[{label}] missing valid port (1..65535).", exit_code=12)
+        host = _validate_proxy_host(parsed.hostname or "", allow_loopback=allow_loopback)
+        try:
+            user = unquote(parsed.username, errors="strict") if parsed.username is not None else None
+            pw = unquote(parsed.password, errors="strict") if parsed.password is not None else None
+        except UnicodeDecodeError:
+            raise PreflightFailure(f"Proxy route[{label}] has invalid UTF-8 credentials.", exit_code=12) from None
+        has_auth = _validate_proxy_credentials(user, pw)
+        return {"scheme": parsed.scheme, "host": host, "port": port, "has_auth": has_auth}
+
+    if isinstance(raw_entry, dict):
+        allowed_keys = {"mode", "type", "scheme", "host", "port", "username", "password"}
+        extra = set(raw_entry.keys()) - allowed_keys
+        if extra:
+            raise PreflightFailure(f"Proxy route[{label}] has disallowed keys: {sorted(extra)}", exit_code=12)
+        if "mode" in raw_entry:
+            mode_val = raw_entry["mode"]
+            if not isinstance(mode_val, str) or mode_val.strip().lower() != "proxy":
+                raise PreflightFailure(
+                    f"Proxy route[{label}] has forbidden mode={mode_val!r} (ONLY 'proxy' is permitted; DIRECT forbidden).",
+                    exit_code=12,
+                )
+        scheme_raw = raw_entry.get("type")
+        alt_scheme = raw_entry.get("scheme")
+        if scheme_raw is not None and alt_scheme is not None and scheme_raw != alt_scheme:
+            raise PreflightFailure(
+                f"Proxy route[{label}] has conflicting 'type' and 'scheme' values.",
+                exit_code=12,
+            )
+        scheme = scheme_raw if scheme_raw is not None else alt_scheme
+        if not isinstance(scheme, str) or scheme.lower() in FORBIDDEN_PROXY_LITERALS or scheme not in ("http", "https"):
+            raise PreflightFailure(
+                f"Proxy route[{label}] field 'type'/'scheme' must be 'http' or 'https' (DIRECT forbidden).",
+                exit_code=12,
+            )
+        host = _validate_proxy_host(raw_entry.get("host"), allow_loopback=allow_loopback)
+        port = raw_entry.get("port")
+        if not isinstance(port, int) or isinstance(port, bool) or not (1 <= port <= 65535):
+            raise PreflightFailure(f"Proxy route[{label}] field 'port' must be integer 1..65535.", exit_code=12)
+        has_auth = _validate_proxy_credentials(raw_entry.get("username"), raw_entry.get("password"))
+        return {"scheme": scheme, "host": host, "port": port, "has_auth": has_auth}
+
+    raise PreflightFailure(f"Proxy route[{label}] has unsupported JSON value.", exit_code=12)
+
+
+def _read_strict_proxy_file(proxy_config_path: str) -> bytes:
+    if not proxy_config_path:
+        raise PreflightFailure("Missing --proxy-config / PHASE_B_RO_PROXY_CONFIG path.", exit_code=12)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(proxy_config_path, flags)
+    except OSError as exc:
+        raise PreflightFailure(
+            f"Proxy config '{proxy_config_path}' missing, symlink, or unreadable ({exc.strerror}).",
+            exit_code=12,
+        ) from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PreflightFailure(f"Proxy config '{proxy_config_path}' is not a regular file.", exit_code=12)
+        mode = stat.S_IMODE(st.st_mode)
+        if mode not in (0o600, 0o400):
+            raise PreflightFailure(
+                f"Proxy config '{proxy_config_path}' has unsafe permissions {oct(mode)} (must be 0600 or 0400).",
+                exit_code=12,
+            )
+        if st.st_size == 0 or st.st_size > MAX_CONFIG_BYTES:
+            raise PreflightFailure(
+                f"Proxy config '{proxy_config_path}' has invalid size ({st.st_size} B; allowed 1..{MAX_CONFIG_BYTES}).",
+                exit_code=12,
+            )
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(MAX_CONFIG_BYTES + 1)
+        if len(raw) == 0 or len(raw) > MAX_CONFIG_BYTES:
+            raise PreflightFailure(
+                f"Proxy config '{proxy_config_path}' exceeded size bounds.",
+                exit_code=12,
+            )
+        return raw
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def verify_proxy_and_reachability(
+    proxy_config_path: str,
+    bookmaker: str,
+    *,
+    require_all_bookmakers: bool = False,
+    tcp_timeout_sec: float = 3.0,
+    allow_loopback_proxy: bool = False,
+) -> dict[str, Any]:
+    """Validate 0600/0400 proxy JSON (all-7 alias normalized) and verify live TCP reachability."""
+    raw_bytes = _read_strict_proxy_file(proxy_config_path)
+    try:
+        text = raw_bytes.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        raise PreflightFailure(f"Proxy config '{proxy_config_path}' is not valid UTF-8.", exit_code=12) from None
+
+    try:
+        parsed_json = json.loads(text, object_pairs_hook=_unique_json_pairs)
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise PreflightFailure(f"Invalid proxy JSON '{proxy_config_path}': {exc}", exit_code=12) from None
+
+    if not isinstance(parsed_json, dict) or not parsed_json:
+        raise PreflightFailure(f"Proxy config '{proxy_config_path}' must be a non-empty JSON object.", exit_code=12)
+
+    normalized_routes: dict[str, dict[str, Any]] = {}
+    for raw_key, raw_val in parsed_json.items():
+        if raw_key in ("default", "_default"):
+            raise PreflightFailure(
+                f"Proxy config '{proxy_config_path}' must configure per-bookmaker routes (wildcard '{raw_key}' forbidden).",
+                exit_code=12,
+            )
+        canon_key = normalize_bookmaker(raw_key)
+        if canon_key in normalized_routes:
+            raise PreflightFailure(
+                f"Duplicate proxy alias for canonical bookmaker '{canon_key}' in '{proxy_config_path}'.",
+                exit_code=12,
+            )
+        normalized_routes[canon_key] = _parse_proxy_entry(raw_val, raw_key, allow_loopback=allow_loopback_proxy)
+
+    if require_all_bookmakers:
+        missing = [b for b in CANONICAL_BOOKMAKERS if b not in normalized_routes]
+        if missing:
+            raise PreflightFailure(
+                f"Proxy config missing independent entries for: {', '.join(missing)}",
+                exit_code=12,
+            )
+
+    if bookmaker not in normalized_routes:
+        raise PreflightFailure(
+            f"Proxy config '{proxy_config_path}' has no route for bookmaker '{bookmaker}' (DIRECT fallback forbidden).",
+            exit_code=12,
+        )
+
+    route = normalized_routes[bookmaker]
+    # Live TCP connect preflight: verify resolved IPs first (prevents loopback/RFC1918 DNS rebinding),
+    # then connect directly to the validated sockaddr (ZERO direct fallback).
+    try:
+        addrinfos = socket.getaddrinfo(route["host"], route["port"], type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise PreflightFailure(
+            f"Upstream proxy {route['scheme']}://{route['host']}:{route['port']} for {bookmaker} is UNREACHABLE "
+            f"({exc.strerror or exc}) — failing closed with ZERO direct fallback.",
+            exit_code=13,
+        ) from None
+    if not addrinfos:
+        raise PreflightFailure(
+            f"Upstream proxy {route['scheme']}://{route['host']}:{route['port']} for {bookmaker} is UNREACHABLE "
+            "(no resolved addresses) — failing closed with ZERO direct fallback.",
+            exit_code=13,
+        )
+    for _fam, _socktype, _proto, _canon, sockaddr in addrinfos:
+        resolved_ip_str = str(sockaddr[0]).split("%", 1)[0]
+        _check_proxy_ip_allowed(
+            ipaddress.ip_address(resolved_ip_str),
+            allow_loopback=allow_loopback_proxy,
+        )
+
+    last_exc: OSError | None = None
+    connected = False
+    for fam, socktype, proto, _canon, sockaddr in addrinfos:
+        sock = socket.socket(fam, socktype, proto)
+        try:
+            sock.settimeout(tcp_timeout_sec)
+            sock.connect(sockaddr)
+            connected = True
+            break
+        except OSError as exc:
+            last_exc = exc
+        finally:
+            sock.close()
+    if not connected:
+        raise PreflightFailure(
+            f"Upstream proxy {route['scheme']}://{route['host']}:{route['port']} for {bookmaker} is UNREACHABLE "
+            f"({(last_exc.strerror if last_exc else None) or last_exc}) — failing closed with ZERO direct fallback.",
+            exit_code=13,
+        )
+
+    return {
+        "mode": "proxy",
+        "bookmaker": bookmaker,
+        "scheme": route["scheme"],
+        "host": route["host"],
+        "port": route["port"],
+        "has_auth": route["has_auth"],
+        "tcp_reachable": True,
+        "configured_bookmakers": sorted(normalized_routes.keys()),
+    }
+
+
+def _is_loopback_url(url: str) -> bool:
+    parsed = urlsplit(url)
+    if parsed.scheme not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").lower()
+    return host in LOOPBACK_HOSTS
+
+
+def _validate_target_url(url: str, offline_fixture: bool) -> str:
+    parsed = urlsplit(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise PreflightFailure(f"Invalid target URL {url!r}: must be http(s):// with hostname.", exit_code=2)
+    if parsed.username is not None or parsed.password is not None:
+        raise PreflightFailure("Target URL must not embed credentials.", exit_code=2)
+    if offline_fixture and not _is_loopback_url(url):
+        raise PreflightFailure(
+            f"--offline-fixture is strictly restricted to loopback URLs (127.0.0.1/localhost), got {url!r}.",
+            exit_code=12,
+        )
+    return url
+
+
+def _validate_cdp_port(cdp_port_raw: str) -> int:
+    raw = str(cdp_port_raw).strip()
+    if not _is_ascii_uint(raw):
+        raise PreflightFailure(
+            f"Invalid CDP port {cdp_port_raw!r}: must be an ASCII integer in 1024..65535.",
+            exit_code=10,
+        )
+    cdp_port = int(raw)
+    if not (1024 <= cdp_port <= 65535) or cdp_port in RESERVED_CDP_PORTS:
+        raise PreflightFailure(
+            f"CDP port {cdp_port} is invalid or collides with production surebet-server CDP ports ({sorted(RESERVED_CDP_PORTS)}).",
+            exit_code=10,
+        )
+    return cdp_port
+
+
+def _verify_cdp_port_free(cdp_port: int) -> None:
+    """Fail closed if a pre-existing listener already occupies 127.0.0.1:<cdp_port>."""
+    try:
+        with socket.create_connection(("127.0.0.1", cdp_port), timeout=0.25):
+            pass
+    except OSError:
+        return
+    raise PreflightFailure(
+        f"CDP port 127.0.0.1:{cdp_port} is already occupied by a pre-existing listener — refusing to launch or attach.",
+        exit_code=10,
+    )
+
+
+def _validate_user_data_dir(raw_dir: str) -> str:
+    if not raw_dir:
+        return ""
+    if ".." in Path(raw_dir).parts:
+        raise PreflightFailure(
+            f"Refusing path traversal in --user-data-dir: {raw_dir!r}.",
+            exit_code=10,
+        )
+    return raw_dir
+
+
+def _acquire_single_flight_lock(
+    lock_file_path: str,
+    *,
+    bookmaker: str,
+    cdp_port: int,
+    dry_run: bool,
+    explicit_override: bool,
+) -> tuple[int | None, dict[str, Any]]:
+    """Acquire non-blocking exclusive flock mutex to prevent concurrent CDP port / CPU races."""
+    cleaned = (lock_file_path or "").strip()
+    if not cleaned:
+        raise PreflightFailure("Single-flight lock file path must be non-empty.", exit_code=14)
+    lock_path = Path(cleaned)
+    if ".." in lock_path.parts:
+        raise PreflightFailure(f"Refusing path traversal in --lock-file: {lock_file_path!r}.", exit_code=14)
+
+    if dry_run and not explicit_override and not sys.platform.startswith("linux") and not lock_path.parent.exists():
+        return None, {
+            "checked": False,
+            "status": "non_linux_host_no_override",
+            "path": str(lock_path),
+        }
+
+    try:
+        lock_path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    except OSError as exc:
+        raise PreflightFailure(
+            f"Cannot prepare single-flight lock directory '{lock_path.parent}': {exc.strerror or exc}.",
+            exit_code=14,
+        ) from None
+
+    open_flags = (
+        os.O_RDWR
+        | os.O_CREAT
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    old_umask = os.umask(0o077)
+    try:
+        fd = os.open(str(lock_path), open_flags, 0o600)
+    except OSError as exc:
+        raise PreflightFailure(
+            f"Cannot open single-flight lock file '{lock_path}' ({exc.strerror or exc}).",
+            exit_code=14,
+        ) from None
+    finally:
+        os.umask(old_umask)
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PreflightFailure(
+                f"Single-flight lock path '{lock_path}' is not a regular file.",
+                exit_code=14,
+            )
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                raise PreflightFailure(
+                    f"Another phaseb-ro-probe instance already holds single-flight lock '{lock_path}' — "
+                    "refusing concurrent launch (CDP port 9299 collision & 1-tab-at-a-time CPU protection).",
+                    exit_code=14,
+                ) from None
+            raise PreflightFailure(
+                f"Failed acquiring single-flight lock '{lock_path}': {exc.strerror or exc}.",
+                exit_code=14,
+            ) from None
+
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+        try:
+            os.ftruncate(fd, 0)
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.write(fd, f"pid={os.getpid()} bookmaker={bookmaker} cdp_port={cdp_port}\n".encode("utf-8"))
+        except OSError:
+            pass
+        return fd, {
+            "checked": True,
+            "status": "acquired",
+            "path": str(lock_path),
+        }
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
+def _release_single_flight_lock(fd: int | None) -> None:
+    if fd is None:
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+def _write_sanitized_0600_json(path: Path, payload: dict[str, Any]) -> None:
+    if path.is_symlink():
+        raise PreflightFailure(f"Refusing to overwrite symlink report path: {path}", exit_code=10)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}.{time.time_ns()}")
+    old_umask = os.umask(0o077)
+    try:
+        fd = os.open(
+            str(tmp_path),
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2, sort_keys=True)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, path)
+    finally:
+        os.umask(old_umask)
+
+
+def _enforce_0600_if_exists(path: Path | None) -> None:
+    if path is not None and path.is_file() and not path.is_symlink():
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="phaseb-ro-probe",
+        description="Fail-closed Read-Only Smoke Probe wrapper for Surebet Phase B Pilot (0 clicks, 0 live bets).",
+    )
+    parser.add_argument("--bookmaker", required=True, help="Target bookmaker (any of the 7 canonical names or aliases).")
+    parser.add_argument("--url", default="", help="Optional override URL (defaults to safe public landing URL for bookmaker).")
+    parser.add_argument(
+        "--proxy-config",
+        default=os.environ.get("PHASE_B_RO_PROXY_CONFIG")
+        or os.environ.get("PREFILL_PROXY_CONFIG")
+        or "/etc/surebet-phase-b/proxy.json",
+        help="Path to 0600/0400 proxy JSON config (required unless --offline-fixture + loopback URL).",
+    )
+    parser.add_argument(
+        "--output-dir",
+        default=os.environ.get("PHASE_B_RO_OUTPUT_DIR", ""),
+        help="Directory for auto-named sanitized JSON reports and PNG screenshots.",
+    )
+    parser.add_argument("--report-out", default="", help="Explicit path for sanitized JSON report (mode 0600).")
+    parser.add_argument("--screenshot-out", default="", help="Explicit path for PNG screenshot (mode 0600).")
+    parser.add_argument("--no-screenshot", action="store_true", help="Skip PNG screenshot output.")
+    parser.add_argument("--user-data-dir", default="", help="Isolated per-bookmaker Chromium profile directory.")
+    parser.add_argument(
+        "--chrome-bin",
+        default=os.environ.get("PHASE_B_CHROME_BIN", ""),
+        help="Chromium/Chrome binary path (default on proxmox2: /usr/bin/chromium).",
+    )
+    parser.add_argument(
+        "--backend",
+        choices=("cdp", "playwright"),
+        default="cdp",
+        help="Read-only inspection backend (default: cdp — pure stdlib, zero pip deps on proxmox2).",
+    )
+    parser.add_argument(
+        "--cdp-port",
+        default=os.environ.get("PHASE_B_RO_CDP_PORT", "9299"),
+        help="Loopback CDP debugging port (default 9299; forbids production 9222/9223).",
+    )
+    parser.add_argument("--ticket-id", default="", help="Optional ticket ID to inspect in open tickets / receipt.")
+    parser.add_argument("--headed", action="store_true", help="Run Chromium headed on Xvfb display (:99) for VNC visibility.")
+    parser.add_argument("--timeout-ms", type=int, default=30000, help="Page navigation/read timeout in milliseconds.")
+    parser.add_argument(
+        "--allowed-frame-origin",
+        action="append",
+        default=[],
+        help="Allowed exact iframe origin (repeatable; defaults to MonacoBet DualSoft origin for MonacoBetSK).",
+    )
+    parser.add_argument(
+        "--offline-fixture",
+        action="store_true",
+        help="Allow loopback-only local HTML fixture probe without external proxy.",
+    )
+    parser.add_argument(
+        "--dry-run-preflight",
+        action="store_true",
+        help="Run all locks, MemAvailable >= 11 GiB, and proxy+TCP preflight checks without launching Chromium.",
+    )
+    parser.add_argument(
+        "--meminfo",
+        default=os.environ.get("PHASE_B_RO_MEMINFO_PATH", ""),
+        help="Override /proc/meminfo path (for offline tests).",
+    )
+    parser.add_argument(
+        "--cpu-psi",
+        default=os.environ.get("PHASE_B_RO_CPU_PSI_PATH", ""),
+        help="Override /proc/pressure/cpu path (for offline tests).",
+    )
+    parser.add_argument(
+        "--proxy-tcp-timeout",
+        type=float,
+        default=3.0,
+        help="TCP connect preflight timeout in seconds for upstream proxy reachability.",
+    )
+    parser.add_argument(
+        "--require-all-bookmakers",
+        action="store_true",
+        help="Require independent proxy entries for all 7 bookmakers in proxy JSON.",
+    )
+    parser.add_argument(
+        "--lock-file",
+        default=None,
+        help=f"Single-flight non-blocking flock mutex path (default: env PHASE_B_RO_LOCK_FILE or {DEFAULT_LOCK_FILE}).",
+    )
+    parser.add_argument(
+        "--allow-loopback-proxy-for-test",
+        action="store_true",
+        help="Test-only opt-in allowing loopback proxy hosts (127.0.0.1/localhost/::1); forbidden in production.",
+    )
+    parser.add_argument(
+        "--python-bin",
+        default=os.environ.get("PHASE_B_PYTHON", sys.executable),
+        help="Python interpreter used to run surebet.execution.readers.cli.",
+    )
+    return parser
+
+
+def _terminate_process_group(proc: subprocess.Popen[Any]) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        pgid = os.getpgid(proc.pid)
+    except OSError:
+        pgid = None
+    try:
+        if pgid is not None:
+            os.killpg(pgid, signal.SIGTERM)
+        else:
+            proc.terminate()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=8)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        if pgid is not None:
+            os.killpg(pgid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+
+    env = dict(os.environ)
+    lock_fd: int | None = None
+
+    try:
+        try:
+            # 1. Immutable safety locks MUST pass first.
+            locks = verify_safety_locks(env)
+
+            # 2. Canonical bookmaker & target URL & collision-free CDP port.
+            bookmaker = normalize_bookmaker(args.bookmaker)
+            target_url = _validate_target_url(args.url or DEFAULT_BOOKMAKER_URLS[bookmaker], args.offline_fixture)
+            cdp_port = _validate_cdp_port(args.cdp_port)
+            user_data_dir = _validate_user_data_dir(args.user_data_dir)
+
+            # 2b. Single-flight non-blocking flock mutex (prevents concurrent @%i CDP port 9299 & CPU races).
+            env_lock_file = env.get("PHASE_B_RO_LOCK_FILE", "").strip()
+            explicit_lock_override = bool(args.lock_file) or bool(env_lock_file)
+            lock_file_path = args.lock_file or env_lock_file or DEFAULT_LOCK_FILE
+            lock_fd, lock_info = _acquire_single_flight_lock(
+                lock_file_path,
+                bookmaker=bookmaker,
+                cdp_port=cdp_port,
+                dry_run=bool(args.dry_run_preflight),
+                explicit_override=explicit_lock_override,
+            )
+
+            if not args.dry_run_preflight and args.backend == "cdp":
+                _verify_cdp_port_free(cdp_port)
+
+            # 3. Host MemAvailable >= 11 GiB & CPU PSI some avg10 < 25.0 checks.
+            mem_min_raw = env.get("PHASE_B_RO_MEM_MIN_GIB", str(HARD_MIN_MEM_GIB)).strip()
+            mem_info = verify_meminfo(args.meminfo or None, mem_min_raw)
+            cpu_psi_max_raw = env.get("PHASE_B_RO_CPU_PSI_MAX_AVG10", str(HARD_MAX_CPU_PSI_AVG10)).strip()
+            cpu_psi_info = verify_cpu_psi(args.cpu_psi or None, cpu_psi_max_raw)
+
+            # 4. Strict fail-closed proxy JSON + live TCP reachability check.
+            if args.offline_fixture:
+                proxy_summary: dict[str, Any] = {
+                    "mode": "offline_fixture_loopback_only",
+                    "bookmaker": bookmaker,
+                    "tcp_reachable": None,
+                }
+            else:
+                proxy_summary = verify_proxy_and_reachability(
+                    args.proxy_config,
+                    bookmaker,
+                    require_all_bookmakers=args.require_all_bookmakers,
+                    tcp_timeout_sec=args.proxy_tcp_timeout,
+                    allow_loopback_proxy=bool(args.allow_loopback_proxy_for_test),
+                )
+        except PreflightFailure as exc:
+            print(f"PHASEB-RO-PROBE FAIL-CLOSED: {exc}", file=sys.stderr)
+            return exc.exit_code
+
+        # Resolve sanitized output file paths.
+        ts_tag = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+        explicit_report_out = bool(args.report_out)
+        report_path: Path | None = Path(args.report_out) if args.report_out else None
+        screenshot_path: Path | None = Path(args.screenshot_out) if args.screenshot_out else None
+        if args.output_dir:
+            out_dir = Path(args.output_dir)
+            if report_path is None:
+                report_path = out_dir / f"ro-probe-{bookmaker}-{ts_tag}.json"
+            if screenshot_path is None and not args.no_screenshot:
+                screenshot_path = out_dir / f"ro-probe-{bookmaker}-{ts_tag}.png"
+
+        frame_origins = list(args.allowed_frame_origin)
+        if not frame_origins and bookmaker in DEFAULT_ALLOWED_FRAME_ORIGINS:
+            frame_origins = list(DEFAULT_ALLOWED_FRAME_ORIGINS[bookmaker])
+
+        cli_cmd: list[str] = [
+            args.python_bin,
+            "-B",
+            "-m",
+            "surebet.execution.readers.cli",
+            "--backend",
+            args.backend,
+            "--bookmaker",
+            bookmaker,
+            "--url",
+            target_url,
+            "--timeout-ms",
+            str(args.timeout_ms),
+            "--cdp-port",
+            str(cdp_port),
+        ]
+        if args.offline_fixture:
+            cli_cmd.append("--offline-fixture")
+        else:
+            cli_cmd.extend(["--proxy-config", args.proxy_config])
+            if args.allow_loopback_proxy_for_test:
+                cli_cmd.append("--allow-loopback-proxy-for-test")
+        if report_path is not None:
+            cli_cmd.extend(["--report-out", str(report_path)])
+        if screenshot_path is not None and not args.no_screenshot:
+            cli_cmd.extend(["--screenshot-out", str(screenshot_path)])
+        if user_data_dir:
+            cli_cmd.extend(["--user-data-dir", user_data_dir])
+        if args.chrome_bin:
+            cli_cmd.extend(["--chrome-bin", args.chrome_bin])
+        if args.ticket_id:
+            cli_cmd.extend(["--ticket-id", args.ticket_id])
+        if args.headed:
+            cli_cmd.append("--headed")
+        for origin in frame_origins:
+            cli_cmd.extend(["--allowed-frame-origin", origin])
+
+        preflight_report: dict[str, Any] = {
+            "schema": "surebet.phase_b.readonly_probe_preflight.v1",
+            "status": "preflight_ok",
+            "dry_run_preflight": bool(args.dry_run_preflight),
+            "backend": args.backend,
+            "bookmaker": bookmaker,
+            "target_url": target_url,
+            "cdp_host": "127.0.0.1",
+            "cdp_port": cdp_port,
+            "headed": bool(args.headed),
+            "locks": locks,
+            "single_flight_lock": lock_info,
+            "memory": mem_info,
+            "cpu_psi": cpu_psi_info,
+            "proxy": proxy_summary,
+            "report_out": str(report_path) if report_path else None,
+            "screenshot_out": str(screenshot_path) if (screenshot_path and not args.no_screenshot) else None,
+        }
+
+        if args.dry_run_preflight:
+            if explicit_report_out and report_path is not None:
+                _write_sanitized_0600_json(report_path, preflight_report)
+            print(json.dumps(preflight_report, sort_keys=True))
+            return 0
+
+        # Prepare child environment with immutable fail-closed locks and repo root on PYTHONPATH.
+        child_env = dict(env)
+        child_env.update(locks)
+        child_env["PYTHONDONTWRITEBYTECODE"] = "1"
+        child_env["PHASE_B_RO_CDP_HOST"] = "127.0.0.1"
+        child_env["PHASE_B_RO_CDP_PORT"] = str(cdp_port)
+
+        # Append repo root as fallback when invoked directly from checkout without overriding explicit PYTHONPATH.
+        repo_root = Path(__file__).resolve().parents[4]
+        if (repo_root / "surebet").is_dir():
+            existing_pp = child_env.get("PYTHONPATH", "")
+            parts = [p for p in existing_pp.split(os.pathsep) if p]
+            if str(repo_root) not in parts:
+                child_env["PYTHONPATH"] = os.pathsep.join([*parts, str(repo_root)])
+
+        if report_path is not None:
+            report_path.parent.mkdir(parents=True, exist_ok=True)
+        if screenshot_path is not None and not args.no_screenshot:
+            screenshot_path.parent.mkdir(parents=True, exist_ok=True)
+
+        proc: subprocess.Popen[Any] | None = None
+        received_signal: list[int] = []
+
+        def _on_signal(signum: int, _frame: Any) -> None:
+            received_signal.append(signum)
+            if proc is not None:
+                _terminate_process_group(proc)
+
+        prev_sigterm = signal.signal(signal.SIGTERM, _on_signal)
+        prev_sigint = signal.signal(signal.SIGINT, _on_signal)
+        old_umask = os.umask(0o077)
+        try:
+            proc = subprocess.Popen(
+                cli_cmd,
+                env=child_env,
+                start_new_session=True,
+            )
+            rc = proc.wait()
+        finally:
+            os.umask(old_umask)
+            if proc is not None:
+                _terminate_process_group(proc)
+            signal.signal(signal.SIGTERM, prev_sigterm)
+            signal.signal(signal.SIGINT, prev_sigint)
+            _enforce_0600_if_exists(report_path)
+            _enforce_0600_if_exists(screenshot_path)
+
+        if received_signal:
+            return 128 + received_signal[0]
+        return rc
+    finally:
+        _release_single_flight_lock(lock_fd)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

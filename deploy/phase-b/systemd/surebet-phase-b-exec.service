@@ -1,0 +1,91 @@
+[Unit]
+Description=Surebet Phase B isolated execution runtime (DISABLED by default; gated by master kill-switch)
+# Väzba na stráž zdrojov proxmox2: ak Guard STOP zastaví pri MemAvailable < 8 GiB, systemd okamžite zastaví Phase B.
+BindsTo=surebet-server-collection-guard.service
+After=network-online.target surebet-server-collection-guard.service
+Wants=network-online.target
+# Fail-closed podmienky existencie konfigurácie (bez nich jednotka ani neštartuje).
+ConditionPathExists=/etc/surebet-phase-b/phase-b.env
+ConditionPathExists=/etc/surebet-phase-b/proxy.json
+ConditionPathExists=/etc/surebet-phase-b/kill-switch/live-armed
+
+[Service]
+Type=simple
+Slice=surebet-phase-b.slice
+User=surebet-exec
+Group=surebet-exec
+WorkingDirectory=/var/lib/surebet-phase-b
+
+# Natvrdo vypnuté predvolené nastavenia (fail-closed aj bez EnvironmentFile).
+Environment=PHASE_B_LIVE_EXECUTION=0
+Environment=PHASE_B_EXECUTION_MODE=dry-run
+Environment=SUREBET_PHASE_B_ALLOW_DIRECT=0
+Environment=PREFILL_PROXY_FAIL_CLOSED=1
+Environment=PHASE_B_REQUIRE_HW_SENTINEL=1
+Environment=PHASE_B_HW_SENTINEL_PATH=/run/surebet-phase-b-hw/hw-killswitch-present
+Environment=PHASE_B_MIN_MEM_AVAILABLE_GIB=11
+Environment=PHASE_B_BOOKMAKERS=fortuna,nike,tipos,synottip,stake,tipsport,monacobet
+Environment=PYTHONPATH=/opt/surebet-phase-b/current
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+# Zapisovateľné tmp-scoped HOME/XDG adresáre pre Chromium (.pki/.config/.cache) pod ProtectSystem=strict.
+Environment=HOME=/var/lib/surebet-phase-b/tmp
+Environment=XDG_CONFIG_HOME=/var/lib/surebet-phase-b/tmp/.config
+Environment=XDG_CACHE_HOME=/var/lib/surebet-phase-b/tmp/.cache
+EnvironmentFile=/etc/surebet-phase-b/phase-b.env
+
+# Dvojitá preflight brána pred spustením: prísne fail-closed proxy (všetky povinné SK) + viacnásobný master kill-switch + 11 GiB MemAvailable.
+ExecStartPre=/opt/surebet-phase-b/bin/phase-b-proxy-guard.sh --config /etc/surebet-phase-b/proxy.json --require-bookmakers ${PHASE_B_BOOKMAKERS}
+ExecStartPre=/opt/surebet-phase-b/bin/phase-b-kill-switch-check.sh --mode=live
+ExecStart=/opt/surebet-phase-b/bin/phase-b-exec-entrypoint.sh
+
+# Žiadny automatický reštart: pád pri exekúcii (UNCERTAIN) nesmie nikdy spustiť opakované podanie.
+Restart=no
+TimeoutStartSec=30s
+TimeoutStopSec=30s
+
+# Cgroup limity rešpektujúce 8 GiB Guard STOP na proxmox2 (3 GiB max + 0 swap + 1 vCPU).
+MemoryAccounting=yes
+MemoryHigh=2560M
+MemoryMax=3G
+MemorySwapMax=0
+CPUAccounting=yes
+CPUQuota=100%
+CPUWeight=10
+IOWeight=10
+TasksMax=256
+OOMPolicy=kill
+OOMScoreAdjust=500
+
+# Tvrdý systemd sandbox a úplná izolácia od produkčných zberačov surebet-server.
+# Zámerne vynechané MemoryDenyWriteExecute (Chromium V8 JIT potrebuje RWX stránky)
+# a RestrictNamespaces (zachovanie natívneho user-namespace sandboxu Chromia).
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+RuntimeDirectory=surebet-phase-b
+RuntimeDirectoryMode=0750
+# /run/surebet-phase-b-hw je iba na čítanie (vlastní root:surebet-exec 0750, mimo RuntimeDirectory).
+ReadOnlyPaths=/etc/surebet-phase-b /opt/surebet-phase-b -/run/surebet-phase-b-hw
+ReadWritePaths=/var/lib/surebet-phase-b /run/surebet-phase-b
+InaccessiblePaths=/var/lib/surebet-server /etc/surebet-server /run/surebet-server /opt/surebet-server
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=500
+
+# Bez [Install]: služba je predvolene zakázaná (static/disabled) a nesmie sa spúšťať pri štarte servera.

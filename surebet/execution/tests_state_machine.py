@@ -1,0 +1,1731 @@
+"""Exhaustive deterministic unit tests for surebet.execution (100% offline, stdlib only)."""
+from __future__ import annotations
+
+import decimal
+import os
+import sqlite3
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timezone
+from decimal import Decimal
+from fractions import Fraction
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from surebet.execution.calculator import (
+    CapSpec,
+    actual_roi_fraction,
+    actual_roi_pct,
+    best_counterpart,
+    caps_whole,
+    clamp_whole,
+    fit_fixed,
+    fit_suggested,
+    format_eur,
+    implied_roi_fraction,
+    implied_roi_pct,
+    parse_cents,
+    parse_price,
+    parse_price_fraction,
+    scenario_nets_cents,
+    valid_price,
+    whole_euros,
+    worst_net_cents,
+)
+from surebet.execution.journal import (
+    BalanceDeltaInsufficientError,
+    ExecutionError,
+    ExecutionJournal,
+    ExecutionState,
+    IdempotencyConflictError,
+    InvalidStateTransitionError,
+    JournalIntegrityError,
+    LiveExecutionForbiddenError,
+    StornoConfirmationError,
+    TERMINAL_STATES,
+    UncertainOutcomeRetryForbiddenError,
+    recover_all_inflight,
+    recover_execution,
+)
+from surebet.execution.policy import (
+    AcceptedTicketRecord,
+    ActiveHoldRecord,
+    BOOKMAKER_POSTPONEMENT_WINDOWS,
+    BRATISLAVA_TZ,
+    DEFAULT_BLOCKED_BOOKMAKER_PAIRS,
+    EventIdentity,
+    ExecutionPolicy,
+    LegQuote,
+    OpenExposure,
+    PolicyConfigError,
+    bratislava_day_bounds,
+    bratislava_local_dt,
+    evaluate_policy,
+    extract_direction,
+    infer_r18_postponement_tier,
+    is_within_active_hours,
+    same_event,
+)
+from surebet.execution.state_machine import (
+    ALLOWED_TRANSITIONS,
+    BalanceDeltaObservation,
+    CancellationProof,
+    ExecutionStateMachine,
+    LedgerRefundConfirmation,
+    ProviderOutcomeProof,
+    active_holds_from_journal,
+    assert_offline_only,
+    is_live_execution_requested,
+)
+from surebet.execution.storno import (
+    CANONICAL_BOOKMAKERS,
+    STORNO_MATRIX,
+    VERIFIED_ONLINE_CANCELLABLE,
+    canonical_bookmaker,
+    evaluate_storno_window,
+    get_storno_rule,
+    select_leg_order,
+)
+
+
+def _ts_bratislava(year: int, month: int, day: int, hour: int = 0, minute: int = 0, second: int = 0, *, fold: int = 0) -> float:
+    return datetime(year, month, day, hour, minute, second, tzinfo=BRATISLAVA_TZ, fold=fold).timestamp()
+
+
+class StornoTests(unittest.TestCase):
+    def test_exact_r16_matrix(self) -> None:
+        self.assertEqual(
+            set(STORNO_MATRIX.keys()),
+            {"FortunaSK", "NikeSK", "Tipos", "TipsportSK", "MonacoBetSK", "Synottip", "Stake"},
+        )
+        self.assertEqual((STORNO_MATRIX["FortunaSK"].rank, STORNO_MATRIX["FortunaSK"].online, STORNO_MATRIX["FortunaSK"].window_minutes), (1, "verified", 10))
+        self.assertEqual((STORNO_MATRIX["NikeSK"].rank, STORNO_MATRIX["NikeSK"].online, STORNO_MATRIX["NikeSK"].window_minutes), (2, "verified", 5))
+        self.assertEqual((STORNO_MATRIX["Tipos"].rank, STORNO_MATRIX["Tipos"].online, STORNO_MATRIX["Tipos"].window_minutes), (3, "verified", 1))
+        self.assertEqual((STORNO_MATRIX["TipsportSK"].rank, STORNO_MATRIX["TipsportSK"].online, STORNO_MATRIX["TipsportSK"].min_window_seconds, STORNO_MATRIX["TipsportSK"].online_conditional), (4, "verified", 30, True))
+        self.assertEqual((STORNO_MATRIX["MonacoBetSK"].rank, STORNO_MATRIX["MonacoBetSK"].online, STORNO_MATRIX["MonacoBetSK"].min_window_seconds, STORNO_MATRIX["MonacoBetSK"].online_conditional), (4, "verified", 30, True))
+        self.assertEqual((STORNO_MATRIX["Synottip"].rank, STORNO_MATRIX["Synottip"].online, STORNO_MATRIX["Synottip"].phone_only), (5, "unavailable", True))
+        self.assertEqual((STORNO_MATRIX["Stake"].rank, STORNO_MATRIX["Stake"].online, STORNO_MATRIX["Stake"].jurisdiction_blocked), (6, "unavailable", True))
+
+    def test_non_cancellable_never_leg1_when_paired_with_verified(self) -> None:
+        non_cancellable = ["Synottip", "Stake", "UnknownBook", "TipsportCZ"]
+        for good in sorted(VERIFIED_ONLINE_CANCELLABLE):
+            for bad in non_cancellable:
+                for pair in ([{"bookmaker": bad}, {"bookmaker": good}], [{"bookmaker": good}, {"bookmaker": bad}]):
+                    ordered = select_leg_order(pair)
+                    self.assertEqual(ordered[0].canonical_bookmaker, good, f"Failed for {pair}")
+                    self.assertTrue(ordered[0].is_verified_online_cancellable)
+                    self.assertFalse(ordered[1].is_verified_online_cancellable)
+
+    def test_monacobet_tipsport_deterministic_tiebreak_and_ranks(self) -> None:
+        for pair in ([{"bookmaker": "TipsportSK"}, {"bookmaker": "MonacoBetSK"}], [{"bookmaker": "MonacoBetSK"}, {"bookmaker": "TipsportSK"}]):
+            ordered = select_leg_order(pair)
+            self.assertEqual([o.canonical_bookmaker for o in ordered], ["MonacoBetSK", "TipsportSK"])
+
+        ordered_all = select_leg_order([{"bookmaker": b} for b in reversed(CANONICAL_BOOKMAKERS)])
+        self.assertEqual(
+            [o.canonical_bookmaker for o in ordered_all],
+            ["FortunaSK", "NikeSK", "Tipos", "MonacoBetSK", "TipsportSK", "Synottip", "Stake"],
+        )
+
+        # Conditional storno deactivated or unverified leg drops behind active online storno.
+        ordered_unver = select_leg_order(
+            [{"bookmaker": "FortunaSK", "storno_verified": False}, {"bookmaker": "TipsportSK"}]
+        )
+        self.assertEqual(ordered_unver[0].canonical_bookmaker, "TipsportSK")
+
+    def test_storno_window_checks(self) -> None:
+        t0 = 1_765_800_000.0
+        self.assertTrue(evaluate_storno_window("FortunaSK", t0, t0 + 600.0).eligible)
+        self.assertFalse(evaluate_storno_window("FortunaSK", t0, t0 + 600.1).eligible)
+        self.assertTrue(evaluate_storno_window("NikeSK", t0, t0 + 300.0).eligible)
+        self.assertFalse(evaluate_storno_window("NikeSK", t0, t0 + 300.1).eligible)
+        self.assertTrue(evaluate_storno_window("Tipos", t0, t0 + 60.0).eligible)
+        self.assertFalse(evaluate_storno_window("Tipos", t0, t0 + 61.0).eligible)
+        self.assertTrue(evaluate_storno_window("TipsportSK", t0, t0 + 30.0).eligible)
+        self.assertFalse(evaluate_storno_window("TipsportSK", t0, t0 + 31.0).eligible)
+        self.assertTrue(evaluate_storno_window("TipsportSK", t0, t0 + 45.0, ticket_deadline_at=t0 + 60.0).eligible)
+        self.assertFalse(evaluate_storno_window("MonacoBetSK", t0, t0 + 10.0, storno_activated=False).eligible)
+        self.assertFalse(evaluate_storno_window("FortunaSK", t0, t0 + 10.0, event_start_at=t0 + 10.0).eligible)
+        self.assertFalse(evaluate_storno_window("FortunaSK", t0, t0 + 10.0, is_live=True).eligible)
+        self.assertFalse(evaluate_storno_window("Synottip", t0, t0 + 10.0).eligible)
+        self.assertFalse(evaluate_storno_window("Stake", t0, t0 + 10.0).eligible)
+        self.assertEqual(get_storno_rule("TipsportCZ").online, "unverified")
+
+    def test_unicode_canonicalization_deactivated_storno_and_exact_window_boundaries(self) -> None:
+        # Unicode accents and spacing normalize cleanly while preserving TipsportCZ as unverified.
+        self.assertEqual(canonical_bookmaker("Niké"), "NikeSK")
+        self.assertEqual(canonical_bookmaker("NikéSK"), "NikeSK")
+        self.assertEqual(canonical_bookmaker("Niké SK"), "NikeSK")
+        self.assertEqual(canonical_bookmaker("SYNOT tip"), "Synottip")
+        self.assertEqual(canonical_bookmaker("Fortuna SK"), "FortunaSK")
+        self.assertEqual(canonical_bookmaker("eTipos"), "Tipos")
+        self.assertEqual(canonical_bookmaker("Stake.com"), "Stake")
+        self.assertEqual(canonical_bookmaker("TipsportCZ"), "TipsportCZ")
+        self.assertEqual(get_storno_rule("TipsportCZ").rank, 99)
+
+        # Deactivated storno on non-conditional FortunaSK is demoted behind active NikeSK,
+        # yet stays ahead of Stake (never jumps behind rank-6 jurisdiction-blocked Stake).
+        ord_deact = select_leg_order([{"bookmaker": "FortunaSK", "storno_activated": False}, {"bookmaker": "NikeSK"}])
+        self.assertEqual([o.canonical_bookmaker for o in ord_deact], ["NikeSK", "FortunaSK"])
+        self.assertTrue(ord_deact[0].is_verified_online_cancellable)
+        self.assertFalse(ord_deact[1].is_verified_online_cancellable)
+
+        ord_vs_stake = select_leg_order([{"bookmaker": "Stake"}, {"bookmaker": "FortunaSK", "storno_activated": False}])
+        self.assertEqual([o.canonical_bookmaker for o in ord_vs_stake], ["FortunaSK", "Stake"])
+
+        # Deactivated storno fails closed in evaluate_storno_window for ALL bookmakers.
+        t0 = 1_765_800_000.1
+        sw_deact = evaluate_storno_window("FortunaSK", t0, t0 + 10.0, storno_activated=False)
+        self.assertFalse(sw_deact.eligible)
+        self.assertEqual(sw_deact.reason, "storno_not_activated")
+
+        # Exact Decimal deadline avoids float subtraction drift at 1_765_800_000.1 + 60.0.
+        sw_exact = evaluate_storno_window("Tipos", t0, 1_765_800_060.1)
+        self.assertTrue(sw_exact.eligible)
+        self.assertEqual(sw_exact.remaining_sec, 0.0)
+
+        # Huge int timestamp (10**400) never raises OverflowError.
+        sw_huge = evaluate_storno_window("FortunaSK", t0, 10**400)
+        self.assertFalse(sw_huge.eligible)
+        self.assertEqual(sw_huge.reason, "invalid_timestamps")
+
+
+class CalculatorTests(unittest.TestCase):
+    def test_parse_cents_and_price_exact(self) -> None:
+        self.assertEqual(parse_cents("4,13"), 413)
+        self.assertEqual(parse_cents("4.139"), 413)
+        self.assertEqual(parse_cents("4,999"), 499)
+        self.assertEqual(parse_cents(Decimal("4.139")), 413)
+        self.assertIsNone(parse_cents("abc"))
+        self.assertIsNone(parse_cents(""))
+        self.assertIsNone(parse_cents(True))
+        self.assertEqual(whole_euros(413), 4)
+        self.assertEqual(whole_euros(1500), 15)
+
+        self.assertEqual(parse_price("2,10"), Decimal("2.10"))
+        self.assertEqual(parse_price("2.10"), Decimal("2.10"))
+        self.assertIsNone(parse_price("1,00"))
+        self.assertIsNone(parse_price("abc"))
+        self.assertIsNone(parse_price(float("nan")))
+        self.assertEqual(format_eur(-53), "-0,53 €")
+
+    def test_caps_and_execution_js_parity(self) -> None:
+        pol = {"leg_limit": 15, "daily_limit": 4, "daily_cap": 0, "start": "08:00", "end": "22:00", "spacing": 0, "two_only": True, "stake": 25}
+        cap = caps_whole(pol)
+        self.assertEqual((cap.leg_cap_euros, cap.total_cap_cents, cap.total_cap_euros), (15, 2500, 25))
+        self.assertEqual(caps_whole({**pol, "leg_limit": 4.13}).leg_cap_euros, 4)
+        self.assertEqual(caps_whole({**pol, "stake": 4.99}).total_cap_euros, 4)
+        self.assertEqual(caps_whole({**pol, "daily_cap": 20}).total_cap_cents, 2000)
+
+        b = best_counterpart(413, "2.0", "1.9", cap)
+        self.assertEqual(b.stake_euros, 4)
+        self.assertEqual(b.stake_cents, 400)
+        self.assertEqual(b.worst_net_cents, -53)
+
+        self.assertEqual(best_counterpart(1000, "3.0", "1.5", cap).stake_euros, 15)
+        self.assertEqual(best_counterpart(2400, "2.0", "2.0", cap).stake_euros, 1)
+        self.assertEqual(best_counterpart(0, "2.0", "2.0", cap).stake_euros, 0)
+        self.assertEqual(best_counterpart(1000, "1.0", "2.0", cap).stake_euros, 0)
+
+    def test_fit_fixed_and_fit_suggested_and_float_precision(self) -> None:
+        pol = {"leg_limit": 2, "daily_limit": 4, "daily_cap": 0, "start": "08:00", "end": "22:00", "spacing": 0, "two_only": True, "stake": 3}
+        cap_small = caps_whole(pol)
+        s = fit_fixed(0, 413, ("2.0", "1.9"), cap_small)
+        self.assertEqual(s[0], 413)
+        self.assertEqual(s[1] % 100, 0)
+        self.assertLessEqual(s[1], 200)
+
+        cap_4 = caps_whole({**pol, "stake": 4})
+        s2 = fit_fixed(0, 413, ("2.0", "1.9"), cap_4)
+        self.assertEqual(s2, (413, 0))
+
+        cap = caps_whole({**pol, "leg_limit": 15, "stake": 25})
+        self.assertEqual(fit_suggested(0, 15, ("2.0", "2.0"), cap), (1500, 1000))
+        cap413 = caps_whole({**pol, "leg_limit": 4.13, "stake": 25})
+        self.assertEqual(clamp_whole(413, cap413), 4)
+        s3 = fit_suggested(0, clamp_whole(413, cap), ("2.0", "2.0"), cap413)
+        self.assertLessEqual(s3[0], 400)
+        self.assertLessEqual(s3[1], 400)
+
+        # Classic IEEE-754 float trap: 1000 * (1.29 - 1) = 289.99999999999994 in float64; Decimal/Fraction gives exact 290.
+        nets = scenario_nets_cents(1000, 1.29, 200, 6.50)
+        self.assertEqual(nets, (90, 100))
+        self.assertEqual(worst_net_cents(1000, "2.0", 1000, "2.0"), 0)
+        self.assertIsNone(worst_net_cents(1000, "1.0", 1000, "2.0"))
+        self.assertGreater(implied_roi_pct("2.10", "2.10"), Decimal("4.9"))
+
+    def test_lab_lean_bug07_bug08_and_exact_rational_roi_invariants(self) -> None:
+        # BUG-07 & WholeEuroAlloc.lean counterexamples: zero float epsilon drift.
+        self.assertEqual(worst_net_cents(100, "2.009999995", 100, "2.009999995"), 0)
+        self.assertEqual(worst_net_cents(100, 2.009999995, 100, 2.009999995), 0)
+        self.assertEqual(worst_net_cents(100, "1.999999995", 100, "2.0"), -1)
+        self.assertEqual(worst_net_cents(100, 1.999999995, 100, 2.0), -1)
+
+        cap15 = CapSpec(leg_cap_euros=15, total_cap_cents=2500, total_cap_euros=25)
+        cp_eps = best_counterpart(100, "3.01", "2.009999995", cap15)
+        self.assertEqual((cp_eps.stake_euros, cp_eps.worst_net_cents), (2, 1))
+        self.assertEqual(worst_net_cents(100, "3.01", 100, "2.009999995"), 0)
+        self.assertEqual(worst_net_cents(100, "3.01", 200, "2.009999995"), 1)
+
+        # WholeEuroAlloc.lean example_413_odds_move_storno_and_minimax
+        cp_413_ok = best_counterpart(413, "2.00", "2.10", cap15)
+        self.assertEqual((cp_413_ok.stake_euros, cp_413_ok.worst_net_cents), (4, 13))
+        cp_413_bad = best_counterpart(413, "2.00", "1.90", cap15)
+        self.assertEqual((cp_413_bad.stake_euros, cp_413_bad.worst_net_cents), (4, -53))
+        self.assertEqual(worst_net_cents(413, "2.00", 500, "1.90"), -87)
+
+        # BUG-08: scientific notation, comma strings, tiny finite positive caps -> 0 (NEVER None/unlimited!).
+        self.assertEqual(parse_cents("1e-7"), 0)
+        self.assertEqual(parse_cents("1e-500"), 0)
+        self.assertEqual(parse_cents("1.5e2"), 15000)
+        self.assertEqual(parse_cents("1,5e2"), 15000)
+        self.assertEqual(parse_cents(Fraction(413, 100)), 413)
+        self.assertIsNone(parse_cents("٤.١٣"))  # non-ASCII Arabic-Indic digits rejected
+        self.assertIsNone(parse_price("٢.٥"))
+
+        self.assertEqual(caps_whole({"leg_limit": 1e-7}).leg_cap_euros, 0)
+        self.assertEqual(caps_whole({"leg_limit": "1e-7"}).leg_cap_euros, 0)
+        self.assertEqual(caps_whole({"leg_limit": "1e-500"}).leg_cap_euros, 0)
+        self.assertEqual(caps_whole({"leg_limit": "4,13"}).leg_cap_euros, 4)
+        self.assertEqual(caps_whole({"leg_limit": "1.5e1"}).leg_cap_euros, 15)
+
+        # Negative / bool / malformed caps fail closed (BUG-16).
+        for bad_pol in (
+            {"leg_limit": -5},
+            {"per_leg_cap_cents": -100},
+            {"stake": -10},
+            {"daily_cap": -1},
+            {"leg_limit": True},
+            {"leg_limit": "abc"},
+            {"leg_limit": float("inf")},
+        ):
+            with self.assertRaises(ValueError):
+                caps_whole(bad_pol)
+        with self.assertRaises(ValueError):
+            CapSpec(leg_cap_euros=-1)
+        with self.assertRaises(ValueError):
+            CapSpec(total_cap_cents=True)  # type: ignore[arg-type]
+
+        # Exact Fraction price & ROI independent of Decimal context precision.
+        self.assertEqual(parse_price(Fraction(21, 10)), Decimal("2.1"))
+        self.assertEqual(parse_price_fraction(Fraction(10, 3)), Fraction(10, 3))
+        self.assertTrue(valid_price(Fraction(10, 3)))
+        self.assertEqual(scenario_nets_cents(300, Fraction(10, 3), 300, Fraction(10, 3)), (400, 400))
+
+        # Exact 10% vs strictly below 10% even under low Decimal precision (prec=6).
+        self.assertEqual(implied_roi_fraction("2.2", "2.2"), Fraction(10, 1))
+        near_10 = Fraction(219999999999999999999, 100000000000000000000)
+        with decimal.localcontext() as ctx:
+            ctx.prec = 6
+            self.assertEqual(implied_roi_pct(near_10, Fraction(11, 5)), Decimal("9.9999"))
+            self.assertLess(implied_roi_fraction(near_10, Fraction(11, 5)), Fraction(10, 1))
+            self.assertEqual(actual_roi_fraction(500, "2.2", 500, "2.2"), Fraction(10, 1))
+            self.assertEqual(actual_roi_pct(500, "2.2", 500, "2.2"), Decimal("10.0000"))
+
+
+class PolicyTests(unittest.TestCase):
+    def _pair(self, now_ts: float, *, p1: str = "2.10", p2: str = "2.10", age1: float = 2.0, age2: float = 2.0) -> tuple[LegQuote, LegQuote]:
+        return (
+            LegQuote(
+                bookmaker="FortunaSK",
+                price=p1,
+                outcome="home",
+                fixture="fx1",
+                confirmed_at=now_ts - age1,
+                semantics={"family": "winner", "way": 3},
+            ),
+            LegQuote(
+                bookmaker="NikeSK",
+                price=p2,
+                outcome="away",
+                fixture="fx2",
+                confirmed_at=now_ts - age2,
+                semantics={"family": "winner", "way": 3},
+            ),
+        )
+
+    def test_r16_dict_validation(self) -> None:
+        pol = ExecutionPolicy.from_r16_dict(
+            {"leg_limit": 15, "daily_limit": 4, "daily_cap": 0, "start": "08:00", "end": "22:00", "spacing": 0, "two_only": True, "stake": 25}
+        )
+        self.assertEqual((pol.per_leg_cap_cents, pol.per_arb_cap_cents, pol.daily_ticket_limit), (1500, 2500, 4))
+        with self.assertRaises(PolicyConfigError):
+            ExecutionPolicy(active_hours_start="08:00", active_hours_end="08:00")
+        with self.assertRaises(PolicyConfigError):
+            ExecutionPolicy.from_r16_dict({"leg_limit": 15, "daily_limit": 0, "daily_cap": 0, "start": "08:00", "end": "22:00", "spacing": 0, "two_only": True, "stake": 25})
+
+    def test_dst_spring_forward_and_fall_back_and_overnight_hours(self) -> None:
+        # 2026-03-29 in Europe/Bratislava: spring-forward (02:00 -> 03:00), 23h local day.
+        s_start, s_end = bratislava_day_bounds(_ts_bratislava(2026, 3, 29, 12, 0))
+        self.assertEqual(s_end - s_start, 23 * 3600)
+
+        # Just before jump (00:59 UTC = 01:59 CET) and immediately after (01:00 UTC = 03:00 CEST)
+        pre_jump = datetime(2026, 3, 29, 0, 59, tzinfo=timezone.utc).timestamp()
+        post_jump = datetime(2026, 3, 29, 1, 0, tzinfo=timezone.utc).timestamp()
+        self.assertTrue(is_within_active_hours(pre_jump, "22:00", "05:00")[0])
+        self.assertTrue(is_within_active_hours(post_jump, "22:00", "05:00")[0])
+        self.assertFalse(is_within_active_hours(pre_jump, "02:00", "03:00")[0])
+        self.assertFalse(is_within_active_hours(post_jump, "02:00", "03:00")[0])
+
+        # 2026-10-25 in Europe/Bratislava: fall-back (03:00 -> 02:00), 25h local day.
+        f_start, f_end = bratislava_day_bounds(_ts_bratislava(2026, 10, 25, 12, 0))
+        self.assertEqual(f_end - f_start, 25 * 3600)
+        fold0 = _ts_bratislava(2026, 10, 25, 2, 30, fold=0)
+        fold1 = _ts_bratislava(2026, 10, 25, 2, 30, fold=1)
+        self.assertEqual(fold1 - fold0, 3600)
+        self.assertTrue(is_within_active_hours(fold0, "02:00", "03:00")[0])
+        self.assertTrue(is_within_active_hours(fold1, "02:00", "03:00")[0])
+        self.assertTrue(is_within_active_hours(fold1, "22:00", "05:00")[0])
+
+        # Daily ticket & turnover aggregation counts across entire 25h fall-back day.
+        pol = ExecutionPolicy(daily_ticket_limit=3, daily_turnover_cap_cents=3000, active_hours_start="00:00", active_hours_end="23:59")
+        early = _ts_bratislava(2026, 10, 25, 0, 15)
+        late = _ts_bratislava(2026, 10, 25, 23, 45)
+        tix = [
+            AcceptedTicketRecord("e1", early, 1000, "EUR"),
+            AcceptedTicketRecord("e2", fold1, 1000, "EUR"),
+        ]
+        res = evaluate_policy(
+            pol,
+            self._pair(late),
+            late,
+            stakes_cents=(500, 500),
+            accepted_tickets=tix,
+            settlement_completed="verified",
+            identity_verified=True,
+        )
+        self.assertFalse(res.allowed)
+        self.assertIn("policy_daily_limit", res.block_codes)  # 2 used + 2 needed = 4 > 3
+        res_cont = evaluate_policy(
+            pol,
+            self._pair(late),
+            late,
+            stakes_cents=(500, 500),
+            accepted_leg_indices=frozenset({0}),
+            accepted_tickets=tix,
+            settlement_completed="verified",
+            identity_verified=True,
+        )
+        self.assertTrue(res_cont.allowed, res_cont.blocks)  # 2 used + 1 remaining = 3 <= 3, 2000 + 500 <= 3000
+
+    def test_spacing_across_midnight_and_eur_only_turnover(self) -> None:
+        t_day1 = _ts_bratislava(2026, 12, 14, 23, 50)
+        t_day2 = _ts_bratislava(2026, 12, 15, 0, 10)
+        pol = ExecutionPolicy(
+            daily_ticket_limit=4,
+            daily_turnover_cap_cents=3000,
+            active_hours_start="22:00",
+            active_hours_end="05:00",
+            spacing_sec=3600,
+        )
+        # External ticket across midnight blocks spacing.
+        ext = [AcceptedTicketRecord("ext-op", t_day1, 2000, "EUR")]
+        res = evaluate_policy(
+            pol,
+            self._pair(t_day2),
+            t_day2,
+            stakes_cents=(500, 500),
+            accepted_tickets=ext,
+            settlement_completed="verified",
+            identity_verified=True,
+        )
+        self.assertIn("policy_spacing", res.block_codes)
+
+        # Own Leg 1 accepted at 23:50 does NOT trigger spacing against Leg 2 at 00:10,
+        # and does NOT count against Day 2's daily ticket/turnover limit!
+        own = [AcceptedTicketRecord("op-self", t_day1, 1500, "EUR")]
+        res_self = evaluate_policy(
+            pol,
+            self._pair(t_day2),
+            t_day2,
+            stakes_cents=(1500, 1000),
+            accepted_leg_indices=frozenset({0}),
+            current_op_id="op-self",
+            accepted_tickets=own,
+            settlement_completed="verified",
+            identity_verified=True,
+        )
+        self.assertTrue(res_self.allowed, res_self.blocks)
+
+        # Non-EUR turnover does not count toward EUR daily_turnover_cap_cents.
+        usd_tix = [AcceptedTicketRecord("usd-op", _ts_bratislava(2026, 12, 15, 10, 0), 999_999, "USD")]
+        now_noon = _ts_bratislava(2026, 12, 15, 12, 0)
+        pol_day = ExecutionPolicy(daily_ticket_limit=10, daily_turnover_cap_cents=3000)
+        res_usd = evaluate_policy(
+            pol_day,
+            self._pair(now_noon),
+            now_noon,
+            stakes_cents=(1000, 1000),
+            accepted_tickets=usd_tix,
+            settlement_completed="verified",
+            identity_verified=True,
+        )
+        self.assertTrue(res_usd.allowed, res_usd.blocks)
+
+    def test_direction_exposure_and_freshness_and_settlement(self) -> None:
+        now = _ts_bratislava(2026, 12, 15, 12, 0)
+        pol = ExecutionPolicy()
+        ev = EventIdentity(event_id="ev1", sport="soccer", home="A", away="B", start=int(now) + 3600)
+        verified_kw = {"settlement_completed": "verified", "identity_verified": True}
+
+        # Same direction on FortunaSK allowed; opposite direction blocked; incomparable blocked by default unless review_approved.
+        exp_home = OpenExposure("op-old", "FortunaSK", ev, outcome="home", semantics={"family": "handicap", "way": 2, "line": -1})
+        res_same = evaluate_policy(pol, self._pair(now), now, stakes_cents=(1000, 1000), event=ev, open_exposures=[exp_home], **verified_kw)
+        self.assertTrue(res_same.allowed, res_same.blocks)
+
+        exp_away = OpenExposure("op-old2", "FortunaSK", ev, outcome="away", semantics={"family": "winner", "way": 3})
+        res_opp = evaluate_policy(pol, self._pair(now), now, stakes_cents=(1000, 1000), event=ev, open_exposures=[exp_away], **verified_kw)
+        self.assertFalse(res_opp.allowed)
+        self.assertIn("same_direction_opposite", res_opp.block_codes)
+
+        self.assertEqual(extract_direction({"family": "double_chance"}, "12"), "unknown")
+        totals_pair = (
+            LegQuote("FortunaSK", "2.10", outcome="Over 2.5", confirmed_at=now - 2, semantics={"family": "totals", "way": 2}),
+            LegQuote("NikeSK", "2.10", outcome="Under 2.5", confirmed_at=now - 2, semantics={"family": "totals", "way": 2}),
+        )
+        # Default policy fails closed on incomparable exposure without explicit review_approved=True.
+        res_inc_blk = evaluate_policy(pol, totals_pair, now, stakes_cents=(1000, 1000), event=ev, open_exposures=[exp_home], **verified_kw)
+        self.assertFalse(res_inc_blk.allowed)
+        self.assertTrue(res_inc_blk.requires_review)
+        self.assertIn("same_direction_unknown", res_inc_blk.block_codes)
+
+        res_inc_ok = evaluate_policy(
+            pol, totals_pair, now, stakes_cents=(1000, 1000), event=ev, open_exposures=[exp_home], review_approved=True, **verified_kw
+        )
+        self.assertTrue(res_inc_ok.allowed, res_inc_ok.blocks)
+        self.assertTrue(res_inc_ok.requires_review)
+        self.assertIn("same_direction_unknown", res_inc_ok.warning_codes)
+
+        pol_relaxed_rev = ExecutionPolicy(require_review_approval_for_incomparable=False)
+        res_inc_relaxed = evaluate_policy(
+            pol_relaxed_rev, totals_pair, now, stakes_cents=(1000, 1000), event=ev, open_exposures=[exp_home], **verified_kw
+        )
+        self.assertTrue(res_inc_relaxed.allowed, res_inc_relaxed.blocks)
+        self.assertTrue(res_inc_relaxed.requires_review)
+        self.assertIn("same_direction_unknown", res_inc_relaxed.warning_codes)
+
+        # Freshness <= 30s normal, <= 15s + post-detection reconfirmation for ROI >= 20%.
+        self.assertTrue(evaluate_policy(pol, self._pair(now, age1=30.0), now, stakes_cents=(1000, 1000), **verified_kw).allowed)
+        self.assertIn("freshness_stale", evaluate_policy(pol, self._pair(now, age1=30.1), now, stakes_cents=(1000, 1000), **verified_kw).block_codes)
+
+        rich = self._pair(now, p1="2.50", p2="2.50", age1=2.0, age2=2.0)  # 25% ROI
+        r_no_reconf = evaluate_policy(pol, rich, now, stakes_cents=(1000, 1000), detected_at=now - 2.0, **verified_kw)
+        self.assertIn("freshness_reconfirmation_required", r_no_reconf.block_codes)
+        r_ok = evaluate_policy(pol, rich, now, stakes_cents=(1000, 1000), detected_at=now - 5.0, **verified_kw)
+        self.assertTrue(r_ok.allowed, r_ok.blocks)
+        rich_old = self._pair(now, p1="2.50", p2="2.50", age1=16.0, age2=2.0)
+        self.assertIn(
+            "freshness_stale_high_roi",
+            evaluate_policy(pol, rich_old, now, stakes_cents=(1000, 1000), detected_at=now - 20.0, **verified_kw).block_codes,
+        )
+
+        # Settlement completed gate.
+        self.assertIn(
+            "settlement_completed_unverified",
+            evaluate_policy(pol, self._pair(now), now, stakes_cents=(1000, 1000), settlement_completed="unverified", identity_verified=True).block_codes,
+        )
+        self.assertIn(
+            "settlement_completed_incompatible",
+            evaluate_policy(pol, self._pair(now), now, stakes_cents=(1000, 1000), settlement_completed="incompatible", identity_verified=True).block_codes,
+        )
+        self.assertTrue(same_event({"legs": [{"bookmaker": "fortuna", "fixture": "fx1"}]}, {"legs": [{"bookmaker": "FortunaSK", "fixture": "fx1"}]}))
+
+    def test_bug16_active_holds_and_r16_subcent_and_override_guards(self) -> None:
+        now = _ts_bratislava(2026, 12, 15, 12, 0)
+        pol = ExecutionPolicy(daily_ticket_limit=2, daily_turnover_cap_cents=2500)
+        verified_kw = {"settlement_completed": "verified", "identity_verified": True}
+        holds_other = [
+            ActiveHoldRecord("op-other", 1200, "EUR", "FortunaSK", ticket_count=1),
+            ActiveHoldRecord("op-other", 1300, "EUR", "NikeSK", ticket_count=1),
+        ]
+        # Other op's active holds MUST block prospective daily limit & EUR cap.
+        res_blk = evaluate_policy(
+            pol, self._pair(now), now, stakes_cents=(1200, 1300), current_op_id="op-mine", active_holds=holds_other, **verified_kw
+        )
+        self.assertFalse(res_blk.allowed)
+        self.assertIn("policy_daily_limit", res_blk.block_codes)
+        self.assertIn("policy_daily_cap", res_blk.block_codes)
+        self.assertEqual((res_blk.daily_accepted_count, res_blk.daily_turnover_cents), (0, 0))
+        self.assertEqual((res_blk.active_held_count, res_blk.active_held_turnover_cents), (2, 2500))
+
+        # Own op holds do NOT self-block; legacy_unknown holds are ignored.
+        res_self = evaluate_policy(
+            pol, self._pair(now), now, stakes_cents=(1200, 1300), current_op_id="op-other", active_holds=holds_other, **verified_kw
+        )
+        self.assertTrue(res_self.allowed, res_self.blocks)
+        legacy_holds = [ActiveHoldRecord("op-old", 5000, "EUR", "FortunaSK", ticket_count=5, kind="legacy_unknown")]
+        self.assertTrue(
+            evaluate_policy(pol, self._pair(now), now, stakes_cents=(1200, 1300), active_holds=legacy_holds, **verified_kw).allowed
+        )
+
+        # Non-EUR hold counts toward ticket slots but NOT EUR daily turnover cap.
+        pol_tix4 = ExecutionPolicy(daily_ticket_limit=4, daily_turnover_cap_cents=2500)
+        usd_hold = [ActiveHoldRecord("op-usd", 99999, "USD", "Stake", ticket_count=2)]
+        res_usd = evaluate_policy(pol_tix4, self._pair(now), now, stakes_cents=(1200, 1300), active_holds=usd_hold, **verified_kw)
+        self.assertTrue(res_usd.allowed, res_usd.blocks)
+        self.assertEqual((res_usd.active_held_count, res_usd.active_held_turnover_cents), (2, 0))
+
+        # Invalid overrides fail closed.
+        for kw in (
+            {"daily_accepted_count_override": -1},
+            {"daily_accepted_count_override": True},
+            {"daily_turnover_cents_override": -100},
+            {"last_external_accepted_at_override": float("nan")},
+        ):
+            r = evaluate_policy(pol_tix4, self._pair(now), now, stakes_cents=(1000, 1000), **verified_kw, **kw)  # type: ignore[arg-type]
+            self.assertFalse(r.allowed)
+            self.assertIn("invalid_ledger_override", r.block_codes)
+
+        # BUG-12 / BUG-16 R16 dict validation: rejects bool, sub-cent precision, negative, out-of-range.
+        base_r16 = {"leg_limit": 15, "daily_limit": 4, "daily_cap": 0, "start": "08:00", "end": "22:00", "spacing": 0, "two_only": True, "stake": 25}
+        for bad in (
+            {**base_r16, "leg_limit": False},
+            {**base_r16, "daily_cap": False},
+            {**base_r16, "stake": 25.555},
+            {**base_r16, "leg_limit": 0.005},
+            {**base_r16, "leg_limit": -1},
+            {**base_r16, "stake": 0.5},
+            {**base_r16, "stake": 1_000_001},
+            {**base_r16, "daily_cap": float("nan")},
+        ):
+            with self.assertRaises(PolicyConfigError):
+                ExecutionPolicy.from_r16_dict(bad)
+
+    def test_bug17_all_five_exposure_symmetry_guards(self) -> None:
+        now = _ts_bratislava(2026, 12, 15, 12, 0)
+        pol = ExecutionPolicy()
+
+        # 1) Outcome direction fixes: double-chance 12/home_or_away is unknown; 1X/X2 without semantics work.
+        self.assertEqual(extract_direction(None, "home_or_away"), "unknown")
+        self.assertEqual(extract_direction(None, "away_or_home"), "unknown")
+        self.assertEqual(extract_direction(None, "12"), "unknown")
+        self.assertEqual(extract_direction(None, "1X"), "home")
+        self.assertEqual(extract_direction(None, "X2"), "away")
+        self.assertEqual(extract_direction({"family": "double_chance"}, "home_or_draw"), "home")
+        self.assertEqual(extract_direction({"family": "double_chance"}, "draw_or_away"), "away")
+        self.assertEqual(extract_direction({"family": "winner"}, "home_or_away"), "unknown")
+
+        # 2) Swapped (home, away) orientation + Unicode diacritic bookmaker alias.
+        ev_ab = EventIdentity(sport="soccer", home="Slovan", away="Trnava", start=int(now) + 3600)
+        ev_ba = EventIdentity(sport="Soccer", home="trnava", away="SLOVAN", start=int(now) + 3600)
+        self.assertTrue(same_event(ev_ab, ev_ba))
+
+        exp_slovan = OpenExposure("op-ext", "Niké SK", ev_ab, outcome="home", semantics={"family": "winner", "way": 3})
+        # On swapped ev_ba (home=Trnava, away=Slovan), betting home (Trnava) at NikeSK is OPPOSITE!
+        pair_swapped_opp = (
+            LegQuote("FortunaSK", "2.10", outcome="away", confirmed_at=now - 1, semantics={"family": "winner", "way": 3}),
+            LegQuote("nike", "2.10", outcome="home", confirmed_at=now - 1, semantics={"family": "winner", "way": 3}),
+        )
+        res_swap_blk = evaluate_policy(
+            pol, pair_swapped_opp, now, stakes_cents=(1000, 1000), event=ev_ba, open_exposures=[exp_slovan],
+            settlement_completed="verified", identity_verified=True,
+        )
+        self.assertIn("same_direction_opposite", res_swap_blk.block_codes)
+
+        # On swapped ev_ba, betting away (Slovan) at NikeSK is SAME team -> ALLOWED!
+        pair_swapped_same = (
+            LegQuote("FortunaSK", "2.10", outcome="home", confirmed_at=now - 1, semantics={"family": "winner", "way": 3}),
+            LegQuote("nike", "2.10", outcome="away", confirmed_at=now - 1, semantics={"family": "winner", "way": 3}),
+        )
+        res_swap_ok = evaluate_policy(
+            pol, pair_swapped_same, now, stakes_cents=(1000, 1000), event=ev_ba, open_exposures=[exp_slovan],
+            settlement_completed="verified", identity_verified=True,
+        )
+        self.assertTrue(res_swap_ok.allowed, res_swap_ok.blocks)
+
+        # 3) Intra-operation opposite legs on same canonical bookmaker blocked EVEN when open_exposures=().
+        intra_pair = (
+            LegQuote("FortunaSK", "2.10", outcome="home", confirmed_at=now - 1),
+            LegQuote("fortuna", "2.10", outcome="away", confirmed_at=now - 1),
+        )
+        res_intra = evaluate_policy(
+            pol, intra_pair, now, stakes_cents=(1000, 1000), open_exposures=(),
+            settlement_completed="verified", identity_verified=True,
+        )
+        self.assertIn("same_direction_opposite", res_intra.block_codes)
+
+        # 4) Multi-leg same bookmaker {"home", "unknown"} vs open "away" STILL blocks (no collapse to unknown!).
+        pol_3 = ExecutionPolicy(two_leg_only=False)
+        three_legs = (
+            LegQuote("FortunaSK", "3.20", outcome="home", confirmed_at=now - 1, semantics={"family": "winner"}),
+            LegQuote("Fortuna SK", "3.20", outcome="12", confirmed_at=now - 1, semantics={"family": "double_chance"}),
+            LegQuote("NikeSK", "3.20", outcome="away", confirmed_at=now - 1, semantics={"family": "winner"}),
+        )
+        exp_empty_op = OpenExposure("", "fortuna", ev_ab, outcome="away", semantics={"family": "winner"})
+        # Also tests that op_id="" with current_op_id="" is NOT skipped!
+        res_multi = evaluate_policy(
+            pol_3, three_legs, now, stakes_cents=(500, 500, 500), current_op_id="", event=ev_ab, open_exposures=[exp_empty_op],
+            settlement_completed="verified", identity_verified=True,
+        )
+        self.assertIn("same_direction_opposite", res_multi.block_codes)
+
+        # 5) Explicit unknown/Totals OpenExposure MUST NOT be overwritten by unrelated event.legs;
+        #    empty outcome/semantics still falls back to event.legs; bool start never matches int 1.
+        ev_with_winner_leg = EventIdentity(
+            event_id="ev-tot-1",
+            sport="soccer",
+            home="Slovan",
+            away="Trnava",
+            start=int(now) + 3600,
+            legs=({"bookmaker": "FortunaSK", "outcome": "away", "semantics": {"family": "winner", "way": 3}},),
+        )
+        exp_totals = OpenExposure(
+            op_id="op-tot",
+            bookmaker="FortunaSK",
+            event=ev_with_winner_leg,
+            outcome="Over 2.5",
+            semantics={"family": "totals", "way": 2},
+        )
+        res_tot_blk = evaluate_policy(
+            pol, self._pair(now), now, stakes_cents=(1000, 1000), event=ev_with_winner_leg, open_exposures=[exp_totals],
+            settlement_completed="verified", identity_verified=True,
+        )
+        self.assertFalse(res_tot_blk.allowed)
+        self.assertEqual(res_tot_blk.block_codes, ("same_direction_unknown",))
+        self.assertTrue(res_tot_blk.requires_review)
+
+        res_tot = evaluate_policy(
+            pol, self._pair(now), now, stakes_cents=(1000, 1000), event=ev_with_winner_leg, open_exposures=[exp_totals],
+            settlement_completed="verified", identity_verified=True, review_approved=True,
+        )
+        self.assertTrue(res_tot.allowed, res_tot.blocks)
+        self.assertEqual(res_tot.warning_codes, ("same_direction_unknown",))
+        self.assertTrue(res_tot.requires_review)
+
+        exp_no_explicit = OpenExposure(
+            op_id="op-fallback",
+            bookmaker="FortunaSK",
+            event=ev_with_winner_leg,
+            outcome="",
+            semantics=None,
+        )
+        res_fb = evaluate_policy(
+            pol, self._pair(now), now, stakes_cents=(1000, 1000), event=ev_with_winner_leg, open_exposures=[exp_no_explicit],
+            settlement_completed="verified", identity_verified=True,
+        )
+        self.assertIn("same_direction_opposite", res_fb.block_codes)
+
+        self.assertFalse(
+            same_event(
+                EventIdentity(sport="soccer", home="Slovan", away="Trnava", start=True),  # type: ignore[arg-type]
+                EventIdentity(sport="soccer", home="Slovan", away="Trnava", start=1),
+            )
+        )
+
+    def test_pair_risk_block_kill_switch_exact_hours_dst_datetimes_and_roi_guards(self) -> None:
+        now = _ts_bratislava(2026, 12, 15, 12, 0)
+        pol = ExecutionPolicy()
+        verified_kw = {"settlement_completed": "verified", "identity_verified": True}
+
+        # Stake x SYNOTtip blocked regardless of order or aliases!
+        for b1, b2 in (("Stake", "Synottip"), ("Synottip", "Stake"), ("stake.com", "SYNOT tip")):
+            pair = (
+                LegQuote(b1, "2.10", outcome="home", confirmed_at=now - 1),
+                LegQuote(b2, "2.10", outcome="away", confirmed_at=now - 1),
+            )
+            res = evaluate_policy(pol, pair, now, stakes_cents=(1000, 1000), **verified_kw)
+            self.assertFalse(res.allowed)
+            self.assertIn("policy_blocked_pair", res.block_codes)
+            self.assertIn("leg1_not_online_cancellable", res.block_codes)
+            self.assertIn("jurisdiction_blocked", res.block_codes)
+
+        # Kill-switch blocks new entry (accepted_leg_indices empty), allows hedging already-accepted Leg 1.
+        res_ks = evaluate_policy(pol, self._pair(now), now, stakes_cents=(1000, 1000), kill_switch_active=True, **verified_kw)
+        self.assertIn("policy_kill_switch", res_ks.block_codes)
+        res_ks_hedge = evaluate_policy(
+            pol, self._pair(now), now, stakes_cents=(1000, 1000), accepted_leg_indices=frozenset({0}), kill_switch_active=True, **verified_kw
+        )
+        self.assertNotIn("policy_kill_switch", res_ks_hedge.block_codes)
+        self.assertTrue(res_ks_hedge.allowed, res_ks_hedge.blocks)
+
+        # Active hours exact boundaries (08:00:00 inclusive, 22:00:00 exclusive) & datetime safety.
+        self.assertFalse(is_within_active_hours(datetime(2026, 12, 15, 7, 59, 59, tzinfo=BRATISLAVA_TZ), "08:00", "22:00")[0])
+        self.assertTrue(is_within_active_hours(datetime(2026, 12, 15, 8, 0, 0, tzinfo=BRATISLAVA_TZ), "08:00", "22:00")[0])
+        self.assertTrue(is_within_active_hours(datetime(2026, 12, 15, 21, 59, 59, tzinfo=BRATISLAVA_TZ), "08:00", "22:00")[0])
+        self.assertFalse(is_within_active_hours(datetime(2026, 12, 15, 22, 0, 0, tzinfo=BRATISLAVA_TZ), "08:00", "22:00")[0])
+
+        # Naive datetime and nonexistent spring-forward DST wall time rejected fail-closed!
+        with self.assertRaises(ValueError):
+            bratislava_local_dt(datetime(2026, 12, 15, 12, 0))  # naive
+        with self.assertRaises(ValueError):
+            bratislava_local_dt(datetime(2026, 3, 29, 2, 30, tzinfo=BRATISLAVA_TZ))  # spring-forward gap
+        with self.assertRaises(ValueError):
+            bratislava_local_dt(10**400)
+        with self.assertRaises(PolicyConfigError):
+            is_within_active_hours(now, 800, "22:00")  # type: ignore[arg-type]
+
+        # Explicit lower roi_pct cannot hide actual 25% ROI reconfirmation gate; NaN roi_pct fails closed.
+        rich = self._pair(now, p1="2.50", p2="2.50", age1=2.0, age2=2.0)
+        res_hide = evaluate_policy(pol, rich, now, stakes_cents=(1000, 1000), detected_at=now - 2.0, roi_pct=3.0, **verified_kw)
+        self.assertIn("freshness_reconfirmation_required", res_hide.block_codes)
+        res_nan = evaluate_policy(pol, self._pair(now), now, stakes_cents=(1000, 1000), roi_pct=float("nan"), **verified_kw)
+        self.assertIn("invalid_roi_pct", res_nan.block_codes)
+
+        # Incompatible settlement ALWAYS blocked even when require_verified_completed_settlement=False.
+        pol_relaxed = ExecutionPolicy(require_verified_completed_settlement=False)
+        res_incomp = evaluate_policy(
+            pol_relaxed, self._pair(now), now, stakes_cents=(1000, 1000), settlement_completed="INCOMPATIBLE", identity_verified=True
+        )
+        self.assertIn("settlement_completed_incompatible", res_incomp.block_codes)
+
+        # Invalid leg price and invalid accepted_leg_indices rejected.
+        bad_price_pair = self._pair(now, p1="1.00", p2="2.10")
+        self.assertIn("invalid_leg_price", evaluate_policy(pol, bad_price_pair, now, stakes_cents=(1000, 1000), **verified_kw).block_codes)
+        with self.assertRaises(ValueError):
+            evaluate_policy(pol, self._pair(now), now, stakes_cents=(1000, 1000), accepted_leg_indices={True}, **verified_kw)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            evaluate_policy(pol, self._pair(now), now, stakes_cents=(1000, 1000), accepted_leg_indices={5}, **verified_kw)
+
+    def test_p0_5_fail_closed_defaults_jurisdiction_incomparable_and_r18_postponement(self) -> None:
+        now = _ts_bratislava(2026, 12, 15, 12, 0)
+        pol = ExecutionPolicy()
+        self.assertTrue(pol.block_jurisdiction_blocked)
+        self.assertTrue(pol.require_review_approval_for_incomparable)
+        self.assertTrue(pol.require_verified_completed_settlement)
+        self.assertTrue(pol.require_online_cancellable_leg1)
+
+        stake_pair = (
+            LegQuote("FortunaSK", "2.10", outcome="home", fixture="fx1", confirmed_at=now - 1, semantics={"family": "winner", "way": 3}),
+            LegQuote("Stake", "2.10", outcome="away", fixture="fx2", confirmed_at=now - 1, semantics={"family": "winner", "way": 3}),
+        )
+
+        # 1) Exact AG-REVIEW repro: omitting settlement_completed & identity_verified on ["FortunaSK", "Stake"] MUST fail closed!
+        res_repro = evaluate_policy(pol, stake_pair, now, stakes_cents=(1000, 1000))
+        self.assertFalse(res_repro.allowed)
+        self.assertIn("identity_unverified", res_repro.block_codes)
+        self.assertIn("settlement_completed_unverified", res_repro.block_codes)
+        self.assertIn("jurisdiction_blocked", res_repro.block_codes)
+
+        # Even if stakes_cents is omitted, jurisdiction_blocked + identity/settlement blocks are still reported!
+        res_repro_no_stakes = evaluate_policy(pol, stake_pair, now)
+        self.assertFalse(res_repro_no_stakes.allowed)
+        self.assertIn("identity_unverified", res_repro_no_stakes.block_codes)
+        self.assertIn("settlement_completed_unverified", res_repro_no_stakes.block_codes)
+        self.assertIn("jurisdiction_blocked", res_repro_no_stakes.block_codes)
+        self.assertIn("policy_stake_unknown", res_repro_no_stakes.block_codes)
+
+        # 2) Omitting settlement_completed alone on valid non-Stake pair MUST fail closed (also empty/unknown/non-str).
+        for bad_sc in (None, "", "   ", "unverified", "unknown", 123):
+            kw = {"identity_verified": True} if bad_sc is None else {"settlement_completed": bad_sc, "identity_verified": True}
+            r_sc = evaluate_policy(pol, self._pair(now), now, stakes_cents=(1000, 1000), **kw)  # type: ignore[arg-type]
+            self.assertFalse(r_sc.allowed, f"Expected fail-closed for settlement_completed={bad_sc!r}")
+            self.assertIn("settlement_completed_unverified", r_sc.block_codes)
+
+        # 3) Omitting identity_verified alone on valid non-Stake pair MUST fail closed (also False/None/non-bool).
+        r_id_default = evaluate_policy(pol, self._pair(now), now, stakes_cents=(1000, 1000), settlement_completed="verified")
+        self.assertFalse(r_id_default.allowed)
+        self.assertIn("identity_unverified", r_id_default.block_codes)
+        for bad_id in (False, None, "true", 1):
+            r_id = evaluate_policy(
+                pol, self._pair(now), now, stakes_cents=(1000, 1000), settlement_completed="verified", identity_verified=bad_id  # type: ignore[arg-type]
+            )
+            self.assertFalse(r_id.allowed, f"Expected fail-closed for identity_verified={bad_id!r}")
+            self.assertIn("identity_unverified", r_id.block_codes)
+
+        # 4) ["FortunaSK", "Stake"] (and alias "Stake.com") with explicit verified settlement & identity STILL blocked by default!
+        for stake_alias in ("Stake", "Stake.com"):
+            sp = (
+                LegQuote("FortunaSK", "2.10", outcome="home", confirmed_at=now - 1),
+                LegQuote(stake_alias, "2.10", outcome="away", confirmed_at=now - 1),
+            )
+            r_jur = evaluate_policy(pol, sp, now, stakes_cents=(1000, 1000), settlement_completed="verified", identity_verified=True)
+            self.assertFalse(r_jur.allowed)
+            self.assertEqual(r_jur.block_codes, ("jurisdiction_blocked",))
+
+        # 5) Incomparable exposure without review_approved=True MUST fail closed by default.
+        ev = EventIdentity(event_id="ev-p05", sport="soccer", home="A", away="B", start=int(now) + 3600)
+        exp_home = OpenExposure("op-prev", "FortunaSK", ev, outcome="home", semantics={"family": "winner", "way": 3})
+        totals_pair = (
+            LegQuote("FortunaSK", "2.10", outcome="Over 2.5", confirmed_at=now - 1, semantics={"family": "totals", "way": 2}),
+            LegQuote("NikeSK", "2.10", outcome="Under 2.5", confirmed_at=now - 1, semantics={"family": "totals", "way": 2}),
+        )
+        r_inc_fail = evaluate_policy(
+            pol, totals_pair, now, stakes_cents=(1000, 1000), event=ev, open_exposures=[exp_home],
+            settlement_completed="verified", identity_verified=True,
+        )
+        self.assertFalse(r_inc_fail.allowed)
+        self.assertTrue(r_inc_fail.requires_review)
+        self.assertIn("same_direction_unknown", r_inc_fail.block_codes)
+
+        # 6) R18 Tier-2 postponement honesty checks.
+        self.assertEqual(BOOKMAKER_POSTPONEMENT_WINDOWS["FortunaSK"], "D+1")
+        self.assertEqual(BOOKMAKER_POSTPONEMENT_WINDOWS["NikeSK"], "24h")
+        self.assertEqual(BOOKMAKER_POSTPONEMENT_WINDOWS["Tipos"], "D+2")
+        self.assertEqual(infer_r18_postponement_tier(self._pair(now), sport="soccer"), "different")
+        self.assertEqual(infer_r18_postponement_tier(self._pair(now), sport="tennis"), "unverified")
+        self.assertEqual(infer_r18_postponement_tier(self._pair(now), sport="tabletennis"), "unverified")
+        self.assertEqual(
+            infer_r18_postponement_tier(
+                (LegQuote("MonacoBetSK", "2.10"), LegQuote("TipsportSK", "2.10")), sport="soccer"
+            ),
+            "unverified",
+        )
+        self.assertEqual(
+            infer_r18_postponement_tier((LegQuote("FortunaSK", "2.10"), LegQuote("Stake", "2.10")), sport="soccer"),
+            "different",
+        )
+        self.assertEqual(
+            infer_r18_postponement_tier((LegQuote("FortunaSK", "2.10"), LegQuote("Stake", "2.10")), sport="icehockey"),
+            "unverified",
+        )
+
+        # Unverified or different Tier-2 postponement fails closed by default!
+        r_p_diff = evaluate_policy(
+            pol, self._pair(now), now, stakes_cents=(1000, 1000),
+            settlement_completed="verified", settlement_postponement="different", identity_verified=True,
+        )
+        self.assertFalse(r_p_diff.allowed)
+        self.assertTrue(r_p_diff.requires_review)
+        self.assertIn("settlement_postponement_different", r_p_diff.block_codes)
+
+        for bad_postp in ("unverified", "", "unknown", 99):
+            r_p_unv = evaluate_policy(
+                pol, self._pair(now), now, stakes_cents=(1000, 1000),
+                settlement_completed="verified", settlement_postponement=bad_postp, identity_verified=True,  # type: ignore[arg-type]
+            )
+            self.assertFalse(r_p_unv.allowed, f"Expected fail-closed for settlement_postponement={bad_postp!r}")
+            self.assertTrue(r_p_unv.requires_review)
+            self.assertIn("settlement_postponement_unverified", r_p_unv.block_codes)
+
+        # Incompatible postponement ALWAYS fails closed — even with review_approved=True & relaxed completed!
+        r_p_inc = evaluate_policy(
+            ExecutionPolicy(require_verified_completed_settlement=False),
+            self._pair(now),
+            now,
+            stakes_cents=(1000, 1000),
+            settlement_completed="verified",
+            settlement_postponement="incompatible",
+            identity_verified=True,
+            review_approved=True,
+        )
+        self.assertFalse(r_p_inc.allowed)
+        self.assertIn("settlement_postponement_incompatible", r_p_inc.block_codes)
+
+        # R18 settlement_tiers dict integration (fail closed on different/unverified/missing/invalid, allow verified).
+        r_tiers_diff = evaluate_policy(
+            pol, self._pair(now), now, stakes_cents=(1000, 1000),
+            settlement_tiers={"completed": "verified", "postponement": "different"},
+            identity_verified=True,
+        )
+        self.assertFalse(r_tiers_diff.allowed)
+        self.assertIn("settlement_postponement_different", r_tiers_diff.block_codes)
+
+        r_tiers_missing_postp = evaluate_policy(
+            pol, self._pair(now), now, stakes_cents=(1000, 1000),
+            settlement_tiers={"completed": "verified"},
+            identity_verified=True,
+        )
+        self.assertFalse(r_tiers_missing_postp.allowed)
+        self.assertIn("settlement_postponement_unverified", r_tiers_missing_postp.block_codes)
+
+        r_tiers_bad = evaluate_policy(
+            pol, self._pair(now), now, stakes_cents=(1000, 1000),
+            settlement_tiers="not-a-dict",  # type: ignore[arg-type]
+            identity_verified=True,
+        )
+        self.assertFalse(r_tiers_bad.allowed)
+        self.assertIn("settlement_tiers_invalid", r_tiers_bad.block_codes)
+
+        # Event dict carrying R18 settlement_tiers / postponement_tier / settlement_compatibility fails closed.
+        r_ev_tiers = evaluate_policy(
+            pol, self._pair(now), now, stakes_cents=(1000, 1000),
+            event={"event_id": "ev-r18", "settlement_tiers": {"completed": "verified", "postponement": "different"}},
+            identity_verified=True,
+        )
+        self.assertFalse(r_ev_tiers.allowed)
+        self.assertIn("settlement_postponement_different", r_ev_tiers.block_codes)
+
+        r_ev_compat = evaluate_policy(
+            pol, self._pair(now), now, stakes_cents=(1000, 1000),
+            event={"event_id": "ev-r18-2", "settlement_compatibility": "unknown"},
+            settlement_completed="verified",
+            identity_verified=True,
+        )
+        self.assertFalse(r_ev_compat.allowed)
+        self.assertIn("settlement_status_unverified", r_ev_compat.block_codes)
+
+        # Event vs settlement_tiers postponement conflict fails closed (even if event claims 'verified').
+        r_ev_conflict = evaluate_policy(
+            pol, self._pair(now), now, stakes_cents=(1000, 1000),
+            event={"event_id": "ev-r18-conflict", "settlement_postponement": "verified"},
+            settlement_tiers={"completed": "verified", "postponement": "different"},
+            identity_verified=True,
+        )
+        self.assertFalse(r_ev_conflict.allowed)
+        self.assertIn("settlement_postponement_different", r_ev_conflict.block_codes)
+
+        # R18 honesty contradiction: cannot claim settlement_status="compatible" while postponement is "different" even with review_approved=True!
+        r_dishonest = evaluate_policy(
+            pol, self._pair(now), now, stakes_cents=(1000, 1000),
+            settlement_completed="verified",
+            settlement_status="compatible",
+            settlement_postponement="different",
+            identity_verified=True,
+            review_approved=True,
+        )
+        self.assertFalse(r_dishonest.allowed)
+        self.assertIn("settlement_status_unverified", r_dishonest.block_codes)
+
+        # Explicit review_approved=True without dishonest overall status allows with honest warning when require_verified_postponement_settlement=False.
+        r_rev_ok = evaluate_policy(
+            pol, self._pair(now), now, stakes_cents=(1000, 1000),
+            settlement_completed="verified",
+            settlement_postponement="different",
+            identity_verified=True,
+            review_approved=True,
+        )
+        self.assertTrue(r_rev_ok.allowed, r_rev_ok.blocks)
+        self.assertTrue(r_rev_ok.requires_review)
+        self.assertIn("settlement_postponement_different", r_rev_ok.warning_codes)
+
+        # Strict require_verified_postponement_settlement=True blocks omitted AND reviewed-different postponement!
+        pol_strict_postp = ExecutionPolicy(require_verified_postponement_settlement=True)
+        r_sp_omit = evaluate_policy(
+            pol_strict_postp, self._pair(now), now, stakes_cents=(1000, 1000),
+            settlement_completed="verified", identity_verified=True,
+        )
+        self.assertFalse(r_sp_omit.allowed)
+        self.assertIn("settlement_postponement_unverified", r_sp_omit.block_codes)
+        r_sp_diff = evaluate_policy(
+            pol_strict_postp, self._pair(now), now, stakes_cents=(1000, 1000),
+            settlement_completed="verified", settlement_postponement="different", identity_verified=True, review_approved=True,
+        )
+        self.assertFalse(r_sp_diff.allowed)
+        self.assertIn("settlement_postponement_different", r_sp_diff.block_codes)
+
+        # Valid verified R18 inputs succeed cleanly!
+        r_r18_ok = evaluate_policy(
+            pol_strict_postp, self._pair(now), now, stakes_cents=(1000, 1000),
+            settlement_tiers={"completed": "verified", "postponement": "verified"},
+            settlement_status="compatible",
+            identity_verified=True,
+        )
+        self.assertTrue(r_r18_ok.allowed, r_r18_ok.blocks)
+
+        # 7) Reconciled R18 dict loading from surebet/execution_policy.py preserves fail-closed defaults & pair blocks.
+        r18_pol = ExecutionPolicy.from_r16_dict(
+            {
+                "leg_limit": 15,
+                "daily_limit": 4,
+                "daily_cap": 0,
+                "start": "08:00",
+                "end": "22:00",
+                "spacing": 15,
+                "two_only": True,
+                "stake": 25,
+                "double_no_storno_action": "block",
+                "blocked_pairs": ["FortunaSK × Tipos"],
+                "pair_risk_overrides": {"FortunaSK × NikeSK": "block"},
+            }
+        )
+        self.assertTrue(r18_pol.block_jurisdiction_blocked)
+        self.assertTrue(r18_pol.require_review_approval_for_incomparable)
+        for pair_t in (DEFAULT_BLOCKED_BOOKMAKER_PAIRS[0], ("FortunaSK", "Tipos"), ("FortunaSK", "NikeSK")):
+            self.assertIn(tuple(sorted(pair_t)), r18_pol.blocked_bookmaker_pairs)
+        with self.assertRaises(PolicyConfigError):
+            ExecutionPolicy.from_r16_dict(
+                {
+                    "leg_limit": 15, "daily_limit": 4, "daily_cap": 0, "start": "08:00", "end": "22:00",
+                    "spacing": 0, "two_only": True, "stake": 25, "double_no_storno_action": "invalid",
+                }
+            )
+
+
+class StateMachineAndJournalTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.db_path = Path(self._tmp.name) / "exec_journal.sqlite3"
+        self.now = _ts_bratislava(2026, 12, 15, 12, 0)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _legs(self, b1: str = "Stake", b2: str = "FortunaSK", p1: str = "2.10", p2: str = "2.10") -> list[LegQuote]:
+        return [
+            LegQuote(bookmaker=b1, price=p1, outcome="home", fixture="fx1", confirmed_at=self.now - 1.0, event_start_at=self.now + 3600.0),
+            LegQuote(bookmaker=b2, price=p2, outcome="away", fixture="fx2", confirmed_at=self.now - 1.0, event_start_at=self.now + 3600.0),
+        ]
+
+    def test_happy_path_storno_ordering_and_wal_append_only(self) -> None:
+        with ExecutionJournal(self.db_path) as journal:
+            self.assertEqual(journal.journal_mode.lower(), "wal")
+            # Default fail-closed policy blocks SR jurisdiction-blocked Stake pre-submit with 0 intents,
+            # while storno ordering STILL places FortunaSK ahead of Stake in PLANNED!
+            sm_stake = ExecutionStateMachine.plan(
+                journal,
+                "cmd-plan-stake",
+                "exec-stake-blocked",
+                legs=self._legs("Stake", "FortunaSK"),
+                policy=ExecutionPolicy(),
+                now_ts=self.now,
+                anchor_euros=10,
+            )
+            self.assertEqual(sm_stake.leg1.bookmaker, "FortunaSK")
+            self.assertEqual(sm_stake.leg2.bookmaker, "Stake")
+            out_stake = sm_stake.begin_leg1_submit("cmd-l1-sub-stake", self.now)
+            self.assertEqual(out_stake.state, ExecutionState.ABORTED)
+            self.assertIn("jurisdiction_blocked", out_stake.details["blocks"])
+            self.assertEqual(len(journal.list_intents("exec-stake-blocked")), 0)
+
+            # Non-jurisdiction-blocked pair (Synottip rank 5 + FortunaSK rank 1): FortunaSK ALWAYS Leg 1!
+            sm = ExecutionStateMachine.plan(
+                journal,
+                "cmd-plan",
+                "exec-1",
+                legs=self._legs("Synottip", "FortunaSK"),
+                policy=ExecutionPolicy(),
+                now_ts=self.now,
+                anchor_euros=10,
+            )
+            self.assertEqual(sm.leg1.bookmaker, "FortunaSK")
+            self.assertEqual(sm.leg2.bookmaker, "Synottip")
+            self.assertEqual(sm.state, ExecutionState.PLANNED)
+
+            out1 = sm.begin_leg1_submit("cmd-l1-sub", self.now)
+            self.assertEqual(out1.state, ExecutionState.LEG1_SUBMITTING)
+            self.assertTrue(out1.external_submit_allowed)
+
+            # Append-only trigger check on journal_entries
+            with self.assertRaises(sqlite3.DatabaseError):
+                journal.connection.execute("UPDATE journal_entries SET event_type='TAMPER'")
+            with self.assertRaises(sqlite3.DatabaseError):
+                journal.connection.execute("DELETE FROM journal_entries")
+
+            sm.confirm_leg1("cmd-l1-acc", self.now + 1, ticket_id="T1", accepted_cents=1000, accepted_odds="2.10", accepted_at=self.now + 1)
+            self.assertEqual(sm.state, ExecutionState.LEG1_CONFIRMED)
+
+            sm.enter_leg2_recalc("cmd-recalc", self.now + 2, leg2_quote=LegQuote("Synottip", "2.10", confirmed_at=self.now + 1.5, event_start_at=self.now + 3600))
+            self.assertEqual(sm.state, ExecutionState.LEG2_RECALC)
+
+            out2 = sm.evaluate_and_begin_leg2_submit("cmd-l2-sub", self.now + 2.5)
+            self.assertEqual(out2.state, ExecutionState.LEG2_SUBMITTING)
+            self.assertTrue(out2.external_submit_allowed)
+
+            sm.confirm_leg2("cmd-l2-acc", self.now + 3, ticket_id="T2", accepted_cents=1000, accepted_odds="2.10", accepted_at=self.now + 3)
+            self.assertEqual(sm.state, ExecutionState.HEDGED)
+            self.assertTrue(sm.is_terminal)
+            journal.verify_execution_integrity("exec-1")
+            with self.assertRaises(InvalidStateTransitionError):
+                sm.abort("cmd-abort-after", self.now + 4)
+
+    def test_leg1_capped_preserves_odd_cents_and_live_odds_movement_storno(self) -> None:
+        with ExecutionJournal(self.db_path) as journal:
+            # 1) LEG1_CAPPED preserves exact 413 cents -> LEG2_RECALC whole-euro Leg 2 -> HEDGED
+            sm = ExecutionStateMachine.plan(
+                journal, "c1", "exec-cap-ok",
+                legs=self._legs("Synottip", "NikeSK", p1="2.20", p2="2.20"),
+                policy=ExecutionPolicy(), now_ts=self.now, anchor_euros=10,
+            )
+            self.assertEqual(sm.leg1.bookmaker, "NikeSK")
+            sm.begin_leg1_submit("c2", self.now)
+            sm.cap_leg1("c3", self.now + 1, ticket_id="NIKE-1", accepted_cents=413, accepted_odds="2.20", accepted_at=self.now + 1)
+            self.assertEqual(sm.state, ExecutionState.LEG1_CAPPED)
+            self.assertEqual(sm.runtime["leg1_accepted_cents"], 413)
+
+            r = sm.enter_leg2_recalc("c4", self.now + 2, leg2_quote=LegQuote("Synottip", "2.15", confirmed_at=self.now + 1.5, event_start_at=self.now + 3600))
+            self.assertEqual(r.details["leg1_accepted_cents"], 413)
+            self.assertEqual(r.details["leg2_recalc_cents"], 400)
+            self.assertGreater(r.details["worst_net_cents"], 0)
+            out = sm.evaluate_and_begin_leg2_submit("c5", self.now + 2.5)
+            self.assertEqual(out.state, ExecutionState.LEG2_SUBMITTING)
+            sm.confirm_leg2("c6", self.now + 3, ticket_id="SYN-2", accepted_cents=400, accepted_odds="2.15", accepted_at=self.now + 3)
+            self.assertEqual(sm.state, ExecutionState.HEDGED)
+
+            # 2) Live odds crash in LEG2_RECALC -> worst_net <= 0 -> LEG2_REJECTED_STORNO_NEEDED
+            sm2 = ExecutionStateMachine.plan(
+                journal, "d1", "exec-crash-odds",
+                legs=self._legs("FortunaSK", "Tipos", p1="2.10", p2="2.10"),
+                policy=ExecutionPolicy(), now_ts=self.now, anchor_euros=10,
+            )
+            sm2.begin_leg1_submit("d2", self.now)
+            sm2.cap_leg1("d3", self.now + 1, ticket_id="FORT-1", accepted_cents=413, accepted_odds="2.00", accepted_at=self.now + 1)
+            sm2.enter_leg2_recalc("d4", self.now + 2, leg2_quote=LegQuote("Tipos", "1.90", confirmed_at=self.now + 1.5, event_start_at=self.now + 3600))
+            out_rej = sm2.evaluate_and_begin_leg2_submit("d5", self.now + 2.5)
+            self.assertEqual(out_rej.state, ExecutionState.LEG2_REJECTED_STORNO_NEEDED)
+            self.assertFalse(out_rej.external_submit_allowed)
+
+    def test_strict_refund_confirmation_contract_rejects_balance_delta_and_single_proof(self) -> None:
+        with ExecutionJournal(self.db_path) as journal:
+            sm = ExecutionStateMachine.plan(
+                journal, "s1", "exec-storno",
+                legs=self._legs("FortunaSK", "NikeSK", p1="2.10", p2="2.10"),
+                policy=ExecutionPolicy(), now_ts=self.now, anchor_euros=10,
+            )
+            sm.begin_leg1_submit("s2", self.now)
+            sm.cap_leg1("s3", self.now + 1, ticket_id="FORT-99", accepted_cents=413, accepted_odds="2.10", accepted_at=self.now + 1)
+            sm.enter_leg2_recalc("s4", self.now + 2, leg2_quote=LegQuote("NikeSK", "2.10", confirmed_at=self.now + 1.5, event_start_at=self.now + 3600))
+            sm.evaluate_and_begin_leg2_submit("s5", self.now + 2.5)
+            sm.reject_leg2("s6", self.now + 3, reason="odds_suspended")
+            self.assertEqual(sm.state, ExecutionState.LEG2_REJECTED_STORNO_NEEDED)
+
+            sm.begin_storno("s7", self.now + 4)
+            self.assertEqual(sm.state, ExecutionState.STORNO_SUBMITTING)
+
+            # Balance delta alone MUST fail!
+            with self.assertRaises(BalanceDeltaInsufficientError):
+                sm.confirm_storno("s8-bd", self.now + 5, balance_delta=BalanceDeltaObservation("FortunaSK", 413, self.now + 5))
+            self.assertEqual(sm.state, ExecutionState.STORNO_SUBMITTING)
+
+            with self.assertRaises(BalanceDeltaInsufficientError):
+                CancellationProof("FORT-99", "FortunaSK", "c1", self.now + 5, evidence_type="balance_delta")
+            with self.assertRaises(BalanceDeltaInsufficientError):
+                LedgerRefundConfirmation("FORT-99", "FortunaSK", "l1", 413, self.now + 5, source="balance_delta")
+
+            # CancellationProof alone MUST NOT reach STORNO_CONFIRMED!
+            cancel = CancellationProof("FORT-99", "FortunaSK", "CANCEL-REF-1", self.now + 5)
+            sm.record_cancellation_proof("s8-cp", self.now + 5, cancel)
+            self.assertEqual(sm.state, ExecutionState.STORNO_SUBMITTING)
+            with self.assertRaises(StornoConfirmationError):
+                sm.confirm_storno("s9-only-cancel", self.now + 6)
+            with self.assertRaises(BalanceDeltaInsufficientError):
+                sm.confirm_storno("s9-cancel-plus-bd", self.now + 6, balance_delta=413)
+            self.assertEqual(sm.state, ExecutionState.STORNO_SUBMITTING)
+
+            # Mismatched refund cents MUST fail!
+            bad_refund = LedgerRefundConfirmation("FORT-99", "FortunaSK", "LED-1", 400, self.now + 6)
+            with self.assertRaises(StornoConfirmationError):
+                sm.confirm_storno("s10-mismatch", self.now + 6, ledger_refund=bad_refund)
+
+            # Exact dual proof -> STORNO_CONFIRMED!
+            good_refund = LedgerRefundConfirmation("FORT-99", "FortunaSK", "LED-2", 413, self.now + 7)
+            sm.confirm_storno("s11-ok", self.now + 7, ledger_refund=good_refund)
+            self.assertEqual(sm.state, ExecutionState.STORNO_CONFIRMED)
+
+    def test_storno_window_expiry_and_zero_retry_on_uncertain_and_idempotency(self) -> None:
+        with ExecutionJournal(self.db_path) as journal:
+            # Idempotency replay & conflict (Tipos rank 3 < TipsportSK rank 4 -> Tipos is Leg 1)
+            sm = ExecutionStateMachine.plan(
+                journal, "idem-plan", "exec-idem",
+                legs=self._legs("Tipos", "TipsportSK"), policy=ExecutionPolicy(), now_ts=self.now, anchor_euros=10,
+            )
+            sm_replay = ExecutionStateMachine.plan(
+                journal, "idem-plan", "exec-idem",
+                legs=self._legs("Tipos", "TipsportSK"), policy=ExecutionPolicy(), now_ts=self.now, anchor_euros=10,
+            )
+            self.assertEqual(sm_replay.execution_id, sm.execution_id)
+            with self.assertRaises(IdempotencyConflictError):
+                ExecutionStateMachine.plan(
+                    journal, "idem-plan", "exec-idem",
+                    legs=self._legs("Tipos", "TipsportSK"), policy=ExecutionPolicy(), now_ts=self.now, anchor_euros=12,
+                )
+
+            out_l1 = sm.begin_leg1_submit("idem-l1", self.now)
+            self.assertTrue(out_l1.external_submit_allowed)
+            out_l1_rep = sm.begin_leg1_submit("idem-l1", self.now)
+            self.assertTrue(out_l1_rep.replayed)
+            self.assertFalse(out_l1_rep.external_submit_allowed)
+            with self.assertRaises(IdempotencyConflictError):
+                sm.begin_leg1_submit("idem-l1", self.now + 1)
+
+            # LEG1_UNCERTAIN: zero retry allowed!
+            sm.mark_leg1_uncertain("u1", self.now + 1)
+            self.assertEqual(sm.state, ExecutionState.LEG1_UNCERTAIN)
+            with self.assertRaises(UncertainOutcomeRetryForbiddenError):
+                sm.begin_leg1_submit("retry-l1", self.now + 2)
+            with self.assertRaises(UncertainOutcomeRetryForbiddenError):
+                sm.retry_leg1("retry-l1-2")
+            with self.assertRaises(ExecutionError):
+                sm.reconcile_leg1("rec-no-proof", self.now + 2, outcome="confirmed", accepted_cents=1000, accepted_odds="2.10", accepted_at=self.now + 1)
+
+            # Reconcile confirmed -> LEG1_CONFIRMED, then storno window expires after 60s on Tipos
+            sm.reconcile_leg1(
+                "rec-ok",
+                self.now + 2,
+                outcome="confirmed",
+                proof=ProviderOutcomeProof("Tipos", "Q-1", self.now + 2, ticket_id="TIP-1"),
+                accepted_cents=1000,
+                accepted_odds="2.10",
+                accepted_at=self.now + 1,
+            )
+            self.assertEqual(sm.state, ExecutionState.LEG1_CONFIRMED)
+            sm.enter_leg2_recalc("rec-r2", self.now + 65, leg2_quote=LegQuote("TipsportSK", "2.10", confirmed_at=self.now + 64, event_start_at=self.now + 3600))
+            # Storno window for Tipos (60s) already expired at self.now+65 -> LEG2_REJECTED_STORNO_NEEDED -> MANUAL
+            out_exp = sm.evaluate_and_begin_leg2_submit("rec-b2", self.now + 65)
+            self.assertEqual(out_exp.state, ExecutionState.LEG2_REJECTED_STORNO_NEEDED)
+            out_man = sm.begin_storno("rec-st", self.now + 66)
+            self.assertEqual(out_man.state, ExecutionState.MANUAL_INTERVENTION_REQUIRED)
+
+    def test_crash_at_every_boundary_and_recovery(self) -> None:
+        # 1) Crash BEFORE SQLite commit during begin_leg1_submit -> stays PLANNED, zero intent recorded.
+        class SimulatedCrash(BaseException):
+            pass
+
+        with ExecutionJournal(self.db_path) as journal:
+            sm = ExecutionStateMachine.plan(
+                journal, "cr-p", "exec-crash-pre",
+                legs=self._legs("FortunaSK", "NikeSK"), policy=ExecutionPolicy(), now_ts=self.now, anchor_euros=10,
+            )
+
+            def crash_before(stage: str) -> None:
+                if stage == "before_commit":
+                    raise SimulatedCrash("power loss")
+
+            with self.assertRaises(SimulatedCrash):
+                sm.begin_leg1_submit("cr-s1", self.now, crash_hook=crash_before)
+
+        with ExecutionJournal(self.db_path) as journal2:
+            sm2, rec = ExecutionStateMachine.recover(journal2, "exec-crash-pre")
+            self.assertEqual(rec.state, ExecutionState.PLANNED)
+            self.assertFalse(rec.recovered_from_inflight)
+            self.assertEqual(len(rec.intents), 0)
+
+            # 2) Crash AFTER intent commit (mid-LEG1_SUBMITTING) -> recovers to LEG1_UNCERTAIN, never auto-retried.
+            def crash_after(stage: str) -> None:
+                if stage == "after_commit":
+                    raise SimulatedCrash("killed mid submit")
+
+            with self.assertRaises(SimulatedCrash):
+                sm2.begin_leg1_submit("cr-s1-ok", self.now, crash_hook=crash_after)
+
+        with ExecutionJournal(self.db_path) as journal3:
+            sm3, rec3 = ExecutionStateMachine.recover(journal3, "exec-crash-pre", now_ts=self.now + 5)
+            self.assertEqual(rec3.state, ExecutionState.LEG1_UNCERTAIN)
+            self.assertTrue(rec3.recovered_from_inflight)
+            # Re-running recover_execution is idempotent
+            sm3_again, rec3_again = ExecutionStateMachine.recover(journal3, "exec-crash-pre", now_ts=self.now + 6)
+            self.assertEqual(rec3_again.state, ExecutionState.LEG1_UNCERTAIN)
+            self.assertFalse(rec3_again.recovered_from_inflight)
+            # Original command_id replay returns replayed=True & external_submit_allowed=False; new command_id is forbidden
+            rep = sm3_again.begin_leg1_submit("cr-s1-ok", self.now)
+            self.assertTrue(rep.replayed)
+            self.assertFalse(rep.external_submit_allowed)
+            with self.assertRaises(UncertainOutcomeRetryForbiddenError):
+                sm3_again.begin_leg1_submit("cr-s1-retry", self.now + 7)
+
+            # Reconcile LEG1 -> LEG1_CAPPED -> crash in LEG2_SUBMITTING -> LEG2_UNCERTAIN -> reconcile rejected -> crash in STORNO_SUBMITTING -> STORNO_UNCERTAIN -> reconcile STORNO_CONFIRMED
+            sm3_again.reconcile_leg1(
+                "cr-rec1", self.now + 8, outcome="capped",
+                proof=ProviderOutcomeProof("FortunaSK", "Q-F1", self.now + 8, ticket_id="FORT-C1"),
+                accepted_cents=413, accepted_odds="2.10", accepted_at=self.now + 2,
+            )
+            sm3_again.enter_leg2_recalc("cr-r2", self.now + 9, leg2_quote=LegQuote("NikeSK", "2.10", confirmed_at=self.now + 8, event_start_at=self.now + 3600))
+            with self.assertRaises(SimulatedCrash):
+                sm3_again.evaluate_and_begin_leg2_submit("cr-s2", self.now + 9, crash_hook=crash_after)
+
+        with ExecutionJournal(self.db_path) as journal4:
+            sm4, rec4 = ExecutionStateMachine.recover(journal4, "exec-crash-pre", now_ts=self.now + 10)
+            self.assertEqual(rec4.state, ExecutionState.LEG2_UNCERTAIN)
+            with self.assertRaises(UncertainOutcomeRetryForbiddenError):
+                sm4.evaluate_and_begin_leg2_submit("cr-s2-retry", self.now + 11)
+            sm4.reconcile_leg2("cr-rec2", self.now + 11, outcome="rejected", proof=ProviderOutcomeProof("NikeSK", "Q-N1", self.now + 11))
+            self.assertEqual(sm4.state, ExecutionState.LEG2_REJECTED_STORNO_NEEDED)
+            with self.assertRaises(SimulatedCrash):
+                sm4.begin_storno("cr-st", self.now + 12, crash_hook=crash_after)
+
+        with ExecutionJournal(self.db_path) as journal5:
+            sm5, rec5 = ExecutionStateMachine.recover(journal5, "exec-crash-pre", now_ts=self.now + 13)
+            self.assertEqual(rec5.state, ExecutionState.STORNO_UNCERTAIN)
+            with self.assertRaises(UncertainOutcomeRetryForbiddenError):
+                sm5.begin_storno("cr-st-retry", self.now + 14)
+            with self.assertRaises(BalanceDeltaInsufficientError):
+                sm5.reconcile_storno("cr-bd", self.now + 14, balance_delta=413)
+            sm5.reconcile_storno(
+                "cr-rec-st",
+                self.now + 15,
+                cancellation_proof=CancellationProof("FORT-C1", "FortunaSK", "C-1", self.now + 13),
+                ledger_refund=LedgerRefundConfirmation("FORT-C1", "FortunaSK", "L-1", 413, self.now + 15),
+            )
+            self.assertEqual(sm5.state, ExecutionState.STORNO_CONFIRMED)
+            journal5.verify_execution_integrity("exec-crash-pre")
+            self.assertEqual([i.phase for i in journal5.list_intents("exec-crash-pre")], ["LEG1", "LEG2", "STORNO"])
+
+    def test_additional_edge_cases_and_fixture_direction(self) -> None:
+        import surebet.execution as ex
+
+        self.assertIs(ex.ExecutionStateMachine, ExecutionStateMachine)
+        # 1) Fixture-only link across rotated event_ids blocks opposite direction on same bookmaker
+        exp_rot = OpenExposure("op-rot", "FortunaSK", EventIdentity(event_id="rot-old"), outcome="away", fixture="fx1", semantics={"family": "winner", "way": 3})
+        res_rot = evaluate_policy(
+            ExecutionPolicy(),
+            self._legs("FortunaSK", "NikeSK"),
+            self.now,
+            stakes_cents=(1000, 1000),
+            event=EventIdentity(event_id="rot-new"),
+            open_exposures=[exp_rot],
+            settlement_completed="verified",
+            identity_verified=True,
+        )
+        self.assertIn("same_direction_opposite", res_rot.block_codes)
+
+        with ExecutionJournal(self.db_path) as journal:
+            # 2) Pre-submit daily_ticket_limit=1 blocks 2-leg arb (requires 2 slots) -> ABORTED
+            sm_lim = ExecutionStateMachine.plan(
+                journal, "el1", "exec-lim",
+                legs=self._legs("FortunaSK", "NikeSK"),
+                policy=ExecutionPolicy(daily_ticket_limit=1),
+                now_ts=self.now, anchor_euros=10,
+            )
+            out_ab = sm_lim.begin_leg1_submit("el2", self.now)
+            self.assertEqual(out_ab.state, ExecutionState.ABORTED)
+            self.assertEqual(len(journal.list_intents("exec-lim")), 0)
+
+            # 3) Crash before plan commit -> nothing persisted
+            class PrePlanCrash(BaseException):
+                pass
+
+            with self.assertRaises(PrePlanCrash):
+                ExecutionStateMachine.plan(
+                    journal, "ep1", "exec-not-created",
+                    legs=self._legs("FortunaSK", "NikeSK"),
+                    policy=ExecutionPolicy(), now_ts=self.now,
+                    crash_hook=lambda stg: (_ for _ in ()).throw(PrePlanCrash()) if stg == "before_commit" else None,
+                )
+            with self.assertRaises(ex.ExecutionNotFoundError):
+                journal.get_execution("exec-not-created")
+
+            # 4) LEG1_CAPPED over total cap + LEG2_RECALC daily_turnover_remaining_cents + LedgerRefund-first rejection
+            sm = ExecutionStateMachine.plan(
+                journal, "ec1", "exec-edge",
+                legs=self._legs("FortunaSK", "NikeSK", p1="2.20", p2="2.20"),
+                policy=ExecutionPolicy(per_arb_cap_cents=2500, per_leg_cap_cents=1500),
+                now_ts=self.now, anchor_euros=10, detected_at=self.now - 5.0,
+            )
+            sm.begin_leg1_submit("ec2", self.now)
+            sm.cap_leg1("ec3", self.now + 1, ticket_id="F-E1", accepted_cents=413, accepted_odds="2.20", accepted_at=self.now + 1)
+
+            # daily_turnover_remaining_cents=350 -> leg2 bounded to 3 EUR (300 cents)
+            r_rem = sm.enter_leg2_recalc(
+                "ec4",
+                self.now + 2,
+                leg2_quote=LegQuote("NikeSK", "2.20", confirmed_at=self.now + 1.5, event_start_at=self.now + 3600),
+                daily_turnover_remaining_cents=350,
+            )
+            self.assertEqual(r_rem.details["leg2_recalc_cents"], 300)
+
+            # High ROI jump (>= 20%) with pre-detection confirmation -> LEG2_REJECTED_STORNO_NEEDED
+            out_hi = sm.evaluate_and_begin_leg2_submit(
+                "ec5",
+                self.now + 2.5,
+                leg2_quote=LegQuote("NikeSK", "3.20", confirmed_at=self.now - 5.0, event_start_at=self.now + 3600),
+                detected_at=self.now - 5.0,
+            )
+            self.assertEqual(out_hi.state, ExecutionState.LEG2_REJECTED_STORNO_NEEDED)
+
+            sm.begin_storno("ec6", self.now + 3.0)
+            # Ticket / bookmaker mismatch checks
+            with self.assertRaises(StornoConfirmationError):
+                sm.record_cancellation_proof("ec-bad1", self.now + 3.5, CancellationProof("WRONG-TID", "FortunaSK", "CR1", self.now + 3.5))
+            with self.assertRaises(StornoConfirmationError):
+                sm.record_ledger_refund_confirmation("ec-bad2", self.now + 3.5, LedgerRefundConfirmation("F-E1", "NikeSK", "LR1", 413, self.now + 3.5))
+
+            # LedgerRefundConfirmation alone MUST NOT reach STORNO_CONFIRMED!
+            sm.record_ledger_refund_confirmation(
+                "ec7",
+                self.now + 4.0,
+                LedgerRefundConfirmation("F-E1", "FortunaSK", "LR-OK", 413, self.now + 4.0),
+            )
+            self.assertEqual(sm.state, ExecutionState.STORNO_SUBMITTING)
+            with self.assertRaises(StornoConfirmationError):
+                sm.confirm_storno("ec8-no-cp", self.now + 4.1)
+            sm.confirm_storno(
+                "ec9-ok",
+                self.now + 4.5,
+                cancellation_proof=CancellationProof("F-E1", "FortunaSK", "CR-OK", self.now + 4.5),
+            )
+            self.assertEqual(sm.state, ExecutionState.STORNO_CONFIRMED)
+
+    def test_p1_3_package_is_live_execution_requested_matches_adapter(self) -> None:
+        import surebet.execution as ex
+        from surebet.execution import adapter as adapter_mod
+
+        self.assertIs(ex.is_live_execution_requested, adapter_mod.is_live_execution_requested)
+        for env, expected in (
+            ({}, False),
+            ({"PHASE_B_LIVE_EXECUTION": "0"}, False),
+            ({"PHASE_B_LIVE_EXECUTION": "false"}, False),
+            ({"PHASE_B_LIVE_EXECUTION": "1"}, True),
+            ({"PHASE_B_LIVE_EXECUTION": "true"}, True),
+            ({"PHASE_B_LIVE_EXECUTION": "yes"}, True),
+        ):
+            self.assertEqual(ex.is_live_execution_requested(env), expected)
+            self.assertEqual(adapter_mod.is_live_execution_requested(env), expected)
+
+        for invalid in ("maybe", "live", "2", "enabled"):
+            with self.assertRaises(ex.LiveExecutionDisabledError):
+                ex.is_live_execution_requested({"PHASE_B_LIVE_EXECUTION": invalid})
+            with self.assertRaises(adapter_mod.LiveExecutionDisabledError):
+                adapter_mod.is_live_execution_requested({"PHASE_B_LIVE_EXECUTION": invalid})
+
+    def test_hardened_leg2_caps_prepare_failure_dual_proof_and_journal_invariants(self) -> None:
+        # 1) Offline-only Phase B guard.
+        assert_offline_only({})
+        assert_offline_only({"PHASE_B_LIVE_EXECUTION": "0"})
+        assert_offline_only({"PHASE_B_LIVE_EXECUTION": "false"})
+        self.assertFalse(is_live_execution_requested({"PHASE_B_LIVE_EXECUTION": "0"}))
+        for live_val in ("1", "true", "yes", "live"):
+            self.assertTrue(is_live_execution_requested({"PHASE_B_LIVE_EXECUTION": live_val}))
+            with self.assertRaises(LiveExecutionForbiddenError):
+                assert_offline_only({"PHASE_B_LIVE_EXECUTION": live_val})
+
+        with ExecutionJournal(self.db_path) as journal:
+            # 2) Stake x SYNOTtip aborted pre-submit with policy_blocked_pair and 0 intents!
+            sm_pair = ExecutionStateMachine.plan(
+                journal, "sp1", "exec-stake-syn",
+                legs=self._legs("Stake", "SYNOT tip"),
+                policy=ExecutionPolicy(), now_ts=self.now, anchor_euros=10,
+            )
+            out_pair = sm_pair.begin_leg1_submit("sp2", self.now)
+            self.assertEqual(out_pair.state, ExecutionState.ABORTED)
+            self.assertIn("policy_blocked_pair", out_pair.details["blocks"])
+            self.assertEqual(len(journal.list_intents("exec-stake-syn")), 0)
+
+            # 3) Finding #4: daily_turnover_remaining_cents=600 with accepted leg1=1000c does NOT falsely trigger over_cap_fixed!
+            sm_cap = ExecutionStateMachine.plan(
+                journal, "f4-1", "exec-f4-rem",
+                legs=self._legs("FortunaSK", "NikeSK", p1="1.80", p2="3.20"),
+                policy=ExecutionPolicy(per_leg_cap_cents=1500, per_arb_cap_cents=2500),
+                now_ts=self.now, anchor_euros=10,
+            )
+            sm_cap.begin_leg1_submit("f4-2", self.now)
+            sm_cap.confirm_leg1("f4-3", self.now + 1, ticket_id="F4-T1", accepted_cents=1000, accepted_odds="1.80", accepted_at=self.now + 1)
+            sm_cap.enter_leg2_recalc(
+                "f4-4", self.now + 2,
+                leg2_quote=LegQuote("NikeSK", "3.20", confirmed_at=self.now + 1.5, event_start_at=self.now + 3600),
+                daily_turnover_remaining_cents=600,
+            )
+            out_f4 = sm_cap.evaluate_and_begin_leg2_submit(
+                "f4-5", self.now + 2.5, daily_turnover_remaining_cents=600, active_holds=(),
+            )
+            self.assertEqual(out_f4.state, ExecutionState.LEG2_SUBMITTING, out_f4.details)
+            self.assertEqual(out_f4.details["stake_cents"], 600)
+            sm_cap.confirm_leg2("f4-6", self.now + 3, ticket_id="F4-T2", accepted_cents=600, accepted_odds="3.20", accepted_at=self.now + 3)
+            self.assertEqual(sm_cap.state, ExecutionState.HEDGED)
+
+            # 4) Cross-midnight hedge with daily_turnover_cap_cents < per_arb_cap_cents succeeds!
+            t_d1 = _ts_bratislava(2026, 12, 14, 23, 59, 30)
+            t_d2 = _ts_bratislava(2026, 12, 15, 0, 0, 10)
+            sm_mid2 = ExecutionStateMachine.plan(
+                journal, "m2-1", "exec-midnight-2",
+                legs=[
+                    LegQuote("FortunaSK", "2.10", outcome="home", confirmed_at=t_d1 - 1, event_start_at=t_d1 + 3600),
+                    LegQuote("NikeSK", "2.10", outcome="away", confirmed_at=t_d1 - 1, event_start_at=t_d1 + 3600),
+                ],
+                policy=ExecutionPolicy(
+                    per_leg_cap_cents=1500, per_arb_cap_cents=3000, daily_turnover_cap_cents=2500,
+                    active_hours_start="22:00", active_hours_end="05:00",
+                ),
+                now_ts=t_d1, anchor_euros=12,
+            )
+            sm_mid2.begin_leg1_submit("m2-2", t_d1, active_holds=())
+            sm_mid2.confirm_leg1("m2-3", t_d1 + 1, ticket_id="M2-1", accepted_cents=1200, accepted_odds="2.10", accepted_at=t_d1 + 1)
+            sm_mid2.enter_leg2_recalc("m2-4", t_d2, leg2_quote=LegQuote("NikeSK", "2.10", confirmed_at=t_d2 - 1, event_start_at=t_d1 + 3600))
+            out_m2 = sm_mid2.evaluate_and_begin_leg2_submit("m2-5", t_d2 + 1, active_holds=())
+            self.assertEqual(out_m2.state, ExecutionState.LEG2_SUBMITTING, out_m2.details)
+            sm_mid2.confirm_leg2("m2-6", t_d2 + 2, ticket_id="M2-2", accepted_cents=1200, accepted_odds="2.10", accepted_at=t_d2 + 2)
+            self.assertEqual(sm_mid2.state, ExecutionState.HEDGED)
+
+            # Same-day Leg 1 auto-accounting in evaluate_and_begin_leg2_submit (Finding #14).
+            sm_sd = ExecutionStateMachine.plan(
+                journal, "sd1", "exec-same-day-auto",
+                legs=self._legs("FortunaSK", "NikeSK"),
+                policy=ExecutionPolicy(daily_ticket_limit=2), now_ts=self.now, anchor_euros=10,
+            )
+            sm_sd.begin_leg1_submit("sd2", self.now, active_holds=())
+            sm_sd.confirm_leg1("sd3", self.now + 1, ticket_id="SD-1", accepted_cents=1000, accepted_odds="2.10", accepted_at=self.now + 1)
+            sm_sd.enter_leg2_recalc("sd4", self.now + 2, leg2_quote=LegQuote("NikeSK", "2.10", confirmed_at=self.now + 1.5, event_start_at=self.now + 3600))
+            out_sd = sm_sd.evaluate_and_begin_leg2_submit(
+                "sd5", self.now + 2.5,
+                accepted_tickets=[AcceptedTicketRecord("other-op", self.now - 30, 1000, "EUR")],
+                active_holds=(),
+            )
+            self.assertEqual(out_sd.state, ExecutionState.LEG2_REJECTED_STORNO_NEEDED)
+            self.assertIn("policy_daily_limit", out_sd.details["reasons"])
+
+            # enter_leg2_recalc(..., storno_on_unavailable=True) handles suspended/invalid Leg 2 cleanly (Finding #6).
+            sm_unav = ExecutionStateMachine.plan(
+                journal, "un1", "exec-unav-l2",
+                legs=self._legs("FortunaSK", "NikeSK"), policy=ExecutionPolicy(), now_ts=self.now, anchor_euros=10,
+            )
+            sm_unav.begin_leg1_submit("un2", self.now, active_holds=())
+            sm_unav.confirm_leg1("un3", self.now + 1, ticket_id="UN-1", accepted_cents=1000, accepted_odds="2.10", accepted_at=self.now + 1)
+            out_unav = sm_unav.enter_leg2_recalc(
+                "un4", self.now + 2,
+                leg2_quote=LegQuote("NikeSK", "1.00", status="suspended", confirmed_at=self.now + 1.5),
+                storno_on_unavailable=True,
+            )
+            self.assertEqual(out_unav.state, ExecutionState.LEG2_REJECTED_STORNO_NEEDED)
+
+            # 5) Finding #6: Leg 2 prepare failure routes cleanly to LEG2_REJECTED_STORNO_NEEDED -> STORNO_CONFIRMED.
+            sm_pf = ExecutionStateMachine.plan(
+                journal, "pf1", "exec-prep-fail",
+                legs=self._legs("FortunaSK", "NikeSK"), policy=ExecutionPolicy(), now_ts=self.now, anchor_euros=10,
+            )
+            sm_pf.begin_leg1_submit("pf2", self.now, active_holds=())
+            sm_pf.confirm_leg1("pf3", self.now + 1, ticket_id="PF-1", accepted_cents=1000, accepted_odds="2.10", accepted_at=self.now + 1)
+            out_pf = sm_pf.fail_leg2_prepare("pf4", self.now + 2, reason="leg2_market_suspended")
+            self.assertEqual(out_pf.state, ExecutionState.LEG2_REJECTED_STORNO_NEEDED)
+            sm_pf.begin_storno("pf5", self.now + 3)
+
+            # Finding #5: strict allowlists, balance_change rejection, independence check, no silent overwrite.
+            with self.assertRaises(BalanceDeltaInsufficientError):
+                CancellationProof("PF-1", "FortunaSK", "CR", self.now + 4, evidence_type="balance_change")
+            with self.assertRaises(BalanceDeltaInsufficientError):
+                LedgerRefundConfirmation("PF-1", "FortunaSK", "LR", 1000, self.now + 4, source="wallet_delta")
+            with self.assertRaises(StornoConfirmationError):
+                CancellationProof("PF-1", "FortunaSK", "CR", self.now + 4, evidence_type="heuristic")
+            with self.assertRaises(StornoConfirmationError):
+                LedgerRefundConfirmation("PF-1", "FortunaSK", "LR", 1000, self.now + 4, source="provider_cancellation_receipt")
+            with self.assertRaises(ExecutionError):
+                ProviderOutcomeProof("FortunaSK", "PR", self.now + 4, evidence_type="guess")
+            with self.assertRaises(StornoConfirmationError):
+                sm_pf.confirm_storno(
+                    "pf-same-ref", self.now + 4,
+                    cancellation_proof=CancellationProof("PF-1", "FortunaSK", "SAME-ID", self.now + 4),
+                    ledger_refund=LedgerRefundConfirmation("PF-1", "FortunaSK", "same-id", 1000, self.now + 4),
+                )
+            cp_pf = CancellationProof("PF-1", "FortunaSK", "CP-PF-1", self.now + 4)
+            sm_pf.record_cancellation_proof("pf6", self.now + 4, cp_pf)
+            with self.assertRaises(StornoConfirmationError):
+                sm_pf.record_cancellation_proof(
+                    "pf6-conflict", self.now + 4.5,
+                    CancellationProof("PF-1", "FortunaSK", "CP-PF-DIFFERENT", self.now + 4.5),
+                )
+            # Stale handle check: move to STORNO_UNCERTAIN via second handle; stale handle cannot loop back to STORNO_SUBMITTING!
+            # Also verify duplicate cancellation_ref == ledger_entry_id is rejected BEFORE commit (never self-wedges!).
+            with self.assertRaises(StornoConfirmationError):
+                sm_pf.record_ledger_refund_confirmation(
+                    "pf6-dup-ref", self.now + 4.6,
+                    LedgerRefundConfirmation("PF-1", "FortunaSK", " cp-pf-1 ", 1000, self.now + 4.6),
+                )
+            self.assertIsNone(sm_pf.runtime["ledger_refund_confirmation"])
+
+            stale_handle = ExecutionStateMachine(journal, "exec-prep-fail")
+            sm_pf.mark_storno_uncertain("pf7", self.now + 5)
+            stale_handle.record_ledger_refund_confirmation(
+                "pf8", self.now + 6, LedgerRefundConfirmation("PF-1", "FortunaSK", "LR-PF-1", 1000, self.now + 6)
+            )
+            self.assertEqual(stale_handle.state, ExecutionState.STORNO_UNCERTAIN)
+            sm_pf.reconcile_storno("pf9", self.now + 7)
+            self.assertEqual(sm_pf.state, ExecutionState.STORNO_CONFIRMED)
+            journal.verify_execution_integrity("exec-prep-fail")
+
+            # Symmetric non-wedging check: record_ledger_refund_confirmation first, then duplicate cancellation_ref rejected cleanly!
+            sm_pf2 = ExecutionStateMachine.plan(
+                journal, "pf2-1", "exec-prep-fail-2",
+                legs=self._legs("FortunaSK", "NikeSK"), policy=ExecutionPolicy(), now_ts=self.now, anchor_euros=10,
+            )
+            sm_pf2.begin_leg1_submit("pf2-2", self.now, active_holds=())
+            sm_pf2.confirm_leg1("pf2-3", self.now + 1, ticket_id="PF2-1", accepted_cents=1000, accepted_odds="2.10", accepted_at=self.now + 1)
+            sm_pf2.fail_leg2_prepare("pf2-4", self.now + 2, reason="leg2_suspended")
+            sm_pf2.begin_storno("pf2-5", self.now + 3)
+            sm_pf2.record_ledger_refund_confirmation(
+                "pf2-6", self.now + 4, LedgerRefundConfirmation("PF2-1", "FortunaSK", "LED-SYM-1", 1000, self.now + 4)
+            )
+            with self.assertRaises(StornoConfirmationError):
+                sm_pf2.record_cancellation_proof(
+                    "pf2-6-dup", self.now + 4.5, CancellationProof("PF2-1", "FortunaSK", " led-sym-1 ", self.now + 4.5)
+                )
+            self.assertIsNone(sm_pf2.runtime["cancellation_proof"])
+            sm_pf2.record_cancellation_proof(
+                "pf2-7", self.now + 5, CancellationProof("PF2-1", "FortunaSK", "CP-SYM-REAL", self.now + 5)
+            )
+            sm_pf2.confirm_storno("pf2-8", self.now + 6)
+            self.assertEqual(sm_pf2.state, ExecutionState.STORNO_CONFIRMED)
+            journal.verify_execution_integrity("exec-prep-fail-2")
+
+            # 6) Finding #9 & #10: Wrong-state raises InvalidStateTransitionError (not TypeError); reject_leg1(auto_abort=True) crash-resumes.
+            sm_ws = ExecutionStateMachine.plan(
+                journal, "ws1", "exec-wrong-state",
+                legs=self._legs("FortunaSK", "NikeSK"), policy=ExecutionPolicy(), now_ts=self.now, anchor_euros=10,
+            )
+            with self.assertRaises(InvalidStateTransitionError):
+                sm_ws.confirm_leg2("ws-c2", self.now + 1, ticket_id="T", accepted_cents=1000, accepted_odds="2.10", accepted_at=self.now + 1)
+            with self.assertRaises(InvalidStateTransitionError):
+                sm_ws.reconcile_leg2("ws-r2", self.now + 1, outcome="confirmed", proof=ProviderOutcomeProof("NikeSK", "P", self.now + 1, ticket_id="T"), accepted_cents=1000, accepted_odds="2.10", accepted_at=self.now + 1)
+            with self.assertRaises(InvalidStateTransitionError):
+                sm_ws.confirm_leg1("ws-c1", self.now + 1, ticket_id="T", accepted_cents=1000, accepted_odds="2.10", accepted_at=self.now + 1)
+
+            sm_ws.begin_leg1_submit("ws2", self.now, active_holds=())
+
+            class AbortCrash(BaseException):
+                pass
+
+            with self.assertRaises(AbortCrash):
+                sm_ws.reject_leg1(
+                    "ws3-rej", self.now + 1, reason="declined", auto_abort=True,
+                    crash_hook=lambda stg: (_ for _ in ()).throw(AbortCrash()) if stg == "before_commit" else None,
+                )
+            self.assertEqual(sm_ws.refresh().state, ExecutionState.LEG1_REJECTED)
+            # Replay finishes abort atomically -> ABORTED; subsequent replay returns ABORTED with replayed=True!
+            out_fin = sm_ws.reject_leg1("ws3-rej", self.now + 1, reason="declined", auto_abort=True)
+            self.assertEqual(out_fin.state, ExecutionState.ABORTED)
+            out_rep = sm_ws.reject_leg1("ws3-rej", self.now + 1, reason="declined", auto_abort=True)
+            self.assertEqual(out_rep.state, ExecutionState.ABORTED)
+            self.assertTrue(out_rep.replayed)
+
+            # 7) Finding #1 & #12: Concurrent active holds via journal + recover_all_inflight + delete triggers.
+            sm_h1 = ExecutionStateMachine.plan(
+                journal, "h1-p", "exec-hold-1",
+                legs=self._legs("FortunaSK", "NikeSK"),
+                policy=ExecutionPolicy(daily_ticket_limit=2), now_ts=self.now, anchor_euros=10,
+            )
+            sm_h1.begin_leg1_submit("h1-s", self.now, active_holds=())
+            self.assertEqual(len(active_holds_from_journal(journal, exclude_execution_id="exec-hold-2")), 2)
+
+            sm_h2 = ExecutionStateMachine.plan(
+                journal, "h2-p", "exec-hold-2",
+                legs=self._legs("FortunaSK", "NikeSK"),
+                policy=ExecutionPolicy(daily_ticket_limit=2), now_ts=self.now, anchor_euros=10,
+            )
+            out_h2 = sm_h2.begin_leg1_submit("h2-s", self.now)  # auto-queries active_holds_from_journal!
+            self.assertEqual(out_h2.state, ExecutionState.ABORTED)
+            self.assertIn("policy_daily_limit", out_h2.details["blocks"])
+
+            # recover_all_inflight recovers exec-hold-1 from LEG1_SUBMITTING -> LEG1_UNCERTAIN.
+            recovered = recover_all_inflight(journal, now_ts=self.now + 10)
+            self.assertEqual([r.execution_id for r in recovered], ["exec-hold-1"])
+            self.assertEqual(recovered[0].state, ExecutionState.LEG1_UNCERTAIN)
+            self.assertEqual(recover_all_inflight(journal, now_ts=self.now + 11), ())
+
+            # reconcile_leg1 rejects accepted_at < leg1_submitted_at (Finding #9).
+            with self.assertRaises(ValueError):
+                sm_h1.reconcile_leg1(
+                    "h1-bad-ts", self.now + 12, outcome="confirmed",
+                    proof=ProviderOutcomeProof("FortunaSK", "PR-H1", self.now + 12, ticket_id="H1-T1"),
+                    accepted_cents=1000, accepted_odds="2.10", accepted_at=self.now - 5.0,
+                )
+
+            # verify_execution_integrity catches tampered version AND disallowed STORNO_CONFIRMED evidence/source/currency!
+            journal.connection.execute("UPDATE executions SET version = version + 5 WHERE execution_id = 'exec-prep-fail'")
+            with self.assertRaises(JournalIntegrityError):
+                journal.verify_execution_integrity("exec-prep-fail")
+            journal.connection.execute("UPDATE executions SET version = version - 5 WHERE execution_id = 'exec-prep-fail'")
+            journal.verify_execution_integrity("exec-prep-fail")
+
+            import json as _json
+
+            orig_rt = journal.connection.execute(
+                "SELECT runtime_json FROM executions WHERE execution_id = 'exec-prep-fail'"
+            ).fetchone()[0]
+            for mutate_fn in (
+                lambda d: d["cancellation_proof"].__setitem__("evidence_type", "balance_delta"),
+                lambda d: d["ledger_refund_confirmation"].__setitem__("source", "balance_delta"),
+                lambda d: d["ledger_refund_confirmation"].__setitem__("currency", "USD"),
+            ):
+                bad_rt = _json.loads(orig_rt)
+                mutate_fn(bad_rt)
+                journal.connection.execute(
+                    "UPDATE executions SET runtime_json = ? WHERE execution_id = 'exec-prep-fail'",
+                    (_json.dumps(bad_rt),),
+                )
+                with self.assertRaises(JournalIntegrityError):
+                    journal.verify_execution_integrity("exec-prep-fail")
+            journal.connection.execute(
+                "UPDATE executions SET runtime_json = ? WHERE execution_id = 'exec-prep-fail'",
+                (orig_rt,),
+            )
+            journal.verify_execution_integrity("exec-prep-fail")
+
+            # Delete triggers on intents & executions.
+            with self.assertRaises(sqlite3.DatabaseError):
+                journal.connection.execute("DELETE FROM intents")
+            with self.assertRaises(sqlite3.DatabaseError):
+                journal.connection.execute("DELETE FROM executions")
+
+
+if __name__ == "__main__":
+    unittest.main()
