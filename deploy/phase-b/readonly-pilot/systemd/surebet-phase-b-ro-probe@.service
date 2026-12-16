@@ -23,6 +23,7 @@ Environment=PHASE_B_RO_CDP_PORT=9299
 Environment=PHASE_B_RO_MEM_MIN_GIB=11
 Environment=PHASE_B_RO_CPU_PSI_MAX_AVG10=25.0
 Environment=PHASE_B_RO_PROXY_CONFIG=/etc/surebet-phase-b/proxy.json
+Environment=PHASE_B_RO_PROFILES_DIR=/var/lib/surebet-phase-b/profiles
 Environment=PHASE_B_RO_OUTPUT_DIR=/var/lib/surebet-phase-b/reports
 Environment=PHASE_B_RO_LOCK_FILE=/var/lib/surebet-phase-b/locks/phaseb-ro-probe.lock
 Environment=PHASE_B_CHROME_BIN=/usr/bin/chromium
@@ -45,7 +46,8 @@ Environment=SUREBET_PHASE_B_ALLOW_DIRECT=0
 Environment=PREFILL_PROXY_FAIL_CLOSED=1
 Environment=PREFILL_PROXY_RELAY_HOST=127.0.0.1
 
-ExecStart=/usr/bin/python3 /opt/surebet-phase-b/readonly-pilot/bin/phaseb-ro-probe --bookmaker %i --proxy-config ${PHASE_B_RO_PROXY_CONFIG} --output-dir ${PHASE_B_RO_OUTPUT_DIR} --chrome-bin ${PHASE_B_CHROME_BIN} --cdp-port ${PHASE_B_RO_CDP_PORT} --user-data-dir /var/lib/surebet-phase-b/profiles/ro-%i
+ExecStart=/usr/bin/python3 /opt/surebet-phase-b/readonly-pilot/bin/phaseb-ro-probe --bookmaker %i --proxy-config ${PHASE_B_RO_PROXY_CONFIG} --output-dir ${PHASE_B_RO_OUTPUT_DIR} --chrome-bin ${PHASE_B_CHROME_BIN} --cdp-port ${PHASE_B_RO_CDP_PORT} --profiles-root ${PHASE_B_RO_PROFILES_DIR} --headed
+KillSignal=SIGTERM
 Restart=no
 TimeoutStartSec=180s
 TimeoutStopSec=30s

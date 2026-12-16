@@ -1,0 +1,100 @@
+[Unit]
+Description=Surebet Phase B Read-Only Pilot manual VNC login session for %i (127.0.0.1:5999 SSH tunnel only, fail-closed proxy)
+# Bound to VNC, Xvfb, and proxmox2 collection guard: stopping VNC or Guard STOP immediately terminates Chromium cleanly.
+BindsTo=surebet-phase-b-ro-vnc.service surebet-phase-b-ro-xvfb.service surebet-server-collection-guard.service
+Requires=surebet-phase-b-ro-vnc.service surebet-phase-b-ro-xvfb.service
+After=network-online.target surebet-server-collection-guard.service surebet-phase-b-ro-xvfb.service surebet-phase-b-ro-vnc.service
+JoinsNamespaceOf=surebet-phase-b-ro-xvfb.service
+Wants=network-online.target
+ConditionPathExists=/etc/surebet-phase-b/readonly-pilot.env
+ConditionPathExists=/etc/surebet-phase-b/proxy.json
+ConditionPathExists=/var/lib/surebet-phase-b/vnc/phase-b-ro.passwd
+
+[Service]
+Type=simple
+Slice=surebet-phase-b.slice
+User=surebet-exec
+Group=surebet-exec
+WorkingDirectory=/var/lib/surebet-phase-b
+
+# Configurable defaults loaded before readonly-pilot.env.
+Environment=PHASE_B_RO_DISPLAY=:99
+Environment=PHASE_B_RO_MEM_MIN_GIB=11
+Environment=PHASE_B_RO_CPU_PSI_MAX_AVG10=25.0
+Environment=PHASE_B_RO_PROXY_CONFIG=/etc/surebet-phase-b/proxy.json
+Environment=PHASE_B_RO_PROFILES_DIR=/var/lib/surebet-phase-b/profiles
+Environment=PHASE_B_RO_LOCK_FILE=/var/lib/surebet-phase-b/locks/phaseb-ro-probe.lock
+Environment=PHASE_B_RO_VNC_PASSWD_FILE=/var/lib/surebet-phase-b/vnc/phase-b-ro.passwd
+Environment=PHASE_B_CHROME_BIN=/usr/bin/chromium
+Environment=PHASE_B_PYTHON=/usr/bin/python3
+Environment=PYTHONPATH=/opt/surebet-phase-b/current
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=DISPLAY=:99
+Environment=XAUTHORITY=/var/lib/surebet-phase-b/x11/phase-b-ro.xauth
+# Writable tmp-scoped HOME/XDG dirs so Linux Chromium writes .pki/.config/.cache cleanly under ProtectSystem=strict.
+Environment=HOME=/var/lib/surebet-phase-b/tmp
+Environment=XDG_CONFIG_HOME=/var/lib/surebet-phase-b/tmp/.config
+Environment=XDG_CACHE_HOME=/var/lib/surebet-phase-b/tmp/.cache
+EnvironmentFile=/etc/surebet-phase-b/readonly-pilot.env
+
+# Immutable fail-closed safety locks (placed AFTER EnvironmentFile so host env cannot weaken them).
+Environment=PHASE_B_LIVE_EXECUTION=0
+Environment=PHASE_B_READONLY_ONLY=1
+Environment=SUREBET_PHASE_B_ALLOW_DIRECT=0
+Environment=PREFILL_PROXY_FAIL_CLOSED=1
+Environment=PREFILL_PROXY_RELAY_HOST=127.0.0.1
+Environment=PHASE_B_RO_VNC_BIND=127.0.0.1
+Environment=PHASE_B_RO_VNC_PORT=5999
+Environment=DISPLAY=:99
+Environment=PHASE_B_RO_DISPLAY=:99
+
+ExecStart=/usr/bin/python3 /opt/surebet-phase-b/readonly-pilot/bin/vnc-login-profile _run-session --bookmaker %i --proxy-config ${PHASE_B_RO_PROXY_CONFIG} --profiles-root ${PHASE_B_RO_PROFILES_DIR} --chrome-bin ${PHASE_B_CHROME_BIN}
+# Hard 30-minute login session ceiling, graceful SIGTERM cookie flush, and zero auto-restart (0 RAM on stop/disconnect).
+KillSignal=SIGTERM
+RuntimeMaxSec=1800
+Restart=no
+TimeoutStopSec=30s
+
+# Hard resource caps within surebet-phase-b.slice (3G slice total; 2G browser ceiling; 0 swap).
+MemoryAccounting=yes
+MemoryHigh=1792M
+MemoryMax=2G
+MemorySwapMax=0
+CPUAccounting=yes
+CPUQuota=100%
+CPUWeight=10
+IOWeight=10
+TasksMax=256
+OOMPolicy=kill
+OOMScoreAdjust=550
+
+# Strict systemd sandbox tailored for Chromium:
+# - Intentionally omits MemoryDenyWriteExecute=yes (Chromium V8 JIT requires RWX pages).
+# - Intentionally omits RestrictNamespaces=yes so Chromium keeps its native user-namespace sandbox intact.
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+ReadOnlyPaths=/etc/surebet-phase-b /opt/surebet-phase-b /var/lib/surebet-phase-b/x11 /var/lib/surebet-phase-b/vnc
+ReadWritePaths=/var/lib/surebet-phase-b/profiles /var/lib/surebet-phase-b/locks /var/lib/surebet-phase-b/tmp
+InaccessiblePaths=/var/lib/surebet-server /etc/surebet-server /run/surebet-server /opt/surebet-server
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=300
+
+# No [Install] section: never auto-started at boot; started strictly on demand by owner via vnc-login-profile.

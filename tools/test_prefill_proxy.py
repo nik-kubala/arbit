@@ -1151,6 +1151,297 @@ class RelayProxyTest(unittest.TestCase):
             close_quietly(up_peer)
             r.close()
 
+    # -- Phase B transparency & fail-closed regressions ------------------
+    def test_http_transparency_preserves_security_headers_redirects_chunked_and_origin_403(self):
+        """Plain HTTP relay preserves COEP/CORP/COOP/CSP/XFO, 302, chunked, and origin 403."""
+        raw_srv = socket.socket()
+        raw_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        raw_srv.bind(("127.0.0.1", 0))
+        raw_srv.listen(8)
+        srv_port = raw_srv.getsockname()[1]
+        self._cleanup.append(lambda: close_quietly(raw_srv))
+        stop_srv = threading.Event()
+        self._cleanup.append(stop_srv.set)
+
+        body_403 = b"<html><title>Tipsport.sk | Chyba</title></html>"
+        responses = {
+            "/sec-chunked": (
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: text/html; charset=utf-8\r\n"
+                b"Transfer-Encoding: chunked\r\n"
+                b"Cross-Origin-Embedder-Policy: require-corp\r\n"
+                b"Cross-Origin-Resource-Policy: same-origin\r\n"
+                b"Cross-Origin-Opener-Policy: same-origin\r\n"
+                b"Content-Security-Policy: default-src 'self'; frame-ancestors 'self'\r\n"
+                b"X-Frame-Options: SAMEORIGIN\r\n"
+                b"Server: cloudflare\r\n"
+                b"CF-Ray: a6aa2714afc0c273-VIE\r\n"
+                b"Connection: keep-alive, X-Hop-Secret\r\n"
+                b"X-Hop-Secret: must-be-stripped\r\n"
+                b'Proxy-Authenticate: Basic realm="spoof"\r\n'
+                b"\r\n"
+                b"12\r\n<html><title>Fortu\r\n"
+                b"11\r\nna</title></html>\r\n"
+                b"0\r\n\r\n"
+            ),
+            "/redir": (
+                b"HTTP/1.1 302 Found\r\n"
+                b"Location: https://www.ifortuna.sk/stavkovanie\r\n"
+                b"Content-Length: 0\r\n"
+                b"\r\n"
+            ),
+            "/origin-403": (
+                b"HTTP/1.1 403 Forbidden\r\n"
+                b"Server: cloudflare\r\n"
+                b"CF-Ray: a6aa29761d4734c2-VIE\r\n"
+                b"Content-Type: text/html; charset=UTF-8\r\n"
+                b"Cross-Origin-Resource-Policy: same-site\r\n"
+                b"Content-Length: " + str(len(body_403)).encode() + b"\r\n"
+                b"\r\n" + body_403
+            ),
+        }
+
+        def serve_origin():
+            raw_srv.settimeout(0.2)
+            while not stop_srv.is_set():
+                try:
+                    c, _ = raw_srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    return
+                try:
+                    head, _ = Buffered(c).read_until()
+                    start, _ = parse_head(head)
+                    path = start.split(" ")[1] if len(start.split(" ")) > 1 else ""
+                    c.sendall(responses[path])
+                except (OSError, KeyError):
+                    pass
+                finally:
+                    close_quietly(c)
+
+        threading.Thread(target=serve_origin, daemon=True).start()
+
+        proxy = self.mock_proxy()
+        r = self.use_relay(port=proxy.port, user=self.USER, password=self.PASSWORD)
+
+        def fetch_raw(path):
+            req = (
+                f"GET http://127.0.0.1:{srv_port}{path} HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{srv_port}\r\n"
+                f"Proxy-Authorization: {self.CLIENT_BAD}\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("ascii")
+            with socket.create_connection(("127.0.0.1", r.port), timeout=5) as s:
+                s.sendall(req)
+                raw = self.read_raw_until_eof_or_timeout(s, timeout=3)
+            self.assert_no_secrets(raw)
+            head_raw, _, body_raw = raw.partition(b"\r\n\r\n")
+            lines = head_raw.decode("latin-1").split("\r\n")
+            return lines[0], lines[1:], body_raw
+
+        # 1) Chunked 200 with COEP/CORP/COOP/CSP/XFO preserved & hop-by-hop stripped
+        status_line, hdr_lines, chunked_body = fetch_raw("/sec-chunked")
+        self.assertEqual(status_line, "HTTP/1.1 200 OK")
+        for expected_hdr in (
+            "Content-Type: text/html; charset=utf-8",
+            "Cross-Origin-Embedder-Policy: require-corp",
+            "Cross-Origin-Resource-Policy: same-origin",
+            "Cross-Origin-Opener-Policy: same-origin",
+            "Content-Security-Policy: default-src 'self'; frame-ancestors 'self'",
+            "X-Frame-Options: SAMEORIGIN",
+            "Server: cloudflare",
+            "CF-Ray: a6aa2714afc0c273-VIE",
+            "Transfer-Encoding: chunked",
+            "Connection: close",
+        ):
+            self.assertIn(expected_hdr, hdr_lines)
+        lower_names = {h.split(":", 1)[0].strip().lower() for h in hdr_lines}
+        self.assertNotIn("x-hop-secret", lower_names)
+        self.assertNotIn("proxy-authenticate", lower_names)
+        self.assertNotIn("keep-alive", lower_names)
+        self.assertTrue(chunked_body.endswith(b"0\r\n\r\n"))
+        # Dechunk and verify payload integrity
+        pos = 0
+        decoded = bytearray()
+        while True:
+            crlf = chunked_body.index(b"\r\n", pos)
+            sz = int(chunked_body[pos:crlf], 16)
+            pos = crlf + 2
+            if sz == 0:
+                break
+            decoded.extend(chunked_body[pos:pos + sz])
+            pos += sz + 2
+        self.assertEqual(bytes(decoded), b"<html><title>Fortuna</title></html>")
+        self.assertFalse(r.failed.is_set())
+
+        # 2) 302 redirect Location preserved verbatim
+        status_line, hdr_lines, redir_body = fetch_raw("/redir")
+        self.assertEqual(status_line, "HTTP/1.1 302 Found")
+        self.assertIn("Location: https://www.ifortuna.sk/stavkovanie", hdr_lines)
+        self.assertIn("Content-Length: 0", hdr_lines)
+        self.assertEqual(redir_body, b"")
+        self.assertFalse(r.failed.is_set())
+
+        # 3) Origin 403 Forbidden passed through verbatim without setting relay.failed
+        status_line, hdr_lines, got_403 = fetch_raw("/origin-403")
+        self.assertEqual(status_line, "HTTP/1.1 403 Forbidden")
+        self.assertIn("Server: cloudflare", hdr_lines)
+        self.assertIn("CF-Ray: a6aa29761d4734c2-VIE", hdr_lines)
+        self.assertIn("Cross-Origin-Resource-Policy: same-site", hdr_lines)
+        self.assertEqual(got_403, body_403)
+        self.assertFalse(r.failed.is_set())
+
+    def test_connect_tunnel_preserves_coep_corp_csp_403_and_proxy_connect_403_fails_closed(self):
+        """CONNECT splices origin 403/COEP/CORP/CSP verbatim; proxy CONNECT 403 fails closed."""
+        origin_body = b"<html><title>Tipsport.sk | Chyba</title></html>"
+        origin_resp = (
+            b"HTTP/1.1 403 Forbidden\r\n"
+            b"Server: cloudflare\r\n"
+            b"CF-Ray: a6aa29761d4734c2-VIE\r\n"
+            b"Cross-Origin-Embedder-Policy: require-corp\r\n"
+            b"Cross-Origin-Resource-Policy: same-origin\r\n"
+            b"Content-Security-Policy: frame-ancestors 'none'\r\n"
+            b"X-Frame-Options: DENY\r\n"
+            b"Content-Type: text/html; charset=UTF-8\r\n"
+            b"Content-Length: " + str(len(origin_body)).encode() + b"\r\n"
+            b"Connection: close\r\n"
+            b"\r\n" + origin_body
+        )
+
+        # 1) Raw CONNECT tunnel byte-for-byte transparency
+        origin_srv = socket.socket()
+        origin_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        origin_srv.bind(("127.0.0.1", 0))
+        origin_srv.listen(4)
+        origin_port = origin_srv.getsockname()[1]
+        self._cleanup.append(lambda: close_quietly(origin_srv))
+
+        def serve_once(sock, tls_ctx=None):
+            try:
+                c, _ = sock.accept()
+                if tls_ctx is not None:
+                    c = tls_ctx.wrap_socket(c, server_side=True)
+                try:
+                    Buffered(c).read_until()
+                    c.sendall(origin_resp)
+                finally:
+                    close_quietly(c)
+            except (OSError, ssl.SSLError):
+                pass
+
+        t_plain = threading.Thread(target=serve_once, args=(origin_srv,), daemon=True)
+        t_plain.start()
+
+        proxy = self.mock_proxy()
+        r = self.use_relay(port=proxy.port, user=self.USER, password=self.PASSWORD)
+        tun, _reader, rest = self.connect_via_relay(r.port, echo_port=origin_port)
+        try:
+            tun.sendall(b"GET / HTTP/1.1\r\nHost: www.tipsport.sk\r\nConnection: close\r\n\r\n")
+            got = rest + self.read_raw_until_eof_or_timeout(tun, timeout=3)
+        finally:
+            close_quietly(tun)
+        t_plain.join(3)
+        self.assertEqual(got, origin_resp)
+        self.assertFalse(r.failed.is_set())
+        self.assertEqual(
+            proxy.records[-1][1].get("proxy-authorization"),
+            basic(self.USER, self.PASSWORD),
+        )
+
+        # 2) End-to-end TLS inside CONNECT (when openssl is available)
+        if hasattr(ssl, "PROTOCOL_TLS_SERVER") and shutil.which("openssl"):
+            with tempfile.TemporaryDirectory() as td:
+                cert, srv_ctx = self._tls_material(td)
+                tls_srv = socket.socket()
+                tls_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                tls_srv.bind(("127.0.0.1", 0))
+                tls_srv.listen(4)
+                tls_port = tls_srv.getsockname()[1]
+                self._cleanup.append(lambda: close_quietly(tls_srv))
+                t_tls = threading.Thread(
+                    target=serve_once, args=(tls_srv, srv_ctx), daemon=True
+                )
+                t_tls.start()
+
+                tun2, _r2, rest2 = self.connect_via_relay(r.port, echo_port=tls_port)
+                self.assertEqual(rest2, b"")
+                cli_ctx = ssl.create_default_context(cafile=str(cert))
+                tls_tun = cli_ctx.wrap_socket(tun2, server_hostname="127.0.0.1")
+                try:
+                    tls_tun.sendall(
+                        b"GET / HTTP/1.1\r\nHost: www.ifortuna.sk\r\nConnection: close\r\n\r\n"
+                    )
+                    got_tls = self.read_raw_until_eof_or_timeout(tls_tun, timeout=3)
+                finally:
+                    close_quietly(tls_tun)
+                t_tls.join(3)
+                self.assertEqual(got_tls, origin_resp)
+                self.assertFalse(r.failed.is_set())
+
+        # 3) Upstream proxy returning 403 on CONNECT itself MUST fail closed (502 + failed + 0 direct)
+        canary_hits = []
+        canary = socket.socket()
+        canary.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        canary.bind(("127.0.0.1", 0))
+        canary.listen(4)
+        canary_port = canary.getsockname()[1]
+        self._cleanup.append(lambda: close_quietly(canary))
+
+        def watch_canary():
+            canary.settimeout(0.5)
+            try:
+                c, _ = canary.accept()
+                canary_hits.append(True)
+                close_quietly(c)
+            except OSError:
+                pass
+
+        t_canary = threading.Thread(target=watch_canary, daemon=True)
+        t_canary.start()
+
+        deny_proxy = socket.socket()
+        deny_proxy.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        deny_proxy.bind(("127.0.0.1", 0))
+        deny_proxy.listen(4)
+        deny_port = deny_proxy.getsockname()[1]
+        self._cleanup.append(lambda: close_quietly(deny_proxy))
+        secret_marker = b"UPSTREAM-PROXY-403-INTERNAL-DETAIL"
+
+        def serve_deny():
+            try:
+                c, _ = deny_proxy.accept()
+                try:
+                    Buffered(c).read_until()
+                    c.sendall(
+                        b"HTTP/1.1 403 Forbidden\r\n"
+                        b"Content-Type: text/plain\r\n"
+                        b"Content-Length: " + str(len(secret_marker)).encode() + b"\r\n\r\n"
+                        + secret_marker
+                    )
+                finally:
+                    close_quietly(c)
+            except OSError:
+                pass
+
+        t_deny = threading.Thread(target=serve_deny, daemon=True)
+        t_deny.start()
+
+        r_deny = self.use_relay(port=deny_port, user=self.USER, password=self.PASSWORD)
+        with socket.create_connection(("127.0.0.1", r_deny.port), timeout=5) as s:
+            s.sendall(
+                f"CONNECT 127.0.0.1:{canary_port} HTTP/1.1\r\nHost: 127.0.0.1:{canary_port}\r\n\r\n"
+                .encode("ascii")
+            )
+            status, _headers, body, head = self.read_response(s, timeout=3)
+        t_deny.join(3)
+        t_canary.join(1)
+        self.assertEqual(status, 502)
+        self.assertEqual(body, b"Bad Gateway\n")
+        self.assert_no_secrets(head + body, secret_marker)
+        self.assertTrue(r_deny.failed.wait(3))
+        self.assertEqual(canary_hits, [])
+
 
 if __name__ == "__main__":
     unittest.main()

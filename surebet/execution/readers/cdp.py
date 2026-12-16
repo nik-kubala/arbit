@@ -835,12 +835,16 @@ class ReadOnlyCdpPage(ReadOnlyCdpFrame):
         loaded = False
         loading_failed = False
         loading_error_text = ""
+        main_blocked_reason = ""
         dom_ready_at: Optional[float] = None
         redirect_chain: list[dict[str, Any]] = []
         main_status: Optional[int] = None
         main_headers: dict[str, str] = {}
         main_url: str = url
         main_request_id: Optional[str] = None
+        main_request_ids: set[str] = set()
+        subframe_document_request_ids: set[str] = set()
+        subframe_loading_errors: list[str] = []
 
         while time.monotonic() < deadline:
             events = self._client.pump_events(duration=0.1)
@@ -852,29 +856,42 @@ class ReadOnlyCdpPage(ReadOnlyCdpFrame):
                 if method == "Network.requestWillBeSent":
                     rtype = str(params.get("type") or "")
                     ev_fid = str(params.get("frameId") or "")
-                    if rtype == "Document" and (not self._main_frame_id or ev_fid == self._main_frame_id):
-                        main_request_id = str(params.get("requestId") or main_request_id or "")
-                        redir = params.get("redirectResponse")
-                        if isinstance(redir, Mapping):
-                            rh = {
-                                str(k).lower(): str(v)
-                                for k, v in (redir.get("headers") or {}).items()
-                            }
-                            redirect_chain.append(
-                                {
-                                    "url": str(redir.get("url") or ""),
-                                    "status": redir.get("status"),
-                                    "location": rh.get("location", ""),
+                    ev_rid = str(params.get("requestId") or "")
+                    if rtype == "Document":
+                        if self._main_frame_id and ev_fid and ev_fid != self._main_frame_id:
+                            if ev_rid:
+                                subframe_document_request_ids.add(ev_rid)
+                        else:
+                            if ev_rid:
+                                main_request_id = ev_rid
+                                main_request_ids.add(ev_rid)
+                            redir = params.get("redirectResponse")
+                            if isinstance(redir, Mapping):
+                                rh = {
+                                    str(k).lower(): str(v)
+                                    for k, v in (redir.get("headers") or {}).items()
                                 }
-                            )
+                                redirect_chain.append(
+                                    {
+                                        "url": str(redir.get("url") or ""),
+                                        "status": redir.get("status"),
+                                        "location": rh.get("location", ""),
+                                    }
+                                )
                 elif method == "Network.responseReceived":
                     rtype = str(params.get("type") or "")
                     ev_fid = str(params.get("frameId") or "")
                     ev_rid = str(params.get("requestId") or "")
+                    is_subframe_resp = bool(
+                        (ev_rid and ev_rid in subframe_document_request_ids)
+                        or (self._main_frame_id and ev_fid and ev_fid != self._main_frame_id)
+                    )
                     if (
                         rtype == "Document"
+                        and not is_subframe_resp
                         and (
                             (self._main_frame_id and ev_fid == self._main_frame_id)
+                            or (ev_rid and ev_rid in main_request_ids)
                             or (main_request_id and ev_rid == main_request_id)
                             or not self._main_frame_id
                         )
@@ -892,17 +909,26 @@ class ReadOnlyCdpPage(ReadOnlyCdpFrame):
                     rtype = str(params.get("type") or "")
                     ev_rid = str(params.get("requestId") or "")
                     canceled = bool(params.get("canceled", False))
-                    if (
-                        not canceled
-                        and (
-                            (main_request_id and ev_rid == main_request_id)
-                            or rtype == "Document"
+                    err_txt = str(params.get("errorText") or "").strip()
+                    blk_reason = str(params.get("blockedReason") or "").strip()
+                    if not canceled:
+                        is_known_subframe = bool(ev_rid and ev_rid in subframe_document_request_ids)
+                        is_main_doc_failure = (
+                            not is_known_subframe
+                            and (
+                                (bool(main_request_ids) and ev_rid in main_request_ids)
+                                or (not main_request_ids and rtype == "Document")
+                            )
                         )
-                    ):
-                        err_txt = str(params.get("errorText") or "").strip()
-                        if err_txt:
-                            loading_error_text = err_txt
-                        loading_failed = True
+                        if is_main_doc_failure:
+                            loading_error_text = err_txt or blk_reason or "loading_failed"
+                            if blk_reason:
+                                main_blocked_reason = blk_reason
+                            loading_failed = True
+                        elif rtype == "Document" and err_txt:
+                            detail = f"{err_txt}({blk_reason})" if blk_reason else err_txt
+                            if len(subframe_loading_errors) < 10:
+                                subframe_loading_errors.append(detail)
                 elif method == "Page.domContentEventFired":
                     if dom_ready_at is None:
                         dom_ready_at = time.monotonic()
@@ -937,6 +963,8 @@ class ReadOnlyCdpPage(ReadOnlyCdpFrame):
             "redirect_chain": redirect_chain,
             "content_type": main_headers.get("content-type", ""),
             "error_text": nav_error_text or loading_error_text,
+            "blocked_reason": main_blocked_reason,
+            "subframe_loading_errors": subframe_loading_errors,
             "is_subresource": False,
         }
         return self.last_response_meta or {}
@@ -974,12 +1002,28 @@ class ReadOnlyCdpPage(ReadOnlyCdpFrame):
                     except CdpProtocolError:
                         continue
                 if sid:
-                    seen_urls_and_ids.add((tid, turl))
+                    effective_url = ""
+                    try:
+                        doc_res = self._client.send(
+                            "DOM.getDocument",
+                            {"depth": 0, "pierce": False},
+                            session_id=sid,
+                        )
+                        root_node = doc_res.get("root")
+                        if isinstance(root_node, Mapping):
+                            committed_url = str(root_node.get("documentURL") or "").strip()
+                            if committed_url:
+                                effective_url = committed_url
+                    except CdpProtocolError:
+                        effective_url = ""
+                    if not effective_url or effective_url == "about:blank":
+                        continue
+                    seen_urls_and_ids.add((tid, effective_url))
                     result.append(
                         ReadOnlyCdpFrame(
                             self._client,
                             session_id=sid,
-                            url=turl,
+                            url=effective_url,
                             frame_id=tid,
                         )
                     )
@@ -991,6 +1035,9 @@ class ReadOnlyCdpPage(ReadOnlyCdpFrame):
             doc_res = self._send("DOM.getDocument", {"depth": -1, "pierce": True})
             root = doc_res.get("root")
             if isinstance(root, Mapping):
+                nid = root.get("nodeId")
+                if isinstance(nid, int) and nid > 0:
+                    self._cached_doc_node_id = nid
                 self._collect_same_process_iframes(root, result, seen_urls_and_ids)
         except CdpProtocolError:
             pass
@@ -1241,6 +1288,141 @@ def assert_safe_chrome_args(args: Sequence[str]) -> None:
             )
 
 
+def _probe_unix_socket_active(socket_path: str) -> bool:
+    """Return True if ``socket_path`` has an active listener (fail closed on ambiguity)."""
+    af_unix = getattr(socket, "AF_UNIX", None)
+    if af_unix is None:
+        return False
+    sock = socket.socket(af_unix, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(0.3)
+        sock.connect(socket_path)
+        return True
+    except OSError as exc:
+        if exc.errno in (errno.ECONNREFUSED, errno.ENOENT, errno.ENOTSOCK, errno.ENOTDIR):
+            return False
+        if exc.errno in (errno.EACCES, errno.EPERM, errno.EAGAIN, errno.EWOULDBLOCK, errno.EINPROGRESS):
+            return True
+        # Long paths or platform-specific socket errors: treat existing non-dangling target as active (fail closed).
+        return os.path.exists(socket_path)
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+def cleanup_stale_singleton_locks(profile_path: Path | str) -> tuple[str, ...]:
+    """Remove ONLY verified-stale Chromium Singleton* and DevToolsActivePort lock files.
+
+    Fail-closed guarantees:
+    - Refuses path traversal (``..``) and symlinked profile directories.
+    - If ``SingletonLock`` exists, verifies it is a symlink of the form ``<hostname>-<pid>``
+      on the local host whose PID is confirmed dead (``ProcessLookupError``). Any live PID,
+      ``PermissionError``, foreign hostname, or unexpected format raises ``CdpProtocolError``
+      so active Chromium / VNC login sessions are NEVER clobbered.
+    - If ``SingletonSocket`` exists, verifies no active UNIX socket listener responds before
+      unlinking.
+    """
+    p = Path(profile_path)
+    if ".." in p.parts:
+        raise ReadOnlyLockViolationError(f"Refusing path traversal in browser profile path: {p}")
+    try:
+        st_dir = os.lstat(str(p))
+    except FileNotFoundError:
+        return ()
+    if stat.S_ISLNK(st_dir.st_mode):
+        raise ReadOnlyLockViolationError(f"Refusing symlinked browser profile directory: {p}")
+    if not stat.S_ISDIR(st_dir.st_mode):
+        raise ReadOnlyLockViolationError(f"Browser profile path is not a directory: {p}")
+
+    # 1. Inspect SingletonLock without following symlinks.
+    lock_path = p / "SingletonLock"
+    lock_present = False
+    try:
+        st_lock = os.lstat(str(lock_path))
+        lock_present = True
+    except FileNotFoundError:
+        st_lock = None
+
+    if lock_present and st_lock is not None:
+        if not stat.S_ISLNK(st_lock.st_mode):
+            raise CdpProtocolError(
+                f"Refusing to clobber unexpected non-symlink SingletonLock in {p}"
+            )
+        target = os.readlink(str(lock_path))
+        lock_host, sep, pid_str = target.rpartition("-")
+        if not sep or not lock_host or not pid_str.isascii() or not pid_str.isdigit():
+            raise CdpProtocolError(
+                f"Refusing to clobber unrecognized SingletonLock target {target!r} in {p}"
+            )
+        pid = int(pid_str)
+        if pid <= 0:
+            raise CdpProtocolError(f"Refusing to clobber invalid SingletonLock PID {pid} in {p}")
+        local_host = socket.gethostname()
+        if lock_host != local_host:
+            raise CdpProtocolError(
+                f"Profile {p} SingletonLock belongs to foreign host {lock_host!r} "
+                f"(local={local_host!r}); refusing to clobber potentially active session"
+            )
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            pass  # Verified dead PID on this host.
+        except PermissionError:
+            raise CdpProtocolError(
+                f"Profile {p} SingletonLock points to live PID {pid} (EPERM); "
+                "refusing to clobber active session"
+            ) from None
+        else:
+            raise CdpProtocolError(
+                f"Profile {p} SingletonLock points to live Chromium PID {pid}; "
+                "refusing to clobber active session"
+            )
+
+    # 2. Inspect SingletonSocket without clobbering an active UNIX socket listener.
+    sock_path = p / "SingletonSocket"
+    sock_present = False
+    try:
+        st_sock = os.lstat(str(sock_path))
+        sock_present = True
+    except FileNotFoundError:
+        st_sock = None
+
+    if sock_present and st_sock is not None:
+        if stat.S_ISLNK(st_sock.st_mode):
+            raw_target = os.readlink(str(sock_path))
+            probe_target = (
+                raw_target if os.path.isabs(raw_target) else str(p / raw_target)
+            )
+        elif stat.S_ISSOCK(st_sock.st_mode):
+            probe_target = str(sock_path)
+        else:
+            raise CdpProtocolError(
+                f"Refusing to clobber unexpected non-socket SingletonSocket in {p}"
+            )
+        if _probe_unix_socket_active(probe_target):
+            raise CdpProtocolError(
+                f"Profile {p} SingletonSocket has an active Chromium listener; "
+                "refusing to clobber active session"
+            )
+
+    # 3. Safe to remove verified-stale lock artifacts only.
+    removed: list[str] = []
+    for name in ("SingletonLock", "SingletonSocket", "SingletonCookie", "DevToolsActivePort"):
+        item = p / name
+        try:
+            os.lstat(str(item))
+        except FileNotFoundError:
+            continue
+        try:
+            item.unlink()
+            removed.append(name)
+        except FileNotFoundError:
+            continue
+    return tuple(removed)
+
+
 @contextmanager
 def launch_readonly_cdp_browser(
     *,
@@ -1276,19 +1458,18 @@ def launch_readonly_cdp_browser(
         profile_path = Path(temp_profile.name)
     else:
         profile_path = Path(user_data_dir)
+        if ".." in profile_path.parts:
+            raise ReadOnlyLockViolationError(f"Refusing path traversal in user_data_dir: {profile_path}")
+        if profile_path.is_symlink():
+            raise ReadOnlyLockViolationError(f"Refusing symlinked user_data_dir: {profile_path}")
         profile_path.mkdir(parents=True, mode=0o700, exist_ok=True)
     try:
         os.chmod(str(profile_path), 0o700)
     except OSError:
         pass
 
-    # Remove any stale DevToolsActivePort from a previous run before spawning Chromium.
-    stale_active = profile_path / "DevToolsActivePort"
-    try:
-        if stale_active.exists() or stale_active.is_symlink():
-            stale_active.unlink()
-    except OSError:
-        pass
+    # Fail closed if an active session owns the profile; remove only verified-stale locks.
+    cleanup_stale_singleton_locks(profile_path)
 
     cmd: list[str] = [
         binary,
@@ -1298,6 +1479,7 @@ def launch_readonly_cdp_browser(
         "--disable-gpu",
         "--no-first-run",
         "--no-default-browser-check",
+        "--password-store=basic",
         "--disable-extensions",
         "--disable-background-networking",
         "--disable-sync",
@@ -1392,6 +1574,7 @@ __all__ = [
     "assert_cdp_port_allowed",
     "assert_safe_chrome_args",
     "assert_safe_navigation_url",
+    "cleanup_stale_singleton_locks",
     "detect_chrome_binary",
     "launch_readonly_cdp_browser",
 ]

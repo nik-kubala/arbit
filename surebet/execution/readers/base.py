@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import re
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from decimal import Decimal
 from typing import Any, Optional, Protocol, runtime_checkable
 from urllib.parse import urlsplit
@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 from ..storno import canonical_bookmaker
 from .models import (
     AccessGateKind,
+    AccessGateSignals,
     AccessGateVerdict,
     BetslipSelection,
     BetslipSnapshot,
@@ -364,6 +365,7 @@ class BaseReadOnlyReader:
             self._bookmaker,
             response_meta=response_meta,
             observed_at=observed_at,
+            allowed_frame_origins=self._allowed_frame_origins,
         )
         if gate.blocked:
             return None, None, gate
@@ -410,6 +412,7 @@ class BaseReadOnlyReader:
                     url=sanitized_url,
                     header_hints=dict(gate.header_hints),
                     observed_at=observed_at,
+                    signals=gate.signals,
                 ),
             )
         if len(matched) > 1:
@@ -427,6 +430,7 @@ class BaseReadOnlyReader:
                     url=sanitized_url,
                     header_hints=dict(gate.header_hints),
                     observed_at=observed_at,
+                    signals=gate.signals,
                 ),
             )
 
@@ -439,6 +443,22 @@ class BaseReadOnlyReader:
         )
         if frame_gate.blocked:
             return None, matched_origin, frame_gate
+
+        if frame_gate.signals.has_login_input and not gate.signals.has_login_input:
+            gate = AccessGateVerdict.clear(
+                url=gate.url,
+                http_status=gate.http_status,
+                header_hints=dict(gate.header_hints),
+                observed_at=gate.observed_at,
+                signals=AccessGateSignals(
+                    has_login_input=True,
+                    has_captcha=gate.signals.has_captcha,
+                    has_challenge=gate.signals.has_challenge,
+                    has_maintenance=gate.signals.has_maintenance,
+                    has_geo_block=gate.signals.has_geo_block,
+                    login_wall_blocking_content=gate.signals.login_wall_blocking_content,
+                ),
+            )
 
         return target_frame, matched_origin, gate
 
@@ -1257,6 +1277,20 @@ class BaseReadOnlyReader:
         page_url = sanitize_text(_safe_url(page))
         page_title = sanitize_text(_safe_title(page))
         scope, origin, gate = self._resolve_scope(page, response_meta=response_meta, observed_at=now)
+        meta_dict: dict[str, Any] = {
+            "betslip_selector_status": self._spec.betslip_selector_status,
+            "provisional_selector_status": self._spec.provisional_selector_status,
+        }
+        if isinstance(response_meta, Mapping):
+            subframe_errs = response_meta.get("subframe_loading_errors")
+            if isinstance(subframe_errs, Sequence) and not isinstance(subframe_errs, (str, bytes)) and subframe_errs:
+                meta_dict["subframe_loading_errors"] = [
+                    sanitize_text(str(item)) for item in list(subframe_errs)[:10]
+                ]
+            blocked_reason = response_meta.get("blocked_reason")
+            if isinstance(blocked_reason, str) and blocked_reason.strip():
+                meta_dict["blocked_reason"] = sanitize_text(blocked_reason.strip())
+
         if gate.blocked or scope is None:
             return ReadOnlyProbeReport(
                 bookmaker=self._bookmaker,
@@ -1267,10 +1301,7 @@ class BaseReadOnlyReader:
                 frame_origin=origin,
                 page_title=page_title,
                 warnings=(f"blocked:{gate.kind.value}",),
-                metadata={
-                    "betslip_selector_status": self._spec.betslip_selector_status,
-                    "provisional_selector_status": self._spec.provisional_selector_status,
-                },
+                metadata=meta_dict,
             )
 
         betslip = self.inspect_betslip(page, response_meta=response_meta, observed_at=now)
@@ -1307,10 +1338,7 @@ class BaseReadOnlyReader:
             frame_origin=origin,
             page_title=page_title,
             warnings=all_warnings,
-            metadata={
-                "betslip_selector_status": self._spec.betslip_selector_status,
-                "provisional_selector_status": self._spec.provisional_selector_status,
-            },
+            metadata=meta_dict,
         )
 
 

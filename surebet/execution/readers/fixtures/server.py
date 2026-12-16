@@ -228,6 +228,8 @@ class LocalFixtureServer:
     def _route_iframe(self, path: str) -> GateResponseSpec:
         if path == "/sportsbook":
             return self._ok(bookmaker_pages.monacobet_iframe_sportsbook_page())
+        if path == "/blocked-sportsbook":
+            return gate_pages.blocked_child_iframe_response()
         return GateResponseSpec(status=404, headers=(), body="Not found", content_type="text/plain; charset=utf-8")
 
     def _route_main(self, path: str) -> GateResponseSpec:
@@ -248,6 +250,10 @@ class LocalFixtureServer:
             return self._ok(bookmaker_pages.fortuna_dynamic_js_stake_page())
         if path == "/fortuna/multi-ticket-storno":
             return self._ok(bookmaker_pages.fortuna_multi_ticket_storno_page())
+        if path == "/fortuna/blocked-child-iframe":
+            return self._ok(
+                bookmaker_pages.fortuna_with_blocked_child_iframe_page("/gate/blocked-child-frame")
+            )
 
         if path == "/nike/active":
             return self._ok(bookmaker_pages.nike_active_page())
@@ -273,6 +279,20 @@ class LocalFixtureServer:
 
         if path == "/synottip/active":
             return self._ok(bookmaker_pages.synottip_active_page())
+        if path == "/synottip/public-header-login":
+            return self._ok(bookmaker_pages.synottip_public_header_login_page(active_betslip=False))
+        if path == "/synottip/active-header-login":
+            return self._ok(bookmaker_pages.synottip_public_header_login_page(active_betslip=True))
+        if path == "/synottip/topbar-login":
+            return self._ok(bookmaker_pages.synottip_topbar_div_login_page())
+        if path == "/synottip/public-landing-header-login":
+            return self._ok(bookmaker_pages.synottip_public_landing_header_login_no_betslip_page())
+        if path == "/synottip/div-bar-sportsbook-offer":
+            return self._ok(bookmaker_pages.synottip_div_bar_sportsbook_no_betslip_page())
+        if path == "/synottip/header-login-with-captcha":
+            return gate_pages.synottip_header_login_with_captcha_gate()
+        if path == "/synottip/header-login-with-challenge":
+            return gate_pages.synottip_header_login_with_challenge_gate()
 
         if path == "/tipsport/active":
             return self._ok(bookmaker_pages.tipsport_active_page())
@@ -298,6 +318,12 @@ class LocalFixtureServer:
                     omit_iframe=True,
                 )
             )
+        if path == "/monacobet/kurzy-blocked-iframe":
+            return self._ok(
+                bookmaker_pages.monacobet_outer_page(
+                    self.iframe_url("/blocked-sportsbook"),
+                )
+            )
 
         # Fail-closed WAF / CAPTCHA / login / HTTP gates
         if path == "/gate/cloudflare":
@@ -306,10 +332,46 @@ class LocalFixtureServer:
             return gate_pages.turnstile_captcha_gate()
         if path == "/gate/recaptcha":
             return gate_pages.recaptcha_captcha_gate()
-        if path in ("/gate/login-wall", "/login"):
+        if path in ("/gate/login-wall", "/login", "/sk/prihlasenie"):
             return gate_pages.login_wall_gate()
+        if path == "/gate/login-wall-plain":
+            return gate_pages.plain_login_wall_gate()
+        if path == "/gate/login-wall-bare-div":
+            return gate_pages.bare_div_login_wall_gate()
+        if path == "/gate/login-modal-over-content":
+            return gate_pages.login_modal_over_content_gate()
         if path == "/gate/redirect-login":
             return gate_pages.redirect_to_login_gate("/login")
+        if path == "/gate/redirect-prihlasenie":
+            return gate_pages.redirect_to_login_gate("/sk/prihlasenie")
+        if path in ("/gate/maintenance", "/sk/udrzba"):
+            return gate_pages.maintenance_gate(status=200)
+        if path == "/gate/maintenance-503":
+            return gate_pages.maintenance_gate(status=503)
+        if path == "/gate/redirect-maintenance":
+            return gate_pages.redirect_to_login_gate("/sk/udrzba")
+        if path == "/gate/geo-block":
+            return gate_pages.geo_block_gate(status=200)
+        if path == "/gate/451":
+            return gate_pages.geo_block_gate(status=451)
+        if path == "/gate/blocked-child-frame":
+            return gate_pages.blocked_child_iframe_response()
+        if path == "/gate/login-self-certifying":
+            return gate_pages.self_certifying_content_login_wall_gate()
+        if path == "/gate/login-non-aria-modal":
+            return gate_pages.non_aria_modal_login_over_betslip_gate(wrapper_class="modal")
+        if path == "/gate/login-cdk-overlay":
+            return gate_pages.non_aria_modal_login_over_betslip_gate(wrapper_class="cdk-overlay-container")
+        if path == "/gate/login-custom-overlay":
+            return gate_pages.non_aria_modal_login_over_betslip_gate(wrapper_class="custom-gate-box")
+        if path == "/gate/login-copy-no-pw":
+            return gate_pages.login_copy_only_gate(include_header_and_betslip=False)
+        if path == "/gate/login-copy-with-header-betslip":
+            return gate_pages.login_copy_only_gate(include_header_and_betslip=True)
+        if path == "/gate/monacobet-unrelated-iframe-login":
+            return gate_pages.monacobet_unrelated_iframe_login_wall_gate()
+        if path == "/gate/neterror-dom":
+            return gate_pages.neterror_dom_fallback_gate()
         if path == "/gate/429":
             return gate_pages.http_429_rate_limit_gate("60")
         if path == "/gate/407":

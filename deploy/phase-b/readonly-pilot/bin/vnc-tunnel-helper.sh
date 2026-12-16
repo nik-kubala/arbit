@@ -451,16 +451,33 @@ PYEOF
     exit 0
     ;;
   stop)
+    active_probes=""
+    sc_bin="${PHASE_B_RO_SYSTEMCTL_BIN:-systemctl}"
+    if [ -x "$sc_bin" ] || command -v "$sc_bin" >/dev/null 2>&1; then
+      if sc_out="$("$sc_bin" list-units --type=service --state=activating,active,reloading,deactivating --plain --no-legend --no-pager 'surebet-phase-b-ro-probe@*.service' 2>/dev/null)"; then
+        active_probes="$(printf '%s\n' "$sc_out" | awk '$1 ~ /^surebet-phase-b-ro-probe@.*\.service$/ {print $1}')"
+      fi
+    fi
     if [ "$DRY_RUN" = "1" ]; then
-      echo "[DRY-RUN] systemctl stop surebet-phase-b-ro-vnc.service surebet-phase-b-ro-xvfb.service"
-      echo "[DRY-RUN] VNC + Xvfb stopped -> 0 RAM."
+      if [ -n "$active_probes" ]; then
+        echo "[DRY-RUN] Active read-only probe(s) detected: ${active_probes//$'\n'/, }"
+        echo "[DRY-RUN] systemctl stop 'surebet-phase-b-ro-login@*.service' surebet-phase-b-ro-vnc.service (preserving surebet-phase-b-ro-xvfb.service for active probe; StopWhenUnneeded=yes cleans up after probe exits)"
+      else
+        echo "[DRY-RUN] systemctl stop 'surebet-phase-b-ro-login@*.service' surebet-phase-b-ro-vnc.service surebet-phase-b-ro-xvfb.service"
+        echo "[DRY-RUN] Login Chromium + VNC + Xvfb stopped -> 0 RAM."
+      fi
       exit 0
     fi
     if [ "$(id -u)" -ne 0 ]; then
       echo "VNC-RO FAIL-CLOSED: stop (without --dry-run) requires root." >&2
       exit 1
     fi
-    systemctl stop surebet-phase-b-ro-vnc.service surebet-phase-b-ro-xvfb.service
+    if [ -n "$active_probes" ]; then
+      echo "VNC-RO STOP: active read-only probe(s) detected (${active_probes//$'\n'/, }) — stopping login + VNC only (preserving surebet-phase-b-ro-xvfb.service; StopWhenUnneeded=yes cleans up once probe finishes)."
+      "$sc_bin" stop 'surebet-phase-b-ro-login@*.service' surebet-phase-b-ro-vnc.service
+    else
+      "$sc_bin" stop 'surebet-phase-b-ro-login@*.service' surebet-phase-b-ro-vnc.service surebet-phase-b-ro-xvfb.service
+    fi
     exit 0
     ;;
   status)

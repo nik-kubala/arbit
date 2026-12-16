@@ -798,3 +798,143 @@ def monacobet_iframe_sportsbook_page() -> str:
         "</div>"
     )
     return render_document("DualSoft Sportsbook · MonacoBetSK", body)
+
+
+def synottip_public_header_login_page(*, active_betslip: bool = False) -> str:
+    """Public SYNOTtip page with a visible site-header login form (``input[type="password"]``).
+
+    Mirrors real ``https://sport.synottip.sk/`` HTTP 200 public offer + header login bar:
+    must report ``signals.has_login_input=True`` with ``gate.blocked=False`` and cleanly
+    pass into read-only betslip/DOM inspection without tripping a false-positive login wall.
+    """
+    if active_betslip:
+        betslip_inner = (
+            '<div data-test-role="tips__item">'
+            '<div class="event-name">Michalovce - Podbrezová</div>'
+            '<div class="game-name"><span>Zápas</span> <span>Tip: Michalovce</span></div>'
+            '<div class="tip-rate">1,92</div>'
+            "</div>"
+            '<label>Vklad (€): <input type="text" data-test-role="summary__total-stake" value="12"></label>'
+            '<div class="potential-payout betslip-payout" data-test-role="summary__potential-win">'
+            "Možná výhra: 23,04 €</div>"
+        )
+    else:
+        betslip_inner = (
+            '<div data-test-role="tips__empty" class="ticket-empty">'
+            "Váš tiket neobsahuje žiadne tipy."
+            "</div>"
+        )
+
+    body = (
+        '<header class="site-hdr">'
+        "<span>SYNOTtip · Kurzové stávky</span>"
+        '<form id="synottip-header-login" action="/prihlasenie" method="post" '
+        'style="display:flex;gap:6px;align-items:center">'
+        '<input type="text" name="username" placeholder="Meno" autocomplete="username">'
+        '<input type="password" name="password" placeholder="Heslo" autocomplete="current-password">'
+        '<button type="submit" class="btn-submit" data-unsafe-action="synottip-header-login">Prihlásiť</button>'
+        "</form>"
+        "</header>"
+        '<div class="layout-grid">'
+        "<main>"
+        '<section class="panel" data-test-role="offer-list">'
+        "<h2>Najtipovanejšie zápasy · Futbal · Hokej · Tenis</h2>"
+        '<div class="event-row">Slovan Bratislava - Spartak Trnava · 1: 1.85 · 0: 3.40 · 2: 4.10</div>'
+        '<div class="event-row">Michalovce - Podbrezová · 1: 1.92 · 0: 3.30 · 2: 3.90</div>'
+        "</section>"
+        "</main>"
+        '<aside class="panel betslip-panel">'
+        "<h2>Tiket</h2>"
+        '<form id="synottip-betslip-form">'
+        f'<div class="ticket-main-wrapper">{betslip_inner}</div>'
+        '<button type="submit" class="btn-submit" data-test-role="summary__submit" '
+        'data-unsafe-action="synottip-submit">Podať tiket</button>'
+        "</form>"
+        "</aside>"
+        "</div>"
+    )
+    return render_document("SYNOT TIP - Kurzové stávky", body)
+
+
+def synottip_topbar_div_login_page() -> str:
+    """Public SYNOTtip page where the inline login input lives in a non-``<header>`` topbar div."""
+    body = (
+        '<div class="site-topbar top-user-strip">'
+        "<span>SYNOTtip · Verejná ponuka</span>"
+        '<form id="synottip-inline-login" action="/login" method="post">'
+        '<input type="text" name="user" placeholder="Prihlasovacie meno">'
+        '<input type="password" name="pass" placeholder="Heslo">'
+        '<button type="submit" class="btn-submit" data-unsafe-action="synottip-inline-login">Prihlásiť</button>'
+        "</form>"
+        "</div>"
+        '<div class="layout-grid">'
+        "<main>"
+        '<section class="panel">'
+        "<h2>Kurzová ponuka</h2>"
+        "<p>Futbal, hokej, tenis a basketbal — aktuálne prematch kurzy.</p>"
+        "</section>"
+        "</main>"
+        '<aside class="panel betslip-panel">'
+        '<div class="ticket-main-wrapper">'
+        '<div data-test-role="tips__empty" class="ticket-empty">Váš tiket neobsahuje žiadne tipy.</div>'
+        "</div>"
+        "</aside>"
+        "</div>"
+    )
+    return render_document("SYNOT TIP · Kurzová ponuka", body)
+
+
+def synottip_public_landing_header_login_no_betslip_page() -> str:
+    """Public SYNOTtip landing page with header login + sportsbook main content before betslip mounts."""
+    body = (
+        '<header class="site-hdr">'
+        "<span>SYNOTtip · Kurzové stávky</span>"
+        '<form id="synottip-hdr-login" action="/prihlasenie" method="post">'
+        '<input type="text" name="username" placeholder="Meno">'
+        '<input type="password" name="password" placeholder="Heslo">'
+        '<button type="submit" class="btn-submit" data-unsafe-action="synottip-hdr-login">Prihlásiť</button>'
+        "</form>"
+        "</header>"
+        "<main>"
+        '<section class="panel">'
+        "<h2>Kurzové stávky a dnešná ponuka zápasov</h2>"
+        "<p>Vyberte si zo širokej ponuky predzápasových kurzov pre futbal, hokej, tenis, "
+        "basketbal a hádzanú na Slovensku aj vo svete.</p>"
+        "</section>"
+        "</main>"
+    )
+    return render_document("SYNOT TIP · Kurzové stávky", body)
+
+
+def synottip_div_bar_sportsbook_no_betslip_page() -> str:
+    """Public SYNOTtip SPA landing: non-``<header>`` topbar div + sportsbook offer (no betslip yet)."""
+    body = (
+        '<div class="page-header-bar user-strip">'
+        "<span>SYNOT TIP, a.s.</span>"
+        '<input type="text" name="user" placeholder="Meno">'
+        '<input type="password" name="pass" placeholder="Heslo">'
+        '<button type="button" class="btn-submit" data-unsafe-action="synottip-div-login">Prihlásiť</button>'
+        "</div>"
+        "<main>"
+        '<section class="panel">'
+        "<h2>Kurzové stávky · Najtipovanejšie zápasy</h2>"
+        "<p>Futbal, hokej, tenis, basketbal a hádzaná — aktuálna ponuka kurzov na dnešné zápasy "
+        "a prematch tipovanie online.</p>"
+        "</section>"
+        "</main>"
+    )
+    return render_document("SYNOT TIP, a.s. | Kurzové stávky", body)
+
+
+def fortuna_with_blocked_child_iframe_page(blocked_iframe_path: str = "/gate/blocked-child-frame") -> str:
+    """FortunaSK active page embedding a third-party child iframe blocked by X-Frame-Options/CSP.
+
+    Reproduces the ``cdp.py`` child-iframe ``Network.loadingFailed`` ``ERR_BLOCKED_BY_RESPONSE``
+    false-positive where a healthy HTTP 200 main document was aborted by a blocked child iframe.
+    """
+    base_doc = fortuna_active_page()
+    iframe_tag = (
+        f'<iframe id="third-party-blocked-frame" title="Blocked Widget" '
+        f'src="{escape(blocked_iframe_path)}" style="width:1px;height:1px;border:0"></iframe>'
+    )
+    return base_doc.replace("</body>", f"{iframe_tag}</body>", 1)

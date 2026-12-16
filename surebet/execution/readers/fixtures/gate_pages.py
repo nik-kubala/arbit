@@ -211,3 +211,251 @@ def local_iframe_stub(label: str = "offline-stub") -> GateResponseSpec:
         headers=(),
         body=f"<!doctype html><html><body><div>{escape(label)}</div></body></html>",
     )
+
+
+def plain_login_wall_gate(*, bookmaker: str = "Synottip") -> GateResponseSpec:
+    """Genuine login wall WITHOUT ``data-gate="login"`` or login title, blocking content."""
+    body = (
+        f'<main class="gate-box" data-bookmaker="{escape(bookmaker)}">'
+        "<h1>Prihlásenie</h1>"
+        "<p>Zadajte prihlasovacie údaje do účtu.</p>"
+        '<form id="plain-login-form" action="/login" method="post">'
+        '<label>Meno <input type="text" name="username"></label>'
+        '<label>Heslo <input type="password" name="password"></label>'
+        '<button type="submit" class="btn-submit" data-unsafe-action="login-submit">Prihlásiť</button>'
+        "</form>"
+        "</main>"
+    )
+    return GateResponseSpec(
+        status=200,
+        headers=(),
+        body=render_document("SYNOT TIP", body, lang="sk"),
+    )
+
+
+def bare_div_login_wall_gate() -> GateResponseSpec:
+    """Bare ``<div>`` login wall (no ``<main>``, no ``data-gate``) with no sportsbook content."""
+    body = (
+        '<div class="gate-box auth-panel">'
+        "<h1>Účet</h1>"
+        '<form id="bare-login-form">'
+        '<label>Meno <input type="text" name="username"></label>'
+        '<label>Heslo <input type="password" name="password"></label>'
+        '<button type="submit" class="btn-submit" data-unsafe-action="bare-login">Prihlásiť</button>'
+        "</form>"
+        "</div>"
+    )
+    return GateResponseSpec(
+        status=200,
+        headers=(),
+        body=render_document("SYNOT TIP", body, lang="sk"),
+    )
+
+
+def login_modal_over_content_gate() -> GateResponseSpec:
+    """Blocking login modal dialog over background sportsbook content (must fail closed)."""
+    body = (
+        '<div class="ticket-main-wrapper">'
+        '<div data-test-role="tips__empty">Váš tiket neobsahuje žiadne tipy.</div>'
+        "</div>"
+        '<div role="dialog" aria-modal="true" class="gate-box">'
+        "<h2>Pre pokračovanie sa prosím prihláste</h2>"
+        '<form action="/prihlasenie" method="post">'
+        '<input type="text" name="username">'
+        '<input type="password" name="password">'
+        '<button type="submit" class="btn-submit" data-unsafe-action="modal-login">Prihlásiť</button>'
+        "</form>"
+        "</div>"
+    )
+    return GateResponseSpec(
+        status=200,
+        headers=(),
+        body=render_document("SYNOT TIP - Kurzové stávky", body, lang="sk"),
+    )
+
+
+def synottip_header_login_with_captcha_gate() -> GateResponseSpec:
+    """SYNOTtip page with header login input AND Turnstile CAPTCHA (must fail closed)."""
+    body = (
+        '<header class="site-hdr">'
+        "<span>SYNOTtip</span>"
+        '<form action="/prihlasenie"><input type="text"><input type="password"></form>'
+        "</header>"
+        '<main class="gate-box">'
+        "<h1>Overenie bezpečnosti</h1>"
+        '<div class="cf-turnstile" data-sitekey="offline-key">'
+        '<iframe title="Turnstile" src="/stub/challenges.cloudflare.com/turnstile/v0/widget"></iframe>'
+        "</div>"
+        "</main>"
+    )
+    return GateResponseSpec(
+        status=200,
+        headers=(),
+        body=render_document("SYNOT TIP - Overenie", body, lang="sk"),
+    )
+
+
+def synottip_header_login_with_challenge_gate() -> GateResponseSpec:
+    """SYNOTtip page with header login input AND Cloudflare challenge (must fail closed)."""
+    body = (
+        '<header class="site-hdr">'
+        "<span>SYNOTtip</span>"
+        '<form action="/prihlasenie"><input type="text"><input type="password"></form>'
+        "</header>"
+        '<main class="gate-box">'
+        "<h1>Just a moment...</h1>"
+        '<div id="challenge-running" class="cf-browser-verification">'
+        "<p>Checking if the site connection is secure</p>"
+        "</div>"
+        "</main>"
+    )
+    return GateResponseSpec(
+        status=200,
+        headers=(),
+        body=render_document("Just a moment...", body, lang="en"),
+    )
+
+
+def maintenance_gate(*, status: int = 200) -> GateResponseSpec:
+    """Maintenance interstitial page (must fail closed as MAINTENANCE)."""
+    body = (
+        '<main class="gate-box maintenance-page" data-gate="maintenance">'
+        "<h1>Technická údržba</h1>"
+        "<p>Prebieha plánovaná údržba systému. Skúste to prosím neskôr.</p>"
+        "</main>"
+    )
+    return GateResponseSpec(
+        status=status,
+        headers=(),
+        body=render_document("SYNOT TIP - Údržba", body, lang="sk"),
+    )
+
+
+def geo_block_gate(*, status: int = 200) -> GateResponseSpec:
+    """Geo-restriction / jurisdiction block page (must fail closed as GEO_BLOCK)."""
+    body = (
+        '<main class="gate-box geo-block" data-gate="geo-block">'
+        "<h1>Access Restricted</h1>"
+        "<p>This service is not available in your country or restricted jurisdiction.</p>"
+        "</main>"
+    )
+    return GateResponseSpec(
+        status=status,
+        headers=(),
+        body=render_document("Service Unavailable", body, lang="en"),
+    )
+
+
+def blocked_child_iframe_response() -> GateResponseSpec:
+    """Child-frame response rejected by Chromium with ``net::ERR_BLOCKED_BY_RESPONSE``."""
+    return GateResponseSpec(
+        status=200,
+        headers=(
+            ("X-Frame-Options", "DENY"),
+            ("Content-Security-Policy", "frame-ancestors 'none'"),
+            ("Cross-Origin-Resource-Policy", "same-origin"),
+        ),
+        body="<!doctype html><html><body><div>Frame denied</div></body></html>",
+    )
+
+
+def self_certifying_content_login_wall_gate() -> GateResponseSpec:
+    """P1-2(a): Blocking login form inside ``<div class="content">`` mentioning sportsbook words."""
+    body = (
+        '<div class="content sport-container">'
+        "<h1>Účet a kurzová ponuka</h1>"
+        "<p>Zobrazte si všetky predzápasové kurzy, futbal, hokej, tenis, váš tiket a stávky "
+        "po zadaní vašich prihlasovacích údajov do konta.</p>"
+        '<form id="self-cert-login">'
+        '<label>Meno <input type="text" name="username"></label>'
+        '<label>Heslo <input type="password" name="password"></label>'
+        '<button type="submit" class="btn-submit" data-unsafe-action="self-cert-login">Prihlásiť</button>'
+        "</form>"
+        "</div>"
+    )
+    return GateResponseSpec(
+        status=200,
+        headers=(),
+        body=render_document("SYNOT TIP · Kurzové stávky", body, lang="sk"),
+    )
+
+
+def non_aria_modal_login_over_betslip_gate(*, wrapper_class: str = "modal") -> GateResponseSpec:
+    """P1-2(b): Non-ARIA modal/overlay/custom login wall over background Betsys betslip."""
+    body = (
+        '<div class="ticket-main-wrapper">'
+        '<div data-test-role="tips__empty">Váš tiket neobsahuje žiadne tipy.</div>'
+        "</div>"
+        f'<div class="{escape(wrapper_class)} gate-box">'
+        "<h2>Prihlásenie</h2>"
+        '<form id="overlay-login">'
+        '<input type="text" name="username">'
+        '<input type="password" name="password">'
+        '<button type="submit" class="btn-submit" data-unsafe-action="overlay-login">Prihlásiť</button>'
+        "</form>"
+        "</div>"
+    )
+    return GateResponseSpec(
+        status=200,
+        headers=(),
+        body=render_document("SYNOT TIP · Kurzové stávky", body, lang="sk"),
+    )
+
+
+def login_copy_only_gate(*, include_header_and_betslip: bool = False) -> GateResponseSpec:
+    """P1-2(c): Explicit login-wall copy with 0 password inputs OR with header login + betslip."""
+    parts: list[str] = []
+    if include_header_and_betslip:
+        parts.append(
+            '<header class="site-hdr">'
+            "<span>SYNOTtip</span>"
+            '<form><input type="text"><input type="password"></form>'
+            "</header>"
+        )
+        parts.append(
+            '<div class="ticket-main-wrapper">'
+            '<div data-test-role="tips__empty">Váš tiket neobsahuje žiadne tipy.</div>'
+            "</div>"
+        )
+    parts.append(
+        '<section class="panel">'
+        "<h2>Obmedzený prístup</h2>"
+        "<p>Pre pokračovanie sa prosím prihláste do svojho účtu.</p>"
+        "</section>"
+    )
+    return GateResponseSpec(
+        status=200,
+        headers=(),
+        body=render_document("SYNOT TIP · Kurzové stávky", "".join(parts), lang="sk"),
+    )
+
+
+def monacobet_unrelated_iframe_login_wall_gate() -> GateResponseSpec:
+    """P1-2(d): MonacoBetSK page with header login + unrelated ad/cookie iframe (NO DualSoft iframe)."""
+    body = (
+        '<header class="site-hdr">'
+        "<span>MonacoBetSK</span>"
+        '<form><input type="text"><input type="password"></form>'
+        "</header>"
+        '<iframe id="unrelated-ad-frame" title="Cookie Banner" '
+        'src="/stub/ads-widget" style="width:300px;height:120px"></iframe>'
+    )
+    return GateResponseSpec(
+        status=200,
+        headers=(),
+        body=render_document("MonacoBetSK · Kurzy", body, lang="sk"),
+    )
+
+
+def neterror_dom_fallback_gate() -> GateResponseSpec:
+    """P2: Browser neterror DOM markup (``#main-frame-error`` / ``body.neterror``)."""
+    body = (
+        '<div id="main-frame-error" class="interstitial-wrapper">'
+        "<h1>This site can’t be reached</h1>"
+        "</div>"
+    )
+    return GateResponseSpec(
+        status=200,
+        headers=(),
+        body=render_document("Error", body, lang="en"),
+    )

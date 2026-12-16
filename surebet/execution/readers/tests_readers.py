@@ -42,6 +42,7 @@ from surebet.execution.readers import (
     PHASE_B_LIVE_EXECUTION_ENV,
     PHASE_B_READONLY_ONLY_ENV,
     AccessGateKind,
+    AccessGateSignals,
     AccessGateVerdict,
     BetslipSnapshot,
     DualProofRefundObservation,
@@ -70,10 +71,16 @@ from surebet.execution.readers.cdp import (
     ReadOnlyCdpPage,
     _atomic_write_bytes_0600,
     assert_safe_navigation_url,
+    cleanup_stale_singleton_locks,
     launch_readonly_cdp_browser,
 )
 from surebet.execution.readers import cli as readers_cli
-from surebet.execution.readers.cli import _write_private_json, load_and_validate_proxy_route
+from surebet.execution.readers.cli import (
+    PHASE_B_RO_PROFILES_DIR_ENV,
+    _write_private_json,
+    load_and_validate_proxy_route,
+    resolve_profile_dir,
+)
 from surebet.execution.readers.fixtures import (
     DEFAULT_CHROMIUM_ARGS,
     LocalFixtureServer,
@@ -412,6 +419,154 @@ class TestRealChromiumReaders(unittest.TestCase):
         self.assertFalse(storno.online_storno_supported)
         self.assertIn("phone", storno.policy_note.lower())
 
+    def test_synottip_disaggregated_header_login_passes_and_real_blockers_fail_closed(self) -> None:
+        """R20 SYNOTtip disaggregated gate detection: header password passes; real gates fail closed."""
+        # 1. Public SYNOTtip page with header login form + empty betslip passes cleanly.
+        meta_pub = _goto_with_response_meta(self.page, self.server.url("/synottip/public-header-login"))
+        out_pub = self._run_all_readers_and_verify_zero_clicks("Synottip", response_meta=meta_pub)
+        rep_pub: ReadOnlyProbeReport = out_pub["report"]
+        self.assertFalse(rep_pub.gate.blocked)
+        self.assertEqual(rep_pub.gate.kind, AccessGateKind.NONE)
+        self.assertTrue(rep_pub.gate.signals.has_login_input)
+        self.assertFalse(rep_pub.gate.signals.login_wall_blocking_content)
+        self.assertFalse(rep_pub.gate.signals.has_captcha)
+        self.assertFalse(rep_pub.gate.signals.has_challenge)
+        self.assertFalse(rep_pub.gate.signals.has_maintenance)
+        self.assertFalse(rep_pub.gate.signals.has_geo_block)
+        self.assertFalse(rep_pub.gate.signals.has_blocking_signal)
+        self.assertTrue(out_pub["betslip"].is_empty)
+        sanitized_pub = rep_pub.to_sanitized_dict()
+        self.assertTrue(sanitized_pub["gate"]["signals"]["has_login_input"])
+        self.assertFalse(sanitized_pub["gate"]["signals"]["login_wall_blocking_content"])
+
+        # 2. Public SYNOTtip page with header login form + active betslip reads odds & stake cleanly.
+        meta_act = _goto_with_response_meta(self.page, self.server.url("/synottip/active-header-login"))
+        out_act = self._run_all_readers_and_verify_zero_clicks("Synottip", response_meta=meta_act)
+        slip_act: BetslipSnapshot = out_act["betslip"]
+        self.assertFalse(slip_act.gate.blocked)
+        self.assertTrue(slip_act.gate.signals.has_login_input)
+        self.assertFalse(slip_act.gate.signals.login_wall_blocking_content)
+        self.assertFalse(slip_act.is_empty)
+        self.assertEqual(slip_act.selections[0].live_odds, Decimal("1.92"))
+        self.assertEqual(slip_act.current_stake_cents, 1200)
+
+        # 3. Non-<header> topbar login form + public Betsys betslip passes cleanly.
+        meta_top = _goto_with_response_meta(self.page, self.server.url("/synottip/topbar-login"))
+        rep_top = probe_readonly_page("Synottip", self.page, response_meta=meta_top)
+        _assert_zero_unsafe_actions(self, self.page)
+        self.assertFalse(rep_top.gate.blocked)
+        self.assertTrue(rep_top.gate.signals.has_login_input)
+        self.assertFalse(rep_top.gate.signals.login_wall_blocking_content)
+
+        # 4. Public landing pages with header/top-div login + sportsbook main content before betslip mounts.
+        for pub_path in (
+            "/synottip/public-landing-header-login",
+            "/synottip/div-bar-sportsbook-offer",
+        ):
+            with self.subTest(public_landing_path=pub_path):
+                meta_land = _goto_with_response_meta(self.page, self.server.url(pub_path))
+                rep_land = probe_readonly_page("Synottip", self.page, response_meta=meta_land)
+                _assert_zero_unsafe_actions(self, self.page)
+                self.assertFalse(rep_land.gate.blocked, f"{pub_path} should pass read-only")
+                self.assertTrue(rep_land.gate.signals.has_login_input)
+                self.assertFalse(rep_land.gate.signals.login_wall_blocking_content)
+
+        # 5. Genuine login walls, modals, CAPTCHA, challenge, maintenance, geo-block, and 302 redirects MUST fail closed!
+        strict_fail_cases: list[tuple[str, set[AccessGateKind], str]] = [
+            ("/gate/login-wall", {AccessGateKind.LOGIN_REQUIRED}, "login_wall_blocking_content"),
+            ("/gate/login-wall-plain", {AccessGateKind.LOGIN_REQUIRED}, "login_wall_blocking_content"),
+            ("/gate/login-wall-bare-div", {AccessGateKind.LOGIN_REQUIRED}, "login_wall_blocking_content"),
+            ("/gate/login-modal-over-content", {AccessGateKind.LOGIN_REQUIRED}, "login_wall_blocking_content"),
+            ("/synottip/header-login-with-captcha", {AccessGateKind.CAPTCHA}, "has_captcha"),
+            ("/synottip/header-login-with-challenge", {AccessGateKind.CLOUDFLARE_WAF}, "has_challenge"),
+            ("/gate/maintenance", {AccessGateKind.MAINTENANCE}, "has_maintenance"),
+            ("/sk/udrzba", {AccessGateKind.MAINTENANCE}, "has_maintenance"),
+            ("/gate/maintenance-503", {AccessGateKind.MAINTENANCE}, "has_maintenance"),
+            ("/gate/geo-block", {AccessGateKind.GEO_BLOCK}, "has_geo_block"),
+            ("/gate/451", {AccessGateKind.GEO_BLOCK}, "has_geo_block"),
+            ("/gate/redirect-prihlasenie", {AccessGateKind.HTTP_REDIRECT_302}, "login_wall_blocking_content"),
+            ("/gate/redirect-maintenance", {AccessGateKind.HTTP_REDIRECT_302}, "has_maintenance"),
+        ]
+        for path, expected_kinds, expected_signal_flag in strict_fail_cases:
+            with self.subTest(blocker_path=path):
+                bmeta = _goto_with_response_meta(self.page, self.server.url(path))
+                brep = probe_readonly_page("Synottip", self.page, response_meta=bmeta)
+                _assert_zero_unsafe_actions(self, self.page)
+                self.assertTrue(brep.gate.blocked, f"{path} MUST fail closed")
+                self.assertIn(brep.gate.kind, expected_kinds, f"{path}: got {brep.gate.kind}")
+                self.assertTrue(
+                    getattr(brep.gate.signals, expected_signal_flag),
+                    f"{path}: expected signals.{expected_signal_flag}=True, got {brep.gate.signals!r}",
+                )
+                self.assertTrue(brep.gate.signals.has_blocking_signal)
+
+        # Confirm header login + CAPTCHA/challenge reports BOTH has_login_input AND real blocker.
+        for path, blocker_attr in (
+            ("/synottip/header-login-with-captcha", "has_captcha"),
+            ("/synottip/header-login-with-challenge", "has_challenge"),
+        ):
+            with self.subTest(combined_signals_path=path):
+                cmeta = _goto_with_response_meta(self.page, self.server.url(path))
+                crep = probe_readonly_page("Synottip", self.page, response_meta=cmeta)
+                self.assertTrue(crep.gate.blocked)
+                self.assertTrue(crep.gate.signals.has_login_input)
+                self.assertTrue(getattr(crep.gate.signals, blocker_attr))
+
+        # 6. AG-REVIEW P1-2 regressions: all 4 login-wall bypass patterns MUST fail closed!
+        p1_2_cases: list[tuple[str, str, AccessGateKind]] = [
+            # (a) Self-certifying non-<main> login wall mentioning sportsbook keywords inside .content
+            ("/gate/login-self-certifying", "Synottip", AccessGateKind.LOGIN_REQUIRED),
+            # (b) Non-ARIA modal, Angular CDK overlay, and arbitrary custom overlay over background betslip
+            ("/gate/login-non-aria-modal", "Synottip", AccessGateKind.LOGIN_REQUIRED),
+            ("/gate/login-cdk-overlay", "Synottip", AccessGateKind.LOGIN_REQUIRED),
+            ("/gate/login-custom-overlay", "Synottip", AccessGateKind.LOGIN_REQUIRED),
+            # (c) Explicit login-wall body copy with 0 password inputs AND with header login + betslip
+            ("/gate/login-copy-no-pw", "Synottip", AccessGateKind.LOGIN_REQUIRED),
+            ("/gate/login-copy-with-header-betslip", "Synottip", AccessGateKind.LOGIN_REQUIRED),
+            # (d) MonacoBetSK unrelated ad/cookie <iframe> must NOT certify header login as bookmaker DOM
+            ("/gate/monacobet-unrelated-iframe-login", "MonacoBetSK", AccessGateKind.LOGIN_REQUIRED),
+        ]
+        for path, bk, expected_kind in p1_2_cases:
+            with self.subTest(p1_2_bypass=path, bookmaker=bk):
+                rmeta = _goto_with_response_meta(self.page, self.server.url(path))
+                verdict = detect_access_gate(self.page, bk, response_meta=rmeta)
+                _assert_zero_unsafe_actions(self, self.page)
+                self.assertTrue(verdict.blocked, f"P1-2 bypass {path} MUST fail closed: {verdict!r}")
+                self.assertEqual(verdict.kind, expected_kind)
+                self.assertTrue(verdict.signals.login_wall_blocking_content)
+
+        # P2: Browser neterror DOM fallback (#main-frame-error) fails closed as UNEXPECTED_HTML
+        neterr_meta = _goto_with_response_meta(self.page, self.server.url("/gate/neterror-dom"))
+        neterr_verdict = detect_access_gate(self.page, "FortunaSK", response_meta=neterr_meta)
+        self.assertTrue(neterr_verdict.blocked)
+        self.assertEqual(neterr_verdict.kind, AccessGateKind.UNEXPECTED_HTML)
+        self.assertIn("neterror", neterr_verdict.reason)
+
+    def test_tipsport_403_strictly_fails_closed(self) -> None:
+        """TipsportSK HTTP 403 must always fail closed with clean diagnostics."""
+        meta_403 = _goto_with_response_meta(self.page, self.server.url("/gate/403"))
+        rep = probe_readonly_page("TipsportSK", self.page, response_meta=meta_403)
+        _assert_zero_unsafe_actions(self, self.page)
+        self.assertTrue(rep.gate.blocked)
+        self.assertIn(rep.gate.kind, {AccessGateKind.HTTP_403_FORBIDDEN, AccessGateKind.CLOUDFLARE_WAF})
+        self.assertEqual(rep.gate.http_status, 403)
+
+        # Plain non-Cloudflare 403 on TipsportSK main document -> HTTP_403_FORBIDDEN
+        v_plain = detect_access_gate(
+            _DummyReadOnlyPage("https://www.tipsport.sk/", "403 Forbidden"),
+            "TipsportSK",
+            response_meta={
+                "status": 403,
+                "url": "https://www.tipsport.sk/",
+                "headers": {"server": "cloudflare", "cf-ray": "abc123-PRG"},
+                "is_subresource": False,
+            },
+        )
+        self.assertTrue(v_plain.blocked)
+        self.assertEqual(v_plain.kind, AccessGateKind.HTTP_403_FORBIDDEN)
+        self.assertEqual(v_plain.http_status, 403)
+        self.assertEqual(v_plain.header_hints.get("cf-ray"), "abc123-PRG")
+
     # --- 5. TipsportSK ---
     def test_tipsport_opprow_receipt_and_conditional_storno(self) -> None:
         meta = _goto_with_response_meta(self.page, self.server.url("/tipsport/active"))
@@ -532,6 +687,18 @@ class TestRealChromiumReaders(unittest.TestCase):
         )
         self.assertTrue(empty_frame_slip.gate.blocked)
         self.assertEqual(empty_frame_slip.gate.kind, AccessGateKind.FRAME_MISSING)
+        _assert_zero_unsafe_actions(self, self.page)
+
+        # Case 5: Cross-origin sportsbook iframe blocked by X-Frame-Options/CSP -> fail-closed FRAME_MISSING
+        meta_blocked = _goto_with_response_meta(self.page, self.server.url("/monacobet/kurzy-blocked-iframe"))
+        blocked_iframe_rep = probe_readonly_page(
+            "MonacoBetSK",
+            self.page,
+            response_meta=meta_blocked,
+            allowed_frame_origins=(self.server.iframe_origin,),
+        )
+        self.assertTrue(blocked_iframe_rep.gate.blocked)
+        self.assertEqual(blocked_iframe_rep.gate.kind, AccessGateKind.FRAME_MISSING)
         _assert_zero_unsafe_actions(self, self.page)
 
     # --- 8. WAF / CAPTCHA / Login / HTTP Gates (Fail-Closed STOP) ---
@@ -1278,6 +1445,167 @@ class TestZeroDepCdpCliEndToEnd(unittest.TestCase):
                 trap_state = cdp_page.locator("#__unsafe_action_trap_state").get_attribute("data-triggered")
                 self.assertEqual(trap_state, "false")
 
+    def test_cdp_fortuna_blocked_child_iframe_passes_while_main_doc_block_fails_closed(self) -> None:
+        """FortunaSK ERR_BLOCKED_BY_RESPONSE: blocked child iframe must not abort healthy main doc."""
+        chrome_bin = resolve_chromium_binary()
+        if not chrome_bin:
+            self.skipTest("No local Chrome/Chromium binary found for Fortuna blocked-iframe CDP test")
+
+        with LocalFixtureServer() as srv:
+            with launch_readonly_cdp_browser(
+                chrome_bin=chrome_bin,
+                cdp_port=_pick_free_localhost_port(),
+                extra_args=DEFAULT_CHROMIUM_ARGS,
+                timeout_ms=20000,
+            ) as cdp_page:
+                meta = cdp_page.goto(srv.url("/fortuna/blocked-child-iframe"), timeout_ms=15000)
+                self.assertEqual(meta.get("status"), 200)
+                self.assertEqual(meta.get("error_text"), "")
+                report = probe_readonly_page("FortunaSK", cdp_page, response_meta=meta)
+                self.assertFalse(
+                    report.gate.blocked,
+                    f"Blocked child iframe must NOT trip main-document gate: {report.gate!r}",
+                )
+                assert report.betslip is not None
+                self.assertFalse(report.betslip.is_empty)
+                self.assertEqual(report.betslip.current_stake_cents, 1000)
+                self.assertEqual(report.betslip.selections[0].live_odds, Decimal("2.15"))
+                trap_state = cdp_page.locator("#__unsafe_action_trap_state").get_attribute("data-triggered")
+                self.assertEqual(trap_state, "false")
+
+    def test_cdp_monacobet_blocked_oopif_resolves_chrome_error_and_fails_closed(self) -> None:
+        """Blocked MonacoBet OOPIF must resolve committed documentURL (chrome-error://) -> FRAME_MISSING."""
+        chrome_bin = resolve_chromium_binary()
+        if not chrome_bin:
+            self.skipTest("No local Chrome/Chromium binary found for MonacoBet blocked-OOPIF CDP test")
+
+        with LocalFixtureServer() as srv:
+            with launch_readonly_cdp_browser(
+                chrome_bin=chrome_bin,
+                cdp_port=_pick_free_localhost_port(),
+                extra_args=DEFAULT_CHROMIUM_ARGS,
+                timeout_ms=20000,
+            ) as cdp_page:
+                meta = cdp_page.goto(srv.url("/monacobet/kurzy-blocked-iframe"), timeout_ms=15000)
+                self.assertEqual(meta.get("status"), 200)
+                self.assertEqual(meta.get("error_text"), "")
+                child_urls = [f.url for f in cdp_page.frames if f is not cdp_page]
+                self.assertNotIn(srv.iframe_url("/blocked-sportsbook"), child_urls)
+                report = probe_readonly_page(
+                    "MonacoBetSK",
+                    cdp_page,
+                    response_meta=meta,
+                    allowed_frame_origins=(srv.iframe_origin,),
+                )
+                self.assertTrue(report.gate.blocked)
+                self.assertEqual(report.gate.kind, AccessGateKind.FRAME_MISSING)
+                self.assertIsNone(report.betslip)
+                trap_state = cdp_page.locator("#__unsafe_action_trap_state").get_attribute("data-triggered")
+                self.assertEqual(trap_state, "false")
+
+    def test_cli_synottip_header_login_and_persistent_tipsport_profile_reuse_via_cdp(self) -> None:
+        """Zero-dep CDP CLI: SYNOTtip header login passes + persistent TipsportSK profile reuse."""
+        chrome_bin = resolve_chromium_binary()
+        if not chrome_bin:
+            self.skipTest("No local Chrome/Chromium binary found for CDP CLI profile test")
+
+        with LocalFixtureServer() as srv, tempfile.TemporaryDirectory(prefix="phaseb_r20_cli_") as tmp_dir:
+            tmp = Path(tmp_dir)
+            profiles_root = tmp / "profiles"
+            base_env = os.environ.copy()
+            base_env[PHASE_B_LIVE_EXECUTION_ENV] = "0"
+            base_env[PHASE_B_READONLY_ONLY_ENV] = "1"
+            base_env["PYTHONDONTWRITEBYTECODE"] = "1"
+
+            # 1. SYNOTtip public page with header login passes via CDP CLI with disaggregated signals.
+            syn_report_path = tmp / "synottip-header-login.json"
+            syn_res = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    "-m",
+                    "surebet.execution.readers.cli",
+                    "--backend",
+                    "cdp",
+                    "--cdp-port",
+                    str(_pick_free_localhost_port()),
+                    "--offline-fixture",
+                    "--bookmaker",
+                    "synottip",
+                    "--profiles-root",
+                    str(profiles_root),
+                    "--url",
+                    srv.url("/synottip/active-header-login"),
+                    "--chrome-bin",
+                    chrome_bin,
+                    "--report-out",
+                    str(syn_report_path),
+                ],
+                cwd=str(REPO_ROOT),
+                env=base_env,
+                capture_output=True,
+                text=True,
+                timeout=45,
+            )
+            self.assertEqual(
+                syn_res.returncode,
+                0,
+                f"SYNOTtip CDP CLI failed: stdout={syn_res.stdout!r} stderr={syn_res.stderr!r}",
+            )
+            syn_payload = json.loads(syn_report_path.read_text(encoding="utf-8"))
+            self.assertEqual(syn_payload["bookmaker"], "Synottip")
+            self.assertFalse(syn_payload["gate"]["blocked"])
+            self.assertTrue(syn_payload["gate"]["signals"]["has_login_input"])
+            self.assertFalse(syn_payload["gate"]["signals"]["login_wall_blocking_content"])
+            self.assertEqual(syn_payload["betslip"]["current_stake_cents"], 1200)
+            syn_profile = profiles_root / "Synottip"
+            self.assertTrue(syn_profile.is_dir())
+            self.assertEqual(stat.S_IMODE(syn_profile.stat().st_mode) & 0o077, 0)
+
+            # 2. Persistent TipsportSK profile created via --profiles-root and reused across 2 runs.
+            tp_profile = profiles_root / "TipsportSK"
+            for run_idx in (1, 2):
+                tp_report = tmp / f"tipsport-run-{run_idx}.json"
+                tp_res = subprocess.run(
+                    [
+                        sys.executable,
+                        "-B",
+                        "-m",
+                        "surebet.execution.readers.cli",
+                        "--backend",
+                        "cdp",
+                        "--cdp-port",
+                        str(_pick_free_localhost_port()),
+                        "--offline-fixture",
+                        "--bookmaker",
+                        "tipsport",
+                        "--profiles-root",
+                        str(profiles_root),
+                        "--url",
+                        srv.url("/tipsport/active"),
+                        "--chrome-bin",
+                        chrome_bin,
+                        "--report-out",
+                        str(tp_report),
+                    ],
+                    cwd=str(REPO_ROOT),
+                    env=base_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=45,
+                )
+                self.assertEqual(
+                    tp_res.returncode,
+                    0,
+                    f"Tipsport persistent profile run {run_idx} failed: stderr={tp_res.stderr!r}",
+                )
+                tp_payload = json.loads(tp_report.read_text(encoding="utf-8"))
+                self.assertEqual(tp_payload["bookmaker"], "TipsportSK")
+                self.assertFalse(tp_payload["gate"]["blocked"])
+                self.assertEqual(tp_payload["betslip"]["current_stake_cents"], 1000)
+            self.assertTrue(tp_profile.is_dir())
+            self.assertEqual(stat.S_IMODE(tp_profile.stat().st_mode) & 0o077, 0)
+
     def test_cli_fails_closed_when_upstream_proxy_returns_407(self) -> None:
         """P1 #2: cli.py + prefill_proxy relay MUST fail closed on upstream 407 (never rc=0/is_empty)."""
         chrome_bin = resolve_chromium_binary()
@@ -1979,6 +2307,461 @@ class TestP1P2RegressionHardening(unittest.TestCase):
                         env=safe_env,
                     )
                 self.assertEqual(rc_ok, 0)
+
+    def test_cdp_goto_event_attribution_subframe_vs_main_document_err_blocked_by_response(self) -> None:
+        """Unit CDP event-replay: child-iframe ERR_BLOCKED_BY_RESPONSE ignored; main-doc fails closed."""
+
+        class _ScriptedCdpClient:
+            def __init__(self, batches: list[list[dict[str, Any]]], committed_url: str) -> None:
+                self._batches = list(batches)
+                self._committed_url = committed_url
+
+            def drain_events(self) -> list[dict[str, Any]]:
+                return []
+
+            def send(
+                self,
+                method: str,
+                params: Any = None,
+                *,
+                session_id: Any = None,
+                timeout: Any = None,
+            ) -> dict[str, Any]:
+                del params, session_id, timeout
+                if method == "Page.navigate":
+                    return {"frameId": "MAIN_FRAME", "loaderId": "LOADER_1"}
+                if method == "Page.getFrameTree":
+                    return {"frameTree": {"frame": {"id": "MAIN_FRAME", "url": self._committed_url}}}
+                return {}
+
+            def pump_events(self, *, duration: float = 0.1) -> list[dict[str, Any]]:
+                del duration
+                return self._batches.pop(0) if self._batches else []
+
+        def _make_page(batches: list[list[dict[str, Any]]], committed_url: str) -> ReadOnlyCdpPage:
+            pg = object.__new__(ReadOnlyCdpPage)
+            pg._client = _ScriptedCdpClient(batches, committed_url)  # type: ignore[assignment]
+            pg._session_id = "sess-1"
+            pg._url = "about:blank"
+            pg._frame_id = "MAIN_FRAME"
+            pg._fixed_root_node_id = None
+            pg._cached_doc_node_id = None
+            pg._target_id = "t1"
+            pg._oopif_sessions = {}
+            pg._last_response_meta = None
+            pg._main_frame_id = "MAIN_FRAME"
+            return pg
+
+        # 1. Main document returns 200; child iframe fails with ERR_BLOCKED_BY_RESPONSE -> MUST NOT fail!
+        subframe_batches = [
+            [
+                {
+                    "sessionId": "sess-1",
+                    "method": "Network.requestWillBeSent",
+                    "params": {"type": "Document", "frameId": "MAIN_FRAME", "requestId": "REQ_MAIN"},
+                },
+                {
+                    "sessionId": "sess-1",
+                    "method": "Network.responseReceived",
+                    "params": {
+                        "type": "Document",
+                        "frameId": "MAIN_FRAME",
+                        "requestId": "REQ_MAIN",
+                        "response": {
+                            "status": 200,
+                            "url": "https://www.ifortuna.sk/",
+                            "headers": {"content-type": "text/html; charset=utf-8"},
+                        },
+                    },
+                },
+                {
+                    "sessionId": "sess-1",
+                    "method": "Network.requestWillBeSent",
+                    "params": {"type": "Document", "frameId": "CHILD_FRAME_99", "requestId": "REQ_CHILD"},
+                },
+                {
+                    "sessionId": "sess-1",
+                    "method": "Network.loadingFailed",
+                    "params": {
+                        "type": "Document",
+                        "requestId": "REQ_CHILD",
+                        "errorText": "net::ERR_BLOCKED_BY_RESPONSE",
+                        "blockedReason": "corp-not-same-origin",
+                        "canceled": False,
+                    },
+                },
+                {"sessionId": "sess-1", "method": "Page.loadEventFired", "params": {}},
+            ]
+        ]
+        pg_ok = _make_page(subframe_batches, "https://www.ifortuna.sk/")
+        meta_ok = pg_ok.goto("https://www.ifortuna.sk/", timeout_ms=5000)
+        self.assertEqual(meta_ok["status"], 200)
+        self.assertEqual(meta_ok["error_text"], "")
+        self.assertIn("net::ERR_BLOCKED_BY_RESPONSE(corp-not-same-origin)", meta_ok["subframe_loading_errors"])
+        verdict_ok = detect_access_gate(_DummyReadOnlyPage("https://www.ifortuna.sk/", "Fortuna"), "FortunaSK", meta_ok)
+        self.assertFalse(verdict_ok.blocked)
+
+        # 2. Main document ITSELF fails with ERR_BLOCKED_BY_RESPONSE -> MUST fail closed!
+        main_fail_batches = [
+            [
+                {
+                    "sessionId": "sess-1",
+                    "method": "Network.requestWillBeSent",
+                    "params": {"type": "Document", "frameId": "MAIN_FRAME", "requestId": "REQ_MAIN"},
+                },
+                {
+                    "sessionId": "sess-1",
+                    "method": "Network.loadingFailed",
+                    "params": {
+                        "type": "Document",
+                        "requestId": "REQ_MAIN",
+                        "errorText": "net::ERR_BLOCKED_BY_RESPONSE",
+                        "blockedReason": "corp-not-same-origin",
+                        "canceled": False,
+                    },
+                },
+            ]
+        ]
+        pg_fail = _make_page(main_fail_batches, "chrome-error://chromewebdata/")
+        meta_fail = pg_fail.goto("https://www.ifortuna.sk/", timeout_ms=5000)
+        self.assertEqual(meta_fail["error_text"], "net::ERR_BLOCKED_BY_RESPONSE")
+        self.assertEqual(meta_fail["blocked_reason"], "corp-not-same-origin")
+        verdict_fail = detect_access_gate(
+            _DummyReadOnlyPage("https://www.ifortuna.sk/", "Fortuna"), "FortunaSK", meta_fail
+        )
+        self.assertTrue(verdict_fail.blocked)
+        self.assertEqual(verdict_fail.kind, AccessGateKind.UNEXPECTED_HTML)
+        self.assertIn("ERR_BLOCKED_BY_RESPONSE", verdict_fail.reason)
+
+        # 3. Main-doc Network.loadingFailed with empty errorText/blockedReason -> fallback "loading_failed" (P2)
+        empty_err_batches = [
+            [
+                {
+                    "sessionId": "sess-1",
+                    "method": "Network.requestWillBeSent",
+                    "params": {"type": "Document", "frameId": "MAIN_FRAME", "requestId": "REQ_MAIN"},
+                },
+                {
+                    "sessionId": "sess-1",
+                    "method": "Network.loadingFailed",
+                    "params": {
+                        "type": "Document",
+                        "requestId": "REQ_MAIN",
+                        "errorText": "",
+                        "blockedReason": "",
+                        "canceled": False,
+                    },
+                },
+            ]
+        ]
+        pg_empty_err = _make_page(empty_err_batches, "https://www.ifortuna.sk/")
+        meta_empty_err = pg_empty_err.goto("https://www.ifortuna.sk/", timeout_ms=5000)
+        self.assertEqual(meta_empty_err["error_text"], "loading_failed")
+        verdict_empty_err = detect_access_gate(
+            _DummyReadOnlyPage("https://www.ifortuna.sk/", "Fortuna"), "FortunaSK", meta_empty_err
+        )
+        self.assertTrue(verdict_empty_err.blocked)
+        self.assertEqual(verdict_empty_err.kind, AccessGateKind.UNEXPECTED_HTML)
+
+    def test_waf_p2_auth_sso_oauth_paths_and_error_offline_redirects_fail_closed(self) -> None:
+        """P2: /auth, /sso, /oauth paths and error/offline redirects fail closed."""
+        for auth_url in (
+            "https://sport.synottip.sk/auth",
+            "https://sport.synottip.sk/sk/sso",
+            "https://sport.synottip.sk/oauth?client_id=1",
+        ):
+            with self.subTest(auth_url=auth_url):
+                v = detect_access_gate(
+                    _DummyReadOnlyPage(auth_url, "SYNOT TIP"),
+                    "Synottip",
+                    response_meta={"status": 200, "url": auth_url, "headers": {}},
+                )
+                self.assertTrue(v.blocked)
+                self.assertEqual(v.kind, AccessGateKind.LOGIN_REQUIRED)
+                self.assertTrue(v.signals.login_wall_blocking_content)
+
+        for redir_target, expect_maint in (
+            ("https://sport.synottip.sk/error", False),
+            ("https://sport.synottip.sk/sk/chyba", False),
+            ("https://error.synottip.sk/", False),
+            ("https://offline.synottip.sk/", True),
+        ):
+            with self.subTest(redir_target=redir_target):
+                v_r = detect_access_gate(
+                    _DummyReadOnlyPage(redir_target, "SYNOT TIP"),
+                    "Synottip",
+                    response_meta={
+                        "status": 200,
+                        "url": redir_target,
+                        "headers": {},
+                        "redirect_chain": [
+                            {"url": "https://sport.synottip.sk/", "status": 302, "location": redir_target}
+                        ],
+                    },
+                )
+                self.assertTrue(v_r.blocked)
+                self.assertEqual(v_r.kind, AccessGateKind.HTTP_REDIRECT_302)
+                if expect_maint:
+                    self.assertTrue(v_r.signals.has_maintenance)
+
+    def test_cdp_oopif_frames_uses_committed_document_url_over_target_src_url(self) -> None:
+        """P1-1: OOPIF frames must never fall back to untrusted Target.getTargets URL on chrome-error/empty/missing root."""
+
+        def _make_oopif_page(oopif_doc_response: Any) -> ReadOnlyCdpPage:
+            class _MockOopifClient:
+                def send(
+                    self,
+                    method: str,
+                    params: Any = None,
+                    *,
+                    session_id: Any = None,
+                    timeout: Any = None,
+                ) -> dict[str, Any]:
+                    del timeout
+                    if method == "Target.getTargets":
+                        return {
+                            "targetInfos": [
+                                {
+                                    "targetId": "oopif-1",
+                                    "type": "iframe",
+                                    "url": "https://ibet-monaco.dualsoft.bet/sportsbook",
+                                }
+                            ]
+                        }
+                    if method == "Target.attachToTarget":
+                        return {"sessionId": "oopif-sess-1"}
+                    if method in ("DOM.enable", "CSS.enable"):
+                        return {}
+                    if method == "DOM.getDocument":
+                        if session_id == "oopif-sess-1":
+                            assert isinstance(params, dict) and params.get("depth") == 0
+                            if isinstance(oopif_doc_response, Exception):
+                                raise oopif_doc_response
+                            return oopif_doc_response
+                        return {
+                            "root": {
+                                "nodeId": 1,
+                                "documentURL": "https://kurzy.monacobet.sk/kurzy",
+                                "children": [],
+                            }
+                        }
+                    return {}
+
+            pg = object.__new__(ReadOnlyCdpPage)
+            pg._client = _MockOopifClient()  # type: ignore[assignment]
+            pg._session_id = "main-sess"
+            pg._url = "https://kurzy.monacobet.sk/kurzy"
+            pg._frame_id = "MAIN_FRAME"
+            pg._fixed_root_node_id = None
+            pg._cached_doc_node_id = None
+            pg._target_id = "main-t1"
+            pg._oopif_sessions = {}
+            pg._last_response_meta = None
+            pg._main_frame_id = "MAIN_FRAME"
+            return pg
+
+        # Case 1: Committed documentURL is chrome-error:// -> FRAME_MISSING
+        pg_err = _make_oopif_page({"root": {"nodeId": 1, "documentURL": "chrome-error://chromewebdata/"}})
+        frames_err = pg_err.frames
+        self.assertEqual(len(frames_err), 2)
+        self.assertEqual(frames_err[1].url, "chrome-error://chromewebdata/")
+        rep_err = probe_readonly_page(
+            "MonacoBetSK",
+            pg_err,
+            response_meta={"status": 200, "url": "https://kurzy.monacobet.sk/kurzy", "headers": {}},
+        )
+        self.assertTrue(rep_err.gate.blocked)
+        self.assertEqual(rep_err.gate.kind, AccessGateKind.FRAME_MISSING)
+
+        # Case 2 (P1-1): Empty documentURL="" -> MUST fail closed (never fall back to untrusted Target URL)
+        for label, bad_resp in (
+            ("empty_document_url", {"root": {"nodeId": 1, "documentURL": ""}}),
+            ("missing_document_url", {"root": {"nodeId": 1}}),
+            ("root_none", {"root": None}),
+            ("empty_dict", {}),
+            ("cdp_error", CdpProtocolError("detached")),
+        ):
+            with self.subTest(oopif_fail_closed=label):
+                pg_bad = _make_oopif_page(bad_resp)
+                self.assertEqual(len(pg_bad.frames), 1, f"{label} must skip unconfirmed OOPIF")
+                rep_bad = probe_readonly_page(
+                    "MonacoBetSK",
+                    pg_bad,
+                    response_meta={"status": 200, "url": "https://kurzy.monacobet.sk/kurzy", "headers": {}},
+                )
+                self.assertTrue(rep_bad.gate.blocked)
+                self.assertEqual(rep_bad.gate.kind, AccessGateKind.FRAME_MISSING)
+
+    def test_persistent_profile_resolution_and_stale_singleton_lock_hygiene(self) -> None:
+        """Canonical profile resolution, traversal/symlink guards, and fail-closed SingletonLock cleanup."""
+        with tempfile.TemporaryDirectory(prefix="phaseb_profile_hygiene_") as tmp_dir:
+            tmp = Path(tmp_dir)
+            root = tmp / "profiles"
+            root.mkdir(mode=0o700)
+
+            # 1. Canonical bookmaker resolution across aliases
+            self.assertEqual(
+                resolve_profile_dir("tipsport", profiles_root=str(root)),
+                root / "TipsportSK",
+            )
+            self.assertEqual(
+                resolve_profile_dir("synottip", profiles_root=str(root)),
+                root / "Synottip",
+            )
+            # Explicit --user-data-dir overrides --profiles-root
+            explicit = tmp / "custom-dir"
+            self.assertEqual(
+                resolve_profile_dir("TipsportSK", user_data_dir=str(explicit), profiles_root=str(root)),
+                explicit,
+            )
+
+            # 2. Reject path traversal, unknown bookmakers, and symlinked profile root/target
+            with self.assertRaises(ReadOnlyLockViolationError):
+                resolve_profile_dir("TipsportSK", user_data_dir=str(tmp / ".." / "escape"))
+            with self.assertRaises(ReadOnlyLockViolationError):
+                resolve_profile_dir("TipsportSK", profiles_root=str(tmp / ".." / "escape"))
+            with self.assertRaises(ValueError):
+                resolve_profile_dir("UnknownBook", profiles_root=str(root))
+
+            real_dir = tmp / "real-target"
+            real_dir.mkdir(mode=0o700)
+            sym_root = tmp / "sym-root"
+            os.symlink(real_dir, sym_root)
+            with self.assertRaises(ReadOnlyLockViolationError):
+                resolve_profile_dir("TipsportSK", profiles_root=str(sym_root))
+            sym_profile = root / "FortunaSK"
+            os.symlink(real_dir, sym_profile)
+            with self.assertRaises(ReadOnlyLockViolationError):
+                resolve_profile_dir("FortunaSK", profiles_root=str(root))
+
+            # 3. Stale SingletonLock (dead local PID) + dangling SingletonSocket + Cookie + DevToolsActivePort -> cleaned
+            prof = root / "TipsportSK"
+            prof.mkdir(mode=0o700)
+            local_host = socket.gethostname()
+            # Spawn and reap a short-lived child to get a guaranteed-dead PID on this host.
+            dead_proc = subprocess.Popen([sys.executable, "-c", "pass"])
+            dead_pid = dead_proc.pid
+            dead_proc.wait(timeout=5)
+
+            os.symlink(f"{local_host}-{dead_pid}", prof / "SingletonLock")
+            os.symlink(str(tmp / "nonexistent-chrome-sock"), prof / "SingletonSocket")
+            os.symlink("1234567890", prof / "SingletonCookie")
+            (prof / "DevToolsActivePort").write_text("9299\n/devtools/browser/stale\n", encoding="utf-8")
+
+            removed = cleanup_stale_singleton_locks(prof)
+            self.assertEqual(
+                set(removed),
+                {"SingletonLock", "SingletonSocket", "SingletonCookie", "DevToolsActivePort"},
+            )
+            for fname in ("SingletonLock", "SingletonSocket", "SingletonCookie", "DevToolsActivePort"):
+                self.assertFalse((prof / fname).exists() or (prof / fname).is_symlink())
+
+            # 4. Live local PID -> MUST fail closed and NOT remove SingletonLock
+            os.symlink(f"{local_host}-{os.getpid()}", prof / "SingletonLock")
+            with self.assertRaises(CdpProtocolError):
+                cleanup_stale_singleton_locks(prof)
+            self.assertTrue((prof / "SingletonLock").is_symlink())
+            (prof / "SingletonLock").unlink()
+
+            # 5. Foreign hostname -> MUST fail closed and NOT remove SingletonLock
+            os.symlink(f"foreign-host-invalid-{dead_pid}", prof / "SingletonLock")
+            with self.assertRaises(CdpProtocolError):
+                cleanup_stale_singleton_locks(prof)
+            self.assertTrue((prof / "SingletonLock").is_symlink())
+            (prof / "SingletonLock").unlink()
+
+            # 6. Non-symlink SingletonLock -> MUST fail closed
+            (prof / "SingletonLock").write_text("unexpected", encoding="utf-8")
+            with self.assertRaises(CdpProtocolError):
+                cleanup_stale_singleton_locks(prof)
+            (prof / "SingletonLock").unlink()
+
+            # 7. Active listening AF_UNIX SingletonSocket -> MUST fail closed
+            af_unix = getattr(socket, "AF_UNIX", None)
+            if af_unix is not None:
+                # Use short path under /tmp to stay well below macOS 104-byte sun_path limit.
+                short_sock_dir = Path(tempfile.mkdtemp(prefix="pb_sk_", dir="/tmp"))
+                sock_file = short_sock_dir / "s.sock"
+                srv_sock = socket.socket(af_unix, socket.SOCK_STREAM)
+                try:
+                    srv_sock.bind(str(sock_file))
+                    srv_sock.listen(1)
+                    os.symlink(str(sock_file), prof / "SingletonSocket")
+                    with self.assertRaises(CdpProtocolError):
+                        cleanup_stale_singleton_locks(prof)
+                    self.assertTrue((prof / "SingletonSocket").is_symlink())
+                finally:
+                    srv_sock.close()
+                    if (prof / "SingletonSocket").is_symlink():
+                        (prof / "SingletonSocket").unlink()
+                    if sock_file.exists():
+                        sock_file.unlink()
+                    short_sock_dir.rmdir()
+
+            # 8. CLI dry-run-preflight honors PHASE_B_RO_PROFILES_DIR in non-offline mode,
+            #    and ignores it in --offline-fixture mode.
+            with LocalMock407ProxyServer() as local_proxy:
+                pcfg = tmp / "proxy.json"
+                pcfg.write_text(
+                    json.dumps(
+                        {
+                            "TipsportSK": {
+                                "mode": "proxy",
+                                "type": "http",
+                                "host": "127.0.0.1",
+                                "port": local_proxy.port,
+                                "username": "u1",
+                                "password": "p1",
+                            }
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                os.chmod(pcfg, 0o600)
+                env_with_profiles = {
+                    PHASE_B_LIVE_EXECUTION_ENV: "0",
+                    PHASE_B_READONLY_ONLY_ENV: "1",
+                    "SUREBET_PHASE_B_ALLOW_DIRECT": "0",
+                    "PREFILL_PROXY_FAIL_CLOSED": "1",
+                    PHASE_B_RO_PROFILES_DIR_ENV: str(root),
+                }
+                out_buf = io.StringIO()
+                err_buf = io.StringIO()
+                with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                    rc = readers_cli.main(
+                        [
+                            "--bookmaker",
+                            "tipsport",
+                            "--proxy-config",
+                            str(pcfg),
+                            "--allow-loopback-proxy-for-test",
+                            "--dry-run-preflight",
+                        ],
+                        env=env_with_profiles,
+                    )
+                self.assertEqual(rc, 0, f"stderr={err_buf.getvalue()!r}")
+                pref = json.loads(out_buf.getvalue())
+                self.assertEqual(pref["profile_mode"], "persistent")
+                self.assertEqual(pref["user_data_dir"], str(root / "TipsportSK"))
+
+                # Offline fixture mode ignores PHASE_B_RO_PROFILES_DIR unless --profiles-root is explicit
+                out_off = io.StringIO()
+                with contextlib.redirect_stdout(out_off), contextlib.redirect_stderr(io.StringIO()):
+                    rc_off = readers_cli.main(
+                        [
+                            "--bookmaker",
+                            "tipsport",
+                            "--offline-fixture",
+                            "--url",
+                            "http://127.0.0.1:18080/tipsport/active",
+                            "--dry-run-preflight",
+                        ],
+                        env=env_with_profiles,
+                    )
+                self.assertEqual(rc_off, 0)
+                pref_off = json.loads(out_off.getvalue())
+                self.assertEqual(pref_off["profile_mode"], "ephemeral")
+                self.assertIsNone(pref_off["user_data_dir"])
 
 
 if __name__ == "__main__":

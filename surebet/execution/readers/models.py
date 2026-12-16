@@ -87,6 +87,8 @@ class AccessGateKind(str, Enum):
     CLOUDFLARE_WAF = "cloudflare_waf"
     CAPTCHA = "captcha"
     LOGIN_REQUIRED = "login_required"
+    MAINTENANCE = "maintenance"
+    GEO_BLOCK = "geo_block"
     HTTP_REDIRECT_302 = "http_redirect_302"
     HTTP_403_FORBIDDEN = "http_403_forbidden"
     HTTP_401_UNAUTHORIZED = "http_401_unauthorized"
@@ -95,6 +97,48 @@ class AccessGateKind(str, Enum):
     FRAME_AMBIGUOUS = "frame_ambiguous"
     FRAME_MISSING = "frame_missing"
     UNEXPECTED_HTML = "unexpected_html"
+
+
+@dataclass(frozen=True)
+class AccessGateSignals:
+    """Disaggregated read-only access-gate signals (R14 SYNOTtip pattern).
+
+    Reports ``has_login_input`` separately from genuine blocking gates
+    (``has_captcha``, ``has_challenge``, ``has_maintenance``, ``has_geo_block``,
+    ``login_wall_blocking_content``) so public sportsbook pages with a site-header
+    login form pass cleanly into read-only inspection while real blockers fail closed.
+    """
+
+    has_login_input: bool = False
+    has_captcha: bool = False
+    has_challenge: bool = False
+    has_maintenance: bool = False
+    has_geo_block: bool = False
+    login_wall_blocking_content: bool = False
+
+    def __post_init__(self) -> None:
+        if type(self.has_login_input) is not bool:
+            raise TypeError("AccessGateSignals.has_login_input must be a bool")
+        if type(self.has_captcha) is not bool:
+            raise TypeError("AccessGateSignals.has_captcha must be a bool")
+        if type(self.has_challenge) is not bool:
+            raise TypeError("AccessGateSignals.has_challenge must be a bool")
+        if type(self.has_maintenance) is not bool:
+            raise TypeError("AccessGateSignals.has_maintenance must be a bool")
+        if type(self.has_geo_block) is not bool:
+            raise TypeError("AccessGateSignals.has_geo_block must be a bool")
+        if type(self.login_wall_blocking_content) is not bool:
+            raise TypeError("AccessGateSignals.login_wall_blocking_content must be a bool")
+
+    @property
+    def has_blocking_signal(self) -> bool:
+        return (
+            self.has_captcha
+            or self.has_challenge
+            or self.has_maintenance
+            or self.has_geo_block
+            or self.login_wall_blocking_content
+        )
 
 
 @dataclass(frozen=True)
@@ -108,6 +152,7 @@ class AccessGateVerdict:
     url: Optional[str] = None
     header_hints: dict[str, str] = field(default_factory=dict)
     observed_at: float = 0.0
+    signals: AccessGateSignals = field(default_factory=AccessGateSignals)
 
     def __post_init__(self) -> None:
         if type(self.blocked) is not bool:
@@ -120,6 +165,8 @@ class AccessGateVerdict:
             raise TypeError("AccessGateVerdict.http_status must be an int or None")
         if not _is_finite_number(self.observed_at):
             raise ValueError("AccessGateVerdict.observed_at must be a finite number")
+        if not isinstance(self.signals, AccessGateSignals):
+            raise TypeError("AccessGateVerdict.signals must be an AccessGateSignals")
 
     @classmethod
     def clear(
@@ -129,6 +176,7 @@ class AccessGateVerdict:
         http_status: Optional[int] = None,
         header_hints: Optional[dict[str, str]] = None,
         observed_at: float = 0.0,
+        signals: Optional[AccessGateSignals] = None,
     ) -> AccessGateVerdict:
         return cls(
             blocked=False,
@@ -138,6 +186,7 @@ class AccessGateVerdict:
             url=url,
             header_hints=dict(header_hints) if header_hints else {},
             observed_at=observed_at,
+            signals=signals if signals is not None else AccessGateSignals(),
         )
 
     def raise_if_blocked(self) -> None:
@@ -1432,6 +1481,7 @@ __all__ = [
     "ALL_READONLY_BOOKMAKERS",
     "AccessGateBlockedError",
     "AccessGateKind",
+    "AccessGateSignals",
     "AccessGateVerdict",
     "BetslipSelection",
     "BetslipSnapshot",
