@@ -2098,6 +2098,18 @@ class PilotRoutesTest(unittest.TestCase):
                     self.assertTrue(nk_after["logged_in"])
                     self.assertFalse(nk_after["manual_vnc_required"])
                     self.assertEqual(nk_after["auto_relogin_cooldown_remaining_sec"], 0)
+
+                    # 9) Deferred CPU PSI / busy lock emit exact UI-parity outcomes ("deferred_cpu_psi" / "deferred_busy")
+                    bridge.ka_map["FortunaSK"] = {"ok": True, "deferred": True, "defer_reason": "cpu_psi_high", "keepalive_status": "deferred_cpu_psi"}
+                    bridge.ka_map["NikeSK"] = {"ok": True, "deferred": True, "defer_reason": "lock_busy", "keepalive_status": "deferred_busy"}
+                    t_now[0] += 10.0
+                    st_def, _, raw_def = _call(port, "POST", "/api/pilot/sessions/keepalive", body={}, headers=POST_CREDS)
+                    self.assertEqual(st_def, 200)
+                    dfd = json.loads(raw_def)
+                    self.assertEqual(dfd["results"]["FortunaSK"]["outcome"], "deferred_cpu_psi")
+                    self.assertEqual(dfd["results"]["NikeSK"]["outcome"], "deferred_busy")
+                    self.assertEqual(dfd["status"]["sessions"]["FortunaSK"]["keepalive_status"], "deferred_cpu_psi")
+                    self.assertEqual(dfd["status"]["sessions"]["NikeSK"]["keepalive_status"], "deferred_busy")
             finally:
                 store.close()
 

@@ -954,6 +954,30 @@ def _focus_username_once(driver: Any) -> None:
             pass
 
 
+def _disable_network_capture_fail_closed(driver: Any) -> bool:
+    """Disable CDP Network domain & drain buffered events BEFORE any login form interaction.
+
+    CRITICAL P0 SECURITY INVARIANT: prevents Chromium from streaming ``Network.requestWillBeSent``
+    (containing URL-encoded/JSON login POST ``postData`` with cleartext password) or
+    ``Network.responseReceivedExtraInfo`` (containing ``Set-Cookie`` session tokens) over CDP
+    into Python memory. Fails closed if ``Network.disable`` raises on a CDP driver.
+    """
+    send_fn = getattr(driver, "_send", None)
+    if callable(send_fn):
+        try:
+            send_fn("Network.disable")
+        except Exception:
+            return False
+    client = getattr(driver, "_client", None)
+    drain_fn = getattr(client, "drain_events", None)
+    if callable(drain_fn):
+        try:
+            drain_fn()
+        except Exception:
+            pass
+    return True
+
+
 def run_autofill_relogin(
     driver: Any,
     bookmaker: str,
@@ -1029,6 +1053,12 @@ def run_autofill_relogin(
 
     if initial["gate_blocked"] or initial["status"] == "needs_attention":
         return _fail_closed(initial["gate_kind"] if initial["gate_blocked"] else (initial["attention_reason"] or "needs_attention"), attempted=False)
+
+    # CRITICAL P0 SECURITY GATE: disable CDP Network capture & purge buffered events
+    # BEFORE revealing, polling, or submitting the login form so password POST bodies and
+    # Set-Cookie headers NEVER cross the CDP WebSocket into Python memory!
+    if not _disable_network_capture_fail_closed(driver):
+        return _fail_closed("network_disable_failed", attempted=False)
 
     # 2. Reveal login form/modal (unless visible password form is already displayed on the page).
     if not _any_visible(driver, 'input[type="password"]', max_nodes=8):

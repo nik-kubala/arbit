@@ -35,6 +35,7 @@ import threading
 import time
 from typing import Any
 import unittest
+import urllib.parse
 
 from surebet.execution.adapters.base import (
     SessionHealthResult as AdapterSessionHealth,
@@ -417,8 +418,8 @@ class TestPilotSessionKeeper(unittest.TestCase):
                 )
             keeper = PilotSessionKeeper(store, bridge, clock=lambda: now, sleep_fn=lambda _: None)
             res = keeper.run_cycle(now_ts=now, force=False)
-            self.assertEqual(res["FortunaSK"]["outcome"], "skipped_cpu_psi")
-            self.assertEqual(res["NikeSK"]["outcome"], "skipped_busy")
+            self.assertEqual(res["FortunaSK"]["outcome"], "deferred_cpu_psi")
+            self.assertEqual(res["NikeSK"]["outcome"], "deferred_busy")
             st = store.build_status(now_ts=now)
             # Logged-in state and balances untouched!
             self.assertTrue(st["sessions"]["FortunaSK"]["logged_in"])
@@ -427,7 +428,7 @@ class TestPilotSessionKeeper(unittest.TestCase):
             self.assertEqual(st["sessions"]["NikeSK"]["keepalive_status"], "deferred_busy")
             self.assertFalse(st["halted"])
 
-            # Active VNC -> skips with 0 bridge calls
+            # Active VNC -> skips with 0 bridge calls and outcome="deferred_busy" (matches UI contract)
             bridge.calls.clear()
             store.update_session_state(
                 "FortunaSK",
@@ -436,7 +437,30 @@ class TestPilotSessionKeeper(unittest.TestCase):
             )
             res_vnc = keeper.run_cycle(now_ts=now + 10.0, force=True)
             self.assertEqual(bridge.calls, [])
-            self.assertEqual(res_vnc["NikeSK"]["outcome"], "skipped_vnc_active")
+            self.assertEqual(res_vnc["NikeSK"]["outcome"], "deferred_busy")
+            self.assertEqual(res_vnc["NikeSK"]["detail"], "vnc_login_active")
+
+            # Cooldown without manual_vnc_required -> outcome="logged_out", detail="cooldown_active"
+            store.update_session_state(
+                "FortunaSK",
+                {
+                    "status": "logged_out",
+                    "logged_in": False,
+                    "login_active": False,
+                    "manual_vnc_required": False,
+                    "auto_relogin_cooldown_until": now + 900.0,
+                    "last_checked_at": now + 15.0,
+                },
+                now_ts=now + 15.0,
+            )
+            store.update_config({"auto_relogin_enabled": True}, now_ts=now + 15.0)
+            bridge.keepalive_replies["FortunaSK"] = [
+                {"ok": True, "bookmaker": "FortunaSK", "status": "logged_out", "logged_in": False, "guest_detected": True}
+            ]
+            res_cd = keeper.run_cycle(now_ts=now + 20.0, force=True, bookmakers=("FortunaSK",))
+            self.assertEqual(bridge.calls, [("keepalive", "FortunaSK")])
+            self.assertEqual(res_cd["FortunaSK"]["outcome"], "logged_out")
+            self.assertEqual(res_cd["FortunaSK"]["detail"], "cooldown_active")
 
     def test_auto_relogin_1_attempt_success_and_circuit_breaker_zero_retry_loop(self) -> None:
         now = 1765930000.0
@@ -689,8 +713,56 @@ class TestSessionResilienceSecurityInvariants(unittest.TestCase):
                             f"Forbidden DOM/value/screenshot call .{node.func.attr}() in {path}",
                         )
             # Never open Login Data or Cookies files!
-            self.assertNotIn("Login Data", src.replace('"""', "").split('"""')[0] if False else "")
             self.assertNotRegex(src, r"""open\([^)]*(?:Login Data|Cookies)""", f"Forbidden credential file open in {path}")
+
+    def test_network_disable_failure_fails_closed_with_zero_clicks(self) -> None:
+        """If Network.disable fails on a CDP driver, run_autofill_relogin MUST abort fail-closed (0 clicks)."""
+        clicks: list[str] = []
+
+        class _FakeBtn:
+            def is_visible(self) -> bool:
+                return True
+
+            def is_enabled(self) -> bool:
+                return True
+
+            def click(self, **_kw) -> None:
+                clicks.append("clicked")
+
+            def inner_text(self) -> str:
+                return "Prihlásiť"
+
+        class _FailingNetworkDisableDriver:
+            url = "https://www.ifortuna.sk/stavkovanie"
+
+            def title(self) -> str:
+                return "Fortuna SK"
+
+            def goto(self, url: str, **_kw):
+                return {"url": url, "status": 200}
+
+            def query_all(self, selector: str):
+                if selector == "button#login-btn":
+                    return [_FakeBtn()]
+                return []
+
+            def wait_ms(self, _ms: int) -> None:
+                pass
+
+            def eval_json_readonly(self, _expr: str):
+                return {"gateKind": None, "gateReason": "ok"}
+
+            def _send(self, method: str, _params=None):
+                if method == "Network.disable":
+                    raise RuntimeError("cdp_network_disable_failed")
+                return {}
+
+        res = run_autofill_relogin(_FailingNetworkDisableDriver(), "FortunaSK", settle_sec=0.2)
+        self.assertFalse(res["logged_in"])
+        self.assertTrue(res["manual_vnc_required"])
+        self.assertEqual(res["auto_relogin_reason"], "network_disable_failed")
+        self.assertEqual(res["submit_clicks"], 0)
+        self.assertEqual(clicks, [])
 
     def test_zero_cpu_quota_anywhere_in_deploy_phase_b(self) -> None:
         import re as _re
@@ -729,7 +801,14 @@ class _MockBookmakerState:
         self.scenario: str = "fortuna_autofill_ok"
         self.logged_in_tokens: set[str] = set()
         self.submit_count: int = 0
+        self.last_post_had_canary_pw: bool = False
         self.requests: list[tuple[str, str, str]] = []
+
+
+def _js_charcodes_expr(val: str) -> str:
+    if not val:
+        return "''"
+    return "String.fromCharCode(" + ",".join(str(ord(c)) for c in val) + ")"
 
 
 def _make_mock_handler(state: _MockBookmakerState):
@@ -777,7 +856,7 @@ def _make_mock_handler(state: _MockBookmakerState):
                         document.getElementById('login-modal').style.display = 'block';
                         setTimeout(function() {{
                           document.getElementById('u').value = {json.dumps(user_val)};
-                          document.getElementById('p').value = {json.dumps(pw_val)};
+                          document.getElementById('p').value = {_js_charcodes_expr(pw_val)};
                         }}, 150);
                       }}
                     </script>
@@ -819,7 +898,7 @@ def _make_mock_handler(state: _MockBookmakerState):
                         document.getElementById('nike-login-dialog').style.display = 'block';
                         setTimeout(function() {{
                           document.getElementById('nu').value = {json.dumps(user_val)};
-                          document.getElementById('np').value = {json.dumps(pw_val)};
+                          document.getElementById('np').value = {_js_charcodes_expr(pw_val)};
                         }}, 150);
                       }}
                     </script>
@@ -838,7 +917,8 @@ def _make_mock_handler(state: _MockBookmakerState):
 
         def do_POST(self) -> None:
             cl = int(self.headers.get("Content-Length") or "0")
-            _ = self.rfile.read(cl) if cl > 0 else b""
+            body = self.rfile.read(cl) if cl > 0 else b""
+            state.last_post_had_canary_pw = urllib.parse.quote_plus(_CANARY_PASSWORD).encode("utf-8") in body
             state.submit_count += 1
             sc = state.scenario
 
@@ -1071,8 +1151,18 @@ class TestOfflineChromiumSessionResilienceE2E(unittest.TestCase):
         self.assertEqual(self.state.submit_count, 1)
 
     def test_e2e_autofill_relogin_wire_audit_never_receives_password_over_cdp(self) -> None:
-        """Directly spy on EVERY CDP response frame during real Chromium relogin -> ZERO password bytes!"""
+        """Directly spy on EVERY raw WebSocket frame from client._ws.recv_text() during real Chromium relogin!
+
+        Proves:
+        1. Network.disable is sent BEFORE any login button click / form submit.
+        2. ZERO raw WebSocket frames after Network.disable contain Network.requestWillBeSent*,
+           Network.responseReceived*, postData, Set-Cookie / sid=tok_, raw canary password,
+           quote/quote_plus canary password, or base64 canary password.
+        3. ZERO raw WebSocket frames across the ENTIRE session contain postData or encoded password.
+        """
+        import base64
         import socket as _sock
+        import urllib.parse
         import urllib.request
 
         self.state.scenario = "fortuna_autofill_ok"
@@ -1101,12 +1191,24 @@ class TestOfflineChromiumSessionResilienceE2E(unittest.TestCase):
             stderr=subprocess.DEVNULL,
             close_fds=True,
         )
-        observed_cdp_payloads: list[str] = []
+        raw_ws_frames: list[str] = []
+        sent_methods: list[tuple[str, int]] = []
 
         class _SpyCdpClient(ActiveCdpClient):
+            def __init__(self, ws_url: str, *, timeout: float = 15.0) -> None:
+                super().__init__(ws_url, timeout=timeout)
+                orig_recv = self._ws.recv_text
+
+                def _spy_recv(*args: Any, **kwargs: Any) -> str:
+                    frame = orig_recv(*args, **kwargs)
+                    raw_ws_frames.append(frame)
+                    return frame
+
+                self._ws.recv_text = _spy_recv  # type: ignore[method-assign]
+
             def send(self, method: str, params=None, *, session_id=None, timeout=None):
                 res = super().send(method, params, session_id=session_id, timeout=timeout)
-                observed_cdp_payloads.append(json.dumps(res, ensure_ascii=False))
+                sent_methods.append((method, len(raw_ws_frames)))
                 return res
 
         client = None
@@ -1142,10 +1244,56 @@ class TestOfflineChromiumSessionResilienceE2E(unittest.TestCase):
             )
             self.assertTrue(res["logged_in"])
             self.assertEqual(res["submit_clicks"], 1)
-            self.assertGreater(len(observed_cdp_payloads), 5)
-            # CRITICAL SECURITY PROOF: canary password NEVER crossed CDP into Python!
-            for raw_frame in observed_cdp_payloads:
-                self.assertNotIn(_CANARY_PASSWORD, raw_frame)
+            self.assertEqual(self.state.submit_count, 1)
+            self.assertTrue(
+                self.state.last_post_had_canary_pw,
+                "Mock server must confirm browser actually submitted canary password in POST body",
+            )
+            self.assertGreater(len(raw_ws_frames), 10)
+
+            # 1) Verify Network.disable was sent BEFORE any login click/mouse input!
+            disable_entries = [(i, frame_idx) for i, (m, frame_idx) in enumerate(sent_methods) if m == "Network.disable"]
+            mouse_entries = [i for i, (m, _) in enumerate(sent_methods) if m == "Input.dispatchMouseEvent"]
+            self.assertEqual(len(disable_entries), 1, f"Expected exactly 1 Network.disable call, got {disable_entries}")
+            self.assertTrue(mouse_entries, "Expected Input.dispatchMouseEvent calls for login flow")
+            self.assertLess(disable_entries[0][0], mouse_entries[0], "Network.disable must execute BEFORE login clicks")
+
+            # 2) Inspect EVERY raw WebSocket frame received AFTER Network.disable (entire login + POST + Set-Cookie + auth render!)
+            post_disable_frames = raw_ws_frames[disable_entries[0][1] :]
+            self.assertGreater(len(post_disable_frames), 5)
+            pw_variants = (
+                _CANARY_PASSWORD,
+                urllib.parse.quote(_CANARY_PASSWORD),
+                urllib.parse.quote_plus(_CANARY_PASSWORD),
+                base64.b64encode(_CANARY_PASSWORD.encode("utf-8")).decode("ascii"),
+            )
+            forbidden_post_disable = (
+                *pw_variants,
+                "Network.requestWillBeSent",
+                "Network.responseReceived",
+                "Network.responseReceivedExtraInfo",
+                "Network.requestWillBeSentExtraInfo",
+                "postData",
+                "Set-Cookie",
+                "set-cookie",
+                "sid=tok_",
+            )
+            for idx, frame in enumerate(post_disable_frames):
+                for needle in forbidden_post_disable:
+                    self.assertNotIn(
+                        needle,
+                        frame,
+                        f"Forbidden {needle!r} leaked in post-Network.disable CDP frame #{idx}: {frame[:240]}",
+                    )
+
+            # 3) Across ALL frames from start to finish, ZERO frames may ever contain password variants or postData!
+            for idx, frame in enumerate(raw_ws_frames):
+                for needle in (*pw_variants, "postData", "sid=tok_"):
+                    self.assertNotIn(
+                        needle,
+                        frame,
+                        f"Forbidden {needle!r} leaked in CDP WS frame #{idx}: {frame[:240]}",
+                    )
         finally:
             if client is not None:
                 client.close()

@@ -262,11 +262,10 @@ class PilotSessionKeeper:
             is_def, def_st, def_reason = self._classify_defer_exc(exc)
             if is_def:
                 self._store.record_keepalive_defer(bookmaker, status=def_st, reason=def_reason, now_ts=now)
-                out_kind = "skipped_busy" if def_st == "deferred_busy" else "skipped_cpu_psi"
                 return (
                     {
                         "bookmaker": bookmaker,
-                        "outcome": out_kind,
+                        "outcome": def_st,
                         "logged_in": prev_sess.logged_in,
                         "relogin_attempted": False,
                         "manual_vnc_required": prev_sess.manual_vnc_required,
@@ -308,11 +307,10 @@ class PilotSessionKeeper:
         is_def, def_st, def_reason = self._is_deferred(rel)
         if is_def:
             self._store.record_keepalive_defer(bookmaker, status=def_st, reason=def_reason, now_ts=now)
-            out_kind = "skipped_busy" if def_st == "deferred_busy" else "skipped_cpu_psi"
             return (
                 {
                     "bookmaker": bookmaker,
-                    "outcome": out_kind,
+                    "outcome": def_st,
                     "logged_in": prev_sess.logged_in,
                     "relogin_attempted": False,
                     "manual_vnc_required": prev_sess.manual_vnc_required,
@@ -438,7 +436,7 @@ class PilotSessionKeeper:
             return (
                 {
                     "bookmaker": bookmaker,
-                    "outcome": "skipped_busy",
+                    "outcome": "deferred_busy",
                     "logged_in": sess.logged_in,
                     "relogin_attempted": False,
                     "manual_vnc_required": sess.manual_vnc_required,
@@ -457,7 +455,7 @@ class PilotSessionKeeper:
             return (
                 {
                     "bookmaker": bookmaker,
-                    "outcome": "skipped_vnc_active",
+                    "outcome": "deferred_busy",
                     "logged_in": sess.logged_in,
                     "relogin_attempted": False,
                     "manual_vnc_required": sess.manual_vnc_required,
@@ -476,11 +474,10 @@ class PilotSessionKeeper:
             is_def, def_st, def_reason = self._classify_defer_exc(exc)
             if is_def:
                 self._store.record_keepalive_defer(bookmaker, status=def_st, reason=def_reason, now_ts=now)
-                out_kind = "skipped_busy" if def_st == "deferred_busy" else "skipped_cpu_psi"
                 return (
                     {
                         "bookmaker": bookmaker,
-                        "outcome": out_kind,
+                        "outcome": def_st,
                         "logged_in": sess.logged_in,
                         "relogin_attempted": False,
                         "manual_vnc_required": sess.manual_vnc_required,
@@ -504,11 +501,10 @@ class PilotSessionKeeper:
         is_def, def_st, def_reason = self._is_deferred(raw)
         if is_def:
             self._store.record_keepalive_defer(bookmaker, status=def_st, reason=def_reason, now_ts=now)
-            out_kind = "skipped_busy" if def_st == "deferred_busy" else "skipped_cpu_psi"
             return (
                 {
                     "bookmaker": bookmaker,
-                    "outcome": out_kind,
+                    "outcome": def_st,
                     "logged_in": sess.logged_in,
                     "relogin_attempted": False,
                     "manual_vnc_required": sess.manual_vnc_required,
@@ -625,7 +621,7 @@ class PilotSessionKeeper:
             return (
                 {
                     "bookmaker": bookmaker,
-                    "outcome": "manual_vnc_required" if sess_fresh.manual_vnc_required else "skipped_cooldown",
+                    "outcome": "manual_vnc_required" if sess_fresh.manual_vnc_required else "logged_out",
                     "logged_in": False,
                     "relogin_attempted": False,
                     "manual_vnc_required": bool(sess_fresh.manual_vnc_required),
@@ -740,8 +736,8 @@ class PilotSessionKeeper:
             if not can2:
                 return None, False
             outcome, updated_sess, tg_sent = self._execute_single_relogin(bm, now=now, prev_sess=sess2)
-            if outcome["outcome"] in ("skipped_cpu_psi", "skipped_busy"):
-                defer_code = "cpu_psi_guard" if outcome["outcome"] == "skipped_cpu_psi" else "single_flight_busy"
+            if outcome["outcome"] in ("deferred_cpu_psi", "deferred_busy"):
+                defer_code = "cpu_psi_guard" if outcome["outcome"] == "deferred_cpu_psi" else "single_flight_busy"
                 raise PilotDeferError(defer_code, str(outcome.get("detail") or defer_code))
             return updated_sess, tg_sent
         finally:
