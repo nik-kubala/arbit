@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Adversarial exact-rational (fractions.Fraction) verifier for R19 Market-Family
-Partition Completeness & Settlement Soundness (`ArbPartitionR19.lean`).
+"""Adversarial exact-rational (fractions.Fraction) verifier for Domain 7:
+R19 Market-Family Partition Completeness & Settlement Soundness (`ArbPartitionR19.lean`).
 
 Directly imports and attacks the live production modules:
   - surebet/markets.py
@@ -1040,7 +1040,7 @@ def main(argv: list[str] | None = None) -> int:
     run_suite_7_esports_bball_dc(v)
 
     total = sum(v.counts.values())
-    print("=== Domain 1 R19 Adversarial Verifier (verify_arb_partition_r19.py) ===")
+    print("=== Domain 7 Adversarial Verifier (verify_arb_partition_r19.py) ===")
     for suite, cnt in sorted(v.counts.items()):
         print(f"  {suite:28s}: {cnt:>8,d} checks")
     print(f"  {'TOTAL':28s}: {total:>8,d} checks")

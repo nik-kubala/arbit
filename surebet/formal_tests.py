@@ -31,7 +31,10 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import json
+import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -160,17 +163,22 @@ def _self_test_static_auditor(static_mod) -> None:
         assert static_mod.audit_lean_module(p).missing_axioms == ["Demo.ok"], "static auditor missed #print axioms gap"
 
     # Verify Lake `#print axioms` output validator rejects warm-cache no-ops and disallowed axioms,
-    # and properly handles Lean 4.14.0 multiline pretty-printer wrapping of long theorem reports.
-    expected = {"Demo.a", "Demo.b", "Demo.c"}
+    # handles Lean 4.14.0 multiline wrapping (including whitespace inside `depends on axioms:`),
+    # and enforces zero Lean/Lake compiler warnings.
+    expected = {"Demo.a", "Demo.b", "Demo.c", "Demo.d"}
     good_out = (
         "'Demo.a' does not depend on any axioms\n"
         "info: Demo.lean:12:0: 'Demo.b' depends on axioms: [propext,\n"
         " Classical.choice,\n"
         " Quot.sound]\n"
         "info: ./Demo.lean:13:0: 'Demo.c'\n"
-        "  depends on axioms:\n"
+        "  depends\n"
+        "  on\n"
+        "  axioms:\n"
         "  [propext,\n"
         "   Quot.sound]\n"
+        "Demo.lean:14:0: info: 'Demo.d' does\n"
+        "  not depend on any axioms\n"
     )
     assert static_mod.verify_lake_axiom_output(good_out, expected) == []
     assert static_mod.verify_lake_axiom_output("", expected), "empty warm-cache output must fail"
@@ -178,13 +186,22 @@ def _self_test_static_auditor(static_mod) -> None:
         "'Demo.a' does not depend on any axioms\n", expected
     ), "partial theorem coverage must fail"
     for bad_out in (
-        "'Demo.a' depends on axioms: [propext, sorryAx]\n'Demo.b' does not depend on any axioms\n'Demo.c' does not depend on any axioms\n",
-        "'Demo.a' depends on axioms: [propext,\n sorryAx]\n'Demo.b' does not depend on any axioms\n'Demo.c' does not depend on any axioms\n",
-        "'Demo.a' depends on axioms: [Lean.ofReduceBool]\n'Demo.b' does not depend on any axioms\n'Demo.c' does not depend on any axioms\n",
-        "'Demo.a' depends on axioms: [Lean.trustCompiler]\n'Demo.b' does not depend on any axioms\n'Demo.c' does not depend on any axioms\n",
-        "'Demo.a' depends on axioms: [propext,\n CustomAxiom,\n Quot.sound]\n'Demo.b' does not depend on any axioms\n'Demo.c' does not depend on any axioms\n",
+        "'Demo.a' depends on axioms: [propext, sorryAx]\n'Demo.b' does not depend on any axioms\n'Demo.c' does not depend on any axioms\n'Demo.d' does not depend on any axioms\n",
+        "'Demo.a' depends\n  on axioms: [propext,\n sorryAx]\n'Demo.b' does not depend on any axioms\n'Demo.c' does not depend on any axioms\n'Demo.d' does not depend on any axioms\n",
+        "'Demo.a' depends on axioms: [Lean.ofReduceBool]\n'Demo.b' does not depend on any axioms\n'Demo.c' does not depend on any axioms\n'Demo.d' does not depend on any axioms\n",
+        "'Demo.a' depends on axioms: [Lean.trustCompiler]\n'Demo.b' does not depend on any axioms\n'Demo.c' does not depend on any axioms\n'Demo.d' does not depend on any axioms\n",
+        "'Demo.a' depends\n  on axioms: [propext,\n CustomAxiom,\n Quot.sound]\n'Demo.b' does not depend on any axioms\n'Demo.c' does not depend on any axioms\n'Demo.d' does not depend on any axioms\n",
     ):
         assert static_mod.verify_lake_axiom_output(bad_out, expected), f"must reject: {bad_out}"
+
+    # Verify Lean/Lake warning gate rejects both `lake build` and `lake env lean` warning formats.
+    assert static_mod.verify_no_lean_warnings(good_out + "Build completed successfully.\n") == []
+    for warn_out in (
+        "warning: ././LedgerInvariants.lean:643:5: unused variable `hs0`\n",
+        "LedgerInvariants.lean:643:5: warning: unused variable `hs0`\n",
+        "warning: lake configuration notice\n",
+    ):
+        assert static_mod.verify_no_lean_warnings(warn_out), f"must reject warning: {warn_out}"
 
 
 def run_static(*, run_lake: bool = False) -> object:
@@ -270,6 +287,59 @@ class FormalLeanStaticTests(unittest.TestCase):
             self.assertEqual((st, rc, divs), ("PASS", 0, 0))
             self.assertGreaterEqual(cnt, min_cnt)
 
+    def test_execution_state_machine_git_free_fallback(self) -> None:
+        """P1-1 regression: `.git`-free release tarball without `surebet/execution/` falls back cleanly."""
+        src_script = VERIFY_DIR / "verify_execution_state_machine.py"
+        with tempfile.TemporaryDirectory() as raw_td:
+            root = Path(os.path.realpath(raw_td))
+            verify_dst = root / "formal" / "verify"
+            verify_dst.mkdir(parents=True, exist_ok=True)
+            dst_script = verify_dst / "verify_execution_state_machine.py"
+            shutil.copy2(src_script, dst_script)
+            (root / "surebet").mkdir(exist_ok=True)
+            (root / "surebet" / "__init__.py").write_text("", encoding="utf-8")
+
+            env = os.environ.copy()
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+            env.pop("PYTHONPATH", None)
+
+            proc = subprocess.run(
+                [sys.executable, "-B", str(dst_script)],
+                cwd=str(root),
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"git-free fallback failed: rc={proc.returncode}\nstdout={proc.stdout}\nstderr={proc.stderr}",
+            )
+            start = proc.stdout.find("{")
+            end = proc.stdout.rfind("}")
+            self.assertGreater(end, start, f"missing JSON summary:\n{proc.stdout}")
+            data = json.loads(proc.stdout[start : end + 1])
+            self.assertEqual(data.get("status"), "PASS")
+            self.assertEqual(data.get("source"), "spec_only_no_git")
+            self.assertEqual(data.get("divergences"), [])
+            self.assertGreaterEqual(
+                int(data.get("total_invariant_checks", 0)),
+                MIN_SUITE_CHECKS["verify_execution_state_machine.py"],
+            )
+
+            strict_proc = subprocess.run(
+                [sys.executable, "-B", str(dst_script), "--require-python"],
+                cwd=str(root),
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(
+                strict_proc.returncode,
+                0,
+                "--require-python must exit non-zero in a .git-free dir without surebet/execution/",
+            )
+
 
 class FormalAdversarialGateTests(unittest.TestCase):
     """Unweakened 6-suite adversarial formal verifier CI gate."""
@@ -278,6 +348,50 @@ class FormalAdversarialGateTests(unittest.TestCase):
         total_checks, _elapsed, suites = run_adversarial(quiet=True)
         self.assertGreaterEqual(total_checks, MIN_TOTAL_CHECKS)
         self.assertEqual(set(suites), set(MIN_SUITE_CHECKS))
+
+    def test_run_all_in_git_free_release_archive(self) -> None:
+        """P1-1 regression: full `run_all.py` passes inside a `.git`-free release archive."""
+        with tempfile.TemporaryDirectory() as raw_td:
+            root = Path(os.path.realpath(raw_td))
+            shutil.copytree(
+                VERIFY_DIR,
+                root / "formal" / "verify",
+                ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+            )
+            shutil.copytree(
+                REPO_ROOT / "surebet",
+                root / "surebet",
+                ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "execution"),
+            )
+            self.assertFalse((root / ".git").exists())
+            self.assertFalse((root / "surebet" / "execution").exists())
+
+            env = os.environ.copy()
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+            env.pop("PYTHONPATH", None)
+
+            proc = subprocess.run(
+                [sys.executable, "-B", str(root / "formal" / "verify" / "run_all.py"), "--quiet"],
+                cwd=str(root),
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"run_all.py failed in .git-free archive: rc={proc.returncode}\n"
+                f"stdout={proc.stdout[-2000:]}\nstderr={proc.stderr[-1000:]}",
+            )
+            overall, total_checks, total_divs, suites = _parse_run_all_summary(proc.stdout)
+            self.assertEqual((overall, total_divs), ("PASS", 0))
+            self.assertGreaterEqual(total_checks, MIN_TOTAL_CHECKS)
+            self.assertEqual(set(suites), set(MIN_SUITE_CHECKS))
+            for script, min_cnt in MIN_SUITE_CHECKS.items():
+                st, rc, divs, cnt = suites[script]
+                self.assertEqual((st, rc, divs), ("PASS", 0, 0), (script, suites[script]))
+                self.assertGreaterEqual(cnt, min_cnt, (script, cnt, min_cnt))
+            self.assertIn("spec_only_no_git", proc.stdout)
 
 
 def run(*, static_only: bool = False, run_lake: bool = False, quiet: bool = False) -> None:

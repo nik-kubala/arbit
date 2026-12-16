@@ -293,6 +293,22 @@ def audit_lean_module(path: Path) -> LeanModuleAudit:
     return mod
 
 
+_RE_LEAN_WARNING = re.compile(
+    r"^[ \t]*(?:warning:|[^'\s:]+:\d+:\d+:[ \t]+warning:)",
+    re.IGNORECASE,
+)
+
+
+def verify_no_lean_warnings(output: str) -> list[str]:
+    """Fail if Lean or Lake emitted any compiler/linter warning line."""
+    errors: list[str] = []
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if _RE_LEAN_WARNING.match(line):
+            errors.append(f"Lean/Lake emitted warning: {line}")
+    return errors
+
+
 def verify_lake_axiom_output(output: str, expected_theorems: set[str]) -> list[str]:
     """Validate Lean `#print axioms` output against allowed core axioms and expected theorem set.
 
@@ -302,13 +318,13 @@ def verify_lake_axiom_output(output: str, expected_theorems: set[str]) -> list[s
     """
     errors: list[str] = []
     seen_theorems: set[str] = set()
-    re_prefix = r"^[ \t]*(?:(?:info|warning):[ \t]+)?(?:[^'\s:]+:\d+:\d+:[ \t]+)?"
+    re_prefix = r"^[ \t]*(?:(?:info|warning):[ \t]+)?(?:[^'\s:]+:\d+:\d+:[ \t]+(?:(?:info|warning):[ \t]+)?)?"
     re_depends = re.compile(
-        re_prefix + r"'([A-Za-z0-9_'.]+)'\s+depends on axioms:\s*\[([^\]]*)\][ \t]*$",
+        re_prefix + r"'([A-Za-z0-9_'.]+)'\s+depends\s+on\s+axioms:\s*\[([^\]]*)\][ \t]*$",
         re.MULTILINE,
     )
     re_none = re.compile(
-        re_prefix + r"'([A-Za-z0-9_'.]+)'\s+does not depend on any axioms[ \t]*$",
+        re_prefix + r"'([A-Za-z0-9_'.]+)'\s+does\s+not\s+depend\s+on\s+any\s+axioms[ \t]*$",
         re.MULTILINE,
     )
 
@@ -361,6 +377,7 @@ def run_lake_build(
         outputs.append(build_out.strip())
     if proc.returncode != 0:
         errors.append(f"`lake build` failed with exit code {proc.returncode}")
+    errors.extend(verify_no_lean_warnings(build_out))
 
     # Run `lake env lean <root>.lean` explicitly so `#print axioms` is ALWAYS evaluated
     # even when `.lake/build` already has warm cached `.olean` artifacts.
@@ -381,6 +398,7 @@ def run_lake_build(
     combined_lean = "\n".join(lean_outputs)
     if combined_lean:
         outputs.append(combined_lean)
+    errors.extend(verify_no_lean_warnings(combined_lean))
     errors.extend(verify_lake_axiom_output(combined_lean, expected_theorems))
     return True, "\n".join(outputs).strip(), errors
 

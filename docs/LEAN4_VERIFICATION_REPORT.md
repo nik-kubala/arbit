@@ -1,25 +1,25 @@
 # R19 Lean 4 Formal Verification Report (`feat/r19-lean4-verified`)
 
-This report documents the end-to-end machine verification of all **6 Lean 4 proof modules** (**295 public + 103 private = 398 theorems**, **295/295 `#print axioms`**, **0 `sorry`/admit/custom axioms**, **0 warnings**) and all **6 paired adversarial Python/Node verification suites** (**184,420 checks/cases**, **0 divergences**) landed on branch `feat/r19-lean4-verified` (base `67f7d55`, HEAD `9eec0c0`).
+This report documents the end-to-end machine verification of all **6 Lean 4 proof modules** (**295 public + 103 private = 398 theorems**, **295/295 `#print axioms`**, **0 `sorry`/admit/custom axioms**, **0 warnings**) and all **6 paired adversarial Python/Node verification suites** (**184,420 checks/cases**, **0 divergences**) landed on branch `feat/r19-lean4-verified` (base `67f7d55`).
 
 ---
 
 ## 1. Executive Summary & Toolchain Provenance
 
-- **Branch / Base:** `feat/r19-lean4-verified` branched from `67f7d55` (`origin/release/proxmox2-r18-20261215`), 6 atomic commits through `9eec0c0` (plus this report).
+- **Branch / Base:** `feat/r19-lean4-verified` branched from `67f7d55` (`origin/release/proxmox2-r18-20261215`), covering all 6 verified Lean 4 proof modules, the surgical `surebet/matcher.py` soundness fix (`0a7f9c0`), CI gate integration (`9eec0c0`), and the `AG-REVIEW` P1/P2 remediation pass.
 - **Pinned Toolchain (`formal/lean/lean-toolchain`):** `leanprover/lean4:v4.14.0`
 - **Local `elan` Activation:** Installed and activated locally via `elan` (`elan default leanprover/lean4:v4.14.0`), compiling all modules natively from scratch with zero external Lake dependencies (`formal/lean/lake-manifest.json` locked to empty packages):
   - `Lean (version 4.14.0, arm64-apple-darwin23.6.0, commit 410fab728470, Release)`
   - `Lake version 5.0.0-410fab7 (Lean version 4.14.0)`
 - **Zero-Cheat Kernel Policy (100% Enforced):**
   - Pure Lean 4 core (`Init` only) across all 6 modules: **0 external `import`s**.
-  - **0 `sorry`**, **0 `sorryAx`**, **0 `admit`**, **0 custom `axiom`**, **0 `lcProof`**, **0 `ofReduceBool`/`trustCompiler`/`native_decide`**, **0 `unsafe`/`partial`/`opaque`/`extern`/`implemented_by`**, **0 compiler warnings**.
+  - **0 `sorry`**, **0 `sorryAx`**, **0 `admit`**, **0 custom `axiom`**, **0 `lcProof`**, **0 `ofReduceBool`/`trustCompiler`/`native_decide`**, **0 `unsafe`/`partial`/`opaque`/`extern`/`implemented_by`**, **0 compiler warnings** (strictly machine-enforced by `check_lean_static.py --lake`).
   - **295/295** public theorems emit an explicit `#print axioms` report checked by both `check_lean_static.py --lake` and an independent `lake env lean --stdin` audit, depending strictly on standard Lean 4 core axioms (`propext`, `Classical.choice`, `Quot.sound`) or no axioms at all.
 - **Real Bugs Discovered & Dispositions:**
   - **5 real `surebet/matcher.py` subset-identity soundness divergences** (`A1`, `A2`, `B1/B1b`, `B2`, `B3/B3b`) caught by `SubsetIdentity.lean` + `verify_subset_identity.py` → **fixed** in `0a7f9c0` with regression tests in `surebet/verified_identity_tests.py`.
-  - **3 real upstream market/settlement false-arbitrage bugs** (`R19-COMBO-OT-1`, `R19-COMBO-OT-2`, `R19-COMBO-SETTLEMENT-3`) caught by `ArbPartitionR19.lean` + `verify_arb_partition_r19.py` → reported to `AG-MARKETS` via `/rex` (`R19-COMBO-OT-1` & `R19-COMBO-OT-2` **closed** in `AG-MARKETS` commit `468917b`; `R19-COMBO-SETTLEMENT-3` **logged** for Wave 1 `settlement-impl`).
-  - **1 formal verifier harness bug** in `formal/verify/check_lean_static.py` (`verify_lake_axiom_output` single-line regex missing wrapped Lean 4.14.0 `#print axioms` output) → **fixed** and unit-tested in `9eec0c0`.
-  - **Phase B 16-state execution machine (`31c16774` / `AG-PHASEB-RO` `26af7d3`)** → **0 counterexamples / 0 divergences** across 65 public theorems and 4,865 adversarial checks.
+  - **3 real upstream market/settlement false-arbitrage bugs** (`R19-COMBO-OT-1`, `R19-COMBO-OT-2`, `R19-COMBO-SETTLEMENT-3`) caught by `ArbPartitionR19.lean` + `verify_arb_partition_r19.py` → reported to `AG-MARKETS` via `/rex` — **all 3/3 `[FIXED]`** on `feat/r19-market-classification` (`468917b` + `dd3a300`, verified via `--strict-upstream`: **EXIT 0, 17,043 checks, 0 divergences**).
+  - **2 formal verifier harness bugs** → **fixed & unit-tested**: (1) multiline `#print axioms` regex in `check_lean_static.py` (`9eec0c0`, plus strict `depends\s+on\s+axioms:` and zero-warning enforcement in the `AG-REVIEW` P2-3 pass), and (2) `.git`-free release tarball resilience (`P1-1` / `P2-1`) in `verify_execution_state_machine.py` (3-tier loader with `spec_only_no_git` fallback, `--require-python`, `tarfile` `filter="data"`, and full `sys.path`/`__path__` cleanup).
+  - **Phase B 16-state execution machine (`31c16774` / `AG-PHASEB-RO` `26af7d3`)** → **0 counterexamples / 0 divergences** across 65 public theorems and 4,865 adversarial checks (verified both via `git_archive:31c16774` and via `direct_import` against `AG-PHASEB-RO`).
 
 ---
 
@@ -31,11 +31,11 @@ This report documents the end-to-end machine verification of all **6 Lean 4 proo
 | `formal/lean/WholeEuroAlloc.lean` | Domains 2 & 3: Whole-Euro Alloc & Minimax | 1,175 | 23 | 27 | 50 | 23/23 | `{propext, Classical.choice, Quot.sound}` | `verify_whole_euro_alloc.py` (1,108) | 51,480 cases | 0 |
 | `formal/lean/LedgerInvariants.lean` | Domain 4: BetTracker Financial Ledger | 1,079 | 53 | 0 | 53 | 53/53 | `{propext, Quot.sound}` | `verify_ledger_invariants.py` (1,038) | 4,873 checks (174 seqs / 4,375 trans) | 0 |
 | `formal/lean/SubsetIdentity.lean` | Domain 5: R18 Subset-Verified Identity (`fxv1`) | 3,006 | 44 | 15 | 59 | 44/44 | `{propext, Classical.choice, Quot.sound}` | `verify_subset_identity.py` (1,178) | 2,662 checks (660 cases) | 0 |
-| `formal/lean/ExecutionStateMachine.lean` | Domain 6: Phase B 16-State Execution Machine | 2,471 | 65 | 2 | 67 | 65/65 | `{propext, Classical.choice, Quot.sound}` | `verify_execution_state_machine.py` (2,205) | 4,865 checks (3,841 seqs / 2,022 trans) | 0 |
+| `formal/lean/ExecutionStateMachine.lean` | Domain 6: Phase B 16-State Execution Machine | 2,471 | 65 | 2 | 67 | 65/65 | `{propext, Classical.choice, Quot.sound}` | `verify_execution_state_machine.py` (3,236) | 4,865 checks (3,841 seqs / 2,022 trans) | 0 |
 | `formal/lean/ArbPartitionR19.lean` | Domain 7: R19 Market Families & False-Arbs | 2,245 | 66 | 33 | 99 | 66/66 | `{propext, Classical.choice, Quot.sound}` | `verify_arb_partition_r19.py` (1,059) | 17,043 checks | 0 |
-| **TOTAL** | **6 Modules / 7 Domains** | **12,014** | **295** | **103** | **398** | **295/295** | **Standard core only (0 `sorryAx`)** | **6 scripts (7,423 L)** | **184,420** | **0** |
+| **TOTAL** | **6 Modules / 7 Domains** | **12,014** | **295** | **103** | **398** | **295/295** | **Standard core only (0 `sorryAx`)** | **6 scripts (8,454 L)** | **184,420** | **0** |
 
-Combined formal corpus size: **19,437 lines** (`12,014` lines Lean 4 + `7,423` lines adversarial Python verifiers).
+Combined formal corpus size: **20,468 lines** (`12,014` lines Lean 4 + `8,454` lines adversarial Python verifiers). In `.git`-free release tarballs without `surebet/execution/` on disk, `verify_execution_state_machine.py` falls back cleanly to `source="spec_only_no_git"` executing **6,223** pure Lean-spec invariant checks (0 divergences).
 
 ---
 
@@ -69,7 +69,7 @@ Prior to adding the three R19 proof modules, all three existing baseline modules
 ### 4.2 `formal/lean/ExecutionStateMachine.lean` (Domain 6 — Phase B 16-State Execution Machine)
 
 - **Scope & Targets:** Phase B execution subsystem (`31c16774:surebet/execution/{journal,state_machine,storno,adapter,replay}.py`, verified byte-identical on `AG-PHASEB-RO` `26af7d3`).
-- **Metrics:** `2,471` lines, **65 public + 2 private = 67 theorems**, **65/65 `#print axioms`**, paired verifier `formal/verify/verify_execution_state_machine.py` (`2,205` lines, **4,865 invariant checks across 3,841 sequences & 2,022 live SQLite transitions, 0 divergences** across 6 suites: exhaustive state-event matrix `1,256`, storno ordering adversarial `1,380`, dual-proof refund attacks `172`, uncertain no-retry attacks `117`, crash/journal idempotency fuzz `1,829`, end-to-end replay driver `111`).
+- **Metrics:** `2,471` lines, **65 public + 2 private = 67 theorems**, **65/65 `#print axioms`**, paired verifier `formal/verify/verify_execution_state_machine.py` (`3,236` lines, **4,865 invariant checks across 3,841 sequences & 2,022 live SQLite transitions, 0 divergences** via `direct_import` or `git_archive:31c16774`, plus **6,223 pure-spec invariant checks, 0 divergences** via `spec_only_no_git` in `.git`-free release tarballs).
 - **Key Proven Invariants:**
   - **Exact 16-State / 34-Edge Machine Fidelity:** Exact cardinality and enumeration of all 16 `ExecutionState` values, 4 `TERMINAL_STATES`, 3 `UNCERTAIN_STATES`, 3 `SUBMITTING_TO_UNCERTAIN` crash-recovery edges, and all 34 directed edges of `ALLOWED_TRANSITIONS` (`state_machine_cardinality`, `allExecStates_complete`, `execStep_respects_allowedTransition`).
   - **Deadlock-Freedom, Acyclicity & Bounded Terminal Reachability:** Strict DAG ranking (`stateRank` in `0..10`) proving acyclicity, sharp 10-step worst-case path witness, and constructive `<= 2`-step terminal reachability on both the abstract transition graph and guarded runtime `ExecMachine` (`stateRank_le_ten`, `stateRank_zero_iff_terminal`, `allowedTransition_strictly_decreases_rank`, `allowedTransition_acyclic`, `validStatePath_length_le_ten`, `longest_path_exact_ten_steps`, `deadlock_free_abstract`, `deadlock_free_machine`, `terminal_reachable_within_two_steps`, `machine_reaches_terminal_within_two_events`, `machineMeasure_decreases_on_progress`).
@@ -132,51 +132,58 @@ Formalizing `SubsetIdentity.lean` and differential-fuzzing `resolve_verified` ag
 |---|---|---|---|
 | **`R19-COMBO-OT-1`** | `surebet/markets.py:141-169`, `surebet/ingestion/semantics.py:115-125` | Ice hockey `x:h2h_regtime&totals_0.5&rt_btts` mixes regulation-time and OT components in `_combo()` / `_combo_token()`, falsely pruning reachable `draw+over+no` (`0-0 reg + 1-0 OT`). Live `find_surebets()` emits a **`+9.96%` false arbitrage** resulting in **`-100%` total loss**. | **CLOSED** in `AG-MARKETS` Wave 1 commit `468917b` (`semantics.py:_combo()` rejects OT/mixed scopes; `markets.py:combo_outcomes(key, sport=None)` fails closed to `full`). |
 | **`R19-COMBO-OT-2`** | `surebet/markets.py:147` | Handball `x:1h_totals_0.5&2h_totals_0.5&totals_0.5` (and `x:rt_totals_0.5&totals_0.5`, `x:rt_btts&btts`) prunes reachable `under+under+over` (`0-0 reg + 1-0 OT`). | **CLOSED** in `AG-MARKETS` Wave 1 commit `468917b`. |
-| **`R19-COMBO-SETTLEMENT-3`** | `surebet/settlement.py:43-50, 110-125` | `market_families` does not expand `x:*` combo constituent parts, so a constituent `INCOMPATIBLE` settlement tier fails to propagate to the enclosing combo market. | **LOGGED** by `AG-MARKETS` for Wave 1 `settlement-impl`. |
+| **`R19-COMBO-SETTLEMENT-3`** | `surebet/settlement.py:43-50, 110-125` | `market_families` does not expand `x:*` combo constituent parts, so a constituent `INCOMPATIBLE` settlement tier fails to propagate to the enclosing combo market. | **`[FIXED]`** in `AG-MARKETS` commit `dd3a300` (`surebet/settlement.py` expands `x:*` via `combo_parts` into `["combo", *part_families]`). |
 
-- **Branch Isolation:** `surebet/markets.py`, `surebet/ingestion/semantics.py`, and `surebet/settlement.py` were intentionally left untouched on `feat/r19-lean4-verified` to prevent cross-stream merge conflicts. `verify_arb_partition_r19.py` audits all 3 cleanly (default mode exits `0`; `--strict-upstream` exits `1` with exact reproducers and automatically flips to `FIXED` once `feat/r19-market-classification` merges).
+- **Cross-Branch Verification & Isolation:** `surebet/markets.py`, `surebet/ingestion/semantics.py`, and `surebet/settlement.py` were intentionally left untouched on `feat/r19-lean4-verified` to prevent cross-stream merge conflicts. Running `verify_arb_partition_r19.py --strict-upstream` read-only against `AG-MARKETS` (`feat/r19-market-classification` @ `dd3a300`) exits **`0` with 17,043 exact-`Fraction` checks, 0 divergences, and all 3/3 tracked upstream bugs automatically flipped to `[FIXED]`** (with all 8 `settlement_tiers` exclusion guards intact).
 
-### 5.3 One Formal Verifier Harness Bug — **FIXED (`9eec0c0`)**
+### 5.3 Formal Verifier Harness Hardening & `AG-REVIEW` P1/P2 Remediation — **FIXED**
 
-- **Location:** `formal/verify/check_lean_static.py` (`verify_lake_axiom_output`, originally line `288`, now lines `296-330`).
-- **Root Cause:** Single-line regex failed to match Lean 4.14.0's 2–3-line pretty-printer wrapped `#print axioms` output on long theorem names (`WholeEuroAlloc.fixed_leg1_capped_no_profitable_euro_iff_storno` plus 5 theorems in `ExecutionStateMachine.lean`), causing false-negative missing-axiom errors under `--lake`.
-- **Fix & Self-Tests (`9eec0c0`):** Replaced line-by-line parsing with a `re.MULTILINE` `finditer` parser handling both single-line and multiline wrapped axiom lists, and added positive + negative unit tests in `surebet/formal_tests.py` explicitly verifying wrapped `sorryAx`, `CustomAxiom`, `ofReduceBool`, and `trustCompiler` rejection.
+1. **Multiline `#print axioms` parser & zero-warning gate (`formal/verify/check_lean_static.py`, `surebet/formal_tests.py`):**
+   - Original single-line regex at `check_lean_static.py:288` missed Lean 4.14.0's 2–3-line wrapped `#print axioms` output on long theorem names (`WholeEuroAlloc.fixed_leg1_capped_no_profitable_euro_iff_storno` + 5 theorems in `ExecutionStateMachine.lean`). Fixed in `9eec0c0` with a `re.MULTILINE` `finditer` parser plus wrapped `sorryAx`/`CustomAxiom`/`ofReduceBool`/`trustCompiler` rejection self-tests in `surebet/formal_tests.py`.
+   - Hardened per `AG-REVIEW` **P2-3**: `depends\s+on\s+axioms:` whitespace-flexible matching and strict failure on Lean `warning:` lines in `run_lake_build()` and `lake env lean` output, with dedicated unit tests in `surebet/formal_tests.py`.
+2. **`.git`-free release tarball resilience (`formal/verify/verify_execution_state_machine.py` — `AG-REVIEW` P1-1 & P2-1):**
+   - Previous loader invoked `git archive 31c16774` unconditionally when `surebet/execution/` was absent, crashing with `CalledProcessError(128)` inside `.git`-free release tarballs (`deploy/bin/surebet-release`) or shallow clones.
+   - Fixed with a 3-tier loader: (a) if `surebet/execution/` exists on disk (or is installed) → `direct_import` (fails loudly on any import error, never silently downgrades); (b) else if inside a git worktree containing `31c16774:surebet/execution` → `git_archive:31c16774` extracted with `tarfile.extractall(..., filter="data")` when supported and full `sys.modules["surebet"].__path__`, `sys.path`, and temp-dir cleanup in `finally`; (c) else → exits non-zero (`rc=2`) if `--require-python` is passed, or executes a self-contained Lean-spec invariant pass (`source="spec_only_no_git"`, **6,223** genuine checks across all 5 invariant families, `0` divergences).
+3. **Domain label polish (`AG-REVIEW` P2-2 & P2-4):**
+   - Aligned cosmetic labels (`Domain 6` in `verify_execution_state_machine.py`, `Domain 7` in `verify_arb_partition_r19.py`) and updated this report to remove stale pre-report HEAD references and reflect `AG-MARKETS` `dd3a300` & `AG-PHASEB-RO` verification results.
 
 ### 5.4 Phase B Execution State Machine Audit — **0 COUNTEREXAMPLES / 0 DIVERGENCES**
 
-- Audited `31c16774:surebet/execution/` (`origin/feat/phase-b-execution`) and cross-checked against `AG-PHASEB-RO` (`feat/r19-phaseb-readonly-readers`, HEAD `26af7d3`).
+- Audited `31c16774:surebet/execution/` (`origin/feat/phase-b-execution`) and cross-checked against `AG-PHASEB-RO` (`feat/r19-phaseb-readonly-readers`, HEAD `26af7d3` / `308fe9e`).
 - Verified `git diff 31c16774..26af7d3` is empty across all 5 core modules (`journal.py`, `state_machine.py`, `storno.py`, `adapter.py`, `replay.py`).
-- All **65 public (+ 2 private) Lean theorems** and **4,865 adversarial checks** (3,841 sequences, 2,022 live SQLite transitions) aligned 100% with **0 counterexamples** and **0 divergences**.
+- All **65 public (+ 2 private) Lean theorems** and **4,865 adversarial checks** (3,841 sequences, 2,022 live SQLite transitions) aligned 100% with **0 counterexamples** and **0 divergences** — verified via both `git_archive:31c16774` and `direct_import` (against `AG-PHASEB-RO` / extracted `surebet/execution/`), plus **6,223** pure-spec checks (`0` divergences) in `.git`-free release tarballs.
 
 ---
 
-## 6. Exact Verification Command Results (HEAD `9eec0c0`)
+## 6. Exact Verification Command Results (`feat/r19-lean4-verified`)
 
-Every verification gate below was executed cleanly on `feat/r19-lean4-verified` (`9eec0c0`) with `Lean 4.14.0` / `Lake 5.0.0-410fab7` and independently re-audited:
+Every verification gate below was executed cleanly on `feat/r19-lean4-verified` with `Lean 4.14.0` / `Lake 5.0.0-410fab7` and independently re-audited:
 
 | # | Command | Result | Exact Summary Output |
 |---|---|---|---|
 | 1 | `cd formal/lean && lake clean && lake build` | **PASS (`rc=0`)** | 0 errors, 0 warnings across all 6 Lake roots (`ArbPartition`, `WholeEuroAlloc`, `LedgerInvariants`, `SubsetIdentity`, `ExecutionStateMachine`, `ArbPartitionR19`). |
-| 2 | `python3 formal/verify/check_lean_static.py --lake` | **PASS (`rc=0`)** | `FORMAL LEAN STATIC AUDIT: PASS \| 295 public theorems (+103 private) \| 295/295 #print axioms \| 0 sorry/admit/custom-axiom \| 31.978s` |
+| 2 | `python3 formal/verify/check_lean_static.py --lake` | **PASS (`rc=0`)** | `FORMAL LEAN STATIC AUDIT: PASS \| 295 public theorems (+103 private) \| 295/295 #print axioms \| 0 sorry/admit/custom-axiom` (strict zero-warning enforcement). |
 | 3 | Independent `lake env lean --stdin` `#print axioms` audit | **PASS (`rc=0`)** | 295/295 public theorems across all 6 built modules depend ONLY on `{propext, Classical.choice, Quot.sound}` (or none); 0 `sorryAx`. |
-| 4 | `python3 formal/verify/run_all.py -q` | **PASS (`rc=0`)** | `OVERALL: PASS \| TOTAL CHECKS/CASES: 184,420 \| TOTAL DIVERGENCES: 0 \| ELAPSED: 30.05s` |
+| 4 | `python3 formal/verify/run_all.py -q` | **PASS (`rc=0`)** | `OVERALL: PASS \| TOTAL CHECKS/CASES: 184,420 \| TOTAL DIVERGENCES: 0` |
 | 5 | `python3 -m surebet.formal_tests --lake -q` | **PASS (`rc=0`)** | `formal_tests static: PASS (295 public theorems, 295/295 #print axioms, 0 sorry/admit/custom-axiom)` + `formal_tests adversarial: PASS (184,420 checks/cases, 0 divergences)` |
-| 6 | `python3 -m unittest -v surebet.formal_tests` | **PASS (`rc=0`)** | `Ran 3 tests in 31.368s — OK` (including multiline `#print axioms` positive & negative rejection self-tests). |
-| 7 | 12 `surebet` identity / matching / publication / inspector suites | **ALL PASS (`rc=0`)** | `verified_identity_tests`, `fixture_proof_tests`, `identity_r13_fragility_tests`, `identity_resolver_tests`, `identity_evaluation_tests`, `matching_tests` (55 tests), `publication_tests`, `verified_registry_tests`, `wave1_matching_tests`, `inspector.tests_compare`, `overlap_delivery_tests`, `publication_freshness_tests`. |
+| 6 | `python3 -m unittest -v surebet.formal_tests` | **PASS (`rc=0`)** | All formal static, multiline `#print axioms`, zero-warning, `.git`-free tarball, and adversarial gate tests OK. |
+| 7 | `.git`-free release tarball (`git archive HEAD` → `verify_execution_state_machine.py`) | **PASS (`rc=0` / `--require-python` `rc=2`)** | Default: `source="spec_only_no_git"`, **6,223 checks, 0 divergences** (`0.023s`); `--require-python`: fails loudly (`rc=2`); with `surebet/execution/`: `source="direct_import"`, **4,865 checks, 0 divergences** (broken import fails loudly). |
+| 8 | Cross-branch audits (`AG-MARKETS` `dd3a300`, `AG-PHASEB-RO`) | **PASS (`rc=0`)** | `verify_arb_partition_r19.py --strict-upstream` @ `dd3a300`: **17,043 checks, 0 divergences, 3/3 `[FIXED]`**; `verify_execution_state_machine.py` (`direct_import`) @ `AG-PHASEB-RO`: **4,865 checks, 0 divergences**. |
+| 9 | 12 `surebet` identity / matching / publication / inspector suites | **ALL PASS (`rc=0`)** | `verified_identity_tests`, `fixture_proof_tests`, `identity_r13_fragility_tests`, `identity_resolver_tests`, `identity_evaluation_tests`, `matching_tests` (55 tests), `publication_tests`, `verified_registry_tests`, `wave1_matching_tests`, `inspector.tests_compare`, `overlap_delivery_tests`, `publication_freshness_tests`. |
 
 ---
 
 ## 7. Cross-Panel `/rex` Coordination Summary
 
-- **`AG-MARKETS` (`feat/r19-market-classification`, Wave 1 commit `468917b`):**
+- **`AG-MARKETS` (`feat/r19-market-classification`, Wave 1 commits `468917b`, `a0bd592`, `dd3a300`):**
   - Locked `formal/lean/*` and `formal/verify/*` ownership strictly to `AG-LEAN` and aligned on the 7-field market-family contract schema.
-  - Reported `R19-COMBO-OT-1`, `R19-COMBO-OT-2`, and `R19-COMBO-SETTLEMENT-3` with exact Lean counterexamples and Python reproducers (`R19-COMBO-OT-1` & `R19-COMBO-OT-2` verified closed in `468917b`; `R19-COMBO-SETTLEMENT-3` logged for `settlement-impl`).
-  - Audited `468917b` read-only and confirmed every newly introduced market family (`oddeven`, soccer `corners`, esports `maps`/`map1..5`, soccer `dc` axis unlock) is 100% covered by `ArbPartitionR19.lean` with zero new false-arb issues detected.
-- **`AG-PHASEB-RO` (`feat/r19-phaseb-readonly-readers`, HEAD `26af7d3`):**
+  - Reported `R19-COMBO-OT-1`, `R19-COMBO-OT-2`, and `R19-COMBO-SETTLEMENT-3` with exact Lean counterexamples and Python reproducers; verified **all 3/3 `[FIXED]`** on `dd3a300` via `verify_arb_partition_r19.py --strict-upstream` (**17,043 checks, 0 divergences**).
+  - Audited `468917b` and `dd3a300` read-only and confirmed every newly introduced market family (`oddeven`, soccer `corners`, esports `maps`/`map1..5`, soccer `dc` axis unlock, `eh`/`margin` boundary behavior) and all 8 `settlement_tiers` exclusion guards are 100% covered with zero new false-arb issues.
+- **`AG-PHASEB-RO` (`feat/r19-phaseb-readonly-readers`, HEAD `26af7d3` / `308fe9e`):**
   - Synced schema contract for all 16 states, 34 edges, R16 storno priority matrix, dual-proof refund guard, and SQLite WAL journal replay idempotency.
-  - Confirmed empty `git diff 31c16774..26af7d3` across all 5 core execution files and **0 counterexamples** across 4,865 adversarial checks.
+  - Confirmed empty `git diff 31c16774..26af7d3` across all 5 core execution files and **0 counterexamples** across 4,865 adversarial checks (`direct_import` PASS).
 - **`AG-MAIN`:**
-  - Delivered kickoff acknowledgment and obtained explicit exclusive-ownership clearance before committing the surgical `surebet/matcher.py` + `surebet/verified_identity_tests.py` soundness fix (`0a7f9c0`).
+  - Delivered kickoff acknowledgment, obtained explicit exclusive-ownership clearance before committing the surgical `surebet/matcher.py` + `surebet/verified_identity_tests.py` soundness fix (`0a7f9c0`), and sent `AG-REVIEW` submission status pings.
 
 ---
 
@@ -190,5 +197,6 @@ Every verification gate below was executed cleanly on `feat/r19-lean4-verified` 
 | 4 | `654ec01` (`654ec01b2864da19c797e68c468ce4fda80473a2`) | `formal(lean): add ExecutionStateMachine.lean and Phase B adversarial verifier` | `formal/lean/ExecutionStateMachine.lean`, `formal/verify/verify_execution_state_machine.py` (`2 files, +4676`) |
 | 5 | `2503080` (`250308075de3c54ec6fad6b9274361bb9b744893`) | `formal(lean): add ArbPartitionR19.lean and R19 market-partition verifier` | `formal/lean/ArbPartitionR19.lean`, `formal/verify/verify_arb_partition_r19.py` (`2 files, +3304`) |
 | 6 | `9eec0c0` (`9eec0c01d424d43d28a427247106f4f8f410db17`) | `formal(verify): integrate all 6 Lean modules, fix multiline axiom parser, update formal tests` | `formal/README.md`, `formal/lean/lakefile.toml`, `formal/verify/{check_lean_static,run_all}.py`, `surebet/formal_tests.py` (`5 files, +205/-80`) |
+| 7 | `23bf90f` (`23bf90f9667e54b58a47a1fde8745b97f776acb4`) | `docs(formal): add LEAN4_VERIFICATION_REPORT.md` | `docs/LEAN4_VERIFICATION_REPORT.md` (`1 file, +194`) |
 
-*(Followed by the documentation commit adding this report, `docs/LEAN4_VERIFICATION_REPORT.md`.)*
+*(Followed by the `AG-REVIEW` P1/P2 remediation commit updating `formal/verify/{verify_execution_state_machine,verify_arb_partition_r19,check_lean_static}.py`, `surebet/formal_tests.py`, and this report.)*

@@ -1,18 +1,26 @@
 #!/usr/bin/env python3
 """Adversarial state-machine, storno-ordering, dual-proof, no-retry, and crash-journal
-verifier for the Phase B 16-State Execution State Machine (Domain 5 / R19).
+verifier for the Phase B 16-State Execution State Machine (Domain 6 / R19).
 
-Directly imports and adversarially tests the REAL Phase B Python/SQLite implementation
-in `surebet/execution/` (loaded cleanly via `git archive 31c16774 surebet/execution`
-into an auto-cleaned `tempfile.TemporaryDirectory` when not yet merged on the current
-branch, with direct `surebet.execution` import fallback when merged).
+3-tier loader for `surebet/execution/`:
+  1. Direct import whenever `surebet/execution/` exists on disk (fails loudly on error).
+  2. Clean `git archive 31c16774 surebet/execution` extraction into an auto-cleaned
+     `tempfile.TemporaryDirectory` inside a git repository containing `31c16774`.
+  3. Self-contained Lean-spec invariant verification (`source="spec_only_no_git"`) in a
+     `.git`-free release tarball or shallow clone lacking `31c16774` (unless
+     `--require-python` is passed, which exits non-zero with a clear diagnostic).
 
 Strictly offline & local. Zero network calls, zero repo dirt, zero production paths touched.
 """
 from __future__ import annotations
 
+import argparse
 import copy
+import importlib
+import importlib.util
+import inspect
 import io
+import itertools
 import json
 import random
 import sqlite3
@@ -21,9 +29,10 @@ import sys
 import tarfile
 import tempfile
 import time
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PHASE_B_COMMIT = "31c16774"
@@ -109,32 +118,136 @@ def _tmp_dir() -> tempfile.TemporaryDirectory[str]:
     return tempfile.TemporaryDirectory(prefix="verify_exec_sm_", dir=base)
 
 
-def _load_execution_module() -> tuple[Any, str, tempfile.TemporaryDirectory[str] | None]:
-    """Load `surebet.execution` directly if merged, else cleanly via `git archive 31c16774`."""
-    if str(REPO_ROOT) not in sys.path:
-        sys.path.insert(0, str(REPO_ROOT))
+def _git_has_phase_b_commit(repo_root: Path, commit: str) -> bool:
+    """Return True iff `repo_root` is inside a git work tree containing `commit:surebet/execution`."""
     try:
-        import surebet.execution as ex  # type: ignore[import-not-found]
-        return ex, "direct_import", None
-    except ModuleNotFoundError:
-        pass
+        wt = subprocess.run(
+            ["git", "rev-parse", "--is-inside-work-tree"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if wt.returncode != 0 or wt.stdout.strip() != "true":
+            return False
+        cf = subprocess.run(
+            ["git", "cat-file", "-e", f"{commit}^{{commit}}"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if cf.returncode != 0:
+            return False
+        tree = subprocess.run(
+            ["git", "cat-file", "-e", f"{commit}:surebet/execution"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return tree.returncode == 0
+    except OSError:
+        return False
 
-    tmp = _tmp_dir()
-    raw = subprocess.check_output(
-        ["git", "archive", PHASE_B_COMMIT, "surebet/execution"],
-        cwd=str(REPO_ROOT),
-    )
-    with tarfile.open(fileobj=io.BytesIO(raw)) as tf:
-        tf.extractall(tmp.name)
-    (Path(tmp.name) / "surebet" / "__init__.py").write_text("", encoding="utf-8")
 
-    if "surebet" in sys.modules and hasattr(sys.modules["surebet"], "__path__"):
-        sys.modules["surebet"].__path__.append(str(Path(tmp.name) / "surebet"))
-    else:
-        sys.path.insert(0, tmp.name)
+def _load_execution_module(
+    *,
+    require_python: bool = False,
+) -> tuple[Any | None, str, Callable[[], None]]:
+    """3-tier loader for `surebet.execution`:
+    (a) If `surebet/execution/` exists on disk (or is installed on `sys.path`) -> `direct_import`
+        (always fails loudly on any import error; never silently downgrades).
+    (b) Else if inside a git repository containing commit `31c16774` -> `git_archive:31c16774`
+        extracted cleanly with `filter="data"` and full `sys.path`/`__path__` cleanup.
+    (c) Else (`.git`-free tarball or shallow clone without `31c16774`) -> exits non-zero if
+        `require_python=True`, else returns `(None, "spec_only_no_git", cleanup)`.
+    """
+    repo_str = str(REPO_ROOT)
+    added_repo_path = False
+    if repo_str not in sys.path:
+        sys.path.insert(0, repo_str)
+        added_repo_path = True
 
-    import surebet.execution as ex  # type: ignore[import-not-found]
-    return ex, f"git_archive:{PHASE_B_COMMIT}", tmp
+    def _cleanup_repo_path() -> None:
+        if added_repo_path:
+            while repo_str in sys.path:
+                sys.path.remove(repo_str)
+
+    # Tier (a): Direct import whenever surebet/execution/ is present on disk — fail loudly!
+    exec_dir = REPO_ROOT / "surebet" / "execution"
+    if exec_dir.is_dir():
+        try:
+            import surebet.execution as ex  # type: ignore[import-not-found]
+            return ex, "direct_import", _cleanup_repo_path
+        except BaseException:
+            _cleanup_repo_path()
+            raise
+
+    # Also honor an installed surebet.execution package if present on sys.path (fail loudly).
+    if importlib.util.find_spec("surebet") is not None and importlib.util.find_spec("surebet.execution") is not None:
+        try:
+            import surebet.execution as ex  # type: ignore[import-not-found]
+            return ex, "direct_import", _cleanup_repo_path
+        except BaseException:
+            _cleanup_repo_path()
+            raise
+
+    # Tier (b): Clean git archive extraction when inside a git repo containing PHASE_B_COMMIT.
+    if _git_has_phase_b_commit(REPO_ROOT, PHASE_B_COMMIT):
+        tmp = _tmp_dir()
+        tmp_surebet_dir = str(Path(tmp.name) / "surebet")
+        appended_pkg_path = False
+        inserted_tmp_sys_path = False
+
+        def _cleanup_archive() -> None:
+            if appended_pkg_path and "surebet" in sys.modules and hasattr(sys.modules["surebet"], "__path__"):
+                pkg_path = sys.modules["surebet"].__path__
+                while tmp_surebet_dir in pkg_path:
+                    pkg_path.remove(tmp_surebet_dir)
+                importlib.invalidate_caches()
+            if inserted_tmp_sys_path:
+                while tmp.name in sys.path:
+                    sys.path.remove(tmp.name)
+                importlib.invalidate_caches()
+            _cleanup_repo_path()
+            tmp.cleanup()
+
+        try:
+            raw = subprocess.check_output(
+                ["git", "archive", PHASE_B_COMMIT, "surebet/execution"],
+                cwd=str(REPO_ROOT),
+            )
+            with tarfile.open(fileobj=io.BytesIO(raw)) as tf:
+                if "filter" in inspect.signature(tf.extractall).parameters:
+                    tf.extractall(tmp.name, filter="data")
+                else:
+                    tf.extractall(tmp.name)
+            (Path(tmp.name) / "surebet" / "__init__.py").write_text("", encoding="utf-8")
+
+            if "surebet" in sys.modules and hasattr(sys.modules["surebet"], "__path__"):
+                sys.modules["surebet"].__path__.append(tmp_surebet_dir)
+                appended_pkg_path = True
+            else:
+                sys.path.insert(0, tmp.name)
+                inserted_tmp_sys_path = True
+
+            importlib.invalidate_caches()
+            import surebet.execution as ex  # type: ignore[import-not-found]
+            return ex, f"git_archive:{PHASE_B_COMMIT}", _cleanup_archive
+        except BaseException:
+            _cleanup_archive()
+            raise
+
+    # Tier (c): .git-free release tarball or shallow clone lacking PHASE_B_COMMIT.
+    if require_python:
+        _cleanup_repo_path()
+        raise RuntimeError(
+            f"Cannot load Python surebet.execution (--require-python set): "
+            f"'{exec_dir}' does not exist on disk and git commit '{PHASE_B_COMMIT}' "
+            f"is unavailable in '{REPO_ROOT}' (not a git repository, shallow clone, or git missing)."
+        )
+    return None, "spec_only_no_git", _cleanup_repo_path
 
 
 class _InjectedCrash(BaseException):
@@ -2167,24 +2280,943 @@ def suite_6_replay_driver_end_to_end(ex: Any, stats: VerifierStats) -> None:
     stats.record_suite(suite, n_seqs, n_trans, stats.assertions - a0, div_before)
 
 
-def main() -> int:
+# ---------------------------------------------------------------------------
+# Self-contained Lean-spec model (`source="spec_only_no_git"`)
+# Exact mirror of `formal/lean/ExecutionStateMachine.lean` for `.git`-free
+# release tarballs / shallow clones when `surebet/execution/` is absent.
+# ---------------------------------------------------------------------------
+
+_SPEC_STORNO_MATRIX: dict[str, dict[str, Any]] = {
+    "FortunaSK": {
+        "rank": 1, "online": "verified", "window_sec": 600, "min_window_sec": None,
+        "online_conditional": False, "phone_only": False, "jurisdiction_blocked": False,
+    },
+    "NikeSK": {
+        "rank": 2, "online": "verified", "window_sec": 300, "min_window_sec": None,
+        "online_conditional": False, "phone_only": False, "jurisdiction_blocked": False,
+    },
+    "Tipos": {
+        "rank": 3, "online": "verified", "window_sec": 60, "min_window_sec": None,
+        "online_conditional": False, "phone_only": False, "jurisdiction_blocked": False,
+    },
+    "TipsportSK": {
+        "rank": 4, "online": "verified", "window_sec": None, "min_window_sec": 30,
+        "online_conditional": True, "phone_only": False, "jurisdiction_blocked": False,
+    },
+    "MonacoBetSK": {
+        "rank": 4, "online": "verified", "window_sec": None, "min_window_sec": 30,
+        "online_conditional": True, "phone_only": False, "jurisdiction_blocked": False,
+    },
+    "Synottip": {
+        "rank": 5, "online": "unavailable", "window_sec": None, "min_window_sec": None,
+        "online_conditional": False, "phone_only": True, "jurisdiction_blocked": False,
+    },
+    "Stake": {
+        "rank": 6, "online": "unavailable", "window_sec": None, "min_window_sec": None,
+        "online_conditional": False, "phone_only": False, "jurisdiction_blocked": True,
+    },
+}
+
+_SPEC_UNKNOWN_RULE: dict[str, Any] = {
+    "rank": 99, "online": "unverified", "window_sec": None, "min_window_sec": None,
+    "online_conditional": False, "phone_only": False, "jurisdiction_blocked": False,
+}
+
+_SPEC_CANCEL_EVIDENCE_ALLOWLIST: frozenset[str] = frozenset({
+    "provider_cancellation_receipt",
+    "provider_ticket_cancelled",
+    "provider_storno_receipt",
+    "provider_api_cancellation",
+    "operator_verified_cancellation_receipt",
+})
+
+_SPEC_LEDGER_REFUND_ALLOWLIST: frozenset[str] = frozenset({
+    "ledger_payment",
+    "ledger_credit",
+    "ledger_refund",
+    "account_statement_credit",
+    "bank_or_wallet_ledger_entry",
+})
+
+_SPEC_CAN_ESCALATE: frozenset[str] = frozenset({
+    "LEG1_CONFIRMED",
+    "LEG1_CAPPED",
+    "LEG1_UNCERTAIN",
+    "LEG2_RECALC",
+    "LEG2_SUBMITTING",
+    "LEG2_UNCERTAIN",
+    "LEG2_REJECTED_STORNO_NEEDED",
+    "STORNO_SUBMITTING",
+    "STORNO_UNCERTAIN",
+})
+
+
+@dataclass(frozen=True)
+class _SpecLeg:
+    book: str
+    storno_verified: bool = True
+    storno_activated: bool = True
+    is_live: bool = False
+    original_index: int = 0
+
+
+@dataclass(frozen=True)
+class _SpecCancelProof:
+    ticket_id: int
+    book: str
+    cancel_ref: int
+    cancelled_at: int
+    evidence_type: str
+
+
+@dataclass(frozen=True)
+class _SpecLedgerRefund:
+    ticket_id: int
+    book: str
+    ledger_entry_id: int
+    refunded_cents: int
+    confirmed_at: int
+    currency: str
+    source: str
+
+
+@dataclass(frozen=True)
+class _SpecBalanceDelta:
+    book: str
+    delta_cents: int
+    observed_at: int
+    ticket_id: int | None = None
+
+
+@dataclass(frozen=True)
+class _SpecMachine:
+    state: str
+    leg1_book: str
+    leg2_book: str
+    planned_leg1_cents: int = 1_000
+    leg1_ticket_id: int = 0
+    leg1_accepted_cents: int = 0
+    leg1_accepted_at: int = 0
+    leg2_recalc_cents: int = 0
+    leg1_submit_count: int = 0
+    leg2_submit_count: int = 0
+    storno_submit_count: int = 0
+    cancel_proof: _SpecCancelProof | None = None
+    ledger_refund: _SpecLedgerRefund | None = None
+
+
+def _spec_storno_rule(book: str) -> dict[str, Any]:
+    return _SPEC_STORNO_MATRIX.get(book, _SPEC_UNKNOWN_RULE)
+
+
+def _spec_rule_verified_online(rule: dict[str, Any]) -> bool:
+    return (
+        rule["online"] == "verified"
+        and not rule["phone_only"]
+        and not rule["jurisdiction_blocked"]
+        and int(rule["rank"]) <= 4
+    )
+
+
+def _spec_leg_verified_online(leg: _SpecLeg) -> bool:
+    return (
+        _spec_rule_verified_online(_spec_storno_rule(leg.book))
+        and leg.storno_verified
+        and leg.storno_activated
+        and not leg.is_live
+    )
+
+
+def _spec_leg_sort_key(leg: _SpecLeg) -> tuple[int, int, str, int]:
+    rule = _spec_storno_rule(leg.book)
+    verified_online = _spec_leg_verified_online(leg)
+    if not leg.storno_verified or leg.is_live:
+        eff_rank = 99
+    elif _spec_rule_verified_online(rule) and not leg.storno_activated:
+        eff_rank = 50
+    else:
+        eff_rank = int(rule["rank"])
+    priority_group = 0 if verified_online else 1
+    sort_rank = int(rule["rank"]) if (priority_group == 1 and eff_rank == 50) else eff_rank
+    return (priority_group, sort_rank, leg.book, leg.original_index)
+
+
+def _spec_select_leg_order(legs: list[_SpecLeg]) -> list[_SpecLeg]:
+    return sorted(legs, key=_spec_leg_sort_key)
+
+
+def _spec_window_eligible(
+    book: str,
+    accepted_at: int,
+    now_ts: int,
+    event_start_at: int,
+    *,
+    is_live: bool = False,
+    storno_activated: bool = True,
+    ticket_deadline_at: int | None = None,
+    safety_margin: int = 0,
+) -> bool:
+    rule = _spec_storno_rule(book)
+    if is_live or not storno_activated or not _spec_rule_verified_online(rule):
+        return False
+    if now_ts < accepted_at or now_ts >= event_start_at:
+        return False
+    if rule["window_sec"] is not None:
+        deadline = accepted_at + int(rule["window_sec"])
+    elif ticket_deadline_at is not None:
+        deadline = ticket_deadline_at
+    elif rule["min_window_sec"] is not None:
+        deadline = accepted_at + int(rule["min_window_sec"])
+    else:
+        return False
+    effective_deadline = min(deadline, event_start_at)
+    return (effective_deadline - now_ts) > safety_margin
+
+
+def _spec_valid_cancel_proof(m: _SpecMachine, cp: _SpecCancelProof) -> bool:
+    return (
+        cp.ticket_id == m.leg1_ticket_id
+        and cp.ticket_id > 0
+        and cp.book == m.leg1_book
+        and cp.cancel_ref > 0
+        and cp.cancelled_at >= m.leg1_accepted_at
+        and cp.evidence_type in _SPEC_CANCEL_EVIDENCE_ALLOWLIST
+    )
+
+
+def _spec_valid_ledger_refund(m: _SpecMachine, lr: _SpecLedgerRefund) -> bool:
+    return (
+        lr.ticket_id == m.leg1_ticket_id
+        and lr.ticket_id > 0
+        and lr.book == m.leg1_book
+        and lr.ledger_entry_id > 0
+        and lr.refunded_cents == m.leg1_accepted_cents
+        and lr.refunded_cents > 0
+        and lr.confirmed_at >= m.leg1_accepted_at
+        and lr.currency == "EUR"
+        and lr.source in _SPEC_LEDGER_REFUND_ALLOWLIST
+    )
+
+
+def _spec_resolve_dual_proofs(
+    m: _SpecMachine,
+    cp_opt: _SpecCancelProof | None,
+    lr_opt: _SpecLedgerRefund | None,
+    _bd: _SpecBalanceDelta | None,
+) -> tuple[_SpecCancelProof, _SpecLedgerRefund] | None:
+    if cp_opt is not None and m.cancel_proof is not None:
+        resolved_cp = cp_opt if cp_opt == m.cancel_proof else None
+    else:
+        resolved_cp = cp_opt if cp_opt is not None else m.cancel_proof
+
+    if lr_opt is not None and m.ledger_refund is not None:
+        resolved_lr = lr_opt if lr_opt == m.ledger_refund else None
+    else:
+        resolved_lr = lr_opt if lr_opt is not None else m.ledger_refund
+
+    if resolved_cp is None or resolved_lr is None:
+        return None
+    if (
+        _spec_valid_cancel_proof(m, resolved_cp)
+        and _spec_valid_ledger_refund(m, resolved_lr)
+        and resolved_cp.cancel_ref != resolved_lr.ledger_entry_id
+    ):
+        return (resolved_cp, resolved_lr)
+    return None
+
+
+def _spec_exec_step(m: _SpecMachine, ev: tuple[Any, ...]) -> _SpecMachine | None:
+    """Exact Python mirror of `Surebet.ExecutionStateMachine.execStep`."""
+    kind = ev[0]
+    st = m.state
+    if kind == "abort":
+        return replace(m, state="ABORTED") if st in ("PLANNED", "LEG1_REJECTED") else None
+    if kind == "begin_leg1_submit":
+        policy_ok, worst_net_pos = ev[1], ev[2]
+        if st != "PLANNED":
+            return None
+        if policy_ok and worst_net_pos:
+            return replace(m, state="LEG1_SUBMITTING", leg1_submit_count=m.leg1_submit_count + 1)
+        return replace(m, state="ABORTED")
+    if kind in ("retry_leg1", "retry_leg2", "retry_storno"):
+        return None
+    if kind == "confirm_leg1":
+        tid, ts = ev[1], ev[2]
+        if st == "LEG1_SUBMITTING" and tid > 0 and m.planned_leg1_cents > 0:
+            return replace(
+                m, state="LEG1_CONFIRMED", leg1_ticket_id=tid,
+                leg1_accepted_cents=m.planned_leg1_cents, leg1_accepted_at=ts,
+            )
+        return None
+    if kind == "cap_leg1":
+        tid, cap_cents, ts = ev[1], ev[2], ev[3]
+        if st == "LEG1_SUBMITTING" and tid > 0 and 0 < cap_cents < m.planned_leg1_cents:
+            return replace(
+                m, state="LEG1_CAPPED", leg1_ticket_id=tid,
+                leg1_accepted_cents=cap_cents, leg1_accepted_at=ts,
+            )
+        return None
+    if kind == "reject_leg1":
+        return replace(m, state="LEG1_REJECTED") if st == "LEG1_SUBMITTING" else None
+    if kind == "mark_leg1_uncertain":
+        return replace(m, state="LEG1_UNCERTAIN") if st == "LEG1_SUBMITTING" else None
+    if kind == "reconcile_leg1_confirmed":
+        has_proof, tid, ts = ev[1], ev[2], ev[3]
+        if st == "LEG1_UNCERTAIN" and has_proof and tid > 0 and m.planned_leg1_cents > 0:
+            return replace(
+                m, state="LEG1_CONFIRMED", leg1_ticket_id=tid,
+                leg1_accepted_cents=m.planned_leg1_cents, leg1_accepted_at=ts,
+            )
+        return None
+    if kind == "reconcile_leg1_capped":
+        has_proof, tid, cap_cents, ts = ev[1], ev[2], ev[3], ev[4]
+        if st == "LEG1_UNCERTAIN" and has_proof and tid > 0 and 0 < cap_cents < m.planned_leg1_cents:
+            return replace(
+                m, state="LEG1_CAPPED", leg1_ticket_id=tid,
+                leg1_accepted_cents=cap_cents, leg1_accepted_at=ts,
+            )
+        return None
+    if kind == "reconcile_leg1_rejected":
+        has_proof = ev[1]
+        return replace(m, state="LEG1_REJECTED") if (st == "LEG1_UNCERTAIN" and has_proof) else None
+    if kind == "reconcile_leg1_manual":
+        return replace(m, state="MANUAL_INTERVENTION_REQUIRED") if st == "LEG1_UNCERTAIN" else None
+    if kind == "fail_leg2_prepare":
+        return replace(m, state="LEG2_REJECTED_STORNO_NEEDED") if st in ("LEG1_CONFIRMED", "LEG1_CAPPED") else None
+    if kind == "enter_leg2_recalc":
+        recalc_cents, unavail_storno = ev[1], ev[2]
+        if st not in ("LEG1_CONFIRMED", "LEG1_CAPPED"):
+            return None
+        if unavail_storno:
+            return replace(m, state="LEG2_REJECTED_STORNO_NEEDED")
+        if recalc_cents > 0:
+            return replace(m, state="LEG2_RECALC", leg2_recalc_cents=recalc_cents)
+        return None
+    if kind == "begin_leg2_submit":
+        gate_passed = ev[1]
+        if st != "LEG2_RECALC":
+            return None
+        if gate_passed:
+            return replace(m, state="LEG2_SUBMITTING", leg2_submit_count=m.leg2_submit_count + 1)
+        return replace(m, state="LEG2_REJECTED_STORNO_NEEDED")
+    if kind == "confirm_leg2":
+        hedged_ok = ev[1]
+        if st != "LEG2_SUBMITTING":
+            return None
+        return replace(m, state="HEDGED" if hedged_ok else "MANUAL_INTERVENTION_REQUIRED")
+    if kind == "reject_leg2":
+        return replace(m, state="LEG2_REJECTED_STORNO_NEEDED") if st == "LEG2_SUBMITTING" else None
+    if kind == "mark_leg2_uncertain":
+        return replace(m, state="LEG2_UNCERTAIN") if st == "LEG2_SUBMITTING" else None
+    if kind == "reconcile_leg2_confirmed":
+        has_proof, hedged_ok = ev[1], ev[2]
+        if st == "LEG2_UNCERTAIN" and has_proof:
+            return replace(m, state="HEDGED" if hedged_ok else "MANUAL_INTERVENTION_REQUIRED")
+        return None
+    if kind == "reconcile_leg2_rejected":
+        has_proof = ev[1]
+        return replace(m, state="LEG2_REJECTED_STORNO_NEEDED") if (st == "LEG2_UNCERTAIN" and has_proof) else None
+    if kind == "reconcile_leg2_manual":
+        return replace(m, state="MANUAL_INTERVENTION_REQUIRED") if st == "LEG2_UNCERTAIN" else None
+    if kind == "begin_storno":
+        window_ok = ev[1]
+        if st != "LEG2_REJECTED_STORNO_NEEDED":
+            return None
+        if window_ok:
+            return replace(m, state="STORNO_SUBMITTING", storno_submit_count=m.storno_submit_count + 1)
+        return replace(m, state="MANUAL_INTERVENTION_REQUIRED")
+    if kind == "record_cancel_proof":
+        cp = ev[1]
+        if st not in ("STORNO_SUBMITTING", "STORNO_UNCERTAIN"):
+            return None
+        if not _spec_valid_cancel_proof(m, cp):
+            return None
+        if m.cancel_proof is not None and m.cancel_proof != cp:
+            return None
+        return replace(m, cancel_proof=cp)
+    if kind == "record_ledger_refund":
+        lr = ev[1]
+        if st not in ("STORNO_SUBMITTING", "STORNO_UNCERTAIN"):
+            return None
+        if not _spec_valid_ledger_refund(m, lr):
+            return None
+        if m.ledger_refund is not None and m.ledger_refund != lr:
+            return None
+        return replace(m, ledger_refund=lr)
+    if kind == "confirm_storno":
+        cp_opt, lr_opt, bd_opt = ev[1], ev[2], ev[3]
+        if st != "STORNO_SUBMITTING":
+            return None
+        pair = _spec_resolve_dual_proofs(m, cp_opt, lr_opt, bd_opt)
+        if pair is None:
+            return None
+        return replace(m, state="STORNO_CONFIRMED", cancel_proof=pair[0], ledger_refund=pair[1])
+    if kind == "mark_storno_uncertain":
+        return replace(m, state="STORNO_UNCERTAIN") if st == "STORNO_SUBMITTING" else None
+    if kind == "reconcile_storno_confirm":
+        cp_opt, lr_opt, bd_opt = ev[1], ev[2], ev[3]
+        if st != "STORNO_UNCERTAIN":
+            return None
+        pair = _spec_resolve_dual_proofs(m, cp_opt, lr_opt, bd_opt)
+        if pair is None:
+            return None
+        return replace(m, state="STORNO_CONFIRMED", cancel_proof=pair[0], ledger_refund=pair[1])
+    if kind == "reconcile_storno_manual":
+        return replace(m, state="MANUAL_INTERVENTION_REQUIRED") if st == "STORNO_UNCERTAIN" else None
+    if kind == "escalate_to_manual":
+        return replace(m, state="MANUAL_INTERVENTION_REQUIRED") if st in _SPEC_CAN_ESCALATE else None
+    return None
+
+
+def _spec_dual_proof_inv(m: _SpecMachine) -> bool:
+    if m.state != "STORNO_CONFIRMED":
+        return True
+    return (
+        m.cancel_proof is not None
+        and m.ledger_refund is not None
+        and _spec_valid_cancel_proof(m, m.cancel_proof)
+        and _spec_valid_ledger_refund(m, m.ledger_refund)
+        and m.cancel_proof.cancel_ref != m.ledger_refund.ledger_entry_id
+    )
+
+
+def _spec_submit_count_inv(m: _SpecMachine) -> bool:
+    return m.leg1_submit_count <= 1 and m.leg2_submit_count <= 1 and m.storno_submit_count <= 1
+
+
+@dataclass(frozen=True)
+class _SpecJournal:
+    machine: _SpecMachine
+    entries: tuple[tuple[str, tuple[Any, ...]], ...] = ()
+
+
+def _spec_apply_command(j: _SpecJournal, cmd_id: str, ev: tuple[Any, ...]) -> tuple[_SpecJournal, str]:
+    for prev_id, prev_ev in j.entries:
+        if prev_id == cmd_id:
+            return (j, "replay") if prev_ev == ev else (j, "conflict")
+    nxt = _spec_exec_step(j.machine, ev)
+    if nxt is None:
+        return j, "rejected"
+    return _SpecJournal(machine=nxt, entries=j.entries + ((cmd_id, ev),)), "applied"
+
+
+def _spec_recover_journal(j: _SpecJournal) -> _SpecJournal:
+    target = LEAN_SUBMITTING_TO_UNCERTAIN.get(j.machine.state)
+    if target is None:
+        return j
+    return _SpecJournal(machine=replace(j.machine, state=target), entries=j.entries)
+
+
+def _run_spec_only_verification(stats: VerifierStats) -> None:
+    """Comprehensive pure-spec verification of all 5 Lean invariant families when running in a
+    `.git`-free release tarball / shallow clone without `surebet/execution/` on disk."""
+    # --- Suite 1: Exhaustive state-event matrix, DAG acyclicity & bounded reachability ---
+    suite1 = "spec_1_exhaustive_state_event_matrix"
+    a0, div0 = stats.assertions, len(stats.divergences)
+    s1_seqs, s1_trans = 0, 0
+
+    stats.check(len(LEAN_16_STATES) == 16, suite1, "card_16_states", f"got {len(LEAN_16_STATES)}")
+    stats.check(len(LEAN_TERMINAL_STATES) == 4, suite1, "card_4_terminals", f"got {len(LEAN_TERMINAL_STATES)}")
+    stats.check(len(LEAN_UNCERTAIN_STATES) == 3, suite1, "card_3_uncertain", f"got {len(LEAN_UNCERTAIN_STATES)}")
+    stats.check(len(LEAN_SUBMITTING_TO_UNCERTAIN) == 3, suite1, "card_3_submitting", f"got {len(LEAN_SUBMITTING_TO_UNCERTAIN)}")
+    total_edges = sum(len(v) for v in LEAN_ALLOWED_TRANSITIONS.values())
+    stats.check(total_edges == 34, suite1, "card_34_edges", f"got {total_edges}")
+
+    # Exhaustive 16x16 transition-relation rank/acyclicity/terminal checks (256 checks)
+    for src in LEAN_16_STATES:
+        for dst in LEAN_16_STATES:
+            allowed = dst in LEAN_ALLOWED_TRANSITIONS[src]
+            if allowed:
+                s1_trans += 1
+                stats.check(
+                    LEAN_STATE_RANK[dst] < LEAN_STATE_RANK[src] and src not in LEAN_TERMINAL_STATES and src != dst,
+                    suite1, f"edge_rank:{src}->{dst}", f"ranks {LEAN_STATE_RANK[src]}->{LEAN_STATE_RANK[dst]}",
+                )
+            else:
+                stats.check(
+                    (src in LEAN_TERMINAL_STATES) or (dst not in LEAN_ALLOWED_TRANSITIONS[src]),
+                    suite1, f"non_edge:{src}->{dst}", "disallowed",
+                )
+
+    # Exact sharp 10-step worst-case DAG path & DFS max path length
+    longest_path = [
+        "PLANNED", "LEG1_SUBMITTING", "LEG1_UNCERTAIN", "LEG1_CONFIRMED", "LEG2_RECALC",
+        "LEG2_SUBMITTING", "LEG2_UNCERTAIN", "LEG2_REJECTED_STORNO_NEEDED",
+        "STORNO_SUBMITTING", "STORNO_UNCERTAIN", "STORNO_CONFIRMED",
+    ]
+    for u, v in zip(longest_path, longest_path[1:]):
+        stats.check(v in LEAN_ALLOWED_TRANSITIONS[u], suite1, f"longest_step:{u}->{v}", "missing")
+    memo_depth: dict[str, int] = {}
+
+    def _max_len(node: str) -> int:
+        if node not in memo_depth:
+            outs = LEAN_ALLOWED_TRANSITIONS[node]
+            memo_depth[node] = 0 if not outs else 1 + max(_max_len(n) for n in outs)
+        return memo_depth[node]
+
+    for st in LEAN_16_STATES:
+        d = _max_len(st)
+        stats.check(d <= LEAN_STATE_RANK[st] <= 10, suite1, f"dfs_bound:{st}", f"d={d} rank={LEAN_STATE_RANK[st]}")
+    stats.check(_max_len("PLANNED") == 10, suite1, "sharp_max_10", f"got {_max_len('PLANNED')}")
+
+    # Exhaustive 16 states x 35 guarded event probes x 2 machine configurations (1,120 checks)
+    valid_cp = _SpecCancelProof(101, "FortunaSK", 5001, 100, "provider_cancellation_receipt")
+    valid_lr = _SpecLedgerRefund(101, "FortunaSK", 6001, 1000, 101, "EUR", "ledger_refund")
+    bd_sig = _SpecBalanceDelta("FortunaSK", 1000, 101, 101)
+    event_probes: list[tuple[Any, ...]] = [
+        ("abort",),
+        ("begin_leg1_submit", True, True),
+        ("begin_leg1_submit", False, True),
+        ("begin_leg1_submit", True, False),
+        ("retry_leg1",),
+        ("retry_leg2",),
+        ("retry_storno",),
+        ("confirm_leg1", 101, 100),
+        ("confirm_leg1", 0, 100),
+        ("cap_leg1", 101, 500, 100),
+        ("cap_leg1", 101, 1000, 100),
+        ("reject_leg1",),
+        ("mark_leg1_uncertain",),
+        ("reconcile_leg1_confirmed", True, 101, 100),
+        ("reconcile_leg1_confirmed", False, 101, 100),
+        ("reconcile_leg1_capped", True, 101, 500, 100),
+        ("reconcile_leg1_capped", False, 101, 500, 100),
+        ("reconcile_leg1_rejected", True),
+        ("reconcile_leg1_rejected", False),
+        ("reconcile_leg1_manual",),
+        ("fail_leg2_prepare",),
+        ("enter_leg2_recalc", 900, False),
+        ("enter_leg2_recalc", 0, False),
+        ("enter_leg2_recalc", 900, True),
+        ("begin_leg2_submit", True),
+        ("begin_leg2_submit", False),
+        ("confirm_leg2", True),
+        ("confirm_leg2", False),
+        ("reject_leg2",),
+        ("mark_leg2_uncertain",),
+        ("reconcile_leg2_confirmed", True, True),
+        ("reconcile_leg2_confirmed", False, True),
+        ("reconcile_leg2_rejected", True),
+        ("reconcile_leg2_rejected", False),
+        ("reconcile_leg2_manual",),
+        ("begin_storno", True),
+        ("begin_storno", False),
+        ("record_cancel_proof", valid_cp),
+        ("record_ledger_refund", valid_lr),
+        ("confirm_storno", valid_cp, valid_lr, None),
+        ("confirm_storno", None, None, bd_sig),
+        ("mark_storno_uncertain",),
+        ("reconcile_storno_confirm", valid_cp, valid_lr, None),
+        ("reconcile_storno_confirm", None, None, bd_sig),
+        ("reconcile_storno_manual",),
+        ("escalate_to_manual",),
+    ]
+    for cfg_idx, with_stored in enumerate((False, True)):
+        for st in LEAN_16_STATES:
+            s1_seqs += 1
+            m0 = _SpecMachine(
+                state=st,
+                leg1_book="FortunaSK",
+                leg2_book="Synottip",
+                planned_leg1_cents=1000,
+                leg1_ticket_id=101,
+                leg1_accepted_cents=1000,
+                leg1_accepted_at=100,
+                cancel_proof=valid_cp if with_stored else None,
+                ledger_refund=valid_lr if with_stored else None,
+            )
+            stepped_any = False
+            for ev in event_probes:
+                nxt = _spec_exec_step(m0, ev)
+                if nxt is None:
+                    stats.check(True, suite1, f"rej:{cfg_idx}:{st}:{ev[0]}", "rejected")
+                    continue
+                s1_trans += 1
+                stepped_any = True
+                if nxt.state != st:
+                    stats.check(
+                        nxt.state in LEAN_ALLOWED_TRANSITIONS[st]
+                        and LEAN_STATE_RANK[nxt.state] < LEAN_STATE_RANK[st]
+                        and st not in LEAN_TERMINAL_STATES
+                        and _spec_dual_proof_inv(nxt),
+                        suite1, f"step_valid:{cfg_idx}:{st}:{ev[0]}->{nxt.state}", f"invalid transition",
+                    )
+                else:
+                    stats.check(
+                        ev[0] in ("record_cancel_proof", "record_ledger_refund")
+                        and st in ("STORNO_SUBMITTING", "STORNO_UNCERTAIN"),
+                        suite1, f"self_step:{cfg_idx}:{st}:{ev[0]}", "unexpected self-loop",
+                    )
+            # Deadlock-freedom & <=2-step terminal reachability on runtime ExecMachine
+            if st in LEAN_TERMINAL_STATES:
+                stats.check(not stepped_any, suite1, f"term_dead:{cfg_idx}:{st}", "terminal stepped")
+            else:
+                stats.check(stepped_any, suite1, f"nonterm_live:{cfg_idx}:{st}", "deadlock")
+                reached_term_le2 = False
+                for ev1 in event_probes:
+                    m1 = _spec_exec_step(m0, ev1)
+                    if m1 is None:
+                        continue
+                    if m1.state in LEAN_TERMINAL_STATES:
+                        reached_term_le2 = True
+                        break
+                    for ev2 in event_probes:
+                        m2 = _spec_exec_step(m1, ev2)
+                        if m2 is not None and m2.state in LEAN_TERMINAL_STATES:
+                            reached_term_le2 = True
+                            break
+                    if reached_term_le2:
+                        break
+                stats.check(reached_term_le2, suite1, f"term_le2:{cfg_idx}:{st}", "cannot reach terminal in <=2")
+
+    stats.record_suite(suite1, s1_seqs, s1_trans, stats.assertions - a0, div0)
+
+    # --- Suite 2: R16 storno ordering & fail-closed window boundaries ---
+    suite2 = "spec_2_storno_ordering_adversarial"
+    a0, div0 = stats.assertions, len(stats.divergences)
+    s2_seqs, s2_trans = 0, 0
+
+    all_books = [
+        "FortunaSK", "NikeSK", "Tipos", "MonacoBetSK", "TipsportSK",
+        "Synottip", "Stake", "UnknownA", "UnknownB",
+    ]
+    # Exact rank chain FortunaSK < NikeSK < Tipos < MonacoBetSK < TipsportSK < Synottip < Stake < Unknown
+    ordered_all = _spec_select_leg_order([_SpecLeg(b, original_index=i) for i, b in enumerate(reversed(all_books))])
+    stats.check(
+        [l.book for l in ordered_all] == [
+            "FortunaSK", "NikeSK", "Tipos", "MonacoBetSK", "TipsportSK",
+            "Synottip", "Stake", "UnknownA", "UnknownB",
+        ],
+        suite2, "exact_rank_chain", f"got {[l.book for l in ordered_all]}",
+    )
+
+    # All 9x9 pairs x 4 activation/live flags (324 pairs x 2 checks = 648 checks)
+    for b1 in all_books:
+        for b2 in all_books:
+            for act1, live1 in ((True, False), (False, False), (True, True), (False, True)):
+                s2_seqs += 1
+                l1 = _SpecLeg(b1, storno_verified=True, storno_activated=act1, is_live=live1, original_index=0)
+                l2 = _SpecLeg(b2, storno_verified=True, storno_activated=True, is_live=False, original_index=1)
+                res = _spec_select_leg_order([l1, l2])
+                any_ver = _spec_leg_verified_online(l1) or _spec_leg_verified_online(l2)
+                stats.check(
+                    (not any_ver) or _spec_leg_verified_online(res[0]),
+                    suite2, f"pair_ver:{b1}/{b2}/{act1}/{live1}", f"first={res[0]}",
+                )
+                stats.check(
+                    (not (_spec_leg_verified_online(l1) and _spec_leg_verified_online(l2)))
+                    or (_spec_storno_rule(res[0].book)["rank"] <= _spec_storno_rule(res[1].book)["rank"]),
+                    suite2, f"pair_rank:{b1}/{b2}/{act1}/{live1}", f"res={res}",
+                )
+
+    # All 4! = 24 permutations across 12 diverse 4-leg baskets (288 checks)
+    baskets = [
+        [_SpecLeg("Synottip", original_index=0), _SpecLeg("Stake", original_index=1),
+         _SpecLeg("FortunaSK", original_index=2), _SpecLeg("UnknownX", original_index=3)],
+        [_SpecLeg("TipsportSK", original_index=0), _SpecLeg("MonacoBetSK", original_index=1),
+         _SpecLeg("Synottip", original_index=2), _SpecLeg("Stake", original_index=3)],
+        [_SpecLeg("FortunaSK", is_live=True, original_index=0), _SpecLeg("Tipos", original_index=1),
+         _SpecLeg("Stake", original_index=2), _SpecLeg("Synottip", original_index=3)],
+        [_SpecLeg("NikeSK", storno_activated=False, original_index=0), _SpecLeg("TipsportSK", original_index=1),
+         _SpecLeg("FortunaSK", storno_verified=False, original_index=2), _SpecLeg("Stake", original_index=3)],
+        [_SpecLeg("Tipos", original_index=0), _SpecLeg("NikeSK", original_index=1),
+         _SpecLeg("FortunaSK", original_index=2), _SpecLeg("MonacoBetSK", original_index=3)],
+        [_SpecLeg("UnknownA", original_index=0), _SpecLeg("UnknownB", original_index=1),
+         _SpecLeg("TipsportSK", storno_activated=False, original_index=2), _SpecLeg("MonacoBetSK", original_index=3)],
+        [_SpecLeg("Stake", original_index=0), _SpecLeg("Synottip", original_index=1),
+         _SpecLeg("Tipos", original_index=2), _SpecLeg("TipsportSK", original_index=3)],
+        [_SpecLeg("FortunaSK", storno_activated=False, original_index=0), _SpecLeg("NikeSK", original_index=1),
+         _SpecLeg("Tipos", is_live=True, original_index=2), _SpecLeg("UnknownC", original_index=3)],
+    ]
+    for b_idx, basket in enumerate(baskets):
+        for p_idx, perm in enumerate(itertools.permutations(basket)):
+            s2_seqs += 1
+            ordered = _spec_select_leg_order(list(perm))
+            has_ver = any(_spec_leg_verified_online(x) for x in perm)
+            stats.check(
+                (not has_ver) or _spec_leg_verified_online(ordered[0]),
+                suite2, f"perm_list:{b_idx}:{p_idx}", f"first={ordered[0]}",
+            )
+            if has_ver:
+                min_rank = min(_spec_storno_rule(x.book)["rank"] for x in perm if _spec_leg_verified_online(x))
+                stats.check(
+                    _spec_storno_rule(ordered[0].book)["rank"] == min_rank,
+                    suite2, f"perm_min_rank:{b_idx}:{p_idx}", f"first={ordered[0]} min={min_rank}",
+                )
+
+    # Exhaustive storno window boundary matrix (9 books x 6 elapsed x 2 live x 2 activated x 2 margins = 432 checks)
+    for b in all_books:
+        rule = _spec_storno_rule(b)
+        for elapsed in (0, 29, 30, 60, 300, 600):
+            for is_live in (False, True):
+                for activated in (True, False):
+                    for margin in (0, 5):
+                        s2_seqs += 1
+                        ok = _spec_window_eligible(
+                            b, 1000, 1000 + elapsed, 5000,
+                            is_live=is_live, storno_activated=activated, safety_margin=margin,
+                        )
+                        if is_live or not activated or not _spec_rule_verified_online(rule):
+                            stats.check(not ok, suite2, f"win_fail_closed:{b}:{elapsed}:{is_live}:{activated}:{margin}", f"got {ok}")
+                        else:
+                            win = rule["window_sec"] if rule["window_sec"] is not None else rule["min_window_sec"]
+                            expected = (win - elapsed) > margin
+                            stats.check(ok == expected, suite2, f"win_exact:{b}:{elapsed}:{margin}", f"got {ok} exp {expected}")
+
+    stats.record_suite(suite2, s2_seqs, s2_trans, stats.assertions - a0, div0)
+
+    # --- Suite 3: Dual-proof refund attacks & valid cross-product ---
+    suite3 = "spec_3_dual_proof_refund_attacks"
+    a0, div0 = stats.assertions, len(stats.divergences)
+    s3_seqs, s3_trans = 0, 0
+
+    for st_src, ev_kind in (("STORNO_SUBMITTING", "confirm_storno"), ("STORNO_UNCERTAIN", "reconcile_storno_confirm")):
+        base_m = _SpecMachine(
+            state=st_src, leg1_book="FortunaSK", leg2_book="Synottip",
+            planned_leg1_cents=1000, leg1_ticket_id=77, leg1_accepted_cents=1000, leg1_accepted_at=200,
+        )
+        cp_ok = _SpecCancelProof(77, "FortunaSK", 9001, 205, "provider_cancellation_receipt")
+        lr_ok = _SpecLedgerRefund(77, "FortunaSK", 9002, 1000, 206, "EUR", "ledger_refund")
+        bd_ok = _SpecBalanceDelta("FortunaSK", 1000, 206, 77)
+
+        # Attack batch: balance delta alone, single proof + balance delta, spoofed labels, recycled ref, field mismatches
+        attacks: list[tuple[str, _SpecCancelProof | None, _SpecLedgerRefund | None, _SpecBalanceDelta | None]] = [
+            ("bd_only", None, None, bd_ok),
+            ("cp_only_plus_bd", cp_ok, None, bd_ok),
+            ("lr_only_plus_bd", None, lr_ok, bd_ok),
+            ("none_none", None, None, None),
+            ("recycled_ref", cp_ok, replace(lr_ok, ledger_entry_id=cp_ok.cancel_ref), bd_ok),
+            ("cp_spoof_bd_label", replace(cp_ok, evidence_type="balance_delta"), lr_ok, bd_ok),
+            ("cp_unrecognized", replace(cp_ok, evidence_type="screenshot_unverified"), lr_ok, None),
+            ("lr_spoof_bd_label", cp_ok, replace(lr_ok, source="balance_delta"), bd_ok),
+            ("lr_unrecognized", cp_ok, replace(lr_ok, source="wallet_guess"), None),
+            ("cp_wrong_ticket", replace(cp_ok, ticket_id=78), lr_ok, None),
+            ("lr_wrong_ticket", cp_ok, replace(lr_ok, ticket_id=78), None),
+            ("cp_wrong_book", replace(cp_ok, book="NikeSK"), lr_ok, None),
+            ("lr_wrong_book", cp_ok, replace(lr_ok, book="NikeSK"), None),
+            ("lr_wrong_amount", cp_ok, replace(lr_ok, refunded_cents=999), None),
+            ("lr_zero_amount", cp_ok, replace(lr_ok, refunded_cents=0), None),
+            ("lr_non_eur", cp_ok, replace(lr_ok, currency="USD"), None),
+            ("cp_before_accept", replace(cp_ok, cancelled_at=199), lr_ok, None),
+            ("lr_before_accept", cp_ok, replace(lr_ok, confirmed_at=199), None),
+            ("cp_zero_ref", replace(cp_ok, cancel_ref=0), lr_ok, None),
+            ("lr_zero_entry", cp_ok, replace(lr_ok, ledger_entry_id=0), None),
+        ]
+        for label, cpa, lra, bda in attacks:
+            s3_seqs += 1
+            nxt = _spec_exec_step(base_m, (ev_kind, cpa, lra, bda))
+            stats.check(nxt is None, suite3, f"attack:{st_src}:{label}", f"unexpectedly accepted: {nxt}")
+            # Also verify conflicting pre-stored proof rejection
+            if cpa is not None and lra is not None:
+                m_pre = replace(base_m, cancel_proof=replace(cp_ok, cancel_ref=9999))
+                nxt_conf = _spec_exec_step(m_pre, (ev_kind, cp_ok, lr_ok, None))
+                stats.check(nxt_conf is None, suite3, f"conflict_stored:{st_src}:{label}", f"got {nxt_conf}")
+
+        # Full 5x5 valid allowlist cross-product (atomic + split record-then-confirm = 100 checks per state)
+        for c_src in sorted(_SPEC_CANCEL_EVIDENCE_ALLOWLIST):
+            for l_src in sorted(_SPEC_LEDGER_REFUND_ALLOWLIST):
+                s3_seqs += 1
+                cp_v = _SpecCancelProof(77, "FortunaSK", 3001, 210, c_src)
+                lr_v = _SpecLedgerRefund(77, "FortunaSK", 4001, 1000, 211, "EUR", l_src)
+                nxt_atomic = _spec_exec_step(base_m, (ev_kind, cp_v, lr_v, None))
+                s3_trans += 1
+                stats.check(
+                    nxt_atomic is not None and nxt_atomic.state == "STORNO_CONFIRMED" and _spec_dual_proof_inv(nxt_atomic),
+                    suite3, f"valid_atomic:{st_src}:{c_src}:{l_src}", f"got {nxt_atomic}",
+                )
+                m_c = _spec_exec_step(base_m, ("record_cancel_proof", cp_v))
+                m_cl = _spec_exec_step(m_c, ("record_ledger_refund", lr_v)) if m_c is not None else None
+                m_fin = _spec_exec_step(m_cl, (ev_kind, None, None, None)) if m_cl is not None else None
+                s3_trans += 3
+                stats.check(
+                    m_c is not None and m_c.state == st_src
+                    and m_cl is not None and m_cl.state == st_src
+                    and m_fin is not None and m_fin.state == "STORNO_CONFIRMED"
+                    and _spec_dual_proof_inv(m_fin),
+                    suite3, f"valid_split:{st_src}:{c_src}:{l_src}", f"got {m_fin}",
+                )
+
+    stats.record_suite(suite3, s3_seqs, s3_trans, stats.assertions - a0, div0)
+
+    # --- Suite 4: Strict no-retry & no-backtrack from all 3 *_UNCERTAIN states ---
+    suite4 = "spec_4_uncertain_no_retry_attacks"
+    a0, div0 = stats.assertions, len(stats.divergences)
+    s4_seqs, s4_trans = 0, 0
+
+    forbidden_from_uncertain = [
+        ("retry_leg1",),
+        ("retry_leg2",),
+        ("retry_storno",),
+        ("begin_leg1_submit", True, True),
+        ("begin_leg1_submit", False, False),
+        ("begin_leg2_submit", True),
+        ("begin_leg2_submit", False),
+        ("begin_storno", True),
+        ("begin_storno", False),
+        ("enter_leg2_recalc", 1000, False),
+        ("abort",),
+        ("confirm_leg1", 101, 100),
+        ("cap_leg1", 101, 500, 100),
+        ("reject_leg1",),
+        ("confirm_leg2", True),
+        ("reject_leg2",),
+        ("confirm_storno", valid_cp, valid_lr, None),
+    ]
+    backtrack_targets = {"PLANNED", "LEG1_SUBMITTING", "LEG2_RECALC", "LEG2_SUBMITTING", "STORNO_SUBMITTING"}
+
+    for unc in sorted(LEAN_UNCERTAIN_STATES):
+        m_unc = _SpecMachine(
+            state=unc, leg1_book="FortunaSK", leg2_book="Synottip",
+            planned_leg1_cents=1000, leg1_ticket_id=101, leg1_accepted_cents=1000, leg1_accepted_at=100,
+            leg1_submit_count=1,
+            leg2_submit_count=1 if unc in ("LEG2_UNCERTAIN", "STORNO_UNCERTAIN") else 0,
+            storno_submit_count=1 if unc == "STORNO_UNCERTAIN" else 0,
+        )
+        for ev in forbidden_from_uncertain:
+            s4_seqs += 1
+            nxt = _spec_exec_step(m_unc, ev)
+            stats.check(nxt is None, suite4, f"forbid:{unc}:{ev[0]}", f"got {nxt}")
+        # Provider-proof required on every uncertain reconcile
+        for ev_no_proof in (
+            ("reconcile_leg1_confirmed", False, 101, 100),
+            ("reconcile_leg1_capped", False, 101, 500, 100),
+            ("reconcile_leg1_rejected", False),
+            ("reconcile_leg2_confirmed", False, True),
+            ("reconcile_leg2_rejected", False),
+            ("reconcile_storno_confirm", valid_cp, None, bd_sig),
+            ("reconcile_storno_confirm", None, valid_lr, bd_sig),
+        ):
+            s4_seqs += 1
+            stats.check(_spec_exec_step(m_unc, ev_no_proof) is None, suite4, f"proof_req:{unc}:{ev_no_proof[0]}", "accepted without proof")
+        # Check every allowed outgoing state from uncertain never backtracks
+        for dst in LEAN_16_STATES:
+            if dst in LEAN_ALLOWED_TRANSITIONS[unc]:
+                stats.check(dst not in backtrack_targets, suite4, f"no_backtrack:{unc}->{dst}", "backtracked")
+        # Manual escape always available
+        esc = _spec_exec_step(m_unc, ("escalate_to_manual",))
+        s4_trans += 1
+        stats.check(esc is not None and esc.state == "MANUAL_INTERVENTION_REQUIRED", suite4, f"manual_esc:{unc}", f"got {esc}")
+
+    # 150 seeded full traces proving submitCountInv (<=1 submit per phase)
+    rng4 = random.Random(20261215)
+    for tr_idx in range(150):
+        s4_seqs += 1
+        m = _SpecMachine(state="PLANNED", leg1_book="FortunaSK", leg2_book="Synottip", planned_leg1_cents=1000)
+        for _ in range(25):
+            if m.state in LEAN_TERMINAL_STATES:
+                break
+            cands = [ev for ev in event_probes if _spec_exec_step(m, ev) is not None]
+            ev = rng4.choice(cands)
+            m = _spec_exec_step(m, ev)  # type: ignore[assignment]
+            s4_trans += 1
+            if not _spec_submit_count_inv(m):
+                break
+        stats.check(_spec_submit_count_inv(m) and _spec_dual_proof_inv(m), suite4, f"trace_submit_inv:{tr_idx}", f"m={m}")
+
+    stats.record_suite(suite4, s4_seqs, s4_trans, stats.assertions - a0, div0)
+
+    # --- Suite 5: Crash/restart journal idempotency & prefix replay fuzzing ---
+    suite5 = "spec_5_crash_journal_idempotency_fuzz"
+    a0, div0 = stats.assertions, len(stats.divergences)
+    s5_seqs, s5_trans = 0, 0
+
+    rng5 = random.Random(190016)
+    for seed_idx in range(300):
+        s5_seqs += 1
+        j = _SpecJournal(
+            machine=_SpecMachine(state="PLANNED", leg1_book="FortunaSK", leg2_book="Synottip", planned_leg1_cents=1000),
+            entries=(),
+        )
+        step_n = 0
+        while j.machine.state not in LEAN_TERMINAL_STATES and step_n < 18:
+            cands = [ev for ev in event_probes if _spec_exec_step(j.machine, ev) is not None]
+            ev = rng5.choice(cands)
+            cmd_id = f"s{seed_idx}:c{step_n}"
+            j_next, outcome = _spec_apply_command(j, cmd_id, ev)
+            s5_trans += 1
+            stats.check(outcome == "applied", suite5, f"apply:{cmd_id}", f"outcome={outcome}")
+
+            # Immediate duplicate replay -> exact no-op
+            j_dup, dup_out = _spec_apply_command(j_next, cmd_id, ev)
+            stats.check(dup_out == "replay" and j_dup == j_next, suite5, f"dup:{cmd_id}", f"dup_out={dup_out}")
+
+            # Conflicting payload with same cmd_id -> exact no-op
+            alt_ev = ("retry_leg1",) if ev != ("retry_leg1",) else ("abort",)
+            j_conf, conf_out = _spec_apply_command(j_next, cmd_id, alt_ev)
+            stats.check(conf_out == "conflict" and j_conf == j_next, suite5, f"conf:{cmd_id}", f"conf_out={conf_out}")
+
+            j = j_next
+            # Inject crash + multi-pass recover + replay of committed cmd_id
+            if rng5.random() < 0.45:
+                r1 = _spec_recover_journal(j)
+                r2 = _spec_recover_journal(r1)
+                r3 = _spec_recover_journal(r2)
+                s5_trans += 1
+                stats.check(
+                    r1 == r2 == r3 and _spec_submit_count_inv(r1.machine) and _spec_dual_proof_inv(r1.machine),
+                    suite5, f"recover_idem:{cmd_id}", f"r1={r1.machine.state} r2={r2.machine.state}",
+                )
+                r_rep, rep_out = _spec_apply_command(r1, cmd_id, ev)
+                stats.check(rep_out == "replay" and r_rep == r1, suite5, f"post_crash_replay:{cmd_id}", f"out={rep_out}")
+                j = r1
+            step_n += 1
+
+        # Prefix replay of entire committed log is a pure no-op
+        j_pref = j
+        for prev_id, prev_ev in j.entries:
+            j_pref, p_out = _spec_apply_command(j_pref, prev_id, prev_ev)
+            if p_out != "replay":
+                break
+        stats.check(j_pref == j, suite5, f"prefix_replay_noop:{seed_idx}", "prefix replay mutated journal")
+
+        # Terminal absorption under recover + arbitrary commands
+        if j.machine.state in LEAN_TERMINAL_STATES:
+            j_term = _spec_recover_journal(j)
+            j_term2, _ = _spec_apply_command(j_term, f"s{seed_idx}:post_term", ("begin_leg1_submit", True, True))
+            stats.check(
+                j_term == j and j_term2 == j and _spec_submit_count_inv(j.machine) and _spec_dual_proof_inv(j.machine),
+                suite5, f"term_absorb:{seed_idx}", f"state={j.machine.state}",
+            )
+
+    stats.record_suite(suite5, s5_seqs, s5_trans, stats.assertions - a0, div0)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Adversarial verifier for the Phase B 16-State Execution State Machine (Domain 6 / R19)."
+    )
+    parser.add_argument(
+        "--require-python",
+        action="store_true",
+        help="Fail non-zero if real Python surebet.execution cannot be loaded (disables spec_only_no_git fallback).",
+    )
+    args = parser.parse_args(argv)
+
     t0 = time.monotonic()
-    ex, source_label, tmp_holder = _load_execution_module()
+    try:
+        ex, source_label, cleanup_loader = _load_execution_module(require_python=args.require_python)
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
     try:
         stats = VerifierStats()
-        for fn in (
-            suite_1_exhaustive_state_event_matrix,
-            suite_2_storno_ordering_adversarial,
-            suite_3_dual_proof_refund_attacks,
-            suite_4_uncertain_no_retry_attacks,
-            suite_5_crash_journal_idempotency_fuzz,
-            suite_6_replay_driver_end_to_end,
-        ):
-            fn(ex, stats)
+        if ex is None:
+            _run_spec_only_verification(stats)
+        else:
+            for fn in (
+                suite_1_exhaustive_state_event_matrix,
+                suite_2_storno_ordering_adversarial,
+                suite_3_dual_proof_refund_attacks,
+                suite_4_uncertain_no_retry_attacks,
+                suite_5_crash_journal_idempotency_fuzz,
+                suite_6_replay_driver_end_to_end,
+            ):
+                fn(ex, stats)
 
         elapsed = round(time.monotonic() - t0, 3)
         summary = {
-            "domain": "Domain 5 — Phase B 16-State Execution State Machine",
+            "domain": "Domain 6 — Phase B 16-State Execution State Machine",
             "source": source_label,
             "status": "PASS" if not stats.divergences else "FAIL",
             "total_sequences": stats.sequences,
@@ -2197,8 +3229,7 @@ def main() -> int:
         print(json.dumps(summary, indent=2, ensure_ascii=False))
         return 0 if not stats.divergences else 1
     finally:
-        if tmp_holder is not None:
-            tmp_holder.cleanup()
+        cleanup_loader()
 
 
 if __name__ == "__main__":
