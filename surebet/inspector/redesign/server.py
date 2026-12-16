@@ -21,29 +21,77 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, parse_qsl, urlencode, urlparse
 
+from ...ingestion.deeplink import DEFAULT_CAPABILITIES, validate_bookmaker_url
 from ..archive_browse import END_KINDS, MAX_SEARCH_LEN, PHASES, STATES
 from . import admin_mock, arb_mock
-from .bettracker_api import BetTrackerAPI, resolve_current, tracker_path
+from .bettracker_api import BETS, BetTrackerAPI, resolve_current, resolve_snapshot, tracker_path
 from .bettracker_store import BetStore, seed_demo
 from .event_projection import project_event_read
 
 STATIC = Path(__file__).resolve().parent / "static"
+INSPECTOR_STATIC = Path(__file__).resolve().parents[1] / "static"
+SHARED_STATIC = {
+    "/static/shared/execution.js": INSPECTOR_STATIC / "execution.js",
+    "/static/shared/assisted.js": INSPECTOR_STATIC / "assisted.js",
+}
+FRESHNESS_SHARED_PATH = "/static/shared/freshness.js"
+FRESHNESS_STUB = b"/* SurebetFreshness loaded when merged */\n"
+DEFAULT_HELPER_URL = "http://127.0.0.1:18791"
+HELPER_ORIGIN = "http://127.0.0.1:18790"
+HELPER_POST_PATHS = frozenset(("/hud", "/hud-pair", "/prefill", "/attempt", "/profile"))
+HELPER_MAX_POST = 16 * 1024
 LOCAL_HOSTS = ("127.0.0.1", "localhost", "[::1]")
 MAX_POST = 2 * 1024 * 1024
 VERSION = "redesign-preview/2"
 CONTENT_TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".mjs": "text/javascript; charset=utf-8",
                  ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png",
                  ".ttf": "font/ttf", ".woff2": "font/woff2"}
+LIVE_BOOKS = ("FortunaSK", "NikeSK", "Tipos", "Synottip", "Stake", "TipsportSK", "MonacoBetSK")
 # Jediné cesty, ktoré sa smú preposlať na produkčný Inspector (čisté GET bez vedľajších účinkov).
 UPSTREAM_GET = ("/api/books", "/api/ops", "/api/host", "/api/servers", "/api/quality/history", "/api/bandwidth")
 LIVE_GET = frozenset(("/api/books", "/api/ops", "/api/host", "/api/servers", "/api/arb/history?limit=20",
                       "/api/arb/pending",
                       "/api/review/queue",
-                      *(f"/api/tree?bk={b}" for b in ("FortunaSK", "NikeSK", "Tipos", "Synottip", "Stake", "TipsportSK")),
+                      *(f"/api/tree?bk={b}" for b in LIVE_BOOKS),
                       *(f"/api/quality/history?minutes={n}" for n in (15, 60, 360, 1440)),
                       *(f"/api/bandwidth?range={r}" for r in ("1h", "6h", "24h", "7d", "30d")),
-                      *(f"/api/odds?bk={b}&limit=50" for b in ("FortunaSK", "NikeSK", "Tipos", "Synottip", "Stake", "TipsportSK"))))
+                      *(f"/api/odds?bk={b}&limit=50" for b in LIVE_BOOKS)))
+PREVIEW_UPSTREAM_POST_LIMITS = {
+    "/api/arb/start": 64 * 1024,
+    "/api/arb/revalidate": 16 * 1024,
+    "/api/prefill/telemetry": 8 * 1024,
+    "/api/arb/prep/start": 16 * 1024,
+    "/api/arb/prep/finish": 16 * 1024,
+}
+BETTRACKER_V2_PREFIX = "/api/bettracker/v2/"
+BETTRACKER_V2_GET = frozenset((
+    "overview", "daily", "readiness", "bankroll", "actions",
+    "attribution", "operations", "tickets", "report", "audit", "command",
+))
+BETTRACKER_V2_POST_LIMITS = {
+    "command": 64 * 1024,
+    "statements/preview": 5 * 1024 * 1024,
+    "statements/confirm": 5 * 1024 * 1024 + 512 * 1024,
+}
+PREVIEW_CSP = (
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; connect-src 'self'; object-src 'none'; "
+    "base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
+)
+PREVIEW_DOC_HEADERS = (
+    ("Content-Security-Policy", PREVIEW_CSP),
+    ("X-Frame-Options", "DENY"),
+)
+_PROXY_JSON_STATUSES = frozenset((200, 201, 400, 401, 403, 404, 409, 413, 422, 429, 503))
 SCENARIOS = ("normal", "empty", "slow", "error")
+
+
+def _parse_loopback_http(base: str, label: str = "Upstream") -> int:
+    u = urlparse(base)
+    if (u.scheme != "http" or u.hostname != "127.0.0.1" or not u.port
+            or u.username or u.password or u.path not in ("", "/") or u.query or u.fragment):
+        raise ValueError(f"{label} musí byť lokálny HTTP endpoint na 127.0.0.1.")
+    return u.port
 
 
 def _archive_read(target: str) -> str | None:
@@ -104,7 +152,7 @@ def _feed_read(target: str) -> str | None:
         q = dict(pairs)
         if len(q) != len(pairs) or q.keys() - {"bk", "limit", "before", "src", "sp", "fid", "kinds", "live"}:
             return None
-        if q.get("bk") not in ("FortunaSK", "NikeSK", "Tipos", "Synottip", "Stake", "TipsportSK"):
+        if q.get("bk") not in LIVE_BOOKS:
             return None
         if not re.fullmatch(r"[1-9][0-9]{0,2}", q.get("limit", "")) or int(q["limit"]) > 200:
             return None
@@ -119,7 +167,8 @@ def _feed_read(target: str) -> str | None:
 
 def _event_read(target: str) -> str | None:
     path, _, query = target.partition("?")
-    keys = {"/api/event": {"bk", "src", "fid"}, "/api/resolution": {"bk", "fid"}, "/api/diag": {"bk"}}.get(path)
+    keys = {"/api/event": {"bk", "src", "fid"}, "/api/resolution": {"bk", "fid"}, "/api/diag": {"bk"},
+            "/api/arb/leg": {"bookmaker", "source", "fixture"}}.get(path)
     if keys is None or len(target) > 2048:
         return None
     try:
@@ -127,11 +176,98 @@ def _event_read(target: str) -> str | None:
     except ValueError:
         return None
     q = dict(pairs)
-    if q.keys() != keys or q["bk"] not in ("FortunaSK", "NikeSK", "Tipos", "Synottip", "Stake", "TipsportSK"):
+    if len(q) != len(pairs) or q.keys() != keys:
+        return None
+    if path == "/api/arb/leg" and q.get("source") not in ("prematch", "prematch-cdp"):
+        return None
+    book = q.get("bk") or q.get("bookmaker")
+    if book not in LIVE_BOOKS:
         return None
     if any(not v or not v.isprintable() or len(v) > 256 for v in q.values()):
         return None
     return path + "?" + urlencode(sorted(q.items()))
+
+
+def _preview_upstream_get_spec(target: str) -> tuple[str, float, bool] | None:
+    """Validuje R16-R20 GET trasy povolené iba v režime preview_tracker.
+
+    Vráti ``(normalized_target, cache_ttl, allow_auth)`` alebo ``None`` pre inú cestu.
+    Pri neplatných query parametroch vyhodí ``ValueError``.
+    """
+    path, _, query = target.partition("?")
+    if len(target) > 2048:
+        raise ValueError("query_too_long")
+    if path in ("/api/arb", "/api/execution-policy/presets", "/api/arb-analytics"):
+        if query:
+            raise ValueError("unexpected_query")
+        ttl = 60.0 if path == "/api/execution-policy/presets" else 45.0 if path == "/api/arb-analytics" else 0.0
+        return path, ttl, False
+    if path == "/api/analytics/scorecard":
+        if not query:
+            return path, 0.0, True
+        pairs = parse_qsl(query, strict_parsing=True, keep_blank_values=True, max_num_fields=4, errors="strict")
+        q = dict(pairs)
+        if len(q) != len(pairs) or q.keys() - {"low_sample_n"}:
+            raise ValueError("invalid_query")
+        raw_n = q["low_sample_n"]
+        if not re.fullmatch(r"[1-9][0-9]{0,4}", raw_n) or not 1 <= int(raw_n) <= 10000:
+            raise ValueError("low_sample_n")
+        return path + "?" + urlencode(sorted(q.items())), 0.0, True
+    if path == "/api/prefill/support-matrix":
+        allowed = {"bookmaker", "sport", "market_family", "market_key"}
+        if not query:
+            return path, 60.0, False
+        pairs = parse_qsl(query, strict_parsing=True, keep_blank_values=True, max_num_fields=8, errors="strict")
+        q = dict(pairs)
+        if len(q) != len(pairs) or q.keys() - allowed:
+            raise ValueError("invalid_query")
+        if any(not v or not v.isprintable() or len(v) > 128 for v in q.values()):
+            raise ValueError("invalid_query")
+        return path + "?" + urlencode(sorted(q.items())), 60.0, False
+    if path == "/api/prefill/telemetry":
+        allowed = {"limit", "bookmaker", "event_kind", "sport", "market_family"}
+        if not query:
+            return path, 0.0, False
+        pairs = parse_qsl(query, strict_parsing=True, keep_blank_values=True, max_num_fields=8, errors="strict")
+        q = dict(pairs)
+        if len(q) != len(pairs) or q.keys() - allowed:
+            raise ValueError("invalid_query")
+        if any(not v or not v.isprintable() or len(v) > 128 for v in q.values()):
+            raise ValueError("invalid_query")
+        if "limit" in q and (not re.fullmatch(r"[1-9][0-9]{0,3}", q["limit"]) or not 1 <= int(q["limit"]) <= 1000):
+            raise ValueError("limit")
+        return path + "?" + urlencode(sorted(q.items())), 0.0, False
+    if path == "/api/arb/prep/stats":
+        allowed = {"bookmaker", "sport", "market_family", "books"}
+        if not query:
+            return path, 0.0, False
+        pairs = parse_qsl(query, strict_parsing=True, keep_blank_values=True, max_num_fields=8, errors="strict")
+        q = dict(pairs)
+        if len(q) != len(pairs) or q.keys() - allowed:
+            raise ValueError("invalid_query")
+        if any(not v or not v.isprintable() or len(v) > 256 for v in q.values()):
+            raise ValueError("invalid_query")
+        return path + "?" + urlencode(sorted(q.items())), 0.0, False
+    return None
+
+
+def _bettracker_v2_get_target(path: str, query: str) -> str | None:
+    """Validuje povolené GET podtrasy `/api/bettracker/v2/<subpath>` a ich query reťazec."""
+    sub = path[len(BETTRACKER_V2_PREFIX):]
+    if sub not in BETTRACKER_V2_GET:
+        return None
+    if not query:
+        return path
+    if len(query) > 2048:
+        raise ValueError("query_too_long")
+    pairs = parse_qsl(query, strict_parsing=True, keep_blank_values=True, max_num_fields=16, errors="strict")
+    q = dict(pairs)
+    if len(q) != len(pairs):
+        raise ValueError("duplicate_query")
+    for k, v in pairs:
+        if not re.fullmatch(r"[A-Za-z0-9_]{1,64}", k) or not v.isprintable() or len(v) > 256:
+            raise ValueError("invalid_query")
+    return path + "?" + urlencode(pairs)
 
 
 def _atomic_write(path: Path, data: object) -> None:
@@ -172,10 +308,10 @@ class Upstream:
     """Read-only proxy s krátkou cache (produkčný Inspector je CPU-vyťažený; panel nesmie spôsobiť záťaž)."""
 
     def __init__(self, base: str, ttl: float = 10.0):
-        u = urlparse(base)
-        if u.scheme != "http" or u.hostname != "127.0.0.1" or not u.port or u.username or u.password or u.path not in ("", "/") or u.query or u.fragment:
-            raise ValueError("Upstream musí byť lokálny SSH tunel na 127.0.0.1.")
-        self.port, self.ttl = u.port, ttl
+        self.port = _parse_loopback_http(base, "Upstream")
+        self.netloc = f"127.0.0.1:{self.port}"
+        self.origin = f"http://{self.netloc}"
+        self.ttl = ttl
         self.cache: dict[str, tuple[float, int, bytes]] = {}
         self.lock = threading.Lock()
 
@@ -216,7 +352,17 @@ class Upstream:
                             key = dict(parse_qsl(query))
                             if (data.get("bookmaker"), data.get("source"), data.get("id")) != (key["bk"], key["src"], key["fid"]):
                                 raise ValueError("unexpected event identity")
-                        body = json.dumps(project_event_read(path, data), allow_nan=False).encode()
+                        if path == "/api/arb/leg":
+                            book = dict(parse_qsl(query))["bookmaker"]
+                            caps_in = data.get("capabilities")
+                            url = data.get("event_url")
+                            if isinstance(caps_in, dict) and caps_in.get("event_link") is not True:
+                                url = None
+                            elif url is not None and not validate_bookmaker_url(url, DEFAULT_CAPABILITIES[book].allowed_domains)[0]:
+                                raise ValueError("unexpected event URL")
+                            body = json.dumps({"event_url": url}).encode()
+                        else:
+                            body = json.dumps(project_event_read(path, data), allow_nan=False).encode()
             except (OSError, ValueError, http.client.HTTPException):
                 code, body = 502, b'{"error":"upstream_unavailable"}'
             finally:
@@ -225,10 +371,146 @@ class Upstream:
                 self.cache[path_qs] = (time.monotonic(), code, body)
             return code, body
 
+    def fetch_script(self, path: str, *, timeout: float = 2.5) -> bytes | None:
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
+        try:
+            conn.request("GET", path, headers={"Host": self.netloc})
+            res = conn.getresponse()
+            ctype = res.getheader("Content-Type", "").split(";")[0].strip().lower()
+            if res.status != 200 or ctype not in ("text/javascript", "application/javascript"):
+                return None
+            body = res.read(512 * 1024 + 1)
+            if not body or len(body) > 512 * 1024:
+                return None
+            return body
+        except (OSError, http.client.HTTPException):
+            return None
+        finally:
+            conn.close()
+
+    def preview_get(self, path_qs: str, *, cache_ttl: float = 0.0, auth: str | None = None,
+                    send_origin: bool = False, timeout: float = 15.0,
+                    max_bytes: int = 8 * 1024 * 1024) -> tuple[int, bytes]:
+        # Autorizované odpovede sa NIKDY neukladajú do cache ani nelogujú.
+        if cache_ttl > 0 and auth is None:
+            with self.lock:
+                hit = self.cache.get(path_qs)
+                if hit and time.monotonic() - hit[0] < cache_ttl:
+                    return hit[1], hit[2]
+        headers = {"Host": self.netloc}
+        if send_origin:
+            headers["Origin"] = self.origin
+        if auth is not None:
+            headers["Authorization"] = auth
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
+        try:
+            conn.request("GET", path_qs, headers=headers)
+            res = conn.getresponse()
+            ctype = res.getheader("Content-Type", "").split(";")[0].strip().lower()
+            if res.status not in _PROXY_JSON_STATUSES or ctype != "application/json":
+                raise ValueError("unexpected upstream response")
+            body = res.read(max_bytes + 1)
+            if len(body) > max_bytes:
+                raise ValueError("oversized payload")
+            if not isinstance(json.loads(body), dict):
+                raise ValueError("invalid payload")
+            code = res.status
+        except (OSError, ValueError, http.client.HTTPException):
+            code, body = 502, b'{"error":"upstream_unavailable"}'
+        finally:
+            conn.close()
+        if cache_ttl > 0 and auth is None and code == 200:
+            with self.lock:
+                self.cache[path_qs] = (time.monotonic(), code, body)
+        return code, body
+
+    def preview_post(self, path: str, raw_body: bytes, *, auth: str | None = None,
+                     timeout: float = 30.0, max_bytes: int = 16 * 1024 * 1024) -> tuple[int, bytes]:
+        headers = {
+            "Host": self.netloc,
+            "Origin": self.origin,
+            "Content-Type": "application/json",
+            "Content-Length": str(len(raw_body)),
+        }
+        if auth is not None:
+            headers["Authorization"] = auth
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
+        try:
+            conn.request("POST", path, body=raw_body, headers=headers)
+            res = conn.getresponse()
+            ctype = res.getheader("Content-Type", "").split(";")[0].strip().lower()
+            if res.status not in _PROXY_JSON_STATUSES or ctype != "application/json":
+                raise ValueError("unexpected upstream response")
+            body = res.read(max_bytes + 1)
+            if len(body) > max_bytes:
+                raise ValueError("oversized payload")
+            if not isinstance(json.loads(body), dict):
+                raise ValueError("invalid payload")
+            return res.status, body
+        except (OSError, ValueError, http.client.HTTPException):
+            return 502, b'{"error":"upstream_unavailable"}'
+        finally:
+            conn.close()
+
+
+class HelperProxy:
+    """Same-origin loopback proxy na lokálny prefill helper (127.0.0.1:18791)."""
+
+    def __init__(self, base: str = DEFAULT_HELPER_URL):
+        self.port = _parse_loopback_http(base, "Helper URL")
+        self.netloc = f"127.0.0.1:{self.port}"
+
+    def status(self) -> tuple[int, bytes]:
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=2.5)
+        try:
+            conn.request("GET", "/status", headers={
+                "Host": self.netloc,
+                "Origin": HELPER_ORIGIN,
+            })
+            res = conn.getresponse()
+            ctype = res.getheader("Content-Type", "").split(";")[0].strip().lower()
+            body = res.read(256 * 1024 + 1)
+            if res.status == 200 and ctype == "application/json" and len(body) <= 256 * 1024 and isinstance(json.loads(body), dict):
+                return 200, body
+        except (OSError, ValueError, http.client.HTTPException):
+            pass
+        finally:
+            conn.close()
+        return 200, b'{"ok":false,"reachable":false,"status":"offline"}'
+
+    def post(self, subpath: str, raw_body: bytes) -> tuple[int, bytes]:
+        if subpath not in HELPER_POST_PATHS:
+            return 403, b'{"error":"read_only"}'
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30.0)
+        try:
+            conn.request("POST", subpath, body=raw_body, headers={
+                "Host": self.netloc,
+                "Origin": HELPER_ORIGIN,
+                "Content-Type": "application/json",
+                "Content-Length": str(len(raw_body)),
+            })
+            res = conn.getresponse()
+            ctype = res.getheader("Content-Type", "").split(";")[0].strip().lower()
+            body = res.read(1024 * 1024 + 1)
+            if ctype == "application/json" and len(body) <= 1024 * 1024 and isinstance(json.loads(body), dict):
+                return res.status, body
+            return 502, b'{"ok":false,"error":"helper_bad_response"}'
+        except (OSError, http.client.HTTPException):
+            return 503, b'{"ok":false,"reachable":false,"error":"helper_unreachable"}'
+        except ValueError:
+            return 502, b'{"ok":false,"error":"helper_bad_response"}'
+        finally:
+            conn.close()
+
 
 class AppState:
     def __init__(self, data_dir: Path, upstream: str | None, seed: bool, *, scanner_state_path: Path | None = None,
-                 legacy_path: Path | None = None, production: bool = False):
+                 legacy_path: Path | None = None, production: bool = False, preview_tracker: bool = False,
+                 helper_url: str | None = None):
+        if preview_tracker and (not upstream or production or scanner_state_path or seed or legacy_path):
+            raise ValueError("Lokálny náhľad vyžaduje iba upstream, bez importu a ukážkových dát.")
+        self.preview_tracker = preview_tracker
+        self.helper = HelperProxy(helper_url or DEFAULT_HELPER_URL) if (preview_tracker or helper_url is not None) else None
         self.production = production
         self.scanner_state_path = scanner_state_path
         data_dir = Path(data_dir)
@@ -250,6 +532,12 @@ class AppState:
         self.scenario = "normal"
         self.logos = sorted(p.stem for p in (STATIC / "logos").glob("*.*")) if (STATIC / "logos").is_dir() else []
         if self.upstream is not None and not production:
+            if preview_tracker:
+                from .snapshot_reader import SnapshotReader
+                self.reader = SnapshotReader(ttl=0)
+                self.request_data = threading.local()
+                store = BetStore(data_dir / "tracker-preview.sqlite3", resolve=self._resolve_preview)
+                self.tracker = BetTrackerAPI(store)
             return
         if self.mock:
             data_dir.mkdir(parents=True, exist_ok=True)
@@ -263,6 +551,9 @@ class AppState:
         if self.mock and seed:
             seed_demo(store)
         self.tracker = BetTrackerAPI(store, scanner_state_path=scanner_state_path)
+
+    def _resolve_preview(self, key, first_seen, now):
+        return resolve_snapshot(self.request_data.snapshot, key, first_seen, now)
 
     @property
     def mode(self) -> str:
@@ -312,28 +603,81 @@ def make_server(app: AppState, host: str = "127.0.0.1", port: int = 18795) -> Th
             pass
 
         # ------------------------------------------------------------------ pomocníci
-        def _send(self, code: int, body: bytes, ctype: str = "application/json; charset=utf-8") -> None:
+        def _send(
+            self,
+            code: int,
+            body: bytes,
+            ctype: str = "application/json; charset=utf-8",
+            extra_headers: tuple[tuple[str, str], ...] = (),
+        ) -> None:
             self.send_response(code)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(body)))
+            if code != 204:
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Referrer-Policy", "no-referrer")
+            for hdr_name, hdr_val in extra_headers:
+                self.send_header(hdr_name, hdr_val)
+            if self.close_connection:
+                self.send_header("Connection", "close")
             self.end_headers()
-            if body and self.command != "HEAD":
+            if code != 204 and body and self.command != "HEAD":
                 self.wfile.write(body)
 
         def _json(self, code: int, data: object) -> None:
             self._send(code, json.dumps(data, ensure_ascii=False, separators=(",", ":"), default=str).encode())
 
         def _host_ok(self) -> bool:
-            return (self.headers.get("Host") or "").rsplit(":", 1)[0] in LOCAL_HOSTS
+            hosts = self.headers.get_all("Host", [])
+            return len(hosts) == 1 and hosts[0].rsplit(":", 1)[0] in LOCAL_HOSTS
 
         def _origin_ok(self) -> bool:
-            origin = self.headers.get("Origin")
-            if not origin:
+            hosts = self.headers.get_all("Host", [])
+            origins = self.headers.get_all("Origin", [])
+            if len(hosts) != 1 or len(origins) != 1:
                 return False
-            return urlparse(origin).netloc == (self.headers.get("Host") or "")
+            u = urlparse(origins[0])
+            return u.scheme == "http" and u.netloc == hosts[0] and u.path == "" and not u.query and not u.fragment
+
+        def _single_auth(self) -> tuple[bool, str | None]:
+            auths = self.headers.get_all("Authorization", [])
+            if not auths:
+                return True, None
+            if len(auths) != 1:
+                return False, None
+            return True, auths[0]
+
+        def _read_proxy_json_body(self, max_bytes: int, *, require_cl: bool = False) -> tuple[bytes | None, int, dict | None]:
+            if self.headers.get("Transfer-Encoding") is not None:
+                return None, 400, {"error": "invalid_request"}
+            lengths = self.headers.get_all("Content-Length", [])
+            if require_cl and len(lengths) != 1:
+                return None, 400, {"error": "invalid_request"}
+            if len(lengths) > 1:
+                return None, 400, {"error": "invalid_request"}
+            try:
+                n = int(lengths[0]) if lengths else 0
+            except ValueError:
+                return None, 400, {"error": "size"}
+            if n < 0:
+                return None, 400, {"error": "size"}
+            if n > max_bytes:
+                return None, 413, {"error": "size"}
+            raw = self.rfile.read(n) if n else b""
+            if len(raw) != n:
+                return None, 400, {"error": "invalid_json"}
+            if not raw:
+                if require_cl:
+                    return None, 400, {"error": "invalid_request"}
+                raw = b"{}"
+            try:
+                parsed = json.loads(raw)
+            except (ValueError, UnicodeDecodeError):
+                return None, 400, {"error": "invalid_json"}
+            if not isinstance(parsed, dict):
+                return None, 400, {"error": "invalid_json"}
+            return raw, 200, None
 
         def _body(self) -> dict | None:
             try:
@@ -369,16 +713,38 @@ def make_server(app: AppState, host: str = "127.0.0.1", port: int = 18795) -> Th
             path, q = url.path, {k: v[0] for k, v in parse_qs(url.query).items()}
             now = time.time()
             if path in ("/", "/index.html"):
-                return self._send(200, (STATIC / "index.html").read_bytes(), CONTENT_TYPES[".html"])
+                page = "preview.html" if app.preview_tracker else "index.html"
+                extra = PREVIEW_DOC_HEADERS if app.preview_tracker else ()
+                return self._send(200, (STATIC / page).read_bytes(), CONTENT_TYPES[".html"], extra)
+            if path == "/favicon.ico":
+                return self._send(204, b"")
+            if path in SHARED_STATIC:
+                f = SHARED_STATIC[path]
+                if not f.is_file():
+                    return self._json(404, {"error": "not_found"})
+                return self._send(200, f.read_bytes(), CONTENT_TYPES[".js"])
+            if path == FRESHNESS_SHARED_PATH:
+                local_freshness = INSPECTOR_STATIC / "freshness.js"
+                if local_freshness.is_file():
+                    return self._send(200, local_freshness.read_bytes(), CONTENT_TYPES[".js"])
+                if app.preview_tracker and app.upstream:
+                    proxied = app.upstream.fetch_script("/freshness.js")
+                    if proxied is not None:
+                        return self._send(200, proxied, CONTENT_TYPES[".js"])
+                return self._send(200, FRESHNESS_STUB, CONTENT_TYPES[".js"])
             if path.startswith("/static/"):
                 rel = Path(path[len("/static/"):])
                 f = (STATIC / rel).resolve()
                 if STATIC.resolve() not in f.parents or not f.is_file() or f.suffix not in CONTENT_TYPES:
                     return self._json(404, {"error": "not_found"})
-                return self._send(200, f.read_bytes(), CONTENT_TYPES[f.suffix])
+                extra = PREVIEW_DOC_HEADERS if (app.preview_tracker and f.name == "preview.html") else ()
+                return self._send(200, f.read_bytes(), CONTENT_TYPES[f.suffix], extra)
             if path == "/api/app/meta":
                 return self._json(200, {"mode": app.mode, "upstream": bool(app.upstream),
                                         "production": app.production, "logos": app.logos,
+                                        "preview_tracker": app.preview_tracker,
+                                        "bettracker_v2": bool(app.preview_tracker and app.upstream is not None),
+                                        "helper_proxy": bool(app.preview_tracker),
                                         "now": now, "version": VERSION,
                                         "scenario": None if app.production else app.scenario})
             if app.production:
@@ -396,6 +762,8 @@ def make_server(app: AppState, host: str = "127.0.0.1", port: int = 18795) -> Th
                 return self._send(code, body)
             if app.upstream:
                 if tracker_path(path):
+                    if app.preview_tracker and self.command == "GET":
+                        return self._json(*app.tracker.dispatch("GET", path, q, None))
                     return self._json(403, {"error": "read_only"})
                 if self.path == "/api/app/current" and self.command == "GET":
                     if self.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none"):
@@ -404,6 +772,43 @@ def make_server(app: AppState, host: str = "127.0.0.1", port: int = 18795) -> Th
                     from .snapshot_reader import read_current
                     data = read_current()
                     return self._json(200, snapshot(data, time.time()))
+                if app.preview_tracker and self.command == "GET":
+                    if path == "/api/helper/status":
+                        if self.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none"):
+                            return self._json(403, {"error": "origin"})
+                        if url.query:
+                            return self._json(400, {"error": "invalid_query"})
+                        code, body = app.helper.status()
+                        return self._send(code, body)
+                    if path.startswith(BETTRACKER_V2_PREFIX):
+                        if self.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none"):
+                            return self._json(403, {"error": "origin"})
+                        try:
+                            target = _bettracker_v2_get_target(path, url.query)
+                        except ValueError:
+                            return self._json(400, {"error": "invalid_request"})
+                        if target is None:
+                            return self._json(403, {"error": "unsupported_read"})
+                        ok_auth, auth = self._single_auth()
+                        if not ok_auth:
+                            return self._json(403, {"error": "forbidden"})
+                        code, body = app.upstream.preview_get(target, cache_ttl=0.0, auth=auth, send_origin=True)
+                        return self._send(code, body)
+                    try:
+                        spec = _preview_upstream_get_spec(self.path)
+                    except ValueError:
+                        return self._json(400, {"error": "invalid_query"})
+                    if spec is not None:
+                        if self.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none"):
+                            return self._json(403, {"error": "origin"})
+                        target, cache_ttl, allow_auth = spec
+                        auth = None
+                        if allow_auth:
+                            ok_auth, auth = self._single_auth()
+                            if not ok_auth:
+                                return self._json(403, {"error": "forbidden"})
+                        code, body = app.upstream.preview_get(target, cache_ttl=cache_ttl, auth=auth)
+                        return self._send(code, body)
                 code, body = app.upstream.get(self.path)
                 return self._send(code, body)
             if path == "/api/app/current" and self.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none"):
@@ -437,10 +842,7 @@ def make_server(app: AppState, host: str = "127.0.0.1", port: int = 18795) -> Th
         # ------------------------------------------------------------------ POST / PUT
         def _mutating(self, path: str):
             self.close_connection = True
-            if app.production and not (tracker_path(path) and self.command in ("PUT", "POST")):
-                self._json(403, {"error": "read_only"})
-                return None
-            if app.upstream and not app.production:
+            if app.upstream and not (app.tracker and tracker_path(path) and self.command in ("PUT", "POST")):
                 self._json(403, {"error": "read_only"})
                 return None
             if not self._host_ok():
@@ -454,6 +856,81 @@ def make_server(app: AppState, host: str = "127.0.0.1", port: int = 18795) -> Th
                 self._json(400, {"error": "invalid_json"})
             return body
 
+        def _preview_proxy_post(self, url) -> bool:
+            """Obslúži povolené POST proxy trasy výhradne v režime preview_tracker."""
+            path = url.path
+            if not app.preview_tracker:
+                return False
+            if path.startswith("/api/helper/"):
+                sub = path[len("/api/helper"):]
+                if sub not in HELPER_POST_PATHS:
+                    return False
+                self.close_connection = True
+                if not self._host_ok():
+                    self._json(403, {"error": "host"})
+                    return True
+                if not self._origin_ok():
+                    self._json(403, {"error": "origin", "message": "Chýba alebo nesedí Origin"})
+                    return True
+                if url.query:
+                    self._json(400, {"error": "invalid_request"})
+                    return True
+                raw, err_code, err_body = self._read_proxy_json_body(HELPER_MAX_POST)
+                if raw is None:
+                    self._json(err_code, err_body)
+                    return True
+                code, body = app.helper.post(sub, raw)
+                self._send(code, body)
+                return True
+            if app.upstream is None:
+                return False
+            if path.startswith(BETTRACKER_V2_PREFIX):
+                sub = path[len(BETTRACKER_V2_PREFIX):]
+                max_bytes = BETTRACKER_V2_POST_LIMITS.get(sub)
+                if max_bytes is None:
+                    return False
+                self.close_connection = True
+                if not self._host_ok():
+                    self._json(403, {"error": "host"})
+                    return True
+                if not self._origin_ok():
+                    self._json(403, {"error": "origin", "message": "Chýba alebo nesedí Origin"})
+                    return True
+                if url.query:
+                    self._json(400, {"error": "invalid_request"})
+                    return True
+                ok_auth, auth = self._single_auth()
+                if not ok_auth:
+                    self._json(403, {"error": "forbidden"})
+                    return True
+                raw, err_code, err_body = self._read_proxy_json_body(max_bytes, require_cl=True)
+                if raw is None:
+                    self._json(err_code, err_body)
+                    return True
+                code, body = app.upstream.preview_post(path, raw, auth=auth)
+                self._send(code, body)
+                return True
+            max_bytes = PREVIEW_UPSTREAM_POST_LIMITS.get(path)
+            if max_bytes is not None:
+                self.close_connection = True
+                if not self._host_ok():
+                    self._json(403, {"error": "host"})
+                    return True
+                if not self._origin_ok():
+                    self._json(403, {"error": "origin", "message": "Chýba alebo nesedí Origin"})
+                    return True
+                if url.query:
+                    self._json(400, {"error": "invalid_request"})
+                    return True
+                raw, err_code, err_body = self._read_proxy_json_body(max_bytes)
+                if raw is None:
+                    self._json(err_code, err_body)
+                    return True
+                code, body = app.upstream.preview_post(path, raw)
+                self._send(code, body)
+                return True
+            return False
+
         def do_PUT(self):
             path = urlparse(self.path).path
             body = self._mutating(path)
@@ -462,10 +939,16 @@ def make_server(app: AppState, host: str = "127.0.0.1", port: int = 18795) -> Th
             return self._json(*(app.tracker.dispatch("PUT", path, {}, body) or (404, {"error": "not_found"})))
 
         def do_POST(self):
-            path = urlparse(self.path).path
+            url = urlparse(self.path)
+            path = url.path
+            if self._preview_proxy_post(url):
+                return
             body = self._mutating(path)
             if body is None:
                 return
+            if app.preview_tracker and path == BETS:
+                # SSH pred SQLite transakciou; každé vlákno má len vlastnú snímku.
+                app.request_data.snapshot = app.reader.read_current()
             response = app.tracker.dispatch("POST", path, {}, body)
             if response is not None:
                 return self._json(*response)

@@ -1,0 +1,830 @@
+/* BetTracker Pro v2 (Tab 4) pre preview.html – prísne ohraničené triedy .p-bt-*.
+   Verne nadväzuje na mint-teal / deep-slate tokeny z preview.css a bettracker.css. */
+
+.p-bt-root {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+  max-width: 100%;
+  font-variant-numeric: tabular-nums;
+}
+
+.p-bt-root .card {
+  border-radius: 16px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow);
+  min-width: 0;
+}
+
+.p-bt-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+
+.p-bt-panel {
+  padding: 20px;
+  min-width: 0;
+}
+
+.p-bt-root .bt-card-head {
+  flex-wrap: wrap;
+}
+
+.p-bt-root .bt-card-head > div {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.p-bt-mono {
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+/* ------------------------------------------------------------------ zamknutá obrazovka */
+.p-bt-lock-wrap {
+  display: grid;
+  place-items: center;
+  padding: clamp(20px, 5vw, 56px) 0;
+}
+
+.p-bt-lock-card {
+  width: min(470px, 100%);
+  padding: clamp(22px, 4vw, 34px);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  background: linear-gradient(150deg, #13252a 0%, var(--surface) 52%);
+  border-color: #26483f;
+}
+
+.p-bt-lock-icon {
+  width: 50px;
+  height: 50px;
+  border-radius: 14px;
+  display: grid;
+  place-items: center;
+  background: var(--accent-soft);
+  border: 1px solid #53e3b145;
+  color: var(--accent);
+}
+
+.p-bt-lock-card h2 {
+  font-size: 21px;
+  letter-spacing: -.02em;
+}
+
+.p-bt-lock-copy {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.5;
+}
+
+.p-bt-unlock-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 4px;
+}
+
+.p-bt-key-input {
+  height: 44px;
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  letter-spacing: .04em;
+}
+
+.p-bt-lock-err {
+  font-size: 13px;
+}
+
+.p-bt-unlock-actions {
+  margin-top: 2px;
+}
+
+.p-bt-lock-foot {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.p-bt-lock-foot svg {
+  color: var(--accent);
+  flex: none;
+}
+
+/* ------------------------------------------------------------------ horný status bar + navigácia */
+.p-bt-topbar {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.p-bt-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.p-bt-badges {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.p-bt-mode-pill {
+  padding: 5px 11px;
+  font-size: 12px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.p-bt-rd-toggle {
+  border: 1px solid var(--border-strong);
+  padding: 5px 11px;
+  font-size: 12px;
+  cursor: pointer;
+  transition: background-color .15s, border-color .15s, color .15s;
+}
+
+.p-bt-rd-toggle:hover {
+  border-color: #53e3b166;
+}
+
+.p-bt-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.p-bt-lock-btn {
+  border-color: #ff829144;
+  color: var(--fg);
+}
+
+.p-bt-lock-btn:hover:not(:disabled) {
+  border-color: #ff829188;
+  color: var(--error);
+}
+
+.p-bt-nav-row {
+  flex-wrap: wrap;
+  gap: 10px 14px;
+}
+
+.p-bt-segments {
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+
+.p-bt-segments a {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.p-bt-seg-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 19px;
+  height: 19px;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  background: #ffcf8224;
+  color: var(--warning);
+}
+
+.p-bt-seg-badge.bad {
+  background: #ff829128;
+  color: var(--error);
+}
+
+.p-bt-manual-note {
+  font-size: 12.5px;
+}
+
+/* ------------------------------------------------------------------ rozbaľovacia pripravenosť */
+.p-bt-readiness-drawer {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  background: linear-gradient(130deg, #16242b 0%, var(--surface) 60%);
+  border-color: var(--border-strong);
+  animation: p-bt-enter .2s ease-out;
+}
+
+.p-bt-drawer-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.p-bt-rd-meta {
+  font-size: 13px;
+  padding: 10px 12px;
+  border-radius: 11px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+}
+
+.p-bt-rd-block h4 {
+  font-size: 13px;
+  color: var(--fg-2);
+  margin: 0 0 8px;
+}
+
+.p-bt-rd-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.p-bt-rd-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  font-size: 13px;
+}
+
+.p-bt-rd-item.is-fail {
+  border-color: #ffcf8244;
+}
+
+.p-bt-rd-item .dot {
+  margin-top: 5px;
+  flex: none;
+}
+
+.p-bt-rd-body {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.p-bt-rd-remedy {
+  font-size: 12.5px;
+  color: var(--warning);
+}
+
+.p-bt-code {
+  display: inline-block;
+  margin-top: 3px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: var(--surface-3);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+/* ------------------------------------------------------------------ KPI mriežky */
+.p-bt-kpi-4 {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.p-bt-kpi-6 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.p-bt-stat {
+  min-width: 0;
+  transition: border-color .15s;
+}
+
+.p-bt-stat-warn {
+  border-color: #ffcf8266 !important;
+  background: linear-gradient(145deg, #272318, var(--surface)) !important;
+}
+
+.p-bt-stat-exceeded {
+  border-color: #ff829170 !important;
+  background: linear-gradient(145deg, #2a1820, var(--surface)) !important;
+}
+
+/* ------------------------------------------------------------------ Prehľad: posledné operácie */
+.p-bt-op-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.p-bt-op-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  min-width: 0;
+}
+
+.p-bt-op-main {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.p-bt-op-title {
+  font-size: 14px;
+  font-weight: 630;
+  overflow-wrap: anywhere;
+}
+
+.p-bt-op-meta {
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.p-bt-op-nums {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.p-bt-op-stake {
+  font-size: 12px;
+}
+
+/* ------------------------------------------------------------------ Bankroll */
+.p-bt-two-col {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.p-bt-exposure-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.p-bt-exposure-card.is-bad {
+  border-color: #ff829166 !important;
+  background: linear-gradient(145deg, #2a1820, var(--surface)) !important;
+}
+
+.p-bt-exposure-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.p-bt-exposure-val {
+  font-size: 26px;
+  font-weight: 740;
+  letter-spacing: -.02em;
+  overflow-wrap: anywhere;
+}
+
+.p-bt-conc-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.p-bt-conc-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.p-bt-conc-top {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.p-bt-conc-nums {
+  font-size: 12.5px;
+  flex: 1;
+  min-width: 140px;
+}
+
+.p-bt-conc-pct {
+  margin-left: auto;
+  font-size: 13.5px;
+}
+
+.p-bt-bar-track {
+  width: 100%;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--surface-3);
+  overflow: hidden;
+}
+
+.p-bt-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width .22s ease-out;
+}
+
+.p-bt-bar-fill.warn {
+  background: var(--warning);
+}
+
+.p-bt-bar-fill.bad {
+  background: var(--error);
+}
+
+/* ------------------------------------------------------------------ Nedokončené */
+.p-bt-manual-banner {
+  font-size: 13px;
+}
+
+.p-bt-action-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.p-bt-action-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  border-left: 3px solid var(--border-strong);
+}
+
+.p-bt-action-card.is-bad {
+  border-left-color: var(--error);
+}
+
+.p-bt-action-card.is-warn {
+  border-left-color: var(--warning);
+}
+
+.p-bt-action-card.is-info {
+  border-left-color: var(--info);
+}
+
+.p-bt-action-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.p-bt-action-meta {
+  font-size: 13px;
+}
+
+.p-bt-action-title {
+  font-size: 15px;
+  font-weight: 640;
+  overflow-wrap: anywhere;
+}
+
+.p-bt-action-refs {
+  font-size: 12px;
+}
+
+.p-bt-action-step {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  font-size: 13px;
+}
+
+.p-bt-action-step p {
+  margin: 4px 0 0;
+  color: var(--fg-2);
+  overflow-wrap: anywhere;
+}
+
+.p-bt-step-lbl {
+  font-size: 11px;
+  font-weight: 680;
+  text-transform: uppercase;
+  letter-spacing: .05em;
+  color: var(--accent);
+}
+
+/* ------------------------------------------------------------------ Očak. vs Realita */
+.p-bt-bucket-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.p-bt-bucket-chip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  font-size: 12.5px;
+  min-width: 0;
+}
+
+.p-bt-bucket-chip.is-active {
+  border-color: var(--border-strong);
+  background: var(--surface-3);
+}
+
+.p-bt-bucket-lbl {
+  color: var(--fg-2);
+  overflow-wrap: anywhere;
+}
+
+.p-bt-attr-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.p-bt-attr-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 13px 14px;
+  border-radius: 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  min-width: 0;
+}
+
+.p-bt-attr-main {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.p-bt-attr-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.p-bt-attr-cols {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(84px, auto));
+  gap: 12px;
+  align-items: center;
+}
+
+.p-bt-attr-metric {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+
+/* ------------------------------------------------------------------ Výpisy */
+.p-bt-stmt-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.p-bt-form-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  align-items: end;
+}
+
+.p-bt-file-field {
+  grid-column: span 2;
+}
+
+.p-bt-file-input {
+  padding: 6px 10px;
+  max-width: 100%;
+}
+
+.p-bt-form-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.p-bt-chip-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.p-bt-stmt-warn {
+  margin-bottom: 12px;
+  font-size: 13px;
+}
+
+.p-bt-stmt-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.p-bt-stmt-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) minmax(220px, 1fr);
+  gap: 10px 14px;
+  padding: 13px 14px;
+  border-radius: 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  min-width: 0;
+}
+
+.p-bt-stmt-row-head {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.p-bt-stmt-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 13px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.p-bt-stmt-diffs {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  font-size: 12.5px;
+  color: var(--error);
+}
+
+.p-bt-stmt-ctrl {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+}
+
+.p-bt-stmt-select,
+.p-bt-stmt-note {
+  font-size: 13px;
+  padding: 7px 10px;
+}
+
+.p-bt-confirm-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+
+.p-bt-confirm-hint {
+  font-size: 12.5px;
+  flex: 1 1 240px;
+}
+
+@keyframes p-bt-enter {
+  from { opacity: .35; transform: translateY(5px); }
+}
+
+/* ------------------------------------------------------------------ responzívne breakpointy */
+@media (max-width: 1120px) {
+  .p-bt-kpi-4 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .p-bt-kpi-6 {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .p-bt-bucket-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .p-bt-form-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .p-bt-file-field {
+    grid-column: 1 / -1;
+  }
+}
+
+@media (max-width: 860px) {
+  .p-bt-kpi-4,
+  .p-bt-kpi-6 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .p-bt-kpi-4 > :last-child,
+  .p-bt-kpi-6 > :last-child {
+    grid-column: auto;
+  }
+  .p-bt-two-col {
+    grid-template-columns: 1fr;
+  }
+  .p-bt-stmt-row {
+    grid-template-columns: 1fr;
+  }
+  .p-bt-attr-cols {
+    width: 100%;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .p-bt-attr-metric {
+    align-items: flex-start;
+  }
+}
+
+@media (max-width: 580px) {
+  .p-bt-panel {
+    padding: 14px;
+  }
+  .p-bt-kpi-4,
+  .p-bt-kpi-6 {
+    grid-template-columns: 1fr;
+  }
+  .p-bt-segments {
+    width: 100%;
+    justify-content: flex-start;
+  }
+  .p-bt-segments a {
+    flex: 1 1 auto;
+    justify-content: center;
+    padding: 8px 10px;
+    font-size: 12.5px;
+  }
+  .p-bt-op-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .p-bt-op-nums {
+    grid-column: 1 / -1;
+    flex-direction: row;
+    justify-content: space-between;
+    align-items: center;
+    padding-top: 6px;
+    border-top: 1px solid var(--border);
+  }
+  .p-bt-bucket-grid {
+    grid-template-columns: 1fr;
+  }
+  .p-bt-form-grid {
+    grid-template-columns: 1fr;
+  }
+  .p-bt-confirm-bar .btn {
+    width: 100%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .p-bt-root,
+  .p-bt-root *,
+  .p-bt-root *::before,
+  .p-bt-root *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}

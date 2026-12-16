@@ -1,0 +1,315 @@
+/* Tab 2 (Archív) pre preview.html: kompaktný súhrn archívu + odznak návratov.
+   Striktne ohraničené triedy .p-arch-* zladené s tokenmi preview.css. */
+
+@keyframes p-arch-enter {
+  from { opacity: .3; transform: translateY(6px); }
+}
+
+.p-arch-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  padding: 12px 16px;
+  margin-bottom: 16px;
+  background: var(--surface, #131b22);
+  border: 1px solid var(--border, #26333e);
+  border-radius: 16px;
+  font-variant-numeric: tabular-nums;
+  animation: p-arch-enter .23s ease-out;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.p-arch-stats {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 0;
+  min-width: 0;
+}
+
+.p-arch-stat {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.p-arch-stat + .p-arch-stat {
+  padding-left: 14px;
+  margin-left: 14px;
+  border-left: 1px solid var(--border, #26333e);
+}
+
+.p-arch-stat-lbl {
+  font-size: 11.5px;
+  font-weight: 550;
+  color: var(--muted, #9bafbf);
+  line-height: 1.25;
+  white-space: nowrap;
+}
+
+.p-arch-stat-row {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 7px;
+  min-width: 0;
+}
+
+.p-arch-stat-val {
+  font-size: 16px;
+  font-weight: 660;
+  letter-spacing: -.02em;
+  line-height: 1.2;
+  color: var(--fg, #f1f6fa);
+  white-space: nowrap;
+}
+
+.p-arch-stat-val--accent {
+  color: var(--accent, #53e3b1);
+}
+
+.p-arch-stat-sub {
+  font-size: 12px;
+  color: var(--muted, #9bafbf);
+  white-space: nowrap;
+}
+
+.p-arch-low-sample {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--warning, #ffcf82);
+  background: #ffcf8216;
+  border: 1px solid #ffcf8240;
+  white-space: nowrap;
+}
+
+.p-arch-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.p-arch-top-lbl {
+  font-size: 11.5px;
+  font-weight: 550;
+  color: var(--muted, #9bafbf);
+  white-space: nowrap;
+}
+
+.p-arch-chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.p-arch-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 4px 9px;
+  border-radius: 10px;
+  background: var(--surface-2, #1b262f);
+  border: 1px solid var(--border, #26333e);
+  font-size: 12px;
+  line-height: 1.25;
+  color: var(--fg-2, #c6d2dd);
+  transition: border-color .15s, background-color .15s;
+}
+
+.p-arch-chip:hover {
+  border-color: var(--border-strong, #374854);
+}
+
+.p-arch-chip-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+}
+
+.p-arch-chip-name {
+  font-weight: 590;
+  color: var(--fg, #f1f6fa);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.p-arch-chip-meta {
+  font-size: 11.5px;
+  color: var(--muted, #9bafbf);
+  flex: none;
+  white-space: nowrap;
+}
+
+.p-arch-chip-roi {
+  font-size: 11.5px;
+  font-weight: 620;
+  color: var(--accent, #53e3b1);
+  flex: none;
+  white-space: nowrap;
+}
+
+.p-arch-chip-rate {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--info, #99c5ff);
+  flex: none;
+  white-space: nowrap;
+}
+
+/* Odznak počtu návratov v zozname (#list .fixture .meta) aj v detaile (#detail) */
+.p-arch-return {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: 0;
+  font-variant-numeric: tabular-nums;
+  color: var(--info, #99c5ff);
+  background: #99c5ff16;
+  border: 1px solid #99c5ff38;
+  white-space: nowrap;
+  flex: none;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: middle;
+}
+
+.p-arch-return--compact {
+  padding: 1px 6px;
+  font-size: 11px;
+  line-height: 1.3;
+}
+
+.fixture .meta .p-arch-return {
+  margin-left: 6px;
+}
+
+.p-arch-detail-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+  min-width: 0;
+}
+
+@media (max-width: 1120px) {
+  .p-arch-summary {
+    padding: 12px 15px;
+    gap: 10px 16px;
+  }
+  .p-arch-stat + .p-arch-stat {
+    padding-left: 13px;
+    margin-left: 13px;
+  }
+}
+
+@media (max-width: 860px) {
+  .opened .p-arch-summary {
+    display: none;
+  }
+  .p-arch-summary {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .p-arch-top {
+    width: 100%;
+    padding-top: 9px;
+    border-top: 1px solid var(--border, #26333e);
+  }
+}
+
+@media (max-width: 580px) {
+  .p-arch-summary {
+    padding: 12px 13px;
+    margin-bottom: 13px;
+    border-radius: 14px;
+    gap: 9px;
+  }
+  .p-arch-stats {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(96px, 1fr));
+    gap: 8px 12px;
+    width: 100%;
+  }
+  .p-arch-stat + .p-arch-stat {
+    padding-left: 0;
+    margin-left: 0;
+    border-left: none;
+  }
+  .p-arch-stat-lbl {
+    font-size: 11px;
+  }
+  .p-arch-stat-val {
+    font-size: 15px;
+  }
+  .p-arch-stat-sub {
+    font-size: 11px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .p-arch-top {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+  }
+  .p-arch-chips {
+    width: 100%;
+    gap: 5px;
+  }
+  .p-arch-chip {
+    padding: 4px 8px;
+    font-size: 11.5px;
+    gap: 5px;
+  }
+  .p-arch-chip-meta,
+  .p-arch-chip-roi,
+  .p-arch-chip-rate {
+    font-size: 11px;
+  }
+  .p-arch-return {
+    font-size: 11px;
+    padding: 1px 7px;
+  }
+  .p-arch-return--compact {
+    font-size: 10.5px;
+    padding: 1px 5px;
+  }
+  .fixture .meta .p-arch-return {
+    margin-left: 4px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .p-arch-summary,
+  .p-arch-chip,
+  .p-arch-return {
+    animation: none !important;
+    transition: none !important;
+  }
+}

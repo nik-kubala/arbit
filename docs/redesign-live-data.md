@@ -2,7 +2,28 @@
 
 Len lokálne: `python -m surebet.inspector.redesign --port 18796 --upstream http://127.0.0.1:18790 --data-dir /tmp/surebet-live-preview-18796 --no-seed`. `18790` je existujúci autentifikovaný SSH forward na loopback Inspectora `8790` na proxmox2. Klient používa len relatívne URL na **18796**, nie tunel. Žiadne API heslo v prehliadači, CORS ani externý bind. Iný lokálny proces toho istého stroja má prístup: nepoužiť na zdieľanom nedôveryhodnom hoste. Ukážkový server na 18795 je oddelený.
 
-V režime `--upstream` sa `--data-dir` nevytvorí a BetTracker ani lokálny Review Queue sa neotvoria. Príznak `--no-seed` nie je podmienkou tejto ochrany. Režim ukážky bez `--upstream` naopak používa vlastný zapisovateľný adresár.
+Samotný `--upstream` nevytvorí `--data-dir` a neotvorí BetTracker ani lokálny Review Queue. Príznak `--no-seed` nie je podmienkou tejto ochrany. Režim ukážky bez `--upstream` naopak používa vlastný zapisovateľný adresár.
+
+### Používateľský náhľad arbitráží
+
+Otvorte [náhľad](http://127.0.0.1:18796/static/preview.html) v druhej karte vedľa pôvodného Inspectora. Náhľad nevyžaduje jeho reštart. Vo viditeľnej karte číta `/api/app/current` najviac raz za 10 sekúnd. Vyhľadávanie, zoradenie a filtre športu, stávkovky, výnosu a začiatku sa týkajú aktuálneho zoznamu. Archív vyhľadáva aj mimo načítanej strany a zobrazuje priebeh ukončených ponúk. Na mobile otvorí riadok detail so spätnou navigáciou.
+
+Pre osobný náhľad s BetTrackerom spustite namiesto prvého príkazu:
+
+```sh
+python -m surebet.inspector.redesign --port 18796 --upstream http://127.0.0.1:18790 \
+  --preview-tracker --data-dir "$HOME/Library/Application Support/Surebet/InspectorPreview"
+```
+
+Iba tento režim otvorí používateľský náhľad priamo na `/` a oznámi `preview_tracker: true`, `bettracker_v2: true` a `helper_proxy: true` cez `/api/app/meta`. Vyžaduje loopback a vlastný adresár (voliteľne `--helper-url`, predvolene `http://127.0.0.1:18791`). Nepoužíva import, ukážkové dáta ani produkčné účty. Uložte voľné zostatky v BetTracker → Zostatky. Pri podporovanej aktuálnej ponuke môžete upraviť vklady, prepojiť ich alebo vybrať zaokrúhlenie. Pred zápisom server znovu prečíta publikovanú snímku a overí ponuku a zostatky. Samostatná kalkulačka pre 2–4 výbery nič nezapisuje.
+
+Lokálne PUT/POST pre zostatky, rezervácie, ručné vyhodnotenie a zrušenie zostávajú v `tracker-preview.sqlite3` v zadanom adresári. R16–R20 proxy cesty (`/api/arb`, `/api/execution-policy/presets`, `/api/analytics/scorecard`, `/api/arb-analytics`, `/api/prefill/*`, `/api/arb/prep/*`, `/api/bettracker/v2/*`, `/api/helper/*`) sú dostupné výhradne v režime `--preview-tracker` (nikdy v čistom `--upstream` ani `--production`). Štatistiky a kalendár používajú začiatok zápasu, nie čas zápisu. Na mobile ťuknite na označený deň pre jeho výsledok. Na vypnutie stačí zastaviť iba proces náhľadu. Adresár so záznamami zachovajte.
+
+Ak nie sú aktuálne ponuky alebo ich nemožno overiť, stránka tieto stavy rozlíši a samostatne zobrazí ukončené predzápasové záznamy z posledných 20 epizód. Historický výnos je orientačný. História nie je aktuálna ponuka a nemá odkazy na podanie stávky.
+
+Pri aktuálnej ponuke načíta detail pre každú stávkovku iba odkaz na zápas cez `GET /api/arb/leg?bookmaker=…&source=…&fixture=…`. Povolené sú len `prematch` a `prematch-cdp`. Náhľad vráti len `event_url`, overí doménu stávkovky a pri chýbajúcom alebo neplatnom odkaze neponúkne preklik. Odkaz otvorí novú kartu, nevyplní tiket. Po vypršaní ponuky zmizne aj odkaz.
+
+### Rozhranie lokálneho servera
 
 Pri `413 snapshot_too_large` zúžte výber skupín, napríklad na jediný šport. Zníženie `limit` mení len počet riadkov na stránku: server ešte pred stránkovaním zostavuje celú filtrovanú snímku. Hranica 16 MiB sa týka účtovanej veľkosti uložených kariet, nie celkovej pamäte procesu pri dekódovaní a triedení.
 
@@ -12,7 +33,7 @@ Pri `413 snapshot_too_large` zúžte výber skupín, napríklad na jediný špor
 |---|---|
 | `/api/arb/history?limit=20` | Prvá strana pôvodného skupinového archívu. `active` znamená otvorenú epizódu, nie aktuálnu príležitosť. `enabled=false` neznamená nulový počet nálezov. |
 | `/browse`, `/recent`, `/group`, `/episode` pod `/api/arb/history/` | `/browse` filtruje celý archív; `/recent` obsahuje ukončené epizódy. Pre stabilné poradie epizód začať `/group` s `stable=1`; na ďalšiu stranu poslať rovnaký `group_key` a vrátený kurzor `gep`. Limit strany: 100 pre browse/group, 1 000 pre recent/episode. Pri `410` začať od prvej strany, pri `413` zúžiť filter. `503 archive_unavailable` znamená dočasne nedostupný archív, nie prázdny výsledok ani neplatný kurzor. [Parametre a hranice snímky](odds-inspector.md#ako-sledovať-zaniknutú-arbitráž). |
-| `/api/books` | `now,books[],configured,ingest`. `books[].bookmaker,state,usable,sources[]`; `sources[].available,usable,reasons,age,epoch,seq`. Identita presne `FortunaSK,NikeSK,Tipos,Synottip,Stake,TipsportSK`. Stav knihy `ok,partial,degraded,unreachable,waiting` sa líši od administratívneho STOP. |
+| `/api/books` | `now,books[],configured,ingest`. `books[].bookmaker,state,usable,sources[]`; `sources[].available,usable,reasons,age,epoch,seq`. Identita presne `FortunaSK,NikeSK,Tipos,Synottip,Stake,TipsportSK,MonacoBetSK`. Stav knihy `ok,partial,degraded,unreachable,waiting` sa líši od administratívneho STOP. |
 | `/api/tree?bk=NikeSK` | `#/admin/katalog` načíta evidované zápasy jednej kancelárie aj bez zmeny kurzu. Pri otvorení, zmene kancelárie alebo ručnom obnovení žiada celý strom `now,version,events[]` bez parametra `version` a bez cache. Prázdne `events: []` je platný výsledok. Chýbajúce `src` alebo `id` v ktoromkoľvek riadku znamená chybu odpovede, nie prázdny zoznam. |
 | `/api/feed?bk=NikeSK&limit=100` | Stránka zmien jednej zo šiestich kancelárií. Povinné `bk` a `limit` (1–200); voliteľné `before`, `src`, `sp`, `fid`, `kinds`, `live` (`0` alebo `1`). Duplicitný alebo neznámy parameter sa odmietne. Stránky sa neukladajú do cache; pri zmene epochy nepokračovať starým kurzorom. Nejde o SSE odber. |
 | `/api/event?bk&src&fid`, `/api/resolution?bk&fid`, `/api/diag?bk` | Detail sa načíta po výbere zápasu v katalógu alebo v kanáli zmien. Náhľad prepustí iba vybrané diagnostické polia. Pri `/api/event` musí odpoveď patriť požadovanej trojici stávkovka, zdroj, ID zápasu. `404 unknown_event` znamená, že zápas nie je dostupný; nesúlad identity v úspešnej odpovedi sa odmietne ako `502`. Surový `/api/raw` sa nesprístupňuje. |
@@ -25,7 +46,7 @@ Pri `413 snapshot_too_large` zúžte výber skupín, napríklad na jediný špor
 
 Časy `now`, `*_at`, `*_seen` sú unixové sekundy, vek je v sekundách. Čas prijatia/cache **neobnovuje potvrdenie** ceny. Pri chybe ponechať čas posledného úspechu, označiť údaj ako neaktuálny. Neinterpretovať čas dávky ako potvrdenie konkrétneho výberu.
 
-Inspector `GET /api/arb` spúšťa `ArbSearch.state()` s revalidáciou a zápisom histórie: zakázaný. Scanner nemá samostatné čítacie web API pre aktuálnu verifikovanú príležitosť. Gateway `GET /odds/v1/sources` a `/odds/v1/changes` poskytujú surové pozorovania (podľa nastavenia `X-Odds-Token`), nie verdikt publikácie. Nenahrádzať Scanner vlastným výpočtom. Bránu ani jej token neprepájať s prehliadačom. Bez POST/PUT, `boost`, `refresh`, reálnych stávok, účtov, Review zápisov, konfigurácie či prevádzkových príkazov.
+Inspector `GET /api/arb` spúšťa `ArbSearch.state()` s revalidáciou a zápisom histórie: v čistom `--upstream` a `--production` režime zostáva zakázaný. Scanner nemá samostatné čítacie web API pre aktuálnu verifikovanú príležitosť. Gateway `GET /odds/v1/sources` a `/odds/v1/changes` poskytujú surové pozorovania (podľa nastavenia `X-Odds-Token`), nie verdikt publikácie. Nenahrádzať Scanner vlastným výpočtom. Bránu ani jej token neprepájať s prehliadačom. Smerom na upstream bez POST/PUT, `boost`, `refresh`, reálnych stávok, účtov, Review zápisov, konfigurácie či prevádzkových príkazov mimo explicitného `--preview-tracker`.
 
 ## Aktuálny publikovaný výsledok Scannera (lokálny kontrakt)
 
@@ -35,7 +56,7 @@ Výsledok: `source=scanner.prematch`, `as_of` je `state.updated` (Unix s), `stat
 
 ## Podmienky vedľajšieho nasadenia
 
-`--upstream` bez `--production` je režim na čítanie a zostáva nedotknutý; `--scanner-state-path` bez `--production` je osobný tracker a zostáva nedotknutý. Explicitný integrovaný režim sa zapína iba voľbou `--production` a vyžaduje súčasne `--upstream`, `--scanner-state-path`, `--data-dir`, loopback `127.0.0.1` a bez `--no-seed`:
+Samotný `--upstream` je režim na čítanie. `--preview-tracker` k nemu pridáva používateľský náhľad s lokálnou evidenciou a povolenými R16–R20 proxy trasami. `--scanner-state-path` bez `--production` je samostatný osobný tracker. Integrovaný režim sa zapína iba voľbou `--production` a vyžaduje súčasne `--upstream`, `--scanner-state-path`, `--data-dir`, loopback `127.0.0.1` a bez `--no-seed`:
 
 ```
 python -m surebet.inspector.redesign --production --port 18796 \

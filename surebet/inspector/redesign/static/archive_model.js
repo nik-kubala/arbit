@@ -27,6 +27,7 @@ export const NATIVE_BOOKS = [
   ["synottip", "Synottip"],
   ["stake", "Stake"],
   ["tipsport", "TipsportSK"],
+  ["monacobet", "MonacoBetSK"],
 ];
 export const nativeBookId = (keyName) => (NATIVE_BOOKS.find(([k]) => k === keyName) || [])[1] || keyName;
 

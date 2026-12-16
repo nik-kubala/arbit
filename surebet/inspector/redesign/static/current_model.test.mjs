@@ -1,6 +1,7 @@
 // node surebet/inspector/redesign/static/current_model.test.mjs
 import assert from "node:assert/strict";
-import { readCurrent, readOperatorCurrent } from "./current_model.js";
+import { readCurrent, readOperatorCurrent, validEventUrl } from "./current_model.js";
+import { BOOK_ORDER, bookInfo, bookKey, sportInfo } from "./core.js";
 
 const T = 1_800_000_000;
 const startIso = new Date((T + 3600) * 1000).toISOString();
@@ -152,6 +153,52 @@ assert.equal(readCurrent(envelope([row()], { expires_at: T + 5 }), T).state, "un
   const unknownBook = row({ key: "ub", legs: [leg({ bookmaker: "Bet365" }),
     leg({ bookmaker: "TipsportSK", outcome: "away", source: "src2", fixture: "fx2", selection_id: "away", trace: "src2|mw|away" })] });
   assert.deepEqual(readCurrent(envelope([unknownBook, good]), T).rows.map((r) => r.key), ["good"]);
+}
+
+// 7. stávkovka MonacoBetSK + hokej (icehockey): rowUsable prijme platný riadok aj bez event_url
+{
+  assert.ok(BOOK_ORDER.includes("monacobet"));
+  assert.equal(bookKey("MonacoBetSK"), "monacobet");
+  assert.equal(bookKey("monacobet.sk"), "monacobet");
+  assert.equal(bookKey("monacobet"), "monacobet");
+  assert.equal(bookInfo("MonacoBetSK").name, "MonacoBet");
+  assert.equal(sportInfo("icehockey").label, "Hokej");
+  assert.equal(sportInfo("icehockey").icon, "hockey");
+
+  assert.equal(validEventUrl("https://kurzy.monacobet.sk/zapas/123", "monacobet"), true);
+  assert.equal(validEventUrl("https://monacobet.sk/sport/123", "monacobet"), true);
+  assert.equal(validEventUrl("https://ibet-monaco.dualsoft.bet/event/123", "monacobet"), true);
+  assert.equal(validEventUrl("https://evil.example/zapas/123", "monacobet"), false);
+  assert.equal(validEventUrl(null, "monacobet"), false);
+
+  const monacoLeg = leg({
+    bookmaker: "MonacoBetSK", outcome: "away", price: 2.2,
+    source: "prematch", fixture: "m123", selection_id: "away", trace: "prematch|mw|away",
+    deep_link: {
+      schema: "surebet-deeplink/1", bookmaker: "MonacoBetSK",
+      native_event_id: "m123", native_market_id: "mw", native_selection_id: "away",
+      event_url: null, capabilities: { event_link: false },
+      limitations: ["iframe_portal_only", "event_url_unverified"],
+    },
+  });
+  const monacoRow = row({ key: "k-monaco", sport: "icehockey", legs: [leg(), monacoLeg] });
+  const out = readCurrent(envelope([monacoRow]), T);
+  assert.equal(out.state, "available");
+  assert.equal(out.rows.length, 1);
+  assert.equal(out.rows[0].legs[1].book, "monacobet");
+  assert.equal(out.rows[0].legs[1].deep_link, null);
+
+  // Aj keď by mal MonacoBetSK event_url, ale capabilities.event_link !== true, deep_link ostane null
+  const withDisabledCap = row({
+    key: "k-monaco-cap",
+    legs: [leg(), {
+      ...monacoLeg,
+      deep_link: { ...monacoLeg.deep_link, event_url: "https://kurzy.monacobet.sk/zapas/123", capabilities: { event_link: false } },
+    }],
+  });
+  const outCap = readCurrent(envelope([withDisabledCap]), T);
+  assert.equal(outCap.rows.length, 1);
+  assert.equal(outCap.rows[0].legs[1].deep_link, null);
 }
 
 console.log("current_model: OK");

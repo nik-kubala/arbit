@@ -2,8 +2,11 @@
 const DAY = 86400000;
 export const round2 = (v) => Math.round((Number(v) || 0) * 100) / 100;
 
-export const startTs = (bet) =>
-  Number(bet?.opportunity?.start) || Number(bet?.legs?.[0]?.start_at) || Number(bet?.created_at) || 0;
+export function startTs(bet) {
+  const start = bet?.opportunity?.start;
+  return Number(start) || (typeof start === "string" && start.includes("T") && Date.parse(start) / 1000)
+    || Number(bet?.legs?.[0]?.start_at) || Number(bet?.created_at) || 0;
+}
 
 export const settledBets = (bets) => (bets || []).filter((b) => b.status === "settled" && b.result !== "cancelled");
 

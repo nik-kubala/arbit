@@ -32,8 +32,8 @@ function tooltip(wrap) {
  * Čiarový/plošný graf. series: [{name, color, points:[[x, y]], area?}] (x = číslo, napr. časová pečiatka).
  * opts: {height, xFmt(x), yFmt(y), yMin, yMax, zero (vždy ukáž nulu), xTicks}
  */
-export function lineChart(series, { height = 220, xFmt = String, yFmt = String, yMin, yMax, zero = false, xTicks = 5, label = "" } = {}) {
-  const W = 800, H = height, m = { l: 52, r: 12, t: 10, b: 24 };
+export function lineChart(series, { width = 800, height = 220, xFmt = String, yFmt = String, yMin, yMax, zero = false, xTicks = 5, label = "" } = {}) {
+  const W = width, H = height, m = { l: 52, r: 12, t: 10, b: 24 };
   const pts = series.flatMap((s) => s.points.filter(([, y]) => isNum(y)));
   const wrap = h("div", { class: "chart-wrap", style: { height: `${height}px` } });
   if (!pts.length) { wrap.append(h("div", { class: "chart-empty" }, "Zatiaľ bez dát")); return wrap; }
@@ -85,8 +85,8 @@ export function lineChart(series, { height = 220, xFmt = String, yFmt = String, 
 }
 
 /** Stĺpcový graf so zápornými hodnotami. bars: [{label, value, color?}]. */
-export function barChart(bars, { height = 200, yFmt = String, posColor = "var(--success)", negColor = "var(--error)", label = "" } = {}) {
-  const W = 800, H = height, m = { l: 52, r: 8, t: 10, b: 26 };
+export function barChart(bars, { width = 800, height = 200, yFmt = String, posColor = "var(--success)", negColor = "var(--error)", label = "" } = {}) {
+  const W = width, H = height, m = { l: 52, r: 8, t: 10, b: 26 };
   const wrap = h("div", { class: "chart-wrap", style: { height: `${height}px` } });
   const vals = bars.map((b) => b.value).filter(isNum);
   if (!bars.length) { wrap.append(h("div", { class: "chart-empty" }, "Zatiaľ bez dát")); return wrap; }

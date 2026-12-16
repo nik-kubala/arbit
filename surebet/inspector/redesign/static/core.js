@@ -12,11 +12,13 @@ export const BOOKS = {
   synottip: { key: "synottip", name: "SYNOTtip", bg: "#C8101E", ink: "#FFD21A", accent: "#FF4B57", word: "SYNOTtip", weight: 800 },
   stake: { key: "stake", name: "Stake", bg: "#0F212E", ink: "#00E701", accent: "#1FD65F", word: "STAKE", weight: 800, track: ".08em", ring: "#00E70155" },
   tipsport: { key: "tipsport", name: "Tipsport", bg: "#1C5FB0", ink: "#ffffff", accent: "#4E9BEA", word: "Tipsport", weight: 700, italic: true },
+  monacobet: { key: "monacobet", name: "MonacoBet", bg: "#1E1420", ink: "#F5C451", accent: "#F5C451", word: "MONACO", weight: 800, track: ".03em", ring: "#F5C45155" },
 };
-export const BOOK_ORDER = ["fortuna", "nike", "tipos", "synottip", "stake", "tipsport"];
+export const BOOK_ORDER = ["fortuna", "nike", "tipos", "synottip", "stake", "tipsport", "monacobet"];
 const ALIASES = {
   fortunask: "fortuna", fortuna: "fortuna", nikesk: "nike", nike: "nike", tipos: "tipos", etipos: "tipos",
   synottip: "synottip", stake: "stake", tipsportsk: "tipsport", tipsportcz: "tipsport", tipsport: "tipsport",
+  monacobet: "monacobet", monacobetsk: "monacobet", "monacobet.sk": "monacobet",
 };
 export function bookKey(name) {
   const k = String(name ?? "").toLowerCase().replace(/[^a-z]/g, "");
@@ -56,7 +58,9 @@ export function bookBadge(nameOrKey, { size = "md", tag = "span", reference = fa
 export const SPORTS = {
   football: { label: "Futbal", icon: "football" }, soccer: { label: "Futbal", icon: "football" },
   hockey: { label: "Hokej", icon: "hockey" }, "ice-hockey": { label: "Hokej", icon: "hockey" },
+  icehockey: { label: "Hokej", icon: "hockey" }, ice_hockey: { label: "Hokej", icon: "hockey" },
   tennis: { label: "Tenis", icon: "tennis" }, "table-tennis": { label: "Stolný tenis", icon: "tennis" },
+  tabletennis: { label: "Stolný tenis", icon: "tennis" },
   basketball: { label: "Basketbal", icon: "basketball" }, volleyball: { label: "Volejbal", icon: "volleyball" },
   handball: { label: "Hádzaná", icon: "handball" },
 };
