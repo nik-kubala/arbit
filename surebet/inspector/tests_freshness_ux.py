@@ -274,6 +274,8 @@ class FreshnessUxTests(unittest.TestCase):
         self.assertEqual(format_age_sk(150.34), "2 m 30 s")
         self.assertEqual(format_age_sk(3600), "1 h")
         self.assertEqual(format_age_sk(3900), "1 h 5 m")
+        self.assertEqual(format_age_sk(86400), "1 d")
+        self.assertEqual(format_age_sk(90000), "1 d 1 h")
         for bad in (None, -0.1, float("nan"), float("inf"), True, False, "10"):
             self.assertIsNone(format_age_sk(bad))
 
@@ -341,8 +343,35 @@ class FreshnessUxTests(unittest.TestCase):
         self.assertFalse(f["passive_within_ttl"])
         self.assertEqual(f["reaction_zone"], "waiting")
         self.assertEqual(f["severity"], "warn")
+        self.assertEqual(f["badge_sk"], "Starší kurz v ponuke · 5 m 20 s")
         self.assertIn("> 5 m", f["banner_sk"])
         self.assertNotIn("simuláci", f["banner_sk"].lower())
+
+    def test_expired_copy_never_emits_mathematically_false_inequality(self):
+        clock = _Clock(1_700_000_200.0)
+        # Case 1: Opportunity becomes inactive 5 s after confirmation (5 s <= 15 s hard cutoff)
+        row_inact = _make_row(clock, state="invalid", age_a=20.0, age_b=10.0, profit=5.0)
+        rv_5 = _make_reval(row_inact, status="confirmed", confirmed_ats=(clock.t - 5.0, clock.t - 3.0))
+        v_inact = _lane_view(clock, row_inact, rv_5)
+        f1 = v_inact["freshness"]
+        self.assertEqual(f1["phase"], "expired")
+        self.assertEqual(f1["reaction_zone"], "expired")
+        self.assertEqual(f1["badge_sk"], "Potvrdenie vypršalo (5 s) — nutná nová kontrola")
+        self.assertEqual(f1["banner_sk"], "Potvrdenie vypršalo (5 s) — nutná nová kontrola kurzu pred podaním.")
+        self.assertNotIn("5 s > 15 s", f1["badge_sk"])
+        self.assertNotIn("5 s > 15 s", f1["banner_sk"])
+
+        # Case 2: ROI >= 10% expired at 16 s (> 15 s publish limit) while operator sets reaction_hard_sec = 25 s
+        row_12 = _make_row(clock, price_a=2.30, price_b=2.20, profit=12.0, age_a=40.0, age_b=10.0)
+        rv_16 = _make_reval(row_12, status="confirmed", confirmed_ats=(clock.t - 16.0, clock.t - 2.0), profit=12.0)
+        v_16 = _lane_view(clock, row_12, rv_16)
+        v_16_custom = apply_latency_thresholds(v_16, {"latency_warn_soft_sec": 10.0, "latency_warn_hard_sec": 25.0})
+        f2 = v_16_custom["freshness"]
+        self.assertEqual(f2["phase"], "expired")
+        self.assertEqual(f2["badge_sk"], "Potvrdenie vypršalo (16 s) — nutná nová kontrola")
+        self.assertEqual(f2["banner_sk"], "Potvrdenie vypršalo (16 s) — nutná nová kontrola kurzu pred podaním.")
+        self.assertNotIn("16 s > 25 s", f2["badge_sk"])
+        self.assertNotIn("16 s > 25 s", f2["banner_sk"])
 
     def test_refreshing_ignores_stale_prev_legs(self):
         clock = _Clock(1_700_000_200.0)

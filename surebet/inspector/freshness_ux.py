@@ -91,9 +91,13 @@ def format_age_sk(sec: float | int | None) -> str | None:
     if total < 3600:
         minutes, rem = divmod(total, 60)
         return f"{minutes} m" if rem == 0 else f"{minutes} m {rem} s"
-    hours, rem = divmod(total, 3600)
-    minutes = rem // 60
-    return f"{hours} h" if minutes == 0 else f"{hours} h {minutes} m"
+    if total < 86400:
+        hours, rem = divmod(total, 3600)
+        minutes = rem // 60
+        return f"{hours} h" if minutes == 0 else f"{hours} h {minutes} m"
+    days, rem = divmod(total, 86400)
+    hours = rem // 3600
+    return f"{days} d" if hours == 0 else f"{days} d {hours} h"
 
 
 def format_threshold_sk(sec: float | int | None) -> str:
@@ -125,6 +129,46 @@ def _evaluate_zone(
     return "optimal", "ok"
 
 
+def _expired_copy(
+    confirmed_age_sec: float | None,
+    confirmed_age_label: str | None,
+    *,
+    hard_ref: float,
+    hard_lbl: str,
+) -> tuple[str, str, str]:
+    """Build truthful expired copy — only cites `> hard_lbl` when age actually exceeds hard_ref."""
+    exceeded_hard = (
+        confirmed_age_sec is not None
+        and hard_ref > 0.0
+        and confirmed_age_sec > hard_ref
+    )
+    if confirmed_age_label is not None and exceeded_hard:
+        paren: str | None = f"{confirmed_age_label} > {hard_lbl}"
+    elif confirmed_age_label is not None:
+        paren = confirmed_age_label
+    elif hard_ref > 0.0:
+        paren = f"> {hard_lbl}"
+    else:
+        paren = None
+
+    status = (
+        f"Potvrdenie vypršalo (> {hard_lbl}) — nutná nová kontrola"
+        if (hard_ref > 0.0 and (exceeded_hard or confirmed_age_label is None))
+        else "Potvrdenie vypršalo — nutná nová kontrola"
+    )
+    badge = (
+        f"Potvrdenie vypršalo ({paren}) — nutná nová kontrola"
+        if paren
+        else "Potvrdenie vypršalo — nutná nová kontrola"
+    )
+    banner = (
+        f"Potvrdenie vypršalo ({paren}) — nutná nová kontrola kurzu pred podaním."
+        if paren
+        else "Potvrdenie vypršalo — nutná nová kontrola kurzu pred podaním."
+    )
+    return status, badge, banner
+
+
 def _copy_for_opportunity(
     *,
     phase: str,
@@ -132,6 +176,7 @@ def _copy_for_opportunity(
     passive_age_label: str | None,
     passive_within_ttl: bool | None,
     candidate_ttl_sec: float,
+    confirmed_age_sec: float | None,
     confirmed_age_label: str | None,
     publish_max_age_sec: float | None,
     soft_sec: float,
@@ -141,7 +186,10 @@ def _copy_for_opportunity(
 ) -> tuple[str, str, str, str | None, str | None]:
     """Return (severity, status_sk, badge_sk, banner_sk, reason)."""
     soft_lbl = format_threshold_sk(soft_sec)
-    hard_lbl = format_threshold_sk(hard_sec if hard_sec > 0.0 else (publish_max_age_sec or 15.0))
+    hard_ref = hard_sec if hard_sec > 0.0 else (
+        float(publish_max_age_sec) if (publish_max_age_sec is not None and publish_max_age_sec > 0.0) else 15.0
+    )
+    hard_lbl = format_threshold_sk(hard_ref)
     ttl_lbl = format_threshold_sk(candidate_ttl_sec)
 
     if phase == "live":
@@ -163,19 +211,24 @@ def _copy_for_opportunity(
         return "info", "Overuje sa kurz…", badge, None, None
 
     if phase == "passive_catalog":
+        if passive_within_ttl is False:
+            stale_badge = (
+                f"Starší kurz v ponuke · {passive_age_label}"
+                if passive_age_label
+                else "Starší kurz v ponuke"
+            )
+            return (
+                "warn",
+                "Starší kurz v ponuke",
+                stale_badge,
+                f"Starší kurz v ponuke (> {ttl_lbl}) — pred stávkou overte kurzy.",
+                "passive_over_ttl",
+            )
         badge = (
             f"Čaká na potvrdenie · vek v ponuke {passive_age_label}"
             if passive_age_label
             else "Čaká na potvrdenie"
         )
-        if passive_within_ttl is False:
-            return (
-                "warn",
-                "Starší kurz v ponuke",
-                badge,
-                f"Starší kurz v ponuke (> {ttl_lbl}) — pred stávkou overte kurzy.",
-                "passive_over_ttl",
-            )
         return "neutral", "Čaká na potvrdenie", badge, None, None
 
     if phase == "confirmed_window":
@@ -193,14 +246,9 @@ def _copy_for_opportunity(
                 f"{txt} (> {soft_lbl}) — sledujte zmenu kurzu alebo znova overte."
             )
             return "warn", txt, txt, banner, "reaction_window_elevated"
-        # reaction_zone == "expired" (> hard_sec while still within 30 s backend publish window)
-        status = f"Potvrdenie vypršalo (> {hard_lbl}) — nutná nová kontrola"
-        if confirmed_age_label:
-            badge = f"Potvrdenie vypršalo ({confirmed_age_label} > {hard_lbl}) — nutná nová kontrola"
-            banner = f"Potvrdenie vypršalo ({confirmed_age_label} > {hard_lbl}) — nutná nová kontrola kurzu pred podaním."
-        else:
-            badge = status
-            banner = f"Potvrdenie vypršalo (> {hard_lbl}) — nutná nová kontrola kurzu pred podaním."
+        status, badge, banner = _expired_copy(
+            confirmed_age_sec, confirmed_age_label, hard_ref=hard_ref, hard_lbl=hard_lbl
+        )
         return "critical", status, badge, banner, "reaction_window_exceeded"
 
     if phase == "estimated_window":
@@ -218,23 +266,15 @@ def _copy_for_opportunity(
                 f"Overené {age_part} · spomaľuje sa (> {soft_lbl}, bez garancie) — sledujte zmenu kurzu alebo znova overte."
             ).replace("  ", " ")
             return "warn", txt, txt, banner, "reaction_window_elevated"
-        status = f"Potvrdenie vypršalo (> {hard_lbl}) — nutná nová kontrola"
-        if confirmed_age_label:
-            badge = f"Potvrdenie vypršalo ({confirmed_age_label} > {hard_lbl}) — nutná nová kontrola"
-            banner = f"Potvrdenie vypršalo ({confirmed_age_label} > {hard_lbl}) — nutná nová kontrola kurzu pred podaním."
-        else:
-            badge = status
-            banner = f"Potvrdenie vypršalo (> {hard_lbl}) — nutná nová kontrola kurzu pred podaním."
+        status, badge, banner = _expired_copy(
+            confirmed_age_sec, confirmed_age_label, hard_ref=hard_ref, hard_lbl=hard_lbl
+        )
         return "critical", status, badge, banner, "reaction_window_exceeded"
 
     # phase == "expired"
-    status = f"Potvrdenie vypršalo (> {hard_lbl}) — nutná nová kontrola"
-    if confirmed_age_label:
-        badge = f"Potvrdenie vypršalo ({confirmed_age_label} > {hard_lbl}) — nutná nová kontrola"
-        banner = f"Potvrdenie vypršalo ({confirmed_age_label} > {hard_lbl}) — nutná nová kontrola kurzu pred podaním."
-    else:
-        badge = status
-        banner = f"Potvrdenie vypršalo (> {hard_lbl}) — nutná nová kontrola kurzu pred podaním."
+    status, badge, banner = _expired_copy(
+        confirmed_age_sec, confirmed_age_label, hard_ref=hard_ref, hard_lbl=hard_lbl
+    )
     reason = "opportunity_inactive" if not is_active else "confirmation_expired"
     return "critical", status, badge, banner, reason
 
@@ -592,6 +632,7 @@ def build_opportunity_freshness(
         passive_age_label=passive_max_lbl,
         passive_within_ttl=passive_within_ttl,
         candidate_ttl_sec=candidate_ttl_sec,
+        confirmed_age_sec=opp_confirmed_age,
         confirmed_age_label=opp_confirmed_lbl,
         publish_max_age_sec=publish_max_age_sec,
         soft_sec=soft_sec,
@@ -671,6 +712,7 @@ def apply_latency_thresholds(opp_view: dict[str, Any], policy_dict: dict[str, An
         passive_age_label=old_f.get("passive_age_label"),
         passive_within_ttl=old_f.get("passive_within_ttl"),
         candidate_ttl_sec=cand_ttl,
+        confirmed_age_sec=_finite_nonneg(old_f.get("confirmed_age_sec")),
         confirmed_age_label=old_f.get("confirmed_age_label"),
         publish_max_age_sec=publish_max,
         soft_sec=soft_sec,

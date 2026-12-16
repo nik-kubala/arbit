@@ -406,9 +406,13 @@ def _format_age_sk(age_sec: float) -> str:
     if total < 3600:
         minutes, rem = divmod(total, 60)
         return f"{minutes} m" if rem == 0 else f"{minutes} m {rem} s"
-    hours, rem = divmod(total, 3600)
-    minutes = rem // 60
-    return f"{hours} h" if minutes == 0 else f"{hours} h {minutes} m"
+    if total < 86400:
+        hours, rem = divmod(total, 3600)
+        minutes = rem // 60
+        return f"{hours} h" if minutes == 0 else f"{hours} h {minutes} m"
+    days, rem = divmod(total, 86400)
+    hours = rem // 3600
+    return f"{days} d" if hours == 0 else f"{days} d {hours} h"
 
 
 def _format_threshold_sk(sec: float) -> str:
