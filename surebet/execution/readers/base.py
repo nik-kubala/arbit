@@ -365,6 +365,7 @@ class BaseReadOnlyReader:
             self._bookmaker,
             response_meta=response_meta,
             observed_at=observed_at,
+            allowed_frame_origins=self._allowed_frame_origins,
         )
         if gate.blocked:
             return None, None, gate

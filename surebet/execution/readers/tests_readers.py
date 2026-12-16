@@ -512,6 +512,36 @@ class TestRealChromiumReaders(unittest.TestCase):
                 self.assertTrue(crep.gate.signals.has_login_input)
                 self.assertTrue(getattr(crep.gate.signals, blocker_attr))
 
+        # 6. AG-REVIEW P1-2 regressions: all 4 login-wall bypass patterns MUST fail closed!
+        p1_2_cases: list[tuple[str, str, AccessGateKind]] = [
+            # (a) Self-certifying non-<main> login wall mentioning sportsbook keywords inside .content
+            ("/gate/login-self-certifying", "Synottip", AccessGateKind.LOGIN_REQUIRED),
+            # (b) Non-ARIA modal, Angular CDK overlay, and arbitrary custom overlay over background betslip
+            ("/gate/login-non-aria-modal", "Synottip", AccessGateKind.LOGIN_REQUIRED),
+            ("/gate/login-cdk-overlay", "Synottip", AccessGateKind.LOGIN_REQUIRED),
+            ("/gate/login-custom-overlay", "Synottip", AccessGateKind.LOGIN_REQUIRED),
+            # (c) Explicit login-wall body copy with 0 password inputs AND with header login + betslip
+            ("/gate/login-copy-no-pw", "Synottip", AccessGateKind.LOGIN_REQUIRED),
+            ("/gate/login-copy-with-header-betslip", "Synottip", AccessGateKind.LOGIN_REQUIRED),
+            # (d) MonacoBetSK unrelated ad/cookie <iframe> must NOT certify header login as bookmaker DOM
+            ("/gate/monacobet-unrelated-iframe-login", "MonacoBetSK", AccessGateKind.LOGIN_REQUIRED),
+        ]
+        for path, bk, expected_kind in p1_2_cases:
+            with self.subTest(p1_2_bypass=path, bookmaker=bk):
+                rmeta = _goto_with_response_meta(self.page, self.server.url(path))
+                verdict = detect_access_gate(self.page, bk, response_meta=rmeta)
+                _assert_zero_unsafe_actions(self, self.page)
+                self.assertTrue(verdict.blocked, f"P1-2 bypass {path} MUST fail closed: {verdict!r}")
+                self.assertEqual(verdict.kind, expected_kind)
+                self.assertTrue(verdict.signals.login_wall_blocking_content)
+
+        # P2: Browser neterror DOM fallback (#main-frame-error) fails closed as UNEXPECTED_HTML
+        neterr_meta = _goto_with_response_meta(self.page, self.server.url("/gate/neterror-dom"))
+        neterr_verdict = detect_access_gate(self.page, "FortunaSK", response_meta=neterr_meta)
+        self.assertTrue(neterr_verdict.blocked)
+        self.assertEqual(neterr_verdict.kind, AccessGateKind.UNEXPECTED_HTML)
+        self.assertIn("neterror", neterr_verdict.reason)
+
     def test_tipsport_403_strictly_fails_closed(self) -> None:
         """TipsportSK HTTP 403 must always fail closed with clean diagnostics."""
         meta_403 = _goto_with_response_meta(self.page, self.server.url("/gate/403"))
@@ -2403,67 +2433,164 @@ class TestP1P2RegressionHardening(unittest.TestCase):
         self.assertEqual(verdict_fail.kind, AccessGateKind.UNEXPECTED_HTML)
         self.assertIn("ERR_BLOCKED_BY_RESPONSE", verdict_fail.reason)
 
-    def test_cdp_oopif_frames_uses_committed_document_url_over_target_src_url(self) -> None:
-        """Unit test: Target.getTargets reporting allowed iframe src but DOM.getDocument chrome-error -> FRAME_MISSING."""
+        # 3. Main-doc Network.loadingFailed with empty errorText/blockedReason -> fallback "loading_failed" (P2)
+        empty_err_batches = [
+            [
+                {
+                    "sessionId": "sess-1",
+                    "method": "Network.requestWillBeSent",
+                    "params": {"type": "Document", "frameId": "MAIN_FRAME", "requestId": "REQ_MAIN"},
+                },
+                {
+                    "sessionId": "sess-1",
+                    "method": "Network.loadingFailed",
+                    "params": {
+                        "type": "Document",
+                        "requestId": "REQ_MAIN",
+                        "errorText": "",
+                        "blockedReason": "",
+                        "canceled": False,
+                    },
+                },
+            ]
+        ]
+        pg_empty_err = _make_page(empty_err_batches, "https://www.ifortuna.sk/")
+        meta_empty_err = pg_empty_err.goto("https://www.ifortuna.sk/", timeout_ms=5000)
+        self.assertEqual(meta_empty_err["error_text"], "loading_failed")
+        verdict_empty_err = detect_access_gate(
+            _DummyReadOnlyPage("https://www.ifortuna.sk/", "Fortuna"), "FortunaSK", meta_empty_err
+        )
+        self.assertTrue(verdict_empty_err.blocked)
+        self.assertEqual(verdict_empty_err.kind, AccessGateKind.UNEXPECTED_HTML)
 
-        class _MockOopifClient:
-            def send(
-                self,
-                method: str,
-                params: Any = None,
-                *,
-                session_id: Any = None,
-                timeout: Any = None,
-            ) -> dict[str, Any]:
-                del timeout
-                if method == "Target.getTargets":
-                    return {
-                        "targetInfos": [
-                            {
-                                "targetId": "oopif-1",
-                                "type": "iframe",
-                                "url": "https://ibet-monaco.dualsoft.bet/sportsbook",
-                            }
-                        ]
-                    }
-                if method == "Target.attachToTarget":
-                    return {"sessionId": "oopif-sess-1"}
-                if method in ("DOM.enable", "CSS.enable"):
-                    return {}
-                if method == "DOM.getDocument":
-                    if session_id == "oopif-sess-1":
-                        assert isinstance(params, dict) and params.get("depth") == 0
+    def test_waf_p2_auth_sso_oauth_paths_and_error_offline_redirects_fail_closed(self) -> None:
+        """P2: /auth, /sso, /oauth paths and error/offline redirects fail closed."""
+        for auth_url in (
+            "https://sport.synottip.sk/auth",
+            "https://sport.synottip.sk/sk/sso",
+            "https://sport.synottip.sk/oauth?client_id=1",
+        ):
+            with self.subTest(auth_url=auth_url):
+                v = detect_access_gate(
+                    _DummyReadOnlyPage(auth_url, "SYNOT TIP"),
+                    "Synottip",
+                    response_meta={"status": 200, "url": auth_url, "headers": {}},
+                )
+                self.assertTrue(v.blocked)
+                self.assertEqual(v.kind, AccessGateKind.LOGIN_REQUIRED)
+                self.assertTrue(v.signals.login_wall_blocking_content)
+
+        for redir_target, expect_maint in (
+            ("https://sport.synottip.sk/error", False),
+            ("https://sport.synottip.sk/sk/chyba", False),
+            ("https://error.synottip.sk/", False),
+            ("https://offline.synottip.sk/", True),
+        ):
+            with self.subTest(redir_target=redir_target):
+                v_r = detect_access_gate(
+                    _DummyReadOnlyPage(redir_target, "SYNOT TIP"),
+                    "Synottip",
+                    response_meta={
+                        "status": 200,
+                        "url": redir_target,
+                        "headers": {},
+                        "redirect_chain": [
+                            {"url": "https://sport.synottip.sk/", "status": 302, "location": redir_target}
+                        ],
+                    },
+                )
+                self.assertTrue(v_r.blocked)
+                self.assertEqual(v_r.kind, AccessGateKind.HTTP_REDIRECT_302)
+                if expect_maint:
+                    self.assertTrue(v_r.signals.has_maintenance)
+
+    def test_cdp_oopif_frames_uses_committed_document_url_over_target_src_url(self) -> None:
+        """P1-1: OOPIF frames must never fall back to untrusted Target.getTargets URL on chrome-error/empty/missing root."""
+
+        def _make_oopif_page(oopif_doc_response: Any) -> ReadOnlyCdpPage:
+            class _MockOopifClient:
+                def send(
+                    self,
+                    method: str,
+                    params: Any = None,
+                    *,
+                    session_id: Any = None,
+                    timeout: Any = None,
+                ) -> dict[str, Any]:
+                    del timeout
+                    if method == "Target.getTargets":
+                        return {
+                            "targetInfos": [
+                                {
+                                    "targetId": "oopif-1",
+                                    "type": "iframe",
+                                    "url": "https://ibet-monaco.dualsoft.bet/sportsbook",
+                                }
+                            ]
+                        }
+                    if method == "Target.attachToTarget":
+                        return {"sessionId": "oopif-sess-1"}
+                    if method in ("DOM.enable", "CSS.enable"):
+                        return {}
+                    if method == "DOM.getDocument":
+                        if session_id == "oopif-sess-1":
+                            assert isinstance(params, dict) and params.get("depth") == 0
+                            if isinstance(oopif_doc_response, Exception):
+                                raise oopif_doc_response
+                            return oopif_doc_response
                         return {
                             "root": {
                                 "nodeId": 1,
-                                "documentURL": "chrome-error://chromewebdata/",
+                                "documentURL": "https://kurzy.monacobet.sk/kurzy",
+                                "children": [],
                             }
                         }
-                    return {"root": {"nodeId": 1, "documentURL": "https://kurzy.monacobet.sk/kurzy", "children": []}}
-                return {}
+                    return {}
 
-        pg = object.__new__(ReadOnlyCdpPage)
-        pg._client = _MockOopifClient()  # type: ignore[assignment]
-        pg._session_id = "main-sess"
-        pg._url = "https://kurzy.monacobet.sk/kurzy"
-        pg._frame_id = "MAIN_FRAME"
-        pg._fixed_root_node_id = None
-        pg._cached_doc_node_id = None
-        pg._target_id = "main-t1"
-        pg._oopif_sessions = {}
-        pg._last_response_meta = None
-        pg._main_frame_id = "MAIN_FRAME"
+            pg = object.__new__(ReadOnlyCdpPage)
+            pg._client = _MockOopifClient()  # type: ignore[assignment]
+            pg._session_id = "main-sess"
+            pg._url = "https://kurzy.monacobet.sk/kurzy"
+            pg._frame_id = "MAIN_FRAME"
+            pg._fixed_root_node_id = None
+            pg._cached_doc_node_id = None
+            pg._target_id = "main-t1"
+            pg._oopif_sessions = {}
+            pg._last_response_meta = None
+            pg._main_frame_id = "MAIN_FRAME"
+            return pg
 
-        frames = pg.frames
-        self.assertEqual(len(frames), 2)
-        self.assertEqual(frames[1].url, "chrome-error://chromewebdata/")
-        report = probe_readonly_page(
+        # Case 1: Committed documentURL is chrome-error:// -> FRAME_MISSING
+        pg_err = _make_oopif_page({"root": {"nodeId": 1, "documentURL": "chrome-error://chromewebdata/"}})
+        frames_err = pg_err.frames
+        self.assertEqual(len(frames_err), 2)
+        self.assertEqual(frames_err[1].url, "chrome-error://chromewebdata/")
+        rep_err = probe_readonly_page(
             "MonacoBetSK",
-            pg,
+            pg_err,
             response_meta={"status": 200, "url": "https://kurzy.monacobet.sk/kurzy", "headers": {}},
         )
-        self.assertTrue(report.gate.blocked)
-        self.assertEqual(report.gate.kind, AccessGateKind.FRAME_MISSING)
+        self.assertTrue(rep_err.gate.blocked)
+        self.assertEqual(rep_err.gate.kind, AccessGateKind.FRAME_MISSING)
+
+        # Case 2 (P1-1): Empty documentURL="" -> MUST fail closed (never fall back to untrusted Target URL)
+        for label, bad_resp in (
+            ("empty_document_url", {"root": {"nodeId": 1, "documentURL": ""}}),
+            ("missing_document_url", {"root": {"nodeId": 1}}),
+            ("root_none", {"root": None}),
+            ("empty_dict", {}),
+            ("cdp_error", CdpProtocolError("detached")),
+        ):
+            with self.subTest(oopif_fail_closed=label):
+                pg_bad = _make_oopif_page(bad_resp)
+                self.assertEqual(len(pg_bad.frames), 1, f"{label} must skip unconfirmed OOPIF")
+                rep_bad = probe_readonly_page(
+                    "MonacoBetSK",
+                    pg_bad,
+                    response_meta={"status": 200, "url": "https://kurzy.monacobet.sk/kurzy", "headers": {}},
+                )
+                self.assertTrue(rep_bad.gate.blocked)
+                self.assertEqual(rep_bad.gate.kind, AccessGateKind.FRAME_MISSING)
 
     def test_persistent_profile_resolution_and_stale_singleton_lock_hygiene(self) -> None:
         """Canonical profile resolution, traversal/symlink guards, and fail-closed SingletonLock cleanup."""

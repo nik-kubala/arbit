@@ -541,6 +541,9 @@ class TestSystemdUnitsAndEnvTemplates(unittest.TestCase):
             "PREFILL_PROXY_FAIL_CLOSED=1",
             "PREFILL_PROXY_RELAY_HOST=127.0.0.1",
             "PHASE_B_RO_VNC_BIND=127.0.0.1",
+            "PHASE_B_RO_VNC_PORT=5999",
+            "DISPLAY=:99",
+            "PHASE_B_RO_DISPLAY=:99",
         ):
             self.assertIn(lock, post_env, f"Lock {lock} must appear AFTER EnvironmentFile=")
 
@@ -1512,6 +1515,13 @@ class TestPhaseBRoProbeFunctional(unittest.TestCase):
             )
             self.assertNotEqual(r_sc.returncode, 0, f"Should reject scraper path {scraper_path}")
 
+        for sys_root in ("/", "/tmp", "/var", "/var/lib", "/etc", "/opt", "/usr", "/run", "/var/lib/surebet-phase-b"):
+            r_sys = run_probe(
+                ["--bookmaker", "TipsportSK", "--proxy-config", str(self.proxy_file), "--allow-loopback-proxy-for-test", "--profiles-root", sys_root, "--dry-run-preflight"],
+                self.base_env,
+            )
+            self.assertEqual(r_sys.returncode, 10, f"Should reject system root {sys_root}: {r_sys.stderr}")
+
         real_target = self.tmp_dir / "real_target"
         real_target.mkdir(mode=0o700)
         sym_leaf = profiles_root / "FortunaSK"
@@ -1968,6 +1978,7 @@ class TestVncLoginProfileHelper(unittest.TestCase):
             self.assertIn("--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1", chrome_argv)
             self.assertIn("--disable-quic", chrome_argv)
             self.assertIn("--force-webrtc-ip-handling-policy=disable_non_proxied_udp", chrome_argv)
+            self.assertIn("--password-store=basic", chrome_argv)
             self.assertIn("https://www.tipsport.sk/", chrome_argv)
             self.assertFalse(any(a.startswith("--remote-debugging-") for a in chrome_argv))
             self.assertNotIn(self.secret_pw, " ".join(chrome_argv))
@@ -2117,6 +2128,332 @@ class TestVncLoginProfileHelper(unittest.TestCase):
             )
         self.assertEqual(ctx_to.exception.exit_code, 14)
         self.assertIn("timed out", str(ctx_to.exception).lower())
+
+    def _load_vnc_login_module(self):
+        loader = importlib.machinery.SourceFileLoader("vnc_login_profile_mod", str(VNC_LOGIN_CLI))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        assert spec is not None
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        return mod
+
+    def test_p1_3_probe_active_blocks_start_and_preserves_xvfb_on_stop_and_rollback(self) -> None:
+        mod = self._load_vnc_login_module()
+        unit_env = {
+            "PHASE_B_RO_PROXY_CONFIG": str(self.proxy_file),
+            "PHASE_B_RO_PROFILES_DIR": str(self.profiles_root),
+        }
+        # Stub out public-IP proxy check for live start simulation using unit defaults (no allow-loopback flag).
+        fake_route = (
+            {"scheme": "http", "host": "203.0.113.10", "port": 8080, "username": "u", "password": "p"},
+            {"mode": "proxy", "bookmaker": "TipsportSK", "scheme": "http", "host": "203.0.113.10", "port": 8080, "has_auth": True, "tcp_reachable": True},
+        )
+        orig_proxy_loader = mod.load_and_verify_proxy_route
+        orig_passwd_verifier = mod.verify_vnc_passwd_file
+        orig_ensure = mod.ensure_profile_dir_0700
+        mod.load_and_verify_proxy_route = lambda *_a, **_kw: fake_route
+        mod.verify_vnc_passwd_file = lambda _p: {"path": mod.DEFAULT_VNC_PASSWD_FILE, "mode": "0o600", "non_empty": True}
+        mod.ensure_profile_dir_0700 = lambda p, **_kw: p
+        try:
+            parser = mod._build_parser(self.base_env)
+            args = parser.parse_args(
+                [
+                    "start",
+                    "TipsportSK",
+                    "--proxy-config",
+                    str(self.proxy_file),
+                    "--profiles-root",
+                    str(self.profiles_root),
+                    "--passwd-file",
+                    mod.DEFAULT_VNC_PASSWD_FILE,
+                ]
+            )
+
+            # 1. Active ro-probe@* MUST refuse start with exit 14 and NEVER call systemctl start!
+            calls: list[list[str]] = []
+
+            def _rec_run(cmd, **_kw):
+                calls.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with self.assertRaises(mod.VncLoginFailure) as ctx_probe:
+                mod._cmd_start(
+                    args,
+                    self.base_env,
+                    env_file_values=unit_env,
+                    geteuid_fn=lambda: 0,
+                    platform_str="linux",
+                    unit_state_fn=lambda _u: "active",
+                    list_probe_fn=lambda: ["surebet-phase-b-ro-probe@FortunaSK.service"],
+                    list_login_fn=lambda: [],
+                    run_fn=_rec_run,
+                )
+            self.assertEqual(ctx_probe.exception.exit_code, 14)
+            self.assertEqual(calls, [], "Must NOT run systemctl start while a probe is active!")
+
+            # 2. Held shared single-flight flock MUST refuse start with exit 14 before systemctl start!
+            lock_fd = os.open(str(self.lock_file), os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.assertRaises(mod.VncLoginFailure) as ctx_flock:
+                    mod._cmd_start(
+                        args,
+                        self.base_env,
+                        env_file_values=unit_env,
+                        geteuid_fn=lambda: 0,
+                        platform_str="linux",
+                        unit_state_fn=lambda _u: "active",
+                        list_probe_fn=lambda: [],
+                        list_login_fn=lambda: [],
+                        run_fn=_rec_run,
+                    )
+                self.assertEqual(ctx_flock.exception.exit_code, 14)
+                self.assertEqual(calls, [], "Must NOT run systemctl start while flock is held!")
+            finally:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                os.close(lock_fd)
+
+            # 3. Inactive collection guard MUST refuse live start with exit 11!
+            with self.assertRaises(mod.VncLoginFailure) as ctx_guard:
+                mod._cmd_start(
+                    args,
+                    self.base_env,
+                    env_file_values=unit_env,
+                    geteuid_fn=lambda: 0,
+                    platform_str="linux",
+                    unit_state_fn=lambda u: "inactive" if "collection-guard" in u else "active",
+                    list_probe_fn=lambda: [],
+                    list_login_fn=lambda: [],
+                    run_fn=_rec_run,
+                )
+            self.assertEqual(ctx_guard.exception.exit_code, 11)
+            self.assertEqual(calls, [])
+
+            # 4. Rollback on check-bind rc=14 MUST NOT stop ro-xvfb if a probe is active,
+            #    and MUST stop ro-xvfb when zero probes are active.
+            probe_seq = iter([[], ["surebet-phase-b-ro-probe@NikeSK.service"]])
+            rb_calls_active: list[list[str]] = []
+
+            def _rec_rb_active(cmd, **_kw):
+                rb_calls_active.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with self.assertRaises(mod.VncLoginFailure) as ctx_rb1:
+                mod._cmd_start(
+                    args,
+                    self.base_env,
+                    env_file_values=unit_env,
+                    geteuid_fn=lambda: 0,
+                    platform_str="linux",
+                    unit_state_fn=lambda _u: "active",
+                    list_probe_fn=lambda: next(probe_seq),
+                    list_login_fn=lambda: [],
+                    bind_check_fn=lambda _h, _p: (14, "non-loopback"),
+                    run_fn=_rec_rb_active,
+                )
+            self.assertEqual(ctx_rb1.exception.exit_code, 14)
+            stop_cmd_active = [c for c in rb_calls_active if c[:2] == ["systemctl", "stop"]][0]
+            self.assertIn("surebet-phase-b-ro-login@TipsportSK.service", stop_cmd_active)
+            self.assertIn("surebet-phase-b-ro-vnc.service", stop_cmd_active)
+            self.assertNotIn("surebet-phase-b-ro-xvfb.service", stop_cmd_active)
+
+            rb_calls_idle: list[list[str]] = []
+
+            def _rec_rb_idle(cmd, **_kw):
+                rb_calls_idle.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with self.assertRaises(mod.VncLoginFailure):
+                mod._cmd_start(
+                    args,
+                    self.base_env,
+                    env_file_values=unit_env,
+                    geteuid_fn=lambda: 0,
+                    platform_str="linux",
+                    unit_state_fn=lambda _u: "active",
+                    list_probe_fn=lambda: [],
+                    list_login_fn=lambda: [],
+                    bind_check_fn=lambda _h, _p: (14, "non-loopback"),
+                    run_fn=_rec_rb_idle,
+                )
+            stop_cmd_idle = [c for c in rb_calls_idle if c[:2] == ["systemctl", "stop"]][0]
+            self.assertIn("surebet-phase-b-ro-xvfb.service", stop_cmd_idle)
+        finally:
+            mod.load_and_verify_proxy_route = orig_proxy_loader
+            mod.verify_vnc_passwd_file = orig_passwd_verifier
+            mod.ensure_profile_dir_0700 = orig_ensure
+
+        # 5. _stop_all_vnc_login_units preserves ro-xvfb when probe active, stops ro-xvfb when idle.
+        stop_active_cmds: list[list[str]] = []
+        mod._stop_all_vnc_login_units(
+            bookmaker=None,
+            vnc_port=5999,
+            dry_run=False,
+            list_login_fn=lambda: ["surebet-phase-b-ro-login@TipsportSK.service"],
+            list_probe_fn=lambda: ["surebet-phase-b-ro-probe@FortunaSK.service"],
+            run_fn=lambda cmd, **_kw: (stop_active_cmds.append(list(cmd)) or subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")),
+        )
+        self.assertNotIn("surebet-phase-b-ro-xvfb.service", stop_active_cmds[0])
+        self.assertIn("surebet-phase-b-ro-vnc.service", stop_active_cmds[0])
+
+        stop_idle_cmds: list[list[str]] = []
+        mod._stop_all_vnc_login_units(
+            bookmaker=None,
+            vnc_port=5999,
+            dry_run=False,
+            list_login_fn=lambda: ["surebet-phase-b-ro-login@TipsportSK.service"],
+            list_probe_fn=lambda: [],
+            run_fn=lambda cmd, **_kw: (stop_idle_cmds.append(list(cmd)) or subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")),
+        )
+        self.assertIn("surebet-phase-b-ro-xvfb.service", stop_idle_cmds[0])
+
+        # 6. vnc-tunnel-helper.sh stop also preserves ro-xvfb when probe is active and stops ro-xvfb when idle.
+        fake_sc_active = self.tmp_dir / "fake_systemctl_active.sh"
+        fake_sc_active.write_text(
+            "#!/usr/bin/env bash\n"
+            "if [ \"$1\" = 'list-units' ]; then\n"
+            "  echo 'surebet-phase-b-ro-probe@FortunaSK.service loaded active running probe'\n"
+            "fi\n",
+            encoding="utf-8",
+        )
+        os.chmod(fake_sc_active, 0o755)
+        r_vh_act = run_bash(VNC_HELPER_SCRIPT, ["stop", "--dry-run"], {"PHASE_B_RO_SYSTEMCTL_BIN": str(fake_sc_active)})
+        self.assertEqual(r_vh_act.returncode, 0, r_vh_act.stderr)
+        self.assertIn("preserving surebet-phase-b-ro-xvfb.service", r_vh_act.stdout)
+        self.assertNotIn("surebet-phase-b-ro-vnc.service surebet-phase-b-ro-xvfb.service", r_vh_act.stdout)
+
+        fake_sc_idle = self.tmp_dir / "fake_systemctl_idle.sh"
+        fake_sc_idle.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        os.chmod(fake_sc_idle, 0o755)
+        r_vh_idle = run_bash(VNC_HELPER_SCRIPT, ["stop", "--dry-run"], {"PHASE_B_RO_SYSTEMCTL_BIN": str(fake_sc_idle)})
+        self.assertEqual(r_vh_idle.returncode, 0, r_vh_idle.stderr)
+        self.assertIn("surebet-phase-b-ro-vnc.service surebet-phase-b-ro-xvfb.service", r_vh_idle.stdout)
+
+    def test_p1_4_parent_dir_preserved_system_roots_rejected_and_divergent_live_overrides_blocked(self) -> None:
+        mod = self._load_vnc_login_module()
+
+        # 1. System/shared roots MUST be rejected as --profiles-root.
+        for sys_root in ("/", "/tmp", "/var", "/var/lib", "/etc", "/opt", "/usr", "/run", "/var/lib/surebet-phase-b"):
+            r_sys = run_vnc_login(
+                ["TipsportSK", "--dry-run", "--allow-loopback-proxy-for-test", "--profiles-root", sys_root],
+                self.base_env,
+            )
+            self.assertEqual(r_sys.returncode, 10, f"Should reject system root {sys_root}: {r_sys.stderr}")
+
+        # 2. Existing profile_dir.parent mode & ownership MUST NEVER be touched (even when running as root).
+        existing_parent = self.tmp_dir / "existing_profiles_root"
+        existing_parent.mkdir(mode=0o750)
+        os.chmod(existing_parent, 0o750)
+        leaf = existing_parent / "TipsportSK"
+
+        chowned: list[str] = []
+        orig_geteuid = mod.os.geteuid
+        orig_chown = mod.os.chown
+        orig_getpwnam = mod.pwd.getpwnam
+        orig_getgrnam = mod.grp.getgrnam
+        mod.os.geteuid = lambda: 0
+        mod.os.chown = lambda p, _u, _g: chowned.append(str(p))
+        mod.pwd.getpwnam = lambda _u: type("P", (), {"pw_uid": 999})()
+        mod.grp.getgrnam = lambda _g: type("G", (), {"gr_gid": 999})()
+        try:
+            mod.ensure_profile_dir_0700(leaf, owner_user="surebet-exec", owner_group="surebet-exec")
+        finally:
+            mod.os.geteuid = orig_geteuid
+            mod.os.chown = orig_chown
+            mod.pwd.getpwnam = orig_getpwnam
+            mod.grp.getgrnam = orig_getgrnam
+
+        self.assertEqual(stat.S_IMODE(existing_parent.stat().st_mode), 0o750, "Existing parent permissions must NOT be modified!")
+        self.assertEqual(stat.S_IMODE(leaf.stat().st_mode), 0o700, "Leaf profile dir must be 0700!")
+        self.assertEqual(chowned, [str(leaf)], f"Only leaf profile dir may be chowned, got {chowned}")
+
+        # 3. Live _cmd_start MUST fail closed (exit 2) when ANY unit-bound override diverges.
+        unit_cfg = mod._compute_systemd_unit_config({})
+        parser = mod._build_parser({})
+        base_ok = parser.parse_args(["start", "TipsportSK"])
+        mod._verify_live_start_matches_unit_config(base_ok, unit_cfg)
+
+        divergent_cases = (
+            ["start", "TipsportSK", "--proxy-config", "/tmp/other-proxy.json"],
+            ["start", "TipsportSK", "--profiles-root", "/tmp/other-profiles"],
+            ["start", "TipsportSK", "--passwd-file", "/tmp/other.passwd"],
+            ["start", "TipsportSK", "--vnc-port", "5998"],
+            ["start", "TipsportSK", "--display", ":98"],
+            ["start", "TipsportSK", "--user", "otherexec"],
+            ["start", "TipsportSK", "--group", "otherexec"],
+            ["start", "TipsportSK", "--allow-loopback-proxy-for-test"],
+        )
+        for argv_case in divergent_cases:
+            a = parser.parse_args(argv_case)
+            with self.assertRaises(mod.VncLoginFailure, msg=f"Should reject divergent live args {argv_case}") as ctx:
+                mod._verify_live_start_matches_unit_config(a, unit_cfg)
+            self.assertEqual(ctx.exception.exit_code, 2)
+
+    def test_p2_env_file_defaults_root_run_session_guard_and_atomic_xauth(self) -> None:
+        mod = self._load_vnc_login_module()
+
+        # 1. PHASE_B_RO_ENV_FILE loads defaults into main() when env vars aren't explicitly set.
+        env_file = self.tmp_dir / "readonly-pilot.env"
+        env_file.write_text(
+            f"PHASE_B_RO_PROFILES_DIR={self.profiles_root}\n"
+            f"PHASE_B_RO_PROXY_CONFIG={self.proxy_file}\n"
+            f"PHASE_B_RO_VNC_PASSWD_FILE={self.passwd_file}\n"
+            f"PHASE_B_RO_MEMINFO_PATH={self.mem_ok}\n"
+            f"PHASE_B_RO_CPU_PSI_PATH={self.psi_ok}\n"
+            "PHASE_B_RO_SSH_TARGET=proxmox2-envtest\n",
+            encoding="utf-8",
+        )
+        os.chmod(env_file, 0o600)
+        r_env = run_vnc_login(
+            ["TipsportSK", "--dry-run", "--json", "--allow-loopback-proxy-for-test"],
+            {"PHASE_B_RO_ENV_FILE": str(env_file)},
+        )
+        self.assertEqual(r_env.returncode, 0, r_env.stderr)
+        data = json.loads(r_env.stdout)
+        self.assertEqual(data["profile_dir"], str(self.profiles_root / "TipsportSK"))
+        self.assertEqual(data["ssh_tunnel"], "ssh -L 5999:127.0.0.1:5999 proxmox2-envtest")
+
+        # 2. _cmd_run_session MUST refuse running Chromium as root (euid == 0).
+        parser = mod._build_parser(self.base_env)
+        run_args = parser.parse_args(["_run-session", "--bookmaker", "TipsportSK", "--skip-x11-check-for-test"])
+        orig_geteuid = mod.os.geteuid
+        mod.os.geteuid = lambda: 0
+        try:
+            with self.assertRaises(mod.VncLoginFailure) as ctx_root:
+                mod._cmd_run_session(run_args, self.base_env)
+            self.assertEqual(ctx_root.exception.exit_code, 10)
+            self.assertIn("root", str(ctx_root.exception).lower())
+        finally:
+            mod.os.geteuid = orig_geteuid
+
+        # 3. _cmd_run_session rejects FIFO, symlink, and empty XAUTHORITY atomically without hanging.
+        xauth_fifo = self.tmp_dir / "xauth.fifo"
+        os.mkfifo(xauth_fifo, 0o600)
+        os.chmod(xauth_fifo, 0o600)
+        r_xfifo = run_vnc_login(
+            ["_run-session", "--bookmaker", "TipsportSK", "--allow-loopback-proxy-for-test"],
+            dict(self.base_env, DISPLAY=":99", XAUTHORITY=str(xauth_fifo)),
+        )
+        self.assertEqual(r_xfifo.returncode, 12, r_xfifo.stderr)
+
+        empty_xauth = self.tmp_dir / "empty.xauth"
+        empty_xauth.write_bytes(b"")
+        os.chmod(empty_xauth, 0o600)
+        r_xempty = run_vnc_login(
+            ["_run-session", "--bookmaker", "TipsportSK", "--allow-loopback-proxy-for-test"],
+            dict(self.base_env, DISPLAY=":99", XAUTHORITY=str(empty_xauth)),
+        )
+        self.assertEqual(r_xempty.returncode, 12, r_xempty.stderr)
+
+        real_xauth = self.tmp_dir / "real.xauth"
+        real_xauth.write_bytes(b"cookie-bytes")
+        sym_xauth = self.tmp_dir / "sym.xauth"
+        os.symlink(real_xauth, sym_xauth)
+        r_xsym = run_vnc_login(
+            ["_run-session", "--bookmaker", "TipsportSK", "--allow-loopback-proxy-for-test"],
+            dict(self.base_env, DISPLAY=":99", XAUTHORITY=str(sym_xauth)),
+        )
+        self.assertEqual(r_xsym.returncode, 12, r_xsym.stderr)
 
 
 if __name__ == "__main__":

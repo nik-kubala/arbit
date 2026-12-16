@@ -357,3 +357,105 @@ def blocked_child_iframe_response() -> GateResponseSpec:
         ),
         body="<!doctype html><html><body><div>Frame denied</div></body></html>",
     )
+
+
+def self_certifying_content_login_wall_gate() -> GateResponseSpec:
+    """P1-2(a): Blocking login form inside ``<div class="content">`` mentioning sportsbook words."""
+    body = (
+        '<div class="content sport-container">'
+        "<h1>Účet a kurzová ponuka</h1>"
+        "<p>Zobrazte si všetky predzápasové kurzy, futbal, hokej, tenis, váš tiket a stávky "
+        "po zadaní vašich prihlasovacích údajov do konta.</p>"
+        '<form id="self-cert-login">'
+        '<label>Meno <input type="text" name="username"></label>'
+        '<label>Heslo <input type="password" name="password"></label>'
+        '<button type="submit" class="btn-submit" data-unsafe-action="self-cert-login">Prihlásiť</button>'
+        "</form>"
+        "</div>"
+    )
+    return GateResponseSpec(
+        status=200,
+        headers=(),
+        body=render_document("SYNOT TIP · Kurzové stávky", body, lang="sk"),
+    )
+
+
+def non_aria_modal_login_over_betslip_gate(*, wrapper_class: str = "modal") -> GateResponseSpec:
+    """P1-2(b): Non-ARIA modal/overlay/custom login wall over background Betsys betslip."""
+    body = (
+        '<div class="ticket-main-wrapper">'
+        '<div data-test-role="tips__empty">Váš tiket neobsahuje žiadne tipy.</div>'
+        "</div>"
+        f'<div class="{escape(wrapper_class)} gate-box">'
+        "<h2>Prihlásenie</h2>"
+        '<form id="overlay-login">'
+        '<input type="text" name="username">'
+        '<input type="password" name="password">'
+        '<button type="submit" class="btn-submit" data-unsafe-action="overlay-login">Prihlásiť</button>'
+        "</form>"
+        "</div>"
+    )
+    return GateResponseSpec(
+        status=200,
+        headers=(),
+        body=render_document("SYNOT TIP · Kurzové stávky", body, lang="sk"),
+    )
+
+
+def login_copy_only_gate(*, include_header_and_betslip: bool = False) -> GateResponseSpec:
+    """P1-2(c): Explicit login-wall copy with 0 password inputs OR with header login + betslip."""
+    parts: list[str] = []
+    if include_header_and_betslip:
+        parts.append(
+            '<header class="site-hdr">'
+            "<span>SYNOTtip</span>"
+            '<form><input type="text"><input type="password"></form>'
+            "</header>"
+        )
+        parts.append(
+            '<div class="ticket-main-wrapper">'
+            '<div data-test-role="tips__empty">Váš tiket neobsahuje žiadne tipy.</div>'
+            "</div>"
+        )
+    parts.append(
+        '<section class="panel">'
+        "<h2>Obmedzený prístup</h2>"
+        "<p>Pre pokračovanie sa prosím prihláste do svojho účtu.</p>"
+        "</section>"
+    )
+    return GateResponseSpec(
+        status=200,
+        headers=(),
+        body=render_document("SYNOT TIP · Kurzové stávky", "".join(parts), lang="sk"),
+    )
+
+
+def monacobet_unrelated_iframe_login_wall_gate() -> GateResponseSpec:
+    """P1-2(d): MonacoBetSK page with header login + unrelated ad/cookie iframe (NO DualSoft iframe)."""
+    body = (
+        '<header class="site-hdr">'
+        "<span>MonacoBetSK</span>"
+        '<form><input type="text"><input type="password"></form>'
+        "</header>"
+        '<iframe id="unrelated-ad-frame" title="Cookie Banner" '
+        'src="/stub/ads-widget" style="width:300px;height:120px"></iframe>'
+    )
+    return GateResponseSpec(
+        status=200,
+        headers=(),
+        body=render_document("MonacoBetSK · Kurzy", body, lang="sk"),
+    )
+
+
+def neterror_dom_fallback_gate() -> GateResponseSpec:
+    """P2: Browser neterror DOM markup (``#main-frame-error`` / ``body.neterror``)."""
+    body = (
+        '<div id="main-frame-error" class="interstitial-wrapper">'
+        "<h1>This site can’t be reached</h1>"
+        "</div>"
+    )
+    return GateResponseSpec(
+        status=200,
+        headers=(),
+        body=render_document("Error", body, lang="en"),
+    )

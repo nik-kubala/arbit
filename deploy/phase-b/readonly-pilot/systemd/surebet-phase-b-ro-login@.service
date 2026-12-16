@@ -45,6 +45,9 @@ Environment=SUREBET_PHASE_B_ALLOW_DIRECT=0
 Environment=PREFILL_PROXY_FAIL_CLOSED=1
 Environment=PREFILL_PROXY_RELAY_HOST=127.0.0.1
 Environment=PHASE_B_RO_VNC_BIND=127.0.0.1
+Environment=PHASE_B_RO_VNC_PORT=5999
+Environment=DISPLAY=:99
+Environment=PHASE_B_RO_DISPLAY=:99
 
 ExecStart=/usr/bin/python3 /opt/surebet-phase-b/readonly-pilot/bin/vnc-login-profile _run-session --bookmaker %i --proxy-config ${PHASE_B_RO_PROXY_CONFIG} --profiles-root ${PHASE_B_RO_PROFILES_DIR} --chrome-bin ${PHASE_B_CHROME_BIN}
 # Hard 30-minute login session ceiling, graceful SIGTERM cookie flush, and zero auto-restart (0 RAM on stop/disconnect).

@@ -60,6 +60,7 @@ IDENT_RE = re.compile(r"^[a-z_][a-z0-9_-]{1,31}$")
 
 DEFAULT_USER = "surebet-exec"
 DEFAULT_GROUP = "surebet-exec"
+DEFAULT_ENV_FILE = "/etc/surebet-phase-b/readonly-pilot.env"
 DEFAULT_PROFILES_DIR = "/var/lib/surebet-phase-b/profiles"
 DEFAULT_PROXY_CONFIG = "/etc/surebet-phase-b/proxy.json"
 DEFAULT_LOCK_FILE = "/var/lib/surebet-phase-b/locks/phaseb-ro-probe.lock"
@@ -82,6 +83,24 @@ FORBIDDEN_SCRAPER_PREFIXES: tuple[str, ...] = (
     "/etc/surebet-server",
     "/run/surebet-server",
     "/opt/surebet-server",
+)
+FORBIDDEN_PROFILES_ROOTS: frozenset[str] = frozenset(
+    {
+        "/",
+        "/tmp",
+        "/private/tmp",
+        "/var",
+        "/private/var",
+        "/var/lib",
+        "/etc",
+        "/private/etc",
+        "/opt",
+        "/usr",
+        "/run",
+        "/home",
+        "/root",
+        "/var/lib/surebet-phase-b",
+    }
 )
 SINGLETON_LOCK_FILES: tuple[str, ...] = (
     "SingletonLock",
@@ -780,6 +799,17 @@ def resolve_persistent_profile_dir(profiles_root: str, bookmaker: str) -> Path:
     if bookmaker not in CANONICAL_BOOKMAKERS or "/" in bookmaker or "\\" in bookmaker or ".." in bookmaker:
         raise VncLoginFailure(f"Invalid canonical bookmaker for profile dir: {bookmaker!r}.", exit_code=2)
     root = _assert_safe_profile_path(profiles_root, "--profiles-root")
+    root_cands = [os.path.normpath(profiles_root)]
+    try:
+        root_cands.append(str(root.resolve(strict=False)))
+    except OSError:
+        pass
+    for rcand in root_cands:
+        if rcand in FORBIDDEN_PROFILES_ROOTS:
+            raise VncLoginFailure(
+                f"Refusing system/shared directory as --profiles-root: {profiles_root!r} (use dedicated /var/lib/surebet-phase-b/profiles).",
+                exit_code=10,
+            )
     _assert_not_symlink_dir(root, "--profiles-root")
     leaf = root / bookmaker
     _assert_safe_profile_path(str(leaf), "profile directory")
@@ -788,14 +818,27 @@ def resolve_persistent_profile_dir(profiles_root: str, bookmaker: str) -> Path:
 
 
 def ensure_profile_dir_0700(profile_dir: Path, *, owner_user: str | None = None, owner_group: str | None = None) -> Path:
-    """Create/tighten isolated 0700 profile directory; chown to surebet-exec when invoked as root."""
+    """Create/tighten isolated 0700 profile dir; NEVER chown/chmod an already-existing parent directory."""
     _assert_safe_profile_path(str(profile_dir), "profile directory")
+    parent_cands = [os.path.normpath(str(profile_dir.parent))]
+    try:
+        parent_cands.append(str(profile_dir.parent.resolve(strict=False)))
+    except OSError:
+        pass
+    for pcand in parent_cands:
+        if pcand in FORBIDDEN_PROFILES_ROOTS:
+            raise VncLoginFailure(
+                f"Refusing system/shared directory as profile parent: '{profile_dir.parent}'.",
+                exit_code=10,
+            )
     _assert_not_symlink_dir(profile_dir.parent, "profiles root directory")
     _assert_not_symlink_dir(profile_dir, "profile directory")
 
     old_umask = os.umask(0o077)
     try:
-        profile_dir.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        parent_existed = profile_dir.parent.exists()
+        if not parent_existed:
+            profile_dir.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
         profile_dir.mkdir(mode=0o700, exist_ok=True)
         _assert_not_symlink_dir(profile_dir, "profile directory")
         os.chmod(str(profile_dir), 0o700)
@@ -803,8 +846,9 @@ def ensure_profile_dir_0700(profile_dir: Path, *, owner_user: str | None = None,
             verify_user_group_policy(owner_user, owner_group)
             uid = pwd.getpwnam(owner_user).pw_uid
             gid = grp.getgrnam(owner_group).gr_gid
-            os.chown(str(profile_dir.parent), uid, gid)
-            os.chmod(str(profile_dir.parent), 0o700)
+            if not parent_existed:
+                os.chown(str(profile_dir.parent), uid, gid)
+                os.chmod(str(profile_dir.parent), 0o700)
             os.chown(str(profile_dir), uid, gid)
     except VncLoginFailure:
         raise
@@ -1017,6 +1061,131 @@ def _release_single_flight_lock(fd: int | None) -> None:
         pass
 
 
+def _probe_single_flight_lock_available(lock_file_path: str) -> None:
+    """Non-blocking check that shared single-flight flock is NOT currently held (never creates file as root)."""
+    cleaned = (lock_file_path or "").strip()
+    if not cleaned:
+        return
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(cleaned, flags)
+    except FileNotFoundError:
+        return
+    except OSError:
+        # Cannot inspect (e.g. symlink/permission): let _run-session validate fail-closed if needed,
+        # or reject symlinks here immediately.
+        if os.path.islink(cleaned):
+            raise VncLoginFailure(f"Refusing symlink single-flight lock file '{cleaned}'.", exit_code=14) from None
+        return
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise VncLoginFailure(f"Single-flight lock '{cleaned}' is not a regular file.", exit_code=14)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                raise VncLoginFailure(
+                    f"Shared Phase B single-flight lock '{cleaned}' is currently held by an active probe or VNC login session — "
+                    "wait for it to finish or stop active login first.",
+                    exit_code=14,
+                ) from None
+            return
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+    finally:
+        os.close(fd)
+
+
+def _load_env_file_defaults(env_file_path: str) -> dict[str, str]:
+    """Safely load KEY=VALUE defaults from /etc/surebet-phase-b/readonly-pilot.env if present."""
+    if not env_file_path:
+        return {}
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(env_file_path, flags)
+    except OSError:
+        return {}
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size == 0 or st.st_size > MAX_CONFIG_BYTES:
+            return {}
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(MAX_CONFIG_BYTES + 1)
+        if len(raw) > MAX_CONFIG_BYTES:
+            return {}
+        text = raw.decode("utf-8", errors="strict")
+    except (OSError, UnicodeDecodeError):
+        return {}
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+    parsed: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, val = line.partition("=")
+        k = key.strip()
+        v = val.strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+            v = v[1:-1]
+        if k and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
+            parsed[k] = v
+    return parsed
+
+
+def _compute_systemd_unit_config(env_file_values: dict[str, str]) -> dict[str, str]:
+    """Effective configuration enforced by surebet-phase-b-ro-login@.service + ro-vnc.service."""
+    return {
+        "user": DEFAULT_USER,
+        "group": DEFAULT_GROUP,
+        "listen": DEFAULT_VNC_BIND,
+        "vnc_port": str(DEFAULT_VNC_PORT),
+        "display": DEFAULT_DISPLAY,
+        "passwd_file": DEFAULT_VNC_PASSWD_FILE,
+        "proxy_config": env_file_values.get("PHASE_B_RO_PROXY_CONFIG", DEFAULT_PROXY_CONFIG).strip() or DEFAULT_PROXY_CONFIG,
+        "profiles_root": env_file_values.get("PHASE_B_RO_PROFILES_DIR", DEFAULT_PROFILES_DIR).strip() or DEFAULT_PROFILES_DIR,
+    }
+
+
+def _verify_live_start_matches_unit_config(args: argparse.Namespace, unit_cfg: dict[str, str]) -> None:
+    """Fail closed in live `start` if CLI overrides diverge from systemd unit configuration."""
+    mismatches: list[str] = []
+    if bool(args.allow_loopback_proxy_for_test):
+        mismatches.append("--allow-loopback-proxy-for-test is forbidden in live systemd start (test-only)")
+    if args.user != unit_cfg["user"]:
+        mismatches.append(f"--user={args.user!r} != systemd unit User={unit_cfg['user']!r}")
+    if args.group != unit_cfg["group"]:
+        mismatches.append(f"--group={args.group!r} != systemd unit Group={unit_cfg['group']!r}")
+    if args.listen != unit_cfg["listen"]:
+        mismatches.append(f"--listen={args.listen!r} != systemd unit bind={unit_cfg['listen']!r}")
+    if str(args.vnc_port).strip() != unit_cfg["vnc_port"]:
+        mismatches.append(f"--vnc-port={args.vnc_port!r} != systemd unit port={unit_cfg['vnc_port']!r}")
+    disp_norm = ":" + str(args.display).strip().lstrip(":").split(".", 1)[0]
+    unit_disp_norm = ":" + str(unit_cfg["display"]).strip().lstrip(":").split(".", 1)[0]
+    if disp_norm != unit_disp_norm:
+        mismatches.append(f"--display={args.display!r} != systemd unit display={unit_cfg['display']!r}")
+    if os.path.normpath(args.passwd_file) != os.path.normpath(unit_cfg["passwd_file"]):
+        mismatches.append(f"--passwd-file={args.passwd_file!r} != systemd unit passwd={unit_cfg['passwd_file']!r}")
+    if os.path.normpath(args.proxy_config) != os.path.normpath(unit_cfg["proxy_config"]):
+        mismatches.append(f"--proxy-config={args.proxy_config!r} != systemd unit PHASE_B_RO_PROXY_CONFIG={unit_cfg['proxy_config']!r}")
+    if os.path.normpath(args.profiles_root) != os.path.normpath(unit_cfg["profiles_root"]):
+        mismatches.append(f"--profiles-root={args.profiles_root!r} != systemd unit PHASE_B_RO_PROFILES_DIR={unit_cfg['profiles_root']!r}")
+
+    if mismatches:
+        raise VncLoginFailure(
+            "Live 'start' delegates to surebet-phase-b-ro-login@.service and cannot apply divergent overrides: "
+            + "; ".join(mismatches)
+            + ". Update /etc/surebet-phase-b/readonly-pilot.env (for proxy/profiles) or use --dry-run / _run-session.",
+            exit_code=2,
+        )
+
+
 def _validate_login_url(url: str) -> str:
     if not isinstance(url, str) or not url or url != url.strip() or any(ord(c) < 32 or ord(c) == 127 for c in url):
         raise VncLoginFailure("Invalid login target URL.", exit_code=2)
@@ -1113,7 +1282,7 @@ def _print_owner_instructions(
     print("   sudo vnc-login-profile stop")
 
 
-def _list_active_login_units() -> list[str]:
+def _list_active_units(pattern: str, prefix: str) -> list[str]:
     res = subprocess.run(
         [
             "systemctl",
@@ -1123,7 +1292,7 @@ def _list_active_login_units() -> list[str]:
             "--plain",
             "--no-legend",
             "--no-pager",
-            "surebet-phase-b-ro-login@*.service",
+            pattern,
         ],
         capture_output=True,
         text=True,
@@ -1134,37 +1303,88 @@ def _list_active_login_units() -> list[str]:
     if res.returncode == 0:
         for line in res.stdout.splitlines():
             parts = line.split()
-            if parts and parts[0].startswith("surebet-phase-b-ro-login@") and parts[0].endswith(".service"):
+            if parts and parts[0].startswith(prefix) and parts[0].endswith(".service"):
                 units.append(parts[0])
     return units
 
 
-def _stop_all_vnc_login_units(*, bookmaker: str | None = None, vnc_port: int = DEFAULT_VNC_PORT, dry_run: bool = False) -> int:
+def _list_active_login_units() -> list[str]:
+    return _list_active_units("surebet-phase-b-ro-login@*.service", "surebet-phase-b-ro-login@")
+
+
+def _list_active_probe_units() -> list[str]:
+    return _list_active_units("surebet-phase-b-ro-probe@*.service", "surebet-phase-b-ro-probe@")
+
+
+def _build_stop_targets(
+    *,
+    bookmaker: str | None,
+    active_login_units: list[str],
+    active_probe_units: list[str],
+    dry_run: bool,
+) -> tuple[list[str], bool]:
+    """Build systemd stop target list without ever stopping ro-xvfb while a ro-probe@* is active."""
     targets: list[str] = []
     if bookmaker:
         targets.append(f"surebet-phase-b-ro-login@{bookmaker}.service")
     elif dry_run:
         targets.append("surebet-phase-b-ro-login@*.service")
     else:
-        targets.extend(_list_active_login_units())
-    targets.extend(["surebet-phase-b-ro-vnc.service", "surebet-phase-b-ro-xvfb.service"])
+        targets.extend(active_login_units)
+    targets.append("surebet-phase-b-ro-vnc.service")
+    if active_probe_units:
+        return targets, True
+    targets.append("surebet-phase-b-ro-xvfb.service")
+    return targets, False
+
+
+def _stop_all_vnc_login_units(
+    *,
+    bookmaker: str | None = None,
+    vnc_port: int = DEFAULT_VNC_PORT,
+    dry_run: bool = False,
+    list_login_fn: Any = None,
+    list_probe_fn: Any = None,
+    run_fn: Any = None,
+) -> int:
+    get_logins = list_login_fn if list_login_fn is not None else _list_active_login_units
+    get_probes = list_probe_fn if list_probe_fn is not None else _list_active_probe_units
+    do_run = run_fn if run_fn is not None else subprocess.run
+
+    active_probes: list[str] = []
+    if list_probe_fn is not None or not dry_run:
+        active_probes = get_probes()
+    active_logins: list[str] = [] if dry_run else get_logins()
+    targets, preserved_xvfb = _build_stop_targets(
+        bookmaker=bookmaker,
+        active_login_units=active_logins,
+        active_probe_units=active_probes,
+        dry_run=dry_run,
+    )
 
     if dry_run:
-        print(f"[DRY-RUN] systemctl stop {' '.join(targets)}")
-        print(f"[DRY-RUN] {_vnc_helper_path()} check-bind --allow-stopped --port {vnc_port}")
-        print("[DRY-RUN] Stopped -> 0 RAM / 0 processes / port 5999 closed.")
+        if preserved_xvfb:
+            print(f"[DRY-RUN] Active read-only probe(s) detected: {', '.join(active_probes)}")
+            print(
+                f"[DRY-RUN] systemctl stop {' '.join(targets)} "
+                "(preserving surebet-phase-b-ro-xvfb.service for active probe; StopWhenUnneeded=yes cleans up after probe exits)"
+            )
+        else:
+            print(f"[DRY-RUN] systemctl stop {' '.join(targets)}")
+            print(f"[DRY-RUN] {_vnc_helper_path()} check-bind --allow-stopped --port {vnc_port}")
+            print("[DRY-RUN] Stopped -> 0 RAM / 0 processes / port 5999 closed.")
         return 0
 
-    if os.geteuid() != 0:
+    if run_fn is None and os.geteuid() != 0:
         raise VncLoginFailure("stop (without --dry-run) requires root privileges.", exit_code=1)
 
-    res = subprocess.run(["systemctl", "stop", *targets], capture_output=True, text=True, timeout=45, check=False)
+    res = do_run(["systemctl", "stop", *targets], capture_output=True, text=True, timeout=45, check=False)
     if res.returncode != 0:
         raise VncLoginFailure(f"systemctl stop failed (rc={res.returncode}): {res.stderr.strip()}", exit_code=1)
 
     helper = _vnc_helper_path()
     if helper.is_file():
-        chk = subprocess.run(
+        chk = do_run(
             ["bash", str(helper), "check-bind", "--allow-stopped", "--port", str(vnc_port)],
             capture_output=True,
             text=True,
@@ -1175,7 +1395,13 @@ def _stop_all_vnc_login_units(*, bookmaker: str | None = None, vnc_port: int = D
             raise VncLoginFailure(f"Post-stop VNC bind check failed: {chk.stderr.strip()}", exit_code=14)
         if chk.stdout.strip():
             print(chk.stdout.strip())
-    print("VNC-LOGIN STOP OK: login Chromium + VNC + Xvfb stopped (0 RAM / 0 processes / port 5999 closed).")
+    if preserved_xvfb:
+        print(
+            "VNC-LOGIN STOP OK: login Chromium + VNC stopped (port 5999 closed; "
+            f"surebet-phase-b-ro-xvfb.service preserved for active probe(s): {', '.join(active_probes)})."
+        )
+    else:
+        print("VNC-LOGIN STOP OK: login Chromium + VNC + Xvfb stopped (0 RAM / 0 processes / port 5999 closed).")
     return 0
 
 
@@ -1278,7 +1504,19 @@ def _wait_for_vnc_login_ready(
         do_sleep(min(poll_interval_sec, rem))
 
 
-def _cmd_start(args: argparse.Namespace, env: dict[str, str]) -> int:
+def _cmd_start(
+    args: argparse.Namespace,
+    env: dict[str, str],
+    *,
+    env_file_values: dict[str, str] | None = None,
+    geteuid_fn: Any = None,
+    platform_str: str | None = None,
+    unit_state_fn: Any = None,
+    list_probe_fn: Any = None,
+    list_login_fn: Any = None,
+    bind_check_fn: Any = None,
+    run_fn: Any = None,
+) -> int:
     locks = verify_safety_locks(env, require_explicit_readonly=False)
     listen_addr, vnc_port, display_str = verify_vnc_network_and_display(args.listen, str(args.vnc_port), args.display)
     verify_user_group_policy(args.user, args.group)
@@ -1334,26 +1572,57 @@ def _cmd_start(args: argparse.Namespace, env: dict[str, str]) -> int:
         )
         return 0
 
-    if os.geteuid() != 0:
+    eff_euid = geteuid_fn() if geteuid_fn is not None else os.geteuid()
+    eff_plat = platform_str if platform_str is not None else sys.platform
+    if eff_euid != 0:
         raise VncLoginFailure("start (without --dry-run) requires root privileges (use sudo vnc-login-profile <bookmaker>).", exit_code=1)
-    if not sys.platform.startswith("linux"):
+    if not eff_plat.startswith("linux"):
         raise VncLoginFailure("start (without --dry-run) is supported only on the target Linux host (proxmox2).", exit_code=1)
 
-    ensure_profile_dir_0700(profile_dir, owner_user=args.user, owner_group=args.group)
+    # Reject divergent CLI overrides that systemd surebet-phase-b-ro-login@.service would silently ignore.
+    unit_cfg = _compute_systemd_unit_config(env_file_values if env_file_values is not None else {})
+    _verify_live_start_matches_unit_config(args, unit_cfg)
 
-    active_units = _list_active_login_units()
+    get_state = unit_state_fn if unit_state_fn is not None else _query_systemd_unit_state
+    get_probes = list_probe_fn if list_probe_fn is not None else _list_active_probe_units
+    get_logins = list_login_fn if list_login_fn is not None else _list_active_login_units
+    do_run = run_fn if run_fn is not None else subprocess.run
+
+    # Fail closed if proxmox2 collection guard is not active.
+    guard_state = str(get_state("surebet-server-collection-guard.service")).strip()
+    if guard_state != "active":
+        raise VncLoginFailure(
+            f"surebet-server-collection-guard.service is NOT active (state={guard_state!r}) — refusing to start VNC login.",
+            exit_code=11,
+        )
+
+    # Refuse launch if ANY headed read-only probe or another VNC login session is active (never disturb :99!).
+    active_probes = get_probes()
+    if active_probes:
+        raise VncLoginFailure(
+            f"Active read-only probe unit(s) running: {', '.join(active_probes)} — "
+            "refusing to start VNC login (would collide on Xvfb :99 / single-flight lock).",
+            exit_code=14,
+        )
+
+    active_units = get_logins()
     if active_units:
         raise VncLoginFailure(
             f"Active VNC login unit(s) already running: {', '.join(active_units)} — run 'sudo vnc-login-profile stop' first.",
             exit_code=14,
         )
 
-    res = subprocess.run(["systemctl", "start", unit_name], capture_output=True, text=True, timeout=30, check=False)
+    lock_file_path = env.get("PHASE_B_RO_LOCK_FILE", "").strip() or DEFAULT_LOCK_FILE
+    _probe_single_flight_lock_available(lock_file_path)
+
+    ensure_profile_dir_0700(profile_dir, owner_user=args.user, owner_group=args.group)
+
+    res = do_run(["systemctl", "start", unit_name], capture_output=True, text=True, timeout=30, check=False)
     if res.returncode != 0:
         raise VncLoginFailure(f"Failed starting {unit_name}: {res.stderr.strip()}", exit_code=1)
 
     # Confirm VNC bind is strictly 127.0.0.1 and units stay active (bounded retry on x11vnc bind race;
-    # immediate fail-fast + teardown on forbidden non-loopback rc=14 or unit crash).
+    # immediate fail-fast + probe-safe rollback on forbidden non-loopback rc=14 or unit crash).
     helper = _vnc_helper_path()
     try:
         _wait_for_vnc_login_ready(
@@ -1362,10 +1631,19 @@ def _cmd_start(args: argparse.Namespace, env: dict[str, str]) -> int:
             helper_path=helper,
             timeout_sec=10.0,
             poll_interval_sec=0.25,
+            unit_state_fn=unit_state_fn,
+            bind_check_fn=bind_check_fn,
         )
     except Exception:
-        subprocess.run(
-            ["systemctl", "stop", unit_name, "surebet-phase-b-ro-vnc.service", "surebet-phase-b-ro-xvfb.service"],
+        rollback_probes = get_probes()
+        rollback_targets, _ = _build_stop_targets(
+            bookmaker=bookmaker,
+            active_login_units=[unit_name],
+            active_probe_units=rollback_probes,
+            dry_run=False,
+        )
+        do_run(
+            ["systemctl", "stop", *rollback_targets],
             capture_output=True,
             timeout=30,
             check=False,
@@ -1411,6 +1689,11 @@ def _cmd_start(args: argparse.Namespace, env: dict[str, str]) -> int:
 
 def _cmd_run_session(args: argparse.Namespace, env: dict[str, str]) -> int:
     """Internal systemd ExecStart runner: runs as surebet-exec inside surebet-phase-b.slice."""
+    if os.geteuid() == 0:
+        raise VncLoginFailure(
+            "Refusing to run Chromium as root in _run-session (must run as isolated surebet-exec user).",
+            exit_code=10,
+        )
     locks = verify_safety_locks(env, require_explicit_readonly=True)
     _listen_addr, _vnc_port, display_str = verify_vnc_network_and_display(
         env.get("PHASE_B_RO_VNC_BIND", DEFAULT_VNC_BIND).strip(),
@@ -1433,11 +1716,28 @@ def _cmd_run_session(args: argparse.Namespace, env: dict[str, str]) -> int:
 
         if not args.skip_x11_check_for_test:
             xauth_path = env.get("XAUTHORITY", env.get("PHASE_B_RO_XAUTH_FILE", DEFAULT_XAUTH_FILE)).strip()
-            if not xauth_path or os.path.islink(xauth_path) or not os.path.isfile(xauth_path) or os.path.getsize(xauth_path) == 0:
+            if not xauth_path:
                 raise VncLoginFailure(
-                    f"Missing or invalid Xvfb XAUTHORITY file '{xauth_path}' (must run via surebet-phase-b-ro-login@.service).",
+                    "Missing Xvfb XAUTHORITY path (must run via surebet-phase-b-ro-login@.service).",
                     exit_code=12,
                 )
+            xauth_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            try:
+                xfd = os.open(xauth_path, xauth_flags)
+            except OSError as exc:
+                raise VncLoginFailure(
+                    f"Missing or invalid Xvfb XAUTHORITY file '{xauth_path}' ({exc.strerror}; must run via surebet-phase-b-ro-login@.service).",
+                    exit_code=12,
+                ) from None
+            try:
+                xst = os.fstat(xfd)
+                if not stat.S_ISREG(xst.st_mode) or xst.st_size <= 0:
+                    raise VncLoginFailure(
+                        f"Invalid Xvfb XAUTHORITY file '{xauth_path}' (must be a non-empty regular file).",
+                        exit_code=12,
+                    )
+            finally:
+                os.close(xfd)
 
         route, proxy_summary = load_and_verify_proxy_route(
             args.proxy_config,
@@ -1481,6 +1781,7 @@ def _cmd_run_session(args: argparse.Namespace, env: dict[str, str]) -> int:
                     "--disable-quic",
                     "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
                     "--disable-gpu",
+                    "--password-store=basic",
                     "--no-first-run",
                     "--no-default-browser-check",
                     "--disable-extensions",
@@ -1593,14 +1894,15 @@ def _cmd_init_passwd(args: argparse.Namespace, env: dict[str, str]) -> int:
     return res.returncode
 
 
-def _add_common_network_args(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--listen", default=os.environ.get("PHASE_B_RO_VNC_BIND", DEFAULT_VNC_BIND), help="VNC bind address (ONLY 127.0.0.1 allowed).")
-    p.add_argument("--vnc-port", default=os.environ.get("PHASE_B_RO_VNC_PORT", str(DEFAULT_VNC_PORT)), help="VNC port (default 5999; forbids 5901-5903).")
-    p.add_argument("--display", default=os.environ.get("PHASE_B_RO_DISPLAY", DEFAULT_DISPLAY), help="Xvfb display (default :99; forbids :91-:93).")
-    p.add_argument("--ssh-target", default=os.environ.get("PHASE_B_RO_SSH_TARGET", DEFAULT_SSH_TARGET), help="SSH host for printed tunnel command (default proxmox2).")
+def _add_common_network_args(p: argparse.ArgumentParser, env: dict[str, str]) -> None:
+    p.add_argument("--listen", default=env.get("PHASE_B_RO_VNC_BIND", DEFAULT_VNC_BIND), help="VNC bind address (ONLY 127.0.0.1 allowed).")
+    p.add_argument("--vnc-port", default=env.get("PHASE_B_RO_VNC_PORT", str(DEFAULT_VNC_PORT)), help="VNC port (default 5999; forbids 5901-5903).")
+    p.add_argument("--display", default=env.get("PHASE_B_RO_DISPLAY", DEFAULT_DISPLAY), help="Xvfb display (default :99; forbids :91-:93).")
+    p.add_argument("--ssh-target", default=env.get("PHASE_B_RO_SSH_TARGET", DEFAULT_SSH_TARGET), help="SSH host for printed tunnel command (default proxmox2).")
 
 
-def _build_parser() -> argparse.ArgumentParser:
+def _build_parser(env: dict[str, str] | None = None) -> argparse.ArgumentParser:
+    eff_env = os.environ if env is None else env
     parser = argparse.ArgumentParser(
         prog="vnc-login-profile",
         description=(
@@ -1614,33 +1916,33 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_start = sub.add_parser("start", help="Start isolated 127.0.0.1:5999 VNC + proxied Chromium for manual owner login.")
     p_start.add_argument("bookmaker", help=f"Target bookmaker ({', '.join(CANONICAL_BOOKMAKERS)} or alias).")
-    p_start.add_argument("--profiles-root", default=os.environ.get("PHASE_B_RO_PROFILES_DIR", DEFAULT_PROFILES_DIR))
-    p_start.add_argument("--proxy-config", default=os.environ.get("PHASE_B_RO_PROXY_CONFIG", DEFAULT_PROXY_CONFIG))
-    p_start.add_argument("--passwd-file", default=os.environ.get("PHASE_B_RO_VNC_PASSWD_FILE", DEFAULT_VNC_PASSWD_FILE))
-    p_start.add_argument("--user", default=os.environ.get("PHASE_B_RO_USER", DEFAULT_USER))
-    p_start.add_argument("--group", default=os.environ.get("PHASE_B_RO_GROUP", DEFAULT_GROUP))
-    p_start.add_argument("--meminfo", default=os.environ.get("PHASE_B_RO_MEMINFO_PATH", ""))
-    p_start.add_argument("--cpu-psi", default=os.environ.get("PHASE_B_RO_CPU_PSI_PATH", ""))
+    p_start.add_argument("--profiles-root", default=eff_env.get("PHASE_B_RO_PROFILES_DIR", DEFAULT_PROFILES_DIR))
+    p_start.add_argument("--proxy-config", default=eff_env.get("PHASE_B_RO_PROXY_CONFIG", DEFAULT_PROXY_CONFIG))
+    p_start.add_argument("--passwd-file", default=eff_env.get("PHASE_B_RO_VNC_PASSWD_FILE", DEFAULT_VNC_PASSWD_FILE))
+    p_start.add_argument("--user", default=eff_env.get("PHASE_B_RO_USER", DEFAULT_USER))
+    p_start.add_argument("--group", default=eff_env.get("PHASE_B_RO_GROUP", DEFAULT_GROUP))
+    p_start.add_argument("--meminfo", default=eff_env.get("PHASE_B_RO_MEMINFO_PATH", ""))
+    p_start.add_argument("--cpu-psi", default=eff_env.get("PHASE_B_RO_CPU_PSI_PATH", ""))
     p_start.add_argument("--proxy-tcp-timeout", type=float, default=3.0)
     p_start.add_argument("--allow-loopback-proxy-for-test", action="store_true")
     p_start.add_argument("--wait", action="store_true", help="Wait for Ctrl+C/session end and automatically stop all VNC/Xvfb/login units.")
     p_start.add_argument("--dry-run", action="store_true", help="Run all fail-closed validations and print commands without mutating host.")
     p_start.add_argument("--json", action="store_true", help="Output structured sanitized JSON in --dry-run mode.")
-    _add_common_network_args(p_start)
+    _add_common_network_args(p_start, dict(eff_env))
 
     p_stop = sub.add_parser("stop", help="Stop login Chromium + VNC + Xvfb cleanly (0 RAM / 0 processes / port 5999 closed).")
     p_stop.add_argument("bookmaker", nargs="?", default="", help="Optional bookmaker name (default: stops all active login units).")
     p_stop.add_argument("--dry-run", action="store_true")
-    _add_common_network_args(p_stop)
+    _add_common_network_args(p_stop, dict(eff_env))
 
     p_status = sub.add_parser("status", help="Show VNC login service status, 127.0.0.1 bind check, and SSH tunnel command.")
     p_status.add_argument("--dry-run", action="store_true")
-    _add_common_network_args(p_status)
+    _add_common_network_args(p_status, dict(eff_env))
 
     p_pw = sub.add_parser("init-passwd", help="Initialize 0600 VNC password file via x11vnc -storepasswd (never echoed/logged).")
-    p_pw.add_argument("--passwd-file", default=os.environ.get("PHASE_B_RO_VNC_PASSWD_FILE", DEFAULT_VNC_PASSWD_FILE))
-    p_pw.add_argument("--user", default=os.environ.get("PHASE_B_RO_USER", DEFAULT_USER))
-    p_pw.add_argument("--group", default=os.environ.get("PHASE_B_RO_GROUP", DEFAULT_GROUP))
+    p_pw.add_argument("--passwd-file", default=eff_env.get("PHASE_B_RO_VNC_PASSWD_FILE", DEFAULT_VNC_PASSWD_FILE))
+    p_pw.add_argument("--user", default=eff_env.get("PHASE_B_RO_USER", DEFAULT_USER))
+    p_pw.add_argument("--group", default=eff_env.get("PHASE_B_RO_GROUP", DEFAULT_GROUP))
     p_pw.add_argument("--from-stdin", action="store_true")
     p_pw.add_argument("--from-file", default="")
     p_pw.add_argument("--dry-run", action="store_true")
@@ -1648,12 +1950,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_run = sub.add_parser("_run-session", help="Internal systemd ExecStart runner (as surebet-exec inside surebet-phase-b.slice).")
     p_run.add_argument("--bookmaker", required=True)
     p_run.add_argument("--url", default="")
-    p_run.add_argument("--profiles-root", default=os.environ.get("PHASE_B_RO_PROFILES_DIR", DEFAULT_PROFILES_DIR))
-    p_run.add_argument("--proxy-config", default=os.environ.get("PHASE_B_RO_PROXY_CONFIG", DEFAULT_PROXY_CONFIG))
-    p_run.add_argument("--chrome-bin", default=os.environ.get("PHASE_B_CHROME_BIN", DEFAULT_CHROME_BIN))
+    p_run.add_argument("--profiles-root", default=eff_env.get("PHASE_B_RO_PROFILES_DIR", DEFAULT_PROFILES_DIR))
+    p_run.add_argument("--proxy-config", default=eff_env.get("PHASE_B_RO_PROXY_CONFIG", DEFAULT_PROXY_CONFIG))
+    p_run.add_argument("--chrome-bin", default=eff_env.get("PHASE_B_CHROME_BIN", DEFAULT_CHROME_BIN))
     p_run.add_argument("--lock-file", default="")
-    p_run.add_argument("--meminfo", default=os.environ.get("PHASE_B_RO_MEMINFO_PATH", ""))
-    p_run.add_argument("--cpu-psi", default=os.environ.get("PHASE_B_RO_CPU_PSI_PATH", ""))
+    p_run.add_argument("--meminfo", default=eff_env.get("PHASE_B_RO_MEMINFO_PATH", ""))
+    p_run.add_argument("--cpu-psi", default=eff_env.get("PHASE_B_RO_CPU_PSI_PATH", ""))
     p_run.add_argument("--proxy-tcp-timeout", type=float, default=3.0)
     p_run.add_argument("--allow-loopback-proxy-for-test", action="store_true")
     p_run.add_argument("--skip-x11-check-for-test", action="store_true")
@@ -1673,13 +1975,18 @@ def _normalize_shorthand_argv(raw_argv: list[str]) -> list[str]:
 
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    parser = _build_parser()
+    env_file_path = os.environ.get("PHASE_B_RO_ENV_FILE", DEFAULT_ENV_FILE).strip()
+    env_file_values = _load_env_file_defaults(env_file_path)
+    # Process environment takes precedence over env-file defaults (except immutable locks validated below).
+    env = dict(env_file_values)
+    env.update(os.environ)
+
+    parser = _build_parser(env)
     args = parser.parse_args(_normalize_shorthand_argv(raw_argv))
-    env = dict(os.environ)
 
     try:
         if args.subcommand == "start":
-            return _cmd_start(args, env)
+            return _cmd_start(args, env, env_file_values=env_file_values)
         if args.subcommand == "stop":
             verify_safety_locks(env, require_explicit_readonly=False)
             _listen_addr, vnc_port, _display = verify_vnc_network_and_display(args.listen, str(args.vnc_port), args.display)

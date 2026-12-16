@@ -921,8 +921,7 @@ class ReadOnlyCdpPage(ReadOnlyCdpFrame):
                             )
                         )
                         if is_main_doc_failure:
-                            if err_txt:
-                                loading_error_text = err_txt
+                            loading_error_text = err_txt or blk_reason or "loading_failed"
                             if blk_reason:
                                 main_blocked_reason = blk_reason
                             loading_failed = True
@@ -1003,7 +1002,7 @@ class ReadOnlyCdpPage(ReadOnlyCdpFrame):
                     except CdpProtocolError:
                         continue
                 if sid:
-                    effective_url = turl
+                    effective_url = ""
                     try:
                         doc_res = self._client.send(
                             "DOM.getDocument",
@@ -1480,6 +1479,7 @@ def launch_readonly_cdp_browser(
         "--disable-gpu",
         "--no-first-run",
         "--no-default-browser-check",
+        "--password-store=basic",
         "--disable-extensions",
         "--disable-background-networking",
         "--disable-sync",

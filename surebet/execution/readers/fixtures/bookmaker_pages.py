@@ -857,9 +857,9 @@ def synottip_public_header_login_page(*, active_betslip: bool = False) -> str:
 
 
 def synottip_topbar_div_login_page() -> str:
-    """Public SYNOTtip page where the inline login input lives in a non-``<header>`` top bar."""
+    """Public SYNOTtip page where the inline login input lives in a non-``<header>`` topbar div."""
     body = (
-        '<div class="top-user-strip">'
+        '<div class="site-topbar top-user-strip">'
         "<span>SYNOTtip · Verejná ponuka</span>"
         '<form id="synottip-inline-login" action="/login" method="post">'
         '<input type="text" name="user" placeholder="Prihlasovacie meno">'
@@ -907,9 +907,9 @@ def synottip_public_landing_header_login_no_betslip_page() -> str:
 
 
 def synottip_div_bar_sportsbook_no_betslip_page() -> str:
-    """Public SYNOTtip SPA landing: non-``<header>`` top login div + sportsbook offer (no betslip yet)."""
+    """Public SYNOTtip SPA landing: non-``<header>`` topbar div + sportsbook offer (no betslip yet)."""
     body = (
-        '<div class="user-strip">'
+        '<div class="page-header-bar user-strip">'
         "<span>SYNOT TIP, a.s.</span>"
         '<input type="text" name="user" placeholder="Meno">'
         '<input type="password" name="pass" placeholder="Heslo">'

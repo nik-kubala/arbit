@@ -57,6 +57,24 @@ FORBIDDEN_SCRAPER_PREFIXES: tuple[str, ...] = (
     "/run/surebet-server",
     "/opt/surebet-server",
 )
+FORBIDDEN_PROFILES_ROOTS: frozenset[str] = frozenset(
+    {
+        "/",
+        "/tmp",
+        "/private/tmp",
+        "/var",
+        "/private/var",
+        "/var/lib",
+        "/etc",
+        "/private/etc",
+        "/opt",
+        "/usr",
+        "/run",
+        "/home",
+        "/root",
+        "/var/lib/surebet-phase-b",
+    }
+)
 SINGLETON_LOCK_FILES: tuple[str, ...] = (
     "SingletonLock",
     "SingletonCookie",
@@ -864,6 +882,17 @@ def resolve_profile_dir(
         if bookmaker not in CANONICAL_BOOKMAKERS or "/" in bookmaker or "\\" in bookmaker or ".." in bookmaker:
             raise PreflightFailure(f"Refusing invalid canonical bookmaker for profile dir: {bookmaker!r}.", exit_code=2)
         root_path = _assert_safe_profile_path(profiles_root, "--profiles-root")
+        root_cands = [os.path.normpath(profiles_root)]
+        try:
+            root_cands.append(str(root_path.resolve(strict=False)))
+        except OSError:
+            pass
+        for rcand in root_cands:
+            if rcand in FORBIDDEN_PROFILES_ROOTS:
+                raise PreflightFailure(
+                    f"Refusing system/shared directory as --profiles-root: {profiles_root!r} (use dedicated /var/lib/surebet-phase-b/profiles).",
+                    exit_code=10,
+                )
         _assert_not_symlink_path(root_path, "--profiles-root")
         leaf = root_path / bookmaker
         _assert_safe_profile_path(str(leaf), "profile directory")

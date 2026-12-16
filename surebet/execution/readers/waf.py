@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import re
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any, Optional
 from urllib.parse import urlsplit
 
@@ -78,34 +78,39 @@ _EXPLICIT_LOGIN_WALL_SELECTORS: tuple[str, ...] = (
 _BLOCKING_LOGIN_MODAL_SELECTORS: tuple[str, ...] = (
     '[aria-modal="true"] input[type="password"]',
     '[role="dialog"] input[type="password"]',
+    '[role="alertdialog"] input[type="password"]',
     '.login-modal input[type="password"]',
     '.auth-modal input[type="password"]',
     '.modal-dialog input[type="password"]',
+    '.modal input[type="password"]',
+    '.modal-overlay input[type="password"]',
+    '.modal-backdrop input[type="password"]',
+    '.login-overlay input[type="password"]',
+    '.auth-overlay input[type="password"]',
+    '.overlay input[type="password"]',
+    '.popup input[type="password"]',
+    '.login-popup input[type="password"]',
+    '.drawer input[type="password"]',
+    '.cdk-overlay-container input[type="password"]',
+    '.cdk-overlay-pane input[type="password"]',
 )
 
 _PASSWORD_INPUT_SELECTOR: str = 'input[type="password"]'
 
-_MAIN_PASSWORD_INPUT_SELECTOR: str = (
-    'main input[type="password"], [role="main"] input[type="password"]'
-)
-
-_SPORTSBOOK_PUBLIC_BODY_TOKENS: tuple[str, ...] = (
-    "kurz",
-    "tiket",
-    "futbal",
-    "hokej",
-    "tenis",
-    "basketbal",
-    "stávk",
-    "stavk",
-    "zápas",
-    "zapas",
-    "tipovanie",
-    "najtipovanej",
-    "betslip",
-    "bet slip",
-    "sportsbook",
-    "odds",
+_CONTENT_AREA_PASSWORD_INPUT_SELECTOR: str = (
+    'main input[type="password"], '
+    '[role="main"] input[type="password"], '
+    'article input[type="password"], '
+    '#content input[type="password"], '
+    '.content input[type="password"], '
+    '#main-content input[type="password"], '
+    '.main-content input[type="password"], '
+    '.auth-panel input[type="password"], '
+    '.auth-container input[type="password"], '
+    '.auth-card input[type="password"], '
+    '.login-page input[type="password"], '
+    '.login-card input[type="password"], '
+    '.login-screen input[type="password"]'
 )
 
 _HEADER_PASSWORD_INPUT_COMBINED_SELECTOR: str = (
@@ -116,6 +121,7 @@ _HEADER_PASSWORD_INPUT_COMBINED_SELECTOR: str = (
     '[id*="header" i] input[type="password"], '
     '[class*="topbar" i] input[type="password"], '
     '[class*="top-bar" i] input[type="password"], '
+    '[id*="topbar" i] input[type="password"], '
     '[class*="toolbar" i] input[type="password"], '
     '[class*="navbar" i] input[type="password"], '
     '[class*="nav-bar" i] input[type="password"]'
@@ -166,7 +172,7 @@ _GEO_BLOCK_DOM_SELECTORS: tuple[str, ...] = (
 )
 
 _LOGIN_PATH_RE = re.compile(
-    r"(?:^|/)(?:(?:sk|en|cs|cz)/)?(?:login|prihlasenie|signin|sign-in|auth/login|account/login|ucet/prihlasenie)(?:/|$|\?)",
+    r"(?:^|/)(?:(?:sk|en|cs|cz)/)?(?:login|prihlasenie|signin|sign-in|auth(?:/login)?|sso|oauth|account/login|ucet/prihlasenie)(?:/|$|\?)",
     re.IGNORECASE,
 )
 _CHALLENGE_PATH_RE = re.compile(
@@ -179,6 +185,18 @@ _MAINTENANCE_PATH_RE = re.compile(
 )
 _GEO_BLOCK_PATH_RE = re.compile(
     r"(?:^|/)(?:(?:sk|en|cs|cz)/)?(?:geo-?block(?:ed)?|geo-?restrict(?:ed)?|region-?block(?:ed)?|country-?block(?:ed)?|restricted-?(?:country|region|jurisdiction))(?:/|$|\?)",
+    re.IGNORECASE,
+)
+_ERROR_PATH_RE = re.compile(
+    r"(?:^|/)(?:(?:sk|en|cs|cz)/)?(?:error|chyba|blocked|access-denied|denied)(?:/|$|\?)",
+    re.IGNORECASE,
+)
+_OFFLINE_SUBDOMAIN_RE = re.compile(
+    r"^(?:offline|maintenance|udrzba)\.",
+    re.IGNORECASE,
+)
+_ERROR_SUBDOMAIN_RE = re.compile(
+    r"^error\.",
     re.IGNORECASE,
 )
 _LOGIN_TITLE_RE = re.compile(
@@ -537,15 +555,19 @@ def _classify_redirect_target(target: str) -> Optional[tuple[str, str]]:
     """Classify a redirect target URL/path per R14 ``synottip-document.mjs`` target kinds."""
     if not target:
         return None
-    path = urlsplit(target).path
+    parts = urlsplit(target)
+    path = parts.path
+    host = (parts.hostname or "").lower()
     if _LOGIN_PATH_RE.search(path):
         return ("login", f"redirect_to_login:{sanitize_text(target)}")
     if _CHALLENGE_PATH_RE.search(path):
         return ("challenge", f"redirect_to_challenge:{sanitize_text(target)}")
-    if _MAINTENANCE_PATH_RE.search(path):
+    if _MAINTENANCE_PATH_RE.search(path) or (host and _OFFLINE_SUBDOMAIN_RE.match(host)):
         return ("maintenance", f"redirect_to_maintenance:{sanitize_text(target)}")
     if _GEO_BLOCK_PATH_RE.search(path):
         return ("geo_block", f"redirect_to_geo_block:{sanitize_text(target)}")
+    if _ERROR_PATH_RE.search(path) or (host and _ERROR_SUBDOMAIN_RE.match(host)):
+        return ("error", f"redirect_to_error:{sanitize_text(target)}")
     return None
 
 
@@ -590,10 +612,64 @@ def _count_header_visible_password_inputs(page: Any) -> int:
     return best
 
 
+def _normalize_origin_str(url: Optional[str]) -> Optional[str]:
+    if not isinstance(url, str) or not url.strip():
+        return None
+    parts = urlsplit(url.strip())
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https"):
+        return None
+    host = (parts.hostname or "").lower()
+    if not host:
+        return None
+    try:
+        port = parts.port
+    except ValueError:
+        return None
+    if port is None or (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
+        return f"{scheme}://{host}"
+    return f"{scheme}://{host}:{port}"
+
+
+def _has_visible_allowed_iframe(page: Any, allowed_origins: Sequence[str]) -> bool:
+    """Return True ONLY if a visible ``<iframe>`` has ``src`` matching an exact allowed origin."""
+    allowed_set = {
+        norm
+        for orig in allowed_origins
+        if (norm := _normalize_origin_str(orig)) is not None
+    }
+    if not allowed_set:
+        return False
+    try:
+        loc = page.locator("iframe")
+        cnt = int(loc.count())
+        if cnt <= 0:
+            return False
+        for i in range(min(cnt, 10)):
+            item = loc.nth(i)
+            try:
+                if not bool(item.is_visible()):
+                    continue
+                try:
+                    src = item.get_attribute("src", timeout=1500)
+                except TypeError:
+                    src = item.get_attribute("src")
+            except Exception:
+                continue
+            src_origin = _normalize_origin_str(src)
+            if src_origin is not None and src_origin in allowed_set:
+                return True
+    except Exception:
+        return False
+    return False
+
+
 def _has_visible_bookmaker_content(
     page: Any,
     canonical_book: str,
     body_low: str,
+    *,
+    allowed_frame_origins: Optional[Sequence[str]] = None,
 ) -> bool:
     try:
         spec = get_selector_spec(canonical_book)
@@ -617,14 +693,20 @@ def _has_visible_bookmaker_content(
             if marker.lower() in body_low:
                 return True
 
-    if spec.requires_iframe and _safe_locator_visible(page, "iframe"):
-        return True
+    if spec.requires_iframe:
+        effective_origins = (
+            allowed_frame_origins
+            if allowed_frame_origins is not None
+            else spec.allowed_frame_origins
+        )
+        if _has_visible_allowed_iframe(page, effective_origins):
+            return True
 
     return False
 
 
 def _has_substantive_public_content(page: Any, body_raw: str) -> bool:
-    """Return True when visible non-header public sportsbook/main content is rendered."""
+    """Return True when visible non-header public content WITHOUT a password input is rendered."""
     if len(body_raw.strip()) < 120:
         return False
     for sel in _PUBLIC_CONTENT_LANDMARK_SELECTORS:
@@ -640,23 +722,14 @@ def _has_substantive_public_content(page: Any, body_raw: str) -> bool:
                         continue
                 except Exception:
                     continue
+                # Exclude any landmark that contains a password input so a login box cannot certify itself.
+                if _safe_locator_count(item, _PASSWORD_INPUT_SELECTOR) > 0:
+                    continue
                 txt = _safe_locator_text(item, max_chars=500).strip()
                 if len(txt) >= 40:
                     return True
         except Exception:
             continue
-    return False
-
-
-def _has_sportsbook_offer_signals(page: Any, body_raw: str, body_low: str) -> bool:
-    """Return True when a public page clearly renders sportsbook offer content (not a bare login box)."""
-    if len(body_raw.strip()) < 120:
-        return False
-    token_hits = sum(1 for tok in _SPORTSBOOK_PUBLIC_BODY_TOKENS if tok in body_low)
-    if token_hits >= 2:
-        return True
-    if _safe_locator_count(page, "[data-test-role]") >= 3:
-        return True
     return False
 
 
@@ -669,6 +742,7 @@ def _detect_login_wall_blocking_content(
     body_low: str,
     *,
     total_visible_pw: int,
+    allowed_frame_origins: Optional[Sequence[str]] = None,
 ) -> Optional[str]:
     """Disaggregate blocking login walls from non-blocking site-header login inputs.
 
@@ -686,7 +760,7 @@ def _detect_login_wall_blocking_content(
             if _safe_locator_visible(page, sel):
                 return f"login_wall_dom:{sel}"
 
-        # 3. Active modal/dialog containing a visible password input blocks content.
+        # 3. Active modal/overlay/popup/drawer containing a visible password input blocks content.
         for sel in _BLOCKING_LOGIN_MODAL_SELECTORS:
             if _safe_locator_visible(page, sel):
                 return f"login_wall_modal:{sel}"
@@ -695,31 +769,39 @@ def _detect_login_wall_blocking_content(
     if title_raw and _LOGIN_TITLE_RE.search(title_raw):
         return f"login_title:{sanitize_text(title_raw.strip())}"
 
-    # 5. No visible password input -> not a DOM login wall.
+    # 5. Explicit blocking login-wall body copy always fails closed (never suppressed by
+    #    header login inputs, background betslip DOM, or absence of password inputs).
+    for marker in _LOGIN_WALL_BODY_MARKERS:
+        if marker in body_low:
+            return f"login_wall_copy:{marker}"
+
+    # 6. No visible password input -> not a DOM login wall.
     if page is None or total_visible_pw <= 0:
         return None
 
-    # 6. Visible password input exists: distinguish header/public login bar from a blocking wall.
+    # 7. Visible password input inside main/content/auth container always fails closed.
+    if _safe_locator_visible(page, _CONTENT_AREA_PASSWORD_INPUT_SELECTOR):
+        return "login_wall_blocking_content:password_in_content_area"
+
+    # 8. Require ALL visible password inputs to reside inside site header/nav/topbar chrome.
+    #    Non-header password inputs (e.g. arbitrary overlays or body login forms) MUST NEVER
+    #    clear solely because background betslip DOM or sportsbook text is present.
     header_visible_pw = _count_header_visible_password_inputs(page)
     all_pw_in_header = header_visible_pw >= total_visible_pw
-    pw_in_main = _safe_locator_visible(page, _MAIN_PASSWORD_INPUT_SELECTOR)
-    has_bookmaker_dom = _has_visible_bookmaker_content(page, canonical_book, body_low)
-    has_login_wall_copy = any(marker in body_low for marker in _LOGIN_WALL_BODY_MARKERS)
+    if not all_pw_in_header:
+        return "login_wall_blocking_content:non_header_password_input"
 
-    if has_login_wall_copy and (not all_pw_in_header or not has_bookmaker_dom):
-        return "login_wall_blocking_content:login_prompt_copy"
-
-    if has_bookmaker_dom and not pw_in_main:
+    # 9. Header-only password input passes ONLY when genuine public sportsbook content is rendered.
+    has_bookmaker_dom = _has_visible_bookmaker_content(
+        page,
+        canonical_book,
+        body_low,
+        allowed_frame_origins=allowed_frame_origins,
+    )
+    if has_bookmaker_dom:
         return None
 
-    if not pw_in_main and all_pw_in_header and _has_substantive_public_content(page, body_raw):
-        return None
-
-    if (
-        not pw_in_main
-        and _has_sportsbook_offer_signals(page, body_raw, body_low)
-        and _has_substantive_public_content(page, body_raw)
-    ):
+    if _has_substantive_public_content(page, body_raw):
         return None
 
     return "login_wall_blocking_content:password_form_without_public_content"
@@ -731,6 +813,7 @@ def detect_access_gate(
     response_meta: Any = None,
     *,
     observed_at: Optional[float] = None,
+    allowed_frame_origins: Optional[Sequence[str]] = None,
 ) -> AccessGateVerdict:
     """Inspect HTTP response metadata and DOM read-only for WAF, CAPTCHA, login, or HTTP gates.
 
@@ -887,6 +970,19 @@ def detect_access_gate(
             header_hints=hints,
             observed_at=now,
         )
+    if page is not None and (
+        _safe_locator_count(page, "#main-frame-error") > 0
+        or _safe_locator_count(page, "body.neterror") > 0
+    ):
+        return AccessGateVerdict(
+            blocked=True,
+            kind=AccessGateKind.UNEXPECTED_HTML,
+            reason="browser_error_page_dom:neterror",
+            http_status=status,
+            url=sanitized_url,
+            header_hints=hints,
+            observed_at=now,
+        )
 
     # 4c. Any other main-document HTTP error (>= 400, e.g. 404/500/502/503/504) fails closed.
     if status is not None and status >= 400 and not is_subresource:
@@ -973,6 +1069,7 @@ def detect_access_gate(
         body_raw,
         body_low,
         total_visible_pw=total_visible_pw,
+        allowed_frame_origins=allowed_frame_origins,
     )
 
     signals = AccessGateSignals(

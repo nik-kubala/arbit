@@ -356,6 +356,22 @@ class LocalFixtureServer:
             return gate_pages.geo_block_gate(status=451)
         if path == "/gate/blocked-child-frame":
             return gate_pages.blocked_child_iframe_response()
+        if path == "/gate/login-self-certifying":
+            return gate_pages.self_certifying_content_login_wall_gate()
+        if path == "/gate/login-non-aria-modal":
+            return gate_pages.non_aria_modal_login_over_betslip_gate(wrapper_class="modal")
+        if path == "/gate/login-cdk-overlay":
+            return gate_pages.non_aria_modal_login_over_betslip_gate(wrapper_class="cdk-overlay-container")
+        if path == "/gate/login-custom-overlay":
+            return gate_pages.non_aria_modal_login_over_betslip_gate(wrapper_class="custom-gate-box")
+        if path == "/gate/login-copy-no-pw":
+            return gate_pages.login_copy_only_gate(include_header_and_betslip=False)
+        if path == "/gate/login-copy-with-header-betslip":
+            return gate_pages.login_copy_only_gate(include_header_and_betslip=True)
+        if path == "/gate/monacobet-unrelated-iframe-login":
+            return gate_pages.monacobet_unrelated_iframe_login_wall_gate()
+        if path == "/gate/neterror-dom":
+            return gate_pages.neterror_dom_fallback_gate()
         if path == "/gate/429":
             return gate_pages.http_429_rate_limit_gate("60")
         if path == "/gate/407":

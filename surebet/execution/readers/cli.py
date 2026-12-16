@@ -613,6 +613,7 @@ def _run_playwright_probe(
         "--disable-gpu",
         "--no-first-run",
         "--no-default-browser-check",
+        "--password-store=basic",
         "--disable-extensions",
         "--disable-background-networking",
         "--disable-sync",
