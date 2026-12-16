@@ -91,6 +91,11 @@ const cfgNum = (cfg, key, fallback) => {
   const v = Number(cfg && cfg[key]);
   return Number.isFinite(v) && v > 0 ? v : fallback;
 };
+const cfgNonNeg = (cfg, key, fallback) => {
+  if (!cfg || cfg[key] === undefined || cfg[key] === null || cfg[key] === '') return fallback;
+  const v = Number(cfg[key]);
+  return Number.isFinite(v) && v >= 0 ? v : fallback;
+};
 
 // Telemetria jednej operácie: počty pokusov/štartov/dokončení, výsledky, bajty a výnos.
 // `bytes` sú DEKÓDOVANÉ bajty JSON textu; upstream wire bajty tento transport nevie zmerať (hlási sa osobitne).
@@ -124,14 +129,44 @@ export class TipsportCollector {
     const technical = bc ? (num(bc.technical_max_rps) ?? 10) : 10;
     const hard = bc ? Math.min(technical, effective ?? 0) : 0;
     const initial = Math.min(hard, (bc && num(bc.initial_rps)) || hard);
-    // Adaptívny strop štartuje na effektívnom strope (nie initial): učenie smie narásť na schválený obal
-    // a persistovaný strop regulátora nie je skryto orezaný.
-    const rateCfg = {...c, tipsport_hard_max_rps: hard, tipsport_initial_rps: initial, tipsport_adaptive_ceiling_rps: hard};
+    // Pracovný strop je bezpečne pod tvrdým stropom 10 req/s (predvolene min(hard, 6.0)),
+    // no dostatočne vysoko na udržanie celého katalógu čerstvého (<300 s TTL); tvrdý strop
+    // ostáva `hard` a každá skutočná 429/403/5xx/latencia brzdí fail-closed.
+    const workingDefault = hard > 0 ? Math.max(initial, Math.min(hard, 6.0)) : 0;
+    const workingRaw = (bc && num(bc.working_ceiling_rps)) ?? cfgNum(c, 'tipsport_working_ceiling_rps', null);
+    const workingCeiling = workingRaw !== null && hard > 0
+      ? Math.min(hard, Math.max(initial, workingRaw))
+      : workingDefault;
+    // Adaptívny strop štartuje na pracovnom strope (nie initial); kratšie okno (120 s) a 1 zdravé
+    // okno na krok zabránia viacdňovému uviaznutiu pri 0,58 req/s po historickej 429 alebo reštarte.
+    const rateCfg = {
+      ...c,
+      tipsport_hard_max_rps: hard,
+      tipsport_initial_rps: initial,
+      tipsport_working_ceiling_rps: workingCeiling,
+      tipsport_adaptive_ceiling_rps: workingCeiling,
+      tipsport_rate_window_sec: (bc && num(bc.adaptive_window_sec)) ?? cfgNum(c, 'tipsport_rate_window_sec', 120),
+      tipsport_ramp_factor: (bc && num(bc.ramp_factor)) ?? cfgNum(c, 'tipsport_ramp_factor', 1.25),
+      tipsport_ramp_add: (bc && num(bc.ramp_add)) ?? cfgNum(c, 'tipsport_ramp_add', 0.75),
+      tipsport_ramp_windows: (bc && num(bc.ramp_windows)) ?? cfgNum(c, 'tipsport_ramp_windows', 1),
+      tipsport_limit_relax_sec: (bc && num(bc.limit_relax_sec)) ?? cfgNum(c, 'tipsport_limit_relax_sec', 3600),
+      tipsport_limit_relax_factor: (bc && num(bc.limit_relax_factor)) ?? cfgNum(c, 'tipsport_limit_relax_factor', 1.15),
+      tipsport_limit_stale_sec: (bc && num(bc.limit_stale_sec)) ?? cfgNonNeg(c, 'tipsport_limit_stale_sec', 21600),
+      // Tolerancia latencie pre Tipsport (prod detail baseline 174 ms, bežný jitter p95 ~277-380 ms):
+      // predchádza falošným 3× latency brzdám (05:39-06:24Z) a pritom okamžite brzdí na skutočné preťaženie (>524 ms).
+      tipsport_latency_mult: (bc && num(bc.latency_mult)) ?? cfgNum(c, 'tipsport_latency_mult', 2.5),
+      tipsport_latency_add_ms: (bc && num(bc.latency_add_ms)) ?? cfgNum(c, 'tipsport_latency_add_ms', 350),
+    };
     this.adaptive = new AdaptiveRate({...d, cfg: rateCfg}, 'tipsport', initial, 1.0, hard, false);
     this.adaptive.latencyClass = tipsportLatencyClass;
     if (d.networkPaced) this.networkPaced = true;   // echo pre main.mjs: kolektor networkPaced reálne implementuje
     this.hardRps = hard;
-    this.workers = Math.max(1, Math.min(4, Math.floor(bc && Number.isInteger(bc.workers) ? bc.workers : cfgNum(c, 'tipsport_workers', 1))));
+    this.workingCeilingRps = workingCeiling;
+    const explicitWorkers = cfgNum(c, 'tipsport_workers', null);
+    this.explicitWorkers = explicitWorkers !== null ? Math.max(1, Math.min(4, Math.floor(explicitWorkers))) : null;
+    this.minWorkers = this.explicitWorkers ?? Math.max(1, Math.min(4, Math.floor(bc && Number.isInteger(bc.workers) ? bc.workers : 1)));
+    this.workers = this.minWorkers;
+    this.rttSec = 0.35;
     this.cfgPlan = {
       discoverySec: cfgNum(c, 'tipsport_discovery_sec', 60),
       viewSec: cfgNum(c, 'tipsport_view_sec', 180),
@@ -142,7 +177,7 @@ export class TipsportCollector {
       slowFactor: cfgNum(c, 'tipsport_slow_factor', 6),
       diagnosticProbe: c.tipsport_diagnostic_probe === true,
       discoveryShare: num(Number(c.tipsport_discovery_share)) ?? 0.2,
-      backfillShare: num(Number(c.tipsport_backfill_share)) ?? 0.25,
+      backfillShare: num(Number(c.tipsport_backfill_share)) ?? 0.50,
       detailTargets: DEFAULT_DETAIL_TARGETS,
     };
     const st = (d.load && d.load()) || {};
@@ -178,6 +213,27 @@ export class TipsportCollector {
   blocked() { return this.adaptive.paused() || this.d.now() < this.deniedUntil || siteOff(this.d, 'tipsport'); }
   // Pozadie vlastnej stránky čerpá ten istý rozpočet: main.mjs ho volá z traffic flush.
   observeBackground(rps) { if (this.adaptive.setBackground) this.adaptive.setBackground(rps); }
+  // Meraná transportná RTT z transport-timing.mjs pre Littleho zákon súbežnosti workerov.
+  recordRtt(sec) {
+    if (!Number.isFinite(sec) || sec <= 0 || sec > 30) return;
+    this.rttSec = this.rttSec ? 0.8 * this.rttSec + 0.2 * sec : sec;
+  }
+  // Súbežnosť workerov pod jediným AdaptiveRate/CDP permitom: explicitné tipsport_workers platí presne,
+  // pri centrálnom workers=1 škáluje ohraničene do 4, aby RTT + JSON nebrzdili utilization pod 0,8.
+  targetWorkers() {
+    if (this.explicitWorkers !== null) return this.explicitWorkers;
+    const rps = Math.max(0, this.adaptive.effective());
+    const rtt = Math.max(0.25, Math.min(5.0, this.rttSec || 0.35));
+    return Math.max(this.minWorkers, Math.min(4, Math.ceil(rps * rtt * 2.0)));
+  }
+  // Bežný zberný upload zaradí položku synchrónne do fronty bez čakania na HTTP flush brány
+  // (C4 verify ostáva prísne na await uploadVerified; /__surebet_blocked ostáva na await upload).
+  enqueueUpload(item) {
+    try {
+      const p = this.d.upload(item);
+      if (p && typeof p.catch === 'function') p.catch(() => {});
+    } catch (_) {}
+  }
 
   // Obálka odozvy: body nesie request_started_at aj rozsah požiadavky (brána top-level kľúče položky zahodí),
   // data je surová odpoveď bez orezania. captured_at je epochový čas prijatia odpovede (sekundy).
@@ -418,7 +474,7 @@ export class TipsportCollector {
     // verify scan (zoznam nie je autoritatívna absencia, ale pozitívna zhoda potvrdí)
     const vs = this.scanVerify(scan, 'list', r.startedAt);
     const settled = await this.settleVerify(vs, makeItem);
-    if (!settled) await this.d.upload(makeItem());
+    if (!settled) this.enqueueUpload(makeItem());
     // katalóg a registry zápasov (čiastková stránka nikdy nekompletuje pass)
     const ing = ingestList(scan, r.capturedAt, this.matches, this.views, this.catalogue, {complete: false});
     for (const id of ing.seenIds) this.notFoundAt.delete(id);
@@ -547,7 +603,7 @@ export class TipsportCollector {
       body, r.data, r.startedAt, r.capturedAt);
     const vs = this.scanVerify(scan, 'list', r.startedAt);
     const settled = await this.settleVerify(vs, makeItem);
-    if (!settled) await this.d.upload(makeItem());
+    if (!settled) this.enqueueUpload(makeItem());
     // zápasy z odpovede sú platné katalógové pozorovania (štart, url, počet tabuliek) – deklarácie ani zrušenie 404 absencie nie
     ingestList(scan, r.capturedAt, this.matches, this.views, {sports: new Map()}, {complete: false, resetAbsent: false});
     return r;
@@ -604,7 +660,7 @@ export class TipsportCollector {
       {op: 'v3/matches', match_id: id}, null, r.data, r.startedAt, r.capturedAt);
     const vs = this.scanVerify(scan, 'detail', r.startedAt);
     const settled = await this.settleVerify(vs, makeItem);
-    if (!settled) await this.d.upload(makeItem());
+    if (!settled) this.enqueueUpload(makeItem());
     ingestDetail(scan, r.capturedAt, this.matches);
     return r;
   }
@@ -660,6 +716,8 @@ export class TipsportCollector {
         verifyFixtureIds: new Set(pending.keys()), verifyTargets, plan, cfg: this.cfgPlan,
         notFoundIds: this.notFoundAt,
       });
+      // Živý signál dopytu pre AdaptiveRate: nečakaj 20 s na state() heartbeat.
+      this.refreshPressure = work.detailJobs.length > 0;
 
       // in-flight pohľad pokrývajúci čakajúci exact: neposielať duplicitný detail pre tie isté zápasy
       const verifyIds = new Set(verifyDue.map(x => x.fid));
@@ -678,7 +736,7 @@ export class TipsportCollector {
         this.detailHistory, work.shares);
       const discoveryDue = !!(this.discovery.pass || work.discoverJob) && !this.busy.has('discovery');
       const verifyDetailDue = verifyDue.filter(x => !busyCover.has(x.fid));
-      const viewPriority = !!(viewDue && (viewDue.verify.length > 0 || viewDue.unprobed || viewDue.measured > 0));
+      const viewPriority = !!(viewDue && (viewDue.verify.length > 0 || viewDue.unprobed || viewDue.v3due > 0 || viewDue.measured >= 5));
 
       const lane = pickLane({
         verify: verifyDetailDue.length > 0, discovery: discoveryDue,
@@ -862,22 +920,44 @@ export class TipsportCollector {
 
   async run(stopped) {
     // Férové klesanie: worker 0 hlási stav; každý worker len opakuje step(). Rebrík kariet/pád stránky
-    // ukončí celý beh (wrongHost/pageFail), presne ako predtým.
+    // ukončí celý beh (wrongHost/pageFail), presne ako predtým. Dynamický počet workerov (1..4)
+    // sa spúšťa lenivo podľa targetWorkers() a všetky zdieľajú jediný AdaptiveRate a busy mapu.
     let stateAt = 0;
-    const loop = async report => {
-      for (;;) {
-        if (stopped() || this.exit) return;
-        if (this.wrongHost >= 3 || this.pageFail >= 8) { this.exit = 'page'; return; }
-        if (report) {
-          const n = this.d.now();
-          if (n - stateAt >= 20) { stateAt = n; try { await this.d.upload({url: TIPSPORT_ORIGIN + '/__surebet_state', body: null, data: this.heartbeat()}); } catch (_) {} }
-        }
-        if (this.blocked() || !(await this.step())) await this.d.sleep(500);
+    const waiters = new Set();
+    const wakeAll = () => { for (const fn of waiters) fn(); waiters.clear(); };
+    const waitIdle = () => new Promise(res => { waiters.add(res); });
+    const active = new Set();
+    let spawned = 0;
+    const ensureWorkers = () => {
+      const want = this.targetWorkers();
+      this.workers = want;
+      if (want > 1) wakeAll();
+      while (spawned < want) {
+        const idx = spawned++;
+        const p = loop(idx).catch(() => {}).finally(() => { active.delete(p); wakeAll(); });
+        active.add(p);
       }
     };
-    const loops = [loop(true)];
-    for (let i = 1; i < this.workers; i++) loops.push(loop(false));
-    await Promise.all(loops.map(p => p.catch(() => {})));
+    const loop = async idx => {
+      for (;;) {
+        if (stopped() || this.exit) return;
+        if (this.wrongHost >= 3 || this.pageFail >= 8) { this.exit = 'page'; wakeAll(); return; }
+        const want = this.targetWorkers();
+        this.workers = want;
+        if (idx === 0) {
+          ensureWorkers();
+          const n = this.d.now();
+          if (n - stateAt >= 20) { stateAt = n; this.enqueueUpload({url: TIPSPORT_ORIGIN + '/__surebet_state', body: null, data: this.heartbeat()}); }
+        } else if (idx >= want) {
+          await waitIdle();
+          continue;
+        }
+        if (this.blocked() || !(await this.step())) await this.d.sleep(500);
+        else if (idx === 0) ensureWorkers();
+      }
+    };
+    ensureWorkers();
+    while (active.size) await Promise.all([...active]);
     return this.exit || 'stopped';
   }
 }

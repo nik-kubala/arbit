@@ -331,4 +331,40 @@ assert.ok(starts.slice(1).every((at, i) => at - starts[i] >= 1), 'súbežná fro
   }
   assert.equal(mr.paused(), true, 'skutočné spomalenie triedy refresh musí brzdiť aj popri pomalej discovery');
 }
+// R20: konfigurovateľný per-bookmaker nábeh (working_ceiling_rps, ramp_*, limit_relax_*, limit_stale_sec)
+// pri zachovaní prísnej fail-closed brzdy a nedotknutej čerstvej 429 pauzy/limitu.
+{
+  let rt = 500_000, rstate = {
+    rate_limits: [500_000 - 10 * 3600],
+    adaptive_rate: {current: 0.58, ceiling: 0.58, backoff: 0, strikes: 0, limit: 0.58, limitAt: 500_000 - 300, lastChange: 500_000 - 300},
+  };
+  const rd = {
+    now: () => rt, sleep: async ms => { rt += ms / 1000; },
+    load: () => rstate, save: p => { rstate = {...rstate, ...p}; },
+    cfg: {
+      tipsport_initial_rps: 0.5, tipsport_hard_max_rps: 10, tipsport_working_ceiling_rps: 6,
+      tipsport_adaptive_ceiling_rps: 6, tipsport_rate_window_sec: 120,
+      tipsport_ramp_factor: 1.25, tipsport_ramp_add: 0.75, tipsport_ramp_windows: 1,
+      tipsport_limit_relax_sec: 1800, tipsport_limit_relax_factor: 1.2, tipsport_limit_stale_sec: 21600,
+    },
+  };
+  const rr = new AdaptiveRate(rd, 'tipsport', 0.5, 1, 10);
+  assert.equal(rr.limit, null, '10 h starý limit sa uvoľní pri limit_stale_sec=21600');
+  assert.equal(rr.ceiling, 6);
+  const start = rt;
+  while (rt - start < 28 * 60 && rr.current < 6) {
+    if (!await rr.pace(() => false)) break;
+    const at = rt; rt += 0.05;
+    rr.observe(at, 'ok', 'refresh', true);
+  }
+  assert.equal(rr.current, 6, 'nábeh dosiahne pracovný strop 6 rps pod 10 rps hard cap');
+  // Skutočná 429 musí okamžite brzdiť, uložiť limitSetAt a prežiť reštart v rámci < limit_stale_sec
+  rr.rateLimited(rt, 'refresh', 60);
+  assert.equal(rr.paused(), true);
+  assert.equal(rr.limit, 5.4);
+  assert.equal(rr.limitSetAt, rt);
+  rt += 600;
+  const restarted = new AdaptiveRate(rd, 'tipsport', 0.5, 1, 10);
+  assert.equal(restarted.limit, 5.4, 'čerstvý limit (10 min < 6 h) musí prežiť reštart');
+}
 console.log('adaptive-rate: izolácia, rast, brzda, obnova, trvalý stav a zákaz overené');

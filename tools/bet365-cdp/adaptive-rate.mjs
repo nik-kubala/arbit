@@ -68,11 +68,21 @@ export class AdaptiveRate {
     this.hard = clamp(get('hard_max_rps', safeLegacy), 0, safeHardLimit);
     this.initial = clamp(get('initial_rps', safeLegacy), Math.min(0.05, this.hard), this.hard);
     this.floor = Math.min(this.hard, Math.max(0.05, this.initial / 4));
-    const initialCeiling = clamp(get('adaptive_ceiling_rps', this.initial), this.initial, this.hard);
-    this.ceiling = clamp(number(s.ceiling, initialCeiling), this.initial, this.hard);
-    const legacyCap = clamp(number(saved.cap, this.initial), Math.min(safeLegacyFloor, this.ceiling), this.ceiling);
-    this.current = clamp(number(s.current, legacyCap), this.floor, this.ceiling);
+    const rawWorking = get('working_ceiling_rps', NaN);
+    this.workingCeiling = Number.isFinite(rawWorking) && rawWorking > 0
+      ? clamp(rawWorking, this.initial, this.hard)
+      : this.hard;
+    const initialCeiling = clamp(get('adaptive_ceiling_rps', this.initial), this.initial, this.workingCeiling);
     this.windowSec = clamp(get('rate_window_sec', 900), 60, 3600);
+    this.rampFactor = clamp(get('ramp_factor', 1.15), 1.05, 1.5);
+    this.rampAdd = clamp(get('ramp_add', 0.5), 0.1, 2.0);
+    this.rampWindows = Math.floor(clamp(get('ramp_windows', 2), 1, 4));
+    this.limitRelaxSec = clamp(get('limit_relax_sec', 7200), 300, 86400);
+    this.limitRelaxFactor = clamp(get('limit_relax_factor', 1.05), 1.01, 1.5);
+    const rawLimitStale = get('limit_stale_sec', 0);
+    this.limitStaleSec = rawLimitStale > 0 ? clamp(rawLimitStale, 3600, 604800) : 0;
+    this.latencyMult = clamp(get('latency_mult', 1.8), 1.2, 5.0);
+    this.latencyAddMs = clamp(get('latency_add_ms', 150), 50, 2000);
     this.backoff = clamp(number(s.backoff, 0), 0, now + MAX_RETRY_AFTER);
     this.strikes = Math.floor(clamp(number(s.strikes, 0), 0, 8));
     this.baseline = clamp(number(s.baseline, 0), 0, BUCKETS.at(-1));
@@ -82,6 +92,46 @@ export class AdaptiveRate {
     this.limit = Number.isFinite(rawLimit) && rawLimit > 0 ? clamp(rawLimit, this.floor, this.hard) : null;
     this.limitAt = clamp(number(s.limitAt, 0), 0, now);
     this.lastChange = clamp(number(s.lastChange, 0), 0, now);
+    // Skutočný čas posledného 429 limitu (oddelený od limitAt, ktorý posúva +5 %/2 h uvoľnenie):
+    // berie sa najnovší dôkaz z limitSetAt, saved.rate_limits a retry_after v adjustments; bez nich limitAt.
+    const rawLimitSetAt = number(s.limitSetAt, NaN);
+    const evidenceTimes = [];
+    if (Number.isFinite(rawLimitSetAt) && rawLimitSetAt > 0) evidenceTimes.push(clamp(rawLimitSetAt, 0, now));
+    if (Array.isArray(saved.rate_limits)) {
+      for (const rt of saved.rate_limits) if (Number.isFinite(rt) && rt > 0) evidenceTimes.push(clamp(rt, 0, now));
+    }
+    for (const a of this.adjustments) {
+      if (a.reason === 'retry_after' && a.at > 0) evidenceTimes.push(clamp(a.at, 0, now));
+    }
+    this.limitSetAt = this.limit === null ? 0 : (evidenceTimes.length ? Math.max(...evidenceTimes) : this.limitAt);
+    // Zastaraný perzistovaný nízky limit/strop uvoľni LEN keď nebeží žiadny zákaz, pauza, strikes
+    // ani nedávny 429 (fail-closed: čerstvé chybové obmedzenie sa na reštarte nikdy neresetuje).
+    const blockedActive = number(saved.blockedUntil, 0) > now;
+    const backoffActive = this.backoff > now;
+    const recentRateLimit = Array.isArray(saved.rate_limits)
+      && saved.rate_limits.some(t => Number.isFinite(t) && t <= now + 60 && now - t < 3600);
+    const BRAKE_REASONS = new Set(['transient_errors', 'retry_after', 'latency', 'access_restricted']);
+    let lastBrakeAt = 0;
+    for (const a of this.adjustments) if (BRAKE_REASONS.has(a.reason) && a.at > lastBrakeAt) lastBrakeAt = clamp(a.at, 0, now);
+    const recentBrake = lastBrakeAt > 0 && now - lastBrakeAt < this.windowSec;
+    const recentCooldown = blockedActive || backoffActive || this.strikes > 0 || recentRateLimit;
+    if (!recentCooldown && this.limitStaleSec > 0 && this.limit !== null && now - this.limitSetAt >= this.limitStaleSec) {
+      this.limit = null;
+      this.limitAt = 0;
+      this.limitSetAt = 0;
+    }
+    const savedCeiling = number(s.ceiling, NaN);
+    const topBound = this.top();
+    const staleCeiling = !recentCooldown && !recentBrake && this.limitStaleSec > 0 && Number.isFinite(savedCeiling)
+      && savedCeiling < initialCeiling && (this.limit === null || this.limit > savedCeiling);
+    this.ceiling = staleCeiling
+      ? clamp(Math.min(initialCeiling, topBound), this.initial, this.hard)
+      : clamp(number(s.ceiling, initialCeiling), this.initial, this.hard);
+    const legacyCap = clamp(number(saved.cap, this.initial), Math.min(safeLegacyFloor, this.ceiling), this.ceiling);
+    const rawCurrent = number(s.current, legacyCap);
+    const staleLowCurrent = !recentCooldown && !recentBrake && this.limitStaleSec > 0
+      && rawCurrent < this.initial && (lastBrakeAt === 0 ? now - this.lastChange >= this.limitRelaxSec : now - lastBrakeAt >= this.limitRelaxSec);
+    this.current = clamp(staleLowCurrent ? Math.min(this.initial, topBound) : rawCurrent, this.floor, this.ceiling);
     this.classBaselines = new Map();
     if (s.classBaselines && typeof s.classBaselines === 'object' && !Array.isArray(s.classBaselines)) {
       for (const [k, v] of Object.entries(s.classBaselines)) {
@@ -108,6 +158,7 @@ export class AdaptiveRate {
       if (this.since > now) this.since = Math.max(0, this.since - back);
       if (this.lastChange > now) this.lastChange = Math.max(0, this.lastChange - back);
       if (this.limitAt > now) this.limitAt = Math.max(0, this.limitAt - back);
+      if (this.limitSetAt > now) this.limitSetAt = Math.max(0, this.limitSetAt - back);
     }
     this._clock = now;
     return now;
@@ -173,15 +224,16 @@ export class AdaptiveRate {
     }
   }
   latencyExceeded(p95) {
+    const mult = this.latencyMult, add = this.latencyAddMs;
     if (this.classSamples.size === 0) {
-      return Boolean(this.baseline && Number.isFinite(p95) && p95 > Math.max(this.baseline * 1.8, this.baseline + 150));
+      return Boolean(this.baseline && Number.isFinite(p95) && p95 > Math.max(this.baseline * mult, this.baseline + add));
     }
     const singleFallback = this.classSamples.size === 1 && this.classBaselines.size === 0 && this.unclassifiedSamples.length === 0;
     let slow = 0, checked = 0;
     for (const [key, values] of this.classSamples) {
       const base = this.classBaselines.get(key) ?? (singleFallback ? this.baseline : 0);
       if (!values.length || !base) continue;
-      const threshold = Math.max(1.8 * base, base + 150);
+      const threshold = Math.max(mult * base, base + add);
       let over = 0;
       for (const ms of values) if (ms > threshold) over++;
       if (over >= 2 && over * 20 > values.length) return true;
@@ -189,7 +241,7 @@ export class AdaptiveRate {
       checked += values.length;
     }
     if (this.unclassifiedSamples.length && this.baseline) {
-      const threshold = Math.max(1.8 * this.baseline, this.baseline + 150);
+      const threshold = Math.max(mult * this.baseline, this.baseline + add);
       for (const ms of this.unclassifiedSamples) if (ms > threshold) slow++;
       checked += this.unclassifiedSamples.length;
     }
@@ -277,13 +329,24 @@ export class AdaptiveRate {
       } else if (timingReady && this.n >= 20 && m.latency_ms.p95 !== null && m.success_rate >= 0.98) {
         this.learnLatency(m.latency_ms.p95, false);
         this.strikes = 0;
-        // Naučený limit sa uvoľňuje pomaly: +5 % za každé 2 h bez nového limitu.
-        if (this.limit !== null && now - this.limitAt >= 7200) { this.limit = Math.min(this.hard, this.limit * 1.05); this.limitAt = now; }
+        // Naučený limit sa uvoľňuje len pri zdravých oknách bez nového limitu.
+        if (this.limit !== null && now - this.limitAt >= this.limitRelaxSec) {
+          const nextLimit = Math.min(this.hard, this.limit * this.limitRelaxFactor);
+          if (this.limitStaleSec > 0 && nextLimit >= Math.min(this.hard, this.workingCeiling) - 1e-9) {
+            this.limit = null;
+            this.limitAt = 0;
+            this.limitSetAt = 0;
+          } else {
+            this.limit = nextLimit;
+            this.limitAt = now;
+          }
+        }
         const busy = m.utilization >= 0.8 && this.pressure / this.n >= 0.5;
         this.pressureWindows = busy ? this.pressureWindows + 1 : 0;
-        if (busy && now - this.lastChange >= this.windowSec && this.current < Math.min(this.initial, this.top()))
-          this.change(now, Math.min(this.initial, this.up()), this.ceiling, 'healthy_recovery');
-        else if (this.pressureWindows >= 2 && now - this.lastChange >= this.windowSec && this.current < this.top()) {
+        if (busy && now - this.lastChange >= this.windowSec && this.current < Math.min(this.initial, this.top()) - 1e-9) {
+          const next = Math.min(this.initial, this.up());
+          this.change(now, next, Math.max(this.ceiling, next), 'healthy_recovery');
+        } else if (this.pressureWindows >= this.rampWindows && now - this.lastChange >= this.windowSec && this.current < this.top() - 1e-9) {
           const next = this.up();
           this.change(now, next, Math.max(this.ceiling, next), 'freshness_pressure');
         } else this.save();
@@ -291,8 +354,11 @@ export class AdaptiveRate {
       if (!this.paused()) this.reset(now);
     }
   }
-  top() { return this.limit === null ? this.hard : Math.min(this.hard, this.limit); }
-  up() { return Math.min(this.top(), this.current * 1.15, this.current + 0.5); }
+  top() {
+    const cap = Math.min(this.hard, this.workingCeiling);
+    return this.limit === null ? cap : Math.min(cap, this.limit);
+  }
+  up() { return Math.min(this.top(), this.current * this.rampFactor, this.current + this.rampAdd); }
   // Explicitný aplikačný limit zdroja (napr. 429 API_RATE_LIMIT_REACHED): brzda s pauzou podľa Retry-After
   // a naučený strop 90 % tempa, pri ktorom limit prišiel – rast tempa ho potom znovu neprekročí.
   rateLimited(startedAt, kind, retry) {
@@ -312,6 +378,7 @@ export class AdaptiveRate {
     // 0,9: Tipsport 7. 12. – 429 pri 0,76 aj 0,704, čisto 0,661–0,671; 0,8 vracalo tempo ~9 h pod čistú úroveň.
     this.limit = Math.max(this.floor, this.current * 0.9);
     this.limitAt = now;
+    this.limitSetAt = now;
     this.lastWindow = this.stats(now);
     this.brake(now, 'retry_after', r);   // spoločný slovník dôvodov (Inspector iné nezobrazí)
   }
@@ -340,7 +407,7 @@ export class AdaptiveRate {
       this.d.save({...extra, adaptive_rate: {current: this.current, ceiling: this.ceiling, backoff: this.backoff,
         strikes: this.strikes, baseline: this.baseline, adjustments: this.adjustments.slice(), lastChange: this.lastChange,
         ...(classBaselines ? {classBaselines} : {}),
-        ...(this.limit === null ? {} : {limit: this.limit, limitAt: this.limitAt})}});
+        ...(this.limit === null ? {} : {limit: this.limit, limitAt: this.limitAt, limitSetAt: this.limitSetAt})}});
     }
   }
   restrict(startedAt, kind, cap, until) {

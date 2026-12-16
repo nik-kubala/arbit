@@ -112,6 +112,32 @@ const VECTORS_PATH = path.resolve(HERE, '../../surebet/ingestion/fixtures/adapti
     assert.equal(toAdaptiveCfg(st).stake_hard_max_rps, 10);
     // Adaptívny strop štartuje na effektívnom strope (nie initial): učenie smie narásť na obal.
     assert.equal(toAdaptiveCfg(st).stake_adaptive_ceiling_rps, 10);
+    // R20: voliteľné adaptive_rate voľby (window_sec, working_ceiling_rps, ramp_*, limit_*) sa mapujú do toAdaptiveCfg.
+    const tipFile = path.join(tmp, 'tipsport.json');
+    fs.writeFileSync(tipFile, JSON.stringify({
+      schema: CONFIG_SCHEMA,
+      bookmakers: {
+        tipsport: {
+          enabled: true, desired_max_rps: 10, initial_rps: 2, workers: 3,
+          adaptive_rate: {window_sec: 120, working_ceiling_rps: 6, ramp_factor: 1.25, ramp_add: 0.75, ramp_windows: 1,
+            limit_relax_sec: 3600, limit_relax_factor: 1.15, limit_stale_sec: 21600, latency_mult: 2.5, latency_add_ms: 350},
+        },
+      },
+    }));
+    const tp = loadBookmakerConfig({configPath: tipFile}).bookmakers.tipsport;
+    const tpCfg = toAdaptiveCfg(tp);
+    assert.equal(tp.adaptive_window_sec, 120);
+    assert.equal(tp.working_ceiling_rps, 6);
+    assert.equal(tpCfg.tipsport_rate_window_sec, 120);
+    assert.equal(tpCfg.tipsport_working_ceiling_rps, 6);
+    assert.equal(tpCfg.tipsport_ramp_factor, 1.25);
+    assert.equal(tpCfg.tipsport_ramp_add, 0.75);
+    assert.equal(tpCfg.tipsport_ramp_windows, 1);
+    assert.equal(tpCfg.tipsport_limit_relax_sec, 3600);
+    assert.equal(tpCfg.tipsport_limit_relax_factor, 1.15);
+    assert.equal(tpCfg.tipsport_limit_stale_sec, 21600);
+    assert.equal(tpCfg.tipsport_latency_mult, 2.5);
+    assert.equal(tpCfg.tipsport_latency_add_ms, 350);
     // Legacy fallback režim: žiadne produkčné aktivovanie – tempo ostáva legacy 1 rps
     const stLegacy = loadBookmakerConfig({configPath: '', legacyCfg: {stake_rps: 1}}).bookmakers.stake;
     assert.equal(stLegacy.effective_ceiling_rps, 1);

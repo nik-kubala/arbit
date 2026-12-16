@@ -11,6 +11,7 @@ import './test-tipsport-scheduling-order.mjs';
 import './test-tipsport-first-detail.mjs';
 import './test-tipsport-exact.mjs';
 import './test-tipsport-yield.mjs';
+import './test-tipsport-unstick.mjs';
 
 let at = 1000, attempts = 0;
 const markers = [];
