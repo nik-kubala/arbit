@@ -9,11 +9,15 @@ export const PILOT_BOOKS = Object.freeze(["FortunaSK", "NikeSK"]);
 export const DEFAULT_VNC_URL = "vnc://127.0.0.1:5999";
 export const DEFAULT_DAILY_LIMIT = 3;
 export const DEFAULT_MAX_STAKE_EUR = 15;
+export const DEFAULT_KEEPALIVE_INTERVAL_SEC = 1200;
+export const DEFAULT_KEEPALIVE_STAGGER_SEC = 25;
+export const DEFAULT_RELOGIN_COOLDOWN_SEC = 1200;
 
 export const PILOT_ENDPOINTS = Object.freeze({
   status: "/api/pilot/status",
   config: "/api/pilot/config",
   emergencyStop: "/api/pilot/emergency-stop",
+  sessionsKeepalive: "/api/pilot/sessions/keepalive",
   sessionLoginStart: (bookmaker) => `/api/pilot/session/${encodeURIComponent(bookmaker)}/login-start`,
   sessionLoginStop: (bookmaker) => `/api/pilot/session/${encodeURIComponent(bookmaker)}/login-stop`,
   sessionCheck: (bookmaker) => `/api/pilot/session/${encodeURIComponent(bookmaker)}/check`,
@@ -37,8 +41,33 @@ const BLOCKER_LABELS_SK = Object.freeze({
   session_NikeSK_not_logged_in: "Účet NikeSK nie je prihlásený.",
   session_FortunaSK_stale: "Kontrola relácie FortunaSK je zastaraná — klikni na „Skontrolovať“.",
   session_NikeSK_stale: "Kontrola relácie NikeSK je zastaraná — klikni na „Skontrolovať“.",
+  session_FortunaSK_manual_vnc_required: "Účet FortunaSK vyžaduje ručné prihlásenie cez VNC (2FA / zlyhal auto-relogin).",
+  session_NikeSK_manual_vnc_required: "Účet NikeSK vyžaduje ručné prihlásenie cez VNC (2FA / zlyhal auto-relogin).",
+  manual_vnc_required: "Relácia vyžaduje ručné prihlásenie cez VNC.",
   vnc_login_active: "Prebieha VNC prihlásenie — najprv ho dokonči tlačidlom „Hotovo / Skontrolovať“.",
   daily_limit_reached: "Denný limit arbitráží bol vyčerpaný.",
+});
+
+const KEEPALIVE_STATUS_LABELS_SK = Object.freeze({
+  idle: "Keep-alive neaktívny",
+  ok: "Keep-alive OK",
+  deferred_cpu_psi: "Keep-alive odložené (zaťaženie CPU)",
+  deferred_busy: "Keep-alive odložené (prebieha akcia)",
+  logged_out: "Zistené odhlásenie",
+  relogin_ok: "Auto-relogin OK",
+  relogin_failed: "Auto-relogin zlyhal",
+  error: "Chyba keep-alive",
+});
+
+const AUTO_RELOGIN_REASON_LABELS_SK = Object.freeze({
+  ok: "Auto-relogin úspešný",
+  autofill_empty: "Chrome autofill nevyplnil prihlasovacie údaje",
+  challenge_2fa: "Vyžaduje 2FA / SMS overenie",
+  captcha: "Zachytila sa CAPTCHA",
+  waf_blocked: "Blokované ochranou (WAF)",
+  login_failed: "Prihlásenie cez autofill zlyhalo",
+  login_form_not_found: "Prihlasovací formulár sa nenašiel",
+  cooldown_active: "Čaká na uplynutie cooldownu",
 });
 
 const ACTION_LABELS_SK = Object.freeze({
@@ -181,23 +210,79 @@ export function buildScreenshotUrl(attemptId, filename, explicitUrl = null) {
   return PILOT_ENDPOINTS.auditScreenshot(attemptId, filename);
 }
 
-export function formatPilotTimestamp(ts, { seconds = false } = {}) {
-  if (ts == null || ts === "" || typeof ts === "boolean") return "–";
-  let date = null;
+export function parsePilotEpochMs(ts) {
+  if (ts == null || ts === "" || typeof ts === "boolean") return null;
   if (typeof ts === "number" && Number.isFinite(ts) && ts > 0) {
-    date = new Date(ts > 1e12 ? ts : ts * 1000);
-  } else if (typeof ts === "string") {
+    return ts > 1e12 ? ts : ts * 1000;
+  }
+  if (typeof ts === "string") {
     const trimmed = ts.trim();
-    if (!trimmed) return "–";
+    if (!trimmed) return null;
     const asNum = Number(trimmed);
     if (Number.isFinite(asNum) && asNum > 0 && /^\d+(?:\.\d+)?$/.test(trimmed)) {
-      date = new Date(asNum > 1e12 ? asNum : asNum * 1000);
-    } else {
-      const parsed = Date.parse(trimmed);
-      if (Number.isFinite(parsed)) date = new Date(parsed);
+      return asNum > 1e12 ? asNum : asNum * 1000;
     }
+    const parsed = Date.parse(trimmed);
+    if (Number.isFinite(parsed)) return parsed;
   }
-  if (!date || Number.isNaN(date.getTime())) return "–";
+  return null;
+}
+
+export function formatRelativeAgeSk(ts, nowRef = null) {
+  const tsMs = parsePilotEpochMs(ts);
+  if (tsMs === null) return null;
+  const nowMs = parsePilotEpochMs(nowRef) ?? Date.now();
+  const diffSec = Math.max(0, Math.floor((nowMs - tsMs) / 1000));
+  if (diffSec < 60) return "pred chvíľou";
+  if (diffSec < 3600) return `pred ${Math.floor(diffSec / 60)} min`;
+  if (diffSec < 86400) {
+    const hVal = Math.floor(diffSec / 3600);
+    const mVal = Math.floor((diffSec % 3600) / 60);
+    return mVal > 0 ? `pred ${hVal} h ${mVal} min` : `pred ${hVal} h`;
+  }
+  return `pred ${Math.floor(diffSec / 86400)} d`;
+}
+
+export function formatCooldownSk(remainingSec, cooldownUntilTs = null, nowRef = null) {
+  let rem = Number.NaN;
+  if (remainingSec != null && remainingSec !== "" && typeof remainingSec !== "boolean") {
+    const parsed = Number(remainingSec);
+    if (Number.isFinite(parsed)) rem = Math.max(0, Math.ceil(parsed));
+  }
+  const untilMs = parsePilotEpochMs(cooldownUntilTs);
+  if (!Number.isFinite(rem) && untilMs !== null) {
+    const nowMs = parsePilotEpochMs(nowRef) ?? Date.now();
+    rem = Math.max(0, Math.ceil((untilMs - nowMs) / 1000));
+  }
+  if (!Number.isFinite(rem) || rem <= 0) return null;
+  const minsText = rem < 60 ? "cooldown < 1 min" : `cooldown ešte ${Math.ceil(rem / 60)} min`;
+  if (untilMs !== null) {
+    try {
+      const untilHm = new Intl.DateTimeFormat("sk-SK", {
+        timeZone: TZ,
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: false,
+      }).format(new Date(untilMs));
+      return `${minsText} (do ${untilHm})`;
+    } catch { /* fallback bez času */ }
+  }
+  return minsText;
+}
+
+export function formatAutoReloginReasonSk(reason) {
+  if (typeof reason !== "string") return null;
+  const trimmed = reason.trim();
+  if (!trimmed) return null;
+  const key = trimmed.toLowerCase();
+  return AUTO_RELOGIN_REASON_LABELS_SK[key] || trimmed;
+}
+
+export function formatPilotTimestamp(ts, { seconds = false } = {}) {
+  const tsMs = parsePilotEpochMs(ts);
+  if (tsMs === null) return "–";
+  const date = new Date(tsMs);
+  if (Number.isNaN(date.getTime())) return "–";
   try {
     return new Intl.DateTimeFormat("sk-SK", {
       timeZone: TZ,
@@ -366,7 +451,7 @@ export function derivePilotMode(raw) {
   };
 }
 
-export function normalizeSessionEntry(bookmaker, raw) {
+export function normalizeSessionEntry(bookmaker, raw, nowRef = null) {
   const bk = normalizeBookmakerSlug(bookmaker) || String(bookmaker || "");
   const src = raw && typeof raw === "object" ? raw : {};
   const rawStatus = String(src.status || src.session_state || "").trim().toLowerCase();
@@ -411,6 +496,40 @@ export function normalizeSessionEntry(bookmaker, raw) {
   const reason = [src.attention_reason, src.reason]
     .find((v) => typeof v === "string" && v.trim())?.trim() || null;
 
+  const keepaliveStatus = typeof src.keepalive_status === "string" && src.keepalive_status.trim()
+    ? src.keepalive_status.trim().toLowerCase()
+    : "idle";
+  const keepaliveReason = typeof src.keepalive_reason === "string" && src.keepalive_reason.trim()
+    ? src.keepalive_reason.trim()
+    : null;
+  const autoReloginStatus = typeof src.auto_relogin_status === "string" && src.auto_relogin_status.trim()
+    ? src.auto_relogin_status.trim().toLowerCase()
+    : "idle";
+  const autoReloginReason = typeof src.auto_relogin_reason === "string" && src.auto_relogin_reason.trim()
+    ? src.auto_relogin_reason.trim()
+    : null;
+  const lastKeepaliveAt = src.last_keepalive_at ?? null;
+  const autoReloginAttemptedAt = src.auto_relogin_attempted_at ?? null;
+  const autoReloginCooldownUntil = src.auto_relogin_cooldown_until ?? null;
+
+  let autoReloginCooldownRemainingSec = 0;
+  if (
+    src.auto_relogin_cooldown_remaining_sec != null
+    && src.auto_relogin_cooldown_remaining_sec !== ""
+    && typeof src.auto_relogin_cooldown_remaining_sec !== "boolean"
+  ) {
+    const n = Number(src.auto_relogin_cooldown_remaining_sec);
+    if (Number.isFinite(n) && n > 0) autoReloginCooldownRemainingSec = Math.floor(n);
+  } else {
+    const untilMs = parsePilotEpochMs(autoReloginCooldownUntil);
+    if (untilMs !== null) {
+      const nowMs = parsePilotEpochMs(nowRef) ?? Date.now();
+      autoReloginCooldownRemainingSec = Math.max(0, Math.ceil((untilMs - nowMs) / 1000));
+    }
+  }
+  const manualVncRequired = src.manual_vnc_required === true
+    || (!loggedIn && autoReloginStatus === "manual_vnc_required");
+
   return {
     bookmaker: bk,
     state,
@@ -427,6 +546,205 @@ export function normalizeSessionEntry(bookmaker, raw) {
     gateKind: typeof src.gate_kind === "string" && src.gate_kind.trim() ? src.gate_kind.trim() : null,
     vncLoginActive: vncActiveFlag,
     vnc: vncActiveFlag ? resolveVncInfo(src) : null,
+    lastKeepaliveAt,
+    lastKeepaliveAgeText: formatRelativeAgeSk(lastKeepaliveAt, nowRef),
+    lastKeepaliveTimeText: formatPilotTimestamp(lastKeepaliveAt, { seconds: false }),
+    keepaliveStatus,
+    keepaliveReason,
+    autoReloginStatus,
+    autoReloginReason,
+    autoReloginReasonLabelSk: formatAutoReloginReasonSk(autoReloginReason),
+    autoReloginAttemptedAt,
+    autoReloginAgeText: formatRelativeAgeSk(autoReloginAttemptedAt, nowRef),
+    autoReloginCooldownUntil,
+    autoReloginCooldownRemainingSec,
+    cooldownText: formatCooldownSk(autoReloginCooldownRemainingSec, autoReloginCooldownUntil, nowRef),
+    manualVncRequired,
+  };
+}
+
+export function deriveSessionResilienceDisplay(sessionObj, pilotStatus = null) {
+  const sess = sessionObj && typeof sessionObj === "object" ? sessionObj : {};
+  const intervalSec = Number(pilotStatus?.keepaliveIntervalSec);
+  const intervalMin = Number.isFinite(intervalSec) && intervalSec > 0
+    ? Math.max(1, Math.round(intervalSec / 60))
+    : Math.round(DEFAULT_KEEPALIVE_INTERVAL_SEC / 60);
+  const keepaliveEnabled = pilotStatus?.autoKeepaliveEnabled !== false;
+
+  if (sess.manualVncRequired) {
+    const detailParts = [
+      sess.autoReloginReasonLabelSk || formatAutoReloginReasonSk(sess.autoReloginReason),
+      sess.cooldownText,
+    ].filter(Boolean);
+    return {
+      kind: "manual_vnc_required",
+      tone: "bad",
+      urgent: true,
+      icon: "warn",
+      headline: "Vyžaduje VNC (2FA / zlyhal auto-relogin)",
+      detail: detailParts.length ? detailParts.join(" · ") : "Prihlás sa ručne cez VNC tlačidlom Prihlásiť.",
+    };
+  }
+
+  if ((sess.autoReloginStatus === "ok" || sess.keepaliveStatus === "relogin_ok") && sess.loggedIn) {
+    const age = sess.autoReloginAgeText || sess.lastKeepaliveAgeText;
+    return {
+      kind: "relogin_ok",
+      tone: "ok",
+      urgent: false,
+      icon: "shield",
+      headline: age ? `Auto-relogin OK · ${age}` : "Auto-relogin OK",
+      detail: null,
+    };
+  }
+
+  if (sess.autoReloginStatus === "cooldown" || (sess.autoReloginStatus === "failed" && !sess.loggedIn)) {
+    const parts = [
+      sess.autoReloginReasonLabelSk || formatAutoReloginReasonSk(sess.autoReloginReason),
+      sess.cooldownText,
+    ].filter(Boolean);
+    return {
+      kind: sess.autoReloginStatus === "cooldown" ? "cooldown" : "relogin_failed",
+      tone: "warn",
+      urgent: false,
+      icon: "warn",
+      headline: sess.autoReloginStatus === "cooldown" ? "Auto-relogin v cooldowne" : "Auto-relogin zlyhal",
+      detail: parts.length ? parts.join(" · ") : null,
+    };
+  }
+
+  if (sess.keepaliveStatus === "ok") {
+    return {
+      kind: "keepalive_ok",
+      tone: "ok",
+      urgent: false,
+      icon: "check",
+      headline: sess.lastKeepaliveAgeText ? `Keep-alive OK · ${sess.lastKeepaliveAgeText}` : "Keep-alive OK",
+      detail: null,
+    };
+  }
+
+  if (sess.keepaliveStatus === "deferred_cpu_psi" || sess.keepaliveStatus === "deferred_busy") {
+    const base = KEEPALIVE_STATUS_LABELS_SK[sess.keepaliveStatus];
+    return {
+      kind: "deferred",
+      tone: "muted",
+      urgent: false,
+      icon: "clock",
+      headline: sess.lastKeepaliveAgeText ? `${base} · posledný OK ${sess.lastKeepaliveAgeText}` : base,
+      detail: null,
+    };
+  }
+
+  if (
+    sess.keepaliveStatus === "error"
+    || sess.keepaliveStatus === "relogin_failed"
+    || sess.keepaliveStatus === "logged_out"
+  ) {
+    const base = KEEPALIVE_STATUS_LABELS_SK[sess.keepaliveStatus] || "Keep-alive vyžaduje pozornosť";
+    const extra = [
+      sess.keepaliveReason ? formatAutoReloginReasonSk(sess.keepaliveReason) : null,
+      sess.cooldownText,
+    ].filter(Boolean).join(" · ");
+    return {
+      kind: sess.keepaliveStatus,
+      tone: "warn",
+      urgent: false,
+      icon: "warn",
+      headline: extra ? `${base} · ${extra}` : base,
+      detail: null,
+    };
+  }
+
+  if (sess.cooldownText) {
+    return {
+      kind: "cooldown",
+      tone: "warn",
+      urgent: false,
+      icon: "clock",
+      headline: `Auto-relogin · ${sess.cooldownText}`,
+      detail: null,
+    };
+  }
+
+  if (sess.loggedIn) {
+    if (sess.lastKeepaliveAgeText) {
+      return {
+        kind: "keepalive_ok",
+        tone: "ok",
+        urgent: false,
+        icon: "check",
+        headline: `Keep-alive OK · ${sess.lastKeepaliveAgeText}`,
+        detail: null,
+      };
+    }
+    return {
+      kind: keepaliveEnabled ? "idle_active" : "idle_off",
+      tone: "muted",
+      urgent: false,
+      icon: "clock",
+      headline: keepaliveEnabled ? `Keep-alive aktívny · každých ${intervalMin} min` : "Keep-alive vypnutý",
+      detail: null,
+    };
+  }
+
+  return {
+    kind: keepaliveEnabled ? "idle_out" : "idle_off",
+    tone: "muted",
+    urgent: false,
+    icon: "clock",
+    headline: keepaliveEnabled ? "Keep-alive neaktívny" : "Keep-alive vypnutý",
+    detail: null,
+  };
+}
+
+export function buildKeepaliveFeedback(payload, targetBookmaker = null) {
+  const resultsObj = payload?.results && typeof payload.results === "object" ? payload.results : {};
+  const entries = Object.entries(resultsObj)
+    .map(([key, val]) => {
+      const slug = normalizeBookmakerSlug(val?.bookmaker || key) || key;
+      return { slug, ...(val && typeof val === "object" ? val : {}) };
+    });
+
+  const vncBooks = entries.filter((r) => r.manual_vnc_required === true).map((r) => r.slug);
+  if (vncBooks.length) {
+    return {
+      tone: "bad",
+      text: `Vyžaduje ručné VNC prihlásenie (${vncBooks.join(", ")}) — 2FA / CAPTCHA alebo zlyhal auto-relogin.`,
+    };
+  }
+  const reloggedBooks = entries
+    .filter((r) => r.relogin_attempted === true && (r.logged_in === true || r.outcome === "relogin_ok"))
+    .map((r) => r.slug);
+  if (reloggedBooks.length) {
+    return {
+      tone: "ok",
+      text: `Auto-relogin cez Chrome autofill úspešný (${reloggedBooks.join(", ")}).`,
+    };
+  }
+  const deferredBooks = entries
+    .filter((r) => r.outcome === "deferred_cpu_psi" || r.outcome === "deferred_busy")
+    .map((r) => r.slug);
+  if (deferredBooks.length) {
+    return {
+      tone: "info",
+      text: `Keep-alive odložený pre ${deferredBooks.join(", ")} (zaťaženie CPU alebo aktívna akcia).`,
+    };
+  }
+  const warnBooks = entries
+    .filter((r) => r.outcome === "logged_out" || r.outcome === "relogin_failed" || r.outcome === "error")
+    .map((r) => r.slug);
+  if (warnBooks.length) {
+    return {
+      tone: "warn",
+      text: `Keep-alive dokončený — skontroluj prihlásenie pre ${warnBooks.join(", ")}.`,
+    };
+  }
+  return {
+    tone: "ok",
+    text: targetBookmaker
+      ? `Keep-alive pre ${targetBookmaker} je OK.`
+      : "Keep-alive relácií dokončený (FortunaSK, NikeSK).",
   };
 }
 
@@ -448,9 +766,10 @@ export function normalizePilotStatus(raw) {
     }
   }
 
+  const nowRef = data.now ?? data.updated_at ?? null;
   const sessions = {};
   for (const bk of PILOT_BOOKS) {
-    sessions[bk] = normalizeSessionEntry(bk, byBook[bk]);
+    sessions[bk] = normalizeSessionEntry(bk, byBook[bk], nowRef);
   }
 
   const todayCountRaw = Number(data.today_count ?? data.daily_count ?? data.executions_today ?? 0);
@@ -465,6 +784,22 @@ export function normalizePilotStatus(raw) {
   const allowUnverified = Boolean(
     data.allow_unverified_pilot ?? data.allow_unverified ?? data.allow_unverified_fn ?? false,
   );
+  const autoKeepaliveEnabled = data.auto_keepalive_enabled !== undefined
+    ? Boolean(data.auto_keepalive_enabled)
+    : true;
+  const autoReloginEnabled = Boolean(data.auto_relogin_enabled ?? false);
+  const keepaliveIntervalRaw = Number(data.keepalive_interval_sec);
+  const keepaliveIntervalSec = Number.isFinite(keepaliveIntervalRaw) && keepaliveIntervalRaw >= 300 && keepaliveIntervalRaw <= 3600
+    ? Math.round(keepaliveIntervalRaw)
+    : DEFAULT_KEEPALIVE_INTERVAL_SEC;
+  const keepaliveStaggerRaw = Number(data.keepalive_stagger_sec);
+  const keepaliveStaggerSec = Number.isFinite(keepaliveStaggerRaw) && keepaliveStaggerRaw >= 0
+    ? Math.round(keepaliveStaggerRaw)
+    : DEFAULT_KEEPALIVE_STAGGER_SEC;
+  const reloginCooldownRaw = Number(data.relogin_cooldown_sec);
+  const reloginCooldownSec = Number.isFinite(reloginCooldownRaw) && reloginCooldownRaw >= 0
+    ? Math.round(reloginCooldownRaw)
+    : DEFAULT_RELOGIN_COOLDOWN_SEC;
   const masterEnvLiveAllowed = data.master_env_live_allowed === true;
   const canEnableLive = typeof data.can_enable_live === "boolean" ? data.can_enable_live : null;
   const enableLiveBlockers = Array.isArray(data.enable_live_blockers)
@@ -514,6 +849,11 @@ export function normalizePilotStatus(raw) {
     dailyLimit,
     maxStakeEur,
     allowUnverified,
+    autoKeepaliveEnabled,
+    autoReloginEnabled,
+    keepaliveIntervalSec,
+    keepaliveStaggerSec,
+    reloginCooldownSec,
     masterEnvLiveAllowed,
     execBrokerConfigured: data.exec_broker_configured === true,
     execBrokerOk: data.exec_broker_ok === true,
@@ -544,6 +884,7 @@ export function evaluateLiveToggleGate(statusModel) {
   if (statusModel.mode?.isHalted) addBlocker("halted");
   if (statusModel.masterEnvLiveAllowed !== true) addBlocker("master_env_disabled");
   for (const bk of PILOT_BOOKS) {
+    if (statusModel.sessions?.[bk]?.manualVncRequired) addBlocker(`session_${bk}_manual_vnc_required`);
     if (!statusModel.sessions?.[bk]?.loggedIn) addBlocker(`session_${bk}_not_logged_in`);
     if (statusModel.sessions?.[bk]?.sessionStale) addBlocker(`session_${bk}_stale`);
     if (statusModel.sessions?.[bk]?.vncLoginActive) addBlocker("vnc_login_active");
@@ -552,6 +893,7 @@ export function evaluateLiveToggleGate(statusModel) {
   for (const b of statusModel.enableLiveBlockers || []) addBlocker(b);
 
   if (blockers.length > 0 || statusModel.canEnableLive === false) {
+    const manualVncBooks = PILOT_BOOKS.filter((bk) => blockers.includes(`session_${bk}_manual_vnc_required`));
     const missingBooks = PILOT_BOOKS.filter((bk) => blockers.includes(`session_${bk}_not_logged_in`));
     const staleBooks = PILOT_BOOKS.filter((bk) => blockers.includes(`session_${bk}_stale`));
     let reasonSk = "";
@@ -561,6 +903,10 @@ export function evaluateLiveToggleGate(statusModel) {
       reasonSk = BLOCKER_LABELS_SK.master_env_disabled;
     } else if (blockers.includes("vnc_login_active")) {
       reasonSk = BLOCKER_LABELS_SK.vnc_login_active;
+    } else if (manualVncBooks.length === 2) {
+      reasonSk = "Účty FortunaSK a NikeSK vyžadujú ručné prihlásenie cez VNC (2FA / zlyhal auto-relogin).";
+    } else if (manualVncBooks.length === 1) {
+      reasonSk = BLOCKER_LABELS_SK[`session_${manualVncBooks[0]}_manual_vnc_required`];
     } else if (missingBooks.length === 2) {
       reasonSk = "Najprv prihlás oba účty (FortunaSK a NikeSK).";
     } else if (missingBooks.length === 1) {
@@ -765,6 +1111,7 @@ export function createPilotController({
   const copiedTimers = {};
   const copiedFlag = {};
   let unverifiedTipOpen = false;
+  let autoReloginTipOpen = false;
 
   // Modály & Lightbox
   let confirmModal = null; // { kind: "live-on"|"logout", bookmaker?, title, summary, note, confirmLabel, confirmCls }
@@ -896,6 +1243,7 @@ export function createPilotController({
     for (const k of Object.keys(vncActive)) delete vncActive[k];
     clearCopiedTimers();
     unverifiedTipOpen = false;
+    autoReloginTipOpen = false;
     confirmModal = null;
     detailModal = null;
     lightbox = null;
@@ -1380,6 +1728,63 @@ export function createPilotController({
     );
   }
 
+  async function toggleAutoKeepalive(nextVal) {
+    await updatePilotConfig(
+      { auto_keepalive_enabled: Boolean(nextVal) },
+      nextVal
+        ? "Automatické udržiavanie relácií (keep-alive) bolo zapnuté."
+        : "Automatické udržiavanie relácií (keep-alive) bolo vypnuté.",
+      "auto-keepalive",
+    );
+  }
+
+  async function toggleAutoRelogin(nextVal) {
+    await updatePilotConfig(
+      { auto_relogin_enabled: Boolean(nextVal) },
+      nextVal
+        ? "Auto-relogin (Chrome autofill) bol zapnutý — max 1 pokus pri odhlásení, bez ukladania hesiel."
+        : "Auto-relogin (Chrome autofill) bol vypnutý.",
+      "auto-relogin",
+    );
+  }
+
+  async function triggerSessionsKeepalive(bookmaker = null) {
+    const bk = bookmaker ? normalizeBookmakerSlug(bookmaker) : null;
+    if ((bookmaker && !bk) || !isUnlocked() || busyAction) return;
+    const localGen = gen;
+    const reqEpoch = ++statusEpoch;
+    abortPendingStatusRefresh();
+    const actionKey = bk ? `keepalive:${bk}` : "sessions-keepalive";
+    busyAction = actionKey;
+    feedback = null;
+    notify();
+    try {
+      const body = bk ? { bookmaker: bk } : {};
+      const data = await pilotRequest("POST", PILOT_ENDPOINTS.sessionsKeepalive, { body });
+      if (localGen !== gen || reqEpoch !== statusEpoch || !isUnlocked()) return;
+      if (!applyStatusPayload(data)) {
+        await refreshStatus({ silent: true, expectedEpoch: reqEpoch });
+      }
+      if (localGen !== gen || reqEpoch !== statusEpoch || !isUnlocked()) return;
+      feedback = buildKeepaliveFeedback(data, bk);
+    } catch (err) {
+      if (localGen !== gen || reqEpoch !== statusEpoch || err?.aborted || err?.stale || err?.locked || err?.status === 401 || err?.status === 403) return;
+      const errCode = err?.data?.error;
+      if (err?.status === 409 && errCode === "execution_in_progress") {
+        feedback = { tone: "warn", text: "Prebieha pokus mikro-pilota — keep-alive relácií bol odložený." };
+      } else if (err?.status === 409 && errCode === "vnc_session_active") {
+        feedback = { tone: "warn", text: "Prebieha VNC prihlásenie — najprv ho dokonči alebo zruš." };
+      } else {
+        feedback = { tone: "bad", text: `Obnovenie relácií zlyhalo: ${err?.message || "chyba"}` };
+      }
+    } finally {
+      if (localGen === gen && isUnlocked()) {
+        if (busyAction === actionKey) busyAction = null;
+        if (reqEpoch === statusEpoch) notify();
+      }
+    }
+  }
+
   // ---------------------------------------------------------------------------------------------- Forensic Debug Viewer + autentifikované PNG snímky
 
   function renderThumbFrameContent(entry, shot) {
@@ -1808,16 +2213,49 @@ export function createPilotController({
   function renderSessionCard(bk) {
     const sess = status?.sessions?.[bk] || normalizeSessionEntry(bk, null);
     const activeVnc = vncActive[bk] || (sess.vncLoginActive ? (sess.vnc || resolveVncInfo(null)) : null);
-    const isBusy = busyAction === `session:${bk}` || busyAction === "emergency-stop";
-    const cardTone = (sess.state === "needs_attention" || sess.sessionStale)
-      ? "is-warn"
-      : sess.state === "logged_in" ? "is-ok" : "";
+    const isBusy = busyAction === `session:${bk}` || busyAction === "sessions-keepalive" || busyAction === `keepalive:${bk}` || busyAction === "emergency-stop";
+    const resilience = deriveSessionResilienceDisplay(sess, status);
+    const cardTone = (sess.manualVncRequired && !activeVnc)
+      ? "is-bad"
+      : (sess.state === "needs_attention" || sess.sessionStale)
+        ? "is-warn"
+        : sess.state === "logged_in" ? "is-ok" : "";
+    const hideDuplicateReason = Boolean(
+      sess.manualVncRequired
+      && sess.reason
+      && (
+        sess.reason.toLowerCase() === "manual_vnc_required"
+        || (sess.autoReloginReason && sess.reason.toLowerCase() === sess.autoReloginReason.toLowerCase())
+      ),
+    );
+
+    const resilienceNode = resilience.urgent && !activeVnc
+      ? h("div", {
+        class: "p-pl-resilience-alert",
+        role: "alert",
+        "data-session-resilience": resilience.kind,
+        "data-manual-vnc-alert": "true",
+      },
+        ico("warn", { size: 15 }),
+        h("div", { class: "p-pl-resilience-alert-copy" },
+          h("strong", resilience.headline),
+          resilience.detail ? h("span", resilience.detail) : null))
+      : h("div", {
+        class: `p-pl-resilience-line ${resilience.tone ? `is-${resilience.tone}` : ""}`.trim(),
+        "data-session-resilience": resilience.kind,
+      },
+        ico(resilience.icon || "clock", { size: 13 }),
+        h("span", resilience.headline),
+        resilience.detail ? h("span", { class: "p-pl-resilience-detail" }, `· ${resilience.detail}`) : null);
 
     return h("article", {
       class: `p-pl-session-card ${cardTone}`.trim(),
       "data-pilot-session": bk,
       "data-session-status": sess.state,
       "data-session-stale": sess.sessionStale ? "true" : "false",
+      "data-manual-vnc-required": sess.manualVncRequired ? "true" : "false",
+      "data-keepalive-status": sess.keepaliveStatus,
+      "data-auto-relogin-status": sess.autoReloginStatus,
     },
       h("div", { class: "p-pl-session-top" },
         h("div", { class: "p-pl-session-brand" },
@@ -1827,6 +2265,9 @@ export function createPilotController({
           h("span", { class: `pill ${sess.pillTone}`, "data-session-label": sess.labelSk },
             h("span", { class: `dot ${sess.dotTone}` }),
             sess.labelSk),
+          sess.manualVncRequired && !activeVnc
+            ? h("span", { class: "pill bad", "data-session-vnc-required-badge": "true" }, "Vyžaduje VNC")
+            : null,
           sess.sessionStale
             ? h("span", { class: "pill warn", "data-session-stale-badge": "true" }, "Zastaraná kontrola")
             : null)),
@@ -1837,13 +2278,14 @@ export function createPilotController({
         h("div", { class: "p-pl-meta-cell" },
           h("span", { class: "p-pl-meta-lbl" }, "Zostatok účtu"),
           h("span", { class: "p-pl-meta-val num", "data-session-balance": "true" }, sess.balanceText))),
+      resilienceNode,
       sess.sessionStale
         ? h("div", { class: "p-pl-session-reason", "data-session-stale-hint": "true" },
           (status?.liveEnabled || status?.dryRun)
             ? "Kontrola relácie je staršia — pri pokuse sa automaticky obnoví, alebo klikni na „Skontrolovať“."
             : "Kontrola relácie je zastaraná — over ju tlačidlom „Skontrolovať“.")
         : null,
-      sess.reason
+      sess.reason && !hideDuplicateReason
         ? h("div", { class: "p-pl-session-reason" }, sess.reason)
         : null,
       h("div", { class: "p-pl-session-actions" },
@@ -2049,6 +2491,77 @@ export function createPilotController({
             hidden: !unverifiedTipOpen,
           }, unverifiedTooltipText))));
 
+    const keepaliveIntervalMin = Math.max(1, Math.round(st.keepaliveIntervalSec / 60));
+    const reloginCooldownMin = Math.max(1, Math.round(st.reloginCooldownSec / 60));
+    const autoReloginTipId = "p-pl-auto-relogin-tip";
+    const autoReloginTooltipText = `Pri zistení odhlásenia skúsi najviac 1 pokus o prihlásenie cez natívny Chrome autofill v izolovanom profile. Žiadne heslá sa nečítajú ani neukladajú. Pri 2FA, CAPTCHA alebo zlyhaní sa okamžite zastaví, zapne ${reloginCooldownMin} min cooldown a odošle upozornenie na ručné prihlásenie cez VNC.`;
+
+    const keepaliveCheckbox = h("input", {
+      type: "checkbox",
+      id: "p-pl-auto-keepalive",
+      "data-pilot-control": "auto-keepalive",
+      checked: st.autoKeepaliveEnabled,
+      disabled: Boolean(busyAction) || !status,
+      onchange: (e) => toggleAutoKeepalive(Boolean(e.target.checked)),
+    });
+    keepaliveCheckbox.checked = Boolean(st.autoKeepaliveEnabled);
+
+    const autoReloginCheckbox = h("input", {
+      type: "checkbox",
+      id: "p-pl-auto-relogin",
+      "data-pilot-control": "auto-relogin",
+      checked: st.autoReloginEnabled,
+      disabled: Boolean(busyAction) || !status,
+      "aria-describedby": autoReloginTipId,
+      onchange: (e) => toggleAutoRelogin(Boolean(e.target.checked)),
+    });
+    autoReloginCheckbox.checked = Boolean(st.autoReloginEnabled);
+
+    const anyVncActive = Boolean(st.vncActiveBookmaker) || Object.keys(vncActive).length > 0;
+    const keepaliveRunning = busyAction === "sessions-keepalive" || String(busyAction || "").startsWith("keepalive:");
+    const resilienceBar = h("div", { class: "p-pl-resilience-bar", "data-pilot-resilience-bar": "true" },
+      h("div", { class: "p-pl-resilience-row" },
+        h("div", { class: "p-pl-resilience-toggles" },
+          h("div", { class: "p-pl-resilience-item" },
+            h("label", {
+              class: "p-pl-check-label",
+              title: `Pravidelne udržiava prihlásené relácie FortunaSK a NikeSK nažive (každých ${keepaliveIntervalMin} min, sériovo bez prekryvu).`,
+            },
+              keepaliveCheckbox,
+              h("span", "Automatické udržiavanie relácií")),
+            h("span", { class: "p-pl-interval-tag", "data-keepalive-interval": String(st.keepaliveIntervalSec) },
+              `každých ${keepaliveIntervalMin} min`)),
+          h("div", { class: "p-pl-resilience-item" },
+            h("label", { class: "p-pl-check-label", title: autoReloginTooltipText },
+              autoReloginCheckbox,
+              h("span", "Auto-relogin (Chrome autofill)")),
+            h("button", {
+              type: "button",
+              id: "p-pl-auto-relogin-tip-btn",
+              class: "p-pl-info-btn",
+              "aria-label": "Vysvetlenie voľby Auto-relogin (Chrome autofill)",
+              "aria-expanded": String(autoReloginTipOpen),
+              "aria-controls": autoReloginTipId,
+              title: autoReloginTooltipText,
+              onclick: () => { autoReloginTipOpen = !autoReloginTipOpen; notify(); },
+            }, ico("info", { size: 14 })))),
+        h("button", {
+          type: "button",
+          class: "btn sm ghost",
+          "data-pilot-action": "sessions-keepalive",
+          disabled: Boolean(busyAction) || !status || anyVncActive,
+          title: "Spustiť okamžitú kontrolu a keep-alive pre FortunaSK a NikeSK",
+          onclick: () => triggerSessionsKeepalive(),
+        },
+          ico("refresh", { size: 15 }),
+          h("span", keepaliveRunning ? "Obnovujem relácie…" : "Obnoviť relácie"))),
+      h("div", {
+        id: autoReloginTipId,
+        class: "p-pl-tip-note",
+        role: "tooltip",
+        hidden: !autoReloginTipOpen,
+      }, autoReloginTooltipText));
+
     const sessionsGrid = h("div", { class: "p-pl-sessions-grid" },
       ...PILOT_BOOKS.map((bk) => renderSessionCard(bk)));
 
@@ -2134,6 +2647,7 @@ export function createPilotController({
           }, ico("x", { size: 14 })))
         : null,
       controlStrip,
+      resilienceBar,
       sessionsGrid,
       auditsBlock);
   }

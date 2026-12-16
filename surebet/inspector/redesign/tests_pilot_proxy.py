@@ -256,6 +256,31 @@ class PilotProxyTests(unittest.TestCase):
                 if self.path == "/api/pilot/emergency-stop":
                     return self._send_json(200, {"ok": True, "halted": True, "received": payload})
 
+                if self.path == "/api/pilot/sessions/keepalive":
+                    if state.get("vnc_active"):
+                        return self._send_json(409, {"error": "vnc_session_active"})
+                    if state.get("execution_active"):
+                        return self._send_json(409, {"error": "execution_in_progress"})
+                    bk = payload.get("bookmaker")
+                    books = [bk] if bk else ["FortunaSK", "NikeSK"]
+                    results = {
+                        b: {
+                            "bookmaker": b,
+                            "outcome": "ok",
+                            "logged_in": True,
+                            "relogin_attempted": False,
+                            "manual_vnc_required": False,
+                            "detail": "ok",
+                        }
+                        for b in books
+                    }
+                    return self._send_json(200, {
+                        "ok": True,
+                        "action": "keepalive",
+                        "results": results,
+                        "received": payload,
+                    })
+
                 if self.path.startswith("/api/pilot/session/"):
                     parts = self.path.split("/")
                     bookmaker, action = parts[4], parts[5]
@@ -291,6 +316,7 @@ class PilotProxyTests(unittest.TestCase):
             ("GET", "/api/pilot/audits/att_20261216_01/screenshot/0001_submit_click_marked.png"),
             ("POST", "/api/pilot/config"),
             ("POST", "/api/pilot/emergency-stop"),
+            ("POST", "/api/pilot/sessions/keepalive"),
             ("POST", "/api/pilot/session/FortunaSK/login-start"),
         ):
             code, _, raw = self._req(
@@ -403,6 +429,9 @@ class PilotProxyTests(unittest.TestCase):
                 ("GET", "/api/pilot/audits/att_20261216_01/screenshot/../../../etc/passwd", None),
                 ("POST", "/api/pilot/config", b"{}"),
                 ("POST", "/api/pilot/config?bad=1", b"{not-json"),
+                ("POST", "/api/pilot/sessions/keepalive", b"{}"),
+                ("POST", "/api/pilot/sessions/keepalive?bad=1", b"{not-json"),
+                ("POST", "/api/pilot/sessions/keepalive", b'{"x":"' + b"a" * (PILOT_MAX_POST + 64) + b'"}'),
                 ("POST", "/api/pilot/unknown", b"{not-json"),
                 ("POST", "/api/pilot/config", b'{"x":"' + b"a" * (PILOT_MAX_POST + 64) + b'"}'),
             ):
@@ -558,6 +587,10 @@ class PilotProxyTests(unittest.TestCase):
             self._req(pt_srv.server_port, "GET", "/api/pilot/unknown", headers={"Authorization": VALID_AUTH})[0],
             403,
         )
+        self.assertEqual(
+            self._req(pt_srv.server_port, "GET", "/api/pilot/sessions/keepalive", headers={"Authorization": VALID_AUTH})[0],
+            403,
+        )
         self.assertEqual(len(state["seen"]), before_bad_q)
 
         # 5) GET /api/pilot/audits/{attempt_id} 200 + 404 passthrough
@@ -606,6 +639,58 @@ class PilotProxyTests(unittest.TestCase):
         self.assertEqual(state["seen"][-1]["body"], b"{}")
         self.assertEqual(state["seen"][-1]["cl"], "2")
 
+        # POST /api/pilot/sessions/keepalive (bodyless, {}, aj pre 1 stávkovku) + 60s timeout + R22 config polia
+        code, hdrs, raw = self._req(
+            pt_srv.server_port,
+            "POST",
+            "/api/pilot/sessions/keepalive",
+            body=None,
+            headers=post_hdrs,
+        )
+        self.assertEqual(code, 200)
+        self._assert_security_headers(hdrs)
+        ka_data = json.loads(raw)
+        self.assertEqual((ka_data["ok"], ka_data["action"], ka_data["received"]), (True, "keepalive", {}))
+        self.assertEqual(sorted(ka_data["results"].keys()), ["FortunaSK", "NikeSK"])
+        ka_seen = state["seen"][-1]
+        self.assertEqual(ka_seen["host"], [up_netloc])
+        self.assertEqual(ka_seen["origin"], [up_origin])
+        self.assertEqual(ka_seen["auth"], [VALID_AUTH])
+        self.assertIsNone(ka_seen["cookie"])
+        self.assertEqual(ka_seen["forwarded"], [])
+
+        orig_pilot_json = pt_app.upstream.pilot_json
+        seen_timeouts: list[float] = []
+
+        def _spy_pilot_json(*args, **kwargs):
+            seen_timeouts.append(kwargs.get("timeout"))
+            return orig_pilot_json(*args, **kwargs)
+
+        with mock.patch.object(pt_app.upstream, "pilot_json", side_effect=_spy_pilot_json):
+            code, _, raw = self._req(
+                pt_srv.server_port,
+                "POST",
+                "/api/pilot/sessions/keepalive",
+                body=b'{"bookmaker":"NikeSK"}',
+                headers={"Origin": pt_origin, "Authorization": VALID_AUTH},
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(list(json.loads(raw)["results"].keys()), ["NikeSK"])
+            self.assertEqual(seen_timeouts, [60.0])
+
+        code, _, raw = self._req(
+            pt_srv.server_port,
+            "POST",
+            "/api/pilot/config",
+            body=b'{"auto_keepalive_enabled":true,"auto_relogin_enabled":false,"keepalive_interval_sec":1200}',
+            headers={"Origin": pt_origin, "Authorization": VALID_AUTH},
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(
+            json.loads(raw)["received"],
+            {"auto_keepalive_enabled": True, "auto_relogin_enabled": False, "keepalive_interval_sec": 1200},
+        )
+
         for bk in ("FortunaSK", "NikeSK"):
             for action in ("login-start", "login-stop", "check", "logout"):
                 code, _, raw = self._req(
@@ -641,6 +726,29 @@ class PilotProxyTests(unittest.TestCase):
         )
         self.assertEqual(code, 409)
         self.assertEqual(json.loads(raw), {"error": "vnc_session_active"})
+
+        code, _, raw = self._req(
+            pt_srv.server_port,
+            "POST",
+            "/api/pilot/sessions/keepalive",
+            body=b"{}",
+            headers={"Origin": pt_origin, "Authorization": VALID_AUTH},
+        )
+        self.assertEqual(code, 409)
+        self.assertEqual(json.loads(raw), {"error": "vnc_session_active"})
+
+        state["vnc_active"] = False
+        state["execution_active"] = True
+        code, _, raw = self._req(
+            pt_srv.server_port,
+            "POST",
+            "/api/pilot/sessions/keepalive",
+            body=b"{}",
+            headers={"Origin": pt_origin, "Authorization": VALID_AUTH},
+        )
+        self.assertEqual(code, 409)
+        self.assertEqual(json.loads(raw), {"error": "execution_in_progress"})
+        state["execution_active"] = False
 
         for st, err in (
             (409, "pilot_halted"),
@@ -720,6 +828,26 @@ class PilotProxyTests(unittest.TestCase):
                 pt_srv.server_port,
                 "POST",
                 "/api/pilot/session/FortunaSK/unknown-action",
+                body=b"{}",
+                headers={"Origin": pt_origin, "Authorization": VALID_AUTH},
+            )[0],
+            403,
+        )
+        self.assertEqual(
+            self._req(
+                pt_srv.server_port,
+                "POST",
+                "/api/pilot/sessions/keepalive?bad=1",
+                body=b"{}",
+                headers={"Origin": pt_origin, "Authorization": VALID_AUTH},
+            )[0],
+            400,
+        )
+        self.assertEqual(
+            self._req(
+                pt_srv.server_port,
+                "POST",
+                "/api/pilot/sessions/unknown",
                 body=b"{}",
                 headers={"Origin": pt_origin, "Authorization": VALID_AUTH},
             )[0],
