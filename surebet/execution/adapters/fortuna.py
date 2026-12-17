@@ -62,18 +62,23 @@ _CLOSE = (f':is({_MODAL}) button[type="button"]:is([aria-label="Zavrieť" i], '
 _BLOCKER_CLOSE = r"""(button, [scope, selector, x, y]) => {
     const modal = button.closest(scope);
     const hit = document.elementFromPoint(x, y);
-    if (!button.isConnected || !button.matches(selector) || !modal || !hit ||
-        hit.closest(scope) !== modal || button.form || button.disabled ||
-        button.closest('a, #login-modal, [inert], [aria-hidden=true], [aria-disabled=true], [data-harness-trap], [data-unsafe-action]') ||
-        modal.getRootNode() !== document || modal.shadowRoot || modal.localName.includes('-') ||
-        modal.querySelector('iframe, input, textarea, form, [data-sitekey], #login-modal') ||
-        [...modal.querySelectorAll('*')].some(n => n.shadowRoot || n.localName.includes('-')) ||
-        /prihlás|prihlas|relácia vypršala|overovací|login|sign in|session expired|\b(sms|otp|2fa|captcha)\b/i.test(modal.innerText))
-        return false;
+    if (!button.isConnected || !button.matches(selector) || !modal || !hit) return 'unverified';
+    if (hit.closest(scope) !== modal) return 'same_blocker_false';
+    if (button.form || button.disabled ||
+        button.closest('a, #login-modal, [inert], [aria-hidden=true], [aria-disabled=true], [data-harness-trap], [data-unsafe-action]'))
+        return 'unsafe_button';
+    if (modal.getRootNode() !== document || modal.shadowRoot || modal.localName.includes('-'))
+        return 'shadow_or_custom_el';
+    if (modal.querySelector('iframe, input, textarea, form, [data-sitekey], #login-modal'))
+        return 'embedded_form_or_auth';
+    if ([...modal.querySelectorAll('*')].some(n => n.shadowRoot || n.localName.includes('-')))
+        return 'shadow_or_custom_el';
+    if (/prihlás|prihlas|relácia vypršala|overovací|login|sign in|session expired|\b(sms|otp|2fa|captcha)\b/i.test(modal.innerText))
+        return 'embedded_form_or_auth';
     for (let n = button; n; n = n.parentElement)
-        if (Number(getComputedStyle(n).opacity) === 0) return false;
+        if (Number(getComputedStyle(n).opacity) === 0) return 'invisible';
     return /^(×|x|zavrieť|close)?$/i.test(button.innerText.trim()) &&
-        (!button.title || /^(zavrieť|close)$/i.test(button.title.trim()));
+        (!button.title || /^(zavrieť|close)$/i.test(button.title.trim())) ? true : 'button_text_or_title';
 }"""
 
 
@@ -101,12 +106,28 @@ def _with_dismiss_context(method, state):
     return wrapped
 
 
+def _close_allowed(result, meta):
+    # Only literal true authorizes a close. Never copy arbitrary renderer data to the audit.
+    if result is True:
+        meta["same_blocker"] = True
+        return True
+    if result in ("unsafe_button", "shadow_or_custom_el", "embedded_form_or_auth", "invisible", "button_text_or_title"):
+        meta.update(same_blocker=True, dismiss_veto=result)
+    elif result == "same_blocker_false":
+        meta.update(same_blocker=False, dismiss_veto="same_blocker_false")
+    else:
+        meta.pop("same_blocker", None)
+        meta["dismiss_veto"] = "unverified"
+    return False
+
+
 class _CloseHandle:
     """Use the shared Playwright guard on one ElementHandle, not a re-resolving nth locator."""
 
-    def __init__(self, handle, args):
+    def __init__(self, handle, args, meta):
         self.handle = handle
         self.args = args
+        self.meta = meta
 
     def __getattr__(self, key):
         return getattr(self.handle, key)
@@ -119,19 +140,21 @@ class _CloseHandle:
 
     def evaluate(self, script, arg, *, timeout):
         # The driver rechecks after hover; also recheck the meaning of this very button.
-        if not self.handle.evaluate(_BLOCKER_CLOSE, self.args):
+        if not _close_allowed(self.handle.evaluate(_BLOCKER_CLOSE, self.args), self.meta):
             return {"ok": False, "reason": "close_changed"}
         return self.handle.evaluate(script, arg)
 
 
 class _CdpClose(ActiveCdpElement):
-    def __init__(self, button, args):
+    def __init__(self, button, args, meta):
         super().__init__(button._driver, button._node_id)
         self.args = args
+        self.meta = meta
 
     def safe(self):
-        return self._call_on_remote(
-            f"function(args) {{return ({_BLOCKER_CLOSE})(this, args);}}", [{"value": self.args}]) is True
+        result = self._call_on_remote(
+            f"function(args) {{return ({_BLOCKER_CLOSE})(this, args);}}", [{"value": self.args}])
+        return _close_allowed(result, self.meta)
 
     def _hit_result(self, cx, cy):
         if not self.safe():
@@ -438,6 +461,17 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
     def _default_selector_map(self) -> ActiveSelectorMap:
         return FORTUNA_ACTIVE_SELECTORS
 
+    def _occlusion_meta(self, *, selector, exc=None):
+        meta = super()._occlusion_meta(selector=selector, exc=exc)
+        error = exc if exc is not None else getattr(self, "_last_hit_error", None)
+        evidence = getattr(error, "_fortuna_dismiss", None)
+        if evidence:
+            meta.update(evidence)
+        elif meta.get("hit_reason") == "occluded" and selector == self._selectors.betslip_clear_button[0]:
+            meta.update(dismiss_target="remove", dismiss_phase="remove", close_count="unknown",
+                        dismiss_veto="not_attempted")
+        return meta
+
     def _prepare_click_target(self, el: BrowserElement) -> tuple[Optional[tuple[int, int]], Optional[str]]:
         # This adapter must not activate on an older, coordinate-only browser driver.
         if isinstance(el, (ActiveCdpElement, PlaywrightElement)) and not callable(getattr(el, "assert_hit_target", None)):
@@ -446,29 +480,45 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
         blocked = getattr(self, "_last_hit_error", None)
         if not err or getattr(blocked, "reason", None) != "occluded":
             return xy, err
+        meta = dict(dismiss_target="other", dismiss_phase="lookup", close_count="unknown", dismiss_veto="not_eligible")
+        blocked._fortuna_dismiss = meta
         try:
-            if not self._dismiss_blocker(el, blocked):
+            if not self._dismiss_blocker(el, blocked, meta):
                 self._last_hit_error = blocked
                 return xy, err
             return super()._prepare_click_target(el)
         except _GUARD_ERRORS as exc:
-            self._last_hit_error = exc if isinstance(exc, type(blocked)) else type(blocked)(
-                "Dismiss target could not be verified", reason="unverified")
+            if meta["dismiss_phase"] == "close" and str(exc) == "Click delivery uncertain":
+                meta["dismiss_veto"] = "delivery_uncertain"
+            self._last_hit_error = exc if isinstance(exc, type(blocked)) else BrowserDriverError(
+                "Dismiss target could not be verified")
+            self._last_hit_error._fortuna_dismiss = meta
             return None, "hit_target_unverifiable"
 
-    def _dismiss_blocker(self, el: BrowserElement, blocked: Any) -> bool:
-        if el.get_attribute("data-test") not in ("betslip-leg-remove-button", "betslip-payin-input") and (
+    def _dismiss_blocker(self, el: BrowserElement, blocked: Any, meta: dict) -> bool:
+        target = el.get_attribute("data-test")
+        meta["dismiss_target"] = {"betslip-leg-remove-button": "remove", "betslip-payin-input": "stake"}.get(target, "other")
+        if target not in ("betslip-leg-remove-button", "betslip-payin-input") and (
             "odds-button" not in (el.get_attribute("class") or "").split() or not el.get_attribute("data-id")
         ):
             return False
+        if meta["dismiss_target"] == "other":
+            meta["dismiss_target"] = "pick"
         context = _dismiss_context.get()
         if not context or context[0] is not self or blocked.cx is None or blocked.cy is None:
             return False
         _, audit, leg, state, unhealthy = context
         if isinstance(audit, AuditRecorder) and "dismiss_overlay" not in VALID_AUDIT_ACTIONS:
             return False
+        meta["dismiss_veto"] = "unverified"
         buttons = [b for b in self._driver.query_all(_CLOSE) if b.is_visible()]
-        if len(buttons) != 1 or _is_unsafe_control(buttons[0]):
+        meta["close_count"] = ("0", "1", "2+")[min(len(buttons), 2)]
+        if len(buttons) != 1:
+            meta["dismiss_veto"] = "close_count_multi" if buttons else "close_count_0"
+            return False
+        meta["dismiss_phase"] = "guard"
+        if _is_unsafe_control(buttons[0]):
+            meta["dismiss_veto"] = "unsafe_button"
             return False
         button = buttons[0]
         args = [_MODAL, _CLOSE, blocked.cx, blocked.cy]
@@ -478,32 +528,39 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
             if isinstance(button, PlaywrightElement) and isinstance(el, PlaywrightElement):
                 pin = el._locator.element_handle(timeout=500)
                 handle = button._locator.element_handle(timeout=500)
-                if not pin or not handle or not handle.evaluate(_BLOCKER_CLOSE, args):
+                if not pin or not handle or not _close_allowed(handle.evaluate(_BLOCKER_CLOSE, args), meta):
                     return False
-                close = PlaywrightElement(_CloseHandle(handle, args))
+                close = PlaywrightElement(_CloseHandle(handle, args, meta))
             elif isinstance(button, ActiveCdpElement):
-                close = _CdpClose(button, args)
+                close = _CdpClose(button, args, meta)
                 if not close.safe():
                     return False
             else:
                 return False
             health = self.check_session_health(record_audit=False)
             if not health.healthy:
+                meta["dismiss_veto"] = "session_unhealthy"
                 unhealthy.append(health)
                 return False
+            meta.update(dismiss_phase="close", dismiss_veto="close_unclickable")
             close_xy, close_err = super()._prepare_click_target(close)
             if close_err or not close_xy:
                 return False
             before = self._safe_screenshot() if audit is not None else None
             close.click(timeout_ms=600)
+            meta.pop("dismiss_veto")
             self._record_audit(audit=audit, leg=leg, state=state, action="dismiss_overlay", click_xy=close_xy,
+                               meta=meta.copy(),
                                selector=_CLOSE, outcome="clicked", mark_click=True, before_screenshot=before,
                                after_screenshot=self._safe_screenshot() if audit is not None else None)
+            meta.update(dismiss_phase="after_close", dismiss_veto="unverified")
             health = self.check_session_health(audit=audit, leg=leg, state=state)
             if not health.healthy:
+                meta["dismiss_veto"] = "session_unhealthy"
                 unhealthy.append(health)
                 raise type(blocked)("Session changed after dismiss", reason="session_unhealthy")
             if pin is not None and not el._locator.evaluate("(el, old) => el === old", pin, timeout=500):
+                meta["dismiss_veto"] = "target_replaced"
                 raise type(blocked)("Target replaced after dismiss", reason="detached")
             return True
         finally:
