@@ -1515,6 +1515,8 @@ class ExecBrokerHandler:
         self._lock_fd: int | None = None
         self._warm_lock_fd: int | None = None
         self._active_attempt_id: str | None = None
+        self._used_attempt_ids: set[str] = set()
+        self._starting_attempt = False
         self._active_check_bookmaker: str | None = None
         self._teardown_in_flight: bool = False
         self._cleanup_in_flight: bool = False
@@ -1610,93 +1612,80 @@ class ExecBrokerHandler:
                     pass
                 self._warm_lock_fd = None
 
-    def _finish_attempt_cleanup(self, *, reason: str) -> None:
+    def _finish_attempt_cleanup(self, *, reason: str, expected_session: Any) -> None:
         with self._state_lock:
-            if self._cleanup_in_flight:
+            if not self._cleanup_in_flight or self._active_audit_session is not expected_session:
                 return
-            self._cleanup_in_flight = True
             self._prepared_cache.clear()
-            audit_sess = self._active_audit_session
-            self._active_audit_session = None
-            pending_teardown = self._pending_warm_teardown_reason
-            self._pending_warm_teardown_reason = None
+            touched = self._touched_slots
+            self._touched_slots = set()
+            pending = self._pending_warm_teardown_reason
 
         try:
-            if audit_sess is not None:
+            if expected_session is not None and reason != "attempt_finished":
                 try:
-                    audit_sess.close()
+                    expected_session.close()
                 except Exception:
                     pass
 
-            should_park = (
-                self._is_warm_pool()
-                and bool(getattr(self._browsers, "desired_warm", False))
-                and not pending_teardown
-                and reason == "attempt_finished"
-            )
-            if should_park:
-                with self._state_lock:
-                    touched = set(self._touched_slots)
-                    self._touched_slots.clear()
+            if (reason == "attempt_finished" and not pending and self._is_warm_pool()
+                    and getattr(self._browsers, "desired_warm", False)):
                 try:
-                    # Only slots this attempt dirtied are cleared; a failed clear retires
-                    # the slot instead of parking it as ready.
                     for bk in WARM_BOOKMAKER_ORDER:
+                        with self._state_lock:
+                            if self._pending_warm_teardown_reason:
+                                break
                         self._browsers.park_slot(bk, clear_betslip=bk in touched)
                 except Exception:
-                    pass
+                    pending = "park_failed"
             else:
-                try:
-                    if self._is_warm_pool():
-                        self._browsers.warm_sync(
-                            False,
-                            reason=pending_teardown or reason,
-                            blocking=True,
-                        )
-                    else:
-                        self._browsers.close_browser()
-                except Exception:
-                    pass
+                pending = pending or reason
+
+            # Commit the park decision atomically with ownership retirement. A HALT
+            # received even inside the last park_slot must still close the pool.
+            with self._state_lock:
+                pending = self._pending_warm_teardown_reason or pending
+                self._active_attempt_id = None
+                self._active_audit_session = None
+                self._active_dry_run = True
+                self._pending_warm_teardown_reason = None
+            if pending:
+                if self._is_warm_pool():
+                    self._browsers.warm_sync(False, reason=pending, blocking=True)
+                else:
+                    self._browsers.close_browser()
+        finally:
             self._release_lock()
             self._release_warm_lock()
-        finally:
             with self._state_lock:
-                self._active_attempt_id = None
-                self._active_dry_run = True
                 self._cleanup_in_flight = False
 
     def cleanup_all(self, *, reason: str = "shutdown") -> None:
         with self._state_lock:
-            self._prepared_cache.clear()
-            audit_sess = self._active_audit_session
-            self._active_audit_session = None
-            self._active_attempt_id = None
-            self._active_dry_run = True
-            self._touched_slots.clear()
-            self._pending_warm_teardown_reason = None
-        if audit_sess is not None:
-            try:
-                audit_sess.close()
-            except Exception:
-                pass
-        try:
-            if self._is_warm_pool():
-                self._browsers.warm_sync(False, reason=reason, blocking=True)
-            else:
-                self._browsers.close_browser()
-        except Exception:
-            pass
-        self._release_lock()
-        self._release_warm_lock()
+            if self._starting_attempt or self._cleanup_in_flight:
+                if self._starting_attempt or self._active_attempt_id is not None:
+                    self._pending_warm_teardown_reason = self._pending_warm_teardown_reason or reason
+                return
+            self._cleanup_in_flight = True
+            session = self._active_audit_session
+        self._finish_attempt_cleanup(reason=reason, expected_session=session)
 
     def check_idle_expiry(self) -> None:
         with self._state_lock:
-            expired = (
-                self._active_attempt_id is not None
-                and (time.monotonic() - self._last_activity_ts) > DEFAULT_ATTEMPT_IDLE_SEC
-            )
-        if expired:
-            self._finish_attempt_cleanup(reason="idle_timeout")
+            if (self._active_attempt_id is None or self._cleanup_in_flight
+                    or time.monotonic() - self._last_activity_ts <= DEFAULT_ATTEMPT_IDLE_SEC):
+                return
+            self._cleanup_in_flight = True
+            session = self._active_audit_session
+        self._finish_attempt_cleanup(reason="idle_timeout", expected_session=session)
+
+    def _start_conflict(self, attempt_id: str) -> dict[str, Any] | None:
+        if (self._active_attempt_id is not None or self._active_check_bookmaker is not None
+                or self._teardown_in_flight or self._cleanup_in_flight or self._starting_attempt):
+            return _json_err(409, "single_flight_busy", "Iný pokus alebo teardown práve beží v exec-brokeri.")
+        if attempt_id in self._used_attempt_ids:
+            return _json_err(409, "attempt_id_reused", "Pokus s týmto attempt_id už prebehol.")
+        return None
 
     def _make_live_guard_if_authorized(
         self,
@@ -1819,10 +1808,17 @@ class ExecBrokerHandler:
             return _json_err(503, "prepare_failed", f"{type(exc).__name__}: {exc}")
 
     def handle(self, req: Mapping[str, Any]) -> dict[str, Any]:
-        self.check_idle_expiry()
         op = req.get("op")
         if not isinstance(op, str) or op not in ALLOWED_OPS:
             return _json_err(400, "invalid_request", "Nepovolená operácia exec-brokera.")
+
+        # A foreign finish must not expire the rightful owner, even when idle.
+        if op not in ("finish_attempt", "start_attempt"):
+            self.check_idle_expiry()
+            with self._state_lock:
+                if (self._starting_attempt or self._cleanup_in_flight) and op not in ("health", "warm_status"):
+                    if op != "warm_sync" or self._active_attempt_id is None:
+                        return _json_err(409, "single_flight_busy", "Prebieha štart alebo ukončenie pokusu.")
 
         if op == "health":
             return {
@@ -1846,18 +1842,19 @@ class ExecBrokerHandler:
             if not self._is_warm_pool():
                 return {"ok": True, "warm_pool": _default_off_warm_pool()}
             with self._state_lock:
-                if (
+                deferred = (
                     self._active_attempt_id is not None
                     or self._active_check_bookmaker is not None
                     or self._teardown_in_flight
-                ):
-                    if not desired:
-                        self._pending_warm_teardown_reason = reason
-                    return {
-                        "ok": True,
-                        "deferred_for_active_attempt": True,
-                        "warm_pool": self._warm_pool_snapshot(),
-                    }
+                )
+                if deferred and not desired:
+                    self._pending_warm_teardown_reason = self._pending_warm_teardown_reason or reason
+            if deferred:
+                return {
+                    "ok": True,
+                    "deferred_for_active_attempt": True,
+                    "warm_pool": self._warm_pool_snapshot(),
+                }
             pool = self._browsers.warm_sync(
                 desired,
                 reason=reason,
@@ -1887,6 +1884,8 @@ class ExecBrokerHandler:
                     self._active_attempt_id is not None
                     or self._active_check_bookmaker is not None
                     or self._teardown_in_flight
+                    or self._starting_attempt
+                    or self._cleanup_in_flight
                 ):
                     return _json_err(
                         409,
@@ -1923,44 +1922,52 @@ class ExecBrokerHandler:
                     "Exec-broker má PHASE_B_LIVE_EXECUTION=0 — živé pokusy sú zablokované.",
                 )
             with self._state_lock:
-                if (
-                    (self._active_attempt_id is not None and self._active_attempt_id != attempt_id)
-                    or self._active_check_bookmaker is not None
-                    or self._teardown_in_flight
-                ):
-                    return _json_err(409, "single_flight_busy", "Iný pokus alebo teardown práve beží v exec-brokeri.")
+                if conflict := self._start_conflict(attempt_id):
+                    return conflict
             pause_fn = getattr(self._browsers, "pause_background_warmup", None)
             if callable(pause_fn):
                 pause_fn()
             with self._state_lock:
-                if (
-                    (self._active_attempt_id is not None and self._active_attempt_id != attempt_id)
-                    or self._active_check_bookmaker is not None
-                    or self._teardown_in_flight
-                ):
-                    return _json_err(409, "single_flight_busy", "Iný pokus alebo teardown práve beží v exec-brokeri.")
+                if conflict := self._start_conflict(attempt_id):
+                    return conflict
+                self._starting_attempt = True
+            try:
                 ok_g, g_code, g_msg = self._browsers.check_host_guard()
                 if not ok_g:
                     return _json_err(503, g_code, g_msg)
-                if not self._acquire_lock(attempt_id):
-                    return _json_err(409, "single_flight_busy", "Single-flight zámok drží iná VNC alebo probe relácia.")
                 started_at = req.get("started_at")
                 st_ts = (
                     float(started_at)
                     if isinstance(started_at, (int, float)) and not isinstance(started_at, bool)
                     else time.time()
                 )
+                if not self._acquire_lock(attempt_id):
+                    return _json_err(409, "single_flight_busy", "Single-flight zámok drží iná VNC alebo probe relácia.")
                 try:
                     sess = self._audit_store.start_attempt(attempt_id=attempt_id, started_at=st_ts)
                 except Exception as exc:
                     self._release_lock()
                     return _json_err(503, "audit_init_failed", f"Audit start zlyhal: {type(exc).__name__}")
-                self._active_attempt_id = attempt_id
-                self._active_audit_session = sess
-                self._active_dry_run = dry_run
-                self._prepared_cache.clear()
-                self._touched_slots.clear()
-                self._last_activity_ts = time.monotonic()
+                with self._state_lock:
+                    if self._pending_warm_teardown_reason:
+                        self._active_audit_session = sess
+                        return _json_err(409, "single_flight_busy", "Prebieha ukončenie pokusu.")
+                    self._used_attempt_ids.add(attempt_id)
+                    self._active_attempt_id = attempt_id
+                    self._active_audit_session = sess
+                    self._active_dry_run = dry_run
+                    self._prepared_cache.clear()
+                    self._touched_slots.clear()
+                    self._last_activity_ts = time.monotonic()
+            finally:
+                with self._state_lock:
+                    self._starting_attempt = False
+                    cancel = self._pending_warm_teardown_reason if not self._cleanup_in_flight else None
+                    if cancel:
+                        self._cleanup_in_flight = True
+                        cancelled_session = self._active_audit_session
+                if cancel:
+                    self._finish_attempt_cleanup(reason="start_cancelled", expected_session=cancelled_session)
             return {
                 "ok": True,
                 "attempt_id": attempt_id,
@@ -2124,17 +2131,26 @@ class ExecBrokerHandler:
                 isinstance(summary, Mapping) and bool(summary.get("halt_triggered", False))
             )
             teardown_reason = str(req.get("teardown_reason") or "pilot_halted")[:120]
-            try:
-                if self._active_attempt_id == attempt_id and self._active_audit_session is not None:
-                    if isinstance(summary, Mapping):
-                        self._active_audit_session.write_summary(dict(summary))
-                    self._active_audit_session.close()
-                    self._audit_store.enforce_retention(protect_attempt_ids={attempt_id})
+            with self._state_lock:
+                if self._active_attempt_id is None:
+                    return _json_err(409, "no_active_attempt", "Neexistuje aktívny pokus.")
+                if self._active_attempt_id != attempt_id:
+                    return _json_err(409, "attempt_id_mismatch", "Pokus nepatrí aktívnemu attempt_id.")
                 if req_teardown_warm:
-                    with self._state_lock:
-                        self._pending_warm_teardown_reason = self._pending_warm_teardown_reason or teardown_reason
+                    self._pending_warm_teardown_reason = self._pending_warm_teardown_reason or teardown_reason
+                if self._cleanup_in_flight:
+                    return _json_err(409, "single_flight_busy", "Prebieha ukončenie pokusu.")
+                self._cleanup_in_flight = True
+                session = self._active_audit_session
+            try:
+                try:
+                    if isinstance(summary, Mapping):
+                        session.write_summary(dict(summary))
+                finally:
+                    session.close()
+                self._audit_store.enforce_retention(protect_attempt_ids={attempt_id})
             finally:
-                self._finish_attempt_cleanup(reason="attempt_finished")
+                self._finish_attempt_cleanup(reason="attempt_finished", expected_session=session)
             return {"ok": True, "attempt_id": attempt_id, "warm_pool": self._warm_pool_snapshot()}
 
         # Bookmaker operations
@@ -2156,6 +2172,8 @@ class ExecBrokerHandler:
                     (self._active_attempt_id is not None and explicit_aid != self._active_attempt_id)
                     or self._active_check_bookmaker is not None
                     or self._teardown_in_flight
+                    or self._starting_attempt
+                    or self._cleanup_in_flight
                 ):
                     return _json_err(409, "single_flight_busy", "Aktívny pokus alebo teardown práve beží v exec-brokeri.")
                 if self._active_attempt_id is None:
