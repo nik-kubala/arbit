@@ -2764,12 +2764,12 @@ class TestR213LiveDomSelectors(unittest.TestCase):
         driver, state = _build_fortuna_match_driver(odds="2.16", selection_id="ufo:opt:1yk-008-02g-01")
         detached_leg = FakeElement(text="", attrs={"data-test": "betslip-leg"}, children={})
         real_leg = FakeElement(
-            text="dnes 20:30\nCrystal Palace - Sunderland\nPočet gólov 2.5: Menej ako 2.5\n2.16",
+            text="dnes 20:30\nSlovan - Trnava\nZápas : Slovan\n2.16",
             attrs={"data-test": "betslip-leg"},
             children={
                 "[data-selection-id]": [
                     FakeElement(
-                        text="Počet gólov 2.5: Menej ako 2.5",
+                        text="Zápas : Slovan",
                         attrs={"data-selection-id": "ufo:opt:1yk-008-02g-01"},
                     )
                 ]
