@@ -1539,6 +1539,53 @@ def _coerce_access_gate_kind(val: Any) -> AccessGateKind:
     return AccessGateKind.NONE
 
 
+def _session_verdict(raw: Any) -> tuple[PilotSessionStatus, PilotAnomalyCode, str | None]:
+    """Only an observed guest may trigger relogin. A gate overrides guest hints."""
+    status = _enum_str(_first_attr(raw, "status", "session_state")).strip().lower()
+    gate = _enum_str(_first_attr(raw, "gate_kind", "gate")).strip().lower()
+    reason = _enum_str(_first_attr(raw, "attention_reason", "reason"))
+    anom = _coerce_anomaly_code(_first_attr(raw, "anomaly_code"))
+    attention = PilotSessionStatus.NEEDS_ATTENTION
+    if gate not in ("", "none", "ok", "login_required"):
+        blocked = anomaly_from_access_gate(_coerce_access_gate_kind(gate))
+        if blocked in (PilotAnomalyCode.NONE, PilotAnomalyCode.LOGGED_OUT):
+            blocked = PilotAnomalyCode.UNCERTAIN
+        return attention, blocked, reason or gate
+    if status in ("challenge", "challenge_2fa", "captcha", "challenge_2fa_captcha"):
+        anom = PilotAnomalyCode.CHALLENGE_2FA_CAPTCHA
+    elif status in ("waf", "waf_blocked", "cloudflare_waf", "http_blocked", "http_403_forbidden",
+                    "403", "access_denied_waf", "maintenance", "geo_block"):
+        anom = PilotAnomalyCode.ACCESS_DENIED_WAF
+    if anom not in (PilotAnomalyCode.NONE, PilotAnomalyCode.LOGGED_OUT):
+        return attention, anom, reason or anom.value
+    if status == "login_in_progress":
+        return PilotSessionStatus.LOGIN_IN_PROGRESS, anom, None
+    # The profile CLI reports perms_ok=False even when no directory exists.
+    missing_profile = _first_attr(raw, "profile_exists") is False
+    if not missing_profile and _first_attr(raw, "perms_ok", "permissions_ok") is False:
+        return attention, PilotAnomalyCode.ACCESS_DENIED_WAF, reason or "profile_permissions_invalid"
+    if _first_attr(raw, "active_browser_lock"):
+        return attention, PilotAnomalyCode.UNCERTAIN, "active_browser_lock"
+    if status == "needs_attention" or _first_attr(raw, "needs_attention") or (
+        _first_attr(raw, "gate_blocked") and gate != "login_required"
+    ):
+        return attention, PilotAnomalyCode.UNCERTAIN, reason or "needs_attention"
+    if (
+        _first_attr(raw, "guest_detected") is True or _first_attr(raw, "session_expired") is True
+        or status in ("guest", "expired", "session_expired", "anonymous", "login_required")
+        or gate == "login_required"
+    ):
+        return PilotSessionStatus.LOGGED_OUT, PilotAnomalyCode.LOGGED_OUT, None
+    if missing_profile:
+        return attention, PilotAnomalyCode.UNCERTAIN, "profile_missing"
+    if status == "logged_out":
+        return PilotSessionStatus.LOGGED_OUT, PilotAnomalyCode.LOGGED_OUT, None
+    if (status in ("", "healthy", "logged_in", "ok") and _first_attr(raw, "logged_in") is True
+            and _first_attr(raw, "healthy") is not False and anom == PilotAnomalyCode.NONE):
+        return PilotSessionStatus.LOGGED_IN, anom, None
+    return attention, PilotAnomalyCode.UNCERTAIN, reason or "session_unconfirmed"
+
+
 def _filter_kwargs(fn: Callable[..., Any], kwargs: dict[str, Any]) -> dict[str, Any]:
     """Pass only kwargs accepted by ``fn`` (unless ``fn`` accepts ``**kwargs``)."""
     try:
@@ -1777,57 +1824,12 @@ class KwargPilotAdapterWrapper:
         if isinstance(raw, SessionHealthResult):
             return raw
 
-        raw_logged_in = _first_attr(raw, "logged_in", default=False) is True
-        raw_healthy = _first_attr(raw, "healthy", default=None)
+        status, anom, att_reason_val = _session_verdict(raw)
+        logged_in = status == PilotSessionStatus.LOGGED_IN
         profile_exists = _first_attr(raw, "profile_exists", default=True) is not False
         perms_ok = _first_attr(raw, "perms_ok", "permissions_ok", default=True) is not False
-        guest_detected = _first_attr(raw, "guest_detected", default=False) is True
-        session_expired = _first_attr(raw, "session_expired", default=False) is True
-        active_browser_lock = _first_attr(raw, "active_browser_lock", default=False) is True
         vnc_login_active = _first_attr(raw, "vnc_login_active", "login_active", default=False) is True
-        raw_status = _enum_str(_first_attr(raw, "status", default=""), "").strip().lower()
-        gate = _coerce_access_gate_kind(_first_attr(raw, "gate", "gate_kind", default=AccessGateKind.NONE))
-
-        anom = _coerce_anomaly_code(_first_attr(raw, "anomaly_code", default=None))
-        if anom == PilotAnomalyCode.NONE and raw_status and raw_status not in ("healthy", "logged_in", "login_in_progress"):
-            anom = _coerce_anomaly_code(raw_status)
-        if anom == PilotAnomalyCode.NONE and gate != AccessGateKind.NONE:
-            anom = anomaly_from_access_gate(gate)
-
-        is_healthy_status = (not raw_status) or raw_status in ("healthy", "logged_in")
-        if raw_status == PilotSessionStatus.LOGIN_IN_PROGRESS.value and vnc_login_active:
-            status = PilotSessionStatus.LOGIN_IN_PROGRESS
-            logged_in = False
-        elif active_browser_lock and not vnc_login_active:
-            status = PilotSessionStatus.NEEDS_ATTENTION
-            logged_in = False
-            if anom == PilotAnomalyCode.NONE:
-                anom = PilotAnomalyCode.UNCERTAIN
-        elif guest_detected or session_expired or not profile_exists:
-            status = PilotSessionStatus.LOGGED_OUT
-            logged_in = False
-            if anom == PilotAnomalyCode.NONE:
-                anom = PilotAnomalyCode.LOGGED_OUT
-        elif not perms_ok:
-            status = PilotSessionStatus.NEEDS_ATTENTION
-            logged_in = False
-            if anom == PilotAnomalyCode.NONE:
-                anom = PilotAnomalyCode.ACCESS_DENIED_WAF
-        elif raw_logged_in and (raw_healthy is not False) and is_healthy_status and anom == PilotAnomalyCode.NONE:
-            status = PilotSessionStatus.LOGGED_IN
-            logged_in = True
-        elif anom in (
-            PilotAnomalyCode.CHALLENGE_2FA_CAPTCHA,
-            PilotAnomalyCode.ACCESS_DENIED_WAF,
-            PilotAnomalyCode.PROXY_ERROR,
-        ) or raw_status == "needs_attention":
-            status = PilotSessionStatus.NEEDS_ATTENTION
-            logged_in = False
-        else:
-            status = PilotSessionStatus.LOGGED_OUT
-            logged_in = False
-            if anom == PilotAnomalyCode.NONE:
-                anom = PilotAnomalyCode.LOGGED_OUT
+        gate = _coerce_access_gate_kind(_first_attr(raw, "gate_kind", "gate"))
 
         bal_minor = _parse_minor_cents(_first_attr(raw, "balance_minor", "balance_cents", default=None))
         if bal_minor is None:
@@ -1835,11 +1837,6 @@ class KwargPilotAdapterWrapper:
         if not logged_in:
             bal_minor = None
         checked_at = _safe_ts(_first_attr(raw, "checked_at", "last_checked_at", default=None), self._clock())
-        att_reason_val = (
-            "active_browser_lock"
-            if (active_browser_lock and not vnc_login_active)
-            else (_enum_str(_first_attr(raw, "attention_reason", "reason", default=anom.value), anom.value) or anom.value)
-        )
         return SessionHealthResult(
             bookmaker=self._bookmaker,
             status=status,
@@ -2901,12 +2898,16 @@ def compute_desired_warm(status_or_cfg: Mapping[str, Any]) -> tuple[bool, str]:
     ah = status_or_cfg.get("active_hours")
     if isinstance(ah, Mapping) and ah.get("enabled") is True and ah.get("in_window") is False:
         return False, "outside_active_hours"
+    if status_or_cfg.get("vnc_active_bookmaker") in SESSION_BOOKMAKERS:
+        return False, "vnc_login_active"
     sessions = status_or_cfg.get("sessions")
     if isinstance(sessions, Mapping):
-        for bk in PILOT_BOOKMAKERS:
+        for bk in SESSION_BOOKMAKERS:
             s = sessions.get(bk)
             if isinstance(s, Mapping):
-                if bool(s.get("login_active")) or str(s.get("status") or "").strip().lower() == "login_in_progress":
+                vnc = s.get("vnc")
+                if (s.get("login_active") or str(s.get("status") or "").strip().lower() == "login_in_progress"
+                        or (isinstance(vnc, Mapping) and vnc.get("active"))):
                     return False, "vnc_login_active"
     return True, ("mode_live" if live_enabled else "mode_dry_run")
 

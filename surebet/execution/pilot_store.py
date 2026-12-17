@@ -15,14 +15,15 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import secrets
 import sqlite3
 import stat
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
-from enum import Enum
 from pathlib import Path
 from typing import Any
 
@@ -55,6 +56,7 @@ from .pilot_contracts import (
     PilotUnavailableError,
     PilotValidationError,
     SessionHealthResult,
+    _session_verdict,
     active_hours_window_for_service_day,
     compute_active_hours_offset,
     is_pilot_env_live_allowed,
@@ -103,6 +105,35 @@ _SECRET_FORBIDDEN_FIELDS: frozenset[str] = frozenset(
     }
 )
 
+_SESSION_SCHEMA = """(
+    bookmaker TEXT PRIMARY KEY CHECK (bookmaker IN ('FortunaSK', 'NikeSK', 'Tipos', 'TipsportSK', 'Synottip', 'Stake', 'MonacoBetSK')),
+    status TEXT NOT NULL CHECK (status IN ('logged_in', 'logged_out', 'needs_attention', 'login_in_progress')),
+    logged_in INTEGER NOT NULL CHECK (logged_in IN (0, 1)),
+    needs_attention INTEGER NOT NULL CHECK (needs_attention IN (0, 1)),
+    attention_reason TEXT,
+    balance_minor INTEGER CHECK (balance_minor IS NULL OR balance_minor >= 0),
+    currency TEXT NOT NULL CHECK (currency = 'EUR'),
+    last_checked_at REAL,
+    last_login_at REAL,
+    login_active INTEGER NOT NULL CHECK (login_active IN (0, 1)),
+    vnc_started_at REAL,
+    vnc_bind TEXT,
+    vnc_port INTEGER CHECK (vnc_port IS NULL OR (vnc_port BETWEEN 5900 AND 5999)),
+    vnc_url TEXT,
+    vnc_ssh_tunnel_cmd TEXT,
+    vnc_idle_timeout_sec INTEGER CHECK (vnc_idle_timeout_sec IS NULL OR (vnc_idle_timeout_sec BETWEEN 30 AND 3600)),
+    last_keepalive_at REAL,
+    keepalive_status TEXT NOT NULL DEFAULT 'idle',
+    keepalive_reason TEXT,
+    auto_relogin_status TEXT NOT NULL DEFAULT 'idle',
+    auto_relogin_reason TEXT,
+    auto_relogin_attempted_at REAL,
+    auto_relogin_cooldown_until REAL,
+    manual_vnc_required INTEGER NOT NULL DEFAULT 0 CHECK (manual_vnc_required IN (0, 1)),
+    detail TEXT NOT NULL,
+    updated_at REAL NOT NULL
+) STRICT"""
+
 _PILOT_DDL: tuple[str, ...] = (
     """CREATE TABLE IF NOT EXISTS pilot_config (
         id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -132,33 +163,11 @@ _PILOT_DDL: tuple[str, ...] = (
         cutoff_ts REAL NOT NULL,
         created_at REAL NOT NULL
     ) STRICT""",
-    """CREATE TABLE IF NOT EXISTS pilot_sessions (
-        bookmaker TEXT PRIMARY KEY CHECK (bookmaker IN ('FortunaSK', 'NikeSK', 'Tipos', 'TipsportSK', 'Synottip', 'Stake', 'MonacoBetSK')),
-        status TEXT NOT NULL CHECK (status IN ('logged_in', 'logged_out', 'needs_attention', 'login_in_progress')),
-        logged_in INTEGER NOT NULL CHECK (logged_in IN (0, 1)),
-        needs_attention INTEGER NOT NULL CHECK (needs_attention IN (0, 1)),
-        attention_reason TEXT,
-        balance_minor INTEGER CHECK (balance_minor IS NULL OR balance_minor >= 0),
-        currency TEXT NOT NULL CHECK (currency = 'EUR'),
-        last_checked_at REAL,
-        last_login_at REAL,
-        login_active INTEGER NOT NULL CHECK (login_active IN (0, 1)),
-        vnc_started_at REAL,
-        vnc_bind TEXT,
-        vnc_port INTEGER CHECK (vnc_port IS NULL OR (vnc_port BETWEEN 5900 AND 5999)),
-        vnc_url TEXT,
-        vnc_ssh_tunnel_cmd TEXT,
-        vnc_idle_timeout_sec INTEGER CHECK (vnc_idle_timeout_sec IS NULL OR (vnc_idle_timeout_sec BETWEEN 30 AND 3600)),
-        last_keepalive_at REAL,
-        keepalive_status TEXT NOT NULL DEFAULT 'idle',
-        keepalive_reason TEXT,
-        auto_relogin_status TEXT NOT NULL DEFAULT 'idle',
-        auto_relogin_reason TEXT,
-        auto_relogin_attempted_at REAL,
-        auto_relogin_cooldown_until REAL,
-        manual_vnc_required INTEGER NOT NULL DEFAULT 0 CHECK (manual_vnc_required IN (0, 1)),
-        detail TEXT NOT NULL,
-        updated_at REAL NOT NULL
+    "CREATE TABLE IF NOT EXISTS pilot_sessions " + _SESSION_SCHEMA,
+    """CREATE TABLE IF NOT EXISTS pilot_session_action (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        owner TEXT NOT NULL,
+        started_at REAL NOT NULL
     ) STRICT""",
     """CREATE TABLE IF NOT EXISTS pilot_attempts (
         attempt_id TEXT PRIMARY KEY CHECK (length(attempt_id) > 0),
@@ -390,41 +399,27 @@ class PilotStore:
                         "SELECT sql FROM sqlite_master WHERE type='table' AND name='pilot_sessions'"
                     ).fetchone()["sql"]
                 )
-                if "'MonacoBetSK'" not in sess_sql:
-                    sess_cols_now = [
-                        str(r["name"]) for r in self._conn.execute("PRAGMA table_info(pilot_sessions)").fetchall()
-                    ]
-                    # Preserve any extra columns beyond the canonical set.
-                    _CANON = ("bookmaker", "status", "logged_in", "needs_attention", "attention_reason", "balance_minor", "currency", "last_checked_at", "last_login_at", "login_active", "vnc_started_at", "vnc_bind", "vnc_port", "vnc_url", "vnc_ssh_tunnel_cmd", "vnc_idle_timeout_sec", "last_keepalive_at", "keepalive_status", "keepalive_reason", "auto_relogin_status", "auto_relogin_reason", "auto_relogin_attempted_at", "auto_relogin_cooldown_until", "manual_vnc_required", "detail", "updated_at")
-                    extra_cols = [c for c in sess_cols_now if c not in _CANON]
-                    col_defs = ", ".join(f"{c} TEXT" for c in extra_cols)
-                    extra_defs = (", " + col_defs) if col_defs else ""
-                    col_list = ", ".join(sess_cols_now)
+                allowed = re.search(r"\bbookmaker\s+IN\s*\(([^)]*)\)", sess_sql, re.IGNORECASE)
+                if not allowed or any(f"'{bm}'" not in allowed[1] for bm in SESSION_BOOKMAKERS):
                     self._conn.execute("PRAGMA defer_foreign_keys = ON")
-                    self._conn.execute(
-                        "CREATE TABLE pilot_sessions_new ("
-                        "bookmaker TEXT PRIMARY KEY CHECK (bookmaker IN ('FortunaSK', 'NikeSK', 'Tipos', 'TipsportSK', 'Synottip', 'Stake', 'MonacoBetSK')), "
-                        "status TEXT NOT NULL CHECK (status IN ('logged_in', 'logged_out', 'needs_attention', 'login_in_progress')), "
-                        "logged_in INTEGER NOT NULL CHECK (logged_in IN (0, 1)), "
-                        "needs_attention INTEGER NOT NULL CHECK (needs_attention IN (0, 1)), "
-                        "attention_reason TEXT, "
-                        "balance_minor INTEGER CHECK (balance_minor IS NULL OR balance_minor >= 0), "
-                        "currency TEXT NOT NULL CHECK (currency = 'EUR'), "
-                        "last_checked_at REAL, last_login_at REAL, "
-                        "login_active INTEGER NOT NULL CHECK (login_active IN (0, 1)), "
-                        "vnc_started_at REAL, vnc_bind TEXT, "
-                        "vnc_port INTEGER CHECK (vnc_port IS NULL OR (vnc_port BETWEEN 5900 AND 5999)), "
-                        "vnc_url TEXT, vnc_ssh_tunnel_cmd TEXT, "
-                        "vnc_idle_timeout_sec INTEGER CHECK (vnc_idle_timeout_sec IS NULL OR (vnc_idle_timeout_sec BETWEEN 30 AND 3600)), "
-                        "last_keepalive_at REAL, "
-                        "keepalive_status TEXT NOT NULL DEFAULT 'idle', keepalive_reason TEXT, "
-                        "auto_relogin_status TEXT NOT NULL DEFAULT 'idle', auto_relogin_reason TEXT, "
-                        "auto_relogin_attempted_at REAL, auto_relogin_cooldown_until REAL, "
-                        "manual_vnc_required INTEGER NOT NULL DEFAULT 0 CHECK (manual_vnc_required IN (0, 1)), "
-                        "detail TEXT NOT NULL, updated_at REAL NOT NULL"
-                        + extra_defs
-                        + ") STRICT"
-                    )
+                    self._conn.execute("CREATE TABLE pilot_sessions_new " + _SESSION_SCHEMA)
+                    canonical = {r["name"] for r in self._conn.execute("PRAGMA table_info(pilot_sessions_new)")}
+                    names = []
+                    for col in self._conn.execute("PRAGMA table_info(pilot_sessions)").fetchall():
+                        name = '"' + col["name"].replace('"', '""') + '"'
+                        names.append(name)
+                        if col["name"].lower() in canonical:
+                            continue
+                        kind = col["type"].upper()
+                        if kind not in {"INT", "INTEGER", "REAL", "TEXT", "BLOB", "ANY"}:
+                            raise PilotUnavailableError("unavailable", "Unsupported pilot_sessions column type")
+                        definition = f"{name} {kind}"
+                        if col["notnull"]:
+                            definition += " NOT NULL"
+                        if col["dflt_value"] is not None:
+                            definition += f" DEFAULT ({col['dflt_value']})"
+                        self._conn.execute(f"ALTER TABLE pilot_sessions_new ADD COLUMN {definition}")
+                    col_list = ", ".join(names)
                     self._conn.execute(f"INSERT INTO pilot_sessions_new ({col_list}) SELECT {col_list} FROM pilot_sessions")
                     self._conn.execute("DROP TABLE pilot_sessions")
                     self._conn.execute("ALTER TABLE pilot_sessions_new RENAME TO pilot_sessions")
@@ -721,12 +716,14 @@ class PilotStore:
             blockers.append("master_env_disabled")
         if cfg.halted:
             blockers.append("halted")
+        if self._session_action_active_tx():
+            blockers.append("execution_in_progress")
         # Global VNC detection across all session books; login freshness only for the pair.
         vnc_active_bm: str | None = None
         for bm in SESSION_BOOKMAKERS:
             if bm not in sessions:
                 continue
-            if sessions[bm].login_active:
+            if sessions[bm].login_active or sessions[bm].status == PilotSessionStatus.LOGIN_IN_PROGRESS:
                 vnc_active_bm = bm
                 break
         for bm in PILOT_BOOKMAKERS:
@@ -1203,6 +1200,49 @@ class PilotStore:
                     self._conn.execute("ROLLBACK")
                 raise
 
+    def _session_action_active_tx(self) -> bool:
+        return self._conn.execute("SELECT 1 FROM pilot_session_action").fetchone() is not None
+
+    def _require_idle_tx(self, cfg: PilotConfigState, *, completing_vnc: str | None = None) -> None:
+        """All three admissions serialize on BEGIN IMMEDIATE, including across processes."""
+        if cfg.active_attempt_id is not None:
+            raise PilotConflictError(
+                "execution_in_progress",
+                f"Another pilot attempt is already active: {cfg.active_attempt_id}",
+                extra={"active_attempt_id": cfg.active_attempt_id},
+            )
+        if self._session_action_active_tx():
+            raise PilotConflictError("execution_in_progress", "A session action is in progress")
+        active = self._conn.execute(
+            "SELECT bookmaker FROM pilot_sessions WHERE login_active = 1 OR status = 'login_in_progress' LIMIT 1"
+        ).fetchone()
+        if active is not None and active["bookmaker"] != completing_vnc:
+            raise PilotConflictError(
+                "vnc_login_active", "VNC login is in progress", extra={"active_bookmaker": active["bookmaker"]},
+            )
+
+    @contextmanager
+    def session_action(self) -> Iterator[None]:
+        """Reserve check/logout across helper I/O. A hard crash requires manual reconciliation."""
+        owner = secrets.token_hex(16)
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._require_idle_tx(self._read_config_tx())
+                self._conn.execute(
+                    "INSERT INTO pilot_session_action(id, owner, started_at) VALUES (1, ?, ?)", (owner, self._now())
+                )
+                self._conn.execute("COMMIT")
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._conn.execute("DELETE FROM pilot_session_action WHERE owner = ?", (owner,))
+
     def update_session_state(
         self,
         bookmaker: str,
@@ -1215,7 +1255,7 @@ class PilotStore:
         Returns ``(session, halt_triggered)``. If live mode was armed and a pair
         session (FortunaSK/NikeSK) unexpectedly dropped (logged_out or
         needs_attention), immediately latches circuit-breaker HALT.
-        Extra session books never gate execution and never trigger HALT.
+        Extra books only block execution during VNC and never trigger HALT.
         """
         bm = validate_session_bookmaker(bookmaker)
         with self._lock:
@@ -1244,38 +1284,16 @@ class PilotStore:
                     explicit_keys.add("manual_vnc_required")
             elif isinstance(snapshot, Mapping):
                 explicit_keys = set(snapshot.keys())
-                raw_st_val = snapshot.get("status", "logged_out")
-                if isinstance(raw_st_val, Enum):
-                    raw_st_val = raw_st_val.value
-                raw_st = str(raw_st_val if raw_st_val is not None else "logged_out").strip().lower()
-                try:
-                    st_enum = PilotSessionStatus(raw_st)
-                except ValueError:
-                    st_enum = PilotSessionStatus.LOGGED_OUT
+                st_enum, anomaly, att_reason = _session_verdict(snapshot)
                 profile_exists = snapshot.get("profile_exists") is not False
-                healthy_flag = snapshot.get("healthy") is not False
-                logged_in = (
-                    bool(snapshot.get("logged_in", False))
-                    and st_enum == PilotSessionStatus.LOGGED_IN
-                    and profile_exists
-                    and healthy_flag
-                )
-                if not profile_exists and st_enum != PilotSessionStatus.LOGIN_IN_PROGRESS:
-                    st_enum = PilotSessionStatus.LOGGED_OUT
-                    logged_in = False
-                elif not healthy_flag and st_enum == PilotSessionStatus.LOGGED_IN:
-                    st_enum = PilotSessionStatus.NEEDS_ATTENTION if snapshot.get("needs_attention") else PilotSessionStatus.LOGGED_OUT
-                    logged_in = False
-                elif st_enum == PilotSessionStatus.LOGGED_IN and not logged_in:
-                    st_enum = PilotSessionStatus.LOGGED_OUT
+                logged_in = st_enum == PilotSessionStatus.LOGGED_IN
                 bal_minor = snapshot.get("balance_minor", snapshot.get("balance_cents"))
                 if isinstance(bal_minor, bool) or (bal_minor is not None and (not isinstance(bal_minor, int) or bal_minor < 0)):
                     bal_minor = None
                 if not logged_in:
                     bal_minor = None
-                needs_att = bool(snapshot.get("needs_attention", st_enum == PilotSessionStatus.NEEDS_ATTENTION))
-                att_reason = snapshot.get("attention_reason")
-                login_active = bool(snapshot.get("login_active", st_enum == PilotSessionStatus.LOGIN_IN_PROGRESS))
+                needs_att = st_enum == PilotSessionStatus.NEEDS_ATTENTION
+                login_active = bool(snapshot.get("login_active") or st_enum == PilotSessionStatus.LOGIN_IN_PROGRESS)
                 raw_checked = snapshot.get("last_checked_at")
                 if raw_checked is None:
                     raw_checked = snapshot.get("checked_at")
@@ -1297,8 +1315,7 @@ class PilotStore:
                 raw_vnc_idle = snapshot.get("vnc_idle_timeout_sec")
                 vnc_obj = snapshot.get("vnc")
                 if isinstance(vnc_obj, Mapping):
-                    if "active" in vnc_obj:
-                        login_active = bool(vnc_obj["active"])
+                    login_active = login_active or bool(vnc_obj.get("active"))
                     if raw_vnc_started is None:
                         raw_vnc_started = vnc_obj.get("started_at")
                     if raw_vnc_bind is None:
@@ -1338,7 +1355,8 @@ class PilotStore:
                     checked_at=checked_at,
                     balance_minor=bal_minor,
                     needs_attention=needs_att,
-                    attention_reason=str(att_reason) if att_reason is not None else None,
+                    attention_reason=att_reason,
+                    anomaly_code=anomaly,
                     last_login_at=last_login_at,
                     login_active=login_active,
                     vnc_started_at=vnc_started_at,
@@ -1373,13 +1391,22 @@ class PilotStore:
             try:
                 prev = self._read_session_tx(bm)
                 cfg = self._read_config_tx()
+                if sess.login_active or sess.status == PilotSessionStatus.LOGIN_IN_PROGRESS:
+                    # Only the pending book can fill in the helper's start time after reservation.
+                    completing = sess.vnc_started_at is not None and prev.vnc_started_at is None
+                    self._require_idle_tx(cfg, completing_vnc=bm if completing else None)
+                elif prev.login_active or prev.status == PilotSessionStatus.LOGIN_IN_PROGRESS:
+                    # A late check/keepalive must not implicitly close a pending or uncertain login.
+                    if not (isinstance(snapshot, Mapping) and snapshot.get("login_active") is False
+                            and snapshot.get("status") == PilotSessionStatus.LOGGED_OUT):
+                        raise PilotConflictError("vnc_login_active", "Explicit login-stop required")
                 last_login = sess.last_login_at
                 if last_login is None:
                     last_login = now if (sess.logged_in and not prev.logged_in) else prev.last_login_at
                     if explicit_clear_last_login or (sess.status == PilotSessionStatus.LOGGED_OUT and sess.detail == "logout"):
                         last_login = None
 
-                # Clear persisted VNC settings whenever login_active is False (stop/logout/check)
+                # Only a confirmed stop can clear an active VNC reservation.
                 eff_vnc_started = sess.vnc_started_at if sess.login_active else None
                 eff_vnc_bind = sess.vnc_bind if sess.login_active else None
                 eff_vnc_port = sess.vnc_port if sess.login_active else None
@@ -1662,12 +1689,7 @@ class PilotStore:
                 cfg = self._read_config_tx()
                 if cfg.halted:
                     raise PilotConflictError("pilot_halted", "Pilot is halted", reasons=["halted"])
-                if cfg.active_attempt_id is not None:
-                    raise PilotConflictError(
-                        "execution_in_progress",
-                        f"Another pilot attempt is already active: {cfg.active_attempt_id}",
-                        extra={"active_attempt_id": cfg.active_attempt_id},
-                    )
+                self._require_idle_tx(cfg)
                 if enforce_active_hours and cfg.active_hours_enabled:
                     ah = self._active_hours_state_tx(cfg, ts)
                     if not ah["in_window"]:

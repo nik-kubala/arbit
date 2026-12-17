@@ -76,6 +76,103 @@ class TestReservationOwnership(unittest.TestCase):
         self.assertEqual(len(self.peer.list_attempts()), 1)
         self.assertIn(self.peer.get_config().active_attempt_id, ("left", "right"))
 
+    def test_vnc_and_attempt_exclude_each_other_on_all_books(self) -> None:
+        start = {"status": "login_in_progress", "login_active": True}
+        for bm in SESSION_BOOKMAKERS:
+            with self.subTest(bm=bm):
+                _, halted = self.owner.update_session_state(bm, start)
+                self.assertFalse(halted)
+                for mode in ("LIVE", "DRY_RUN"):
+                    with self.assertRaises(PilotConflictError) as error:
+                        _reserve(self.peer, "blocked", mode)
+                    self.assertEqual((error.exception.http_status, error.exception.code), (409, "vnc_login_active"))
+                with self.assertRaises(PilotConflictError) as action:
+                    with self.peer.session_action():
+                        self.fail("check/logout reached I/O during VNC")
+                self.assertEqual(action.exception.code, "vnc_login_active")
+                with self.assertRaises(PilotConflictError):
+                    self.peer.update_session_state(bm, start)
+                with self.assertRaises(PilotConflictError):
+                    self.peer.update_session_state(bm, {"status": "logged_in", "logged_in": True})
+                self.owner.update_session_state(bm, {**start, "vnc_started_at": T0, "vnc_port": 5998})
+                self.assertEqual(self.peer.get_session(bm).vnc_port, 5998)
+                self.owner.update_session_state(bm, {"status": "logged_out", "login_active": False})
+        self.assertEqual(self.owner.get_today_live_count(), 0)
+        self.assertEqual(self.owner.list_attempts(), [])
+        _reserve(self.owner, "winner")
+        for bm in SESSION_BOOKMAKERS:
+            with self.assertRaises(PilotConflictError) as error:
+                self.peer.update_session_state(bm, start)
+            self.assertEqual(error.exception.code, "execution_in_progress")
+            self.assertFalse(self.peer.get_session(bm).login_active)
+        with self.assertRaises(PilotConflictError) as action:
+            with self.peer.session_action():
+                self.fail("check/logout reached I/O during attempt")
+        self.assertEqual(action.exception.code, "execution_in_progress")
+        self.assertEqual(self.owner.get_config().active_attempt_id, "winner")
+
+    def test_uncertain_start_survives_reopen_until_stop_even_without_profile(self) -> None:
+        self.owner.update_session_state("Stake", {"status": "login_in_progress", "login_active": True})
+        with PilotStore(self.owner.db_path, env={}, clock=lambda: T0 + 86400) as restarted:
+            with self.assertRaises(PilotConflictError) as error:
+                restarted.update_session_state("Tipos", {"status": "login_in_progress"})
+            self.assertEqual(error.exception.code, "vnc_login_active")
+            with self.assertRaises(PilotConflictError):
+                restarted.update_session_state("Stake", {"status": "logged_out"})
+            stopped, _ = restarted.update_session_state(
+                "Stake", {"status": "logged_out", "login_active": False, "profile_exists": False},
+            )
+            self.assertFalse(stopped.login_active)
+            self.assertEqual(stopped.attention_reason, "profile_missing")
+        _reserve(self.peer, "after-stop")
+        self.assertEqual(self.owner.get_config().active_attempt_id, "after-stop")
+
+    def test_simultaneous_login_and_attempt_have_exactly_one_owner(self) -> None:
+        ready = threading.Barrier(2, timeout=5)
+
+        def compete(login: bool) -> str:
+            ready.wait()
+            try:
+                if login:
+                    self.owner.update_session_state("MonacoBetSK", {"status": "login_in_progress"})
+                    return "login"
+                _reserve(self.peer, "race")
+                return "attempt"
+            except PilotConflictError as exc:
+                return exc.code
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            result = tuple(pool.map(compete, (True, False)))
+        self.assertIn(result, (("login", "vnc_login_active"), ("execution_in_progress", "attempt")))
+        self.assertEqual(self.peer.get_session("MonacoBetSK").login_active, result[0] == "login")
+        self.assertEqual(self.owner.get_today_live_count(), int(result[1] == "attempt"))
+
+    def test_session_action_blocks_competitors_but_not_stop_and_releases_on_error(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "helper failed"):
+            with self.owner.session_action():
+                for mode in ("LIVE", "DRY_RUN"):
+                    with self.assertRaises(PilotConflictError) as blocked:
+                        _reserve(self.peer, "busy", mode)
+                    self.assertEqual(blocked.exception.code, "execution_in_progress")
+                with self.assertRaises(PilotConflictError) as busy:
+                    with self.peer.session_action():
+                        self.fail("second action reached I/O")
+                self.assertEqual((busy.exception.http_status, busy.exception.code), (409, "execution_in_progress"))
+                with self.assertRaises(PilotConflictError) as login:
+                    self.peer.update_session_state("Stake", {"status": "login_in_progress"})
+                self.assertEqual(login.exception.code, "execution_in_progress")
+                self.owner.update_session_state("Stake", {"status": "logged_out"})
+                self.peer.force_pilot_off("operator")
+                raise RuntimeError("helper failed")
+        with self.peer.session_action():
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                stopped = pool.submit(self.peer.latch_halt, code="operator_emergency_stop", reason="STOP")
+                self.assertTrue(stopped.result(timeout=3)["halted"])
+        self.assertTrue(self.owner.get_config().halted)
+        self.owner.update_config({"acknowledge_halt": True})
+        _reserve(self.peer, "next")
+        self.assertEqual(self.owner.get_config().active_attempt_id, "next")
+
     def test_recovery_is_terminal_repeated_recovery_is_empty(self) -> None:
         _reserve(self.owner, "pending")
         self.owner.update_attempt_leg1(
@@ -201,6 +298,11 @@ class TestReservationOwnership(unittest.TestCase):
                     pass
 
 
+def _interrupted_session_worker(db: Path) -> None:
+    with PilotStore(db, env={}, clock=lambda: T0) as store, store.session_action():
+        os._exit(71)
+
+
 def _interrupted_mock_worker(tmp: str, phase: str) -> None:
     """Exit only this disposable test child, without context-manager cleanup."""
     fa = MockPilotAdapter(PILOT_LEG1_BOOKMAKER)
@@ -233,6 +335,24 @@ def _interrupted_mock_worker(tmp: str, phase: str) -> None:
 
 @unittest.skipUnless("fork" in multiprocessing.get_all_start_methods(), "POSIX fork required")
 class TestProcessRecovery(unittest.TestCase):
+    def test_abrupt_exit_does_not_expire_session_action(self) -> None:
+        with _tmp_root() as tmp:
+            db = Path(tmp) / "pilot.sqlite3"
+            child = multiprocessing.get_context("fork").Process(target=_interrupted_session_worker, args=(db,))
+            child.start()
+            child.join(timeout=10)
+            self.assertEqual(child.exitcode, 71)
+            child.close()
+            with PilotStore(db, env={}, clock=lambda: T0 + 86400) as store:
+                self.assertIn("execution_in_progress", store.build_status()["enable_live_blockers"])
+                with self.assertRaises(PilotConflictError) as error:
+                    _reserve(store, "unsafe")
+                self.assertEqual(error.exception.code, "execution_in_progress")
+                with self.assertRaises(PilotConflictError):
+                    with store.session_action():
+                        self.fail("abandoned slot was silently reset")
+                self.assertTrue(store.latch_halt(code="operator_emergency_stop", reason="STOP")["halted"])
+
     def test_abrupt_exit_leaves_one_manual_hold_and_no_replay(self) -> None:
         for phase, expected_state, expected_intents in (
             ("before_first_reply", "LEG1_UNCERTAIN", ["LEG1"]),
