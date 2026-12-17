@@ -39,6 +39,7 @@ class MonacoBet(Adapter):
         self.items = {}
         self.health = Health(False, "syncing")
         self.coverage = Coverage(complete=False)
+        self.duplicate_sport_categories = 0
         self.finished = False
         self.overlap, self.revalidation = overlap, revalidation
         self.labels = None
@@ -77,6 +78,7 @@ class MonacoBet(Adapter):
         top = {k: v for k, v in raw.items() if k != "adaptive_rate"}
         return {**top, "prematch": {"http": stats}, "access_stop": self._blocked(), "stopped": self.done.is_set(),
                 "revalidation_enabled": self.revalidation, "pending_refresh": len(self.waiting),
+                "duplicate_sport_categories": self.duplicate_sport_categories,
                 "freshness_policy": self._freshness.as_dict(), "effective_prematch_max_age": self.max_age}
 
     def boost(self, fixture_ids):
@@ -316,14 +318,18 @@ class MonacoBet(Adapter):
         if self.labels != labels:
             self.labels = labels
             self.label_version += 1
-        declared = {"sports": len(sports), "fixtures": sum(s["count"] for s in sports)}
+        # Identický kód smeruje na ten istý prehľad bez ohľadu na pozíciu v katalógu.
+        counts = Counter()
+        for sport in sports:
+            counts[sport["id"]] += sport["count"]
+        self.duplicate_sport_categories = len(sports) - len(counts)
+        declared = {"sports": len(counts), "fixtures": sum(counts.values())}
         seen = set()
         gaps = []
         confirmed = 0
         incomplete = set()
         # Voľné miesta v dávkach využijú najstaršie detaily z iných športov.
-        for sport in sports:
-            code = sport["id"]
+        for code, count in counts.items():
             self._priority()
             page, at = self._get(f"/sport/{quote(code, safe='')}/desk", "sport", annex=4)
             rows = {str(r["id"]): r for r in page["esMatches"]}
@@ -331,9 +337,9 @@ class MonacoBet(Adapter):
                 raise ValueError("nesprávny šport v prehľade")
             if page["id"] != code or len(rows) != len(page["esMatches"]) or seen.intersection(rows):
                 raise ValueError("nejednoznačný šport alebo zápas")
-            if len(rows) != sport["count"]:
+            if len(rows) != count:
                 incomplete.add(code)
-                gaps.append(f"{code}: {len(rows)}/{sport['count']}")
+                gaps.append(f"{code}: {len(rows)}/{count}")
             seen.update(rows)
             ids = list(rows)
             for i in range(0, len(ids), BATCH):

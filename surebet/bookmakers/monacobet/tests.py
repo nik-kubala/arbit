@@ -319,6 +319,79 @@ def test_poll():
         restarted.stop()
 
 
+def test_split_categories():
+    from unittest.mock import Mock
+    from ...ingestion.transport.http import Result
+    from .adapter import MonacoBet
+
+    now = 1797157900.
+    client = Mock()
+    adapter = MonacoBet(client, lambda: now)
+    store = OddsStore(clock=lambda: now)
+    labels = load("labels")
+    sample = load("indoor")[1]
+    picks = {k: sample["betMap"][k] for k in ("1", "2", "3")}
+    rows = {code: [dict(sample, id=i, sport=code, brMatchId=i, sourceId=f"BR_{i}", betMap=picks)
+                   for i in ids] for code, ids in (("B", range(1, 91)), ("D", range(91, 140)))}
+
+    def poll(categories, order):
+        root = {"categories": [{"id": k, "count": n} for k, n in categories]}
+        bodies = [labels, root]
+        for k in order:
+            bodies.extend([{"id": k, "esMatches": rows[k]}, rows[k]])
+        client.get.reset_mock()
+        client.get.side_effect = [Result(True, 200, body, finished_at=now) for body in bodies]
+        adapter._cycle()
+        assert [c.args[0] for c in client.get.call_args_list if c.args[2] == "sport"] == [
+            f"/sport/{k}/desk" for k in order]
+        batch, = adapter.collect()
+        assert batch.health.usable and store.apply(batch).status == APPLIED
+        return batch
+
+    first = poll([("B", 88), ("D", 37), ("B", 2), ("D", 12)], "BD")
+    assert first.coverage.complete and first.coverage.declared == {"sports": 2, "fixtures": 139}
+    assert adapter.status()["duplicate_sport_categories"] == 2
+    assert {fx.id for fx in store.sources()[0].fixtures if fx.markets} == {str(i) for i in range(1, 140)}
+
+    now += 1
+    repeated = poll([("D", 49), ("D", 49), ("B", 90)], "DB")
+    assert not repeated.coverage.complete and repeated.coverage.pending["fixtures"] == 49
+    assert repeated.coverage.declared == {"sports": 2, "fixtures": 188}
+    assert "D: 49/98" in repeated.coverage.gaps and adapter.status()["duplicate_sport_categories"] == 1
+
+    now += 1
+    rows["D"].pop()
+    gap = poll([("B", 90), ("D", 49)], "BD")
+    assert not gap.coverage.complete and adapter.status()["duplicate_sport_categories"] == 0
+    missing = next(f for f in store.sources()[0].fixtures if f.id == "139")
+    assert missing.markets[0].confirmed_at == now - 1
+    now += 1
+    final = poll([("D", 48), ("B", 90)], "DB")
+    assert final.coverage.complete and final.removed == ("139",)
+
+
+def test_invalid_sport_pages():
+    from unittest.mock import Mock
+    from ...ingestion.transport.http import Result
+    from .adapter import MonacoBet
+
+    now = 1797157900.
+    row = load("indoor")[1]
+    page = {"id": "B", "esMatches": [row]}
+    root = {"categories": [{"id": "B", "count": 1}, {"id": "D", "count": 1}]}
+    labels = load("labels")
+    for pages in ([dict(page, id="D")], [dict(page, esMatches=[dict(row, sport="D")])],
+                  [dict(page, esMatches=[row, row])],
+                  [page, [row], {"id": "D", "esMatches": [dict(row, sport="D")]}]):
+        client = Mock()
+        client.get.side_effect = [Result(True, 200, body, finished_at=now) for body in [labels, root, *pages]]
+        adapter = MonacoBet(client, lambda: now)
+        adapter._run()
+        batch, = adapter.collect()
+        assert not batch.health.usable and batch.health.state == "invalid_payload"
+        assert not adapter.ready(False) and not batch.coverage.complete
+
+
 def test_backoff():
     from tempfile import TemporaryDirectory
     from types import SimpleNamespace
@@ -1108,6 +1181,8 @@ def run():
     test_indoor()
     test_arbitrage()
     test_poll()
+    test_split_categories()
+    test_invalid_sport_pages()
     test_backoff()
     test_priority()
     test_absent_rotation()
