@@ -53,6 +53,7 @@ const BLOCKER_LABELS_SK = Object.freeze({
   session_FortunaSK_manual_vnc_required: "Účet FortunaSK vyžaduje ručné prihlásenie cez VNC (2FA / zlyhal auto-relogin).",
   session_NikeSK_manual_vnc_required: "Účet NikeSK vyžaduje ručné prihlásenie cez VNC (2FA / zlyhal auto-relogin).",
   manual_vnc_required: "Relácia vyžaduje ručné prihlásenie cez VNC.",
+  execution_in_progress: "Prebieha pokus alebo kontrola relácie. Počkaj na dokončenie.",
   vnc_login_active: "Prebieha VNC prihlásenie — najprv ho dokonči tlačidlom „Hotovo / Skontrolovať“.",
   daily_limit_reached: "Denný limit arbitráží bol vyčerpaný.",
 });
@@ -97,6 +98,7 @@ const ACTION_LABELS_SK = Object.freeze({
   storno_confirm: "Potvrdenie storna",
   dry_run_halt: "Dry-run zastavenie pred podaním",
   clear_betslip: "Vyčistenie tiketu",
+  dry_run_cleanup: "Vyčistenie tiketov po skúške",
   dismiss_overlay: "Zatvorenie prekrytia",
   error: "Chyba kroku",
 });
@@ -130,6 +132,8 @@ const OUTCOME_META = Object.freeze({
   success: { label: "OK", tone: "ok" },
   passed: { label: "OK", tone: "ok" },
   dry_run_halt: { label: "Dry-run STOP", tone: "info" },
+  incomplete: { label: "Nedokončené", tone: "bad" },
+  clear_incomplete: { label: "Vyčistenie nepotvrdené", tone: "bad" },
   dry_run: { label: "Dry-run", tone: "info" },
   skipped: { label: "Preskočené", tone: "" },
   warn: { label: "Upozornenie", tone: "warn" },
