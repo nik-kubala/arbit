@@ -1586,7 +1586,10 @@ class ExecBrokerHandler:
         self._active_attempt_id: str | None = None
         self._used_attempt_ids: set[str] = set()
         self._starting_attempt = False
-        self._active_check_bookmaker: str | None = None
+        self._ops_done = threading.Condition(self._state_lock)
+        self._bookmaker_op_in_flight: set[str] = set()
+        self._prepare_blocked: set[str] = set()
+        self._submit_ready: dict[str, Any] = {}
         self._teardown_in_flight: bool = False
         self._cleanup_in_flight: bool = False
         self._cleanup_stopping = False
@@ -1742,6 +1745,8 @@ class ExecBrokerHandler:
             if not self._cleanup_in_flight or self._active_audit_session is not expected_session:
                 return
             self._prepared_cache.clear()
+            self._prepare_blocked.clear()
+            self._submit_ready.clear()
             touched = self._touched_slots
             self._touched_slots = set()
             pending = self._pending_warm_teardown_reason
@@ -1783,7 +1788,7 @@ class ExecBrokerHandler:
         with self._state_lock:
             if self._cleanup_stopping:
                 return
-            if self._starting_attempt or self._cleanup_in_flight or self._active_check_bookmaker is not None:
+            if self._starting_attempt or self._cleanup_in_flight or self._bookmaker_op_in_flight:
                 self._pending_warm_teardown_reason = self._pending_warm_teardown_reason or reason
                 return
             self._cleanup_in_flight = True
@@ -1792,7 +1797,7 @@ class ExecBrokerHandler:
 
     def check_idle_expiry(self) -> None:
         with self._state_lock:
-            if (self._active_attempt_id is None or self._cleanup_in_flight
+            if (self._active_attempt_id is None or self._cleanup_in_flight or self._bookmaker_op_in_flight
                     or time.monotonic() - self._last_activity_ts <= DEFAULT_ATTEMPT_IDLE_SEC):
                 return
             self._cleanup_in_flight = True
@@ -1800,7 +1805,7 @@ class ExecBrokerHandler:
         self._finish_attempt_cleanup(reason="idle_timeout", expected_session=session)
 
     def _start_conflict(self, attempt_id: str) -> dict[str, Any] | None:
-        if (self._active_attempt_id is not None or self._active_check_bookmaker is not None
+        if (self._active_attempt_id is not None or self._bookmaker_op_in_flight
                 or self._teardown_in_flight or self._cleanup_in_flight or self._starting_attempt):
             return _json_err(409, "single_flight_busy", "Iný pokus alebo teardown práve beží v exec-brokeri.")
         if self._close_blocked():
@@ -1874,15 +1879,65 @@ class ExecBrokerHandler:
         rss = rss_fn() if callable(rss_fn) else None
         return psi, rss
 
-    def _execute_prepare_one(self, bookmaker: str, p: Mapping[str, Any]) -> dict[str, Any]:
-        match_url = str(p.get("match_url") or DEFAULT_SESSION_URLS[bookmaker])
+    def _begin_prepare(self, bookmaker: str, session: Any) -> None:
+        # From here on a press is possible. Only a complete, unambiguous result
+        # can lift the veto; clearing a slip cannot prove the press never happened.
+        with self._state_lock:
+            if self._active_audit_session is not session:
+                raise RuntimeError("attempt_changed")
+            self._prepared_cache.pop(bookmaker, None)
+            self._submit_ready.pop(bookmaker, None)
+            self._prepare_blocked.add(bookmaker)
+
+    def _publish_prepare(
+        self, bookmaker: str, session: Any, prep: Any, browser_mode: str, ready_ms: float,
+        *, previous: Any = None,
+    ) -> dict[str, Any]:
+        result = _serialize_prepare_result(
+            prep, tab_count=self._slot_tab_count(bookmaker),
+            browser_mode=browser_mode, browser_ready_ms=ready_ms,
+        )
+        status = result["status"]
+        odds = _dec_or_none(result["observed_odds"])
+        cap = result["max_stake_cents"]
+        ready = getattr(prep, "ready", None)
+        clean = (
+            result["bookmaker"] == bookmaker and result["selection_open"] is not False
+            and odds is not None and odds > 1
+            and (
+                (status == "READY" and ready is True)
+                or (status == "ODDS_DROPPED" and ready is False)
+                or (status == "STAKE_CAPPED" and ready is False and type(cap) is int and 0 <= cap <= 10**12)
+            )
+        )
+        with self._state_lock:
+            if self._active_audit_session is not session:
+                return _json_err(409, "no_active_attempt", "Pokus už nie je aktívny.")
+            if clean:
+                # A price/cap recheck keeps the original proof for another
+                # correction, never for submission at the now stale terms.
+                self._prepared_cache[bookmaker] = previous if previous is not None and not ready else prep
+                if ready:
+                    self._submit_ready[bookmaker] = prep
+                self._prepare_blocked.discard(bookmaker)
+        return {"ok": True, "result": result}
+
+    @staticmethod
+    def _validate_prepare(p: Any) -> dict[str, Any] | None:
+        if not isinstance(p, Mapping):
+            return _json_err(400, "invalid_request", "Chýba request objekt.")
         stake_eur = p.get("stake_eur")
         if isinstance(stake_eur, bool) or not isinstance(stake_eur, int) or not (1 <= stake_eur <= 15):
             return _json_err(400, "invalid_stake", "stake_eur musí byť celé číslo 1..15.")
+        if _dec_or_none(p.get("min_acceptable_odds")) is None:
+            return _json_err(400, "invalid_odds", "Chýba platný min_acceptable_odds.")
+        return None
+
+    def _execute_prepare_one(self, bookmaker: str, p: Mapping[str, Any], session: Any) -> dict[str, Any]:
+        match_url = str(p.get("match_url") or DEFAULT_SESSION_URLS[bookmaker])
         min_odds = _dec_or_none(p.get("min_acceptable_odds"))
         exp_odds = _dec_or_none(p.get("expected_odds"))
-        if min_odds is None:
-            return _json_err(400, "invalid_odds", "Chýba platný min_acceptable_odds.")
+        entered = False
         try:
             adapter, drv, browser_mode, browser_ready_ms = self._acquire_bookmaker(bookmaker)
             with self._state_lock:
@@ -1890,11 +1945,13 @@ class ExecBrokerHandler:
             dirty_fn = getattr(self._browsers, "mark_slot_dirty", None)
             if callable(dirty_fn):
                 dirty_fn(bookmaker)
+            self._begin_prepare(bookmaker, session)
+            entered = True
             prep = adapter.prepare_leg(
                 match_url,
                 str(p.get("market") or ""),
                 str(p.get("selection") or ""),
-                int(stake_eur),
+                p["stake_eur"],
                 min_odds,
                 selection_id=p.get("selection_id"),
                 market_id=p.get("market_id"),
@@ -1902,27 +1959,17 @@ class ExecBrokerHandler:
                 expected_odds=exp_odds,
                 clear_betslip_if_non_empty=bool(p.get("clear_betslip_if_non_empty", False)),
                 allow_balance_below_stake=bool(self._active_dry_run),
-                audit=self._active_audit_session,
+                audit=session,
                 leg=p.get("leg"),
             )
-            with self._state_lock:
-                self._prepared_cache[bookmaker] = prep
             if self._active_dry_run and not getattr(prep, "ready", False):
                 st_val = str(getattr(getattr(prep, "status", None), "value", getattr(prep, "status", "")) or "")
                 if st_val.lower() not in ("betslip_not_empty", "session_unhealthy", "logged_out"):
                     self._clear_betslip_after_dry_run(bookmaker, drv, adapter)
-            return {
-                "ok": True,
-                "result": _serialize_prepare_result(
-                    prep,
-                    tab_count=self._slot_tab_count(bookmaker),
-                    browser_mode=browser_mode,
-                    browser_ready_ms=browser_ready_ms,
-                ),
-            }
+            return self._publish_prepare(bookmaker, session, prep, browser_mode, browser_ready_ms)
         except RuntimeError as exc:
             msg = str(exc)
-            if msg.startswith("cpu_psi_guard:") or msg.startswith("mem_guard:"):
+            if not entered and msg.startswith(("cpu_psi_guard:", "mem_guard:")):
                 code, _, detail = msg.partition(":")
                 return _json_err(503, code, detail)
             return _json_err(503, "prepare_failed", msg)
@@ -1976,7 +2023,7 @@ class ExecBrokerHandler:
                     return _json_err(409, "single_flight_busy", "Prebieha teardown.")
                 deferred = (
                     self._active_attempt_id is not None
-                    or self._active_check_bookmaker is not None
+                    or bool(self._bookmaker_op_in_flight)
                     or self._teardown_in_flight
                 )
                 if not deferred and self._close_blocked():
@@ -2030,7 +2077,7 @@ class ExecBrokerHandler:
             with self._state_lock:
                 if (
                     self._active_attempt_id is not None
-                    or self._active_check_bookmaker is not None
+                    or self._bookmaker_op_in_flight
                     or self._teardown_in_flight
                     or self._starting_attempt
                     or self._cleanup_in_flight
@@ -2174,23 +2221,111 @@ class ExecBrokerHandler:
             except Exception as exc:
                 return _json_err(503, "audit_step_failed", f"Zápis kroku zlyhal: {type(exc).__name__}")
 
+        if op == "finish_attempt":
+            attempt_id = _validate_attempt_id(req.get("attempt_id"))
+            if attempt_id is None:
+                return _json_err(400, "invalid_request", "Neplatné attempt_id.")
+            summary = req.get("summary")
+            req_teardown_warm = bool(req.get("teardown_warm", False)) or (
+                isinstance(summary, Mapping) and bool(summary.get("halt_triggered", False))
+            )
+            teardown_reason = str(req.get("teardown_reason") or "pilot_halted")[:120]
+            with self._state_lock:
+                if self._active_attempt_id is None:
+                    return _json_err(409, "no_active_attempt", "Neexistuje aktívny pokus.")
+                if self._active_attempt_id != attempt_id:
+                    return _json_err(409, "attempt_id_mismatch", "Pokus nepatrí aktívnemu attempt_id.")
+                if req_teardown_warm:
+                    self._pending_warm_teardown_reason = self._pending_warm_teardown_reason or teardown_reason
+                if self._cleanup_in_flight:
+                    return _json_err(409, "single_flight_busy", "Prebieha ukončenie pokusu.")
+                self._cleanup_in_flight = True
+                session = self._active_audit_session
+                # The client closes once. Reject new work, but keep the audit
+                # session alive until every admitted operation has returned.
+                self._ops_done.wait_for(lambda: not self._bookmaker_op_in_flight)
+            try:
+                try:
+                    if isinstance(summary, Mapping):
+                        session.write_summary(dict(summary))
+                finally:
+                    session.close()
+                self._audit_store.enforce_retention(protect_attempt_ids={attempt_id})
+            finally:
+                self._finish_attempt_cleanup(reason="attempt_finished", expected_session=session)
+            if self._close_blocked():
+                return self._close_error()
+            return {"ok": True, "attempt_id": attempt_id, "warm_pool": self._warm_pool_snapshot()}
+
+        raw_aid = req.get("attempt_id")
+        attempt_id = _validate_attempt_id(raw_aid)
+        if op == "prepare_parallel":
+            legs = req.get("legs")
+            if not isinstance(legs, Mapping) or not legs:
+                return _json_err(400, "invalid_request", "Chýba legs objekt pre prepare_parallel.")
+            books = tuple(legs)
+        elif op == "clear_betslips_and_park":
+            raw_books = req.get("bookmakers")
+            books = tuple(raw_books) if isinstance(raw_books, list) and raw_books else WARM_BOOKMAKER_ORDER
+        else:
+            books = (req.get("bookmaker"),)
+        if any(not isinstance(b, str) or b not in ALLOWED_BOOKMAKERS for b in books):
+            return _json_err(400, "invalid_bookmaker", "Povolené sú len FortunaSK a NikeSK.")
+
+        with self._state_lock:
+            if self._starting_attempt or self._cleanup_in_flight or self._teardown_in_flight:
+                return _json_err(409, "single_flight_busy", "Prebieha štart alebo ukončenie pokusu.")
+            if op in ("clear_betslips_and_park", "check_session_health"):
+                if raw_aid is not None and attempt_id is None:
+                    return _json_err(400, "invalid_request", "Neplatné attempt_id.")
+                if self._active_attempt_id is not None and attempt_id != self._active_attempt_id:
+                    return _json_err(409, "single_flight_busy", "Prebieha iná operácia v exec-brokeri.")
+                if op == "check_session_health" and self._active_attempt_id is None:
+                    attempt_id = None
+            elif raw_aid is None and op in ("prepare_leg", "recheck_prepared_leg", "submit_leg", "cancel_leg_online"):
+                attempt_id = self._active_attempt_id
+            if attempt_id != self._active_attempt_id or (
+                attempt_id is None and op not in ("clear_betslips_and_park", "check_session_health")
+            ):
+                return _json_err(409, "no_active_attempt", f"{op} vyžaduje aktívny attempt.")
+            if (not self._bookmaker_op_in_flight.isdisjoint(books)
+                    or (attempt_id is None and self._bookmaker_op_in_flight)):
+                return _json_err(409, "bookmaker_operation_busy", "Prebieha operácia pre túto kanceláriu.")
+            if (op in ("prepare_leg", "prepare_parallel", "recheck_prepared_leg", "submit_leg")
+                    and not self._prepare_blocked.isdisjoint(books)):
+                return _json_err(409, "prepare_retry_blocked", "Predchádzajúca príprava má neistý výsledok.")
+            session = self._active_audit_session
+            self._bookmaker_op_in_flight.update(books)
+            self._last_activity_ts = time.monotonic()
+            if op == "clear_betslips_and_park":
+                for bk in books:
+                    self._prepared_cache.pop(bk, None)
+                    self._submit_ready.pop(bk, None)
+
+        try:
+            return self._run_bookmaker_op(op, req, books, attempt_id, session)
+        finally:
+            with self._state_lock:
+                self._bookmaker_op_in_flight.difference_update(books)
+                self._last_activity_ts = time.monotonic()
+                self._ops_done.notify_all()
+                pending = self._pending_warm_teardown_reason if attempt_id is None else None
+                if pending:
+                    self._cleanup_in_flight = True
+                    self._pending_warm_teardown_reason = None
+            if pending:
+                self._stop_browsers(pending)
+                self._end_cleanup(stopped=True)
+
+    def _run_bookmaker_op(
+        self, op: str, req: Mapping[str, Any], books: tuple[str, ...], attempt_id: str | None, session: Any,
+    ) -> dict[str, Any]:
         if op == "prepare_parallel":
             exec_received_at = time.time()
-            attempt_id = _validate_attempt_id(req.get("attempt_id"))
-            if not attempt_id or self._active_attempt_id != attempt_id:
-                return _json_err(409, "no_active_attempt", "prepare_parallel vyžaduje aktívny attempt.")
-            legs_req = req.get("legs")
-            if not isinstance(legs_req, Mapping) or not legs_req:
-                return _json_err(400, "invalid_request", "Chýba legs objekt pre prepare_parallel.")
-            targets: list[tuple[str, Mapping[str, Any]]] = []
-            for bk, leg_payload in legs_req.items():
-                if not isinstance(bk, str) or bk not in ALLOWED_BOOKMAKERS:
-                    return _json_err(400, "invalid_bookmaker", "Povolené sú len FortunaSK a NikeSK.")
-                if not isinstance(leg_payload, Mapping):
-                    return _json_err(400, "invalid_request", f"Neplatný request pre {bk}.")
-                targets.append((bk, leg_payload))
-            self._last_activity_ts = time.monotonic()
-
+            legs = req["legs"]
+            for bk in books:
+                if error := self._validate_prepare(legs[bk]):
+                    return error
             peak_psi, peak_mem = self._sample_resources()
 
             def _update_peaks() -> None:
@@ -2206,8 +2341,8 @@ class ExecBrokerHandler:
             results: dict[str, Any] = {}
             errors: dict[str, Any] = {}
 
-            with ThreadPoolExecutor(max_workers=min(2, len(targets)), thread_name_prefix="exec-prep") as pool:
-                fut_map = {pool.submit(self._execute_prepare_one, bk, payload): bk for bk, payload in targets}
+            with ThreadPoolExecutor(max_workers=len(books), thread_name_prefix="exec-prep") as pool:
+                fut_map = {pool.submit(self._execute_prepare_one, bk, legs[bk], session): bk for bk in books}
                 for fut, bk in fut_map.items():
                     resp = fut.result()
                     _update_peaks()
@@ -2230,27 +2365,11 @@ class ExecBrokerHandler:
             }
 
         if op == "clear_betslips_and_park":
-            raw_aid = req.get("attempt_id")
-            explicit_aid = _validate_attempt_id(raw_aid) if raw_aid is not None else None
-            if raw_aid is not None and explicit_aid is None:
-                return _json_err(400, "invalid_request", "Neplatné attempt_id.")
-            with self._state_lock:
-                if self._teardown_in_flight or self._active_check_bookmaker is not None:
-                    return _json_err(409, "single_flight_busy", "Prebieha iná operácia v exec-brokeri.")
-                if self._active_attempt_id is not None and explicit_aid != self._active_attempt_id:
-                    return _json_err(409, "single_flight_busy", "clear_betslips_and_park vyžaduje zhodné aktívne attempt_id.")
-                if self._active_attempt_id is None and explicit_aid is not None:
-                    return _json_err(409, "no_active_attempt", "Neexistuje aktívny pokus pre zadané attempt_id.")
-            raw_bks = req.get("bookmakers")
-            if isinstance(raw_bks, list) and raw_bks:
-                bks = [b for b in raw_bks if isinstance(b, str) and b in ALLOWED_BOOKMAKERS]
-            else:
-                bks = list(WARM_BOOKMAKER_ORDER)
             park = bool(req.get("park", True))
             cleared: list[str] = []
             failed: list[str] = []
             parked: dict[str, str | None] = {}
-            for bk in bks:
+            for bk in books:
                 if self._is_warm_pool():
                     if not self._browsers.has_active_slot(bk):
                         continue
@@ -2273,9 +2392,6 @@ class ExecBrokerHandler:
                                 failed.append(bk)
                         except Exception:
                             failed.append(bk)
-            with self._state_lock:
-                for bk in bks:
-                    self._prepared_cache.pop(bk, None)
             return {
                 "ok": True,
                 "cleared": cleared,
@@ -2284,67 +2400,15 @@ class ExecBrokerHandler:
                 "warm_pool": self._warm_pool_snapshot(),
             }
 
-        if op == "finish_attempt":
-            attempt_id = _validate_attempt_id(req.get("attempt_id"))
-            if attempt_id is None:
-                return _json_err(400, "invalid_request", "Neplatné attempt_id.")
-            summary = req.get("summary")
-            req_teardown_warm = bool(req.get("teardown_warm", False)) or (
-                isinstance(summary, Mapping) and bool(summary.get("halt_triggered", False))
-            )
-            teardown_reason = str(req.get("teardown_reason") or "pilot_halted")[:120]
-            with self._state_lock:
-                if self._active_attempt_id is None:
-                    return _json_err(409, "no_active_attempt", "Neexistuje aktívny pokus.")
-                if self._active_attempt_id != attempt_id:
-                    return _json_err(409, "attempt_id_mismatch", "Pokus nepatrí aktívnemu attempt_id.")
-                if req_teardown_warm:
-                    self._pending_warm_teardown_reason = self._pending_warm_teardown_reason or teardown_reason
-                if self._cleanup_in_flight:
-                    return _json_err(409, "single_flight_busy", "Prebieha ukončenie pokusu.")
-                self._cleanup_in_flight = True
-                session = self._active_audit_session
-            try:
-                try:
-                    if isinstance(summary, Mapping):
-                        session.write_summary(dict(summary))
-                finally:
-                    session.close()
-                self._audit_store.enforce_retention(protect_attempt_ids={attempt_id})
-            finally:
-                self._finish_attempt_cleanup(reason="attempt_finished", expected_session=session)
-            if self._close_blocked():
-                return self._close_error()
-            return {"ok": True, "attempt_id": attempt_id, "warm_pool": self._warm_pool_snapshot()}
-
-        # Bookmaker operations
-        bookmaker = req.get("bookmaker")
-        if not isinstance(bookmaker, str) or bookmaker not in ALLOWED_BOOKMAKERS:
-            return _json_err(400, "invalid_bookmaker", "Povolené sú len FortunaSK a NikeSK.")
-        explicit_aid = _validate_attempt_id(req.get("attempt_id")) if req.get("attempt_id") is not None else None
-        attempt_id = explicit_aid if req.get("attempt_id") is not None else self._active_attempt_id
-        self._last_activity_ts = time.monotonic()
-
+        bookmaker = books[0]
         if op == "check_session_health":
-            temp_lock = False
-            pause_fn = getattr(self._browsers, "pause_background_warmup", None)
-            if explicit_aid is None and callable(pause_fn):
-                pause_fn()
-            with self._state_lock:
-                # Standalone keep-alive/health probes (explicit_aid is None) MUST NEVER hijack an active attempt or teardown!
-                if (
-                    (self._active_attempt_id is not None and explicit_aid != self._active_attempt_id)
-                    or self._active_check_bookmaker is not None
-                    or self._teardown_in_flight
-                    or self._starting_attempt
-                    or self._cleanup_in_flight
-                ):
-                    return _json_err(409, "single_flight_busy", "Aktívny pokus alebo teardown práve beží v exec-brokeri.")
-                if self._active_attempt_id is None:
-                    if not self._acquire_lock(explicit_aid or f"check-{bookmaker}"):
-                        return _json_err(409, "single_flight_busy", "Single-flight zámok je obsadený.")
-                    self._active_check_bookmaker = bookmaker
-                    temp_lock = True
+            temp_lock = attempt_id is None
+            if temp_lock:
+                pause_fn = getattr(self._browsers, "pause_background_warmup", None)
+                if callable(pause_fn):
+                    pause_fn()
+                if not self._acquire_lock(req.get("attempt_id") or f"check-{bookmaker}"):
+                    return _json_err(409, "single_flight_busy", "Single-flight zámok je obsadený.")
             browser_mode = "cold_fallback"
             try:
                 adapter, drv, browser_mode, _ready_ms = self._acquire_bookmaker(bookmaker)
@@ -2352,7 +2416,7 @@ class ExecBrokerHandler:
                 nav = drv.goto(target_url, timeout_ms=25000)
                 health = adapter.check_session_health(
                     response_meta=nav.to_response_meta(),
-                    audit=self._active_audit_session if self._active_attempt_id == attempt_id else None,
+                    audit=session,
                     leg=req.get("leg"),
                 )
                 return {
@@ -2372,7 +2436,6 @@ class ExecBrokerHandler:
             finally:
                 if temp_lock:
                     with self._state_lock:
-                        self._active_check_bookmaker = None
                         self._cleanup_in_flight = True
                         pending = self._pending_warm_teardown_reason
                         self._pending_warm_teardown_reason = None
@@ -2393,16 +2456,12 @@ class ExecBrokerHandler:
                         self._end_cleanup(stopped=bool(pending))
 
         if op == "prepare_leg":
-            if not attempt_id or self._active_attempt_id != attempt_id:
-                return _json_err(409, "no_active_attempt", "prepare_leg vyžaduje aktívny attempt.")
             p = req.get("request")
-            if not isinstance(p, Mapping):
-                return _json_err(400, "invalid_request", "Chýba request objekt.")
-            return self._execute_prepare_one(bookmaker, p)
+            if error := self._validate_prepare(p):
+                return error
+            return self._execute_prepare_one(bookmaker, p, session)
 
         if op == "recheck_prepared_leg":
-            if not attempt_id or self._active_attempt_id != attempt_id:
-                return _json_err(409, "no_active_attempt", "recheck_prepared_leg vyžaduje aktívny attempt.")
             p = req.get("request") if isinstance(req.get("request"), Mapping) else {}
             with self._state_lock:
                 prep = self._prepared_cache.get(bookmaker)
@@ -2417,32 +2476,19 @@ class ExecBrokerHandler:
                 recheck_fn = getattr(adapter, "recheck_prepared_leg", None)
                 if not callable(recheck_fn):
                     return _json_err(501, "recheck_unsupported", "Adaptér nepodporuje in-place recheck.")
+                self._begin_prepare(bookmaker, session)
                 fresh = recheck_fn(
                     prep,
                     new_stake_eur=new_stake,
                     min_acceptable_odds=min_odds,
-                    audit=self._active_audit_session,
+                    audit=session,
                     leg=p.get("leg"),
                 )
-                # P0-1: NEVER corrupt _prepared_cache with a failed/unready recheck result!
-                if getattr(fresh, "ready", False):
-                    with self._state_lock:
-                        self._prepared_cache[bookmaker] = fresh
-                return {
-                    "ok": True,
-                    "result": _serialize_prepare_result(
-                        fresh,
-                        tab_count=self._slot_tab_count(bookmaker),
-                        browser_mode=browser_mode,
-                        browser_ready_ms=ready_ms,
-                    ),
-                }
+                return self._publish_prepare(bookmaker, session, fresh, browser_mode, ready_ms, previous=prep)
             except Exception as exc:
                 return _json_err(503, "recheck_failed", f"{type(exc).__name__}: {exc}")
 
         if op == "submit_leg":
-            if not attempt_id or self._active_attempt_id != attempt_id:
-                return _json_err(409, "no_active_attempt", "submit_leg vyžaduje aktívny attempt.")
             req_dry = bool(req.get("dry_run", True))
             eff_dry = req_dry or self._active_dry_run
             if not eff_dry and not _is_broker_live_allowed(self._env):
@@ -2453,7 +2499,9 @@ class ExecBrokerHandler:
                 )
             p = req.get("request") if isinstance(req.get("request"), Mapping) else {}
             with self._state_lock:
-                prep = self._prepared_cache.get(bookmaker)
+                prep = self._submit_ready.get(bookmaker)
+                if prep is not self._prepared_cache.get(bookmaker):
+                    prep = None
             if prep is None or not getattr(prep, "ready", False) or not self._bookmaker_slot_ready_for_submit(bookmaker):
                 return _json_err(409, "not_prepared", f"Noha {bookmaker} nie je pripravená v aktívnom prehliadači.")
             try:
@@ -2478,8 +2526,6 @@ class ExecBrokerHandler:
                 return _json_err(503, "submit_failed", f"{type(exc).__name__}: {exc}")
 
         if op == "cancel_leg_online":
-            if not attempt_id or self._active_attempt_id != attempt_id:
-                return _json_err(409, "no_active_attempt", "cancel_leg_online vyžaduje aktívny attempt.")
             req_dry = bool(req.get("dry_run", True))
             eff_dry = req_dry or self._active_dry_run
             if not eff_dry and not _is_broker_live_allowed(self._env):
@@ -2516,8 +2562,6 @@ class ExecBrokerHandler:
                 return _json_err(503, "cancel_failed", f"{type(exc).__name__}: {exc}")
 
         if op == "query_ticket_status":
-            if not explicit_aid or self._active_attempt_id != explicit_aid:
-                return _json_err(409, "no_active_attempt", "query_ticket_status vyžaduje aktívne attempt_id.")
             p = req.get("request") if isinstance(req.get("request"), Mapping) else {}
             ticket_id = str(p.get("ticket_id") or "").strip()
             if not ticket_id:
