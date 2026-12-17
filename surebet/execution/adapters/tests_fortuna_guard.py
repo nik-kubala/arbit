@@ -231,18 +231,123 @@ class FortunaChromiumTests(unittest.TestCase):
             self.assertEqual(audit.record_step.call_args.kwargs['meta']['hit_reason'], 'detached')
         self.assertEqual(self.page.evaluate('events'), ['button'] if hasattr(PlaywrightElement, 'assert_hit_target') else [])
 
-    def _cdp_adapter(self):
+    def _cdp_adapter(self, before_press=None):
         session = self.page.context.new_cdp_session(self.page)
 
         class Client:
             def send(self, method, params, **kwargs):
                 from playwright.sync_api import Error
+                if before_press and method == 'Input.dispatchMouseEvent' and params['type'] == 'mousePressed':
+                    before_press(params)
                 try:
                     return session.send(method, params)
                 except Error as exc:
                     raise BrowserDriverError(str(exc)) from exc
 
         return FortunaSKAdapter(ActiveCdpPageDriver(Client(), session_id='offline'))
+
+    def _fence_slip(self, mode):
+        self.page.mouse.move(700, 500)
+        self.page.set_content(SLIP + '<button hidden type="button" id="cta">IDEM NA TO</button>')
+        self.page.evaluate('''([sel, mode]) => {
+            const remove = document.querySelector(sel), cta = document.querySelector('#cta');
+            for (const el of [remove, cta])
+                Object.assign(el.style, {position:'fixed', left:'104px', top:'104px',
+                    width:'32px', height:'32px', padding:'0', zIndex:el === cta ? '10' : '1'});
+            window.delivered = [];
+            // Target listeners only: not evidence about earlier window capture or navigation.
+            for (const [el, action] of [[remove,'remove'], [cta,'cta']])
+                for (const type of ['pointerdown','mousedown','pointerup','mouseup','click'])
+                    el.addEventListener(type, e => delivered.push(
+                        [action, type, e.target.localName, e.isTrusted, e.clientX, e.clientY]), true);
+            window.entered = false;
+            remove.addEventListener('mouseenter', () => {
+                if (mode === 'move') remove.style.left = '404px';
+                if (mode === 'meaning' || mode === 'ancestor') {
+                    const el = mode === 'meaning' ? remove : remove.parentElement;
+                    el.setAttribute('role','button');
+                    el.setAttribute('aria-label','IDEM NA TO');
+                    el.dataset.unsafeAction = 'cta';
+                }
+                window.entered = true;
+            }, {once:true});
+        }''', [REMOVE, mode])
+
+    def test_fence_clean_svg_use(self):
+        for driver, adapter in [('cdp', self._cdp_adapter()), ('pw', self.adapter)]:
+            with self.subTest(driver=driver):
+                self._fence_slip('clean')
+                self.assertTrue(adapter.clear_betslip())
+                self.assertEqual(self.page.evaluate('delivered'), [
+                    ['remove', event, 'use', True, 120, 120]
+                    for event in ('pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click')
+                ])
+
+    def test_fence_hover_change_aborts_before_press(self):
+        for driver in ('cdp', 'pw'):
+            for mode in ('move', 'meaning', 'ancestor'):
+                with self.subTest(driver=driver, mode=mode):
+                    self._fence_slip(mode)
+                    presses = []
+                    adapter = self._cdp_adapter(presses.append) if driver == 'cdp' else self.adapter
+                    ok = adapter.clear_betslip()
+                    self.assertTrue(self.page.evaluate('entered'))
+                    self.assertEqual(self.page.evaluate('delivered'), [])
+                    self.assertEqual(presses, [])
+                    self.assertFalse(ok)
+
+    def test_fence_promo_move_during_before_screenshot_aborts(self):
+        for driver, adapter in [('cdp', self._cdp_adapter()), ('pw', self.adapter)]:
+            with self.subTest(driver=driver):
+                self.page.mouse.move(700, 500)
+                self.promo(CLOSE.replace('type=', 'style="position:fixed;left:104px;top:104px;'
+                                         'width:32px;height:32px" type='))
+                self.page.evaluate('''() => {
+                    window.delivered = [];
+                    for (const type of ['pointerdown','click'])
+                        document.querySelector('button').addEventListener(type, e =>
+                            delivered.push([type, e.clientX, e.clientY, e.isTrusted]));
+                }''')
+                screenshot = adapter._safe_screenshot
+                moved = False
+
+                def screenshot_then_move():
+                    nonlocal moved
+                    png = screenshot()
+                    if not moved:
+                        self.assertTrue(png)
+                        self.page.evaluate("document.querySelector('button').style.left = '404px'")
+                        moved = True
+                    return png
+
+                audit = Mock(spec=['record_step'])
+                with patch.object(adapter, '_safe_screenshot', screenshot_then_move):
+                    ok = adapter.clear_betslip(audit=audit)
+                self.assertTrue(moved)
+                dismiss_xy = [c.kwargs['click_xy'] for c in audit.record_step.call_args_list
+                              if c.kwargs['action'] == 'dismiss_overlay']
+                self.assertEqual(self.page.evaluate('delivered'), [], f'dismiss audit: {dismiss_xy}')
+                self.assertEqual(dismiss_xy, [])
+                self.assertFalse(ok)
+
+    def test_fence_cdp_cta_after_last_hit_no_delivery_or_retry(self):
+        self._fence_slip('clean')
+        hits = []
+
+        def reveal_before_forward(params):
+            hits.append(self.page.evaluate('''({x,y}) => {
+                document.querySelector('#cta').hidden = false;
+                return document.elementFromPoint(x,y).id;
+            }''', params))
+
+        audit = Mock(spec=['record_step'])
+        ok = self._cdp_adapter(reveal_before_forward).clear_betslip(audit=audit)
+        self.assertEqual(hits, ['cta'])
+        self.assertEqual(self.page.evaluate('delivered'), [])
+        self.assertFalse(ok)
+        step = audit.record_step.call_args.kwargs
+        self.assertEqual(step['outcome'], 'clear_incomplete')
+        self.assertTrue(step['error'].startswith('input_driver_error:'), step['error'])
 
     def test_late_promo_pilot_evidence_without_artifacts(self):
         for driver, adapter in [('cdp', self._cdp_adapter()), ('pw', self.adapter)]:
