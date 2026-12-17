@@ -2856,11 +2856,12 @@ class _FakeLocator:
 
     def evaluate(self, expr: str, arg: Any = None, **_kw: Any) -> Any:
         if "fence(" in expr:
-            return {"x": 20, "y": 10} if arg == "arm" else True
+            if arg == "edit":
+                state = self._focus.pop(0)
+                return state["focused"] and not state["readonly"]
+            return {"x": 0, "y": 0} if arg == "arm" else True
         if "elementFromPoint" in expr:
             return self._hits.pop(0) if self._hits else {"ok": True, "reason": "ok"}
-        if "activeElement" in expr:
-            return self._focus.pop(0) if self._focus else {"focused": True, "readonly": False}
         return None
 
     def evaluate_handle(self, *args, **kw):
@@ -2883,7 +2884,18 @@ class _FakeLocator:
     def focus(self, **_kw: Any) -> None:
         self.focus_count += 1
 
-    def fill(self, value: str, **_kw: Any) -> None:
+    @property
+    def page(self):
+        return self
+
+    @property
+    def keyboard(self):
+        return self
+
+    def press(self, key):
+        pass
+
+    def insert_text(self, value: str) -> None:
         self.fill_calls.append(str(value))
 
     def get_attribute(self, name: str, **_kw: Any) -> Optional[str]:
@@ -2921,6 +2933,9 @@ class _FakeCdpDriver:
             if params.get("returnByValue") is False:
                 return {"result": {"objectId": "fence-1"}}
             if params["objectId"] == "fence-1":
+                if params["arguments"][0]["value"] == "edit":
+                    state = self._focus.pop(0)
+                    return {"result": {"value": state["focused"] and not state["readonly"]}}
                 return {"result": {"value": True}}
             if "elementFromPoint" in decl:
                 nxt = self._hits.pop(0) if self._hits else True
@@ -2931,9 +2946,6 @@ class _FakeCdpDriver:
                     return {"result": {"value": val}}
                 ok = bool(nxt)
                 return {"result": {"value": {"ok": ok, "reason": "ok" if ok else "occluded"}}}
-            if "activeElement" in decl:
-                val = self._focus.pop(0) if self._focus else {"focused": True, "readonly": False}
-                return {"result": {"value": val}}
             return {"result": {}}
         if method == "DOM.getBoxModel":
             b = self._box
@@ -3474,6 +3486,81 @@ class TestRealChromiumHitTarget(unittest.TestCase):
                         # No stale capture may intercept a later independent gesture at the same point.
                         page.mouse.click(68, 28)
                         self.assertEqual(page.evaluate("seen.at(-1)"), "click")
+            browser.close()
+
+    def test_original_field_only(self) -> None:
+        from playwright.sync_api import sync_playwright
+        from surebet.execution.adapters.driver import ActiveCdpPageDriver
+
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=_find_chrome(), args=[
+                "--disable-background-networking", "--host-resolver-rules=MAP * ~NOTFOUND"])
+            page = browser.new_page(offline=True, service_workers="block")
+            session = page.context.new_cdp_session(page)
+
+            class Client:
+                def send(self, method, params, **kwargs):
+                    return session.send(method, params)
+
+            for backend in ("cdp", "pw"):
+                for phase, mutation in (
+                    ("before", "stake.type='password'"),
+                    ("before", "stake.autocomplete='one-time-code'"),
+                    ("before", "stake.autocomplete='current-password'"),
+                    ("before", "stake.name='otp'"),
+                    ("audit", "stake.replaceWith(stake.cloneNode())"),
+                    ("audit", "stake.type='number'"),
+                    ("focus", "stake.dataset.atid='other'"),
+                    ("focus", "stake.type='password'"),
+                    ("focus", "stake.replaceWith(stake.cloneNode())"),
+                    ("focus", "other.focus()"),
+                    ("focus", "other.focus();stake.focus()"),
+                    ("beforeinput", "if(e.inputType==='insertText')other.focus()"),
+                    ("beforeinput", "if(e.inputType==='insertText')stake.type='password'"),
+                    ("keydown", "e.preventDefault()"),
+                    ("keyup", "if(e.key==='a')other.focus()"),
+                    ("keyup", "if(e.key==='Backspace')other.focus()"),
+                    ("input", "if(e.inputType==='deleteContentBackward')other.focus()"),
+                    ("read", "stake.type='password'"),
+                    ("read", "stake.autocomplete='one-time-code'"),
+                    ("read", "stake.replaceWith(stake.cloneNode())"),
+                    ("ok", ""),
+                ):
+                    if backend == "pw" and "Back" in mutation:
+                        continue  # PW replaces the selection without a separate deletion.
+                    with self.subTest(backend=backend, phase=phase, mutation=mutation):
+                        page.set_content('<input id="stake" value="1"><input id="other">')
+                        page.evaluate("""() => {
+                            window.writes = 0;
+                            document.oninput = e => {
+                                if (e.inputType !== 'deleteContentBackward') writes++;
+                            };
+                        }""")
+                        if phase == "before":
+                            page.evaluate(f"() => {{ {mutation} }}")
+                        elif phase in ("focus", "keydown", "keyup", "input", "beforeinput"):
+                            page.evaluate(f"() => stake.addEventListener('{phase}', e => {{ {mutation} }})")
+                        if backend == "cdp":
+                            target = ActiveCdpPageDriver(Client(), session_id="offline").query_all("#stake")[0]
+                        else:
+                            target = PlaywrightElement(page.locator("#stake"))
+                        if phase == "before":
+                            self.assertEqual(target.input_value(), "")
+                        else:
+                            target.assert_hit_target()
+                        if phase == "audit":
+                            page.evaluate(f"() => {{ {mutation} }}")
+                        if phase in ("ok", "read"):
+                            target.fill("57")
+                            page.evaluate(f"() => {{ {mutation} }}")
+                            self.assertEqual(target.input_value(), "57" if phase == "ok" else "")
+                        else:
+                            with self.assertRaises(BrowserDriverError) as err:
+                                target.fill("57", timeout_ms=600)
+                            if phase not in ("audit", "before"):
+                                self.assertIs(type(err.exception), BrowserDriverError)
+                            self.assertEqual(page.evaluate("writes"), 0)
+                            self.assertEqual(page.evaluate("other.value"), "")
             browser.close()
 
     def test_playwright_failed_hover_original_node_only(self) -> None:

@@ -113,19 +113,26 @@ _HIT_TEST_JS = (
     " if (n === document || n === window) break; }"
     " return fail('occluded', hit); }"
 )
-# Focus guard before any write: focus el, report whether it actually took focus + readonly.
-_FOCUS_CHECK_JS = (
-    "(el) => { try { el.focus(); } catch (e) {}"
-    " return {focused: document.activeElement === el, readonly: !!el.readOnly}; }"
-)
+# Never read a value to decide whether it is safe to read.
+_FIELD_JS = r"""el => {
+    if (!el.isConnected || !(el instanceof HTMLInputElement) ||
+        !['text','number','tel'].includes(el.type) || el.matches(':autofill')) return false;
+    const auto = (el.getAttribute('autocomplete') ?? el.form?.getAttribute('autocomplete') ?? '').trim();
+    if (auto && !/^off$/i.test(auto)) return false;
+    const sensitive = /password|passwd|passcode|otp|one.time|verification|security.code|2fa|mfa|pin\b|cvv|cvc|heslo|overovací/i;
+    return !['id','name','aria-label','placeholder','title','data-test','data-atid']
+        .some(k => sensitive.test(el.getAttribute(k) || ''));
+}"""
+_READ_FIELD = "(el) => (" + _FIELD_JS + ")(el) ? el.value : ''"
 # CDP binds the resolved node as `this`; Playwright passes it as the first argument.
 _CDP_HIT_TEST = "function(pt){return (" + _HIT_TEST_JS + ")(this, pt)}"
-_CDP_FOCUS_CHECK = "function(){return (" + _FOCUS_CHECK_JS + ")(this)}"
+_CDP_READ_FIELD = "function(){return (" + _READ_FIELD + ")(this)}"
 
 # One isolated pointer, one native gesture. No DOM writes or global registry. Keep the
-# proof in the renderer; only geometry and booleans may cross the driver boundary.
+# proof in the renderer; only an explicit safe field read returns input content.
 _FENCE_JS = r"""(el, [x, y, parent]) => {
-    const names = /^(?:id|type|role|href|xlink:href|for|title|alt|name|target|form|formaction|formmethod|action|disabled|readonly|inert|hidden|aria-.*|data-(?:test.*|atid|.*id|unsafe-action|harness-trap|action))$/;
+    const safeField = """ + _FIELD_JS + r""";
+    const names = /^(?:id|type|role|href|xlink:href|for|title|alt|name|target|form|formaction|formmethod|action|disabled|readonly|inert|hidden|autocomplete|inputmode|placeholder|aria-.*|data-(?:test.*|atid|.*id|unsafe-action|harness-trap|action))$/;
     const meaning = n => {
         const attrs = n.getAttributeNames().filter(k => names.test(k)).sort()
             .map(k => [k, n.getAttribute(k)]);
@@ -164,6 +171,41 @@ _FENCE_JS = r"""(el, [x, y, parent]) => {
         return !n && getComputedStyle(el).visibility === 'visible' &&
             getComputedStyle(el).pointerEvents !== 'none';
     };
+    const editable = () => valid() && (parent || (safeField(el) && !el.readOnly));
+    const focused = () => !rejected && editable() && document.activeElement === el && document.hasFocus();
+    const keys = ['keydown','keyup','beforeinput','input','blur'];
+    let editing = false, wrote = false, pendingInput, selectKey;
+    // Blink can send the default insertion to a different field if a handler
+    // moves focus during beforeinput. Cancel that original event synchronously.
+    function lostFocus(e) {
+        if (e.isTrusted && (e.target === el || e.target === window)) {
+            rejected = true;
+            pendingInput?.preventDefault();
+        }
+    }
+    function beforeDefault(e) {
+        if (!e.isTrusted) return;
+        try {
+            if (!parent && e.target === el && focused()) return;
+        } catch {}
+        rejected = true;
+        e.preventDefault();
+    }
+    function keyboard(e) {
+        if (!e.isTrusted) return;
+        if (e.type === 'blur') return lostFocus(e);
+        try {
+            if (!parent && e.target === el && focused()) {
+                if (e.type === 'keydown' && e.key === 'a') selectKey = e;
+                if (e.type === 'beforeinput') pendingInput = e;
+                if (e.type === 'input') wrote = true;
+                return;
+            }
+        } catch {}
+        rejected = true;
+        e.preventDefault();
+        e.stopImmediatePropagation();
+    }
     const events = ['pointerdown','mousedown','pointerup','mouseup','click'];
     const watched = [...events, 'auxclick', 'dblclick', 'contextmenu', 'submit'];
     let step = 0, rejected = false, armed = false, timer;
@@ -188,7 +230,11 @@ _FENCE_JS = r"""(el, [x, y, parent]) => {
     function stop() {
         clearTimeout(timer);
         for (const name of watched) window.removeEventListener(name, capture, true);
-        armed = false;
+        for (const name of keys) window.removeEventListener(name, keyboard, true);
+        window.removeEventListener('blur', lostFocus, true);
+        window.removeEventListener('beforeinput', beforeDefault);
+        pendingInput = selectKey = null;
+        armed = editing = false;
     }
     return (op, node) => {
         if (op === 'stop') {
@@ -197,6 +243,33 @@ _FENCE_JS = r"""(el, [x, y, parent]) => {
             return ok;
         }
         if (op === 'cancel') { rejected = true; return true; }
+        if (op === 'field') {
+            if (!editable()) return false;
+            window.addEventListener('blur', lostFocus, true);
+            timer = setTimeout(stop, 6500);
+            return true;
+        }
+        if (op === 'read') return !parent && focused() ? el.value : '';
+        if (op === 'edit') {
+            if (editing || !focused()) return false;
+            editing = true;
+            clearTimeout(timer);
+            timer = setTimeout(stop, 6500);
+            window.addEventListener('beforeinput', beforeDefault);
+            for (const name of keys)
+                window.addEventListener(name, keyboard, {capture:true, passive:false});
+            return true;
+        }
+        if (op === 'focused') return editing && focused();
+        if (op === 'selected') return editing && focused() && (parent ||
+            (selectKey && !selectKey.defaultPrevented && (el.type === 'number' ||
+            (el.selectionStart === 0 && el.selectionEnd === el.value.length))));
+        if (op === 'empty') return editing && focused() && (parent || !el.value);
+        if (op === 'finish') {
+            const ok = editing && focused() && (parent || wrote || !el.value);
+            stop();
+            return ok;
+        }
         if (op === 'same') return el === node && valid();
         if (!valid()) return false;
         if (op === 'check') return true;
@@ -204,6 +277,7 @@ _FENCE_JS = r"""(el, [x, y, parent]) => {
         if (op === 'offset') return offset;
         if (op !== 'arm' || armed) return false;
         armed = true;
+        clearTimeout(timer);
         timer = setTimeout(stop, 6500);
         for (const name of watched)
             window.addEventListener(name, capture, {capture:true, passive:false});
@@ -559,11 +633,17 @@ class PlaywrightElement:
 
     def input_value(self) -> str:
         try:
-            val = self._locator.input_value(timeout=2000)
-            return str(val) if val is not None else ""
+            if self._point is None:
+                val = self._locator.evaluate(_READ_FIELD, timeout=2000)
+            elif self._proof:
+                val = self._command(self._proof[-1], "read")
+            else:
+                return ""
+            return val if isinstance(val, str) else ""
         except Exception:
-            attr = self.get_attribute("value")
-            return attr if attr is not None else ""
+            return ""
+        finally:
+            self._release_proof()
 
     def get_attribute(self, name: str) -> Optional[str]:
         try:
@@ -775,32 +855,31 @@ class PlaywrightElement:
         finally:
             self._release_proof()
 
+    def _require_field(self, op: str) -> None:
+        if not self._proof or any(self._command(p, op) is not True for p in self._proof):
+            raise BrowserDriverError("Original field unavailable")
+
     def fill(self, value: str, *, timeout_ms: int = 5000) -> None:
-        via = min(int(timeout_ms), 5000)
-        # Hit-test BEFORE focus: a pointer-events:none / inert / occluded input
-        # must never receive focus or a write, even though Playwright fill
-        # normally focuses first.
-        self.assert_hit_target()
+        wait = max(1, min(int(timeout_ms), 5000))
         try:
-            self._locator.focus(timeout=via)
-        except Exception as exc:
-            raise BrowserDriverError(f"Focus failed before fill: {exc}") from None
-        try:
-            state = self._locator.evaluate(_FOCUS_CHECK_JS, timeout=via)
+            with self._pin(wait) as target:
+                self._verify(target, wait)
+                self._require_field("field")
+                target._locator.focus()
+                self._verify(target, wait)
+                self._require_field("edit")
+                # Locator.fill and ElementHandle.fill may refocus after a redirect.
+                keyboard = target._locator.owner_frame().page.keyboard
+                keyboard.press("ControlOrMeta+a")
+                self._require_field("selected")
+                if value:
+                    keyboard.insert_text(str(value))
+                else:
+                    keyboard.press("Backspace")
+                self._require_field("finish")
         except Exception:
-            state = None
-        if not isinstance(state, Mapping) or not state.get("focused"):
-            raise BrowserDriverError("Element did not take focus; refusing fill (stale or replaced locator?)")
-        if state.get("readonly"):
-            raise BrowserDriverError("Element is readonly; refusing fill")
-        # Re-hit-check after focus: click may have moved / overlay may have appeared.
-        self.assert_hit_target()
-        try:
-            self._locator.fill(str(value), timeout=timeout_ms)
-        except BrowserDriverError:
-            raise
-        except Exception as exc:
-            raise BrowserDriverError(f"Fill failed: {exc}") from None
+            self._release_proof()
+            raise BrowserDriverError("Field delivery uncertain") from None
 
     def query_all(self, selector: str) -> list[BrowserElement]:
         try:
@@ -1300,13 +1379,6 @@ class ActiveCdpElement:
             close=_mk("close"),
         )
 
-    def _focus_check(self) -> Optional[dict[str, Any]]:
-        try:
-            value = self._call_on_remote(_CDP_FOCUS_CHECK)
-            return value if isinstance(value, Mapping) else None
-        except Exception:
-            return None
-
     def get_attribute(self, name: str) -> Optional[str]:
         try:
             res = self._driver._send("DOM.getAttributes", {"nodeId": self._node_id})
@@ -1336,13 +1408,12 @@ class ActiveCdpElement:
 
     def input_value(self) -> str:
         try:
-            value = self._call_on_remote(
-                "function(){return this.isConnected && this.matches('input,textarea') && this.type !== 'password'"
-                " ? this.value : null}"
-            )
-        except BrowserDriverError:
+            value = self._call_on_remote(_CDP_READ_FIELD) if self._point is None else self._command("read")
+            return value if isinstance(value, str) else ""
+        except Exception:
             return ""
-        return value if isinstance(value, str) else ""
+        finally:
+            self._release_proof()
 
     def is_enabled(self) -> bool:
         if self.get_attribute("disabled") is not None:
@@ -1457,6 +1528,12 @@ class ActiveCdpElement:
         del timeout_ms
         self.assert_hit_target()
         try:
+            self._dispatch_click()
+        finally:
+            self._release_proof()
+
+    def _dispatch_click(self) -> None:
+        try:
             cx, cy = self._point
             send = self._driver._send
             method = "Input.dispatchMouseEvent"
@@ -1476,41 +1553,40 @@ class ActiveCdpElement:
                     raise
                 finally:
                     send(method, {"type": "mouseReleased", **args})
-                if not self._release_proof():
+                if self._command("stop") is not True:
                     raise BrowserDriverError("Unverified delivery")
             except Exception:
                 raise BrowserDriverError("Click delivery uncertain") from None
-        finally:
-            self._release_proof()
+        except BrowserDriverError:
+            raise
+        except Exception:
+            raise BrowserDriverError("Click target check failed") from None
+
+    def _require_field(self, op: str) -> None:
+        if self._command(op) is not True:
+            raise BrowserDriverError("Original field unavailable")
 
     def fill(self, value: str, *, timeout_ms: int = 5000) -> None:
-        self.click(timeout_ms=timeout_ms)
-        self._driver._send("DOM.focus", {"nodeId": self._node_id})
-        focused = self._focus_check()
-        if not focused or not focused.get("focused"):
-            raise BrowserDriverError("Element did not take focus; refusing fill (stale or replaced locator?)")
-        if focused.get("readonly"):
-            raise BrowserDriverError("Element is readonly; refusing fill")
-        self._validate_hit()
-        # Clear existing value via Ctrl+A / Backspace, then insert text cleanly.
-        self._driver._send(
-            "Input.dispatchKeyEvent",
-            {"type": "rawKeyDown", "modifiers": 2, "windowsVirtualKeyCode": 65, "key": "a"},
-        )
-        self._driver._send(
-            "Input.dispatchKeyEvent",
-            {"type": "keyUp", "modifiers": 2, "windowsVirtualKeyCode": 65, "key": "a"},
-        )
-        self._driver._send(
-            "Input.dispatchKeyEvent",
-            {"type": "rawKeyDown", "windowsVirtualKeyCode": 8, "key": "Backspace"},
-        )
-        self._driver._send(
-            "Input.dispatchKeyEvent",
-            {"type": "keyUp", "windowsVirtualKeyCode": 8, "key": "Backspace"},
-        )
-        if value:
-            self._driver._send("Input.insertText", {"text": str(value)})
+        del timeout_ms
+        self.assert_hit_target()
+        try:
+            self._require_field("field")
+            self._dispatch_click()
+            self._require_field("edit")
+            for key, code, modifiers in (("a", 65, 2), ("Backspace", 8, 0)):
+                for kind in ("rawKeyDown", "keyUp"):
+                    self._require_field("focused")
+                    params = {"type": kind, "modifiers": modifiers, "windowsVirtualKeyCode": code, "key": key}
+                    if key == "a" and kind == "rawKeyDown":
+                        params["commands"] = ["selectAll"]  # Ctrl+A alone is not select-all on macOS.
+                    self._driver._send("Input.dispatchKeyEvent", params)
+                self._require_field("selected" if key == "a" else "empty")
+            if value:
+                self._driver._send("Input.insertText", {"text": str(value)})
+            self._require_field("finish")
+        except Exception:
+            self._release_proof()
+            raise BrowserDriverError("Field delivery uncertain") from None
 
     def query_all(self, selector: str) -> list[BrowserElement]:
         try:
