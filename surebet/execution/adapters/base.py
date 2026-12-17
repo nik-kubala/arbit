@@ -3410,7 +3410,7 @@ class BaseBrowserExecutionAdapter:
                 audit=eff_audit,
                 leg=leg,
                 state="PREPARE",
-                action="submit_readiness",
+                action="pre_submit_check",
                 selector=sub_sel,
                 expected_odds=min_odds,
                 observed_odds=fresh_odds,
@@ -3904,7 +3904,7 @@ class BaseBrowserExecutionAdapter:
                 audit=eff_audit,
                 leg=leg,
                 state="RECHECK",
-                action="submit_readiness",
+                action="pre_submit_check",
                 selector=sub_sel,
                 expected_odds=min_odds,
                 observed_odds=observed_odds,
@@ -5533,6 +5533,20 @@ class BaseBrowserExecutionAdapter:
         storno_btn = storno_btns[0]
         storno_xy, storno_xy_err = self._prepare_click_target(storno_btn)
         if storno_xy_err is not None or storno_xy is None:
+            seq = self._record_audit(
+                audit=eff_audit,
+                leg=leg,
+                state="STORNO",
+                action="storno_click",
+                selector=storno_sel,
+                ticket_id=clean_tid,
+                outcome="hit_target_blocked" if (storno_xy_err or "").startswith("hit_target_blocked") else "storno_unavailable",
+                error_code=AnomalyCode.STORNO_FAILED.value,
+                error=storno_xy_err,
+                after_screenshot=self._safe_screenshot(),
+                dom_snapshot=row_dom,
+                meta={**self._occlusion_meta(selector=storno_sel), "zero_storno_click": True},
+            )
             return StornoResult(
                 status=StornoStatus.STORNO_FAILED,
                 bookmaker=self._bookmaker,
@@ -5545,6 +5559,7 @@ class BaseBrowserExecutionAdapter:
                 anomaly_code=AnomalyCode.STORNO_FAILED,
                 reason=f"storno_button_unclickable:{storno_xy_err}",
                 session_health=health,
+                audit_step_seq=seq,
             )
 
         storno_label = _norm_text(storno_btn.inner_text())
@@ -5744,7 +5759,7 @@ class BaseBrowserExecutionAdapter:
                             error_code=AnomalyCode.UNCERTAIN.value,
                             error=f"storno_confirm_unclickable:{conf_xy_err}",
                             after_screenshot=self._safe_screenshot(),
-                            meta={"dual_proof_confirmed": False},
+                            meta={**self._occlusion_meta(selector=conf_sel), "zero_retry": True, "dual_proof_confirmed": False},
                         )
                         return StornoResult(
                             status=StornoStatus.UNCERTAIN,
@@ -5765,40 +5780,12 @@ class BaseBrowserExecutionAdapter:
                     before_conf_png = self._safe_screenshot()
                     try:
                         conf_btn.click(timeout_ms=click_timeout_ms)
-                    except ElementClickInterceptedError as exc:
-                        after_conf_err_png = self._safe_screenshot()
-                        seq = self._record_audit(
-                            audit=eff_audit,
-                            leg=leg,
-                            state="STORNO",
-                            action="storno_confirm",
-                            selector=conf_sel,
-                            element_text=conf_label,
-                            click_xy=conf_xy,
-                            ticket_id=clean_tid,
-                            outcome="hit_target_blocked",
-                            error_code=AnomalyCode.STORNO_FAILED.value,
-                            error=sanitize_text(str(exc)),
-                            before_screenshot=before_conf_png,
-                            after_screenshot=after_conf_err_png,
-                            meta=self._occlusion_meta(selector=conf_sel, exc=exc),
-                        )
-                        return StornoResult(
-                            status=StornoStatus.STORNO_FAILED,
-                            bookmaker=self._bookmaker,
-                            ticket_id=clean_tid,
-                            dry_run=False,
-                            verified=False,
-                            observed_at=self._now(now_ts),
-                            storno_window_seconds=self.storno_window_seconds,
-                            storno_selector=storno_sel,
-                            storno_xy=storno_xy,
-                            anomaly_code=AnomalyCode.STORNO_FAILED,
-                            reason=f"hit_target_blocked:{sanitize_text(str(exc))}",
-                            session_health=health,
-                            audit_step_seq=seq,
-                        )
                     except Exception as exc:
+                        # The trigger was already pressed, even if confirmation was intercepted before dispatch.
+                        intercepted = isinstance(exc, ElementClickInterceptedError)
+                        meta = {"zero_retry": True, "dual_proof_confirmed": False}
+                        if intercepted:
+                            meta.update(self._occlusion_meta(selector=conf_sel, exc=exc))
                         after_conf_err_png = self._safe_screenshot()
                         unc_seq = self._record_audit(
                             audit=eff_audit,
@@ -5814,8 +5801,8 @@ class BaseBrowserExecutionAdapter:
                             error=f"storno_confirm_exception:{sanitize_text(str(exc))}",
                             before_screenshot=before_conf_png,
                             after_screenshot=after_conf_err_png,
-                            mark_click=True,
-                            meta={"zero_retry": True, "dual_proof_confirmed": False},
+                            mark_click=not intercepted,
+                            meta=meta,
                         )
                         return StornoResult(
                             status=StornoStatus.UNCERTAIN,

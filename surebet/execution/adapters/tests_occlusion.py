@@ -17,10 +17,12 @@ import unittest
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
+from surebet.execution.adapter import CancelStatus
 from surebet.execution.adapters import (
     AdapterPrepareStatus,
     AdapterSubmitStatus,
@@ -28,11 +30,13 @@ from surebet.execution.adapters import (
     BrowserDriverError,
     FortunaSKAdapter,
     PilotArmGuard,
+    StornoStatus,
 )
 from surebet.execution.adapters.driver import ElementClickInterceptedError
 from surebet.execution.adapters.tests_adapters import (
     FakeElement,
     _build_fortuna_match_driver,
+    _build_storno_driver,
 )
 from surebet.execution.audit import AuditRecorder, read_attempt
 
@@ -80,6 +84,84 @@ def _prepare(adapter: FortunaSKAdapter) -> Any:
 
 
 class TestHitTargetObstruction(unittest.TestCase):
+    def test_submit_readiness_obstruction_is_audited_on_prepare_and_recheck(self) -> None:
+        for phase in ("PREPARE", "RECHECK"):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as tmp:
+                drv, state = _build_fortuna_match_driver(odds="2.15")
+                with AuditRecorder(audit_root=Path(tmp) / "audit", bookmaker="FortunaSK", dry_run=True) as rec:
+                    adapter = FortunaSKAdapter(drv, audit=rec, poll_interval_s=0.01)
+                    if phase == "RECHECK":
+                        prep = _prepare(adapter)
+                        self.assertTrue(prep.ready, prep.reason)
+                    _occlude_after(state["submit_btn"], pass_times=0)
+                    res = _prepare(adapter) if phase == "PREPARE" else adapter.recheck_prepared_leg(prep)
+                    self.assertFalse(res.ready)
+                    self.assertEqual(res.status, AdapterPrepareStatus.SUBMIT_UNAVAILABLE)
+                    self.assertEqual(state["submit_clicks"], 0)
+                    step = read_attempt(rec.attempt_dir).steps[-1]
+                    self.assertEqual(step["step_seq"], res.audit_step_seq)
+                    self.assertEqual((step["state"], step["action"]), (phase, "pre_submit_check"))
+                    self.assertEqual(step["outcome"], "hit_target_blocked")
+                    self.assertEqual(step["meta"]["hit_target"], "blocked")
+
+    def test_storno_trigger_obstructed_before_first_press_is_audited_failure(self) -> None:
+        drv, state = _build_storno_driver()
+        row = next(r for r in drv.elements['[data-test="open-ticket-row"]'] if r.attrs["data-ticket-id"] == "FT-9001")
+        trigger = row.children['[data-test="storno-button"]'][0]
+        _occlude_after(trigger, pass_times=0)
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        rec = self.enterContext(AuditRecorder(audit_root=Path(tmp) / "audit", bookmaker="FortunaSK", dry_run=False))
+        guard = PilotArmGuard.armed(arm_token="arm-storno", env={"PHASE_B_LIVE_EXECUTION": "1"})
+        adapter = FortunaSKAdapter(drv, pilot_guard=guard, audit=rec)
+        res = adapter.cancel_leg_online("FT-9001", accepted_at=1000, now_ts=1050, expected_stake_eur=5, dry_run=False)
+        self.assertEqual((res.status, res.anomaly_code), (StornoStatus.STORNO_FAILED, AnomalyCode.STORNO_FAILED))
+        self.assertFalse(res.verified)
+        self.assertEqual((state["storno_clicks"], state["confirm_clicks"]), (0, 0))
+        step = read_attempt(rec.attempt_dir).steps[-1]
+        self.assertEqual(step["step_seq"], res.audit_step_seq)
+        self.assertEqual((step["action"], step["outcome"]), ("storno_click", "hit_target_blocked"))
+        self.assertEqual(step["error_code"], AnomalyCode.STORNO_FAILED.value)
+        self.assertEqual(step["meta"]["hit_target"], "blocked")
+        self.assertEqual(step["meta"]["hit_reason"], "occluded")
+        self.assertTrue(step["meta"]["zero_storno_click"])
+
+    def test_storno_confirm_obstruction_after_trigger_is_uncertain_without_retry(self) -> None:
+        for blocked_at in ("assert_hit_target", "click"):
+            with self.subTest(blocked_at=blocked_at), tempfile.TemporaryDirectory() as tmp:
+                drv, state = _build_storno_driver()
+                row = next(r for r in drv.elements['[data-test="open-ticket-row"]'] if r.attrs["data-ticket-id"] == "FT-9001")
+                trigger = row.children['[data-test="storno-button"]'][0]
+                show_confirm = trigger.on_click
+                blocked = Mock(side_effect=_occluded_error())
+
+                def _on_trigger(el: FakeElement) -> None:
+                    show_confirm(el)
+                    confirm = drv.elements['[data-test="confirm-storno"]'][0]
+                    setattr(confirm, blocked_at, blocked)
+
+                trigger.on_click = _on_trigger
+                guard = PilotArmGuard.armed(arm_token="arm-storno", env={"PHASE_B_LIVE_EXECUTION": "1"})
+                with AuditRecorder(audit_root=Path(tmp) / "audit", bookmaker="FortunaSK", dry_run=False) as rec:
+                    adapter = FortunaSKAdapter(drv, pilot_guard=guard, audit=rec)
+                    res = adapter.cancel_leg_online("FT-9001", accepted_at=1000, now_ts=1050, expected_stake_eur=5, dry_run=False)
+                    self.assertEqual((res.status, res.anomaly_code), (StornoStatus.UNCERTAIN, AnomalyCode.UNCERTAIN))
+                    self.assertEqual(res.to_core_result().status, CancelStatus.UNCERTAIN)
+                    self.assertFalse(res.verified)
+                    self.assertEqual((state["storno_clicks"], state["confirm_clicks"]), (1, 0))
+                    blocked.assert_called_once()
+                    audit = read_attempt(rec.attempt_dir)
+                    step = audit.steps[-1]
+                    self.assertEqual(step["step_seq"], res.audit_step_seq)
+                    self.assertEqual((step["state"], step["action"]), ("STORNO_UNCERTAIN", "storno_confirm"))
+                    self.assertEqual(step["error_code"], AnomalyCode.UNCERTAIN.value)
+                    self.assertEqual(step["outcome"], "uncertain")
+                    self.assertEqual(step["meta"]["hit_target"], "blocked")
+                    self.assertEqual(step["meta"]["hit_reason"], "occluded")
+                    self.assertTrue(step["meta"]["zero_retry"])
+                    self.assertIs(step["meta"]["dual_proof_confirmed"], False)
+                    self.assertEqual(audit.summary.storno["status"], "uncertain")
+                    self.assertIs(audit.summary.storno["dual_proof_confirmed"], False)
+
     def test_dry_run_halt_revalidates_and_aborts_with_zero_clicks(self) -> None:
         drv, state = _build_fortuna_match_driver(odds="2.15")
         with tempfile.TemporaryDirectory() as tmp:
