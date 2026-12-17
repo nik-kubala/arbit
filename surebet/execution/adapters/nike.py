@@ -492,18 +492,29 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
         return row_selector, matched
 
     def _pick_matches_request(self, el, *, market, selection, market_id, selection_id, event_name):
-        if not self._pick_evidence or not super()._pick_matches_request(
-            el, market=market, selection=selection, market_id=market_id,
-            selection_id=selection_id, event_name=event_name,
-        ):
+        if not self._pick_evidence:
             return False
         box, row, title, ids = self._pick_evidence
-        # Some native boxes have no tip attribute. An ID that was present must not vanish.
-        return (el is box and row.get_attribute("data-game-state") == "PREMATCH"
-                and _norm_text(row.get_attribute("title")) == title
-                and (box.get_attribute("data-selection-id"), box.get_attribute("data-id")) == ids
-                and _norm_ci(_first_element_text(box, self._selectors.selection_label_subselectors))
-                == _norm_ci(selection))
+        try:
+            if (el is not box or not row.is_visible() or not box.is_visible()
+                    or row.get_attribute("data-game-state") != "PREMATCH"
+                    or _norm_text(row.get_attribute("title")) != title
+                    or row.query_all('[data-game-state], [title*="Bet ID:"]')):
+                return False
+            # Playwright's locator is row-scoped. CDP keeps the node even if it moves.
+            if isinstance(box, ActiveCdpElement) and not any(
+                child._node_id == box._node_id for child in row.query_all('[data-atid="n1-bet-box"]')
+            ):
+                return False
+            return (super()._pick_matches_request(
+                        el, market=market, selection=selection, market_id=market_id,
+                        selection_id=selection_id, event_name=event_name)
+                    and (box.get_attribute("data-selection-id"), box.get_attribute("data-id")) == ids
+                    and _norm_ci(_first_element_text(box, self._selectors.selection_label_subselectors))
+                    == _norm_ci(selection))
+        except BrowserDriverError:
+            # This hook runs only before dispatch; never reclassify a failed click.
+            return False
 
     def _leg_labels_match(self, leg_info, *, market, selection, event_name):
         event, label = _norm_ci(leg_info["match_text"]), _norm_ci(leg_info["selection_text"])

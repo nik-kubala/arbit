@@ -5,7 +5,7 @@ from dataclasses import replace
 from unittest.mock import Mock, patch
 
 from .base import AdapterPrepareStatus, AdapterSubmitStatus, AnomalyCode, SessionHealthStatus, StornoStatus
-from .driver import PlaywrightPageDriver
+from .driver import ActiveCdpPageDriver, BrowserDriverError, NavigationResponse, PlaywrightPageDriver
 from .nike import NikeSKAdapter
 
 URL = 'https://nike.invalid/game'
@@ -208,6 +208,85 @@ class NikeGuardTest(unittest.TestCase):
                     self.assertTrue(self.page.evaluate('window.changed'))
                     self.assertFalse(result.ready)
                     self.assertEqual(self.page.evaluate('clicks'), [])
+
+    def test_pick_ownership_until_click(self):
+        from playwright.sync_api import Error
+
+        session = self.page.context.new_cdp_session(self.page)
+        self.addCleanup(session.detach)
+
+        class Pipe:
+            def send(self, method, params=None, **kwargs):
+                try:
+                    return session.send(method, params or {})
+                except Error as exc:
+                    raise BrowserDriverError(method) from exc
+
+        for backend in ('pw', 'cdp'):
+            for stage in ('before_assert', 'screenshot'):
+                for change in ('nested', 'sibling', 'phase', 'bet', 'tip', 'clean'):
+                    with self.subTest(backend=backend, stage=stage, change=change):
+                        self.document(HEADER + ROW + SLIP)
+                        self.page.set_content(self.html)
+                        self.page.evaluate("""() => {
+                            window.events = [];
+                            window.clickTargets = [];
+                            document.addEventListener('click', e => clickTargets.push(
+                                e.target.closest('a,input,button')?.dataset.atid), true);
+                            for (const k of ['pointerdown','click','input'])
+                                document.addEventListener(k, () => events.push(k), true);
+                        }""")
+                        driver = (PlaywrightPageDriver(self.page) if backend == 'pw'
+                                  else ActiveCdpPageDriver(Pipe(), session_id='local'))
+                        adapter = NikeSKAdapter(driver, action_timeout_s=0.4)
+                        read, shot = adapter._read_candidate_odds, driver.screenshot
+                        armed = changed = False
+
+                        def mutate():
+                            nonlocal changed
+                            self.page.evaluate("""change => {
+                                const box = document.querySelector('a'), row = box.parentElement;
+                                if (change === 'nested' || change === 'sibling') {
+                                    const other = document.createElement('span');
+                                    other.title = 'Iný | Bet ID: 999';
+                                    other.dataset.gameState = 'LIVE';
+                                    if (change === 'nested') box.before(other); else row.after(other);
+                                    other.append(box);
+                                } else if (change === 'phase') row.dataset.gameState = 'LIVE';
+                                else if (change === 'bet') row.title = 'Zápas | Bet ID: 999';
+                                else if (change === 'tip') box.dataset.selectionId = '778';
+                            }""", change)
+                            changed = True
+
+                        def odds(box):
+                            nonlocal armed
+                            price = read(box)
+                            armed = True
+                            if not changed and stage == 'before_assert':
+                                mutate()
+                            return price
+
+                        def screenshot(**kwargs):
+                            if armed and not changed and stage == 'screenshot':
+                                mutate()
+                            return shot(**kwargs)
+
+                        with (patch.object(driver, 'goto', return_value=NavigationResponse(
+                                url=URL, status=200, content_type='text/html')),
+                              patch.object(adapter, '_read_candidate_odds', odds),
+                              patch.object(driver, 'screenshot', screenshot)):
+                            result = adapter.prepare_leg(URL, 'Zápas', 'Trnava', 5, '1.90',
+                                                         market_id='555', selection_id='777')
+                        self.assertTrue(changed)
+                        if change == 'clean':
+                            self.assertTrue(result.ready, result.reason)
+                            expected = ['n1-bet-box']
+                            if backend == 'cdp':
+                                expected.append('te-simple-stake-input')
+                            self.assertEqual(self.page.evaluate('clickTargets'), expected)
+                        else:
+                            self.assertFalse(result.ready)
+                            self.assertEqual(self.page.evaluate('events'), [])
 
     def test_pick_requires_both_request_ids_and_unambiguous_market(self):
         for market_id, selection_id in ((None, '777'), ('555', None), ('555', '7-777'), ('', '777')):
