@@ -12,9 +12,13 @@ permissions or granting ``sudo`` to Inspector:
   ``read_screenshot`` over ``/run/surebet-phase-b-broker/audit-broker.sock``
   matching ``surebet.inspector.pilot_routes.UnixSocketAuditReader``.
 - ``--mode session`` (runs as ``root`` inside ``surebet-phase-b.slice``):
-  accepts ONLY allowlisted ``{action, bookmaker}`` requests (``login-start``,
-  ``login-stop``, ``check``, ``logout`` for ``FortunaSK`` / ``NikeSK``),
-  wraps ``check --mode probe`` in a Guard-bound ``systemd-run`` transient unit
+  accepts ONLY allowlisted ``{action, bookmaker}`` requests. The four manual
+  actions (``login-start``, ``login-stop``, ``check``, ``logout``) are open to
+  exactly the 7 canonical session bookmakers (FortunaSK, NikeSK, Tipos,
+  TipsportSK, Synottip, Stake, MonacoBetSK); automation (``keepalive``,
+  ``relogin``) and exec-broker warm SIGINT handoff stay FortunaSK/NikeSK only.
+  Every request is strictly serialized through one broker lock, wraps
+  ``check --mode probe`` in a Guard-bound ``systemd-run`` transient unit
   as ``User=surebet-exec`` (``MemoryMax=2G``, ``0`` swap, ``Nice=10``,
   ``0 CPUQuota=``), and returns sanitized JSON matching
   ``surebet.inspector.pilot_routes.UnixSocketSessionBridge``.
@@ -39,11 +43,25 @@ import stat
 import struct
 import subprocess
 import sys
+import threading
 import time
 from typing import Any, Callable, Mapping
 
-ALLOWED_BOOKMAKERS: frozenset[str] = frozenset(("FortunaSK", "NikeSK"))
-ALLOWED_SESSION_ACTIONS: frozenset[str] = frozenset(("login-start", "login-stop", "check", "logout", "keepalive", "relogin"))
+CANONICAL_SESSION_BOOKMAKERS: tuple[str, ...] = (
+    "FortunaSK",
+    "NikeSK",
+    "Tipos",
+    "TipsportSK",
+    "Synottip",
+    "Stake",
+    "MonacoBetSK",
+)
+ALLOWED_BOOKMAKERS: frozenset[str] = frozenset(CANONICAL_SESSION_BOOKMAKERS)
+# Four manual session actions: open to all 7 canonical bookmakers.
+ALLOWED_SESSION_ACTIONS: frozenset[str] = frozenset(("login-start", "login-stop", "check", "logout"))
+# Automation actions: strictly the pilot pair (warm handoff + relogin/keepalive).
+ALLOWED_BRIDGE_SESSION_ACTIONS: frozenset[str] = ALLOWED_SESSION_ACTIONS | frozenset(("keepalive", "relogin"))
+PAIR_BOOKMAKERS: frozenset[str] = frozenset(("FortunaSK", "NikeSK"))
 ALLOWED_CHECK_MODES: frozenset[str] = frozenset(("probe", "offline"))
 ALLOWED_AUDIT_ACTIONS: frozenset[str] = frozenset(
     ("count_attempts", "list_attempts", "read_attempt", "read_screenshot")
@@ -622,7 +640,7 @@ class AuditBrokerHandler:
 
 
 class SessionBrokerHandler:
-    """Strictly allowlisted session CLI dispatcher for FortunaSK & NikeSK."""
+    """Strictly allowlisted session CLI dispatcher: 4 manual actions x 7 books; keepalive/relogin x pair only."""
 
     def __init__(
         self,
@@ -663,6 +681,9 @@ class SessionBrokerHandler:
         self._keepalive_max_cpu_psi = min(float(keepalive_max_cpu_psi), DEFAULT_KEEPALIVE_MAX_CPU_PSI_AVG10)
         self._keepalive_min_mem_gib = max(int(keepalive_min_mem_gib), DEFAULT_KEEPALIVE_MIN_MEM_GIB)
         self._exec_broker_socket = str(exec_broker_socket or "").strip()
+        # Strict serialization: helper subprocesses never overlap, so check
+        # cannot race login-start and stop/logout cannot race a live probe.
+        self._lock = threading.Lock()
 
     def _request_exec_warm_teardown(self, bookmaker: str, action: str) -> tuple[bool, dict[str, Any] | None]:
         """Tell exec-broker to cleanly SIGINT-close any warm browser for ``bookmaker`` before profile access.
@@ -1003,11 +1024,18 @@ class SessionBrokerHandler:
             pass
 
     def handle(self, req: Mapping[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            return self._handle_locked(req)
+
+    def _handle_locked(self, req: Mapping[str, Any]) -> dict[str, Any]:
         action = req.get("action")
         bookmaker = req.get("bookmaker")
-        if not isinstance(action, str) or action not in ALLOWED_SESSION_ACTIONS:
+        if not isinstance(action, str) or action not in ALLOWED_BRIDGE_SESSION_ACTIONS:
             return _json_err(400, "invalid_request", "Nepovolená akcia relácie.")
-        if not isinstance(bookmaker, str) or bookmaker not in ALLOWED_BOOKMAKERS:
+        allowed_books = ALLOWED_BOOKMAKERS if action in ALLOWED_SESSION_ACTIONS else PAIR_BOOKMAKERS
+        if not isinstance(bookmaker, str) or bookmaker not in allowed_books:
+            if action in ALLOWED_SESSION_ACTIONS:
+                return _json_err(400, "invalid_bookmaker", f"Povolené sú len: {', '.join(CANONICAL_SESSION_BOOKMAKERS)}.")
             return _json_err(400, "invalid_bookmaker", "Povolené sú len FortunaSK a NikeSK.")
         raw_mode = req.get("mode", "probe")
         if not isinstance(raw_mode, str) or raw_mode not in ALLOWED_CHECK_MODES:
@@ -1034,7 +1062,11 @@ class SessionBrokerHandler:
 
         # R24 zero-SingletonLock coordination: cleanly SIGINT-teardown any warm browser
         # for this bookmaker in exec-broker BEFORE touching its 0700 Chromium profile.
-        if action in ("login-start", "logout", "relogin", "keepalive") or (action == "check" and mode == "probe"):
+        # Pair only: the other 5 books have no exec-broker warm slot, so never
+        # touch the exec socket for them (extras run straight to the helper).
+        if bookmaker in PAIR_BOOKMAKERS and (
+            action in ("login-start", "logout", "relogin", "keepalive") or (action == "check" and mode == "probe")
+        ):
             ok_td, td_reply = self._request_exec_warm_teardown(bookmaker, action)
             if not ok_td and td_reply is not None:
                 return td_reply

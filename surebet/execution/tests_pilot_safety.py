@@ -13,15 +13,20 @@ from unittest.mock import Mock, patch
 
 from . import PrepareStatus
 from .pilot_contracts import (
+    PILOT_BOOKMAKERS,
     PILOT_LEG1_BOOKMAKER,
     PILOT_LEG2_BOOKMAKER,
+    SESSION_BOOKMAKERS,
     MockPilotAdapter,
     PilotAnomalyCode,
     PilotAttemptStatus,
     PilotConflictError,
     PilotPrepareResult,
+    PilotSessionStatus,
     PilotSubmitStatus,
     PilotValidationError,
+    SessionHealthResult,
+    validate_pilot_bookmaker,
 )
 from .pilot_store import PilotStore
 from .tests_pilot_engine import T0, _make_opp, _setup_live_engine, _tmp_root, _ts_sk
@@ -422,6 +427,56 @@ class TestStopBoundaries(unittest.TestCase):
         self.assertEqual(len(self.fa.cancel_calls), 1)
         self.assertEqual(result.status, PilotAttemptStatus.STORNO_CONFIRMED)
         self.assertEqual(self.store.get_today_live_count(), 0)
+
+
+class TestSessionPilotLocks(unittest.TestCase):
+    """Pilot-lock: dry_run=1 & live_enabled=0 preserved; pair-only HALT/gates."""
+
+    def test_session_widening_never_arms_live_or_clears_dry_run_lock(self) -> None:
+        from surebet.execution import PHASE_B_LIVE_EXECUTION_ENV
+
+        tmp = _tmp_root()
+        self.addCleanup(tmp.cleanup)
+        store = PilotStore(Path(tmp.name) / "s.sqlite3", env={PHASE_B_LIVE_EXECUTION_ENV: "1"}, clock=lambda: T0)
+        self.addCleanup(store.close)
+        cfg = store.get_config()
+        self.assertFalse(cfg.live_enabled)
+        self.assertFalse(cfg.dry_run)
+        # Dry-run lock: dry_run only, never live.
+        store.update_config({"mode": "dry_run"}, now_ts=T0)
+        st = store.build_status(now_ts=T0)
+        self.assertTrue(st["dry_run"])
+        self.assertFalse(st["live_enabled"])
+        self.assertNotIn("session_Tipos_not_logged_in", st["enable_live_blockers"])
+        # Extra session writes must not flip live_enabled=1 / dry_run.
+        store.update_session_state(
+            "Tipos",
+            SessionHealthResult(bookmaker="Tipos", status=PilotSessionStatus.LOGGED_IN, logged_in=True, checked_at=T0, balance_minor=100),
+            now_ts=T0,
+        )
+        st2 = store.build_status(now_ts=T0)
+        self.assertFalse(st2["live_enabled"])
+        self.assertTrue(st2["dry_run"])
+        # Attempt reservation stays pair-bound (leg1/leg2 constants untouched).
+        self.assertEqual(PILOT_BOOKMAKERS, ("FortunaSK", "NikeSK"))
+        with self.assertRaises(PilotValidationError):
+            validate_pilot_bookmaker("Tipos")
+        self.assertEqual(len(SESSION_BOOKMAKERS), 7)
+        # Boot reset still fail-closed after reopen.
+        store.close()
+        store2 = PilotStore(Path(tmp.name) / "s.sqlite3", env={PHASE_B_LIVE_EXECUTION_ENV: "1"}, clock=lambda: T0, reset_live_on_boot=True)
+        self.addCleanup(store2.close)
+        self.assertFalse(store2.get_config().live_enabled)
+        self.assertTrue(store2.get_config().dry_run)
+        # Halt latch survives reopen (fail closed).
+        store2.latch_halt(code=PilotAnomalyCode.OPERATOR_EMERGENCY_STOP, reason="STOP", now_ts=T0)
+        store2.close()
+        store3 = PilotStore(Path(tmp.name) / "s.sqlite3", env={PHASE_B_LIVE_EXECUTION_ENV: "1"}, clock=lambda: T0, reset_live_on_boot=True)
+        self.addCleanup(store3.close)
+        self.assertTrue(store3.get_config().halted)
+        self.assertFalse(store3.get_config().live_enabled)
+        self.assertFalse(store3.get_config().dry_run)
+        self.assertEqual(len(store3.get_all_sessions()), 7)
 
 
 if __name__ == "__main__":

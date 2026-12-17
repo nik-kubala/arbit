@@ -332,8 +332,9 @@ class TestPilotBroker(unittest.TestCase):
                 self.assertEqual(res_stop["status"], "stopped")
                 self.assertEqual(res_stop["bookmaker"], "FortunaSK")
 
+                # Bridge now allows exactly the 7 canonical books and rejects unknowns (fail-closed 400).
                 with self.assertRaises(PilotApiError) as cm_bk:
-                    bridge.check("TipsportSK")
+                    bridge.check("BogusSK")
                 self.assertEqual(cm_bk.exception.status, 400)
 
     def test_session_broker_systemd_run_hardening_and_timeout_cleanup(self) -> None:
@@ -1064,6 +1065,225 @@ class TestPilotBroker(unittest.TestCase):
                 mgr.warm_sync(False, reason="test_done", blocking=True)
                 t1.join(timeout=2.0)
                 t2.join(timeout=2.0)
+
+
+    def test_seven_canonical_books_cli_mapping_no_warm_and_fail_closed(self) -> None:
+        """7 canonical books x 4 manual actions map to vnc-login-profile; extras never touch warm; pair keeps warm; bad input fails closed."""
+        books = ("FortunaSK", "NikeSK", "Tipos", "TipsportSK", "Synottip", "Stake", "MonacoBetSK")
+        self.assertEqual(BROKER.CANONICAL_SESSION_BOOKMAKERS, books)
+        self.assertEqual(BROKER.ALLOWED_BOOKMAKERS, frozenset(books))
+        self.assertEqual(
+            BROKER.ALLOWED_SESSION_ACTIONS,
+            frozenset(("login-start", "login-stop", "check", "logout")),
+        )
+        self.assertEqual(BROKER.PAIR_BOOKMAKERS, frozenset(("FortunaSK", "NikeSK")))
+
+        with tempfile.TemporaryDirectory(prefix="pilot_broker_seven_") as td:
+            td_p = Path(td)
+            fake_vnc = td_p / "vnc-login-profile"
+            fake_vnc.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            os.chmod(str(fake_vnc), 0o700)
+            fake_relogin = td_p / "phaseb-session-relogin"
+            fake_relogin.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            os.chmod(str(fake_relogin), 0o700)
+            psi_ok = td_p / "psi_ok"
+            mem_ok = td_p / "mem_ok"
+            psi_ok.write_text("some avg10=4.20 avg60=4.00 avg300=3.50 total=1\n", encoding="utf-8")
+            mem_ok.write_text("MemAvailable:   16777216 kB\n", encoding="utf-8")
+
+            events: list[tuple[str, object]] = []
+
+            class _ExecWarmHandler:
+                def handle(self, req: dict) -> dict:
+                    events.append(("exec_rpc", dict(req)))
+                    return {"ok": True, "http_status": 200}
+
+            def _fake_run(cmd, **_kw):
+                events.append(("helper_run", list(cmd)))
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"ok": True}), stderr="")
+
+            exec_sock = Path("/tmp") / f"sb_seven_exec_{os.getpid()}.sock"
+            with _BrokerServerThread(exec_sock, _ExecWarmHandler(), allowed_uids={os.geteuid()}):
+                h = BROKER.SessionBrokerHandler(
+                    fake_vnc,
+                    relogin_helper_path=fake_relogin,
+                    run_fn=_fake_run,
+                    use_systemd_run_for_probe=False,
+                    cpu_psi_path=str(psi_ok),
+                    meminfo_path=str(mem_ok),
+                    exec_broker_socket=exec_sock,
+                )
+                # 7 books x 4 manual actions: exact helper argv, canonical name verbatim.
+                expect_sub = {
+                    "login-start": "start",
+                    "login-stop": "stop",
+                    "check": "check-session",
+                    "logout": "logout-profile",
+                }
+                for bk in books:
+                    for act, sub in expect_sub.items():
+                        events.clear()
+                        resp = h.handle({"action": act, "bookmaker": bk, "mode": "probe"})
+                        self.assertEqual(resp["http_status"], 200, (act, bk, resp))
+                        runs = [ev[1] for ev in events if ev[0] == "helper_run"]
+                        self.assertEqual(len(runs), 1, (act, bk, events))
+                        argv = runs[0]
+                        # Exact prefix: [python, "-B", <vnc-login-profile>, <sub>, <bookmaker>, ...]
+                        self.assertEqual(argv[0], sys.executable, (act, bk, argv))
+                        self.assertEqual(argv[1], "-B", (act, bk, argv))
+                        self.assertEqual(argv[2], str(fake_vnc), (act, bk, argv))
+                        self.assertEqual(argv[3], sub, (act, bk, argv))
+                        self.assertEqual(argv[4], bk, (act, bk, argv))
+                        if act == "check":
+                            self.assertEqual(argv[5:7], ["--mode", "probe"], (act, bk, argv))
+                            self.assertEqual(argv[-1], "--json", (act, bk, argv))
+                        else:
+                            self.assertEqual(argv[5:], ["--json"], (act, bk, argv))
+                        # Pair keeps warm handoff; the other 5 never touch the exec socket.
+                        if bk in ("FortunaSK", "NikeSK"):
+                            rpcs = [ev[1] for ev in events if ev[0] == "exec_rpc"]
+                            if act in ("login-start", "logout", "check"):
+                                self.assertEqual(len(rpcs), 1, (act, bk, events))
+                            else:  # login-stop never tears down
+                                self.assertEqual(rpcs, [], (act, bk, events))
+                        else:
+                            self.assertEqual(
+                                [ev[1] for ev in events if ev[0] == "exec_rpc"], [], (act, bk, events)
+                            )
+                # keepalive/relogin: pair only, never widened.
+                for act in ("keepalive", "relogin"):
+                    events.clear()
+                    resp = h.handle({"action": act, "bookmaker": "FortunaSK"})
+                    self.assertEqual(resp["http_status"], 200, (act, resp))
+                    self.assertEqual(len([ev for ev in events if ev[0] == "exec_rpc"]), 1, (act, events))
+                    for extra in books[2:]:
+                        events.clear()
+                        resp = h.handle({"action": act, "bookmaker": extra})
+                        self.assertEqual(resp["http_status"], 400, (act, extra, resp))
+                        self.assertEqual(resp["error"], "invalid_bookmaker", (act, extra, resp))
+                        self.assertEqual(events, [], (act, extra, events))
+                # Invalid / unsupported fail closed with zero subprocess calls.
+                for bad in (
+                    {"action": "login-start", "bookmaker": "fortuna"},
+                    {"action": "login-start", "bookmaker": "FORTUNASK"},
+                    {"action": "login-start", "bookmaker": "Tipsport"},
+                    {"action": "login-start", "bookmaker": "Stake ", "mode": "probe"},
+                    {"action": "login-start", "bookmaker": "BogusSK"},
+                    {"action": "login-start", "bookmaker": ""},
+                    {"action": "login-start", "bookmaker": 123},
+                    {"action": "launch", "bookmaker": "FortunaSK"},
+                    {"action": "start", "bookmaker": "FortunaSK"},
+                    {"action": "keepalive ", "bookmaker": "FortunaSK"},
+                    {"bookmaker": "FortunaSK"},
+                    {"action": "check", "bookmaker": "NikeSK", "mode": "bogus"},
+                    {"action": "check", "bookmaker": "NikeSK", "mode": 1},
+                ):
+                    events.clear()
+                    resp = h.handle(bad)
+                    self.assertEqual(resp["http_status"], 400, (bad, resp))
+                    self.assertFalse(resp["ok"], (bad, resp))
+                    self.assertEqual(events, [], (bad, events))
+                # Helper failure on an extra book surfaces as 503, never silent success.
+                def _boom(cmd, **_kw):
+                    return subprocess.CompletedProcess(
+                        cmd, 7, stdout=json.dumps({"ok": False, "detail": "boom"}), stderr=""
+                    )
+
+                h_boom = BROKER.SessionBrokerHandler(
+                    fake_vnc,
+                    relogin_helper_path=fake_relogin,
+                    run_fn=_boom,
+                    use_systemd_run_for_probe=False,
+                    cpu_psi_path=str(psi_ok),
+                    meminfo_path=str(mem_ok),
+                    exec_broker_socket=exec_sock,
+                )
+                for req in (
+                    {"action": "login-start", "bookmaker": "Tipos"},
+                    {"action": "login-stop", "bookmaker": "Synottip"},
+                    {"action": "logout", "bookmaker": "MonacoBetSK"},
+                ):
+                    resp = h_boom.handle(req)
+                    self.assertEqual(resp["http_status"], 503, (req, resp))
+                    self.assertEqual(resp["error"], "vnc_helper_error", (req, resp))
+                    self.assertFalse(resp["ok"], (req, resp))
+
+                # check without structured JSON (helper crashed) also fails closed.
+                def _crash(cmd, **_kw):
+                    return subprocess.CompletedProcess(cmd, 12, stdout="", stderr="crash")
+
+                h_crash = BROKER.SessionBrokerHandler(
+                    fake_vnc,
+                    relogin_helper_path=fake_relogin,
+                    run_fn=_crash,
+                    use_systemd_run_for_probe=False,
+                    cpu_psi_path=str(psi_ok),
+                    meminfo_path=str(mem_ok),
+                    exec_broker_socket=exec_sock,
+                )
+                resp = h_crash.handle({"action": "check", "bookmaker": "Synottip"})
+                self.assertEqual(resp["http_status"], 503, resp)
+                self.assertEqual(resp["error"], "vnc_helper_error", resp)
+
+    def test_session_handle_strictly_serialized_and_stop_owns_active_login(self) -> None:
+        """Serialized handle calls; login-stop forwards only the named bookmaker, never a bare stop."""
+        with tempfile.TemporaryDirectory(prefix="pilot_broker_serial_") as td:
+            td_p = Path(td)
+            fake_vnc = td_p / "vnc-login-profile"
+            fake_vnc.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            os.chmod(str(fake_vnc), 0o700)
+            fake_relogin = td_p / "phaseb-session-relogin"
+            fake_relogin.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            os.chmod(str(fake_relogin), 0o700)
+            psi_ok = td_p / "psi_ok"
+            mem_ok = td_p / "mem_ok"
+            psi_ok.write_text("some avg10=4.20 avg60=4.00 avg300=3.50 total=1\n", encoding="utf-8")
+            mem_ok.write_text("MemAvailable:   16777216 kB\n", encoding="utf-8")
+
+            state = {"active": 0, "peak": 0}
+            state_lock = threading.Lock()
+            cmds: list[list[str]] = []
+
+            def _slow(cmd, **_kw):
+                with state_lock:
+                    state["active"] += 1
+                    state["peak"] = max(state["peak"], state["active"])
+                time.sleep(0.05)
+                with state_lock:
+                    state["active"] -= 1
+                cmds.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"ok": True}), stderr="")
+
+            h = BROKER.SessionBrokerHandler(
+                fake_vnc,
+                relogin_helper_path=fake_relogin,
+                run_fn=_slow,
+                use_systemd_run_for_probe=False,
+                cpu_psi_path=str(psi_ok),
+                meminfo_path=str(mem_ok),
+                exec_broker_socket="",
+            )
+            results: list[dict] = []
+
+            def _call(act: str, bk: str) -> None:
+                results.append(h.handle({"action": act, "bookmaker": bk}))
+
+            threads = [
+                threading.Thread(target=_call, args=("login-start", "Tipos")),
+                threading.Thread(target=_call, args=("check", "Tipos")),
+                threading.Thread(target=_call, args=("login-stop", "Tipos")),
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=5.0)
+            self.assertEqual(len(results), 3, results)
+            self.assertTrue(all(r["http_status"] == 200 for r in results), results)
+            self.assertEqual(state["peak"], 1, state)
+            # Anchor after the executable: [python, "-B", <helper>, "stop", <bookmaker>, "--json"].
+            stop_cmds = [c for c in cmds if c[3] == "stop"]
+            self.assertEqual(len(stop_cmds), 1, cmds)
+            self.assertEqual(stop_cmds[0][3:], ["stop", "Tipos", "--json"], stop_cmds[0])
 
 
 if __name__ == "__main__":

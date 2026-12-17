@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import tempfile
 import unittest
 from contextlib import ExitStack
@@ -29,10 +30,13 @@ from surebet.execution import (
 from surebet.execution.pilot_audit import PNG_MAGIC, PilotAuditStore
 from surebet.execution.pilot_contracts import (
     MockPilotAdapter,
+    PILOT_BOOKMAKERS,
     PILOT_HARD_DAILY_LIMIT,
     PILOT_HARD_MAX_STAKE_EUR,
     PILOT_LEG1_BOOKMAKER,
     PILOT_LEG2_BOOKMAKER,
+    SESSION_BOOKMAKERS,
+    SESSION_BOOKMAKERS_SET,
     PilotAdapterAnomalyError,
     PilotAnomalyCode,
     PilotAttemptStatus,
@@ -43,6 +47,7 @@ from surebet.execution.pilot_contracts import (
     PilotNotFoundError,
     PilotOpportunity,
     PilotPreconditionError,
+    PilotPrepareRequest,
     PilotPrepareResult,
     PilotSessionStatus,
     PilotSubmitResult,
@@ -59,6 +64,8 @@ from surebet.execution.pilot_contracts import (
     sanitize_pilot_payload,
     sanitize_pilot_text,
     strip_url_query,
+    validate_pilot_bookmaker,
+    validate_session_bookmaker,
 )
 from surebet.execution.pilot_engine import PilotEngine, PilotGate, solve_whole_euro_pilot_stakes
 from surebet.execution.pilot_ledger import PilotLedgerBridge
@@ -476,6 +483,221 @@ class TestWholeEuroAllocAndGate(unittest.TestCase):
         d_swap_bad = PilotGate.evaluate(opp_swap_tennis_bad, allow_unverified_pilot=True, max_stake_eur=15, now_ts=T0)
         self.assertFalse(d_swap_bad.allowed)
         self.assertIn("same_outcome_not_hedge", d_swap_bad.blocks)
+
+
+class TestSessionBookmakers(unittest.TestCase):
+    """7 canonical session books; pair-only execution gates, VNC global, HALT semantics."""
+
+    def test_ordered_tuple_set_and_validators(self) -> None:
+        self.assertEqual(
+            SESSION_BOOKMAKERS,
+            ("FortunaSK", "NikeSK", "Tipos", "TipsportSK", "Synottip", "Stake", "MonacoBetSK"),
+        )
+        self.assertEqual(SESSION_BOOKMAKERS_SET, frozenset(SESSION_BOOKMAKERS))
+        self.assertEqual(PILOT_BOOKMAKERS, ("FortunaSK", "NikeSK"))
+        for bm in SESSION_BOOKMAKERS:
+            self.assertEqual(validate_session_bookmaker(bm), bm)
+        for bad in ("", "fortuna", "Fortuna", "Bet365", None, 42, True):
+            with self.assertRaises(PilotValidationError):
+                validate_session_bookmaker(bad)
+        # Original pilot validator untouched: extras rejected, pair accepted.
+        for extra in SESSION_BOOKMAKERS[2:]:
+            with self.assertRaises(PilotValidationError):
+                validate_pilot_bookmaker(extra)
+        for bm in PILOT_BOOKMAKERS:
+            self.assertEqual(validate_pilot_bookmaker(bm), bm)
+        # SessionHealthResult accepts extras, rejects unknown.
+        ok = SessionHealthResult(bookmaker="Tipos", status=PilotSessionStatus.LOGGED_IN, logged_in=True, checked_at=T0)
+        self.assertEqual(ok.bookmaker, "Tipos")
+        with self.assertRaises(PilotValidationError):
+            SessionHealthResult(bookmaker="Bet365", status=PilotSessionStatus.LOGGED_OUT, logged_in=False)
+        # Pilot leg DTOs keep pair-only validation.
+        from surebet.execution.adapter import LegRole
+
+        params = dict(
+            attempt_id="a", execution_id="e", command_id="c",
+            leg_role=LegRole.LEG1,
+            stake_cents=200, expected_odds=Decimal("2.00"), requested_at=T0,
+        )
+        # Params are valid: a pair bookmaker constructs cleanly.
+        self.assertEqual(PilotPrepareRequest(bookmaker="FortunaSK", **params).bookmaker, "FortunaSK")
+        # Only the bookmaker is rejected, and by the pair contract (not an incidental error).
+        with self.assertRaises(PilotValidationError) as ctx_leg:
+            PilotPrepareRequest(bookmaker="Tipos", **params)
+        self.assertEqual(ctx_leg.exception.code, "invalid_bookmaker")
+        self.assertEqual(ctx_leg.exception.http_status, 400)
+        self.assertEqual(ctx_leg.exception.extra["allowed"], ["FortunaSK", "NikeSK"])
+
+    def test_status_and_get_all_sessions_expose_seven(self) -> None:
+        with _tmp_root() as tmp:
+            store = PilotStore(Path(tmp) / "s.sqlite3", env={}, clock=lambda: T0)
+            try:
+                all_sess = store.get_all_sessions()
+                self.assertEqual(list(all_sess.keys()), list(SESSION_BOOKMAKERS))
+                st = store.build_status(now_ts=T0)
+                self.assertEqual(list(st["sessions"].keys()), list(SESSION_BOOKMAKERS))
+                self.assertEqual(st["allowed_pair"], ["FortunaSK", "NikeSK"])
+                self.assertEqual(st["leg_order"], ["FortunaSK", "NikeSK"])
+            finally:
+                store.close()
+
+    def test_invalid_session_bookmaker_rejected_everywhere(self) -> None:
+        with _tmp_root() as tmp:
+            store = PilotStore(Path(tmp) / "s.sqlite3", env={}, clock=lambda: T0)
+            try:
+                with self.assertRaises(PilotValidationError):
+                    store.get_session("Bet365")
+                with self.assertRaises(PilotValidationError):
+                    store.update_session_state("Bet365", {"status": "logged_out"}, now_ts=T0)
+                with self.assertRaises(PilotValidationError):
+                    store.record_keepalive_defer("Tipos", status="deferred_busy", now_ts=T0)
+                with self.assertRaises(PilotValidationError):
+                    store.record_relogin_failure("Stake", reason="x", now_ts=T0)
+                # Pair-only automation still validates pair strictly.
+                with self.assertRaises(PilotValidationError):
+                    validate_pilot_bookmaker("Tipos")
+            finally:
+                store.close()
+
+    def test_global_vnc_blocks_live_but_extra_logged_out_does_not_gate(self) -> None:
+        with _tmp_root() as tmp:
+            now = [T0]
+            store = PilotStore(Path(tmp) / "s.sqlite3", env={PHASE_B_LIVE_EXECUTION_ENV: "1"}, clock=lambda: now[0])
+            try:
+                for bm in PILOT_BOOKMAKERS:
+                    store.update_session_state(
+                        bm,
+                        SessionHealthResult(bookmaker=bm, status=PilotSessionStatus.LOGGED_IN, logged_in=True, checked_at=T0, balance_minor=10000),
+                        now_ts=T0,
+                    )
+                # Extra sessions logged_out -> must not block arming live.
+                st = store.build_status(now_ts=T0)
+                self.assertNotIn("session_Tipos_not_logged_in", st["enable_live_blockers"])
+                self.assertTrue(st["can_enable_live"], st["enable_live_blockers"])
+                store.update_config({"mode": "live"}, now_ts=T0)
+                # Global VNC on an extra book blocks live arming (any login_active).
+                store.update_session_state(
+                    "Tipos",
+                    SessionHealthResult(bookmaker="Tipos", status=PilotSessionStatus.LOGIN_IN_PROGRESS, logged_in=False, checked_at=T0, login_active=True, vnc_port=5999),
+                    now_ts=T0,
+                )
+                st2 = store.build_status(now_ts=T0)
+                self.assertEqual(st2["vnc_active_bookmaker"], "Tipos")
+                self.assertIn("vnc_login_active", st2["enable_live_blockers"])
+                self.assertFalse(st2["can_enable_live"])
+            finally:
+                store.close()
+
+    def test_extra_logout_and_drop_never_halt_pair_drop_halts(self) -> None:
+        with _tmp_root() as tmp:
+            now = [T0]
+            store = PilotStore(Path(tmp) / "s.sqlite3", env={PHASE_B_LIVE_EXECUTION_ENV: "1"}, clock=lambda: now[0])
+            try:
+                for bm in PILOT_BOOKMAKERS:
+                    store.update_session_state(
+                        bm,
+                        SessionHealthResult(bookmaker=bm, status=PilotSessionStatus.LOGGED_IN, logged_in=True, checked_at=T0, balance_minor=10000),
+                        now_ts=T0,
+                    )
+                store.update_session_state("Stake", SessionHealthResult(bookmaker="Stake", status=PilotSessionStatus.LOGGED_IN, logged_in=True, checked_at=T0, balance_minor=500), now_ts=T0)
+                store.update_config({"mode": "live"}, now_ts=T0)
+                # Extra explicit logout while live-armed: no HALT, live stays armed.
+                _, halted_extra = store.update_session_state(
+                    "Stake",
+                    {"status": "logged_out", "logged_in": False, "last_login_at": None, "detail": "logout"},
+                    now_ts=T0 + 10,
+                )
+                self.assertFalse(halted_extra)
+                cfg = store.get_config()
+                self.assertFalse(cfg.halted)
+                self.assertTrue(cfg.live_enabled)
+                # Extra dropped/needs_attention: still no HALT.
+                _, halted_drop = store.update_session_state(
+                    "MonacoBetSK",
+                    SessionHealthResult(bookmaker="MonacoBetSK", status=PilotSessionStatus.NEEDS_ATTENTION, logged_in=False, checked_at=T0 + 11, needs_attention=True, attention_reason="2fa", anomaly_code=PilotAnomalyCode.CHALLENGE_2FA_CAPTCHA),
+                    now_ts=T0 + 11,
+                )
+                self.assertFalse(halted_drop)
+                self.assertFalse(store.get_config().halted)
+                # Pair drop: HALT latches.
+                _, halted_pair = store.update_session_state(
+                    "NikeSK",
+                    SessionHealthResult(bookmaker="NikeSK", status=PilotSessionStatus.NEEDS_ATTENTION, logged_in=False, checked_at=T0 + 12, needs_attention=True, attention_reason="2fa", anomaly_code=PilotAnomalyCode.CHALLENGE_2FA_CAPTCHA),
+                    now_ts=T0 + 12,
+                )
+                self.assertTrue(halted_pair)
+                self.assertTrue(store.get_config().halted)
+                self.assertFalse(store.get_config().live_enabled)
+            finally:
+                store.close()
+
+    def test_migration_reopen_preserves_data_extra_columns_config_audit_halt(self) -> None:
+        with _tmp_root() as tmp:
+            db = Path(tmp) / "pilot.sqlite3"
+            # Legacy pair-only CHECK schema (pre-7-session) with all data pinned.
+            conn = sqlite3.connect(str(db))
+            conn.execute(
+                """CREATE TABLE pilot_config (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    live_enabled INTEGER NOT NULL, dry_run INTEGER NOT NULL,
+                    allow_unverified_pilot INTEGER NOT NULL, max_stake_eur INTEGER NOT NULL,
+                    daily_limit INTEGER NOT NULL, halted INTEGER NOT NULL,
+                    halted_code TEXT, halted_reason TEXT, halted_at REAL,
+                    halted_attempt_id TEXT, active_attempt_id TEXT, updated_at REAL NOT NULL
+                ) STRICT"""
+            )
+            conn.execute(
+                """CREATE TABLE pilot_sessions (
+                    bookmaker TEXT PRIMARY KEY CHECK (bookmaker IN ('FortunaSK', 'NikeSK')),
+                    status TEXT NOT NULL, logged_in INTEGER NOT NULL, needs_attention INTEGER NOT NULL,
+                    attention_reason TEXT, balance_minor INTEGER, currency TEXT NOT NULL,
+                    last_checked_at REAL, last_login_at REAL, login_active INTEGER NOT NULL,
+                    vnc_started_at REAL, detail TEXT NOT NULL, updated_at REAL NOT NULL,
+                    extra_marker TEXT NOT NULL DEFAULT 'keep-me'
+                ) STRICT"""
+            )
+            conn.execute("INSERT INTO pilot_config VALUES (1, 0, 0, 1, 7, 3, 1, 'logged_out', 'pinned halt', 1700000000.0, 'att-1', NULL, 1700000000.0)")
+            conn.execute("INSERT INTO pilot_sessions VALUES ('FortunaSK', 'logged_in', 1, 0, NULL, 4200, 'EUR', 1700000000.0, 1699999000.0, 0, NULL, 'ok', 1700000000.0, 'keep-me')")
+            conn.execute("INSERT INTO pilot_sessions VALUES ('NikeSK', 'logged_out', 0, 0, NULL, NULL, 'EUR', 1700000000.0, NULL, 0, NULL, 'logout', 1700000000.0, 'keep-me')")
+            conn.execute("CREATE TABLE pilot_config_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, event_type TEXT NOT NULL, recorded_at REAL NOT NULL, details_json TEXT NOT NULL)")
+            conn.execute("INSERT INTO pilot_config_events (event_type, recorded_at, details_json) VALUES ('pinned', 1700000000.0, '{}')")
+            conn.commit()
+            conn.close()
+
+            store = PilotStore(db, reset_live_on_boot=False, env={}, clock=lambda: 1700000100.0)
+            try:
+                cfg = store.get_config()
+                self.assertEqual(cfg.max_stake_eur, 7)
+                self.assertTrue(cfg.allow_unverified_pilot)
+                self.assertTrue(cfg.halted)
+                self.assertEqual(cfg.halted_reason, "pinned halt")
+                fa = store.get_session("FortunaSK")
+                self.assertTrue(fa.logged_in)
+                self.assertEqual(fa.balance_minor, 4200)
+                self.assertEqual(len(store.get_all_sessions()), 7)
+                # CHECK widened: extra books writable via session validator.
+                store.update_session_state("Tipos", {"status": "logged_in", "logged_in": True, "balance_minor": 900, "last_checked_at": 1700000100.0}, now_ts=1700000100.0)
+                self.assertEqual(store.get_session("Tipos").balance_minor, 900)
+                # Extra column + audit event preserved through rebuild.
+                raw = sqlite3.connect(str(db))
+                cols = [r[1] for r in raw.execute("PRAGMA table_info(pilot_sessions)").fetchall()]
+                self.assertIn("extra_marker", cols)
+                self.assertEqual(raw.execute("SELECT count(*) FROM pilot_config_events").fetchone()[0], 1)
+                self.assertEqual(raw.execute("SELECT count(*) FROM pilot_sessions").fetchone()[0], 7)
+                raw.close()
+                # Idempotent reopen.
+            finally:
+                store.close()
+            store2 = PilotStore(db, reset_live_on_boot=False, env={}, clock=lambda: 1700000200.0)
+            try:
+                self.assertEqual(len(store2.get_all_sessions()), 7)
+                self.assertEqual(store2.get_session("FortunaSK").balance_minor, 4200)
+                self.assertTrue(store2.get_config().halted)
+                raw = sqlite3.connect(str(db))
+                self.assertEqual(raw.execute("SELECT count(*) FROM pilot_sessions").fetchone()[0], 7)
+                raw.close()
+            finally:
+                store2.close()
 
 
 class TestPilotStoreSafetyLocksAndDstDailyCap(unittest.TestCase):

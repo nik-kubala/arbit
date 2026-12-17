@@ -6,6 +6,15 @@ import { h, render, clear, fmt, ico, btn, bookBadge } from "./core.js";
 const TZ = "Europe/Bratislava";
 
 export const PILOT_BOOKS = Object.freeze(["FortunaSK", "NikeSK"]);
+export const SESSION_BOOKS = Object.freeze([
+  "FortunaSK",
+  "NikeSK",
+  "Tipos",
+  "TipsportSK",
+  "Synottip",
+  "Stake",
+  "MonacoBetSK",
+]);
 export const DEFAULT_VNC_URL = "vnc://127.0.0.1:5999";
 export const DEFAULT_DAILY_LIMIT = 3;
 export const DEFAULT_MAX_STAKE_EUR = 15;
@@ -186,10 +195,15 @@ export function isSafeScreenshotFilename(val) {
 }
 
 export function normalizeBookmakerSlug(raw) {
-  if (raw === "FortunaSK" || raw === "NikeSK") return raw;
+  if (SESSION_BOOKS.includes(raw)) return raw;
   const clean = String(raw || "").trim().toLowerCase().replace(/[^a-z]/g, "");
   if (clean === "fortuna" || clean === "fortunask") return "FortunaSK";
   if (clean === "nike" || clean === "nikesk") return "NikeSK";
+  if (clean === "tipos" || clean === "etipos") return "Tipos";
+  if (clean === "tipsport" || clean === "tipsportsk" || clean === "tipsportcz") return "TipsportSK";
+  if (clean === "synottip") return "Synottip";
+  if (clean === "stake") return "Stake";
+  if (clean === "monacobet" || clean === "monacobetsk") return "MonacoBetSK";
   return null;
 }
 
@@ -820,12 +834,17 @@ export function derivePilotMode(raw) {
 export function normalizeSessionEntry(bookmaker, raw, nowRef = null) {
   const bk = normalizeBookmakerSlug(bookmaker) || String(bookmaker || "");
   const src = raw && typeof raw === "object" ? raw : {};
+  if (!SESSION_BOOKS.includes(bk)) return null;
   const rawStatus = String(src.status || src.session_state || "").trim().toLowerCase();
   const vncActiveFlag = Boolean(src.login_active || src.vnc_login_active || src.vnc?.active);
   const contradictoryLoggedOut = src.logged_in === false && (rawStatus === "logged_in" || rawStatus === "active");
 
-  let state = "logged_out";
-  if (rawStatus === "login_in_progress" || (vncActiveFlag && !(rawStatus === "logged_in" && src.logged_in !== false))) {
+  const hasSessionData = raw != null && typeof raw === "object" && Object.keys(raw).length > 0;
+  const hasExplicitState = rawStatus !== "" || typeof src.logged_in === "boolean";
+  let state = hasSessionData && hasExplicitState ? "logged_out" : "inconclusive";
+  if (rawStatus === "inconclusive" || rawStatus === "unknown" || rawStatus === "unverified") {
+    state = "inconclusive";
+  } else if (rawStatus === "login_in_progress" || (vncActiveFlag && !(rawStatus === "logged_in" && src.logged_in !== false))) {
     state = "login_in_progress";
   } else if (
     rawStatus === "needs_attention"
@@ -847,7 +866,9 @@ export function normalizeSessionEntry(bookmaker, raw, nowRef = null) {
       ? "Vyžaduje kontrolu"
       : state === "login_in_progress"
         ? "Prebieha prihlásenie (VNC)"
-        : "Odhlásený";
+        : state === "inconclusive"
+          ? "Neoverené"
+          : "Odhlásený";
   const labelSk = !contradictoryLoggedOut && typeof src.status_label_sk === "string" && src.status_label_sk.trim()
     ? src.status_label_sk.trim()
     : fallbackLabel;
@@ -857,7 +878,9 @@ export function normalizeSessionEntry(bookmaker, raw, nowRef = null) {
       ? "warn"
       : state === "login_in_progress"
         ? "info"
-        : "bad";
+        : state === "inconclusive"
+          ? "warn"
+          : "bad";
   const pillTone = dotTone;
   const reason = [src.attention_reason, src.reason]
     .find((v) => typeof v === "string" && v.trim())?.trim() || null;
@@ -906,7 +929,7 @@ export function normalizeSessionEntry(bookmaker, raw, nowRef = null) {
     pillTone,
     lastCheckedAt: src.last_checked_at ?? src.checked_at ?? null,
     lastCheckedText: formatPilotTimestamp(src.last_checked_at ?? src.checked_at ?? null, { seconds: true }),
-    balanceText: loggedIn ? formatSessionBalance(src) : "–",
+    balanceText: loggedIn && PILOT_BOOKS.includes(bk) ? formatSessionBalance(src) : "–",
     reason,
     gateBlocked: Boolean(src.gate_blocked),
     gateKind: typeof src.gate_kind === "string" && src.gate_kind.trim() ? src.gate_kind.trim() : null,
@@ -931,6 +954,36 @@ export function normalizeSessionEntry(bookmaker, raw, nowRef = null) {
 
 export function deriveSessionResilienceDisplay(sessionObj, pilotStatus = null) {
   const sess = sessionObj && typeof sessionObj === "object" ? sessionObj : {};
+  if (!PILOT_BOOKS.includes(sess.bookmaker)) {
+    if (sess.state === "inconclusive") {
+      return {
+        kind: "inconclusive",
+        tone: "warn",
+        urgent: false,
+        icon: "warn",
+        headline: "Stav relácie nie je dostupný — nie je to overené prihlásenie.",
+        detail: "Klikni na „Skontrolovať“ pre ručné overenie.",
+      };
+    }
+    if (sess.loggedIn) {
+      return {
+        kind: "session_only",
+        tone: "ok",
+        urgent: false,
+        icon: "check",
+        headline: "Prihlásenie overené (len relácia, bez exekúcie).",
+        detail: null,
+      };
+    }
+    return {
+      kind: "session_only",
+      tone: "muted",
+      urgent: false,
+      icon: "clock",
+      headline: "Len relácia — bez exekúcie a bez keep-alive/auto-relogin.",
+      detail: null,
+    };
+  }
   const intervalSec = Number(pilotStatus?.keepaliveIntervalSec);
   const intervalMin = Number.isFinite(intervalSec) && intervalSec > 0
     ? Math.max(1, Math.round(intervalSec / 60))
@@ -1134,7 +1187,7 @@ export function normalizePilotStatus(raw) {
 
   const nowRef = data.now ?? data.updated_at ?? null;
   const sessions = {};
-  for (const bk of PILOT_BOOKS) {
+  for (const bk of SESSION_BOOKS) {
     sessions[bk] = normalizeSessionEntry(bk, byBook[bk], nowRef);
   }
 
@@ -1285,8 +1338,8 @@ export function evaluateLiveToggleGate(statusModel) {
     if (statusModel.sessions?.[bk]?.manualVncRequired) addBlocker(`session_${bk}_manual_vnc_required`);
     if (!statusModel.sessions?.[bk]?.loggedIn) addBlocker(`session_${bk}_not_logged_in`);
     if (statusModel.sessions?.[bk]?.sessionStale) addBlocker(`session_${bk}_stale`);
-    if (statusModel.sessions?.[bk]?.vncLoginActive) addBlocker("vnc_login_active");
   }
+  if (SESSION_BOOKS.some((bk) => statusModel.sessions?.[bk]?.vncLoginActive)) addBlocker("vnc_login_active");
   if (statusModel.vncActiveBookmaker) addBlocker("vnc_login_active");
   for (const b of statusModel.enableLiveBlockers || []) addBlocker(b);
 
@@ -1509,6 +1562,15 @@ export function createPilotController({
 
   // Aktívna VNC relácia pre prihlásenie (zo servera alebo po kliknutí na Prihlásiť)
   const vncActive = {}; // { [bookmaker]: { url, sshTunnelCmd, idleTimeoutSec, message } }
+  const anyVncActive = () => Boolean(status?.vncActiveBookmaker) || Object.keys(vncActive).length > 0;
+  const ownVncActive = (bk) => Boolean(vncActive[bk] || status?.sessions?.[bk]?.vncLoginActive);
+  // Konflikt: cudzie VNC blokuje všetko, vlastné VNC povoľuje len dokončenie/zrušenie.
+  const isSessionActionDisabled = (bk, action) => {
+    if (statusError || busyAction) return true;
+    if (ownVncActive(bk)) return action !== "login-stop";
+    if (Object.keys(vncActive).some((k) => k !== bk) || (status?.vncActiveBookmaker && status.vncActiveBookmaker !== bk)) return true;
+    return action === "login-stop";
+  };
   const copiedTimers = {};
   const copiedFlag = {};
   let unverifiedTipOpen = false;
@@ -1759,7 +1821,7 @@ export function createPilotController({
     status = normalizePilotStatus(env);
     statusError = null;
     invalidateStaleConfirmation();
-    for (const bk of PILOT_BOOKS) {
+    for (const bk of SESSION_BOOKS) {
       const sess = status.sessions[bk];
       if (sess?.vncLoginActive) {
         vncActive[bk] = {
@@ -1852,9 +1914,23 @@ export function createPilotController({
 
   // ---------------------------------------------------------------------------------------------- akcie relácií (Prihlásiť / Hotovo / Skontrolovať / Odhlásiť)
 
+  // Odpoveď bez vlastného verdiktu (session/status) nesmie vyzerať ako úspešná kontrola.
+  function checkVerdict(bk, data) {
+    if (data?.session && typeof data.session === "object") {
+      const direct = normalizeSessionEntry(bk, data.session);
+      if (direct) return direct;
+    }
+    return extractStatusEnvelope(data) ? (status?.sessions?.[bk] || null) : null;
+  }
+
   async function startLogin(bookmaker) {
     const bk = normalizeBookmakerSlug(bookmaker);
-    if (!bk || !isUnlocked() || busyAction) return;
+    if (!bk || !isUnlocked()) return;
+    if (isSessionActionDisabled(bk, "login-start")) {
+      feedback = { tone: "warn", text: "Najprv dokonči aktívne VNC prihlásenie alebo počkaj na prebiehajúcu akciu." };
+      notify();
+      return;
+    }
     const localGen = gen;
     const reqEpoch = ++statusEpoch;
     abortPendingStatusRefresh();
@@ -1885,7 +1961,8 @@ export function createPilotController({
 
   async function finishLoginAndCheck(bookmaker) {
     const bk = normalizeBookmakerSlug(bookmaker);
-    if (!bk || !isUnlocked() || busyAction) return;
+    if (!bk || !isUnlocked()) return;
+    if (busyAction) return;
     const localGen = gen;
     const reqEpoch = ++statusEpoch;
     abortPendingStatusRefresh();
@@ -1907,8 +1984,8 @@ export function createPilotController({
       }
       if (localGen !== gen || reqEpoch !== statusEpoch || !isUnlocked()) return;
       const sess = status?.sessions?.[bk] || normalizeSessionEntry(bk, checkRes?.session || checkRes);
-      feedback = statusError
-        ? { tone: "warn", text: `Reláciu ${bk} sa po ukončení VNC nepodarilo overiť.` }
+      feedback = statusError || sess.state === "inconclusive"
+        ? { tone: "warn", text: `Reláciu ${bk} sa po ukončení VNC nepodarilo overiť — neoverené ≠ prihlásené.` }
         : sess.loggedIn
         ? { tone: "ok", text: `VNC zastavené · ${bk}: ${sess.labelSk}.` }
         : { tone: "warn", text: `VNC zastavené · ${bk}: ${sess.labelSk}${sess.reason ? ` (${sess.reason})` : ""}.` };
@@ -1925,7 +2002,8 @@ export function createPilotController({
 
   async function cancelVnc(bookmaker) {
     const bk = normalizeBookmakerSlug(bookmaker);
-    if (!bk || !isUnlocked() || busyAction) return;
+    if (!bk || !isUnlocked()) return;
+    if (busyAction) return;
     const localGen = gen;
     const reqEpoch = ++statusEpoch;
     abortPendingStatusRefresh();
@@ -1956,7 +2034,12 @@ export function createPilotController({
 
   async function checkSession(bookmaker) {
     const bk = normalizeBookmakerSlug(bookmaker);
-    if (!bk || !isUnlocked() || busyAction) return;
+    if (!bk || !isUnlocked()) return;
+    if (isSessionActionDisabled(bk, "check")) {
+      feedback = { tone: "warn", text: "Kontrola je blokovaná, kým beží VNC alebo iná akcia. Neoverené ≠ prihlásené." };
+      notify();
+      return;
+    }
     const localGen = gen;
     const reqEpoch = ++statusEpoch;
     abortPendingStatusRefresh();
@@ -1972,7 +2055,9 @@ export function createPilotController({
       }
       if (localGen !== gen || reqEpoch !== statusEpoch || !isUnlocked()) return;
       const sess = status?.sessions?.[bk] || normalizeSessionEntry(bk, data?.session || data);
-      feedback = statusError ? { tone: "warn", text: `Reláciu ${bk} sa nepodarilo overiť.` } : {
+      feedback = statusError || sess.state === "inconclusive"
+        ? { tone: "warn", text: `Reláciu ${bk} sa nepodarilo overiť — neoverené ≠ prihlásené.` }
+        : {
         tone: sess.loggedIn ? "ok" : "warn",
         text: `Kontrola ${bk}: ${sess.labelSk}${sess.reason ? ` (${sess.reason})` : ""}.`,
       };
@@ -1989,13 +2074,22 @@ export function createPilotController({
 
   function requestLogout(bookmaker) {
     const bk = normalizeBookmakerSlug(bookmaker);
-    if (!bk || !isUnlocked() || busyAction) return;
+    if (!bk || !isUnlocked()) return;
+    if (isSessionActionDisabled(bk, "logout")) {
+      feedback = { tone: "warn", text: "Odhlásenie je blokované, kým beží VNC alebo iná akcia." };
+      notify();
+      return;
+    }
     confirmModal = {
       kind: "logout",
       bookmaker: bk,
       title: `Odhlásiť účet ${bk}?`,
-      summary: `Vymaže uložené session cookies pre ${bk} na proxmox2 a prepne mikro-pilot na OFF.`,
-      note: "Po odhlásení nebude mikro-pilot aktívny, kým sa znova neprihlásiš cez VNC.",
+      summary: PILOT_BOOKS.includes(bk)
+        ? `Vymaže uložené session cookies pre ${bk} na proxmox2 a prepne mikro-pilot na OFF.`
+        : `Vymaže uložené session cookies pre ${bk}. Exekúcia zostáva len FortunaSK × NikeSK.`,
+      note: PILOT_BOOKS.includes(bk)
+        ? "Po odhlásení nebude mikro-pilot aktívny, kým sa znova neprihlásiš cez VNC."
+        : "Po odhlásení táto relácia nebude aktívna, kým sa znova neprihlásiš cez VNC.",
       confirmLabel: `Odhlásiť ${bk}`,
       confirmCls: "danger",
     };
@@ -2022,9 +2116,11 @@ export function createPilotController({
         await refreshStatus({ silent: true, expectedEpoch: reqEpoch });
       }
       if (localGen !== gen || reqEpoch !== statusEpoch || !isUnlocked()) return;
-      feedback = statusError || status?.sessions?.[bk]?.loggedIn || status?.liveEnabled
-        ? { tone: "warn", text: `Odhlásenie ${bk} a vypnutie pilota nie sú potvrdené. Obnov stav.` }
-        : { tone: "ok", text: `Účet ${bk} bol odhlásený, cookies vymazané a mikro-pilot je OFF.` };
+      feedback = statusError || status?.sessions?.[bk]?.loggedIn || (PILOT_BOOKS.includes(bk) && status?.liveEnabled)
+        ? { tone: "warn", text: `Odhlásenie ${bk} nie je potvrdené. Obnov stav.` }
+        : { tone: "ok", text: PILOT_BOOKS.includes(bk)
+          ? `Účet ${bk} bol odhlásený, cookies vymazané a mikro-pilot je OFF.`
+          : `Účet ${bk} bol odhlásený a cookies vymazané (exekúcia: FortunaSK × NikeSK).` };
     } catch (err) {
       if (localGen !== gen || reqEpoch !== statusEpoch || err?.aborted || err?.stale || err?.locked || err?.status === 401 || err?.status === 403) return;
       feedback = { tone: "bad", text: `Odhlásenie ${bk} zlyhalo: ${err?.message || "chyba"}` };
@@ -2938,10 +3034,11 @@ export function createPilotController({
     const sess = status?.sessions?.[bk] || normalizeSessionEntry(bk, null);
     const activeVnc = vncActive[bk] || (sess.vncLoginActive ? (sess.vnc || resolveVncInfo(null)) : null);
     const isBusy = busyAction === `session:${bk}` || busyAction === "sessions-keepalive" || busyAction === `keepalive:${bk}` || busyAction === "emergency-stop";
+    const actionDisabled = (action) => isSessionActionDisabled(bk, action) || Boolean(busyAction);
     const resilience = deriveSessionResilienceDisplay(sess, status);
     const cardTone = (sess.manualVncRequired && !activeVnc)
       ? "is-bad"
-      : (sess.state === "needs_attention" || sess.sessionStale)
+      : (sess.state === "needs_attention" || sess.sessionStale || sess.state === "inconclusive")
         ? "is-warn"
         : sess.state === "logged_in" ? "is-ok" : "";
     const hideDuplicateReason = Boolean(
@@ -2975,11 +3072,13 @@ export function createPilotController({
     return h("article", {
       class: `p-pl-session-card ${cardTone}`.trim(),
       "data-pilot-session": bk,
+      "data-session-book": bk,
       "data-session-status": sess.state,
       "data-session-stale": sess.sessionStale ? "true" : "false",
       "data-manual-vnc-required": sess.manualVncRequired ? "true" : "false",
       "data-keepalive-status": sess.keepaliveStatus,
       "data-auto-relogin-status": sess.autoReloginStatus,
+      "data-session-actions-disabled": actionDisabled("check") ? "true" : "false",
     },
       h("div", { class: "p-pl-session-top" },
         h("div", { class: "p-pl-session-brand" },
@@ -3012,23 +3111,25 @@ export function createPilotController({
       sess.reason && !hideDuplicateReason
         ? h("div", { class: "p-pl-session-reason" }, sess.reason)
         : null,
-      h("div", { class: "p-pl-session-actions" },
+      // VNC login-stop (Hotovo / Skontrolovať, Zrušiť VNC) je len v paneli aktívneho VNC,
+      // aby sa rovnaké názvy tlačidiel neopakovali naprieč kartami.
+      h("div", { class: "p-pl-session-actions", "data-session-actions": bk },
         btn("Prihlásiť", {
           cls: sess.loggedIn ? "sm" : "sm primary",
           icon: "external",
-          disabled: Boolean(busyAction),
+          disabled: actionDisabled("login-start"),
           onClick: () => startLogin(bk),
         }),
         btn("Skontrolovať", {
           cls: "sm ghost",
           icon: "refresh",
-          disabled: Boolean(busyAction) || Boolean(activeVnc),
+          disabled: actionDisabled("check"),
           onClick: () => checkSession(bk),
         }),
         btn("Odhlásiť", {
           cls: "sm danger",
           icon: "lock",
-          disabled: Boolean(busyAction),
+          disabled: actionDisabled("logout"),
           onClick: () => requestLogout(bk),
         })),
       activeVnc
@@ -3061,17 +3162,17 @@ export function createPilotController({
                 onClick: triggerCopyFeedback(`ssh:${bk}`, activeVnc.sshTunnelCmd),
               }))
             : null,
-          h("div", { class: "p-pl-vnc-actions" },
+          h("div", { class: "p-pl-vnc-actions", "data-session-vnc-actions": bk },
             btn(isBusy ? "Overujem…" : "Hotovo / Skontrolovať", {
               cls: "sm primary",
               icon: "check",
-              disabled: Boolean(busyAction),
+              disabled: actionDisabled("login-stop") || isBusy,
               onClick: () => finishLoginAndCheck(bk),
             }),
             btn("Zrušiť VNC", {
               cls: "sm ghost",
               icon: "x",
-              disabled: Boolean(busyAction),
+              disabled: actionDisabled("login-stop") || isBusy,
               onClick: () => cancelVnc(bk),
             })))
         : null);
@@ -3260,7 +3361,8 @@ export function createPilotController({
             "data-pilot-metric": "warm-pool",
             "data-warm-pool-state": warmPoolDisp.state,
             "data-warm-pool-tone": warmPoolDisp.tone,
-            title: warmPoolDisp.tooltip,
+            "data-warm-scope": "pair-only",
+            title: `${warmPoolDisp.tooltip} · Warm len FortunaSK × NikeSK.`,
           },
             h("span", { class: `dot ${warmPoolDotCls}`.trim(), "aria-hidden": "true" }),
             h("span", `${warmPoolDisp.labelPrefix} `),
@@ -3323,7 +3425,7 @@ export function createPilotController({
           h("div", { class: "p-pl-resilience-item" },
             h("label", {
               class: "p-pl-check-label",
-              title: `Pravidelne udržiava prihlásené relácie FortunaSK a NikeSK nažive (každých ${keepaliveIntervalMin} min, sériovo bez prekryvu).`,
+              title: `Pravidelne udržiava prihlásené relácie FortunaSK a NikeSK nažive (každých ${keepaliveIntervalMin} min, sériovo bez prekryvu). Iné relácie sú len manuálne (VNC/check/logout).`,
             },
               keepaliveCheckbox,
               h("span", "Automatické udržiavanie relácií")),
@@ -3360,8 +3462,8 @@ export function createPilotController({
         hidden: !autoReloginTipOpen,
       }, autoReloginTooltipText));
 
-    const sessionsGrid = h("div", { class: "p-pl-sessions-grid" },
-      ...PILOT_BOOKS.map((bk) => renderSessionCard(bk)));
+    const sessionsGrid = h("div", { class: "p-pl-sessions-grid", "data-pilot-sessions-grid": "true" },
+      ...SESSION_BOOKS.map((bk) => renderSessionCard(bk)));
 
     const auditsBlock = h("div", { class: "p-pl-audits-block", "data-pilot-audits": "true" },
       h("div", { class: "p-pl-audits-head" },
@@ -3413,7 +3515,7 @@ export function createPilotController({
       h("div", { class: "p-pl-head" },
         h("div", { class: "p-pl-title-wrap" },
           h("h3", { class: "p-pl-title" }, "Automat (Fortuna × Niké)"),
-          h("p", { class: "p-pl-sub" }, "Správa relácií cez VNC bez hesiel v UI, limity mikro-pilota a forenzný audit klikov")),
+          h("p", { class: "p-pl-sub" }, "Sedem relácií cez VNC bez hesiel v UI · warm/exekúcia len FortunaSK × NikeSK · limity mikro-pilota a forenzný audit klikov")),
         h("div", { class: "p-pl-head-controls" },
           h("span", {
             class: "p-pl-mode-badge",

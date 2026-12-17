@@ -52,6 +52,19 @@ PILOT_LEG2_BOOKMAKER: str = "NikeSK"
 PILOT_BOOKMAKERS: tuple[str, str] = (PILOT_LEG1_BOOKMAKER, PILOT_LEG2_BOOKMAKER)
 PILOT_BOOKMAKERS_SET: frozenset[str] = frozenset(PILOT_BOOKMAKERS)
 
+# Canonical session books (ordered): manual login/check/logout/headless sessions only.
+# Execution, warm, automation, relogin and keepalive stay strictly PILOT_BOOKMAKERS.
+SESSION_BOOKMAKERS: tuple[str, ...] = (
+    "FortunaSK",
+    "NikeSK",
+    "Tipos",
+    "TipsportSK",
+    "Synottip",
+    "Stake",
+    "MonacoBetSK",
+)
+SESSION_BOOKMAKERS_SET: frozenset[str] = frozenset(SESSION_BOOKMAKERS)
+
 PILOT_MIN_STAKE_EUR: int = 2
 PILOT_HARD_MAX_STAKE_EUR: int = 15
 PILOT_HARD_MAX_STAKE_CENTS: int = PILOT_HARD_MAX_STAKE_EUR * 100
@@ -339,6 +352,17 @@ def validate_pilot_bookmaker(bookmaker: Any) -> str:
             "invalid_bookmaker",
             f"Unsupported pilot bookmaker: {bookmaker!r}",
             extra={"allowed": list(PILOT_BOOKMAKERS)},
+        )
+    return bookmaker
+
+
+def validate_session_bookmaker(bookmaker: Any) -> str:
+    """Strictly validate canonical session bookmaker (7 session books only)."""
+    if not isinstance(bookmaker, str) or bookmaker not in SESSION_BOOKMAKERS_SET:
+        raise PilotValidationError(
+            "invalid_bookmaker",
+            f"Unsupported session bookmaker: {bookmaker!r}",
+            extra={"allowed": list(SESSION_BOOKMAKERS)},
         )
     return bookmaker
 
@@ -684,7 +708,7 @@ def anomaly_from_access_gate(gate: AccessGateKind) -> PilotAnomalyCode:
 
 @dataclass(frozen=True)
 class SessionHealthResult:
-    """Typed session & display-only balance snapshot for FortunaSK or NikeSK."""
+    """Typed session & display-only balance snapshot for a canonical session bookmaker."""
 
     bookmaker: str
     status: PilotSessionStatus
@@ -717,7 +741,7 @@ class SessionHealthResult:
     manual_vnc_required: bool = False
 
     def __post_init__(self) -> None:
-        validate_pilot_bookmaker(self.bookmaker)
+        validate_session_bookmaker(self.bookmaker)
         if not isinstance(self.status, PilotSessionStatus):
             raise TypeError("status must be a PilotSessionStatus")
         if type(self.logged_in) is not bool:
@@ -3168,6 +3192,8 @@ __all__ = [
     "PILOT_AUDIT_DETAIL_SCHEMA",
     "PILOT_BOOKMAKERS",
     "PILOT_BOOKMAKERS_SET",
+    "SESSION_BOOKMAKERS",
+    "SESSION_BOOKMAKERS_SET",
     "PILOT_DEFAULT_AUDIT_ROOT",
     "PILOT_DEFAULT_KEEPALIVE_INTERVAL_SEC",
     "PILOT_HARD_DAILY_LIMIT",
@@ -3240,4 +3266,5 @@ __all__ = [
     "sanitize_pilot_text",
     "strip_url_query",
     "validate_pilot_bookmaker",
+    "validate_session_bookmaker",
 ]

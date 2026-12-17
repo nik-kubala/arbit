@@ -45,6 +45,8 @@ from zoneinfo import ZoneInfo
 
 from ..execution.pilot_contracts import (
     PILOT_ACTIVE_HOURS_START_LOCAL,
+    SESSION_BOOKMAKERS,
+    SESSION_BOOKMAKERS_SET,
     active_hours_window_for_service_day,
     compute_desired_warm,
     normalize_warm_pool,
@@ -710,8 +712,8 @@ def normalize_check_session_payload(
     now_ts: float | None = None,
 ) -> dict[str, Any]:
     """Normalize `check-session` CLI (`surebet.phase_b.check_session.v1`) or adapter health result fail-closed."""
-    if bookmaker not in ALLOWED_BOOKMAKER_SET:
-        raise PilotApiError(400, "invalid_bookmaker", extra={"allowed": list(ALLOWED_BOOKMAKERS)})
+    if bookmaker not in SESSION_BOOKMAKERS_SET:
+        raise PilotApiError(400, "invalid_bookmaker", extra={"allowed": list(SESSION_BOOKMAKERS)})
     ts_now = time.time() if now_ts is None else float(now_ts)
     checked_at = _parse_timestamp(raw.get("checked_at")) or _parse_timestamp(raw.get("last_checked_at")) or ts_now
     last_login_at = _parse_timestamp(raw.get("last_login_at"))
@@ -844,8 +846,8 @@ def normalize_logout_payload(
     now_ts: float | None = None,
 ) -> dict[str, Any]:
     """Normalize `logout-profile` CLI (`surebet.phase_b.logout_profile.v1`) response fail-closed."""
-    if bookmaker not in ALLOWED_BOOKMAKER_SET:
-        raise PilotApiError(400, "invalid_bookmaker", extra={"allowed": list(ALLOWED_BOOKMAKERS)})
+    if bookmaker not in SESSION_BOOKMAKERS_SET:
+        raise PilotApiError(400, "invalid_bookmaker", extra={"allowed": list(SESSION_BOOKMAKERS)})
     exit_code = raw.get("exit_code")
     raw_err_code = raw.get("error_code")
     err_code = _enum_str(raw.get("error")).strip().lower()
@@ -1074,7 +1076,7 @@ def _normalize_status_response(
             mode = "off"
 
     raw_sessions = raw.get("sessions") if isinstance(raw.get("sessions"), Mapping) else {}
-    sessions = {bk: _normalize_session_snapshot(bk, raw_sessions.get(bk)) for bk in ALLOWED_BOOKMAKERS}
+    sessions = {bk: _normalize_session_snapshot(bk, raw_sessions.get(bk)) for bk in SESSION_BOOKMAKERS}
     max_age = float(session_max_age_sec)
     stale_books: list[str] = []
     for bk in ALLOWED_BOOKMAKERS:
@@ -1099,8 +1101,8 @@ def _normalize_status_response(
             stale_books.append(bk)
 
     vnc_active_bk = raw.get("vnc_active_bookmaker")
-    if vnc_active_bk not in ALLOWED_BOOKMAKER_SET:
-        vnc_active_bk = next((bk for bk in ALLOWED_BOOKMAKERS if sessions[bk]["login_active"]), None)
+    if vnc_active_bk not in SESSION_BOOKMAKERS_SET:
+        vnc_active_bk = next((bk for bk in SESSION_BOOKMAKERS if sessions[bk]["login_active"]), None)
 
     today_count_raw = raw.get("today_count", 0)
     today_count = (
@@ -1289,7 +1291,10 @@ class UnixSocketSessionBridge:
     ) -> dict[str, Any]:
         if action not in ALLOWED_BRIDGE_SESSION_ACTIONS:
             raise PilotApiError(400, "invalid_request", "Nepovolená akcia relácie.")
-        if bookmaker not in ALLOWED_BOOKMAKER_SET:
+        if action in ALLOWED_SESSION_ACTIONS:
+            if bookmaker not in SESSION_BOOKMAKERS_SET:
+                raise PilotApiError(400, "invalid_bookmaker", extra={"allowed": list(SESSION_BOOKMAKERS)})
+        elif bookmaker not in ALLOWED_BOOKMAKER_SET:
             raise PilotApiError(400, "invalid_bookmaker", extra={"allowed": list(ALLOWED_BOOKMAKERS)})
         payload_obj: dict[str, Any] = {"action": action, "bookmaker": bookmaker}
         if extra:
@@ -1320,6 +1325,9 @@ class UnixSocketSessionBridge:
             raise PilotApiError(503, "vnc_helper_unavailable", "Neplatný JSON z lokálneho helpera.") from None
         if not isinstance(parsed, dict):
             raise PilotApiError(503, "vnc_helper_unavailable", "Neplatná štruktúra odpovede helpera.")
+        reply_bookmaker = _enum_str(parsed.get("bookmaker")).strip()
+        if reply_bookmaker and reply_bookmaker != bookmaker:
+            raise PilotApiError(503, "wrong_bookmaker_reply", "Helper vrátil odpoveď inej stávkovky.")
         status = parsed.get("http_status")
         if isinstance(status, int) and not isinstance(status, bool) and status != 200:
             code = str(parsed.get("error") or "vnc_helper_error")
@@ -2251,6 +2259,8 @@ def register_pilot_routes(
     session_lock = session_lock if session_lock is not None else threading.Lock()
     vnc_cache_lock = threading.Lock()
     active_vnc_cache: dict[str, dict[str, Any]] = {}
+    # No route-side session state: successful PilotStore persistence is required
+    # for every canonical session book, and failures fail closed.
     exec_health_cache: dict[str, Any] = {"ts": 0.0, "data": None}
     warm_sync_debounce: dict[str, Any] = {"ts": 0.0}
 
@@ -2325,6 +2335,8 @@ def register_pilot_routes(
         Fails closed with 409 (busy) or 503 (``warm_teardown_failed``) on timeout, I/O/permission error,
         or non-ok reply so a 2nd Chromium NEVER collides on ``SingletonLock`` or wipes live cookies.
         """
+        if bookmaker not in ALLOWED_BOOKMAKER_SET:
+            return
         if exec_client is None:
             return
         td_fn = getattr(exec_client, "warm_teardown", None)
@@ -2519,6 +2531,9 @@ def register_pilot_routes(
                     reason="exec_broker_not_configured",
                 )
         return status
+
+    def _store_session_state(bookmaker: str, snapshot: Mapping[str, Any]) -> None:
+        pilot_service.update_session_state(bookmaker, copy.deepcopy(dict(snapshot)))
 
     def _read_status() -> dict[str, Any]:
         get_fn = getattr(pilot_service, "get_status", None)
@@ -2897,13 +2912,13 @@ def register_pilot_routes(
                 bookmaker, action = parts[0], parts[1]
                 if action not in ALLOWED_SESSION_ACTIONS:
                     return _json_reply(404, {"error": "not_found"})
-                if bookmaker not in ALLOWED_BOOKMAKER_SET:
+                if bookmaker not in SESSION_BOOKMAKERS_SET:
                     return _json_reply(
                         400,
                         {
                             "error": "invalid_bookmaker",
-                            "detail": "Povolené stávkovky sú výhradne FortunaSK a NikeSK.",
-                            "allowed": list(ALLOWED_BOOKMAKERS),
+                            "detail": "Povolené stávkovky sú FortunaSK, NikeSK, Tipos, TipsportSK, Synottip, Stake a MonacoBetSK.",
+                            "allowed": list(SESSION_BOOKMAKERS),
                         },
                     )
                 try:
@@ -2919,7 +2934,7 @@ def register_pilot_routes(
                     now_ts = float(clock())
 
                     if action == "login-start":
-                        if cur["active_attempt_id"] is not None:
+                        if bookmaker in ALLOWED_BOOKMAKER_SET and cur["active_attempt_id"] is not None:
                             return _json_reply(
                                 409,
                                 {
@@ -2938,11 +2953,16 @@ def register_pilot_routes(
                                 },
                             )
                         # Safety: opening manual VNC login always forces pilot live OFF & tears down warm browser first.
-                        pilot_service.force_pilot_off(f"vnc_login_start:{bookmaker}")
+                        # Pair-only experiment guardrails; extra session books never touch live/dry-run state.
+                        if bookmaker in ALLOWED_BOOKMAKER_SET:
+                            pilot_service.force_pilot_off(f"vnc_login_start:{bookmaker}")
                         _teardown_warm_before_session_action(bookmaker, f"vnc_login_start:{bookmaker}")
                         auth_cb()
                         res = bridge.login_start(bookmaker)
                         res_map = res if isinstance(res, Mapping) else {}
+                        reply_bookmaker = _enum_str(res_map.get("bookmaker")).strip()
+                        if reply_bookmaker and reply_bookmaker != bookmaker:
+                            raise PilotApiError(503, "wrong_bookmaker_reply", "Helper vrátil odpoveď inej stávkovky.")
                         vnc_raw = res_map.get("vnc") if isinstance(res_map.get("vnc"), Mapping) else res_map
                         vnc_info = normalize_vnc_info(vnc_raw, active=True)
                         if vnc_info["started_at"] is None:
@@ -2960,7 +2980,7 @@ def register_pilot_routes(
                         }
                         with vnc_cache_lock:
                             active_vnc_cache[bookmaker] = copy.deepcopy(vnc_info)
-                        pilot_service.update_session_state(bookmaker, copy.deepcopy(sess_snap))
+                        _store_session_state(bookmaker, sess_snap)
                         fresh = _read_status()
                         log.info("pilot session login-start ok bookmaker=%s", bookmaker)
                         return _json_reply(
@@ -2976,8 +2996,21 @@ def register_pilot_routes(
                         )
 
                     if action == "login-stop":
+                        if cur["vnc_active_bookmaker"] is not None and cur["vnc_active_bookmaker"] != bookmaker:
+                            return _json_reply(
+                                409,
+                                {
+                                    "error": "vnc_session_active",
+                                    "active_bookmaker": cur["vnc_active_bookmaker"],
+                                    "detail": f"VNC prihlásenie beží pre {cur['vnc_active_bookmaker']}. Najprv ho ukonči.",
+                                },
+                            )
                         auth_cb()
-                        bridge.login_stop(bookmaker)
+                        stop_reply = bridge.login_stop(bookmaker)
+                        stop_map = stop_reply if isinstance(stop_reply, Mapping) else {}
+                        stop_reply_bookmaker = _enum_str(stop_map.get("bookmaker")).strip()
+                        if stop_reply_bookmaker and stop_reply_bookmaker != bookmaker:
+                            raise PilotApiError(503, "wrong_bookmaker_reply", "Helper vrátil odpoveď inej stávkovky.")
                         with vnc_cache_lock:
                             active_vnc_cache.pop(bookmaker, None)
                         prev = cur["sessions"][bookmaker]
@@ -2989,7 +3022,7 @@ def register_pilot_routes(
                             stopped_snap["status"] = "logged_out"
                             stopped_snap["status_label_sk"] = SESSION_STATUS_LABELS_SK["logged_out"]
                             stopped_snap["logged_in"] = False
-                        pilot_service.update_session_state(bookmaker, stopped_snap)
+                        _store_session_state(bookmaker, stopped_snap)
                         fresh = _read_status()
                         log.info("pilot session login-stop ok bookmaker=%s", bookmaker)
                         return _json_reply(
@@ -3005,7 +3038,7 @@ def register_pilot_routes(
                         )
 
                     if action == "check":
-                        if cur["active_attempt_id"] is not None:
+                        if bookmaker in ALLOWED_BOOKMAKER_SET and cur["active_attempt_id"] is not None:
                             return _json_reply(
                                 409,
                                 {
@@ -3013,11 +3046,12 @@ def register_pilot_routes(
                                     "detail": "Nemožno spustiť kontrolu relácie počas aktívneho pokusu.",
                                 },
                             )
-                        if cur["vnc_active_bookmaker"] == bookmaker or cur["sessions"][bookmaker]["login_active"]:
+                        if cur["vnc_active_bookmaker"] is not None:
                             return _json_reply(
                                 409,
                                 {
                                     "error": "vnc_session_active",
+                                    "active_bookmaker": cur["vnc_active_bookmaker"],
                                     "detail": "Najprv ukonči VNC prihlásenie (login-stop).",
                                 },
                             )
@@ -3025,7 +3059,11 @@ def register_pilot_routes(
                         raw_check: Any = None
                         # R24 P0-3: Reuse warm exec-broker slot directly when ready (0 2nd Chromium, 0 SingletonLock!).
                         used_warm_check = False
-                        if exec_client is not None and callable(getattr(exec_client, "check_session_health", None)):
+                        if (
+                            bookmaker in ALLOWED_BOOKMAKER_SET
+                            and exec_client is not None
+                            and callable(getattr(exec_client, "check_session_health", None))
+                        ):
                             ws_wp = cur.get("warm_pool") if isinstance(cur.get("warm_pool"), Mapping) else {}
                             ws_b = (
                                 ws_wp.get("browsers", {}).get(bookmaker)
@@ -3059,6 +3097,10 @@ def register_pilot_routes(
                         if not used_warm_check:
                             _teardown_warm_before_session_action(bookmaker, f"session_check:{bookmaker}")
                             raw_check = bridge.check(bookmaker)
+                        if isinstance(raw_check, Mapping):
+                            reply_bookmaker = _enum_str(raw_check.get("bookmaker")).strip()
+                            if reply_bookmaker and reply_bookmaker != bookmaker:
+                                raise PilotApiError(503, "wrong_bookmaker_reply", "Helper vrátil kontrolu inej stávkovky.")
                         if not isinstance(raw_check, Mapping):
                             raise PilotApiError(503, "vnc_helper_unavailable", "Neplatná odpoveď kontroly relácie.")
                         norm_sess = normalize_check_session_payload(bookmaker, raw_check, now_ts=now_ts)
@@ -3069,15 +3111,15 @@ def register_pilot_routes(
                                 active_vnc_cache.pop(bookmaker, None)
                         sess_to_store = copy.deepcopy(norm_sess)
                         sess_to_store.update(_flat_vnc_fields(norm_sess["vnc"], active=bool(norm_sess["login_active"])))
-                        pilot_service.update_session_state(bookmaker, sess_to_store)
-                        if norm_sess["logged_in"] and session_keeper is not None:
+                        _store_session_state(bookmaker, sess_to_store)
+                        if norm_sess["logged_in"] and bookmaker in ALLOWED_BOOKMAKER_SET and session_keeper is not None:
                             clr_fn = getattr(session_keeper, "clear_alerted", None)
                             if callable(clr_fn):
                                 clr_fn(bookmaker)
                         # Defense-in-depth (#17): if pilot was armed LIVE and probe sees logout/guest/needs_attention,
                         # guarantee live_enabled=False + HALTED + urgent Telegram alert even with minimal services.
                         latched_halt_now = False
-                        if cur["live_enabled"] and not norm_sess["logged_in"]:
+                        if bookmaker in ALLOWED_BOOKMAKER_SET and cur["live_enabled"] and not norm_sess["logged_in"]:
                             halt_code = (
                                 "CHALLENGE_2FA_CAPTCHA"
                                 if norm_sess["status"] == "needs_attention"
@@ -3124,7 +3166,7 @@ def register_pilot_routes(
                         )
 
                     # action == "logout"
-                    if cur["active_attempt_id"] is not None:
+                    if bookmaker in ALLOWED_BOOKMAKER_SET and cur["active_attempt_id"] is not None:
                         return _json_reply(
                             409,
                             {
@@ -3132,24 +3174,44 @@ def register_pilot_routes(
                                 "detail": "Nemožno sa odhlásiť počas aktívneho pokusu.",
                             },
                         )
+                    # Cross-book VNC guard first: a rejected logout must not touch pilot state or warm slots.
+                    if cur["vnc_active_bookmaker"] is not None and cur["vnc_active_bookmaker"] != bookmaker:
+                        return _json_reply(
+                            409,
+                            {
+                                "error": "vnc_session_active",
+                                "active_bookmaker": cur["vnc_active_bookmaker"],
+                                "detail": f"VNC prihlásenie beží pre {cur['vnc_active_bookmaker']}. Najprv ho ukonči.",
+                            },
+                        )
                     # Mandatory safety rule: logout ALWAYS forces pilot OFF & tears down warm browser BEFORE wiping cookies.
-                    pilot_service.force_pilot_off(f"session_logout:{bookmaker}")
+                    # Pair-only experiment guardrails; extra session books never touch live/dry-run state.
+                    if bookmaker in ALLOWED_BOOKMAKER_SET:
+                        pilot_service.force_pilot_off(f"session_logout:{bookmaker}")
                     _teardown_warm_before_session_action(bookmaker, f"session_logout:{bookmaker}")
                     if cur["vnc_active_bookmaker"] == bookmaker or cur["sessions"][bookmaker]["login_active"]:
                         try:
-                            bridge.login_stop(bookmaker)
-                        except PilotApiError:
-                            pass
+                            owner_stop_reply = bridge.login_stop(bookmaker)
+                            owner_stop_map = owner_stop_reply if isinstance(owner_stop_reply, Mapping) else {}
+                            owner_stop_bookmaker = _enum_str(owner_stop_map.get("bookmaker")).strip()
+                            if owner_stop_bookmaker and owner_stop_bookmaker != bookmaker:
+                                raise PilotApiError(503, "wrong_bookmaker_reply", "Helper vrátil odpoveď inej stávkovky.")
+                        except PilotApiError as same_owner_stop_exc:
+                            if same_owner_stop_exc.code == "wrong_bookmaker_reply":
+                                raise
                     auth_cb()
                     raw_logout = bridge.logout(bookmaker)
                     logout_map = raw_logout if isinstance(raw_logout, Mapping) else {}
+                    logout_reply_bookmaker = _enum_str(logout_map.get("bookmaker")).strip()
+                    if logout_reply_bookmaker and logout_reply_bookmaker != bookmaker:
+                        raise PilotApiError(503, "wrong_bookmaker_reply", "Helper vrátil odpoveď inej stávkovky.")
                     logged_out_sess = normalize_logout_payload(bookmaker, logout_map, now_ts=now_ts)
                     with vnc_cache_lock:
                         active_vnc_cache.pop(bookmaker, None)
                     logout_to_store = copy.deepcopy(logged_out_sess)
                     logout_to_store.update(_flat_vnc_fields(None, active=False))
-                    pilot_service.update_session_state(bookmaker, logout_to_store)
-                    if session_keeper is not None:
+                    _store_session_state(bookmaker, logout_to_store)
+                    if bookmaker in ALLOWED_BOOKMAKER_SET and session_keeper is not None:
                         clr_fn = getattr(session_keeper, "clear_alerted", None)
                         if callable(clr_fn):
                             clr_fn(bookmaker)
@@ -3162,7 +3224,7 @@ def register_pilot_routes(
                             "bookmaker": bookmaker,
                             "action": "logout",
                             "cookies_wiped": True,
-                            "pilot_disabled": True,
+                            "pilot_disabled": bookmaker in ALLOWED_BOOKMAKER_SET,
                             "session": fresh["sessions"][bookmaker],
                             "status": fresh,
                         },
