@@ -58,6 +58,7 @@ from tools.e2e.test_preview_18796_e2e import (
 )
 
 CANONICAL_PILOT_BOOKS = ("FortunaSK", "NikeSK")
+CANONICAL_SESSION_BOOKS = ("FortunaSK", "NikeSK", "Tipos", "TipsportSK", "Synottip", "Stake", "MonacoBetSK")
 _ATTEMPT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{1,127}$")
 _SCREENSHOT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}\.png$")
 _FORWARDED_HEADERS = ("X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "Forwarded")
@@ -816,6 +817,15 @@ class MockPilotUpstream:
                 "FortunaSK": fn_sess,
                 "NikeSK": nk_sess,
             }
+            for _bk in CANONICAL_SESSION_BOOKS:
+                if _bk not in self.sessions:
+                    self.sessions[_bk] = self._make_session(
+                        _bk,
+                        "logged_out",
+                        balance_minor=None,
+                        last_checked_at=now_iso,
+                        last_login_at=None,
+                    )
 
     @staticmethod
     def _make_session(
@@ -882,7 +892,7 @@ class MockPilotUpstream:
 
     def _compute_mode_and_blockers(self) -> tuple[str, list[str], str | None]:
         vnc_bk = next(
-            (bk for bk in CANONICAL_PILOT_BOOKS if self.sessions[bk]["vnc"]["active"]),
+            (bk for bk in CANONICAL_SESSION_BOOKS if self.sessions[bk]["vnc"]["active"]),
             None,
         )
         blockers: list[str] = []
@@ -1027,8 +1037,7 @@ class MockPilotUpstream:
             "vnc_active_bookmaker": vnc_bk,
             "recent_audit_count": len(self.audit_order),
             "sessions": {
-                "FortunaSK": deepcopy(self.sessions["FortunaSK"]),
-                "NikeSK": deepcopy(self.sessions["NikeSK"]),
+                bk: deepcopy(self.sessions[bk]) for bk in CANONICAL_SESSION_BOOKS
             },
         }
 
@@ -1294,7 +1303,7 @@ class MockPilotUpstream:
                 return 200, {"ok": True, "status": self._status_view_locked()}
 
             if path == "/api/pilot/sessions/keepalive":
-                if any(self.sessions[bk]["vnc"]["active"] for bk in CANONICAL_PILOT_BOOKS):
+                if any(self.sessions[bk]["vnc"]["active"] for bk in CANONICAL_SESSION_BOOKS):
                     return 409, {"error": "vnc_session_active"}
                 if self.active_attempt_id is not None:
                     return 409, {"error": "execution_in_progress"}
@@ -1397,10 +1406,10 @@ class MockPilotUpstream:
             m_sess = re.fullmatch(r"/api/pilot/session/([^/]+)/([^/]+)", path)
             if m_sess:
                 bookmaker, action = m_sess.group(1), m_sess.group(2)
-                if bookmaker not in CANONICAL_PILOT_BOOKS:
+                if bookmaker not in CANONICAL_SESSION_BOOKS:
                     return 400, {
                         "error": "invalid_bookmaker",
-                        "allowed": list(CANONICAL_PILOT_BOOKS),
+                        "allowed": list(CANONICAL_SESSION_BOOKS),
                     }
                 if action not in ("login-start", "login-stop", "check", "logout"):
                     return 404, {"error": "not_found"}
@@ -1409,6 +1418,7 @@ class MockPilotUpstream:
                 now_iso = _iso_utc()
 
                 if action == "login-start":
+                    # Akékoľvek VNC (aj mimopilotné) je konflikt so živým pilotom -> fail closed.
                     self.live_enabled = False
                     vnc = {
                         "active": True,
@@ -1459,7 +1469,7 @@ class MockPilotUpstream:
                 if action == "check":
                     if sess["vnc"]["active"]:
                         return 409, {"error": "vnc_session_active"}
-                    bal_minor = 48500 if bookmaker == "FortunaSK" else 31250
+                    bal_minor = {"FortunaSK": 48500, "NikeSK": 31250}.get(bookmaker)
                     sess.update(
                         self._make_session(
                             bookmaker,
@@ -1479,7 +1489,8 @@ class MockPilotUpstream:
                     }
 
                 if action == "logout":
-                    self.live_enabled = False
+                    if bookmaker in CANONICAL_PILOT_BOOKS:
+                        self.live_enabled = False
                     sess.update(
                         self._make_session(
                             bookmaker,
@@ -1494,7 +1505,7 @@ class MockPilotUpstream:
                         "bookmaker": bookmaker,
                         "action": "logout",
                         "cookies_wiped": True,
-                        "pilot_disabled": True,
+                        "pilot_disabled": bookmaker not in CANONICAL_PILOT_BOOKS or not self.live_enabled,
                         "session": deepcopy(sess),
                         "status": self._status_view_locked(),
                     }
@@ -1801,7 +1812,7 @@ class Preview18796PilotE2ETest(unittest.TestCase):
             {"Origin": origin, "Authorization": auth},
         )
         self.assertEqual(st, 400)
-        self.assertEqual(json.loads(raw), {"error": "invalid_bookmaker", "allowed": ["FortunaSK", "NikeSK"]})
+        self.assertEqual(json.loads(raw), {"error": "invalid_bookmaker", "allowed": ["FortunaSK", "NikeSK", "Tipos", "TipsportSK", "Synottip", "Stake", "MonacoBetSK"]})
 
         # Authenticated manual keep-alive passthrough
         st, hdrs, raw = req(
@@ -1956,7 +1967,7 @@ class Preview18796PilotE2ETest(unittest.TestCase):
 
                 # 1) Click Prihlásiť on NikeSK -> VNC panel with clickable/copyable vnc://127.0.0.1:5999 + 0 password inputs
                 self.stack.pilot.clear_calls()
-                nk_card.get_by_role("button", name="Prihlásiť").click()
+                nk_card.get_by_role("button", name="Prihlásiť", exact=True).click()
                 vnc_panel = nk_card.locator('[data-pilot-vnc="NikeSK"]')
                 expect(vnc_panel).to_be_visible()
                 expect(vnc_panel.locator(".p-pl-vnc-steps li")).to_have_count(3)
@@ -1984,7 +1995,7 @@ class Preview18796PilotE2ETest(unittest.TestCase):
 
                 # 2) Hotovo / Skontrolovať -> strictly sequential POST login-stop THEN POST check
                 self.stack.pilot.clear_calls()
-                vnc_panel.get_by_role("button", name="Hotovo / Skontrolovať").click()
+                vnc_panel.get_by_role("button", name="Hotovo / Skontrolovať", exact=True).click()
                 expect(vnc_panel).to_have_count(0)
                 expect(nk_card).to_have_attribute("data-session-status", "logged_in")
                 expect(nk_card.locator("[data-session-label]")).to_contain_text("Prihlásený")
@@ -2089,7 +2100,7 @@ class Preview18796PilotE2ETest(unittest.TestCase):
 
                 # 6) Odhlásiť on FortunaSK -> confirmation modal -> POST /api/pilot/session/FortunaSK/logout
                 self.stack.pilot.clear_calls()
-                fn_card.get_by_role("button", name="Odhlásiť").click()
+                fn_card.get_by_role("button", name="Odhlásiť", exact=True).click()
                 confirm_logout = page.locator('[data-pilot-modal="confirm-logout"]')
                 expect(confirm_logout).to_be_visible()
                 self.assertEqual(
@@ -2097,7 +2108,7 @@ class Preview18796PilotE2ETest(unittest.TestCase):
                     [],
                     "Opening logout confirmation modal must NOT post /logout prematurely",
                 )
-                confirm_logout.get_by_role("button", name="Odhlásiť FortunaSK").click()
+                confirm_logout.get_by_role("button", name="Odhlásiť FortunaSK", exact=True).click()
                 expect(confirm_logout).to_have_count(0)
                 expect(fn_card).to_have_attribute("data-session-status", "logged_out")
                 expect(fn_card.locator("[data-session-label]")).to_contain_text("Odhlásený")
@@ -2689,6 +2700,71 @@ class Preview18796PilotE2ETest(unittest.TestCase):
                     expect(pill).to_contain_text(exp_text)
                     self._assert_no_horizontal_overflow(p_st, f"pilot-r24-warm-{wp_state}-{vp}")
                     self._assert_clean_telemetry(rec_st)
+
+    # ------------------------------------------------------------------ 9. Seven session cards, manual VNC conflicts & pair-only scope
+    def test_09_seven_session_cards_manual_vnc_conflicts_and_pair_scope(self) -> None:
+        for vp in ("desktop", "mobile"):
+            with self.subTest(viewport=vp):
+                self.stack.pilot.reset(fortuna_status="logged_in", nike_status="logged_in")
+                rec = self._new_guarded_page(vp)
+                page = rec.page
+                self._unlock_bettracker(page)
+                pilot_sec = page.locator("#p-bt-pilot-section")
+
+                cards = pilot_sec.locator("[data-pilot-session]")
+                expect(cards).to_have_count(len(CANONICAL_SESSION_BOOKS))
+                books = pilot_sec.locator("[data-pilot-session]").evaluate_all(
+                    "els => els.map(e => e.getAttribute('data-session-book'))"
+                )
+                self.assertEqual(books, list(CANONICAL_SESSION_BOOKS))
+
+                # Pair-only warm & execution labels; extra books never expose balances
+                expect(pilot_sec.locator('[data-pilot-metric="warm-pool"]')).to_have_attribute("data-warm-scope", "pair-only")
+                for extra in ("Tipos", "TipsportSK", "Synottip", "Stake", "MonacoBetSK"):
+                    extra_card = pilot_sec.locator(f'[data-pilot-session="{extra}"]')
+                    expect(extra_card).to_have_attribute("data-session-status", "logged_out")
+                    expect(extra_card.locator("[data-session-balance]")).to_have_text("–")
+                expect(pilot_sec.locator('[data-pilot-session="FortunaSK"] [data-session-balance]')).to_have_text("485,00 €")
+
+                # Starting VNC on an extra book blocks every other session action & the pilot gate
+                tipos = pilot_sec.locator('[data-pilot-session="Tipos"]')
+                self.stack.pilot.clear_calls()
+                tipos.get_by_role("button", name="Prihlásiť", exact=True).click()
+                expect(tipos.locator('[data-pilot-vnc="Tipos"]')).to_be_visible()
+                expect(pilot_sec.locator('[data-pilot-session="NikeSK"]').get_by_role("button", name="Prihlásiť", exact=True)).to_be_disabled()
+                expect(pilot_sec.locator('[data-pilot-session="FortunaSK"]').get_by_role("button", name="Skontrolovať", exact=True)).to_be_disabled()
+                expect(pilot_sec.locator("#p-pl-live-switch")).to_be_disabled()
+                expect(pilot_sec.locator("#p-pl-gate-hint")).to_contain_text("VNC")
+
+                # Finish the manual VNC: strict login-stop -> check, session-only for the extra book
+                vnc = tipos.locator('[data-pilot-vnc="Tipos"]')
+                vnc.get_by_role("button", name="Hotovo / Skontrolovať", exact=True).click()
+                expect(vnc).to_have_count(0)
+                expect(tipos).to_have_attribute("data-session-status", "logged_in")
+                expect(tipos.locator("[data-session-balance]")).to_have_text("–")
+                post_paths = [c["path"] for c in self.stack.pilot.snapshot_calls() if c["method"] == "POST"]
+                self.assertEqual(post_paths[-2:], ["/api/pilot/session/Tipos/login-stop", "/api/pilot/session/Tipos/check"])
+                self._assert_no_horizontal_overflow(page, f"pilot-r25-seven-cards-{vp}")
+
+                # Logging out an extra book never disables the live pilot
+                self.stack.pilot.clear_calls()
+                tipos.get_by_role("button", name="Odhlásiť", exact=True).click()
+                confirm_logout = page.locator('[data-pilot-modal="confirm-logout"]')
+                expect(confirm_logout).to_contain_text("Exekúcia zostáva len FortunaSK × NikeSK")
+                confirm_logout.get_by_role("button", name="Odhlásiť Tipos", exact=True).click()
+                expect(tipos).to_have_attribute("data-session-status", "logged_out")
+
+                # Pair-only execution: confirmation summary stays FortunaSK × NikeSK
+                pilot_sec.locator("#p-pl-live-switch").click()
+                confirm_live = page.locator('[data-pilot-modal="confirm-live"]')
+                expect(confirm_live.locator(".p-pl-confirm-summary")).to_have_text(
+                    "FortunaSK × NikeSK · max 15 € · max 3/deň · okamžitý STOP pri chybe"
+                )
+                page.keyboard.press("Escape")
+                expect(confirm_live).to_have_count(0)
+                if vp == "desktop":
+                    self._save_shot(page, "desktop-pilot-r25-seven-cards.png", scroll_selector="#p-bt-pilot-section")
+                self._assert_clean_telemetry(rec)
 
 
 if __name__ == "__main__":

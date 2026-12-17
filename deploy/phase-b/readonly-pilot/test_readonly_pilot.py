@@ -3274,6 +3274,22 @@ class TestSessionLogoutAndCheckCLIs(unittest.TestCase):
                 {"Content-Type": "text/html; charset=utf-8"},
                 "<!doctype html><html><head><title>Prihlásenie</title></head><body><h1>Prihlásenie</h1></body></html>",
             ),
+            "/newsletter-guest": (
+                200, {"Content-Type": "text/html; charset=utf-8"},
+                '<button data-testid="login">Prihlásenie sa</button><a href="/newsletter/odhlasenie">Odhlásenie</a>',
+            ),
+            "/newsletter-only": (
+                200, {"Content-Type": "text/html; charset=utf-8"},
+                '<a href="/newsletter/odhlasenie">Odhlásenie</a>',
+            ),
+            "/account": (
+                200, {"Content-Type": "text/html; charset=utf-8"},
+                '<a href="/account/logout">Odhlásiť sa</a>',
+            ),
+            "/login-challenge": (
+                200, {"Content-Type": "text/html; charset=utf-8"},
+                '<title>Just a moment</title><a href="/account/logout">Odhlásiť sa</a>',
+            ),
             # 7. HTTP 403 WAF gate -> needs_attention + gate_blocked=True + http_403_forbidden.
             "/fortuna-waf-403": (
                 403,
@@ -3398,6 +3414,21 @@ class TestSessionLogoutAndCheckCLIs(unittest.TestCase):
             self.assertEqual(d7["gate_kind"], "http_403_forbidden")
             self.assertEqual(d7["attention_reason"], "access_gate_blocked:http_403_forbidden")
             self.assertIsNone(d7["balance_minor"])
+
+            for route, status, reason in (
+                ("/newsletter-guest", "logged_out", "session_expired_or_logged_out"),
+                ("/newsletter-only", "needs_attention", "probe_inconclusive"),
+                ("/account", "logged_in", "probe_authenticated"),
+                ("/login-challenge", "needs_attention", "access_gate_blocked"),
+            ):
+                with self.subTest(route=route):
+                    result = _run_live("Tipos", route)
+                    self.assertEqual((result["status"], result["reason"]), (status, reason))
+                    self.assertIs(result["logged_in"], status == "logged_in")
+                    self.assertIs(result["guest_detected"], status == "logged_out")
+                    self.assertTrue(result["profile_exists"] and result["perms_ok"])
+                    if route == "/login-challenge":
+                        self.assertEqual(result["gate_kind"], "cloudflare_waf")
         finally:
             srv.shutdown()
             srv.server_close()
@@ -3497,7 +3528,9 @@ class TestSessionLogoutAndCheckCLIs(unittest.TestCase):
         self.assertEqual(r_c.returncode, 0, r_c.stderr)
         d_c = json.loads(r_c.stdout)
         self.assertTrue(d_c["ok"])
-        self.assertEqual(d_c["status"], "logged_out")
+        self.assertEqual(d_c["status"], "needs_attention")
+        self.assertEqual(d_c["reason"], "probe_inconclusive")
+        self.assertFalse(d_c["guest_detected"])
         self.assertEqual(d_c["observed_at"], 1734350200.5)
         self.assertEqual(d_c["checked_at"], 1734350200.5)
         self.assertEqual(d_c["probe_report_path"], str(stale_report))
@@ -3962,6 +3995,198 @@ class TestSessionLogoutAndCheckCLIs(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_cross_book_single_flight_blocks_concurrent_check_and_logout(self) -> None:
+        """A login/check/logout holding the shared flock must block any other book's check/logout."""
+        nike_dir = self._seed_bookmaker_profile("NikeSK", mode=0o700)
+        tipsport_dir = self._seed_bookmaker_profile("TipsportSK", mode=0o700)
+        cookies_before = (nike_dir / "Default" / "Network" / "Cookies").read_text(encoding="utf-8")
+        tipsport_before = sorted(p.name for p in (tipsport_dir / "Default").iterdir())
+
+        fd = os.open(str(self.lock_file), os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+            # 1. check-session --mode probe for a DIFFERENT book must fail closed (exit 14), never launch Chromium.
+            r_chk = run_check_session_cli(["NikeSK", "--mode", "probe", "--offline-fixture"], self.base_env)
+            self.assertEqual(r_chk.returncode, 14, r_chk.stdout + r_chk.stderr)
+            d_chk = json.loads(r_chk.stdout)
+            self.assertEqual(d_chk["schema"], "surebet.phase_b.check_session.v1")
+            self.assertFalse(d_chk["ok"])
+            self.assertEqual(d_chk["error_code"], 14)
+            self.assertIsNot(d_chk.get("logged_in"), True)
+
+            # 2. logout-profile of another book while the lock is held must also fail closed and delete nothing.
+            r_lo = run_logout_cli(["NikeSK"], self.base_env)
+            self.assertEqual(r_lo.returncode, 14)
+            d_lo = json.loads(r_lo.stdout)
+            self.assertEqual(d_lo["error"], "profile_locked")
+            self.assertEqual((nike_dir / "Default" / "Network" / "Cookies").read_text(encoding="utf-8"), cookies_before)
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+        self.assertEqual(sorted(p.name for p in (tipsport_dir / "Default").iterdir()), tipsport_before)
+
+        # 3. Once released, the same offline check succeeds (lock is not sticky).
+        r_ok = run_check_session_cli(["NikeSK"], self.base_env)
+        self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+        self.assertTrue(json.loads(r_ok.stdout)["ok"])
+
+    def test_stop_one_book_never_tears_down_another_active_login(self) -> None:
+        """`stop <Book>` stops only that login unit and preserves shared VNC/Xvfb while another book is live."""
+        import io
+        from contextlib import redirect_stdout
+
+        mod = self._load_vnc_login_module()
+
+        cmds: list[list[str]] = []
+
+        def _rec(cmd, **_kw):
+            cmds.append([str(c) for c in cmd])
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with redirect_stdout(io.StringIO()):
+            rc = mod._stop_all_vnc_login_units(
+                bookmaker="FortunaSK",
+                dry_run=False,
+                json_output=True,
+                list_login_fn=lambda: ["surebet-phase-b-ro-login@NikeSK.service"],
+                list_probe_fn=lambda: [],
+                run_fn=_rec,
+            )
+        self.assertEqual(rc, 0)
+        stops = [c for c in cmds if c[:2] == ["systemctl", "stop"]]
+        self.assertEqual(stops, [["systemctl", "stop", "surebet-phase-b-ro-login@FortunaSK.service"]])
+        flat = " ".join(" ".join(c) for c in cmds)
+        self.assertNotIn("surebet-phase-b-ro-login@NikeSK.service", flat)
+        self.assertNotIn("surebet-phase-b-ro-vnc.service", flat)
+        self.assertNotIn("surebet-phase-b-ro-xvfb.service", flat)
+
+        # No other login active -> matching unit + shared VNC/Xvfb are torn down as before.
+        cmds.clear()
+        with redirect_stdout(io.StringIO()):
+            rc2 = mod._stop_all_vnc_login_units(
+                bookmaker="FortunaSK",
+                dry_run=False,
+                json_output=True,
+                list_login_fn=lambda: [],
+                list_probe_fn=lambda: [],
+                run_fn=_rec,
+            )
+        self.assertEqual(rc2, 0)
+        stops2 = [c for c in cmds if c[:2] == ["systemctl", "stop"]]
+        self.assertIn("surebet-phase-b-ro-login@FortunaSK.service", stops2[0])
+        self.assertIn("surebet-phase-b-ro-vnc.service", stops2[-1])
+        self.assertIn("surebet-phase-b-ro-xvfb.service", stops2[-1])
+
+    def test_unknown_systemd_health_fails_closed_for_check_and_logout(self) -> None:
+        """Unreadable/unknown systemd state must never be read as 'inactive' (fail closed, zero wipe)."""
+        import io
+        from contextlib import redirect_stdout
+
+        mod = self._load_vnc_login_module()
+        fortuna_dir = self._seed_bookmaker_profile("FortunaSK", mode=0o700)
+        cookies_before = (fortuna_dir / "Default" / "Network" / "Cookies").read_text(encoding="utf-8")
+
+        with self.assertRaises(mod.VncLoginFailure) as ctx:
+            mod._query_bookmaker_systemd_active("FortunaSK", unit_state_fn=lambda _u: "unknown")
+        self.assertEqual(ctx.exception.exit_code, 14)
+
+        parser = mod._build_parser(self.base_env)
+        with self.assertRaises(mod.VncLoginFailure) as ctx_chk:
+            mod._cmd_check_session(
+                parser.parse_args(["check-session", "FortunaSK", "--profiles-root", str(self.profiles_root)]),
+                self.base_env,
+                unit_state_fn=lambda _u: "",
+            )
+        self.assertEqual(ctx_chk.exception.exit_code, 14)
+
+        with redirect_stdout(io.StringIO()), self.assertRaises(mod.VncLoginFailure) as ctx_lo:
+            mod._cmd_logout_profile(
+                parser.parse_args(
+                    ["logout-profile", "FortunaSK", "--profiles-root", str(self.profiles_root), "--lock-file", str(self.lock_file)]
+                ),
+                self.base_env,
+                unit_state_fn=lambda _u: "actve",
+            )
+        self.assertEqual(ctx_lo.exception.exit_code, 14)
+        self.assertEqual((fortuna_dir / "Default" / "Network" / "Cookies").read_text(encoding="utf-8"), cookies_before)
+
+    def test_session_verdict_preserves_inconclusive_guest_and_challenge(self) -> None:
+        mod = self._load_vnc_login_module()
+        for fields, expected, reason in (
+            ({"status": "needs_attention", "reason": "probe_inconclusive"}, "needs_attention", "probe_inconclusive"),
+            ({"metadata": {"logged_in": False, "balance_minor": 800}}, "needs_attention", "probe_inconclusive"),
+            ({"guest_detected": True}, "logged_out", "session_expired_or_logged_out"),
+            ({"gate": {"signals": {"has_login_input": True}}}, "logged_out", "session_expired_or_logged_out"),
+            ({"gate": {"blocked": True, "kind": "cloudflare_waf"}}, "needs_attention", "access_gate_blocked"),
+            ({"gate": {"blocked": True, "kind": "http_403_forbidden"}}, "needs_attention", "access_gate_blocked"),
+        ):
+            with self.subTest(fields=fields):
+                report = {"logged_in": False, **fields}
+                verdict = mod._evaluate_probe_report_session(report, "MonacoBetSK")
+                self.assertEqual((verdict["status"], verdict["reason"]), (expected, reason))
+                self.assertEqual(verdict["guest_detected"], expected == "logged_out")
+                self.assertEqual(verdict["needs_attention"], expected == "needs_attention")
+                self.assertFalse(verdict["logged_in"])
+                self.assertIsNone(verdict["balance_minor"])
+                if reason == "access_gate_blocked":
+                    self.assertTrue(verdict["gate_blocked"])
+                    self.assertEqual(verdict["gate_kind"], fields["gate"]["kind"])
+
+    def test_probe_check_creates_canonical_0700_profile_before_spawn(self) -> None:
+        """--mode probe must create the canonical profile 0700 owned dir before any Chromium writes into it."""
+        stub = self.tmp_dir / "stub_probe.py"
+        stub.write_text(
+            f"#!{sys.executable}\n"
+            "import json, sys\n"
+            "out = sys.argv[sys.argv.index('--report-out') + 1]\n"
+            "book = sys.argv[sys.argv.index('--bookmaker') + 1]\n"
+            "open(out, 'w', encoding='utf-8').write(json.dumps({'bookmaker': book, 'logged_in': False}))\n",
+            encoding="utf-8",
+        )
+        os.chmod(stub, 0o755)
+
+        profile_dir = self.profiles_root / "MonacoBetSK"
+        self.assertFalse(profile_dir.exists())
+        r = run_check_session_cli(
+            ["MonacoBetSK", "--mode", "probe", "--probe-bin", str(stub), "--offline-fixture"],
+            self.base_env,
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        payload = json.loads(r.stdout)
+        self.assertEqual(payload["status"], "needs_attention")
+        self.assertEqual(payload["reason"], "probe_inconclusive")
+        self.assertIs(payload["logged_in"], False)
+        self.assertIs(payload["guest_detected"], False)
+        self.assertIs(payload["profile_exists"], True)
+        self.assertEqual(payload["profile_mode"], "0o700")
+        self.assertIs(payload["perms_ok"], True)
+        self.assertIs(payload["permissions_ok"], True)
+        self.assertTrue(profile_dir.is_dir())
+        self.assertEqual(stat.S_IMODE(profile_dir.stat().st_mode), 0o700)
+
+    def test_sigint_returns_nonzero_without_leaving_partial_state(self) -> None:
+        """Ctrl+C anywhere in a session action exits 130 instead of a traceback/silent success."""
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+
+        mod = self._load_vnc_login_module()
+        original = mod._cmd_logout_profile
+
+        def _boom(*_a, **_kw):
+            raise KeyboardInterrupt
+
+        mod._cmd_logout_profile = _boom
+        err = io.StringIO()
+        try:
+            with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                rc = mod.main(["logout-profile", "FortunaSK", "--profiles-root", str(self.profiles_root)])
+        finally:
+            mod._cmd_logout_profile = original
+        self.assertEqual(rc, 130)
+        self.assertIn("INTERRUPTED", err.getvalue())
 
 
 if __name__ == "__main__":

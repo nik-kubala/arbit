@@ -215,6 +215,85 @@ NIKE_BALANCE_SELECTORS: tuple[str, ...] = (
     '[data-atid="user-balance"]',
 )
 
+# New seven-book extension (Tipos/TipsportSK/Synottip/Stake/MonacoBetSK): no verified
+# login selectors exist, so authenticated proof is restricted to visible enabled
+# explicit sign-out/logout controls found by attribute selectors plus exact-label
+# verification on the control itself (never body text, odds, wallet, or absent login).
+# Verified first-party top-level origin hosts (surebet.execution.readers.selectors
+# domains; MonacoBetSK top-level only — the DualSoft iframe is never counted).
+BOOKMAKER_TOP_ORIGIN_HOSTS: dict[str, frozenset[str]] = {
+    "Tipos": frozenset({"tipkurz.etipos.sk", "www.etipos.sk"}),
+    "Synottip": frozenset({"sport.synottip.sk", "www.synottip.sk"}),
+    "TipsportSK": frozenset({"www.tipsport.sk", "tipsport.sk"}),
+    "Stake": frozenset({"stake.com"}),
+    "MonacoBetSK": frozenset({"kurzy.monacobet.sk"}),
+}
+
+SESSION_GUEST_CONTROLS: tuple[str, ...] = (
+    'a[href*="prihlas" i]',
+    'a[href*="login" i]',
+    'a[href*="signin" i]',
+    'a[href*="sign-in" i]',
+    'a[href*="log-in" i]',
+    'a[data-test-role*="login" i], button[data-test-role*="login" i]',
+    'a[data-test-role*="prihlas" i], button[data-test-role*="prihlas" i]',
+    'a[data-testid*="login" i], button[data-testid*="login" i]',
+    'a[data-testid*="prihlas" i], button[data-testid*="prihlas" i]',
+    'a[id*="prihlas" i], button[id*="prihlas" i]',
+    'a[class*="prihlas" i], button[class*="prihlas" i]',
+    'a[aria-label*="prihlás" i], button[aria-label*="prihlás" i]',
+    'a[data-testid*="signin" i], button[data-testid*="signin" i]',
+    'a[data-testid*="sign-in" i], button[data-testid*="sign-in" i]',
+    'a[data-test*="login" i], button[data-test*="login" i]',
+    'a[data-test*="prihlas" i], button[data-test*="prihlas" i]',
+    'a[data-atid*="login" i], button[data-atid*="login" i]',
+    'a[data-atid*="prihlas" i], button[data-atid*="prihlas" i]',
+    'a[data-dualsoft-role*="login" i], button[data-dualsoft-role*="login" i]',
+    'a[data-dualsoft-role*="prihlas" i], button[data-dualsoft-role*="prihlas" i]',
+    'a[id*="login" i], button[id*="login" i]',
+    'a[class*="login" i], button[class*="login" i]',
+    'a[aria-label*="login" i], button[aria-label*="login" i]',
+    'a[aria-label*="prihlas" i], button[aria-label*="prihlas" i]',
+    'a[aria-label*="sign in" i], button[aria-label*="sign in" i]',
+    'a[aria-label*="log in" i], button[aria-label*="log in" i]',
+)
+SESSION_LOGOUT_CONTROLS: tuple[str, ...] = (
+    'a[href*="logout" i]',
+    'a[href*="odhlas" i]',
+    'a[data-test-role*="logout" i], button[data-test-role*="logout" i]',
+    'a[data-test-role*="odhlas" i], button[data-test-role*="odhlas" i]',
+    'a[data-testid*="logout" i], button[data-testid*="logout" i]',
+    'a[data-testid*="sign-out" i], button[data-testid*="sign-out" i]',
+    'a[data-test*="logout" i], button[data-test*="logout" i]',
+    'a[data-test*="odhlas" i], button[data-test*="odhlas" i]',
+    'a[data-atid*="logout" i], button[data-atid*="logout" i]',
+    'a[data-atid*="odhlas" i], button[data-atid*="odhlas" i]',
+    'a[data-dualsoft-role*="logout" i], button[data-dualsoft-role*="logout" i]',
+    'a[data-dualsoft-role*="odhlas" i], button[data-dualsoft-role*="odhlas" i]',
+    'a[id*="logout" i], button[id*="logout" i]',
+    'a[class*="logout" i], button[class*="logout" i]',
+    'a[aria-label*="logout" i], button[aria-label*="logout" i]',
+    'a[aria-label*="odhlas" i], button[aria-label*="odhlas" i]',
+    'a[aria-label*="log out" i], button[aria-label*="log out" i]',
+    'a[aria-label*="sign out" i], button[aria-label*="sign out" i]',
+)
+TIPSPORT_REGISTRATION_CONTROLS: tuple[str, ...] = (
+    'a[href*="registrac" i]',
+    'a[data-atid*="registrac" i], button[data-atid*="registrac" i]',
+    'a[data-testid*="registrac" i], button[data-testid*="registrac" i]',
+    'a[data-test-role*="registrac" i], button[data-test-role*="registrac" i]',
+    'a[aria-label*="registrac" i], button[aria-label*="registrac" i]',
+)
+_LOGIN_LABELS: frozenset[str] = frozenset(
+    {"prihlasit", "prihlasit sa", "prihlasenie", "prihlasenie sa", "login", "log in", "sign in", "signin"}
+)
+_LOGOUT_LABELS: frozenset[str] = frozenset(
+    {"odhlasit", "odhlasit sa", "odhlasenie", "logout", "log out", "sign out", "signout"}
+)
+_REGISTRATION_LABELS: frozenset[str] = frozenset(
+    {"registracia", "registrovat", "registracia sa", "register", "registration"}
+)
+
 WAF_SELECTORS: tuple[str, ...] = (
     "#challenge-form",
     "#cf-challenge-running",
@@ -634,6 +713,8 @@ def _validate_target_url(url: str, *, offline_fixture: bool) -> str:
         raise SessionProbeFailure("Target URL must not embed credentials.", exit_code=2)
     if offline_fixture and parsed.hostname.lower() not in LOOPBACK_HOSTS:
         raise SessionProbeFailure(f"--offline-fixture is strictly restricted to loopback URLs, got {url!r}.", exit_code=12)
+    if not offline_fixture and parsed.hostname.lower().rstrip(".") in LOOPBACK_HOSTS:
+        raise SessionProbeFailure("Loopback targets require --offline-fixture.", exit_code=12)
     return url
 
 
@@ -750,6 +831,105 @@ def _any_visible(page: Any, selector: str, *, max_nodes: int = 8) -> bool:
     return False
 
 
+def _fold_control_label(text: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", text or "")
+    folded = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
+    return " ".join(folded.strip().lower().split())
+
+
+def _attribute_disables(value: Any) -> bool:
+    """True iff a ``disabled``/``aria-disabled`` attribute value blocks the control."""
+    if value is None or value is False:
+        return False
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() not in ("false", "0")
+    return True
+
+
+def _node_is_enabled(node: Any) -> bool:
+    """Enabled proof for an actionable control; anything unprovable fails closed."""
+    is_disabled = getattr(node, "is_disabled", None)
+    has_disabled_api = callable(is_disabled)
+    if has_disabled_api and is_disabled() is not False:
+        return False
+    get_attr = getattr(node, "get_attribute", None)
+    if callable(get_attr):
+        # HTML disabled is a boolean attribute: even disabled="false" disables.
+        return get_attr("disabled") is None and not _attribute_disables(get_attr("aria-disabled"))
+    # Only the is_disabled() API: trust its (false) answer; otherwise never counts.
+    return has_disabled_api
+
+
+def _control_labels(node: Any) -> frozenset[str]:
+    """Labels carried by the control itself (text, aria-label, title) — never page text."""
+    found: set[str] = set()
+    text = _fold_control_label(node.inner_text())
+    if text:
+        found.add(text)
+    get_attr = getattr(node, "get_attribute", None)
+    if callable(get_attr):
+        for name in ("aria-label", "title"):
+            value = get_attr(name)
+            folded = _fold_control_label(value if isinstance(value, str) else "")
+            if folded:
+                found.add(folded)
+    return frozenset(found)
+
+
+def _account_logout(node: Any, page_url: str) -> bool:
+    """Substring selectors only find candidates; insist on an account action, not an unsubscribe link."""
+    get_attr = getattr(node, "get_attribute", None)
+    if not callable(get_attr):
+        return False
+    href = get_attr("href")
+    if href is not None:
+        try:
+            target = urlsplit(href)
+        except ValueError:
+            return False
+        origin = urlsplit(page_url)
+        if target.scheme or target.netloc:
+            if (target.scheme, target.netloc.lower()) != (origin.scheme, origin.netloc.lower()):
+                return False
+        elif not href.startswith("/") or href.startswith("//"):
+            return False
+        return not target.query and not target.fragment and bool(re.fullmatch(
+            r"/(?:(?:auth|session|account|my-account|ucet)/)?(?:logout|log-out|signout|sign-out|odhlasit(?:-sa)?)/?",
+            target.path.lower(),
+        ))
+    for attr in ("id", "data-testid", "data-test", "data-test-role", "data-atid", "data-dualsoft-role"):
+        value = (get_attr(attr) or "").lower()
+        if re.fullmatch(r"(?:account|user|session|header|profile)[_-](?:logout|sign-out|odhlasit)(?:[_-](?:button|btn))?", value):
+            return True
+    return False
+
+
+def _matched_control_selectors(page: Any, selectors: tuple[str, ...], labels: frozenset[str], *, max_nodes: int = 8, logout: bool = False) -> list[str]:
+    matched: list[str] = []
+    for sel in selectors:
+        loc = page.locator(sel)
+        count = loc.count()
+        for i in range(min(count, max_nodes)):
+            node = loc.nth(i)
+            if not node.is_visible() or not _node_is_enabled(node):
+                continue
+            found = _control_labels(node)
+            if not found & labels:
+                continue
+            if logout and (not found <= labels or not _account_logout(node, page.url)):
+                continue
+            if not node.is_visible() or not _node_is_enabled(node):
+                raise RuntimeError("Session control detached")
+            matched.append(sel)
+            break
+        else:
+            if count > max_nodes and not logout:
+                raise RuntimeError("Incomplete guest inspection")
+    return matched
+
+
 def _parse_eur_balance_from_text(text: str) -> tuple[int | None, str | None, str | None]:
     if not text:
         return None, None, None
@@ -785,13 +965,13 @@ def _extract_balance_from_selectors(page: Any, selectors: tuple[str, ...]) -> tu
     return None, None, None
 
 
-def _inspect_live_page_session(page: Any, bookmaker: str, nav_meta: dict[str, Any]) -> dict[str, Any]:
+def _inspect_live_page_session(page: Any, bookmaker: str, nav_meta: dict[str, Any], *, offline_fixture: bool = False) -> dict[str, Any]:
     """Strictly read-only zero-click DOM session classifier bound to /tmp/ag-main-r21-logged-in-dom.md."""
     observed_at = round(time.time(), 3)
     http_status = nav_meta.get("status")
     if http_status is None:
         http_status = nav_meta.get("http_status")
-    final_url = str(nav_meta.get("url") or nav_meta.get("final_url") or page.url or "")
+    final_url = str(nav_meta.get("url") or nav_meta.get("final_url") or "")
     error_text = str(nav_meta.get("error_text") or "").strip()
     loading_failed = bool(nav_meta.get("loading_failed") or error_text)
     redirect_chain = nav_meta.get("redirect_chain") if isinstance(nav_meta.get("redirect_chain"), list) else []
@@ -883,24 +1063,36 @@ def _inspect_live_page_session(page: Any, bookmaker: str, nav_meta: dict[str, An
             gate_reason="main_document_load_failed",
         )
 
-    # Check explicit login redirect (treated as logged_out, NOT blocking WAF gate).
-    redirect_urls = [final_url]
-    for hop in redirect_chain:
-        if isinstance(hop, dict) and isinstance(hop.get("location"), str) and hop["location"]:
-            redirect_urls.append(hop["location"])
-    for cand_url in redirect_urls:
-        parsed_cand = urlsplit(cand_url)
-        cand_host = (parsed_cand.hostname or "").lower()
-        cand_path = (parsed_cand.path or "").lower()
-        if cand_host in LOGIN_REDIRECT_HOST_PREFIXES or any(cand_path.startswith(m) for m in LOGIN_REDIRECT_PATH_MARKERS):
+    try:
+        return _inspect_session_dom(page, bookmaker, final_url, redirect_chain, offline_fixture, _make_report)
+    except (RuntimeError, OSError, IndexError):
+        # CDP can lose the node/frame between reads. Never infer absence or echo exception data.
+        return _make_report(
+            logged_in=False, status="needs_attention", reason="probe_inconclusive",
+            gate_blocked=False, gate_kind="none", gate_reason="dom_unavailable",
+        )
+
+
+def _inspect_session_dom(page: Any, bookmaker: str, final_url: str, redirect_chain: list,
+                         offline_fixture: bool, _make_report: Any) -> dict[str, Any]:
+    final_url = final_url or page.url
+    for url in (final_url, page.url):
+        try:
+            origin = urlsplit(url)
+            host = (origin.hostname or "").lower()
+            valid = origin.scheme in ("http", "https") and bool(host) and origin.username is None
+            if offline_fixture:
+                valid = valid and host in LOOPBACK_HOSTS
+            elif bookmaker in BOOKMAKER_TOP_ORIGIN_HOSTS:
+                valid = valid and origin.scheme == "https" and host in BOOKMAKER_TOP_ORIGIN_HOSTS[bookmaker] and origin.port in (None, 443)
+            else:
+                valid = valid and host.rstrip(".") not in LOOPBACK_HOSTS
+        except ValueError:
+            valid = False
+        if not valid:
             return _make_report(
-                logged_in=False,
-                status="logged_out",
-                reason="session_expired_or_logged_out",
-                gate_blocked=False,
-                gate_kind="none",
-                gate_reason="http_redirect_302_login",
-                guest_markers=["redirect:login"],
+                logged_in=False, status="needs_attention", reason="access_gate_blocked",
+                gate_blocked=True, gate_kind="unexpected_origin", gate_reason="unexpected_origin",
             )
 
     # 2. Blocking challenge / WAF / CAPTCHA / 2FA / Maintenance / Geo-block checks.
@@ -978,6 +1170,68 @@ def _inspect_live_page_session(page: Any, bookmaker: str, nav_meta: dict[str, An
                 gate_blocked=True,
                 gate_kind="geo_block",
                 gate_reason=f"geo_block:{marker}",
+            )
+
+    # 2b. MonacoBetSK: blocking challenges in ANY frame (top or DualSoft iframe) block;
+    # frame contents never count as session proof (top-level only).
+    if bookmaker == "MonacoBetSK":
+        frame_candidates = getattr(page, "frames", None)
+        if isinstance(frame_candidates, (list, tuple)):
+            for frame in frame_candidates:
+                if frame is page:
+                    continue
+                is_detached = getattr(frame, "is_detached", None)
+                if callable(is_detached) and is_detached():
+                    raise RuntimeError("Session frame detached")
+                for sel in WAF_SELECTORS:
+                    if frame.locator(sel).count() > 0:
+                        return _make_report(
+                            logged_in=False,
+                            status="needs_attention",
+                            reason="access_gate_blocked",
+                            gate_blocked=True,
+                            gate_kind="cloudflare_waf",
+                            gate_reason=f"waf_selector_in_frame:{sel}",
+                        )
+                for sel in CAPTCHA_SELECTORS:
+                    if _any_visible(frame, sel):
+                        return _make_report(
+                            logged_in=False,
+                            status="needs_attention",
+                            reason="access_gate_blocked",
+                            gate_blocked=True,
+                            gate_kind="captcha",
+                            gate_reason=f"captcha_selector_in_frame:{sel}",
+                        )
+                for sel in TWOFA_SELECTORS:
+                    if _any_visible(frame, sel):
+                        return _make_report(
+                            logged_in=False,
+                            status="needs_attention",
+                            reason="access_gate_blocked",
+                            gate_blocked=True,
+                            gate_kind="challenge_2fa",
+                            gate_reason=f"2fa_selector_in_frame:{sel}",
+                        )
+
+    # A challenge on a login page is a gate, not evidence of an expired session.
+    redirect_urls = [final_url]
+    for hop in redirect_chain:
+        if isinstance(hop, dict) and isinstance(hop.get("location"), str) and hop["location"]:
+            redirect_urls.append(hop["location"])
+    for cand_url in redirect_urls:
+        parsed_cand = urlsplit(cand_url)
+        cand_host = (parsed_cand.hostname or "").lower()
+        cand_path = (parsed_cand.path or "").lower()
+        if cand_host in LOGIN_REDIRECT_HOST_PREFIXES or any(cand_path.startswith(m) for m in LOGIN_REDIRECT_PATH_MARKERS):
+            return _make_report(
+                logged_in=False,
+                status="logged_out",
+                reason="session_expired_or_logged_out",
+                gate_blocked=False,
+                gate_kind="none",
+                gate_reason="http_redirect_302_login",
+                guest_markers=["redirect:login"],
             )
 
     # 3. Password input visibility audit (distinguishes FortunaSK dormant hidden password modal vs real visible login modal!).
@@ -1122,6 +1376,53 @@ def _inspect_live_page_session(page: Any, bookmaker: str, nav_meta: dict[str, An
                 balance_display=b_disp,
             )
 
+        return _make_report(
+            logged_in=False,
+            status="needs_attention",
+            reason="probe_inconclusive",
+            gate_blocked=False,
+            gate_kind="none",
+            gate_reason="ok",
+            has_login_input=False,
+            has_dormant_pw=dormant_pw_only,
+        )
+
+    if bookmaker in BOOKMAKER_TOP_ORIGIN_HOSTS:
+        # Visible explicit login control (guest) outranks logout control; balances/PII
+        # are never read for these books (logout control is the only auth proof).
+        login_hits = _matched_control_selectors(page, SESSION_GUEST_CONTROLS, _LOGIN_LABELS)
+        for sel in login_hits:
+            if sel not in guest_markers:
+                guest_markers.append(sel)
+        if bookmaker == "TipsportSK" and login_hits:
+            for sel in _matched_control_selectors(page, TIPSPORT_REGISTRATION_CONTROLS, _REGISTRATION_LABELS):
+                if sel not in guest_markers:
+                    guest_markers.append(sel)
+        if guest_markers:
+            return _make_report(
+                logged_in=False,
+                status="logged_out",
+                reason="session_expired_or_logged_out",
+                gate_blocked=False,
+                gate_kind="none",
+                gate_reason="ok",
+                guest_markers=guest_markers,
+                has_login_input=visible_pw,
+                has_dormant_pw=dormant_pw_only,
+            )
+        logout_hits = _matched_control_selectors(page, SESSION_LOGOUT_CONTROLS, _LOGOUT_LABELS, logout=True)
+        if logout_hits:
+            return _make_report(
+                logged_in=True,
+                status="logged_in",
+                reason="probe_authenticated",
+                gate_blocked=False,
+                gate_kind="none",
+                gate_reason="ok",
+                auth_markers=logout_hits,
+                has_login_input=False,
+                has_dormant_pw=dormant_pw_only,
+            )
         return _make_report(
             logged_in=False,
             status="needs_attention",
@@ -1512,7 +1813,7 @@ def main(argv: list[str] | None = None) -> int:
             nav_meta = page.goto(target_url, timeout_ms=args.timeout_ms)
             if not args.offline_fixture:
                 _wait_for_session_header_hydration(page, bookmaker, args.settle_ms)
-            report = _inspect_live_page_session(page, bookmaker, nav_meta)
+            report = _inspect_live_page_session(page, bookmaker, nav_meta, offline_fixture=args.offline_fixture)
             report.setdefault("metadata", {})["tab_count"] = tab_count
 
         if args.report_out:

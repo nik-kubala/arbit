@@ -107,6 +107,8 @@ FORBIDDEN_PROFILES_ROOTS: frozenset[str] = frozenset(
         "/var/lib/surebet-phase-b",
     }
 )
+ACTIVE_UNIT_STATES: frozenset[str] = frozenset({"active", "activating", "reloading", "deactivating"})
+INACTIVE_UNIT_STATES: frozenset[str] = frozenset({"inactive", "failed"})
 SINGLETON_LOCK_FILES: tuple[str, ...] = (
     "SingletonLock",
     "SingletonCookie",
@@ -1658,6 +1660,13 @@ def _build_stop_targets(
         targets.append("surebet-phase-b-ro-login@*.service")
     else:
         targets.extend(active_login_units)
+    # Shared VNC/Xvfb stay alive when a *different* book's login unit is still active:
+    # stopping only one login must never tear down the other's VNC/display.
+    other_logins_active = any(
+        unit != f"surebet-phase-b-ro-login@{bookmaker}.service" for unit in active_login_units
+    ) if bookmaker and not dry_run else False
+    if other_logins_active:
+        return targets, True
     targets.append("surebet-phase-b-ro-vnc.service")
     if active_probe_units:
         return targets, True
@@ -1843,10 +1852,17 @@ def _stop_all_vnc_login_units(
         print(json.dumps(payload, sort_keys=True))
         return 0
     if preserved_xvfb:
-        print(
-            "VNC-LOGIN STOP OK: login Chromium + VNC stopped (port 5999 closed; "
-            f"surebet-phase-b-ro-xvfb.service preserved for active probe(s): {', '.join(active_probes)})."
-        )
+        if active_probes:
+            print(
+                "VNC-LOGIN STOP OK: login Chromium + VNC stopped (port 5999 closed; "
+                f"surebet-phase-b-ro-xvfb.service preserved for active probe(s): {', '.join(active_probes)})."
+            )
+        else:
+            print(
+                "VNC-LOGIN STOP OK: login Chromium stopped; "
+                "surebet-phase-b-ro-vnc.service + surebet-phase-b-ro-xvfb.service preserved "
+                "for another active login session."
+            )
     else:
         print("VNC-LOGIN STOP OK: login Chromium + VNC + Xvfb stopped (0 RAM / 0 processes / port 5999 closed).")
     return 0
@@ -2387,12 +2403,22 @@ def _cmd_status(
         get_started = started_at_fn if started_at_fn is not None else _query_unit_started_at_epoch
 
         active_units = list(get_logins())
-        vnc_active = str(get_state("surebet-phase-b-ro-vnc.service")).strip() in ("active", "activating")
+
+        def _known_state(unit: str) -> str:
+            state = str(get_state(unit)).strip()
+            if state not in ACTIVE_UNIT_STATES | INACTIVE_UNIT_STATES:
+                raise VncLoginFailure(
+                    f"Unknown systemd state {state!r} for {unit} — refusing to report a guessed session state.",
+                    exit_code=14,
+                )
+            return state
+
+        vnc_active = _known_state("surebet-phase-b-ro-vnc.service") in ACTIVE_UNIT_STATES
         matched_unit: str | None = None
         eff_bookmaker = req_bookmaker
         if req_bookmaker is not None:
             want_unit = f"surebet-phase-b-ro-login@{req_bookmaker}.service"
-            if want_unit in active_units or str(get_state(want_unit)).strip() in ("active", "activating"):
+            if want_unit in active_units or _known_state(want_unit) in ACTIVE_UNIT_STATES:
                 matched_unit = want_unit
         elif active_units:
             matched_unit = active_units[0]
@@ -2595,21 +2621,22 @@ def _query_bookmaker_systemd_active(
     unit_state_fn: Any = None,
 ) -> dict[str, bool | None]:
     """Query whether login/probe systemd units for ``bookmaker`` are currently active."""
-    active_states = frozenset({"active", "activating", "reloading", "deactivating"})
     if unit_state_fn is not None:
         login_st = str(unit_state_fn(f"surebet-phase-b-ro-login@{bookmaker}.service")).strip()
         probe_st = str(unit_state_fn(f"surebet-phase-b-ro-probe@{bookmaker}.service")).strip()
-        return {
-            "login_active": login_st in active_states,
-            "probe_active": probe_st in active_states,
-        }
-    if not sys.platform.startswith("linux") or shutil.which("systemctl") is None:
+    elif not sys.platform.startswith("linux") or shutil.which("systemctl") is None:
         return {"login_active": None, "probe_active": None}
-    login_st = _query_systemd_unit_state(f"surebet-phase-b-ro-login@{bookmaker}.service")
-    probe_st = _query_systemd_unit_state(f"surebet-phase-b-ro-probe@{bookmaker}.service")
+    else:
+        login_st = _query_systemd_unit_state(f"surebet-phase-b-ro-login@{bookmaker}.service")
+        probe_st = _query_systemd_unit_state(f"surebet-phase-b-ro-probe@{bookmaker}.service")
+    if login_st not in ACTIVE_UNIT_STATES | INACTIVE_UNIT_STATES or probe_st not in ACTIVE_UNIT_STATES | INACTIVE_UNIT_STATES:
+        raise VncLoginFailure(
+            f"Unknown systemd state for {bookmaker} (login={login_st!r} probe={probe_st!r}) — failing closed.",
+            exit_code=14,
+        )
     return {
-        "login_active": login_st in active_states,
-        "probe_active": probe_st in active_states,
+        "login_active": login_st in ACTIVE_UNIT_STATES,
+        "probe_active": probe_st in ACTIVE_UNIT_STATES,
     }
 
 
@@ -3306,7 +3333,7 @@ def _evaluate_probe_report_session(
 
     # Fail closed immediately if any verified guest/expired-session marker was observed in the DOM.
     guest_hit = _detect_guest_session_markers(report)
-    if guest_hit is not None:
+    if guest_hit is not None or has_login_input is True:
         return {
             "status": "logged_out",
             "reason": "session_expired_or_logged_out",
@@ -3319,75 +3346,28 @@ def _evaluate_probe_report_session(
             "balance_minor": None,
             "balance_eur": None,
             "balance_display": None,
-            "detail": f"Probe observed guest/expired-session DOM marker ({guest_hit}) for {bookmaker}.",
+            "detail": f"Probe observed guest/expired-session DOM marker ({guest_hit or 'visible_login_input'}) for {bookmaker}.",
         }
 
-    # Check explicit logged_in boolean if emitted by probe/session health report.
-    explicit_logged_in: bool | None = None
-    for container in (report, report.get("metadata"), report.get("session")):
-        if isinstance(container, dict) and isinstance(container.get("logged_in"), bool):
-            explicit_logged_in = container["logged_in"]
-            break
-
-    if explicit_logged_in is True:
-        return {
-            "status": "logged_in",
-            "reason": "probe_authenticated",
-            "logged_in": True,
-            "guest_detected": False,
-            "needs_attention": False,
-            "attention_reason": None,
-            "gate_blocked": False,
-            "gate_kind": gate_kind,
-            "balance_minor": balance_minor,
-            "balance_eur": balance_eur,
-            "balance_display": balance_display,
-            "detail": f"Probe verified authenticated session for {bookmaker}.",
-        }
-    if explicit_logged_in is False:
-        return {
-            "status": "logged_out",
-            "reason": "session_expired_or_logged_out",
-            "logged_in": False,
-            "guest_detected": True,
-            "needs_attention": False,
-            "attention_reason": None,
-            "gate_blocked": False,
-            "gate_kind": "none",
-            "balance_minor": None,
-            "balance_eur": None,
-            "balance_display": None,
-            "detail": f"Probe confirmed session is logged out for {bookmaker}.",
-        }
-
-    if has_login_input is True:
-        return {
-            "status": "logged_out",
-            "reason": "session_expired_or_logged_out",
-            "logged_in": False,
-            "guest_detected": True,
-            "needs_attention": False,
-            "attention_reason": None,
-            "gate_blocked": False,
-            "gate_kind": "none",
-            "balance_minor": None,
-            "balance_eur": None,
-            "balance_display": None,
-            "detail": f"Probe observed visible login form for {bookmaker} (not logged in).",
-        }
-
+    # False means no authentication proof, not proof of a guest. Never upgrade it from a balance.
+    auth_flags = {
+        container["logged_in"] for container in (report, report.get("metadata"), report.get("session"))
+        if isinstance(container, dict) and isinstance(container.get("logged_in"), bool)
+    }
     meta = report.get("metadata") if isinstance(report.get("metadata"), dict) else {}
     open_tickets_obj = report.get("open_tickets")
     open_tickets_list = open_tickets_obj.get("tickets") if isinstance(open_tickets_obj, dict) else None
     has_nonempty_tickets = isinstance(open_tickets_list, list) and len(open_tickets_list) > 0
     positive_auth_evidence = (
-        meta.get("account_authenticated") is True
+        True in auth_flags
+        or meta.get("account_authenticated") is True
         or balance_minor is not None
         or balance_eur is not None
         or balance_display is not None
         or has_nonempty_tickets
     )
-    if positive_auth_evidence:
+    if (positive_auth_evidence and False not in auth_flags
+            and report.get("status") != "needs_attention" and report.get("reason") != "probe_inconclusive"):
         return {
             "status": "logged_in",
             "reason": "probe_authenticated",
@@ -3562,6 +3542,14 @@ def _cmd_check_session(
             base_payload["attention_reason"] = "active_browser_lock"
             base_payload["detail"] = f"Active non-VNC Chromium browser holds profile lock for {bookmaker}."
             return _finalize_and_emit(0)
+
+        # Owner-side single-flight preflight: a concurrent login/check/logout already holding the
+        # shared flock (any bookmaker) must refuse here rather than race a second Chromium onto :99.
+        _probe_single_flight_lock_available(args.lock_file or env.get("PHASE_B_RO_LOCK_FILE", "").strip() or DEFAULT_LOCK_FILE)
+        # Deterministic 0700 profile before Chromium ever touches it (same owner/group as login).
+        ensure_profile_dir_0700(profile_dir, owner_user=args.user, owner_group=args.group)
+        if not local_info["profile_exists"]:
+            base_payload.update(_inspect_local_profile_artifacts(profile_dir, local_hostname=local_hostname))
 
         report_out_path: Path | None = None
         if args.report_out:
@@ -3801,6 +3789,8 @@ def _build_parser(env: dict[str, str] | None = None) -> argparse.ArgumentParser:
     )
     p_check.add_argument("bookmaker", help=f"Target bookmaker ({', '.join(CANONICAL_BOOKMAKERS)} or alias).")
     p_check.add_argument("--profiles-root", default=eff_env.get("PHASE_B_RO_PROFILES_DIR", DEFAULT_PROFILES_DIR))
+    p_check.add_argument("--user", default=eff_env.get("PHASE_B_RO_USER", DEFAULT_USER))
+    p_check.add_argument("--group", default=eff_env.get("PHASE_B_RO_GROUP", DEFAULT_GROUP))
     p_check.add_argument("--mode", choices=("offline", "probe"), default="offline", help="Inspection mode (default: offline, zero network).")
     p_check.add_argument("--probe-report", default="", help="Path to sanitized ReadOnlyProbeReport JSON (implies report mode, zero network).")
     p_check.add_argument("--probe-bin", "--probe-cmd", dest="probe_bin", default="", help="Executable path for --mode probe (default: sibling phaseb-session-probe).")
@@ -3913,6 +3903,10 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(err_payload, sort_keys=True))
         print(f"VNC-LOGIN FAIL-CLOSED: {safe_detail}", file=sys.stderr)
         return exc.exit_code
+    except KeyboardInterrupt:
+        # Ctrl+C during any preflight must never leave a half-started helper: report and exit non-zero.
+        print("VNC-LOGIN INTERRUPTED: aborted without completing the requested action.", file=sys.stderr)
+        return 130
 
 
 if __name__ == "__main__":

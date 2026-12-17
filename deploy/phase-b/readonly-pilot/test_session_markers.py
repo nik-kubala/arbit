@@ -1,0 +1,375 @@
+"""Focused edge tests for the five-book session-marker extension.
+
+Covers ``_inspect_live_page_session`` in ``bin/phaseb-session-probe`` for Tipos,
+TipsportSK, Synottip, Stake and MonacoBetSK: visible/hidden/mixed markers, wrong
+origin, disabled or contradictory controls, decoy wallet/odds text, and MonacoBet
+frame discipline (top-level proof only; challenges in any frame block).
+Pure Python stdlib (Python 3.11+). Zero network, zero subprocess, zero secrets.
+"""
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import unittest
+from pathlib import Path
+
+PILOT_DIR = Path(__file__).resolve().parent
+SESSION_PROBE_CLI = PILOT_DIR / "bin" / "phaseb-session-probe"
+
+GUEST_LOGIN_SEL = 'a[href*="prihlas" i]'
+GUEST_SIGNIN_SEL = 'a[href*="signin" i]'
+LOGOUT_SEL = 'a[href*="logout" i]'
+PASSWORD_SEL = 'input[type="password"]'
+CAPTCHA_SEL = ".g-recaptcha"
+
+
+def _load_probe_module():
+    loader = importlib.machinery.SourceFileLoader("phaseb_session_probe_mod", str(SESSION_PROBE_CLI))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+MOD = _load_probe_module()
+
+TIPOS_URL = "https://tipkurz.etipos.sk/"
+SYNOTTIP_URL = "https://sport.synottip.sk/"
+TIPSPORT_URL = "https://www.tipsport.sk/"
+STAKE_URL = "https://stake.com/"
+MONACO_URL = "https://kurzy.monacobet.sk/kurzy"
+
+
+class _Node:
+    def __init__(self, *, text: str = "", visible: bool = True, disabled: bool = False, **attrs: str) -> None:
+        self._attrs = attrs
+        self._text = text
+        self._visible = visible
+        self._disabled = disabled
+
+    def is_visible(self) -> bool:
+        return self._visible
+
+    def is_disabled(self) -> bool:
+        return self._disabled
+
+    def inner_text(self) -> str:
+        return self._text
+
+    def get_attribute(self, name: str):
+        return self._attrs.get(name)
+
+
+class _Locator:
+    def __init__(self, nodes) -> None:
+        self._nodes = list(nodes)
+
+    def count(self) -> int:
+        return len(self._nodes)
+
+    def nth(self, index: int) -> "_Locator":
+        if 0 <= index < len(self._nodes):
+            return _Locator([self._nodes[index]])
+        return _Locator([])
+
+    @property
+    def first(self) -> "_Locator":
+        return self.nth(0)
+
+    def is_visible(self) -> bool:
+        return bool(self._nodes) and self._nodes[0].is_visible()
+
+    def inner_text(self) -> str:
+        return self._nodes[0].inner_text() if self._nodes else ""
+
+    def is_disabled(self) -> bool:
+        return bool(self._nodes) and self._nodes[0].is_disabled()
+
+    def get_attribute(self, name: str):
+        return self._nodes[0].get_attribute(name) if self._nodes else None
+
+
+class _OpaqueLocator:
+    """Locator wrapper exposing no enabled/disabled evidence (must fail closed)."""
+
+    def __init__(self, nodes) -> None:
+        self._nodes = list(nodes)
+
+    def count(self) -> int:
+        return len(self._nodes)
+
+    def nth(self, index: int) -> "_OpaqueLocator":
+        if 0 <= index < len(self._nodes):
+            return _OpaqueLocator([self._nodes[index]])
+        return _OpaqueLocator([])
+
+    @property
+    def first(self) -> "_OpaqueLocator":
+        return self.nth(0)
+
+    def is_visible(self) -> bool:
+        return bool(self._nodes) and self._nodes[0].is_visible()
+
+    def inner_text(self) -> str:
+        return self._nodes[0].inner_text() if self._nodes else ""
+
+
+class _Page:
+    def __init__(self, url: str, nodes: dict | None = None, *, title: str = "", body_text: str = "") -> None:
+        self.url = url
+        self._title = title
+        self.frames: list = []
+        self._nodes: dict = {"body": [_Node(text=body_text)]}
+        self._nodes.update(nodes or {})
+
+    def title(self) -> str:
+        return self._title
+
+    def locator(self, selector: str) -> _Locator:
+        return _Locator(self._nodes.get(selector, ()))
+
+
+def _report(page: _Page, bookmaker: str, url: str, status: int = 200) -> dict:
+    return MOD._inspect_live_page_session(page, bookmaker, {"status": status, "url": url})
+
+
+class TestFiveBookSessionMarkers(unittest.TestCase):
+    def test_logout_control_visible_proves_logged_in_without_balance(self) -> None:
+        page = _Page(TIPOS_URL, {LOGOUT_SEL: [_Node(text="Odhlásiť sa", href="/logout")]})
+        rep = _report(page, "Tipos", TIPOS_URL)
+        self.assertTrue(rep["logged_in"])
+        self.assertEqual(rep["status"], "logged_in")
+        self.assertEqual(rep["reason"], "probe_authenticated")
+        self.assertTrue(rep["metadata"]["auth_markers"])
+        self.assertIsNone(rep["metadata"]["balance_minor"])
+
+    def test_prihlasenie_guest_beats_both_newsletter_and_account_logout(self) -> None:
+        for label in ("Prihlásenie", "Prihlásenie sa"):
+            for sel, href in (('a[href*="odhlas" i]', "/newsletter/odhlasenie"), (LOGOUT_SEL, "/logout")):
+                with self.subTest(label=label, href=href):
+                    page = _Page(TIPOS_URL, {
+                        GUEST_LOGIN_SEL: [_Node(text=label, href="/prihlasenie")],
+                        sel: [_Node(text="Odhlásenie", href=href)],
+                    })
+                    rep = _report(page, "Tipos", TIPOS_URL)
+                    self.assertEqual(rep["status"], "logged_out")
+                    self.assertTrue(rep["guest_detected"])
+                    self.assertFalse(rep["logged_in"])
+
+    def test_unrelated_or_ambiguous_logout_is_not_session_proof(self) -> None:
+        for attrs in (
+            {"href": "/newsletter/odhlasenie"}, {"href": "/newsletter/logout"},
+            {"href": "/logout?type=newsletter"}, {"href": "https://other.invalid/logout"},
+            {"href": "/logout", "title": "Newsletter"}, {"href": "/logout", "aria-label": "Prihlásenie"},
+            {"href": "/logout", "disabled": "false"}, {"data-testid": "newsletter-logout"}, {},
+        ):
+            with self.subTest(attrs=attrs):
+                node = _Node(text="Odhlásenie", **attrs)
+                page = _Page(SYNOTTIP_URL, {LOGOUT_SEL: [node], 'a[href*="odhlas" i]': [node]})
+                rep = _report(page, "Synottip", SYNOTTIP_URL)
+                self.assertEqual(rep["reason"], "probe_inconclusive")
+                self.assertFalse(rep["metadata"]["auth_markers"])
+                self.assertFalse(rep["guest_detected"])
+
+    def test_account_scoped_button_and_same_origin_logout(self) -> None:
+        for sel, attrs in (
+            ('a[data-testid*="logout" i], button[data-testid*="logout" i]', {"data-testid": "account-logout"}),
+            (LOGOUT_SEL, {"href": TIPSPORT_URL + "account/logout"}),
+        ):
+            page = _Page(TIPSPORT_URL, {sel: [_Node(text="Odhlásiť sa", **attrs)]})
+            self.assertTrue(_report(page, "TipsportSK", TIPSPORT_URL)["logged_in"])
+
+    def test_loopback_requires_explicit_offline_mode_at_input_and_after_navigation(self) -> None:
+        for url in ("http://127.0.0.1:8000/", "http://localhost/", "http://[::1]/"):
+            with self.subTest(url=url):
+                with self.assertRaises(MOD.SessionProbeFailure):
+                    MOD._validate_target_url(url, offline_fixture=False)
+                self.assertEqual(MOD._validate_target_url(url, offline_fixture=True), url)
+                page = _Page(url, {LOGOUT_SEL: [_Node(text="Log out", href="/logout")]})
+                for nav_url in (url, STAKE_URL):
+                    self.assertEqual(_report(page, "Stake", nav_url)["gate"]["kind"], "unexpected_origin")
+                rep = MOD._inspect_live_page_session(page, "Stake", {"status": 200, "url": url}, offline_fixture=True)
+                self.assertTrue(rep["logged_in"])
+        page = _Page(STAKE_URL, {LOGOUT_SEL: [_Node(text="Log out", href="/logout")]})
+        rep = MOD._inspect_live_page_session(page, "Stake", {"status": 200, "url": STAKE_URL}, offline_fixture=True)
+        self.assertEqual(rep["gate"]["kind"], "unexpected_origin")
+
+    def test_detached_control_or_challenge_frame_never_proves_login(self) -> None:
+        def detached(*args):
+            raise RuntimeError("detached node: private page data")
+
+        for what in ("guest", "logout", "frame"):
+            with self.subTest(what=what):
+                logout = _Node(text="Log out", href="/logout")
+                page = _Page(MONACO_URL, {LOGOUT_SEL: [logout]})
+                if what == "frame":
+                    frame = _Page("https://ibet-monaco.dualsoft.bet/")
+                    frame.locator = detached
+                    page.frames = [page, frame]
+                elif what == "guest":
+                    guest = _Node(text="Prihlásenie")
+                    guest.is_visible = detached
+                    page._nodes[GUEST_LOGIN_SEL] = [guest]
+                else:
+                    logout.get_attribute = detached
+                rep = _report(page, "MonacoBetSK", MONACO_URL)
+                self.assertEqual(rep["status"], "needs_attention")
+                self.assertFalse(rep["logged_in"])
+                self.assertNotIn("private page data", str(rep))
+
+    def test_challenge_outranks_login_redirect_and_guest(self) -> None:
+        url = TIPSPORT_URL + "login"
+        page = _Page(url, {GUEST_LOGIN_SEL: [_Node(text="Prihlásenie")]}, title="Just a moment")
+        for code, kind in ((200, "cloudflare_waf"), (403, "http_403_forbidden")):
+            rep = _report(page, "TipsportSK", url, code)
+            self.assertEqual(rep["gate"]["kind"], kind)
+            self.assertTrue(rep["gate"]["blocked"])
+            self.assertFalse(rep["guest_detected"])
+
+    def test_hidden_logout_is_inconclusive(self) -> None:
+        page = _Page(SYNOTTIP_URL, {LOGOUT_SEL: [_Node(text="Odhlásiť sa", href="/logout", visible=False)]})
+        rep = _report(page, "Synottip", SYNOTTIP_URL)
+        self.assertFalse(rep["logged_in"])
+        self.assertEqual(rep["status"], "needs_attention")
+
+    def test_disabled_logout_is_inconclusive(self) -> None:
+        page = _Page(STAKE_URL, {LOGOUT_SEL: [_Node(text="Log out", href="/logout", disabled=True)]})
+        rep = _report(page, "Stake", STAKE_URL)
+        self.assertFalse(rep["logged_in"])
+        self.assertEqual(rep["status"], "needs_attention")
+
+    def test_aria_disabled_logout_is_inconclusive(self) -> None:
+        node = _Node(text="Log out", href="/logout", **{"aria-disabled": "true"})
+        page = _Page(STAKE_URL, {LOGOUT_SEL: [node]})
+        rep = _report(page, "Stake", STAKE_URL)
+        self.assertFalse(rep["logged_in"])
+        self.assertEqual(rep["status"], "needs_attention")
+
+    def test_opaque_locator_without_enabled_evidence_fails_closed(self) -> None:
+        page = _Page(TIPOS_URL, {LOGOUT_SEL: [_Node(text="Odhlásiť sa", href="/logout")]})
+        page.locator = lambda sel: _OpaqueLocator(page._nodes.get(sel, ()))
+        rep = _report(page, "Tipos", TIPOS_URL)
+        self.assertFalse(rep["logged_in"])
+        self.assertEqual(rep["status"], "needs_attention")
+
+    def test_visible_login_control_is_guest(self) -> None:
+        page = _Page(TIPOS_URL, {GUEST_LOGIN_SEL: [_Node(text="Prihlásiť")]})
+        rep = _report(page, "Tipos", TIPOS_URL)
+        self.assertFalse(rep["logged_in"])
+        self.assertEqual(rep["status"], "logged_out")
+        self.assertTrue(rep["guest_detected"])
+
+    def test_mixed_guest_and_positive_is_never_success(self) -> None:
+        page = _Page(STAKE_URL, {
+            GUEST_SIGNIN_SEL: [_Node(text="Sign In")],
+            LOGOUT_SEL: [_Node(text="Sign Out", href="/logout")],
+        })
+        rep = _report(page, "Stake", STAKE_URL)
+        self.assertFalse(rep["logged_in"])
+        self.assertEqual(rep["status"], "logged_out")
+
+    def test_visible_password_plus_logout_is_never_success(self) -> None:
+        page = _Page(SYNOTTIP_URL, {
+            PASSWORD_SEL: [_Node()],
+            LOGOUT_SEL: [_Node(text="Odhlásiť sa", href="/logout")],
+        })
+        rep = _report(page, "Synottip", SYNOTTIP_URL)
+        self.assertFalse(rep["logged_in"])
+        self.assertEqual(rep["status"], "logged_out")
+
+    def test_wrong_origin_never_counts_logout(self) -> None:
+        page = _Page("https://evil.example/", {LOGOUT_SEL: [_Node(text="Log out", href="/logout")]})
+        rep = _report(page, "Stake", "https://evil.example/")
+        self.assertFalse(rep["logged_in"])
+        self.assertEqual(rep["status"], "needs_attention")
+        self.assertTrue(rep["gate"]["blocked"])
+        self.assertEqual(rep["gate"]["kind"], "unexpected_origin")
+
+    def test_login_text_only_in_body_is_not_proof(self) -> None:
+        page = _Page(TIPOS_URL, {}, body_text="Prihlásiť Odhlásiť 12,50 €")
+        rep = _report(page, "Tipos", TIPOS_URL)
+        self.assertFalse(rep["logged_in"])
+        self.assertEqual(rep["status"], "needs_attention")
+        self.assertIsNone(rep["metadata"]["balance_minor"])
+
+    def test_control_with_unexpected_label_is_not_proof(self) -> None:
+        page = _Page(TIPOS_URL, {LOGOUT_SEL: [_Node(text="Nastavenia 12,50 €", href="/logout")]})
+        rep = _report(page, "Tipos", TIPOS_URL)
+        self.assertFalse(rep["logged_in"])
+        self.assertEqual(rep["status"], "needs_attention")
+
+    def test_tipsport_login_plus_registration_is_guest(self) -> None:
+        reg_sel = MOD.TIPSPORT_REGISTRATION_CONTROLS[0]
+        page = _Page(TIPSPORT_URL, {
+            GUEST_LOGIN_SEL: [_Node(text="Prihlásiť")],
+            reg_sel: [_Node(text="Registrácia")],
+        })
+        rep = _report(page, "TipsportSK", TIPSPORT_URL)
+        self.assertFalse(rep["logged_in"])
+        self.assertEqual(rep["status"], "logged_out")
+        self.assertIn(reg_sel, rep["metadata"]["guest_markers"])
+
+    def test_tipsport_error_title_blocks(self) -> None:
+        page = _Page(TIPSPORT_URL, {LOGOUT_SEL: [_Node(text="Odhlásiť sa", href="/logout")]}, title="Tipsport.sk | Chyba")
+        rep = _report(page, "TipsportSK", TIPSPORT_URL)
+        self.assertFalse(rep["logged_in"])
+        self.assertEqual(rep["status"], "needs_attention")
+        self.assertTrue(rep["gate"]["blocked"])
+
+    def test_http_403_blocks(self) -> None:
+        page = _Page(TIPSPORT_URL, {LOGOUT_SEL: [_Node(text="Odhlásiť sa", href="/logout")]})
+        rep = _report(page, "TipsportSK", TIPSPORT_URL, status=403)
+        self.assertFalse(rep["logged_in"])
+        self.assertEqual(rep["status"], "needs_attention")
+        self.assertTrue(rep["gate"]["blocked"])
+
+    def test_monaco_top_level_logout_proves_logged_in(self) -> None:
+        page = _Page(MONACO_URL, {LOGOUT_SEL: [_Node(text="Odhlásiť sa", href="/logout")]})
+        frame = _Page("https://ibet-monaco.dualsoft.bet/")
+        page.frames = [page, frame]
+        rep = _report(page, "MonacoBetSK", MONACO_URL)
+        self.assertTrue(rep["logged_in"])
+        self.assertEqual(rep["status"], "logged_in")
+
+    def test_monaco_logout_only_in_frame_never_counts(self) -> None:
+        page = _Page(MONACO_URL, {})
+        frame = _Page("https://ibet-monaco.dualsoft.bet/", {LOGOUT_SEL: [_Node(text="Odhlásiť sa", href="/logout")]})
+        page.frames = [page, frame]
+        rep = _report(page, "MonacoBetSK", MONACO_URL)
+        self.assertFalse(rep["logged_in"])
+        self.assertEqual(rep["status"], "needs_attention")
+
+    def test_monaco_duplicate_frames_never_count(self) -> None:
+        page = _Page(MONACO_URL, {})
+        frame_one = _Page("https://ibet-monaco.dualsoft.bet/", {LOGOUT_SEL: [_Node(text="Odhlásiť sa", href="/logout")]})
+        frame_two = _Page("https://ibet-monaco.dualsoft.bet/", {LOGOUT_SEL: [_Node(text="Odhlásiť sa", href="/logout")]})
+        page.frames = [page, frame_one, frame_two]
+        rep = _report(page, "MonacoBetSK", MONACO_URL)
+        self.assertFalse(rep["logged_in"])
+        self.assertEqual(rep["status"], "needs_attention")
+
+    def test_monaco_captcha_in_frame_blocks(self) -> None:
+        page = _Page(MONACO_URL, {LOGOUT_SEL: [_Node(text="Odhlásiť sa", href="/logout")]})
+        frame = _Page("https://ibet-monaco.dualsoft.bet/", {CAPTCHA_SEL: [_Node()]})
+        page.frames = [page, frame]
+        rep = _report(page, "MonacoBetSK", MONACO_URL)
+        self.assertFalse(rep["logged_in"])
+        self.assertEqual(rep["status"], "needs_attention")
+        self.assertTrue(rep["gate"]["blocked"])
+
+    def test_no_proof_reports_needs_attention(self) -> None:
+        page = _Page(SYNOTTIP_URL, {})
+        rep = _report(page, "Synottip", SYNOTTIP_URL)
+        self.assertFalse(rep["logged_in"])
+        self.assertEqual(rep["status"], "needs_attention")
+        self.assertFalse(rep["gate"]["blocked"])
+
+    def test_probe_source_stays_zero_click_and_eval_free(self) -> None:
+        src = SESSION_PROBE_CLI.read_text(encoding="utf-8")
+        for token in (".click(", ".submit(", "dispatchEvent(", "javascript:", "Runtime.evaluate", "Runtime.callFunctionOn"):
+            self.assertNotIn(token, src)
+
+
+if __name__ == "__main__":
+    unittest.main()

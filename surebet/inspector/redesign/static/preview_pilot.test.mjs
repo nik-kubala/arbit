@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
   PILOT_BOOKS,
+  SESSION_BOOKS,
   DEFAULT_VNC_URL,
   isSafeAttemptId,
   isSafeScreenshotFilename,
@@ -354,7 +355,13 @@ describe("preview_pilot pure validators, formatters & contract normalizers", () 
     assert.equal(normalizeBookmakerSlug("NikeSK"), "NikeSK");
     assert.equal(normalizeBookmakerSlug("fortuna"), "FortunaSK");
     assert.equal(normalizeBookmakerSlug("nike"), "NikeSK");
-    assert.equal(normalizeBookmakerSlug("TipsportSK"), null);
+    assert.equal(normalizeBookmakerSlug("TipsportSK"), "TipsportSK");
+    assert.equal(normalizeBookmakerSlug("tipsport"), "TipsportSK");
+    assert.equal(normalizeBookmakerSlug("tipos"), "Tipos");
+    assert.equal(normalizeBookmakerSlug("synottip"), "Synottip");
+    assert.equal(normalizeBookmakerSlug("stake"), "Stake");
+    assert.equal(normalizeBookmakerSlug("monacobet"), "MonacoBetSK");
+    assert.equal(normalizeBookmakerSlug("Betano"), null);
 
     assert.equal(formatClickCoords({ x: 642.4, y: 317.8 }), "(642, 318)");
     assert.equal(formatClickCoords([120, 45]), "(120, 45)");
@@ -2528,6 +2535,162 @@ describe("R24: Warm Pool status indicator & Millisecond Latency Waterfall", () =
     assert.ok(dom.body.find((e) => e.attrs["data-pilot-timeline"] === "true"), "Legacy timeline must still render cleanly");
 
     assert.equal(dom.body.findAll((e) => e.tagName === "INPUT" && e.attrs.type === "password").length, 0);
+    pilot.wipe();
+  }));
+});
+
+describe("R25: Seven Slovak operator session cards (pair-only execution)", () => {
+  function statusWithAllSessions(overrides = {}) {
+    const payload = makeStatusPayload({
+      nike: { status: "logged_in", logged_in: true, balance_display: "310,00 €" },
+    });
+    payload.sessions = {
+      ...payload.sessions,
+      Tipos: {
+        bookmaker: "Tipos",
+        status: "logged_in",
+        status_label_sk: "Prihlásený",
+        logged_in: true,
+        balance_display: "1 234,00 €",
+        last_checked_at: "2026-12-16T11:30:00Z",
+      },
+      TipsportSK: {
+        bookmaker: "TipsportSK",
+        status: "logged_out",
+        status_label_sk: "Odhlásený",
+        logged_in: false,
+        last_checked_at: "2026-12-16T11:30:00Z",
+      },
+      ...overrides,
+    };
+    return payload;
+  }
+
+  it("normalizes all seven books, masks extra balances and marks absent data inconclusive", () => {
+    assert.deepEqual([...SESSION_BOOKS], ["FortunaSK", "NikeSK", "Tipos", "TipsportSK", "Synottip", "Stake", "MonacoBetSK"]);
+    const st = normalizePilotStatus(statusWithAllSessions());
+    assert.deepEqual(Object.keys(st.sessions), [...SESSION_BOOKS]);
+    assert.equal(st.sessions.FortunaSK.balanceText, "425,00 €");
+    assert.equal(st.sessions.Tipos.balanceText, "–", "Extra book balance must never be exposed");
+    assert.equal(st.sessions.Synottip.state, "inconclusive");
+    assert.equal(st.sessions.Synottip.labelSk, "Neoverené");
+    assert.equal(st.sessions.Synottip.loggedIn, false);
+    assert.equal(deriveSessionResilienceDisplay(st.sessions.Tipos, st).kind, "session_only");
+    assert.equal(deriveSessionResilienceDisplay(st.sessions.Synottip, st).kind, "inconclusive");
+
+    // Extra books never widen the live gate / pair-only execution contract
+    assert.equal(evaluateLiveToggleGate(st).allowed, true);
+    assert.equal(buildLiveConfirmSummary(st), "FortunaSK × NikeSK · max 15 € · max 3/deň · okamžitý STOP pri chybe");
+
+    // A check response without session data must not claim a successful login
+    assert.equal(normalizeSessionEntry("Synottip", null).state, "inconclusive");
+    assert.equal(normalizeSessionEntry("Synottip", {}).state, "inconclusive");
+  });
+
+  it("renders seven cards, pair-only warm pill, disabled conflicts during VNC and session-only check feedback", withDomAndBlobMocks(async (dom) => {
+    const calls = [];
+    let currentStatus = statusWithAllSessions();
+    let checkReply;
+    const mockFetch = async (url, init = {}) => {
+      const method = init.method || "GET";
+      calls.push({ method, url });
+      if (url === "/api/pilot/status" && method === "GET") return jsonResponse(200, currentStatus);
+      if (url.startsWith("/api/pilot/audits?")) return jsonResponse(200, { items: [] });
+      if (url === "/api/pilot/session/Tipos/login-start" && method === "POST") {
+        currentStatus = statusWithAllSessions({
+          Tipos: {
+            bookmaker: "Tipos",
+            status: "login_in_progress",
+            status_label_sk: "Prebieha prihlásenie (VNC)",
+            logged_in: false,
+            login_active: true,
+            vnc: { active: true, port: 5999, vnc_url: "vnc://127.0.0.1:5999" },
+          },
+        });
+        return jsonResponse(200, { ok: true, bookmaker: "Tipos", vnc: { vnc_url: "vnc://127.0.0.1:5999" }, status: currentStatus });
+      }
+      if (url === "/api/pilot/session/Tipos/login-stop" && method === "POST") {
+        currentStatus = statusWithAllSessions({
+          Tipos: { bookmaker: "Tipos", status: "logged_out", status_label_sk: "Odhlásený", logged_in: false, login_active: false },
+        });
+        return jsonResponse(200, { ok: true, status: currentStatus });
+      }
+      if (url === "/api/pilot/session/Tipos/check" && method === "POST") {
+        if (checkReply) return jsonResponse(200, checkReply);
+        currentStatus = statusWithAllSessions({
+          Tipos: { bookmaker: "Tipos", status: "logged_in", status_label_sk: "Prihlásený", logged_in: true, balance_display: "1 234,00 €" },
+        });
+        return jsonResponse(200, { ok: true, status: currentStatus });
+      }
+      if (url === "/api/pilot/session/Synottip/check" && method === "POST") {
+        return jsonResponse(200, { ok: true, status: statusWithAllSessions() });
+      }
+      return jsonResponse(404, { error: "not_found" });
+    };
+
+    const root = dom.document.createElement("section");
+    const pilot = createPilotController({
+      getAuthKey: () => VALID_KEY,
+      fetchFn: mockFetch,
+      onChange: () => {
+        const sec = pilot.renderSection();
+        if (sec) { root.childNodes = []; root.appendChild(sec); }
+      },
+    });
+    await pilot.load({ includeAudits: false });
+
+    const cards = root.findAll((e) => e.attrs["data-pilot-session"]);
+    assert.deepEqual(cards.map((c) => c.attrs["data-session-book"]), [...SESSION_BOOKS]);
+    const card = (bk) => root.find((e) => e.attrs["data-pilot-session"] === bk);
+    assert.equal(card("Tipos").find((e) => e.attrs["data-session-balance"] === "true").textContent, "–");
+    assert.equal(card("Synottip").attrs["data-session-status"], "inconclusive");
+    assert.match(card("Synottip").textContent, /Neoverené/);
+    assert.equal(root.find((e) => e.attrs["data-warm-scope"])?.attrs["data-warm-scope"], "pair-only");
+    assert.equal(root.find((e) => e.attrs.id === "p-pl-live-switch").getAttribute("disabled"), null);
+
+    // Start VNC on an extra book -> all other session actions conflict-blocked
+    const actionBtn = (bk, label) => card(bk).findAll((e) => e.tagName === "BUTTON").find((b) => b.textContent.trim() === label);
+    actionBtn("Tipos", "Prihlásiť").dispatch("click");
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(calls.some((c) => c.method === "POST" && c.url === "/api/pilot/session/Tipos/login-start"));
+    assert.ok(card("Tipos").find((e) => e.attrs["data-pilot-vnc"] === "Tipos"));
+    assert.notEqual(actionBtn("NikeSK", "Prihlásiť").getAttribute("disabled"), null);
+    assert.notEqual(actionBtn("FortunaSK", "Skontrolovať").getAttribute("disabled"), null);
+    assert.notEqual(actionBtn("Tipos", "Skontrolovať").getAttribute("disabled"), null);
+    assert.notEqual(root.find((e) => e.attrs.id === "p-pl-live-switch").getAttribute("disabled"), null,
+      "Active VNC on any session book must keep the live pilot gate closed");
+
+    // Finish VNC -> sequential login-stop + check, extra balance stays masked
+    const vncActions = card("Tipos").find((e) => e.attrs["data-session-vnc-actions"] === "Tipos");
+    vncActions.findAll((e) => e.tagName === "BUTTON").find((b) => b.textContent.includes("Hotovo / Skontrolovať")).dispatch("click");
+    await new Promise((r) => setTimeout(r, 25));
+    const paths = calls.filter((c) => c.method === "POST").map((c) => c.url);
+    assert.deepEqual(paths.slice(-2), ["/api/pilot/session/Tipos/login-stop", "/api/pilot/session/Tipos/check"]);
+    assert.equal(card("Tipos").find((e) => e.attrs["data-session-balance"] === "true").textContent, "–");
+    assert.match(root.textContent, /VNC zastavené · Tipos: Prihlásený/);
+    assert.equal(root.find((e) => e.attrs.id === "p-pl-live-switch").getAttribute("disabled"), null);
+
+    // GET still returns a cached login. Only the check itself may confirm it.
+    checkReply = { ok: true, session: { bookmaker: "Tipos", status: "logged_out", logged_in: false } };
+    actionBtn("Tipos", "Skontrolovať").dispatch("click");
+    await new Promise((r) => setTimeout(r, 15));
+    assert.match(root.textContent, /Kontrola Tipos: Odhlásený/);
+    assert.equal(card("Tipos").attrs["data-session-status"], "logged_out");
+    for (checkReply of [{ ok: true }, { session: { bookmaker: "Stake", logged_in: true } }]) {
+      actionBtn("Tipos", "Skontrolovať").dispatch("click");
+      await new Promise((r) => setTimeout(r, 15));
+      assert.match(root.textContent, /Reláciu Tipos sa nepodarilo overiť/);
+      assert.equal(card("Tipos").attrs["data-session-status"], "inconclusive");
+    }
+
+    // Check on a book with absent session data must warn, never claim success
+    actionBtn("Synottip", "Skontrolovať").dispatch("click");
+    await new Promise((r) => setTimeout(r, 15));
+    assert.match(root.textContent, /neoverené ≠ prihlásené/i);
+    assert.doesNotMatch(root.textContent, /Kontrola Synottip: Prihlásený/);
+    assert.equal(card("Synottip").attrs["data-session-status"], "inconclusive");
+
+    assert.equal(root.findAll((e) => e.tagName === "INPUT" && e.attrs.type === "password").length, 0);
     pilot.wipe();
   }));
 });
