@@ -2855,11 +2855,24 @@ class _FakeLocator:
         pass
 
     def evaluate(self, expr: str, arg: Any = None, **_kw: Any) -> Any:
+        if "fence(" in expr:
+            return {"x": 20, "y": 10} if arg == "arm" else True
         if "elementFromPoint" in expr:
             return self._hits.pop(0) if self._hits else {"ok": True, "reason": "ok"}
         if "activeElement" in expr:
             return self._focus.pop(0) if self._focus else {"focused": True, "readonly": False}
         return None
+
+    def evaluate_handle(self, *args, **kw):
+        return self
+
+    def owner_frame(self):
+        return self
+
+    parent_frame = None
+
+    def dispose(self):
+        pass
 
     def hover(self, **_kw: Any) -> None:
         self.hover_count += 1
@@ -2905,6 +2918,10 @@ class _FakeCdpDriver:
             return {}
         if method == "Runtime.callFunctionOn":
             decl = str((params or {}).get("functionDeclaration") or "")
+            if params.get("returnByValue") is False:
+                return {"result": {"objectId": "fence-1"}}
+            if params["objectId"] == "fence-1":
+                return {"result": {"value": True}}
             if "elementFromPoint" in decl:
                 nxt = self._hits.pop(0) if self._hits else True
                 if isinstance(nxt, Mapping):
@@ -3365,6 +3382,100 @@ class TestRealChromiumHitTarget(unittest.TestCase):
                 clicks = drv._send("Runtime.evaluate", {"expression": "window.presses"})
                 self.assertEqual(clicks["result"]["value"], 0)
 
+    def test_native_click_fence(self) -> None:
+        from playwright.sync_api import sync_playwright
+        from surebet.execution.adapters.driver import ActiveCdpPageDriver
+
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=_find_chrome(), args=[
+                "--disable-background-networking", "--host-resolver-rules=MAP * ~NOTFOUND"])
+            page = browser.new_page(offline=True, service_workers="block")
+            session = page.context.new_cdp_session(page)
+
+            class Client:
+                def send(self, method, params, **kwargs):
+                    return session.send(method, params)
+
+            for backend in ("cdp", "pw"):
+                for phase, mutation in (
+                    ("audit", "b.style.left='100px'"),
+                    ("audit", "b.dataset.test='other'"),
+                    ("audit", "b.replaceWith(b.cloneNode(true))"),
+                    ("hover", "b.setAttribute('aria-label','private')"),
+                    ("hover", "b.dataset.unsafeAction='submit'"),
+                    ("hover", "b.dataset.atid='other'"),
+                    ("hover", "b.dataset.selectionId='778'"),
+                    ("hover", "b.firstChild.innerHTML='<button style=\"width:100%;height:100%\">Other</button>'"),
+                    ("hover", "b.lastChild.data='private'"),
+                    ("hover", "b.style.left='100px'"),
+                    ("press", "b.setAttribute('type','submit')"),
+                    ("press", "document.querySelector('#overlay').hidden=false"),
+                    ("down", "b.dataset.test='other'"),
+                    ("timeout", ""),
+                ):
+                    with self.subTest(backend=backend, phase=phase, mutation=mutation):
+                        page.mouse.move(400, 400)
+                        page.set_content("""<button style="position:absolute;left:8px;top:8px;padding:0;
+                            border:none;width:120px;height:40px"><span style="display:block;width:100%;
+                            height:40px">pick</span>ok</button><button id="overlay" hidden
+                            style="position:fixed;inset:0;width:100%;height:100%">other</button>""")
+                        page.evaluate("""() => {
+                            window.b = document.querySelector('button');
+                            window.seen = [];
+                            for (const name of ['pointerdown','mousedown','pointerup','mouseup','click'])
+                                document.addEventListener(name, e => { if (e.isTrusted) seen.push(name) });
+                        }""")
+                        if phase in ("hover", "down"):
+                            event = "mouseenter" if phase == "hover" else "pointerdown"
+                            page.evaluate(f"() => b.addEventListener('{event}', () => {{ {mutation} }})")
+                        attempts = []
+
+                        def before_press():
+                            attempts.append(1)
+                            if phase == "press":
+                                page.evaluate(f"() => {{ {mutation} }}")
+                            if phase == "timeout":
+                                raise TimeoutError("private")
+
+                        if backend == "cdp":
+                            drv = ActiveCdpPageDriver(Client(), session_id="offline")
+                            target = drv.query_all("span")[0]
+                            send = drv._send
+
+                            def intercept(method, params=None, **kw):
+                                if method == "Input.dispatchMouseEvent" and params["type"] == "mousePressed":
+                                    before_press()
+                                return send(method, params, **kw)
+
+                            drv._send = intercept
+                        else:
+                            loc = page.locator("span")
+                            handle = loc.element_handle()
+                            native = handle.click
+
+                            def intercept_click(**kw):
+                                before_press()
+                                native(**kw)
+
+                            handle.click = intercept_click
+                            target = PlaywrightElement(loc)
+                        target.assert_hit_target()
+                        if backend == "pw":
+                            loc.element_handle = lambda **kw: handle
+                        if phase == "audit":
+                            page.evaluate(f"() => {{ {mutation} }}")
+                        with self.assertRaises(BrowserDriverError) as err:
+                            target.click(timeout_ms=500)
+                        if phase not in ("audit", "hover"):
+                            self.assertIs(type(err.exception), BrowserDriverError)
+                        self.assertNotIn("private", str(err.exception))
+                        self.assertEqual(len(attempts), int(phase not in ("audit", "hover")))
+                        self.assertEqual(page.evaluate("seen"), ["pointerdown"] if phase == "down" else [])
+                        # No stale capture may intercept a later independent gesture at the same point.
+                        page.mouse.click(68, 28)
+                        self.assertEqual(page.evaluate("seen.at(-1)"), "click")
+            browser.close()
+
     def test_playwright_failed_hover_original_node_only(self) -> None:
         from playwright.sync_api import sync_playwright
 
@@ -3514,8 +3625,10 @@ class TestRealChromiumHitTarget(unittest.TestCase):
             drv.goto(f"http://127.0.0.1:{page.port}/")
             els = drv.query_all("#i")
             self.assertTrue(els)
-            with self.assertRaises(ElementClickInterceptedError):
+            with self.assertRaises(BrowserDriverError) as err:
                 els[0].fill("5")
+            self.assertIs(type(err.exception), BrowserDriverError)
+            self.assertEqual(els[0].input_value(), "")
         finally:
             page.stop()
             self._cleanup(proc, prof)

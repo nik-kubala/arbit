@@ -26,7 +26,7 @@ import stat
 import struct
 import time
 from collections.abc import Mapping, Sequence
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from copy import copy
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -121,6 +121,95 @@ _FOCUS_CHECK_JS = (
 # CDP binds the resolved node as `this`; Playwright passes it as the first argument.
 _CDP_HIT_TEST = "function(pt){return (" + _HIT_TEST_JS + ")(this, pt)}"
 _CDP_FOCUS_CHECK = "function(){return (" + _FOCUS_CHECK_JS + ")(this)}"
+
+# One isolated pointer, one native gesture. No DOM writes or global registry. Keep the
+# proof in the renderer; only geometry and booleans may cross the driver boundary.
+_FENCE_JS = r"""(el, [x, y, parent]) => {
+    const names = /^(?:id|type|role|href|xlink:href|for|title|alt|name|target|form|formaction|formmethod|action|disabled|readonly|inert|hidden|aria-.*|data-(?:test.*|atid|.*id|unsafe-action|harness-trap|action))$/;
+    const meaning = n => {
+        const attrs = n.getAttributeNames().filter(k => names.test(k)).sort()
+            .map(k => [k, n.getAttribute(k)]);
+        const control = n === el || n.matches('a,button,label,[role=button],[role=link],[onclick],[data-action]');
+        let label = '';
+        if (control && !n.matches('input,textarea,select,iframe') && !n.isContentEditable) {
+            if (n.querySelector('input,textarea,select,[contenteditable]')) throw Error();
+            label = n.innerText ?? n.textContent;
+        }
+        return JSON.stringify([attrs, label]);
+    };
+    const rect = () => {
+        const r = el.getBoundingClientRect();
+        return [r.left, r.top, r.width, r.height];
+    };
+    const box = rect();
+    const leaf = document.elementFromPoint(x, y);
+    const path = [];
+    if (!leaf || !el.contains(leaf)) throw Error();
+    for (let n = leaf; n && n !== el; n = n.parentElement)
+        if (n.matches('a[href],button,label,input,textarea,select,iframe,[role=button],[role=link],[tabindex],[data-unsafe-action],[data-harness-trap],[contenteditable]') ||
+            n.onclick || n.onmousedown || n.onpointerdown) throw Error();
+    for (let n = leaf; n; n = n.parentElement)
+        path.push([n, meaning(n), n.onclick, n.onpointerdown, n.onmousedown]);
+    const valid = () => {
+        if (!el.isConnected || !el.contains(leaf) || document.elementFromPoint(x,y) !== leaf ||
+            rect().some((v,i) => v !== box[i])) return false;
+        let n = leaf;
+        for (const [original, signature, click, pointer, mouse] of path) {
+            if (n !== original || meaning(n) !== signature || n.onclick !== click ||
+                n.onpointerdown !== pointer || n.onmousedown !== mouse ||
+                n.matches(':disabled,[aria-disabled=true],[inert]') ||
+                getComputedStyle(n).opacity === '0') return false;
+            n = n.parentElement;
+        }
+        return !n && getComputedStyle(el).visibility === 'visible' &&
+            getComputedStyle(el).pointerEvents !== 'none';
+    };
+    const events = ['pointerdown','mousedown','pointerup','mouseup','click'];
+    const watched = [...events, 'auxclick', 'dblclick', 'contextmenu', 'submit'];
+    let step = 0, rejected = false, armed = false, timer;
+    function capture(e) {
+        if (!e.isTrusted) return;
+        try {
+            // Blink snaps fractional iframe offsets to device pixels.
+            const at = (actual, expected) => actual === expected ||
+                (window !== window.top && Math.abs(actual - expected) < 1);
+            if (!parent && !rejected && e.type === events[step] && e.button === 0 &&
+                at(e.clientX, x) && at(e.clientY, y) && e.target === leaf &&
+                document.elementFromPoint(e.clientX, e.clientY) === leaf &&
+                e.composedPath().includes(el) && valid()) {
+                step++;
+                return;
+            }
+        } catch {}
+        rejected = true;
+        e.preventDefault();
+        e.stopImmediatePropagation();
+    }
+    function stop() {
+        clearTimeout(timer);
+        for (const name of watched) window.removeEventListener(name, capture, true);
+        armed = false;
+    }
+    return (op, node) => {
+        if (op === 'stop') {
+            const ok = armed && !rejected && step === (parent ? 0 : events.length);
+            stop();
+            return ok;
+        }
+        if (op === 'cancel') { rejected = true; return true; }
+        if (op === 'same') return el === node && valid();
+        if (!valid()) return false;
+        if (op === 'check') return true;
+        const offset = {x:x-box[0]-el.clientLeft, y:y-box[1]-el.clientTop};
+        if (op === 'offset') return offset;
+        if (op !== 'arm' || armed) return false;
+        armed = true;
+        timer = setTimeout(stop, 6500);
+        for (const name of watched)
+            window.addEventListener(name, capture, {capture:true, passive:false});
+        return {x:el.clientLeft, y:el.clientTop};
+    };
+}"""
 
 
 class BrowserDriverError(ExecutionError):
@@ -433,6 +522,8 @@ class PlaywrightElement:
     def __init__(self, locator: Any) -> None:
         self._locator = locator
         self._pinned = False
+        self._proof: list[Any] = []
+        self._point: Optional[tuple[int, int]] = None
 
     def is_visible(self) -> bool:
         try:
@@ -558,14 +649,90 @@ class PlaywrightElement:
             )
         return box.center_xy
 
-    def assert_hit_target(self) -> None:
-        self.scroll_into_view()
-        if not self.is_visible():
-            raise ElementClickInterceptedError("Element is not visible", reason="invisible")
-        cx, cy = self._center_xy()
-        result = self._hit_result(cx, cy)
+    @contextmanager
+    def _pin(self, timeout_ms: int):
+        resolve = getattr(self._locator, "element_handle", None)
+        handle = None
+        try:
+            if not callable(resolve):  # Scoped wrappers such as Fortuna's _CloseHandle.
+                yield self
+                return
+            handle = resolve(timeout=timeout_ms)
+            if handle is None:
+                raise BrowserDriverError("Click target unavailable")
+            target = copy(self)  # Keep polymorphic frame/ancestor hit checks.
+            target._locator = handle
+            target._pinned = True
+            yield target
+        except BrowserDriverError:
+            raise
+        except Exception:
+            raise BrowserDriverError("Target check failed") from None
+        finally:
+            if handle is not None:
+                with suppress(Exception):
+                    handle.dispose()
+
+    @staticmethod
+    def _command(proof, op):
+        return proof.evaluate("(fence, op) => fence(op)", op)
+
+    def _release_proof(self) -> bool:
+        ok = True
+        while self._proof:
+            proof = self._proof.pop()
+            try:
+                if self._command(proof, "stop") is not True:
+                    ok = False
+            except Exception:
+                ok = False
+            finally:
+                with suppress(Exception):
+                    proof.dispose()
+        return ok
+
+    def _snapshot(self, target, cx: int, cy: int) -> None:
+        frame = target._locator.owner_frame()
+        chain = []
+        while frame.parent_frame:
+            chain.append(frame)
+            frame = frame.parent_frame
+        for child in reversed(chain):
+            owner = child.frame_element()
+            try:
+                proof = owner.evaluate_handle(_FENCE_JS, [cx, cy, True])
+                self._proof.append(proof)
+                offset = self._command(proof, "offset")
+                cx, cy = offset["x"], offset["y"]
+            finally:
+                owner.dispose()
+        self._proof.append(target._locator.evaluate_handle(_FENCE_JS, [cx, cy, False]))
+
+    def _verify(self, target, timeout_ms: int) -> tuple[int, int]:
+        target.scroll_into_view()
+        cx, cy = target._center_xy()
+        result = target._hit_result(cx, cy, timeout_ms=timeout_ms)
         if not result.get("ok"):
             self._raise_intercepted("Hit-target validation failed", result, cx, cy)
+        if self._point is None:
+            self._point = (cx, cy)
+            self._snapshot(target, cx, cy)
+        options = {} if target._pinned else {"timeout": timeout_ms}
+        if (self._point != (cx, cy) or not self._proof
+                or target._locator.evaluate("(el, fence) => fence('same', el)", self._proof[-1], **options) is not True
+                or any(self._command(p, "check") is not True for p in self._proof[:-1])):
+            raise ElementClickInterceptedError("Click target changed", reason="target-changed", cx=cx, cy=cy)
+        return cx, cy
+
+    def assert_hit_target(self) -> None:
+        if not self.is_visible():
+            raise ElementClickInterceptedError("Element is not visible", reason="invisible")
+        try:
+            with self._pin(5000) as target:
+                self._verify(target, 5000)
+        except Exception:
+            self._release_proof()
+            raise
 
     def _hover_failure(self, cx: int, cy: int, timeout_ms: int) -> BrowserDriverError:
         # Diagnostic only: a hover timeout must not become a certified intercept.
@@ -579,50 +746,34 @@ class PlaywrightElement:
         return error
 
     def click(self, *, timeout_ms: int = 5000) -> None:
-        resolve = getattr(self._locator, "element_handle", None)
-        if not callable(resolve):  # Already scoped handle wrappers retain their own guards.
-            return self._click_target(timeout_ms)
+        wait = max(1, min(int(timeout_ms), 5000))
         try:
-            handle = resolve(timeout=min(int(timeout_ms), 5000))
-        except Exception:
-            raise BrowserDriverError("Click target unavailable") from None
-        if handle is None:
-            raise BrowserDriverError("Click target unavailable")
-        try:
-            # Keep subclass hit tests and the original frame, but never resolve nth again.
-            target = copy(self)
-            target._locator = handle
-            target._pinned = True
-            target._click_target(timeout_ms)
-        except BrowserDriverError:
-            raise
-        except Exception:
-            raise BrowserDriverError("Click target check failed") from None
+            with self._pin(wait) as target:
+                cx, cy = self._verify(target, wait)
+                try:
+                    target._locator.hover(timeout=wait)
+                except Exception:
+                    raise target._hover_failure(cx, cy, wait) from None
+                box = target.bounding_box()
+                if not box or box.center_xy != (cx, cy):
+                    raise ElementClickInterceptedError("Center moved", reason="moved-or-clipped", cx=cx, cy=cy)
+                result = target._hit_result(cx, cy, timeout_ms=wait)
+                if not result.get("ok"):
+                    self._raise_intercepted("Hit-target revalidation after hover failed", result, cx, cy)
+                for proof in self._proof:
+                    border = self._command(proof, "arm")
+                    if not border:
+                        raise ElementClickInterceptedError("Click target changed", reason="target-changed", cx=cx, cy=cy)
+                try:
+                    # Playwright adds the global box and border, not the frame-local rect.
+                    position = {"x": cx - box.x - border["x"], "y": cy - box.y - border["y"]}
+                    target._locator.click(position=position, timeout=wait)
+                    if not self._release_proof():
+                        raise BrowserDriverError("Unverified delivery")
+                except Exception:
+                    raise BrowserDriverError("Click delivery uncertain") from None
         finally:
-            with suppress(Exception):
-                handle.dispose()
-
-    def _click_target(self, timeout_ms: int) -> None:
-        assert_ms = min(int(timeout_ms), 5000)
-        self.scroll_into_view()
-        cx, cy = self._center_xy()
-        result = self._hit_result(cx, cy, timeout_ms=assert_ms)
-        if not result.get("ok"):
-            self._raise_intercepted("Hit-target validation failed", result, cx, cy)
-        try:
-            self._locator.hover(timeout=assert_ms)
-        except Exception:
-            raise self._hover_failure(cx, cy, assert_ms) from None
-        cx, cy = self._center_xy()
-        result = self._hit_result(cx, cy, timeout_ms=assert_ms)
-        if not result.get("ok"):
-            self._raise_intercepted("Hit-target revalidation after hover failed", result, cx, cy)
-        try:
-            self._locator.click(timeout=timeout_ms)
-        except BrowserDriverError:
-            raise
-        except Exception:
-            raise BrowserDriverError("Click failed") from None
+            self._release_proof()
 
     def fill(self, value: str, *, timeout_ms: int = 5000) -> None:
         via = min(int(timeout_ms), 5000)
@@ -1087,6 +1238,8 @@ class ActiveCdpElement:
         self._driver = driver
         self._document = driver._document
         self._id = node_id
+        self._proof: Optional[str] = None
+        self._point: Optional[tuple[int, int]] = None
 
     @property
     def _node_id(self) -> int:
@@ -1095,7 +1248,8 @@ class ActiveCdpElement:
             raise BrowserDriverError("Element belongs to a previous document")
         return self._id
 
-    def _call_on_remote(self, function_declaration: str, arguments: Optional[list[dict[str, Any]]] = None) -> Any:
+    def _call_on_remote(self, function_declaration: str, arguments: Optional[list[dict[str, Any]]] = None,
+                        *, handle: bool = False) -> Any:
         """DOM.resolveNode -> Runtime.callFunctionOn, always Runtime.releaseObject."""
         res = self._driver._send("DOM.resolveNode", {"nodeId": self._node_id})
         obj = res.get("object")
@@ -1106,15 +1260,15 @@ class ActiveCdpElement:
             params: dict[str, Any] = {
                 "objectId": object_id,
                 "functionDeclaration": function_declaration,
-                "returnByValue": True,
+                "returnByValue": not handle,
             }
             if arguments is not None:
                 params["arguments"] = arguments
             called = self._driver._send("Runtime.callFunctionOn", params)
             result = called.get("result") or {}
             if called.get("exceptionDetails"):
-                raise BrowserDriverError(f"Runtime.callFunctionOn threw: {called['exceptionDetails']}")
-            return result.get("value")
+                raise BrowserDriverError("Remote element check failed")
+            return result.get("objectId" if handle else "value")
         finally:
             try:
                 self._driver._send("Runtime.releaseObject", {"objectId": object_id})
@@ -1259,27 +1413,75 @@ class ActiveCdpElement:
             self._raise_intercepted("Hit-target validation failed", result, cx, cy)
         return cx, cy
 
+    def _command(self, op: str):
+        if not self._proof:
+            raise BrowserDriverError("No target proof")
+        response = self._driver._send("Runtime.callFunctionOn", {
+            "objectId": self._proof, "functionDeclaration": "function(op){return this(op)}",
+            "arguments": [{"value": op}], "returnByValue": True,
+        })
+        if response.get("exceptionDetails"):
+            raise BrowserDriverError("Target check failed")
+        return response["result"].get("value")
+
+    def _release_proof(self) -> bool:
+        if not self._proof:
+            return False
+        try:
+            return self._command("stop") is True
+        except Exception:
+            return False
+        finally:
+            with suppress(Exception):
+                self._driver._send("Runtime.releaseObject", {"objectId": self._proof})
+            self._proof = None
+
     def assert_hit_target(self) -> None:
-        self._validate_hit()
+        try:
+            cx, cy = self._validate_hit()
+            if self._point is None:
+                self._point = (cx, cy)
+                self._proof = self._call_on_remote(
+                    "function(pt){return (" + _FENCE_JS + ")(this, pt)}",
+                    [{"value": [cx, cy, False]}], handle=True)
+            if self._point != (cx, cy) or self._command("check") is not True:
+                raise ElementClickInterceptedError("Click target changed", reason="target-changed", cx=cx, cy=cy)
+        except BrowserDriverError:
+            self._release_proof()
+            raise
+        except Exception:
+            self._release_proof()
+            raise BrowserDriverError("Target check failed") from None
 
     def click(self, *, timeout_ms: int = 5000) -> None:
         del timeout_ms
-        cx, cy = self._validate_hit()
-        # Hover, then re-validate: overlay may appear on hover.
-        # Same nodeId throughout; never re-query / re-target after hover.
-        self._driver._send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": cx, "y": cy})
-        cx, cy = self._center_xy()
-        result = self._hit_result(cx, cy)
-        if not result.get("ok"):
-            self._raise_intercepted("Hit-target revalidation after hover failed", result, cx, cy)
-        self._driver._send(
-            "Input.dispatchMouseEvent",
-            {"type": "mousePressed", "x": cx, "y": cy, "button": "left", "clickCount": 1},
-        )
-        self._driver._send(
-            "Input.dispatchMouseEvent",
-            {"type": "mouseReleased", "x": cx, "y": cy, "button": "left", "clickCount": 1},
-        )
+        self.assert_hit_target()
+        try:
+            cx, cy = self._point
+            send = self._driver._send
+            method = "Input.dispatchMouseEvent"
+            send(method, {"type": "mouseMoved", "x": cx, "y": cy})
+            result = self._hit_result(cx, cy)
+            if not result.get("ok"):
+                self._raise_intercepted("Hit-target revalidation after hover failed", result, cx, cy)
+            if self._center_xy() != (cx, cy) or not self._command("arm"):
+                raise ElementClickInterceptedError("Click target changed", reason="target-changed", cx=cx, cy=cy)
+            args = {"x": cx, "y": cy, "button": "left", "clickCount": 1}
+            try:
+                try:
+                    send(method, {"type": "mousePressed", **args})
+                except Exception:
+                    with suppress(Exception):
+                        self._command("cancel")
+                    raise
+                finally:
+                    send(method, {"type": "mouseReleased", **args})
+                if not self._release_proof():
+                    raise BrowserDriverError("Unverified delivery")
+            except Exception:
+                raise BrowserDriverError("Click delivery uncertain") from None
+        finally:
+            self._release_proof()
 
     def fill(self, value: str, *, timeout_ms: int = 5000) -> None:
         self.click(timeout_ms=timeout_ms)
