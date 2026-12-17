@@ -813,6 +813,10 @@ class PlaywrightElement:
                     proof.dispose()
         return ok
 
+    def dispose_hit_proof(self) -> None:
+        """End an abandoned gesture; retain the original point to forbid rebinding."""
+        self._release_proof()
+
     def _snapshot(self, target, cx: int, cy: int) -> None:
         frame = target._locator.owner_frame()
         chain = []
@@ -1552,6 +1556,10 @@ class ActiveCdpElement:
             with suppress(Exception):
                 self._driver._send("Runtime.releaseObject", {"objectId": self._proof})
             self._proof = None
+
+    def dispose_hit_proof(self) -> None:
+        """End an abandoned gesture; retain the original point to forbid rebinding."""
+        self._release_proof()
 
     def assert_hit_target(self) -> None:
         try:

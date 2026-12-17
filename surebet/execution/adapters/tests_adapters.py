@@ -3611,6 +3611,51 @@ class TestRealChromiumHitTarget(unittest.TestCase):
                     self.assertIs(ok, change == "clean")
             browser.close()
 
+    def test_dispose_hit_proof_releases_only_gesture_handles(self) -> None:
+        from playwright.sync_api import Error, sync_playwright
+        from surebet.execution.adapters.driver import ActiveCdpPageDriver
+
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=_find_chrome(), args=[
+                "--disable-background-networking", "--host-resolver-rules=MAP * ~NOTFOUND"])
+            page = browser.new_page(offline=True, service_workers="block")
+            page.set_content("""<style>body{margin:0}iframe{border:0}</style>
+                <iframe srcdoc="<button>child</button>"></iframe><button>outer</button>""")
+            child = page.frame_locator("iframe").locator("button")
+            session = page.context.new_cdp_session(page)
+
+            class Client:
+                def send(self, method, params, **kwargs):
+                    return session.send(method, params)
+
+            driver = ActiveCdpPageDriver(Client(), session_id="offline")
+            for cycle in range(20):
+                with self.subTest(cycle=cycle):
+                    outer = driver.query_all("button")[0]
+                    inner = PlaywrightElement(child)
+                    for target in (inner, outer):
+                        target.assert_hit_target()
+                    handles = tuple(inner._proof)
+                    self.assertEqual(len(handles), 2)
+                    for handle in handles:
+                        self.assertTrue(handle.evaluate("proof => typeof proof === 'function'"))
+                    remote = {"objectId": outer._proof, "functionDeclaration": "function(){return true}"}
+                    self.assertTrue(session.send("Runtime.callFunctionOn", remote)["result"]["value"])
+                    for target in (inner, outer):
+                        target.dispose_hit_proof()
+                        target.dispose_hit_proof()
+                        self.assertFalse(target._proof)
+                        with self.assertRaises(BrowserDriverError):
+                            target.assert_hit_target()
+                    for handle in handles:
+                        # Playwright also reports a disposed handle as TargetClosedError.
+                        with self.assertRaisesRegex(Error, "disposed|has been closed"):
+                            handle.evaluate("() => true")
+                    with self.assertRaisesRegex(Error, "Could not find object"):
+                        session.send("Runtime.callFunctionOn", remote)
+            self.assertEqual(child.inner_text(), "child")
+            browser.close()
+
     def test_field_interception_only_before_contact(self) -> None:
         from playwright.sync_api import sync_playwright
         from surebet.execution.adapters.driver import ActiveCdpPageDriver
