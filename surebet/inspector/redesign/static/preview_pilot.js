@@ -130,6 +130,47 @@ const OUTCOME_META = Object.freeze({
   rejected: { label: "Zamietnuté", tone: "bad" },
 });
 
+const WARM_POOL_STATES = Object.freeze(["off", "warming", "ready", "degraded", "tearing_down"]);
+const WARM_BROWSER_STATES = Object.freeze(["off", "warming", "ready", "busy", "error"]);
+const WARM_BOOK_SHORT = Object.freeze({
+  FortunaSK: "Fortuna",
+  NikeSK: "Niké",
+});
+const WARM_POOL_REASON_LABELS_SK = Object.freeze({
+  mode_dry_run: "Testovací režim (DRY-RUN)",
+  mode_live: "Živý mikro-pilot",
+  mode_off: "Mikro-pilot je vypnutý",
+  pilot_halted: "Mikro-pilot je zastavený",
+  outside_active_hours: "Mimo aktívnych hodín",
+  vnc_login_active: "Prebieha VNC prihlásenie",
+  exec_broker_unavailable: "Exec-broker nie je dostupný",
+  exec_broker_not_configured: "Exec-broker nie je nakonfigurovaný",
+  cpu_psi_guard: "Ochrana zaťaženia CPU (PSI)",
+  mem_guard: "Ochrana dostupnej pamäte RAM",
+  teardown_requested: "Ukončovanie prehliadačov",
+});
+const WARM_BROWSER_STATE_LABELS_SK = Object.freeze({
+  off: "vypnutý",
+  warming: "predhrieva sa",
+  ready: "pripravený",
+  busy: "pracuje",
+  error: "chyba",
+});
+
+const WATERFALL_BROWSER_MODE_META = Object.freeze({
+  warm: { code: "warm", labelSk: "Predhriate (warm)", shortSk: "warm", tone: "ok" },
+  cold_fallback: { code: "cold_fallback", labelSk: "Studený štart (cold_fallback)", shortSk: "cold", tone: "warn" },
+  mixed: { code: "mixed", labelSk: "Zmiešané", shortSk: "zmiešané", tone: "warn" },
+});
+
+const WATERFALL_STAGE_META = Object.freeze([
+  { key: "browserReadyMs", labelSk: "Prehliadač", cls: "is-browser" },
+  { key: "openMatchDoneMs", labelSk: "Otvorenie zápasu", cls: "is-open" },
+  { key: "checkLoginMs", labelSk: "Login", cls: "is-login" },
+  { key: "selectAndOddsMs", labelSk: "Výber & kurz", cls: "is-select" },
+  { key: "fillStakeMs", labelSk: "Vklad", cls: "is-stake" },
+]);
+
 // ---------------------------------------------------------------------------------------------- čisté validátory a formátovače
 
 export function isSafeAttemptId(val) {
@@ -322,6 +363,327 @@ export function formatStepTime(ts) {
   } catch {
     return date.toISOString().slice(11, 19);
   }
+}
+
+function parseNonNegInt(val) {
+  if (val == null || val === "" || typeof val === "boolean") return null;
+  const n = Number(val);
+  if (!Number.isFinite(n) || n < 0) return null;
+  return Math.round(n);
+}
+
+function parseNonNegFloat(val) {
+  if (val == null || val === "" || typeof val === "boolean") return null;
+  const n = Number(val);
+  if (!Number.isFinite(n) || n < 0) return null;
+  return n;
+}
+
+export function formatStepTimeMs(ts) {
+  const tsMs = parsePilotEpochMs(ts);
+  if (tsMs === null) return "–";
+  const roundedMs = Math.round(tsMs);
+  const date = new Date(roundedMs);
+  if (Number.isNaN(date.getTime())) return "–";
+  const msPart = String(((roundedMs % 1000) + 1000) % 1000).padStart(3, "0");
+  try {
+    const hms = new Intl.DateTimeFormat("sk-SK", {
+      timeZone: TZ,
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hour12: false,
+    }).format(date);
+    return `${hms}.${msPart}`;
+  } catch {
+    return `${date.toISOString().slice(11, 19)}.${msPart}`;
+  }
+}
+
+export function formatLatencyMs(ms, { withSeconds = false } = {}) {
+  const rounded = parseNonNegInt(ms);
+  if (rounded === null) return "–";
+  if (!withSeconds || rounded < 1000) return `${rounded} ms`;
+  const secStr = (Math.round(rounded / 10) / 100).toFixed(2).replace(".", ",");
+  return `${secStr} s (${rounded} ms)`;
+}
+
+export function formatMibLabel(mib, { approx = false } = {}) {
+  const n = parseNonNegFloat(mib);
+  if (n === null) return null;
+  return `${approx ? "~" : ""}${Math.round(n)} MB`;
+}
+
+export function formatCpuPsiLabel(psi) {
+  const n = parseNonNegFloat(psi);
+  if (n === null) return null;
+  return `${n.toFixed(1).replace(".", ",")} %`;
+}
+
+export function normalizeWarmPoolStatus(raw) {
+  const src = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : null;
+  const rawState = typeof src?.state === "string" ? src.state.trim().toLowerCase() : "off";
+  const state = WARM_POOL_STATES.includes(rawState) ? rawState : "off";
+  const desiredWarm = Boolean(src?.desired_warm);
+  const reason = typeof src?.reason === "string" && src.reason.trim()
+    ? src.reason.trim().toLowerCase()
+    : null;
+  const reasonLabelSk = reason ? (WARM_POOL_REASON_LABELS_SK[reason] || reason) : null;
+
+  const rawBrowsers = src?.browsers && typeof src.browsers === "object" && !Array.isArray(src.browsers)
+    ? src.browsers
+    : {};
+  const browsers = {};
+  let rssSum = 0;
+  let hasAnyBrowserRss = false;
+  for (const bk of PILOT_BOOKS) {
+    const bRaw = rawBrowsers[bk] && typeof rawBrowsers[bk] === "object" ? rawBrowsers[bk] : {};
+    const bRawState = typeof bRaw.state === "string" ? bRaw.state.trim().toLowerCase() : "off";
+    const bState = WARM_BROWSER_STATES.includes(bRawState) ? bRawState : "off";
+    const bMode = String(bRaw.browser_mode || "").trim().toLowerCase() === "warm" ? "warm" : "off";
+    const rssMib = parseNonNegFloat(bRaw.rss_mib);
+    if (rssMib !== null) {
+      rssSum += rssMib;
+      hasAnyBrowserRss = true;
+    }
+    const parkedUrl = typeof bRaw.parked_url === "string" && bRaw.parked_url.trim()
+      ? bRaw.parked_url.trim().split("?")[0].slice(0, 64)
+      : null;
+    const lastError = typeof bRaw.last_error === "string" && bRaw.last_error.trim()
+      ? bRaw.last_error.trim().slice(0, 140)
+      : null;
+    browsers[bk] = {
+      bookmaker: bk,
+      state: bState,
+      browserMode: bMode,
+      parkedUrl,
+      rssMib,
+      tabCount: parseNonNegInt(bRaw.tab_count) ?? 0,
+      warmedAt: bRaw.warmed_at ?? null,
+      lastUsedAt: bRaw.last_used_at ?? null,
+      lastError,
+    };
+  }
+
+  const rawTotalRss = parseNonNegFloat(src?.total_rss_mib);
+  const totalRssMib = rawTotalRss !== null ? rawTotalRss : (hasAnyBrowserRss ? rssSum : null);
+
+  return {
+    present: Boolean(src),
+    desiredWarm,
+    reason,
+    reasonLabelSk,
+    state,
+    browsers,
+    totalRssMib,
+    updatedAt: src?.updated_at ?? null,
+  };
+}
+
+export function deriveWarmPoolDisplay(warmPool) {
+  const wp = warmPool && typeof warmPool === "object" ? warmPool : normalizeWarmPoolStatus(null);
+  const warmBooks = PILOT_BOOKS.filter((bk) => {
+    const st = wp.browsers?.[bk]?.state;
+    return st === "ready" || st === "busy";
+  });
+  const errorBooks = PILOT_BOOKS.filter((bk) => wp.browsers?.[bk]?.state === "error");
+  const warmNames = warmBooks.map((bk) => WARM_BOOK_SHORT[bk] || bk);
+  const ramText = wp.totalRssMib != null && wp.totalRssMib > 0
+    ? formatMibLabel(wp.totalRssMib, { approx: true })
+    : null;
+
+  let effectiveState = wp.state || "off";
+  if (effectiveState === "off" && wp.desiredWarm) {
+    effectiveState = "degraded";
+  }
+
+  let tone = "muted";
+  let labelValue = "Vypnuté";
+  let showRam = false;
+
+  if (effectiveState === "ready") {
+    tone = "ok";
+    labelValue = warmNames.length
+      ? `Predhriate (${warmNames.join(" + ")})`
+      : "Predhriate (Fortuna + Niké)";
+    showRam = Boolean(ramText);
+  } else if (effectiveState === "warming") {
+    tone = "warn";
+    labelValue = "Predhrievajú sa…";
+    showRam = Boolean(ramText);
+  } else if (effectiveState === "tearing_down") {
+    tone = "muted";
+    labelValue = "Ukončujú sa…";
+  } else if (effectiveState === "degraded") {
+    const hardDegraded = warmBooks.length === 0
+      && (errorBooks.length > 0 || wp.reason === "exec_broker_unavailable" || wp.reason === "exec_broker_not_configured");
+    tone = hardDegraded ? "bad" : "warn";
+    labelValue = "Studený štart / Degradované";
+    showRam = Boolean(ramText);
+  } else {
+    tone = "muted";
+    labelValue = "Vypnuté";
+  }
+
+  const tooltipParts = [];
+  if (wp.reasonLabelSk) tooltipParts.push(`Stav: ${wp.reasonLabelSk}`);
+  for (const bk of PILOT_BOOKS) {
+    const b = wp.browsers?.[bk];
+    if (!b) continue;
+    const stSk = WARM_BROWSER_STATE_LABELS_SK[b.state] || b.state;
+    const extras = [];
+    if (b.rssMib != null && b.rssMib > 0) extras.push(formatMibLabel(b.rssMib));
+    if (b.parkedUrl) extras.push(b.parkedUrl);
+    if (b.lastError) extras.push(`chyba: ${b.lastError}`);
+    tooltipParts.push(`${bk}: ${stSk}${extras.length ? ` (${extras.join(", ")})` : ""}`);
+  }
+
+  return {
+    state: effectiveState,
+    rawState: wp.state || "off",
+    tone,
+    labelPrefix: "Prehliadače:",
+    labelValue,
+    fullText: `Prehliadače: ${labelValue}`,
+    ramText: showRam ? ramText : null,
+    tooltip: tooltipParts.join(" · ") || `Prehliadače: ${labelValue}`,
+  };
+}
+
+function normalizeWaterfallOutcomeTone(rawOutcome) {
+  const key = String(rawOutcome || "").trim().toLowerCase();
+  if (!key) return "";
+  if (key === "ready" || key === "ok" || key === "accepted" || key === "hedged" || key === "dry_run_complete") return "ok";
+  if (key === "aborted" || key === "drift" || key === "skipped" || key === "dry_run_halt" || key === "stale") return "warn";
+  if (key === "error" || key === "failed" || key === "timeout" || key === "logged_out" || key === "halted" || key === "rejected") return "bad";
+  return "";
+}
+
+export function normalizeLatencyWaterfall(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const hasPayload = typeof raw.schema_version === "string"
+    || (raw.legs && typeof raw.legs === "object")
+    || raw.detected_to_ready_ms != null
+    || raw.oldest_odds_to_ready_ms != null
+    || raw.parallel_prep_wall_ms != null
+    || raw.arb_detected_at != null;
+  if (!hasPayload) return null;
+
+  const leg1Bookmaker = normalizeBookmakerSlug(raw.leg1_bookmaker) || "FortunaSK";
+  const leg2Bookmaker = normalizeBookmakerSlug(raw.leg2_bookmaker) || "NikeSK";
+  const mode = String(raw.mode || "").trim().toLowerCase() === "live" ? "live" : "dry_run";
+
+  const rawLegs = raw.legs && typeof raw.legs === "object" && !Array.isArray(raw.legs) ? raw.legs : {};
+  const orderedBooks = leg1Bookmaker === leg2Bookmaker ? [leg1Bookmaker] : [leg1Bookmaker, leg2Bookmaker];
+  const legs = [];
+  const legModes = new Set();
+
+  for (const bk of orderedBooks) {
+    const lRaw = rawLegs[bk] && typeof rawLegs[bk] === "object" ? rawLegs[bk] : null;
+    if (!lRaw) continue;
+    const bModeRaw = String(lRaw.browser_mode || "").trim().toLowerCase();
+    const bMode = bModeRaw === "warm" ? "warm" : "cold_fallback";
+    legModes.add(bMode);
+    const browserReadyMs = parseNonNegInt(lRaw.browser_ready_ms);
+    const openMatchDoneMs = parseNonNegInt(lRaw.open_match_done_ms);
+    const checkLoginMs = parseNonNegInt(lRaw.check_login_ms);
+    const selectAndOddsMs = parseNonNegInt(lRaw.select_and_odds_ms);
+    const fillStakeMs = parseNonNegInt(lRaw.fill_stake_ms);
+    const stageValues = { browserReadyMs, openMatchDoneMs, checkLoginMs, selectAndOddsMs, fillStakeMs };
+    const stages = WATERFALL_STAGE_META.map((meta) => ({
+      ...meta,
+      ms: stageValues[meta.key],
+    }));
+    const stagesSumMs = stages.reduce((acc, s) => acc + (s.ms ?? 0), 0);
+    const totalPrepMs = parseNonNegInt(lRaw.total_prep_ms);
+    const effectivePrepMs = totalPrepMs ?? (stagesSumMs > 0 ? stagesSumMs : null);
+    const outcome = typeof lRaw.outcome === "string" && lRaw.outcome.trim() ? lRaw.outcome.trim() : null;
+    legs.push({
+      bookmaker: bk,
+      browserMode: bMode,
+      browserModeMeta: WATERFALL_BROWSER_MODE_META[bMode],
+      browserReadyMs,
+      openMatchStartedAt: lRaw.open_match_started_at ?? null,
+      openMatchStartedText: formatStepTimeMs(lRaw.open_match_started_at),
+      openMatchDoneMs,
+      checkLoginMs,
+      selectAndOddsMs,
+      fillStakeMs,
+      readyForSubmitAt: lRaw.ready_for_submit_at ?? null,
+      readyForSubmitText: formatStepTimeMs(lRaw.ready_for_submit_at),
+      totalPrepMs,
+      effectivePrepMs,
+      stages,
+      stagesSumMs,
+      outcome,
+      outcomeTone: normalizeWaterfallOutcomeTone(outcome),
+    });
+  }
+
+  let browserMode = String(raw.browser_mode || "").trim().toLowerCase();
+  if (!WATERFALL_BROWSER_MODE_META[browserMode]) {
+    if (legModes.size > 1) browserMode = "mixed";
+    else if (legModes.has("warm")) browserMode = "warm";
+    else browserMode = "cold_fallback";
+  }
+
+  const rawLiveSubmit = raw.live_submit && typeof raw.live_submit === "object" && !Array.isArray(raw.live_submit)
+    ? raw.live_submit
+    : null;
+  const liveSubmit = rawLiveSubmit
+    ? {
+      leg1SubmitStartedAt: rawLiveSubmit.leg1_submit_started_at ?? null,
+      leg1SubmitStartedText: formatStepTimeMs(rawLiveSubmit.leg1_submit_started_at),
+      leg1ConfirmedAt: rawLiveSubmit.leg1_confirmed_at ?? null,
+      leg1ConfirmedText: formatStepTimeMs(rawLiveSubmit.leg1_confirmed_at),
+      leg1SubmitMs: parseNonNegInt(rawLiveSubmit.leg1_submit_ms),
+      leg2SubmitStartedAt: rawLiveSubmit.leg2_submit_started_at ?? null,
+      leg2SubmitStartedText: formatStepTimeMs(rawLiveSubmit.leg2_submit_started_at),
+      leg2ConfirmedAt: rawLiveSubmit.leg2_confirmed_at ?? null,
+      leg2ConfirmedText: formatStepTimeMs(rawLiveSubmit.leg2_confirmed_at),
+      leg2SubmitMs: parseNonNegInt(rawLiveSubmit.leg2_submit_ms),
+      leg1ToLeg2GapMs: parseNonNegInt(rawLiveSubmit.leg1_to_leg2_gap_ms),
+    }
+    : null;
+
+  return {
+    schemaVersion: typeof raw.schema_version === "string" && raw.schema_version.trim()
+      ? raw.schema_version.trim()
+      : "surebet.pilot.latency_waterfall.v1",
+    mode,
+    browserMode,
+    browserModeMeta: WATERFALL_BROWSER_MODE_META[browserMode],
+    leg1Bookmaker,
+    leg2Bookmaker,
+    leg1OddsObservedAt: raw.leg1_odds_observed_at ?? null,
+    leg1OddsObservedText: formatStepTimeMs(raw.leg1_odds_observed_at),
+    leg2OddsObservedAt: raw.leg2_odds_observed_at ?? null,
+    leg2OddsObservedText: formatStepTimeMs(raw.leg2_odds_observed_at),
+    oldestOddsAt: raw.oldest_odds_at ?? null,
+    oldestOddsText: formatStepTimeMs(raw.oldest_odds_at),
+    arbDetectedAt: raw.arb_detected_at ?? null,
+    arbDetectedText: formatStepTimeMs(raw.arb_detected_at),
+    leg1AgeAtDetectionMs: parseNonNegInt(raw.leg1_age_at_detection_ms),
+    leg2AgeAtDetectionMs: parseNonNegInt(raw.leg2_age_at_detection_ms),
+    pilotDispatchedAt: raw.pilot_dispatched_at ?? null,
+    pilotDispatchedText: formatStepTimeMs(raw.pilot_dispatched_at),
+    execBrokerReceivedAt: raw.exec_broker_received_at ?? null,
+    execBrokerReceivedText: formatStepTimeMs(raw.exec_broker_received_at),
+    parallelPrepStartedAt: raw.parallel_prep_started_at ?? null,
+    parallelPrepStartedText: formatStepTimeMs(raw.parallel_prep_started_at),
+    barrierPassedAt: raw.barrier_passed_at ?? null,
+    barrierPassedText: formatStepTimeMs(raw.barrier_passed_at),
+    finishedAt: raw.finished_at ?? null,
+    finishedText: formatStepTimeMs(raw.finished_at),
+    legs,
+    liveSubmit,
+    detectedToReadyMs: parseNonNegInt(raw.detected_to_ready_ms),
+    oldestOddsToReadyMs: parseNonNegInt(raw.oldest_odds_to_ready_ms),
+    dispatchToBrokerMs: parseNonNegInt(raw.dispatch_to_broker_ms),
+    parallelPrepWallMs: parseNonNegInt(raw.parallel_prep_wall_ms),
+    peakCpuPsiAvg10: parseNonNegFloat(raw.peak_cpu_psi_avg10),
+    peakMemMib: parseNonNegFloat(raw.peak_mem_mib),
+  };
 }
 
 export function formatSessionBalance(sessionObj) {
@@ -872,6 +1234,8 @@ export function normalizePilotStatus(raw) {
     : [];
   const lastSkip = normalizeSkip(data.last_skip) || recentSkips[0] || null;
 
+  const warmPool = normalizeWarmPoolStatus(data.warm_pool);
+
   return {
     mode,
     liveEnabled: mode.isLive,
@@ -887,6 +1251,7 @@ export function normalizePilotStatus(raw) {
     reloginCooldownSec,
     activeHoursEnabled,
     activeHours,
+    warmPool,
     masterEnvLiveAllowed,
     execBrokerConfigured: data.exec_broker_configured === true,
     execBrokerOk: data.exec_broker_ok === true,
@@ -1000,6 +1365,7 @@ export function normalizeAuditSummary(raw) {
 
   const errorText = [raw.error_message, raw.error, raw.error_code]
     .find((v) => typeof v === "string" && v.trim())?.trim() || null;
+  const waterfall = normalizeLatencyWaterfall(raw.latency_waterfall);
 
   return {
     attemptId: id,
@@ -1019,6 +1385,7 @@ export function normalizeAuditSummary(raw) {
     stepCount: Number.isSafeInteger(raw.step_count) ? raw.step_count : null,
     screenshotCount: Number.isSafeInteger(raw.screenshot_count) ? raw.screenshot_count : null,
     error: errorText,
+    waterfall,
   };
 }
 
@@ -1947,6 +2314,7 @@ export function createPilotController({
     detailModal = {
       attemptId: attemptSummary.attemptId,
       summary: attemptSummary,
+      waterfall: attemptSummary.waterfall || null,
       steps: [],
       extraScreenshots: [],
       timelineTruncated: false,
@@ -1960,11 +2328,17 @@ export function createPilotController({
       const summarySrc = (data?.summary && typeof data.summary === "object")
         ? data.summary
         : (data?.attempt && typeof data.attempt === "object" ? data.attempt : data);
+      const rawWaterfall = summarySrc?.latency_waterfall
+        ?? data?.latency_waterfall
+        ?? data?.attempt?.latency_waterfall
+        ?? null;
       const mergedSummary = normalizeAuditSummary({
         ...attemptSummary,
         ...summarySrc,
+        ...(rawWaterfall ? { latency_waterfall: rawWaterfall } : {}),
         attempt_id: data?.attempt_id || summarySrc?.attempt_id || attemptSummary.attemptId,
       }) || attemptSummary;
+      const waterfall = normalizeLatencyWaterfall(rawWaterfall) || mergedSummary.waterfall || attemptSummary.waterfall || null;
       const rawSteps = Array.isArray(data?.timeline)
         ? data.timeline
         : (Array.isArray(data?.steps) ? data.steps : []);
@@ -1996,6 +2370,7 @@ export function createPilotController({
       detailModal = {
         attemptId: attemptSummary.attemptId,
         summary: mergedSummary,
+        waterfall,
         steps,
         extraScreenshots,
         timelineTruncated: Boolean(data?.timeline_truncated),
@@ -2111,6 +2486,253 @@ export function createPilotController({
       }));
   }
 
+  function renderLatencyWaterfall(wf) {
+    if (!wf) {
+      return h("div", {
+        class: "p-pl-wf-legacy",
+        "data-pilot-waterfall": "unavailable",
+      },
+        ico("clock", { size: 14 }),
+        h("span", "Časový vodopád latencie nie je dostupný (starší pokus pred R24)."));
+    }
+
+    const psiText = formatCpuPsiLabel(wf.peakCpuPsiAvg10);
+    const memText = formatMibLabel(wf.peakMemMib);
+    const resourceParts = [
+      psiText ? `Peak CPU PSI ${psiText}` : null,
+      memText ? `RAM ${memText}` : null,
+    ].filter(Boolean);
+
+    const maxAgeMs = Math.max(wf.leg1AgeAtDetectionMs ?? 0, wf.leg2AgeAtDetectionMs ?? 0, 1);
+    const ageWidthPct = (ms) => {
+      if (ms == null || ms <= 0) return 0;
+      return Math.max(6, Math.min(100, Math.round((ms / maxAgeMs) * 100)));
+    };
+
+    const maxLegWallMs = Math.max(
+      wf.parallelPrepWallMs ?? 0,
+      ...wf.legs.map((l) => l.effectivePrepMs ?? 0),
+      1,
+    );
+
+    const renderMilestoneRow = ({ rowKey, label, tsText, durationText, barPct = null, barCls = "" }) => h("div", {
+      class: "p-pl-wf-mrow",
+      "data-waterfall-row": rowKey,
+    },
+      h("div", { class: "p-pl-wf-mhead" },
+        h("span", { class: "p-pl-wf-mlbl" }, label),
+        h("span", { class: "p-pl-wf-ts" }, tsText)),
+      h("div", { class: "p-pl-wf-mtrack" },
+        barPct !== null
+          ? h("span", {
+            class: `p-pl-wf-mbar ${barCls}`.trim(),
+            style: { width: `${barPct}%` },
+          })
+          : h("span", { class: "p-pl-wf-mdot" })),
+      h("span", { class: "p-pl-wf-mdur" }, durationText));
+
+    const dispatchTsText = wf.execBrokerReceivedAt != null
+      ? `${wf.arbDetectedText} → ${wf.execBrokerReceivedText}`
+      : wf.arbDetectedText;
+
+    const legsBlock = wf.legs.length
+      ? h("div", { class: "p-pl-wf-legs", "data-waterfall-legs": "true" },
+        h("div", { class: "p-pl-wf-subhead" },
+          h("span", `Paralelná príprava nôh (${wf.leg1Bookmaker} × ${wf.leg2Bookmaker})`),
+          wf.parallelPrepStartedAt != null
+            ? h("span", { class: "p-pl-wf-ts" }, `štart ${wf.parallelPrepStartedText}`)
+            : null),
+        ...wf.legs.map((leg) => {
+          const effMs = leg.effectivePrepMs ?? 0;
+          const barWidthPct = effMs > 0
+            ? Math.max(6, Math.min(100, Math.round((effMs / maxLegWallMs) * 100)))
+            : 0;
+          const activeStages = leg.stages.filter((s) => s.ms != null && s.ms > 0);
+          return h("div", {
+            class: "p-pl-wf-leg",
+            "data-waterfall-leg": leg.bookmaker,
+            "data-leg-browser-mode": leg.browserMode,
+          },
+            h("div", { class: "p-pl-wf-leg-top" },
+              h("div", { class: "p-pl-wf-leg-id" },
+                bookBadge(leg.bookmaker, { size: "sm" }),
+                h("span", { class: "p-pl-wf-leg-name" }, leg.bookmaker),
+                h("span", { class: `pill ${leg.browserModeMeta.tone}` }, leg.browserMode === "warm" ? "warm" : "cold_fallback"),
+                leg.outcome
+                  ? h("span", { class: `pill ${leg.outcomeTone}` }, leg.outcome)
+                  : null),
+              h("strong", {
+                class: "p-pl-wf-leg-total",
+                "data-waterfall-leg-total": leg.bookmaker,
+              }, formatLatencyMs(leg.totalPrepMs ?? leg.effectivePrepMs))),
+            h("div", { class: "p-pl-wf-track", "aria-hidden": "true" },
+              h("div", {
+                class: "p-pl-wf-bar-wrap",
+                style: { width: `${barWidthPct}%` },
+              },
+                ...(activeStages.length
+                  ? activeStages.map((seg) => h("span", {
+                    class: `p-pl-wf-seg ${seg.cls}`,
+                    style: { flexGrow: String(seg.ms) },
+                    title: `${seg.labelSk}: ${seg.ms} ms`,
+                  }))
+                  : [h("span", { class: "p-pl-wf-seg is-open", style: { flexGrow: "1" } })]))),
+            h("div", { class: "p-pl-wf-breakdown" },
+              ...leg.stages.map((seg) => h("span", { class: "p-pl-wf-stage-item" },
+                h("span", { class: `p-pl-wf-swatch ${seg.cls}`, "aria-hidden": "true" }),
+                h("span", { class: "p-pl-wf-stage-lbl" }, seg.labelSk),
+                h("strong", { class: "p-pl-wf-stage-val" }, formatLatencyMs(seg.ms)))),
+              (leg.openMatchStartedAt != null || leg.readyForSubmitAt != null)
+                ? h("span", { class: "p-pl-wf-leg-span p-pl-wf-ts" },
+                  `${leg.openMatchStartedText} → ${leg.readyForSubmitText}`)
+                : null));
+        }))
+      : null;
+
+    const barrierRow = h("div", {
+      class: `p-pl-wf-barrier ${wf.barrierPassedAt != null ? "is-passed" : "is-missed"}`,
+      "data-waterfall-row": "barrier",
+    },
+      h("div", { class: "p-pl-wf-barrier-left" },
+        h("span", { class: "p-pl-wf-diamond", "aria-hidden": "true" }),
+        h("span", { class: "p-pl-wf-barrier-lbl" }, "Synchronizačná bariéra"),
+        h("span", { class: "p-pl-wf-ts" }, wf.barrierPassedText)),
+      h("span", { class: `pill ${wf.barrierPassedAt != null ? "ok" : "warn"}` },
+        wf.barrierPassedAt != null
+          ? `Prešla · ${formatLatencyMs(wf.parallelPrepWallMs)}`
+          : "Nedosiahnutá"));
+
+    let submitNode;
+    if (wf.mode === "dry_run") {
+      submitNode = h("div", {
+        class: "p-pl-wf-submit is-dryrun",
+        "data-waterfall-row": "submit",
+        "data-waterfall-submit-mode": "dry_run",
+      },
+        h("div", { class: "p-pl-wf-submit-main" },
+          ico("shield", { size: 15 }),
+          h("span", "Zastavené 1 mm pred Podať (0 klikov)")),
+        wf.finishedAt != null
+          ? h("span", { class: "p-pl-wf-ts" }, `Koniec ${wf.finishedText}`)
+          : null);
+    } else if (
+      wf.liveSubmit
+      && (wf.liveSubmit.leg1SubmitMs != null
+        || wf.liveSubmit.leg2SubmitMs != null
+        || wf.liveSubmit.leg1ToLeg2GapMs != null)
+    ) {
+      const ls = wf.liveSubmit;
+      const submitParts = [
+        { key: "leg1", label: `Leg 1 (${wf.leg1Bookmaker})`, ms: ls.leg1SubmitMs, cls: "is-sub-leg1" },
+        { key: "gap", label: "Medzera L1→L2", ms: ls.leg1ToLeg2GapMs, cls: "is-sub-gap" },
+        { key: "leg2", label: `Leg 2 (${wf.leg2Bookmaker})`, ms: ls.leg2SubmitMs, cls: "is-sub-leg2" },
+      ];
+      const activeSubmitSegs = submitParts.filter((p) => p.ms != null && p.ms > 0);
+      submitNode = h("div", {
+        class: "p-pl-wf-submit is-live",
+        "data-waterfall-row": "submit",
+        "data-waterfall-submit-mode": "live",
+      },
+        h("div", { class: "p-pl-wf-submit-head" },
+          h("span", { class: "p-pl-wf-submit-title" }, "Sekvenčné podanie (LIVE)"),
+          wf.finishedAt != null
+            ? h("span", { class: "p-pl-wf-ts" }, `Koniec ${wf.finishedText}`)
+            : null),
+        activeSubmitSegs.length
+          ? h("div", { class: "p-pl-wf-track", "aria-hidden": "true" },
+            h("div", { class: "p-pl-wf-bar-wrap", style: { width: "100%" } },
+              ...activeSubmitSegs.map((seg) => h("span", {
+                class: `p-pl-wf-seg ${seg.cls}`,
+                style: { flexGrow: String(seg.ms) },
+                title: `${seg.label}: ${seg.ms} ms`,
+              }))))
+          : null,
+        h("div", { class: "p-pl-wf-submit-chips" },
+          ...submitParts.map((part) => h("span", {
+            class: `p-pl-wf-submit-chip ${part.cls}`,
+            "data-waterfall-submit": part.key,
+          },
+            h("span", { class: `p-pl-wf-swatch ${part.cls}`, "aria-hidden": "true" }),
+            `${part.label}: `,
+            h("strong", formatLatencyMs(part.ms))))));
+    } else {
+      submitNode = h("div", {
+        class: "p-pl-wf-submit is-aborted",
+        "data-waterfall-row": "submit",
+        "data-waterfall-submit-mode": "live_no_submit",
+      },
+        h("div", { class: "p-pl-wf-submit-main" },
+          ico("warn", { size: 15 }),
+          h("span", "Podanie neprebehlo (zastavené pred podaním · 0 klikov)")),
+        wf.finishedAt != null
+          ? h("span", { class: "p-pl-wf-ts" }, `Koniec ${wf.finishedText}`)
+          : null);
+    }
+
+    return h("section", {
+      class: "p-pl-wf",
+      "data-pilot-waterfall": "ready",
+      "data-waterfall-mode": wf.mode,
+      "data-waterfall-browser-mode": wf.browserMode,
+      "aria-label": "Časový vodopád latencie",
+    },
+      h("div", { class: "p-pl-wf-head" },
+        h("h4", { class: "p-pl-wf-title" }, "Časový vodopád latencie"),
+        h("div", { class: "p-pl-wf-badges" },
+          h("span", {
+            class: `pill ${wf.browserModeMeta.tone}`,
+            "data-waterfall-badge": "browser-mode",
+          }, wf.browserModeMeta.labelSk),
+          resourceParts.length
+            ? h("span", {
+              class: "p-pl-wf-res-pill",
+              "data-waterfall-badge": "resources",
+            }, resourceParts.join(" · "))
+            : null)),
+      h("div", { class: "p-pl-wf-kpis" },
+        h("div", { class: "p-pl-wf-kpi", "data-waterfall-kpi": "detected-to-ready" },
+          h("span", { class: "p-pl-wf-kpi-lbl" }, "Spojenie → Pripravené"),
+          h("strong", { class: "p-pl-wf-kpi-val is-primary" }, formatLatencyMs(wf.detectedToReadyMs, { withSeconds: true }))),
+        h("div", { class: "p-pl-wf-kpi", "data-waterfall-kpi": "oldest-odds-to-ready" },
+          h("span", { class: "p-pl-wf-kpi-lbl" }, "Najstarší kurz → Pripravené"),
+          h("strong", { class: "p-pl-wf-kpi-val" }, formatLatencyMs(wf.oldestOddsToReadyMs, { withSeconds: true }))),
+        h("div", { class: "p-pl-wf-kpi", "data-waterfall-kpi": "parallel-prep-wall" },
+          h("span", { class: "p-pl-wf-kpi-lbl" }, "Paralelná príprava"),
+          h("strong", { class: "p-pl-wf-kpi-val" }, formatLatencyMs(wf.parallelPrepWallMs, { withSeconds: true })))),
+      h("div", { class: "p-pl-wf-milestones" },
+        renderMilestoneRow({
+          rowKey: "leg1-odds",
+          label: `1. kurz (${wf.leg1Bookmaker})`,
+          tsText: wf.leg1OddsObservedText,
+          durationText: wf.leg1AgeAtDetectionMs != null
+            ? `vek pri spojení ${formatLatencyMs(wf.leg1AgeAtDetectionMs)}`
+            : "–",
+          barPct: ageWidthPct(wf.leg1AgeAtDetectionMs),
+          barCls: "is-odds",
+        }),
+        renderMilestoneRow({
+          rowKey: "leg2-odds",
+          label: `2. kurz (${wf.leg2Bookmaker})`,
+          tsText: wf.leg2OddsObservedText,
+          durationText: wf.leg2AgeAtDetectionMs != null
+            ? `vek pri spojení ${formatLatencyMs(wf.leg2AgeAtDetectionMs)}`
+            : "–",
+          barPct: ageWidthPct(wf.leg2AgeAtDetectionMs),
+          barCls: "is-odds",
+        }),
+        renderMilestoneRow({
+          rowKey: "dispatch",
+          label: "ArbSearch spojenie → Odoslané brokeru",
+          tsText: dispatchTsText,
+          durationText: formatLatencyMs(wf.dispatchToBrokerMs),
+          barPct: null,
+        })),
+      legsBlock,
+      h("div", { class: "p-pl-wf-tail" },
+        barrierRow,
+        submitNode));
+  }
+
   function renderDetailModalNode({ animate = true } = {}) {
     if (!detailModal) return null;
     const dm = detailModal;
@@ -2169,6 +2791,7 @@ export function createPilotController({
             : dm.error
               ? h("div", { class: "banner bad", role: "alert" }, ico("warn", { size: 16 }), h("span", dm.error))
               : [
+                renderLatencyWaterfall(dm.waterfall),
                 dm.steps.length
                   ? h("div", { class: "p-pl-timeline", "data-pilot-timeline": "true" },
                     ...dm.steps.map((st) => h("article", {
@@ -2567,6 +3190,22 @@ export function createPilotController({
         h("span", { class: "p-pl-last-skip-time" }, st.lastSkip.skippedAtText))
       : null;
 
+    const warmPoolDisp = deriveWarmPoolDisplay(st.warmPool);
+    const warmPoolToneCls = warmPoolDisp.tone === "ok"
+      ? "is-warm-ok"
+      : warmPoolDisp.tone === "warn"
+        ? "is-warm-warn"
+        : warmPoolDisp.tone === "bad"
+          ? "is-warm-bad"
+          : "is-muted";
+    const warmPoolDotCls = warmPoolDisp.tone === "ok"
+      ? "ok"
+      : warmPoolDisp.tone === "warn"
+        ? "warn"
+        : warmPoolDisp.tone === "bad"
+          ? "bad"
+          : "";
+
     const controlStrip = h("div", { class: "p-pl-control-strip" },
       h("div", { class: "p-pl-switch-row" },
         h("div", { class: "p-pl-live-control" },
@@ -2615,7 +3254,20 @@ export function createPilotController({
           h("span", {
             class: "p-pl-metric-pill",
             "data-pilot-metric": "max-stake",
-          }, "Max vklad: ", h("strong", `${maxStakeStr} €`))),
+          }, "Max vklad: ", h("strong", `${maxStakeStr} €`)),
+          h("span", {
+            class: `p-pl-metric-pill p-pl-warm-pill ${warmPoolToneCls} ${warmPoolDisp.state === "warming" ? "is-warming" : ""}`.trim(),
+            "data-pilot-metric": "warm-pool",
+            "data-warm-pool-state": warmPoolDisp.state,
+            "data-warm-pool-tone": warmPoolDisp.tone,
+            title: warmPoolDisp.tooltip,
+          },
+            h("span", { class: `dot ${warmPoolDotCls}`.trim(), "aria-hidden": "true" }),
+            h("span", `${warmPoolDisp.labelPrefix} `),
+            h("strong", warmPoolDisp.labelValue),
+            warmPoolDisp.ramText
+              ? h("span", { class: "p-pl-warm-ram", "data-warm-pool-ram": "true" }, warmPoolDisp.ramText)
+              : null)),
         h("div", { class: "p-pl-unverified-wrap" },
           h("label", { class: "p-pl-check-label", title: unverifiedTooltipText },
             unverifiedCheckbox,
@@ -2738,6 +3390,9 @@ export function createPilotController({
                   a.startedAtText,
                   a.stepCount != null ? `${a.stepCount} krokov` : "",
                   a.screenshotCount ? `${a.screenshotCount} snímok` : "",
+                  a.waterfall?.detectedToReadyMs != null
+                    ? `${formatLatencyMs(a.waterfall.detectedToReadyMs)} · ${a.waterfall.browserModeMeta.shortSk}`
+                    : "",
                 ].filter(Boolean).join(" · "))),
               h("div", { class: "p-pl-audit-badges" },
                 h("span", { class: `pill ${a.dryRun ? "info" : "ok"}` }, a.dryRun ? "DRY-RUN" : "LIVE"),
