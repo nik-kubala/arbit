@@ -172,8 +172,8 @@ def _held_markets(groups: Any, markets: Mapping[str, tuple[float, Any]]) -> set[
     return held
 
 
-def _withdraw_inactive(current: Market, delayed: Market) -> Market:
-    """Rovnaký kľúč ešte nedokazuje šablónu ani pôvodný text čiary. Nikdy nepreberaj ceny ani časy."""
+def _withdraw_disproved(current: Market, delayed: Market) -> Market:
+    """Za novším listom smie presne identický výber vyvrátiť cenu, nie ju potvrdiť či nahradiť."""
     if (current.status != "open" or current.type_id != delayed.type_id
             or current.extra["native_market_id"] is None
             or current.extra["native_market_id"] != delayed.extra["native_market_id"]
@@ -182,16 +182,24 @@ def _withdraw_inactive(current: Market, delayed: Market) -> Market:
     if delayed.extra.get("conflicting_instances"):
         # Inštancie sa nezhodujú: rovnako ako v mapping neponúkaj cenu, netvrď uzavretie.
         return replace(current, selections=tuple(replace(s, price=None) if s.offered else s for s in current.selections))
-    inactive = {s.id for s in delayed.selections
-                if s.status == "suspended" and not s.extra.get("missing_native_id")}
-    if not inactive:
-        return current
-    selections = tuple(
-        replace(s, status="suspended", extra={**s.extra, "native_active": False})
-        if s.offered and s.id in inactive and not s.extra.get("missing_native_id") else s
-        for s in current.selections
-    )
-    return current if selections == current.selections else replace(current, selections=selections)
+    observed = {s.id: s for s in delayed.selections if not s.extra.get("missing_native_id")}
+    selections = None
+    for i, s in enumerate(current.selections):
+        if s.status != "open" or s.extra.get("missing_native_id"):
+            continue
+        seen = observed.get(s.id)
+        if seen is None:
+            continue
+        if seen.status == "suspended":
+            withdrawn = replace(s, status="suspended", extra={**s.extra, "native_active": False})
+        elif s.offered and seen.offered and s.price != seen.price:
+            withdrawn = replace(s, price=None)
+        else:
+            continue
+        if selections is None:
+            selections = list(current.selections)
+        selections[i] = withdrawn
+    return current if selections is None else replace(current, selections=tuple(selections))
 
 
 class CaptureSource:
@@ -453,7 +461,7 @@ class CaptureSource:
                         continue
                     # Aj pri replayi T0 vychádzame z uložených výberov, nie zo starej odpovede.
                     market_order, current = old
-                    m = _withdraw_inactive(current, m)
+                    m = _withdraw_disproved(current, m)
                     if m is current and market_order != order:
                         continue
             entry.fixture = None
