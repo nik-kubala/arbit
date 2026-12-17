@@ -70,7 +70,7 @@ NIKE_MY_TICKETS_FILTER_TABS = MappingProxyType(
 )
 
 _NIKE_STORNO_LABEL_RE = re.compile(r"storno(?: tiketu|va[tť](?: tiket)?)?|zru[sš]i[tť] tiket", re.IGNORECASE)
-_COOKIE_DENY = '#cookie-veil.cookie-veil > .cookie-box > button.uc-deny-button[type="button"]'
+_COOKIE_DENY = '#cookie-veil.cookie-veil > .cookie-box > button.uc-deny-button[type="button"]:not([form]):not(form *)'
 _PREMATCH = '[data-game-state="PREMATCH"]'
 
 NIKE_SELECTOR_PROVENANCE = MappingProxyType(
@@ -294,26 +294,12 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
         return super()._detect_2fa_challenge(body_low)
 
     def _prepare_click_target(self, el: BrowserElement) -> tuple[Optional[tuple[int, int]], Optional[str]]:
-        xy, error = super()._prepare_click_target(el)
-        if error or callable(getattr(el, "assert_hit_target", None)):
-            return xy, error
-        # R24 lacks the shared guard. Never dispatch raw CDP coordinates on that driver.
-        if isinstance(el, ActiveCdpElement):
+        if isinstance(el, (ActiveCdpElement, PlaywrightElement)) and not callable(getattr(el, "assert_hit_target", None)):
             return None, "hit_target_unverifiable"
-        if isinstance(el, PlaywrightElement):
-            try:
-                hit = el._locator.evaluate("""el => {
-                    const r = el.getBoundingClientRect();
-                    const top = document.elementFromPoint(r.left+r.width/2, r.top+r.height/2);
-                    return el.isConnected && getComputedStyle(el).pointerEvents !== 'none' && !!top && el.contains(top);
-                }""", timeout=500)
-            except Exception:
-                return None, "hit_target_unverifiable"
-            if not hit:
-                return None, "hit_target_blocked"
-        return xy, None
+        return super()._prepare_click_target(el)
 
     _opening_match = False
+    _pick_evidence = None
 
     def prepare_leg(self, *args, **kwargs):
         self._opening_match = True
@@ -321,6 +307,7 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
             return super().prepare_leg(*args, **kwargs)
         finally:
             self._opening_match = False
+            self._pick_evidence = None
 
     def check_session_health(self, **kwargs):
         health = super().check_session_health(**kwargs)
@@ -331,10 +318,9 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
         if not banners:
             return health
         buttons = [el for el in self._driver.query_all(_COOKIE_DENY) if el.is_visible()]
-        before = self._safe_screenshot() if kwargs.get("audit") is not None else None
-        xy = None
+        before = xy = None
         if len(banners) == len(buttons) == 1:
-            xy = self._click_refusal(buttons[0])
+            before, xy = self._click_refusal(buttons[0], audit=kwargs.get("audit") is not None)
         seq = self._record_audit(audit=kwargs.get("audit"), leg=kwargs.get("leg"), state="COOKIE_OVERLAY",
                                  action="open_match", selector=_COOKIE_DENY, click_xy=xy,
                                  before_screenshot=before, mark_click=bool(xy),
@@ -348,37 +334,25 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
                        needs_attention=True, attention_reason="cookie_blocked", detail="cookie_blocked",
                        anomaly_code=AnomalyCode.DOM_SELECTOR_MISSING, audit_step_seq=seq)
 
-    def _click_refusal(self, button):
-        pin = None
-        errors = (BrowserDriverError, TimeoutError)
-        if isinstance(button, PlaywrightElement):
-            from playwright.sync_api import Error
-            errors += (Error,)
+    def _click_refusal(self, button, *, audit):
+        if not isinstance(button, (PlaywrightElement, ActiveCdpElement)):
+            return None, None
+        before = None
         try:
-            if isinstance(button, PlaywrightElement):
-                pin = button._locator.element_handle(timeout=500)
-                if pin is None or self._prepare_click_target(button)[0] is None:
-                    return None
-                pin.hover(timeout=500)
-            if (_norm_text(button.inner_text()) != "Len nevyhnutné"
+            # The driver binds its proof to this wrapper, including across the audit screenshot.
+            xy, error = self._prepare_click_target(button)
+            if (error or xy is None or _norm_text(button.inner_text()) != "Len nevyhnutné"
                     or _norm_text(button.get_attribute("aria-label")) not in ("", "Len nevyhnutné")
                     or _is_unsafe_control(button)):
-                return None
-            xy, error = self._prepare_click_target(button)
-            if error or xy is None:
-                return None
-            if pin is not None:
-                if not button._locator.evaluate("(el, pin) => el === pin && !el.form", pin, timeout=500):
-                    return None
-                pin.click(timeout=500)
-            else:
-                button.click(timeout_ms=500)
-            return xy
-        except errors:
-            return None
-        finally:
-            if pin is not None:
-                pin.dispose()
+                return None, None
+            if audit:
+                before = self._safe_screenshot()
+                if not before:
+                    return None, None
+            button.click(timeout_ms=500)
+            return before, xy
+        except (BrowserDriverError, TimeoutError):
+            return before, None
 
     def _read_logged_in_and_balance(self) -> tuple[bool, Optional[int], Optional[str], Optional[str]]:
         """Verify POSITIVE NikeSK logged-in evidence, scoping through ``NIKE_HEADER_CONTAINER`` first."""
@@ -476,28 +450,23 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
         market_id: Optional[str] = None,
         event_name: Optional[str] = None,
     ) -> tuple[Optional[str], list[BrowserElement]]:
-        del event_name
-        if selection_id is not None and not selection_id.strip():
+        if not all(isinstance(value, str) and re.fullmatch(r"[0-9]+", value)
+                   for value in (market_id, selection_id)):
             return None, []
         target_mkt, target_sel = _norm_ci(market), _norm_ci(selection)
+        if not target_mkt or not target_sel:
+            return None, []
         row_selector = _PREMATCH
-        if market_id and isinstance(self._driver, (PlaywrightPageDriver, ActiveCdpPageDriver)):
-            if not re.fullmatch(r"[0-9]+", market_id):
-                return None, []
+        if isinstance(self._driver, (PlaywrightPageDriver, ActiveCdpPageDriver)):
             # Filter in Chromium, not one CDP round trip per attribute of every market.
             row_selector += f'[title$="Bet ID: {market_id}"]'
         matched: list[BrowserElement] = []
         seen_nodes: set[Any] = set()
         for row in self._driver.query_all(row_selector):
             title = _norm_text(row.get_attribute("title"))
-            if market_id:
-                if title.rsplit("|", 1)[-1].strip() != f"Bet ID: {market_id}":
-                    continue
-            elif not target_mkt or not (
-                _norm_ci(title).startswith(f"{target_mkt} | ")
-                or _norm_ci(row.get_attribute("data-market") or row.get_attribute("data-market-name")) == target_mkt
-                or _norm_ci(_first_element_text(row, self._selectors.market_heading_subselectors)) == target_mkt
-            ):
+            parts = title.split("|")
+            if (title.casefold().count("bet id:") != 1 or parts[-1].strip() != f"Bet ID: {market_id}"
+                    or (len(parts) > 1 and _norm_ci(parts[0]) != target_mkt)):
                 continue
             if not row.is_visible():
                 continue
@@ -510,34 +479,80 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
                     continue
                 if not box.is_visible():
                     continue
-                sid = box.get_attribute("data-selection-id") or box.get_attribute("data-id")
-                if selection_id and sid and sid.strip() != selection_id.strip():
+                ids = box.get_attribute("data-selection-id"), box.get_attribute("data-id")
+                if any(value is not None and value != selection_id for value in ids):
                     continue
-                label = _first_element_text(box, self._selectors.selection_label_subselectors)
-                if label:
-                    if _norm_ci(label) != target_sel:
-                        continue
-                elif not (selection_id and sid):
+                if _norm_ci(_first_element_text(box, self._selectors.selection_label_subselectors)) != target_sel:
                     continue
                 if not _is_unsafe_control(box):
+                    self._pick_evidence = box, row, title, ids
                     matched.append(box)
                     if key is not None:
                         seen_nodes.add(key)
         return row_selector, matched
 
+    def _pick_matches_request(self, el, *, market, selection, market_id, selection_id, event_name):
+        if not self._pick_evidence:
+            return False
+        box, row, title, ids = self._pick_evidence
+        try:
+            if (el is not box or not row.is_visible() or not box.is_visible()
+                    or row.get_attribute("data-game-state") != "PREMATCH"
+                    or _norm_text(row.get_attribute("title")) != title
+                    or row.query_all('[data-game-state], [title*="Bet ID:"]')):
+                return False
+            # Playwright's locator is row-scoped. CDP keeps the node even if it moves.
+            if isinstance(box, ActiveCdpElement) and not any(
+                child._node_id == box._node_id for child in row.query_all('[data-atid="n1-bet-box"]')
+            ):
+                return False
+            return (super()._pick_matches_request(
+                        el, market=market, selection=selection, market_id=market_id,
+                        selection_id=selection_id, event_name=event_name)
+                    and (box.get_attribute("data-selection-id"), box.get_attribute("data-id")) == ids
+                    and _norm_ci(_first_element_text(box, self._selectors.selection_label_subselectors))
+                    == _norm_ci(selection))
+        except BrowserDriverError:
+            # This hook runs only before dispatch; never reclassify a failed click.
+            return False
+
+    def _leg_labels_match(self, leg_info, *, market, selection, event_name):
+        event, label = _norm_ci(leg_info["match_text"]), _norm_ci(leg_info["selection_text"])
+        header, tip = _norm_ci(market), _norm_ci(selection)
+        if not event or not label or not header or not tip:
+            return False
+        headers = [header]
+        if event_name:
+            requested = _norm_ci(event_name)
+            teams = re.split(r" (?:-|–|—|vs\.?) ", requested)
+            if len(teams) == 2 and all(teams):
+                home, away = teams
+                if event not in {home + sep + away for sep in (" - ", " – ", " — ", " vs ", " vs. ", "vs")}:
+                    return False
+                if header == f"{home} - {away} počet gólov":
+                    headers.append("počet gólov v zápase")
+            elif event != requested:
+                return False
+        return label == tip or any(label in (h + tip, h + " " + tip) for h in headers)
+
     def _read_betslip_leg_info(self, leg_el: BrowserElement) -> dict[str, Any]:
         info = super()._read_betslip_leg_info(leg_el)
-        lines = [ln.strip() for ln in leg_el.inner_text().splitlines() if ln.strip()]
+        lines = [ln.strip() for ln in info["raw_text"].splitlines() if ln.strip()]
         if info["live_odds"] is None and lines:
             info["live_odds"] = _extract_odds_from_text("\n".join(lines))
         if not info["match_text"] and lines:
             info["match_text"] = lines[0]
         if not info["selection_text"] and len(lines) >= 2:
             info["selection_text"] = lines[1]
-        if not info["selection_id"]:
-            raw_id = leg_el.get_attribute("id") or ""
-            if raw_id.startswith("te-pick-simple-"):
-                info["selection_id"] = raw_id
+        native = re.fullmatch(r"te-pick-simple-([0-9]+)-([0-9]+)", leg_el.get_attribute("id") or "")
+        if not native:
+            info["suspended"] = True
+            return info
+        bet, tip = native.groups()
+        if (info["selection_id"] not in (None, tip) or info.get("market_id") not in (None, bet)
+                or info.get("identity_conflict")):
+            info["suspended"] = True
+        info.update(market_id=bet, selection_id=tip)
         return info
 
     def _read_candidate_odds(self, el: BrowserElement) -> Optional[Any]:

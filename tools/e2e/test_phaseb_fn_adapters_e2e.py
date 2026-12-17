@@ -606,6 +606,45 @@ class PhaseBFNAdaptersE2ETest(unittest.TestCase):
                 self.assertEqual(srv.submit_hits, 0, f"{book} MUST NOT click submit after odds drop")
                 self.assertEqual(self._dom_submit_clicks(page), 0)
 
+    def test_changed_slip_identity_at_same_odds_never_submits(self) -> None:
+        for book in ("FortunaSK", "NikeSK"):
+            with self.subTest(bookmaker=book):
+                page = self._new_page()
+                adapter = get_execution_adapter(book, page, pilot_guard=self._armed_guard(), poll_interval_s=0.05)
+                url, _, _ = self._book_urls(book)
+                prep = adapter.prepare_leg(url, stake_eur=10, min_acceptable_odds=Decimal("2.05"),
+                                           **self._book_target(book))
+                self.assertTrue(prep.ready, prep)
+                if book == "NikeSK":
+                    leg = page.locator('[data-atid="ts-pick-view"]')
+                    self.assertEqual(leg.get_attribute("id"), "te-pick-simple-678-49")
+                    leg.evaluate("el => el.id = 'te-pick-simple-678-50'")
+                else:
+                    leg = page.locator('[data-test="betslip-leg"]')
+                    icon = leg.locator(".betslip-leg__close > svg")
+                    self._assert_no_page_errors_or_dom_markers(page)
+                    icon.evaluate("svg => document.body.append(svg.cloneNode(true))")
+                    self.assertEqual(len(check_page_dom_unmutated_for_markers(page)), 1)
+                    page.locator("body > svg").evaluate("svg => svg.remove()")
+                    icon.evaluate("svg => svg.setAttribute('fill', 'red')")
+                    self.assertEqual(len(check_page_dom_unmutated_for_markers(page)), 1)
+                    icon.evaluate("svg => svg.removeAttribute('fill')")
+                    leg.locator('[data-test="betslip-leg-selection"]').evaluate(
+                        "el => el.textContent = '1. polčas : Slovan Bratislava'"
+                    )
+                result = adapter.submit_leg(prep, dry_run=False)
+                self.assertEqual(result.status, AdapterSubmitStatus.ABORTED)
+                self.assertEqual(result.observed_odds, Decimal("2.15"))
+                self.assertEqual(self.cluster.server(book).submit_hits, 0)
+                self.assertEqual(self._dom_submit_clicks(page), 0)
+                page.evaluate("document.addEventListener('click', e => window.lastTarget = e.target.localName, true)")
+                self.assertTrue(adapter.clear_betslip())
+                self.assertEqual(page.evaluate("window.lastTarget"), "use" if book == "FortunaSK" else "button")
+                self.assertEqual(leg.count(), 0)
+                self.assertEqual(page.locator("#betslip-count-badge").inner_text(), "0")
+                self.assertTrue(page.locator("#betslip-empty-box").is_visible())
+                self._assert_no_page_errors_or_dom_markers(page)
+
     # ------------------------------------------------------------------
     # 4. Max-stake cap banner below requested stake & non-whole-euro stake
     # ------------------------------------------------------------------

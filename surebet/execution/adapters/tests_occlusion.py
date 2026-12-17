@@ -37,8 +37,10 @@ from surebet.execution.adapters.tests_adapters import (
     FakeElement,
     _build_fortuna_match_driver,
     _build_storno_driver,
+    _find_chrome,
 )
 from surebet.execution.audit import AuditRecorder, read_attempt
+from surebet.execution.pilot_audit import PilotAuditStore
 
 MATCH_URL = "https://www.ifortuna.sk/stavkovanie/futbal/slovan-trnav"
 
@@ -49,9 +51,9 @@ def _occluded_error(*, reason: str = "occluded") -> ElementClickInterceptedError
         reason=reason,
         cx=100,
         cy=50,
-        occluder={"tag": "div", "class": ["promo-overlay"], "role": "dialog"},
-        portal={"selector": '[data-test="promo-modal"]'},
-        close={"tag": "button", "class": ["promo-close"]},
+        occluder={"tag": "div", "class_tokens": ["bonus-popup-toast", "profile-987"]},
+        portal={"present": True, "host_tag": "div", "host_class_tokens": ["bonus-manager-popup-root"]},
+        close={"present": True, "tag": "button", "class_tokens": ["promo-close"]},
     )
 
 
@@ -84,6 +86,64 @@ def _prepare(adapter: FortunaSKAdapter) -> Any:
 
 
 class TestHitTargetObstruction(unittest.TestCase):
+    def test_only_known_marker_tokens_survive_malformed_detail(self) -> None:
+        drv, _ = _build_fortuna_match_driver(odds="2.15")
+        adapter = FortunaSKAdapter(drv)
+        long = "modal-" + "x" * 10000
+        exc = ElementClickInterceptedError(
+            "private page text", reason=long, cx=True, cy=10**100,
+            occluder={"tag": "account-123", "id": "private", "data_test": "private", "role": "private",
+                      "class_tokens": [long, "modal", "modal", {}, "overlay-123", "backdrop"]},
+            portal={"present": False, "selector": "#private", "host_class_tokens": "modal"},
+            close={"present": "false", "tag": long, "value": "private", "classes": ["private"]},
+        )
+        meta = adapter._occlusion_meta(selector=None, exc=exc)
+        self.assertEqual(meta["occluder"], {"classes": ["modal", "backdrop"]})
+        self.assertEqual(meta["portal"], {"present": False})
+        self.assertNotIn("close", meta)
+        self.assertNotIn("private", str(meta))
+        self.assertNotIn("modal-", str(meta))
+        self.assertNotIn("cx", meta)
+        self.assertNotIn("cy", meta)
+
+    def test_hover_timeout_evidence_never_certifies_an_interception(self) -> None:
+        drv, _ = _build_fortuna_match_driver(odds="2.15")
+        adapter = FortunaSKAdapter(drv)
+        for detail in (None, {}, {"reason": "occluded"}, {"reason": "no-hit", "occluder": {"tag": "div"}},
+                       {"reason": "occluded", "occluder": {"id": "private"}}, _occluded_error().detail):
+            exc = BrowserDriverError("hover timeout")
+            if detail is not None:
+                exc.detail = detail
+            outcome, meta, reason = adapter._input_failure(exc, selector=None)
+            self.assertEqual((outcome, reason), ("input_driver_error", "input_driver_error:hover timeout"))
+            if detail and "portal" in detail:
+                self.assertEqual((meta["hit_target"], meta["hit_reason"]), ("unverified", "occluded"))
+                self.assertEqual(meta["occluder"], {"tag": "div", "classes": ["bonus-popup-toast"]})
+                self.assertEqual(meta["portal"]["host_classes"], ["bonus-manager-popup-root"])
+                self.assertEqual(meta["close"]["classes"], ["promo-close"])
+            else:
+                self.assertEqual(meta, {"input_error": "hover timeout", "selector": None})
+
+    def test_pilot_audit_retains_late_promo_without_retry(self) -> None:
+        drv, _ = _build_fortuna_match_driver(odds="2.15", stale_leg=True)
+        clear = drv.elements['[data-test="betslip-clear"]'][0]
+        exc = _occluded_error()
+        exc.close = {"present": False}
+        clear.click = Mock(side_effect=exc)
+        with tempfile.TemporaryDirectory() as tmp:
+            store = PilotAuditStore(Path(tmp) / "audit")
+            with store.start_attempt() as audit:
+                self.assertFalse(FortunaSKAdapter(drv).clear_betslip(audit=audit, leg="LEG1"))
+                audit.write_summary({"mode": "DRY_RUN", "status": "ABORTED"})
+            clear.click.assert_called_once()
+            steps = store.read_attempt(audit.attempt_id)["timeline"]
+            self.assertEqual([s["outcome"] for s in steps], ["clear_incomplete"])
+            meta = steps[0]["meta"]
+            self.assertEqual(meta["occluder"], {"tag": "div", "classes": ["bonus-popup-toast"]})
+            self.assertEqual(meta["portal"], {"present": True, "host_tag": "div",
+                                              "host_classes": ["bonus-manager-popup-root"]})
+            self.assertEqual(meta["close"], {"present": False})
+
     def test_submit_readiness_obstruction_is_audited_on_prepare_and_recheck(self) -> None:
         for phase in ("PREPARE", "RECHECK"):
             with self.subTest(phase=phase), tempfile.TemporaryDirectory() as tmp:
@@ -199,8 +259,8 @@ class TestHitTargetObstruction(unittest.TestCase):
                 self.assertEqual(meta["hit_target"], "blocked")
                 self.assertEqual(meta["hit_reason"], "occluded")
                 self.assertEqual(meta["occluder"]["tag"], "div")
-                self.assertEqual(meta["portal"]["selector"], '[data-test="promo-modal"]')
-                self.assertEqual(meta["close"]["tag"], "button")
+                self.assertEqual(meta["portal"]["host_classes"], ["bonus-manager-popup-root"])
+                self.assertEqual(meta["close"], {"present": True, "tag": "button", "classes": ["promo-close"]})
                 self.assertEqual((meta["cx"], meta["cy"]), (100, 50))
 
     def test_blocked_fill_never_writes_and_is_audited(self) -> None:
@@ -305,6 +365,123 @@ class TestHitTargetObstruction(unittest.TestCase):
         res = adapter.submit_leg(prep, dry_run=True, leg="LEG1")
         self.assertEqual(res.status, AdapterSubmitStatus.DRY_RUN_HALT)
         self.assertEqual(state["submit_clicks"], 0)
+
+
+@unittest.skipUnless(_find_chrome(), "no chromium binary on this host")
+class TestProofLifetime(unittest.TestCase):
+    def test_terminal_proofs_on_one_document(self) -> None:
+        from playwright.sync_api import Error, sync_playwright
+        from surebet.execution.adapters.base import BaseBrowserExecutionAdapter
+        from surebet.execution.adapters.driver import ActiveCdpPageDriver, PlaywrightElement
+
+        pw = self.enterContext(sync_playwright())
+        browser = pw.chromium.launch(executable_path=_find_chrome(), args=["--disable-background-networking"])
+        self.addCleanup(browser.close)
+        page = browser.new_page(offline=True, service_workers="block")
+        # A zero-offset frame exercises both the owner and child proofs without a coordinate shim.
+        page.set_content("""<body style="margin:0"><iframe style="border:0"
+            srcdoc="<button type=button>Target</button>"></iframe>
+            <button type=button>Target</button></body>""")
+        child = page.frames[1]
+        for frame in (page.main_frame, child):
+            frame.evaluate("""() => {
+                window.presses = 0;
+                for (const name of ['pointerdown', 'click']) addEventListener(name, () => presses++, true);
+            }""")
+        session = page.context.new_cdp_session(page)
+
+        class Client:
+            def send(self, method, params, **kwargs):
+                return session.send(method, params)
+
+        cdp = ActiveCdpPageDriver(Client(), session_id="offline")
+
+        def probe(proof):
+            if isinstance(proof, str):
+                return session.send("Runtime.callFunctionOn", {
+                    "objectId": proof, "functionDeclaration": "function(){return true}", "returnByValue": True,
+                })["result"]["value"]
+            return proof.evaluate("() => true")
+
+        def target(after_hit=None):
+            el = PlaywrightElement(child.locator("button")) if framed else cdp.query_all("button")[0]
+            hit = el.assert_hit_target
+            saved = []
+
+            def capture():
+                hit()
+                if not saved:
+                    saved.extend(el._proof if framed else [el._proof])
+                    self.assertEqual(len(saved), 2 if framed else 1)
+                    for proof in saved:
+                        self.assertTrue(probe(proof))
+                    if after_hit:
+                        after_hit()
+
+            el.assert_hit_target = capture
+            return el, saved
+
+        def released(el, saved):
+            self.assertTrue(saved)
+            self.assertFalse(el._proof)
+            for proof in saved:
+                with self.assertRaisesRegex(Error, r"(?i)disposed|has been closed|could not find object|object not found"):
+                    probe(proof)
+            self.assertEqual(child.locator("button").inner_text(), "Target")
+            self.assertEqual(page.locator("button").inner_text(), "Target")
+
+        for framed in (True, False):
+            with self.subTest(backend="pw" if framed else "cdp"):
+                drv, _ = _build_fortuna_match_driver()
+                adapter = FortunaSKAdapter(drv)
+                adapter._locate_submit_button = lambda: ("button", button, None)
+                button, refs = target()
+                prep = _prepare(adapter)
+                self.assertTrue(prep.ready, prep.reason)
+                released(button, refs)
+
+                for _ in range(20):
+                    button, refs = target()
+                    self.assertTrue(adapter.recheck_prepared_leg(prep).ready)
+                    released(button, refs)
+                    button, refs = target()
+                    self.assertEqual(adapter.submit_leg(prep, dry_run=True).status, AdapterSubmitStatus.DRY_RUN_HALT)
+                    released(button, refs)
+
+                button, refs = target(lambda: setattr(button, "bounding_box", lambda: None))
+                self.assertFalse(adapter.recheck_prepared_leg(prep).ready)
+                released(button, refs)
+
+                # Two nested calls: the innermost raises after acquiring its proof.
+                # The outer proof must remain usable across both inner exits.
+                clean, _ = _build_fortuna_match_driver(stale_leg=True)
+                inner, inner_refs = target(Mock(side_effect=RuntimeError("interrupted after hit")))
+                clean.elements['[data-test="betslip-clear"]'] = [inner]
+
+                def interrupt():
+                    with self.assertRaisesRegex(RuntimeError, "interrupted after hit"):
+                        BaseBrowserExecutionAdapter.clear_betslip(FortunaSKAdapter(clean))
+                    released(inner, inner_refs)
+                    self.assertTrue(all(map(probe, middle_refs)))
+
+                def nested():
+                    result = FortunaSKAdapter(cancel).cancel_leg_online(
+                        "FT-9001", accepted_at=1000, now_ts=1050, expected_stake_eur=5, dry_run=True)
+                    self.assertEqual(result.status, StornoStatus.DRY_RUN_HALT, result.reason)
+                    released(middle, middle_refs)
+                    self.assertTrue(all(map(probe, refs)))
+
+                cancel, _ = _build_storno_driver()
+                row = cancel.elements['[data-test="open-ticket-row"]'][-1]
+                middle, middle_refs = target(interrupt)
+                row.children['[data-test="storno-button"]'] = [middle]
+                button, refs = target(nested)
+                self.assertTrue(adapter.recheck_prepared_leg(prep).ready)
+                released(button, refs)
+                button, refs = target()
+                self.assertEqual(adapter.submit_leg(prep, dry_run=True).status, AdapterSubmitStatus.DRY_RUN_HALT)
+                released(button, refs)
+                self.assertEqual([frame.evaluate("presses") for frame in (page.main_frame, child)], [0, 0])
 
 
 def _raise_occluded() -> None:

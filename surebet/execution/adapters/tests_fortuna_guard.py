@@ -5,12 +5,193 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from ..audit import AuditRecorder, VALID_AUDIT_ACTIONS, read_attempt
+from ..pilot_audit import PilotAuditStore
 from .driver import ActiveCdpElement, ActiveCdpPageDriver, BrowserDriverError, NavigationResponse, PlaywrightElement
-from .fortuna import FortunaSKAdapter
-from .tests_adapters import FakeDriver, FakeElement
+from .fortuna import FortunaSKAdapter, _leg_labels
+from .tests_adapters import FakeDriver, FakeElement, _build_fortuna_match_driver
 
 REMOVE = '[data-test="betslip-leg-remove-button"]'
 LEG = '[data-test="betslip-leg"]'
+
+
+class FortunaKickoffTests(unittest.TestCase):
+    body = 'Alfa - Beta\nVýsledok : Alfa\n2.15\nŠport / Liga'
+
+    def test_slovak_calendar_header_is_not_part_of_event(self):
+        for header in ('Št 29. 02. 2024 23:59', 'po 01. 01. 2024 00:00', 'dnes 09:00', 'zajtra 9:00'):
+            with self.subTest(header=header):
+                self.assertEqual(_leg_labels(header + '\n' + self.body), ('Alfa - Beta', 'Výsledok', 'Alfa'))
+
+    def test_invalid_calendar_and_ambiguous_layout_are_not_evidence(self):
+        header = 'Št 29. 02. 2024 23:59\n'
+        for invalid in ('xx 29. 02. 2024 23:59', 'pi 29. 02. 2024 23:59',
+                        'st 29. 02. 2023 23:59', 'Št 29. 02. 2024 24:00',
+                        'Št 29. 02. 2024 09:60', 'Št 29. 2. 2024 09:00', 'dnes 25:99'):
+            with self.subTest(invalid=invalid):
+                self.assertIsNone(_leg_labels(invalid + '\n' + self.body))
+        for raw in (header * 2 + self.body, header.rstrip() + ' ' + self.body,
+                    header + self.body.replace(' - ', ' '), header + self.body.replace(' / ', ' '),
+                    header + self.body.replace(': Alfa', ': Alfa : Beta'),
+                    'dnes 12:00\n' + self.body + '\nNeznámyText', header + self.body + '\nNeznámyText'):
+            with self.subTest(raw=raw):
+                self.assertIsNone(_leg_labels(raw))
+
+
+class FortunaIdentityTests(unittest.TestCase):
+    def prepare(self, driver, adapter):
+        return adapter.prepare_leg(
+            driver.url, 'Zápas', 'Slovan', 5, '2.10', selection_id='ufo:opt:m1-k1-1',
+            market_id='ufo:mkt:m1-k1', event_name='Slovan - Trnava',
+        )
+
+    def test_conflicting_native_evidence_blocks_fast_and_generic_lookup(self):
+        for fast in (True, False):
+            for attrs in (
+                {'data-id': 'ufo:opt:m2-k1-1'},
+                {'data-id': '1'},
+                {'data-id': None},
+                {'data-outcome': '{"id":"ufo:opt:m2-k1-1","marketId":"ufo:mkt:m1-k1"}'},
+                {'data-outcome': '{"id":"ufo:opt:m1-k1-1","marketId":"ufo:mkt:m2-k1"}'},
+                {'data-outcome': '{"id":"wrong","id":"ufo:opt:m1-k1-1"}'},
+                {'data-outcome': '[]'},
+                {'data-outcome': '{"id":null}'},
+                {'data-market-id': 'ufo:mkt:m2-k1'},
+            ):
+                with self.subTest(fast=fast, attrs=attrs):
+                    driver, state = _build_fortuna_match_driver()
+                    if not fast:
+                        del driver.elements['button.odds-button[data-id="ufo:opt:m1-k1-1"]']
+                    state['pick_btn'].attrs.update(attrs)
+                    self.assertFalse(self.prepare(driver, FortunaSKAdapter(driver)).ready)
+                    self.assertEqual(state['selection_clicks'], 0)
+                    self.assertEqual(state['stake_el'].fill_history, [])
+                    self.assertEqual(state['submit_clicks'], 0)
+
+    def test_no_selection_id_never_uses_name_or_price(self):
+        driver, state = _build_fortuna_match_driver()
+        result = FortunaSKAdapter(driver).prepare_leg(driver.url, 'Zápas', 'Slovan', 5, '2.15')
+        self.assertFalse(result.ready)
+        self.assertEqual(state['selection_clicks'], 0)
+
+    def test_data_id_alone_does_not_imply_a_market_id(self):
+        driver, state = _build_fortuna_match_driver()
+        del state['pick_btn'].attrs['data-outcome']
+        result = self.prepare(driver, FortunaSKAdapter(driver))
+        self.assertTrue(result.ready, result.reason)
+        self.assertEqual(state['selection_clicks'], 1)
+        self.assertEqual(state['submit_clicks'], 0)
+
+    def test_after_hit_before_click_rechecks_same_native_outcome(self):
+        driver, state = _build_fortuna_match_driver()
+        button = state['pick_btn']
+
+        def change():
+            button.attrs['data-outcome'] = '{"id":"ufo:opt:m1-k1-1","marketId":"other"}'
+
+        button.assert_hit_target = change
+        self.assertFalse(self.prepare(driver, FortunaSKAdapter(driver)).ready)
+        self.assertEqual(state['selection_clicks'], 0)
+
+    def test_unambiguous_multiline_leg_never_derives_native_ids(self):
+        leg = FakeElement(
+            text='dnes 20:30\nSlovan - Trnava\nZápas : Slovan\n2.15\nFutbal / Liga',
+            attrs={'id': 'decorative'},
+            children={'[data-selection-id]': [FakeElement(attrs={'data-selection-id': 'ufo:opt:m1-k1-1'})]},
+        )
+        adapter = FortunaSKAdapter(FakeDriver())
+        info = adapter._read_betslip_leg_info(leg)
+        self.assertFalse(info['suspended'])
+        self.assertEqual((info['match_text'], info['market_text'], info['selection_text']),
+                         ('Slovan - Trnava', 'Zápas', 'Slovan'))
+        self.assertEqual(info['selection_id'], 'ufo:opt:m1-k1-1')
+        self.assertFalse(info.get('market_id') or info.get('event_id'))
+        leg.children.clear()
+        self.assertFalse(adapter._read_betslip_leg_info(leg)['selection_id'])
+
+    def test_ambiguous_or_contradictory_leg_cannot_fill(self):
+        for text in ('Zápas : Slovan', 'Slovan - Trnava\nSlovan',
+                     'Slovan - Trnava\nZápas : Slovan : 1', 'A - B\nSlovan - Trnava\nZápas : Slovan',
+                     'Slovan - Trnava\nZápas : Trnava', 'Slovan - Trnava\nZápas : Slovan\nIný : Slovan'):
+            with self.subTest(text=text):
+                driver, state = _build_fortuna_match_driver()
+                pick = state['pick_btn'].on_click
+
+                def clicked(el):
+                    pick(el)
+                    state['betslip_wrapper'].children[LEG][0].text = text + '\n2.15'
+
+                state['pick_btn'].on_click = clicked
+                self.assertFalse(self.prepare(driver, FortunaSKAdapter(driver)).ready)
+                self.assertEqual(state['selection_clicks'], 1)
+                self.assertEqual(state['stake_el'].fill_history, [])
+
+    def test_payout_must_still_be_unique_and_exact_after_scroll(self):
+        for stage in ('prepare', 'recheck', 'refill'):
+            for change in ('hidden', 'duplicate', 'conflict', 'unreadable', 'cent', 'extra_amount'):
+                with self.subTest(stage=stage, change=change):
+                    driver, state = _build_fortuna_match_driver()
+                    adapter = FortunaSKAdapter(driver)
+                    if stage != 'prepare':
+                        original = self.prepare(driver, adapter)
+                        self.assertTrue(original.ready, original.reason)
+
+                    def on_scroll():
+                        payout = state['payout_el']
+                        if change == 'cent':
+                            # Within the normal rounding tolerance, but not the observed amount.
+                            payout.text = '12,91 €' if stage == 'refill' else '10,76 €'
+                        elif change == 'extra_amount':
+                            payout.text += ' / 77,00 €'
+                        else:
+                            value = {'conflict': '77,00 €', 'unreadable': '—'}.get(change, payout.text)
+                            state['betslip_wrapper'].children['.betslip-financial'] = [
+                                FakeElement(text='Možná výhra: ' + value, visible=change != 'hidden')
+                            ]
+
+                    with patch.object(state['submit_btn'], 'scroll_into_view', side_effect=on_scroll) as scroll:
+                        if stage == 'prepare':
+                            result = self.prepare(driver, adapter)
+                        else:
+                            result = adapter.recheck_prepared_leg(original, new_stake_eur=6 if stage == 'refill' else None)
+                    scroll.assert_called_once()
+                    self.assertEqual(result.ready, change == 'hidden', result.reason)
+                    if not result.ready:
+                        self.assertIsNone(result.prepare_token)
+                    self.assertEqual(state['submit_clicks'], 0)
+
+    def test_native_id_and_market_cannot_change_after_either_fill(self):
+        for n in (1, 2):
+            for field in ('sid', 'market', 'event', 'missing', 'control'):
+                with self.subTest(fill=n, field=field):
+                    driver, state = _build_fortuna_match_driver()
+                    adapter = FortunaSKAdapter(driver)
+                    stake = state['stake_el']
+                    fill = stake.on_fill
+
+                    def filled(el, value):
+                        fill(el, value)
+                        if len(el.fill_history) != n:
+                            return
+                        leg = state['betslip_wrapper'].children[LEG][0]
+                        if field in ('sid', 'missing'):
+                            for node in [leg, *leg.children['[data-selection-id]']]:
+                                if field == 'missing':
+                                    node.attrs.pop('data-selection-id')
+                                else:
+                                    node.attrs['data-selection-id'] = 'other-ufo:opt:m1-k1-1'
+                        elif field == 'market':
+                            leg.text = leg.text.replace('Zápas', 'Zápas 1')
+                        elif field == 'event':
+                            leg.text = leg.text.replace('Trnava', 'Trnava B')
+
+                    stake.on_fill = filled
+                    result = self.prepare(driver, adapter)
+                    if n == 2:
+                        self.assertTrue(result.ready, result.reason)
+                        result = adapter.recheck_prepared_leg(result, new_stake_eur=6)
+                    self.assertEqual(len(stake.fill_history), n)
+                    self.assertEqual(result.ready, field == 'control', result.reason)
+                    self.assertEqual(state['submit_clicks'], 0)
 
 
 class FortunaGuardTests(unittest.TestCase):
@@ -86,6 +267,37 @@ class FortunaChromiumTests(unittest.TestCase):
         self.page = ctx.new_page()
         self.page.set_default_timeout(600)
         self.adapter = FortunaSKAdapter(self.page)
+
+    def test_payout_counts_dom_targets_not_selectors_or_equal_amounts(self):
+        direct = '<span data-test="betslip-potential-win" class="betslip-payout">10,75 €</span>'
+        financial = '<div class="betslip-financial">Celkový kurz:<br>2.15<br>Možná výhra:<br>10,75 €</div>'
+        unreadable = '<span class="potential-payout">—</span>'
+        for adapter in (self.adapter, self._cdp_adapter()):
+            for markup, expected in (
+                (direct, 1075),
+                (direct.replace('10,75 €', '1\u00a0234,56 EUR'), 123456),
+                (direct.replace('10,75 €', '1234 567,89 €'), None),
+                (direct + '</div><div>' + financial, None),
+                (financial, 1075),
+                (financial.replace('class=', 'data-test="betslip-win" class='), 1075),
+                (financial + '<div hidden>' + direct + '</div>', 1075),
+                (direct + '<div hidden>' + financial + '</div>', 1075),
+                (direct * 2, None),
+                (financial * 2, None),
+                (direct + financial, None),
+                (financial + direct.replace('10,75', '77,00'), None),
+                (unreadable + financial, None),
+                (direct * 2 + financial, None),
+                (financial.replace('10,75 €', direct), None),
+                (direct.replace('10,75 €', '10,75 € 10,75 €'), None),
+                (financial.replace('10,75 €', '10,75 €<br>Možná výhra: 77,00 €'), None),
+                (financial.replace('10,75 €', '—<br>Vklad: <b class="font-bold">10,75 €</b>'), None),
+                (financial.replace('10,75 €', '10,7509 €'), None),
+                (direct.replace('10,75 €', '—'), None),
+            ):
+                with self.subTest(driver=type(adapter.driver).__name__, markup=markup):
+                    self.page.set_content('<div data-test="betslip">' + markup + '</div>')
+                    self.assertEqual(adapter._read_betslip_payout_cents(), expected)
 
     def test_unknown_and_ambiguous_never_press(self):
         for attrs, button in [('class="other"', CLOSE), (PROMO, CLOSE * 2),
@@ -230,19 +442,233 @@ class FortunaChromiumTests(unittest.TestCase):
             self.assertEqual(audit.record_step.call_args.kwargs['meta']['hit_reason'], 'detached')
         self.assertEqual(self.page.evaluate('events'), ['button'] if hasattr(PlaywrightElement, 'assert_hit_target') else [])
 
-    def test_cdp_detached_node_cannot_target_new_leg(self):
+    def _cdp_adapter(self, before_press=None):
         session = self.page.context.new_cdp_session(self.page)
 
         class Client:
             def send(self, method, params, **kwargs):
                 from playwright.sync_api import Error
+                if before_press and method == 'Input.dispatchMouseEvent' and params['type'] == 'mousePressed':
+                    before_press(params)
                 try:
                     return session.send(method, params)
                 except Error as exc:
                     raise BrowserDriverError(str(exc)) from exc
 
+        return FortunaSKAdapter(ActiveCdpPageDriver(Client(), session_id='offline'))
+
+    def test_clear_releases_hit_proofs_even_when_box_disappears_after_assert(self):
+        from playwright.sync_api import Error, Locator
+
+        resolve = Locator.element_handle
+        for cls, adapter in ((PlaywrightElement, self.adapter), (ActiveCdpElement, self._cdp_adapter())):
+            check = cls.assert_hit_target
+            for promo, veto_at, clicks in (
+                (False, 1, []), (True, 1, []), (True, 2, ['button']), (True, None, ['button', 'use']),
+            ):
+                with self.subTest(driver=cls.__name__, promo=promo, veto_at=veto_at):
+                    if promo:
+                        self.promo(CLOSE)
+                    else:
+                        self.page.set_content(SLIP)
+                    proofs = {}
+                    pins = []
+
+                    def track_handle(locator, **kwargs):
+                        handle = resolve(locator, **kwargs)
+                        pins.append(handle)
+                        return handle
+
+                    def checked(el):
+                        check(el)
+                        if el not in proofs:
+                            proofs[el] = tuple(el._proof) if cls is PlaywrightElement else el._proof
+                            if len(proofs) == veto_at:
+                                # The post-scroll box is gone: no click finally will release this proof.
+                                el.bounding_box = lambda: None
+
+                    with patch.object(Locator, 'element_handle', track_handle), patch.object(cls, 'assert_hit_target', checked):
+                        self.assertEqual(adapter.clear_betslip(), veto_at is None)
+                    self.assertEqual(self.page.evaluate('events'), clicks)
+                    self.assertEqual(len(proofs), veto_at or 2)
+                    for target, proof in proofs.items():
+                        self.assertTrue(proof)
+                        self.assertFalse(target._proof)
+                        if cls is PlaywrightElement:
+                            pins.extend(proof)
+                        else:
+                            with self.assertRaisesRegex(BrowserDriverError, 'Could not find object'):
+                                adapter.driver._send('Runtime.callFunctionOn', {
+                                    'objectId': proof, 'functionDeclaration': 'function(){return true}',
+                                })
+                    for handle in pins:
+                        with self.assertRaisesRegex(Error, 'disposed|has been closed'):
+                            handle.evaluate('() => true')
+
+    def _fence_slip(self, mode):
+        self.page.mouse.move(700, 500)
+        self.page.set_content(SLIP + '<button hidden type="button" id="cta">IDEM NA TO</button>')
+        self.page.evaluate('''([sel, mode]) => {
+            const remove = document.querySelector(sel), cta = document.querySelector('#cta');
+            for (const el of [remove, cta])
+                Object.assign(el.style, {position:'fixed', left:'104px', top:'104px',
+                    width:'32px', height:'32px', padding:'0', zIndex:el === cta ? '10' : '1'});
+            window.delivered = [];
+            // Target listeners only: not evidence about earlier window capture or navigation.
+            for (const [el, action] of [[remove,'remove'], [cta,'cta']])
+                for (const type of ['pointerdown','mousedown','pointerup','mouseup','click'])
+                    el.addEventListener(type, e => delivered.push(
+                        [action, type, e.target.localName, e.isTrusted, e.clientX, e.clientY]), true);
+            window.entered = false;
+            remove.addEventListener('mouseenter', () => {
+                if (mode === 'move') remove.style.left = '404px';
+                if (mode === 'meaning' || mode === 'ancestor') {
+                    const el = mode === 'meaning' ? remove : remove.parentElement;
+                    el.setAttribute('role','button');
+                    el.setAttribute('aria-label','IDEM NA TO');
+                    el.dataset.unsafeAction = 'cta';
+                }
+                window.entered = true;
+            }, {once:true});
+        }''', [REMOVE, mode])
+
+    def test_fence_clean_svg_use(self):
+        for driver, adapter in [('cdp', self._cdp_adapter()), ('pw', self.adapter)]:
+            with self.subTest(driver=driver):
+                self._fence_slip('clean')
+                self.assertTrue(adapter.clear_betslip())
+                self.assertEqual(self.page.evaluate('delivered'), [
+                    ['remove', event, 'use', True, 120, 120]
+                    for event in ('pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click')
+                ])
+
+    def test_fence_hover_change_aborts_before_press(self):
+        for driver in ('cdp', 'pw'):
+            for mode in ('move', 'meaning', 'ancestor'):
+                with self.subTest(driver=driver, mode=mode):
+                    self._fence_slip(mode)
+                    presses = []
+                    adapter = self._cdp_adapter(presses.append) if driver == 'cdp' else self.adapter
+                    ok = adapter.clear_betslip()
+                    self.assertTrue(self.page.evaluate('entered'))
+                    self.assertEqual(self.page.evaluate('delivered'), [])
+                    self.assertEqual(presses, [])
+                    self.assertFalse(ok)
+
+    def test_fence_promo_move_during_before_screenshot_aborts(self):
+        for driver, adapter in [('cdp', self._cdp_adapter()), ('pw', self.adapter)]:
+            with self.subTest(driver=driver):
+                self.page.mouse.move(700, 500)
+                self.promo(CLOSE.replace('type=', 'style="position:fixed;left:104px;top:104px;'
+                                         'width:32px;height:32px" type='))
+                self.page.evaluate('''() => {
+                    window.delivered = [];
+                    for (const type of ['pointerdown','click'])
+                        document.querySelector('button').addEventListener(type, e =>
+                            delivered.push([type, e.clientX, e.clientY, e.isTrusted]));
+                }''')
+                screenshot = adapter._safe_screenshot
+                moved = False
+
+                def screenshot_then_move():
+                    nonlocal moved
+                    png = screenshot()
+                    if not moved:
+                        self.assertTrue(png)
+                        self.page.evaluate("document.querySelector('button').style.left = '404px'")
+                        moved = True
+                    return png
+
+                audit = Mock(spec=['record_step'])
+                with patch.object(adapter, '_safe_screenshot', screenshot_then_move):
+                    ok = adapter.clear_betslip(audit=audit)
+                self.assertTrue(moved)
+                dismiss_xy = [c.kwargs['click_xy'] for c in audit.record_step.call_args_list
+                              if c.kwargs['action'] == 'dismiss_overlay']
+                self.assertEqual(self.page.evaluate('delivered'), [], f'dismiss audit: {dismiss_xy}')
+                self.assertEqual(dismiss_xy, [])
+                self.assertFalse(ok)
+
+    def test_fence_cdp_cta_after_last_hit_no_delivery_or_retry(self):
+        self._fence_slip('clean')
+        hits = []
+
+        def reveal_before_forward(params):
+            hits.append(self.page.evaluate('''({x,y}) => {
+                document.querySelector('#cta').hidden = false;
+                return document.elementFromPoint(x,y).id;
+            }''', params))
+
+        audit = Mock(spec=['record_step'])
+        ok = self._cdp_adapter(reveal_before_forward).clear_betslip(audit=audit)
+        self.assertEqual(hits, ['cta'])
+        self.assertEqual(self.page.evaluate('delivered'), [])
+        self.assertFalse(ok)
+        step = audit.record_step.call_args.kwargs
+        self.assertEqual(step['outcome'], 'clear_incomplete')
+        self.assertTrue(step['error'].startswith('input_driver_error:'), step['error'])
+
+    def test_late_promo_pilot_evidence_without_artifacts(self):
+        for driver, adapter in [('cdp', self._cdp_adapter()), ('pw', self.adapter)]:
+            cases = [('absent', ''), ('disabled', CLOSE.replace('type=', 'disabled type='))]
+            if driver == 'pw':
+                cases.append(('replaced', ''))
+            for case, close in cases:
+                with self.subTest(driver=driver, case=case), tempfile.TemporaryDirectory() as tmp:
+                    self.page.mouse.move(600, 400)
+                    self.page.set_content(SLIP)
+                    promo = OVERLAY.format(
+                        'class="bonus-popup-toast private-canary"',
+                        f'<div style="float:right">{close}<button>IDEM NA TO</button></div>')
+                    self.page.evaluate('''([sel, promo, replace]) => {
+                        for (const type of ['pointerdown', 'mousedown'])
+                            document.addEventListener(type, () => events.push(type), true);
+                        const original = document.querySelector(sel);
+                        original.addEventListener('mouseenter', () => {
+                            if (replace) original.replaceWith(original.cloneNode(true));
+                            document.body.insertAdjacentHTML('beforeend', promo);
+                        }, {once:true});
+                    }''', [REMOVE, f'<div class="bonus-manager-popup-root">{promo}</div>', case == 'replaced'])
+
+                    store = PilotAuditStore(tmp)
+                    with store.start_attempt() as audit, patch.object(adapter, '_safe_screenshot', return_value=None), \
+                            patch.object(adapter, '_capture_dom_html', return_value=None):
+                        self.assertFalse(adapter.clear_betslip(audit=audit, leg='LEG1'))
+                        audit.write_summary({})
+                    self.assertTrue(self.page.locator('.bonus-popup-toast').is_visible())
+                    self.assertTrue(self.page.locator(REMOVE).is_visible())
+                    self.assertEqual(self.page.evaluate('events'), [])
+                    attempt = store.read_attempt(audit.attempt_id)
+                    self.assertEqual(attempt['screenshots'], [])
+                    step = attempt['timeline'][-1]
+                    self.assertIsNone(step['dom_snapshot'])
+                    self.assertEqual((step['action'], step['outcome']), ('clear_betslip', 'clear_incomplete'))
+                    self.assertNotIn('private-canary', str(attempt))
+                    meta = step['meta']
+                    if driver == 'pw':
+                        self.assertTrue(step['error'].startswith('input_driver_error:'), step['error'])
+                        self.assertIn('input_error', meta)
+                        if case == 'replaced':
+                            # A covered clone says nothing about the original hover target.
+                            self.assertNotEqual(meta.get('hit_target'), 'blocked')
+                            self.assertFalse({'hit_reason', 'occluder', 'portal', 'close'} & meta.keys())
+                            continue
+                        self.assertEqual(meta.get('hit_target'), 'unverified')
+                    else:
+                        self.assertTrue(step['error'].startswith('hit_target_blocked:'), step['error'])
+                        self.assertEqual(meta.get('hit_target'), 'blocked')
+                    self.assertEqual(meta.get('hit_target_selector'), REMOVE)
+                    self.assertEqual(meta.get('hit_reason'), 'occluded')
+                    self.assertEqual(meta.get('occluder'), {'tag': 'div', 'classes': ['bonus-popup-toast']})
+                    self.assertEqual(meta.get('portal'), {
+                        'present': True, 'host_tag': 'div', 'host_classes': ['bonus-popup-toast']})
+                    self.assertIs(meta['portal']['present'], True)
+                    self.assertEqual(meta.get('close'), {'present': False})
+                    self.assertIs(meta['close']['present'], False)
+
+    def test_cdp_detached_node_cannot_target_new_leg(self):
         self.page.set_content(SLIP)
-        adapter = FortunaSKAdapter(ActiveCdpPageDriver(Client(), session_id='offline'))
+        adapter = self._cdp_adapter()
         old = adapter.driver.query_all(REMOVE)[0]
         self.page.locator(REMOVE).evaluate('old => old.replaceWith(old.cloneNode(true))')
         xy, err = adapter._prepare_click_target(old)

@@ -2196,37 +2196,22 @@ class TestAgReviewHardeningRegressions(unittest.TestCase):
         self.assertEqual(r_none_box.status, SessionHealthStatus.LOGGED_OUT)
 
         # NikeSK Bet ID word-boundary regex: market_id="555" must NOT falsely match "Bet ID: 5550".
-        box_wrong = FakeElement(
-            text="Trnava\n1.95",
-            attrs={"data-atid": "n1-bet-box"},
-            children={".bet-left": [FakeElement(text="Trnava")]},
-        )
-        box_right = FakeElement(
-            text="Trnava\n2.05",
-            attrs={"data-atid": "n1-bet-box"},
-            children={".bet-left": [FakeElement(text="Trnava")]},
-        )
-        drv_bet_id = FakeDriver(
-            url="https://www.nike.sk/tipovanie/futbal/slovan-trnava",
-            elements={
-                '[data-game-state="PREMATCH"]': [
-                    FakeElement(
-                        text="Zápas | Trnava 1.95",
-                        attrs={"data-game-state": "PREMATCH", "title": "Zápas | Bet ID: 5550"},
-                        children={'a[data-atid="n1-bet-box"]': [box_wrong]},
-                    ),
-                    FakeElement(
-                        text="Zápas | Trnava 2.05",
-                        attrs={"data-game-state": "PREMATCH", "title": "Zápas | Bet ID: 555"},
-                        children={'a[data-atid="n1-bet-box"]': [box_right]},
-                    ),
-                ]
-            },
-        )
-        _sel_bid, cands_bid = NikeSKAdapter(drv_bet_id)._find_selection_candidates(
-            market="Zápas", selection="Trnava", market_id="555"
-        )
+        drv_bet_id, _ = _build_nike_match_driver(odds="2.05", market_id="555", selection_id="777")
+        wrong, _ = _build_nike_match_driver(odds="1.95", market_id="5550", selection_id="777")
+        rows = drv_bet_id.elements['[data-game-state="PREMATCH"]']
+        box_right = rows[0].query_all('a[data-atid="n1-bet-box"]')[0]
+        rows.insert(0, wrong.elements['[data-game-state="PREMATCH"]'][0])
+        nike = NikeSKAdapter(drv_bet_id)
+        request = dict(market="Zápas", selection="Trnava", market_id="555")
+        self.assertEqual(nike._find_selection_candidates(**request)[1], [])
+        _, cands_bid = nike._find_selection_candidates(**request, selection_id="777")
         self.assertEqual(cands_bid, [box_right])
+        cands_bid[0].click()
+        leg, = nike._betslip_leg_elements()
+        self.assertEqual(leg.get_attribute("id"), "te-pick-simple-555-777")
+        info = nike._read_betslip_leg_info(leg)
+        self.assertFalse(info["suspended"])
+        self.assertEqual((info["market_id"], info["selection_id"]), ("555", "777"))
 
         # Dormant + genuine visible interactive password input together -> STILL fails closed LOGGED_OUT!
         drv_mixed_pw = FakeDriver(
@@ -2779,12 +2764,12 @@ class TestR213LiveDomSelectors(unittest.TestCase):
         driver, state = _build_fortuna_match_driver(odds="2.16", selection_id="ufo:opt:1yk-008-02g-01")
         detached_leg = FakeElement(text="", attrs={"data-test": "betslip-leg"}, children={})
         real_leg = FakeElement(
-            text="dnes 20:30\nCrystal Palace - Sunderland\nPočet gólov 2.5: Menej ako 2.5\n2.16",
+            text="dnes 20:30\nSlovan - Trnava\nZápas : Slovan\n2.16",
             attrs={"data-test": "betslip-leg"},
             children={
                 "[data-selection-id]": [
                     FakeElement(
-                        text="Počet gólov 2.5: Menej ako 2.5",
+                        text="Zápas : Slovan",
                         attrs={"data-selection-id": "ufo:opt:1yk-008-02g-01"},
                     )
                 ]
@@ -2855,11 +2840,25 @@ class _FakeLocator:
         pass
 
     def evaluate(self, expr: str, arg: Any = None, **_kw: Any) -> Any:
+        if "fence(" in expr:
+            if arg == "edit":
+                state = self._focus.pop(0)
+                return state["focused"] and not state["readonly"]
+            return {"x": 0, "y": 0} if arg == "arm" else True
         if "elementFromPoint" in expr:
             return self._hits.pop(0) if self._hits else {"ok": True, "reason": "ok"}
-        if "activeElement" in expr:
-            return self._focus.pop(0) if self._focus else {"focused": True, "readonly": False}
         return None
+
+    def evaluate_handle(self, *args, **kw):
+        return self
+
+    def owner_frame(self):
+        return self
+
+    parent_frame = None
+
+    def dispose(self):
+        pass
 
     def hover(self, **_kw: Any) -> None:
         self.hover_count += 1
@@ -2870,7 +2869,18 @@ class _FakeLocator:
     def focus(self, **_kw: Any) -> None:
         self.focus_count += 1
 
-    def fill(self, value: str, **_kw: Any) -> None:
+    @property
+    def page(self):
+        return self
+
+    @property
+    def keyboard(self):
+        return self
+
+    def press(self, key):
+        pass
+
+    def insert_text(self, value: str) -> None:
         self.fill_calls.append(str(value))
 
     def get_attribute(self, name: str, **_kw: Any) -> Optional[str]:
@@ -2905,6 +2915,13 @@ class _FakeCdpDriver:
             return {}
         if method == "Runtime.callFunctionOn":
             decl = str((params or {}).get("functionDeclaration") or "")
+            if params.get("returnByValue") is False:
+                return {"result": {"objectId": "fence-1"}}
+            if params["objectId"] == "fence-1":
+                if params["arguments"][0]["value"] == "edit":
+                    state = self._focus.pop(0)
+                    return {"result": {"value": state["focused"] and not state["readonly"]}}
+                return {"result": {"value": True}}
             if "elementFromPoint" in decl:
                 nxt = self._hits.pop(0) if self._hits else True
                 if isinstance(nxt, Mapping):
@@ -2914,9 +2931,6 @@ class _FakeCdpDriver:
                     return {"result": {"value": val}}
                 ok = bool(nxt)
                 return {"result": {"value": {"ok": ok, "reason": "ok" if ok else "occluded"}}}
-            if "activeElement" in decl:
-                val = self._focus.pop(0) if self._focus else {"focused": True, "readonly": False}
-                return {"result": {"value": val}}
             return {"result": {}}
         if method == "DOM.getBoxModel":
             b = self._box
@@ -2955,6 +2969,31 @@ class TestHitTargetGuard(unittest.TestCase):
             PlaywrightElement(loc).click()
         self.assertEqual(loc.hover_count, 1)
         self.assertEqual(loc.click_calls, [])
+
+    def test_playwright_failed_pin_never_falls_back_to_locator(self) -> None:
+        class MissingTarget(_FakeLocator):
+            def element_handle(self, **kwargs):
+                raise TimeoutError("private-playwright-message")
+
+        loc = MissingTarget()
+        with self.assertRaises(BrowserDriverError) as ctx:
+            PlaywrightElement(loc).click()
+        self.assertNotIn("private", str(ctx.exception))
+        self.assertEqual((loc.hover_count, loc.click_calls), (0, []))
+
+    def test_hover_error_without_proof_is_generic(self) -> None:
+        class FailedHover(_FakeLocator):
+            def hover(self, **kw):
+                super().hover(**kw)
+                raise RuntimeError("private-playwright-message")
+
+        loc = FailedHover()
+        with self.assertRaises(BrowserDriverError) as ctx:
+            PlaywrightElement(loc).click()
+        self.assertIs(type(ctx.exception), BrowserDriverError)
+        self.assertIsNone(getattr(ctx.exception, "detail", None))
+        self.assertNotIn("private", str(ctx.exception))
+        self.assertEqual((loc.hover_count, loc.click_calls), (1, []))
 
     def test_playwright_removed_or_zero_box_fails_closed(self) -> None:
         loc = _FakeLocator(bbox={"x": 0.0, "y": 0.0, "width": 0.0, "height": 0.0})
@@ -3099,6 +3138,7 @@ class TestHitTargetGuard(unittest.TestCase):
         with self.assertRaises(BrowserDriverError) as ctx:
             PlaywrightElement(_LateFailLocator()).click()
         self.assertNotIsInstance(ctx.exception, ElementClickInterceptedError)
+        self.assertNotIn("late dispatch failure", str(ctx.exception))
 
     def test_cdp_release_object_even_on_exception(self) -> None:
         drv = _FakeCdpDriver()
@@ -3339,6 +3379,491 @@ class TestRealChromiumHitTarget(unittest.TestCase):
                 clicks = drv._send("Runtime.evaluate", {"expression": "window.presses"})
                 self.assertEqual(clicks["result"]["value"], 0)
 
+    def test_click_wrapping_label_and_sibling_field(self) -> None:
+        from playwright.sync_api import sync_playwright
+        from surebet.execution.adapters.driver import ActiveCdpPageDriver
+
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=_find_chrome(), args=[
+                "--disable-background-networking", "--host-resolver-rules=MAP * ~NOTFOUND"])
+            page = browser.new_page(offline=True, service_workers="block")
+            session = page.context.new_cdp_session(page)
+
+            class Client:
+                def send(self, method, params, **kwargs):
+                    return session.send(method, params)
+
+            for backend in ("cdp", "pw"):
+                with self.subTest(backend=backend):
+                    page.set_content("""<div data-action="panel"><label>Amount<input></label>
+                        <button type="button" onclick="window.clicked=event.isTrusted">OK</button></div>""")
+                    drv = ActiveCdpPageDriver(Client(), session_id="offline")
+
+                    def target(selector):
+                        if backend == "cdp":
+                            return drv.query_all(selector)[0]
+                        return PlaywrightElement(page.locator(selector))
+
+                    target("input").click()
+                    self.assertTrue(page.evaluate("document.activeElement===document.querySelector('input')"))
+                    target("button").click()
+                    self.assertTrue(page.evaluate("window.clicked"))
+            browser.close()
+
+    def test_exact_native_submit_only(self) -> None:
+        from playwright.sync_api import sync_playwright
+        from surebet.execution.adapters.driver import ActiveCdpPageDriver
+
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=_find_chrome(), args=[
+                "--disable-background-networking", "--host-resolver-rules=MAP * ~NOTFOUND"])
+            page = browser.new_page(offline=True, service_workers="block")
+            session = page.context.new_cdp_session(page)
+
+            class Client:
+                def send(self, method, params, **kwargs):
+                    return session.send(method, params)
+
+            for backend in ("cdp", "pw"):
+                for phase, mutation in (
+                    ("before", "f.target='another'"),
+                    ("before", "f.replaceWith(f.cloneNode(true))"),
+                    ("before", "b.formAction='about:blank#changed'"),
+                    ("before", "b.formTarget='elsewhere'"),
+                    ("before", "b.type='button'"),
+                    ("before", "b.setAttribute('form','g')"),
+                    ("click", "f.action='about:blank#changed'"),
+                    ("click", "b.setAttribute('form','g')"),
+                    ("click", "f.requestSubmit(other)"),
+                    ("click", "f.requestSubmit(b)"),
+                    ("click", "f.dispatchEvent(new SubmitEvent('submit',{submitter:b,bubbles:true}))"),
+                    ("click", "other.click()"),
+                    ("click", "b.formTarget='elsewhere'"),
+                    ("click", "e.preventDefault()"),
+                    ("clean", ""),
+                ):
+                    with self.subTest(backend=backend, phase=phase, mutation=mutation):
+                        page.set_content("""<form id="f"><button id="other" type="submit">Other</button>
+                            </form><form id="g"></form><button id="b" type="submit" form="f">OK</button>""")
+                        page.evaluate("""() => {
+                            window.delivered = [];
+                            document.onclick = e => delivered.push('click');
+                            document.onsubmit = e => {
+                                e.preventDefault();
+                                delivered.push([e.target.id, e.submitter.id, e.isTrusted]);
+                            };
+                        }""")
+                        if phase == "click":
+                            page.evaluate(f"() => b.addEventListener('click', e => {{ {mutation} }})")
+                        if backend == "cdp":
+                            target = ActiveCdpPageDriver(Client(), session_id="offline").query_all("#b")[0]
+                        else:
+                            target = PlaywrightElement(page.locator("#b"))
+                        target.assert_hit_target()
+                        if phase == "before":
+                            page.evaluate(f"() => {{ {mutation} }}")
+                            with self.assertRaises(ElementClickInterceptedError):
+                                target.click()
+                            expected = []
+                        elif phase == "click":
+                            with self.assertRaises(BrowserDriverError) as err:
+                                target.click()
+                            self.assertIs(type(err.exception), BrowserDriverError)
+                            expected = ["click"]
+                        else:
+                            target.click()
+                            expected = ["click", ["f", "b", True]]
+                        self.assertEqual(page.evaluate("delivered"), expected)
+            browser.close()
+
+    def test_native_click_fence(self) -> None:
+        from playwright.sync_api import sync_playwright
+        from surebet.execution.adapters.driver import ActiveCdpPageDriver
+
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=_find_chrome(), args=[
+                "--disable-background-networking", "--host-resolver-rules=MAP * ~NOTFOUND"])
+            page = browser.new_page(offline=True, service_workers="block")
+            session = page.context.new_cdp_session(page)
+
+            class Client:
+                def send(self, method, params, **kwargs):
+                    return session.send(method, params)
+
+            for backend in ("cdp", "pw"):
+                for phase, mutation in (
+                    ("audit", "b.style.left='100px'"),
+                    ("audit", "b.dataset.test='other'"),
+                    ("audit", "b.replaceWith(b.cloneNode(true))"),
+                    ("hover", "b.setAttribute('aria-label','private')"),
+                    ("hover", "b.dataset.unsafeAction='submit'"),
+                    ("hover", "b.dataset.atid='other'"),
+                    ("hover", "b.dataset.selectionId='778'"),
+                    ("hover", "b.parentElement.dataset.gameState='LIVE'"),
+                    ("hover", "delete b.parentElement.dataset.gameState"),
+                    ("hover", "b.firstChild.innerHTML='<button style=\"width:100%;height:100%\">Other</button>'"),
+                    ("hover", "b.lastChild.data='private'"),
+                    ("hover", "b.style.left='100px'"),
+                    ("press", "b.setAttribute('type','submit')"),
+                    ("press", "document.querySelector('#overlay').hidden=false"),
+                    ("down", "b.dataset.test='other'"),
+                    ("down", "b.parentElement.dataset.gameState='LIVE'"),
+                    ("timeout", ""),
+                ):
+                    with self.subTest(backend=backend, phase=phase, mutation=mutation):
+                        page.mouse.move(400, 400)
+                        page.set_content("""<div data-game-state="PREMATCH">
+                            <button style="position:absolute;left:8px;top:8px;padding:0;
+                            border:none;width:120px;height:40px"><span style="display:block;width:100%;
+                            height:40px">pick</span>ok</button></div><button id="overlay" hidden
+                            style="position:fixed;inset:0;width:100%;height:100%">other</button>""")
+                        page.evaluate("""() => {
+                            window.b = document.querySelector('button');
+                            window.seen = [];
+                            for (const name of ['pointerdown','mousedown','pointerup','mouseup','click'])
+                                document.addEventListener(name, e => { if (e.isTrusted) seen.push(name) });
+                        }""")
+                        if phase in ("hover", "down"):
+                            event = "mouseenter" if phase == "hover" else "pointerdown"
+                            page.evaluate(f"() => b.addEventListener('{event}', () => {{ {mutation} }})")
+                        attempts = []
+
+                        def before_press():
+                            attempts.append(1)
+                            if phase == "press":
+                                page.evaluate(f"() => {{ {mutation} }}")
+                            if phase == "timeout":
+                                raise TimeoutError("private")
+
+                        if backend == "cdp":
+                            drv = ActiveCdpPageDriver(Client(), session_id="offline")
+                            target = drv.query_all("span")[0]
+                            send = drv._send
+
+                            def intercept(method, params=None, **kw):
+                                if method == "Input.dispatchMouseEvent" and params["type"] == "mousePressed":
+                                    before_press()
+                                return send(method, params, **kw)
+
+                            drv._send = intercept
+                        else:
+                            loc = page.locator("span")
+                            handle = loc.element_handle()
+                            native = handle.click
+
+                            def intercept_click(**kw):
+                                before_press()
+                                native(**kw)
+
+                            handle.click = intercept_click
+                            target = PlaywrightElement(loc)
+                        target.assert_hit_target()
+                        if backend == "pw":
+                            loc.element_handle = lambda **kw: handle
+                        if phase == "audit":
+                            page.evaluate(f"() => {{ {mutation} }}")
+                        with self.assertRaises(BrowserDriverError) as err:
+                            target.click(timeout_ms=500)
+                        if phase not in ("audit", "hover"):
+                            self.assertIs(type(err.exception), BrowserDriverError)
+                        self.assertNotIn("private", str(err.exception))
+                        self.assertEqual(len(attempts), int(phase not in ("audit", "hover")))
+                        self.assertEqual(page.evaluate("seen"), ["pointerdown"] if phase == "down" else [])
+                        # No stale capture may intercept a later independent gesture at the same point.
+                        page.mouse.click(68, 28)
+                        self.assertEqual(page.evaluate("seen.at(-1)"), "click")
+            browser.close()
+
+    def test_parent_readback_before_paint(self) -> None:
+        from playwright.sync_api import sync_playwright
+        from surebet.execution.adapters.driver import _FENCE_JS
+
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=_find_chrome(), args=[
+                "--disable-background-networking", "--host-resolver-rules=MAP * ~NOTFOUND"])
+            page = browser.new_page(offline=True, service_workers="block")
+            for change in ("veil", "detach", "replace", "clean"):
+                with self.subTest(change=change):
+                    page.set_content("""<iframe></iframe>
+                        <div hidden style="position:fixed;inset:0"></div>""")
+                    # Same task: no paint, no mouse events in the parent when Blink
+                    # delivered the gesture to the child using the previous layout.
+                    ok = page.evaluate("""change => {
+                        const frame = document.querySelector('iframe');
+                        const proof = (""" + _FENCE_JS + """)(frame, [30, 30, true]);
+                        if (!proof('arm')) throw Error('parent not armed');
+                        if (change === 'veil') document.querySelector('div').hidden = false;
+                        if (change === 'detach') frame.remove();
+                        if (change === 'replace') frame.replaceWith(frame.cloneNode());
+                        return proof('stop');
+                    }""", change)
+                    self.assertIs(ok, change == "clean")
+            browser.close()
+
+    def test_dispose_hit_proof_releases_only_gesture_handles(self) -> None:
+        from playwright.sync_api import Error, sync_playwright
+        from surebet.execution.adapters.driver import ActiveCdpPageDriver
+
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=_find_chrome(), args=[
+                "--disable-background-networking", "--host-resolver-rules=MAP * ~NOTFOUND"])
+            page = browser.new_page(offline=True, service_workers="block")
+            page.set_content("""<style>body{margin:0}iframe{border:0}</style>
+                <iframe srcdoc="<button>child</button>"></iframe><button>outer</button>""")
+            child = page.frame_locator("iframe").locator("button")
+            session = page.context.new_cdp_session(page)
+
+            class Client:
+                def send(self, method, params, **kwargs):
+                    return session.send(method, params)
+
+            driver = ActiveCdpPageDriver(Client(), session_id="offline")
+            for cycle in range(20):
+                with self.subTest(cycle=cycle):
+                    outer = driver.query_all("button")[0]
+                    inner = PlaywrightElement(child)
+                    for target in (inner, outer):
+                        target.assert_hit_target()
+                    handles = tuple(inner._proof)
+                    self.assertEqual(len(handles), 2)
+                    for handle in handles:
+                        self.assertTrue(handle.evaluate("proof => typeof proof === 'function'"))
+                    remote = {"objectId": outer._proof, "functionDeclaration": "function(){return true}"}
+                    self.assertTrue(session.send("Runtime.callFunctionOn", remote)["result"]["value"])
+                    for target in (inner, outer):
+                        target.dispose_hit_proof()
+                        target.dispose_hit_proof()
+                        self.assertFalse(target._proof)
+                        with self.assertRaises(BrowserDriverError):
+                            target.assert_hit_target()
+                    for handle in handles:
+                        # Playwright also reports a disposed handle as TargetClosedError.
+                        with self.assertRaisesRegex(Error, "disposed|has been closed"):
+                            handle.evaluate("() => true")
+                    with self.assertRaisesRegex(Error, "Could not find object"):
+                        session.send("Runtime.callFunctionOn", remote)
+            self.assertEqual(child.inner_text(), "child")
+            browser.close()
+
+    def test_field_interception_only_before_contact(self) -> None:
+        from playwright.sync_api import sync_playwright
+        from surebet.execution.adapters.driver import ActiveCdpPageDriver
+
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=_find_chrome(), args=[
+                "--disable-background-networking", "--host-resolver-rules=MAP * ~NOTFOUND"])
+            page = browser.new_page(offline=True, service_workers="block")
+            session = page.context.new_cdp_session(page)
+
+            class Client:
+                def send(self, method, params, **kwargs):
+                    return session.send(method, params)
+
+            for backend, phases in (("pw", ("audit", "focus")), ("cdp", ("audit", "mouseenter", "pointerdown"))):
+                for phase in phases:
+                    with self.subTest(backend=backend, phase=phase):
+                        page.mouse.move(400, 400)
+                        page.set_content("""<input id="slip-spin" value="1">
+                            <div hidden class="bonus-popup-toast private123" style="position:fixed;inset:0">
+                            <button class="close-x" style="position:absolute;right:0">private</button></div>""")
+                        page.evaluate("""([phase, contact]) => {
+                            window.contacts = 0;
+                            const field = document.querySelector('input');
+                            field.addEventListener(phase, () => document.querySelector('div').hidden = false);
+                            field.addEventListener(contact, () => contacts++);
+                        }""", [phase, "focus" if backend == "pw" else "pointerdown"])
+                        if backend == "cdp":
+                            target = ActiveCdpPageDriver(Client(), session_id="offline").query_all("input")[0]
+                        else:
+                            target = PlaywrightElement(page.locator("input"))
+                        self.assertEqual(target.input_value(), "1")
+                        target.assert_hit_target()
+                        if phase == "audit":
+                            page.evaluate("document.querySelector('div').hidden = false")
+                        with self.assertRaises(BrowserDriverError) as err:
+                            target.fill("57")
+                        if phase in ("focus", "pointerdown"):
+                            self.assertIs(type(err.exception), BrowserDriverError)
+                            self.assertEqual(page.evaluate("contacts"), 1)
+                        else:
+                            self.assertIs(type(err.exception), ElementClickInterceptedError)
+                            detail = err.exception.detail
+                            self.assertEqual(detail["reason"], "occluded")
+                            self.assertIn("bonus-popup-toast", detail["occluder"]["class_tokens"])
+                            self.assertIn("bonus-popup-toast", detail["portal"]["host_class_tokens"])
+                            self.assertIn("close-x", detail["close"]["class_tokens"])
+                            self.assertNotIn("private", str(detail))
+                            self.assertEqual(page.evaluate("contacts"), 0)
+            browser.close()
+
+    def test_original_field_only(self) -> None:
+        from playwright.sync_api import sync_playwright
+        from surebet.execution.adapters.driver import ActiveCdpPageDriver
+
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=_find_chrome(), args=[
+                "--disable-background-networking", "--host-resolver-rules=MAP * ~NOTFOUND"])
+            page = browser.new_page(offline=True, service_workers="block")
+            session = page.context.new_cdp_session(page)
+
+            class Client:
+                def send(self, method, params, **kwargs):
+                    return session.send(method, params)
+
+            for backend in ("cdp", "pw"):
+                for phase, mutation in (
+                    ("before", "stake.type='password'"),
+                    ("before", "stake.autocomplete='one-time-code'"),
+                    ("before", "stake.autocomplete='current-password'"),
+                    ("before", "stake.name='otp'"),
+                    ("before", "stake.name='slip-pin'"),
+                    ("audit", "stake.replaceWith(stake.cloneNode())"),
+                    ("audit", "stake.type='number'"),
+                    ("focus", "stake.dataset.atid='other'"),
+                    ("focus", "stake.type='password'"),
+                    ("focus", "stake.replaceWith(stake.cloneNode())"),
+                    ("focus", "other.focus()"),
+                    ("focus", "other.focus();stake.focus()"),
+                    ("beforeinput", "if(e.inputType==='insertText')other.focus()"),
+                    ("beforeinput", "if(e.inputType==='insertText')stake.type='password'"),
+                    ("beforeinput", "if(e.inputType==='insertText'){stake.type='password';e.stopPropagation()}"),
+                    ("beforeinput", "if(e.inputType==='insertText'){stake.autocomplete='one-time-code';e.stopPropagation()}"),
+                    ("keydown", "e.preventDefault()"),
+                    ("keyup", "if(e.key==='a')other.focus()"),
+                    ("keyup", "if(e.key==='Backspace')other.focus()"),
+                    ("input", "if(e.inputType==='deleteContentBackward')other.focus()"),
+                    ("read", "stake.type='password'"),
+                    ("read", "stake.autocomplete='one-time-code'"),
+                    ("read", "stake.replaceWith(stake.cloneNode())"),
+                    ("ok", ""),
+                ):
+                    if backend == "pw" and "Back" in mutation:
+                        continue  # PW replaces the selection without a separate deletion.
+                    with self.subTest(backend=backend, phase=phase, mutation=mutation):
+                        page.set_content('<input id="stake" value="1"><input id="other">')
+                        page.evaluate("""() => {
+                            window.writes = window.sensitiveReads = 0;
+                            const value = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+                            Object.defineProperty(stake, 'value', {
+                                get() {
+                                    if (this.type === 'password' || this.autocomplete ||
+                                        ['otp','slip-pin'].includes(this.name)) sensitiveReads++;
+                                    return value.get.call(this);
+                                },
+                                set: value.set
+                            });
+                            document.oninput = e => {
+                                if (e.inputType !== 'deleteContentBackward') writes++;
+                            };
+                        }""")
+                        if phase == "before":
+                            page.evaluate(f"() => {{ {mutation} }}")
+                        elif phase in ("focus", "keydown", "keyup", "input", "beforeinput"):
+                            page.evaluate(f"() => stake.addEventListener('{phase}', e => {{ {mutation} }})")
+                        if backend == "cdp":
+                            target = ActiveCdpPageDriver(Client(), session_id="offline").query_all("#stake")[0]
+                        else:
+                            target = PlaywrightElement(page.locator("#stake"))
+                        if phase == "before":
+                            self.assertEqual(target.input_value(), "")
+                        else:
+                            target.assert_hit_target()
+                        if phase == "audit":
+                            page.evaluate(f"() => {{ {mutation} }}")
+                        if phase in ("ok", "read"):
+                            target.fill("57")
+                            page.evaluate(f"() => {{ {mutation} }}")
+                            self.assertEqual(target.input_value(), "57" if phase == "ok" else "")
+                        else:
+                            with self.assertRaises(BrowserDriverError) as err:
+                                target.fill("57", timeout_ms=600)
+                            if phase not in ("audit", "before"):
+                                self.assertIs(type(err.exception), BrowserDriverError)
+                            self.assertEqual(page.evaluate("writes"), 0)
+                            self.assertEqual(page.evaluate("other.value"), "")
+                            self.assertEqual(target.input_value(), "")
+                        self.assertEqual(page.evaluate("sensitiveReads"), 0)
+            browser.close()
+
+    def test_playwright_failed_hover_original_node_only(self) -> None:
+        from playwright.sync_api import sync_playwright
+
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=_find_chrome(), args=[
+                "--disable-background-networking", "--host-resolver-rules=MAP * ~NOTFOUND"])
+            page = browser.new_page(offline=True, service_workers="block")
+            for marker, replace in (("bonus-popup-toast", False), ("bonus-manager-popup-root", False),
+                                    ("bonus-popup-toast", True), ("", False)):
+                with self.subTest(marker=marker, replace=replace):
+                    page.set_content('<button id="t">Target</button>')
+                    page.mouse.move(400, 400)
+                    page.evaluate("""([marker, replace]) => {
+                        window.presses = 0; document.onmousedown = () => window.presses++;
+                        const t = document.querySelector('#t');
+                        t.onmouseenter = () => {
+                            if (replace) t.replaceWith(t.cloneNode(true));
+                            if (marker) document.body.insertAdjacentHTML('beforeend',
+                              `<div class="private123 ${marker}" style="position:fixed;inset:0">
+                               <button class="close-x" style="position:absolute;right:0">X</button></div>`);
+                        };
+                    }""", [marker, replace])
+                    loc = page.locator("#t").nth(0)
+                    handle = loc.element_handle()
+                    loc.element_handle = lambda **kw: handle
+                    hover = handle.hover
+                    calls = []
+
+                    def fail_hover(**kwargs):
+                        calls.append("hover")
+                        hover(**kwargs)
+                        raise TimeoutError("private-playwright-message")
+
+                    handle.hover = fail_hover
+                    with self.assertRaises(BrowserDriverError) as ctx:
+                        PlaywrightElement(loc).click(timeout_ms=500)
+                    self.assertIs(type(ctx.exception), BrowserDriverError)
+                    self.assertNotIn("private", str(ctx.exception))
+                    self.assertEqual(calls, ["hover"])
+                    self.assertEqual(page.evaluate("window.presses"), 0)
+                    detail = getattr(ctx.exception, "detail", None)
+                    if replace or not marker:
+                        self.assertIsNone(detail)
+                    else:
+                        self.assertEqual(detail["reason"], "occluded")
+                        self.assertEqual(detail["occluder"]["class_tokens"], [marker])
+                        self.assertEqual(detail["portal"], {"present": True, "host_tag": "div",
+                                                           "host_class_tokens": [marker]})
+                        self.assertEqual(detail["close"], {"present": True, "tag": "button",
+                                                          "class_tokens": ["close-x"]})
+            browser.close()
+
+    def test_playwright_successful_hover_cannot_retarget_nth(self) -> None:
+        from playwright.sync_api import sync_playwright
+
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=_find_chrome(), args=[
+                "--disable-background-networking", "--host-resolver-rules=MAP * ~NOTFOUND"])
+            page = browser.new_page(offline=True, service_workers="block")
+            page.set_content("""<button>Private target</button><script>
+                window.presses = 0; document.onmousedown = () => window.presses++;
+                const t = document.querySelector('button');
+                t.onmouseenter = () => t.replaceWith(t.cloneNode(true));
+            </script>""")
+            class ObstructedFrame(PlaywrightElement):
+                def _hit_result(self, cx, cy, *, timeout_ms=5000):
+                    return {"ok": False, "reason": "obstructed-frame"}
+
+            with self.assertRaises(ElementClickInterceptedError) as blocked:
+                ObstructedFrame(page.locator("button").nth(0)).click(timeout_ms=500)
+            self.assertEqual(blocked.exception.reason, "obstructed-frame")
+            self.assertTrue(page.evaluate("t.isConnected"))
+            with self.assertRaises(BrowserDriverError) as ctx:
+                PlaywrightElement(page.locator("button").nth(0)).click(timeout_ms=500)
+            self.assertNotIn("Private target", str(ctx.exception))
+            self.assertTrue(page.evaluate("!t.isConnected"))
+            self.assertEqual(page.evaluate("window.presses"), 0)
+            browser.close()
+
     def test_real_chromium_overlay_occluded_fail_closed_with_evidence(self) -> None:
         from surebet.execution.adapters.driver import ActiveCdpPageDriver
 
@@ -3409,8 +3934,10 @@ class TestRealChromiumHitTarget(unittest.TestCase):
             drv.goto(f"http://127.0.0.1:{page.port}/")
             els = drv.query_all("#i")
             self.assertTrue(els)
-            with self.assertRaises(ElementClickInterceptedError):
+            with self.assertRaises(BrowserDriverError) as err:
                 els[0].fill("5")
+            self.assertIs(type(err.exception), BrowserDriverError)
+            self.assertEqual(els[0].input_value(), "")
         finally:
             page.stop()
             self._cleanup(proc, prof)
