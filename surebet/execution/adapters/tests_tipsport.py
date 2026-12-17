@@ -6,7 +6,8 @@ from pathlib import Path
 from playwright.sync_api import TimeoutError as PlaywrightTimeout, sync_playwright
 
 from ..audit import AuditRecorder, read_attempt
-from .base import AdapterSubmitStatus, PilotLockError
+from ..adapter import CancelTicketRequest
+from .base import AdapterPrepareStatus, AdapterSubmitStatus, PilotLockError, StornoStatus
 from .driver import BrowserDriverError
 from .tipsport import TipsportSKAdapter
 
@@ -80,9 +81,56 @@ class TipsportTests(unittest.TestCase):
         self.assertEqual(self.page.locator('aside').inner_text(), 'Tiket je prázdny.')
         self.assertFalse(self.page.evaluate('!!window.submitted'))
 
-    def test_receipt_and_conditional_storno(self):
-        self.page.set_content('<div data-atid="ticketReceipt" data-ticket-id="TS-12345" data-status="accepted" data-odds="2.10" data-stake-cents="500">Prijatý</div>')
+    def test_obscured_known_button(self):
+        self.html += '<div style="position:fixed;inset:0;z-index:10"></div>'
+        self.assertFalse(self.prepare().ready)
+        self.assertTrue(self.page.locator('#tp-cookie').is_visible())
+        self.assertEqual(self.page.locator('aside').inner_text(), 'Tiket je prázdny.')
+
+    def test_wrong_url_audited_before_navigation(self):
+        with tempfile.TemporaryDirectory() as tmp, AuditRecorder(
+                audit_root=Path(tmp), bookmaker='TipsportSK', dry_run=True) as rec:
+            for url in (None, 'https://example.invalid/kurzy/zapas/a/123', 'https://www.tipsport.sk/'):
+                result = self.adapter.prepare_leg(url, 'Výsledok', 'Alpha', 5, '2.00', audit=rec)
+                self.assertEqual(result.status, AdapterPrepareStatus.NAVIGATION_ERROR)
+                self.assertIsNotNone(result.audit_step_seq)
+            self.assertEqual(self.page.url, 'about:blank')
+            self.assertEqual([s['outcome'] for s in read_attempt(rec.attempt_dir).steps], ['unsafe_url'] * 3)
+
+    def test_receipt_requires_one_visible_ticket_id(self):
+        receipt = '<div data-atid="ticketReceipt" data-ticket-id="TS-12345" data-status="accepted" data-odds="2.10" data-stake-cents="500">Prijatý</div>'
+        hidden = receipt.replace('<div ', '<div hidden ')
+        for html in (hidden, receipt.replace('TS-12345', '   '), receipt + receipt):
+            self.page.set_content(html)
+            self.assertIsNone(self.adapter._inspect_receipt_modal())
+        self.page.set_content(hidden + receipt)
         self.assertEqual(self.adapter._inspect_receipt_modal()['ticket_id'], 'TS-12345')
-        self.assertFalse(self.adapter.cancel_leg_online('TS-12345').verified)
+
+    def test_conditional_storno(self):
+        header = '<header data-logged-in="true"><span data-atid="account-balance">50 EUR</span></header>'
+        row = '''<div data-atid="openTicketRow" data-ticket-id="TS-12345" data-stake-cents="500" {}>
+        <button data-atid="btnStorno" onclick="window.cancelled=true">Storno</button>
+        <span data-atid="stornoCountdown">00:12</span></div>'''
+        active = row.format('data-storno-activated="true"')
+        for attr in ('', 'data-storno-activated="false"'):
+            self.page.set_content(header + row.format(attr) + active.replace('TS-12345', 'TS-67890'))
+            failed = self.adapter.cancel_leg_online('TS-12345')
+            self.assertTrue(failed.session_health.healthy)
+            self.assertEqual(failed.status, StornoStatus.STORNO_FAILED)
+            self.assertEqual(failed.reason, 'storno_button_not_found')
+        self.page.set_content(header + active)
+        req = CancelTicketRequest('exec', 'intent', 'cmd', 'TipsportSK', 'TS-12345', 500, 100, 145,
+                                  ticket_storno_deadline_at=157)
+        for halt in (self.adapter.cancel_leg_online('TS-12345', accepted_at=100, now_ts=145),
+                     self.adapter.cancel_leg_online(req)):
+            self.assertEqual(halt.status, StornoStatus.DRY_RUN_HALT, halt)
+            self.assertIsNotNone(halt.storno_xy)
+            self.assertFalse(halt.verified)
+        self.assertEqual(self.adapter.cancel_leg_online(req, now_ts=158).reason, 'storno_window_expired')
+        self.assertEqual(self.adapter.cancel_leg_online(req, event_start_at=140).reason, 'event_already_started')
+        self.assertEqual(self.adapter.cancel_leg_online(req, now_ts=99).reason, 'invalid_timestamps')
+        self.page.set_content(header + active.replace('00:12', '00:00'))
+        self.assertEqual(self.adapter.cancel_leg_online('TS-12345').reason, 'storno_window_expired')
+        self.assertFalse(self.page.evaluate('!!window.cancelled'))
         with self.assertRaises(PilotLockError):
             self.adapter.cancel_leg_online('TS-12345', dry_run=False)

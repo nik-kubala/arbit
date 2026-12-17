@@ -4,12 +4,15 @@ execution/storno.py: conditional online cancellation, at least 30 s if activated
 not a fixed deadline. Never infer activation from elapsed time or a receipt.
 Authenticated controls are provisional; only the guest offer/row has R18 evidence.
 """
+import math
 import re
 from decimal import Decimal
 
+from ..adapter import CancelTicketRequest
 from ..readers.selectors import TIPSPORT_SELECTORS as R
-from .base import ActiveSelectorMap, BaseBrowserExecutionAdapter, PilotLockError, _is_unsafe_control
-from .driver import BrowserDriverError, UnsafeNavigationUrlError
+from .base import (ActiveSelectorMap, AnomalyCode, BaseBrowserExecutionAdapter, PilotLockError,
+                   StornoResult, StornoStatus, _clean_ticket_id, _is_unsafe_control)
+from .driver import BrowserDriverError
 
 _MATCH = re.compile(r'https://www\.tipsport\.sk/kurzy/zapas/[\w-]+/([0-9]+)(?:/co-sa-tipuje)?/?')
 _PRICE = re.compile(r'[0-9]+\.[0-9]{2}')
@@ -27,10 +30,19 @@ TIPSPORT_ACTIVE_SELECTORS = ActiveSelectorMap(
     betslip_stake_input=R.betslip_stake_input, betslip_payout=R.betslip_payout,
     stake_cap_banner=R.stake_cap_banner, submit_button=('[data-atid="btnSubmit"]',),
     ticket_receipt=R.ticket_receipt, open_ticket_row=R.open_ticket_row,
-    storno_button=('[data-storno-activated="true"] button[data-atid="btnStorno"]',),
+    storno_button=('button[data-atid="btnStorno"]',),
     storno_countdown=R.storno_countdown, ledger_credit_row=R.ledger_credit_row,
     unsafe_action_selectors=R.unsafe_action_selectors,
 )
+
+
+def _click_errors():
+    # R24 Playwright propagates its own errors; CDP-only installations need no Playwright.
+    try:
+        from playwright.sync_api import Error as PlaywrightError
+    except ImportError:
+        return (BrowserDriverError,)
+    return BrowserDriverError, PlaywrightError
 
 
 class TipsportSKAdapter(BaseBrowserExecutionAdapter):
@@ -40,16 +52,15 @@ class TipsportSKAdapter(BaseBrowserExecutionAdapter):
         return TIPSPORT_ACTIVE_SELECTORS
 
     def prepare_leg(self, match_url, *args, **kwargs):
-        match = _MATCH.fullmatch(match_url)
-        if not match:
-            raise UnsafeNavigationUrlError('Expected Tipsport SK match URL')
-        self._fixture = match[1]
+        match = _MATCH.fullmatch(match_url) if isinstance(match_url, str) else None
+        self._fixture = match[1] if match else None
         self._pick = None
-        return super().prepare_leg(match_url, *args, **kwargs)
+        # Route invalid targets through the base URL audit without retaining an untrusted URL.
+        return super().prepare_leg(match_url if match else '', *args, **kwargs)
 
     def _same_match(self):
         match = _MATCH.fullmatch(self._driver.url)
-        return match and match[1] == self._fixture
+        return match is not None and match[1] == getattr(self, '_fixture', None)
 
     def _dismiss_known(self):
         for root, label in (('#tp-cookie', 'Odmietnuť všetko'), ('#tp-promo', 'NEMÁM ZÁUJEM')):
@@ -62,7 +73,7 @@ class TipsportSKAdapter(BaseBrowserExecutionAdapter):
                 return False
             try:
                 buttons[0].click(timeout_ms=int(self._action_timeout_s * 1000))
-            except BrowserDriverError:
+            except _click_errors():
                 return False
             if any(e.is_visible() for e in self._driver.query_all(root)):
                 return False
@@ -109,10 +120,13 @@ class TipsportSKAdapter(BaseBrowserExecutionAdapter):
         return info
 
     def _inspect_receipt_modal(self):
-        receipts = self._driver.query_all(','.join(self._selectors.ticket_receipt))
-        if len(receipts) != 1 or not receipts[0].get_attribute('data-ticket-id'):
+        receipts = [el for el in self._driver.query_all(','.join(self._selectors.ticket_receipt))
+                    if el.is_visible()]
+        if len(receipts) != 1:
             return None
-        return super()._inspect_receipt_modal()
+        tid = _clean_ticket_id(receipts[0].get_attribute('data-ticket-id'))
+        receipt = super()._inspect_receipt_modal() if tid else None
+        return receipt if receipt and receipt['ticket_id'] == tid else None
 
     def _find_scoped_storno_button(self, ticket_row):
         if ticket_row.get_attribute('data-storno-activated') != 'true':
@@ -124,7 +138,49 @@ class TipsportSKAdapter(BaseBrowserExecutionAdapter):
             raise PilotLockError('Tipsport offline only')
         return super().submit_leg(prepared_leg, dry_run=True, **kwargs)
 
-    def cancel_leg_online(self, ticket_id, *, dry_run=True, **kwargs):
+    def cancel_leg_online(self, ticket_id, *, dry_run=True, accepted_at=None, placed_at=None,
+                          event_start_at=None, now_ts=None, **kwargs):
         if dry_run is not True:
             raise PilotLockError('Tipsport offline only')
-        return super().cancel_leg_online(ticket_id, dry_run=True, **kwargs)
+        deadline = None
+        if isinstance(ticket_id, CancelTicketRequest):
+            req = ticket_id
+            if req.bookmaker != self.BOOKMAKER:
+                raise ValueError('Wrong bookmaker for Tipsport cancellation')
+            for key, value in (('expected_refund_cents', req.expected_refund_cents),
+                               ('accepted_at', req.accepted_at)):
+                supplied = kwargs.get(key) if key != 'accepted_at' else accepted_at
+                if supplied is not None and supplied != value:
+                    raise ValueError(f'CancelTicketRequest disagrees with {key}')
+            kwargs['expected_refund_cents'] = req.expected_refund_cents
+            ticket_id, accepted_at = req.ticket_id, req.accepted_at
+            if now_ts is None:
+                now_ts = req.requested_at
+            if req.event_start_at is not None:
+                event_start_at = min(event_start_at, req.event_start_at) if event_start_at is not None else req.event_start_at
+            deadline = req.ticket_storno_deadline_at
+        if not isinstance(ticket_id, str) or not _clean_ticket_id(ticket_id):
+            raise ValueError('Expected ticket ID or CancelTicketRequest')
+        if accepted_at is not None and placed_at is not None and accepted_at != placed_at:
+            raise ValueError('accepted_at and placed_at disagree')
+        accepted = accepted_at if accepted_at is not None else placed_at
+        now = self._now(now_ts)
+        # Base treats min_window_seconds as a deadline. Enforce actual bounds here;
+        # base still requires an active ticket control and checks the displayed countdown.
+        reason = None
+        if not math.isfinite(now) or (accepted is not None and (not math.isfinite(accepted) or now < accepted)):
+            reason = 'invalid_timestamps'
+        elif event_start_at is not None and not math.isfinite(event_start_at):
+            reason = 'invalid_event_start'
+        elif event_start_at is not None and now >= event_start_at:
+            reason = 'event_already_started'
+        elif deadline is not None and now >= deadline:
+            reason = 'storno_window_expired'
+        if reason:
+            code = AnomalyCode.STORNO_WINDOW_EXPIRED if reason == 'storno_window_expired' else AnomalyCode.STORNO_FAILED
+            seq = self._record_audit(audit=self._resolve_audit(kwargs.get('audit')), leg=kwargs.get('leg'),
+                                     state='STORNO', action='error', ticket_id=ticket_id,
+                                     outcome=reason, error_code=code.value)
+            return StornoResult(StornoStatus.STORNO_FAILED, self.BOOKMAKER, ticket_id, True, False,
+                                now, reason=reason, anomaly_code=code, audit_step_seq=seq)
+        return super().cancel_leg_online(ticket_id, dry_run=True, now_ts=now, **kwargs)
