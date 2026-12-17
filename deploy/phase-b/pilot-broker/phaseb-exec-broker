@@ -466,13 +466,16 @@ class _WarmBrowserPoolManager:
         with self._pool_lock:
             return self._close_failed or bool(self._closing)
 
-    def set_close_failed(self, failed: bool) -> None:
+    def set_close_failed(self, failed: bool) -> bool:
         with self._pool_lock:
+            if not failed and self._closing:
+                return False
             self._close_failed = failed
             if failed:
                 self._warm_cancel_event.set()
                 self._desired_warm = False
                 self._desired_reason = CLOSE_UNCONFIRMED
+            return True
 
     @property
     def desired_warm(self) -> bool:
@@ -1610,10 +1613,10 @@ class ExecBrokerHandler:
         return self._close_failed or getattr(self._browsers, "has_unconfirmed_close", False) is True
 
     def _set_close_failed(self, failed: bool) -> None:
-        self._close_failed = failed
         setter = getattr(self._browsers, "set_close_failed", None)
-        if callable(setter):
-            setter(failed)
+        if callable(setter) and setter(failed) is False:
+            return
+        self._close_failed = failed
 
     def _close_error(self) -> dict[str, Any]:
         return _json_err(503, CLOSE_UNCONFIRMED, "Ukončenie prehliadača nie je potvrdené.")
@@ -1702,7 +1705,7 @@ class ExecBrokerHandler:
                     pass
                 self._warm_lock_fd = None
 
-    def _stop_browsers(self, reason: str, *, propagate: bool = False) -> None:
+    def _stop_browsers(self, reason: str, *, full_cleanup: bool = False) -> None:
         try:
             if self._is_warm_pool():
                 self._browsers.warm_sync(False, reason=reason, blocking=True)
@@ -1710,10 +1713,9 @@ class ExecBrokerHandler:
                 self._browsers.close_browser()
         except Exception:
             self._set_close_failed(True)
-            if propagate:
-                raise
         else:
-            self._set_close_failed(False)
+            if full_cleanup:
+                self._set_close_failed(False)
 
     def _end_cleanup(self, *, stopped: bool) -> None:
         # Keep the claim through both unlocks. A shutdown arriving after the
@@ -1735,7 +1737,7 @@ class ExecBrokerHandler:
             self._cleanup_stopping = False
             self._cleanup_in_flight = False
 
-    def _finish_attempt_cleanup(self, *, reason: str, expected_session: Any) -> None:
+    def _finish_attempt_cleanup(self, *, reason: str, expected_session: Any, full_cleanup: bool = False) -> None:
         with self._state_lock:
             if not self._cleanup_in_flight or self._active_audit_session is not expected_session:
                 return
@@ -1745,13 +1747,13 @@ class ExecBrokerHandler:
             pending = self._pending_warm_teardown_reason
 
         try:
-            if expected_session is not None and reason != "attempt_finished":
+            if expected_session is not None and (full_cleanup or reason != "attempt_finished"):
                 try:
                     expected_session.close()
                 except Exception:
                     pass
 
-            if (reason == "attempt_finished" and not pending and self._is_warm_pool()
+            if (not full_cleanup and reason == "attempt_finished" and not pending and self._is_warm_pool()
                     and getattr(self._browsers, "desired_warm", False)):
                 try:
                     for bk in WARM_BOOKMAKER_ORDER:
@@ -1773,7 +1775,7 @@ class ExecBrokerHandler:
                 self._active_dry_run = True
                 self._pending_warm_teardown_reason = None
             if pending:
-                self._stop_browsers(pending, propagate=reason == "attempt_finished")
+                self._stop_browsers(pending, full_cleanup=full_cleanup)
         finally:
             self._end_cleanup(stopped=bool(pending))
 
@@ -1786,7 +1788,7 @@ class ExecBrokerHandler:
                 return
             self._cleanup_in_flight = True
             session = self._active_audit_session
-        self._finish_attempt_cleanup(reason=reason, expected_session=session)
+        self._finish_attempt_cleanup(reason=reason or "shutdown", expected_session=session, full_cleanup=True)
 
     def check_idle_expiry(self) -> None:
         with self._state_lock:
@@ -1964,6 +1966,8 @@ class ExecBrokerHandler:
             blocking = bool(req.get("blocking", False))
             clear_holdoff = bool(req.get("clear_holdoff", False))
             if not self._is_warm_pool():
+                if self._close_blocked():
+                    return self._close_error()
                 return {"ok": True, "warm_pool": _default_off_warm_pool()}
             with self._state_lock:
                 if self._starting_attempt or (self._cleanup_in_flight and self._active_attempt_id is None):
@@ -2044,7 +2048,7 @@ class ExecBrokerHandler:
                 else:
                     self._browsers.close_browser()
                     torn = [bk] if bk else list(WARM_BOOKMAKER_ORDER)
-                if bk is None or not self._is_warm_pool():
+                if bk is None:
                     self._set_close_failed(False)
                 if self._close_blocked():
                     return self._close_error()
