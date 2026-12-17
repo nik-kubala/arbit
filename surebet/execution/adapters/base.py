@@ -103,7 +103,9 @@ from ..state_machine import PHASE_B_LIVE_EXECUTION_ENV, ProviderOutcomeProof
 from ..storno import canonical_bookmaker, evaluate_storno_window, get_storno_rule
 from .driver import (
     BrowserDriver,
+    BrowserDriverError,
     BrowserElement,
+    ElementClickInterceptedError,
     NavigationResponse,
     UnsafeNavigationUrlError,
     assert_safe_http_url,
@@ -1843,18 +1845,109 @@ class BaseBrowserExecutionAdapter:
                 return sel, els
         return None, []
 
+    def _assert_hit_target_safe(self, el: BrowserElement) -> Optional[str]:
+        self._last_hit_error = None
+        fn = getattr(el, "assert_hit_target", None)
+        if not callable(fn):
+            return None
+        try:
+            fn()
+        except ElementClickInterceptedError as exc:
+            self._last_hit_error = exc  # type: ignore[attr-defined]
+            return sanitize_text(str(exc)) or "hit_target_intercepted"
+        except BrowserDriverError as exc:
+            return sanitize_text(str(exc)) or "hit_target_unverifiable"
+        return None
+
+    def _input_failure(
+        self, exc: BaseException, *, selector: Optional[str]
+    ) -> tuple[str, dict[str, Any], str]:
+        """Classify a pre-press input failure: obstruction vs plain driver error (never masked)."""
+        brief = sanitize_text(str(exc))[:200]
+        if isinstance(exc, ElementClickInterceptedError):
+            return "hit_target_blocked", self._occlusion_meta(selector=selector, exc=exc), f"hit_target_blocked:{brief}"
+        return "input_driver_error", {"input_error": brief, "selector": selector}, f"input_driver_error:{brief}"
+
+    def _occlusion_meta(self, *, selector: Optional[str], exc: Optional[BaseException] = None) -> dict[str, Any]:
+        if exc is None:
+            exc = getattr(self, "_last_hit_error", None)
+        intercepted = isinstance(exc, ElementClickInterceptedError)
+        msg = sanitize_text(str(exc)) if exc is not None else ""
+        meta: dict[str, Any] = {
+            "hit_target": "blocked" if intercepted else "unverified",
+            "hit_target_reason": msg or ("hit_target_intercepted" if intercepted else "not_intercepted"),
+            "hit_target_selector": selector,
+            "hit_target_check": "assert_hit_target",
+        }
+        # HitTarget certified evidence: exc.detail / exc.to_dict() ->
+        # {reason, cx, cy, occluder, portal, close} from static token shapes only.
+        detail: Optional[Mapping[str, Any]] = None
+        if intercepted and exc is not None:
+            for attr in ("detail",):
+                val = getattr(exc, attr, None)
+                if isinstance(val, Mapping):
+                    detail = val
+                    break
+            if detail is None:
+                to_dict = getattr(exc, "to_dict", None)
+                if callable(to_dict):
+                    try:
+                        d = to_dict()
+                    except Exception:
+                        d = None
+                    if isinstance(d, Mapping):
+                        detail = d
+        if detail is not None:
+            reason = detail.get("reason")
+            if isinstance(reason, str) and reason:
+                meta["hit_reason"] = sanitize_text(reason)[:200]
+            for axis in ("cx", "cy"):
+                val = detail.get(axis)
+                if isinstance(val, int) and not isinstance(val, bool):
+                    meta[axis] = val
+            for scope in ("occluder", "portal", "close"):
+                marker = detail.get(scope)
+                if isinstance(marker, Mapping):
+                    sub: dict[str, Any] = {}
+                    for key in ("tag", "class", "classes", "role", "data_test", "selector"):
+                        val = marker.get(key)
+                        if isinstance(val, str) and val:
+                            sub[key] = sanitize_text(val)[:200]
+                        elif isinstance(val, (list, tuple)) and val and all(isinstance(x, str) for x in val):
+                            sub[key] = [sanitize_text(x)[:200] for x in list(val)[:4]]
+                    if sub:
+                        meta[scope] = sub
+        elif exc is not None:
+            marker = getattr(exc, "safe_marker", None)
+            if isinstance(marker, Mapping):
+                for key in ("hit_reason", "occluder_tag", "occluder_class", "occluder_selector"):
+                    val = marker.get(key)
+                    if isinstance(val, str) and val:
+                        meta[key] = sanitize_text(val)[:200]
+        if selector is not None:
+            meta["candidate_scoped_selector"] = sanitize_text(selector)[:300]
+        return meta
+
     def _prepare_click_target(
         self,
         el: BrowserElement,
     ) -> tuple[Optional[tuple[int, int]], Optional[str]]:
+        self._last_hit_error = None
         if not el.is_visible():
             return None, "element_not_visible"
         if not el.is_enabled():
             return None, "element_disabled"
+        hit_err = self._assert_hit_target_safe(el)
+        if hit_err is not None:
+            return None, f"hit_target_blocked:{hit_err}"
         el.scroll_into_view()
         box = el.bounding_box()
         if box is None or not box.is_valid:
             return None, "element_missing_bounding_box"
+        # Re-validate after scroll: element may have moved under an overlay.
+        hit_err2 = self._assert_hit_target_safe(el)
+        if hit_err2 is not None:
+            return None, f"hit_target_blocked:{hit_err2}"
         return box.center_xy, None
 
     # ------------------------------------------------------------------
@@ -2725,13 +2818,52 @@ class BaseBrowserExecutionAdapter:
                 )
             clr_xy, clr_err = self._prepare_click_target(clr_els[0])
             if clr_err is not None or clr_xy is None:
+                seq = self._record_audit(
+                    audit=eff_audit,
+                    leg=leg,
+                    state="PREPARE",
+                    action="clear_betslip",
+                    selector=clr_sel,
+                    expected_odds=target_ref_odds,
+                    stake_eur=valid_stake,
+                    outcome="hit_target_blocked" if (clr_err or "").startswith("hit_target_blocked") else "betslip_clear_unclickable",
+                    error_code=AnomalyCode.DOM_SELECTOR_MISSING.value,
+                    error=clr_err,
+                    after_screenshot=self._safe_screenshot(),
+                    meta=self._occlusion_meta(selector=clr_sel),
+                )
                 return _fail(
                     AdapterPrepareStatus.BETSLIP_NOT_EMPTY,
                     f"betslip_clear_unclickable:{clr_err}",
                     anomaly=AnomalyCode.DOM_SELECTOR_MISSING,
                     health=health,
+                    audit_seq=seq,
                 )
-            clr_els[0].click()
+            try:
+                clr_els[0].click()
+            except BrowserDriverError as exc:
+                outcome, meta, reason = self._input_failure(exc, selector=clr_sel)
+                seq = self._record_audit(
+                    audit=eff_audit,
+                    leg=leg,
+                    state="PREPARE",
+                    action="clear_betslip",
+                    selector=clr_sel,
+                    expected_odds=target_ref_odds,
+                    stake_eur=valid_stake,
+                    outcome=outcome,
+                    error_code=AnomalyCode.DOM_SELECTOR_MISSING.value,
+                    error=sanitize_text(str(exc)),
+                    after_screenshot=self._safe_screenshot(),
+                    meta=meta,
+                )
+                return _fail(
+                    AdapterPrepareStatus.BETSLIP_NOT_EMPTY,
+                    f"betslip_clear_click_failed:{reason}",
+                    anomaly=AnomalyCode.DOM_SELECTOR_MISSING,
+                    health=health,
+                    audit_seq=seq,
+                )
             self._driver.wait_ms(200)
             is_empty_after, empty_reason_after = self._is_betslip_clean_empty()
             if not is_empty_after:
@@ -2868,15 +3000,57 @@ class BaseBrowserExecutionAdapter:
 
         pick_xy, pick_err = self._prepare_click_target(target_el)
         if pick_err is not None or pick_xy is None:
+            seq = self._record_audit(
+                audit=eff_audit,
+                leg=leg,
+                state="PREPARE",
+                action="click_selection",
+                selector=sel_css,
+                expected_odds=target_ref_odds,
+                stake_eur=valid_stake,
+                outcome="hit_target_blocked" if (pick_err or "").startswith("hit_target_blocked") else "selection_unclickable",
+                error_code=AnomalyCode.DOM_SELECTOR_MISSING.value,
+                error=pick_err,
+                after_screenshot=self._safe_screenshot(),
+                meta=self._occlusion_meta(selector=sel_css),
+            )
             return _fail(
                 AdapterPrepareStatus.SELECTION_NOT_FOUND,
                 f"selection_unclickable:{pick_err}",
                 anomaly=AnomalyCode.DOM_SELECTOR_MISSING,
                 health=health,
+                audit_seq=seq,
             )
         pick_text = _norm_text(target_el.inner_text())
         before_pick_png = self._safe_screenshot()
-        target_el.click()
+        try:
+            target_el.click()
+        except BrowserDriverError as exc:
+            outcome, meta, reason = self._input_failure(exc, selector=sel_css)
+            seq = self._record_audit(
+                audit=eff_audit,
+                leg=leg,
+                state="PREPARE",
+                action="click_selection",
+                selector=sel_css,
+                element_text=pick_text,
+                click_xy=pick_xy,
+                expected_odds=target_ref_odds,
+                stake_eur=valid_stake,
+                outcome=outcome,
+                error_code=AnomalyCode.DOM_SELECTOR_MISSING.value,
+                error=sanitize_text(str(exc)),
+                before_screenshot=before_pick_png,
+                after_screenshot=self._safe_screenshot(),
+                meta=meta,
+            )
+            return _fail(
+                AdapterPrepareStatus.SELECTION_NOT_FOUND,
+                f"selection_click_failed:{reason}",
+                anomaly=AnomalyCode.DOM_SELECTOR_MISSING,
+                health=health,
+                audit_seq=seq,
+            )
 
         deadline = time.monotonic() + self._action_timeout_s
         legs: list[BrowserElement] = []
@@ -3045,16 +3219,60 @@ class BaseBrowserExecutionAdapter:
 
         stake_xy, stake_xy_err = self._prepare_click_target(stake_el)
         if stake_xy_err is not None or stake_xy is None:
+            seq = self._record_audit(
+                audit=eff_audit,
+                leg=leg,
+                state="PREPARE",
+                action="fill_stake",
+                selector=stake_sel,
+                expected_odds=min_odds,
+                observed_odds=observed_odds,
+                stake_eur=valid_stake,
+                outcome="hit_target_blocked" if (stake_xy_err or "").startswith("hit_target_blocked") else "stake_input_unclickable",
+                error_code=AnomalyCode.DOM_SELECTOR_MISSING.value,
+                error=stake_xy_err,
+                after_screenshot=self._safe_screenshot(),
+                meta=self._occlusion_meta(selector=stake_sel),
+            )
             return _fail(
                 AdapterPrepareStatus.ERROR,
                 f"stake_input_unclickable:{stake_xy_err}",
                 anomaly=AnomalyCode.DOM_SELECTOR_MISSING,
                 observed_odds=observed_odds,
                 health=post_pick_health,
+                audit_seq=seq,
             )
 
         before_stake_png = self._safe_screenshot()
-        stake_el.fill(str(valid_stake))
+        try:
+            stake_el.fill(str(valid_stake))
+        except BrowserDriverError as exc:
+            outcome, meta, reason = self._input_failure(exc, selector=stake_sel)
+            seq = self._record_audit(
+                audit=eff_audit,
+                leg=leg,
+                state="PREPARE",
+                action="fill_stake",
+                selector=stake_sel,
+                click_xy=stake_xy,
+                expected_odds=min_odds,
+                observed_odds=observed_odds,
+                stake_eur=valid_stake,
+                outcome=outcome,
+                error_code=AnomalyCode.DOM_SELECTOR_MISSING.value,
+                error=sanitize_text(str(exc)),
+                before_screenshot=before_stake_png,
+                after_screenshot=self._safe_screenshot(),
+                meta=meta,
+            )
+            return _fail(
+                AdapterPrepareStatus.ERROR,
+                f"stake_fill_failed:{reason}",
+                anomaly=AnomalyCode.DOM_SELECTOR_MISSING,
+                observed_odds=observed_odds,
+                health=post_pick_health,
+                audit_seq=seq,
+            )
         self._driver.wait_ms(150)
 
         readback_raw = stake_el.input_value()
@@ -3188,6 +3406,21 @@ class BaseBrowserExecutionAdapter:
             )
         sub_xy, sub_xy_err = self._prepare_click_target(sub_btn)
         if sub_xy_err is not None or sub_xy is None:
+            seq = self._record_audit(
+                audit=eff_audit,
+                leg=leg,
+                state="PREPARE",
+                action="submit_readiness",
+                selector=sub_sel,
+                expected_odds=min_odds,
+                observed_odds=fresh_odds,
+                stake_eur=valid_stake,
+                outcome="hit_target_blocked" if (sub_xy_err or "").startswith("hit_target_blocked") else "submit_unavailable",
+                error_code=AnomalyCode.DOM_SELECTOR_MISSING.value,
+                error=sub_xy_err,
+                after_screenshot=self._safe_screenshot(),
+                meta=self._occlusion_meta(selector=sub_sel),
+            )
             return _fail(
                 AdapterPrepareStatus.SUBMIT_UNAVAILABLE,
                 f"submit_button_unclickable:{sub_xy_err}",
@@ -3195,7 +3428,7 @@ class BaseBrowserExecutionAdapter:
                 observed_odds=fresh_odds,
                 payout_cents=payout_cents,
                 health=post_pick_health,
-                audit_seq=fill_seq,
+                audit_seq=seq,
             )
 
         stage_timings["fill_stake_ms"] = round(max(0.0, (time.monotonic() - stake_t0) * 1000.0), 2)
@@ -3244,7 +3477,23 @@ class BaseBrowserExecutionAdapter:
         if len(clr_els) == 1 and not _is_unsafe_control(clr_els[0]):
             xy, err = self._prepare_click_target(clr_els[0])
             if err is None and xy is not None:
-                clr_els[0].click()
+                try:
+                    clr_els[0].click()
+                except BrowserDriverError as exc:
+                    outcome, meta, reason = self._input_failure(exc, selector=clr_sel)
+                    self._record_audit(
+                        audit=eff_audit,
+                        leg=leg,
+                        state="CLEANUP",
+                        action="clear_betslip",
+                        selector=clr_sel,
+                        click_xy=xy,
+                        outcome="clear_incomplete",
+                        error=reason,
+                        after_screenshot=self._safe_screenshot(),
+                        meta=meta,
+                    )
+                    return False
                 self._driver.wait_ms(150)
                 ok, _r = self._is_betslip_clean_empty()
                 self._record_audit(
@@ -3255,10 +3504,28 @@ class BaseBrowserExecutionAdapter:
                     selector=clr_sel,
                     click_xy=xy,
                     outcome="ok" if ok else "clear_incomplete",
+                    error=None if ok else _r,
+                    after_screenshot=self._safe_screenshot(),
                 )
                 if ok:
                     return True
+                return False
+            # Unclickable clear control: record evidence, then fall through to the
+            # per-leg remove controls (different controls, never the same selector).
+            self._record_audit(
+                audit=eff_audit,
+                leg=leg,
+                state="CLEANUP",
+                action="clear_betslip",
+                selector=clr_sel,
+                outcome="clear_incomplete",
+                error=err,
+                after_screenshot=self._safe_screenshot(),
+                meta=self._occlusion_meta(selector=clr_sel),
+            )
         # Fallback: click individual safe remove controls (max 5 iterations) without touching unsafe buttons.
+        # Stop at the first driver/occlusion failure: never re-click the same control blindly.
+        last_err: Optional[str] = None
         for _ in range(5):
             rem_sel, rem_els = self._query_visible(self._selectors.betslip_remove_marker)
             safe_rems = [el for el in rem_els if not _is_unsafe_control(el)]
@@ -3266,8 +3533,25 @@ class BaseBrowserExecutionAdapter:
                 break
             xy, err = self._prepare_click_target(safe_rems[0])
             if err is not None or xy is None:
+                last_err = err
                 break
-            safe_rems[0].click()
+            try:
+                safe_rems[0].click()
+            except BrowserDriverError as exc:
+                _outcome, meta, last_err = self._input_failure(exc, selector=rem_sel)
+                self._record_audit(
+                    audit=eff_audit,
+                    leg=leg,
+                    state="CLEANUP",
+                    action="clear_betslip",
+                    selector=rem_sel,
+                    click_xy=xy,
+                    outcome="clear_incomplete",
+                    error=last_err,
+                    after_screenshot=self._safe_screenshot(),
+                    meta=meta,
+                )
+                return False
             self._driver.wait_ms(120)
             ok, _r = self._is_betslip_clean_empty()
             if ok:
@@ -3282,6 +3566,17 @@ class BaseBrowserExecutionAdapter:
                 )
                 return True
         ok_final, _r_final = self._is_betslip_clean_empty()
+        if not ok_final:
+            self._record_audit(
+                audit=eff_audit,
+                leg=leg,
+                state="CLEANUP",
+                action="clear_betslip",
+                outcome="clear_incomplete",
+                error=last_err or _r_final,
+                after_screenshot=self._safe_screenshot(),
+                meta=self._occlusion_meta(selector=None),
+            )
         return ok_final
 
     def recheck_prepared_leg(
@@ -3438,16 +3733,61 @@ class BaseBrowserExecutionAdapter:
         if current_dom_cents != stake_cents:
             stake_xy, stake_xy_err = self._prepare_click_target(stake_el)
             if stake_xy_err is not None or stake_xy is None:
+                seq = self._record_audit(
+                    audit=eff_audit,
+                    leg=leg,
+                    state="RECHECK",
+                    action="fill_stake",
+                    selector=stake_sel,
+                    expected_odds=min_odds,
+                    observed_odds=observed_odds,
+                    stake_eur=valid_stake,
+                    outcome="hit_target_blocked" if (stake_xy_err or "").startswith("hit_target_blocked") else "stake_input_unclickable",
+                    error_code=AnomalyCode.DOM_SELECTOR_MISSING.value,
+                    error=stake_xy_err,
+                    after_screenshot=self._safe_screenshot(),
+                    meta=self._occlusion_meta(selector=stake_sel),
+                )
                 return _fail(
                     AdapterPrepareStatus.SUBMIT_UNAVAILABLE,
                     f"recheck_stake_input_unclickable:{stake_xy_err}",
                     anomaly=AnomalyCode.DOM_SELECTOR_MISSING,
                     observed_odds=observed_odds,
                     health=health,
+                    audit_seq=seq,
                     reported_stake_eur=dom_stake_eur,
                 )
             before_png = self._safe_screenshot()
-            stake_el.fill(str(valid_stake))
+            try:
+                stake_el.fill(str(valid_stake))
+            except BrowserDriverError as exc:
+                outcome, meta, reason = self._input_failure(exc, selector=stake_sel)
+                seq = self._record_audit(
+                    audit=eff_audit,
+                    leg=leg,
+                    state="RECHECK",
+                    action="fill_stake",
+                    selector=stake_sel,
+                    click_xy=stake_xy,
+                    expected_odds=min_odds,
+                    observed_odds=observed_odds,
+                    stake_eur=valid_stake,
+                    outcome=outcome,
+                    error_code=AnomalyCode.DOM_SELECTOR_MISSING.value,
+                    error=sanitize_text(str(exc)),
+                    before_screenshot=before_png,
+                    after_screenshot=self._safe_screenshot(),
+                    meta=meta,
+                )
+                return _fail(
+                    AdapterPrepareStatus.SUBMIT_UNAVAILABLE,
+                    f"recheck_stake_fill_failed:{reason}",
+                    anomaly=AnomalyCode.DOM_SELECTOR_MISSING,
+                    observed_odds=observed_odds,
+                    health=health,
+                    audit_seq=seq,
+                    reported_stake_eur=dom_stake_eur,
+                )
             self._driver.wait_ms(150)
             readback_raw = stake_el.input_value()
             if not readback_raw:
@@ -3560,6 +3900,21 @@ class BaseBrowserExecutionAdapter:
             )
         sub_xy, sub_xy_err = self._prepare_click_target(sub_btn)
         if sub_xy_err is not None or sub_xy is None:
+            seq = self._record_audit(
+                audit=eff_audit,
+                leg=leg,
+                state="RECHECK",
+                action="submit_readiness",
+                selector=sub_sel,
+                expected_odds=min_odds,
+                observed_odds=observed_odds,
+                stake_eur=valid_stake,
+                outcome="hit_target_blocked" if (sub_xy_err or "").startswith("hit_target_blocked") else "submit_unavailable",
+                error_code=AnomalyCode.DOM_SELECTOR_MISSING.value,
+                error=sub_xy_err,
+                after_screenshot=self._safe_screenshot(),
+                meta=self._occlusion_meta(selector=sub_sel),
+            )
             return _fail(
                 AdapterPrepareStatus.SUBMIT_UNAVAILABLE,
                 f"recheck_submit_button_unclickable:{sub_xy_err}",
@@ -3567,7 +3922,7 @@ class BaseBrowserExecutionAdapter:
                 observed_odds=observed_odds,
                 payout_cents=payout_cents,
                 health=health,
-                audit_seq=fill_seq,
+                audit_seq=seq,
                 reported_stake_eur=dom_stake_eur,
             )
 
@@ -3955,7 +4310,8 @@ class BaseBrowserExecutionAdapter:
             )
 
         _stake_sel, stake_el, stake_err = self._locate_stake_input()
-        if stake_el is None or stake_err is not None or parse_eur_cents(stake_el.input_value()) != prepared_leg.stake_cents:
+        stake_value = stake_el.input_value() if stake_el is not None and stake_err is None else None
+        if stake_value is None or parse_eur_cents(stake_value) != prepared_leg.stake_cents:
             seq = self._record_audit(
                 audit=eff_audit,
                 leg=leg,
@@ -3966,7 +4322,7 @@ class BaseBrowserExecutionAdapter:
                 stake_eur=prepared_leg.stake_eur,
                 outcome="stake_value_changed",
                 error_code=AnomalyCode.DOM_SELECTOR_MISSING.value,
-                error=stake_err or f"stake_value_drifted:{stake_el.input_value() if stake_el else None!r}",
+                error=stake_err or f"stake_value_drifted:{stake_value!r}",
                 before_screenshot=self._safe_screenshot(),
                 dom_snapshot=self._capture_dom_html(self._selectors.betslip_wrapper),
             )
@@ -4023,10 +4379,12 @@ class BaseBrowserExecutionAdapter:
                 expected_odds=prepared_leg.min_acceptable_odds,
                 observed_odds=live_odds,
                 stake_eur=prepared_leg.stake_eur,
-                outcome="submit_bbox_invalid",
+                outcome="hit_target_blocked" if (xy_err or "").startswith("hit_target_blocked") else "submit_bbox_invalid",
                 error_code=AnomalyCode.DOM_SELECTOR_MISSING.value,
                 error=xy_err,
                 before_screenshot=self._safe_screenshot(),
+                after_screenshot=self._safe_screenshot(),
+                meta=self._occlusion_meta(selector=sub_sel),
             )
             return SubmitLegResult(
                 status=AdapterSubmitStatus.ABORTED,
@@ -4061,6 +4419,42 @@ class BaseBrowserExecutionAdapter:
             dom_snapshot=betslip_dom,
             mark_click=False,
         )
+
+        # Final pre-submit / DRY_RUN_HALT revalidation: overlay may have appeared
+        # after the earlier _prepare_click_target (e.g. /kurzy promo). Non-clicking only.
+        _halt_hit_err = self._assert_hit_target_safe(sub_btn)
+        if _halt_hit_err is not None:
+            seq = self._record_audit(
+                audit=eff_audit,
+                leg=leg,
+                state="DRY_RUN_HALT" if dry_run else "PRE_SUBMIT",
+                action="dry_run_halt" if dry_run else "pre_submit_check",
+                selector=sub_sel,
+                element_text=submit_label,
+                click_xy=submit_xy,
+                expected_odds=prepared_leg.min_acceptable_odds,
+                observed_odds=live_odds,
+                stake_eur=prepared_leg.stake_eur,
+                outcome="hit_target_blocked",
+                error_code=AnomalyCode.DOM_SELECTOR_MISSING.value,
+                error=_halt_hit_err,
+                before_screenshot=pre_submit_png,
+                after_screenshot=self._safe_screenshot(),
+                meta=self._occlusion_meta(selector=sub_sel),
+            )
+            return SubmitLegResult(
+                status=AdapterSubmitStatus.ABORTED,
+                bookmaker=self._bookmaker,
+                dry_run=dry_run,
+                observed_at=self._now(now_ts),
+                observed_odds=live_odds,
+                submit_selector=sub_sel,
+                submit_xy=submit_xy,
+                anomaly_code=AnomalyCode.DOM_SELECTOR_MISSING,
+                reason=f"hit_target_blocked:{_halt_hit_err}",
+                session_health=health,
+                audit_step_seq=seq,
+            )
 
         # DRY RUN HALT: stop 1 mm before clicking Submit (ZERO real click!).
         if dry_run:
@@ -4105,6 +4499,41 @@ class BaseBrowserExecutionAdapter:
             sub_btn.click(timeout_ms=click_timeout_ms)
         except Exception as exc:
             click_exc = exc
+
+        if isinstance(click_exc, ElementClickInterceptedError):
+            # Certified pre-press obstruction: press never dispatched, safe to ABORT (not UNCERTAIN).
+            after_err_png = self._safe_screenshot()
+            seq = self._record_audit(
+                audit=eff_audit,
+                leg=leg,
+                state="PRE_SUBMIT",
+                action="submit_click",
+                selector=sub_sel,
+                element_text=submit_label,
+                click_xy=submit_xy,
+                expected_odds=prepared_leg.min_acceptable_odds,
+                observed_odds=live_odds,
+                stake_eur=prepared_leg.stake_eur,
+                outcome="hit_target_blocked",
+                error_code=AnomalyCode.DOM_SELECTOR_MISSING.value,
+                error=sanitize_text(str(click_exc)),
+                before_screenshot=pre_submit_png,
+                after_screenshot=after_err_png,
+                mark_click=True,
+                meta=self._occlusion_meta(selector=sub_sel, exc=click_exc),
+            )
+            return SubmitLegResult(
+                status=AdapterSubmitStatus.ABORTED,
+                bookmaker=self._bookmaker,
+                dry_run=False,
+                observed_at=self._now(now_ts),
+                observed_odds=live_odds,
+                submit_selector=sub_sel,
+                submit_xy=submit_xy,
+                reason=f"hit_target_blocked:{sanitize_text(str(click_exc))}",
+                session_health=health,
+                audit_step_seq=seq,
+            )
 
         if click_exc is not None:
             after_err_png = self._safe_screenshot()
@@ -5159,6 +5588,39 @@ class BaseBrowserExecutionAdapter:
         click_timeout_ms = max(1000, min(int(confirm_timeout_s * 1000), 10000))
         try:
             storno_btn.click(timeout_ms=click_timeout_ms)
+        except ElementClickInterceptedError as exc:
+            after_err_png = self._safe_screenshot()
+            seq = self._record_audit(
+                audit=eff_audit,
+                leg=leg,
+                state="STORNO",
+                action="storno_click",
+                selector=storno_sel,
+                element_text=storno_label,
+                click_xy=storno_xy,
+                ticket_id=clean_tid,
+                outcome="hit_target_blocked",
+                error_code=AnomalyCode.STORNO_FAILED.value,
+                error=sanitize_text(str(exc)),
+                before_screenshot=before_storno_png,
+                after_screenshot=after_err_png,
+                meta=self._occlusion_meta(selector=storno_sel, exc=exc),
+            )
+            return StornoResult(
+                status=StornoStatus.STORNO_FAILED,
+                bookmaker=self._bookmaker,
+                ticket_id=clean_tid,
+                dry_run=False,
+                verified=False,
+                observed_at=self._now(now_ts),
+                storno_window_seconds=self.storno_window_seconds,
+                storno_selector=storno_sel,
+                storno_xy=storno_xy,
+                anomaly_code=AnomalyCode.STORNO_FAILED,
+                reason=f"hit_target_blocked:{sanitize_text(str(exc))}",
+                session_health=health,
+                audit_step_seq=seq,
+            )
         except Exception as exc:
             after_err_png = self._safe_screenshot()
             unc_seq = self._record_audit(
@@ -5303,6 +5765,39 @@ class BaseBrowserExecutionAdapter:
                     before_conf_png = self._safe_screenshot()
                     try:
                         conf_btn.click(timeout_ms=click_timeout_ms)
+                    except ElementClickInterceptedError as exc:
+                        after_conf_err_png = self._safe_screenshot()
+                        seq = self._record_audit(
+                            audit=eff_audit,
+                            leg=leg,
+                            state="STORNO",
+                            action="storno_confirm",
+                            selector=conf_sel,
+                            element_text=conf_label,
+                            click_xy=conf_xy,
+                            ticket_id=clean_tid,
+                            outcome="hit_target_blocked",
+                            error_code=AnomalyCode.STORNO_FAILED.value,
+                            error=sanitize_text(str(exc)),
+                            before_screenshot=before_conf_png,
+                            after_screenshot=after_conf_err_png,
+                            meta=self._occlusion_meta(selector=conf_sel, exc=exc),
+                        )
+                        return StornoResult(
+                            status=StornoStatus.STORNO_FAILED,
+                            bookmaker=self._bookmaker,
+                            ticket_id=clean_tid,
+                            dry_run=False,
+                            verified=False,
+                            observed_at=self._now(now_ts),
+                            storno_window_seconds=self.storno_window_seconds,
+                            storno_selector=storno_sel,
+                            storno_xy=storno_xy,
+                            anomaly_code=AnomalyCode.STORNO_FAILED,
+                            reason=f"hit_target_blocked:{sanitize_text(str(exc))}",
+                            session_health=health,
+                            audit_step_seq=seq,
+                        )
                     except Exception as exc:
                         after_conf_err_png = self._safe_screenshot()
                         unc_seq = self._record_audit(

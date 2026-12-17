@@ -39,9 +39,124 @@ _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 _WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 RESERVED_CDP_PORTS: frozenset[int] = frozenset({9222, 9223})
 
+# Hit-target guard: deterministic elementFromPoint validation (no force, no JS clicks).
+# Shared by Playwright (locator.evaluate) and active CDP (Runtime.callFunctionOn).
+# Args: (el, [cx, cy]) in viewport CSS pixels.
+# Returns {ok, reason, occluder?: {tag, class_tokens[], role?, data_test?},
+#          portal?: {present, host_tag?, host_class_tokens[], marker?}, close?: {present, tag?, class_tokens[]}}.
+# Evidence is STRICTLY allowlisted static token shapes (tag / class tokens / role / data-test),
+# never PII, text, URL, dynamic ids, outerHTML, input values, or cookies.
+# Order matters: ancestor trick is rejected by walking the hit path UP from the hit
+# node to the document — el must be hit itself or an ancestor of hit.
+_HIT_TEST_JS = (
+    "(el, pt) => { const cx = pt[0], cy = pt[1];"
+    " const TOKEN = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;"
+    " const tokens = (v, n) => { if (typeof v !== 'string') return [];"
+    " return v.split(/\\s+/).filter(t => TOKEN.test(t)).slice(0, n); };"
+    " const marker = (n) => { if (!n || n.nodeType !== 1) return null;"
+    " const out = {tag: String(n.tagName || '').toLowerCase().slice(0, 32), class_tokens: tokens(n.className && n.className.baseVal !== undefined ? n.className.baseVal : n.className, 6)};"
+    " const role = typeof n.getAttribute === 'function' ? n.getAttribute('role') : null;"
+    " if (role && TOKEN.test(role)) out.role = role;"
+    " const dt = typeof n.getAttribute === 'function' ? n.getAttribute('data-test') : null;"
+    " if (dt && TOKEN.test(dt)) out.data_test = dt;"
+    " return out; };"
+    " const scope = (n) => { const cand = []; for (let x = n; x && x !== document && x !== window; x = x.parentElement || x.getRootNode?.().host || null) {"
+    " if (x.nodeType !== 1) break; const cs = getComputedStyle(x);"
+    " if (x.tagName === 'DIALOG' || x.hasAttribute?.('popover') || (cs.position === 'fixed' && /modal|dialog|overlay|portal|backdrop/.test(String(x.className || '').toLowerCase()))) cand.push(x); }"
+    " return cand[0] || null; };"
+    " const closeOf = (n) => { let found = null;"
+    " for (let x = n; x && x !== document && x !== window; x = x.parentElement || x.getRootNode?.().host || null) {"
+    " if (x.nodeType === 1 && (x.tagName === 'BUTTON' || x.getAttribute?.('role') === 'button')) {"
+    " const cs = getComputedStyle(x);"
+    " if (cs.display !== 'none' && cs.visibility !== 'hidden' && cs.pointerEvents !== 'none') { found = x; break; } } }"
+    " return found ? marker(found) : null; };"
+    " const fail = (reason, hit) => { const out = {ok:false, reason};"
+    " if (hit) { out.occluder = marker(hit); const sc = scope(hit);"
+    " if (sc) { out.portal = {present:true, host_tag: String(sc.tagName || '').toLowerCase().slice(0, 32), host_class_tokens: tokens(String(sc.className || ''), 6)};"
+    " const cl = closeOf(sc); out.close = cl ? {present:true, tag: cl.tag, class_tokens: cl.class_tokens} : {present:false}; } }"
+    " return out; };"
+    " if (!el || !el.isConnected) return fail('detached', null);"
+    " for (let n = el; n; n = n.parentElement || n.getRootNode?.().host || null) {"
+    " if (n === document || n === window) break;"
+    " if (n.inert) return fail('inert', null);"
+    " if (n.matches(':disabled,[aria-disabled=true]')) return fail('disabled', null);"
+    " if (getComputedStyle(n).pointerEvents === 'none') return fail('pointer-events-none', null); }"
+    " const r = el.getBoundingClientRect();"
+    " if (!r || !(r.width > 0) || !(r.height > 0)) return fail('no-box', null);"
+    " if (cx < r.left - 1 || cx > r.right + 1 || cy < r.top - 1 || cy > r.bottom + 1)"
+    " return fail('moved-or-clipped', null);"
+    " if (cx < 0 || cy < 0 || cx >= window.innerWidth || cy >= window.innerHeight)"
+    " return fail('clipped', null);"
+    " let hit = null;"
+    " try { hit = document.elementFromPoint(cx, cy); }"
+    " catch (e) { return fail('hit-error', null); }"
+    " if (!hit) return fail('no-hit', null);"
+    " for (let n = hit; n; n = n.parentElement || n.getRootNode?.().host || null) {"
+    " if (n === el) return {ok:true, reason:'ok'};"
+    " if (n === document || n === window) break; }"
+    " return fail('occluded', hit); }"
+)
+# Focus guard before any write: focus el, report whether it actually took focus + readonly.
+_FOCUS_CHECK_JS = (
+    "(el) => { try { el.focus(); } catch (e) {}"
+    " return {focused: document.activeElement === el, readonly: !!el.readOnly}; }"
+)
+# CDP binds the resolved node as `this`; Playwright passes it as the first argument.
+_CDP_HIT_TEST = "function(pt){return (" + _HIT_TEST_JS + ")(this, pt)}"
+_CDP_FOCUS_CHECK = "function(){return (" + _FOCUS_CHECK_JS + ")(this)}"
+
 
 class BrowserDriverError(ExecutionError):
     """Raised on browser transport, navigation, or unsafe URL errors."""
+
+
+class ElementClickInterceptedError(BrowserDriverError):
+    """Certified pre-press hit-target failure only. Never raised after dispatch.
+
+    Carries typed, allowlisted evidence for HitBase (see ``detail`` / ``to_dict``):
+    ``reason``, viewport center ``cx``/``cy``, and — when the occluder was
+    identified — ``occluder`` / ``portal`` / ``close`` markers built ONLY from
+    static token shapes (tag / class tokens / role / data-test). Never includes
+    PII, text, URL, dynamic ids, outerHTML, input values, or cookies.
+    Subclass of ``BrowserDriverError`` so existing ``except Exception`` paths in
+    base.py (submit/storno -> UNCERTAIN, zero retry) keep catching it; HitBase
+    should match this subclass BEFORE the generic ``BrowserDriverError``.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "occluded",
+        cx: Optional[int] = None,
+        cy: Optional[int] = None,
+        occluder: Optional[dict[str, Any]] = None,
+        portal: Optional[dict[str, Any]] = None,
+        close: Optional[dict[str, Any]] = None,
+    ) -> None:
+        super().__init__(message)
+        self.reason: str = str(reason) if reason else "occluded"
+        self.cx: Optional[int] = cx
+        self.cy: Optional[int] = cy
+        self.occluder: Optional[dict[str, Any]] = dict(occluder) if isinstance(occluder, Mapping) else None
+        self.portal: Optional[dict[str, Any]] = dict(portal) if isinstance(portal, Mapping) else None
+        self.close: Optional[dict[str, Any]] = dict(close) if isinstance(close, Mapping) else None
+
+    @property
+    def detail(self) -> dict[str, Any]:
+        """Typed detail consumed by HitBase (stable keys)."""
+        return {
+            "reason": self.reason,
+            "cx": self.cx,
+            "cy": self.cy,
+            "occluder": dict(self.occluder) if self.occluder else None,
+            "portal": dict(self.portal) if self.portal else None,
+            "close": dict(self.close) if self.close else None,
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        out = {"type": "ElementClickInterceptedError", **self.detail}
+        return out
 
 
 class UnsafeNavigationUrlError(BrowserDriverError):
@@ -135,6 +250,7 @@ class BrowserElement(Protocol):
     def bounding_box(self) -> Optional[BoundingBox]: ...
     def scroll_into_view(self) -> None: ...
     def click(self, *, timeout_ms: int = 5000) -> None: ...
+    def assert_hit_target(self) -> None: ...
     def fill(self, value: str, *, timeout_ms: int = 5000) -> None: ...
     def query_all(self, selector: str) -> list[BrowserElement]: ...
 
@@ -377,11 +493,100 @@ class PlaywrightElement:
         except Exception:
             pass
 
+    def _hit_result(self, cx: int, cy: int, *, timeout_ms: int = 5000) -> dict[str, Any]:
+        try:
+            res = self._locator.evaluate(_HIT_TEST_JS, [cx, cy], timeout=timeout_ms)
+        except Exception:
+            return {"ok": False, "reason": "hit-error"}
+        if not isinstance(res, Mapping):
+            return {"ok": False, "reason": "hit-error"}
+        return dict(res)
+
+    @staticmethod
+    def _raise_intercepted(message: str, result: Mapping[str, Any], cx: int, cy: int) -> None:
+        def _mk(key: str) -> Optional[dict[str, Any]]:
+            v = result.get(key)
+            return dict(v) if isinstance(v, Mapping) else None
+
+        raise ElementClickInterceptedError(
+            f"{message} at center ({cx},{cy}): {result.get('reason') or 'occluded'}",
+            reason=str(result.get("reason") or "occluded"),
+            cx=cx,
+            cy=cy,
+            occluder=_mk("occluder"),
+            portal=_mk("portal"),
+            close=_mk("close"),
+        )
+
+    def _center_xy(self) -> tuple[int, int]:
+        box = self.bounding_box()
+        if box is None or not box.is_valid:
+            raise ElementClickInterceptedError(
+                "Element has no valid visible bounding box (detached, hidden, or zero-size)",
+                reason="no-box",
+            )
+        return box.center_xy
+
+    def assert_hit_target(self) -> None:
+        self.scroll_into_view()
+        if not self.is_visible():
+            raise ElementClickInterceptedError("Element is not visible", reason="invisible")
+        cx, cy = self._center_xy()
+        result = self._hit_result(cx, cy)
+        if not result.get("ok"):
+            self._raise_intercepted("Hit-target validation failed", result, cx, cy)
+
     def click(self, *, timeout_ms: int = 5000) -> None:
-        self._locator.click(timeout=timeout_ms)
+        # Deterministic hit validation, never force / blind coordinates / JS click.
+        # Same locator handle throughout; hover never re-targets.
+        assert_ms = min(int(timeout_ms), 5000)
+        self.scroll_into_view()
+        cx, cy = self._center_xy()
+        result = self._hit_result(cx, cy, timeout_ms=assert_ms)
+        if not result.get("ok"):
+            self._raise_intercepted("Hit-target validation failed", result, cx, cy)
+        # Hover first, then re-validate: overlay may appear on hover.
+        try:
+            self._locator.hover(timeout=assert_ms)
+        except Exception as exc:
+            raise BrowserDriverError(f"Hover failed before click: {exc}") from None
+        cx, cy = self._center_xy()
+        result = self._hit_result(cx, cy, timeout_ms=assert_ms)
+        if not result.get("ok"):
+            self._raise_intercepted("Hit-target revalidation after hover failed", result, cx, cy)
+        try:
+            self._locator.click(timeout=timeout_ms)
+        except BrowserDriverError:
+            raise
+        except Exception as exc:
+            raise BrowserDriverError(f"Click failed: {exc}") from None
 
     def fill(self, value: str, *, timeout_ms: int = 5000) -> None:
-        self._locator.fill(str(value), timeout=timeout_ms)
+        via = min(int(timeout_ms), 5000)
+        # Hit-test BEFORE focus: a pointer-events:none / inert / occluded input
+        # must never receive focus or a write, even though Playwright fill
+        # normally focuses first.
+        self.assert_hit_target()
+        try:
+            self._locator.focus(timeout=via)
+        except Exception as exc:
+            raise BrowserDriverError(f"Focus failed before fill: {exc}") from None
+        try:
+            state = self._locator.evaluate(_FOCUS_CHECK_JS, timeout=via)
+        except Exception:
+            state = None
+        if not isinstance(state, Mapping) or not state.get("focused"):
+            raise BrowserDriverError("Element did not take focus; refusing fill (stale or replaced locator?)")
+        if state.get("readonly"):
+            raise BrowserDriverError("Element is readonly; refusing fill")
+        # Re-hit-check after focus: click may have moved / overlay may have appeared.
+        self.assert_hit_target()
+        try:
+            self._locator.fill(str(value), timeout=timeout_ms)
+        except BrowserDriverError:
+            raise
+        except Exception as exc:
+            raise BrowserDriverError(f"Fill failed: {exc}") from None
 
     def query_all(self, selector: str) -> list[BrowserElement]:
         try:
@@ -817,7 +1022,73 @@ class ActiveCdpElement:
 
     def __init__(self, driver: ActiveCdpPageDriver, node_id: int) -> None:
         self._driver = driver
-        self._node_id = node_id
+        self._document = driver._document
+        self._id = node_id
+
+    @property
+    def _node_id(self) -> int:
+        # Blink reuses numeric node IDs after a reload, even for unrelated elements.
+        if self._document is not self._driver._document:
+            raise BrowserDriverError("Element belongs to a previous document")
+        return self._id
+
+    def _call_on_remote(self, function_declaration: str, arguments: Optional[list[dict[str, Any]]] = None) -> Any:
+        """DOM.resolveNode -> Runtime.callFunctionOn, always Runtime.releaseObject."""
+        res = self._driver._send("DOM.resolveNode", {"nodeId": self._node_id})
+        obj = res.get("object")
+        if not isinstance(obj, Mapping) or not obj.get("objectId"):
+            raise BrowserDriverError("DOM.resolveNode failed: node detached or unknown")
+        object_id = str(obj["objectId"])
+        try:
+            params: dict[str, Any] = {
+                "objectId": object_id,
+                "functionDeclaration": function_declaration,
+                "returnByValue": True,
+            }
+            if arguments is not None:
+                params["arguments"] = arguments
+            called = self._driver._send("Runtime.callFunctionOn", params)
+            result = called.get("result") or {}
+            if called.get("exceptionDetails"):
+                raise BrowserDriverError(f"Runtime.callFunctionOn threw: {called['exceptionDetails']}")
+            return result.get("value")
+        finally:
+            try:
+                self._driver._send("Runtime.releaseObject", {"objectId": object_id})
+            except Exception:
+                pass
+
+    def _hit_result(self, cx: int, cy: int) -> dict[str, Any]:
+        try:
+            value = self._call_on_remote(_CDP_HIT_TEST, [{"value": [cx, cy]}])
+        except Exception:
+            return {"ok": False, "reason": "hit-error"}
+        if not isinstance(value, Mapping):
+            return {"ok": False, "reason": "hit-error"}
+        return dict(value)
+
+    @staticmethod
+    def _raise_intercepted(message: str, result: Mapping[str, Any], cx: int, cy: int) -> None:
+        def _mk(key: str) -> Optional[dict[str, Any]]:
+            v = result.get(key)
+            return dict(v) if isinstance(v, Mapping) else None
+
+        raise ElementClickInterceptedError(
+            f"{message} at center ({cx},{cy}): {result.get('reason') or 'occluded'}",
+            reason=str(result.get("reason") or "occluded"),
+            cx=cx,
+            cy=cy,
+            occluder=_mk("occluder"),
+            portal=_mk("portal"),
+            close=_mk("close"),
+        )
+
+    def _focus_check(self) -> Optional[dict[str, Any]]:
+        try:
+            value = self._call_on_remote(_CDP_FOCUS_CHECK)
+            return value if isinstance(value, Mapping) else None
+        except Exception:
+            return None
 
     def get_attribute(self, name: str) -> Optional[str]:
         try:
@@ -839,7 +1110,8 @@ class ActiveCdpElement:
             return ""
 
     def inner_text(self) -> str:
-        return _html_to_text(self.outer_html(), inner_mode=True)
+        text = self._call_on_remote("function(){return this.innerText ?? this.textContent}")
+        return text if isinstance(text, str) else ""
 
     def text_content(self) -> Optional[str]:
         raw = self.outer_html()
@@ -847,27 +1119,13 @@ class ActiveCdpElement:
 
     def input_value(self) -> str:
         try:
-            desc = self._driver._send("DOM.describeNode", {"nodeId": self._node_id})
-            backend_id = (desc.get("node") or {}).get("backendNodeId")
-            if isinstance(backend_id, int) and backend_id > 0:
-                snap = self._driver._send("DOMSnapshot.captureSnapshot", {"computedStyles": []})
-                strings = snap.get("strings") or ()
-                for doc in snap.get("documents") or ():
-                    nodes = doc.get("nodes") or {}
-                    backend_ids = nodes.get("backendNodeId") or ()
-                    if backend_id in backend_ids:
-                        idx = backend_ids.index(backend_id)
-                        iv = nodes.get("inputValue") or {}
-                        iv_idx = iv.get("index") or ()
-                        iv_vals = iv.get("value") or ()
-                        if idx in iv_idx:
-                            s_idx = iv_vals[iv_idx.index(idx)]
-                            if isinstance(s_idx, int) and 0 <= s_idx < len(strings):
-                                return str(strings[s_idx])
-                        break
+            value = self._call_on_remote(
+                "function(){return this.isConnected && this.matches('input,textarea') && this.type !== 'password'"
+                " ? this.value : null}"
+            )
         except BrowserDriverError:
-            pass
-        return self.get_attribute("value") or ""
+            return ""
+        return value if isinstance(value, str) else ""
 
     def is_enabled(self) -> bool:
         if self.get_attribute("disabled") is not None:
@@ -919,14 +1177,38 @@ class ActiveCdpElement:
         except BrowserDriverError:
             pass
 
-    def click(self, *, timeout_ms: int = 5000) -> None:
-        del timeout_ms
-        self.scroll_into_view()
+    def _center_xy(self) -> tuple[int, int]:
         box = self.bounding_box()
         if box is None or not box.is_valid:
-            raise BrowserDriverError("Cannot click element without a valid visible bounding box")
-        cx, cy = box.center_xy
+            raise ElementClickInterceptedError(
+                "Element has no valid visible bounding box (detached, hidden, or zero-size)",
+                reason="no-box",
+            )
+        return box.center_xy
+
+    def _validate_hit(self) -> tuple[int, int]:
+        self.scroll_into_view()
+        if not self.is_visible():
+            raise ElementClickInterceptedError("Element is not visible", reason="invisible")
+        cx, cy = self._center_xy()
+        result = self._hit_result(cx, cy)
+        if not result.get("ok"):
+            self._raise_intercepted("Hit-target validation failed", result, cx, cy)
+        return cx, cy
+
+    def assert_hit_target(self) -> None:
+        self._validate_hit()
+
+    def click(self, *, timeout_ms: int = 5000) -> None:
+        del timeout_ms
+        cx, cy = self._validate_hit()
+        # Hover, then re-validate: overlay may appear on hover.
+        # Same nodeId throughout; never re-query / re-target after hover.
         self._driver._send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": cx, "y": cy})
+        cx, cy = self._center_xy()
+        result = self._hit_result(cx, cy)
+        if not result.get("ok"):
+            self._raise_intercepted("Hit-target revalidation after hover failed", result, cx, cy)
         self._driver._send(
             "Input.dispatchMouseEvent",
             {"type": "mousePressed", "x": cx, "y": cy, "button": "left", "clickCount": 1},
@@ -935,11 +1217,16 @@ class ActiveCdpElement:
             "Input.dispatchMouseEvent",
             {"type": "mouseReleased", "x": cx, "y": cy, "button": "left", "clickCount": 1},
         )
-        self._driver._invalidate_doc_cache()
 
     def fill(self, value: str, *, timeout_ms: int = 5000) -> None:
         self.click(timeout_ms=timeout_ms)
         self._driver._send("DOM.focus", {"nodeId": self._node_id})
+        focused = self._focus_check()
+        if not focused or not focused.get("focused"):
+            raise BrowserDriverError("Element did not take focus; refusing fill (stale or replaced locator?)")
+        if focused.get("readonly"):
+            raise BrowserDriverError("Element is readonly; refusing fill")
+        self._validate_hit()
         # Clear existing value via Ctrl+A / Backspace, then insert text cleanly.
         self._driver._send(
             "Input.dispatchKeyEvent",
@@ -959,7 +1246,6 @@ class ActiveCdpElement:
         )
         if value:
             self._driver._send("Input.insertText", {"text": str(value)})
-        self._driver._invalidate_doc_cache()
 
     def query_all(self, selector: str) -> list[BrowserElement]:
         try:
@@ -983,6 +1269,7 @@ class ActiveCdpPageDriver:
         self._client = client
         self._session_id = session_id
         self._url = url
+        self._document = object()
         self._cached_root_id: Optional[int] = None
         self._send("Page.enable")
         self._send("Network.enable")
@@ -999,6 +1286,7 @@ class ActiveCdpPageDriver:
         return self._client.send(method, params, session_id=self._session_id, timeout=timeout)
 
     def _invalidate_doc_cache(self) -> None:
+        self._document = object()
         self._cached_root_id = None
 
     def _root_node_id(self) -> Optional[int]:
@@ -1098,21 +1386,27 @@ class ActiveCdpPageDriver:
             error_text=err_text,
         )
 
+    def _read_document(self, method: str, **params: str) -> dict[str, Any]:
+        # getDocument invalidates Blink's existing node IDs. Read the live root
+        # until a navigation outside goto() invalidates it. Never replay input.
+        cached = self._cached_root_id is not None
+        root = self._root_node_id()
+        if root is not None:
+            try:
+                return self._send(method, {"nodeId": root, **params})
+            except BrowserDriverError as exc:
+                if cached and "node with given id" in str(exc).lower():
+                    self._invalidate_doc_cache()
+                    return self._read_document(method, **params)
+        return {}
+
     def query_all(self, selector: str) -> list[BrowserElement]:
-        # Always query fresh document root so DOM updates after clicks are immediately observed.
-        self._invalidate_doc_cache()
-        root_id = self._root_node_id()
-        if root_id is None:
-            return []
-        try:
-            res = self._send("DOM.querySelectorAll", {"nodeId": root_id, "selector": selector})
-            return [
-                ActiveCdpElement(self, nid)
-                for nid in (res.get("nodeIds") or ())
-                if isinstance(nid, int) and nid > 0
-            ]
-        except BrowserDriverError:
-            return []
+        res = self._read_document("DOM.querySelectorAll", selector=selector)
+        return [
+            ActiveCdpElement(self, nid)
+            for nid in (res.get("nodeIds") or ())
+            if isinstance(nid, int) and nid > 0
+        ]
 
     def screenshot(self, *, full_page: bool = False) -> bytes:
         params: dict[str, Any] = {"format": "png"}
@@ -1125,15 +1419,7 @@ class ActiveCdpPageDriver:
         if selector:
             els = self.query_all(selector)
             return els[0].outer_html() if els else ""
-        self._invalidate_doc_cache()
-        root_id = self._root_node_id()
-        if root_id is None:
-            return ""
-        try:
-            res = self._send("DOM.getOuterHTML", {"nodeId": root_id})
-            return str(res.get("outerHTML") or "")
-        except BrowserDriverError:
-            return ""
+        return str(self._read_document("DOM.getOuterHTML").get("outerHTML") or "")
 
     def wait_ms(self, ms: int) -> None:
         if ms > 0:
@@ -1423,6 +1709,7 @@ __all__ = [
     "BrowserDriver",
     "BrowserDriverError",
     "BrowserElement",
+    "ElementClickInterceptedError",
     "NavigationResponse",
     "PlaywrightElement",
     "PlaywrightPageDriver",

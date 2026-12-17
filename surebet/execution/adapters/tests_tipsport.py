@@ -3,12 +3,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from playwright.sync_api import TimeoutError as PlaywrightTimeout, sync_playwright
+from playwright.sync_api import sync_playwright
 
 from ..audit import AuditRecorder, read_attempt
 from ..adapter import CancelTicketRequest
 from .base import AdapterPrepareStatus, AdapterSubmitStatus, PilotLockError, StornoStatus
-from .driver import BrowserDriverError
 from .tipsport import TipsportSKAdapter
 
 URL = 'https://www.tipsport.sk/kurzy/zapas/futbal-a-b/123/co-sa-tipuje'
@@ -74,12 +73,31 @@ class TipsportTests(unittest.TestCase):
 
     def test_unknown_overlay_intercepts_click(self):
         self.html = HTML.replace('tp-cookie', 'other')
-        # R24 Playwright propagates its timeout; the shared hardened driver uses BrowserDriverError.
-        with self.assertRaises((BrowserDriverError, PlaywrightTimeout)):
-            self.prepare()
-        self.assertTrue(self.page.locator('#other').is_visible())
-        self.assertEqual(self.page.locator('aside').inner_text(), 'Tiket je prázdny.')
-        self.assertFalse(self.page.evaluate('!!window.submitted'))
+        # Shared hardened driver pre-checks the hit target, so an unknown overlay aborts
+        # prepare instead of letting Playwright press it: no selection click, no stake
+        # write, no submit, and the obstruction is recorded as audit evidence.
+        with tempfile.TemporaryDirectory() as tmp, AuditRecorder(
+                audit_root=Path(tmp), bookmaker='TipsportSK', dry_run=True) as rec:
+            prep = self.prepare(audit=rec)
+            self.assertFalse(prep.ready, prep.reason)
+            self.assertEqual(prep.status, AdapterPrepareStatus.SELECTION_NOT_FOUND, prep.reason)
+            self.assertIn('hit_target_blocked', prep.reason)
+            self.assertTrue(self.page.locator('#other').is_visible())
+            self.assertEqual(self.page.locator('aside').inner_text(), 'Tiket je prázdny.')
+            self.assertEqual(self.page.locator('input').count(), 0, 'no stake field may be prepared')
+            self.assertFalse(self.page.evaluate('!!window.submitted'))
+            bundle = read_attempt(rec.attempt_dir)
+            blocked = [s for s in bundle.steps if s['outcome'] == 'hit_target_blocked']
+            self.assertTrue(blocked, [s['action'] for s in bundle.steps])
+            step = blocked[-1]
+            self.assertEqual(step['action'], 'click_selection')
+            meta = step['meta']
+            self.assertEqual(meta['hit_target'], 'blocked')
+            self.assertEqual(meta['hit_reason'], 'occluded')
+            self.assertEqual(meta['occluder']['tag'], 'div')
+            self.assertEqual(meta['hit_target_selector'], '[data-id="789"][data-event-id="456"]')
+            self.assertIsInstance(meta['cx'], int)
+            self.assertIsInstance(meta['cy'], int)
 
     def test_obscured_known_button(self):
         self.html += '<div style="position:fixed;inset:0;z-index:10"></div>'
