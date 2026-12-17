@@ -70,7 +70,7 @@ NIKE_MY_TICKETS_FILTER_TABS = MappingProxyType(
 )
 
 _NIKE_STORNO_LABEL_RE = re.compile(r"storno(?: tiketu|va[tť](?: tiket)?)?|zru[sš]i[tť] tiket", re.IGNORECASE)
-_COOKIE_DENY = '#cookie-veil.cookie-veil > .cookie-box > button.uc-deny-button[type="button"]'
+_COOKIE_DENY = '#cookie-veil.cookie-veil > .cookie-box > button.uc-deny-button[type="button"]:not([form]):not(form *)'
 _PREMATCH = '[data-game-state="PREMATCH"]'
 
 NIKE_SELECTOR_PROVENANCE = MappingProxyType(
@@ -294,24 +294,9 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
         return super()._detect_2fa_challenge(body_low)
 
     def _prepare_click_target(self, el: BrowserElement) -> tuple[Optional[tuple[int, int]], Optional[str]]:
-        xy, error = super()._prepare_click_target(el)
-        if error or callable(getattr(el, "assert_hit_target", None)):
-            return xy, error
-        # R24 lacks the shared guard. Never dispatch raw CDP coordinates on that driver.
-        if isinstance(el, ActiveCdpElement):
+        if isinstance(el, (ActiveCdpElement, PlaywrightElement)) and not callable(getattr(el, "assert_hit_target", None)):
             return None, "hit_target_unverifiable"
-        if isinstance(el, PlaywrightElement):
-            try:
-                hit = el._locator.evaluate("""el => {
-                    const r = el.getBoundingClientRect();
-                    const top = document.elementFromPoint(r.left+r.width/2, r.top+r.height/2);
-                    return el.isConnected && getComputedStyle(el).pointerEvents !== 'none' && !!top && el.contains(top);
-                }""", timeout=500)
-            except Exception:
-                return None, "hit_target_unverifiable"
-            if not hit:
-                return None, "hit_target_blocked"
-        return xy, None
+        return super()._prepare_click_target(el)
 
     _opening_match = False
     _pick_evidence = None
@@ -333,10 +318,9 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
         if not banners:
             return health
         buttons = [el for el in self._driver.query_all(_COOKIE_DENY) if el.is_visible()]
-        before = self._safe_screenshot() if kwargs.get("audit") is not None else None
-        xy = None
+        before = xy = None
         if len(banners) == len(buttons) == 1:
-            xy = self._click_refusal(buttons[0])
+            before, xy = self._click_refusal(buttons[0], audit=kwargs.get("audit") is not None)
         seq = self._record_audit(audit=kwargs.get("audit"), leg=kwargs.get("leg"), state="COOKIE_OVERLAY",
                                  action="open_match", selector=_COOKIE_DENY, click_xy=xy,
                                  before_screenshot=before, mark_click=bool(xy),
@@ -350,37 +334,25 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
                        needs_attention=True, attention_reason="cookie_blocked", detail="cookie_blocked",
                        anomaly_code=AnomalyCode.DOM_SELECTOR_MISSING, audit_step_seq=seq)
 
-    def _click_refusal(self, button):
-        pin = None
-        errors = (BrowserDriverError, TimeoutError)
-        if isinstance(button, PlaywrightElement):
-            from playwright.sync_api import Error
-            errors += (Error,)
+    def _click_refusal(self, button, *, audit):
+        if not isinstance(button, (PlaywrightElement, ActiveCdpElement)):
+            return None, None
+        before = None
         try:
-            if isinstance(button, PlaywrightElement):
-                pin = button._locator.element_handle(timeout=500)
-                if pin is None or self._prepare_click_target(button)[0] is None:
-                    return None
-                pin.hover(timeout=500)
-            if (_norm_text(button.inner_text()) != "Len nevyhnutné"
+            # The driver binds its proof to this wrapper, including across the audit screenshot.
+            xy, error = self._prepare_click_target(button)
+            if (error or xy is None or _norm_text(button.inner_text()) != "Len nevyhnutné"
                     or _norm_text(button.get_attribute("aria-label")) not in ("", "Len nevyhnutné")
                     or _is_unsafe_control(button)):
-                return None
-            xy, error = self._prepare_click_target(button)
-            if error or xy is None:
-                return None
-            if pin is not None:
-                if not button._locator.evaluate("(el, pin) => el === pin && !el.form", pin, timeout=500):
-                    return None
-                pin.click(timeout=500)
-            else:
-                button.click(timeout_ms=500)
-            return xy
-        except errors:
-            return None
-        finally:
-            if pin is not None:
-                pin.dispose()
+                return None, None
+            if audit:
+                before = self._safe_screenshot()
+                if not before:
+                    return None, None
+            button.click(timeout_ms=500)
+            return before, xy
+        except (BrowserDriverError, TimeoutError):
+            return before, None
 
     def _read_logged_in_and_balance(self) -> tuple[bool, Optional[int], Optional[str], Optional[str]]:
         """Verify POSITIVE NikeSK logged-in evidence, scoping through ``NIKE_HEADER_CONTAINER`` first."""

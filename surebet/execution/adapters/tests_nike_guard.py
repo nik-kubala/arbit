@@ -58,9 +58,10 @@ class NikeGuardTest(unittest.TestCase):
         function pick(){document.querySelector('.te-empty').hidden=true;
         document.getElementById('selected').hidden=false;''' + after_pick + '}</script>' + body
 
-    def prepare(self, extra='', *, rows=ROW, after_pick=''):
+    def prepare(self, extra='', *, rows=ROW, after_pick='', audit=None):
         self.document(HEADER + rows + SLIP + extra, after_pick)
-        return self.adapter.prepare_leg(URL, 'Zápas', 'Trnava', 5, '1.90', market_id='555', selection_id='777')
+        return self.adapter.prepare_leg(URL, 'Zápas', 'Trnava', 5, '1.90', market_id='555', selection_id='777',
+                                        audit=audit)
 
     def test_warm_exact_row_and_refusal_only(self):
         rows = ROW + ROW.replace('555', '5550').replace('pick()', 'throw Error()') * 200
@@ -90,6 +91,49 @@ class NikeGuardTest(unittest.TestCase):
         self.assertFalse(self.prepare(COOKIE.replace('<button ', '<button style="pointer-events:none" ')
                                      .replace('Len nevyhnutné', '<span style="pointer-events:auto">Len nevyhnutné</span>')).ready)
         self.assertEqual(self.page.evaluate('clicks'), [])
+
+    def test_refusal_cannot_be_replaced_during_audit(self):
+        driver = self.adapter._driver
+        screenshot = driver.screenshot
+        check = self.adapter._prepare_click_target
+        armed = changed = False
+
+        def checked(button):
+            nonlocal armed
+            result = check(button)
+            armed = True
+            return result
+
+        def shot(**kwargs):
+            nonlocal changed
+            if armed and not changed:
+                self.page.evaluate("""() => {
+                    const b = document.querySelector('.uc-deny-button');
+                    b.replaceWith(b.cloneNode(true));
+                }""")
+                changed = True
+            return screenshot(**kwargs)
+
+        with (patch.object(self.adapter, '_prepare_click_target', checked),
+              patch.object(driver, 'screenshot', shot)):
+            result = self.prepare(COOKIE, audit=Mock(spec=['record_step']))
+        self.assertTrue(changed)
+        self.assertFalse(result.ready)
+        self.assertEqual(self.page.evaluate('clicks'), [])
+
+    def test_refusal_requires_requested_audit_image(self):
+        with patch.object(self.adapter._driver, 'screenshot', return_value=None):
+            result = self.prepare(COOKIE, audit=Mock(spec=['record_step']))
+        self.assertFalse(result.ready)
+        self.assertEqual(self.page.evaluate('clicks'), [])
+
+    def test_refusal_rejects_forms_and_nested_controls(self):
+        for banner in ('<form>' + COOKIE + '</form>',
+                       COOKIE.replace('<button ', '<button form="other" '),
+                       COOKIE.replace('Len nevyhnutné', '<span role="button">Len nevyhnutné</span>')):
+            with self.subTest(banner=banner):
+                self.assertFalse(self.prepare(banner).ready)
+                self.assertEqual(self.page.evaluate('clicks'), [])
 
     def test_post_cookie_session_gate_and_call_audit(self):
         for gate, anomaly in (('<input name="otp">', AnomalyCode.CHALLENGE_2FA_CAPTCHA),
