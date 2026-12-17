@@ -2,10 +2,10 @@
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from ..audit import AuditRecorder, VALID_AUDIT_ACTIONS, read_attempt
-from .driver import ActiveCdpElement, ActiveCdpPageDriver, BrowserDriverError, PlaywrightElement
+from .driver import ActiveCdpElement, ActiveCdpPageDriver, BrowserDriverError, NavigationResponse, PlaywrightElement
 from .fortuna import FortunaSKAdapter
 from .tests_adapters import FakeDriver, FakeElement
 
@@ -168,6 +168,43 @@ class FortunaChromiumTests(unittest.TestCase):
             <button hidden class="odds-button" data-id="999">Viac ako 2.5 1.95</button></div>''')
         _, matches = self.adapter._find_selection_candidates(market='Počet gólov', selection='Viac ako 2.5', selection_id='999')
         self.assertEqual([el.get_attribute('data-id') for el in matches], ['999'])
+
+    @unittest.skipUnless(hasattr(PlaywrightElement, 'assert_hit_target'), 'requires guarded driver')
+    def test_prepare_returns_post_dismiss_gate_not_stale_healthy_session(self):
+        url = 'https://www.ifortuna.sk/stavkovanie/futbal/alpha-beta'
+        for html, code in (('<button id=login-btn>Prihlásiť</button>', 'LOGGED_OUT'),
+                           ('<input autocomplete=one-time-code>', 'CHALLENGE_2FA_CAPTCHA'),
+                           ('<p>Cloudflare Ray ID: offline</p>', 'ACCESS_DENIED_WAF')):
+            with self.subTest(code=code):
+                close = CLOSE.replace('this.parentElement.remove()', f"this.parentElement.outerHTML='{html}'")
+                self.page.set_content(SLIP.split('<div data-test="betslip">')[0] + '''
+                    <button class="odds-button" data-id="999" aria-label="Alpha: 2.16">Alpha
+                    <span class="odds-button__value-current">2.16</span></button>
+                    <div class="betslip-empty">Tiket je prázdny</div>
+                    <div class="bonus-manager-popup-root">''' + OVERLAY.format(PROMO, close) + '</div>')
+                audit = Mock(spec=['record_step'])
+                audit.record_step.side_effect = lambda **kw: audit.record_step.call_count
+                with patch.object(self.adapter.driver, 'goto', return_value=NavigationResponse(url=url, status=200)):
+                    result = self.adapter.prepare_leg(url, 'Výsledok', 'Alpha', 5, '2.10',
+                                                      selection_id='999', audit=audit, leg='LEG1')
+                self.assertEqual(self.page.evaluate('events'), ['button'], result.reason)
+                self.assertFalse(result.ready)
+                self.assertEqual(result.status.value, 'SESSION_UNHEALTHY')
+                self.assertEqual(result.anomaly_code.value, code)
+                self.assertFalse(result.session_health.healthy)
+                self.assertIn(result.session_health.detail, result.reason)
+                self.assertEqual(result.audit_step_seq, result.session_health.audit_step_seq)
+                self.assertEqual(audit.record_step.call_args_list[result.audit_step_seq - 1].kwargs['action'], 'check_login')
+
+    @unittest.skipUnless(hasattr(PlaywrightElement, 'assert_hit_target'), 'requires guarded driver')
+    def test_blocked_close_preserves_original_obstruction(self):
+        self.promo(CLOSE + '<div style="position:fixed;top:0;left:0;width:40px;height:24px"></div>')
+        audit = Mock(spec=['record_step'])
+        self.assertFalse(self.adapter.clear_betslip(audit=audit))
+        self.assertEqual(self.page.evaluate('events'), [])
+        box = self.page.locator(REMOVE).bounding_box()
+        meta = audit.record_step.call_args.kwargs['meta']
+        self.assertEqual((meta['cx'], meta['cy']), (box['x'] + 16, box['y'] + 16))
 
     def test_svg_and_known_blocker(self):
         for attrs in ('', PROMO, 'id="notification-hub-app" role="dialog"', 'id="CybotCookiebotDialog"'):

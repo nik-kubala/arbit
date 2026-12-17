@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import re
 from contextvars import ContextVar
+from dataclasses import replace
 from functools import wraps
 from types import MappingProxyType
 from typing import Any, Optional
@@ -33,6 +34,7 @@ from ..readers.models import AccessGateKind, AccessGateVerdict, parse_eur_cents,
 from ..readers.selectors import UNSAFE_ACTION_SELECTORS
 from .base import (
     ActiveSelectorMap,
+    AdapterPrepareStatus,
     BaseBrowserExecutionAdapter,
     SELECTOR_STATUS_HYBRID_LIVE_R21,
     _first_element_text,
@@ -80,9 +82,18 @@ _dismiss_context: ContextVar = ContextVar("fortuna_dismiss", default=None)
 def _with_dismiss_context(method, state):
     @wraps(method)
     def wrapped(self, *args, **kwargs):
-        token = _dismiss_context.set((self, self._resolve_audit(kwargs.get("audit")), kwargs.get("leg"), state))
+        unhealthy = []
+        token = _dismiss_context.set((self, self._resolve_audit(kwargs.get("audit")), kwargs.get("leg"), state, unhealthy))
         try:
-            return method(self, *args, **kwargs)
+            result = method(self, *args, **kwargs)
+            if not unhealthy or state == "CLEANUP":
+                return result
+            # A failed session check takes precedence over the generic blocked-input result.
+            health = unhealthy[-1]
+            return replace(result, ready=False, status=AdapterPrepareStatus.SESSION_UNHEALTHY,
+                           anomaly_code=health.anomaly_code, session_health=health,
+                           reason=f"session_unhealthy:{health.status.value}:{health.detail}",
+                           audit_step_seq=health.audit_step_seq or result.audit_step_seq)
         finally:
             _dismiss_context.reset(token)
     return wrapped
@@ -396,6 +407,7 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
             return xy, err
         try:
             if not self._dismiss_blocker(el, blocked):
+                self._last_hit_error = blocked
                 return xy, err
             return super()._prepare_click_target(el)
         except _GUARD_ERRORS as exc:
@@ -411,7 +423,7 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
         context = _dismiss_context.get()
         if not context or context[0] is not self or blocked.cx is None or blocked.cy is None:
             return False
-        _, audit, leg, state = context
+        _, audit, leg, state, unhealthy = context
         if isinstance(audit, AuditRecorder) and "dismiss_overlay" not in VALID_AUDIT_ACTIONS:
             return False
         buttons = [b for b in self._driver.query_all(_CLOSE) if b.is_visible()]
@@ -434,7 +446,9 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
                     return False
             else:
                 return False
-            if not self.check_session_health(record_audit=False).healthy:
+            health = self.check_session_health(record_audit=False)
+            if not health.healthy:
+                unhealthy.append(health)
                 return False
             close_xy, close_err = super()._prepare_click_target(close)
             if close_err or not close_xy:
@@ -446,6 +460,7 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
                                after_screenshot=self._safe_screenshot() if audit is not None else None)
             health = self.check_session_health(audit=audit, leg=leg, state=state)
             if not health.healthy:
+                unhealthy.append(health)
                 raise type(blocked)("Session changed after dismiss", reason="session_unhealthy")
             if pin is not None and not el._locator.evaluate("(el, old) => el === old", pin, timeout=500):
                 raise type(blocked)("Target replaced after dismiss", reason="detached")
