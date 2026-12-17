@@ -3223,6 +3223,8 @@ class TestRealChromiumHitTarget(unittest.TestCase):
                 f"--user-data-dir={prof}",
                 "--no-first-run",
                 "--no-default-browser-check",
+                "--disable-background-networking",
+                "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
                 "--disable-gpu",
                 "--window-size=1280,800",
                 "about:blank",
@@ -3269,6 +3271,73 @@ class TestRealChromiumHitTarget(unittest.TestCase):
         import shutil as _sh
 
         _sh.rmtree(prof, ignore_errors=True)
+
+    def test_real_chromium_target_and_ancestor_styles(self) -> None:
+        from surebet.execution.adapters.driver import ActiveCdpPageDriver
+
+        proc, ws_url, prof = self._launch()
+        self.addCleanup(self._cleanup, proc, prof)
+        client, sid = self._attach(ws_url)
+        drv = ActiveCdpPageDriver(client, session_id=sid)
+        for parent, style, reason in (
+            ('style="pointer-events:none"', 'pointer-events:auto', None),
+            ('style="visibility:hidden"', 'visibility:visible', None),
+            ('style="pointer-events:none"', '', 'pointer-events-none'),
+            ('inert', 'pointer-events:auto', 'inert'),
+            ('aria-disabled="true"', 'pointer-events:auto', 'disabled'),
+            ('style="opacity:0"', 'opacity:1', 'opacity-zero'),
+            ('', 'opacity:0', 'opacity-zero'),
+            ('', 'visibility:hidden', 'visibility-hidden'),
+        ):
+            with self.subTest(parent=parent, style=style):
+                html = f'<div {parent}><button style="{style}"><span>Target</span></button></div>'
+                drv._send("Runtime.evaluate", {"expression": f"document.body.innerHTML={json.dumps(html)}"})
+                target, = drv.query_all("button")
+                if reason is None:
+                    target.assert_hit_target()
+                else:
+                    # The post-hover check runs without the initial CDP is_visible gate.
+                    result = target._hit_result(*target._center_xy())
+                    self.assertEqual(result, {"ok": False, "reason": reason})
+                    with self.assertRaises(ElementClickInterceptedError):
+                        target.assert_hit_target()
+
+    def test_real_chromium_close_evidence_only_unique_visible_descendant(self) -> None:
+        from surebet.execution.adapters.driver import ActiveCdpPageDriver
+
+        proc, ws_url, prof = self._launch()
+        self.addCleanup(self._cleanup, proc, prof)
+        client, sid = self._attach(ws_url)
+        drv = ActiveCdpPageDriver(client, session_id=sid)
+        close = '<button class="close-x user123" id="private">Private text</button>'
+        other = '<button data-test="close">X</button>'
+        for controls, expected in (
+            ('<section>' + close + '</section>', ['close-x']),
+            ('<button hidden data-test="close">X</button>' + other, []),
+            ('<button>Close</button>', None),
+            (close + other, None),
+            ('<div style="opacity:0">' + close + '</div>', None),
+            ('<div inert>' + close + '</div>', None),
+            ('<div style="visibility:hidden">' + close + '</div>', None),
+            ('<div style="position:absolute;left:-500px">' + close + '</div>', None),
+            ('<button disabled data-test="close">X</button>', None),
+            ('<button data-test="close" style="pointer-events:none">X</button>', None),
+            ('<div class="modal" style="position:fixed">' + close + '</div>', None),
+            ('<button aria-label="Zavrieť">X</button>', []),
+        ):
+            with self.subTest(controls=controls):
+                html = ('<button id="t">Target</button>' + other +
+                        '<div class="overlay" style="position:fixed;inset:0;padding:100px">'
+                        '<button>Confirm</button>' + controls + '</div>')
+                drv._send("Runtime.evaluate", {"expression": f"document.body.innerHTML={json.dumps(html)};"
+                                              "window.presses=0;document.onclick=()=>window.presses++"})
+                with self.assertRaises(ElementClickInterceptedError) as ctx:
+                    drv.query_all("#t")[0].assert_hit_target()
+                self.assertEqual(ctx.exception.reason, "occluded")
+                self.assertEqual(ctx.exception.detail["close"], {"present": False} if expected is None else
+                                 {"present": True, "tag": "button", "class_tokens": expected})
+                clicks = drv._send("Runtime.evaluate", {"expression": "window.presses"})
+                self.assertEqual(clicks["result"]["value"], 0)
 
     def test_real_chromium_overlay_occluded_fail_closed_with_evidence(self) -> None:
         from surebet.execution.adapters.driver import ActiveCdpPageDriver
