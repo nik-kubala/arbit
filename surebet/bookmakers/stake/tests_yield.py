@@ -32,8 +32,8 @@ def _clone_full_with_markets(keep_ext_ids: set[int] | None, *, started_at: float
     return item
 
 
-def _list_uploads(rows):
-    """Skutočný pass vrátane trimFixture; nahradená len GraphQL odpoveď a prenos obálky."""
+def _list_uploads(rows, *, details=()):
+    """Skutočný pass/execDetail vrátane trimFixture; nahradená len GraphQL odpoveď a prenos obálky."""
     script = """
         import {readFileSync} from 'node:fs';
         import {StakeCollector} from './tools/bet365-cdp/stake.mjs';
@@ -43,15 +43,21 @@ def _list_uploads(rows):
           load: () => ({}), upload: async x => uploads.push({...x, host: new URL(x.url).hostname})});
         const key = 'soccer|uk/epl';
         c.tours.set(key, {sport: 'soccer', category: 'uk', tournament: 'epl', fixtureCount: 1});
-        for (const row of JSON.parse(readFileSync(0, 'utf8'))) {
-          c.gql = async () => ({slugTournament: {fixtureList: [row]}});
-          await c.pass(key);
+        const {rows, details} = JSON.parse(readFileSync(0, 'utf8'));
+        for (const [i, row] of rows.entries()) {
+          if (details.includes(i)) {
+            c.gql = async () => ({slugFixture: row});
+            await c.execDetail(c.resolveFixture(row.id));
+          } else {
+            c.gql = async () => ({slugTournament: {fixtureList: [row]}});
+            await c.pass(key);
+          }
           now += 5;
         }
         console.log(JSON.stringify(uploads));
     """
     raw = subprocess.check_output(["node", "--input-type=module", "-e", script, str(FULL_AT)],
-                                  cwd=Path(__file__).resolve().parents[3], input=json.dumps(rows),
+                                  cwd=Path(__file__).resolve().parents[3], input=json.dumps(dict(rows=rows, details=details)),
                                   text=True, timeout=10)
     uploads = json.loads(raw)
     assert len(uploads) == len(rows)
@@ -141,6 +147,197 @@ def test_partial_list_cannot_reopen_or_transfer_old_prices():
     assert not moved.markets and not prices
 
 
+def _two_templates():
+    row = _full_rows(AB)
+    main, goals = row["group"][:2]
+    a = next(t for t in goals["templates"] if t["extId"] == 18)
+    b = next(t for t in main["templates"] if t["extId"] == 1)
+    row.update(provider="betradar", extId="sr:match:12345", group=[dict(main, templates=[a, b])])
+    return row, a, b
+
+
+def test_partial_withdrawal_only_keeps_the_unknown_template():
+    row, a, b = _two_templates()
+    unknown = dict(b, markets=None)
+    cases = [[dict(a, markets=[]), unknown], [unknown], [unknown, dict(a, markets=[])]]
+    first, *updates = _list_uploads([row] + [dict(row, group=[dict(name="main", templates=ts)]) for ts in cases])
+    for update in updates:
+        (before, p0), (after, p1) = _stored(first, update)
+        assert p0["totals_2.5"] and after.refs == before.refs
+        assert after.markets == (before.markets[1],) and after.markets[0].confirmed_at == FULL_AT
+        assert p1 == {"h2h": p0["h2h"]}
+
+
+def test_partial_native_rotation_does_not_duplicate_or_reopen():
+    row, a, b = _two_templates()
+    old, = a["markets"]
+    updates = []
+    for status in ("active", "suspended"):
+        rotated = dict(a, markets=[dict(old, extId=99000018, status=status)])
+        updates.append(dict(row, group=[dict(name="main", templates=[rotated, dict(b, markets=None)])]))
+    first, full, detail, active, suspended = _list_uploads([row, row, row, *updates], details=[2])
+    for update in (active, suspended):
+        for old_upload in (full, detail):
+            late = dict(old_upload, captured_at=update["captured_at"] + 1)
+            (before, p0), (after, p1), (final, p2) = _stored(first, update, late)
+            markets = {m.id: m for m in after.markets}
+            assert markets.pop(f"{AB}:mkt88000001") == before.markets[1]
+            assert set(markets) == {f"{AB}:mkt99000018:total=2.5"}
+            new = markets[f"{AB}:mkt99000018:total=2.5"]
+            assert new.confirmed_at == update["started_at"]
+            assert new.status == ("open" if update is active else "suspended")
+            assert p1 == (p0 if update is active else {"h2h": p0["h2h"]})
+            assert final == after and p2 == p1
+
+
+def test_withdrawal_fences_delayed_list_and_detail_but_not_new_observations():
+    row, a, b = _two_templates()
+    withdrawn = dict(row, group=[dict(name="main", templates=[dict(a, markets=[]), dict(b, markets=None)])])
+    first, full, detail, partial, empty, new = _list_uploads(
+        [row, row, row, withdrawn, dict(row, group=[]), row], details=[2, 5])
+    for removal in (empty, partial):
+        for old in (full, detail):
+            late = dict(old, captured_at=removal["captured_at"] + 1)
+            (_, p0), (after, p1), (held, p2), (fresh, p3) = _stored(first, removal, late, new)
+            assert p1 == ({} if removal is empty else {"h2h": p0["h2h"]})
+            assert held.confirmed_at == after.confirmed_at == removal["started_at"]
+            assert p2 == p1 and held == after
+            assert p3 == p0 and all(m.confirmed_at == new["started_at"] for m in fresh.markets)
+
+
+def test_partial_duplicate_and_changed_scopes_cannot_mask_withdrawal():
+    row, a, b = _two_templates()
+    shared = dict(row, group=[*row["group"], dict(name="goals", templates=[a])])
+    empty, unknown = dict(a, markets=[]), dict(a, markets=None)
+    sibling = dict(b, markets=None)
+    cases = [
+        [dict(name="main", templates=[empty, sibling]), dict(name="goals", templates=None)],
+        [dict(name="main", templates=[empty, sibling]), dict(name="goals", templates=[unknown])],
+        [dict(name="main", templates=[unknown, sibling]), dict(name="goals", templates=[empty])],
+        [dict(name="main", templates=[unknown, sibling]), dict(name="goals", templates=[])],
+        [dict(name="main", templates=[unknown, sibling]), dict(name="other", templates=[unknown])],
+        [dict(name="main", templates=[unknown, empty, sibling]), dict(name="goals", templates=[unknown])],
+        [dict(name="main", templates=[empty, unknown, sibling]), dict(name="goals", templates=[unknown])],
+    ]
+    first, detail, *updates = _list_uploads([shared, row] + [dict(row, group=groups) for groups in cases],
+                                            details=[1])
+    for update in updates:
+        late = dict(detail, captured_at=update["captured_at"] + 1)
+        (before, p0), (after, p1), (final, p2) = _stored(first, update, late)
+        assert p0["totals_2.5"] and before.markets[0].extra["instances"] == 2
+        assert after.markets == (before.markets[1],) and p1 == {"h2h": p0["h2h"]}
+        assert final == after and p2 == p1
+
+
+def test_partial_rotation_shared_groups_and_omitted_line():
+    row, a, b = _two_templates()
+    original, = a["markets"]
+    second = dict(original, specifiers="total=3.5")
+    first = dict(row, group=[dict(name="main", templates=[dict(a, markets=[original, second]), b]),
+                             dict(name="goals", templates=[a])])
+    rotated = dict(a, markets=[dict(original, extId=99000018)])
+    update = dict(row, group=[dict(name="goals", templates=None),
+                              dict(name="main", templates=[dict(b, markets=None), rotated])])
+    (before, p0), (after, p1) = _stored(*_list_uploads([first, update]))
+    assert p0["totals_3.5"] and before.markets[0].extra["instances"] == 2
+    assert {m.id for m in after.markets} == {f"{AB}:mkt99000018:total=2.5", f"{AB}:mkt88000001"}
+    assert p1 == {"h2h": p0["h2h"], "totals_2.5": p0["totals_2.5"]}
+
+
+def test_partial_malformed_market_does_not_hide_suspension_or_lose_neighbour():
+    row, a, b = _two_templates()
+    original, = a["markets"]
+    suspended = dict(original, status="suspended")
+    unknown = dict(b, markets=None)
+    cases = [[None, suspended], [dict(original, extId=None)]]
+    first, *updates = _list_uploads([row] + [
+        dict(row, group=[dict(name="main", templates=[dict(a, markets=markets), unknown])])
+        for markets in cases
+    ])
+    for update in updates:
+        (before, p0), (after, p1) = _stored(first, update)
+        assert before.markets[1] in after.markets and p1 == {"h2h": p0["h2h"]}
+        market, = (m for m in after.markets if m.type_id == "18")
+        if update is updates[0]:
+            assert market.id == before.markets[0].id and market.status == "suspended"
+        else:
+            assert market.id != before.markets[0].id and market.semantics is None
+
+
+def test_delayed_list_prunes_only_matching_older_markets():
+    row, a, b = _two_templates()
+    only_b = dict(row, group=[dict(name="main", templates=[b])])
+    moved, postponed = copy.deepcopy(row), copy.deepcopy(row)
+    moved["data"]["teams"][0]["name"] = "Other FC"
+    postponed["data"]["startTime"] = "2026-11-25T17:45:00.000Z"
+    first, empty, missing, other, later, detail = _list_uploads([
+        row, dict(row, group=[]), dict(row, group=None), dict(moved, group=[]), postponed, only_b,
+    ], details=[5])
+    for upload in (empty, missing, other, later):
+        late = dict(upload, captured_at=detail["captured_at"] + 1)
+        (_, p0), (current, _), (after, p1) = _stored(first, detail, late)
+        assert current.markets[1].confirmed_at == detail["started_at"]
+        if upload is empty:
+            assert after == replace(current, markets=(current.markets[1],))
+            assert p1 == {"h2h": p0["h2h"]}
+        else:
+            assert after == current and p1 == p0
+    # Detail samotný nie je autoritou odstránenia: úplný starší list smie doplniť chýbajúci trh.
+    _, (merged, prices) = _stored(detail, dict(first, captured_at=detail["captured_at"] + 1))
+    assert prices == p0 and {m.type_id: m.confirmed_at for m in merged.markets} == {
+        str(a["extId"]): FULL_AT, str(b["extId"]): detail["started_at"]}
+
+
+def test_delayed_list_withdrawal_survives_unknown_list_and_preserves_returned_suspension():
+    row, a, b = _two_templates()
+    original, = a["markets"]
+    suspended = dict(original, status="suspended")
+    unknown = dict(b, markets=None)
+
+    def update(markets):
+        return dict(row, group=[dict(name="main", templates=[dict(a, markets=markets), unknown])])
+
+    first, empty, stopped, rotated, missing, detail = _list_uploads([
+        row, update([]), update([suspended]), update([dict(suspended, extId=99000018)]),
+        dict(row, group=None), dict(row, group=[dict(name="main", templates=[b])]),
+    ], details=[5])
+    for newer, delayed in ((missing, empty), (missing, stopped), (detail, rotated)):
+        late = dict(delayed, captured_at=newer["captured_at"] + 1)
+        (_, p0), (current, _), (after, prices) = _stored(first, newer, late)
+        assert current.markets[1] in after.markets and prices == {"h2h": p0["h2h"]}
+        assert after.confirmed_at == newer["started_at"]
+        if delayed is empty:
+            assert after.markets == (current.markets[1],)
+        else:
+            veto, = (m for m in after.markets if m.type_id == "18")
+            assert veto.status == "suspended" and veto.confirmed_at == delayed["started_at"]
+            assert veto.extra["native_market_id"] == (99000018 if delayed is rotated else 88000018)
+
+
+def test_delayed_list_cannot_repopulate_changed_detail_header():
+    row, _, b = _two_templates()
+    only_b = dict(row, group=[dict(name="main", templates=[b])])
+    moved, postponed = copy.deepcopy(only_b), copy.deepcopy(only_b)
+    moved["data"]["teams"][0]["name"] = "Other FC"
+    postponed["data"]["startTime"] = "2026-11-25T17:45:00.000Z"
+    first, old, teams, start = _list_uploads([row, row, moved, postponed], details=[2, 3])
+    for detail in (teams, start):
+        late = dict(old, captured_at=detail["captured_at"] + 1)
+        (_, p0), (current, p1), (after, p2) = _stored(first, detail, late)
+        assert p1 == {"h2h": p0["h2h"]} and after == current and p2 == p1
+        assert {m.id for m in after.markets} == {f"{AB}:mkt88000001"}
+
+
+def test_light_team_change_before_partial_cannot_transfer_prices():
+    row, _, _ = _two_templates()
+    moved = copy.deepcopy(row)
+    moved["data"]["teams"][0]["name"] = "Other FC"
+    first, light, partial = _list_uploads([row, dict(moved, group=[]), dict(moved, group=None)])
+    light["data"]["light"] = True
+    (_, p0), (_, p1), (after, p2) = _stored(first, light, partial)
+    assert p0 and not p1 and not after.markets and not p2
+
+
 def test_r17b_generation_fencing_invariants_preserved():
     assert cdp_source.REQUIRES_GENERATION is True
     assert cdp_source.GENERATION_FENCED_MARKERS is True
@@ -227,20 +424,19 @@ def test_out_of_order_full_pass_never_prunes_or_overwrites_newer_observations():
     }
     detail_row["group"][0]["templates"][0]["markets"].append(extra_market)
     _feed(src, detail)
-    assert any(m.id.endswith(":mkt88999999") for m in _fixtures(src)[AB].markets)
+    current = _fixtures(src)[AB]
+    newer = tuple(m for m in current.markets if m.confirmed_at == FULL_AT + 40.0)
+    assert {m.id for m in newer} == {f"{AB}:mkt88000001", f"{AB}:mkt88999999"}
 
-    # Oneskorený starší Q_FULL na T_old=FULL_AT+20 (< T2) bez mkt88999999 -> nesmie ho odrezať ani prepísať cenu
+    # T1 je starší než detail, ale novší než T0. Odreže len trhy z T0, hlavička aj obe ceny z T2 ostanú.
     stale_full = _clone_full_with_markets({88000001}, started_at=FULL_AT + 20.0, captured_at=FULL_AT + 42.0)
     _feed(src, stale_full)
-    (no_change,) = src.collect()
-    assert AB not in {f.id for f in no_change.fixtures} and AB not in no_change.removed, (
-        "oneskorený Q_FULL nesmie zmeniť AB"
-    )
+    (delta,) = src.collect()
+    expected = replace(current, markets=newer)
+    assert AB not in delta.removed and [f for f in delta.fixtures if f.id == AB] == [expected]
     src.resync(SOURCE)
     mid_fx = _fixtures(src)[AB]
-    mid_ids = {m.id.split(":", 1)[1] for m in mid_fx.markets}
-    assert "mkt88999999" in mid_ids, "oneskorený Q_FULL nesmie zmazať novší detail trh"
-    assert len(mid_ids) == 13, mid_ids
+    assert mid_fx == expected
     m1 = next(m for m in mid_fx.markets if m.id.endswith(":mkt88000001"))
     assert m1.confirmed_at == FULL_AT + 40.0
     assert [s.price for s in m1.selections] == [2.15, 3.35, 3.15]
@@ -255,8 +451,7 @@ def test_out_of_order_full_pass_never_prunes_or_overwrites_newer_observations():
     _feed(src, full_t50)
     src.resync(SOURCE)
     ids_t50 = {m.id.split(":", 1)[1] for m in _fixtures(src)[AB].markets}
-    assert "mkt88999999" in ids_t50, "trh s m_order (90) > order (50) musí prežiť"
-    assert "mkt88000018:total=2.5" not in ids_t50, "starší neprítomný trh (29.5 <= 50) sa odreže"
+    assert ids_t50 == {"mkt88000001", "mkt88999999"}, "trh s m_order (90) > order (50) musí prežiť"
 
     # Novší Q_FULL na T=FULL_AT+95 (>= 90) bez mkt88999999 ho už čisto odreže
     full_t95 = _clone_full_with_markets({88000001}, started_at=FULL_AT + 95.0, captured_at=FULL_AT + 96.0)
