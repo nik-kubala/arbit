@@ -2196,37 +2196,22 @@ class TestAgReviewHardeningRegressions(unittest.TestCase):
         self.assertEqual(r_none_box.status, SessionHealthStatus.LOGGED_OUT)
 
         # NikeSK Bet ID word-boundary regex: market_id="555" must NOT falsely match "Bet ID: 5550".
-        box_wrong = FakeElement(
-            text="Trnava\n1.95",
-            attrs={"data-atid": "n1-bet-box"},
-            children={".bet-left": [FakeElement(text="Trnava")]},
-        )
-        box_right = FakeElement(
-            text="Trnava\n2.05",
-            attrs={"data-atid": "n1-bet-box"},
-            children={".bet-left": [FakeElement(text="Trnava")]},
-        )
-        drv_bet_id = FakeDriver(
-            url="https://www.nike.sk/tipovanie/futbal/slovan-trnava",
-            elements={
-                '[data-game-state="PREMATCH"]': [
-                    FakeElement(
-                        text="Zápas | Trnava 1.95",
-                        attrs={"data-game-state": "PREMATCH", "title": "Zápas | Bet ID: 5550"},
-                        children={'a[data-atid="n1-bet-box"]': [box_wrong]},
-                    ),
-                    FakeElement(
-                        text="Zápas | Trnava 2.05",
-                        attrs={"data-game-state": "PREMATCH", "title": "Zápas | Bet ID: 555"},
-                        children={'a[data-atid="n1-bet-box"]': [box_right]},
-                    ),
-                ]
-            },
-        )
-        _sel_bid, cands_bid = NikeSKAdapter(drv_bet_id)._find_selection_candidates(
-            market="Zápas", selection="Trnava", market_id="555"
-        )
+        drv_bet_id, _ = _build_nike_match_driver(odds="2.05", market_id="555", selection_id="777")
+        wrong, _ = _build_nike_match_driver(odds="1.95", market_id="5550", selection_id="777")
+        rows = drv_bet_id.elements['[data-game-state="PREMATCH"]']
+        box_right = rows[0].query_all('a[data-atid="n1-bet-box"]')[0]
+        rows.insert(0, wrong.elements['[data-game-state="PREMATCH"]'][0])
+        nike = NikeSKAdapter(drv_bet_id)
+        request = dict(market="Zápas", selection="Trnava", market_id="555")
+        self.assertEqual(nike._find_selection_candidates(**request)[1], [])
+        _, cands_bid = nike._find_selection_candidates(**request, selection_id="777")
         self.assertEqual(cands_bid, [box_right])
+        cands_bid[0].click()
+        leg, = nike._betslip_leg_elements()
+        self.assertEqual(leg.get_attribute("id"), "te-pick-simple-555-777")
+        info = nike._read_betslip_leg_info(leg)
+        self.assertFalse(info["suspended"])
+        self.assertEqual((info["market_id"], info["selection_id"]), ("555", "777"))
 
         # Dormant + genuine visible interactive password input together -> STILL fails closed LOGGED_OUT!
         drv_mixed_pw = FakeDriver(

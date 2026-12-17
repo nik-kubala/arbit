@@ -9,6 +9,7 @@ real ``PilotEngine``, real ``PilotStore`` (SQLite WAL), real ``ExecutionJournal`
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from decimal import Decimal
 import importlib.machinery
 import importlib.util
@@ -1627,9 +1628,9 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
                 del selector
                 return []
 
-        stake_el = _FakeEl(value="7")
+        stake_el = _FakeEl(value="7", attrs={"data-atid": "te-input-stake"})
         sub_el = _FakeEl(text="Podať tiket")
-        live_odds_str = ["2.10"]
+        live_odds_str = ["2.15"]
 
         class _DomDriver:
             def __init__(self) -> None:
@@ -1683,39 +1684,43 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
             balance_minor=10_000,
             detail="ok",
         )
-        ad._betslip_leg_elements = lambda: [_FakeEl(text="Menej ako 2.5")]  # type: ignore[method-assign]
-        ad._read_betslip_leg_info = lambda _el: {  # type: ignore[method-assign]
-            "live_odds": Decimal(live_odds_str[0]),
-            "suspended": False,
-            "selection_text": "Menej ako 2.5",
-            "selection_id": "nike-sel-1",
-        }
-        ad._verify_betslip_leg_matches = lambda *_a, **_kw: True  # type: ignore[method-assign]
+        def slip_rows():
+            odds = live_odds_str[0]
+            return [_FakeEl(
+                text=f"Slovan vs Trnava\nMenej ako 2.5\n{odds}",
+                attrs={"data-atid": "ts-pick-view", "id": "te-pick-simple-555-777", "data-odds": odds},
+            )]
+
+        ad._betslip_leg_elements = slip_rows  # type: ignore[method-assign]
         ad._scan_stake_cap_banner = lambda: type("_Cap", (), {"detected": False, "offered_max_stake_cents": None})()  # type: ignore[method-assign]
         ad._read_betslip_payout_cents = lambda: int(round(float(stake_el.input_value()) * float(live_odds_str[0]) * 100))  # type: ignore[method-assign]
         ad._locate_stake_input = lambda: ('input[data-atid="te-input-stake"]', stake_el, None)  # type: ignore[method-assign]
         ad._locate_submit_button = lambda: ('button[data-atid="te-place-bet"]', sub_el, None)  # type: ignore[method-assign]
         ad._prepare_click_target = lambda _el: ((140, 116), None)  # type: ignore[method-assign]
 
-        # 1) Initial prepared result had stake_eur=7, DOM input has "7"
+        # Freeze the original slip before the price moves. A stale stake is not a new identity.
+        row, = ad._betslip_leg_elements()
+        request = dict(market="totals_2.5", selection="Menej ako 2.5", market_id="555", selection_id="777")
+        identity = ad._leg_identity(row, ad._read_betslip_leg_info(row), **request)
+        self.assertIsNotNone(identity)
         prepared_7 = PrepareLegResult(
             ready=True,
             status=AdapterPrepareStatus.READY,
             bookmaker="NikeSK",
             match_url="https://www.nike.sk/tipovanie/futbal/slovan-trnava",
-            market="totals_2.5",
-            selection="Menej ako 2.5",
+            **request,
+            _leg_identity=identity,
             stake_eur=7,
             min_acceptable_odds=Decimal("2.15"),
             prepared_at=1797418800.0,
             observed_odds=Decimal("2.15"),
-            selection_id="nike-sel-1",
             betslip_verified=True,
             selection_open=True,
             prepare_token="tok-initial-7",
         )
 
         # 2) First recheck asks for new_stake_eur=5 with min_acceptable_odds=2.15 while live odds shifted to 2.10
+        live_odds_str[0] = "2.10"
         r1 = ad.recheck_prepared_leg(prepared_7, new_stake_eur=5, min_acceptable_odds=Decimal("2.15"))
         self.assertFalse(r1.ready)
         self.assertEqual(r1.status, AdapterPrepareStatus.ODDS_DROPPED)
@@ -1726,20 +1731,11 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
 
         # 3) Even if caller passed a stale PrepareLegResult claiming stake_eur=5 while DOM still has "7",
         #    recheck_prepared_leg reads live DOM ("7" != 500c) and MUST fill "5"!
-        stale_prepared_claiming_5 = PrepareLegResult(
-            ready=True,
-            status=AdapterPrepareStatus.READY,
-            bookmaker="NikeSK",
-            match_url=prepared_7.match_url,
-            market=prepared_7.market,
-            selection=prepared_7.selection,
+        stale_prepared_claiming_5 = replace(
+            prepared_7,
             stake_eur=5,
             min_acceptable_odds=Decimal("2.10"),
-            prepared_at=1797418800.0,
             observed_odds=Decimal("2.10"),
-            selection_id="nike-sel-1",
-            betslip_verified=True,
-            selection_open=True,
             prepare_token="tok-stale-5",
         )
         r2 = ad.recheck_prepared_leg(stale_prepared_claiming_5, new_stake_eur=5, min_acceptable_odds=Decimal("2.10"))
@@ -1758,8 +1754,7 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
             psi_ok.write_text("some avg10=4.00 avg60=4.00 avg300=4.00 total=1\n", encoding="utf-8")
             mem_ok.write_text("MemAvailable:   16777216 kB\n", encoding="utf-8")
 
-            stake_el._value = "7"
-            stake_el.fill_calls.clear()
+            stake_el = _FakeEl(value="7", attrs={"data-atid": "te-input-stake"})
             adapters = {"FortunaSK": _FakeWarmAdapter("FortunaSK"), "NikeSK": ad}
             pool = EXEC_BROKER._WarmBrowserPoolManager(
                 profiles_dir=profiles_dir,
@@ -1796,6 +1791,7 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
                 self.assertTrue(rc1["ok"])
                 self.assertFalse(rc1["result"]["ready"])
                 self.assertIs(handler._prepared_cache["NikeSK"], prepared_7)
+                self.assertEqual(stake_el.fill_calls, [])
                 # Second recheck succeeds (min_odds=2.10) -> DOM filled with "5" & cache updated!
                 rc2 = handler.handle(
                     {
@@ -1809,6 +1805,7 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
                 self.assertTrue(rc2["result"]["ready"])
                 self.assertEqual(stake_el.input_value(), "5")
                 self.assertEqual(handler._prepared_cache["NikeSK"].stake_eur, 5)
+                self.assertEqual(stake_el.fill_calls, ["5"])
                 # If _prepared_cache ever has ready=False, submit_leg MUST fail closed with 409 not_prepared!
                 handler._prepared_cache["NikeSK"] = r1
                 sub_denied = handler.handle(
