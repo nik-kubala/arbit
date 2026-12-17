@@ -776,7 +776,10 @@ class PilotAuditStore:
             pass
         return self.audit_root
 
-    def start_attempt(self, *, attempt_id: str | None = None, started_at: float | None = None) -> AuditAttemptSession:
+    def start_attempt(
+        self, *, attempt_id: str | None = None, started_at: float | None = None, dry_run: bool = True,
+    ) -> AuditAttemptSession:
+        del dry_run  # Local audit records both modes identically.
         ts = time.time() if started_at is None else require_finite_ts(started_at, "started_at")
         aid = generate_attempt_id(ts) if attempt_id is None else validate_attempt_id(attempt_id)
         return AuditAttemptSession(self.ensure_root(), aid, started_at=ts)
