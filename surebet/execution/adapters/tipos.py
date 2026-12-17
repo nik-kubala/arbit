@@ -1,14 +1,18 @@
 """Tipos Betsys, provisional offline Playwright profile. Never submit, cancel or log out."""
+import math
 import re
+from dataclasses import replace
 
+from ..adapter import CancelTicketRequest, TicketStatusRequest
 from ..journal import LiveExecutionForbiddenError
 from ..readers.models import LedgerCreditProof, TicketIdCancelledProof, parse_eur_cents, parse_odds_decimal
 from ..readers.selectors import TIPOS_SELECTORS as S
 from ..state_machine import assert_offline_only
 from ..storno import evaluate_storno_window
-from .base import (ActiveSelectorMap, AnomalyCode, BaseBrowserExecutionAdapter, StornoResult,
-                   StornoStatus, _clean_ticket_id, _resolve_expected_refund_cents)
-from .driver import PlaywrightPageDriver
+from .base import (ActiveSelectorMap, AdapterPrepareStatus, AnomalyCode, BaseBrowserExecutionAdapter,
+                   SessionHealthStatus, StornoResult, StornoStatus, _clean_ticket_id, _is_ledger_debit_row,
+                   _is_unsafe_control, _resolve_expected_refund_cents)
+from .driver import BrowserDriverError, PlaywrightPageDriver
 
 _EVENT = re.compile(r'https://tipkurz\.etipos\.sk/zapas/([0-9]+)c[a-zA-Z0-9]+')
 _COOKIE = '#CybotCookiebotDialog button#CybotCookiebotDialogBodyButtonDecline[type="button"]'
@@ -23,6 +27,7 @@ TIPOS_ACTIVE_SELECTORS = ActiveSelectorMap(
     betslip_selection=S.betslip_selection, betslip_match=S.betslip_match, betslip_odds=S.betslip_odds,
     betslip_suspended=S.betslip_suspended, betslip_empty_markers=S.betslip_empty_markers,
     betslip_empty_texts=S.betslip_empty_texts, require_empty_marker_before_pick=True,
+    betslip_remove_marker=S.betslip_remove_marker,
     betslip_count=S.betslip_count, betslip_stake_input=S.betslip_stake_input,
     betslip_payout=S.betslip_payout, stake_cap_banner=S.stake_cap_banner,
     submit_button=('button[type="button"][data-test-role="summary__submit"]',),
@@ -42,6 +47,22 @@ def _timestamp(value):
     return float(value) if re.fullmatch(r'[0-9]{1,12}(?:\.[0-9]+)?', value or '') else 0
 
 
+def _positive_time(value):
+    return type(value) in (float, int) and value > 0 and math.isfinite(value)
+
+
+def _eur(text):
+    return parse_eur_cents(text) if re.fullmatch(r'[0-9]+(?:[.,][0-9]{2})?\s*(?:€|EUR)', text or '') else None
+
+
+def _evaluate(el, expression, arg=None):
+    from playwright.sync_api import Error
+    try:
+        return el._locator.evaluate(expression, arg, timeout=500)
+    except Error:
+        return None
+
+
 class TiposAdapter(BaseBrowserExecutionAdapter):
     BOOKMAKER = 'Tipos'
 
@@ -53,7 +74,9 @@ class TiposAdapter(BaseBrowserExecutionAdapter):
         self._offline()
         self._blocked = False
         self._page.on('response', self._response)
-        self._target = None
+        self._target = self._event_id = self._prepared_key = None
+        self._accepted = self._refund = self._proof = None
+        self._opening = False
 
     def _response(self, response):
         if response.status >= 300:
@@ -74,7 +97,7 @@ class TiposAdapter(BaseBrowserExecutionAdapter):
           if (w?.activeTicketIndex!==0 || w.tickets?.length!==1) return null;
           const t = w.tickets[0];
           if (!Array.isArray(t?.selections)) return null;
-          return [t.isLoggedUser, t.isOTBSettingSet, t.selections.map(s=>s.key)];
+          return [t.isLoggedUser, t.isOTBSettingSet, t.selections.map(s=>s?.key)];
         }''')
 
     def _detect_bookmaker_logged_out(self, body_raw):
@@ -90,26 +113,119 @@ class TiposAdapter(BaseBrowserExecutionAdapter):
             return False, None, None, None
         return super()._read_logged_in_and_balance()
 
+    def _on_event(self):
+        current = _EVENT.fullmatch(self.driver.url)
+        return bool(current and current[1] == self._event_id)
+
     def _prepare_click_target(self, el):
         self._offline()
         if self._blocked or not self.check_session_health(record_audit=False).healthy:
             return None, 'tipos_session_blocked'
+        if self._event_id and not self._on_event():
+            return None, 'tipos_event_changed'
+        if hasattr(el, 'assert_hit_target') and not callable(el.assert_hit_target):
+            return None, 'tipos_hit_unverifiable'
         xy, error = super()._prepare_click_target(el)
-        if error or hasattr(el, 'assert_hit_target'):
+        if error or callable(getattr(el, 'assert_hit_target', None)):
             return xy, error
         # R24 predates the shared hit guard. Never accept blind coordinates.
-        if not el._locator.evaluate('''e => { const r=e.getBoundingClientRect();
-            return e.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2)); }'''):
+        if not _evaluate(el, '''e => { const r=e.getBoundingClientRect();
+            return e.isConnected && !e.closest('[inert]') && getComputedStyle(e).pointerEvents!=='none'
+              && e.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2)); }'''):
             return None, 'tipos_hit_target_blocked'
         return xy, None
 
+    def _cookie_visible(self):
+        return [e for e in self.driver.query_all('#CybotCookiebotDialog') if e.is_visible()]
+
+    def _decline(self):
+        from playwright.sync_api import Error
+        buttons = [e for e in self.driver.query_all(_COOKIE) if e.is_visible()]
+        if len(buttons) != 1:
+            return None
+        button = buttons[0]
+        pin = None
+        try:
+            pin = button._locator.element_handle(timeout=500)
+            if not pin or self._prepare_click_target(button)[1]:
+                return None
+            pin.hover(timeout=500)
+            if (button.inner_text().strip() != 'Odmietnuť' or _is_unsafe_control(button)
+                    or button.get_attribute('aria-label') not in (None, '', 'Odmietnuť')):
+                return None
+            xy, error = self._prepare_click_target(button)
+            if error or not xy or not _evaluate(button, '(b,p)=>b===p && !b.form && !b.closest("form")', pin):
+                return None
+            pin.click(timeout=500)
+            return xy
+        except (Error, BrowserDriverError):
+            return None
+        finally:
+            if pin is not None:
+                pin.dispose()
+
+    def check_session_health(self, **kwargs):
+        health = super().check_session_health(**kwargs)
+        if not self._opening or kwargs.get('response_meta') is None or not health.healthy:
+            return health
+        self._opening = False
+        banners = self._cookie_visible()
+        if not banners or not self._on_event():
+            return health
+        before = self._safe_screenshot() if kwargs.get('audit') is not None else None
+        xy = self._decline() if len(banners) == 1 else None
+        seq = self._record_audit(audit=kwargs.get('audit'), leg=kwargs.get('leg'), state='COOKIE_OVERLAY',
+                                 action='open_match', selector=_COOKIE, click_xy=xy, mark_click=bool(xy),
+                                 before_screenshot=before, after_screenshot=self._safe_screenshot() if before else None,
+                                 outcome='cookie_refused' if xy else 'cookie_blocked')
+        current = super().check_session_health(**{**kwargs, 'response_meta': None, 'observed_at': None})
+        if not current.healthy or (xy and not self._cookie_visible()):
+            return current
+        return replace(current, healthy=False, status=SessionHealthStatus.NEEDS_ATTENTION, needs_attention=True,
+                       anomaly_code=AnomalyCode.DOM_SELECTOR_MISSING, detail='cookie_blocked',
+                       attention_reason='cookie_blocked', audit_step_seq=seq)
+
+    @staticmethod
+    def _key(leg):
+        return leg.match_url, leg.market_id, leg.selection_id, leg.market, leg.selection
+
     def prepare_leg(self, match_url, *args, **kwargs):
         self._offline()
-        if not _EVENT.fullmatch(match_url) or self._blocked:
+        self._target = self._prepared_key = self._event_id = None
+        event = _EVENT.fullmatch(match_url) if isinstance(match_url, str) else None
+        if not event or self._blocked:
             raise LiveExecutionForbiddenError('blocked or unsupported Tipos event')
-        self._target = None
+        self._event_id = event[1]
         kwargs['clear_betslip_if_non_empty'] = False
-        return super().prepare_leg(match_url, *args, **kwargs)
+        self._opening = True
+        try:
+            result = super().prepare_leg(match_url, *args, **kwargs)
+        finally:
+            self._opening = False
+        if result.ready:
+            self._prepared_key = self._key(result)
+            return self._check_identity(result)
+        return result
+
+    def _check_identity(self, leg):
+        if self._on_event() and self._prepared_key == self._key(leg):
+            return leg
+        return replace(leg, ready=False, status=AdapterPrepareStatus.SELECTION_AMBIGUOUS,
+                       selection_open=False, betslip_verified=False, reason='tipos_identity_changed')
+
+    def recheck_prepared_leg(self, prepared, **kwargs):
+        self._offline()
+        checked = self._check_identity(prepared)
+        if not checked.ready:
+            return checked
+        return self._check_identity(super().recheck_prepared_leg(checked, **kwargs))
+
+    def _locate_stake_input(self):
+        selector, field, error = super()._locate_stake_input()
+        if field and (not self._on_event() or field.get_attribute('readonly') is not None
+                      or (field.get_attribute('type') or 'text').lower() not in ('text', 'number', 'tel')):
+            return selector, None, 'unsafe_stake_input'
+        return selector, field, error
 
     def clear_betslip(self, **kwargs):
         return self._is_betslip_clean_empty()[0]
@@ -121,17 +237,10 @@ class TiposAdapter(BaseBrowserExecutionAdapter):
         return super()._is_betslip_clean_empty()
 
     def _find_selection_candidates(self, *, market, selection, market_id, selection_id, event_name):
-        event = _EVENT.fullmatch(self.driver.url)
-        if (not event or not event_name or not market or not selection
+        if (not self._on_event() or self._cookie_visible() or not event_name or not market or not selection
                 or not all(re.fullmatch('[0-9]+', x or '') for x in (market_id, selection_id))
                 or _text(self.driver, '.event-detail-title') != event_name):
             return None, []
-        cookies = self.driver.query_all(_COOKIE)
-        if cookies:
-            if (len(cookies) != 1 or cookies[0].inner_text().strip() != 'Odmietnuť'
-                    or self._prepare_click_target(cookies[0])[1]):
-                return None, []
-            cookies[0].click(timeout_ms=1000)
         from playwright.sync_api import TimeoutError as PlaywrightTimeout
         try:
             self._page.locator(_RATE).first.wait_for(state='attached', timeout=self._action_timeout_s * 1000)
@@ -143,12 +252,12 @@ class TiposAdapter(BaseBrowserExecutionAdapter):
         label = selection
         if len(teams) == 2 and selection in ('1', '2', 'X'):
             label = {'1': teams[0], '2': teams[1], 'X': 'Remíza'}[selection]
-        key_pattern = rf'{event[1]}-0-[0-9]+(?:d{market_id})?-{market_id}_{selection_id}'
+        key_pattern = rf'{self._event_id}-0-[0-9]+(?:d{market_id})?-{market_id}_{selection_id}'
         candidates = []
         for el in self.driver.query_all(_RATE):
             if not el.is_visible():
                 continue
-            key = el._locator.evaluate('''e => {
+            key = _evaluate(el, '''e => {
               const f=Object.keys(e).filter(k=>k.startsWith('__reactFiber$'));
               const key=f.length===1 && e[f[0]]?.memoizedProps?.oddKey;
               const tips=e.querySelectorAll('[id^="tooltip_eventDetail_"]');
@@ -156,7 +265,7 @@ class TiposAdapter(BaseBrowserExecutionAdapter):
             }''')
             if not isinstance(key, str) or not re.fullmatch(key_pattern, key):
                 continue
-            if (not el._locator.evaluate('''(e,market)=>e.classList.contains("selectable") &&
+            if (_is_unsafe_control(el) or not _evaluate(el, '''(e,market)=>e.classList.contains("selectable") &&
                     e.parentElement.firstElementChild.innerText.trim()===market''', market)
                     or _text(el, ':scope > div:first-child') != label or not self._read_candidate_odds(el)):
                 return None, []
@@ -170,11 +279,14 @@ class TiposAdapter(BaseBrowserExecutionAdapter):
     def _read_betslip_leg_info(self, leg_el):
         info = super()._read_betslip_leg_info(leg_el)
         w = self._wrapper()
-        if (not self._target or not w or w[0] is not True or w[1] is not False or w[2] != [self._target[0]]
+        if (not self._on_event() or not self._target or not w or w[0] is not True or w[1] is not False
+                or w[2] != [self._target[0]] or leg_el.get_attribute('data-selection-id') not in (None, self._target[5])
                 or _text(leg_el, '.event-name') != self._target[1]
                 or _text(leg_el, '.game-name > span:first-child') != self._target[2]
                 or _text(leg_el, '.game-name > span:last-child') != 'Tip: ' + self._target[3]):
             info['suspended'] = True
+        elif not info['suspended']:
+            info['selection_id'] = self._target[5]
         info['live_odds'] = parse_odds_decimal(_text(leg_el, '.tip-rate'))
         return info
 
@@ -183,7 +295,7 @@ class TiposAdapter(BaseBrowserExecutionAdapter):
 
     def submit_leg(self, prepared_leg, *, dry_run=True, **kwargs):
         self._offline(dry_run)
-        return super().submit_leg(prepared_leg, dry_run=True, **kwargs)
+        return super().submit_leg(self._check_identity(prepared_leg), dry_run=True, **kwargs)
 
     def _navigate_to_tickets_view(self, tickets_url):
         return None, 'unverified_tickets_url' if tickets_url else None
@@ -198,7 +310,7 @@ class TiposAdapter(BaseBrowserExecutionAdapter):
         row = rows[0]
         status = row.get_attribute('data-status')
         labels = {'accepted': 'Prijatý', 'cancelled': 'Stornovaný', 'rejected': 'Zamietnutý', 'settled': 'Vyhodnotený'}
-        cents = parse_eur_cents(_text(row, '[data-field="stake"]'))
+        cents = _eur(_text(row, '[data-field="stake"]'))
         if (not row.is_visible() or _text(row, '[data-field="ticket-id"]') != ticket_id
                 or status not in labels or _text(row, '[data-field="status"]') != labels[status]
                 or row.get_attribute('data-ticket-status') not in (None, status)
@@ -216,31 +328,60 @@ class TiposAdapter(BaseBrowserExecutionAdapter):
             return sel, []
         return sel, buttons
 
-    def _bind_ticket(self, ticket_id, accepted_at, kwargs):
-        if not isinstance(ticket_id, str) or _clean_ticket_id(ticket_id) != ticket_id:
+    def _bind_ticket(self, request, accepted_at, kwargs):
+        self._accepted = self._refund = self._proof = None
+        self._target = self._prepared_key = self._event_id = None
+        ticket_id = request if isinstance(request, str) else request.ticket_id
+        if not isinstance(ticket_id, str) or not ticket_id or _clean_ticket_id(ticket_id) != ticket_id:
             raise ValueError('exact ticket ID required')
-        self._accepted = accepted_at
+        if accepted_at is None:
+            accepted_at = kwargs.get('placed_at')
+        if isinstance(request, CancelTicketRequest):
+            if accepted_at is None:
+                accepted_at = request.accepted_at
+            kwargs.setdefault('expected_refund_cents', request.expected_refund_cents)
+        elif isinstance(request, TicketStatusRequest):
+            if accepted_at is None:
+                accepted_at = request.metadata.get('accepted_at')
+            kwargs.setdefault('expected_stake_cents', request.expected_stake_cents)
+        self._accepted = accepted_at if _positive_time(accepted_at) else None
         self._refund = _resolve_expected_refund_cents(expected_refund_cents=kwargs.get('expected_refund_cents'),
             expected_stake_cents=kwargs.get('expected_stake_cents'), expected_stake_eur=kwargs.get('expected_stake_eur'))
+        return ticket_id
 
     def cancel_leg_online(self, ticket_id, *, accepted_at=None, event_start_at=None, is_live=False,
                           is_virtual=False, is_mixed=False, now_ts=None, dry_run=True, **kwargs):
         self._offline(dry_run)
-        self._bind_ticket(ticket_id, accepted_at, kwargs)
+        tid = self._bind_ticket(ticket_id, accepted_at, kwargs)
+        flags = (is_live, is_virtual, is_mixed)
+        if isinstance(ticket_id, CancelTicketRequest):
+            if now_ts is None:
+                now_ts = ticket_id.requested_at
+            flags += tuple(ticket_id.metadata.get(k, False) for k in ('is_live', 'is_virtual', 'is_mixed'))
+            if event_start_at is None:
+                event_start_at = ticket_id.event_start_at
+            if _positive_time(event_start_at):
+                for limit in (ticket_id.event_start_at, ticket_id.ticket_storno_deadline_at):
+                    if limit is not None:
+                        event_start_at = min(event_start_at, limit)
         now = self._now(now_ts)
-        win = evaluate_storno_window(self.bookmaker, accepted_at, now, event_start_at=event_start_at)
-        if (any(flag is not False for flag in (is_live, is_virtual, is_mixed)) or event_start_at is None
-                or not win.eligible or not win.remaining_sec or not accepted_at or not accepted_at <= now < event_start_at):
-            return StornoResult(StornoStatus.STORNO_FAILED, self.bookmaker, ticket_id, True, False, now,
-                                reason='unsafe_storno_window_or_type', anomaly_code=AnomalyCode.STORNO_FAILED)
-        return super().cancel_leg_online(ticket_id, accepted_at=accepted_at, event_start_at=event_start_at,
+        valid = (all(flag is False for flag in flags) and self._accepted is not None and _positive_time(event_start_at)
+                 and _positive_time(now_ts if now_ts is not None else now) and now >= self._accepted)
+        window = evaluate_storno_window(self.bookmaker, self._accepted, now, event_start_at=event_start_at) if valid else None
+        if not window or not window.eligible or not window.remaining_sec:
+            anomaly = AnomalyCode.STORNO_WINDOW_EXPIRED if window else AnomalyCode.STORNO_FAILED
+            reason = 'storno_window_expired' if window else 'unsafe_storno_window_or_type'
+            seq = self._record_audit(audit=kwargs.get('audit'), leg=kwargs.get('leg'), state='STORNO', action='error',
+                                     ticket_id=tid, outcome=reason, error_code=anomaly.value, error=reason)
+            return StornoResult(StornoStatus.STORNO_FAILED, self.bookmaker, tid, True, False, now,
+                                reason=reason, anomaly_code=anomaly, audit_step_seq=seq)
+        return super().cancel_leg_online(ticket_id, accepted_at=self._accepted, event_start_at=event_start_at,
                                          now_ts=now, dry_run=True, **kwargs)
 
     def query_ticket_status(self, ticket_id, *, accepted_at=None, **kwargs):
         self._offline()
         self._bind_ticket(ticket_id, accepted_at, kwargs)
-        self._proof = None
-        return super().query_ticket_status(ticket_id, accepted_at=accepted_at, **kwargs)
+        return super().query_ticket_status(ticket_id, accepted_at=self._accepted, **kwargs)
 
     def _extract_ticket_id_cancelled_proof(self, ticket_id, *, observed_at):
         _, rows = self._find_exact_ticket_rows(ticket_id)
@@ -249,10 +390,13 @@ class TiposAdapter(BaseBrowserExecutionAdapter):
         row = rows[0]
         ref = (row.get_attribute('data-cancellation-ref') or '').strip()
         at = _timestamp(row.get_attribute('data-cancelled-at'))
-        if (not ref or not self._accepted or not 0 < self._accepted <= at <= observed_at
+        evidence = row.get_attribute('data-evidence-type')
+        if (evidence not in (None, 'provider_ticket_cancelled') or not ref or not self._accepted
+                or not self._accepted <= at <= observed_at
                 or row.get_attribute('data-stake-cents') != str(self._refund)):
             return None
-        self._proof = TicketIdCancelledProof(ticket_id, self.bookmaker, ref, at)
+        self._proof = TicketIdCancelledProof(ticket_id, self.bookmaker, ref, at,
+                                             evidence_type=evidence or 'provider_ticket_cancelled')
         return self._proof
 
     def _extract_ledger_credit_proof(self, ticket_id, *, observed_at):
@@ -263,9 +407,15 @@ class TiposAdapter(BaseBrowserExecutionAdapter):
         row = rows[0]
         entry = (row.get_attribute('data-ledger-entry-id') or '').strip()
         at = _timestamp(row.get_attribute('data-confirmed-at'))
+        source = row.get_attribute('data-ledger-source')
+        amount = row.get_attribute('data-amount')
         if (not row.is_visible() or not entry or entry == self._proof.cancellation_ref
+                or not _evaluate(row, 'r=>!r.closest("[data-test-role=ticket-receipt]")')
+                or source not in (None, 'ledger_credit') or row.get_attribute('data-evidence-type') not in (None, 'ledger_credit')
+                or _is_ledger_debit_row(row, row.inner_text(), amount)
+                or (amount is not None and _eur(amount) != self._refund)
                 or not self._proof.cancelled_at <= at <= observed_at or row.get_attribute('data-direction') != 'credit'
                 or row.get_attribute('data-currency') != 'EUR' or row.get_attribute('data-refunded-cents') != str(self._refund)
                 or row.inner_text().strip() != 'Storno e-tiketu'):
             return None
-        return LedgerCreditProof(ticket_id, self.bookmaker, entry, self._refund, at)
+        return LedgerCreditProof(ticket_id, self.bookmaker, entry, self._refund, at, source=source or 'ledger_credit')

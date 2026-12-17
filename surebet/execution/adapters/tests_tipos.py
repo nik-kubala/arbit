@@ -1,9 +1,14 @@
 """Tipos: offline Chromium, local Betsys server and synthetic e-ticket details."""
 import unittest
+from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
+from ..adapter import CancelStatus, CancelTicketRequest, TicketStatusRequest
+from ..audit import AuditRecorder
 from ..journal import LiveExecutionForbiddenError
 from ..readers.fixtures.bookmaker_pages import tipos_active_cap_page
-from .base import AdapterSubmitStatus, SessionHealthStatus, StornoStatus, TicketStatus
+from .base import AdapterSubmitStatus, AnomalyCode, SessionHealthStatus, StornoStatus, TicketStatus
 from .tipos import TiposAdapter
 
 TID = 'TIPOS-2026-0301'
@@ -34,6 +39,7 @@ class TiposTest(unittest.TestCase):
         self.server.configure(logged_in=True)
         context = self.browser.new_context(offline=True, service_workers='block')
         self.addCleanup(context.close)
+        self.context = context
         self.bridge = OfflineRouteBridge(self.cluster)
         self.bridge.attach(context)
         context.add_init_script(HARNESS_INIT_SCRIPT)
@@ -74,6 +80,80 @@ class TiposTest(unittest.TestCase):
             with self.subTest(key=key):
                 self.assertFalse(self.adapter.prepare_leg(**(self.args | {key: '99'})).ready)
                 self.assertEqual(self.page.evaluate('window.__clicks'), [])
+
+    def test_other_event_even_with_matching_react_key(self):
+        self.page.add_init_script('''history.replaceState({}, "", "/zapas/999cxx999");
+            const origFetch = window.fetch;
+            window.fetch = (...a) => origFetch(...a).then(async r => new Response(
+                (await r.text()).replaceAll("555-0-", "999-0-"),
+                {status:200, headers:{"Content-Type":"application/json"}}));''')
+        self.assertFalse(self.adapter.prepare_leg(**self.args).ready)
+        self.assertEqual(self.page.evaluate('window.__clicks'), [])
+        with self.assertRaises(LiveExecutionForbiddenError):
+            self.adapter.prepare_leg(**(self.args | {'match_url': None}))
+
+    def test_post_prepare_identity_stake_and_null_selection(self):
+        leg = self.adapter.prepare_leg(**self.args)
+        self.assertTrue(leg.ready)
+        for changed in (replace(leg, selection_id='9'), replace(leg, match_url=leg.match_url.replace('555', '999'))):
+            self.assertFalse(self.adapter.recheck_prepared_leg(changed).ready)
+            self.assertEqual(self.adapter.submit_leg(changed).status, AdapterSubmitStatus.ABORTED)
+        for js in ('window.__setStakeReadonly(true)',
+                   'document.querySelector("input[data-test-role=summary__total-stake]").type="password"',
+                   'history.replaceState({}, "", "/zapas/999cxx999")',
+                   'ticketWrapper.tickets[0].selections=[null]'):
+            with self.subTest(js=js):
+                leg = self.adapter.prepare_leg(**self.args)
+                self.assertTrue(leg.ready)
+                self.page.evaluate(js)
+                self.assertFalse(self.adapter.recheck_prepared_leg(leg).ready)
+                self.assertEqual(self.adapter.submit_leg(leg).status, AdapterSubmitStatus.ABORTED)
+
+    def test_cookie_must_be_safe_gone_and_session_intact(self):
+        self.server.configure(cookie_banner=True)
+        for js, clicks, ready in [
+            ('b.remove()', [], False), ('b.onclick=()=>{}', ['Odmietnuť'], False),
+            ('b.dataset.harnessTrap="trap"', [], False), ('b.ariaLabel="Prijať"', [], False),
+            ('let f=document.createElement("form"); d.append(f); f.append(b)', [], False),
+            ('b.onmouseenter=()=>{d.insertAdjacentHTML("afterend",`<div style="position:fixed;inset:0;z-index:2147483647"></div>`)}', [], False),
+            ('b.onclick=()=>{d.remove(); document.body.insertAdjacentHTML("beforeend",`<input autocomplete="one-time-code">`)}',
+             ['Odmietnuť'], False), ('d.style.display="none"', ['correct'], True)]:
+            with self.subTest(js=js):
+                self.page.close()
+                self.page = self.context.new_page()
+                self.adapter = TiposAdapter(self.page, action_timeout_s=1)
+                self.page.add_init_script(f'''document.addEventListener("DOMContentLoaded",()=>{{
+                    const d=CybotCookiebotDialog; d.style="position:fixed;inset:auto 0 0 0;height:40px";
+                    const b=CybotCookiebotDialogBodyButtonDecline; {js} }})''')
+                result = self.adapter.prepare_leg(**self.args)
+                self.assertEqual(result.ready, ready, result.reason)
+                self.assertEqual(self.page.evaluate('window.__clicks.map(c=>c.price || c.text)'), clicks)
+                if 'one-time-code' in js:
+                    self.assertEqual(result.anomaly_code, AnomalyCode.CHALLENGE_2FA_CAPTCHA)
+
+    def test_unsafe_rate_remove_marker_and_readonly(self):
+        self.server.configure(stake_input_readonly=True)
+        self.assertFalse(self.adapter.prepare_leg(**self.args).ready)
+        self.server.configure(stake_input_readonly=False)
+        self.page.add_init_script('''document.addEventListener("DOMContentLoaded",()=>{
+          const root=document.querySelector(".event-detail-content");
+          new MutationObserver(()=>root.querySelectorAll(".rate-btn").forEach(e=>e.dataset.harnessTrap="trap"))
+            .observe(root,{childList:true,subtree:true});
+        })''')
+        self.assertFalse(self.adapter.prepare_leg(**self.args).ready)
+        self.assertEqual(self.page.evaluate('window.__clicks'), [])
+
+    def test_remove_control_and_non_callable_hit_guard(self):
+        self.page.add_init_script('''document.addEventListener("DOMContentLoaded",()=>{
+            document.querySelector(".ticket-main-wrapper").insertAdjacentHTML("beforeend",
+              '<button data-test-role="tips__remove">x</button>')})''')
+        self.assertFalse(self.adapter.prepare_leg(**self.args).ready)
+        self.assertEqual(self.page.evaluate('window.__clicks'), [])
+        self.page.evaluate('''document.body.insertAdjacentHTML('beforeend',
+            '<button id="b">OK</button><div style="position:fixed;inset:0;z-index:2147483647"></div>')''')
+        el = self.adapter.driver.query_all('#b')[0]
+        el.assert_hit_target = None
+        self.assertIsNone(self.adapter._prepare_click_target(el)[0])
 
     def test_promo_covers_cookie_and_rate(self):
         self.page.add_init_script('''document.addEventListener('DOMContentLoaded',()=>{
@@ -121,6 +201,45 @@ class TiposTest(unittest.TestCase):
                 self.assertEqual(self.page.evaluate('window.actions'), 0)
         with self.assertRaises(LiveExecutionForbiddenError):
             self.adapter.cancel_leg_online(TID, dry_run=False)
+
+    def test_typed_requests_expiry_and_audit(self):
+        self.detail()
+        req = CancelTicketRequest('exec-1', 'int-1', 'cmd-1', 'Tipos', TID, 400, 1000, 1010, event_start_at=1100)
+        self.assertEqual(self.adapter.cancel_leg_online(req).status, StornoStatus.DRY_RUN_HALT)
+        for changes in (dict(accepted_at=-100, requested_at=-90, event_start_at=0),
+                        dict(metadata={'is_live': True}), dict(ticket_storno_deadline_at=1005),
+                        dict(event_start_at=None, ticket_storno_deadline_at=1040)):
+            self.assertEqual(self.adapter.cancel_leg_online(replace(req, **changes)).status, StornoStatus.STORNO_FAILED)
+        with TemporaryDirectory() as tmp, AuditRecorder(audit_root=Path(tmp), bookmaker='Tipos', dry_run=True) as rec:
+            for now in (1060, 1061):
+                r = self.adapter.cancel_leg_online(TID, accepted_at=1000, now_ts=now, event_start_at=1100,
+                                                   expected_stake_eur=4, audit=rec)
+                self.assertEqual(r.anomaly_code, AnomalyCode.STORNO_WINDOW_EXPIRED)
+                self.assertEqual(r.to_core_result().status, CancelStatus.REJECTED_WINDOW_EXPIRED)
+                self.assertIsNotNone(r.audit_step_seq)
+            self.assertEqual(rec.step_count, 2)
+        self.detail(status='cancelled', ledger=LEDGER)
+        query = TicketStatusRequest('exec-1', 'int-1', 'Tipos', 1040, TID, expected_stake_cents=400,
+                                    metadata={'accepted_at': 1000})
+        self.assertTrue(self.adapter.query_ticket_status(query).dual_proof_confirmed)
+        self.assertFalse(self.adapter.query_ticket_status(replace(query, metadata={})).dual_proof_confirmed)
+
+    def test_false_ledger_credit_and_receipt(self):
+        def query(**kwargs):
+            return self.adapter.query_ticket_status(TID, **(dict(accepted_at=1000, now_ts=1040,
+                                                                expected_stake_cents=400) | kwargs))
+        for attr in ('data-ledger-source="balance_delta"', 'data-tx-type="debit"', 'data-amount="-4,00 €"',
+                     'data-amount="4,00 USD"', 'data-amount="4,01 €"', 'data-evidence-type="balance_delta"'):
+            self.detail(status='cancelled', ledger=LEDGER.replace('<div ', '<div ' + attr + ' '))
+            self.assertFalse(query().dual_proof_confirmed, attr)
+        self.detail(status='cancelled', ledger=LEDGER)
+        for args in ({'accepted_at': True}, {'accepted_at': -1}, {'accepted_at': 0}):
+            self.assertFalse(query(**args).dual_proof_confirmed)
+        for js in ('r.dataset.evidenceType="balance_delta"', 'r.querySelector("[data-field=stake]").textContent="4,00 USD"',
+                   'r.append(document.querySelector("[data-ledger-entry-id]"))'):
+            self.detail(status='cancelled', ledger=LEDGER)
+            self.page.evaluate('()=>{const r=document.querySelector("[data-cancellation-ref]");' + js + '}')
+            self.assertFalse(query().dual_proof_confirmed, js)
 
     def test_refund_needs_two_independent_proofs(self):
         def query(**kw):
