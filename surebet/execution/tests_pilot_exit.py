@@ -250,6 +250,42 @@ class TestFinishOwnership(unittest.TestCase):
         self.assertTrue(self.finish(B)["ok"])
         self.assert_slots("ready")
 
+    def test_stop_deferred_during_failed_park_cannot_recover_the_pool(self):
+        def fail_park(*args, **kwargs):
+            self.handler.cleanup_all(reason="shutdown")
+            raise OSError("park failed")
+
+        with patch.object(self.pool, "park_slot", side_effect=fail_park), self.assertRaisesRegex(OSError, "park failed"):
+            self.handler.handle({"op": "check_session_health", "bookmaker": BOOK, "url": "about:blank"})
+        self.assert_slots("off")
+        self.assertEqual(self.pool.warm_status()["state"], "degraded")
+        self.rejected(self.start(B), "browser_close_unconfirmed", 503)
+        self.handler.cleanup_all(reason="attempt_finished")
+        self.assertEqual(self.pool.warm_status()["state"], "off")
+        self.open_attempt(B)
+
+    def test_automatic_cleanup_does_not_clear_a_concurrent_close_failure(self):
+        for op in ("idle", "start_cancelled", "finish"):
+            with self.subTest(op=op):
+                self.handler = _handler(self.pool)
+                if op == "start_cancelled":
+                    with _during(self.handler._audit_store, "start_attempt", self.start) as first:
+                        self.handler._set_close_failed(True)
+                    self.rejected(first.result(), "single_flight_busy")
+                else:
+                    self.open_attempt()
+                    self.handler._set_close_failed(True)
+                    if op == "idle":
+                        self.clock.return_value += broker.DEFAULT_ATTEMPT_IDLE_SEC + 1
+                        self.handler.check_idle_expiry()
+                    else:
+                        self.rejected(self.finish(teardown_warm=True, teardown_reason="shutdown"),
+                                      "browser_close_unconfirmed", 503)
+                self.rejected(self.stop_warm(), "browser_close_unconfirmed", 503)
+                self.rejected(self.start(B), "browser_close_unconfirmed", 503)
+                self.assertTrue(self.handler.handle({"op": "warm_teardown", "reason": "idle_timeout"})["ok"])
+                self.assertEqual(self.pool.warm_status()["state"], "off")
+
     def test_warmup_during_explicit_teardown_remains_deferred(self):
         def teardown():
             return self.handler.handle({"op": "warm_teardown"})
@@ -550,12 +586,52 @@ class TestBrowserExit(unittest.TestCase):
             legacy.close_browser.side_effect = OSError("legacy close")
             self.assert_unconfirmed(handler.handle({"op": "warm_teardown"}))
             self.assert_unconfirmed(handler.handle({"op": "start_attempt", "attempt_id": B}))
+            for desired in (False, True):
+                self.assert_unconfirmed(handler.handle({"op": "warm_sync", "desired_warm": desired}))
             legacy.close_browser.assert_called_once()
             held()
             legacy.close_browser.side_effect = None
+            self.assert_unconfirmed(handler.handle({"op": "warm_teardown", "bookmaker": BOOK}))
+            held()
             self.assertTrue(handler.handle({"op": "warm_teardown"})["ok"])
-            self.assertEqual(legacy.close_browser.call_count, 2)
+            self.assertEqual(legacy.close_browser.call_count, 3)
         self.assertTrue(handler.handle({"op": "start_attempt", "attempt_id": B})["ok"])
+
+    def test_failed_stop_does_not_replace_the_original_audit_exception(self):
+        for fault in ("write_summary", "enforce_retention"):
+            with self.subTest(fault=fault):
+                self.cleared.clear()
+                self.acquire(both=True)
+                handler = _handler(self.pool)
+                self.assertTrue(handler.handle({"op": "start_attempt", "attempt_id": A})["ok"])
+                target = handler._audit_store if fault == "enforce_retention" else handler._active_audit_session
+                primary = OSError(fault)
+                getattr(target, fault).side_effect = primary
+                with self.held_locks(handler) as held:
+                    with patch.object(self.pool, "warm_sync", side_effect=OSError("stop")) as stop:
+                        with self.assertRaises(OSError) as caught:
+                            handler.handle({"op": "finish_attempt", "attempt_id": A, "summary": {"halt_triggered": True}})
+                    self.assertIs(caught.exception, primary)
+                    stop.assert_called_once()
+                    self.assert_blocked(handler)
+                    held()
+                    # A timed-out global recovery must not downgrade the fault to one slot.
+                    self.proc.exited = True
+                    if fault == "write_summary":
+                        handler.cleanup_all()
+                    else:
+                        self.assert_unconfirmed(handler.handle({"op": "warm_teardown"}))
+                    held()
+                    self.assert_closed_once()
+                    nike = self.procs["NikeSK"]
+                    self.assertEqual(nike.trace, self.escalation)
+                    nike.exited = True
+                    self.assert_unconfirmed(handler.handle({"op": "warm_teardown", "bookmaker": "NikeSK"}))
+                    held()
+                    self.assert_unconfirmed(handler.handle({"op": "start_attempt", "attempt_id": B}))
+                    self.assertTrue(handler.handle({"op": "warm_teardown"})["ok"])
+                    self.assertEqual(nike.trace, self.escalation)
+                    self.assertEqual(self.pool.warm_status()["state"], "off")
 
     def test_close_exception_requires_full_explicit_teardown(self):
         for op, fault in product(("finish", "idle", "cleanup", "warm_teardown", "warm_sync"), ("warm_sync", "close_browser")):
@@ -571,8 +647,9 @@ class TestBrowserExit(unittest.TestCase):
                         patch.object(self.pool, "park_slot") as park,
                     ):
                         if op == "finish":
-                            with self.assertRaisesRegex(OSError, fault):
-                                handler.handle({"op": "finish_attempt", "attempt_id": A, "summary": {"halt_triggered": True}})
+                            self.assert_unconfirmed(handler.handle({
+                                "op": "finish_attempt", "attempt_id": A, "summary": {"halt_triggered": True},
+                            }))
                         elif op == "idle":
                             with patch.object(broker, "time", wraps=time) as clock:
                                 clock.monotonic.return_value = time.monotonic() + broker.DEFAULT_ATTEMPT_IDLE_SEC + 1
