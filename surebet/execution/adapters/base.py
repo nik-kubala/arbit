@@ -5619,7 +5619,7 @@ class BaseBrowserExecutionAdapter:
                 error=sanitize_text(str(exc)),
                 before_screenshot=before_storno_png,
                 after_screenshot=after_err_png,
-                meta=self._occlusion_meta(selector=storno_sel, exc=exc),
+                meta={**self._occlusion_meta(selector=storno_sel, exc=exc), "zero_storno_click": True},
             )
             return StornoResult(
                 status=StornoStatus.STORNO_FAILED,

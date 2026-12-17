@@ -105,25 +105,32 @@ class TestHitTargetObstruction(unittest.TestCase):
                     self.assertEqual(step["meta"]["hit_target"], "blocked")
 
     def test_storno_trigger_obstructed_before_first_press_is_audited_failure(self) -> None:
-        drv, state = _build_storno_driver()
-        row = next(r for r in drv.elements['[data-test="open-ticket-row"]'] if r.attrs["data-ticket-id"] == "FT-9001")
-        trigger = row.children['[data-test="storno-button"]'][0]
-        _occlude_after(trigger, pass_times=0)
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
-        rec = self.enterContext(AuditRecorder(audit_root=Path(tmp) / "audit", bookmaker="FortunaSK", dry_run=False))
-        guard = PilotArmGuard.armed(arm_token="arm-storno", env={"PHASE_B_LIVE_EXECUTION": "1"})
-        adapter = FortunaSKAdapter(drv, pilot_guard=guard, audit=rec)
-        res = adapter.cancel_leg_online("FT-9001", accepted_at=1000, now_ts=1050, expected_stake_eur=5, dry_run=False)
-        self.assertEqual((res.status, res.anomaly_code), (StornoStatus.STORNO_FAILED, AnomalyCode.STORNO_FAILED))
-        self.assertFalse(res.verified)
-        self.assertEqual((state["storno_clicks"], state["confirm_clicks"]), (0, 0))
-        step = read_attempt(rec.attempt_dir).steps[-1]
-        self.assertEqual(step["step_seq"], res.audit_step_seq)
-        self.assertEqual((step["action"], step["outcome"]), ("storno_click", "hit_target_blocked"))
-        self.assertEqual(step["error_code"], AnomalyCode.STORNO_FAILED.value)
-        self.assertEqual(step["meta"]["hit_target"], "blocked")
-        self.assertEqual(step["meta"]["hit_reason"], "occluded")
-        self.assertTrue(step["meta"]["zero_storno_click"])
+        for blocked_at in ("assert_hit_target", "click"):
+            with self.subTest(blocked_at=blocked_at), tempfile.TemporaryDirectory() as tmp:
+                drv, state = _build_storno_driver()
+                row = next(r for r in drv.elements['[data-test="open-ticket-row"]'] if r.attrs["data-ticket-id"] == "FT-9001")
+                trigger = row.children['[data-test="storno-button"]'][0]
+                blocked = Mock(side_effect=_occluded_error())
+                setattr(trigger, blocked_at, blocked)
+                guard = PilotArmGuard.armed(arm_token="arm-storno", env={"PHASE_B_LIVE_EXECUTION": "1"})
+                with AuditRecorder(audit_root=Path(tmp) / "audit", bookmaker="FortunaSK", dry_run=False) as rec:
+                    adapter = FortunaSKAdapter(drv, pilot_guard=guard, audit=rec)
+                    res = adapter.cancel_leg_online("FT-9001", accepted_at=1000, now_ts=1050, expected_stake_eur=5, dry_run=False)
+                    self.assertEqual((res.status, res.anomaly_code), (StornoStatus.STORNO_FAILED, AnomalyCode.STORNO_FAILED))
+                    self.assertFalse(res.verified)
+                    self.assertEqual((state["storno_clicks"], state["confirm_clicks"]), (0, 0))
+                    blocked.assert_called_once()
+                    audit = read_attempt(rec.attempt_dir)
+                    step = audit.steps[-1]
+                    self.assertEqual(step["step_seq"], res.audit_step_seq)
+                    self.assertEqual((step["action"], step["outcome"]), ("storno_click", "hit_target_blocked"))
+                    self.assertEqual(step["click_xy"] is not None, blocked_at == "click")
+                    self.assertEqual(step["error_code"], AnomalyCode.STORNO_FAILED.value)
+                    self.assertEqual(step["meta"]["hit_target"], "blocked")
+                    self.assertEqual(step["meta"]["hit_reason"], "occluded")
+                    self.assertIs(step["meta"]["zero_storno_click"], True)
+                    self.assertIs(audit.summary.storno["triggered"], False)
+                    self.assertIs(audit.summary.storno["dual_proof_confirmed"], False)
 
     def test_storno_confirm_obstruction_after_trigger_is_uncertain_without_retry(self) -> None:
         for blocked_at in ("assert_hit_target", "click"):
@@ -160,6 +167,7 @@ class TestHitTargetObstruction(unittest.TestCase):
                     self.assertTrue(step["meta"]["zero_retry"])
                     self.assertIs(step["meta"]["dual_proof_confirmed"], False)
                     self.assertEqual(audit.summary.storno["status"], "uncertain")
+                    self.assertIs(audit.summary.storno["triggered"], True)
                     self.assertIs(audit.summary.storno["dual_proof_confirmed"], False)
 
     def test_dry_run_halt_revalidates_and_aborts_with_zero_clicks(self) -> None:

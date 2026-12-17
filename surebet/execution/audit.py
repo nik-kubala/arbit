@@ -2538,7 +2538,9 @@ class AuditRecorder:
                     target_leg["outcome"] = clean_outcome
 
             if validated_action in (AuditAction.STORNO_CLICK, AuditAction.STORNO_CONFIRM):
-                self._storno["triggered"] = True
+                # A blocked first press is evidence about this step only, not a prior trigger.
+                if validated_action == AuditAction.STORNO_CONFIRM or clean_meta.get("zero_storno_click") is not True:
+                    self._storno["triggered"] = True
                 if clean_ticket_id is not None:
                     self._storno["ticket_id"] = clean_ticket_id
                 if clean_outcome is not None:
