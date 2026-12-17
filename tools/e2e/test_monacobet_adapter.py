@@ -195,6 +195,16 @@ class MonacoBetTest(unittest.TestCase):
         self.inner.locator('[data-ds-guest]').evaluate('el=>el.remove()')
         self.assertEqual(self.adapter.check_session_health().status.value, 'needs_attention')
 
+    def test_reload_binds_only_current_iframe_for_hit_testing(self):
+        for nested in (False, True, False):
+            with self.subTest(nested=nested):
+                self.server.configure(nested_iframe=nested)
+                leg = self.prepare()
+                self.assertTrue(leg.ready, leg.reason)
+                self.assertEqual(self.inner.evaluate('window.__clicks.map(c=>c.price)'), ['correct'])
+                self.assertEqual(self.adapter.submit_leg(leg).status, AdapterSubmitStatus.DRY_RUN_HALT)
+                self.assert_safe()
+
     def test_perix_exact_ticket_and_conditional_storno(self):
         self.page.route(FRAME, lambda route: route.fulfill(content_type='text/html',
                                                          body=monacobet_iframe_sportsbook_page()))

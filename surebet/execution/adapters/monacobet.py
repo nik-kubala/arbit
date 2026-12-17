@@ -104,13 +104,17 @@ class _Portal(PlaywrightPageDriver):
         if response.status != 200 or response.error_text or self.url != _PORTAL:
             return response
         self.raw_page.wait_for_load_state('load', timeout=timeout_ms)
+        # After reload Playwright can retain detached OOPIFs in parent.child_frames.
+        active = self.raw_page.frames
         frame = self.raw_page.main_frame
         chain = [(frame, _PORTAL)]
-        if len(frame.child_frames) == 1 and frame.child_frames[0].url == _WRAPPER:
-            frame = frame.child_frames[0]
+        children = [f for f in active if f.parent_frame is frame]
+        if len(children) == 1 and children[0].url == _WRAPPER:
+            frame = children[0]
             chain.append((frame, _WRAPPER))
-        if len(frame.child_frames) == 1 and frame.child_frames[0].url == _OFFER:
-            self.frames = (*chain, (frame.child_frames[0], _OFFER))
+            children = [f for f in active if f.parent_frame is frame]
+        if len(children) == 1 and children[0].url == _OFFER:
+            self.frames = (*chain, (children[0], _OFFER))
         return response
 
     def readonly_page_view(self):
@@ -126,11 +130,11 @@ class _Portal(PlaywrightPageDriver):
         if not self.valid():
             return False
         x, y = xy
-        for parent, _ in self.frames:
+        for index, (parent, _) in enumerate(self.frames):
             if parent == frame:
                 return el._locator.evaluate('''(target, [x, y]) =>
                     target.contains(document.elementFromPoint(x, y))''', [x, y])
-            owner = parent.child_frames[0].frame_element()
+            owner = self.frames[index + 1][0].frame_element()
             offset = owner.evaluate('''(node, [x, y]) => {
                 if (document.elementFromPoint(x, y) !== node) return null;
                 const rect = node.getBoundingClientRect();
