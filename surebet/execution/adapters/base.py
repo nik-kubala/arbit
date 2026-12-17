@@ -5975,6 +5975,7 @@ class BaseBrowserExecutionAdapter:
                     conf_label = _norm_text(conf_btn.inner_text())
                     before_conf_png = self._safe_screenshot()
                     dispatching = False
+                    late_hit = None
                     try:
                         current = visible_confirmations()
                         if len(current) != 1:
@@ -5985,7 +5986,11 @@ class BaseBrowserExecutionAdapter:
                             same = isinstance(current[0], ActiveCdpElement) and current[0]._node_id == conf_btn._node_id
                         else:
                             same = isinstance(conf_btn, PlaywrightElement) or current[0] is conf_btn
-                        if not same or self._assert_hit_target_safe(conf_btn) is not None:
+                        if not same:
+                            raise BrowserDriverError("storno_confirm_target_changed")
+                        if self._assert_hit_target_safe(conf_btn) is not None:
+                            # Only this check resets and captures the post-screenshot interception.
+                            late_hit = self._last_hit_error
                             raise BrowserDriverError("storno_confirm_target_changed")
                         dispatching = True
                         conf_btn.click(timeout_ms=click_timeout_ms)
@@ -5997,6 +6002,8 @@ class BaseBrowserExecutionAdapter:
                         meta = {"zero_retry": True, "dual_proof_confirmed": False}
                         if intercepted:
                             meta.update(self._occlusion_meta(selector=conf_sel, exc=exc))
+                        elif not dispatching and isinstance(late_hit, ElementClickInterceptedError):
+                            meta.update(self._occlusion_meta(selector=conf_sel, exc=late_hit))
                         after_conf_err_png = self._safe_screenshot()
                         unc_seq = self._record_audit(
                             audit=eff_audit,
