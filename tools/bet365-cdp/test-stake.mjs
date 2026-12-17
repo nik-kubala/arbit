@@ -51,7 +51,13 @@ function world(handler, cfg = {}, plan = {at: 5000}) {
   };
   return w;
 }
-const posts = w => w.sent.filter(x => x.url === STAKE_ORIGIN + '/_api/v1/graphql');
+const posts = w => {
+  const uploads = w.sent.filter(x => x.url === STAKE_ORIGIN + '/_api/v1/graphql');
+  for (const {data} of uploads) {
+    if (data.light || data.detail) assert.ok(!Object.hasOwn(data, 'stake_list_version'));
+  }
+  return uploads;
+};
 const isDisc = q => /slugSport/.test(q);
 const isDetail = q => /slugFixture/.test(q);
 const isPass = q => /slugTournament/.test(q);
@@ -146,8 +152,10 @@ assert.equal(trimFixture({id: 'uuid-1', slug: 'a-b', group: [{name: 'main', temp
   assert.equal('started_at' in item.data, false, 'žiadny vnorený čas (Python berie root `started_at`)');
   assert.equal(item.data.native, true);
   assert.deepEqual(Object.keys(item.data).sort(),
-    ['fx', 'light', 'more', 'native', 'page', 'pass', 'path', 'rows', 'sport', 'tournament'].sort(),
+    ['fx', 'light', 'more', 'native', 'page', 'pass', 'path', 'rows', 'sport', 'stake_list_version', 'tournament'].sort(),
     'presná sada kľúčov, akú číta cdp_source.accept');
+  assert.equal(item.data.light, false);
+  assert.equal(item.data.stake_list_version, 1);
   assert.equal(item.data.rows, 3, 'rows = surový počet riadkov fixtureList (Python z neho počíta úplnosť)');
   assert.equal(item.data.fx.length, 2, 'neplatný riadok (prázdne id) sa filtruje, outright ostáva');
   assert.equal(item.data.page, 0); assert.equal(item.data.more, false); assert.equal(item.data.pass % 1, 0);
@@ -171,6 +179,8 @@ assert.equal(trimFixture({id: 'uuid-1', slug: 'a-b', group: [{name: 'main', temp
   assert.equal(full.length, 3, 'strop `stake_pages`');
   assert.deepEqual(full.map(x => x.data.page), [0, 1, 2]);
   assert.ok(full.every(x => x.data.more === true && x.data.rows === PAGE), 'posledná plná stránka = more: true (nič sa nemaže)');
+  assert.ok(full.every(({data}) => data.light === false && !data.detail && data.stake_list_version === 1),
+    'aj ďalšie Q_FULL_P s more=true rozlišujú prázdnu a chýbajúcu vetvu');
   assert.deepEqual(w.calls.filter(x => isPass(x.query)).map(x => x.vars.offset), [undefined, PAGE, 2 * PAGE]);
   assert.equal(w.calls.find(x => isPass(x.query)).query.includes('offset'), false, 'prvá stránka bez argumentu offset');
   assert.ok(c.state().gaps.includes('pass_capped:soccer|cat/t'), 'nedokončený prechod = priznaná diera');
@@ -214,6 +224,7 @@ assert.equal(trimFixture({id: 'uuid-1', slug: 'a-b', group: [{name: 'main', temp
   assert.equal('page' in p[0].data, false);
   assert.equal('pass' in p[0].data, false);
   assert.equal(p[0].data.light, false);
+  assert.equal(p[0].data.stake_list_version, 1);
 }
 
 // --- 10. Terminálne odmietnutie: 403 zastaví zber, uloží stav, nahlási bráne a už nič neopakuje

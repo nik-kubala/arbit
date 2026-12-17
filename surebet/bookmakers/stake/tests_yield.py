@@ -8,7 +8,7 @@ import subprocess
 from dataclasses import replace
 from pathlib import Path
 
-from ...ingestion import testkit
+from ...ingestion import bridge, testkit
 from ...ingestion.contract import Market, Selection
 from ...ingestion.store import OddsStore
 from . import INFO, cdp_source, mapping
@@ -64,7 +64,7 @@ def _list_uploads(rows, *, details=()):
     return uploads
 
 
-def _stored(*uploads):
+def _stored(*uploads, timed=False):
     src = CaptureSource(clock=lambda: now)
     store = OddsStore(clock=lambda: now)
     for upload in uploads:
@@ -74,7 +74,12 @@ def _stored(*uploads):
         view, = store.sources(INFO.bookmaker, now)
         fx, = view.fixtures
         assert fx.id == AB
-        yield fx, testkit.prices(store, INFO.bookmaker, False, now).get(AB, {})
+        if timed:
+            (event,), _ = bridge.export(store, INFO.bookmaker, False, now)
+            yield fx, {key: {role: (q.price, q.updated) for role, (q,) in outcomes.items()}
+                       for key, outcomes in event.markets.items()}
+        else:
+            yield fx, testkit.prices(store, INFO.bookmaker, False, now).get(AB, {})
 
 
 def test_partial_list_through_js_and_store():
@@ -262,6 +267,174 @@ def test_partial_malformed_market_does_not_hide_suspension_or_lose_neighbour():
             assert market.id == before.markets[0].id and market.status == "suspended"
         else:
             assert market.id != before.markets[0].id and market.semantics is None
+
+
+def _mixed_passes(row, b, updates):
+    """T0 A+B, T2 detail s novou cenou B, potom T1 a ešte starší aktívny replay T0.5."""
+    replay = copy.deepcopy(row)
+    replay["group"][0]["templates"][0]["markets"][0]["outcomes"][0]["odds"] = 7.77
+    newer = copy.deepcopy(b)
+    newer["markets"][0]["outcomes"][0]["odds"] = 2.31
+    only_b = dict(row, group=[dict(row["group"][0], templates=[newer])])
+    first, older, *lists, detail = _list_uploads([row, replay, *updates, only_b], details=[1, len(updates) + 2])
+    for item in (first, older, *lists, detail):
+        fx, = item["data"]["fx"]
+        assert (fx["provider"], fx["extId"]) == ("betradar", "sr:match:12345")
+    first["data"].pop("stake_list_version", None)
+    older["captured_at"] = detail["captured_at"] + 2
+    for item in lists:
+        item["captured_at"] = detail["captured_at"] + 1
+    return first, detail, lists, older
+
+
+def _mixed_result(first, detail, late, replay):
+    (initial, _), (current, prices), after, again = _stored(first, detail, late, replay, timed=True)
+    a, b = current.markets
+    t2 = detail["started_at"]
+    assert current.refs == initial.refs and current.refs["stake-betradar"] == "12345"
+    assert a == initial.markets[0] and a.confirmed_at == FULL_AT and b.confirmed_at == t2
+    assert [s.price for s in a.selections] == [1.9, 1.85]
+    assert [s.price for s in b.selections] == [2.31, 3.4, 3.2]
+    assert prices == {"totals_2.5": {"over": (1.9, FULL_AT), "under": (1.85, FULL_AT)},
+                      "h2h": {"home": (2.31, t2), "draw": (3.4, t2), "away": (3.2, t2)}}
+    assert again == after
+    return (current, prices), after
+
+
+def test_delayed_legacy_trim_cannot_prove_absence_or_refresh_prices():
+    row, a, b = _two_templates()
+    group, = row["group"]
+    # R24 trimFixture nahradil každú z troch chýbajúcich vetiev rovnakým [] ako pri stiahnutí.
+    empty = [dict(row, group=[]), dict(row, group=[dict(group, templates=[])]),
+             dict(row, group=[dict(group, templates=[dict(a, markets=[]), b])])]
+    missing = [dict(row, group=None), dict(row, group=[dict(group, templates=None)]),
+               dict(row, group=[dict(group, templates=[dict(a, markets=None), b])])]
+    first, detail, lists, replay = _mixed_passes(row, b, empty + missing)
+    # T1 bez autority nesmie zablokovať skutočne novší detail; tu skúšame replay starší než A.
+    stale = dict(replay, started_at=FULL_AT - 1)
+    invalid = [{}] + [{"stake_list_version": v} for v in (None, True, False, 1.0, "1", 0, 2)]
+    for index, item in enumerate(lists):
+        panel = {k: v for k, v in item["data"].items() if k not in ("page", "pass", "more")}
+        for data in (panel, dict(item["data"], page=1, more=True, rows=50)):
+            legacy = data.copy()
+            legacy.pop("stake_list_version", None)
+            for version in invalid:
+                before, after = _mixed_result(first, detail, dict(item, data={**legacy, **version}), stale)
+                assert after == before, (index, data.get("page"), version)
+            (current, prices), after = _mixed_result(first, detail, dict(item, data=data), replay)
+            if index < len(empty):
+                assert after == (replace(current, markets=(current.markets[1],)), {"h2h": prices["h2h"]})
+            else:
+                assert after == (current, prices)
+
+
+def test_only_current_legacy_empty_fences_an_older_detail():
+    row, a, b = _two_templates()
+    original, = a["markets"]
+    c = dict(a, markets=[dict(original, specifiers="total=3.5")])
+    only_c = dict(row, group=[dict(row["group"][0], templates=[c])])
+    only_b = dict(row, group=[dict(row["group"][0], templates=[b])])
+    first, older, empty, detail, fresh = _list_uploads(
+        [row, only_c, dict(row, group=[]), only_b, row], details=[1, 3, 4])
+    empty["data"].pop("stake_list_version", None)
+    panel = {k: v for k, v in empty["data"].items() if k not in ("page", "pass", "more")}
+    for data in (panel, dict(empty["data"], page=1, more=True, rows=50)):
+        late = dict(empty, data=data, captured_at=detail["captured_at"] + 1)
+        delayed_c = dict(older, captured_at=late["captured_at"] + 1)
+        _, before, after, (merged, prices) = _stored(first, detail, late, delayed_c, timed=True)
+        assert before == after
+        assert merged.markets[:-1] == before[0].markets and merged.confirmed_at == detail["started_at"]
+        market = merged.markets[-1]
+        t = older["started_at"]
+        assert market.id == f"{AB}:mkt88000018:total=3.5" and market.confirmed_at == t
+        assert prices == {**before[1], "totals_3.5": {"over": (1.9, t), "under": (1.85, t)}}
+
+        # Rovnaký legacy [] prijatý pred T2 je autorita: A sa z T0.5 nevráti, z T3 áno.
+        replay_a = dict(fresh, started_at=t, captured_at=late["captured_at"] + 1)
+        (_, p0), removed, held, (new, p3) = _stored(first, late, replay_a, fresh)
+        assert not removed[0].markets and not removed[1] and held == removed
+        assert p3 == p0 and all(m.confirmed_at == fresh["started_at"] for m in new.markets)
+
+
+def _veto_passes():
+    row, a, b = _two_templates()
+    original, = a["markets"]
+    over, under = original["outcomes"]
+    inactive = dict(original, outcomes=[dict(over, active=False, odds=9.91), dict(under, odds=8.88)])
+    updates = [dict(row, group=[dict(row["group"][0], templates=[dict(a, markets=[m]), b])])
+               for m in (inactive, dict(original, status="suspended"), dict(original, status="deactivated"))]
+    return _mixed_passes(row, b, updates)
+
+
+def test_delayed_versioned_veto_confirms_only_returned_market():
+    first, detail, lists, replay = _veto_passes()
+    for item, status in zip(lists, ("open", "suspended", "closed"), strict=True):
+        (current, prices), (after, quotes) = _mixed_result(first, detail, item, replay)
+        market, sibling = after.markets
+        assert sibling == current.markets[1] and after.confirmed_at == detail["started_at"]
+        assert market.status == status and market.confirmed_at == item["started_at"]
+        expected = {"h2h": prices["h2h"]}
+        if status == "open":
+            assert not market.selections[0].offered and market.selections[1].offered
+            assert [s.price for s in market.selections] == [9.91, 8.88]
+            expected["totals_2.5"] = {"under": (8.88, item["started_at"])}
+        assert quotes == expected
+
+
+def test_delayed_legacy_veto_fences_only_a_even_when_absent_at_t0():
+    first, detail, lists, replay = _veto_passes()
+    without_a = copy.deepcopy(first)
+    without_a["data"]["fx"][0]["group"][0]["templates"].pop(0)
+    # T0.5 nesie A s cenou 7.77 aj dovtedy neznáme C s rovnakým extId, ale inou čiarou.
+    markets = replay["data"]["fx"][0]["group"][0]["templates"][0]["markets"]
+    markets.append(dict(markets[0], specifiers="total=3.5"))
+    t = replay["started_at"]
+    for item, status in zip(lists, ("open", "suspended", "closed"), strict=True):
+        data = dict(item["data"], page=1, more=True, rows=50)
+        data.pop("stake_list_version", None)
+        for start in (first, without_a):
+            _, (before, p0), (veto, p1), (merged, p2) = _stored(start, detail, dict(item, data=data), replay, timed=True)
+            assert veto.confirmed_at == detail["started_at"] and veto.markets[-1] == before.markets[-1]
+            expected = {"h2h": p0["h2h"]}
+            if start is first:
+                a, _ = veto.markets
+                assert a.status == status and a.confirmed_at == FULL_AT
+                assert [s.price for s in a.selections] == [1.9, 1.85]
+                if status == "open":
+                    assert not a.selections[0].offered and a.selections[1].offered
+                    expected["totals_2.5"] = {"under": (1.85, FULL_AT)}
+            else:
+                assert veto == before
+            assert p1 == expected
+            assert merged.markets[:-1] == veto.markets
+            c = merged.markets[-1]
+            assert c.id == f"{AB}:mkt88000018:total=3.5" and c.confirmed_at == t
+            assert p2 == {**p1, "totals_3.5": {"over": (7.77, t), "under": (1.85, t)}}
+
+
+def test_list_version_cannot_authorize_light_detail_or_malformed_envelopes():
+    row, _, _ = _two_templates()
+    first, page, detail = _list_uploads([row, dict(row, group=[]), dict(row, group=[])], details=[2])
+    for item in (dict(page, data=dict(page["data"], light=True, stake_list_version=1)),
+                 dict(detail, data=dict(detail["data"], stake_list_version=1))):
+        (initial, p0), (after, p1) = _stored(first, item, timed=True)
+        assert after.markets == initial.markets and p1 == p0
+
+    src = CaptureSource(clock=lambda: detail["captured_at"])
+    _feed(src, first)
+    initial = _fixtures(src)[AB]
+    for version in ({}, {"stake_list_version": 1}):
+        for more in (False, True):
+            invalid = {**page["data"], "detail": True, "more": more}
+            invalid.pop("stake_list_version", None)
+            assert src.accept(dict(page, data={**invalid, **version})) == "parse_error"
+        invalid_details = [{"detail": value} for value in (1, "true", 0, None)]
+        invalid_details += [{"light": True}, {"page": None}, {"more": None}, {"pass": None}]
+        for bad in invalid_details:
+            data = {**detail["data"], **version, **bad}
+            assert src.accept(dict(detail, data=data)) == "parse_error", (version, bad)
+    src.resync(SOURCE)
+    assert _fixtures(src)[AB] == initial
 
 
 def test_delayed_list_prunes_only_matching_older_markets():
@@ -505,6 +678,7 @@ def test_out_of_order_full_pass_never_prunes_or_overwrites_newer_observations():
 
     # T1 je starší než detail, ale novší než T0. Odreže len trhy z T0, hlavička aj obe ceny z T2 ostanú.
     stale_full = _clone_full_with_markets({88000001}, started_at=FULL_AT + 20.0, captured_at=FULL_AT + 42.0)
+    stale_full["data"]["stake_list_version"] = 1
     _feed(src, stale_full)
     (delta,) = src.collect()
     expected = replace(current, markets=newer)
