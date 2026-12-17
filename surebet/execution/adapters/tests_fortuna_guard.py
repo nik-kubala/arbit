@@ -1,7 +1,10 @@
 """Offline DOM only. The browser cases exercise the shared hit-target guard with Fortuna."""
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import Mock
 
+from ..audit import AuditRecorder, VALID_AUDIT_ACTIONS, read_attempt
 from .driver import ActiveCdpElement, ActiveCdpPageDriver, BrowserDriverError, PlaywrightElement
 from .fortuna import FortunaSKAdapter
 from .tests_adapters import FakeDriver, FakeElement
@@ -58,6 +61,7 @@ class FortunaGuardTests(unittest.TestCase):
 
 SLIP = '''<!doctype html><meta charset=utf-8>
 <script>window.events=[];document.addEventListener('click',e=>events.push(e.target.localName))</script>
+<div id="user-box-view">VKLAD <a class="user-box-balance">25,00 €</a></div>
 <div data-test="betslip"><div data-test="betslip-leg">Alpha
 <div data-test="betslip-leg-remove-button" class="betslip-leg__close" style="width:32px;height:32px"
  onclick="setTimeout(()=>this.parentElement.replaceWith(Object.assign(document.createElement('span'),{className:'betslip-empty',textContent:'Tiket je prázdny'})),250)">
@@ -99,8 +103,74 @@ class FortunaChromiumTests(unittest.TestCase):
                     self.assertEqual(step['meta']['hit_reason'], 'occluded')
                     self.assertIn('tag', step['meta']['occluder'])
 
+    def promo(self, content):
+        self.page.set_content(SLIP + '<div class="bonus-manager-popup-root">' + OVERLAY.format(PROMO, content) + '</div>')
+
+    def test_auth_shadow_and_unknown_offscreen_blocker_never_press(self):
+        for extra in ('<p>Zadajte SMS kód (2FA)</p><input type="tel" name="sms_code">',
+                      '<p>Relácia vypršala</p>', '<div id="host"></div><script>host.attachShadow({mode:"open"})</script>',
+                      '<mfe-wc></mfe-wc>', '<input type="password">'):
+            with self.subTest(extra=extra):
+                self.promo(extra + CLOSE)
+                self.assertFalse(self.adapter.clear_betslip())
+                self.assertEqual(self.page.evaluate('events'), [])
+        self.page.set_content(SLIP + OVERLAY.format('id="login-modal"', CLOSE))
+        self.assertFalse(self.adapter.clear_betslip())
+        self.assertEqual(self.page.evaluate('events'), [])
+        self.page.set_content(SLIP + '<div style="position:absolute;inset:0;background:red;z-index:10"></div>'
+                              '<div class="bonus-manager-popup-root" style="height:3000px">'
+                              '<div class="bonus-popup-toast" style="position:absolute;top:1200px;width:100%;height:900px">'
+                              + CLOSE.replace('type=', 'style="margin-top:350px" type=') + '</div></div>')
+        self.assertFalse(self.adapter.clear_betslip())
+        self.assertEqual(self.page.evaluate('[events,scrollY]'), [[], 0])
+
+    def test_close_replaced_or_repurposed_on_hover_never_press(self):
+        for change in ("this.outerHTML=this.outerHTML", "this.innerText='IDEM NA TO'",
+                       "this.parentElement.id='login-modal'", "this.parentElement.className='other'"):
+            with self.subTest(change=change):
+                self.promo(CLOSE.replace('onclick=', f'onmouseenter="{change}" onclick='))
+                self.assertFalse(self.adapter.clear_betslip())
+                self.assertEqual(self.page.evaluate('events'), [])
+
+    @unittest.skipUnless(hasattr(PlaywrightElement, 'assert_hit_target'), 'requires guarded driver')
+    def test_dismiss_exposing_guest_or_2fa_stops_before_removal(self):
+        for guest in ("<button id=login-btn>Prihlásiť</button>", "<input autocomplete=one-time-code>",
+                      "<div id=login-modal>Log in</div>", "<input type=tel name=sms_code>"):
+            self.promo(CLOSE.replace('this.parentElement.remove()', f"this.parentElement.outerHTML='{guest}'"))
+            audit = Mock(spec=['record_step'])
+            self.assertFalse(self.adapter.clear_betslip(audit=audit, leg="LEG1"))
+            self.assertEqual(self.page.evaluate('events'), ['button'])
+            steps = [c.kwargs for c in audit.record_step.call_args_list]
+            self.assertEqual([(s['action'], s['leg'], s['state']) for s in steps], [
+                ('dismiss_overlay', 'LEG1', 'CLEANUP'), ('check_login', 'LEG1', 'CLEANUP'),
+                ('clear_betslip', 'LEG1', 'CLEANUP')])
+            self.assertNotEqual(steps[1]['outcome'], 'ok')
+
+    @unittest.skipUnless(hasattr(PlaywrightElement, 'assert_hit_target'), 'requires guarded driver')
+    def test_hidden_close_and_per_call_audit(self):
+        self.promo(CLOSE.replace('type=', 'hidden type=') + CLOSE)
+        with tempfile.TemporaryDirectory() as tmp:
+            with AuditRecorder(audit_root=Path(tmp) / 'audit', bookmaker='FortunaSK', dry_run=True) as rec:
+                if 'dismiss_overlay' not in VALID_AUDIT_ACTIONS:
+                    self.assertFalse(self.adapter.clear_betslip(audit=rec, leg='LEG1'))
+                    self.assertEqual(self.page.evaluate('events'), [])
+                    return
+                self.assertTrue(self.adapter.clear_betslip(audit=rec, leg='LEG1'))
+                steps = read_attempt(rec.attempt_dir).steps
+                self.assertEqual([(s['action'], s['state'], s['leg']) for s in steps], [
+                    ('dismiss_overlay', 'CLEANUP', 'LEG1'), ('check_login', 'CLEANUP', 'LEG1'),
+                    ('clear_betslip', 'CLEANUP', 'LEG1')])
+
+    @unittest.skipUnless(hasattr(PlaywrightElement, 'assert_hit_target'), 'requires guarded driver')
+    def test_collapsed_delayed_visibility(self):
+        self.page.set_content('''<div class="match-detail-card" aria-expanded="false" aria-label="Počet gólov">
+            <h2 onclick="setTimeout(()=>this.nextElementSibling.hidden=false,120)">Počet gólov</h2>
+            <button hidden class="odds-button" data-id="999">Viac ako 2.5 1.95</button></div>''')
+        _, matches = self.adapter._find_selection_candidates(market='Počet gólov', selection='Viac ako 2.5', selection_id='999')
+        self.assertEqual([el.get_attribute('data-id') for el in matches], ['999'])
+
     def test_svg_and_known_blocker(self):
-        for attrs in ('', PROMO, 'id="notification-hub-app" role="dialog"', 'id="CybotCookiebotDialog"', 'id="login-modal"'):
+        for attrs in ('', PROMO, 'id="notification-hub-app" role="dialog"', 'id="CybotCookiebotDialog"'):
             with self.subTest(attrs=attrs):
                 overlay = OVERLAY.format(attrs, CLOSE + '<button>IDEM NA TO</button>') if attrs else ''
                 self.page.set_content(SLIP + '<div class="bonus-manager-popup-root">' + overlay + '</div>')
@@ -116,8 +186,11 @@ class FortunaChromiumTests(unittest.TestCase):
         close = CLOSE.replace('this.parentElement.remove()', '''
             const old=document.querySelector('.betslip-leg__close');
             old.replaceWith(old.cloneNode(true));this.parentElement.remove()''')
-        self.page.set_content(SLIP + OVERLAY.format('id="login-modal"', close))
-        self.assertFalse(self.adapter.clear_betslip())
+        self.promo(close)
+        audit = Mock(spec=['record_step'])
+        self.assertFalse(self.adapter.clear_betslip(audit=audit))
+        if hasattr(PlaywrightElement, 'assert_hit_target'):
+            self.assertEqual(audit.record_step.call_args.kwargs['meta']['hit_reason'], 'detached')
         self.assertEqual(self.page.evaluate('events'), ['button'] if hasattr(PlaywrightElement, 'assert_hit_target') else [])
 
     def test_cdp_detached_node_cannot_target_new_leg(self):
@@ -140,12 +213,16 @@ class FortunaChromiumTests(unittest.TestCase):
         self.assertTrue(err)
         self.assertEqual(self.page.evaluate('events'), [])
         if hasattr(ActiveCdpElement, 'assert_hit_target'):
-            self.page.set_content(SLIP + OVERLAY.format('id="login-modal"', CLOSE))
+            self.promo(CLOSE)
             self.assertTrue(adapter.driver.query_all(REMOVE))
             self.assertIsNone(adapter._prepare_click_target(old)[0])
             self.assertEqual(self.page.evaluate('events'), [])
             self.assertTrue(adapter.clear_betslip())
             self.assertEqual(self.page.evaluate('events'), ['button', 'use'])
+            self.promo(CLOSE.replace('onclick=', 'onmouseenter="this.innerText=\'IDEM NA TO\'" onclick='))
+            self.page.mouse.move(700, 500)
+            self.assertFalse(adapter.clear_betslip())
+            self.assertEqual(self.page.evaluate('events'), [])
 
     def test_late_overlay_and_unrelated_close(self):
         for late in (True, False):
