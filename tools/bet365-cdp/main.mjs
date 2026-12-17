@@ -762,11 +762,17 @@ async function waitTipsportSessionReady(tab, ledger, {
     if (!ledger.incomplete && !ledger.documentOK) ledger.fail('unconfirmed_main_document');
     if (ledger.incomplete) throw new Error(ledger.incomplete);
   };
+  const checkTab = () => {
+    if (!tab || tab.closed) throw new Error('karta sa zatvorila počas inicializácie');
+  };
   checkLedger();
+  if (stop()) return false;
+  checkTab();
   let loaded = false;
   for (;;) {
     checkLedger();
     if (stop()) return false;
+    checkTab();
     loaded = await tab.evaluateAsync(
       `location.origin === ${JSON.stringify(TIPSPORT_ORIGIN)} && document.readyState === 'complete'`,
       5000,
@@ -777,12 +783,14 @@ async function waitTipsportSessionReady(tab, ledger, {
   }
   checkLedger();
   if (stop()) return false;
+  checkTab();
   await checkLanding(tab, ledger);
   if (!loaded) throw new Error('relácia sa neinicializovala (stránka /kurzy sa nedočítala)');
   let hasCookie = false;
   for (;;) {
     checkLedger();
     if (stop()) return false;
+    checkTab();
     const {cookies = []} = await tab.s.send('Network.getCookies', {urls: [TIPSPORT_ORIGIN + '/']});
     hasCookie = hasValidJsessionCookie(cookies, nowFn());
     if (hasCookie || expired()) break;
@@ -791,17 +799,20 @@ async function waitTipsportSessionReady(tab, ledger, {
   }
   checkLedger();
   if (stop()) return false;
+  checkTab();
   if (!hasCookie) throw new Error('relácia sa neinicializovala (chýba JSESSIONID)');
   let remaining = Math.max(0, settleMs);
   while (remaining > 0) {
     checkLedger();
     if (stop()) return false;
+    checkTab();
     const chunk = Math.min(stepMs, remaining);
     await sleepFn(chunk);
     remaining -= chunk;
   }
   checkLedger();
   if (stop()) return false;
+  checkTab();
   return true;
 }
 let verify = {}, verifyBusy = false;
@@ -840,8 +851,9 @@ async function tipsportLoop() {
       }
       const lost = () => d.off() || col.disposed || !tab || tab.closed || !!ledger.incomplete;
       tab = await ownTab('tipsport', createBudgetPermit({col, lost, ledger}), ledger, TIPSPORT_ORIGIN);
-      // zákaz prišiel počas otvárania karty: navigate aj čakanie na dokončenie /kurzy ho overia skôr než sa spustí zber
-      const stopBoot = () => d.off() || d.paused() || col.disposed || !tab || tab.closed;
+      // zákaz/pauza prišli počas otvárania karty: continue len pri d.off()/d.paused() (line 829 potom spí 5 s);
+      // neočakávané zatvorenie karty musí vyhodiť výnimku do catch -> exponenciálny backoff tipsportRetries.
+      const stopBoot = () => d.off() || d.paused();
       if (await tab.navigate(TIPSPORT_HOME, stopBoot) === false) continue;
       if (await waitTipsportSessionReady(tab, ledger, {stop: stopBoot}) === false) continue;
       wireTransportTiming({session: tab.s, col});      // kauzálne časovanie transportu cez CDP (merací režim tempa)

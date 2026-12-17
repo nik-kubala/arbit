@@ -62,6 +62,7 @@ function encodeWsFrame(text) {
 
 function attachWs(socket, onMessage, onClose) {
   let buf = Buffer.alloc(0);
+  socket.on('error', () => {});
   socket.on('data', chunk => {
     buf = Buffer.concat([buf, chunk]);
     while (buf.length >= 2) {
@@ -234,6 +235,40 @@ async function until(fn, timeoutMs = 15000, msg = 'timed out') {
           }),
           /chýba JSESSIONID/,
         );
+      }
+
+      // waitTipsportSessionReady: abnormal tab close mid-settle throws (enters catch -> exponential retry backoff),
+      // while explicit disable/pause (stop() === true) still returns false cleanly
+      {
+        let now = t0, sleeps = 0;
+        const ledger = {documentOK: true, incomplete: null, fail(r) { if (!this.incomplete) this.incomplete = r; }};
+        const tab = {
+          closed: false,
+          evaluateAsync: async expr => expr.includes('readyState') ? true : false,
+          s: {send: async () => ({cookies: [{name: 'JSESSIONID', value: '${CANARY_JSESSION}', expires: -1}]})},
+        };
+        await assert.rejects(
+          () => waitTipsportSessionReady(tab, ledger, {
+            nowFn: () => now,
+            sleepFn: async ms => { now += ms / 1000; sleeps++; if (sleeps === 2) tab.closed = true; },
+            timeoutMs: 5000, pollMs: 100, settleMs: 500,
+          }),
+          /karta sa zatvorila počas inicializácie/,
+        );
+
+        let paused = false;
+        const tab2 = {
+          closed: false,
+          evaluateAsync: async expr => expr.includes('readyState') ? true : false,
+          s: {send: async () => ({cookies: [{name: 'JSESSIONID', value: '${CANARY_JSESSION}', expires: -1}]})},
+        };
+        const stopped = await waitTipsportSessionReady(tab2, ledger, {
+          stop: () => paused,
+          nowFn: () => now,
+          sleepFn: async ms => { now += ms / 1000; paused = true; },
+          timeoutMs: 5000, pollMs: 100, settleMs: 500,
+        });
+        assert.equal(stopped, false, 'd.off()/d.paused() vráti false čisto');
       }
     `;
     const child = spawn(process.execPath, ['--input-type=module', '-e', script], {
@@ -520,6 +555,159 @@ async function runTipsportLoopScenario({name, episodeReplies, expectBlocks, expe
   assert.equal(res.tabSeq, 2, 'iný 401 okamžite zastaví na 2. epizóde bez 1/1 opakovania');
   assert.equal(res.saved.last_denial?.status, 401);
   assert.equal(res.saved.last_denial?.error_code, 'UNAUTHORIZED');
+}
+
+// 2d. Anti-loop regression: tab unexpectedly closes during settleMs -> must throw into catch + apply tipsportRetries backoff (NOT tight-loop!)
+{
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tipsport-loop-tabdrop-'));
+  let ctxSeq = 0, tabSeq = 0;
+  const targets = new Map();
+  const pageSockets = new Map();
+  const sleepDurations = [];
+
+  const cdpServer = http.createServer((req, res) => {
+    const port = cdpServer.address().port;
+    if (req.url === '/json/version') {
+      res.setHeader('Content-Type', 'application/json');
+      return res.end(JSON.stringify({webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/browser/1`}));
+    }
+    if (req.url === '/json/list') {
+      res.setHeader('Content-Type', 'application/json');
+      return res.end(JSON.stringify([...targets.values()]));
+    }
+    if (req.url.startsWith('/json/close/')) {
+      const id = decodeURIComponent(req.url.slice('/json/close/'.length));
+      targets.delete(id);
+      for (const s of pageSockets.get(id) || []) s.close();
+      return res.end('Target is closing');
+    }
+    res.writeHead(404).end();
+  });
+
+  cdpServer.on('upgrade', (req, socket) => {
+    const accept = crypto.createHash('sha1').update(String(req.headers['sec-websocket-key'] || '') + WS_MAGIC).digest('base64');
+    socket.write(
+      'HTTP/1.1 101 Switching Protocols\r\n' +
+      'Upgrade: websocket\r\n' +
+      'Connection: Upgrade\r\n' +
+      `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+    );
+    const port = cdpServer.address().port;
+    if (req.url === '/devtools/browser/1') {
+      const ws = attachWs(socket, raw => {
+        const m = JSON.parse(raw);
+        if (m.method === 'Target.createBrowserContext') return ws.send({id: m.id, result: {browserContextId: 'ctx-' + ++ctxSeq}});
+        if (m.method === 'Target.createTarget') {
+          const id = 't-' + ++tabSeq;
+          targets.set(id, {
+            id, type: 'page', browserContextId: m.params?.browserContextId || null,
+            webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/${id}`,
+          });
+          return ws.send({id: m.id, result: {targetId: id}});
+        }
+        if (m.method === 'Browser.getWindowForTarget') return ws.send({id: m.id, result: {windowId: 1}});
+        return ws.send({id: m.id, result: {}});
+      });
+      return;
+    }
+    const tid = decodeURIComponent(req.url.slice('/devtools/page/'.length));
+    const list = pageSockets.get(tid) || new Set();
+    pageSockets.set(tid, list);
+    const ws = attachWs(socket, raw => {
+      const m = JSON.parse(raw);
+      if (m.method === 'Page.getFrameTree') return ws.send({id: m.id, result: {frameTree: {frame: {id: 'frame-1'}}}});
+      if (m.method === 'Target.getTargets') return ws.send({id: m.id, result: {targetInfos: []}});
+      if (m.method === 'Page.navigate') {
+        if (m.params?.url && m.params.url !== 'about:blank') {
+          ws.send({
+            method: 'Fetch.requestPaused',
+            params: {requestId: 'doc-' + tid, responseStatusCode: 200, resourceType: 'Document', frameId: 'frame-1', responseHeaders: []},
+          });
+        }
+        return ws.send({id: m.id, result: {}});
+      }
+      if (m.method === 'Network.getCookies') {
+        ws.send({id: m.id, result: {cookies: [{name: 'JSESSIONID', value: CANARY_JSESSION, expires: -1}]}});
+        // Okamžite po vydaní cookies (počas settleMs v waitTipsportSessionReady) Chrome kartu zatvorí!
+        setTimeout(() => { targets.delete(tid); ws.close(); }, 5);
+        return;
+      }
+      if (m.method === 'Runtime.evaluate') {
+        const expr = String(m.params?.expression || '');
+        if (expr.includes('document.readyState')) return ws.send({id: m.id, result: {result: {value: true}}});
+        if (expr.includes('just a moment')) return ws.send({id: m.id, result: {result: {value: false}}});
+        return ws.send({id: m.id, result: {result: {value: {s: 200, t: V2_OK_JSON, retry: null}}}});
+      }
+      return ws.send({id: m.id, result: {}});
+    }, () => { list.delete(ws); });
+    list.add(ws);
+  });
+
+  const apiServer = http.createServer((req, res) => {
+    res.setHeader('Content-Type', 'application/json');
+    if (req.url.startsWith('/api/ingest-wanted')) {
+      return res.end(JSON.stringify({at: Date.now() / 1000, disabled: [], wanted: {tipsport: []}, hot: {tipsport: []}, detail: {tipsport: []}}));
+    }
+    if (req.url === '/api/ingest-verify') return res.end(JSON.stringify({by_site: {tipsport: []}}));
+    res.end(JSON.stringify({ok: true}));
+  });
+
+  let app = null, out = '';
+  try {
+    await once(cdpServer.listen(0, '127.0.0.1'), 'listening');
+    await once(apiServer.listen(0, '127.0.0.1'), 'listening');
+    fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({sites: ['tipsport']}));
+    fs.writeFileSync(path.join(dir, 'bookmakers.json'), JSON.stringify({
+      schema: 'surebet-bookmakers-config/1',
+      bookmakers: {tipsport: {enabled: true, desired_max_rps: 10, initial_rps: 10, workers: 1}},
+    }));
+    fs.writeFileSync(path.join(dir, 'proxies.json'), JSON.stringify({
+      bookmakers: {tipsport: {enabled: false, mode: 'direct'}},
+    }));
+    const preload = `
+      const origInterval = globalThis.setInterval;
+      globalThis.setInterval = (fn, ms, ...args) => origInterval(fn, ms >= 1000 ? 100 : ms, ...args);
+      const origSetTimeout = globalThis.setTimeout;
+      globalThis.setTimeout = (fn, ms, ...args) => {
+        const isBackoff = ms === 10000 || ms === 20000 || ms === 40000;
+        const wrapped = isBackoff ? (...a) => { console.log('BACKOFF_MS:' + ms); return fn(...a); } : fn;
+        return origSetTimeout(wrapped, ms === 60000 ? 60000 : (isBackoff ? 80 : (ms >= 100 ? 15 : ms)), ...args);
+      };
+    `;
+    app = spawn(process.execPath, ['--input-type=module', '-e', preload + "await import('./main.mjs');"], {
+      cwd: import.meta.dirname,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: {
+        PATH: process.env.PATH,
+        SUREBET_SERVER: `http://127.0.0.1:${apiServer.address().port}`,
+        SUREBET_TOKEN: 'loopback-test',
+        SUREBET_CDP_PORT: String(cdpServer.address().port),
+        SUREBET_CONFIG: path.join(dir, 'config.json'),
+        SUREBET_BOOKMAKERS_CONFIG: path.join(dir, 'bookmakers.json'),
+        SUREBET_PROXIES_FILE: path.join(dir, 'proxies.json'),
+        SUREBET_DATA_DIR: dir,
+        SUREBET_REQUIRE_PLAN: '1',
+      },
+    });
+    app.stdout.on('data', d => {
+      const s = String(d);
+      out += s;
+      for (const m of s.matchAll(/BACKOFF_MS:(\d+)/g)) sleepDurations.push(Number(m[1]));
+    });
+    app.stderr.on('data', d => { out += d; });
+
+    await until(() => sleepDurations.length >= 2, 10000, () => `expected exponential backoff on tab close, got ${sleepDurations}\n${out}`);
+    assert.deepEqual(sleepDurations.slice(0, 2), [10000, 20000], 'zatvorenie karty počas settleMs musí rásť exponenciálne 10s -> 20s');
+    assert.match(out, /karta sa zatvorila počas inicializácie/);
+  } finally {
+    if (app && app.exitCode === null) {
+      app.kill('SIGKILL');
+      await once(app, 'exit').catch(() => {});
+    }
+    cdpServer.close();
+    apiServer.close();
+    fs.rmSync(dir, {recursive: true, force: true});
+  }
 }
 
 console.log('tipsport-main-session: všetky loopback testy bootstrapu a 1/1 obnovy relácie v main.mjs prešli');
