@@ -26,7 +26,7 @@ import re
 from types import MappingProxyType
 from typing import Any, Optional
 
-from ..readers.models import parse_eur_cents, parse_odds_decimal, sanitize_text
+from ..readers.models import parse_countdown_seconds, parse_eur_cents, parse_odds_decimal, sanitize_text
 from ..readers.selectors import UNSAFE_ACTION_SELECTORS
 from .base import (
     ActiveSelectorMap,
@@ -38,7 +38,14 @@ from .base import (
     _norm_ci,
     _norm_text,
 )
-from .driver import BrowserElement
+from .driver import (
+    ActiveCdpElement,
+    ActiveCdpPageDriver,
+    BrowserDriverError,
+    BrowserElement,
+    PlaywrightElement,
+    PlaywrightPageDriver,
+)
 
 NIKE_STORNO_WINDOW_SECONDS: int = 300
 NIKE_TICKETS_URL: str = "/moje-tikety"
@@ -59,7 +66,9 @@ NIKE_MY_TICKETS_FILTER_TABS = MappingProxyType(
     }
 )
 
-_NIKE_STORNO_LABEL_RE = re.compile(r"^\s*(?:storno(?:va[tť])?|zru[sš]i[tť]\s+tiket)\b", re.IGNORECASE)
+_NIKE_STORNO_LABEL_RE = re.compile(r"storno(?: tiketu|va[tť](?: tiket)?)?|zru[sš]i[tť] tiket", re.IGNORECASE)
+_COOKIE_DENY = '#cookie-veil.cookie-veil > .cookie-box > button.uc-deny-button[type="button"]'
+_PREMATCH = '[data-game-state="PREMATCH"]'
 
 NIKE_SELECTOR_PROVENANCE = MappingProxyType(
     {
@@ -112,6 +121,7 @@ NIKE_ACTIVE_SELECTORS = ActiveSelectorMap(
         'button[data-atid="registracia"]',
         'div[data-atid="tiket-header-ico-nonregistered"]',
         'div[class*="guestTicketsEmptyState"]',
+        '.empty-state._guestTicketsEmptyState_mhk1k_104',
         '[data-atid="login-btn"]',
         '[data-atid="header-login"]',
         '[data-atid="login-form"]',
@@ -218,14 +228,8 @@ NIKE_ACTIVE_SELECTORS = ActiveSelectorMap(
         '[role="alert"][data-error]',
     ),
     # Open tickets (/moje-tikety verified live R21 + provisional authenticated rows/storno)
-    open_tickets_nav=(
-        'a[href="/moje-tikety"]',
-        'button[data-atid="nav-my-tickets-btn-all"]',
-        '[data-atid="my-tickets-link"]',
-        '[data-atid="nav-my-tickets"]',
-        'a[href*="moje-tikety"]',
-        'a[href*="tiket"]',
-    ),
+    # Use the configured URLs, never a generic navigation button without a hit check.
+    open_tickets_nav=(),
     open_ticket_row=(
         '[data-atid="open-ticket-row"]',
         '[data-atid="ticket-row"]',
@@ -258,12 +262,7 @@ NIKE_ACTIVE_SELECTORS = ActiveSelectorMap(
         ".storno-error",
     ),
     # Ledger / transactions (provisional authenticated)
-    ledger_nav=(
-        '[data-atid="ledger-link"]',
-        '[data-atid="transactions-link"]',
-        'a[href*="transakc"]',
-        'a[href*="ledger"]',
-    ),
+    ledger_nav=(),
     ledger_credit_row=(
         '[data-atid="ledger-credit-row"]',
         '[data-atid="ledger-entry"]',
@@ -284,69 +283,89 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
     def _default_selector_map(self) -> ActiveSelectorMap:
         return NIKE_ACTIVE_SELECTORS
 
-    def _detect_bookmaker_logged_out(self, body_raw: str) -> Optional[str]:
-        del body_raw
-        for sel in (
-            'button[data-atid="header-login-button"]',
-            'button[data-atid="registracia"]',
-            'div[data-atid="tiket-header-ico-nonregistered"]',
-            'div[class*="guestTicketsEmptyState"]',
-            ".empty-state._guestTicketsEmptyState_mhk1k_104",
-        ):
-            if any(el.is_visible() for el in self._driver.query_all(sel)):
-                return f"nike_guest_marker:{sel}"
-        return None
+    def _detect_2fa_challenge(self, body_low: str) -> Optional[str]:
+        if any(el.is_visible() for el in self._driver.query_all(
+            'input[name="otp" i], input[name="smsCode" i], input[autocomplete~="one-time-code"]'
+        )):
+            return "2fa_selector:nike_code"
+        return super()._detect_2fa_challenge(body_low)
+
+    def _prepare_click_target(self, el: BrowserElement) -> tuple[Optional[tuple[int, int]], Optional[str]]:
+        xy, error = super()._prepare_click_target(el)
+        if error or callable(getattr(el, "assert_hit_target", None)):
+            return xy, error
+        # R24 lacks the shared guard. Never dispatch raw CDP coordinates on that driver.
+        if isinstance(el, ActiveCdpElement):
+            return None, "hit_target_unverifiable"
+        if isinstance(el, PlaywrightElement):
+            try:
+                hit = el._locator.evaluate("""el => {
+                    const r = el.getBoundingClientRect();
+                    const top = document.elementFromPoint(r.left+r.width/2, r.top+r.height/2);
+                    return el.isConnected && !!top && el.contains(top);
+                }""", timeout=500)
+            except Exception:
+                return None, "hit_target_unverifiable"
+            if not hit:
+                return None, "hit_target_blocked"
+        return xy, None
+
+    def _refuse_cookie_banner(self) -> bool:
+        banners = [el for el in self._driver.query_all("#cookie-veil") if el.is_visible()]
+        if not banners:
+            return True
+        buttons = self._driver.query_all(_COOKIE_DENY)
+        if len(banners) != 1 or len(buttons) != 1:
+            return False
+        button = buttons[0]
+        if (_norm_text(button.inner_text()) != "Len nevyhnutné"
+                or _norm_text(button.get_attribute("aria-label")) not in ("", "Len nevyhnutné")
+                or _is_unsafe_control(button) or self._prepare_click_target(button)[0] is None):
+            return False
+        try:
+            button.click(timeout_ms=500)
+        except (BrowserDriverError, TimeoutError):
+            return False
+        return (not any(el.is_visible() for el in self._driver.query_all("#cookie-veil"))
+                and self.check_session_health(record_audit=False).healthy)
 
     def _read_logged_in_and_balance(self) -> tuple[bool, Optional[int], Optional[str], Optional[str]]:
         """Verify POSITIVE NikeSK logged-in evidence, scoping through ``NIKE_HEADER_CONTAINER`` first."""
         headers = self._driver.query_all(NIKE_HEADER_CONTAINER)
         if headers:
             vis_headers = [h for h in headers if h.is_visible()]
-            if not vis_headers:
-                # Header container exists in DOM but is hidden -> fail closed!
+            if len(vis_headers) != 1:
+                # Do not combine identity and balance from different headers.
                 return False, None, None, None
 
-            matched_sel: Optional[str] = None
-            balance_minor: Optional[int] = None
-            balance_text: Optional[str] = None
-            balance_sel: Optional[str] = None
-
-            for header_el in vis_headers:
-                if (header_el.get_attribute("data-logged-in") or "").strip().lower() == "true":
-                    matched_sel = f'{NIKE_HEADER_CONTAINER}[data-logged-in="true"]'
-                    break
-                for sel in self._selectors.logged_in_indicators:
-                    if any(el.is_visible() for el in header_el.query_all(sel)):
-                        matched_sel = f"{NIKE_HEADER_CONTAINER} {sel}"
-                        break
-                if matched_sel is not None:
-                    break
-
-            for header_el in vis_headers:
-                for sel in self._selectors.balance_display:
-                    vis = [el for el in header_el.query_all(sel) if el.is_visible()]
-                    if not vis:
-                        continue
-                    txt = _norm_text(vis[0].inner_text())
-                    if txt:
-                        parsed = parse_eur_cents(txt)
-                        if parsed is not None:
-                            balance_minor = parsed
-                            balance_text = sanitize_text(txt)
-                            balance_sel = f"{NIKE_HEADER_CONTAINER} {sel}"
-                            break
-                if balance_minor is not None:
-                    break
-
-            if matched_sel is not None or balance_minor is not None:
-                if balance_minor is None:
-                    # Fallback read for display-only balance if rendered outside header children.
-                    _in, bal_m, bal_t, _bsel = super()._read_logged_in_and_balance()
-                    balance_minor = bal_m
-                    balance_text = bal_t
-                return True, balance_minor, balance_text, (matched_sel or balance_sel)
+            header = vis_headers[0]
+            if (header.get_attribute("data-logged-in") or "").strip().lower() == "false":
+                return False, None, None, None
+            for sel in self._selectors.balance_display:
+                vis = [el for el in header.query_all(sel) if el.is_visible()]
+                if len(vis) > 1:
+                    return False, None, None, None
+                if vis:
+                    text = _norm_text(vis[0].inner_text())
+                    amount = parse_eur_cents(text)
+                    if amount is not None:
+                        return True, amount, sanitize_text(text), f"{NIKE_HEADER_CONTAINER} {sel}"
+            if (header.get_attribute("data-logged-in") or "").strip().lower() == "true":
+                return True, None, None, f'{NIKE_HEADER_CONTAINER}[data-logged-in="true"]'
+            sel, users = self._query_visible(self._selectors.logged_in_indicators, container=header)
+            if len(users) == 1:
+                return True, None, None, f"{NIKE_HEADER_CONTAINER} {sel}"
+            return False, None, None, None
 
         return super()._read_logged_in_and_balance()
+
+    def _locate_stake_input(self) -> tuple[Optional[str], Optional[BrowserElement], Optional[str]]:
+        sel, field, error = super()._locate_stake_input()
+        if field is not None:
+            field_type = (field.get_attribute("type") or "text").lower()
+            if field_type not in ("text", "number", "tel") or field.get_attribute("readonly") is not None:
+                return sel, None, "unsafe_stake_input"
+        return sel, field, error
 
     def _is_selection_locked(
         self,
@@ -371,20 +390,31 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
         return False
 
     def _find_scoped_storno_button(self, ticket_row: BrowserElement) -> tuple[Optional[str], list[BrowserElement]]:
-        sel, btns = super()._find_scoped_storno_button(ticket_row)
-        if btns:
-            return sel, btns
-        text_matches: list[BrowserElement] = []
-        for el in ticket_row.query_all("button"):
-            if not el.is_visible():
-                continue
-            label = _norm_text(el.inner_text())
-            aria = _norm_text(el.get_attribute("aria-label"))
-            if (label and _NIKE_STORNO_LABEL_RE.match(label)) or (aria and _NIKE_STORNO_LABEL_RE.match(aria)):
-                text_matches.append(el)
-        if text_matches:
-            return "button[text~=Storno]", text_matches
-        return None, []
+        selectors = self._selectors
+        clocks, controls = selectors.storno_countdown, selectors.storno_button
+        if isinstance(ticket_row, (PlaywrightElement, ActiveCdpElement)):
+            # One query per group detects duplicates even across different selectors.
+            clocks = (", ".join(clocks),)
+            controls = (", ".join(f"button{s}" for s in controls),)
+        _, timers = self._query_visible(clocks, container=ticket_row)
+        if len(timers) != 1:
+            return None, []
+        remaining = parse_countdown_seconds(timers[0].inner_text())
+        if remaining is None or not 0 < remaining <= NIKE_STORNO_WINDOW_SECONDS:
+            return None, []
+        sel, buttons = self._query_visible(controls, container=ticket_row)
+        if len(buttons) != 1:
+            return sel, buttons
+        button = buttons[0]
+        label = _norm_text(button.inner_text())
+        aria = _norm_text(button.get_attribute("aria-label"))
+        if (not _NIKE_STORNO_LABEL_RE.fullmatch(label)
+                or (aria and not _NIKE_STORNO_LABEL_RE.fullmatch(aria))
+                or (button.get_attribute("type") or "").lower() != "button"
+                or button.get_attribute("data-harness-trap") is not None
+                or button.get_attribute("data-unsafe-action") is not None):
+            return None, []
+        return sel, buttons
 
     def _find_selection_candidates(
         self,
@@ -395,79 +425,54 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
         market_id: Optional[str] = None,
         event_name: Optional[str] = None,
     ) -> tuple[Optional[str], list[BrowserElement]]:
-        # Support NikeSK's verified R18/R21 [data-game-state="PREMATCH"] row with title "<Market> | Bet ID: <market_id>".
-        target_mkt = _norm_ci(market)
-        target_sel = _norm_ci(selection)
-        prematch_rows = self._driver.query_all('[data-game-state="PREMATCH"]')
-        if prematch_rows:
-            matched: list[BrowserElement] = []
-            seen_nodes: set[Any] = set()
-            for row in prematch_rows:
-                if not row.is_visible():
+        del event_name
+        if not self._refuse_cookie_banner():
+            return None, []
+        target_mkt, target_sel = _norm_ci(market), _norm_ci(selection)
+        row_selector = _PREMATCH
+        if market_id and isinstance(self._driver, (PlaywrightPageDriver, ActiveCdpPageDriver)):
+            if not re.fullmatch(r"[0-9]+", market_id):
+                return None, []
+            # Filter in Chromium, not one CDP round trip per attribute of every market.
+            row_selector += f'[title$="Bet ID: {market_id}"]'
+        matched: list[BrowserElement] = []
+        seen_nodes: set[Any] = set()
+        for row in self._driver.query_all(row_selector):
+            title = _norm_text(row.get_attribute("title"))
+            if market_id:
+                if title.rsplit("|", 1)[-1].strip() != f"Bet ID: {market_id}":
                     continue
-                row_title = _norm_text(row.get_attribute("title"))
-                row_mkt_attr = _norm_ci(row.get_attribute("data-market") or row.get_attribute("data-market-name"))
-                heading = _norm_ci(_first_element_text(row, self._selectors.market_heading_subselectors))
-                market_id_matched = False
-                if market_id and row_title:
-                    bet_id_re = re.compile(rf"\bBet ID:\s*{re.escape(market_id)}(?![A-Za-z0-9_-])")
-                    if bet_id_re.search(row_title) is None:
-                        continue
-                    market_id_matched = True
-                market_ok = market_id_matched
-                if not market_ok:
-                    if not target_mkt:
-                        market_ok = True
-                    elif row_mkt_attr == target_mkt or heading == target_mkt:
-                        market_ok = True
-                    elif row_title and _norm_ci(row_title).startswith(f"{target_mkt} | "):
-                        market_ok = True
-                if not market_ok:
+            elif not target_mkt or not (
+                _norm_ci(title).startswith(f"{target_mkt} | ")
+                or _norm_ci(row.get_attribute("data-market") or row.get_attribute("data-market-name")) == target_mkt
+                or _norm_ci(_first_element_text(row, self._selectors.market_heading_subselectors)) == target_mkt
+            ):
+                continue
+            if not row.is_visible():
+                continue
+            if row.query_all(f'{_PREMATCH}[title*="Bet ID:"]'):
+                continue  # Never take a different nested market's box from its ancestor.
+            boxes = row.query_all('a[data-atid="n1-bet-box"]') or row.query_all('[data-atid="n1-bet-box"]')
+            for box in boxes:
+                key = getattr(box, "_node_id", None)
+                if key is not None and key in seen_nodes:
                     continue
-
-                boxes = row.query_all('a[data-atid="n1-bet-box"]')
-                if not boxes:
-                    boxes = row.query_all('[data-atid="n1-bet-box"]')
-                for box in boxes:
-                    if not box.is_visible() or _is_unsafe_control(box):
+                if not box.is_visible():
+                    continue
+                sid = box.get_attribute("data-selection-id") or box.get_attribute("data-id")
+                if selection_id and sid and sid.strip() != selection_id.strip():
+                    continue
+                label = _first_element_text(box, self._selectors.selection_label_subselectors)
+                if label:
+                    if _norm_ci(label) != target_sel:
                         continue
-                    box_key = getattr(box, "_node_id", None)
-                    if box_key is not None and box_key in seen_nodes:
-                        continue
-                    if selection_id:
-                        box_sid = box.get_attribute("data-selection-id") or box.get_attribute("data-id")
-                        if box_sid and box_sid.strip() == selection_id.strip():
-                            matched.append(box)
-                            if box_key is not None:
-                                seen_nodes.add(box_key)
-                            continue
-                        if box_sid and box_sid.strip() != selection_id.strip():
-                            continue
-                    lbl = _first_element_text(box, self._selectors.selection_label_subselectors)
-                    if lbl and _norm_ci(lbl) == target_sel:
-                        matched.append(box)
-                        if box_key is not None:
-                            seen_nodes.add(box_key)
-                    elif self._selection_matches_target(
-                        box,
-                        market=market,
-                        selection=selection,
-                        selection_id=selection_id,
-                        market_id=market_id,
-                    ):
-                        matched.append(box)
-                        if box_key is not None:
-                            seen_nodes.add(box_key)
-            if matched:
-                return '[data-game-state="PREMATCH"] a[data-atid="n1-bet-box"]', matched
-
-        return super()._find_selection_candidates(
-            market=market,
-            selection=selection,
-            selection_id=selection_id,
-            market_id=market_id,
-            event_name=event_name,
-        )
+                elif not (selection_id and sid):
+                    continue
+                if not _is_unsafe_control(box):
+                    matched.append(box)
+                    if key is not None:
+                        seen_nodes.add(key)
+        return row_selector, matched
 
     def _read_betslip_leg_info(self, leg_el: BrowserElement) -> dict[str, Any]:
         info = super()._read_betslip_leg_info(leg_el)
