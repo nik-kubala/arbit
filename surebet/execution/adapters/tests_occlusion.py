@@ -37,6 +37,7 @@ from surebet.execution.adapters.tests_adapters import (
     FakeElement,
     _build_fortuna_match_driver,
     _build_storno_driver,
+    _find_chrome,
 )
 from surebet.execution.audit import AuditRecorder, read_attempt
 from surebet.execution.pilot_audit import PilotAuditStore
@@ -364,6 +365,123 @@ class TestHitTargetObstruction(unittest.TestCase):
         res = adapter.submit_leg(prep, dry_run=True, leg="LEG1")
         self.assertEqual(res.status, AdapterSubmitStatus.DRY_RUN_HALT)
         self.assertEqual(state["submit_clicks"], 0)
+
+
+@unittest.skipUnless(_find_chrome(), "no chromium binary on this host")
+class TestProofLifetime(unittest.TestCase):
+    def test_terminal_proofs_on_one_document(self) -> None:
+        from playwright.sync_api import Error, sync_playwright
+        from surebet.execution.adapters.base import BaseBrowserExecutionAdapter
+        from surebet.execution.adapters.driver import ActiveCdpPageDriver, PlaywrightElement
+
+        pw = self.enterContext(sync_playwright())
+        browser = pw.chromium.launch(executable_path=_find_chrome(), args=["--disable-background-networking"])
+        self.addCleanup(browser.close)
+        page = browser.new_page(offline=True, service_workers="block")
+        # A zero-offset frame exercises both the owner and child proofs without a coordinate shim.
+        page.set_content("""<body style="margin:0"><iframe style="border:0"
+            srcdoc="<button type=button>Target</button>"></iframe>
+            <button type=button>Target</button></body>""")
+        child = page.frames[1]
+        for frame in (page.main_frame, child):
+            frame.evaluate("""() => {
+                window.presses = 0;
+                for (const name of ['pointerdown', 'click']) addEventListener(name, () => presses++, true);
+            }""")
+        session = page.context.new_cdp_session(page)
+
+        class Client:
+            def send(self, method, params, **kwargs):
+                return session.send(method, params)
+
+        cdp = ActiveCdpPageDriver(Client(), session_id="offline")
+
+        def probe(proof):
+            if isinstance(proof, str):
+                return session.send("Runtime.callFunctionOn", {
+                    "objectId": proof, "functionDeclaration": "function(){return true}", "returnByValue": True,
+                })["result"]["value"]
+            return proof.evaluate("() => true")
+
+        def target(after_hit=None):
+            el = PlaywrightElement(child.locator("button")) if framed else cdp.query_all("button")[0]
+            hit = el.assert_hit_target
+            saved = []
+
+            def capture():
+                hit()
+                if not saved:
+                    saved.extend(el._proof if framed else [el._proof])
+                    self.assertEqual(len(saved), 2 if framed else 1)
+                    for proof in saved:
+                        self.assertTrue(probe(proof))
+                    if after_hit:
+                        after_hit()
+
+            el.assert_hit_target = capture
+            return el, saved
+
+        def released(el, saved):
+            self.assertTrue(saved)
+            self.assertFalse(el._proof)
+            for proof in saved:
+                with self.assertRaisesRegex(Error, r"(?i)disposed|has been closed|could not find object|object not found"):
+                    probe(proof)
+            self.assertEqual(child.locator("button").inner_text(), "Target")
+            self.assertEqual(page.locator("button").inner_text(), "Target")
+
+        for framed in (True, False):
+            with self.subTest(backend="pw" if framed else "cdp"):
+                drv, _ = _build_fortuna_match_driver()
+                adapter = FortunaSKAdapter(drv)
+                adapter._locate_submit_button = lambda: ("button", button, None)
+                button, refs = target()
+                prep = _prepare(adapter)
+                self.assertTrue(prep.ready, prep.reason)
+                released(button, refs)
+
+                for _ in range(20):
+                    button, refs = target()
+                    self.assertTrue(adapter.recheck_prepared_leg(prep).ready)
+                    released(button, refs)
+                    button, refs = target()
+                    self.assertEqual(adapter.submit_leg(prep, dry_run=True).status, AdapterSubmitStatus.DRY_RUN_HALT)
+                    released(button, refs)
+
+                button, refs = target(lambda: setattr(button, "bounding_box", lambda: None))
+                self.assertFalse(adapter.recheck_prepared_leg(prep).ready)
+                released(button, refs)
+
+                # Two nested calls: the innermost raises after acquiring its proof.
+                # The outer proof must remain usable across both inner exits.
+                clean, _ = _build_fortuna_match_driver(stale_leg=True)
+                inner, inner_refs = target(Mock(side_effect=RuntimeError("interrupted after hit")))
+                clean.elements['[data-test="betslip-clear"]'] = [inner]
+
+                def interrupt():
+                    with self.assertRaisesRegex(RuntimeError, "interrupted after hit"):
+                        BaseBrowserExecutionAdapter.clear_betslip(FortunaSKAdapter(clean))
+                    released(inner, inner_refs)
+                    self.assertTrue(all(map(probe, middle_refs)))
+
+                def nested():
+                    result = FortunaSKAdapter(cancel).cancel_leg_online(
+                        "FT-9001", accepted_at=1000, now_ts=1050, expected_stake_eur=5, dry_run=True)
+                    self.assertEqual(result.status, StornoStatus.DRY_RUN_HALT, result.reason)
+                    released(middle, middle_refs)
+                    self.assertTrue(all(map(probe, refs)))
+
+                cancel, _ = _build_storno_driver()
+                row = cancel.elements['[data-test="open-ticket-row"]'][-1]
+                middle, middle_refs = target(interrupt)
+                row.children['[data-test="storno-button"]'] = [middle]
+                button, refs = target(nested)
+                self.assertTrue(adapter.recheck_prepared_leg(prep).ready)
+                released(button, refs)
+                button, refs = target()
+                self.assertEqual(adapter.submit_leg(prep, dry_run=True).status, AdapterSubmitStatus.DRY_RUN_HALT)
+                released(button, refs)
+                self.assertEqual([frame.evaluate("presses") for frame in (page.main_frame, child)], [0, 0])
 
 
 def _raise_occluded() -> None:

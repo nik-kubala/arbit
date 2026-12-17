@@ -31,10 +31,13 @@ import secrets
 import stat
 import time
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import ExitStack
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from enum import Enum
+from functools import wraps
 try:
     from enum import StrEnum as _StrEnum
 except ImportError:  # pragma: no cover - Python < 3.11 fallback
@@ -1529,6 +1532,22 @@ def _is_ledger_debit_row(row: BrowserElement, desc: str, amt_txt: Optional[str])
 # ---------------------------------------------------------------------------
 
 
+_hit_proofs: ContextVar[tuple[ExitStack, set[int]] | None] = ContextVar("hit_proofs", default=None)
+
+
+def _hit_proof_scope(method):
+    """Keep the original proof through the last click/fill/read, even across nested calls."""
+    @wraps(method)
+    def scoped(*args, **kwargs):
+        with ExitStack() as cleanup:
+            token = _hit_proofs.set((cleanup, set()))
+            try:
+                return method(*args, **kwargs)
+            finally:
+                _hit_proofs.reset(token)
+    return scoped
+
+
 class BaseBrowserExecutionAdapter:
     """Shared active browser execution engine for logged-in Phase B bookmakers."""
 
@@ -1874,6 +1893,14 @@ class BaseBrowserExecutionAdapter:
         fn = getattr(el, "assert_hit_target", None)
         if not callable(fn):
             return None
+        scope = _hit_proofs.get()
+        if scope is not None:
+            cleanup, registered = scope
+            if id(el) not in registered:
+                dispose = getattr(el, "dispose_hit_proof", None)
+                if callable(dispose):
+                    cleanup.callback(dispose)
+                    registered.add(id(el))
         try:
             fn()
         except ElementClickInterceptedError as exc:
@@ -2648,6 +2675,7 @@ class BaseBrowserExecutionAdapter:
     # 2. prepare_leg()
     # ------------------------------------------------------------------
 
+    @_hit_proof_scope
     def prepare_leg(
         self,
         match_url: str,
@@ -3599,6 +3627,7 @@ class BaseBrowserExecutionAdapter:
             },
         )
 
+    @_hit_proof_scope
     def clear_betslip(self, *, audit: Any = None, leg: Optional[str] = None) -> bool:
         """Safely clear any open selections from the betslip without EVER clicking Submit."""
         eff_audit = self._resolve_audit(audit)
@@ -3711,6 +3740,7 @@ class BaseBrowserExecutionAdapter:
             )
         return ok_final
 
+    @_hit_proof_scope
     def recheck_prepared_leg(
         self,
         prepared: PrepareLegResult,
@@ -4209,6 +4239,7 @@ class BaseBrowserExecutionAdapter:
     # 3. submit_leg()
     # ------------------------------------------------------------------
 
+    @_hit_proof_scope
     def submit_leg(
         self,
         prepared_leg: PrepareLegResult,
@@ -5336,6 +5367,7 @@ class BaseBrowserExecutionAdapter:
     # 4. cancel_leg_online() + Dual-Proof Cancellation Verification
     # ------------------------------------------------------------------
 
+    @_hit_proof_scope
     def cancel_leg_online(
         self,
         ticket_id: str | CancelTicketRequest,
