@@ -310,9 +310,13 @@ class HistorySink:
                 return
             self._volatile.append((batch, payload, len(rows)))
             try:
-                self._drain_locked()
+                self._drain_locked(defer_replay_on_transient=True)
             except (sqlite3.Error, OSError, ValueError, RecursionError) as exc:
                 self._last_error = str(exc)
+                if not self._volatile:
+                    logging.getLogger(__name__).warning(
+                        "História: spracovanie fronty po uložení dávky %s zlyhalo: %s", batch, exc)
+                    return
                 logging.getLogger(__name__).critical(
                     "HISTÓRIA NEZAPÍSANÁ: dávka %s, %d zmien ostáva len v RAM (at-risk, %d dávok); "
                     "nové skeny blokuje scan_admissible(): %s", batch, len(rows), len(self._volatile), exc)
@@ -353,10 +357,14 @@ class HistorySink:
         except sqlite3.Error:
             return -1
 
-    def _drain_locked(self):
-        self._persist_volatile_locked()
+    def _drain_locked(self, *, defer_replay_on_transient=False):
+        transient = self._persist_volatile_locked()
         if self._volatile:
             return                       # ešte nie je kam bezpečne zapísať novšie
+        if defer_replay_on_transient and transient is not None:
+            # Na publikačnej ceste nečakaj druhýkrát na ten istý zámok po FULL commite spoolu.
+            self._last_error = transient
+            return
         db = self._ensure_db_locked()
         # spool replay (ohraničených 8 na volanie, staré pred novým)
         if self.queue is not None or self.spool.exists():
@@ -392,7 +400,9 @@ class HistorySink:
 
     def _persist_volatile_locked(self):
         """FIFO strict: najprv archív priamo (len ak je spool dokázane prázdny a
-        archív/rezerva dovoľujú), inak spool pod jeho rezervou. Prvá chyba zastaví."""
+        archív/rezerva dovoľujú), inak spool pod jeho rezervou. Vráti dôvod prechodného
+        zlyhania archívu až po trvalom uložení celej FIFO."""
+        transient = None
         while self._volatile:
             batch, payload, _n = self._volatile[0]
             if self._spool_proven_empty_locked():
@@ -403,7 +413,9 @@ class HistorySink:
                     self._ensure_db_locked().write(saved, batch_id=batch)
                     self._volatile.pop(0)
                     continue
-                except (sqlite3.Error, OSError, RecursionError, *self._POISON):
+                except (sqlite3.OperationalError, OSError) as exc:
+                    transient = str(exc)
+                except (sqlite3.Error, RecursionError, *self._POISON):
                     pass  # Odovzdať pôvodný payload spoolu; iba replay ho môže presunúť do karantény.
             if not self._reserve_ok(len(payload)):
                 self._last_error = f"disk_paused: spool odložený pod rezervou (min_free_mb={self.min_free_mb:g})"
@@ -413,12 +425,17 @@ class HistorySink:
                     batch, self.min_free_mb, len(self._volatile))
                 return
             try:
-                self._queue().execute("INSERT INTO pending(batch,payload) VALUES (?,?)", (batch, payload))
+                inserted = self._queue().execute("INSERT INTO pending(batch,payload) VALUES (?,?)", (batch, payload))
+                if inserted.rowcount != 1:
+                    raise sqlite3.OperationalError("spool nepotvrdil zápis dávky")
             except sqlite3.Error:
                 self._drop_queue_locked()
                 raise
             self._volatile.pop(0)
-            logging.getLogger(__name__).warning("História čaká na obnovu: dávka %s v %s", batch, self.spool)
+            logging.getLogger(__name__).warning(
+                "História čaká na obnovu: dávka %s v %s%s", batch, self.spool,
+                f"; HISTÓRIA NEZAPÍSANÁ do archívu: {transient}" if transient is not None else "")
+        return transient
 
     def _drop_queue_locked(self):
         if self.queue is not None:

@@ -8,10 +8,11 @@ import sqlite3
 import tempfile
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace as NS
+from unittest.mock import patch
 
 
 def _row(key, since=1.):
@@ -99,6 +100,92 @@ def test_poison_quarantined_and_replay_continues():
         # Dobrá dávka za otrávenými sa prehrala v poradí pred novou dávkou.
         assert _episodes(db) == [('cur', 'active', 'scanner'), ('good', 'interrupted', 'scanner')], _episodes(db)
         sink.close()
+
+
+def test_locked_archive_spools_once_then_replays_one_receipt():
+    from .scanner_arb_history import HistorySink
+    with tempfile.TemporaryDirectory() as d:
+        db, spool = Path(d) / 'archive.db', Path(d) / 'pending.db'
+        sink = HistorySink(db, spool, 'r', min_free_mb=0)
+        sink.write([])
+        with closing(sqlite3.connect(db)) as holder:
+            holder.execute('BEGIN IMMEDIATE')
+            with patch.object(sink.db, 'write', wraps=sink.db.write) as write, _captured_logs() as logs:
+                sink.write([_batch('held', run='r')])
+            assert write.call_count == 1, write.call_count
+            batch = write.call_args.kwargs['batch_id']
+            with closing(sqlite3.connect(spool)) as reader:
+                assert reader.execute('SELECT batch FROM pending').fetchall() == [(batch,)]
+            h = sink.health()
+            assert h['status'] == 'degraded' and h['spool_pending_batches'] == 1 and h['last_error'], h
+            assert h['at_risk_batches'] == h['known_lost_batches'] == 0, h
+            assert [r.levelno for r in logs] == [logging.WARNING], logs
+            assert batch in logs[0].getMessage() and h['last_error'] in logs[0].getMessage()
+        assert sink.can_admit_scan()
+        sink.write([])
+        assert sink.db._con.execute('SELECT batch_id FROM history_replays').fetchall() == [(batch,)]
+        assert _episodes(db) == [('held', 'active', 'scanner')]
+        assert not _pending_batches(sink) and not _quarantine_rows(sink)
+        assert sink.health()['status'] == 'ok' and sink.health()['last_error'] is None
+        assert sink.close()
+
+
+def test_locked_backlog_is_not_ram_loss_and_keeps_fifo():
+    from .scanner_arb_history import HistorySink
+    with tempfile.TemporaryDirectory() as d:
+        db, spool = Path(d) / 'archive.db', Path(d) / 'pending.db'
+        sink = HistorySink(db, spool, 'r', min_free_mb=0)
+        sink.write([])
+        _seed(sink, 'older', json.dumps([_batch('first', run='r')]))
+        with closing(sqlite3.connect(db)) as holder, _captured_logs() as logs:
+            holder.execute('BEGIN IMMEDIATE')
+            sink.write([_batch('second', run='r')])
+        pending = _pending_batches(sink)
+        assert [json.loads(p)[0][2]['key'] for _, p in pending] == ['first', 'second']
+        assert sink.health()['last_error'] and sink.volatile_count == 0
+        assert not any(r.levelno >= logging.CRITICAL for r in logs), logs
+        assert any(sink.health()['last_error'] in r.getMessage() for r in logs)
+        sink.write([])
+        assert sink.db._con.execute('SELECT batch_id FROM history_replays ORDER BY rowid').fetchall() == [
+            (batch,) for batch, _ in pending]
+        assert sink.close()
+
+
+def test_locked_archive_and_unconfirmed_spool_keep_ram_critical():
+    from .scanner_arb_history import HistorySink
+    for ignore in (False, True):
+        with tempfile.TemporaryDirectory() as d:
+            db, spool = Path(d) / 'archive.db', Path(d) / 'pending.db'
+            sink = HistorySink(db, spool, 'r', min_free_mb=0)
+            sink.write([])
+            sink._queue()
+            with closing(sqlite3.connect(db)) as holder, closing(sqlite3.connect(spool)) as blocker:
+                holder.execute('BEGIN IMMEDIATE')
+                if ignore:
+                    blocker.execute('CREATE TRIGGER skip BEFORE INSERT ON pending BEGIN SELECT RAISE(IGNORE); END')
+                else:
+                    blocker.execute('BEGIN IMMEDIATE')
+                with _captured_logs() as logs:
+                    sink.write([_batch('held', run='r')])
+                assert any(r.levelno == logging.CRITICAL and 'ostáva len v RAM' in r.getMessage() for r in logs)
+                assert sink.health()['at_risk_batches'] == 1 and not sink.can_admit_scan()
+                assert blocker.execute('SELECT count(*) FROM pending').fetchone() == (0,)
+                if ignore:
+                    blocker.execute('DROP TRIGGER skip')
+            assert sink.drain() and sink.close()
+            assert _episodes(db) == [('held', 'active', 'scanner')]
+
+
+def test_empty_spool_poison_quarantined_in_same_write():
+    from .scanner_arb_history import HistorySink
+    with tempfile.TemporaryDirectory() as d:
+        sink = HistorySink(Path(d) / 'archive.db', Path(d) / 'pending.db', 'r', min_free_mb=0)
+        for key, fields in [('shape', {'key': None}), ('bind', {'profit': {}})]:
+            sink.write([('scanner', 'r', {**_row(key), **fields}, {})])
+            assert not _pending_batches(sink)
+            assert any(json.loads(p)[0][2] == {**_row(key), **fields} for _, p, _ in _quarantine_rows(sink))
+        assert sink.health()['quarantined_batches'] == 2 and sink.volatile_count == 0
+        sink.close(force=True)
 
 
 def test_transient_sqlite_failure_not_quarantined():
@@ -723,6 +810,10 @@ def test_recursion_error_from_recovery_not_quarantined():
 
 def run():
     test_poison_quarantined_and_replay_continues()
+    test_locked_archive_spools_once_then_replays_one_receipt()
+    test_locked_backlog_is_not_ram_loss_and_keeps_fifo()
+    test_locked_archive_and_unconfirmed_spool_keep_ram_critical()
+    test_empty_spool_poison_quarantined_in_same_write()
     test_transient_sqlite_failure_not_quarantined()
     test_quarantine_move_is_transactional()
     test_dual_failure_logs_critical_without_raising()
