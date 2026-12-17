@@ -1246,7 +1246,9 @@ def _selection(sport: str, leg: dict, sem: Semantics, home: str, away: str,
     return name.lower() == f"{'viac' if role == 'over' else 'menej'} ako {sem.line}"
 
 
-def _proof(sport: str, leg: dict):
+def _proof(sport: str, leg: object):
+    if not isinstance(leg, dict):
+        return None
     ok, _ = _leg_book_ok(sport, leg)
     if not ok:
         return None
@@ -1255,6 +1257,9 @@ def _proof(sport: str, leg: dict):
         return None
     sem = _parse_sem(leg.get('semantics'))
     if sem is None or sem.family not in _ALLOWED_FAMILIES:
+        return None
+    # Porovnanie názvu pod/hostia nie je dôkazom ľubovoľnej neznámej roly.
+    if not sem.role_ok(leg['outcome']):
         return None
     combo_line: float | None = None
     ab = ''
@@ -1468,7 +1473,10 @@ def settlement_tiers(sport: str, market: str, legs) -> dict[str, str]:
     all_known = True
     for leg in legs:
         if not isinstance(leg, dict) or not isinstance(leg.get('bookmaker'), str):
-            return result
+            # Chýbajúci dôkaz nesmie prekryť rozpor dvoch iných nôh.
+            # Ponechaj pozíciu v legs: neúplný trh sa nikdy nesmie overiť.
+            all_known = False
+            continue
         books.add(leg['bookmaker'])
         ok, window = _leg_book_ok(sport, leg)
         if not ok:

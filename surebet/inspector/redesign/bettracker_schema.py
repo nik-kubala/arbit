@@ -937,14 +937,31 @@ def _write_sidecar(backup_file, report):
     if sidecar.exists() or sidecar.is_symlink():
         raise _conflict("Sidecar zálohy už existuje")
     tmp = _private_tmp(backup_file.parent)
-    tmp.write_text(_json(report), encoding="utf-8")
-    tmp.chmod(0o600)
-    _fsync_file(tmp)
-    _publish_no_clobber(tmp, sidecar)
     try:
-        tmp.unlink(missing_ok=True)
-    except OSError:
-        pass
+        tmp.write_text(_json(report), encoding="utf-8")
+        tmp.chmod(0o600)
+        _fsync_file(tmp)
+        _publish_no_clobber(tmp, sidecar)
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _copy_snapshot(src, dst, *, busy_timeout_s=2.0, pages=-1):
+    """Ohranič aj opakovanie BUSY/LOCKED v Python backup(), nie čas zdravej kópie."""
+    last_progress = time.monotonic()
+
+    def progress(status, remaining, total):
+        nonlocal last_progress
+        if status in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            if time.monotonic() - last_progress >= busy_timeout_s:
+                raise sqlite3.OperationalError("SQLite: záloha čaká príliš dlho na zámok")
+        else:
+            last_progress = time.monotonic()
+
+    src.backup(dst, pages=pages, progress=progress, sleep=min(0.05, busy_timeout_s))
 
 
 def backup(source: Path, target: Path) -> dict:
@@ -962,14 +979,18 @@ def backup(source: Path, target: Path) -> dict:
     if target.exists():
         raise _conflict("Cieľ zálohy už existuje; nič neprepisujem")
     _check_target_path(target)
-    src_db = sqlite3.connect(_uri(Path(source), "ro"), uri=True, timeout=2)
-    tmp_path = _private_tmp(target.parent)
-    dst_db = _connect_rw(tmp_path, timeout=2)
+    _reject_sidecar_files(target)
+    if _sidecar_path(target).exists() or _sidecar_path(target).is_symlink():
+        raise _conflict("Sidecar zálohy už existuje")
+    src_db = dst_db = tmp_path = None
     try:
+        src_db = sqlite3.connect(_uri(Path(source), "ro"), uri=True, timeout=2)
+        tmp_path = _private_tmp(target.parent)
+        dst_db = _connect_rw(tmp_path, timeout=2)
         dst_db.execute("PRAGMA journal_mode = WAL")
         dst_db.execute("PRAGMA synchronous = FULL")
         dst_db.execute("PRAGMA foreign_keys = ON")
-        src_db.backup(dst_db)
+        _copy_snapshot(src_db, dst_db)
         version = dst_db.execute("PRAGMA user_version").fetchone()[0]
         _checkpoint_truncate(dst_db)
         dst_db.close()
@@ -985,6 +1006,7 @@ def backup(source: Path, target: Path) -> dict:
             last_seq = _verify_v2_file(tmp_path)["last_seq"]
         sha = _file_sha(tmp_path)
         _fsync_file(tmp_path)
+        _reject_sidecar_files(target)
         _publish_no_clobber(tmp_path, target)
         report = {"sha256": sha, "last_seq": last_seq,
                   "size": target.stat().st_size, "user_version": version,
@@ -1025,6 +1047,7 @@ def restore(source: Path, target: Path, now: int | None = None) -> dict:
     if target.exists():
         raise _conflict("Cieľ obnovy už existuje; nič neprepisujem")
     _check_target_path(target)
+    _reject_sidecar_files(target)
     _reject_sidecar_files(source)
     sidecar = _sidecar_path(source)
     if not sidecar.exists() or sidecar.is_symlink():
@@ -1035,6 +1058,10 @@ def restore(source: Path, target: Path, now: int | None = None) -> dict:
         raise _conflict("Sidecar digest zálohy je nečitateľný") from exc
     if not isinstance(expected, dict):
         raise _conflict("Sidecar digest zálohy má nesprávny tvar")
+    if (any(type(expected.get(key)) is not int
+            for key in ("last_seq", "size", "user_version", "application_id"))
+            or expected["last_seq"] < 0):
+        raise _conflict("Sidecar zálohy nemá platné údaje o poradí, veľkosti alebo verzii")
     sha = expected.get("sha256")
     if not isinstance(sha, str) or not _HASH_RE.match(sha):
         raise _conflict("Sidecar zálohy neobsahuje platný sha256")
@@ -1044,18 +1071,19 @@ def restore(source: Path, target: Path, now: int | None = None) -> dict:
         raise _conflict("Veľkosť zálohy nesedí so sidecarom; obnova zastavená")
     if expected.get("user_version") != 2 or expected.get("application_id") != APP_ID:
         raise _conflict("Sidecar nepochádza zo zálohy BetTrackera v2")
-    info = _verify_v2_file(source, expected_sha=sha, expected_seq=expected.get("last_seq"))
+    info = _verify_v2_file(source, expected_sha=sha, expected_seq=expected["last_seq"])
     backup_seq = info["last_seq"]
     base_version = info["control_version"]
-    tmp_path = _private_tmp(target.parent)
-    src_db = sqlite3.connect(f"{_uri(source, 'ro')}&immutable=1", uri=True, timeout=2)
-    dst_db = _connect_rw(tmp_path, timeout=2)
+    src_db = dst_db = tmp_path = None
     try:
+        tmp_path = _private_tmp(target.parent)
+        src_db = sqlite3.connect(f"{_uri(source, 'ro')}&immutable=1", uri=True, timeout=2)
+        dst_db = _connect_rw(tmp_path, timeout=2)
         dst_db.execute("PRAGMA busy_timeout = 2000")
         dst_db.execute("PRAGMA journal_mode = WAL")
         dst_db.execute("PRAGMA synchronous = FULL")
         dst_db.execute("PRAGMA foreign_keys = ON")
-        src_db.backup(dst_db)
+        _copy_snapshot(src_db, dst_db)
         with transaction(dst_db):
             marker_data = {"kind": "restore", "backup_sha256": sha,
                            "backup_last_seq": backup_seq,
@@ -1090,6 +1118,7 @@ def restore(source: Path, target: Path, now: int | None = None) -> dict:
                 or not info["restore_pending"] or not info["stopped"]:
             raise _conflict("Obnovená databáza nemá platný restore marker")
         _fsync_file(tmp_path)
+        _reject_sidecar_files(target)
         _publish_no_clobber(tmp_path, target)
         return {"sha256": sha, "backup_last_seq": backup_seq,
                 "last_seq": info["last_seq"], "control_version": info["control_version"],

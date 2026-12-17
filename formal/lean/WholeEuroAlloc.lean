@@ -1145,6 +1145,36 @@ theorem counterexample_execution_js_epsilon_suboptimal :
               equalizedEuroFloor, equalizedEuroCeil]
   decide
 
+/-- Exact lower endpoint for the second leg at an arbitrary target of z cents.
+    Using it instead of the equal-payout tie-break minimizes total stake at
+    fixed first stake and target. Reducing the second stake preserves leg 1. -/
+theorem r21_leg2_minimum_at_target (o : ValidOdds) (s1 e z : Nat) :
+    (s1 + 100 * e + z ≤ floorPayout o (100 * e)) ↔
+    (ceilDiv ((s1 + z) * o.den) (100 * (o.num - o.den)) ≤ e) := by
+  unfold floorPayout
+  have hd : 0 < 100 * (o.num - o.den) := by have := o.gt_one; omega
+  have hle : o.den ≤ o.num := by have := o.gt_one; omega
+  have hnum : (100 * e) * (o.num - o.den) + (100 * e) * o.den = (100 * e) * o.num :=
+    nat_mul_sub_add (100 * e) hle
+  have hden : (s1 + 100 * e + z) * o.den = (s1 + z) * o.den + (100 * e) * o.den := by
+    have hr : s1 + 100 * e + z = (s1 + z) + 100 * e := by omega
+    rw [hr, Nat.add_mul]
+  have hcomm : (100 * e) * (o.num - o.den) = e * (100 * (o.num - o.den)) := by
+    rw [Nat.mul_comm 100 e, Nat.mul_assoc]
+  rw [nat_le_div_iff o.den_pos, nat_ceil_div_le_iff hd]
+  omega
+
+/-- R21: a whole-euro certificate is sufficient only after both integer
+    floor inequalities, not merely when continuous implied ROI is positive. -/
+theorem r21_pair_floor_safety (o1 o2 : ValidOdds) (e1 e2 : Nat)
+    (hcap : e1 + e2 ≤ 15)
+    (h1 : (100 * e1 + 100 * e2 + 1) * o1.den ≤ 100 * e1 * o1.num)
+    (h2 : (100 * e1 + 100 * e2 + 1) * o2.den ≤ 100 * e2 * o2.num) :
+    100 * e1 + 100 * e2 ≤ 1500 ∧
+    100 * e1 + 100 * e2 + 1 ≤ floorPayout o1 (100 * e1) ∧
+    100 * e1 + 100 * e2 + 1 ≤ floorPayout o2 (100 * e2) := by
+  exact ⟨by omega, (whole_euro_strict_floor_profit2_iff o1 o2 e1 e2).mpr ⟨h1, h2⟩⟩
+
 end WholeEuroAlloc
 
 -- ============================================================================
@@ -1173,3 +1203,5 @@ end WholeEuroAlloc
 #print axioms WholeEuroAlloc.minimax_capped_global_optimal
 #print axioms WholeEuroAlloc.example_413_odds_move_storno_and_minimax
 #print axioms WholeEuroAlloc.counterexample_execution_js_epsilon_suboptimal
+#print axioms WholeEuroAlloc.r21_leg2_minimum_at_target
+#print axioms WholeEuroAlloc.r21_pair_floor_safety

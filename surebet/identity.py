@@ -28,7 +28,9 @@ from urllib.parse import quote, unquote
 UNKNOWN = "unknown"
 
 # vekové skupiny: U-21 / U21 / U 21 / Under 21 / Sub-21 / do 21 / (U21) / Belgicko 19
-_AGE = re.compile(r"(?:^|\s)(?:u[\s-]*|under[\s-]*|sub[\s-]*|do[\s-]*)(1[5-9]|2[0-3])(?=$|[\s.)])", re.I)
+# Hranice slov zachytia aj „(U21)“ a „[U‑19]“, nie však časť názvu či roku.
+_AGE = re.compile(r"(?<!\w)(?:u|under|sub|do)[\s\u2010\u2011-]*(1[5-9]|2[0-3])(?!\w|[.,:]\d)", re.I)
+_AGE_RANGE = re.compile(_AGE.pattern + r"(?:\s*[-/\u2010-\u2015\u2212]\s*|\s+(?:to|až|az|bis)\s+)\d{2}(?!\w|[./:]\d|\.\s*\w)", re.I)
 
 _GENDER_WORDS = {"women", "woman", "zeny", "fem", "femeni", "feminino", "femenino", "feminin",
                  "femenina", "femenil", "femminile", "ladies", "wfc", "lfc", "dff", "frauen",
@@ -134,7 +136,7 @@ def squad_class_from_text(text: str) -> SquadClass:
     if not text:
         return SquadClass()
     gender = age = reserve = UNKNOWN
-    m = _AGE.search(" " + text + " ") or _AGE.search(text)
+    m = _AGE.search(text)
     if m:
         age, reserve = f"u{m.group(1)}", "youth"
     word_list = _words(text)
@@ -251,7 +253,8 @@ def strip_division(text: str) -> str:
     „2“/„Deux“ nikdy neurobilo rezervu B (Ligue 2 nie je B-tím)."""
     if not text:
         return ""
-    words = re.split(r"(\s+)", text)
+    # „Under 21“ nie je číslo divízie: zviaž ho pred odobratím voľných číslic.
+    words = re.split(r"(\s+)", _AGE.sub(r"U\1", text))
     out = []
     for w in words:
         plain = re.sub(r"[^a-z0-9]", "", w.lower())
@@ -595,6 +598,14 @@ def _derive_fixture(lookup, scope, sport, live, start, home_name, away_name, lea
     if home[0] == "pair" and set(home[1:]).intersection(away[1:]):
         return None
     _, hc, ac = participant_class(home_name, away_name, sport, league)
+    if not observed and (hc.age != UNKNOWN or ac.age != UNKNOWN):
+        # Pri rozpore či rozsahu („U19/U21“, „U19–21“) nesmie prvá značka sama rozhodnúť.
+        # Pozorovaná hlavička zostáva k dispozícii pre veto konkurenčných ID.
+        if any(_AGE_RANGE.search(label) for label in (league or "", home_name, away_name)):
+            return None
+        league_ages = set(_AGE.findall(league or ""))
+        if any(len(league_ages.union(_AGE.findall(name))) > 1 for name in (home_name, away_name)):
+            return None
     if sport in {"tennis", "tabletennis", "table-tennis", "badminton"}:
         # Iniciála mena hráča nie je B-tím. Trieda turnaja a explicitné značky zostávajú.
         hc, ac = (SquadClass(c.gender, c.age, c.reserve if c.reserve != "b" else UNKNOWN)

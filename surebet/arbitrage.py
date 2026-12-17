@@ -204,6 +204,8 @@ def best_quote(quotes: list[Quote]) -> Quote:
 
 
 def valid_price(price) -> bool:
+    if type(price) is float:
+        return 1.0 < price < _INF  # NaN and both infinities fail this comparison.
     return isinstance(price, (int, float)) and not isinstance(price, bool) and math.isfinite(price) and price > 1
 
 
@@ -924,14 +926,26 @@ def flipped_books(ev: Event, quotes_of=None) -> set[str]:
             out = (quotes_of(market) if market in mk else None) or {}
         else:
             out = mk.get(market) or {}
-        side: dict[str, int] = {}
-        for book in {q.bookmaker for q in out.get("home", [])} & {q.bookmaker for q in out.get("away", [])}:
-            h = max((q.price for q in out["home"] if q.bookmaker == book and valid_price(q.price)), default=0)
-            a = max((q.price for q in out["away"] if q.bookmaker == book and valid_price(q.price)), default=0)
-            if h > 1 and a > 1:
-                side[book] = 1 if a >= h * FLIP_RATIO else -1 if h >= a * FLIP_RATIO else 0
-        home_fav = {b for b, s in side.items() if s == 1}
-        away_fav = {b for b, s in side.items() if s == -1}
+        home, away = out.get("home"), out.get("away")
+        if not home or not away:
+            continue
+        # One maximum per bookmaker per side, not a rescan of both lists for
+        # every book. A missing side has no vote, even if its other side is valid.
+        h_max, a_max = {}, {}
+        for best, quotes in ((h_max, home), (a_max, away)):
+            for q in quotes:
+                p, b = q.price, q.bookmaker
+                if valid_price(p) and p > best.get(b, 0):
+                    best[b] = p
+        home_fav, away_fav = set(), set()
+        for book, h in h_max.items():
+            a = a_max.get(book)
+            if a is None:
+                continue
+            if a >= h * FLIP_RATIO:
+                home_fav.add(book)
+            elif h >= a * FLIP_RATIO:
+                away_fav.add(book)
         if home_fav and away_fav:
             if len(home_fav) == len(away_fav):
                 return home_fav | away_fav
@@ -1407,34 +1421,23 @@ def _axis_groups(ev: Event, markets=None, known_dim=None) -> dict:
     if type(ev.markets) is SnapshotMarkets:
         return ev.markets._raw_axis_groups(ev.sport, axis_dim, leg_interval, markets, known_dim)
     groups: dict = {}
-    if _native_accel.ENABLED:
-        sport = ev.sport
-        ev_mkts = ev.markets
-        for market in (ev_mkts if markets is None else markets):
-            dim = known_dim if known_dim is not None else axis_dim(sport, market)
-            if dim is None:
-                continue
-            for o, quotes in ev_mkts[market].items():
-                iv = leg_interval(market, o)
-                if iv is None:
-                    continue
-                top = 0
-                for q in quotes:
-                    p = q.price
-                    if (1.0 < p < _INF) if type(p) is float else valid_price(p):
-                        if p > top:
-                            top = p
-                if top > 1:
-                    groups.setdefault(dim, []).append((market, o, iv, top))
-        return groups
-    for market in (ev.markets if markets is None else markets):
-        dim = known_dim if known_dim is not None else axis_dim(ev.sport, market)
+    sport = ev.sport
+    ev_mkts = ev.markets
+    for market in (ev_mkts if markets is None else markets):
+        dim = known_dim if known_dim is not None else axis_dim(sport, market)
         if dim is None:
             continue
-        for o, quotes in ev.markets[market].items():
+        for o, quotes in ev_mkts[market].items():
             iv = leg_interval(market, o)
-            top = max((q.price for q in quotes if valid_price(q.price)), default=0)
-            if iv and top > 1:
+            if iv is None:
+                continue
+            top = 0
+            for q in quotes:
+                p = q.price
+                if (1.0 < p < _INF) if type(p) is float else valid_price(p):
+                    if p > top:
+                        top = p
+            if top > 1:
                 groups.setdefault(dim, []).append((market, o, iv, top))
     return groups
 
@@ -2071,8 +2074,18 @@ def _market_surebet(ev: Event, market: str, raw: dict | None, filt, total_stake,
             return None
         # horná hranica zo VŠETKÝCH kurzov: filter (stávkovky, vek) kurzy len uberá, takže keď ani
         # najlepšie kurzy nedajú min. zisk, trh netreba filtrovať ani počítať (99 % trhov)
-        ceilings = [max((q.price for q in raw[o] if valid_price(q.price)), default=0) for o in needed]
-        if any(p <= 1 for p in ceilings) or _quick_profit(ceilings) < min_profit:
+        ceilings = []
+        for o in needed:
+            top = 0
+            for q in raw[o]:
+                p = q.price
+                if valid_price(p) and p > top:
+                    top = p
+            if top <= 1:
+                bump("market_profit_out_of_band")
+                return None
+            ceilings.append(top)
+        if _quick_profit(ceilings) < min_profit:
             bump("market_profit_out_of_band")
             return None
     bump("markets_evaluated")

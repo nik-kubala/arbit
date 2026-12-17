@@ -48,8 +48,12 @@ class IncorrectMatchJournal:
 
     def _connect(self):
         db = sqlite3.connect(self.path, timeout=0.25)
-        db.row_factory = sqlite3.Row
-        db.execute('PRAGMA synchronous=FULL')
+        try:
+            db.row_factory = sqlite3.Row
+            db.execute('PRAGMA synchronous=FULL')
+        except BaseException:
+            db.close()  # closing(self._connect()) ešte nedostalo otvorené spojenie
+            raise
         return db
 
     @staticmethod

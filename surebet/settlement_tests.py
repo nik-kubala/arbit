@@ -269,7 +269,7 @@ def test_asymmetric_void_windows_not_verified() -> None:
 
 
 def test_settlement_tiers() -> None:
-    from .settlement_tiers import settlement_tiers
+    from .settlement_tiers import _proof, settlement_tiers
 
     # R9 #4012. Pri 62.5 nemôže nastať rovnosť; odklad sa riadi inými pravidlami.
     sem = dict(family="totals", way=2, period="match", scope="regulation",
@@ -314,6 +314,9 @@ def test_settlement_tiers() -> None:
                 market_name="Handicap v zápase 8.5", selection_name="2 -8.5")
     assert check(home, away, market="rt_ah_+8.5")["completed"] == "verified"
     assert check(home, dict(away, selection_name="2 +8.5"), market="rt_ah_+8.5")["completed"] == "unverified"
+    # Unknown roles must not default to the "under" or "away" branches of name matching.
+    assert _proof("handball", dict(under, outcome="away")) is None
+    assert _proof("handball", dict(away, outcome="under")) is None
     shifted = dict(over, selection_name="Nad (63.5)", semantics=dict(sem, line=63.5))
     assert check(shifted, under)["completed"] == "incompatible"
     assert check(shifted, under, market="rt_totals_63.5~rt_totals_62.5")["completed"] == "unverified"
@@ -514,6 +517,14 @@ def test_settlement_tiers_3way_incompatible_propagation() -> None:
     # Two agreeing proven legs + 1 unknown/unproven leg MUST stay UNVERIFIED (never VERIFIED)
     res3 = settlement_tiers("soccer", "h2h", [t_home, unknown_draw, f_ft_away])
     assert res3 == {"completed": "unverified", "postponement": "different"}, res3
+    # A malformed third leg is missing evidence, not a reason to drop two existing proofs.
+    for missing in (None, [], {}, {"bookmaker": None}, {"bookmaker": []}):
+        for index in range(3):
+            for away, expected in ((f_1h_away, "incompatible"), (f_ft_away, "unverified")):
+                legs = [t_home, away]
+                legs.insert(index, missing)
+                result = settlement_tiers("soccer", "h2h", legs)
+                assert result == {"completed": expected, "postponement": "different"}, result
     # Same postponement window (MonacoBet 12h + Tipsport 12h) MUST keep postponement=unverified (never verified)
     mb_home = dict(base, bookmaker="MonacoBetSK", family="PERIX", type_id="552", market_id="552:NULL",
                    selection_id="1", outcome="home", market_name="1x2", selection_name="$h vyhrá", semantics=win_ft)
@@ -599,6 +610,7 @@ def test_settlement_tiers_promoted_real_fixtures_and_negative_ledger() -> None:
                     got = st._proof(fx.sport, lg)
                     if in_rules:
                         assert got is not None, (book, fx.sport, m.type_id, base, m.name, s.name)
+                        assert st._proof(fx.sport, dict(lg, outcome="invalid")) is None, (book, m.type_id, s.role)
                         real_by_key.setdefault((fx.sport, base), {}).setdefault(book, {}).setdefault(s.role, lg)
                     else:
                         assert got is None, f"Negative-ledger leak: {(book, fx.sport, m.type_id, base)}"
@@ -1097,6 +1109,7 @@ def test_settlement_tiers_r19_eh_combos_cross_and_bball_ah() -> None:
     # Mismatched period/axis yields INCOMPATIBLE even with unverified 3rd leg!
     unv_3rd = leg("Stake", "99", "Other", "X", "other", sem_dc, sid="s9")
     assert st.settlement_tiers("soccer", "1h_dnb=home~1h_dc=X2", [nk_1h_dnb, tp_2h_dc, unv_3rd])["completed"] == "incompatible"
+    assert st.settlement_tiers("soccer", "1h_dnb=home~1h_dc=X2", [nk_1h_dnb, tp_2h_dc, None])["completed"] == "incompatible"
     assert st.settlement_tiers("soccer", "1h_dnb=home~2h_dc=X2", [nk_1h_dnb, tp_2h_dc, unv_3rd])["completed"] == "incompatible"
     f_m00 = leg("FortunaSK", "ufo:mtyp:00-09", "Víťazný náskok", "0", "0:0", sem_mrg, sid="s0")
     assert st.settlement_tiers("soccer", "range=0:0~range=1:2~totals_2.5=over", [f_m00, tp_o25, unv_3rd])["completed"] == "incompatible"

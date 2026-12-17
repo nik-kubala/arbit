@@ -1010,6 +1010,193 @@ describe("BetTracker + Pilot full lifecycle, VNC 2-step flow, E-STOP, forensic b
   }));
 });
 
+describe("Offline reliability: status, audit list & image decoding", () => {
+  const tick = () => new Promise((resolve) => setImmediate(resolve));
+  const attr = (node, key, value) => node.find((e) => e.attrs[key] === value);
+  const ready = () => makeStatusPayload({ nike: { status: "logged_in", logged_in: true } });
+  const pilotFor = (fetchFn) => createPilotController({ getAuthKey: () => VALID_KEY, fetchFn });
+
+  it("only the newest status and audit list paint even if abort was ignored", withDomAndBlobMocks(async () => {
+    const pending = [];
+    const pilot = pilotFor(() => new Promise((resolve) => pending.push(resolve)));
+    const first = pilot.refreshStatus();
+    const second = pilot.refreshStatus({ silent: true });
+    const auditsA = pilot.refreshAudits();
+    const auditsB = pilot.refreshAudits({ silent: true });
+    pending[1](jsonResponse(200, makeStatusPayload({ mode: "halted", halted: true })));
+    pending[3](jsonResponse(200, { items: [{ attempt_id: "newest" }] }));
+    await Promise.all([second, auditsB]);
+    pending[0](jsonResponse(200, ready()));
+    pending[2](jsonResponse(200, { items: [] }));
+    await Promise.all([first, auditsA]);
+    assert.equal(pilot.getStatus().mode.code, "halted");
+    assert.equal(pilot.getAudits()[0].attemptId, "newest");
+
+    const stale = pilot.refreshStatus();
+    const fresh = pilot.refreshStatus();
+    pending[5](jsonResponse(200, ready()));
+    await fresh;
+    pending[4](jsonResponse(503, { detail: "obsolete" }));
+    await stale;
+    assert.doesNotMatch(pilot.renderSection().textContent, /obsolete/);
+    assert.equal(pilot.getStatus().mode.code, "off");
+  }));
+
+  it("malformed successful responses do not look like OFF or an empty history", withDomAndBlobMocks(async () => {
+    const pilot = pilotFor(async () => jsonResponse(200, { status: {} }));
+    await pilot.load();
+    const section = pilot.renderSection();
+    assert.equal(section.attrs["data-pilot-mode"], "unknown");
+    assert.match(section.textContent, /NEOVERENÝ/);
+    assert.match(section.textContent, /platnú históriu/);
+    assert.doesNotMatch(section.textContent, /Zatiaľ žiadne zaznamenané/);
+    assert.equal(attr(section, "data-pilot-action", "emergency-stop").getAttribute("disabled"), null);
+    for (const id of ["p-pl-live-switch", "p-pl-dryrun-switch", "p-pl-allow-unverified",
+                      "p-pl-auto-keepalive", "p-pl-auto-relogin"]) {
+      assert.notEqual(attr(section, "id", id).getAttribute("disabled"), null);
+    }
+  }));
+
+  it("authority rejection wins even when an older GET was superseded", withDomAndBlobMocks(async () => {
+    const pending = [];
+    const rejected = [];
+    const pilot = createPilotController({
+      getAuthKey: () => VALID_KEY,
+      fetchFn: () => new Promise((resolve) => pending.push(resolve)),
+      onAuthRejected: (status) => rejected.push(status),
+    });
+    const earlier = pilot.refreshStatus();
+    const latest = pilot.refreshStatus();
+    pending[1](jsonResponse(200, ready()));
+    await latest;
+    assert.ok(pilot.getStatus());
+    pending[0](jsonResponse(403, {}));
+    await earlier;
+    assert.deepEqual(rejected, [403]);
+    assert.equal(pilot.getStatus(), null);
+    assert.deepEqual(pilot.getAudits(), []);
+  }));
+
+  it("does not claim a dry run started on a contradictory response", withDomAndBlobMocks(async () => {
+    const pilot = pilotFor(async () => jsonResponse(200, { ok: true, status: ready() }));
+    await pilot.refreshStatus();
+    attr(pilot.renderSection(), "id", "p-pl-dryrun-switch").dispatch("click");
+    await tick();
+    assert.match(pilot.renderSection().textContent, /Výsledok zmeny nie je overený/);
+    assert.doesNotMatch(pilot.renderSection().textContent, /DRY-RUN\) zapnutý/);
+  }));
+
+  it("keeps VNC visible after failed cancel, then closes it on confirmation", withDomAndBlobMocks(async () => {
+    const active = makeStatusPayload({
+      vnc_active_bookmaker: "NikeSK",
+      nike: { status: "login_in_progress", login_active: true },
+    });
+    let cancelCount = 0;
+    const pilot = pilotFor(async (url, init) => {
+      if (init.method === "GET") return jsonResponse(200, active);
+      assert.equal(url, "/api/pilot/session/NikeSK/login-stop");
+      cancelCount += 1;
+      return cancelCount === 1 ? jsonResponse(503, {}) : jsonResponse(200, { status: makeStatusPayload() });
+    });
+    await pilot.refreshStatus();
+    const vnc = () => attr(pilot.renderSection(), "data-pilot-vnc", "NikeSK");
+    const cancel = () => vnc().findAll((e) => e.tagName === "BUTTON")
+      .find((button) => button.textContent.includes("Zrušiť VNC")).dispatch("click");
+    cancel();
+    await tick();
+    assert.match(pilot.renderSection().textContent, /Zastavenie VNC pre NikeSK zlyhalo/);
+    assert.ok(vnc());
+    cancel();
+    await tick();
+    assert.equal(vnc(), null);
+    assert.equal(cancelCount, 2);
+    assert.match(pilot.renderSection().textContent, /VNC prihlásenie pre NikeSK bolo zastavené/);
+  }));
+
+  it("retracts a stale live confirmation on failed status, halt or changed limits", withDomAndBlobMocks(async (dom) => {
+    for (const changed of [null, makeStatusPayload({ mode: "halted", halted: true }), { ...ready(), daily_limit: 2 }]) {
+      let payload = ready();
+      const posts = [];
+      const pilot = pilotFor(async (url, init) => {
+        if (init.method === "POST") posts.push(url);
+        return jsonResponse(payload ? 200 : 503, payload);
+      });
+      await pilot.refreshStatus();
+      attr(pilot.renderSection(), "id", "p-pl-live-switch").dispatch("click");
+      const modal = attr(dom.body, "data-pilot-modal", "confirm-live");
+      const old = modal.findAll((e) => e.tagName === "BUTTON").find((e) => e.textContent.includes("Aktivovať"));
+      payload = changed;
+      await pilot.refreshStatus({ silent: true });
+      assert.equal(pilot.getOpenOverlays().confirm, false);
+      old.dispatch("click");
+      assert.deepEqual(posts, []);
+      if (!changed) {
+        const toggle = attr(pilot.renderSection(), "id", "p-pl-live-switch");
+        assert.notEqual(toggle.getAttribute("disabled"), null);
+        toggle.dispatch("click");
+        assert.equal(pilot.getOpenOverlays().confirm, false);
+      }
+      pilot.wipe();
+    }
+  }));
+
+  it("a background poll cannot supersede STOP or confirm it without a halted status", withDomAndBlobMocks(async () => {
+    let resolveStop;
+    const calls = [];
+    const pilot = pilotFor((url, init) => {
+      calls.push(init.method);
+      if (init.method === "POST") return new Promise((resolve) => { resolveStop = resolve; });
+      return Promise.resolve(jsonResponse(503, {}));
+    });
+    attr(pilot.renderSection(), "data-pilot-action", "emergency-stop").dispatch("click");
+    await pilot.refreshStatus({ silent: true });
+    assert.deepEqual(calls, ["POST"]);
+    resolveStop(jsonResponse(200, { ok: true }));
+    await tick();
+    assert.deepEqual(calls, ["POST", "GET"]);
+    assert.match(pilot.renderSection().textContent, /STOP nebol potvrdený/);
+    assert.doesNotMatch(pilot.renderSection().textContent, /STOP aktivovaný/);
+  }));
+
+  it("a PNG decode error replaces thumbnail and lightbox exactly once, even after reopening", withDomAndBlobMocks(async (dom, { createdBlobs, revokedBlobs }) => {
+    const pilot = pilotFor(async (url) => {
+      if (url.endsWith(".png")) return pngResponse();
+      if (url.includes("/audits?")) return jsonResponse(200, { items: [{ attempt_id: "att_decode" }] });
+      return jsonResponse(200, {
+        attempt_id: "att_decode",
+        timeline: [{ step_seq: 1, action: "read", before_screenshot: "0001_before.png" }],
+      });
+    });
+    await pilot.refreshAudits();
+    const open = async () => {
+      attr(pilot.renderSection(), "data-pilot-audit-id", "att_decode").dispatch("click");
+      await tick();
+      const thumb = attr(dom.body, "data-pilot-thumb", "0001_before.png");
+      thumb.dispatch("click");
+      const lightbox = attr(dom.body, "data-pilot-lightbox", "true");
+      const img = (node) => node.find((e) => e.tagName === "IMG");
+      return { thumb, small: img(thumb), large: img(lightbox) };
+    };
+    const first = await open();
+    first.large.dispatch("error");
+    first.small.dispatch("error");
+    assert.match(first.thumb.textContent, /Nedostupné/);
+    assert.ok(attr(dom.body, "data-pilot-lightbox-error", "true"));
+    assert.deepEqual(revokedBlobs, [createdBlobs[0]]);
+    dom.document.fireKeydown("Escape");
+    assert.equal(pilot.getOpenOverlays().detail, true);
+    dom.document.fireKeydown("Escape");
+    const second = await open();
+    first.small.dispatch("error");
+    assert.equal(attr(dom.body, "data-pilot-lightbox-error", "true"), null);
+    assert.equal(revokedBlobs.length, 1);
+    second.small.dispatch("error");
+    assert.ok(attr(dom.body, "data-pilot-lightbox-error", "true"));
+    pilot.wipe();
+    assert.deepEqual(revokedBlobs, createdBlobs);
+  }));
+});
+
 describe("AG-REVIEW NO-GO remediation regressions (P1-1..P1-3 & P2-1..P2-5)", () => {
   it("[P1-2 + P2-1] fails closed on contradictory logged_in:false, session_*_stale, and missing master_env_live_allowed", withDomAndBlobMocks(async (dom) => {
     // Contradictory payload claiming status:"logged_in" + status_label_sk:"Prihlásený" while logged_in:false

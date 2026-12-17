@@ -105,7 +105,7 @@ from .pilot_contracts import (
     validate_pilot_bookmaker,
 )
 from .pilot_exec_bridge import PilotDeferError
-from .pilot_store import PilotStore
+from .pilot_store import PilotConfigState, PilotStore
 from .policy import EventIdentity, ExecutionPolicy, LegQuote, bratislava_local_dt
 from .state_machine import ExecutionStateMachine
 from .storno import canonical_bookmaker, evaluate_storno_window, select_leg_order
@@ -320,15 +320,28 @@ def solve_whole_euro_pilot_stakes(
             continue
         if cp.worst_net_cents is None or cp.worst_net_cents <= 0:
             continue
-        roi_frac = actual_roi_fraction(s1_c, f1, cp.stake_cents, f2)
-        roi_dec = actual_roi_pct(s1_c, f1, cp.stake_cents, f2)
+        # best_counterpart breaks equal-net ties by distance to equal payout.
+        # Here a positive net z must instead prefer the smallest total (best ROI).
+        # floor(s2 * f2) >= s1 + s2 + z iff s2 * (num - den) >= (s1 + z) * den.
+        # Take the least whole-euro s2 meeting this target. It can only decrease,
+        # so the first payout and both caps remain sufficient (WholeEuroAlloc).
+        z = cp.worst_net_cents
+        target = (s1_c + z) * f2.denominator
+        tick = 100 * (f2.numerator - f2.denominator)
+        s2_c = 100 * -(-target // tick)
+        if not 100 <= s2_c <= cp.stake_cents:
+            continue
+        if s2_c != cp.stake_cents and worst_net_cents(s1_c, f1, s2_c, f2) != z:
+            continue
+        roi_frac = actual_roi_fraction(s1_c, f1, s2_c, f2)
+        roi_dec = actual_roi_pct(s1_c, f1, s2_c, f2)
         if roi_frac is None or roi_dec is None:
             continue
         # Maximize worst_net_cents, then exact ROI, then minimize total stake, then minimize s1
-        key = (cp.worst_net_cents, roi_frac, -(s1_c + cp.stake_cents), -s1_c)
+        key = (z, roi_frac, -(s1_c + s2_c), -s1_c)
         if best_key is None or key > best_key:
             best_key = key
-            best_tuple = (s1_c, cp.stake_cents, cp.worst_net_cents, roi_dec)
+            best_tuple = (s1_c, s2_c, z, roi_dec)
 
     return best_tuple
 
@@ -1667,7 +1680,8 @@ class PilotEngine:
         """Immediately latch HALT, force live/dry_run OFF, and send urgent Telegram STOP alert."""
         now = self._now(now_ts)
         clean_reason = sanitize_pilot_text((reason or "operator_emergency_stop").strip())[:256]
-        audit_cnt = self.audit_store.count_attempts()
+        # A cosmetic count (potentially remote audit I/O) must not delay
+        # STOP. The store can build this response from its local ledger.
         status = self.store.latch_halt(
             code=PilotAnomalyCode.OPERATOR_EMERGENCY_STOP,
             reason=clean_reason,
@@ -1675,7 +1689,6 @@ class PilotEngine:
             authorize=authorize,
             now_ts=now,
             env=self._env,
-            recent_audit_count=audit_cnt,
         )
         self._safe_notify(
             "notify_anomaly_stop",
@@ -1801,6 +1814,10 @@ class PilotEngine:
         storno_status: str = "FAILED",
         stake_cents: int | None = None,
     ) -> None:
+        if attempt_id is not None:
+            self.store.latch_attempt_halt(attempt_id, code=code, reason=reason, now_ts=now_ts)
+        else:
+            self.store.latch_halt(code=code, reason=reason, now_ts=now_ts, env=self._env)
         drop_bm = session_drop_bookmaker if session_drop_bookmaker is not None else bookmaker
         if drop_bm in PILOT_BOOKMAKERS and code in (
             PilotAnomalyCode.LOGGED_OUT,
@@ -1826,13 +1843,6 @@ class PilotEngine:
                 )
             except Exception:
                 pass
-        self.store.latch_halt(
-            code=code,
-            reason=reason,
-            attempt_id=attempt_id,
-            now_ts=now_ts,
-            env=self._env,
-        )
         rem_min = _remaining_minutes(remaining_storno_sec)
         if notify_kind == "storno_failed" and ticket_id and attempt_id:
             self._safe_notify(
@@ -2270,11 +2280,13 @@ class PilotEngine:
                 halt_triggered=True,
                 reason=f"audit_init_failed:{type(exc).__name__}",
             )
-            self._trigger_halt(
-                code=PilotAnomalyCode.UNHANDLED_EXCEPTION,
-                reason=f"Audit store init failed: {type(exc).__name__}",
-                now_ts=now,
-                attempt_id=attempt_id,
+            # finalize_attempt latched HALT atomically with releasing the
+            # reservation. Do not write a second HALT over an operator STOP.
+            self._safe_notify(
+                "notify_anomaly_stop",
+                PilotAnomalyCode.UNHANDLED_EXCEPTION.value.upper(),
+                f"Audit store init failed: {type(exc).__name__}",
+                audit_attempt_id=attempt_id,
                 match=match_name,
             )
             raise
@@ -2319,6 +2331,13 @@ class PilotEngine:
         halt_triggered = False
         final_reason = ""
         counts_for_daily = False
+
+        def _stop_before_io() -> None:
+            # A local durable stop precedes optional audit/ledger I/O. The
+            # later notification path may safely repeat this idempotent latch.
+            self.store.latch_attempt_halt(
+                attempt_id, code=final_anomaly, reason=final_reason, now_ts=clock_now,
+            )
 
         def _write_final_summary(
             finished_ts: float,
@@ -2898,11 +2917,31 @@ class PilotEngine:
             # ------------------------------------------------------------------
             # STEP 2: LIVE Pre-Submit Safety Re-Check + Intent + Single Submit Leg 1 (FortunaSK)
             # ------------------------------------------------------------------
+            def _policy_blocks(snapshot: PilotConfigState) -> list[str]:
+                # Never continue on behalf of an attempt already closed by
+                # recovery. In particular, do not overwrite its terminal row.
+                if snapshot.active_attempt_id != attempt_id:
+                    raise PilotConflictError("attempt_not_active", "Pilot attempt is no longer active")
+                reasons: list[str] = []
+                if snapshot.dry_run:
+                    reasons.append("dry_run_enabled")
+                if snapshot.max_stake_eur < eff_max_stake_eur:
+                    reasons.append("stake_limit_reduced")
+                if gate.unverified_pilot_override and not snapshot.allow_unverified_pilot:
+                    reasons.append("unverified_override_revoked")
+                return reasons
+
             ks_now, ks_now_reason = self.kill_switch.is_engaged(env=self._env)
             env_live_now = is_pilot_env_live_allowed(self._env)
             cfg_now = self.store.get_config()
-            if ks_now or not env_live_now or cfg_now.halted or not cfg_now.live_enabled:
-                pre_abort_reasons: list[str] = []
+            pre_abort_reasons = _policy_blocks(cfg_now)
+            # The reserved slot belongs to started_at's Bratislava day.
+            # Do not open a new exposure under yesterday's reservation.
+            # Never interrupt an existing exposure merely due to midnight.
+            decision_ts = max(clock_now, self._now(now_ts))
+            if bratislava_local_dt(decision_ts).date() != bratislava_local_dt(now).date():
+                pre_abort_reasons.append("reservation_day_changed")
+            if ks_now or not env_live_now or cfg_now.halted or not cfg_now.live_enabled or pre_abort_reasons:
                 if ks_now:
                     pre_abort_reasons.append(f"kill_switch_engaged:{ks_now_reason}")
                 if not env_live_now:
@@ -3093,6 +3132,7 @@ class PilotEngine:
                     if missing_l1_fields
                     else (sub1.reason or "leg1_submit_uncertain")
                 )
+                _stop_before_io()
                 sm.mark_leg1_uncertain(next_cmd("uncertain_leg1"), clock_now, reason=final_reason)
                 sm.reconcile_leg1(next_cmd("escalate_leg1_unc"), clock_now, outcome="manual", reason=final_reason)
                 self._safe_ledger(
@@ -3162,11 +3202,12 @@ class PilotEngine:
             leg1_acc_at = max(float(sub1.accepted_at), float(leg1_submitted_at))
             clock_now = max(clock_now, leg1_acc_at)
 
-            # Handle anomalous fill > planned_s1 explicitly: record real ticket spend FIRST, then halt!
+            # Stop before recording an anomalous fill; still preserve actual spend.
             if leg1_acc_cents > planned_s1 or leg1_acc_cents > max_stake_cents:
                 leg1_outcome_label = "OVER_PLANNED_ANOMALY"
                 final_anomaly = PilotAnomalyCode.UNCERTAIN
                 final_reason = f"leg1_accepted_exceeds_planned:{leg1_acc_cents}>{planned_s1}"
+                _stop_before_io()
                 sm.mark_leg1_uncertain(next_cmd("unc_leg1_over"), clock_now, reason=final_reason)
                 sm.reconcile_leg1(next_cmd("man_leg1_over"), clock_now, outcome="manual", reason=final_reason)
                 bt1_over = self._safe_ledger(
@@ -3633,6 +3674,24 @@ class PilotEngine:
                                         reason=f"prepared_stake_mismatch:{prepared_s2_cents}!={chk_s2}",
                                     )
 
+                        # Re-prepare can take time. Re-read STOP and the
+                        # reservation immediately before the final intent.
+                        if sm.state == ExecutionState.LEG2_RECALC:
+                            ks_final, _ = self.kill_switch.is_engaged(env=self._env)
+                            cfg_final = self.store.get_config()
+                            if (
+                                _policy_blocks(cfg_final)
+                                or ks_final
+                                or not is_pilot_env_live_allowed(self._env)
+                                or cfg_final.halted
+                                or not cfg_final.live_enabled
+                            ):
+                                leg2_outcome_label = "PRE_SUBMIT_STOPPED"
+                                sm.fail_leg2_prepare(
+                                    next_cmd("fail_leg2_final_stop"),
+                                    clock_now,
+                                    reason="stop_or_policy_change_before_leg2_submit",
+                                )
                         if sm.state == ExecutionState.LEG2_RECALC:
                             out_b2 = sm.evaluate_and_begin_leg2_submit(
                                 next_cmd("begin_leg2"),
@@ -3803,9 +3862,10 @@ class PilotEngine:
                                             audit_dir=str(audit.attempt_dir),
                                         )
                                     else:
-                                        # Partial/unhedged Leg 2 -> record real NikeSK spend FIRST, then needs_manual + IMMEDIATE STOP LATCH!
+                                        # Partial/unhedged Leg 2: stop first, then record actual spend.
                                         final_anomaly = PilotAnomalyCode.LEG2_UNHEDGED_PARTIAL
                                         final_reason = str(sm.runtime.get("terminal_reason") or "leg2_partial_or_negative_worst_net")
+                                        _stop_before_io()
                                         rem_s = _remaining_storno_sec(
                                             leg1_acc_at,
                                             clock_now,
@@ -3905,6 +3965,7 @@ class PilotEngine:
                                         sub2.anomaly_code if sub2.anomaly_code != PilotAnomalyCode.NONE else PilotAnomalyCode.UNCERTAIN
                                     )
                                     final_reason = sub2.reason or "leg2_submit_uncertain"
+                                    _stop_before_io()
                                     sm.mark_leg2_uncertain(next_cmd("uncertain_leg2"), clock_now, reason=final_reason)
                                     sm.reconcile_leg2(next_cmd("escalate_leg2_unc"), clock_now, outcome="manual", reason=final_reason)
                                     rem_s = _remaining_storno_sec(
@@ -4027,6 +4088,7 @@ class PilotEngine:
                         else PilotAnomalyCode.STORNO_FAILED
                     )
                     storno_status_label = "FAILED"
+                    _stop_before_io()
                     rem_s = _remaining_storno_sec(
                         leg1_acc_at,
                         clock_now,
@@ -4192,6 +4254,7 @@ class PilotEngine:
                     # Storno FAILED / UNCERTAIN / UNVERIFIED (including balance-delta-only trap) -> IMMEDIATE STOP LATCH!
                     final_anomaly = st_anom
                     final_reason = st_reason
+                    _stop_before_io()
                     rem_s = _remaining_storno_sec(
                         leg1_acc_at,
                         clock_now,
@@ -4293,6 +4356,14 @@ class PilotEngine:
             )
 
         except Exception as exc:  # noqa: BLE001 — fail-closed immediate circuit-breaker STOP latch
+            if (
+                isinstance(exc, PilotConflictError)
+                and exc.code == "attempt_not_active"
+                and self.store.get_config().active_attempt_id != attempt_id
+            ):
+                # Recovery or another finalizer owns the durable result. Do
+                # not dispatch, finalize again or mutate a newer reservation.
+                raise
             if isinstance(exc, PilotDeferError) and not (leg1_submit_dispatched or leg1_ticket_id is not None):
                 defer_reason = exc.detail or exc.code
                 if sm is not None and not sm.is_terminal:
@@ -4335,6 +4406,7 @@ class PilotEngine:
                 err_bm = None
                 final_reason = sanitize_pilot_text(f"{type(exc).__name__}: {exc}")[:400]
 
+            _stop_before_io()
             was_leg1_submitting = sm is not None and sm.state == ExecutionState.LEG1_SUBMITTING
             was_leg2_submitting = sm is not None and sm.state == ExecutionState.LEG2_SUBMITTING
 

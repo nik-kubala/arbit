@@ -2035,4 +2035,22 @@ theorem counterexample_exact_breakeven_cliff :
 #print axioms counterexample_tipos_ah_literal_clause
 #print axioms counterexample_exact_breakeven_cliff
 
+/-- Settlement dimension only; identity and freshness are separate requirements. -/
+def r21SettlementAllowed (allowUnverified : Bool) : SettlementStatus → Bool
+  | .verified => true
+  | .unverified => allowUnverified
+  | .incompatible => false
+
+/-- An override cannot make a pairwise incompatibility admissible. -/
+theorem r21_incompatible_never_overridden
+    (pairStatus : Nat → Nat → SettlementStatus) (explicitFull : SettlementStatus)
+    (fams : List Nat) (a c : Nat) (allowUnverified : Bool)
+    (ha : a ∈ fams) (hc : c ∈ fams) (hne : a ≠ c)
+    (hinc : pairStatus a c = .incompatible) :
+    r21SettlementAllowed allowUnverified (aggregatePairwise pairStatus explicitFull fams) = false := by
+  rw [settlement_incompatibility_monotone pairStatus explicitFull fams a c ha hc hne hinc]
+  rfl
+
+#print axioms r21_incompatible_never_overridden
+
 end ArbPartition

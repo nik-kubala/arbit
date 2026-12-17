@@ -714,7 +714,7 @@ def _materialize_online_backup(
     """
     src_conn: sqlite3.Connection | None = None
     dst_conn: sqlite3.Connection | None = None
-    timeout_ms = max(1000, int(round(busy_timeout_s * 1000)))
+    timeout_ms = max(1, int(round(busy_timeout_s * 1000)))
     try:
         src_conn = sqlite3.connect(_uri(src_path, "ro"), uri=True, timeout=busy_timeout_s)
         src_conn.execute(f"PRAGMA busy_timeout = {timeout_ms}")
@@ -734,7 +734,7 @@ def _materialize_online_backup(
         dst_conn.execute("PRAGMA synchronous = FULL")
         dst_conn.execute("PRAGMA foreign_keys = ON")
 
-        src_conn.backup(dst_conn, pages=backup_pages, sleep=0.05)
+        _schema._copy_snapshot(src_conn, dst_conn, pages=backup_pages, busy_timeout_s=busy_timeout_s)
         src_conn.close()
         src_conn = None
 
@@ -831,8 +831,9 @@ def create_verified_backup(
     ts_us = _now_us(now_us)
     if retention is not None and (not _is_exact_int(retention) or retention < 1):
         raise BackupError("invalid_retention", 422, "Retention musí byť celé číslo >= 1")
-    if isinstance(busy_timeout_s, bool) or not isinstance(busy_timeout_s, (int, float)) or busy_timeout_s <= 0:
-        raise BackupError("invalid_timeout", 422, "busy_timeout_s musí byť kladné číslo")
+    if (isinstance(busy_timeout_s, bool) or not isinstance(busy_timeout_s, (int, float))
+            or not 0 < busy_timeout_s <= 2_147_483.647):
+        raise BackupError("invalid_timeout", 422, "busy_timeout_s musí byť kladný čas v rozsahu SQLite")
     if not _is_exact_int(backup_pages) or backup_pages < -1 or backup_pages == 0:
         raise BackupError("invalid_backup_pages", 422, "backup_pages musí byť -1 alebo kladné celé číslo")
 

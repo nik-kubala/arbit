@@ -8,6 +8,7 @@ import json
 import os
 import tempfile
 import unittest
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -2237,7 +2238,7 @@ class TestRound2ReviewRegressions(unittest.TestCase):
             na = MockPilotAdapter(PILOT_LEG2_BOOKMAKER)
             from .pilot_telegram import DIAGNOSTIC_IDENTITY_WARNING_SK
 
-            engine, store, journal, audit_store, sent_tg, _ = _setup_live_engine(
+            engine, store, journal, audit_store, sent_tg, bt_ledger = _setup_live_engine(
                 tmp,
                 fortuna=fa,
                 nike=na,
@@ -2245,7 +2246,13 @@ class TestRound2ReviewRegressions(unittest.TestCase):
                 arm_live=True,
                 with_real_ledger_and_telegram=True,
             )
-            try:
+            with ExitStack() as cleanup:
+                # Close all owners before TemporaryDirectory, even if another close fails.
+                if bt_ledger is not None:
+                    cleanup.callback(bt_ledger.close)
+                cleanup.callback(journal.close)
+                cleanup.callback(store.close)
+                self.assertIsNotNone(bt_ledger)
                 opp_diag = _make_opp(
                     sport="volleyball",
                     market="h2h",
@@ -2286,9 +2293,6 @@ class TestRound2ReviewRegressions(unittest.TestCase):
                 for msg in sent_tg[:2]:
                     self.assertIn(DIAGNOSTIC_IDENTITY_WARNING_SK, msg)
                     self.assertIn(UNVERIFIED_OVERRIDE_WARNING_SK, msg)
-            finally:
-                store.close()
-                journal.close()
 
         # 2) Single-token collisions MUST be rejected
         collision_pairs = [

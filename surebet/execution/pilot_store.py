@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from .pilot_contracts import (
+    CRITICAL_HALT_ANOMALIES,
     PILOT_BOOKMAKERS,
     PILOT_DEFAULT_KEEPALIVE_INTERVAL_SEC,
     PILOT_HARD_DAILY_LIMIT,
@@ -266,8 +267,12 @@ class PilotStore:
         self.db_path = str(db_path)
         self._is_memory = self.db_path == ":memory:" or self.db_path.startswith("file::memory:")
         self.max_session_age_sec = float(max_session_age_sec)
-        if self.max_session_age_sec <= 0:
-            raise ValueError("max_session_age_sec must be positive")
+        if (
+            isinstance(max_session_age_sec, bool)
+            or not math.isfinite(self.max_session_age_sec)
+            or self.max_session_age_sec <= 0
+        ):
+            raise ValueError("max_session_age_sec must be finite and positive")
         self._env = env
         self._clock = clock or time.time
         self._lock = threading.RLock()
@@ -818,6 +823,21 @@ class PilotStore:
                     elif req_dry is False:
                         new_dry = False
 
+                # STOP/OFF must always remain available.  Conversely, never
+                # acknowledge a halt or re-arm while its owner is still
+                # unwinding the attempt.  This check shares the writer lock
+                # with reserve_attempt and finalize_attempt across processes.
+                if cfg.active_attempt_id is not None and (
+                    (cfg.halted and req_ack is True)
+                    or (new_live and not cfg.live_enabled)
+                    or (new_dry and not cfg.dry_run)
+                ):
+                    raise PilotConflictError(
+                        "execution_in_progress",
+                        "Cannot acknowledge a halt or re-arm while a pilot attempt is active",
+                        reasons=["execution_in_progress"],
+                    )
+
                 # Enforce strict preconditions when arming live (or trying dry_run/live while halted)
                 if new_live and (wants_live or not cfg.live_enabled):
                     if new_halted:
@@ -895,6 +915,21 @@ class PilotStore:
 
             return self.build_status(now_ts=now, env=env, recent_audit_count=recent_audit_count)
 
+    def _write_halt_tx(self, code: str, reason: str, now: float, attempt_id: str | None) -> None:
+        """Store a sanitized stop and its audit event in the same writer transaction."""
+        self._conn.execute(
+            "UPDATE pilot_config SET "
+            "live_enabled = 0, dry_run = 0, halted = 1, "
+            "halted_code = ?, halted_reason = ?, halted_at = ?, halted_attempt_id = ?, "
+            "updated_at = ? WHERE id = 1",
+            (code, reason, now, attempt_id, now),
+        )
+        self._append_event_tx(
+            "circuit_breaker_halt",
+            now,
+            {"code": code, "reason": reason, "attempt_id": attempt_id},
+        )
+
     def latch_halt(
         self,
         *,
@@ -938,18 +973,7 @@ class PilotStore:
                         {"existing_code": cfg.halted_code, "incoming_code": code_str, "reason": clean_reason},
                     )
                 else:
-                    self._conn.execute(
-                        "UPDATE pilot_config SET "
-                        "live_enabled = 0, dry_run = 0, halted = 1, "
-                        "halted_code = ?, halted_reason = ?, halted_at = ?, halted_attempt_id = ?, "
-                        "updated_at = ? WHERE id = 1",
-                        (code_str, clean_reason, now, attempt_id, now),
-                    )
-                    self._append_event_tx(
-                        "circuit_breaker_halt",
-                        now,
-                        {"code": code_str, "reason": clean_reason, "attempt_id": attempt_id},
-                    )
+                    self._write_halt_tx(code_str, clean_reason, now, attempt_id)
                 self._conn.execute("COMMIT")
             except BaseException:
                 if self._conn.in_transaction:
@@ -1476,6 +1500,41 @@ class PilotStore:
                     self._conn.execute("ROLLBACK")
                 raise
 
+    def _active_attempt_tx(self, attempt_id: str) -> sqlite3.Row:
+        """Only the current IN_PROGRESS reservation may change its evidence.
+
+        Called under BEGIN IMMEDIATE.  A late callback must not rewrite a
+        terminal record (especially recovery) or release a newer reservation.
+        """
+        row = self._conn.execute(
+            "SELECT a.mode, a.leg1_ticket_id, a.leg2_ticket_id, c.halted "
+            "FROM pilot_attempts AS a JOIN pilot_config AS c "
+            "ON c.id = 1 AND c.active_attempt_id = a.attempt_id "
+            "WHERE a.attempt_id = ? AND a.status = 'IN_PROGRESS'",
+            (attempt_id,),
+        ).fetchone()
+        if row is None:
+            raise PilotConflictError("attempt_not_active", "Pilot attempt is no longer active")
+        return row
+
+    def latch_attempt_halt(
+        self, attempt_id: str, *, code: PilotAnomalyCode, reason: str, now_ts: float,
+    ) -> None:
+        """Stop the owner before optional I/O; no duplicate event or status rebuild."""
+        now = self._now(now_ts)
+        clean_reason = sanitize_pilot_text((reason or code.value).strip())[:512]
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                active = self._active_attempt_tx(attempt_id)
+                if not active["halted"]:
+                    self._write_halt_tx(code.value, clean_reason, now, attempt_id)
+                self._conn.execute("COMMIT")
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
+
     def update_attempt_leg1(
         self,
         attempt_id: str,
@@ -1489,6 +1548,7 @@ class PilotStore:
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
+                self._active_attempt_tx(attempt_id)
                 self._conn.execute(
                     "UPDATE pilot_attempts SET "
                     "execution_state = ?, "
@@ -1532,10 +1592,36 @@ class PilotStore:
         meta: Mapping[str, Any] | None = None,
     ) -> None:
         ts = require_finite_ts(finished_at, "finished_at")
+        if status == PilotAttemptStatus.IN_PROGRESS:
+            raise PilotValidationError("invalid_field", "Cannot finalize an IN_PROGRESS attempt")
+        if status == PilotAttemptStatus.MANUAL_INTERVENTION_REQUIRED or anomaly_code in CRITICAL_HALT_ANOMALIES:
+            halt_triggered = True
+        if halt_triggered and anomaly_code == PilotAnomalyCode.NONE:
+            anomaly_code = (
+                PilotAnomalyCode.UNCERTAIN if status == PilotAttemptStatus.MANUAL_INTERVENTION_REQUIRED
+                else PilotAnomalyCode.UNHANDLED_EXCEPTION
+            )
         clean_meta = json.dumps(sanitize_pilot_payload(dict(meta or {})), ensure_ascii=False, sort_keys=True)
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
+                active = self._active_attempt_tx(attempt_id)
+                # The engine releases the slot on a dual-proof refund, not
+                # on a late error when there is already a recorded ticket.
+                has_ticket = any(tid is not None for tid in (
+                    active["leg1_ticket_id"], active["leg2_ticket_id"], leg1_ticket_id, leg2_ticket_id,
+                ))
+                count_live = active["mode"] == "LIVE" and (
+                    bool(counts_toward_daily_cap)
+                    or status in (PilotAttemptStatus.HEDGED, PilotAttemptStatus.MANUAL_INTERVENTION_REQUIRED)
+                    or (has_ticket and status != PilotAttemptStatus.STORNO_CONFIRMED)
+                )
+                # Never publish an unlocked, armed config while recording a
+                # halt.  Most callers have already latched it; preserve that
+                # first reason, including a concurrent operator STOP.
+                if halt_triggered and not active["halted"]:
+                    clean_reason = sanitize_pilot_text(reason or anomaly_code.value)[:512]
+                    self._write_halt_tx(anomaly_code.value, clean_reason, ts, attempt_id)
                 self._conn.execute(
                     "UPDATE pilot_attempts SET "
                     "status = ?, execution_state = ?, finished_at = ?, "
@@ -1560,7 +1646,7 @@ class PilotStore:
                         guaranteed_net_cents,
                         anomaly_code.value,
                         int(bool(halt_triggered)),
-                        int(bool(counts_toward_daily_cap)),
+                        int(count_live),
                         sanitize_pilot_text(reason)[:512],
                         clean_meta,
                         attempt_id,

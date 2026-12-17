@@ -107,11 +107,18 @@ def _bits(q, now, max_age_sec):
 
 
 def _price_bits(p, expires, updated, now, max_age_sec):
-    if not ((1 < p < _INF) if type(p) in (float, int) else arbitrage.valid_price(p)):
+    if type(p) is float:
+        if not 1.0 < p < _INF:
+            return 0
+    elif not ((1 < p) if type(p) is int else arbitrage.valid_price(p)):
         return 0  # neplatná cena: _fresh ani _undated nečítajú čas
     bits = 3 if expires is None or now <= expires else 1
-    if max_age_sec and isinstance(updated, (int, float)) and math.isfinite(updated):
-        bits |= 12 if now - updated <= max_age_sec else 4
+    # True and 1 must not share a signature: only the latter is dated in _fresh.
+    if max_age_sec:
+        if type(updated) is not float and (isinstance(updated, bool) or not isinstance(updated, (int, float))):
+            return bits
+        if math.isfinite(updated):
+            bits |= 12 if now - updated <= max_age_sec else 4
     return bits
 
 

@@ -65,6 +65,18 @@ def test_legacy_roundtrip() -> None:
         assert got == k, f"legacy kľúč sa mení: {k} -> {got}"
 
 
+def test_non_finite_lines_never_become_markets() -> None:
+    from .markets import ah_key, half_line, parse, points_key, totals_key
+
+    for bad in (float("nan"), "NaN", float("inf"), "-Inf", 10**400, -(10**400)):
+        for convert in (half_line, ah_key, points_key, totals_key):
+            assert convert(bad) is None, (convert.__name__, bad)
+    for prefix in ("totals_", "1h_ah_-", "rt_eh_+"):
+        assert parse(prefix + "9" * 400).way == 0
+    assert ah_key("-2.5") == "ah_-2.5" and ah_key("2.5") == "ah_+2.5"
+    assert totals_key(2.5) == "totals_2.5" and points_key(180.5) == "pts_totals_180.5"
+
+
 def test_one_required_outcome_set() -> None:
     """Každý kľúč RULES má práve jednu sadu povinných výsledkov – pre h2h celého zápasu/setu s remízou
     aj bez nej, úsek v riadnom čase vždy 1X2. dc/dnb (len krížovo) a celé/štvrtinové čiary (len cez
@@ -188,6 +200,7 @@ def bridge_store_batch(store, fx) -> None:
 def run() -> None:
     test_rules_roundtrip()
     test_legacy_roundtrip()
+    test_non_finite_lines_never_become_markets()
     test_one_required_outcome_set()
     test_one_swap_rule()
     test_calc_stakes_properties()

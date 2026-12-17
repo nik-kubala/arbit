@@ -85,7 +85,13 @@ def _setup_bettracker(args, routes, operator_origin, host, log, arb):
                 except Exception:
                     pass
         return None, False
-    register_bettracker_routes(routes, coordinator, operator_origin, bt_auth)
+    try:
+        register_bettracker_routes(routes, coordinator, operator_origin, bt_auth)
+    except BaseException:
+        # Registrácia môže zlyhať až po štarte nedaemonovej údržby.
+        # Nedovoľ štart s neúplnými routami ani zabudnutým zámkom.
+        coordinator.close()
+        raise
     log.info("BetTracker v2: MANUAL, zálohy %s", "nastavené" if bt_backups else "vypnuté (len evidencia faktov)")
     return coordinator, True
 

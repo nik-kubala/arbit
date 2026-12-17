@@ -2400,6 +2400,51 @@ theorem journal_ops_preserve_global_safety (l1 l2 : LegSpec) (plannedCents : Nat
   · have h := hinv.2.2.1; split at h <;> omega
   · have h := hinv.2.2.2; split at h <;> omega
 
+/-- One local day only. A true input requests a charge for a counted
+    attempt; a saturated counter refuses it. No model of civil-time resets. -/
+def r21CountNext (used : Nat) (charged : Bool) : Nat :=
+  if charged = true ∧ used < 3 then used + 1 else used
+
+theorem r21_count_monotone (used : Nat) (charged : Bool) (h : used ≤ 3) :
+    used ≤ r21CountNext used charged ∧ r21CountNext used charged ≤ 3 := by
+  unfold r21CountNext
+  split
+  · rename_i hstep
+    exact ⟨Nat.le_succ used, hstep.2⟩
+  · exact ⟨Nat.le_refl used, h⟩
+
+def runR21Charges (used : Nat) : List Bool → Nat
+  | [] => used
+  | charged :: rest => runR21Charges (r21CountNext used charged) rest
+
+/-- Monotonicity and the cap hold for every finite trace in one day. -/
+theorem r21_day_trace_bounded (charges : List Bool) (used : Nat) (h : used ≤ 3) :
+    used ≤ runR21Charges used charges ∧ runR21Charges used charges ≤ 3 := by
+  induction charges generalizing used with
+  | nil => exact ⟨Nat.le_refl used, h⟩
+  | cons charged rest ih =>
+    have hs := r21_count_monotone used charged h
+    have hr := ih (r21CountNext used charged) hs.2
+    exact ⟨Nat.le_trans hs.1 hr.1, hr.2⟩
+
+/-- Combine journal replay/recovery and the immediate no-retry rule.
+    This is about the final reachable state, not the database implementation. -/
+theorem r21_journal_uncertain_guard (l1 l2 : LegSpec) (plannedCents : Nat)
+    (ops : List JournalOp) (policyAllowed worstNetPos gatePassed windowEligible : Bool) :
+    let m := (runJournalOps (JournalState.init l1 l2 plannedCents) ops).machine
+    m.dualProofInv ∧
+    (isUncertain m.state = true →
+      execStep m (.beginLeg1Submit policyAllowed worstNetPos) = none ∧
+      execStep m (.beginLeg2Submit gatePassed) = none ∧
+      execStep m (.beginStorno windowEligible) = none ∧
+      execStep m .retryLeg1 = none ∧
+      execStep m .retryLeg2 = none ∧
+      execStep m .retryStorno = none) := by
+  dsimp only
+  exact ⟨(journal_ops_preserve_global_safety l1 l2 plannedCents ops).1,
+    fun h => uncertain_states_reject_all_submits_and_retries _ h
+      policyAllowed worstNetPos gatePassed windowEligible⟩
+
 end Surebet.ExecutionStateMachine
 
 /-! ## Axiom Verification (`#print axioms` for every public theorem) -/
@@ -2469,3 +2514,6 @@ end Surebet.ExecutionStateMachine
 #print axioms Surebet.ExecutionStateMachine.recoverJournal_preserves_safetyInv
 #print axioms Surebet.ExecutionStateMachine.applyJournalOp_preserves_safetyInv
 #print axioms Surebet.ExecutionStateMachine.journal_ops_preserve_global_safety
+#print axioms Surebet.ExecutionStateMachine.r21_count_monotone
+#print axioms Surebet.ExecutionStateMachine.r21_day_trace_bounded
+#print axioms Surebet.ExecutionStateMachine.r21_journal_uncertain_guard

@@ -23,6 +23,7 @@ import threading
 import time
 import uuid
 import zlib
+from contextlib import ExitStack, closing
 
 log = logging.getLogger("surebet.inspector")
 RETAIN_DAYS = 30.0
@@ -55,9 +56,13 @@ CREATE TABLE IF NOT EXISTS holes (lo INTEGER PRIMARY KEY, hi INTEGER NOT NULL);
 
 def _connect(path: str) -> sqlite3.Connection:
     con = sqlite3.connect(path, check_same_thread=False, isolation_level=None, timeout=30)
-    con.execute("PRAGMA journal_mode=WAL")
-    con.execute("PRAGMA synchronous=NORMAL")
-    con.execute("PRAGMA journal_size_limit=67108864")
+    try:
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute("PRAGMA synchronous=NORMAL")
+        con.execute("PRAGMA journal_size_limit=67108864")
+    except BaseException:
+        con.close()
+        raise
     return con
 
 
@@ -68,10 +73,15 @@ class History:
         self._clock, self.pending_max, self.drop_at = clock, pending_max, 2 * pending_max
         folder = os.path.dirname(os.path.abspath(path))
         self._disk_free = disk_free or (lambda: shutil.disk_usage(folder).free)
-        self._w = sqlite3.connect(path, check_same_thread=False, isolation_level=None, timeout=30)
-        self._w.execute("PRAGMA auto_vacuum=INCREMENTAL")       # platí len pre nový súbor (pred tabuľkami)
-        self._w.close()
-        self._w, self._r = _connect(path), _connect(path)
+        with closing(sqlite3.connect(path, isolation_level=None, timeout=30)) as bootstrap:
+            bootstrap.execute("PRAGMA auto_vacuum=INCREMENTAL")  # iba nový súbor, pred tabuľkami
+        with ExitStack() as cleanup:
+            self._w = cleanup.enter_context(closing(_connect(path)))
+            self._r = cleanup.enter_context(closing(_connect(path)))
+            self._initialize()
+            cleanup.pop_all()  # odteraz zodpovedá za obe spojenia close()
+
+    def _initialize(self) -> None:
         self._w.executescript(_SCHEMA)
         if "z" not in {c[1] for c in self._w.execute("PRAGMA table_info(entries)")}:
             self._w.execute("ALTER TABLE entries ADD COLUMN z INTEGER")     # súbor zo staršej verzie (JSON text)
@@ -263,8 +273,10 @@ class History:
             try:
                 self._w.execute("INSERT OR REPLACE INTO meta VALUES ('issued', ?)", (str(self.last_q),))
             finally:
-                self._w.close()
-                self._r.close()
+                try:
+                    self._w.close()
+                finally:
+                    self._r.close()
 
     # ------------------------------------------------------------------ retencia
 

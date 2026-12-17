@@ -170,7 +170,8 @@ def open_writer(path) -> sqlite3.Connection:
         if _read_v2_receipt(db) is None:
             raise BetError("unavailable", 503, "Chýba platný záznam migrácie v2")
         db.execute("PRAGMA busy_timeout = 2000")
-        db.execute("PRAGMA journal_mode = WAL")
+        if db.execute("PRAGMA journal_mode = WAL").fetchone()[0].lower() != "wal":
+            raise BetError("unavailable", 503, "Databáza nepodporuje požadovaný režim WAL.")
         db.execute("PRAGMA synchronous = FULL")
         db.execute("PRAGMA foreign_keys = ON")
     except BaseException:
@@ -290,6 +291,9 @@ class BetStore:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         if self._path.is_symlink():
             raise ValueError("BetTracker nesmie používať symlinkovú cestu")
+        # Nemaj BEGIN IMMEDIATE otvorený počas čítania pôvodného JSON.
+        # Zhodu digestu, prázdnosť a samotný import stále overuje jediná transakcia.
+        legacy_raw = legacy.read_bytes() if legacy is not None else None
         with self._transaction(write=True) as db:
             version, = db.execute("PRAGMA user_version").fetchone()
             if version == 2:
@@ -306,9 +310,9 @@ class BetStore:
             app_id, = db.execute("PRAGMA application_id").fetchone()
             if app_id != _APPLICATION_ID[demo]:
                 raise ValueError("Demo a osobná databáza BetTrackera sa nesmú zameniť")
-            if legacy is not None:
+            if legacy_raw is not None:
                 try:
-                    self._import_json(db, legacy)
+                    self._import_json(db, legacy_raw)
                 except BetError as exc:
                     raise ValueError(f"Neplatná suma v pôvodnom JSON BetTrackera: {exc.message}") from exc
 
@@ -340,8 +344,7 @@ class BetStore:
         finally:
             db.close()
 
-    def _import_json(self, db, path: Path) -> None:
-        raw = path.read_bytes()
+    def _import_json(self, db, raw: bytes) -> None:
         digest = hashlib.sha256(raw).hexdigest()
         previous = db.execute("SELECT sha256 FROM migrations WHERE id = ?", (_MIGRATION,)).fetchone()
         if previous is not None:
@@ -876,7 +879,12 @@ class Ledger:
 
     @staticmethod
     def _backup_stamp(target):
-        # Zmena súboru alebo sprievodného digestu ruší dôkaz obnoviteľnosti.
+        # Aj nový WAL/SHM/žurnál zneplatní dôkaz bez zmeny súboru či digestu.
+        from .bettracker_schema import _reject_sidecar_files
+        if target.parent.is_symlink():
+            raise BetError("invalid_path", 422, "Adresár záloh nesmie byť symlink.")
+        _check_private(target.parent, is_dir=True)
+        _reject_sidecar_files(target)
         return tuple((s.st_dev, s.st_ino, s.st_mode, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
                      for s in (target.lstat(), target.with_name(target.name + '.sha256').lstat()))
 
@@ -885,7 +893,7 @@ class Ledger:
         try:
             return (self._day == boundaries(now, 'day')[0] and self._backup is not None
                     and self._backup_stamp(self._backup) == self._stamp)
-        except OSError:
+        except (OSError, BetError):
             return False
 
     def daily_backup(self, now):

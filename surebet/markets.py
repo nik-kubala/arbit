@@ -46,9 +46,9 @@ MAX_LINE = 10
 def half_line(v) -> float | None:
     try:
         x = float(v)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
-    if abs(x) > MAX_LINE or abs((abs(x) % 1) - 0.5) > 1e-6:
+    if not math.isfinite(x) or abs(x) > MAX_LINE or abs((abs(x) % 1) - 0.5) > 1e-6:
         return None
     return x
 
@@ -66,7 +66,7 @@ def points_key(line) -> str | None:
     """Počet bodov v zápase (volejbal): čiara končiaca na .5, bežne 120–230 – mimo limitu MAX_LINE pre góly a sety."""
     try:
         x = float(line)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if not 50 < x < 400 or abs((x % 1) - 0.5) > 1e-6:
         return None
@@ -217,7 +217,8 @@ def parse(key: str) -> MarketKey:
     m = _LINE_RE.match(rest)
     if m:
         fam, x = m.group(1), float(m.group(2))
-        return MarketKey(fam, 3 if fam == "eh" else 2, period, unit, side, abs(x) if fam == "totals" else x)
+        if math.isfinite(x):
+            return MarketKey(fam, 3 if fam == "eh" else 2, period, unit, side, abs(x) if fam == "totals" else x)
     if rest.startswith(_COMBINED) and not head.end():
         return MarketKey(key, 2)      # kombinovaný trh: family nesie celý kľúč (cross_home, dnb_home…)
     return MarketKey(key, 0)          # neznámy trh: family=key, way=0

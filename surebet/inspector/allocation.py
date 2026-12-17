@@ -11,7 +11,7 @@ import heapq
 import itertools
 import math
 import time
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from fractions import Fraction
 
 from .. import _native_accel
@@ -75,8 +75,10 @@ def _int(v, default=None):
     return v if isinstance(v, int) and not isinstance(v, bool) else default
 
 
-def _ceil_frac(fr: Fraction) -> int:
-    return -(-fr.numerator // fr.denominator)
+def _valid_order(order, n: int) -> bool:
+    # bool and 0.0 compare equal to integer IDs, but are not valid leg indices.
+    return (isinstance(order, (list, tuple)) and len(order) == n
+            and all(_int(i) is not None for i in order) and sorted(order) == list(range(n)))
 
 
 def _roi_str(z: int, total: int) -> str:
@@ -155,6 +157,14 @@ def _engine_check(row, fractions, stakes_minor, threshold_bp):
 
 
 # ---------------------------------------------------------------- účty (§6 výstup)
+def _price_text(price: Fraction) -> str:
+    # _frac_price uses finite Decimal values, so the reduced denominator has
+    # only factors 2 and 5. Its bit length bounds the decimal places needed.
+    with localcontext() as ctx:
+        ctx.prec = max(ctx.prec, price.numerator.bit_length() + price.denominator.bit_length())
+        return str(Decimal(price.numerator) / price.denominator)
+
+
 def _account_bounds(accounts, prices, n):
     """Zarovnané (min, max, cap) na nohu + dôvody. Vracia (bounds|None, reasons, partial_limit)."""
     reasons: list[dict] = []
@@ -180,15 +190,16 @@ def _account_bounds(accounts, prices, n):
         if step is None or step <= 0 or smin is None or cap is None or smin < 0 or cap <= 0:
             reasons.append({"code": "invalid_rules", "leg": i, "account": aid})
             continue
-        lo = _int(rules.get("odds_min")), _int(rules.get("odds_max"))
+        # Compare Fraction to finite Decimal directly: rounding a quotient
+        # first can silently move an out-of-range quote onto either limit.
         omin, omax = _dec(rules.get("odds_min")), _dec(rules.get("odds_max"))
-        if omin is not None and prices[i] is not None and Decimal(prices[i].numerator) / prices[i].denominator < omin:
+        if omin is not None and prices[i] is not None and prices[i] < omin:
             reasons.append({"code": "odds_range", "leg": i, "account": aid, "field": "odds_min",
-                            "required": str(rules.get("odds_min")), "remaining": str(Decimal(prices[i].numerator) / prices[i].denominator)})
+                            "required": str(rules.get("odds_min")), "remaining": _price_text(prices[i])})
             continue
-        if omax is not None and prices[i] is not None and Decimal(prices[i].numerator) / prices[i].denominator > omax:
+        if omax is not None and prices[i] is not None and prices[i] > omax:
             reasons.append({"code": "odds_range", "leg": i, "account": aid, "field": "odds_max",
-                            "required": str(rules.get("odds_max")), "remaining": str(Decimal(prices[i].numerator) / prices[i].denominator)})
+                            "required": str(rules.get("odds_max")), "remaining": _price_text(prices[i])})
             continue
         aligned_min = max(step, -(-smin // step) * step) if smin > 0 else step
         aligned_max = (cap // step) * step
@@ -387,9 +398,7 @@ def _solve_grid_native(fractions, steps, mins, maxs, budget, threshold_bp, parti
     if forced is None:
         has_forced, forced_list = 0, None
     else:
-        if len(forced) != n or any(not isinstance(x, int) or isinstance(x, bool) for x in forced):
-            return _ALLOC_FALLBACK
-        if sorted(forced) != list(range(n)):
+        if not _valid_order(forced, n):
             return _ALLOC_FALLBACK
         has_forced, forced_list = 1, list(forced)
 
@@ -506,6 +515,9 @@ def _solve_grid(fractions, steps, mins, maxs, budget, threshold_bp, partial_limi
         for s in range(lo, hi + 1, st):
             yield (fr.numerator * s) // fr.denominator
     seqs = [_payouts(fractions[i], steps[i], mins[i], caps[i]) for i in range(n)]
+    # For p cents we need ceil(p / (price * step)) ticks. Keep this integer
+    # identity in sync with native/src/alloc.rs; never round through a float.
+    ticks = [(fractions[i].numerator * steps[i], fractions[i].denominator) for i in range(n)]
     best = None  # (key, stakes, z)
     steps_done = 0
     prev_p = None
@@ -521,7 +533,7 @@ def _solve_grid(fractions, steps, mins, maxs, budget, threshold_bp, partial_limi
             _now = time.monotonic()
             if proof_deadline_mono is not None and _now > proof_deadline_mono:
                 return None, "expired"
-            if _now > deadline_mono:
+            if deadline_mono is not None and _now > deadline_mono:
                 return None, "search_limit"
         if p == prev_p:
             continue
@@ -529,7 +541,8 @@ def _solve_grid(fractions, steps, mins, maxs, budget, threshold_bp, partial_limi
         stakes = []
         too_big = False
         for i in range(n):
-            need = _ceil_frac(Fraction(p, 1) / (fractions[i] * steps[i])) * steps[i]
+            unit, den = ticks[i]
+            need = -(-(p * den) // unit) * steps[i]
             s = max(mins[i], need)
             if s > caps[i]:
                 too_big = True
@@ -611,7 +624,7 @@ def allocate(row, accounts, budget_minor, now_us, *, min_profit_pct=None, deadli
     if settlement != "verified" or klass != "confirmed":
         return result([], [{"code": "not_actionable", "field": "settlement/klass"}])
     forced = list(order) if isinstance(order, (list, tuple)) else None
-    if forced is not None and sorted(forced) != list(range(n)):
+    if order is not None and not _valid_order(order, n):
         return result([], [{"code": "invalid_order", "required": list(range(n)), "remaining": forced}])
     outcomes = [str(l.get("outcome")) for l in legs]
     if len(set(outcomes)) != n:
@@ -802,7 +815,7 @@ def verify_fixed(row, stakes_minor, threshold_bp, *, accounts=None, history=None
         if partial_limit is None:
             partial_limit = pl
     forced = list(order) if isinstance(order, (list, tuple)) else None
-    if forced is not None and sorted(forced) != list(range(n)):
+    if order is not None and not _valid_order(order, n):
         fail("infeasible", [{"code": "invalid_order"}], "Neplatné poradie")
     try:
         return _verify_fixed_internal(row, fractions, stakes, thr, accounts, bounds, history,
