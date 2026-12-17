@@ -313,10 +313,13 @@ class UnixSocketExecClient:
     def call(self, payload: Mapping[str, Any], *, timeout_sec: float | None = None) -> dict[str, Any]:
         timeout = self.default_timeout_sec if timeout_sec is None else float(timeout_sec)
         wire = (json.dumps(sanitize_pilot_payload(dict(payload)), ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        send_started = False
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
                 s.settimeout(timeout)
                 s.connect(self.socket_path)
+                # A failed sendall cannot tell us how much reached the broker.
+                send_started = True
                 s.sendall(wire)
                 chunks: list[bytes] = []
                 total = 0
@@ -337,11 +340,15 @@ class UnixSocketExecClient:
         except socket.timeout as exc:
             raise PilotUnavailableError("exec_broker_timeout", f"Exec-broker timeout ({timeout:.0f}s)") from exc
         except OSError as exc:
+            if send_started:
+                raise PilotUnavailableError(
+                    "exec_broker_delivery_uncertain", "Doručenie požiadavky exec-brokeru je neisté."
+                ) from None
             raise PilotDeferError(
                 "exec_broker_unavailable",
-                f"Exec-broker nedostupný: {exc.strerror or type(exc).__name__}",
+                "Exec-broker je nedostupný.",
                 os_errno=exc.errno,
-            ) from exc
+            ) from None
         raw = b"".join(chunks).decode("utf-8", errors="replace").strip()
         if not raw:
             raise PilotUnavailableError("exec_broker_empty_reply", "Exec-broker vrátil prázdnu odpoveď.")
@@ -1432,10 +1439,7 @@ class PilotArbDispatcher:
                     )
                     return None
 
-            try:
-                res = self._engine.execute_opportunity(opp, now_ts=now, record_active_hours_skip=False)
-            except TypeError:
-                res = self._engine.execute_opportunity(opp, now_ts=now)
+            res = self._engine.execute_opportunity(opp, now_ts=now, record_active_hours_skip=False)
             if res.allowed:
                 self._last_attempt_finished_ts = self._clock()
                 log.info(
