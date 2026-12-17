@@ -366,6 +366,8 @@ export function planNext({
   const farShare = Math.min(1, Math.max(0, num(cfg.farShare) ?? 0.10));
   const targets = Array.isArray(cfg.detailTargets) && cfg.detailTargets.length ? cfg.detailTargets : DEFAULT_DETAIL_TARGETS;
   const detailCycleSec = Math.max(60, Math.min(260, num(cfg.detailCycleSec) ?? 210));
+  const wsRefreshSec = Math.min(200, Math.max(60, Math.floor(detailCycleSec * 0.9)));
+  let wsPaceFloor = 0;
   let workingSet = null;
   let detailBudget = null;
   let detailRps = 0;
@@ -395,7 +397,9 @@ export function planNext({
       const effStartIn = Number.isFinite(startIn) ? startIn - (hasDetail ? 1800 : 0) : Infinity;
       const singleTableOnly = m.countTables === 1 && !(row?.dd > 0) && !(row?.mk > 0);
       const rankGroup = verified ? 0 : (tier !== 'unmatched' ? 1 : (eligible ? (singleTableOnly ? 3 : 2) : 4));
-      pool.push({id: m.id, rankGroup, effStartIn, countTables: m.countTables ?? 0});
+      const lead = hasDetail && row?.dd > 0 && !row.mk && startIn < URGENT_NEAR_SEC &&
+        !(m.detailBackoffUntil > now) ? expiryLead(row) : null;
+      pool.push({id: m.id, rankGroup, startIn, effStartIn, countTables: m.countTables ?? 0, hasDetail, lead, m});
     }
     pool.sort((a, b) =>
       (a.rankGroup - b.rankGroup) ||
@@ -404,6 +408,27 @@ export function planNext({
       (a.id < b.id ? -1 : 1));
     workingSet = new Set(pinned);
     const remaining = Math.max(0, wsCap - workingSet.size);
+    const size = pinned.size + Math.min(remaining, pool.length);
+    wsPaceFloor = Math.min(wsRefreshSec, Math.floor((size / detailRps) * 0.85));
+    // Jedno miesto na hrane pre zachrániteľný detail namiesto prvého čítania rovnakej priority.
+    // Neber posledné prvé čítanie, hot/verified, manifest ani miesto skoršieho časového pásma.
+    if (remaining > 1 && remaining < pool.length && schedRows) {
+      const edge = pool[remaining - 1];
+      const edgeRow = rowOf(edge.id);
+      if (!edge.hasDetail && edge.rankGroup > 0 && edgeRow && !edgeRow.mk && !edgeRow.dd &&
+          pool.some((j, i) => i < remaining - 1 && !j.hasDetail && !(j.m.detailBackoffUntil > now))) {
+        let best = null;
+        for (let i = remaining; i < pool.length; i++) {
+          const j = pool[i];
+          if (j.rankGroup !== edge.rankGroup) break;
+          if (!(j.lead > 0 && j.lead <= URGENT_LEAD_SEC) || (best && j.lead >= best.lead)) continue;
+          if (targetFor(j.startIn, targets) !== targetFor(edge.startIn, targets)) continue;
+          if (j.m.detailAt && now - j.m.detailAt < interval(j.m, j.startIn)) continue;
+          best = j;
+        }
+        if (best) pool[remaining - 1] = best;
+      }
+    }
     for (let i = 0; i < pool.length && i < remaining; i++) workingSet.add(pool[i].id);
     detailBudget = {
       rps: +detailRps.toFixed(3),
@@ -412,27 +437,12 @@ export function planNext({
       deferred: Math.max(0, pool.length - Math.min(pool.length, remaining)),
     };
   }
-  const wsRefreshSec = Math.min(200, Math.max(60, Math.floor(detailCycleSec * 0.9)));
-  const wsPaceFloor = workingSet && workingSet.size > 0
-    ? Math.min(wsRefreshSec, Math.floor((workingSet.size / Math.max(0.01, detailRps)) * 0.85))
-    : 0;
 
-  const due = [];
-  for (const m of matches.all()) {
-    if (m.srl || m.absent || (notFoundIds && notFoundIds.has(m.id))) continue;
-    const start = num(m.start);
-    const startIn = start !== null ? start - now : Infinity;
-    if (start !== null && startIn < -300) continue;
-    if ((m.detailBackoffUntil || 0) > now) continue;
-    if (workingSet !== null && !workingSet.has(m.id)) continue;
-    const tier = tierOf(m.id);
-    const isHot = hot.has(m.id);
+  function interval(m, startIn, tier = tierOf(m.id), isHot = hot.has(m.id),
+                    row = rowOf(m.id), verified = verifiedOf(m.id), far = isFar(startIn)) {
     const baseTarget = startIn >= 0 && startIn !== Infinity ? targetFor(startIn, targets) : FAR_TARGET_SEC;
     let eff = baseTarget * multi(m.id);   // zdieľaný kanonický multiplier skracuje cieľ (verified-only)
     if (isHot) eff = Math.min(eff, 30);
-    const row = rowOf(m.id);
-    const verified = verifiedOf(m.id);
-    const far = startIn === Infinity || startIn > (targets.at(-1) || [48, 1800])[0] * 3600;
     // Pri splatnom detail-only trhu:
     // - blízke (<12 h), overené alebo hot/prekryté: 180 s (TTL 300 s mínus plánovací predstih 120 s)
     // - stredné (12–48 h): 300 s (obnovuj pri voľnej kapacite bez zahltenia <12 h)
@@ -455,7 +465,26 @@ export function planNext({
         eff = Math.max(eff, wsPaceFloor);
       }
     }
-    eff = Math.max(15, eff);
+    return Math.max(15, eff);
+  }
+  function isFar(startIn) {
+    return startIn === Infinity || startIn > (targets.at(-1) || [48, 1800])[0] * 3600;
+  }
+
+  const due = [];
+  for (const m of matches.all()) {
+    if (m.srl || m.absent || (notFoundIds && notFoundIds.has(m.id))) continue;
+    const start = num(m.start);
+    const startIn = start !== null ? start - now : Infinity;
+    if (start !== null && startIn < -300) continue;
+    if ((m.detailBackoffUntil || 0) > now) continue;
+    if (workingSet !== null && !workingSet.has(m.id)) continue;
+    const tier = tierOf(m.id);
+    const isHot = hot.has(m.id);
+    const row = rowOf(m.id);
+    const verified = verifiedOf(m.id);
+    const far = isFar(startIn);
+    const eff = interval(m, startIn, tier, isHot, row, verified, far);
     const age = m.detailAt ? now - m.detailAt : Infinity;
     if (age < eff) continue;
     // Nikdy nečítaný detail je zálohový dopĺňač (hlavné trhy už potvrdzujú pohľady): počíta sa ako
