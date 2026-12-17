@@ -23,6 +23,7 @@ read-only DOM capture on ``proxmox2``, plus verified R18 ``tools/prefill.js``):
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 from types import MappingProxyType
 from typing import Any, Optional
 
@@ -30,6 +31,8 @@ from ..readers.models import parse_countdown_seconds, parse_eur_cents, parse_odd
 from ..readers.selectors import UNSAFE_ACTION_SELECTORS
 from .base import (
     ActiveSelectorMap,
+    AnomalyCode,
+    SessionHealthStatus,
     BaseBrowserExecutionAdapter,
     SELECTOR_STATUS_HYBRID_LIVE_R21,
     _extract_odds_from_text,
@@ -302,7 +305,7 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
                 hit = el._locator.evaluate("""el => {
                     const r = el.getBoundingClientRect();
                     const top = document.elementFromPoint(r.left+r.width/2, r.top+r.height/2);
-                    return el.isConnected && !!top && el.contains(top);
+                    return el.isConnected && getComputedStyle(el).pointerEvents !== 'none' && !!top && el.contains(top);
                 }""", timeout=500)
             except Exception:
                 return None, "hit_target_unverifiable"
@@ -310,24 +313,72 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
                 return None, "hit_target_blocked"
         return xy, None
 
-    def _refuse_cookie_banner(self) -> bool:
+    _opening_match = False
+
+    def prepare_leg(self, *args, **kwargs):
+        self._opening_match = True
+        try:
+            return super().prepare_leg(*args, **kwargs)
+        finally:
+            self._opening_match = False
+
+    def check_session_health(self, **kwargs):
+        health = super().check_session_health(**kwargs)
+        if not self._opening_match or kwargs.get("response_meta") is None or not health.healthy:
+            return health
+        self._opening_match = False
         banners = [el for el in self._driver.query_all("#cookie-veil") if el.is_visible()]
         if not banners:
-            return True
-        buttons = self._driver.query_all(_COOKIE_DENY)
-        if len(banners) != 1 or len(buttons) != 1:
-            return False
-        button = buttons[0]
-        if (_norm_text(button.inner_text()) != "Len nevyhnutné"
-                or _norm_text(button.get_attribute("aria-label")) not in ("", "Len nevyhnutné")
-                or _is_unsafe_control(button) or self._prepare_click_target(button)[0] is None):
-            return False
+            return health
+        buttons = [el for el in self._driver.query_all(_COOKIE_DENY) if el.is_visible()]
+        before = self._safe_screenshot() if kwargs.get("audit") is not None else None
+        xy = None
+        if len(banners) == len(buttons) == 1:
+            xy = self._click_refusal(buttons[0])
+        seq = self._record_audit(audit=kwargs.get("audit"), leg=kwargs.get("leg"), state="COOKIE_OVERLAY",
+                                 action="open_match", selector=_COOKIE_DENY, click_xy=xy,
+                                 before_screenshot=before, mark_click=bool(xy),
+                                 after_screenshot=self._safe_screenshot() if before is not None else None,
+                                 outcome="cookie_refused" if xy else "cookie_blocked")
+        # Return the new session to prepare_leg before checking balance or touching a pick.
+        current = super().check_session_health(**{**kwargs, "response_meta": None, "observed_at": None})
+        if not current.healthy or (xy and not any(b.is_visible() for b in self._driver.query_all("#cookie-veil"))):
+            return current
+        return replace(current, healthy=False, status=SessionHealthStatus.NEEDS_ATTENTION,
+                       needs_attention=True, attention_reason="cookie_blocked", detail="cookie_blocked",
+                       anomaly_code=AnomalyCode.DOM_SELECTOR_MISSING, audit_step_seq=seq)
+
+    def _click_refusal(self, button):
+        pin = None
+        errors = (BrowserDriverError, TimeoutError)
+        if isinstance(button, PlaywrightElement):
+            from playwright.sync_api import Error
+            errors += (Error,)
         try:
-            button.click(timeout_ms=500)
-        except (BrowserDriverError, TimeoutError):
-            return False
-        return (not any(el.is_visible() for el in self._driver.query_all("#cookie-veil"))
-                and self.check_session_health(record_audit=False).healthy)
+            if isinstance(button, PlaywrightElement):
+                pin = button._locator.element_handle(timeout=500)
+                if pin is None or self._prepare_click_target(button)[0] is None:
+                    return None
+                pin.hover(timeout=500)
+            if (_norm_text(button.inner_text()) != "Len nevyhnutné"
+                    or _norm_text(button.get_attribute("aria-label")) not in ("", "Len nevyhnutné")
+                    or _is_unsafe_control(button)):
+                return None
+            xy, error = self._prepare_click_target(button)
+            if error or xy is None:
+                return None
+            if pin is not None:
+                if not button._locator.evaluate("(el, pin) => el === pin && !el.form", pin, timeout=500):
+                    return None
+                pin.click(timeout=500)
+            else:
+                button.click(timeout_ms=500)
+            return xy
+        except errors:
+            return None
+        finally:
+            if pin is not None:
+                pin.dispose()
 
     def _read_logged_in_and_balance(self) -> tuple[bool, Optional[int], Optional[str], Optional[str]]:
         """Verify POSITIVE NikeSK logged-in evidence, scoping through ``NIKE_HEADER_CONTAINER`` first."""
@@ -395,7 +446,7 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
         if isinstance(ticket_row, (PlaywrightElement, ActiveCdpElement)):
             # One query per group detects duplicates even across different selectors.
             clocks = (", ".join(clocks),)
-            controls = (", ".join(f"button{s}" for s in controls),)
+            controls = (f"button:is({', '.join(controls)})",)
         _, timers = self._query_visible(clocks, container=ticket_row)
         if len(timers) != 1:
             return None, []
@@ -426,7 +477,7 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
         event_name: Optional[str] = None,
     ) -> tuple[Optional[str], list[BrowserElement]]:
         del event_name
-        if not self._refuse_cookie_banner():
+        if selection_id is not None and not selection_id.strip():
             return None, []
         target_mkt, target_sel = _norm_ci(market), _norm_ci(selection)
         row_selector = _PREMATCH
@@ -450,7 +501,7 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
                 continue
             if not row.is_visible():
                 continue
-            if row.query_all(f'{_PREMATCH}[title*="Bet ID:"]'):
+            if row.query_all('[data-game-state], [title*="Bet ID:"]'):
                 continue  # Never take a different nested market's box from its ancestor.
             boxes = row.query_all('a[data-atid="n1-bet-box"]') or row.query_all('[data-atid="n1-bet-box"]')
             for box in boxes:

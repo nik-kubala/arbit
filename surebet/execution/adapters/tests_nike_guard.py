@@ -1,8 +1,10 @@
 """NikeSK: isolated Chromium, synthetic DOM only. Never submit or confirm."""
 import unittest
 from decimal import Decimal
+from dataclasses import replace
+from unittest.mock import Mock
 
-from .base import AdapterSubmitStatus, SessionHealthStatus, StornoStatus
+from .base import AdapterPrepareStatus, AdapterSubmitStatus, AnomalyCode, SessionHealthStatus, StornoStatus
 from .driver import PlaywrightPageDriver
 from .nike import NikeSKAdapter
 
@@ -78,6 +80,66 @@ class NikeGuardTest(unittest.TestCase):
             with self.subTest(extra=extra):
                 self.assertFalse(self.prepare(extra).ready)
                 self.assertEqual(self.page.evaluate('clicks'), [])
+
+    def test_cookie_hover_replacement_overlay_and_pointer_events(self):
+        for js in ("this.replaceWith(this.cloneNode(true))",
+                   "document.body.insertAdjacentHTML('beforeend','<div class=cover>Block</div>')"):
+            self.assertFalse(self.prepare(COOKIE.replace('onclick=', f'onmouseenter="{js}" onclick=')).ready)
+            self.assertEqual(self.page.evaluate('clicks'), [])
+        self.assertTrue(self.prepare(COOKIE.replace('<div class="cover', '<div hidden class="cover') + COOKIE).ready)
+        self.assertFalse(self.prepare(COOKIE.replace('<button ', '<button style="pointer-events:none" ')
+                                     .replace('Len nevyhnutné', '<span style="pointer-events:auto">Len nevyhnutné</span>')).ready)
+        self.assertEqual(self.page.evaluate('clicks'), [])
+
+    def test_post_cookie_session_gate_and_call_audit(self):
+        for gate, anomaly in (('<input name="otp">', AnomalyCode.CHALLENGE_2FA_CAPTCHA),
+                              ('<button data-atid="header-login-button">Login</button>', AnomalyCode.LOGGED_OUT),
+                              ('Checking if the site connection is secure', AnomalyCode.ACCESS_DENIED_WAF)):
+            with self.subTest(gate=gate):
+                self.document(HEADER + ROW + SLIP + COOKIE + f'<div id="gate" hidden>{gate}</div>'
+                              '<script>document.addEventListener("click",()=>{gate.hidden=false;'
+                              'if(gate.innerText.startsWith("Checking"))document.title="Just a moment..."})</script>')
+                audit = Mock(spec=['record_step'])
+                audit.record_step.return_value = None
+                r = self.adapter.prepare_leg(URL, 'Zápas', 'Trnava', 5, '1.90', market_id='555',
+                                             selection_id='777', audit=audit, leg='A')
+                self.assertEqual((r.status, r.anomaly_code), (AdapterPrepareStatus.SESSION_UNHEALTHY, anomaly))
+                self.assertFalse(r.session_health.healthy)
+                self.assertEqual(self.page.evaluate('clicks'), ['Len nevyhnutné'])
+                steps = [c.kwargs for c in audit.record_step.call_args_list if c.kwargs['state'] == 'COOKIE_OVERLAY']
+                self.assertEqual([(s['leg'], s['outcome']) for s in steps], [('A', 'cookie_refused')])
+                self.assertIsNotNone(steps[0]['click_xy'])
+                self.assertTrue(steps[0]['before_png'] and steps[0]['after_png'] and steps[0]['mark_click'])
+
+    def test_cookie_is_not_dismissed_on_submit_or_storno(self):
+        prepared = self.prepare()
+        self.page.evaluate("html => document.body.insertAdjacentHTML('beforeend',html)", COOKIE)
+        self.assertNotEqual(self.adapter.submit_leg(prepared).status, AdapterSubmitStatus.DRY_RUN_HALT)
+        self.assertEqual(self.page.evaluate('clicks'), ['Trnava 1.95'])
+        self.document(HEADER + TICKET + COOKIE)
+        self.page.goto(URL)
+        self.assertNotEqual(self.adapter.cancel_leg_online('NK-2002', accepted_at=1000, now_ts=1030,
+                            expected_stake_eur=5, tickets_url=URL).status, StornoStatus.DRY_RUN_HALT)
+        self.assertEqual(self.page.evaluate('clicks'), [])
+
+    def test_non_owned_boxes_and_blank_id(self):
+        for attrs in ('data-game-state="LIVE" title="Iný | Bet ID: 999"', 'data-game-state="PREMATCH"',
+                      'title="Iný | Bet ID: 999"'):
+            rows = ROW.replace('<a ', f'<section {attrs}><a ').replace('</a>', '</a></section>')
+            self.assertFalse(self.prepare(rows=rows).ready)
+            self.assertEqual(self.page.evaluate('clicks'), [])
+        self.document(HEADER + ROW.replace('777', ' ') + SLIP)
+        self.assertFalse(self.adapter.prepare_leg(URL, 'Zápas', 'Trnava', 5, '1.90',
+                                                  market_id='555', selection_id=' ').ready)
+        self.assertEqual(self.page.evaluate('clicks'), [])
+
+    def test_custom_storno_selector(self):
+        self.adapter._selectors = replace(self.adapter.selectors, storno_button=('footer > button.cancel',))
+        self.document(HEADER + TICKET.replace('<button ', '<footer><button class="cancel" ')
+                      .replace('</button>', '</button></footer>'))
+        self.page.goto(URL)
+        self.assertEqual(self.adapter.cancel_leg_online('NK-2002', accepted_at=1000, now_ts=1030,
+                         expected_stake_eur=5, tickets_url=URL).status, StornoStatus.DRY_RUN_HALT)
 
     def test_cover_after_pick_prevents_stake(self):
         result = self.prepare(after_pick=f"document.body.insertAdjacentHTML('beforeend','{COVER}')")
