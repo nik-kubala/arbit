@@ -3,12 +3,17 @@ and R17b generation-fencing preservation (without modifying AG-MARKETS-owned `st
 from __future__ import annotations
 
 import copy
+import json
+import subprocess
 from dataclasses import replace
+from pathlib import Path
 
+from ...ingestion import testkit
 from ...ingestion.contract import Market, Selection
+from ...ingestion.store import OddsStore
 from . import INFO, cdp_source, mapping
 from .cdp_source import SOURCE, CaptureSource, _REVIEW_REFRESH_SEC
-from .tests import AB, DETAIL_AT, FULL_AT, _feed, _fixtures, _item, items
+from .tests import AB, DETAIL_AT, FULL_AT, _feed, _fixtures, _full_rows, _item, items
 
 
 def _clone_full_with_markets(keep_ext_ids: set[int] | None, *, started_at: float, captured_at: float) -> dict:
@@ -25,6 +30,115 @@ def _clone_full_with_markets(keep_ext_ids: set[int] | None, *, started_at: float
             for t in g.get("templates") or []:
                 t["markets"] = [m for m in (t.get("markets") or []) if m.get("extId") in keep_ext_ids]
     return item
+
+
+def _list_uploads(rows):
+    """Skutočný pass vrátane trimFixture; nahradená len GraphQL odpoveď a prenos obálky."""
+    script = """
+        import {readFileSync} from 'node:fs';
+        import {StakeCollector} from './tools/bet365-cdp/stake.mjs';
+        const uploads = [];
+        let now = Number(process.argv[1]);
+        const c = new StakeCollector({now: () => now, plan: () => ({at: now, disabled: []}),
+          load: () => ({}), upload: async x => uploads.push({...x, host: new URL(x.url).hostname})});
+        const key = 'soccer|uk/epl';
+        c.tours.set(key, {sport: 'soccer', category: 'uk', tournament: 'epl', fixtureCount: 1});
+        for (const row of JSON.parse(readFileSync(0, 'utf8'))) {
+          c.gql = async () => ({slugTournament: {fixtureList: [row]}});
+          await c.pass(key);
+          now += 5;
+        }
+        console.log(JSON.stringify(uploads));
+    """
+    raw = subprocess.check_output(["node", "--input-type=module", "-e", script, str(FULL_AT)],
+                                  cwd=Path(__file__).resolve().parents[3], input=json.dumps(rows),
+                                  text=True, timeout=10)
+    uploads = json.loads(raw)
+    assert len(uploads) == len(rows)
+    return uploads
+
+
+def _stored(*uploads):
+    src = CaptureSource(clock=lambda: now)
+    store = OddsStore(clock=lambda: now)
+    for upload in uploads:
+        now = upload["captured_at"]
+        _feed(src, upload)
+        testkit.pump(src, store)
+        view, = store.sources(INFO.bookmaker, now)
+        fx, = view.fixtures
+        assert fx.id == AB
+        yield fx, testkit.prices(store, INFO.bookmaker, False, now).get(AB, {})
+
+
+def test_partial_list_through_js_and_store():
+    row = _full_rows(AB)
+    row.update(provider="betradar", extId="sr:match:12345", group=row["group"][:1])
+    row["group"][0]["templates"] = row["group"][0]["templates"][:1]
+    cases = {}
+    for key in ("group", "templates", "markets"):
+        for fault in ("missing", "null", "wrong_type"):
+            bad = copy.deepcopy(row)
+            group = bad["group"][0]
+            parent = {"group": bad, "templates": group, "markets": group["templates"][0]}[key]
+            del parent[key]
+            if fault != "missing":
+                parent[key] = None if fault == "null" else {}
+            cases[key, fault] = bad
+    first, *partial, empty = _list_uploads([row, *cases.values(), dict(row, group=[])])
+    for case, item in zip(cases, partial, strict=True):
+        (before, p0), (after, p1), (removed, p2) = _stored(first, item, empty)
+        assert p0["h2h"] and before.markets[0].confirmed_at == FULL_AT
+        assert after.refs == before.refs and after.markets == before.markets and p1 == p0, case
+        assert after.confirmed_at == item["started_at"] and not after.identity_conflict
+        assert not removed.markets and not p2
+    late = FULL_AT + before.max_age + 1
+    _, (expired, prices) = _stored(first, dict(partial[1], started_at=late, captured_at=late))
+    assert expired.markets == before.markets and not prices
+    conflict, = _list_uploads([dict(row, group=None, extId="sr:match:12346")])
+    _, (held, prices) = _stored(first, dict(conflict, started_at=FULL_AT + 5, captured_at=FULL_AT + 5))
+    assert held.identity_conflict and not held.markets and not prices
+
+
+def test_partial_list_does_not_hide_suspension_or_reconfirm_missing_outcomes():
+    row = _full_rows(AB)
+    row["group"] = row["group"][:2]
+    for g, tpl in zip(row["group"], (1, 18), strict=True):
+        g["templates"] = [t for t in g["templates"] if t["extId"] == tpl]
+    damaged = copy.deepcopy(row)
+    damaged["group"][1]["templates"][0]["markets"] = None
+    changed = damaged["group"][0]["templates"][0]["markets"][0]
+    siblings = []
+    for state in ("suspended", "deactivated", "active"):
+        changed["status"] = state
+        if state == "active":
+            changed["outcomes"].pop()
+        siblings.append(copy.deepcopy(damaged))
+    first, *updates, empty = _list_uploads([row, *siblings, dict(row, group=[])])
+    for item, status in zip(updates, ("suspended", "closed", "open"), strict=True):
+        (before, p0), (after, p1), (removed, p2) = _stored(first, item, empty)
+        current, missing = after.markets
+        assert current.status == status and current.confirmed_at == item["started_at"]
+        assert missing == before.markets[1] and p1["totals_2.5"] == p0["totals_2.5"]
+        if status == "open":
+            assert [s.id for s in current.selections] == [s.id for s in before.markets[0].selections[:-1]]
+        assert "h2h" not in p1
+        assert not removed.markets and not p2
+    late = dict(updates[-1], captured_at=empty["captured_at"] + 1)
+    _, _, (withdrawn, prices) = _stored(first, empty, late)
+    assert not withdrawn.markets and not prices
+
+
+def test_partial_list_cannot_reopen_or_transfer_old_prices():
+    row = _full_rows(AB)
+    changed = copy.deepcopy(row)
+    changed["data"]["teams"][0]["name"] = "Other FC"
+    first, suspended, reopened, other = _list_uploads([
+        row, dict(row, status="suspended", group=None), dict(row, group=None), dict(changed, group=None)])
+    (_, p0), (_, p1), (_, p2) = _stored(first, suspended, reopened)
+    assert p0 and not p1 and not p2
+    _, (moved, prices) = _stored(first, other)
+    assert not moved.markets and not prices
 
 
 def test_r17b_generation_fencing_invariants_preserved():

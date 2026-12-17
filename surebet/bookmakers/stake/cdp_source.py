@@ -121,6 +121,16 @@ class _Entry:
         return True
 
 
+def _complete_groups(groups: Any) -> bool:
+    """Len explicitné zoznamy na všetkých troch úrovniach dokazujú neprítomnosť trhu."""
+    return isinstance(groups, list) and all(
+        isinstance(group, Mapping) and isinstance(group.get("templates"), list)
+        and all(isinstance(t, Mapping) and isinstance(t.get("markets"), list)
+                for t in group["templates"])
+        for group in groups
+    )
+
+
 class CaptureSource:
     """Rozhranie `cdp_source` (kontrakt): accept -> collect -> plan -> status; vlákna riadi brána."""
 
@@ -318,6 +328,7 @@ class CaptureSource:
                 entry.fixture = None
                 changed = True
         is_latest = order >= entry.header_key
+        previous = entry.raw
         if is_latest:
             entry.page_conflict = False
             entry.fixture = None
@@ -339,11 +350,14 @@ class CaptureSource:
             scanner = None
         built = mapping.fixture_markets(fid, scanner, row, confirmed_at=order, observed_at=at,
                                         transport=entry.transport or "cdp:graphql", max_age=ttl)
+        partial = not detail and not _complete_groups(row.get("group"))
         present: set[str] = set()
         for m in built:
             mkey = m.id
             present.add(mkey)
             old = entry.markets.get(mkey)
+            if partial and not is_latest and old is None:
+                continue  # oneskorený fragment nesmie vrátiť už stiahnutú ponuku
             if old is not None and old[0] > order:
                 continue                                # staršie pozorovanie neprebije novšiu cenu/potvrdenie
             entry.fixture = None
@@ -352,7 +366,14 @@ class CaptureSource:
         # Úplný novší plný prechod (`Q_FULL`: light=False, detail=False, order >= header_key):
         # trhy zmiznuté z odpovede s časom <= order sa odstránia (bráni duchom na dlhom behu a kolíziám
         # kľúčov); novšie out-of-order pozorovania (> order) aj aditívny detail ostávajú nedotknuté.
-        if not detail and is_latest and isinstance(row.get("group"), list):
+        if not detail and is_latest:
+            # Z fragmentu preberáme vrátené trhy (aj veto), chýbajúce ponecháme s pôvodným časom
+            # len pri nezmenenej otvorenej hlavičke a identifikovateľných súrodencoch.
+            if (partial and previous and mapping.fixture_status(row.get("status")) == ("open", False)
+                    and all(previous.get(k) == row.get(k) for k in ("status", "slug", "provider", "extId", "data"))
+                    and all(m.extra.get("native_market_id") is not None for m in built)):
+                self._mutated()
+                return
             stale_keys = [mkey for mkey, (m_order, _) in entry.markets.items()
                           if mkey not in present and m_order <= order]
             if stale_keys:
