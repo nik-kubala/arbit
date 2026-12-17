@@ -274,7 +274,9 @@ class CaptureSource:
             light = data.get("light")
             if not isinstance(light, bool):
                 return self._reject("parse_error")
-            detail = data.get("detail") is True
+            detail = data.get("detail", False)
+            if not isinstance(detail, bool) or (detail and (light or any(k in data for k in ("page", "more", "pass")))):
+                return self._reject("parse_error")
             tournament = data.get("tournament") if isinstance(data.get("tournament"), Mapping) else None
             total = data.get("rows")
             if isinstance(total, bool) or not isinstance(total, int) or total < 0:
@@ -424,13 +426,9 @@ class CaptureSource:
                                         transport=entry.transport or "cdp:graphql", max_age=ttl)
         groups = row.get("group")
         partial = not detail and not _complete_groups(groups)
-        if not detail and (is_latest or same_refs):
-            # Starý trim menil neznáme vetvy na []. Prvý list môže doplniť detail,
-            # ďalší oneskorený legacy list už iba vetuje, neobnovuje stiahnuté ceny.
-            if not is_latest and not exact_list and entry.list_key != -math.inf:
-                behind_list = True
-            entry.list_key = max(entry.list_key, order)
+        # Starý trim menil neznáme vetvy na []. Za novšou hlavičkou dokazuje iba vrátené trhy.
         if not detail and (is_latest or (exact_list and same_refs)):
+            entry.list_key = max(entry.list_key, order)
             keep = {m.id for m in built}
             if partial and same_refs and mapping.fixture_status(row.get("status")) == ("open", False):
                 keep.update(_held_markets(groups, entry.markets))
