@@ -2915,10 +2915,19 @@ class TestRound2ReviewRegressions(unittest.TestCase):
 
             fa = MockPilotAdapter(PILOT_LEG1_BOOKMAKER)
             na = _SlowMidAdapter(PILOT_LEG2_BOOKMAKER)
-            engine, store, journal, _, msgs, bt_ledger = _setup_live_engine(
-                tmp, fortuna=fa, nike=na, now_ref=now_box, with_real_ledger_and_telegram=True
-            )
+            from unittest.mock import patch
+
+            # Seed before the store persists the 2026-12-16 window (cutoff 00:35 Bratislava).
+            with patch("surebet.execution.pilot_store.secrets") as store_secrets:
+                store_secrets.token_hex.return_value = "1" * 32
+                engine, store, journal, _, msgs, bt_ledger = _setup_live_engine(
+                    tmp, fortuna=fa, nike=na, now_ref=now_box, with_real_ledger_and_telegram=True
+                )
             try:
+                for ts in (t_before_mid, t_before_mid + 3):
+                    hours = store.get_active_hours_state(now_ts=ts)
+                    self.assertTrue(hours["enabled"])
+                    self.assertTrue(hours["in_window"])
                 res = engine.execute_opportunity(_make_opp(now_ts=t_before_mid), now_ts=t_before_mid)
                 self.assertEqual(res.status, PilotAttemptStatus.HEDGED)
                 # Alert #2 MUST report "1 / 3" (the attempt's reserved Bratislava day), NOT "0 / 3"!
