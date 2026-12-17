@@ -411,11 +411,14 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
                         ok, reason = self._confirmed_empty()
                         if ok:
                             break
-                else:
-                    meta = {"hit_reason": getattr(getattr(self, "_last_hit_error", None), "reason", "unverified")}
+                elif hasattr(self, "_occlusion_meta"):
+                    meta = self._occlusion_meta(selector=selector)
             except _GUARD_ERRORS as exc:
-                reason = "clear_driver_error"
-                meta = {"hit_reason": getattr(exc, "reason", "unverified")}
+                if isinstance(exc, BrowserDriverError) and hasattr(self, "_input_failure"):
+                    _, meta, reason = self._input_failure(exc, selector=selector)
+                else:
+                    reason = "clear_driver_error"
+                    meta = {"hit_reason": "unverified"}
         self._record_audit(
             audit=audit, leg=leg, state="CLEANUP", action="clear_betslip", selector=selector,
             click_xy=xy, outcome="ok" if ok else "clear_incomplete", error=None if ok else reason,

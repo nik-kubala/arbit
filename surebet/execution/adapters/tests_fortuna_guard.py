@@ -92,7 +92,12 @@ class FortunaChromiumTests(unittest.TestCase):
                 audit = Mock(spec=['record_step'])
                 self.assertFalse(self.adapter.clear_betslip(audit=audit))
                 self.assertEqual(self.page.evaluate('events'), [])
-                self.assertEqual(audit.record_step.call_args.kwargs['outcome'], 'clear_incomplete')
+                step = audit.record_step.call_args.kwargs
+                self.assertEqual(step['outcome'], 'clear_incomplete')
+                if hasattr(PlaywrightElement, 'assert_hit_target'):
+                    self.assertEqual(step['meta']['hit_target'], 'blocked')
+                    self.assertEqual(step['meta']['hit_reason'], 'occluded')
+                    self.assertIn('tag', step['meta']['occluder'])
 
     def test_svg_and_known_blocker(self):
         for attrs in ('', PROMO, 'id="notification-hub-app" role="dialog"', 'id="CybotCookiebotDialog"', 'id="login-modal"'):
