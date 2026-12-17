@@ -2358,10 +2358,7 @@ class PilotEngine:
                 audit_dir=None,
             )
         try:
-            try:
-                audit = self.audit_store.start_attempt(attempt_id=attempt_id, started_at=now, dry_run=is_dry_run)
-            except TypeError:
-                audit = self.audit_store.start_attempt(attempt_id=attempt_id, started_at=now)
+            audit = self.audit_store.start_attempt(attempt_id=attempt_id, started_at=now, dry_run=is_dry_run)
         except PilotDeferError as exc:
             self.store.finalize_attempt(
                 attempt_id,
