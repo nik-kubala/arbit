@@ -25,6 +25,7 @@ import json
 import re
 from contextvars import ContextVar
 from dataclasses import replace
+from datetime import date
 from functools import wraps
 from types import MappingProxyType
 from typing import Any, Optional
@@ -392,7 +393,23 @@ def _unique_outcome_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 def _leg_labels(raw: str) -> Optional[tuple[str, str, str]]:
     # Observed leg: optional kickoff, event, market : selection, odds, optional competition.
     lines = [text for line in raw.splitlines() if (text := _norm_text(line))]
-    if lines and re.fullmatch(r"(?:dnes|zajtra) \d{1,2}:\d{2}", lines[0], re.I):
+    if lines and re.fullmatch(r"(?:dnes|zajtra) (?:[01]?[0-9]|2[0-3]):[0-5][0-9]", lines[0], re.I):
+        lines.pop(0)
+    elif len(lines) == 5:
+        # Only a separate calendar line in the event / choice / odds / competition layout.
+        kickoff = re.fullmatch(
+            r"(\w{2}) ([0-9]{2})\. ([0-9]{2})\. ([0-9]{4}) (?:[01][0-9]|2[0-3]):[0-5][0-9]",
+            lines[0],
+        )
+        if not kickoff or lines[1].count(" - ") != 1 or lines[4].count(" / ") != 1:
+            return None
+        weekday, day, month, year = kickoff.groups()
+        try:
+            index = date(int(year), int(month), int(day)).weekday()
+        except ValueError:
+            return None
+        if weekday.casefold() != ("po", "ut", "st", "št", "pi", "so", "ne")[index]:
+            return None
         lines.pop(0)
     if len(lines) == 4 and " / " in lines[-1] and ":" not in lines[-1]:
         lines.pop()

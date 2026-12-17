@@ -7,11 +7,34 @@ from unittest.mock import Mock, patch
 from ..audit import AuditRecorder, VALID_AUDIT_ACTIONS, read_attempt
 from ..pilot_audit import PilotAuditStore
 from .driver import ActiveCdpElement, ActiveCdpPageDriver, BrowserDriverError, NavigationResponse, PlaywrightElement
-from .fortuna import FortunaSKAdapter
+from .fortuna import FortunaSKAdapter, _leg_labels
 from .tests_adapters import FakeDriver, FakeElement, _build_fortuna_match_driver
 
 REMOVE = '[data-test="betslip-leg-remove-button"]'
 LEG = '[data-test="betslip-leg"]'
+
+
+class FortunaKickoffTests(unittest.TestCase):
+    body = 'Alfa - Beta\nVýsledok : Alfa\n2.15\nŠport / Liga'
+
+    def test_slovak_calendar_header_is_not_part_of_event(self):
+        for header in ('Št 29. 02. 2024 23:59', 'po 01. 01. 2024 00:00', 'dnes 09:00', 'zajtra 9:00'):
+            with self.subTest(header=header):
+                self.assertEqual(_leg_labels(header + '\n' + self.body), ('Alfa - Beta', 'Výsledok', 'Alfa'))
+
+    def test_invalid_calendar_and_ambiguous_layout_are_not_evidence(self):
+        header = 'Št 29. 02. 2024 23:59\n'
+        for invalid in ('xx 29. 02. 2024 23:59', 'pi 29. 02. 2024 23:59',
+                        'st 29. 02. 2023 23:59', 'Št 29. 02. 2024 24:00',
+                        'Št 29. 02. 2024 09:60', 'Št 29. 2. 2024 09:00', 'dnes 25:99'):
+            with self.subTest(invalid=invalid):
+                self.assertIsNone(_leg_labels(invalid + '\n' + self.body))
+        for raw in (header * 2 + self.body, header.rstrip() + ' ' + self.body,
+                    header + self.body.replace(' - ', ' '), header + self.body.replace(' / ', ' '),
+                    header + self.body.replace(': Alfa', ': Alfa : Beta'),
+                    'dnes 12:00\n' + self.body + '\nNeznámyText', header + self.body + '\nNeznámyText'):
+            with self.subTest(raw=raw):
+                self.assertIsNone(_leg_labels(raw))
 
 
 class FortunaIdentityTests(unittest.TestCase):
