@@ -99,13 +99,14 @@ def _setup_bettracker(args, routes, operator_origin, host, log, arb):
 class _PilotRuntimeHandle:
     """Backwards-compatible handle returned by `_setup_pilot` (supports `.close()` and `PilotStore` delegation)."""
 
-    def __init__(self, *, store, journal=None, dispatcher=None, session_keeper=None, engine=None, arb=None) -> None:
+    def __init__(self, *, store, journal=None, dispatcher=None, session_keeper=None, engine=None, arb=None, exec_client=None) -> None:
         self.store = store
         self.journal = journal
         self.dispatcher = dispatcher
         self.session_keeper = session_keeper
         self.engine = engine
         self._arb = arb
+        self._exec_client = exec_client
 
     def __getattr__(self, name: str):
         return getattr(self.store, name)
@@ -125,6 +126,14 @@ class _PilotRuntimeHandle:
             except Exception:
                 pass
             self.dispatcher = None
+        if self._exec_client is not None:
+            td_fn = getattr(self._exec_client, "warm_teardown", None)
+            if callable(td_fn):
+                try:
+                    td_fn(reason="inspector_shutdown", timeout_sec=5.0)
+                except Exception:
+                    pass
+            self._exec_client = None
         if self.journal is not None:
             try:
                 self.journal.close()
@@ -253,6 +262,7 @@ def _setup_pilot(args, routes, operator_origin, host, log, bettracker_enabled, b
             session_keeper = PilotSessionKeeper(
                 store,
                 bridge,
+                exec_client=exec_client,
                 telegram_notifier=pilot_tg,
                 session_lock=session_lock,
             )
@@ -266,6 +276,7 @@ def _setup_pilot(args, routes, operator_origin, host, log, bettracker_enabled, b
             ledger_bridge=ledger_bridge,
             telegram_notifier=pilot_tg,
             session_keeper=session_keeper,
+            exec_client=exec_client,
         )
         register_pilot_routes(
             routes,
@@ -321,6 +332,7 @@ def _setup_pilot(args, routes, operator_origin, host, log, bettracker_enabled, b
         session_keeper=session_keeper,
         engine=engine,
         arb=arb,
+        exec_client=exec_client,
     )
 
 

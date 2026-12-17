@@ -23,10 +23,12 @@ Pure Python stdlib + frozen ``surebet.execution`` modules. 100% offline-testable
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import logging
 import math
 import re
 import secrets
+import threading
 import time
 import unicodedata
 from collections.abc import Callable, Mapping
@@ -101,13 +103,15 @@ from .pilot_contracts import (
     _parse_eur_to_cents,
     _parse_minor_cents,
     adapt_kwarg_adapter,
+    build_latency_waterfall,
+    compute_desired_warm,
     format_eur_exact,
     is_pilot_env_live_allowed,
     require_finite_ts,
     sanitize_pilot_text,
     validate_pilot_bookmaker,
 )
-from .pilot_exec_bridge import PilotDeferError
+from .pilot_exec_bridge import PilotDeferError, UnixSocketBookmakerAdapter
 from .pilot_store import PilotConfigState, PilotStore
 from .policy import EventIdentity, ExecutionPolicy, LegQuote, bratislava_local_dt
 from .state_machine import ExecutionStateMachine
@@ -1579,6 +1583,7 @@ class PilotEngine:
         ledger_bridge: Any | None = None,
         telegram_notifier: Any | None = None,
         session_keeper: Any | None = None,
+        exec_client: Any | None = None,
         kill_switch: KillSwitch | None = None,
         env: Mapping[str, str] | None = None,
         clock: Callable[[], float] | None = None,
@@ -1593,6 +1598,10 @@ class PilotEngine:
         self._clock = clock or time.time
         self._pilot_guard_factory = pilot_guard_factory
         self.session_keeper = session_keeper
+        discovered_ec = exec_client
+        if discovered_ec is None:
+            discovered_ec = getattr(fortuna_adapter, "exec_client", None) or getattr(audit_store, "_client", None)
+        self._exec_client = discovered_ec
         self._preflight_alert_sent_ts: float | None = None
         self.kill_switch = kill_switch if kill_switch is not None else KillSwitch()
         self.max_storno_proof_polls = max(0, int(max_storno_proof_polls))
@@ -1664,6 +1673,38 @@ class PilotEngine:
         audit_cnt = self.audit_store.count_attempts()
         return self.store.build_status(now_ts=now, env=self._env, recent_audit_count=audit_cnt)
 
+    def sync_warm_pool(
+        self,
+        *,
+        blocking: bool = False,
+        now_ts: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Synchronize exec-broker warm browser pool with current pilot config/halt/active-hours/VNC state."""
+        ec = self._exec_client
+        if ec is None or not callable(getattr(ec, "warm_sync", None)):
+            return None
+        now = self._now(now_ts)
+        st = self.store.build_status(now_ts=now, env=self._env, recent_audit_count=0)
+        desired, reason = compute_desired_warm(st)
+        try:
+            return ec.warm_sync(desired, reason=reason, blocking=blocking)
+        except Exception as exc:
+            log.debug("warm_sync failed: %s", type(exc).__name__)
+            return None
+
+    def _trigger_warm_sync_async(self, desired: bool, reason: str) -> None:
+        ec = self._exec_client
+        if ec is None or not callable(getattr(ec, "warm_sync", None)):
+            return
+
+        def _run() -> None:
+            try:
+                ec.warm_sync(bool(desired), reason=str(reason), blocking=False)
+            except Exception as exc:
+                log.debug("async warm_sync failed: %s", type(exc).__name__)
+
+        threading.Thread(target=_run, name="pilot-warm-sync", daemon=True).start()
+
     def update_config(
         self,
         patch: Mapping[str, Any],
@@ -1674,13 +1715,16 @@ class PilotEngine:
         """Validate & apply ``POST /api/pilot/config`` with double-auth hook."""
         now = self._now(now_ts)
         audit_cnt = self.audit_store.count_attempts()
-        return self.store.update_config(
+        status = self.store.update_config(
             patch,
             authorize=authorize,
             now_ts=now,
             env=self._env,
             recent_audit_count=audit_cnt,
         )
+        desired, reason = compute_desired_warm(status)
+        self._trigger_warm_sync_async(desired, reason)
+        return status
 
     def emergency_stop(
         self,
@@ -1702,6 +1746,8 @@ class PilotEngine:
             now_ts=now,
             env=self._env,
         )
+        # Non-blocking async teardown AFTER durable HALT commit so STOP never blocks on socket I/O!
+        self._trigger_warm_sync_async(False, "pilot_halted")
         self._safe_notify(
             "notify_anomaly_stop",
             PilotAnomalyCode.OPERATOR_EMERGENCY_STOP.value.upper(),
@@ -1712,6 +1758,7 @@ class PilotEngine:
     def force_pilot_off(self, reason: str, *, now_ts: float | None = None) -> None:
         """Force live_enabled=False and dry_run=False (e.g. on login-start or logout)."""
         self.store.force_pilot_off(reason, now_ts=self._now(now_ts))
+        self._trigger_warm_sync_async(False, reason)
 
     def update_session_state(
         self,
@@ -1830,6 +1877,7 @@ class PilotEngine:
             self.store.latch_attempt_halt(attempt_id, code=code, reason=reason, now_ts=now_ts)
         else:
             self.store.latch_halt(code=code, reason=reason, now_ts=now_ts, env=self._env)
+        self._trigger_warm_sync_async(False, f"halt:{code.value}")
         drop_bm = session_drop_bookmaker if session_drop_bookmaker is not None else bookmaker
         if drop_bm in PILOT_BOOKMAKERS and code in (
             PilotAnomalyCode.LOGGED_OUT,
@@ -2397,6 +2445,86 @@ class PilotEngine:
         final_reason = ""
         counts_for_daily = False
 
+        # R24 Latency Waterfall monotonic + wall-clock tracking (safe for both live UTC & synthetic test clocks)
+        attempt_start_wall = now
+        attempt_start_mono = time.monotonic()
+
+        def _wf_now() -> float:
+            return round(attempt_start_wall + max(0.0, time.monotonic() - attempt_start_mono), 6)
+
+        def _anchor_ts(raw_ts: Any, fallback: float | None = None) -> float | None:
+            if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) and math.isfinite(float(raw_ts)):
+                fv = float(raw_ts)
+                # Accept external timestamp if reasonably close to attempt_start_wall; else anchor monotonically
+                if abs(fv - attempt_start_wall) <= 600.0:
+                    return round(fv, 6)
+            return fallback
+
+        leg1_odds_obs_at: float | None = leg1_in.observed_at if leg1_in.observed_at is not None else leg1_in.confirmed_at
+        leg2_odds_obs_at: float | None = leg2_in.observed_at if leg2_in.observed_at is not None else leg2_in.confirmed_at
+        arb_detected_at_wf: float | None = opportunity.detected_at
+        pilot_dispatched_at_wf: float | None = (
+            opportunity.pilot_dispatched_at if opportunity.pilot_dispatched_at is not None else attempt_start_wall
+        )
+        exec_broker_received_at_wf: float | None = _anchor_ts(
+            getattr(audit, "exec_broker_received_at", None), fallback=_wf_now()
+        )
+        parallel_prep_started_at_wf: float | None = None
+        parallel_prep_wall_ms_wf: float | None = None
+        barrier_passed_at_wf: float | None = None
+        peak_cpu_psi_wf: float | None = None
+        peak_mem_mib_wf: float | None = None
+        wf_legs: dict[str, dict[str, Any]] = {
+            PILOT_LEG1_BOOKMAKER: {"browser_mode": "cold_fallback", "outcome": "not_run"},
+            PILOT_LEG2_BOOKMAKER: {"browser_mode": "cold_fallback", "outcome": "not_run"},
+        }
+        wf_live_submit: dict[str, Any] | None = None
+        l1_submit_mono_t0: float | None = None
+        l1_confirmed_mono: float | None = None
+        l2_submit_mono_t0: float | None = None
+
+        def _build_waterfall(finished_ts: float) -> dict[str, Any]:
+            fin_wf = _anchor_ts(finished_ts, fallback=_wf_now())
+            if fin_wf is None:
+                fin_wf = _wf_now()
+            fin_wf = max(fin_wf, _wf_now())
+            return build_latency_waterfall(
+                mode=run_mode,
+                leg1_odds_observed_at=leg1_odds_obs_at,
+                leg2_odds_observed_at=leg2_odds_obs_at,
+                arb_detected_at=arb_detected_at_wf,
+                pilot_dispatched_at=pilot_dispatched_at_wf,
+                exec_broker_received_at=exec_broker_received_at_wf,
+                parallel_prep_started_at=parallel_prep_started_at_wf,
+                barrier_passed_at=barrier_passed_at_wf,
+                finished_at=fin_wf,
+                legs=wf_legs,
+                live_submit=wf_live_submit,
+                parallel_prep_wall_ms=parallel_prep_wall_ms_wf,
+                peak_cpu_psi_avg10=peak_cpu_psi_wf,
+                peak_mem_mib=peak_mem_mib_wf,
+            )
+
+        def _clear_both_betslips_and_park(*, park: bool = True) -> None:
+            ec = self._exec_client
+            if ec is not None and callable(getattr(ec, "clear_betslips_and_park", None)):
+                try:
+                    ec.clear_betslips_and_park(
+                        attempt_id=attempt_id,
+                        bookmakers=[PILOT_LEG1_BOOKMAKER, PILOT_LEG2_BOOKMAKER],
+                        park=park,
+                    )
+                    return
+                except Exception:
+                    pass
+            for ad in (fortuna, nike):
+                clr_fn = getattr(ad, "clear_betslip", None)
+                if callable(clr_fn):
+                    try:
+                        clr_fn(audit=audit)
+                    except Exception:
+                        pass
+
         def _stop_before_io() -> None:
             # A local durable stop precedes optional audit/ledger I/O. The
             # later notification path may safely repeat this idempotent latch.
@@ -2419,6 +2547,7 @@ class PilotEngine:
             guar_net_c: int | None,
             st_trig: bool,
             st_conf: bool,
+            latency_waterfall: Mapping[str, Any] | None = None,
         ) -> None:
             l1_stake_c = l1_acc_c if l1_acc_c is not None else gate.leg1_stake_cents
             l2_stake_c = l2_acc_c if l2_acc_c is not None else gate.leg2_stake_cents
@@ -2430,6 +2559,7 @@ class PilotEngine:
                 roi_val = float(r) if r is not None else None
             elif gate.actual_roi_pct is not None:
                 roi_val = float(gate.actual_roi_pct)
+            eff_wf = dict(latency_waterfall) if isinstance(latency_waterfall, Mapping) else _build_waterfall(finished_ts)
             summary = {
                 "attempt_id": attempt_id,
                 "execution_id": execution_id,
@@ -2481,6 +2611,7 @@ class PilotEngine:
                     "dual_proof_confirmed": st_conf,
                     "ticket_id": l1_tid if st_trig else None,
                 },
+                "latency_waterfall": eff_wf,
                 "error_code": None if anomaly_val == PilotAnomalyCode.NONE else anomaly_val.value,
                 "error_message": reason_val if status_val in (PilotAttemptStatus.FAILED, PilotAttemptStatus.MANUAL_INTERVENTION_REQUIRED, PilotAttemptStatus.ABORTED) else None,
             }
@@ -2489,6 +2620,8 @@ class PilotEngine:
             finally:
                 audit.close()
             self.audit_store.enforce_retention(protect_attempt_ids={attempt_id})
+
+        _write_final_summary.build_waterfall = _build_waterfall  # type: ignore[attr-defined]
 
         try:
             # 5. Plan in 16-state ExecutionStateMachine (with hard <= max_stake_eur <= 15 EUR cap)
@@ -2601,57 +2734,270 @@ class PilotEngine:
             )
 
             # ------------------------------------------------------------------
-            # STEP 1: Prepare Leg 1 (FortunaSK) — Live Odds & Cap Re-Verification
+            # STEP 1 (R24): Parallel Leg Preparation (FortunaSK + NikeSK simultaneously)
+            # + Synchronized Pre-Submit Barrier BEFORE any Submit click!
             # ------------------------------------------------------------------
             planned_s1 = int(sm.runtime["planned_leg1_cents"])
             planned_s2 = int(sm.runtime["planned_leg2_cents"])
             exp_odds1 = coerce_exact_odds(q1.price, "q1.price")
             exp_odds2 = coerce_exact_odds(q2.price, "q2.price")
 
-            prep1: PilotPrepareResult = fortuna.prepare_leg(
-                PilotPrepareRequest(
-                    attempt_id=attempt_id,
-                    execution_id=execution_id,
-                    command_id=next_cmd("prep_leg1"),
-                    leg_role=LegRole.LEG1,
-                    bookmaker=PILOT_LEG1_BOOKMAKER,
-                    stake_cents=planned_s1,
-                    expected_odds=exp_odds1,
-                    min_acceptable_odds=exp_odds1,
-                    requested_at=clock_now,
-                    match_url=leg1_in.match_url,
-                    match_name=match_name,
-                    market=leg1_in.market_name or opportunity.market,
-                    selection=leg1_in.selection_name or leg1_in.outcome,
-                    outcome=leg1_in.outcome,
-                    fixture=leg1_in.fixture,
-                    market_id=leg1_in.market_id,
-                    selection_id=leg1_in.selection_id,
-                    event_start_at=ev_start_l1,
-                ),
-                audit=audit,
+            req_prep1 = PilotPrepareRequest(
+                attempt_id=attempt_id,
+                execution_id=execution_id,
+                command_id=next_cmd("prep_leg1"),
+                leg_role=LegRole.LEG1,
+                bookmaker=PILOT_LEG1_BOOKMAKER,
+                stake_cents=planned_s1,
+                expected_odds=exp_odds1,
+                min_acceptable_odds=exp_odds1,
+                requested_at=clock_now,
+                match_url=leg1_in.match_url,
+                match_name=match_name,
+                market=leg1_in.market_name or opportunity.market,
+                selection=leg1_in.selection_name or leg1_in.outcome,
+                outcome=leg1_in.outcome,
+                fixture=leg1_in.fixture,
+                market_id=leg1_in.market_id,
+                selection_id=leg1_in.selection_id,
+                event_start_at=ev_start_l1,
             )
-            clock_now = max(clock_now, prep1.observed_at)
+            req_prep2 = PilotPrepareRequest(
+                attempt_id=attempt_id,
+                execution_id=execution_id,
+                command_id=next_cmd("prep_leg2"),
+                leg_role=LegRole.LEG2,
+                bookmaker=PILOT_LEG2_BOOKMAKER,
+                stake_cents=planned_s2,
+                expected_odds=exp_odds2,
+                min_acceptable_odds=exp_odds2,
+                requested_at=clock_now,
+                match_url=leg2_in.match_url,
+                match_name=match_name,
+                market=leg2_in.market_name or opportunity.market,
+                selection=leg2_in.selection_name or leg2_in.outcome,
+                outcome=leg2_in.outcome,
+                fixture=leg2_in.fixture,
+                market_id=leg2_in.market_id,
+                selection_id=leg2_in.selection_id,
+                event_start_at=ev_start_l2,
+            )
+
+            def _extract_leg_wf(
+                prep_res: PilotPrepareResult,
+                *,
+                fallback_started_at: float,
+                fallback_elapsed_ms: float,
+                fallback_ready_at: float | None,
+            ) -> dict[str, Any]:
+                meta = prep_res.metadata if isinstance(prep_res.metadata, Mapping) else {}
+                timings = meta.get("timings") if isinstance(meta.get("timings"), Mapping) else {}
+                bmode = str(meta.get("browser_mode") or "cold_fallback").strip().lower()
+                if bmode not in ("warm", "cold_fallback"):
+                    bmode = "cold_fallback"
+                bready = meta.get("browser_ready_ms")
+                if bready is None and bmode == "warm":
+                    bready = 0.0
+                out_lbl = (
+                    prep_res.anomaly_code.value.upper()
+                    if prep_res.anomaly_code in CRITICAL_HALT_ANOMALIES
+                    else prep_res.status.value
+                )
+                ready_at = _anchor_ts(
+                    timings.get("ready_for_submit_at"),
+                    fallback=fallback_ready_at if prep_res.status in (PrepareStatus.READY, PrepareStatus.ODDS_SHIFTED, PrepareStatus.CAPPED) else None,
+                )
+                return {
+                    "browser_mode": bmode,
+                    "browser_ready_ms": bready,
+                    "open_match_started_at": _anchor_ts(timings.get("open_match_started_at"), fallback=fallback_started_at),
+                    "open_match_done_ms": timings.get("open_match_done_ms"),
+                    "check_login_ms": timings.get("check_login_ms"),
+                    "select_and_odds_ms": timings.get("select_and_odds_ms"),
+                    "fill_stake_ms": timings.get("fill_stake_ms"),
+                    "ready_for_submit_at": ready_at,
+                    "total_prep_ms": timings.get("total_prep_ms") if timings.get("total_prep_ms") is not None else round(fallback_elapsed_ms, 2),
+                    "outcome": out_lbl,
+                }
+
+            parallel_prep_started_at_wf = _wf_now()
+            prep_wall_t0 = time.monotonic()
+
+            use_broker_parallel = (
+                isinstance(fortuna, UnixSocketBookmakerAdapter)
+                and isinstance(nike, UnixSocketBookmakerAdapter)
+                and fortuna.exec_client is nike.exec_client
+                and callable(getattr(fortuna.exec_client, "prepare_parallel", None))
+            )
+
+            prep1: PilotPrepareResult
+            prep2: PilotPrepareResult
+            if use_broker_parallel:
+                assert isinstance(fortuna, UnixSocketBookmakerAdapter)
+                assert isinstance(nike, UnixSocketBookmakerAdapter)
+                pp_resp = fortuna.exec_client.prepare_parallel(
+                    attempt_id,
+                    {
+                        PILOT_LEG1_BOOKMAKER: UnixSocketBookmakerAdapter.build_prepare_payload(req_prep1),
+                        PILOT_LEG2_BOOKMAKER: UnixSocketBookmakerAdapter.build_prepare_payload(req_prep2),
+                    },
+                )
+                parallel_prep_wall_ms_wf = round(max(0.0, (time.monotonic() - prep_wall_t0) * 1000.0), 2)
+                if not pp_resp.get("ok"):
+                    fortuna._raise_if_broker_error(pp_resp, defer_allowed=True)
+                exec_broker_received_at_wf = _anchor_ts(
+                    pp_resp.get("exec_broker_received_at"), fallback=exec_broker_received_at_wf
+                )
+                parallel_prep_started_at_wf = _anchor_ts(
+                    pp_resp.get("parallel_prep_started_at"), fallback=parallel_prep_started_at_wf
+                )
+                if isinstance(pp_resp.get("parallel_prep_wall_ms"), (int, float)):
+                    parallel_prep_wall_ms_wf = round(max(0.0, float(pp_resp["parallel_prep_wall_ms"])), 2)
+                if isinstance(pp_resp.get("peak_cpu_psi_avg10"), (int, float)):
+                    peak_cpu_psi_wf = float(pp_resp["peak_cpu_psi_avg10"])
+                if isinstance(pp_resp.get("peak_mem_mib"), (int, float)):
+                    peak_mem_mib_wf = float(pp_resp["peak_mem_mib"])
+                pp_errors = pp_resp.get("errors") if isinstance(pp_resp.get("errors"), Mapping) else {}
+                pp_results = pp_resp.get("results") if isinstance(pp_resp.get("results"), Mapping) else {}
+                if pp_errors:
+                    # Any deferrable broker guard (cpu_psi_guard/mem_guard/single_flight_busy) -> non-halting defer!
+                    for _err_bk in (PILOT_LEG1_BOOKMAKER, PILOT_LEG2_BOOKMAKER):
+                        if _err_bk in pp_errors and isinstance(pp_errors[_err_bk], Mapping):
+                            _clear_both_betslips_and_park(park=True)
+                            fortuna._raise_if_broker_error(pp_errors[_err_bk], defer_allowed=True)
+                if PILOT_LEG1_BOOKMAKER not in pp_results or PILOT_LEG2_BOOKMAKER not in pp_results:
+                    _clear_both_betslips_and_park(park=True)
+                    raise RuntimeError("prepare_parallel_incomplete_results")
+                prep1 = UnixSocketBookmakerAdapter.deserialize_prepare_result(
+                    PILOT_LEG1_BOOKMAKER, pp_results[PILOT_LEG1_BOOKMAKER], req_prep1
+                )
+                prep2 = UnixSocketBookmakerAdapter.deserialize_prepare_result(
+                    PILOT_LEG2_BOOKMAKER, pp_results[PILOT_LEG2_BOOKMAKER], req_prep2
+                )
+                done_wall = _wf_now()
+                wf_legs[PILOT_LEG1_BOOKMAKER] = _extract_leg_wf(
+                    prep1,
+                    fallback_started_at=parallel_prep_started_at_wf or attempt_start_wall,
+                    fallback_elapsed_ms=parallel_prep_wall_ms_wf or 0.0,
+                    fallback_ready_at=done_wall,
+                )
+                wf_legs[PILOT_LEG2_BOOKMAKER] = _extract_leg_wf(
+                    prep2,
+                    fallback_started_at=parallel_prep_started_at_wf or attempt_start_wall,
+                    fallback_elapsed_ms=parallel_prep_wall_ms_wf or 0.0,
+                    fallback_ready_at=done_wall,
+                )
+            else:
+                def _run_local_prep(ad: PilotBookmakerAdapter, req_obj: PilotPrepareRequest) -> tuple[PilotPrepareResult | None, Exception | None, float, float, float]:
+                    t_start_wall = _wf_now()
+                    t0 = time.monotonic()
+                    try:
+                        res_obj = ad.prepare_leg(req_obj, audit=audit)
+                        return res_obj, None, t_start_wall, round((time.monotonic() - t0) * 1000.0, 2), _wf_now()
+                    except Exception as exc_obj:  # noqa: BLE001
+                        return None, exc_obj, t_start_wall, round((time.monotonic() - t0) * 1000.0, 2), _wf_now()
+
+                with ThreadPoolExecutor(max_workers=2, thread_name_prefix="pilot-prep") as prep_pool:
+                    fut1 = prep_pool.submit(_run_local_prep, fortuna, req_prep1)
+                    fut2 = prep_pool.submit(_run_local_prep, nike, req_prep2)
+                    p1_res, p1_exc, p1_st, p1_ms, p1_fin = fut1.result()
+                    p2_res, p2_exc, p2_st, p2_ms, p2_fin = fut2.result()
+                parallel_prep_wall_ms_wf = round(max(0.0, (time.monotonic() - prep_wall_t0) * 1000.0), 2)
+
+                if p1_res is not None:
+                    wf_legs[PILOT_LEG1_BOOKMAKER] = _extract_leg_wf(
+                        p1_res, fallback_started_at=p1_st, fallback_elapsed_ms=p1_ms, fallback_ready_at=p1_fin
+                    )
+                elif p1_exc is not None:
+                    wf_legs[PILOT_LEG1_BOOKMAKER] = {
+                        "browser_mode": "cold_fallback",
+                        "open_match_started_at": p1_st,
+                        "total_prep_ms": p1_ms,
+                        "outcome": type(p1_exc).__name__,
+                    }
+                if p2_res is not None:
+                    wf_legs[PILOT_LEG2_BOOKMAKER] = _extract_leg_wf(
+                        p2_res, fallback_started_at=p2_st, fallback_elapsed_ms=p2_ms, fallback_ready_at=p2_fin
+                    )
+                elif p2_exc is not None:
+                    wf_legs[PILOT_LEG2_BOOKMAKER] = {
+                        "browser_mode": "cold_fallback",
+                        "open_match_started_at": p2_st,
+                        "total_prep_ms": p2_ms,
+                        "outcome": type(p2_exc).__name__,
+                    }
+
+                if p1_exc is not None or p2_exc is not None:
+                    _clear_both_betslips_and_park(park=True)
+                    # Prioritize PilotDeferError when neither leg raised a critical anomaly; else raise anomaly/exc
+                    first_exc = p1_exc if p1_exc is not None else p2_exc
+                    if isinstance(p1_exc, PilotAdapterAnomalyError):
+                        raise p1_exc
+                    if isinstance(p2_exc, PilotAdapterAnomalyError):
+                        raise p2_exc
+                    assert first_exc is not None
+                    raise first_exc
+                assert p1_res is not None and p2_res is not None
+                prep1, prep2 = p1_res, p2_res
+
+            clock_now = max(clock_now, prep1.observed_at, prep2.observed_at)
             self._refresh_session_from_prepare_meta(PILOT_LEG1_BOOKMAKER, prep1, clock_now)
+            self._refresh_session_from_prepare_meta(PILOT_LEG2_BOOKMAKER, prep2, clock_now)
             leg1_obs_odds = prep1.live_odds
+            leg2_obs_odds = prep2.live_odds
             if prep1.storno_available is not None:
                 leg1_storno_activated = prep1.storno_available
             if prep1.ticket_storno_deadline_at is not None:
                 leg1_ticket_deadline_at = prep1.ticket_storno_deadline_at
 
-            if prep1.anomaly_code in CRITICAL_HALT_ANOMALIES:
-                final_anomaly = prep1.anomaly_code
+            # ------------------------------------------------------------------
+            # SYNCHRONIZED PRE-SUBMIT BARRIER (0 submits if EITHER leg failed,
+            # dropped <= 0 EUR, hit critical anomaly, or STOP/HALT fired!)
+            # ------------------------------------------------------------------
+            def _policy_blocks(snapshot: PilotConfigState) -> list[str]:
+                # Never continue on behalf of an attempt already closed by
+                # recovery. In particular, do not overwrite its terminal row.
+                if snapshot.active_attempt_id != attempt_id:
+                    raise PilotConflictError("attempt_not_active", "Pilot attempt is no longer active")
+                reasons: list[str] = []
+                if not is_dry_run and snapshot.dry_run:
+                    reasons.append("dry_run_enabled")
+                if snapshot.max_stake_eur < eff_max_stake_eur:
+                    reasons.append("stake_limit_reduced")
+                if gate.unverified_pilot_override and not snapshot.allow_unverified_pilot:
+                    reasons.append("unverified_override_revoked")
+                return reasons
+
+            # Barrier check 1: Critical halt anomalies on either leg -> 0 submits + HALT!
+            if prep1.anomaly_code in CRITICAL_HALT_ANOMALIES or prep2.anomaly_code in CRITICAL_HALT_ANOMALIES:
+                _clear_both_betslips_and_park(park=True)
+                anom_leg_bm = PILOT_LEG1_BOOKMAKER if prep1.anomaly_code in CRITICAL_HALT_ANOMALIES else PILOT_LEG2_BOOKMAKER
+                anom_prep = prep1 if prep1.anomaly_code in CRITICAL_HALT_ANOMALIES else prep2
+                final_anomaly = anom_prep.anomaly_code
                 final_status = PilotAttemptStatus.FAILED
-                final_reason = prep1.reason or f"leg1_prepare_anomaly:{prep1.anomaly_code.value}"
-                leg1_outcome_label = prep1.anomaly_code.value.upper()
-                sm.abort(next_cmd("abort_leg1_anomaly"), clock_now, reason=final_reason)
+                final_reason = anom_prep.reason or f"{anom_leg_bm.lower()}_prepare_anomaly:{anom_prep.anomaly_code.value}"
+                if prep1.anomaly_code in CRITICAL_HALT_ANOMALIES:
+                    leg1_outcome_label = prep1.anomaly_code.value.upper()
+                if prep2.anomaly_code in CRITICAL_HALT_ANOMALIES:
+                    leg2_outcome_label = prep2.anomaly_code.value.upper()
+                audit.record_step(
+                    bookmaker="engine",
+                    state=sm.state.value,
+                    action="pre_submit_barrier",
+                    outcome="halted",
+                    error_code=final_anomaly.value,
+                    error=final_reason,
+                    meta={"parallel_prep_wall_ms": parallel_prep_wall_ms_wf},
+                    ts=clock_now,
+                )
+                sm.abort(next_cmd("abort_barrier_anomaly"), clock_now, reason=final_reason)
                 halt_triggered = True
                 self._trigger_halt(
-                    code=prep1.anomaly_code,
+                    code=final_anomaly,
                     reason=final_reason,
                     now_ts=clock_now,
                     attempt_id=attempt_id,
-                    bookmaker=PILOT_LEG1_BOOKMAKER,
+                    bookmaker=anom_leg_bm,
                     match=match_name,
                 )
                 return self._finish(
@@ -2665,55 +3011,113 @@ class PilotEngine:
                     counts_for_daily=False,
                     finished_ts=clock_now,
                     write_summary=_write_final_summary,
-                    leg1_ticket_id=leg1_ticket_id,
-                    leg2_ticket_id=leg2_ticket_id,
-                    leg1_acc_cents=leg1_acc_cents,
-                    leg2_acc_cents=leg2_acc_cents,
-                    leg1_acc_odds=leg1_acc_odds,
-                    leg2_acc_odds=leg2_acc_odds,
-                    guaranteed_net_cents=guaranteed_net_cents,
-                    storno_triggered=storno_triggered,
-                    storno_confirmed=storno_confirmed,
+                    leg1_ticket_id=None,
+                    leg2_ticket_id=None,
+                    leg1_acc_cents=None,
+                    leg2_acc_cents=None,
+                    leg1_acc_odds=None,
+                    leg2_acc_odds=None,
+                    guaranteed_net_cents=None,
+                    storno_triggered=False,
+                    storno_confirmed=False,
                     anomaly=final_anomaly,
                     halt_triggered=halt_triggered,
                     reason=final_reason,
                     audit_dir=str(audit.attempt_dir),
                 )
 
+            # Barrier check 2: Fresh STOP / HALT / KillSwitch / reservation ownership BEFORE submit!
+            ks_bar, ks_bar_reason = self.kill_switch.is_engaged(env=self._env)
+            env_live_bar = is_pilot_env_live_allowed(self._env)
+            cfg_bar = self.store.get_config()
+            bar_abort_reasons = _policy_blocks(cfg_bar)
+            if not is_dry_run:
+                decision_ts = max(clock_now, self._now(now_ts))
+                if bratislava_local_dt(decision_ts).date() != bratislava_local_dt(now).date():
+                    bar_abort_reasons.append("reservation_day_changed")
+                if not env_live_bar:
+                    bar_abort_reasons.append("master_env_disabled")
+                if not cfg_bar.live_enabled:
+                    bar_abort_reasons.append("live_disabled")
+            else:
+                if not cfg_bar.dry_run and not cfg_bar.live_enabled:
+                    bar_abort_reasons.append("dry_run_disabled")
+            if ks_bar:
+                bar_abort_reasons.append(f"kill_switch_engaged:{ks_bar_reason}")
+            if cfg_bar.halted:
+                bar_abort_reasons.append("pilot_halted")
+
+            if bar_abort_reasons:
+                _clear_both_betslips_and_park(park=True)
+                final_reason = ",".join(bar_abort_reasons)
+                leg1_outcome_label = "PRE_SUBMIT_ABORTED"
+                leg2_outcome_label = "PRE_SUBMIT_ABORTED"
+                audit.record_step(
+                    bookmaker="engine",
+                    state=sm.state.value,
+                    action="pre_submit_barrier",
+                    outcome="aborted_stop",
+                    error=final_reason,
+                    meta={"parallel_prep_wall_ms": parallel_prep_wall_ms_wf},
+                    ts=clock_now,
+                )
+                sm.abort(next_cmd("abort_barrier_stop"), clock_now, reason=final_reason)
+                return self._finish(
+                    attempt_id=attempt_id,
+                    execution_id=execution_id,
+                    run_mode=run_mode,
+                    status=PilotAttemptStatus.ABORTED,
+                    sm=sm,
+                    allowed=True,
+                    gate=gate,
+                    counts_for_daily=False,
+                    finished_ts=clock_now,
+                    write_summary=_write_final_summary,
+                    leg1_ticket_id=None,
+                    leg2_ticket_id=None,
+                    leg1_acc_cents=None,
+                    leg2_acc_cents=None,
+                    leg1_acc_odds=None,
+                    leg2_acc_odds=None,
+                    guaranteed_net_cents=None,
+                    storno_triggered=False,
+                    storno_confirmed=False,
+                    anomaly=PilotAnomalyCode.NONE,
+                    halt_triggered=False,
+                    reason=final_reason,
+                    audit_dir=str(audit.attempt_dir),
+                )
+
+            # Barrier check 3: Both legs open & ready (no REJECTED / UNCERTAIN / missing odds / storno off)
+            barrier_fail_reason: str | None = None
             if prep1.status in (PrepareStatus.REJECTED, PrepareStatus.UNCERTAIN) or prep1.live_odds is None:
-                final_reason = prep1.reason or f"leg1_prepare_{prep1.status.value.lower()}"
+                barrier_fail_reason = prep1.reason or f"leg1_prepare_{prep1.status.value.lower()}"
                 leg1_outcome_label = prep1.status.value
-                sm.abort(next_cmd("abort_prep_leg1"), clock_now, reason=final_reason)
-                return self._finish(
-                    attempt_id=attempt_id,
-                    execution_id=execution_id,
-                    run_mode=run_mode,
-                    status=PilotAttemptStatus.ABORTED,
-                    sm=sm,
-                    allowed=True,
-                    gate=gate,
-                    counts_for_daily=False,
-                    finished_ts=clock_now,
-                    write_summary=_write_final_summary,
-                    leg1_ticket_id=None,
-                    leg2_ticket_id=None,
-                    leg1_acc_cents=None,
-                    leg2_acc_cents=None,
-                    leg1_acc_odds=None,
-                    leg2_acc_odds=None,
-                    guaranteed_net_cents=None,
-                    storno_triggered=False,
-                    storno_confirmed=False,
-                    anomaly=PilotAnomalyCode.NONE,
-                    halt_triggered=False,
-                    reason=final_reason,
-                    audit_dir=str(audit.attempt_dir),
-                )
-
-            if prep1.storno_available is False:
-                final_reason = "leg1_storno_not_activated_on_betslip"
+            elif prep1.storno_available is False:
+                barrier_fail_reason = "leg1_storno_not_activated_on_betslip"
                 leg1_outcome_label = "STORNO_UNAVAILABLE"
-                sm.abort(next_cmd("abort_leg1_no_storno"), clock_now, reason=final_reason)
+            elif prep2.status in (PrepareStatus.REJECTED, PrepareStatus.UNCERTAIN) or prep2.live_odds is None:
+                barrier_fail_reason = prep2.reason or f"leg2_prepare_{prep2.status.value.lower()}"
+                leg2_outcome_label = prep2.status.value
+            elif prep1.max_stake_cents is not None and prep1.max_stake_cents < planned_s1:
+                barrier_fail_reason = f"leg1_prepare_capped_below_planned:{prep1.max_stake_cents}<{planned_s1}"
+                leg1_outcome_label = "CAPPED_ABORT"
+            elif prep2.max_stake_cents is not None and prep2.max_stake_cents < planned_s2:
+                barrier_fail_reason = f"leg2_prepare_capped_below_planned:{prep2.max_stake_cents}<{planned_s2}"
+                leg2_outcome_label = "CAPPED_ABORT"
+
+            if barrier_fail_reason is not None:
+                _clear_both_betslips_and_park(park=True)
+                audit.record_step(
+                    bookmaker="engine",
+                    state=sm.state.value,
+                    action="pre_submit_barrier",
+                    outcome="aborted_leg_failed",
+                    error=barrier_fail_reason,
+                    meta={"parallel_prep_wall_ms": parallel_prep_wall_ms_wf},
+                    ts=clock_now,
+                )
+                sm.abort(next_cmd("abort_barrier_leg"), clock_now, reason=barrier_fail_reason)
                 return self._finish(
                     attempt_id=attempt_id,
                     execution_id=execution_id,
@@ -2736,74 +3140,100 @@ class PilotEngine:
                     storno_confirmed=False,
                     anomaly=PilotAnomalyCode.NONE,
                     halt_triggered=False,
+                    reason=barrier_fail_reason,
+                    audit_dir=str(audit.attempt_dir),
+                )
+
+            assert prep1.live_odds is not None and prep2.live_odds is not None
+            eff_l1_odds = prep1.live_odds
+            eff_l2_odds = prep2.live_odds
+
+            # Barrier check 4: Re-verify combined live odds (FortunaSK x NikeSK) via exact WholeEuroAlloc <= 15 EUR!
+            l1_cap_eur = (prep1.max_stake_cents // 100) if prep1.max_stake_cents is not None else None
+            l2_cap_eur = (prep2.max_stake_cents // 100) if prep2.max_stake_cents is not None else None
+            solved_barrier = solve_whole_euro_pilot_stakes(
+                eff_l1_odds,
+                eff_l2_odds,
+                max_stake_eur=eff_max_stake_eur,
+                leg1_max_eur=l1_cap_eur,
+                leg2_max_eur=l2_cap_eur,
+            )
+            w_after_barrier = worst_net_cents(planned_s1, eff_l1_odds, planned_s2, eff_l2_odds)
+            if solved_barrier is None or w_after_barrier is None or w_after_barrier <= 0:
+                _clear_both_betslips_and_park(park=True)
+                final_reason = (
+                    "leg1_live_odds_shift_non_positive"
+                    if (worst_net_cents(planned_s1, eff_l1_odds, planned_s2, exp_odds2) or 0) <= 0
+                    else "barrier_combined_live_odds_non_positive"
+                )
+                leg1_outcome_label = "ODDS_SHIFTED_ABORT"
+                leg2_outcome_label = "ODDS_SHIFTED_ABORT"
+                audit.record_step(
+                    bookmaker="engine",
+                    state=sm.state.value,
+                    action="pre_submit_barrier",
+                    outcome="aborted_odds_dropped",
+                    expected_odds=exp_odds1,
+                    observed_odds=eff_l1_odds,
+                    error=final_reason,
+                    meta={
+                        "leg1_live_odds": str(eff_l1_odds),
+                        "leg2_live_odds": str(eff_l2_odds),
+                        "worst_net_cents": w_after_barrier,
+                        "parallel_prep_wall_ms": parallel_prep_wall_ms_wf,
+                    },
+                    ts=clock_now,
+                )
+                sm.abort(next_cmd("abort_barrier_odds"), clock_now, reason=final_reason)
+                return self._finish(
+                    attempt_id=attempt_id,
+                    execution_id=execution_id,
+                    run_mode=run_mode,
+                    status=PilotAttemptStatus.ABORTED,
+                    sm=sm,
+                    allowed=True,
+                    gate=gate,
+                    counts_for_daily=False,
+                    finished_ts=clock_now,
+                    write_summary=_write_final_summary,
+                    leg1_ticket_id=None,
+                    leg2_ticket_id=None,
+                    leg1_acc_cents=None,
+                    leg2_acc_cents=None,
+                    leg1_acc_odds=None,
+                    leg2_acc_odds=None,
+                    guaranteed_net_cents=w_after_barrier,
+                    storno_triggered=False,
+                    storno_confirmed=False,
+                    anomaly=PilotAnomalyCode.NONE,
+                    halt_triggered=False,
                     reason=final_reason,
                     audit_dir=str(audit.attempt_dir),
                 )
 
-            eff_l1_odds = prep1.live_odds
-            # Re-verify profitability with live FortunaSK odds & any prepare stake cap
-            w_after_prep1 = worst_net_cents(planned_s1, eff_l1_odds, planned_s2, exp_odds2)
-            if prep1.max_stake_cents is not None and prep1.max_stake_cents < planned_s1:
-                final_reason = f"leg1_prepare_capped_below_planned:{prep1.max_stake_cents}<{planned_s1}"
-                leg1_outcome_label = "CAPPED_ABORT"
-                sm.abort(next_cmd("abort_leg1_prep_cap"), clock_now, reason=final_reason)
-                return self._finish(
-                    attempt_id=attempt_id,
-                    execution_id=execution_id,
-                    run_mode=run_mode,
-                    status=PilotAttemptStatus.ABORTED,
-                    sm=sm,
-                    allowed=True,
-                    gate=gate,
-                    counts_for_daily=False,
-                    finished_ts=clock_now,
-                    write_summary=_write_final_summary,
-                    leg1_ticket_id=None,
-                    leg2_ticket_id=None,
-                    leg1_acc_cents=None,
-                    leg2_acc_cents=None,
-                    leg1_acc_odds=None,
-                    leg2_acc_odds=None,
-                    guaranteed_net_cents=w_after_prep1,
-                    storno_triggered=False,
-                    storno_confirmed=False,
-                    anomaly=PilotAnomalyCode.NONE,
-                    halt_triggered=False,
-                    reason=final_reason,
-                    audit_dir=str(audit.attempt_dir),
-                )
-            if w_after_prep1 is None or w_after_prep1 <= 0:
-                final_reason = "leg1_live_odds_shift_non_positive"
-                leg1_outcome_label = "ODDS_SHIFTED_ABORT"
-                sm.abort(next_cmd("abort_leg1_odds"), clock_now, reason=final_reason)
-                return self._finish(
-                    attempt_id=attempt_id,
-                    execution_id=execution_id,
-                    run_mode=run_mode,
-                    status=PilotAttemptStatus.ABORTED,
-                    sm=sm,
-                    allowed=True,
-                    gate=gate,
-                    counts_for_daily=False,
-                    finished_ts=clock_now,
-                    write_summary=_write_final_summary,
-                    leg1_ticket_id=None,
-                    leg2_ticket_id=None,
-                    leg1_acc_cents=None,
-                    leg2_acc_cents=None,
-                    leg1_acc_odds=None,
-                    leg2_acc_odds=None,
-                    guaranteed_net_cents=w_after_prep1,
-                    storno_triggered=False,
-                    storno_confirmed=False,
-                    anomaly=PilotAnomalyCode.NONE,
-                    halt_triggered=False,
-                    reason=final_reason,
-                    audit_dir=str(audit.attempt_dir),
-                )
+            # Synchronized Pre-Submit Barrier PASSED!
+            barrier_passed_at_wf = _wf_now()
+            audit.record_step(
+                bookmaker="engine",
+                state=sm.state.value,
+                action="pre_submit_barrier",
+                outcome="passed",
+                expected_odds=exp_odds1,
+                observed_odds=eff_l1_odds,
+                stake_cents=planned_s1 + planned_s2,
+                meta={
+                    "leg1_live_odds": str(eff_l1_odds),
+                    "leg2_live_odds": str(eff_l2_odds),
+                    "worst_net_cents": w_after_barrier,
+                    "parallel_prep_wall_ms": parallel_prep_wall_ms_wf,
+                    "leg1_browser_mode": wf_legs[PILOT_LEG1_BOOKMAKER].get("browser_mode"),
+                    "leg2_browser_mode": wf_legs[PILOT_LEG2_BOOKMAKER].get("browser_mode"),
+                },
+                ts=clock_now,
+            )
 
             # ------------------------------------------------------------------
-            # DRY-RUN BRANCH (stop_before_submit=True — ZERO submit clicks!)
+            # DRY-RUN BRANCH (BOTH legs already prepared — 0 submit clicks!)
             # ------------------------------------------------------------------
             if is_dry_run:
                 sub1_dry = fortuna.submit_leg(
@@ -2854,17 +3284,20 @@ class PilotEngine:
                         match=match_name,
                     )
                 else:
-                    prep2_dry = nike.prepare_leg(
-                        PilotPrepareRequest(
+                    sub2_dry = nike.submit_leg(
+                        PilotSubmitRequest(
                             attempt_id=attempt_id,
                             execution_id=execution_id,
-                            command_id=next_cmd("dry_prep_leg2"),
+                            intent_id=f"{execution_id}:DRY_LEG2",
+                            command_id=next_cmd("dry_submit_leg2"),
                             leg_role=LegRole.LEG2,
                             bookmaker=PILOT_LEG2_BOOKMAKER,
                             stake_cents=planned_s2,
-                            expected_odds=exp_odds2,
-                            min_acceptable_odds=exp_odds2,
-                            requested_at=clock_now,
+                            expected_odds=eff_l2_odds,
+                            min_acceptable_odds=eff_l2_odds,
+                            submitted_at=clock_now,
+                            prepare_token=prep2.prepare_token,
+                            armed_token=None,
                             match_url=leg2_in.match_url,
                             match_name=match_name,
                             market=leg2_in.market_name or opportunity.market,
@@ -2873,86 +3306,37 @@ class PilotEngine:
                             fixture=leg2_in.fixture,
                             market_id=leg2_in.market_id,
                             selection_id=leg2_in.selection_id,
-                            event_start_at=ev_start_l2,
                         ),
+                        dry_run=True,
                         audit=audit,
                     )
-                    clock_now = max(clock_now, prep2_dry.observed_at)
-                    self._refresh_session_from_prepare_meta(PILOT_LEG2_BOOKMAKER, prep2_dry, clock_now)
-                    leg2_obs_odds = prep2_dry.live_odds
-                    if prep2_dry.anomaly_code in CRITICAL_HALT_ANOMALIES:
-                        final_anomaly = prep2_dry.anomaly_code
+                    clock_now = max(clock_now, sub2_dry.observed_at)
+                    leg2_outcome_label = sub2_dry.status.value
+                    if sub2_dry.anomaly_code in CRITICAL_HALT_ANOMALIES or sub2_dry.status != PilotSubmitStatus.DRY_RUN_STOPPED:
+                        final_anomaly = (
+                            sub2_dry.anomaly_code
+                            if sub2_dry.anomaly_code != PilotAnomalyCode.NONE
+                            else PilotAnomalyCode.UNCERTAIN
+                        )
                         final_status = PilotAttemptStatus.FAILED
-                        final_reason = prep2_dry.reason or prep2_dry.anomaly_code.value
-                        leg2_outcome_label = prep2_dry.anomaly_code.value.upper()
-                        sm.abort(next_cmd("abort_dry_leg2_anomaly"), clock_now, reason=final_reason)
+                        final_reason = sub2_dry.reason or f"dry_run_leg2_unexpected:{sub2_dry.status.value}"
+                        sm.abort(next_cmd("abort_dry_leg2_unexpected"), clock_now, reason=final_reason)
                         halt_triggered = True
                         self._trigger_halt(
-                            code=prep2_dry.anomaly_code,
+                            code=final_anomaly,
                             reason=final_reason,
                             now_ts=clock_now,
                             attempt_id=attempt_id,
                             bookmaker=PILOT_LEG2_BOOKMAKER,
+                            ticket_id=sub2_dry.ticket_id,
                             match=match_name,
                         )
-                    elif prep2_dry.status in (PrepareStatus.REJECTED, PrepareStatus.UNCERTAIN):
-                        leg2_outcome_label = prep2_dry.status.value
-                        final_status = PilotAttemptStatus.ABORTED
-                        final_reason = prep2_dry.reason or f"dry_run_leg2_prepare_{prep2_dry.status.value.lower()}"
-                        sm.abort(next_cmd("abort_dry_leg2_prep"), clock_now, reason=final_reason)
                     else:
-                        sub2_dry = nike.submit_leg(
-                            PilotSubmitRequest(
-                                attempt_id=attempt_id,
-                                execution_id=execution_id,
-                                intent_id=f"{execution_id}:DRY_LEG2",
-                                command_id=next_cmd("dry_submit_leg2"),
-                                leg_role=LegRole.LEG2,
-                                bookmaker=PILOT_LEG2_BOOKMAKER,
-                                stake_cents=planned_s2,
-                                expected_odds=prep2_dry.live_odds or exp_odds2,
-                                min_acceptable_odds=prep2_dry.live_odds or exp_odds2,
-                                submitted_at=clock_now,
-                                prepare_token=prep2_dry.prepare_token,
-                                armed_token=None,
-                                match_url=leg2_in.match_url,
-                                match_name=match_name,
-                                market=leg2_in.market_name or opportunity.market,
-                                selection=leg2_in.selection_name or leg2_in.outcome,
-                                outcome=leg2_in.outcome,
-                                fixture=leg2_in.fixture,
-                                market_id=leg2_in.market_id,
-                                selection_id=leg2_in.selection_id,
-                            ),
-                            dry_run=True,
-                            audit=audit,
-                        )
-                        clock_now = max(clock_now, sub2_dry.observed_at)
-                        leg2_outcome_label = sub2_dry.status.value
-                        if sub2_dry.anomaly_code in CRITICAL_HALT_ANOMALIES or sub2_dry.status != PilotSubmitStatus.DRY_RUN_STOPPED:
-                            final_anomaly = (
-                                sub2_dry.anomaly_code
-                                if sub2_dry.anomaly_code != PilotAnomalyCode.NONE
-                                else PilotAnomalyCode.UNCERTAIN
-                            )
-                            final_status = PilotAttemptStatus.FAILED
-                            final_reason = sub2_dry.reason or f"dry_run_leg2_unexpected:{sub2_dry.status.value}"
-                            sm.abort(next_cmd("abort_dry_leg2_unexpected"), clock_now, reason=final_reason)
-                            halt_triggered = True
-                            self._trigger_halt(
-                                code=final_anomaly,
-                                reason=final_reason,
-                                now_ts=clock_now,
-                                attempt_id=attempt_id,
-                                bookmaker=PILOT_LEG2_BOOKMAKER,
-                                ticket_id=sub2_dry.ticket_id,
-                                match=match_name,
-                            )
-                        else:
-                            final_status = PilotAttemptStatus.DRY_RUN_COMPLETE
-                            final_reason = "dry_run_stop_before_submit"
-                            sm.abort(next_cmd("abort_dry_run_complete"), clock_now, reason=final_reason)
+                        final_status = PilotAttemptStatus.DRY_RUN_COMPLETE
+                        final_reason = "dry_run_stop_before_submit"
+                        sm.abort(next_cmd("abort_dry_run_complete"), clock_now, reason=final_reason)
 
+                _clear_both_betslips_and_park(park=True)
                 return self._finish(
                     attempt_id=attempt_id,
                     execution_id=execution_id,
@@ -2970,7 +3354,7 @@ class PilotEngine:
                     leg2_acc_cents=None,
                     leg1_acc_odds=None,
                     leg2_acc_odds=None,
-                    guaranteed_net_cents=w_after_prep1,
+                    guaranteed_net_cents=w_after_barrier,
                     storno_triggered=False,
                     storno_confirmed=False,
                     anomaly=final_anomaly,
@@ -2980,22 +3364,8 @@ class PilotEngine:
                 )
 
             # ------------------------------------------------------------------
-            # STEP 2: LIVE Pre-Submit Safety Re-Check + Intent + Single Submit Leg 1 (FortunaSK)
+            # STEP 2: LIVE Pre-Submit Safety Re-Check + STRICTLY SEQUENTIAL Submit Leg 1 (FortunaSK)
             # ------------------------------------------------------------------
-            def _policy_blocks(snapshot: PilotConfigState) -> list[str]:
-                # Never continue on behalf of an attempt already closed by
-                # recovery. In particular, do not overwrite its terminal row.
-                if snapshot.active_attempt_id != attempt_id:
-                    raise PilotConflictError("attempt_not_active", "Pilot attempt is no longer active")
-                reasons: list[str] = []
-                if snapshot.dry_run:
-                    reasons.append("dry_run_enabled")
-                if snapshot.max_stake_eur < eff_max_stake_eur:
-                    reasons.append("stake_limit_reduced")
-                if gate.unverified_pilot_override and not snapshot.allow_unverified_pilot:
-                    reasons.append("unverified_override_revoked")
-                return reasons
-
             ks_now, ks_now_reason = self.kill_switch.is_engaged(env=self._env)
             env_live_now = is_pilot_env_live_allowed(self._env)
             cfg_now = self.store.get_config()
@@ -3007,6 +3377,7 @@ class PilotEngine:
             if bratislava_local_dt(decision_ts).date() != bratislava_local_dt(now).date():
                 pre_abort_reasons.append("reservation_day_changed")
             if ks_now or not env_live_now or cfg_now.halted or not cfg_now.live_enabled or pre_abort_reasons:
+                _clear_both_betslips_and_park(park=True)
                 if ks_now:
                     pre_abort_reasons.append(f"kill_switch_engaged:{ks_now_reason}")
                 if not env_live_now:
@@ -3052,6 +3423,7 @@ class PilotEngine:
                 review_approved=True,
             )
             if not out_b1.external_submit_allowed:
+                _clear_both_betslips_and_park(park=True)
                 final_reason = str(out_b1.details.get("blocks") or "pre_submit_blocked")
                 leg1_outcome_label = "PRE_SUBMIT_BLOCKED"
                 return self._finish(
@@ -3084,6 +3456,17 @@ class PilotEngine:
             leg1_submit_dispatched = True
             intent1_id = str(out_b1.details.get("intent_id") or f"{execution_id}:LEG1")
             armed1 = f"armed:{attempt_id}:LEG1:{secrets.token_hex(8)}"
+            l1_sub_start_wf = _wf_now()
+            l1_submit_mono_t0 = time.monotonic()
+            wf_live_submit = {
+                "leg1_submit_started_at": l1_sub_start_wf,
+                "leg1_confirmed_at": None,
+                "leg1_submit_ms": None,
+                "leg2_submit_started_at": None,
+                "leg2_confirmed_at": None,
+                "leg2_submit_ms": None,
+                "leg1_to_leg2_gap_ms": None,
+            }
             sub1: PilotSubmitResult = fortuna.submit_leg(
                 PilotSubmitRequest(
                     attempt_id=attempt_id,
@@ -3110,6 +3493,10 @@ class PilotEngine:
                 dry_run=False,
                 audit=audit,
             )
+            l1_confirmed_mono = time.monotonic()
+            wf_live_submit["leg1_submit_ms"] = round(max(0.0, (l1_confirmed_mono - l1_submit_mono_t0) * 1000.0), 2)
+            if sub1.status in (PilotSubmitStatus.ACCEPTED, PilotSubmitStatus.CAPPED) and sub1.ticket_id:
+                wf_live_submit["leg1_confirmed_at"] = _wf_now()
             clock_now = max(clock_now, sub1.observed_at)
             if sub1.storno_activated is not None:
                 leg1_storno_activated = sub1.storno_activated
@@ -3117,6 +3504,7 @@ class PilotEngine:
                 leg1_ticket_deadline_at = sub1.ticket_storno_deadline_at
 
             if sub1.status == PilotSubmitStatus.REJECTED:
+                _clear_both_betslips_and_park(park=True)
                 leg1_outcome_label = "REJECTED"
                 final_reason = sub1.reason or "leg1_rejected"
                 sm.reject_leg1(next_cmd("reject_leg1"), clock_now, reason=final_reason, auto_abort=True)
@@ -3423,7 +3811,9 @@ class PilotEngine:
             )
 
             # ------------------------------------------------------------------
-            # STEP 3: Prepare Leg 2 (NikeSK) & Exact Fixed-Cent LEG2_RECALC
+            # STEP 3 (R24): Immediate Post-Leg-1 Verification on ALREADY-PREPARED Leg 2 (NikeSK)
+            # Uses fast in-place recheck on already-open Nike tab when supported;
+            # falls back to bounded single re-prepare only if Leg 1 capped / stake changed!
             # ------------------------------------------------------------------
             # Track whether a critical NikeSK anomaly occurred (still try Fortuna storno first, THEN halt!)
             deferred_halt_anomaly: PilotAnomalyCode = PilotAnomalyCode.NONE
@@ -3435,162 +3825,221 @@ class PilotEngine:
                 total_cap_cents=max_stake_cents,
                 total_cap_euros=eff_max_stake_eur,
             )
-            _, est_s2 = fit_fixed(0, leg1_acc_cents, (leg1_acc_odds, exp_odds2), leg2_cap)
+            _, est_s2 = fit_fixed(0, leg1_acc_cents, (leg1_acc_odds, prep2.live_odds or exp_odds2), leg2_cap)
             req_s2 = est_s2 if est_s2 >= 100 else max(100, min(planned_s2, max_stake_cents - leg1_acc_cents))
             req_s2 = (req_s2 // 100) * 100
             if req_s2 < 100:
                 leg2_outcome_label = "NO_WHOLE_EURO_FIT"
                 sm.fail_leg2_prepare(next_cmd("fail_leg2_no_fit"), clock_now, reason="leg2_no_whole_euro_fit")
             else:
-                try:
-                    prep2: PilotPrepareResult = nike.prepare_leg(
-                        PilotPrepareRequest(
-                            attempt_id=attempt_id,
-                            execution_id=execution_id,
-                            command_id=next_cmd("prep_leg2"),
-                            leg_role=LegRole.LEG2,
-                            bookmaker=PILOT_LEG2_BOOKMAKER,
-                            stake_cents=req_s2,
-                            expected_odds=exp_odds2,
-                            min_acceptable_odds=exp_odds2,
-                            requested_at=clock_now,
-                            match_url=leg2_in.match_url,
-                            match_name=match_name,
-                            market=leg2_in.market_name or opportunity.market,
-                            selection=leg2_in.selection_name or leg2_in.outcome,
-                            outcome=leg2_in.outcome,
-                            fixture=leg2_in.fixture,
-                            market_id=leg2_in.market_id,
-                            selection_id=leg2_in.selection_id,
-                            event_start_at=ev_start_l2,
-                        ),
-                        audit=audit,
+                # Immediately re-check STOP/policy BEFORE touching Leg 2 tab
+                ks_post1, _ = self.kill_switch.is_engaged(env=self._env)
+                cfg_post1 = self.store.get_config()
+                post1_stop = (
+                    bool(_policy_blocks(cfg_post1))
+                    or ks_post1
+                    or not is_pilot_env_live_allowed(self._env)
+                    or cfg_post1.halted
+                    or not cfg_post1.live_enabled
+                )
+                if post1_stop:
+                    leg2_outcome_label = "PRE_SUBMIT_STOPPED"
+                    sm.fail_leg2_prepare(
+                        next_cmd("fail_leg2_post1_stop"),
+                        clock_now,
+                        reason="stop_or_policy_change_after_leg1_before_leg2",
                     )
-                except PilotAdapterAnomalyError as exc:
-                    deferred_halt_anomaly = exc.anomaly_code
-                    deferred_halt_reason = exc.detail
-                    deferred_halt_bm = PILOT_LEG2_BOOKMAKER
-                    leg2_outcome_label = exc.anomaly_code.value.upper()
-                    sm.fail_leg2_prepare(next_cmd("fail_leg2_anom_exc"), clock_now, reason=exc.detail)
-                except Exception as exc:  # noqa: BLE001 — Leg 2 prepare never clicked submit; recover Leg 1 via storno first, THEN halt!
-                    deferred_halt_anomaly = PilotAnomalyCode.UNHANDLED_EXCEPTION
-                    deferred_halt_reason = sanitize_pilot_text(f"{type(exc).__name__}: {exc}")[:400]
-                    deferred_halt_bm = PILOT_LEG2_BOOKMAKER
-                    leg2_outcome_label = "PREPARE_EXCEPTION"
-                    try:
-                        audit.record_step(
-                            bookmaker=PILOT_LEG2_BOOKMAKER,
-                            leg="LEG2",
-                            state=sm.state.value,
-                            action="prepare_leg_exception",
-                            outcome="storno_leg1_then_halt",
-                            error_code=deferred_halt_anomaly.value,
-                            error=deferred_halt_reason,
-                            ts=clock_now,
-                        )
-                    except Exception as audit_exc:  # noqa: BLE001
-                        log.warning("Audit record_step failed during leg2 prepare exception: %s", type(audit_exc).__name__)
-                    sm.fail_leg2_prepare(next_cmd("fail_leg2_exc"), clock_now, reason=deferred_halt_reason)
                 else:
-                    clock_now = max(clock_now, prep2.observed_at)
-                    leg2_obs_odds = prep2.live_odds
-                    if prep2.anomaly_code in CRITICAL_HALT_ANOMALIES:
-                        deferred_halt_anomaly = prep2.anomaly_code
-                        deferred_halt_reason = prep2.reason or prep2.anomaly_code.value
+                    try:
+                        # If the adapter supports fast in-place recheck on the already-open Nike tab,
+                        # verify fresh live odds (& update stake in-place if Leg 1 was CAPPED!) in milliseconds!
+                        recheck_fn = getattr(nike, "recheck_prepared_leg", None)
+                        prep2_post1: PilotPrepareResult | None = None
+                        if callable(recheck_fn):
+                            req2_recheck = PilotPrepareRequest(
+                                attempt_id=attempt_id,
+                                execution_id=execution_id,
+                                command_id=next_cmd("recheck_leg2"),
+                                leg_role=LegRole.LEG2,
+                                bookmaker=PILOT_LEG2_BOOKMAKER,
+                                stake_cents=req_s2,
+                                expected_odds=prep2.live_odds or exp_odds2,
+                                min_acceptable_odds=prep2.live_odds or exp_odds2,
+                                requested_at=clock_now,
+                                match_url=leg2_in.match_url,
+                                match_name=match_name,
+                                market=leg2_in.market_name or opportunity.market,
+                                selection=leg2_in.selection_name or leg2_in.outcome,
+                                outcome=leg2_in.outcome,
+                                fixture=leg2_in.fixture,
+                                market_id=leg2_in.market_id,
+                                selection_id=leg2_in.selection_id,
+                                event_start_at=ev_start_l2,
+                            )
+                            prep2_post1 = recheck_fn(
+                                req2_recheck,
+                                new_stake_eur=req_s2 // 100,
+                                min_acceptable_odds=prep2.live_odds or exp_odds2,
+                                audit=audit,
+                            )
+                        if prep2_post1 is not None:
+                            prep2 = prep2_post1
+                        else:
+                            # Already prepared in parallel! Re-use directly if stake & Leg 1 fill unchanged;
+                            # if Leg 1 was capped or required stake changed, re-prepare cleanly once.
+                            meta_p2_cents = _parse_minor_cents(prep2.metadata.get("prepared_stake_cents"))
+                            if meta_p2_cents is None and "stake_eur" in prep2.metadata:
+                                meta_p2_cents = _parse_eur_to_cents(prep2.metadata.get("stake_eur"))
+                            cur_p2_cents = meta_p2_cents if meta_p2_cents is not None else planned_s2
+                            if req_s2 != cur_p2_cents:
+                                prep2 = nike.prepare_leg(
+                                    PilotPrepareRequest(
+                                        attempt_id=attempt_id,
+                                        execution_id=execution_id,
+                                        command_id=next_cmd("prep_leg2_after_cap"),
+                                        leg_role=LegRole.LEG2,
+                                        bookmaker=PILOT_LEG2_BOOKMAKER,
+                                        stake_cents=req_s2,
+                                        expected_odds=prep2.live_odds or exp_odds2,
+                                        min_acceptable_odds=prep2.live_odds or exp_odds2,
+                                        requested_at=clock_now,
+                                        match_url=leg2_in.match_url,
+                                        match_name=match_name,
+                                        market=leg2_in.market_name or opportunity.market,
+                                        selection=leg2_in.selection_name or leg2_in.outcome,
+                                        outcome=leg2_in.outcome,
+                                        fixture=leg2_in.fixture,
+                                        market_id=leg2_in.market_id,
+                                        selection_id=leg2_in.selection_id,
+                                        event_start_at=ev_start_l2,
+                                        clear_betslip_if_non_empty=True,
+                                    ),
+                                    audit=audit,
+                                )
+                    except PilotAdapterAnomalyError as exc:
+                        deferred_halt_anomaly = exc.anomaly_code
+                        deferred_halt_reason = exc.detail
                         deferred_halt_bm = PILOT_LEG2_BOOKMAKER
-                        leg2_outcome_label = prep2.anomaly_code.value.upper()
-                        sm.fail_leg2_prepare(next_cmd("fail_leg2_anom"), clock_now, reason=deferred_halt_reason)
-                    elif prep2.status in (PrepareStatus.REJECTED, PrepareStatus.UNCERTAIN) or prep2.live_odds is None:
-                        leg2_outcome_label = prep2.status.value
-                        sm.fail_leg2_prepare(
-                            next_cmd("fail_leg2_prep"),
-                            clock_now,
-                            reason=prep2.reason or f"leg2_prepare_{prep2.status.value.lower()}",
-                        )
+                        leg2_outcome_label = exc.anomaly_code.value.upper()
+                        sm.fail_leg2_prepare(next_cmd("fail_leg2_anom_exc"), clock_now, reason=exc.detail)
+                    except Exception as exc:  # noqa: BLE001 — Leg 2 prepare never clicked submit; recover Leg 1 via storno first, THEN halt!
+                        deferred_halt_anomaly = PilotAnomalyCode.UNHANDLED_EXCEPTION
+                        deferred_halt_reason = sanitize_pilot_text(f"{type(exc).__name__}: {exc}")[:400]
+                        deferred_halt_bm = PILOT_LEG2_BOOKMAKER
+                        leg2_outcome_label = "PREPARE_EXCEPTION"
+                        try:
+                            audit.record_step(
+                                bookmaker=PILOT_LEG2_BOOKMAKER,
+                                leg="LEG2",
+                                state=sm.state.value,
+                                action="prepare_leg_exception",
+                                outcome="storno_leg1_then_halt",
+                                error_code=deferred_halt_anomaly.value,
+                                error=deferred_halt_reason,
+                                ts=clock_now,
+                            )
+                        except Exception as audit_exc:  # noqa: BLE001
+                            log.warning("Audit record_step failed during leg2 prepare exception: %s", type(audit_exc).__name__)
+                        sm.fail_leg2_prepare(next_cmd("fail_leg2_exc"), clock_now, reason=deferred_halt_reason)
                     else:
-                        eff_rem_cents: int | None = None
-                        l2_status = "open"
-                        if prep2.max_stake_cents is not None:
-                            if prep2.max_stake_cents < 100:
-                                l2_status = "capped_below_1eur"
-                            else:
-                                eff_rem_cents = (prep2.max_stake_cents // 100) * 100
-                        fresh_q2 = LegQuote(
-                            bookmaker=PILOT_LEG2_BOOKMAKER,
-                            price=prep2.live_odds,
-                            outcome=leg2_in.outcome,
-                            fixture=leg2_in.fixture,
-                            market_id=leg2_in.market_id,
-                            selection_id=leg2_in.selection_id,
-                            confirmed_at=prep2.observed_at,
-                            status=l2_status,
-                            currency="EUR",
-                            semantics=leg2_in.semantics,
-                            event_start_at=ev_start_l2,
-                            is_live=False,
-                            storno_verified=True,
-                            storno_activated=leg2_in.storno_activated,
-                            ticket_storno_deadline_at=leg2_in.ticket_storno_deadline_at,
-                        )
-                        ks2_now, _ = self.kill_switch.is_engaged(env=self._env)
-                        cfg2_now = self.store.get_config()
-                        leg2_stop_active = (
-                            ks2_now
-                            or not is_pilot_env_live_allowed(self._env)
-                            or cfg2_now.halted
-                            or not cfg2_now.live_enabled
-                        )
-                        if leg2_stop_active:
-                            leg2_outcome_label = "PRE_SUBMIT_STOPPED"
+                        clock_now = max(clock_now, prep2.observed_at)
+                        leg2_obs_odds = prep2.live_odds
+                        if prep2.anomaly_code in CRITICAL_HALT_ANOMALIES:
+                            deferred_halt_anomaly = prep2.anomaly_code
+                            deferred_halt_reason = prep2.reason or prep2.anomaly_code.value
+                            deferred_halt_bm = PILOT_LEG2_BOOKMAKER
+                            leg2_outcome_label = prep2.anomaly_code.value.upper()
+                            sm.fail_leg2_prepare(next_cmd("fail_leg2_anom"), clock_now, reason=deferred_halt_reason)
+                        elif prep2.status in (PrepareStatus.REJECTED, PrepareStatus.UNCERTAIN) or prep2.live_odds is None:
+                            leg2_outcome_label = prep2.status.value
                             sm.fail_leg2_prepare(
-                                next_cmd("fail_leg2_stop_active"),
+                                next_cmd("fail_leg2_prep"),
                                 clock_now,
-                                reason="stop_or_kill_switch_before_leg2_submit",
+                                reason=prep2.reason or f"leg2_prepare_{prep2.status.value.lower()}",
                             )
                         else:
-                            sm.enter_leg2_recalc(
-                                next_cmd("enter_leg2_recalc"),
-                                clock_now,
-                                leg2_quote=fresh_q2,
-                                daily_turnover_remaining_cents=eff_rem_cents,
-                                storno_on_unavailable=True,
-                            )
-                        if sm.state == ExecutionState.LEG2_RECALC:
-                            # P0-5: When shifted Leg 2 live odds or caps change recalculated stake != prepared stake
-                            # (or initial prepare was not READY) while still profitable, re-prepare ONCE with the
-                            # exact recalculated stake so the NikeSK DOM betslip NEVER submits a stale stake.
-                            recalc_s2 = int(sm.runtime.get("leg2_recalc_cents") or 0)
-                            recalc_w = sm.runtime.get("leg2_recalc_worst_net_cents")
-                            prep_meta_cents = _parse_minor_cents(prep2.metadata.get("prepared_stake_cents"))
-                            if prep_meta_cents is None and "stake_eur" in prep2.metadata:
-                                prep_meta_cents = _parse_eur_to_cents(prep2.metadata.get("stake_eur"))
-                            prepared_s2_cents = prep_meta_cents if prep_meta_cents is not None else req_s2
-
-                            need_reprepare = (
-                                recalc_w is not None
-                                and int(recalc_w) > 0
-                                and recalc_s2 >= 100
-                                and (recalc_s2 != prepared_s2_cents or prep2.status != PrepareStatus.READY)
-                            )
-                            if need_reprepare:
-                                ks2_re, _ = self.kill_switch.is_engaged(env=self._env)
-                                cfg2_re = self.store.get_config()
-                                if (
-                                    ks2_re
-                                    or not is_pilot_env_live_allowed(self._env)
-                                    or cfg2_re.halted
-                                    or not cfg2_re.live_enabled
-                                ):
-                                    leg2_outcome_label = "PRE_SUBMIT_STOPPED"
-                                    sm.fail_leg2_prepare(
-                                        next_cmd("fail_leg2_reprep_stop"),
-                                        clock_now,
-                                        reason="stop_or_kill_switch_before_leg2_reprepare",
-                                    )
+                            eff_rem_cents: int | None = None
+                            l2_status = "open"
+                            if prep2.max_stake_cents is not None:
+                                if prep2.max_stake_cents < 100:
+                                    l2_status = "capped_below_1eur"
                                 else:
-                                    try:
-                                        prep2_re: PilotPrepareResult = nike.prepare_leg(
-                                            PilotPrepareRequest(
+                                    eff_rem_cents = (prep2.max_stake_cents // 100) * 100
+                            fresh_q2 = LegQuote(
+                                bookmaker=PILOT_LEG2_BOOKMAKER,
+                                price=prep2.live_odds,
+                                outcome=leg2_in.outcome,
+                                fixture=leg2_in.fixture,
+                                market_id=leg2_in.market_id,
+                                selection_id=leg2_in.selection_id,
+                                confirmed_at=prep2.observed_at,
+                                status=l2_status,
+                                currency="EUR",
+                                semantics=leg2_in.semantics,
+                                event_start_at=ev_start_l2,
+                                is_live=False,
+                                storno_verified=True,
+                                storno_activated=leg2_in.storno_activated,
+                                ticket_storno_deadline_at=leg2_in.ticket_storno_deadline_at,
+                            )
+                            ks2_now, _ = self.kill_switch.is_engaged(env=self._env)
+                            cfg2_now = self.store.get_config()
+                            leg2_stop_active = (
+                                ks2_now
+                                or not is_pilot_env_live_allowed(self._env)
+                                or cfg2_now.halted
+                                or not cfg2_now.live_enabled
+                            )
+                            if leg2_stop_active:
+                                leg2_outcome_label = "PRE_SUBMIT_STOPPED"
+                                sm.fail_leg2_prepare(
+                                    next_cmd("fail_leg2_stop_active"),
+                                    clock_now,
+                                    reason="stop_or_kill_switch_before_leg2_submit",
+                                )
+                            else:
+                                sm.enter_leg2_recalc(
+                                    next_cmd("enter_leg2_recalc"),
+                                    clock_now,
+                                    leg2_quote=fresh_q2,
+                                    daily_turnover_remaining_cents=eff_rem_cents,
+                                    storno_on_unavailable=True,
+                                )
+                            if sm.state == ExecutionState.LEG2_RECALC:
+                                # P0-5: When shifted Leg 2 live odds or caps change recalculated stake != prepared stake
+                                # (or initial prepare was not READY) while still profitable, re-prepare ONCE with the
+                                # exact recalculated stake so the NikeSK DOM betslip NEVER submits a stale stake.
+                                recalc_s2 = int(sm.runtime.get("leg2_recalc_cents") or 0)
+                                recalc_w = sm.runtime.get("leg2_recalc_worst_net_cents")
+                                prep_meta_cents = _parse_minor_cents(prep2.metadata.get("prepared_stake_cents"))
+                                if prep_meta_cents is None and "stake_eur" in prep2.metadata:
+                                    prep_meta_cents = _parse_eur_to_cents(prep2.metadata.get("stake_eur"))
+                                prepared_s2_cents = prep_meta_cents if prep_meta_cents is not None else req_s2
+
+                                need_reprepare = (
+                                    recalc_w is not None
+                                    and int(recalc_w) > 0
+                                    and recalc_s2 >= 100
+                                    and (recalc_s2 != prepared_s2_cents or prep2.status != PrepareStatus.READY)
+                                )
+                                if need_reprepare:
+                                    ks2_re, _ = self.kill_switch.is_engaged(env=self._env)
+                                    cfg2_re = self.store.get_config()
+                                    if (
+                                        ks2_re
+                                        or not is_pilot_env_live_allowed(self._env)
+                                        or cfg2_re.halted
+                                        or not cfg2_re.live_enabled
+                                    ):
+                                        leg2_outcome_label = "PRE_SUBMIT_STOPPED"
+                                        sm.fail_leg2_prepare(
+                                            next_cmd("fail_leg2_reprep_stop"),
+                                            clock_now,
+                                            reason="stop_or_kill_switch_before_leg2_reprepare",
+                                        )
+                                    else:
+                                        try:
+                                            reprep_req = PilotPrepareRequest(
                                                 attempt_id=attempt_id,
                                                 execution_id=execution_id,
                                                 command_id=next_cmd("reprep_leg2"),
@@ -3610,336 +4059,270 @@ class PilotEngine:
                                                 selection_id=leg2_in.selection_id,
                                                 event_start_at=ev_start_l2,
                                                 clear_betslip_if_non_empty=True,
-                                            ),
-                                            audit=audit,
-                                        )
-                                    except PilotAdapterAnomalyError as exc:
-                                        deferred_halt_anomaly = exc.anomaly_code
-                                        deferred_halt_reason = exc.detail
-                                        deferred_halt_bm = PILOT_LEG2_BOOKMAKER
-                                        leg2_outcome_label = exc.anomaly_code.value.upper()
-                                        sm.fail_leg2_prepare(next_cmd("fail_leg2_reprep_anom_exc"), clock_now, reason=exc.detail)
-                                    except Exception as exc:  # noqa: BLE001 — never submit blindly; storno Leg 1 first then halt
-                                        deferred_halt_anomaly = PilotAnomalyCode.UNHANDLED_EXCEPTION
-                                        deferred_halt_reason = sanitize_pilot_text(f"{type(exc).__name__}: {exc}")[:400]
-                                        deferred_halt_bm = PILOT_LEG2_BOOKMAKER
-                                        leg2_outcome_label = "REPREPARE_EXCEPTION"
-                                        try:
-                                            audit.record_step(
-                                                bookmaker=PILOT_LEG2_BOOKMAKER,
-                                                leg="LEG2",
-                                                state=sm.state.value,
-                                                action="reprepare_leg_exception",
-                                                outcome="storno_leg1_then_halt",
-                                                error_code=deferred_halt_anomaly.value,
-                                                error=deferred_halt_reason,
-                                                ts=clock_now,
                                             )
-                                        except Exception as audit_exc:  # noqa: BLE001
-                                            log.warning("Audit record_step failed during leg2 reprepare exception: %s", type(audit_exc).__name__)
-                                        sm.fail_leg2_prepare(next_cmd("fail_leg2_reprep_exc"), clock_now, reason=deferred_halt_reason)
-                                    else:
-                                        clock_now = max(clock_now, prep2_re.observed_at)
-                                        if prep2_re.live_odds is not None:
-                                            leg2_obs_odds = prep2_re.live_odds
-                                        re_meta_cents = _parse_minor_cents(prep2_re.metadata.get("prepared_stake_cents"))
-                                        if re_meta_cents is None and "stake_eur" in prep2_re.metadata:
-                                            re_meta_cents = _parse_eur_to_cents(prep2_re.metadata.get("stake_eur"))
-                                        re_prepared_cents = re_meta_cents if re_meta_cents is not None else recalc_s2
-                                        if prep2_re.anomaly_code in CRITICAL_HALT_ANOMALIES:
-                                            deferred_halt_anomaly = prep2_re.anomaly_code
-                                            deferred_halt_reason = prep2_re.reason or prep2_re.anomaly_code.value
+                                            prep2_re_opt: PilotPrepareResult | None = None
+                                            if callable(recheck_fn):
+                                                prep2_re_opt = recheck_fn(
+                                                    reprep_req,
+                                                    new_stake_eur=recalc_s2 // 100,
+                                                    min_acceptable_odds=prep2.live_odds,
+                                                    audit=audit,
+                                                )
+                                            prep2_re: PilotPrepareResult = (
+                                                prep2_re_opt
+                                                if prep2_re_opt is not None
+                                                else nike.prepare_leg(reprep_req, audit=audit)
+                                            )
+                                        except PilotAdapterAnomalyError as exc:
+                                            deferred_halt_anomaly = exc.anomaly_code
+                                            deferred_halt_reason = exc.detail
                                             deferred_halt_bm = PILOT_LEG2_BOOKMAKER
-                                            leg2_outcome_label = prep2_re.anomaly_code.value.upper()
-                                            sm.fail_leg2_prepare(next_cmd("fail_leg2_reprep_anom"), clock_now, reason=deferred_halt_reason)
-                                        elif prep2_re.status != PrepareStatus.READY or prep2_re.live_odds is None:
-                                            leg2_outcome_label = f"REPREP_{prep2_re.status.value}"
-                                            sm.fail_leg2_prepare(
-                                                next_cmd("fail_leg2_reprep_not_ready"),
-                                                clock_now,
-                                                reason=prep2_re.reason or f"leg2_reprepare_{prep2_re.status.value.lower()}",
-                                            )
-                                        elif re_prepared_cents != recalc_s2:
-                                            leg2_outcome_label = "PREPARED_STAKE_MISMATCH"
-                                            sm.fail_leg2_prepare(
-                                                next_cmd("fail_leg2_reprep_stake_mismatch"),
-                                                clock_now,
-                                                reason=f"prepared_stake_mismatch:{re_prepared_cents}!={recalc_s2}",
-                                            )
-                                        elif prep2_re.max_stake_cents is not None and prep2_re.max_stake_cents < recalc_s2:
-                                            leg2_outcome_label = "REPREP_CAPPED"
-                                            sm.fail_leg2_prepare(
-                                                next_cmd("fail_leg2_reprep_cap"),
-                                                clock_now,
-                                                reason=f"leg2_reprepare_capped:{prep2_re.max_stake_cents}<{recalc_s2}",
-                                            )
+                                            leg2_outcome_label = exc.anomaly_code.value.upper()
+                                            sm.fail_leg2_prepare(next_cmd("fail_leg2_reprep_anom_exc"), clock_now, reason=exc.detail)
+                                        except Exception as exc:  # noqa: BLE001 — never submit blindly; storno Leg 1 first then halt
+                                            deferred_halt_anomaly = PilotAnomalyCode.UNHANDLED_EXCEPTION
+                                            deferred_halt_reason = sanitize_pilot_text(f"{type(exc).__name__}: {exc}")[:400]
+                                            deferred_halt_bm = PILOT_LEG2_BOOKMAKER
+                                            leg2_outcome_label = "REPREPARE_EXCEPTION"
+                                            try:
+                                                audit.record_step(
+                                                    bookmaker=PILOT_LEG2_BOOKMAKER,
+                                                    leg="LEG2",
+                                                    state=sm.state.value,
+                                                    action="reprepare_leg_exception",
+                                                    outcome="storno_leg1_then_halt",
+                                                    error_code=deferred_halt_anomaly.value,
+                                                    error=deferred_halt_reason,
+                                                    ts=clock_now,
+                                                )
+                                            except Exception as audit_exc:  # noqa: BLE001
+                                                log.warning("Audit record_step failed during leg2 reprepare exception: %s", type(audit_exc).__name__)
+                                            sm.fail_leg2_prepare(next_cmd("fail_leg2_reprep_exc"), clock_now, reason=deferred_halt_reason)
                                         else:
-                                            re_eff_rem: int | None = None
-                                            if prep2_re.max_stake_cents is not None:
-                                                re_eff_rem = (prep2_re.max_stake_cents // 100) * 100
-                                            re_leg_cap_eur = (
-                                                min(eff_max_stake_eur, re_eff_rem // 100)
-                                                if re_eff_rem is not None
-                                                else eff_max_stake_eur
-                                            )
-                                            re_cap = CapSpec(
-                                                leg_cap_euros=re_leg_cap_eur,
-                                                total_cap_cents=max_stake_cents,
-                                                total_cap_euros=eff_max_stake_eur,
-                                            )
-                                            _, s2_after_re = fit_fixed(0, leg1_acc_cents, (leg1_acc_odds, prep2_re.live_odds), re_cap)
-                                            w_after_re = worst_net_cents(leg1_acc_cents, leg1_acc_odds, s2_after_re, prep2_re.live_odds)
-                                            if s2_after_re != recalc_s2 or w_after_re is None or w_after_re <= 0:
-                                                leg2_outcome_label = "REPREP_ODDS_DRIFT"
+                                            clock_now = max(clock_now, prep2_re.observed_at)
+                                            if prep2_re.live_odds is not None:
+                                                leg2_obs_odds = prep2_re.live_odds
+                                            re_meta_cents = _parse_minor_cents(prep2_re.metadata.get("prepared_stake_cents"))
+                                            if re_meta_cents is None and "stake_eur" in prep2_re.metadata:
+                                                re_meta_cents = _parse_eur_to_cents(prep2_re.metadata.get("stake_eur"))
+                                            re_prepared_cents = re_meta_cents if re_meta_cents is not None else recalc_s2
+                                            if prep2_re.anomaly_code in CRITICAL_HALT_ANOMALIES:
+                                                deferred_halt_anomaly = prep2_re.anomaly_code
+                                                deferred_halt_reason = prep2_re.reason or prep2_re.anomaly_code.value
+                                                deferred_halt_bm = PILOT_LEG2_BOOKMAKER
+                                                leg2_outcome_label = prep2_re.anomaly_code.value.upper()
+                                                sm.fail_leg2_prepare(next_cmd("fail_leg2_reprep_anom"), clock_now, reason=deferred_halt_reason)
+                                            elif prep2_re.status != PrepareStatus.READY or prep2_re.live_odds is None:
+                                                leg2_outcome_label = f"REPREP_{prep2_re.status.value}"
                                                 sm.fail_leg2_prepare(
-                                                    next_cmd("fail_leg2_reprep_drift"),
+                                                    next_cmd("fail_leg2_reprep_not_ready"),
                                                     clock_now,
-                                                    reason=f"leg2_reprepare_drift:s2={s2_after_re}!=recalc={recalc_s2},w={w_after_re}",
+                                                    reason=prep2_re.reason or f"leg2_reprepare_{prep2_re.status.value.lower()}",
+                                                )
+                                            elif re_prepared_cents != recalc_s2:
+                                                leg2_outcome_label = "PREPARED_STAKE_MISMATCH"
+                                                sm.fail_leg2_prepare(
+                                                    next_cmd("fail_leg2_reprep_stake_mismatch"),
+                                                    clock_now,
+                                                    reason=f"prepared_stake_mismatch:{re_prepared_cents}!={recalc_s2}",
+                                                )
+                                            elif prep2_re.max_stake_cents is not None and prep2_re.max_stake_cents < recalc_s2:
+                                                leg2_outcome_label = "REPREP_CAPPED"
+                                                sm.fail_leg2_prepare(
+                                                    next_cmd("fail_leg2_reprep_cap"),
+                                                    clock_now,
+                                                    reason=f"leg2_reprepare_capped:{prep2_re.max_stake_cents}<{recalc_s2}",
                                                 )
                                             else:
-                                                prep2 = prep2_re
-                                                prepared_s2_cents = re_prepared_cents
-                                                eff_rem_cents = re_eff_rem
-                                                fresh_q2 = LegQuote(
-                                                    bookmaker=PILOT_LEG2_BOOKMAKER,
-                                                    price=prep2_re.live_odds,
-                                                    outcome=leg2_in.outcome,
-                                                    fixture=leg2_in.fixture,
-                                                    market_id=leg2_in.market_id,
-                                                    selection_id=leg2_in.selection_id,
-                                                    confirmed_at=prep2_re.observed_at,
-                                                    status="open",
-                                                    currency="EUR",
-                                                    semantics=leg2_in.semantics,
-                                                    event_start_at=ev_start_l2,
-                                                    is_live=False,
-                                                    storno_verified=True,
-                                                    storno_activated=leg2_in.storno_activated,
-                                                    ticket_storno_deadline_at=leg2_in.ticket_storno_deadline_at,
+                                                re_eff_rem: int | None = None
+                                                if prep2_re.max_stake_cents is not None:
+                                                    re_eff_rem = (prep2_re.max_stake_cents // 100) * 100
+                                                re_leg_cap_eur = (
+                                                    min(eff_max_stake_eur, re_eff_rem // 100)
+                                                    if re_eff_rem is not None
+                                                    else eff_max_stake_eur
                                                 )
+                                                re_cap = CapSpec(
+                                                    leg_cap_euros=re_leg_cap_eur,
+                                                    total_cap_cents=max_stake_cents,
+                                                    total_cap_euros=eff_max_stake_eur,
+                                                )
+                                                _, s2_after_re = fit_fixed(0, leg1_acc_cents, (leg1_acc_odds, prep2_re.live_odds), re_cap)
+                                                w_after_re = worst_net_cents(leg1_acc_cents, leg1_acc_odds, s2_after_re, prep2_re.live_odds)
+                                                if s2_after_re != recalc_s2 or w_after_re is None or w_after_re <= 0:
+                                                    leg2_outcome_label = "REPREP_ODDS_DRIFT"
+                                                    sm.fail_leg2_prepare(
+                                                        next_cmd("fail_leg2_reprep_drift"),
+                                                        clock_now,
+                                                        reason=f"leg2_reprepare_drift:s2={s2_after_re}!=recalc={recalc_s2},w={w_after_re}",
+                                                    )
+                                                else:
+                                                    prep2 = prep2_re
+                                                    prepared_s2_cents = re_prepared_cents
+                                                    eff_rem_cents = re_eff_rem
+                                                    fresh_q2 = LegQuote(
+                                                        bookmaker=PILOT_LEG2_BOOKMAKER,
+                                                        price=prep2_re.live_odds,
+                                                        outcome=leg2_in.outcome,
+                                                        fixture=leg2_in.fixture,
+                                                        market_id=leg2_in.market_id,
+                                                        selection_id=leg2_in.selection_id,
+                                                        confirmed_at=prep2_re.observed_at,
+                                                        status="open",
+                                                        currency="EUR",
+                                                        semantics=leg2_in.semantics,
+                                                        event_start_at=ev_start_l2,
+                                                        is_live=False,
+                                                        storno_verified=True,
+                                                        storno_activated=leg2_in.storno_activated,
+                                                        ticket_storno_deadline_at=leg2_in.ticket_storno_deadline_at,
+                                                    )
 
-                            # Belt-and-suspenders: verify exact planned submit stake == prepared betslip stake BEFORE entering LEG2_SUBMITTING
-                            if sm.state == ExecutionState.LEG2_RECALC and recalc_w is not None and int(recalc_w) > 0:
-                                chk_leg_cap_eur = (
-                                    min(eff_max_stake_eur, eff_rem_cents // 100)
-                                    if eff_rem_cents is not None
-                                    else eff_max_stake_eur
-                                )
-                                chk_cap = CapSpec(
-                                    leg_cap_euros=chk_leg_cap_eur,
-                                    total_cap_cents=max_stake_cents,
-                                    total_cap_euros=eff_max_stake_eur,
-                                )
-                                _, chk_s2 = fit_fixed(0, leg1_acc_cents, (leg1_acc_odds, fresh_q2.price), chk_cap)
-                                if chk_s2 != prepared_s2_cents:
-                                    leg2_outcome_label = "PREPARED_STAKE_MISMATCH"
-                                    sm.fail_leg2_prepare(
-                                        next_cmd("fail_leg2_stake_mismatch"),
-                                        clock_now,
-                                        reason=f"prepared_stake_mismatch:{prepared_s2_cents}!={chk_s2}",
+                                # Belt-and-suspenders: verify exact planned submit stake == prepared betslip stake BEFORE entering LEG2_SUBMITTING
+                                if sm.state == ExecutionState.LEG2_RECALC and recalc_w is not None and int(recalc_w) > 0:
+                                    chk_leg_cap_eur = (
+                                        min(eff_max_stake_eur, eff_rem_cents // 100)
+                                        if eff_rem_cents is not None
+                                        else eff_max_stake_eur
                                     )
+                                    chk_cap = CapSpec(
+                                        leg_cap_euros=chk_leg_cap_eur,
+                                        total_cap_cents=max_stake_cents,
+                                        total_cap_euros=eff_max_stake_eur,
+                                    )
+                                    _, chk_s2 = fit_fixed(0, leg1_acc_cents, (leg1_acc_odds, fresh_q2.price), chk_cap)
+                                    if chk_s2 != prepared_s2_cents:
+                                        leg2_outcome_label = "PREPARED_STAKE_MISMATCH"
+                                        sm.fail_leg2_prepare(
+                                            next_cmd("fail_leg2_stake_mismatch"),
+                                            clock_now,
+                                            reason=f"prepared_stake_mismatch:{prepared_s2_cents}!={chk_s2}",
+                                        )
 
-                        # Re-prepare can take time. Re-read STOP and the
-                        # reservation immediately before the final intent.
-                        if sm.state == ExecutionState.LEG2_RECALC:
-                            ks_final, _ = self.kill_switch.is_engaged(env=self._env)
-                            cfg_final = self.store.get_config()
-                            if (
-                                _policy_blocks(cfg_final)
-                                or ks_final
-                                or not is_pilot_env_live_allowed(self._env)
-                                or cfg_final.halted
-                                or not cfg_final.live_enabled
-                            ):
-                                leg2_outcome_label = "PRE_SUBMIT_STOPPED"
-                                sm.fail_leg2_prepare(
-                                    next_cmd("fail_leg2_final_stop"),
+                            # Re-prepare can take time. Re-read STOP and the
+                            # reservation immediately before the final intent.
+                            if sm.state == ExecutionState.LEG2_RECALC:
+                                ks_final, _ = self.kill_switch.is_engaged(env=self._env)
+                                cfg_final = self.store.get_config()
+                                if (
+                                    _policy_blocks(cfg_final)
+                                    or ks_final
+                                    or not is_pilot_env_live_allowed(self._env)
+                                    or cfg_final.halted
+                                    or not cfg_final.live_enabled
+                                ):
+                                    leg2_outcome_label = "PRE_SUBMIT_STOPPED"
+                                    sm.fail_leg2_prepare(
+                                        next_cmd("fail_leg2_final_stop"),
+                                        clock_now,
+                                        reason="stop_or_policy_change_before_leg2_submit",
+                                    )
+                            if sm.state == ExecutionState.LEG2_RECALC:
+                                out_b2 = sm.evaluate_and_begin_leg2_submit(
+                                    next_cmd("begin_leg2"),
                                     clock_now,
-                                    reason="stop_or_policy_change_before_leg2_submit",
+                                    leg2_quote=fresh_q2,
+                                    detected_at=opportunity.detected_at,
+                                    review_approved=True,
+                                    daily_turnover_remaining_cents=eff_rem_cents,
+                                    storno_activated=leg1_storno_activated,
+                                    ticket_storno_deadline_at=leg1_ticket_deadline_at,
                                 )
-                        if sm.state == ExecutionState.LEG2_RECALC:
-                            out_b2 = sm.evaluate_and_begin_leg2_submit(
-                                next_cmd("begin_leg2"),
-                                clock_now,
-                                leg2_quote=fresh_q2,
-                                detected_at=opportunity.detected_at,
-                                review_approved=True,
-                                daily_turnover_remaining_cents=eff_rem_cents,
-                                storno_activated=leg1_storno_activated,
-                                ticket_storno_deadline_at=leg1_ticket_deadline_at,
-                            )
-                            if out_b2.external_submit_allowed:
-                                # ----------------------------------------------------------
-                                # STEP 4: Single Submit Leg 2 (NikeSK) — ZERO BLIND RETRIES
-                                # ----------------------------------------------------------
-                                s2_sub = int(out_b2.details["stake_cents"])
-                                odds2_sub = coerce_exact_odds(out_b2.details["price"], "leg2_price")
-                                leg2_submitted_at = clock_now
-                                intent2_id = str(out_b2.details.get("intent_id") or f"{execution_id}:LEG2")
-                                armed2 = f"armed:{attempt_id}:LEG2:{secrets.token_hex(8)}"
-                                sub2: PilotSubmitResult = nike.submit_leg(
-                                    PilotSubmitRequest(
-                                        attempt_id=attempt_id,
-                                        execution_id=execution_id,
-                                        intent_id=intent2_id,
-                                        command_id=next_cmd("submit_leg2"),
-                                        leg_role=LegRole.LEG2,
-                                        bookmaker=PILOT_LEG2_BOOKMAKER,
-                                        stake_cents=s2_sub,
-                                        expected_odds=odds2_sub,
-                                        min_acceptable_odds=odds2_sub,
-                                        submitted_at=leg2_submitted_at,
-                                        prepare_token=prep2.prepare_token,
-                                        armed_token=armed2,
-                                        match_url=leg2_in.match_url,
-                                        match_name=match_name,
-                                        market=opportunity.market,
-                                        selection=leg2_in.selection_name or leg2_in.outcome,
-                                        outcome=leg2_in.outcome,
-                                        fixture=leg2_in.fixture,
-                                        market_id=leg2_in.market_id,
-                                        selection_id=leg2_in.selection_id,
-                                    ),
-                                    dry_run=False,
-                                    audit=audit,
-                                )
-                                clock_now = max(clock_now, sub2.observed_at)
-                                has_l2_fill = bool(
-                                    sub2.ticket_id and sub2.accepted_cents and sub2.accepted_odds and sub2.accepted_at is not None
-                                )
-                                if sub2.status in (PilotSubmitStatus.ACCEPTED, PilotSubmitStatus.CAPPED) and has_l2_fill:
-                                    leg2_ticket_id = str(sub2.ticket_id)
-                                    leg2_acc_cents = int(sub2.accepted_cents)
-                                    leg2_acc_odds = sub2.accepted_odds
-                                    # Guard against slight bookmaker clock skew behind local submitted_at
-                                    leg2_acc_at = max(float(sub2.accepted_at), float(leg2_submitted_at))
-                                    clock_now = max(clock_now, leg2_acc_at)
-                                    is_leg2_capped = (sub2.status == PilotSubmitStatus.CAPPED) or (leg2_acc_cents < s2_sub)
-                                    leg2_outcome_label = "CAPPED" if is_leg2_capped else "ACCEPTED"
-
-                                    if leg2_acc_cents > s2_sub:
-                                        sm.mark_leg2_uncertain(
-                                            next_cmd("unc_leg2_over"),
-                                            clock_now,
-                                            reason=f"leg2_accepted_exceeds_planned:{leg2_acc_cents}>{s2_sub}",
-                                        )
-                                        sm.reconcile_leg2(
-                                            next_cmd("man_leg2_over"),
-                                            clock_now,
-                                            outcome="manual",
-                                            reason=f"leg2_accepted_exceeds_planned:{leg2_acc_cents}>{s2_sub}",
-                                        )
-                                        guaranteed_net_cents = None
-                                    else:
-                                        sm.confirm_leg2(
-                                            next_cmd("confirm_leg2"),
-                                            clock_now,
-                                            ticket_id=leg2_ticket_id,
-                                            accepted_cents=leg2_acc_cents,
-                                            accepted_odds=leg2_acc_odds,
-                                            accepted_at=leg2_acc_at,
-                                        )
-                                        guaranteed_net_cents = sm.runtime.get("final_worst_net_cents")
-                                    if sm.state == ExecutionState.HEDGED:
-                                        # COMPLETE 2-LEG ARB!
-                                        counts_for_daily = True
-                                        final_status = PilotAttemptStatus.HEDGED
-                                        final_reason = "hedged"
-                                        today_cnt = self.store.get_today_live_count(now_ts=now)
-                                        roi2_dec = actual_roi_pct(leg1_acc_cents, leg1_acc_odds, leg2_acc_cents, leg2_acc_odds)
-                                        roi2_str = f"{roi2_dec:.2f}" if roi2_dec is not None else None
-                                        leg2_fill_dict = _build_leg_fill_payload(
-                                            attempt_id=attempt_id,
-                                            bookmaker=PILOT_LEG2_BOOKMAKER,
-                                            ticket_id=leg2_ticket_id,
-                                            stake_cents=leg2_acc_cents,
-                                            odds=leg2_acc_odds,
-                                            accepted_at=leg2_acc_at,
-                                            submitted_at=leg2_submitted_at,
-                                            max_ts=self._now(),
-                                            opp=opportunity,
-                                            leg=leg2_in,
-                                            unverified_override=gate.unverified_pilot_override,
-                                            override_reasons=gate.unverified_override_reasons,
-                                            capped=is_leg2_capped,
-                                        )
-                                        if leg1_bt_op_id and leg1_bt_ticket_id:
-                                            self._safe_ledger(
-                                                "record_arb_complete",
-                                                {
-                                                    "audit_attempt_id": attempt_id,
-                                                    "leg1_op_id": leg1_bt_op_id,
-                                                    "leg1_bt_ticket_id": leg1_bt_ticket_id,
-                                                    "leg1_ticket_id": leg1_ticket_id,
-                                                    "leg1_stake_cents": leg1_acc_cents,
-                                                    "leg1_odds": leg1_acc_odds,
-                                                    "leg2_fill": leg2_fill_dict,
-                                                    "guaranteed_net_profit_cents": int(guaranteed_net_cents or 0),
-                                                    "worst_payout_cents": int((guaranteed_net_cents or 0) + leg1_acc_cents + leg2_acc_cents),
-                                                    "roi_pct_str": roi2_str,
-                                                    "unverified_pilot_override": gate.unverified_pilot_override,
-                                                    "daily_count": today_cnt,
-                                                    "daily_limit": PILOT_HARD_DAILY_LIMIT,
-                                                },
+                                if out_b2.external_submit_allowed:
+                                    # ----------------------------------------------------------
+                                    # STEP 4: Single Submit Leg 2 (NikeSK) — ZERO BLIND RETRIES
+                                    # ----------------------------------------------------------
+                                    s2_sub = int(out_b2.details["stake_cents"])
+                                    odds2_sub = coerce_exact_odds(out_b2.details["price"], "leg2_price")
+                                    leg2_submitted_at = clock_now
+                                    intent2_id = str(out_b2.details.get("intent_id") or f"{execution_id}:LEG2")
+                                    armed2 = f"armed:{attempt_id}:LEG2:{secrets.token_hex(8)}"
+                                    l2_submit_mono_t0 = time.monotonic()
+                                    if wf_live_submit is not None:
+                                        wf_live_submit["leg2_submit_started_at"] = _wf_now()
+                                        if l1_confirmed_mono is not None:
+                                            wf_live_submit["leg1_to_leg2_gap_ms"] = round(
+                                                max(0.0, (l2_submit_mono_t0 - l1_confirmed_mono) * 1000.0), 2
                                             )
-                                        self._safe_notify(
-                                            "notify_leg2_complete",
-                                            match_name,
-                                            leg1_ticket_id,
-                                            leg2_ticket_id,
-                                            int(guaranteed_net_cents or 0),
-                                            today_cnt,
-                                            PILOT_HARD_DAILY_LIMIT,
-                                            leg1_stake_cents=leg1_acc_cents,
-                                            leg2_stake_cents=leg2_acc_cents,
-                                            leg1_odds=leg1_acc_odds,
-                                            leg2_odds=leg2_acc_odds,
-                                            market=opportunity.market,
-                                            roi_pct_str=roi2_str,
-                                            unverified_pilot_override=gate.unverified_pilot_override,
-                                            diagnostic_identity_override=gate.diagnostic_identity_override,
-                                            unverified_override_reasons=gate.unverified_override_reasons,
-                                            audit_attempt_id=attempt_id,
-                                        )
-                                        return self._finish(
+                                    sub2: PilotSubmitResult = nike.submit_leg(
+                                        PilotSubmitRequest(
                                             attempt_id=attempt_id,
                                             execution_id=execution_id,
-                                            run_mode=run_mode,
-                                            status=final_status,
-                                            sm=sm,
-                                            allowed=True,
-                                            gate=gate,
-                                            counts_for_daily=True,
-                                            finished_ts=clock_now,
-                                            write_summary=_write_final_summary,
-                                            leg1_ticket_id=leg1_ticket_id,
-                                            leg2_ticket_id=leg2_ticket_id,
-                                            leg1_acc_cents=leg1_acc_cents,
-                                            leg2_acc_cents=leg2_acc_cents,
-                                            leg1_acc_odds=leg1_acc_odds,
-                                            leg2_acc_odds=leg2_acc_odds,
-                                            guaranteed_net_cents=guaranteed_net_cents,
-                                            storno_triggered=False,
-                                            storno_confirmed=False,
-                                            anomaly=PilotAnomalyCode.NONE,
-                                            halt_triggered=False,
-                                            reason=final_reason,
-                                            audit_dir=str(audit.attempt_dir),
+                                            intent_id=intent2_id,
+                                            command_id=next_cmd("submit_leg2"),
+                                            leg_role=LegRole.LEG2,
+                                            bookmaker=PILOT_LEG2_BOOKMAKER,
+                                            stake_cents=s2_sub,
+                                            expected_odds=odds2_sub,
+                                            min_acceptable_odds=odds2_sub,
+                                            submitted_at=leg2_submitted_at,
+                                            prepare_token=prep2.prepare_token,
+                                            armed_token=armed2,
+                                            match_url=leg2_in.match_url,
+                                            match_name=match_name,
+                                            market=opportunity.market,
+                                            selection=leg2_in.selection_name or leg2_in.outcome,
+                                            outcome=leg2_in.outcome,
+                                            fixture=leg2_in.fixture,
+                                            market_id=leg2_in.market_id,
+                                            selection_id=leg2_in.selection_id,
+                                        ),
+                                        dry_run=False,
+                                        audit=audit,
+                                    )
+                                    l2_done_mono = time.monotonic()
+                                    if wf_live_submit is not None:
+                                        wf_live_submit["leg2_submit_ms"] = round(
+                                            max(0.0, (l2_done_mono - l2_submit_mono_t0) * 1000.0), 2
                                         )
-                                    else:
-                                        # Partial/unhedged Leg 2: stop first, then record actual spend.
-                                        final_anomaly = PilotAnomalyCode.LEG2_UNHEDGED_PARTIAL
-                                        final_reason = str(sm.runtime.get("terminal_reason") or "leg2_partial_or_negative_worst_net")
-                                        _stop_before_io()
-                                        rem_s = _remaining_storno_sec(
-                                            leg1_acc_at,
-                                            clock_now,
-                                            event_start_at=ev_start_l1,
-                                            ticket_deadline_at=leg1_ticket_deadline_at,
-                                        )
-                                        bt_unhedged2: Any = None
-                                        if leg1_bt_op_id:
-                                            unhedged_payload = _build_leg_fill_payload(
+                                        if sub2.status in (PilotSubmitStatus.ACCEPTED, PilotSubmitStatus.CAPPED) and sub2.ticket_id:
+                                            wf_live_submit["leg2_confirmed_at"] = _wf_now()
+                                    clock_now = max(clock_now, sub2.observed_at)
+                                    has_l2_fill = bool(
+                                        sub2.ticket_id and sub2.accepted_cents and sub2.accepted_odds and sub2.accepted_at is not None
+                                    )
+                                    if sub2.status in (PilotSubmitStatus.ACCEPTED, PilotSubmitStatus.CAPPED) and has_l2_fill:
+                                        leg2_ticket_id = str(sub2.ticket_id)
+                                        leg2_acc_cents = int(sub2.accepted_cents)
+                                        leg2_acc_odds = sub2.accepted_odds
+                                        # Guard against slight bookmaker clock skew behind local submitted_at
+                                        leg2_acc_at = max(float(sub2.accepted_at), float(leg2_submitted_at))
+                                        clock_now = max(clock_now, leg2_acc_at)
+                                        is_leg2_capped = (sub2.status == PilotSubmitStatus.CAPPED) or (leg2_acc_cents < s2_sub)
+                                        leg2_outcome_label = "CAPPED" if is_leg2_capped else "ACCEPTED"
+
+                                        if leg2_acc_cents > s2_sub:
+                                            sm.mark_leg2_uncertain(
+                                                next_cmd("unc_leg2_over"),
+                                                clock_now,
+                                                reason=f"leg2_accepted_exceeds_planned:{leg2_acc_cents}>{s2_sub}",
+                                            )
+                                            sm.reconcile_leg2(
+                                                next_cmd("man_leg2_over"),
+                                                clock_now,
+                                                outcome="manual",
+                                                reason=f"leg2_accepted_exceeds_planned:{leg2_acc_cents}>{s2_sub}",
+                                            )
+                                            guaranteed_net_cents = None
+                                        else:
+                                            sm.confirm_leg2(
+                                                next_cmd("confirm_leg2"),
+                                                clock_now,
+                                                ticket_id=leg2_ticket_id,
+                                                accepted_cents=leg2_acc_cents,
+                                                accepted_odds=leg2_acc_odds,
+                                                accepted_at=leg2_acc_at,
+                                            )
+                                            guaranteed_net_cents = sm.runtime.get("final_worst_net_cents")
+                                        if sm.state == ExecutionState.HEDGED:
+                                            # COMPLETE 2-LEG ARB!
+                                            counts_for_daily = True
+                                            final_status = PilotAttemptStatus.HEDGED
+                                            final_reason = "hedged"
+                                            today_cnt = self.store.get_today_live_count(now_ts=now)
+                                            roi2_dec = actual_roi_pct(leg1_acc_cents, leg1_acc_odds, leg2_acc_cents, leg2_acc_odds)
+                                            roi2_str = f"{roi2_dec:.2f}" if roi2_dec is not None else None
+                                            leg2_fill_dict = _build_leg_fill_payload(
                                                 attempt_id=attempt_id,
                                                 bookmaker=PILOT_LEG2_BOOKMAKER,
                                                 ticket_id=leg2_ticket_id,
@@ -3954,10 +4337,206 @@ class PilotEngine:
                                                 override_reasons=gate.unverified_override_reasons,
                                                 capped=is_leg2_capped,
                                             )
-                                            unhedged_payload["leg1_op_id"] = leg1_bt_op_id
-                                            unhedged_payload["reason"] = final_reason
-                                            unhedged_payload["storno_deadline_at"] = leg1_ticket_deadline_at
-                                            bt_unhedged2 = self._safe_ledger("record_leg2_unhedged", unhedged_payload)
+                                            if leg1_bt_op_id and leg1_bt_ticket_id:
+                                                self._safe_ledger(
+                                                    "record_arb_complete",
+                                                    {
+                                                        "audit_attempt_id": attempt_id,
+                                                        "leg1_op_id": leg1_bt_op_id,
+                                                        "leg1_bt_ticket_id": leg1_bt_ticket_id,
+                                                        "leg1_ticket_id": leg1_ticket_id,
+                                                        "leg1_stake_cents": leg1_acc_cents,
+                                                        "leg1_odds": leg1_acc_odds,
+                                                        "leg2_fill": leg2_fill_dict,
+                                                        "guaranteed_net_profit_cents": int(guaranteed_net_cents or 0),
+                                                        "worst_payout_cents": int((guaranteed_net_cents or 0) + leg1_acc_cents + leg2_acc_cents),
+                                                        "roi_pct_str": roi2_str,
+                                                        "unverified_pilot_override": gate.unverified_pilot_override,
+                                                        "daily_count": today_cnt,
+                                                        "daily_limit": PILOT_HARD_DAILY_LIMIT,
+                                                    },
+                                                )
+                                            self._safe_notify(
+                                                "notify_leg2_complete",
+                                                match_name,
+                                                leg1_ticket_id,
+                                                leg2_ticket_id,
+                                                int(guaranteed_net_cents or 0),
+                                                today_cnt,
+                                                PILOT_HARD_DAILY_LIMIT,
+                                                leg1_stake_cents=leg1_acc_cents,
+                                                leg2_stake_cents=leg2_acc_cents,
+                                                leg1_odds=leg1_acc_odds,
+                                                leg2_odds=leg2_acc_odds,
+                                                market=opportunity.market,
+                                                roi_pct_str=roi2_str,
+                                                unverified_pilot_override=gate.unverified_pilot_override,
+                                                diagnostic_identity_override=gate.diagnostic_identity_override,
+                                                unverified_override_reasons=gate.unverified_override_reasons,
+                                                audit_attempt_id=attempt_id,
+                                            )
+                                            return self._finish(
+                                                attempt_id=attempt_id,
+                                                execution_id=execution_id,
+                                                run_mode=run_mode,
+                                                status=final_status,
+                                                sm=sm,
+                                                allowed=True,
+                                                gate=gate,
+                                                counts_for_daily=True,
+                                                finished_ts=clock_now,
+                                                write_summary=_write_final_summary,
+                                                leg1_ticket_id=leg1_ticket_id,
+                                                leg2_ticket_id=leg2_ticket_id,
+                                                leg1_acc_cents=leg1_acc_cents,
+                                                leg2_acc_cents=leg2_acc_cents,
+                                                leg1_acc_odds=leg1_acc_odds,
+                                                leg2_acc_odds=leg2_acc_odds,
+                                                guaranteed_net_cents=guaranteed_net_cents,
+                                                storno_triggered=False,
+                                                storno_confirmed=False,
+                                                anomaly=PilotAnomalyCode.NONE,
+                                                halt_triggered=False,
+                                                reason=final_reason,
+                                                audit_dir=str(audit.attempt_dir),
+                                            )
+                                        else:
+                                            # Partial/unhedged Leg 2: stop first, then record actual spend.
+                                            final_anomaly = PilotAnomalyCode.LEG2_UNHEDGED_PARTIAL
+                                            final_reason = str(sm.runtime.get("terminal_reason") or "leg2_partial_or_negative_worst_net")
+                                            _stop_before_io()
+                                            rem_s = _remaining_storno_sec(
+                                                leg1_acc_at,
+                                                clock_now,
+                                                event_start_at=ev_start_l1,
+                                                ticket_deadline_at=leg1_ticket_deadline_at,
+                                            )
+                                            bt_unhedged2: Any = None
+                                            if leg1_bt_op_id:
+                                                unhedged_payload = _build_leg_fill_payload(
+                                                    attempt_id=attempt_id,
+                                                    bookmaker=PILOT_LEG2_BOOKMAKER,
+                                                    ticket_id=leg2_ticket_id,
+                                                    stake_cents=leg2_acc_cents,
+                                                    odds=leg2_acc_odds,
+                                                    accepted_at=leg2_acc_at,
+                                                    submitted_at=leg2_submitted_at,
+                                                    max_ts=self._now(),
+                                                    opp=opportunity,
+                                                    leg=leg2_in,
+                                                    unverified_override=gate.unverified_pilot_override,
+                                                    override_reasons=gate.unverified_override_reasons,
+                                                    capped=is_leg2_capped,
+                                                )
+                                                unhedged_payload["leg1_op_id"] = leg1_bt_op_id
+                                                unhedged_payload["reason"] = final_reason
+                                                unhedged_payload["storno_deadline_at"] = leg1_ticket_deadline_at
+                                                bt_unhedged2 = self._safe_ledger("record_leg2_unhedged", unhedged_payload)
+                                            if leg1_bt_op_id and leg1_bt_ticket_id:
+                                                self._safe_ledger(
+                                                    "record_needs_manual",
+                                                    {
+                                                        "audit_attempt_id": attempt_id,
+                                                        "leg1_op_id": leg1_bt_op_id,
+                                                        "leg1_bt_ticket_id": leg1_bt_ticket_id,
+                                                        "leg1_ticket_id": leg1_ticket_id,
+                                                        "bookmaker": PILOT_LEG1_BOOKMAKER,
+                                                        "status": "NEEDS_MANUAL",
+                                                        "reason": final_reason,
+                                                        "effective_us": _sec_to_us(clock_now, max_ts=self._now()),
+                                                        "remaining_storno_sec": int(rem_s) if rem_s is not None else None,
+                                                        "storno_deadline_at": leg1_ticket_deadline_at,
+                                                        "leg2_op_id": _bt_field(bt_unhedged2, "op_id"),
+                                                        "leg2_bt_ticket_id": _bt_field(bt_unhedged2, "ticket_id"),
+                                                        "unverified_pilot_override": gate.unverified_pilot_override,
+                                                    },
+                                                )
+                                            halt_triggered = True
+                                            self._trigger_halt(
+                                                code=final_anomaly,
+                                                reason=final_reason,
+                                                now_ts=clock_now,
+                                                attempt_id=attempt_id,
+                                                bookmaker=PILOT_LEG1_BOOKMAKER,
+                                                ticket_id=leg1_ticket_id,
+                                                secondary_bookmaker=PILOT_LEG2_BOOKMAKER,
+                                                secondary_ticket_id=leg2_ticket_id,
+                                                match=match_name,
+                                                remaining_storno_sec=rem_s,
+                                            )
+                                            return self._finish(
+                                                attempt_id=attempt_id,
+                                                execution_id=execution_id,
+                                                run_mode=run_mode,
+                                                status=PilotAttemptStatus.MANUAL_INTERVENTION_REQUIRED,
+                                                sm=sm,
+                                                allowed=True,
+                                                gate=gate,
+                                                counts_for_daily=True,
+                                                finished_ts=clock_now,
+                                                write_summary=_write_final_summary,
+                                                leg1_ticket_id=leg1_ticket_id,
+                                                leg2_ticket_id=leg2_ticket_id,
+                                                leg1_acc_cents=leg1_acc_cents,
+                                                leg2_acc_cents=leg2_acc_cents,
+                                                leg1_acc_odds=leg1_acc_odds,
+                                                leg2_acc_odds=leg2_acc_odds,
+                                                guaranteed_net_cents=guaranteed_net_cents,
+                                                storno_triggered=False,
+                                                storno_confirmed=False,
+                                                anomaly=final_anomaly,
+                                                halt_triggered=True,
+                                                reason=final_reason,
+                                                audit_dir=str(audit.attempt_dir),
+                                            )
+
+                                    elif sub2.status == PilotSubmitStatus.REJECTED:
+                                        leg2_outcome_label = "REJECTED"
+                                        if sub2.anomaly_code in CRITICAL_HALT_ANOMALIES:
+                                            deferred_halt_anomaly = sub2.anomaly_code
+                                            deferred_halt_reason = sub2.reason or sub2.anomaly_code.value
+                                            deferred_halt_bm = PILOT_LEG2_BOOKMAKER
+                                        sm.reject_leg2(next_cmd("reject_leg2"), clock_now, reason=sub2.reason or "leg2_rejected")
+                                    else:
+                                        # Leg 2 UNCERTAIN -> ZERO retries, DO NOT storno Leg 1 blindly (Leg 2 may have landed!), IMMEDIATE STOP LATCH!
+                                        leg2_outcome_label = "UNCERTAIN"
+                                        final_anomaly = (
+                                            sub2.anomaly_code if sub2.anomaly_code != PilotAnomalyCode.NONE else PilotAnomalyCode.UNCERTAIN
+                                        )
+                                        final_reason = sub2.reason or "leg2_submit_uncertain"
+                                        _stop_before_io()
+                                        sm.mark_leg2_uncertain(next_cmd("uncertain_leg2"), clock_now, reason=final_reason)
+                                        sm.reconcile_leg2(next_cmd("escalate_leg2_unc"), clock_now, outcome="manual", reason=final_reason)
+                                        rem_s = _remaining_storno_sec(
+                                            leg1_acc_at,
+                                            clock_now,
+                                            event_start_at=ev_start_l1,
+                                            ticket_deadline_at=leg1_ticket_deadline_at,
+                                        )
+                                        bt_unc2 = self._safe_ledger(
+                                            "record_submit_uncertain",
+                                            {
+                                                "audit_attempt_id": attempt_id,
+                                                "bookmaker": PILOT_LEG2_BOOKMAKER,
+                                                "phase": "LEG2",
+                                                "stake_cents": s2_sub,
+                                                "effective_us": _sec_to_us(clock_now, max_ts=self._now()),
+                                                "submitted_us": _sec_to_us(leg2_submitted_at, max_ts=self._now()),
+                                                "reason": final_reason,
+                                                "sport": opportunity.sport or "other",
+                                                "home": opportunity.home or leg2_in.home or "Home",
+                                                "away": opportunity.away or leg2_in.away or "Away",
+                                                "canonical_market": opportunity.market or "unknown",
+                                                "outcome": leg2_in.outcome,
+                                                "description": leg2_in.selection_name or leg2_in.outcome,
+                                                "leg1_op_id": leg1_bt_op_id,
+                                                "unverified_pilot_override": gate.unverified_pilot_override,
+                                                "fixture": leg2_in.fixture,
+                                                "market_id": leg2_in.market_id,
+                                                "selection_id": leg2_in.selection_id,
+                                                "observed_ticket_id": sub2.ticket_id,
+                                            },
+                                        )
                                         if leg1_bt_op_id and leg1_bt_ticket_id:
                                             self._safe_ledger(
                                                 "record_needs_manual",
@@ -3972,8 +4551,8 @@ class PilotEngine:
                                                     "effective_us": _sec_to_us(clock_now, max_ts=self._now()),
                                                     "remaining_storno_sec": int(rem_s) if rem_s is not None else None,
                                                     "storno_deadline_at": leg1_ticket_deadline_at,
-                                                    "leg2_op_id": _bt_field(bt_unhedged2, "op_id"),
-                                                    "leg2_bt_ticket_id": _bt_field(bt_unhedged2, "ticket_id"),
+                                                    "leg2_op_id": _bt_field(bt_unc2, "op_id"),
+                                                    "leg2_bt_ticket_id": _bt_field(bt_unc2, "ticket_id"),
                                                     "unverified_pilot_override": gate.unverified_pilot_override,
                                                 },
                                             )
@@ -3986,7 +4565,8 @@ class PilotEngine:
                                             bookmaker=PILOT_LEG1_BOOKMAKER,
                                             ticket_id=leg1_ticket_id,
                                             secondary_bookmaker=PILOT_LEG2_BOOKMAKER,
-                                            secondary_ticket_id=leg2_ticket_id,
+                                            secondary_ticket_id=sub2.ticket_id,
+                                            session_drop_bookmaker=PILOT_LEG2_BOOKMAKER,
                                             match=match_name,
                                             remaining_storno_sec=rem_s,
                                         )
@@ -4002,12 +4582,12 @@ class PilotEngine:
                                             finished_ts=clock_now,
                                             write_summary=_write_final_summary,
                                             leg1_ticket_id=leg1_ticket_id,
-                                            leg2_ticket_id=leg2_ticket_id,
+                                            leg2_ticket_id=sub2.ticket_id,
                                             leg1_acc_cents=leg1_acc_cents,
-                                            leg2_acc_cents=leg2_acc_cents,
+                                            leg2_acc_cents=None,
                                             leg1_acc_odds=leg1_acc_odds,
-                                            leg2_acc_odds=leg2_acc_odds,
-                                            guaranteed_net_cents=guaranteed_net_cents,
+                                            leg2_acc_odds=None,
+                                            guaranteed_net_cents=None,
                                             storno_triggered=False,
                                             storno_confirmed=False,
                                             anomaly=final_anomaly,
@@ -4015,114 +4595,8 @@ class PilotEngine:
                                             reason=final_reason,
                                             audit_dir=str(audit.attempt_dir),
                                         )
-
-                                elif sub2.status == PilotSubmitStatus.REJECTED:
-                                    leg2_outcome_label = "REJECTED"
-                                    if sub2.anomaly_code in CRITICAL_HALT_ANOMALIES:
-                                        deferred_halt_anomaly = sub2.anomaly_code
-                                        deferred_halt_reason = sub2.reason or sub2.anomaly_code.value
-                                        deferred_halt_bm = PILOT_LEG2_BOOKMAKER
-                                    sm.reject_leg2(next_cmd("reject_leg2"), clock_now, reason=sub2.reason or "leg2_rejected")
                                 else:
-                                    # Leg 2 UNCERTAIN -> ZERO retries, DO NOT storno Leg 1 blindly (Leg 2 may have landed!), IMMEDIATE STOP LATCH!
-                                    leg2_outcome_label = "UNCERTAIN"
-                                    final_anomaly = (
-                                        sub2.anomaly_code if sub2.anomaly_code != PilotAnomalyCode.NONE else PilotAnomalyCode.UNCERTAIN
-                                    )
-                                    final_reason = sub2.reason or "leg2_submit_uncertain"
-                                    _stop_before_io()
-                                    sm.mark_leg2_uncertain(next_cmd("uncertain_leg2"), clock_now, reason=final_reason)
-                                    sm.reconcile_leg2(next_cmd("escalate_leg2_unc"), clock_now, outcome="manual", reason=final_reason)
-                                    rem_s = _remaining_storno_sec(
-                                        leg1_acc_at,
-                                        clock_now,
-                                        event_start_at=ev_start_l1,
-                                        ticket_deadline_at=leg1_ticket_deadline_at,
-                                    )
-                                    bt_unc2 = self._safe_ledger(
-                                        "record_submit_uncertain",
-                                        {
-                                            "audit_attempt_id": attempt_id,
-                                            "bookmaker": PILOT_LEG2_BOOKMAKER,
-                                            "phase": "LEG2",
-                                            "stake_cents": s2_sub,
-                                            "effective_us": _sec_to_us(clock_now, max_ts=self._now()),
-                                            "submitted_us": _sec_to_us(leg2_submitted_at, max_ts=self._now()),
-                                            "reason": final_reason,
-                                            "sport": opportunity.sport or "other",
-                                            "home": opportunity.home or leg2_in.home or "Home",
-                                            "away": opportunity.away or leg2_in.away or "Away",
-                                            "canonical_market": opportunity.market or "unknown",
-                                            "outcome": leg2_in.outcome,
-                                            "description": leg2_in.selection_name or leg2_in.outcome,
-                                            "leg1_op_id": leg1_bt_op_id,
-                                            "unverified_pilot_override": gate.unverified_pilot_override,
-                                            "fixture": leg2_in.fixture,
-                                            "market_id": leg2_in.market_id,
-                                            "selection_id": leg2_in.selection_id,
-                                            "observed_ticket_id": sub2.ticket_id,
-                                        },
-                                    )
-                                    if leg1_bt_op_id and leg1_bt_ticket_id:
-                                        self._safe_ledger(
-                                            "record_needs_manual",
-                                            {
-                                                "audit_attempt_id": attempt_id,
-                                                "leg1_op_id": leg1_bt_op_id,
-                                                "leg1_bt_ticket_id": leg1_bt_ticket_id,
-                                                "leg1_ticket_id": leg1_ticket_id,
-                                                "bookmaker": PILOT_LEG1_BOOKMAKER,
-                                                "status": "NEEDS_MANUAL",
-                                                "reason": final_reason,
-                                                "effective_us": _sec_to_us(clock_now, max_ts=self._now()),
-                                                "remaining_storno_sec": int(rem_s) if rem_s is not None else None,
-                                                "storno_deadline_at": leg1_ticket_deadline_at,
-                                                "leg2_op_id": _bt_field(bt_unc2, "op_id"),
-                                                "leg2_bt_ticket_id": _bt_field(bt_unc2, "ticket_id"),
-                                                "unverified_pilot_override": gate.unverified_pilot_override,
-                                            },
-                                        )
-                                    halt_triggered = True
-                                    self._trigger_halt(
-                                        code=final_anomaly,
-                                        reason=final_reason,
-                                        now_ts=clock_now,
-                                        attempt_id=attempt_id,
-                                        bookmaker=PILOT_LEG1_BOOKMAKER,
-                                        ticket_id=leg1_ticket_id,
-                                        secondary_bookmaker=PILOT_LEG2_BOOKMAKER,
-                                        secondary_ticket_id=sub2.ticket_id,
-                                        session_drop_bookmaker=PILOT_LEG2_BOOKMAKER,
-                                        match=match_name,
-                                        remaining_storno_sec=rem_s,
-                                    )
-                                    return self._finish(
-                                        attempt_id=attempt_id,
-                                        execution_id=execution_id,
-                                        run_mode=run_mode,
-                                        status=PilotAttemptStatus.MANUAL_INTERVENTION_REQUIRED,
-                                        sm=sm,
-                                        allowed=True,
-                                        gate=gate,
-                                        counts_for_daily=True,
-                                        finished_ts=clock_now,
-                                        write_summary=_write_final_summary,
-                                        leg1_ticket_id=leg1_ticket_id,
-                                        leg2_ticket_id=sub2.ticket_id,
-                                        leg1_acc_cents=leg1_acc_cents,
-                                        leg2_acc_cents=None,
-                                        leg1_acc_odds=leg1_acc_odds,
-                                        leg2_acc_odds=None,
-                                        guaranteed_net_cents=None,
-                                        storno_triggered=False,
-                                        storno_confirmed=False,
-                                        anomaly=final_anomaly,
-                                        halt_triggered=True,
-                                        reason=final_reason,
-                                        audit_dir=str(audit.attempt_dir),
-                                    )
-                            else:
-                                leg2_outcome_label = "RECALC_REJECTED"
+                                    leg2_outcome_label = "RECALC_REJECTED"
 
             # ------------------------------------------------------------------
             # STEP 5: Online Storno on Leg 1 (FortunaSK) + Dual-Proof Verification
@@ -4807,6 +5281,17 @@ class PilotEngine:
             tot_cents = leg1_acc_cents + leg2_acc_cents
         elif leg1_acc_cents is not None:
             tot_cents = leg1_acc_cents
+        wf_builder = getattr(write_summary, "build_waterfall", None)
+        wf_payload = wf_builder(finished_ts) if callable(wf_builder) else None
+        meta_out: dict[str, Any] = {
+            "unverified_pilot_override": gate.unverified_pilot_override,
+            "unverified_override_reasons": list(gate.unverified_override_reasons),
+            "diagnostic_identity_override": gate.diagnostic_identity_override,
+            "storno_triggered": storno_triggered,
+            "storno_confirmed": storno_confirmed,
+        }
+        if wf_payload is not None:
+            meta_out["latency_waterfall"] = wf_payload
         self.store.finalize_attempt(
             attempt_id,
             status=status,
@@ -4822,13 +5307,7 @@ class PilotEngine:
             anomaly_code=anomaly,
             halt_triggered=halt_triggered,
             reason=reason,
-            meta={
-                "unverified_pilot_override": gate.unverified_pilot_override,
-                "unverified_override_reasons": list(gate.unverified_override_reasons),
-                "diagnostic_identity_override": gate.diagnostic_identity_override,
-                "storno_triggered": storno_triggered,
-                "storno_confirmed": storno_confirmed,
-            },
+            meta=meta_out,
         )
         try:
             write_summary(
@@ -4845,6 +5324,7 @@ class PilotEngine:
                 guar_net_c=guaranteed_net_cents,
                 st_trig=storno_triggered,
                 st_conf=storno_confirmed,
+                latency_waterfall=wf_payload,
             )
         except Exception as audit_exc:  # noqa: BLE001 — disk-full/IO error must NEVER leave attempt unfinalized!
             log.warning("Audit write_summary failed during _finish: %s", type(audit_exc).__name__)
@@ -4872,6 +5352,7 @@ class PilotEngine:
             halt_triggered=halt_triggered,
             reason=reason,
             audit_dir=audit_dir,
+            latency_waterfall=wf_payload,
         )
 
 

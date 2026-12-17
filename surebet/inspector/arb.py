@@ -2090,7 +2090,9 @@ class ArbSearch:
                 if lane is None or not self.running:
                     return
                 opps = list(lane.view(self.running, history_ctx={}))
-            disp.notify_opportunities(opps)
+            dispatched_at = float(self._clock())
+            stamped = [{**o, "pilot_dispatched_at": dispatched_at} if isinstance(o, dict) else o for o in opps]
+            disp.notify_opportunities(stamped)
         except Exception as exc:  # noqa: BLE001
             log.debug("Pilot dispatcher notify zlyhal: %s", type(exc).__name__)
 
@@ -3186,10 +3188,16 @@ class ArbSearch:
                     "capabilities": None,
                     "limitations": ["fixture_unavailable"],
                 }
+            leg_obs_at = (
+                getattr(s, "confirmed_at", None)
+                or getattr(m, "confirmed_at", None)
+                or leg.updated
+            )
             legs.append({"outcome": leg.outcome, "bookmaker": leg.bookmaker, "family": family.get(leg.bookmaker),
                          "price": leg.price, "stake": leg.stake,
                          "link": dl["event_url"] if leg.bookmaker == "Tipos" and not live else leg.link,
                          "updated": leg.updated,
+                         "observed_at": leg_obs_at,
                          "event_link": dl["event_url"] if leg.bookmaker == "Tipos" and not live else (fx.url if fx else None),
                          "deep_link": dl, "hud_event_url": target,
                          **fields,

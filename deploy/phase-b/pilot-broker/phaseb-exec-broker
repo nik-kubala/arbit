@@ -24,6 +24,7 @@ Hard financial & safety guarantees:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal, InvalidOperation
 import errno
 import fcntl
@@ -42,19 +43,27 @@ import stat
 import struct
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 from typing import Any, Callable, Mapping
 
 ALLOWED_BOOKMAKERS: frozenset[str] = frozenset(("FortunaSK", "NikeSK"))
+WARM_BOOKMAKER_ORDER: tuple[str, ...] = ("FortunaSK", "NikeSK")
 ALLOWED_OPS: frozenset[str] = frozenset(
     (
         "health",
+        "warm_status",
+        "warm_sync",
+        "warm_teardown",
         "start_attempt",
         "record_step",
         "finish_attempt",
         "check_session_health",
         "prepare_leg",
+        "prepare_parallel",
+        "recheck_prepared_leg",
+        "clear_betslips_and_park",
         "submit_leg",
         "cancel_leg_online",
         "query_ticket_status",
@@ -77,6 +86,8 @@ DEFAULT_WRITE_DEADLINE_SEC: float = 10.0
 DEFAULT_ATTEMPT_IDLE_SEC: float = 150.0
 HARD_MIN_MEM_GIB: int = 11
 HARD_MAX_CPU_PSI_AVG10: float = 35.0
+WARM_MAX_CPU_PSI_AVG10: float = 32.0
+DEFAULT_WARM_STAGGER_SEC: float = 4.0
 
 _ATTEMPT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{1,127}$")
 _PSI_AVG10_RE = re.compile(r"^avg10=([0-9]+(?:\.[0-9]+)?)$")
@@ -287,8 +298,147 @@ def _load_proxy_route_fail_closed(proxy_config: str, bookmaker: str) -> dict[str
     return mod._load_and_verify_proxy_route(proxy_config, bookmaker)
 
 
-class _SingleBrowserSessionManager:
-    """Manages strictly ONE active Chromium browser at a time (serial FortunaSK / NikeSK)."""
+def _read_process_tree_rss_mib(root_pid: int | None) -> float | None:
+    """Measure combined VmRSS (MiB) of a Chromium process group on Linux (``None`` if unavailable)."""
+    if root_pid is None or root_pid <= 0 or not os.path.isdir("/proc"):
+        return None
+    total_kb = 0
+    found = False
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return None
+    for name in entries:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        matched = pid == root_pid
+        if not matched:
+            try:
+                stat_raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+                rparen = stat_raw.rfind(")")
+                if rparen > 0:
+                    fields = stat_raw[rparen + 2 :].split()
+                    # fields[1] = ppid, fields[2] = pgrp (Chromium launched with start_new_session=True)
+                    if len(fields) >= 3 and (int(fields[1]) == root_pid or int(fields[2]) == root_pid):
+                        matched = True
+            except (OSError, ValueError):
+                continue
+        if not matched:
+            continue
+        try:
+            status_raw = Path(f"/proc/{pid}/status").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for line in status_raw.splitlines():
+            if line.startswith("VmRSS:"):
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    total_kb += int(parts[1])
+                    found = True
+                break
+    return round(total_kb / 1024.0, 1) if found else None
+
+
+def _clear_betslip_dom(bookmaker: str, drv: Any, adapter: Any = None, *, audit: Any = None) -> bool:
+    """Safely clear any betslip legs without EVER clicking a Submit button."""
+    if adapter is not None:
+        clear_fn = getattr(adapter, "clear_betslip", None)
+        if callable(clear_fn):
+            try:
+                if clear_fn(audit=audit):
+                    return True
+            except Exception:
+                pass
+    if drv is None:
+        return False
+    try:
+        if bookmaker == "FortunaSK":
+            sels = (
+                '[data-test="betslip-leg-remove-button"]',
+                'button[data-test="betslip-clear-open-button"]',
+                '[data-test="betslip-leg-remove"]',
+            )
+        else:
+            sels = (
+                '[data-atid="te-pick-close-button"]',
+                '[data-atid="te-clear-button"]',
+                '[data-atid="ts-pick-remove"]',
+                '[data-atid="te-clear-slip"]',
+            )
+        for sel in sels:
+            for btn in drv.query_all(sel):
+                if btn.is_visible():
+                    btn.click()
+                    time.sleep(0.25)
+                    if bookmaker == "FortunaSK" and "clear-open" in sel:
+                        for cbtn in drv.query_all(
+                            '[data-test="betslip-clear-confirm-button"], [data-test*="clear-confirm"]'
+                        ):
+                            if cbtn.is_visible():
+                                cbtn.click()
+                                time.sleep(0.2)
+                                break
+                    return True
+    except Exception:
+        pass
+    return False
+
+
+class _ManagedBrowserSlot:
+    """Independent managed browser slot for one bookmaker (``FortunaSK`` or ``NikeSK``)."""
+
+    def __init__(self, bookmaker: str) -> None:
+        self.bookmaker: str = bookmaker
+        self.lock: threading.RLock = threading.RLock()
+        self.state: str = "off"  # off | warming | ready | busy | error
+        self.browser_mode: str = "off"  # warm | off
+        self.parked_url: str | None = None
+        self.rss_mib: float | None = None
+        self.tab_count: int = 0
+        self.warmed_at: float | None = None
+        self.last_used_at: float | None = None
+        self.last_error: str | None = None
+
+        self.profile_path: Path | None = None
+        self.proc: subprocess.Popen[Any] | None = None
+        self.xvfb: subprocess.Popen[Any] | None = None
+        self.xvfb_display_num: int | None = None
+        self.relay_cm: Any = None
+        self.client: Any = None
+        self.driver: Any = None
+        self.adapter: Any = None
+        self.target_id: str | None = None
+        self.custom_close_fn: Callable[[], None] | None = None
+        self.custom_alive_fn: Callable[[], bool] | None = None
+        self.custom_rss_fn: Callable[[], float | None] | None = None
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "state": self.state,
+            "browser_mode": self.browser_mode,
+            "parked_url": self.parked_url,
+            "rss_mib": self.rss_mib,
+            "tab_count": int(self.tab_count),
+            "warmed_at": self.warmed_at,
+            "last_used_at": self.last_used_at,
+            "last_error": self.last_error,
+        }
+
+
+class _WarmBrowserPoolManager:
+    """Manages up to 2 independent pre-warmed Chromium slots (``FortunaSK`` + ``NikeSK``).
+
+    Guarantees:
+    - Staggered CPU-PSI-gated startup (``FortunaSK`` first -> verify PSI < 32.0 & Mem >= 11 GiB
+      -> stagger -> verify PSI/Mem -> ``NikeSK``); NEVER launches both cold browsers simultaneously.
+    - Isolated per-slot fail-closed proxy relay, isolated Xvfb display (passed strictly via child
+      ``env``, never mutating process-global ``os.environ["DISPLAY"]``), isolated CDP port, 1 tab.
+    - Parked on ``about:blank`` after warm-up and after every attempt/keep-alive (~0 idle CPU).
+    - Clean ``SIGINT`` exit (flushing cookies & releasing ``SingletonLock``) +
+      ``clear_saved_session_tabs`` on teardown, halt, off, outside active hours, or broker exit.
+    - Automatic ``cold_fallback`` if a warm browser died before an attempt.
+    """
 
     def __init__(
         self,
@@ -299,7 +449,10 @@ class _SingleBrowserSessionManager:
         cpu_psi_path: str | None = None,
         meminfo_path: str | None = None,
         max_cpu_psi: float = HARD_MAX_CPU_PSI_AVG10,
+        warm_max_cpu_psi: float = WARM_MAX_CPU_PSI_AVG10,
         min_mem_gib: int = HARD_MIN_MEM_GIB,
+        warm_stagger_sec: float = DEFAULT_WARM_STAGGER_SEC,
+        slot_launcher: Callable[..., dict[str, Any]] | None = None,
     ) -> None:
         self._profiles_dir = profiles_dir
         self._proxy_config = proxy_config
@@ -307,95 +460,199 @@ class _SingleBrowserSessionManager:
         self._cpu_psi_path = cpu_psi_path
         self._meminfo_path = meminfo_path
         self._max_cpu_psi = min(float(max_cpu_psi), HARD_MAX_CPU_PSI_AVG10)
+        self._warm_max_cpu_psi = min(float(warm_max_cpu_psi), WARM_MAX_CPU_PSI_AVG10)
         self._min_mem_gib = max(int(min_mem_gib), HARD_MIN_MEM_GIB)
+        self._warm_stagger_sec = max(0.0, float(warm_stagger_sec))
+        self._slot_launcher = slot_launcher
 
-        self._active_bookmaker: str | None = None
-        self._active_profile: Path | None = None
-        self._proc: subprocess.Popen[Any] | None = None
-        self._xvfb: subprocess.Popen[Any] | None = None
-        self._old_disp: str | None = None
-        self._relay_cm: Any = None
-        self._client: Any = None
-        self._driver: Any = None
-        self._adapter: Any = None
-        self._last_prepared: Any = None
-        self._tab_count: int = 0
+        self._pool_lock = threading.RLock()
+        self._claimed_displays: set[int] = set()
+        self._slots: dict[str, _ManagedBrowserSlot] = {
+            bk: _ManagedBrowserSlot(bk) for bk in WARM_BOOKMAKER_ORDER
+        }
+        self._last_active_bookmaker: str | None = None
+
+        self._desired_warm: bool = False
+        self._desired_reason: str = "mode_off"
+        self._warm_gen: int = 0
+        self._warm_cancel_event = threading.Event()
+        self._warm_thread: threading.Thread | None = None
+        self._warming_active: bool = False
+        self._tearing_down: bool = False
+        self._updated_at: float = time.time()
+
+    @property
+    def desired_warm(self) -> bool:
+        with self._pool_lock:
+            return self._desired_warm
 
     @property
     def active_bookmaker(self) -> str | None:
-        return self._active_bookmaker
+        with self._pool_lock:
+            if self._last_active_bookmaker and self._is_slot_alive_locked(self._slots[self._last_active_bookmaker]):
+                return self._last_active_bookmaker
+            for bk in WARM_BOOKMAKER_ORDER:
+                if self._is_slot_alive_locked(self._slots[bk]):
+                    return bk
+            return None
 
     @property
     def tab_count(self) -> int:
-        return self._tab_count
+        with self._pool_lock:
+            for bk in WARM_BOOKMAKER_ORDER:
+                if self._slots[bk].tab_count > 0:
+                    return self._slots[bk].tab_count
+            return 0
 
-    def check_host_guard(self) -> tuple[bool, str, str]:
+    def slot_tab_count(self, bookmaker: str) -> int:
+        slot = self._slots.get(bookmaker)
+        if slot is None:
+            return 0
+        with slot.lock:
+            return int(slot.tab_count)
+
+    def has_active_slot(self, bookmaker: str) -> bool:
+        slot = self._slots.get(bookmaker)
+        if slot is None:
+            return False
+        with slot.lock:
+            return self._is_slot_alive_locked(slot)
+
+    def is_slot_warm_ready(self, bookmaker: str) -> bool:
+        slot = self._slots.get(bookmaker)
+        if slot is None:
+            return False
+        with slot.lock:
+            if not self._refresh_slot_liveness_locked(slot):
+                return False
+            return slot.state in ("ready", "busy") and slot.browser_mode == "warm"
+
+    def check_host_guard(self, *, for_warm: bool = False) -> tuple[bool, str, str]:
         psi = _read_cpu_psi_avg10(self._cpu_psi_path)
-        if psi is not None and psi >= self._max_cpu_psi:
-            return False, "cpu_psi_guard", f"CPU PSI some avg10={psi:.2f} >= ceiling {self._max_cpu_psi:.2f}"
+        limit = self._warm_max_cpu_psi if for_warm else self._max_cpu_psi
+        if psi is not None and psi >= limit:
+            return False, "cpu_psi_guard", f"CPU PSI some avg10={psi:.2f} >= ceiling {limit:.2f}"
         mem = _read_mem_avail_gib(self._meminfo_path)
         if mem is not None and mem < float(self._min_mem_gib):
             return False, "mem_guard", f"MemAvailable={mem:.2f} GiB < required {self._min_mem_gib} GiB"
         return True, "", ""
 
-    def close_browser(self) -> None:
+    def _is_slot_alive_locked(self, slot: _ManagedBrowserSlot) -> bool:
+        if slot.adapter is None:
+            return False
+        if slot.custom_alive_fn is not None:
+            try:
+                return bool(slot.custom_alive_fn())
+            except Exception:
+                return False
+        if slot.proc is not None and slot.proc.poll() is not None:
+            return False
+        return True
+
+    def _measure_slot_rss_locked(self, slot: _ManagedBrowserSlot) -> float | None:
+        if slot.custom_rss_fn is not None:
+            try:
+                val = slot.custom_rss_fn()
+                return round(float(val), 1) if val is not None else None
+            except Exception:
+                return None
+        if slot.proc is not None and slot.proc.poll() is None:
+            return _read_process_tree_rss_mib(slot.proc.pid)
+        return slot.rss_mib
+
+    def _refresh_slot_liveness_locked(self, slot: _ManagedBrowserSlot) -> bool:
+        if slot.state in ("off", "warming", "error") and slot.adapter is None:
+            return False
+        if self._is_slot_alive_locked(slot):
+            slot.rss_mib = self._measure_slot_rss_locked(slot)
+            return True
+        # Warm browser died unexpectedly -> clean up dead handles & mark error so cold_fallback fires
+        self._close_slot_locked(slot, mark_error="browser_process_exited")
+        return False
+
+    def _close_slot_locked(self, slot: _ManagedBrowserSlot, *, mark_error: str | None = None) -> None:
         _ensure_repo_on_syspath()
         from surebet.execution.adapters.driver import clear_saved_session_tabs
 
-        prof = self._active_profile
-        self._last_prepared = None
-        self._adapter = None
-        self._driver = None
-        self._active_bookmaker = None
-        self._active_profile = None
-        self._tab_count = 0
+        prof = slot.profile_path
+        custom_close = slot.custom_close_fn
+        client = slot.client
+        proc = slot.proc
+        relay_cm = slot.relay_cm
+        xvfb = slot.xvfb
+        disp_num = slot.xvfb_display_num
 
-        if self._client is not None:
+        slot.adapter = None
+        slot.driver = None
+        slot.client = None
+        slot.proc = None
+        slot.relay_cm = None
+        slot.xvfb = None
+        slot.xvfb_display_num = None
+        slot.profile_path = None
+        slot.target_id = None
+        slot.custom_close_fn = None
+        slot.custom_alive_fn = None
+        slot.custom_rss_fn = None
+        slot.tab_count = 0
+        slot.rss_mib = None
+        slot.parked_url = None
+        slot.warmed_at = None
+        slot.browser_mode = "off"
+        if mark_error:
+            slot.state = "error"
+            slot.last_error = _redact(mark_error)[:240]
+        else:
+            slot.state = "off"
+            slot.last_error = None
+
+        if custom_close is not None:
             try:
-                self._client.close()
+                custom_close()
             except Exception:
                 pass
-            self._client = None
 
-        if self._proc is not None and self._proc.poll() is None:
+        if client is not None:
             try:
-                self._proc.send_signal(signal.SIGINT)
-                self._proc.wait(timeout=10.0)
-            except Exception:
-                try:
-                    self._proc.terminate()
-                    self._proc.wait(timeout=4.0)
-                except Exception:
-                    try:
-                        self._proc.kill()
-                        self._proc.wait(timeout=2.0)
-                    except Exception:
-                        pass
-        self._proc = None
-
-        if self._relay_cm is not None:
-            try:
-                self._relay_cm.__exit__(None, None, None)
+                client.close()
             except Exception:
                 pass
-            self._relay_cm = None
 
-        if self._xvfb is not None:
-            if self._old_disp is None:
-                os.environ.pop("DISPLAY", None)
-            else:
-                os.environ["DISPLAY"] = self._old_disp
-            if self._xvfb.poll() is None:
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.send_signal(signal.SIGINT)
+                proc.wait(timeout=10.0)
+            except Exception:
                 try:
-                    self._xvfb.terminate()
-                    self._xvfb.wait(timeout=3.0)
+                    proc.terminate()
+                    proc.wait(timeout=4.0)
                 except Exception:
                     try:
-                        self._xvfb.kill()
-                        self._xvfb.wait(timeout=2.0)
+                        proc.kill()
+                        proc.wait(timeout=2.0)
                     except Exception:
                         pass
-            self._xvfb = None
+
+        if relay_cm is not None:
+            try:
+                relay_cm.__exit__(None, None, None)
+            except Exception:
+                pass
+
+        if xvfb is not None:
+            if xvfb.poll() is None:
+                try:
+                    xvfb.terminate()
+                    xvfb.wait(timeout=3.0)
+                except Exception:
+                    try:
+                        xvfb.kill()
+                        xvfb.wait(timeout=2.0)
+                    except Exception:
+                        pass
+        if disp_num is not None:
+            with self._pool_lock:
+                self._claimed_displays.discard(disp_num)
 
         if prof is not None:
             try:
@@ -403,24 +660,44 @@ class _SingleBrowserSessionManager:
             except Exception:
                 pass
 
-    def ensure_adapter(self, bookmaker: str, *, pilot_guard: Any = None) -> tuple[Any, Any]:
-        """Return ``(adapter, driver)`` for ``bookmaker``, switching browsers serially if needed."""
-        if (
-            self._active_bookmaker == bookmaker
-            and self._adapter is not None
-            and self._proc is not None
-            and self._proc.poll() is None
-        ):
-            if pilot_guard is not None:
-                self._adapter._pilot_guard = pilot_guard
-            return self._adapter, self._driver
+        with self._pool_lock:
+            self._updated_at = time.time()
 
-        # Close any other open bookmaker cleanly BEFORE launching this one (strictly 1 browser at a time!)
-        self.close_browser()
+    def _claim_xvfb_display(self) -> tuple[int | None, str | None]:
+        with self._pool_lock:
+            for num in (96, 97, 98, 95, 94):
+                if num in self._claimed_displays:
+                    continue
+                if os.path.exists(f"/tmp/.X11-unix/X{num}"):
+                    continue
+                self._claimed_displays.add(num)
+                return num, f":{num}"
+        return None, None
 
-        ok_guard, g_code, g_msg = self.check_host_guard()
-        if not ok_guard:
-            raise RuntimeError(f"{g_code}:{g_msg}")
+    def _launch_slot_locked(self, slot: _ManagedBrowserSlot, *, pilot_guard: Any = None) -> tuple[Any, Any]:
+        bookmaker = slot.bookmaker
+        if self._slot_launcher is not None:
+            launched = self._slot_launcher(bookmaker, pilot_guard=pilot_guard)
+            slot.adapter = launched["adapter"]
+            slot.driver = launched.get("driver")
+            slot.proc = launched.get("proc")
+            slot.profile_path = Path(launched["profile_path"]) if launched.get("profile_path") else None
+            slot.tab_count = int(launched.get("tab_count", 1))
+            slot.custom_close_fn = launched.get("close_fn")
+            slot.custom_alive_fn = launched.get("alive_fn")
+            slot.custom_rss_fn = launched.get("rss_fn")
+            slot.rss_mib = (
+                round(float(launched["rss_mib"]), 1)
+                if launched.get("rss_mib") is not None
+                else self._measure_slot_rss_locked(slot)
+            )
+            slot.parked_url = str(launched.get("parked_url", "about:blank"))
+            slot.warmed_at = time.time()
+            slot.browser_mode = "warm"
+            slot.last_error = None
+            if pilot_guard is not None and slot.adapter is not None:
+                slot.adapter._pilot_guard = pilot_guard
+            return slot.adapter, slot.driver
 
         _ensure_repo_on_syspath()
         from surebet.execution.adapters.driver import (
@@ -462,7 +739,9 @@ class _SingleBrowserSessionManager:
                             break
                     else:
                         has_auth = any(el.is_visible() for el in self.query_all('[data-atid="infobox-username"]'))
-                        has_guest = any(el.is_visible() for el in self.query_all('button[data-atid="header-login-button"]'))
+                        has_guest = any(
+                            el.is_visible() for el in self.query_all('button[data-atid="header-login-button"]')
+                        )
                         has_odds = len(self.query_all('a[data-atid="n1-bet-box"]')) > 0
                         if (has_auth and has_odds) or has_guest:
                             break
@@ -471,36 +750,34 @@ class _SingleBrowserSessionManager:
                 return resp
 
         cdp_port = _pick_free_port()
-        self._active_profile = prof
+        slot.profile_path = prof
         try:
+            child_env = dict(os.environ)
             use_headed = bookmaker == "FortunaSK" and sys.platform.startswith("linux")
             if use_headed:
                 xvfb_bin = shutil.which("Xvfb") or ("/usr/bin/Xvfb" if os.path.isfile("/usr/bin/Xvfb") else "")
                 if xvfb_bin:
-                    chosen = None
-                    for num in (96, 97, 98, 95):
-                        if not os.path.exists(f"/tmp/.X11-unix/X{num}"):
-                            chosen = f":{num}"
-                            break
-                    if chosen:
-                        self._old_disp = os.environ.get("DISPLAY")
-                        self._xvfb = subprocess.Popen(
+                    dnum, chosen = self._claim_xvfb_display()
+                    if chosen and dnum is not None:
+                        slot.xvfb_display_num = dnum
+                        slot.xvfb = subprocess.Popen(
                             [xvfb_bin, chosen, "-screen", "0", "1280x920x16", "-nolisten", "tcp"],
                             stdin=subprocess.DEVNULL,
                             stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL,
                             close_fds=True,
                         )
-                        dnum = chosen.lstrip(":")
                         for _ in range(40):
                             if os.path.exists(f"/tmp/.X11-unix/X{dnum}"):
                                 break
                             time.sleep(0.05)
-                        os.environ["DISPLAY"] = chosen
+                        child_env["DISPLAY"] = chosen
 
-            relay_cm = prefill_relay(route["scheme"], route["host"], route["port"], route["username"], route["password"])
+            relay_cm = prefill_relay(
+                route["scheme"], route["host"], route["port"], route["username"], route["password"]
+            )
             rh = relay_cm.__enter__()
-            self._relay_cm = relay_cm
+            slot.relay_cm = relay_cm
 
             cmd = [
                 self._chrome_bin,
@@ -532,39 +809,388 @@ class _SingleBrowserSessionManager:
                 cmd.append("--headless=new")
             cmd.append("about:blank")
 
-            self._proc = subprocess.Popen(
+            slot.proc = subprocess.Popen(
                 cmd,
+                env=child_env,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 start_new_session=True,
                 close_fds=True,
             )
-            ws_url = _wait_cdp_ws(cdp_port, self._proc)
-            self._client = ActiveCdpClient(ws_url, timeout=18.0)
+            ws_url = _wait_cdp_ws(cdp_port, slot.proc)
+            slot.client = ActiveCdpClient(ws_url, timeout=18.0)
             targets = [
                 t
-                for t in (self._client.send("Target.getTargets").get("targetInfos") or ())
+                for t in (slot.client.send("Target.getTargets").get("targetInfos") or ())
                 if isinstance(t, Mapping) and t.get("type") == "page"
             ]
             if targets:
                 target_id = str(targets[0]["targetId"])
             else:
-                target_id = str(self._client.send("Target.createTarget", {"url": "about:blank"})["targetId"])
-            self._tab_count = enforce_single_cdp_tab(self._client, target_id)
+                target_id = str(slot.client.send("Target.createTarget", {"url": "about:blank"})["targetId"])
+            slot.target_id = target_id
+            slot.tab_count = enforce_single_cdp_tab(slot.client, target_id)
             session_id = str(
-                self._client.send("Target.attachToTarget", {"targetId": target_id, "flatten": True})["sessionId"]
+                slot.client.send("Target.attachToTarget", {"targetId": target_id, "flatten": True})["sessionId"]
             )
-            self._driver = _SettlingDriver(self._client, session_id=session_id, bk=bookmaker)
+            slot.driver = _SettlingDriver(slot.client, session_id=session_id, bk=bookmaker)
             if bookmaker == "FortunaSK":
-                self._adapter = FortunaSKAdapter(self._driver, pilot_guard=pilot_guard, poll_interval_s=0.25)
+                slot.adapter = FortunaSKAdapter(slot.driver, pilot_guard=pilot_guard, poll_interval_s=0.25)
             else:
-                self._adapter = NikeSKAdapter(self._driver, pilot_guard=pilot_guard, poll_interval_s=0.25)
-            self._active_bookmaker = bookmaker
-            return self._adapter, self._driver
-        except Exception:
-            self.close_browser()
+                slot.adapter = NikeSKAdapter(slot.driver, pilot_guard=pilot_guard, poll_interval_s=0.25)
+            slot.parked_url = "about:blank"
+            slot.warmed_at = time.time()
+            slot.browser_mode = "warm"
+            slot.last_error = None
+            slot.rss_mib = self._measure_slot_rss_locked(slot)
+            return slot.adapter, slot.driver
+        except Exception as exc:
+            self._close_slot_locked(slot, mark_error=f"{type(exc).__name__}: {exc}")
             raise
+
+    def acquire_slot_adapter(
+        self,
+        bookmaker: str,
+        *,
+        pilot_guard: Any = None,
+    ) -> tuple[Any, Any, str, float]:
+        """Acquire ``(adapter, driver, browser_mode, browser_ready_ms)`` for ``bookmaker``.
+
+        Reuses a live warm slot (``browser_mode="warm"``) or transparently cold-launches a
+        replacement slot (``browser_mode="cold_fallback"``) if the slot was off or crashed.
+        """
+        slot = self._slots[bookmaker]
+        with slot.lock:
+            t0 = time.monotonic()
+            if self._refresh_slot_liveness_locked(slot):
+                if pilot_guard is not None and slot.adapter is not None:
+                    slot.adapter._pilot_guard = pilot_guard
+                slot.state = "busy"
+                slot.last_used_at = time.time()
+                slot.parked_url = None
+                with self._pool_lock:
+                    self._last_active_bookmaker = bookmaker
+                    self._updated_at = time.time()
+                return slot.adapter, slot.driver, "warm", round((time.monotonic() - t0) * 1000.0, 2)
+
+            ok_guard, g_code, g_msg = self.check_host_guard(for_warm=False)
+            if not ok_guard:
+                raise RuntimeError(f"{g_code}:{g_msg}")
+
+            slot.state = "warming"
+            adapter, driver = self._launch_slot_locked(slot, pilot_guard=pilot_guard)
+            slot.state = "busy"
+            slot.last_used_at = time.time()
+            slot.parked_url = None
+            with self._pool_lock:
+                self._last_active_bookmaker = bookmaker
+                self._updated_at = time.time()
+            return adapter, driver, "cold_fallback", round((time.monotonic() - t0) * 1000.0, 2)
+
+    def ensure_adapter(self, bookmaker: str, *, pilot_guard: Any = None) -> tuple[Any, Any]:
+        adapter, driver, _mode, _ms = self.acquire_slot_adapter(bookmaker, pilot_guard=pilot_guard)
+        return adapter, driver
+
+    def park_slot(
+        self,
+        bookmaker: str,
+        *,
+        clear_betslip: bool = False,
+        audit: Any = None,
+    ) -> str | None:
+        slot = self._slots.get(bookmaker)
+        if slot is None:
+            return None
+        with slot.lock:
+            if not self._refresh_slot_liveness_locked(slot):
+                return None
+            if clear_betslip:
+                _clear_betslip_dom(bookmaker, slot.driver, slot.adapter, audit=audit)
+            parked = "about:blank"
+            park_fn = getattr(slot.driver, "park_blank", None)
+            if callable(park_fn):
+                try:
+                    parked = str(park_fn() or "about:blank")
+                except Exception as exc:
+                    self._close_slot_locked(slot, mark_error=f"park_failed:{type(exc).__name__}")
+                    return None
+            if slot.client is not None and slot.target_id:
+                try:
+                    _ensure_repo_on_syspath()
+                    from surebet.execution.adapters.driver import enforce_single_cdp_tab
+
+                    slot.tab_count = enforce_single_cdp_tab(slot.client, slot.target_id)
+                except Exception:
+                    pass
+            slot.parked_url = parked
+            slot.state = "ready"
+            slot.browser_mode = "warm"
+            slot.rss_mib = self._measure_slot_rss_locked(slot)
+            with self._pool_lock:
+                self._updated_at = time.time()
+            return parked
+
+    def park_all_live(self, *, clear_betslip: bool = False, audit: Any = None) -> None:
+        for bk in WARM_BOOKMAKER_ORDER:
+            self.park_slot(bk, clear_betslip=clear_betslip, audit=audit)
+
+    def close_slot(self, bookmaker: str) -> None:
+        slot = self._slots.get(bookmaker)
+        if slot is None:
+            return
+        with slot.lock:
+            self._close_slot_locked(slot)
+
+    def close_browser(self) -> None:
+        for bk in WARM_BOOKMAKER_ORDER:
+            self.close_slot(bk)
+
+    def total_rss_mib(self) -> float | None:
+        vals: list[float] = []
+        for bk in WARM_BOOKMAKER_ORDER:
+            slot = self._slots[bk]
+            with slot.lock:
+                if self._refresh_slot_liveness_locked(slot) and slot.rss_mib is not None:
+                    vals.append(float(slot.rss_mib))
+        if not vals:
+            return None
+        return round(sum(vals), 1)
+
+    def warm_status(self) -> dict[str, Any]:
+        browsers: dict[str, dict[str, Any]] = {}
+        rss_vals: list[float] = []
+        for bk in WARM_BOOKMAKER_ORDER:
+            slot = self._slots[bk]
+            with slot.lock:
+                self._refresh_slot_liveness_locked(slot)
+                snap = slot.snapshot()
+                browsers[bk] = snap
+                if snap["rss_mib"] is not None:
+                    rss_vals.append(float(snap["rss_mib"]))
+
+        with self._pool_lock:
+            desired = self._desired_warm
+            reason = self._desired_reason
+            warming = self._warming_active
+            tearing = self._tearing_down
+            updated_at = self._updated_at
+
+        states = [browsers[bk]["state"] for bk in WARM_BOOKMAKER_ORDER]
+        if tearing:
+            pool_state = "tearing_down"
+        elif not desired:
+            if all(s in ("off", "error") for s in states):
+                pool_state = "off"
+            else:
+                pool_state = "tearing_down"
+        elif warming or any(s == "warming" for s in states):
+            pool_state = "warming"
+        elif all(s in ("ready", "busy") for s in states):
+            pool_state = "ready"
+        else:
+            pool_state = "degraded"
+
+        return {
+            "desired_warm": desired,
+            "reason": reason,
+            "state": pool_state,
+            "browsers": browsers,
+            "total_rss_mib": round(sum(rss_vals), 1) if rss_vals else None,
+            "updated_at": round(float(updated_at), 3),
+        }
+
+    def _run_staggered_warmup(
+        self,
+        gen: int,
+        *,
+        lock_acquire: Callable[[str], bool] | None = None,
+        lock_release: Callable[[], None] | None = None,
+    ) -> None:
+        launched_count = 0
+        try:
+            for bk in WARM_BOOKMAKER_ORDER:
+                with self._pool_lock:
+                    if gen != self._warm_gen or not self._desired_warm or self._warm_cancel_event.is_set():
+                        return
+                slot = self._slots[bk]
+                with slot.lock:
+                    if self._refresh_slot_liveness_locked(slot) and slot.state in ("ready", "busy"):
+                        continue
+
+                if launched_count > 0 and self._warm_stagger_sec > 0.0:
+                    if self._warm_cancel_event.wait(timeout=self._warm_stagger_sec):
+                        return
+                    with self._pool_lock:
+                        if gen != self._warm_gen or not self._desired_warm:
+                            return
+
+                ok_g, g_code, g_msg = self.check_host_guard(for_warm=True)
+                if not ok_g:
+                    with slot.lock:
+                        slot.state = "error"
+                        slot.browser_mode = "off"
+                        slot.last_error = f"{g_code}: {g_msg}"
+                    with self._pool_lock:
+                        self._desired_reason = g_code
+                        self._updated_at = time.time()
+                    return
+
+                got_lock = True
+                if lock_acquire is not None:
+                    got_lock = bool(lock_acquire(f"warm-{bk}"))
+                if not got_lock:
+                    with slot.lock:
+                        slot.state = "error"
+                        slot.browser_mode = "off"
+                        slot.last_error = "single_flight_busy"
+                    with self._pool_lock:
+                        self._updated_at = time.time()
+                    return
+
+                try:
+                    with slot.lock:
+                        if self._warm_cancel_event.is_set():
+                            return
+                        slot.state = "warming"
+                        slot.last_error = None
+                        with self._pool_lock:
+                            self._updated_at = time.time()
+                        self._launch_slot_locked(slot)
+                        # Park on about:blank right after launch so idle CPU stays near zero
+                        park_fn = getattr(slot.driver, "park_blank", None)
+                        if callable(park_fn):
+                            try:
+                                slot.parked_url = str(park_fn() or "about:blank")
+                            except Exception:
+                                slot.parked_url = "about:blank"
+                        else:
+                            slot.parked_url = "about:blank"
+                        slot.state = "ready"
+                        slot.browser_mode = "warm"
+                        slot.rss_mib = self._measure_slot_rss_locked(slot)
+                        launched_count += 1
+                    with self._pool_lock:
+                        self._updated_at = time.time()
+                        cancelled = gen != self._warm_gen or not self._desired_warm or self._warm_cancel_event.is_set()
+                    if cancelled:
+                        self.close_slot(bk)
+                        return
+                except Exception as exc:
+                    with slot.lock:
+                        self._close_slot_locked(slot, mark_error=f"{type(exc).__name__}: {exc}")
+                    return
+                finally:
+                    if lock_release is not None and got_lock:
+                        lock_release()
+        finally:
+            with self._pool_lock:
+                if gen == self._warm_gen:
+                    self._warming_active = False
+                    self._updated_at = time.time()
+
+    def warm_sync(
+        self,
+        desired_warm: bool,
+        *,
+        reason: str = "",
+        blocking: bool = False,
+        lock_acquire: Callable[[str], bool] | None = None,
+        lock_release: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        if not desired_warm:
+            t_wait: threading.Thread | None = None
+            with self._pool_lock:
+                self._warm_gen += 1
+                self._warm_cancel_event.set()
+                self._desired_warm = False
+                self._desired_reason = str(reason or "mode_off")[:120]
+                self._tearing_down = True
+                self._warming_active = False
+                self._updated_at = time.time()
+                t_wait = self._warm_thread
+            if t_wait is not None and t_wait.is_alive() and t_wait is not threading.current_thread():
+                t_wait.join(timeout=12.0)
+            self.close_browser()
+            with self._pool_lock:
+                self._tearing_down = False
+                self._updated_at = time.time()
+            return self.warm_status()
+
+        with self._pool_lock:
+            self._desired_warm = True
+            self._desired_reason = str(reason or "mode_dry_run")[:120]
+            self._updated_at = time.time()
+
+        all_ready = all(self.is_slot_warm_ready(bk) for bk in WARM_BOOKMAKER_ORDER)
+        if all_ready:
+            return self.warm_status()
+
+        with self._pool_lock:
+            if self._warming_active and self._warm_thread is not None and self._warm_thread.is_alive():
+                existing = self._warm_thread
+            else:
+                existing = None
+                self._warm_gen += 1
+                gen = self._warm_gen
+                self._warm_cancel_event.clear()
+                self._warming_active = True
+                self._updated_at = time.time()
+                if not blocking:
+                    t = threading.Thread(
+                        target=self._run_staggered_warmup,
+                        args=(gen,),
+                        kwargs={"lock_acquire": lock_acquire, "lock_release": lock_release},
+                        name=f"exec-warm-sync-{gen}",
+                        daemon=True,
+                    )
+                    self._warm_thread = t
+                    t.start()
+                    return self.warm_status()
+
+        if existing is not None:
+            if blocking and existing is not threading.current_thread():
+                existing.join(timeout=45.0)
+            return self.warm_status()
+
+        self._run_staggered_warmup(gen, lock_acquire=lock_acquire, lock_release=lock_release)
+        return self.warm_status()
+
+    def pause_background_warmup(self) -> None:
+        """Stop any pending background stagger warmup without tearing down already-warm slots."""
+        t_wait: threading.Thread | None = None
+        with self._pool_lock:
+            if not self._warming_active:
+                return
+            self._warm_gen += 1
+            self._warm_cancel_event.set()
+            self._warming_active = False
+            t_wait = self._warm_thread
+        if t_wait is not None and t_wait.is_alive() and t_wait is not threading.current_thread():
+            t_wait.join(timeout=12.0)
+
+    def warm_teardown(self, *, bookmaker: str | None = None, reason: str = "teardown_requested") -> list[str]:
+        if bookmaker is None:
+            self.warm_sync(False, reason=reason, blocking=True)
+            return list(WARM_BOOKMAKER_ORDER)
+
+        t_wait: threading.Thread | None = None
+        with self._pool_lock:
+            self._warm_gen += 1
+            self._warm_cancel_event.set()
+            self._warming_active = False
+            self._desired_reason = str(reason or "teardown")[:120]
+            if any(tok in self._desired_reason.lower() for tok in ("vnc", "login", "logout", "halt", "stop", "off")):
+                self._desired_warm = False
+            self._updated_at = time.time()
+            t_wait = self._warm_thread
+        if t_wait is not None and t_wait.is_alive() and t_wait is not threading.current_thread():
+            t_wait.join(timeout=12.0)
+        self.close_slot(bookmaker)
+        return [bookmaker]
+
+
+_SingleBrowserSessionManager = _WarmBrowserPoolManager
 
 
 def _dec_or_none(val: Any) -> Decimal | None:
@@ -656,7 +1282,13 @@ def _serialize_dual_proof(res: Any) -> dict[str, Any] | None:
     }
 
 
-def _serialize_prepare_result(res: Any, *, tab_count: int = 1) -> dict[str, Any]:
+def _serialize_prepare_result(
+    res: Any,
+    *,
+    tab_count: int = 1,
+    browser_mode: str | None = None,
+    browser_ready_ms: float | None = None,
+) -> dict[str, Any]:
     obs_odds = getattr(res, "observed_odds", getattr(res, "live_odds", None))
     exp_odds = getattr(res, "expected_odds", None)
     max_cents = getattr(res, "max_stake_cents", getattr(res, "max_stake_cap_cents", None))
@@ -669,6 +1301,11 @@ def _serialize_prepare_result(res: Any, *, tab_count: int = 1) -> dict[str, Any]
             storno_avail = get_storno_rule(str(getattr(res, "bookmaker", ""))).is_verified_online_cancellable
         except Exception:
             storno_avail = True
+    meta = dict(getattr(res, "metadata", None) or {})
+    if browser_mode is not None:
+        meta["browser_mode"] = browser_mode
+    if browser_ready_ms is not None:
+        meta["browser_ready_ms"] = round(float(browser_ready_ms), 2)
     return {
         "ready": bool(getattr(res, "ready", False)),
         "status": _enum_str(getattr(res, "status", "ERROR")),
@@ -686,7 +1323,9 @@ def _serialize_prepare_result(res: Any, *, tab_count: int = 1) -> dict[str, Any]
         "storno_deadline_at": getattr(res, "storno_deadline_at", getattr(res, "ticket_storno_deadline_at", None)),
         "anomaly_code": _enum_str(getattr(res, "anomaly_code", "NONE")) or "NONE",
         "reason": _redact(str(getattr(res, "reason", "") or ""))[:240],
-        "metadata": dict(getattr(res, "metadata", None) or {}),
+        "metadata": meta,
+        "browser_mode": browser_mode,
+        "browser_ready_ms": round(float(browser_ready_ms), 2) if browser_ready_ms is not None else None,
         "session_health": (
             _serialize_session_health(getattr(res, "session_health"))
             if getattr(res, "session_health", None) is not None
@@ -739,8 +1378,31 @@ def _serialize_cancel_result(res: Any) -> dict[str, Any]:
     }
 
 
+def _default_off_warm_pool() -> dict[str, Any]:
+    def _off_slot() -> dict[str, Any]:
+        return {
+            "state": "off",
+            "browser_mode": "off",
+            "parked_url": None,
+            "rss_mib": None,
+            "tab_count": 0,
+            "warmed_at": None,
+            "last_used_at": None,
+            "last_error": None,
+        }
+
+    return {
+        "desired_warm": False,
+        "reason": "pilot_off",
+        "state": "off",
+        "browsers": {bk: _off_slot() for bk in WARM_BOOKMAKER_ORDER},
+        "total_rss_mib": None,
+        "updated_at": round(time.time(), 3),
+    }
+
+
 class ExecBrokerHandler:
-    """Allowlisted stateful single-flight execution broker handler (runs as ``surebet-exec``)."""
+    """Allowlisted stateful execution broker handler (runs as ``surebet-exec``)."""
 
     def __init__(
         self,
@@ -753,7 +1415,9 @@ class ExecBrokerHandler:
         cpu_psi_path: str | None = None,
         meminfo_path: str | None = None,
         max_cpu_psi: float = HARD_MAX_CPU_PSI_AVG10,
+        warm_max_cpu_psi: float = WARM_MAX_CPU_PSI_AVG10,
         min_mem_gib: int = HARD_MIN_MEM_GIB,
+        warm_stagger_sec: float = DEFAULT_WARM_STAGGER_SEC,
         env: Mapping[str, str] | None = None,
         browser_manager: Any | None = None,
     ) -> None:
@@ -769,78 +1433,196 @@ class ExecBrokerHandler:
         self._browsers = (
             browser_manager
             if browser_manager is not None
-            else _SingleBrowserSessionManager(
+            else _WarmBrowserPoolManager(
                 profiles_dir=Path(profiles_dir),
                 proxy_config=proxy_config,
                 chrome_bin=chrome_bin,
                 cpu_psi_path=cpu_psi_path,
                 meminfo_path=meminfo_path,
                 max_cpu_psi=max_cpu_psi,
+                warm_max_cpu_psi=warm_max_cpu_psi,
                 min_mem_gib=min_mem_gib,
+                warm_stagger_sec=warm_stagger_sec,
             )
         )
+        self._state_lock = threading.RLock()
+        self._file_lock_mutex = threading.RLock()
         self._lock_fd: int | None = None
+        self._warm_lock_fd: int | None = None
         self._active_attempt_id: str | None = None
+        self._active_check_bookmaker: str | None = None
+        self._cleanup_in_flight: bool = False
         self._active_audit_session: Any = None
         self._active_dry_run: bool = True
         self._last_activity_ts: float = 0.0
         self._prepared_cache: dict[str, Any] = {}
+        self._pending_warm_teardown_reason: str | None = None
+
+    def _is_warm_pool(self) -> bool:
+        return hasattr(self._browsers, "warm_status") and hasattr(self._browsers, "acquire_slot_adapter")
+
+    def _warm_pool_snapshot(self) -> dict[str, Any]:
+        fn = getattr(self._browsers, "warm_status", None)
+        if callable(fn):
+            return fn()
+        return _default_off_warm_pool()
 
     def _acquire_lock(self, attempt_id: str) -> bool:
         if self._lock_file is None:
             return True
-        if self._lock_fd is not None:
-            return True
-        self._lock_file.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-        fd = os.open(str(self._lock_file), flags, 0o600)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            os.fchmod(fd, 0o600)
-            os.ftruncate(fd, 0)
-            os.lseek(fd, 0, os.SEEK_SET)
-            os.write(fd, f"pid={os.getpid()} mode=exec-broker attempt={attempt_id}\n".encode("utf-8"))
-            self._lock_fd = fd
-            return True
-        except OSError:
+        with self._file_lock_mutex:
+            if self._lock_fd is not None:
+                return True
+            self._lock_file.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+            flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+            fd = os.open(str(self._lock_file), flags, 0o600)
             try:
-                os.close(fd)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                os.fchmod(fd, 0o600)
+                os.ftruncate(fd, 0)
+                os.lseek(fd, 0, os.SEEK_SET)
+                os.write(fd, f"pid={os.getpid()} mode=exec-broker attempt={attempt_id}\n".encode("utf-8"))
+                self._lock_fd = fd
+                return True
             except OSError:
-                pass
-            return False
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                return False
 
     def _release_lock(self) -> None:
-        if self._lock_fd is not None:
+        with self._file_lock_mutex:
+            if self._lock_fd is not None:
+                try:
+                    fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                try:
+                    os.close(self._lock_fd)
+                except OSError:
+                    pass
+                self._lock_fd = None
+
+    def _acquire_warm_lock(self, tag: str) -> bool:
+        if self._lock_file is None:
+            return True
+        with self._file_lock_mutex:
+            if self._lock_fd is not None:
+                return False
+            if self._warm_lock_fd is not None:
+                return True
+            self._lock_file.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+            flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+            fd = os.open(str(self._lock_file), flags, 0o600)
             try:
-                fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                os.fchmod(fd, 0o600)
+                os.ftruncate(fd, 0)
+                os.lseek(fd, 0, os.SEEK_SET)
+                os.write(fd, f"pid={os.getpid()} mode=exec-broker-warm tag={tag}\n".encode("utf-8"))
+                self._warm_lock_fd = fd
+                return True
             except OSError:
-                pass
-            try:
-                os.close(self._lock_fd)
-            except OSError:
-                pass
-            self._lock_fd = None
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                return False
+
+    def _release_warm_lock(self) -> None:
+        with self._file_lock_mutex:
+            if self._warm_lock_fd is not None:
+                try:
+                    fcntl.flock(self._warm_lock_fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                try:
+                    os.close(self._warm_lock_fd)
+                except OSError:
+                    pass
+                self._warm_lock_fd = None
+
+    def _finish_attempt_cleanup(self, *, reason: str) -> None:
+        with self._state_lock:
+            if self._cleanup_in_flight:
+                return
+            self._cleanup_in_flight = True
+            self._prepared_cache.clear()
+            audit_sess = self._active_audit_session
+            self._active_audit_session = None
+            pending_teardown = self._pending_warm_teardown_reason
+            self._pending_warm_teardown_reason = None
+
+        try:
+            if audit_sess is not None:
+                try:
+                    audit_sess.close()
+                except Exception:
+                    pass
+
+            should_park = (
+                self._is_warm_pool()
+                and bool(getattr(self._browsers, "desired_warm", False))
+                and not pending_teardown
+                and reason == "attempt_finished"
+            )
+            if should_park:
+                try:
+                    self._browsers.park_all_live(clear_betslip=True)
+                except Exception:
+                    pass
+            else:
+                try:
+                    if self._is_warm_pool():
+                        self._browsers.warm_sync(
+                            False,
+                            reason=pending_teardown or reason,
+                            blocking=True,
+                        )
+                    else:
+                        self._browsers.close_browser()
+                except Exception:
+                    pass
+            self._release_lock()
+            self._release_warm_lock()
+        finally:
+            with self._state_lock:
+                self._active_attempt_id = None
+                self._active_dry_run = True
+                self._cleanup_in_flight = False
 
     def cleanup_all(self, *, reason: str = "shutdown") -> None:
-        self._prepared_cache.clear()
-        try:
-            self._browsers.close_browser()
-        except Exception:
-            pass
-        if self._active_audit_session is not None:
+        with self._state_lock:
+            self._prepared_cache.clear()
+            audit_sess = self._active_audit_session
+            self._active_audit_session = None
+            self._active_attempt_id = None
+            self._active_dry_run = True
+            self._pending_warm_teardown_reason = None
+        if audit_sess is not None:
             try:
-                self._active_audit_session.close()
+                audit_sess.close()
             except Exception:
                 pass
-            self._active_audit_session = None
-        self._active_attempt_id = None
-        self._active_dry_run = True
+        try:
+            if self._is_warm_pool():
+                self._browsers.warm_sync(False, reason=reason, blocking=True)
+            else:
+                self._browsers.close_browser()
+        except Exception:
+            pass
         self._release_lock()
-        del reason
+        self._release_warm_lock()
 
     def check_idle_expiry(self) -> None:
-        if self._active_attempt_id is not None and (time.monotonic() - self._last_activity_ts) > DEFAULT_ATTEMPT_IDLE_SEC:
-            self.cleanup_all(reason="idle_timeout")
+        with self._state_lock:
+            expired = (
+                self._active_attempt_id is not None
+                and (time.monotonic() - self._last_activity_ts) > DEFAULT_ATTEMPT_IDLE_SEC
+            )
+        if expired:
+            self._finish_attempt_cleanup(reason="idle_timeout")
 
     def _make_live_guard_if_authorized(
         self,
@@ -867,35 +1649,89 @@ class ExecBrokerHandler:
             env=dict(os.environ if self._env is None else self._env),
         )
 
-    def _clear_betslip_after_dry_run(self, bookmaker: str, drv: Any) -> None:
+    def _clear_betslip_after_dry_run(self, bookmaker: str, drv: Any, adapter: Any = None) -> None:
+        _clear_betslip_dom(bookmaker, drv, adapter, audit=self._active_audit_session)
+
+    def _acquire_bookmaker(
+        self,
+        bookmaker: str,
+        *,
+        pilot_guard: Any = None,
+    ) -> tuple[Any, Any, str, float]:
+        if hasattr(self._browsers, "acquire_slot_adapter"):
+            return self._browsers.acquire_slot_adapter(bookmaker, pilot_guard=pilot_guard)
+        t0 = time.monotonic()
+        adapter, drv = self._browsers.ensure_adapter(bookmaker, pilot_guard=pilot_guard)
+        return adapter, drv, "cold_fallback", round((time.monotonic() - t0) * 1000.0, 2)
+
+    def _slot_tab_count(self, bookmaker: str) -> int:
+        fn = getattr(self._browsers, "slot_tab_count", None)
+        if callable(fn):
+            return int(fn(bookmaker))
+        return int(getattr(self._browsers, "tab_count", 1))
+
+    def _bookmaker_slot_ready_for_submit(self, bookmaker: str) -> bool:
+        fn = getattr(self._browsers, "has_active_slot", None)
+        if callable(fn):
+            return bool(fn(bookmaker))
+        # Legacy _FakeBrowserManager compatibility: prepared cache entry is sufficient
+        return bookmaker in self._prepared_cache
+
+    def _sample_resources(self) -> tuple[float | None, float | None]:
+        psi = _read_cpu_psi_avg10(self._cpu_psi_path)
+        rss_fn = getattr(self._browsers, "total_rss_mib", None)
+        rss = rss_fn() if callable(rss_fn) else None
+        return psi, rss
+
+    def _execute_prepare_one(self, bookmaker: str, p: Mapping[str, Any]) -> dict[str, Any]:
+        match_url = str(p.get("match_url") or DEFAULT_SESSION_URLS[bookmaker])
+        stake_eur = p.get("stake_eur")
+        if isinstance(stake_eur, bool) or not isinstance(stake_eur, int) or not (1 <= stake_eur <= 15):
+            return _json_err(400, "invalid_stake", "stake_eur musí byť celé číslo 1..15.")
+        min_odds = _dec_or_none(p.get("min_acceptable_odds"))
+        exp_odds = _dec_or_none(p.get("expected_odds"))
+        if min_odds is None:
+            return _json_err(400, "invalid_odds", "Chýba platný min_acceptable_odds.")
         try:
-            if bookmaker == "FortunaSK":
-                sels = (
-                    '[data-test="betslip-leg-remove-button"]',
-                    'button[data-test="betslip-clear-open-button"]',
-                    '[data-test="betslip-leg-remove"]',
-                )
-            else:
-                sels = (
-                    '[data-atid="te-pick-close-button"]',
-                    '[data-atid="te-clear-button"]',
-                    '[data-atid="ts-pick-remove"]',
-                    '[data-atid="te-clear-slip"]',
-                )
-            for sel in sels:
-                for btn in drv.query_all(sel):
-                    if btn.is_visible():
-                        btn.click()
-                        time.sleep(0.35)
-                        if bookmaker == "FortunaSK" and "clear-open" in sel:
-                            for cbtn in drv.query_all('[data-test="betslip-clear-confirm-button"], [data-test*="clear-confirm"]'):
-                                if cbtn.is_visible():
-                                    cbtn.click()
-                                    time.sleep(0.25)
-                                    break
-                        return
-        except Exception:
-            pass
+            adapter, drv, browser_mode, browser_ready_ms = self._acquire_bookmaker(bookmaker)
+            prep = adapter.prepare_leg(
+                match_url,
+                str(p.get("market") or ""),
+                str(p.get("selection") or ""),
+                int(stake_eur),
+                min_odds,
+                selection_id=p.get("selection_id"),
+                market_id=p.get("market_id"),
+                event_name=p.get("event_name"),
+                expected_odds=exp_odds,
+                clear_betslip_if_non_empty=bool(p.get("clear_betslip_if_non_empty", False)),
+                allow_balance_below_stake=bool(self._active_dry_run),
+                audit=self._active_audit_session,
+                leg=p.get("leg"),
+            )
+            with self._state_lock:
+                self._prepared_cache[bookmaker] = prep
+            if self._active_dry_run and not getattr(prep, "ready", False):
+                st_val = str(getattr(getattr(prep, "status", None), "value", getattr(prep, "status", "")) or "")
+                if st_val.lower() not in ("betslip_not_empty", "session_unhealthy", "logged_out"):
+                    self._clear_betslip_after_dry_run(bookmaker, drv, adapter)
+            return {
+                "ok": True,
+                "result": _serialize_prepare_result(
+                    prep,
+                    tab_count=self._slot_tab_count(bookmaker),
+                    browser_mode=browser_mode,
+                    browser_ready_ms=browser_ready_ms,
+                ),
+            }
+        except RuntimeError as exc:
+            msg = str(exc)
+            if msg.startswith("cpu_psi_guard:") or msg.startswith("mem_guard:"):
+                code, _, detail = msg.partition(":")
+                return _json_err(503, code, detail)
+            return _json_err(503, "prepare_failed", msg)
+        except Exception as exc:
+            return _json_err(503, "prepare_failed", f"{type(exc).__name__}: {exc}")
 
     def handle(self, req: Mapping[str, Any]) -> dict[str, Any]:
         self.check_idle_expiry()
@@ -911,7 +1747,59 @@ class ExecBrokerHandler:
                 "active_bookmaker": self._browsers.active_bookmaker,
                 "cpu_psi_avg10": _read_cpu_psi_avg10(self._cpu_psi_path),
                 "mem_avail_gib": _read_mem_avail_gib(self._meminfo_path),
+                "warm_pool": self._warm_pool_snapshot(),
             }
+
+        if op == "warm_status":
+            return {"ok": True, "warm_pool": self._warm_pool_snapshot()}
+
+        if op == "warm_sync":
+            desired = bool(req.get("desired_warm", False))
+            reason = str(req.get("reason") or ("mode_dry_run" if desired else "mode_off"))[:120]
+            blocking = bool(req.get("blocking", False))
+            if not self._is_warm_pool():
+                return {"ok": True, "warm_pool": _default_off_warm_pool()}
+            with self._state_lock:
+                if self._active_attempt_id is not None or self._active_check_bookmaker is not None:
+                    if not desired:
+                        self._pending_warm_teardown_reason = reason
+                    return {
+                        "ok": True,
+                        "deferred_for_active_attempt": True,
+                        "warm_pool": self._warm_pool_snapshot(),
+                    }
+            pool = self._browsers.warm_sync(
+                desired,
+                reason=reason,
+                blocking=blocking,
+                lock_acquire=self._acquire_warm_lock,
+                lock_release=self._release_warm_lock,
+            )
+            return {"ok": True, "warm_pool": pool}
+
+        if op == "warm_teardown":
+            raw_bk = req.get("bookmaker")
+            bk: str | None = None
+            if raw_bk is not None and raw_bk != "":
+                if not isinstance(raw_bk, str) or raw_bk not in ALLOWED_BOOKMAKERS:
+                    return _json_err(400, "invalid_bookmaker", "Povolené sú len FortunaSK a NikeSK.")
+                bk = raw_bk
+            reason = str(req.get("reason") or "teardown_requested")[:120]
+            with self._state_lock:
+                if self._active_attempt_id is not None or self._active_check_bookmaker is not None:
+                    return _json_err(
+                        409,
+                        "single_flight_busy",
+                        "Aktívny pokus práve beží v exec-brokeri — teardown nie je možný.",
+                    )
+            if not self._is_warm_pool():
+                try:
+                    self._browsers.close_browser()
+                except Exception:
+                    pass
+                return {"ok": True, "torn_down": [bk] if bk else list(WARM_BOOKMAKER_ORDER), "warm_pool": _default_off_warm_pool()}
+            torn = self._browsers.warm_teardown(bookmaker=bk, reason=reason)
+            return {"ok": True, "torn_down": torn, "warm_pool": self._warm_pool_snapshot()}
 
         if op == "start_attempt":
             attempt_id = _validate_attempt_id(req.get("attempt_id"))
@@ -924,26 +1812,43 @@ class ExecBrokerHandler:
                     "live_locked_by_exec_broker_env",
                     "Exec-broker má PHASE_B_LIVE_EXECUTION=0 — živé pokusy sú zablokované.",
                 )
-            if self._active_attempt_id is not None and self._active_attempt_id != attempt_id:
-                return _json_err(409, "single_flight_busy", "Iný pokus práve beží v exec-brokeri.")
-            ok_g, g_code, g_msg = self._browsers.check_host_guard()
-            if not ok_g:
-                return _json_err(503, g_code, g_msg)
-            if not self._acquire_lock(attempt_id):
-                return _json_err(409, "single_flight_busy", "Single-flight zámok drží iná VNC alebo probe relácia.")
-            started_at = req.get("started_at")
-            st_ts = float(started_at) if isinstance(started_at, (int, float)) and not isinstance(started_at, bool) else time.time()
-            try:
-                sess = self._audit_store.start_attempt(attempt_id=attempt_id, started_at=st_ts)
-            except Exception as exc:
-                self._release_lock()
-                return _json_err(503, "audit_init_failed", f"Audit start zlyhal: {type(exc).__name__}")
-            self._active_attempt_id = attempt_id
-            self._active_audit_session = sess
-            self._active_dry_run = dry_run
-            self._prepared_cache.clear()
-            self._last_activity_ts = time.monotonic()
-            return {"ok": True, "attempt_id": attempt_id, "audit_dir": str(sess.attempt_dir), "dry_run": dry_run}
+            pause_fn = getattr(self._browsers, "pause_background_warmup", None)
+            if callable(pause_fn):
+                pause_fn()
+            with self._state_lock:
+                if (
+                    (self._active_attempt_id is not None and self._active_attempt_id != attempt_id)
+                    or self._active_check_bookmaker is not None
+                ):
+                    return _json_err(409, "single_flight_busy", "Iný pokus práve beží v exec-brokeri.")
+                ok_g, g_code, g_msg = self._browsers.check_host_guard()
+                if not ok_g:
+                    return _json_err(503, g_code, g_msg)
+                if not self._acquire_lock(attempt_id):
+                    return _json_err(409, "single_flight_busy", "Single-flight zámok drží iná VNC alebo probe relácia.")
+                started_at = req.get("started_at")
+                st_ts = (
+                    float(started_at)
+                    if isinstance(started_at, (int, float)) and not isinstance(started_at, bool)
+                    else time.time()
+                )
+                try:
+                    sess = self._audit_store.start_attempt(attempt_id=attempt_id, started_at=st_ts)
+                except Exception as exc:
+                    self._release_lock()
+                    return _json_err(503, "audit_init_failed", f"Audit start zlyhal: {type(exc).__name__}")
+                self._active_attempt_id = attempt_id
+                self._active_audit_session = sess
+                self._active_dry_run = dry_run
+                self._prepared_cache.clear()
+                self._last_activity_ts = time.monotonic()
+            return {
+                "ok": True,
+                "attempt_id": attempt_id,
+                "audit_dir": str(sess.attempt_dir),
+                "dry_run": dry_run,
+                "exec_broker_received_at": round(time.time(), 6),
+            }
 
         if op == "record_step":
             attempt_id = _validate_attempt_id(req.get("attempt_id"))
@@ -981,6 +1886,99 @@ class ExecBrokerHandler:
             except Exception as exc:
                 return _json_err(503, "audit_step_failed", f"Zápis kroku zlyhal: {type(exc).__name__}")
 
+        if op == "prepare_parallel":
+            exec_received_at = time.time()
+            attempt_id = _validate_attempt_id(req.get("attempt_id"))
+            if not attempt_id or self._active_attempt_id != attempt_id:
+                return _json_err(409, "no_active_attempt", "prepare_parallel vyžaduje aktívny attempt.")
+            legs_req = req.get("legs")
+            if not isinstance(legs_req, Mapping) or not legs_req:
+                return _json_err(400, "invalid_request", "Chýba legs objekt pre prepare_parallel.")
+            targets: list[tuple[str, Mapping[str, Any]]] = []
+            for bk, leg_payload in legs_req.items():
+                if not isinstance(bk, str) or bk not in ALLOWED_BOOKMAKERS:
+                    return _json_err(400, "invalid_bookmaker", "Povolené sú len FortunaSK a NikeSK.")
+                if not isinstance(leg_payload, Mapping):
+                    return _json_err(400, "invalid_request", f"Neplatný request pre {bk}.")
+                targets.append((bk, leg_payload))
+            self._last_activity_ts = time.monotonic()
+
+            peak_psi, peak_mem = self._sample_resources()
+
+            def _update_peaks() -> None:
+                nonlocal peak_psi, peak_mem
+                p_val, m_val = self._sample_resources()
+                if p_val is not None:
+                    peak_psi = p_val if peak_psi is None else max(peak_psi, p_val)
+                if m_val is not None:
+                    peak_mem = m_val if peak_mem is None else max(peak_mem, m_val)
+
+            parallel_started_at = time.time()
+            wall_t0 = time.monotonic()
+            results: dict[str, Any] = {}
+            errors: dict[str, Any] = {}
+
+            with ThreadPoolExecutor(max_workers=min(2, len(targets)), thread_name_prefix="exec-prep") as pool:
+                fut_map = {pool.submit(self._execute_prepare_one, bk, payload): bk for bk, payload in targets}
+                for fut, bk in fut_map.items():
+                    resp = fut.result()
+                    _update_peaks()
+                    if resp.get("ok"):
+                        results[bk] = resp["result"]
+                    else:
+                        errors[bk] = resp
+
+            wall_ms = round(max(0.0, (time.monotonic() - wall_t0) * 1000.0), 2)
+            _update_peaks()
+            return {
+                "ok": True,
+                "exec_broker_received_at": round(exec_received_at, 6),
+                "parallel_prep_started_at": round(parallel_started_at, 6),
+                "parallel_prep_wall_ms": wall_ms,
+                "peak_cpu_psi_avg10": round(float(peak_psi), 2) if peak_psi is not None else None,
+                "peak_mem_mib": round(float(peak_mem), 1) if peak_mem is not None else None,
+                "results": results,
+                "errors": errors,
+            }
+
+        if op == "clear_betslips_and_park":
+            raw_bks = req.get("bookmakers")
+            if isinstance(raw_bks, list) and raw_bks:
+                bks = [b for b in raw_bks if isinstance(b, str) and b in ALLOWED_BOOKMAKERS]
+            else:
+                bks = list(WARM_BOOKMAKER_ORDER)
+            park = bool(req.get("park", True))
+            cleared: list[str] = []
+            parked: dict[str, str | None] = {}
+            for bk in bks:
+                if self._is_warm_pool():
+                    slot = self._browsers._slots.get(bk)
+                    if slot is not None:
+                        with slot.lock:
+                            if self._browsers._is_slot_alive_locked(slot):
+                                _clear_betslip_dom(bk, slot.driver, slot.adapter, audit=self._active_audit_session)
+                                cleared.append(bk)
+                        if park and self._browsers.desired_warm:
+                            parked[bk] = self._browsers.park_slot(bk, clear_betslip=False)
+                else:
+                    # Legacy single browser manager best-effort clear
+                    if self._browsers.active_bookmaker == bk:
+                        try:
+                            adapter, drv = self._browsers.ensure_adapter(bk)
+                            _clear_betslip_dom(bk, drv, adapter, audit=self._active_audit_session)
+                            cleared.append(bk)
+                        except Exception:
+                            pass
+            with self._state_lock:
+                for bk in bks:
+                    self._prepared_cache.pop(bk, None)
+            return {
+                "ok": True,
+                "cleared": cleared,
+                "parked": parked,
+                "warm_pool": self._warm_pool_snapshot(),
+            }
+
         if op == "finish_attempt":
             attempt_id = _validate_attempt_id(req.get("attempt_id"))
             if attempt_id is None:
@@ -993,24 +1991,37 @@ class ExecBrokerHandler:
                     self._active_audit_session.close()
                     self._audit_store.enforce_retention(protect_attempt_ids={attempt_id})
             finally:
-                self.cleanup_all(reason="attempt_finished")
-            return {"ok": True, "attempt_id": attempt_id}
+                self._finish_attempt_cleanup(reason="attempt_finished")
+            return {"ok": True, "attempt_id": attempt_id, "warm_pool": self._warm_pool_snapshot()}
 
         # Bookmaker operations
         bookmaker = req.get("bookmaker")
         if not isinstance(bookmaker, str) or bookmaker not in ALLOWED_BOOKMAKERS:
             return _json_err(400, "invalid_bookmaker", "Povolené sú len FortunaSK a NikeSK.")
-        attempt_id = _validate_attempt_id(req.get("attempt_id")) if req.get("attempt_id") is not None else self._active_attempt_id
+        explicit_aid = _validate_attempt_id(req.get("attempt_id")) if req.get("attempt_id") is not None else None
+        attempt_id = explicit_aid if req.get("attempt_id") is not None else self._active_attempt_id
         self._last_activity_ts = time.monotonic()
 
         if op == "check_session_health":
             temp_lock = False
-            if self._lock_fd is None:
-                if not self._acquire_lock(attempt_id or f"check-{bookmaker}"):
-                    return _json_err(409, "single_flight_busy", "Single-flight zámok je obsadený.")
-                temp_lock = True
+            pause_fn = getattr(self._browsers, "pause_background_warmup", None)
+            if explicit_aid is None and callable(pause_fn):
+                pause_fn()
+            with self._state_lock:
+                # Standalone keep-alive/health probes (explicit_aid is None) MUST NEVER hijack an active attempt!
+                if (
+                    (self._active_attempt_id is not None and explicit_aid != self._active_attempt_id)
+                    or self._active_check_bookmaker is not None
+                ):
+                    return _json_err(409, "single_flight_busy", "Aktívny pokus práve beží v exec-brokeri.")
+                if self._active_attempt_id is None:
+                    if not self._acquire_lock(explicit_aid or f"check-{bookmaker}"):
+                        return _json_err(409, "single_flight_busy", "Single-flight zámok je obsadený.")
+                    self._active_check_bookmaker = bookmaker
+                    temp_lock = True
+            browser_mode = "cold_fallback"
             try:
-                adapter, drv = self._browsers.ensure_adapter(bookmaker)
+                adapter, drv, browser_mode, _ready_ms = self._acquire_bookmaker(bookmaker)
                 target_url = str(req.get("url") or DEFAULT_SESSION_URLS[bookmaker])
                 nav = drv.goto(target_url, timeout_ms=25000)
                 health = adapter.check_session_health(
@@ -1021,7 +2032,8 @@ class ExecBrokerHandler:
                 return {
                     "ok": True,
                     "health": _serialize_session_health(health),
-                    "tab_count": self._browsers.tab_count,
+                    "tab_count": self._slot_tab_count(bookmaker),
+                    "browser_mode": browser_mode,
                 }
             except RuntimeError as exc:
                 msg = str(exc)
@@ -1033,8 +2045,18 @@ class ExecBrokerHandler:
                 return _json_err(503, "exec_browser_error", f"{type(exc).__name__}: {exc}")
             finally:
                 if temp_lock:
-                    self._browsers.close_browser()
-                    self._release_lock()
+                    try:
+                        if self._is_warm_pool() and (browser_mode == "warm" or self._browsers.desired_warm):
+                            self._browsers.park_slot(bookmaker, clear_betslip=False)
+                        else:
+                            if self._is_warm_pool():
+                                self._browsers.close_slot(bookmaker)
+                            else:
+                                self._browsers.close_browser()
+                    finally:
+                        self._release_lock()
+                        with self._state_lock:
+                            self._active_check_bookmaker = None
 
         if op == "prepare_leg":
             if not attempt_id or self._active_attempt_id != attempt_id:
@@ -1042,45 +2064,45 @@ class ExecBrokerHandler:
             p = req.get("request")
             if not isinstance(p, Mapping):
                 return _json_err(400, "invalid_request", "Chýba request objekt.")
-            match_url = str(p.get("match_url") or DEFAULT_SESSION_URLS[bookmaker])
-            stake_eur = p.get("stake_eur")
-            if isinstance(stake_eur, bool) or not isinstance(stake_eur, int) or not (1 <= stake_eur <= 15):
-                return _json_err(400, "invalid_stake", "stake_eur musí byť celé číslo 1..15.")
-            min_odds = _dec_or_none(p.get("min_acceptable_odds"))
-            exp_odds = _dec_or_none(p.get("expected_odds"))
-            if min_odds is None:
-                return _json_err(400, "invalid_odds", "Chýba platný min_acceptable_odds.")
+            return self._execute_prepare_one(bookmaker, p)
+
+        if op == "recheck_prepared_leg":
+            if not attempt_id or self._active_attempt_id != attempt_id:
+                return _json_err(409, "no_active_attempt", "recheck_prepared_leg vyžaduje aktívny attempt.")
+            p = req.get("request") if isinstance(req.get("request"), Mapping) else {}
+            with self._state_lock:
+                prep = self._prepared_cache.get(bookmaker)
+            if prep is None or not self._bookmaker_slot_ready_for_submit(bookmaker):
+                return _json_err(409, "not_prepared", f"Noha {bookmaker} nie je pripravená v aktívnom prehliadači.")
+            new_stake = p.get("new_stake_eur")
+            if new_stake is not None and (isinstance(new_stake, bool) or not isinstance(new_stake, int) or not (1 <= new_stake <= 15)):
+                return _json_err(400, "invalid_stake", "new_stake_eur musí byť celé číslo 1..15.")
+            min_odds = _dec_or_none(p.get("min_acceptable_odds")) if p.get("min_acceptable_odds") is not None else None
             try:
-                adapter, _drv = self._browsers.ensure_adapter(bookmaker)
-                prep = adapter.prepare_leg(
-                    match_url,
-                    str(p.get("market") or ""),
-                    str(p.get("selection") or ""),
-                    int(stake_eur),
-                    min_odds,
-                    selection_id=p.get("selection_id"),
-                    market_id=p.get("market_id"),
-                    event_name=p.get("event_name"),
-                    expected_odds=exp_odds,
-                    clear_betslip_if_non_empty=bool(p.get("clear_betslip_if_non_empty", False)),
-                    allow_balance_below_stake=bool(self._active_dry_run),
+                adapter, _drv, browser_mode, ready_ms = self._acquire_bookmaker(bookmaker)
+                recheck_fn = getattr(adapter, "recheck_prepared_leg", None)
+                if not callable(recheck_fn):
+                    return _json_err(501, "recheck_unsupported", "Adaptér nepodporuje in-place recheck.")
+                fresh = recheck_fn(
+                    prep,
+                    new_stake_eur=new_stake,
+                    min_acceptable_odds=min_odds,
                     audit=self._active_audit_session,
                     leg=p.get("leg"),
                 )
-                self._prepared_cache[bookmaker] = prep
-                if self._active_dry_run and not getattr(prep, "ready", False):
-                    st_val = str(getattr(getattr(prep, "status", None), "value", getattr(prep, "status", "")) or "")
-                    if st_val.lower() not in ("betslip_not_empty", "session_unhealthy", "logged_out"):
-                        self._clear_betslip_after_dry_run(bookmaker, drv)
-                return {"ok": True, "result": _serialize_prepare_result(prep, tab_count=self._browsers.tab_count)}
-            except RuntimeError as exc:
-                msg = str(exc)
-                if msg.startswith("cpu_psi_guard:") or msg.startswith("mem_guard:"):
-                    code, _, detail = msg.partition(":")
-                    return _json_err(503, code, detail)
-                return _json_err(503, "prepare_failed", msg)
+                with self._state_lock:
+                    self._prepared_cache[bookmaker] = fresh
+                return {
+                    "ok": True,
+                    "result": _serialize_prepare_result(
+                        fresh,
+                        tab_count=self._slot_tab_count(bookmaker),
+                        browser_mode=browser_mode,
+                        browser_ready_ms=ready_ms,
+                    ),
+                }
             except Exception as exc:
-                return _json_err(503, "prepare_failed", f"{type(exc).__name__}: {exc}")
+                return _json_err(503, "recheck_failed", f"{type(exc).__name__}: {exc}")
 
         if op == "submit_leg":
             if not attempt_id or self._active_attempt_id != attempt_id:
@@ -1094,8 +2116,9 @@ class ExecBrokerHandler:
                     "Exec-broker odmietol LIVE submit: PHASE_B_LIVE_EXECUTION!=1.",
                 )
             p = req.get("request") if isinstance(req.get("request"), Mapping) else {}
-            prep = self._prepared_cache.get(bookmaker)
-            if prep is None or self._browsers.active_bookmaker != bookmaker:
+            with self._state_lock:
+                prep = self._prepared_cache.get(bookmaker)
+            if prep is None or not self._bookmaker_slot_ready_for_submit(bookmaker):
                 return _json_err(409, "not_prepared", f"Noha {bookmaker} nie je pripravená v aktívnom prehliadači.")
             try:
                 guard = self._make_live_guard_if_authorized(
@@ -1104,7 +2127,7 @@ class ExecBrokerHandler:
                     dry_run=eff_dry,
                     arm_token=p.get("armed_token"),
                 )
-                adapter, drv = self._browsers.ensure_adapter(bookmaker, pilot_guard=guard)
+                adapter, drv, _bmode, _rms = self._acquire_bookmaker(bookmaker, pilot_guard=guard)
                 sub = adapter.submit_leg(
                     prep,
                     dry_run=eff_dry,
@@ -1113,7 +2136,7 @@ class ExecBrokerHandler:
                     leg=p.get("leg"),
                 )
                 if eff_dry:
-                    self._clear_betslip_after_dry_run(bookmaker, drv)
+                    self._clear_betslip_after_dry_run(bookmaker, drv, adapter)
                 return {"ok": True, "result": _serialize_submit_result(sub)}
             except Exception as exc:
                 return _json_err(503, "submit_failed", f"{type(exc).__name__}: {exc}")
@@ -1140,7 +2163,7 @@ class ExecBrokerHandler:
                     dry_run=eff_dry,
                     arm_token=p.get("armed_token"),
                 )
-                adapter, _drv = self._browsers.ensure_adapter(bookmaker, pilot_guard=guard)
+                adapter, _drv, _bmode, _rms = self._acquire_bookmaker(bookmaker, pilot_guard=guard)
                 res = adapter.cancel_leg_online(
                     ticket_id,
                     expected_refund_cents=p.get("expected_refund_cents"),
@@ -1162,7 +2185,7 @@ class ExecBrokerHandler:
             if not ticket_id:
                 return _json_err(400, "invalid_request", "Chýba ticket_id.")
             try:
-                adapter, _drv = self._browsers.ensure_adapter(bookmaker)
+                adapter, _drv, _bmode, _rms = self._acquire_bookmaker(bookmaker)
                 res = adapter.query_ticket_status(
                     ticket_id,
                     expected_refund_cents=p.get("expected_refund_cents"),
@@ -1217,8 +2240,34 @@ def _acquire_listen_socket(manual_path: str | None) -> socket.socket:
         os.chmod(str(p), 0o660)
     finally:
         os.umask(old_umask)
-    sock.listen(8)
+    sock.listen(16)
     return sock
+
+
+def _handle_client_conn(conn: socket.socket, handler: ExecBrokerHandler, allowed_uids: set[int]) -> None:
+    with conn:
+        ok_cred, _why = _check_peer_cred(conn, allowed_uids)
+        if not ok_cred:
+            _sendall_bounded(conn, (json.dumps(_json_err(403, "forbidden", "Peer UID zamietnutý.")) + "\n").encode("utf-8"))
+            return
+        raw, err = _recv_json_line(conn)
+        if err or raw is None:
+            code = 408 if err == "read_deadline_exceeded" else 400
+            _sendall_bounded(conn, (json.dumps(_json_err(code, err or "bad_request", "Neplatná požiadavka.")) + "\n").encode("utf-8"))
+            return
+        try:
+            req = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            _sendall_bounded(conn, (json.dumps(_json_err(400, "invalid_json", "Neplatný JSON.")) + "\n").encode("utf-8"))
+            return
+        if not isinstance(req, dict):
+            _sendall_bounded(conn, (json.dumps(_json_err(400, "invalid_json", "Očakávaný JSON objekt.")) + "\n").encode("utf-8"))
+            return
+        try:
+            reply = handler.handle(req)
+        except Exception as exc:
+            reply = _json_err(503, "broker_error", f"Interná chyba brokera: {type(exc).__name__}")
+        _sendall_bounded(conn, (json.dumps(reply, sort_keys=True, default=str) + "\n").encode("utf-8"))
 
 
 def serve_forever(listen_sock: socket.socket, handler: ExecBrokerHandler, allowed_uids: set[int]) -> int:
@@ -1231,46 +2280,25 @@ def serve_forever(listen_sock: socket.socket, handler: ExecBrokerHandler, allowe
     signal.signal(signal.SIGTERM, _on_sig)
     signal.signal(signal.SIGINT, _on_sig)
     listen_sock.settimeout(1.0)
-    try:
-        while not stop:
-            handler.check_idle_expiry()
-            try:
-                conn, _ = listen_sock.accept()
-            except socket.timeout:
-                continue
-            except OSError:
-                if stop:
-                    break
-                continue
-            with conn:
-                ok_cred, _why = _check_peer_cred(conn, allowed_uids)
-                if not ok_cred:
-                    _sendall_bounded(conn, (json.dumps(_json_err(403, "forbidden", "Peer UID zamietnutý.")) + "\n").encode("utf-8"))
-                    continue
-                raw, err = _recv_json_line(conn)
-                if err or raw is None:
-                    code = 408 if err == "read_deadline_exceeded" else 400
-                    _sendall_bounded(conn, (json.dumps(_json_err(code, err or "bad_request", "Neplatná požiadavka.")) + "\n").encode("utf-8"))
-                    continue
-                try:
-                    req = json.loads(raw.decode("utf-8"))
-                except (UnicodeDecodeError, ValueError):
-                    _sendall_bounded(conn, (json.dumps(_json_err(400, "invalid_json", "Neplatný JSON.")) + "\n").encode("utf-8"))
-                    continue
-                if not isinstance(req, dict):
-                    _sendall_bounded(conn, (json.dumps(_json_err(400, "invalid_json", "Očakávaný JSON objekt.")) + "\n").encode("utf-8"))
-                    continue
-                try:
-                    reply = handler.handle(req)
-                except Exception as exc:
-                    reply = _json_err(503, "broker_error", f"Interná chyba brokera: {type(exc).__name__}")
-                _sendall_bounded(conn, (json.dumps(reply, sort_keys=True, default=str) + "\n").encode("utf-8"))
-    finally:
-        handler.cleanup_all(reason="broker_exit")
+    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="exec-broker-conn") as conn_pool:
         try:
-            listen_sock.close()
-        except OSError:
-            pass
+            while not stop:
+                handler.check_idle_expiry()
+                try:
+                    conn, _ = listen_sock.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    if stop:
+                        break
+                    continue
+                conn_pool.submit(_handle_client_conn, conn, handler, allowed_uids)
+        finally:
+            handler.cleanup_all(reason="broker_exit")
+            try:
+                listen_sock.close()
+            except OSError:
+                pass
     return 0
 
 
@@ -1285,6 +2313,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--allowed-users", default="surebet-server,root")
     ap.add_argument("--cpu-psi-path", default="")
     ap.add_argument("--meminfo-path", default="")
+    ap.add_argument("--warm-stagger-sec", type=float, default=DEFAULT_WARM_STAGGER_SEC)
     args = ap.parse_args(argv)
 
     allowed_uids = _resolve_allowed_uids(args.allowed_users)
@@ -1296,6 +2325,7 @@ def main(argv: list[str] | None = None) -> int:
         chrome_bin=args.chrome_bin,
         cpu_psi_path=args.cpu_psi_path or None,
         meminfo_path=args.meminfo_path or None,
+        warm_stagger_sec=args.warm_stagger_sec,
     )
     sock = _acquire_listen_socket(args.socket or None)
     return serve_forever(sock, handler, allowed_uids)

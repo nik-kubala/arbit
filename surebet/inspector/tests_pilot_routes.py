@@ -19,12 +19,14 @@ from pathlib import Path
 import socket
 import tempfile
 from threading import Thread
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from ..execution.pilot_audit import PilotAuditStore
-from ..execution.pilot_contracts import PilotAttemptStatus
+from ..execution.pilot_contracts import PILOT_LATENCY_WATERFALL_SCHEMA, PilotAttemptStatus
+from ..execution.pilot_exec_bridge import PilotDeferError
 from ..execution.pilot_store import PilotStore
 from . import server as srv_mod
 from .__main__ import _setup_pilot
@@ -2181,6 +2183,304 @@ class PilotRoutesTest(unittest.TestCase):
                     self.assertTrue(d_on["halted"])
                     self.assertTrue(d_on["active_hours_enabled"])
                     self.assertTrue(d_on["active_hours"]["enabled"])
+            finally:
+                store.close()
+
+    def test_r24_warm_pool_status_vnc_teardown_and_latency_waterfall(self) -> None:
+        """R24: /api/pilot/status warm_pool, pre-VNC/logout warm_teardown (+409 busy), and sanitized latency_waterfall."""
+        with _tmp_dir() as td:
+            td_p = Path(td).resolve()
+            os.chmod(td_p, 0o700)
+            auth = td_p / "bt.auth"
+            _write_auth(auth)
+            audit_dir = td_p / "audits"
+            audit_dir.mkdir(mode=0o700)
+            t_day = 1797418800.0  # 2026-12-16 12:00:00 Europe/Bratislava (in active hours)
+
+            # Seed 1 R24 attempt (with latency_waterfall + secret traps) and 1 legacy pre-R24 attempt
+            aid_r24 = "20261216T120000Z_r24_wf01"
+            d_r24 = audit_dir / aid_r24
+            d_r24.mkdir(mode=0o700)
+            (d_r24 / "attempt.json").write_text(
+                json.dumps(
+                    {
+                        "attempt_id": aid_r24,
+                        "mode": "DRY_RUN",
+                        "status": "DRY_RUN_COMPLETE",
+                        "started_at": t_day,
+                        "finished_at": t_day + 0.9,
+                        "date_bratislava": "2026-12-16",
+                        "event_name": "Slovan vs Kosice",
+                        "leg1_bookmaker": "FortunaSK",
+                        "leg2_bookmaker": "NikeSK",
+                        "latency_waterfall": {
+                            "schema_version": PILOT_LATENCY_WATERFALL_SCHEMA,
+                            "mode": "dry_run",
+                            "browser_mode": "warm",
+                            "leg1_bookmaker": "FortunaSK",
+                            "leg2_bookmaker": "NikeSK",
+                            "leg1_odds_observed_at": t_day - 0.5,
+                            "leg2_odds_observed_at": t_day - 0.2,
+                            "oldest_odds_at": t_day - 0.5,
+                            "arb_detected_at": t_day - 0.1,
+                            "leg1_age_at_detection_ms": 400.0,
+                            "leg2_age_at_detection_ms": 100.0,
+                            "pilot_dispatched_at": t_day - 0.08,
+                            "exec_broker_received_at": t_day - 0.05,
+                            "parallel_prep_started_at": t_day - 0.04,
+                            "barrier_passed_at": t_day + 0.80,
+                            "finished_at": t_day + 0.90,
+                            "legs": {
+                                "FortunaSK": {
+                                    "browser_mode": "warm",
+                                    "browser_ready_ms": 12.5,
+                                    "open_match_started_at": t_day - 0.03,
+                                    "open_match_done_ms": 220.0,
+                                    "check_login_ms": 45.0,
+                                    "select_and_odds_ms": 180.0,
+                                    "fill_stake_ms": 60.0,
+                                    "ready_for_submit_at": t_day + 0.72,
+                                    "total_prep_ms": 517.5,
+                                    "outcome": "ready",
+                                    "cookies": "SHOULD_BE_STRIPPED",
+                                    "balance_minor": 99999,
+                                },
+                                "NikeSK": {
+                                    "browser_mode": "warm",
+                                    "browser_ready_ms": 14.0,
+                                    "open_match_started_at": t_day - 0.03,
+                                    "open_match_done_ms": 260.0,
+                                    "check_login_ms": 50.0,
+                                    "select_and_odds_ms": 195.0,
+                                    "fill_stake_ms": 55.0,
+                                    "ready_for_submit_at": t_day + 0.78,
+                                    "total_prep_ms": 574.0,
+                                    "outcome": "ready",
+                                },
+                            },
+                            "live_submit": None,
+                            "detected_to_ready_ms": 900.0,
+                            "oldest_odds_to_ready_ms": 1300.0,
+                            "dispatch_to_broker_ms": 30.0,
+                            "parallel_prep_wall_ms": 840.0,
+                            "peak_cpu_psi_avg10": 6.4,
+                            "peak_mem_mib": 780.5,
+                            "password": "SECRET_PASSWORD_NEVER_EXPOSE",
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (d_r24 / "timeline.jsonl").write_text("", encoding="utf-8")
+
+            aid_legacy = "20261215T120000Z_legacy01"
+            d_leg = audit_dir / aid_legacy
+            d_leg.mkdir(mode=0o700)
+            (d_leg / "attempt.json").write_text(
+                json.dumps(
+                    {
+                        "attempt_id": aid_legacy,
+                        "mode": "DRY_RUN",
+                        "status": "DRY_RUN_COMPLETE",
+                        "started_at": t_day - 86400.0,
+                        "date_bratislava": "2026-12-15",
+                        "event_name": "Legacy Match",
+                        "leg1_bookmaker": "FortunaSK",
+                        "leg2_bookmaker": "NikeSK",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (d_leg / "timeline.jsonl").write_text("", encoding="utf-8")
+
+            events: list[tuple[str, object]] = []
+            teardown_busy = [False]
+
+            class _TrackedBridge(_FakeSessionBridge):
+                def login_start(self, bookmaker: str) -> dict:
+                    events.append(("bridge_login_start", bookmaker))
+                    return super().login_start(bookmaker)
+
+                def logout(self, bookmaker: str) -> dict:
+                    events.append(("bridge_logout", bookmaker))
+                    return super().logout(bookmaker)
+
+            class _FakeExecClient:
+                def __init__(self) -> None:
+                    self.sync_calls: list[dict] = []
+                    self.teardown_calls: list[dict] = []
+                    self.warm_pool_state = {
+                        "desired_warm": True,
+                        "reason": "ready",
+                        "state": "ready",
+                        "browsers": {
+                            "FortunaSK": {
+                                "state": "ready",
+                                "browser_mode": "warm",
+                                "parked_url": "about:blank",
+                                "rss_mib": 390.5,
+                                "tab_count": 1,
+                                "warmed_at": t_day - 60.0,
+                                "last_used_at": t_day - 5.0,
+                                "last_error": None,
+                            },
+                            "NikeSK": {
+                                "state": "ready",
+                                "browser_mode": "warm",
+                                "parked_url": "about:blank",
+                                "rss_mib": 420.2,
+                                "tab_count": 1,
+                                "warmed_at": t_day - 55.0,
+                                "last_used_at": t_day - 5.0,
+                                "last_error": None,
+                            },
+                        },
+                        "total_rss_mib": 810.7,
+                        "updated_at": t_day,
+                    }
+
+                def health(self, *, timeout_sec: float | None = None) -> dict:
+                    return {
+                        "ok": True,
+                        "exec_broker_live_allowed": False,
+                        "in_flight": False,
+                        "warm_pool": dict(self.warm_pool_state),
+                    }
+
+                def warm_sync(
+                    self,
+                    desired_warm: bool,
+                    *,
+                    reason: str = "",
+                    blocking: bool = False,
+                ) -> dict:
+                    self.sync_calls.append({"desired_warm": desired_warm, "reason": reason, "blocking": blocking})
+                    events.append(("exec_warm_sync", desired_warm, reason))
+                    self.warm_pool_state["desired_warm"] = desired_warm
+                    self.warm_pool_state["reason"] = reason
+                    self.warm_pool_state["state"] = "ready" if desired_warm else "off"
+                    return {"ok": True, "warm_pool": dict(self.warm_pool_state)}
+
+                def warm_teardown(
+                    self,
+                    *,
+                    bookmaker=None,
+                    reason: str = "teardown",
+                    timeout_sec: float | None = None,
+                ) -> dict:
+                    self.teardown_calls.append({"bookmaker": bookmaker, "reason": reason})
+                    events.append(("exec_warm_teardown", bookmaker, reason))
+                    if teardown_busy[0]:
+                        raise PilotDeferError("single_flight_busy", "active attempt")
+                    return {"ok": True, "torn_down": [bookmaker] if bookmaker else ["FortunaSK", "NikeSK"]}
+
+            store = PilotStore(td_p / "pilot.sqlite3", env={"PHASE_B_LIVE_EXECUTION": "0"}, clock=lambda: t_day)
+            self.addCleanup(store.close)
+            store.update_config({"mode": "dry_run"})
+            bridge = _TrackedBridge()
+            exec_client = _FakeExecClient()
+            routes = RouteRegistry()
+            register_pilot_routes(
+                routes,
+                store,
+                ORIGIN,
+                auth,
+                session_bridge=bridge,
+                audit_reader=FilesystemAuditReader(audit_dir),
+                exec_client=exec_client,
+                clock=lambda: t_day,
+            )
+            try:
+                with _running_server(routes) as port:
+                    # 1) GET /api/pilot/status exposes locked warm_pool schema from exec-broker
+                    st, _, raw = _call(port, "GET", "/api/pilot/status", headers=GET_CREDS)
+                    self.assertEqual(st, 200, raw)
+                    sd = json.loads(raw)
+                    wp = sd["warm_pool"]
+                    self.assertTrue(wp["desired_warm"])
+                    self.assertEqual(wp["state"], "ready")
+                    self.assertEqual(wp["total_rss_mib"], 810.7)
+                    self.assertEqual(wp["browsers"]["FortunaSK"]["parked_url"], "about:blank")
+                    self.assertEqual(wp["browsers"]["FortunaSK"]["tab_count"], 1)
+                    self.assertEqual(wp["browsers"]["NikeSK"]["rss_mib"], 420.2)
+
+                    # 2) login-start & logout call exec_client.warm_teardown STRICTLY BEFORE bridge!
+                    events.clear()
+                    st_ls, _, raw_ls = _call(
+                        port, "POST", "/api/pilot/session/FortunaSK/login-start", body={}, headers=POST_CREDS
+                    )
+                    self.assertEqual(st_ls, 200, raw_ls)
+                    self.assertEqual(events[0], ("exec_warm_teardown", "FortunaSK", "vnc_login_start:FortunaSK"))
+                    self.assertEqual(events[1], ("bridge_login_start", "FortunaSK"))
+
+                    events.clear()
+                    st_lo, _, raw_lo = _call(
+                        port, "POST", "/api/pilot/session/NikeSK/logout", body={}, headers=POST_CREDS
+                    )
+                    self.assertEqual(st_lo, 200, raw_lo)
+                    self.assertEqual(events[0], ("exec_warm_teardown", "NikeSK", "session_logout:NikeSK"))
+                    self.assertEqual(events[1], ("bridge_logout", "NikeSK"))
+
+                    # 3) If exec_client is mid-attempt (409 single_flight_busy) -> 409 execution_in_progress, 0 bridge calls!
+                    teardown_busy[0] = True
+                    events.clear()
+                    st_b1, _, raw_b1 = _call(
+                        port, "POST", "/api/pilot/session/FortunaSK/login-start", body={}, headers=POST_CREDS
+                    )
+                    self.assertEqual(st_b1, 409, raw_b1)
+                    self.assertEqual(json.loads(raw_b1)["error"], "execution_in_progress")
+                    self.assertEqual([e[0] for e in events], ["exec_warm_teardown"])
+
+                    events.clear()
+                    st_b2, _, raw_b2 = _call(
+                        port, "POST", "/api/pilot/session/NikeSK/logout", body={}, headers=POST_CREDS
+                    )
+                    self.assertEqual(st_b2, 409, raw_b2)
+                    self.assertEqual(json.loads(raw_b2)["error"], "execution_in_progress")
+                    self.assertEqual([e[0] for e in events], ["exec_warm_teardown"])
+                    teardown_busy[0] = False
+
+                    # 4) GET /api/pilot/audits & /api/pilot/audits/{id} expose sanitized latency_waterfall & omit legacy
+                    st_al, _, raw_al = _call(port, "GET", "/api/pilot/audits", headers=GET_CREDS)
+                    self.assertEqual(st_al, 200, raw_al)
+                    self.assertNotIn(b"SHOULD_BE_STRIPPED", raw_al)
+                    self.assertNotIn(b"SECRET_PASSWORD_NEVER_EXPOSE", raw_al)
+                    self.assertNotIn(b"balance_minor", raw_al)
+                    items_by_id = {it["attempt_id"]: it for it in json.loads(raw_al)["items"]}
+                    self.assertEqual(
+                        items_by_id[aid_r24]["latency_waterfall"]["schema_version"],
+                        PILOT_LATENCY_WATERFALL_SCHEMA,
+                    )
+                    self.assertEqual(items_by_id[aid_r24]["latency_waterfall"]["parallel_prep_wall_ms"], 840)
+                    self.assertIsInstance(items_by_id[aid_r24]["latency_waterfall"]["parallel_prep_wall_ms"], int)
+                    self.assertNotIn("latency_waterfall", items_by_id[aid_legacy])
+
+                    st_ad, _, raw_ad = _call(port, "GET", f"/api/pilot/audits/{aid_r24}", headers=GET_CREDS)
+                    self.assertEqual(st_ad, 200, raw_ad)
+                    self.assertNotIn(b"SHOULD_BE_STRIPPED", raw_ad)
+                    self.assertNotIn(b"SECRET_PASSWORD_NEVER_EXPOSE", raw_ad)
+                    wf_det = json.loads(raw_ad)["summary"]["latency_waterfall"]
+                    self.assertEqual(wf_det["browser_mode"], "warm")
+                    self.assertEqual(wf_det["legs"]["FortunaSK"]["total_prep_ms"], 518)
+                    self.assertIsInstance(wf_det["legs"]["FortunaSK"]["total_prep_ms"], int)
+                    self.assertNotIn("cookies", wf_det["legs"]["FortunaSK"])
+                    self.assertNotIn("balance_minor", wf_det["legs"]["FortunaSK"])
+
+                    st_leg, _, raw_leg = _call(port, "GET", f"/api/pilot/audits/{aid_legacy}", headers=GET_CREDS)
+                    self.assertEqual(st_leg, 200, raw_leg)
+                    self.assertNotIn("latency_waterfall", json.loads(raw_leg)["summary"])
+
+                    # 5) POST /api/pilot/emergency-stop triggers async warm_sync(desired_warm=False)
+                    exec_client.sync_calls.clear()
+                    st_es, _, _ = _call(port, "POST", "/api/pilot/emergency-stop", body={}, headers=POST_CREDS)
+                    self.assertEqual(st_es, 200)
+                    deadline = time.monotonic() + 2.0
+                    while not exec_client.sync_calls and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    self.assertTrue(
+                        any(c["desired_warm"] is False for c in exec_client.sync_calls),
+                        exec_client.sync_calls,
+                    )
             finally:
                 store.close()
 

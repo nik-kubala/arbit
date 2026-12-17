@@ -240,6 +240,10 @@ class TestPilotBroker(unittest.TestCase):
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait(timeout=2.0)
+                if proc.stdout is not None:
+                    proc.stdout.close()
+                if proc.stderr is not None:
+                    proc.stderr.close()
                 if sock_path.exists():
                     sock_path.unlink()
 
@@ -524,7 +528,10 @@ class TestPilotBroker(unittest.TestCase):
             "Environment=PHASE_B_LIVE_EXECUTION=0",
             "Environment=SUREBET_PHASE_B_ALLOW_DIRECT=0",
             "Environment=PREFILL_PROXY_FAIL_CLOSED=1",
+            "MemoryHigh=3072M",
+            "MemoryMax=3584M",
             "MemorySwapMax=0",
+            "TasksMax=512",
             "Nice=10",
             "NoNewPrivileges=yes",
             "ProtectSystem=strict",
@@ -734,8 +741,139 @@ class TestPilotBroker(unittest.TestCase):
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait(timeout=2.0)
+                if proc.stdout is not None:
+                    proc.stdout.close()
+                if proc.stderr is not None:
+                    proc.stderr.close()
                 if sock_path.exists():
                     sock_path.unlink()
+
+    def test_r24_session_broker_pre_spawn_warm_teardown_and_busy_conflict(self) -> None:
+        """R24: session-broker tears down exec-broker warm browser BEFORE touching 0700 profile; 0 SingletonLock collision."""
+        with tempfile.TemporaryDirectory(prefix="pilot_broker_r24_td_") as td:
+            td_p = Path(td)
+            fake_vnc = td_p / "vnc-login-profile"
+            fake_vnc.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            os.chmod(str(fake_vnc), 0o700)
+            fake_relogin = td_p / "phaseb-session-relogin"
+            fake_relogin.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            os.chmod(str(fake_relogin), 0o700)
+            psi_ok = td_p / "psi_ok"
+            mem_ok = td_p / "mem_ok"
+            psi_ok.write_text("some avg10=4.20 avg60=4.00 avg300=3.50 total=1\n", encoding="utf-8")
+            mem_ok.write_text("MemAvailable:   16777216 kB\n", encoding="utf-8")
+
+            events: list[tuple[str, object]] = []
+            busy_mode = [False]
+
+            class _FakeExecWarmHandler:
+                def handle(self, req: dict) -> dict:
+                    events.append(("exec_rpc", dict(req)))
+                    if busy_mode[0]:
+                        return {
+                            "ok": False,
+                            "http_status": 409,
+                            "error": "single_flight_busy",
+                            "detail": "attempt active",
+                        }
+                    return {"ok": True, "http_status": 200, "torn_down": [req.get("bookmaker")]}
+
+            def _fake_run(cmd, **_kw):
+                events.append(("helper_run", list(cmd)))
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "ok": True,
+                            "bookmaker": "FortunaSK",
+                            "status": "logged_in",
+                            "logged_in": True,
+                            "balance_minor": 5000,
+                        }
+                    ),
+                    stderr="",
+                )
+
+            exec_sock = Path("/tmp") / f"sb_r24_exec_td_{os.getpid()}.sock"
+            with _BrokerServerThread(exec_sock, _FakeExecWarmHandler(), allowed_uids={os.geteuid()}):
+                handler = BROKER.SessionBrokerHandler(
+                    fake_vnc,
+                    relogin_helper_path=fake_relogin,
+                    run_fn=_fake_run,
+                    use_systemd_run_for_probe=False,
+                    cpu_psi_path=str(psi_ok),
+                    meminfo_path=str(mem_ok),
+                    exec_broker_socket=exec_sock,
+                )
+
+                # 1) login-start, logout, check(probe), keepalive, relogin ALL teardown BEFORE helper runs!
+                for req in (
+                    {"action": "login-start", "bookmaker": "FortunaSK"},
+                    {"action": "logout", "bookmaker": "NikeSK"},
+                    {"action": "check", "bookmaker": "FortunaSK", "mode": "probe"},
+                    {"action": "keepalive", "bookmaker": "FortunaSK"},
+                    {"action": "relogin", "bookmaker": "NikeSK"},
+                ):
+                    events.clear()
+                    resp = handler.handle(req)
+                    self.assertEqual(resp["http_status"], 200, (req, resp))
+                    self.assertEqual(len(events), 2, (req, events))
+                    self.assertEqual(events[0][0], "exec_rpc")
+                    self.assertEqual(events[0][1]["op"], "warm_teardown")
+                    self.assertEqual(events[0][1]["bookmaker"], req["bookmaker"])
+                    self.assertEqual(events[1][0], "helper_run")
+
+                # 2) check(mode=offline) and login-stop do NOT tear down warm browser unnecessarily
+                for req in (
+                    {"action": "check", "bookmaker": "FortunaSK", "mode": "offline"},
+                    {"action": "login-stop", "bookmaker": "FortunaSK"},
+                ):
+                    events.clear()
+                    resp = handler.handle(req)
+                    self.assertEqual(resp["http_status"], 200, (req, resp))
+                    self.assertEqual([ev[0] for ev in events], ["helper_run"])
+
+                # 3) If exec-broker is busy with an active attempt (409 single_flight_busy):
+                #    - login-start / logout / check(probe) return 409 and NEVER launch helper!
+                #    - keepalive / relogin defer cleanly (deferred_busy) and NEVER launch helper!
+                busy_mode[0] = True
+                for req in (
+                    {"action": "login-start", "bookmaker": "FortunaSK"},
+                    {"action": "logout", "bookmaker": "NikeSK"},
+                    {"action": "check", "bookmaker": "FortunaSK", "mode": "probe"},
+                ):
+                    events.clear()
+                    resp = handler.handle(req)
+                    self.assertEqual(resp["http_status"], 409, (req, resp))
+                    self.assertEqual([ev[0] for ev in events], ["exec_rpc"])
+
+                for req in (
+                    {"action": "keepalive", "bookmaker": "FortunaSK"},
+                    {"action": "relogin", "bookmaker": "NikeSK"},
+                ):
+                    events.clear()
+                    resp = handler.handle(req)
+                    self.assertEqual(resp["http_status"], 200, (req, resp))
+                    self.assertTrue(resp["deferred"])
+                    self.assertEqual(resp["keepalive_status"], "deferred_busy")
+                    self.assertEqual([ev[0] for ev in events], ["exec_rpc"])
+
+            # 4) Fail-safe when exec-broker socket is absent (exec-broker stopped) -> helper still runs!
+            missing_sock = td_p / "missing_exec_broker.sock"
+            events.clear()
+            h_missing = BROKER.SessionBrokerHandler(
+                fake_vnc,
+                relogin_helper_path=fake_relogin,
+                run_fn=_fake_run,
+                use_systemd_run_for_probe=False,
+                cpu_psi_path=str(psi_ok),
+                meminfo_path=str(mem_ok),
+                exec_broker_socket=missing_sock,
+            )
+            resp_m = h_missing.handle({"action": "login-start", "bookmaker": "FortunaSK"})
+            self.assertEqual(resp_m["http_status"], 200)
+            self.assertEqual([ev[0] for ev in events], ["helper_run"])
 
 
 if __name__ == "__main__":

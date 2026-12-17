@@ -880,10 +880,43 @@ class TestPilotEngineExecutionFlows(unittest.TestCase):
             journal.close()
             bt_ledger.close()
 
-        # 3) NikeSK 2FA/CAPTCHA during Leg 2 prepare AFTER Leg 1 filled -> FortunaSK storno runs to save Leg 1, AND circuit-breaker latches HALT!
+        # 3a) R24 barrier: NikeSK 2FA/CAPTCHA during parallel prepare BEFORE Leg 1 submit -> 0 Leg 1 submits + immediate HALT!
         with _tmp_root() as tmp:
             fa = MockPilotAdapter(PILOT_LEG1_BOOKMAKER, cancel_mode="valid_dual_proof")
             na = MockPilotAdapter(PILOT_LEG2_BOOKMAKER, prepare_anomaly=PilotAnomalyCode.CHALLENGE_2FA_CAPTCHA)
+            engine, store, journal, _, msgs, bt_ledger = _setup_live_engine(
+                tmp, fortuna=fa, nike=na, with_real_ledger_and_telegram=True
+            )
+            assert bt_ledger is not None
+            res = engine.execute_opportunity(_make_opp(), now_ts=T0)
+            self.assertEqual(res.status, PilotAttemptStatus.FAILED)
+            self.assertEqual(len(fa.submit_calls), 0)
+            self.assertTrue(res.halt_triggered)
+            self.assertEqual(res.anomaly_code, PilotAnomalyCode.CHALLENGE_2FA_CAPTCHA)
+            st = engine.get_status(now_ts=T0)
+            self.assertEqual(st["mode"], "halted")
+            self.assertEqual(st["sessions"]["NikeSK"]["status"], "needs_attention")
+            self.assertTrue(any("CHALLENGE_2FA_CAPTCHA" in m for m in msgs))
+            store.close()
+            journal.close()
+            bt_ledger.close()
+
+        # 3b) NikeSK 2FA/CAPTCHA during post-Leg-1 re-prepare AFTER Leg 1 filled (capped) -> FortunaSK storno runs to save Leg 1, AND circuit-breaker latches HALT!
+        with _tmp_root() as tmp:
+            fa = MockPilotAdapter(
+                PILOT_LEG1_BOOKMAKER,
+                submit_status=PilotSubmitStatus.CAPPED,
+                submit_accepted_cents=400,
+                cancel_mode="valid_dual_proof",
+            )
+
+            class _PostLeg1TwoFANike(MockPilotAdapter):
+                def prepare_leg(self, request: Any, *, audit: Any = None) -> PilotPrepareResult:
+                    if len(self.prepare_calls) >= 1:
+                        self.prepare_anomaly = PilotAnomalyCode.CHALLENGE_2FA_CAPTCHA
+                    return super().prepare_leg(request, audit=audit)
+
+            na = _PostLeg1TwoFANike(PILOT_LEG2_BOOKMAKER)
             engine, store, journal, _, msgs, bt_ledger = _setup_live_engine(
                 tmp, fortuna=fa, nike=na, with_real_ledger_and_telegram=True
             )
@@ -1251,10 +1284,42 @@ class TestAgAdaptersFnCompatAndAuditSecurity(unittest.TestCase):
         self.assertIn("same_outcome_not_hedge", dec_same.blocks)
 
     def test_leg2_prepare_exception_triggers_storno_then_halt_and_dry_run_anomaly_and_list_audits_filters(self) -> None:
-        # 1) Unhandled exception during NikeSK prepare_leg AFTER Leg 1 filled -> STILL runs FortunaSK online storno, THEN halts!
+        # 1a) R24 barrier: Unhandled exception during initial parallel NikeSK prepare_leg -> 0 Leg 1 submits + immediate HALT!
         with _tmp_root() as tmp:
             fa = MockPilotAdapter(PILOT_LEG1_BOOKMAKER, cancel_mode="valid_dual_proof")
             na = MockPilotAdapter(PILOT_LEG2_BOOKMAKER, prepare_exception=RuntimeError("playwright target closed"))
+            engine, store, journal, _, msgs, bt_ledger = _setup_live_engine(
+                tmp, fortuna=fa, nike=na, with_real_ledger_and_telegram=True
+            )
+            try:
+                res_bar = engine.execute_opportunity(_make_opp(), now_ts=T0)
+                self.assertEqual(res_bar.status, PilotAttemptStatus.FAILED)
+                self.assertEqual(len(fa.submit_calls), 0)
+                self.assertTrue(res_bar.halt_triggered)
+                self.assertEqual(res_bar.anomaly_code, PilotAnomalyCode.UNHANDLED_EXCEPTION)
+                self.assertEqual(engine.get_status(now_ts=T0)["mode"], "halted")
+            finally:
+                store.close()
+                journal.close()
+                if bt_ledger is not None:
+                    bt_ledger.close()
+
+        # 1b) Unhandled exception during post-Leg-1 NikeSK re-prepare AFTER Leg 1 filled -> STILL runs FortunaSK online storno, THEN halts!
+        with _tmp_root() as tmp:
+            fa = MockPilotAdapter(
+                PILOT_LEG1_BOOKMAKER,
+                submit_status=PilotSubmitStatus.CAPPED,
+                submit_accepted_cents=400,
+                cancel_mode="valid_dual_proof",
+            )
+
+            class _PostLeg1CrashNike(MockPilotAdapter):
+                def prepare_leg(self, request: Any, *, audit: Any = None) -> PilotPrepareResult:
+                    if len(self.prepare_calls) >= 1:
+                        raise RuntimeError("playwright target closed")
+                    return super().prepare_leg(request, audit=audit)
+
+            na = _PostLeg1CrashNike(PILOT_LEG2_BOOKMAKER)
             engine, store, journal, _, msgs, bt_ledger = _setup_live_engine(
                 tmp, fortuna=fa, nike=na, with_real_ledger_and_telegram=True
             )

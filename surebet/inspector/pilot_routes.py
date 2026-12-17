@@ -45,7 +45,10 @@ from zoneinfo import ZoneInfo
 from ..execution.pilot_contracts import (
     PILOT_ACTIVE_HOURS_START_LOCAL,
     active_hours_window_for_service_day,
+    compute_desired_warm,
+    normalize_warm_pool,
     pilot_service_day,
+    sanitize_latency_waterfall,
 )
 from .bettracker_http import _KEY_RE, _load_hash, _parse_json_object
 from .server import validate_operator_origin
@@ -1228,6 +1231,13 @@ def _normalize_status_response(
     last_skip = _sanitize_skip_entry(raw.get("last_skip")) if raw.get("last_skip") is not None else (clean_skips[0] if clean_skips else None)
     out["last_skip"] = last_skip
     out["recent_skips"] = clean_skips
+    desired_warm, desired_reason = compute_desired_warm(out)
+    raw_wp = raw.get("warm_pool") if isinstance(raw.get("warm_pool"), Mapping) else None
+    out["warm_pool"] = normalize_warm_pool(
+        raw_wp,
+        desired_warm=desired_warm,
+        reason=desired_reason,
+    )
     return out
 
 
@@ -1568,6 +1578,13 @@ def _normalize_attempt_summary(attempt_id: str, raw: Mapping[str, Any]) -> dict[
         parsed = _parse_timestamp(raw_ts)
         if parsed is not None:
             clean[ts_key] = parsed
+    raw_wf = raw.get("latency_waterfall")
+    if raw_wf is None and isinstance(raw.get("meta"), Mapping):
+        raw_wf = raw["meta"].get("latency_waterfall")
+    if isinstance(raw_wf, Mapping):
+        wf_clean = sanitize_latency_waterfall(raw_wf)
+        if wf_clean is not None:
+            clean["latency_waterfall"] = wf_clean
     return clean
 
 
@@ -2234,6 +2251,11 @@ def register_pilot_routes(
     vnc_cache_lock = threading.Lock()
     active_vnc_cache: dict[str, dict[str, Any]] = {}
     exec_health_cache: dict[str, Any] = {"ts": 0.0, "data": None}
+    warm_sync_debounce: dict[str, Any] = {"ts": 0.0}
+
+    def _invalidate_exec_health_cache() -> None:
+        exec_health_cache["ts"] = 0.0
+        exec_health_cache["data"] = None
 
     def _get_exec_broker_health() -> dict[str, Any] | None:
         if exec_client is None:
@@ -2251,16 +2273,68 @@ def register_pilot_routes(
                 snap = {
                     "ok": bool(res.get("ok")),
                     "exec_broker_live_allowed": bool(res.get("exec_broker_live_allowed")),
+                    "warm_pool": res.get("warm_pool") if isinstance(res.get("warm_pool"), Mapping) else None,
                 }
                 exec_health_cache["ts"] = now_m
                 exec_health_cache["data"] = snap
                 return snap
         except Exception:
             pass
-        snap = {"ok": False, "exec_broker_live_allowed": False}
+        snap = {"ok": False, "exec_broker_live_allowed": False, "warm_pool": None}
         exec_health_cache["ts"] = now_m
         exec_health_cache["data"] = snap
         return snap
+
+    def _sync_warm_pool_async(status_dict: Mapping[str, Any], *, force: bool = False) -> None:
+        if exec_client is None:
+            return
+        sync_fn = getattr(exec_client, "warm_sync", None)
+        if not callable(sync_fn):
+            return
+        now_m = time.monotonic()
+        if not force and (now_m - float(warm_sync_debounce.get("ts", 0.0))) < 5.0:
+            return
+        warm_sync_debounce["ts"] = now_m
+        desired, reason = compute_desired_warm(status_dict)
+
+        def _run() -> None:
+            try:
+                sync_fn(desired, reason=reason, blocking=False)
+                _invalidate_exec_health_cache()
+            except Exception:
+                pass
+
+        threading.Thread(target=_run, name="pilot-routes-warm-sync", daemon=True).start()
+
+    def _teardown_warm_before_session_action(bookmaker: str, reason: str) -> None:
+        """Cleanly SIGINT-close warm browser for ``bookmaker`` before VNC login or logout (0 SingletonLock)."""
+        if exec_client is None:
+            return
+        td_fn = getattr(exec_client, "warm_teardown", None)
+        if not callable(td_fn):
+            return
+        try:
+            res = td_fn(bookmaker=bookmaker, reason=reason, timeout_sec=15.0)
+        except Exception as exc:
+            # Fail-safe if exec-broker is stopped; propagate 409 single_flight_busy
+            code = str(getattr(exc, "code", "") or "")
+            if code == "single_flight_busy" or getattr(exc, "http_status", None) == 409:
+                raise PilotApiError(
+                    409,
+                    "execution_in_progress",
+                    "Aktívny pokus práve beží v exec-brokeri — akciu relácie nemožno spustiť.",
+                ) from exc
+            return
+        finally:
+            _invalidate_exec_health_cache()
+        if isinstance(res, Mapping) and res.get("ok") is False:
+            err = str(res.get("error") or "")
+            if err == "single_flight_busy" or res.get("http_status") == 409:
+                raise PilotApiError(
+                    409,
+                    "execution_in_progress",
+                    "Aktívny pokus práve beží v exec-brokeri — akciu relácie nemožno spustiť.",
+                )
 
     def _service_handles_telegram() -> bool:
         """Return True iff `pilot_service` itself dispatches urgent Telegram STOP alerts."""
@@ -2371,10 +2445,27 @@ def register_pilot_routes(
                     if cur_started is None or cached_started is None or abs(float(cur_started) - float(cached_started)) <= 1.0:
                         sess["vnc"] = copy.deepcopy(cached)
         eb_health = _get_exec_broker_health()
+        desired_warm, desired_reason = compute_desired_warm(status)
         if eb_health is not None:
             status["exec_broker_configured"] = True
             status["exec_broker_ok"] = bool(eb_health.get("ok"))
             status["exec_broker_live_allowed"] = bool(eb_health.get("exec_broker_live_allowed"))
+            raw_wp = eb_health.get("warm_pool") if isinstance(eb_health.get("warm_pool"), Mapping) else None
+            broker_reason = str(raw_wp.get("reason") or "").strip() if isinstance(raw_wp, Mapping) else ""
+            if not status["exec_broker_ok"]:
+                eff_wp_reason = "exec_broker_unavailable"
+            elif broker_reason in ("cpu_psi_guard", "mem_guard", "teardown_requested"):
+                eff_wp_reason = broker_reason
+            else:
+                eff_wp_reason = desired_reason
+            status["warm_pool"] = normalize_warm_pool(
+                raw_wp,
+                desired_warm=desired_warm,
+                reason=eff_wp_reason,
+            )
+            if status["exec_broker_ok"] and raw_wp is not None:
+                if bool(raw_wp.get("desired_warm", False)) != desired_warm:
+                    _sync_warm_pool_async(status, force=False)
             if not status["exec_broker_ok"]:
                 if "exec_broker_unavailable" not in status["enable_live_blockers"]:
                     status["enable_live_blockers"].append("exec_broker_unavailable")
@@ -2385,6 +2476,12 @@ def register_pilot_routes(
                 status["can_enable_live"] = False
         else:
             status["exec_broker_configured"] = False
+            if desired_warm:
+                status["warm_pool"] = normalize_warm_pool(
+                    None,
+                    desired_warm=False,
+                    reason="exec_broker_not_configured",
+                )
         return status
 
     def _read_status() -> dict[str, Any]:
@@ -2647,7 +2744,9 @@ def register_pilot_routes(
                 else:
                     auth_cb()
                     updated = pilot_service.update_config(patch, authorize=auth_cb)
+                _invalidate_exec_health_cache()
                 status = _format_status(updated) if isinstance(updated, Mapping) else _read_status()
+                _sync_warm_pool_async(status, force=True)
                 log.info("pilot config updated mode=%s", status["mode"])
                 return _json_reply(200, {"ok": True, "status": status})
 
@@ -2673,7 +2772,9 @@ def register_pilot_routes(
                         authorize=auth_cb,
                     )
                 _safe_notify_stop("OPERATOR_EMERGENCY_STOP", stop_reason)
+                _invalidate_exec_health_cache()
                 status = _format_status(updated) if isinstance(updated, Mapping) else _read_status()
+                _sync_warm_pool_async(status, force=True)
                 log.info("pilot emergency-stop latched")
                 return _json_reply(200, {"ok": True, "halted": True, "status": status})
 
@@ -2721,6 +2822,7 @@ def register_pilot_routes(
                         keeper = PilotSessionKeeper(
                             store_obj,
                             bridge,
+                            exec_client=exec_client,
                             telegram_notifier=telegram_notifier,
                             session_lock=session_lock,
                             manual_stagger_sec=0.0,
@@ -2793,8 +2895,9 @@ def register_pilot_routes(
                                     "detail": f"VNC prihlásenie už beží pre {active_vnc_bk}. Najprv ho ukonči.",
                                 },
                             )
-                        # Safety: opening manual VNC login always forces pilot live OFF.
+                        # Safety: opening manual VNC login always forces pilot live OFF & tears down warm browser first.
                         pilot_service.force_pilot_off(f"vnc_login_start:{bookmaker}")
+                        _teardown_warm_before_session_action(bookmaker, f"vnc_login_start:{bookmaker}")
                         auth_cb()
                         res = bridge.login_start(bookmaker)
                         res_map = res if isinstance(res, Mapping) else {}
@@ -2946,8 +3049,9 @@ def register_pilot_routes(
                                 "detail": "Nemožno sa odhlásiť počas aktívneho pokusu.",
                             },
                         )
-                    # Mandatory safety rule: logout ALWAYS forces pilot OFF BEFORE wiping cookies.
+                    # Mandatory safety rule: logout ALWAYS forces pilot OFF & tears down warm browser BEFORE wiping cookies.
                     pilot_service.force_pilot_off(f"session_logout:{bookmaker}")
+                    _teardown_warm_before_session_action(bookmaker, f"session_logout:{bookmaker}")
                     if cur["vnc_active_bookmaker"] == bookmaker or cur["sessions"][bookmaker]["login_active"]:
                         try:
                             bridge.login_stop(bookmaker)

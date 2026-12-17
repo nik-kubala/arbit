@@ -2469,6 +2469,23 @@ class BaseBrowserExecutionAdapter:
         """Navigate, verify logged-in health, pick exact selection, fill whole-EUR stake, verify odds & payout."""
         now = self._now(now_ts)
         eff_audit = self._resolve_audit(audit)
+        prep_start_mono = time.monotonic()
+        stage_timings: dict[str, Any] = {
+            "open_match_started_at": None,
+            "open_match_done_ms": None,
+            "check_login_ms": None,
+            "select_and_odds_ms": None,
+            "fill_stake_ms": None,
+            "ready_for_submit_at": None,
+            "total_prep_ms": None,
+        }
+
+        def _snapshot_timings(*, ready_at: Optional[float] = None) -> dict[str, Any]:
+            out = dict(stage_timings)
+            if ready_at is not None:
+                out["ready_for_submit_at"] = round(float(ready_at), 6)
+            out["total_prep_ms"] = round(max(0.0, (time.monotonic() - prep_start_mono) * 1000.0), 2)
+            return out
 
         try:
             min_odds = coerce_exact_odds(min_acceptable_odds, "min_acceptable_odds")
@@ -2563,6 +2580,8 @@ class BaseBrowserExecutionAdapter:
             audit_seq: Optional[int] = None,
             extra_meta: Optional[Mapping[str, Any]] = None,
         ) -> PrepareLegResult:
+            merged_meta: dict[str, Any] = dict(extra_meta) if extra_meta else {}
+            merged_meta["timings"] = _snapshot_timings(ready_at=None)
             return PrepareLegResult(
                 ready=False,
                 status=status,
@@ -2584,11 +2603,14 @@ class BaseBrowserExecutionAdapter:
                 anomaly_code=anomaly,
                 reason=reason,
                 audit_step_seq=audit_seq,
-                metadata=extra_meta or _EMPTY_META,
+                metadata=merged_meta,
             )
 
         # 1. Navigate to match_url.
+        stage_timings["open_match_started_at"] = round(time.time(), 6)
+        nav_t0 = time.monotonic()
         nav_resp: NavigationResponse = self._driver.goto(safe_url)
+        stage_timings["open_match_done_ms"] = round(max(0.0, (time.monotonic() - nav_t0) * 1000.0), 2)
         after_nav_png = self._safe_screenshot()
         nav_dom = self._capture_dom_html(self._selectors.betslip_wrapper)
         nav_seq = self._record_audit(
@@ -2603,7 +2625,7 @@ class BaseBrowserExecutionAdapter:
             error=nav_resp.error_text or None,
             after_screenshot=after_nav_png,
             dom_snapshot=nav_dom,
-            meta={"http_status": nav_resp.status},
+            meta={"http_status": nav_resp.status, "duration_ms": stage_timings["open_match_done_ms"]},
         )
         if nav_resp.error_text:
             return _fail(
@@ -2614,6 +2636,7 @@ class BaseBrowserExecutionAdapter:
             )
 
         # 2. Check logged-in session health (fail closed on logout/2FA/CAPTCHA/WAF).
+        login_t0 = time.monotonic()
         health = self.check_session_health(
             response_meta=nav_resp.to_response_meta(),
             observed_at=self._now(now_ts),
@@ -2622,6 +2645,7 @@ class BaseBrowserExecutionAdapter:
             audit=eff_audit,
             leg=leg,
         )
+        stage_timings["check_login_ms"] = round(max(0.0, (time.monotonic() - login_t0) * 1000.0), 2)
         if not health.healthy:
             return _fail(
                 AdapterPrepareStatus.SESSION_UNHEALTHY,
@@ -2657,6 +2681,7 @@ class BaseBrowserExecutionAdapter:
             )
 
         # 3. Verify clean empty betslip BEFORE clicking selection.
+        select_t0 = time.monotonic()
         is_empty, empty_reason = self._is_betslip_clean_empty()
         if not is_empty:
             if not clear_betslip_if_non_empty:
@@ -2988,7 +3013,10 @@ class BaseBrowserExecutionAdapter:
                 audit_seq=odds_seq,
             )
 
+        stage_timings["select_and_odds_ms"] = round(max(0.0, (time.monotonic() - select_t0) * 1000.0), 2)
+
         # 6. Locate stake input, fill whole-euro stake, verify readback.
+        stake_t0 = time.monotonic()
         stake_sel, stake_el, stake_loc_err = self._locate_stake_input()
         if stake_el is None or stake_loc_err is not None:
             seq = self._record_audit(
@@ -3170,6 +3198,9 @@ class BaseBrowserExecutionAdapter:
                 audit_seq=fill_seq,
             )
 
+        stage_timings["fill_stake_ms"] = round(max(0.0, (time.monotonic() - stake_t0) * 1000.0), 2)
+        ready_wall_ts = time.time()
+        timings_out = _snapshot_timings(ready_at=ready_wall_ts)
         token = f"prep-{self._bookmaker}-{secrets.token_hex(8)}"
         return PrepareLegResult(
             ready=True,
@@ -3198,6 +3229,354 @@ class BaseBrowserExecutionAdapter:
             metadata={
                 "selector_status": self._selectors.selector_status,
                 "selection_selector": sel_css,
+                "stake_selector": stake_sel,
+                "timings": timings_out,
+            },
+        )
+
+    def clear_betslip(self, *, audit: Any = None, leg: Optional[str] = None) -> bool:
+        """Safely clear any open selections from the betslip without EVER clicking Submit."""
+        eff_audit = self._resolve_audit(audit)
+        is_empty, _reason = self._is_betslip_clean_empty()
+        if is_empty:
+            return True
+        clr_sel, clr_els = self._query_visible(self._selectors.betslip_clear_button)
+        if len(clr_els) == 1 and not _is_unsafe_control(clr_els[0]):
+            xy, err = self._prepare_click_target(clr_els[0])
+            if err is None and xy is not None:
+                clr_els[0].click()
+                self._driver.wait_ms(150)
+                ok, _r = self._is_betslip_clean_empty()
+                self._record_audit(
+                    audit=eff_audit,
+                    leg=leg,
+                    state="CLEANUP",
+                    action="clear_betslip",
+                    selector=clr_sel,
+                    click_xy=xy,
+                    outcome="ok" if ok else "clear_incomplete",
+                )
+                if ok:
+                    return True
+        # Fallback: click individual safe remove controls (max 5 iterations) without touching unsafe buttons.
+        for _ in range(5):
+            rem_sel, rem_els = self._query_visible(self._selectors.betslip_remove_marker)
+            safe_rems = [el for el in rem_els if not _is_unsafe_control(el)]
+            if not safe_rems:
+                break
+            xy, err = self._prepare_click_target(safe_rems[0])
+            if err is not None or xy is None:
+                break
+            safe_rems[0].click()
+            self._driver.wait_ms(120)
+            ok, _r = self._is_betslip_clean_empty()
+            if ok:
+                self._record_audit(
+                    audit=eff_audit,
+                    leg=leg,
+                    state="CLEANUP",
+                    action="clear_betslip",
+                    selector=rem_sel,
+                    click_xy=xy,
+                    outcome="ok",
+                )
+                return True
+        ok_final, _r_final = self._is_betslip_clean_empty()
+        return ok_final
+
+    def recheck_prepared_leg(
+        self,
+        prepared: PrepareLegResult,
+        *,
+        new_stake_eur: Optional[int] = None,
+        min_acceptable_odds: Optional[Decimal | str | int] = None,
+        audit: Any = None,
+        leg: Optional[str] = None,
+        now_ts: Optional[float] = None,
+    ) -> PrepareLegResult:
+        """Fast in-place recheck (and optional stake update) on an already-open prepared tab."""
+        now = self._now(now_ts)
+        eff_audit = self._resolve_audit(audit)
+        min_odds = (
+            coerce_exact_odds(min_acceptable_odds, "min_acceptable_odds")
+            if min_acceptable_odds is not None
+            else prepared.min_acceptable_odds
+        )
+        target_stake = prepared.stake_eur if new_stake_eur is None else new_stake_eur
+        valid_stake, stake_err = _validate_whole_euro_stake(target_stake)
+        if valid_stake is None:
+            return PrepareLegResult(
+                ready=False,
+                status=AdapterPrepareStatus.INVALID_STAKE,
+                bookmaker=self._bookmaker,
+                match_url=prepared.match_url,
+                market=prepared.market,
+                selection=prepared.selection,
+                stake_eur=0,
+                min_acceptable_odds=min_odds,
+                prepared_at=now,
+                selection_id=prepared.selection_id,
+                market_id=prepared.market_id,
+                anomaly_code=AnomalyCode.NONE,
+                reason=stake_err or "invalid_stake",
+            )
+        stake_cents = valid_stake * 100
+
+        def _fail(
+            status: AdapterPrepareStatus,
+            reason: str,
+            *,
+            anomaly: AnomalyCode = AnomalyCode.NONE,
+            observed_odds: Optional[Decimal] = None,
+            max_stake_cents: Optional[int] = None,
+            payout_cents: Optional[int] = None,
+            health: Optional[SessionHealthResult] = None,
+            cap_banner: Optional[StakeCapBanner] = None,
+            audit_seq: Optional[int] = None,
+        ) -> PrepareLegResult:
+            return PrepareLegResult(
+                ready=False,
+                status=status,
+                bookmaker=self._bookmaker,
+                match_url=prepared.match_url,
+                market=prepared.market,
+                selection=prepared.selection,
+                stake_eur=valid_stake,
+                min_acceptable_odds=min_odds,
+                prepared_at=self._now(now_ts),
+                observed_odds=observed_odds,
+                potential_payout_cents=payout_cents,
+                max_stake_cents=max_stake_cents,
+                selection_id=prepared.selection_id,
+                market_id=prepared.market_id,
+                betslip_verified=False,
+                session_health=health,
+                stake_cap_banner=cap_banner,
+                anomaly_code=anomaly,
+                reason=reason,
+                audit_step_seq=audit_seq,
+                metadata={"rechecked_in_place": True},
+            )
+
+        health = self.check_session_health(
+            observed_at=now,
+            record_audit=False,
+            state="RECHECK",
+            audit=eff_audit,
+            leg=leg,
+        )
+        if not health.healthy:
+            return _fail(
+                AdapterPrepareStatus.SESSION_UNHEALTHY,
+                f"recheck_session_unhealthy:{health.status.value}:{health.detail}",
+                anomaly=health.anomaly_code,
+                health=health,
+            )
+
+        legs = self._betslip_leg_elements()
+        if len(legs) != 1:
+            return _fail(
+                AdapterPrepareStatus.SELECTION_NOT_FOUND if len(legs) == 0 else AdapterPrepareStatus.BETSLIP_NOT_EMPTY,
+                f"recheck_betslip_leg_count:{len(legs)}",
+                health=health,
+            )
+        leg_info = self._read_betslip_leg_info(legs[0])
+        observed_odds: Optional[Decimal] = leg_info["live_odds"]
+        if leg_info["suspended"]:
+            return _fail(
+                AdapterPrepareStatus.SELECTION_SUSPENDED,
+                "recheck_selection_suspended",
+                observed_odds=observed_odds,
+                health=health,
+            )
+        if not self._verify_betslip_leg_matches(
+            leg_info, selection=prepared.selection, selection_id=prepared.selection_id
+        ):
+            return _fail(
+                AdapterPrepareStatus.SELECTION_AMBIGUOUS,
+                "recheck_betslip_selection_mismatch",
+                anomaly=AnomalyCode.DOM_SELECTOR_MISSING,
+                observed_odds=observed_odds,
+                health=health,
+            )
+        if observed_odds is None:
+            return _fail(
+                AdapterPrepareStatus.ERROR,
+                "recheck_live_odds_missing",
+                anomaly=AnomalyCode.DOM_SELECTOR_MISSING,
+                health=health,
+            )
+        if observed_odds < min_odds:
+            return _fail(
+                AdapterPrepareStatus.ODDS_DROPPED,
+                f"recheck_odds_dropped:{observed_odds}<{min_odds}",
+                observed_odds=observed_odds,
+                health=health,
+            )
+
+        stake_sel = None
+        fill_seq: Optional[int] = prepared.audit_step_seq
+        if valid_stake != prepared.stake_eur:
+            stake_sel, stake_el, stake_loc_err = self._locate_stake_input()
+            if stake_el is None or stake_loc_err is not None:
+                return _fail(
+                    AdapterPrepareStatus.ERROR,
+                    stake_loc_err or "recheck_stake_input_unavailable",
+                    anomaly=AnomalyCode.DOM_SELECTOR_MISSING,
+                    observed_odds=observed_odds,
+                    health=health,
+                )
+            stake_xy, stake_xy_err = self._prepare_click_target(stake_el)
+            if stake_xy_err is not None or stake_xy is None:
+                return _fail(
+                    AdapterPrepareStatus.ERROR,
+                    f"recheck_stake_input_unclickable:{stake_xy_err}",
+                    anomaly=AnomalyCode.DOM_SELECTOR_MISSING,
+                    observed_odds=observed_odds,
+                    health=health,
+                )
+            before_png = self._safe_screenshot()
+            stake_el.fill(str(valid_stake))
+            self._driver.wait_ms(150)
+            readback_raw = stake_el.input_value()
+            if not readback_raw:
+                _rs, fresh_el, _re = self._locate_stake_input()
+                if fresh_el is not None:
+                    readback_raw = fresh_el.input_value()
+            readback_cents = parse_eur_cents(readback_raw)
+            after_png = self._safe_screenshot()
+            fill_ok = readback_cents == stake_cents
+            fill_seq = self._record_audit(
+                audit=eff_audit,
+                leg=leg,
+                state="RECHECK",
+                action="fill_stake",
+                selector=stake_sel,
+                element_text=readback_raw,
+                click_xy=stake_xy,
+                expected_odds=min_odds,
+                observed_odds=observed_odds,
+                stake_eur=valid_stake,
+                outcome="ok" if fill_ok else "stake_readback_mismatch",
+                error=None if fill_ok else f"stake_readback={readback_raw!r} != {stake_cents}",
+                before_screenshot=before_png,
+                after_screenshot=after_png,
+                mark_click=True,
+            )
+            if not fill_ok:
+                return _fail(
+                    AdapterPrepareStatus.ERROR,
+                    f"recheck_stake_readback_mismatch:{readback_cents}!={stake_cents}",
+                    anomaly=AnomalyCode.DOM_SELECTOR_MISSING,
+                    observed_odds=observed_odds,
+                    health=health,
+                    audit_seq=fill_seq,
+                )
+            fresh_legs = self._betslip_leg_elements()
+            if len(fresh_legs) != 1:
+                return _fail(
+                    AdapterPrepareStatus.BETSLIP_NOT_EMPTY,
+                    f"recheck_betslip_leg_count_changed:{len(fresh_legs)}",
+                    health=health,
+                    audit_seq=fill_seq,
+                )
+            fresh_info = self._read_betslip_leg_info(fresh_legs[0])
+            observed_odds = fresh_info["live_odds"]
+            if fresh_info["suspended"] or observed_odds is None or observed_odds < min_odds:
+                return _fail(
+                    AdapterPrepareStatus.SELECTION_SUSPENDED if fresh_info["suspended"] else AdapterPrepareStatus.ODDS_DROPPED,
+                    f"recheck_post_fill_invalid:odds={observed_odds}",
+                    observed_odds=observed_odds,
+                    health=health,
+                    audit_seq=fill_seq,
+                )
+
+        post_cap = self._scan_stake_cap_banner()
+        if post_cap.detected and (
+            post_cap.offered_max_stake_cents is None or post_cap.offered_max_stake_cents < stake_cents
+        ):
+            return _fail(
+                AdapterPrepareStatus.STAKE_CAPPED,
+                f"recheck_stake_capped:{post_cap.offered_max_stake_cents}<{stake_cents}",
+                observed_odds=observed_odds,
+                max_stake_cents=post_cap.offered_max_stake_cents,
+                health=health,
+                cap_banner=post_cap,
+                audit_seq=fill_seq,
+            )
+
+        payout_cents = self._read_betslip_payout_cents()
+        if payout_cents is None:
+            return _fail(
+                AdapterPrepareStatus.PAYOUT_MISMATCH,
+                "recheck_potential_payout_missing",
+                anomaly=AnomalyCode.DOM_SELECTOR_MISSING,
+                observed_odds=observed_odds,
+                health=health,
+                audit_seq=fill_seq,
+            )
+        floor_pay, round_pay = _expected_payout_bounds_cents(stake_cents, observed_odds)
+        if payout_cents <= stake_cents or min(abs(payout_cents - floor_pay), abs(payout_cents - round_pay)) > 2:
+            return _fail(
+                AdapterPrepareStatus.PAYOUT_MISMATCH,
+                f"recheck_potential_payout_mismatch:observed={payout_cents},expected~={round_pay}",
+                observed_odds=observed_odds,
+                payout_cents=payout_cents,
+                health=health,
+                audit_seq=fill_seq,
+            )
+
+        sub_sel, sub_btn, sub_err = self._locate_submit_button()
+        if sub_btn is None or sub_err is not None:
+            return _fail(
+                AdapterPrepareStatus.SUBMIT_UNAVAILABLE,
+                sub_err or "recheck_submit_button_unavailable",
+                anomaly=AnomalyCode.DOM_SELECTOR_MISSING,
+                observed_odds=observed_odds,
+                payout_cents=payout_cents,
+                health=health,
+                audit_seq=fill_seq,
+            )
+        sub_xy, sub_xy_err = self._prepare_click_target(sub_btn)
+        if sub_xy_err is not None or sub_xy is None:
+            return _fail(
+                AdapterPrepareStatus.SUBMIT_UNAVAILABLE,
+                f"recheck_submit_button_unclickable:{sub_xy_err}",
+                anomaly=AnomalyCode.DOM_SELECTOR_MISSING,
+                observed_odds=observed_odds,
+                payout_cents=payout_cents,
+                health=health,
+                audit_seq=fill_seq,
+            )
+
+        token = f"prep-{self._bookmaker}-{secrets.token_hex(8)}"
+        return PrepareLegResult(
+            ready=True,
+            status=AdapterPrepareStatus.READY,
+            bookmaker=self._bookmaker,
+            match_url=prepared.match_url,
+            market=prepared.market,
+            selection=prepared.selection,
+            stake_eur=valid_stake,
+            min_acceptable_odds=min_odds,
+            prepared_at=self._now(now_ts),
+            observed_odds=observed_odds,
+            potential_payout_cents=payout_cents,
+            max_stake_cents=post_cap.offered_max_stake_cents if post_cap.detected else None,
+            selection_id=leg_info["selection_id"] or prepared.selection_id,
+            market_id=prepared.market_id,
+            submit_selector=sub_sel,
+            submit_xy=sub_xy,
+            betslip_verified=True,
+            prepare_token=token,
+            session_health=health,
+            stake_cap_banner=post_cap if post_cap.detected else None,
+            anomaly_code=AnomalyCode.NONE,
+            reason="ok",
+            audit_step_seq=fill_seq,
+            metadata={
+                "selector_status": self._selectors.selector_status,
+                "rechecked_in_place": True,
                 "stake_selector": stake_sel,
             },
         )

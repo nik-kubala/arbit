@@ -42,6 +42,7 @@ from .pilot_contracts import (
     parse_timestamp_float,
     require_finite_ts,
     safe_decimal_str,
+    sanitize_latency_waterfall,
     sanitize_pilot_payload,
     sanitize_pilot_text,
     strip_url_query,
@@ -721,6 +722,8 @@ class AuditAttemptSession:
         with self._lock:
             clean = sanitize_pilot_payload(dict(summary))
             assert isinstance(clean, dict)
+            if isinstance(summary.get("latency_waterfall"), Mapping):
+                clean["latency_waterfall"] = sanitize_latency_waterfall(summary["latency_waterfall"])
             clean["attempt_id"] = self._attempt_id
             clean["step_count"] = self._step_seq
             pngs = sorted(
@@ -905,6 +908,8 @@ class PilotAuditStore:
         clean.setdefault("error_message", None)
         clean.setdefault("step_count", 0)
         clean["screenshot_count"] = len(pngs)
+        if isinstance(raw.get("latency_waterfall"), Mapping):
+            clean["latency_waterfall"] = sanitize_latency_waterfall(raw["latency_waterfall"])
         return clean
 
     def count_attempts(self) -> int:

@@ -1742,9 +1742,10 @@ class AuditAttemptSummary:
     is_partial: bool = False
     warnings: tuple[str, ...] = ()
     attempt_dir: Path | None = None
+    latency_waterfall: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "schema_version": self.schema_version,
             "attempt_id": self.attempt_id,
             "dir_name": self.dir_name,
@@ -1786,6 +1787,9 @@ class AuditAttemptSummary:
             "artifact_counts": dict(self.artifact_counts),
             "meta": dict(self.meta),
         }
+        if self.latency_waterfall is not None:
+            out["latency_waterfall"] = dict(self.latency_waterfall)
+        return out
 
     def to_viewer_dict(self) -> dict[str, Any]:
         """Extended JSON summary for ``AG-UI-SESSIONS`` / ``AG-PILOT-CORE`` API responses."""
@@ -2030,6 +2034,7 @@ class AuditRecorder:
         self._meta: dict[str, Any] = (
             dict(sanitize_audit_meta(meta)) if isinstance(meta, Mapping) else {}
         )
+        self._latency_waterfall: dict[str, Any] | None = None
 
         self._audit_root: Path = _ensure_secure_root(audit_root)
         self._attempt_dir: Path = _ensure_child_dir_secure(self._audit_root, self._dir_name)
@@ -2186,6 +2191,7 @@ class AuditRecorder:
             artifact_counts=dict(self._artifact_counts),
             meta=dict(self._meta),
             attempt_dir=self._attempt_dir,
+            latency_waterfall=dict(self._latency_waterfall) if self._latency_waterfall is not None else None,
         )
 
     def _write_summary_locked(self) -> AuditAttemptSummary:
@@ -2222,6 +2228,7 @@ class AuditRecorder:
         error_code: str | None = None,
         error_message: str | None = None,
         meta: Mapping[str, Any] | None = None,
+        latency_waterfall: Mapping[str, Any] | None = None,
     ) -> None:
         if execution_state is not None:
             self._execution_state = _normalize_state(execution_state)
@@ -2282,6 +2289,10 @@ class AuditRecorder:
             if not isinstance(meta, Mapping):
                 raise TypeError("meta must be a Mapping")
             self._meta.update(sanitize_audit_meta(meta))
+        if latency_waterfall is not None:
+            if not isinstance(latency_waterfall, Mapping):
+                raise TypeError("latency_waterfall must be a Mapping")
+            self._latency_waterfall = sanitize_audit_meta(dict(latency_waterfall))
 
         for tid in (self._leg1.get("ticket_id"), self._leg2.get("ticket_id"), self._storno.get("ticket_id")):
             if isinstance(tid, str) and tid and tid not in self._ticket_ids:
@@ -2581,6 +2592,7 @@ class AuditRecorder:
         leg2_ticket_id: str | None = None,
         storno: Mapping[str, Any] | None = None,
         meta: Mapping[str, Any] | None = None,
+        latency_waterfall: Mapping[str, Any] | None = None,
         finished_at: float | None = None,
     ) -> AuditAttemptSummary:
         """Finalize ``attempt.json``, release active lock, and enforce bounded retention."""
@@ -2618,6 +2630,7 @@ class AuditRecorder:
                     error_code=error_code,
                     error_message=resolved_err_msg,
                     meta=meta,
+                    latency_waterfall=latency_waterfall,
                 )
                 summary = self._write_summary_locked()
                 self._finished = True
@@ -2924,6 +2937,8 @@ def read_attempt(attempt_dir: Path | str) -> AuditAttemptBundle:
         )
         meta_raw = summary_raw.get("meta")
         meta = dict(meta_raw) if isinstance(meta_raw, dict) else {}
+        wf_raw = summary_raw.get("latency_waterfall")
+        latency_waterfall = sanitize_audit_meta(dict(wf_raw)) if isinstance(wf_raw, Mapping) else None
         parsed_schema_ver = _read_int_field(
             summary_raw, "schema_version", AUDIT_SCHEMA_VERSION, allow_negative=False
         )
@@ -2972,6 +2987,7 @@ def read_attempt(attempt_dir: Path | str) -> AuditAttemptBundle:
         last_action = last_step.get("action") if last_step else None
         ticket_ids = tuple(derived_tickets)
         meta = {}
+        latency_waterfall = None
         schema_ver = AUDIT_SCHEMA_VERSION
 
     is_partial = (
@@ -3027,6 +3043,7 @@ def read_attempt(attempt_dir: Path | str) -> AuditAttemptBundle:
         is_partial=is_partial,
         warnings=tuple(warnings),
         attempt_dir=dir_real,
+        latency_waterfall=latency_waterfall,
     )
 
     return AuditAttemptBundle(

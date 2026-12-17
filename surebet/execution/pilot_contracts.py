@@ -1137,6 +1137,7 @@ class PilotLegInput:
     market_name: str = ""
     selection_name: str = ""
     type_id: str = ""
+    observed_at: float | None = None
     extra: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_META)
 
 
@@ -1158,6 +1159,7 @@ class PilotOpportunity:
     competition: str = ""
     event: EventIdentity | Mapping[str, Any] | None = None
     detected_at: float | None = None
+    pilot_dispatched_at: float | None = None
     event_start_at: float | None = None
     is_live: bool = False
     # Raw Scanner/Inspector classifications (NEVER mutated by pilot!)
@@ -1227,6 +1229,7 @@ class PilotAttemptResult:
     halt_triggered: bool = False
     reason: str = ""
     audit_dir: str | None = None
+    latency_waterfall: Mapping[str, Any] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -2820,6 +2823,333 @@ def active_hours_window_for_service_day(
     }
 
 
+PILOT_LATENCY_WATERFALL_SCHEMA: str = "surebet.pilot.latency_waterfall.v1"
+WARM_POOL_STATES: frozenset[str] = frozenset({"off", "warming", "ready", "degraded", "tearing_down"})
+WARM_BROWSER_STATES: frozenset[str] = frozenset({"off", "warming", "ready", "busy", "error"})
+
+
+def _opt_nonneg_ms(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        fv = float(val)
+        if math.isfinite(fv):
+            return int(round(max(0.0, fv)))
+    return None
+
+
+def _opt_ts(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        fv = float(val)
+        if math.isfinite(fv) and fv > 0.0:
+            return round(fv, 6)
+    return None
+
+
+def _opt_num(val: Any, *, digits: int = 2) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        fv = float(val)
+        if math.isfinite(fv):
+            return round(fv, digits)
+    return None
+
+
+def compute_desired_warm(status_or_cfg: Mapping[str, Any]) -> tuple[bool, str]:
+    """Compute canonical ``(desired_warm, reason)`` from PilotStore status or config snapshot.
+
+    Warm pool is desired ONLY when:
+    ``(dry_run or live_enabled) and not halted and in_active_hours and not vnc_active``.
+    """
+    if not isinstance(status_or_cfg, Mapping):
+        return False, "mode_off"
+    cfg = status_or_cfg.get("config") if isinstance(status_or_cfg.get("config"), Mapping) else status_or_cfg
+    halted = bool(status_or_cfg.get("halted", cfg.get("halted", False)))
+    if halted:
+        return False, "pilot_halted"
+    live_enabled = bool(cfg.get("live_enabled", False))
+    dry_run = bool(cfg.get("dry_run", False))
+    if not (live_enabled or dry_run):
+        return False, "mode_off"
+    ah = status_or_cfg.get("active_hours")
+    if isinstance(ah, Mapping) and ah.get("enabled") is True and ah.get("in_window") is False:
+        return False, "outside_active_hours"
+    sessions = status_or_cfg.get("sessions")
+    if isinstance(sessions, Mapping):
+        for bk in PILOT_BOOKMAKERS:
+            s = sessions.get(bk)
+            if isinstance(s, Mapping):
+                if bool(s.get("login_active")) or str(s.get("status") or "").strip().lower() == "login_in_progress":
+                    return False, "vnc_login_active"
+    return True, ("mode_live" if live_enabled else "mode_dry_run")
+
+
+def normalize_warm_pool(
+    raw: Mapping[str, Any] | None,
+    *,
+    desired_warm: bool | None = None,
+    reason: str | None = None,
+) -> dict[str, Any]:
+    """Normalize ``warm_pool`` to the locked R24 contract (strict enum & secret-free fields)."""
+    src = raw if isinstance(raw, Mapping) else {}
+    raw_browsers = src.get("browsers") if isinstance(src.get("browsers"), Mapping) else {}
+    browsers: dict[str, dict[str, Any]] = {}
+    rss_sum = 0.0
+    rss_seen = False
+    for bk in PILOT_BOOKMAKERS:
+        b = raw_browsers.get(bk) if isinstance(raw_browsers.get(bk), Mapping) else {}
+        st = str(b.get("state") or "off").strip().lower()
+        if st not in WARM_BROWSER_STATES:
+            st = "off"
+        bmode = str(b.get("browser_mode") or ("warm" if st in ("ready", "busy") else "off")).strip().lower()
+        if bmode not in ("warm", "off"):
+            bmode = "off"
+        parked_raw = b.get("parked_url")
+        parked_url = sanitize_pilot_text(str(parked_raw))[:120] if isinstance(parked_raw, str) and parked_raw.strip() else None
+        rss_mib = _opt_num(b.get("rss_mib"), digits=1)
+        if rss_mib is not None and rss_mib >= 0.0:
+            rss_sum += rss_mib
+            rss_seen = True
+        else:
+            rss_mib = None
+        tc_raw = b.get("tab_count", 0)
+        tab_count = int(tc_raw) if isinstance(tc_raw, int) and not isinstance(tc_raw, bool) and tc_raw >= 0 else 0
+        err_raw = b.get("last_error")
+        last_error = sanitize_pilot_text(str(err_raw))[:200] if isinstance(err_raw, str) and err_raw.strip() else None
+        browsers[bk] = {
+            "state": st,
+            "browser_mode": bmode,
+            "parked_url": parked_url,
+            "rss_mib": rss_mib,
+            "tab_count": tab_count,
+            "warmed_at": _opt_ts(b.get("warmed_at")),
+            "last_used_at": _opt_ts(b.get("last_used_at")),
+            "last_error": last_error,
+        }
+
+    eff_desired = bool(src.get("desired_warm", False)) if desired_warm is None else bool(desired_warm)
+    eff_reason = sanitize_pilot_text(
+        str(reason if reason is not None else (src.get("reason") or ("mode_dry_run" if eff_desired else "mode_off")))
+    )[:120]
+    raw_state = str(src.get("state") or "").strip().lower()
+    if raw_state in WARM_POOL_STATES:
+        pool_state = raw_state
+    else:
+        b_states = [browsers[bk]["state"] for bk in PILOT_BOOKMAKERS]
+        if not eff_desired:
+            pool_state = "off" if all(s in ("off", "error") for s in b_states) else "tearing_down"
+        elif any(s == "warming" for s in b_states):
+            pool_state = "warming"
+        elif all(s in ("ready", "busy") for s in b_states):
+            pool_state = "ready"
+        else:
+            pool_state = "degraded"
+
+    total_rss = _opt_num(src.get("total_rss_mib"), digits=1)
+    if total_rss is None and rss_seen:
+        total_rss = round(rss_sum, 1)
+
+    return {
+        "desired_warm": eff_desired,
+        "reason": eff_reason,
+        "state": pool_state,
+        "browsers": browsers,
+        "total_rss_mib": total_rss,
+        "updated_at": _opt_ts(src.get("updated_at")),
+    }
+
+
+def _normalize_waterfall_leg(raw: Mapping[str, Any] | None) -> dict[str, Any]:
+    src = raw if isinstance(raw, Mapping) else {}
+    bmode = str(src.get("browser_mode") or "cold_fallback").strip().lower()
+    if bmode not in ("warm", "cold_fallback"):
+        bmode = "cold_fallback"
+    outcome = sanitize_pilot_text(str(src.get("outcome") or "not_run"))[:120]
+    return {
+        "browser_mode": bmode,
+        "browser_ready_ms": _opt_nonneg_ms(src.get("browser_ready_ms")),
+        "open_match_started_at": _opt_ts(src.get("open_match_started_at")),
+        "open_match_done_ms": _opt_nonneg_ms(src.get("open_match_done_ms")),
+        "check_login_ms": _opt_nonneg_ms(src.get("check_login_ms")),
+        "select_and_odds_ms": _opt_nonneg_ms(src.get("select_and_odds_ms")),
+        "fill_stake_ms": _opt_nonneg_ms(src.get("fill_stake_ms")),
+        "ready_for_submit_at": _opt_ts(src.get("ready_for_submit_at")),
+        "total_prep_ms": _opt_nonneg_ms(src.get("total_prep_ms")),
+        "outcome": outcome,
+    }
+
+
+def _normalize_live_submit_waterfall(raw: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(raw, Mapping):
+        return None
+    l1_start = _opt_ts(raw.get("leg1_submit_started_at"))
+    l1_conf = _opt_ts(raw.get("leg1_confirmed_at"))
+    l2_start = _opt_ts(raw.get("leg2_submit_started_at"))
+    l2_conf = _opt_ts(raw.get("leg2_confirmed_at"))
+    l1_ms = _opt_nonneg_ms(raw.get("leg1_submit_ms"))
+    if l1_ms is None and l1_start is not None and l1_conf is not None:
+        l1_ms = int(round(max(0.0, (l1_conf - l1_start) * 1000.0)))
+    l2_ms = _opt_nonneg_ms(raw.get("leg2_submit_ms"))
+    if l2_ms is None and l2_start is not None and l2_conf is not None:
+        l2_ms = int(round(max(0.0, (l2_conf - l2_start) * 1000.0)))
+    gap_ms = _opt_nonneg_ms(raw.get("leg1_to_leg2_gap_ms"))
+    if gap_ms is None and l1_conf is not None and l2_start is not None:
+        gap_ms = int(round(max(0.0, (l2_start - l1_conf) * 1000.0)))
+    return {
+        "leg1_submit_started_at": l1_start,
+        "leg1_confirmed_at": l1_conf,
+        "leg1_submit_ms": l1_ms,
+        "leg2_submit_started_at": l2_start,
+        "leg2_confirmed_at": l2_conf,
+        "leg2_submit_ms": l2_ms,
+        "leg1_to_leg2_gap_ms": gap_ms,
+    }
+
+
+def build_latency_waterfall(
+    *,
+    mode: str,
+    leg1_odds_observed_at: float | None = None,
+    leg2_odds_observed_at: float | None = None,
+    arb_detected_at: float | None = None,
+    pilot_dispatched_at: float | None = None,
+    exec_broker_received_at: float | None = None,
+    parallel_prep_started_at: float | None = None,
+    barrier_passed_at: float | None = None,
+    finished_at: float | None = None,
+    legs: Mapping[str, Mapping[str, Any]] | None = None,
+    live_submit: Mapping[str, Any] | None = None,
+    parallel_prep_wall_ms: float | None = None,
+    peak_cpu_psi_avg10: float | None = None,
+    peak_mem_mib: float | None = None,
+) -> dict[str, Any]:
+    """Build a strictly schema-locked, secret-free ``surebet.pilot.latency_waterfall.v1`` dict."""
+    norm_mode = "live" if str(mode or "").strip().lower() == "live" else "dry_run"
+    obs1 = _opt_ts(leg1_odds_observed_at)
+    obs2 = _opt_ts(leg2_odds_observed_at)
+    obs_vals = [t for t in (obs1, obs2) if t is not None]
+    oldest_odds = min(obs_vals) if obs_vals else None
+    det = _opt_ts(arb_detected_at)
+    disp = _opt_ts(pilot_dispatched_at)
+    brk = _opt_ts(exec_broker_received_at)
+    prep_st = _opt_ts(parallel_prep_started_at)
+    bar_at = _opt_ts(barrier_passed_at)
+    fin_at = _opt_ts(finished_at)
+
+    age1_ms = int(round(max(0.0, (det - obs1) * 1000.0))) if (det is not None and obs1 is not None) else None
+    age2_ms = int(round(max(0.0, (det - obs2) * 1000.0))) if (det is not None and obs2 is not None) else None
+
+    src_legs = legs if isinstance(legs, Mapping) else {}
+    norm_legs = {
+        PILOT_LEG1_BOOKMAKER: _normalize_waterfall_leg(src_legs.get(PILOT_LEG1_BOOKMAKER)),
+        PILOT_LEG2_BOOKMAKER: _normalize_waterfall_leg(src_legs.get(PILOT_LEG2_BOOKMAKER)),
+    }
+    bmodes = {norm_legs[bk]["browser_mode"] for bk in PILOT_BOOKMAKERS}
+    if bmodes == {"warm"}:
+        top_bmode = "warm"
+    elif bmodes == {"cold_fallback"}:
+        top_bmode = "cold_fallback"
+    else:
+        top_bmode = "mixed"
+
+    ready_candidates = [
+        t
+        for t in (
+            norm_legs[PILOT_LEG1_BOOKMAKER]["ready_for_submit_at"],
+            norm_legs[PILOT_LEG2_BOOKMAKER]["ready_for_submit_at"],
+        )
+        if t is not None
+    ]
+    ref_ready_at = bar_at or (max(ready_candidates) if ready_candidates else fin_at)
+    det_to_ready = (
+        int(round(max(0.0, (ref_ready_at - det) * 1000.0)))
+        if (ref_ready_at is not None and det is not None)
+        else None
+    )
+    oldest_to_ready = (
+        int(round(max(0.0, (ref_ready_at - oldest_odds) * 1000.0)))
+        if (ref_ready_at is not None and oldest_odds is not None)
+        else None
+    )
+    disp_to_brk = (
+        int(round(max(0.0, (brk - disp) * 1000.0)))
+        if (brk is not None and disp is not None)
+        else None
+    )
+    wall_ms = _opt_nonneg_ms(parallel_prep_wall_ms)
+    if wall_ms is None and prep_st is not None and ref_ready_at is not None:
+        wall_ms = int(round(max(0.0, (ref_ready_at - prep_st) * 1000.0)))
+
+    return {
+        "schema_version": PILOT_LATENCY_WATERFALL_SCHEMA,
+        "mode": norm_mode,
+        "browser_mode": top_bmode,
+        "leg1_bookmaker": PILOT_LEG1_BOOKMAKER,
+        "leg2_bookmaker": PILOT_LEG2_BOOKMAKER,
+        "leg1_odds_observed_at": obs1,
+        "leg2_odds_observed_at": obs2,
+        "oldest_odds_at": oldest_odds,
+        "arb_detected_at": det,
+        "leg1_age_at_detection_ms": age1_ms,
+        "leg2_age_at_detection_ms": age2_ms,
+        "pilot_dispatched_at": disp,
+        "exec_broker_received_at": brk,
+        "parallel_prep_started_at": prep_st,
+        "barrier_passed_at": bar_at,
+        "finished_at": fin_at,
+        "legs": norm_legs,
+        "live_submit": _normalize_live_submit_waterfall(live_submit),
+        "detected_to_ready_ms": det_to_ready,
+        "oldest_odds_to_ready_ms": oldest_to_ready,
+        "dispatch_to_broker_ms": disp_to_brk,
+        "parallel_prep_wall_ms": wall_ms,
+        "peak_cpu_psi_avg10": _opt_num(peak_cpu_psi_avg10, digits=2),
+        "peak_mem_mib": _opt_num(peak_mem_mib, digits=1),
+    }
+
+
+def sanitize_latency_waterfall(raw: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """Validate and sanitize an already-built ``latency_waterfall`` mapping (drops any extra/secret keys)."""
+    if not isinstance(raw, Mapping):
+        return None
+    wf = build_latency_waterfall(
+        mode=str(raw.get("mode") or "dry_run"),
+        leg1_odds_observed_at=raw.get("leg1_odds_observed_at"),
+        leg2_odds_observed_at=raw.get("leg2_odds_observed_at"),
+        arb_detected_at=raw.get("arb_detected_at"),
+        pilot_dispatched_at=raw.get("pilot_dispatched_at"),
+        exec_broker_received_at=raw.get("exec_broker_received_at"),
+        parallel_prep_started_at=raw.get("parallel_prep_started_at"),
+        barrier_passed_at=raw.get("barrier_passed_at"),
+        finished_at=raw.get("finished_at"),
+        legs=raw.get("legs") if isinstance(raw.get("legs"), Mapping) else None,
+        live_submit=raw.get("live_submit") if isinstance(raw.get("live_submit"), Mapping) else None,
+        parallel_prep_wall_ms=raw.get("parallel_prep_wall_ms"),
+        peak_cpu_psi_avg10=raw.get("peak_cpu_psi_avg10"),
+        peak_mem_mib=raw.get("peak_mem_mib"),
+    )
+    # Preserve explicit browser_mode override & pre-computed ms fallbacks if timestamps were partial
+    raw_bm = str(raw.get("browser_mode") or "").strip().lower()
+    if raw_bm in ("warm", "cold_fallback", "mixed"):
+        wf["browser_mode"] = raw_bm
+    for k in (
+        "leg1_age_at_detection_ms",
+        "leg2_age_at_detection_ms",
+        "detected_to_ready_ms",
+        "oldest_odds_to_ready_ms",
+        "dispatch_to_broker_ms",
+        "parallel_prep_wall_ms",
+    ):
+        if wf.get(k) is None:
+            fb = _opt_nonneg_ms(raw.get(k))
+            if fb is not None:
+                wf[k] = fb
+    return wf
+
+
 __all__ = [
     "AuditStepRecorder",
     "CRITICAL_HALT_ANOMALIES",
@@ -2845,6 +3175,7 @@ __all__ = [
     "PILOT_HARD_MAX_STAKE_EUR",
     "PILOT_KEEPALIVE_STAGGER_SEC",
     "PILOT_KEEPALIVE_STATUSES",
+    "PILOT_LATENCY_WATERFALL_SCHEMA",
     "PILOT_LEG1_BOOKMAKER",
     "PILOT_LEG2_BOOKMAKER",
     "PILOT_MAX_KEEPALIVE_INTERVAL_SEC",
@@ -2887,18 +3218,24 @@ __all__ = [
     "PilotValidationError",
     "SessionHealthResult",
     "TINY_VALID_PNG",
+    "WARM_BROWSER_STATES",
+    "WARM_POOL_STATES",
     "active_hours_window_for_service_day",
     "adapt_kwarg_adapter",
     "anomaly_from_access_gate",
+    "build_latency_waterfall",
     "compute_active_hours_offset",
+    "compute_desired_warm",
     "format_eur_cents_short",
     "format_eur_exact",
     "is_pilot_env_live_allowed",
+    "normalize_warm_pool",
     "parse_timestamp_float",
     "pilot_service_day",
     "require_finite_ts",
     "require_strict_int",
     "safe_decimal_str",
+    "sanitize_latency_waterfall",
     "sanitize_pilot_payload",
     "sanitize_pilot_text",
     "strip_url_query",
