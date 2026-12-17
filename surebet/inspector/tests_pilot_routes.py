@@ -241,8 +241,8 @@ class _RevokingPilotServiceWrapper:
     def force_pilot_off(self, reason: str) -> None:
         self.store.force_pilot_off(reason)
 
-    def update_session_state(self, bookmaker: str, session_snapshot: dict) -> None:
-        self.store.update_session_state(bookmaker, session_snapshot)
+    def update_session_state(self, bookmaker: str, session_snapshot: dict, **kwargs) -> None:
+        self.store.update_session_state(bookmaker, session_snapshot, **kwargs)
 
 
 def _create_sample_audit(audit_root: Path, attempt_id: str, *, started_at: float, mode: str, status: str, date_sk: str) -> Path:
@@ -1154,6 +1154,7 @@ class PilotRoutesTest(unittest.TestCase):
                 # UnconfiguredSessionBridge fails closed with 503 vnc_helper_unavailable
                 st, _, raw = _call(port2, "POST", "/api/pilot/session/FortunaSK/login-start", {}, headers=POST_CREDS)
                 self.assertEqual((st, json.loads(raw)["error"]), (503, "vnc_helper_unavailable"))
+                self.assertIsNone(reopened.build_status()["vnc_active_bookmaker"])
 
             # Happy-path _setup_pilot wires real PilotStore + PilotAuditStore into RouteRegistry
             setup_routes = RouteRegistry()
@@ -2405,6 +2406,7 @@ class PilotRoutesTest(unittest.TestCase):
                     *,
                     bookmaker=None,
                     reason: str = "teardown",
+                    holdoff_sec: float | None = None,
                     timeout_sec: float | None = None,
                 ) -> dict:
                     self.teardown_calls.append({"bookmaker": bookmaker, "reason": reason})
@@ -2449,7 +2451,7 @@ class PilotRoutesTest(unittest.TestCase):
                         port, "POST", "/api/pilot/session/FortunaSK/login-start", body={}, headers=POST_CREDS
                     )
                     self.assertEqual(st_ls, 200, raw_ls)
-                    self.assertEqual(events[0], ("exec_warm_teardown", "FortunaSK", "vnc_login_start:FortunaSK"))
+                    self.assertEqual(events[0], ("exec_warm_teardown", None, "vnc_login_start:FortunaSK"))
                     self.assertEqual(events[1], ("bridge_login_start", "FortunaSK"))
 
                     # Active FortunaSK VNC rejects a cross-book logout with zero side effects...
@@ -2472,7 +2474,7 @@ class PilotRoutesTest(unittest.TestCase):
                         port, "POST", "/api/pilot/session/NikeSK/logout", body={}, headers=POST_CREDS
                     )
                     self.assertEqual(st_lo, 200, raw_lo)
-                    self.assertEqual(events[0], ("exec_warm_teardown", "NikeSK", "session_logout:NikeSK"))
+                    self.assertEqual(events[0], ("exec_warm_teardown", None, "session_logout:NikeSK"))
                     self.assertEqual(events[1], ("bridge_logout", "NikeSK"))
 
                     # 3) If exec_client is mid-attempt (409 single_flight_busy) -> 409 execution_in_progress, 0 bridge calls!
@@ -2484,8 +2486,7 @@ class PilotRoutesTest(unittest.TestCase):
                     self.assertEqual(st_b1, 409, raw_b1)
                     self.assertEqual(json.loads(raw_b1)["error"], "execution_in_progress")
                     self.assertEqual([e[0] for e in events], ["exec_warm_teardown"])
-                    self.assertEqual(store.build_status()["vnc_active_bookmaker"], "FortunaSK")
-                    self.assertEqual(_call(port, "POST", "/api/pilot/session/FortunaSK/login-stop", {}, headers=POST_CREDS)[0], 200)
+                    self.assertIsNone(store.build_status()["vnc_active_bookmaker"])
 
                     events.clear()
                     st_b2, _, raw_b2 = _call(
@@ -2653,7 +2654,9 @@ class PilotRoutesTest(unittest.TestCase):
                         return {"ok": False, "error": "internal_teardown_error"}
                     if m == "enoent":
                         raise PilotDeferError("exec_broker_unavailable", "stopped", os_errno=_errno.ENOENT)
-                    return {"ok": True, "torn_down": ["FortunaSK"]}
+                    if m == "partial":
+                        return {"ok": True, "torn_down": ["FortunaSK"]}
+                    return {"ok": True, "torn_down": ["FortunaSK", "NikeSK"]}
 
                 def check_session_health(self, bookmaker: str, *, timeout_sec: float = 45.0) -> dict:
                     del timeout_sec
@@ -2684,8 +2687,17 @@ class PilotRoutesTest(unittest.TestCase):
                     self.assertEqual(json.loads(raw_f)["error"], "warm_teardown_failed", bad_mode)
                     self.assertEqual(bridge_calls, [], bad_mode)
 
-                # 2) ENOENT (exec-broker actually stopped) cleanly allows login-start to proceed!
-                td_mode[0] = "enoent"
+                # A configured broker must confirm both closures before login starts.
+                for bad_mode in ("enoent", "timeout", "partial", "non_ok"):
+                    td_mode[0] = bad_mode
+                    st, _, raw = _call(port, "POST", "/api/pilot/session/FortunaSK/login-start", {}, headers=POST_CREDS)
+                    self.assertEqual((st, json.loads(raw)["error"]), (503, "warm_teardown_failed"), bad_mode)
+                    cur = store.build_status()
+                    self.assertIsNone(cur["vnc_active_bookmaker"])
+                    self.assertFalse(cur["session_action_active"])
+                    self.assertTrue(cur["live_enabled"])
+                    self.assertEqual(bridge_calls, [])
+                td_mode[0] = "ok"
                 bridge_calls.clear()
                 st_ok, _, raw_ok = _call(
                     port, "POST", "/api/pilot/session/FortunaSK/login-start", body={}, headers=POST_CREDS
@@ -2774,6 +2786,173 @@ class PilotRoutesTest(unittest.TestCase):
                     for sess in (json.loads(raw)["session"], store.build_status()["sessions"]["TipsportSK"]):
                         self.assertEqual(sess["status"], expected)
                         self.assertIsNone(sess["balance_minor"])
+
+    def test_check_promotes_host_vnc_through_engine_from_guest_or_fresh(self):
+        from ..execution.journal import ExecutionJournal
+        from ..execution.pilot_engine import PilotEngine
+
+        with _tmp_dir() as tmp:
+            root = Path(tmp).resolve()
+            auth, store, _, bridge, audit_dir, _ = self._make_stack(root)
+            now = 1797424230.0
+            store.update_config({"mode": "dry_run"})
+            journal = ExecutionJournal(root / "journal.sqlite3")
+            self.addCleanup(journal.close)
+            engine = PilotEngine(store, journal, PilotAuditStore(audit_dir), clock=lambda: now)
+            routes = RouteRegistry()
+            register_pilot_routes(routes, engine, ORIGIN, auth, session_bridge=bridge, clock=lambda: now)
+            with _running_server(routes) as port:
+                for prior, extra, expected in (
+                    ({"guest_detected": True}, {}, "login_in_progress"),
+                    ({"logged_in": True, "balance_minor": 4500}, {"active_browser_lock": True}, "login_in_progress"),
+                    ({"guest_detected": True}, {"http_status": 403}, "needs_attention"),
+                ):
+                    store.update_session_state("Tipos", prior)
+                    bridge.check_responses["Tipos"] = {
+                        "ok": True, "bookmaker": "Tipos", "status": "login_in_progress",
+                        "reason": "active_vnc_login_session", "logged_in": False, "vnc_login_active": True,
+                        "needs_attention": False, "profile_exists": True, "perms_ok": True, **extra,
+                    }
+                    st, _, raw = _call(port, "POST", "/api/pilot/session/Tipos/check", {}, headers=POST_CREDS)
+                    self.assertEqual(st, 200, raw)
+                    status = json.loads(_call(port, "GET", "/api/pilot/status", headers=GET_CREDS)[2])
+                    for view in (json.loads(raw)["status"], status, store.build_status()):
+                        self.assertEqual(view["vnc_active_bookmaker"], "Tipos")
+                        self.assertFalse(view["session_action_active"])
+                        self.assertTrue(view["dry_run"])
+                        self.assertEqual(view["sessions"]["Tipos"]["status"], expected)
+                        self.assertIsNone(view["sessions"]["Tipos"]["balance_minor"])
+                    self.assertFalse(status["warm_pool"]["desired_warm"])
+                    self.assertEqual(_call(port, "POST", "/api/pilot/session/FortunaSK/check", {}, headers=POST_CREDS)[0], 409)
+                    self.assertEqual(_call(port, "POST", "/api/pilot/session/Tipos/login-stop", {}, headers=POST_CREDS)[0], 200)
+
+    def test_whole_pool_stops_before_bridge_and_get_cannot_rewarm_during_reservation(self):
+        with _tmp_dir() as tmp:
+            auth, store, service, bridge, _, _ = self._make_stack(Path(tmp).resolve())
+            pair = ("FortunaSK", "NikeSK")
+            events = []
+            during = []
+            slots = {}
+
+            def health(**kwargs):
+                return {"ok": True, "warm_pool": {"desired_warm": False, "browsers": slots.copy()}}
+
+            def teardown(*, bookmaker, **kwargs):
+                events.append(("teardown", bookmaker))
+                slots.update({bk: {"state": "off"} for bk in pair if bookmaker in (None, bk)})
+                st, _, raw = _call(port, "GET", "/api/pilot/status", headers=GET_CREDS)
+                during.append((st, json.loads(raw)))
+                return {"ok": True, "torn_down": list(pair), "warm_pool": {
+                    "desired_warm": False, "state": "off", "browsers": slots.copy(),
+                }}
+
+            def at_bridge(action, bk):
+                cur = store.build_status()
+                events.append((action, bk, [slots[b]["state"] for b in pair],
+                               cur["session_action_active"], cur["vnc_active_bookmaker"]))
+
+            client = SimpleNamespace(health=health, warm_teardown=teardown)
+            routes = RouteRegistry()
+            register_pilot_routes(routes, service, ORIGIN, auth, session_bridge=bridge, exec_client=client,
+                                  clock=lambda: 1797424230.0)
+            with _running_server(routes) as port:
+                for bk in ("Tipos", "FortunaSK"):
+                    for action in ("check", "logout", "login-start"):
+                        store.update_config({"mode": "dry_run"})
+                        slots.update({b: {"state": "ready"} for b in pair})
+                        events.clear()
+                        bridge.on_before_call = at_bridge
+                        st, _, raw = _call(port, "POST", f"/api/pilot/session/{bk}/{action}", {}, headers=POST_CREDS)
+                        self.assertEqual(st, 200, raw)
+                        login = action == "login-start"
+                        self.assertEqual(events, [
+                            ("teardown", None), (action, bk, ["off", "off"], not login, bk if login else None),
+                        ])
+                        get_code, status = during.pop()
+                        self.assertEqual(get_code, 200)
+                        self.assertTrue(status["session_action_active"])
+                        self.assertIsNone(status["vnc_active_bookmaker"])
+                        self.assertFalse(status["warm_pool"]["desired_warm"])
+                        self.assertFalse(json.loads(raw)["status"]["session_action_active"])
+                        if bk == "Tipos":
+                            self.assertTrue(store.build_status()["dry_run"])
+                        if login:
+                            self.assertEqual(_call(port, "POST", f"/api/pilot/session/{bk}/login-stop", {}, headers=POST_CREDS)[0], 200)
+
+    def test_start_rejects_bad_pool_revoked_auth_and_missing_socket_before_promotion(self):
+        with _tmp_dir() as tmp:
+            root = Path(tmp).resolve()
+            auth, store, service, bridge, _, _ = self._make_stack(root)
+            store.update_config({"mode": "dry_run"})
+            calls = []
+            pair = ["FortunaSK", "NikeSK"]
+            replies = [
+                {"ok": True}, {"ok": True, "torn_down": ["NikeSK", "NikeSK"]},
+                {"ok": True, "torn_down": pair, "warm_pool": {
+                    "state": "off", "desired_warm": False,
+                    "browsers": {"FortunaSK": {"state": "ready"}, "NikeSK": {"state": "off"}},
+                }},
+            ]
+
+            def teardown(**kwargs):
+                calls.append("teardown")
+                if replies:
+                    return replies.pop()
+                _write_auth(auth, KEY_ALT)
+                return {"ok": True, "torn_down": pair}
+
+            routes = RouteRegistry()
+            client = SimpleNamespace(warm_teardown=teardown)
+            register_pilot_routes(routes, service, ORIGIN, auth, session_bridge=bridge, exec_client=client)
+            path = "/api/pilot/session/FortunaSK/login-start"
+            with _running_server(routes) as port:
+                self.assertEqual(_call(port, "POST", path, {}, headers={})[0], 403)
+                self.assertFalse(calls)
+                for expected in (503, 503, 503, 403):
+                    self.assertEqual(_call(port, "POST", path, {}, headers=POST_CREDS)[0], expected)
+                    cur = store.build_status()
+                    self.assertFalse(cur["session_action_active"])
+                    self.assertIsNone(cur["vnc_active_bookmaker"])
+                    self.assertTrue(cur["dry_run"])
+                self.assertFalse(bridge.calls)
+            _write_auth(auth)
+            routes = RouteRegistry()
+            register_pilot_routes(routes, service, ORIGIN, auth, session_bridge=UnixSocketSessionBridge(root / "absent.sock"))
+            with _running_server(routes) as port:
+                st, _, raw = _call(port, "POST", path, {}, headers=POST_CREDS)
+                self.assertEqual((st, json.loads(raw)["error"]), (503, "vnc_helper_unavailable"))
+                self.assertIsNone(store.build_status()["vnc_active_bookmaker"])
+                self.assertFalse(store.build_status()["session_action_active"])
+                self.assertTrue(store.build_status()["dry_run"])
+
+    def test_socket_start_lost_reply_keeps_vnc_after_dispatch(self):
+        with _tmp_dir() as tmp, socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            root = Path(tmp).resolve()
+            auth, store, service, _, _, _ = self._make_stack(root)
+            sock_path = root / "login.sock"
+            listener.bind(str(sock_path))
+            listener.listen(1)
+            listener.settimeout(3)
+            seen = []
+
+            def lose_reply():
+                conn, _ = listener.accept()
+                with conn, conn.makefile("rb") as reader:
+                    req = json.loads(reader.readline(4096))
+                    status = store.build_status()
+                    seen.append((req, status["vnc_active_bookmaker"], status["session_action_active"]))
+
+            routes = RouteRegistry()
+            register_pilot_routes(routes, service, ORIGIN, auth, session_bridge=UnixSocketSessionBridge(sock_path))
+            thread = Thread(target=lose_reply, daemon=True)
+            thread.start()
+            with _running_server(routes) as port:
+                st, _, raw = _call(port, "POST", "/api/pilot/session/Tipos/login-start", {}, headers=POST_CREDS)
+                self.assertEqual((st, json.loads(raw)["error"]), (503, "vnc_helper_unavailable"))
+                thread.join(timeout=3)
+                self.assertEqual(seen, [({"action": "login-start", "bookmaker": "Tipos"}, "Tipos", False)])
+                self.assertEqual(store.build_status()["vnc_active_bookmaker"], "Tipos")
+                self.assertEqual(_call(port, "POST", "/api/pilot/session/NikeSK/check", {}, headers=POST_CREDS)[0], 409)
 
     def test_reservation_covers_bridge_io_and_uncertain_vnc_until_confirmed_stop(self):
         with _tmp_dir() as tmp:
@@ -2874,7 +3053,7 @@ class PilotRoutesTest(unittest.TestCase):
             store.update_session_state = _tracked_update
 
             bridge = _FakeSessionBridge()
-            exec_calls: list[tuple[str, str]] = []
+            exec_calls: list[tuple[str, str | None]] = []
             exec_health_calls: list[str] = []
 
             class _ExecFake:
@@ -2893,9 +3072,9 @@ class PilotRoutesTest(unittest.TestCase):
                         },
                     }
 
-                def warm_teardown(self, *, bookmaker=None, reason: str = "", timeout_sec: float | None = None) -> dict:
+                def warm_teardown(self, *, bookmaker=None, reason: str = "", holdoff_sec=None, timeout_sec=None) -> dict:
                     exec_calls.append(("warm_teardown", bookmaker))
-                    return {"ok": True, "torn_down": [bookmaker]}
+                    return {"ok": True, "torn_down": ["FortunaSK", "NikeSK"]}
 
                 def check_session_health(self, bookmaker: str, *, timeout_sec: float = 45.0) -> dict:
                     exec_health_calls.append(bookmaker)
@@ -2931,7 +3110,7 @@ class PilotRoutesTest(unittest.TestCase):
                 self.assertEqual(keepalive_st, 400, raw_ka)
                 self.assertEqual(json.loads(raw_ka)["error"], "invalid_bookmaker")
 
-                # Every non-pair book: check goes bridge -> store, never the pair warm/exec path.
+                # Non-pair books release the pool but never become a warm/exec target.
                 for bk in ("Tipos", "TipsportSK", "Synottip", "Stake", "MonacoBetSK"):
                     exec_calls.clear()
                     exec_health_calls.clear()
@@ -2942,7 +3121,7 @@ class PilotRoutesTest(unittest.TestCase):
                     self.assertNotIn(f"SECRET-COOKIE-{bk.upper()}".encode(), raw_c)
                     self.assertEqual(json.loads(raw_c)["session"]["balance_minor"], 5000)
                     self.assertEqual(bridge.calls, [("check", bk)])
-                    self.assertEqual(exec_calls, [], bk)
+                    self.assertEqual(exec_calls, [("warm_teardown", None)], bk)
                     self.assertEqual(exec_health_calls, [], bk)
                     self.assertEqual(custom_store_calls, [bk], bk)
                     st_s, _, raw_s = _call(port, "GET", "/api/pilot/status", headers=GET_CREDS)
@@ -2952,7 +3131,8 @@ class PilotRoutesTest(unittest.TestCase):
                         exec_calls.clear()
                         stx, _, rawx = _call(port, "POST", f"/api/pilot/session/{bk}/{act}", body={}, headers=POST_CREDS)
                         self.assertEqual(stx, 200, (bk, act, rawx))
-                        self.assertEqual(exec_calls, [], (bk, act))
+                        self.assertEqual(exec_calls, [] if act == "login-stop" else [("warm_teardown", None)], (bk, act))
+                        self.assertTrue(json.loads(rawx)["status"]["dry_run"])
                         if act == "logout":
                             self.assertFalse(json.loads(rawx)["pilot_disabled"])
                             self.assertTrue(json.loads(rawx)["cookies_wiped"])
