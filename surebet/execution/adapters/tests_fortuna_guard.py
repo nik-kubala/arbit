@@ -125,6 +125,40 @@ class FortunaIdentityTests(unittest.TestCase):
                 self.assertEqual(state['selection_clicks'], 1)
                 self.assertEqual(state['stake_el'].fill_history, [])
 
+    def test_payout_must_still_be_unique_and_exact_after_scroll(self):
+        for stage in ('prepare', 'recheck', 'refill'):
+            for change in ('hidden', 'duplicate', 'conflict', 'unreadable', 'cent', 'extra_amount'):
+                with self.subTest(stage=stage, change=change):
+                    driver, state = _build_fortuna_match_driver()
+                    adapter = FortunaSKAdapter(driver)
+                    if stage != 'prepare':
+                        original = self.prepare(driver, adapter)
+                        self.assertTrue(original.ready, original.reason)
+
+                    def on_scroll():
+                        payout = state['payout_el']
+                        if change == 'cent':
+                            # Within the normal rounding tolerance, but not the observed amount.
+                            payout.text = '12,91 €' if stage == 'refill' else '10,76 €'
+                        elif change == 'extra_amount':
+                            payout.text += ' / 77,00 €'
+                        else:
+                            value = {'conflict': '77,00 €', 'unreadable': '—'}.get(change, payout.text)
+                            state['betslip_wrapper'].children['.betslip-financial'] = [
+                                FakeElement(text='Možná výhra: ' + value, visible=change != 'hidden')
+                            ]
+
+                    with patch.object(state['submit_btn'], 'scroll_into_view', side_effect=on_scroll) as scroll:
+                        if stage == 'prepare':
+                            result = self.prepare(driver, adapter)
+                        else:
+                            result = adapter.recheck_prepared_leg(original, new_stake_eur=6 if stage == 'refill' else None)
+                    scroll.assert_called_once()
+                    self.assertEqual(result.ready, change == 'hidden', result.reason)
+                    if not result.ready:
+                        self.assertIsNone(result.prepare_token)
+                    self.assertEqual(state['submit_clicks'], 0)
+
     def test_native_id_and_market_cannot_change_after_either_fill(self):
         for n in (1, 2):
             for field in ('sid', 'market', 'event', 'missing', 'control'):
@@ -233,6 +267,37 @@ class FortunaChromiumTests(unittest.TestCase):
         self.page = ctx.new_page()
         self.page.set_default_timeout(600)
         self.adapter = FortunaSKAdapter(self.page)
+
+    def test_payout_counts_dom_targets_not_selectors_or_equal_amounts(self):
+        direct = '<span data-test="betslip-potential-win" class="betslip-payout">10,75 €</span>'
+        financial = '<div class="betslip-financial">Celkový kurz:<br>2.15<br>Možná výhra:<br>10,75 €</div>'
+        unreadable = '<span class="potential-payout">—</span>'
+        for adapter in (self.adapter, self._cdp_adapter()):
+            for markup, expected in (
+                (direct, 1075),
+                (direct.replace('10,75 €', '1\u00a0234,56 EUR'), 123456),
+                (direct.replace('10,75 €', '1234 567,89 €'), None),
+                (direct + '</div><div>' + financial, None),
+                (financial, 1075),
+                (financial.replace('class=', 'data-test="betslip-win" class='), 1075),
+                (financial + '<div hidden>' + direct + '</div>', 1075),
+                (direct + '<div hidden>' + financial + '</div>', 1075),
+                (direct * 2, None),
+                (financial * 2, None),
+                (direct + financial, None),
+                (financial + direct.replace('10,75', '77,00'), None),
+                (unreadable + financial, None),
+                (direct * 2 + financial, None),
+                (financial.replace('10,75 €', direct), None),
+                (direct.replace('10,75 €', '10,75 € 10,75 €'), None),
+                (financial.replace('10,75 €', '10,75 €<br>Možná výhra: 77,00 €'), None),
+                (financial.replace('10,75 €', '—<br>Vklad: <b class="font-bold">10,75 €</b>'), None),
+                (financial.replace('10,75 €', '10,7509 €'), None),
+                (direct.replace('10,75 €', '—'), None),
+            ):
+                with self.subTest(driver=type(adapter.driver).__name__, markup=markup):
+                    self.page.set_content('<div data-test="betslip">' + markup + '</div>')
+                    self.assertEqual(adapter._read_betslip_payout_cents(), expected)
 
     def test_unknown_and_ambiguous_never_press(self):
         for attrs, button in [('class="other"', CLOSE), (PROMO, CLOSE * 2),

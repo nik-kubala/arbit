@@ -979,37 +979,27 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
         ]
 
     def _read_betslip_payout_cents(self) -> Optional[int]:
-        """Read FortunaSK potential payout from explicit selectors or live ``.betslip-financial``."""
-        # The financial widget has none of the six legacy selectors. Avoid twelve misses over CDP.
-        financial = self._driver.query_all(".betslip-financial")
-        if not financial or self._driver.query_all(", ".join(self._selectors.betslip_payout)):
-            direct = super()._read_betslip_payout_cents()
-            if direct is not None:
-                return direct
-        # R21.3 live DOM: FortunaSK renders "Celkový kurz:\n2.16\nMožná výhra:\n10,80 €" inside
-        # div.betslip-financial with the amount in a child .font-bold element (no data-test attr).
-        for box in financial:
-            if not box.is_visible():
-                continue
-            txt = box.inner_text() or ""
-            m = re.search(
-                r"(?:možn[aá]|potenci[aá]ln[aá])?\s*v[yý]hra\s*:?\s*([0-9][0-9\s.,]*\s*€?)",
-                txt,
-                re.IGNORECASE,
-            )
-            if m:
-                parsed = parse_eur_cents(m.group(1))
-                if parsed is not None:
-                    return parsed
-            for child in box.query_all(".font-bold"):
-                if not child.is_visible():
-                    continue
-                ct = (child.inner_text() or "").strip()
-                if "€" in ct:
-                    parsed = parse_eur_cents(ct)
-                    if parsed is not None:
-                        return parsed
-        return None
+        # A CSS union returns one node for overlapping selectors, not one per match.
+        selector = ",".join((*self._selectors.betslip_payout, ".betslip-financial"))
+        nodes = self._driver.query_all(selector)
+        if not nodes:
+            root = self._betslip_root()
+            if root is not None:
+                nodes = root.query_all(selector)
+        visible = [node for node in nodes if node.is_visible()]
+        if len(visible) != 1:
+            return None
+
+        # R21.3 includes total odds before the labelled payout. Never extract the
+        # first number or a stray bold stake from a malformed financial summary.
+        match = re.fullmatch(
+            r"(?:(?:celkový kurz *: *[0-9]+[.,][0-9]+ )?"
+            r"(?:(?:možn[aá]|potenci[aá]ln[aá]) )?v[yý]hra *:? *)?"
+            r"((?:[0-9]+|[0-9]{1,3}(?: [0-9]{3})+)(?:[.,][0-9]{1,2})?) *(?:€|EUR)",
+            _norm_text(visible[0].inner_text()),
+            re.IGNORECASE,
+        )
+        return parse_eur_cents(match[1]) if match else None
 
     def _read_candidate_odds(self, el: BrowserElement) -> Optional[Any]:
         # Prefer verified live span.odds-button__value-current first, then data-outcome JSON.
