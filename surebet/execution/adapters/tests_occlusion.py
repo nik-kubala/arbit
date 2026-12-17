@@ -164,6 +164,56 @@ class TestHitTargetObstruction(unittest.TestCase):
                     self.assertEqual(step["outcome"], "hit_target_blocked")
                     self.assertEqual(step["meta"]["hit_target"], "blocked")
 
+    def test_storno_confirmation_must_remain_unique_across_aliases(self):
+        from .nike import NikeSKAdapter
+
+        for case in ("dry", "same", "different", "otherpair", "late", "gone", "swap",
+                     "error", "alias", "hidden", "single"):
+            with self.subTest(case=case):
+                drv, state = _build_storno_driver(bookmaker="NikeSK", ticket_id="NK-2002")
+                guard = PilotArmGuard.armed(arm_token="offline-test", env={"PHASE_B_LIVE_EXECUTION": "1"})
+                adapter = NikeSKAdapter(drv, pilot_guard=guard, poll_interval_s=.01)
+                sels = adapter.selectors.storno_confirm_button
+                row = drv.elements['[data-atid="open-ticket-row"]'][1]
+                trigger = row.children['[data-atid="ticket-storno-btn"]'][0]
+                show = trigger.on_click
+                calls = []
+                second = FakeElement(text="Potvrdiť storno", visible=case != "hidden",
+                                     on_click=lambda _: calls.append("B"))
+
+                def inject(el):
+                    show(el)
+                    first = drv.elements.pop(sels[0])[0]
+                    first.on_click = lambda _: calls.append("A")
+                    i = int(case == "otherpair")
+                    drv.elements[sels[i]] = [first]
+                    if case in ("late", "gone", "swap", "error"):
+                        screenshot = drv.screenshot
+
+                        def change(**kwargs):
+                            if case in ("gone", "swap"):
+                                drv.elements.pop(sels[0], None)
+                            if case in ("late", "swap", "error"):
+                                drv.elements[sels[1]] = [second]
+                            if case == "error":
+                                second.is_visible = Mock(side_effect=BrowserDriverError("visibility unknown"))
+                            return screenshot(**kwargs)
+
+                        first.scroll_into_view = lambda: setattr(drv, "screenshot", change)
+                    elif case != "single":
+                        drv.elements.setdefault(sels[i if case == "same" else i + 1], []).append(
+                            first if case == "alias" else second)
+
+                trigger.on_click = inject
+                result = adapter.cancel_leg_online("NK-2002", accepted_at=1000, now_ts=1050,
+                                                   expected_stake_eur=5, dry_run=case == "dry", confirm_timeout_s=.21)
+                allowed = case in ("alias", "hidden", "single")
+                self.assertEqual((state["storno_clicks"], calls.count("A"), calls.count("B")),
+                                 (int(case != "dry"), int(allowed), 0))
+                if not allowed:
+                    self.assertEqual(result.status, StornoStatus.DRY_RUN_HALT if case == "dry" else StornoStatus.UNCERTAIN)
+                self.assertFalse(result.verified)
+
     def test_storno_trigger_obstructed_before_first_press_is_audited_failure(self) -> None:
         for blocked_at in ("assert_hit_target", "click"):
             with self.subTest(blocked_at=blocked_at), tempfile.TemporaryDirectory() as tmp:
@@ -229,6 +279,60 @@ class TestHitTargetObstruction(unittest.TestCase):
                     self.assertEqual(audit.summary.storno["status"], "uncertain")
                     self.assertIs(audit.summary.storno["triggered"], True)
                     self.assertIs(audit.summary.storno["dual_proof_confirmed"], False)
+
+    def test_storno_after_png_only_records_current_interception(self) -> None:
+        for case in ("overlay", "duplicate", "driver_error", "dispatch_error"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                drv, state = _build_storno_driver()
+                row = next(r for r in drv.elements['[data-test="open-ticket-row"]'] if r.attrs["data-ticket-id"] == "FT-9001")
+                trigger = row.children['[data-test="storno-button"]'][0]
+                show = trigger.on_click
+                screenshot = drv.screenshot
+                dispatch = Mock(side_effect=BrowserDriverError("dispatch uncertain"))
+
+                def inject(el):
+                    show(el)
+                    buttons = drv.elements['[data-test="confirm-storno"]']
+                    confirm = buttons[0]
+                    confirm.click = dispatch
+
+                    def after_png(**kwargs):
+                        png = screenshot(**kwargs)
+                        drv.screenshot = screenshot
+                        adapter._last_hit_error = _occluded_error(reason="detached")
+                        if case == "duplicate":
+                            buttons.append(FakeElement(text="Duplicate"))
+                        elif case == "overlay":
+                            confirm.assert_hit_target = Mock(side_effect=_occluded_error())
+                        elif case == "driver_error":
+                            confirm.assert_hit_target = Mock(side_effect=BrowserDriverError("unknown"))
+                        return png
+
+                    # Skip the trigger's own after-screenshot.
+                    confirm.scroll_into_view = lambda: setattr(drv, "screenshot", after_png)
+
+                trigger.on_click = inject
+                guard = PilotArmGuard.armed(arm_token="arm-storno", env={"PHASE_B_LIVE_EXECUTION": "1"})
+                with AuditRecorder(audit_root=Path(tmp) / "audit", bookmaker="FortunaSK", dry_run=False) as rec:
+                    adapter = FortunaSKAdapter(drv, pilot_guard=guard, audit=rec)
+                    result = adapter.cancel_leg_online("FT-9001", accepted_at=1000, now_ts=1050,
+                                                       expected_stake_eur=5, dry_run=False)
+                    step = read_attempt(rec.attempt_dir).steps[-1]
+                    self.assertEqual(result.status, StornoStatus.UNCERTAIN)
+                    self.assertEqual((state["storno_clicks"], dispatch.call_count), (1, int(case == "dispatch_error")))
+                    self.assertEqual(step["action"], "storno_confirm")
+                    self.assertIsNotNone(step["before_screenshot"])
+                    self.assertTrue(step["meta"]["zero_retry"])
+                    self.assertFalse(step["meta"]["dual_proof_confirmed"])
+                    if case != "dispatch_error":
+                        self.assertIsNone(step["marked_screenshot"])
+                    if case == "overlay":
+                        self.assertEqual(step["meta"]["hit_target"], "blocked")
+                        self.assertEqual(step["meta"]["hit_reason"], "occluded")
+                        self.assertEqual(step["meta"]["occluder"]["classes"], ["bonus-popup-toast"])
+                    else:
+                        self.assertNotIn("hit_target", step["meta"])
+                        self.assertNotIn("occluder", step["meta"])
 
     def test_dry_run_halt_revalidates_and_aborts_with_zero_clicks(self) -> None:
         drv, state = _build_fortuna_match_driver(odds="2.15")

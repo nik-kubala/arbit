@@ -318,6 +318,56 @@ class FortunaChromiumTests(unittest.TestCase):
     def promo(self, content):
         self.page.set_content(SLIP + '<div class="bonus-manager-popup-root">' + OVERLAY.format(PROMO, content) + '</div>')
 
+    def test_dismiss_evidence_in_original_pilot_step(self):
+        other = OVERLAY.format('class="private-canary"', 'private-canary')
+        for adapter in (self.adapter, self._cdp_adapter()):
+            for html, count, veto, same in (
+                (CLOSE.replace(' aria-label="Zavrieť"', ''), '0', 'close_count_0', None),
+                (CLOSE.replace(' type="button"', ''), '0', 'close_count_0', None),
+                (CLOSE * 2, '2+', 'close_count_multi', None),
+                (CLOSE + '</div>' + other + '<div>', '1', 'same_blocker_false', False),
+                (CLOSE + '<p>Relácia vypršala</p>', '1', 'embedded_form_or_auth', True),
+                (CLOSE + '<input name="private-canary">', '1', 'embedded_form_or_auth', True),
+                (CLOSE.replace('×', 'private-canary'), '1', 'button_text_or_title', True),
+                (CLOSE, '1', None, True),
+            ):
+                with self.subTest(driver=type(adapter.driver).__name__, case=html), tempfile.TemporaryDirectory() as tmp:
+                    self.promo(html)
+                    store = PilotAuditStore(tmp)
+                    with store.start_attempt() as audit, patch.object(adapter, '_safe_screenshot', return_value=None), \
+                            patch.object(adapter, '_capture_dom_html', return_value=None):
+                        self.assertEqual(adapter.clear_betslip(audit=audit), veto is None)
+                        audit.write_summary({})
+                    rows = store.read_attempt(audit.attempt_id)['timeline']
+                    self.assertNotIn('private-canary', str(rows))
+                    self.assertEqual(self.page.evaluate('events'), [] if veto else ['button', 'use'])
+                    self.assertEqual([r['action'] for r in rows], ['clear_betslip'] if veto else
+                                     ['dismiss_overlay', 'check_login', 'clear_betslip'])
+                    meta = rows[0]['meta']
+                    self.assertEqual(meta['close_count'], count)
+                    self.assertEqual(meta['dismiss_target'], 'remove')
+                    self.assertEqual(meta['dismiss_phase'], 'lookup' if same is None else 'guard' if veto else 'close')
+                    self.assertIs(meta.get('same_blocker'), same)
+                    self.assertEqual(meta.get('dismiss_veto'), veto)
+                    self.assertNotIn('empty_verified', meta)
+                    self.assertEqual(rows[-1]['outcome'], 'clear_incomplete' if veto else 'ok')
+                    if not veto:
+                        self.assertNotIn('dismiss_veto', rows[-1]['meta'])
+
+    def test_uncertain_close_is_not_a_certified_intercept_or_empty_slip(self):
+        for cls, adapter in ((PlaywrightElement, self.adapter), (ActiveCdpElement, self._cdp_adapter())):
+            self.promo(CLOSE)
+            audit = Mock(spec=['record_step'])
+            with patch.object(cls, 'click', side_effect=BrowserDriverError('Click delivery uncertain')) as click:
+                self.assertFalse(adapter.clear_betslip(audit=audit))
+            click.assert_called_once()
+            audit.record_step.assert_called_once()
+            step = audit.record_step.call_args.kwargs
+            self.assertEqual(step['outcome'], 'clear_incomplete')
+            self.assertEqual(step['meta']['hit_target'], 'unverified')
+            self.assertEqual(step['meta']['dismiss_phase'], 'close')
+            self.assertEqual(step['meta']['dismiss_veto'], 'delivery_uncertain')
+
     def test_auth_shadow_and_unknown_offscreen_blocker_never_press(self):
         for extra in ('<p>Zadajte SMS kód (2FA)</p><input type="tel" name="sms_code">',
                       '<p>Relácia vypršala</p>', '<div id="host"></div><script>host.attachShadow({mode:"open"})</script>',
@@ -665,6 +715,10 @@ class FortunaChromiumTests(unittest.TestCase):
                     self.assertIs(meta['portal']['present'], True)
                     self.assertEqual(meta.get('close'), {'present': False})
                     self.assertIs(meta['close']['present'], False)
+                    self.assertEqual(meta['dismiss_phase'], 'remove')
+                    self.assertEqual(meta['close_count'], 'unknown')
+                    self.assertEqual(meta['dismiss_veto'], 'not_attempted')
+                    self.assertNotIn('same_blocker', meta)
 
     def test_cdp_detached_node_cannot_target_new_leg(self):
         self.page.set_content(SLIP)
