@@ -457,6 +457,54 @@ class FortunaChromiumTests(unittest.TestCase):
 
         return FortunaSKAdapter(ActiveCdpPageDriver(Client(), session_id='offline'))
 
+    def test_clear_releases_hit_proofs_even_when_box_disappears_after_assert(self):
+        from playwright.sync_api import Error, Locator
+
+        resolve = Locator.element_handle
+        for cls, adapter in ((PlaywrightElement, self.adapter), (ActiveCdpElement, self._cdp_adapter())):
+            check = cls.assert_hit_target
+            for promo, veto_at, clicks in (
+                (False, 1, []), (True, 1, []), (True, 2, ['button']), (True, None, ['button', 'use']),
+            ):
+                with self.subTest(driver=cls.__name__, promo=promo, veto_at=veto_at):
+                    if promo:
+                        self.promo(CLOSE)
+                    else:
+                        self.page.set_content(SLIP)
+                    proofs = {}
+                    pins = []
+
+                    def track_handle(locator, **kwargs):
+                        handle = resolve(locator, **kwargs)
+                        pins.append(handle)
+                        return handle
+
+                    def checked(el):
+                        check(el)
+                        if el not in proofs:
+                            proofs[el] = tuple(el._proof) if cls is PlaywrightElement else el._proof
+                            if len(proofs) == veto_at:
+                                # The post-scroll box is gone: no click finally will release this proof.
+                                el.bounding_box = lambda: None
+
+                    with patch.object(Locator, 'element_handle', track_handle), patch.object(cls, 'assert_hit_target', checked):
+                        self.assertEqual(adapter.clear_betslip(), veto_at is None)
+                    self.assertEqual(self.page.evaluate('events'), clicks)
+                    self.assertEqual(len(proofs), veto_at or 2)
+                    for target, proof in proofs.items():
+                        self.assertTrue(proof)
+                        self.assertFalse(target._proof)
+                        if cls is PlaywrightElement:
+                            pins.extend(proof)
+                        else:
+                            with self.assertRaisesRegex(BrowserDriverError, 'Could not find object'):
+                                adapter.driver._send('Runtime.callFunctionOn', {
+                                    'objectId': proof, 'functionDeclaration': 'function(){return true}',
+                                })
+                    for handle in pins:
+                        with self.assertRaisesRegex(Error, 'disposed|has been closed'):
+                            handle.evaluate('() => true')
+
     def _fence_slip(self, mode):
         self.page.mouse.move(700, 500)
         self.page.set_content(SLIP + '<button hidden type="button" id="cta">IDEM NA TO</button>')

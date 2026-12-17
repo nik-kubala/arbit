@@ -39,6 +39,7 @@ from .base import (
     BaseBrowserExecutionAdapter,
     SELECTOR_STATUS_HYBRID_LIVE_R21,
     _first_element_text,
+    _hit_proof_scope,
     _is_unsafe_control,
     _norm_ci,
     _norm_text,
@@ -525,6 +526,7 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
             return True, "ok"
         return False, "empty_marker_missing"
 
+    @_hit_proof_scope
     def clear_betslip(self, *, audit: Any = None, leg: Optional[str] = None) -> bool:
         """One guarded removal; Vue may replace the leg after the click, not synchronously."""
         if isinstance(self._resolve_audit(audit), AuditRecorder) and "clear_betslip" not in VALID_AUDIT_ACTIONS:
