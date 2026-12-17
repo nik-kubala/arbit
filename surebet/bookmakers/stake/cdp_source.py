@@ -172,8 +172,8 @@ def _held_markets(groups: Any, markets: Mapping[str, tuple[float, Any]]) -> set[
     return held
 
 
-def _withdraw_inactive(current: Market, delayed: Market) -> Market:
-    """Rovnaký kľúč ešte nedokazuje šablónu ani pôvodný text čiary. Nikdy nepreberaj ceny ani časy."""
+def _withdraw_disproved(current: Market, delayed: Market) -> Market:
+    """Za novším listom smie presne identický výber vyvrátiť cenu, nie ju potvrdiť či nahradiť."""
     if (current.status != "open" or current.type_id != delayed.type_id
             or current.extra["native_market_id"] is None
             or current.extra["native_market_id"] != delayed.extra["native_market_id"]
@@ -182,16 +182,24 @@ def _withdraw_inactive(current: Market, delayed: Market) -> Market:
     if delayed.extra.get("conflicting_instances"):
         # Inštancie sa nezhodujú: rovnako ako v mapping neponúkaj cenu, netvrď uzavretie.
         return replace(current, selections=tuple(replace(s, price=None) if s.offered else s for s in current.selections))
-    inactive = {s.id for s in delayed.selections
-                if s.status == "suspended" and not s.extra.get("missing_native_id")}
-    if not inactive:
-        return current
-    selections = tuple(
-        replace(s, status="suspended", extra={**s.extra, "native_active": False})
-        if s.offered and s.id in inactive and not s.extra.get("missing_native_id") else s
-        for s in current.selections
-    )
-    return current if selections == current.selections else replace(current, selections=selections)
+    observed = {s.id: s for s in delayed.selections if not s.extra.get("missing_native_id")}
+    selections = None
+    for i, s in enumerate(current.selections):
+        if s.status != "open" or s.extra.get("missing_native_id"):
+            continue
+        seen = observed.get(s.id)
+        if seen is None:
+            continue
+        if seen.status == "suspended":
+            withdrawn = replace(s, status="suspended", extra={**s.extra, "native_active": False})
+        elif s.offered and seen.offered and s.price != seen.price:
+            withdrawn = replace(s, price=None)
+        else:
+            continue
+        if selections is None:
+            selections = list(current.selections)
+        selections[i] = withdrawn
+    return current if selections is None else replace(current, selections=tuple(selections))
 
 
 class CaptureSource:
@@ -274,21 +282,25 @@ class CaptureSource:
             light = data.get("light")
             if not isinstance(light, bool):
                 return self._reject("parse_error")
-            detail = data.get("detail") is True
+            detail = data.get("detail", False)
+            if not isinstance(detail, bool) or (detail and (light or any(k in data for k in ("page", "more", "pass")))):
+                return self._reject("parse_error")
             tournament = data.get("tournament") if isinstance(data.get("tournament"), Mapping) else None
             total = data.get("rows")
             if isinstance(total, bool) or not isinstance(total, int) or total < 0:
                 total = None
             page, more, token = data.get("page"), data.get("more"), data.get("pass")
+            version = data.get("stake_list_version")
+            exact_list = not light and not detail and type(version) is int and version == 1
             with self._lock:
                 bad = None
                 if page is None and more is None and token is None:
-                    self._ingest(sport, path, tournament, rows, at, order, light, detail, total)
+                    self._ingest(sport, path, tournament, rows, at, order, light, detail, total, exact_list)
                 elif (isinstance(page, bool) or not isinstance(page, int) or not 0 <= page < _PAGES_MAX
                         or not isinstance(more, bool) or _ts(token) is None):
                     bad = "parse_error"
                 else:
-                    self._page(sport, path, tournament, rows, at, order, light, total, page, more, _ts(token))
+                    self._page(sport, path, tournament, rows, at, order, light, total, page, more, _ts(token), exact_list)
                 count = (tournament or {}).get("fixtureCount")
                 if bad is None and type(count) is int and count >= 0 and not detail:
                     old_count = self._counts.get((sport, path))
@@ -336,7 +348,7 @@ class CaptureSource:
 
     def _apply_row(self, fid: str, sport: str, path: str, tournament: Mapping[str, Any] | None,
                    row: Mapping[str, Any], at: float, order: float, light: bool, detail: bool,
-                   duplicate: bool, *, live: bool = False) -> None:
+                   duplicate: bool, *, exact_list: bool = False, live: bool = False) -> None:
         """Jeden natívny riadok do stavu. Novšie `started_at` vyhráva zvlášť pre hlavičku a pre každý trh."""
         tour_key = (sport, path)
         entry = self._fx.get(fid)
@@ -422,9 +434,8 @@ class CaptureSource:
                                         transport=entry.transport or "cdp:graphql", max_age=ttl)
         groups = row.get("group")
         partial = not detail and not _complete_groups(groups)
-        if not detail and (is_latest or same_refs):
-            # Aj oneskorený list T1 rozhoduje o T0, nie o novšom detaile T2. Pri nejednoznačnom
-            # členstve starú cenu neexportujeme, nejde o tvrdenie, že zdroj trh uzavrel.
+        # Starý trim menil neznáme vetvy na []. Za novšou hlavičkou dokazuje iba vrátené trhy.
+        if not detail and (is_latest or (exact_list and same_refs)):
             entry.list_key = max(entry.list_key, order)
             keep = {m.id for m in built}
             if partial and same_refs and mapping.fixture_status(row.get("status")) == ("open", False):
@@ -450,7 +461,7 @@ class CaptureSource:
                         continue
                     # Aj pri replayi T0 vychádzame z uložených výberov, nie zo starej odpovede.
                     market_order, current = old
-                    m = _withdraw_inactive(current, m)
+                    m = _withdraw_disproved(current, m)
                     if m is current and market_order != order:
                         continue
             entry.fixture = None
@@ -460,7 +471,8 @@ class CaptureSource:
             self._mutated()
 
     def _apply_rows(self, sport: str, path: str, tournament: Mapping[str, Any] | None,
-                    rows: Sequence[Any], at: float, order: float, light: bool, detail: bool) -> tuple[set[str], int]:
+                    rows: Sequence[Any], at: float, order: float, light: bool, detail: bool,
+                    exact_list: bool) -> tuple[set[str], int]:
         # Zmiešaná stránka live + prematch nie je dôkaz výstupu, nezávisle od poradia.
         live_rows = []
         kept: set[str] = set()
@@ -477,7 +489,8 @@ class CaptureSource:
             if mapping.fixture_status(raw.get("status"))[1]:
                 live_rows.append(parsed)
                 continue
-            self._apply_row(fid, sport, path, tournament, raw, at, order, light, detail, fid in kept)
+            self._apply_row(fid, sport, path, tournament, raw, at, order, light, detail, fid in kept,
+                            exact_list=exact_list)
             kept.add(fid)
         for fid, raw in live_rows:
             self._apply_row(fid, sport, path, tournament, raw, at, order, light, detail, fid in kept, live=True)
@@ -485,8 +498,8 @@ class CaptureSource:
         return kept, invalid
 
     def _ingest(self, sport: str, path: str, tournament: Mapping[str, Any] | None, rows: Sequence[Any],
-                at: float, order: float, light: bool, detail: bool, total: int | None) -> None:
-        kept, invalid = self._apply_rows(sport, path, tournament, rows, at, order, light, detail)
+                at: float, order: float, light: bool, detail: bool, total: int | None, exact_list: bool) -> None:
+        kept, invalid = self._apply_rows(sport, path, tournament, rows, at, order, light, detail, exact_list)
         # Autoritatívna náhrada: len plný (nie ľahký, nie detail) preukázateľne úplný prechod, ktorý
         # nie je starší než predchádzajúca autorita turnaja. detail je vždy len aditívny (C4).
         if light or detail:
@@ -512,11 +525,11 @@ class CaptureSource:
 
     def _page(self, sport: str, path: str, tournament: Mapping[str, Any] | None, rows: Sequence[Any],
               at: float, order: float, light: bool, total: int | None, page: int, more: bool,
-              token: float) -> None:
+              token: float, exact_list: bool) -> None:
         """Jedna stránka stránkovaného prechodu. Ceny stránky platia hneď (per-market ordering) – inak
         by pri neúplnom prechode zmizlo aj prvých 50 zápasov. Autorita odstránenia až po celom prechode
         0..page: chýbajúca stránka, chýbajúce rows alebo posledná plná stránka = nič sa nemaže."""
-        kept, invalid = self._apply_rows(sport, path, tournament, rows, at, order, light, False)
+        kept, invalid = self._apply_rows(sport, path, tournament, rows, at, order, light, False, exact_list)
         if light:
             return
         slot = self._pages.setdefault((sport, path, light, token), [order, {}])
