@@ -1149,6 +1149,7 @@ class _WarmBrowserPoolManager:
         if not eligible_bks or all(self.is_slot_warm_ready(bk) for bk in eligible_bks):
             return self.warm_status()
 
+        started_async = False
         with self._pool_lock:
             if self._warming_active and self._warm_thread is not None and self._warm_thread.is_alive():
                 existing = self._warm_thread
@@ -1169,7 +1170,12 @@ class _WarmBrowserPoolManager:
                     )
                     self._warm_thread = t
                     t.start()
-                    return self.warm_status()
+                    started_async = True
+
+        # IMPORTANT: Call warm_status() strictly OUTSIDE self._pool_lock to preserve the
+        # global lock order (slot.lock -> _pool_lock) and prevent AB-BA deadlock.
+        if started_async:
+            return self.warm_status()
 
         if existing is not None:
             if blocking and existing is not threading.current_thread():

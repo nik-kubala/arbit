@@ -988,6 +988,83 @@ class TestPilotBroker(unittest.TestCase):
                 self.assertEqual(r_ok["http_status"], 200, (stopped_exc, r_ok))
                 self.assertEqual(len(helper_calls), 1)
 
+    def test_r24_warm_sync_async_never_deadlocks_against_slot_lock_to_pool_lock(self) -> None:
+        """P0 regression: warm_sync(True, blocking=False) must release _pool_lock before warm_status() acquires slot.lock."""
+        import importlib.machinery as _imach
+
+        exec_path = Path(__file__).resolve().parent / "phaseb-exec-broker"
+        loader = _imach.SourceFileLoader("phaseb_exec_broker_deadlock_test", str(exec_path))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        assert spec is not None
+        exec_mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(exec_mod)
+
+        with tempfile.TemporaryDirectory(prefix="pilot_broker_ab_ba_") as td:
+            td_p = Path(td)
+            psi_ok = td_p / "psi_ok"
+            mem_ok = td_p / "mem_ok"
+            psi_ok.write_text("some avg10=4.20 avg60=4.00 avg300=3.50 total=1\n", encoding="utf-8")
+            mem_ok.write_text("MemAvailable:   16777216 kB\n", encoding="utf-8")
+
+            def _fake_launcher(bk: str, *, pilot_guard=None):
+                del pilot_guard
+                return {
+                    "adapter": object(),
+                    "driver": object(),
+                    "alive_fn": lambda: True,
+                    "rss_fn": lambda: 100.0,
+                    "close_fn": lambda: None,
+                    "tab_count": 1,
+                    "parked_url": "about:blank",
+                }
+
+            mgr = exec_mod._WarmBrowserPoolManager(
+                profiles_dir=td_p,
+                proxy_config=str(td_p / "proxy.json"),
+                cpu_psi_path=str(psi_ok),
+                meminfo_path=str(mem_ok),
+                warm_stagger_sec=0.0,
+                slot_launcher=_fake_launcher,
+            )
+            slot = mgr._slots["FortunaSK"]
+            slot_locked = threading.Event()
+            sync_done = threading.Event()
+            slot_done = threading.Event()
+            errors: list[BaseException] = []
+
+            def _holder() -> None:
+                try:
+                    with slot.lock:
+                        slot_locked.set()
+                        time.sleep(0.08)
+                        # Must acquire _pool_lock cleanly while holding slot.lock (standard lock order).
+                        with mgr._pool_lock:
+                            _ = mgr._desired_warm
+                    slot_done.set()
+                except BaseException as exc:
+                    errors.append(exc)
+
+            def _caller() -> None:
+                try:
+                    slot_locked.wait(timeout=2.0)
+                    mgr.warm_sync(True, reason="mode_dry_run", blocking=False)
+                    sync_done.set()
+                except BaseException as exc:
+                    errors.append(exc)
+
+            t1 = threading.Thread(target=_holder, daemon=True)
+            t2 = threading.Thread(target=_caller, daemon=True)
+            t1.start()
+            t2.start()
+            try:
+                self.assertTrue(slot_done.wait(timeout=3.0), "AB-BA deadlock: holder holding slot.lock starved on _pool_lock")
+                self.assertTrue(sync_done.wait(timeout=3.0), "AB-BA deadlock: warm_sync(blocking=False) hung on slot.lock")
+                self.assertEqual(errors, [])
+            finally:
+                mgr.warm_sync(False, reason="test_done", blocking=True)
+                t1.join(timeout=2.0)
+                t2.join(timeout=2.0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
