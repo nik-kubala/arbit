@@ -1,6 +1,8 @@
 """Offline only: same price and payout must never authorize a different leg."""
+import json
 import unittest
 from dataclasses import replace
+from decimal import Decimal
 from unittest.mock import patch
 
 from .base import AdapterPrepareStatus, AdapterSubmitStatus
@@ -176,6 +178,15 @@ class LegIdentityTest(unittest.TestCase):
                     self.assertFalse(attempt().ready)
                     self.assertEqual(self.field.fill_history, ['5'] if refill else [])
 
+    def test_spin_control_is_not_a_pin_field(self):
+        for marker in ('slip-spin', 'PIN', 'card-pin', 'userPin', 'OTP', 'password'):
+            with self.subTest(marker=marker):
+                self.fixture()
+                self.field.attrs['id'] = marker
+                allowed = marker == 'slip-spin'
+                self.assertEqual(self.prepare().ready, allowed)
+                self.assertEqual(self.field.fill_history, ['5'] if allowed else [])
+
     def test_never_read_an_input_repurposed_during_fill(self):
         for refill in (False, True):
             for kind in ('otp', 'password'):
@@ -245,12 +256,48 @@ class LegIdentityTest(unittest.TestCase):
         self.fixture()
         original = self.prepare()
         self.assertTrue(original.ready, original.reason)
-        for altered in (replace(original, metadata={}), replace(original, market_id='foreign')):
+        for altered in (replace(original, _leg_identity=None), replace(original, market_id='foreign')):
             self.assertFalse(self.adapter.recheck_prepared_leg(altered).ready)
+            self.assertEqual(self.adapter.submit_leg(altered, dry_run=True).status, AdapterSubmitStatus.ABORTED)
         self.change('event')
         self.assertFalse(self.adapter.recheck_prepared_leg(original, new_stake_eur=7).ready)
         self.assertEqual(self.field.fill_history, ['5'])
         self.assertEqual(self.adapter.submit_leg(original, dry_run=True).status, AdapterSubmitStatus.ABORTED)
+
+    def test_browser_identity_stays_local_across_broker_and_pilot_conversions(self):
+        from ..adapter import LegRole, PrepareStatus
+        from ..pilot_contracts import KwargPilotAdapterWrapper, PilotPrepareRequest
+        from ..pilot_exec_bridge import UnixSocketBookmakerAdapter
+        from ..tests_pilot_warm_parallel import EXEC_BROKER
+
+        self.fixture()
+        request = PilotPrepareRequest(
+            attempt_id='attempt', execution_id='exec', command_id='prepare', leg_role=LegRole.LEG1,
+            bookmaker='FortunaSK', stake_cents=500, expected_odds=Decimal('2.15'), requested_at=1000.,
+            match_url='https://www.ifortuna.sk/match/1', market='Zápas', selection='Slovan',
+            market_id=MID, selection_id=SID)
+        wrapper = KwargPilotAdapterWrapper(self.adapter, bookmaker=request.bookmaker)
+        prepared = wrapper.prepare_leg(request)
+        self.assertEqual(prepared.status, PrepareStatus.READY, prepared.reason)
+        original = wrapper._prepared_cache[prepared.prepare_token]
+        fresh = self.adapter.recheck_prepared_leg(original, new_stake_eur=7)
+        self.assertTrue(fresh.ready, fresh.reason)
+        for raw, stake in ((original, 500), (fresh, 700)):
+            with self.subTest(stake=stake):
+                wire = json.loads(json.dumps(EXEC_BROKER._serialize_prepare_result(raw), allow_nan=False))
+                pilot = UnixSocketBookmakerAdapter.deserialize_prepare_result(request.bookmaker, wire, request)
+                core = raw.to_core_result()
+                self.assertEqual(pilot.status, PrepareStatus.READY)
+                self.assertEqual(core.status, PrepareStatus.READY)
+                self.assertEqual(pilot.metadata['prepared_stake_cents'], stake)
+                self.assertEqual(pilot.prepare_token, raw.prepare_token)
+                for obj in (prepared, raw, pilot, core):
+                    meta = json.dumps(dict(obj.metadata), allow_nan=False)
+                    for private in ('_leg_identity', SID, MID):
+                        self.assertNotIn(private, meta)
+        self.change('event')
+        self.assertFalse(self.adapter.recheck_prepared_leg(fresh).ready)
+        self.assertEqual(self.adapter.submit_leg(fresh, dry_run=True).status, AdapterSubmitStatus.ABORTED)
 
     def test_late_change_after_audit_aborts_before_dry_run_halt(self):
         for kind in ('other', 'no_market', 'event', 'label', 'second_row', 'suspended', 'odds', 'stake',

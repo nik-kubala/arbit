@@ -781,6 +781,8 @@ class PrepareLegResult:
     reason: str = ""
     audit_step_seq: Optional[int] = None
     metadata: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_META)
+    # Only the cached browser result retains the proof. Metadata crosses the broker boundary.
+    _leg_identity: Optional[_LegIdentity] = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if type(self.ready) is not bool:
@@ -831,7 +833,6 @@ class PrepareLegResult:
         """Bridge cleanly to ``surebet.execution.adapter.PrepareLegResult``."""
         rule = get_storno_rule(self.bookmaker)
         meta = dict(self.metadata)
-        meta.pop("_leg_identity", None)  # Browser-local proof, not an audit or wire field.
         meta["adapter_prepare_status"] = self.status.value
         meta["anomaly_code"] = self.anomaly_code.value
         if self.status == AdapterPrepareStatus.READY and self.ready and self.observed_odds is not None:
@@ -2649,7 +2650,7 @@ class BaseBrowserExecutionAdapter:
 
     @staticmethod
     def _prepared_identity(prepared):
-        identity = prepared.metadata.get("_leg_identity")
+        identity = prepared._leg_identity
         expected = (prepared.market, prepared.selection, prepared.market_id, prepared.selection_id)
         return identity if isinstance(identity, _LegIdentity) and identity.request == expected else None
 
@@ -2660,7 +2661,7 @@ class BaseBrowserExecutionAdapter:
                 or (el.get_attribute("type") or "text").lower() not in ("text", "number", "tel")
                 or (el.get_attribute("autocomplete") or "").lower() not in ("", "off")
                 or re.search(r"otp|password|passwd|passcode|sms.?code|one.?time|verification|security.?code|"
-                             r"2fa|mfa|pin\b|cvv|cvc|heslo|overovací", " ".join(
+                             r"2fa|mfa|(?<!\bs)pin\b|cvv|cvc|heslo|overovací", " ".join(
                     el.get_attribute(k) or "" for k in ("id", "name", "aria-label", "placeholder", "title",
                                                         "data-test", "data-atid")), re.I)):
             return False
@@ -3618,10 +3619,9 @@ class BaseBrowserExecutionAdapter:
             anomaly_code=AnomalyCode.NONE,
             reason="ok",
             audit_step_seq=fill_seq,
+            _leg_identity=identity,
             metadata={
                 "selector_status": self._selectors.selector_status,
-                "_leg_identity": identity,
-                "selection_selector": sel_css,
                 "stake_selector": stake_sel,
                 "timings": timings_out,
             },
@@ -4119,10 +4119,10 @@ class BaseBrowserExecutionAdapter:
             anomaly_code=AnomalyCode.NONE,
             reason="ok",
             audit_step_seq=fill_seq,
+            _leg_identity=identity,
             metadata={
                 "selector_status": self._selectors.selector_status,
                 "rechecked_in_place": True,
-                "_leg_identity": identity,
                 "stake_selector": stake_sel,
             },
         )
