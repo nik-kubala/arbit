@@ -159,7 +159,7 @@ FORTUNA_DOM_PROFILE = BookmakerDomProfile(
     betslip_empty_attr="betslip-empty",
     betslip_empty_text="Tiket je prázdny",
     betslip_count_attr="betslip-count",
-    betslip_remove_attr="betslip-leg-remove",
+    betslip_remove_attr="betslip-leg-remove-button",
     betslip_stake_input_attr="betslip-payin-input",
     betslip_payout_attr="betslip-potential-win",
     betslip_submit_attr="betslip-submit",
@@ -391,9 +391,9 @@ class MockBookmakerSiteServer:
                 competition="Niké liga",
                 market_name="Zápas",
                 market_id="ufo:mkt:slovan-spartak-00" if is_fortuna else "678",
-                selection_id="ufo:opt:slovan-spartak-1" if is_fortuna else "678:49",
+                selection_id="ufo:opt:slovan-spartak-1" if is_fortuna else "49",
                 selection_name="Slovan Bratislava" if is_fortuna else "Spartak Trnava",
-                other_selection_id="ufo:opt:slovan-spartak-2" if is_fortuna else "678:50",
+                other_selection_id="ufo:opt:slovan-spartak-2" if is_fortuna else "50",
                 other_selection_name="Spartak Trnava" if is_fortuna else "Slovan Bratislava",
                 odds_initial="2.15",
                 odds_other="1.95",
@@ -1199,6 +1199,14 @@ class MockBookmakerSiteServer:
                 "</section>"
             )
 
+        remove_html = (
+            f'<button type="button" {a}="{p.betslip_remove_attr}" aria-label="Odstrániť tip" '
+            'style="width:32px;height:32px"></button>'
+            if is_nike else
+            f'<div {a}="{p.betslip_remove_attr}" class="betslip-leg__close" style="width:32px;height:32px">'
+            '<svg class="f-icon-s" width="32" height="32"><defs><path id="cross" d="M6 6L26 26M6 26L26 6" '
+            'stroke="currentColor" stroke-width="4"/></defs><use href="#cross"/></svg></div>'
+        )
         pre_leg_html = ""
         empty_style = ""
         initial_count = "0"
@@ -1210,7 +1218,7 @@ class MockBookmakerSiteServer:
                 f'<div {a}="{p.betslip_match_attr}">Gamma - Delta</div>'
                 f'<div {a}="{p.betslip_selection_attr}">Stale Selection</div>'
                 f'<div {a}="{p.betslip_odds_attr}">1.85</div>'
-                f'<button type="button" {a}="{p.betslip_remove_attr}">×</button>'
+                f'{remove_html}'
                 "</div>"
             )
 
@@ -1252,7 +1260,7 @@ class MockBookmakerSiteServer:
                 "</div>"
             )
             empty_box_html = (
-                f'<div id="betslip-empty-box" data-test="betslip-empty"{empty_style}>'
+                f'<div id="betslip-empty-box" class="betslip-empty" data-test="betslip-empty"{empty_style}>'
                 f"{_html.escape(p.betslip_empty_text)}</div>"
             )
             submit_btn_html = (
@@ -1264,8 +1272,11 @@ class MockBookmakerSiteServer:
             {
                 "attr": a,
                 "bookmaker": p.bookmaker,
-                "eventName": event_name,
+                "eventName": event_name.replace(" - ", "vs") if is_nike else event_name,
                 "marketName": market_name,
+                "marketId": market_id,
+                "competition": cfg["competition"],
+                "removeHtml": remove_html,
                 "betslipLegAttr": p.betslip_leg_attr,
                 "betslipMatchAttr": p.betslip_match_attr,
                 "betslipSelectionAttr": p.betslip_selection_attr,
@@ -1296,6 +1307,16 @@ class MockBookmakerSiteServer:
           }};
           let activeLeg = null;
 
+          // Only the original, unchanged Fortuna remove icon belongs to the mock.
+          function trackRemoveIcon() {{
+            const button = document.querySelector('#betslip-legs-host [data-test="betslip-leg-remove-button"]');
+            const icon = button?.querySelector(':scope > svg');
+            const original = button?.outerHTML;
+            window.__phasebMock.isRemoveIcon = el =>
+              el === icon && el.parentElement === button && button.outerHTML === original;
+          }}
+          trackRemoveIcon();
+
           function fmtEur(num) {{
             return Number(num).toFixed(2).replace('.', ',') + ' €';
           }}
@@ -1319,31 +1340,50 @@ class MockBookmakerSiteServer:
             if (emptyEl) emptyEl.style.display = 'none';
             const badge = document.getElementById('betslip-count-badge');
             if (badge) badge.textContent = '1';
-            const host = document.getElementById('betslip-legs-host');
-            host.innerHTML =
-              '<div ' + CFG.attr + '="' + CFG.betslipLegAttr + '" data-selection-id="' + leg.selectionId + '">' +
-                '<div ' + CFG.attr + '="' + CFG.betslipMatchAttr + '">' + CFG.eventName + '</div>' +
-                '<div ' + CFG.attr + '="' + CFG.betslipSelectionAttr + '">' + leg.selectionName + '</div>' +
-                '<div id="active-slip-odds" ' + CFG.attr + '="' + CFG.betslipOddsAttr + '" data-odds="' + leg.odds + '">' + leg.odds + '</div>' +
-                '<button type="button" ' + CFG.attr + '="' + CFG.betslipRemoveAttr + '">×</button>' +
-              '</div>';
+            const nike = CFG.bookmaker === 'NikeSK';
+            const row = document.createElement('div');
+            row.setAttribute(CFG.attr, CFG.betslipLegAttr);
+            row.dataset.selectionId = leg.selectionId;
+            if (nike) {{
+              row.id = 'te-pick-simple-' + CFG.marketId + '-' + leg.selectionId;
+              row.dataset.marketId = CFG.marketId;
+            }}
+            function line(text, attr) {{
+              const el = document.createElement('div');
+              if (attr) el.setAttribute(CFG.attr, attr);
+              el.textContent = text;
+              row.append(el);
+              return el;
+            }}
+            if (!nike) line('Št 29. 02. 2024 23:59');
+            line(CFG.eventName, CFG.betslipMatchAttr);
+            line(CFG.marketName + (nike ? '' : ' : ') + leg.selectionName, CFG.betslipSelectionAttr);
+            const odds = line(leg.odds, CFG.betslipOddsAttr);
+            odds.id = 'active-slip-odds';
+            odds.dataset.odds = leg.odds;
+            if (!nike) line('Futbal / ' + CFG.competition);
+            row.insertAdjacentHTML('beforeend', CFG.removeHtml);
+            document.getElementById('betslip-legs-host').replaceChildren(row);
+            trackRemoveIcon();
             const controls = document.getElementById('betslip-controls');
             controls.style.display = 'block';
             updatePayout();
           }}
 
-          const clearBtn = document.querySelector('[data-test="betslip-clear-open-button"]');
-          if (clearBtn) {{
-            clearBtn.addEventListener('click', () => {{
-              activeLeg = null;
-              document.getElementById('betslip-legs-host').innerHTML = '';
-              const emptyEl = document.getElementById('betslip-empty-box');
-              if (emptyEl) emptyEl.style.display = '';
-              const badge = document.getElementById('betslip-count-badge');
-              if (badge) badge.textContent = '0';
-              document.getElementById('betslip-controls').style.display = 'none';
-            }});
+          function clearSlip() {{
+            activeLeg = null;
+            document.getElementById('betslip-legs-host').replaceChildren();
+            trackRemoveIcon();
+            document.getElementById('betslip-empty-box').style.display = '';
+            document.getElementById('betslip-count-badge').textContent = '0';
+            document.getElementById('betslip-controls').style.display = 'none';
+            stakeInput.value = '';
+            document.querySelectorAll('.odds-button,.odds-btn').forEach(el => el.removeAttribute('aria-pressed'));
           }}
+          document.querySelector('[data-test="betslip-clear-open-button"]')?.addEventListener('click', clearSlip);
+          document.getElementById('betslip-legs-host').addEventListener('click', e => {{
+            if (e.target.closest('[' + CFG.attr + '="' + CFG.betslipRemoveAttr + '"]')) clearSlip();
+          }});
 
           for (const el of document.querySelectorAll('.odds-button, .odds-btn')) {{
             el.addEventListener('click', (e) => {{
@@ -1939,7 +1979,8 @@ def check_page_dom_unmutated_for_markers(page: Any) -> list[str]:
             """() => {
               const bad = [];
               for (const el of document.querySelectorAll('canvas, svg, [id*="audit"], [class*="audit"], [id*="red-ring"], [class*="red-ring"], [data-surebet-marker]')) {
-                bad.push(el.tagName + '#' + (el.id || '') + '.' + (el.className || ''));
+                if (window.__phasebMock?.isRemoveIcon?.(el)) continue;
+                bad.push(el.tagName + '#' + (el.id || '') + '.' + (el.getAttribute('class') || ''));
               }
               return bad;
             }"""
