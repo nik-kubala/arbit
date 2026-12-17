@@ -132,7 +132,7 @@ _CDP_READ_FIELD = "function(){return (" + _READ_FIELD + ")(this)}"
 # proof in the renderer; only an explicit safe field read returns input content.
 _FENCE_JS = r"""(el, [x, y, parent]) => {
     const safeField = """ + _FIELD_JS + r""";
-    const names = /^(?:id|type|role|href|xlink:href|for|title|alt|name|target|form|formaction|formmethod|action|disabled|readonly|inert|hidden|autocomplete|inputmode|placeholder|aria-.*|data-(?:test.*|atid|.*id|unsafe-action|harness-trap|action))$/;
+    const names = /^(?:id|type|role|href|xlink:href|for|title|alt|name|target|form|formaction|formmethod|action|disabled|readonly|inert|hidden|autocomplete|inputmode|placeholder|aria-.*|data-(?:test.*|atid|.*id|game-state|unsafe-action|harness-trap|action))$/;
     const meaning = n => {
         const attrs = n.getAttributeNames().filter(k => names.test(k)).sort()
             .map(k => [k, n.getAttribute(k)]);

@@ -3514,19 +3514,23 @@ class TestRealChromiumHitTarget(unittest.TestCase):
                     ("hover", "b.dataset.unsafeAction='submit'"),
                     ("hover", "b.dataset.atid='other'"),
                     ("hover", "b.dataset.selectionId='778'"),
+                    ("hover", "b.parentElement.dataset.gameState='LIVE'"),
+                    ("hover", "delete b.parentElement.dataset.gameState"),
                     ("hover", "b.firstChild.innerHTML='<button style=\"width:100%;height:100%\">Other</button>'"),
                     ("hover", "b.lastChild.data='private'"),
                     ("hover", "b.style.left='100px'"),
                     ("press", "b.setAttribute('type','submit')"),
                     ("press", "document.querySelector('#overlay').hidden=false"),
                     ("down", "b.dataset.test='other'"),
+                    ("down", "b.parentElement.dataset.gameState='LIVE'"),
                     ("timeout", ""),
                 ):
                     with self.subTest(backend=backend, phase=phase, mutation=mutation):
                         page.mouse.move(400, 400)
-                        page.set_content("""<button style="position:absolute;left:8px;top:8px;padding:0;
+                        page.set_content("""<div data-game-state="PREMATCH">
+                            <button style="position:absolute;left:8px;top:8px;padding:0;
                             border:none;width:120px;height:40px"><span style="display:block;width:100%;
-                            height:40px">pick</span>ok</button><button id="overlay" hidden
+                            height:40px">pick</span>ok</button></div><button id="overlay" hidden
                             style="position:fixed;inset:0;width:100%;height:100%">other</button>""")
                         page.evaluate("""() => {
                             window.b = document.querySelector('button');
