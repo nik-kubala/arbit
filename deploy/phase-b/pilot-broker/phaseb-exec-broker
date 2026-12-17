@@ -2582,13 +2582,24 @@ def _acquire_listen_socket(manual_path: str | None) -> socket.socket:
     return sock
 
 
-def _handle_client_conn(conn: socket.socket, handler: ExecBrokerHandler, allowed_uids: set[int]) -> None:
+def _handle_client_conn(
+    conn: socket.socket,
+    handler: ExecBrokerHandler,
+    allowed_uids: set[int],
+    stopping: Callable[[], bool] = lambda: False,
+) -> None:
     with conn:
+        if stopping():
+            return
         ok_cred, _why = _check_peer_cred(conn, allowed_uids)
+        if stopping():
+            return
         if not ok_cred:
             _sendall_bounded(conn, (json.dumps(_json_err(403, "forbidden", "Peer UID zamietnutý.")) + "\n").encode("utf-8"))
             return
         raw, err = _recv_json_line(conn)
+        if stopping():
+            return
         if err or raw is None:
             code = 408 if err == "read_deadline_exceeded" else 400
             _sendall_bounded(conn, (json.dumps(_json_err(code, err or "bad_request", "Neplatná požiadavka.")) + "\n").encode("utf-8"))
@@ -2596,10 +2607,16 @@ def _handle_client_conn(conn: socket.socket, handler: ExecBrokerHandler, allowed
         try:
             req = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, ValueError):
+            if stopping():
+                return
             _sendall_bounded(conn, (json.dumps(_json_err(400, "invalid_json", "Neplatný JSON.")) + "\n").encode("utf-8"))
             return
         if not isinstance(req, dict):
-            _sendall_bounded(conn, (json.dumps(_json_err(400, "invalid_json", "Očakávaný JSON objekt.")) + "\n").encode("utf-8"))
+            if not stopping():
+                _sendall_bounded(conn, (json.dumps(_json_err(400, "invalid_json", "Očakávaný JSON objekt.")) + "\n").encode("utf-8"))
+            return
+        # Admission boundary: once accepted, finish the operation and its reply.
+        if stopping():
             return
         try:
             reply = handler.handle(req)
@@ -2615,28 +2632,56 @@ def serve_forever(listen_sock: socket.socket, handler: ExecBrokerHandler, allowe
         nonlocal stop
         stop = True
 
-    signal.signal(signal.SIGTERM, _on_sig)
-    signal.signal(signal.SIGINT, _on_sig)
-    listen_sock.settimeout(1.0)
-    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="exec-broker-conn") as conn_pool:
+    def stopping() -> bool:
+        return stop
+
+    failure: BaseException | None = None
+
+    def finish_step(name: str, action: Callable[[], None]) -> None:
+        nonlocal failure
         try:
-            while not stop:
-                handler.check_idle_expiry()
-                try:
-                    conn, _ = listen_sock.accept()
-                except socket.timeout:
-                    continue
-                except OSError:
-                    if stop:
-                        break
-                    continue
-                conn_pool.submit(_handle_client_conn, conn, handler, allowed_uids)
-        finally:
-            handler.cleanup_all(reason="broker_exit")
+            action()
+        except BaseException as exc:
+            if failure is None:
+                failure = exc
+            else:
+                failure.add_note(f"{name} also failed: {type(exc).__name__}")
+
+    conn_pool = None
+    conn = None
+    try:
+        signal.signal(signal.SIGTERM, _on_sig)
+        signal.signal(signal.SIGINT, _on_sig)
+        listen_sock.settimeout(1.0)
+        conn_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="exec-broker-conn")
+        while not stop:
+            handler.check_idle_expiry()
+            if stop:
+                break
             try:
-                listen_sock.close()
+                conn, _ = listen_sock.accept()
+            except (socket.timeout, InterruptedError, BlockingIOError, ConnectionAbortedError, ConnectionResetError):
+                continue
             except OSError:
-                pass
+                if stop:
+                    break
+                raise
+            if stop:
+                break
+            conn_pool.submit(_handle_client_conn, conn, handler, allowed_uids, stopping)
+            conn = None  # The worker now owns the socket, including queued work.
+    except BaseException as exc:
+        failure = exc
+    finally:
+        stop = True
+        finish_step("listener close", listen_sock.close)
+        if conn is not None:
+            finish_step("client close", conn.close)
+        if conn_pool is not None:
+            finish_step("connection drain", lambda: conn_pool.shutdown(wait=True))
+        finish_step("broker cleanup", lambda: handler.cleanup_all(reason="broker_exit"))
+    if failure is not None:
+        raise failure
     return 0
 
 
