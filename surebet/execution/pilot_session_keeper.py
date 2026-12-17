@@ -54,6 +54,7 @@ class PilotSessionKeeper:
         store: PilotStore,
         session_bridge: Any,
         *,
+        exec_client: Any = None,
         telegram_notifier: Any = None,
         session_lock: threading.Lock | None = None,
         stagger_sec: float = float(PILOT_KEEPALIVE_STAGGER_SEC),
@@ -65,6 +66,7 @@ class PilotSessionKeeper:
     ) -> None:
         self._store = store
         self._bridge = session_bridge
+        self._exec_client = exec_client
         self._telegram = telegram_notifier
         self._session_lock = session_lock if session_lock is not None else threading.Lock()
         self._stagger_sec = max(MIN_PERIODIC_STAGGER_SEC, float(stagger_sec))
@@ -177,7 +179,76 @@ class PilotSessionKeeper:
                 return False
         return False
 
+    def _try_warm_exec_keepalive(self, bookmaker: str) -> dict[str, Any] | None:
+        """If ``exec-broker`` holds a warm browser for ``bookmaker``, run keep-alive on it directly.
+
+        Zero 2nd Chromium process, zero ``SingletonLock`` conflict, and ``exec-broker`` re-parks
+        the warm tab on ``about:blank`` right after checking. Returns ``None`` to fall back to
+        ``session-broker`` whenever the warm browser is ``off`` or ``exec-broker`` is unavailable.
+        """
+        ec = self._exec_client
+        if ec is None:
+            return None
+        ws_fn = getattr(ec, "warm_status", None)
+        chk_fn = getattr(ec, "check_session_health", None)
+        if not callable(ws_fn) or not callable(chk_fn):
+            return None
+        try:
+            ws = ws_fn(timeout_sec=2.0)
+        except Exception:
+            return None
+        if not isinstance(ws, Mapping) or ws.get("ok") is not True:
+            return None
+        pool = ws.get("warm_pool")
+        if not isinstance(pool, Mapping):
+            return None
+        browsers = pool.get("browsers")
+        if not isinstance(browsers, Mapping):
+            return None
+        slot = browsers.get(bookmaker)
+        if not isinstance(slot, Mapping):
+            return None
+        if slot.get("state") not in ("ready", "busy") or slot.get("browser_mode") != "warm":
+            return None
+
+        try:
+            resp = chk_fn(bookmaker)
+        except Exception as exc:
+            is_def, def_st, def_reason = self._classify_defer_exc(exc)
+            if is_def:
+                return {
+                    "ok": True,
+                    "deferred": True,
+                    "defer_reason": def_reason,
+                    "keepalive_status": def_st,
+                    "detail": sanitize_pilot_text(def_reason)[:160],
+                    "via_warm_pool": True,
+                }
+            return None
+
+        if not isinstance(resp, Mapping):
+            return None
+        if resp.get("ok") is True and isinstance(resp.get("health"), Mapping):
+            out = dict(resp["health"])
+            out["via_warm_pool"] = True
+            out["browser_mode"] = str(resp.get("browser_mode") or "warm")
+            return out
+        err = str(resp.get("error") or "").strip().lower()
+        if err in ("single_flight_busy", "cpu_psi_guard", "mem_guard"):
+            return {
+                "ok": True,
+                "deferred": True,
+                "defer_reason": err,
+                "keepalive_status": "deferred_busy" if err == "single_flight_busy" else "deferred_cpu_psi",
+                "detail": sanitize_pilot_text(str(resp.get("detail") or err))[:160],
+                "via_warm_pool": True,
+            }
+        return None
+
     def _call_bridge_keepalive(self, bookmaker: str) -> dict[str, Any]:
+        warm_res = self._try_warm_exec_keepalive(bookmaker)
+        if warm_res is not None:
+            return warm_res
         fn = getattr(self._bridge, "keepalive", None)
         if callable(fn):
             res = fn(bookmaker)

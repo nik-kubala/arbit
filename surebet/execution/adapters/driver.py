@@ -503,6 +503,14 @@ class PlaywrightPageDriver:
         else:
             time.sleep(float(ms) / 1000.0)
 
+    def park_blank(self, *, timeout_ms: int = 5000) -> str:
+        """Park the active tab on ``about:blank`` so idle CPU/JS polling drops to ~0."""
+        try:
+            self._page.goto("about:blank", wait_until="domcontentloaded", timeout=timeout_ms)
+        except Exception:
+            pass
+        return self.url or "about:blank"
+
     def readonly_page_view(self) -> Any:
         return self._page
 
@@ -741,6 +749,40 @@ class ActiveCdpClient:
             if "error" in msg:
                 err = msg["error"]
                 raise BrowserDriverError(f"CDP {method} error: {err.get('message', err)}")
+            result = msg.get("result")
+            return result if isinstance(result, dict) else {}
+
+    def navigate_blank(
+        self,
+        *,
+        session_id: Optional[str] = None,
+        timeout: Optional[float] = None,
+    ) -> dict[str, Any]:
+        """Park a CDP page session on hardcoded ``about:blank`` (zero caller-controlled URL)."""
+        req_id = self._next_id
+        self._next_id += 1
+        payload: dict[str, Any] = {
+            "id": req_id,
+            "method": "Page.navigate",
+            "params": {"url": "about:blank"},
+        }
+        if session_id:
+            payload["sessionId"] = session_id
+        self._ws.send_text(json.dumps(payload))
+        deadline = time.monotonic() + (timeout if timeout is not None else self._default_timeout)
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError("Active CDP command 'Page.navigate' (about:blank) timed out")
+            msg = json.loads(self._ws.recv_text(timeout=rem))
+            if "id" not in msg:
+                self._events.append(msg)
+                continue
+            if msg.get("id") != req_id:
+                continue
+            if "error" in msg:
+                err = msg["error"]
+                raise BrowserDriverError(f"CDP Page.navigate(about:blank) error: {err.get('message', err)}")
             result = msg.get("result")
             return result if isinstance(result, dict) else {}
 
@@ -1096,6 +1138,25 @@ class ActiveCdpPageDriver:
     def wait_ms(self, ms: int) -> None:
         if ms > 0:
             time.sleep(float(ms) / 1000.0)
+
+    def park_blank(self, *, timeout_ms: int = 5000) -> str:
+        """Park the attached CDP page on ``about:blank`` to halt bookmaker JS/WS idle CPU."""
+        self._invalidate_doc_cache()
+        self._client.drain_events()
+        timeout_s = max(1.0, float(timeout_ms) / 1000.0)
+        self._client.navigate_blank(session_id=self._session_id, timeout=timeout_s)
+        deadline = time.monotonic() + min(timeout_s, 3.0)
+        while time.monotonic() < deadline:
+            events = self._client.pump_events(duration=0.05)
+            if any(
+                (not ev.get("sessionId") or ev.get("sessionId") == self._session_id)
+                and ev.get("method") in ("Page.loadEventFired", "Page.domContentEventFired", "Page.frameNavigated")
+                for ev in events
+            ):
+                break
+        self._invalidate_doc_cache()
+        self._url = "about:blank"
+        return self.url or "about:blank"
 
     def readonly_page_view(self) -> Any:
         return ReadOnlyDriverPageView(self)

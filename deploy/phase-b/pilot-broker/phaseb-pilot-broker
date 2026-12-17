@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import base64
 from datetime import datetime, timezone
+import errno
 import json
 import math
 import os
@@ -80,6 +81,7 @@ DEFAULT_KEEPALIVE_MIN_MEM_GIB: int = 11
 DEFAULT_VNC_HELPER: str = "/opt/surebet-phase-b/readonly-pilot/bin/vnc-login-profile"
 DEFAULT_RELOGIN_HELPER: str = str(Path(__file__).resolve().parent / "phaseb-session-relogin")
 DEFAULT_AUDIT_DIR: str = "/var/lib/surebet-phase-b/audit"
+DEFAULT_EXEC_BROKER_SOCKET: str = "/run/surebet-phase-b-broker/exec-broker.sock"
 DEFAULT_PROBE_USER: str = "surebet-exec"
 DEFAULT_PROBE_GROUP: str = "surebet-exec"
 DEFAULT_PROBE_PYTHONPATH: str = "/opt/surebet-phase-b/current"
@@ -640,6 +642,7 @@ class SessionBrokerHandler:
         meminfo_path: str | None = None,
         keepalive_max_cpu_psi: float = DEFAULT_KEEPALIVE_MAX_CPU_PSI_AVG10,
         keepalive_min_mem_gib: int = DEFAULT_KEEPALIVE_MIN_MEM_GIB,
+        exec_broker_socket: str | Path | None = DEFAULT_EXEC_BROKER_SOCKET,
     ) -> None:
         self._helper = Path(helper_path)
         self._relogin_helper = Path(relogin_helper_path) if relogin_helper_path else Path(DEFAULT_RELOGIN_HELPER)
@@ -659,6 +662,92 @@ class SessionBrokerHandler:
         self._meminfo_path = meminfo_path
         self._keepalive_max_cpu_psi = min(float(keepalive_max_cpu_psi), DEFAULT_KEEPALIVE_MAX_CPU_PSI_AVG10)
         self._keepalive_min_mem_gib = max(int(keepalive_min_mem_gib), DEFAULT_KEEPALIVE_MIN_MEM_GIB)
+        self._exec_broker_socket = str(exec_broker_socket or "").strip()
+
+    def _request_exec_warm_teardown(self, bookmaker: str, action: str) -> tuple[bool, dict[str, Any] | None]:
+        """Tell exec-broker to cleanly SIGINT-close any warm browser for ``bookmaker`` before profile access.
+
+        Treats ``exec-broker`` as stopped ONLY on ``ENOENT``/``ECONNREFUSED``/``ENOTSOCK``/``ENOTDIR``.
+        Fails closed on ``TimeoutError``, permission/I/O errors (``EACCES``/``EPERM``/``EPIPE``/``ECONNRESET``),
+        corrupt/empty replies, or ``ok=False`` so a 2nd Chromium NEVER collides on ``SingletonLock`` or wipes live cookies.
+        """
+        sock_path = self._exec_broker_socket
+        if not sock_path:
+            return True, None
+        af_unix = getattr(socket, "AF_UNIX", None)
+        if af_unix is None:
+            return True, None
+
+        def _fail_closed(detail: str, *, busy: bool = False) -> tuple[bool, dict[str, Any]]:
+            clean_d = _redact_text(str(detail or "warm_teardown_failed"))[:240]
+            if action in ("keepalive", "relogin"):
+                return False, {
+                    "ok": True,
+                    "http_status": 200,
+                    "deferred": True,
+                    "defer_reason": "exec_attempt_busy" if busy else "warm_teardown_failed",
+                    "keepalive_status": "deferred_busy",
+                    "bookmaker": bookmaker,
+                    "action": action,
+                    "detail": clean_d,
+                }
+            if busy:
+                out_code = "profile_locked" if action == "logout" else "session_conflict"
+                return False, _json_err(409, out_code, clean_d)
+            return False, _json_err(503, "warm_teardown_failed", clean_d)
+
+        holdoff_sec = 60.0 if action == "relogin" else 45.0
+        payload = (
+            json.dumps(
+                {
+                    "op": "warm_teardown",
+                    "bookmaker": bookmaker,
+                    "reason": f"session_broker_{action}",
+                    "holdoff_sec": holdoff_sec,
+                },
+                separators=(",", ":"),
+            ).encode("utf-8")
+            + b"\n"
+        )
+        try:
+            with socket.socket(af_unix, socket.SOCK_STREAM) as s:
+                s.settimeout(25.0)
+                s.connect(sock_path)
+                s.sendall(payload)
+                chunks: list[bytes] = []
+                total = 0
+                while total < 65536:
+                    chunk = s.recv(4096)
+                    if not chunk:
+                        break
+                    nl = chunk.find(b"\n")
+                    if nl != -1:
+                        chunks.append(chunk[:nl])
+                        break
+                    chunks.append(chunk)
+                    total += len(chunk)
+        except socket.timeout:
+            return _fail_closed("Časový limit ukončenia predhriateho prehliadača vypršal (fail-closed).")
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT, errno.ECONNREFUSED, errno.ENOTSOCK, errno.ENOTDIR):
+                return True, None
+            return _fail_closed(f"Chyba komunikácie s exec-brokerom pri teardown ({exc.errno or type(exc).__name__}).")
+        raw = b"".join(chunks).strip()
+        if not raw:
+            return _fail_closed("Exec-broker vrátil prázdnu odpoveď pri warm_teardown (fail-closed).")
+        try:
+            reply = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return _fail_closed("Exec-broker vrátil neplatný JSON pri warm_teardown (fail-closed).")
+        if not isinstance(reply, dict):
+            return _fail_closed("Exec-broker vrátil neplatný objekt pri warm_teardown (fail-closed).")
+        if reply.get("ok") is not True:
+            err_code = str(reply.get("error") or "warm_teardown_failed")
+            http_st = reply.get("http_status")
+            detail = str(reply.get("detail") or err_code)
+            is_busy = err_code == "single_flight_busy" or http_st == 409
+            return _fail_closed(detail, busy=is_busy)
+        return True, None
 
     def _check_keepalive_headroom(self) -> tuple[bool, str, str]:
         """Pre-spawn CPU PSI & MemAvailable guard so high load skips with 0 subprocess overhead."""
@@ -943,6 +1032,13 @@ class SessionBrokerHandler:
         elif not self._helper.is_file():
             return _json_err(503, "vnc_helper_unavailable", "Helper vnc-login-profile neexistuje.")
 
+        # R24 zero-SingletonLock coordination: cleanly SIGINT-teardown any warm browser
+        # for this bookmaker in exec-broker BEFORE touching its 0700 Chromium profile.
+        if action in ("login-start", "logout", "relogin", "keepalive") or (action == "check" and mode == "probe"):
+            ok_td, td_reply = self._request_exec_warm_teardown(bookmaker, action)
+            if not ok_td and td_reply is not None:
+                return td_reply
+
         try:
             cmd, transient_unit = self._build_cmd(action, bookmaker, mode)
         except RuntimeError:
@@ -1182,6 +1278,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--audit-dir", default=DEFAULT_AUDIT_DIR)
     ap.add_argument("--vnc-helper", default=DEFAULT_VNC_HELPER)
     ap.add_argument("--relogin-helper", default=DEFAULT_RELOGIN_HELPER)
+    ap.add_argument("--exec-broker-socket", default=DEFAULT_EXEC_BROKER_SOCKET)
     ap.add_argument("--allowed-users", default="surebet-server,root")
     ap.add_argument("--allow-current-uid", action="store_true")
     ap.add_argument("--timeout-sec", type=float, default=DEFAULT_SESSION_TIMEOUT_SEC)
@@ -1202,6 +1299,7 @@ def main(argv: list[str] | None = None) -> int:
             args.vnc_helper,
             relogin_helper_path=args.relogin_helper,
             timeout_sec=args.timeout_sec,
+            exec_broker_socket=args.exec_broker_socket,
         )
 
     stopping = False
