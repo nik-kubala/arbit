@@ -71,7 +71,7 @@ class _Entry:
     """Stav jedného zápasu: hlavička z najnovšieho pozorovania + trhy per-market z najnovších pozorovaní."""
 
     __slots__ = ("fid", "sport", "path", "header_key", "header_at", "raw", "tournament", "transport",
-                 "markets", "list_key", "veto_order", "tour_key", "fixture", "betradar_ids", "foreign", "page_conflict",
+                 "markets", "list_key", "tour_key", "fixture", "betradar_ids", "foreign", "page_conflict",
                  "max_any_at", "max_open_offered_at", "start")
 
     def __init__(self, fid: str, sport: str, path: str, tour_key: tuple[str, str]) -> None:
@@ -84,7 +84,6 @@ class _Entry:
         self.tournament: Mapping[str, Any] | None = None
         self.transport = ""
         self.markets: dict[str, tuple[float, Any]] = {}   # market_key -> (ordering kľúč, contract Market)
-        self.veto_order: dict[str, float] = {}  # aj pre trh, ktorý ešte nemáme; nie potvrdenie ceny
         self.list_key = -math.inf   # po stiahnutí už trh nemá vlastný čas, ktorý by zastavil starú odpoveď
         self.fixture: Fixture | None = None
         self.tour_key = tour_key
@@ -359,7 +358,6 @@ class CaptureSource:
                         or entry.raw["data"]["__typename"] != row["data"]["__typename"]):
                     entry.page_conflict = True
                     entry.markets.clear()
-                    entry.veto_order.clear()
                     entry.list_key = order
                     entry.fixture = None
                     self._mutated()
@@ -402,7 +400,6 @@ class CaptureSource:
         if entry.conflicting or not same_event or (light and is_latest and not same_refs):
             # Nová hlavička nesmie zdediť ani neskôr znovu prijať ceny iného zápasu.
             entry.markets.clear()
-            entry.veto_order.clear()
             entry.list_key = order
             entry.fixture = None
             changed = True
@@ -432,8 +429,6 @@ class CaptureSource:
         # Starý trim menil neznáme vetvy na []. Za novšou hlavičkou dokazuje iba vrátené trhy.
         if not detail and (is_latest or (exact_list and same_refs)):
             entry.list_key = max(entry.list_key, order)
-            if entry.veto_order:
-                entry.veto_order = {k: t for k, t in entry.veto_order.items() if t > entry.list_key}
             keep = {m.id for m in built}
             if partial and same_refs and mapping.fixture_status(row.get("status")) == ("open", False):
                 keep.update(_held_markets(groups, entry.markets))
@@ -443,7 +438,6 @@ class CaptureSource:
                     del entry.markets[k]
                 entry.fixture = None
                 changed = True
-        legacy_late = not detail and not is_latest and not exact_list and same_refs
         for m in built:
             old = entry.markets.get(m.id)
             if old is not None and old[0] > order:
@@ -451,13 +445,7 @@ class CaptureSource:
             # Po novšom liste možno staršiu cenu už iba odvolať. Napr. T2=null
             # nezruší pozastavenie T1 pre trh z T0; oneskorená aktívna cena ho neobnoví.
             market_order = order
-            if legacy_late and not behind_list:
-                if (m.status != "open" or m.extra.get("conflicting_instances")
-                        or any(s.status == "suspended" and not s.extra.get("missing_native_id") for s in m.selections)):
-                    entry.veto_order[m.id] = max(order, entry.veto_order.get(m.id, -math.inf))
-                elif entry.list_key != -math.inf:
-                    continue
-            if behind_list or order <= entry.veto_order.get(m.id, -math.inf):
+            if behind_list:
                 if old is None:
                     continue
                 if m.status == "open":
@@ -468,9 +456,6 @@ class CaptureSource:
                     m = _withdraw_inactive(current, m)
                     if m is current and market_order != order:
                         continue
-                elif legacy_late:
-                    market_order, current = old
-                    m = replace(current, status=m.status, extra={**current.extra, "native_status": m.extra["native_status"]})
             entry.fixture = None
             entry.markets[m.id] = (market_order, m)
             changed = True
