@@ -27,6 +27,7 @@ import struct
 import time
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
+from copy import copy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional, Protocol, runtime_checkable
@@ -431,6 +432,7 @@ class PlaywrightElement:
 
     def __init__(self, locator: Any) -> None:
         self._locator = locator
+        self._pinned = False
 
     def is_visible(self) -> bool:
         try:
@@ -488,7 +490,7 @@ class PlaywrightElement:
 
     def bounding_box(self) -> Optional[BoundingBox]:
         try:
-            raw = self._locator.bounding_box(timeout=2000)
+            raw = self._locator.bounding_box() if self._pinned else self._locator.bounding_box(timeout=2000)
         except Exception:
             return None
         if not isinstance(raw, Mapping):
@@ -511,7 +513,20 @@ class PlaywrightElement:
 
     def _hit_result(self, cx: int, cy: int, *, timeout_ms: int = 5000) -> dict[str, Any]:
         try:
-            res = self._locator.evaluate(_HIT_TEST_JS, [cx, cy], timeout=timeout_ms)
+            if self._pinned:
+                # The frame override has already checked ancestors and localized the point.
+                # All results are truthy objects, including misses: no polling or retarget.
+                frame = self._locator.owner_frame()
+                probe = frame.wait_for_function(
+                    "([el, pt]) => (" + _HIT_TEST_JS + ")(el, pt)",
+                    arg=[self._locator, [cx, cy]], timeout=timeout_ms,
+                )
+                try:
+                    res = probe.json_value()
+                finally:
+                    probe.dispose()
+            else:
+                res = self._locator.evaluate(_HIT_TEST_JS, [cx, cy], timeout=timeout_ms)
         except Exception:
             return {"ok": False, "reason": "hit-error"}
         if not isinstance(res, Mapping):
@@ -552,58 +567,52 @@ class PlaywrightElement:
         if not result.get("ok"):
             self._raise_intercepted("Hit-target validation failed", result, cx, cy)
 
-    def _hover_failure(self, pin: Any, cx: int, cy: int, timeout_ms: int) -> BrowserDriverError:
+    def _hover_failure(self, cx: int, cy: int, timeout_ms: int) -> BrowserDriverError:
         # Diagnostic only: a hover timeout must not become a certified intercept.
         error = BrowserDriverError("Hover failed before click")
-        if pin is None:
-            return error
-        try:
-            # Always return an object (truthy even on failure): one evaluation,
-            # no polling, locator resolution, scrolling or pointer dispatch.
-            probe = self._locator.page.wait_for_function(
-                "([p, pt]) => (" + _HIT_TEST_JS + ")(p.el, pt)",
-                arg=[pin, [cx, cy]], timeout=max(1, min(timeout_ms, 250)),
-            )
-            try:
-                result = probe.json_value()
-            finally:
-                probe.dispose()
-            if result.get("ok") is False and result.get("reason") == "occluded" and result.get("occluder"):
-                error.detail = {"cx": cx, "cy": cy, **{k: result.get(k) for k in (
-                    "reason", "occluder", "portal", "close")}}
-        except Exception:
-            pass  # An unavailable or detached target is not evidence of occlusion.
+        if self._pinned:
+            with suppress(Exception):
+                result = self._hit_result(cx, cy, timeout_ms=max(1, min(timeout_ms, 250)))
+                if result.get("ok") is False and result.get("reason") == "occluded" and result.get("occluder"):
+                    error.detail = {"cx": cx, "cy": cy, **{k: result.get(k) for k in (
+                        "reason", "occluder", "portal", "close")}}
         return error
 
     def click(self, *, timeout_ms: int = 5000) -> None:
-        # Deterministic hit validation, never force / blind coordinates / JS click.
+        resolve = getattr(self._locator, "element_handle", None)
+        if not callable(resolve):  # Already scoped handle wrappers retain their own guards.
+            return self._click_target(timeout_ms)
+        try:
+            handle = resolve(timeout=min(int(timeout_ms), 5000))
+        except Exception:
+            raise BrowserDriverError("Click target unavailable") from None
+        if handle is None:
+            raise BrowserDriverError("Click target unavailable")
+        try:
+            # Keep subclass hit tests and the original frame, but never resolve nth again.
+            target = copy(self)
+            target._locator = handle
+            target._pinned = True
+            target._click_target(timeout_ms)
+        except BrowserDriverError:
+            raise
+        except Exception:
+            raise BrowserDriverError("Click target check failed") from None
+        finally:
+            with suppress(Exception):
+                handle.dispose()
+
+    def _click_target(self, timeout_ms: int) -> None:
         assert_ms = min(int(timeout_ms), 5000)
         self.scroll_into_view()
         cx, cy = self._center_xy()
-        pin = None
+        result = self._hit_result(cx, cy, timeout_ms=assert_ms)
+        if not result.get("ok"):
+            self._raise_intercepted("Hit-target validation failed", result, cx, cy)
         try:
-            if callable(getattr(self._locator, "element_handle", None)):
-                # Pin the very node tested, not a second resolution of nth(i).
-                try:
-                    pin = self._locator.evaluate_handle(
-                        "(el, pt) => ({el, result: (" + _HIT_TEST_JS + ")(el, pt)})",
-                        [cx, cy], timeout=assert_ms,
-                    )
-                    result = pin.evaluate("p => p.result")
-                except Exception:
-                    result = {"ok": False, "reason": "hit-error"}
-            else:
-                result = self._hit_result(cx, cy, timeout_ms=assert_ms)
-            if not result.get("ok"):
-                self._raise_intercepted("Hit-target validation failed", result, cx, cy)
-            try:
-                self._locator.hover(timeout=assert_ms)
-            except Exception:
-                raise self._hover_failure(pin, cx, cy, assert_ms) from None
-        finally:
-            if pin is not None:
-                with suppress(Exception):
-                    pin.dispose()
+            self._locator.hover(timeout=assert_ms)
+        except Exception:
+            raise self._hover_failure(cx, cy, assert_ms) from None
         cx, cy = self._center_xy()
         result = self._hit_result(cx, cy, timeout_ms=assert_ms)
         if not result.get("ok"):
@@ -612,8 +621,8 @@ class PlaywrightElement:
             self._locator.click(timeout=timeout_ms)
         except BrowserDriverError:
             raise
-        except Exception as exc:
-            raise BrowserDriverError(f"Click failed: {exc}") from None
+        except Exception:
+            raise BrowserDriverError("Click failed") from None
 
     def fill(self, value: str, *, timeout_ms: int = 5000) -> None:
         via = min(int(timeout_ms), 5000)

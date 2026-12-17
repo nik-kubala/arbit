@@ -2956,6 +2956,17 @@ class TestHitTargetGuard(unittest.TestCase):
         self.assertEqual(loc.hover_count, 1)
         self.assertEqual(loc.click_calls, [])
 
+    def test_playwright_failed_pin_never_falls_back_to_locator(self) -> None:
+        class MissingTarget(_FakeLocator):
+            def element_handle(self, **kwargs):
+                raise TimeoutError("private-playwright-message")
+
+        loc = MissingTarget()
+        with self.assertRaises(BrowserDriverError) as ctx:
+            PlaywrightElement(loc).click()
+        self.assertNotIn("private", str(ctx.exception))
+        self.assertEqual((loc.hover_count, loc.click_calls), (0, []))
+
     def test_hover_error_without_proof_is_generic(self) -> None:
         class FailedHover(_FakeLocator):
             def hover(self, **kw):
@@ -3113,6 +3124,7 @@ class TestHitTargetGuard(unittest.TestCase):
         with self.assertRaises(BrowserDriverError) as ctx:
             PlaywrightElement(_LateFailLocator()).click()
         self.assertNotIsInstance(ctx.exception, ElementClickInterceptedError)
+        self.assertNotIn("late dispatch failure", str(ctx.exception))
 
     def test_cdp_release_object_even_on_exception(self) -> None:
         drv = _FakeCdpDriver()
@@ -3375,8 +3387,10 @@ class TestRealChromiumHitTarget(unittest.TestCase):
                                <button class="close-x" style="position:absolute;right:0">X</button></div>`);
                         };
                     }""", [marker, replace])
-                    loc = page.locator("#t")
-                    hover = loc.hover
+                    loc = page.locator("#t").nth(0)
+                    handle = loc.element_handle()
+                    loc.element_handle = lambda **kw: handle
+                    hover = handle.hover
                     calls = []
 
                     def fail_hover(**kwargs):
@@ -3384,7 +3398,7 @@ class TestRealChromiumHitTarget(unittest.TestCase):
                         hover(**kwargs)
                         raise TimeoutError("private-playwright-message")
 
-                    loc.hover = fail_hover
+                    handle.hover = fail_hover
                     with self.assertRaises(BrowserDriverError) as ctx:
                         PlaywrightElement(loc).click(timeout_ms=500)
                     self.assertIs(type(ctx.exception), BrowserDriverError)
@@ -3401,6 +3415,33 @@ class TestRealChromiumHitTarget(unittest.TestCase):
                                                            "host_class_tokens": [marker]})
                         self.assertEqual(detail["close"], {"present": True, "tag": "button",
                                                           "class_tokens": ["close-x"]})
+            browser.close()
+
+    def test_playwright_successful_hover_cannot_retarget_nth(self) -> None:
+        from playwright.sync_api import sync_playwright
+
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=_find_chrome(), args=[
+                "--disable-background-networking", "--host-resolver-rules=MAP * ~NOTFOUND"])
+            page = browser.new_page(offline=True, service_workers="block")
+            page.set_content("""<button>Private target</button><script>
+                window.presses = 0; document.onmousedown = () => window.presses++;
+                const t = document.querySelector('button');
+                t.onmouseenter = () => t.replaceWith(t.cloneNode(true));
+            </script>""")
+            class ObstructedFrame(PlaywrightElement):
+                def _hit_result(self, cx, cy, *, timeout_ms=5000):
+                    return {"ok": False, "reason": "obstructed-frame"}
+
+            with self.assertRaises(ElementClickInterceptedError) as blocked:
+                ObstructedFrame(page.locator("button").nth(0)).click(timeout_ms=500)
+            self.assertEqual(blocked.exception.reason, "obstructed-frame")
+            self.assertTrue(page.evaluate("t.isConnected"))
+            with self.assertRaises(BrowserDriverError) as ctx:
+                PlaywrightElement(page.locator("button").nth(0)).click(timeout_ms=500)
+            self.assertNotIn("Private target", str(ctx.exception))
+            self.assertTrue(page.evaluate("!t.isConnected"))
+            self.assertEqual(page.evaluate("window.presses"), 0)
             browser.close()
 
     def test_real_chromium_overlay_occluded_fail_closed_with_evidence(self) -> None:
