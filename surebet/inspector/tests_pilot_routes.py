@@ -2484,6 +2484,207 @@ class PilotRoutesTest(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_p0_2_p0_3_routes_fail_closed_teardown_and_check_warm_reuse_plus_halt_sync(self) -> None:
+        """P0-2 & P0-3 regression: routes fail closed on teardown timeout/EACCES/non-ok; check reuses warm slot & syncs on HALT."""
+        import errno as _errno
+
+        with _tmp_dir() as td:
+            td_p = Path(td).resolve()
+            os.chmod(td_p, 0o700)
+            auth = td_p / "bt.auth"
+            _write_auth(auth)
+            t_day = 1797418800.0
+            live_env = {"PHASE_B_LIVE_EXECUTION": "1"}
+
+            store = PilotStore(td_p / "pilot.sqlite3", env=live_env, clock=lambda: t_day)
+            self.addCleanup(store.close)
+            for bk in ("FortunaSK", "NikeSK"):
+                store.update_session_state(
+                    bk,
+                    {
+                        "bookmaker": bk,
+                        "status": "logged_in",
+                        "logged_in": True,
+                        "healthy": True,
+                        "checked_at": t_day,
+                        "balance_minor": 10_000,
+                    },
+                    now_ts=t_day,
+                )
+            store.update_config({"mode": "live"}, now_ts=t_day, env=live_env)
+
+            bridge_calls: list[tuple[str, str]] = []
+
+            class _SpyBridge(_FakeSessionBridge):
+                def login_start(self, bookmaker: str) -> dict:
+                    bridge_calls.append(("login_start", bookmaker))
+                    return super().login_start(bookmaker)
+
+                def logout(self, bookmaker: str) -> dict:
+                    bridge_calls.append(("logout", bookmaker))
+                    return super().logout(bookmaker)
+
+                def check(self, bookmaker: str) -> dict:
+                    bridge_calls.append(("check", bookmaker))
+                    return super().check(bookmaker)
+
+            td_mode: list[object] = ["ok"]
+            warm_check_resp: list[dict] = [
+                {
+                    "ok": True,
+                    "health": {
+                        "bookmaker": "FortunaSK",
+                        "status": "logged_in",
+                        "logged_in": True,
+                        "healthy": True,
+                        "checked_at": t_day,
+                        "balance_minor": 9450,
+                        "detail": "warm_tab_ok",
+                    },
+                }
+            ]
+
+            class _ExecMock:
+                def __init__(self) -> None:
+                    self.sync_calls: list[dict] = []
+                    self.health_check_calls: list[str] = []
+                    self.fortuna_state = "ready"
+
+                def health(self, *, timeout_sec: float | None = None) -> dict:
+                    del timeout_sec
+                    return {
+                        "ok": True,
+                        "exec_broker_live_allowed": True,
+                        "warm_pool": {
+                            "desired_warm": True,
+                            "reason": "mode_live",
+                            "state": "ready" if self.fortuna_state == "ready" else "degraded",
+                            "browsers": {
+                                "FortunaSK": {
+                                    "state": self.fortuna_state,
+                                    "browser_mode": "warm" if self.fortuna_state == "ready" else "off",
+                                    "parked_url": "about:blank",
+                                    "rss_mib": 390.0,
+                                    "tab_count": 1,
+                                },
+                                "NikeSK": {
+                                    "state": "ready",
+                                    "browser_mode": "warm",
+                                    "parked_url": "about:blank",
+                                    "rss_mib": 410.0,
+                                    "tab_count": 1,
+                                },
+                            },
+                            "total_rss_mib": 800.0,
+                            "updated_at": t_day,
+                        },
+                    }
+
+                def warm_sync(self, desired_warm: bool, *, reason: str = "", blocking: bool = False, clear_holdoff: bool = False) -> dict:
+                    self.sync_calls.append(
+                        {"desired_warm": desired_warm, "reason": reason, "blocking": blocking, "clear_holdoff": clear_holdoff}
+                    )
+                    return {"ok": True}
+
+                def warm_teardown(self, *, bookmaker=None, reason: str = "", holdoff_sec=None, timeout_sec=None) -> dict:
+                    del bookmaker, reason, holdoff_sec, timeout_sec
+                    m = td_mode[0]
+                    if m == "timeout":
+                        raise socket.timeout("teardown timed out")
+                    if m == "eacces":
+                        raise PilotDeferError("exec_broker_unavailable", "perm denied", os_errno=_errno.EACCES)
+                    if m == "non_ok":
+                        return {"ok": False, "error": "internal_teardown_error"}
+                    if m == "enoent":
+                        raise PilotDeferError("exec_broker_unavailable", "stopped", os_errno=_errno.ENOENT)
+                    return {"ok": True, "torn_down": ["FortunaSK"]}
+
+                def check_session_health(self, bookmaker: str, *, timeout_sec: float = 45.0) -> dict:
+                    del timeout_sec
+                    self.health_check_calls.append(bookmaker)
+                    return dict(warm_check_resp[0])
+
+            exec_mock = _ExecMock()
+            bridge = _SpyBridge()
+            routes = RouteRegistry()
+            register_pilot_routes(
+                routes,
+                store,
+                ORIGIN,
+                auth,
+                session_bridge=bridge,
+                exec_client=exec_mock,
+                clock=lambda: t_day,
+            )
+            with _running_server(routes) as port:
+                # 1) P0-2: timeout / EACCES / ok=False on warm_teardown MUST fail closed with 503 (0 bridge calls!)
+                for bad_mode in ("timeout", "eacces", "non_ok"):
+                    td_mode[0] = bad_mode
+                    bridge_calls.clear()
+                    st_f, _, raw_f = _call(
+                        port, "POST", "/api/pilot/session/FortunaSK/logout", body={}, headers=POST_CREDS
+                    )
+                    self.assertEqual(st_f, 503, (bad_mode, raw_f))
+                    self.assertEqual(json.loads(raw_f)["error"], "warm_teardown_failed", bad_mode)
+                    self.assertEqual(bridge_calls, [], bad_mode)
+
+                # 2) ENOENT (exec-broker actually stopped) cleanly allows login-start to proceed!
+                td_mode[0] = "enoent"
+                bridge_calls.clear()
+                st_ok, _, raw_ok = _call(
+                    port, "POST", "/api/pilot/session/FortunaSK/login-start", body={}, headers=POST_CREDS
+                )
+                self.assertEqual(st_ok, 200, raw_ok)
+                self.assertEqual(bridge_calls, [("login_start", "FortunaSK")])
+                # Stop VNC & re-arm LIVE for step 3
+                self.assertEqual(
+                    _call(port, "POST", "/api/pilot/session/FortunaSK/login-stop", body={}, headers=POST_CREDS)[0], 200
+                )
+                td_mode[0] = "ok"
+                store.update_session_state(
+                    "FortunaSK",
+                    {"bookmaker": "FortunaSK", "status": "logged_in", "logged_in": True, "healthy": True, "checked_at": t_day, "balance_minor": 10_000},
+                    now_ts=t_day,
+                )
+                store.update_config({"mode": "live"}, now_ts=t_day, env=live_env)
+
+                # 3) P0-3: POST /api/pilot/session/FortunaSK/check reuses warm exec-broker slot directly (0 bridge.check!)
+                bridge_calls.clear()
+                exec_mock.health_check_calls.clear()
+                st_c1, _, raw_c1 = _call(
+                    port, "POST", "/api/pilot/session/FortunaSK/check", body={}, headers=POST_CREDS
+                )
+                self.assertEqual(st_c1, 200, raw_c1)
+                self.assertEqual(exec_mock.health_check_calls, ["FortunaSK"])
+                self.assertEqual(bridge_calls, [])
+                self.assertEqual(json.loads(raw_c1)["session"]["balance_minor"], 9450)
+
+                # 4) P0-3: If check discovers logged_out while armed LIVE -> latches HALT AND triggers warm_sync(False)!
+                exec_mock.sync_calls.clear()
+                warm_check_resp[0] = {
+                    "ok": True,
+                    "health": {
+                        "bookmaker": "FortunaSK",
+                        "status": "logged_out",
+                        "logged_in": False,
+                        "healthy": False,
+                        "guest_detected": True,
+                        "checked_at": t_day,
+                    },
+                }
+                st_c2, _, raw_c2 = _call(
+                    port, "POST", "/api/pilot/session/FortunaSK/check", body={}, headers=POST_CREDS
+                )
+                self.assertEqual(st_c2, 200, raw_c2)
+                self.assertTrue(json.loads(raw_c2)["status"]["halted"])
+                deadline = time.monotonic() + 2.0
+                while not exec_mock.sync_calls and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(
+                    any(c["desired_warm"] is False for c in exec_mock.sync_calls),
+                    exec_mock.sync_calls,
+                )
+
 
 def run() -> None:
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(PilotRoutesTest)

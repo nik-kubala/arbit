@@ -788,14 +788,20 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
                 self.assertEqual(w1["warm_pool"]["state"], "ready")
 
                 # Single-bookmaker teardown (e.g. before VNC login on FortunaSK) closes FortunaSK cleanly
+                # AND sets per-bookmaker warm holdoff so background warm_sync(True) cannot prematurely re-launch!
                 td_res = ec.warm_teardown(bookmaker="FortunaSK", reason="vnc_login_start:FortunaSK")
                 self.assertTrue(td_res["ok"])
                 self.assertEqual(td_res["torn_down"], ["FortunaSK"])
                 self.assertEqual(td_res["warm_pool"]["browsers"]["FortunaSK"]["state"], "off")
                 self.assertEqual(td_res["warm_pool"]["browsers"]["NikeSK"]["state"], "ready")
 
-                # Re-warm both, start an attempt -> warm_teardown MUST return 409 single_flight_busy!
-                ec.warm_sync(True, reason="mode_dry_run", blocking=True)
+                # Background warm_sync(True) without clear_holdoff respects holdoff!
+                ws_held = ec.warm_sync(True, reason="mode_dry_run", blocking=True)
+                self.assertEqual(ws_held["warm_pool"]["browsers"]["FortunaSK"]["state"], "off")
+
+                # Explicit clear_holdoff=True re-warms both, then start an attempt -> warm_teardown MUST return 409!
+                ec.warm_sync(True, reason="mode_dry_run", blocking=True, clear_holdoff=True)
+                self.assertEqual(ec.warm_status()["warm_pool"]["state"], "ready")
                 st_att = ec.call({"op": "start_attempt", "attempt_id": "20261217T100000Z_busy01", "dry_run": True})
                 self.assertTrue(st_att["ok"])
                 td_busy = ec.warm_teardown(bookmaker="FortunaSK", reason="vnc_login_start")
@@ -1564,6 +1570,440 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
         raw_wp = json.dumps(dirty_wp)
         for forbidden in ("SECRET_PROXY", "SECRET_SESS", "NOPE"):
             self.assertNotIn(forbidden, raw_wp)
+
+    def test_p0_1_recheck_reads_live_dom_stake_never_corrupts_prepared_cache_and_submit_fails_closed(self) -> None:
+        """P0-1 regression: recheck_prepared_leg always reads live DOM stake, never corrupts _prepared_cache, submit_leg fails closed."""
+        from surebet.execution.adapters.base import AnomalyCode
+        from surebet.execution.adapters.nike import NikeSKAdapter
+
+        class _FakeEl:
+            def __init__(self, *, text: str = "", value: str = "", visible: bool = True, attrs: dict[str, str] | None = None) -> None:
+                self._text = text
+                self._value = value
+                self._visible = visible
+                self._attrs = dict(attrs or {})
+                self.fill_calls: list[str] = []
+
+            def is_visible(self) -> bool:
+                return self._visible
+
+            def is_enabled(self) -> bool:
+                return True
+
+            def text_content(self) -> str:
+                return self._text
+
+            def inner_text(self) -> str:
+                return self._text
+
+            def get_attribute(self, name: str) -> str | None:
+                return self._attrs.get(name)
+
+            def input_value(self) -> str:
+                return self._value
+
+            def fill(self, text: str) -> None:
+                self.fill_calls.append(text)
+                self._value = text
+
+            def click(self) -> None:
+                pass
+
+            def bounding_box(self) -> dict[str, float]:
+                return {"x": 100.0, "y": 100.0, "width": 80.0, "height": 32.0}
+
+            def scroll_into_view_if_needed(self) -> None:
+                pass
+
+            def query_all(self, selector: str) -> list[Any]:
+                del selector
+                return []
+
+        stake_el = _FakeEl(value="7")
+        sub_el = _FakeEl(text="Podať tiket")
+        live_odds_str = ["2.10"]
+
+        class _DomDriver:
+            def __init__(self) -> None:
+                self._url = "https://www.nike.sk/tipovanie/futbal/slovan-trnava"
+
+            @property
+            def url(self) -> str:
+                return self._url
+
+            def title(self) -> str:
+                return "NikeSK"
+
+            def goto(self, url: str, *, timeout_ms: int = 20000) -> Any:
+                del timeout_ms
+                self._url = url
+                return _FakeNavResponse(url)
+
+            def wait_ms(self, ms: int) -> None:
+                del ms
+
+            def screenshot(self, *, full_page: bool = False) -> bytes:
+                del full_page
+                return b""
+
+            def outer_html(self, selector: str | None = None) -> str:
+                del selector
+                return "<html></html>"
+
+            def readonly_page_view(self) -> Any:
+                return self
+
+            def query_all(self, selector: str) -> list[Any]:
+                if "infobox-username" in selector:
+                    return [_FakeEl(text="demo_user")]
+                if "infobox-balance" in selector:
+                    return [_FakeEl(text="100,00 €")]
+                if "te-input-stake" in selector or "stake" in selector:
+                    return [stake_el]
+                if "te-place-bet" in selector or "submit" in selector:
+                    return [sub_el]
+                return []
+
+        ad = NikeSKAdapter(_DomDriver())
+        # Stub minimal betslip DOM readers on the real BaseBrowserExecutionAdapter subclass
+        ad.check_session_health = lambda **_kw: AdapterSessionHealth(  # type: ignore[method-assign]
+            bookmaker="NikeSK",
+            healthy=True,
+            status=SessionHealthStatus.LOGGED_IN,
+            logged_in=True,
+            checked_at=1797418800.0,
+            balance_minor=10_000,
+            detail="ok",
+        )
+        ad._betslip_leg_elements = lambda: [_FakeEl(text="Menej ako 2.5")]  # type: ignore[method-assign]
+        ad._read_betslip_leg_info = lambda _el: {  # type: ignore[method-assign]
+            "live_odds": Decimal(live_odds_str[0]),
+            "suspended": False,
+            "selection_text": "Menej ako 2.5",
+            "selection_id": "nike-sel-1",
+        }
+        ad._verify_betslip_leg_matches = lambda *_a, **_kw: True  # type: ignore[method-assign]
+        ad._scan_stake_cap_banner = lambda: type("_Cap", (), {"detected": False, "offered_max_stake_cents": None})()  # type: ignore[method-assign]
+        ad._read_betslip_payout_cents = lambda: int(round(float(stake_el.input_value()) * float(live_odds_str[0]) * 100))  # type: ignore[method-assign]
+        ad._locate_stake_input = lambda: ('input[data-atid="te-input-stake"]', stake_el, None)  # type: ignore[method-assign]
+        ad._locate_submit_button = lambda: ('button[data-atid="te-place-bet"]', sub_el, None)  # type: ignore[method-assign]
+        ad._prepare_click_target = lambda _el: ((140, 116), None)  # type: ignore[method-assign]
+
+        # 1) Initial prepared result had stake_eur=7, DOM input has "7"
+        prepared_7 = PrepareLegResult(
+            ready=True,
+            status=AdapterPrepareStatus.READY,
+            bookmaker="NikeSK",
+            match_url="https://www.nike.sk/tipovanie/futbal/slovan-trnava",
+            market="totals_2.5",
+            selection="Menej ako 2.5",
+            stake_eur=7,
+            min_acceptable_odds=Decimal("2.15"),
+            prepared_at=1797418800.0,
+            observed_odds=Decimal("2.15"),
+            selection_id="nike-sel-1",
+            betslip_verified=True,
+            selection_open=True,
+            prepare_token="tok-initial-7",
+        )
+
+        # 2) First recheck asks for new_stake_eur=5 with min_acceptable_odds=2.15 while live odds shifted to 2.10
+        r1 = ad.recheck_prepared_leg(prepared_7, new_stake_eur=5, min_acceptable_odds=Decimal("2.15"))
+        self.assertFalse(r1.ready)
+        self.assertEqual(r1.status, AdapterPrepareStatus.ODDS_DROPPED)
+        # Must report ACTUAL DOM/prepared stake (7), NOT unfilled target stake (5)!
+        self.assertEqual(r1.stake_eur, 7)
+        self.assertEqual(stake_el.input_value(), "7")
+        self.assertEqual(stake_el.fill_calls, [])
+
+        # 3) Even if caller passed a stale PrepareLegResult claiming stake_eur=5 while DOM still has "7",
+        #    recheck_prepared_leg reads live DOM ("7" != 500c) and MUST fill "5"!
+        stale_prepared_claiming_5 = PrepareLegResult(
+            ready=True,
+            status=AdapterPrepareStatus.READY,
+            bookmaker="NikeSK",
+            match_url=prepared_7.match_url,
+            market=prepared_7.market,
+            selection=prepared_7.selection,
+            stake_eur=5,
+            min_acceptable_odds=Decimal("2.10"),
+            prepared_at=1797418800.0,
+            observed_odds=Decimal("2.10"),
+            selection_id="nike-sel-1",
+            betslip_verified=True,
+            selection_open=True,
+            prepare_token="tok-stale-5",
+        )
+        r2 = ad.recheck_prepared_leg(stale_prepared_claiming_5, new_stake_eur=5, min_acceptable_odds=Decimal("2.10"))
+        self.assertTrue(r2.ready, r2.reason)
+        self.assertEqual(r2.stake_eur, 5)
+        self.assertEqual(stake_el.fill_calls, ["5"])
+        self.assertEqual(stake_el.input_value(), "5")
+
+        # 4) Verify ExecBrokerHandler NEVER overwrites _prepared_cache on ready=False recheck,
+        #    AND submit_leg fails closed (409 not_prepared) if cached prep has ready=False!
+        with tempfile.TemporaryDirectory(prefix="r24_p01_broker_") as td:
+            root = Path(td)
+            profiles_dir = root / "profiles"
+            psi_ok = root / "psi_ok"
+            mem_ok = root / "mem_ok"
+            psi_ok.write_text("some avg10=4.00 avg60=4.00 avg300=4.00 total=1\n", encoding="utf-8")
+            mem_ok.write_text("MemAvailable:   16777216 kB\n", encoding="utf-8")
+
+            stake_el._value = "7"
+            stake_el.fill_calls.clear()
+            adapters = {"FortunaSK": _FakeWarmAdapter("FortunaSK"), "NikeSK": ad}
+            pool = EXEC_BROKER._WarmBrowserPoolManager(
+                profiles_dir=profiles_dir,
+                proxy_config="/nonexistent/proxy.json",
+                cpu_psi_path=str(psi_ok),
+                meminfo_path=str(mem_ok),
+                warm_stagger_sec=0.0,
+                slot_launcher=self._make_slot_launcher(profiles_dir, adapters),
+            )
+            handler = EXEC_BROKER.ExecBrokerHandler(
+                audit_dir=root / "audit",
+                profiles_dir=profiles_dir,
+                proxy_config="/nonexistent/proxy.json",
+                lock_file=root / "locks" / "probe.lock",
+                cpu_psi_path=str(psi_ok),
+                meminfo_path=str(mem_ok),
+                browser_manager=pool,
+                env={"PHASE_B_LIVE_EXECUTION": "1"},
+            )
+            try:
+                pool.warm_sync(True, reason="mode_live", blocking=True)
+                aid = "20261217T110000Z_p01"
+                self.assertTrue(handler.handle({"op": "start_attempt", "attempt_id": aid, "dry_run": False})["ok"])
+                handler._prepared_cache["NikeSK"] = prepared_7
+                # First recheck fails (ODDS_DROPPED) -> _prepared_cache["NikeSK"] MUST remain prepared_7!
+                rc1 = handler.handle(
+                    {
+                        "op": "recheck_prepared_leg",
+                        "attempt_id": aid,
+                        "bookmaker": "NikeSK",
+                        "request": {"new_stake_eur": 5, "min_acceptable_odds": "2.15"},
+                    }
+                )
+                self.assertTrue(rc1["ok"])
+                self.assertFalse(rc1["result"]["ready"])
+                self.assertIs(handler._prepared_cache["NikeSK"], prepared_7)
+                # Second recheck succeeds (min_odds=2.10) -> DOM filled with "5" & cache updated!
+                rc2 = handler.handle(
+                    {
+                        "op": "recheck_prepared_leg",
+                        "attempt_id": aid,
+                        "bookmaker": "NikeSK",
+                        "request": {"new_stake_eur": 5, "min_acceptable_odds": "2.10"},
+                    }
+                )
+                self.assertTrue(rc2["ok"])
+                self.assertTrue(rc2["result"]["ready"])
+                self.assertEqual(stake_el.input_value(), "5")
+                self.assertEqual(handler._prepared_cache["NikeSK"].stake_eur, 5)
+                # If _prepared_cache ever has ready=False, submit_leg MUST fail closed with 409 not_prepared!
+                handler._prepared_cache["NikeSK"] = r1
+                sub_denied = handler.handle(
+                    {"op": "submit_leg", "attempt_id": aid, "bookmaker": "NikeSK", "dry_run": False, "request": {}}
+                )
+                self.assertFalse(sub_denied["ok"])
+                self.assertEqual(sub_denied["http_status"], 409)
+                self.assertEqual(sub_denied["error"], "not_prepared")
+                handler.handle({"op": "finish_attempt", "attempt_id": aid})
+            finally:
+                handler.cleanup_all(reason="test_done")
+        del AnomalyCode
+
+    def test_p0_3_warm_teardown_serialized_holdoff_and_locked_query_clear_ops(self) -> None:
+        """P0-3 regression: teardown serialized against start_attempt/warm_sync, session_broker holdoff, locked query/clear."""
+        with tempfile.TemporaryDirectory(prefix="r24_p03_") as td:
+            root = Path(td)
+            profiles_dir = root / "profiles"
+            psi_ok = root / "psi_ok"
+            mem_ok = root / "mem_ok"
+            psi_ok.write_text("some avg10=4.00 avg60=4.00 avg300=4.00 total=1\n", encoding="utf-8")
+            mem_ok.write_text("MemAvailable:   16777216 kB\n", encoding="utf-8")
+
+            teardown_entered = threading.Event()
+            release_teardown = threading.Event()
+            adapters = {"FortunaSK": _FakeWarmAdapter("FortunaSK"), "NikeSK": _FakeWarmAdapter("NikeSK")}
+            base_launcher = self._make_slot_launcher(profiles_dir, adapters)
+
+            def _blocking_close_launcher(bk: str, *, pilot_guard: Any = None) -> dict[str, Any]:
+                res = base_launcher(bk, pilot_guard=pilot_guard)
+                orig_close = res["close_fn"]
+
+                def _slow_close() -> None:
+                    if bk == "FortunaSK":
+                        teardown_entered.set()
+                        release_teardown.wait(timeout=3.0)
+                    orig_close()
+
+                res["close_fn"] = _slow_close
+                return res
+
+            pool = EXEC_BROKER._WarmBrowserPoolManager(
+                profiles_dir=profiles_dir,
+                proxy_config="/nonexistent/proxy.json",
+                cpu_psi_path=str(psi_ok),
+                meminfo_path=str(mem_ok),
+                warm_stagger_sec=0.0,
+                slot_launcher=_blocking_close_launcher,
+            )
+            handler = EXEC_BROKER.ExecBrokerHandler(
+                audit_dir=root / "audit",
+                profiles_dir=profiles_dir,
+                proxy_config="/nonexistent/proxy.json",
+                lock_file=root / "locks" / "probe.lock",
+                cpu_psi_path=str(psi_ok),
+                meminfo_path=str(mem_ok),
+                browser_manager=pool,
+                env={"PHASE_B_LIVE_EXECUTION": "0"},
+            )
+            try:
+                pool.warm_sync(True, reason="mode_dry_run", blocking=True)
+
+                # 1) Concurrent warm_teardown blocks start_attempt, check_session_health, and defers warm_sync(True)!
+                td_out: dict[str, Any] = {}
+
+                def _run_td() -> None:
+                    td_out["res"] = handler.handle(
+                        {"op": "warm_teardown", "bookmaker": "FortunaSK", "reason": "session_broker_check"}
+                    )
+
+                t = threading.Thread(target=_run_td, daemon=True)
+                t.start()
+                self.assertTrue(teardown_entered.wait(timeout=2.0))
+
+                r_start = handler.handle({"op": "start_attempt", "attempt_id": "20261217T120000Z_race", "dry_run": True})
+                self.assertEqual((r_start["ok"], r_start["http_status"], r_start["error"]), (False, 409, "single_flight_busy"))
+
+                r_chk = handler.handle({"op": "check_session_health", "bookmaker": "FortunaSK"})
+                self.assertEqual((r_chk["ok"], r_chk["http_status"], r_chk["error"]), (False, 409, "single_flight_busy"))
+
+                r_ws = handler.handle({"op": "warm_sync", "desired_warm": True, "reason": "mode_dry_run"})
+                self.assertTrue(r_ws.get("deferred_for_active_attempt"))
+
+                release_teardown.set()
+                t.join(timeout=3.0)
+                self.assertTrue(td_out["res"]["ok"])
+
+                # 2) After session_broker_check teardown, per-bookmaker holdoff prevents immediate warm_sync(True) re-launch!
+                r_ws2 = handler.handle({"op": "warm_sync", "desired_warm": True, "reason": "mode_dry_run", "blocking": True})
+                self.assertEqual(r_ws2["warm_pool"]["browsers"]["FortunaSK"]["state"], "off")
+                self.assertEqual(r_ws2["warm_pool"]["browsers"]["NikeSK"]["state"], "ready")
+
+                # 3) query_ticket_status REQUIRES matching active attempt_id (409 no_active_attempt otherwise!)
+                r_q_no = handler.handle(
+                    {"op": "query_ticket_status", "bookmaker": "FortunaSK", "request": {"ticket_id": "TKT-1"}}
+                )
+                self.assertEqual((r_q_no["ok"], r_q_no["http_status"], r_q_no["error"]), (False, 409, "no_active_attempt"))
+
+                # 4) clear_betslips_and_park rejects mismatched/missing attempt_id while an attempt is active!
+                aid = "20261217T120500Z_clr"
+                self.assertTrue(handler.handle({"op": "start_attempt", "attempt_id": aid, "dry_run": True})["ok"])
+                r_clr_bad = handler.handle({"op": "clear_betslips_and_park", "attempt_id": "20261217T120500Z_other"})
+                self.assertEqual((r_clr_bad["ok"], r_clr_bad["http_status"], r_clr_bad["error"]), (False, 409, "single_flight_busy"))
+                r_clr_none = handler.handle({"op": "clear_betslips_and_park"})
+                self.assertEqual((r_clr_none["ok"], r_clr_none["http_status"], r_clr_none["error"]), (False, 409, "single_flight_busy"))
+                r_clr_ok = handler.handle({"op": "clear_betslips_and_park", "attempt_id": aid})
+                self.assertTrue(r_clr_ok["ok"])
+                handler.handle({"op": "finish_attempt", "attempt_id": aid})
+            finally:
+                release_teardown.set()
+                handler.cleanup_all(reason="test_done")
+
+    def test_p1_1_halt_in_attempt_triggers_synchronous_warm_teardown_before_finish_returns(self) -> None:
+        """P1-1 regression: halted attempt synchronously tears down warm pool in finish_attempt (zero async race!)."""
+        from surebet.execution.adapters.base import AnomalyCode
+
+        with tempfile.TemporaryDirectory(prefix="r24_p11_sync_td_") as td:
+            root = Path(td)
+            profiles_dir = root / "profiles"
+            audit_dir = root / "audit"
+            psi_ok = root / "psi_ok"
+            mem_ok = root / "mem_ok"
+            psi_ok.write_text("some avg10=5.00 avg60=5.00 avg300=4.00 total=1\n", encoding="utf-8")
+            mem_ok.write_text("MemAvailable:   16777216 kB\n", encoding="utf-8")
+            now_ts = 1797418800.0
+
+            class _CaptchaAdapter(_FakeWarmAdapter):
+                def prepare_leg(self, match_url, market, selection, stake_eur, min_acceptable_odds, **kwargs):
+                    del kwargs
+                    return PrepareLegResult(
+                        ready=False,
+                        status=AdapterPrepareStatus.SESSION_UNHEALTHY,
+                        bookmaker=self.bookmaker,
+                        match_url=match_url,
+                        market=market,
+                        selection=selection,
+                        stake_eur=stake_eur,
+                        min_acceptable_odds=min_acceptable_odds,
+                        prepared_at=now_ts,
+                        anomaly_code=AnomalyCode.CHALLENGE_2FA_CAPTCHA,
+                        reason="captcha_detected",
+                    )
+
+            adapters = {
+                "FortunaSK": _CaptchaAdapter("FortunaSK", clock=lambda: now_ts),
+                "NikeSK": _FakeWarmAdapter("NikeSK", live_odds="2.15", clock=lambda: now_ts),
+            }
+            close_log: list[tuple[str, float]] = []
+            pool = EXEC_BROKER._WarmBrowserPoolManager(
+                profiles_dir=profiles_dir,
+                proxy_config="/nonexistent/proxy.json",
+                cpu_psi_path=str(psi_ok),
+                meminfo_path=str(mem_ok),
+                warm_stagger_sec=0.0,
+                slot_launcher=self._make_slot_launcher(profiles_dir, adapters, close_log=close_log),
+            )
+            handler = EXEC_BROKER.ExecBrokerHandler(
+                audit_dir=audit_dir,
+                profiles_dir=profiles_dir,
+                proxy_config="/nonexistent/proxy.json",
+                lock_file=root / "locks" / "probe.lock",
+                cpu_psi_path=str(psi_ok),
+                meminfo_path=str(mem_ok),
+                browser_manager=pool,
+                env={"PHASE_B_LIVE_EXECUTION": "0"},
+            )
+            sock_path = Path("/tmp") / f"sb_r24_p11_{os.getpid()}.sock"
+            store = PilotStore(root / "pilot.sqlite3", env={"PHASE_B_LIVE_EXECUTION": "0"}, clock=lambda: now_ts)
+            self.addCleanup(store.close)
+            journal = ExecutionJournal(root / "journal.sqlite3")
+            self.addCleanup(journal.close)
+            _seed_logged_in_sessions(store, now_ts)
+            store.update_config({"mode": "dry_run"}, now_ts=now_ts)
+
+            with _ExecBrokerThread(sock_path, handler):
+                ec = UnixSocketExecClient(sock_path)
+                ec.warm_sync(True, reason="mode_dry_run", blocking=True)
+                self.assertEqual(ec.warm_status()["warm_pool"]["state"], "ready")
+
+                engine = PilotEngine(
+                    store=store,
+                    journal=journal,
+                    audit_store=UnixSocketExecAuditStore(ec),
+                    fortuna_adapter=UnixSocketBookmakerAdapter("FortunaSK", ec),
+                    nike_adapter=UnixSocketBookmakerAdapter("NikeSK", ec),
+                    exec_client=ec,
+                    env={"PHASE_B_LIVE_EXECUTION": "0"},
+                    clock=lambda: now_ts,
+                )
+                # Disable async warm_sync thread to PROVE finish_attempt tears down synchronously!
+                engine._trigger_warm_sync_async = lambda *_a, **_kw: None  # type: ignore[method-assign]
+
+                opp = arb_opp_to_pilot_opportunity(_make_arb_opp(now_ts), now_ts=now_ts)
+                assert opp is not None
+                res = engine.execute_opportunity(opp, now_ts=now_ts)
+                self.assertEqual(res.status, PilotAttemptStatus.FAILED)
+                self.assertTrue(res.halt_triggered)
+
+                # IMMEDIATELY upon return (ZERO sleep/poll!), warm pool is ALREADY off and BOTH slots closed!
+                wp_now = ec.warm_status()["warm_pool"]
+                self.assertEqual(wp_now["state"], "off")
+                self.assertFalse(wp_now["desired_warm"])
+                self.assertEqual({bk for bk, _ in close_log}, {"FortunaSK", "NikeSK"})
 
 
 if __name__ == "__main__":

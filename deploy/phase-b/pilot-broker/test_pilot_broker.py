@@ -875,6 +875,119 @@ class TestPilotBroker(unittest.TestCase):
             self.assertEqual(resp_m["http_status"], 200)
             self.assertEqual([ev[0] for ev in events], ["helper_run"])
 
+    def test_p0_2_warm_teardown_fails_closed_on_timeout_empty_corrupt_or_eacces(self) -> None:
+        """P0-2 regression: session-broker fails closed on teardown timeout, EOF, corrupt JSON, non-ok, or EACCES."""
+        import errno as _errno
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory(prefix="pilot_broker_p02_") as td:
+            td_p = Path(td)
+            fake_vnc = td_p / "vnc-login-profile"
+            fake_vnc.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            os.chmod(str(fake_vnc), 0o700)
+            fake_relogin = td_p / "phaseb-session-relogin"
+            fake_relogin.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            os.chmod(str(fake_relogin), 0o700)
+            psi_ok = td_p / "psi_ok"
+            mem_ok = td_p / "mem_ok"
+            psi_ok.write_text("some avg10=4.20 avg60=4.00 avg300=3.50 total=1\n", encoding="utf-8")
+            mem_ok.write_text("MemAvailable:   16777216 kB\n", encoding="utf-8")
+
+            helper_calls: list[list[str]] = []
+
+            def _fake_run(cmd, **_kw):
+                helper_calls.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"ok": True}), stderr="")
+
+            # 1) Empty EOF reply & corrupt JSON reply -> MUST fail closed (503 warm_teardown_failed / deferred_busy, 0 helper calls!)
+            for mode_name, wire_bytes in (
+                ("empty_eof", b""),
+                ("corrupt_json", b"NOT_JSON\n"),
+                ("non_ok", b'{"ok":false,"error":"internal_failure"}\n'),
+            ):
+                sock_path = Path("/tmp") / f"sb_p02_{mode_name}_{os.getpid()}.sock"
+                if sock_path.exists():
+                    sock_path.unlink()
+                srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                srv.bind(str(sock_path))
+                srv.listen(4)
+                srv.settimeout(0.2)
+                stop_ev = threading.Event()
+
+                def _serve_raw(s_obj=srv, wb=wire_bytes, sev=stop_ev) -> None:
+                    while not sev.is_set():
+                        try:
+                            c, _ = s_obj.accept()
+                        except socket.timeout:
+                            continue
+                        except OSError:
+                            break
+                        with c:
+                            try:
+                                c.recv(4096)
+                                if wb:
+                                    c.sendall(wb)
+                            except OSError:
+                                pass
+
+                th = threading.Thread(target=_serve_raw, daemon=True)
+                th.start()
+                try:
+                    h = BROKER.SessionBrokerHandler(
+                        fake_vnc,
+                        relogin_helper_path=fake_relogin,
+                        run_fn=_fake_run,
+                        use_systemd_run_for_probe=False,
+                        cpu_psi_path=str(psi_ok),
+                        meminfo_path=str(mem_ok),
+                        exec_broker_socket=sock_path,
+                    )
+                    helper_calls.clear()
+                    r_lo = h.handle({"action": "logout", "bookmaker": "FortunaSK"})
+                    self.assertEqual(r_lo["http_status"], 503, (mode_name, r_lo))
+                    self.assertEqual(r_lo["error"], "warm_teardown_failed", (mode_name, r_lo))
+                    self.assertEqual(helper_calls, [], mode_name)
+
+                    r_ka = h.handle({"action": "keepalive", "bookmaker": "FortunaSK"})
+                    self.assertEqual(r_ka["http_status"], 200, (mode_name, r_ka))
+                    self.assertTrue(r_ka["deferred"], (mode_name, r_ka))
+                    self.assertEqual(r_ka["defer_reason"], "warm_teardown_failed", (mode_name, r_ka))
+                    self.assertEqual(helper_calls, [], mode_name)
+                finally:
+                    stop_ev.set()
+                    srv.close()
+                    th.join(timeout=2.0)
+                    if sock_path.exists():
+                        sock_path.unlink()
+
+            # 2) Socket timeout & EACCES MUST fail closed; ECONNREFUSED/ENOENT cleanly proceed!
+            h_err = BROKER.SessionBrokerHandler(
+                fake_vnc,
+                relogin_helper_path=fake_relogin,
+                run_fn=_fake_run,
+                use_systemd_run_for_probe=False,
+                cpu_psi_path=str(psi_ok),
+                meminfo_path=str(mem_ok),
+                exec_broker_socket=td_p / "dummy.sock",
+            )
+            for exc_obj in (socket.timeout("timed out"), PermissionError(_errno.EACCES, "Permission denied")):
+                helper_calls.clear()
+                with patch.object(socket.socket, "connect", side_effect=exc_obj):
+                    r_fc = h_err.handle({"action": "login-start", "bookmaker": "NikeSK"})
+                self.assertEqual(r_fc["http_status"], 503, (exc_obj, r_fc))
+                self.assertEqual(r_fc["error"], "warm_teardown_failed", (exc_obj, r_fc))
+                self.assertEqual(helper_calls, [])
+
+            for stopped_exc in (
+                FileNotFoundError(_errno.ENOENT, "No such file"),
+                ConnectionRefusedError(_errno.ECONNREFUSED, "Connection refused"),
+            ):
+                helper_calls.clear()
+                with patch.object(socket.socket, "connect", side_effect=stopped_exc):
+                    r_ok = h_err.handle({"action": "login-start", "bookmaker": "NikeSK"})
+                self.assertEqual(r_ok["http_status"], 200, (stopped_exc, r_ok))
+                self.assertEqual(len(helper_calls), 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

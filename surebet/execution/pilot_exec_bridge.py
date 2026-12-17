@@ -109,8 +109,9 @@ SKIP_REASON_LABELS_SK: dict[str, str] = {
 class PilotDeferError(PilotError):
     """Non-halting pre-submit defer (e.g. ``cpu_psi_guard``, ``mem_guard``, ``single_flight_busy``)."""
 
-    def __init__(self, code: str, detail: str = "") -> None:
+    def __init__(self, code: str, detail: str = "", *, os_errno: int | None = None) -> None:
         super().__init__(str(code or "deferred"), sanitize_pilot_text(detail or code), http_status=503)
+        self.os_errno: int | None = os_errno
 
 
 def classify_skip_reason(blocks: Sequence[str], *, fallback: str = "") -> tuple[str, str]:
@@ -336,7 +337,11 @@ class UnixSocketExecClient:
         except socket.timeout as exc:
             raise PilotUnavailableError("exec_broker_timeout", f"Exec-broker timeout ({timeout:.0f}s)") from exc
         except OSError as exc:
-            raise PilotDeferError("exec_broker_unavailable", f"Exec-broker nedostupný: {exc.strerror or type(exc).__name__}") from exc
+            raise PilotDeferError(
+                "exec_broker_unavailable",
+                f"Exec-broker nedostupný: {exc.strerror or type(exc).__name__}",
+                os_errno=exc.errno,
+            ) from exc
         raw = b"".join(chunks).decode("utf-8", errors="replace").strip()
         if not raw:
             raise PilotUnavailableError("exec_broker_empty_reply", "Exec-broker vrátil prázdnu odpoveď.")
@@ -372,19 +377,20 @@ class UnixSocketExecClient:
         *,
         reason: str = "",
         blocking: bool = False,
+        clear_holdoff: bool = False,
         timeout_sec: float = 45.0,
     ) -> dict[str, Any]:
         eff_timeout = float(timeout_sec) if blocking else min(10.0, float(timeout_sec))
         try:
-            res = self.call(
-                {
-                    "op": "warm_sync",
-                    "desired_warm": bool(desired_warm),
-                    "reason": str(reason or ("pilot_enabled" if desired_warm else "pilot_off")),
-                    "blocking": bool(blocking),
-                },
-                timeout_sec=eff_timeout,
-            )
+            payload: dict[str, Any] = {
+                "op": "warm_sync",
+                "desired_warm": bool(desired_warm),
+                "reason": str(reason or ("mode_dry_run" if desired_warm else "mode_off")),
+                "blocking": bool(blocking),
+            }
+            if clear_holdoff:
+                payload["clear_holdoff"] = True
+            res = self.call(payload, timeout_sec=eff_timeout)
             return res
         except Exception as exc:
             return {"ok": False, "error": type(exc).__name__}
@@ -393,12 +399,15 @@ class UnixSocketExecClient:
         self,
         *,
         bookmaker: str | None = None,
-        reason: str = "teardown",
-        timeout_sec: float = 20.0,
+        reason: str = "teardown_requested",
+        holdoff_sec: float | None = None,
+        timeout_sec: float = 25.0,
     ) -> dict[str, Any]:
-        payload: dict[str, Any] = {"op": "warm_teardown", "reason": str(reason or "teardown")}
+        payload: dict[str, Any] = {"op": "warm_teardown", "reason": str(reason or "teardown_requested")}
         if bookmaker is not None:
             payload["bookmaker"] = str(bookmaker)
+        if holdoff_sec is not None:
+            payload["holdoff_sec"] = float(holdoff_sec)
         return self.call(payload, timeout_sec=timeout_sec)
 
     def check_session_health(self, bookmaker: str, *, timeout_sec: float = 45.0) -> dict[str, Any]:
@@ -569,31 +578,47 @@ class RemoteExecAuditSession:
         del step_seq, action, dom_html
         raise PilotUnavailableError("remote_audit_only", "DOM snapshots are captured exclusively inside surebet-exec.")
 
-    def write_summary(self, summary: Mapping[str, Any]) -> dict[str, Any]:
+    def write_summary(self, summary: Mapping[str, Any], *, teardown_warm: bool | None = None) -> dict[str, Any]:
         with self._lock:
-            clean = sanitize_pilot_payload(dict(summary))
+            raw_dict = dict(summary)
+            eff_teardown = (
+                bool(teardown_warm)
+                if teardown_warm is not None
+                else bool(raw_dict.get("halt_triggered", False))
+            )
+            clean = sanitize_pilot_payload(raw_dict)
             if self._closed:
                 return clean if isinstance(clean, dict) else {}
             self._closed = True
             try:
-                self._client.call(
-                    {"op": "finish_attempt", "attempt_id": self._attempt_id, "summary": clean},
-                    timeout_sec=25.0,
-                )
+                payload: dict[str, Any] = {
+                    "op": "finish_attempt",
+                    "attempt_id": self._attempt_id,
+                    "summary": clean,
+                }
+                if eff_teardown:
+                    payload["teardown_warm"] = True
+                    payload["teardown_reason"] = str(raw_dict.get("error_code") or "pilot_halted")[:120]
+                self._client.call(payload, timeout_sec=25.0)
             except Exception as exc:
                 log.warning("finish_attempt summary call failed for %s: %s", self._attempt_id, type(exc).__name__)
             return clean if isinstance(clean, dict) else {}
 
-    def close(self) -> None:
+    def close(self, *, teardown_warm: bool = False) -> None:
         with self._lock:
             if self._closed:
                 return
             self._closed = True
             try:
-                self._client.call(
-                    {"op": "finish_attempt", "attempt_id": self._attempt_id, "summary": None},
-                    timeout_sec=25.0,
-                )
+                payload: dict[str, Any] = {
+                    "op": "finish_attempt",
+                    "attempt_id": self._attempt_id,
+                    "summary": None,
+                }
+                if teardown_warm:
+                    payload["teardown_warm"] = True
+                    payload["teardown_reason"] = "pilot_halted"
+                self._client.call(payload, timeout_sec=25.0)
             except Exception:
                 pass
 

@@ -2548,6 +2548,7 @@ class PilotEngine:
             st_trig: bool,
             st_conf: bool,
             latency_waterfall: Mapping[str, Any] | None = None,
+            halt_trig: bool = False,
         ) -> None:
             l1_stake_c = l1_acc_c if l1_acc_c is not None else gate.leg1_stake_cents
             l2_stake_c = l2_acc_c if l2_acc_c is not None else gate.leg2_stake_cents
@@ -2612,13 +2613,20 @@ class PilotEngine:
                     "ticket_id": l1_tid if st_trig else None,
                 },
                 "latency_waterfall": eff_wf,
+                "halt_triggered": bool(halt_trig or self.store.get_config().halted),
                 "error_code": None if anomaly_val == PilotAnomalyCode.NONE else anomaly_val.value,
                 "error_message": reason_val if status_val in (PilotAttemptStatus.FAILED, PilotAttemptStatus.MANUAL_INTERVENTION_REQUIRED, PilotAttemptStatus.ABORTED) else None,
             }
             try:
                 audit.write_summary(summary)
             finally:
-                audit.close()
+                try:
+                    if summary["halt_triggered"]:
+                        audit.close(teardown_warm=True)
+                    else:
+                        audit.close()
+                except TypeError:
+                    audit.close()
             self.audit_store.enforce_retention(protect_attempt_ids={attempt_id})
 
         _write_final_summary.build_waterfall = _build_waterfall  # type: ignore[attr-defined]
@@ -5117,7 +5125,13 @@ class PilotEngine:
             )
         finally:
             try:
-                audit.close()
+                if self.store.get_config().halted:
+                    try:
+                        audit.close(teardown_warm=True)
+                    except TypeError:
+                        audit.close()
+                else:
+                    audit.close()
             except Exception:
                 pass
 
@@ -5325,6 +5339,7 @@ class PilotEngine:
                 st_trig=storno_triggered,
                 st_conf=storno_confirmed,
                 latency_waterfall=wf_payload,
+                halt_trig=halt_triggered,
             )
         except Exception as audit_exc:  # noqa: BLE001 — disk-full/IO error must NEVER leave attempt unfinalized!
             log.warning("Audit write_summary failed during _finish: %s", type(audit_exc).__name__)

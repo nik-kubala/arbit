@@ -474,6 +474,7 @@ class _WarmBrowserPoolManager:
 
         self._desired_warm: bool = False
         self._desired_reason: str = "mode_off"
+        self._slot_holdoff_until: dict[str, float] = {bk: 0.0 for bk in WARM_BOOKMAKER_ORDER}
         self._warm_gen: int = 0
         self._warm_cancel_event = threading.Event()
         self._warm_thread: threading.Thread | None = None
@@ -621,15 +622,15 @@ class _WarmBrowserPoolManager:
         if proc is not None and proc.poll() is None:
             try:
                 proc.send_signal(signal.SIGINT)
-                proc.wait(timeout=10.0)
+                proc.wait(timeout=6.0)
             except Exception:
                 try:
                     proc.terminate()
-                    proc.wait(timeout=4.0)
+                    proc.wait(timeout=2.0)
                 except Exception:
                     try:
                         proc.kill()
-                        proc.wait(timeout=2.0)
+                        proc.wait(timeout=1.0)
                     except Exception:
                         pass
 
@@ -643,11 +644,11 @@ class _WarmBrowserPoolManager:
             if xvfb.poll() is None:
                 try:
                     xvfb.terminate()
-                    xvfb.wait(timeout=3.0)
+                    xvfb.wait(timeout=1.5)
                 except Exception:
                     try:
                         xvfb.kill()
-                        xvfb.wait(timeout=2.0)
+                        xvfb.wait(timeout=1.0)
                     except Exception:
                         pass
         if disp_num is not None:
@@ -943,8 +944,23 @@ class _WarmBrowserPoolManager:
             self._close_slot_locked(slot)
 
     def close_browser(self) -> None:
+        """Close all live slots concurrently with bounded SIGINT/TERM/KILL waits (<= 10.5s total)."""
+        live_bks: list[str] = []
         for bk in WARM_BOOKMAKER_ORDER:
-            self.close_slot(bk)
+            slot = self._slots[bk]
+            if slot.adapter is not None or slot.proc is not None or slot.xvfb is not None or slot.relay_cm is not None or slot.state != "off":
+                live_bks.append(bk)
+        if len(live_bks) <= 1:
+            for bk in WARM_BOOKMAKER_ORDER:
+                self.close_slot(bk)
+            return
+        with ThreadPoolExecutor(max_workers=len(live_bks), thread_name_prefix="exec-close") as close_pool:
+            futs = [close_pool.submit(self.close_slot, bk) for bk in live_bks]
+            for f in futs:
+                try:
+                    f.result()
+                except Exception:
+                    pass
 
     def total_rss_mib(self) -> float | None:
         vals: list[float] = []
@@ -1013,6 +1029,8 @@ class _WarmBrowserPoolManager:
                 with self._pool_lock:
                     if gen != self._warm_gen or not self._desired_warm or self._warm_cancel_event.is_set():
                         return
+                    if time.monotonic() < self._slot_holdoff_until.get(bk, 0.0):
+                        continue
                 slot = self._slots[bk]
                 with slot.lock:
                     if self._refresh_slot_liveness_locked(slot) and slot.state in ("ready", "busy"):
@@ -1095,6 +1113,7 @@ class _WarmBrowserPoolManager:
         *,
         reason: str = "",
         blocking: bool = False,
+        clear_holdoff: bool = False,
         lock_acquire: Callable[[str], bool] | None = None,
         lock_release: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
@@ -1110,20 +1129,24 @@ class _WarmBrowserPoolManager:
                 self._updated_at = time.time()
                 t_wait = self._warm_thread
             if t_wait is not None and t_wait.is_alive() and t_wait is not threading.current_thread():
-                t_wait.join(timeout=12.0)
+                t_wait.join(timeout=8.0)
             self.close_browser()
             with self._pool_lock:
                 self._tearing_down = False
                 self._updated_at = time.time()
             return self.warm_status()
 
+        now_m = time.monotonic()
         with self._pool_lock:
             self._desired_warm = True
             self._desired_reason = str(reason or "mode_dry_run")[:120]
+            if clear_holdoff:
+                for bk in WARM_BOOKMAKER_ORDER:
+                    self._slot_holdoff_until[bk] = 0.0
+            eligible_bks = [bk for bk in WARM_BOOKMAKER_ORDER if now_m >= self._slot_holdoff_until.get(bk, 0.0)]
             self._updated_at = time.time()
 
-        all_ready = all(self.is_slot_warm_ready(bk) for bk in WARM_BOOKMAKER_ORDER)
-        if all_ready:
+        if not eligible_bks or all(self.is_slot_warm_ready(bk) for bk in eligible_bks):
             return self.warm_status()
 
         with self._pool_lock:
@@ -1167,11 +1190,32 @@ class _WarmBrowserPoolManager:
             self._warming_active = False
             t_wait = self._warm_thread
         if t_wait is not None and t_wait.is_alive() and t_wait is not threading.current_thread():
-            t_wait.join(timeout=12.0)
+            t_wait.join(timeout=8.0)
 
-    def warm_teardown(self, *, bookmaker: str | None = None, reason: str = "teardown_requested") -> list[str]:
+    def warm_teardown(
+        self,
+        *,
+        bookmaker: str | None = None,
+        reason: str = "teardown_requested",
+        holdoff_sec: float | None = None,
+    ) -> list[str]:
+        clean_reason = str(reason or "teardown_requested")[:120]
+        rlow = clean_reason.lower()
+        if holdoff_sec is None:
+            if any(tok in rlow for tok in ("session_broker", "check", "keepalive", "relogin", "vnc", "login", "logout")):
+                eff_holdoff = 45.0
+            else:
+                eff_holdoff = 0.0
+        else:
+            eff_holdoff = max(0.0, min(120.0, float(holdoff_sec)))
+
         if bookmaker is None:
-            self.warm_sync(False, reason=reason, blocking=True)
+            if eff_holdoff > 0.0:
+                until = time.monotonic() + eff_holdoff
+                with self._pool_lock:
+                    for bk in WARM_BOOKMAKER_ORDER:
+                        self._slot_holdoff_until[bk] = max(self._slot_holdoff_until.get(bk, 0.0), until)
+            self.warm_sync(False, reason=clean_reason, blocking=True)
             return list(WARM_BOOKMAKER_ORDER)
 
         t_wait: threading.Thread | None = None
@@ -1179,13 +1223,16 @@ class _WarmBrowserPoolManager:
             self._warm_gen += 1
             self._warm_cancel_event.set()
             self._warming_active = False
-            self._desired_reason = str(reason or "teardown")[:120]
-            if any(tok in self._desired_reason.lower() for tok in ("vnc", "login", "logout", "halt", "stop", "off")):
+            self._desired_reason = clean_reason
+            if eff_holdoff > 0.0:
+                until = time.monotonic() + eff_holdoff
+                self._slot_holdoff_until[bookmaker] = max(self._slot_holdoff_until.get(bookmaker, 0.0), until)
+            if any(tok in rlow for tok in ("vnc", "login", "logout", "halt", "stop", "off")):
                 self._desired_warm = False
             self._updated_at = time.time()
             t_wait = self._warm_thread
         if t_wait is not None and t_wait.is_alive() and t_wait is not threading.current_thread():
-            t_wait.join(timeout=12.0)
+            t_wait.join(timeout=8.0)
         self.close_slot(bookmaker)
         return [bookmaker]
 
@@ -1451,6 +1498,7 @@ class ExecBrokerHandler:
         self._warm_lock_fd: int | None = None
         self._active_attempt_id: str | None = None
         self._active_check_bookmaker: str | None = None
+        self._teardown_in_flight: bool = False
         self._cleanup_in_flight: bool = False
         self._active_audit_session: Any = None
         self._active_dry_run: bool = True
@@ -1757,10 +1805,15 @@ class ExecBrokerHandler:
             desired = bool(req.get("desired_warm", False))
             reason = str(req.get("reason") or ("mode_dry_run" if desired else "mode_off"))[:120]
             blocking = bool(req.get("blocking", False))
+            clear_holdoff = bool(req.get("clear_holdoff", False))
             if not self._is_warm_pool():
                 return {"ok": True, "warm_pool": _default_off_warm_pool()}
             with self._state_lock:
-                if self._active_attempt_id is not None or self._active_check_bookmaker is not None:
+                if (
+                    self._active_attempt_id is not None
+                    or self._active_check_bookmaker is not None
+                    or self._teardown_in_flight
+                ):
                     if not desired:
                         self._pending_warm_teardown_reason = reason
                     return {
@@ -1772,6 +1825,7 @@ class ExecBrokerHandler:
                 desired,
                 reason=reason,
                 blocking=blocking,
+                clear_holdoff=clear_holdoff,
                 lock_acquire=self._acquire_warm_lock,
                 lock_release=self._release_warm_lock,
             )
@@ -1785,21 +1839,40 @@ class ExecBrokerHandler:
                     return _json_err(400, "invalid_bookmaker", "Povolené sú len FortunaSK a NikeSK.")
                 bk = raw_bk
             reason = str(req.get("reason") or "teardown_requested")[:120]
+            raw_holdoff = req.get("holdoff_sec")
+            holdoff_val: float | None = None
+            if raw_holdoff is not None:
+                if isinstance(raw_holdoff, bool) or not isinstance(raw_holdoff, (int, float)):
+                    return _json_err(400, "invalid_request", "Neplatný holdoff_sec.")
+                holdoff_val = max(0.0, min(120.0, float(raw_holdoff)))
             with self._state_lock:
-                if self._active_attempt_id is not None or self._active_check_bookmaker is not None:
+                if (
+                    self._active_attempt_id is not None
+                    or self._active_check_bookmaker is not None
+                    or self._teardown_in_flight
+                ):
                     return _json_err(
                         409,
                         "single_flight_busy",
-                        "Aktívny pokus práve beží v exec-brokeri — teardown nie je možný.",
+                        "Aktívny pokus alebo teardown práve beží v exec-brokeri — teardown nie je možný.",
                     )
-            if not self._is_warm_pool():
-                try:
-                    self._browsers.close_browser()
-                except Exception:
-                    pass
-                return {"ok": True, "torn_down": [bk] if bk else list(WARM_BOOKMAKER_ORDER), "warm_pool": _default_off_warm_pool()}
-            torn = self._browsers.warm_teardown(bookmaker=bk, reason=reason)
-            return {"ok": True, "torn_down": torn, "warm_pool": self._warm_pool_snapshot()}
+                self._teardown_in_flight = True
+            try:
+                if not self._is_warm_pool():
+                    try:
+                        self._browsers.close_browser()
+                    except Exception:
+                        pass
+                    return {
+                        "ok": True,
+                        "torn_down": [bk] if bk else list(WARM_BOOKMAKER_ORDER),
+                        "warm_pool": _default_off_warm_pool(),
+                    }
+                torn = self._browsers.warm_teardown(bookmaker=bk, reason=reason, holdoff_sec=holdoff_val)
+                return {"ok": True, "torn_down": torn, "warm_pool": self._warm_pool_snapshot()}
+            finally:
+                with self._state_lock:
+                    self._teardown_in_flight = False
 
         if op == "start_attempt":
             attempt_id = _validate_attempt_id(req.get("attempt_id"))
@@ -1812,6 +1885,13 @@ class ExecBrokerHandler:
                     "live_locked_by_exec_broker_env",
                     "Exec-broker má PHASE_B_LIVE_EXECUTION=0 — živé pokusy sú zablokované.",
                 )
+            with self._state_lock:
+                if (
+                    (self._active_attempt_id is not None and self._active_attempt_id != attempt_id)
+                    or self._active_check_bookmaker is not None
+                    or self._teardown_in_flight
+                ):
+                    return _json_err(409, "single_flight_busy", "Iný pokus alebo teardown práve beží v exec-brokeri.")
             pause_fn = getattr(self._browsers, "pause_background_warmup", None)
             if callable(pause_fn):
                 pause_fn()
@@ -1819,8 +1899,9 @@ class ExecBrokerHandler:
                 if (
                     (self._active_attempt_id is not None and self._active_attempt_id != attempt_id)
                     or self._active_check_bookmaker is not None
+                    or self._teardown_in_flight
                 ):
-                    return _json_err(409, "single_flight_busy", "Iný pokus práve beží v exec-brokeri.")
+                    return _json_err(409, "single_flight_busy", "Iný pokus alebo teardown práve beží v exec-brokeri.")
                 ok_g, g_code, g_msg = self._browsers.check_host_guard()
                 if not ok_g:
                     return _json_err(503, g_code, g_msg)
@@ -1942,6 +2023,17 @@ class ExecBrokerHandler:
             }
 
         if op == "clear_betslips_and_park":
+            raw_aid = req.get("attempt_id")
+            explicit_aid = _validate_attempt_id(raw_aid) if raw_aid is not None else None
+            if raw_aid is not None and explicit_aid is None:
+                return _json_err(400, "invalid_request", "Neplatné attempt_id.")
+            with self._state_lock:
+                if self._teardown_in_flight or self._active_check_bookmaker is not None:
+                    return _json_err(409, "single_flight_busy", "Prebieha iná operácia v exec-brokeri.")
+                if self._active_attempt_id is not None and explicit_aid != self._active_attempt_id:
+                    return _json_err(409, "single_flight_busy", "clear_betslips_and_park vyžaduje zhodné aktívne attempt_id.")
+                if self._active_attempt_id is None and explicit_aid is not None:
+                    return _json_err(409, "no_active_attempt", "Neexistuje aktívny pokus pre zadané attempt_id.")
             raw_bks = req.get("bookmakers")
             if isinstance(raw_bks, list) and raw_bks:
                 bks = [b for b in raw_bks if isinstance(b, str) and b in ALLOWED_BOOKMAKERS]
@@ -1984,12 +2076,19 @@ class ExecBrokerHandler:
             if attempt_id is None:
                 return _json_err(400, "invalid_request", "Neplatné attempt_id.")
             summary = req.get("summary")
+            req_teardown_warm = bool(req.get("teardown_warm", False)) or (
+                isinstance(summary, Mapping) and bool(summary.get("halt_triggered", False))
+            )
+            teardown_reason = str(req.get("teardown_reason") or "pilot_halted")[:120]
             try:
                 if self._active_attempt_id == attempt_id and self._active_audit_session is not None:
                     if isinstance(summary, Mapping):
                         self._active_audit_session.write_summary(dict(summary))
                     self._active_audit_session.close()
                     self._audit_store.enforce_retention(protect_attempt_ids={attempt_id})
+                if req_teardown_warm:
+                    with self._state_lock:
+                        self._pending_warm_teardown_reason = self._pending_warm_teardown_reason or teardown_reason
             finally:
                 self._finish_attempt_cleanup(reason="attempt_finished")
             return {"ok": True, "attempt_id": attempt_id, "warm_pool": self._warm_pool_snapshot()}
@@ -2008,12 +2107,13 @@ class ExecBrokerHandler:
             if explicit_aid is None and callable(pause_fn):
                 pause_fn()
             with self._state_lock:
-                # Standalone keep-alive/health probes (explicit_aid is None) MUST NEVER hijack an active attempt!
+                # Standalone keep-alive/health probes (explicit_aid is None) MUST NEVER hijack an active attempt or teardown!
                 if (
                     (self._active_attempt_id is not None and explicit_aid != self._active_attempt_id)
                     or self._active_check_bookmaker is not None
+                    or self._teardown_in_flight
                 ):
-                    return _json_err(409, "single_flight_busy", "Aktívny pokus práve beží v exec-brokeri.")
+                    return _json_err(409, "single_flight_busy", "Aktívny pokus alebo teardown práve beží v exec-brokeri.")
                 if self._active_attempt_id is None:
                     if not self._acquire_lock(explicit_aid or f"check-{bookmaker}"):
                         return _json_err(409, "single_flight_busy", "Single-flight zámok je obsadený.")
@@ -2090,8 +2190,10 @@ class ExecBrokerHandler:
                     audit=self._active_audit_session,
                     leg=p.get("leg"),
                 )
-                with self._state_lock:
-                    self._prepared_cache[bookmaker] = fresh
+                # P0-1: NEVER corrupt _prepared_cache with a failed/unready recheck result!
+                if getattr(fresh, "ready", False):
+                    with self._state_lock:
+                        self._prepared_cache[bookmaker] = fresh
                 return {
                     "ok": True,
                     "result": _serialize_prepare_result(
@@ -2118,7 +2220,7 @@ class ExecBrokerHandler:
             p = req.get("request") if isinstance(req.get("request"), Mapping) else {}
             with self._state_lock:
                 prep = self._prepared_cache.get(bookmaker)
-            if prep is None or not self._bookmaker_slot_ready_for_submit(bookmaker):
+            if prep is None or not getattr(prep, "ready", False) or not self._bookmaker_slot_ready_for_submit(bookmaker):
                 return _json_err(409, "not_prepared", f"Noha {bookmaker} nie je pripravená v aktívnom prehliadači.")
             try:
                 guard = self._make_live_guard_if_authorized(
@@ -2180,6 +2282,8 @@ class ExecBrokerHandler:
                 return _json_err(503, "cancel_failed", f"{type(exc).__name__}: {exc}")
 
         if op == "query_ticket_status":
+            if not explicit_aid or self._active_attempt_id != explicit_aid:
+                return _json_err(409, "no_active_attempt", "query_ticket_status vyžaduje aktívne attempt_id.")
             p = req.get("request") if isinstance(req.get("request"), Mapping) else {}
             ticket_id = str(p.get("ticket_id") or "").strip()
             if not ticket_id:

@@ -3333,7 +3333,9 @@ class BaseBrowserExecutionAdapter:
             health: Optional[SessionHealthResult] = None,
             cap_banner: Optional[StakeCapBanner] = None,
             audit_seq: Optional[int] = None,
+            reported_stake_eur: Optional[int] = None,
         ) -> PrepareLegResult:
+            eff_rep_stake = prepared.stake_eur if reported_stake_eur is None else int(reported_stake_eur)
             return PrepareLegResult(
                 ready=False,
                 status=status,
@@ -3341,7 +3343,7 @@ class BaseBrowserExecutionAdapter:
                 match_url=prepared.match_url,
                 market=prepared.market,
                 selection=prepared.selection,
-                stake_eur=valid_stake,
+                stake_eur=eff_rep_stake,
                 min_acceptable_odds=min_odds,
                 prepared_at=self._now(now_ts),
                 observed_odds=observed_odds,
@@ -3355,7 +3357,7 @@ class BaseBrowserExecutionAdapter:
                 anomaly_code=anomaly,
                 reason=reason,
                 audit_step_seq=audit_seq,
-                metadata={"rechecked_in_place": True},
+                metadata={"rechecked_in_place": True, "prepared_stake_cents": eff_rep_stake * 100},
             )
 
         health = self.check_session_health(
@@ -3401,7 +3403,7 @@ class BaseBrowserExecutionAdapter:
             )
         if observed_odds is None:
             return _fail(
-                AdapterPrepareStatus.ERROR,
+                AdapterPrepareStatus.SUBMIT_UNAVAILABLE,
                 "recheck_live_odds_missing",
                 anomaly=AnomalyCode.DOM_SELECTOR_MISSING,
                 health=health,
@@ -3414,26 +3416,35 @@ class BaseBrowserExecutionAdapter:
                 health=health,
             )
 
-        stake_sel = None
+        # Always read the live DOM stake input and fill + readback-verify whenever
+        # DOM stake != target stake_cents (NEVER trust prepared.stake_eur alone!).
+        stake_sel, stake_el, stake_loc_err = self._locate_stake_input()
+        if stake_el is None or stake_loc_err is not None:
+            return _fail(
+                AdapterPrepareStatus.SUBMIT_UNAVAILABLE,
+                stake_loc_err or "recheck_stake_input_unavailable",
+                anomaly=AnomalyCode.DOM_SELECTOR_MISSING,
+                observed_odds=observed_odds,
+                health=health,
+            )
+        current_dom_raw = stake_el.input_value()
+        current_dom_cents = parse_eur_cents(current_dom_raw)
         fill_seq: Optional[int] = prepared.audit_step_seq
-        if valid_stake != prepared.stake_eur:
-            stake_sel, stake_el, stake_loc_err = self._locate_stake_input()
-            if stake_el is None or stake_loc_err is not None:
-                return _fail(
-                    AdapterPrepareStatus.ERROR,
-                    stake_loc_err or "recheck_stake_input_unavailable",
-                    anomaly=AnomalyCode.DOM_SELECTOR_MISSING,
-                    observed_odds=observed_odds,
-                    health=health,
-                )
+        dom_stake_eur = (
+            current_dom_cents // 100
+            if (current_dom_cents is not None and current_dom_cents >= 100 and current_dom_cents % 100 == 0)
+            else prepared.stake_eur
+        )
+        if current_dom_cents != stake_cents:
             stake_xy, stake_xy_err = self._prepare_click_target(stake_el)
             if stake_xy_err is not None or stake_xy is None:
                 return _fail(
-                    AdapterPrepareStatus.ERROR,
+                    AdapterPrepareStatus.SUBMIT_UNAVAILABLE,
                     f"recheck_stake_input_unclickable:{stake_xy_err}",
                     anomaly=AnomalyCode.DOM_SELECTOR_MISSING,
                     observed_odds=observed_odds,
                     health=health,
+                    reported_stake_eur=dom_stake_eur,
                 )
             before_png = self._safe_screenshot()
             stake_el.fill(str(valid_stake))
@@ -3465,13 +3476,15 @@ class BaseBrowserExecutionAdapter:
             )
             if not fill_ok:
                 return _fail(
-                    AdapterPrepareStatus.ERROR,
+                    AdapterPrepareStatus.SUBMIT_UNAVAILABLE,
                     f"recheck_stake_readback_mismatch:{readback_cents}!={stake_cents}",
                     anomaly=AnomalyCode.DOM_SELECTOR_MISSING,
                     observed_odds=observed_odds,
                     health=health,
                     audit_seq=fill_seq,
+                    reported_stake_eur=dom_stake_eur,
                 )
+            dom_stake_eur = valid_stake
             fresh_legs = self._betslip_leg_elements()
             if len(fresh_legs) != 1:
                 return _fail(
@@ -3479,6 +3492,7 @@ class BaseBrowserExecutionAdapter:
                     f"recheck_betslip_leg_count_changed:{len(fresh_legs)}",
                     health=health,
                     audit_seq=fill_seq,
+                    reported_stake_eur=dom_stake_eur,
                 )
             fresh_info = self._read_betslip_leg_info(fresh_legs[0])
             observed_odds = fresh_info["live_odds"]
@@ -3489,7 +3503,10 @@ class BaseBrowserExecutionAdapter:
                     observed_odds=observed_odds,
                     health=health,
                     audit_seq=fill_seq,
+                    reported_stake_eur=dom_stake_eur,
                 )
+        else:
+            dom_stake_eur = valid_stake
 
         post_cap = self._scan_stake_cap_banner()
         if post_cap.detected and (
@@ -3503,6 +3520,7 @@ class BaseBrowserExecutionAdapter:
                 health=health,
                 cap_banner=post_cap,
                 audit_seq=fill_seq,
+                reported_stake_eur=dom_stake_eur,
             )
 
         payout_cents = self._read_betslip_payout_cents()
@@ -3514,6 +3532,7 @@ class BaseBrowserExecutionAdapter:
                 observed_odds=observed_odds,
                 health=health,
                 audit_seq=fill_seq,
+                reported_stake_eur=dom_stake_eur,
             )
         floor_pay, round_pay = _expected_payout_bounds_cents(stake_cents, observed_odds)
         if payout_cents <= stake_cents or min(abs(payout_cents - floor_pay), abs(payout_cents - round_pay)) > 2:
@@ -3524,6 +3543,7 @@ class BaseBrowserExecutionAdapter:
                 payout_cents=payout_cents,
                 health=health,
                 audit_seq=fill_seq,
+                reported_stake_eur=dom_stake_eur,
             )
 
         sub_sel, sub_btn, sub_err = self._locate_submit_button()
@@ -3536,6 +3556,7 @@ class BaseBrowserExecutionAdapter:
                 payout_cents=payout_cents,
                 health=health,
                 audit_seq=fill_seq,
+                reported_stake_eur=dom_stake_eur,
             )
         sub_xy, sub_xy_err = self._prepare_click_target(sub_btn)
         if sub_xy_err is not None or sub_xy is None:
@@ -3547,6 +3568,7 @@ class BaseBrowserExecutionAdapter:
                 payout_cents=payout_cents,
                 health=health,
                 audit_seq=fill_seq,
+                reported_stake_eur=dom_stake_eur,
             )
 
         token = f"prep-{self._bookmaker}-{secrets.token_hex(8)}"
