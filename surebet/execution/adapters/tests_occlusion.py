@@ -39,6 +39,7 @@ from surebet.execution.adapters.tests_adapters import (
     _build_storno_driver,
 )
 from surebet.execution.audit import AuditRecorder, read_attempt
+from surebet.execution.pilot_audit import PilotAuditStore
 
 MATCH_URL = "https://www.ifortuna.sk/stavkovanie/futbal/slovan-trnav"
 
@@ -49,9 +50,9 @@ def _occluded_error(*, reason: str = "occluded") -> ElementClickInterceptedError
         reason=reason,
         cx=100,
         cy=50,
-        occluder={"tag": "div", "class": ["promo-overlay"], "role": "dialog"},
-        portal={"selector": '[data-test="promo-modal"]'},
-        close={"tag": "button", "class": ["promo-close"]},
+        occluder={"tag": "div", "class_tokens": ["bonus-popup-toast", "profile-987"]},
+        portal={"present": True, "host_tag": "div", "host_class_tokens": ["bonus-manager-popup-root"]},
+        close={"present": True, "tag": "button", "class_tokens": ["promo-close"]},
     )
 
 
@@ -84,6 +85,64 @@ def _prepare(adapter: FortunaSKAdapter) -> Any:
 
 
 class TestHitTargetObstruction(unittest.TestCase):
+    def test_only_known_marker_tokens_survive_malformed_detail(self) -> None:
+        drv, _ = _build_fortuna_match_driver(odds="2.15")
+        adapter = FortunaSKAdapter(drv)
+        long = "modal-" + "x" * 10000
+        exc = ElementClickInterceptedError(
+            "private page text", reason=long, cx=True, cy=10**100,
+            occluder={"tag": "account-123", "id": "private", "data_test": "private", "role": "private",
+                      "class_tokens": [long, "modal", "modal", {}, "overlay-123", "backdrop"]},
+            portal={"present": False, "selector": "#private", "host_class_tokens": "modal"},
+            close={"present": "false", "tag": long, "value": "private", "classes": ["private"]},
+        )
+        meta = adapter._occlusion_meta(selector=None, exc=exc)
+        self.assertEqual(meta["occluder"], {"classes": ["modal", "backdrop"]})
+        self.assertEqual(meta["portal"], {"present": False})
+        self.assertNotIn("close", meta)
+        self.assertNotIn("private", str(meta))
+        self.assertNotIn("modal-", str(meta))
+        self.assertNotIn("cx", meta)
+        self.assertNotIn("cy", meta)
+
+    def test_hover_timeout_evidence_never_certifies_an_interception(self) -> None:
+        drv, _ = _build_fortuna_match_driver(odds="2.15")
+        adapter = FortunaSKAdapter(drv)
+        for detail in (None, {}, {"reason": "occluded"}, {"reason": "no-hit", "occluder": {"tag": "div"}},
+                       {"reason": "occluded", "occluder": {"id": "private"}}, _occluded_error().detail):
+            exc = BrowserDriverError("hover timeout")
+            if detail is not None:
+                exc.detail = detail
+            outcome, meta, reason = adapter._input_failure(exc, selector=None)
+            self.assertEqual((outcome, reason), ("input_driver_error", "input_driver_error:hover timeout"))
+            if detail and "portal" in detail:
+                self.assertEqual((meta["hit_target"], meta["hit_reason"]), ("unverified", "occluded"))
+                self.assertEqual(meta["occluder"], {"tag": "div", "classes": ["bonus-popup-toast"]})
+                self.assertEqual(meta["portal"]["host_classes"], ["bonus-manager-popup-root"])
+                self.assertEqual(meta["close"]["classes"], ["promo-close"])
+            else:
+                self.assertEqual(meta, {"input_error": "hover timeout", "selector": None})
+
+    def test_pilot_audit_retains_late_promo_without_retry(self) -> None:
+        drv, _ = _build_fortuna_match_driver(odds="2.15", stale_leg=True)
+        clear = drv.elements['[data-test="betslip-clear"]'][0]
+        exc = _occluded_error()
+        exc.close = {"present": False}
+        clear.click = Mock(side_effect=exc)
+        with tempfile.TemporaryDirectory() as tmp:
+            store = PilotAuditStore(Path(tmp) / "audit")
+            with store.start_attempt() as audit:
+                self.assertFalse(FortunaSKAdapter(drv).clear_betslip(audit=audit, leg="LEG1"))
+                audit.write_summary({"mode": "DRY_RUN", "status": "ABORTED"})
+            clear.click.assert_called_once()
+            steps = store.read_attempt(audit.attempt_id)["timeline"]
+            self.assertEqual([s["outcome"] for s in steps], ["clear_incomplete"])
+            meta = steps[0]["meta"]
+            self.assertEqual(meta["occluder"], {"tag": "div", "classes": ["bonus-popup-toast"]})
+            self.assertEqual(meta["portal"], {"present": True, "host_tag": "div",
+                                              "host_classes": ["bonus-manager-popup-root"]})
+            self.assertEqual(meta["close"], {"present": False})
+
     def test_submit_readiness_obstruction_is_audited_on_prepare_and_recheck(self) -> None:
         for phase in ("PREPARE", "RECHECK"):
             with self.subTest(phase=phase), tempfile.TemporaryDirectory() as tmp:
@@ -199,8 +258,8 @@ class TestHitTargetObstruction(unittest.TestCase):
                 self.assertEqual(meta["hit_target"], "blocked")
                 self.assertEqual(meta["hit_reason"], "occluded")
                 self.assertEqual(meta["occluder"]["tag"], "div")
-                self.assertEqual(meta["portal"]["selector"], '[data-test="promo-modal"]')
-                self.assertEqual(meta["close"]["tag"], "button")
+                self.assertEqual(meta["portal"]["host_classes"], ["bonus-manager-popup-root"])
+                self.assertEqual(meta["close"], {"present": True, "tag": "button", "classes": ["promo-close"]})
                 self.assertEqual((meta["cx"], meta["cy"]), (100, 50))
 
     def test_blocked_fill_never_writes_and_is_audited(self) -> None:

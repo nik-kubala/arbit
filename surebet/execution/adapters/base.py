@@ -1866,66 +1866,59 @@ class BaseBrowserExecutionAdapter:
         brief = sanitize_text(str(exc))[:200]
         if isinstance(exc, ElementClickInterceptedError):
             return "hit_target_blocked", self._occlusion_meta(selector=selector, exc=exc), f"hit_target_blocked:{brief}"
-        return "input_driver_error", {"input_error": brief, "selector": selector}, f"input_driver_error:{brief}"
+        meta = {"input_error": brief, "selector": selector}
+        if isinstance(exc, BrowserDriverError) and getattr(exc, "detail", None) is not None:
+            evidence = self._occlusion_meta(selector=selector, exc=exc)
+            if "occluder" in evidence:
+                meta.update(evidence)
+        return "input_driver_error", meta, f"input_driver_error:{brief}"
 
     def _occlusion_meta(self, *, selector: Optional[str], exc: Optional[BaseException] = None) -> dict[str, Any]:
         if exc is None:
             exc = getattr(self, "_last_hit_error", None)
         intercepted = isinstance(exc, ElementClickInterceptedError)
-        msg = sanitize_text(str(exc)) if exc is not None else ""
         meta: dict[str, Any] = {
             "hit_target": "blocked" if intercepted else "unverified",
-            "hit_target_reason": msg or ("hit_target_intercepted" if intercepted else "not_intercepted"),
+            "hit_target_reason": "hit_target_intercepted" if intercepted else "not_intercepted",
             "hit_target_selector": selector,
             "hit_target_check": "assert_hit_target",
         }
-        # HitTarget certified evidence: exc.detail / exc.to_dict() ->
-        # {reason, cx, cy, occluder, portal, close} from static token shapes only.
-        detail: Optional[Mapping[str, Any]] = None
-        if intercepted and exc is not None:
-            for attr in ("detail",):
-                val = getattr(exc, attr, None)
-                if isinstance(val, Mapping):
-                    detail = val
-                    break
-            if detail is None:
-                to_dict = getattr(exc, "to_dict", None)
-                if callable(to_dict):
-                    try:
-                        d = to_dict()
-                    except Exception:
-                        d = None
-                    if isinstance(d, Mapping):
-                        detail = d
-        if detail is not None:
-            reason = detail.get("reason")
-            if isinstance(reason, str) and reason:
-                meta["hit_reason"] = sanitize_text(reason)[:200]
-            for axis in ("cx", "cy"):
-                val = detail.get(axis)
-                if isinstance(val, int) and not isinstance(val, bool):
-                    meta[axis] = val
-            for scope in ("occluder", "portal", "close"):
-                marker = detail.get(scope)
-                if isinstance(marker, Mapping):
-                    sub: dict[str, Any] = {}
-                    for key in ("tag", "class", "classes", "role", "data_test", "selector"):
-                        val = marker.get(key)
-                        if isinstance(val, str) and val:
-                            sub[key] = sanitize_text(val)[:200]
-                        elif isinstance(val, (list, tuple)) and val and all(isinstance(x, str) for x in val):
-                            sub[key] = [sanitize_text(x)[:200] for x in list(val)[:4]]
-                    if sub:
-                        meta[scope] = sub
-        elif exc is not None:
-            marker = getattr(exc, "safe_marker", None)
-            if isinstance(marker, Mapping):
-                for key in ("hit_reason", "occluder_tag", "occluder_class", "occluder_selector"):
-                    val = marker.get(key)
-                    if isinstance(val, str) and val:
-                        meta[key] = sanitize_text(val)[:200]
-        if selector is not None:
-            meta["candidate_scoped_selector"] = sanitize_text(selector)[:300]
+        detail = getattr(exc, "detail", None)
+        if not isinstance(detail, Mapping) or (not intercepted and detail.get("reason") != "occluded"):
+            return meta
+
+        # DOM tokens can contain account data even when they are syntactically valid CSS.
+        reason = detail.get("reason")
+        if reason in ("occluded", "detached", "invisible", "disabled", "inert", "opacity-zero",
+                      "visibility-hidden", "pointer-events-none", "no-box", "moved-or-clipped",
+                      "clipped", "hit-error", "no-hit"):
+            meta["hit_reason"] = meta["hit_target_reason"] = reason
+        for axis in ("cx", "cy"):
+            val = detail.get(axis)
+            if type(val) is int and -(2**31) <= val < 2**31:
+                meta[axis] = val
+
+        allowed = {"bonus-popup-toast", "bonus-manager-popup-root", "modal-overlay", "modal",
+                   "overlay", "dialog", "backdrop", "portal-root", "close", "close-x",
+                   "modal-close", "dialog-close", "promo-close", "btn-close"}
+        for scope in ("occluder", "portal", "close"):
+            marker = detail.get(scope)
+            if not isinstance(marker, Mapping):
+                continue
+            sub: dict[str, Any] = {}
+            if scope != "occluder" and type(marker.get("present")) is bool:
+                sub["present"] = marker["present"]
+            prefix = "host_" if scope == "portal" else ""
+            tag = marker.get(prefix + "tag")
+            if tag in ("div", "span", "button", "a", "input", "dialog", "section", "aside", "svg", "path", "other"):
+                sub[prefix + "tag"] = tag
+            tokens = marker.get(prefix + "class_tokens")
+            if isinstance(tokens, list):
+                classes = [t for t in tokens[:6] if type(t) is str and len(t) <= 64 and t in allowed]
+                if classes:
+                    sub[prefix + "classes"] = list(dict.fromkeys(classes))
+            if sub:
+                meta[scope] = sub
         return meta
 
     def _prepare_click_target(
