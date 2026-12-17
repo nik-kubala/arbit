@@ -26,6 +26,7 @@ import stat
 import struct
 import time
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional, Protocol, runtime_checkable
@@ -51,8 +52,10 @@ RESERVED_CDP_PORTS: frozenset[int] = frozenset({9222, 9223})
 _HIT_TEST_JS = (
     "(el, pt) => { const cx = pt[0], cy = pt[1];"
     " const TOKEN = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;"
-    " const tokens = (v, n) => { if (typeof v !== 'string') return [];"
-    " return v.split(/\\s+/).filter(t => TOKEN.test(t)).slice(0, n); };"
+    " const promo = ['bonus-popup-toast', 'bonus-manager-popup-root'];"
+    " const names = ['close', 'close-x', 'modal-close', 'dialog-close', 'promo-close', 'btn-close'];"
+    " const allowed = [...promo, 'modal-overlay', 'modal', 'overlay', 'dialog', 'backdrop', 'portal-root', ...names];"
+    " const tokens = (v, n) => typeof v === 'string' ? v.split(/\\s+/).filter(t => allowed.includes(t)).slice(0, n) : [];"
     " const marker = (n) => { if (!n || n.nodeType !== 1) return null;"
     " const out = {tag: String(n.tagName || '').toLowerCase().slice(0, 32), class_tokens: tokens(n.className && n.className.baseVal !== undefined ? n.className.baseVal : n.className, 6)};"
     " const role = typeof n.getAttribute === 'function' ? n.getAttribute('role') : null;"
@@ -62,7 +65,8 @@ _HIT_TEST_JS = (
     " return out; };"
     " const scope = (n) => { const cand = []; for (let x = n; x && x !== document && x !== window; x = x.parentElement || x.getRootNode?.().host || null) {"
     " if (x.nodeType !== 1) break; const cs = getComputedStyle(x);"
-    " if (x.tagName === 'DIALOG' || x.hasAttribute?.('popover') || (cs.position === 'fixed' && /modal|dialog|overlay|portal|backdrop/.test(String(x.className || '').toLowerCase()))) cand.push(x); }"
+    " if (x.tagName === 'DIALOG' || x.hasAttribute?.('popover') || (cs.position === 'fixed' &&"
+    " (promo.some(t => x.classList.contains(t)) || /modal|dialog|overlay|portal|backdrop/.test(String(x.className || '').toLowerCase())))) cand.push(x); }"
     " return cand[0] || null; };"
     # Descendants can override inherited pointer-events and visibility, not opacity or inert.
     " const blocked = (target) => {"
@@ -75,7 +79,6 @@ _HIT_TEST_JS = (
     " if (n === target && cs.pointerEvents === 'none') return 'pointer-events-none';"
     " } return null; };"
     " const closeOf = (sc) => { let found = null;"
-    " const names = ['close', 'close-x', 'modal-close', 'dialog-close', 'promo-close', 'btn-close'];"
     " for (const x of sc.querySelectorAll('button,[role=button]')) {"
     " const classes = names.filter(t => x.classList.contains(t));"
     " if (!classes.length && !names.includes(x.getAttribute('data-test'))"
@@ -89,7 +92,8 @@ _HIT_TEST_JS = (
     " const fail = (reason, hit) => { const out = {ok:false, reason};"
     " if (hit) { out.occluder = marker(hit); const sc = scope(hit);"
     " if (sc) { out.portal = {present:true, host_tag: String(sc.tagName || '').toLowerCase().slice(0, 32), host_class_tokens: tokens(String(sc.className || ''), 6)};"
-    " const cl = closeOf(sc); out.close = cl ? {present:true, tag: cl.tag, class_tokens: cl.class_tokens} : {present:false}; } }"
+    " const cl = closeOf(sc); out.close = cl ? {present:true, tag: cl.tag, class_tokens: cl.class_tokens} : {present:false}; }"
+    " else { out.portal = {present:false}; out.close = {present:false}; } }"
     " return out; };"
     " if (!el || !el.isConnected) return fail('detached', null);"
     " const reason = blocked(el); if (reason) return fail(reason, null);"
@@ -548,20 +552,58 @@ class PlaywrightElement:
         if not result.get("ok"):
             self._raise_intercepted("Hit-target validation failed", result, cx, cy)
 
+    def _hover_failure(self, pin: Any, cx: int, cy: int, timeout_ms: int) -> BrowserDriverError:
+        # Diagnostic only: a hover timeout must not become a certified intercept.
+        error = BrowserDriverError("Hover failed before click")
+        if pin is None:
+            return error
+        try:
+            # Always return an object (truthy even on failure): one evaluation,
+            # no polling, locator resolution, scrolling or pointer dispatch.
+            probe = self._locator.page.wait_for_function(
+                "([p, pt]) => (" + _HIT_TEST_JS + ")(p.el, pt)",
+                arg=[pin, [cx, cy]], timeout=max(1, min(timeout_ms, 250)),
+            )
+            try:
+                result = probe.json_value()
+            finally:
+                probe.dispose()
+            if result.get("ok") is False and result.get("reason") == "occluded" and result.get("occluder"):
+                error.detail = {"cx": cx, "cy": cy, **{k: result.get(k) for k in (
+                    "reason", "occluder", "portal", "close")}}
+        except Exception:
+            pass  # An unavailable or detached target is not evidence of occlusion.
+        return error
+
     def click(self, *, timeout_ms: int = 5000) -> None:
         # Deterministic hit validation, never force / blind coordinates / JS click.
-        # Same locator handle throughout; hover never re-targets.
         assert_ms = min(int(timeout_ms), 5000)
         self.scroll_into_view()
         cx, cy = self._center_xy()
-        result = self._hit_result(cx, cy, timeout_ms=assert_ms)
-        if not result.get("ok"):
-            self._raise_intercepted("Hit-target validation failed", result, cx, cy)
-        # Hover first, then re-validate: overlay may appear on hover.
+        pin = None
         try:
-            self._locator.hover(timeout=assert_ms)
-        except Exception as exc:
-            raise BrowserDriverError(f"Hover failed before click: {exc}") from None
+            if callable(getattr(self._locator, "element_handle", None)):
+                # Pin the very node tested, not a second resolution of nth(i).
+                try:
+                    pin = self._locator.evaluate_handle(
+                        "(el, pt) => ({el, result: (" + _HIT_TEST_JS + ")(el, pt)})",
+                        [cx, cy], timeout=assert_ms,
+                    )
+                    result = pin.evaluate("p => p.result")
+                except Exception:
+                    result = {"ok": False, "reason": "hit-error"}
+            else:
+                result = self._hit_result(cx, cy, timeout_ms=assert_ms)
+            if not result.get("ok"):
+                self._raise_intercepted("Hit-target validation failed", result, cx, cy)
+            try:
+                self._locator.hover(timeout=assert_ms)
+            except Exception:
+                raise self._hover_failure(pin, cx, cy, assert_ms) from None
+        finally:
+            if pin is not None:
+                with suppress(Exception):
+                    pin.dispose()
         cx, cy = self._center_xy()
         result = self._hit_result(cx, cy, timeout_ms=assert_ms)
         if not result.get("ok"):

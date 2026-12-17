@@ -2956,6 +2956,20 @@ class TestHitTargetGuard(unittest.TestCase):
         self.assertEqual(loc.hover_count, 1)
         self.assertEqual(loc.click_calls, [])
 
+    def test_hover_error_without_proof_is_generic(self) -> None:
+        class FailedHover(_FakeLocator):
+            def hover(self, **kw):
+                super().hover(**kw)
+                raise RuntimeError("private-playwright-message")
+
+        loc = FailedHover()
+        with self.assertRaises(BrowserDriverError) as ctx:
+            PlaywrightElement(loc).click()
+        self.assertIs(type(ctx.exception), BrowserDriverError)
+        self.assertIsNone(getattr(ctx.exception, "detail", None))
+        self.assertNotIn("private", str(ctx.exception))
+        self.assertEqual((loc.hover_count, loc.click_calls), (1, []))
+
     def test_playwright_removed_or_zero_box_fails_closed(self) -> None:
         loc = _FakeLocator(bbox={"x": 0.0, "y": 0.0, "width": 0.0, "height": 0.0})
         with self.assertRaises(BrowserDriverError):
@@ -3338,6 +3352,56 @@ class TestRealChromiumHitTarget(unittest.TestCase):
                                  {"present": True, "tag": "button", "class_tokens": expected})
                 clicks = drv._send("Runtime.evaluate", {"expression": "window.presses"})
                 self.assertEqual(clicks["result"]["value"], 0)
+
+    def test_playwright_failed_hover_original_node_only(self) -> None:
+        from playwright.sync_api import sync_playwright
+
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=_find_chrome(), args=[
+                "--disable-background-networking", "--host-resolver-rules=MAP * ~NOTFOUND"])
+            page = browser.new_page(offline=True, service_workers="block")
+            for marker, replace in (("bonus-popup-toast", False), ("bonus-manager-popup-root", False),
+                                    ("bonus-popup-toast", True), ("", False)):
+                with self.subTest(marker=marker, replace=replace):
+                    page.set_content('<button id="t">Target</button>')
+                    page.mouse.move(400, 400)
+                    page.evaluate("""([marker, replace]) => {
+                        window.presses = 0; document.onmousedown = () => window.presses++;
+                        const t = document.querySelector('#t');
+                        t.onmouseenter = () => {
+                            if (replace) t.replaceWith(t.cloneNode(true));
+                            if (marker) document.body.insertAdjacentHTML('beforeend',
+                              `<div class="private123 ${marker}" style="position:fixed;inset:0">
+                               <button class="close-x" style="position:absolute;right:0">X</button></div>`);
+                        };
+                    }""", [marker, replace])
+                    loc = page.locator("#t")
+                    hover = loc.hover
+                    calls = []
+
+                    def fail_hover(**kwargs):
+                        calls.append("hover")
+                        hover(**kwargs)
+                        raise TimeoutError("private-playwright-message")
+
+                    loc.hover = fail_hover
+                    with self.assertRaises(BrowserDriverError) as ctx:
+                        PlaywrightElement(loc).click(timeout_ms=500)
+                    self.assertIs(type(ctx.exception), BrowserDriverError)
+                    self.assertNotIn("private", str(ctx.exception))
+                    self.assertEqual(calls, ["hover"])
+                    self.assertEqual(page.evaluate("window.presses"), 0)
+                    detail = getattr(ctx.exception, "detail", None)
+                    if replace or not marker:
+                        self.assertIsNone(detail)
+                    else:
+                        self.assertEqual(detail["reason"], "occluded")
+                        self.assertEqual(detail["occluder"]["class_tokens"], [marker])
+                        self.assertEqual(detail["portal"], {"present": True, "host_tag": "div",
+                                                           "host_class_tokens": [marker]})
+                        self.assertEqual(detail["close"], {"present": True, "tag": "button",
+                                                          "class_tokens": ["close-x"]})
+            browser.close()
 
     def test_real_chromium_overlay_occluded_fail_closed_with_evidence(self) -> None:
         from surebet.execution.adapters.driver import ActiveCdpPageDriver
