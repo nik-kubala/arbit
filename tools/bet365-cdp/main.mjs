@@ -732,6 +732,89 @@ async function siteLoop(box, key, label, home, Collector, evalTimeout = 35000) {
 // (JSESSIONID); kolektor potom volá REST ponuku fetchom z tejto stránky. Bez relácie API vracia
 // 401 SESSION_DOES_NOT_EXIST (príčina pôvodných 401 natívneho anonymného klienta, 6.12.2026).
 const tipsport = {collector: null, connected: false};
+// Overenie platného cookie relácie Tipsportu (len prítomnosť a platnosť; hodnota sa nikdy neloguje ani nevracia).
+function hasValidJsessionCookie(cookies, nowSec = now()) {
+  if (!Array.isArray(cookies)) return false;
+  return cookies.some(c => {
+    if (!c || c.name !== 'JSESSIONID' || typeof c.value !== 'string') return false;
+    const val = c.value.trim();
+    if (!val || val.toLowerCase() === 'null' || val.toLowerCase() === 'undefined') return false;
+    if (typeof c.expires === 'number' && Number.isFinite(c.expires) && c.expires > 0 && c.expires <= nowSec) return false;
+    return true;
+  });
+}
+// Po navigácii na /kurzy počká na dokončenie hlavného dokumentu (readyState === 'complete' na origin Tipsportu),
+// overí pristátie bez výzvy (checkLanding), prítomnosť platného cookie JSESSIONID a krátke usadenie serverovej
+// relácie pred prvým REST dopytom. Zlyhanie ledgera (401/403/429/302/challenge/unconfirmed) vyhodí okamžite.
+async function waitTipsportSessionReady(tab, ledger, {
+  stop = () => false,
+  nowFn = now,
+  sleepFn = sleep,
+  timeoutMs = 5000,
+  pollMs = 100,
+  settleMs = 500,
+} = {}) {
+  const started = nowFn();
+  let waitedMs = 0;
+  const stepMs = Math.max(1, pollMs);
+  const expired = () => waitedMs >= timeoutMs || (nowFn() - started) * 1000 >= timeoutMs;
+  const checkLedger = () => {
+    if (!ledger.incomplete && !ledger.documentOK) ledger.fail('unconfirmed_main_document');
+    if (ledger.incomplete) throw new Error(ledger.incomplete);
+  };
+  const checkTab = () => {
+    if (!tab || tab.closed) throw new Error('karta sa zatvorila počas inicializácie');
+  };
+  checkLedger();
+  if (stop()) return false;
+  checkTab();
+  let loaded = false;
+  for (;;) {
+    checkLedger();
+    if (stop()) return false;
+    checkTab();
+    loaded = await tab.evaluateAsync(
+      `location.origin === ${JSON.stringify(TIPSPORT_ORIGIN)} && document.readyState === 'complete'`,
+      5000,
+    ) === true;
+    if (loaded || expired()) break;
+    await sleepFn(stepMs);
+    waitedMs += stepMs;
+  }
+  checkLedger();
+  if (stop()) return false;
+  checkTab();
+  await checkLanding(tab, ledger);
+  if (!loaded) throw new Error('relácia sa neinicializovala (stránka /kurzy sa nedočítala)');
+  let hasCookie = false;
+  for (;;) {
+    checkLedger();
+    if (stop()) return false;
+    checkTab();
+    const {cookies = []} = await tab.s.send('Network.getCookies', {urls: [TIPSPORT_ORIGIN + '/']});
+    hasCookie = hasValidJsessionCookie(cookies, nowFn());
+    if (hasCookie || expired()) break;
+    await sleepFn(stepMs);
+    waitedMs += stepMs;
+  }
+  checkLedger();
+  if (stop()) return false;
+  checkTab();
+  if (!hasCookie) throw new Error('relácia sa neinicializovala (chýba JSESSIONID)');
+  let remaining = Math.max(0, settleMs);
+  while (remaining > 0) {
+    checkLedger();
+    if (stop()) return false;
+    checkTab();
+    const chunk = Math.min(stepMs, remaining);
+    await sleepFn(chunk);
+    remaining -= chunk;
+  }
+  checkLedger();
+  if (stop()) return false;
+  checkTab();
+  return true;
+}
 let verify = {}, verifyBusy = false;
 async function loadVerify() {
   if (verifyBusy || shuttingDown) return;
@@ -768,13 +851,12 @@ async function tipsportLoop() {
       }
       const lost = () => d.off() || col.disposed || !tab || tab.closed || !!ledger.incomplete;
       tab = await ownTab('tipsport', createBudgetPermit({col, lost, ledger}), ledger, TIPSPORT_ORIGIN);
-      // zákaz prišiel počas otvárania karty: navigate ho overí tesne pred adresou, nič neotvárať
-      if (await tab.navigate(TIPSPORT_HOME, () => d.off() || d.paused()) === false) continue;
-      await checkLanding(tab, ledger);
+      // zákaz/pauza prišli počas otvárania karty: continue len pri d.off()/d.paused() (line 829 potom spí 5 s);
+      // neočakávané zatvorenie karty musí vyhodiť výnimku do catch -> exponenciálny backoff tipsportRetries.
+      const stopBoot = () => d.off() || d.paused();
+      if (await tab.navigate(TIPSPORT_HOME, stopBoot) === false) continue;
+      if (await waitTipsportSessionReady(tab, ledger, {stop: stopBoot}) === false) continue;
       wireTransportTiming({session: tab.s, col});      // kauzálne časovanie transportu cez CDP (merací režim tempa)
-      // Otvorená stránka ešte nie je relácia: overí sa cookie relácie (len názov, hodnota sa nečíta do logu).
-      const {cookies = []} = await tab.s.send('Network.getCookies', {urls: [TIPSPORT_ORIGIN + '/']});
-      if (!cookies.some(c => c.name === 'JSESSIONID' && c.value)) throw new Error('relácia sa neinicializovala (chýba JSESSIONID)');
       ready = now();
       tipsport.collector = col; tipsport.connected = true; tipsport.ledger = ledger;
       say(`Tipsport: relácia pripravená; úvodné tempo ${col.rate.toFixed(2)} req/s, adaptívny strop ${col.hardRps} req/s.`);
@@ -784,7 +866,10 @@ async function tipsportLoop() {
         return true;
       });
       if (!accountingStop('tipsport', 'Tipsport', ledger))
-        say(why === 'session' ? 'Tipsport: relácia vypršala (401 SESSION_DOES_NOT_EXIST) – otváram novú.'
+        say(why === 'session'
+          ? (col.freshSessionRetry
+            ? 'Tipsport: čerstvá relácia po obnove dostala 401 SESSION_DOES_NOT_EXIST (1/1 opakovanie) – otváram novú.'
+            : 'Tipsport: relácia vypršala (401 SESSION_DOES_NOT_EXIST) – otváram novú.')
           : why === 'page' ? 'Tipsport: stránka neodpovedá – otváram ju znova.' : 'Tipsport: karta bola zatvorená – otvorím novú.');
     } catch (e) {
       accountingStop('tipsport', 'Tipsport', ledger);
@@ -1358,7 +1443,7 @@ async function main() {
     await sleep(5000);
   }
 }
-export {ownTab, ownTabRaw, metered, METERS, closeOwnTarget, wantReceipt, upload, stakeUpload, router, purgeStakeQueue, writeEpisodeRecord};
+export {ownTab, ownTabRaw, metered, METERS, closeOwnTarget, wantReceipt, upload, stakeUpload, router, purgeStakeQueue, writeEpisodeRecord, hasValidJsessionCookie, waitTipsportSessionReady};
 if (process.env.SUREBET_MAIN_NO_AUTOSTART !== '1') {
   main().catch(e => { console.error(e.message || e); process.exit(1); });
 }

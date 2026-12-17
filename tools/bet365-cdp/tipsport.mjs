@@ -4,7 +4,9 @@
 // AdaptiveRate (strop = operátorom žiadané maximum z d.bookConfig, technický strop 10 req/s – nie autorizácia).
 // Pri 401/403/407/429/challenge sa zber zastaví a hlási bráne; trvalý zákaz vlastní brána (plan.disabled).
 // Výnimky s doloženým významom (6.12.2026): 401 SESSION_DOES_NOT_EXIST po platnej relácii = vypršaná relácia
-// (nová karta /kurzy), 429 API_RATE_LIMIT_REACHED = pauza + naučený nižší strop; tretí taký limit za hodinu zastaví.
+// (nová karta /kurzy; pri bezprostrednom 401 SESSION_DOES_NOT_EXIST na čerstvej karte po vypršaní je povolené
+// najviac 1 ohraničené opakovanie s trvalým cross-episode cooldownom), 429 API_RATE_LIMIT_REACHED = pauza +
+// naučený nižší strop; tretí taký limit za hodinu zastaví.
 // blockedUntil ukazuje neskorší koniec zákazu alebo adaptívnej pauzy; do stavu zákazu patrí len deniedUntil.
 //
 // Vrstvy:
@@ -30,6 +32,12 @@ export const ENVELOPE_SCHEMA = 'tipsport-cdp-upload/1';
 // Bezpečnostný strop strán jedného discovery passu: reálne dáta končia skôr, ale nemá zmysel držať
 // pass otvorený donekonečna, ak by server súvisle hlásil `nextPage` (chýbajúci tail sa doberie v ďalšom passe).
 const PAGE_SAFETY_LIMIT = 500;
+// Ohraničená obnova čerstvej relácie tesne po vypršaní preukázateľne platnej relácie (stat.ok > 0):
+// najviac 1 čisté otvorenie novej karty pri úvodnom 401 SESSION_DOES_NOT_EXIST v okne 180 s po vypršaní,
+// s trvalým cross-episode/cross-restart cooldownom 600 s (zabráni akejkoľvek slučke; 2. po sebe idúce 401,
+// studený štart bez nedávneho vypršania aj akýkoľvek iný 401/403/407/429/challenge ihneď zastavia fail-closed).
+export const FRESH_SESSION_EXPIRED_WINDOW_SEC = 180;
+export const FRESH_SESSION_RETRY_COOLDOWN_SEC = 600;
 // Široký zoznam všetkých športov naraz (bez `type`/`id`); stránkové pokračovanie pridáva `page`
 // (mechanizmus prečítaný z doloženého zberača; opakovaná stránka bez nových ID pass preruší ako neúplný).
 export const listBody = ({limit = 3000, page = 1} = {}) => {
@@ -183,10 +191,22 @@ export class TipsportCollector {
       backfillShare: num(Number(c.tipsport_backfill_share)) ?? 0.50,
       detailTargets: DEFAULT_DETAIL_TARGETS,
     };
-    const st = (d.load && d.load()) || {};
+    const rawSt = d.load && d.load();
+    const st = rawSt && typeof rawSt === 'object' && !Array.isArray(rawSt) ? rawSt : {};
     this.deniedUntil = Number(st.blockedUntil) || 0;
     // Explicitné 429 API_RATE_LIMIT_REACHED za poslednú hodinu (epochy prijatia); prežijú novú reláciu.
     this.rateLimits = Array.isArray(st.rate_limits) ? st.rate_limits.filter(Number.isFinite) : [];
+    const lastExp = st.last_session_expired && typeof st.last_session_expired === 'object' && !Array.isArray(st.last_session_expired)
+      ? st.last_session_expired : null;
+    this.lastSessionExpiredAt = num(lastExp && lastExp.received_at);
+    const hasRotRetry = st.session_rotation_retry !== undefined && st.session_rotation_retry !== null;
+    const rotRetry = hasRotRetry && typeof st.session_rotation_retry === 'object' && !Array.isArray(st.session_rotation_retry)
+      ? st.session_rotation_retry : null;
+    this.sessionRotationRetry = !hasRotRetry ? null
+      : (rotRetry && num(rotRetry.used_at) !== null && num(rotRetry.for_expired_at) !== null
+        ? {for_expired_at: num(rotRetry.for_expired_at), used_at: num(rotRetry.used_at)}
+        : {corrupt: true});
+    this.freshSessionRetry = false;
     this.matches = new MatchBook();
     this.views = new ViewBook(this.cfgPlan);
     this.catalogue = {sports: new Map()};
@@ -216,6 +236,20 @@ export class TipsportCollector {
   get cap() { return this.rate; }
   get blockedUntil() { return Math.max(this.deniedUntil, this.adaptive.backoff); }
   blocked() { return this.adaptive.paused() || this.d.now() < this.deniedUntil || siteOff(this.d, 'tipsport'); }
+  // Prísne ohraničená (max 1) obnova čerstvej karty pri 401 SESSION_DOES_NOT_EXIST tesne po vypršaní
+  // predchádzajúcej zdravej relácie (fail-closed: bez nedávneho vypršania, pri poškodenom zázname,
+  // pri už spotrebovanom opakovaní pre tú istú expiráciu alebo v 600 s cooldowne vráti false).
+  canRetryFreshSession(capturedAt) {
+    if (this.lastSessionExpiredAt === null) return false;
+    const sinceExpired = capturedAt - this.lastSessionExpiredAt;
+    if (!(sinceExpired >= 0 && sinceExpired <= FRESH_SESSION_EXPIRED_WINDOW_SEC)) return false;
+    const prev = this.sessionRotationRetry;
+    if (!prev) return true;
+    if (prev.corrupt) return false;
+    if (prev.for_expired_at === this.lastSessionExpiredAt) return false;
+    const sinceRetry = capturedAt - prev.used_at;
+    return sinceRetry >= FRESH_SESSION_RETRY_COOLDOWN_SEC;
+  }
   // Pozadie vlastnej stránky čerpá ten istý rozpočet: main.mjs ho volá z traffic flush.
   observeBackground(rps) { if (this.adaptive.setBackground) this.adaptive.setBackground(rps); }
   // Meraná transportná RTT z transport-timing.mjs pre Littleho zákon súbežnosti workerov.
@@ -302,12 +336,39 @@ export class TipsportCollector {
     }
     const operation = Object.keys(this.ops).find(key => this.ops[key] === op) ?? 'unknown';
     // Relácia, ktorá už vracala dáta, vypršala: nie je to zákaz – epizóda končí a main.mjs otvorí novú
-    // izolovanú kartu /kurzy. 401 hneď na novej relácii (žiadna úspešná odpoveď) ide cestou zákazu nižšie.
-    if (r.s === 401 && r.error_code === 'SESSION_DOES_NOT_EXIST' && this.stat.ok > 0) {
-      this.exit = 'session';
-      this.d.save?.({last_session_expired: {received_at: capturedAt, operation, ...(r.cf_ray ? {cf_ray: r.cf_ray} : {})}});
-      op.fail++; op.codes['HTTP 401'] = (op.codes['HTTP 401'] || 0) + 1;
-      return {outcome: 'session_expired', startedAt, capturedAt, status: r.s};
+    // izolovanú kartu /kurzy. Pri úvodnom 401 SESSION_DOES_NOT_EXIST na čerstvej karte bezprostredne po
+    // vypršaní platnej relácie (krátka propagácia/reštart session storu) smie prebehnúť NAJVIAC 1 čistá
+    // obnova karty (strážená trvalým session_rotation_retry + 600 s cooldownom). Studený štart bez nedávneho
+    // vypršania, 2. po sebe idúce 401 aj každý iný 401/403/407/429/challenge padajú okamžite do zákazu nižšie.
+    if (r.s === 401 && r.error_code === 'SESSION_DOES_NOT_EXIST') {
+      if (this.stat.ok > 0) {
+        const alreadyExiting = this.exit === 'session';
+        this.exit = 'session';
+        if (!alreadyExiting) {
+          this.lastSessionExpiredAt = capturedAt;
+          this.d.save?.({last_session_expired: {received_at: capturedAt, operation, ...(r.cf_ray ? {cf_ray: r.cf_ray} : {})}});
+        }
+        op.fail++; op.codes['HTTP 401'] = (op.codes['HTTP 401'] || 0) + 1;
+        return {outcome: 'session_expired', startedAt, capturedAt, status: r.s};
+      }
+      const inFlightSameSession = this.exit === 'session'
+        && this.sessionRotationRetry && !this.sessionRotationRetry.corrupt
+        && startedAt <= this.sessionRotationRetry.used_at;
+      if (inFlightSameSession) {
+        op.fail++; op.codes['HTTP 401'] = (op.codes['HTTP 401'] || 0) + 1;
+        return {outcome: 'session_expired', startedAt, capturedAt, status: r.s, freshRetry: true};
+      }
+      if (this.canRetryFreshSession(capturedAt)) {
+        this.exit = 'session';
+        this.freshSessionRetry = true;
+        this.sessionRotationRetry = {for_expired_at: this.lastSessionExpiredAt, used_at: capturedAt};
+        this.d.save?.({session_rotation_retry: {
+          for_expired_at: this.lastSessionExpiredAt, used_at: capturedAt, operation,
+          ...(r.cf_ray ? {cf_ray: r.cf_ray} : {}),
+        }});
+        op.fail++; op.codes['HTTP 401'] = (op.codes['HTTP 401'] || 0) + 1;
+        return {outcome: 'session_expired', startedAt, capturedAt, status: r.s, freshRetry: true};
+      }
     }
     // Explicitný aplikačný limit (429 + API_RATE_LIMIT_REACHED): rešpektuje sa pauzou (Retry-After, najmenej
     // 60 s – server posiela 0) a naučeným nižším stropom tempa, bez zastavenia zdroja. Odpoveď na požiadavku
