@@ -18,6 +18,13 @@ import {
   formatRelativeAgeSk,
   formatCooldownSk,
   formatAutoReloginReasonSk,
+  formatStepTimeMs,
+  formatLatencyMs,
+  formatMibLabel,
+  formatCpuPsiLabel,
+  normalizeWarmPoolStatus,
+  deriveWarmPoolDisplay,
+  normalizeLatencyWaterfall,
   derivePilotMode,
   normalizeSessionEntry,
   deriveSessionResilienceDisplay,
@@ -66,6 +73,7 @@ function makeStatusPayload({
   relogin_cooldown_sec = 1200,
   active_hours_enabled = true,
   active_hours = null,
+  warm_pool = undefined,
   last_skip = null,
   today_count = 1,
   daily_limit = 3,
@@ -131,6 +139,7 @@ function makeStatusPayload({
     relogin_cooldown_sec,
     active_hours_enabled,
     ...(active_hours !== null ? { active_hours } : {}),
+    ...(warm_pool !== undefined ? { warm_pool } : {}),
     ...(last_skip !== null ? { last_skip, recent_skips: [last_skip] } : {}),
     halted,
     halted_code: halted ? "CIRCUIT_BREAKER" : null,
@@ -2110,6 +2119,415 @@ describe("R23: Owner Availability Active Hours UI & skip label", () => {
     assert.ok(root.find((e) => e.attrs["data-pilot-metric"] === "active-hours-sleep"));
 
     assert.equal(root.findAll((e) => e.tagName === "INPUT" && e.attrs.type === "password").length, 0);
+    pilot.wipe();
+  }));
+});
+
+describe("R24: Warm Pool status indicator & Millisecond Latency Waterfall", () => {
+  it("formats millisecond timestamps, exact ms/s latencies, RAM & CPU PSI cleanly", () => {
+    assert.equal(formatLatencyMs(640), "640 ms");
+    assert.equal(formatLatencyMs(640, { withSeconds: true }), "640 ms");
+    assert.equal(formatLatencyMs(1530), "1530 ms");
+    assert.equal(formatLatencyMs(1505, { withSeconds: true }), "1,51 s (1505 ms)");
+    assert.equal(formatLatencyMs(1530, { withSeconds: true }), "1,53 s (1530 ms)");
+    assert.equal(formatLatencyMs(2080, { withSeconds: true }), "2,08 s (2080 ms)");
+    assert.equal(formatLatencyMs(0), "0 ms");
+    assert.equal(formatLatencyMs(-5), "–");
+    assert.equal(formatLatencyMs(null), "–");
+    assert.equal(formatLatencyMs(false), "–");
+
+    assert.match(formatStepTimeMs(1765958400.123), /^\d{2}:\d{2}:\d{2}\.123$/);
+    assert.match(formatStepTimeMs(1765958400.9997), /^\d{2}:\d{2}:\d{2}\.000$/);
+    assert.equal(formatStepTimeMs(null), "–");
+
+    assert.equal(formatMibLabel(810.7, { approx: true }), "~811 MB");
+    assert.equal(formatMibLabel(818.4), "818 MB");
+    assert.equal(formatMibLabel(null), null);
+    assert.equal(formatCpuPsiLabel(14.2), "14,2 %");
+    assert.equal(formatCpuPsiLabel(null), null);
+  });
+
+  it("normalizes warm_pool across ready, warming, off, degraded, tearing_down, and legacy missing payloads", () => {
+    const legacy = normalizePilotStatus({ mode: "off", sessions: {} });
+    assert.equal(legacy.warmPool.present, false);
+    assert.equal(legacy.warmPool.state, "off");
+    const legacyDisp = deriveWarmPoolDisplay(legacy.warmPool);
+    assert.equal(legacyDisp.tone, "muted");
+    assert.equal(legacyDisp.fullText, "Prehliadače: Vypnuté");
+    assert.equal(legacyDisp.ramText, null);
+
+    const ready = normalizeWarmPoolStatus({
+      desired_warm: true,
+      reason: "mode_dry_run",
+      state: "ready",
+      browsers: {
+        FortunaSK: { state: "ready", browser_mode: "warm", parked_url: "about:blank", rss_mib: 412.5, tab_count: 1, warmed_at: 1765958400.1, last_used_at: 1765958450.4, last_error: null },
+        NikeSK: { state: "ready", browser_mode: "warm", parked_url: "about:blank", rss_mib: 398.2, tab_count: 1, warmed_at: 1765958404.2, last_used_at: 1765958450.9, last_error: null },
+      },
+      total_rss_mib: 810.7,
+      updated_at: 1765958455.0,
+    });
+    const readyDisp = deriveWarmPoolDisplay(ready);
+    assert.equal(readyDisp.tone, "ok");
+    assert.equal(readyDisp.fullText, "Prehliadače: Predhriate (Fortuna + Niké)");
+    assert.equal(readyDisp.ramText, "~811 MB");
+    assert.match(readyDisp.tooltip, /FortunaSK: pripravený/);
+    assert.match(readyDisp.tooltip, /NikeSK: pripravený/);
+
+    const warmingDisp = deriveWarmPoolDisplay(normalizeWarmPoolStatus({
+      desired_warm: true,
+      reason: "mode_live",
+      state: "warming",
+      browsers: {
+        FortunaSK: { state: "ready", browser_mode: "warm", rss_mib: 410, tab_count: 1 },
+        NikeSK: { state: "warming", browser_mode: "off", rss_mib: null, tab_count: 0 },
+      },
+      total_rss_mib: 410,
+    }));
+    assert.equal(warmingDisp.tone, "warn");
+    assert.equal(warmingDisp.fullText, "Prehliadače: Predhrievajú sa…");
+    assert.equal(warmingDisp.ramText, "~410 MB");
+
+    const degradedPartial = deriveWarmPoolDisplay(normalizeWarmPoolStatus({
+      desired_warm: true,
+      reason: "cpu_psi_guard",
+      state: "degraded",
+      browsers: {
+        FortunaSK: { state: "ready", browser_mode: "warm", rss_mib: 405, tab_count: 1 },
+        NikeSK: { state: "error", browser_mode: "off", rss_mib: null, tab_count: 0, last_error: "cdp_timeout" },
+      },
+      total_rss_mib: 405,
+    }));
+    assert.equal(degradedPartial.tone, "warn");
+    assert.equal(degradedPartial.fullText, "Prehliadače: Studený štart / Degradované");
+
+    const degradedHard = deriveWarmPoolDisplay(normalizeWarmPoolStatus({
+      desired_warm: true,
+      reason: "exec_broker_unavailable",
+      state: "degraded",
+      browsers: {
+        FortunaSK: { state: "error", browser_mode: "off", rss_mib: null, tab_count: 0, last_error: "socket_closed" },
+        NikeSK: { state: "error", browser_mode: "off", rss_mib: null, tab_count: 0, last_error: "socket_closed" },
+      },
+      total_rss_mib: null,
+    }));
+    assert.equal(degradedHard.tone, "bad");
+    assert.equal(degradedHard.fullText, "Prehliadače: Studený štart / Degradované");
+    assert.equal(degradedHard.ramText, null);
+
+    const tearingDisp = deriveWarmPoolDisplay(normalizeWarmPoolStatus({
+      desired_warm: false,
+      reason: "teardown_requested",
+      state: "tearing_down",
+      browsers: {},
+      total_rss_mib: null,
+    }));
+    assert.equal(tearingDisp.tone, "muted");
+    assert.equal(tearingDisp.fullText, "Prehliadače: Ukončujú sa…");
+  });
+
+  it("normalizes latency_waterfall v1 payloads (live warm, dry_run cold/mixed) and returns null for legacy attempts", () => {
+    assert.equal(normalizeLatencyWaterfall(null), null);
+    assert.equal(normalizeLatencyWaterfall({}), null);
+    assert.equal(normalizeLatencyWaterfall("invalid"), null);
+
+    const wfLive = normalizeLatencyWaterfall({
+      schema_version: "surebet.pilot.latency_waterfall.v1",
+      mode: "live",
+      browser_mode: "warm",
+      leg1_bookmaker: "FortunaSK",
+      leg2_bookmaker: "NikeSK",
+      leg1_odds_observed_at: 1765958400.100,
+      leg2_odds_observed_at: 1765958400.420,
+      oldest_odds_at: 1765958400.100,
+      arb_detected_at: 1765958400.650,
+      leg1_age_at_detection_ms: 550,
+      leg2_age_at_detection_ms: 230,
+      pilot_dispatched_at: 1765958400.665,
+      exec_broker_received_at: 1765958400.671,
+      parallel_prep_started_at: 1765958400.675,
+      barrier_passed_at: 1765958402.180,
+      finished_at: 1765958403.015,
+      legs: {
+        FortunaSK: {
+          browser_mode: "warm",
+          browser_ready_ms: 12,
+          open_match_started_at: 1765958400.687,
+          open_match_done_ms: 640,
+          check_login_ms: 45,
+          select_and_odds_ms: 390,
+          fill_stake_ms: 180,
+          ready_for_submit_at: 1765958401.942,
+          total_prep_ms: 1267,
+          outcome: "READY",
+        },
+        NikeSK: {
+          browser_mode: "warm",
+          browser_ready_ms: 15,
+          open_match_started_at: 1765958400.690,
+          open_match_done_ms: 780,
+          check_login_ms: 52,
+          select_and_odds_ms: 448,
+          fill_stake_ms: 210,
+          ready_for_submit_at: 1765958402.180,
+          total_prep_ms: 1505,
+          outcome: "READY",
+        },
+      },
+      live_submit: {
+        leg1_submit_started_at: 1765958402.185,
+        leg1_confirmed_at: 1765958402.525,
+        leg1_submit_ms: 340,
+        leg2_submit_started_at: 1765958402.610,
+        leg2_confirmed_at: 1765958403.015,
+        leg2_submit_ms: 405,
+        leg1_to_leg2_gap_ms: 85,
+      },
+      detected_to_ready_ms: 1530,
+      oldest_odds_to_ready_ms: 2080,
+      dispatch_to_broker_ms: 6,
+      parallel_prep_wall_ms: 1505,
+      peak_cpu_psi_avg10: 14.2,
+      peak_mem_mib: 818.4,
+    });
+    assert.ok(wfLive);
+    assert.equal(wfLive.mode, "live");
+    assert.equal(wfLive.browserMode, "warm");
+    assert.equal(wfLive.browserModeMeta.labelSk, "Predhriate (warm)");
+    assert.equal(wfLive.legs.length, 2);
+    assert.equal(wfLive.legs[0].bookmaker, "FortunaSK");
+    assert.equal(wfLive.legs[0].totalPrepMs, 1267);
+    assert.equal(wfLive.legs[1].bookmaker, "NikeSK");
+    assert.equal(wfLive.legs[1].totalPrepMs, 1505);
+    assert.equal(wfLive.liveSubmit.leg1SubmitMs, 340);
+    assert.equal(wfLive.liveSubmit.leg1ToLeg2GapMs, 85);
+    assert.equal(wfLive.liveSubmit.leg2SubmitMs, 405);
+    assert.equal(wfLive.detectedToReadyMs, 1530);
+    assert.equal(wfLive.oldestOddsToReadyMs, 2080);
+
+    const wfMixed = normalizeLatencyWaterfall({
+      schema_version: "surebet.pilot.latency_waterfall.v1",
+      mode: "dry_run",
+      browser_mode: "mixed",
+      legs: {
+        FortunaSK: { browser_mode: "warm", total_prep_ms: 1200, outcome: "READY" },
+        NikeSK: { browser_mode: "cold_fallback", total_prep_ms: 4320, outcome: "READY" },
+      },
+      live_submit: null,
+      detected_to_ready_ms: 4380,
+      oldest_odds_to_ready_ms: 5100,
+    });
+    assert.equal(wfMixed.browserModeMeta.labelSk, "Zmiešané");
+    assert.equal(wfMixed.liveSubmit, null);
+  });
+
+  it("renders Warm Pool pill in Pilot panel and Latency Waterfall (live, dry-run, and legacy fallback) in Forensic Drawer", withDomAndBlobMocks(async (dom) => {
+    const liveWaterfall = {
+      schema_version: "surebet.pilot.latency_waterfall.v1",
+      mode: "live",
+      browser_mode: "warm",
+      leg1_bookmaker: "FortunaSK",
+      leg2_bookmaker: "NikeSK",
+      leg1_odds_observed_at: 1765958400.100,
+      leg2_odds_observed_at: 1765958400.420,
+      oldest_odds_at: 1765958400.100,
+      arb_detected_at: 1765958400.650,
+      leg1_age_at_detection_ms: 550,
+      leg2_age_at_detection_ms: 230,
+      pilot_dispatched_at: 1765958400.665,
+      exec_broker_received_at: 1765958400.671,
+      parallel_prep_started_at: 1765958400.675,
+      barrier_passed_at: 1765958402.180,
+      finished_at: 1765958403.015,
+      legs: {
+        FortunaSK: {
+          browser_mode: "warm",
+          browser_ready_ms: 12,
+          open_match_started_at: 1765958400.687,
+          open_match_done_ms: 640,
+          check_login_ms: 45,
+          select_and_odds_ms: 390,
+          fill_stake_ms: 180,
+          ready_for_submit_at: 1765958401.942,
+          total_prep_ms: 1267,
+          outcome: "READY",
+        },
+        NikeSK: {
+          browser_mode: "warm",
+          browser_ready_ms: 15,
+          open_match_started_at: 1765958400.690,
+          open_match_done_ms: 780,
+          check_login_ms: 52,
+          select_and_odds_ms: 448,
+          fill_stake_ms: 210,
+          ready_for_submit_at: 1765958402.180,
+          total_prep_ms: 1505,
+          outcome: "READY",
+        },
+      },
+      live_submit: {
+        leg1_submit_started_at: 1765958402.185,
+        leg1_confirmed_at: 1765958402.525,
+        leg1_submit_ms: 340,
+        leg2_submit_started_at: 1765958402.610,
+        leg2_confirmed_at: 1765958403.015,
+        leg2_submit_ms: 405,
+        leg1_to_leg2_gap_ms: 85,
+      },
+      detected_to_ready_ms: 1530,
+      oldest_odds_to_ready_ms: 2080,
+      dispatch_to_broker_ms: 6,
+      parallel_prep_wall_ms: 1505,
+      peak_cpu_psi_avg10: 14.2,
+      peak_mem_mib: 818.4,
+    };
+
+    const dryRunWaterfall = {
+      ...liveWaterfall,
+      mode: "dry_run",
+      browser_mode: "cold_fallback",
+      live_submit: null,
+      detected_to_ready_ms: 4820,
+      oldest_odds_to_ready_ms: 5410,
+      parallel_prep_wall_ms: 4780,
+      legs: {
+        FortunaSK: { ...liveWaterfall.legs.FortunaSK, browser_mode: "cold_fallback", browser_ready_ms: 2400, total_prep_ms: 4120 },
+        NikeSK: { ...liveWaterfall.legs.NikeSK, browser_mode: "cold_fallback", browser_ready_ms: 2750, total_prep_ms: 4780 },
+      },
+    };
+
+    const auditLive = {
+      attempt_id: "att_r24_live",
+      mode: "live",
+      status: "HEDGED",
+      match: "Slovan – Trnava",
+      started_at: "2026-12-17T08:00:00Z",
+      finished_at: "2026-12-17T08:00:03Z",
+      duration_ms: 3015,
+      leg1: { bookmaker: "FortunaSK", ticket_id: "FT-5501" },
+      leg2: { bookmaker: "NikeSK", ticket_id: "NK-6602" },
+      step_count: 1,
+      latency_waterfall: liveWaterfall,
+    };
+    const auditDry = {
+      attempt_id: "att_r24_dry",
+      mode: "dry_run",
+      status: "DRY_RUN_COMPLETE",
+      match: "Košice – Nitra",
+      started_at: "2026-12-17T07:55:00Z",
+      finished_at: "2026-12-17T07:55:05Z",
+      duration_ms: 4900,
+      leg1: { bookmaker: "FortunaSK", ticket_id: null },
+      leg2: { bookmaker: "NikeSK", ticket_id: null },
+      step_count: 1,
+      latency_waterfall: dryRunWaterfall,
+    };
+    const auditLegacy = {
+      attempt_id: "att_r23_legacy",
+      mode: "live",
+      status: "HEDGED",
+      match: "Žilina – Ružomberok",
+      started_at: "2026-12-16T18:00:00Z",
+      finished_at: "2026-12-16T18:00:09Z",
+      duration_ms: 9120,
+      leg1: { bookmaker: "FortunaSK", ticket_id: "FT-4400" },
+      leg2: { bookmaker: "NikeSK", ticket_id: "NK-4401" },
+      step_count: 1,
+    };
+
+    const statusPayload = makeStatusPayload({
+      mode: "dry_run",
+      dry_run: true,
+      nike: { status: "logged_in", logged_in: true, balance_display: "310,00 €" },
+      warm_pool: {
+        desired_warm: true,
+        reason: "mode_dry_run",
+        state: "ready",
+        browsers: {
+          FortunaSK: { state: "ready", browser_mode: "warm", parked_url: "about:blank", rss_mib: 412.5, tab_count: 1 },
+          NikeSK: { state: "ready", browser_mode: "warm", parked_url: "about:blank", rss_mib: 398.2, tab_count: 1 },
+        },
+        total_rss_mib: 810.7,
+        updated_at: 1765958455.0,
+      },
+    });
+
+    const mockFetch = async (url) => {
+      if (url === "/api/pilot/status") return jsonResponse(200, statusPayload);
+      if (url.startsWith("/api/pilot/audits?")) {
+        return jsonResponse(200, { items: [auditLive, auditDry, auditLegacy] });
+      }
+      if (url === "/api/pilot/audits/att_r24_live") {
+        return jsonResponse(200, { attempt_id: "att_r24_live", summary: auditLive, timeline: [{ step_seq: 1, action: "submit_click", bookmaker: "FortunaSK", outcome: "ok" }] });
+      }
+      if (url === "/api/pilot/audits/att_r24_dry") {
+        return jsonResponse(200, { attempt_id: "att_r24_dry", summary: auditDry, timeline: [{ step_seq: 1, action: "dry_run_halt", bookmaker: "FortunaSK", outcome: "dry_run_halt" }] });
+      }
+      if (url === "/api/pilot/audits/att_r23_legacy") {
+        return jsonResponse(200, { attempt_id: "att_r23_legacy", summary: auditLegacy, timeline: [{ step_seq: 1, action: "submit_click", bookmaker: "FortunaSK", outcome: "ok" }] });
+      }
+      return jsonResponse(404, { error: "not_found" });
+    };
+
+    const root = dom.document.createElement("section");
+    const pilot = createPilotController({
+      getAuthKey: () => VALID_KEY,
+      fetchFn: mockFetch,
+      onChange: () => {
+        const sec = pilot.renderSection();
+        if (sec) { root.childNodes = []; root.appendChild(sec); }
+      },
+    });
+    await pilot.load({ includeAudits: true });
+
+    // Warm Pool status pill
+    const wpPill = root.find((e) => e.attrs["data-pilot-metric"] === "warm-pool");
+    assert.ok(wpPill, "Warm pool status pill must render");
+    assert.equal(wpPill.attrs["data-warm-pool-state"], "ready");
+    assert.equal(wpPill.attrs["data-warm-pool-tone"], "ok");
+    assert.match(wpPill.textContent, /Prehliadače:\s*Predhriate \(Fortuna \+ Niké\)/);
+    assert.match(wpPill.textContent, /~811 MB/);
+
+    // 1) Open LIVE warm attempt drawer
+    root.find((e) => e.attrs["data-pilot-audit-id"] === "att_r24_live").dispatch("click");
+    await new Promise((r) => setTimeout(r, 15));
+    const wfLiveEl = dom.body.find((e) => e.attrs["data-pilot-waterfall"] === "ready");
+    assert.ok(wfLiveEl);
+    assert.equal(wfLiveEl.attrs["data-waterfall-mode"], "live");
+    assert.equal(wfLiveEl.attrs["data-waterfall-browser-mode"], "warm");
+    assert.match(wfLiveEl.textContent, /Časový vodopád latencie/);
+    assert.match(wfLiveEl.textContent, /Predhriate \(warm\)/);
+    assert.match(wfLiveEl.textContent, /Peak CPU PSI 14,2 % · RAM 818 MB/);
+    assert.match(wfLiveEl.find((e) => e.attrs["data-waterfall-kpi"] === "detected-to-ready").textContent, /1,53 s \(1530 ms\)/);
+    assert.match(wfLiveEl.find((e) => e.attrs["data-waterfall-kpi"] === "oldest-odds-to-ready").textContent, /2,08 s \(2080 ms\)/);
+    assert.match(wfLiveEl.find((e) => e.attrs["data-waterfall-row"] === "leg1-odds").textContent, /550 ms/);
+    assert.match(wfLiveEl.find((e) => e.attrs["data-waterfall-row"] === "leg2-odds").textContent, /230 ms/);
+    assert.match(wfLiveEl.find((e) => e.attrs["data-waterfall-row"] === "dispatch").textContent, /6 ms/);
+    assert.match(wfLiveEl.find((e) => e.attrs["data-waterfall-leg"] === "FortunaSK").textContent, /1267 ms/);
+    assert.match(wfLiveEl.find((e) => e.attrs["data-waterfall-leg"] === "NikeSK").textContent, /1505 ms/);
+    assert.match(wfLiveEl.find((e) => e.attrs["data-waterfall-row"] === "barrier").textContent, /Synchronizačná bariéra/);
+    assert.match(wfLiveEl.find((e) => e.attrs["data-waterfall-submit"] === "leg1").textContent, /340 ms/);
+    assert.match(wfLiveEl.find((e) => e.attrs["data-waterfall-submit"] === "gap").textContent, /85 ms/);
+    assert.match(wfLiveEl.find((e) => e.attrs["data-waterfall-submit"] === "leg2").textContent, /405 ms/);
+
+    // 2) Open DRY-RUN cold_fallback attempt drawer
+    root.find((e) => e.attrs["data-pilot-audit-id"] === "att_r24_dry").dispatch("click");
+    await new Promise((r) => setTimeout(r, 15));
+    const wfDryEl = dom.body.find((e) => e.attrs["data-pilot-waterfall"] === "ready");
+    assert.ok(wfDryEl);
+    assert.equal(wfDryEl.attrs["data-waterfall-mode"], "dry_run");
+    assert.match(wfDryEl.textContent, /Studený štart \(cold_fallback\)/);
+    assert.match(wfDryEl.find((e) => e.attrs["data-waterfall-row"] === "submit").textContent, /Zastavené 1 mm pred Podať \(0 klikov\)/);
+
+    // 3) Open legacy pre-R24 attempt WITHOUT latency_waterfall -> graceful fallback
+    root.find((e) => e.attrs["data-pilot-audit-id"] === "att_r23_legacy").dispatch("click");
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(dom.body.find((e) => e.attrs["data-pilot-waterfall"] === "ready"), null);
+    const legacyFallback = dom.body.find((e) => e.attrs["data-pilot-waterfall"] === "unavailable");
+    assert.ok(legacyFallback, "Legacy attempt without latency_waterfall must render graceful fallback");
+    assert.ok(dom.body.find((e) => e.attrs["data-pilot-timeline"] === "true"), "Legacy timeline must still render cleanly");
+
+    assert.equal(dom.body.findAll((e) => e.tagName === "INPUT" && e.attrs.type === "password").length, 0);
     pilot.wipe();
   }));
 });

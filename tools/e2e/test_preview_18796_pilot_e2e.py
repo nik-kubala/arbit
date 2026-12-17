@@ -223,6 +223,65 @@ class MockPilotUpstream:
             "error_message": None,
             "step_count": 4,
             "screenshot_count": 7,
+            "latency_waterfall": {
+                "schema_version": "surebet.pilot.latency_waterfall.v1",
+                "mode": "live",
+                "browser_mode": "warm",
+                "leg1_bookmaker": "FortunaSK",
+                "leg2_bookmaker": "NikeSK",
+                "leg1_odds_observed_at": 1765958400.100,
+                "leg2_odds_observed_at": 1765958400.420,
+                "oldest_odds_at": 1765958400.100,
+                "arb_detected_at": 1765958400.650,
+                "leg1_age_at_detection_ms": 550,
+                "leg2_age_at_detection_ms": 230,
+                "pilot_dispatched_at": 1765958400.665,
+                "exec_broker_received_at": 1765958400.671,
+                "parallel_prep_started_at": 1765958400.675,
+                "barrier_passed_at": 1765958402.180,
+                "finished_at": 1765958403.015,
+                "legs": {
+                    "FortunaSK": {
+                        "browser_mode": "warm",
+                        "browser_ready_ms": 12,
+                        "open_match_started_at": 1765958400.687,
+                        "open_match_done_ms": 640,
+                        "check_login_ms": 45,
+                        "select_and_odds_ms": 390,
+                        "fill_stake_ms": 180,
+                        "ready_for_submit_at": 1765958401.942,
+                        "total_prep_ms": 1267,
+                        "outcome": "READY",
+                    },
+                    "NikeSK": {
+                        "browser_mode": "warm",
+                        "browser_ready_ms": 15,
+                        "open_match_started_at": 1765958400.690,
+                        "open_match_done_ms": 780,
+                        "check_login_ms": 52,
+                        "select_and_odds_ms": 448,
+                        "fill_stake_ms": 210,
+                        "ready_for_submit_at": 1765958402.180,
+                        "total_prep_ms": 1505,
+                        "outcome": "READY",
+                    },
+                },
+                "live_submit": {
+                    "leg1_submit_started_at": 1765958402.185,
+                    "leg1_confirmed_at": 1765958402.525,
+                    "leg1_submit_ms": 340,
+                    "leg2_submit_started_at": 1765958402.610,
+                    "leg2_confirmed_at": 1765958403.015,
+                    "leg2_submit_ms": 405,
+                    "leg1_to_leg2_gap_ms": 85,
+                },
+                "detected_to_ready_ms": 1530,
+                "oldest_odds_to_ready_ms": 2080,
+                "dispatch_to_broker_ms": 6,
+                "parallel_prep_wall_ms": 1505,
+                "peak_cpu_psi_avg10": 14.2,
+                "peak_mem_mib": 818.4,
+            },
         }
 
         att1_timeline = [
@@ -388,6 +447,57 @@ class MockPilotUpstream:
             "error_message": None,
             "step_count": 1,
             "screenshot_count": 2,
+            "latency_waterfall": {
+                "schema_version": "surebet.pilot.latency_waterfall.v1",
+                "mode": "dry_run",
+                "browser_mode": "mixed",
+                "leg1_bookmaker": "FortunaSK",
+                "leg2_bookmaker": "NikeSK",
+                "leg1_odds_observed_at": 1765954800.120,
+                "leg2_odds_observed_at": 1765954800.510,
+                "oldest_odds_at": 1765954800.120,
+                "arb_detected_at": 1765954800.700,
+                "leg1_age_at_detection_ms": 580,
+                "leg2_age_at_detection_ms": 190,
+                "pilot_dispatched_at": 1765954800.712,
+                "exec_broker_received_at": 1765954800.720,
+                "parallel_prep_started_at": 1765954800.724,
+                "barrier_passed_at": 1765954805.084,
+                "finished_at": 1765954805.240,
+                "legs": {
+                    "FortunaSK": {
+                        "browser_mode": "warm",
+                        "browser_ready_ms": 14,
+                        "open_match_started_at": 1765954800.738,
+                        "open_match_done_ms": 610,
+                        "check_login_ms": 40,
+                        "select_and_odds_ms": 360,
+                        "fill_stake_ms": 175,
+                        "ready_for_submit_at": 1765954801.923,
+                        "total_prep_ms": 1199,
+                        "outcome": "READY",
+                    },
+                    "NikeSK": {
+                        "browser_mode": "cold_fallback",
+                        "browser_ready_ms": 2680,
+                        "open_match_started_at": 1765954803.404,
+                        "open_match_done_ms": 880,
+                        "check_login_ms": 110,
+                        "select_and_odds_ms": 480,
+                        "fill_stake_ms": 210,
+                        "ready_for_submit_at": 1765954805.084,
+                        "total_prep_ms": 4360,
+                        "outcome": "READY",
+                    },
+                },
+                "live_submit": None,
+                "detected_to_ready_ms": 4384,
+                "oldest_odds_to_ready_ms": 4964,
+                "dispatch_to_broker_ms": 8,
+                "parallel_prep_wall_ms": 4360,
+                "peak_cpu_psi_avg10": 19.6,
+                "peak_mem_mib": 842.0,
+            },
         }
 
         att2_timeline = [
@@ -636,6 +746,7 @@ class MockPilotUpstream:
         active_hours_enabled: bool = True,
         active_hours_cutoff_local: str = "00:42",
         active_hours_in_window: bool = True,
+        warm_pool: dict[str, Any] | None = None,
         last_skip: dict[str, Any] | None = None,
         fortuna_extra: dict[str, Any] | None = None,
         nike_extra: dict[str, Any] | None = None,
@@ -660,6 +771,7 @@ class MockPilotUpstream:
             self.active_hours_enabled = active_hours_enabled
             self.active_hours_cutoff_local = active_hours_cutoff_local
             self.active_hours_in_window = active_hours_in_window
+            self.warm_pool = deepcopy(warm_pool) if warm_pool is not None else None
             self.last_skip = deepcopy(last_skip) if last_skip is not None else None
             self.keepalive_mode = keepalive_mode
             self.halted = halted
@@ -801,6 +913,69 @@ class MockPilotUpstream:
             mode = "off"
         return mode, blockers, vnc_bk
 
+    def _default_warm_pool_locked(self) -> dict[str, Any]:
+        if self.warm_pool is not None:
+            return deepcopy(self.warm_pool)
+        want_warm = (self.live_enabled or self.dry_run) and not self.halted and self.active_hours_in_window
+        reason = (
+            "pilot_halted" if self.halted
+            else "outside_active_hours" if (self.live_enabled or self.dry_run) and not self.active_hours_in_window
+            else "mode_live" if self.live_enabled
+            else "mode_dry_run" if self.dry_run
+            else "mode_off"
+        )
+        now_ts = time.time()
+        if want_warm:
+            return {
+                "desired_warm": True,
+                "reason": reason,
+                "state": "ready",
+                "browsers": {
+                    "FortunaSK": {
+                        "state": "ready",
+                        "browser_mode": "warm",
+                        "parked_url": "about:blank",
+                        "rss_mib": 412.5,
+                        "tab_count": 1,
+                        "warmed_at": now_ts - 120.0,
+                        "last_used_at": now_ts - 30.0,
+                        "last_error": None,
+                    },
+                    "NikeSK": {
+                        "state": "ready",
+                        "browser_mode": "warm",
+                        "parked_url": "about:blank",
+                        "rss_mib": 398.2,
+                        "tab_count": 1,
+                        "warmed_at": now_ts - 115.0,
+                        "last_used_at": now_ts - 30.0,
+                        "last_error": None,
+                    },
+                },
+                "total_rss_mib": 810.7,
+                "updated_at": now_ts,
+            }
+        return {
+            "desired_warm": False,
+            "reason": reason,
+            "state": "off",
+            "browsers": {
+                bk: {
+                    "state": "off",
+                    "browser_mode": "off",
+                    "parked_url": None,
+                    "rss_mib": None,
+                    "tab_count": 0,
+                    "warmed_at": None,
+                    "last_used_at": None,
+                    "last_error": None,
+                }
+                for bk in CANONICAL_PILOT_BOOKS
+            },
+            "total_rss_mib": None,
+            "updated_at": now_ts,
+        }
+
     def _status_view_locked(self) -> dict[str, Any]:
         mode, blockers, vnc_bk = self._compute_mode_and_blockers()
         return {
@@ -829,6 +1004,7 @@ class MockPilotUpstream:
                 "next_open_at": None if self.active_hours_in_window else float(int(time.time()) + 7200),
                 "window_label": f"08:00 – {self.active_hours_cutoff_local}",
             },
+            "warm_pool": self._default_warm_pool_locked(),
             "last_skip": deepcopy(self.last_skip),
             "recent_skips": [deepcopy(self.last_skip)] if self.last_skip is not None else [],
             "halted": self.halted,
@@ -2380,6 +2556,139 @@ class Preview18796PilotE2ETest(unittest.TestCase):
                     scroll_selector="#p-bt-pilot-section",
                 )
                 self._assert_clean_telemetry(rec)
+
+    # ------------------------------------------------------------------ 8. R24 Warm Pool Status Pill & Millisecond Latency Waterfall
+    def test_08_r24_warm_pool_pill_and_latency_waterfall_drawer(self) -> None:
+        for vp in ("desktop", "mobile"):
+            with self.subTest(viewport=vp):
+                # (a) Warm pool READY (Fortuna + Niké) + ~811 MB in DRY-RUN mode
+                self.stack.pilot.reset(
+                    fortuna_status="logged_in",
+                    nike_status="logged_in",
+                    dry_run=True,
+                )
+                rec = self._new_guarded_page(vp)
+                page = rec.page
+                self._unlock_bettracker(page)
+
+                pilot_sec = page.locator("#p-bt-pilot-section")
+                wp_pill = pilot_sec.locator('[data-pilot-metric="warm-pool"]')
+                expect(wp_pill).to_be_visible()
+                expect(wp_pill).to_have_attribute("data-warm-pool-state", "ready")
+                expect(wp_pill).to_have_attribute("data-warm-pool-tone", "ok")
+                expect(wp_pill).to_contain_text("Prehliadače:")
+                expect(wp_pill).to_contain_text("Predhriate (Fortuna + Niké)")
+                expect(wp_pill.locator('[data-warm-pool-ram="true"]')).to_have_text("~811 MB")
+                expect(pilot_sec.locator('input[type="password"]')).to_have_count(0)
+                self._assert_no_horizontal_overflow(page, f"pilot-r24-warm-ready-{vp}")
+
+                page.evaluate("() => document.querySelector('#p-bt-pilot-section').scrollIntoView({block:'start'})")
+                self._save_shot(
+                    page,
+                    f"{vp}-pilot-r24-warm-pool.png",
+                    brain_name=f"after-{vp}-pilot-warm.png",
+                    full_page=False,
+                )
+
+                # (b) Open LIVE warm attempt drawer -> full Latency Waterfall
+                pilot_sec.locator('button[data-pilot-audit-id="att_20261216_121000_fn01"]').click()
+                drawer = page.locator('[data-pilot-modal="audit-detail"]')
+                expect(drawer).to_be_visible()
+                wf = drawer.locator('[data-pilot-waterfall="ready"]')
+                expect(wf).to_be_visible()
+                expect(wf).to_have_attribute("data-waterfall-mode", "live")
+                expect(wf).to_have_attribute("data-waterfall-browser-mode", "warm")
+                expect(wf).to_contain_text("Časový vodopád latencie")
+                expect(wf.locator('[data-waterfall-badge="browser-mode"]')).to_have_text("Predhriate (warm)")
+                expect(wf.locator('[data-waterfall-badge="resources"]')).to_have_text("Peak CPU PSI 14,2 % · RAM 818 MB")
+                expect(wf.locator('[data-waterfall-kpi="detected-to-ready"]')).to_contain_text("1,53 s (1530 ms)")
+                expect(wf.locator('[data-waterfall-kpi="oldest-odds-to-ready"]')).to_contain_text("2,08 s (2080 ms)")
+                expect(wf.locator('[data-waterfall-row="leg1-odds"]')).to_contain_text("550 ms")
+                expect(wf.locator('[data-waterfall-row="leg2-odds"]')).to_contain_text("230 ms")
+                expect(wf.locator('[data-waterfall-row="dispatch"]')).to_contain_text("6 ms")
+                expect(wf.locator('[data-waterfall-leg="FortunaSK"]')).to_contain_text("1267 ms")
+                expect(wf.locator('[data-waterfall-leg="FortunaSK"]')).to_contain_text("640 ms")
+                expect(wf.locator('[data-waterfall-leg="NikeSK"]')).to_contain_text("1505 ms")
+                expect(wf.locator('[data-waterfall-leg="NikeSK"]')).to_contain_text("780 ms")
+                expect(wf.locator('[data-waterfall-row="barrier"]')).to_contain_text("Synchronizačná bariéra")
+                expect(wf.locator('[data-waterfall-submit="leg1"]')).to_contain_text("340 ms")
+                expect(wf.locator('[data-waterfall-submit="gap"]')).to_contain_text("85 ms")
+                expect(wf.locator('[data-waterfall-submit="leg2"]')).to_contain_text("405 ms")
+                self._assert_no_horizontal_overflow(page, f"pilot-r24-waterfall-live-{vp}")
+                self._save_shot(
+                    page,
+                    f"{vp}-pilot-r24-waterfall-live.png",
+                    brain_name=f"after-{vp}-waterfall-live.png",
+                    full_page=False,
+                    wait_modal_settled=True,
+                )
+                page.keyboard.press("Escape")
+                expect(drawer).to_have_count(0)
+
+                # (c) Open DRY-RUN mixed attempt drawer -> "Zastavené 1 mm pred Podať (0 klikov)"
+                pilot_sec.locator('button[data-pilot-audit-id="att_20261216_114500_fn02"]').click()
+                expect(drawer).to_be_visible()
+                wf_dry = drawer.locator('[data-pilot-waterfall="ready"]')
+                expect(wf_dry).to_be_visible()
+                expect(wf_dry).to_have_attribute("data-waterfall-mode", "dry_run")
+                expect(wf_dry).to_have_attribute("data-waterfall-browser-mode", "mixed")
+                expect(wf_dry.locator('[data-waterfall-badge="browser-mode"]')).to_have_text("Zmiešané")
+                expect(wf_dry.locator('[data-waterfall-row="submit"]')).to_contain_text("Zastavené 1 mm pred Podať (0 klikov)")
+                self._assert_no_horizontal_overflow(page, f"pilot-r24-waterfall-dryrun-{vp}")
+                if vp == "desktop":
+                    self._save_shot(
+                        page,
+                        "desktop-pilot-r24-waterfall-dryrun.png",
+                        brain_name="after-desktop-waterfall-dryrun.png",
+                        full_page=False,
+                        wait_modal_settled=True,
+                    )
+                page.keyboard.press("Escape")
+                expect(drawer).to_have_count(0)
+
+                # (d) Open legacy pre-R24 attempt WITHOUT latency_waterfall -> graceful fallback
+                pilot_sec.locator('button[data-pilot-audit-id="att_20261216_113000_fn03"]').click()
+                expect(drawer).to_be_visible()
+                expect(drawer.locator('[data-pilot-waterfall="ready"]')).to_have_count(0)
+                expect(drawer.locator('[data-pilot-waterfall="unavailable"]')).to_be_visible()
+                expect(drawer.locator('[data-pilot-timeline="true"] article[data-step-seq]')).to_have_count(1)
+                self._assert_no_horizontal_overflow(page, f"pilot-r24-waterfall-legacy-{vp}")
+                page.keyboard.press("Escape")
+                expect(drawer).to_have_count(0)
+                self._assert_clean_telemetry(rec)
+
+                # (e) Warm pool WARMING and DEGRADED states render accurately without overflow
+                for wp_state, wp_reason, exp_tone, exp_text in (
+                    ("warming", "mode_live", "warn", "Predhrievajú sa…"),
+                    ("degraded", "exec_broker_unavailable", "bad", "Studený štart / Degradované"),
+                    ("off", "mode_off", "muted", "Vypnuté"),
+                ):
+                    self.stack.pilot.reset(
+                        fortuna_status="logged_in",
+                        nike_status="logged_in",
+                        dry_run=(wp_state != "off"),
+                        warm_pool={
+                            "desired_warm": wp_state != "off",
+                            "reason": wp_reason,
+                            "state": wp_state,
+                            "browsers": {
+                                "FortunaSK": {"state": "error" if wp_state == "degraded" else wp_state, "browser_mode": "off", "parked_url": None, "rss_mib": None, "tab_count": 0, "warmed_at": None, "last_used_at": None, "last_error": "socket_closed" if wp_state == "degraded" else None},
+                                "NikeSK": {"state": "error" if wp_state == "degraded" else "off", "browser_mode": "off", "parked_url": None, "rss_mib": None, "tab_count": 0, "warmed_at": None, "last_used_at": None, "last_error": "socket_closed" if wp_state == "degraded" else None},
+                            },
+                            "total_rss_mib": None,
+                            "updated_at": time.time(),
+                        },
+                    )
+                    rec_st = self._new_guarded_page(vp)
+                    p_st = rec_st.page
+                    self._unlock_bettracker(p_st)
+                    pill = p_st.locator('#p-bt-pilot-section [data-pilot-metric="warm-pool"]')
+                    expect(pill).to_be_visible()
+                    expect(pill).to_have_attribute("data-warm-pool-state", wp_state)
+                    expect(pill).to_have_attribute("data-warm-pool-tone", exp_tone)
+                    expect(pill).to_contain_text(exp_text)
+                    self._assert_no_horizontal_overflow(p_st, f"pilot-r24-warm-{wp_state}-{vp}")
+                    self._assert_clean_telemetry(rec_st)
 
 
 if __name__ == "__main__":
