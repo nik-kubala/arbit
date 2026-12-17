@@ -2,7 +2,7 @@
 import unittest
 from decimal import Decimal
 from dataclasses import replace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from .base import AdapterPrepareStatus, AdapterSubmitStatus, AnomalyCode, SessionHealthStatus, StornoStatus
 from .driver import PlaywrightPageDriver
@@ -121,6 +121,136 @@ class NikeGuardTest(unittest.TestCase):
         self.assertNotEqual(self.adapter.cancel_leg_online('NK-2002', accepted_at=1000, now_ts=1030,
                             expected_stake_eur=5, tickets_url=URL).status, StornoStatus.DRY_RUN_HALT)
         self.assertEqual(self.page.evaluate('clicks'), [])
+
+    def test_pick_evidence_changes_before_assert_or_during_screenshot(self):
+        driver = self.adapter._driver
+        for stage in ('before_assert', 'screenshot'):
+            for change in ("box.dataset.selectionId='778'", "box.removeAttribute('data-selection-id')",
+                           "box.parentElement.title='Zápas | Bet ID: 999'",
+                           "box.querySelector('.bet-left').textContent='Slovan'"):
+                with self.subTest(stage=stage, change=change):
+                    read_odds = self.adapter._read_candidate_odds
+                    screenshot = driver.screenshot
+                    armed = False
+
+                    def mutate():
+                        self.page.evaluate("""() => {
+                            const box=document.querySelector('[data-atid="n1-bet-box"]');
+                            window.changed=true;
+                        """ + change + '}')
+
+                    def read(box):
+                        nonlocal armed
+                        price = read_odds(box)
+                        if stage == 'before_assert':
+                            mutate()
+                        else:
+                            armed = True
+                        return price
+
+                    def shot(*args, **kwargs):
+                        nonlocal armed
+                        if armed:
+                            armed = False
+                            mutate()
+                        return screenshot(*args, **kwargs)
+
+                    with (patch.object(self.adapter, '_read_candidate_odds', read),
+                          patch.object(driver, 'screenshot', shot),
+                          patch.object(self.adapter, '_prepare_click_target',
+                                       wraps=self.adapter._prepare_click_target) as check):
+                        result = self.prepare()
+                    self.assertEqual(check.call_count, int(stage == 'screenshot'))
+                    self.assertTrue(self.page.evaluate('window.changed'))
+                    self.assertFalse(result.ready)
+                    self.assertEqual(self.page.evaluate('clicks'), [])
+
+    def test_pick_requires_both_request_ids_and_unambiguous_market(self):
+        for market_id, selection_id in ((None, '777'), ('555', None), ('555', '7-777'), ('', '777')):
+            with self.subTest(market_id=market_id, selection_id=selection_id):
+                self.document(HEADER + ROW + SLIP)
+                result = self.adapter.prepare_leg(URL, 'Zápas', 'Trnava', 5, '1.90',
+                                                  market_id=market_id, selection_id=selection_id)
+                self.assertFalse(result.ready)
+                self.assertEqual(self.page.evaluate('clicks'), [])
+        for rows in (ROW.replace('Zápas |', 'Bet ID: 999 |'),
+                     ROW.replace('data-selection-id=', 'data-id="778" data-selection-id=')):
+            self.assertFalse(self.prepare(rows=rows).ready)
+            self.assertEqual(self.page.evaluate('clicks'), [])
+
+    def test_compact_leg_labels_require_both_full_participants_and_tip(self):
+        for event, label, valid in (('SlovanvsTrnava', 'ZápasTrnava', True),
+                                    ('SlovanvsTrnava', 'InýTrnava', False),
+                                    ('SlovanvsTrnava B', 'ZápasTrnava', False),
+                                    ('TrnavavsSlovan', 'ZápasTrnava', False)):
+            with self.subTest(event=event, label=label):
+                slip = SLIP.replace('Slovan vs Trnava', event).replace('>Trnava<', f'>{label}<')
+                self.document(HEADER + ROW + slip)
+                result = self.adapter.prepare_leg(URL, 'Zápas', 'Trnava', 5, '1.90', market_id='555',
+                                                  selection_id='777', event_name='Slovan – Trnava')
+                self.assertEqual(result.ready, valid, result.reason)
+                if not valid:
+                    self.assertEqual(self.page.locator('input').input_value(), '')
+
+    def test_total_without_tip_attribute_requires_full_market_and_line(self):
+        market = 'Slovan - Trnava Počet gólov'
+        tip = 'menej ako 2.5'
+        row = ROW.replace(' data-selection-id="777"', '').replace('Trnava', tip).replace('Zápas', market)
+        for label, valid in (('Počet gólov v zápase' + tip, True),
+                             ('Počet gólov 1.polčas' + tip, False),
+                             ('Počet gólov v zápase' + 'menej ako 3.5', False)):
+            with self.subTest(label=label):
+                self.document(HEADER + row + SLIP.replace('>Trnava<', f'>{label}<'))
+                result = self.adapter.prepare_leg(URL, market, tip, 5, '1.90', market_id='555',
+                                                  selection_id='777', event_name='Slovan – Trnava')
+                self.assertEqual(result.ready, valid, result.reason)
+                if not valid:
+                    self.assertEqual(self.page.locator('input').input_value(), '')
+
+    def test_conflicting_event_ids_before_stake(self):
+        result = self.prepare(rows=ROW.replace('<a ', '<a data-event-id="101" '),
+                              after_pick="document.querySelector('[data-atid=ts-pick-view]').dataset.eventId='102';")
+        self.assertFalse(result.ready)
+        self.assertEqual(self.page.locator('input').input_value(), '')
+
+    def test_wrong_or_missing_native_leg_before_stake(self):
+        for change in ("leg.id='te-pick-simple-999-777'", "leg.id='te-pick-simple-555-1777'",
+                       "leg.id='te-pick-simple-555-777-extra'", "leg.id='wrong-555-777'",
+                       "leg.removeAttribute('id');leg.dataset.selectionId='777'",
+                       "leg.dataset.marketId='999'", "leg.dataset.selectionId='778'",
+                       "leg.lastElementChild.dataset.selectionId='778'",
+                       "leg.lastElementChild.dataset.marketId='999'"):
+            with self.subTest(change=change):
+                result = self.prepare(after_pick='const leg=document.querySelector("[data-atid=ts-pick-view]");' + change)
+                self.assertFalse(result.ready)
+                self.assertEqual(self.page.locator('input').input_value(), '')
+
+    def test_same_price_single_leg_identity_after_each_fill(self):
+        for recheck in (False, True):
+            for change in ("leg.id='te-pick-simple-555-778'", "leg.id='te-pick-simple-999-777'",
+                           "leg.removeAttribute('id')", "leg.dataset.selectionId='778'",
+                           "leg.dataset.marketId='999'", "leg.children[1].textContent='Slovan'",
+                           "leg.children[0].textContent='Iný vs Trnava'", ""):
+                with self.subTest(recheck=recheck, change=change):
+                    install = """document.querySelector('input').addEventListener('input', () => {
+                        const leg=document.querySelector('[data-atid="ts-pick-view"]');
+                        window.changed=true;
+                    """ + change + '}, {once:true});'
+                    if recheck:
+                        prepared = self.prepare()
+                        self.assertTrue(prepared.ready, prepared.reason)
+                        self.page.evaluate(install)
+                        result = self.adapter.recheck_prepared_leg(prepared, new_stake_eur=6)
+                    else:
+                        result = self.prepare(after_pick=install)
+                    self.assertTrue(self.page.evaluate('window.changed'))
+                    self.assertEqual(self.page.locator('[data-atid="ts-pick-view"]').count(), 1)
+                    self.assertEqual(self.page.locator('[data-atid="ts-pick-odd"]').inner_text(), '1.95')
+                    self.assertEqual(self.page.locator('output').inner_text(), '11.70 €' if recheck else '9.75 €')
+                    self.assertEqual(result.ready, not change, result.reason)
+                    if not change:
+                        self.assertEqual((result.market_id, result.selection_id), ('555', '777'))
+                    self.assertEqual(self.page.evaluate('clicks'), ['Trnava 1.95'])
 
     def test_non_owned_boxes_and_blank_id(self):
         for attrs in ('data-game-state="LIVE" title="Iný | Bet ID: 999"', 'data-game-state="PREMATCH"',

@@ -314,6 +314,7 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
         return xy, None
 
     _opening_match = False
+    _pick_evidence = None
 
     def prepare_leg(self, *args, **kwargs):
         self._opening_match = True
@@ -321,6 +322,7 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
             return super().prepare_leg(*args, **kwargs)
         finally:
             self._opening_match = False
+            self._pick_evidence = None
 
     def check_session_health(self, **kwargs):
         health = super().check_session_health(**kwargs)
@@ -476,28 +478,23 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
         market_id: Optional[str] = None,
         event_name: Optional[str] = None,
     ) -> tuple[Optional[str], list[BrowserElement]]:
-        del event_name
-        if selection_id is not None and not selection_id.strip():
+        if not all(isinstance(value, str) and re.fullmatch(r"[0-9]+", value)
+                   for value in (market_id, selection_id)):
             return None, []
         target_mkt, target_sel = _norm_ci(market), _norm_ci(selection)
+        if not target_mkt or not target_sel:
+            return None, []
         row_selector = _PREMATCH
-        if market_id and isinstance(self._driver, (PlaywrightPageDriver, ActiveCdpPageDriver)):
-            if not re.fullmatch(r"[0-9]+", market_id):
-                return None, []
+        if isinstance(self._driver, (PlaywrightPageDriver, ActiveCdpPageDriver)):
             # Filter in Chromium, not one CDP round trip per attribute of every market.
             row_selector += f'[title$="Bet ID: {market_id}"]'
         matched: list[BrowserElement] = []
         seen_nodes: set[Any] = set()
         for row in self._driver.query_all(row_selector):
             title = _norm_text(row.get_attribute("title"))
-            if market_id:
-                if title.rsplit("|", 1)[-1].strip() != f"Bet ID: {market_id}":
-                    continue
-            elif not target_mkt or not (
-                _norm_ci(title).startswith(f"{target_mkt} | ")
-                or _norm_ci(row.get_attribute("data-market") or row.get_attribute("data-market-name")) == target_mkt
-                or _norm_ci(_first_element_text(row, self._selectors.market_heading_subselectors)) == target_mkt
-            ):
+            parts = title.split("|")
+            if (title.casefold().count("bet id:") != 1 or parts[-1].strip() != f"Bet ID: {market_id}"
+                    or (len(parts) > 1 and _norm_ci(parts[0]) != target_mkt)):
                 continue
             if not row.is_visible():
                 continue
@@ -510,34 +507,69 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
                     continue
                 if not box.is_visible():
                     continue
-                sid = box.get_attribute("data-selection-id") or box.get_attribute("data-id")
-                if selection_id and sid and sid.strip() != selection_id.strip():
+                ids = box.get_attribute("data-selection-id"), box.get_attribute("data-id")
+                if any(value is not None and value != selection_id for value in ids):
                     continue
-                label = _first_element_text(box, self._selectors.selection_label_subselectors)
-                if label:
-                    if _norm_ci(label) != target_sel:
-                        continue
-                elif not (selection_id and sid):
+                if _norm_ci(_first_element_text(box, self._selectors.selection_label_subselectors)) != target_sel:
                     continue
                 if not _is_unsafe_control(box):
+                    self._pick_evidence = box, row, title, ids
                     matched.append(box)
                     if key is not None:
                         seen_nodes.add(key)
         return row_selector, matched
 
+    def _pick_matches_request(self, el, *, market, selection, market_id, selection_id, event_name):
+        if not self._pick_evidence or not super()._pick_matches_request(
+            el, market=market, selection=selection, market_id=market_id,
+            selection_id=selection_id, event_name=event_name,
+        ):
+            return False
+        box, row, title, ids = self._pick_evidence
+        # Some native boxes have no tip attribute. An ID that was present must not vanish.
+        return (el is box and row.get_attribute("data-game-state") == "PREMATCH"
+                and _norm_text(row.get_attribute("title")) == title
+                and (box.get_attribute("data-selection-id"), box.get_attribute("data-id")) == ids
+                and _norm_ci(_first_element_text(box, self._selectors.selection_label_subselectors))
+                == _norm_ci(selection))
+
+    def _leg_labels_match(self, leg_info, *, market, selection, event_name):
+        event, label = _norm_ci(leg_info["match_text"]), _norm_ci(leg_info["selection_text"])
+        header, tip = _norm_ci(market), _norm_ci(selection)
+        if not event or not label or not header or not tip:
+            return False
+        headers = [header]
+        if event_name:
+            requested = _norm_ci(event_name)
+            teams = re.split(r" (?:-|–|—|vs\.?) ", requested)
+            if len(teams) == 2 and all(teams):
+                home, away = teams
+                if event not in {home + sep + away for sep in (" - ", " – ", " — ", " vs ", " vs. ", "vs")}:
+                    return False
+                if header == f"{home} - {away} počet gólov":
+                    headers.append("počet gólov v zápase")
+            elif event != requested:
+                return False
+        return label == tip or any(label in (h + tip, h + " " + tip) for h in headers)
+
     def _read_betslip_leg_info(self, leg_el: BrowserElement) -> dict[str, Any]:
         info = super()._read_betslip_leg_info(leg_el)
-        lines = [ln.strip() for ln in leg_el.inner_text().splitlines() if ln.strip()]
+        lines = [ln.strip() for ln in info["raw_text"].splitlines() if ln.strip()]
         if info["live_odds"] is None and lines:
             info["live_odds"] = _extract_odds_from_text("\n".join(lines))
         if not info["match_text"] and lines:
             info["match_text"] = lines[0]
         if not info["selection_text"] and len(lines) >= 2:
             info["selection_text"] = lines[1]
-        if not info["selection_id"]:
-            raw_id = leg_el.get_attribute("id") or ""
-            if raw_id.startswith("te-pick-simple-"):
-                info["selection_id"] = raw_id
+        native = re.fullmatch(r"te-pick-simple-([0-9]+)-([0-9]+)", leg_el.get_attribute("id") or "")
+        if not native:
+            info["suspended"] = True
+            return info
+        bet, tip = native.groups()
+        if (info["selection_id"] not in (None, tip) or info.get("market_id") not in (None, bet)
+                or info.get("identity_conflict")):
+            info["suspended"] = True
+        info.update(market_id=bet, selection_id=tip)
         return info
 
     def _read_candidate_odds(self, el: BrowserElement) -> Optional[Any]:
