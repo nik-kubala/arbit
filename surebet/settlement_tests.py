@@ -568,6 +568,7 @@ def test_settlement_tiers_promoted_real_fixtures_and_negative_ledger() -> None:
             "fixture": fx.id, "market_id": m.id, "selection_id": s.id,
             "event_name": fx.name, "market_name": m.name, "selection_name": s.name,
             "type_id": m.type_id, "outcome": s.role,
+            "tipsport_total_pair": m.extra.get("tipsport_total_pair"),
             "semantics": asdict(m.semantics) if m.semantics else None,
         }
 
@@ -679,6 +680,79 @@ def test_settlement_tiers_promoted_real_fixtures_and_negative_ledger() -> None:
                     market_id="610:total=2.5", selection_id="228", outcome="under", market_name="Total",
                     selection_name="Bude menej gólov ako ponuknutý limit")
     assert_pair("soccer", "totals_2.5", t_over, mb_under, want_postp="different")
+
+    # R24: priame výbery 0.5..6.5 (aj suspendovaný trh je dôkazom významu, nie ponuky).
+    tp = tp_fxs[0]
+    totals = {m.semantics.line: m for m in tp.markets if m.type_id == "ASIAN_TOTAL-1/1" and m.semantics}
+    assert set(totals) == {x + 0.5 for x in range(7)}
+    for line, market in totals.items():
+        under, over = sorted((leg_of("TipsportSK", tp, market, s) for s in market.selections),
+                             key=lambda leg: leg["outcome"] == "over")
+        peer = dict(t_over, semantics=dict(sem_tot, line=line), selection_name=f"Nad ({line})")
+        assert_pair("soccer", f"totals_{line}", under, peer, want_postp="different")
+        if line == 2.5:
+            tp_under, tp_over = under, over
+    for peer, postponement in (
+        (dict(t_over, bookmaker="FortunaSK", family="Fortuna", type_id="ufo:mtyp:00-0u",
+              market_name="Počet gólov 2.5", selection_name="Viac ako 2.5"), "different"),
+        (dict(t_over, bookmaker="NikeSK", family="Nike", type_id="3675",
+              market_name="Alpha - Beta Počet gólov", selection_name="viac ako 2.5"), "different"),
+        (dict(t_over, bookmaker="Synottip", family="Synottip"), "unverified"),
+        (mb_under, "unverified"),
+    ):
+        assert_pair("soccer", "totals_2.5", tp_over if peer is mb_under else tp_under, peer,
+                    want_postp=postponement)
+    legacy = tp_under.copy()
+    legacy.pop("tipsport_total_pair")
+    assert st.settlement_tiers("soccer", "totals_2.5", [legacy, t_over])["completed"] == "unverified"
+    for field, variants in {
+        "tipsport_total_pair": [None, False, 1, "true", {}],
+        "type_id": ["ASIAN_TOTAL_15", "ASIAN_TOTAL_25", "ASIAN_TOTAL_35", "ASIAN_TOTAL-1/2",
+                    "ASIAN_TOTAL-2/2", "ASIAN_TOTAL-1/0", "TOTAL_PARTICIPANT-1/1", "ASIAN_HANDICAP_2W_HOME-1/1"],
+        "market_name": ["Počet gólov v zápase vrátane predĺženia"],
+        "selection_name": ["Menej ako 2.50", "menej ako 2.5", "Menej  ako 2.5", "Viac ako 2.5"],
+        "source": ["prematch", "live"],
+    }.items():
+        for value in variants:
+            assert st._proof("soccer", {**tp_under, field: value}) is None, (field, value)
+    for line in (-0.5, 1.0, 2.0, 2.75, 3.25):
+        assert st._proof("soccer", dict(tp_under, semantics=dict(sem_tot, line=line),
+                                        selection_name=f"Menej ako {line}")) is None
+    for sport in ("icehockey", "handball", "tennis"):
+        assert st._proof(sport, tp_under) is None
+    f35 = dict(t_over, bookmaker="FortunaSK", family="Fortuna", type_id="ufo:mtyp:00-0u",
+               market_name="Počet gólov 3.5", selection_name="Viac ako 3.5", semantics=dict(sem_tot, line=3.5))
+    unknown = dict(t_over, bookmaker="Stake", family="Stake", type_id="?")
+    assert st.settlement_tiers("soccer", "totals_2.5", [tp_under, f35, unknown])["completed"] == "incompatible"
+    interval = dict(t_over, semantics=dict(sem_tot, family="range", way=1, line=None),
+                    type_id="32", market_name="Rozpätie gólov", selection_name="0-2", outcome="0:2")
+    assert_pair("soccer", "range=0:2~totals_2.5=over", interval, tp_over, want_postp="different")
+    half = dict(interval, bookmaker="FortunaSK", family="Fortuna", type_id="ufo:mtyp:00-29",
+                market_name="1.poločas: multigóly", semantics=dict(interval["semantics"], period="half1"))
+    assert st.settlement_tiers("soccer", "1h_range=0:2~totals_2.5=over", [half, tp_over])["completed"] == "incompatible"
+
+    # R24 Niké: presné názvy a roly z oboch natívnych tabuliek, iba úplné osi.
+    nike_ranges = {}
+    for fx in nike_fxs:
+        for m in fx.markets:
+            if m.type_id in ("3727", "3728") and fx.sport == "soccer":
+                nike_ranges[m.type_id] = {s.name: leg_of("NikeSK", fx, m, s) for s in m.selections}
+    for typ, names, line in (("3727", ("0-1", "2-3", "4-6", "7+"), 1.5),
+                             ("3728", ("0", "1", "2", "3", "4", "5", "6+"), 0.5)):
+        bucket = nike_ranges[typ]
+        assert set(bucket) == set(names)
+        low = bucket[names[0]]
+        peer = dict(t_over, semantics=dict(sem_tot, line=line), selection_name=f"Nad ({line})")
+        axis = f"range={low['outcome']}~totals_{line}=over"
+        assert_pair("soccer", axis, low, peer, want_postp="different")
+        assert st.settlement_tiers("soccer", "range", [low, interval])["completed"] == "unverified"
+        assert st.settlement_tiers("soccer", f"range={low['outcome']}~totals_2.5=over",
+                                   [low, t_over])["completed"] == "unverified"
+        assert st.settlement_tiers("soccer", axis, [low, half])["completed"] == "incompatible"
+        for bad in (dict(low, market_name=low["market_name"] + " 1. polčas"),
+                    dict(low, selection_name="0-2", outcome="0:2"), dict(low, outcome="1:2"),
+                    dict(low, type_id="3727" if typ == "3728" else "3728")):
+            assert st._proof("soccer", bad) is None
 
     # 3. Icehockey 60-min regulation (h2h_regtime, rt_totals, rt_ah, p1_btts)
     sem_ih_w = dict(family="winner", way=3, period="match", scope="regulation", unit=None, line=None, side=None, parts=())
@@ -1284,7 +1358,51 @@ def test_settlement_tiers_r19_eh_combos_cross_and_bball_ah() -> None:
                                                        mid=m.id, sid=s.id, fx=fx.id, ev=fx.name)) is not None
 
 
+def test_tipsport_total_mixed_versions():
+    """Starý wire nemá doklad, starý _record ho neodovzdáva. Ani jedna zmes nesmie stačiť."""
+    from dataclasses import replace
+    from datetime import datetime, timezone
+    from .bookmakers.tipsport.tests_cdp_source import CAPTURE_AT, CaptureSource, _soccer_detail
+    from .ingestion.contract import Market, Selection, from_json, to_json
+    from .inspector.arb import ArbSearch
+    from .models import Event, Leg, Quote, Surebet
+    from .settlement_tiers import settlement_tiers
+
+    now = CAPTURE_AT
+    src = CaptureSource(clock=lambda: now)
+    assert src.accept(_soccer_detail(now)) is None
+    batch, = src.collect()
+    fx, = from_json(to_json(batch)).fixtures
+    market = next(m for m in fx.markets if m.id == "2296183812")
+    under = next(s for s in market.selections if s.role == "under")
+    other = Market("25", "Celkový počet gólov", (Selection("4", "Nad (2.5)", 1.45, role="over"),
+                                               Selection("3", "Pod (2.5)", 2.8, role="under")),
+                   type_id="25", semantics=market.semantics)
+    fixtures = {"Tipos": replace(fx, id="321", markets=(other,)), "TipsportSK": fx}
+
+    class Offline:
+        def current_fixture(self, book, source, fid, at, market_id):
+            return fixtures[book], None
+
+    arb = ArbSearch(Offline(), clock=lambda: now)
+    event = Event("e", "soccer", fx.competition, fx.home, fx.away, datetime.fromtimestamp(fx.start, timezone.utc))
+    legs = []
+    for book, source, m, sel in (("TipsportSK", "prematch-cdp", market, under), ("Tipos", "prematch", other, other.selections[0])):
+        q = Quote(book, sel.price, updated=now, ref=fixtures[book].id, trace=f"{source}|{m.id}|{sel.id}")
+        legs.append(Leg(sel.role, book, q.price, 10.0, updated=now, quote=q))
+    sb = Surebet(event, "totals_2.5", 1.0, 20.0, legs)
+    for extra, expected in ((market.extra, "verified"), ({}, "unverified"),
+                            ({"tipsport_total_pair": 1}, "unverified"), ({"tipsport_total_pair": "true"}, "unverified")):
+        fixtures["TipsportSK"] = replace(fx, markets=(replace(market, extra=extra),))
+        row = arb._record(sb, False, 30, now, {"TipsportSK": "Tipsport", "Tipos": "Tipos"}, {}, False)
+        assert row["settlement_tiers"] == {"completed": expected, "postponement": "different"}, row
+        assert row["settlement"] == "unverified" and row["verified_at"] is None
+        row["legs"][0].pop("tipsport_total_pair", None)
+        assert settlement_tiers("soccer", sb.market, row["legs"])["completed"] == "unverified"
+
+
 def run() -> None:
+    test_tipsport_total_mixed_versions()
     test_profiles_cite_evidence()
     test_derived_table_deterministic()
     test_derivation_rules()

@@ -125,6 +125,35 @@ Audit mechanizmov z `assets/surebettester/src/arb.js` oproti našej architektúr
 
 ## 3. Merania pred/po (identické vstupy a adversariálny korpus)
 
+### R24 – XLSX: návrhy z pending bez importu (17. 12. 2026)
+
+Uložená Review Queue: `pending/deferred` identita 1 760/484, klasifikácia 138/573,
+anomálie 183/237. PROX potvrdil v troch pároch futbalu **rovnakú neprázdnu**
+kotvu `prematch` (`FortunaSK:sportradar` ↔ `NikeSK:nike-betradar`) a rozdiel
+štartov 0 s. Ide o výber, nie odhad úspešnosti celej fronty. Desať výskytov
+`diagnostic_identity` s účasťou oboch kníh nepreukazuje, že chybu spôsobili
+práve tieto knihy. Opakované názvy dvojíc NBA bez súťaže a času nestačia.
+
+| 19. 12. CET | Súťaž F ↔ N | FortunaSK doma – vonku | NikeSK doma – vonku | Kontrola programu |
+|---|---|---|---|---|
+| 17:00 | 1. Izrael ↔ Izrael I. liga | Mac.Petah Tikva – Bnei Sakhnin | Maccabi Petah Tikva – Bnei Sakhnin | [Flashscore](https://www.flashscore.com/match/football/maccabi-petah-tikva-tzLcThTm/sakhnin-jHv2BXr7) |
+| 17:00 | 1. Izrael ↔ Izrael I. liga | Ironi Tiberias – Kir.Shmona | Ironi Tiberias – Ironi Kiryat Shmona | [Flashscore](https://www.flashscore.com/match/football/ironi-tiberias-EsnkB6qC/shmona-QN0gwBSC) |
+| 16:30 | 3. Nemecko ↔ Nemecko III. liga | Meppen – Ingolstadt | SV Meppen – FC Ingolstadt | [DFB](https://datencenter.dfb.de/en/data-center/3-liga/2026-2027/18-matchday/2424053) |
+
+`matching_tests.PendingSoccerAliases` porovnáva rovnaké hlavičky s prázdnym
+registrom a s dočasnými presnými väzbami odlišných mien (`exact_name`, oba
+zdroje, iba v pamäti do výkopu). Test zachováva rovnosť SR, nie skutočné ID.
+Pri `anchor_bridge=False` ide o 0/3 → 3/3 znovu overiteľných skupín v pôvodnom
+poradí. Nie sú to publikované arbitráže ani dôkaz zhodného vyhodnotenia stávok.
+
+**Návrh len na kontrolu konkrétnych zápasov.** Súťaž nie je súčasťou kľúča
+`verified_binding`. Žiadne trvalé ani globálne aliasy. Pred akýmkoľvek použitím
+treba overiť kolízie (najmä ženy a rezervy Meppenu/Ingolstadtu), aktuálny SR,
+obe strany, ligu, čas, revokácie a nezávislé zdroje s ľudským potvrdením.
+Len po schválení kontrolovať cez `identity_registry_cli import --dry-run`,
+bez `replace`/`revive`, nie cez XLSX apply. `Kir.Shmona` má nezávislú kontrolu
+zhody tímov v PilotGate; tento replay ju neobchádza ani neposudzuje.
+
 Všetky merania nižšie sú **lokálne offline merania** nad identickými zachytenými vstupmi z fázy 0 (3 prematch stávkovky: FortunaSK 2 368 / NikeSK 1 701 / Synottip 2 884 surových zápasov = **5 534 exportovaných prematch eventov** z 2026-12-04 v `/tmp/match-eval/snapshots/`). Historické produkčné pozorovania z `proxmox2` sú explicitne označené.
 
 ### 3.1 Identický živý vstup 2026-12-04 (5 534 exportovaných prematch eventov)

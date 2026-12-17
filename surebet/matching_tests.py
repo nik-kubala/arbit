@@ -799,6 +799,63 @@ class Tier2CacheIdentity(unittest.TestCase):
         st.close()
 
 
+class PendingSoccerAliases(unittest.TestCase):
+    def test_exact_aliases_need_corroboration(self):
+        """R24: anonymizovaný replay pending, nie import ani všeobecný slovník klubov."""
+        from dataclasses import replace
+        from . import identity, matcher
+        from .match_store import EvidenceRecord, EvidenceSnapshot
+
+        for time, f_league, n_league, f_teams, n_teams in (
+            ("17:00", "1. Izrael", "Izrael I. liga",
+             ("Mac.Petah Tikva", "Bnei Sakhnin"), ("Maccabi Petah Tikva", "Bnei Sakhnin")),
+            ("17:00", "1. Izrael", "Izrael I. liga",
+             ("Ironi Tiberias", "Kir.Shmona"), ("Ironi Tiberias", "Ironi Kiryat Shmona")),
+            ("16:30", "3. Nemecko", "Nemecko III. liga",
+             ("Meppen", "Ingolstadt"), ("SV Meppen", "FC Ingolstadt")),
+        ):
+            with self.subTest(teams=f_teams):
+                start = datetime.fromisoformat(f"2026-12-19T{time}:00+01:00")
+                a = Event("FortunaSK:a", "soccer", f_league, *f_teams, start, start_real=True,
+                          identity_source=("FortunaSK", "prematch"), refs={"sportradar": "9001"})
+                b = Event("NikeSK:b", "soccer", n_league, *n_teams, start, start_real=True,
+                          identity_source=("NikeSK", "prematch"), refs={"nike-betradar": "9001"})
+                now = start.timestamp() - 3600
+                bindings = tuple(
+                    EvidenceRecord("participant", book, "prematch", "soccer", identity.exact_name(label),
+                                   identity.exact_name(n), 1., "synthetic", "test", now - 1,
+                                   start.timestamp(), None, True)
+                    for f, n in zip(f_teams, n_teams) if f != n
+                    for book, label in (("FortunaSK", f), ("NikeSK", n))
+                )
+
+                def groups(*peers, records=bindings, denied=frozenset()):
+                    snapshot = EvidenceSnapshot(now, True, records, denied)
+                    result = matcher.resolve_verified([[a], list(peers)], evidence=snapshot, anchor_bridge=False)
+                    return [e for e in result.confirmed if len(e.members) > 1]
+
+                self.assertFalse(groups(b, records=()))
+                self.assertFalse(groups(b, records=bindings[:-1]))
+                group, = groups(b)
+                self.assertEqual(group.orient, {a.id: "same", b.id: "same"})
+                snapshot = EvidenceSnapshot(now, True, bindings, frozenset())
+                self.assertTrue(matcher.verify_event_group(group, snapshot))
+                self.assertTrue(matcher.cohort_compatible(group, snapshot, [a, b]))
+                self.assertFalse(groups(b, denied=frozenset({f"{a.id}|{b.id}"})))
+                self.assertFalse(groups(b, replace(b, id="NikeSK:c")))
+                for change in (
+                    dict(refs={}), dict(refs={"nike-betradar": "9002"}),
+                    dict(away="Iný súper"), dict(home="Iný klub"),
+                    dict(start=start + timedelta(seconds=1)),
+                    dict(home=b.away, away=b.home, start=start + timedelta(days=1)),
+                    dict(league=n_league + " Women"), dict(league=n_league + " U19/U21"),
+                    dict(sport="esports"), dict(home=b.home + " SRL"),
+                ):
+                    self.assertFalse(groups(replace(b, **change)), change)
+                for marker in ("U19", "U21", "B", "II", "Reserves", "Ž", "(W)", "1", "(Holis)"):
+                    self.assertFalse(groups(replace(b, away=f"{b.away} {marker}")), marker)
+
+
 def run():
     """Spustí celú sadu; známe budúce prípady vypíše, ale nezlyhá (WP0.1)."""
     loader = unittest.TestLoader()

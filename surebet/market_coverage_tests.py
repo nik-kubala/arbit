@@ -253,6 +253,16 @@ def test_axis_count_cover() -> None:
     _guaranteed(found[0], TOTAL_STATES)
 
 
+def test_nike_tipsport_goal_axis() -> None:
+    for role, line in (("0:1", 1.5), ("0:0", 0.5)):
+        low = ("range", role, "NikeSK", 2.1)
+        high = (f"totals_{line}", "over", "TipsportSK", 2.1)
+        sb, = _scan("soccer", [low, high])
+        _guaranteed(sb, TOTAL_STATES)
+        assert not _scan("soccer", [low, ("totals_2.5", "over", "TipsportSK", 2.1)])
+        assert not _scan("soccer", [("1h_range", role, "NikeSK", 2.1), high])
+
+
 def test_axis_margin_cover() -> None:
     """Hokej, riadny čas: X2 + domáci o 1 + AH −1.5 domácich – každý rozdiel skóre má celú výhru."""
     quotes = [("dc", "X2", "BookA", 2.6), ("rt_margin", "1:1", "BookB", 4.6), ("rt_ah_-1.5", "home", "BookB", 3.9)]
@@ -507,6 +517,7 @@ def run() -> None:
     test_random_ladders_never_false()
     test_classify_line_pair()
     test_axis_count_cover()
+    test_nike_tipsport_goal_axis()
     test_axis_margin_cover()
     test_axis_false_positives()
     test_axis_random_never_false()

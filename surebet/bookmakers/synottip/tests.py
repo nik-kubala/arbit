@@ -1247,6 +1247,14 @@ def test_r19_two_tier_expansion_and_settlement_tiers_unverified():
     ):
         got_keys = {k for _n, k, _s, _p in eng.get(tid, [])}
         assert want_key in got_keys, (tid, want_key, got_keys)
+    for tid, key, wrong in (("30", "home_range", "LASK Linz"), ("31", "away_range", "Bodo Glimt")):
+        m, = (m for m in pre.markets if m.type_id == tid)
+        assert {k for _, k, _, _ in eng.get(tid, [])} == {key}
+        assert {s.name: s.role for s in m.selections} == {"0": "0:0", "1": "1:1", "2": "2:2", "3+": "3:"}
+        tips = odds(("a", "0"), ("b", "1"), ("c", "2"), ("d", "3+"))
+        for name, selections in ((wrong + " presný počet gólov", tips), (m.name, tips[:-1]),
+                                 (m.name, tips + odds(("e", "4+")))):
+            assert mapping.classify("Futbal", tid, name, selections, "Bodo Glimt", "LASK Linz")[0] is None
     # 23 margin: remíza = 0:0, Tím 1 o 3+ = 3:, Tím 2 o 3+ = :-3; Tipos "X" sa odmietne
     m23_roles = {s.role for m in pre.markets if m.type_id == "23" for s in m.selections if s.role}
     assert m23_roles == {"0:0", "1:1", "2:2", "3:", "-1:-1", "-2:-2", ":-3"}

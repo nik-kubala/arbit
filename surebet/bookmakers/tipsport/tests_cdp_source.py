@@ -758,6 +758,78 @@ def test_newer_detail_without_participants_clears_stale_ids():
         "novší detail bez účastníkov zahodí zastarané ID, nenechá ich visieť"
 
 
+def _soccer_detail(at, *, mutate=None):
+    from pathlib import Path
+    raw = json.loads((Path(__file__).parent / "fixtures/replay/detail_control_8485447.trim.json").read_text())
+    data = _rebase(raw["body"], CAPTURE_AT + 7200)
+    table = next(t for t in data["match"]["eventTables"] if t["eventStatId"] == "ASIAN_TOTAL-1/1")
+    box = next(b for b in table["boxes"] if b["id"] == "b2296183812")
+    if mutate:
+        mutate(data["match"], table, box)
+    return {"url": ORIGIN + raw["path"], "host": "www.tipsport.sk", "data": data, "captured_at": at,
+            "body": _envelope(None, started=at, captured=at, kind="detail",
+                              scope={"op": "v3/matches", "match_id": "8485447"}), "via": None}
+
+
+def test_soccer_total_requires_one_unconditional_detail_box():
+    from . import mapping, native_detail
+    for change in (
+        lambda m, t, b: b.update(name="vrátane predĺženia"),
+        lambda m, t, b: b.update(nameVisible=True),
+        lambda m, t, b: b.update(quarterLine=True),
+        lambda m, t, b: t.update(eventNoteId=0),
+        lambda m, t, b: t.update(eventNoteId=123),
+        lambda m, t, b: t.update(name="Počet gólov v zápase vrátane predĺženia"),
+        lambda m, t, b: b["cells"][0].update(name="Menej ako 2.50"),
+        lambda m, t, b: t["boxes"].append(dict(b, id="other", cells=[b["cells"].pop()])),
+    ):
+        _, row = native_detail.parse_detail(_soccer_detail(CAPTURE_AT, mutate=change)["data"], CAPTURE_AT)
+        raw = next(x for x in row["markets"] if x["event_id"] == 2296183812)
+        market = mapping.market(raw, sport_name="soccer", transport="CDP", observed_at=CAPTURE_AT)
+        assert market.semantics is None and market.note and len(market.selections) == 2, market
+        assert market.extra.get("tipsport_total_pair") is not True
+
+
+def test_soccer_total_partial_union_and_bulk_cannot_create_pair():
+    n = CAPTURE_AT
+    def partial(match, table, box):
+        match.pop("eventTableGroups", None)
+        box["cells"].pop()
+
+    def bulk():
+        item = _bulk(n+5, started=n+5, start=n+7200, match=8485447, event=2296183812,
+                     opp_under=2768163006, opp_over=2768163005, odd_over=1.42, include_under=False)
+        sport = item["data"]["offerSuperSports"][0]
+        sport.update(id={"superSportId": 16}, name="Futbal")
+        game = sport["tabs"][0]["offerCompetitionAnnuals"][0]["matches"][0]
+        game.update(participantHome="Bodö Glimt", participantVisiting="LASK Linz")
+        for cell in game["oppRows"][0]["oppsTab"]:
+            cell["label"] = cell["label"].replace("59.5", "2.5")
+        body = json.loads(item["body"])
+        body["payload"]["matchViewFilters"][0]["id"]["superSportId"] = 16
+        body["scope"]["super_sport_ids"] = [16]
+        item["body"] = json.dumps(body)
+        return item
+
+    for prior, incomplete in ((False, False), (False, True), (True, True)):
+        src = CaptureSource(clock=_clock(n+10))
+        if prior:
+            assert src.accept(_soccer_detail(n-10)) is None
+            assert _market(_fx(src, "8485447"), 2296183812).extra["tipsport_total_pair"] is True
+        # extra_opps sa vyhodnotí pri príchode oneskoreného detailu po novšom pohľade.
+        if incomplete and not prior:
+            assert src.accept(bulk()) is None
+        assert src.accept(_soccer_detail(n, mutate=partial if incomplete else None)) is None
+        if prior or not incomplete:
+            assert src.accept(bulk()) is None
+        market = _market(_fx(src, "8485447"), 2296183812)
+        assert len(market.selections) == 2 and _sel(market, 2768163005).price == 1.42
+        if incomplete:
+            assert market.semantics is None and market.extra.get("tipsport_total_pair") is not True
+        else:
+            assert market.semantics.line == 2.5 and market.extra["tipsport_total_pair"] is True
+
+
 def test_detail_box_evidence_reaches_market_extra():
     """Natívne doklady tabuľky/boxu (`eventStatId`, viditeľnosť a pozícia mena boxu, `eventNoteId`)
     nesie parser detailu – cez štruktúru musia prejsť do `Market.extra`, kde ich číta Review Queue.

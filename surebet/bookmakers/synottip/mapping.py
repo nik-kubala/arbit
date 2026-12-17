@@ -216,6 +216,8 @@ RULES: dict[tuple[str, str], Rule] = {
                          Semantics(BTTS, 2, "half1"), Semantics(BTTS, 2, "half2")),
     ("Futbal", "23"): _r(MARGIN, 1, E_PROBE, "víťazný rozdiel", shape=INTERVALS, unit="goals"),
     ("Futbal", "29"): _r(RANGE, 1, E_PROBE, "presný počet gólov", shape=INTERVALS, unit="goals"),
+    ("Futbal", "30"): _r(RANGE, 1, E_PROBE, "{home} presný počet gólov", shape=INTERVALS, unit="goals", side="home"),
+    ("Futbal", "31"): _r(RANGE, 1, E_PROBE, "{away} presný počet gólov", shape=INTERVALS, unit="goals", side="away"),
     ("Futbal", "32"): _r(RANGE, 1, E_PROBE, "rozpätie gólov", shape=INTERVALS, unit="goals"),
     ("Futbal", "72"): _r(RANGE, 1, E_PROBE, "1. polčas - presný počet gólov", shape=INTERVALS,
                          period="half1", unit="goals"),
@@ -395,7 +397,7 @@ UNVERIFIED = "typ trhu nie je overený"
 
 
 def _norm(text: Any) -> str:
-    return re.sub(r"\s+", " ", str(text or "").replace("\xa0", " ")).strip().casefold()
+    return " ".join(str(text or "").split()).casefold()
 
 
 def type_of(game: Mapping[str, Any]) -> str:
@@ -460,7 +462,10 @@ def classify(sport: str, type_id: str, name: str, odds: list[Mapping[str, Any]],
         if set(names) != set(rule.roles or ()):
             return None, {}, "neočakávaná sada výsledkov"
         return sem, {i: rule.roles[n] for i, n in zip(ids, names)}, None
-    if rule.shape == INTERVALS:           # intervaly rozdielu (23) / počtu (29/32/72/92); „Iný“ bez roly
+    if rule.shape == INTERVALS:
+        # prematch_ext_3925289: pri tímových počtoch je doložený len tento úplný rozklad.
+        if sem.side and set(names) != {"0", "1", "2", "3+"}:
+            return None, {}, "neočakávaná sada výsledkov"
         roles: dict[str, str] = {}
         bounds: list[tuple[int | float, int | float]] = []
         for tip, text in zip(ids, names):

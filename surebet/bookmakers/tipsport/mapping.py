@@ -678,7 +678,8 @@ def _unique_role_names(kn: Mapping[str, str | None], want: set[str]) -> dict[str
 
 def _classify_prematch_named(sport_name: str | None, code: str, table_name: str, got: list[str],
                              names: list[str] | None, segment: Any, known: Mapping[str, str | None] | None,
-                             quarter_line: Any, teams: tuple[str | None, str | None] | None) -> Verdict | None:
+                             quarter_line: Any, teams: tuple[str | None, str | None] | None,
+                             event_note_id: Any, box_name_visible: Any) -> Verdict | None:
     """PREMATCH detail a ponukové pohľady (v3/matches, v2/offer). Vráti None, ak pravidlo nesedí na rodinu."""
     code_up = code.strip().upper()
     fam = family(code)
@@ -761,6 +762,9 @@ def _classify_prematch_named(sport_name: str | None, code: str, table_name: str,
     # 5. Detail ASIAN_TOTAL-1/1, -1/2, -2/2
     dt = _DETAIL_TOTALS.get((code_up, table_name))
     if dt is not None:
+        if code_up == "ASIAN_TOTAL-1/1" and sport_name == "soccer" and (
+                segment not in (None, "") or box_name_visible is True or event_note_id not in (None, "")):
+            return Verdict(None, {}, "podmienka boxu alebo poznámka pri celkovom počte gólov")
         if quarter_line is True:
             return Verdict(None, {}, "štvrťová čiara (quarterLine=True) – delený vklad nie je binárny trh")
         period, scope, unit, sports, ev = dt
@@ -1021,7 +1025,7 @@ def _classify_prematch_named(sport_name: str | None, code: str, table_name: str,
 def classify_verdict(sport_name: str | None, code: str, name: str | None, labels: Iterable[str],
                      *, segment: Any = None, names: Iterable[str] | None = None,
                      known: Mapping[str, str | None] | None = None,
-                     quarter_line: Any = None,
+                     quarter_line: Any = None, event_note_id: Any = None, box_name_visible: Any = None,
                      teams: tuple[str | None, str | None] | None = None) -> Verdict:
     """Úplný verdikt klasifikácie: význam, roly, dôvod a (pri význame) dôkaz pravidla.
 
@@ -1064,7 +1068,8 @@ def classify_verdict(sport_name: str | None, code: str, name: str | None, labels
         return _named(named, sport_name, got, [str(selection_name) for selection_name in names or ()], known)
     sel_names = [str(selection_name) for selection_name in names] if names is not None else None
     prematch_verdict = _classify_prematch_named(
-        sport_name, code, table_name, got, sel_names, segment, known, quarter_line, teams
+        sport_name, code, table_name, got, sel_names, segment, known, quarter_line, teams,
+        event_note_id, box_name_visible
     )
     if prematch_verdict is not None:
         return prematch_verdict
@@ -1175,7 +1180,15 @@ def market(raw: Mapping[str, Any], *, sport_name: str | None, transport: str, ob
                                    names=[str(sel.get("name") or "") for _, sel in sels_with_id],
                                    known=known,
                                    quarter_line=raw.get("quarter_line"),
+                                   event_note_id=raw.get("event_note_id"),
+                                   box_name_visible=raw.get("box_name_visible"),
                                    teams=teams)
+    soccer_total = sport_name == "soccer" and code == "ASIAN_TOTAL-1/1"
+    if soccer_total and verdict.semantics is not None:
+        line = verdict.semantics.line
+        if (raw.get("detail_total_pair") is not True or len(sels_with_id) != 2 or
+                {sel.get("name") for _, sel in sels_with_id} != {f"Menej ako {line}", f"Viac ako {line}"}):
+            verdict = Verdict(None, {}, "chýba presná dvojica Menej/Viac z jedného detailového boxu")
     semantics, role_by_label, note = verdict.semantics, verdict.roles, verdict.note
     selections = tuple(selection(sel, role_by_label.get(str(sel.get("label") or "")) if semantics else None)
                        for _, sel in sels_with_id)
@@ -1195,6 +1208,8 @@ def market(raw: Mapping[str, Any], *, sport_name: str | None, transport: str, ob
         status = OPEN if any(sel.status == OPEN for sel in selections) else SUSPENDED
     extra = {"label": raw.get("label"), "long_label": raw.get("long_label")}
     extra.update({key: raw[key] for key in _NATIVE_MARKET_KEYS if key in raw})
+    if soccer_total and semantics is not None:
+        extra["tipsport_total_pair"] = True
     if verdict.evidence is not None:
         extra["classification_evidence"] = verdict.evidence
     mid = _clean_id(raw.get("event_id")) or str(raw.get("event_id"))

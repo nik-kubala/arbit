@@ -3205,6 +3205,9 @@ class ArbSearch:
                          "event_name": fx.name if fx else None, "market_name": m.name if m else None,
                          "selection_name": s.name if s else None, "type_id": m.type_id if m else None,
                          "semantics": _sem_dict(m.semantics) if m is not None and m.semantics else None})
+            if (not live and leg.bookmaker == "TipsportSK" and sb.event.sport == "soccer"
+                    and m and m.type_id == "ASIAN_TOTAL-1/1"):
+                legs[-1]["tipsport_total_pair"] = m.extra.get("tipsport_total_pair") is True
         ev = sb.event
         sems = [l["semantics"] for l in legs if l["semantics"]]
         anom = consistency.evaluate_price_anomalies(sb, now=now)

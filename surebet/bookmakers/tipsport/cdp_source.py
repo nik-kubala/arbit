@@ -687,6 +687,9 @@ class CaptureSource:
                      "box_name_visible": market.get("box_name_visible"),
                      "opps": [int(sel["opp_id"]) for sel in market.get("selections") or ()
                               if _num(sel.get("opp_id")) is not None]}
+            if market.get("detail_total_pair") and len(entry["opps"]) == 2:
+                # Pred zjednotením s neúplným detailom. Neskorší pohľad smie zmeniť len cenu.
+                entry["detail_total_pair"] = tuple((s["opp_id"], s["label"], s["name"]) for s in market["selections"])
             structure[entry["event_id"]] = entry
         complete, reason = _detail_completeness(match, len(structure))
         key = started if started is not None else at
@@ -905,6 +908,11 @@ class CaptureSource:
                    "box_name_position": structured.get("box_name_position"),
                    "box_name_visible": structured.get("box_name_visible"),
                    "source": {"endpoint": _CH_DETAIL}}
+            if "detail_total_pair" in structured and not extras and len(members) == len(cells) == 2:
+                raw["detail_total_pair"] = all(
+                    ev["event_id"] == event_id and state["identity"][ev["opp_id"]]["rank"] == 2
+                    and (sel["opp_id"], sel["label"], sel["name"]) == original
+                    for ev, sel, original in zip(cells, raw_cells, structured["detail_total_pair"]))
             return raw, {ev["opp_id"]: ev for ev in cells}
         # Trh známy len z pohľadov: štruktúra = najnovšie dôkazy buniek, nič sa neodhaduje.
         cells = [state["cells"].get(opp) for opp in sorted((event or {}).get("view_opps") or ())]
