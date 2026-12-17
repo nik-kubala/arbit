@@ -96,6 +96,8 @@ const ACTION_LABELS_SK = Object.freeze({
   storno_click: "Klik na storno",
   storno_confirm: "Potvrdenie storna",
   dry_run_halt: "Dry-run zastavenie pred podaním",
+  clear_betslip: "Vyčistenie tiketu",
+  dismiss_overlay: "Zatvorenie prekrytia",
   error: "Chyba kroku",
 });
 
@@ -1916,11 +1918,12 @@ export function createPilotController({
 
   // Odpoveď bez vlastného verdiktu (session/status) nesmie vyzerať ako úspešná kontrola.
   function checkVerdict(bk, data) {
-    if (data?.session && typeof data.session === "object") {
-      const direct = normalizeSessionEntry(bk, data.session);
-      if (direct) return direct;
-    }
-    return extractStatusEnvelope(data) ? (status?.sessions?.[bk] || null) : null;
+    const raw = data?.session ?? extractStatusEnvelope(data)?.sessions?.[bk];
+    const mismatch = (data?.bookmaker != null && data.bookmaker !== bk)
+      || (raw?.bookmaker != null && raw.bookmaker !== bk);
+    const verdict = normalizeSessionEntry(bk, mismatch ? null : raw);
+    if (status?.sessions) status.sessions[bk] = verdict;
+    return verdict;
   }
 
   async function startLogin(bookmaker) {
@@ -1983,7 +1986,7 @@ export function createPilotController({
         await refreshStatus({ silent: true, expectedEpoch: reqEpoch });
       }
       if (localGen !== gen || reqEpoch !== statusEpoch || !isUnlocked()) return;
-      const sess = status?.sessions?.[bk] || normalizeSessionEntry(bk, checkRes?.session || checkRes);
+      const sess = checkVerdict(bk, checkRes);
       feedback = statusError || sess.state === "inconclusive"
         ? { tone: "warn", text: `Reláciu ${bk} sa po ukončení VNC nepodarilo overiť — neoverené ≠ prihlásené.` }
         : sess.loggedIn
@@ -2054,7 +2057,7 @@ export function createPilotController({
         await refreshStatus({ silent: true, expectedEpoch: reqEpoch });
       }
       if (localGen !== gen || reqEpoch !== statusEpoch || !isUnlocked()) return;
-      const sess = status?.sessions?.[bk] || normalizeSessionEntry(bk, data?.session || data);
+      const sess = checkVerdict(bk, data);
       feedback = statusError || sess.state === "inconclusive"
         ? { tone: "warn", text: `Reláciu ${bk} sa nepodarilo overiť — neoverené ≠ prihlásené.` }
         : {

@@ -2590,6 +2590,7 @@ describe("R25: Seven Slovak operator session cards (pair-only execution)", () =>
   it("renders seven cards, pair-only warm pill, disabled conflicts during VNC and session-only check feedback", withDomAndBlobMocks(async (dom) => {
     const calls = [];
     let currentStatus = statusWithAllSessions();
+    let checkReply;
     const mockFetch = async (url, init = {}) => {
       const method = init.method || "GET";
       calls.push({ method, url });
@@ -2615,6 +2616,7 @@ describe("R25: Seven Slovak operator session cards (pair-only execution)", () =>
         return jsonResponse(200, { ok: true, status: currentStatus });
       }
       if (url === "/api/pilot/session/Tipos/check" && method === "POST") {
+        if (checkReply) return jsonResponse(200, checkReply);
         currentStatus = statusWithAllSessions({
           Tipos: { bookmaker: "Tipos", status: "logged_in", status_label_sk: "Prihlásený", logged_in: true, balance_display: "1 234,00 €" },
         });
@@ -2667,6 +2669,19 @@ describe("R25: Seven Slovak operator session cards (pair-only execution)", () =>
     assert.equal(card("Tipos").find((e) => e.attrs["data-session-balance"] === "true").textContent, "–");
     assert.match(root.textContent, /VNC zastavené · Tipos: Prihlásený/);
     assert.equal(root.find((e) => e.attrs.id === "p-pl-live-switch").getAttribute("disabled"), null);
+
+    // GET still returns a cached login. Only the check itself may confirm it.
+    checkReply = { ok: true, session: { bookmaker: "Tipos", status: "logged_out", logged_in: false } };
+    actionBtn("Tipos", "Skontrolovať").dispatch("click");
+    await new Promise((r) => setTimeout(r, 15));
+    assert.match(root.textContent, /Kontrola Tipos: Odhlásený/);
+    assert.equal(card("Tipos").attrs["data-session-status"], "logged_out");
+    for (checkReply of [{ ok: true }, { session: { bookmaker: "Stake", logged_in: true } }]) {
+      actionBtn("Tipos", "Skontrolovať").dispatch("click");
+      await new Promise((r) => setTimeout(r, 15));
+      assert.match(root.textContent, /Reláciu Tipos sa nepodarilo overiť/);
+      assert.equal(card("Tipos").attrs["data-session-status"], "inconclusive");
+    }
 
     // Check on a book with absent session data must warn, never claim success
     actionBtn("Synottip", "Skontrolovať").dispatch("click");
