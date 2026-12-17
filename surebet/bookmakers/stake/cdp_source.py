@@ -35,7 +35,7 @@ from typing import Any, Mapping
 
 from ...bookmaker_config import load_bookmaker_config
 from ...ingestion.adapter import BatchBuilder, Item, Same
-from ...ingestion.contract import Batch, Coverage, Fixture, Health
+from ...ingestion.contract import Batch, Coverage, Fixture, Health, Market
 from ...ingestion.freshness import DEFAULT_PREMATCH_POLICY, PrematchFreshnessPolicy
 from . import INFO, mapping
 
@@ -170,6 +170,28 @@ def _held_markets(groups: Any, markets: Mapping[str, tuple[float, Any]]) -> set[
                 and all(name in missing and (missing[name] is None or tid in missing[name]) for name in names)):
             held.add(key)
     return held
+
+
+def _withdraw_inactive(current: Market, delayed: Market) -> Market:
+    """Rovnaký kľúč ešte nedokazuje šablónu ani pôvodný text čiary. Nikdy nepreberaj ceny ani časy."""
+    if (current.status != "open" or current.type_id != delayed.type_id
+            or current.extra["native_market_id"] is None
+            or current.extra["native_market_id"] != delayed.extra["native_market_id"]
+            or current.extra["specifiers"] != delayed.extra["specifiers"]):
+        return current
+    if delayed.extra.get("conflicting_instances"):
+        # Inštancie sa nezhodujú: rovnako ako v mapping neponúkaj cenu, netvrď uzavretie.
+        return replace(current, selections=tuple(replace(s, price=None) if s.offered else s for s in current.selections))
+    inactive = {s.id for s in delayed.selections
+                if s.status == "suspended" and not s.extra.get("missing_native_id")}
+    if not inactive:
+        return current
+    selections = tuple(
+        replace(s, status="suspended", extra={**s.extra, "native_active": False})
+        if s.offered and s.id in inactive and not s.extra.get("missing_native_id") else s
+        for s in current.selections
+    )
+    return current if selections == current.selections else replace(current, selections=selections)
 
 
 class CaptureSource:
@@ -419,13 +441,20 @@ class CaptureSource:
                 continue
             # Po novšom liste možno staršiu cenu už iba odvolať. Napr. T2=null
             # nezruší pozastavenie T1 pre trh z T0; oneskorená aktívna cena ho neobnoví.
+            market_order = order
             if behind_list:
                 if old is None:
                     continue
-                if m.status == "open" and (old[0] != order or old[1].status != "open"):
-                    continue  # aktívny môže byť len replay tej istej aktívnej vzorky
+                if m.status == "open":
+                    if not same_refs:
+                        continue
+                    # Aj pri replayi T0 vychádzame z uložených výberov, nie zo starej odpovede.
+                    market_order, current = old
+                    m = _withdraw_inactive(current, m)
+                    if m is current and market_order != order:
+                        continue
             entry.fixture = None
-            entry.markets[m.id] = (order, m)
+            entry.markets[m.id] = (market_order, m)
             changed = True
         if changed:
             self._mutated()

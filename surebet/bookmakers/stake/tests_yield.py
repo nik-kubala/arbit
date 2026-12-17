@@ -314,6 +314,81 @@ def test_delayed_list_withdrawal_survives_unknown_list_and_preserves_returned_su
             assert veto.extra["native_market_id"] == (99000018 if delayed is rotated else 88000018)
 
 
+def test_delayed_inactive_only_withdraws_exact_selections_even_after_replay():
+    row, a, b = _two_templates()
+    original, = a["markets"]
+    over, under = original["outcomes"]
+
+    def update(*outcomes):
+        market = dict(original, outcomes=outcomes)
+        return dict(row, group=[dict(name="main", templates=[dict(a, markets=[market]), dict(b, markets=None)])])
+
+    off = dict(over, active=False, odds=9.91)
+    both = update(off, dict(under, active=False))
+    mixed = update(dict(under, odds=8.88), off)
+    other_a = dict(a, markets=[dict(original, outcomes=[off, under])])
+    conflict = dict(row, group=[*row["group"], dict(name="goals", templates=[other_a])])
+    only_b = dict(row, group=[dict(name="main", templates=[b])])
+    first, all_off, one, partial, extra, ambiguous, unknown, fresh, sibling_detail = _list_uploads(
+        [row, both, mixed, update(off), update(off, dict(over, extId=99)), conflict, dict(row, group=None),
+         row, only_b], details=[4, 7, 8])
+    for item in (all_off, one, partial, extra, ambiguous):
+        late = dict(item, captured_at=unknown["captured_at"] + 1)
+        replay = dict(first, captured_at=late["captured_at"] + 1)
+        (_, p0), (held, p1), (after, prices), (again, p3), (new, p4) = _stored(first, unknown, late, replay, fresh)
+        assert p0 == p1 and p0["totals_2.5"] == {"over": 1.9, "under": 1.85}
+        old, sibling = held.markets
+        market = after.markets[0]
+        assert after == replace(held, markets=(market, sibling))
+        assert replace(market, selections=old.selections) == old and market.confirmed_at == FULL_AT
+        assert [s.id for s in market.selections] == ["12", "13"]
+        expected = {"h2h": p0["h2h"]}
+        if item is not all_off and item is not ambiguous:
+            assert market.selections[1] == old.selections[1]
+            expected["totals_2.5"] = {"under": 1.85}
+        else:
+            assert not market.selections[1].offered
+        assert not market.selections[0].offered and prices == expected
+        assert again == after and p3 == expected
+        assert p4 == p0 and new.markets[0].confirmed_at == fresh["started_at"]
+        if item is one:
+            expiry = FULL_AT + old.max_age + 1
+            keep_alive = dict(sibling_detail, started_at=expiry, captured_at=expiry)
+            *_, (expired, p5) = _stored(first, unknown, late, replay, keep_alive)
+            assert expired.markets[0] == market and p5 == {"h2h": p0["h2h"]}
+
+
+def test_delayed_inactive_respects_identity_newer_detail_and_empty_list():
+    row, a, _ = _two_templates()
+    original, = a["markets"]
+    off = dict(original["outcomes"][0], active=False)
+
+    def update(outcome=off, *, template=18, **changes):
+        market = dict(original, outcomes=[outcome], **changes)
+        return dict(row, group=[dict(name="main", templates=[dict(a, extId=template, markets=[market])])])
+
+    changed = copy.deepcopy(update())
+    changed["data"]["teams"][0]["name"] = "Other FC"
+    cases = [update(extId=99000018), update(specifiers="total=3.5"), update(template=999),
+             update(dict(off, extId=99)), update(dict(off, extId=None, name="12")),
+             dict(update(), provider=None, extId=None), changed]
+    first, same, *others, detail, missing, empty = _list_uploads(
+        [row, update(), *cases, row, dict(row, group=None), dict(row, group=[])],
+        details=list(range(1, len(cases) + 3)))
+    for item in others:
+        late = dict(item, captured_at=missing["captured_at"] + 1)
+        _, before, after = _stored(first, missing, late)
+        assert before == after and after[1]["totals_2.5"]["over"] == 1.9
+    late = dict(same, captured_at=empty["captured_at"] + 1)
+    replay = dict(first, captured_at=late["captured_at"] + 1)
+    for sequence in ((first, detail), (first, detail, missing)):
+        *_, before, after, again = _stored(*sequence, late, replay)
+        assert before == after == again and after[0].markets[0].confirmed_at == detail["started_at"]
+        assert again[1]["totals_2.5"] == {"over": 1.9, "under": 1.85}
+    _, _, (removed, prices) = _stored(first, empty, late)
+    assert not removed.markets and not prices
+
+
 def test_delayed_list_cannot_repopulate_changed_detail_header():
     row, _, b = _two_templates()
     only_b = dict(row, group=[dict(name="main", templates=[b])])
