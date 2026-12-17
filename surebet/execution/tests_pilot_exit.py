@@ -4,11 +4,13 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
+from io import BytesIO
 from itertools import product
+import json
 from pathlib import Path
 import signal
 from subprocess import TimeoutExpired
-from threading import Barrier
+from threading import Barrier, Event
 import time
 import unittest
 from unittest.mock import Mock, call, patch, sentinel
@@ -65,6 +67,167 @@ def _during(obj, method, operation, *, skip=0):
         finally:
             gate.wait()
         future.result()
+
+
+class TestBrokerDrain(unittest.TestCase):
+    """Use the real accept loop and executor without sockets or OS signals."""
+
+    def setUp(self):
+        self.launch = Mock()
+        self.handler = _handler(_pool(self.launch))
+        self.handle = self.handler.handle
+        self.dispatch = self.enterContext(patch.object(self.handler, "handle", wraps=self.handle))
+        self.callbacks = {}
+        signals = self.enterContext(patch.object(broker, "signal", SIGTERM=signal.SIGTERM, SIGINT=signal.SIGINT))
+        signals.signal.side_effect = self.callbacks.__setitem__
+        self.enterContext(patch.object(broker, "_check_peer_cred", return_value=(True, "")))
+        self.request = json.dumps({"op": "start_attempt", "attempt_id": A, "dry_run": True}).encode()
+        self.recv = self.enterContext(patch.object(broker, "_recv_json_line", return_value=(self.request, None)))
+        self.send = self.enterContext(patch.object(broker, "_sendall_bounded", return_value=True))
+        self.gate = Barrier(2, timeout=3)
+        self.closed = Event()
+        self.timed_out = Event()
+        self.listener = Mock()
+        self.listener.close.side_effect = self.closed.set
+
+    def _pause_until_close(self):
+        self.gate.wait()
+        if not self.closed.wait(3):
+            self.timed_out.set()
+
+    def _serve(self, *, count=1, stop_in_accept=False):
+        clients = [BytesIO() for _ in range(count)]
+        incoming = iter(clients)
+
+        def accept():
+            client = next(incoming, None)
+            if client is not None and not stop_in_accept:
+                return client, None
+            if not stop_in_accept:
+                self.gate.wait()
+            self.callbacks[signal.SIGTERM](signal.SIGTERM, None)
+            if client is not None:
+                return client, None
+            raise OSError("listener interrupted")
+
+        self.listener.accept.side_effect = accept
+        cleanup = self.handler.cleanup_all
+        drained = []
+
+        def record_cleanup(**kwargs):
+            drained.append((self.closed.is_set(), all(c.closed for c in clients), self.send.call_count))
+            cleanup(**kwargs)
+
+        with patch.object(self.handler, "cleanup_all", side_effect=record_cleanup) as shutdown:
+            self.assertEqual(broker.serve_forever(self.listener, self.handler, set()), 0)
+        shutdown.assert_called_once_with(reason="broker_exit")
+        self.launch.assert_not_called()
+        self.assertFalse(self.timed_out.is_set())
+        self.assertIsNone(self.handler._active_attempt_id)
+        self.assertIsNone(self.handler._active_audit_session)
+        self.assertEqual(drained, [(True, True, self.send.call_count)], "cleanup ran before drain")
+
+    def _assert_rejected(self):
+        self.dispatch.assert_not_called()
+        self.handler._audit_store.start_attempt.assert_not_called()
+        self.send.assert_not_called()
+
+    def test_stop_during_accept_closes_returned_client_without_reading(self):
+        with patch.object(broker.ThreadPoolExecutor, "submit") as submit:
+            self._serve(stop_in_accept=True)
+        submit.assert_not_called()
+        self.recv.assert_not_called()
+        self._assert_rejected()
+
+    def _paused_read(self, conn):
+        if not self.closed.is_set():
+            self._pause_until_close()
+        return self.request, None
+
+    def test_stop_during_recv_cannot_start_after_cleanup(self):
+        self.recv.side_effect = self._paused_read
+        self._serve()
+        self._assert_rejected()
+
+    def test_queued_client_is_closed_before_recv(self):
+        # Four blocked workers leave the fifth accepted connection in the queue.
+        self.gate = Barrier(5, timeout=3)
+        self.recv.side_effect = self._paused_read
+        self._serve(count=5)
+        self.assertEqual(self.recv.call_count, 4)
+        self._assert_rejected()
+
+    def test_stop_during_json_decode_prevents_dispatch(self):
+        def loads(data):
+            request = json.loads(data)
+            self._pause_until_close()
+            return request
+
+        with patch.object(broker, "json", wraps=json) as codec:
+            codec.loads.side_effect = loads
+            self._serve()
+        self._assert_rejected()
+
+    def _admitted_reply(self, *, fail=False):
+        session = Mock(attempt_dir=A)
+        self.handler._audit_store.start_attempt.side_effect = lambda **kw: session
+
+        def handle(req):
+            reply = self.handle(req)
+            self._pause_until_close()
+            if fail:
+                raise RuntimeError("handler failed")
+            return reply
+
+        self.dispatch.side_effect = handle
+        self._serve()
+        session.close.assert_called_once_with()
+        self.send.assert_called_once()
+        return json.loads(self.send.call_args.args[1])
+
+    def test_admitted_attempt_finishes_reply_before_cleanup(self):
+        reply = self._admitted_reply()
+        self.assertTrue(reply["ok"])
+        self.assertEqual(reply["attempt_id"], A)
+
+    def test_admitted_exception_finishes_error_reply_before_cleanup(self):
+        reply = self._admitted_reply(fail=True)
+        self.assertEqual((reply["http_status"], reply["error"]), (503, "broker_error"))
+
+    def test_cleanup_failure_after_interrupted_accept_propagates(self):
+        def interrupt():
+            self.callbacks[signal.SIGTERM](signal.SIGTERM, None)
+            raise OSError("listener interrupted")
+
+        self.listener.accept.side_effect = interrupt
+        failure = RuntimeError("cleanup failed")
+        with (
+            patch.object(self.handler, "cleanup_all", side_effect=failure) as shutdown,
+            self.assertRaises(RuntimeError) as raised,
+        ):
+            broker.serve_forever(self.listener, self.handler, set())
+        self.assertIs(raised.exception, failure)
+        self.assertTrue(self.closed.is_set())
+        shutdown.assert_called_once_with(reason="broker_exit")
+        self._assert_rejected()
+
+    def test_failed_submit_closes_client_and_wins_over_cleanup_error(self):
+        client = BytesIO()
+        self.listener.accept.side_effect = [(client, None)]
+        primary = RuntimeError("submit failed")
+        with (
+            patch.object(broker.ThreadPoolExecutor, "submit", side_effect=primary),
+            patch.object(self.handler, "cleanup_all", side_effect=RuntimeError("private-detail")) as shutdown,
+            self.assertRaises(RuntimeError) as raised,
+        ):
+            broker.serve_forever(self.listener, self.handler, set())
+        self.assertIs(raised.exception, primary)
+        self.assertTrue(primary.__notes__)
+        self.assertNotIn("private-detail", "\n".join(primary.__notes__))
+        self.assertTrue(client.closed)
+        self.assertTrue(self.closed.is_set())
+        shutdown.assert_called_once_with(reason="broker_exit")
+        self._assert_rejected()
 
 
 class _PublicationLock:
