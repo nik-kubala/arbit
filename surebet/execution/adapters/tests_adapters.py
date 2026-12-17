@@ -3394,6 +3394,103 @@ class TestRealChromiumHitTarget(unittest.TestCase):
                 clicks = drv._send("Runtime.evaluate", {"expression": "window.presses"})
                 self.assertEqual(clicks["result"]["value"], 0)
 
+    def test_click_wrapping_label_and_sibling_field(self) -> None:
+        from playwright.sync_api import sync_playwright
+        from surebet.execution.adapters.driver import ActiveCdpPageDriver
+
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=_find_chrome(), args=[
+                "--disable-background-networking", "--host-resolver-rules=MAP * ~NOTFOUND"])
+            page = browser.new_page(offline=True, service_workers="block")
+            session = page.context.new_cdp_session(page)
+
+            class Client:
+                def send(self, method, params, **kwargs):
+                    return session.send(method, params)
+
+            for backend in ("cdp", "pw"):
+                with self.subTest(backend=backend):
+                    page.set_content("""<div data-action="panel"><label>Amount<input></label>
+                        <button type="button" onclick="window.clicked=event.isTrusted">OK</button></div>""")
+                    drv = ActiveCdpPageDriver(Client(), session_id="offline")
+
+                    def target(selector):
+                        if backend == "cdp":
+                            return drv.query_all(selector)[0]
+                        return PlaywrightElement(page.locator(selector))
+
+                    target("input").click()
+                    self.assertTrue(page.evaluate("document.activeElement===document.querySelector('input')"))
+                    target("button").click()
+                    self.assertTrue(page.evaluate("window.clicked"))
+            browser.close()
+
+    def test_exact_native_submit_only(self) -> None:
+        from playwright.sync_api import sync_playwright
+        from surebet.execution.adapters.driver import ActiveCdpPageDriver
+
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=_find_chrome(), args=[
+                "--disable-background-networking", "--host-resolver-rules=MAP * ~NOTFOUND"])
+            page = browser.new_page(offline=True, service_workers="block")
+            session = page.context.new_cdp_session(page)
+
+            class Client:
+                def send(self, method, params, **kwargs):
+                    return session.send(method, params)
+
+            for backend in ("cdp", "pw"):
+                for phase, mutation in (
+                    ("before", "f.target='another'"),
+                    ("before", "f.replaceWith(f.cloneNode(true))"),
+                    ("before", "b.formAction='about:blank#changed'"),
+                    ("before", "b.formTarget='elsewhere'"),
+                    ("before", "b.type='button'"),
+                    ("before", "b.setAttribute('form','g')"),
+                    ("click", "f.action='about:blank#changed'"),
+                    ("click", "b.setAttribute('form','g')"),
+                    ("click", "f.requestSubmit(other)"),
+                    ("click", "f.requestSubmit(b)"),
+                    ("click", "f.dispatchEvent(new SubmitEvent('submit',{submitter:b,bubbles:true}))"),
+                    ("click", "other.click()"),
+                    ("click", "b.formTarget='elsewhere'"),
+                    ("click", "e.preventDefault()"),
+                    ("clean", ""),
+                ):
+                    with self.subTest(backend=backend, phase=phase, mutation=mutation):
+                        page.set_content("""<form id="f"><button id="other" type="submit">Other</button>
+                            </form><form id="g"></form><button id="b" type="submit" form="f">OK</button>""")
+                        page.evaluate("""() => {
+                            window.delivered = [];
+                            document.onclick = e => delivered.push('click');
+                            document.onsubmit = e => {
+                                e.preventDefault();
+                                delivered.push([e.target.id, e.submitter.id, e.isTrusted]);
+                            };
+                        }""")
+                        if phase == "click":
+                            page.evaluate(f"() => b.addEventListener('click', e => {{ {mutation} }})")
+                        if backend == "cdp":
+                            target = ActiveCdpPageDriver(Client(), session_id="offline").query_all("#b")[0]
+                        else:
+                            target = PlaywrightElement(page.locator("#b"))
+                        target.assert_hit_target()
+                        if phase == "before":
+                            page.evaluate(f"() => {{ {mutation} }}")
+                            with self.assertRaises(ElementClickInterceptedError):
+                                target.click()
+                            expected = []
+                        elif phase == "click":
+                            with self.assertRaises(BrowserDriverError) as err:
+                                target.click()
+                            self.assertIs(type(err.exception), BrowserDriverError)
+                            expected = ["click"]
+                        else:
+                            target.click()
+                            expected = ["click", ["f", "b", True]]
+                        self.assertEqual(page.evaluate("delivered"), expected)
+            browser.close()
+
     def test_native_click_fence(self) -> None:
         from playwright.sync_api import sync_playwright
         from surebet.execution.adapters.driver import ActiveCdpPageDriver
@@ -3486,6 +3583,32 @@ class TestRealChromiumHitTarget(unittest.TestCase):
                         # No stale capture may intercept a later independent gesture at the same point.
                         page.mouse.click(68, 28)
                         self.assertEqual(page.evaluate("seen.at(-1)"), "click")
+            browser.close()
+
+    def test_parent_readback_before_paint(self) -> None:
+        from playwright.sync_api import sync_playwright
+        from surebet.execution.adapters.driver import _FENCE_JS
+
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=_find_chrome(), args=[
+                "--disable-background-networking", "--host-resolver-rules=MAP * ~NOTFOUND"])
+            page = browser.new_page(offline=True, service_workers="block")
+            for change in ("veil", "detach", "replace", "clean"):
+                with self.subTest(change=change):
+                    page.set_content("""<iframe></iframe>
+                        <div hidden style="position:fixed;inset:0"></div>""")
+                    # Same task: no paint, no mouse events in the parent when Blink
+                    # delivered the gesture to the child using the previous layout.
+                    ok = page.evaluate("""change => {
+                        const frame = document.querySelector('iframe');
+                        const proof = (""" + _FENCE_JS + """)(frame, [30, 30, true]);
+                        if (!proof('arm')) throw Error('parent not armed');
+                        if (change === 'veil') document.querySelector('div').hidden = false;
+                        if (change === 'detach') frame.remove();
+                        if (change === 'replace') frame.replaceWith(frame.cloneNode());
+                        return proof('stop');
+                    }""", change)
+                    self.assertIs(ok, change == "clean")
             browser.close()
 
     def test_original_field_only(self) -> None:

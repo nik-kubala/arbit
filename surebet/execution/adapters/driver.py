@@ -139,8 +139,18 @@ _FENCE_JS = r"""(el, [x, y, parent]) => {
         const control = n === el || n.matches('a,button,label,[role=button],[role=link],[onclick],[data-action]');
         let label = '';
         if (control && !n.matches('input,textarea,select,iframe') && !n.isContentEditable) {
-            if (n.querySelector('input,textarea,select,[contenteditable]')) throw Error();
-            label = n.innerText ?? n.textContent;
+            const fields = 'input,textarea,select,[contenteditable]';
+            if (!n.querySelector(fields)) {
+                label = n.innerText ?? n.textContent;
+            } else {
+                if (n === el) throw Error();
+                // A wrapping label or action container can have sibling fields.
+                const walker = document.createTreeWalker(n, NodeFilter.SHOW_TEXT, {
+                    acceptNode: t => t.parentElement.closest(fields) ?
+                        NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT
+                });
+                while (walker.nextNode()) label += walker.currentNode.data;
+            }
         }
         return JSON.stringify([attrs, label]);
     };
@@ -157,7 +167,22 @@ _FENCE_JS = r"""(el, [x, y, parent]) => {
             n.onclick || n.onmousedown || n.onpointerdown) throw Error();
     for (let n = leaf; n; n = n.parentElement)
         path.push([n, meaning(n), n.onclick, n.onpointerdown, n.onmousedown]);
+    // A submitter can be outside its form. Bind the actual owner and resolved
+    // destination, not just the button's form attribute or the form's id.
+    const form = el.form;
+    const expectsSubmit = !!form && el.matches('button,input') && el.type === 'submit';
+    const destination = () => JSON.stringify([
+        form.action, form.target, form.method, form.enctype, form.noValidate,
+        el.formAction, el.formTarget, el.formMethod, el.formEnctype, el.formNoValidate,
+        document.querySelector('base[target]')?.target
+    ]);
+    const originalDestination = expectsSubmit ? destination() : null;
+    const ownerIsValid = () => form instanceof HTMLFormElement && form.isConnected &&
+        typeof form.action === 'string' && typeof form.target === 'string' &&
+        typeof form.method === 'string' && typeof form.enctype === 'string' &&
+        typeof form.noValidate === 'boolean' && destination() === originalDestination;
     const valid = () => {
+        if (el.form !== form || (expectsSubmit && (el.type !== 'submit' || !ownerIsValid()))) return false;
         if (!el.isConnected || !el.contains(leaf) || document.elementFromPoint(x,y) !== leaf ||
             rect().some((v,i) => v !== box[i])) return false;
         let n = leaf;
@@ -208,17 +233,24 @@ _FENCE_JS = r"""(el, [x, y, parent]) => {
     }
     const events = ['pointerdown','mousedown','pointerup','mouseup','click'];
     const watched = [...events, 'auxclick', 'dblclick', 'contextmenu', 'submit'];
-    let step = 0, rejected = false, armed = false, timer;
+    let step = 0, rejected = false, armed = false, timer, click, submitted = false;
     function capture(e) {
-        if (!e.isTrusted) return;
+        if (!e.isTrusted && e.type !== 'submit' && e.type !== 'click') return;
         try {
+            if (e.isTrusted && e.type === 'submit' && !parent && !rejected && expectsSubmit && !submitted &&
+                step === events.length && click.eventPhase === Event.NONE && !click.defaultPrevented &&
+                e.submitter === el && e.target === form && valid()) {
+                submitted = true;
+                return;
+            }
             // Blink snaps fractional iframe offsets to device pixels.
             const at = (actual, expected) => actual === expected ||
                 (window !== window.top && Math.abs(actual - expected) < 1);
-            if (!parent && !rejected && e.type === events[step] && e.button === 0 &&
+            if (e.isTrusted && !parent && !rejected && e.type === events[step] && e.button === 0 &&
                 at(e.clientX, x) && at(e.clientY, y) && e.target === leaf &&
                 document.elementFromPoint(e.clientX, e.clientY) === leaf &&
                 e.composedPath().includes(el) && valid()) {
+                if (e.type === 'click') click = e;
                 step++;
                 return;
             }
@@ -238,9 +270,12 @@ _FENCE_JS = r"""(el, [x, y, parent]) => {
     }
     return (op, node) => {
         if (op === 'stop') {
-            const ok = armed && !rejected && step === (parent ? 0 : events.length);
-            stop();
-            return ok;
+            try {
+                return armed && !rejected && (parent ? step === 0 && valid() :
+                    step === events.length && submitted === expectsSubmit);
+            } finally {
+                stop();
+            }
         }
         if (op === 'cancel') { rejected = true; return true; }
         if (op === 'field') {
@@ -281,7 +316,10 @@ _FENCE_JS = r"""(el, [x, y, parent]) => {
         timer = setTimeout(stop, 6500);
         for (const name of watched)
             window.addEventListener(name, capture, {capture:true, passive:false});
-        return {x:el.clientLeft, y:el.clientTop};
+        // Playwright's click position uses CSS borders. Input clientLeft can
+        // include padding even when the element is not scrollable.
+        const style = getComputedStyle(el);
+        return {x:parseFloat(style.borderLeftWidth), y:parseFloat(style.borderTopWidth)};
     };
 }"""
 
