@@ -828,6 +828,7 @@ class PrepareLegResult:
         """Bridge cleanly to ``surebet.execution.adapter.PrepareLegResult``."""
         rule = get_storno_rule(self.bookmaker)
         meta = dict(self.metadata)
+        meta.pop("_leg_identity", None)  # Browser-local proof, not an audit or wire field.
         meta["adapter_prepare_status"] = self.status.value
         meta["anomaly_code"] = self.anomaly_code.value
         if self.status == AdapterPrepareStatus.READY and self.ready and self.observed_odds is not None:
@@ -1290,6 +1291,29 @@ def _is_unsafe_control(el: BrowserElement) -> bool:
     if txt and _SUBMIT_TRAP_LABEL_RE.fullmatch(txt):
         return True
     return False
+
+
+@dataclass(frozen=True)
+class _LegIdentity:
+    request: tuple[str, str, Optional[str], str]
+    event_id: Optional[str]
+    evidence: tuple
+    labels: tuple[str, str, str]
+
+
+def _native_ids(el: BrowserElement) -> Optional[tuple]:
+    """Record both sources: losing a child ID is a change even if the row still agrees."""
+    evidence = []
+    for attr in ("data-event-id", "data-market-id", "data-selection-id"):
+        own = el.get_attribute(attr)
+        children = el.query_all(f"[{attr}]")
+        if len(children) > 1 or (own is not None and not own.strip()):
+            return None
+        child = children[0].get_attribute(attr) if children else None
+        if children and (not child or not child.strip() or (own is not None and own != child)):
+            return None
+        evidence.append((own, child))
+    return tuple(evidence)
 
 
 def _validate_whole_euro_stake(stake_eur: Any) -> tuple[Optional[int], Optional[str]]:
@@ -2254,16 +2278,17 @@ class BaseBrowserExecutionAdapter:
         return True, "ok"
 
     def _read_betslip_leg_info(self, leg_el: BrowserElement) -> dict[str, Any]:
+        raw_text = leg_el.inner_text()
         sel_id = leg_el.get_attribute("data-selection-id")
-        if not sel_id:
-            for id_sel in self._selectors.betslip_selection_id:
-                sub = leg_el.query_all(id_sel)
-                if sub:
-                    sel_id = sub[0].get_attribute("data-selection-id") or sub[0].get_attribute("data-id")
-                    if sel_id:
-                        break
-        if not sel_id:
-            sel_id = leg_el.get_attribute("data-id") or leg_el.get_attribute("id")
+        conflicting = False
+        for selector in self._selectors.betslip_selection_id:
+            children = leg_el.query_all(selector)
+            if not children:
+                continue
+            child_id = children[0].get_attribute("data-selection-id")
+            conflicting = len(children) != 1 or not child_id or (sel_id is not None and child_id != sel_id)
+            sel_id = child_id
+            break
 
         match_text = _first_element_text(leg_el, self._selectors.betslip_match) or ""
         selection_text = _first_element_text(leg_el, self._selectors.betslip_selection) or ""
@@ -2274,7 +2299,7 @@ class BaseBrowserExecutionAdapter:
             if attr_odds:
                 live_odds = parse_odds_decimal(attr_odds)
         if live_odds is None:
-            live_odds = _extract_odds_from_text(leg_el.inner_text())
+            live_odds = _extract_odds_from_text(raw_text)
 
         suspended = any(
             any(s_el.is_visible() for s_el in leg_el.query_all(s)) for s in self._selectors.betslip_suspended
@@ -2284,11 +2309,13 @@ class BaseBrowserExecutionAdapter:
 
         return {
             "selection_id": sel_id,
+            "identity_conflict": conflicting,
             "match_text": match_text,
             "selection_text": selection_text,
             "live_odds": live_odds,
             "suspended": suspended,
-            "full_text": _norm_text(leg_el.inner_text()),
+            "raw_text": raw_text,
+            "full_text": _norm_text(raw_text),
         }
 
     def _scan_stake_cap_banner(self) -> StakeCapBanner:
@@ -2320,17 +2347,14 @@ class BaseBrowserExecutionAdapter:
 
     def _read_betslip_payout_cents(self) -> Optional[int]:
         root = self._betslip_root()
-        for sel in self._selectors.betslip_payout:
-            els = root.query_all(sel) if root is not None else self._driver.query_all(sel)
-            if not els and root is not None:
-                els = self._driver.query_all(sel)
-            vis = [el for el in els if el.is_visible()]
-            if not vis:
-                continue
-            parsed = parse_eur_cents(vis[0].inner_text())
-            if parsed is not None:
-                return parsed
-        return None
+        if not self._selectors.betslip_payout:
+            return None
+        selector = ",".join(self._selectors.betslip_payout)
+        els = root.query_all(selector) if root is not None else self._driver.query_all(selector)
+        if not els and root is not None:
+            els = self._driver.query_all(selector)
+        vis = [el for el in els if el.is_visible()]
+        return parse_eur_cents(vis[0].inner_text()) if len(vis) == 1 else None
 
     def _locate_stake_input(self) -> tuple[Optional[str], Optional[BrowserElement], Optional[str]]:
         root = self._betslip_root()
@@ -2511,6 +2535,32 @@ class BaseBrowserExecutionAdapter:
                 return parsed
         return _extract_odds_from_text(el.inner_text())
 
+    def _pick_matches_request(self, el, *, market, selection, market_id, selection_id, event_name) -> bool:
+        """Source-specific checks may veto the same candidate, never choose a replacement."""
+        return (
+            bool(selection_id and selection_id.strip())
+            and el.get_attribute("data-selection-id") in (None, selection_id)
+            and (not market_id or el.get_attribute("data-market-id") in (None, market_id))
+            and (el.get_attribute("data-suspended") or "").strip().lower() != "true"
+            and el.is_enabled() and not _is_unsafe_control(el)
+        )
+
+    def _leg_labels_match(self, leg_info, *, market, selection, event_name) -> bool:
+        # Labels can veto native IDs, never supply them. Composite labels belong to the parser.
+        event = _norm_ci(leg_info.get("match_text"))
+        title = _norm_ci(leg_info.get("market_text"))
+        choice = _norm_ci(leg_info.get("selection_text"))
+        if event and event_name and event != _norm_ci(event_name):
+            return False
+        if title:
+            return title == _norm_ci(market) and choice == _norm_ci(selection)
+        # A native verifier can bind a displayed alias to a different request code.
+        if type(self)._verify_betslip_leg_matches is not BaseBrowserExecutionAdapter._verify_betslip_leg_matches:
+            return True
+        return not choice or choice in (
+            _norm_ci(selection), _norm_ci(f"{market}: {selection}"), _norm_ci(f"{market} : {selection}")
+        )
+
     def _verify_betslip_leg_matches(
         self,
         leg_info: Mapping[str, Any],
@@ -2518,17 +2568,81 @@ class BaseBrowserExecutionAdapter:
         selection: str,
         selection_id: Optional[str],
     ) -> bool:
-        leg_sid = leg_info.get("selection_id")
-        if selection_id and leg_sid:
-            if leg_sid == selection_id or leg_sid.endswith(f"-{selection_id}"):
-                return True
+        return bool(selection_id and selection_id.strip() and leg_info.get("selection_id") == selection_id)
+
+    def _leg_identity(self, el, info, *, market, selection, market_id, selection_id):
+        """Freeze only identifiers and scoped labels. Odds, times and payouts are not identity."""
+        if (info.get("identity_conflict") or not selection_id or not selection_id.strip()
+                or info.get("selection_id") != selection_id
+                or not self._verify_betslip_leg_matches(info, selection=selection, selection_id=selection_id)):
+            return None
+        attrs = _native_ids(el)
+        if attrs is None:
+            return None
+        ids = (info.get("event_id"), info.get("market_id"), info["selection_id"])
+        for (own, child), parsed in zip(attrs, ids):
+            if parsed is not None and (not isinstance(parsed, str) or not parsed.strip()
+                                       or (own or child) not in (None, parsed)):
+                return None
+        if market_id and (ids[1] or attrs[1][0] or attrs[1][1]) not in (None, market_id):
+            return None
+        labels = tuple(_norm_ci(info.get(k)) for k in ("match_text", "market_text", "selection_text"))
+        return _LegIdentity((market, selection, market_id, selection_id), ids[0] or attrs[0][0] or attrs[0][1],
+                            (attrs, ids), labels)
+
+    def _same_leg(self, el, info, identity) -> bool:
+        if not identity or info["suspended"]:
             return False
-        target_sel = _norm_ci(selection)
-        if not target_sel:
-            return True
-        leg_sel = _norm_ci(leg_info.get("selection_text"))
-        full = _norm_ci(leg_info.get("full_text"))
-        return target_sel == leg_sel or target_sel in leg_sel or target_sel in full
+        market, selection, market_id, selection_id = identity.request
+        return self._leg_identity(el, info, market=market, selection=selection,
+                                  market_id=market_id, selection_id=selection_id) == identity
+
+    def _still_valid(self, identity, min_odds, *, observed_odds=None) -> bool:
+        rows = self._betslip_leg_elements()
+        if len(rows) != 1:
+            return False
+        info = self._read_betslip_leg_info(rows[0])
+        return (self._same_leg(rows[0], info, identity)
+                and info["live_odds"] is not None and info["live_odds"] >= min_odds
+                and (observed_odds is None or info["live_odds"] == observed_odds))
+
+    def _final_slip_matches(self, identity, stake_cents, odds, payout_cents) -> bool:
+        # A fresh read-only observation after scroll, never a fallback for failed fill proof.
+        selector, field, error = self._locate_stake_input()
+        if error or field is None or not self._stake_field_matches(field, selector):
+            return False
+        if parse_eur_cents(field.input_value()) != stake_cents:
+            return False
+        payout = self._read_betslip_payout_cents()
+        if payout is None or payout <= stake_cents or (payout_cents is not None and payout != payout_cents):
+            return False
+        bounds = _expected_payout_bounds_cents(stake_cents, odds)
+        return (min(abs(payout - amount) for amount in bounds) <= 2
+                and self._still_valid(identity, odds, observed_odds=odds))
+
+    @staticmethod
+    def _prepared_identity(prepared):
+        identity = prepared.metadata.get("_leg_identity")
+        expected = (prepared.market, prepared.selection, prepared.market_id, prepared.selection_id)
+        return identity if isinstance(identity, _LegIdentity) and identity.request == expected else None
+
+    @staticmethod
+    def _stake_field_matches(el, selector) -> bool:
+        # Check the resolved field itself, not another lookup that might find a replacement.
+        if (not selector or _is_unsafe_control(el) or el.get_attribute("readonly") is not None
+                or (el.get_attribute("type") or "text").lower() not in ("text", "number", "tel")
+                or (el.get_attribute("autocomplete") or "").lower() not in ("", "off")
+                or re.search(r"otp|password|passwd|passcode|sms.?code|one.?time|verification|security.?code|"
+                             r"2fa|mfa|pin\b|cvv|cvc|heslo|overovací", " ".join(
+                    el.get_attribute(k) or "" for k in ("id", "name", "aria-label", "placeholder", "title",
+                                                        "data-test", "data-atid")), re.I)):
+            return False
+        for alternative in selector.split(","):
+            attrs = re.findall(r'\[([\w-]+)(?:="([^"]*)")?\]', alternative)
+            if attrs and all((el.get_attribute(k) is not None if not v else el.get_attribute(k) == v)
+                             for k, v in attrs):
+                return True
+        return False
 
     # ------------------------------------------------------------------
     # 2. prepare_leg()
@@ -2991,6 +3105,16 @@ class BaseBrowserExecutionAdapter:
                 audit_seq=seq,
             )
 
+        def pick_matches() -> bool:
+            return self._pick_matches_request(target_el, market=market, selection=selection,
+                                              market_id=market_id, selection_id=selection_id, event_name=event_name)
+
+        pick_ids = _native_ids(target_el)
+        if (not pick_ids or not pick_matches()
+                or (pick_ids[2][1] is not None and pick_ids[2][1] != selection_id)
+                or (market_id and pick_ids[1][1] not in (None, market_id))):
+            return _fail(AdapterPrepareStatus.SELECTION_AMBIGUOUS, "selection_identity_mismatch", health=health)
+        pick_event_id = pick_ids[0][0] or pick_ids[0][1]
         pick_xy, pick_err = self._prepare_click_target(target_el)
         if pick_err is not None or pick_xy is None:
             seq = self._record_audit(
@@ -3016,6 +3140,12 @@ class BaseBrowserExecutionAdapter:
             )
         pick_text = _norm_text(target_el.inner_text())
         before_pick_png = self._safe_screenshot()
+        if not pick_matches() or _native_ids(target_el) != pick_ids:
+            return _fail(AdapterPrepareStatus.SELECTION_AMBIGUOUS, "selection_changed_before_click", health=health)
+        final_pick_odds = self._read_candidate_odds(target_el)
+        if final_pick_odds is None or final_pick_odds < min_odds:
+            return _fail(AdapterPrepareStatus.ODDS_DROPPED, "selection_odds_unverified_before_click",
+                         observed_odds=final_pick_odds, health=health)
         try:
             target_el.click()
         except BrowserDriverError as exc:
@@ -3104,9 +3234,7 @@ class BaseBrowserExecutionAdapter:
         # Re-query betslip legs after post_pick_health / DOM capture so SPA hydration
         # (e.g. Vue replacing an optimistic betslip leg node) or CDP nodeId invalidation
         # cannot leave legs[0] pointing at a detached node.
-        refreshed_legs = self._betslip_leg_elements()
-        if refreshed_legs:
-            legs = refreshed_legs
+        legs = self._betslip_leg_elements()
         if len(legs) != 1:
             return _fail(
                 AdapterPrepareStatus.SELECTION_NOT_FOUND if len(legs) == 0 else AdapterPrepareStatus.BETSLIP_NOT_EMPTY,
@@ -3140,7 +3268,10 @@ class BaseBrowserExecutionAdapter:
                 health=post_pick_health,
                 audit_seq=odds_seq,
             )
-        if not self._verify_betslip_leg_matches(leg_info, selection=selection, selection_id=selection_id):
+        identity = self._leg_identity(legs[0], leg_info, market=market, selection=selection,
+                                      market_id=market_id, selection_id=selection_id)
+        if (not identity or (pick_event_id and identity.event_id not in (None, pick_event_id))
+                or not self._leg_labels_match(leg_info, market=market, selection=selection, event_name=event_name)):
             return _fail(
                 AdapterPrepareStatus.SELECTION_AMBIGUOUS,
                 "betslip_leg_selection_mismatch",
@@ -3210,6 +3341,8 @@ class BaseBrowserExecutionAdapter:
                 audit_seq=seq,
             )
 
+        if not self._stake_field_matches(stake_el, stake_sel):
+            return _fail(AdapterPrepareStatus.ERROR, "stake_input_identity_mismatch", health=post_pick_health)
         stake_xy, stake_xy_err = self._prepare_click_target(stake_el)
         if stake_xy_err is not None or stake_xy is None:
             seq = self._record_audit(
@@ -3237,6 +3370,9 @@ class BaseBrowserExecutionAdapter:
             )
 
         before_stake_png = self._safe_screenshot()
+        if not self._still_valid(identity, min_odds) or not self._stake_field_matches(stake_el, stake_sel):
+            return _fail(AdapterPrepareStatus.SELECTION_AMBIGUOUS, "identity_changed_before_stake",
+                         health=post_pick_health)
         try:
             stake_el.fill(str(valid_stake))
         except BrowserDriverError as exc:
@@ -3268,11 +3404,7 @@ class BaseBrowserExecutionAdapter:
             )
         self._driver.wait_ms(150)
 
-        readback_raw = stake_el.input_value()
-        if not readback_raw:
-            _rsel, fresh_stake_el, _rerr = self._locate_stake_input()
-            if fresh_stake_el is not None:
-                readback_raw = fresh_stake_el.input_value()
+        readback_raw = stake_el.input_value() if self._stake_field_matches(stake_el, stake_sel) else ""
         readback_cents = parse_eur_cents(readback_raw)
         after_stake_png = self._safe_screenshot()
         after_stake_dom = self._capture_dom_html(self._selectors.betslip_wrapper)
@@ -3353,6 +3485,9 @@ class BaseBrowserExecutionAdapter:
                 health=post_pick_health,
                 audit_seq=fill_seq,
             )
+        if not self._same_leg(fresh_legs[0], fresh_info, identity):
+            return _fail(AdapterPrepareStatus.SELECTION_AMBIGUOUS, "betslip_leg_changed_after_stake",
+                         health=post_pick_health, audit_seq=fill_seq)
         if fresh_odds is None or fresh_odds < min_odds:
             return _fail(
                 AdapterPrepareStatus.ODDS_DROPPED,
@@ -3424,6 +3559,9 @@ class BaseBrowserExecutionAdapter:
                 audit_seq=seq,
             )
 
+        if not self._final_slip_matches(identity, stake_cents, fresh_odds, payout_cents):
+            return _fail(AdapterPrepareStatus.SELECTION_AMBIGUOUS, "betslip_changed_before_ready",
+                         health=post_pick_health, audit_seq=fill_seq)
         stage_timings["fill_stake_ms"] = round(max(0.0, (time.monotonic() - stake_t0) * 1000.0), 2)
         ready_wall_ts = time.time()
         timings_out = _snapshot_timings(ready_at=ready_wall_ts)
@@ -3441,7 +3579,7 @@ class BaseBrowserExecutionAdapter:
             observed_odds=fresh_odds,
             potential_payout_cents=payout_cents,
             max_stake_cents=post_cap.offered_max_stake_cents if post_cap.detected else None,
-            selection_id=fresh_info["selection_id"] or selection_id,
+            selection_id=selection_id,
             market_id=market_id,
             submit_selector=sub_sel,
             submit_xy=sub_xy,
@@ -3454,6 +3592,7 @@ class BaseBrowserExecutionAdapter:
             audit_step_seq=fill_seq,
             metadata={
                 "selector_status": self._selectors.selector_status,
+                "_leg_identity": identity,
                 "selection_selector": sel_css,
                 "stake_selector": stake_sel,
                 "timings": timings_out,
@@ -3679,9 +3818,8 @@ class BaseBrowserExecutionAdapter:
                 observed_odds=observed_odds,
                 health=health,
             )
-        if not self._verify_betslip_leg_matches(
-            leg_info, selection=prepared.selection, selection_id=prepared.selection_id
-        ):
+        identity = self._prepared_identity(prepared)
+        if not self._same_leg(legs[0], leg_info, identity):
             return _fail(
                 AdapterPrepareStatus.SELECTION_AMBIGUOUS,
                 "recheck_betslip_selection_mismatch",
@@ -3715,6 +3853,8 @@ class BaseBrowserExecutionAdapter:
                 observed_odds=observed_odds,
                 health=health,
             )
+        if not self._stake_field_matches(stake_el, stake_sel):
+            return _fail(AdapterPrepareStatus.SUBMIT_UNAVAILABLE, "recheck_stake_input_identity_mismatch", health=health)
         current_dom_raw = stake_el.input_value()
         current_dom_cents = parse_eur_cents(current_dom_raw)
         fill_seq: Optional[int] = prepared.audit_step_seq
@@ -3751,6 +3891,9 @@ class BaseBrowserExecutionAdapter:
                     reported_stake_eur=dom_stake_eur,
                 )
             before_png = self._safe_screenshot()
+            if not self._still_valid(identity, min_odds) or not self._stake_field_matches(stake_el, stake_sel):
+                return _fail(AdapterPrepareStatus.SELECTION_AMBIGUOUS, "recheck_identity_changed_before_stake",
+                             health=health, reported_stake_eur=dom_stake_eur)
             try:
                 stake_el.fill(str(valid_stake))
             except BrowserDriverError as exc:
@@ -3782,11 +3925,7 @@ class BaseBrowserExecutionAdapter:
                     reported_stake_eur=dom_stake_eur,
                 )
             self._driver.wait_ms(150)
-            readback_raw = stake_el.input_value()
-            if not readback_raw:
-                _rs, fresh_el, _re = self._locate_stake_input()
-                if fresh_el is not None:
-                    readback_raw = fresh_el.input_value()
+            readback_raw = stake_el.input_value() if self._stake_field_matches(stake_el, stake_sel) else ""
             readback_cents = parse_eur_cents(readback_raw)
             after_png = self._safe_screenshot()
             fill_ok = readback_cents == stake_cents
@@ -3829,6 +3968,9 @@ class BaseBrowserExecutionAdapter:
                 )
             fresh_info = self._read_betslip_leg_info(fresh_legs[0])
             observed_odds = fresh_info["live_odds"]
+            if not fresh_info["suspended"] and not self._same_leg(fresh_legs[0], fresh_info, identity):
+                return _fail(AdapterPrepareStatus.SELECTION_AMBIGUOUS, "recheck_betslip_changed_after_stake",
+                             health=health, audit_seq=fill_seq, reported_stake_eur=dom_stake_eur)
             if fresh_info["suspended"] or observed_odds is None or observed_odds < min_odds:
                 return _fail(
                     AdapterPrepareStatus.SELECTION_SUSPENDED if fresh_info["suspended"] else AdapterPrepareStatus.ODDS_DROPPED,
@@ -3919,6 +4061,9 @@ class BaseBrowserExecutionAdapter:
                 reported_stake_eur=dom_stake_eur,
             )
 
+        if not self._final_slip_matches(identity, stake_cents, observed_odds, payout_cents):
+            return _fail(AdapterPrepareStatus.SELECTION_AMBIGUOUS, "recheck_betslip_changed_before_ready",
+                         health=health, audit_seq=fill_seq, reported_stake_eur=dom_stake_eur)
         token = f"prep-{self._bookmaker}-{secrets.token_hex(8)}"
         return PrepareLegResult(
             ready=True,
@@ -3933,7 +4078,7 @@ class BaseBrowserExecutionAdapter:
             observed_odds=observed_odds,
             potential_payout_cents=payout_cents,
             max_stake_cents=post_cap.offered_max_stake_cents if post_cap.detected else None,
-            selection_id=leg_info["selection_id"] or prepared.selection_id,
+            selection_id=prepared.selection_id,
             market_id=prepared.market_id,
             submit_selector=sub_sel,
             submit_xy=sub_xy,
@@ -3947,6 +4092,7 @@ class BaseBrowserExecutionAdapter:
             metadata={
                 "selector_status": self._selectors.selector_status,
                 "rechecked_in_place": True,
+                "_leg_identity": identity,
                 "stake_selector": stake_sel,
             },
         )
@@ -4217,9 +4363,8 @@ class BaseBrowserExecutionAdapter:
                 audit_step_seq=seq,
             )
 
-        if not self._verify_betslip_leg_matches(
-            leg_info, selection=prepared_leg.selection, selection_id=prepared_leg.selection_id
-        ):
+        identity = self._prepared_identity(prepared_leg)
+        if not self._same_leg(legs[0], leg_info, identity):
             seq = self._record_audit(
                 audit=eff_audit,
                 leg=leg,
@@ -4303,7 +4448,8 @@ class BaseBrowserExecutionAdapter:
             )
 
         _stake_sel, stake_el, stake_err = self._locate_stake_input()
-        stake_value = stake_el.input_value() if stake_el is not None and stake_err is None else None
+        stake_value = (stake_el.input_value() if stake_el is not None and stake_err is None
+                       and self._stake_field_matches(stake_el, _stake_sel) else None)
         if stake_value is None or parse_eur_cents(stake_value) != prepared_leg.stake_cents:
             seq = self._record_audit(
                 audit=eff_audit,
@@ -4412,6 +4558,18 @@ class BaseBrowserExecutionAdapter:
             dom_snapshot=betslip_dom,
             mark_click=False,
         )
+
+        if not self._final_slip_matches(identity, prepared_leg.stake_cents, live_odds, None):
+            seq = self._record_audit(
+                audit=eff_audit, leg=leg, state="PRE_SUBMIT", action="pre_submit_check",
+                outcome="betslip_changed", error="betslip_changed_before_final_check",
+                error_code=AnomalyCode.DOM_SELECTOR_MISSING.value, after_screenshot=self._safe_screenshot(),
+            )
+            return SubmitLegResult(
+                status=AdapterSubmitStatus.ABORTED, bookmaker=self._bookmaker, dry_run=dry_run,
+                observed_at=self._now(now_ts), anomaly_code=AnomalyCode.DOM_SELECTOR_MISSING,
+                reason="pre_submit_betslip_changed", session_health=health, audit_step_seq=seq,
+            )
 
         # Final pre-submit / DRY_RUN_HALT revalidation: overlay may have appeared
         # after the earlier _prepare_click_target (e.g. /kurzy promo). Non-clicking only.

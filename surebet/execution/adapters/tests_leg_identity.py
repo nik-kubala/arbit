@@ -1,0 +1,314 @@
+"""Offline only: same price and payout must never authorize a different leg."""
+import unittest
+from dataclasses import replace
+from unittest.mock import patch
+
+from .base import AdapterPrepareStatus, AdapterSubmitStatus
+from .fortuna import FortunaSKAdapter
+from .tests_adapters import FakeElement, _build_fortuna_match_driver
+
+
+SID = 'ufo:opt:m1-k1-1'
+MID = 'ufo:mkt:m1-k1'
+ROW = '[data-test="betslip-leg"]'
+FIELD = 'input[data-test="betslip-payin-input"]'
+
+
+class LegIdentityTest(unittest.TestCase):
+    def fixture(self):
+        driver, state = _build_fortuna_match_driver()
+        self.adapter = FortunaSKAdapter(driver, poll_interval_s=.01)
+        self.state = state
+        self.slip = state['betslip_wrapper'].children
+        self.field = state['stake_el']
+        pick = state['pick_btn']
+        click = pick.on_click
+
+        def selected(el):
+            click(el)
+            self.row = self.slip[ROW][0]
+            self.row.attrs.update({'data-market-id': MID, 'data-event-id': '42'})
+
+        pick.on_click = selected
+        self.addCleanup(lambda: self.assertEqual(state['submit_btn'].click_count, 0))
+
+    def prepare(self):
+        return self.adapter.prepare_leg('https://www.ifortuna.sk/match/1', 'Zápas', 'Slovan', 5, '2.10',
+                                        selection_id=SID, market_id=MID)
+
+    def change(self, kind):
+        attrs = self.row.attrs
+        child = self.row.children['[data-selection-id]'][0]
+        if kind in ('other', 'missing', 'suffix'):
+            new = {'other': 'B', 'suffix': 'other-' + SID, 'missing': None}[kind]
+            attrs['data-selection-id'] = child.attrs['data-selection-id'] = new
+        elif kind == 'conflict':
+            child.attrs['data-selection-id'] = 'B'
+        elif kind == 'multiple':
+            self.row.children['[data-selection-id]'].append(FakeElement(attrs={'data-selection-id': 'B'}))
+        elif kind == 'event':
+            attrs['data-event-id'] = '43'
+        elif kind in ('child_market', 'child_event'):
+            key = 'data-market-id' if kind == 'child_market' else 'data-event-id'
+            self.row.children[f'[{key}]'] = [FakeElement(attrs={key: '999'})]
+        elif kind == 'lost_child':
+            del self.row.children['[data-selection-id]']
+        elif kind == 'market':
+            attrs['data-market-id'] = 'foreign'
+        elif kind == 'no_market':
+            attrs.pop('data-market-id')
+        elif kind == 'label':
+            self.row.children['[data-test="betslip-leg-selection"]'][0].text = 'Not Slovan'
+        elif kind == 'second_row':
+            self.slip[ROW].append(FakeElement(text='other'))
+        elif kind == 'suspended':
+            attrs['data-suspended'] = 'true'
+        elif kind == 'odds':
+            self.state['leg_odds_el'].text = '1.50'
+        elif kind == 'stake':
+            self.field.value = '6'
+        elif kind == 'payout':
+            self.slip['[data-test="betslip-potential-win"]'][0].text = '77,00 €'
+        elif kind == 'duplicate_payout':
+            self.slip['[data-test="betslip-potential-win"]'].append(FakeElement(text='77,00 €'))
+        elif kind == 'duplicate_field':
+            self.slip[FIELD].append(FakeElement(value='6', attrs=dict(self.field.attrs)))
+        elif kind == 'otp':
+            self.field.attrs['autocomplete'] = 'one-time-code'
+            self.field.input_value = lambda: self.fail('OTP field read')
+        elif kind == 'password':
+            self.field.attrs['type'] = 'password'
+            self.field.input_value = lambda: self.fail('password field read')
+        else:
+            self.fail(kind)
+
+    def attempt(self, refill):
+        if not refill:
+            return self.prepare
+        original = self.prepare()
+        self.assertTrue(original.ready, original.reason)
+        return lambda: self.adapter.recheck_prepared_leg(original, new_stake_eur=7)
+
+    def test_first_read_rejects_market_mismatch_missing_conflicting_and_suffix_ids(self):
+        for kind in ('market', 'missing', 'suffix', 'conflict', 'multiple', 'child_market', 'child_event'):
+            with self.subTest(kind=kind):
+                self.fixture()
+                click = self.state['pick_btn'].on_click
+                self.state['pick_btn'].on_click = lambda el: (click(el), self.change(kind))
+                self.assertFalse(self.prepare().ready)
+                self.assertEqual(self.field.fill_history, [])
+
+    def test_hydration_cannot_replace_the_event_and_market_under_the_same_id(self):
+        sid = 'ufo:opt:1yk-008-02g-01'
+        driver, state = _build_fortuna_match_driver(odds='2.16', selection_id=sid)
+        slip = state['betslip_wrapper']
+        query = slip.query_all
+        rows = [FakeElement(), FakeElement(
+            text='dnes 20:30\nCrystal Palace - Sunderland\nPočet gólov 2.5: Menej ako 2.5\n2.16',
+            children={'[data-selection-id]': [FakeElement(
+                text='Počet gólov 2.5: Menej ako 2.5', attrs={'data-selection-id': sid})]})]
+        seen = []
+
+        def hydrate(selector):
+            result = query(selector)
+            if selector == ROW and result:
+                seen.append(rows[bool(seen)])
+                return [seen[-1]]
+            return result
+
+        slip.query_all = hydrate
+        result = FortunaSKAdapter(driver).prepare_leg(
+            'https://www.ifortuna.sk/stavkovanie/futbal/slovan-trnava', 'Zápas', 'Slovan', 5,
+            '2.10', selection_id=sid)
+        self.assertEqual(seen[:2], rows)
+        self.assertFalse(result.ready)
+        self.assertEqual(state['stake_el'].fill_history, [])
+        self.assertEqual(state['submit_clicks'], 0)
+
+    def test_no_choice_without_a_nonempty_exact_native_key(self):
+        self.fixture()
+        for requested, shown in ((None, None), (' ', ' '), ('777', 'te-pick-simple-556-777'), ('777', None)):
+            with self.subTest(requested=requested, shown=shown):
+                self.assertFalse(self.adapter._verify_betslip_leg_matches(
+                    dict(selection_id=shown, full_text='1.95', selection_text='1'),
+                    selection='1', selection_id=requested))
+
+    def test_wrong_pick_never_pressed_even_after_the_screenshot(self):
+        for late in (False, True):
+            with self.subTest(late=late):
+                self.fixture()
+                pick = self.state['pick_btn']
+                if late:
+                    pick.assert_hit_target = lambda: setattr(self.adapter, '_safe_screenshot',
+                        lambda: pick.attrs.update({'data-selection-id': 'B'}))
+                else:
+                    pick.attrs['data-market-id'] = 'B'
+                self.assertFalse(self.prepare().ready)
+                self.assertEqual(pick.click_count, 0)
+
+    def test_both_fills_keep_the_original_leg(self):
+        for refill in (False, True):
+            for kind in ('other', 'suffix', 'missing', 'market', 'no_market', 'event', 'label', 'multiple',
+                         'child_event', 'child_market', 'lost_child'):
+                with self.subTest(refill=refill, kind=kind):
+                    self.fixture()
+                    attempt = self.attempt(refill)
+                    fill = self.field.on_fill
+                    self.field.on_fill = lambda el, value: (fill(el, value), self.change(kind))
+                    result = attempt()
+                    self.assertFalse(result.ready)
+                    self.assertEqual(result.selection_id, SID)
+                    self.assertIsNone(result.prepare_token)
+                    self.assertEqual(self.field.fill_history, ['5', '7'] if refill else ['5'])
+
+    def test_no_write_to_repurposed_field_or_changed_leg(self):
+        for refill in (False, True):
+            for kind in ('market', 'otp', 'different_role', 'password'):
+                with self.subTest(refill=refill, kind=kind):
+                    self.fixture()
+                    attempt = self.attempt(refill)
+                    if kind == 'market':
+                        self.field.assert_hit_target = lambda: self.change('market')
+                    else:
+                        attrs = {'otp': {'autocomplete': 'one-time-code'}, 'password': {'type': 'password'},
+                                 'different_role': {'data-test': 'bonus'}}[kind]
+                        self.field.attrs.update(attrs)
+                    self.assertFalse(attempt().ready)
+                    self.assertEqual(self.field.fill_history, ['5'] if refill else [])
+
+    def test_never_read_an_input_repurposed_during_fill(self):
+        for refill in (False, True):
+            for kind in ('otp', 'password'):
+                with self.subTest(refill=refill, kind=kind):
+                    self.fixture()
+                    attempt = self.attempt(refill)
+                    self.field.on_fill = lambda el, value: self.change(kind)
+                    self.assertFalse(attempt().ready)
+                    self.assertEqual(self.field.fill_history, ['5', '7'] if refill else ['5'])
+
+    def test_blank_readback_cannot_borrow_a_matching_second_field(self):
+        for refill in (False, True):
+            with self.subTest(refill=refill):
+                self.fixture()
+                attempt = self.attempt(refill)
+                fill = self.field.on_fill
+
+                def replace_field(el, value):
+                    fill(el, value)
+                    el.value = ''
+                    el.attrs['value'] = value
+                    self.slip[FIELD] = [FakeElement(value=value, attrs=dict(el.attrs))]
+
+                self.field.on_fill = replace_field
+                with patch.object(self.adapter, '_locate_stake_input', wraps=self.adapter._locate_stake_input) as locate:
+                    result = attempt()
+                self.assertFalse(result.ready)
+                self.assertIn('readback_mismatch', result.reason)
+                self.assertEqual(locate.call_count, 1)
+
+    def test_late_change_while_locating_submit_vetoes_ready_even_without_refill(self):
+        for stage in ('prepare', 'refill', 'recheck'):
+            for kind in ('event', 'stake', 'payout', 'duplicate_payout', 'duplicate_field', 'otp', 'password'):
+                with self.subTest(stage=stage, kind=kind):
+                    self.fixture()
+                    if stage == 'recheck':
+                        original = self.prepare()
+                        self.assertTrue(original.ready)
+                        attempt = lambda: self.adapter.recheck_prepared_leg(original)
+                    else:
+                        attempt = self.attempt(stage == 'refill')
+                    with patch.object(self.state['submit_btn'], 'scroll_into_view',
+                                      side_effect=lambda: self.change(kind)) as scroll:
+                        result = attempt()
+                    scroll.assert_called_once()
+                    self.assertFalse(result.ready)
+                    self.assertIsNone(result.prepare_token)
+
+    def test_fill_readback_is_consumed_once_on_the_same_element(self):
+        for refill in (False, True):
+            with self.subTest(refill=refill):
+                self.fixture()
+                attempt = self.attempt(refill)
+                reads = []
+
+                def read():
+                    reads.append(tuple(self.field.fill_history))
+                    if self.field.value == ('7' if refill else '5'):
+                        self.slip[FIELD] = [FakeElement(value=self.field.value, attrs=dict(self.field.attrs))]
+                    return self.field.value
+
+                self.field.input_value = read
+                self.assertTrue(attempt().ready)
+                self.assertEqual(reads, [('5',), ('5', '7')] if refill else [('5',)])
+
+    def test_recheck_cannot_establish_a_new_identity_or_lose_the_original(self):
+        self.fixture()
+        original = self.prepare()
+        self.assertTrue(original.ready, original.reason)
+        for altered in (replace(original, metadata={}), replace(original, market_id='foreign')):
+            self.assertFalse(self.adapter.recheck_prepared_leg(altered).ready)
+        self.change('event')
+        self.assertFalse(self.adapter.recheck_prepared_leg(original, new_stake_eur=7).ready)
+        self.assertEqual(self.field.fill_history, ['5'])
+        self.assertEqual(self.adapter.submit_leg(original, dry_run=True).status, AdapterSubmitStatus.ABORTED)
+
+    def test_late_change_after_audit_aborts_before_dry_run_halt(self):
+        for kind in ('other', 'no_market', 'event', 'label', 'second_row', 'suspended', 'odds', 'stake',
+                     'payout', 'duplicate_payout', 'duplicate_field', 'otp', 'password'):
+            with self.subTest(kind=kind):
+                self.fixture()
+                original = self.prepare()
+                self.assertTrue(original.ready, original.reason)
+
+                def mutate(**kw):
+                    if kw.get('state') == 'PRE_SUBMIT' and kw.get('outcome') == 'ready':
+                        self.change(kind)
+
+                with patch.object(self.adapter, '_record_audit', side_effect=mutate):
+                    result = self.adapter.submit_leg(original, dry_run=True)
+                self.assertEqual(result.status, AdapterSubmitStatus.ABORTED)
+                self.assertEqual(self.state['submit_clicks'], 0)
+
+    def test_same_identity_new_price_refill_and_dry_run_halt(self):
+        self.fixture()
+        original = self.prepare()
+        self.assertTrue(original.ready, original.reason)
+        self.state['leg_odds_el'].text = '2.20'
+        self.row.text = self.row.text.replace('2.15', '2.20')
+        result = self.adapter.recheck_prepared_leg(original, new_stake_eur=7)
+        self.assertEqual(result.status, AdapterPrepareStatus.READY, result.reason)
+        self.assertEqual(result.potential_payout_cents, 1540)
+        self.assertEqual(self.adapter.submit_leg(result, dry_run=True).status, AdapterSubmitStatus.DRY_RUN_HALT)
+        self.assertEqual(self.state['submit_clicks'], 0)
+
+
+class SynottipIdentityTest(unittest.TestCase):
+    def test_same_price_row_swapped_during_pre_submit_audit(self):
+        from playwright.sync_api import sync_playwright
+        from tools.e2e.mock_bookmakers import chromium_executable
+        from .tests_synottip import Audit, HTML, URL, SynottipAdapter
+
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=chromium_executable(pw),
+                                         args=['--disable-background-networking'])
+            ctx = browser.new_context(offline=True, service_workers='block')
+            ctx.route('**/*', lambda r: r.fulfill(content_type='text/html; charset=utf-8', body=HTML)
+                      if r.request.url == URL else r.abort())
+            page = ctx.new_page()
+
+            class SwapOnAudit(Audit):
+                def record_step(self, **kw):
+                    if kw.get('state') == 'PRE_SUBMIT' and kw.get('outcome') == 'ready':
+                        page.locator('#row').evaluate('row => row.dataset.selectionId = "1070361245"')
+                    return super().record_step(**kw)
+
+            adapter = SynottipAdapter(page, audit=SwapOnAudit(), poll_interval_s=.01, action_timeout_s=.5)
+            ready = adapter.prepare_leg(URL, 'Výsledok', 'Domáci', 5, '2.00', expected_odds='2.10',
+                                        market_id='487660953', selection_id='1070361244', event_name='A - B')
+            self.assertTrue(ready.ready, ready.reason)
+            result = adapter.submit_leg(ready, dry_run=True)
+            self.assertEqual(result.status, AdapterSubmitStatus.ABORTED)
+            self.assertEqual(page.locator('#row').get_attribute('data-selection-id'), '1070361245')
+            self.assertEqual(page.evaluate('[picked, sent]'), [1, 0])
+            self.assertEqual(page.locator('input').input_value(), '5')
+            browser.close()
