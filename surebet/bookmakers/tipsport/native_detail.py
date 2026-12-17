@@ -166,6 +166,14 @@ def parse_detail(body: Mapping[str, Any], at: float) -> tuple[int, dict]:
                               "box_name_visible": box.get("nameVisible") if isinstance(
                                   box.get("nameVisible"), bool) else None,
                               "quarter_line": quarter_line}
+                    # Po zoskupení podľa eventId už nerozlíšime dve polovice z rôznych boxov.
+                    if group_id == "ASIAN_TOTAL-1/1" and match.get("superSportId") == 16:
+                        market["detail_total_pair"] = (
+                            table_id == "ttotal_2w_gp1-1" and event_stat_id == group_id
+                            and box.get("nameVisible") is False and box.get("name") in (None, "")
+                            and (box.get("quarterLine") is None or box.get("quarterLine") is False)
+                            and len(cells) == 2 and cell is cells[0] and isinstance(cells[1], Mapping)
+                            and cells[1].get("eventId") == event_id)
                     markets[event_id] = market
                     order.append(event_id)
                 market["selections"].append(selection)
