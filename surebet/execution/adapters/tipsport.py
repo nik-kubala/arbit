@@ -1,0 +1,130 @@
+"""Tipsport SK single, offline Phase B. No production registration.
+
+execution/storno.py: conditional online cancellation, at least 30 s if activated,
+not a fixed deadline. Never infer activation from elapsed time or a receipt.
+Authenticated controls are provisional; only the guest offer/row has R18 evidence.
+"""
+import re
+from decimal import Decimal
+
+from ..readers.selectors import TIPSPORT_SELECTORS as R
+from .base import ActiveSelectorMap, BaseBrowserExecutionAdapter, PilotLockError, _is_unsafe_control
+from .driver import BrowserDriverError, UnsafeNavigationUrlError
+
+_MATCH = re.compile(r'https://www\.tipsport\.sk/kurzy/zapas/[\w-]+/([0-9]+)(?:/co-sa-tipuje)?/?')
+_PRICE = re.compile(r'[0-9]+\.[0-9]{2}')
+
+TIPSPORT_ACTIVE_SELECTORS = ActiveSelectorMap(
+    bookmaker=R.bookmaker, dom_source='R18 guest + provisional offline authenticated controls',
+    logged_in_indicators=('header[data-logged-in="true"]',),
+    balance_display=('header[data-logged-in="true"] [data-atid="account-balance"]',),
+    guest_text_markers=R.guest_markers,
+    selection_candidates=('[data-id][data-event-id][data-atid^="content||ODD||"]',),
+    betslip_wrapper=R.betslip_wrapper, betslip_leg=R.betslip_leg,
+    betslip_suspended=R.betslip_suspended, betslip_empty_markers=R.betslip_empty_markers,
+    betslip_empty_texts=R.betslip_empty_texts, betslip_count=R.betslip_count,
+    betslip_remove_marker=R.betslip_remove_marker, require_empty_marker_before_pick=True,
+    betslip_stake_input=R.betslip_stake_input, betslip_payout=R.betslip_payout,
+    stake_cap_banner=R.stake_cap_banner, submit_button=('[data-atid="btnSubmit"]',),
+    ticket_receipt=R.ticket_receipt, open_ticket_row=R.open_ticket_row,
+    storno_button=('[data-storno-activated="true"] button[data-atid="btnStorno"]',),
+    storno_countdown=R.storno_countdown, ledger_credit_row=R.ledger_credit_row,
+    unsafe_action_selectors=R.unsafe_action_selectors,
+)
+
+
+class TipsportSKAdapter(BaseBrowserExecutionAdapter):
+    BOOKMAKER = R.bookmaker
+
+    def _default_selector_map(self):
+        return TIPSPORT_ACTIVE_SELECTORS
+
+    def prepare_leg(self, match_url, *args, **kwargs):
+        match = _MATCH.fullmatch(match_url)
+        if not match:
+            raise UnsafeNavigationUrlError('Expected Tipsport SK match URL')
+        self._fixture = match[1]
+        self._pick = None
+        return super().prepare_leg(match_url, *args, **kwargs)
+
+    def _same_match(self):
+        match = _MATCH.fullmatch(self._driver.url)
+        return match and match[1] == self._fixture
+
+    def _dismiss_known(self):
+        for root, label in (('#tp-cookie', 'Odmietnuť všetko'), ('#tp-promo', 'NEMÁM ZÁUJEM')):
+            visible = [e for e in self._driver.query_all(root) if e.is_visible()]
+            if not visible:
+                continue
+            buttons = visible[0].query_all('button[type="button"]:not(form button)')
+            if (len(visible) != 1 or len(buttons) != 1 or buttons[0].inner_text().strip() != label
+                    or _is_unsafe_control(buttons[0]) or not buttons[0].is_enabled()):
+                return False
+            try:
+                buttons[0].click(timeout_ms=int(self._action_timeout_s * 1000))
+            except BrowserDriverError:
+                return False
+            if any(e.is_visible() for e in self._driver.query_all(root)):
+                return False
+        return True
+
+    def _find_selection_candidates(self, *, market, selection, selection_id=None, market_id=None, event_name=None):
+        if (not self._same_match() or not event_name or not market or not selection
+                or not all(re.fullmatch('[0-9]+', i or '') for i in (selection_id, market_id))
+                or not self._dismiss_known() or not self._is_betslip_clean_empty()[0]):
+            return None, []
+        css = f'[data-id="{selection_id}"][data-event-id="{market_id}"]'
+        els = self._driver.query_all(css)
+        if len(els) != 1:
+            return css, []
+        el = els[0]
+        lines = el.inner_text().splitlines()
+        if (not el.is_visible() or _is_unsafe_control(el) or len(lines) != 2 or lines[0] != selection
+                or not _PRICE.fullmatch(lines[1]) or Decimal(lines[1]) <= 1):
+            return css, []
+        key = f'{selection_id}||{market_id}||{lines[1]}||{self._fixture}'
+        if el.get_attribute('data-atid') != 'content||ODD||' + key:
+            return css, []
+        self._pick = (key, event_name, f'{market}: {selection}', lines[1])
+        return css, els
+
+    def _read_candidate_odds(self, el):
+        key, _, _, price = self._pick
+        if not self._same_match() or el.get_attribute('data-atid') != 'content||ODD||' + key:
+            raise BrowserDriverError('Tipsport selection changed')
+        return Decimal(price)
+
+    def _read_betslip_leg_info(self, leg_el):
+        info = super()._read_betslip_leg_info(leg_el)
+        if not getattr(self, '_pick', None):
+            info.update(suspended=True, live_odds=None)
+            return info
+        key, event, label, price = self._pick
+        if (not self._same_match() or leg_el.get_attribute('data-atid') != 'oppRow||' + key
+                or leg_el.inner_text().splitlines()[-3:] != [event, label, price]):
+            info.update(suspended=True, live_odds=None)
+        else:
+            info.update(selection_id=key.split('||', 1)[0], match_text=event,
+                        selection_text=label, live_odds=Decimal(price))
+        return info
+
+    def _inspect_receipt_modal(self):
+        receipts = self._driver.query_all(','.join(self._selectors.ticket_receipt))
+        if len(receipts) != 1 or not receipts[0].get_attribute('data-ticket-id'):
+            return None
+        return super()._inspect_receipt_modal()
+
+    def _find_scoped_storno_button(self, ticket_row):
+        if ticket_row.get_attribute('data-storno-activated') != 'true':
+            return None, []
+        return super()._find_scoped_storno_button(ticket_row)
+
+    def submit_leg(self, prepared_leg, *, dry_run=True, **kwargs):
+        if dry_run is not True:
+            raise PilotLockError('Tipsport offline only')
+        return super().submit_leg(prepared_leg, dry_run=True, **kwargs)
+
+    def cancel_leg_online(self, ticket_id, *, dry_run=True, **kwargs):
+        if dry_run is not True:
+            raise PilotLockError('Tipsport offline only')
+        return super().cancel_leg_online(ticket_id, dry_run=True, **kwargs)
