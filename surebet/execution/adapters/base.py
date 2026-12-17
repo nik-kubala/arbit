@@ -105,6 +105,8 @@ from ..readers.waf import detect_access_gate
 from ..state_machine import PHASE_B_LIVE_EXECUTION_ENV, ProviderOutcomeProof
 from ..storno import canonical_bookmaker, evaluate_storno_window, get_storno_rule
 from .driver import (
+    ActiveCdpElement,
+    PlaywrightElement,
     BrowserDriver,
     BrowserDriverError,
     BrowserElement,
@@ -5879,10 +5881,21 @@ class BaseBrowserExecutionAdapter:
             # 7. Handle confirmation modal if present (click confirmation ONCE; ZERO retry!).
             if self._selectors.storno_confirm_button:
                 conf_deadline = time.monotonic() + min(3.0, float(confirm_timeout_s))
-                conf_sel: Optional[str] = None
+                conf_sel = ",".join(self._selectors.storno_confirm_button)
+
+                def visible_confirmations() -> list[BrowserElement]:
+                    # CSS union deduplicates DOM nodes; in-memory drivers can repeat the same wrapper.
+                    visible = []
+                    for el in self._driver.query_all(conf_sel):
+                        if el.is_visible() and not any(el is prior for prior in visible):
+                            visible.append(el)
+                            if len(visible) == 2:
+                                break
+                    return visible
+
                 conf_els: list[BrowserElement] = []
                 while time.monotonic() < conf_deadline:
-                    conf_sel, conf_els = self._query_visible(self._selectors.storno_confirm_button)
+                    conf_els = visible_confirmations()
                     if conf_els:
                         break
                     if self._extract_ticket_id_cancelled_proof(clean_tid, observed_at=self._now(now_ts)) is not None:
@@ -5910,7 +5923,7 @@ class BaseBrowserExecutionAdapter:
                         error_code=AnomalyCode.UNCERTAIN.value,
                         error=f"storno_confirm_ambiguous:{len(conf_els)}",
                         after_screenshot=self._safe_screenshot(),
-                        meta={"dual_proof_confirmed": False},
+                        meta={"zero_retry": True, "dual_proof_confirmed": False},
                     )
                     return StornoResult(
                         status=StornoStatus.UNCERTAIN,
@@ -5961,11 +5974,26 @@ class BaseBrowserExecutionAdapter:
                         )
                     conf_label = _norm_text(conf_btn.inner_text())
                     before_conf_png = self._safe_screenshot()
+                    dispatching = False
                     try:
+                        current = visible_confirmations()
+                        if len(current) != 1:
+                            raise BrowserDriverError(f"storno_confirm_changed:{len(current)}")
+                        # Never adopt the new wrapper. PW revalidates the original union locator
+                        # against its pinned node; CDP additionally needs membership by node ID.
+                        if isinstance(conf_btn, ActiveCdpElement):
+                            same = isinstance(current[0], ActiveCdpElement) and current[0]._node_id == conf_btn._node_id
+                        else:
+                            same = isinstance(conf_btn, PlaywrightElement) or current[0] is conf_btn
+                        if not same or self._assert_hit_target_safe(conf_btn) is not None:
+                            raise BrowserDriverError("storno_confirm_target_changed")
+                        dispatching = True
                         conf_btn.click(timeout_ms=click_timeout_ms)
                     except Exception as exc:
                         # The trigger was already pressed, even if confirmation was intercepted before dispatch.
                         intercepted = isinstance(exc, ElementClickInterceptedError)
+                        if not dispatching:
+                            exc = BrowserDriverError("storno_confirm_target_unverified")
                         meta = {"zero_retry": True, "dual_proof_confirmed": False}
                         if intercepted:
                             meta.update(self._occlusion_meta(selector=conf_sel, exc=exc))
@@ -5984,7 +6012,7 @@ class BaseBrowserExecutionAdapter:
                             error=f"storno_confirm_exception:{sanitize_text(str(exc))}",
                             before_screenshot=before_conf_png,
                             after_screenshot=after_conf_err_png,
-                            mark_click=not intercepted,
+                            mark_click=dispatching and not intercepted,
                             meta=meta,
                         )
                         return StornoResult(
