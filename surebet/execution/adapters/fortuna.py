@@ -23,22 +23,119 @@ from __future__ import annotations
 
 import json
 import re
+from contextvars import ContextVar
+from dataclasses import replace
+from functools import wraps
 from types import MappingProxyType
 from typing import Any, Optional
 
+from ..audit import AuditRecorder, VALID_AUDIT_ACTIONS
 from ..readers.models import AccessGateKind, AccessGateVerdict, parse_eur_cents, parse_odds_decimal, sanitize_text
 from ..readers.selectors import UNSAFE_ACTION_SELECTORS
 from .base import (
     ActiveSelectorMap,
+    AdapterPrepareStatus,
     BaseBrowserExecutionAdapter,
     SELECTOR_STATUS_HYBRID_LIVE_R21,
-    _extract_odds_from_text,
     _first_element_text,
     _is_unsafe_control,
     _norm_ci,
     _norm_text,
 )
-from .driver import BrowserElement
+from .driver import ActiveCdpElement, BrowserDriverError, BrowserElement, PlaywrightElement
+
+_GUARD_ERRORS: tuple[type[Exception], ...] = (BrowserDriverError, TimeoutError)
+try:
+    from playwright.sync_api import Error as PlaywrightError
+except ImportError:  # CDP-only installation
+    pass
+else:
+    _GUARD_ERRORS += (PlaywrightError,)
+
+_MODAL = ('.bonus-manager-popup-root .bonus-popup-toast, #CybotCookiebotDialog, '
+          '#notification-hub-app[role="dialog"]')
+_CLOSE = (f':is({_MODAL}) button[type="button"]:is([aria-label="Zavrieť" i], '
+          '[aria-label="Close" i])')
+# Only the dialog actually covering the blocked point may be dismissed. No DOM writes.
+_BLOCKER_CLOSE = r"""(button, [scope, selector, x, y]) => {
+    const modal = button.closest(scope);
+    const hit = document.elementFromPoint(x, y);
+    if (!button.isConnected || !button.matches(selector) || !modal || !hit ||
+        hit.closest(scope) !== modal || button.form || button.disabled ||
+        button.closest('a, #login-modal, [inert], [aria-hidden=true], [aria-disabled=true], [data-harness-trap], [data-unsafe-action]') ||
+        modal.getRootNode() !== document || modal.shadowRoot || modal.localName.includes('-') ||
+        modal.querySelector('iframe, input, textarea, form, [data-sitekey], #login-modal') ||
+        [...modal.querySelectorAll('*')].some(n => n.shadowRoot || n.localName.includes('-')) ||
+        /prihlás|prihlas|relácia vypršala|overovací|login|sign in|session expired|\b(sms|otp|2fa|captcha)\b/i.test(modal.innerText))
+        return false;
+    for (let n = button; n; n = n.parentElement)
+        if (Number(getComputedStyle(n).opacity) === 0) return false;
+    return /^(×|x|zavrieť|close)?$/i.test(button.innerText.trim()) &&
+        (!button.title || /^(zavrieť|close)$/i.test(button.title.trim()));
+}"""
+
+
+# These shared input paths have no audit argument. Keep the calling leg scoped to this call only.
+_dismiss_context: ContextVar = ContextVar("fortuna_dismiss", default=None)
+
+
+def _with_dismiss_context(method, state):
+    @wraps(method)
+    def wrapped(self, *args, **kwargs):
+        unhealthy = []
+        token = _dismiss_context.set((self, self._resolve_audit(kwargs.get("audit")), kwargs.get("leg"), state, unhealthy))
+        try:
+            result = method(self, *args, **kwargs)
+            if not unhealthy or state == "CLEANUP":
+                return result
+            # A failed session check takes precedence over the generic blocked-input result.
+            health = unhealthy[-1]
+            return replace(result, ready=False, status=AdapterPrepareStatus.SESSION_UNHEALTHY,
+                           anomaly_code=health.anomaly_code, session_health=health,
+                           reason=f"session_unhealthy:{health.status.value}:{health.detail}",
+                           audit_step_seq=health.audit_step_seq or result.audit_step_seq)
+        finally:
+            _dismiss_context.reset(token)
+    return wrapped
+
+
+class _CloseHandle:
+    """Use the shared Playwright guard on one ElementHandle, not a re-resolving nth locator."""
+
+    def __init__(self, handle, args):
+        self.handle = handle
+        self.args = args
+
+    def __getattr__(self, key):
+        return getattr(self.handle, key)
+
+    def bounding_box(self, *, timeout):
+        return self.handle.bounding_box()
+
+    def get_attribute(self, name, *, timeout):
+        return self.handle.get_attribute(name)
+
+    def evaluate(self, script, arg, *, timeout):
+        # The driver rechecks after hover; also recheck the meaning of this very button.
+        if not self.handle.evaluate(_BLOCKER_CLOSE, self.args):
+            return {"ok": False, "reason": "close_changed"}
+        return self.handle.evaluate(script, arg)
+
+
+class _CdpClose(ActiveCdpElement):
+    def __init__(self, button, args):
+        super().__init__(button._driver, button._node_id)
+        self.args = args
+
+    def safe(self):
+        return self._call_on_remote(
+            f"function(args) {{return ({_BLOCKER_CLOSE})(this, args);}}", [{"value": self.args}]) is True
+
+    def _hit_result(self, cx, cy):
+        if not self.safe():
+            return {"ok": False, "reason": "close_changed"}
+        return super()._hit_result(cx, cy)
+
 
 FORTUNA_STORNO_WINDOW_SECONDS: int = 600
 FORTUNA_TICKETS_URL: str = "/user/betslips"
@@ -294,9 +391,144 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
     """Active browser execution adapter for FortunaSK (600s / 10 min online storno)."""
 
     BOOKMAKER = "FortunaSK"
+    prepare_leg = _with_dismiss_context(BaseBrowserExecutionAdapter.prepare_leg, "PREPARE")
+    recheck_prepared_leg = _with_dismiss_context(BaseBrowserExecutionAdapter.recheck_prepared_leg, "RECHECK")
 
     def _default_selector_map(self) -> ActiveSelectorMap:
         return FORTUNA_ACTIVE_SELECTORS
+
+    def _prepare_click_target(self, el: BrowserElement) -> tuple[Optional[tuple[int, int]], Optional[str]]:
+        # This adapter must not activate on an older, coordinate-only browser driver.
+        if isinstance(el, (ActiveCdpElement, PlaywrightElement)) and not callable(getattr(el, "assert_hit_target", None)):
+            return None, "hit_target_unverifiable"
+        xy, err = super()._prepare_click_target(el)
+        blocked = getattr(self, "_last_hit_error", None)
+        if not err or getattr(blocked, "reason", None) != "occluded":
+            return xy, err
+        try:
+            if not self._dismiss_blocker(el, blocked):
+                self._last_hit_error = blocked
+                return xy, err
+            return super()._prepare_click_target(el)
+        except _GUARD_ERRORS as exc:
+            self._last_hit_error = exc if isinstance(exc, type(blocked)) else type(blocked)(
+                "Dismiss target could not be verified", reason="unverified")
+            return None, "hit_target_unverifiable"
+
+    def _dismiss_blocker(self, el: BrowserElement, blocked: Any) -> bool:
+        if el.get_attribute("data-test") not in ("betslip-leg-remove-button", "betslip-payin-input") and (
+            "odds-button" not in (el.get_attribute("class") or "").split() or not el.get_attribute("data-id")
+        ):
+            return False
+        context = _dismiss_context.get()
+        if not context or context[0] is not self or blocked.cx is None or blocked.cy is None:
+            return False
+        _, audit, leg, state, unhealthy = context
+        if isinstance(audit, AuditRecorder) and "dismiss_overlay" not in VALID_AUDIT_ACTIONS:
+            return False
+        buttons = [b for b in self._driver.query_all(_CLOSE) if b.is_visible()]
+        if len(buttons) != 1 or _is_unsafe_control(buttons[0]):
+            return False
+        button = buttons[0]
+        args = [_MODAL, _CLOSE, blocked.cx, blocked.cy]
+        pin = handle = None
+        try:
+            # Establish the obstruction before any driver call that can scroll the page.
+            if isinstance(button, PlaywrightElement) and isinstance(el, PlaywrightElement):
+                pin = el._locator.element_handle(timeout=500)
+                handle = button._locator.element_handle(timeout=500)
+                if not pin or not handle or not handle.evaluate(_BLOCKER_CLOSE, args):
+                    return False
+                close = PlaywrightElement(_CloseHandle(handle, args))
+            elif isinstance(button, ActiveCdpElement):
+                close = _CdpClose(button, args)
+                if not close.safe():
+                    return False
+            else:
+                return False
+            health = self.check_session_health(record_audit=False)
+            if not health.healthy:
+                unhealthy.append(health)
+                return False
+            close_xy, close_err = super()._prepare_click_target(close)
+            if close_err or not close_xy:
+                return False
+            before = self._safe_screenshot() if audit is not None else None
+            close.click(timeout_ms=600)
+            self._record_audit(audit=audit, leg=leg, state=state, action="dismiss_overlay", click_xy=close_xy,
+                               selector=_CLOSE, outcome="clicked", mark_click=True, before_screenshot=before,
+                               after_screenshot=self._safe_screenshot() if audit is not None else None)
+            health = self.check_session_health(audit=audit, leg=leg, state=state)
+            if not health.healthy:
+                unhealthy.append(health)
+                raise type(blocked)("Session changed after dismiss", reason="session_unhealthy")
+            if pin is not None and not el._locator.evaluate("(el, old) => el === old", pin, timeout=500):
+                raise type(blocked)("Target replaced after dismiss", reason="detached")
+            return True
+        finally:
+            if handle is not None:
+                handle.dispose()
+            if pin is not None:
+                pin.dispose()
+
+    def _confirmed_empty(self) -> tuple[bool, str]:
+        empty, reason = self._is_betslip_clean_empty()
+        if not empty:
+            return False, reason
+        # An unmounted slip during hydration is not proof of removal.
+        _, markers = self._query_visible(self._selectors.betslip_empty_markers)
+        if not markers:
+            _, markers = self._query_visible(self._selectors.betslip_wrapper)
+        if len(markers) == 1 and any(
+            _norm_ci(s) in _norm_ci(markers[0].inner_text()) for s in self._selectors.betslip_empty_texts
+        ):
+            return True, "ok"
+        return False, "empty_marker_missing"
+
+    def clear_betslip(self, *, audit: Any = None, leg: Optional[str] = None) -> bool:
+        """One guarded removal; Vue may replace the leg after the click, not synchronously."""
+        if isinstance(self._resolve_audit(audit), AuditRecorder) and "clear_betslip" not in VALID_AUDIT_ACTIONS:
+            return False
+        empty, reason = self._confirmed_empty()
+        if empty:
+            return True
+        selector, controls = self._query_visible(self._selectors.betslip_clear_button)
+        if reason == "empty_marker_missing":
+            controls = []
+        else:
+            reason = "clear_unavailable_or_ambiguous"
+        xy = None
+        ok = False
+        meta = {}
+        if len(controls) == 1 and not _is_unsafe_control(controls[0]):
+            try:
+                xy, reason = self._prepare_click_target(controls[0])
+                if xy and not reason:
+                    controls[0].click(timeout_ms=800)
+                    for _ in range(10):
+                        self._driver.wait_ms(75)
+                        ok, reason = self._confirmed_empty()
+                        if ok:
+                            break
+                elif hasattr(self, "_occlusion_meta"):
+                    meta = self._occlusion_meta(selector=selector)
+                else:
+                    meta = {"hit_reason": "unverified"}
+            except _GUARD_ERRORS as exc:
+                if isinstance(exc, BrowserDriverError) and hasattr(self, "_input_failure"):
+                    _, meta, reason = self._input_failure(exc, selector=selector)
+                else:
+                    reason = "clear_driver_error"
+                    meta = {"hit_reason": "unverified"}
+        self._record_audit(
+            audit=audit, leg=leg, state="CLEANUP", action="clear_betslip", selector=selector,
+            click_xy=xy, outcome="ok" if ok else "clear_incomplete", error=None if ok else reason,
+            after_screenshot=self._safe_screenshot(), dom_snapshot=self._capture_dom_html(self._selectors.betslip_wrapper),
+            meta=meta,
+        )
+        return ok
+
+    clear_betslip = _with_dismiss_context(clear_betslip, "CLEANUP")
 
     @staticmethod
     def _is_password_input_dormant(el: BrowserElement) -> bool:
@@ -441,6 +673,14 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
             return all(self._is_password_input_dormant(el) for el in pw_els)
         return False
 
+    def _detect_2fa_challenge(self, body_low: str) -> Optional[str]:
+        # The second step need not use autocomplete=one-time-code.
+        if any(el.is_visible() for el in self._driver.query_all(
+            'input[name*="sms" i], input[name*="otp" i], input[id*="otp" i]'
+        )):
+            return "fortuna_verification_input"
+        return super()._detect_2fa_challenge(body_low)
+
     def _detect_bookmaker_logged_out(self, body_raw: str) -> Optional[str]:
         # 1. Verified live toast on /user/betslips: <div class="info-card__text f-text-xs">Nie ste prihlásený.</div>
         for el in self._driver.query_all(".info-card__text"):
@@ -456,7 +696,7 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
         # Neither may be classified as logged out.
 
         # 2. Verified live desktop/mobile login buttons & registration link
-        for sel in ("button#login-btn", "button#login-btn-mobile", 'a[href="/registracia"]'):
+        for sel in ("#login-modal", "button#login-btn", "button#login-btn-mobile", 'a[href="/registracia"]'):
             if any(el.is_visible() for el in self._driver.query_all(sel)):
                 return f"fortuna_guest_marker:{sel}"
 
@@ -655,14 +895,15 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
         if chosen is None:
             return False
         hdrs = [el for el in chosen.query_all("h2") if el.is_visible()]
-        click_target = hdrs[0] if hdrs else chosen
-        if _is_unsafe_control(click_target):
+        if len(hdrs) != 1 or _is_unsafe_control(hdrs[0]):
             return False
         try:
-            click_target.click()
-            self._driver.wait_ms(550)
+            xy, err = self._prepare_click_target(hdrs[0])
+            if not xy or err:
+                return False
+            hdrs[0].click()
             return True
-        except Exception:
+        except _GUARD_ERRORS:
             return False
 
     def _find_selection_candidates(
@@ -677,46 +918,41 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
         if selection_id:
             safe_id = selection_id.replace("\\", "\\\\").replace('"', '\\"')
             sel = f'button.odds-button[data-id="{safe_id}"]'
-            matches = [el for el in self._driver.query_all(sel) if self._is_fortuna_button_selectable(el)]
-            if matches:
-                return sel, matches
-        sel_css, candidates = super()._find_selection_candidates(
-            market=market,
-            selection=selection,
-            selection_id=selection_id,
-            market_id=market_id,
-            event_name=event_name,
-        )
-        filtered = [el for el in candidates if self._is_fortuna_button_selectable(el)]
-        if filtered:
-            return sel_css, filtered
-        # R21.3 live DOM: FortunaSK collapses markets below top-6 with aria-expanded="false".
-        # Safely expand matching market accordion card once and re-query.
-        if self._expand_collapsed_market_card(market=market):
-            if selection_id:
-                safe_id = selection_id.replace("\\", "\\\\").replace('"', '\\"')
-                sel = f'button.odds-button[data-id="{safe_id}"]'
-                matches = [el for el in self._driver.query_all(sel) if self._is_fortuna_button_selectable(el)]
-                if matches:
-                    return sel, matches
-            sel_css2, candidates2 = super()._find_selection_candidates(
-                market=market,
-                selection=selection,
-                selection_id=selection_id,
-                market_id=market_id,
-                event_name=event_name,
+            # Avoid scanning every unrelated price before expanding a collapsed native market.
+            buttons = self._driver.query_all(sel)
+            if not any(el.is_visible() for el in buttons) and self._expand_collapsed_market_card(market=market):
+                for _ in range(12):
+                    buttons = self._driver.query_all(sel)
+                    if any(el.is_visible() for el in buttons):
+                        break
+                    self._driver.wait_ms(50)
+            if buttons:
+                return sel, [el for el in buttons if self._is_fortuna_button_selectable(el)]
+
+        def lookup() -> tuple[Optional[str], list[BrowserElement]]:
+            css, candidates = super(FortunaSKAdapter, self)._find_selection_candidates(
+                market=market, selection=selection, selection_id=selection_id,
+                market_id=market_id, event_name=event_name,
             )
-            return sel_css2, [el for el in candidates2 if self._is_fortuna_button_selectable(el)]
-        return sel_css, filtered
+            return css, [el for el in candidates if self._is_fortuna_button_selectable(el)]
+
+        css, matches = lookup()
+        if not matches and not selection_id and self._expand_collapsed_market_card(market=market):
+            self._driver.wait_ms(550)
+            return lookup()
+        return css, matches
 
     def _read_betslip_payout_cents(self) -> Optional[int]:
         """Read FortunaSK potential payout from explicit selectors or live ``.betslip-financial``."""
-        direct = super()._read_betslip_payout_cents()
-        if direct is not None:
-            return direct
+        # The financial widget has none of the six legacy selectors. Avoid twelve misses over CDP.
+        financial = self._driver.query_all(".betslip-financial")
+        if not financial or self._driver.query_all(", ".join(self._selectors.betslip_payout)):
+            direct = super()._read_betslip_payout_cents()
+            if direct is not None:
+                return direct
         # R21.3 live DOM: FortunaSK renders "Celkový kurz:\n2.16\nMožná výhra:\n10,80 €" inside
         # div.betslip-financial with the amount in a child .font-bold element (no data-test attr).
-        for box in self._driver.query_all(".betslip-financial"):
+        for box in financial:
             if not box.is_visible():
                 continue
             txt = box.inner_text() or ""
@@ -738,20 +974,6 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
                     if parsed is not None:
                         return parsed
         return None
-
-    def _read_betslip_leg_info(self, leg_el: BrowserElement) -> dict[str, Any]:
-        info = super()._read_betslip_leg_info(leg_el)
-        if not info["selection_id"]:
-            sub = leg_el.query_all("[data-selection-id]")
-            if sub:
-                info["selection_id"] = sub[0].get_attribute("data-selection-id")
-        if info["live_odds"] is None:
-            info["live_odds"] = _extract_odds_from_text(leg_el.inner_text())
-        if not info["selection_text"]:
-            txt = _first_element_text(leg_el, self._selectors.betslip_selection)
-            if txt:
-                info["selection_text"] = txt
-        return info
 
     def _read_candidate_odds(self, el: BrowserElement) -> Optional[Any]:
         # Prefer verified live span.odds-button__value-current first, then data-outcome JSON.

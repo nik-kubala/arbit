@@ -2505,25 +2505,54 @@ class PilotEngine:
                 peak_mem_mib=peak_mem_mib_wf,
             )
 
-        def _clear_both_betslips_and_park(*, park: bool = True) -> None:
+        def _clear_both_betslips_and_park(*, park: bool = True) -> tuple[bool, bool | None, str | None]:
+            """Clear both betslips; return ``(attempted, verified, reason)``.
+
+            ``verified`` is True only on explicit broker evidence (both bookmakers in
+            the broker's ``cleared`` list, neither in ``failed``) or a True direct
+            adapter ``clear_betslip`` bool. ``None`` marks an unsupported operation
+            (e.g. an offline mock), which callers must not treat as a failure.
+            """
             ec = self._exec_client
             if ec is not None and callable(getattr(ec, "clear_betslips_and_park", None)):
                 try:
-                    ec.clear_betslips_and_park(
+                    resp = ec.clear_betslips_and_park(
                         attempt_id=attempt_id,
                         bookmakers=[PILOT_LEG1_BOOKMAKER, PILOT_LEG2_BOOKMAKER],
                         park=park,
                     )
-                    return
                 except Exception:
-                    pass
+                    return (True, False, "broker_clear_exception")
+                # ``ok`` only marks a handled RPC; the cleared/failed lists are the evidence.
+                if not isinstance(resp, Mapping) or not resp.get("ok"):
+                    return (True, False, "broker_clear_error")
+                expected = {PILOT_LEG1_BOOKMAKER, PILOT_LEG2_BOOKMAKER}
+
+                def _names(key: str) -> set[str]:
+                    raw = resp.get(key)
+                    if isinstance(raw, (list, tuple, set, frozenset)):
+                        return {str(b) for b in raw}
+                    return set()
+
+                if expected <= _names("cleared") and not (expected & _names("failed")):
+                    return (True, True, None)
+                return (True, False, "broker_clear_unverified")
+            attempted = 0
+            verified = True
             for ad in (fortuna, nike):
                 clr_fn = getattr(ad, "clear_betslip", None)
                 if callable(clr_fn):
+                    attempted += 1
                     try:
-                        clr_fn(audit=audit)
+                        if not clr_fn(audit=audit):
+                            verified = False
                     except Exception:
-                        pass
+                        verified = False
+            if attempted == 0:
+                return (False, None, "unsupported")
+            # Both legs are always prepared, so verified evidence requires both clears.
+            verified = verified and attempted == 2
+            return (True, verified, None if verified else "adapter_clear_failed")
 
         def _stop_before_io() -> None:
             # A local durable stop precedes optional audit/ledger I/O. The
@@ -3342,9 +3371,26 @@ class PilotEngine:
                     else:
                         final_status = PilotAttemptStatus.DRY_RUN_COMPLETE
                         final_reason = "dry_run_stop_before_submit"
-                        sm.abort(next_cmd("abort_dry_run_complete"), clock_now, reason=final_reason)
 
-                _clear_both_betslips_and_park(park=True)
+                # Cleanup is attempted after every dry-run exit. A failed/unverified
+                # cleanup must never be reported as DRY_RUN_COMPLETE, but must not
+                # mask a higher-priority FAILED/HALT, trigger a financial HALT, or
+                # retry/double-submit anything.
+                cleanup_attempted, cleanup_verified, cleanup_reason = _clear_both_betslips_and_park(park=True)
+                if final_status == PilotAttemptStatus.DRY_RUN_COMPLETE:
+                    if cleanup_attempted and not cleanup_verified:
+                        final_status = PilotAttemptStatus.ABORTED
+                        final_reason = f"dry_run_cleanup_incomplete:{cleanup_reason or 'unverified'}"
+                        audit.record_step(
+                            bookmaker="engine",
+                            state=sm.state.value,
+                            action="dry_run_cleanup",
+                            outcome="incomplete",
+                            error_code="dry_run_cleanup_incomplete",
+                            error=cleanup_reason,
+                            ts=clock_now,
+                        )
+                    sm.abort(next_cmd("abort_dry_run"), clock_now, reason=final_reason)
                 return self._finish(
                     attempt_id=attempt_id,
                     execution_id=execution_id,

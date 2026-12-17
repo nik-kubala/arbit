@@ -72,6 +72,24 @@ class _Target:
     selection: str
 
 
+class _FrameElement(PlaywrightElement):
+    """Keep global audit coordinates; localize only the driver's DOM hit checks."""
+
+    def __init__(self, locator, portal, frame):
+        super().__init__(locator)
+        self._portal = portal
+        self._frame = frame
+
+    def query_all(self, selector):
+        return [_FrameElement(el._locator, self._portal, self._frame) for el in super().query_all(selector)]
+
+    def _hit_result(self, cx, cy, *, timeout_ms=5000):
+        point = self._portal.local_point(self._frame, (cx, cy))
+        if point is None:
+            return {'ok': False, 'reason': 'obstructed-frame'}
+        return super()._hit_result(*point, timeout_ms=timeout_ms)
+
+
 class _Portal(PlaywrightPageDriver):
     """Keep navigation/screenshots in the portal; scope DOM queries to the sportsbook."""
     def __init__(self, page):
@@ -123,27 +141,36 @@ class _Portal(PlaywrightPageDriver):
     def query_all(self, selector):
         if not self.valid():
             return []
-        return PlaywrightPageDriver(self.frames[-1][0]).query_all(selector)
+        frame = self.frames[-1][0]
+        return [_FrameElement(el._locator, self, frame) for el in PlaywrightPageDriver(frame).query_all(selector)]
+
+    def local_point(self, frame, xy):
+        if not self.valid():
+            return None
+        if frame is self.frames[0][0]:
+            return xy
+        x, y = xy
+        for child, _ in self.frames[1:]:
+            owner = child.frame_element()
+            try:
+                offset = owner.evaluate('''(node, [x, y]) => {
+                    if (document.elementFromPoint(x, y) !== node) return null;
+                    const rect = node.getBoundingClientRect();
+                    return [rect.left + node.clientLeft, rect.top + node.clientTop];
+                }''', [x, y])
+            finally:
+                owner.dispose()
+            if not offset:
+                return None
+            x, y = x - offset[0], y - offset[1]
+            if child is frame:
+                return x, y
+        return None
 
     def hit(self, frame, el, xy):
-        # Bounding boxes use page coordinates; elementFromPoint uses local CSS pixels.
-        if not self.valid():
-            return False
-        x, y = xy
-        for index, (parent, _) in enumerate(self.frames):
-            if parent == frame:
-                return el._locator.evaluate('''(target, [x, y]) =>
-                    target.contains(document.elementFromPoint(x, y))''', [x, y])
-            owner = self.frames[index + 1][0].frame_element()
-            offset = owner.evaluate('''(node, [x, y]) => {
-                if (document.elementFromPoint(x, y) !== node) return null;
-                const rect = node.getBoundingClientRect();
-                return [rect.left + node.clientLeft, rect.top + node.clientTop];
-            }''', [x, y])
-            if not offset:
-                return False
-            x, y = x - offset[0], y - offset[1]
-        return False
+        point = self.local_point(frame, xy)
+        return point is not None and el._locator.evaluate('''(target, [x, y]) =>
+            target.contains(document.elementFromPoint(x, y))''', point)
 
 
 class MonacoBetSKAdapter(BaseBrowserExecutionAdapter):
@@ -208,7 +235,7 @@ class MonacoBetSKAdapter(BaseBrowserExecutionAdapter):
             button = frame.locator(_DENY)
             if button.count() != 1 or button.inner_text().strip() != 'Odmietnuť':
                 return False
-            el = PlaywrightElement(button)
+            el = _FrameElement(button, self._portal, frame)
             xy, error = super()._prepare_click_target(el)
             if error or _is_unsafe_control(el) or not self._portal.hit(frame, el, xy):
                 return False
@@ -254,8 +281,9 @@ class MonacoBetSKAdapter(BaseBrowserExecutionAdapter):
                 or self._read_candidate_odds(el) is None or not self._dismiss_cookies()):
             return selector, []
         # Never let a rerender after dismissing the overlay turn nth(0) into a different pick.
-        exact = self._portal.frames[-1][0].locator(selector + '[data-ds-status="U"]:enabled')
-        return selector, [PlaywrightElement(exact)] if exact.count() == 1 else []
+        frame = self._portal.frames[-1][0]
+        exact = frame.locator(selector + '[data-ds-status="U"]:enabled')
+        return selector, [_FrameElement(exact, self._portal, frame)] if exact.count() == 1 else []
 
     def _read_candidate_odds(self, el):
         t = self._target

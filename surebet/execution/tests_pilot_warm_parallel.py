@@ -124,8 +124,12 @@ class _FakeWarmAdapter:
         submit_delay_s: float = 0.0,
         clock: Callable[[], float] | None = None,
         event_log: list[tuple[str, str, float]] | None = None,
+        clear_result: bool = True,
+        clear_raises: bool = False,
     ) -> None:
         self.bookmaker = bookmaker
+        self.clear_result = clear_result
+        self.clear_raises = clear_raises
         self.live_odds = Decimal(live_odds)
         self.recheck_odds: Decimal | None = Decimal(recheck_odds) if recheck_odds is not None else None
         self.balance_minor = balance_minor
@@ -163,7 +167,9 @@ class _FakeWarmAdapter:
         del audit, leg
         self.clear_betslip_calls += 1
         self.event_log.append(("clear_betslip", self.bookmaker, time.monotonic()))
-        return True
+        if self.clear_raises:
+            raise RuntimeError("clear_betslip_boom")
+        return self.clear_result
 
     def prepare_leg(
         self,
@@ -1076,8 +1082,10 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
                 self.assertEqual(len(adapters["NikeSK"].submit_calls), 1)
                 self.assertTrue(adapters["NikeSK"].submit_calls[0]["dry_run"])
                 # BOTH betslips cleared & both warm browsers re-parked on about:blank!
-                self.assertGreaterEqual(adapters["FortunaSK"].clear_betslip_calls, 1)
-                self.assertGreaterEqual(adapters["NikeSK"].clear_betslip_calls, 1)
+                # Dry-run submit, engine clear_betslips_and_park AND finish_attempt must NOT
+                # issue a second blind clear once the slot is verified empty.
+                self.assertEqual(adapters["FortunaSK"].clear_betslip_calls, 1)
+                self.assertEqual(adapters["NikeSK"].clear_betslip_calls, 1)
                 self.assertEqual(drivers["FortunaSK"].url, "about:blank")
                 self.assertEqual(drivers["NikeSK"].url, "about:blank")
                 self.assertEqual(ec.warm_status()["warm_pool"]["state"], "ready")
@@ -2004,6 +2012,226 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
                 self.assertEqual(wp_now["state"], "off")
                 self.assertFalse(wp_now["desired_warm"])
                 self.assertEqual({bk for bk, _ in close_log}, {"FortunaSK", "NikeSK"})
+
+    def _make_clear_pool_and_handler(
+        self,
+        root: Path,
+        adapters: dict[str, _FakeWarmAdapter],
+        *,
+        drivers_by_bk: dict[str, _FakeWarmDriver] | None = None,
+    ) -> tuple[Any, Any]:
+        profiles_dir = root / "profiles"
+        psi_ok = root / "psi_ok"
+        mem_ok = root / "mem_ok"
+        psi_ok.write_text("some avg10=4.00 avg60=4.00 avg300=3.00 total=1\n", encoding="utf-8")
+        mem_ok.write_text("MemAvailable:   16777216 kB\n", encoding="utf-8")
+        pool = EXEC_BROKER._WarmBrowserPoolManager(
+            profiles_dir=profiles_dir,
+            proxy_config="/nonexistent/proxy.json",
+            cpu_psi_path=str(psi_ok),
+            meminfo_path=str(mem_ok),
+            warm_stagger_sec=0.0,
+            slot_launcher=self._make_slot_launcher(profiles_dir, adapters, drivers_by_bk=drivers_by_bk),
+        )
+        handler = EXEC_BROKER.ExecBrokerHandler(
+            audit_dir=root / "audit",
+            profiles_dir=profiles_dir,
+            proxy_config="/nonexistent/proxy.json",
+            lock_file=root / "locks" / "probe.lock",
+            cpu_psi_path=str(psi_ok),
+            meminfo_path=str(mem_ok),
+            browser_manager=pool,
+            env={"PHASE_B_LIVE_EXECUTION": "0"},
+        )
+        return pool, handler
+
+    @staticmethod
+    def _prepare_payload(bookmaker: str) -> dict[str, Any]:
+        return {
+            "match_url": f"https://example.test/{bookmaker}/match",
+            "stake_eur": 5,
+            "min_acceptable_odds": "2.00",
+            "expected_odds": "2.10",
+            "market": "totals_2.5",
+            "selection": "Viac ako 2.5",
+        }
+
+    def test_clear_betslip_dom_requires_adapter_proof_never_raw_clicks_or_retries(self) -> None:
+        class _RawButton:
+            def __init__(self) -> None:
+                self.clicks = 0
+
+            def is_visible(self) -> bool:
+                return True
+
+            def click(self) -> None:
+                self.clicks += 1
+
+        class _RawDriver:
+            def __init__(self) -> None:
+                self.button = _RawButton()
+
+            def query_all(self, selector: str) -> list[Any]:
+                del selector
+                return [self.button]
+
+        class _StrictAdapter:
+            def __init__(self, value: Any = None, *, raises: bool = False) -> None:
+                self.value = value
+                self.raises = raises
+                self.calls = 0
+
+            def clear_betslip(self, *, audit=None, leg=None) -> Any:
+                del audit, leg
+                self.calls += 1
+                if self.raises:
+                    raise RuntimeError("clear_betslip_boom")
+                return self.value
+
+        for bk in ("FortunaSK", "NikeSK"):
+            drv = _RawDriver()
+            failing = _StrictAdapter(False)
+            self.assertFalse(EXEC_BROKER._clear_betslip_dom(bk, drv, failing))
+            self.assertEqual(failing.calls, 1)
+            self.assertEqual(drv.button.clicks, 0)  # No raw-DOM fallback!
+
+            raising = _StrictAdapter(raises=True)
+            self.assertFalse(EXEC_BROKER._clear_betslip_dom(bk, drv, raising))
+            self.assertEqual(raising.calls, 1)  # No blind retry after adapter failure!
+            self.assertEqual(drv.button.clicks, 0)
+
+            self.assertTrue(EXEC_BROKER._clear_betslip_dom(bk, drv, _StrictAdapter(True)))
+            self.assertEqual(drv.button.clicks, 0)
+
+            # Missing adapter / truthy non-boolean is NOT a verified empty betslip.
+            self.assertFalse(EXEC_BROKER._clear_betslip_dom(bk, drv, None))
+            self.assertFalse(EXEC_BROKER._clear_betslip_dom(bk, drv, _StrictAdapter(1)))
+            self.assertEqual(drv.button.clicks, 0)
+
+    def test_clear_betslips_and_park_reports_only_verified_clears_and_retires_failed_slot(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="r24_clear_fail_") as td:
+            root = Path(td)
+            adapters = {
+                "FortunaSK": _FakeWarmAdapter("FortunaSK"),
+                "NikeSK": _FakeWarmAdapter("NikeSK", clear_raises=True),
+            }
+            drivers: dict[str, _FakeWarmDriver] = {}
+            pool, handler = self._make_clear_pool_and_handler(root, adapters, drivers_by_bk=drivers)
+            try:
+                pool.warm_sync(True, reason="mode_dry_run", blocking=True)
+                aid = "20261217T130000Z_clear_fail"
+                self.assertTrue(handler.handle({"op": "start_attempt", "attempt_id": aid, "dry_run": True})["ok"])
+                for bk in ("FortunaSK", "NikeSK"):
+                    prep = handler.handle(
+                        {"op": "prepare_leg", "attempt_id": aid, "bookmaker": bk, "request": self._prepare_payload(bk)}
+                    )
+                    self.assertTrue(prep["ok"], prep)
+                    self.assertTrue(prep["result"]["ready"], prep["result"]["reason"])
+
+                res = handler.handle({"op": "clear_betslips_and_park", "attempt_id": aid})
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["cleared"], ["FortunaSK"])
+                self.assertEqual(res["failed"], ["NikeSK"])
+                self.assertNotIn("NikeSK", res["parked"])
+                self.assertEqual(res["parked"], {"FortunaSK": "about:blank"})
+                # Raised clear: reported once, never retried, slot retired instead of parked ready.
+                self.assertEqual(adapters["NikeSK"].clear_betslip_calls, 1)
+                self.assertFalse(pool.has_active_slot("NikeSK"))
+                ninfo = res["warm_pool"]["browsers"]["NikeSK"]
+                self.assertEqual(ninfo["state"], "error")
+                self.assertIn("betslip_clear_unverified", ninfo["last_error"])
+                self.assertEqual(handler._prepared_cache, {})
+
+                fin = handler.handle({"op": "finish_attempt", "attempt_id": aid})
+                self.assertTrue(fin["ok"])
+                self.assertEqual(adapters["FortunaSK"].clear_betslip_calls, 1)  # verified -> no repeat
+                self.assertFalse(pool.has_active_slot("NikeSK"))
+            finally:
+                handler.cleanup_all(reason="test_done")
+
+    def test_verified_clean_slot_is_not_cleared_twice_and_redirty_requires_new_clear(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="r24_clear_dedupe_") as td:
+            root = Path(td)
+            adapters = {"FortunaSK": _FakeWarmAdapter("FortunaSK"), "NikeSK": _FakeWarmAdapter("NikeSK")}
+            drivers: dict[str, _FakeWarmDriver] = {}
+            pool, handler = self._make_clear_pool_and_handler(root, adapters, drivers_by_bk=drivers)
+            try:
+                pool.warm_sync(True, reason="mode_dry_run", blocking=True)
+                aid = "20261217T131000Z_clear_dedupe"
+                self.assertTrue(handler.handle({"op": "start_attempt", "attempt_id": aid, "dry_run": True})["ok"])
+                for bk in ("FortunaSK", "NikeSK"):
+                    self.assertTrue(
+                        handler.handle(
+                            {
+                                "op": "prepare_leg",
+                                "attempt_id": aid,
+                                "bookmaker": bk,
+                                "request": self._prepare_payload(bk),
+                            }
+                        )["result"]["ready"]
+                    )
+
+                res1 = handler.handle({"op": "clear_betslips_and_park", "attempt_id": aid})
+                self.assertEqual(res1["cleared"], ["FortunaSK", "NikeSK"])
+                self.assertEqual(res1["failed"], [])
+                self.assertEqual(adapters["FortunaSK"].clear_betslip_calls, 1)
+                self.assertEqual(adapters["NikeSK"].clear_betslip_calls, 1)
+
+                # Repeated explicit clear on verified-empty blank-page slots: no adapter input at all.
+                res2 = handler.handle({"op": "clear_betslips_and_park", "attempt_id": aid})
+                self.assertEqual(res2["cleared"], ["FortunaSK", "NikeSK"])
+                self.assertEqual(adapters["FortunaSK"].clear_betslip_calls, 1)
+                self.assertEqual(adapters["NikeSK"].clear_betslip_calls, 1)
+
+                # A new prepared leg dirties only its own slot -> that slot must be cleared again.
+                self.assertTrue(
+                    handler.handle(
+                        {
+                            "op": "prepare_leg",
+                            "attempt_id": aid,
+                            "bookmaker": "FortunaSK",
+                            "request": self._prepare_payload("FortunaSK"),
+                        }
+                    )["result"]["ready"]
+                )
+                res3 = handler.handle({"op": "clear_betslips_and_park", "attempt_id": aid})
+                self.assertEqual(res3["cleared"], ["FortunaSK", "NikeSK"])
+                self.assertEqual(adapters["FortunaSK"].clear_betslip_calls, 2)
+                self.assertEqual(adapters["NikeSK"].clear_betslip_calls, 1)
+            finally:
+                handler.cleanup_all(reason="test_done")
+
+    def test_finish_attempt_clears_only_touched_slots(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="r24_clear_touch_") as td:
+            root = Path(td)
+            adapters = {"FortunaSK": _FakeWarmAdapter("FortunaSK"), "NikeSK": _FakeWarmAdapter("NikeSK")}
+            drivers: dict[str, _FakeWarmDriver] = {}
+            pool, handler = self._make_clear_pool_and_handler(root, adapters, drivers_by_bk=drivers)
+            try:
+                pool.warm_sync(True, reason="mode_dry_run", blocking=True)
+                aid = "20261217T132000Z_clear_touch"
+                self.assertTrue(handler.handle({"op": "start_attempt", "attempt_id": aid, "dry_run": True})["ok"])
+                self.assertTrue(
+                    handler.handle(
+                        {
+                            "op": "prepare_leg",
+                            "attempt_id": aid,
+                            "bookmaker": "FortunaSK",
+                            "request": self._prepare_payload("FortunaSK"),
+                        }
+                    )["result"]["ready"]
+                )
+                fin = handler.handle({"op": "finish_attempt", "attempt_id": aid})
+                self.assertTrue(fin["ok"])
+                self.assertEqual(adapters["FortunaSK"].clear_betslip_calls, 1)  # touched -> cleared once
+                self.assertEqual(adapters["NikeSK"].clear_betslip_calls, 0)  # unrelated slot -> no input
+                self.assertEqual(drivers["FortunaSK"].url, "about:blank")
+                self.assertEqual(drivers["NikeSK"].url, "about:blank")
+                wp = fin["warm_pool"]
+                self.assertEqual(wp["browsers"]["FortunaSK"]["state"], "ready")
+                self.assertEqual(wp["browsers"]["NikeSK"]["state"], "ready")
+            finally:
+                handler.cleanup_all(reason="test_done")
 
 
 if __name__ == "__main__":

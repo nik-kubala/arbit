@@ -320,6 +320,22 @@ class TestPermissionsAndLayout(unittest.TestCase):
 
 
 class TestActionsAndTimeline(unittest.TestCase):
+    def test_zero_storno_click_neither_sets_nor_clears_a_trigger(self) -> None:
+        with tempfile.TemporaryDirectory() as td, AuditRecorder(audit_root=td, dry_run=False) as rec:
+            blocked = {"zero_storno_click": True, "hit_target": "blocked"}
+            rec.record_step(action="storno_click", ticket_id="FT-1", outcome="hit_target_blocked", meta=blocked)
+            summary = read_attempt(rec.attempt_dir).summary.storno
+            self.assertIs(summary["triggered"], False)
+            self.assertEqual((summary["ticket_id"], summary["status"]), ("FT-1", "hit_target_blocked"))
+
+            rec.record_step(action="storno_click", ticket_id="FT-1", outcome="clicked")
+            self.assertIs(read_attempt(rec.attempt_dir).summary.storno["triggered"], True)
+            rec.record_step(action="storno_click", ticket_id="FT-1", outcome="hit_target_blocked", meta=blocked)
+            audit = read_attempt(rec.attempt_dir)
+            self.assertEqual([s["outcome"] for s in audit.steps], ["hit_target_blocked", "clicked", "hit_target_blocked"])
+            self.assertIs(audit.summary.storno["triggered"], True)
+            self.assertIs(audit.summary.storno["dual_proof_confirmed"], False)
+
     def test_enum_str_returns_value_on_python_311_plus(self) -> None:
         # [P0-4] Python 3.11+ str(Enum) must return exact .value, never 'ClassName.MEMBER'.
         for action in AuditAction:
@@ -343,6 +359,8 @@ class TestActionsAndTimeline(unittest.TestCase):
             "storno_click",
             "storno_confirm",
             "dry_run_halt",
+            "clear_betslip",
+            "dismiss_overlay",
             "error",
         ]
         self.assertEqual(set(expected_actions), VALID_AUDIT_ACTIONS)

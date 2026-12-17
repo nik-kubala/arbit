@@ -115,6 +115,8 @@ class AuditAction(str, Enum):
     STORNO_CLICK = "storno_click"
     STORNO_CONFIRM = "storno_confirm"
     DRY_RUN_HALT = "dry_run_halt"
+    CLEAR_BETSLIP = "clear_betslip"
+    DISMISS_OVERLAY = "dismiss_overlay"
     ERROR = "error"
 
     def __str__(self) -> str:
@@ -2538,7 +2540,9 @@ class AuditRecorder:
                     target_leg["outcome"] = clean_outcome
 
             if validated_action in (AuditAction.STORNO_CLICK, AuditAction.STORNO_CONFIRM):
-                self._storno["triggered"] = True
+                # A blocked first press is evidence about this step only, not a prior trigger.
+                if validated_action == AuditAction.STORNO_CONFIRM or clean_meta.get("zero_storno_click") is not True:
+                    self._storno["triggered"] = True
                 if clean_ticket_id is not None:
                     self._storno["ticket_id"] = clean_ticket_id
                 if clean_outcome is not None:

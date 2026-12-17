@@ -144,15 +144,32 @@ class MonacoBetTest(unittest.TestCase):
                     self.assertEqual(self.inner.evaluate('window.__stakeWrites'), [])
 
     def test_parent_and_child_hit_test(self):
+        self.server.configure(nested_iframe=True)
         leg = self.prepare()
         self.assertTrue(leg.ready, leg.reason)
-        for frame in (self.page.main_frame, self.inner):
+        box = self.inner.locator('[data-ds-betslip-submit]').bounding_box()
+        self.assertAlmostEqual(leg.submit_xy[1], box['y'] + box['height'] / 2, delta=1)
+        self.assertEqual(len(self.page.frames), 3)
+        for frame in self.page.frames:
             with self.subTest(url=frame.url):
                 veil = frame.add_style_tag(content='body::after{content:"";position:fixed;inset:0;z-index:999999}')
                 self.assertEqual(self.adapter.submit_leg(leg).status, AdapterSubmitStatus.ABORTED)
                 veil.evaluate('s=>s.remove()')
         self.inner.locator('[data-ds-item-odds]').evaluate("el=>el.textContent='1.50'")
         self.assertEqual(self.adapter.submit_leg(leg).status, AdapterSubmitStatus.ABORTED)
+
+    def test_wrapper_obstruction_before_pick(self):
+        self.server.configure(nested_iframe=True)
+        self.page.add_init_script('''if (location.pathname === "/wrapper") {
+            document.addEventListener("DOMContentLoaded", () => {
+                const veil = document.createElement('div');
+                veil.style.cssText = "position:fixed;inset:0;z-index:999999";
+                document.body.appendChild(veil);
+            });
+        }''')
+        self.assertFalse(self.prepare().ready)
+        self.assertEqual(self.inner.evaluate('window.__clicks'), [])
+        self.assertEqual(self.inner.evaluate('window.__stakeWrites'), [])
 
     def test_child_cookie_refusal_and_unknown_overlay(self):
         self.page.add_init_script('''if (location.origin === "https://ibet-monaco.dualsoft.bet") {

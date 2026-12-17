@@ -25,14 +25,19 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import socket
 import stat
 import struct
+import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
+import urllib.request
 import zlib
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Optional
@@ -55,12 +60,14 @@ from surebet.execution.adapter import (
     TicketStatusRequest,
 )
 from surebet.execution.adapters import (
+    ActiveCdpElement,
     ActiveCdpPageDriver,
     AdapterPrepareStatus,
     AdapterSubmitStatus,
     AnomalyCode,
     BoundingBox,
     BrowserDriverError,
+    PlaywrightElement,
     CoreExecutionAdapterBridge,
     DEFAULT_PILOT_MAX_STAKE_EUR,
     FORTUNA_STORNO_WINDOW_SECONDS,
@@ -82,6 +89,7 @@ from surebet.execution.adapters import (
     cleanup_stale_profile_locks,
     get_execution_adapter,
 )
+from surebet.execution.adapters.driver import ElementClickInterceptedError
 from surebet.execution.audit import AuditRecorder, read_attempt
 from surebet.execution.readers.models import AccessGateKind
 
@@ -168,6 +176,9 @@ class FakeElement:
         self.click_count += 1
         if self.on_click is not None:
             self.on_click(self)
+
+    def assert_hit_target(self) -> None:
+        return None
 
     def fill(self, value: str, *, timeout_ms: int = 5000) -> None:
         del timeout_ms
@@ -2806,6 +2817,664 @@ class TestR213LiveDomSelectors(unittest.TestCase):
         self.assertTrue(prep.ready, f"Expected READY after re-query, got {prep.status}: {prep.reason}")
         self.assertGreaterEqual(leg_queries["n"], 2)
         self.assertEqual(prep.observed_odds, Decimal("2.16"))
+
+
+# ---------------------------------------------------------------------------
+# Hit-target guard regressions (Playwright + active CDP, no force/blind/JS clicks)
+# ---------------------------------------------------------------------------
+
+
+class _FakeLocator:
+    """Scriptable Playwright Locator fake for hit-target guard tests."""
+
+    def __init__(
+        self,
+        *,
+        bbox: Optional[dict[str, Any]] = None,
+        hit_results: Optional[list[dict[str, Any]]] = None,
+        focus_results: Optional[list[dict[str, Any]]] = None,
+    ) -> None:
+        self._bbox = bbox if bbox is not None else {"x": 10.0, "y": 10.0, "width": 40.0, "height": 20.0}
+        self._hits = list(hit_results or [{"ok": True, "reason": "ok"}])
+        self._focus = list(focus_results or [{"focused": True, "readonly": False}])
+        self.hover_count = 0
+        self.click_calls: list[dict[str, Any]] = []
+        self.fill_calls: list[str] = []
+        self.focus_count = 0
+
+    def is_visible(self) -> bool:
+        return True
+
+    def is_enabled(self) -> bool:
+        return True
+
+    def bounding_box(self, **_kw: Any) -> Optional[dict[str, Any]]:
+        return dict(self._bbox)
+
+    def scroll_into_view_if_needed(self, **_kw: Any) -> None:
+        pass
+
+    def evaluate(self, expr: str, arg: Any = None, **_kw: Any) -> Any:
+        if "elementFromPoint" in expr:
+            return self._hits.pop(0) if self._hits else {"ok": True, "reason": "ok"}
+        if "activeElement" in expr:
+            return self._focus.pop(0) if self._focus else {"focused": True, "readonly": False}
+        return None
+
+    def hover(self, **_kw: Any) -> None:
+        self.hover_count += 1
+
+    def click(self, **kw: Any) -> None:
+        self.click_calls.append(kw)
+
+    def focus(self, **_kw: Any) -> None:
+        self.focus_count += 1
+
+    def fill(self, value: str, **_kw: Any) -> None:
+        self.fill_calls.append(str(value))
+
+    def get_attribute(self, name: str, **_kw: Any) -> Optional[str]:
+        return None
+
+
+class _FakeCdpDriver:
+    """Scriptable ActiveCdpPageDriver stand-in for ActiveCdpElement guard tests."""
+
+    def __init__(
+        self,
+        *,
+        hit_results: Optional[list[Any]] = None,
+        focus_results: Optional[list[dict[str, Any]]] = None,
+        box: Optional[BoundingBox] = None,
+        visible: bool = True,
+    ) -> None:
+        self.sent: list[tuple[str, Any]] = []
+        self._document = object()
+        self._hits = list(hit_results if hit_results is not None else [True, True, True])
+        self._focus = list(focus_results if focus_results is not None else [{"focused": True, "readonly": False}])
+        self._box = box if box is not None else BoundingBox(10.0, 10.0, 40.0, 20.0)
+        self._visible = visible
+        self.releases: list[Any] = []
+
+    def _send(self, method: str, params: Any = None, **_kw: Any) -> dict[str, Any]:
+        self.sent.append((method, params))
+        if method == "DOM.resolveNode":
+            return {"object": {"objectId": "obj-1"}}
+        if method == "Runtime.releaseObject":
+            self.releases.append((params or {}).get("objectId"))
+            return {}
+        if method == "Runtime.callFunctionOn":
+            decl = str((params or {}).get("functionDeclaration") or "")
+            if "elementFromPoint" in decl:
+                nxt = self._hits.pop(0) if self._hits else True
+                if isinstance(nxt, Mapping):
+                    val = dict(nxt)
+                    if "ok" not in val:
+                        val["ok"] = False
+                    return {"result": {"value": val}}
+                ok = bool(nxt)
+                return {"result": {"value": {"ok": ok, "reason": "ok" if ok else "occluded"}}}
+            if "activeElement" in decl:
+                val = self._focus.pop(0) if self._focus else {"focused": True, "readonly": False}
+                return {"result": {"value": val}}
+            return {"result": {}}
+        if method == "DOM.getBoxModel":
+            b = self._box
+            quad = [b.x, b.y, b.x + b.width, b.y, b.x + b.width, b.y + b.height, b.x, b.y + b.height]
+            return {"model": {"border": quad}}
+        if method == "DOM.getAttributes":
+            return {"attributes": []}
+        if method == "CSS.getComputedStyleForNode":
+            return {"computedStyle": []}
+        return {}
+
+    def _invalidate_doc_cache(self) -> None:
+        pass
+
+
+class TestHitTargetGuard(unittest.TestCase):
+    # ---- Playwright ----
+    def test_playwright_click_ok_and_hover_then_recheck_no_force(self) -> None:
+        loc = _FakeLocator()
+        el = PlaywrightElement(loc)
+        el.click()
+        self.assertEqual(loc.hover_count, 1)
+        self.assertEqual(len(loc.click_calls), 1)
+        self.assertNotIn("force", loc.click_calls[0])
+
+    def test_playwright_occluded_before_press_fails_closed_no_click(self) -> None:
+        loc = _FakeLocator(hit_results=[{"ok": False, "reason": "occluded"}])
+        with self.assertRaises(BrowserDriverError):
+            PlaywrightElement(loc).click()
+        self.assertEqual(loc.hover_count, 0)
+        self.assertEqual(loc.click_calls, [])
+
+    def test_playwright_injected_overlay_on_hover_fails_closed_no_press(self) -> None:
+        loc = _FakeLocator(hit_results=[{"ok": True, "reason": "ok"}, {"ok": False, "reason": "occluded"}])
+        with self.assertRaises(BrowserDriverError):
+            PlaywrightElement(loc).click()
+        self.assertEqual(loc.hover_count, 1)
+        self.assertEqual(loc.click_calls, [])
+
+    def test_playwright_removed_or_zero_box_fails_closed(self) -> None:
+        loc = _FakeLocator(bbox={"x": 0.0, "y": 0.0, "width": 0.0, "height": 0.0})
+        with self.assertRaises(BrowserDriverError):
+            PlaywrightElement(loc).click()
+        self.assertEqual(loc.click_calls, [])
+
+    def test_playwright_legitimate_svg_descendant_hit_counts_as_ok(self) -> None:
+        # elementFromPoint returns inner SVG/use; el.contains(hit) is true, so
+        # the guard's JS returns ok:true — simulated here as an ok hit.
+        loc = _FakeLocator(hit_results=[{"ok": True, "reason": "ok"}, {"ok": True, "reason": "ok"}])
+        PlaywrightElement(loc).click()
+        self.assertEqual(len(loc.click_calls), 1)
+
+    def test_playwright_assert_hit_target_ok_and_occluded_raises(self) -> None:
+        PlaywrightElement(_FakeLocator()).assert_hit_target()
+        with self.assertRaises(BrowserDriverError):
+            PlaywrightElement(_FakeLocator(hit_results=[{"ok": False, "reason": "occluded"}])).assert_hit_target()
+
+    def test_playwright_fill_requires_focus_and_rejects_readonly(self) -> None:
+        ok_loc = _FakeLocator()
+        PlaywrightElement(ok_loc).fill("5")
+        self.assertEqual(ok_loc.fill_calls, ["5"])
+        with self.assertRaises(BrowserDriverError):
+            PlaywrightElement(_FakeLocator(focus_results=[{"focused": False, "readonly": False}])).fill("5")
+        with self.assertRaises(BrowserDriverError):
+            PlaywrightElement(_FakeLocator(focus_results=[{"focused": True, "readonly": True}])).fill("5")
+
+    def test_playwright_fill_rejects_reused_stale_locator_no_focus(self) -> None:
+        loc = _FakeLocator(focus_results=[{"focused": False, "readonly": False}])
+        with self.assertRaises(BrowserDriverError):
+            PlaywrightElement(loc).fill("10")
+        self.assertEqual(loc.fill_calls, [])
+
+    # ---- Active CDP ----
+    def test_cdp_click_ok_hover_then_recheck(self) -> None:
+        drv = _FakeCdpDriver()
+        el = ActiveCdpElement(drv, 11)  # type: ignore[arg-type]
+        el.click()
+        moved = [m for m, _ in drv.sent if m == "Input.dispatchMouseEvent"]
+        self.assertEqual(len(moved), 3)  # moved + pressed + released
+        self.assertEqual(moved[0], "Input.dispatchMouseEvent")
+
+    def test_cdp_occluded_before_press_fails_closed_zero_press(self) -> None:
+        drv = _FakeCdpDriver(hit_results=[False])
+        with self.assertRaises(BrowserDriverError):
+            ActiveCdpElement(drv, 11).click()  # type: ignore[arg-type]
+        presses = [p for m, p in drv.sent if m == "Input.dispatchMouseEvent" and (p or {}).get("type") == "mousePressed"]
+        self.assertEqual(presses, [])
+
+    def test_cdp_injected_overlay_on_hover_fails_closed_no_press(self) -> None:
+        drv = _FakeCdpDriver(hit_results=[True, False])
+        with self.assertRaises(BrowserDriverError):
+            ActiveCdpElement(drv, 11).click()  # type: ignore[arg-type]
+        presses = [p for m, p in drv.sent if m == "Input.dispatchMouseEvent" and (p or {}).get("type") == "mousePressed"]
+        self.assertEqual(presses, [])
+
+    def test_cdp_legitimate_svg_descendant_hit_counts_as_ok(self) -> None:
+        drv = _FakeCdpDriver(hit_results=[True, True])
+        ActiveCdpElement(drv, 11).click()  # type: ignore[arg-type]
+        releases = [p for m, p in drv.sent if m == "Input.dispatchMouseEvent" and (p or {}).get("type") == "mouseReleased"]
+        self.assertEqual(len(releases), 1)
+
+    def test_cdp_assert_hit_target_ok_and_occluded_raises(self) -> None:
+        ActiveCdpElement(_FakeCdpDriver(), 11).assert_hit_target()  # type: ignore[arg-type]
+        with self.assertRaises(BrowserDriverError):
+            ActiveCdpElement(_FakeCdpDriver(hit_results=[False]), 11).assert_hit_target()  # type: ignore[arg-type]
+
+    def test_cdp_fill_requires_focus_and_rejects_readonly(self) -> None:
+        ok_drv = _FakeCdpDriver()
+        ActiveCdpElement(ok_drv, 11).fill("5")  # type: ignore[arg-type]
+        self.assertTrue(any(m == "Input.insertText" for m, _ in ok_drv.sent))
+        with self.assertRaises(BrowserDriverError):
+            ActiveCdpElement(_FakeCdpDriver(focus_results=[{"focused": False, "readonly": False}]), 11).fill("5")  # type: ignore[arg-type]
+        with self.assertRaises(BrowserDriverError):
+            ActiveCdpElement(_FakeCdpDriver(focus_results=[{"focused": True, "readonly": True}]), 11).fill("5")  # type: ignore[arg-type]
+
+    def test_cdp_fill_rejects_reused_stale_locator_no_focus(self) -> None:
+        drv = _FakeCdpDriver(focus_results=[{"focused": False, "readonly": False}])
+        with self.assertRaises(BrowserDriverError):
+            ActiveCdpElement(drv, 11).fill("10")  # type: ignore[arg-type]
+        self.assertFalse(any(m == "Input.insertText" for m, _ in drv.sent))
+
+    def test_cdp_clipped_zero_box_fails_closed(self) -> None:
+        drv = _FakeCdpDriver(box=BoundingBox(0.0, 0.0, 0.0, 0.0))
+        with self.assertRaises(ElementClickInterceptedError):
+            ActiveCdpElement(drv, 11).click()  # type: ignore[arg-type]
+        self.assertFalse(any(m == "Input.dispatchMouseEvent" for m, _ in drv.sent))
+
+    def test_intercepted_is_browser_driver_error_subclass(self) -> None:
+        self.assertTrue(issubclass(ElementClickInterceptedError, BrowserDriverError))
+
+    def test_cdp_occluder_evidence_allowlisted_no_pii(self) -> None:
+        evil = {
+            "ok": False,
+            "reason": "occluded",
+            "occluder": {"tag": "div", "class_tokens": ["modal-overlay"], "role": "dialog", "data_test": "cookie-banner"},
+            "portal": {"present": True, "host_tag": "div", "host_class_tokens": ["portal-root"]},
+            "close": {"present": True, "tag": "button", "class_tokens": ["close-x"]},
+        }
+        drv = _FakeCdpDriver(hit_results=[evil])
+        try:
+            ActiveCdpElement(drv, 11).click()  # type: ignore[arg-type]
+            self.fail("expected ElementClickInterceptedError")
+        except ElementClickInterceptedError as exc:
+            detail = exc.detail
+            self.assertEqual(detail["reason"], "occluded")
+            self.assertEqual(detail["occluder"]["tag"], "div")
+            self.assertEqual(detail["occluder"]["class_tokens"], ["modal-overlay"])
+            self.assertEqual(detail["occluder"]["data_test"], "cookie-banner")
+            self.assertEqual(detail["portal"]["host_class_tokens"], ["portal-root"])
+            self.assertEqual(detail["close"]["present"], True)
+            blob = json.dumps(detail)
+            for forbidden in ("secret-pw", "SK", "http", "outerHTML", "cookie="):
+                self.assertNotIn(forbidden, blob)
+            self.assertIn("ElementClickInterceptedError", json.dumps(exc.to_dict()))
+
+    def test_playwright_occluder_evidence_allowlisted_no_pii(self) -> None:
+        evil = {
+            "ok": False,
+            "reason": "occluded",
+            "occluder": {"tag": "div", "class_tokens": ["modal-overlay"], "role": "dialog", "data_test": "cookie-banner"},
+            "portal": {"present": True, "host_tag": "div", "host_class_tokens": ["portal-root"]},
+            "close": {"present": True, "tag": "button", "class_tokens": ["close-x"]},
+        }
+        loc = _FakeLocator(hit_results=[evil])
+        try:
+            PlaywrightElement(loc).click()
+            self.fail("expected ElementClickInterceptedError")
+        except ElementClickInterceptedError as exc:
+            self.assertEqual(exc.detail["occluder"]["data_test"], "cookie-banner")
+            self.assertEqual(exc.detail["close"]["class_tokens"], ["close-x"])
+
+    def test_prepress_only_never_after_dispatch(self) -> None:
+        # Intercepted error is raised by hit-checks BEFORE click/fill dispatch;
+        # post-dispatch locator errors remain generic BrowserDriverError.
+        self.assertTrue(issubclass(ElementClickInterceptedError, BrowserDriverError))
+        class _LateFailLocator(_FakeLocator):
+            def click(self, **_kw: Any) -> None:
+                raise RuntimeError("late dispatch failure")
+
+        with self.assertRaises(BrowserDriverError) as ctx:
+            PlaywrightElement(_LateFailLocator()).click()
+        self.assertNotIsInstance(ctx.exception, ElementClickInterceptedError)
+
+    def test_cdp_release_object_even_on_exception(self) -> None:
+        drv = _FakeCdpDriver()
+        el = ActiveCdpElement(drv, 11)  # type: ignore[arg-type]
+        orig = drv._send
+
+        def _throwing(method: str, params: Any = None, **kw: Any) -> dict[str, Any]:
+            if method == "Runtime.callFunctionOn":
+                raise RuntimeError("boom")
+            return orig(method, params, **kw)
+
+        drv._send = _throwing  # type: ignore[method-assign]
+        err = None
+        try:
+            el.assert_hit_target()
+        except (BrowserDriverError, ElementClickInterceptedError) as exc:  # noqa: B904
+            err = exc
+        self.assertIsNotNone(err)
+        self.assertIn("obj-1", drv.releases)
+
+
+# ---------------------------------------------------------------------------
+# Real localhost Chromium E2E (skipped without a chrome binary)
+# ---------------------------------------------------------------------------
+
+def _find_chrome() -> Optional[str]:
+    for cand in (
+        os.environ.get("PHASE_B_CHROME_BIN", ""),
+        shutil.which("chromium") or "",
+        shutil.which("chromium-browser") or "",
+        shutil.which("google-chrome") or "",
+        "/usr/bin/chromium",
+        "/usr/bin/google-chrome",
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    ):
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+_OVERLAY_HTML = """<!doctype html><html><body>
+<style>#t{position:absolute;left:40px;top:40px;width:120px;height:36px;background:#eee}
+#ov{position:fixed;inset:0;background:rgba(0,0,0,.4);z-index:99}</style>
+<button id="t">Target</button>
+<div id="ov"><button class="close-x" data-test="close">X</button></div>
+<script>document.getElementById('t').addEventListener('click',() => window.__clicked = true);</script>
+</body></html>"""
+
+_HOVER_HTML = """<!doctype html><html><body>
+<style>#t{position:absolute;left:40px;top:40px;width:120px;height:36px;background:#eee}
+#ov{position:fixed;inset:0;background:rgba(0,0,0,.4);z-index:99;display:none}</style>
+<button id="t">Target</button>
+<div id="ov"><button class="close-x" data-test="close">X</button></div>
+<script>const t=document.getElementById('t');t.addEventListener('mouseenter',()=>document.getElementById('ov').style.display='block');
+t.addEventListener('click',() => window.__clicked = true);</script>
+</body></html>"""
+
+_SVG_HTML = """<!doctype html><html><body>
+<style>#t{position:absolute;left:40px;top:40px;width:120px;height:36px}</style>
+<button id="t"><svg width="20" height="20"><use href="#i"></use></svg>Target</button>
+<script>document.getElementById('t').addEventListener('click',() => window.__clicked = true);</script>
+</body></html>"""
+
+_FOCUS_HTML = """<!doctype html><html><body>
+<style>#i{position:absolute;left:40px;top:40px;width:120px;height:36px}
+#ov{position:fixed;inset:0;background:rgba(0,0,0,.4);z-index:99;display:none}</style>
+<input id="i" value=""/>
+<div id="ov"><button class="close-x" data-test="close">X</button></div>
+<script>document.getElementById('i').addEventListener('focus',()=>document.getElementById('ov').style.display='block');</script>
+</body></html>"""
+
+
+class _LocalhostPage(threading.Thread):
+    def __init__(self, html: str) -> None:
+        super().__init__(daemon=True)
+        self._html = html.encode()
+        self._srv: Any = None
+        self.port = 0
+
+    def run(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        html = self._html
+
+        class H(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(html)))
+                self.end_headers()
+                self.wfile.write(html)
+
+            def log_message(self, *a: Any) -> None:
+                pass
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self._srv = srv
+        self.port = int(srv.server_address[1])
+        srv.serve_forever()
+
+    def stop(self) -> None:
+        if self._srv is not None:
+            self._srv.shutdown()
+            self._srv.server_close()
+
+
+@unittest.skipUnless(_find_chrome(), "no chromium binary on this host")
+class TestRealChromiumHitTarget(unittest.TestCase):
+    def _launch(self) -> tuple[subprocess.Popen[Any], str, Path]:
+        chrome = _find_chrome()
+        assert chrome is not None
+        prof = Path(tempfile.mkdtemp(prefix="hitguard-chrome-"))
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = int(s.getsockname()[1])
+        proc = subprocess.Popen(
+            [
+                chrome,
+                "--headless=new",
+                "--remote-debugging-address=127.0.0.1",
+                f"--remote-debugging-port={port}",
+                f"--user-data-dir={prof}",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-background-networking",
+                "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+                "--disable-gpu",
+                "--window-size=1280,800",
+                "about:blank",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+        )
+        ws_url = ""
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=1.0) as r:
+                    ws_url = str(json.loads(r.read().decode("utf-8")).get("webSocketDebuggerUrl") or "")
+                    if ws_url:
+                        break
+            except Exception:
+                time.sleep(0.1)
+        self.assertTrue(ws_url, "chromium CDP never became ready")
+        return proc, ws_url, prof
+
+    def _attach(self, ws_url: str) -> tuple[Any, Any]:
+        from surebet.execution.adapters.driver import ActiveCdpClient
+
+        client = ActiveCdpClient(ws_url, timeout=15.0)
+        self.addCleanup(client.close)
+        targets = [
+            t
+            for t in (client.send("Target.getTargets").get("targetInfos") or ())
+            if isinstance(t, dict) and t.get("type") == "page"
+        ]
+        self.assertTrue(targets)
+        tid = str(targets[0]["targetId"])
+        sid = str(client.send("Target.attachToTarget", {"targetId": tid, "flatten": True})["sessionId"])
+        return client, sid
+
+    def _cleanup(self, proc: subprocess.Popen[Any], prof: Path) -> None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            proc.kill()
+        import shutil as _sh
+
+        _sh.rmtree(prof, ignore_errors=True)
+
+    def test_real_chromium_target_and_ancestor_styles(self) -> None:
+        from surebet.execution.adapters.driver import ActiveCdpPageDriver
+
+        proc, ws_url, prof = self._launch()
+        self.addCleanup(self._cleanup, proc, prof)
+        client, sid = self._attach(ws_url)
+        drv = ActiveCdpPageDriver(client, session_id=sid)
+        for parent, style, reason in (
+            ('style="pointer-events:none"', 'pointer-events:auto', None),
+            ('style="visibility:hidden"', 'visibility:visible', None),
+            ('style="pointer-events:none"', '', 'pointer-events-none'),
+            ('inert', 'pointer-events:auto', 'inert'),
+            ('aria-disabled="true"', 'pointer-events:auto', 'disabled'),
+            ('style="opacity:0"', 'opacity:1', 'opacity-zero'),
+            ('', 'opacity:0', 'opacity-zero'),
+            ('', 'visibility:hidden', 'visibility-hidden'),
+        ):
+            with self.subTest(parent=parent, style=style):
+                html = f'<div {parent}><button style="{style}"><span>Target</span></button></div>'
+                drv._send("Runtime.evaluate", {"expression": f"document.body.innerHTML={json.dumps(html)}"})
+                target, = drv.query_all("button")
+                if reason is None:
+                    target.assert_hit_target()
+                else:
+                    # The post-hover check runs without the initial CDP is_visible gate.
+                    result = target._hit_result(*target._center_xy())
+                    self.assertEqual(result, {"ok": False, "reason": reason})
+                    with self.assertRaises(ElementClickInterceptedError):
+                        target.assert_hit_target()
+
+    def test_real_chromium_close_evidence_only_unique_visible_descendant(self) -> None:
+        from surebet.execution.adapters.driver import ActiveCdpPageDriver
+
+        proc, ws_url, prof = self._launch()
+        self.addCleanup(self._cleanup, proc, prof)
+        client, sid = self._attach(ws_url)
+        drv = ActiveCdpPageDriver(client, session_id=sid)
+        close = '<button class="close-x user123" id="private">Private text</button>'
+        other = '<button data-test="close">X</button>'
+        for controls, expected in (
+            ('<section>' + close + '</section>', ['close-x']),
+            ('<button hidden data-test="close">X</button>' + other, []),
+            ('<button>Close</button>', None),
+            (close + other, None),
+            ('<div style="opacity:0">' + close + '</div>', None),
+            ('<div inert>' + close + '</div>', None),
+            ('<div style="visibility:hidden">' + close + '</div>', None),
+            ('<div style="position:absolute;left:-500px">' + close + '</div>', None),
+            ('<button disabled data-test="close">X</button>', None),
+            ('<button data-test="close" style="pointer-events:none">X</button>', None),
+            ('<div class="modal" style="position:fixed">' + close + '</div>', None),
+            ('<button aria-label="Zavrieť">X</button>', []),
+        ):
+            with self.subTest(controls=controls):
+                html = ('<button id="t">Target</button>' + other +
+                        '<div class="overlay" style="position:fixed;inset:0;padding:100px">'
+                        '<button>Confirm</button>' + controls + '</div>')
+                drv._send("Runtime.evaluate", {"expression": f"document.body.innerHTML={json.dumps(html)};"
+                                              "window.presses=0;document.onclick=()=>window.presses++"})
+                with self.assertRaises(ElementClickInterceptedError) as ctx:
+                    drv.query_all("#t")[0].assert_hit_target()
+                self.assertEqual(ctx.exception.reason, "occluded")
+                self.assertEqual(ctx.exception.detail["close"], {"present": False} if expected is None else
+                                 {"present": True, "tag": "button", "class_tokens": expected})
+                clicks = drv._send("Runtime.evaluate", {"expression": "window.presses"})
+                self.assertEqual(clicks["result"]["value"], 0)
+
+    def test_real_chromium_overlay_occluded_fail_closed_with_evidence(self) -> None:
+        from surebet.execution.adapters.driver import ActiveCdpPageDriver
+
+        page = _LocalhostPage(_OVERLAY_HTML)
+        page.start()
+        proc, ws_url, prof = self._launch()
+        try:
+            client, sid = self._attach(ws_url)
+            drv = ActiveCdpPageDriver(client, session_id=sid)
+            drv.goto(f"http://127.0.0.1:{page.port}/")
+            els = drv.query_all("#t")
+            self.assertTrue(els)
+            with self.assertRaises(ElementClickInterceptedError) as ctx:
+                els[0].click()
+            detail = ctx.exception.detail
+            self.assertEqual(detail["reason"], "occluded")
+            self.assertIsNotNone(detail["occluder"])
+        finally:
+            page.stop()
+            self._cleanup(proc, prof)
+
+    def test_real_chromium_hover_overlay_fails_closed_no_press(self) -> None:
+        from surebet.execution.adapters.driver import ActiveCdpPageDriver
+
+        page = _LocalhostPage(_HOVER_HTML)
+        page.start()
+        proc, ws_url, prof = self._launch()
+        try:
+            client, sid = self._attach(ws_url)
+            drv = ActiveCdpPageDriver(client, session_id=sid)
+            drv.goto(f"http://127.0.0.1:{page.port}/")
+            els = drv.query_all("#t")
+            self.assertTrue(els)
+            with self.assertRaises(ElementClickInterceptedError):
+                els[0].click()
+        finally:
+            page.stop()
+            self._cleanup(proc, prof)
+
+    def test_real_chromium_svg_legitimate_descendant_click_ok(self) -> None:
+        from surebet.execution.adapters.driver import ActiveCdpPageDriver
+
+        page = _LocalhostPage(_SVG_HTML)
+        page.start()
+        proc, ws_url, prof = self._launch()
+        try:
+            client, sid = self._attach(ws_url)
+            drv = ActiveCdpPageDriver(client, session_id=sid)
+            drv.goto(f"http://127.0.0.1:{page.port}/")
+            els = drv.query_all("#t")
+            self.assertTrue(els)
+            els[0].click()
+            clicked = drv._send("Runtime.evaluate", {"expression": "window.__clicked === true", "returnByValue": True})
+            self.assertTrue(((clicked.get("result") or {}).get("value")))
+        finally:
+            page.stop()
+            self._cleanup(proc, prof)
+
+    def test_real_chromium_focus_overlay_fill_fails_closed_no_write(self) -> None:
+        from surebet.execution.adapters.driver import ActiveCdpPageDriver
+
+        page = _LocalhostPage(_FOCUS_HTML)
+        page.start()
+        proc, ws_url, prof = self._launch()
+        try:
+            client, sid = self._attach(ws_url)
+            drv = ActiveCdpPageDriver(client, session_id=sid)
+            drv.goto(f"http://127.0.0.1:{page.port}/")
+            els = drv.query_all("#i")
+            self.assertTrue(els)
+            with self.assertRaises(ElementClickInterceptedError):
+                els[0].fill("5")
+        finally:
+            page.stop()
+            self._cleanup(proc, prof)
+
+    def test_stake_reads_current_value_not_stale_attribute(self) -> None:
+        from surebet.execution.adapters.driver import ActiveCdpPageDriver
+
+        page = _LocalhostPage(
+            '<input id="stake" value="2"><input type="PASSWORD" value="5">'
+            '<span>Visible<i hidden>Hidden</i></span><button onclick="this.remove()">Close</button>'
+        )
+        page.start()
+        self.addCleanup(page.stop)
+        proc, ws_url, prof = self._launch()
+        self.addCleanup(self._cleanup, proc, prof)
+        client, sid = self._attach(ws_url)
+        drv = ActiveCdpPageDriver(client, session_id=sid)
+        drv.goto(f"http://127.0.0.1:{page.port}/")
+        stake, other = drv.query_all("input")
+        drv.query_all("button")[0].click()
+        self.assertFalse(drv.query_all("button"))
+        self.assertIn("Visible", drv.outer_html())
+        self.assertTrue(drv.screenshot())
+        self.assertEqual(drv.query_all("span")[0].inner_text(), "Visible")
+        stake.fill("13")
+        self.assertEqual(stake.input_value(), "13")
+        self.assertEqual(other.input_value(), "")
+        drv._send("Runtime.evaluate", {"expression": "document.getElementById('stake').type='password'"})
+        self.assertEqual(stake.input_value(), "")
+        drv._send("Page.reload")
+        deadline = time.monotonic() + 5
+        while not drv.query_all("button") and time.monotonic() < deadline:
+            drv.wait_ms(25)
+        self.assertEqual(drv.query_all("#stake")[0].input_value(), "2")
+        self.assertEqual(stake.input_value(), "")
+        with self.assertRaises(ElementClickInterceptedError):
+            stake.click()
+
+    def test_real_chromium_cdp_release_object_called(self) -> None:
+        from surebet.execution.adapters.driver import ActiveCdpPageDriver
+
+        page = _LocalhostPage(_SVG_HTML)
+        page.start()
+        proc, ws_url, prof = self._launch()
+        try:
+            client, sid = self._attach(ws_url)
+            drv = ActiveCdpPageDriver(client, session_id=sid)
+            drv.goto(f"http://127.0.0.1:{page.port}/")
+            els = drv.query_all("#t")
+            self.assertTrue(els)
+            releases: list[str] = []
+            orig_send = drv._send
+
+            def _spy(method: str, params: Any = None, **kw: Any) -> dict[str, Any]:
+                if method == "Runtime.releaseObject":
+                    releases.append(str((params or {}).get("objectId") or ""))
+                return orig_send(method, params, **kw)
+
+            drv._send = _spy  # type: ignore[method-assign]
+            els[0].assert_hit_target()
+            self.assertTrue(releases, "Runtime.releaseObject must be called for the resolve")
+        finally:
+            page.stop()
+            self._cleanup(proc, prof)
 
 
 if __name__ == "__main__":
