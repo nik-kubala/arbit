@@ -7,6 +7,51 @@ This ledger documents:
 
 ---
 
+## R24 — riadne dohraný futbal, 17. 12. 2026
+
+Oproti R19 pribudli tri pravidlá pre už klasifikované trhy. Počet párov
+počíta dvojice **rôznych kancelárií na rovnakej osi**, nie počet arbitráží:
+`totals` 5 → 6 kancelárií (+5 párov), `range` 2 → 3 (+2 páry, dva typy
+Niké počítané raz). Celkovo 332 → 335 pravidiel, 405 → 412 párov,
+106 športových trhov. Futbal 140 → 143 pravidiel, 194 → 201 párov.
+Jednoduché páry 327 → 332 z 683 (futbal 133 → 138 z 210).
+Historické merania R19 nižšie nemeníme.
+
+Platí len pre **riadne ukončený zápas v pôvodnom zhodnom formáte**.
+[IFAB 7](https://www.theifab.com/laws/latest/the-duration-of-the-match/)
+zahŕňa nadstavenie do riadneho času; [IFAB 10](https://www.theifab.com/laws/latest/determining-the-outcome-of-a-match/)
+určuje počet gólov podľa výsledku. Počíta sa aj vlastný gól vo výsledku,
+nie gól pripísaný konkrétnemu strelcovi. Pri celočíselnom súčte je pod/nad
+kladnou `.5` disjunktné a úplné, bez rovnosti či delenia vkladu.
+Nie je to dôkaz zhody pri odklade, prerušení, zmene formátu ani miesta.
+`postponement` zostáva `different` alebo `unverified`; celkové schválenie sa nemení.
+
+- [HP Tipsport SK 000697/2025 §14.12, §15.2–4](https://minshara.tipsport.org/datafiles/herny-plan-kurzove-stavky-tssk-final-28112025-sk-1764280411.pdf#page=28):
+  „Ak pri Udalosti s vopred stanovenou hracou dobou je v názve Príležitosti uvedené
+  „v zápase“, tak pri vyhodnotení stávok sa zohľadňuje iba základná hracia doba podľa pravidiel príslušného športu.“
+  §15.2: „Pri Udalosti s vopred stanovenou hracou dobou, pokiaľ bola riadne odohraná
+  v základnej stanovenej hracej dobe a pokiaľ bola riadne ukončená, je za Oficiálny
+  výsledok považovaný ten, ktorý bol dosiahnutý na ihrisku v základnej hracej dobe
+  stanovenej rozhodcom alebo časomierou, teda nie výsledok konečný, dosiahnutý po
+  predĺžení alebo penaltovom rozstrele a pod.“ §15.3–4 umožňujú vopred určenú
+  kratšiu dobu; zmena formátu (§13.1b), nedohranie (§14.13) sú mimo predpokladu.
+  §14.17–18 obmedzujú strelca/spôsob, nie celkové skóre.
+  `surebet/bookmakers/tipsport/fixtures/replay/detail_control_8485447.trim.json`:
+  „Počet gólov v zápase“, `ASIAN_TOTAL-1/1`, `ttotal_2w_gp1-1`, sedem polovičných
+  čiar 0.5–6.5. Obe presné bunky `Menej/Viac ako x.5` z jedného boxu bez
+  podmienky a poznámky. `tipsport_total_pair` musí byť presne `true`; bez
+  dokladu zo staršej brány alebo snímky sa nič neoverí. Pohľad smie obnoviť
+  cenu, nie doplniť chýbajúcu stranu. Pozastavenie nie je dostupná ponuka.
+- [HP Niké 000836/2026 §15.1](https://prod-static.nike.sk/nike/cms_uploads/7cf15d42_herny_plan_nike_2026.pdf):
+  „v základnej hracej dobe stanovenej rozhodcom alebo časomierou, teda nie
+  výsledok konečný, dosiahnutý po predĺžení alebo penaltovom rozstrele a pod.“
+  Výnimka v §14.2 ods. 2 sa týka strelca. V `surebet/bookmakers/nike/fixtures/prematch.json.gz`
+  má CR Flamengo RJ – Atlético PR `3727` Rozpätie gólov (`0-1`, `2-3`, `4-6`, `7+`)
+  a `3728` Presný počet gólov v zápase (`0` až `5`, `6+`). Len úplné pokrytie
+  spoločnej osi, nie samostatný `range`, iný úsek ani iné pásma.
+  `120/121` nezaraďovať: `121` a `624` už na tom istom zápase kolidujú na
+  hosťujúcich 0.5 gólu. Dva natívne trhy nemožno potichu zlúčiť.
+
 ## 1. Provenance & Programmatic Coverage Summary (R12 → R18 → R19)
 
 - **R12 `143/316` denominator provenance:** Per `docs/DEFERRED_BACKLOG.md:87,107`, R12 (`ebda6bf`) evaluated `settlement_tiers()` against **316 historical R9 episodes** archived outside Git (`surebet-scanner-evidence/r12-1215-0750/settlement.md`, `arb_feedback.sqlite3`), yielding `143/316` completed-match verified (`128` with `postponement='different'`, `15` with `postponement='unverified'`, `0` full guarantee). Because those private historical R9 episode logs are not in this repository, we do **not** fabricate an updated `X/316` replay count against non-repo data.
@@ -76,17 +121,17 @@ Every rule in `surebet/settlement_tiers.py` references one of the following offi
 
 ---
 
-## 3. Complete Promoted Market Ledger (106 Markets, 332 Rules, 405 Pairs)
+## 3. Complete Promoted Market Ledger (106 Markets, 335 Rules, 412 Pairs)
 
 All 2-way lined markets (`totals`, 2-way `handicap`, and `totals` parts inside `x:...` combos) strictly require **half-lines only** (`line % 1 == 0.5`; integer `.0` and quarter `.25/.75` lines remain `unverified`). 3-way European handicaps (`eh`, `1h_eh`, `2h_eh`) strictly require **non-zero integer lines** (`scope='regulation'`, `line != 0`, `line.is_integer()`).
 
-### `soccer` (140 rules, 40 markets; 194 pairs)
+### `soccer` (143 rules, 40 markets; 201 pairs)
 | Market | Promoted `(Bookmaker, type_id)` |
 |---|---|
 | `h2h` | FortunaSK `ufo:mtyp:00-00`, MonacoBetSK `552`, NikeSK `361`, Stake `1`, Synottip `19`, Tipos `19`, TipsportSK `WINNER_3W-1/1`, TipsportSK `WINNER_WHOLE_MATCH` |
 | `1h_h2h` | FortunaSK `ufo:mtyp:00-2d`, MonacoBetSK `681`, NikeSK `223`, Synottip `64`, Tipos `64` |
 | `2h_h2h` | FortunaSK `ufo:mtyp:00-2w`, MonacoBetSK `287`, NikeSK `374`, Synottip `81`, Tipos `81` |
-| `totals` | FortunaSK `ufo:mtyp:00-0u`, MonacoBetSK `610`, NikeSK `3675`, Synottip `25`, Tipos `25` |
+| `totals` | FortunaSK `ufo:mtyp:00-0u`, MonacoBetSK `610`, NikeSK `3675`, Synottip `25`, Tipos `25`, TipsportSK `ASIAN_TOTAL-1/1` *(R24, iba dvojica z detailu)* |
 | `home_totals` / `away_totals` | FortunaSK `00-10`/`00-13`, MonacoBetSK `616`/`621`, NikeSK `623`/`624`, Synottip `27`/`28` *(no Tipos `27`/`28` — čl. 14/7a)* |
 | `1h_totals` / `2h_totals` | FortunaSK `00-2i`/`00-3b`, MonacoBetSK `260`/`301`, NikeSK `507`/`508`, Synottip `69`/`89`, Tipos `69`/`89` |
 | `home_1h_totals` / `away_1h_totals` | FortunaSK `00-2j`/`00-2k`, MonacoBetSK `265`/`270`, NikeSK `4393`/`4396`, Synottip `70`/`71` *(no Tipos `70`/`71`)* |
@@ -98,7 +143,7 @@ All 2-way lined markets (`totals`, 2-way `handicap`, and `totals` parts inside `
 | `dc` / `1h_dc` / `2h_dc` *(R19 cross/axis)* | Tipos `20`/`66`/`82`, NikeSK `361`/`223`/`374`, MonacoBetSK `581`/`692`/`292` *(FortunaSK DC held; no Synottip/Tipsport/Stake)* |
 | `dnb` / `1h_dnb` / `2h_dnb` *(R19 cross/axis)* | NikeSK `627`/`657`/`658`, MonacoBetSK `587`/`695`/`294` *(ONLY Niké §14/10 × PERIX; no Tipos/Fortuna/Synottip/Tipsport/Stake)* |
 | `margin` *(R19 axis)* | FortunaSK `ufo:mtyp:00-09`, Tipos `23` |
-| `range` / `1h_range` / `2h_range` *(R19 axis)* | FortunaSK `00-24`/`00-29`/`00-2a`+`00-3e`, Tipos `29`+`32`/`72`/`92` *(no Tipos team `30`/`31` or `55`)* |
+| `range` / `1h_range` / `2h_range` | FortunaSK `00-24`/`00-29`/`00-2a`+`00-3e`, Tipos `29`+`32`/`72`/`92`, NikeSK `3727`+`3728` *(R24, iba celý zápas; no Tipos team `30`/`31` or `55`)* |
 | `x:h2h&totals` *(R19 combo)* | FortunaSK `00-1l`, Tipos `44`, Synottip `44`, NikeSK `3128`, MonacoBetSK `650` |
 | `x:1h_h2h&h2h&1h_totals` *(R19 combo)* | FortunaSK `00-2v`, Tipos `485`, Synottip `485`, MonacoBetSK `874` |
 | `x:1h_h2h&h2h&totals` *(R19 combo)* | Tipos `484`, Synottip `484`, MonacoBetSK `873` |
@@ -191,13 +236,13 @@ All 2-way lined markets (`totals`, 2-way `handicap`, and `totals` parts inside `
 
 ---
 
-## 5. Explicit Negative Ledger (356 / 683 Simple Pairs + Unproven Families — 0 Unexplained)
+## 5. Explicit Negative Ledger (351 / 683 Simple Pairs + Unproven Families)
 
-Every remaining unverified pair in the simple-market universe (`356 / 683`) AND every excluded cross/combo/new-R19 family is intentionally kept `completed='unverified'` for a documented reason:
+Every remaining unverified pair in the simple-market universe (`351 / 683`) AND every excluded cross/combo/new-R19 family is intentionally kept `completed='unverified'` for a documented reason:
 
 | Count (Simple) | Category | Evidence / Reason for Keeping `unverified` |
 |---:|---|---|
-| 98 | `Tipsport_non_3way_match_rules_not_in_repo` | Only Tipsport 3-way regulation `§15.2` (`WINNER_3W-1/1`, `WINNER_WHOLE_MATCH`) has a cited HP clause in repo; 2-way, half-time, quarter, set, and lined Tipsport markets have no HP citation (`settlement_profiles.py:95-96`, `tipsport/mapping.py:101-103`). |
+| 93 | `Tipsport_remaining_unproven` | Okrem výsledku riadneho času a doložených futbalových `ASIAN_TOTAL-1/1` z detailu ostávajú neoverené najmä pohľady, tímové súčty, polčasy, predĺženie, handicapy a iné športy bez konkrétneho dôkazu. |
 | 75 | `Stake_rules_not_in_repo` | Stake sportsbook settlement rules are not in the repository (`stake/mapping.py:15,68-69`, `docs/Stake/README.md:30`); only R12 `soccer h2h` retained. |
 | 48 | `TIPOS_team_goal_totals_14_7a_own_goals` | HP TIPOS `čl. 14/7a` excludes own goals from team goal totals (`27/28/70/71/90/91/430..442`) and team exact goals (`30/31`). |
 | 40 | `TIPOS_handicap_11_8_d_contradiction` | HP TIPOS `čl. 11/8/d` literal contradiction on 2-way Asian handicap at `+0.5` (`settlement_rules.py:55-64`, `settlement_tiers.py`). *(3-way EH `22/169/487` is governed separately by `čl. 11 písm. c`.)* |
@@ -208,7 +253,7 @@ Every remaining unverified pair in the simple-market universe (`356 / 683`) AND 
 | 7 | `icehockey_OT_shootout_divergence` | Ice hockey OT/shootout markets (`h2h`, `totals`, `ah`, `crossot_*`) diverge on shootout decisive-goal counting and draw-void rules (`nike/mapping.py:97-98,120-121`, `synottip/mapping.py:193-194`, `fortuna/mapping.py:88`). |
 | 3 | `Fortuna_icehockey_period_ah_or_p3_team_unobserved_fixture` | Fortuna `0w-0r` (period AH) and `p3` team totals not observed with cross-book counterpart in recorded fixtures. |
 | 2 | `Synottip_basketball_OT_points_clause_missing` | `synottip/mapping.py:197-199` explicitly notes HP SYNOTtip 2026 lacks a written clause confirming OT points count for `182/183/184/185`. |
-| **356** | **TOTAL SIMPLE NEGATIVE (0 unexplained)** | `327 verified + 356 negative = 683 / 683` exact partition. |
+| **351** | **TOTAL SIMPLE NEGATIVE** | `332 verified + 351 negative = 683 / 683` exact partition. |
 
 Additional non-simple families explicitly held `completed='unverified'`:
 - **Unproven DNB / DC / BTTS / Cross / Line-Pair Traps:** `Tipos` DNB (`21/67/83/112/188` — no HP definition), `FortunaSK` DNB & DC (`00-03/00-01/...`), `Synottip` DC/DNB/BTTS & ALL Synottip BTTS combos (`20/21/36/42/43/57/74/77/94/110/117/247`), `crossot_*`, plain `~` line-pairs without `=`, `dc` self-pairing (`dc=1X~dc=X2`), Tipos `55` multigoals, and `.0/.25/.75` 2-way lines.

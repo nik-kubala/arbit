@@ -141,6 +141,14 @@ _C_TIPS_RT = (
     "HP Tipsport SK §15.2 (riadny čas, 3-cestný výsledok 1/0/2) "
     "[surebet/settlement_tiers.py R12; surebet/bookmakers/tipsport/mapping.py:98-100,198-199; cdp_source.py:867]"
 )
+_C_TIPS_RT_TOTALS = (
+    "HP Tipsport SK 000697/2025 §14.12, §15.2–4 (riadny čas, iba dvojica z detailu) "
+    "[docs/SETTLEMENT_COVERAGE_LEDGER.md; surebet/bookmakers/tipsport/fixtures/replay/detail_control_8485447.trim.json]"
+)
+_C_NIKE_RANGE = (
+    "HP Niké 000836/2026 §14.2, §15.1 (celkový počet gólov v riadnom čase) "
+    "[docs/SETTLEMENT_COVERAGE_LEDGER.md; surebet/bookmakers/nike/fixtures/prematch.json.gz]"
+)
 _C_STAKE_SOCCER = (
     "Stake Soccer 1x2 R12 overené (iné športy/trhy Stake ostávajú neoverené) "
     "[surebet/settlement_tiers.py R12; surebet/bookmakers/stake/mapping.py:15,68-69,91]"
@@ -427,6 +435,7 @@ _RULES: dict[str, dict[tuple[str, str, str], TierRule]] = {
         ('Synottip', '25', 'totals'): TierRule('Celkový počet gólov', _C_SYNOT_RT),
         ('NikeSK', '3675', 'totals'): TierRule('{h} - {a} Počet gólov', _C_NIKE_RT),
         ('MonacoBetSK', '610', 'totals'): TierRule('Total', _C_PERIX_RT),
+        ('TipsportSK', 'ASIAN_TOTAL-1/1', 'totals'): TierRule('Počet gólov v zápase', _C_TIPS_RT_TOTALS),
         ('FortunaSK', 'ufo:mtyp:00-10', 'home_totals'): TierRule(
             '{h} počet gólov {x}', f"{_C_FORT_RT}; surebet/fortuna/fixtures/detail_1xn-014.json.gz"),
         ('Synottip', '27', 'home_totals'): TierRule('Tím1 celkový počet gólov', _C_SYNOT_RT),
@@ -551,6 +560,8 @@ _RULES: dict[str, dict[tuple[str, str, str], TierRule]] = {
             'Presný počet gólov', f"{_C_TIPOS_INT}; surebet/bookmakers/tipos/fixtures/events_28.json.gz"),
         ('Tipos', '32', 'range'): TierRule(
             'Rozpätie gólov', f"{_C_TIPOS_INT}; surebet/bookmakers/tipos/fixtures/events_28.json.gz"),
+        ('NikeSK', '3727', 'range'): TierRule('{h} - {a} Rozpätie gólov', _C_NIKE_RANGE),
+        ('NikeSK', '3728', 'range'): TierRule('{h} - {a} Presný počet gólov v zápase', _C_NIKE_RANGE),
         ('FortunaSK', 'ufo:mtyp:00-29', '1h_range'): TierRule(
             '1.poločas: multigóly',
             f"{_C_FORT_RT}; surebet/bookmakers/fortuna/mapping.py:314-315; surebet/fortuna/fixtures/detail_1xn-014.json.gz"),
@@ -1072,7 +1083,7 @@ def _interval_selection(book: str, family: str, name: str, role: str) -> bool:
     # family == 'range'
     if book == 'FortunaSK' and name == 'Bez gólu':
         return role == '0:0'
-    if book not in ('FortunaSK', 'Tipos'):
+    if book not in ('FortunaSK', 'Tipos', 'NikeSK'):
         return False
     m = _RANGE_RE.match(name)
     if m is None or len(m.group(1)) > 9 or (m.group(2) is not None and len(m.group(2)) > 9):
@@ -1214,6 +1225,10 @@ def _selection(sport: str, leg: dict, sem: Semantics, home: str, away: str,
             return name == {'home': home, 'away': away}.get(role)
         return False
     if sem.family in ('margin', 'range'):
+        if book == 'NikeSK':
+            labels = ('0-1', '2-3', '4-6', '7+') if typ == '3727' else ('0', '1', '2', '3', '4', '5', '6+')
+            if leg['selection_name'] not in labels:
+                return False
         return _interval_selection(book, sem.family, name, role)
     if sem.family == 'handicap':
         if sem.way == 3:
@@ -1243,6 +1258,9 @@ def _selection(sport: str, leg: dict, sem: Semantics, home: str, away: str,
         return False
     if book in ('Tipos', 'Synottip'):
         return name == f"{'Nad' if role == 'over' else 'Pod'} ({sem.line})"
+    if book == 'TipsportSK':
+        return (leg.get('tipsport_total_pair') is True
+                and leg['selection_name'] == f"{'Viac' if role == 'over' else 'Menej'} ako {sem.line}")
     return name.lower() == f"{'viac' if role == 'over' else 'menej'} ako {sem.line}"
 
 
