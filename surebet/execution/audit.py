@@ -115,6 +115,8 @@ class AuditAction(str, Enum):
     STORNO_CLICK = "storno_click"
     STORNO_CONFIRM = "storno_confirm"
     DRY_RUN_HALT = "dry_run_halt"
+    CLEAR_BETSLIP = "clear_betslip"
+    DISMISS_OVERLAY = "dismiss_overlay"
     ERROR = "error"
 
     def __str__(self) -> str:

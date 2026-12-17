@@ -359,6 +359,8 @@ class TestActionsAndTimeline(unittest.TestCase):
             "storno_click",
             "storno_confirm",
             "dry_run_halt",
+            "clear_betslip",
+            "dismiss_overlay",
             "error",
         ]
         self.assertEqual(set(expected_actions), VALID_AUDIT_ACTIONS)
