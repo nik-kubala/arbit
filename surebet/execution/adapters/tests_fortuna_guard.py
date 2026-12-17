@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from ..audit import AuditRecorder, VALID_AUDIT_ACTIONS, read_attempt
+from ..pilot_audit import PilotAuditStore
 from .driver import ActiveCdpElement, ActiveCdpPageDriver, BrowserDriverError, NavigationResponse, PlaywrightElement
 from .fortuna import FortunaSKAdapter
 from .tests_adapters import FakeDriver, FakeElement
@@ -230,7 +231,7 @@ class FortunaChromiumTests(unittest.TestCase):
             self.assertEqual(audit.record_step.call_args.kwargs['meta']['hit_reason'], 'detached')
         self.assertEqual(self.page.evaluate('events'), ['button'] if hasattr(PlaywrightElement, 'assert_hit_target') else [])
 
-    def test_cdp_detached_node_cannot_target_new_leg(self):
+    def _cdp_adapter(self):
         session = self.page.context.new_cdp_session(self.page)
 
         class Client:
@@ -241,8 +242,50 @@ class FortunaChromiumTests(unittest.TestCase):
                 except Error as exc:
                     raise BrowserDriverError(str(exc)) from exc
 
+        return FortunaSKAdapter(ActiveCdpPageDriver(Client(), session_id='offline'))
+
+    def test_late_promo_pilot_evidence_without_artifacts(self):
+        for driver, adapter in [('cdp', self._cdp_adapter()), ('pw', self.adapter)]:
+            for close in ('', CLOSE.replace('type=', 'disabled type=')):
+                with self.subTest(driver=driver, disabled_x=bool(close)), tempfile.TemporaryDirectory() as tmp:
+                    self.page.mouse.move(600, 400)
+                    self.page.set_content(SLIP)
+                    promo = OVERLAY.format(
+                        'class="bonus-popup-toast private-canary"',
+                        f'<div style="float:right">{close}<button>IDEM NA TO</button></div>')
+                    self.page.evaluate('''([sel, promo]) => {
+                        for (const type of ['pointerdown', 'mousedown'])
+                            document.addEventListener(type, () => events.push(type), true);
+                        document.querySelector(sel).addEventListener('mouseenter', () =>
+                            document.body.insertAdjacentHTML('beforeend', promo), {once:true});
+                    }''', [REMOVE, f'<div class="bonus-manager-popup-root">{promo}</div>'])
+
+                    store = PilotAuditStore(tmp)
+                    with store.start_attempt() as audit, patch.object(adapter, '_safe_screenshot', return_value=None), \
+                            patch.object(adapter, '_capture_dom_html', return_value=None):
+                        self.assertFalse(adapter.clear_betslip(audit=audit, leg='LEG1'))
+                        audit.write_summary({})
+                    self.assertTrue(self.page.locator('.bonus-popup-toast').is_visible())
+                    self.assertTrue(self.page.locator(REMOVE).is_visible())
+                    self.assertEqual(self.page.evaluate('events'), [])
+                    attempt = store.read_attempt(audit.attempt_id)
+                    self.assertEqual(attempt['screenshots'], [])
+                    step = attempt['timeline'][-1]
+                    self.assertIsNone(step['dom_snapshot'])
+                    self.assertEqual((step['action'], step['outcome']), ('clear_betslip', 'clear_incomplete'))
+                    self.assertNotIn('private-canary', str(attempt))
+                    meta = step['meta']
+                    self.assertEqual(meta.get('hit_reason'), 'occluded')
+                    self.assertEqual(meta.get('occluder'), {'tag': 'div', 'classes': ['bonus-popup-toast']})
+                    self.assertEqual(meta.get('portal'), {
+                        'present': True, 'host_tag': 'div', 'host_classes': ['bonus-popup-toast']})
+                    self.assertIs(meta['portal']['present'], True)
+                    self.assertEqual(meta.get('close'), {'present': False})
+                    self.assertIs(meta['close']['present'], False)
+
+    def test_cdp_detached_node_cannot_target_new_leg(self):
         self.page.set_content(SLIP)
-        adapter = FortunaSKAdapter(ActiveCdpPageDriver(Client(), session_id='offline'))
+        adapter = self._cdp_adapter()
         old = adapter.driver.query_all(REMOVE)[0]
         self.page.locator(REMOVE).evaluate('old => old.replaceWith(old.cloneNode(true))')
         xy, err = adapter._prepare_click_target(old)
