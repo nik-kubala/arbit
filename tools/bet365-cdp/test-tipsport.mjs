@@ -13,6 +13,7 @@ import './test-tipsport-exact.mjs';
 import './test-tipsport-yield.mjs';
 import './test-tipsport-unstick.mjs';
 import './test-tipsport-r22.mjs';
+import './test-tipsport-session-recovery.mjs';
 
 let at = 1000, attempts = 0;
 const markers = [];
