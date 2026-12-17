@@ -3,6 +3,7 @@ skip diagnostics, double-locked dry_run enforcement, CPU PSI defer, and SQLite c
 """
 from __future__ import annotations
 
+from contextlib import ExitStack, closing
 from decimal import Decimal
 import importlib.machinery
 import importlib.util
@@ -65,6 +66,9 @@ class _FakeAdapter:
         self.live_odds = Decimal(live_odds)
         self.submit_calls: list[dict[str, Any]] = []
         self.prepare_calls: list[dict[str, Any]] = []
+        self.betslip: str | None = None
+        self.clear_blocked = False
+        self.clear_calls = 0
         self._pilot_guard = None
 
     def check_session_health(self, *, response_meta=None, audit=None, leg=None):
@@ -96,6 +100,9 @@ class _FakeAdapter:
         audit=None,
         leg=None,
     ) -> PrepareLegResult:
+        if self.betslip is not None:
+            raise AssertionError("Previous selection still on betslip")
+        self.betslip = selection
         self.prepare_calls.append(
             {
                 "match_url": match_url,
@@ -139,6 +146,22 @@ class _FakeAdapter:
             reason="ok",
         )
 
+    def clear_betslip(self, *, audit=None, leg=None) -> bool:
+        self.clear_calls += 1
+        if not self.clear_blocked:
+            self.betslip = None
+        empty = self.betslip is None
+        if audit is not None:
+            audit.record_step(
+                bookmaker=self.bookmaker,
+                leg=leg,
+                state="CLEANUP",
+                action="clear_betslip",
+                outcome="ok" if empty else "clear_incomplete",
+                ts=time.time(),
+            )
+        return empty
+
     def submit_leg(self, prepared_leg: PrepareLegResult, *, dry_run: bool = True, pilot_guard=None, audit=None, leg=None) -> SubmitLegResult:
         self.submit_calls.append({"dry_run": dry_run, "has_guard": pilot_guard is not None, "stake_eur": prepared_leg.stake_eur})
         now = time.time()
@@ -180,34 +203,32 @@ class _FakeDriver:
         return []
 
 
-class _FakeBrowserManager:
-    def __init__(self, *, guard_ok: bool = True, guard_code: str = "", guard_msg: str = "") -> None:
+class _FakeBrowserManager(EXEC_BROKER._WarmBrowserPoolManager):
+    def __init__(self, root: Path, *, guard_ok: bool = True, guard_code: str = "", guard_msg: str = "") -> None:
+        super().__init__(
+            profiles_dir=root / "profiles",
+            proxy_config=str(root / "proxy.json"),
+            warm_stagger_sec=0.0,
+            slot_launcher=self._launch_fake,
+        )
         self.adapters = {
             "FortunaSK": _FakeAdapter("FortunaSK", balance_minor=2500, live_odds="2.04"),
             "NikeSK": _FakeAdapter("NikeSK", balance_minor=3000, live_odds="2.06"),
         }
-        self.driver = _FakeDriver()
-        self.active_bookmaker: str | None = None
-        self.tab_count = 1
         self.close_calls = 0
         self.guard_ok = guard_ok
         self.guard_code = guard_code
         self.guard_msg = guard_msg
 
-    def check_host_guard(self):
+    def check_host_guard(self, *, for_warm: bool = False):
         return self.guard_ok, self.guard_code, self.guard_msg
 
-    def ensure_adapter(self, bookmaker: str, *, pilot_guard=None):
-        if not self.guard_ok:
-            raise RuntimeError(f"{self.guard_code}:{self.guard_msg}")
-        self.active_bookmaker = bookmaker
-        ad = self.adapters[bookmaker]
-        ad._pilot_guard = pilot_guard
-        return ad, self.driver
+    def _launch_fake(self, bookmaker: str, *, pilot_guard=None):
+        return {"adapter": self.adapters[bookmaker], "driver": _FakeDriver()}
 
     def close_browser(self):
+        super().close_browser()
         self.close_calls += 1
-        self.active_bookmaker = None
 
 
 class _ExecBrokerThread:
@@ -336,16 +357,18 @@ class TestPilotR213Integration(unittest.TestCase):
             sock_path = Path("/tmp") / f"sb_exec_r213_{os.getpid()}.sock"
             audit_dir = td_p / "audit"
             lock_file = td_p / "locks" / "probe.lock"
-            bm_mgr = _FakeBrowserManager()
+            bm_mgr = _FakeBrowserManager(td_p)
             handler = EXEC_BROKER.ExecBrokerHandler(
                 audit_dir=audit_dir,
                 lock_file=str(lock_file),
                 env={"PHASE_B_LIVE_EXECUTION": "0"},
                 browser_manager=bm_mgr,
             )
-            with _ExecBrokerThread(sock_path, handler):
-                store = PilotStore(td_p / "pilot_state.sqlite3", reset_live_on_boot=True, env={"PHASE_B_LIVE_EXECUTION": "0"})
-                journal = ExecutionJournal(td_p / "pilot_journal.sqlite3")
+            with (
+                _ExecBrokerThread(sock_path, handler),
+                PilotStore(td_p / "pilot_state.sqlite3", reset_live_on_boot=True, env={"PHASE_B_LIVE_EXECUTION": "0"}) as store,
+                ExecutionJournal(td_p / "pilot_journal.sqlite3") as journal,
+            ):
                 client = UnixSocketExecClient(sock_path)
                 self.assertTrue(client.health()["ok"])
                 self.assertFalse(client.health()["exec_broker_live_allowed"])
@@ -423,6 +446,12 @@ class TestPilotR213Integration(unittest.TestCase):
                 diag_sum = json.loads((audit_dir / res_diag.attempt_id / "attempt.json").read_text(encoding="utf-8"))
                 self.assertTrue(diag_sum["diagnostic_identity_override"])
                 self.assertFalse(diag_sum["raw_identity_verified"])
+                # With warm mode off the broker closes both fallback slots at finish.
+                self.assertGreaterEqual(bm_mgr.close_calls, 1)
+                for bk, adapter in bm_mgr.adapters.items():
+                    self.assertFalse(bm_mgr.has_active_slot(bk))
+                    self.assertEqual(adapter.clear_calls, 1)
+                    self.assertIsNone(adapter.betslip)
 
                 # 2. INCOMPATIBLE settlement -> HARD-BLOCKED & recorded as incompatible_settlement!
                 incompat = _make_skjern_opp(now, identity_verified=True, settlement="incompatible")
@@ -438,6 +467,7 @@ class TestPilotR213Integration(unittest.TestCase):
                 self.assertEqual(store.build_status(now_ts=now)["last_skip"]["reason_code"], "missing_match_url")
 
                 # 4. Eligible Skjern-like unverified arb -> executes FULL DRY-RUN through exec-broker!
+                self.assertTrue(client.warm_sync(True, blocking=True)["ok"])
                 skjern = _make_skjern_opp(now, identity_verified=True, settlement="unverified")
                 res_ok = disp.process_batch([skjern], now_ts=now)
                 self.assertIsNotNone(res_ok)
@@ -467,16 +497,36 @@ class TestPilotR213Integration(unittest.TestCase):
                 self.assertGreaterEqual(st_after["sessions"]["FortunaSK"]["last_checked_at"], now - 5.0)
                 self.assertGreaterEqual(st_after["sessions"]["NikeSK"]["last_checked_at"], now - 5.0)
                 self.assertEqual(st_after["sessions"]["FortunaSK"]["balance_minor"], 2500)
-                # Browser closed cleanly at finish_attempt
-                self.assertGreaterEqual(bm_mgr.close_calls, 1)
+                for bk, adapter in bm_mgr.adapters.items():
+                    self.assertEqual(summary["latency_waterfall"]["legs"][bk]["browser_mode"], "warm")
+                    self.assertTrue(bm_mgr.is_slot_warm_ready(bk))
+                    self.assertEqual(adapter.clear_calls, 2)
+                    self.assertIsNone(adapter.betslip)
 
                 # Normalized status preserves last_skip & recent_skips
                 norm = _normalize_status_response(st_after, now_ts=now + 1.0)
                 self.assertIsNotNone(norm["last_skip"])
                 self.assertGreaterEqual(len(norm["recent_skips"]), 3)
 
-                journal.close()
-                store.close()
+                # 5. Reusing the same slots must invalidate the previous clean proof.
+                nike = bm_mgr.adapters["NikeSK"]
+                nike.clear_blocked = True
+                failed = disp.process_batch([skjern], now_ts=now)
+                self.assertIsNotNone(failed)
+                assert failed is not None
+                self.assertEqual(failed.status, PilotAttemptStatus.ABORTED)
+                self.assertEqual(failed.reason, "dry_run_cleanup_incomplete:broker_clear_unverified")
+                self.assertFalse(failed.halt_triggered)
+                self.assertEqual(nike.betslip, "Menej ako 60.5")
+                self.assertFalse(bm_mgr.has_active_slot("NikeSK"))
+                self.assertIsNone(bm_mgr.adapters["FortunaSK"].betslip)
+                self.assertTrue(bm_mgr.is_slot_warm_ready("FortunaSK"))
+                for adapter in bm_mgr.adapters.values():
+                    self.assertEqual(adapter.clear_calls, 3)
+                    self.assertEqual(len(adapter.submit_calls), 3)
+                    self.assertTrue(all(c["dry_run"] and not c["has_guard"] for c in adapter.submit_calls))
+                failed_sum = json.loads((audit_dir / failed.attempt_id / "attempt.json").read_text(encoding="utf-8"))
+                self.assertEqual(failed_sum["status"], "ABORTED")
 
     def test_double_lock_and_cpu_psi_guard_defer_without_halt(self) -> None:
         now = time.time()
@@ -484,6 +534,7 @@ class TestPilotR213Integration(unittest.TestCase):
             td_p = Path(td)
             sock_path = Path("/tmp") / f"sb_exec_psi_{os.getpid()}.sock"
             bm_mgr = _FakeBrowserManager(
+                td_p,
                 guard_ok=False,
                 guard_code="cpu_psi_guard",
                 guard_msg="CPU PSI some avg10=37.40 >= ceiling 35.00",
@@ -499,9 +550,11 @@ class TestPilotR213Integration(unittest.TestCase):
             self.assertFalse(refuse["ok"])
             self.assertEqual(refuse["error"], "live_locked_by_exec_broker_env")
 
-            with _ExecBrokerThread(sock_path, handler):
-                store = PilotStore(td_p / "pilot_state.sqlite3", reset_live_on_boot=True, env={"PHASE_B_LIVE_EXECUTION": "0"})
-                journal = ExecutionJournal(td_p / "pilot_journal.sqlite3")
+            with (
+                _ExecBrokerThread(sock_path, handler),
+                PilotStore(td_p / "pilot_state.sqlite3", reset_live_on_boot=True, env={"PHASE_B_LIVE_EXECUTION": "0"}) as store,
+                ExecutionJournal(td_p / "pilot_journal.sqlite3") as journal,
+            ):
                 client = UnixSocketExecClient(sock_path)
                 engine = PilotEngine(
                     store=store,
@@ -525,17 +578,15 @@ class TestPilotR213Integration(unittest.TestCase):
                 st = store.build_status(now_ts=now)
                 self.assertFalse(st["halted"])
                 self.assertEqual(st["last_skip"]["reason_code"], "cpu_psi_guard")
-                journal.close()
-                store.close()
 
     def test_sqlite_concurrent_writes_zero_database_is_locked(self) -> None:
         """Concurrent writers/readers on ArbHistory(timeout=15.0), ArchiveWriter(timeout=15.0),
         PilotStore, and ExecutionJournal produce ZERO sqlite3.OperationalError: database is locked."""
-        with tempfile.TemporaryDirectory(prefix="pilot_r213_sql_") as td:
+        with tempfile.TemporaryDirectory(prefix="pilot_r213_sql_") as td, ExitStack() as stack:
             td_p = Path(td)
-            hist = ArbHistory(str(td_p / "arb_history.sqlite3"), defer_recovery=True, timeout=15.0)
-            writer = ArchiveWriter(hist, str(td_p / "pending.sqlite3"), timeout=15.0)
-            pstore = PilotStore(td_p / "pilot_state.sqlite3", reset_live_on_boot=True)
+            hist = stack.enter_context(closing(ArbHistory(str(td_p / "arb_history.sqlite3"), defer_recovery=True, timeout=15.0)))
+            stack.enter_context(closing(ArchiveWriter(hist, str(td_p / "pending.sqlite3"), timeout=15.0)))
+            pstore = stack.enter_context(PilotStore(td_p / "pilot_state.sqlite3", reset_live_on_boot=True))
             errors: list[Exception] = []
 
             def _hist_worker(idx: int) -> None:
@@ -591,9 +642,6 @@ class TestPilotR213Integration(unittest.TestCase):
             self.assertEqual(errors, [], f"Unexpected SQLite concurrency errors: {errors!r}")
             # Bounded skip ring buffer retains <= 10 entries
             self.assertLessEqual(len(pstore.get_recent_skips(limit=20)), 10)
-            pstore.close()
-            writer.close()
-            hist.close()
 
     def test_non_fortuna_nike_opportunities_ignored_and_skip_classifier(self) -> None:
         now = time.time()
