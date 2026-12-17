@@ -3611,6 +3611,57 @@ class TestRealChromiumHitTarget(unittest.TestCase):
                     self.assertIs(ok, change == "clean")
             browser.close()
 
+    def test_field_interception_only_before_contact(self) -> None:
+        from playwright.sync_api import sync_playwright
+        from surebet.execution.adapters.driver import ActiveCdpPageDriver
+
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=_find_chrome(), args=[
+                "--disable-background-networking", "--host-resolver-rules=MAP * ~NOTFOUND"])
+            page = browser.new_page(offline=True, service_workers="block")
+            session = page.context.new_cdp_session(page)
+
+            class Client:
+                def send(self, method, params, **kwargs):
+                    return session.send(method, params)
+
+            for backend, phases in (("pw", ("audit", "focus")), ("cdp", ("audit", "mouseenter", "pointerdown"))):
+                for phase in phases:
+                    with self.subTest(backend=backend, phase=phase):
+                        page.mouse.move(400, 400)
+                        page.set_content("""<input id="slip-spin" value="1">
+                            <div hidden class="bonus-popup-toast private123" style="position:fixed;inset:0">
+                            <button class="close-x" style="position:absolute;right:0">private</button></div>""")
+                        page.evaluate("""([phase, contact]) => {
+                            window.contacts = 0;
+                            const field = document.querySelector('input');
+                            field.addEventListener(phase, () => document.querySelector('div').hidden = false);
+                            field.addEventListener(contact, () => contacts++);
+                        }""", [phase, "focus" if backend == "pw" else "pointerdown"])
+                        if backend == "cdp":
+                            target = ActiveCdpPageDriver(Client(), session_id="offline").query_all("input")[0]
+                        else:
+                            target = PlaywrightElement(page.locator("input"))
+                        self.assertEqual(target.input_value(), "1")
+                        target.assert_hit_target()
+                        if phase == "audit":
+                            page.evaluate("document.querySelector('div').hidden = false")
+                        with self.assertRaises(BrowserDriverError) as err:
+                            target.fill("57")
+                        if phase in ("focus", "pointerdown"):
+                            self.assertIs(type(err.exception), BrowserDriverError)
+                            self.assertEqual(page.evaluate("contacts"), 1)
+                        else:
+                            self.assertIs(type(err.exception), ElementClickInterceptedError)
+                            detail = err.exception.detail
+                            self.assertEqual(detail["reason"], "occluded")
+                            self.assertIn("bonus-popup-toast", detail["occluder"]["class_tokens"])
+                            self.assertIn("bonus-popup-toast", detail["portal"]["host_class_tokens"])
+                            self.assertIn("close-x", detail["close"]["class_tokens"])
+                            self.assertNotIn("private", str(detail))
+                            self.assertEqual(page.evaluate("contacts"), 0)
+            browser.close()
+
     def test_original_field_only(self) -> None:
         from playwright.sync_api import sync_playwright
         from surebet.execution.adapters.driver import ActiveCdpPageDriver
@@ -3631,6 +3682,7 @@ class TestRealChromiumHitTarget(unittest.TestCase):
                     ("before", "stake.autocomplete='one-time-code'"),
                     ("before", "stake.autocomplete='current-password'"),
                     ("before", "stake.name='otp'"),
+                    ("before", "stake.name='slip-pin'"),
                     ("audit", "stake.replaceWith(stake.cloneNode())"),
                     ("audit", "stake.type='number'"),
                     ("focus", "stake.dataset.atid='other'"),
@@ -3640,6 +3692,8 @@ class TestRealChromiumHitTarget(unittest.TestCase):
                     ("focus", "other.focus();stake.focus()"),
                     ("beforeinput", "if(e.inputType==='insertText')other.focus()"),
                     ("beforeinput", "if(e.inputType==='insertText')stake.type='password'"),
+                    ("beforeinput", "if(e.inputType==='insertText'){stake.type='password';e.stopPropagation()}"),
+                    ("beforeinput", "if(e.inputType==='insertText'){stake.autocomplete='one-time-code';e.stopPropagation()}"),
                     ("keydown", "e.preventDefault()"),
                     ("keyup", "if(e.key==='a')other.focus()"),
                     ("keyup", "if(e.key==='Backspace')other.focus()"),
@@ -3654,7 +3708,16 @@ class TestRealChromiumHitTarget(unittest.TestCase):
                     with self.subTest(backend=backend, phase=phase, mutation=mutation):
                         page.set_content('<input id="stake" value="1"><input id="other">')
                         page.evaluate("""() => {
-                            window.writes = 0;
+                            window.writes = window.sensitiveReads = 0;
+                            const value = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+                            Object.defineProperty(stake, 'value', {
+                                get() {
+                                    if (this.type === 'password' || this.autocomplete ||
+                                        ['otp','slip-pin'].includes(this.name)) sensitiveReads++;
+                                    return value.get.call(this);
+                                },
+                                set: value.set
+                            });
                             document.oninput = e => {
                                 if (e.inputType !== 'deleteContentBackward') writes++;
                             };
@@ -3684,6 +3747,8 @@ class TestRealChromiumHitTarget(unittest.TestCase):
                                 self.assertIs(type(err.exception), BrowserDriverError)
                             self.assertEqual(page.evaluate("writes"), 0)
                             self.assertEqual(page.evaluate("other.value"), "")
+                            self.assertEqual(target.input_value(), "")
+                        self.assertEqual(page.evaluate("sensitiveReads"), 0)
             browser.close()
 
     def test_playwright_failed_hover_original_node_only(self) -> None:

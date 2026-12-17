@@ -119,7 +119,7 @@ _FIELD_JS = r"""el => {
         !['text','number','tel'].includes(el.type) || el.matches(':autofill')) return false;
     const auto = (el.getAttribute('autocomplete') ?? el.form?.getAttribute('autocomplete') ?? '').trim();
     if (auto && !/^off$/i.test(auto)) return false;
-    const sensitive = /password|passwd|passcode|otp|one.time|verification|security.code|2fa|mfa|pin\b|cvv|cvc|heslo|overovací/i;
+    const sensitive = /password|passwd|passcode|otp|one.time|verification|security.code|2fa|mfa|(?<!\bs)pin\b|cvv|cvc|heslo|overovací/i;
     return !['id','name','aria-label','placeholder','title','data-test','data-atid']
         .some(k => sensitive.test(el.getAttribute(k) || ''));
 }"""
@@ -265,6 +265,7 @@ _FENCE_JS = r"""(el, [x, y, parent]) => {
         for (const name of keys) window.removeEventListener(name, keyboard, true);
         window.removeEventListener('blur', lostFocus, true);
         window.removeEventListener('beforeinput', beforeDefault);
+        el.removeEventListener('beforeinput', beforeDefault);
         pendingInput = selectKey = null;
         armed = editing = false;
     }
@@ -291,6 +292,9 @@ _FENCE_JS = r"""(el, [x, y, parent]) => {
             clearTimeout(timer);
             timer = setTimeout(stop, 6500);
             window.addEventListener('beforeinput', beforeDefault);
+            // A target listener can stop bubbling. An earlier immediate stop
+            // still prevents this check; never infer delivery from it.
+            el.addEventListener('beforeinput', beforeDefault);
             for (const name of keys)
                 window.addEventListener(name, keyboard, {capture:true, passive:false});
             return true;
@@ -899,10 +903,12 @@ class PlaywrightElement:
 
     def fill(self, value: str, *, timeout_ms: int = 5000) -> None:
         wait = max(1, min(int(timeout_ms), 5000))
+        focus_started = False
         try:
             with self._pin(wait) as target:
                 self._verify(target, wait)
                 self._require_field("field")
+                focus_started = True
                 target._locator.focus()
                 self._verify(target, wait)
                 self._require_field("edit")
@@ -915,8 +921,10 @@ class PlaywrightElement:
                 else:
                     keyboard.press("Backspace")
                 self._require_field("finish")
-        except Exception:
+        except Exception as exc:
             self._release_proof()
+            if not focus_started and isinstance(exc, ElementClickInterceptedError):
+                raise
             raise BrowserDriverError("Field delivery uncertain") from None
 
     def query_all(self, selector: str) -> list[BrowserElement]:
@@ -1609,7 +1617,13 @@ class ActiveCdpElement:
         self.assert_hit_target()
         try:
             self._require_field("field")
-            self._dispatch_click()
+            self._dispatch_click()  # Converts every possible press failure to uncertainty.
+        except Exception as exc:
+            self._release_proof()
+            if isinstance(exc, ElementClickInterceptedError):
+                raise
+            raise BrowserDriverError("Field delivery uncertain") from None
+        try:
             self._require_field("edit")
             for key, code, modifiers in (("a", 65, 2), ("Backspace", 8, 0)):
                 for kind in ("rawKeyDown", "keyUp"):
