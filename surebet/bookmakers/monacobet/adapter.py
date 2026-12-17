@@ -321,7 +321,10 @@ class MonacoBet(Adapter):
         # Identický kód smeruje na ten istý prehľad bez ohľadu na pozíciu v katalógu.
         counts = Counter()
         for sport in sports:
-            counts[sport["id"]] += sport["count"]
+            count = sport["count"]
+            if type(count) is not int or count < 0:
+                raise ValueError("neplatný počet zápasov v katalógu")
+            counts[sport["id"]] += count
         self.duplicate_sport_categories = len(sports) - len(counts)
         declared = {"sports": len(counts), "fixtures": sum(counts.values())}
         seen = set()

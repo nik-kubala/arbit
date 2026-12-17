@@ -1,4 +1,5 @@
 """Offline replay MonacoBet cez kontrakt, OddsStore a skutočný výpočet arbitráže."""
+from contextlib import contextmanager
 import json
 from pathlib import Path
 import time
@@ -319,14 +320,30 @@ def test_poll():
         restarted.stop()
 
 
+@contextmanager
+def _isolated_stops():
+    from tempfile import TemporaryDirectory
+    from unittest.mock import patch
+    from . import adapter
+
+    # _blocked kontroluje aj relatívny monacobet.ACCESS-STOP mimo stop_file.
+    with TemporaryDirectory() as tmp, patch.object(adapter, "Path", Path(tmp).joinpath):
+        yield Path(tmp) / "ACCESS-STOP"
+
+
 def test_split_categories():
+    with _isolated_stops() as stop_file:
+        _check_split_categories(stop_file)
+
+
+def _check_split_categories(stop_file):
     from unittest.mock import Mock
     from ...ingestion.transport.http import Result
     from .adapter import MonacoBet
 
     now = 1797157900.
     client = Mock()
-    adapter = MonacoBet(client, lambda: now)
+    adapter = MonacoBet(client, lambda: now, stop_file)
     store = OddsStore(clock=lambda: now)
     labels = load("labels")
     sample = load("indoor")[1]
@@ -366,8 +383,9 @@ def test_split_categories():
     missing = next(f for f in store.sources()[0].fixtures if f.id == "139")
     assert missing.markets[0].confirmed_at == now - 1
     now += 1
-    final = poll([("D", 48), ("B", 90)], "DB")
+    final = poll([("D", 48), ("B", 90), ("D", 0)], "DB")
     assert final.coverage.complete and final.removed == ("139",)
+    assert final.coverage.declared == {"sports": 2, "fixtures": 138}
 
 
 def test_invalid_sport_pages():
@@ -380,16 +398,24 @@ def test_invalid_sport_pages():
     page = {"id": "B", "esMatches": [row]}
     root = {"categories": [{"id": "B", "count": 1}, {"id": "D", "count": 1}]}
     labels = load("labels")
-    for pages in ([dict(page, id="D")], [dict(page, esMatches=[dict(row, sport="D")])],
-                  [dict(page, esMatches=[row, row])],
-                  [page, [row], {"id": "D", "esMatches": [dict(row, sport="D")]}]):
+
+    def reject(catalogue, *pages):
         client = Mock()
-        client.get.side_effect = [Result(True, 200, body, finished_at=now) for body in [labels, root, *pages]]
-        adapter = MonacoBet(client, lambda: now)
-        adapter._run()
-        batch, = adapter.collect()
-        assert not batch.health.usable and batch.health.state == "invalid_payload"
-        assert not adapter.ready(False) and not batch.coverage.complete
+        client.get.side_effect = [Result(True, 200, body, finished_at=now) for body in [labels, catalogue, *pages]]
+        with _isolated_stops() as stop_file:
+            adapter = MonacoBet(client, lambda: now, stop_file)
+            adapter._run()
+            batch, = adapter.collect()
+            assert not batch.health.usable and batch.health.state == "invalid_payload"
+            assert not adapter.ready(False) and not batch.coverage.complete
+            assert client.get.call_count == 2 + len(pages)
+
+    reject(root, dict(page, id="D"))
+    reject(root, dict(page, esMatches=[dict(row, sport="D")]))
+    reject(root, dict(page, esMatches=[row, row]))
+    reject(root, page, [row], {"id": "D", "esMatches": [dict(row, sport="D")]})
+    for count in (-1, True, False, 1.0, "1", None):
+        reject({"categories": [{"id": "B", "count": 2}, {"id": "B", "count": count}]})
 
 
 def test_backoff():

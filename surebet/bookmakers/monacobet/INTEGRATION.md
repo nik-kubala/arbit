@@ -10,7 +10,7 @@ PREMATCH: celý dostupný strom `categories/s` s príznakom `annex=4`, bez výbe
 
 Verejná stránka vkladá iframe `ibet-monaco.dualsoft.bet`. V jeho zostave `main-J3ZFK5QE.js` sú cez `chunk-AOM7HEBD.js`, `chunk-RGQOUVSP.js` a `chunk-CNRDEDFN.js` dostupné volania katalógu a detailu. GET pod `/restapi/offer/sk/`:
 
-1. `ttg_lang` → názvy tipov a trhov. `categories/s?annex=4` → zoznam športov s `id` a počtom `count`. V každom kole sa presne rovnaké `id` spoja v poradí prvého výskytu a ich `count` sa sčítajú. Diagnostika `duplicate_sport_categories` uvádza počet opakovaných riadkov bez ich obsahu. Počet športov je jedinečný, celkový deklarovaný počet zápasov sa neznižuje.
+1. `ttg_lang` → názvy tipov a trhov. `categories/s?annex=4` → zoznam športov s `id` a počtom `count`. Každý `count` musí byť nezáporné celé číslo (nie `true` ani `false`), inak je katalóg neplatný ešte pred načítaním športov. V každom kole sa presne rovnaké `id` spoja v poradí prvého výskytu a ich `count` sa sčítajú. Diagnostika `duplicate_sport_categories` uvádza počet opakovaných riadkov bez ich obsahu. Počet športov je jedinečný, celkový deklarovaný počet zápasov sa neznižuje.
 2. `sport/<id>/desk?annex=4` → `esMatches` naprieč súťažami. Jedna odpoveď na šport, počet jedinečných ID sa porovná so súčtom z koreňa. Aj opakovanie celého počtu tak ostane viditeľnou medzerou, ak prehľad obsahuje menej zápasov. Nesprávny šport, duplicitné ID zápasu v prehľade alebo rovnaké ID pri rôznych športoch zneplatnia zdroj.
 3. `matches/by-ids?annex=4&matchIdsToken=<id,id,…>` → detaily v dávkach do 160 ID. Ide o zoznam verejných ID, nie prihlasovací údaj. Overená veľkosť dávky, nie limit servera. Kontrola oproti `match/513778331?annex=4`: rovnakých 636 výberov. Príklady: [fixtures](fixtures/README.md).
 
