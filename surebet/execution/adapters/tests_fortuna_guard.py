@@ -8,10 +8,133 @@ from ..audit import AuditRecorder, VALID_AUDIT_ACTIONS, read_attempt
 from ..pilot_audit import PilotAuditStore
 from .driver import ActiveCdpElement, ActiveCdpPageDriver, BrowserDriverError, NavigationResponse, PlaywrightElement
 from .fortuna import FortunaSKAdapter
-from .tests_adapters import FakeDriver, FakeElement
+from .tests_adapters import FakeDriver, FakeElement, _build_fortuna_match_driver
 
 REMOVE = '[data-test="betslip-leg-remove-button"]'
 LEG = '[data-test="betslip-leg"]'
+
+
+class FortunaIdentityTests(unittest.TestCase):
+    def prepare(self, driver, adapter):
+        return adapter.prepare_leg(
+            driver.url, 'Zápas', 'Slovan', 5, '2.10', selection_id='ufo:opt:m1-k1-1',
+            market_id='ufo:mkt:m1-k1', event_name='Slovan - Trnava',
+        )
+
+    def test_conflicting_native_evidence_blocks_fast_and_generic_lookup(self):
+        for fast in (True, False):
+            for attrs in (
+                {'data-id': 'ufo:opt:m2-k1-1'},
+                {'data-id': '1'},
+                {'data-id': None},
+                {'data-outcome': '{"id":"ufo:opt:m2-k1-1","marketId":"ufo:mkt:m1-k1"}'},
+                {'data-outcome': '{"id":"ufo:opt:m1-k1-1","marketId":"ufo:mkt:m2-k1"}'},
+                {'data-outcome': '{"id":"wrong","id":"ufo:opt:m1-k1-1"}'},
+                {'data-outcome': '[]'},
+                {'data-outcome': '{"id":null}'},
+                {'data-market-id': 'ufo:mkt:m2-k1'},
+            ):
+                with self.subTest(fast=fast, attrs=attrs):
+                    driver, state = _build_fortuna_match_driver()
+                    if not fast:
+                        del driver.elements['button.odds-button[data-id="ufo:opt:m1-k1-1"]']
+                    state['pick_btn'].attrs.update(attrs)
+                    self.assertFalse(self.prepare(driver, FortunaSKAdapter(driver)).ready)
+                    self.assertEqual(state['selection_clicks'], 0)
+                    self.assertEqual(state['stake_el'].fill_history, [])
+                    self.assertEqual(state['submit_clicks'], 0)
+
+    def test_no_selection_id_never_uses_name_or_price(self):
+        driver, state = _build_fortuna_match_driver()
+        result = FortunaSKAdapter(driver).prepare_leg(driver.url, 'Zápas', 'Slovan', 5, '2.15')
+        self.assertFalse(result.ready)
+        self.assertEqual(state['selection_clicks'], 0)
+
+    def test_data_id_alone_does_not_imply_a_market_id(self):
+        driver, state = _build_fortuna_match_driver()
+        del state['pick_btn'].attrs['data-outcome']
+        result = self.prepare(driver, FortunaSKAdapter(driver))
+        self.assertTrue(result.ready, result.reason)
+        self.assertEqual(state['selection_clicks'], 1)
+        self.assertEqual(state['submit_clicks'], 0)
+
+    def test_after_hit_before_click_rechecks_same_native_outcome(self):
+        driver, state = _build_fortuna_match_driver()
+        button = state['pick_btn']
+
+        def change():
+            button.attrs['data-outcome'] = '{"id":"ufo:opt:m1-k1-1","marketId":"other"}'
+
+        button.assert_hit_target = change
+        self.assertFalse(self.prepare(driver, FortunaSKAdapter(driver)).ready)
+        self.assertEqual(state['selection_clicks'], 0)
+
+    def test_unambiguous_multiline_leg_never_derives_native_ids(self):
+        leg = FakeElement(
+            text='dnes 20:30\nSlovan - Trnava\nZápas : Slovan\n2.15\nFutbal / Liga',
+            attrs={'id': 'decorative'},
+            children={'[data-selection-id]': [FakeElement(attrs={'data-selection-id': 'ufo:opt:m1-k1-1'})]},
+        )
+        adapter = FortunaSKAdapter(FakeDriver())
+        info = adapter._read_betslip_leg_info(leg)
+        self.assertFalse(info['suspended'])
+        self.assertEqual((info['match_text'], info['market_text'], info['selection_text']),
+                         ('Slovan - Trnava', 'Zápas', 'Slovan'))
+        self.assertEqual(info['selection_id'], 'ufo:opt:m1-k1-1')
+        self.assertFalse(info.get('market_id') or info.get('event_id'))
+        leg.children.clear()
+        self.assertFalse(adapter._read_betslip_leg_info(leg)['selection_id'])
+
+    def test_ambiguous_or_contradictory_leg_cannot_fill(self):
+        for text in ('Zápas : Slovan', 'Slovan - Trnava\nSlovan',
+                     'Slovan - Trnava\nZápas : Slovan : 1', 'A - B\nSlovan - Trnava\nZápas : Slovan',
+                     'Slovan - Trnava\nZápas : Trnava', 'Slovan - Trnava\nZápas : Slovan\nIný : Slovan'):
+            with self.subTest(text=text):
+                driver, state = _build_fortuna_match_driver()
+                pick = state['pick_btn'].on_click
+
+                def clicked(el):
+                    pick(el)
+                    state['betslip_wrapper'].children[LEG][0].text = text + '\n2.15'
+
+                state['pick_btn'].on_click = clicked
+                self.assertFalse(self.prepare(driver, FortunaSKAdapter(driver)).ready)
+                self.assertEqual(state['selection_clicks'], 1)
+                self.assertEqual(state['stake_el'].fill_history, [])
+
+    def test_native_id_and_market_cannot_change_after_either_fill(self):
+        for n in (1, 2):
+            for field in ('sid', 'market', 'event', 'missing', 'control'):
+                with self.subTest(fill=n, field=field):
+                    driver, state = _build_fortuna_match_driver()
+                    adapter = FortunaSKAdapter(driver)
+                    stake = state['stake_el']
+                    fill = stake.on_fill
+
+                    def filled(el, value):
+                        fill(el, value)
+                        if len(el.fill_history) != n:
+                            return
+                        leg = state['betslip_wrapper'].children[LEG][0]
+                        if field in ('sid', 'missing'):
+                            for node in [leg, *leg.children['[data-selection-id]']]:
+                                if field == 'missing':
+                                    node.attrs.pop('data-selection-id')
+                                else:
+                                    node.attrs['data-selection-id'] = 'other-ufo:opt:m1-k1-1'
+                        elif field == 'market':
+                            leg.text = leg.text.replace('Zápas', 'Zápas 1')
+                        elif field == 'event':
+                            leg.text = leg.text.replace('Trnava', 'Trnava B')
+
+                    stake.on_fill = filled
+                    result = self.prepare(driver, adapter)
+                    if n == 2:
+                        self.assertTrue(result.ready, result.reason)
+                        result = adapter.recheck_prepared_leg(result, new_stake_eur=6)
+                    self.assertEqual(len(stake.fill_history), n)
+                    self.assertEqual(result.ready, field == 'control', result.reason)
+                    self.assertEqual(state['submit_clicks'], 0)
 
 
 class FortunaGuardTests(unittest.TestCase):

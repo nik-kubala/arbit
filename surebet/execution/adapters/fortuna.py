@@ -382,6 +382,29 @@ FORTUNA_ACTIVE_SELECTORS = ActiveSelectorMap(
 )
 
 
+def _unique_outcome_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("ambiguous Fortuna outcome")
+    return fields
+
+
+def _leg_labels(raw: str) -> Optional[tuple[str, str, str]]:
+    # Observed leg: optional kickoff, event, market : selection, odds, optional competition.
+    lines = [text for line in raw.splitlines() if (text := _norm_text(line))]
+    if lines and re.fullmatch(r"(?:dnes|zajtra) \d{1,2}:\d{2}", lines[0], re.I):
+        lines.pop(0)
+    if len(lines) == 4 and " / " in lines[-1] and ":" not in lines[-1]:
+        lines.pop()
+    if len(lines) != 3 or not re.fullmatch(r"\d+[.,]\d{1,4}", lines[2]):
+        return None
+    event, label, _ = lines
+    if ":" in event or label.count(":") != 1:
+        return None
+    market, selection = (part.strip() for part in label.split(":"))
+    return (event, market, selection) if market and selection else None
+
+
 def _has_css_class(el: BrowserElement, class_name: str) -> bool:
     cls = el.get_attribute("class") or ""
     return class_name in cls.split()
@@ -805,64 +828,66 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
             return "button[text~=Storno]", text_matches
         return None, []
 
-    def _is_fortuna_button_selectable(self, el: BrowserElement) -> bool:
-        if not el.is_visible() or _is_unsafe_control(el):
+    def _read_betslip_leg_info(self, leg_el: BrowserElement) -> dict[str, Any]:
+        info = super()._read_betslip_leg_info(leg_el)
+        if "raw_text" not in info:
+            # Older base lacks the single-read identity snapshot and the pre-click veto.
+            info["suspended"] = True
+            return info
+        labels = _leg_labels(info["raw_text"])
+        if not labels:
+            info["identity_conflict"] = True
+            return info
+        event, market, selection = labels
+        explicit = _norm_text(info["selection_text"])
+        if ":" in explicit:
+            name, explicit = explicit.split(":", 1)
+            if _norm_ci(name) != _norm_ci(market):
+                info["identity_conflict"] = True
+        if ((info["match_text"] and _norm_ci(info["match_text"]) != _norm_ci(event))
+                or (info["selection_text"] and _norm_ci(explicit) != _norm_ci(selection))):
+            info["identity_conflict"] = True
+        info.update(match_text=event, market_text=market, selection_text=selection)
+        return info
+
+    @staticmethod
+    def _native_pick_matches(el: BrowserElement, selection_id: Optional[str], market_id: Optional[str]) -> bool:
+        # UFO identifiers are opaque. An option suffix is neither a market nor an event ID.
+        if not selection_id or el.get_attribute("data-id") != selection_id:
+            return False
+        for key in ("data-selection-id", "data-outcome-id"):
+            if el.get_attribute(key) not in (None, selection_id):
+                return False
+        mid = el.get_attribute("data-market-id")
+        if mid is not None and (not mid.strip() or (market_id and mid != market_id)):
             return False
         if (el.get_attribute("aria-pressed") or "").strip().lower() == "true":
             return False
-        raw_outcome = el.get_attribute("data-outcome")
-        if raw_outcome:
-            try:
-                parsed = json.loads(raw_outcome)
-            except ValueError:
+        raw = el.get_attribute("data-outcome")
+        if raw is None:
+            return True
+        try:
+            outcome = json.loads(raw, object_pairs_hook=_unique_outcome_fields)
+        except (ValueError, RecursionError):
+            return False
+        if not isinstance(outcome, dict) or ("id" in outcome and outcome["id"] != selection_id):
+            return False
+        if "marketId" in outcome:
+            native_mid = outcome["marketId"]
+            if not isinstance(native_mid, str) or not native_mid.strip():
                 return False
-            if isinstance(parsed, dict):
-                disp = parsed.get("displayType")
-                if disp is not None and str(disp).upper() != "OPEN":
-                    return False
-        return True
+            if (market_id or mid) and native_mid != (market_id or mid):
+                return False
+        return str(outcome.get("displayType", "OPEN")).upper() == "OPEN"
 
-    def _selection_matches_target(
-        self,
-        el: BrowserElement,
-        *,
-        market: str,
-        selection: str,
-        selection_id: Optional[str],
-        market_id: Optional[str],
+    def _pick_matches_request(
+        self, el: BrowserElement, *, market: str, selection: str, market_id: Optional[str],
+        selection_id: Optional[str], event_name: Optional[str],
     ) -> bool:
-        raw_outcome = el.get_attribute("data-outcome")
-        if raw_outcome:
-            try:
-                outcome = json.loads(raw_outcome)
-            except ValueError:
-                return False
-            if isinstance(outcome, dict):
-                if selection_id and str(outcome.get("id") or "") != selection_id:
-                    return False
-                if market_id and str(outcome.get("marketId") or "") != market_id:
-                    return False
-                if selection_id and str(outcome.get("id") or "") == selection_id:
-                    return True
-                target_sel = _norm_ci(selection)
-                if target_sel and target_sel in (
-                    _norm_ci(str(outcome.get("name") or "")),
-                    _norm_ci(str(outcome.get("longName") or "")),
-                ):
-                    return True
-        # Also support verified live R21 aria-label="<name>: <odds>" on button.odds-button
-        aria = _norm_text(el.get_attribute("aria-label"))
-        if aria and ":" in aria and not selection_id:
-            aria_name = _norm_ci(aria.split(":", 1)[0])
-            if aria_name and aria_name == _norm_ci(selection):
-                return True
-        return super()._selection_matches_target(
-            el,
-            market=market,
-            selection=selection,
-            selection_id=selection_id,
-            market_id=market_id,
-        )
+        return super()._pick_matches_request(
+            el, market=market, selection=selection, market_id=market_id,
+            selection_id=selection_id, event_name=event_name,
+        ) and self._native_pick_matches(el, selection_id, market_id)
 
     def _expand_collapsed_market_card(self, *, market: str) -> bool:
         """Expand a collapsed live FortunaSK ``div.match-detail-card[aria-expanded="false"]`` accordion."""
@@ -915,32 +940,26 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
         market_id: Optional[str] = None,
         event_name: Optional[str] = None,
     ) -> tuple[Optional[str], list[BrowserElement]]:
-        if selection_id:
-            safe_id = selection_id.replace("\\", "\\\\").replace('"', '\\"')
-            sel = f'button.odds-button[data-id="{safe_id}"]'
-            # Avoid scanning every unrelated price before expanding a collapsed native market.
-            buttons = self._driver.query_all(sel)
-            if not any(el.is_visible() for el in buttons) and self._expand_collapsed_market_card(market=market):
-                for _ in range(12):
-                    buttons = self._driver.query_all(sel)
-                    if any(el.is_visible() for el in buttons):
-                        break
-                    self._driver.wait_ms(50)
-            if buttons:
-                return sel, [el for el in buttons if self._is_fortuna_button_selectable(el)]
-
-        def lookup() -> tuple[Optional[str], list[BrowserElement]]:
-            css, candidates = super(FortunaSKAdapter, self)._find_selection_candidates(
+        if not selection_id:
+            return None, []
+        safe_id = selection_id.replace("\\", "\\\\").replace('"', '\\"')
+        css = f'button.odds-button[data-id="{safe_id}"]'
+        buttons = self._driver.query_all(css)
+        if not any(el.is_visible() for el in buttons) and self._expand_collapsed_market_card(market=market):
+            for _ in range(12):
+                buttons = self._driver.query_all(css)
+                if any(el.is_visible() for el in buttons):
+                    break
+                self._driver.wait_ms(50)
+        if not buttons:
+            css, buttons = super()._find_selection_candidates(
                 market=market, selection=selection, selection_id=selection_id,
                 market_id=market_id, event_name=event_name,
             )
-            return css, [el for el in candidates if self._is_fortuna_button_selectable(el)]
-
-        css, matches = lookup()
-        if not matches and not selection_id and self._expand_collapsed_market_card(market=market):
-            self._driver.wait_ms(550)
-            return lookup()
-        return css, matches
+        return css, [
+            el for el in buttons if el.is_visible() and not _is_unsafe_control(el)
+            and self._native_pick_matches(el, selection_id, market_id)
+        ]
 
     def _read_betslip_payout_cents(self) -> Optional[int]:
         """Read FortunaSK potential payout from explicit selectors or live ``.betslip-financial``."""
