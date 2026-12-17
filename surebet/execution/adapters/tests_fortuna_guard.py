@@ -246,19 +246,25 @@ class FortunaChromiumTests(unittest.TestCase):
 
     def test_late_promo_pilot_evidence_without_artifacts(self):
         for driver, adapter in [('cdp', self._cdp_adapter()), ('pw', self.adapter)]:
-            for close in ('', CLOSE.replace('type=', 'disabled type=')):
-                with self.subTest(driver=driver, disabled_x=bool(close)), tempfile.TemporaryDirectory() as tmp:
+            cases = [('absent', ''), ('disabled', CLOSE.replace('type=', 'disabled type='))]
+            if driver == 'pw':
+                cases.append(('replaced', ''))
+            for case, close in cases:
+                with self.subTest(driver=driver, case=case), tempfile.TemporaryDirectory() as tmp:
                     self.page.mouse.move(600, 400)
                     self.page.set_content(SLIP)
                     promo = OVERLAY.format(
                         'class="bonus-popup-toast private-canary"',
                         f'<div style="float:right">{close}<button>IDEM NA TO</button></div>')
-                    self.page.evaluate('''([sel, promo]) => {
+                    self.page.evaluate('''([sel, promo, replace]) => {
                         for (const type of ['pointerdown', 'mousedown'])
                             document.addEventListener(type, () => events.push(type), true);
-                        document.querySelector(sel).addEventListener('mouseenter', () =>
-                            document.body.insertAdjacentHTML('beforeend', promo), {once:true});
-                    }''', [REMOVE, f'<div class="bonus-manager-popup-root">{promo}</div>'])
+                        const original = document.querySelector(sel);
+                        original.addEventListener('mouseenter', () => {
+                            if (replace) original.replaceWith(original.cloneNode(true));
+                            document.body.insertAdjacentHTML('beforeend', promo);
+                        }, {once:true});
+                    }''', [REMOVE, f'<div class="bonus-manager-popup-root">{promo}</div>', case == 'replaced'])
 
                     store = PilotAuditStore(tmp)
                     with store.start_attempt() as audit, patch.object(adapter, '_safe_screenshot', return_value=None), \
@@ -275,6 +281,19 @@ class FortunaChromiumTests(unittest.TestCase):
                     self.assertEqual((step['action'], step['outcome']), ('clear_betslip', 'clear_incomplete'))
                     self.assertNotIn('private-canary', str(attempt))
                     meta = step['meta']
+                    if driver == 'pw':
+                        self.assertTrue(step['error'].startswith('input_driver_error:'), step['error'])
+                        self.assertIn('input_error', meta)
+                        if case == 'replaced':
+                            # A covered clone says nothing about the original hover target.
+                            self.assertNotEqual(meta.get('hit_target'), 'blocked')
+                            self.assertFalse({'hit_reason', 'occluder', 'portal', 'close'} & meta.keys())
+                            continue
+                        self.assertEqual(meta.get('hit_target'), 'unverified')
+                    else:
+                        self.assertTrue(step['error'].startswith('hit_target_blocked:'), step['error'])
+                        self.assertEqual(meta.get('hit_target'), 'blocked')
+                    self.assertEqual(meta.get('hit_target_selector'), REMOVE)
                     self.assertEqual(meta.get('hit_reason'), 'occluded')
                     self.assertEqual(meta.get('occluder'), {'tag': 'div', 'classes': ['bonus-popup-toast']})
                     self.assertEqual(meta.get('portal'), {
