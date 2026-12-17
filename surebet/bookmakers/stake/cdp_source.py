@@ -280,15 +280,17 @@ class CaptureSource:
             if isinstance(total, bool) or not isinstance(total, int) or total < 0:
                 total = None
             page, more, token = data.get("page"), data.get("more"), data.get("pass")
+            version = data.get("stake_list_version")
+            exact_list = not light and not detail and type(version) is int and version == 1
             with self._lock:
                 bad = None
                 if page is None and more is None and token is None:
-                    self._ingest(sport, path, tournament, rows, at, order, light, detail, total)
+                    self._ingest(sport, path, tournament, rows, at, order, light, detail, total, exact_list)
                 elif (isinstance(page, bool) or not isinstance(page, int) or not 0 <= page < _PAGES_MAX
                         or not isinstance(more, bool) or _ts(token) is None):
                     bad = "parse_error"
                 else:
-                    self._page(sport, path, tournament, rows, at, order, light, total, page, more, _ts(token))
+                    self._page(sport, path, tournament, rows, at, order, light, total, page, more, _ts(token), exact_list)
                 count = (tournament or {}).get("fixtureCount")
                 if bad is None and type(count) is int and count >= 0 and not detail:
                     old_count = self._counts.get((sport, path))
@@ -336,7 +338,7 @@ class CaptureSource:
 
     def _apply_row(self, fid: str, sport: str, path: str, tournament: Mapping[str, Any] | None,
                    row: Mapping[str, Any], at: float, order: float, light: bool, detail: bool,
-                   duplicate: bool, *, live: bool = False) -> None:
+                   duplicate: bool, *, exact_list: bool = False, live: bool = False) -> None:
         """Jeden natívny riadok do stavu. Novšie `started_at` vyhráva zvlášť pre hlavičku a pre každý trh."""
         tour_key = (sport, path)
         entry = self._fx.get(fid)
@@ -423,9 +425,12 @@ class CaptureSource:
         groups = row.get("group")
         partial = not detail and not _complete_groups(groups)
         if not detail and (is_latest or same_refs):
-            # Aj oneskorený list T1 rozhoduje o T0, nie o novšom detaile T2. Pri nejednoznačnom
-            # členstve starú cenu neexportujeme, nejde o tvrdenie, že zdroj trh uzavrel.
+            # Starý trim menil neznáme vetvy na []. Prvý list môže doplniť detail,
+            # ďalší oneskorený legacy list už iba vetuje, neobnovuje stiahnuté ceny.
+            if not is_latest and not exact_list and entry.list_key != -math.inf:
+                behind_list = True
             entry.list_key = max(entry.list_key, order)
+        if not detail and (is_latest or (exact_list and same_refs)):
             keep = {m.id for m in built}
             if partial and same_refs and mapping.fixture_status(row.get("status")) == ("open", False):
                 keep.update(_held_markets(groups, entry.markets))
@@ -460,7 +465,8 @@ class CaptureSource:
             self._mutated()
 
     def _apply_rows(self, sport: str, path: str, tournament: Mapping[str, Any] | None,
-                    rows: Sequence[Any], at: float, order: float, light: bool, detail: bool) -> tuple[set[str], int]:
+                    rows: Sequence[Any], at: float, order: float, light: bool, detail: bool,
+                    exact_list: bool) -> tuple[set[str], int]:
         # Zmiešaná stránka live + prematch nie je dôkaz výstupu, nezávisle od poradia.
         live_rows = []
         kept: set[str] = set()
@@ -477,7 +483,8 @@ class CaptureSource:
             if mapping.fixture_status(raw.get("status"))[1]:
                 live_rows.append(parsed)
                 continue
-            self._apply_row(fid, sport, path, tournament, raw, at, order, light, detail, fid in kept)
+            self._apply_row(fid, sport, path, tournament, raw, at, order, light, detail, fid in kept,
+                            exact_list=exact_list)
             kept.add(fid)
         for fid, raw in live_rows:
             self._apply_row(fid, sport, path, tournament, raw, at, order, light, detail, fid in kept, live=True)
@@ -485,8 +492,8 @@ class CaptureSource:
         return kept, invalid
 
     def _ingest(self, sport: str, path: str, tournament: Mapping[str, Any] | None, rows: Sequence[Any],
-                at: float, order: float, light: bool, detail: bool, total: int | None) -> None:
-        kept, invalid = self._apply_rows(sport, path, tournament, rows, at, order, light, detail)
+                at: float, order: float, light: bool, detail: bool, total: int | None, exact_list: bool) -> None:
+        kept, invalid = self._apply_rows(sport, path, tournament, rows, at, order, light, detail, exact_list)
         # Autoritatívna náhrada: len plný (nie ľahký, nie detail) preukázateľne úplný prechod, ktorý
         # nie je starší než predchádzajúca autorita turnaja. detail je vždy len aditívny (C4).
         if light or detail:
@@ -512,11 +519,11 @@ class CaptureSource:
 
     def _page(self, sport: str, path: str, tournament: Mapping[str, Any] | None, rows: Sequence[Any],
               at: float, order: float, light: bool, total: int | None, page: int, more: bool,
-              token: float) -> None:
+              token: float, exact_list: bool) -> None:
         """Jedna stránka stránkovaného prechodu. Ceny stránky platia hneď (per-market ordering) – inak
         by pri neúplnom prechode zmizlo aj prvých 50 zápasov. Autorita odstránenia až po celom prechode
         0..page: chýbajúca stránka, chýbajúce rows alebo posledná plná stránka = nič sa nemaže."""
-        kept, invalid = self._apply_rows(sport, path, tournament, rows, at, order, light, False)
+        kept, invalid = self._apply_rows(sport, path, tournament, rows, at, order, light, False, exact_list)
         if light:
             return
         slot = self._pages.setdefault((sport, path, light, token), [order, {}])
