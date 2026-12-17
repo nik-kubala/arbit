@@ -16,12 +16,14 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
+import json
 import re
 import time
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 from ..pilot_contracts import PILOT_BOOKMAKERS_SET, sanitize_pilot_text
+from .driver import BrowserDriverError
 
 RELOGIN_SCHEMA_VERSION = "surebet.phase_b.session_relogin.v1"
 KEEPALIVE_SCHEMA_VERSION = "surebet.phase_b.session_keepalive.v1"
@@ -175,10 +177,6 @@ LOGIN_REDIRECT_PATH_MARKERS: tuple[str, ...] = (
     "/signin",
     "/sign-in",
 )
-LOGIN_REDIRECT_HOST_PREFIXES: tuple[str, ...] = (
-    "login.ifortuna.sk",
-    "login.nike.sk",
-)
 LOGIN_ERROR_SELECTORS: tuple[str, ...] = (
     '[data-test*="login-error" i]',
     '[data-atid*="login-error" i]',
@@ -221,118 +219,83 @@ _FORBIDDEN_SUBMIT_WORDS: tuple[str, ...] = (
     "zrusit",
 )
 
-# In-browser boolean-only autofill verification JS.
-# SECURITY INVARIANT: evaluates el.value strictly inside V8 and returns ONLY 4 booleans.
-# Password or username string values NEVER leave V8 and NEVER cross CDP into Python!
-_BOOLEAN_AUTOFILL_CHECK_JS: str = """(() => {
-  const isVis = (el) => {
-    if (!el) return false;
-    const r = el.getBoundingClientRect();
-    const s = window.getComputedStyle(el);
-    return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0';
-  };
-  const pws = Array.from(document.querySelectorAll('input[type="password"]')).filter(isVis);
-  if (pws.length === 0) {
-    return { hasForm: false, userFilled: false, passFilled: false, passAutofillPseudo: false };
-  }
-  const pw = pws[0];
-  const container = pw.closest('form') || pw.closest('[role="dialog"], .modal, [class*="login" i], [id*="login" i]') || pw.parentElement || document;
-  const userCandidates = Array.from(container.querySelectorAll('input')).filter((el) => {
-    if (el === pw || !isVis(el)) return false;
-    const t = (el.getAttribute('type') || 'text').toLowerCase();
-    return t === 'text' || t === 'email' || t === 'tel' || t === '';
-  });
-  const user = userCandidates.length > 0 ? userCandidates[0] : null;
-  const passFilled = Boolean(pw.value && pw.value.length > 0);
-  const userFilled = Boolean(user && user.value && user.value.length > 0);
-  let passAutofillPseudo = false;
-  try {
-    passAutofillPseudo = Boolean(pw.matches(':-webkit-autofill') || pw.matches(':autofill'));
-  } catch (_e) {
-    passAutofillPseudo = false;
-  }
-  return {
-    hasForm: Boolean(user && pw),
-    userFilled: Boolean(userFilled),
-    passFilled: Boolean(passFilled),
-    passAutofillPseudo: Boolean(passAutofillPseudo)
-  };
+# Only a unique, same-origin login form may reach the existing one-shot submit.
+# The references below stay in the renderer; no input value crosses CDP.
+_LOGIN_FORM_JS = """() => {
+  const visible = el => el.getClientRects().length && getComputedStyle(el).visibility === 'visible';
+  const passwords = Array.from(document.querySelectorAll('input[type="password"]')).filter(visible);
+  if (passwords.length !== 1) return null;
+  const pw = passwords[0], form = pw.form;
+  if (!form || !form.contains(pw) || form.method !== 'post' ||
+      new URL(form.action).origin !== location.origin ||
+      (form.target && form.target !== '_self') || document.querySelector('base[target]') ||
+      pw.autocomplete !== 'current-password') return null;
+  const users = Array.from(form.elements).filter(el =>
+    el.matches('input') && ['text','email','tel'].includes(el.type) && visible(el));
+  if (users.length !== 1 || !form.contains(users[0]) || users[0].autocomplete !== 'username') return null;
+  const user = users[0];
+  if ([user, pw].some(el => el.readOnly || el.matches(':disabled'))) return null;
+  return {form, user, pw};
+}"""
+
+_BOOLEAN_AUTOFILL_CHECK_JS = """(() => {
+  const fields = (""" + _LOGIN_FORM_JS + """)();
+  if (!fields) return {hasForm:false, userFilled:false, passFilled:false, passAutofillPseudo:false};
+  const {user, pw} = fields;
+  return {hasForm:true, userFilled:Boolean(user.value), passFilled:Boolean(pw.value),
+          passAutofillPseudo:pw.matches(':-webkit-autofill')};
 })()"""
 
-# Locate visible username input viewport center coordinates (returns ONLY numbers/bool, NEVER .value!)
-_LOCATE_USERNAME_XY_JS: str = """(() => {
-  const isVis = (el) => {
-    if (!el) return false;
+# Pin the DOM identities across mouseMoved. Re-querying just the selector or
+# coordinates would accept a replacement control at the exact same position.
+_GUARDED_TARGET_JS = """((cfg) => {
+  const loginForm = """ + _LOGIN_FORM_JS + """;
+  const point = el => {
+    if (!el.isConnected || el.matches(':disabled') || el.closest('[inert],[aria-disabled="true"]')) return null;
+    for (let node = el; node; node = node.parentElement) {
+      const s = getComputedStyle(node);
+      if (s.visibility !== 'visible' || s.opacity === '0' || s.pointerEvents === 'none') return null;
+    }
     const r = el.getBoundingClientRect();
-    const s = window.getComputedStyle(el);
-    return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0';
+    const x = Math.round(r.left+r.width/2), y = Math.round(r.top+r.height/2);
+    const hit = document.elementFromPoint(x, y);
+    if (!hit || !r.width || !r.height || !el.contains(hit) ||
+        (hit !== el && hit.closest('button,a,input,select,textarea,[role="button"],[tabindex]') !== el)) return null;
+    return {x, y};
   };
-  const pws = Array.from(document.querySelectorAll('input[type="password"]')).filter(isVis);
-  if (pws.length === 0) return { found: false };
-  const pw = pws[0];
-  const container = pw.closest('form') || pw.closest('[role="dialog"], .modal, [class*="login" i], [id*="login" i]') || pw.parentElement || document;
-  const users = Array.from(container.querySelectorAll('input')).filter((el) => {
-    if (el === pw || !isVis(el)) return false;
-    const t = (el.getAttribute('type') || 'text').toLowerCase();
-    return t === 'text' || t === 'email' || t === 'tel' || t === '';
-  });
-  if (users.length === 0) return { found: false };
-  const r = users[0].getBoundingClientRect();
-  return { found: true, x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
-})()"""
-
-# Locate safe visible login submit button strictly inside the container holding the visible password input.
-# Returns ONLY coordinates and short button label (NEVER reads any input .value!).
-_LOCATE_SUBMIT_BTN_JS: str = """((forbiddenWords) => {
-  const isVis = (el) => {
-    if (!el) return false;
-    if (el.disabled) return false;
-    const r = el.getBoundingClientRect();
-    const s = window.getComputedStyle(el);
-    return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0';
+  const find = () => {
+    if (location.origin !== cfg.origin || window !== window.top) return null;
+    if (cfg.trigger) {
+      const triggers = Array.from(document.querySelectorAll(cfg.trigger)).filter(el => el.getClientRects().length);
+      if (triggers.length !== 1 || triggers[0].form ||
+          Array.from(document.querySelectorAll('input[type="password"]')).some(el => el.getClientRects().length)) return null;
+      return {button:triggers[0]};
+    }
+    const fields = loginForm();
+    if (!fields) return null;
+    const {form, user, pw} = fields;
+    if (!user.value || !pw.value || !point(user) || !point(pw)) return null;
+    if (form.querySelector('input[type="image"]')) return null;
+    const buttons = Array.from(form.elements).filter(el => el.type === 'submit' || el.type === 'image');
+    if (buttons.length !== 1) return null;
+    const button = buttons[0];
+    if (!form.contains(button) || !button.matches('button[type="submit"]') ||
+        !button.matches('button[data-atid*="login-submit" i],button[data-test*="login-submit" i]') ||
+        button.hasAttribute('formaction') || button.hasAttribute('formtarget') ||
+        button.hasAttribute('formmethod') || button.hasAttribute('formnovalidate')) return null;
+    const label = (button.innerText || button.getAttribute('aria-label') || '').trim().toLowerCase();
+    if (!['prihlásiť','prihlásiť sa','log in','login','sign in'].includes(label) ||
+        cfg.forbidden.some(w => (button.getAttribute('aria-label') || '').toLowerCase().includes(w))) return null;
+    return {button, form, user, pw, action:form.action};
   };
-  const pws = Array.from(document.querySelectorAll('input[type="password"]')).filter(isVis);
-  if (pws.length === 0) return { found: false };
-  const pw = pws[0];
-  const container = pw.closest('form') || pw.closest('[role="dialog"], .modal, [class*="login" i], [id*="login" i]') || pw.parentElement;
-  if (!container) return { found: false };
-  const isSafe = (el) => {
-    const label = ((el.innerText || el.value || el.getAttribute('aria-label') || '') + '').trim().toLowerCase();
-    for (const w of forbiddenWords) {
-      if (label.includes(w)) return false;
-    }
-    return true;
+  const pinned = find();
+  if (!pinned) return null;
+  return () => {
+    const current = find();
+    if (!current || Object.keys(pinned).some(k => current[k] !== pinned[k])) return null;
+    return point(pinned.button);
   };
-  const prioritySelectors = [
-    'button[data-atid*="login-submit" i]',
-    'button[data-test*="login-submit" i]',
-    'button[data-atid*="submit" i]',
-    'button[data-test*="login" i]',
-    'button[type="submit"]',
-    'input[type="submit"]',
-    'button'
-  ];
-  for (const sel of prioritySelectors) {
-    const els = Array.from(container.querySelectorAll(sel)).filter((el) => isVis(el) && isSafe(el));
-    if (sel === 'button') {
-      const named = els.filter((el) => {
-        const txt = ((el.innerText || el.getAttribute('aria-label') || '') + '').trim().toLowerCase();
-        return txt.includes('prihl') || txt.includes('log in') || txt.includes('login') || txt.includes('sign in');
-      });
-      if (named.length > 0) {
-        const r = named[0].getBoundingClientRect();
-        return { found: true, x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2), selector: sel };
-      }
-      continue;
-    }
-    if (els.length > 0) {
-      const r = els[0].getBoundingClientRect();
-      return { found: true, x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2), selector: sel };
-    }
-  }
-  return { found: false };
 })"""
-
 
 @dataclass(frozen=True)
 class AutofillState:
@@ -394,48 +357,20 @@ def _extract_balance(driver: Any, selectors: tuple[str, ...]) -> tuple[int | Non
 
 def _eval_runtime_json(driver: Any, expression: str) -> dict[str, Any]:
     """Evaluate a strictly non-secret JS expression returning a small JSON object."""
-    custom_fn = getattr(driver, "eval_json_readonly", None)
-    if callable(custom_fn):
-        res = custom_fn(expression)
-        return dict(res) if isinstance(res, Mapping) else {}
-    send_fn = getattr(driver, "_send", None)
-    if not callable(send_fn):
+    try:
+        custom_fn = getattr(driver, "eval_json_readonly", None)
+        if callable(custom_fn):
+            val = custom_fn(expression)
+        else:
+            res = driver._send("Runtime.evaluate", {
+                "expression": expression, "returnByValue": True, "awaitPromise": False,
+            })
+            if "exceptionDetails" in res:
+                return {}
+            val = res["result"]["value"]
+    except (AttributeError, KeyError, TypeError, RuntimeError, BrowserDriverError, OSError, ValueError):
         return {}
-    res = send_fn(
-        "Runtime.evaluate",
-        {
-            "expression": expression,
-            "returnByValue": True,
-            "awaitPromise": False,
-        },
-    )
-    if not isinstance(res, Mapping):
-        return {}
-    val = (res.get("result") or {}).get("value")
     return dict(val) if isinstance(val, Mapping) else {}
-
-
-def _dispatch_mouse_click_xy(driver: Any, x: int, y: int) -> None:
-    """Dispatch a single genuine user-gesture mouse click at viewport (x, y)."""
-    click_xy_fn = getattr(driver, "click_xy", None)
-    if callable(click_xy_fn):
-        click_xy_fn(int(x), int(y))
-        return
-    send_fn = getattr(driver, "_send", None)
-    if not callable(send_fn):
-        raise RuntimeError("Driver does not support CDP mouse dispatch")
-    send_fn("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": int(x), "y": int(y)})
-    send_fn(
-        "Input.dispatchMouseEvent",
-        {"type": "mousePressed", "x": int(x), "y": int(y), "button": "left", "clickCount": 1},
-    )
-    send_fn(
-        "Input.dispatchMouseEvent",
-        {"type": "mouseReleased", "x": int(x), "y": int(y), "button": "left", "clickCount": 1},
-    )
-    inv_fn = getattr(driver, "_invalidate_doc_cache", None)
-    if callable(inv_fn):
-        inv_fn()
 
 
 def check_autofill_booleans(driver: Any) -> AutofillState:
@@ -443,25 +378,10 @@ def check_autofill_booleans(driver: Any) -> AutofillState:
 
     NEVER transmits or reads ``el.value`` into Python — only strict booleans cross CDP!
     """
-    custom_bool = getattr(driver, "check_autofill_booleans", None)
-    if callable(custom_bool):
-        raw = custom_bool()
-        if isinstance(raw, AutofillState):
-            return raw
-        if isinstance(raw, Mapping):
-            return AutofillState(
-                has_form=bool(raw.get("hasForm", raw.get("has_form", False))),
-                user_filled=bool(raw.get("userFilled", raw.get("user_filled", False))),
-                pass_filled=bool(raw.get("passFilled", raw.get("pass_filled", False))),
-                pass_autofill_pseudo=bool(raw.get("passAutofillPseudo", raw.get("pass_autofill_pseudo", False))),
-            )
     raw = _eval_runtime_json(driver, _BOOLEAN_AUTOFILL_CHECK_JS)
-    return AutofillState(
-        has_form=raw.get("hasForm") is True,
-        user_filled=raw.get("userFilled") is True,
-        pass_filled=raw.get("passFilled") is True,
-        pass_autofill_pseudo=raw.get("passAutofillPseudo") is True,
-    )
+    if any(type(raw.get(k)) is not bool for k in ("hasForm", "userFilled", "passFilled", "passAutofillPseudo")):
+        raise ValueError("invalid_autofill_state")
+    return AutofillState(raw["hasForm"], raw["userFilled"], raw["passFilled"], raw["passAutofillPseudo"])
 
 
 # In-browser blocking-gate text check (NEVER transmits <body> HTML/text or input values over CDP!).
@@ -522,6 +442,8 @@ def detect_blocking_gate(
     """Return ``(gate_kind, reason)`` if 2FA / SMS / CAPTCHA / WAF / HTTP block is present, else ``(None, 'ok')``."""
     meta = nav_meta or {}
     http_status = meta.get("status")
+    if nav_meta is not None and type(http_status) is not int:
+        return "unexpected_html", "missing_http_status"
     if isinstance(http_status, int):
         status_map = {
             401: "http_401_unauthorized",
@@ -531,7 +453,7 @@ def detect_blocking_gate(
         }
         if http_status in status_map:
             return status_map[http_status], f"http_{http_status}"
-        if http_status >= 500:
+        if not 200 <= http_status < 300:
             return "unexpected_html", f"http_{http_status}"
     err_text = str(meta.get("error_text") or "").strip()
     if err_text:
@@ -547,82 +469,37 @@ def detect_blocking_gate(
         if _any_visible(driver, sel):
             return "challenge_2fa", f"2fa_selector:{sel}"
 
-    # Evaluate text markers strictly inside V8 so <body> outerHTML NEVER crosses CDP!
-    if callable(getattr(driver, "_send", None)) or callable(getattr(driver, "eval_json_readonly", None)):
-        import json
-
-        cfg_json = json.dumps(
-            {
-                "waf": list(WAF_TEXT_MARKERS),
-                "twofa": list(TWOFA_TEXT_MARKERS),
-                "maint": list(MAINTENANCE_TEXT_MARKERS),
-                "geo": list(GEOBLOCK_TEXT_MARKERS),
-            }
-        )
-        res = _eval_runtime_json(driver, f"({_DETECT_GATE_TEXT_JS})({cfg_json})")
-        gk = res.get("gateKind")
-        if isinstance(gk, str) and gk:
-            return gk, str(res.get("gateReason") or gk)
+    cfg = {"waf": WAF_TEXT_MARKERS, "twofa": TWOFA_TEXT_MARKERS,
+           "maint": MAINTENANCE_TEXT_MARKERS, "geo": GEOBLOCK_TEXT_MARKERS}
+    res = _eval_runtime_json(driver, f"({_DETECT_GATE_TEXT_JS})({json.dumps(cfg)})")
+    if res == {"gateKind": None, "gateReason": "ok"}:
         return None, "ok"
-
-    # Fallback ONLY for non-CDP in-memory fake drivers in unit tests.
-    title_low = (driver.title() or "").lower()
-    body_els = driver.query_all("body")
-    body_sample = ""
-    if body_els:
-        try:
-            body_sample = (body_els[0].inner_text() or "")[:4000].lower()
-        except Exception:
-            body_sample = ""
-    combined = f"{title_low}\n{body_sample}"
-
-    for marker in WAF_TEXT_MARKERS:
-        if marker in title_low or (marker in body_sample and len(body_sample) < 1500):
-            return "waf_blocked", f"waf_text:{marker}"
-    for marker in TWOFA_TEXT_MARKERS:
-        if marker in combined:
-            return "challenge_2fa", f"2fa_text:{marker}"
-    for marker in MAINTENANCE_TEXT_MARKERS:
-        if marker in title_low or (marker in body_sample and len(body_sample) < 1200):
-            return "maintenance", f"maintenance:{marker}"
-    for marker in GEOBLOCK_TEXT_MARKERS:
-        if marker in combined:
-            return "geo_block", f"geo_block:{marker}"
-    return None, "ok"
+    kind = res.get("gateKind")
+    if kind in ("waf_blocked", "challenge_2fa", "maintenance", "geo_block"):
+        return kind, kind
+    return "invalid_runtime", "invalid_runtime"
 
 
 def _has_visible_login_error(driver: Any) -> bool:
-    if callable(getattr(driver, "_send", None)) or callable(getattr(driver, "eval_json_readonly", None)):
-        import json
+    cfg = {"selectors": LOGIN_ERROR_SELECTORS, "markers": LOGIN_ERROR_TEXT_MARKERS}
+    res = _eval_runtime_json(driver, f"({_CHECK_LOGIN_ERROR_JS})({json.dumps(cfg)})")
+    return res.get("hasError") is not False
 
-        cfg_json = json.dumps(
-            {
-                "selectors": list(LOGIN_ERROR_SELECTORS),
-                "markers": list(LOGIN_ERROR_TEXT_MARKERS),
-            }
-        )
-        res = _eval_runtime_json(driver, f"({_CHECK_LOGIN_ERROR_JS})({cfg_json})")
-        return res.get("hasError") is True
-    for sel in LOGIN_ERROR_SELECTORS:
-        for el in driver.query_all(sel)[:4]:
-            try:
-                if not el.is_visible():
-                    continue
-                txt = (el.inner_text() or "").strip().lower()
-                if txt:
-                    return True
-            except Exception:
-                continue
-    body_els = driver.query_all("body")
-    if body_els:
-        try:
-            txt = (body_els[0].inner_text() or "")[:3000].lower()
-            for marker in LOGIN_ERROR_TEXT_MARKERS:
-                if marker in txt:
-                    return True
-        except Exception:
-            pass
-    return False
+
+def _origin(url: str) -> str:
+    parsed = urlsplit(url)
+    return f"{parsed.scheme}://{parsed.netloc}"
+
+
+def _session_origin(bookmaker: str, url: str) -> str:
+    parsed = urlsplit(url)
+    origin = _origin(url)
+    if origin == _origin(DEFAULT_BOOKMAKER_SESSION_URLS[bookmaker]):
+        return origin
+    # Existing isolated loopback fixtures, never a redirect from a bookmaker.
+    if parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "localhost", "::1") and parsed.username is None:
+        return origin
+    return ""
 
 
 def inspect_session_dom(
@@ -636,61 +513,39 @@ def inspect_session_dom(
     meta = nav_meta or {}
     observed_at = round(time.time(), 3)
 
-    gate_kind, gate_reason = detect_blocking_gate(driver, meta)
-    if gate_kind is not None:
+    gate_kind, gate_reason = detect_blocking_gate(driver, nav_meta)
+
+    def attention(reason: str, *, blocked: bool = False) -> dict[str, Any]:
         return {
-            "bookmaker": bookmaker,
-            "observed_at": observed_at,
-            "checked_at": observed_at,
-            "status": "needs_attention",
-            "logged_in": False,
-            "guest_detected": False,
-            "needs_attention": True,
-            "attention_reason": gate_kind,
-            "gate_blocked": True,
-            "gate_kind": gate_kind,
-            "reason": gate_reason,
-            "balance_minor": None,
-            "balance_eur": None,
-            "balance_display": None,
-            "auth_markers": [],
-            "guest_markers": [],
+            "bookmaker": bookmaker, "observed_at": observed_at, "checked_at": observed_at,
+            "status": "needs_attention", "logged_in": False, "guest_detected": False,
+            "needs_attention": True, "attention_reason": reason, "gate_blocked": blocked,
+            "gate_kind": reason if blocked else "none", "reason": gate_reason if blocked else reason,
+            "balance_minor": None, "balance_eur": None, "balance_display": None,
+            "auth_markers": [], "guest_markers": [],
         }
 
-    # Explicit redirect to login path/host counts as logged_out (NOT blocking WAF gate)
-    final_url = str(meta.get("url") or getattr(driver, "url", "") or "")
-    redirect_urls = [final_url]
-    for hop in (meta.get("redirect_chain") or ()):
-        if isinstance(hop, Mapping) and isinstance(hop.get("location"), str) and hop["location"]:
-            redirect_urls.append(hop["location"])
-    for cand_url in redirect_urls:
-        parsed = urlsplit(cand_url)
-        host_low = (parsed.hostname or "").lower()
-        path_low = (parsed.path or "").lower()
-        if host_low in LOGIN_REDIRECT_HOST_PREFIXES or any(path_low.startswith(m) for m in LOGIN_REDIRECT_PATH_MARKERS):
-            return {
-                "bookmaker": bookmaker,
-                "observed_at": observed_at,
-                "checked_at": observed_at,
-                "status": "logged_out",
-                "logged_in": False,
-                "guest_detected": True,
-                "needs_attention": False,
-                "attention_reason": None,
-                "gate_blocked": False,
-                "gate_kind": "none",
-                "reason": "session_expired_or_logged_out",
-                "balance_minor": None,
-                "balance_eur": None,
-                "balance_display": None,
-                "auth_markers": [],
-                "guest_markers": ["redirect:login"],
-            }
+    if gate_kind is not None:
+        return attention(gate_kind, blocked=True)
 
-    visible_pw = _any_visible(driver, 'input[type="password"]', max_nodes=12)
+    final_url = str(meta.get("url") or getattr(driver, "url", "") or "")
+    origin = _session_origin(bookmaker, final_url)
+    if not origin or _origin(driver.url) != origin:
+        return attention("unexpected_origin")
+    redirect_urls = [final_url]
+    for hop in meta.get("redirect_chain") or ():
+        if not isinstance(hop, Mapping) or not hop.get("location"):
+            return attention("invalid_redirect")
+        source = hop.get("url") or final_url
+        dest = urljoin(source, hop["location"])
+        if _origin(source) != origin or _origin(dest) != origin:
+            return attention("unexpected_origin")
+        redirect_urls.append(dest)
     guest_markers: list[str] = []
     auth_markers: list[str] = []
-    if visible_pw:
+    if any(urlsplit(url).path.lower().startswith(LOGIN_REDIRECT_PATH_MARKERS) for url in redirect_urls):
+        guest_markers.append("redirect:login")
+    if _any_visible(driver, 'input[type="password"]', max_nodes=12):
         guest_markers.append("visible:input[type=password]")
 
     if bookmaker == "FortunaSK":
@@ -706,25 +561,6 @@ def inspect_session_dom(
                         break
             except Exception:
                 continue
-        if guest_markers:
-            return {
-                "bookmaker": bookmaker,
-                "observed_at": observed_at,
-                "checked_at": observed_at,
-                "status": "logged_out",
-                "logged_in": False,
-                "guest_detected": True,
-                "needs_attention": False,
-                "attention_reason": None,
-                "gate_blocked": False,
-                "gate_kind": "none",
-                "reason": "session_expired_or_logged_out",
-                "balance_minor": None,
-                "balance_eur": None,
-                "balance_display": None,
-                "auth_markers": [],
-                "guest_markers": guest_markers,
-            }
         for sel in FORTUNA_POSITIVE_AUTH_SELECTORS:
             if _any_visible(driver, sel):
                 auth_markers.append(sel)
@@ -744,93 +580,29 @@ def inspect_session_dom(
                     auth_markers.append("div#uwpLoginTimeCounter")
             except Exception:
                 pass
-        if auth_markers:
-            b_minor, b_eur, b_disp = _extract_balance(driver, FORTUNA_BALANCE_SELECTORS)
-            return {
-                "bookmaker": bookmaker,
-                "observed_at": observed_at,
-                "checked_at": observed_at,
-                "status": "logged_in",
-                "logged_in": True,
-                "guest_detected": False,
-                "needs_attention": False,
-                "attention_reason": None,
-                "gate_blocked": False,
-                "gate_kind": "none",
-                "reason": "authenticated",
-                "balance_minor": b_minor,
-                "balance_eur": b_eur,
-                "balance_display": b_disp,
-                "auth_markers": auth_markers,
-                "guest_markers": [],
-            }
+        balances = FORTUNA_BALANCE_SELECTORS
     else:
-        # NikeSK
-        for sel in NIKE_VISIBLE_GUEST_SELECTORS:
-            if _any_visible(driver, sel):
-                guest_markers.append(sel)
-        if guest_markers:
-            return {
-                "bookmaker": bookmaker,
-                "observed_at": observed_at,
-                "checked_at": observed_at,
-                "status": "logged_out",
-                "logged_in": False,
-                "guest_detected": True,
-                "needs_attention": False,
-                "attention_reason": None,
-                "gate_blocked": False,
-                "gate_kind": "none",
-                "reason": "session_expired_or_logged_out",
-                "balance_minor": None,
-                "balance_eur": None,
-                "balance_display": None,
-                "auth_markers": [],
-                "guest_markers": guest_markers,
-            }
-        header_present = len(driver.query_all(NIKE_HEADER_CONTAINER)) > 0
-        if header_present:
-            for sel in NIKE_POSITIVE_AUTH_SELECTORS:
-                if _any_visible(driver, sel):
-                    auth_markers.append(sel)
-        if header_present and auth_markers:
-            b_minor, b_eur, b_disp = _extract_balance(driver, NIKE_BALANCE_SELECTORS)
-            return {
-                "bookmaker": bookmaker,
-                "observed_at": observed_at,
-                "checked_at": observed_at,
-                "status": "logged_in",
-                "logged_in": True,
-                "guest_detected": False,
-                "needs_attention": False,
-                "attention_reason": None,
-                "gate_blocked": False,
-                "gate_kind": "none",
-                "reason": "authenticated",
-                "balance_minor": b_minor,
-                "balance_eur": b_eur,
-                "balance_display": b_disp,
-                "auth_markers": auth_markers,
-                "guest_markers": [],
-            }
+        headers = [el for el in driver.query_all(NIKE_HEADER_CONTAINER) if el.is_visible()]
+        if len(headers) != 1:
+            return attention("ambiguous_header")
+        guest_markers.extend(sel for sel in NIKE_VISIBLE_GUEST_SELECTORS if _any_visible(driver, sel))
+        auth_markers.extend(sel for sel in NIKE_POSITIVE_AUTH_SELECTORS if _any_visible(driver, sel))
+        balances = NIKE_BALANCE_SELECTORS
 
+    if guest_markers and auth_markers:
+        return attention("conflicting_session")
+    if not guest_markers and not auth_markers:
+        return attention("probe_inconclusive")
+    logged_in = bool(auth_markers)
+    minor, eur, display = _extract_balance(driver, balances) if logged_in else (None, None, None)
     return {
-        "bookmaker": bookmaker,
-        "observed_at": observed_at,
-        "checked_at": observed_at,
-        "status": "needs_attention",
-        "logged_in": False,
-        "guest_detected": False,
-        "needs_attention": True,
-        "attention_reason": "probe_inconclusive",
-        "gate_blocked": False,
-        "gate_kind": "none",
-        "reason": "probe_inconclusive",
-        "balance_minor": None,
-        "balance_eur": None,
-        "balance_display": None,
-        "auth_markers": [],
-        "guest_markers": [],
+        "bookmaker": bookmaker, "observed_at": observed_at, "checked_at": observed_at,
+        "status": "logged_in" if logged_in else "logged_out", "logged_in": logged_in,
+        "guest_detected": not logged_in, "needs_attention": False, "attention_reason": None,
+        "gate_blocked": False, "gate_kind": "none",
+        "reason": "authenticated" if logged_in else "session_expired_or_logged_out",
+        "balance_minor": minor, "balance_eur": eur, "balance_display": display,
+        "auth_markers": auth_markers, "guest_markers": guest_markers,
     }
 
 
@@ -858,6 +630,20 @@ def wait_for_header_hydration(driver: Any, bookmaker: str, *, max_wait_sec: floa
         driver.wait_ms(200)
 
 
+def _initial_session(driver: Any, bookmaker: str, url: str, timeout_ms: int,
+                     settle_sec: float, tab_count: int) -> dict[str, Any]:
+    origin = _session_origin(bookmaker, url)
+    if not origin or tab_count != 1:
+        return inspect_session_dom(driver, bookmaker, {"status": None})
+    nav = driver.goto(url, timeout_ms=timeout_ms)
+    meta = nav.to_response_meta() if hasattr(nav, "to_response_meta") else dict(nav or {})
+    if _origin(meta.get("url") or "") != origin:
+        meta["error_text"] = "unexpected_origin"
+    if meta.get("status") == 200 and not meta.get("error_text"):
+        wait_for_header_hydration(driver, bookmaker, max_wait_sec=settle_sec)
+    return inspect_session_dom(driver, bookmaker, meta)
+
+
 def run_session_keepalive(
     driver: Any,
     bookmaker: str,
@@ -871,10 +657,7 @@ def run_session_keepalive(
     if bookmaker not in PILOT_BOOKMAKERS_SET:
         raise ValueError(f"Unsupported pilot bookmaker: {bookmaker!r}")
     url = target_url or DEFAULT_BOOKMAKER_SESSION_URLS[bookmaker]
-    nav = driver.goto(url, timeout_ms=timeout_ms)
-    nav_meta = nav.to_response_meta() if hasattr(nav, "to_response_meta") else (dict(nav) if isinstance(nav, Mapping) else {})
-    wait_for_header_hydration(driver, bookmaker, max_wait_sec=settle_sec)
-    snap = inspect_session_dom(driver, bookmaker, nav_meta)
+    snap = _initial_session(driver, bookmaker, url, timeout_ms, settle_sec, tab_count)
     return {
         "schema": KEEPALIVE_SCHEMA_VERSION,
         "ok": True,
@@ -898,60 +681,60 @@ def run_session_keepalive(
     }
 
 
-def _click_first_visible(driver: Any, selectors: tuple[str, ...]) -> bool:
-    for sel in selectors:
-        for el in driver.query_all(sel)[:4]:
+def _guarded_click(driver: Any, bookmaker: str, origin: str, *, submit: bool) -> str | None:
+    """Refuse before press on any ambiguity. A dispatch error is never retryable."""
+    triggers = FORTUNA_LOGIN_TRIGGER_SELECTORS if bookmaker == "FortunaSK" else NIKE_LOGIN_TRIGGER_SELECTORS
+    cfg = {"origin": origin, "trigger": None if submit else ",".join(triggers),
+           "forbidden": _FORBIDDEN_SUBMIT_WORDS}
+    handle = None
+    pressed = False
+
+    def point() -> dict[str, int] | None:
+        reply = driver._send("Runtime.callFunctionOn", {
+            "objectId": handle, "functionDeclaration": "function(){return this()}",
+            "returnByValue": True,
+        })
+        if "exceptionDetails" in reply:
+            return None
+        xy = reply["result"]["value"]
+        if (isinstance(xy, dict) and xy.keys() == {"x", "y"}
+                and all(type(v) is int and v >= 0 for v in xy.values())):
+            return xy
+        return None
+
+    try:
+        reply = driver._send("Runtime.evaluate", {
+            "expression": f"({_GUARDED_TARGET_JS})({json.dumps(cfg)})",
+            "returnByValue": False,
+        })
+        result = reply["result"]
+        if "exceptionDetails" in reply or result.get("type") != "function":
+            return "unverified_login_target"
+        handle = result.get("objectId")
+        if not isinstance(handle, str) or not handle:
+            return "invalid_runtime"
+        xy = point()
+        if not xy:
+            return "blocked_login_target"
+        driver._send("Input.dispatchMouseEvent", {"type": "mouseMoved", **xy})
+        state = inspect_session_dom(driver, bookmaker)
+        if not state["guest_detected"]:
+            return state["attention_reason"] or "session_changed"
+        if point() != xy:
+            return "login_target_changed"
+        pressed = True
+        for event in ("mousePressed", "mouseReleased"):
+            driver._send("Input.dispatchMouseEvent", {"type": event, **xy, "button": "left", "clickCount": 1})
+        return None
+    except (BrowserDriverError, RuntimeError, OSError, KeyError, TypeError, ValueError, AttributeError):
+        return "dispatch_uncertain" if pressed else "invalid_runtime"
+    finally:
+        if handle:
             try:
-                if el.is_visible() and el.is_enabled():
-                    el.click(timeout_ms=5000)
-                    return True
-            except Exception:
-                continue
-    return False
-
-
-def _click_login_submit_once(driver: Any) -> bool:
-    """Click the safe visible login submit button inside the login form STRICTLY ONCE."""
-    custom_submit = getattr(driver, "click_login_submit", None)
-    if callable(custom_submit):
-        return bool(custom_submit())
-    import json
-
-    expr = f"({_LOCATE_SUBMIT_BTN_JS})({json.dumps(list(_FORBIDDEN_SUBMIT_WORDS))})"
-    loc = _eval_runtime_json(driver, expr)
-    if loc.get("found") is True and isinstance(loc.get("x"), (int, float)) and isinstance(loc.get("y"), (int, float)):
-        _dispatch_mouse_click_xy(driver, int(loc["x"]), int(loc["y"]))
-        return True
-    # Fallback for mock drivers without Runtime.evaluate: find visible submit button via query_all
-    for sel in (
-        'button[data-atid*="login-submit" i]',
-        'button[data-test*="login-submit" i]',
-        'button[data-atid*="submit" i]',
-        'button[type="submit"]',
-        'input[type="submit"]',
-    ):
-        for el in driver.query_all(sel)[:4]:
-            try:
-                if not (el.is_visible() and el.is_enabled()):
-                    continue
-                txt = (el.inner_text() or "").strip().lower()
-                if any(w in txt for w in _FORBIDDEN_SUBMIT_WORDS):
-                    continue
-                el.click(timeout_ms=5000)
-                return True
-            except Exception:
-                continue
-    return False
-
-
-def _focus_username_once(driver: Any) -> None:
-    """Optional single neutral user-gesture click on username field to commit Chromium autofill preview."""
-    loc = _eval_runtime_json(driver, _LOCATE_USERNAME_XY_JS)
-    if loc.get("found") is True and isinstance(loc.get("x"), (int, float)) and isinstance(loc.get("y"), (int, float)):
-        try:
-            _dispatch_mouse_click_xy(driver, int(loc["x"]), int(loc["y"]))
-        except Exception:
-            pass
+                driver._send("Runtime.releaseObject", {"objectId": handle})
+            except (BrowserDriverError, RuntimeError, OSError):
+                # Successful navigation destroys the execution context and the pinned object.
+                pass
 
 
 def _disable_network_capture_fail_closed(driver: Any) -> bool:
@@ -962,19 +745,12 @@ def _disable_network_capture_fail_closed(driver: Any) -> bool:
     ``Network.responseReceivedExtraInfo`` (containing ``Set-Cookie`` session tokens) over CDP
     into Python memory. Fails closed if ``Network.disable`` raises on a CDP driver.
     """
-    send_fn = getattr(driver, "_send", None)
-    if callable(send_fn):
-        try:
-            send_fn("Network.disable")
-        except Exception:
+    try:
+        if driver._send("Network.disable") != {}:
             return False
-    client = getattr(driver, "_client", None)
-    drain_fn = getattr(client, "drain_events", None)
-    if callable(drain_fn):
-        try:
-            drain_fn()
-        except Exception:
-            pass
+        driver._client.drain_events()
+    except (AttributeError, BrowserDriverError, RuntimeError, OSError):
+        return False
     return True
 
 
@@ -993,12 +769,7 @@ def run_autofill_relogin(
     if bookmaker not in PILOT_BOOKMAKERS_SET:
         raise ValueError(f"Unsupported pilot bookmaker: {bookmaker!r}")
     url = target_url or DEFAULT_BOOKMAKER_SESSION_URLS[bookmaker]
-    nav = driver.goto(url, timeout_ms=timeout_ms)
-    nav_meta = nav.to_response_meta() if hasattr(nav, "to_response_meta") else (dict(nav) if isinstance(nav, Mapping) else {})
-    wait_for_header_hydration(driver, bookmaker, max_wait_sec=settle_sec)
-
-    # 1. Inspect initial page before clicking anything.
-    initial = inspect_session_dom(driver, bookmaker, nav_meta)
+    initial = _initial_session(driver, bookmaker, url, timeout_ms, settle_sec, tab_count)
     if initial["logged_in"]:
         return {
             "schema": RELOGIN_SCHEMA_VERSION,
@@ -1061,29 +832,27 @@ def run_autofill_relogin(
         return _fail_closed("network_disable_failed", attempted=False)
 
     # 2. Reveal login form/modal (unless visible password form is already displayed on the page).
+    origin = _origin(url)
     if not _any_visible(driver, 'input[type="password"]', max_nodes=8):
-        trigger_sels = FORTUNA_LOGIN_TRIGGER_SELECTORS if bookmaker == "FortunaSK" else NIKE_LOGIN_TRIGGER_SELECTORS
-        if not _click_first_visible(driver, trigger_sels):
-            return _fail_closed("login_form_not_found", attempted=True)
+        refusal = _guarded_click(driver, bookmaker, origin, submit=False)
+        if refusal:
+            return _fail_closed(refusal, attempted=True)
         driver.wait_ms(350)
 
     # 3. Poll briefly for Chromium Password Manager autofill using ONLY boolean DOM checks.
     autofill_deadline = time.monotonic() + max(0.5, float(autofill_wait_sec))
-    af = AutofillState(has_form=False, user_filled=False, pass_filled=False)
-    focused_once = False
-    focus_trigger_at = time.monotonic() + min(1.2, max(0.25, float(autofill_wait_sec) * 0.3))
     while True:
         gate_kind, _ = detect_blocking_gate(driver)
         if gate_kind is not None:
             return _fail_closed(gate_kind, attempted=True)
-        af = check_autofill_booleans(driver)
-        if af.ready_to_submit:
+        if _origin(driver.url) != origin:
+            return _fail_closed("unexpected_origin", attempted=True)
+        try:
+            af = check_autofill_booleans(driver)
+        except ValueError:
+            return _fail_closed("invalid_runtime", attempted=True)
+        if not af.has_form or af.ready_to_submit or time.monotonic() >= autofill_deadline:
             break
-        if time.monotonic() >= autofill_deadline:
-            break
-        if af.has_form and not focused_once and time.monotonic() >= focus_trigger_at:
-            focused_once = True
-            _focus_username_once(driver)
         driver.wait_ms(250)
 
     # Re-check blocking gate immediately prior to submit.
@@ -1097,24 +866,27 @@ def run_autofill_relogin(
         return _fail_closed("autofill_empty", attempted=True)
 
     # 4. STRICTLY ONE submit click (ZERO retry loops!).
-    if not _click_login_submit_once(driver):
-        return _fail_closed("login_form_not_found", attempted=True)
+    refusal = _guarded_click(driver, bookmaker, origin, submit=True)
+    if refusal:
+        return _fail_closed(refusal, attempted=True, submit_clicks=int(refusal == "dispatch_uncertain"))
     submit_clicks = 1
 
     # 5. Wait boundedly for positive authenticated header OR immediate fail-closed on 2FA/CAPTCHA/WAF/error.
     post_deadline = time.monotonic() + max(1.0, float(post_submit_wait_sec))
     while True:
         driver.wait_ms(300)
-        gate_kind, _ = detect_blocking_gate(driver)
-        if gate_kind is not None:
-            return _fail_closed(gate_kind, attempted=True, submit_clicks=submit_clicks)
-
         post = inspect_session_dom(driver, bookmaker)
+        if post["needs_attention"]:
+            return _fail_closed(post["attention_reason"], attempted=True, submit_clicks=submit_clicks)
+        if _origin(driver.url) != origin:
+            return _fail_closed("unexpected_origin", attempted=True, submit_clicks=submit_clicks)
+        if _has_visible_login_error(driver):
+            return _fail_closed("login_failed", attempted=True, submit_clicks=submit_clicks)
         if post["logged_in"]:
             # Brief settle so Chromium commits Set-Cookie / storage before SIGINT flush.
             driver.wait_ms(500)
             final_check = inspect_session_dom(driver, bookmaker)
-            if final_check["logged_in"]:
+            if final_check["logged_in"] and _origin(driver.url) == origin and not _has_visible_login_error(driver):
                 return {
                     "schema": RELOGIN_SCHEMA_VERSION,
                     "ok": True,
@@ -1138,11 +910,8 @@ def run_autofill_relogin(
                     "currency": "EUR",
                     "tab_count": int(tab_count),
                 }
-            if final_check["gate_blocked"]:
-                return _fail_closed(final_check["gate_kind"], attempted=True, submit_clicks=submit_clicks)
-
-        if _has_visible_login_error(driver):
-            return _fail_closed("login_failed", attempted=True, submit_clicks=submit_clicks)
+            return _fail_closed(final_check["attention_reason"] or "session_changed",
+                                attempted=True, submit_clicks=submit_clicks)
 
         if time.monotonic() >= post_deadline:
             return _fail_closed("login_failed", attempted=True, submit_clicks=submit_clicks)
