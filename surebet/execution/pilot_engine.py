@@ -1766,10 +1766,13 @@ class PilotEngine:
         session_snapshot: SessionHealthResult | Mapping[str, Any],
         *,
         now_ts: float | None = None,
+        session_action_owner: str | None = None,
     ) -> dict[str, Any]:
         """Persist session snapshot; if live mode was armed and session dropped, latch HALT + alert."""
         now = self._now(now_ts)
-        sess, halted = self.store.update_session_state(bookmaker, session_snapshot, now_ts=now)
+        sess, halted = self.store.update_session_state(
+            bookmaker, session_snapshot, now_ts=now, session_action_owner=session_action_owner,
+        )
         if halted:
             cfg_now = self.store.get_config()
             anom = (

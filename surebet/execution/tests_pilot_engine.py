@@ -569,6 +569,39 @@ class TestSessionBookmakers(unittest.TestCase):
                                          (False, "vnc_login_active"))
             self.assertTrue(compute_desired_warm({mode: True, "sessions": {"Stake": {"status": "logged_out"}}})[0])
 
+    def test_engine_hands_warm_exclusion_to_vnc_without_exposing_owner(self) -> None:
+        with _tmp_root() as tmp:
+            engine, store, journal, _, _, _ = _setup_live_engine(tmp)
+            try:
+                for gate, expected in (("none", "login_in_progress"), ("cloudflare_waf", "needs_attention")):
+                    with self.subTest(gate=gate), store.session_action() as owner:
+                        self.assertTrue(isinstance(owner, str) and owner)
+                        busy = engine.get_status()
+                        self.assertIs(busy["session_action_active"], True)
+                        self.assertEqual(compute_desired_warm(busy), (False, "session_action_active"))
+                        self.assertFalse(busy["can_enable_live"])
+                        self.assertFalse(owner in json.dumps(busy))
+                        result = engine.update_session_state(
+                            "Tipos", {"status": expected, "login_active": True, "gate_kind": gate},
+                            session_action_owner=owner,
+                        )
+                        self.assertEqual(result["status"], expected)
+                        self.assertEqual(result["needs_attention"], gate != "none")
+                        self.assertTrue(result["login_active"])
+                        if gate != "none":
+                            self.assertEqual(result["attention_reason"], gate)
+                        self.assertFalse(owner in json.dumps(result))
+                        active = engine.get_status()
+                        self.assertIs(active["session_action_active"], False)
+                        self.assertEqual(active["vnc_active_bookmaker"], "Tipos")
+                        self.assertEqual(compute_desired_warm(active), (False, "vnc_login_active"))
+                        self.assertFalse(active["halted"])
+                    engine.update_session_state("Tipos", {"status": "logged_out", "login_active": False})
+                    self.assertEqual(compute_desired_warm(engine.get_status()), (True, "mode_live"))
+            finally:
+                store.close()
+                journal.close()
+
     def test_only_guest_evidence_means_logged_out_and_access_gates_win(self) -> None:
         with PilotStore(":memory:", clock=lambda: T0) as store:
             for raw, expected in (

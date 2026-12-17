@@ -2883,7 +2883,7 @@ def compute_desired_warm(status_or_cfg: Mapping[str, Any]) -> tuple[bool, str]:
     """Compute canonical ``(desired_warm, reason)`` from PilotStore status or config snapshot.
 
     Warm pool is desired ONLY when:
-    ``(dry_run or live_enabled) and not halted and in_active_hours and not vnc_active``.
+    ``(dry_run or live_enabled) and not halted and in_active_hours and not (session_action_active or vnc_active)``.
     """
     if not isinstance(status_or_cfg, Mapping):
         return False, "mode_off"
@@ -2898,6 +2898,8 @@ def compute_desired_warm(status_or_cfg: Mapping[str, Any]) -> tuple[bool, str]:
     ah = status_or_cfg.get("active_hours")
     if isinstance(ah, Mapping) and ah.get("enabled") is True and ah.get("in_window") is False:
         return False, "outside_active_hours"
+    if status_or_cfg.get("session_action_active") or cfg.get("session_action_active"):
+        return False, "session_action_active"
     if status_or_cfg.get("vnc_active_bookmaker") in SESSION_BOOKMAKERS:
         return False, "vnc_login_active"
     sessions = status_or_cfg.get("sessions")
