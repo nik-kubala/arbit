@@ -754,7 +754,8 @@ export class StakeCollector {
       this.stat.pages++;
       await this.d.upload({
         url: STAKE_ORIGIN + '/_api/v1/graphql', body: key + '|f',
-        data: {sport, path: category + '/' + tournament, light: false, native: true, rows: list.length, fx,
+        data: {sport, path: category + '/' + tournament, light: false, native: true, stake_list_version: 1,
+          rows: list.length, fx,
           tournament: this.meta(key),
           ...(gw ? {page: i, more: list.length >= PAGE, pass: token} : {})},
         started_at: started, captured_at: this.d.now(),
