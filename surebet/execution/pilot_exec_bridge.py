@@ -101,6 +101,7 @@ SKIP_REASON_LABELS_SK: dict[str, str] = {
     "master_env_disabled": "Živý režim je zamknutý v prostredí Inspectora (PHASE_B_LIVE_EXECUTION=0)",
     "pilot_halted": "Mikro-pilot je zastavený (HALT)",
     "pilot_mode_off": "Mikro-pilot je vypnutý (OFF)",
+    "outside_active_hours": "Mimo aktívnych hodín",
     "other": "Príležitosť nespĺňa podmienky mikro-pilota",
 }
 
@@ -122,6 +123,7 @@ def classify_skip_reason(blocks: Sequence[str], *, fallback: str = "") -> tuple[
         return code, SKIP_REASON_LABELS_SK.get(code, SKIP_REASON_LABELS_SK["other"])
 
     for exact in (
+        "outside_active_hours",
         "cpu_psi_guard",
         "mem_guard",
         "single_flight_busy",
@@ -1173,6 +1175,25 @@ class PilotArbDispatcher:
         parsed.sort(key=lambda item: item[0], reverse=True)
 
         run_mode = "LIVE" if mode == PilotMode.LIVE.value else "DRY_RUN"
+
+        # Active-hours gate at new-opportunity entry (before touching adapters/broker)
+        active_hours = st.get("active_hours")
+        if (
+            isinstance(active_hours, Mapping)
+            and active_hours.get("enabled") is True
+            and active_hours.get("in_window") is False
+        ):
+            if parsed:
+                win_lbl = str(active_hours.get("window_label") or "08:00 – 00:00")
+                self._record_skip_dedup(
+                    opp=parsed[0][1],
+                    mode=run_mode,
+                    blocks=("outside_active_hours",),
+                    detail=f"Mimo aktívnych hodín ({win_lbl} Europe/Bratislava)",
+                    now=now,
+                )
+            return None
+
         for _prio, opp in parsed:
             if self._require_match_urls:
                 missing_urls = [lg.bookmaker for lg in opp.legs if not _safe_https_url(lg.match_url)]
@@ -1198,7 +1219,10 @@ class PilotArbDispatcher:
                     )
                     return None
 
-            res = self._engine.execute_opportunity(opp, now_ts=now)
+            try:
+                res = self._engine.execute_opportunity(opp, now_ts=now, record_active_hours_skip=False)
+            except TypeError:
+                res = self._engine.execute_opportunity(opp, now_ts=now)
             if res.allowed:
                 self._last_attempt_finished_ts = self._clock()
                 log.info(
@@ -1218,7 +1242,10 @@ class PilotArbDispatcher:
                 detail=res.reason,
                 now=now,
             )
-            if any(b in ("cpu_psi_guard", "mem_guard", "single_flight_busy", "daily_cap_reached") for b in res.blocks):
+            if any(
+                b in ("cpu_psi_guard", "mem_guard", "single_flight_busy", "daily_cap_reached", "outside_active_hours")
+                for b in res.blocks
+            ):
                 return res
         return None
 

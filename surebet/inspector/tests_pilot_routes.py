@@ -2113,6 +2113,77 @@ class PilotRoutesTest(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_r23_active_hours_status_and_config_toggle(self) -> None:
+        with _tmp_dir() as td:
+            td_p = Path(td)
+            auth = td_p / "bt.auth"
+            _write_auth(auth)
+            t_day = 1797418800.0  # 2026-12-16 12:00:00 Europe/Bratislava
+            store = PilotStore(td_p / "pilot.sqlite3", env={}, clock=lambda: t_day)
+            routes = RouteRegistry()
+            register_pilot_routes(routes, store, ORIGIN, auth, clock=lambda: t_day)
+            try:
+                with _running_server(routes) as port:
+                    # 1) GET /api/pilot/status exposes active_hours_enabled=True + full active_hours object
+                    st_g, _, raw_g = _call(port, "GET", "/api/pilot/status", headers=GET_CREDS)
+                    self.assertEqual(st_g, 200)
+                    sd = json.loads(raw_g)
+                    self.assertTrue(sd["active_hours_enabled"])
+                    ah = sd["active_hours"]
+                    self.assertTrue(ah["enabled"])
+                    self.assertEqual(ah["timezone"], "Europe/Bratislava")
+                    self.assertEqual(ah["service_day"], "2026-12-16")
+                    self.assertEqual(ah["start_local"], "08:00")
+                    self.assertRegex(ah["cutoff_local"], r"^(?:23:[3-5][0-9]|00:[0-5][0-9]|01:[0-2][0-9]|01:30)$")
+                    self.assertIsInstance(ah["cutoff_at"], float)
+                    self.assertTrue(ah["in_window"])
+                    self.assertIsNone(ah["next_open_at"])
+                    self.assertEqual(ah["window_label"], f"08:00 – {ah['cutoff_local']}")
+                    self.assertNotIn("active_hours_seed", sd)
+                    self.assertNotIn("active_hours_seed", ah)
+
+                    # 2) POST /api/pilot/config toggles active_hours_enabled OFF while OFF
+                    st_off, _, raw_off = _call(
+                        port,
+                        "POST",
+                        "/api/pilot/config",
+                        body={"active_hours_enabled": False},
+                        headers=POST_CREDS,
+                    )
+                    self.assertEqual(st_off, 200)
+                    d_off = json.loads(raw_off)["status"]
+                    self.assertFalse(d_off["active_hours_enabled"])
+                    self.assertFalse(d_off["active_hours"]["enabled"])
+
+                    # 3) Non-bool active_hours_enabled rejected with 400 invalid_field
+                    for bad in ("false", 0, 1, None):
+                        st_bad, _, raw_bad = _call(
+                            port,
+                            "POST",
+                            "/api/pilot/config",
+                            body={"active_hours_enabled": bad},
+                            headers=POST_CREDS,
+                        )
+                        self.assertEqual((st_bad, json.loads(raw_bad)["error"]), (400, "invalid_field"))
+
+                    # 4) Toggle active_hours_enabled back ON even while HALTED
+                    st_es, _, _ = _call(port, "POST", "/api/pilot/emergency-stop", body={}, headers=POST_CREDS)
+                    self.assertEqual(st_es, 200)
+                    st_on, _, raw_on = _call(
+                        port,
+                        "POST",
+                        "/api/pilot/config",
+                        body={"active_hours_enabled": True},
+                        headers=POST_CREDS,
+                    )
+                    self.assertEqual(st_on, 200)
+                    d_on = json.loads(raw_on)["status"]
+                    self.assertTrue(d_on["halted"])
+                    self.assertTrue(d_on["active_hours_enabled"])
+                    self.assertTrue(d_on["active_hours"]["enabled"])
+            finally:
+                store.close()
+
 
 def run() -> None:
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(PilotRoutesTest)

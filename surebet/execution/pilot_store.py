@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import secrets
 import sqlite3
 import stat
 import threading
@@ -27,6 +28,7 @@ from typing import Any
 
 from .pilot_contracts import (
     CRITICAL_HALT_ANOMALIES,
+    PILOT_ACTIVE_HOURS_SKIP_REASON,
     PILOT_BOOKMAKERS,
     PILOT_DEFAULT_KEEPALIVE_INTERVAL_SEC,
     PILOT_HARD_DAILY_LIMIT,
@@ -52,8 +54,11 @@ from .pilot_contracts import (
     PilotUnavailableError,
     PilotValidationError,
     SessionHealthResult,
+    active_hours_window_for_service_day,
+    compute_active_hours_offset,
     is_pilot_env_live_allowed,
     parse_timestamp_float,
+    pilot_service_day,
     require_finite_ts,
     sanitize_pilot_payload,
     sanitize_pilot_text,
@@ -76,11 +81,24 @@ _ALLOWED_CONFIG_FIELDS: frozenset[str] = frozenset(
         "auto_keepalive_enabled",
         "auto_relogin_enabled",
         "keepalive_interval_sec",
+        "active_hours_enabled",
     }
 )
 _CONFIG_MODES: frozenset[str] = frozenset({PilotMode.OFF.value, PilotMode.DRY_RUN.value, PilotMode.LIVE.value})
 _SECRET_FORBIDDEN_FIELDS: frozenset[str] = frozenset(
-    {"password", "passwd", "token", "cookie", "cookies", "secret", "auth", "authorization", "api_key", "proxy_password"}
+    {
+        "password",
+        "passwd",
+        "token",
+        "cookie",
+        "cookies",
+        "secret",
+        "auth",
+        "authorization",
+        "api_key",
+        "proxy_password",
+        "active_hours_seed",
+    }
 )
 
 _PILOT_DDL: tuple[str, ...] = (
@@ -100,7 +118,17 @@ _PILOT_DDL: tuple[str, ...] = (
         auto_keepalive_enabled INTEGER NOT NULL DEFAULT 1 CHECK (auto_keepalive_enabled IN (0, 1)),
         auto_relogin_enabled INTEGER NOT NULL DEFAULT 0 CHECK (auto_relogin_enabled IN (0, 1)),
         keepalive_interval_sec INTEGER NOT NULL DEFAULT 1200 CHECK (keepalive_interval_sec BETWEEN 300 AND 3600),
+        active_hours_enabled INTEGER NOT NULL DEFAULT 1 CHECK (active_hours_enabled IN (0, 1)),
+        active_hours_seed TEXT NOT NULL DEFAULT '',
         updated_at REAL NOT NULL
+    ) STRICT""",
+    """CREATE TABLE IF NOT EXISTS pilot_active_hours_schedule (
+        service_day TEXT PRIMARY KEY CHECK (length(service_day) = 10),
+        start_local TEXT NOT NULL,
+        cutoff_local TEXT NOT NULL,
+        cutoff_offset_min INTEGER NOT NULL CHECK (cutoff_offset_min BETWEEN 0 AND 120),
+        cutoff_ts REAL NOT NULL,
+        created_at REAL NOT NULL
     ) STRICT""",
     """CREATE TABLE IF NOT EXISTS pilot_sessions (
         bookmaker TEXT PRIMARY KEY CHECK (bookmaker IN ('FortunaSK', 'NikeSK')),
@@ -213,6 +241,7 @@ class PilotConfigState:
     auto_keepalive_enabled: bool = True
     auto_relogin_enabled: bool = False
     keepalive_interval_sec: int = PILOT_DEFAULT_KEEPALIVE_INTERVAL_SEC
+    active_hours_enabled: bool = True
 
 
 def _ensure_private_path(db_path: Path) -> None:
@@ -323,6 +352,8 @@ class PilotStore:
                     ("auto_keepalive_enabled", "INTEGER NOT NULL DEFAULT 1"),
                     ("auto_relogin_enabled", "INTEGER NOT NULL DEFAULT 0"),
                     ("keepalive_interval_sec", f"INTEGER NOT NULL DEFAULT {PILOT_DEFAULT_KEEPALIVE_INTERVAL_SEC}"),
+                    ("active_hours_enabled", "INTEGER NOT NULL DEFAULT 1"),
+                    ("active_hours_seed", "TEXT NOT NULL DEFAULT ''"),
                 ):
                     if col_name not in cfg_cols:
                         self._conn.execute(f"ALTER TABLE pilot_config ADD COLUMN {col_name} {col_ddl}")
@@ -352,22 +383,38 @@ class PilotStore:
 
                 cfg_row = self._conn.execute("SELECT * FROM pilot_config WHERE id = 1").fetchone()
                 if cfg_row is None:
+                    ah_seed = secrets.token_hex(16)
                     self._conn.execute(
                         "INSERT INTO pilot_config("
                         "id, live_enabled, dry_run, allow_unverified_pilot, max_stake_eur, daily_limit, "
                         "halted, halted_code, halted_reason, halted_at, halted_attempt_id, active_attempt_id, "
-                        "auto_keepalive_enabled, auto_relogin_enabled, keepalive_interval_sec, updated_at"
-                        ") VALUES (1, 0, 0, 0, ?, ?, 0, NULL, NULL, NULL, NULL, NULL, 1, 0, ?, ?)",
-                        (PILOT_HARD_MAX_STAKE_EUR, PILOT_HARD_DAILY_LIMIT, PILOT_DEFAULT_KEEPALIVE_INTERVAL_SEC, now),
+                        "auto_keepalive_enabled, auto_relogin_enabled, keepalive_interval_sec, "
+                        "active_hours_enabled, active_hours_seed, updated_at"
+                        ") VALUES (1, 0, 0, 0, ?, ?, 0, NULL, NULL, NULL, NULL, NULL, 1, 0, ?, 1, ?, ?)",
+                        (
+                            PILOT_HARD_MAX_STAKE_EUR,
+                            PILOT_HARD_DAILY_LIMIT,
+                            PILOT_DEFAULT_KEEPALIVE_INTERVAL_SEC,
+                            ah_seed,
+                            now,
+                        ),
                     )
                     self._append_event_tx("store_initialized", now, {"max_stake_eur": PILOT_HARD_MAX_STAKE_EUR})
-                elif reset_live_on_boot and int(cfg_row["live_enabled"]) != 0:
-                    # R21 Lock #4: ALWAYS force live_enabled=False on fresh boot/init!
-                    self._conn.execute(
-                        "UPDATE pilot_config SET live_enabled = 0, updated_at = ? WHERE id = 1",
-                        (now,),
-                    )
-                    self._append_event_tx("boot_live_reset", now, {"previous_live_enabled": True})
+                else:
+                    if not str(cfg_row["active_hours_seed"] or "").strip():
+                        self._conn.execute(
+                            "UPDATE pilot_config SET active_hours_seed = ? WHERE id = 1",
+                            (secrets.token_hex(16),),
+                        )
+                    if reset_live_on_boot and int(cfg_row["live_enabled"]) != 0:
+                        # R21 Lock #4: ALWAYS force live_enabled=False on fresh boot/init!
+                        self._conn.execute(
+                            "UPDATE pilot_config SET live_enabled = 0, updated_at = ? WHERE id = 1",
+                            (now,),
+                        )
+                        self._append_event_tx("boot_live_reset", now, {"previous_live_enabled": True})
+
+                self._ensure_active_hours_schedule_tx(now)
 
                 for bm in PILOT_BOOKMAKERS:
                     existing = self._conn.execute(
@@ -437,7 +484,100 @@ class PilotStore:
             auto_keepalive_enabled=bool(row["auto_keepalive_enabled"]),
             auto_relogin_enabled=bool(row["auto_relogin_enabled"]),
             keepalive_interval_sec=int(row["keepalive_interval_sec"]),
+            active_hours_enabled=bool(row["active_hours_enabled"]),
         )
+
+    def _ensure_active_hours_schedule_tx(self, now_ts: float) -> sqlite3.Row:
+        """Read or durably create the persisted active-hours window row for ``now_ts``'s service day."""
+        sd = pilot_service_day(now_ts).isoformat()
+        row = self._conn.execute(
+            "SELECT service_day, start_local, cutoff_local, cutoff_offset_min, cutoff_ts, created_at "
+            "FROM pilot_active_hours_schedule WHERE service_day = ?",
+            (sd,),
+        ).fetchone()
+        if row is not None:
+            return row
+
+        opened_tx = False
+        if not self._conn.in_transaction:
+            self._conn.execute("BEGIN IMMEDIATE")
+            opened_tx = True
+        try:
+            row = self._conn.execute(
+                "SELECT service_day, start_local, cutoff_local, cutoff_offset_min, cutoff_ts, created_at "
+                "FROM pilot_active_hours_schedule WHERE service_day = ?",
+                (sd,),
+            ).fetchone()
+            if row is None:
+                seed_row = self._conn.execute(
+                    "SELECT active_hours_seed FROM pilot_config WHERE id = 1"
+                ).fetchone()
+                seed = str(seed_row["active_hours_seed"] or "").strip() if seed_row is not None else ""
+                if not seed:
+                    seed = secrets.token_hex(16)
+                    self._conn.execute(
+                        "UPDATE pilot_config SET active_hours_seed = ? WHERE id = 1",
+                        (seed,),
+                    )
+                offset_min = compute_active_hours_offset(seed, sd)
+                win = active_hours_window_for_service_day(sd, offset_min)
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO pilot_active_hours_schedule("
+                    "service_day, start_local, cutoff_local, cutoff_offset_min, cutoff_ts, created_at"
+                    ") VALUES (?, ?, ?, ?, ?, ?)",
+                    (
+                        win["service_day"],
+                        win["start_local"],
+                        win["cutoff_local"],
+                        win["cutoff_offset_min"],
+                        win["cutoff_ts"],
+                        float(now_ts),
+                    ),
+                )
+                row = self._conn.execute(
+                    "SELECT service_day, start_local, cutoff_local, cutoff_offset_min, cutoff_ts, created_at "
+                    "FROM pilot_active_hours_schedule WHERE service_day = ?",
+                    (sd,),
+                ).fetchone()
+            if opened_tx:
+                self._conn.execute("COMMIT")
+        except BaseException:
+            if opened_tx and self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+            raise
+        if row is None:
+            raise PilotUnavailableError("unavailable", f"Failed to persist active-hours schedule for {sd}")
+        return row
+
+    def _active_hours_state_tx(self, cfg: PilotConfigState, now_ts: float) -> dict[str, Any]:
+        row = self._ensure_active_hours_schedule_tx(now_ts)
+        sd = str(row["service_day"])
+        start_local = str(row["start_local"])
+        cutoff_local = str(row["cutoff_local"])
+        cutoff_offset_min = int(row["cutoff_offset_min"])
+        cutoff_ts = float(row["cutoff_ts"])
+        win = active_hours_window_for_service_day(sd, cutoff_offset_min)
+        start_ts = float(win["start_ts"])
+        next_open_ts = float(win["next_open_ts"])
+        in_window = bool(start_ts <= now_ts < cutoff_ts)
+        return {
+            "enabled": bool(cfg.active_hours_enabled),
+            "timezone": PILOT_TIMEZONE,
+            "service_day": sd,
+            "start_local": start_local,
+            "cutoff_local": cutoff_local,
+            "cutoff_at": cutoff_ts,
+            "in_window": in_window,
+            "next_open_at": None if in_window else next_open_ts,
+            "window_label": f"{start_local} – {cutoff_local}",
+        }
+
+    def get_active_hours_state(self, *, now_ts: float | None = None) -> dict[str, Any]:
+        """Return the current persisted Europe/Bratislava owner availability window state."""
+        with self._lock:
+            now = self._now(now_ts)
+            cfg = self._read_config_tx()
+            return self._active_hours_state_tx(cfg, now)
 
     def get_config(self) -> PilotConfigState:
         with self._lock:
@@ -588,6 +728,7 @@ class PilotStore:
                 recent_audit_count = int(self._conn.execute("SELECT COUNT(*) FROM pilot_attempts").fetchone()[0])
 
             recent_skips = self._read_recent_skips_tx(limit=10)
+            active_hours = self._active_hours_state_tx(cfg, now)
             return {
                 "schema": PILOT_STATUS_SCHEMA,
                 "now": now,
@@ -602,6 +743,8 @@ class PilotStore:
                 "keepalive_interval_sec": cfg.keepalive_interval_sec,
                 "keepalive_stagger_sec": PILOT_KEEPALIVE_STAGGER_SEC,
                 "relogin_cooldown_sec": PILOT_RELOGIN_COOLDOWN_SEC,
+                "active_hours_enabled": cfg.active_hours_enabled,
+                "active_hours": active_hours,
                 "halted": cfg.halted,
                 "halted_code": cfg.halted_code,
                 "halted_reason": cfg.halted_reason,
@@ -683,6 +826,7 @@ class PilotStore:
             "acknowledge_halt",
             "auto_keepalive_enabled",
             "auto_relogin_enabled",
+            "active_hours_enabled",
         ):
             if bfield in patch and type(patch[bfield]) is not bool:
                 raise PilotValidationError(
@@ -697,6 +841,7 @@ class PilotStore:
         req_ack: bool | None = patch.get("acknowledge_halt")
         req_keepalive: bool | None = patch.get("auto_keepalive_enabled")
         req_relogin: bool | None = patch.get("auto_relogin_enabled")
+        req_active_hours: bool | None = patch.get("active_hours_enabled")
         req_ack_reason: str | None = None
 
         req_ka_interval: int | None = None
@@ -791,6 +936,7 @@ class PilotStore:
                 new_keepalive = cfg.auto_keepalive_enabled if req_keepalive is None else req_keepalive
                 new_relogin = cfg.auto_relogin_enabled if req_relogin is None else req_relogin
                 new_ka_interval = cfg.keepalive_interval_sec if req_ka_interval is None else req_ka_interval
+                new_active_hours = cfg.active_hours_enabled if req_active_hours is None else req_active_hours
 
                 if req_ack is True:
                     new_halted = False
@@ -874,7 +1020,7 @@ class PilotStore:
                     "live_enabled = ?, dry_run = ?, allow_unverified_pilot = ?, max_stake_eur = ?, "
                     "halted = ?, halted_code = ?, halted_reason = ?, halted_at = ?, halted_attempt_id = ?, "
                     "auto_keepalive_enabled = ?, auto_relogin_enabled = ?, keepalive_interval_sec = ?, "
-                    "updated_at = ? WHERE id = 1",
+                    "active_hours_enabled = ?, updated_at = ? WHERE id = 1",
                     (
                         int(new_live),
                         int(new_dry),
@@ -888,6 +1034,7 @@ class PilotStore:
                         int(new_keepalive),
                         int(new_relogin),
                         new_ka_interval,
+                        int(new_active_hours),
                         now,
                     ),
                 )
@@ -903,6 +1050,7 @@ class PilotStore:
                         "auto_keepalive_enabled": new_keepalive,
                         "auto_relogin_enabled": new_relogin,
                         "keepalive_interval_sec": new_ka_interval,
+                        "active_hours_enabled": new_active_hours,
                         "acknowledge_halt": bool(req_ack),
                         "acknowledge_reason": req_ack_reason,
                     },
@@ -1435,6 +1583,7 @@ class PilotStore:
         unverified_pilot_override: bool,
         audit_dir: str | None = None,
         require_mode_armed: bool = False,
+        enforce_active_hours: bool = False,
     ) -> None:
         """Atomically acquire single-attempt lock and enforce DST-safe 3/day cap for LIVE mode."""
         if mode not in ("LIVE", "DRY_RUN"):
@@ -1454,6 +1603,15 @@ class PilotStore:
                         f"Another pilot attempt is already active: {cfg.active_attempt_id}",
                         extra={"active_attempt_id": cfg.active_attempt_id},
                     )
+                if enforce_active_hours and cfg.active_hours_enabled:
+                    ah = self._active_hours_state_tx(cfg, ts)
+                    if not ah["in_window"]:
+                        raise PilotPreconditionError(
+                            PILOT_ACTIVE_HOURS_SKIP_REASON,
+                            f"Mimo aktívnych hodín ({ah['window_label']} {PILOT_TIMEZONE})",
+                            reasons=[PILOT_ACTIVE_HOURS_SKIP_REASON],
+                            extra={"active_hours": ah},
+                        )
                 if mode == "LIVE":
                     if require_mode_armed and not cfg.live_enabled:
                         raise PilotConflictError("pilot_not_live", "Pilot live mode is not enabled")

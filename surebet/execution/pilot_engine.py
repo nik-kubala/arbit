@@ -69,12 +69,15 @@ from .pilot_contracts import (
     CRITICAL_HALT_ANOMALIES,
     NullPilotLedgerBridge,
     NullPilotTelegramNotifier,
+    PILOT_ACTIVE_HOURS_SKIP_LABEL_SK,
+    PILOT_ACTIVE_HOURS_SKIP_REASON,
     PILOT_BOOKMAKERS,
     PILOT_HARD_DAILY_LIMIT,
     PILOT_HARD_MAX_STAKE_EUR,
     PILOT_LEG1_BOOKMAKER,
     PILOT_LEG2_BOOKMAKER,
     PILOT_MIN_STAKE_EUR,
+    PILOT_TIMEZONE,
     PilotAdapterAnomalyError,
     PilotAnomalyCode,
     PilotAttemptResult,
@@ -1106,10 +1109,19 @@ class PilotGate:
         allow_unverified_pilot: bool,
         max_stake_eur: int,
         now_ts: float,
+        active_hours_allowed: bool | None = None,
     ) -> PilotGateDecision:
         now = require_finite_ts(now_ts, "now_ts")
         if isinstance(max_stake_eur, bool) or not isinstance(max_stake_eur, int):
             raise TypeError("max_stake_eur must be a strict int")
+        if active_hours_allowed is False:
+            return PilotGateDecision(
+                allowed=False,
+                blocks=(PILOT_ACTIVE_HOURS_SKIP_REASON,),
+                warnings=(),
+                unverified_pilot_override=False,
+                unverified_override_reasons=(),
+            )
         blocks: list[str] = []
         warnings: list[str] = []
         override_reasons: list[str] = []
@@ -2021,10 +2033,36 @@ class PilotEngine:
         opportunity: PilotOpportunity,
         *,
         now_ts: float | None = None,
+        record_active_hours_skip: bool = True,
     ) -> PilotAttemptResult:
         """Evaluate and execute one candidate opportunity in current pilot mode (DRY_RUN or LIVE)."""
         now = self._now(now_ts)
         match_name = opportunity.resolved_match_name()
+
+        def _extract_roi_pct() -> float | None:
+            raw_roi = opportunity.extra.get("profit") if isinstance(opportunity.extra, Mapping) else None
+            if isinstance(raw_roi, (int, float)) and not isinstance(raw_roi, bool) and math.isfinite(float(raw_roi)):
+                return float(raw_roi)
+            return None
+
+        def _record_outside_hours_skip(mode_str: str, detail_str: str) -> None:
+            if not record_active_hours_skip:
+                return
+            try:
+                self.store.record_skip(
+                    opportunity_key=opportunity.opportunity_id,
+                    match_name=match_name,
+                    sport=opportunity.sport,
+                    market=opportunity.market,
+                    roi_pct=_extract_roi_pct(),
+                    mode=mode_str,
+                    reason_code=PILOT_ACTIVE_HOURS_SKIP_REASON,
+                    reason_label_sk=PILOT_ACTIVE_HOURS_SKIP_LABEL_SK,
+                    detail=detail_str,
+                    skipped_at=now,
+                )
+            except Exception:
+                pass
 
         # 0. Master kill-switch check
         ks_tripped, ks_reason = self.kill_switch.is_engaged(env=self._env)
@@ -2068,6 +2106,29 @@ class PilotEngine:
 
         is_dry_run = mode_enum == PilotMode.DRY_RUN
         run_mode = "DRY_RUN" if is_dry_run else "LIVE"
+
+        # 1.5. Owner availability active-hours check at new-opportunity entry ONLY
+        # (NEVER interrupts an already-started Leg 1 -> Leg 2 / storno flow).
+        active_hours = status_snap.get("active_hours")
+        if (
+            isinstance(active_hours, Mapping)
+            and active_hours.get("enabled") is True
+            and active_hours.get("in_window") is False
+        ):
+            win_lbl = str(active_hours.get("window_label") or "08:00 – 00:00")
+            ah_detail = f"Mimo aktívnych hodín ({win_lbl} {PILOT_TIMEZONE})"
+            _record_outside_hours_skip(run_mode, ah_detail)
+            return PilotAttemptResult(
+                attempt_id="",
+                execution_id="",
+                mode=run_mode,
+                status=PilotAttemptStatus.ABORTED,
+                execution_state=None,
+                allowed=False,
+                blocks=(PILOT_ACTIVE_HOURS_SKIP_REASON,),
+                halt_triggered=False,
+                reason=ah_detail,
+            )
 
         if not is_dry_run:
             # Double-verify master env lock & preconditions fail-closed
@@ -2228,8 +2289,11 @@ class PilotEngine:
                 unverified_pilot_override=gate.unverified_pilot_override,
                 audit_dir=planned_audit_dir,
                 require_mode_armed=True,
+                enforce_active_hours=True,
             )
         except (PilotConflictError, PilotPreconditionError) as exc:
+            if exc.code == PILOT_ACTIVE_HOURS_SKIP_REASON:
+                _record_outside_hours_skip(run_mode, exc.detail or exc.code)
             return PilotAttemptResult(
                 attempt_id=attempt_id,
                 execution_id=execution_id,
@@ -2238,6 +2302,7 @@ class PilotEngine:
                 execution_state=None,
                 allowed=False,
                 blocks=(exc.code,),
+                halt_triggered=False,
                 reason=exc.detail or exc.code,
                 audit_dir=None,
             )

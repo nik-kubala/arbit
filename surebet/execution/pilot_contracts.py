@@ -5,6 +5,7 @@ ZERO modifications to frozen Phase B modules, ZERO network I/O, ZERO float drift
 """
 from __future__ import annotations
 
+import hashlib
 import inspect
 import math
 import os
@@ -13,7 +14,7 @@ import secrets
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field, is_dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
 from fractions import Fraction
@@ -32,7 +33,7 @@ from .adapter import (
     coerce_exact_odds,
 )
 from .journal import ExecutionState
-from .policy import EventIdentity
+from .policy import BRATISLAVA_TZ, EventIdentity
 from .readers.models import AccessGateKind
 from .state_machine import (
     BalanceDeltaObservation,
@@ -56,6 +57,14 @@ PILOT_HARD_MAX_STAKE_EUR: int = 15
 PILOT_HARD_MAX_STAKE_CENTS: int = PILOT_HARD_MAX_STAKE_EUR * 100
 PILOT_HARD_DAILY_LIMIT: int = 3
 PILOT_TIMEZONE: str = "Europe/Bratislava"
+
+PILOT_ACTIVE_HOURS_START_HOUR: int = 8
+PILOT_ACTIVE_HOURS_START_LOCAL: str = "08:00"
+PILOT_ACTIVE_HOURS_CUTOFF_BASE_HOUR: int = 23
+PILOT_ACTIVE_HOURS_CUTOFF_BASE_MINUTE: int = 30
+PILOT_ACTIVE_HOURS_CUTOFF_SPAN_MIN: int = 120  # [23:30 .. 01:30], peak at 00:00 (offset 60)
+PILOT_ACTIVE_HOURS_SKIP_REASON: str = "outside_active_hours"
+PILOT_ACTIVE_HOURS_SKIP_LABEL_SK: str = "Mimo aktívnych hodín"
 
 PILOT_DEFAULT_AUDIT_ROOT: Path = Path("/var/lib/surebet-phase-b/audit")
 PILOT_VNC_BIND: str = "127.0.0.1:5999"
@@ -2745,6 +2754,72 @@ class MockPilotAdapter:
         )
 
 
+def pilot_service_day(ts: float) -> date:
+    """Return the Europe/Bratislava service day (08:00 D .. 07:59:59.999 D+1) for ``ts``."""
+    t = require_finite_ts(ts, "ts")
+    dt = datetime.fromtimestamp(t, tz=BRATISLAVA_TZ)
+    if dt.hour < PILOT_ACTIVE_HOURS_START_HOUR:
+        return dt.date() - timedelta(days=1)
+    return dt.date()
+
+
+def compute_active_hours_offset(seed: str, service_day: str | date) -> int:
+    """Deterministically derive a centered triangular minute offset in [0, 120] (peak 60 == 00:00)."""
+    sd = service_day.isoformat() if isinstance(service_day, date) else str(service_day).strip()
+    if not sd:
+        raise ValueError("service_day must be non-empty")
+    digest = hashlib.sha256(f"{seed}:{sd}".encode("utf-8")).digest()
+    u1 = int.from_bytes(digest[0:8], "big") % 61
+    u2 = int.from_bytes(digest[8:16], "big") % 61
+    return u1 + u2
+
+
+def active_hours_window_for_service_day(
+    service_day: str | date,
+    cutoff_offset_min: int,
+) -> dict[str, Any]:
+    """Compute DST-unambiguous Europe/Bratislava start, cutoff, and next-open timestamps for a service day.
+
+    ``cutoff_offset_min`` in [0, 120] is minutes past 23:30 on ``service_day``:
+    - 0..29   -> 23:30..23:59 on ``service_day``
+    - 30..120 -> 00:00..01:30 on ``service_day + 1``
+    Both 08:00 and [23:30..01:30] avoid the 02:00..03:00 DST jump/fold completely.
+    """
+    if isinstance(cutoff_offset_min, bool) or not isinstance(cutoff_offset_min, int):
+        raise ValueError("cutoff_offset_min must be a strict int")
+    if not (0 <= cutoff_offset_min <= PILOT_ACTIVE_HOURS_CUTOFF_SPAN_MIN):
+        raise ValueError(
+            f"cutoff_offset_min must be in 0..{PILOT_ACTIVE_HOURS_CUTOFF_SPAN_MIN}, got {cutoff_offset_min}"
+        )
+    d = service_day if isinstance(service_day, date) else date.fromisoformat(str(service_day).strip())
+    next_d = d + timedelta(days=1)
+    start_dt = datetime(d.year, d.month, d.day, PILOT_ACTIVE_HOURS_START_HOUR, 0, tzinfo=BRATISLAVA_TZ)
+    if cutoff_offset_min < 30:
+        cutoff_hour = PILOT_ACTIVE_HOURS_CUTOFF_BASE_HOUR
+        cutoff_min = PILOT_ACTIVE_HOURS_CUTOFF_BASE_MINUTE + cutoff_offset_min
+        cutoff_dt = datetime(d.year, d.month, d.day, cutoff_hour, cutoff_min, tzinfo=BRATISLAVA_TZ)
+    else:
+        after_midnight = cutoff_offset_min - 30
+        cutoff_hour = after_midnight // 60
+        cutoff_min = after_midnight % 60
+        cutoff_dt = datetime(next_d.year, next_d.month, next_d.day, cutoff_hour, cutoff_min, tzinfo=BRATISLAVA_TZ)
+    next_open_dt = datetime(
+        next_d.year, next_d.month, next_d.day, PILOT_ACTIVE_HOURS_START_HOUR, 0, tzinfo=BRATISLAVA_TZ
+    )
+    start_local = PILOT_ACTIVE_HOURS_START_LOCAL
+    cutoff_local = f"{cutoff_hour:02d}:{cutoff_min:02d}"
+    return {
+        "service_day": d.isoformat(),
+        "start_local": start_local,
+        "start_ts": float(start_dt.timestamp()),
+        "cutoff_local": cutoff_local,
+        "cutoff_offset_min": cutoff_offset_min,
+        "cutoff_ts": float(cutoff_dt.timestamp()),
+        "next_open_ts": float(next_open_dt.timestamp()),
+        "window_label": f"{start_local} – {cutoff_local}",
+    }
+
+
 __all__ = [
     "AuditStepRecorder",
     "CRITICAL_HALT_ANOMALIES",
@@ -2752,6 +2827,13 @@ __all__ = [
     "MockPilotAdapter",
     "NullPilotLedgerBridge",
     "NullPilotTelegramNotifier",
+    "PILOT_ACTIVE_HOURS_CUTOFF_BASE_HOUR",
+    "PILOT_ACTIVE_HOURS_CUTOFF_BASE_MINUTE",
+    "PILOT_ACTIVE_HOURS_CUTOFF_SPAN_MIN",
+    "PILOT_ACTIVE_HOURS_SKIP_LABEL_SK",
+    "PILOT_ACTIVE_HOURS_SKIP_REASON",
+    "PILOT_ACTIVE_HOURS_START_HOUR",
+    "PILOT_ACTIVE_HOURS_START_LOCAL",
     "PILOT_AUDITS_LIST_SCHEMA",
     "PILOT_AUDIT_DETAIL_SCHEMA",
     "PILOT_BOOKMAKERS",
@@ -2805,12 +2887,15 @@ __all__ = [
     "PilotValidationError",
     "SessionHealthResult",
     "TINY_VALID_PNG",
+    "active_hours_window_for_service_day",
     "adapt_kwarg_adapter",
     "anomaly_from_access_gate",
+    "compute_active_hours_offset",
     "format_eur_cents_short",
     "format_eur_exact",
     "is_pilot_env_live_allowed",
     "parse_timestamp_float",
+    "pilot_service_day",
     "require_finite_ts",
     "require_strict_int",
     "safe_decimal_str",

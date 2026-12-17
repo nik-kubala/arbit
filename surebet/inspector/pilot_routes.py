@@ -42,6 +42,11 @@ from typing import Any, Callable, Mapping, Protocol, runtime_checkable
 from urllib.parse import parse_qsl, urlsplit
 from zoneinfo import ZoneInfo
 
+from ..execution.pilot_contracts import (
+    PILOT_ACTIVE_HOURS_START_LOCAL,
+    active_hours_window_for_service_day,
+    pilot_service_day,
+)
 from .bettracker_http import _KEY_RE, _load_hash, _parse_json_object
 from .server import validate_operator_origin
 
@@ -146,6 +151,7 @@ _CONFIG_ALLOWED_KEYS: frozenset[str] = frozenset(
         "auto_keepalive_enabled",
         "auto_relogin_enabled",
         "keepalive_interval_sec",
+        "active_hours_enabled",
     )
 )
 _IMMUTABLE_CAP_KEYS: frozenset[str] = frozenset(
@@ -178,6 +184,7 @@ _SECRET_KEY_EXACT: frozenset[str] = frozenset(
         "vnc_passwd",
         "rfbauth",
         "secret",
+        "active_hours_seed",
         "bearer",
         "authorization",
         "api_key",
@@ -970,6 +977,69 @@ def _sanitize_skip_entry(raw: Any) -> dict[str, Any] | None:
     }
 
 
+_HHMM_RE = re.compile(r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
+
+
+def _normalize_active_hours(
+    raw_ah: Any,
+    *,
+    enabled: bool,
+    now_val: float,
+) -> dict[str, Any]:
+    """Normalize ``active_hours`` status payload with DST-safe fallback."""
+    default_sd = pilot_service_day(now_val).isoformat()
+    default_win = active_hours_window_for_service_day(default_sd, 60)
+    src = raw_ah if isinstance(raw_ah, Mapping) else {}
+
+    sd_raw = src.get("service_day")
+    service_day = sd_raw.strip() if isinstance(sd_raw, str) and _DATE_RE.fullmatch(sd_raw.strip()) else default_sd
+
+    start_raw = src.get("start_local")
+    start_local = (
+        start_raw.strip()
+        if isinstance(start_raw, str) and _HHMM_RE.fullmatch(start_raw.strip())
+        else PILOT_ACTIVE_HOURS_START_LOCAL
+    )
+
+    cutoff_raw = src.get("cutoff_local")
+    cutoff_local = (
+        cutoff_raw.strip()
+        if isinstance(cutoff_raw, str) and _HHMM_RE.fullmatch(cutoff_raw.strip())
+        else default_win["cutoff_local"]
+    )
+
+    cutoff_at = _parse_timestamp(src.get("cutoff_at"))
+    if cutoff_at is None:
+        cutoff_at = float(default_win["cutoff_ts"])
+
+    raw_in_win = src.get("in_window")
+    if isinstance(raw_in_win, bool):
+        in_window = raw_in_win
+    else:
+        in_window = bool(float(default_win["start_ts"]) <= now_val < cutoff_at)
+
+    next_open_at = None if in_window else (_parse_timestamp(src.get("next_open_at")) or float(default_win["next_open_ts"]))
+
+    win_lbl_raw = src.get("window_label")
+    window_label = (
+        _redact_text(win_lbl_raw.strip())[:48]
+        if isinstance(win_lbl_raw, str) and win_lbl_raw.strip()
+        else f"{start_local} – {cutoff_local}"
+    )
+
+    return {
+        "enabled": bool(enabled),
+        "timezone": "Europe/Bratislava",
+        "service_day": service_day,
+        "start_local": start_local,
+        "cutoff_local": cutoff_local,
+        "cutoff_at": float(cutoff_at),
+        "in_window": in_window,
+        "next_open_at": None if next_open_at is None else float(next_open_at),
+        "window_label": window_label,
+    }
+
+
 def _normalize_status_response(
     raw: Mapping[str, Any],
     *,
@@ -1092,6 +1162,19 @@ def _normalize_status_response(
         else DEFAULT_RELOGIN_COOLDOWN_SEC
     )
 
+    raw_ah_enabled = raw.get("active_hours_enabled")
+    if isinstance(raw_ah_enabled, bool):
+        active_hours_enabled = raw_ah_enabled
+    elif isinstance(raw.get("active_hours"), Mapping) and isinstance(raw["active_hours"].get("enabled"), bool):
+        active_hours_enabled = bool(raw["active_hours"]["enabled"])
+    else:
+        active_hours_enabled = True
+    active_hours = _normalize_active_hours(
+        raw.get("active_hours"),
+        enabled=active_hours_enabled,
+        now_val=now_val,
+    )
+
     out = {
         "schema": "surebet.pilot.status.v1",
         "now": now_val,
@@ -1106,6 +1189,8 @@ def _normalize_status_response(
         "keepalive_interval_sec": keepalive_interval_sec,
         "keepalive_stagger_sec": keepalive_stagger_sec,
         "relogin_cooldown_sec": relogin_cooldown_sec,
+        "active_hours_enabled": active_hours_enabled,
+        "active_hours": active_hours,
         "halted": halted,
         "halted_code": (_enum_str(raw["halted_code"]).strip().upper() or None) if raw.get("halted_code") else None,
         "halted_reason": _redact_text(str(raw["halted_reason"]))[:256] if raw.get("halted_reason") else None,
@@ -1944,6 +2029,7 @@ def _validate_config_patch(payload: dict[str, Any]) -> dict[str, Any]:
         "acknowledge_halt",
         "auto_keepalive_enabled",
         "auto_relogin_enabled",
+        "active_hours_enabled",
     ):
         if bfield in payload:
             val = payload[bfield]

@@ -64,6 +64,9 @@ function makeStatusPayload({
   keepalive_interval_sec = 1200,
   keepalive_stagger_sec = 25,
   relogin_cooldown_sec = 1200,
+  active_hours_enabled = true,
+  active_hours = null,
+  last_skip = null,
   today_count = 1,
   daily_limit = 3,
   max_stake_eur = 15,
@@ -126,6 +129,9 @@ function makeStatusPayload({
     keepalive_interval_sec,
     keepalive_stagger_sec,
     relogin_cooldown_sec,
+    active_hours_enabled,
+    ...(active_hours !== null ? { active_hours } : {}),
+    ...(last_skip !== null ? { last_skip, recent_skips: [last_skip] } : {}),
     halted,
     halted_code: halted ? "CIRCUIT_BREAKER" : null,
     halted_reason,
@@ -1966,6 +1972,143 @@ describe("R22 Fix #2: Session keep-alive, Chrome autofill auto-relogin & manual 
     assert.equal(resolveSlowConfig, null);
 
     // Zero password inputs anywhere
+    assert.equal(root.findAll((e) => e.tagName === "INPUT" && e.attrs.type === "password").length, 0);
+    pilot.wipe();
+  }));
+});
+
+describe("R23: Owner Availability Active Hours UI & skip label", () => {
+  it("normalizes active_hours defaults, sleep window, and outside_active_hours Slovak label", () => {
+    const def = normalizePilotStatus({});
+    assert.equal(def.activeHoursEnabled, true);
+    assert.equal(def.activeHours.enabled, true);
+    assert.equal(def.activeHours.timezone, "Europe/Bratislava");
+    assert.equal(def.activeHours.startLocal, "08:00");
+
+    const sleeping = normalizePilotStatus({
+      active_hours_enabled: true,
+      active_hours: {
+        enabled: true,
+        timezone: "Europe/Bratislava",
+        service_day: "2026-12-16",
+        start_local: "08:00",
+        cutoff_local: "00:42",
+        cutoff_at: 1797464520,
+        in_window: false,
+        next_open_at: 1797490800,
+        window_label: "08:00 – 00:42",
+      },
+      last_skip: {
+        skipped_at: 1797464600,
+        match: "Slovan – Trnava",
+        reason_code: "outside_active_hours",
+        reason_label_sk: "outside_active_hours",
+      },
+    });
+    assert.equal(sleeping.activeHoursEnabled, true);
+    assert.equal(sleeping.activeHours.cutoffLocal, "00:42");
+    assert.equal(sleeping.activeHours.windowLabel, "08:00 – 00:42");
+    assert.equal(sleeping.activeHours.inWindow, false);
+    assert.equal(sleeping.lastSkip.reasonCode, "outside_active_hours");
+    assert.equal(sleeping.lastSkip.reasonLabelSk, "Mimo aktívnych hodín");
+  });
+
+  it("renders Aktívne hodiny toggle + window/sleep pills, toggles while HALTED, and preserves E-STOP guard", withDomAndBlobMocks(async (dom) => {
+    const calls = [];
+    let currentStatus = makeStatusPayload({
+      mode: "halted",
+      halted: true,
+      halted_reason: "Test halt",
+      active_hours_enabled: true,
+      active_hours: {
+        enabled: true,
+        timezone: "Europe/Bratislava",
+        service_day: "2026-12-16",
+        start_local: "08:00",
+        cutoff_local: "00:42",
+        cutoff_at: 1797464520,
+        in_window: false,
+        next_open_at: 1797490800,
+        window_label: "08:00 – 00:42",
+      },
+      last_skip: {
+        skipped_at: 1797464600,
+        match: "Slovan – Trnava",
+        roi_pct: 2.15,
+        mode: "LIVE",
+        reason_code: "outside_active_hours",
+        reason_label_sk: "Mimo aktívnych hodín",
+      },
+    });
+
+    const mockFetch = (url, init = {}) => {
+      const method = init.method || "GET";
+      const body = init.body ? JSON.parse(init.body) : null;
+      calls.push({ method, url, body });
+      if (url === "/api/pilot/status") {
+        return Promise.resolve(jsonResponse(200, currentStatus));
+      }
+      if (url === "/api/pilot/config" && method === "POST") {
+        const nextEnabled = typeof body.active_hours_enabled === "boolean"
+          ? body.active_hours_enabled
+          : currentStatus.active_hours_enabled;
+        currentStatus = {
+          ...currentStatus,
+          active_hours_enabled: nextEnabled,
+          active_hours: {
+            ...currentStatus.active_hours,
+            enabled: nextEnabled,
+          },
+        };
+        return Promise.resolve(jsonResponse(200, { ok: true, status: currentStatus }));
+      }
+      return Promise.resolve(jsonResponse(404, { error: "not_found" }));
+    };
+
+    const root = dom.document.createElement("section");
+    const pilot = createPilotController({
+      getAuthKey: () => VALID_KEY,
+      fetchFn: mockFetch,
+      onChange: () => {
+        const sec = pilot.renderSection();
+        if (sec) { root.childNodes = []; root.appendChild(sec); }
+      },
+    });
+    await pilot.load({ includeAudits: false });
+
+    const ahChk = root.find((e) => e.attrs.id === "p-pl-active-hours");
+    assert.ok(ahChk);
+    assert.equal(ahChk.checked, true);
+    // Toggle remains enabled even while HALTED!
+    assert.equal(ahChk.getAttribute("disabled"), null);
+    assert.match(root.textContent, /Aktívne hodiny \(08:00–~00:00\)/);
+    assert.match(root.textContent, /Aktívne dnes:\s*08:00 – 00:42/);
+    const sleepPill = root.find((e) => e.attrs["data-pilot-metric"] === "active-hours-sleep");
+    assert.ok(sleepPill);
+    assert.match(sleepPill.textContent, /Spánkový pokoj do 08:00/);
+    const lastSkip = root.find((e) => e.attrs["data-pilot-last-skip"] === "true");
+    assert.ok(lastSkip);
+    assert.equal(lastSkip.attrs["data-skip-reason"], "outside_active_hours");
+    assert.match(lastSkip.textContent, /Mimo aktívnych hodín/);
+
+    // Toggle OFF -> POST /api/pilot/config {active_hours_enabled: false}, sleep pill hides
+    ahChk.checked = false;
+    ahChk.dispatch("change");
+    await new Promise((r) => setTimeout(r, 15));
+    assert.deepEqual(calls.at(-1), { method: "POST", url: "/api/pilot/config", body: { active_hours_enabled: false } });
+    assert.equal(pilot.getStatus().activeHoursEnabled, false);
+    assert.equal(root.find((e) => e.attrs["data-pilot-metric"] === "active-hours-sleep"), null);
+    assert.match(root.textContent, /vypnuté · 24\/7/);
+
+    // Toggle back ON -> POST /api/pilot/config {active_hours_enabled: true}, sleep pill returns
+    const ahChk2 = root.find((e) => e.attrs.id === "p-pl-active-hours");
+    ahChk2.checked = true;
+    ahChk2.dispatch("change");
+    await new Promise((r) => setTimeout(r, 15));
+    assert.deepEqual(calls.at(-1), { method: "POST", url: "/api/pilot/config", body: { active_hours_enabled: true } });
+    assert.equal(pilot.getStatus().activeHoursEnabled, true);
+    assert.ok(root.find((e) => e.attrs["data-pilot-metric"] === "active-hours-sleep"));
+
     assert.equal(root.findAll((e) => e.tagName === "INPUT" && e.attrs.type === "password").length, 0);
     pilot.wipe();
   }));

@@ -48,6 +48,10 @@ const BLOCKER_LABELS_SK = Object.freeze({
   daily_limit_reached: "Denný limit arbitráží bol vyčerpaný.",
 });
 
+const SKIP_REASON_LABELS_SK = Object.freeze({
+  outside_active_hours: "Mimo aktívnych hodín",
+});
+
 const KEEPALIVE_STATUS_LABELS_SK = Object.freeze({
   idle: "Keep-alive neaktívny",
   ok: "Keep-alive OK",
@@ -800,6 +804,32 @@ export function normalizePilotStatus(raw) {
   const reloginCooldownSec = Number.isFinite(reloginCooldownRaw) && reloginCooldownRaw >= 0
     ? Math.round(reloginCooldownRaw)
     : DEFAULT_RELOGIN_COOLDOWN_SEC;
+  const rawAh = data.active_hours && typeof data.active_hours === "object" && !Array.isArray(data.active_hours)
+    ? data.active_hours
+    : null;
+  const activeHoursEnabled = data.active_hours_enabled !== undefined
+    ? Boolean(data.active_hours_enabled)
+    : (rawAh?.enabled !== undefined ? Boolean(rawAh.enabled) : true);
+  const ahStartLocal = typeof rawAh?.start_local === "string" && /^\d{2}:\d{2}$/.test(rawAh.start_local.trim())
+    ? rawAh.start_local.trim()
+    : "08:00";
+  const ahCutoffLocal = typeof rawAh?.cutoff_local === "string" && /^\d{2}:\d{2}$/.test(rawAh.cutoff_local.trim())
+    ? rawAh.cutoff_local.trim()
+    : null;
+  const ahWindowLabel = typeof rawAh?.window_label === "string" && rawAh.window_label.trim()
+    ? rawAh.window_label.trim()
+    : (ahCutoffLocal ? `${ahStartLocal} – ${ahCutoffLocal}` : null);
+  const activeHours = {
+    enabled: activeHoursEnabled,
+    timezone: typeof rawAh?.timezone === "string" && rawAh.timezone.trim() ? rawAh.timezone.trim() : TZ,
+    serviceDay: typeof rawAh?.service_day === "string" && rawAh.service_day.trim() ? rawAh.service_day.trim() : null,
+    startLocal: ahStartLocal,
+    cutoffLocal: ahCutoffLocal,
+    cutoffAt: rawAh?.cutoff_at ?? null,
+    inWindow: typeof rawAh?.in_window === "boolean" ? rawAh.in_window : null,
+    nextOpenAt: rawAh?.next_open_at ?? null,
+    windowLabel: ahWindowLabel,
+  };
   const masterEnvLiveAllowed = data.master_env_live_allowed === true;
   const canEnableLive = typeof data.can_enable_live === "boolean" ? data.can_enable_live : null;
   const enableLiveBlockers = Array.isArray(data.enable_live_blockers)
@@ -815,9 +845,10 @@ export function normalizePilotStatus(raw) {
     const reasonCode = typeof rawSkip.reason_code === "string" && rawSkip.reason_code.trim()
       ? rawSkip.reason_code.trim().toLowerCase()
       : "other";
-    const reasonLabelSk = typeof rawSkip.reason_label_sk === "string" && rawSkip.reason_label_sk.trim()
-      ? rawSkip.reason_label_sk.trim()
-      : reasonCode;
+    const rawReasonLabel = typeof rawSkip.reason_label_sk === "string" ? rawSkip.reason_label_sk.trim() : "";
+    const reasonLabelSk = rawReasonLabel && rawReasonLabel.toLowerCase() !== reasonCode
+      ? rawReasonLabel
+      : (SKIP_REASON_LABELS_SK[reasonCode] || rawReasonLabel || reasonCode);
     const roiNum = Number(rawSkip.roi_pct);
     const roiText = rawSkip.roi_pct != null && Number.isFinite(roiNum)
       ? `${roiNum.toFixed(2).replace(".", ",")} %`
@@ -854,6 +885,8 @@ export function normalizePilotStatus(raw) {
     keepaliveIntervalSec,
     keepaliveStaggerSec,
     reloginCooldownSec,
+    activeHoursEnabled,
+    activeHours,
     masterEnvLiveAllowed,
     execBrokerConfigured: data.exec_broker_configured === true,
     execBrokerOk: data.exec_broker_ok === true,
@@ -1704,6 +1737,7 @@ export function createPilotController({
         allow_unverified_pilot: status?.allowUnverified,
         auto_keepalive_enabled: status?.autoKeepaliveEnabled,
         auto_relogin_enabled: status?.autoReloginEnabled,
+        active_hours_enabled: status?.activeHoursEnabled,
       };
       feedback = statusError || !Object.entries(patch).every(([key, value]) => current[key] === value)
         ? { tone: "warn", text: "Výsledok zmeny nie je overený. Obnov stav mikro-pilota." }
@@ -1787,6 +1821,16 @@ export function createPilotController({
         ? "Auto-relogin (Chrome autofill) bol zapnutý — max 1 pokus pri odhlásení, bez ukladania hesiel."
         : "Auto-relogin (Chrome autofill) bol vypnutý.",
       "auto-relogin",
+    );
+  }
+
+  async function toggleActiveHours(nextVal) {
+    await updatePilotConfig(
+      { active_hours_enabled: Boolean(nextVal) },
+      nextVal
+        ? "Aktívne hodiny (08:00–~00:00) boli zapnuté. Rozbehnutý pokus sa vždy bezpečne dokončí."
+        : "Aktívne hodiny boli vypnuté (povolený režim 24/7).",
+      "active-hours",
     );
   }
 
@@ -2473,6 +2517,46 @@ export function createPilotController({
     });
     unverifiedCheckbox.checked = Boolean(st.allowUnverified);
 
+    const activeHoursEnabled = st.activeHoursEnabled !== false;
+    const ah = st.activeHours || { enabled: activeHoursEnabled, inWindow: null, windowLabel: null };
+    const activeHoursSleep = Boolean(activeHoursEnabled && ah.inWindow === false);
+    const activeHoursWindowText = ah.windowLabel || "08:00 – ~00:00";
+    const activeHoursCheckbox = h("input", {
+      type: "checkbox",
+      id: "p-pl-active-hours",
+      "data-pilot-control": "active-hours",
+      checked: activeHoursEnabled,
+      disabled: Boolean(busyAction) || !verified,
+      onchange: (e) => toggleActiveHours(Boolean(e.target.checked)),
+    });
+    activeHoursCheckbox.checked = Boolean(activeHoursEnabled);
+
+    const activeHoursRow = h("div", {
+      class: "p-pl-active-hours-row",
+      "data-pilot-active-hours-row": "true",
+      "data-active-hours-state": !activeHoursEnabled ? "disabled" : (activeHoursSleep ? "sleep" : "in_window"),
+    },
+      h("label", {
+        class: "p-pl-check-label",
+        title: "Povolí vstup nových príležitostí len v dennom okne Europe/Bratislava (08:00 až denný koniec 23:30–01:30). Už rozbehnutý pokus (Leg 1 → Leg 2 / storno) sa nikdy nepreruší.",
+      },
+        activeHoursCheckbox,
+        h("span", "Aktívne hodiny (08:00–~00:00)")),
+      h("div", { class: "p-pl-pills" },
+        h("span", {
+          class: `p-pl-metric-pill ${!activeHoursEnabled ? "is-muted" : ""}`.trim(),
+          "data-pilot-metric": "active-hours",
+        },
+          "Aktívne dnes: ",
+          h("strong", activeHoursWindowText),
+          !activeHoursEnabled ? " (vypnuté · 24/7)" : null),
+        activeHoursSleep
+          ? h("span", {
+            class: "p-pl-metric-pill is-sleep",
+            "data-pilot-metric": "active-hours-sleep",
+          }, "Spánkový pokoj do 08:00")
+          : null));
+
     const lastSkipRow = st.lastSkip
       ? h("div", { class: "p-pl-last-skip", "data-pilot-last-skip": "true", "data-skip-reason": st.lastSkip.reasonCode },
         h("span", { class: "p-pl-last-skip-lbl" }, "Posledná preskočená príležitosť:"),
@@ -2550,7 +2634,8 @@ export function createPilotController({
             class: "p-pl-tip-note",
             role: "tooltip",
             hidden: !unverifiedTipOpen,
-          }, unverifiedTooltipText))));
+          }, unverifiedTooltipText))),
+      activeHoursRow);
 
     const keepaliveIntervalMin = Math.max(1, Math.round(st.keepaliveIntervalSec / 60));
     const reloginCooldownMin = Math.max(1, Math.round(st.reloginCooldownSec / 60));

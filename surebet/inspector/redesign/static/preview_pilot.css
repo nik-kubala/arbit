@@ -448,6 +448,27 @@
   color: var(--warning);
 }
 
+.p-pl-metric-pill.is-sleep {
+  border-color: #ffcf8266;
+  background: #ffcf8214;
+  color: var(--warning);
+}
+
+.p-pl-metric-pill.is-muted {
+  opacity: .72;
+}
+
+.p-pl-active-hours-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
+  flex-wrap: wrap;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+  min-width: 0;
+}
+
 /* Toggle Povoliť neoverené + prístupný tooltip */
 .p-pl-unverified-wrap {
   position: relative;

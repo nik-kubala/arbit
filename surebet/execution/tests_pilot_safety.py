@@ -371,6 +371,8 @@ class TestStopBoundaries(unittest.TestCase):
     def test_midnight_before_first_intent_releases_previous_day_only(self) -> None:
         start = _ts_sk(2026, 12, 16, 23, 59, 59)
         self.make_engine(now=start)
+        # Test specifically exercises 23:59:59 -> 00:00:00 day-rollover regardless of daily floating cutoff.
+        self.store.update_config({"active_hours_enabled": False}, now_ts=start)
 
         def midnight():
             self.clock[0] = start + 1

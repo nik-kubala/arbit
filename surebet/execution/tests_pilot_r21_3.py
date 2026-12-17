@@ -373,7 +373,11 @@ class TestPilotR213Integration(unittest.TestCase):
                         now_ts=now,
                     )
                 # Enable DRY-RUN with allow_unverified_pilot=False first to verify strict diagnostic_identity block
-                store.update_config({"dry_run": True, "allow_unverified_pilot": False}, now_ts=now)
+                # (disable active_hours_enabled here because this wall-clock test may run at any local hour).
+                store.update_config(
+                    {"dry_run": True, "allow_unverified_pilot": False, "active_hours_enabled": False},
+                    now_ts=now,
+                )
 
                 disp = PilotArbDispatcher(engine, attempt_cooldown_sec=0.0, skip_dedup_sec=0.0)
 
@@ -396,7 +400,10 @@ class TestPilotR213Integration(unittest.TestCase):
                 self.assertEqual(len(bm_mgr.adapters["FortunaSK"].submit_calls), 0)
 
                 # Now enable allow_unverified_pilot=True
-                store.update_config({"dry_run": True, "allow_unverified_pilot": True}, now_ts=now)
+                store.update_config(
+                    {"dry_run": True, "allow_unverified_pilot": True, "active_hours_enabled": False},
+                    now_ts=now,
+                )
 
                 # 1b. Explicitly blocked / mismatched identity stays HARD-BLOCKED even when allow_unverified_pilot=True!
                 blocked_pair = _make_skjern_opp(now, identity_verified=False, identity_provisional=True, settlement="unverified")
@@ -504,7 +511,10 @@ class TestPilotR213Integration(unittest.TestCase):
                     nike_adapter=UnixSocketBookmakerAdapter("NikeSK", client),
                     env={"PHASE_B_LIVE_EXECUTION": "0"},
                 )
-                store.update_config({"dry_run": True, "allow_unverified_pilot": True}, now_ts=now)
+                store.update_config(
+                    {"dry_run": True, "allow_unverified_pilot": True, "active_hours_enabled": False},
+                    now_ts=now,
+                )
                 disp = PilotArbDispatcher(engine, attempt_cooldown_sec=0.0, skip_dedup_sec=0.0)
                 res = disp.process_batch([_make_skjern_opp(now)], now_ts=now)
                 self.assertIsNotNone(res)

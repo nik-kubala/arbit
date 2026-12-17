@@ -633,6 +633,10 @@ class MockPilotUpstream:
         keepalive_interval_sec: int = 1200,
         keepalive_stagger_sec: int = 25,
         relogin_cooldown_sec: int = 1200,
+        active_hours_enabled: bool = True,
+        active_hours_cutoff_local: str = "00:42",
+        active_hours_in_window: bool = True,
+        last_skip: dict[str, Any] | None = None,
         fortuna_extra: dict[str, Any] | None = None,
         nike_extra: dict[str, Any] | None = None,
         keepalive_mode: str = "ok",
@@ -653,6 +657,10 @@ class MockPilotUpstream:
             self.keepalive_interval_sec = keepalive_interval_sec
             self.keepalive_stagger_sec = keepalive_stagger_sec
             self.relogin_cooldown_sec = relogin_cooldown_sec
+            self.active_hours_enabled = active_hours_enabled
+            self.active_hours_cutoff_local = active_hours_cutoff_local
+            self.active_hours_in_window = active_hours_in_window
+            self.last_skip = deepcopy(last_skip) if last_skip is not None else None
             self.keepalive_mode = keepalive_mode
             self.halted = halted
             self.halted_code = halted_code
@@ -809,6 +817,20 @@ class MockPilotUpstream:
             "keepalive_interval_sec": self.keepalive_interval_sec,
             "keepalive_stagger_sec": self.keepalive_stagger_sec,
             "relogin_cooldown_sec": self.relogin_cooldown_sec,
+            "active_hours_enabled": self.active_hours_enabled,
+            "active_hours": {
+                "enabled": self.active_hours_enabled,
+                "timezone": "Europe/Bratislava",
+                "service_day": _today_bratislava(),
+                "start_local": "08:00",
+                "cutoff_local": self.active_hours_cutoff_local,
+                "cutoff_at": float(int(time.time()) + 3600),
+                "in_window": self.active_hours_in_window,
+                "next_open_at": None if self.active_hours_in_window else float(int(time.time()) + 7200),
+                "window_label": f"08:00 – {self.active_hours_cutoff_local}",
+            },
+            "last_skip": deepcopy(self.last_skip),
+            "recent_skips": [deepcopy(self.last_skip)] if self.last_skip is not None else [],
             "halted": self.halted,
             "halted_code": self.halted_code,
             "halted_reason": self.halted_reason,
@@ -1001,6 +1023,7 @@ class MockPilotUpstream:
                     "auto_keepalive_enabled",
                     "auto_relogin_enabled",
                     "keepalive_interval_sec",
+                    "active_hours_enabled",
                     "acknowledge_halt",
                     "acknowledge_reason",
                 }
@@ -1036,6 +1059,9 @@ class MockPilotUpstream:
                     return 400, {"error": "invalid_field"}
 
                 if "auto_relogin_enabled" in body and not isinstance(body["auto_relogin_enabled"], bool):
+                    return 400, {"error": "invalid_field"}
+
+                if "active_hours_enabled" in body and not isinstance(body["active_hours_enabled"], bool):
                     return 400, {"error": "invalid_field"}
 
                 if "keepalive_interval_sec" in body:
@@ -1074,6 +1100,8 @@ class MockPilotUpstream:
                     self.auto_keepalive_enabled = bool(body["auto_keepalive_enabled"])
                 if "auto_relogin_enabled" in body:
                     self.auto_relogin_enabled = bool(body["auto_relogin_enabled"])
+                if "active_hours_enabled" in body:
+                    self.active_hours_enabled = bool(body["active_hours_enabled"])
                 if "keepalive_interval_sec" in body:
                     self.keepalive_interval_sec = int(body["keepalive_interval_sec"])
                 if want_live:
@@ -2273,6 +2301,85 @@ class Preview18796PilotE2ETest(unittest.TestCase):
                         scroll_selector="#p-bt-pilot-section",
                     )
                 self._assert_clean_telemetry(rec_vnc)
+
+    # ------------------------------------------------------------------ 7. R23 Owner Availability Active Hours
+    def test_07_r23_active_hours_toggle_sleep_pill_and_skip_label(self) -> None:
+        for vp in ("desktop", "mobile"):
+            with self.subTest(viewport=vp):
+                self.stack.pilot.reset(
+                    fortuna_status="logged_in",
+                    nike_status="logged_in",
+                    active_hours_enabled=True,
+                    active_hours_cutoff_local="00:42",
+                    active_hours_in_window=False,
+                    last_skip={
+                        "skipped_at": int(time.time()) - 30,
+                        "opportunity_key": "opp-ah-1",
+                        "match": "Slovan Bratislava – Spartak Trnava",
+                        "sport": "soccer",
+                        "market": "totals_2.5",
+                        "roi_pct": 2.35,
+                        "mode": "LIVE",
+                        "reason_code": "outside_active_hours",
+                        "reason_label_sk": "Mimo aktívnych hodín",
+                        "detail": "Mimo aktívnych hodín (08:00 – 00:42 Europe/Bratislava)",
+                    },
+                )
+                rec = self._new_guarded_page(vp)
+                page = rec.page
+                self._unlock_bettracker(page)
+
+                pilot_sec = page.locator("#p-bt-pilot-section")
+                ah_row = pilot_sec.locator('[data-pilot-active-hours-row="true"]')
+                expect(ah_row).to_be_visible()
+                expect(ah_row).to_have_attribute("data-active-hours-state", "sleep")
+                expect(ah_row).to_contain_text("Aktívne hodiny (08:00–~00:00)")
+                expect(ah_row.locator('[data-pilot-metric="active-hours"]')).to_contain_text("Aktívne dnes: 08:00 – 00:42")
+                expect(ah_row.locator('[data-pilot-metric="active-hours-sleep"]')).to_have_text("Spánkový pokoj do 08:00")
+
+                # Skip telemetry displays Slovak label "Mimo aktívnych hodín"
+                skip_row = pilot_sec.locator('[data-pilot-last-skip="true"]')
+                expect(skip_row).to_be_visible()
+                expect(skip_row).to_have_attribute("data-skip-reason", "outside_active_hours")
+                expect(skip_row).to_contain_text("Mimo aktívnych hodín")
+                expect(pilot_sec.locator('input[type="password"]')).to_have_count(0)
+                self._assert_no_horizontal_overflow(page, f"pilot-r23-active-hours-sleep-{vp}")
+
+                # Toggle active_hours_enabled OFF -> sleep pill hides & exact POST payload verified
+                self.stack.pilot.clear_calls()
+                ah_chk = ah_row.locator("#p-pl-active-hours")
+                expect(ah_chk).to_be_checked()
+                ah_chk.uncheck()
+                expect(ah_chk).not_to_be_checked()
+                expect(ah_row).to_have_attribute("data-active-hours-state", "disabled")
+                expect(ah_row.locator('[data-pilot-metric="active-hours-sleep"]')).to_have_count(0)
+                expect(ah_row.locator('[data-pilot-metric="active-hours"]')).to_contain_text("vypnuté · 24/7")
+
+                # Toggle back ON -> sleep pill reappears
+                ah_chk.check()
+                expect(ah_chk).to_be_checked()
+                expect(ah_row).to_have_attribute("data-active-hours-state", "sleep")
+                expect(ah_row.locator('[data-pilot-metric="active-hours-sleep"]')).to_have_text("Spánkový pokoj do 08:00")
+
+                cfg_bodies = [
+                    c["body"] for c in self.stack.pilot.snapshot_calls()
+                    if c["method"] == "POST" and c["path"] == "/api/pilot/config"
+                ]
+                self.assertEqual(
+                    cfg_bodies,
+                    [
+                        {"active_hours_enabled": False},
+                        {"active_hours_enabled": True},
+                    ],
+                )
+                self._assert_no_horizontal_overflow(page, f"pilot-r23-active-hours-on-{vp}")
+                self._save_shot(
+                    page,
+                    f"{vp}-pilot-r23-active-hours.png",
+                    brain_name=f"after-{vp}-pilot-r23-active-hours.png",
+                    scroll_selector="#p-bt-pilot-section",
+                )
+                self._assert_clean_telemetry(rec)
 
 
 if __name__ == "__main__":

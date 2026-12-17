@@ -613,7 +613,12 @@ class TestPilotEnginePreExecReloginHook(unittest.TestCase):
                         ),
                         now_ts=now,
                     )
-                store.update_config({"mode": "live", "auto_relogin_enabled": True}, now_ts=now, env=env_live)
+                # Fixed epoch 1765940000.0 is 03:53 CET; disable active_hours_enabled for this relogin-only test.
+                store.update_config(
+                    {"mode": "live", "auto_relogin_enabled": True, "active_hours_enabled": False},
+                    now_ts=now,
+                    env=env_live,
+                )
 
                 keeper = PilotSessionKeeper(store, bridge, telegram_notifier=notifier, clock=lambda: now)
                 f_ad = _FlakyAuthAdapter("FortunaSK", logged_out_first=False)
