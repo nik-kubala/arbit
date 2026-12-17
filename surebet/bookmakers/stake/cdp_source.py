@@ -17,6 +17,7 @@ Obsah trhu/hlavičky prepíše len pozorovanie s novším `started_at` (fallback
 staršej odpovede nikdy neprebije novšiu cenu ani potvrdenie. `confirmed_at` trhu = `started_at`
 požiadavky, ktorá ho vrátila (konzervatívne: reálne potvrdenie nie je neskoršie). Potvrdenie hlavičky
 zápasu nikdy neobnovuje čerstvosť trhov (`header_only_confirm`).
+Pri zmene účastníkov, štartu alebo stavu neprenášame staré ceny na novú hlavičku.
 
 Autorita odstránenia je per (šport, turnaj); detail ani katalóg odstránenie nevyvolajú. Stránkovaný
 prechod ukončený stropom strán alebo s chýbajúcou stránkou sa nespojí – nič nemaže, diera v `_gaps`.
@@ -34,7 +35,7 @@ from typing import Any, Mapping
 
 from ...bookmaker_config import load_bookmaker_config
 from ...ingestion.adapter import BatchBuilder, Item, Same
-from ...ingestion.contract import Batch, Coverage, Fixture, Health
+from ...ingestion.contract import Batch, Coverage, Fixture, Health, Market
 from ...ingestion.freshness import DEFAULT_PREMATCH_POLICY, PrematchFreshnessPolicy
 from . import INFO, mapping
 
@@ -70,7 +71,7 @@ class _Entry:
     """Stav jedného zápasu: hlavička z najnovšieho pozorovania + trhy per-market z najnovších pozorovaní."""
 
     __slots__ = ("fid", "sport", "path", "header_key", "header_at", "raw", "tournament", "transport",
-                 "markets", "tour_key", "fixture", "betradar_ids", "foreign", "page_conflict",
+                 "markets", "list_key", "tour_key", "fixture", "betradar_ids", "foreign", "page_conflict",
                  "max_any_at", "max_open_offered_at", "start")
 
     def __init__(self, fid: str, sport: str, path: str, tour_key: tuple[str, str]) -> None:
@@ -83,6 +84,7 @@ class _Entry:
         self.tournament: Mapping[str, Any] | None = None
         self.transport = ""
         self.markets: dict[str, tuple[float, Any]] = {}   # market_key -> (ordering kľúč, contract Market)
+        self.list_key = -math.inf   # po stiahnutí už trh nemá vlastný čas, ktorý by zastavil starú odpoveď
         self.fixture: Fixture | None = None
         self.tour_key = tour_key
         self.betradar_ids: set[tuple[str, str]] = set()
@@ -119,6 +121,77 @@ class _Entry:
             # Po oneskorenom rozpore poznáme pôvod len pri trhoch z aktuálnej odpovede.
             self.markets = {key: pair for key, pair in self.markets.items() if pair[0] == self.header_key}
         return True
+
+
+def _complete_groups(groups: Any) -> bool:
+    """Len explicitné zoznamy na všetkých troch úrovniach dokazujú neprítomnosť trhu."""
+    return isinstance(groups, list) and all(
+        isinstance(group, Mapping) and isinstance(group.get("templates"), list)
+        and all(isinstance(t, Mapping) and isinstance(t.get("markets"), list)
+                for t in group["templates"])
+        for group in groups
+    )
+
+
+def _held_markets(groups: Any, markets: Mapping[str, tuple[float, Any]]) -> set[str]:
+    """Podrž len pôvodné ceny, ktorých všetky známe výskyty ležia v nevrátených vetvách."""
+    if not isinstance(groups, list):
+        return set(markets)
+    missing: dict[str, set[str] | None] = {}
+    covered: set[str] = set()
+    for group in groups:
+        name = group.get("name") if isinstance(group, Mapping) else None
+        if not isinstance(name, str) or not name.strip():
+            continue
+        if name in missing:
+            missing[name] = set()  # rovnomenné skupiny nemožno rozlíšiť
+            continue
+        templates = group.get("templates")
+        if not isinstance(templates, list):
+            missing[name] = None
+            continue
+        unknown: set[str] = set()
+        missing[name] = unknown
+        for tpl in templates:
+            tid = mapping.ext_id(tpl.get("extId")) if isinstance(tpl, Mapping) else None
+            if tid is None:
+                continue
+            if isinstance(tpl.get("markets"), list):
+                covered.add(str(tid))
+            else:
+                unknown.add(str(tid))
+
+    held = set()
+    for key, (_, market) in markets.items():
+        names = market.extra["groups"]
+        tid = market.type_id
+        if (names and len(names) == market.extra["instances"] and tid not in covered
+                and market.extra["native_market_id"] is not None and not market.extra.get("conflicting_instances")
+                and all(name in missing and (missing[name] is None or tid in missing[name]) for name in names)):
+            held.add(key)
+    return held
+
+
+def _withdraw_inactive(current: Market, delayed: Market) -> Market:
+    """Rovnaký kľúč ešte nedokazuje šablónu ani pôvodný text čiary. Nikdy nepreberaj ceny ani časy."""
+    if (current.status != "open" or current.type_id != delayed.type_id
+            or current.extra["native_market_id"] is None
+            or current.extra["native_market_id"] != delayed.extra["native_market_id"]
+            or current.extra["specifiers"] != delayed.extra["specifiers"]):
+        return current
+    if delayed.extra.get("conflicting_instances"):
+        # Inštancie sa nezhodujú: rovnako ako v mapping neponúkaj cenu, netvrď uzavretie.
+        return replace(current, selections=tuple(replace(s, price=None) if s.offered else s for s in current.selections))
+    inactive = {s.id for s in delayed.selections
+                if s.status == "suspended" and not s.extra.get("missing_native_id")}
+    if not inactive:
+        return current
+    selections = tuple(
+        replace(s, status="suspended", extra={**s.extra, "native_active": False})
+        if s.offered and s.id in inactive and not s.extra.get("missing_native_id") else s
+        for s in current.selections
+    )
+    return current if selections == current.selections else replace(current, selections=selections)
 
 
 class CaptureSource:
@@ -281,6 +354,7 @@ class CaptureSource:
                         or entry.raw["data"]["__typename"] != row["data"]["__typename"]):
                     entry.page_conflict = True
                     entry.markets.clear()
+                    entry.list_key = order
                     entry.fixture = None
                     self._mutated()
             return
@@ -306,18 +380,25 @@ class CaptureSource:
             if changed:
                 self._mutated()
             return
+        is_latest = order >= entry.header_key
+        previous = entry.raw
+        same_event = previous is None or all(previous.get(k) == row.get(k) for k in ("slug", "data", "status"))
+        same_refs = previous is None or all(previous.get(k) == row.get(k) for k in ("provider", "extId"))
+        if not is_latest and not same_event:
+            if changed:
+                self._mutated()
+            return
         if entry.tour_key != tour_key:
             entry.sport, entry.path, entry.tour_key = sport, path, tour_key
             entry.tournament = None
+            same_event = False
+        behind_list = order <= entry.list_key
+        if entry.conflicting or not same_event or (light and is_latest and not same_refs):
+            # Nová hlavička nesmie zdediť ani neskôr znovu prijať ceny iného zápasu.
             entry.markets.clear()
+            entry.list_key = order
             entry.fixture = None
             changed = True
-        elif entry.conflicting:
-            if entry.markets:
-                entry.markets.clear()  # V karanténe nikdy neskladáme ceny z rôznych odpovedí.
-                entry.fixture = None
-                changed = True
-        is_latest = order >= entry.header_key
         if is_latest:
             entry.page_conflict = False
             entry.fixture = None
@@ -339,27 +420,42 @@ class CaptureSource:
             scanner = None
         built = mapping.fixture_markets(fid, scanner, row, confirmed_at=order, observed_at=at,
                                         transport=entry.transport or "cdp:graphql", max_age=ttl)
-        present: set[str] = set()
-        for m in built:
-            mkey = m.id
-            present.add(mkey)
-            old = entry.markets.get(mkey)
-            if old is not None and old[0] > order:
-                continue                                # staršie pozorovanie neprebije novšiu cenu/potvrdenie
-            entry.fixture = None
-            entry.markets[mkey] = (order, m)
-            changed = True
-        # Úplný novší plný prechod (`Q_FULL`: light=False, detail=False, order >= header_key):
-        # trhy zmiznuté z odpovede s časom <= order sa odstránia (bráni duchom na dlhom behu a kolíziám
-        # kľúčov); novšie out-of-order pozorovania (> order) aj aditívny detail ostávajú nedotknuté.
-        if not detail and is_latest and isinstance(row.get("group"), list):
-            stale_keys = [mkey for mkey, (m_order, _) in entry.markets.items()
-                          if mkey not in present and m_order <= order]
-            if stale_keys:
-                for mkey in stale_keys:
-                    del entry.markets[mkey]
+        groups = row.get("group")
+        partial = not detail and not _complete_groups(groups)
+        if not detail and (is_latest or same_refs):
+            # Aj oneskorený list T1 rozhoduje o T0, nie o novšom detaile T2. Pri nejednoznačnom
+            # členstve starú cenu neexportujeme, nejde o tvrdenie, že zdroj trh uzavrel.
+            entry.list_key = max(entry.list_key, order)
+            keep = {m.id for m in built}
+            if partial and same_refs and mapping.fixture_status(row.get("status")) == ("open", False):
+                keep.update(_held_markets(groups, entry.markets))
+            stale = [k for k, (t, _) in entry.markets.items() if t <= order and k not in keep]
+            if stale:
+                for k in stale:
+                    del entry.markets[k]
                 entry.fixture = None
                 changed = True
+        for m in built:
+            old = entry.markets.get(m.id)
+            if old is not None and old[0] > order:
+                continue
+            # Po novšom liste možno staršiu cenu už iba odvolať. Napr. T2=null
+            # nezruší pozastavenie T1 pre trh z T0; oneskorená aktívna cena ho neobnoví.
+            market_order = order
+            if behind_list:
+                if old is None:
+                    continue
+                if m.status == "open":
+                    if not same_refs:
+                        continue
+                    # Aj pri replayi T0 vychádzame z uložených výberov, nie zo starej odpovede.
+                    market_order, current = old
+                    m = _withdraw_inactive(current, m)
+                    if m is current and market_order != order:
+                        continue
+            entry.fixture = None
+            entry.markets[m.id] = (market_order, m)
+            changed = True
         if changed:
             self._mutated()
 

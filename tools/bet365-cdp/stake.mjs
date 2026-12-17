@@ -95,13 +95,14 @@ export function trimFixture(f) {
       __typename: d.__typename ?? null, startTime: d.startTime ?? null, isOutright: d.isOutright ?? null,
       teams: trimTeams(d.teams), competitors: Array.isArray(d.competitors) ? d.competitors.map(c => ({name: c && c.name})) : null,
     },
-    group: (Array.isArray(f.group) ? f.group : []).map(g => ({
+    // null = neúplná vetva, [] = potvrdená prázdna vetva. Súrodenci môžu niesť pozastavenie.
+    group: !Array.isArray(f.group) ? null : f.group.map(g => ({
       name: (g && g.name) ?? null,
-      templates: (Array.isArray(g && g.templates) ? g.templates : []).map(t => ({
+      templates: !Array.isArray(g?.templates) ? null : g.templates.map(t => ({
         extId: (t && t.extId) ?? null, name: (t && t.name) ?? null,
-        markets: (Array.isArray(t && t.markets) ? t.markets : []).map(m => ({
-          extId: (m && m.extId) ?? null, status: (m && m.status) ?? null, specifiers: (m && m.specifiers) ?? null,
-          outcomes: (Array.isArray(m && m.outcomes) ? m.outcomes : []).map(o => ({
+        markets: !Array.isArray(t?.markets) ? null : t.markets.map(m => !m || typeof m !== 'object' || Array.isArray(m) ? null : ({
+          extId: m.extId ?? null, status: m.status ?? null, specifiers: m.specifiers ?? null,
+          outcomes: (Array.isArray(m.outcomes) ? m.outcomes : []).map(o => ({
             extId: (o && o.extId) ?? null, name: (o && o.name) ?? null, odds: (o && o.odds) ?? null, active: (o && o.active) ?? null,
           })),
         })),
