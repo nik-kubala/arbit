@@ -84,6 +84,7 @@ MAX_REQUEST_BYTES: int = 128 * 1024
 DEFAULT_READ_DEADLINE_SEC: float = 5.0
 DEFAULT_WRITE_DEADLINE_SEC: float = 10.0
 DEFAULT_ATTEMPT_IDLE_SEC: float = 150.0
+CLOSE_UNCONFIRMED = "browser_close_unconfirmed"
 HARD_MIN_MEM_GIB: int = 11
 HARD_MAX_CPU_PSI_AVG10: float = 35.0
 WARM_MAX_CPU_PSI_AVG10: float = 32.0
@@ -441,6 +442,8 @@ class _WarmBrowserPoolManager:
 
         self._pool_lock = threading.RLock()
         self._claimed_displays: set[int] = set()
+        self._closing: set[str] = set()
+        self._close_failed = False
         self._slots: dict[str, _ManagedBrowserSlot] = {
             bk: _ManagedBrowserSlot(bk) for bk in WARM_BOOKMAKER_ORDER
         }
@@ -455,6 +458,21 @@ class _WarmBrowserPoolManager:
         self._warming_active: bool = False
         self._tearing_down: bool = False
         self._updated_at: float = time.time()
+
+    @property
+    def has_unconfirmed_close(self) -> bool:
+        # Never take slot locks from a file-lock callback. A pending close owns
+        # its profile until the final exit check and cleanup both complete.
+        with self._pool_lock:
+            return self._close_failed or bool(self._closing)
+
+    def set_close_failed(self, failed: bool) -> None:
+        with self._pool_lock:
+            self._close_failed = failed
+            if failed:
+                self._warm_cancel_event.set()
+                self._desired_warm = False
+                self._desired_reason = CLOSE_UNCONFIRMED
 
     @property
     def desired_warm(self) -> bool:
@@ -513,15 +531,19 @@ class _WarmBrowserPoolManager:
         return True, "", ""
 
     def _is_slot_alive_locked(self, slot: _ManagedBrowserSlot) -> bool:
-        if slot.adapter is None:
+        if slot.adapter is None or self._close_failed:
             return False
         if slot.custom_alive_fn is not None:
             try:
                 return bool(slot.custom_alive_fn())
             except Exception:
                 return False
-        if slot.proc is not None and slot.proc.poll() is not None:
-            return False
+        if slot.proc is not None:
+            try:
+                if slot.proc.poll() is not None:
+                    return False
+            except (OSError, subprocess.SubprocessError):
+                return False
         return True
 
     def _measure_slot_rss_locked(self, slot: _ManagedBrowserSlot) -> float | None:
@@ -536,6 +558,8 @@ class _WarmBrowserPoolManager:
         return slot.rss_mib
 
     def _refresh_slot_liveness_locked(self, slot: _ManagedBrowserSlot) -> bool:
+        if self._close_failed:
+            return False
         if slot.state in ("off", "warming", "error") and slot.adapter is None:
             return False
         if self._is_slot_alive_locked(slot):
@@ -543,6 +567,30 @@ class _WarmBrowserPoolManager:
             return True
         # Warm browser died unexpectedly -> clean up dead handles & mark error so cold_fallback fires
         self._close_slot_locked(slot, mark_error="browser_process_exited")
+        return False
+
+    @staticmethod
+    def _confirm_browser_exit(proc: subprocess.Popen[Any], *, signal_once: bool) -> bool:
+        try:
+            if proc.poll() is not None:
+                return True
+            if not signal_once:
+                return False
+            for sig, timeout in ((signal.SIGINT, 6), (signal.SIGTERM, 2), (signal.SIGKILL, 1)):
+                try:
+                    if sig == signal.SIGINT:
+                        proc.send_signal(sig)
+                    elif sig == signal.SIGTERM:
+                        proc.terminate()
+                    else:
+                        proc.kill()
+                    proc.wait(timeout=timeout)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+                if proc.poll() is not None:
+                    return True
+        except (OSError, subprocess.SubprocessError):
+            return False
         return False
 
     def _close_slot_locked(self, slot: _ManagedBrowserSlot, *, mark_error: str | None = None) -> None:
@@ -557,30 +605,20 @@ class _WarmBrowserPoolManager:
         xvfb = slot.xvfb
         disp_num = slot.xvfb_display_num
 
+        with self._pool_lock:
+            first_close = slot.bookmaker not in self._closing
+            if proc is not None:
+                self._closing.add(slot.bookmaker)
+
         slot.adapter = None
         slot.driver = None
         slot.client = None
-        slot.proc = None
-        slot.relay_cm = None
-        slot.xvfb = None
-        slot.xvfb_display_num = None
-        slot.profile_path = None
         slot.target_id = None
         slot.custom_close_fn = None
         slot.custom_alive_fn = None
         slot.custom_rss_fn = None
-        slot.tab_count = 0
-        slot.rss_mib = None
         slot.parked_url = None
-        slot.warmed_at = None
-        slot.browser_mode = "off"
         slot.betslip_clean = False
-        if mark_error:
-            slot.state = "error"
-            slot.last_error = _redact(mark_error)[:240]
-        else:
-            slot.state = "off"
-            slot.last_error = None
 
         if custom_close is not None:
             try:
@@ -594,20 +632,29 @@ class _WarmBrowserPoolManager:
             except Exception:
                 pass
 
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.send_signal(signal.SIGINT)
-                proc.wait(timeout=6.0)
-            except Exception:
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=2.0)
-                except Exception:
-                    try:
-                        proc.kill()
-                        proc.wait(timeout=1.0)
-                    except Exception:
-                        pass
+        if proc is not None:
+            slot.state = "error"
+            slot.last_error = CLOSE_UNCONFIRMED
+            if not self._confirm_browser_exit(proc, signal_once=first_close):
+                with self._pool_lock:
+                    self._updated_at = time.time()
+                return
+
+        slot.proc = None
+        slot.relay_cm = None
+        slot.xvfb = None
+        slot.xvfb_display_num = None
+        slot.profile_path = None
+        slot.tab_count = 0
+        slot.rss_mib = None
+        slot.warmed_at = None
+        slot.browser_mode = "off"
+        if mark_error:
+            slot.state = "error"
+            slot.last_error = _redact(mark_error)[:240]
+        else:
+            slot.state = "off"
+            slot.last_error = None
 
         if relay_cm is not None:
             try:
@@ -637,6 +684,7 @@ class _WarmBrowserPoolManager:
                 pass
 
         with self._pool_lock:
+            self._closing.discard(slot.bookmaker)
             self._updated_at = time.time()
 
     def _claim_xvfb_display(self) -> tuple[int | None, str | None]:
@@ -841,6 +889,8 @@ class _WarmBrowserPoolManager:
         slot = self._slots[bookmaker]
         with slot.lock:
             t0 = time.monotonic()
+            if self.has_unconfirmed_close:
+                raise RuntimeError(CLOSE_UNCONFIRMED)
             if self._refresh_slot_liveness_locked(slot):
                 if pilot_guard is not None and slot.adapter is not None:
                     slot.adapter._pilot_guard = pilot_guard
@@ -852,6 +902,8 @@ class _WarmBrowserPoolManager:
                     self._updated_at = time.time()
                 return slot.adapter, slot.driver, "warm", round((time.monotonic() - t0) * 1000.0, 2)
 
+            if self.has_unconfirmed_close:
+                raise RuntimeError(CLOSE_UNCONFIRMED)
             ok_guard, g_code, g_msg = self.check_host_guard(for_warm=False)
             if not ok_guard:
                 raise RuntimeError(f"{g_code}:{g_msg}")
@@ -956,7 +1008,7 @@ class _WarmBrowserPoolManager:
             self._close_slot_locked(slot)
 
     def close_browser(self) -> None:
-        """Close all live slots concurrently with bounded SIGINT/TERM/KILL waits (<= 10.5s total)."""
+        """Close live slots concurrently; unconfirmed browsers stay quarantined."""
         live_bks: list[str] = []
         for bk in WARM_BOOKMAKER_ORDER:
             slot = self._slots[bk]
@@ -969,10 +1021,7 @@ class _WarmBrowserPoolManager:
         with ThreadPoolExecutor(max_workers=len(live_bks), thread_name_prefix="exec-close") as close_pool:
             futs = [close_pool.submit(self.close_slot, bk) for bk in live_bks]
             for f in futs:
-                try:
-                    f.result()
-                except Exception:
-                    pass
+                f.result()
 
     def total_rss_mib(self) -> float | None:
         vals: list[float] = []
@@ -993,6 +1042,8 @@ class _WarmBrowserPoolManager:
             with slot.lock:
                 self._refresh_slot_liveness_locked(slot)
                 snap = slot.snapshot()
+                if self._close_failed and slot.state != "off":
+                    snap.update(state="error", last_error=CLOSE_UNCONFIRMED)
                 browsers[bk] = snap
                 if snap["rss_mib"] is not None:
                     rss_vals.append(float(snap["rss_mib"]))
@@ -1005,7 +1056,10 @@ class _WarmBrowserPoolManager:
             updated_at = self._updated_at
 
         states = [browsers[bk]["state"] for bk in WARM_BOOKMAKER_ORDER]
-        if tearing:
+        if self.has_unconfirmed_close or any(b["last_error"] == CLOSE_UNCONFIRMED for b in browsers.values()):
+            pool_state = "degraded"
+            reason = CLOSE_UNCONFIRMED
+        elif tearing:
             pool_state = "tearing_down"
         elif not desired:
             if all(s in ("off", "error") for s in states):
@@ -1047,6 +1101,8 @@ class _WarmBrowserPoolManager:
                 with slot.lock:
                     if self._refresh_slot_liveness_locked(slot) and slot.state in ("ready", "busy"):
                         continue
+                    if self.has_unconfirmed_close:
+                        return
 
                 if launched_count > 0 and self._warm_stagger_sec > 0.0:
                     if self._warm_cancel_event.wait(timeout=self._warm_stagger_sec):
@@ -1058,6 +1114,8 @@ class _WarmBrowserPoolManager:
                 ok_g, g_code, g_msg = self.check_host_guard(for_warm=True)
                 if not ok_g:
                     with slot.lock:
+                        if self.has_unconfirmed_close:
+                            return
                         slot.state = "error"
                         slot.browser_mode = "off"
                         slot.last_error = f"{g_code}: {g_msg}"
@@ -1071,6 +1129,8 @@ class _WarmBrowserPoolManager:
                     got_lock = bool(lock_acquire(f"warm-{bk}"))
                 if not got_lock:
                     with slot.lock:
+                        if self.has_unconfirmed_close:
+                            return
                         slot.state = "error"
                         slot.browser_mode = "off"
                         slot.last_error = "single_flight_busy"
@@ -1080,7 +1140,9 @@ class _WarmBrowserPoolManager:
 
                 try:
                     with slot.lock:
-                        if self._warm_cancel_event.is_set():
+                        if self._warm_cancel_event.is_set() or self.has_unconfirmed_close:
+                            return
+                        if self._refresh_slot_liveness_locked(slot) or self.has_unconfirmed_close:
                             return
                         slot.state = "warming"
                         slot.last_error = None
@@ -1146,6 +1208,9 @@ class _WarmBrowserPoolManager:
             with self._pool_lock:
                 self._tearing_down = False
                 self._updated_at = time.time()
+            return self.warm_status()
+
+        if self.has_unconfirmed_close:
             return self.warm_status()
 
         now_m = time.monotonic()
@@ -1512,6 +1577,7 @@ class ExecBrokerHandler:
         )
         self._state_lock = threading.RLock()
         self._file_lock_mutex = threading.RLock()
+        self._close_failed = False
         self._lock_fd: int | None = None
         self._warm_lock_fd: int | None = None
         self._active_attempt_id: str | None = None
@@ -1520,6 +1586,7 @@ class ExecBrokerHandler:
         self._active_check_bookmaker: str | None = None
         self._teardown_in_flight: bool = False
         self._cleanup_in_flight: bool = False
+        self._cleanup_stopping = False
         self._active_audit_session: Any = None
         self._active_dry_run: bool = True
         self._last_activity_ts: float = 0.0
@@ -1534,9 +1601,26 @@ class ExecBrokerHandler:
         fn = getattr(self._browsers, "warm_status", None)
         if callable(fn):
             return fn()
-        return _default_off_warm_pool()
+        pool = _default_off_warm_pool()
+        if self._close_failed:
+            pool.update(state="degraded", reason=CLOSE_UNCONFIRMED)
+        return pool
+
+    def _close_blocked(self) -> bool:
+        return self._close_failed or getattr(self._browsers, "has_unconfirmed_close", False) is True
+
+    def _set_close_failed(self, failed: bool) -> None:
+        self._close_failed = failed
+        setter = getattr(self._browsers, "set_close_failed", None)
+        if callable(setter):
+            setter(failed)
+
+    def _close_error(self) -> dict[str, Any]:
+        return _json_err(503, CLOSE_UNCONFIRMED, "Ukončenie prehliadača nie je potvrdené.")
 
     def _acquire_lock(self, attempt_id: str) -> bool:
+        if self._close_blocked():
+            return False
         if self._lock_file is None:
             return True
         with self._file_lock_mutex:
@@ -1562,6 +1646,8 @@ class ExecBrokerHandler:
 
     def _release_lock(self) -> None:
         with self._file_lock_mutex:
+            if self._close_blocked() or self._pending_warm_teardown_reason:
+                return
             if self._lock_fd is not None:
                 try:
                     fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
@@ -1574,6 +1660,8 @@ class ExecBrokerHandler:
                 self._lock_fd = None
 
     def _acquire_warm_lock(self, tag: str) -> bool:
+        if self._close_blocked():
+            return False
         if self._lock_file is None:
             return True
         with self._file_lock_mutex:
@@ -1601,6 +1689,8 @@ class ExecBrokerHandler:
 
     def _release_warm_lock(self) -> None:
         with self._file_lock_mutex:
+            if self._close_blocked() or self._pending_warm_teardown_reason:
+                return
             if self._warm_lock_fd is not None:
                 try:
                     fcntl.flock(self._warm_lock_fd, fcntl.LOCK_UN)
@@ -1611,6 +1701,39 @@ class ExecBrokerHandler:
                 except OSError:
                     pass
                 self._warm_lock_fd = None
+
+    def _stop_browsers(self, reason: str, *, propagate: bool = False) -> None:
+        try:
+            if self._is_warm_pool():
+                self._browsers.warm_sync(False, reason=reason, blocking=True)
+            else:
+                self._browsers.close_browser()
+        except Exception:
+            self._set_close_failed(True)
+            if propagate:
+                raise
+        else:
+            self._set_close_failed(False)
+
+    def _end_cleanup(self, *, stopped: bool) -> None:
+        # Keep the claim through both unlocks. A shutdown arriving after the
+        # park decision is consumed here, never by the next attempt.
+        self._release_lock()
+        self._release_warm_lock()
+        with self._state_lock:
+            late_stop = self._pending_warm_teardown_reason
+            self._pending_warm_teardown_reason = None
+            if not late_stop:
+                self._cleanup_in_flight = False
+                return
+            self._cleanup_stopping = True
+        if not stopped:
+            self._stop_browsers(late_stop)
+        self._release_lock()
+        self._release_warm_lock()
+        with self._state_lock:
+            self._cleanup_stopping = False
+            self._cleanup_in_flight = False
 
     def _finish_attempt_cleanup(self, *, reason: str, expected_session: Any) -> None:
         with self._state_lock:
@@ -1650,21 +1773,16 @@ class ExecBrokerHandler:
                 self._active_dry_run = True
                 self._pending_warm_teardown_reason = None
             if pending:
-                if self._is_warm_pool():
-                    self._browsers.warm_sync(False, reason=pending, blocking=True)
-                else:
-                    self._browsers.close_browser()
+                self._stop_browsers(pending, propagate=reason == "attempt_finished")
         finally:
-            self._release_lock()
-            self._release_warm_lock()
-            with self._state_lock:
-                self._cleanup_in_flight = False
+            self._end_cleanup(stopped=bool(pending))
 
     def cleanup_all(self, *, reason: str = "shutdown") -> None:
         with self._state_lock:
-            if self._starting_attempt or self._cleanup_in_flight:
-                if self._starting_attempt or self._active_attempt_id is not None:
-                    self._pending_warm_teardown_reason = self._pending_warm_teardown_reason or reason
+            if self._cleanup_stopping:
+                return
+            if self._starting_attempt or self._cleanup_in_flight or self._active_check_bookmaker is not None:
+                self._pending_warm_teardown_reason = self._pending_warm_teardown_reason or reason
                 return
             self._cleanup_in_flight = True
             session = self._active_audit_session
@@ -1683,6 +1801,8 @@ class ExecBrokerHandler:
         if (self._active_attempt_id is not None or self._active_check_bookmaker is not None
                 or self._teardown_in_flight or self._cleanup_in_flight or self._starting_attempt):
             return _json_err(409, "single_flight_busy", "Iný pokus alebo teardown práve beží v exec-brokeri.")
+        if self._close_blocked():
+            return self._close_error()
         if attempt_id in self._used_attempt_ids:
             return _json_err(409, "attempt_id_reused", "Pokus s týmto attempt_id už prebehol.")
         return None
@@ -1816,6 +1936,10 @@ class ExecBrokerHandler:
         if op not in ("finish_attempt", "start_attempt"):
             self.check_idle_expiry()
             with self._state_lock:
+                if self._teardown_in_flight and op == "check_session_health":
+                    return _json_err(409, "single_flight_busy", "Prebieha teardown.")
+                if op not in ("health", "warm_status", "warm_teardown", "warm_sync") and self._close_blocked():
+                    return self._close_error()
                 if (self._starting_attempt or self._cleanup_in_flight) and op not in ("health", "warm_status"):
                     if op != "warm_sync" or self._active_attempt_id is None:
                         return _json_err(409, "single_flight_busy", "Prebieha štart alebo ukončenie pokusu.")
@@ -1842,28 +1966,48 @@ class ExecBrokerHandler:
             if not self._is_warm_pool():
                 return {"ok": True, "warm_pool": _default_off_warm_pool()}
             with self._state_lock:
+                if self._starting_attempt or (self._cleanup_in_flight and self._active_attempt_id is None):
+                    return _json_err(409, "single_flight_busy", "Prebieha štart alebo ukončenie pokusu.")
+                if self._teardown_in_flight and not desired:
+                    return _json_err(409, "single_flight_busy", "Prebieha teardown.")
                 deferred = (
                     self._active_attempt_id is not None
                     or self._active_check_bookmaker is not None
                     or self._teardown_in_flight
                 )
+                if not deferred and self._close_blocked():
+                    return self._close_error()
                 if deferred and not desired:
                     self._pending_warm_teardown_reason = self._pending_warm_teardown_reason or reason
+                if not deferred and not desired:
+                    self._teardown_in_flight = True
             if deferred:
                 return {
                     "ok": True,
                     "deferred_for_active_attempt": True,
                     "warm_pool": self._warm_pool_snapshot(),
                 }
-            pool = self._browsers.warm_sync(
-                desired,
-                reason=reason,
-                blocking=blocking,
-                clear_holdoff=clear_holdoff,
-                lock_acquire=self._acquire_warm_lock,
-                lock_release=self._release_warm_lock,
-            )
-            return {"ok": True, "warm_pool": pool}
+            try:
+                pool = self._browsers.warm_sync(
+                    desired,
+                    reason=reason,
+                    blocking=blocking,
+                    clear_holdoff=clear_holdoff,
+                    lock_acquire=self._acquire_warm_lock,
+                    lock_release=self._release_warm_lock,
+                )
+                if self._close_blocked():
+                    return self._close_error()
+                return {"ok": True, "warm_pool": pool}
+            except Exception:
+                if desired:
+                    raise
+                self._set_close_failed(True)
+                return self._close_error()
+            finally:
+                if not desired:
+                    with self._state_lock:
+                        self._teardown_in_flight = False
 
         if op == "warm_teardown":
             raw_bk = req.get("bookmaker")
@@ -1893,19 +2037,24 @@ class ExecBrokerHandler:
                         "Aktívny pokus alebo teardown práve beží v exec-brokeri — teardown nie je možný.",
                     )
                 self._teardown_in_flight = True
+            recovering = self._close_blocked()
             try:
-                if not self._is_warm_pool():
-                    try:
-                        self._browsers.close_browser()
-                    except Exception:
-                        pass
-                    return {
-                        "ok": True,
-                        "torn_down": [bk] if bk else list(WARM_BOOKMAKER_ORDER),
-                        "warm_pool": _default_off_warm_pool(),
-                    }
-                torn = self._browsers.warm_teardown(bookmaker=bk, reason=reason, holdoff_sec=holdoff_val)
+                if self._is_warm_pool():
+                    torn = self._browsers.warm_teardown(bookmaker=bk, reason=reason, holdoff_sec=holdoff_val)
+                else:
+                    self._browsers.close_browser()
+                    torn = [bk] if bk else list(WARM_BOOKMAKER_ORDER)
+                if bk is None or not self._is_warm_pool():
+                    self._set_close_failed(False)
+                if self._close_blocked():
+                    return self._close_error()
+                if recovering:
+                    self._release_lock()
+                    self._release_warm_lock()
                 return {"ok": True, "torn_down": torn, "warm_pool": self._warm_pool_snapshot()}
+            except Exception:
+                self._set_close_failed(True)
+                return self._close_error()
             finally:
                 with self._state_lock:
                     self._teardown_in_flight = False
@@ -1931,6 +2080,7 @@ class ExecBrokerHandler:
                 if conflict := self._start_conflict(attempt_id):
                     return conflict
                 self._starting_attempt = True
+            committed = False
             try:
                 ok_g, g_code, g_msg = self._browsers.check_host_guard()
                 if not ok_g:
@@ -1945,11 +2095,13 @@ class ExecBrokerHandler:
                     return _json_err(409, "single_flight_busy", "Single-flight zámok drží iná VNC alebo probe relácia.")
                 try:
                     sess = self._audit_store.start_attempt(attempt_id=attempt_id, started_at=st_ts)
+                    audit_dir = str(sess.attempt_dir)
                 except Exception as exc:
                     self._release_lock()
                     return _json_err(503, "audit_init_failed", f"Audit start zlyhal: {type(exc).__name__}")
                 with self._state_lock:
-                    if self._pending_warm_teardown_reason:
+                    if self._pending_warm_teardown_reason or self._close_blocked():
+                        self._pending_warm_teardown_reason = self._pending_warm_teardown_reason or CLOSE_UNCONFIRMED
                         self._active_audit_session = sess
                         return _json_err(409, "single_flight_busy", "Prebieha ukončenie pokusu.")
                     self._used_attempt_ids.add(attempt_id)
@@ -1959,22 +2111,28 @@ class ExecBrokerHandler:
                     self._prepared_cache.clear()
                     self._touched_slots.clear()
                     self._last_activity_ts = time.monotonic()
-            finally:
-                with self._state_lock:
                     self._starting_attempt = False
-                    cancel = self._pending_warm_teardown_reason if not self._cleanup_in_flight else None
+                    committed = True
+            finally:
+                if not committed:
+                    with self._state_lock:
+                        self._starting_attempt = False
+                        cancel = self._pending_warm_teardown_reason
+                        if cancel:
+                            self._cleanup_in_flight = True
+                            cancelled_session = self._active_audit_session
                     if cancel:
-                        self._cleanup_in_flight = True
-                        cancelled_session = self._active_audit_session
-                if cancel:
-                    self._finish_attempt_cleanup(reason="start_cancelled", expected_session=cancelled_session)
-            return {
-                "ok": True,
-                "attempt_id": attempt_id,
-                "audit_dir": str(sess.attempt_dir),
-                "dry_run": dry_run,
-                "exec_broker_received_at": round(time.time(), 6),
-            }
+                        self._finish_attempt_cleanup(reason="start_cancelled", expected_session=cancelled_session)
+            with self._state_lock:
+                if self._active_audit_session is not sess or self._cleanup_in_flight:
+                    return _json_err(409, "single_flight_busy", "Pokus už nie je aktívny.")
+                return {
+                    "ok": True,
+                    "attempt_id": attempt_id,
+                    "audit_dir": audit_dir,
+                    "dry_run": dry_run,
+                    "exec_broker_received_at": round(time.time(), 6),
+                }
 
         if op == "record_step":
             attempt_id = _validate_attempt_id(req.get("attempt_id"))
@@ -2151,6 +2309,8 @@ class ExecBrokerHandler:
                 self._audit_store.enforce_retention(protect_attempt_ids={attempt_id})
             finally:
                 self._finish_attempt_cleanup(reason="attempt_finished", expected_session=session)
+            if self._close_blocked():
+                return self._close_error()
             return {"ok": True, "attempt_id": attempt_id, "warm_pool": self._warm_pool_snapshot()}
 
         # Bookmaker operations
@@ -2207,18 +2367,26 @@ class ExecBrokerHandler:
                 return _json_err(503, "exec_browser_error", f"{type(exc).__name__}: {exc}")
             finally:
                 if temp_lock:
+                    with self._state_lock:
+                        self._active_check_bookmaker = None
+                        self._cleanup_in_flight = True
+                        pending = self._pending_warm_teardown_reason
+                        self._pending_warm_teardown_reason = None
                     try:
-                        if self._is_warm_pool() and (browser_mode == "warm" or self._browsers.desired_warm):
-                            self._browsers.park_slot(bookmaker, clear_betslip=False)
-                        else:
-                            if self._is_warm_pool():
-                                self._browsers.close_slot(bookmaker)
+                        if pending:
+                            self._stop_browsers(pending)
+                        elif self._is_warm_pool():
+                            if browser_mode == "warm" or self._browsers.desired_warm:
+                                self._browsers.park_slot(bookmaker, clear_betslip=False)
                             else:
-                                self._browsers.close_browser()
+                                self._browsers.close_slot(bookmaker)
+                        else:
+                            self._browsers.close_browser()
+                    except Exception:
+                        self._set_close_failed(True)
+                        raise
                     finally:
-                        self._release_lock()
-                        with self._state_lock:
-                            self._active_check_bookmaker = None
+                        self._end_cleanup(stopped=bool(pending))
 
         if op == "prepare_leg":
             if not attempt_id or self._active_attempt_id != attempt_id:
