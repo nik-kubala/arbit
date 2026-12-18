@@ -1689,6 +1689,17 @@ class BaseBrowserExecutionAdapter:
         marker_source = "before" if before_screenshot is not None else "after"
         step_ts = self._now()
 
+        from ..pilot_audit import AuditAttemptSession
+
+        if isinstance(target_audit, AuditAttemptSession):
+            if before_screenshot is None and after_screenshot is None:
+                after_screenshot = self._safe_screenshot()
+            if not dom_snapshot:
+                dom_snapshot = self._capture_dom_html(self._selectors.betslip_wrapper)
+            if action == "check_login":
+                element_text = None
+                meta = {k: v for k, v in (meta or {}).items() if k != "balance_minor"}
+
         sanitized_dom: Optional[str] = None
         dom_truncated = False
         if dom_snapshot is not None:
@@ -3635,6 +3646,8 @@ class BaseBrowserExecutionAdapter:
         eff_audit = self._resolve_audit(audit)
         is_empty, _reason = self._is_betslip_clean_empty()
         if is_empty:
+            self._record_audit(audit=eff_audit, leg=leg, state="CLEANUP", action="clear_betslip",
+                               meta={"already_empty": True})
             return True
         clr_sel, clr_els = self._query_visible(self._selectors.betslip_clear_button)
         if len(clr_els) == 1 and not _is_unsafe_control(clr_els[0]):
@@ -3729,7 +3742,9 @@ class BaseBrowserExecutionAdapter:
                 )
                 return True
         ok_final, _r_final = self._is_betslip_clean_empty()
-        if not ok_final:
+        if ok_final:
+            self._record_audit(audit=eff_audit, leg=leg, state="CLEANUP", action="clear_betslip")
+        else:
             self._record_audit(
                 audit=eff_audit,
                 leg=leg,

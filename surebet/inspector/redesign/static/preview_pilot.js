@@ -1504,6 +1504,10 @@ export function normalizeTimelineStep(raw, idx = 0, attemptId = "") {
     actionKey,
     actionLabel,
     selector: typeof s.selector === "string" && s.selector.trim() ? s.selector.trim() : "–",
+    domName: typeof s.dom_snapshot === "string" && /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}\.html$/.test(s.dom_snapshot)
+      ? s.dom_snapshot : null,
+    domOutline: typeof s.meta?.dom_outline === "string" && /^(?:<\/?(?:div|span|button|input|label|svg|use|section|header|ul|li|p|a)>){1,128}$/.test(s.meta.dom_outline)
+      ? s.meta.dom_outline : null,
     elementText: typeof s.element_text === "string" && s.element_text.trim() ? s.element_text.trim() : null,
     clickText: formatClickCoords(s.click_xy),
     oddsText: odds.text,
@@ -2929,6 +2933,10 @@ export function createPilotController({
                           st.elementText ? `Text: ${st.elementText}` : "",
                         ].filter(Boolean).join(" · "))
                         : null,
+                      st.domName ? h("details", { class: "p-pl-sub" },
+                        h("summary", {}, `Redigovaný DOM · ${st.domName}`),
+                        st.domOutline ? h("code", { class: "p-pl-step-code" }, st.domOutline)
+                          : "Štruktúra nie je dostupná.") : null,
                       st.error ? h("div", { class: "p-pl-step-error" }, st.error) : null,
                       renderScreenshotStrip(dm.attemptId, st.screenshots, `#${st.seq} ${st.actionLabel}`))))
                   : h("p", { class: "muted" }, "Tento pokus neobsahuje žiadne kroky v timeline.jsonl."),

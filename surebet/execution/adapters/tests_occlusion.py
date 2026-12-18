@@ -29,6 +29,7 @@ from surebet.execution.adapters import (
     AnomalyCode,
     BrowserDriverError,
     FortunaSKAdapter,
+    NikeSKAdapter,
     PilotArmGuard,
     StornoStatus,
 )
@@ -36,6 +37,7 @@ from surebet.execution.adapters.driver import ElementClickInterceptedError
 from surebet.execution.adapters.tests_adapters import (
     FakeElement,
     _build_fortuna_match_driver,
+    _build_nike_match_driver,
     _build_storno_driver,
     _find_chrome,
 )
@@ -123,6 +125,44 @@ class TestHitTargetObstruction(unittest.TestCase):
                 self.assertEqual(meta["close"]["classes"], ["promo-close"])
             else:
                 self.assertEqual(meta, {"input_error": "hover timeout", "selector": None})
+
+    def test_pilot_clear_proof_for_empty_removed_and_blocked_slips(self) -> None:
+        for case in ("fortuna_empty", "nike_empty", "remove", "blocked", "clear"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                if case == "fortuna_empty":
+                    drv, state = _build_fortuna_match_driver()
+                    adapter = FortunaSKAdapter(drv)
+                else:
+                    drv, state = _build_nike_match_driver()
+                    adapter = NikeSKAdapter(drv)
+                    if case != "nike_empty":
+                        marker = drv.elements.pop(".te-empty .te-empty-text")
+                        slip = drv.elements['[data-atid="te-slip"]'][0]
+                        slip.text = "Trnava"
+                        sel = '[data-atid="te-clear-button"]' if case == "clear" else '[data-atid="ts-pick-remove"]'
+
+                        def remove(el):
+                            el.visible = False
+                            drv.elements[".te-empty .te-empty-text"] = marker
+
+                        button = FakeElement(on_click=remove)
+                        if case == "blocked":
+                            button.click = Mock(side_effect=_occluded_error())
+                        drv.elements[sel] = [button]
+                drv.outer_html = Mock(return_value='<div title="private-canary"><input value="private-canary"></div>')
+                store = PilotAuditStore(tmp)
+                with store.start_attempt() as audit:
+                    self.assertEqual(adapter.clear_betslip(audit=audit), case != "blocked")
+                    audit.write_summary({})
+                step, = store.read_attempt(audit.attempt_id)["timeline"]
+                self.assertEqual(step["action"], "clear_betslip")
+                self.assertEqual(step["outcome"], "clear_incomplete" if case == "blocked" else "ok")
+                self.assertEqual(state["submit_clicks"], 0)
+                root = Path(tmp) / audit.attempt_id
+                self.assertTrue((root / step["after_screenshot"]).read_bytes().startswith(b"\x89PNG"))
+                self.assertNotIn('value="private-canary"', (root / step["dom_snapshot"]).read_text())
+                self.assertEqual(step["meta"]["dom_outline"], "<div><input></div>")
+                self.assertNotIn("private-canary", str(step))
 
     def test_pilot_audit_retains_late_promo_without_retry(self) -> None:
         drv, _ = _build_fortuna_match_driver(odds="2.15", stale_leg=True)

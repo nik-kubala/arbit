@@ -590,6 +590,8 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
             return False
         empty, reason = self._confirmed_empty()
         if empty:
+            self._record_audit(audit=audit, leg=leg, state="CLEANUP", action="clear_betslip",
+                               meta={"already_empty": True})
             return True
         selector, controls = self._query_visible(self._selectors.betslip_clear_button)
         if reason == "empty_marker_missing":

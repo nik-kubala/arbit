@@ -757,9 +757,14 @@ def _parse_tag_attrs(tag_html: str) -> dict[str, str]:
 def _redact_input_tag(match: re.Match[str]) -> str:
     tag = match.group(0)
     attrs = _parse_tag_attrs(tag)
-    if _is_sensitive_tag_attrs(attrs, check_input_type=True):
-        return _replace_html_attr_value(tag, "value", "<REDACTED>")
-    return tag
+    # A missing or unfamiliar field identifier isn't evidence that a value is public.
+    stake = (attrs.get("name") == "stake" or attrs.get("data-test") == "betslip-payin-input"
+             or attrs.get("data-atid") == "te-simple-stake-input")
+    if stake and not _is_sensitive_tag_attrs(attrs, check_input_type=True) and re.fullmatch(
+        r"[0-9]+(?:[.,][0-9]{1,2})?", attrs.get("value", "")
+    ):
+        return tag
+    return _replace_html_attr_value(tag, "value", "<REDACTED>")
 
 
 def _redact_meta_tag(match: re.Match[str]) -> str:

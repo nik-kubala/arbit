@@ -313,7 +313,7 @@ class MockPilotUpstream:
                 "after_screenshot_url": f"/api/pilot/audits/{att1_id}/screenshot/0001_click_selection_after.png",
                 "marked_screenshot_url": f"/api/pilot/audits/{att1_id}/screenshot/0001_click_selection_marked.png",
                 "dom_snapshot": "0001_click_selection_dom.html",
-                "meta": {"leg": "LEG1"},
+                "meta": {"leg": "LEG1", "dom_outline": "<button><svg><use></use></svg></button>"},
             },
             {
                 "step_seq": 2,
@@ -2172,6 +2172,9 @@ class Preview18796PilotE2ETest(unittest.TestCase):
                 expect(step1.locator('[data-step-leg="LEG1"]')).to_have_text("Leg 1")
                 expect(step1).to_contain_text("button.odds-btn[data-sel='btts-yes']")
                 expect(step1).to_contain_text("(412, 268)")
+                step1.locator("details summary").click()
+                expect(step1.locator("details code")).to_have_text("<button><svg><use></use></svg></button>")
+                expect(step1.locator("details svg")).to_have_count(0)
                 expect(step1).to_contain_text("2.15 → 2.15")
                 expect(step1).to_contain_text("OK")
                 expect(steps.nth(2).locator('[data-step-leg="LEG2"]')).to_have_text("Leg 2")

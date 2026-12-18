@@ -461,6 +461,15 @@ describe("preview_pilot pure validators, formatters & contract normalizers", () 
     assert.deepEqual(step.screenshots.map((s) => s.kind), ["before", "marked", "after"]);
   });
 
+  it("shows a structural DOM excerpt but never page text or attributes", () => {
+    const raw = { dom_snapshot: "0003_clear_betslip_dom.html", meta: { dom_outline: "<div><svg><use></use></svg></div>" } };
+    assert.equal(normalizeTimelineStep(raw).domOutline, raw.meta.dom_outline);
+    assert.equal(normalizeTimelineStep({ ...raw, dom_snapshot: "../raw.html" }).domName, null);
+    for (const unsafe of ["<input value='sensitive'>", "<script>", "<b>user</b>"]) {
+      assert.equal(normalizeTimelineStep({ ...raw, meta: { dom_outline: unsafe } }).domOutline, null);
+    }
+  });
+
   it("contains zero browser storage, zero console logging, zero innerHTML, and zero password inputs", () => {
     const src = readFileSync(new URL("./preview_pilot.js", import.meta.url), "utf8");
     assert.doesNotMatch(src, /\blocalStorage\b/);

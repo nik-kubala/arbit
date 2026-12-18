@@ -27,6 +27,7 @@ import zlib
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from decimal import Decimal
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -61,6 +62,7 @@ DEFAULT_MAX_TIMELINE_STEPS: int = 500
 ATTEMPT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{1,127}$")
 SCREENSHOT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}\.png$")
 _ACTION_SLUG_RE = re.compile(r"[^a-z0-9_]+")
+_DOM_TAG = re.compile(r"<(/?(?:div|span|button|input|label|svg|use|section|header|ul|li|p|a))(?=[\s/>])")
 _VALID_PHASES: frozenset[str] = frozenset({"before", "after", "marked", "error", "proof"})
 _VALID_STATUS_FILTERS: frozenset[str] = frozenset(
     {
@@ -671,6 +673,10 @@ class AuditAttemptSession:
                 if dom_snapshot is not None
                 else self._ingest_dom_input(dom_html, step_seq=seq, action=str(action), is_html_content=True)
             )
+            # The timeline can show structure, never page text, attributes or executable HTML.
+            if d_ref and isinstance(dom_html, str):
+                outline = "".join(f"<{m[1]}>" for m in islice(_DOM_TAG.finditer(dom_html), 128))
+                meta = {**(meta or {}), "dom_outline": outline}
             row: dict[str, Any] = {
                 "step_seq": seq,
                 "ts_utc": format_utc_iso(step_ts),
