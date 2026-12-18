@@ -2414,14 +2414,29 @@ class ExecBrokerHandler:
                 adapter, drv, browser_mode, _ready_ms = self._acquire_bookmaker(bookmaker)
                 target_url = str(req.get("url") or DEFAULT_SESSION_URLS[bookmaker])
                 nav = drv.goto(target_url, timeout_ms=25000)
-                health = adapter.check_session_health(
-                    response_meta=nav.to_response_meta(),
-                    audit=session,
-                    leg=req.get("leg"),
-                )
+                meta = nav.to_response_meta()
+                health = adapter.check_session_health(response_meta=meta, audit=session, leg=req.get("leg"))
+                result = _serialize_session_health(health)
+                if (temp_lock and bookmaker == "NikeSK" and result["status"] == "logged_out"
+                        and result["gate"] == "none" and not result["needs_attention"]
+                        and meta.get("status") == 200 and not meta.get("error_text")
+                        and result["detail"].startswith(("logged_out_selector:", "guest_marker_text:"))):
+                    from surebet.execution.adapters.relogin import NIKE_POSITIVE_AUTH_SELECTORS, wait_for_nike_account
+
+                    # Re-read the same tab, never navigate again or retry a blocked check.
+                    original_url = drv.url
+                    wait_for_nike_account(drv, deadline=time.monotonic() + 6.0)
+                    result = _serialize_session_health(adapter.check_session_health(response_meta=meta))
+                    conflict = result["status"] == "logged_out" and any(
+                        el.is_visible() for sel in NIKE_POSITIVE_AUTH_SELECTORS for el in drv.query_all(sel)
+                    )
+                    if not result["needs_attention"] and (conflict or drv.url != original_url):
+                        reason = "conflicting_session" if conflict else "session_page_changed"
+                        result.update(status="needs_attention", logged_in=False, healthy=False, balance_minor=None,
+                                      needs_attention=True, attention_reason=reason, detail=reason)
                 return {
                     "ok": True,
-                    "health": _serialize_session_health(health),
+                    "health": result,
                     "tab_count": self._slot_tab_count(bookmaker),
                     "browser_mode": browser_mode,
                 }

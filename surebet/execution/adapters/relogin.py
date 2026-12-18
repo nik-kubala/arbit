@@ -630,8 +630,19 @@ def wait_for_header_hydration(driver: Any, bookmaker: str, *, max_wait_sec: floa
         driver.wait_ms(200)
 
 
+def wait_for_nike_account(driver: Any, *, deadline: float) -> None:
+    """The guest header can render first. Never decide login from this wait alone."""
+    for _ in range(30):
+        remaining = int((deadline - time.monotonic()) * 1000)
+        if remaining <= 0:
+            return
+        if any(_any_visible(driver, sel) for sel in NIKE_POSITIVE_AUTH_SELECTORS[:2]):
+            return
+        driver.wait_ms(min(200, remaining))
+
+
 def _initial_session(driver: Any, bookmaker: str, url: str, timeout_ms: int,
-                     settle_sec: float, tab_count: int) -> dict[str, Any]:
+                     settle_sec: float, tab_count: int, *, keepalive: bool = False) -> dict[str, Any]:
     origin = _session_origin(bookmaker, url)
     if not origin or tab_count != 1:
         return inspect_session_dom(driver, bookmaker, {"status": None})
@@ -639,9 +650,15 @@ def _initial_session(driver: Any, bookmaker: str, url: str, timeout_ms: int,
     meta = nav.to_response_meta() if hasattr(nav, "to_response_meta") else dict(nav or {})
     if _origin(meta.get("url") or "") != origin:
         meta["error_text"] = "unexpected_origin"
+    deadline = time.monotonic() + settle_sec
     if meta.get("status") == 200 and not meta.get("error_text"):
         wait_for_header_hydration(driver, bookmaker, max_wait_sec=settle_sec)
-    return inspect_session_dom(driver, bookmaker, meta)
+    snap = inspect_session_dom(driver, bookmaker, meta)
+    if (keepalive and bookmaker == "NikeSK" and snap["guest_detected"]
+            and meta.get("status") == 200 and set(snap["guest_markers"]) <= set(NIKE_VISIBLE_GUEST_SELECTORS)):
+        wait_for_nike_account(driver, deadline=deadline)
+        snap = inspect_session_dom(driver, bookmaker, meta)
+    return snap
 
 
 def run_session_keepalive(
@@ -657,7 +674,7 @@ def run_session_keepalive(
     if bookmaker not in PILOT_BOOKMAKERS_SET:
         raise ValueError(f"Unsupported pilot bookmaker: {bookmaker!r}")
     url = target_url or DEFAULT_BOOKMAKER_SESSION_URLS[bookmaker]
-    snap = _initial_session(driver, bookmaker, url, timeout_ms, settle_sec, tab_count)
+    snap = _initial_session(driver, bookmaker, url, timeout_ms, settle_sec, tab_count, keepalive=True)
     return {
         "schema": KEEPALIVE_SCHEMA_VERSION,
         "ok": True,
@@ -928,4 +945,5 @@ __all__ = [
     "run_autofill_relogin",
     "run_session_keepalive",
     "wait_for_header_hydration",
+    "wait_for_nike_account",
 ]

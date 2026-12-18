@@ -569,8 +569,13 @@ class PilotSessionKeeper:
                 True,
             )
 
+        warm = raw.get("via_warm_pool") is True
+        via = "exec" if warm else "session"
         is_def, def_st, def_reason = self._is_deferred(raw)
         if is_def:
+            if (sess.keepalive_status, sess.keepalive_reason) != (def_st, def_reason):
+                code = def_reason if def_reason in ("mem_low", "mem_guard", "cpu_psi_high", "cpu_psi_guard") else def_st
+                log.warning("keepalive %s via=%s deferred=%s", bookmaker, via, code)
             self._store.record_keepalive_defer(bookmaker, status=def_st, reason=def_reason, now_ts=now)
             return (
                 {
@@ -585,9 +590,22 @@ class PilotSessionKeeper:
             )
 
         raw_status = str(raw.get("status") or "").strip().lower()
-        gate_blocked = bool(raw.get("gate_blocked"))
+        gate = raw.get("gate") if warm else raw.get("gate_kind")
+        gate_blocked = bool(raw.get("gate_blocked")) or gate not in (None, "", "none")
         needs_att = bool(raw.get("needs_attention")) or raw_status == "needs_attention" or gate_blocked
-        logged_in = bool(raw.get("logged_in")) and raw_status in ("logged_in", "healthy", "ok", "") and not needs_att
+        valid = raw.get("bookmaker") == bookmaker and raw.get("ok", True) is True
+        logged_in = (valid and not needs_att and raw_status == "logged_in" and raw.get("logged_in") is True
+                     and not raw.get("guest_detected") and raw.get("healthy", True) is True)
+        guest = (valid and raw_status == "logged_out" and raw.get("logged_in") is False
+                 and (raw.get("healthy") is False if warm else raw.get("guest_detected") is True))
+        if not logged_in and not guest and not needs_att:
+            needs_att = True
+            raw = {"attention_reason": "probe_inconclusive"}
+
+        if not logged_in or sess.keepalive_status.startswith("deferred_"):
+            last = sess.last_keepalive_at or sess.checked_at
+            log.warning("keepalive %s via=%s outcome=%s gap_sec=%s", bookmaker, via,
+                        "needs_attention" if needs_att else raw_status, int(now - last) if last else "unknown")
 
         if logged_in:
             checked_ts = parse_timestamp_float(raw.get("checked_at")) or now
@@ -627,7 +645,7 @@ class PilotSessionKeeper:
         if needs_att:
             # Blocking gate (2FA/CAPTCHA/WAF/HTTP error) -> NEVER attempt auto-relogin!
             reason = str(
-                raw.get("gate_kind")
+                (gate if gate_blocked else None)
                 or raw.get("attention_reason")
                 or raw.get("reason")
                 or "needs_attention"
@@ -701,7 +719,7 @@ class PilotSessionKeeper:
                 True,
             )
 
-        # auto_relogin_enabled=False -> persist logged_out, halt + alert if live pilot armed
+        # Periodic checks stop after logout. Report the transition even when no live pilot was armed.
         _sess_after, halted = self._store.update_session_state(
             bookmaker,
             {
@@ -716,12 +734,12 @@ class PilotSessionKeeper:
             },
             now_ts=now,
         )
-        if halted:
+        if halted or sess_fresh.logged_in:
             self._notify_vnc_once(
                 bookmaker,
                 "session_logged_out",
                 auto_relogin_attempted=False,
-                pilot_halted=True,
+                pilot_halted=halted,
                 prev_manual_vnc=sess_fresh.manual_vnc_required,
                 prev_logged_in=sess_fresh.logged_in,
             )
