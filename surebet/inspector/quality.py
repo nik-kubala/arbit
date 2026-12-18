@@ -87,6 +87,7 @@ class Scope:
     eligible: int = 0
     priced: int = 0
     expired_classified: int = 0
+    started_prematch: int = 0
     sports: set = field(default_factory=set)
     mapped_sports: set = field(default_factory=set)
     competitions: set = field(default_factory=set)
@@ -114,7 +115,10 @@ class Scope:
             self.unknown += 1
         oldest = None
         expired = unknown = priced = eligible = False
-        opened = f.status == OPEN
+        # Retained prematch rows still count towards coverage, not the age of refreshable prices.
+        started = not f.live and f.start is not None and f.start <= now
+        self.started_prematch += started
+        opened = f.status == OPEN and not started
         for m in f.markets:
             self.selections += len(m.selections)
             if not opened or m.status != OPEN:
@@ -161,7 +165,7 @@ class Scope:
                              "unknown": self.unknown, "sports": len(self.sports),
                              "competitions": len(self.competitions), "markets": self.markets,
                              "selections": self.selections},
-                "freshness": {"fixture": self.fixture_age.view(),
+                "freshness": {"started_prematch": self.started_prematch, "fixture": self.fixture_age.view(),
                               "market": {**self.market_age.view(), "expired_classified": self.expired_classified,
                                          "newest_at": self.newest_at},
                               "selection": self.selection_age.view()},

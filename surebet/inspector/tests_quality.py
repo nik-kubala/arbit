@@ -10,6 +10,22 @@ from .quality import MinuteCounts, QualityHistory, native_inputs, request_yield,
 from .tracker import Tracker
 
 
+def test_prematch_freshness_stops_at_kickoff_not_at_expiry():
+    market = Market("m", "A", (Selection("x", "X", 2.),))
+    future = Fixture("f", "Future", "1", 9590, 300, start=10600, markets=(market,))
+    past = replace(future, id="p", start=10000, confirmed_at=8020)
+    active = replace(future, id="a", confirmed_at=9990)
+    summary = summarize([future, past, active, replace(past, id="live", live=True)], 10000)
+    assert summary[False]["coverage"]["received"] == 3
+    for level in ("fixture", "market", "selection"):
+        ages = summary[False]["freshness"][level]
+        assert (ages["p95"], ages["expired"], ages["fresh"]) == (410, 1, 1)
+        assert summary[True]["freshness"][level]["p95"] == 1980
+    assert summary[False]["freshness"]["started_prematch"] == 1
+    assert summarize([past], 10000)[False]["freshness"]["selection"]["p95"] is None
+    assert summarize([replace(past, start=10100)], 10000)[False]["freshness"]["selection"]["p95"] == 1980
+
+
 def test_throughput():
     now = [1000.]
     clock = lambda: now[0]
@@ -368,6 +384,7 @@ def run():
                                       for i in range(20)))
     percentiles = summarize([sample], 1000)[False]["freshness"]["market"]
     assert [percentiles[k] for k in ("p50", "p90", "p95", "p99")] == [19, 35, 37, 39]
+    test_prematch_freshness_stops_at_kickoff_not_at_expiry()
     test_throughput()
     test_catalogue_price_after_detail_expiry()
     test_confirmation_then_redefinition()

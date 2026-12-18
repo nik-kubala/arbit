@@ -195,6 +195,16 @@ class FortunaIdentityTests(unittest.TestCase):
 
 
 class FortunaGuardTests(unittest.TestCase):
+    def test_period_in_slip_is_not_a_second_selection(self):
+        adapter = FortunaSKAdapter(FakeDriver())
+        row = FakeElement(text='Alfa - Beta\n1. polčas: oba tímy dajú gól : Áno\n2.15')
+        info = adapter._read_betslip_leg_info(row)
+        self.assertFalse(info.get('identity_conflict'))
+        for label, valid in (('1.polčas: oba tímy dajú gól', True), ('2.polčas: oba tímy dajú gól', False),
+                             ('1.polčas: oba tímy dajú gól 2.5', False)):
+            self.assertEqual(adapter._leg_labels_match(info, market=label, selection='Áno',
+                                                       event_name='Alfa - Beta'), valid)
+
     def test_absent_slip_is_not_empty_evidence(self):
         audit = Mock(spec=['record_step'])
         self.assertFalse(FortunaSKAdapter(FakeDriver()).clear_betslip(audit=audit))
@@ -267,6 +277,36 @@ class FortunaChromiumTests(unittest.TestCase):
         self.page = ctx.new_page()
         self.page.set_default_timeout(600)
         self.adapter = FortunaSKAdapter(self.page)
+
+    def test_first_half_card_and_scoped_empty_ticket(self):
+        for adapter in (self.adapter, self._cdp_adapter()):
+            self.page.set_content('''<div class="betslip-container-root"><div class="betslip text-small relative">
+                <div class="text-center"><p class="text-content-primary text-medium-copy font-bold">Tiket je prázdny</p></div>
+                <p>Ďalšia ponuka</p></div></div>
+                <div class="match-detail-card" aria-expanded="false" aria-label="2. polčas: oba tímy dajú gól">
+                <h2 onclick="window.wrong=true">2. polčas: oba tímy dajú gól</h2></div>
+                <div class="match-detail-card" aria-expanded="false" aria-label="1. polčas: oba tímy dajú gól">
+                <h2 onclick="this.nextElementSibling.hidden=false">1. polčas: oba tímy dajú gól</h2>
+                <button hidden class="odds-button" data-id="ufo:opt:1yn-04m-01q-00"
+                data-outcome='{"id":"ufo:opt:1yn-04m-01q-00","marketId":"ufo:mkt:1yn-04m-01q","displayType":"OPEN"}'>Áno</button></div>''')
+            _, found = adapter._find_selection_candidates(
+                market='1.polčas: oba tímy dajú gól', selection='Áno',
+                selection_id='ufo:opt:1yn-04m-01q-00', market_id='ufo:mkt:1yn-04m-01q')
+            self.assertEqual([el.inner_text() for el in found], ['Áno'])
+            self.assertFalse(self.page.evaluate('!!window.wrong'))
+            self.assertTrue(adapter._confirmed_empty()[0])
+            self.page.locator('.text-center').evaluate('el => el.hidden=true')
+            self.assertFalse(adapter._confirmed_empty()[0])
+
+    def test_live_ticket_after_guarded_svg_removal(self):
+        self.page.set_content(SLIP.replace('data-test="betslip"', 'class="betslip-container-root"><div class="betslip"')
+                              .replace("createElement('span')", "createElement('p')")
+                              .replace("className:'betslip-empty'", "className:'text-content-primary'"))
+        self.assertTrue(self.adapter.clear_betslip())
+        self.assertEqual(self.page.locator(LEG).count(), 0)
+        self.assertEqual(self.page.evaluate('events.length'), 1)
+        self.page.locator('.betslip p').evaluate('el => el.textContent="Nie je pravda, že Tiket je prázdny"')
+        self.assertFalse(self.adapter._confirmed_empty()[0])
 
     def test_payout_counts_dom_targets_not_selectors_or_equal_amounts(self):
         direct = '<span data-test="betslip-potential-win" class="betslip-payout">10,75 €</span>'

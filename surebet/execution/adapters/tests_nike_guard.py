@@ -63,6 +63,41 @@ class NikeGuardTest(unittest.TestCase):
         return self.adapter.prepare_leg(URL, 'Zápas', 'Trnava', 5, '1.90', market_id='555', selection_id='777',
                                         audit=audit)
 
+    def test_six_field_title_binds_event_market_and_tip(self):
+        event = 'Slovan – Trnava'
+        market = 'Slovan - Trnava: Obaja dajú gól 1.pol.'
+        title = f'Číslo zápasu: 21 | ID: 87 | Futbal - Liga | Slovan vs Trnava\n{market} | 18.12.2026 20:00 | Bet ID: 555'
+        row = ROW.replace('Zápas | Bet ID: 555', title).replace(' data-selection-id="777"', '').replace('>Trnava<', '>nie<')
+        slip = SLIP.replace('data-atid="te-slip"', 'class="infocentre-ticket"').replace('>Trnava<', '>nie<')
+        for variant in (row.replace('1.pol.', '2.pol.'), row.replace('1.pol.', '1.pol. 2.5'),
+                        row.replace('Slovan vs Trnava', 'Trnava vs Slovan'),
+                        row.replace('Bet ID: 555', 'Bet ID: 5550'), row.replace('>nie<', '>áno<'),
+                        row.replace(title, 'Bet ID: 555'),
+                        row.replace(title, 'Bet ID: 555').replace('<a ', 'Iný trh | <a '),
+                        row.replace('\n', ' '), row.replace('Futbal - Liga', market).replace('\n'+market, '\nIný'),
+                        row.replace('<a ', '<i title="bet id: 8"></i><a '), row):
+            with self.subTest(valid=variant == row):
+                self.document(HEADER + variant + slip)
+                result = self.adapter.prepare_leg(URL, market, 'nie', 5, '1.90', market_id='555',
+                                                  selection_id='777', event_name=event)
+                self.assertEqual(result.ready, variant == row, result.reason)
+                self.assertEqual(self.page.evaluate('clicks'), ['nie 1.95'] if variant == row else [])
+
+    def test_scoped_ticket_and_requested_row_precede_page_chrome(self):
+        self.document('<aside>' + 'x' * 530000 + '</aside>' + HEADER + ROW.replace('555', '5550')
+                      + ROW + SLIP.replace('data-atid="te-slip"', 'class="infocentre-ticket"'))
+        audit = Mock(spec=['record_step'])
+        audit.record_step.return_value = None
+        result = self.adapter.prepare_leg(URL, 'Zápas', 'Trnava', 5, '1.90', market_id='555', selection_id='777',
+                                          audit=audit)
+        self.assertTrue(result.ready, result.reason)
+        dom = next(c.kwargs['dom_html'] for c in audit.record_step.call_args_list if c.kwargs['action'] == 'open_match')
+        self.assertIn('infocentre-ticket', dom)
+        self.assertIn('Bet ID: 555"', dom)
+        self.assertNotIn('5550', dom)
+        self.assertNotIn('<aside>', dom)
+        self.assertNotIn('infobox-deposit', dom)
+
     def test_warm_exact_row_and_refusal_only(self):
         rows = ROW + ROW.replace('555', '5550').replace('pick()', 'throw Error()') * 200
         for banner in (COOKIE, ''):

@@ -1579,6 +1579,7 @@ class BaseBrowserExecutionAdapter:
             selectors if selectors is not None else self._default_selector_map()
         )
         self._audit = audit
+        self._audit_market: tuple[str, ...] = ()
         self._pilot_guard: PilotArmGuard = (
             pilot_guard if pilot_guard is not None else PilotArmGuard.disarmed()
         )
@@ -1633,18 +1634,27 @@ class BaseBrowserExecutionAdapter:
         except Exception:
             return None
 
+    def _audit_market_selectors(self, market, market_id, selection_id):
+        return ()
+
     def _capture_dom_html(self, selectors: Sequence[str] = ()) -> Optional[str]:
-        for sel in selectors:
-            try:
-                html_str = self._driver.outer_html(sel)
-                if html_str:
-                    return html_str
-            except Exception:
-                continue
-        try:
-            return self._driver.outer_html(None) or None
-        except Exception:
-            return None
+        def first(group):
+            for sel in group:
+                try:
+                    html = self._driver.outer_html(sel)
+                    if html:
+                        return html
+                except Exception:
+                    continue
+            return ""
+
+        # A document-sized snapshot can lose the entire ticket at the redaction byte limit.
+        if self._audit_market and selectors in (self._selectors.betslip_wrapper, self._selectors.market_container_selectors):
+            slip = first(self._selectors.betslip_wrapper)
+            market = first(self._audit_market)
+            if slip or market:
+                return slip + "\n" + market
+        return first(selectors) or first((None,)) or None
 
     def _record_audit(
         self,
@@ -2849,6 +2859,7 @@ class BaseBrowserExecutionAdapter:
             )
 
         # 1. Navigate to match_url.
+        self._audit_market = self._audit_market_selectors(market, market_id, selection_id)
         stage_timings["open_match_started_at"] = round(time.time(), 6)
         nav_t0 = time.monotonic()
         nav_resp: NavigationResponse = self._driver.goto(safe_url)

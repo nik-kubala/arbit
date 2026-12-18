@@ -155,8 +155,10 @@ def _render_red_ring_png(png_bytes: bytes, x: int, y: int) -> bytes | None:
         data_end = data_start + length
         if data_end + 4 > total_len:
             return None
+        if zlib.crc32(memoryview(png_bytes)[pos + 4:data_end]) != struct.unpack_from(">I", png_bytes, data_end)[0]:
+            return None
         if ctype == b"IHDR":
-            if length != 13:
+            if pos != len(PNG_MAGIC) or length != 13:
                 return None
             width, height, bit_depth, color_type, compression, filter_method, interlace = struct.unpack(
                 ">IIBBBBB", png_bytes[data_start:data_end]
@@ -165,8 +167,12 @@ def _render_red_ring_png(png_bytes: bytes, x: int, y: int) -> bytes | None:
         elif ctype == b"IDAT":
             idat_parts.append(bytes(png_bytes[data_start:data_end]))
         elif ctype == b"IEND":
+            if length or data_end + 4 != total_len:
+                return None
             break
         pos = data_end + 4
+    else:
+        return None
 
     if (
         not seen_ihdr
@@ -192,12 +198,13 @@ def _render_red_ring_png(png_bytes: bytes, x: int, y: int) -> bytes | None:
     try:
         decomp = zlib.decompressobj()
         raw = decomp.decompress(b"".join(idat_parts), expected_raw + 1)
-        if len(raw) != expected_raw or not decomp.eof:
+        if len(raw) != expected_raw or not decomp.eof or decomp.unused_data:
             return None
     except zlib.error:
         return None
 
     pixels = bytearray(height * stride)
+    zero_row = bytes(stride)
     for row in range(height):
         src_off = row * (1 + stride)
         ftype = raw[src_off]
@@ -211,6 +218,11 @@ def _render_red_ring_png(png_bytes: bytes, x: int, y: int) -> bytes | None:
                 a = pixels[dst_off + i - bpp] if i >= bpp else 0
                 pixels[dst_off + i] = (raw[src_row + i] + a) & 0xFF
         elif ftype == 2:
+            # PNG Up: a zero delta repeats the decoded row, not its filtered bytes.
+            if raw.startswith(zero_row, src_row):
+                if row:
+                    pixels[dst_off : dst_off + stride] = pixels[prev_off:dst_off]
+                continue
             for i in range(stride):
                 b = pixels[prev_off + i] if row > 0 else 0
                 pixels[dst_off + i] = (raw[src_row + i] + b) & 0xFF

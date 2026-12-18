@@ -275,7 +275,7 @@ FORTUNA_ACTIVE_SELECTORS = ActiveSelectorMap(
         ".market-title",
     ),
     # Betslip (verified live R21 clear/empty + R18 core selectors)
-    betslip_wrapper=('[data-test="betslip"]', ".betslip-container"),
+    betslip_wrapper=(".betslip-container-root .betslip", '[data-test="betslip"]', ".betslip-container"),
     betslip_leg=('[data-test="betslip-leg"]',),
     betslip_selection_id=("[data-selection-id]",),
     betslip_match=(
@@ -414,6 +414,10 @@ def _unique_outcome_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return fields
 
 
+def _market_label(text):
+    return re.sub(r"^([12])\.\s*(?=polčas\b)", r"\1. ", _norm_text(text), flags=re.I)
+
+
 def _leg_labels(raw: str) -> Optional[tuple[str, str, str]]:
     # Observed leg: optional kickoff, event, market : selection, odds, optional competition.
     lines = [text for line in raw.splitlines() if (text := _norm_text(line))]
@@ -440,9 +444,11 @@ def _leg_labels(raw: str) -> Optional[tuple[str, str, str]]:
     if len(lines) != 3 or not re.fullmatch(r"\d+[.,]\d{1,4}", lines[2]):
         return None
     event, label, _ = lines
-    if ":" in event or label.count(":") != 1:
+    market, sep, selection = label.rpartition(":")
+    if (":" in event or not sep or
+            (":" in market and not re.fullmatch(r"[12]\.\s*polčas:\s*[^:]+", market, re.I))):
         return None
-    market, selection = (part.strip() for part in label.split(":"))
+    market, selection = market.strip(), selection.strip()
     return (event, market, selection) if market and selection else None
 
 
@@ -576,9 +582,12 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
         # An unmounted slip during hydration is not proof of removal.
         _, markers = self._query_visible(self._selectors.betslip_empty_markers)
         if not markers:
-            _, markers = self._query_visible(self._selectors.betslip_wrapper)
+            wrapper, markers = self._query_visible(self._selectors.betslip_wrapper)
+            if wrapper == ".betslip-container-root .betslip" and len(markers) == 1:
+                markers = [p for p in markers[0].query_all("p.text-content-primary")
+                           if p.is_visible() and _norm_ci(p.inner_text()) == "tiket je prázdny"]
         if len(markers) == 1 and any(
-            _norm_ci(s) in _norm_ci(markers[0].inner_text()) for s in self._selectors.betslip_empty_texts
+            _norm_ci(s) == _norm_ci(markers[0].inner_text()) for s in self._selectors.betslip_empty_texts
         ):
             return True, "ok"
         return False, "empty_marker_missing"
@@ -919,14 +928,26 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
         event, market, selection = labels
         explicit = _norm_text(info["selection_text"])
         if ":" in explicit:
-            name, explicit = explicit.split(":", 1)
-            if _norm_ci(name) != _norm_ci(market):
+            name, explicit = explicit.rsplit(":", 1)
+            if _market_label(name).casefold() != _market_label(market).casefold():
                 info["identity_conflict"] = True
         if ((info["match_text"] and _norm_ci(info["match_text"]) != _norm_ci(event))
                 or (info["selection_text"] and _norm_ci(explicit) != _norm_ci(selection))):
             info["identity_conflict"] = True
         info.update(match_text=event, market_text=market, selection_text=selection)
         return info
+
+    def _leg_labels_match(self, leg_info, *, market, selection, event_name):
+        return super()._leg_labels_match(
+            {**leg_info, "market_text": _market_label(leg_info.get("market_text"))},
+            market=_market_label(market), selection=selection, event_name=event_name)
+
+    def _audit_market_selectors(self, market, market_id, selection_id):
+        if not selection_id or not re.fullmatch(r"[\w:.-]+", selection_id):
+            return ()
+        button = f'button.odds-button[data-id="{selection_id}"]'
+        label = _market_label(market).replace("\\", "\\\\").replace('"', '\\"')
+        return (f'.match-detail-card:has({button})', button, f'.match-detail-card[aria-label="{label}"]')
 
     @staticmethod
     def _native_pick_matches(el: BrowserElement, selection_id: Optional[str], market_id: Optional[str]) -> bool:
@@ -969,7 +990,7 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
 
     def _expand_collapsed_market_card(self, *, market: str) -> bool:
         """Expand a collapsed live FortunaSK ``div.match-detail-card[aria-expanded="false"]`` accordion."""
-        target = _norm_ci(market)
+        target = _market_label(market).casefold()
         if not target:
             return False
         # Strip trailing numeric line from market name (e.g. "Počet gólov 2.5" -> "počet gólov")
@@ -989,6 +1010,7 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
                     lbl = _norm_ci(h2s[0].inner_text())
             if not lbl:
                 continue
+            lbl = _market_label(lbl)
             if lbl == target or (base_target and lbl == base_target):
                 exact_hit = card
                 break

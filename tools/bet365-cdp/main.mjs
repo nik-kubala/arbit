@@ -679,7 +679,8 @@ async function siteLoop(box, key, label, home, Collector, evalTimeout = 35000) {
         await report({url: NIKE_ORIGIN + '/__surebet_state', data: {nike_lifecycle: 'reconnecting'}});
       }
       ledger = new ResourceLedger();
-      col = new Collector({...d, ...(isNike ? {generation} : {}), upload: report, evalAsync: e => tab.evaluateAsync(e, evalTimeout)});
+      col = new Collector({...d, ...(isNike ? {generation, uploadQueue: router.get(key)} : {}),
+        upload: report, evalAsync: e => tab.evaluateAsync(e, evalTimeout)});
       if (!networkPacedConfirmed(col)) {
         if (!box.toldPaced) {
           box.toldPaced = true;

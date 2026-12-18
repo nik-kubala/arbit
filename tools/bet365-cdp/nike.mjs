@@ -486,7 +486,7 @@ export class NikeCollector {
       this.stat.events = 0;
     }
     const pass = this.pass;
-    while (budget-- > 0 && pass.cursor < pass.chains.length && !this.blocked() && !this.halted()) {
+    while (budget-- > 0 && pass.cursor < pass.chains.length && !this.blocked() && !this.halted() && !this.uploadFull()) {
       const res = await this.page(pass.chains[pass.cursor], pass);
       if (res === 'stopped') return;
       if (res !== 'more') pass.cursor++;
@@ -683,6 +683,11 @@ export class NikeCollector {
     if (spare) return [spare, 'useful'];
     return null;
   }
+  uploadFull() {
+    // Leave room for in-flight responses, catalogue pages and C4. Never wait inside the pool.
+    const q = this.d.uploadQueue;
+    return q && (q.up.queue.length * 2 >= q.budget.keep || q.up.bytes * 2 >= q.budget.bytes);
+  }
   async priorityDetails(rows) {
     // Paralelný worker pool cez Wave 0 pool.mjs; všetky workery zdieľajú jeden AdaptiveRate.pace() v get().
     const tried = new Set();
@@ -691,7 +696,7 @@ export class NikeCollector {
     let picked = 0;
     let latestRows = rows;
     const runWorker = async () => {
-      while (picked < this.batch && !this.blocked()) {
+      while (picked < this.batch && !this.blocked() && !this.uploadFull()) {
         const choice = this.nextPriority(latestRows, this.d.now(), tried);
         if (!choice) break;
         const [row, lane] = choice;
@@ -903,7 +908,7 @@ export class NikeCollector {
   }
   async round({asyncLists = false} = {}) {
     this.stat.roundAt = this.d.now();
-    const listDue = !this.listsPromise && (this.pass !== null
+    const listDue = !this.listsPromise && !this.uploadFull() && (this.pass !== null
       ? this.d.now() - this.listAt >= this.roundSec - 0.5
       : (this.listAt === 0 || this.d.now() - this.listAt >= this.listIntervalSec - 0.5));
     if (listDue) {
@@ -991,12 +996,12 @@ export class NikeCollector {
           try { await this.d.upload({url: this.origin + '/__surebet_state', body: null, data: this.state()}); } catch (_) {}
         }
         if (!this.blocked()) {
-          if (!hotBusy) { hotBusy = true; this.hotOnce().catch(() => {}).finally(() => { hotBusy = false; }); }
+          if (!hotBusy && !this.uploadFull()) { hotBusy = true; this.hotOnce().catch(() => {}).finally(() => { hotBusy = false; }); }
           const before = this.stat.details;
           await this.round({asyncLists: this.site === 'nike'});
           // Kým ostáva splatná práca v detailoch a kolo spravilo pokrok, neuspi slučku na 1 s;
           // tempo drží AdaptiveRate / sieťový permit. Pri prázdnom kole alebo chybe spánok ostáva.
-          if (this.site === 'nike' && this.stat.details > before && !stopped() && this.hasDueWork()) continue;
+          if (this.site === 'nike' && this.stat.details > before && !stopped() && !this.uploadFull() && this.hasDueWork()) continue;
         }
         await this.d.sleep(1000);
       }

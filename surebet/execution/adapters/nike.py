@@ -72,6 +72,26 @@ NIKE_MY_TICKETS_FILTER_TABS = MappingProxyType(
 _NIKE_STORNO_LABEL_RE = re.compile(r"storno(?: tiketu|va[tť](?: tiket)?)?|zru[sš]i[tť] tiket", re.IGNORECASE)
 _COOKIE_DENY = '#cookie-veil.cookie-veil > .cookie-box > button.uc-deny-button[type="button"]:not([form]):not(form *)'
 _PREMATCH = '[data-game-state="PREMATCH"]'
+_NESTED_MARKET = '[data-game-state], [title*="Bet ID:" i]'
+
+
+def _title_matches(row, title, market_id, market, event_name):
+    parts = title.split("|")
+    if title.casefold().count("bet id:") != 1 or parts[-1].strip() != f"Bet ID: {market_id}":
+        return False
+    if len(parts) == 1:
+        # Legacy titles carry only the ID. Require the complete visible heading too.
+        heading, sep, _ = row.inner_text().partition("|")
+        return bool(sep) and _norm_ci(heading) == market
+    if len(parts) == 2:
+        return _norm_ci(parts[0]) == market
+    if len(parts) != 6:
+        return False
+    # In the portal title the fourth field is two lines: event, then complete market.
+    lines = parts[3].strip().splitlines()
+    teams = re.split(r" (?:-|–|—|vs\.?) ", _norm_ci(event_name))
+    return (len(lines) == 2 and len(teams) == 2 and all(teams)
+            and _norm_ci(lines[0]) == " vs ".join(teams) and _norm_ci(lines[1]) == market)
 
 NIKE_SELECTOR_PROVENANCE = MappingProxyType(
     {
@@ -158,7 +178,7 @@ NIKE_ACTIVE_SELECTORS = ActiveSelectorMap(
         "h3",
     ),
     # Betslip (verified live R21 empty & sticky submit + R18 core selectors)
-    betslip_wrapper=('[data-atid="te-slip"]', ".te-betslip"),
+    betslip_wrapper=(".infocentre-ticket", '[data-atid="te-slip"]', ".te-betslip"),
     betslip_leg=('[data-atid="ts-pick-view"]',),
     betslip_selection_id=("[data-selection-id]",),
     betslip_match=(
@@ -441,6 +461,11 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
             return None, []
         return sel, buttons
 
+    def _audit_market_selectors(self, market, market_id, selection_id):
+        if market_id and re.fullmatch(r"[0-9]+", market_id):
+            return (f'{_PREMATCH}[title$="Bet ID: {market_id}"]',)
+        return ()
+
     def _find_selection_candidates(
         self,
         *,
@@ -463,14 +488,12 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
         matched: list[BrowserElement] = []
         seen_nodes: set[Any] = set()
         for row in self._driver.query_all(row_selector):
-            title = _norm_text(row.get_attribute("title"))
-            parts = title.split("|")
-            if (title.casefold().count("bet id:") != 1 or parts[-1].strip() != f"Bet ID: {market_id}"
-                    or (len(parts) > 1 and _norm_ci(parts[0]) != target_mkt)):
+            title = row.get_attribute("title") or ""
+            if not _title_matches(row, title, market_id, target_mkt, event_name):
                 continue
             if not row.is_visible():
                 continue
-            if row.query_all('[data-game-state], [title*="Bet ID:"]'):
+            if row.query_all(_NESTED_MARKET):
                 continue  # Never take a different nested market's box from its ancestor.
             boxes = row.query_all('a[data-atid="n1-bet-box"]') or row.query_all('[data-atid="n1-bet-box"]')
             for box in boxes:
@@ -498,8 +521,9 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
         try:
             if (el is not box or not row.is_visible() or not box.is_visible()
                     or row.get_attribute("data-game-state") != "PREMATCH"
-                    or _norm_text(row.get_attribute("title")) != title
-                    or row.query_all('[data-game-state], [title*="Bet ID:"]')):
+                    or row.get_attribute("title") != title
+                    or not _title_matches(row, title, market_id, _norm_ci(market), event_name)
+                    or row.query_all(_NESTED_MARKET)):
                 return False
             # Playwright's locator is row-scoped. CDP keeps the node even if it moves.
             if isinstance(box, ActiveCdpElement) and not any(

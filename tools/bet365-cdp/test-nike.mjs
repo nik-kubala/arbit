@@ -26,6 +26,28 @@ function world(handler, extra = {}) {
   return w;
 }
 
+// A slow Gateway must not turn a successful capture into an evicted upload.
+{
+  const w = world(() => FIX.details[0]);
+  const uploadQueue = {up: {queue: [], bytes: 0}, budget: {keep: 120, bytes: 24 * 1024 * 1024}};
+  const c = new NikeCollector({...w.d, uploadQueue, networkPaced: true});
+  w.plan.detail = {nike: [['123', 0, 0, null, null, 0]]};
+  uploadQueue.up.queue.length = 94;
+  await c.details();
+  assert.equal(w.calls.length, 0);
+  assert.equal(c.attempt.has('123'), false);
+  uploadQueue.up.queue.length = 0;
+  uploadQueue.up.bytes = 19 * 1024 * 1024;
+  await c.details();
+  assert.equal(w.calls.length, 0);
+  await c.detail('456', () => true, {waitForReceipt: true});
+  assert.equal(w.calls.length, 1, 'C4 must not wait behind bulk uploads');
+  uploadQueue.up.bytes = 0;
+  await c.details();
+  assert.equal(w.calls.length, 2);
+  assert.ok(w.calls[1].path.endsWith('=123'));
+}
+
 // Neúspešný fetch sám nepreukazuje stratu karty. Stav kontextu zisťujeme lokálne, bez požiadavky na web.
 for (const [origin, expected] of [[NIKE_ORIGIN, 'stopped'], ['https://example.invalid', 'page']]) {
   const w = world(() => 0);
