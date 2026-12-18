@@ -292,6 +292,10 @@ export class StakeCollector {
     }
     return this.pool;
   }
+  uploadFull() {
+    const q = this.d.uploadQueue;
+    return q && (q.up.queue.length * 2 >= q.budget.keep || q.up.bytes * 2 >= q.budget.bytes);
+  }
   scheduleRefill() {
     if (!this._running || this._stopped || this._stopCheck?.() || this.blocked() || this._refillTimer) return;
     this._refillTimer = setImmediate(() => {
@@ -305,7 +309,8 @@ export class StakeCollector {
     if (this.busy.has(key)) return null;
     const pool = this.ensurePool();
     this.busy.add(key);
-    const sub = pool.submit(key, fn, {layer, priority});
+    // Medzi naplánovaním a štartom sa fronta môže zaplniť. Worker nesmie čakať na odoslanie.
+    const sub = pool.submit(key, layer === 'publish_verify' ? fn : () => this.uploadFull() ? null : fn(), {layer, priority});
     sub.promise.catch(() => {}).finally(() => {
       this.busy.delete(key);
       this.scheduleRefill();
@@ -440,6 +445,7 @@ export class StakeCollector {
     let pages = 0, srl = 0, ok = false, capHit = false;
     for (let page = 0; page < MAX_DISC_PAGES; page++) {
       if (this.blocked()) break;
+      if (this.uploadFull()) return false;
       const data = await this.gql(Q_DISCOVER, {sport, offset: page * DISC_LIMIT}, 'discovery');
       if (!data || data.errors) break;
       const sp = data.slugSport;
@@ -723,6 +729,8 @@ export class StakeCollector {
     let pageYield = 0, whole = false, pageCount = 0;
     for (let i = 0; i < pages; i++) {
       if (this.blocked()) break;
+      // Neuzavri čiastočný prechod ani neposúvaj passAt. Po odľahčení začni novým tokenom.
+      if (this.uploadFull()) return false;
       const started = this.d.now();
       // Prvá stránka bez offsetu; pri ďalších stránkach chyba nesmie autorizovať odstránenie.
       const query = gw && i > 0 ? Q_FULL_P : Q_FULL;
@@ -1045,7 +1053,7 @@ export class StakeCollector {
   async schedule() {
     // Držíme v obraze len toľko práce, koľko workerov dokáže prekryť – ďalšie by vo fronte zastarávali.
     for (;;) {
-      if (this.blocked()) return;
+      if (this.blocked() || this.uploadFull()) return;
       const pool = this.ensurePool();
       const st = pool.status();
       if (st.queued + st.active_workers >= this.poolSize + this.pagesAhead) return;

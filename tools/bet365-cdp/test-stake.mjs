@@ -9,6 +9,7 @@ import * as stakeMod from './stake.mjs';
 import {StakeCollector, validRow, trimFixture, mkeyOf, Q_ESPORTS, Q_DISCOVER, Q_FULL, Q_FULL_P, Q_DETAIL,
   PAGE, DISC_LIMIT, MAX_DISC_PAGES, STAKE_ORIGIN, PRE_MAX_AGE, UNIFIED_MAX_AGE} from './stake.mjs';
 import {overlapSnapshot} from './overlap.mjs';
+import {createQueue} from './queue.mjs';
 
 const fixture = (i, priced = false, opts = {}) => ({
   id: opts.id !== undefined ? opts.id : 1000000 + i,
@@ -370,6 +371,59 @@ for (const [extensions, status] of [[{code: 'FORBIDDEN'}, 403], [{code: 'UNAUTHE
   assert.equal(c.state().boosted, 0);
   w.plan = {at: 5000, disabled: [], boost: {stake: ['1000001']}};
   assert.equal(c.state().boosted, 1, 'boost je viditeľný v stave');
+}
+
+{
+  const w = world(q => isDetail(q) ? {data: {slugFixture: fixture(1, true)}} : fxPage([fixture(1, true)]),
+    {stake_workers: 1}, {at: 5000, disabled: []});
+  const budget = {keep: 12, bytes: 1024 * 1024};
+  const q = w.d.uploadQueue = {...createQueue({...budget, size: 1, now: w.d.now, isStopped: () => true,
+    api: async () => ({ok: true, json: async () => ({ok: true, accepted: 1})})}), budget};
+  w.d.upload = (item, opts) => opts?.waitForReceipt ? q.receipt(item) : q.up.queue.push(item);
+  const c = new StakeCollector(w.d);
+  const keys = Array.from({length: 24}, (_, i) => `soccer|cat/t${i}`);
+  seed(c, w, keys);
+  c.sports.set('soccer', {at: w.t});
+  async function burst() {
+    await c.schedule();
+    for (let i = 0; i < 50 && c.busy.size; i++) await new Promise(resolve => setImmediate(resolve));
+    assert.equal(c.busy.size, 0);
+  }
+  for (let i = 0; i < 10; i++) await burst();
+  assert.deepEqual([w.calls.length, q.up.queue.length, q.up.dropped], [6, 6, 0]);
+  assert.equal((await c.verifyFixture({fixture_id: '1000001', deadline_at: w.t + 30})).status, 'refreshed');
+  assert.equal(q.up.queue.length, 6, 'C4 predbieha bulk aj na prahu');
+  await q.flush();
+  await burst();
+  assert.equal(w.calls.length, 8, 'po uvoľnení sa plánovanie obnoví');
+  while (q.up.queue.length) await q.flush();
+  q.up.queue.push({data: 'x'.repeat(budget.bytes / 2)});
+  await burst();
+  assert.equal(w.calls.length, 8, 'samostatný bajtový limit');
+  await q.flush();
+  await burst();
+  assert.equal(q.up.dropped, 0);
+  assert.ok(w.calls.length > 8);
+  c.stop();
+}
+
+{
+  const w = world((_, v) => fxPage(v.offset ? [] : Array.from({length: PAGE}, (_, i) => fixture(i))),
+    {}, {at: 5000, disabled: []});
+  const q = w.d.uploadQueue = {up: {queue: w.sent, bytes: 0}, budget: {keep: 2, bytes: 1000000}};
+  const c = new StakeCollector(w.d), key = 'soccer|cat/page';
+  seed(c, w, [key]);
+  assert.equal(await c.pass(key), false);
+  assert.equal(w.calls.length, 1);
+  assert.equal(c.tours.get(key).passAt, 0);
+  const first = w.sent.pop().data;
+  assert.equal(first.more, true);
+  w.t++;
+  q.budget.keep = 6;
+  assert.equal(await c.pass(key), true);
+  assert.deepEqual(w.sent.map(it => it.data.page), [0, 1]);
+  assert.notEqual(w.sent[0].data.pass, first.pass);
+  c.stop();
 }
 
 // --- 15. Revalidácia: Gateway rieši fresh_enough pred dispatchom -> aj bez force_fresh vždy čerstvý detail, presný dôkaz slug+id

@@ -1128,6 +1128,7 @@ async function stakeLoop() {
         stakeLc.lease() !== lease || (isServerGeneration(stakeServerGen()) && stakeServerGen() > lease.serverGen) ||
         tab.closed || !!ledger.incomplete;
       const col = new StakeCollector({...d, off: lost, networkPaced: true, generation: lease.serverGen,
+        uploadQueue: router.get('stake'),
         evalAsync: e => tab.evaluateAsync(e, 30000), upload: (item, opts) => stakeUpload(item, lease, opts)});
       if (!networkPacedConfirmed(col)) {
         if (!stake.toldPaced) {
