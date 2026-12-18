@@ -345,6 +345,46 @@ class TestPilotStoreSessionResilience(unittest.TestCase):
 
 
 class TestPilotSessionKeeper(unittest.TestCase):
+    def test_nike_late_check_preserves_defer_evidence_and_reports_one_loss(self):
+        now = 1765920000.0
+        bridge = _FakeSessionBridge()
+        tg = _MockTelegramCapture()
+        deferred = {"deferred": True, "defer_reason": "mem_low"}
+        guest = {"bookmaker": "NikeSK", "status": "logged_out", "logged_in": False, "guest_detected": True}
+        bridge.keepalive_replies["NikeSK"] = [deferred, deferred, guest]
+        with PilotStore(":memory:", clock=lambda: now) as store:
+            store.update_session_state("NikeSK", {"status": "logged_in", "logged_in": True,
+                                       "last_checked_at": now, "last_keepalive_at": now}, now_ts=now)
+            keeper = PilotSessionKeeper(store, bridge, telegram_notifier=PilotTelegramNotifier(sender=tg))
+            with self.assertLogs("surebet.execution.pilot_session_keeper", level="WARNING") as logs:
+                for delay in (1200, 1230):
+                    keeper.run_cycle(now_ts=now + delay, bookmakers=("NikeSK",))
+                    self.assertEqual(store.get_session("NikeSK").checked_at, now)
+                lost = keeper.run_cycle(now_ts=now + 2040, bookmakers=("NikeSK",))
+            self.assertEqual(lost["NikeSK"]["outcome"], "logged_out")
+            self.assertEqual(sum("mem_low" in line for line in logs.output), 1)
+            self.assertTrue(any("via=session" in line and "logged_out" in line and "2040" in line for line in logs.output))
+            self.assertEqual(keeper.run_cycle(now_ts=now + 3600, bookmakers=("NikeSK",)), {})
+            keeper.run_cycle(now_ts=now + 3610, force=True, bookmakers=("NikeSK",))
+            self.assertEqual(len(tg.sent), 1)
+            self.assertFalse(store.get_config().halted)
+            self.assertNotIn(("relogin", "NikeSK"), bridge.calls)
+
+    def test_unknown_health_never_triggers_relogin_or_renews_session(self):
+        now = 1765920000.0
+        for reply in ({"status": "unknown"}, {"status": "logged_out", "logged_in": False, "guest_detected": False},
+                      {"status": "logged_in", "logged_in": "false"},
+                      {"status": "logged_in", "logged_in": True, "bookmaker": "FortunaSK"},
+                      {"ok": False, "status": "logged_in", "logged_in": True}):
+            with self.subTest(reply=reply), PilotStore(":memory:", clock=lambda: now) as store:
+                store.update_config({"auto_relogin_enabled": True}, now_ts=now)
+                bridge = _FakeSessionBridge()
+                bridge.keepalive_replies["NikeSK"] = [reply]
+                result = PilotSessionKeeper(store, bridge).run_cycle(force=True, bookmakers=("NikeSK",))
+                self.assertEqual(bridge.calls, [("keepalive", "NikeSK")])
+                self.assertEqual(result["NikeSK"]["outcome"], "manual_vnc_required")
+                self.assertIsNone(store.get_session("NikeSK").last_keepalive_at)
+
     def test_serialized_keepalive_stagger_and_balance_update(self) -> None:
         now = 1765910000.0
         sleeps: list[float] = []
