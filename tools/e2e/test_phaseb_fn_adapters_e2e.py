@@ -564,6 +564,7 @@ class PhaseBFNAdaptersE2ETest(unittest.TestCase):
                     Decimal("2.05"),
                     selection_id=tgt["selection_id"],
                     market_id=tgt["market_id"],
+                    event_name=tgt["event_name"],
                 )
                 self.assertFalse(prep.ready)
                 self.assertEqual(prep.status, AdapterPrepareStatus.ODDS_DROPPED)
@@ -590,6 +591,7 @@ class PhaseBFNAdaptersE2ETest(unittest.TestCase):
                     Decimal("2.05"),
                     selection_id=tgt["selection_id"],
                     market_id=tgt["market_id"],
+                    event_name=tgt["event_name"],
                 )
                 self.assertTrue(prep.ready)
 
@@ -671,6 +673,7 @@ class PhaseBFNAdaptersE2ETest(unittest.TestCase):
                     Decimal("2.05"),
                     selection_id=tgt["selection_id"],
                     market_id=tgt["market_id"],
+                    event_name=tgt["event_name"],
                 )
                 self.assertFalse(capped.ready)
                 self.assertEqual(capped.status, AdapterPrepareStatus.STAKE_CAPPED)
@@ -688,6 +691,7 @@ class PhaseBFNAdaptersE2ETest(unittest.TestCase):
                         Decimal("2.05"),
                         selection_id=tgt["selection_id"],
                         market_id=tgt["market_id"],
+                        event_name=tgt["event_name"],
                     )
                     self.assertFalse(res_bad.ready)
                     self.assertEqual(
@@ -707,6 +711,7 @@ class PhaseBFNAdaptersE2ETest(unittest.TestCase):
                     Decimal("2.05"),
                     selection_id=tgt["selection_id"],
                     market_id=tgt["market_id"],
+                    event_name=tgt["event_name"],
                 )
                 self.assertTrue(prep_ok.ready)
                 cap_attr = "data-test" if book == "FortunaSK" else "data-atid"
@@ -748,6 +753,7 @@ class PhaseBFNAdaptersE2ETest(unittest.TestCase):
         f_prep = fort.prepare_leg(
             f_url, f_tgt["market"], f_tgt["selection"], 10, Decimal("2.05"),
             selection_id=f_tgt["selection_id"], market_id=f_tgt["market_id"], leg="LEG1",
+            event_name=f_tgt["event_name"],
         )
         self.assertTrue(f_prep.ready)
         f_sub = fort.submit_leg(f_prep, dry_run=False, leg="LEG1", receipt_timeout_s=5.0)
@@ -759,6 +765,7 @@ class PhaseBFNAdaptersE2ETest(unittest.TestCase):
         n_prep = nike.prepare_leg(
             n_url, n_tgt["market"], n_tgt["selection"], 10, Decimal("2.05"),
             selection_id=n_tgt["selection_id"], market_id=n_tgt["market_id"], leg="LEG2",
+            event_name=n_tgt["event_name"],
         )
         self.assertTrue(n_prep.ready)
         n_sub = nike.submit_leg(n_prep, dry_run=False, leg="LEG2", receipt_timeout_s=5.0)
@@ -982,6 +989,7 @@ class PhaseBFNAdaptersE2ETest(unittest.TestCase):
                         Decimal("2.05"),
                         selection_id=tgt["selection_id"],
                         market_id=tgt["market_id"],
+                        event_name=tgt["event_name"],
                     )
                     self.assertTrue(prep.ready)
                     self.assertEqual(srv.submit_hits, 0)
@@ -1045,6 +1053,7 @@ class PhaseBFNAdaptersE2ETest(unittest.TestCase):
                         Decimal("2.05"),
                         selection_id=tgt["selection_id"],
                         market_id=tgt["market_id"],
+                        event_name=tgt["event_name"],
                     )
                     self.assertFalse(prep.ready)
                     self.assertEqual(prep.status, AdapterPrepareStatus.SESSION_UNHEALTHY)
@@ -1091,6 +1100,7 @@ class PhaseBFNAdaptersE2ETest(unittest.TestCase):
                     Decimal("2.05"),
                     selection_id=tgt["selection_id"],
                     market_id=tgt["market_id"],
+                    event_name=tgt["event_name"],
                 )
                 self.assertTrue(prep.ready)
                 # Inject live guest login button onto page right before submit_leg
@@ -1178,6 +1188,7 @@ class PhaseBFNAdaptersE2ETest(unittest.TestCase):
                     Decimal("2.05"),
                     selection_id=tgt["selection_id"],
                     market_id=tgt["market_id"],
+                    event_name=tgt["event_name"],
                 )
                 self.assertTrue(prep.ready, f"{book} prepare with secret canaries failed: {prep}")
                 dry_res = adapter.submit_leg(prep, dry_run=True)
@@ -1329,6 +1340,7 @@ class PhaseBFNAdaptersE2ETest(unittest.TestCase):
                 prep = adapter.prepare_leg(
                     url, tgt["market"], tgt["selection"], 10, Decimal("2.05"),
                     selection_id=tgt["selection_id"], market_id=tgt["market_id"],
+                    event_name=tgt["event_name"],
                 )
                 self.assertFalse(prep.ready)
                 self.assertEqual(prep.status, AdapterPrepareStatus.BETSLIP_NOT_EMPTY)
@@ -1344,6 +1356,7 @@ class PhaseBFNAdaptersE2ETest(unittest.TestCase):
                 prep = adapter.prepare_leg(
                     url, tgt["market"], tgt["selection"], 10, Decimal("2.05"),
                     selection_id=tgt["selection_id"], market_id=tgt["market_id"],
+                    event_name=tgt["event_name"],
                 )
                 self.assertFalse(prep.ready)
                 self.assertIn(
@@ -1364,6 +1377,7 @@ class PhaseBFNAdaptersE2ETest(unittest.TestCase):
                 prep = adapter.prepare_leg(
                     url, tgt["market"], tgt["selection"], 10, Decimal("2.05"),
                     selection_id=tgt["selection_id"], market_id=tgt["market_id"],
+                    event_name=tgt["event_name"],
                 )
                 self.assertFalse(prep.ready)
                 self.assertEqual(prep.status, AdapterPrepareStatus.SELECTION_AMBIGUOUS)

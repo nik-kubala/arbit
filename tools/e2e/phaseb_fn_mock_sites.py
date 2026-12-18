@@ -1186,7 +1186,9 @@ class MockBookmakerSiteServer:
                 f'<div data-atid="bets-opponents">{_html.escape(event_name)}</div>'
                 '<div data-atid="bet-info-time">20:00</div>'
                 f'<div data-game-state="PREMATCH" data-market="{_html.escape(market_name)}" '
-                f'title="{_html.escape(market_name)} | {_html.escape(event_name)} | Bet ID: {_html.escape(market_id)}">'
+                f'title="Futbal | Slovensko | {_html.escape(str(cfg["competition"]))} | '
+                f'{_html.escape(event_name.replace(" - ", " vs "))}&#10;{_html.escape(market_name)} '
+                f'| PREMATCH | Bet ID: {_html.escape(market_id)}">'
                 f'<h2>{_html.escape(market_name)}</h2>'
                 f'<div class="offer-grid">{sel_buttons_html}</div>'
                 "</div></div>"
