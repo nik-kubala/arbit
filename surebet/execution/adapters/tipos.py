@@ -249,6 +249,8 @@ class _TiposPreparation(BaseBrowserExecutionAdapter):
         return False
 
     def _detect_bookmaker_logged_out(self, body_raw):
+        if 'logout-rg' in (self.driver.url or '').lower():
+            return 'tipos_logout_rg'
         wrapper = self._wrapper()
         if wrapper and wrapper[0] is False:
             return 'tipos_guest'

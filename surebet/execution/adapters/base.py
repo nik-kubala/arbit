@@ -1692,6 +1692,7 @@ class BaseBrowserExecutionAdapter:
         after_screenshot: Optional[bytes] = None,
         dom_snapshot: Optional[str] = None,
         mark_click: bool = False,
+        marker_source: Optional[str] = None,
         meta: Optional[Mapping[str, Any]] = None,
     ) -> Optional[int]:
         target_audit = self._resolve_audit(audit)
@@ -1710,7 +1711,14 @@ class BaseBrowserExecutionAdapter:
         frame_url = sanitize_text(self._driver.url)
 
         eff_mark = bool(mark_click and click_dict is not None)
-        marker_source = "before" if before_screenshot is not None else "after"
+        if marker_source is not None and marker_source not in ("before", "after"):
+            raise ValueError(f"marker_source must be 'before' or 'after', got {marker_source!r}")
+        if marker_source == "after" and after_screenshot is not None:
+            eff_marker_source = "after"
+        elif marker_source == "before" and before_screenshot is not None:
+            eff_marker_source = "before"
+        else:
+            eff_marker_source = "before" if before_screenshot is not None else "after"
         step_ts = self._now()
 
         from ..pilot_audit import AuditAttemptSession
@@ -1766,7 +1774,7 @@ class BaseBrowserExecutionAdapter:
             "after_png": after_screenshot,
             "dom_html": sanitized_dom,
             "mark_click": eff_mark,
-            "marker_source": marker_source,
+            "marker_source": eff_marker_source,
             "meta": dict(meta) if meta else None,
             "ts": step_ts,
         }
@@ -1822,7 +1830,11 @@ class BaseBrowserExecutionAdapter:
                     png_bytes=after_screenshot,
                 )
             if eff_mark and click_dict is not None and callable(save_screenshot_fn):
-                src_png = before_screenshot if before_screenshot is not None else after_screenshot
+                src_png = (
+                    after_screenshot
+                    if (eff_marker_source == "after" and after_screenshot is not None)
+                    else (before_screenshot if before_screenshot is not None else after_screenshot)
+                )
                 if src_png is not None and src_png.startswith(b"\x89PNG\r\n\x1a\n"):
                     marked_bytes = render_click_marker_png(src_png, click_dict)
                     marked_name = _call_session_save_screenshot(
@@ -3340,7 +3352,7 @@ class BaseBrowserExecutionAdapter:
                 audit_seq=seq,
             )
         pick_text = _norm_text(target_el.inner_text())
-        before_pick_png = self._safe_screenshot()
+        before_pick_png = None if self._minimal_prep_screenshots else self._safe_screenshot()
         if not pick_matches() or _native_ids(target_el) != pick_ids:
             return _fail(AdapterPrepareStatus.SELECTION_AMBIGUOUS, "selection_changed_before_click", health=health)
         final_pick_odds = self._read_candidate_odds(target_el)
@@ -3403,6 +3415,7 @@ class BaseBrowserExecutionAdapter:
             after_screenshot=after_pick_png,
             dom_snapshot=betslip_dom,
             mark_click=True,
+            marker_source="after" if self._minimal_prep_screenshots else "before",
         )
 
         # Re-check session health after click (in case click triggered login modal / 2FA / WAF).
@@ -3576,7 +3589,7 @@ class BaseBrowserExecutionAdapter:
                 leg_identity=identity,
             )
 
-        before_stake_png = self._safe_screenshot()
+        before_stake_png = None if self._minimal_prep_screenshots else self._safe_screenshot()
         if not self._still_valid(identity, min_odds) or not self._stake_field_matches(stake_el, stake_sel):
             return _fail(AdapterPrepareStatus.SELECTION_AMBIGUOUS, "identity_changed_before_stake",
                          health=post_pick_health)
@@ -3644,6 +3657,7 @@ class BaseBrowserExecutionAdapter:
             after_screenshot=after_stake_png,
             dom_snapshot=after_stake_dom,
             mark_click=True,
+            marker_source="after" if self._minimal_prep_screenshots else "before",
         )
         if not fill_ok:
             return _fail(

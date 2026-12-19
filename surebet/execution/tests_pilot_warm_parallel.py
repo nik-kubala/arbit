@@ -594,7 +594,7 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
             drv = _FakeWarmDriver(bookmaker)
             drv_map[bookmaker] = drv
             return {
-                "adapter": adapters_by_bk[bookmaker],
+                "adapter": adapters_by_bk.get(bookmaker) or _FakeWarmAdapter(bookmaker),
                 "driver": drv,
                 "profile_path": prof,
                 "tab_count": 1,
@@ -650,14 +650,15 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
                 self.assertEqual(st0["browsers"]["FortunaSK"]["state"], "off")
                 self.assertEqual(st0["browsers"]["NikeSK"]["state"], "off")
 
-                # 2) Staggered warm_sync(True): FortunaSK first -> >=0.15s stagger -> NikeSK; parked on about:blank
+                # 2) Staggered warm_sync(True): FortunaSK -> NikeSK -> Tipos; parked on about:blank (fake driver)
                 st_ready = pool.warm_sync(True, reason="mode_dry_run", blocking=True)
-                self.assertEqual([bk for bk, _ in launch_log], ["FortunaSK", "NikeSK"])
+                self.assertEqual([bk for bk, _ in launch_log], ["FortunaSK", "NikeSK", "Tipos"])
                 self.assertGreaterEqual(launch_log[1][1] - launch_log[0][1], 0.12)
+                self.assertGreaterEqual(launch_log[2][1] - launch_log[1][1], 0.12)
                 self.assertTrue(st_ready["desired_warm"])
                 self.assertEqual(st_ready["state"], "ready")
-                self.assertEqual(st_ready["total_rss_mib"], 808.0)
-                for bk in ("FortunaSK", "NikeSK"):
+                self.assertEqual(st_ready["total_rss_mib"], 1098.0)
+                for bk in ("FortunaSK", "NikeSK", "Tipos"):
                     b = st_ready["browsers"][bk]
                     self.assertEqual(b["state"], "ready")
                     self.assertEqual(b["browser_mode"], "warm")
@@ -666,12 +667,12 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
                     self.assertGreaterEqual(drivers[bk].park_calls, 1)
                     self.assertEqual(drivers[bk].url, "about:blank")
 
-                # 3) Clean teardown closes BOTH slots and clears Saved Session Tabs
+                # 3) Clean teardown closes ALL warm slots and clears Saved Session Tabs
                 st_off = pool.warm_sync(False, reason="mode_off", blocking=True)
                 self.assertEqual(st_off["state"], "off")
                 self.assertFalse(st_off["desired_warm"])
-                self.assertEqual({bk for bk, _ in close_log}, {"FortunaSK", "NikeSK"})
-                for bk in ("FortunaSK", "NikeSK"):
+                self.assertEqual({bk for bk, _ in close_log}, {"FortunaSK", "NikeSK", "Tipos"})
+                for bk in ("FortunaSK", "NikeSK", "Tipos"):
                     self.assertFalse((profiles_dir / bk / "Default" / "Sessions" / "Tabs_12345").exists())
 
                 # 4) High CPU PSI (>= 32.0) blocks warm startup -> degraded, reason=cpu_psi_guard, 0 launches!
@@ -877,7 +878,7 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
             with _ExecBrokerThread(sock_path, handler):
                 ec = UnixSocketExecClient(sock_path)
                 ec.warm_sync(True, reason="mode_dry_run", blocking=True)
-                self.assertEqual(len(launch_log), 2)
+                self.assertEqual(len(launch_log), 3)
 
                 # Simulate NikeSK Chromium crash!
                 alive_flags["NikeSK"] = False
@@ -900,8 +901,8 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
                 assert opp is not None
                 res = engine.execute_opportunity(opp, now_ts=now_ts)
                 self.assertEqual(res.status, PilotAttemptStatus.DRY_RUN_COMPLETE, res.reason)
-                # NikeSK relaunched once via cold_fallback; FortunaSK stayed warm!
-                self.assertEqual([bk for bk, _ in launch_log], ["FortunaSK", "NikeSK", "NikeSK"])
+                # NikeSK relaunched once via cold_fallback; FortunaSK & Tipos stayed warm!
+                self.assertEqual([bk for bk, _ in launch_log], ["FortunaSK", "NikeSK", "Tipos", "NikeSK"])
                 wf = res.latency_waterfall
                 self.assertIsNotNone(wf)
                 assert wf is not None
@@ -1106,7 +1107,7 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
                 self.assertIsInstance(wf["parallel_prep_wall_ms"], int)
                 self.assertGreaterEqual(wf["parallel_prep_wall_ms"], 40)
                 self.assertEqual(wf["peak_cpu_psi_avg10"], 8.25)
-                self.assertEqual(wf["peak_mem_mib"], 808.0)
+                self.assertEqual(wf["peak_mem_mib"], 1098.0)
 
                 attempt_json = json.loads((audit_dir / res.attempt_id / "attempt.json").read_text(encoding="utf-8"))
                 self.assertEqual(attempt_json["latency_waterfall"]["schema_version"], PILOT_LATENCY_WATERFALL_SCHEMA)
@@ -2012,7 +2013,7 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
                 wp_now = ec.warm_status()["warm_pool"]
                 self.assertEqual(wp_now["state"], "off")
                 self.assertFalse(wp_now["desired_warm"])
-                self.assertEqual({bk for bk, _ in close_log}, {"FortunaSK", "NikeSK"})
+                self.assertEqual({bk for bk, _ in close_log}, {"FortunaSK", "NikeSK", "Tipos"})
 
     def _make_clear_pool_and_handler(
         self,

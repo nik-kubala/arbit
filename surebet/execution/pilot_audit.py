@@ -87,19 +87,14 @@ def _apply_pilot_dom_residuals(text: str) -> str:
 
 def _sanitize_dom_html_once(text: str, *, already_sanitized: bool = False) -> bytes:
     """Single-pass DOM redaction with safe UTF-8 truncation to ``MAX_DOM_SNAPSHOT_BYTES``."""
+    # Run inline cookie and residual secret regexes before truncation so multi-pair
+    # ``cookie=a=1; b=2`` isn't split and secrets straddling ``MAX_DOM_SNAPSHOT_BYTES``
+    # never leave a truncated prefix.
+    pre = _apply_pilot_dom_residuals(text)
     if already_sanitized:
-        out = _apply_pilot_dom_residuals(text)
-        out, _ = _truncate_utf8_with_marker(out, max_bytes=MAX_DOM_SNAPSHOT_BYTES)
+        out, _ = _truncate_utf8_with_marker(pre, max_bytes=MAX_DOM_SNAPSHOT_BYTES)
     else:
-        # Run inline cookie redaction first so multi-pair ``cookie=a=1; b=2`` isn't split by ``<REDACTED>``.
-        pre = _INLINE_COOKIE_HEADER_RE.sub(r"\1<REDACTED>", text)
         out, _ = sanitize_dom_html(pre, max_bytes=MAX_DOM_SNAPSHOT_BYTES)
-        out = _TG_API_BOT_URL_RE.sub("https://api.telegram.org/bot<REDACTED>", out)
-        out = _TG_BOT_TOKEN_RE.sub("<REDACTED_TG_TOKEN>", out)
-        out = _JSON_SECRET_KV_RE.sub(r"\1<REDACTED>\3", out)
-        out = _HEX64_KEY_RE.sub("<REDACTED_KEY>", out)
-        if len(out.encode("utf-8")) > MAX_DOM_SNAPSHOT_BYTES:
-            out, _ = _truncate_utf8_with_marker(out, max_bytes=MAX_DOM_SNAPSHOT_BYTES)
     return out.encode("utf-8")
 
 

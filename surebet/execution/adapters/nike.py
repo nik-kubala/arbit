@@ -26,6 +26,7 @@ import re
 from dataclasses import replace
 from types import MappingProxyType
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
 from ..readers.models import parse_countdown_seconds, parse_eur_cents, parse_odds_decimal, sanitize_text
 from ..readers.selectors import UNSAFE_ACTION_SELECTORS
@@ -73,6 +74,56 @@ _NIKE_STORNO_LABEL_RE = re.compile(r"storno(?: tiketu|va[tť](?: tiket)?)?|zru[s
 _COOKIE_DENY = '#cookie-veil.cookie-veil > .cookie-box > button.uc-deny-button[type="button"]:not([form]):not(form *)'
 _PREMATCH = '[data-game-state="PREMATCH"]'
 _NESTED_MARKET = '[data-game-state], [title*="Bet ID:" i]'
+_NIKE_MATCH_PATH_RE = re.compile(r"^/tipovanie/zapas/([0-9]+)(?:/|$)")
+
+
+def _parse_nike_match_url(raw: Any) -> Optional[tuple[str, str]]:
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    parts = urlsplit(text)
+    host = (parts.hostname or "").lower()
+    if parts.scheme.lower() != "https" or not host or parts.username or parts.password:
+        return None
+    try:
+        port = parts.port
+    except ValueError:
+        return None
+    if port not in (None, 443):
+        return None
+    match = _NIKE_MATCH_PATH_RE.match(parts.path)
+    if not match:
+        return None
+    return host, match.group(1)
+
+
+def _nike_url_matches(requested_url: Optional[str], current_url: Optional[str]) -> bool:
+    if not requested_url:
+        return True
+    req = _parse_nike_match_url(requested_url)
+    if req is None:
+        return True
+    cur = _parse_nike_match_url(current_url)
+    return cur is not None and cur == req
+
+
+def _title_teams_match(text: str, event_name: Optional[str]) -> bool:
+    if not event_name:
+        return True
+    teams = [t.strip() for t in re.split(r" (?:-|–|—|vs\.?) ", _norm_ci(event_name)) if t.strip()]
+    if len(teams) != 2:
+        return True
+    home, away = teams
+    norm_text = _norm_ci(text)
+    has_vs = re.search(r"\bvs\.?\b", norm_text) is not None
+    has_home = re.search(rf"(?<!\w){re.escape(home)}(?!\w)", norm_text) is not None
+    has_away = re.search(rf"(?<!\w){re.escape(away)}(?!\w)", norm_text) is not None
+    if not has_vs and not (has_home and has_away):
+        return True
+    pair_re = re.compile(rf"(?<!\w){re.escape(home)}\s*(?:-|–|—|vs\.?)\s*{re.escape(away)}(?!\w)")
+    return pair_re.search(norm_text) is not None
 
 
 def _title_matches(row, title, market_id, market, event_name):
@@ -82,9 +133,9 @@ def _title_matches(row, title, market_id, market, event_name):
     if len(parts) == 1:
         # Legacy titles carry only the ID. Require the complete visible heading too.
         heading, sep, _ = row.inner_text().partition("|")
-        return bool(sep) and _norm_ci(heading) == market
+        return bool(sep) and _norm_ci(heading) == market and _title_teams_match(heading, event_name)
     if len(parts) == 2:
-        return _norm_ci(parts[0]) == market
+        return _norm_ci(parts[0]) == market and _title_teams_match(parts[0], event_name)
     if len(parts) != 6:
         return False
     # In the portal title the fourth field is two lines: event, then complete market.
@@ -320,14 +371,31 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
 
     _opening_match = False
     _pick_evidence = None
+    _requested_match_url: Optional[str] = None
+
+    def _url_matches_requested(self) -> bool:
+        return _nike_url_matches(self._requested_match_url, self._driver.url)
 
     def prepare_leg(self, *args, **kwargs):
         self._opening_match = True
+        req_url = args[0] if args else kwargs.get("match_url")
+        prev_url = self._requested_match_url
+        self._requested_match_url = req_url if isinstance(req_url, str) and req_url else None
         try:
             return super().prepare_leg(*args, **kwargs)
         finally:
+            self._requested_match_url = prev_url
             self._opening_match = False
             self._pick_evidence = None
+
+    def recheck_prepared_leg(self, prepared, *args, **kwargs):
+        req_url = getattr(prepared, "match_url", None)
+        prev_url = self._requested_match_url
+        self._requested_match_url = req_url if isinstance(req_url, str) and req_url else None
+        try:
+            return super().recheck_prepared_leg(prepared, *args, **kwargs)
+        finally:
+            self._requested_match_url = prev_url
 
     def check_session_health(self, **kwargs):
         health = super().check_session_health(**kwargs)
@@ -481,6 +549,8 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
         target_mkt, target_sel = _norm_ci(market), _norm_ci(selection)
         if not target_mkt or not target_sel:
             return None, []
+        if not self._url_matches_requested():
+            return None, []
         row_selector = _PREMATCH
         if isinstance(self._driver, (PlaywrightPageDriver, ActiveCdpPageDriver)):
             # Filter in Chromium, not one CDP round trip per attribute of every market.
@@ -512,10 +582,12 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
                     matched.append(box)
                     if key is not None:
                         seen_nodes.add(key)
+        if not self._url_matches_requested():
+            return None, []
         return row_selector, matched
 
     def _pick_matches_request(self, el, *, market, selection, market_id, selection_id, event_name):
-        if not self._pick_evidence:
+        if not self._pick_evidence or not self._url_matches_requested():
             return False
         box, row, title, ids = self._pick_evidence
         try:

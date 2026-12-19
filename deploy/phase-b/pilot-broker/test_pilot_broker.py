@@ -1303,7 +1303,10 @@ class TestExecBrokerR27DryOnlyPairs(unittest.TestCase):
     def test_warm_order_locked_and_seven_slots_and_adapter_factory_wiring(self) -> None:
         from surebet.execution.pilot_contracts import SESSION_BOOKMAKERS
 
-        self.assertEqual(self.exec_mod.WARM_BOOKMAKER_ORDER, ("FortunaSK", "NikeSK"))
+        self.assertEqual(self.exec_mod.WARM_BOOKMAKER_ORDER, ("FortunaSK", "NikeSK", "Tipos"))
+        self.assertEqual(self.exec_mod.DEFAULT_PILOT_PAIR, ("FortunaSK", "NikeSK"))
+        self.assertEqual(self.exec_mod.ALLOWED_BOOKMAKERS, frozenset(("FortunaSK", "NikeSK")))
+        self.assertEqual(self.exec_mod.WARM_SLOT3_MIN_MEM_GIB, 12.0)
         with tempfile.TemporaryDirectory() as td:
             mgr = self.exec_mod._WarmBrowserPoolManager(
                 profiles_dir=Path(td) / "profiles",
@@ -1314,7 +1317,7 @@ class TestExecBrokerR27DryOnlyPairs(unittest.TestCase):
                 warm_stagger_sec=0.0,
             )
             self.assertEqual(set(mgr._slots.keys()), set(SESSION_BOOKMAKERS))
-            self.assertEqual(set(mgr._slot_holdoff_until.keys()), {"FortunaSK", "NikeSK"})
+            self.assertEqual(set(mgr._slot_holdoff_until.keys()), {"FortunaSK", "NikeSK", "Tipos"})
 
         src = (BROKER_DIR / "phaseb-exec-broker").read_text(encoding="utf-8")
         for cls_name in (
@@ -1393,7 +1396,7 @@ class TestExecBrokerR27DryOnlyPairs(unittest.TestCase):
                             })
                             self.assertTrue(clr["ok"], clr)
                             for bk in pair:
-                                if bk in NON_LIVE_BOOKMAKERS:
+                                if bk in NON_LIVE_BOOKMAKERS and bk not in self.exec_mod.WARM_BOOKMAKER_ORDER:
                                     self.assertNotIn(bk, clr["parked"])
                     fin = handler.handle({"op": "finish_attempt", "attempt_id": aid, "summary": None})
                     self.assertTrue(fin["ok"], (pair, fin))

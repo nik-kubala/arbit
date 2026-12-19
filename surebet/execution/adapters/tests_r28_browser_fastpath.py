@@ -118,7 +118,7 @@ class TestR28BrokerContractAndFastpath(unittest.TestCase):
         cls.mod = _load_broker_module()
 
     def test_warm_order_and_poll_interval_constants(self) -> None:
-        self.assertEqual(self.mod.WARM_BOOKMAKER_ORDER, ("FortunaSK", "NikeSK"))
+        self.assertEqual(self.mod.WARM_BOOKMAKER_ORDER, ("FortunaSK", "NikeSK", "Tipos"))
         self.assertEqual(self.mod.BROKER_ADAPTER_POLL_INTERVAL_S, 0.04)
         self.assertEqual(self.mod.SETTLING_POLL_INTERVAL_S, 0.04)
         self.assertEqual(self.mod.SETTLING_TIMEOUT_S, 7.0)

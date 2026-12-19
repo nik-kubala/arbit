@@ -50,7 +50,16 @@ import urllib.request
 from typing import Any, Callable, Mapping
 
 ALLOWED_BOOKMAKERS: frozenset[str] = frozenset(("FortunaSK", "NikeSK"))
-WARM_BOOKMAKER_ORDER: tuple[str, ...] = ("FortunaSK", "NikeSK")
+DEFAULT_PILOT_PAIR: tuple[str, str] = ("FortunaSK", "NikeSK")
+WARM_BOOKMAKER_ORDER: tuple[str, ...] = ("FortunaSK", "NikeSK", "Tipos")
+WARM_SLOT3_MIN_MEM_GIB: float = 12.0
+WARM_SHELL_URLS: dict[str, str] = {
+    "FortunaSK": "https://www.ifortuna.sk/stavkovanie/vysledky",
+    "NikeSK": "https://www.nike.sk/o-nas",
+    "Tipos": "https://tipkurz.etipos.sk/sk/top-zapasy",
+}
+SPA_NAV_TIMEOUT_S: float = 2.0
+SPA_PARK_TIMEOUT_S: float = 2.0
 ALLOWED_OPS: frozenset[str] = frozenset(
     (
         "health",
@@ -293,6 +302,431 @@ def _should_block_nonfunctional_assets(env: Mapping[str, str] | None = None) -> 
     return str(src.get("PHASEB_BLOCK_NONFUNCTIONAL_ASSETS", "1")).strip() != "0"
 
 
+def _should_use_warm_spa_shell(env: Mapping[str, str] | None = None) -> bool:
+    src = os.environ if env is None else env
+    return str(src.get("PHASEB_WARM_SPA_SHELL", "1")).strip() != "0"
+
+
+_NIKE_MATCH_PATH_RE = re.compile(r"^/tipovanie/zapas/([^/?#]+)/?$")
+_TIPOS_MATCH_PATH_RE = re.compile(r"^/zapas/([0-9]+)(?:c[A-Za-z0-9]+)?/?$")
+
+
+def _url_origin_and_path(url: str) -> tuple[str, str, str]:
+    parts = urlsplit(str(url or ""))
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        return "", "", ""
+    origin = f"{parts.scheme.lower()}://{parts.netloc.lower()}"
+    path = parts.path or "/"
+    path_and_search = f"{path}?{parts.query}" if parts.query else path
+    return origin, path, path_and_search
+
+
+def _odds_fingerprint_js(bookmaker: str) -> str:
+    if bookmaker == "FortunaSK":
+        return (
+            "(() => {"
+            " const out = [];"
+            " for (const el of document.querySelectorAll('button.odds-button[data-id]')) {"
+            "  const v = el.getAttribute('data-id');"
+            "  if (v && !out.includes(v)) { out.push(v); if (out.length >= 3) break; }"
+            " }"
+            " return JSON.stringify(out);"
+            "})()"
+        )
+    if bookmaker == "NikeSK":
+        return (
+            "(() => {"
+            " const out = [];"
+            " for (const el of document.querySelectorAll('a[data-atid=\"n1-bet-box\"], [data-atid=\"n1-bet-box\"]')) {"
+            "  let v = el.getAttribute('data-selection-id') || el.getAttribute('data-id') || '';"
+            "  if (!v) {"
+            "   const row = el.closest('[title*=\"Bet ID:\"], .bet-row, .bet-item, tr, li') || el.parentElement;"
+            "   const t = (row && (row.getAttribute('title') || '')) || el.getAttribute('title') || '';"
+            "   const m = t.match(/Bet ID:\\s*(\\d+)/i);"
+            "   v = m ? m[1] : (el.innerText || '').trim().slice(0, 40);"
+            "  }"
+            "  if (v && !out.includes(v)) { out.push(v); if (out.length >= 3) break; }"
+            " }"
+            " return JSON.stringify(out);"
+            "})()"
+        )
+    if bookmaker == "Tipos":
+        return (
+            "(() => {"
+            " const out = [];"
+            " for (const el of document.querySelectorAll('.event-detail-content [data-test-role=\"rate\"]')) {"
+            "  let key = '';"
+            "  const fk = Object.keys(el).find(k => k.startsWith('__reactFiber$') || k.startsWith('__reactProps$'));"
+            "  if (fk) {"
+            "   let cur = el[fk];"
+            "   for (let i = 0; i < 8 && cur; i++, cur = cur.return) {"
+            "    const mp = cur.memoizedProps || cur;"
+            "    if (mp && mp.oddKey != null) { key = String(mp.oddKey); break; }"
+            "   }"
+            "  }"
+            "  if (!key) key = el.getAttribute('data-id') || (el.getAttribute('id') || '');"
+            "  if (key && !out.includes(key)) { out.push(key); if (out.length >= 3) break; }"
+            " }"
+            " return JSON.stringify(out);"
+            "})()"
+        )
+    return "(() => '[]')()"
+
+
+def _spa_trigger_js(bookmaker: str, path_and_search: str) -> str:
+    target_json = json.dumps(path_and_search)
+    if bookmaker == "NikeSK":
+        return (
+            "(() => {"
+            f" const target = {target_json};"
+            " const roots = [];"
+            " const r = document.getElementById('root');"
+            " if (r) roots.push(r);"
+            " for (const d of document.querySelectorAll('body > div')) {"
+            "  if (!roots.includes(d)) roots.push(d);"
+            " }"
+            " const seen = new Set();"
+            " const findRouter = (node) => {"
+            "  if (!node || typeof node !== 'object') return null;"
+            "  const stack = [node];"
+            "  let steps = 0;"
+            "  while (stack.length && steps < 250) {"
+            "   const cur = stack.pop();"
+            "   steps++;"
+            "   if (!cur || typeof cur !== 'object' || seen.has(cur)) continue;"
+            "   seen.add(cur);"
+            "   const mp = cur.memoizedProps;"
+            "   if (mp && mp.router && typeof mp.router.navigate === 'function') return mp.router;"
+            "   if (cur.child) stack.push(cur.child);"
+            "   if (cur.sibling) stack.push(cur.sibling);"
+            "   if (cur.return) stack.push(cur.return);"
+            "  }"
+            "  return null;"
+            " };"
+            " for (const el of roots) {"
+            "  for (const k of Object.keys(el)) {"
+            "   if (k.startsWith('__reactContainer$') || k.startsWith('__reactFiber$')) {"
+            "    const router = findRouter(el[k]);"
+            "    if (router) { router.navigate(target); return true; }"
+            "   }"
+            "  }"
+            " }"
+            " return false;"
+            "})()"
+        )
+    return (
+        "(() => {"
+        f" const target = {target_json};"
+        " window.history.pushState({}, '', target);"
+        " window.dispatchEvent(new PopStateEvent('popstate'));"
+        " return true;"
+        "})()"
+    )
+
+
+def _shell_ready_js(bookmaker: str, shell_path: str) -> str:
+    norm_shell = json.dumps(shell_path.rstrip("/") or "/")
+    helpers = (
+        "const norm = (p) => (String(p || '').replace(/\\/+$/, '') || '/');"
+        "const vis = (el) => {"
+        " if (!el) return false;"
+        " const st = window.getComputedStyle(el);"
+        " if (!st || st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;"
+        " const r = el.getBoundingClientRect();"
+        " return r.width > 0 && r.height > 0;"
+        "};"
+        "const anyVis = (sel) => Array.from(document.querySelectorAll(sel)).some(vis);"
+        "const hasAny = (sel) => document.querySelectorAll(sel).length > 0;"
+    )
+    if bookmaker == "FortunaSK":
+        body = (
+            f"if (norm(location.pathname) !== {norm_shell}) return false;"
+            " if (hasAny('header#header svg.spinner')) return false;"
+            " return document.querySelectorAll('button.odds-button[data-id]').length === 0;"
+        )
+    elif bookmaker == "NikeSK":
+        body = (
+            f"if (norm(location.pathname) !== {norm_shell}) return false;"
+            " return document.querySelectorAll('a[data-atid=\"n1-bet-box\"]').length === 0;"
+        )
+    elif bookmaker == "Tipos":
+        body = (
+            "if (String(location.href || '').includes('logout-rg')) return 'logout_rg';"
+            " if (anyVis('[data-test-role=\"login\"], [data-test-role=\"guest\"], input[type=\"password\"]')) return 'logged_out';"
+            f" if (!String(location.pathname || '').startsWith({norm_shell})) return false;"
+            " return document.querySelectorAll('.event-detail-content [data-test-role=\"rate\"]').length === 0;"
+        )
+    else:
+        body = "return false;"
+    return f"(() => {{ {helpers} {body} }})()"
+
+
+def _spa_match_ready_js(
+    bookmaker: str,
+    *,
+    target_path: str,
+    pre_fp: str,
+    expected_event_id: str | None = None,
+) -> str:
+    norm_target = json.dumps(target_path.rstrip("/") or "/")
+    pre_fp_json = json.dumps(pre_fp or "[]")
+    helpers = (
+        "const norm = (p) => (String(p || '').replace(/\\/+$/, '') || '/');"
+        "const vis = (el) => {"
+        " if (!el) return false;"
+        " const st = window.getComputedStyle(el);"
+        " if (!st || st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;"
+        " const r = el.getBoundingClientRect();"
+        " return r.width > 0 && r.height > 0;"
+        "};"
+        "const anyVis = (sel) => Array.from(document.querySelectorAll(sel)).some(vis);"
+        "const hasAny = (sel) => document.querySelectorAll(sel).length > 0;"
+        f"const preFp = {pre_fp_json};"
+        "const preEmpty = preFp === '[]' || preFp === '';"
+    )
+    if bookmaker == "FortunaSK":
+        body = (
+            f"if (norm(location.pathname) !== {norm_target}) return false;"
+            " if (hasAny('header#header svg.spinner')) return false;"
+            " if (!((anyVis('div#user-box-view') && hasAny('button.odds-button[data-id]')) || anyVis('button#login-btn'))) return false;"
+            " const out = [];"
+            " for (const el of document.querySelectorAll('button.odds-button[data-id]')) {"
+            "  const v = el.getAttribute('data-id');"
+            "  if (v && !out.includes(v)) { out.push(v); if (out.length >= 3) break; }"
+            " }"
+            " const curFp = JSON.stringify(out);"
+            " return curFp !== '[]' && (preEmpty || curFp !== preFp);"
+        )
+    elif bookmaker == "NikeSK":
+        body = (
+            f"const p = norm(location.pathname); if (p !== {norm_target} || !p.startsWith('/tipovanie/zapas/')) return false;"
+            " if (!((anyVis('[data-atid=\"infobox-username\"]') && hasAny('a[data-atid=\"n1-bet-box\"]')) || anyVis('button[data-atid=\"header-login-button\"]'))) return false;"
+            " const out = [];"
+            " for (const el of document.querySelectorAll('a[data-atid=\"n1-bet-box\"], [data-atid=\"n1-bet-box\"]')) {"
+            "  let v = el.getAttribute('data-selection-id') || el.getAttribute('data-id') || '';"
+            "  if (!v) {"
+            "   const row = el.closest('[title*=\"Bet ID:\"], .bet-row, .bet-item, tr, li') || el.parentElement;"
+            "   const t = (row && (row.getAttribute('title') || '')) || el.getAttribute('title') || '';"
+            "   const m = t.match(/Bet ID:\\s*(\\d+)/i);"
+            "   v = m ? m[1] : (el.innerText || '').trim().slice(0, 40);"
+            "  }"
+            "  if (v && !out.includes(v)) { out.push(v); if (out.length >= 3) break; }"
+            " }"
+            " const curFp = JSON.stringify(out);"
+            " return curFp !== '[]' && (preEmpty || curFp !== preFp);"
+        )
+    elif bookmaker == "Tipos":
+        eid_json = json.dumps(str(expected_event_id or ""))
+        body = (
+            "if (String(location.href || '').includes('logout-rg')) return 'logout_rg';"
+            f" if (norm(location.pathname) !== {norm_target}) return false;"
+            " if (!hasAny('.ticket-main-wrapper') || !hasAny('.event-detail-content [data-test-role=\"rate\"]')) return false;"
+            f" const eid = {eid_json};"
+            " const prefix = eid ? eid + '-' : '';"
+            " const out = []; let matched = 0;"
+            " for (const el of document.querySelectorAll('.event-detail-content [data-test-role=\"rate\"]')) {"
+            "  let key = '';"
+            "  const fk = Object.keys(el).find(k => k.startsWith('__reactFiber$') || k.startsWith('__reactProps$'));"
+            "  if (fk) {"
+            "   let cur = el[fk];"
+            "   for (let i = 0; i < 8 && cur; i++, cur = cur.return) {"
+            "    const mp = cur.memoizedProps || cur;"
+            "    if (mp && mp.oddKey != null) { key = String(mp.oddKey); break; }"
+            "   }"
+            "  }"
+            "  if (prefix && key) {"
+            "   if (!key.startsWith(prefix)) return false;"
+            "   matched++;"
+            "  }"
+            "  if (!key) key = el.getAttribute('data-id') || (el.getAttribute('id') || '');"
+            "  if (key && !out.includes(key)) { out.push(key); if (out.length >= 3) break; }"
+            " }"
+            " if (prefix && matched === 0) return false;"
+            " const curFp = JSON.stringify(out);"
+            " return curFp !== '[]' && (preEmpty || curFp !== preFp);"
+        )
+    else:
+        body = "return false;"
+    return f"(() => {{ {helpers} {body} }})()"
+
+
+def _park_warm_shell(
+    driver: Any,
+    bookmaker: str,
+    *,
+    super_goto: Callable[..., Any],
+    poll_interval_s: float = SETTLING_POLL_INTERVAL_S,
+    spa_timeout_s: float = SPA_PARK_TIMEOUT_S,
+    full_timeout_s: float = SETTLING_TIMEOUT_S,
+    timeout_ms: int = 25000,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Park driver on verified same-origin lightweight shell, failing closed to ``park_blank()``."""
+    def _fallback_blank() -> str:
+        blank_fn = getattr(driver, "park_blank", None)
+        if callable(blank_fn):
+            return str(blank_fn() or "about:blank")
+        disable_fn = getattr(driver, "disable_network", None)
+        if callable(disable_fn):
+            disable_fn()
+        return "about:blank"
+
+    shell_url = WARM_SHELL_URLS.get(bookmaker)
+    if not _should_use_warm_spa_shell(env) or not shell_url:
+        return _fallback_blank()
+
+    cur_url = str(getattr(driver, "url", "") or "")
+    if "logout-rg" in cur_url.lower():
+        return _fallback_blank()
+
+    cur_origin, cur_path, _ = _url_origin_and_path(cur_url)
+    shell_origin, shell_path, shell_path_search = _url_origin_and_path(shell_url)
+    if not shell_origin:
+        return _fallback_blank()
+
+    if cur_origin == shell_origin:
+        if cur_path.rstrip("/") != shell_path.rstrip("/"):
+            triggered = _eval_driver_js(driver, _spa_trigger_js(bookmaker, shell_path_search))
+            if triggered is not True:
+                return _fallback_blank()
+        deadline_s = spa_timeout_s
+    else:
+        enable_fn = getattr(driver, "ensure_network_enabled", None)
+        if callable(enable_fn):
+            enable_fn()
+        try:
+            resp = super_goto(shell_url, timeout_ms=timeout_ms)
+        except Exception:
+            return _fallback_blank()
+        resp_url = str(getattr(resp, "url", "") or "")
+        resp_err = str(getattr(resp, "error_text", "") or "")
+        resp_status = getattr(resp, "status", None)
+        if resp_err or "logout-rg" in resp_url.lower() or (isinstance(resp_status, int) and resp_status >= 400):
+            return _fallback_blank()
+        deadline_s = full_timeout_s
+
+    js = _shell_ready_js(bookmaker, shell_path)
+    deadline = time.monotonic() + deadline_s
+    verdict: Any = False
+    while time.monotonic() < deadline:
+        try:
+            verdict = _eval_driver_js(driver, js)
+        except Exception:
+            verdict = False
+        if verdict == "logout_rg" or verdict == "logged_out":
+            return _fallback_blank()
+        if verdict is True:
+            break
+        time.sleep(poll_interval_s)
+    if verdict is not True:
+        return _fallback_blank()
+
+    inv_fn = getattr(driver, "_invalidate_doc_cache", None)
+    if callable(inv_fn):
+        inv_fn()
+    try:
+        driver._url = shell_url
+    except Exception:
+        pass
+    disable_fn = getattr(driver, "disable_network", None)
+    if callable(disable_fn):
+        disable_fn()
+    return shell_url
+
+
+def _try_spa_goto(
+    driver: Any,
+    bookmaker: str,
+    url: str,
+    *,
+    poll_interval_s: float = SETTLING_POLL_INTERVAL_S,
+    timeout_s: float = SPA_NAV_TIMEOUT_S,
+    env: Mapping[str, str] | None = None,
+) -> Any | None:
+    """Attempt fast same-origin SPA navigation with strict stale-DOM guards.
+
+    Returns ``NavigationResponse`` on verified SPA success (or immediate ``logout_rg``
+    fail-closed observation), or ``None`` to fall back deterministically to full reload.
+    """
+    if not _should_use_warm_spa_shell(env):
+        return None
+    shell_url = WARM_SHELL_URLS.get(bookmaker)
+    if not shell_url:
+        return None
+    target_origin, target_path, target_path_search = _url_origin_and_path(url)
+    if not target_origin:
+        return None
+    cur_url = str(getattr(driver, "url", "") or "")
+    if "logout-rg" in cur_url.lower():
+        return None
+    cur_origin, cur_path, _ = _url_origin_and_path(cur_url)
+    _, shell_path, _ = _url_origin_and_path(shell_url)
+    if cur_origin != target_origin or cur_path.rstrip("/") == target_path.rstrip("/"):
+        return None
+
+    expected_event_id: str | None = None
+    if bookmaker == "NikeSK":
+        # CRITICAL: NikeSK direct A->B SPA nav leaves stale match_A DOM >8s; only /o-nas -> match is allowed.
+        if cur_path.rstrip("/") != shell_path.rstrip("/") or not _NIKE_MATCH_PATH_RE.fullmatch(target_path):
+            return None
+    elif bookmaker == "Tipos":
+        m = _TIPOS_MATCH_PATH_RE.fullmatch(target_path)
+        if not m:
+            return None
+        expected_event_id = m.group(1)
+    elif bookmaker == "FortunaSK":
+        if not target_path.startswith("/stavkovanie/") or target_path.rstrip("/") == shell_path.rstrip("/"):
+            return None
+    else:
+        return None
+
+    pre_fp = _eval_driver_js(driver, _odds_fingerprint_js(bookmaker))
+    if not isinstance(pre_fp, str):
+        return None
+    triggered = _eval_driver_js(driver, _spa_trigger_js(bookmaker, target_path_search))
+    if triggered is not True:
+        return None
+
+    _ensure_repo_on_syspath()
+    from surebet.execution.adapters.driver import NavigationResponse
+
+    ready_js = _spa_match_ready_js(
+        bookmaker,
+        target_path=target_path,
+        pre_fp=pre_fp,
+        expected_event_id=expected_event_id,
+    )
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        try:
+            verdict = _eval_driver_js(driver, ready_js)
+        except Exception:
+            verdict = False
+        if verdict == "logout_rg":
+            inv_fn = getattr(driver, "_invalidate_doc_cache", None)
+            if callable(inv_fn):
+                inv_fn()
+            actual = str(getattr(driver, "url", "") or "")
+            if "logout-rg" not in actual.lower():
+                actual = f"{target_origin}/logout-rg"
+            try:
+                driver._url = actual
+            except Exception:
+                pass
+            return NavigationResponse(url=actual, status=200, content_type="text/html")
+        if verdict is True:
+            inv_fn = getattr(driver, "_invalidate_doc_cache", None)
+            if callable(inv_fn):
+                inv_fn()
+            try:
+                driver._url = url
+            except Exception:
+                pass
+            return NavigationResponse(url=url, status=200, content_type="text/html")
+        time.sleep(poll_interval_s)
+    return None
+
+
 def _apply_nonfunctional_asset_blocks(driver: Any, env: Mapping[str, str] | None = None) -> bool:
     """Block unmistakable non-functional trackers/media/fonts via CDP (fail-open, opt-out via env)."""
     if not _should_block_nonfunctional_assets(env):
@@ -317,7 +751,12 @@ def _settling_ready_js(bookmaker: str) -> str:
         "const anyVis = (sel) => Array.from(document.querySelectorAll(sel)).some(vis);"
         "const hasAny = (sel) => document.querySelectorAll(sel).length > 0;"
     )
-    if bookmaker in ("Tipos", "Synottip"):
+    if bookmaker == "Tipos":
+        body = (
+            'if (String(location.href || "").includes("logout-rg")) return "logout_rg";'
+            ' return hasAny(".ticket-main-wrapper") && hasAny(".event-detail-content [data-test-role=\\"rate\\"]");'
+        )
+    elif bookmaker == "Synottip":
         body = 'return hasAny(".ticket-main-wrapper") && hasAny(".event-detail-content [data-test-role=\\"rate\\"]");'
     elif bookmaker == "TipsportSK":
         body = (
@@ -528,6 +967,7 @@ class _ManagedBrowserSlot:
         self.browser_mode: str = "off"  # warm | off
         self.betslip_clean: bool = False  # True only after a verified empty betslip
         self.parked_url: str | None = None
+        self.parked_at: float | None = None
         self.rss_mib: float | None = None
         self.tab_count: int = 0
         self.warmed_at: float | None = None
@@ -552,6 +992,7 @@ class _ManagedBrowserSlot:
             "state": self.state,
             "browser_mode": self.browser_mode,
             "parked_url": self.parked_url,
+            "parked_at": self.parked_at,
             "rss_mib": self.rss_mib,
             "tab_count": int(self.tab_count),
             "warmed_at": self.warmed_at,
@@ -561,14 +1002,15 @@ class _ManagedBrowserSlot:
 
 
 class _WarmBrowserPoolManager:
-    """Manages up to 2 independent pre-warmed Chromium slots (``FortunaSK`` + ``NikeSK``).
+    """Manages up to 3 independent pre-warmed Chromium slots (``FortunaSK`` + ``NikeSK`` + ``Tipos``).
 
     Guarantees:
-    - Staggered CPU-PSI-gated startup (``FortunaSK`` first -> verify PSI < 32.0 & Mem >= 11 GiB
-      -> stagger -> verify PSI/Mem -> ``NikeSK``); NEVER launches both cold browsers simultaneously.
+    - Staggered CPU-PSI-gated startup (``FortunaSK`` -> ``NikeSK`` -> RAM-guarded ``Tipos``
+      with ``WARM_SLOT3_MIN_MEM_GIB=12.0``); NEVER launches cold browsers simultaneously.
     - Isolated per-slot fail-closed proxy relay, isolated Xvfb display (passed strictly via child
       ``env``, never mutating process-global ``os.environ["DISPLAY"]``), isolated CDP port, 1 tab.
-    - Parked on ``about:blank`` after warm-up and after every attempt/keep-alive (~0 idle CPU).
+    - Parked on lightest verified same-origin shell (``about:blank`` fallback / kill-switch) with
+      ``Network.disable`` after warm-up and after every attempt/keep-alive.
     - Clean ``SIGINT`` exit (flushing cookies & releasing ``SingletonLock``) +
       ``clear_saved_session_tabs`` on teardown, halt, off, outside active hours, or broker exit.
     - Automatic ``cold_fallback`` if a warm browser died before an attempt.
@@ -682,6 +1124,12 @@ class _WarmBrowserPoolManager:
                 return False
             return slot.state in ("ready", "busy") and slot.browser_mode == "warm"
 
+    def _slot3_mem_ok(self) -> tuple[bool, float | None]:
+        mem = _read_mem_avail_gib(self._meminfo_path)
+        if mem is not None and mem < WARM_SLOT3_MIN_MEM_GIB:
+            return False, mem
+        return True, mem
+
     def check_host_guard(self, *, for_warm: bool = False) -> tuple[bool, str, str]:
         psi = _read_cpu_psi_avg10(self._cpu_psi_path)
         limit = self._warm_max_cpu_psi if for_warm else self._max_cpu_psi
@@ -780,6 +1228,7 @@ class _WarmBrowserPoolManager:
         slot.custom_alive_fn = None
         slot.custom_rss_fn = None
         slot.parked_url = None
+        slot.parked_at = None
         slot.betslip_clean = False
 
         if custom_close is not None:
@@ -912,9 +1361,48 @@ class _WarmBrowserPoolManager:
             def __init__(self, client_obj: Any, *, session_id: str, bk: str) -> None:
                 super().__init__(client_obj, session_id=session_id)
                 self._bk = bk
+                self._network_enabled = True
                 _apply_nonfunctional_asset_blocks(self)
 
+            def ensure_network_enabled(self) -> bool:
+                if self._network_enabled:
+                    return True
+                try:
+                    self._send("Network.enable")
+                    self._network_enabled = True
+                    _apply_nonfunctional_asset_blocks(self)
+                    return True
+                except Exception:
+                    return False
+
+            def disable_network(self) -> bool:
+                if not self._network_enabled:
+                    return True
+                try:
+                    self._send("Network.disable")
+                    self._network_enabled = False
+                    return True
+                except Exception:
+                    return False
+
+            def park_blank(self, *, timeout_ms: int = 5000) -> str:
+                parked = super().park_blank(timeout_ms=timeout_ms)
+                self.disable_network()
+                return parked
+
+            def park_shell(self, bookmaker: str | None = None, *, timeout_ms: int = 25000) -> str:
+                return _park_warm_shell(
+                    self,
+                    bookmaker or self._bk,
+                    super_goto=super().goto,
+                    timeout_ms=timeout_ms,
+                )
+
             def goto(self, url: str, *, timeout_ms: int = 25000):
+                self.ensure_network_enabled()
+                spa_resp = _try_spa_goto(self, self._bk, url)
+                if spa_resp is not None:
+                    return spa_resp
                 resp = super().goto(url, timeout_ms=timeout_ms)
                 _settle_page_after_goto(self, self._bk)
                 return resp
@@ -1084,11 +1572,25 @@ class _WarmBrowserPoolManager:
             if self.has_unconfirmed_close:
                 raise RuntimeError(CLOSE_UNCONFIRMED)
             if self._refresh_slot_liveness_locked(slot):
+                enable_fn = getattr(slot.driver, "ensure_network_enabled", None)
+                if callable(enable_fn):
+                    enable_fn()
+                if bookmaker == "Tipos":
+                    _ensure_repo_on_syspath()
+                    from surebet.execution.adapters.driver import ActiveCdpPageDriver
+                    if self._slot_launcher is None or isinstance(slot.driver, ActiveCdpPageDriver):
+                        from surebet.execution.adapters.tipos import TiposDryRunAdapter
+                        slot.adapter = TiposDryRunAdapter(
+                            slot.driver,
+                            poll_interval_s=BROKER_ADAPTER_POLL_INTERVAL_S,
+                            minimal_prep_screenshots=True,
+                        )
                 if pilot_guard is not None and slot.adapter is not None:
                     slot.adapter._pilot_guard = pilot_guard
                 slot.state = "busy"
                 slot.last_used_at = time.time()
                 slot.parked_url = None
+                slot.parked_at = None
                 with self._pool_lock:
                     self._last_active_bookmaker = bookmaker
                     self._updated_at = time.time()
@@ -1176,10 +1678,24 @@ class _WarmBrowserPoolManager:
                 self._close_slot_locked(slot, mark_error="betslip_clear_unverified")
                 return None
             parked = "about:blank"
-            park_fn = getattr(slot.driver, "park_blank", None)
-            if callable(park_fn):
+            use_shell = _should_use_warm_spa_shell() and bookmaker in WARM_SHELL_URLS
+            park_shell_fn = getattr(slot.driver, "park_shell", None) if use_shell else None
+            park_blank_fn = getattr(slot.driver, "park_blank", None)
+            if callable(park_shell_fn):
                 try:
-                    parked = str(park_fn() or "about:blank")
+                    parked = str(park_shell_fn(bookmaker) or "about:blank")
+                except Exception:
+                    if callable(park_blank_fn):
+                        try:
+                            parked = str(park_blank_fn() or "about:blank")
+                        except Exception as exc:
+                            self._close_slot_locked(slot, mark_error=f"park_failed:{type(exc).__name__}")
+                            return None
+                    else:
+                        parked = "about:blank"
+            elif callable(park_blank_fn):
+                try:
+                    parked = str(park_blank_fn() or "about:blank")
                 except Exception as exc:
                     self._close_slot_locked(slot, mark_error=f"park_failed:{type(exc).__name__}")
                     return None
@@ -1192,6 +1708,7 @@ class _WarmBrowserPoolManager:
                 except Exception:
                     pass
             slot.parked_url = parked
+            slot.parked_at = time.time()
             slot.state = "ready"
             slot.browser_mode = "warm"
             slot.rss_mib = self._measure_slot_rss_locked(slot)
@@ -1259,6 +1776,13 @@ class _WarmBrowserPoolManager:
             updated_at = self._updated_at
 
         states = [browsers[bk]["state"] for bk in WARM_BOOKMAKER_ORDER]
+        ok_mem3, _mem3 = self._slot3_mem_ok()
+        tipos_optional_off = (not ok_mem3) and browsers.get("Tipos", {}).get("state") == "off"
+        required_states = (
+            [browsers[bk]["state"] for bk in DEFAULT_PILOT_PAIR]
+            if tipos_optional_off
+            else states
+        )
         if self.has_unconfirmed_close or any(b["last_error"] == CLOSE_UNCONFIRMED for b in browsers.values()):
             pool_state = "degraded"
             reason = CLOSE_UNCONFIRMED
@@ -1271,7 +1795,7 @@ class _WarmBrowserPoolManager:
                 pool_state = "tearing_down"
         elif warming or any(s == "warming" for s in states):
             pool_state = "warming"
-        elif all(s in ("ready", "busy") for s in states):
+        elif all(s in ("ready", "busy") for s in required_states):
             pool_state = "ready"
         else:
             pool_state = "degraded"
@@ -1306,6 +1830,19 @@ class _WarmBrowserPoolManager:
                         continue
                     if self.has_unconfirmed_close:
                         return
+
+                if bk == "Tipos":
+                    ok_mem3, _mem3 = self._slot3_mem_ok()
+                    if not ok_mem3:
+                        with slot.lock:
+                            if self.has_unconfirmed_close:
+                                return
+                            slot.state = "off"
+                            slot.browser_mode = "off"
+                            slot.last_error = None
+                        with self._pool_lock:
+                            self._updated_at = time.time()
+                        continue
 
                 if launched_count > 0 and self._warm_stagger_sec > 0.0:
                     if self._warm_cancel_event.wait(timeout=self._warm_stagger_sec):
@@ -1352,15 +1889,29 @@ class _WarmBrowserPoolManager:
                         with self._pool_lock:
                             self._updated_at = time.time()
                         self._launch_slot_locked(slot)
-                        # Park on about:blank right after launch so idle CPU stays near zero
-                        park_fn = getattr(slot.driver, "park_blank", None)
-                        if callable(park_fn):
+                        # Park on lightest same-origin shell (or about:blank fallback / kill-switch)
+                        use_shell = _should_use_warm_spa_shell() and bk in WARM_SHELL_URLS
+                        park_shell_fn = getattr(slot.driver, "park_shell", None) if use_shell else None
+                        park_blank_fn = getattr(slot.driver, "park_blank", None)
+                        if callable(park_shell_fn):
                             try:
-                                slot.parked_url = str(park_fn() or "about:blank")
+                                slot.parked_url = str(park_shell_fn(bk) or "about:blank")
+                            except Exception:
+                                if callable(park_blank_fn):
+                                    try:
+                                        slot.parked_url = str(park_blank_fn() or "about:blank")
+                                    except Exception:
+                                        slot.parked_url = "about:blank"
+                                else:
+                                    slot.parked_url = "about:blank"
+                        elif callable(park_blank_fn):
+                            try:
+                                slot.parked_url = str(park_blank_fn() or "about:blank")
                             except Exception:
                                 slot.parked_url = "about:blank"
                         else:
                             slot.parked_url = "about:blank"
+                        slot.parked_at = time.time()
                         slot.state = "ready"
                         slot.browser_mode = "warm"
                         slot.rss_mib = self._measure_slot_rss_locked(slot)
@@ -1423,9 +1974,15 @@ class _WarmBrowserPoolManager:
             if clear_holdoff:
                 for bk in WARM_BOOKMAKER_ORDER:
                     self._slot_holdoff_until[bk] = 0.0
-            eligible_bks = [bk for bk in WARM_BOOKMAKER_ORDER if now_m >= self._slot_holdoff_until.get(bk, 0.0)]
+            candidate_bks = [bk for bk in WARM_BOOKMAKER_ORDER if now_m >= self._slot_holdoff_until.get(bk, 0.0)]
             self._updated_at = time.time()
 
+        ok_mem3, _mem3 = self._slot3_mem_ok()
+        eligible_bks = [
+            bk
+            for bk in candidate_bks
+            if not (bk == "Tipos" and not ok_mem3 and not self.is_slot_warm_ready(bk))
+        ]
         if not eligible_bks or all(self.is_slot_warm_ready(bk) for bk in eligible_bks):
             return self.warm_status()
 
@@ -1717,6 +2274,7 @@ def _default_off_warm_pool() -> dict[str, Any]:
             "state": "off",
             "browser_mode": "off",
             "parked_url": None,
+            "parked_at": None,
             "rss_mib": None,
             "tab_count": 0,
             "warmed_at": None,
@@ -1795,7 +2353,7 @@ class ExecBrokerHandler:
         self._cleanup_stopping = False
         self._active_audit_session: Any = None
         self._active_dry_run: bool = True
-        self._pair = WARM_BOOKMAKER_ORDER
+        self._pair = DEFAULT_PILOT_PAIR
         self._pair_prepared = False
         self._last_activity_ts: float = 0.0
         self._prepared_cache: dict[str, Any] = {}
@@ -1956,13 +2514,23 @@ class ExecBrokerHandler:
             pending = self._pending_warm_teardown_reason
 
         try:
+            warm_park_allowed = (
+                not full_cleanup
+                and reason == "attempt_finished"
+                and not pending
+                and self._is_warm_pool()
+                and bool(getattr(self._browsers, "desired_warm", False))
+            )
+            warm_keep_non_live = frozenset(WARM_BOOKMAKER_ORDER) & NON_LIVE_BOOKMAKERS
             if _is_dry_only_pair(self._pair):
                 try:
                     for bk in self._pair:
                         if bk in NON_LIVE_BOOKMAKERS:
+                            if warm_park_allowed and bk in warm_keep_non_live:
+                                continue
                             self._browsers.close_slot(bk)
                     # No unscoped cleanup on finish, including a lost preparation response.
-                    for bk in touched - NON_LIVE_BOOKMAKERS:
+                    for bk in (touched - NON_LIVE_BOOKMAKERS) | (touched & warm_keep_non_live):
                         self._browsers.retire_slot(bk, reason="dry_cleanup_unverified")
                     touched.clear()
                 except Exception:
@@ -1994,7 +2562,7 @@ class ExecBrokerHandler:
                 self._active_attempt_id = None
                 self._active_audit_session = None
                 self._active_dry_run = True
-                self._pair = WARM_BOOKMAKER_ORDER
+                self._pair = DEFAULT_PILOT_PAIR
                 self._pending_warm_teardown_reason = None
             if pending:
                 self._stop_browsers(pending, full_cleanup=full_cleanup)
@@ -2290,8 +2858,8 @@ class ExecBrokerHandler:
             raw_bk = req.get("bookmaker")
             bk: str | None = None
             if raw_bk is not None and raw_bk != "":
-                if not isinstance(raw_bk, str) or raw_bk not in ALLOWED_BOOKMAKERS:
-                    return _json_err(400, "invalid_bookmaker", "Povolené sú len FortunaSK a NikeSK.")
+                if not isinstance(raw_bk, str) or raw_bk not in WARM_BOOKMAKER_ORDER:
+                    return _json_err(400, "invalid_bookmaker", "Povolené sú len FortunaSK, NikeSK a Tipos.")
                 bk = raw_bk
             reason = str(req.get("reason") or "teardown_requested")[:120]
             raw_holdoff = req.get("holdoff_sec")
@@ -2340,7 +2908,7 @@ class ExecBrokerHandler:
             attempt_id = _validate_attempt_id(req.get("attempt_id"))
             if attempt_id is None:
                 return _json_err(400, "invalid_request", "Neplatné attempt_id.")
-            pair = req.get("pair", list(WARM_BOOKMAKER_ORDER))
+            pair = req.get("pair", list(DEFAULT_PILOT_PAIR))
             if not isinstance(pair, list) or tuple(pair) not in PILOT_DRY_PAIRS:
                 return _json_err(400, "invalid_pair", "Nepovolená dvojica.")
             if _is_dry_only_pair(pair) and (req.get("dry_run") is not True or _is_broker_live_allowed(self._env)
@@ -2505,7 +3073,7 @@ class ExecBrokerHandler:
             books = tuple(legs)
         elif op == "clear_betslips_and_park":
             raw_books = req.get("bookmakers")
-            books = tuple(raw_books) if isinstance(raw_books, list) and raw_books else WARM_BOOKMAKER_ORDER
+            books = tuple(raw_books) if isinstance(raw_books, list) and raw_books else DEFAULT_PILOT_PAIR
         else:
             books = (req.get("bookmaker"),)
         with self._state_lock:

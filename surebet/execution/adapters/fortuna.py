@@ -30,6 +30,7 @@ from datetime import date
 from functools import wraps
 from types import MappingProxyType
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
 from ..audit import AuditRecorder, VALID_AUDIT_ACTIONS
 from ..readers.models import AccessGateKind, AccessGateVerdict, parse_eur_cents, parse_odds_decimal, sanitize_text
@@ -80,10 +81,57 @@ _BLOCKER_CLOSE = r"""(button, [scope, selector, x, y]) => {
 _dismiss_context: ContextVar = ContextVar("fortuna_dismiss", default=None)
 
 
+def _parse_url_identity(raw: Any) -> Optional[tuple[str, str, str]]:
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    parts = urlsplit(text)
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    if scheme not in ("http", "https") or not host:
+        return None
+    if parts.username or parts.password:
+        return None
+    try:
+        port = parts.port
+    except ValueError:
+        return None
+    default_port = 443 if scheme == "https" else 80
+    if port not in (None, default_port):
+        return None
+    path = parts.path.rstrip("/") or "/"
+    return scheme, host, path
+
+
+def _fortuna_url_matches(requested_url: Optional[str], current_url: Optional[str]) -> bool:
+    if not requested_url:
+        return True
+    req = _parse_url_identity(requested_url)
+    if req is None or req[0] != "https" or not (req[1] == "ifortuna.sk" or req[1].endswith(".ifortuna.sk")):
+        return True
+    if not isinstance(current_url, str):
+        return False
+    raw_cur = current_url.strip()
+    if raw_cur.lower() == "about:blank":
+        return True
+    cur = _parse_url_identity(raw_cur)
+    return cur is not None and cur == req
+
+
 def _with_dismiss_context(method, state):
     @wraps(method)
     def wrapped(self, *args, **kwargs):
         unhealthy = []
+        prev_url = getattr(self, "_requested_match_url", None)
+        if state == "PREPARE":
+            req_url = args[0] if args else kwargs.get("match_url")
+            self._requested_match_url = req_url if isinstance(req_url, str) and req_url else None
+        elif state == "RECHECK":
+            prepared = args[0] if args else kwargs.get("prepared")
+            req_url = getattr(prepared, "match_url", None)
+            self._requested_match_url = req_url if isinstance(req_url, str) and req_url else None
         token = _dismiss_context.set((self, self._resolve_audit(kwargs.get("audit")), kwargs.get("leg"), state, unhealthy))
         try:
             result = method(self, *args, **kwargs)
@@ -96,6 +144,7 @@ def _with_dismiss_context(method, state):
                            reason=f"session_unhealthy:{health.status.value}:{health.detail}",
                            audit_step_seq=health.audit_step_seq or result.audit_step_seq)
         finally:
+            self._requested_match_url = prev_url
             _dismiss_context.reset(token)
     return wrapped
 
@@ -458,8 +507,12 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
     """Active browser execution adapter for FortunaSK (600s / 10 min online storno)."""
 
     BOOKMAKER = "FortunaSK"
+    _requested_match_url: Optional[str] = None
     prepare_leg = _with_dismiss_context(BaseBrowserExecutionAdapter.prepare_leg, "PREPARE")
     recheck_prepared_leg = _with_dismiss_context(BaseBrowserExecutionAdapter.recheck_prepared_leg, "RECHECK")
+
+    def _url_matches_requested(self) -> bool:
+        return _fortuna_url_matches(self._requested_match_url, self._driver.url)
 
     def _default_selector_map(self) -> ActiveSelectorMap:
         return FORTUNA_ACTIVE_SELECTORS
@@ -1017,10 +1070,14 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
         self, el: BrowserElement, *, market: str, selection: str, market_id: Optional[str],
         selection_id: Optional[str], event_name: Optional[str],
     ) -> bool:
-        return super()._pick_matches_request(
-            el, market=market, selection=selection, market_id=market_id,
-            selection_id=selection_id, event_name=event_name,
-        ) and self._native_pick_matches(el, selection_id, market_id)
+        return (
+            self._url_matches_requested()
+            and super()._pick_matches_request(
+                el, market=market, selection=selection, market_id=market_id,
+                selection_id=selection_id, event_name=event_name,
+            )
+            and self._native_pick_matches(el, selection_id, market_id)
+        )
 
     def _expand_collapsed_market_card(self, *, market: str) -> bool:
         """Expand a collapsed live FortunaSK ``div.match-detail-card[aria-expanded="false"]`` accordion."""
@@ -1076,20 +1133,43 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
     ) -> tuple[Optional[str], list[BrowserElement]]:
         if not selection_id:
             return None, []
+        remaining_polls = 20
+        while not self._url_matches_requested():
+            if remaining_polls <= 0:
+                return None, []
+            self._driver.wait_ms(30)
+            remaining_polls -= 1
         safe_id = selection_id.replace("\\", "\\\\").replace('"', '\\"')
         css = f'button.odds-button[data-id="{safe_id}"]'
         buttons = self._driver.query_all(css)
-        if not any(el.is_visible() for el in buttons) and self._expand_collapsed_market_card(market=market):
-            for _ in range(20):
-                buttons = self._driver.query_all(css)
-                if any(el.is_visible() for el in buttons):
-                    break
-                self._driver.wait_ms(30)
+        if not any(el.is_visible() for el in buttons):
+            if not self._url_matches_requested():
+                return None, []
+            if self._expand_collapsed_market_card(market=market):
+                while remaining_polls > 0:
+                    if not self._url_matches_requested():
+                        return None, []
+                    buttons = self._driver.query_all(css)
+                    if any(el.is_visible() for el in buttons):
+                        break
+                    self._driver.wait_ms(30)
+                    remaining_polls -= 1
+            elif not buttons and self._requested_match_url is not None:
+                while remaining_polls > 0 and not buttons:
+                    if not self._url_matches_requested():
+                        return None, []
+                    self._driver.wait_ms(30)
+                    remaining_polls -= 1
+                    buttons = self._driver.query_all(css)
+        if not self._url_matches_requested():
+            return None, []
         if not buttons:
             css, buttons = super()._find_selection_candidates(
                 market=market, selection=selection, selection_id=selection_id,
                 market_id=market_id, event_name=event_name,
             )
+        if not self._url_matches_requested():
+            return None, []
         return css, [
             el for el in buttons if el.is_visible() and not _is_unsafe_control(el)
             and self._native_pick_matches(el, selection_id, market_id)
