@@ -169,6 +169,20 @@ def _tab_has_selected_class(tab):
     return 'selected' in (tab.get_attribute('class') or '').split()
 
 
+def _tab_click_target(tab, tab_text):
+    query_all = getattr(tab, 'query_all', None)
+    if callable(query_all):
+        try:
+            children = [c for c in query_all('div') if c.is_visible()]
+            if (len(children) == 1
+                    and _norm_ci(children[0].inner_text()) == tab_text
+                    and _tab_is_safe(children[0])):
+                return children[0]
+        except BrowserDriverError:
+            pass
+    return tab
+
+
 def _tab_rank(market_norm, tab_text, dom_index):
     if tab_text == market_norm or (len(tab_text) >= 2 and tab_text in market_norm):
         return (0, 0, dom_index)
@@ -460,15 +474,16 @@ class _TiposPreparation(BaseBrowserExecutionAdapter):
             if tab is None or not tab.is_visible() or _tab_has_selected_class(tab) or not _tab_is_safe(tab):
                 self._last_tab_trace.append(self._trace_entry(tab_id=tab_id, tab_idx=dom_idx, step='skipped_pre', reason='refind_skip'))
                 continue
+            click_el = _tab_click_target(tab, tab_text)
             try:
-                _evaluate(tab, "e => { e.scrollIntoView({block:'center',inline:'nearest'}); return true; }")
+                _evaluate(click_el, "e => { e.scrollIntoView({block:'center',inline:'nearest'}); return true; }")
                 self._driver.wait_ms(80)
             except BrowserDriverError:
                 pass
+            dispose = getattr(click_el, 'dispose_hit_proof', None)
             try:
-                xy, err = self._prepare_click_target(tab)
+                xy, err = self._prepare_click_target(click_el)
             except BrowserDriverError as exc:
-                dispose = getattr(tab, 'dispose_hit_proof', None)
                 if callable(dispose):
                     dispose()
                 self._last_tab_trace.append(self._trace_entry(tab_id=tab_id, tab_idx=dom_idx, step='prepare_err', reason=type(exc).__name__))
@@ -477,15 +492,14 @@ class _TiposPreparation(BaseBrowserExecutionAdapter):
                 last_hit = getattr(self, '_last_hit_error', None)
                 hit_reason = getattr(last_hit, 'reason', None)
                 hit_cy = getattr(last_hit, 'cy', None)
-                dispose = getattr(tab, 'dispose_hit_proof', None)
                 if (hit_reason == 'occluded' and isinstance(hit_cy, (int, float))
                         and not isinstance(hit_cy, bool) and hit_cy < 220):
                     if callable(dispose):
                         dispose()
                     try:
-                        _evaluate(tab, "() => { window.scrollBy(0, -180); return true; }")
+                        _evaluate(click_el, "() => { window.scrollBy(0, -180); return true; }")
                         self._driver.wait_ms(80)
-                        xy, err = self._prepare_click_target(tab)
+                        xy, err = self._prepare_click_target(click_el)
                     except BrowserDriverError as exc:
                         if callable(dispose):
                             dispose()
@@ -501,9 +515,8 @@ class _TiposPreparation(BaseBrowserExecutionAdapter):
                     continue
             switches += 1
             try:
-                tab.click()
+                click_el.click()
             except BrowserDriverError as exc:
-                dispose = getattr(tab, 'dispose_hit_proof', None)
                 if callable(dispose):
                     dispose()
                 self._last_tab_trace.append(self._trace_entry(tab_id=tab_id, tab_idx=dom_idx, step='click_err', reason=type(exc).__name__))

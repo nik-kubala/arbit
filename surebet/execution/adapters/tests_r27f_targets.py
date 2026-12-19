@@ -19,6 +19,7 @@ from surebet.execution.adapters.driver import (
     BrowserDriverError,
     ElementClickInterceptedError,
     NavigationResponse,
+    PlaywrightPageDriver,
 )
 from surebet.execution.adapters.fortuna import FortunaSKAdapter, _dismiss_context
 from surebet.execution.adapters.synottip import SYNOTTIP_DRY_RUN_SELECTORS, SynottipDryRunAdapter
@@ -27,6 +28,7 @@ from surebet.execution.adapters.tipos import (
     TIPOS_ACTIVE_SELECTORS,
     TiposDryRunAdapter,
     _build_allowed_labels,
+    _tab_click_target,
     _tab_is_safe,
     _tab_rank,
 )
@@ -1006,6 +1008,137 @@ class TestFortunaPrePressTargetChangedRetry(unittest.TestCase):
             trace = meta["tab_trace"]
             self.assertTrue(any(e["tab_id"] == "72" and e["step"] == "prepare_err" and e["reason"] == "occluded" and e["cy"] == 160 for e in trace))
             self.assertNotIn("Piacenza", str(meta))
+
+    def test_tab_click_target_fallback_rules(self) -> None:
+        # 1 visible matching safe child div -> selects inner div.
+        inner_ok = _FakeEl("Set")
+        outer_ok = _FakeEl("Set", children={"div": [inner_ok]})
+        self.assertIs(_tab_click_target(outer_ok, "set"), inner_ok)
+
+        # 0 visible divs -> falls back to outer tab.
+        outer_empty = _FakeEl("Set", children={"div": []})
+        self.assertIs(_tab_click_target(outer_empty, "set"), outer_empty)
+        outer_hidden = _FakeEl("Set", children={"div": [_FakeEl("Set", visible=False)]})
+        self.assertIs(_tab_click_target(outer_hidden, "set"), outer_hidden)
+
+        # >1 visible divs -> falls back to outer tab.
+        outer_multi = _FakeEl("Set", children={"div": [_FakeEl("Set"), _FakeEl("Set")]})
+        self.assertIs(_tab_click_target(outer_multi, "set"), outer_multi)
+
+        # Text mismatch or unsafe inner div -> falls back to outer tab.
+        outer_mismatch = _FakeEl("Set", children={"div": [_FakeEl("Handicap")]})
+        self.assertIs(_tab_click_target(outer_mismatch, "set"), outer_mismatch)
+        outer_unsafe_attr = _FakeEl("Set", children={"div": [_FakeEl("Set", attrs={"data-unsafe-action": "1"})]})
+        self.assertIs(_tab_click_target(outer_unsafe_attr, "set"), outer_unsafe_attr)
+        outer_unsafe_text = _FakeEl("Podať tiket", children={"div": [_FakeEl("Podať tiket")]})
+        self.assertIs(_tab_click_target(outer_unsafe_text, "podať tiket"), outer_unsafe_text)
+
+    def test_tipos_inner_tab_div_passes_real_chromium_fence_js(self) -> None:
+        try:
+            from playwright.sync_api import sync_playwright
+        except ImportError:
+            self.skipTest("playwright not installed in this Python interpreter")
+
+        event_id = "3066369"
+        event_url = f"https://tipkurz.etipos.sk/zapas/{event_id}cxx87"
+        ev_name = "Alpha - Beta"
+        key = f"{event_id}-0-2d442489408-442489408_1197507319"
+        html = f"""<!doctype html>
+<html><head><style>
+  body {{ margin: 0; font-family: sans-serif; }}
+  .event-detail-tabs {{ display: flex; gap: 8px; padding: 12px; }}
+  [data-test-role="game-group-tabs__item"] {{ padding: 8px 14px; border: 1px solid #999; cursor: pointer; }}
+  .selected {{ background: #ddd; }}
+  .rate-btn {{ padding: 8px; border: 1px solid #333; display: inline-block; margin-top: 8px; }}
+</style></head>
+<body>
+  <div class="event-detail-page">
+    <div class="event-detail-title">{ev_name}</div>
+    <div class="event-detail-content">
+      <div class="container-fluid">
+        <div class="event-detail-tabs row">
+          <div data-test-role="game-group-tabs__item" data-id="73" class="text-truncate selected col"><div class="text-truncate w-100">Hlavné stávky</div></div>
+          <div data-test-role="game-group-tabs__item" data-id="74" class="text-truncate col"><div class="text-truncate w-100">Set</div></div>
+        </div>
+      </div>
+      <div id="games">
+        <div data-test-role="event-game">
+          <div class="game-label-wrapper"><h6 class="game-label">Víťaz zápasu</h6></div>
+          <div class="rate-btn selectable" data-test-role="rate"><div class="tip-label">Alpha</div><span class="tip-rate">1,17</span></div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="ticket-main-wrapper"><div data-test-role="tips__empty">Váš tiket neobsahuje žiadne tipy.</div></div>
+  <script>
+    const wrap = document.querySelector('.ticket-main-wrapper');
+    wrap.__reactFiber$1 = {{
+      memoizedProps: {{
+        ticketWrapper: {{
+          activeTicketIndex: 0,
+          tickets: [{{ isLoggedUser: true, isOTBSettingSet: false, selections: [] }}]
+        }}
+      }}
+    }};
+    const tabMain = document.querySelector('[data-id="73"]');
+    const tabSet = document.querySelector('[data-id="74"]');
+    const innerSet = tabSet.querySelector('div');
+    innerSet.onclick = () => {{
+      tabMain.className = 'text-truncate col';
+      tabSet.className = 'text-truncate selected col';
+      document.getElementById('games').innerHTML = `
+        <div data-test-role="event-game">
+          <div class="game-label-wrapper"><h6 class="game-label">1. set - Víťaz</h6></div>
+          <div class="rate-btn selectable" data-test-role="rate"><div class="tip-label">1</div><span class="tip-rate">1,29</span></div>
+        </div>`;
+      const btn = document.querySelector('.rate-btn');
+      btn.__reactFiber$1 = {{
+        memoizedProps: {{
+          oddKey: '{key}',
+          odd: {{ key: '{key}', name: '1', isSuspended: false }}
+        }}
+      }};
+    }};
+  </script>
+</body></html>"""
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(channel="chrome", headless=True, args=["--disable-background-networking"])
+            try:
+                page = browser.new_page(viewport={"width": 1280, "height": 800})
+                page.route(
+                    event_url,
+                    lambda route: route.fulfill(status=200, content_type="text/html; charset=utf-8", body=html),
+                )
+                page.goto(event_url)
+                drv = PlaywrightPageDriver(page)
+                outer_set = drv.query_all('.event-detail-tabs [data-test-role="game-group-tabs__item"][data-id="74"]')[0]
+                with self.assertRaises(BrowserDriverError):
+                    outer_set.assert_hit_target()
+
+                ad = TiposDryRunAdapter.__new__(TiposDryRunAdapter)
+                ad._driver = drv
+                ad._event_id = event_id
+                ad._target = None
+                ad._selectors = TIPOS_ACTIVE_SELECTORS
+                ad._last_hit_error = None
+                ad._last_tab_trace = None
+                ad._last_scan_reject_reason = None
+                ad._scan_rejected = False
+                css, cands = ad._find_selection_candidates(
+                    market="1. set - Víťaz",
+                    selection="1",
+                    market_id="442489408",
+                    selection_id="1197507319",
+                    event_name=ev_name,
+                )
+                self.assertEqual(css, RATE_SEL)
+                self.assertEqual(len(cands), 1)
+                self.assertIsNotNone(ad._target)
+                assert ad._target is not None
+                self.assertEqual(ad._target[0], key)
+            finally:
+                browser.close()
 
 
 if __name__ == "__main__":
