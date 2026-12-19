@@ -680,10 +680,12 @@ class TestMonacoBetDryRunAdapter(unittest.TestCase):
         oopif_drv = _FakeCdpDriver(
             self.OOPIF_URL,
             {
-                "ds-ticket": [ticket_el],
+                "ds-ticket": [_FakeEl("", visible=False)],  # inline 0x0 Angular custom element
+                "ds-ticket .ticket-wrapper": [ticket_el],
                 "span.ticket-header--matches-nmb": [_FakeEl("0")],
                 "div.empty-ticket--wrapper": [_FakeEl("Kliknutím na kurz začnete stávkovať")],
-                "ds-es-match-desk": [match_row],
+                "ds-es-match-desk": [_FakeEl("", visible=False)],
+                "ds-es-match-desk .es-match-desk--wrapper": [match_row],
             },
             client=client,
         )
@@ -787,15 +789,28 @@ class TestMonacoBetDryRunAdapter(unittest.TestCase):
         oopif_drv = _FakeCdpDriver(
             self.OOPIF_URL,
             {
-                "ds-ticket": [_FakeEl("")],
+                "ds-ticket": [_FakeEl("", visible=False)],
+                "ds-ticket .ticket-wrapper": [_FakeEl("")],
                 "span.ticket-header--matches-nmb": [cnt_el],
                 "div.empty-ticket--wrapper": [emp_el],
-                "ds-es-match-desk": [match_row],
+                "ds-es-match-desk": [_FakeEl("", visible=False)],
+                "ds-es-match-desk .es-match-desk--wrapper": [match_row],
             },
             client=client,
         )
         ad = MonacoBetDryRunAdapter(top)
         with patch("surebet.execution.adapters.monacobet.ActiveCdpPageDriver", return_value=oopif_drv):
+            # Reject ambiguous 2x 3-column .odds-row (QA R27b P2 #1).
+            orig_odd_rows = match_row._children[".odds-row"]
+            match_row._children[".odds-row"] = [odd_row, odd_row]
+            self.assertEqual(
+                ad._find_selection_candidates(
+                    market="Výsledok zápasu", selection="1", market_id="552:NULL",
+                    selection_id="1", event_name="Kiel - Melsungen",
+                )[1],
+                [],
+            )
+            match_row._children[".odds-row"] = orig_odd_rows
             _sel, cands = ad._find_selection_candidates(
                 market="Výsledok zápasu",
                 selection="1",
@@ -818,7 +833,7 @@ class TestMonacoBetDryRunAdapter(unittest.TestCase):
                 closed.append(True)
                 cnt_el._text = "0"
                 emp_el._visible = True
-                oopif_drv.elements["ds-ticket-match"] = []
+                oopif_drv.elements["ds-ticket-match .ticket-match--wrapper"] = []
             close_btn.click = _do_close
             leg_el = _FakeEl(
                 "Kiel Melsungen Výsledok zápasu • 1 1.43",
@@ -829,10 +844,16 @@ class TestMonacoBetDryRunAdapter(unittest.TestCase):
                 },
             )
             stake_el = _FakeEl("", attrs={"type": "text", "class": "ticket-payin-input-field"})
-            oopif_drv.elements["ds-ticket-match"] = [leg_el]
-            oopif_drv.elements["ds-ticket-match div.ticket-match-close-btn"] = [close_btn]
+            oopif_drv.elements["ds-ticket-match"] = [_FakeEl("", visible=False)]
+            oopif_drv.elements["ds-ticket-match .ticket-match--wrapper"] = [leg_el]
+            oopif_drv.elements["ds-ticket-match .ticket-match--wrapper div.ticket-match-close-btn"] = [close_btn]
             oopif_drv.elements["input.ticket-payin-input-field"] = [stake_el]
             oopif_drv.elements[".ticket-details-max-win"] = [_FakeEl("MAX VÝHRA:\n7.15 €")]
+
+            # Reject missing market_label inside .ticket-match-tip (QA R27b P2 #2).
+            tip_el._text = "1\n1.43"
+            self.assertTrue(ad._read_betslip_leg_info(leg_el)["suspended"])
+            tip_el._text = "Výsledok zápasu • 1\n1.43"
 
             info = ad._read_betslip_leg_info(leg_el)
             self.assertFalse(info["suspended"])

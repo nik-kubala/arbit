@@ -793,7 +793,17 @@ class _WarmBrowserPoolManager:
                         if self.query_all('[data-testid="fixture-outcome"]') or self.query_all('[data-testid="login-link"]'):
                             break
                     elif self._bk == "MonacoBetSK":
-                        if self.query_all("iframe#dynamicIframe") or self.query_all('[data-test-role*="menu__toggle"]'):
+                        has_iframe = any(el.is_visible() for el in self.query_all("iframe#dynamicIframe"))
+                        has_auth = any(
+                            el.is_visible()
+                            for el in self.query_all('a.shf-button[data-test-role="menu__toggle menu__toggle--player"]')
+                        )
+                        has_guest = any(
+                            el.is_visible()
+                            for el in self.query_all('button[data-test-role*="login" i], a[href*="prihlas" i], input[type="password"]')
+                        )
+                        if has_iframe and (has_auth or has_guest):
+                            time.sleep(1.5)
                             break
                     elif self._bk == "FortunaSK":
                         spinner = len(self.query_all("header#header svg.spinner")) > 0

@@ -420,8 +420,8 @@ MONACOBET_DRY_RUN_SELECTORS = ActiveSelectorMap(
     logged_in_indicators=(_MONACOBET_USER_ICON,),
     guest_text_markers=('Prihlásiť sa', 'Prihlásiť'),
     selection_candidates=('ds-es-match-desk ds-odd button.odd-btn',),
-    betslip_wrapper=('ds-ticket',),
-    betslip_leg=('ds-ticket-match',),
+    betslip_wrapper=('ds-ticket .ticket-wrapper', 'ds-ticket'),
+    betslip_leg=('ds-ticket-match .ticket-match--wrapper',),
     betslip_match=('.ticket-match-teams',),
     betslip_selection=('.ticket-match-tip',),
     betslip_odds=('.ticket-match-tip', 'ds-ticket-odd'),
@@ -670,10 +670,14 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
         )
 
     def _read_logged_in_and_balance(self):
-        if (not self._top_account_visible() or self._composite.oopif() is None
-                or len([el for el in self.driver.query_all('ds-ticket') if el.is_visible()]) != 1):
-            return False, None, None, None
-        return True, None, None, _MONACOBET_USER_ICON
+        # Poll briefly while top-frame player toggle and DualSoft OOPIF block wrapper hydrate after cold goto.
+        for attempt in range(12):
+            if (self._top_account_visible() and self._composite.oopif() is not None
+                    and len([el for el in self.driver.query_all('ds-ticket .ticket-wrapper') if el.is_visible()]) == 1):
+                return True, None, None, _MONACOBET_USER_ICON
+            if attempt < 11:
+                self._driver.wait_ms(250)
+        return False, None, None, None
 
     def prepare_leg(self, match_url, *args, fixture, **kwargs):
         if (not isinstance(match_url, str) or match_url != _PORTAL
@@ -691,7 +695,7 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
         if not self._on_event():
             return []
         rows: list[dict[str, object]] = []
-        for row in self.driver.query_all('ds-es-match-desk'):
+        for row in self.driver.query_all('ds-es-match-desk .es-match-desk--wrapper'):
             if not row.is_visible():
                 continue
             odds = []
@@ -718,7 +722,7 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
     def _is_betslip_clean_empty(self):
         counts = [el for el in self.driver.query_all('span.ticket-header--matches-nmb') if el.is_visible()]
         empties = [el for el in self.driver.query_all('div.empty-ticket--wrapper') if el.is_visible()]
-        legs = [el for el in self.driver.query_all('ds-ticket-match') if el.is_visible()]
+        legs = [el for el in self.driver.query_all('ds-ticket-match .ticket-match--wrapper') if el.is_visible()]
         if len(counts) != 1 or (counts[0].inner_text() or '').strip() != '0' or len(empties) != 1 or legs:
             return False, 'betslip_not_empty'
         return True, None
@@ -771,7 +775,7 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
         else:
             return 'ds-es-match-desk ds-odd button.odd-btn', []
         matched_rows = []
-        for row in self.driver.query_all('ds-es-match-desk'):
+        for row in self.driver.query_all('ds-es-match-desk .es-match-desk--wrapper'):
             if not row.is_visible():
                 continue
             rt = self._row_teams(row)
@@ -781,14 +785,14 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
             return 'ds-es-match-desk ds-odd button.odd-btn', []
         row, (row_home, row_away) = matched_rows[0]
         odd_rows = [el for el in row.query_all('.odds-row') if el.is_visible()]
-        cols = []
+        qualifying = []
         for odd_row in odd_rows:
             c3 = [el for el in odd_row.query_all('.odd-col.oddColCount3') if el.is_visible()]
             if len(c3) == 3:
-                cols = c3
-                break
-        if len(cols) != 3:
+                qualifying.append(c3)
+        if len(qualifying) != 1:
             return 'ds-es-match-desk ds-odd button.odd-btn', []
+        cols = qualifying[0]
         btns = [
             btn for btn in cols[col_idx].query_all('ds-odd button.odd-btn')
             if btn.is_visible() and btn.is_enabled() and not _is_unsafe_control(btn)
@@ -842,7 +846,7 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
         info['selection_text'] = tip_token or ''
         tip_ok = tip_token is not None and _norm_ci(tip_token) == _norm_ci(expected_tip)
         teams_ok = _norm_ci(st[0]) == _norm_ci(row_home) and _norm_ci(st[1]) == _norm_ci(row_away)
-        mkt_ok = (market_label is None) or (
+        mkt_ok = market_label is not None and (
             _norm_ci(market_label) == _norm_ci(market)
             or (_norm_ci(market_label) in _MONACOBET_1X2_MARKETS and _norm_ci(market) in _MONACOBET_1X2_MARKETS)
         )
@@ -911,7 +915,7 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
         if not self._on_event() or self._composite.oopif() is None:
             return False
         close_btns = [
-            el for el in self.driver.query_all('ds-ticket-match div.ticket-match-close-btn')
+            el for el in self.driver.query_all('ds-ticket-match .ticket-match--wrapper div.ticket-match-close-btn')
             if el.is_visible() and not _is_unsafe_control(el)
         ]
         target = close_btns[0] if len(close_btns) == 1 else None
@@ -919,6 +923,7 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
             hdr_btns = [
                 el for el in self.driver.query_all('ds-ticket button.ticket-header--button')
                 if el.is_visible()
+                and el.is_enabled()
                 and not _is_unsafe_control(el)
                 and any(ic.is_visible() for ic in el.query_all('.icon-delete'))
                 and not _MONACOBET_SUBMIT_LABEL_RE.search(
