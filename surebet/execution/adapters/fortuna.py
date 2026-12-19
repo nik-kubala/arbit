@@ -485,7 +485,7 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
                 el.scroll_into_view()
         except _GUARD_ERRORS:
             return
-        self._driver.wait_ms(120)
+        self._driver.wait_ms(40)
 
     def _prepare_click_target(self, el: BrowserElement) -> tuple[Optional[tuple[int, int]], Optional[str]]:
         # This adapter must not activate on an older, coordinate-only browser driver.
@@ -1080,11 +1080,11 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
         css = f'button.odds-button[data-id="{safe_id}"]'
         buttons = self._driver.query_all(css)
         if not any(el.is_visible() for el in buttons) and self._expand_collapsed_market_card(market=market):
-            for _ in range(12):
+            for _ in range(20):
                 buttons = self._driver.query_all(css)
                 if any(el.is_visible() for el in buttons):
                     break
-                self._driver.wait_ms(50)
+                self._driver.wait_ms(30)
         if not buttons:
             css, buttons = super()._find_selection_candidates(
                 market=market, selection=selection, selection_id=selection_id,

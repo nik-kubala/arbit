@@ -254,12 +254,7 @@ class SynottipDryRunAdapter(_TiposPreparation):
                 && foundKey === key && tipOk && suspOk;
         }''', self._target[0]) is True
 
-    def _read_betslip_payout_cents(self):
-        # Atomic focus-check-and-blur on the verified active stake input (Betsys recalculates on blur).
-        stake_sel, stake_el, stake_err = self._locate_stake_input()
-        if stake_el is not None and stake_err is None and self._stake_field_matches(stake_el, stake_sel):
-            if _evaluate(stake_el, 'e => { if (document.activeElement === e) { e.blur(); return true; } return false; }') is True:
-                self._driver.wait_ms(250)
+    def _read_betslip_payout_once(self):
         payout = BaseBrowserExecutionAdapter._read_betslip_payout_cents(self)
         if payout is not None:
             return payout
@@ -276,6 +271,26 @@ class SynottipDryRunAdapter(_TiposPreparation):
                or _text(matching[0], 'span.value')
                or _text(matching[0], '.value'))
         return parse_eur_cents(val) if val else None
+
+    def _read_betslip_payout_cents(self):
+        # Atomic focus-check-and-blur on the verified active stake input (Betsys recalculates on blur).
+        blurred = False
+        stake_sel, stake_el, stake_err = self._locate_stake_input()
+        if stake_el is not None and stake_err is None and self._stake_field_matches(stake_el, stake_sel):
+            if _evaluate(stake_el, 'e => { if (document.activeElement === e) { e.blur(); return true; } return false; }') is True:
+                blurred = True
+        payout = self._read_betslip_payout_once()
+        if not blurred or payout is not None:
+            return payout
+        waited_ms = 0
+        while waited_ms < 400:
+            step_ms = min(30, 400 - waited_ms)
+            self._driver.wait_ms(step_ms)
+            waited_ms += step_ms
+            payout = self._read_betslip_payout_once()
+            if payout is not None:
+                return payout
+        return None
 
     def submit_leg(self, *args, **kwargs):
         raise LiveExecutionForbiddenError('Synottip preparation only')

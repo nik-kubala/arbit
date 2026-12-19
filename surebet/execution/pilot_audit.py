@@ -24,6 +24,7 @@ import struct
 import threading
 import time
 import zlib
+from collections import deque
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -31,6 +32,7 @@ from itertools import islice
 from pathlib import Path
 from typing import Any
 
+from .audit import _truncate_utf8_with_marker, sanitize_dom_html
 from .pilot_contracts import (
     PILOT_AUDITS_LIST_SCHEMA,
     PILOT_AUDIT_DETAIL_SCHEMA,
@@ -39,6 +41,11 @@ from .pilot_contracts import (
     PilotNotFoundError,
     PilotUnavailableError,
     PilotValidationError,
+    _HEX64_KEY_RE,
+    _INLINE_COOKIE_HEADER_RE,
+    _JSON_SECRET_KV_RE,
+    _TG_API_BOT_URL_RE,
+    _TG_BOT_TOKEN_RE,
     format_eur_exact,
     parse_timestamp_float,
     require_finite_ts,
@@ -58,12 +65,103 @@ MAX_TIMELINE_BYTES: int = 4 * 1024 * 1024    # 4 MiB
 DEFAULT_MAX_ATTEMPTS: int = 200
 DEFAULT_MAX_TOTAL_BYTES: int = 500 * 1024 * 1024  # 500 MiB
 DEFAULT_MAX_TIMELINE_STEPS: int = 500
+DEFAULT_ASYNC_QUEUE_MAXSIZE: int = 128
+_MAX_WORKER_ERRORS: int = 50
 
 ATTEMPT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{1,127}$")
 SCREENSHOT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}\.png$")
 _ACTION_SLUG_RE = re.compile(r"[^a-z0-9_]+")
 _DOM_TAG = re.compile(r"<(/?(?:div|span|button|input|label|svg|use|section|header|ul|li|p|a))(?=[\s/>])")
 _VALID_PHASES: frozenset[str] = frozenset({"before", "after", "marked", "error", "proof"})
+
+
+def _apply_pilot_dom_residuals(text: str) -> str:
+    """Apply pilot-specific patterns not already covered by ``sanitize_dom_html``."""
+    out = _TG_API_BOT_URL_RE.sub("https://api.telegram.org/bot<REDACTED>", text)
+    out = _TG_BOT_TOKEN_RE.sub("<REDACTED_TG_TOKEN>", out)
+    out = _INLINE_COOKIE_HEADER_RE.sub(r"\1<REDACTED>", out)
+    out = _JSON_SECRET_KV_RE.sub(r"\1<REDACTED>\3", out)
+    out = _HEX64_KEY_RE.sub("<REDACTED_KEY>", out)
+    return out
+
+
+def _sanitize_dom_html_once(text: str, *, already_sanitized: bool = False) -> bytes:
+    """Single-pass DOM redaction with safe UTF-8 truncation to ``MAX_DOM_SNAPSHOT_BYTES``."""
+    if already_sanitized:
+        out = _apply_pilot_dom_residuals(text)
+        out, _ = _truncate_utf8_with_marker(out, max_bytes=MAX_DOM_SNAPSHOT_BYTES)
+    else:
+        # Run inline cookie redaction first so multi-pair ``cookie=a=1; b=2`` isn't split by ``<REDACTED>``.
+        pre = _INLINE_COOKIE_HEADER_RE.sub(r"\1<REDACTED>", text)
+        out, _ = sanitize_dom_html(pre, max_bytes=MAX_DOM_SNAPSHOT_BYTES)
+        out = _TG_API_BOT_URL_RE.sub("https://api.telegram.org/bot<REDACTED>", out)
+        out = _TG_BOT_TOKEN_RE.sub("<REDACTED_TG_TOKEN>", out)
+        out = _JSON_SECRET_KV_RE.sub(r"\1<REDACTED>\3", out)
+        out = _HEX64_KEY_RE.sub("<REDACTED_KEY>", out)
+        if len(out.encode("utf-8")) > MAX_DOM_SNAPSHOT_BYTES:
+            out, _ = _truncate_utf8_with_marker(out, max_bytes=MAX_DOM_SNAPSHOT_BYTES)
+    return out.encode("utf-8")
+
+
+def _validate_screenshot_meta(step_seq: int, action: str, phase: str, png_bytes: Any) -> str:
+    """Validate screenshot step_seq, phase, PNG magic & size cap; return safe basename."""
+    if isinstance(step_seq, bool) or not isinstance(step_seq, int) or step_seq < 0 or step_seq > 9999:
+        raise PilotValidationError("invalid_request", f"Invalid step_seq for screenshot: {step_seq!r}")
+    phase_norm = str(phase).strip().lower()
+    if phase_norm not in _VALID_PHASES:
+        raise PilotValidationError("invalid_request", f"Invalid screenshot phase: {phase!r}")
+    if not isinstance(png_bytes, (bytes, bytearray)) or len(png_bytes) < len(PNG_MAGIC):
+        raise PilotValidationError("invalid_request", "Screenshot payload must be non-empty PNG bytes")
+    if bytes(png_bytes[: len(PNG_MAGIC)]) != PNG_MAGIC:
+        raise PilotValidationError("invalid_request", "Screenshot payload lacks valid PNG magic header")
+    if len(png_bytes) > MAX_SCREENSHOT_BYTES:
+        raise PilotValidationError("invalid_request", f"Screenshot exceeds {MAX_SCREENSHOT_BYTES} bytes")
+    slug = _ACTION_SLUG_RE.sub("_", str(action).strip().lower()).strip("_")[:48] or "step"
+    filename = f"{step_seq:04d}_{slug}_{phase_norm}.png"
+    validate_screenshot_filename(filename)
+    return filename
+
+
+def _predict_dom_filename(step_seq: int, action: str) -> str:
+    if isinstance(step_seq, bool) or not isinstance(step_seq, int) or step_seq < 0 or step_seq > 9999:
+        raise PilotValidationError("invalid_request", f"Invalid step_seq for dom_snapshot: {step_seq!r}")
+    slug = _ACTION_SLUG_RE.sub("_", str(action).strip().lower()).strip("_")[:48] or "step"
+    filename = f"{step_seq:04d}_{slug}_dom.html"
+    if _sanitize_dom_ref(filename) is None:
+        raise PilotValidationError("invalid_request", "Invalid DOM snapshot filename")
+    return filename
+
+
+def _write_all_fd(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    written = 0
+    while written < len(view):
+        n = os.write(fd, view[written:])
+        if n <= 0:
+            raise OSError("Short write while persisting audit artifact")
+        written += n
+
+
+def _atomic_write_0600(attempt_dir: Path, filename: str, data: bytes) -> None:
+    dest = attempt_dir / filename
+    tmp = attempt_dir / f".tmp_{secrets.token_hex(6)}_{filename}"
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        _write_all_fd(fd, data)
+        os.fsync(fd)
+    except BaseException:
+        os.close(fd)
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    os.close(fd)
+    os.replace(tmp, dest)
+    try:
+        os.chmod(dest, 0o600)
+    except OSError:
+        pass
 _VALID_STATUS_FILTERS: frozenset[str] = frozenset(
     {
         "all",
@@ -356,14 +454,25 @@ class AuditAttemptSession:
         attempt_id: str,
         *,
         started_at: float,
+        async_artifacts: bool = False,
     ) -> None:
         self._attempt_id = validate_attempt_id(attempt_id)
         self._audit_root = Path(audit_root)
         self._attempt_dir = self._audit_root / self._attempt_id
         self._started_at = require_finite_ts(started_at, "started_at")
+        self._async_artifacts = bool(async_artifacts)
         self._lock = threading.RLock()
         self._step_seq = 0
         self._screenshots: list[str] = []
+        self._closed = False
+        self._worker_lock = threading.Lock()
+        self._worker_cond = threading.Condition(self._worker_lock)
+        self._job_queue: deque[tuple[Any, ...]] = deque()
+        self._in_flight = 0
+        self._stop_worker = False
+        self._worker_thread: threading.Thread | None = None
+        self._worker_errors: list[str] = []
+        self._max_queue_size = DEFAULT_ASYNC_QUEUE_MAXSIZE
 
         if self._audit_root.is_symlink():
             raise PilotUnavailableError("unavailable", "Audit root must not be a symlink")
@@ -404,14 +513,108 @@ class AuditAttemptSession:
         except OSError:
             pass
 
-    def close(self) -> None:
-        """Release ``.active.lock`` cleanly once the attempt has completed or closed."""
+    def _record_worker_error(self, seq: int, exc: BaseException) -> None:
+        msg = f"step={seq}:{type(exc).__name__}:{sanitize_pilot_text(str(exc))[:200]}"
+        with self._worker_lock:
+            if len(self._worker_errors) < _MAX_WORKER_ERRORS:
+                self._worker_errors.append(msg)
+
+    def _ensure_worker_locked(self) -> bool:
+        if self._stop_worker:
+            return False
+        if self._worker_thread is not None and self._worker_thread.is_alive():
+            return True
+        thread = threading.Thread(
+            target=self._worker_loop,
+            name=f"pilot-audit-{self._attempt_id[-8:]}",
+            daemon=True,
+        )
+        self._worker_thread = thread
+        thread.start()
+        return True
+
+    def _worker_loop(self) -> None:
+        while True:
+            with self._worker_cond:
+                while not self._job_queue and not self._stop_worker:
+                    self._worker_cond.wait()
+                if not self._job_queue and self._stop_worker:
+                    return
+                job = self._job_queue.popleft()
+            try:
+                self._execute_step_job(job)
+            except Exception as exc:
+                self._record_worker_error(job[0], exc)
+            finally:
+                with self._worker_cond:
+                    self._in_flight -= 1
+                    if self._in_flight == 0:
+                        self._worker_cond.notify_all()
+
+    def flush_artifacts(self, timeout_s: float = 15.0) -> bool:
+        """Drain and fsync all queued background audit artifacts.
+
+        Returns ``True`` iff the queue drained completely within ``timeout_s``
+        AND zero background worker errors were recorded (fail-closed).
+        """
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        with self._worker_cond:
+            while self._in_flight > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._worker_cond.wait(timeout=remaining)
+            return len(self._worker_errors) == 0
+
+    def _stop_and_join_worker(self, timeout_s: float = 15.0) -> bool:
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        flushed = self.flush_artifacts(timeout_s=max(0.0, deadline - time.monotonic()))
+        with self._worker_cond:
+            self._stop_worker = True
+            self._worker_cond.notify_all()
+            thread = self._worker_thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
+            if thread.is_alive():
+                return False
+        return flushed
+
+    def close(self, *, timeout_s: float = 15.0) -> None:
+        """Flush queued artifacts, stop worker thread, and release ``.active.lock``."""
+        with self._lock:
+            self._closed = True
+        self._stop_and_join_worker(timeout_s=timeout_s)
         with self._lock:
             try:
                 if not self._active_lock_path.is_symlink():
                     self._active_lock_path.unlink(missing_ok=True)
             except OSError:
                 pass
+
+    def finalize(
+        self,
+        summary: Mapping[str, Any] | None = None,
+        *,
+        timeout_s: float = 15.0,
+    ) -> dict[str, Any]:
+        """Deterministically flush all artifacts, optionally write ``attempt.json``, and close."""
+        if summary is not None:
+            return self.write_summary(summary, timeout_s=timeout_s)
+        flushed = self.flush_artifacts(timeout_s=timeout_s)
+        with self._worker_lock:
+            timed_out = self._in_flight > 0
+            errs = list(self._worker_errors)
+        if timed_out and "flush_timeout" not in errs:
+            errs.append("flush_timeout")
+        self.close(timeout_s=timeout_s)
+        with self._lock:
+            step_count = self._step_seq
+        return {
+            "attempt_id": self._attempt_id,
+            "step_count": step_count,
+            "flushed": flushed,
+            "audit_worker_errors": errs,
+        }
 
     def __enter__(self) -> AuditAttemptSession:
         return self
@@ -426,6 +629,15 @@ class AuditAttemptSession:
     @property
     def attempt_dir(self) -> Path:
         return self._attempt_dir
+
+    @property
+    def async_artifacts(self) -> bool:
+        return self._async_artifacts
+
+    @property
+    def audit_worker_errors(self) -> tuple[str, ...]:
+        with self._worker_lock:
+            return tuple(self._worker_errors)
 
     @property
     def step_count(self) -> int:
@@ -446,36 +658,10 @@ class AuditAttemptSession:
         png_bytes: bytes,
     ) -> str:
         """Validate PNG magic & size cap, save sanitized PNG with 0600 perms, return basename."""
-        if isinstance(step_seq, bool) or not isinstance(step_seq, int) or step_seq < 0 or step_seq > 9999:
-            raise PilotValidationError("invalid_request", f"Invalid step_seq for screenshot: {step_seq!r}")
-        phase_norm = str(phase).strip().lower()
-        if phase_norm not in _VALID_PHASES:
-            raise PilotValidationError("invalid_request", f"Invalid screenshot phase: {phase!r}")
-        if not isinstance(png_bytes, (bytes, bytearray)) or len(png_bytes) < len(PNG_MAGIC):
-            raise PilotValidationError("invalid_request", "Screenshot payload must be non-empty PNG bytes")
-        if not bytes(png_bytes[: len(PNG_MAGIC)]) == PNG_MAGIC:
-            raise PilotValidationError("invalid_request", "Screenshot payload lacks valid PNG magic header")
-        if len(png_bytes) > MAX_SCREENSHOT_BYTES:
-            raise PilotValidationError("invalid_request", f"Screenshot exceeds {MAX_SCREENSHOT_BYTES} bytes")
-
-        slug = _ACTION_SLUG_RE.sub("_", str(action).strip().lower()).strip("_")[:48] or "step"
-        filename = f"{step_seq:04d}_{slug}_{phase_norm}.png"
-        validate_screenshot_filename(filename)
-
-        dest = self._attempt_dir / filename
-        tmp = self._attempt_dir / f".tmp_{secrets.token_hex(6)}_{filename}"
+        filename = _validate_screenshot_meta(step_seq, action, phase, png_bytes)
+        payload = bytes(png_bytes)
         with self._lock:
-            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
-            try:
-                os.write(fd, bytes(png_bytes))
-                os.fsync(fd)
-            finally:
-                os.close(fd)
-            os.replace(tmp, dest)
-            try:
-                os.chmod(dest, 0o600)
-            except OSError:
-                pass
+            _atomic_write_0600(self._attempt_dir, filename, payload)
             if filename not in self._screenshots:
                 self._screenshots.append(filename)
         return filename
@@ -487,99 +673,176 @@ class AuditAttemptSession:
         action: str,
         dom_html: str | bytes | None = None,
         html: str | bytes | None = None,
+        already_sanitized: bool = False,
     ) -> str:
         """Save redacted DOM snapshot metadata (``NNNN_<action>_dom.html``, 0600; NEVER served as PNG)."""
         payload = dom_html if dom_html is not None else html
-        if isinstance(step_seq, bool) or not isinstance(step_seq, int) or step_seq < 0 or step_seq > 9999:
-            raise PilotValidationError("invalid_request", f"Invalid step_seq for dom_snapshot: {step_seq!r}")
+        filename = _predict_dom_filename(step_seq, action)
         if isinstance(payload, (bytes, bytearray)):
             text = bytes(payload).decode("utf-8", errors="replace")
         elif isinstance(payload, str):
             text = payload
         else:
             raise PilotValidationError("invalid_request", "dom_snapshot payload must be str or bytes")
-        clean_text = sanitize_pilot_text(text)
-        raw_bytes = clean_text.encode("utf-8")
-        if len(raw_bytes) > MAX_DOM_SNAPSHOT_BYTES:
-            raw_bytes = raw_bytes[:MAX_DOM_SNAPSHOT_BYTES]
-
-        slug = _ACTION_SLUG_RE.sub("_", str(action).strip().lower()).strip("_")[:48] or "step"
-        filename = f"{step_seq:04d}_{slug}_dom.html"
-        if _sanitize_dom_ref(filename) is None:
-            raise PilotValidationError("invalid_request", "Invalid DOM snapshot filename")
-
-        dest = self._attempt_dir / filename
-        tmp = self._attempt_dir / f".tmp_{secrets.token_hex(6)}_{filename}"
+        raw_bytes = _sanitize_dom_html_once(text, already_sanitized=already_sanitized)
         with self._lock:
-            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
-            try:
-                os.write(fd, raw_bytes)
-                os.fsync(fd)
-            finally:
-                os.close(fd)
-            os.replace(tmp, dest)
-            try:
-                os.chmod(dest, 0o600)
-            except OSError:
-                pass
+            _atomic_write_0600(self._attempt_dir, filename, raw_bytes)
         return filename
 
-    def _ingest_screenshot_input(
+    def _resolve_screenshot_plan(
         self,
         raw: Any,
         *,
         step_seq: int,
         action: str,
         phase: str,
-    ) -> str | None:
+    ) -> tuple[str | None, bytes | None]:
         if raw is None:
-            return None
+            return None, None
         if isinstance(raw, (bytes, bytearray)):
-            return self.save_screenshot(step_seq=step_seq, action=action, phase=phase, png_bytes=bytes(raw))
+            snap = bytes(raw)
+            filename = _validate_screenshot_meta(step_seq, action, phase, snap)
+            return filename, snap
         if isinstance(raw, Path):
             if raw.parent == self._attempt_dir and not raw.is_symlink():
-                return _sanitize_screenshot_ref(raw.name)
-            return None
+                return _sanitize_screenshot_ref(raw.name), None
+            return None, None
         if isinstance(raw, str):
             s = raw.strip()
             if not s:
-                return None
+                return None, None
             direct = _sanitize_screenshot_ref(s)
             if direct is not None:
-                return direct
-            # Tolerate full path strictly inside attempt_dir (normalize to flat basename)
+                return direct, None
             p = Path(s)
             if p.parent == self._attempt_dir and not p.is_symlink():
-                return _sanitize_screenshot_ref(p.name)
-            return None
-        return None
+                return _sanitize_screenshot_ref(p.name), None
+            return None, None
+        return None, None
 
-    def _ingest_dom_input(self, raw: Any, *, step_seq: int, action: str, is_html_content: bool = False) -> str | None:
+    def _resolve_dom_plan(
+        self,
+        raw: Any,
+        *,
+        step_seq: int,
+        action: str,
+        is_html_content: bool = False,
+    ) -> tuple[str | None, str | bytes | None]:
         if raw is None:
-            return None
+            return None, None
         if isinstance(raw, (bytes, bytearray)):
-            return self.save_dom_snapshot(step_seq=step_seq, action=action, dom_html=bytes(raw))
+            return _predict_dom_filename(step_seq, action), bytes(raw)
         if isinstance(raw, Path):
             if raw.parent == self._attempt_dir and not raw.is_symlink():
-                return _sanitize_dom_ref(raw.name)
-            return None
+                return _sanitize_dom_ref(raw.name), None
+            return None, None
         if isinstance(raw, str):
             s = raw.strip()
             if not s:
-                return None
+                return None, None
             if not is_html_content:
                 direct = _sanitize_dom_ref(s)
                 if direct is not None:
-                    return direct
+                    return direct, None
                 p = Path(s)
                 if p.parent == self._attempt_dir and not p.is_symlink():
                     ref = _sanitize_dom_ref(p.name)
                     if ref is not None:
-                        return ref
+                        return ref, None
                 if "<" not in s:
-                    return None
-            return self.save_dom_snapshot(step_seq=step_seq, action=action, dom_html=raw)
-        return None
+                    return None, None
+            return _predict_dom_filename(step_seq, action), raw
+        return None, None
+
+    def _execute_step_job(self, job: tuple[Any, ...]) -> dict[str, Any]:
+        (
+            seq,
+            action_str,
+            b_ref,
+            b_bytes,
+            a_ref,
+            a_bytes,
+            m_ref,
+            m_bytes,
+            want_mark,
+            norm_click_xy,
+            marker_source_str,
+            d_ref,
+            d_payload,
+            dom_already_sanitized,
+            row_snapshot,
+        ) = job
+        row_out = dict(row_snapshot)
+        saved_b = b_ref
+        saved_a = a_ref
+        saved_m = m_ref
+        saved_d = d_ref
+        if b_bytes is not None:
+            saved_b = self.save_screenshot(step_seq=seq, action=action_str, phase="before", png_bytes=b_bytes)
+        if a_bytes is not None:
+            saved_a = self.save_screenshot(step_seq=seq, action=action_str, phase="after", png_bytes=a_bytes)
+        if m_bytes is not None:
+            saved_m = self.save_screenshot(step_seq=seq, action=action_str, phase="marked", png_bytes=m_bytes)
+        if saved_m is None and want_mark and norm_click_xy is not None:
+            src_bytes: bytes | None = None
+            if marker_source_str == "after":
+                primary_bytes, fallback_bytes = a_bytes, b_bytes
+                primary_ref, fallback_ref = saved_a, saved_b
+            else:
+                primary_bytes, fallback_bytes = b_bytes, a_bytes
+                primary_ref, fallback_ref = saved_b, saved_a
+            for cand in (primary_bytes, fallback_bytes):
+                if cand is not None:
+                    src_bytes = cand
+                    break
+            if src_bytes is None:
+                for ref_name in (primary_ref, fallback_ref):
+                    if ref_name is not None:
+                        ref_path = self._attempt_dir / ref_name
+                        if ref_path.is_file() and not ref_path.is_symlink():
+                            try:
+                                src_bytes = ref_path.read_bytes()
+                                break
+                            except OSError:
+                                pass
+            if src_bytes is not None:
+                marked_bytes = _render_red_ring_png(src_bytes, norm_click_xy["x"], norm_click_xy["y"])
+                if marked_bytes is not None:
+                    saved_m = self.save_screenshot(
+                        step_seq=seq,
+                        action=action_str,
+                        phase="marked",
+                        png_bytes=marked_bytes,
+                    )
+        if d_payload is not None:
+            saved_d = self.save_dom_snapshot(
+                step_seq=seq,
+                action=action_str,
+                dom_html=d_payload,
+                already_sanitized=dom_already_sanitized,
+            )
+        row_out["before_screenshot"] = saved_b
+        row_out["after_screenshot"] = saved_a
+        row_out["marked_screenshot"] = saved_m
+        row_out["dom_snapshot"] = saved_d
+        line = json.dumps(sanitize_pilot_payload(row_out), ensure_ascii=False, separators=(",", ":")) + "\n"
+        line_bytes = line.encode("utf-8")
+        with self._lock:
+            fd = os.open(
+                str(self._timeline_path),
+                os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+            try:
+                _write_all_fd(fd, line_bytes)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            try:
+                os.chmod(self._timeline_path, 0o600)
+            except OSError:
+                pass
+        return row_out
 
     def record_step(
         self,
@@ -607,6 +870,7 @@ class AuditAttemptSession:
         marked_png: str | bytes | Path | None = None,
         dom_snapshot: str | bytes | Path | None = None,
         dom_html: str | bytes | None = None,
+        dom_sanitized: bool = False,
         mark_click: bool | None = None,
         marker_source: str | None = None,
         meta: Mapping[str, Any] | None = None,
@@ -625,70 +889,38 @@ class AuditAttemptSession:
         if isinstance(stake_cents, int) and not isinstance(stake_cents, bool):
             stake_eur_val = stake_cents // 100 if stake_cents % 100 == 0 else format_eur_exact(stake_cents)[0]
 
+        action_str = str(action)
         norm_click_xy = _normalize_click_xy(click_xy)
+        before_in = before_screenshot if before_screenshot is not None else before_png
+        after_in = after_screenshot if after_screenshot is not None else after_png
+        marked_in = marked_screenshot if marked_screenshot is not None else marked_png
+        marker_source_str = str(marker_source or "before").strip().lower()
+
         with self._lock:
-            self._step_seq += 1
-            seq = self._step_seq
-            before_in = before_screenshot if before_screenshot is not None else before_png
-            after_in = after_screenshot if after_screenshot is not None else after_png
-            marked_in = marked_screenshot if marked_screenshot is not None else marked_png
-            b_ref = self._ingest_screenshot_input(
-                before_in,
-                step_seq=seq,
-                action=str(action),
-                phase="before",
-            )
-            a_ref = self._ingest_screenshot_input(
-                after_in,
-                step_seq=seq,
-                action=str(action),
-                phase="after",
-            )
-            m_ref = self._ingest_screenshot_input(
-                marked_in,
-                step_seq=seq,
-                action=str(action),
-                phase="marked",
-            )
-            # #44 / #41 parity: when mark_click=True and no explicit marked screenshot was supplied,
-            # render a valid red-ring *_marked.png directly onto before_png / after_png at click_xy.
-            if m_ref is None and mark_click is True and norm_click_xy is not None:
-                src_choice = str(marker_source or "before").strip().lower()
-                src_bytes: bytes | None = None
-                primary_in, fallback_in = (after_in, before_in) if src_choice == "after" else (before_in, after_in)
-                primary_ref, fallback_ref = (a_ref, b_ref) if src_choice == "after" else (b_ref, a_ref)
-                for cand in (primary_in, fallback_in):
-                    if isinstance(cand, (bytes, bytearray)):
-                        src_bytes = bytes(cand)
-                        break
-                if src_bytes is None:
-                    for ref_name in (primary_ref, fallback_ref):
-                        if ref_name is not None:
-                            ref_path = self._attempt_dir / ref_name
-                            if ref_path.is_file() and not ref_path.is_symlink():
-                                try:
-                                    src_bytes = ref_path.read_bytes()
-                                    break
-                                except OSError:
-                                    pass
-                if src_bytes is not None:
-                    marked_bytes = _render_red_ring_png(src_bytes, norm_click_xy["x"], norm_click_xy["y"])
-                    if marked_bytes is not None:
-                        m_ref = self.save_screenshot(
-                            step_seq=seq,
-                            action=str(action),
-                            phase="marked",
-                            png_bytes=marked_bytes,
-                        )
-            d_ref = (
-                self._ingest_dom_input(dom_snapshot, step_seq=seq, action=str(action), is_html_content=False)
+            seq = self._step_seq + 1
+            b_ref, b_bytes = self._resolve_screenshot_plan(before_in, step_seq=seq, action=action_str, phase="before")
+            a_ref, a_bytes = self._resolve_screenshot_plan(after_in, step_seq=seq, action=action_str, phase="after")
+            m_ref, m_bytes = self._resolve_screenshot_plan(marked_in, step_seq=seq, action=action_str, phase="marked")
+            d_ref, d_payload = (
+                self._resolve_dom_plan(dom_snapshot, step_seq=seq, action=action_str, is_html_content=False)
                 if dom_snapshot is not None
-                else self._ingest_dom_input(dom_html, step_seq=seq, action=str(action), is_html_content=True)
+                else self._resolve_dom_plan(dom_html, step_seq=seq, action=action_str, is_html_content=True)
             )
+            self._step_seq = seq
+            want_mark = bool(m_ref is None and mark_click is True and norm_click_xy is not None)
+            predicted_m_ref = m_ref
+            if want_mark and (b_ref is not None or a_ref is not None):
+                slug = _ACTION_SLUG_RE.sub("_", action_str.strip().lower()).strip("_")[:48] or "step"
+                cand_m = f"{seq:04d}_{slug}_marked.png"
+                if SCREENSHOT_NAME_RE.fullmatch(cand_m):
+                    predicted_m_ref = cand_m
+
+            meta_dict = dict(meta or {})
             # The timeline can show structure, never page text, attributes or executable HTML.
             if d_ref and isinstance(dom_html, str):
                 outline = "".join(f"<{m[1]}>" for m in islice(_DOM_TAG.finditer(dom_html), 128))
-                meta = {**(meta or {}), "dom_outline": outline}
+                meta_dict["dom_outline"] = outline
+
             row: dict[str, Any] = {
                 "step_seq": seq,
                 "ts_utc": format_utc_iso(step_ts),
@@ -697,11 +929,11 @@ class AuditAttemptSession:
                 "bookmaker": sanitize_pilot_text(str(bookmaker)),
                 "leg": str(leg) if leg is not None else None,
                 "state": str(state),
-                "action": sanitize_pilot_text(str(action)),
+                "action": sanitize_pilot_text(action_str),
                 "selector": sanitize_pilot_text(selector) if selector is not None else None,
                 "frame_url": strip_url_query(frame_url) if frame_url is not None else None,
                 "element_text": sanitize_pilot_text(element_text)[:256] if element_text is not None else None,
-                "click_xy": norm_click_xy,
+                "click_xy": dict(norm_click_xy) if norm_click_xy is not None else None,
                 "expected_odds": safe_decimal_str(expected_odds) if isinstance(expected_odds, Decimal) else (sanitize_pilot_text(str(expected_odds))[:64] if expected_odds is not None else None),
                 "observed_odds": safe_decimal_str(observed_odds) if isinstance(observed_odds, Decimal) else (sanitize_pilot_text(str(observed_odds))[:64] if observed_odds is not None else None),
                 "stake_cents": stake_cents if (isinstance(stake_cents, int) and not isinstance(stake_cents, bool)) else None,
@@ -712,31 +944,59 @@ class AuditAttemptSession:
                 "error": sanitize_pilot_text(error)[:512] if error is not None else None,
                 "before_screenshot": b_ref,
                 "after_screenshot": a_ref,
-                "marked_screenshot": m_ref,
+                "marked_screenshot": predicted_m_ref,
                 "dom_snapshot": d_ref,
                 "mark_click": bool(mark_click) if isinstance(mark_click, bool) else None,
                 "marker_source": sanitize_pilot_text(str(marker_source))[:64] if marker_source is not None else None,
-                "meta": sanitize_pilot_payload(dict(meta or {})),
+                "meta": sanitize_pilot_payload(meta_dict),
             }
-            line = json.dumps(sanitize_pilot_payload(row), ensure_ascii=False, separators=(",", ":")) + "\n"
-            fd = os.open(
-                str(self._timeline_path),
-                os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0),
-                0o600,
+            job = (
+                seq,
+                action_str,
+                b_ref,
+                b_bytes,
+                a_ref,
+                a_bytes,
+                m_ref,
+                m_bytes,
+                want_mark,
+                dict(norm_click_xy) if norm_click_xy is not None else None,
+                marker_source_str,
+                d_ref,
+                d_payload,
+                bool(dom_sanitized),
+                dict(row),
             )
-            try:
-                os.write(fd, line.encode("utf-8"))
-                os.fsync(fd)
-            finally:
-                os.close(fd)
-            try:
-                os.chmod(self._timeline_path, 0o600)
-            except OSError:
-                pass
-            return row
+            if not self._async_artifacts:
+                return self._execute_step_job(job)
 
-    def write_summary(self, summary: Mapping[str, Any]) -> dict[str, Any]:
-        """Atomically write sanitized ``attempt.json`` summary (0600)."""
+            enqueued = False
+            with self._worker_cond:
+                if (
+                    not self._closed
+                    and not self._stop_worker
+                    and len(self._job_queue) < self._max_queue_size
+                    and self._ensure_worker_locked()
+                ):
+                    self._job_queue.append(job)
+                    self._in_flight += 1
+                    self._worker_cond.notify()
+                    enqueued = True
+            if enqueued:
+                return row
+
+        # Queue full or closed: drain queued prior steps first so seq order stays strictly monotonic.
+        self.flush_artifacts()
+        return self._execute_step_job(job)
+
+    def write_summary(self, summary: Mapping[str, Any], *, timeout_s: float = 15.0) -> dict[str, Any]:
+        """Flush queued artifacts, atomically write sanitized ``attempt.json`` (0600), and close."""
+        self.flush_artifacts(timeout_s=timeout_s)
+        with self._worker_lock:
+            timed_out = self._in_flight > 0
+            worker_errs = list(self._worker_errors)
+        if timed_out and "flush_timeout" not in worker_errs:
+            worker_errs.append("flush_timeout")
         with self._lock:
             clean = sanitize_pilot_payload(dict(summary))
             assert isinstance(clean, dict)
@@ -744,6 +1004,8 @@ class AuditAttemptSession:
                 clean["latency_waterfall"] = sanitize_latency_waterfall(summary["latency_waterfall"])
             clean["attempt_id"] = self._attempt_id
             clean["step_count"] = self._step_seq
+            if self._async_artifacts or worker_errs:
+                clean["audit_worker_errors"] = worker_errs
             pngs = sorted(
                 p.name
                 for p in self._attempt_dir.iterdir()
@@ -751,20 +1013,9 @@ class AuditAttemptSession:
             )
             clean["screenshot_count"] = len(pngs)
             data = json.dumps(clean, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8")
-            tmp = self._attempt_dir / f".tmp_{secrets.token_hex(6)}_attempt.json"
-            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
-            try:
-                os.write(fd, data)
-                os.fsync(fd)
-            finally:
-                os.close(fd)
-            os.replace(tmp, self._summary_path)
-            try:
-                os.chmod(self._summary_path, 0o600)
-            except OSError:
-                pass
-            self.close()
-            return clean
+            _atomic_write_0600(self._attempt_dir, "attempt.json", data)
+        self.close(timeout_s=timeout_s)
+        return clean
 
 
 class PilotAuditStore:
@@ -795,12 +1046,17 @@ class PilotAuditStore:
         return self.audit_root
 
     def start_attempt(
-        self, *, attempt_id: str | None = None, started_at: float | None = None, dry_run: bool = True,
+        self,
+        *,
+        attempt_id: str | None = None,
+        started_at: float | None = None,
+        dry_run: bool = True,
+        async_artifacts: bool = False,
     ) -> AuditAttemptSession:
         del dry_run  # Local audit records both modes identically.
         ts = time.time() if started_at is None else require_finite_ts(started_at, "started_at")
         aid = generate_attempt_id(ts) if attempt_id is None else validate_attempt_id(attempt_id)
-        return AuditAttemptSession(self.ensure_root(), aid, started_at=ts)
+        return AuditAttemptSession(self.ensure_root(), aid, started_at=ts, async_artifacts=async_artifacts)
 
     def enforce_retention(self, *, protect_attempt_ids: set[str] | frozenset[str] = frozenset()) -> list[str]:
         """Evict oldest attempt bundles exceeding ``max_attempts`` or ``max_total_bytes``."""

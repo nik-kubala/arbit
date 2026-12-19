@@ -480,7 +480,7 @@ class _TiposPreparation(BaseBrowserExecutionAdapter):
             click_el = _tab_click_target(tab, tab_text)
             try:
                 _evaluate(click_el, "e => { e.scrollIntoView({block:'center',inline:'nearest'}); return true; }")
-                self._driver.wait_ms(80)
+                self._driver.wait_ms(25)
             except BrowserDriverError:
                 pass
             dispose = getattr(click_el, 'dispose_hit_proof', None)
@@ -501,7 +501,7 @@ class _TiposPreparation(BaseBrowserExecutionAdapter):
                         dispose()
                     try:
                         _evaluate(click_el, "() => { window.scrollBy(0, -180); return true; }")
-                        self._driver.wait_ms(80)
+                        self._driver.wait_ms(25)
                         xy, err = self._prepare_click_target(click_el)
                     except BrowserDriverError as exc:
                         if callable(dispose):
@@ -525,12 +525,12 @@ class _TiposPreparation(BaseBrowserExecutionAdapter):
                 self._last_tab_trace.append(self._trace_entry(tab_id=tab_id, tab_idx=dom_idx, step='click_err', reason=type(exc).__name__))
                 continue
             switched = False
-            for _ in range(15):
+            for _ in range(50):
                 if self._tab_is_selected(tab_id, tab_text) and self._rates_loaded():
-                    self._driver.wait_ms(100)
+                    self._driver.wait_ms(30)
                     switched = True
                     break
-                self._driver.wait_ms(100)
+                self._driver.wait_ms(30)
             if not switched:
                 self._last_tab_trace.append(self._trace_entry(tab_id=tab_id, tab_idx=dom_idx, step='timeout', reason='not_selected'))
                 continue
@@ -663,12 +663,24 @@ class TiposDryRunAdapter(_TiposPreparation):
 
     def _read_betslip_payout_cents(self):
         # Live Tipos Betsys commits/formats stake & recalculates Eventuálna výhra on input blur.
+        blurred = False
         stake_sel, stake_el, stake_err = self._locate_stake_input()
         if stake_el is not None and stake_err is None and self._stake_field_matches(stake_el, stake_sel):
             if _evaluate(stake_el, 'e => document.activeElement === e') is True:
                 _evaluate(stake_el, 'e => { e.blur(); return true; }')
-                self._driver.wait_ms(250)
-        return super()._read_betslip_payout_cents()
+                blurred = True
+        payout = super()._read_betslip_payout_cents()
+        if not blurred or payout is not None:
+            return payout
+        waited_ms = 0
+        while waited_ms < 400:
+            step_ms = min(30, 400 - waited_ms)
+            self._driver.wait_ms(step_ms)
+            waited_ms += step_ms
+            payout = super()._read_betslip_payout_cents()
+            if payout is not None:
+                return payout
+        return None
 
     def submit_leg(self, *args, **kwargs):
         raise LiveExecutionForbiddenError('Tipos preparation only')

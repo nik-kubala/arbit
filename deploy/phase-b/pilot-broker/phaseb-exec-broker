@@ -45,6 +45,7 @@ import subprocess
 import sys
 import threading
 import time
+from urllib.parse import urlsplit
 import urllib.request
 from typing import Any, Callable, Mapping
 
@@ -94,6 +95,22 @@ HARD_MIN_MEM_GIB: int = 11
 HARD_MAX_CPU_PSI_AVG10: float = 35.0
 WARM_MAX_CPU_PSI_AVG10: float = 32.0
 DEFAULT_WARM_STAGGER_SEC: float = 4.0
+SETTLING_POLL_INTERVAL_S: float = 0.04
+SETTLING_TIMEOUT_S: float = 7.0
+MONACOBET_OOPIF_SETTLE_CAP_S: float = 0.4
+BROKER_ADAPTER_POLL_INTERVAL_S: float = 0.04
+NONFUNCTIONAL_BLOCKED_URL_PATTERNS: tuple[str, ...] = (
+    "*googletagmanager.com*",
+    "*google-analytics.com*",
+    "*doubleclick.net*",
+    "*connect.facebook.net*",
+    "*static.hotjar.com*",
+    "*clarity.ms*",
+    "*.woff2",
+    "*.woff",
+    "*.mp4",
+    "*.webm",
+)
 
 _ATTEMPT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{1,127}$")
 _PSI_AVG10_RE = re.compile(r"^avg10=([0-9]+(?:\.[0-9]+)?)$")
@@ -269,6 +286,117 @@ def _read_mem_avail_gib(meminfo_path: str | None = None) -> float | None:
 def _is_broker_live_allowed(env: Mapping[str, str] | None = None) -> bool:
     src = os.environ if env is None else env
     return str(src.get("PHASE_B_LIVE_EXECUTION", "0")).strip() == "1"
+
+
+def _should_block_nonfunctional_assets(env: Mapping[str, str] | None = None) -> bool:
+    src = os.environ if env is None else env
+    return str(src.get("PHASEB_BLOCK_NONFUNCTIONAL_ASSETS", "1")).strip() != "0"
+
+
+def _apply_nonfunctional_asset_blocks(driver: Any, env: Mapping[str, str] | None = None) -> bool:
+    """Block unmistakable non-functional trackers/media/fonts via CDP (fail-open, opt-out via env)."""
+    if not _should_block_nonfunctional_assets(env):
+        return False
+    try:
+        driver._send("Network.setBlockedURLs", {"urls": list(NONFUNCTIONAL_BLOCKED_URL_PATTERNS)})
+        return True
+    except Exception:
+        return False
+
+
+def _settling_ready_js(bookmaker: str) -> str:
+    """Build a single atomic JS readiness predicate preserving per-bookmaker semantics."""
+    helpers = (
+        "const vis = (el) => {"
+        " if (!el) return false;"
+        " const st = window.getComputedStyle(el);"
+        " if (!st || st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;"
+        " const r = el.getBoundingClientRect();"
+        " return r.width > 0 && r.height > 0;"
+        "};"
+        "const anyVis = (sel) => Array.from(document.querySelectorAll(sel)).some(vis);"
+        "const hasAny = (sel) => document.querySelectorAll(sel).length > 0;"
+    )
+    if bookmaker in ("Tipos", "Synottip"):
+        body = 'return hasAny(".ticket-main-wrapper") && hasAny(".event-detail-content [data-test-role=\\"rate\\"]");'
+    elif bookmaker == "TipsportSK":
+        body = (
+            'const title = String(document.title || "").toLowerCase();'
+            ' return title.includes("chyba")'
+            ' || hasAny("[data-atid=\'odd\'], .btnRate, .oddValue, [data-testid*=\'odd\']")'
+            ' || anyVis("button#loginBtn, a[href*=\'prihlasenie\'], input[type=\'password\']");'
+        )
+    elif bookmaker == "Stake":
+        body = 'return hasAny("[data-testid=\\"fixture-outcome\\"]") || hasAny("[data-testid=\\"login-link\\"]");'
+    elif bookmaker == "MonacoBetSK":
+        body = (
+            'if (!anyVis("iframe#dynamicIframe")) return false;'
+            ' if (anyVis("a.shf-button[data-test-role=\\"menu__toggle menu__toggle--player\\"]")) return "auth";'
+            ' if (anyVis("button[data-test-role*=\\"login\\" i], a[href*=\\"prihlas\\" i], input[type=\\"password\\"]")) return "guest";'
+            ' return false;'
+        )
+    elif bookmaker == "FortunaSK":
+        body = (
+            'if (hasAny("header#header svg.spinner")) return false;'
+            ' return (anyVis("div#user-box-view") && hasAny("button.odds-button[data-id]"))'
+            ' || anyVis("button#login-btn");'
+        )
+    else:
+        body = (
+            'return (anyVis("[data-atid=\\"infobox-username\\"]") && hasAny("a[data-atid=\\"n1-bet-box\\"]"))'
+            ' || anyVis("button[data-atid=\\"header-login-button\\"]");'
+        )
+    return f"(() => {{ {helpers} {body} }})()"
+
+
+def _has_dualsoft_oopif_target(client: Any) -> bool:
+    """Return True if CDP Target.getTargets reports a DualSoft iframe target (metadata only)."""
+    send_fn = getattr(client, "send", None)
+    if not callable(send_fn):
+        return False
+    infos = (send_fn("Target.getTargets") or {}).get("targetInfos") or ()
+    for info in infos:
+        if not isinstance(info, Mapping) or info.get("type") != "iframe":
+            continue
+        raw_url = str(info.get("url") or "")
+        host = (urlsplit(raw_url).hostname or "").lower()
+        if host == "dualsoft.bet" or host.endswith(".dualsoft.bet"):
+            return True
+    return False
+
+
+def _settle_page_after_goto(
+    driver: Any,
+    bookmaker: str,
+    *,
+    poll_interval_s: float = SETTLING_POLL_INTERVAL_S,
+    timeout_s: float = SETTLING_TIMEOUT_S,
+    oopif_cap_s: float = MONACOBET_OOPIF_SETTLE_CAP_S,
+) -> Any:
+    """Poll one atomic JS readiness predicate every 40ms with zero trailing sleep."""
+    js = _settling_ready_js(bookmaker)
+    deadline = time.monotonic() + timeout_s
+    verdict: Any = False
+    while time.monotonic() < deadline:
+        try:
+            verdict = driver.evaluate(js)
+        except Exception:
+            verdict = False
+        if verdict:
+            break
+        time.sleep(poll_interval_s)
+    if bookmaker == "MonacoBetSK" and verdict == "auth" and oopif_cap_s > 0.0:
+        client = getattr(driver, "_client", None)
+        if callable(getattr(client, "send", None)):
+            oopif_deadline = time.monotonic() + oopif_cap_s
+            while time.monotonic() < oopif_deadline:
+                try:
+                    if _has_dualsoft_oopif_target(client):
+                        break
+                except Exception:
+                    break
+                time.sleep(poll_interval_s)
+    return verdict
 
 
 def _validate_attempt_id(raw: Any) -> str | None:
@@ -767,61 +895,11 @@ class _WarmBrowserPoolManager:
             def __init__(self, client_obj: Any, *, session_id: str, bk: str) -> None:
                 super().__init__(client_obj, session_id=session_id)
                 self._bk = bk
+                _apply_nonfunctional_asset_blocks(self)
 
             def goto(self, url: str, *, timeout_ms: int = 25000):
                 resp = super().goto(url, timeout_ms=timeout_ms)
-                deadline = time.monotonic() + 7.0
-                while time.monotonic() < deadline:
-                    if self._bk in ("Tipos", "Synottip"):
-                        if self.query_all('.ticket-main-wrapper') and self.query_all('.event-detail-content [data-test-role="rate"]'):
-                            break
-                    elif self._bk == "TipsportSK":
-                        title = ""
-                        try:
-                            title = str(self.evaluate("document.title || ''") or "").lower()
-                        except Exception:
-                            title = ""
-                        has_error = "chyba" in title
-                        has_odds = len(self.query_all("[data-atid='odd'], .btnRate, .oddValue, [data-testid*='odd']")) > 0
-                        has_guest = any(
-                            el.is_visible()
-                            for el in self.query_all("button#loginBtn, a[href*='prihlasenie'], input[type='password']")
-                        )
-                        if has_error or has_odds or has_guest:
-                            break
-                    elif self._bk == "Stake":
-                        if self.query_all('[data-testid="fixture-outcome"]') or self.query_all('[data-testid="login-link"]'):
-                            break
-                    elif self._bk == "MonacoBetSK":
-                        has_iframe = any(el.is_visible() for el in self.query_all("iframe#dynamicIframe"))
-                        has_auth = any(
-                            el.is_visible()
-                            for el in self.query_all('a.shf-button[data-test-role="menu__toggle menu__toggle--player"]')
-                        )
-                        has_guest = any(
-                            el.is_visible()
-                            for el in self.query_all('button[data-test-role*="login" i], a[href*="prihlas" i], input[type="password"]')
-                        )
-                        if has_iframe and (has_auth or has_guest):
-                            time.sleep(1.5)
-                            break
-                    elif self._bk == "FortunaSK":
-                        spinner = len(self.query_all("header#header svg.spinner")) > 0
-                        has_auth = any(el.is_visible() for el in self.query_all("div#user-box-view"))
-                        has_guest = any(el.is_visible() for el in self.query_all("button#login-btn"))
-                        has_odds = len(self.query_all("button.odds-button[data-id]")) > 0
-                        if not spinner and ((has_auth and has_odds) or has_guest):
-                            break
-                    else:
-                        has_auth = any(el.is_visible() for el in self.query_all('[data-atid="infobox-username"]'))
-                        has_guest = any(
-                            el.is_visible() for el in self.query_all('button[data-atid="header-login-button"]')
-                        )
-                        has_odds = len(self.query_all('a[data-atid="n1-bet-box"]')) > 0
-                        if (has_auth and has_odds) or has_guest:
-                            break
-                    time.sleep(0.25)
-                time.sleep(0.35)
+                _settle_page_after_goto(self, self._bk)
                 return resp
 
         cdp_port = _pick_free_port()
@@ -911,24 +989,54 @@ class _WarmBrowserPoolManager:
             )
             slot.driver = _SettlingDriver(slot.client, session_id=session_id, bk=bookmaker)
             if bookmaker == "FortunaSK":
-                slot.adapter = FortunaSKAdapter(slot.driver, pilot_guard=pilot_guard, poll_interval_s=0.25)
+                slot.adapter = FortunaSKAdapter(
+                    slot.driver,
+                    pilot_guard=pilot_guard,
+                    poll_interval_s=BROKER_ADAPTER_POLL_INTERVAL_S,
+                    minimal_prep_screenshots=True,
+                )
             elif bookmaker == "NikeSK":
-                slot.adapter = NikeSKAdapter(slot.driver, pilot_guard=pilot_guard, poll_interval_s=0.25)
+                slot.adapter = NikeSKAdapter(
+                    slot.driver,
+                    pilot_guard=pilot_guard,
+                    poll_interval_s=BROKER_ADAPTER_POLL_INTERVAL_S,
+                    minimal_prep_screenshots=True,
+                )
             elif bookmaker == "Tipos":
                 from surebet.execution.adapters.tipos import TiposDryRunAdapter
-                slot.adapter = TiposDryRunAdapter(slot.driver, poll_interval_s=0.25)
+                slot.adapter = TiposDryRunAdapter(
+                    slot.driver,
+                    poll_interval_s=BROKER_ADAPTER_POLL_INTERVAL_S,
+                    minimal_prep_screenshots=True,
+                )
             elif bookmaker == "Synottip":
                 from surebet.execution.adapters.synottip import SynottipDryRunAdapter
-                slot.adapter = SynottipDryRunAdapter(slot.driver, poll_interval_s=0.25)
+                slot.adapter = SynottipDryRunAdapter(
+                    slot.driver,
+                    poll_interval_s=BROKER_ADAPTER_POLL_INTERVAL_S,
+                    minimal_prep_screenshots=True,
+                )
             elif bookmaker == "TipsportSK":
                 from surebet.execution.adapters.tipsport import TipsportDryRunAdapter
-                slot.adapter = TipsportDryRunAdapter(slot.driver, poll_interval_s=0.25)
+                slot.adapter = TipsportDryRunAdapter(
+                    slot.driver,
+                    poll_interval_s=BROKER_ADAPTER_POLL_INTERVAL_S,
+                    minimal_prep_screenshots=True,
+                )
             elif bookmaker == "Stake":
                 from surebet.execution.adapters.stake import StakeDryRunAdapter
-                slot.adapter = StakeDryRunAdapter(slot.driver, poll_interval_s=0.25)
+                slot.adapter = StakeDryRunAdapter(
+                    slot.driver,
+                    poll_interval_s=BROKER_ADAPTER_POLL_INTERVAL_S,
+                    minimal_prep_screenshots=True,
+                )
             elif bookmaker == "MonacoBetSK":
                 from surebet.execution.adapters.monacobet import MonacoBetDryRunAdapter
-                slot.adapter = MonacoBetDryRunAdapter(slot.driver, poll_interval_s=0.25)
+                slot.adapter = MonacoBetDryRunAdapter(
+                    slot.driver,
+                    poll_interval_s=BROKER_ADAPTER_POLL_INTERVAL_S,
+                    minimal_prep_screenshots=True,
+                )
             else:
                 raise RuntimeError(f"unsupported_bookmaker:{bookmaker}")
             slot.parked_url = "about:blank"
@@ -2252,7 +2360,11 @@ class ExecBrokerHandler:
                 if not self._acquire_lock(attempt_id):
                     return _json_err(409, "single_flight_busy", "Single-flight zámok drží iná VNC alebo probe relácia.")
                 try:
-                    sess = self._audit_store.start_attempt(attempt_id=attempt_id, started_at=st_ts)
+                    sess = self._audit_store.start_attempt(
+                        attempt_id=attempt_id,
+                        started_at=st_ts,
+                        async_artifacts=True,
+                    )
                     audit_dir = str(sess.attempt_dir)
                 except Exception as exc:
                     self._release_lock()

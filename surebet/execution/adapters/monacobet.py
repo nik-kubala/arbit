@@ -671,12 +671,12 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
 
     def _read_logged_in_and_balance(self):
         # Poll briefly while top-frame player toggle and DualSoft OOPIF block wrapper hydrate after cold goto.
-        for attempt in range(12):
+        for attempt in range(70):
             if (self._top_account_visible() and self._composite.oopif() is not None
                     and len([el for el in self.driver.query_all('ds-ticket .ticket-wrapper') if el.is_visible()]) == 1):
                 return True, None, None, _MONACOBET_USER_ICON
-            if attempt < 11:
-                self._driver.wait_ms(250)
+            if attempt < 69:
+                self._driver.wait_ms(40)
         return False, None, None, None
 
     def prepare_leg(self, match_url, *args, fixture, **kwargs):
@@ -896,11 +896,7 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
             return selector, None, 'unsafe_stake_input'
         return selector, field, error
 
-    def _read_betslip_payout_cents(self):
-        stake_sel, stake_el, stake_err = self._locate_stake_input()
-        if stake_el is not None and stake_err is None:
-            if _evaluate(stake_el, 'e => { if (document.activeElement === e) { e.blur(); return true; } return false; }') is True:
-                self._driver.wait_ms(250)
+    def _read_betslip_payout_once(self):
         payout = super()._read_betslip_payout_cents()
         if payout is not None:
             return payout
@@ -912,6 +908,25 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
             if parsed is not None:
                 matches.append(parsed)
         return matches[0] if len(matches) == 1 else None
+
+    def _read_betslip_payout_cents(self):
+        blurred = False
+        stake_sel, stake_el, stake_err = self._locate_stake_input()
+        if stake_el is not None and stake_err is None:
+            if _evaluate(stake_el, 'e => { if (document.activeElement === e) { e.blur(); return true; } return false; }') is True:
+                blurred = True
+        payout = self._read_betslip_payout_once()
+        if not blurred or payout is not None:
+            return payout
+        waited_ms = 0
+        while waited_ms < 400:
+            step_ms = min(40, 400 - waited_ms)
+            self._driver.wait_ms(step_ms)
+            waited_ms += step_ms
+            payout = self._read_betslip_payout_once()
+            if payout is not None:
+                return payout
+        return None
 
     def clear_betslip(self, audit=None, **kwargs):
         del audit, kwargs
@@ -940,8 +955,8 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
         if target is None:
             return False
         target.click()
-        for _ in range(10):
-            self._driver.wait_ms(400)
+        for _ in range(67):
+            self._driver.wait_ms(60)
             if self._is_betslip_clean_empty()[0]:
                 return True
         return False

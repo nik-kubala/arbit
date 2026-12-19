@@ -1577,6 +1577,7 @@ class BaseBrowserExecutionAdapter:
         clock: Callable[[], float] = time.time,
         poll_interval_s: float = 0.15,
         action_timeout_s: float = 5.0,
+        minimal_prep_screenshots: bool = False,
     ) -> None:
         raw_bm = bookmaker or self.BOOKMAKER
         if not raw_bm:
@@ -1596,7 +1597,12 @@ class BaseBrowserExecutionAdapter:
         self._clock = clock
         self._poll_interval_s = max(0.01, float(poll_interval_s))
         self._action_timeout_s = max(0.2, float(action_timeout_s))
+        self._minimal_prep_screenshots = bool(minimal_prep_screenshots)
         self._storno_rule = get_storno_rule(self._bookmaker)
+
+    @property
+    def minimal_prep_screenshots(self) -> bool:
+        return self._minimal_prep_screenshots
 
     def _default_selector_map(self) -> ActiveSelectorMap:
         raise NotImplementedError("Subclasses must provide _default_selector_map()")
@@ -1709,8 +1715,17 @@ class BaseBrowserExecutionAdapter:
 
         from ..pilot_audit import AuditAttemptSession
 
-        if isinstance(target_audit, AuditAttemptSession):
-            if before_screenshot is None and after_screenshot is None:
+        is_pilot_session = isinstance(target_audit, AuditAttemptSession)
+        skip_auto_screenshot = (
+            self._minimal_prep_screenshots
+            and state == "PREPARE"
+            and action in ("open_match", "check_login", "read_odds")
+            and outcome == "ok"
+            and error_code is None
+            and error is None
+        )
+        if is_pilot_session:
+            if before_screenshot is None and after_screenshot is None and not skip_auto_screenshot:
                 after_screenshot = self._safe_screenshot()
             if not dom_snapshot:
                 dom_snapshot = self._capture_dom_html(self._selectors.betslip_wrapper)
@@ -1721,9 +1736,14 @@ class BaseBrowserExecutionAdapter:
         sanitized_dom: Optional[str] = None
         dom_truncated = False
         if dom_snapshot is not None:
-            from ..audit import sanitize_dom_html
+            if is_pilot_session:
+                # AuditAttemptSession runs single-pass sanitize_dom_html (+ residuals) internally,
+                # keeping sanitization off the hot path when async_artifacts=True.
+                sanitized_dom = dom_snapshot
+            else:
+                from ..audit import sanitize_dom_html
 
-            sanitized_dom, dom_truncated = sanitize_dom_html(dom_snapshot)
+                sanitized_dom, dom_truncated = sanitize_dom_html(dom_snapshot)
 
         candidate_kwargs: dict[str, Any] = {
             "bookmaker": self._bookmaker,
@@ -2232,7 +2252,13 @@ class BaseBrowserExecutionAdapter:
         audit_seq: Optional[int] = None
         eff_audit = self._resolve_audit(audit)
         if record_audit and eff_audit is not None:
-            shot = self._safe_screenshot()
+            skip_check_login_shot = (
+                self._minimal_prep_screenshots
+                and state == "PREPARE"
+                and healthy
+                and anomaly == AnomalyCode.NONE
+            )
+            shot = None if skip_check_login_shot else self._safe_screenshot()
             dom_html = self._capture_dom_html(
                 (*self._selectors.logged_in_indicators, *self._selectors.logged_out_indicators, "header")
             )
@@ -2878,7 +2904,11 @@ class BaseBrowserExecutionAdapter:
         nav_t0 = time.monotonic()
         nav_resp: NavigationResponse = self._driver.goto(safe_url)
         stage_timings["open_match_done_ms"] = round(max(0.0, (time.monotonic() - nav_t0) * 1000.0), 2)
-        after_nav_png = self._safe_screenshot()
+        after_nav_png = (
+            None
+            if (self._minimal_prep_screenshots and not nav_resp.error_text)
+            else self._safe_screenshot()
+        )
         nav_dom = self._capture_dom_html(self._selectors.betslip_wrapper)
         nav_seq = self._record_audit(
             audit=eff_audit,
@@ -3038,8 +3068,14 @@ class BaseBrowserExecutionAdapter:
                     health=health,
                     audit_seq=seq,
                 )
-            self._driver.wait_ms(200)
+            clear_deadline = time.monotonic() + 0.200
+            waited_clear_ms = 0
             is_empty_after, empty_reason_after = self._is_betslip_clean_empty()
+            while not is_empty_after and time.monotonic() < clear_deadline and waited_clear_ms < 200:
+                step_ms = min(30, 200 - waited_clear_ms)
+                self._driver.wait_ms(step_ms)
+                waited_clear_ms += step_ms
+                is_empty_after, empty_reason_after = self._is_betslip_clean_empty()
             if not is_empty_after:
                 return _fail(
                     AdapterPrepareStatus.BETSLIP_NOT_EMPTY,
@@ -3574,10 +3610,20 @@ class BaseBrowserExecutionAdapter:
                 audit_seq=seq,
                 leg_identity=identity,
             )
-        self._driver.wait_ms(150)
-
-        readback_raw = stake_el.input_value() if self._stake_field_matches(stake_el, stake_sel) else ""
-        readback_cents = parse_eur_cents(readback_raw)
+        fill_deadline = time.monotonic() + 0.350
+        waited_fill_ms = 0
+        while True:
+            if not self._stake_field_matches(stake_el, stake_sel):
+                readback_raw = ""
+                readback_cents = None
+                break
+            readback_raw = stake_el.input_value()
+            readback_cents = parse_eur_cents(readback_raw)
+            if readback_cents == stake_cents or time.monotonic() >= fill_deadline or waited_fill_ms >= 350:
+                break
+            step_ms = min(25, 350 - waited_fill_ms)
+            self._driver.wait_ms(step_ms)
+            waited_fill_ms += step_ms
         after_stake_png = self._safe_screenshot()
         after_stake_dom = self._capture_dom_html(self._selectors.betslip_wrapper)
         fill_ok = readback_cents == stake_cents
@@ -3781,8 +3827,9 @@ class BaseBrowserExecutionAdapter:
         return self._is_betslip_clean_empty()
 
     def _wait_for_empty(self) -> tuple[bool, str]:
-        for _ in range(10):
-            self._driver.wait_ms(75)
+        ok, reason = False, "clear_timeout"
+        for _ in range(25):
+            self._driver.wait_ms(30)
             ok, reason = self._confirmed_empty()
             if ok:
                 break
