@@ -67,6 +67,8 @@ PREFIX_SLASH = "/api/pilot/"
 
 ALLOWED_BOOKMAKERS: tuple[str, str] = ("FortunaSK", "NikeSK")
 ALLOWED_BOOKMAKER_SET: frozenset[str] = frozenset(ALLOWED_BOOKMAKERS)
+WARM_POOL_BOOKMAKERS: tuple[str, ...] = ("FortunaSK", "NikeSK", "Tipos")
+WARM_POOL_BOOKMAKER_SET: frozenset[str] = frozenset(WARM_POOL_BOOKMAKERS)
 ALLOWED_SESSION_ACTIONS: frozenset[str] = frozenset(("login-start", "login-stop", "check", "logout"))
 ALLOWED_BRIDGE_SESSION_ACTIONS: frozenset[str] = frozenset(
     ("login-start", "login-stop", "check", "logout", "keepalive", "relogin", "login-status")
@@ -2319,19 +2321,33 @@ def register_pilot_routes(
                     "Aktívny pokus práve beží v exec-brokeri — akciu relácie nemožno spustiť.",
                 )
             torn = res.get("torn_down")
-            if (res.get("ok") is True and isinstance(torn, list) and len(torn) == len(ALLOWED_BOOKMAKERS)
-                    and all(bk in torn for bk in ALLOWED_BOOKMAKERS)):
+            torn_ok = (
+                res.get("ok") is True
+                and isinstance(torn, list)
+                and all(isinstance(bk, str) and bk in WARM_POOL_BOOKMAKER_SET for bk in torn)
+                and len(torn) == len(set(torn))
+                and all(bk in torn for bk in ALLOWED_BOOKMAKERS)
+            )
+            if torn_ok:
                 if "warm_pool" not in res:
                     return
                 pool = res["warm_pool"]
                 slots = pool.get("browsers") if isinstance(pool, Mapping) else None
-                if (isinstance(slots, Mapping) and pool.get("state") == "off" and pool.get("desired_warm") is False
-                        and all(isinstance(slots.get(bk), Mapping) and slots[bk].get("state") == "off"
-                                for bk in ALLOWED_BOOKMAKERS)):
+                if (
+                    isinstance(slots, Mapping)
+                    and pool.get("state") == "off"
+                    and pool.get("desired_warm") is False
+                    and all(isinstance(slots.get(bk), Mapping) and slots[bk].get("state") == "off" for bk in torn)
+                    and all(
+                        isinstance(slots.get(bk), Mapping) and slots[bk].get("state") == "off"
+                        for bk in slots
+                        if bk in WARM_POOL_BOOKMAKER_SET
+                    )
+                ):
                     return
         raise PilotApiError(
             503, "warm_teardown_failed",
-            "Exec-broker nepotvrdil bezpečné ukončenie oboch predhriatych prehliadačov.",
+            "Exec-broker nepotvrdil bezpečné ukončenie všetkých predhriatych prehliadačov.",
         )
 
     def _service_handles_telegram() -> bool:

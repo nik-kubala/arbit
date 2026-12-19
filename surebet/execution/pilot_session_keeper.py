@@ -212,6 +212,15 @@ class PilotSessionKeeper:
         slot = browsers.get(bookmaker)
         if not isinstance(slot, Mapping):
             return None
+        if slot.get("state") == "warming":
+            return {
+                "ok": True,
+                "deferred": True,
+                "defer_reason": "warm_slot_warming",
+                "keepalive_status": "deferred_busy",
+                "detail": "warm_slot_warming",
+                "via_warm_pool": True,
+            }
         if slot.get("state") not in ("ready", "busy") or slot.get("browser_mode") != "warm":
             return None
 
@@ -238,12 +247,12 @@ class PilotSessionKeeper:
             out["browser_mode"] = str(resp.get("browser_mode") or "warm")
             return out
         err = str(resp.get("error") or "").strip().lower()
-        if err in ("single_flight_busy", "cpu_psi_guard", "mem_guard"):
+        if err in ("single_flight_busy", "bookmaker_operation_busy", "cpu_psi_guard", "mem_guard"):
             return {
                 "ok": True,
                 "deferred": True,
                 "defer_reason": err,
-                "keepalive_status": "deferred_busy" if err == "single_flight_busy" else "deferred_cpu_psi",
+                "keepalive_status": "deferred_busy" if err in ("single_flight_busy", "bookmaker_operation_busy") else "deferred_cpu_psi",
                 "detail": sanitize_pilot_text(str(resp.get("detail") or err))[:160],
                 "via_warm_pool": True,
             }
@@ -282,7 +291,11 @@ class PilotSessionKeeper:
     def _is_deferred(raw: Mapping[str, Any]) -> tuple[bool, str, str]:
         if raw.get("deferred") is True:
             defer_reason = str(raw.get("defer_reason") or raw.get("error") or "cpu_psi_high").strip().lower()
-            ka_st = "deferred_busy" if defer_reason in ("lock_busy", "single_flight_busy", "busy") else "deferred_cpu_psi"
+            ka_st = (
+                "deferred_busy"
+                if defer_reason in ("lock_busy", "single_flight_busy", "bookmaker_operation_busy", "active_browser_lock", "warm_slot_warming", "busy")
+                else "deferred_cpu_psi"
+            )
             return True, ka_st, defer_reason
         ka_raw = str(raw.get("keepalive_status") or "").strip().lower()
         if ka_raw in ("deferred_cpu_psi", "deferred_busy"):
@@ -291,8 +304,15 @@ class PilotSessionKeeper:
         err_raw = str(raw.get("error") or "").strip().lower()
         if err_raw in ("host_headroom_pause", "cpu_psi_high", "cpu_psi_guard", "mem_low", "mem_guard"):
             return True, "deferred_cpu_psi", err_raw
-        if err_raw in ("session_conflict", "profile_locked", "lock_busy", "single_flight_busy"):
+        if err_raw in ("session_conflict", "profile_locked", "lock_busy", "single_flight_busy", "bookmaker_operation_busy", "active_browser_lock"):
             return True, "deferred_busy", err_raw
+        if (
+            str(raw.get("attention_reason") or "").strip().lower() == "active_browser_lock"
+            and not raw.get("guest_detected")
+            and raw.get("gate_kind") in (None, "", "none")
+            and raw.get("gate") in (None, "", "none")
+        ):
+            return True, "deferred_busy", "active_browser_lock"
         return False, "", ""
 
     @staticmethod
@@ -301,7 +321,7 @@ class PilotSessionKeeper:
         status = getattr(exc, "status", getattr(exc, "http_status", None))
         if code in ("host_headroom_pause", "cpu_psi_high", "cpu_psi_guard", "mem_low", "mem_guard"):
             return True, "deferred_cpu_psi", code
-        if status == 409 or code in ("session_conflict", "profile_locked", "lock_busy", "single_flight_busy"):
+        if status == 409 or code in ("session_conflict", "profile_locked", "lock_busy", "single_flight_busy", "bookmaker_operation_busy", "active_browser_lock"):
             return True, "deferred_busy", code or "lock_busy"
         return False, "", code or type(exc).__name__
 
@@ -310,20 +330,24 @@ class PilotSessionKeeper:
             sess.bookmaker not in PILOT_BOOKMAKERS_SET
             and not sess.logged_in
             and not sess.login_active
-            and not sess.manual_vnc_required
+            and (not sess.manual_vnc_required or sess.attention_reason == "active_browser_lock")
             and sess.bookmaker not in self._startup_reconciled_non_live
         )
 
     def _is_due_for_periodic(self, sess: SessionHealthResult, interval_sec: int, now: float) -> bool:
-        if sess.login_active or sess.manual_vnc_required:
+        if sess.login_active:
+            return False
+        if self._needs_startup_reconcile(sess):
+            return True
+        if sess.manual_vnc_required:
             return False
         if not sess.logged_in or sess.status != PilotSessionStatus.LOGGED_IN:
             # A local deferral never attempted login. Require fresh guest proof before trying it.
             return (
-                (sess.bookmaker in PILOT_BOOKMAKERS_SET
-                 and sess.status == PilotSessionStatus.LOGGED_OUT and sess.detail == "guest_relogin_deferred"
-                 and sess.keepalive_status.startswith("deferred_"))
-                or self._needs_startup_reconcile(sess)
+                sess.bookmaker in PILOT_BOOKMAKERS_SET
+                and sess.status == PilotSessionStatus.LOGGED_OUT
+                and sess.detail == "guest_relogin_deferred"
+                and sess.keepalive_status.startswith("deferred_")
             )
         candidates = [t for t in (sess.checked_at, sess.last_keepalive_at) if t is not None]
         if not candidates:

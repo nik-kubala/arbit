@@ -3225,6 +3225,124 @@ class PilotRoutesTest(unittest.TestCase):
                 self.assertEqual(st_owner_stop, 200, raw_owner_stop)
 
 
+    def test_r29c_three_slot_warm_teardown_contract(self) -> None:
+        t_day = 1797418800.0  # 2026-12-16 12:00:00 Europe/Bratislava
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td).resolve()
+            os.chmod(td_p, 0o700)
+            auth = td_p / "bt.auth"
+            _write_auth(auth)
+            store = PilotStore(td_p / "pilot.sqlite3", env={"PHASE_B_LIVE_EXECUTION": "0"}, clock=lambda: t_day)
+            try:
+                store.update_config({"mode": "dry_run"}, now_ts=t_day)
+                bridge_calls: list[tuple[str, str]] = []
+                td_resp: list[dict] = [{}]
+
+                class _Bridge:
+                    def login_start(self, bk: str) -> dict:
+                        bridge_calls.append(("login_start", bk))
+                        return {
+                            "ok": True,
+                            "bookmaker": bk,
+                            "bind": "127.0.0.1:5999",
+                            "port": 5999,
+                            "url": "http://127.0.0.1:6080/vnc.html",
+                            "ssh_tunnel_cmd": "ssh -L 6080:127.0.0.1:6080 proxmox2",
+                        }
+
+                    def login_stop(self, bk: str) -> dict:
+                        bridge_calls.append(("login_stop", bk))
+                        return {"ok": True, "bookmaker": bk, "stopped": True}
+
+                class _Exec:
+                    def health(self, *, timeout_sec: float | None = None) -> dict:
+                        del timeout_sec
+                        return {"ok": True, "exec_broker_live_allowed": False, "warm_pool": {"state": "ready", "desired_warm": True}}
+
+                    def warm_teardown(self, *, bookmaker=None, reason: str = "", holdoff_sec=None, timeout_sec=None) -> dict:
+                        del bookmaker, reason, holdoff_sec, timeout_sec
+                        return dict(td_resp[0])
+
+                routes = RouteRegistry()
+                register_pilot_routes(
+                    routes,
+                    store,
+                    ORIGIN,
+                    auth,
+                    session_bridge=_Bridge(),
+                    exec_client=_Exec(),
+                    clock=lambda: t_day,
+                )
+                with _running_server(routes) as port:
+                    off_pool = {
+                        "state": "off",
+                        "desired_warm": False,
+                        "browsers": {
+                            "FortunaSK": {"state": "off"},
+                            "NikeSK": {"state": "off"},
+                            "Tipos": {"state": "off"},
+                        },
+                    }
+                    # Happy path: 3-slot warm_teardown allowed for both FortunaSK and Tipos login-start
+                    for bk in ("FortunaSK", "Tipos"):
+                        bridge_calls.clear()
+                        td_resp[0] = {
+                            "ok": True,
+                            "torn_down": ["FortunaSK", "NikeSK", "Tipos"],
+                            "warm_pool": off_pool,
+                        }
+                        st, _, raw = _call(port, "POST", f"/api/pilot/session/{bk}/login-start", body={}, headers=POST_CREDS)
+                        self.assertEqual(st, 200, (bk, raw))
+                        self.assertEqual(bridge_calls, [("login_start", bk)])
+                        st_stop, _, raw_stop = _call(port, "POST", f"/api/pilot/session/{bk}/login-stop", body={}, headers=POST_CREDS)
+                        self.assertEqual(st_stop, 200, (bk, raw_stop))
+
+                    # Fail-closed 503 cases (0 bridge calls)
+                    bad_cases = [
+                        (
+                            "tipos_still_ready",
+                            {
+                                "ok": True,
+                                "torn_down": ["FortunaSK", "NikeSK", "Tipos"],
+                                "warm_pool": {
+                                    "state": "off",
+                                    "desired_warm": False,
+                                    "browsers": {
+                                        "FortunaSK": {"state": "off"},
+                                        "NikeSK": {"state": "off"},
+                                        "Tipos": {"state": "ready"},
+                                    },
+                                },
+                            },
+                        ),
+                        (
+                            "unknown_bookmaker",
+                            {
+                                "ok": True,
+                                "torn_down": ["FortunaSK", "NikeSK", "Stake"],
+                                "warm_pool": off_pool,
+                            },
+                        ),
+                        (
+                            "duplicate_bookmaker",
+                            {
+                                "ok": True,
+                                "torn_down": ["FortunaSK", "NikeSK", "Tipos", "Tipos"],
+                                "warm_pool": off_pool,
+                            },
+                        ),
+                    ]
+                    for label, payload in bad_cases:
+                        bridge_calls.clear()
+                        td_resp[0] = payload
+                        st, _, raw = _call(port, "POST", "/api/pilot/session/FortunaSK/login-start", body={}, headers=POST_CREDS)
+                        self.assertEqual(st, 503, (label, raw))
+                        self.assertEqual(json.loads(raw)["error"], "warm_teardown_failed", label)
+                        self.assertEqual(bridge_calls, [], label)
+            finally:
+                store.close()
+
+
 def run() -> None:
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(PilotRoutesTest)
     result = unittest.TextTestRunner(verbosity=2).run(suite)

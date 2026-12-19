@@ -644,5 +644,211 @@ class TestPilotRoutesWarmTiposCheck(unittest.TestCase):
         self.assertEqual(teardowns, [])
 
 
+class TestR29cKeeperRecoveryAndDefer(unittest.TestCase):
+    def _make_store(self, td: Path) -> PilotStore:
+        store = PilotStore(td / "pilot.sqlite3", env={"PHASE_B_LIVE_EXECUTION": "0"}, clock=lambda: NOW)
+        store.update_config({"mode": "dry_run", "auto_keepalive_enabled": True, "auto_relogin_enabled": True}, now_ts=NOW)
+        return store
+
+    def test_recovers_tipos_stuck_on_active_browser_lock_via_warm_exec(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = self._make_store(Path(td))
+            try:
+                store.update_session_state(
+                    "Tipos",
+                    {
+                        "status": "needs_attention",
+                        "logged_in": False,
+                        "needs_attention": True,
+                        "attention_reason": "active_browser_lock",
+                        "last_checked_at": NOW - 1000.0,
+                        "keepalive_status": "relogin_failed",
+                        "keepalive_reason": "active_browser_lock",
+                        "manual_vnc_required": True,
+                        "detail": "active_browser_lock",
+                    },
+                    now_ts=NOW - 1000.0,
+                )
+                bridge = _FakeKeeperBridge()
+                exec_cli = _FakeWarmExecClient(tipos_state="ready")
+                keeper = PilotSessionKeeper(
+                    store,
+                    bridge,
+                    exec_client=exec_cli,
+                    stagger_sec=20.0,
+                    clock=lambda: NOW,
+                    sleep_fn=lambda _s: None,
+                )
+                res = keeper.run_cycle(now_ts=NOW, force=False, bookmakers=("Tipos",))
+                self.assertEqual(res["Tipos"]["outcome"], "ok")
+                self.assertTrue(res["Tipos"]["logged_in"])
+                self.assertFalse(res["Tipos"]["relogin_attempted"])
+                self.assertEqual(exec_cli.checks, ["Tipos"])
+                self.assertEqual(bridge.calls, [])
+
+                sess = store.get_session("Tipos")
+                self.assertEqual(sess.status.value, "logged_in")
+                self.assertTrue(sess.logged_in)
+                self.assertFalse(sess.needs_attention)
+                self.assertIsNone(sess.attention_reason)
+                self.assertFalse(sess.manual_vnc_required)
+                self.assertEqual(sess.keepalive_status, "ok")
+            finally:
+                store.close()
+
+    def test_does_not_auto_reconcile_other_manual_vnc_reasons(self) -> None:
+        for reason in ("session_logged_out", "captcha"):
+            with tempfile.TemporaryDirectory() as td:
+                store = self._make_store(Path(td))
+                try:
+                    store.update_session_state(
+                        "Tipos",
+                        {
+                            "status": "needs_attention",
+                            "logged_in": False,
+                            "needs_attention": True,
+                            "attention_reason": reason,
+                            "last_checked_at": NOW - 1000.0,
+                            "keepalive_status": "relogin_failed",
+                            "keepalive_reason": reason,
+                            "manual_vnc_required": True,
+                            "detail": reason,
+                        },
+                        now_ts=NOW - 1000.0,
+                    )
+                    bridge = _FakeKeeperBridge()
+                    exec_cli = _FakeWarmExecClient(tipos_state="ready")
+                    keeper = PilotSessionKeeper(
+                        store,
+                        bridge,
+                        exec_client=exec_cli,
+                        stagger_sec=20.0,
+                        clock=lambda: NOW,
+                        sleep_fn=lambda _s: None,
+                    )
+                    res = keeper.run_cycle(now_ts=NOW, force=False, bookmakers=("Tipos",))
+                    self.assertEqual(res, {}, reason)
+                    self.assertEqual(exec_cli.checks, [], reason)
+                    self.assertEqual(bridge.calls, [], reason)
+                    sess = store.get_session("Tipos")
+                    self.assertFalse(sess.logged_in, reason)
+                    self.assertTrue(sess.manual_vnc_required, reason)
+                finally:
+                    store.close()
+
+    def test_warming_and_bookmaker_operation_busy_defer_without_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = self._make_store(Path(td))
+            try:
+                store.update_session_state(
+                    "Tipos",
+                    {
+                        "status": "logged_in",
+                        "logged_in": True,
+                        "needs_attention": False,
+                        "attention_reason": None,
+                        "last_checked_at": NOW - 1000.0,
+                        "keepalive_status": "ok",
+                        "manual_vnc_required": False,
+                    },
+                    now_ts=NOW - 1000.0,
+                )
+                bridge = _FakeKeeperBridge()
+                warming_cli = _FakeWarmExecClient(tipos_state="warming")
+                keeper_w = PilotSessionKeeper(
+                    store,
+                    bridge,
+                    exec_client=warming_cli,
+                    stagger_sec=20.0,
+                    clock=lambda: NOW,
+                    sleep_fn=lambda _s: None,
+                )
+                res_w = keeper_w.run_cycle(now_ts=NOW, force=False, bookmakers=("Tipos",))
+                self.assertEqual(res_w["Tipos"]["outcome"], "deferred_busy")
+                self.assertEqual(res_w["Tipos"]["detail"], "warm_slot_warming")
+                self.assertEqual(warming_cli.checks, [])
+                self.assertEqual(bridge.calls, [])
+                self.assertTrue(store.get_session("Tipos").logged_in)
+
+                busy_cli = _FakeWarmExecClient(
+                    tipos_state="ready",
+                    health_resp={"ok": False, "error": "bookmaker_operation_busy", "detail": "busy_op"},
+                )
+                keeper_b = PilotSessionKeeper(
+                    store,
+                    bridge,
+                    exec_client=busy_cli,
+                    stagger_sec=20.0,
+                    clock=lambda: NOW,
+                    sleep_fn=lambda _s: None,
+                )
+                res_b = keeper_b.run_cycle(now_ts=NOW, force=False, bookmakers=("Tipos",))
+                self.assertEqual(res_b["Tipos"]["outcome"], "deferred_busy")
+                self.assertEqual(res_b["Tipos"]["detail"], "bookmaker_operation_busy")
+                self.assertEqual(busy_cli.checks, ["Tipos"])
+                self.assertEqual(bridge.calls, [])
+                sess = store.get_session("Tipos")
+                self.assertTrue(sess.logged_in)
+                self.assertFalse(sess.manual_vnc_required)
+            finally:
+                store.close()
+
+    def test_is_deferred_treats_active_browser_lock_as_deferred_busy(self) -> None:
+        raw = {
+            "ok": True,
+            "bookmaker": "Tipos",
+            "status": "needs_attention",
+            "logged_in": False,
+            "needs_attention": True,
+            "attention_reason": "active_browser_lock",
+            "guest_detected": False,
+            "gate_kind": "none",
+        }
+        self.assertEqual(PilotSessionKeeper._is_deferred(raw), (True, "deferred_busy", "active_browser_lock"))
+        raw_gate = dict(raw, gate="captcha")
+        self.assertEqual(PilotSessionKeeper._is_deferred(raw_gate), (False, "", ""))
+
+        with tempfile.TemporaryDirectory() as td:
+            store = self._make_store(Path(td))
+            try:
+                store.update_session_state(
+                    "Tipos",
+                    {
+                        "status": "logged_in",
+                        "logged_in": True,
+                        "needs_attention": False,
+                        "attention_reason": None,
+                        "last_checked_at": NOW - 1000.0,
+                        "keepalive_status": "ok",
+                        "manual_vnc_required": False,
+                    },
+                    now_ts=NOW - 1000.0,
+                )
+
+                class _LockBridge(_FakeKeeperBridge):
+                    def check(self, bookmaker: str) -> dict[str, Any]:
+                        self.calls.append(("check", bookmaker))
+                        return dict(raw)
+
+                bridge = _LockBridge()
+                keeper = PilotSessionKeeper(
+                    store,
+                    bridge,
+                    exec_client=_FakeWarmExecClient(tipos_state="off"),
+                    stagger_sec=20.0,
+                    clock=lambda: NOW,
+                    sleep_fn=lambda _s: None,
+                )
+                res = keeper.run_cycle(now_ts=NOW, force=False, bookmakers=("Tipos",))
+                self.assertEqual(res["Tipos"]["outcome"], "deferred_busy")
+                self.assertEqual(res["Tipos"]["detail"], "active_browser_lock")
+                sess = store.get_session("Tipos")
+                self.assertTrue(sess.logged_in)
+                self.assertFalse(sess.manual_vnc_required)
+                self.assertEqual(sess.keepalive_status, "deferred_busy")
+            finally:
+                store.close()
+
+
 if __name__ == "__main__":
     unittest.main()
