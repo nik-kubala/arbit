@@ -1206,6 +1206,11 @@ def arb_opp_to_pilot_opportunity(
             or _finite_float_or_none(lg.get("updated"))
             or conf_at
         )
+        lg_home = str(lg.get("home") or "").strip()
+        lg_away = str(lg.get("away") or "").strip()
+        lg_event_name = str(lg.get("event_name") or "").strip() or (
+            f"{lg_home} - {lg_away}" if (lg_home and lg_away) else ""
+        )
         sem = dict(lg["semantics"]) if isinstance(lg.get("semantics"), Mapping) else None
         legs_out.append(
             PilotLegInput(
@@ -1224,9 +1229,9 @@ def arb_opp_to_pilot_opportunity(
                 storno_verified=cbm != "Tipos",
                 storno_activated=cbm != "Tipos",
                 match_url=match_url,
-                event_name=str(lg.get("event_name") or "").strip(),
-                home=str(lg.get("home") or "").strip(),
-                away=str(lg.get("away") or "").strip(),
+                event_name=lg_event_name,
+                home=lg_home,
+                away=lg_away,
                 sport=str(lg.get("sport") or sport).strip(),
                 league=str(lg.get("native_competition") or lg.get("league") or league).strip(),
                 market_name=str(lg.get("market_name") or "").strip(),

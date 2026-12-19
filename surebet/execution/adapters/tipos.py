@@ -11,7 +11,7 @@ from ..state_machine import assert_offline_only
 from ..storno import evaluate_storno_window
 from .base import (ActiveSelectorMap, AdapterPrepareStatus, AnomalyCode, BaseBrowserExecutionAdapter,
                    SessionHealthStatus, StornoResult, StornoStatus, _clean_ticket_id, _is_ledger_debit_row,
-                   _is_unsafe_control, _resolve_expected_refund_cents)
+                   _is_unsafe_control, _norm_ci, _resolve_expected_refund_cents)
 from .driver import ActiveCdpElement, ActiveCdpPageDriver, BrowserDriverError, PlaywrightPageDriver
 
 _EVENT = re.compile(r'https://tipkurz\.etipos\.sk/zapas/([0-9]+)c[a-zA-Z0-9]+')
@@ -30,7 +30,7 @@ TIPOS_ACTIVE_SELECTORS = ActiveSelectorMap(
     betslip_remove_marker=S.betslip_remove_marker,
     betslip_count=S.betslip_count, betslip_stake_input=S.betslip_stake_input,
     betslip_payout=S.betslip_payout, stake_cap_banner=S.stake_cap_banner,
-    submit_button=('button[type="button"][data-test-role="summary__submit"]',),
+    submit_button=('button[type="button"][data-test-role="summary__submit"]', 'button[data-test-role="summary__submit"]'),
     ticket_receipt=(_DETAIL,), open_ticket_row=(_DETAIL,), storno_countdown=(','.join(S.storno_countdown),),
     storno_button=('button[type="button"][data-test-role="ticket__storno"]',),
     ledger_credit_row=('[data-test-role="ledger__credit-row"]',),
@@ -65,24 +65,54 @@ def _evaluate(el, expression, arg=None):
         return None
 
 
+def _norm_dash(text):
+    return _norm_ci(re.sub(r'[–—]', '-', text or ''))
+
+
+def _rate_parts(el):
+    lines = [ln.strip() for ln in (el.inner_text() or '').splitlines() if ln.strip()]
+    return (lines[0], lines[1]) if len(lines) == 2 else (None, None)
+
+
+_FIBER_WALK_JS = '''function walkFiber(el, pred) {
+  const f = Object.keys(el).filter(k => /^__react(Fiber|InternalInstance)\\$/.test(k));
+  if (f.length !== 1) return null;
+  let fiber = el[f[0]];
+  for (let i = 0; fiber && i < 16; i++, fiber = fiber.return) {
+    const val = pred(fiber.memoizedProps);
+    if (val !== undefined) return val;
+  }
+  return null;
+}'''
+
+
 class _TiposPreparation(BaseBrowserExecutionAdapter):
     BOOKMAKER = 'Tipos'
     _event_pattern = _EVENT
 
     def _wrapper(self):
         # Same affirmative OTB-off requirement as tools/prefill.js, even when logged in.
+        # Live Tipos mounts ticketWrapper on fiber depth >= 1 and holds multiple tickets (e.g. 5).
         roots = self.driver.query_all('.ticket-main-wrapper')
         if len(roots) != 1:
             return None
         return _evaluate(roots[0], '''() => {
           const roots = document.querySelectorAll('.ticket-main-wrapper');
           if (roots.length !== 1) return null;
-          const f = Object.keys(roots[0]).filter(k=>k.startsWith('__reactFiber$'));
-          const w = f.length===1 && roots[0][f[0]]?.memoizedProps?.ticketWrapper;
-          if (w?.activeTicketIndex!==0 || w.tickets?.length!==1) return null;
-          const t = w.tickets[0];
-          if (!Array.isArray(t?.selections)) return null;
-          return [t.isLoggedUser, t.isOTBSettingSet, t.selections.map(s=>s?.key)];
+          ''' + _FIBER_WALK_JS + '''
+          const w = walkFiber(roots[0], mp => mp?.ticketWrapper != null ? mp.ticketWrapper : undefined);
+          if (!w || w.activeTicketIndex !== 0 || !Array.isArray(w.tickets) || w.tickets.length < 1) return null;
+          if (!w.tickets.every(t => t && typeof t.isLoggedUser === 'boolean'
+              && typeof t.isOTBSettingSet === 'boolean' && Array.isArray(t.selections))) return null;
+          const allLogged = w.tickets.every(t => t.isLoggedUser === true);
+          const allGuest = w.tickets.every(t => t.isLoggedUser === false);
+          if (!allLogged && !allGuest) return null;
+          const anyOtb = !w.tickets.every(t => t.isOTBSettingSet === false);
+          const keys = [];
+          for (const t of w.tickets) {
+            for (const s of t.selections) keys.push(s?.key ?? null);
+          }
+          return [allLogged, anyOtb, keys];
         }''')
 
     def _detect_bookmaker_logged_out(self, body_raw):
@@ -124,49 +154,95 @@ class _TiposPreparation(BaseBrowserExecutionAdapter):
         return super()._is_betslip_clean_empty()
 
     def _find_selection_candidates(self, *, market, selection, market_id, selection_id, event_name):
+        title = _text(self.driver, '.event-detail-title')
         if (not self._on_event() or self._cookie_visible() or not event_name or not market or not selection
                 or not all(re.fullmatch('[0-9]+', x or '') for x in (market_id, selection_id))
-                or _text(self.driver, '.event-detail-title') != event_name):
+                or _norm_dash(title) != _norm_dash(event_name)):
             return None, []
         if not self._rates_loaded() or not self._is_betslip_clean_empty()[0]:
             return None, []
-        teams = event_name.replace(' – ', ' - ').split(' - ')
-        label = selection
-        if len(teams) == 2 and selection in ('1', '2', 'X'):
-            label = {'1': teams[0], '2': teams[1], 'X': 'Remíza'}[selection]
+        teams = re.sub(r'[–—]', '-', event_name).split(' - ')
+        allowed_labels = {_norm_ci(selection)}
+        if len(teams) == 2 and selection in ('1', '2', 'X', '0'):
+            allowed_labels.add(_norm_ci({'1': teams[0].strip(), '2': teams[1].strip(), 'X': 'Remíza', '0': 'Remíza'}[selection]))
         key_pattern = rf'{self._event_id}-0-[0-9]+(?:d{market_id})?-{market_id}_{selection_id}'
+        key_re = re.compile(key_pattern)
         candidates = []
-        # Filter by the already validated numeric IDs in one DOM query, then verify every exact key.
-        for el in self.driver.query_all(f'{_RATE}:has([id^="tooltip_eventDetail_"][id$="-{market_id}_{selection_id}"])'):
+        # Live Tipos mounts oddKey at fiber depth >= 1 and omits tooltips on some rate buttons.
+        for el in self.driver.query_all(_RATE):
             if not el.is_visible():
                 continue
-            key = _evaluate(el, '''e => {
-              const f=Object.keys(e).filter(k=>k.startsWith('__reactFiber$'));
-              const key=f.length===1 && e[f[0]]?.memoizedProps?.oddKey;
-              const tips=e.querySelectorAll('[id^="tooltip_eventDetail_"]');
-              return tips.length===1 && tips[0].id==='tooltip_eventDetail_'+key ? key : null;
-            }''')
-            if not isinstance(key, str) or not re.fullmatch(key_pattern, key):
+            probe = _evaluate(el, '''(e, arg) => {
+              ''' + _FIBER_WALK_JS + '''
+              const key = walkFiber(e, mp => mp?.oddKey != null ? mp.oddKey : undefined);
+              if (typeof key !== 'string' || !new RegExp('^(?:' + arg.pattern + ')$').test(key)) return null;
+              const tips = e.querySelectorAll('[id^="tooltip_eventDetail_"]');
+              if (tips.length > 1 || (tips.length === 1 && tips[0].id !== 'tooltip_eventDetail_' + key)) return {key, bad: 'tooltip'};
+              const oddObj = walkFiber(e, mp => {
+                for (const field of ['odd', 'odd1', 'oddX', 'odd2']) {
+                  const o = mp?.[field];
+                  if (o && typeof o === 'object' && o.key === key) return o;
+                }
+                return undefined;
+              });
+              if (oddObj && oddObj.isSuspended != null && oddObj.isSuspended !== false) return {key, bad: 'suspended'};
+              let block = e.parentElement;
+              while (block && !block.querySelector('.game-label-wrapper') && !block.matches('.event-detail-content')) {
+                block = block.parentElement;
+              }
+              const norm = s => (typeof s === 'string' ? s : '').trim().replace(/\\u00a0/g, ' ').replace(/\\s+/g, ' ').toLowerCase();
+              let hdrText = null;
+              if (block && block.querySelector('.game-label-wrapper')) {
+                const glws = block.querySelectorAll('.game-label-wrapper');
+                if (glws.length !== 1) return {key, bad: 'market_ambiguous'};
+                hdrText = glws[0].innerText;
+              } else if (e.parentElement && e.parentElement.firstElementChild) {
+                hdrText = e.parentElement.firstElementChild.innerText;
+              }
+              return {
+                key,
+                bad: null,
+                selectable: e.classList.contains('selectable'),
+                market_match: norm(hdrText) === norm(arg.market),
+                odd_name: (oddObj && typeof oddObj.name === 'string') ? oddObj.name : null,
+              };
+            }''', {'pattern': key_pattern, 'market': market})
+            if not isinstance(probe, dict):
                 continue
-            if (_is_unsafe_control(el) or not _evaluate(el, '''(e,market)=>e.classList.contains("selectable") &&
-                    e.parentElement.firstElementChild.innerText.trim()===market''', market)
-                    or _text(el, ':scope > div:first-child') != label or not self._read_candidate_odds(el)):
+            key = probe.get('key')
+            if not isinstance(key, str) or not key_re.fullmatch(key):
+                continue
+            label_text, _odds_text = _rate_parts(el)
+            odd_name = probe.get('odd_name')
+            if (probe.get('bad') is not None or _is_unsafe_control(el)
+                    or probe.get('selectable') is not True or probe.get('market_match') is not True
+                    or not label_text or _norm_ci(label_text) not in allowed_labels
+                    or (odd_name is not None and _norm_ci(odd_name) != _norm_ci(label_text))
+                    or not self._read_candidate_odds(el)):
                 return None, []
             candidates.append(el)
-            self._target = (key, event_name, market, label, selection, selection_id)
+            self._target = (key, title, market, label_text, selection, selection_id)
         return _RATE, candidates
 
     def _read_candidate_odds(self, el):
-        return parse_odds_decimal(_text(el, ':scope > div:nth-child(2)'))
+        _label_text, odds_text = _rate_parts(el)
+        return parse_odds_decimal(odds_text)
 
     def _read_betslip_leg_info(self, leg_el):
         info = super()._read_betslip_leg_info(leg_el)
         w = self._wrapper()
+        game_raw = _text(leg_el, '.game-name') or ''
+        game_lines = [ln.strip() for ln in game_raw.splitlines() if ln.strip()]
+        if len(game_lines) == 2:
+            mkt_txt, tip_txt = game_lines
+        else:
+            mkt_txt = _text(leg_el, '.game-name > span:first-child')
+            tip_txt = _text(leg_el, '.game-name > span:last-child')
         if (not self._on_event() or not self._target or not w or w[0] is not True or w[1] is not False
                 or w[2] != [self._target[0]] or leg_el.get_attribute('data-selection-id') not in (None, self._target[5])
-                or _text(leg_el, '.event-name') != self._target[1]
-                or _text(leg_el, '.game-name > span:first-child') != self._target[2]
-                or _text(leg_el, '.game-name > span:last-child') != 'Tip: ' + self._target[3]):
+                or _norm_dash(_text(leg_el, '.event-name')) != _norm_dash(self._target[1])
+                or _norm_ci(mkt_txt) != _norm_ci(self._target[2])
+                or _norm_ci(tip_txt) != _norm_ci('Tip: ' + self._target[3])):
             info['suspended'] = True
         elif not info['suspended']:
             info['selection_id'] = self._target[5]
@@ -211,11 +287,20 @@ class TiposDryRunAdapter(_TiposPreparation):
                 or not self._is_betslip_clean_empty()[0]):
             return False
         return _evaluate(el, '''(e, key) => {
-            const fibers = Object.keys(e).filter(k => k.startsWith('__reactFiber$'));
+            ''' + _FIBER_WALK_JS + '''
+            const foundKey = walkFiber(e, mp => mp?.oddKey != null ? mp.oddKey : undefined);
+            const oddObj = walkFiber(e, mp => {
+                for (const field of ['odd', 'odd1', 'oddX', 'odd2']) {
+                    const o = mp?.[field];
+                    if (o && typeof o === 'object' && o.key === key) return o;
+                }
+                return undefined;
+            });
             const tips = e.querySelectorAll('[id^="tooltip_eventDetail_"]');
+            const tipOk = tips.length === 0 || (tips.length === 1 && tips[0].id === 'tooltip_eventDetail_' + key);
+            const suspOk = !oddObj || oddObj.isSuspended == null || oddObj.isSuspended === false;
             return e.isConnected && !e.closest('form,button,a') && e.classList.contains('selectable')
-                && fibers.length === 1 && e[fibers[0]]?.memoizedProps?.oddKey === key
-                && tips.length === 1 && tips[0].id === 'tooltip_eventDetail_' + key;
+                && foundKey === key && tipOk && suspOk;
         }''', self._target[0]) is True
 
     def submit_leg(self, *args, **kwargs):

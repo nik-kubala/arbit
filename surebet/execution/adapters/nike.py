@@ -553,7 +553,13 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
                 home, away = teams
                 if event not in {home + sep + away for sep in (" - ", " – ", " — ", " vs ", " vs. ", "vs")}:
                     return False
-                if header == f"{home} - {away} počet gólov":
+                for prefix in (f"{home} - {away}", f"{home}-{away}", f"{home} – {away}", f"{home}–{away}"):
+                    for sep in (" ", ": ", ":"):
+                        if header.startswith(prefix + sep):
+                            stripped = header[len(prefix) + len(sep):].strip()
+                            if stripped and stripped not in headers:
+                                headers.append(stripped)
+                if "počet gólov" in headers and "počet gólov v zápase" not in headers:
                     headers.append("počet gólov v zápase")
             elif event != requested:
                 return False
@@ -578,6 +584,17 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
             info["suspended"] = True
         info.update(market_id=bet, selection_id=tip)
         return info
+
+    def _confirmed_empty(self) -> tuple[bool, str]:
+        empty, reason = self._is_betslip_clean_empty()
+        if not empty:
+            return False, reason
+        _, markers = self._query_visible(self._selectors.betslip_empty_markers)
+        for marker in markers:
+            txt = _norm_ci(marker.inner_text())
+            if any(_norm_ci(s) in txt for s in self._selectors.betslip_empty_texts):
+                return True, "ok"
+        return False, "empty_marker_missing"
 
     def _read_candidate_odds(self, el: BrowserElement) -> Optional[Any]:
         odd_txt = _first_element_text(el, ('[data-atid="n1-bet-odd"]',))

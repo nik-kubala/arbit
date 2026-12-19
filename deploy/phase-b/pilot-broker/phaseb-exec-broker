@@ -1616,6 +1616,7 @@ class ExecBrokerHandler:
         self._pair_prepared = False
         self._last_activity_ts: float = 0.0
         self._prepared_cache: dict[str, Any] = {}
+        self._owned_cleanup_cache: dict[str, Any] = {}
         self._touched_slots: set[str] = set()
         self._pending_warm_teardown_reason: str | None = None
 
@@ -1764,6 +1765,7 @@ class ExecBrokerHandler:
             if not self._cleanup_in_flight or self._active_audit_session is not expected_session:
                 return
             self._prepared_cache.clear()
+            self._owned_cleanup_cache.clear()
             self._prepare_blocked.clear()
             self._submit_ready.clear()
             touched = self._touched_slots
@@ -1916,6 +1918,7 @@ class ExecBrokerHandler:
             if self._active_audit_session is not session:
                 raise RuntimeError("attempt_changed")
             self._prepared_cache.pop(bookmaker, None)
+            self._owned_cleanup_cache.pop(bookmaker, None)
             self._submit_ready.pop(bookmaker, None)
             self._prepare_blocked.add(bookmaker)
 
@@ -1950,6 +1953,13 @@ class ExecBrokerHandler:
                 if ready:
                     self._submit_ready[bookmaker] = prep
                 self._prepare_blocked.discard(bookmaker)
+            elif getattr(prep, "_leg_identity", None) is not None and result["status"] not in (
+                "BETSLIP_NOT_EMPTY",
+                "SESSION_UNHEALTHY",
+                "NAVIGATION_ERROR",
+            ):
+                # Cleanup-only proof for an owned leg after a post-identity abort; never submit-ready.
+                self._owned_cleanup_cache[bookmaker] = prep
         return {"ok": True, "result": result}
 
     @staticmethod
@@ -2199,6 +2209,7 @@ class ExecBrokerHandler:
                     self._pair = tuple(pair)
                     self._pair_prepared = False
                     self._prepared_cache.clear()
+                    self._owned_cleanup_cache.clear()
                     self._touched_slots.clear()
                     self._last_activity_ts = time.monotonic()
                     self._starting_attempt = False
@@ -2425,7 +2436,11 @@ class ExecBrokerHandler:
                         if bk not in self._touched_slots:
                             continue
                         clean = self._browsers.clear_prepared_slot(
-                            bk, self._prepared_cache.pop(bk, None), audit=self._active_audit_session)
+                            bk,
+                            self._prepared_cache.pop(bk, None) or self._owned_cleanup_cache.pop(bk, None),
+                            audit=self._active_audit_session,
+                        )
+                        self._owned_cleanup_cache.pop(bk, None)
                         self._touched_slots.discard(bk)
                     else:
                         clean = self._browsers.clear_slot(bk, audit=self._active_audit_session)

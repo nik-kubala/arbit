@@ -2838,6 +2838,7 @@ class BaseBrowserExecutionAdapter:
             health: Optional[SessionHealthResult] = None,
             cap_banner: Optional[StakeCapBanner] = None,
             audit_seq: Optional[int] = None,
+            leg_identity: Optional[_LegIdentity] = None,
             extra_meta: Optional[Mapping[str, Any]] = None,
         ) -> PrepareLegResult:
             merged_meta: dict[str, Any] = dict(extra_meta) if extra_meta else {}
@@ -2863,6 +2864,7 @@ class BaseBrowserExecutionAdapter:
                 anomaly_code=anomaly,
                 reason=reason,
                 audit_step_seq=audit_seq,
+                _leg_identity=leg_identity,
                 metadata=merged_meta,
             )
 
@@ -3348,6 +3350,7 @@ class BaseBrowserExecutionAdapter:
                 anomaly=AnomalyCode.DOM_SELECTOR_MISSING,
                 health=post_pick_health,
                 audit_seq=odds_seq,
+                leg_identity=identity,
             )
         if observed_odds < min_odds:
             return _fail(
@@ -3356,6 +3359,7 @@ class BaseBrowserExecutionAdapter:
                 observed_odds=observed_odds,
                 health=post_pick_health,
                 audit_seq=odds_seq,
+                leg_identity=identity,
             )
 
         pre_cap = self._scan_stake_cap_banner()
@@ -3370,6 +3374,7 @@ class BaseBrowserExecutionAdapter:
                 health=post_pick_health,
                 cap_banner=pre_cap,
                 audit_seq=odds_seq,
+                leg_identity=identity,
             )
 
         stage_timings["select_and_odds_ms"] = round(max(0.0, (time.monotonic() - select_t0) * 1000.0), 2)
@@ -3400,10 +3405,12 @@ class BaseBrowserExecutionAdapter:
                 observed_odds=observed_odds,
                 health=post_pick_health,
                 audit_seq=seq,
+                leg_identity=identity,
             )
 
         if not self._stake_field_matches(stake_el, stake_sel):
-            return _fail(AdapterPrepareStatus.ERROR, "stake_input_identity_mismatch", health=post_pick_health)
+            return _fail(AdapterPrepareStatus.ERROR, "stake_input_identity_mismatch", health=post_pick_health,
+                         leg_identity=identity)
         stake_xy, stake_xy_err = self._prepare_click_target(stake_el)
         if stake_xy_err is not None or stake_xy is None:
             seq = self._record_audit(
@@ -3428,6 +3435,7 @@ class BaseBrowserExecutionAdapter:
                 observed_odds=observed_odds,
                 health=post_pick_health,
                 audit_seq=seq,
+                leg_identity=identity,
             )
 
         before_stake_png = self._safe_screenshot()
@@ -3462,6 +3470,7 @@ class BaseBrowserExecutionAdapter:
                 observed_odds=observed_odds,
                 health=post_pick_health,
                 audit_seq=seq,
+                leg_identity=identity,
             )
         self._driver.wait_ms(150)
 
@@ -3496,6 +3505,7 @@ class BaseBrowserExecutionAdapter:
                 observed_odds=observed_odds,
                 health=post_pick_health,
                 audit_seq=fill_seq,
+                leg_identity=identity,
             )
 
         # 7. Post-fill verification: cap banner, live odds, potential payout, submit button readiness.
@@ -3526,6 +3536,7 @@ class BaseBrowserExecutionAdapter:
                 health=post_pick_health,
                 cap_banner=post_cap,
                 audit_seq=seq,
+                leg_identity=identity,
             )
 
         fresh_legs = self._betslip_leg_elements()
@@ -3556,6 +3567,7 @@ class BaseBrowserExecutionAdapter:
                 observed_odds=fresh_odds,
                 health=post_pick_health,
                 audit_seq=fill_seq,
+                leg_identity=identity,
             )
 
         payout_cents = self._read_betslip_payout_cents()
@@ -3568,6 +3580,7 @@ class BaseBrowserExecutionAdapter:
                 health=post_pick_health,
                 cap_banner=post_cap if post_cap.detected else None,
                 audit_seq=fill_seq,
+                leg_identity=identity,
             )
         floor_pay, round_pay = _expected_payout_bounds_cents(stake_cents, fresh_odds)
         if payout_cents <= stake_cents or min(abs(payout_cents - floor_pay), abs(payout_cents - round_pay)) > 2:
@@ -3579,6 +3592,7 @@ class BaseBrowserExecutionAdapter:
                 health=post_pick_health,
                 cap_banner=post_cap if post_cap.detected else None,
                 audit_seq=fill_seq,
+                leg_identity=identity,
             )
 
         sub_sel, sub_btn, sub_err = self._locate_submit_button()
@@ -3592,6 +3606,7 @@ class BaseBrowserExecutionAdapter:
                 health=post_pick_health,
                 cap_banner=post_cap if post_cap.detected else None,
                 audit_seq=fill_seq,
+                leg_identity=identity,
             )
         sub_xy, sub_xy_err = self._prepare_click_target(sub_btn)
         if sub_xy_err is not None or sub_xy is None:
@@ -3618,6 +3633,7 @@ class BaseBrowserExecutionAdapter:
                 payout_cents=payout_cents,
                 health=post_pick_health,
                 audit_seq=seq,
+                leg_identity=identity,
             )
 
         if not self._final_slip_matches(identity, stake_cents, fresh_odds, payout_cents):
@@ -3687,7 +3703,21 @@ class BaseBrowserExecutionAdapter:
             empty, reason = self._confirmed_empty()
             if empty:
                 return finish(True, meta={"already_empty": True})
-            if not prepared or not prepared.ready or not self.check_session_health(record_audit=False).healthy:
+            can_clear_owned = bool(
+                prepared
+                and (
+                    prepared.ready
+                    or (
+                        getattr(prepared, "_leg_identity", None) is not None
+                        and prepared.status not in (
+                            AdapterPrepareStatus.BETSLIP_NOT_EMPTY,
+                            AdapterPrepareStatus.SESSION_UNHEALTHY,
+                            AdapterPrepareStatus.NAVIGATION_ERROR,
+                        )
+                    )
+                )
+            )
+            if not can_clear_owned or not self.check_session_health(record_audit=False).healthy:
                 return finish(False, "unverified_preparation_or_session")
             identity = self._prepared_identity(prepared)
             rows = self._betslip_leg_elements()
