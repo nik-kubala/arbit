@@ -289,8 +289,30 @@ class _TiposPreparation(BaseBrowserExecutionAdapter):
         tab = self._find_group_tab(tab_id, tab_text)
         return bool(tab is not None and _tab_has_selected_class(tab))
 
+    def _selection_not_found_meta(self):
+        trace = getattr(self, '_last_tab_trace', None)
+        if not trace:
+            return None
+        return {'tab_trace': list(trace)}
+
+    @staticmethod
+    def _trace_entry(*, tab_id, tab_idx, step, reason=None, cy=None):
+        entry = {
+            'tab_id': str(tab_id)[:32] if isinstance(tab_id, str) and re.fullmatch(r'[A-Za-z0-9_-]+', tab_id) else None,
+            'tab_idx': int(tab_idx) if isinstance(tab_idx, int) and not isinstance(tab_idx, bool) else None,
+            'step': step if step in ('no_tabs', 'prepare_err', 'click_err', 'timeout', 'scanned', 'rejected', 'skipped_pre') else 'scanned',
+        }
+        if isinstance(reason, str) and reason:
+            safe_r = re.sub(r'[^A-Za-z0-9_.:-]+', '_', reason)[:48]
+            if safe_r:
+                entry['reason'] = safe_r
+        if isinstance(cy, (int, float)) and not isinstance(cy, bool):
+            entry['cy'] = int(cy)
+        return entry
+
     def _scan_visible_rates(self, *, market, selection, market_id, selection_id, title, allowed_labels):
         self._scan_rejected = False
+        self._last_scan_reject_reason = None
         self._target = None
         key_pattern = rf'{self._event_id}-0-[0-9]+(?:d{market_id})?-{market_id}_{selection_id}'
         key_re = re.compile(key_pattern)
@@ -342,12 +364,25 @@ class _TiposPreparation(BaseBrowserExecutionAdapter):
                 continue
             label_text, _odds_text = _rate_parts(el)
             odd_name = probe.get('odd_name')
-            if (probe.get('bad') is not None or _is_unsafe_control(el)
-                    or probe.get('selectable') is not True or probe.get('market_match') is not True
-                    or not label_text or _norm_ci(label_text) not in allowed_labels
-                    or (odd_name is not None and _norm_ci(odd_name) != _norm_ci(label_text))
-                    or not self._read_candidate_odds(el)):
+            bad = probe.get('bad')
+            reject_reason = None
+            if bad is not None:
+                reject_reason = str(bad)
+            elif _is_unsafe_control(el):
+                reject_reason = 'unsafe_control'
+            elif probe.get('selectable') is not True:
+                reject_reason = 'not_selectable'
+            elif probe.get('market_match') is not True:
+                reject_reason = 'market_match'
+            elif not label_text or _norm_ci(label_text) not in allowed_labels:
+                reject_reason = 'label_mismatch'
+            elif odd_name is not None and _norm_ci(odd_name) != _norm_ci(label_text):
+                reject_reason = 'odd_name'
+            elif not self._read_candidate_odds(el):
+                reject_reason = 'odds'
+            if reject_reason is not None:
                 self._scan_rejected = True
+                self._last_scan_reject_reason = reject_reason
                 self._target = None
                 return []
             candidates.append(el)
@@ -357,12 +392,26 @@ class _TiposPreparation(BaseBrowserExecutionAdapter):
 
     def _find_selection_candidates(self, *, market, selection, market_id, selection_id, event_name):
         self._target = None
+        self._last_tab_trace = []
+        self._last_scan_reject_reason = None
         title = _text(self.driver, '.event-detail-title')
-        if (not self._on_event() or self._cookie_visible() or not event_name or not market or not selection
-                or not all(re.fullmatch('[0-9]+', x or '') for x in (market_id, selection_id))
-                or _norm_dash(title) != _norm_dash(event_name)):
+        if not self._on_event():
+            self._last_tab_trace.append(self._trace_entry(tab_id=None, tab_idx=-1, step='skipped_pre', reason='not_on_event'))
             return None, []
-        if not self._rates_loaded() or not self._is_betslip_clean_empty()[0]:
+        if self._cookie_visible():
+            self._last_tab_trace.append(self._trace_entry(tab_id=None, tab_idx=-1, step='skipped_pre', reason='cookie_visible'))
+            return None, []
+        if not event_name or not market or not selection or not all(re.fullmatch('[0-9]+', x or '') for x in (market_id, selection_id)):
+            self._last_tab_trace.append(self._trace_entry(tab_id=None, tab_idx=-1, step='skipped_pre', reason='invalid_args'))
+            return None, []
+        if _norm_dash(title) != _norm_dash(event_name):
+            self._last_tab_trace.append(self._trace_entry(tab_id=None, tab_idx=-1, step='skipped_pre', reason='title_mismatch'))
+            return None, []
+        if not self._rates_loaded():
+            self._last_tab_trace.append(self._trace_entry(tab_id=None, tab_idx=-1, step='skipped_pre', reason='rates_not_loaded'))
+            return None, []
+        if not self._is_betslip_clean_empty()[0]:
+            self._last_tab_trace.append(self._trace_entry(tab_id=None, tab_idx=-1, step='skipped_pre', reason='betslip_not_empty'))
             return None, []
         allowed_labels = _build_allowed_labels(selection, event_name)
         candidates = self._scan_visible_rates(
@@ -374,6 +423,7 @@ class _TiposPreparation(BaseBrowserExecutionAdapter):
             allowed_labels=allowed_labels,
         )
         if self._scan_rejected:
+            self._last_tab_trace.append(self._trace_entry(tab_id='active', tab_idx=-1, step='rejected', reason=self._last_scan_reject_reason or 'rejected'))
             self._target = None
             return None, []
         if candidates:
@@ -384,42 +434,79 @@ class _TiposPreparation(BaseBrowserExecutionAdapter):
 
         market_norm = _norm_ci(market)
         ranked = []
-        for idx, tab in enumerate(self._query_group_tabs()):
+        raw_tabs = self._query_group_tabs()
+        if not raw_tabs:
+            self._last_tab_trace.append(self._trace_entry(tab_id=None, tab_idx=-1, step='no_tabs', reason='no_group_tabs'))
+            self._target = None
+            return _RATE, []
+        for idx, tab in enumerate(raw_tabs):
             if not tab.is_visible() or _tab_has_selected_class(tab) or not _tab_is_safe(tab):
+                skip_r = 'selected' if _tab_has_selected_class(tab) else ('not_visible' if not tab.is_visible() else 'unsafe')
+                self._last_tab_trace.append(self._trace_entry(tab_id=tab.get_attribute('data-id'), tab_idx=idx, step='skipped_pre', reason=skip_r))
                 continue
             tab_text = _norm_ci(tab.inner_text())
-            ranked.append((_tab_rank(market_norm, tab_text, idx), tab.get_attribute('data-id'), tab_text))
+            ranked.append((_tab_rank(market_norm, tab_text, idx), idx, tab.get_attribute('data-id'), tab_text))
         ranked.sort(key=lambda item: item[0])
 
         switches = 0
-        for _rank, tab_id, tab_text in ranked:
+        for _rank, dom_idx, tab_id, tab_text in ranked:
             if switches >= _MAX_GROUP_TABS:
                 break
             if not self._on_event() or self._cookie_visible() or not self._is_betslip_clean_empty()[0]:
+                self._last_tab_trace.append(self._trace_entry(tab_id=tab_id, tab_idx=dom_idx, step='skipped_pre', reason='guard_changed'))
                 self._target = None
                 return None, []
             tab = self._find_group_tab(tab_id, tab_text)
             if tab is None or not tab.is_visible() or _tab_has_selected_class(tab) or not _tab_is_safe(tab):
+                self._last_tab_trace.append(self._trace_entry(tab_id=tab_id, tab_idx=dom_idx, step='skipped_pre', reason='refind_skip'))
                 continue
             try:
-                xy, err = self._prepare_click_target(tab)
+                _evaluate(tab, "e => { e.scrollIntoView({block:'center',inline:'nearest'}); return true; }")
+                self._driver.wait_ms(80)
             except BrowserDriverError:
+                pass
+            try:
+                xy, err = self._prepare_click_target(tab)
+            except BrowserDriverError as exc:
                 dispose = getattr(tab, 'dispose_hit_proof', None)
                 if callable(dispose):
                     dispose()
+                self._last_tab_trace.append(self._trace_entry(tab_id=tab_id, tab_idx=dom_idx, step='prepare_err', reason=type(exc).__name__))
                 continue
             if err is not None or xy is None:
+                last_hit = getattr(self, '_last_hit_error', None)
+                hit_reason = getattr(last_hit, 'reason', None)
+                hit_cy = getattr(last_hit, 'cy', None)
                 dispose = getattr(tab, 'dispose_hit_proof', None)
-                if callable(dispose):
-                    dispose()
-                continue
+                if (hit_reason == 'occluded' and isinstance(hit_cy, (int, float))
+                        and not isinstance(hit_cy, bool) and hit_cy < 220):
+                    if callable(dispose):
+                        dispose()
+                    try:
+                        _evaluate(tab, "() => { window.scrollBy(0, -180); return true; }")
+                        self._driver.wait_ms(80)
+                        xy, err = self._prepare_click_target(tab)
+                    except BrowserDriverError as exc:
+                        if callable(dispose):
+                            dispose()
+                        self._last_tab_trace.append(self._trace_entry(tab_id=tab_id, tab_idx=dom_idx, step='prepare_err', reason=type(exc).__name__, cy=hit_cy))
+                        continue
+                    last_hit = getattr(self, '_last_hit_error', None)
+                    hit_reason = getattr(last_hit, 'reason', hit_reason)
+                    hit_cy = getattr(last_hit, 'cy', hit_cy)
+                if err is not None or xy is None:
+                    if callable(dispose):
+                        dispose()
+                    self._last_tab_trace.append(self._trace_entry(tab_id=tab_id, tab_idx=dom_idx, step='prepare_err', reason=str(hit_reason or err or 'blocked'), cy=hit_cy))
+                    continue
             switches += 1
             try:
                 tab.click()
-            except BrowserDriverError:
+            except BrowserDriverError as exc:
                 dispose = getattr(tab, 'dispose_hit_proof', None)
                 if callable(dispose):
                     dispose()
+                self._last_tab_trace.append(self._trace_entry(tab_id=tab_id, tab_idx=dom_idx, step='click_err', reason=type(exc).__name__))
                 continue
             switched = False
             for _ in range(15):
@@ -429,12 +516,15 @@ class _TiposPreparation(BaseBrowserExecutionAdapter):
                     break
                 self._driver.wait_ms(100)
             if not switched:
+                self._last_tab_trace.append(self._trace_entry(tab_id=tab_id, tab_idx=dom_idx, step='timeout', reason='not_selected'))
                 continue
             if not self._on_event() or self._cookie_visible() or not self._is_betslip_clean_empty()[0]:
+                self._last_tab_trace.append(self._trace_entry(tab_id=tab_id, tab_idx=dom_idx, step='skipped_pre', reason='post_click_guard'))
                 self._target = None
                 return None, []
             cur_title = _text(self.driver, '.event-detail-title')
             if _norm_dash(cur_title) != _norm_dash(event_name):
+                self._last_tab_trace.append(self._trace_entry(tab_id=tab_id, tab_idx=dom_idx, step='skipped_pre', reason='title_changed'))
                 self._target = None
                 return None, []
             candidates = self._scan_visible_rates(
@@ -446,10 +536,12 @@ class _TiposPreparation(BaseBrowserExecutionAdapter):
                 allowed_labels=allowed_labels,
             )
             if self._scan_rejected:
+                self._last_tab_trace.append(self._trace_entry(tab_id=tab_id, tab_idx=dom_idx, step='rejected', reason=self._last_scan_reject_reason or 'rejected'))
                 self._target = None
                 return None, []
             if candidates:
                 return _RATE, candidates
+            self._last_tab_trace.append(self._trace_entry(tab_id=tab_id, tab_idx=dom_idx, step='scanned', reason='not_found'))
 
         self._target = None
         return _RATE, []

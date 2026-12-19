@@ -2505,6 +2505,10 @@ class BaseBrowserExecutionAdapter:
             return True
         return False
 
+    def _selection_not_found_meta(self) -> Optional[dict[str, Any]]:
+        """Optional redacted diagnostics attached to selection_not_found audit steps."""
+        return None
+
     def _find_selection_candidates(
         self,
         *,
@@ -3090,6 +3094,7 @@ class BaseBrowserExecutionAdapter:
                 error=f"selection not found: market={market!r} selection={selection!r}",
                 after_screenshot=self._safe_screenshot(),
                 dom_snapshot=self._capture_dom_html(self._selectors.market_container_selectors),
+                meta=self._selection_not_found_meta(),
             )
             return _fail(
                 AdapterPrepareStatus.SELECTION_NOT_FOUND,

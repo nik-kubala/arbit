@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Mapping
 from contextvars import ContextVar
 from dataclasses import replace
 from datetime import date
@@ -474,6 +475,18 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
                         dismiss_veto="not_attempted")
         return meta
 
+    def _scroll_element_center(self, el: BrowserElement) -> None:
+        try:
+            if isinstance(el, ActiveCdpElement):
+                el._call_on_remote("function(){this.scrollIntoView({block:'center',inline:'nearest'});return true;}")
+            elif isinstance(el, PlaywrightElement):
+                el._locator.evaluate("e => { e.scrollIntoView({block:'center',inline:'nearest'}); return true; }", timeout=500)
+            else:
+                el.scroll_into_view()
+        except _GUARD_ERRORS:
+            return
+        self._driver.wait_ms(120)
+
     def _prepare_click_target(self, el: BrowserElement) -> tuple[Optional[tuple[int, int]], Optional[str]]:
         # This adapter must not activate on an older, coordinate-only browser driver.
         if isinstance(el, (ActiveCdpElement, PlaywrightElement)) and not callable(getattr(el, "assert_hit_target", None)):
@@ -486,6 +499,35 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
         blocked._fortuna_dismiss = meta
         try:
             if not self._dismiss_blocker(el, blocked, meta):
+                # Fixed sticky top-header occlusion (no modal/portal, no close button):
+                # center-scroll stake input / remove button once instead of leaving it under <header>.
+                detail = getattr(blocked, "detail", None)
+                portal = detail.get("portal") if isinstance(detail, Mapping) else None
+                portal_present = isinstance(portal, Mapping) and portal.get("present") is True
+                cy = getattr(blocked, "cy", None)
+                data_test = el.get_attribute("data-test")
+                if (
+                    data_test in ("betslip-payin-input", "betslip-leg-remove-button")
+                    and meta.get("close_count") == "0"
+                    and not portal_present
+                    and isinstance(cy, (int, float))
+                    and not isinstance(cy, bool)
+                    and cy < 220
+                ):
+                    dispose = getattr(el, "dispose_hit_proof", None)
+                    if callable(dispose):
+                        dispose()
+                    self._scroll_element_center(el)
+                    retry_xy, retry_err = super()._prepare_click_target(el)
+                    if not retry_err and retry_xy is not None:
+                        return retry_xy, None
+                    retry_blocked = getattr(self, "_last_hit_error", None)
+                    if retry_blocked is not None:
+                        meta["dismiss_veto"] = "sticky_scroll_retry_failed"
+                        retry_blocked._fortuna_dismiss = meta
+                    else:
+                        self._last_hit_error = blocked
+                    return retry_xy, retry_err
                 self._last_hit_error = blocked
                 return xy, err
             return super()._prepare_click_target(el)

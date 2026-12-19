@@ -20,7 +20,7 @@ from surebet.execution.adapters.driver import (
     ElementClickInterceptedError,
     NavigationResponse,
 )
-from surebet.execution.adapters.fortuna import FortunaSKAdapter
+from surebet.execution.adapters.fortuna import FortunaSKAdapter, _dismiss_context
 from surebet.execution.adapters.synottip import SYNOTTIP_DRY_RUN_SELECTORS, SynottipDryRunAdapter
 from surebet.execution.adapters.tests_adapters import FakeElement, _build_fortuna_match_driver
 from surebet.execution.adapters.tipos import (
@@ -831,6 +831,181 @@ class TestFortunaPrePressTargetChangedRetry(unittest.TestCase):
         self.assertEqual(sub_checks["n"], 1)
         self.assertNotIn(150, waits2)
         self.assertEqual(state2["submit_clicks"], 0)
+
+    def test_fortuna_sticky_header_scroll_retry_vs_modal_portal_block(self) -> None:
+        # 1. Fixed sticky top-header occlusion (cy=18 / cy=140, portal.present=False, close_count=0)
+        #    on betslip-payin-input center-scrolls and succeeds on single retry.
+        for cy in (18, 140):
+            with self.subTest(cy=cy):
+                driver, state = _build_fortuna_match_driver()
+                stake_el = state["stake_el"]
+                stake_el.attrs["data-test"] = "betslip-payin-input"
+                calls = {"hit": 0, "scroll": 0}
+
+                def hit_once():
+                    calls["hit"] += 1
+                    if calls["hit"] <= 1:
+                        err = ElementClickInterceptedError(
+                            f"Hit-target validation failed at center (1068,{cy}): occluded",
+                            reason="occluded",
+                            cx=1068,
+                            cy=cy,
+                            occluder={"tag": "div"},
+                            portal={"present": False},
+                            close={"present": False},
+                        )
+                        raise err
+
+                stake_el.assert_hit_target = hit_once
+                ad = FortunaSKAdapter(driver)
+                tok = _dismiss_context.set((ad, None, "LEG1", "PREPARE", []))
+                try:
+                    with patch.object(ad, "_scroll_element_center", side_effect=lambda _el: calls.__setitem__("scroll", calls["scroll"] + 1)):
+                        xy, err = ad._prepare_click_target(stake_el)
+                finally:
+                    _dismiss_context.reset(tok)
+                self.assertIsNone(err)
+                self.assertIsNotNone(xy)
+                self.assertEqual(calls["scroll"], 1)
+
+        # 2. Modal portal occlusion (portal.present=True) MUST stay blocked without scroll bypass.
+        driver_m, state_m = _build_fortuna_match_driver()
+        stake_m = state_m["stake_el"]
+        stake_m.attrs["data-test"] = "betslip-payin-input"
+        m_calls = {"scroll": 0}
+
+        def hit_modal():
+            raise ElementClickInterceptedError(
+                "Hit-target validation failed at center (1068,140): occluded",
+                reason="occluded",
+                cx=1068,
+                cy=140,
+                occluder={"tag": "div", "class_tokens": ["modal"]},
+                portal={"present": True, "host_tag": "div", "host_class_tokens": ["modal"]},
+                close={"present": False},
+            )
+
+        stake_m.assert_hit_target = hit_modal
+        ad_m = FortunaSKAdapter(driver_m)
+        tok_m = _dismiss_context.set((ad_m, None, "LEG1", "PREPARE", []))
+        try:
+            with patch.object(ad_m, "_scroll_element_center", side_effect=lambda _el: m_calls.__setitem__("scroll", m_calls["scroll"] + 1)):
+                xy, err = ad_m._prepare_click_target(stake_m)
+        finally:
+            _dismiss_context.reset(tok_m)
+        self.assertIsNone(xy)
+        self.assertIn("hit_target_blocked", err or "")
+        self.assertEqual(m_calls["scroll"], 0)
+
+    def test_tipos_tab_trace_and_sticky_scroll_recovery(self) -> None:
+        # 1. Occluded tab at cy=140 scrolls window up once, clicks tab, and emits empty trace on success.
+        ev_name = "Piacenza - Tinet Prata Di Pordenone"
+        tab_main = _FakeEl("Hlavné stávky", attrs={"data-id": "73", "class": "text-truncate selected col"})
+        set_state = {"selected": False, "hit_n": 0, "scrolls": 0}
+
+        def set_hit():
+            set_state["hit_n"] += 1
+            if set_state["hit_n"] == 1:
+                raise ElementClickInterceptedError("Covered", reason="occluded", cx=400, cy=140)
+
+        tab_set = _FakeEl(
+            "Set",
+            attrs={"data-id": "74", "class": "text-truncate col"},
+            on_click=lambda: set_state.__setitem__("selected", True),
+            hit_error=None,
+        )
+        tab_set.assert_hit_target = set_hit
+
+        def eval_tab(script, arg=None):
+            if "scrollBy" in script:
+                set_state["scrolls"] += 1
+            return True
+
+        tab_set._eval_fn = eval_tab
+        tab_set.get_attribute = lambda name: (
+            "text-truncate selected col" if (name == "class" and set_state["selected"])
+            else ("74" if name == "data-id" else ("text-truncate col" if name == "class" else None))
+        )
+        main_rate = _FakeEl("Piacenza\n1,17", attrs={"class": "rate-btn selectable"}, eval_fn=lambda s, a=None: {"key": "3066369-0-1-111_222", "bad": None, "selectable": True, "market_match": True, "odd_name": "Piacenza"})
+        set_rate = _FakeEl("1\n1,29", attrs={"class": "rate-btn selectable"}, eval_fn=lambda s, a=None: {"key": "3066369-0-2d442489408-442489408_1197507319", "bad": None, "selectable": True, "market_match": True, "odd_name": "1"})
+
+        class _Drv:
+            url = "https://tipkurz.etipos.sk/zapas/3066369cxx87"
+            waits = []
+            def wait_ms(self, ms): self.waits.append(ms)
+            def query_all(self, sel):
+                if sel == ".event-detail-title": return [_FakeEl(ev_name)]
+                if sel == "#CybotCookiebotDialog": return []
+                if sel == ".ticket-main-wrapper": return [_FakeEl("", eval_fn=lambda s, a=None: [True, False, []])]
+                if sel in (TAB_SEL, TAB_FALLBACK_SEL): return [tab_main, tab_set]
+                if sel == RATE_SEL: return [set_rate] if set_state["selected"] else [main_rate]
+                if "tips__empty" in sel: return [_FakeEl("Váš tiket neobsahuje žiadne tipy.")]
+                return []
+
+        def _fake_eval(el, script, arg=None):
+            if getattr(el, "_eval_fn", None) is not None:
+                return el._eval_fn(script, arg)
+            return None
+
+        drv = _Drv()
+        with (
+            patch("surebet.execution.adapters.tipos.ActiveCdpPageDriver", object),
+            patch("surebet.execution.adapters.tipos._evaluate", side_effect=_fake_eval),
+        ):
+            ad = TiposDryRunAdapter.__new__(TiposDryRunAdapter)
+            ad._driver = drv
+            ad._event_id = "3066369"
+            ad._target = None
+            ad._selectors = TIPOS_ACTIVE_SELECTORS
+            ad._last_hit_error = None
+            ad._last_tab_trace = None
+            ad._last_scan_reject_reason = None
+            ad._scan_rejected = False
+            css, cands = ad._find_selection_candidates(
+                market="1. set - Body handicap", selection="1",
+                market_id="442489408", selection_id="1197507319", event_name=ev_name,
+            )
+            self.assertEqual(css, RATE_SEL)
+            self.assertEqual(len(cands), 1)
+            self.assertEqual(set_state["scrolls"], 1)
+
+        # 2. Failed lookup emits redacted tab_trace metadata (no team names / URLs).
+        tab_bad = _FakeEl("Handicap", attrs={"data-id": "72", "class": "text-truncate col"})
+        tab_bad.assert_hit_target = lambda: (_ for _ in ()).throw(
+            ElementClickInterceptedError("Covered", reason="occluded", cx=400, cy=160)
+        )
+        tab_bad._eval_fn = lambda s, a=None: True
+
+        class _DrvFail(_Drv):
+            def query_all(self, sel):
+                if sel in (TAB_SEL, TAB_FALLBACK_SEL): return [tab_main, tab_bad]
+                if sel == RATE_SEL: return [main_rate]
+                return super().query_all(sel)
+
+        with (
+            patch("surebet.execution.adapters.tipos.ActiveCdpPageDriver", object),
+            patch("surebet.execution.adapters.tipos._evaluate", side_effect=_fake_eval),
+        ):
+            ad2 = TiposDryRunAdapter.__new__(TiposDryRunAdapter)
+            ad2._driver = _DrvFail()
+            ad2._event_id = "3066369"
+            ad2._target = None
+            ad2._selectors = TIPOS_ACTIVE_SELECTORS
+            ad2._last_hit_error = None
+            ad2._last_tab_trace = None
+            ad2._last_scan_reject_reason = None
+            ad2._scan_rejected = False
+            _, cands2 = ad2._find_selection_candidates(
+                market="1. set - Body handicap", selection="1",
+                market_id="442489408", selection_id="1197507319", event_name=ev_name,
+            )
+            self.assertEqual(cands2, [])
+            meta = ad2._selection_not_found_meta()
+            self.assertIsNotNone(meta)
+            assert meta is not None
+            trace = meta["tab_trace"]
+            self.assertTrue(any(e["tab_id"] == "72" and e["step"] == "prepare_err" and e["reason"] == "occluded" and e["cy"] == 160 for e in trace))
+            self.assertNotIn("Piacenza", str(meta))
 
 
 if __name__ == "__main__":

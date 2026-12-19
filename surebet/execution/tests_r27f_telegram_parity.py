@@ -869,6 +869,36 @@ class TestDispatcherCooldownAndSkipRetention(unittest.TestCase):
                 count = conn.execute("SELECT COUNT(*) FROM pilot_skips").fetchone()[0]
             self.assertEqual(count, 50)
 
+    def test_native_leg_event_name_passed_for_non_dry_only_pair_under_parity(self) -> None:
+        # FortunaSK x NikeSK (dry_only_pair=False) with identity_team_mismatch DRY-RUN parity
+        # must pass each bookmaker's own native event_name to prepare_leg (not canonical match_name).
+        with _tmp_root() as td:
+            store, eng, fa, na = _build_engine(Path(td), live_mode=False, allow_unverified_pilot=True)
+            try:
+                base = _make_pilot_opp(
+                    home="Piacenza",
+                    away="Pordenone",
+                    leg1_home="Piacenza",
+                    leg1_away="Pordenone",
+                    leg2_home="Piacenza",
+                    leg2_away="Tinet Prata Di Pordenone",
+                    identity_verified=False,
+                    identity_status="provisional",
+                    settlement="unverified",
+                    settlement_status="unknown",
+                    settlement_completed="unverified",
+                )
+                l1 = base.legs[0].__class__(**{**base.legs[0].__dict__, "event_name": "Piacenza - Pordenone"})
+                l2 = base.legs[1].__class__(**{**base.legs[1].__dict__, "event_name": "Piacenza – Tinet Prata Di Pordenone"})
+                opp = base.__class__(**{**base.__dict__, "legs": (l1, l2)})
+                res = eng.execute_opportunity(opp, now_ts=T0)
+                self.assertEqual(res.status, PilotAttemptStatus.DRY_RUN_COMPLETE)
+                self.assertEqual(fa.prepare_calls[0].match_name, "Piacenza - Pordenone")
+                self.assertEqual(na.prepare_calls[0].match_name, "Piacenza – Tinet Prata Di Pordenone")
+                self.assertIn("identity_team_mismatch", res.live_would_skip_reasons)
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()
