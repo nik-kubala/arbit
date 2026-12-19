@@ -1248,6 +1248,7 @@ class PilotGateDecision:
     leg2_stake_cents: int = 0
     worst_net_cents: int | None = None
     actual_roi_pct: Decimal | None = None
+    live_would_skip_reasons: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1278,6 +1279,7 @@ class PilotAttemptResult:
     reason: str = ""
     audit_dir: str | None = None
     latency_waterfall: Mapping[str, Any] | None = None
+    live_would_skip_reasons: tuple[str, ...] = ()
 
 
 # ---------------------------------------------------------------------------

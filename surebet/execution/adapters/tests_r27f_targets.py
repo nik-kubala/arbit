@@ -1,0 +1,837 @@
+"""Offline regression tests for R27f Track A: Tipos/Synottip tab switching, label variants, and pre-press target-changed retry."""
+from __future__ import annotations
+
+from decimal import Decimal
+import json
+import shutil
+import subprocess
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+
+from surebet.execution.adapters.base import (
+    AdapterPrepareStatus,
+    AdapterSubmitStatus,
+    PilotArmGuard,
+)
+from surebet.execution.adapters.driver import (
+    BoundingBox,
+    BrowserDriverError,
+    ElementClickInterceptedError,
+    NavigationResponse,
+)
+from surebet.execution.adapters.fortuna import FortunaSKAdapter
+from surebet.execution.adapters.synottip import SYNOTTIP_DRY_RUN_SELECTORS, SynottipDryRunAdapter
+from surebet.execution.adapters.tests_adapters import FakeElement, _build_fortuna_match_driver
+from surebet.execution.adapters.tipos import (
+    TIPOS_ACTIVE_SELECTORS,
+    TiposDryRunAdapter,
+    _build_allowed_labels,
+    _tab_is_safe,
+    _tab_rank,
+)
+
+RATE_SEL = '.event-detail-page .event-detail-content div.rate-btn[data-test-role="rate"]'
+TAB_SEL = '.event-detail-tabs [data-test-role="game-group-tabs__item"]'
+TAB_FALLBACK_SEL = '[data-test-role="game-group-tabs__item"]'
+
+
+class _FakeEl:
+    def __init__(
+        self,
+        text: str = "",
+        *,
+        attrs: dict[str, str] | None = None,
+        children: dict[str, list[_FakeEl]] | None = None,
+        visible: bool = True,
+        enabled: bool = True,
+        on_click=None,
+        eval_fn=None,
+        hit_error: BaseException | None = None,
+    ) -> None:
+        self._text = text
+        self._attrs = dict(attrs or {})
+        self._children = dict(children or {})
+        self._visible = visible
+        self._enabled = enabled
+        self._on_click = on_click
+        self._eval_fn = eval_fn
+        self._hit_error = hit_error
+        self.clicks = 0
+        self.disposed = 0
+
+    def get_attribute(self, name: str) -> str | None:
+        return self._attrs.get(name)
+
+    def inner_text(self) -> str:
+        return self._text
+
+    def text_content(self) -> str:
+        return self._text
+
+    def outer_html(self) -> str:
+        return "<div></div>"
+
+    def is_visible(self) -> bool:
+        return self._visible
+
+    def is_enabled(self) -> bool:
+        return self._enabled
+
+    def bounding_box(self) -> BoundingBox:
+        return BoundingBox(10.0, 10.0, 120.0, 34.0)
+
+    def scroll_into_view(self) -> None:
+        return None
+
+    def assert_hit_target(self) -> None:
+        if self._hit_error is not None:
+            raise self._hit_error
+
+    def dispose_hit_proof(self) -> None:
+        self.disposed += 1
+
+    def click(self, *, timeout_ms: int = 5000) -> None:
+        del timeout_ms
+        self.clicks += 1
+        if self._on_click is not None:
+            self._on_click()
+
+    def query_all(self, selector: str) -> list[_FakeEl]:
+        out: list[_FakeEl] = []
+        for part in selector.split(","):
+            out.extend(self._children.get(part.strip(), ()))
+        return out
+
+    def _call_on_remote(self, function_declaration: str, arguments=None, *, handle: bool = False):
+        del handle
+        arg = arguments[0]["value"] if arguments else None
+        if self._eval_fn is None:
+            return None
+        return self._eval_fn(function_declaration, arg)
+
+
+class _FakeDriver:
+    def __init__(self, url: str, elements: dict[str, list[_FakeEl]]) -> None:
+        self.url = url
+        self.elements = elements
+        self.waits: list[int] = []
+
+    def goto(self, url: str, *, timeout_ms: int = 20000) -> NavigationResponse:
+        del timeout_ms
+        self.url = url
+        return NavigationResponse(url=url, status=200, content_type="text/html")
+
+    def title(self) -> str:
+        return ""
+
+    def query_all(self, selector: str) -> list[_FakeEl]:
+        out: list[_FakeEl] = []
+        for part in selector.split(","):
+            out.extend(self.elements.get(part.strip(), ()))
+        return out
+
+    def screenshot(self, *, full_page: bool = False) -> bytes:
+        del full_page
+        return b""
+
+    def outer_html(self, selector: str | None = None) -> str:
+        del selector
+        return "<div></div>"
+
+    def wait_ms(self, ms: int) -> None:
+        self.waits.append(ms)
+
+    def readonly_page_view(self):
+        drv = self
+        return type(
+            "_ROView",
+            (),
+            {
+                "url": drv.url,
+                "title": lambda _s: "",
+                "locator": lambda _s, _sel: type("_Loc", (), {"count": lambda _l: 0, "first": None})(),
+            },
+        )()
+
+
+def _eval_stub(el, expr, arg=None):
+    return el._call_on_remote(expr, [{"value": arg}])
+
+
+def _make_tipos_dry(drv: _FakeDriver, event_id: str) -> TiposDryRunAdapter:
+    with patch.object(TiposDryRunAdapter, "__init__", lambda self, d, **kw: None):
+        ad = TiposDryRunAdapter.__new__(TiposDryRunAdapter)
+    ad._driver = drv
+    ad._bookmaker = "Tipos"
+    ad._selectors = TIPOS_ACTIVE_SELECTORS
+    ad._action_timeout_s = 1.0
+    ad._poll_interval_s = 0.01
+    ad._clock = lambda: 1000.0
+    ad._audit = None
+    ad._default_audit = None
+    ad._pilot_guard = None
+    ad._audit_market = ()
+    ad._last_hit_error = None
+    ad._event_id = event_id
+    ad._target = None
+    return ad
+
+
+def _make_synottip_dry(drv: _FakeDriver, event_id: str) -> SynottipDryRunAdapter:
+    with patch.object(SynottipDryRunAdapter, "__init__", lambda self, d, **kw: None):
+        ad = SynottipDryRunAdapter.__new__(SynottipDryRunAdapter)
+    ad._driver = drv
+    ad._bookmaker = "Synottip"
+    ad._selectors = SYNOTTIP_DRY_RUN_SELECTORS
+    ad._action_timeout_s = 1.0
+    ad._poll_interval_s = 0.01
+    ad._clock = lambda: 1000.0
+    ad._audit = None
+    ad._default_audit = None
+    ad._pilot_guard = None
+    ad._audit_market = ()
+    ad._last_hit_error = None
+    ad._event_id = event_id
+    ad._target = None
+    return ad
+
+
+def _make_rate(text: str, *, key: str, market_match: bool = True, odd_name: str | None = None,
+               bad: str | None = None, selectable: bool = True) -> _FakeEl:
+    return _FakeEl(
+        text,
+        eval_fn=lambda _expr, arg: (
+            {
+                "key": key,
+                "bad": bad,
+                "selectable": selectable,
+                "market_match": market_match,
+                "odd_name": odd_name,
+            }
+            if isinstance(arg, dict)
+            else None
+        ),
+    )
+
+
+def _make_tabs(drv: _FakeDriver, specs: list[tuple[str, str, bool]], tab_rates: dict[str, list[_FakeEl]],
+               *, use_fallback_sel: bool = False, extra_attrs: dict[str, dict[str, str]] | None = None,
+               hit_errors: dict[str, BaseException] | None = None) -> dict[str, _FakeEl]:
+    tabs: list[_FakeEl] = []
+    by_id: dict[str, _FakeEl] = {}
+    extra_attrs = extra_attrs or {}
+    hit_errors = hit_errors or {}
+
+    def _activate(tid: str) -> None:
+        for t in tabs:
+            if t.get_attribute("data-id") == tid:
+                t._attrs["class"] = "text-truncate selected col"
+            else:
+                t._attrs["class"] = "text-truncate col"
+        drv.elements[RATE_SEL] = list(tab_rates.get(tid, []))
+
+    for tid, label, selected in specs:
+        attrs = {
+            "data-test-role": "game-group-tabs__item",
+            "data-id": tid,
+            "class": "text-truncate selected col" if selected else "text-truncate col",
+        }
+        attrs.update(extra_attrs.get(tid, {}))
+        el = _FakeEl(
+            label,
+            attrs=attrs,
+            on_click=lambda _tid=tid: _activate(_tid),
+            hit_error=hit_errors.get(tid),
+        )
+        tabs.append(el)
+        by_id[tid] = el
+        if selected:
+            drv.elements[RATE_SEL] = list(tab_rates.get(tid, []))
+    drv.elements[TAB_FALLBACK_SEL if use_fallback_sel else TAB_SEL] = tabs
+    return by_id
+
+
+class TestTiposAllowedLabelsAndRanking(unittest.TestCase):
+    def test_decimal_and_team_line_variants_preserve_sign_and_non_decimal_dots(self) -> None:
+        labels = _build_allowed_labels("Tím 1 (+5.5)", "FC Saint-Paul en Jarez - AS Monaco")
+        for expected in (
+            "tím 1 (+5.5)",
+            "tím 1 (+5,5)",
+            "tím 1 +5.5",
+            "tím 1 +5,5",
+            "fc saint-paul en jarez (+5.5)",
+            "fc saint-paul en jarez (+5,5)",
+            "fc saint-paul en jarez +5.5",
+            "fc saint-paul en jarez +5,5",
+        ):
+            self.assertIn(expected, labels)
+        self.assertNotIn("fc saint-paul en jarez (-5.5)", labels)
+        self.assertNotIn("as monaco (+5.5)", labels)
+
+        # Reverse direction: team name with line maps back to Tím 2 variants.
+        rev = _build_allowed_labels("AS Monaco (-2,5)", "FC Saint-Paul en Jarez – AS Monaco")
+        self.assertIn("tím 2 (-2.5)", rev)
+        self.assertIn("tím 2 -2.5", rev)
+        self.assertIn("tím 2 (-2,5)", rev)
+        self.assertIn("as monaco -2.5", rev)
+
+        # Non-decimal dot inside club name must stay untouched.
+        koln = _build_allowed_labels("1. FC Köln (-2.5)", "1. FC Köln - RB Leipzig")
+        self.assertIn("1. fc köln (-2,5)", koln)
+        self.assertIn("tím 1 (-2,5)", koln)
+        self.assertNotIn("1, fc köln (-2,5)", koln)
+
+        # Missing/ambiguous team split only adds decimal variants.
+        single = _build_allowed_labels("Tím 1 (+5.5)", "StandaloneEvent")
+        self.assertEqual(single, {"tím 1 (+5.5)", "tím 1 (+5,5)"})
+
+    def test_tab_ranking_and_safety_filters(self) -> None:
+        self.assertLess(_tab_rank("handicap", "handicap", 2), _tab_rank("handicap", "góly", 0))
+        self.assertLess(_tab_rank("1. set - víťaz", "set", 1), _tab_rank("1. set - víťaz", "počet bodov", 0))
+        self.assertLess(_tab_rank("počet gólov v zápase", "góly", 3), _tab_rank("počet gólov v zápase", "všetky", 0))
+        self.assertLess(_tab_rank("ázijský handicap", "handicap", 3), _tab_rank("ázijský handicap", "polčas", 0))
+        self.assertLess(_tab_rank("neznámy trh", "všetky", 5), _tab_rank("neznámy trh", "rohy", 0))
+
+        for bad_text in (
+            "Prihlásiť sa",
+            "Odhlásiť",
+            "Tiket (1)",
+            "Vklad",
+            "Podať tiket",
+            "Storno",
+            "Logout",
+            "Login",
+            "Submit bet",
+        ):
+            self.assertFalse(_tab_is_safe(_FakeEl(bad_text)), bad_text)
+        self.assertFalse(_tab_is_safe(_FakeEl("Handicap", attrs={"type": "submit"})))
+        self.assertFalse(_tab_is_safe(_FakeEl("Handicap", attrs={"data-unsafe-action": "1"})))
+        self.assertFalse(_tab_is_safe(_FakeEl("Handicap", attrs={"aria-label": "Odhlásiť sa"})))
+        self.assertTrue(_tab_is_safe(_FakeEl("Hlavné stávky")))
+        self.assertTrue(_tab_is_safe(_FakeEl("Set")))
+
+
+class TestTiposTabSwitching(unittest.TestCase):
+    def test_repro_161707_finds_set_winner_on_set_tab(self) -> None:
+        event_id = "161707"
+        key = f"{event_id}-0-13d441000-441000_991"
+        main_rate = _make_rate("1\n1,40", key=f"{event_id}-0-13d111-111_1", odd_name="1")
+        set_rate = _make_rate("1\n1,75", key=key, odd_name="1")
+        wrap = _FakeEl("Váš tiket neobsahuje žiadne tipy.", eval_fn=lambda _e, _a: [True, False, []])
+        drv = _FakeDriver(
+            f"https://tipkurz.etipos.sk/zapas/{event_id}c123",
+            {
+                ".ticket-main-wrapper": [wrap],
+                ".event-detail-title": [_FakeEl("Alpha - Beta")],
+            },
+        )
+        tabs = _make_tabs(
+            drv,
+            [("73", "Hlavné stávky", True), ("74", "Set", False), ("72", "Handicap", False), ("75", "Počet bodov", False)],
+            {"73": [main_rate], "74": [set_rate], "72": [], "75": []},
+        )
+        ad = _make_tipos_dry(drv, event_id)
+        with patch("surebet.execution.adapters.tipos._evaluate", side_effect=_eval_stub):
+            sel, cands = ad._find_selection_candidates(
+                market="1. set - Víťaz",
+                selection="1",
+                market_id="441000",
+                selection_id="991",
+                event_name="Alpha - Beta",
+            )
+        self.assertEqual(sel, RATE_SEL)
+        self.assertEqual(cands, [set_rate])
+        self.assertEqual(tabs["74"].clicks, 1)
+        self.assertEqual(tabs["72"].clicks, 0)
+        self.assertEqual(tabs["75"].clicks, 0)
+        self.assertEqual(ad._target[0], key)
+        self.assertEqual(ad._read_candidate_odds(cands[0]), Decimal("1.75"))
+
+    def test_repro_152943_handicap_comma_team_variants_and_strict_rejects(self) -> None:
+        event_id = "152943"
+        event_name = "FC Saint-Paul en Jarez - AS Monaco"
+        key = f"{event_id}-0-13d552000-552000_882"
+        main_rate = _make_rate("1\n2,10", key=f"{event_id}-0-13d111-111_1", odd_name="1")
+
+        for dom_label, odd_name in (
+            ("Tím 1 (+5.5)", "Tím 1 (+5.5)"),
+            ("Tím 1 (+5,5)", "Tím 1 (+5,5)"),
+            ("FC Saint-Paul en Jarez (+5.5)", "FC Saint-Paul en Jarez (+5.5)"),
+            ("FC Saint-Paul en Jarez +5,5", "FC Saint-Paul en Jarez +5,5"),
+        ):
+            with self.subTest(dom_label=dom_label):
+                hcp_rate = _make_rate(f"{dom_label}\n1,91", key=key, odd_name=odd_name)
+                wrap = _FakeEl("Váš tiket neobsahuje žiadne tipy.", eval_fn=lambda _e, _a: [True, False, []])
+                drv = _FakeDriver(
+                    f"https://tipkurz.etipos.sk/zapas/{event_id}c999",
+                    {
+                        ".ticket-main-wrapper": [wrap],
+                        ".event-detail-title": [_FakeEl(event_name)],
+                    },
+                )
+                tabs = _make_tabs(
+                    drv,
+                    [("62", "Hlavné stávky", True), ("59", "Góly", False), ("61", "Handicap", False), ("60", "Polčas", False)],
+                    {"62": [main_rate], "59": [], "61": [hcp_rate], "60": []},
+                )
+                ad = _make_tipos_dry(drv, event_id)
+                with patch("surebet.execution.adapters.tipos._evaluate", side_effect=_eval_stub):
+                    _sel, cands = ad._find_selection_candidates(
+                        market="Handicap",
+                        selection="Tím 1 (+5.5)",
+                        market_id="552000",
+                        selection_id="882",
+                        event_name=event_name,
+                    )
+                self.assertEqual(cands, [hcp_rate])
+                self.assertEqual(tabs["61"].clicks, 1)
+                self.assertEqual(tabs["59"].clicks, 0)
+                self.assertEqual(tabs["60"].clicks, 0)
+                self.assertEqual(ad._target[3], dom_label)
+
+        # Strict rejections: mismatched oddKey, mismatched oddObj.name (even if another valid variant!),
+        # market_match=False, and wrong sign/team label.
+        cases = (
+            ("wrong_key", _make_rate("Tím 1 (+5,5)\n1,91", key=f"{event_id}-0-13d552000-552000_999", odd_name="Tím 1 (+5,5)"), True),
+            ("odd_name_differs", _make_rate("FC Saint-Paul en Jarez +5,5\n1,91", key=key, odd_name="Tím 1 (+5.5)"), False),
+            ("market_match_false", _make_rate("Tím 1 (+5,5)\n1,91", key=key, odd_name="Tím 1 (+5,5)", market_match=False), False),
+            ("wrong_sign", _make_rate("FC Saint-Paul en Jarez -5,5\n1,91", key=key, odd_name="FC Saint-Paul en Jarez -5,5"), False),
+        )
+        for name, bad_rate, should_continue_to_other_tab in cases:
+            with self.subTest(case=name):
+                wrap = _FakeEl("Váš tiket neobsahuje žiadne tipy.", eval_fn=lambda _e, _a: [True, False, []])
+                drv = _FakeDriver(
+                    f"https://tipkurz.etipos.sk/zapas/{event_id}c999",
+                    {
+                        ".ticket-main-wrapper": [wrap],
+                        ".event-detail-title": [_FakeEl(event_name)],
+                    },
+                )
+                tabs = _make_tabs(
+                    drv,
+                    [("62", "Hlavné stávky", True), ("61", "Handicap", False), ("60", "Polčas", False)],
+                    {"62": [main_rate], "61": [bad_rate], "60": []},
+                )
+                ad = _make_tipos_dry(drv, event_id)
+                with patch("surebet.execution.adapters.tipos._evaluate", side_effect=_eval_stub):
+                    _sel, cands = ad._find_selection_candidates(
+                        market="Handicap",
+                        selection="Tím 1 (+5.5)",
+                        market_id="552000",
+                        selection_id="882",
+                        event_name=event_name,
+                    )
+                self.assertEqual(cands, [])
+                self.assertIsNone(ad._target)
+                self.assertEqual(tabs["60"].clicks, 1 if should_continue_to_other_tab else 0)
+
+        # Strict rejection on active tab must NOT click any unselected tabs.
+        bad_active = _make_rate("Tím 1 (+5,5)\n1,91", key=key, odd_name="WRONG")
+        wrap = _FakeEl("Váš tiket neobsahuje žiadne tipy.", eval_fn=lambda _e, _a: [True, False, []])
+        drv = _FakeDriver(
+            f"https://tipkurz.etipos.sk/zapas/{event_id}c999",
+            {
+                ".ticket-main-wrapper": [wrap],
+                ".event-detail-title": [_FakeEl(event_name)],
+            },
+        )
+        tabs = _make_tabs(
+            drv,
+            [("62", "Hlavné stávky", True), ("61", "Handicap", False)],
+            {"62": [bad_active], "61": [_make_rate("Tím 1 (+5,5)\n1,91", key=key, odd_name="Tím 1 (+5,5)")]},
+        )
+        ad = _make_tipos_dry(drv, event_id)
+        with patch("surebet.execution.adapters.tipos._evaluate", side_effect=_eval_stub):
+            sel, cands = ad._find_selection_candidates(
+                market="Handicap",
+                selection="Tím 1 (+5.5)",
+                market_id="552000",
+                selection_id="882",
+                event_name=event_name,
+            )
+        self.assertIsNone(sel)
+        self.assertEqual(cands, [])
+        self.assertIsNone(ad._target)
+        self.assertEqual(tabs["61"].clicks, 0)
+
+
+class TestSynottipDryRunTabSwitching(unittest.TestCase):
+    def _mobx_wrapper_check(self) -> list:
+        node = shutil.which("node")
+        self.assertIsNotNone(node, "node required for MobX wrapper check")
+        syn_src = Path(__file__).with_name("synottip.py").read_text(encoding="utf-8")
+        tipos_src = Path(__file__).with_name("tipos.py").read_text(encoding="utf-8")
+        start = syn_src.index("def _wrapper(self):")
+        block = syn_src[start:syn_src.index("def _detect_bookmaker_logged_out")]
+        js_expr = block[block.index("'''") + 3:block.rindex("'''")]
+        fw = tipos_src[tipos_src.index("_FIBER_WALK_JS = '''") + len("_FIBER_WALK_JS = '''"):]
+        fw = fw[:fw.index("'''")].replace("\\\\", "\\")
+        js_expr = js_expr.replace("''' + _FIBER_WALK_JS + '''", fw)
+        script = f"""
+const fn = ({js_expr});
+const obs = items => ({{ length: items.length, [Symbol.iterator]: function* () {{ yield* items; }} }});
+const root = {{ __reactFiber$1: {{ return: {{ memoizedProps: {{ ticketWrapper: {{
+  activeTicketIndex: 0, isOTB: false,
+  tickets: obs([{{ isLoggedUser: true, isOTBSettingSet: false, selections: obs([]) }}])
+}} }} }} }} }};
+globalThis.document = {{ querySelectorAll: () => [root] }};
+console.log(JSON.stringify(fn()));
+"""
+        return json.loads(subprocess.run([node, "-e", script], capture_output=True, text=True, check=True, timeout=10).stdout)
+
+    def test_mobx_tab_switch_fallback_selector_and_blocked_tab_skip(self) -> None:
+        wrapper_val = self._mobx_wrapper_check()
+        self.assertEqual(wrapper_val, [True, False, []])
+        event_id = "4015890"
+        key = f"{event_id}-0-19d771-771_222"
+        main_rate = _make_rate("1\n1,60", key=f"{event_id}-0-19d1-1_1", odd_name="1")
+        goal_rate = _make_rate("Viac ako 2,5\n1,95", key=key, odd_name="Viac ako 2,5")
+        wrap = _FakeEl("Váš tiket neobsahuje žiadne tipy.", eval_fn=lambda _e, _a: wrapper_val)
+        drv = _FakeDriver(
+            f"https://sport.synottip.sk/zapas/{event_id}cxx89",
+            {
+                ".ticket-main-wrapper": [wrap],
+                ".event-detail-title": [_FakeEl("Home - Away")],
+            },
+        )
+        tabs = _make_tabs(
+            drv,
+            [
+                ("1", "Hlavné stávky", True),
+                ("2", "Odhlásiť sa", False),
+                ("3", "Tiket", False),
+                ("4", "Góly", False),
+                ("5", "Podať", False),
+                ("6", "Polčas", False),
+            ],
+            {"1": [main_rate], "4": [goal_rate]},
+            use_fallback_sel=True,
+            extra_attrs={"5": {"type": "submit"}},
+        )
+        ad = _make_synottip_dry(drv, event_id)
+        with (
+            patch("surebet.execution.adapters.tipos._evaluate", side_effect=_eval_stub),
+            patch("surebet.execution.adapters.synottip._evaluate", side_effect=_eval_stub),
+        ):
+            sel, cands = ad._find_selection_candidates(
+                market="Počet gólov v zápase",
+                selection="Viac ako 2.5",
+                market_id="771",
+                selection_id="222",
+                event_name="Home - Away",
+            )
+        self.assertEqual(sel, RATE_SEL)
+        self.assertEqual(cands, [goal_rate])
+        for unsafe_id in ("2", "3", "5"):
+            self.assertEqual(tabs[unsafe_id].clicks, 0)
+        self.assertEqual(tabs["4"].clicks, 1)
+        self.assertEqual(tabs["6"].clicks, 0)
+
+    def test_fail_closed_absent_on_all_tabs_and_caps_switches_at_6(self) -> None:
+        event_id = "4015890"
+        main_rate = _make_rate("1\n1,60", key=f"{event_id}-0-19d1-1_1", odd_name="1")
+        wrap = _FakeEl("Váš tiket neobsahuje žiadne tipy.", eval_fn=lambda _e, _a: [True, False, []])
+        drv = _FakeDriver(
+            f"https://sport.synottip.sk/zapas/{event_id}cxx89",
+            {
+                ".ticket-main-wrapper": [wrap],
+                ".event-detail-title": [_FakeEl("Home - Away")],
+            },
+        )
+        specs = [("0", "Hlavné stávky", True)] + [(str(i), f"Sekcia {i}", False) for i in range(1, 9)]
+        tabs = _make_tabs(
+            drv,
+            specs,
+            {tid: [main_rate] for tid, _, _ in specs},
+            hit_errors={"1": BrowserDriverError("blocked")},
+        )
+        ad = _make_synottip_dry(drv, event_id)
+        ad._target = ("stale", "t", "m", "l", "s", "sid")
+        with (
+            patch("surebet.execution.adapters.tipos._evaluate", side_effect=_eval_stub),
+            patch("surebet.execution.adapters.synottip._evaluate", side_effect=_eval_stub),
+        ):
+            sel, cands = ad._find_selection_candidates(
+                market="Unrelated Market",
+                selection="1",
+                market_id="999",
+                selection_id="888",
+                event_name="Home - Away",
+            )
+        self.assertEqual(sel, RATE_SEL)
+        self.assertEqual(cands, [])
+        self.assertIsNone(ad._target)
+        # Tab 1 hit-proof error is skipped cleanly; total actual switches capped at 6 (tabs 2..7).
+        self.assertEqual(tabs["1"].clicks, 0)
+        self.assertEqual(tabs["1"].disposed, 1)
+        total_clicks = sum(t.clicks for t in tabs.values())
+        self.assertEqual(total_clicks, 6)
+        self.assertEqual(tabs["8"].clicks, 0)
+
+    def test_stops_tab_switching_when_betslip_becomes_dirty(self) -> None:
+        event_id = "4015890"
+        main_rate = _make_rate("1\n1,60", key=f"{event_id}-0-19d1-1_1", odd_name="1")
+        wstate = {"keys": []}
+        wrap = _FakeEl("Váš tiket neobsahuje žiadne tipy.", eval_fn=lambda _e, _a: [True, False, list(wstate["keys"])])
+        drv = _FakeDriver(
+            f"https://sport.synottip.sk/zapas/{event_id}cxx89",
+            {
+                ".ticket-main-wrapper": [wrap],
+                ".event-detail-title": [_FakeEl("Home - Away")],
+            },
+        )
+        tabs = _make_tabs(
+            drv,
+            [("0", "Hlavné stávky", True), ("1", "Rohy", False), ("2", "Karty", False)],
+            {"0": [main_rate], "1": [main_rate], "2": [main_rate]},
+        )
+        orig_click = tabs["1"]._on_click
+
+        def dirty_on_click():
+            orig_click()
+            wstate["keys"] = ["foreign-key"]
+
+        tabs["1"]._on_click = dirty_on_click
+        ad = _make_synottip_dry(drv, event_id)
+        with (
+            patch("surebet.execution.adapters.tipos._evaluate", side_effect=_eval_stub),
+            patch("surebet.execution.adapters.synottip._evaluate", side_effect=_eval_stub),
+        ):
+            sel, cands = ad._find_selection_candidates(
+                market="Rohy",
+                selection="1",
+                market_id="999",
+                selection_id="888",
+                event_name="Home - Away",
+            )
+        self.assertIsNone(sel)
+        self.assertEqual(cands, [])
+        self.assertEqual(tabs["1"].clicks, 1)
+        self.assertEqual(tabs["2"].clicks, 0)
+
+
+class TestFortunaPrePressTargetChangedRetry(unittest.TestCase):
+    def _prepare(self, driver, adapter, *, min_odds: str = "2.10"):
+        return adapter.prepare_leg(
+            driver.url,
+            "Zápas",
+            "Slovan",
+            5,
+            min_odds,
+            selection_id="ufo:opt:m1-k1-1",
+            market_id="ufo:mkt:m1-k1",
+            event_name="Slovan - Trnava",
+        )
+
+    def _clone_fresh_pick(self, state, *, text: str = "Slovan\n2.15", enabled: bool = True,
+                          attrs: dict | None = None) -> FakeElement:
+        old = state["pick_btn"]
+        fresh_attrs = dict(old.attrs)
+        if attrs:
+            fresh_attrs.update(attrs)
+        return FakeElement(
+            text=text,
+            attrs=fresh_attrs,
+            enabled=enabled,
+            on_click=old.on_click,
+        )
+
+    def test_repro_152943_target_changed_disposes_waits_150_and_clicks_fresh_button(self) -> None:
+        driver, state = _build_fortuna_match_driver()
+        waits: list[int] = []
+        events: list[str] = []
+        fresh_btn = self._clone_fresh_pick(state)
+        old_btn = state["pick_btn"]
+        old_btn.assert_hit_target = lambda: (
+            events.append("hit_old"),
+            (_ for _ in ()).throw(
+                ElementClickInterceptedError("Click target changed", reason="target-changed", cx=50, cy=20)
+            ),
+        )
+        old_btn.dispose_hit_proof = lambda: events.append("dispose_old")
+        fresh_clicks = {"count": 0}
+        orig_on_click = fresh_btn.on_click
+
+        def on_fresh_click(el):
+            events.append("click_fresh")
+            fresh_clicks["count"] += 1
+            orig_on_click(el)
+
+        fresh_btn.on_click = on_fresh_click
+        driver.wait_ms = lambda ms: (
+            waits.append(ms),
+            events.append(f"wait_{ms}"),
+            driver.elements.__setitem__('button.odds-button[data-id="ufo:opt:m1-k1-1"]', [fresh_btn]),
+        )
+        ad = FortunaSKAdapter(driver)
+        res = self._prepare(driver, ad)
+        self.assertTrue(res.ready, res.reason)
+        self.assertIn(150, waits)
+        self.assertLess(events.index("dispose_old"), events.index("wait_150"))
+        self.assertLess(events.index("wait_150"), events.index("click_fresh"))
+        self.assertEqual(old_btn.click_count, 0)
+        self.assertEqual(fresh_clicks["count"], 1)
+        self.assertEqual(state["selection_clicks"], 1)
+
+    def test_target_changed_fresh_odds_dropped_fails_closed(self) -> None:
+        driver, state = _build_fortuna_match_driver()
+        old_btn = state["pick_btn"]
+        fresh_attrs = dict(old_btn.attrs)
+        if "data-outcome" in fresh_attrs:
+            outcome = json.loads(fresh_attrs["data-outcome"])
+            outcome["odds"] = "1.90"
+            fresh_attrs["data-outcome"] = json.dumps(outcome)
+        if "data-odds" in fresh_attrs:
+            fresh_attrs["data-odds"] = "1.90"
+        fresh_btn = FakeElement(
+            text="Slovan\n1.90",
+            attrs=fresh_attrs,
+            children={"span.odds-button__value-current": [FakeElement(text="1.90")]},
+            on_click=old_btn.on_click,
+        )
+        old_btn.assert_hit_target = lambda: (_ for _ in ()).throw(
+            ElementClickInterceptedError("Click target changed", reason="target-changed")
+        )
+        driver.wait_ms = lambda _ms: driver.elements.__setitem__(
+            'button.odds-button[data-id="ufo:opt:m1-k1-1"]', [fresh_btn]
+        )
+        ad = FortunaSKAdapter(driver)
+        res = self._prepare(driver, ad, min_odds="2.10")
+        self.assertFalse(res.ready)
+        self.assertEqual(res.status, AdapterPrepareStatus.ODDS_DROPPED)
+        self.assertIn("odds_dropped_before_click:1.90<2.10", res.reason)
+        self.assertEqual(state["selection_clicks"], 0)
+        self.assertEqual(fresh_btn.click_count, 0)
+
+    def test_target_changed_fresh_disabled_fails_closed(self) -> None:
+        driver, state = _build_fortuna_match_driver()
+        fresh_btn = self._clone_fresh_pick(state, enabled=False)
+        old_btn = state["pick_btn"]
+        old_btn.assert_hit_target = lambda: (_ for _ in ()).throw(
+            ElementClickInterceptedError("Click target changed", reason="target-changed")
+        )
+        driver.wait_ms = lambda _ms: driver.elements.__setitem__(
+            'button.odds-button[data-id="ufo:opt:m1-k1-1"]', [fresh_btn]
+        )
+        ad = FortunaSKAdapter(driver)
+        res = self._prepare(driver, ad)
+        self.assertFalse(res.ready)
+        self.assertEqual(res.status, AdapterPrepareStatus.SELECTION_SUSPENDED)
+        self.assertEqual(res.reason, "selection_suspended")
+        self.assertEqual(state["selection_clicks"], 0)
+
+    def test_target_changed_fresh_identity_changed_fails_closed(self) -> None:
+        driver, state = _build_fortuna_match_driver()
+        fresh_btn = self._clone_fresh_pick(
+            state,
+            attrs={
+                "data-id": "ufo:opt:m1-k1-1",
+                "data-market-id": "ufo:mkt:m2-WRONG",
+            },
+        )
+        old_btn = state["pick_btn"]
+        old_btn.assert_hit_target = lambda: (_ for _ in ()).throw(
+            ElementClickInterceptedError("Click target changed", reason="target-changed")
+        )
+        ad = FortunaSKAdapter(driver)
+        calls = {"n": 0}
+        orig_find = ad._find_selection_candidates
+
+        def fake_find(**kw):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return orig_find(**kw)
+            return 'button.odds-button[data-id="ufo:opt:m1-k1-1"]', [fresh_btn]
+
+        with patch.object(ad, "_find_selection_candidates", side_effect=fake_find):
+            res = self._prepare(driver, ad)
+        self.assertFalse(res.ready)
+        self.assertEqual(res.status, AdapterPrepareStatus.SELECTION_AMBIGUOUS)
+        self.assertEqual(res.reason, "selection_identity_mismatch")
+        self.assertEqual(state["selection_clicks"], 0)
+
+    def test_target_changed_second_failure_caps_at_one_retry(self) -> None:
+        driver, state = _build_fortuna_match_driver()
+        waits: list[int] = []
+        fresh_btn = self._clone_fresh_pick(state)
+        fresh_btn.assert_hit_target = lambda: (_ for _ in ()).throw(
+            ElementClickInterceptedError("Click target changed again", reason="target-changed")
+        )
+        old_btn = state["pick_btn"]
+        old_btn.assert_hit_target = lambda: (_ for _ in ()).throw(
+            ElementClickInterceptedError("Click target changed", reason="target-changed")
+        )
+        driver.wait_ms = lambda ms: (
+            waits.append(ms),
+            driver.elements.__setitem__('button.odds-button[data-id="ufo:opt:m1-k1-1"]', [fresh_btn]),
+        )
+        ad = FortunaSKAdapter(driver)
+        find_calls = {"n": 0}
+        orig_find = ad._find_selection_candidates
+
+        def count_find(**kw):
+            find_calls["n"] += 1
+            return orig_find(**kw)
+
+        with patch.object(ad, "_find_selection_candidates", side_effect=count_find):
+            res = self._prepare(driver, ad)
+        self.assertFalse(res.ready)
+        self.assertEqual(res.status, AdapterPrepareStatus.SELECTION_NOT_FOUND)
+        self.assertIn("selection_unclickable:", res.reason)
+        self.assertEqual(find_calls["n"], 2)
+        self.assertEqual(waits.count(150), 1)
+        self.assertEqual(state["selection_clicks"], 0)
+
+    def test_occluded_and_submit_leg_never_retry_on_target_changed(self) -> None:
+        # 1. Occluded pre-press must never dispose/wait(150)/re-query.
+        driver, state = _build_fortuna_match_driver()
+        waits: list[int] = []
+        disposed = {"count": 0}
+        old_btn = state["pick_btn"]
+        old_btn.assert_hit_target = lambda: (_ for _ in ()).throw(
+            ElementClickInterceptedError("Covered", reason="occluded", cx=50, cy=20)
+        )
+        old_btn.dispose_hit_proof = lambda: disposed.__setitem__("count", disposed["count"] + 1)
+        driver.wait_ms = lambda ms: waits.append(ms)
+        ad = FortunaSKAdapter(driver)
+        find_calls = {"n": 0}
+        orig_find = ad._find_selection_candidates
+
+        def count_find(**kw):
+            find_calls["n"] += 1
+            return orig_find(**kw)
+
+        with patch.object(ad, "_find_selection_candidates", side_effect=count_find):
+            res = self._prepare(driver, ad)
+        self.assertFalse(res.ready)
+        self.assertEqual(res.status, AdapterPrepareStatus.SELECTION_NOT_FOUND)
+        self.assertEqual(find_calls["n"], 1)
+        self.assertNotIn(150, waits)
+        self.assertEqual(old_btn.click_count, 0)
+
+        # 2. submit_leg must NEVER retry when submit button hits target-changed.
+        driver2, state2 = _build_fortuna_match_driver()
+        guard = PilotArmGuard.armed(arm_token="offline-test", env={"PHASE_B_LIVE_EXECUTION": "1"})
+        ad2 = FortunaSKAdapter(driver2, pilot_guard=guard)
+        prep = self._prepare(driver2, ad2)
+        self.assertTrue(prep.ready, prep.reason)
+        waits2: list[int] = []
+        driver2.wait_ms = lambda ms: waits2.append(ms)
+        sub_btn = state2["submit_btn"]
+        sub_checks = {"n": 0}
+
+        def sub_hit():
+            sub_checks["n"] += 1
+            raise ElementClickInterceptedError("Click target changed", reason="target-changed")
+
+        sub_btn.assert_hit_target = sub_hit
+        sub_res = ad2.submit_leg(prep, dry_run=False)
+        self.assertEqual(sub_res.status, AdapterSubmitStatus.ABORTED)
+        self.assertEqual(sub_checks["n"], 1)
+        self.assertNotIn(150, waits2)
+        self.assertEqual(state2["submit_clicks"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

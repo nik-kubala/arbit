@@ -55,6 +55,7 @@ from .calculator import (
     actual_roi_pct,
     best_counterpart,
     fit_fixed,
+    implied_roi_pct,
     parse_price_fraction,
     worst_net_cents,
 )
@@ -354,6 +355,50 @@ def solve_whole_euro_pilot_stakes(
             best_key = key
             best_tuple = (s1_c, s2_c, z, roi_dec)
 
+    return best_tuple
+
+
+def solve_dry_run_rehearsal_stakes(
+    price1: Any,
+    price2: Any,
+    *,
+    max_stake_eur: int = PILOT_HARD_MAX_STAKE_EUR,
+) -> tuple[int, int, int, Decimal] | None:
+    """Find best whole-euro rehearsal stakes when exact implied ROI > 0 but whole-euro net <= 0.
+
+    DRY-RUN parity helper only: never called in LIVE mode. Hard-clamped at
+    ``PILOT_HARD_MAX_STAKE_EUR`` (15 EUR) with integer stakes >= 1 EUR per leg.
+    """
+    if isinstance(max_stake_eur, bool) or not isinstance(max_stake_eur, int):
+        raise TypeError("max_stake_eur must be a strict int")
+    eff_total_eur = min(max_stake_eur, PILOT_HARD_MAX_STAKE_EUR)
+    if eff_total_eur < PILOT_MIN_STAKE_EUR:
+        return None
+    if isinstance(price1, float) or isinstance(price2, float):
+        raise TypeError("Raw float odds are forbidden; pass Decimal, Fraction, int, or str")
+
+    f1 = parse_price_fraction(price1)
+    f2 = parse_price_fraction(price2)
+    if f1 is None or f2 is None or f1 <= 1 or f2 <= 1:
+        return None
+    if (Fraction(1, 1) / f1 + Fraction(1, 1) / f2) >= Fraction(1, 1):
+        return None
+    implied_dec = implied_roi_pct(f1, f2)
+    if implied_dec is None or implied_dec <= 0:
+        return None
+
+    best_key: tuple[int, Fraction, int, int] | None = None
+    best_tuple: tuple[int, int, int, Decimal] | None = None
+    for s1_e in range(1, eff_total_eur):
+        for s2_e in range(1, eff_total_eur - s1_e + 1):
+            w_cents = worst_net_cents(s1_e * 100, f1, s2_e * 100, f2)
+            if w_cents is None:
+                continue
+            act_roi_frac = Fraction(w_cents, (s1_e + s2_e) * 100)
+            key = (w_cents, act_roi_frac, -(s1_e + s2_e), -s1_e)
+            if best_key is None or key > best_key:
+                best_key = key
+                best_tuple = (s1_e * 100, s2_e * 100, w_cents, implied_dec)
     return best_tuple
 
 
@@ -735,6 +780,7 @@ def _semantics_conflict(
     leg2: PilotLegInput,
     *,
     swapped: bool = False,
+    allow_cross_line_diff: bool = False,
 ) -> bool:
     """Directly compare per-leg ``semantics`` dicts REGARDLESS of ``type_id`` (P0-2)."""
     s1 = leg1.semantics if isinstance(leg1.semantics, Mapping) else None
@@ -808,31 +854,34 @@ def _semantics_conflict(
             if d1 != d2 and "~" not in market_raw:
                 return True
         elif eff_fam in ("ah", "eh") or ("handicap" in s1 or "handicap" in s2 or "spread" in s1 or "spread" in s2):
-            # Both canonical home-relative (d1 == d2) and selection-relative (d1 == -d2) satisfy abs(d1) == abs(d2)
-            if abs(d1) != abs(d2):
-                return True
-            o1_c = _canonicalize_outcome(leg1.outcome)
-            o2_c = _canonicalize_outcome(leg2.outcome)
-            if swapped:
-                # Under BOTH home-relative and selection-relative conventions, swapped AH legs MUST have opposite signs (d1 + d2 == 0)
-                if d1 != 0 and (d1 + d2) != 0:
+            if allow_cross_line_diff and "~" in market_raw:
+                pass
+            else:
+                # Both canonical home-relative (d1 == d2) and selection-relative (d1 == -d2) satisfy abs(d1) == abs(d2)
+                if abs(d1) != abs(d2):
                     return True
-                if mk.family in ("ah", "eh") and mk.line is not None:
+                o1_c = _canonicalize_outcome(leg1.outcome)
+                o2_c = _canonicalize_outcome(leg2.outcome)
+                if swapped:
+                    # Under BOTH home-relative and selection-relative conventions, swapped AH legs MUST have opposite signs (d1 + d2 == 0)
+                    if d1 != 0 and (d1 + d2) != 0:
+                        return True
+                    if mk.family in ("ah", "eh") and mk.line is not None:
+                        mk_d = Decimal(str(mk.line))
+                        if abs(d1) != abs(mk_d) or abs(d2) != abs(mk_d):
+                            return True
+                        if o1_c == "home" and d1 != mk_d:
+                            return True
+                        if o2_c == "home" and d2 != -mk_d:
+                            return True
+                elif mk.family in ("ah", "eh") and mk.line is not None:
                     mk_d = Decimal(str(mk.line))
                     if abs(d1) != abs(mk_d) or abs(d2) != abs(mk_d):
                         return True
                     if o1_c == "home" and d1 != mk_d:
                         return True
-                    if o2_c == "home" and d2 != -mk_d:
+                    if o2_c == "home" and d2 != mk_d:
                         return True
-            elif mk.family in ("ah", "eh") and mk.line is not None:
-                mk_d = Decimal(str(mk.line))
-                if abs(d1) != abs(mk_d) or abs(d2) != abs(mk_d):
-                    return True
-                if o1_c == "home" and d1 != mk_d:
-                    return True
-                if o2_c == "home" and d2 != mk_d:
-                    return True
         else:
             if d1 != d2 and "~" not in market_raw:
                 return True
@@ -848,14 +897,8 @@ def _semantics_conflict(
     return False
 
 
-def _check_known_incompatible_settlement(
-    opp: PilotOpportunity,
-    leg1: PilotLegInput,
-    leg2: PilotLegInput,
-    *,
-    swapped: bool = False,
-) -> bool:
-    """Return True iff ANY authoritative source or per-leg semantics classifies settlement as INCOMPATIBLE."""
+def _has_raw_incompatible_settlement(opp: PilotOpportunity) -> bool:
+    """True iff raw opportunity/event settlement fields or ``crossot_*`` classify INCOMPATIBLE."""
     raw_vals: list[Any] = [opp.settlement, opp.settlement_status, opp.settlement_completed]
     if isinstance(opp.settlement_tiers, Mapping):
         raw_vals.append(opp.settlement_tiers.get("completed"))
@@ -880,9 +923,25 @@ def _check_known_incompatible_settlement(
         or "crossot" in settlement.market_families(mkt_clean)
     ):
         return True
+    return False
+
+
+def _check_known_incompatible_settlement(
+    opp: PilotOpportunity,
+    leg1: PilotLegInput,
+    leg2: PilotLegInput,
+    *,
+    swapped: bool = False,
+    allow_cross_line_diff: bool = False,
+) -> bool:
+    """Return True iff ANY authoritative source or per-leg semantics classifies settlement as INCOMPATIBLE."""
+    if _has_raw_incompatible_settlement(opp):
+        return True
+
+    mkt_clean = opp.market.strip()
 
     # P0-2: Direct per-leg semantics comparison REGARDLESS of type_id
-    if _semantics_conflict(opp, leg1, leg2, swapped=swapped):
+    if _semantics_conflict(opp, leg1, leg2, swapped=swapped, allow_cross_line_diff=allow_cross_line_diff):
         return True
 
     # Cross-check repository evidence table (D5)
@@ -1119,7 +1178,10 @@ class PilotGate:
         now_ts: float,
         active_hours_allowed: bool | None = None,
         dry_run: bool = False,
+        dry_run_telegram_parity: bool = False,
     ) -> PilotGateDecision:
+        if dry_run_telegram_parity and not dry_run:
+            raise ValueError("dry_run_telegram_parity requires dry_run=True")
         now = require_finite_ts(now_ts, "now_ts")
         if isinstance(max_stake_eur, bool) or not isinstance(max_stake_eur, int):
             raise TypeError("max_stake_eur must be a strict int")
@@ -1134,6 +1196,7 @@ class PilotGate:
         blocks: list[str] = []
         warnings: list[str] = []
         override_reasons: list[str] = []
+        live_would_skip: list[str] = []
 
         if len(opportunity.legs) != 2:
             return PilotGateDecision(
@@ -1267,8 +1330,15 @@ class PilotGate:
                 league_right=leg2.league or opportunity.competition,
             )
             if not ok_teams and team_err:
-                blocks.append(team_err)
-            elif opportunity.home.strip() and opportunity.away.strip():
+                if dry_run_telegram_parity and team_err == "identity_team_mismatch":
+                    live_would_skip.append("identity_team_mismatch")
+                else:
+                    blocks.append(team_err)
+            if (
+                (ok_teams or (dry_run_telegram_parity and team_err == "identity_team_mismatch"))
+                and opportunity.home.strip()
+                and opportunity.away.strip()
+            ):
                 ok_hdr, _, hdr_err = _teams_compatible_pair(
                     opportunity.home.strip(),
                     opportunity.away.strip(),
@@ -1279,7 +1349,10 @@ class PilotGate:
                     league_right=leg1.league or opportunity.competition,
                 )
                 if not ok_hdr and hdr_err:
-                    blocks.append(hdr_err)
+                    if dry_run_telegram_parity and hdr_err == "identity_team_mismatch":
+                        live_would_skip.append("identity_team_mismatch")
+                    else:
+                        blocks.append(hdr_err)
 
         # ------------------------------------------------------------------
         # HARD-BLOCK #2: Swapped-orientation outcome check & Exhaustive 2-way partition (P0-1 & P0-3)
@@ -1287,22 +1360,52 @@ class PilotGate:
         o1_canon = _canonicalize_outcome(leg1.outcome)
         o2_canon = _canonicalize_outcome(leg2.outcome)
         o2_aligned = _ORIENTED_SWAP.get(o2_canon, o2_canon) if teams_swapped else o2_canon
-        blocks.extend(
-            _validate_exhaustive_two_way_market(
-                opportunity,
-                leg1,
-                leg2,
-                o1_canon,
-                o2_aligned,
-                swapped=teams_swapped,
+        dry_cross_line_ok = (
+            dry_run_telegram_parity
+            and "~" in opportunity.market
+            and not _has_raw_incompatible_settlement(opportunity)
+            and not _semantics_conflict(
+                opportunity, leg1, leg2, swapped=teams_swapped, allow_cross_line_diff=True
             )
         )
+        mkt_blocks = _validate_exhaustive_two_way_market(
+            opportunity,
+            leg1,
+            leg2,
+            o1_canon,
+            o2_aligned,
+            swapped=teams_swapped,
+        )
+        if (
+            dry_cross_line_ok
+            and "same_outcome_not_hedge" not in mkt_blocks
+            and "three_way_market_not_exhaustive" not in mkt_blocks
+        ):
+            for mb in mkt_blocks:
+                if mb == "non_exhaustive_market_partition":
+                    live_would_skip.append(mb)
+                else:
+                    blocks.append(mb)
+        else:
+            blocks.extend(mkt_blocks)
 
         # ------------------------------------------------------------------
         # HARD-BLOCK #3: Known INCOMPATIBLE settlement (NEVER overridable! P0-2)
         # ------------------------------------------------------------------
         if _check_known_incompatible_settlement(opportunity, leg1, leg2, swapped=teams_swapped):
-            blocks.append("settlement_incompatible")
+            if (
+                dry_cross_line_ok
+                and not _check_known_incompatible_settlement(
+                    opportunity,
+                    leg1,
+                    leg2,
+                    swapped=teams_swapped,
+                    allow_cross_line_diff=True,
+                )
+            ):
+                live_would_skip.append("settlement_incompatible")
+            else:
+                blocks.append("settlement_incompatible")
 
         # ------------------------------------------------------------------
         # R21.4 Diagnostic / provisional identity override under allow_unverified_pilot=True
@@ -1349,6 +1452,11 @@ class PilotGate:
                     diagnostic_identity_override = True
                     override_reasons.append("diagnostic_identity")
                     warnings.append("diagnostic_identity_override_active")
+                elif dry_run_telegram_parity:
+                    live_would_skip.append("identity_unverified")
+                    diagnostic_identity_override = True
+                    override_reasons.append("diagnostic_identity")
+                    warnings.append("diagnostic_identity_override_active")
                 else:
                     blocks.append("identity_unverified")
             else:
@@ -1386,10 +1494,13 @@ class PilotGate:
         if not settlement_verified and "settlement_incompatible" not in blocks:
             if allow_unverified_pilot:
                 override_reasons.append("settlement_unverified")
+            elif dry_run_telegram_parity:
+                live_would_skip.append("settlement_unverified")
+                override_reasons.append("settlement_unverified")
             else:
                 blocks.append("settlement_unverified")
 
-        unverified_override = bool(override_reasons) and allow_unverified_pilot
+        unverified_override = bool(override_reasons) and (allow_unverified_pilot or dry_run_telegram_parity)
         if unverified_override:
             warnings.append("unverified_pilot_override_active")
 
@@ -1414,8 +1525,22 @@ class PilotGate:
                 max_stake_eur=min(int(max_stake_eur), PILOT_HARD_MAX_STAKE_EUR),
             )
             if solved is None:
-                blocks.append("no_profitable_whole_euro_allocation")
-                eff_roi_frac = implied_roi_frac
+                rehearsal = (
+                    solve_dry_run_rehearsal_stakes(
+                        leg1.price,
+                        leg2.price,
+                        max_stake_eur=min(int(max_stake_eur), PILOT_HARD_MAX_STAKE_EUR),
+                    )
+                    if dry_run_telegram_parity
+                    else None
+                )
+                if rehearsal is not None:
+                    s1_c, s2_c, w_cents, roi_dec = rehearsal
+                    live_would_skip.append("no_profitable_whole_euro_allocation")
+                    eff_roi_frac = implied_roi_frac
+                else:
+                    blocks.append("no_profitable_whole_euro_allocation")
+                    eff_roi_frac = implied_roi_frac
             else:
                 s1_c, s2_c, w_cents, roi_dec = solved
                 act_frac = actual_roi_fraction(s1_c, f1, s2_c, f2) if (f1 is not None and f2 is not None) else None
@@ -1480,6 +1605,7 @@ class PilotGate:
             leg2_stake_cents=s2_c,
             worst_net_cents=w_cents,
             actual_roi_pct=roi_dec,
+            live_would_skip_reasons=tuple(dict.fromkeys(live_would_skip)),
         )
 
 
@@ -2267,11 +2393,14 @@ class PilotEngine:
         # 2. Pre-execution PilotGate (allowed pair, incompatible/identity hard-blocks, WholeEuroAlloc <= max_stake_eur <= 15)
         cfg = self.store.get_config()
         eff_max_stake_eur = min(cfg.max_stake_eur, PILOT_HARD_MAX_STAKE_EUR)
+        eff_dry_only = is_dry_run and not status_snap["master_env_live_allowed"] and not cfg.live_enabled
+        dry_run_telegram_parity = eff_dry_only and bool(opportunity.extra.get("telegram_alertable"))
         gate = PilotGate.evaluate(
             opportunity,
             allow_unverified_pilot=cfg.allow_unverified_pilot,
             max_stake_eur=eff_max_stake_eur,
             dry_run=is_dry_run and not status_snap["master_env_live_allowed"],
+            dry_run_telegram_parity=dry_run_telegram_parity,
             now_ts=now,
         )
         if not gate.allowed:
@@ -2287,6 +2416,7 @@ class PilotEngine:
                 unverified_override_reasons=gate.unverified_override_reasons,
                 diagnostic_identity_override=gate.diagnostic_identity_override,
                 reason=",".join(gate.blocks),
+                live_would_skip_reasons=gate.live_would_skip_reasons,
             )
 
         assert gate.leg1 is not None and gate.leg2 is not None
@@ -2308,6 +2438,7 @@ class PilotEngine:
                 allowed=False,
                 blocks=("adapters_not_configured",),
                 reason=f"Required adapters: {book1}, {book2}",
+                live_would_skip_reasons=gate.live_would_skip_reasons,
             )
 
         # 3. Live preflight session health & known balance pre-check before reserving slot
@@ -2326,6 +2457,7 @@ class PilotEngine:
                     blocks=(exc.code,),
                     halt_triggered=False,
                     reason=exc.detail or exc.code,
+                    live_would_skip_reasons=gate.live_would_skip_reasons,
                 )
             if not ok_sess:
                 if self._preflight_alert_sent_ts == now:
@@ -2356,6 +2488,7 @@ class PilotEngine:
                     anomaly_code=sess_anom,
                     halt_triggered=True,
                     reason=sess_msg,
+                    live_would_skip_reasons=gate.live_would_skip_reasons,
                 )
             # P2: pre-check known balance_minor < planned_leg_stake_cents before Leg 1 submit
             bal_l1 = live_balances.get(PILOT_LEG1_BOOKMAKER)
@@ -2381,6 +2514,7 @@ class PilotEngine:
                     unverified_override_reasons=gate.unverified_override_reasons,
                     diagnostic_identity_override=gate.diagnostic_identity_override,
                     reason="; ".join(bal_msgs),
+                    live_would_skip_reasons=gate.live_would_skip_reasons,
                 )
 
         # 4. Atomically reserve attempt + DST-safe 3/day cap BEFORE creating audit dir (no orphan dirs on reject)
@@ -2417,6 +2551,7 @@ class PilotEngine:
                 halt_triggered=False,
                 reason=exc.detail or exc.code,
                 audit_dir=None,
+                live_would_skip_reasons=gate.live_would_skip_reasons,
             )
         try:
             audit = self.audit_store.start_attempt(
@@ -2444,6 +2579,7 @@ class PilotEngine:
                 halt_triggered=False,
                 reason=exc.detail or exc.code,
                 audit_dir=None,
+                live_would_skip_reasons=gate.live_would_skip_reasons,
             )
         except Exception as exc:
             self.store.finalize_attempt(
@@ -2672,6 +2808,7 @@ class PilotEngine:
                 "unverified_pilot_override": gate.unverified_pilot_override,
                 "unverified_override_reasons": list(gate.unverified_override_reasons),
                 "diagnostic_identity_override": gate.diagnostic_identity_override,
+                "live_would_skip_reasons": list(gate.live_would_skip_reasons),
                 "raw_identity_verified": opportunity.identity_verified,
                 "raw_identity_status": opportunity.identity_status,
                 "total_stake_eur": tot_c // 100 if tot_c % 100 == 0 else format_eur_exact(tot_c)[0],
@@ -2826,6 +2963,7 @@ class PilotEngine:
                     "unverified_pilot_override": gate.unverified_pilot_override,
                     "unverified_override_reasons": list(gate.unverified_override_reasons),
                     "diagnostic_identity_override": gate.diagnostic_identity_override,
+                    "live_would_skip_reasons": list(gate.live_would_skip_reasons),
                     "raw_identity_verified": opportunity.identity_verified,
                     "raw_identity_status": opportunity.identity_status,
                     "raw_settlement": raw_sett_completed,
@@ -2841,6 +2979,15 @@ class PilotEngine:
             planned_s2 = int(sm.runtime["planned_leg2_cents"])
             if canonical_bookmaker(sm.leg1.bookmaker) == book2:
                 planned_s1, planned_s2 = planned_s2, planned_s1
+            if (
+                eff_dry_only
+                and "no_profitable_whole_euro_allocation" in gate.live_would_skip_reasons
+                and (planned_s2 <= 0 or planned_s1 < 100 or planned_s2 < 100)
+                and gate.leg1_stake_cents >= 100
+                and gate.leg2_stake_cents >= 100
+                and (gate.leg1_stake_cents + gate.leg2_stake_cents) <= eff_max_stake_eur * 100
+            ):
+                planned_s1, planned_s2 = gate.leg1_stake_cents, gate.leg2_stake_cents
             exp_odds1 = coerce_exact_odds(q1.price, "q1.price")
             exp_odds2 = coerce_exact_odds(q2.price, "q2.price")
 
@@ -3066,7 +3213,7 @@ class PilotEngine:
                     reasons.append("dry_run_enabled")
                 if snapshot.max_stake_eur < eff_max_stake_eur:
                     reasons.append("stake_limit_reduced")
-                if gate.unverified_pilot_override and not snapshot.allow_unverified_pilot:
+                if gate.unverified_pilot_override and not snapshot.allow_unverified_pilot and not dry_run_telegram_parity:
                     reasons.append("unverified_override_revoked")
                 return reasons
 
@@ -3266,7 +3413,20 @@ class PilotEngine:
                 leg2_max_eur=l2_cap_eur,
             )
             w_after_barrier = worst_net_cents(planned_s1, eff_l1_odds, planned_s2, eff_l2_odds)
-            if solved_barrier is None or w_after_barrier is None or w_after_barrier <= 0:
+            dry_rehearsal_barrier = False
+            barrier_odds_ok = solved_barrier is not None and w_after_barrier is not None and w_after_barrier > 0
+            if (
+                not barrier_odds_ok
+                and eff_dry_only
+                and "no_profitable_whole_euro_allocation" in gate.live_would_skip_reasons
+            ):
+                f_l1 = parse_price_fraction(eff_l1_odds)
+                f_l2 = parse_price_fraction(eff_l2_odds)
+                if f_l1 is not None and f_l2 is not None and f_l1 > 1 and f_l2 > 1:
+                    if (Fraction(1, 1) / f_l1 + Fraction(1, 1) / f_l2) < Fraction(1, 1):
+                        barrier_odds_ok = True
+                        dry_rehearsal_barrier = True
+            if not barrier_odds_ok:
                 _clear_both_betslips_and_park(park=True)
                 final_reason = (
                     "leg1_live_odds_shift_non_positive"
@@ -3335,6 +3495,7 @@ class PilotEngine:
                     "parallel_prep_wall_ms": parallel_prep_wall_ms_wf,
                     "leg1_browser_mode": wf_legs[book1].get("browser_mode"),
                     "leg2_browser_mode": wf_legs[book2].get("browser_mode"),
+                    **({"dry_run_rehearsal_barrier": True} if dry_rehearsal_barrier else {}),
                 },
                 ts=clock_now,
             )
@@ -5426,6 +5587,7 @@ class PilotEngine:
             "unverified_pilot_override": gate.unverified_pilot_override,
             "unverified_override_reasons": list(gate.unverified_override_reasons),
             "diagnostic_identity_override": gate.diagnostic_identity_override,
+            "live_would_skip_reasons": list(gate.live_would_skip_reasons),
             "storno_triggered": storno_triggered,
             "storno_confirmed": storno_confirmed,
         }
@@ -5493,11 +5655,13 @@ class PilotEngine:
             reason=reason,
             audit_dir=audit_dir,
             latency_waterfall=wf_payload,
+            live_would_skip_reasons=gate.live_would_skip_reasons,
         )
 
 
 __all__ = [
     "PilotEngine",
     "PilotGate",
+    "solve_dry_run_rehearsal_stakes",
     "solve_whole_euro_pilot_stakes",
 ]

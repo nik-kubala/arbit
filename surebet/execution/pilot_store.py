@@ -2140,7 +2140,7 @@ class PilotStore:
             "SELECT skipped_at, opportunity_key, match_name, sport, market, roi_pct, mode, "
             "reason_code, reason_label_sk, detail FROM pilot_skips "
             "ORDER BY skipped_at DESC, seq DESC LIMIT ?",
-            (max(1, min(int(limit), 20)),),
+            (max(1, min(int(limit), 10)),),
         ).fetchall()
         return [
             {
@@ -2171,9 +2171,9 @@ class PilotStore:
         reason_label_sk: str = "",
         detail: str = "",
         skipped_at: float | None = None,
-        max_rows: int = 10,
+        max_rows: int = 50,
     ) -> dict[str, Any]:
-        """Record a bounded FortunaSK × NikeSK candidate skip diagnostic (keeps latest 10)."""
+        """Record a bounded FortunaSK × NikeSK candidate skip diagnostic (retains latest 50 rows)."""
         with self._lock:
             now = self._now(skipped_at)
             clean_key = sanitize_pilot_text(str(opportunity_key or ""))[:160]

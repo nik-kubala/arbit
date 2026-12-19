@@ -3179,6 +3179,103 @@ class BaseBrowserExecutionAdapter:
             return _fail(AdapterPrepareStatus.SELECTION_AMBIGUOUS, "selection_identity_mismatch", health=health)
         pick_event_id = pick_ids[0][0] or pick_ids[0][1]
         pick_xy, pick_err = self._prepare_click_target(target_el)
+        if (pick_err is not None
+                and getattr(getattr(self, "_last_hit_error", None), "reason", None) == "target-changed"):
+            dispose = getattr(target_el, "dispose_hit_proof", None)
+            if callable(dispose):
+                dispose()
+            self._driver.wait_ms(150)
+            fresh_sel_css, fresh_candidates = self._find_selection_candidates(
+                market=market,
+                selection=selection,
+                selection_id=selection_id,
+                market_id=market_id,
+                event_name=event_name,
+            )
+            if len(fresh_candidates) > 1:
+                seq = self._record_audit(
+                    audit=eff_audit,
+                    leg=leg,
+                    state="PREPARE",
+                    action="error",
+                    selector=fresh_sel_css,
+                    expected_odds=target_ref_odds,
+                    stake_eur=valid_stake,
+                    outcome="selection_ambiguous",
+                    error=f"selection ambiguous after target-changed retry: count={len(fresh_candidates)}",
+                    after_screenshot=self._safe_screenshot(),
+                )
+                return _fail(
+                    AdapterPrepareStatus.SELECTION_AMBIGUOUS,
+                    f"selection_ambiguous:{len(fresh_candidates)}",
+                    health=health,
+                    audit_seq=seq,
+                )
+            if len(fresh_candidates) == 1:
+                fresh_el = fresh_candidates[0]
+                sel_css = fresh_sel_css
+                if (fresh_el.get_attribute("data-suspended") or "").strip().lower() == "true" or not fresh_el.is_enabled():
+                    seq = self._record_audit(
+                        audit=eff_audit,
+                        leg=leg,
+                        state="PREPARE",
+                        action="error",
+                        selector=sel_css,
+                        element_text=_norm_text(fresh_el.inner_text()),
+                        expected_odds=target_ref_odds,
+                        stake_eur=valid_stake,
+                        outcome="selection_suspended",
+                        error="selection is disabled or suspended",
+                        after_screenshot=self._safe_screenshot(),
+                    )
+                    return _fail(
+                        AdapterPrepareStatus.SELECTION_SUSPENDED,
+                        "selection_suspended",
+                        health=health,
+                        audit_seq=seq,
+                    )
+                fresh_odds = self._read_candidate_odds(fresh_el)
+                if fresh_odds is not None and fresh_odds < min_odds:
+                    seq = self._record_audit(
+                        audit=eff_audit,
+                        leg=leg,
+                        state="PREPARE",
+                        action="read_odds",
+                        selector=sel_css,
+                        element_text=_norm_text(fresh_el.inner_text()),
+                        expected_odds=min_odds,
+                        observed_odds=fresh_odds,
+                        stake_eur=valid_stake,
+                        outcome="odds_dropped",
+                        error=f"offer_odds={fresh_odds} < min_acceptable_odds={min_odds}",
+                        after_screenshot=self._safe_screenshot(),
+                        dom_snapshot=fresh_el.outer_html(),
+                    )
+                    return _fail(
+                        AdapterPrepareStatus.ODDS_DROPPED,
+                        f"odds_dropped_before_click:{fresh_odds}<{min_odds}",
+                        observed_odds=fresh_odds,
+                        health=health,
+                        audit_seq=seq,
+                    )
+                fresh_pick_ids = _native_ids(fresh_el)
+                if (not fresh_pick_ids
+                        or not self._pick_matches_request(
+                            fresh_el,
+                            market=market,
+                            selection=selection,
+                            market_id=market_id,
+                            selection_id=selection_id,
+                            event_name=event_name,
+                        )
+                        or (fresh_pick_ids[2][1] is not None and fresh_pick_ids[2][1] != selection_id)
+                        or (market_id and fresh_pick_ids[1][1] not in (None, market_id))):
+                    return _fail(AdapterPrepareStatus.SELECTION_AMBIGUOUS, "selection_identity_mismatch", health=health)
+                target_el = fresh_el
+                pick_ids = fresh_pick_ids
+                pick_event_id = fresh_pick_ids[0][0] or fresh_pick_ids[0][1]
+                pre_click_odds = fresh_odds
+                pick_xy, pick_err = self._prepare_click_target(target_el)
         if pick_err is not None or pick_xy is None:
             seq = self._record_audit(
                 audit=eff_audit,

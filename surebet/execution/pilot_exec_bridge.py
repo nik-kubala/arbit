@@ -102,6 +102,7 @@ SKIP_REASON_LABELS_SK: dict[str, str] = {
     "live_not_allowed": "LIVE zápasy sú v mikro-pilote zakázané",
     "insufficient_balance": "Nedostatočný zostatok na účte pre plánovaný vklad",
     "cooldown_active": "Čakacia doba medzi pokusmi (ochrana CPU PSI)",
+    "dry_run_opp_cooldown": "Príležitosť už bola v DRY-RUN skúšaná (dedup 300s)",
     "missing_native_ids": "Chýbajú natívne ID zápasu / trhu / výberu",
     "master_env_disabled": "Živý režim je zamknutý v prostredí Inspectora (PHASE_B_LIVE_EXECUTION=0)",
     "pilot_halted": "Mikro-pilot je zastavený (HALT)",
@@ -137,6 +138,7 @@ def classify_skip_reason(blocks: Sequence[str], *, fallback: str = "") -> tuple[
         "exec_broker_unavailable",
         "missing_match_url",
         "cooldown_active",
+        "dry_run_opp_cooldown",
     ):
         if exact in cleaned or exact in fb:
             return _pick(exact)
@@ -1085,15 +1087,123 @@ class UnixSocketBookmakerAdapter:
         )
 
 
+def _is_telegram_alertable(
+    raw_opp: Mapping[str, Any],
+    *,
+    eff_now: float,
+    is_live: bool,
+    raw_id_conflict: bool,
+    id_status: str,
+    sett_raw: Any,
+    sett_status: Any,
+    sett_tiers: Mapping[str, Any] | None,
+    ev_start: float | None,
+) -> bool:
+    if raw_opp.get("telegram_alertable") is False:
+        return False
+    raw_legs = raw_opp.get("legs")
+    leg_live = (
+        isinstance(raw_legs, Sequence)
+        and not isinstance(raw_legs, (str, bytes))
+        and any(isinstance(lg, Mapping) and bool(lg.get("live") or lg.get("is_live")) for lg in raw_legs)
+    )
+    raw_id_vu = raw_opp.get("identity_valid_until")
+    id_vu_f = _finite_float_or_none(raw_id_vu) if raw_id_vu is not None else None
+    id_expired = id_status == "expired" or (raw_id_vu is not None and (id_vu_f is None or id_vu_f <= eff_now))
+    ev_obj = raw_opp.get("event") if isinstance(raw_opp.get("event"), Mapping) else {}
+    ev_tiers = ev_obj.get("settlement_tiers") if isinstance(ev_obj.get("settlement_tiers"), Mapping) else None
+    sett_vals = (
+        sett_status,
+        sett_raw,
+        raw_opp.get("settlement_completed"),
+        sett_tiers.get("completed") if isinstance(sett_tiers, Mapping) else None,
+        sett_tiers.get("postponement") if isinstance(sett_tiers, Mapping) else None,
+        ev_obj.get("settlement_status"),
+        ev_obj.get("settlement"),
+        ev_obj.get("settlement_completed"),
+        ev_tiers.get("completed") if ev_tiers is not None else None,
+        ev_tiers.get("postponement") if ev_tiers is not None else None,
+    )
+    has_raw_incomp = any(str(v or "").strip().lower() == "incompatible" for v in sett_vals)
+    if (
+        is_live
+        or leg_live
+        or raw_id_conflict
+        or id_status in ("conflict", "mismatch", "revoked", "blocked", "rejected", "operator_blocked", "incompatible")
+        or id_expired
+        or has_raw_incomp
+        or (ev_start is not None and ev_start <= eff_now)
+        or (raw_opp.get("state") not in (None, "active"))
+    ):
+        return False
+
+    from ..inspector.telegram_alerts import _alertable_reason, _manual_axes
+
+    opp_dict = raw_opp if isinstance(raw_opp, dict) else dict(raw_opp)
+    reason = _alertable_reason(opp_dict, eff_now, manual_review=True)
+    if reason is None:
+        return True
+
+    # Never override a genuine _alertable_reason rejection on a full Lane.view() envelope.
+    has_full_lane_envelope = (
+        "state" in raw_opp
+        and ("manual_review_until" in raw_opp or "actionable_until" in raw_opp)
+    )
+    if has_full_lane_envelope:
+        return False
+
+    # Compact dicts (without Lane.view() envelope) must still pass strict freshness,
+    # future kickoff, axes (when settlement_tiers present), and positive profit checks;
+    # caller-supplied telegram_alertable=True never bypasses these checks.
+    if reason not in ("no_row", "window_expired", "manual_identity_window"):
+        return False
+    if ev_start is None or ev_start <= eff_now:
+        return False
+    if isinstance(sett_tiers, Mapping) and _manual_axes(opp_dict) is None:
+        return False
+    raw_reval = raw_opp.get("revalidation")
+    if not isinstance(raw_reval, Mapping):
+        return False
+    r_status = str(raw_reval.get("status") or "").strip().lower()
+    if r_status not in ("confirmed", "estimated") or raw_reval.get("quotes_fresh") is not True:
+        return False
+    r_prof = _finite_float_or_none(
+        raw_reval.get("confirmed_profit") if r_status == "confirmed" else raw_reval.get("estimated_profit")
+    )
+    if r_prof is None or r_prof <= 0:
+        return False
+    max_age = 15.0 if r_prof >= 10.0 else 30.0
+    comp_f = _finite_float_or_none(raw_reval.get("completed_at"))
+    if comp_f is None or comp_f > eff_now + 5.0 or (eff_now - comp_f) > max_age:
+        return False
+    r_legs = raw_reval.get("legs")
+    if (
+        not isinstance(raw_legs, Sequence)
+        or isinstance(raw_legs, (str, bytes))
+        or not isinstance(r_legs, Sequence)
+        or isinstance(r_legs, (str, bytes))
+        or len(r_legs) != len(raw_legs)
+        or len(r_legs) < 2
+    ):
+        return False
+    for rlg in r_legs:
+        if not isinstance(rlg, Mapping):
+            return False
+        cat_f = _finite_float_or_none(rlg.get("confirmed_at"))
+        if cat_f is None or cat_f <= 0 or cat_f > eff_now + 5.0 or (eff_now - cat_f) > max_age:
+            return False
+    return True
+
+
 def arb_opp_to_pilot_opportunity(
     raw_opp: Mapping[str, Any],
     *,
     now_ts: float | None = None,
 ) -> PilotOpportunity | None:
     """Convert an approved preparation pair without modifying identity or settlement."""
-    del now_ts
     if not isinstance(raw_opp, Mapping):
         return None
+    eff_now = _finite_float_or_none(now_ts) or _finite_float_or_none(raw_opp.get("pilot_dispatched_at")) or time.time()
     raw_legs = raw_opp.get("legs")
     if not isinstance(raw_legs, Sequence) or isinstance(raw_legs, (str, bytes)) or len(raw_legs) != 2:
         return None
@@ -1171,7 +1281,7 @@ def arb_opp_to_pilot_opportunity(
                 continue
             r_key = (
                 r_bm,
-                str(rlg.get("fixture") or "").strip(),
+                str(rlg.get("fixture_id") or rlg.get("fixture") or "").strip(),
                 str(rlg.get("market_id") or "").strip(),
                 str(rlg.get("selection_id") or "").strip(),
             )
@@ -1322,7 +1432,22 @@ def arb_opp_to_pilot_opportunity(
         identity_status=id_status,
         identity_conflict=raw_id_conflict,
         identity_valid_until=_finite_float_or_none(raw_opp.get("identity_valid_until")),
-        extra={"profit": _finite_float_or_none(raw_opp.get("profit")), "klass": raw_klass},
+        extra={
+            "profit": _finite_float_or_none(raw_opp.get("profit")),
+            "klass": raw_klass,
+            "group_key": str(raw_opp.get("group_key") or opp_id).strip(),
+            "telegram_alertable": _is_telegram_alertable(
+                raw_opp,
+                eff_now=eff_now,
+                is_live=is_live,
+                raw_id_conflict=raw_id_conflict,
+                id_status=id_status,
+                sett_raw=sett_raw,
+                sett_status=sett_status,
+                sett_tiers=sett_tiers,
+                ev_start=ev_start,
+            ),
+        },
     )
 
 
@@ -1334,12 +1459,24 @@ class PilotArbDispatcher:
         engine: Any,
         *,
         attempt_cooldown_sec: float = 30.0,
+        dry_run_attempt_cooldown_sec: float | None = None,
+        dry_run_opp_dedup_sec: float | None = None,
         skip_dedup_sec: float = 30.0,
         require_match_urls: bool = True,
         clock: Callable[[], float] | None = None,
     ) -> None:
         self._engine = engine
         self._attempt_cooldown_sec = max(0.0, float(attempt_cooldown_sec))
+        self._dry_run_attempt_cooldown_sec = (
+            min(5.0, self._attempt_cooldown_sec)
+            if dry_run_attempt_cooldown_sec is None
+            else max(0.0, float(dry_run_attempt_cooldown_sec))
+        )
+        self._dry_run_opp_dedup_sec = (
+            (0.0 if self._attempt_cooldown_sec == 0.0 else 300.0)
+            if dry_run_opp_dedup_sec is None
+            else max(0.0, float(dry_run_opp_dedup_sec))
+        )
         self._skip_dedup_sec = max(0.0, float(skip_dedup_sec))
         self._require_match_urls = bool(require_match_urls)
         self._clock = clock or time.time
@@ -1351,6 +1488,7 @@ class PilotArbDispatcher:
         self._stop = False
         self._busy = False
         self._last_attempt_finished_ts: float = 0.0
+        self._last_dry_opp_attempted: dict[str, float] = {}
         self._last_skip_seen: dict[tuple[str, str], float] = {}
         self._thread: threading.Thread | None = None
 
@@ -1483,6 +1621,8 @@ class PilotArbDispatcher:
                 )
             return None
 
+        eff_cooldown = self._dry_run_attempt_cooldown_sec if run_mode == "DRY_RUN" else self._attempt_cooldown_sec
+
         for _prio, opp in parsed:
             if self._require_match_urls:
                 missing_urls = [lg.bookmaker for lg in opp.legs if not _safe_https_url(lg.match_url)]
@@ -1496,8 +1636,22 @@ class PilotArbDispatcher:
                     )
                     continue
 
-            if self._attempt_cooldown_sec > 0 and self._last_attempt_finished_ts > 0:
-                rem = self._attempt_cooldown_sec - (now - self._last_attempt_finished_ts)
+            opp_key = str(opp.extra.get("group_key") or opp.opportunity_id)
+            if run_mode == "DRY_RUN" and self._dry_run_opp_dedup_sec > 0:
+                prev_opp = self._last_dry_opp_attempted.get(opp_key, 0.0)
+                if prev_opp > 0 and (now - prev_opp) < self._dry_run_opp_dedup_sec:
+                    rem_opp = self._dry_run_opp_dedup_sec - (now - prev_opp)
+                    self._record_skip_dedup(
+                        opp=opp,
+                        mode=run_mode,
+                        blocks=("dry_run_opp_cooldown",),
+                        detail=f"DRY-RUN dedup {rem_opp:.0f}s pre {opp_key}",
+                        now=now,
+                    )
+                    continue
+
+            if eff_cooldown > 0 and self._last_attempt_finished_ts > 0:
+                rem = eff_cooldown - (now - self._last_attempt_finished_ts)
                 if rem > 0:
                     self._record_skip_dedup(
                         opp=opp,
@@ -1510,7 +1664,22 @@ class PilotArbDispatcher:
 
             res = self._engine.execute_opportunity(opp, now_ts=now, record_active_hours_skip=False)
             if res.allowed:
-                self._last_attempt_finished_ts = self._clock()
+                finished = float(now) if now_ts is not None else self._clock()
+                self._last_attempt_finished_ts = finished
+                if run_mode == "DRY_RUN":
+                    self._last_dry_opp_attempted[opp_key] = finished
+                    if len(self._last_dry_opp_attempted) > 256:
+                        cutoff = finished - max(60.0, self._dry_run_opp_dedup_sec * 2.0)
+                        self._last_dry_opp_attempted = {
+                            k: v for k, v in self._last_dry_opp_attempted.items() if v >= cutoff
+                        }
+                        if len(self._last_dry_opp_attempted) > 256:
+                            newest = sorted(
+                                self._last_dry_opp_attempted.items(),
+                                key=lambda kv: kv[1],
+                                reverse=True,
+                            )[:256]
+                            self._last_dry_opp_attempted = dict(newest)
                 log.info(
                     "Pilot %s attempt %s finished: status=%s reason=%s",
                     res.mode,

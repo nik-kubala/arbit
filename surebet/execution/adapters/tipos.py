@@ -10,8 +10,8 @@ from ..readers.selectors import TIPOS_SELECTORS as S
 from ..state_machine import assert_offline_only
 from ..storno import evaluate_storno_window
 from .base import (ActiveSelectorMap, AdapterPrepareStatus, AnomalyCode, BaseBrowserExecutionAdapter,
-                   SessionHealthStatus, StornoResult, StornoStatus, _clean_ticket_id, _is_ledger_debit_row,
-                   _is_unsafe_control, _norm_ci, _resolve_expected_refund_cents)
+                   SessionHealthStatus, StornoResult, StornoStatus, _SUBMIT_TRAP_LABEL_RE, _clean_ticket_id,
+                   _is_ledger_debit_row, _is_unsafe_control, _norm_ci, _resolve_expected_refund_cents)
 from .driver import ActiveCdpElement, ActiveCdpPageDriver, BrowserDriverError, PlaywrightPageDriver
 
 _EVENT = re.compile(r'https://tipkurz\.etipos\.sk/zapas/([0-9]+)c[a-zA-Z0-9]+')
@@ -86,9 +86,104 @@ _FIBER_WALK_JS = '''function walkFiber(el, pred) {
 }'''
 
 
+_TAB_CONTAINER_SEL = '.event-detail-tabs [data-test-role="game-group-tabs__item"]'
+_TAB_FALLBACK_SEL = '[data-test-role="game-group-tabs__item"]'
+_MAX_GROUP_TABS = 6
+_UNSAFE_TAB_KW_RE = re.compile(
+    r'prihl[aá]s|odhl[aá]s|tiket|vklad|poda[tť]|storno|zru[sš]|cashout|logout|login|submit',
+    re.IGNORECASE,
+)
+_TAB_KEYWORD_RULES = (
+    (('handicap', 'ázijský', 'azijsky'), ('handicap',)),
+    (('set',), ('set',)),
+    (('polčas', 'polcas', 'pol.'), ('polčas', 'polcas')),
+    (('tretin',), ('tretin',)),
+    (('štvrtin', 'stvrtin'), ('štvrtin', 'stvrtin')),
+    (('gól', 'gol', 'btts', 'oba tímy', 'oba timy'), ('góly', 'goly', 'gól', 'gol')),
+    (('bod',), ('body', 'počet bodov', 'pocet bodov')),
+    (('roh',), ('rohy',)),
+    (('kart',), ('karty',)),
+)
+_TAB_FALLBACK_KEYWORDS = ('všetky', 'všetko', 'vsetky', 'vsetko')
+_TIM_LINE_RE = re.compile(
+    r'^t[ií]m\s+([12])(?:\s*\(\s*([+-]?[0-9]+(?:[.,][0-9]+)?)\s*\)|\s+([+-]?[0-9]+(?:[.,][0-9]+)?))$',
+    re.IGNORECASE,
+)
+
+
+def _expand_decimal_variants(labels):
+    expanded = set()
+    for lbl in labels:
+        expanded.add(lbl)
+        expanded.add(re.sub(r'(?<=[0-9])\.(?=[0-9])', ',', lbl))
+        expanded.add(re.sub(r'(?<=[0-9]),(?=[0-9])', '.', lbl))
+    return expanded
+
+
+def _build_allowed_labels(selection, event_name):
+    sel_norm = _norm_ci(selection)
+    labels = {sel_norm}
+    teams = re.sub(r'[–—]', '-', event_name or '').split(' - ')
+    if len(teams) == 2:
+        home_norm = _norm_ci(teams[0])
+        away_norm = _norm_ci(teams[1])
+        if selection in ('1', '2', 'X', '0'):
+            labels.add(_norm_ci({'1': teams[0].strip(), '2': teams[1].strip(), 'X': 'Remíza', '0': 'Remíza'}[selection]))
+        if home_norm and away_norm:
+            team_map = {'1': home_norm, '2': away_norm}
+            tim_match = _TIM_LINE_RE.fullmatch(sel_norm)
+            if tim_match:
+                idx = tim_match.group(1)
+                line = tim_match.group(2) or tim_match.group(3)
+                for base in (f'tím {idx}', team_map[idx]):
+                    labels.add(f'{base} ({line})')
+                    labels.add(f'{base} {line}')
+            else:
+                for idx, team_norm in team_map.items():
+                    pat = rf'^{re.escape(team_norm)}(?:\s*\(\s*([+-]?[0-9]+(?:[.,][0-9]+)?)\s*\)|\s+([+-]?[0-9]+(?:[.,][0-9]+)?))$'
+                    team_match = re.fullmatch(pat, sel_norm)
+                    if team_match:
+                        line = team_match.group(1) or team_match.group(2)
+                        for base in (f'tím {idx}', team_norm):
+                            labels.add(f'{base} ({line})')
+                            labels.add(f'{base} {line}')
+                        break
+    return _expand_decimal_variants(labels)
+
+
+def _tab_is_safe(tab):
+    if _is_unsafe_control(tab):
+        return False
+    tab_text = _norm_ci(tab.inner_text())
+    aria = _norm_ci(tab.get_attribute('aria-label'))
+    if not tab_text:
+        return False
+    if _UNSAFE_TAB_KW_RE.search(tab_text) or _SUBMIT_TRAP_LABEL_RE.fullmatch(tab_text):
+        return False
+    if aria and (_UNSAFE_TAB_KW_RE.search(aria) or _SUBMIT_TRAP_LABEL_RE.fullmatch(aria)):
+        return False
+    return True
+
+
+def _tab_has_selected_class(tab):
+    return 'selected' in (tab.get_attribute('class') or '').split()
+
+
+def _tab_rank(market_norm, tab_text, dom_index):
+    if tab_text == market_norm or (len(tab_text) >= 2 and tab_text in market_norm):
+        return (0, 0, dom_index)
+    for m_kws, t_kws in _TAB_KEYWORD_RULES:
+        if any(k in market_norm for k in m_kws) and any(k in tab_text for k in t_kws):
+            return (1, 0, dom_index)
+    if any(k in tab_text for k in _TAB_FALLBACK_KEYWORDS):
+        return (1, 1, dom_index)
+    return (2, 0, dom_index)
+
+
 class _TiposPreparation(BaseBrowserExecutionAdapter):
     BOOKMAKER = 'Tipos'
     _event_pattern = _EVENT
+    _ALLOW_TAB_SWITCH = True
 
     def _wrapper(self):
         # Same affirmative OTB-off requirement as tools/prefill.js, even when logged in.
@@ -177,18 +272,26 @@ class _TiposPreparation(BaseBrowserExecutionAdapter):
             return False, 'unsafe_ticket_wrapper'
         return super()._is_betslip_clean_empty()
 
-    def _find_selection_candidates(self, *, market, selection, market_id, selection_id, event_name):
-        title = _text(self.driver, '.event-detail-title')
-        if (not self._on_event() or self._cookie_visible() or not event_name or not market or not selection
-                or not all(re.fullmatch('[0-9]+', x or '') for x in (market_id, selection_id))
-                or _norm_dash(title) != _norm_dash(event_name)):
-            return None, []
-        if not self._rates_loaded() or not self._is_betslip_clean_empty()[0]:
-            return None, []
-        teams = re.sub(r'[–—]', '-', event_name).split(' - ')
-        allowed_labels = {_norm_ci(selection)}
-        if len(teams) == 2 and selection in ('1', '2', 'X', '0'):
-            allowed_labels.add(_norm_ci({'1': teams[0].strip(), '2': teams[1].strip(), 'X': 'Remíza', '0': 'Remíza'}[selection]))
+    def _query_group_tabs(self):
+        return self.driver.query_all(_TAB_CONTAINER_SEL) or self.driver.query_all(_TAB_FALLBACK_SEL)
+
+    def _find_group_tab(self, tab_id, tab_text):
+        matches = []
+        for tab in self._query_group_tabs():
+            if _norm_ci(tab.inner_text()) != tab_text:
+                continue
+            if tab_id is not None and tab.get_attribute('data-id') != tab_id:
+                continue
+            matches.append(tab)
+        return matches[0] if len(matches) == 1 else None
+
+    def _tab_is_selected(self, tab_id, tab_text):
+        tab = self._find_group_tab(tab_id, tab_text)
+        return bool(tab is not None and _tab_has_selected_class(tab))
+
+    def _scan_visible_rates(self, *, market, selection, market_id, selection_id, title, allowed_labels):
+        self._scan_rejected = False
+        self._target = None
         key_pattern = rf'{self._event_id}-0-[0-9]+(?:d{market_id})?-{market_id}_{selection_id}'
         key_re = re.compile(key_pattern)
         candidates = []
@@ -244,11 +347,112 @@ class _TiposPreparation(BaseBrowserExecutionAdapter):
                     or not label_text or _norm_ci(label_text) not in allowed_labels
                     or (odd_name is not None and _norm_ci(odd_name) != _norm_ci(label_text))
                     or not self._read_candidate_odds(el)):
-                return None, []
+                self._scan_rejected = True
+                self._target = None
+                return []
             candidates.append(el)
             matched_targets.append((key, title, market, label_text, selection, selection_id))
         self._target = matched_targets[0] if len(candidates) == 1 else None
-        return _RATE, candidates
+        return candidates
+
+    def _find_selection_candidates(self, *, market, selection, market_id, selection_id, event_name):
+        self._target = None
+        title = _text(self.driver, '.event-detail-title')
+        if (not self._on_event() or self._cookie_visible() or not event_name or not market or not selection
+                or not all(re.fullmatch('[0-9]+', x or '') for x in (market_id, selection_id))
+                or _norm_dash(title) != _norm_dash(event_name)):
+            return None, []
+        if not self._rates_loaded() or not self._is_betslip_clean_empty()[0]:
+            return None, []
+        allowed_labels = _build_allowed_labels(selection, event_name)
+        candidates = self._scan_visible_rates(
+            market=market,
+            selection=selection,
+            market_id=market_id,
+            selection_id=selection_id,
+            title=title,
+            allowed_labels=allowed_labels,
+        )
+        if self._scan_rejected:
+            self._target = None
+            return None, []
+        if candidates:
+            return _RATE, candidates
+        if not self._ALLOW_TAB_SWITCH:
+            self._target = None
+            return _RATE, []
+
+        market_norm = _norm_ci(market)
+        ranked = []
+        for idx, tab in enumerate(self._query_group_tabs()):
+            if not tab.is_visible() or _tab_has_selected_class(tab) or not _tab_is_safe(tab):
+                continue
+            tab_text = _norm_ci(tab.inner_text())
+            ranked.append((_tab_rank(market_norm, tab_text, idx), tab.get_attribute('data-id'), tab_text))
+        ranked.sort(key=lambda item: item[0])
+
+        switches = 0
+        for _rank, tab_id, tab_text in ranked:
+            if switches >= _MAX_GROUP_TABS:
+                break
+            if not self._on_event() or self._cookie_visible() or not self._is_betslip_clean_empty()[0]:
+                self._target = None
+                return None, []
+            tab = self._find_group_tab(tab_id, tab_text)
+            if tab is None or not tab.is_visible() or _tab_has_selected_class(tab) or not _tab_is_safe(tab):
+                continue
+            try:
+                xy, err = self._prepare_click_target(tab)
+            except BrowserDriverError:
+                dispose = getattr(tab, 'dispose_hit_proof', None)
+                if callable(dispose):
+                    dispose()
+                continue
+            if err is not None or xy is None:
+                dispose = getattr(tab, 'dispose_hit_proof', None)
+                if callable(dispose):
+                    dispose()
+                continue
+            switches += 1
+            try:
+                tab.click()
+            except BrowserDriverError:
+                dispose = getattr(tab, 'dispose_hit_proof', None)
+                if callable(dispose):
+                    dispose()
+                continue
+            switched = False
+            for _ in range(15):
+                if self._tab_is_selected(tab_id, tab_text) and self._rates_loaded():
+                    self._driver.wait_ms(100)
+                    switched = True
+                    break
+                self._driver.wait_ms(100)
+            if not switched:
+                continue
+            if not self._on_event() or self._cookie_visible() or not self._is_betslip_clean_empty()[0]:
+                self._target = None
+                return None, []
+            cur_title = _text(self.driver, '.event-detail-title')
+            if _norm_dash(cur_title) != _norm_dash(event_name):
+                self._target = None
+                return None, []
+            candidates = self._scan_visible_rates(
+                market=market,
+                selection=selection,
+                market_id=market_id,
+                selection_id=selection_id,
+                title=cur_title,
+                allowed_labels=allowed_labels,
+            )
+            if self._scan_rejected:
+                self._target = None
+                return None, []
+            if candidates:
+                return _RATE, candidates
+
+        self._target = None
+        return _RATE, []
 
     def _read_candidate_odds(self, el):
         _label_text, odds_text = _rate_parts(el)
@@ -366,6 +570,9 @@ class TiposDryRunAdapter(_TiposPreparation):
 
 
 class TiposAdapter(_TiposPreparation):
+    # Offline mock-only Playwright adapter: mock_bookmakers.py uses active-tab and tests_tipos asserts zero clicks on unknown IDs.
+    _ALLOW_TAB_SWITCH = False
+
     def __init__(self, page_or_driver, **kwargs):
         super().__init__(page_or_driver, bookmaker=self.BOOKMAKER, selectors=TIPOS_ACTIVE_SELECTORS, **kwargs)
         if not isinstance(self.driver, PlaywrightPageDriver):
