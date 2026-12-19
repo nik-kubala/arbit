@@ -416,6 +416,7 @@ class TiposAdapter(Adapter):
         self._errors: dict[str, str | None] = {"prematch": None, "live": None, "hub": None}
         self._pass_errors: dict[str, str] = {}   # športy, ktoré zlyhali v poslednom DOKONČENOM prechode (health)
         self._pass_failed: dict[str, str] = {}   # zlyhania prebiehajúceho prechodu; do `_pass_errors` pri dokončení
+        self._sport_retry_at: dict[str, float] = {}
         self._pass_all_failed = False            # posledný dokončený prechod nestiahol ani jeden šport
         self._pass_received = False
         self._blocked: str | None = None
@@ -544,11 +545,16 @@ class TiposAdapter(Adapter):
             now = self.clock()
             next_full = self._last_full_started + self.cycle_sec
             next_step = next_full
-            # Bez rýchlej vrstvy obsluhuje skorší termín C3 celý katalóg, nie opakovanie chybnej stránky.
-            if (not self.fast_cycle_sec and self._last_capacity and not self._errors["prematch"]
-                    and not self._repair_error and not self._pass_errors
-                    and not any(d[2] for d in self._declared.values())):
-                next_step = min(next_full, started + self._last_capacity["shortest_target_sec"])
+            # Chybný šport si ponechá pôvodnú lehotu. Výpadok celej vetvy alebo pauza platí pre všetky.
+            if not self.fast_cycle_sec and not self._errors["prematch"]:
+                self._sport_retry_at = {
+                    s: self._sport_retry_at[s] if self._sport_retry_at.get(s, 0) > started else next_full
+                    for s in self._pass_errors
+                }
+                if (self._last_capacity and not self._repair_error and not self._pass_all_failed
+                        and not any(d[2] for s, d in self._declared.items() if s not in self._pass_errors)):
+                    next_step = min(next_full, started + self._last_capacity["shortest_target_sec"],
+                                    *self._sport_retry_at.values())
             if self.fast_cycle_sec > 0.0 and self._passes > 0 and self._fast_since_full < self._max_fast_per_full:
                 next_step = min(next_full, max(self._last_fast_started, self._last_full_started) + self.fast_cycle_sec)
             wait = next_step - now
@@ -719,10 +725,12 @@ class TiposAdapter(Adapter):
             sports[str(sid)] = sname
         with self._lock:
             self._sports = sports
-            self._pass_failed = {}               # `_pass_errors` platí, kým tento prechod nedobehne (žiadne čistenie)
+            self._pass_failed = {s: reason for s, reason in self._pass_errors.items()
+                                 if s in sports and self._sport_retry_at.get(s, 0) > started}
             self._pass_received = False
             self._repair_error = None
-        for sport in sports:                     # typy trhov všetkých športov skôr, než sa stiahne prvý
+        ready = [s for s in sports if s not in self._pass_failed]
+        for sport in ready:                      # typy trhov všetkých športov skôr, než sa stiahne prvý
             if sport not in self._probed and not self._stop.is_set():
                 try:
                     data, _at, _req_at = self._call_events(sport, None, 1, 0, endpoint="events")
@@ -731,7 +739,7 @@ class TiposAdapter(Adapter):
                     continue
                 self._games |= api.game_ids(data) | set(mapping.classified_game_ids(sport))
                 self._probed.add(sport)
-        self._run_sports(self._ordered_sports(sports), self._sport)
+        self._run_sports(self._ordered_sports(ready), self._sport)
         if (not self._pass_failed and not self._stop.is_set() and not self._blocked
                 and all(s in self._declared and not self._declared[s][2] for s in sports)):
             self._repair_short(sports)

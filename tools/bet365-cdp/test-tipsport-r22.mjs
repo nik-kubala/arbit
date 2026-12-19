@@ -316,6 +316,32 @@ function makeWorld(handler, extra = {}) {
   assert.equal(colIdle.refreshPressure, false, 'bez splatných ani odložených detailov je refreshPressure=false');
 }
 
+// Jedna slabá v2 stopa je meraná, ale nestačí na prednosť pred detailom.
+// Nesmie zablokovať všetky vysokovýnosné pohľady za ňou.
+{
+  const t0 = 1_800_200_000;
+  const w = makeWorld(path => path === VIEW_PATH
+    ? {offerSuperSports: [{id: {superSportId: 16}, tabs: [{matchView: 'GOAL_SCORERS', offerCompetitionAnnuals: []}]}]}
+    : detailOk(101), {
+    startAt: t0, d: {networkPaced: true},
+    plan: {at: t0, scheduling: {tipsport: {rows: {}, views: {WEAK: [0, 0, 1]}}}},
+  });
+  const col = new TipsportCollector(w.d);
+  col.discovery.complete = true; col.discovery.finishedAt = t0;
+  col.matches.observe('101', {sportId: 16, start: t0 + 2400, countTables: 20}, t0);
+  for (const [view, cells] of [['WEAK', 120], ['GOAL_SCORERS', 11773]]) {
+    col.views.declare(view, [16], t0 - 900);
+    col.views.finish(view, 'ok', t0 - 684, {rows: 100, cells, openCells: cells});
+  }
+  await col.step();
+  assert.equal(w.calls[0].path, VIEW_PATH);
+  assert.equal(w.calls[0].body.matchViewFilters[0].matchView, 'GOAL_SCORERS');
+  assert.equal(col.state().telemetry.scheduling.blocked_head_skips, 1);
+  w.t += 1; w.plan.at = w.t;
+  await col.step();
+  assert.equal(w.calls[1].path.split('?')[0], '/rest/offer/v3/matches/101');
+}
+
 // --- 4. Root Cause C3: high-yield unclassified views capped <=12% budget; low-yield junk probes rate-limited <=1/60s ---
 {
   const t0 = 1_800_200_000;

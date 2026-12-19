@@ -804,22 +804,29 @@ export class TipsportCollector {
       const freshCover = vj => vj.verify.some(fid => wantView.has(fid)
         && (vj.known.get(String(fid))?.at || 0) >= (verifyTargets.get(fid)?.registeredAt || 0));
       const viewForVerify = covering.find(freshCover) || covering[0];
-      const viewDue = work.viewJobs.find(vj => !this.busy.has('view:' + vj.view));
+      // Slabá meraná stopa môže byť prvá v poradí, ale nemá prednosť pred detailom.
+      // Posudzuj celý rad, inak nikdy neprídu na rad ani veľké splatné pohľady za ňou.
+      let firstView, priorityView;
+      for (const job of work.viewJobs) {
+        if (this.busy.has('view:' + job.view)) continue;
+        firstView ??= job;
+        if (job.verify.length || job.unprobed || job.v3due > 0 || job.measured >= 5
+            || job.highYieldBulk || (job.junkProbeDue && now - this.lastJunkProbeAt >= 60)) {
+          priorityView = job;
+          break;
+        }
+      }
       const detailPick = pickDetail(
         work.detailJobs.filter(j => !this.busy.has('detail:' + j.id) && this.detailBackoffOk(j.id, now)
           && !(this.matches.get(j.id) || {}).absent && !this.notFoundAt.has(j.id) && !busyCover.has(j.id)),
         this.detailHistory, work.shares);
       const discoveryDue = !!(this.discovery.pass || work.discoverJob) && !this.busy.has('discovery');
       const verifyDetailDue = verifyDue.filter(x => !busyCover.has(x.fid));
-      const junkProbeReady = !!(viewDue && viewDue.junkProbeDue && (now - this.lastJunkProbeAt >= 60));
-      const viewPriority = !!(viewDue && (
-        viewDue.verify.length > 0 || viewDue.unprobed || viewDue.v3due > 0 || viewDue.measured >= 5
-        || viewDue.highYieldBulk || junkProbeReady
-      ));
+      const viewDue = detailPick && priorityView ? priorityView : firstView;
 
       const lane = pickLane({
         verify: verifyDetailDue.length > 0, discovery: discoveryDue,
-        view: !!viewDue, viewPriority, detail: !!detailPick || !!viewForVerify,
+        view: !!viewDue, viewPriority: !!priorityView, detail: !!detailPick || !!viewForVerify,
       }, this.laneHistory, this.cfgPlan);
       this.laneHistory.push(lane);
       if (this.laneHistory.length > 40) this.laneHistory.shift();
@@ -834,6 +841,7 @@ export class TipsportCollector {
       }
       if ((lane === 'verify' || lane === 'view') && viewForVerify) { markVerifyView(); return await execView(viewForVerify); }
       if (lane === 'view' && viewDue) {
+        if (viewDue !== firstView) this.blockedHeadSkips = (this.blockedHeadSkips || 0) + 1;
         // Vek pridáva skóre najviac 1, preto trvalý dopyt dokáže úplne vytlačiť staršie pohľady.
         if (viewDue.verify.length || viewDue.unprobed || viewDue.measured || viewDue.highYieldBulk) return await execView(viewDue);
         this.viewRepeats++;
@@ -966,6 +974,7 @@ export class TipsportCollector {
             rows++; ek += num(r[0]) || 0; dk += num(r[1]) || 0; dd += num(r[4]) || 0;
           }
           return {present: true, age: ago(pl.at), rows, eligible_keys: ek, due_keys: dk, detail_only_due: dd,
+            blocked_head_skips: this.blockedHeadSkips || 0,
             views_measured: sch.views && typeof sch.views === 'object' ? Object.keys(sch.views).length : 0};
         })(),
         workload,

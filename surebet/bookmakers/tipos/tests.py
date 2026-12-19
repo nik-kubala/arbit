@@ -2651,6 +2651,44 @@ def test_full_scheduler_priority_deadline():
     assert not cap["overlap_available"] and cap["overlap_age_sec"] > 300 and not cap["overlap_matches"]
 
 
+def test_failed_sport_waits_without_delaying_other_sports():
+    clock = Clock(CAPTURE_AT)
+    client = FakeClient(("31", "41"), clock, live=None)
+    ad = adapter_for(client, clock, cycle_sec=180, fast_cycle_sec=0, live_sec=0)
+    ad.cycle()
+    failed, healthy = (str(client.rows[s][0][1]["Id"]) for s in ("31", "41"))
+    ad._boosted.add(healthy)
+    original = client.events
+    attempts = []
+
+    def interrupted(sport, games, top, skip):
+        if sport == "31" and not skip:
+            attempts.append(clock.t)
+            if len(attempts) == 1:
+                raise api.ApiError("events: chýba snímka zápasov")
+        return original(sport, games, top, skip)
+
+    client.events = interrupted
+    clock.t += 60
+    start = clock.t
+
+    def wait(delay):
+        assert ad._prematch_state[healthy].fixture.confirmed_at == clock.t
+        if clock.t == start + 180:
+            assert ad._prematch_coverage().complete
+            assert ad._prematch_state[failed].fixture.confirmed_at == clock.t
+            return True
+        assert delay == 60 and clock.t < start + 180
+        assert not ad._prematch_coverage().complete and "31" in ad._pass_errors
+        assert ad._prematch_state[failed].fixture.confirmed_at == CAPTURE_AT
+        clock.t += delay
+        return False
+
+    with patch.object(ad._stop, "wait", side_effect=wait):
+        ad._prematch_loop()
+    assert attempts == [start, start + 180]
+
+
 def test_native_rate_demand_and_split():
     """PREMATCH reaguje aj na zmeškaný prioritný cieľ, LIVE len na vlastný interval."""
     clock = Clock(CAPTURE_AT)
