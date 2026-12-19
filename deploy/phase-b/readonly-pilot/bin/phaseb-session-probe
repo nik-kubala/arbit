@@ -984,6 +984,7 @@ def _inspect_live_page_session(page: Any, bookmaker: str, nav_meta: dict[str, An
         gate_blocked: bool,
         gate_kind: str,
         gate_reason: str,
+        gate_rule: str | None = None,
         guest_markers: list[str] | None = None,
         auth_markers: list[str] | None = None,
         has_login_input: bool = False,
@@ -1011,6 +1012,7 @@ def _inspect_live_page_session(page: Any, bookmaker: str, nav_meta: dict[str, An
                 "blocked": bool(gate_blocked),
                 "kind": gate_kind,
                 "reason": gate_reason,
+                **({"rule": gate_rule} if gate_rule else {}),
                 "signals": {
                     "has_login_input": bool(has_login_input),
                     "has_dormant_password_input": bool(has_dormant_pw),
@@ -1131,7 +1133,7 @@ def _inspect_session_dom(page: Any, bookmaker: str, final_url: str, redirect_cha
                 gate_kind="captcha",
                 gate_reason=f"captcha_selector:{sel}",
             )
-    for sel in TWOFA_SELECTORS:
+    for index, sel in enumerate(TWOFA_SELECTORS):
         if _any_visible(page, sel):
             return _make_report(
                 logged_in=False,
@@ -1140,9 +1142,18 @@ def _inspect_session_dom(page: Any, bookmaker: str, final_url: str, redirect_cha
                 gate_blocked=True,
                 gate_kind="challenge_2fa",
                 gate_reason=f"2fa_selector:{sel}",
+                gate_rule=f"{host}:selector:{index}" if bookmaker == "Tipos" else None,
             )
-    for marker in TWOFA_TEXT_MARKERS:
+    for index, marker in enumerate(TWOFA_TEXT_MARKERS):
         if marker in combined_low:
+            # Only a single standalone security settings link, never a title, input or second prompt.
+            if (bookmaker == "Tipos" and index in (0, 1, 4) and marker not in title_low
+                    and body_text_sample.count(marker) == 1 and len(body_text_sample) < 4000):
+                links = page.locator('nav a[href], [role="navigation"] a[href]')
+                if any(links.nth(i).is_visible() and links.nth(i).inner_text().strip().lower() == marker
+                       for i in range(links.count())):
+                    continue
+            location = "title" if marker in title_low else "body"
             return _make_report(
                 logged_in=False,
                 status="needs_attention",
@@ -1150,6 +1161,7 @@ def _inspect_session_dom(page: Any, bookmaker: str, final_url: str, redirect_cha
                 gate_blocked=True,
                 gate_kind="challenge_2fa",
                 gate_reason=f"2fa_text:{marker}",
+                gate_rule=f"{host}:{location}:{index}" if bookmaker == "Tipos" else None,
             )
     for marker in MAINTENANCE_TEXT_MARKERS:
         if marker in title_low or (marker in body_text_sample and len(body_text_sample) < 1200):

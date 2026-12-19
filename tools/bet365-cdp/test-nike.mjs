@@ -140,6 +140,19 @@ const page = (n, more, order) => ({hasMoreBets: more, maxBoxOrder: order, extra:
   assert.equal(lane, 'fair');
 }
 
+{
+  const w = world(() => null, {cfg: {freshness_mode: 'unified_300s'}});
+  const c = new NikeCollector(w.d);
+  c.turn = 2;
+  w.plan.detail = {nike: [
+    ['rich', 0, 1, w.t + 7200, 0, w.t - 110, 0, 0, 64],
+    ['thin', 0, 1, w.t + 7200, 0, w.t - 119, 0, 0, 1],
+  ]};
+  assert.equal(c.nextPriority(c.rows(), w.t)[0].id, 'thin', 'tesne pred lehotou rozhoduje termín, nie počet kľúčov');
+  c.pending.set('thin', Promise.resolve());
+  assert.equal(c.nextPriority(c.rows(), w.t)[0].id, 'rich');
+}
+
 // orezanie: len sledované trhy a polia
 let t = trimNike(page(2, true, 7));
 assert.deepEqual(t.markets, [{marketId: 1, name: 'Zápas'}]); assert.equal(t.bets.length, 1); assert.ok(!('junk' in t.bets[0]) && !('junk' in t.sportEvents[0]) && !('extra' in t));

@@ -1744,7 +1744,7 @@ class ActiveCdpPageDriver:
         redirect_chain: list[dict[str, Any]] = []
         loaded = False
         while time.monotonic() < deadline and not err_text:
-            for ev in self._client.pump_events(duration=0.1):
+            for ev in self._client.pump_events(duration=0.025):
                 if ev.get("sessionId") and ev.get("sessionId") != self._session_id:
                     continue
                 m = ev.get("method")
@@ -1810,7 +1810,7 @@ class ActiveCdpPageDriver:
         ]
 
     def screenshot(self, *, full_page: bool = False) -> bytes:
-        params: dict[str, Any] = {"format": "png"}
+        params: dict[str, Any] = {"format": "png", "optimizeForSpeed": True}
         if full_page:
             params["captureBeyondViewport"] = True
         res = self._send("Page.captureScreenshot", params)

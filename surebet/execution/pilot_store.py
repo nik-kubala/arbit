@@ -32,6 +32,7 @@ from .pilot_contracts import (
     CRITICAL_HALT_ANOMALIES,
     PILOT_ACTIVE_HOURS_SKIP_REASON,
     PILOT_BOOKMAKERS,
+    PILOT_DRY_PAIRS,
     PILOT_DEFAULT_KEEPALIVE_INTERVAL_SEC,
     PILOT_HARD_DAILY_LIMIT,
     PILOT_HARD_MAX_STAKE_EUR,
@@ -185,8 +186,11 @@ _PILOT_DDL: tuple[str, ...] = (
         match_name TEXT NOT NULL,
         sport TEXT NOT NULL,
         market TEXT NOT NULL,
-        leg1_bookmaker TEXT NOT NULL CHECK (leg1_bookmaker = 'FortunaSK'),
-        leg2_bookmaker TEXT NOT NULL CHECK (leg2_bookmaker = 'NikeSK'),
+        leg1_bookmaker TEXT NOT NULL,
+        leg2_bookmaker TEXT NOT NULL CHECK (
+            (leg1_bookmaker = 'FortunaSK' AND leg2_bookmaker = 'NikeSK') OR
+            (mode = 'DRY_RUN' AND leg1_bookmaker IN ('FortunaSK', 'NikeSK') AND leg2_bookmaker = 'Tipos')
+        ),
         leg1_ticket_id TEXT,
         leg2_ticket_id TEXT,
         leg1_bt_op_id TEXT,
@@ -353,6 +357,16 @@ class PilotStore:
             now = self._now()
             self._conn.execute("BEGIN IMMEDIATE")
             try:
+                # Rebuild only the original pair-locked schema inside this transaction.
+                prior = self._conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name='pilot_attempts'"
+                ).fetchone()
+                if prior and "CHECK (leg2_bookmaker = 'NikeSK')" in prior[0]:
+                    ddl = next(s for s in _PILOT_DDL if s.startswith("CREATE TABLE IF NOT EXISTS pilot_attempts "))
+                    self._conn.execute(ddl.replace("IF NOT EXISTS pilot_attempts", "pilot_attempts_new"))
+                    self._conn.execute("INSERT INTO pilot_attempts_new SELECT * FROM pilot_attempts")
+                    self._conn.execute("DROP TABLE pilot_attempts")
+                    self._conn.execute("ALTER TABLE pilot_attempts_new RENAME TO pilot_attempts")
                 for stmt in _PILOT_DDL:
                     self._conn.execute(stmt)
 
@@ -810,6 +824,7 @@ class PilotStore:
                 "halted_at": cfg.halted_at,
                 "halted_attempt_id": cfg.halted_attempt_id,
                 "active_attempt_id": cfg.active_attempt_id,
+                "dry_run_pairs": [list(pair) for pair in PILOT_DRY_PAIRS],
                 "allowed_pair": [PILOT_LEG1_BOOKMAKER, PILOT_LEG2_BOOKMAKER],
                 "leg_order": [PILOT_LEG1_BOOKMAKER, PILOT_LEG2_BOOKMAKER],
                 "timezone": PILOT_TIMEZONE,
@@ -1629,9 +1644,8 @@ class PilotStore:
         """Record a clean non-halting keep-alive skip (CPU PSI / MemAvailable / busy lock).
 
         NEVER overwrites ``logged_in``, ``last_checked_at``, ``balance_minor``, or ``halted``.
-        Pair-only: automation/keepalive never widens beyond FortunaSK/NikeSK.
         """
-        bm = validate_pilot_bookmaker(bookmaker)
+        bm = "Tipos" if bookmaker == "Tipos" else validate_pilot_bookmaker(bookmaker)
         st_clean = str(status or "deferred_busy").strip().lower()
         if st_clean not in ("deferred_cpu_psi", "deferred_busy", "error"):
             st_clean = "deferred_busy"
@@ -1664,9 +1678,9 @@ class PilotStore:
     ) -> tuple[SessionHealthResult, bool]:
         """Atomically latch durable cooldown + ``manual_vnc_required`` + HALT if live pilot armed.
 
-        Pair-only: relogin automation never widens beyond FortunaSK/NikeSK.
+        Tipos can latch manual attention on a read-only check, never an attempted relogin.
         """
-        bm = validate_pilot_bookmaker(bookmaker)
+        bm = "Tipos" if bookmaker == "Tipos" and not auto_relogin_attempted else validate_pilot_bookmaker(bookmaker)
         clean_reason = sanitize_pilot_text(str(reason or "login_failed").strip())[:256] or "login_failed"
         eff_cd_sec = max(PILOT_RELOGIN_COOLDOWN_SEC, int(cooldown_sec))
         with self._lock:
@@ -1756,8 +1770,11 @@ class PilotStore:
         audit_dir: str | None = None,
         require_mode_armed: bool = False,
         enforce_active_hours: bool = False,
+        pair: tuple[str, str] = PILOT_BOOKMAKERS,
     ) -> None:
         """Atomically acquire single-attempt lock and enforce DST-safe 3/day cap for LIVE mode."""
+        if pair not in PILOT_DRY_PAIRS or (pair != PILOT_BOOKMAKERS and mode != "DRY_RUN"):
+            raise PilotValidationError("invalid_pair", "Unsupported pilot pair for this mode")
         if mode not in ("LIVE", "DRY_RUN"):
             raise PilotValidationError("invalid_field", f"Invalid attempt mode: {mode!r}")
         ts = require_finite_ts(started_at, "started_at")
@@ -1770,6 +1787,15 @@ class PilotStore:
                 if cfg.halted:
                     raise PilotConflictError("pilot_halted", "Pilot is halted", reasons=["halted"])
                 self._require_idle_tx(cfg)
+                if "Tipos" in pair:
+                    if not cfg.dry_run or cfg.live_enabled or is_pilot_env_live_allowed(self._env):
+                        raise PilotConflictError("pilot_not_dry_run", "Tipos requires dry-only mode")
+                    for bk in pair:
+                        session = self._read_session_tx(bk)
+                        if (not session.logged_in or session.status != PilotSessionStatus.LOGGED_IN
+                                or session.needs_attention or session.checked_at is None
+                                or not -60 <= ts - session.checked_at <= self.max_session_age_sec):
+                            raise PilotConflictError("session_not_logged_in", f"Unconfirmed session: {bk}")
                 if enforce_active_hours and cfg.active_hours_enabled:
                     ah = self._active_hours_state_tx(cfg, ts)
                     if not ah["in_window"]:
@@ -1808,8 +1834,7 @@ class PilotStore:
                         sanitize_pilot_text(match_name),
                         sanitize_pilot_text(sport),
                         sanitize_pilot_text(market),
-                        PILOT_LEG1_BOOKMAKER,
-                        PILOT_LEG2_BOOKMAKER,
+                        *pair,
                         int(bool(unverified_pilot_override)),
                         1 if mode == "LIVE" else 0,
                         audit_dir,

@@ -472,13 +472,23 @@ export function planNext({
   }
 
   const due = [];
+  let repair = null;
   for (const m of matches.all()) {
     if (m.srl || m.absent || (notFoundIds && notFoundIds.has(m.id))) continue;
     const start = num(m.start);
     const startIn = start !== null ? start - now : Infinity;
     if (start !== null && startIn < -300) continue;
     if ((m.detailBackoffUntil || 0) > now) continue;
-    if (workingSet !== null && !workingSet.has(m.id)) continue;
+    if (workingSet !== null && !workingSet.has(m.id)) {
+      const stale = schedRaw?.native_due?.[m.id];
+      // Ani starý plán nesmie po prijatí detailu vynútiť ďalšie čítanie toho istého zápasu.
+      if (startIn <= 0 || !Array.isArray(stale) || !Number.isFinite(stale[0])
+          || !Number.isFinite(stale[1]) || stale[1] <= 0 || now - (m.detailAt || 0) < wsRefreshSec) continue;
+      const weight = (planEpoch - stale[0]) * Math.sqrt(stale[1]);
+      if (weight > (repair?.weight ?? 0)) repair = {id: m.id, nativeRepair: true, weight, cls: 0,
+        tier: tierOf(m.id), never: !m.detailAt && !gatewayRead(m.id), far: isFar(startIn), startIn};
+      continue;
+    }
     const tier = tierOf(m.id);
     const isHot = hot.has(m.id);
     const row = rowOf(m.id);
@@ -543,6 +553,7 @@ export function planNext({
     (a.cls >= 1 ? compareActiveDetail(a, b) : ((a.lead === null ? Infinity : a.lead) - (b.lead === null ? Infinity : b.lead))) ||
     (b.score - a.score) || (a.start - b.start) || (a.id < b.id ? -1 : 1));
 
+  if (repair) due.push(repair);
   return {discoverJob, viewJobs: candidates, detailJobs: due, detailBudget,
     verifyFixtureIds, shares: {neverShare, bgShare, farShare}, tierOf, hot, wanted, snapshot: snap};
 }
@@ -602,6 +613,11 @@ export function pickDetail(detailJobs, history, {neverShare, bgShare, farShare},
   const recent = history.slice(-window);
   const ratio = pred => recent.length ? recent.filter(pred).length / recent.length : 0;
   const isNever = j => j.never, isBackground = j => j.tier === 'unmatched' && !j.cls, isFar = j => j.far;
+  const repair = detailJobs.at(-1).nativeRepair ? detailJobs.at(-1) : null;
+  if (repair) {
+    if (detailJobs.length === 1) return repair;
+    detailJobs = detailJobs.slice(0, -1);
+  }
   const near = detailJobs.filter(j => !j.far);
   const far = detailJobs.filter(j => j.far);
   // Overený prekryv (cls >= 2) má absolútnu prednosť pred rezervami (never/bg/far).
@@ -613,6 +629,8 @@ export function pickDetail(detailJobs, history, {neverShare, bgShare, farShare},
     if (!urgent || compareActiveDetail(j, urgent) < 0) urgent = j;
   }
   if (urgent?.never) return urgent;
+  // Jedna oprava mimo stáleho výberu za päť detailov; voľný slot využije aj skôr.
+  if (repair && !urgent && !recent.slice(-4).some(j => j.nativeRepair)) return repair;
   // Pri veľkom rade známych neprečítaných zápasov dočasne presuň časť opakovaní na prvé čítanie,
   // ale stropuj na 0,50 (nie 0,80) a iba pri absencii naliehavej expirácie – 0 overeného prekryvu
   // tak nikdy nezabije čerstvosť detail-only trhov.

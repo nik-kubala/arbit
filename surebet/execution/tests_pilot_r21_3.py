@@ -662,6 +662,8 @@ class TestPilotR213Integration(unittest.TestCase):
 
         opp["legs"][0]["bookmaker"] = "Tipos"
         self.assertIsNone(arb_opp_to_pilot_opportunity(opp, now_ts=now))
+        opp["legs"][0].update(fixture="555", hud_event_url="https://tipkurz.etipos.sk/zapas/556")
+        self.assertIsNone(arb_opp_to_pilot_opportunity(opp, now_ts=now))
         self.assertEqual(classify_skip_reason(["identity_unverified"])[0], "diagnostic_identity")
         self.assertEqual(classify_skip_reason(["settlement_incompatible"])[0], "incompatible_settlement")
         self.assertEqual(classify_skip_reason(["no_profitable_whole_euro_allocation"])[0], "below_min_profit")

@@ -561,6 +561,10 @@ export class NikeCollector {
     if (Number.isFinite(row.eligibleKeys)) return row.eligibleKeys > 0;
     return row.keys > 0;
   }
+  deadlineAge(row, now, goal) {
+    return this.eligibleForCalc(row) && row.start !== null && row.start - now <= 21600
+      ? Math.min(this.candidateTtlSec, Math.max(goal * 2, 90)) : this.candidateTtlSec;
+  }
   goalSec(row, now, overlap) {
     const horizon = (row.start ?? Infinity) - now;
     // Základ cadence: horizont platí pre štrukturálne použiteľné zápasy (bez ohľadu na overené
@@ -599,7 +603,7 @@ export class NikeCollector {
     return elapsed >= goal || (row.keys > 0 && this.keysTrusted(row, now)) || this.spareDue(row, now, overlap, elapsed);
   }
   nextPriority(rows, now, tried, {dryRun = false} = {}) {
-    let first, fair, useful, usefulBg, spare, score = 0, scoreBg = 0;
+    let first, fair, useful, usefulBg, spare, deadline, slack = Infinity, score = 0, scoreBg = 0;
     const overlap = overlapSnapshot(this.d.plan(), this.site);
     // Zastaraný signál nesmie zrýchliť skóre cez `overlapTier` (nemá vlastnú kontrolu stale):
     // na skórovanie sa použije neutralizovaná snímka bez záznamov – živý explicitný boost ostáva.
@@ -661,6 +665,10 @@ export class NikeCollector {
       // Štrukturálne splatné (použiteľné pre výpočet) majú v lane vždy prednosť pred nepoužiteľnými
       // alebo neznámymi: tie lane zaplnia, len keď splatný splatný kandidát neexistuje.
       if (this.eligibleForCalc(r)) {
+        const left = this.deadlineAge(r, now, goal) - elapsed;
+        if (r.prior && left <= 15 && (left < slack || (left === slack && older(r, deadline)))) {
+          deadline = r; slack = left;
+        }
         if (gain > score || (gain === score && older(r, useful))) {
           useful = r; score = gain;
         }
@@ -673,7 +681,7 @@ export class NikeCollector {
       this.stat.staleKeysVetoes += vetoes;
       this.stat.inflightSkips += skips;
     }
-    const refresh = useful || usefulBg;
+    const refresh = useful && overlapTier(scoring, useful.id) === 'active_arb' ? useful : deadline || useful || usefulBg;
     const turn = this.turn % PRIORITY_SHARE;
     if (turn === 0 && fair) return [fair, 'fair'];
     if (turn === 1 && first) return [first, 'first'];
@@ -881,11 +889,7 @@ export class NikeCollector {
         if (elapsed >= goal || emergency) due++;
         // Po lehote (`overdue`): pre použiteľné <6 h zápasy 2× cieľ (min 90 s, max TTL),
         // pre vzdialené (>6 h) a pozadie (`unmatched_bg`) skutočná hranica TTL (300 s v unified_300s).
-        const nearEligible = this.eligibleForCalc(r) && r.start !== null && r.start - now <= 21600;
-        const overdueAge = nearEligible
-          ? Math.min(this.candidateTtlSec, Math.max(goal * 2, 90))
-          : this.candidateTtlSec;
-        if (elapsed >= overdueAge) overdue++;
+        if (elapsed >= this.deadlineAge(r, now, goal)) overdue++;
       }
     } else {
       for (const r of rows) {
@@ -1003,7 +1007,7 @@ export class NikeCollector {
           // tempo drží AdaptiveRate / sieťový permit. Pri prázdnom kole alebo chybe spánok ostáva.
           if (this.site === 'nike' && this.stat.details > before && !stopped() && !this.uploadFull() && this.hasDueWork()) continue;
         }
-        await this.d.sleep(1000);
+        await this.d.sleep(this.site === 'nike' && this.uploadFull() ? 100 : 1000);
       }
     } finally {
       this._stopping = true;

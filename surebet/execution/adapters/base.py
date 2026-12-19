@@ -117,6 +117,14 @@ from .driver import (
     ensure_driver,
 )
 
+_GUARD_ERRORS: tuple[type[Exception], ...] = (BrowserDriverError, TimeoutError)
+try:
+    from playwright.sync_api import Error as PlaywrightError
+except ImportError:  # CDP-only installation
+    pass
+else:
+    _GUARD_ERRORS += (PlaywrightError,)
+
 SELECTOR_STATUS_PROVISIONAL: str = "provisional_pending_live_dom"
 SELECTOR_STATUS_VERIFIED_LIVE_R21: str = "verified_live_r21"
 SELECTOR_STATUS_HYBRID_LIVE_R21: str = "verified_live_r21_public_and_provisional_auth"
@@ -3650,6 +3658,57 @@ class BaseBrowserExecutionAdapter:
                 "timings": timings_out,
             },
         )
+
+    def _confirmed_empty(self) -> tuple[bool, str]:
+        return self._is_betslip_clean_empty()
+
+    def _wait_for_empty(self) -> tuple[bool, str]:
+        for _ in range(10):
+            self._driver.wait_ms(75)
+            ok, reason = self._confirmed_empty()
+            if ok:
+                break
+        return ok, reason
+
+    @_hit_proof_scope
+    def clear_prepared_leg(self, prepared, *, audit=None) -> bool:
+        """One scoped removal only. Never clear a pre-existing, changed or additional pick."""
+        selector = ','.join(self._selectors.betslip_remove_marker)
+        xy = None
+
+        def finish(ok, reason=None, meta=None):
+            self._record_audit(audit=audit, state="CLEANUP", action="clear_betslip",
+                               selector=selector, click_xy=xy, outcome="ok" if ok else "clear_incomplete",
+                               error=None if ok else reason, after_screenshot=self._safe_screenshot(),
+                               dom_snapshot=self._capture_dom_html(self._selectors.betslip_wrapper), meta=meta)
+            return ok
+
+        try:
+            empty, reason = self._confirmed_empty()
+            if empty:
+                return finish(True, meta={"already_empty": True})
+            if not prepared or not prepared.ready or not self.check_session_health(record_audit=False).healthy:
+                return finish(False, "unverified_preparation_or_session")
+            identity = self._prepared_identity(prepared)
+            rows = self._betslip_leg_elements()
+            if not identity or len(rows) != 1:
+                return finish(False, reason if not rows else "unverified_ownership")
+            row = rows[0]
+            controls = [el for el in row.query_all(selector) if el.is_visible()]
+            if len(controls) != 1 or _is_unsafe_control(controls[0]):
+                return finish(False, "clear_unavailable_or_ambiguous")
+            target = controls[0]
+            xy, error = self._prepare_click_target(target)
+            if error or not xy:
+                return finish(False, error or "hit_target_unverifiable", self._occlusion_meta(selector=selector))
+            if (_is_unsafe_control(target) or len(self._betslip_leg_elements()) != 1
+                    or not self._same_leg(row, self._read_betslip_leg_info(row), identity)):
+                return finish(False, "unverified_ownership")
+            target.click(timeout_ms=800)
+            ok, reason = self._wait_for_empty()
+        except _GUARD_ERRORS as exc:
+            return finish(False, "clear_driver_error", self._occlusion_meta(selector=selector, exc=exc))
+        return finish(ok, reason)
 
     @_hit_proof_scope
     def clear_betslip(self, *, audit: Any = None, leg: Optional[str] = None) -> bool:

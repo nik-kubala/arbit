@@ -105,6 +105,16 @@ Do not assume an old file, class, endpoint, process model, or deployment
 procedure is still authoritative merely because it appears in this
 document or an older README.
 
+### 3.1 Mandatory root-cause investigation
+
+For a reported bug, false positive, stale state, or regression, preserve
+evidence before restarting. Do not hand off “cause unknown” while relevant
+authorized server, database, log, or DOM evidence remains available.
+If historical evidence is missing, record what each source retained, trace
+every path that can emit the state, and distinguish proof from hypotheses.
+Fix confirmed defects and test redacted diagnostics that identify the
+trigger on the next occurrence. Never weaken access or safety controls.
+
 ## 4. Architecture and shared responsibilities
 
 The current system is organized around cooperating components. Exact

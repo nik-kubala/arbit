@@ -1197,6 +1197,7 @@ class CaptureSource:
             wanted = []
             rows: dict[str, list] = {}
             structure_stats: dict[str, dict] = {}
+            native_due: dict[str, list] = {}
             view3_cells: Counter[str] = Counter()
             view3_due: Counter[str] = Counter()
             view2_cells: Counter[str] = Counter()
@@ -1219,6 +1220,20 @@ class CaptureSource:
                 if not self._detail_fresh(state, now):
                     started = fixture.start
                     wanted.append(((0, started) if started is not None else (1, math.inf), eid))
+                # Nezávislé od klasifikácie: aj trh bez kľúča môže starnúť napriek čerstvej hlavičke.
+                oldest, count = now, 0
+                for market in fixture.markets:
+                    if market.status != OPEN:
+                        continue
+                    at, _ = market_confirmed_at(fixture, market)
+                    if at is None or at + (market.max_age or self._ttl) > now:
+                        continue
+                    offered = sum(s.offered for s in market.selections)
+                    if offered:
+                        oldest = min(oldest, at)
+                        count += offered
+                if count:
+                    native_due[eid] = [oldest, count]
                 elig = self._eligibility(state)
                 if elig is None:
                     continue                            # bez exportu: splnenosť je neznáma, žiadna fikcia
@@ -1252,7 +1267,7 @@ class CaptureSource:
             views_out = {view: [round(view3_cells.get(view, 0.0), 2), round(view3_due.get(view, 0.0), 2),
                                 round(view2_cells.get(view, 0.0), 2)] for view in names}
             return {"wanted": [eid for _, eid in wanted],
-                    "scheduling": {"rows": rows, "views": views_out},
+                    "scheduling": {"rows": rows, "views": views_out, "native_due": native_due},
                     # Pasívna diagnostika manifestu (usable/recorded/tombstoned/identity): žiadne
                     # ceny, sémantika ani poradie – len pravdivé počty pre plánovač a operátora.
                     "structure": structure_stats}

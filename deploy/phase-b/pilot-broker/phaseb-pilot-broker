@@ -60,7 +60,7 @@ ALLOWED_BOOKMAKERS: frozenset[str] = frozenset(CANONICAL_SESSION_BOOKMAKERS)
 # Four manual session actions: open to all 7 canonical bookmakers.
 ALLOWED_SESSION_ACTIONS: frozenset[str] = frozenset(("login-start", "login-stop", "check", "logout"))
 # Automation actions: strictly the pilot pair (warm handoff + relogin/keepalive).
-ALLOWED_BRIDGE_SESSION_ACTIONS: frozenset[str] = ALLOWED_SESSION_ACTIONS | frozenset(("keepalive", "relogin"))
+ALLOWED_BRIDGE_SESSION_ACTIONS: frozenset[str] = ALLOWED_SESSION_ACTIONS | frozenset(("login-status", "keepalive", "relogin"))
 PAIR_BOOKMAKERS: frozenset[str] = frozenset(("FortunaSK", "NikeSK"))
 ALLOWED_CHECK_MODES: frozenset[str] = frozenset(("probe", "offline"))
 ALLOWED_AUDIT_ACTIONS: frozenset[str] = frozenset(
@@ -947,6 +947,8 @@ class SessionBrokerHandler:
             return [*base, "start", bookmaker, "--json"], None
         if action == "login-stop":
             return [*base, "stop", bookmaker, "--json"], None
+        if action == "login-status":
+            return [*base, "status", bookmaker, "--json"], None
         if action == "check":
             inner = [
                 *base,
@@ -1032,7 +1034,7 @@ class SessionBrokerHandler:
         bookmaker = req.get("bookmaker")
         if not isinstance(action, str) or action not in ALLOWED_BRIDGE_SESSION_ACTIONS:
             return _json_err(400, "invalid_request", "Nepovolená akcia relácie.")
-        allowed_books = ALLOWED_BOOKMAKERS if action in ALLOWED_SESSION_ACTIONS else PAIR_BOOKMAKERS
+        allowed_books = PAIR_BOOKMAKERS if action in ("keepalive", "relogin") else ALLOWED_BOOKMAKERS
         if not isinstance(bookmaker, str) or bookmaker not in allowed_books:
             if action in ALLOWED_SESSION_ACTIONS:
                 return _json_err(400, "invalid_bookmaker", f"Povolené sú len: {', '.join(CANONICAL_SESSION_BOOKMAKERS)}.")
@@ -1129,6 +1131,11 @@ class SessionBrokerHandler:
                 except ValueError:
                     parsed = None
 
+        if action == "check" and bookmaker == "Tipos" and parsed and parsed.get("gate_kind") == "challenge_2fa":
+            rule = str(parsed.get("gate_rule", ""))
+            if not re.fullmatch(r"(?:tipkurz|www)\.etipos\.sk:(?:selector:[0-5]|(?:title|body):[0-6])", rule):
+                rule = "unavailable"
+            print(f"Tipos challenge_2fa rule={rule}", file=sys.stderr, flush=True)
         if res.returncode == 0 and parsed is not None:
             out = _sanitize_obj(dict(parsed))
             out.setdefault("http_status", 200)

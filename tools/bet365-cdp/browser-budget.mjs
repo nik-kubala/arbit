@@ -24,7 +24,7 @@ export function createBudgetPermit({col, lost, cap = 256, ledger = null}) {
     try {
       const rate = col && (col.adaptive || col.limiter);
       if (!rate || typeof rate.pace !== 'function') return false;
-      const off = () => lost() || !!(col.blocked && col.blocked());
+      const off = () => lost() || !!(ledger && (!ledger.ready || ledger.incomplete)) || !!(col.blocked && col.blocked());
       if (!await rate.pace(off)) return false;
       if (off()) return false;
       col.admitted = (col.admitted || 0) + 1;

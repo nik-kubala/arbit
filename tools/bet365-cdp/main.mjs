@@ -680,7 +680,7 @@ async function siteLoop(box, key, label, home, Collector, evalTimeout = 35000) {
       }
       ledger = new ResourceLedger();
       col = new Collector({...d, ...(isNike ? {generation, uploadQueue: router.get(key)} : {}),
-        upload: report, evalAsync: e => tab.evaluateAsync(e, evalTimeout)});
+        upload: report, evalAsync: e => ledger.evaluate(tab, e, evalTimeout)});
       if (!networkPacedConfirmed(col)) {
         if (!box.toldPaced) {
           box.toldPaced = true;
@@ -844,7 +844,7 @@ async function tipsportLoop() {
     try {
       await version(cfg.base);
       ledger = new ResourceLedger();
-      col = new TipsportCollector({...d, evalAsync: e => tab.evaluateAsync(e, 30000)});
+      col = new TipsportCollector({...d, evalAsync: e => ledger.evaluate(tab, e, 30000)});
       if (!networkPacedConfirmed(col)) {
         // Trvalý nesúlad nasadenej verzie: bez potvrdeného tempa sa karta neotvára vôbec (žiadna slučka).
         say('Tipsport: kolektor nepotvrdil networkPaced – kartu neotváram (pozadie stránky by obchádzalo rozpočet alebo by sa tempo počítalo dvakrát). Nasadená verzia kolektora je stará.');
@@ -1129,7 +1129,7 @@ async function stakeLoop() {
         tab.closed || !!ledger.incomplete;
       const col = new StakeCollector({...d, off: lost, networkPaced: true, generation: lease.serverGen,
         uploadQueue: router.get('stake'),
-        evalAsync: e => tab.evaluateAsync(e, 30000), upload: (item, opts) => stakeUpload(item, lease, opts)});
+        evalAsync: e => ledger.evaluate(tab, e, 30000), upload: (item, opts) => stakeUpload(item, lease, opts)});
       if (!networkPacedConfirmed(col)) {
         if (!stake.toldPaced) {
           stake.toldPaced = true;
@@ -1225,7 +1225,7 @@ async function tiposLoop(S = TIPOS_SITES.tipos, holder = tipos) {
     try {
       await version(cfg.base);
       ledger = new ResourceLedger();
-      col = new TiposCollector({...d, evalAsync: e => tab.evaluateAsync(e, 30000)});
+      col = new TiposCollector({...d, evalAsync: e => ledger.evaluate(tab, e, 30000)});
       if (!networkPacedConfirmed(col)) {
         if (!holder.toldPaced) {
           holder.toldPaced = true;

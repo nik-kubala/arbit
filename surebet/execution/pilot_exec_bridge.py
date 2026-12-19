@@ -28,6 +28,7 @@ from typing import Any
 from .adapter import CancelStatus, DualProofCancellationEvidence, LegRole, PrepareStatus, TicketStatus
 from .pilot_contracts import (
     PILOT_BOOKMAKERS,
+    pilot_pair,
     PILOT_LEG1_BOOKMAKER,
     PILOT_LEG2_BOOKMAKER,
     AuditStepRecorder,
@@ -83,10 +84,10 @@ SKIP_REASON_LABELS_SK: dict[str, str] = {
     "unverified_settlement": "Neoverený settlement (povoliť v nastaveniach pilota)",
     "daily_limit": "Denný limit mikro-pilota (3/deň) bol vyčerpaný",
     "stale_session": "Zastaraná kontrola prihlásenia účtu",
-    "session_not_logged_in": "Účet FortunaSK alebo NikeSK nie je prihlásený",
+    "session_not_logged_in": "Chýba potvrdené prihlásenie účtu",
     "freshness_stale": "Zastaraný kurz (prekročil limit čerstvosti)",
     "below_min_profit": "Bez kladného zisku po zaokrúhlení na celé € (<= 15 €)",
-    "missing_match_url": "Chýba priamy odkaz na zápas (FortunaSK alebo NikeSK)",
+    "missing_match_url": "Chýba priamy odkaz na zápas",
     "cpu_psi_guard": "Odložené: vysoký CPU PSI na serveri (ochrana Guardu)",
     "mem_guard": "Odložené: nízka dostupná RAM na serveri",
     "single_flight_busy": "Prebieha iný pokus alebo VNC/kontrola relácie",
@@ -656,6 +657,7 @@ class UnixSocketExecAuditStore:
         attempt_id: str | None = None,
         started_at: float | None = None,
         dry_run: bool = True,
+        pair: tuple[str, str] = PILOT_BOOKMAKERS,
     ) -> RemoteExecAuditSession:
         from .pilot_audit import generate_attempt_id, validate_attempt_id
 
@@ -664,7 +666,8 @@ class UnixSocketExecAuditStore:
         ts = time.time() if started_at is None else float(started_at)
         aid = generate_attempt_id(ts) if attempt_id is None else validate_attempt_id(attempt_id)
         resp = self._client.call(
-            {"op": "start_attempt", "attempt_id": aid, "started_at": ts, "dry_run": bool(dry_run)},
+            {"op": "start_attempt", "attempt_id": aid, "started_at": ts, "dry_run": dry_run,
+             **({"pair": list(pair)} if pair != PILOT_BOOKMAKERS else {})},
             timeout_sec=15.0,
         )
         if not resp.get("ok"):
@@ -736,7 +739,7 @@ class UnixSocketBookmakerAdapter:
 
     def __init__(self, bookmaker: str, client: UnixSocketExecClient) -> None:
         canon = canonical_bookmaker(bookmaker)
-        if canon not in PILOT_BOOKMAKERS:
+        if canon not in PILOT_BOOKMAKERS and canon != "Tipos":
             raise ValueError(f"Unsupported pilot bookmaker: {bookmaker!r}")
         self._bookmaker = canon
         self._client = client
@@ -769,6 +772,7 @@ class UnixSocketBookmakerAdapter:
             "selection_id": request.selection_id or None,
             "market_id": request.market_id or None,
             "event_name": request.match_name or None,
+            "fixture": request.fixture,
             "clear_betslip_if_non_empty": bool(request.clear_betslip_if_non_empty),
             "leg": request.leg_role.value,
         }
@@ -1061,12 +1065,7 @@ def arb_opp_to_pilot_opportunity(
     *,
     now_ts: float | None = None,
 ) -> PilotOpportunity | None:
-    """Convert a live ``ArbSearch`` opportunity dict to ``PilotOpportunity`` iff it is ``FortunaSK × NikeSK``.
-
-    Returns ``None`` for any non-(FortunaSK, NikeSK) or non-2-leg opportunity so unrelated
-    bookmaker pairs never pollute micro-pilot skip diagnostics.
-    Preserves ALL Scanner/Inspector identity and settlement classifications verbatim.
-    """
+    """Convert an approved preparation pair without modifying identity or settlement."""
     del now_ts
     if not isinstance(raw_opp, Mapping):
         return None
@@ -1082,7 +1081,7 @@ def arb_opp_to_pilot_opportunity(
             canon_books.append(canonical_bookmaker(str(lg.get("bookmaker") or "")))
         except Exception:
             return None
-    if set(canon_books) != {PILOT_LEG1_BOOKMAKER, PILOT_LEG2_BOOKMAKER}:
+    if not pilot_pair(canon_books, dry_run=True):
         return None
 
     ev = raw_opp.get("event") if isinstance(raw_opp.get("event"), Mapping) else {}
@@ -1192,6 +1191,12 @@ def arb_opp_to_pilot_opportunity(
             or _safe_https_url(lg.get("url"))
         )
         fid_str = str(lg.get("fixture") or "").strip()
+        if cbm == "Tipos":
+            from ..bookmakers.tipos.mapping import event_url
+            expected_url = event_url(fid_str)
+            if not expected_url or (match_url and match_url != expected_url):
+                return None
+            match_url = expected_url
         if match_url and cbm == PILOT_LEG1_BOOKMAKER and "ifortuna.sk/" in match_url and "filter=" not in match_url:
             match_url = f"{match_url}{'&' if '?' in match_url else '?'}filter=all&tab=offer"
         elif cbm == PILOT_LEG2_BOOKMAKER and fid_str.isdigit() and (not match_url or "/tipovanie/zapas/" not in match_url):
@@ -1216,8 +1221,8 @@ def arb_opp_to_pilot_opportunity(
                 semantics=sem,
                 event_start_at=leg_start,
                 is_live=bool(lg.get("live") or lg.get("is_live") or is_live),
-                storno_verified=True,
-                storno_activated=True,
+                storno_verified=cbm != "Tipos",
+                storno_activated=cbm != "Tipos",
                 match_url=match_url,
                 event_name=str(lg.get("event_name") or "").strip(),
                 home=str(lg.get("home") or "").strip(),
@@ -1323,7 +1328,7 @@ class PilotArbDispatcher:
                         bks.add(canonical_bookmaker(str(lg.get("bookmaker") or "")))
                     except Exception:
                         pass
-            if bks == {PILOT_LEG1_BOOKMAKER, PILOT_LEG2_BOOKMAKER}:
+            if pilot_pair(bks, dry_run=True):
                 item = dict(opp)
                 if item.get("pilot_dispatched_at") is None:
                     item["pilot_dispatched_at"] = float(self._clock())
@@ -1372,7 +1377,7 @@ class PilotArbDispatcher:
             log.debug("record_skip failed: %s", type(exc).__name__)
 
     def process_batch(self, candidates: Sequence[Mapping[str, Any]], *, now_ts: float | None = None) -> PilotAttemptResult | None:
-        """Synchronously evaluate one batch of ``FortunaSK × NikeSK`` candidates (max 1 execution)."""
+        """Synchronously evaluate approved pairs (max 1 execution)."""
         now = self._clock() if now_ts is None else float(now_ts)
         try:
             st = self._engine.get_status(now_ts=now)
@@ -1387,7 +1392,7 @@ class PilotArbDispatcher:
         parsed: list[tuple[tuple[int, float], PilotOpportunity]] = []
         for raw in candidates:
             opp = arb_opp_to_pilot_opportunity(raw, now_ts=now)
-            if opp is None:
+            if opp is None or (mode != PilotMode.DRY_RUN.value and any(l.bookmaker == "Tipos" for l in opp.legs)):
                 continue
             roi = _finite_float_or_none(opp.extra.get("profit")) or 0.0
             prio = (1 if opp.identity_verified else 0, roi)
@@ -1451,7 +1456,7 @@ class PilotArbDispatcher:
                 )
                 return res
 
-            # Cleanly record why this FortunaSK x NikeSK candidate was skipped (never silent!)
+            # Cleanly record why this candidate was skipped (never silent!)
             self._record_skip_dedup(
                 opp=opp,
                 mode=run_mode,
@@ -1476,7 +1481,7 @@ class PilotArbDispatcher:
         now = self._clock() if now_ts is None else float(now_ts)
         opp = arb_opp_to_pilot_opportunity(raw_opp, now_ts=now)
         if opp is None:
-            raise ValueError("Opportunity is not a 2-leg FortunaSK x NikeSK pair")
+            raise ValueError("Unsupported dry-run pair")
         return self._engine.execute_opportunity(opp, now_ts=now)
 
     def _worker_loop(self) -> None:

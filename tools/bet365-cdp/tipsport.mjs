@@ -857,13 +857,15 @@ export class TipsportCollector {
       }
       if (lane === 'detail') {
         if (detailPick) {
-          this.detailHistory.push({never: detailPick.never, tier: detailPick.tier, cls: detailPick.cls, far: detailPick.far, fifo: !!detailPick.fifo});
+          this.detailHistory.push({never: detailPick.never, tier: detailPick.tier, cls: detailPick.cls, far: detailPick.far,
+            nativeRepair: !!detailPick.nativeRepair, fifo: !!detailPick.fifo});
           if (this.detailHistory.length > 40) this.detailHistory.shift();
           // Telemetria výberu (nie obsahu odpovede): prvé čítanie vs opakovanie, dôkazná medzera
           // štruktúry z manifestu a mŕtva práca view-covered opakovaní – produkčne overiteľné čísla.
           const dt = this.ops.detail;
           dt[detailPick.never ? 'never_picks' : 'repeat_picks'] = (dt[detailPick.never ? 'never_picks' : 'repeat_picks'] || 0) + 1;
           if (detailPick.mk > 0) dt.gap_picks = (dt.gap_picks || 0) + 1;
+          if (detailPick.nativeRepair) dt.native_repairs = (dt.native_repairs || 0) + 1;
           if (!detailPick.never && detailPick.viewCovered) dt.view_covered_repeats = (dt.view_covered_repeats || 0) + 1;
           return await this.execute('detail:' + detailPick.id, () => this.runDetail(detailPick.id), {kind: 'detail', fixtureId: detailPick.id});
         }

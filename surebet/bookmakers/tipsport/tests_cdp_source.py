@@ -871,6 +871,9 @@ def test_scheduling_uses_returned_cells_not_requested_view_or_fixture_time():
     assert sched["rows"][EID] == [12, 11, 0, n+90, 11, 0]
     assert sched["views"]["WIN"] == [1, 0, 0]
     assert src.plan(n+200)["scheduling"]["rows"][EID][2] == 1
+    assert EID not in sched["native_due"]
+    oldest, selections = src.plan(n+200)["scheduling"]["native_due"][EID]
+    assert oldest == n-210 and selections > 0
 
 
 def test_sparse_rebuild_preserves_untouched_markets_and_refreshes_cell_evidence():

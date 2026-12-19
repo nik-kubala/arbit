@@ -246,6 +246,9 @@ class PilotSessionKeeper:
         return None
 
     def _call_bridge_keepalive(self, bookmaker: str) -> dict[str, Any]:
+        if bookmaker == "Tipos":
+            # Use the bounded read-only probe, never the pair's warm slot or login form.
+            return dict(self._bridge.check(bookmaker))
         warm_res = self._try_warm_exec_keepalive(bookmaker)
         if warm_res is not None:
             return warm_res
@@ -302,8 +305,10 @@ class PilotSessionKeeper:
         candidates = [t for t in (sess.checked_at, sess.last_keepalive_at) if t is not None]
         if not candidates:
             return True
-        last_touch = max(candidates)
-        return (now - float(last_touch)) >= float(interval_sec)
+        # The configured 1200 s interval exceeds the 900 s freshness gate.
+        # Leave one third for staggering, cold startup and host-pressure deferrals.
+        last_touch = sess.checked_at if sess.checked_at is not None else max(candidates)
+        return now - last_touch >= min(interval_sec, self._store.max_session_age_sec * 2 / 3)
 
     def _can_attempt_relogin(self, cfg_relogin_enabled: bool, sess: SessionHealthResult, now: float) -> tuple[bool, str]:
         if not cfg_relogin_enabled:
@@ -642,8 +647,10 @@ class PilotSessionKeeper:
                 True,
             )
 
-        if needs_att:
-            # Blocking gate (2FA/CAPTCHA/WAF/HTTP error) -> NEVER attempt auto-relogin!
+        if needs_att or (guest and bookmaker == "Tipos"):
+            # No verified Tipos autofill form; a guest must use the owner-controlled login.
+            if not needs_att:
+                raw = {"attention_reason": "session_logged_out"}
             reason = str(
                 (gate if gate_blocked else None)
                 or raw.get("attention_reason")
@@ -755,6 +762,29 @@ class PilotSessionKeeper:
             True,
         )
 
+    def _reconcile_vnc(self) -> None:
+        status = getattr(self._bridge, "login_status", None)
+        if not callable(status):
+            return
+        for bm, sess in self._store.get_all_sessions().items():
+            if not sess.login_active:
+                continue
+            try:
+                reply = status(bm)
+            except Exception as exc:
+                log.warning("VNC status %s unavailable: %s", bm, type(exc).__name__)
+                return
+            if (isinstance(reply, Mapping) and reply.get("ok") is True
+                    and reply.get("schema") == "surebet.phase_b.vnc_login_status.v1"
+                    and reply.get("bookmaker") == bm and reply.get("dry_run") is False
+                    and reply.get("status") == "inactive" and reply.get("active") is False
+                    and reply.get("active_units") == [] and reply.get("vnc_service_active") is False):
+                self._store.update_session_state(bm, {
+                    "status": "logged_out", "login_active": False, "logged_in": False,
+                    "last_checked_at": sess.checked_at, "detail": "vnc_inactive",
+                })
+                log.warning("VNC %s confirmed inactive; session not verified", bm)
+
     def run_cycle(
         self,
         *,
@@ -763,7 +793,7 @@ class PilotSessionKeeper:
         bookmakers: Sequence[str] | None = None,
         acquire_lock: bool = True,
     ) -> dict[str, dict[str, Any]]:
-        """Run one serialized keep-alive pass across FortunaSK -> stagger -> NikeSK."""
+        """Serialize checks. Tipos participates only after a confirmed manual login."""
         targets = tuple(validate_pilot_bookmaker(b) for b in (bookmakers or PILOT_BOOKMAKERS))
         locked = False
         if acquire_lock:
@@ -778,6 +808,10 @@ class PilotSessionKeeper:
             results: dict[str, dict[str, Any]] = {}
             ran_browser = False
             delay_between = self._manual_stagger_sec if force else self._stagger_sec
+            if not force and self._store.get_config().auto_keepalive_enabled:
+                self._reconcile_vnc()
+                if not bookmakers and self._store.get_session("Tipos").logged_in:
+                    targets += ("Tipos",)
             for bm in targets:
                 if self._stop_event.is_set() and not force:
                     break

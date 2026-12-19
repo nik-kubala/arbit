@@ -263,6 +263,73 @@ function fakeCdp() {
 }
 const tick = () => new Promise(r => setTimeout(r, 0));
 
+// Dve súbežné dávky, HTTP 429 a oneskorený koniec tela: žiadna medzera v účtovaní.
+{
+  const cdp = fakeCdp();
+  const ledger = await new ResourceLedger().attach(cdp);
+  const seen = [];
+  let finish;
+  const tab = {evaluateAsync: async expr => {
+    seen.push(expr);
+    if (expr === 'slow') await new Promise(resolve => { finish = resolve; });
+    return expr;
+  }};
+  const slow = ledger.evaluate(tab, 'slow', 1000);
+  for (let i = 0; i < 2048; i++) {
+    cdp.fire('Network.requestWillBeSent', {requestId: i, request: {url: 'https://x.example/a'}, type: 'Fetch'});
+    if (i !== 2047) cdp.fire('Network.loadingFinished', {requestId: i});
+  }
+  cdp.fire('Network.responseReceived', {requestId: 2047, type: 'Fetch', response: {status: 429}});
+  const next = ledger.evaluate(tab, 'next', 1000);
+  const last = ledger.evaluate(tab, 'last', 1000);
+  await tick();
+  assert.deepEqual(seen, ['slow']);
+  finish();
+  await slow;
+  assert.equal(cdp.sent.some(m => m.method === 'Network.disable'), false);
+  cdp.fire('Network.loadingFinished', {requestId: 2047});
+  assert.deepEqual(await Promise.all([next, last]), ['next', 'last']);
+  assert.deepEqual(cdp.sent.slice(-2).map(m => m.method), ['Network.disable', 'Network.enable']);
+  assert.equal(ledger.http.completed, 2048);
+  assert.equal(ledger.http.failed, 1);
+  assert.equal(ledger.snapshot().network_resets, 1);
+  assert.equal(cdp.sent.filter(m => m.method === 'Fetch.disable').length, 0);
+  cdp.send = async () => { throw Error('disconnected'); };
+  ledger.http.attempted += 2048;
+  await assert.rejects(ledger.evaluate(tab, 'never', 1000), /network_reset/);
+  assert.equal(ledger.incomplete, 'network_reset');
+  assert.deepEqual(seen, ['slow', 'next', 'last']);
+}
+
+{
+  const cdp = fakeCdp();
+  const ledger = await new ResourceLedger().attach(cdp);
+  let paced, enable;
+  const col = collector({pace: () => new Promise(resolve => { paced = resolve; })});
+  const permit = createBudgetPermit({col, ledger, lost: () => false});
+  const waiting = permit();
+  cdp.send = async method => {
+    if (method === 'Network.enable') await new Promise(resolve => { enable = resolve; });
+  };
+  ledger.http.attempted = 2048;
+  const tab = {evaluateAsync: async expr => expr};
+  const next = ledger.evaluate(tab, 'next', 1000);
+  await tick();
+  paced(true);
+  assert.equal(await waiting, false);
+  assert.equal(await permit(), false);
+  assert.equal(ledger.http.granted, 0);
+  enable();
+  assert.equal(await next, 'next');
+  ledger.http.attempted += 2048;
+  cdp.fire('Network.requestWillBeSent', {requestId: 7, request: {url: 'https://x.example/a'}, type: 'Fetch'});
+  const stopped = ledger.evaluate(tab, 'never', 1000);
+  ledger.detach();
+  await assert.rejects(stopped, /detached/);
+  assert.equal(ledger.ready, false);
+  assert.equal(ledger.snapshot().network_resets, 1);
+}
+
 // (1) WebSocket handshake/stránkové spojenie: nikdy nevznikne pri zakázaných skriptoch; jeho existencia = stop
 {
   const cdp = fakeCdp();

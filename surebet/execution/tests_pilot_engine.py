@@ -551,7 +551,13 @@ class TestSessionBookmakers(unittest.TestCase):
                 with self.assertRaises(PilotValidationError):
                     store.update_session_state("Bet365", {"status": "logged_out"}, now_ts=T0)
                 with self.assertRaises(PilotValidationError):
-                    store.record_keepalive_defer("Tipos", status="deferred_busy", now_ts=T0)
+                    store.record_keepalive_defer("Stake", status="deferred_busy", now_ts=T0)
+                before = store.get_session("Tipos")
+                deferred = store.record_keepalive_defer("Tipos", status="deferred_busy", now_ts=T0)
+                self.assertEqual(deferred.keepalive_status, "deferred_busy")
+                self.assertEqual(deferred.checked_at, before.checked_at)
+                with self.assertRaises(PilotValidationError):
+                    store.record_relogin_failure("Tipos", reason="x", now_ts=T0)
                 with self.assertRaises(PilotValidationError):
                     store.record_relogin_failure("Stake", reason="x", now_ts=T0)
                 # Pair-only automation still validates pair strictly.

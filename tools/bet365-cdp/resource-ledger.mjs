@@ -15,7 +15,7 @@
 // Kompletnosť merania HTTP: `Target.setAutoAttach(waitForDebuggerOnStart: true, flatten: true)` pripája detské
 // targety ešte pred ich štartom, `Network.enable` na nich zachytí ich požiadavky; OOPIF rámec dostáva Fetch
 // permit a rekurzívny auto-attach. Bajty WS: `traffic.frameBytes` (payload + odhad hlavičky rámca, nie TLS).
-import {frameBytes} from './traffic.mjs';
+import {frameBytes, NETWORK_PARAMS} from './traffic.mjs';
 import {admitType} from './browser-budget.mjs';
 import {retryAfter} from './adaptive-rate.mjs';
 const HTTP_RE = /^https?:/i;
@@ -34,6 +34,9 @@ export class ResourceLedger {
     this.attached = false;
     this.mainFrameId = null;
     this.types = new Map();          // sessionId -> targetInfo.type (worker/iframe/service_worker)
+    this.pending = new Set();
+    this.evaluating = this.resets = this.resetAt = 0;
+    this.barrier = this.drained = null;
     this.http = {attempted: 0, completed: 0, failed: 0, granted: 0, main: 0, timers: 0, frames: 0, workers: 0, uncontrolled: 0};
     this.ws = {connections: 0, open: 0, closed: 0, handshakes: 0, frames_rx: 0, frames_tx: 0, rx_bytes: 0, tx_bytes: 0,
       failed: 0, bytes_unit: 'payload+frame_header_estimate'};
@@ -49,7 +52,53 @@ export class ResourceLedger {
   }
 
   snapshot() {
-    return {ready: this.ready, incomplete: this.incomplete, http: {...this.http}, ws: {...this.ws}};
+    return {ready: this.ready, incomplete: this.incomplete, http: {...this.http}, ws: {...this.ws},
+      network_resets: this.resets};
+  }
+
+  // Blink drží metadáta požiadaviek aj s nulovým bufferom tiel. Na bezskriptovej karte
+  // zastav iba vstup do evaluate; Fetch, permit, Target aj kumulatívne merače ostávajú.
+  async evaluate(tab, expr, timeout) {
+    if (!this.barrier && this.http.attempted - this.resetAt >= 2048)
+      this.barrier = this.flushNetwork().finally(() => { this.barrier = null; });
+    if (this.barrier) await this.barrier;
+    if (!this.ready || this.incomplete) throw Error(this.incomplete || 'network_not_ready');
+    this.evaluating++;
+    try { return await tab.evaluateAsync(expr, timeout); }
+    finally { this.evaluating--; this.checkDrain(); }
+  }
+
+  checkDrain() {
+    if (this.drained && !this.evaluating && !this.pending.size) this.drained();
+  }
+
+  async flushNetwork() {
+    let timer;
+    try {
+      if (this.evaluating || this.pending.size) {
+        await new Promise((resolve, reject) => {
+          this.drained = resolve;
+          timer = setTimeout(() => reject(Error('drain_timeout')), 45000);
+        });
+      }
+      if (!this.attached) throw Error('detached');
+      if (this.incomplete || this.pending.size || this.evaluating) throw Error('network_busy');
+      // Zavri aj vstup Fetch permitov vrátane rozbehnutého pace(), nielen evaluate.
+      this.ready = false;
+      await this.session.send('Network.disable', {}, 3000);
+      await this.session.send('Network.enable', NETWORK_PARAMS, 3000);
+      if (!this.attached || this.incomplete || this.pending.size) throw Error('network_busy');
+      this.ready = true;
+      this.resetAt = this.http.attempted;
+      this.resets++;
+    } catch {
+      if (!this.attached) throw Error('detached');
+      this.fail('network_reset');
+      throw Error(this.incomplete);
+    } finally {
+      clearTimeout(timer);
+      this.drained = null;
+    }
   }
 
   // Pripojenie k relácii karty pred prvou navigáciou. `permit` je ten istý createBudgetPermit ako pre stránku;
@@ -63,8 +112,11 @@ export class ResourceLedger {
     this.origin = origin || null;
     session.on('Network.requestWillBeSent', (p, sid) => this.countRequest(p, sid));
     session.on('Network.responseReceived', p => this.countResponse(p));
-    session.on('Network.loadingFinished', () => { this.http.completed++; });
-    session.on('Network.loadingFailed', p => this.countFailure(p));
+    const finish = (p, sid) => {
+      if (!sid && this.pending.delete(p?.requestId)) this.checkDrain();
+    };
+    session.on('Network.loadingFinished', (p, sid) => { this.http.completed++; finish(p, sid); });
+    session.on('Network.loadingFailed', (p, sid) => { this.countFailure(p); finish(p, sid); });
     session.on('Network.webSocketCreated', () => { this.ws.connections++; this.ws.open++; this.fail('uncontrolled_websocket'); });
     session.on('Network.webSocketClosed', () => { this.ws.open = Math.max(0, this.ws.open - 1); this.ws.closed++; });
     session.on('Network.webSocketHandshakeResponseReceived', () => { this.ws.handshakes++; });
@@ -99,7 +151,7 @@ export class ResourceLedger {
       if (!permit) this.fail('permit_missing:iframe');
     });
     try {
-      await session.send('Network.enable', {}, 3000);
+      await session.send('Network.enable', NETWORK_PARAMS, 3000);
       await session.send('Page.enable', {}, 3000);
       const tree = await session.send('Page.getFrameTree', {}, 3000);
       this.mainFrameId = tree && tree.frameTree && tree.frameTree.frame ? tree.frameTree.frame.id : null;
@@ -131,6 +183,8 @@ export class ResourceLedger {
   detach() {
     this.attached = false;
     this.ready = false;
+    this.drained?.();
+    this.pending.clear();
   }
 
   // Detský target sa pripája pred štartom (waitForDebuggerOnStart): najprv Network, pri OOPIF rámci aj Fetch
@@ -146,7 +200,7 @@ export class ResourceLedger {
     const uncontrolled = type !== 'iframe';
     if (uncontrolled) this.fail('uncontrolled_context:' + type);
     (async () => {
-      try { await this.session.send('Network.enable', {}, 5000, sessionId); }
+      try { await this.session.send('Network.enable', NETWORK_PARAMS, 5000, sessionId); }
       catch (e) { this.fail('network_enable:' + type + ':' + String((e && e.message) || 'error').slice(0, 80)); }
       if (type === 'iframe') {
         if (!permit) this.fail('permit_missing:iframe');
@@ -174,6 +228,7 @@ export class ResourceLedger {
     if (rr && p.type === 'Document' && this.mainFrameId && p.frameId === this.mainFrameId)
       this.checkMainDocument(Number(rr.status), rr.headers || {});
     this.http.attempted++;
+    if (!sid && p.requestId != null) this.pending.add(p.requestId);
     const type = sid ? this.types.get(sid) : null;
     if (sid) {
       if (type === 'iframe') this.http.frames++;

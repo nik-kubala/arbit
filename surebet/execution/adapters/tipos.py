@@ -1,4 +1,4 @@
-"""Tipos Betsys, provisional offline Playwright profile. Never submit, cancel or log out."""
+"""Tipos Betsys: offline Playwright and preparation-only CDP. Never submit, cancel or log out."""
 import math
 import re
 from dataclasses import replace
@@ -12,7 +12,7 @@ from ..storno import evaluate_storno_window
 from .base import (ActiveSelectorMap, AdapterPrepareStatus, AnomalyCode, BaseBrowserExecutionAdapter,
                    SessionHealthStatus, StornoResult, StornoStatus, _clean_ticket_id, _is_ledger_debit_row,
                    _is_unsafe_control, _resolve_expected_refund_cents)
-from .driver import BrowserDriverError, PlaywrightPageDriver
+from .driver import ActiveCdpElement, ActiveCdpPageDriver, BrowserDriverError, PlaywrightPageDriver
 
 _EVENT = re.compile(r'https://tipkurz\.etipos\.sk/zapas/([0-9]+)c[a-zA-Z0-9]+')
 _COOKIE = '#CybotCookiebotDialog button#CybotCookiebotDialogBodyButtonDecline[type="button"]'
@@ -56,6 +56,8 @@ def _eur(text):
 
 
 def _evaluate(el, expression, arg=None):
+    if isinstance(el, ActiveCdpElement):
+        return el._call_on_remote('function(arg){return (' + expression + ')(this,arg)}', [{'value': arg}])
     from playwright.sync_api import Error
     try:
         return el._locator.evaluate(expression, arg, timeout=500)
@@ -63,9 +65,167 @@ def _evaluate(el, expression, arg=None):
         return None
 
 
-class TiposAdapter(BaseBrowserExecutionAdapter):
+class _TiposPreparation(BaseBrowserExecutionAdapter):
     BOOKMAKER = 'Tipos'
+    _event_pattern = _EVENT
 
+    def _wrapper(self):
+        # Same affirmative OTB-off requirement as tools/prefill.js, even when logged in.
+        roots = self.driver.query_all('.ticket-main-wrapper')
+        if len(roots) != 1:
+            return None
+        return _evaluate(roots[0], '''() => {
+          const roots = document.querySelectorAll('.ticket-main-wrapper');
+          if (roots.length !== 1) return null;
+          const f = Object.keys(roots[0]).filter(k=>k.startsWith('__reactFiber$'));
+          const w = f.length===1 && roots[0][f[0]]?.memoizedProps?.ticketWrapper;
+          if (w?.activeTicketIndex!==0 || w.tickets?.length!==1) return null;
+          const t = w.tickets[0];
+          if (!Array.isArray(t?.selections)) return null;
+          return [t.isLoggedUser, t.isOTBSettingSet, t.selections.map(s=>s?.key)];
+        }''')
+
+    def _detect_bookmaker_logged_out(self, body_raw):
+        wrapper = self._wrapper()
+        if wrapper and wrapper[0] is False:
+            return 'tipos_guest'
+
+    def _on_event(self):
+        current = self._event_pattern.fullmatch(self.driver.url)
+        return bool(current and current[1] == self._event_id)
+
+    def _cookie_visible(self):
+        return [e for e in self.driver.query_all('#CybotCookiebotDialog') if e.is_visible()]
+
+    @staticmethod
+    def _key(leg):
+        return leg.match_url, leg.market_id, leg.selection_id, leg.market, leg.selection
+
+    def _check_identity(self, leg):
+        if self._on_event() and self._prepared_key == self._key(leg):
+            return leg
+        return replace(leg, ready=False, status=AdapterPrepareStatus.SELECTION_AMBIGUOUS,
+                       selection_open=False, betslip_verified=False, reason='tipos_identity_changed')
+
+    def _locate_stake_input(self):
+        selector, field, error = super()._locate_stake_input()
+        if field and (not self._on_event() or field.get_attribute('readonly') is not None
+                      or (field.get_attribute('type') or 'text').lower() not in ('text', 'number', 'tel')):
+            return selector, None, 'unsafe_stake_input'
+        return selector, field, error
+
+    def clear_betslip(self, **kwargs):
+        return self._is_betslip_clean_empty()[0]
+
+    def _is_betslip_clean_empty(self):
+        w = self._wrapper()
+        if not w or w[0] is not True or w[1] is not False or w[2]:
+            return False, 'unsafe_ticket_wrapper'
+        return super()._is_betslip_clean_empty()
+
+    def _find_selection_candidates(self, *, market, selection, market_id, selection_id, event_name):
+        if (not self._on_event() or self._cookie_visible() or not event_name or not market or not selection
+                or not all(re.fullmatch('[0-9]+', x or '') for x in (market_id, selection_id))
+                or _text(self.driver, '.event-detail-title') != event_name):
+            return None, []
+        if not self._rates_loaded() or not self._is_betslip_clean_empty()[0]:
+            return None, []
+        teams = event_name.replace(' – ', ' - ').split(' - ')
+        label = selection
+        if len(teams) == 2 and selection in ('1', '2', 'X'):
+            label = {'1': teams[0], '2': teams[1], 'X': 'Remíza'}[selection]
+        key_pattern = rf'{self._event_id}-0-[0-9]+(?:d{market_id})?-{market_id}_{selection_id}'
+        candidates = []
+        # Filter by the already validated numeric IDs in one DOM query, then verify every exact key.
+        for el in self.driver.query_all(f'{_RATE}:has([id^="tooltip_eventDetail_"][id$="-{market_id}_{selection_id}"])'):
+            if not el.is_visible():
+                continue
+            key = _evaluate(el, '''e => {
+              const f=Object.keys(e).filter(k=>k.startsWith('__reactFiber$'));
+              const key=f.length===1 && e[f[0]]?.memoizedProps?.oddKey;
+              const tips=e.querySelectorAll('[id^="tooltip_eventDetail_"]');
+              return tips.length===1 && tips[0].id==='tooltip_eventDetail_'+key ? key : null;
+            }''')
+            if not isinstance(key, str) or not re.fullmatch(key_pattern, key):
+                continue
+            if (_is_unsafe_control(el) or not _evaluate(el, '''(e,market)=>e.classList.contains("selectable") &&
+                    e.parentElement.firstElementChild.innerText.trim()===market''', market)
+                    or _text(el, ':scope > div:first-child') != label or not self._read_candidate_odds(el)):
+                return None, []
+            candidates.append(el)
+            self._target = (key, event_name, market, label, selection, selection_id)
+        return _RATE, candidates
+
+    def _read_candidate_odds(self, el):
+        return parse_odds_decimal(_text(el, ':scope > div:nth-child(2)'))
+
+    def _read_betslip_leg_info(self, leg_el):
+        info = super()._read_betslip_leg_info(leg_el)
+        w = self._wrapper()
+        if (not self._on_event() or not self._target or not w or w[0] is not True or w[1] is not False
+                or w[2] != [self._target[0]] or leg_el.get_attribute('data-selection-id') not in (None, self._target[5])
+                or _text(leg_el, '.event-name') != self._target[1]
+                or _text(leg_el, '.game-name > span:first-child') != self._target[2]
+                or _text(leg_el, '.game-name > span:last-child') != 'Tip: ' + self._target[3]):
+            info['suspended'] = True
+        elif not info['suspended']:
+            info['selection_id'] = self._target[5]
+        info['live_odds'] = parse_odds_decimal(_text(leg_el, '.tip-rate'))
+        return info
+
+    def _verify_betslip_leg_matches(self, leg_info, *, selection, selection_id):
+        return bool(self._target and not leg_info['suspended'] and self._target[4:] == (selection, selection_id))
+
+class TiposDryRunAdapter(_TiposPreparation):
+    """Cold CDP slot. No cookie interaction, authentication, submission or cancellation."""
+
+    _event_pattern = re.compile(r'https://tipkurz\.etipos\.sk/zapas/([0-9]+)(?:c[a-zA-Z0-9]+)?')
+
+    def __init__(self, driver, **kwargs):
+        if not isinstance(driver, ActiveCdpPageDriver):
+            raise TypeError('Expected managed CDP slot')
+        super().__init__(driver, selectors=TIPOS_ACTIVE_SELECTORS, **kwargs)
+        self._event_id = self._target = None
+
+    def _rates_loaded(self):
+        return bool(self.driver.query_all(_RATE))
+
+    def _read_logged_in_and_balance(self):
+        w = self._wrapper()
+        if not self._on_event() or not w or w[0] is not True:
+            return False, None, None, None
+        return True, None, None, '.ticket-main-wrapper'
+
+    def prepare_leg(self, match_url, *args, fixture, **kwargs):
+        match = self._event_pattern.fullmatch(match_url)
+        if not match or match[1] != fixture or self._event_id is not None:
+            raise LiveExecutionForbiddenError('Unbound or repeated Tipos preparation')
+        self._event_id = fixture
+        kwargs['clear_betslip_if_non_empty'] = False
+        return super().prepare_leg(match_url, *args, **kwargs)
+
+    def _pick_matches_request(self, el, **kwargs):
+        if (not self._target or not super()._pick_matches_request(el, **kwargs)
+                or not self._on_event() or self._cookie_visible()
+                or not self.check_session_health(record_audit=False).healthy
+                or not self._is_betslip_clean_empty()[0]):
+            return False
+        return _evaluate(el, '''(e, key) => {
+            const fibers = Object.keys(e).filter(k => k.startsWith('__reactFiber$'));
+            const tips = e.querySelectorAll('[id^="tooltip_eventDetail_"]');
+            return e.isConnected && !e.closest('form,button,a') && e.classList.contains('selectable')
+                && fibers.length === 1 && e[fibers[0]]?.memoizedProps?.oddKey === key
+                && tips.length === 1 && tips[0].id === 'tooltip_eventDetail_' + key;
+        }''', self._target[0]) is True
+
+    def submit_leg(self, *args, **kwargs):
+        raise LiveExecutionForbiddenError('Tipos preparation only')
+
+    def cancel_leg_online(self, *args, **kwargs):
+        raise LiveExecutionForbiddenError('Tipos preparation only')
+
+
+class TiposAdapter(_TiposPreparation):
     def __init__(self, page_or_driver, **kwargs):
         super().__init__(page_or_driver, bookmaker=self.BOOKMAKER, selectors=TIPOS_ACTIVE_SELECTORS, **kwargs)
         if not isinstance(self.driver, PlaywrightPageDriver):
@@ -87,24 +247,6 @@ class TiposAdapter(BaseBrowserExecutionAdapter):
         if dry_run is not True or self._page.evaluate('navigator.onLine') is not False:
             raise LiveExecutionForbiddenError('Tipos is offline dry-run only')
 
-    def _wrapper(self):
-        # Same affirmative OTB-off requirement as tools/prefill.js, even when logged in.
-        return self._page.evaluate('''() => {
-          const roots = document.querySelectorAll('.ticket-main-wrapper');
-          if (roots.length !== 1) return null;
-          const f = Object.keys(roots[0]).filter(k=>k.startsWith('__reactFiber$'));
-          const w = f.length===1 && roots[0][f[0]]?.memoizedProps?.ticketWrapper;
-          if (w?.activeTicketIndex!==0 || w.tickets?.length!==1) return null;
-          const t = w.tickets[0];
-          if (!Array.isArray(t?.selections)) return null;
-          return [t.isLoggedUser, t.isOTBSettingSet, t.selections.map(s=>s?.key)];
-        }''')
-
-    def _detect_bookmaker_logged_out(self, body_raw):
-        wrapper = self._wrapper()
-        if wrapper and wrapper[0] is False:
-            return 'tipos_guest'
-
     def _read_logged_in_and_balance(self):
         self._offline()
         balance = _text(self.driver, _BALANCE)
@@ -112,10 +254,6 @@ class TiposAdapter(BaseBrowserExecutionAdapter):
                 or not re.fullmatch(r'(?:Účet · )?[0-9]+(?:[.,][0-9]{2})?\s*€', balance)):
             return False, None, None, None
         return super()._read_logged_in_and_balance()
-
-    def _on_event(self):
-        current = _EVENT.fullmatch(self.driver.url)
-        return bool(current and current[1] == self._event_id)
 
     def _prepare_click_target(self, el):
         self._offline()
@@ -134,9 +272,6 @@ class TiposAdapter(BaseBrowserExecutionAdapter):
               && e.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2)); }'''):
             return None, 'tipos_hit_target_blocked'
         return xy, None
-
-    def _cookie_visible(self):
-        return [e for e in self.driver.query_all('#CybotCookiebotDialog') if e.is_visible()]
 
     def _decline(self):
         from playwright.sync_api import Error
@@ -185,10 +320,6 @@ class TiposAdapter(BaseBrowserExecutionAdapter):
                        anomaly_code=AnomalyCode.DOM_SELECTOR_MISSING, detail='cookie_blocked',
                        attention_reason='cookie_blocked', audit_step_seq=seq)
 
-    @staticmethod
-    def _key(leg):
-        return leg.match_url, leg.market_id, leg.selection_id, leg.market, leg.selection
-
     def prepare_leg(self, match_url, *args, **kwargs):
         self._offline()
         self._target = self._prepared_key = self._event_id = None
@@ -207,12 +338,6 @@ class TiposAdapter(BaseBrowserExecutionAdapter):
             return self._check_identity(result)
         return result
 
-    def _check_identity(self, leg):
-        if self._on_event() and self._prepared_key == self._key(leg):
-            return leg
-        return replace(leg, ready=False, status=AdapterPrepareStatus.SELECTION_AMBIGUOUS,
-                       selection_open=False, betslip_verified=False, reason='tipos_identity_changed')
-
     def recheck_prepared_leg(self, prepared, **kwargs):
         self._offline()
         checked = self._check_identity(prepared)
@@ -220,78 +345,13 @@ class TiposAdapter(BaseBrowserExecutionAdapter):
             return checked
         return self._check_identity(super().recheck_prepared_leg(checked, **kwargs))
 
-    def _locate_stake_input(self):
-        selector, field, error = super()._locate_stake_input()
-        if field and (not self._on_event() or field.get_attribute('readonly') is not None
-                      or (field.get_attribute('type') or 'text').lower() not in ('text', 'number', 'tel')):
-            return selector, None, 'unsafe_stake_input'
-        return selector, field, error
-
-    def clear_betslip(self, **kwargs):
-        return self._is_betslip_clean_empty()[0]
-
-    def _is_betslip_clean_empty(self):
-        w = self._wrapper()
-        if not w or w[0] is not True or w[1] is not False or w[2]:
-            return False, 'unsafe_ticket_wrapper'
-        return super()._is_betslip_clean_empty()
-
-    def _find_selection_candidates(self, *, market, selection, market_id, selection_id, event_name):
-        if (not self._on_event() or self._cookie_visible() or not event_name or not market or not selection
-                or not all(re.fullmatch('[0-9]+', x or '') for x in (market_id, selection_id))
-                or _text(self.driver, '.event-detail-title') != event_name):
-            return None, []
+    def _rates_loaded(self):
         from playwright.sync_api import TimeoutError as PlaywrightTimeout
         try:
             self._page.locator(_RATE).first.wait_for(state='attached', timeout=self._action_timeout_s * 1000)
         except PlaywrightTimeout:
-            return None, []
-        if not self._is_betslip_clean_empty()[0]:
-            return None, []
-        teams = event_name.replace(' – ', ' - ').split(' - ')
-        label = selection
-        if len(teams) == 2 and selection in ('1', '2', 'X'):
-            label = {'1': teams[0], '2': teams[1], 'X': 'Remíza'}[selection]
-        key_pattern = rf'{self._event_id}-0-[0-9]+(?:d{market_id})?-{market_id}_{selection_id}'
-        candidates = []
-        for el in self.driver.query_all(_RATE):
-            if not el.is_visible():
-                continue
-            key = _evaluate(el, '''e => {
-              const f=Object.keys(e).filter(k=>k.startsWith('__reactFiber$'));
-              const key=f.length===1 && e[f[0]]?.memoizedProps?.oddKey;
-              const tips=e.querySelectorAll('[id^="tooltip_eventDetail_"]');
-              return tips.length===1 && tips[0].id==='tooltip_eventDetail_'+key ? key : null;
-            }''')
-            if not isinstance(key, str) or not re.fullmatch(key_pattern, key):
-                continue
-            if (_is_unsafe_control(el) or not _evaluate(el, '''(e,market)=>e.classList.contains("selectable") &&
-                    e.parentElement.firstElementChild.innerText.trim()===market''', market)
-                    or _text(el, ':scope > div:first-child') != label or not self._read_candidate_odds(el)):
-                return None, []
-            candidates.append(el)
-            self._target = (key, event_name, market, label, selection, selection_id)
-        return _RATE, candidates
-
-    def _read_candidate_odds(self, el):
-        return parse_odds_decimal(_text(el, ':scope > div:nth-child(2)'))
-
-    def _read_betslip_leg_info(self, leg_el):
-        info = super()._read_betslip_leg_info(leg_el)
-        w = self._wrapper()
-        if (not self._on_event() or not self._target or not w or w[0] is not True or w[1] is not False
-                or w[2] != [self._target[0]] or leg_el.get_attribute('data-selection-id') not in (None, self._target[5])
-                or _text(leg_el, '.event-name') != self._target[1]
-                or _text(leg_el, '.game-name > span:first-child') != self._target[2]
-                or _text(leg_el, '.game-name > span:last-child') != 'Tip: ' + self._target[3]):
-            info['suspended'] = True
-        elif not info['suspended']:
-            info['selection_id'] = self._target[5]
-        info['live_odds'] = parse_odds_decimal(_text(leg_el, '.tip-rate'))
-        return info
-
-    def _verify_betslip_leg_matches(self, leg_info, *, selection, selection_id):
-        return bool(self._target and not leg_info['suspended'] and self._target[4:] == (selection, selection_id))
+            return False
+        return True
 
     def submit_leg(self, prepared_leg, *, dry_run=True, **kwargs):
         self._offline(dry_run)

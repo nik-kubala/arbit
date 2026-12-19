@@ -44,6 +44,53 @@ class FortunaIdentityTests(unittest.TestCase):
             market_id='ufo:mkt:m1-k1', event_name='Slovan - Trnava',
         )
 
+    def test_owned_cleanup_requires_mounted_empty_marker_and_audits_refusals(self):
+        class Audit:
+            def __init__(self):
+                self.steps = []
+
+            def record_step(self, **kw):
+                self.steps.append(kw)
+
+        for case in ('unmounted', 'already_empty', 'delayed', 'no_marker', 'blocked', 'timeout'):
+            with self.subTest(case=case):
+                driver, state = _build_fortuna_match_driver()
+                adapter = FortunaSKAdapter(driver)
+                prepared = self.prepare(driver, adapter)
+                self.assertTrue(prepared.ready, prepared.reason)
+                audit = Audit()
+                legs = state['betslip_wrapper'].children[LEG]
+                marker = driver.elements['[data-test="betslip-empty"]']
+                remove = FakeElement(on_click=lambda _: legs.clear())
+                legs[0].children[REMOVE] = [remove]
+                if case in ('unmounted', 'already_empty'):
+                    legs.clear()
+                if case == 'already_empty':
+                    marker.append(FakeElement(text='Tiket je prázdny'))
+                if case == 'blocked':
+                    remove.assert_hit_target = Mock(side_effect=BrowserDriverError('blocked'))
+                if case == 'timeout':
+                    remove.on_click = Mock(side_effect=TimeoutError())
+                elapsed = 0
+
+                def hydrate(ms):
+                    nonlocal elapsed
+                    elapsed += ms
+                    if case == 'delayed' and not legs and elapsed >= 250 and not marker:
+                        marker.append(FakeElement(text='Tiket je prázdny'))
+
+                driver.wait_ms = hydrate
+                ok = case in ('already_empty', 'delayed')
+                self.assertEqual(adapter.clear_prepared_leg(prepared, audit=audit), ok)
+                self.assertEqual(remove.click_count, int(case in ('timeout', 'delayed', 'no_marker')))
+                self.assertEqual(state['submit_clicks'], 0)
+                step, = audit.steps
+                self.assertEqual(step['outcome'], 'ok' if ok else 'clear_incomplete')
+                if case in ('blocked', 'timeout'):
+                    self.assertEqual(step['meta']['hit_target'], 'unverified')
+                if case == 'delayed':
+                    self.assertTrue(marker)
+
     def test_conflicting_native_evidence_blocks_fast_and_generic_lookup(self):
         for fast in (True, False):
             for attrs in (

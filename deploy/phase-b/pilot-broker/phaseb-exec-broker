@@ -445,7 +445,7 @@ class _WarmBrowserPoolManager:
         self._closing: set[str] = set()
         self._close_failed = False
         self._slots: dict[str, _ManagedBrowserSlot] = {
-            bk: _ManagedBrowserSlot(bk) for bk in WARM_BOOKMAKER_ORDER
+            bk: _ManagedBrowserSlot(bk) for bk in (*WARM_BOOKMAKER_ORDER, "Tipos")
         }
         self._last_active_bookmaker: str | None = None
 
@@ -758,7 +758,10 @@ class _WarmBrowserPoolManager:
                 resp = super().goto(url, timeout_ms=timeout_ms)
                 deadline = time.monotonic() + 7.0
                 while time.monotonic() < deadline:
-                    if self._bk == "FortunaSK":
+                    if self._bk == "Tipos":
+                        if self.query_all('.ticket-main-wrapper') and self.query_all('.event-detail-content [data-test-role="rate"]'):
+                            break
+                    elif self._bk == "FortunaSK":
                         spinner = len(self.query_all("header#header svg.spinner")) > 0
                         has_auth = any(el.is_visible() for el in self.query_all("div#user-box-view"))
                         has_guest = any(el.is_visible() for el in self.query_all("button#login-btn"))
@@ -865,6 +868,9 @@ class _WarmBrowserPoolManager:
             slot.driver = _SettlingDriver(slot.client, session_id=session_id, bk=bookmaker)
             if bookmaker == "FortunaSK":
                 slot.adapter = FortunaSKAdapter(slot.driver, pilot_guard=pilot_guard, poll_interval_s=0.25)
+            elif bookmaker == "Tipos":
+                from surebet.execution.adapters.tipos import TiposDryRunAdapter
+                slot.adapter = TiposDryRunAdapter(slot.driver, poll_interval_s=0.25)
             else:
                 slot.adapter = NikeSKAdapter(slot.driver, pilot_guard=pilot_guard, poll_interval_s=0.25)
             slot.parked_url = "about:blank"
@@ -931,6 +937,17 @@ class _WarmBrowserPoolManager:
             return True
         slot.betslip_clean = _clear_betslip_dom(slot.bookmaker, slot.driver, slot.adapter, audit=audit)
         return slot.betslip_clean
+
+    def clear_prepared_slot(self, bookmaker, prepared, *, audit):
+        slot = self._slots[bookmaker]
+        with slot.lock:
+            if not self._refresh_slot_liveness_locked(slot):
+                return False
+            try:
+                slot.betslip_clean = slot.adapter.clear_prepared_leg(prepared, audit=audit) is True
+            except Exception:
+                slot.betslip_clean = False
+            return slot.betslip_clean
 
     def clear_slot(self, bookmaker: str, *, audit: Any = None) -> bool:
         slot = self._slots.get(bookmaker)
@@ -1013,12 +1030,12 @@ class _WarmBrowserPoolManager:
     def close_browser(self) -> None:
         """Close live slots concurrently; unconfirmed browsers stay quarantined."""
         live_bks: list[str] = []
-        for bk in WARM_BOOKMAKER_ORDER:
+        for bk in self._slots:
             slot = self._slots[bk]
             if slot.adapter is not None or slot.proc is not None or slot.xvfb is not None or slot.relay_cm is not None or slot.state != "off":
                 live_bks.append(bk)
         if len(live_bks) <= 1:
-            for bk in WARM_BOOKMAKER_ORDER:
+            for bk in self._slots:
                 self.close_slot(bk)
             return
         with ThreadPoolExecutor(max_workers=len(live_bks), thread_name_prefix="exec-close") as close_pool:
@@ -1028,7 +1045,7 @@ class _WarmBrowserPoolManager:
 
     def total_rss_mib(self) -> float | None:
         vals: list[float] = []
-        for bk in WARM_BOOKMAKER_ORDER:
+        for bk in self._slots:
             slot = self._slots[bk]
             with slot.lock:
                 if self._refresh_slot_liveness_locked(slot) and slot.rss_mib is not None:
@@ -1595,6 +1612,8 @@ class ExecBrokerHandler:
         self._cleanup_stopping = False
         self._active_audit_session: Any = None
         self._active_dry_run: bool = True
+        self._pair = WARM_BOOKMAKER_ORDER
+        self._pair_prepared = False
         self._last_activity_ts: float = 0.0
         self._prepared_cache: dict[str, Any] = {}
         self._touched_slots: set[str] = set()
@@ -1752,6 +1771,16 @@ class ExecBrokerHandler:
             pending = self._pending_warm_teardown_reason
 
         try:
+            if "Tipos" in self._pair:
+                try:
+                    self._browsers.close_slot("Tipos")
+                    # No unscoped cleanup on finish, including a lost preparation response.
+                    for bk in touched - {"Tipos"}:
+                        self._browsers.retire_slot(bk, reason="dry_cleanup_unverified")
+                    touched.clear()
+                except Exception:
+                    self._set_close_failed(True)
+                    pending = CLOSE_UNCONFIRMED
             if expected_session is not None and (full_cleanup or reason != "attempt_finished"):
                 try:
                     expected_session.close()
@@ -1778,6 +1807,7 @@ class ExecBrokerHandler:
                 self._active_attempt_id = None
                 self._active_audit_session = None
                 self._active_dry_run = True
+                self._pair = WARM_BOOKMAKER_ORDER
                 self._pending_warm_teardown_reason = None
             if pending:
                 self._stop_browsers(pending, full_cleanup=full_cleanup)
@@ -1934,7 +1964,7 @@ class ExecBrokerHandler:
         return None
 
     def _execute_prepare_one(self, bookmaker: str, p: Mapping[str, Any], session: Any) -> dict[str, Any]:
-        match_url = str(p.get("match_url") or DEFAULT_SESSION_URLS[bookmaker])
+        match_url = str(p.get("match_url") or DEFAULT_SESSION_URLS.get(bookmaker, ""))
         min_odds = _dec_or_none(p.get("min_acceptable_odds"))
         exp_odds = _dec_or_none(p.get("expected_odds"))
         entered = False
@@ -1957,12 +1987,13 @@ class ExecBrokerHandler:
                 market_id=p.get("market_id"),
                 event_name=p.get("event_name"),
                 expected_odds=exp_odds,
-                clear_betslip_if_non_empty=bool(p.get("clear_betslip_if_non_empty", False)),
+                clear_betslip_if_non_empty="Tipos" not in self._pair and bool(p.get("clear_betslip_if_non_empty", False)),
+                **({"fixture": p.get("fixture")} if bookmaker == "Tipos" else {}),
                 allow_balance_below_stake=bool(self._active_dry_run),
                 audit=session,
                 leg=p.get("leg"),
             )
-            if self._active_dry_run and not getattr(prep, "ready", False):
+            if "Tipos" not in self._pair and self._active_dry_run and not getattr(prep, "ready", False):
                 st_val = str(getattr(getattr(prep, "status", None), "value", getattr(prep, "status", "")) or "")
                 if st_val.lower() not in ("betslip_not_empty", "session_unhealthy", "logged_out"):
                     self._clear_betslip_after_dry_run(bookmaker, drv, adapter)
@@ -2114,6 +2145,12 @@ class ExecBrokerHandler:
             attempt_id = _validate_attempt_id(req.get("attempt_id"))
             if attempt_id is None:
                 return _json_err(400, "invalid_request", "Neplatné attempt_id.")
+            pair = req.get("pair", list(WARM_BOOKMAKER_ORDER))
+            if not isinstance(pair, list) or tuple(pair) not in (WARM_BOOKMAKER_ORDER, ("FortunaSK", "Tipos"), ("NikeSK", "Tipos")):
+                return _json_err(400, "invalid_pair", "Nepovolená dvojica.")
+            if "Tipos" in pair and (req.get("dry_run") is not True or _is_broker_live_allowed(self._env)
+                                    or not self._is_warm_pool()):
+                return _json_err(422, "dry_only", "Tipos vyžaduje výhradne skúšobný režim.")
             dry_run = bool(req.get("dry_run", True))
             if not dry_run and not _is_broker_live_allowed(self._env):
                 return _json_err(
@@ -2159,6 +2196,8 @@ class ExecBrokerHandler:
                     self._active_attempt_id = attempt_id
                     self._active_audit_session = sess
                     self._active_dry_run = dry_run
+                    self._pair = tuple(pair)
+                    self._pair_prepared = False
                     self._prepared_cache.clear()
                     self._touched_slots.clear()
                     self._last_activity_ts = time.monotonic()
@@ -2269,10 +2308,16 @@ class ExecBrokerHandler:
             books = tuple(raw_books) if isinstance(raw_books, list) and raw_books else WARM_BOOKMAKER_ORDER
         else:
             books = (req.get("bookmaker"),)
-        if any(not isinstance(b, str) or b not in ALLOWED_BOOKMAKERS for b in books):
-            return _json_err(400, "invalid_bookmaker", "Povolené sú len FortunaSK a NikeSK.")
-
         with self._state_lock:
+            if any(not isinstance(b, str) or b not in self._pair for b in books):
+                return _json_err(400, "invalid_bookmaker", "Kancelária nepatrí do dvojice.")
+            if "Tipos" in self._pair:
+                if (not self._active_dry_run or attempt_id != self._active_attempt_id
+                        or op not in ("prepare_parallel", "clear_betslips_and_park")
+                        or len(books) != 2 or set(books) != set(self._pair)):
+                    return _json_err(409, "dry_only", "Len príprava a vyčistenie skúšobnej dvojice.")
+                if op == "prepare_parallel" and (self._pair_prepared or _is_broker_live_allowed(self._env)):
+                    return _json_err(409, "prepare_retry_blocked", "Opakovaná príprava je zakázaná.")
             if self._starting_attempt or self._cleanup_in_flight or self._teardown_in_flight:
                 return _json_err(409, "single_flight_busy", "Prebieha štart alebo ukončenie pokusu.")
             if op in ("clear_betslips_and_park", "check_session_health"):
@@ -2295,11 +2340,14 @@ class ExecBrokerHandler:
                     and not self._prepare_blocked.isdisjoint(books)):
                 return _json_err(409, "prepare_retry_blocked", "Predchádzajúca príprava má neistý výsledok.")
             session = self._active_audit_session
+            if "Tipos" in self._pair and op == "prepare_parallel":
+                self._pair_prepared = True
             self._bookmaker_op_in_flight.update(books)
             self._last_activity_ts = time.monotonic()
             if op == "clear_betslips_and_park":
                 for bk in books:
-                    self._prepared_cache.pop(bk, None)
+                    if "Tipos" not in self._pair:
+                        self._prepared_cache.pop(bk, None)
                     self._submit_ready.pop(bk, None)
 
         try:
@@ -2373,13 +2421,21 @@ class ExecBrokerHandler:
                 if self._is_warm_pool():
                     if not self._browsers.has_active_slot(bk):
                         continue
-                    if not self._browsers.clear_slot(bk, audit=self._active_audit_session):
+                    if "Tipos" in self._pair:
+                        if bk not in self._touched_slots:
+                            continue
+                        clean = self._browsers.clear_prepared_slot(
+                            bk, self._prepared_cache.pop(bk, None), audit=self._active_audit_session)
+                        self._touched_slots.discard(bk)
+                    else:
+                        clean = self._browsers.clear_slot(bk, audit=self._active_audit_session)
+                    if not clean:
                         # Never report cleared; retire so a dirty slot cannot stay "ready".
                         failed.append(bk)
                         self._browsers.retire_slot(bk, reason="betslip_clear_unverified")
                         continue
                     cleared.append(bk)
-                    if park and self._browsers.desired_warm:
+                    if bk != "Tipos" and park and self._browsers.desired_warm:
                         parked[bk] = self._browsers.park_slot(bk, clear_betslip=False)
                 else:
                     # Legacy single browser manager best-effort clear

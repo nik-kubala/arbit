@@ -172,6 +172,9 @@ class _FakeWarmAdapter:
             raise RuntimeError("clear_betslip_boom")
         return self.clear_result
 
+    def clear_prepared_leg(self, prepared, *, audit=None):
+        return bool(prepared and prepared.ready and self.clear_betslip(audit=audit))
+
     def prepare_leg(
         self,
         match_url: str,
@@ -180,6 +183,7 @@ class _FakeWarmAdapter:
         stake_eur: int,
         min_acceptable_odds: Decimal,
         *,
+        fixture=None,
         selection_id=None,
         market_id=None,
         event_name=None,
@@ -574,7 +578,7 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
         close_log: list[tuple[str, float]] | None = None,
         drivers_by_bk: dict[str, _FakeWarmDriver] | None = None,
     ) -> Callable[..., dict[str, Any]]:
-        rss_map = rss_by_bk or {"FortunaSK": 395.2, "NikeSK": 412.8}
+        rss_map = rss_by_bk or {"FortunaSK": 395.2, "NikeSK": 412.8, "Tipos": 290.0}
         alive_map = alive_flags if alive_flags is not None else {"FortunaSK": True, "NikeSK": True}
         l_log = launch_log if launch_log is not None else []
         c_log = close_log if close_log is not None else []

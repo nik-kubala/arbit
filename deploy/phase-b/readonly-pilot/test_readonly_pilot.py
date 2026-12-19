@@ -4113,6 +4113,16 @@ class TestSessionLogoutAndCheckCLIs(unittest.TestCase):
         self.assertEqual(ctx_lo.exception.exit_code, 14)
         self.assertEqual((fortuna_dir / "Default" / "Network" / "Cookies").read_text(encoding="utf-8"), cookies_before)
 
+    def test_tipos_challenge_only_propagates_static_rule(self) -> None:
+        mod = self._load_vnc_login_module()
+        for rule in ("tipkurz.etipos.sk:selector:0", "www.etipos.sk:body:2", "www.etipos.sk:title:4"):
+            for value in (rule, rule + "?secret=example", "other.invalid:body:1"):
+                report = {"gate": {"blocked": True, "kind": "challenge_2fa", "rule": value, "reason": "private"}}
+                verdict = mod._evaluate_probe_report_session(report, "Tipos")
+                self.assertEqual(verdict.get("gate_rule"), rule if value == rule else None)
+                self.assertTrue(verdict["needs_attention"])
+                self.assertNotIn("private", str(verdict))
+
     def test_session_verdict_preserves_inconclusive_guest_and_challenge(self) -> None:
         mod = self._load_vnc_login_module()
         for fields, expected, reason in (

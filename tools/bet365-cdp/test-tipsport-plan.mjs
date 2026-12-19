@@ -266,4 +266,24 @@ assert.ok(workZ2.viewJobs[0].view === 'WINNER_WHOLE_MATCH', 'po rezerve pokrýva
   assert.ok(picks.filter(id => id[0] === 'f').length >= 5, 'dopĺňanie nečítaných pokračuje (neverShare)');
 }
 
+// Čerstvá hlavička a nula klasifikovaných kľúčov nesmú schovať staré natívne ceny.
+{
+  const mb = new MatchBook(), t = 100000;
+  for (const id of ['near', 'thin', 'rich']) mb.observe(id, {
+    start: t + (id === 'near' ? 1000 : 80000), detailAt: t - 10000,
+  }, t);
+  const p = {at: t, scheduling: {tipsport: {rows: {near: [0,0,0,null,0,0]},
+    native_due: {thin: [t - 8000, 1], rich: [t - 7000, 50]}}}};
+  const args = {now: t, matches: mb, views: new ViewBook(), budgetRps: 0.02, cfg: {detailCycleSec: 60},
+    discovery: {complete: true, finishedAt: t}, plan: p};
+  const w = planNext(args);
+  assert.equal(w.detailBudget.cap, 1);
+  assert.equal(pickDetail(w.detailJobs, [], w.shares).id, 'rich');
+  assert.equal(pickDetail(w.detailJobs, [{nativeRepair: true}], w.shares).id, 'near');
+  mb.get('rich').detailAt = t - 1;
+  assert.equal(pickDetail(planNext(args).detailJobs, [], w.shares).id, 'thin');
+  mb.get('thin').detailBackoffUntil = t + 60;
+  assert.equal(pickDetail(planNext(args).detailJobs, [], w.shares).id, 'near');
+}
+
 console.log('tipsport-plan: všetky testy prešli');

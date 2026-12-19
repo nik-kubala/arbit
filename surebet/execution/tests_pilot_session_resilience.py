@@ -385,6 +385,48 @@ class TestPilotSessionKeeper(unittest.TestCase):
                 self.assertEqual(result["NikeSK"]["outcome"], "manual_vnc_required")
                 self.assertIsNone(store.get_session("NikeSK").last_keepalive_at)
 
+    def test_expired_vnc_requires_positive_inactivity_before_checks_resume(self) -> None:
+        now = 1765910000.0
+        bridge = _FakeSessionBridge()
+        with PilotStore(":memory:", clock=lambda: now) as store:
+            store.update_session_state("Tipos", {"status": "login_in_progress", "login_active": True},
+                                       now_ts=now - 3600)
+            store.update_session_state("NikeSK", {"status": "logged_in", "logged_in": True}, now_ts=now - 680)
+            keeper = PilotSessionKeeper(store, bridge, clock=lambda: now, sleep_fn=lambda _: None)
+            state = {"ok": True, "bookmaker": "Tipos", "schema": "surebet.phase_b.vnc_login_status.v1",
+                     "status": "inactive", "active": False, "active_units": [], "dry_run": False}
+            bridge.login_status = lambda bk: state
+            for extra in ({}, {"vnc_service_active": True}, {"vnc_service_active": False, "bookmaker": "NikeSK"},
+                          {"bookmaker": "Tipos", "active_units": ["other"]}):
+                state.update(extra)
+                keeper.run_cycle()
+                self.assertTrue(store.get_session("Tipos").login_active)
+                self.assertEqual(bridge.calls, [])
+            state["active_units"] = []
+            keeper.run_cycle()
+            self.assertFalse(store.get_session("Tipos").login_active)
+            self.assertFalse(store.get_session("Tipos").logged_in)
+            self.assertEqual(bridge.calls, [("keepalive", "NikeSK")])
+            self.assertEqual(store.get_session("NikeSK").checked_at, now)
+
+    def test_tipos_periodic_probe_never_uses_warm_slot_or_retries_challenge(self) -> None:
+        now = 1765910000.0
+        bridge = _FakeSessionBridge()
+        seen = []
+        def check(bm):
+            seen.append(bm)
+            return {"bookmaker": bm, "ok": True, "status": "needs_attention",
+                    "gate_kind": "challenge_2fa", "logged_in": False, "guest_detected": True}
+        bridge.check = check
+        with PilotStore(":memory:", clock=lambda: now) as store:
+            store.update_session_state("Tipos", {"status": "logged_in", "logged_in": True}, now_ts=now - 700)
+            keeper = PilotSessionKeeper(store, bridge, clock=lambda: now, sleep_fn=lambda _: None)
+            keeper.run_cycle()
+            keeper.run_cycle(now_ts=now + 1800)
+            self.assertEqual(seen, ["Tipos"])
+            self.assertEqual(bridge.calls, [])
+            self.assertTrue(store.get_session("Tipos").manual_vnc_required)
+
     def test_serialized_keepalive_stagger_and_balance_update(self) -> None:
         now = 1765910000.0
         sleeps: list[float] = []

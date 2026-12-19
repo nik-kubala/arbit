@@ -566,6 +566,8 @@ class TiposAdapter(Adapter):
         if setter is not None:
             missed = (lane == "http" and self._last_capacity is not None
                       and self._last_capacity["missed_matched_targets"] > 0)
+            if lane == "http" and self._last_capacity and not self.fast_cycle_sec:
+                target = min(target, self._last_capacity["shortest_target_sec"])
             setter(elapsed > target or missed, pending=pending, overdue=overdue)
 
     def _call_events(self, sport: str, games: list[int] | None, top: int, skip: int,
@@ -634,7 +636,9 @@ class TiposAdapter(Adapter):
                 if entry is not None and entry.active_arb_candidate:
                     active_arb_sports.add(st.sport)
         target = max(15.0, float(self.fast_cycle_sec or self.cycle_sec))
-        priority_target = target * 0.5
+        # Bez samostatnej rýchlej vrstvy obslúži prioritné športy celý prechod.
+        # Jeho spodnú hranicu určuje spoločný AdaptiveRate, nie počet workerov.
+        priority_target = target * 0.5 if self.fast_cycle_sec else min(target * 0.5, 60.0)
         tasks = [
             ScheduledTask(
                 fixture_id=s,

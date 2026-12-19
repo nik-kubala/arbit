@@ -56,6 +56,52 @@ class TiposTest(unittest.TestCase):
         self.assertFalse(self.page.evaluate('window.__submits?.length'))
         self.assertFalse(self.page.evaluate('window.__clicks?.some(c=>c.trap)'))
 
+    def _cdp_adapter(self):
+        from .driver import ActiveCdpPageDriver, NavigationResponse
+        from .tipos import TiposDryRunAdapter
+
+        page = self.page
+        session = self.context.new_cdp_session(page)
+
+        class Driver(ActiveCdpPageDriver):
+            def _send(self, method, params=None, *, timeout=None):
+                return session.send(method, params or {})
+
+            def goto(self, url, *, timeout_ms=20000):
+                response = page.goto(url, timeout=timeout_ms)
+                page.wait_for_selector('[data-test-role="rate"]', state='attached')
+                self._invalidate_doc_cache()
+                return NavigationResponse(page.url, status=response.status)
+
+        return TiposDryRunAdapter(Driver(None, session_id='offline'), action_timeout_s=1)
+
+    def test_cdp_preparation_and_owned_removal(self):
+        adapter = self._cdp_adapter()
+        leg = adapter.prepare_leg(**self.args, fixture='555')
+        self.assertTrue(leg.ready, leg.reason)
+        self.assertEqual(leg.potential_payout_cents, 1470)
+        for action in (adapter.submit_leg, adapter.cancel_leg_online):
+            with self.assertRaises(LiveExecutionForbiddenError):
+                action(leg)
+        self.assertTrue(adapter.clear_prepared_leg(leg))
+        self.assertEqual(self.page.evaluate('ticketWrapper.tickets[0].selections'), [])
+
+    def test_cdp_foreign_and_one_click(self):
+        for flag in ('otb_enabled', 'foreign_slip'):
+            self.server.configure(**{flag: True})
+            adapter = self._cdp_adapter()
+            leg = adapter.prepare_leg(**self.args, fixture='555', clear_betslip_if_non_empty=True)
+            self.assertFalse(leg.ready)
+            self.assertFalse(adapter.clear_prepared_leg(leg))
+            self.assertEqual(self.page.evaluate('window.__clicks'), [])
+            self.server.configure(**{flag: False})
+        adapter = self._cdp_adapter()
+        leg = adapter.prepare_leg(**self.args, fixture='555')
+        self.assertTrue(leg.ready, leg.reason)
+        self.page.evaluate('ticketWrapper.tickets[0].selections[0].key="other"')
+        self.assertFalse(adapter.clear_prepared_leg(leg))
+        self.assertEqual(self.page.evaluate('ticketWrapper.tickets[0].selections[0].key'), 'other')
+
     def test_cookie_exact_pick_stake_and_halt(self):
         self.server.configure(cookie_banner=True)
         leg = self.adapter.prepare_leg(**self.args)

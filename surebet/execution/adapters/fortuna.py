@@ -38,6 +38,7 @@ from .base import (
     AdapterPrepareStatus,
     BaseBrowserExecutionAdapter,
     SELECTOR_STATUS_HYBRID_LIVE_R21,
+    _GUARD_ERRORS,
     _first_element_text,
     _hit_proof_scope,
     _is_unsafe_control,
@@ -45,14 +46,6 @@ from .base import (
     _norm_text,
 )
 from .driver import ActiveCdpElement, BrowserDriverError, BrowserElement, PlaywrightElement
-
-_GUARD_ERRORS: tuple[type[Exception], ...] = (BrowserDriverError, TimeoutError)
-try:
-    from playwright.sync_api import Error as PlaywrightError
-except ImportError:  # CDP-only installation
-    pass
-else:
-    _GUARD_ERRORS += (PlaywrightError,)
 
 _MODAL = ('.bonus-manager-popup-root .bonus-popup-toast, #CybotCookiebotDialog, '
           '#notification-hub-app[role="dialog"]')
@@ -615,11 +608,7 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
                 xy, reason = self._prepare_click_target(controls[0])
                 if xy and not reason:
                     controls[0].click(timeout_ms=800)
-                    for _ in range(10):
-                        self._driver.wait_ms(75)
-                        ok, reason = self._confirmed_empty()
-                        if ok:
-                            break
+                    ok, reason = self._wait_for_empty()
                 elif hasattr(self, "_occlusion_meta"):
                     meta = self._occlusion_meta(selector=selector)
                 else:

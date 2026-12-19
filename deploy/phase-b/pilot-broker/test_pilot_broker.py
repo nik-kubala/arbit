@@ -1115,6 +1115,7 @@ class TestPilotBroker(unittest.TestCase):
                 )
                 # 7 books x 4 manual actions: exact helper argv, canonical name verbatim.
                 expect_sub = {
+                    "login-status": "status",
                     "login-start": "start",
                     "login-stop": "stop",
                     "check": "check-session",

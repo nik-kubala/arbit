@@ -2603,7 +2603,7 @@ def test_full_scheduler_priority_deadline():
             cap = ad.status()["capacity"]
             assert cap["overlap_matches"] == 1 and cap["priority_candidates"] == cap["priority_sports"] == 0
     clock.t += 120
-    assert wait_after_pass() == 90
+    assert wait_after_pass() == 60
     cap = ad.status()["capacity"]
     assert cap["overlap_available"] and cap["priority_candidates"] == cap["priority_open"] == 1
     details = client.rows["41"][0][1]["GameGroups"][0]["Games"][0]["Details"]
@@ -2611,7 +2611,7 @@ def test_full_scheduler_priority_deadline():
     before = clock.t
     clock.t += 1
     assert ad.status()["capacity"]["priority_sports"] == 1
-    assert wait_after_pass() == 90
+    assert wait_after_pass() == 60
     coverage = ad._prematch_coverage()
     assert not coverage.complete and coverage.pending == {"sports": 0, "markets": 1}
     assert ad.status()["short_details"]["41"][fid]["skip"] == 0
@@ -2627,7 +2627,7 @@ def test_full_scheduler_priority_deadline():
     assert not ad.status()["short_details"]
     client.declared.clear()
     details.append(missing)
-    assert wait_after_pass() == 90
+    assert wait_after_pass() == 60
     assert ad._prematch_coverage().complete and not ad.status()["short_details"]
     categories = client.categories
 
@@ -2641,7 +2641,7 @@ def test_full_scheduler_priority_deadline():
     client.declared["41"] = len(client.rows["41"]) + 1
     assert wait_after_pass() == 180
     client.declared.clear()
-    assert wait_after_pass() == 90
+    assert wait_after_pass() == 60
     client.fail = api.ApiError("categories: proxy_error")
     assert wait_after_pass() == 180
     client.fail = None
@@ -2668,7 +2668,7 @@ def test_native_rate_demand_and_split():
     adapter.cycle()
     assert len(client.http.flags) == 1 and client.http.flags[0][0] is False and client.http.flags[0][2] == 0
     adapter.boost([str(client.rows["41"][0][1]["Id"])])
-    clock.t += 91  # prioritný cieľ 90 s, celý katalóg sa stále zmestí do 180 s
+    clock.t += 61  # prioritný cieľ 60 s, celý katalóg sa stále zmestí do 180 s
     adapter.cycle()
     assert client.http.flags[-1] == (True, 0, 0)
     adapter.cycle()

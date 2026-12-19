@@ -53,7 +53,18 @@ PILOT_BOOKMAKERS: tuple[str, str] = (PILOT_LEG1_BOOKMAKER, PILOT_LEG2_BOOKMAKER)
 PILOT_BOOKMAKERS_SET: frozenset[str] = frozenset(PILOT_BOOKMAKERS)
 
 # Canonical session books (ordered): manual login/check/logout/headless sessions only.
-# Execution, warm, automation, relogin and keepalive stay strictly PILOT_BOOKMAKERS.
+# Submit, warm, automation, relogin and keepalive stay strictly PILOT_BOOKMAKERS.
+PILOT_DRY_PAIRS = (PILOT_BOOKMAKERS, ("FortunaSK", "Tipos"), ("NikeSK", "Tipos"))
+
+
+def pilot_pair(books, *, dry_run: bool) -> tuple[str, str] | None:
+    if len(books) != 2:
+        return None
+    for pair in PILOT_DRY_PAIRS if dry_run is True else (PILOT_BOOKMAKERS,):
+        if pair[0] in books and pair[1] in books:
+            return pair
+    return None
+
 SESSION_BOOKMAKERS: tuple[str, ...] = (
     "FortunaSK",
     "NikeSK",
@@ -895,7 +906,8 @@ class PilotPrepareRequest:
     metadata: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_META)
 
     def __post_init__(self) -> None:
-        validate_pilot_bookmaker(self.bookmaker)
+        if self.bookmaker != "Tipos" or self.leg_role != LegRole.LEG2:
+            validate_pilot_bookmaker(self.bookmaker)
         if not isinstance(self.leg_role, LegRole):
             raise TypeError("leg_role must be a LegRole")
         require_strict_int(self.stake_cents, "stake_cents", min_val=1, max_val=PILOT_HARD_MAX_STAKE_CENTS)
@@ -940,7 +952,8 @@ class PilotPrepareResult:
     def __post_init__(self) -> None:
         if not isinstance(self.status, PrepareStatus):
             raise TypeError("status must be a PrepareStatus")
-        validate_pilot_bookmaker(self.bookmaker)
+        if self.bookmaker != "Tipos":
+            validate_pilot_bookmaker(self.bookmaker)
         object.__setattr__(self, "observed_at", require_finite_ts(self.observed_at, "observed_at"))
         if self.live_odds is not None:
             object.__setattr__(self, "live_odds", coerce_exact_odds(self.live_odds, "live_odds"))
@@ -3070,11 +3083,9 @@ def build_latency_waterfall(
     age2_ms = int(round(max(0.0, (det - obs2) * 1000.0))) if (det is not None and obs2 is not None) else None
 
     src_legs = legs if isinstance(legs, Mapping) else {}
-    norm_legs = {
-        PILOT_LEG1_BOOKMAKER: _normalize_waterfall_leg(src_legs.get(PILOT_LEG1_BOOKMAKER)),
-        PILOT_LEG2_BOOKMAKER: _normalize_waterfall_leg(src_legs.get(PILOT_LEG2_BOOKMAKER)),
-    }
-    bmodes = {norm_legs[bk]["browser_mode"] for bk in PILOT_BOOKMAKERS}
+    pair = pilot_pair(src_legs, dry_run=norm_mode == "dry_run") or PILOT_BOOKMAKERS
+    norm_legs = {bk: _normalize_waterfall_leg(src_legs.get(bk)) for bk in pair}
+    bmodes = {leg["browser_mode"] for leg in norm_legs.values()}
     if bmodes == {"warm"}:
         top_bmode = "warm"
     elif bmodes == {"cold_fallback"}:
@@ -3082,14 +3093,8 @@ def build_latency_waterfall(
     else:
         top_bmode = "mixed"
 
-    ready_candidates = [
-        t
-        for t in (
-            norm_legs[PILOT_LEG1_BOOKMAKER]["ready_for_submit_at"],
-            norm_legs[PILOT_LEG2_BOOKMAKER]["ready_for_submit_at"],
-        )
-        if t is not None
-    ]
+    ready_candidates = [leg["ready_for_submit_at"] for leg in norm_legs.values()
+                        if leg["ready_for_submit_at"] is not None]
     ref_ready_at = bar_at or (max(ready_candidates) if ready_candidates else fin_at)
     det_to_ready = (
         int(round(max(0.0, (ref_ready_at - det) * 1000.0)))
@@ -3114,8 +3119,8 @@ def build_latency_waterfall(
         "schema_version": PILOT_LATENCY_WATERFALL_SCHEMA,
         "mode": norm_mode,
         "browser_mode": top_bmode,
-        "leg1_bookmaker": PILOT_LEG1_BOOKMAKER,
-        "leg2_bookmaker": PILOT_LEG2_BOOKMAKER,
+        "leg1_bookmaker": pair[0],
+        "leg2_bookmaker": pair[1],
         "leg1_odds_observed_at": obs1,
         "leg2_odds_observed_at": obs2,
         "oldest_odds_at": oldest_odds,

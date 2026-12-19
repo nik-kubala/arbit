@@ -69,7 +69,7 @@ ALLOWED_BOOKMAKERS: tuple[str, str] = ("FortunaSK", "NikeSK")
 ALLOWED_BOOKMAKER_SET: frozenset[str] = frozenset(ALLOWED_BOOKMAKERS)
 ALLOWED_SESSION_ACTIONS: frozenset[str] = frozenset(("login-start", "login-stop", "check", "logout"))
 ALLOWED_BRIDGE_SESSION_ACTIONS: frozenset[str] = frozenset(
-    ("login-start", "login-stop", "check", "logout", "keepalive", "relogin")
+    ("login-start", "login-stop", "check", "logout", "keepalive", "relogin", "login-status")
 )
 KEEPALIVE_STATUSES: frozenset[str] = frozenset(
     ("idle", "ok", "deferred_cpu_psi", "deferred_busy", "logged_out", "relogin_ok", "relogin_failed", "error")
@@ -1217,7 +1217,7 @@ class UnixSocketSessionBridge:
     ) -> dict[str, Any]:
         if action not in ALLOWED_BRIDGE_SESSION_ACTIONS:
             raise PilotApiError(400, "invalid_request", "Nepovolená akcia relácie.")
-        if action in ALLOWED_SESSION_ACTIONS:
+        if action in ALLOWED_SESSION_ACTIONS or action == "login-status":
             if bookmaker not in SESSION_BOOKMAKERS_SET:
                 raise PilotApiError(400, "invalid_bookmaker", extra={"allowed": list(SESSION_BOOKMAKERS)})
         elif bookmaker not in ALLOWED_BOOKMAKER_SET:
@@ -1266,6 +1266,9 @@ class UnixSocketSessionBridge:
 
     def login_start(self, bookmaker: str, *, before_send: Callable[[], None] | None = None) -> dict[str, Any]:
         return self._call("login-start", bookmaker, before_send=before_send)
+
+    def login_status(self, bookmaker: str) -> dict[str, Any]:
+        return self._call("login-status", bookmaker, timeout_sec=8.0)
 
     def login_stop(self, bookmaker: str) -> dict[str, Any]:
         return self._call("login-stop", bookmaker)

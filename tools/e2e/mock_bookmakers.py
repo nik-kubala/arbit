@@ -1867,10 +1867,15 @@ class _BookmakerServer:
                           '<div class="event-name">' + data.eventName + '</div>' +
                           '<div class="game-name"><span class="blk">' + m.label + '</span>' +
                             '<span class="blk">Tip: ' + btn.text + '</span></div>' +
+                          '<button type="button" data-test-role="tips__remove">Odstrániť</button>' +
                           '<div class="tip-rate" id="tipos-slip-odds">' + slipComma + '</div>' +
                         '</div>' +
                         '<input type="text" data-test-role="summary__total-stake" value="10">' +
                         '<span data-test-role="summary__possible-win" id="tipos-slip-payout"></span>';
+                      slipEl.querySelector('[data-test-role="tips__remove"]').onclick = () => {{
+                        ticketWrapper.tickets[0].selections = [];
+                        slipEl.innerHTML = '<div>Váš tiket neobsahuje žiadne tipy.</div>';
+                      }};
                       window.__wireSlipStake({{
                         input: slipEl.querySelector('input[data-test-role="summary__total-stake"]'),
                         payout: slipEl.querySelector('[data-test-role="summary__possible-win"]'),

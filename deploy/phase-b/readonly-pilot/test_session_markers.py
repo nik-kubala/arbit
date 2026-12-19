@@ -144,6 +144,33 @@ class TestFiveBookSessionMarkers(unittest.TestCase):
         self.assertTrue(rep["metadata"]["auth_markers"])
         self.assertIsNone(rep["metadata"]["balance_minor"])
 
+    def test_tipos_sms_navigation_is_not_a_challenge_but_otp_wins(self) -> None:
+        nav = 'SMS tipovanie SMS klub Doba prihlásenia: 00h 15m Môj účet Odhlásiť sa'
+        nodes = {LOGOUT_SEL: [_Node(text='Odhlásiť sa', href='/logout')]}
+        def inspect_page(extra, text):
+            return _report(_Page(TIPOS_URL, nodes | extra, body_text=nav + text), 'Tipos', TIPOS_URL)
+        self.assertTrue(inspect_page({}, '')['logged_in'])
+        otp = 'input[autocomplete="one-time-code"]'
+        for report in (inspect_page({otp: [_Node()]}, ''), inspect_page({}, ' Overovací kód')):
+            self.assertFalse(report['logged_in'])
+            self.assertEqual(report['gate']['kind'], 'challenge_2fa')
+
+    def test_tipos_security_menu_is_not_an_otp_prompt(self) -> None:
+        label = "Dvojfaktorové overenie"
+        menu = 'nav a[href], [role="navigation"] a[href]'
+        nodes = {LOGOUT_SEL: [_Node(text="Odhlásiť sa", href="/logout")], menu: [_Node(text=label)]}
+        def inspect(text=label, title="", extra=None):
+            page = _Page(TIPOS_URL + "?private=hidden", nodes | (extra or {}), body_text=text, title=title)
+            return _report(page, "Tipos", TIPOS_URL)
+        self.assertTrue(inspect()["logged_in"])
+        for rep in (inspect(title=label), inspect(label + "\\n" + label),
+                    inspect(label + " Overovací kód"), inspect(extra={menu: [_Node(text=label, visible=False)]}),
+                    inspect(extra={'input[autocomplete="one-time-code"]': [_Node()]})):
+            self.assertFalse(rep["logged_in"])
+            self.assertEqual(rep["gate"]["kind"], "challenge_2fa")
+            self.assertRegex(rep["gate"]["rule"], r"^tipkurz\.etipos\.sk:(body|title|selector):[0-9]+$")
+            self.assertNotIn("hidden", str(rep["gate"]))
+
     def test_prihlasenie_guest_beats_both_newsletter_and_account_logout(self) -> None:
         for label in ("Prihlásenie", "Prihlásenie sa"):
             for sel, href in (('a[href*="odhlas" i]', "/newsletter/odhlasenie"), (LOGOUT_SEL, "/logout")):
