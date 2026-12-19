@@ -171,6 +171,49 @@ class TestFiveBookSessionMarkers(unittest.TestCase):
             self.assertRegex(rep["gate"]["rule"], r"^tipkurz\.etipos\.sk:(body|title|selector):[0-9]+$")
             self.assertNotIn("hidden", str(rep["gate"]))
 
+    def test_tipos_hidden_login_template_is_not_an_active_challenge(self) -> None:
+        marker = "Zadajte overovací kód"
+        form = "header.header .header__login-form .login-form#header__login-form__container"
+        account = 'header.header .top-row__desktop-buttons a.header__btn--secondary[href="#"]'
+        timer = 'header.header .top-row__desktop-buttons .user-information__logged-in-time'
+        nodes = {account: [_Node(text="Môj účet")], timer: [_Node(text="Doba prihlásenia: 00h 15m")],
+                 form: [_Node(text=marker, visible=False)], PASSWORD_SEL: [_Node(visible=False)]}
+
+        class Page(_Page):
+            def locator(self, selector):
+                loc = super().locator(selector)
+                if selector == form:
+                    loc._resolve_single_node_id = lambda: 23
+                return loc
+
+            def _send(self, method, params):
+                if method != "CSS.getComputedStyleForNode" or params != {"nodeId": 23}:
+                    raise AssertionError(method)
+                return {"computedStyle": [{"name": "display", "value": self.display}]}
+
+        def check(extra=None, text=marker, title="", display="none"):
+            page = Page(TIPOS_URL, nodes | (extra or {}), body_text=text, title=title)
+            page.display = display
+            return _report(page, "Tipos", TIPOS_URL)
+
+        self.assertEqual(check()["status"], "logged_in")
+        for extra in ({account: []}, {timer: []}, {account: [_Node(text="Môj účet", disabled=True)]},
+                      {timer: [_Node(text="Doba prihlásenia:")]}, {timer: [_Node(text="Doba prihlásenia: 00h 00m", visible=False)]}):
+            self.assertEqual(check(extra)["reason"], "probe_inconclusive")
+        for rep in (check(display="block"), check(display=""), check(title=marker),
+                    check({form: []}), check(text=marker + " " * 4100 + marker),
+                    check({'input[autocomplete="one-time-code"]': [_Node()]})):
+            self.assertEqual(rep["gate"]["kind"], "challenge_2fa")
+            self.assertFalse(rep["logged_in"])
+        self.assertEqual(check({PASSWORD_SEL: [_Node()]})["status"], "logged_out")
+        self.assertEqual(check({GUEST_LOGIN_SEL: [_Node(text="Prihlásiť sa")]})["status"], "logged_out")
+        self.assertEqual(check({CAPTCHA_SEL: [_Node()]})["gate"]["kind"], "captcha")
+        page = Page(TIPOS_URL, nodes, body_text=marker)
+        def detached(*args):
+            raise RuntimeError("detached")
+        page._send = detached
+        self.assertEqual(_report(page, "Tipos", TIPOS_URL)["reason"], "probe_inconclusive")
+
     def test_prihlasenie_guest_beats_both_newsletter_and_account_logout(self) -> None:
         for label in ("Prihlásenie", "Prihlásenie sa"):
             for sel, href in (('a[href*="odhlas" i]', "/newsletter/odhlasenie"), (LOGOUT_SEL, "/logout")):

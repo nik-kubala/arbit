@@ -930,6 +930,32 @@ def _matched_control_selectors(page: Any, selectors: tuple[str, ...], labels: fr
     return matched
 
 
+def _tipos_dormant_code(page: Any, marker: str, body: str) -> bool:
+    # ReadOnlyCdpLocator.inner_text parses HTML, including the display:none login template.
+    form = page.locator("header.header .header__login-form .login-form#header__login-form__container")
+    if body.count(marker) != 1 or form.count() != 1 or form.inner_text().lower().count(marker) != 1:
+        return False
+    node_id = form._resolve_single_node_id()
+    if not node_id:
+        return False
+    styles = page._send("CSS.getComputedStyleForNode", {"nodeId": node_id})
+    return any(s.get("name") == "display" and s.get("value") == "none"
+               for s in styles.get("computedStyle", ()))
+
+
+def _tipos_account_visible(page: Any) -> bool:
+    header = "header.header .top-row__desktop-buttons"
+    account = page.locator(header + ' a.header__btn--secondary[href="#"]')
+    timer = page.locator(header + " .user-information__logged-in-time")
+    if account.count() != 1 or timer.count() != 1:
+        return False
+    button, clock = account.first, timer.first
+    return (button.is_visible() and _node_is_enabled(button) and _control_labels(button) == {"moj ucet"}
+            and clock.is_visible() and re.fullmatch(r"doba prihlasenia:\s*\d{1,2}\s*h\s*[0-5]?\d\s*m",
+                                                     _fold_control_label(clock.inner_text())) is not None
+            and button.is_visible() and _node_is_enabled(button) and clock.is_visible())
+
+
 def _parse_eur_balance_from_text(text: str) -> tuple[int | None, str | None, str | None]:
     if not text:
         return None, None, None
@@ -1100,7 +1126,8 @@ def _inspect_session_dom(page: Any, bookmaker: str, final_url: str, redirect_cha
     # 2. Blocking challenge / WAF / CAPTCHA / 2FA / Maintenance / Geo-block checks.
     title_low = (page.title() or "").lower()
     body_loc = page.locator("body")
-    body_text_sample = (body_loc.first.inner_text()[:4000] if body_loc.count() > 0 else "").lower()
+    body = body_loc.first.inner_text() if body_loc.count() > 0 else ""
+    body_text_sample = body[:4000].lower()
     combined_low = f"{title_low}\n{body_text_sample}"
 
     for sel in WAF_SELECTORS:
@@ -1144,8 +1171,12 @@ def _inspect_session_dom(page: Any, bookmaker: str, final_url: str, redirect_cha
                 gate_reason=f"2fa_selector:{sel}",
                 gate_rule=f"{host}:selector:{index}" if bookmaker == "Tipos" else None,
             )
+    challenge_body = body.lower() if bookmaker == "Tipos" else body_text_sample
     for index, marker in enumerate(TWOFA_TEXT_MARKERS):
-        if marker in combined_low:
+        if marker in title_low or marker in challenge_body:
+            if (bookmaker == "Tipos" and host == "tipkurz.etipos.sk" and index == 2
+                    and marker not in title_low and _tipos_dormant_code(page, marker, challenge_body)):
+                continue
             # Only a single standalone security settings link, never a title, input or second prompt.
             if (bookmaker == "Tipos" and index in (0, 1, 4) and marker not in title_low
                     and body_text_sample.count(marker) == 1 and len(body_text_sample) < 4000):
@@ -1401,7 +1432,7 @@ def _inspect_session_dom(page: Any, bookmaker: str, final_url: str, redirect_cha
 
     if bookmaker in BOOKMAKER_TOP_ORIGIN_HOSTS:
         # Visible explicit login control (guest) outranks logout control; balances/PII
-        # are never read for these books (logout control is the only auth proof).
+        # are never read for these books. Tipos keeps logout inside a collapsed menu.
         login_hits = _matched_control_selectors(page, SESSION_GUEST_CONTROLS, _LOGIN_LABELS)
         for sel in login_hits:
             if sel not in guest_markers:
@@ -1422,8 +1453,10 @@ def _inspect_session_dom(page: Any, bookmaker: str, final_url: str, redirect_cha
                 has_login_input=visible_pw,
                 has_dormant_pw=dormant_pw_only,
             )
-        logout_hits = _matched_control_selectors(page, SESSION_LOGOUT_CONTROLS, _LOGOUT_LABELS, logout=True)
-        if logout_hits:
+        auth_markers = _matched_control_selectors(page, SESSION_LOGOUT_CONTROLS, _LOGOUT_LABELS, logout=True)
+        if bookmaker == "Tipos" and host == "tipkurz.etipos.sk" and _tipos_account_visible(page):
+            auth_markers.append("tipos:account_and_session_timer")
+        if auth_markers:
             return _make_report(
                 logged_in=True,
                 status="logged_in",
@@ -1431,7 +1464,7 @@ def _inspect_session_dom(page: Any, bookmaker: str, final_url: str, redirect_cha
                 gate_blocked=False,
                 gate_kind="none",
                 gate_reason="ok",
-                auth_markers=logout_hits,
+                auth_markers=auth_markers,
                 has_login_input=False,
                 has_dormant_pw=dormant_pw_only,
             )
