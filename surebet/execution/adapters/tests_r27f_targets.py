@@ -26,6 +26,7 @@ from surebet.execution.adapters.synottip import SYNOTTIP_DRY_RUN_SELECTORS, Syno
 from surebet.execution.adapters.tests_adapters import FakeElement, _build_fortuna_match_driver
 from surebet.execution.adapters.tipos import (
     TIPOS_ACTIVE_SELECTORS,
+    TiposAdapter,
     TiposDryRunAdapter,
     _build_allowed_labels,
     _tab_click_target,
@@ -1086,6 +1087,7 @@ class TestFortunaPrePressTargetChangedRetry(unittest.TestCase):
     innerSet.onclick = () => {{
       tabMain.className = 'text-truncate col';
       tabSet.className = 'text-truncate selected col';
+      history.replaceState(null, '', '/zapas/{event_id}cxx87?gameGroup=74');
       document.getElementById('games').innerHTML = `
         <div data-test-role="event-game">
           <div class="game-label-wrapper"><h6 class="game-label">1. set - Víťaz</h6></div>
@@ -1139,6 +1141,41 @@ class TestFortunaPrePressTargetChangedRetry(unittest.TestCase):
                 self.assertEqual(ad._target[0], key)
             finally:
                 browser.close()
+
+    def test_on_event_allows_only_strict_game_group_query_on_dry_adapters(self) -> None:
+        tipos_url = "https://tipkurz.etipos.sk/zapas/3066369cxx87"
+        syn_url = "https://sport.synottip.sk/zapas/4015890cxx89"
+
+        for ad_cls, base_url, ev_id, maker in (
+            (TiposDryRunAdapter, tipos_url, "3066369", _make_tipos_dry),
+            (SynottipDryRunAdapter, syn_url, "4015890", _make_synottip_dry),
+        ):
+            with self.subTest(adapter=ad_cls.__name__):
+                drv = _FakeDriver(base_url, {})
+                ad = maker(drv, ev_id)
+                self.assertTrue(ad._on_event())
+                drv.url = f"{base_url}?gameGroup=74"
+                self.assertTrue(ad._on_event())
+                for bad in (
+                    f"{base_url}?gameGroup=74&x=1",
+                    f"{base_url}?gameGroup=abc",
+                    f"{base_url}?gameGroup=74#frag",
+                    f"{base_url}?gameGroup=74\n",
+                    f"{base_url}?other=1",
+                    f"{base_url.replace(ev_id, '9999999')}?gameGroup=74",
+                ):
+                    drv.url = bad
+                    self.assertFalse(ad._on_event(), bad)
+
+        # Offline TiposAdapter (_ALLOW_TAB_SWITCH = False) must still reject ?gameGroup=74.
+        with patch.object(TiposAdapter, "__init__", lambda self, d, **kw: None):
+            offline_ad = TiposAdapter.__new__(TiposAdapter)
+        offline_drv = _FakeDriver(tipos_url, {})
+        offline_ad._driver = offline_drv
+        offline_ad._event_id = "3066369"
+        self.assertTrue(offline_ad._on_event())
+        offline_drv.url = f"{tipos_url}?gameGroup=74"
+        self.assertFalse(offline_ad._on_event())
 
 
 if __name__ == "__main__":

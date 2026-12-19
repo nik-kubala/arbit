@@ -254,7 +254,10 @@ class _TiposPreparation(BaseBrowserExecutionAdapter):
             return 'tipos_guest'
 
     def _on_event(self):
-        current = self._event_pattern.fullmatch(self.driver.url)
+        url = self.driver.url
+        if self._ALLOW_TAB_SWITCH and isinstance(url, str):
+            url = re.sub(r'\?gameGroup=[0-9]+$', '', url)
+        current = self._event_pattern.fullmatch(url)
         return bool(current and current[1] == self._event_id)
 
     def _cookie_visible(self):
