@@ -20,6 +20,7 @@ import json
 import logging
 import math
 from pathlib import Path
+import re
 import socket
 import threading
 import time
@@ -1184,19 +1185,18 @@ def arb_opp_to_pilot_opportunity(
             conf_at = _finite_float_or_none(lg.get("observed_at"))
         if conf_at is None:
             conf_at = _finite_float_or_none(lg.get("updated"))
-        match_url = (
-            _safe_https_url(lg.get("hud_event_url"))
-            or _safe_https_url(lg.get("match_url"))
-            or _safe_https_url(lg.get("event_link"))
-            or _safe_https_url(lg.get("url"))
-        )
+        url_fields = ("hud_event_url", "match_url", "event_link", "url")
         fid_str = str(lg.get("fixture") or "").strip()
         if cbm == "Tipos":
             from ..bookmakers.tipos.mapping import event_url
             expected_url = event_url(fid_str)
-            if not expected_url or (match_url and match_url != expected_url):
+            # ArbSearch appends c + the native category (xxNNN) to the event path.
+            match_url = next((lg[k] for k in url_fields if lg.get(k)), expected_url)
+            if (not expected_url or not isinstance(match_url, str)
+                    or not re.fullmatch(re.escape(expected_url) + r"(?:cxx[0-9]+)?", match_url)):
                 return None
-            match_url = expected_url
+        else:
+            match_url = next((url for k in url_fields if (url := _safe_https_url(lg.get(k)))), None)
         if match_url and cbm == PILOT_LEG1_BOOKMAKER and "ifortuna.sk/" in match_url and "filter=" not in match_url:
             match_url = f"{match_url}{'&' if '?' in match_url else '?'}filter=all&tab=offer"
         elif cbm == PILOT_LEG2_BOOKMAKER and fid_str.isdigit() and (not match_url or "/tipovanie/zapas/" not in match_url):

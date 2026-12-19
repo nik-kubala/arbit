@@ -258,6 +258,32 @@ assert.ok(Number.isInteger(ups[0].pass) && ups[0].pass > 0);
 assert.equal(c.events, 5, 'počet zápasov športu = UnpaginatedEventCount');
 assert.equal(await c.step(), false, 'ďalšia dávka až po listSec');
 
+// A slow gateway must not evict prior pages or turn a paused pass into a new one.
+for (const stop of [false, true]) {
+  const page = world((ep, b) => ({Result: 1, ReturnValue: listPage(b.Skip ? 1 : 2, 3)}),
+    {cfg: {synottip_sports: [28], synottip_page_size: 2}});
+  const q = {up: {queue: [], bytes: 0}, budget: {keep: 120, bytes: 32 * 1024 * 1024}};
+  page.d.site = SITES.synottip;
+  page.d.uploadQueue = q;
+  page.d.upload = async item => { page.sent.push(item); q.up.bytes = 18 * 1024 * 1024; };
+  const collector = new TiposCollector(page.d);
+  const pause = page.d.sleep;
+  let waits = 0;
+  page.d.sleep = async ms => {
+    await pause(ms);
+    if (!q.up.bytes) return;
+    assert.equal(page.calls.length, 1);
+    waits++;
+    if (stop) collector.stop();
+    else q.up.bytes = 0;
+  };
+  await collector.step();
+  assert.equal(waits, 1);
+  assert.deepEqual(page.calls.map(c => c.body.Skip), stop ? [0] : [0, 2]);
+  assert.equal(page.sent.length, page.calls.length);
+  assert.equal(new Set(page.sent.map(item => JSON.parse(item.body).pass)).size, 1);
+}
+
 // plné stránky až do stropu: najviac maxPages požiadaviek, žiadna „posledná" stránka -> zberač to hlási
 w = world((ep, body) => ({Result: 1, Token: body.Token, ReturnValue: listPage(2, 99)}),
   {cfg: {synottip_sports: [28], synottip_page_size: 2, synottip_max_pages: 3, synottip_list_sec: 1000}});

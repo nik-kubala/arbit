@@ -643,6 +643,23 @@ class TestPilotR213Integration(unittest.TestCase):
             # Bounded skip ring buffer retains <= 10 entries
             self.assertLessEqual(len(pstore.get_recent_skips(limit=20)), 10)
 
+    def test_tipos_arb_url_preserves_category_only_for_exact_fixture(self):
+        now = time.time()
+        opp = _make_skjern_opp(now)
+        leg = opp["legs"][0]
+        leg.update(bookmaker="Tipos", fixture="3102869")
+        base = "https://tipkurz.etipos.sk/zapas/3102869"
+        for url in (base, base + "cxx4492"):
+            leg["hud_event_url"] = url
+            converted = arb_opp_to_pilot_opportunity(opp, now_ts=now)
+            self.assertIsNotNone(converted)
+            self.assertEqual(next(x for x in converted.legs if x.bookmaker == "Tipos").match_url, url)
+        for url in (base + "1cxx4492", base + "cxx", base + "cxx4/2", base + "?q=1",
+                    base + "cxx4492#x", base.replace(".sk/", ".sk.invalid/"), "not-a-link"):
+            with self.subTest(url=url):
+                leg["hud_event_url"] = url
+                self.assertIsNone(arb_opp_to_pilot_opportunity(opp, now_ts=now))
+
     def test_non_fortuna_nike_opportunities_ignored_and_skip_classifier(self) -> None:
         now = time.time()
         opp = _make_skjern_opp(now)

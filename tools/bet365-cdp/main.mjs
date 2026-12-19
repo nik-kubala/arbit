@@ -1225,7 +1225,8 @@ async function tiposLoop(S = TIPOS_SITES.tipos, holder = tipos) {
     try {
       await version(cfg.base);
       ledger = new ResourceLedger();
-      col = new TiposCollector({...d, evalAsync: e => ledger.evaluate(tab, e, 30000)});
+      col = new TiposCollector({...d, uploadQueue: router.get(S.site),
+        evalAsync: e => ledger.evaluate(tab, e, 30000)});
       if (!networkPacedConfirmed(col)) {
         if (!holder.toldPaced) {
           holder.toldPaced = true;

@@ -724,6 +724,10 @@ export class TiposCollector {
     const due = last.start + F2_TTL - Math.max(last.duration, last.pages * pageCost) - FETCH_TIMEOUT;
     return now + Math.max(now - last.start, this.listSec, cycle) + FETCH_TIMEOUT < due ? due : 0;
   }
+  uploadFull() {
+    const q = this.d.uploadQueue;
+    return q && (q.up.queue.length * 2 >= q.budget.keep || q.up.bytes * 2 >= q.budget.bytes);
+  }
   async list(id) {
     const start = this.d.now(), pass = Math.round(start * 1000), dates = this.S.site === 'tipos';
     this.listAt.set(id, start);
@@ -748,6 +752,12 @@ export class TiposCollector {
     const seen = this.f2Sports.size ? new Set() : null;
     let skip = 0, declared = -1, consistent = true;
     for (let page = 0; page < this.maxPages; page++) {
+      // Leave space for the next full page, verify receipts and an in-flight batch retry.
+      while (this.uploadFull()) {
+        if (this.disposed || this.blocked() || this.d.paused?.() || this.stopped?.()) return null;
+        await this.d.sleep(100);
+      }
+      if (this.disposed || this.stopped?.()) return null;
       if (scoped) {
         const pageCost = this.filterPageCost(), now = this.d.now();
         const remaining = Math.max(1, (declared < 0 ? base.pages : Math.ceil(declared / this.pageSize)) - page);
@@ -1004,7 +1014,7 @@ export class TiposCollector {
     return pick ? ['detail', pick] : null;
   }
   async step() {
-    if (this.blocked()) return false;                // zákaz/pauza: nič sa nežiada (žiadne opakovanie)
+    if (this.blocked() || this.uploadFull()) return false;
     const job = this.next();
     if (!job) return false;
     try { if (job[0] === 'cats') await this.catalogue(); else if (job[0] === 'list') await this.list(job[1]); else await this.detail(job[1]); }
@@ -1038,6 +1048,7 @@ export class TiposCollector {
     if (this._verifyTimer) { clearInterval(this._verifyTimer); this._verifyTimer = null; }
   }
   async run(stopped) {
+    this.stopped = stopped;
     let stateAt = 0, waitedForLatency = false;
     // Nezávislý 1s C4 verify poller (ako nike.mjs): lístky nečakajú 1–3 s za pomalými stranami zoznamu.
     const timer = this.verifyPoller ? setInterval(() => {
@@ -1078,6 +1089,7 @@ export class TiposCollector {
     } finally {
       if (timer) clearInterval(timer);
       if (this._verifyTimer === timer) this._verifyTimer = null;
+      this.stopped = null;
     }
   }
 }

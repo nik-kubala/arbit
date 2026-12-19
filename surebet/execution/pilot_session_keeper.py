@@ -298,10 +298,12 @@ class PilotSessionKeeper:
         return False, "", code or type(exc).__name__
 
     def _is_due_for_periodic(self, sess: SessionHealthResult, interval_sec: int, now: float) -> bool:
-        if not sess.logged_in or sess.status != PilotSessionStatus.LOGGED_IN:
-            return False
         if sess.login_active or sess.manual_vnc_required:
             return False
+        if not sess.logged_in or sess.status != PilotSessionStatus.LOGGED_IN:
+            # A local deferral never attempted login. Require fresh guest proof before trying it.
+            return (sess.status == PilotSessionStatus.LOGGED_OUT and sess.detail == "guest_relogin_deferred"
+                    and sess.keepalive_status.startswith("deferred_"))
         candidates = [t for t in (sess.checked_at, sess.last_keepalive_at) if t is not None]
         if not candidates:
             return True
@@ -381,7 +383,8 @@ class PilotSessionKeeper:
             )
 
         is_def, def_st, def_reason = self._is_deferred(rel)
-        if is_def:
+        if (is_def and not rel.get("relogin_attempted") and not rel.get("needs_attention")
+                and not rel.get("manual_vnc_required") and rel.get("gate_kind") in (None, "", "none")):
             self._store.record_keepalive_defer(bookmaker, status=def_st, reason=def_reason, now_ts=now)
             return (
                 {
@@ -694,6 +697,16 @@ class PilotSessionKeeper:
                 now=now,
                 prev_sess=sess_fresh,
             )
+            if outcome["outcome"] in ("deferred_cpu_psi", "deferred_busy"):
+                # The guest result is authoritative even when the subsequent fallback could not start.
+                self._store.update_session_state(
+                    bookmaker,
+                    {"status": "logged_out", "logged_in": False, "last_checked_at": now,
+                     "keepalive_status": outcome["outcome"], "keepalive_reason": outcome["detail"],
+                     "detail": "guest_relogin_deferred"},
+                    now_ts=now,
+                )
+                outcome["logged_in"] = False
             return outcome, True
 
         if skip_reason in ("cooldown_active", "manual_vnc_required"):

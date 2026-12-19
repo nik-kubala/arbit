@@ -370,6 +370,32 @@ class TestPilotSessionKeeper(unittest.TestCase):
             self.assertFalse(store.get_config().halted)
             self.assertNotIn(("relogin", "NikeSK"), bridge.calls)
 
+    def test_guest_proof_survives_local_relogin_deferral_and_rechecks_before_fallback(self):
+        now = 1765920000.0
+        bm = "NikeSK"
+        guest = {"bookmaker": bm, "status": "logged_out", "logged_in": False, "guest_detected": True}
+        deferred = {"deferred": True, "defer_reason": "cpu_psi_high", "relogin_attempted": False}
+        for recovered in (False, True):
+            with self.subTest(recovered=recovered), PilotStore(":memory:", clock=lambda: now) as store:
+                store.update_session_state(bm, {"status": "logged_in", "logged_in": True, "last_checked_at": now})
+                store.update_config({"auto_relogin_enabled": True})
+                bridge = _FakeSessionBridge()
+                ok = {"bookmaker": bm, "logged_in": True, "status": "logged_in"}
+                bridge.keepalive_replies[bm] = [guest, ok if recovered else guest]
+                bridge.relogin_replies[bm] = [deferred, {**ok, "relogin_attempted": True}]
+                keeper = PilotSessionKeeper(store, bridge)
+                result = keeper.run_cycle(now_ts=now + 900, bookmakers=(bm,))[bm]
+                self.assertFalse(result["logged_in"])
+                self.assertFalse(result["relogin_attempted"])
+                sess = store.get_session(bm)
+                self.assertEqual(sess.status, PilotSessionStatus.LOGGED_OUT)
+                self.assertFalse(sess.logged_in)
+                self.assertEqual(sess.keepalive_status, "deferred_cpu_psi")
+                self.assertIsNone(sess.auto_relogin_attempted_at)
+                keeper.run_cycle(now_ts=now + 930, bookmakers=(bm,))
+                self.assertTrue(store.get_session(bm).logged_in)
+                self.assertEqual(bridge.calls[2:], [("keepalive", bm)] + ([] if recovered else [("relogin", bm)]))
+
     def test_unknown_health_never_triggers_relogin_or_renews_session(self):
         now = 1765920000.0
         for reply in ({"status": "unknown"}, {"status": "logged_out", "logged_in": False, "guest_detected": False},
