@@ -112,10 +112,10 @@ const makeItem = (site, id, padBytes = 64, extra = {}) => ({
   }
   assert.equal(delivered.synottip.length, 0, 'SYNOTtip naozaj stále visel počas celého doručenia ostatných');
 
-  // Uvoľníme SYNOTtip, nech dobehne aj cez 503 a 413 split bez pádu.
+  // Uvoľníme SYNOTtip, nech dobehne aj cez 503 backoff (500 ms) a 413 split bez pádu.
   synottipGateResolve();
-  for (let i = 0; i < 6; i++) {
-    await wait(15);
+  for (let i = 0; i < 8; i++) {
+    await wait(100);
     await router.flush('synottip');
   }
   assert.ok(delivered.synottip.length > 0, 'SYNOTtip sa po uvoľnení zotavil a doručil zostávajúce položky');

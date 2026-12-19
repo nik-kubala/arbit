@@ -119,7 +119,11 @@ export const DEFAULT_SITE_QUEUE_BUDGET = Object.freeze({
   size: 30,
   bytes: 24 * MIB,
   synottipBytes: 32 * MIB,
-  batchMaxBytes: 8 * MIB,
+  // Keep multi-item batches below Gateway HEAVY_DECOMPRESSED_BYTES (4 MiB) and
+  // HEAVY_BODY_BYTES (512 KiB gzip) so normal batches use per-site normal slots
+  // instead of colliding on MAX_PARSE=2 (2.0s timeout -> HTTP 503 busy).
+  batchMaxBytes: 3 * MIB,
+  synottipBatchMaxBytes: 1536 * 1024,
   minSiteBytes: 16 * MIB,
   globalMaxBytes: 128 * MIB,
 });
@@ -134,12 +138,15 @@ export function siteQueueBudget(site, rawCfg = {}) {
   const key = String(site || 'other').trim().toLowerCase() || 'other';
   const cfg = rawCfg && typeof rawCfg === 'object' ? rawCfg : {};
   const defaultBytes = key === 'synottip' ? DEFAULT_SITE_QUEUE_BUDGET.synottipBytes : DEFAULT_SITE_QUEUE_BUDGET.bytes;
+  const defaultBatchMaxBytes = key === 'synottip'
+    ? DEFAULT_SITE_QUEUE_BUDGET.synottipBatchMaxBytes
+    : DEFAULT_SITE_QUEUE_BUDGET.batchMaxBytes;
   const bytes = clampInt(cfg[`${key}_upload_bytes`] ?? cfg.upload_bytes, defaultBytes, MIB, 64 * MIB);
   const keep = clampInt(cfg[`${key}_upload_keep`] ?? cfg.upload_keep, DEFAULT_SITE_QUEUE_BUDGET.keep, 16, 1000);
   const size = clampInt(cfg[`${key}_upload_batch_size`] ?? cfg.upload_batch_size, DEFAULT_SITE_QUEUE_BUDGET.size, 1, 100);
   const batchMaxBytes = Math.min(
     bytes,
-    clampInt(cfg[`${key}_upload_batch_bytes`] ?? cfg.upload_batch_bytes, DEFAULT_SITE_QUEUE_BUDGET.batchMaxBytes, 256 * 1024, 32 * MIB),
+    clampInt(cfg[`${key}_upload_batch_bytes`] ?? cfg.upload_batch_bytes, defaultBatchMaxBytes, 256 * 1024, 32 * MIB),
   );
   return {keep, size, bytes, batchMaxBytes};
 }

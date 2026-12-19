@@ -682,6 +682,7 @@ class Gateway:
         self.unrouted: Counter = Counter()
         self._disconnect_lock = threading.Lock()
         self._refresh_disconnects = 0
+        self._admission: _UploadAdmission | None = None
         self.overlap = overlap
         self._host_site: dict[str, str | None] = {}
         self._overlap_cached_snap: Any = None
@@ -1945,7 +1946,8 @@ class Gateway:
                                         "state": self.states.get(TELEMETRY_SITE)["state"],
                                         "reason": self.states.get(TELEMETRY_SITE)["reason"]}
                                     for k, t in self.telemetry.items()},
-                      "unrouted": dict(self.unrouted), "broken_pipe": broken_pipe}
+                      "unrouted": dict(self.unrouted), "broken_pipe": broken_pipe,
+                      "admission": self._admission.stats() if self._admission is not None else None}
         # Snímka store, package status a sumarizácia bežia mimo `_data_gate` a `_lock`:
         # self-locked zdroje (nike/stake/tipsport/synottip) používajú len vlastný `source._lock`;
         # nezamknuté zdroje používajú len vlastný `site.lock` (striktný poriadok site.lock -> source._lock).
@@ -2036,6 +2038,30 @@ class _UploadAdmission:
         self._heavy_parses = 0
         self._total_normal_parses = 0
         self._site_normal_parses: Counter[str] = Counter()
+        self._busy_503: Counter[str] = Counter()
+        self._busy_503_by_site: Counter[str] = Counter()
+        self._upload_disconnects = 0
+
+    def record_503(self, stage: str, bucket: str) -> None:
+        with self._cond:
+            self._busy_503[stage] += 1
+            if bucket in self._busy_503_by_site or len(self._busy_503_by_site) < 32:
+                self._busy_503_by_site[bucket] += 1
+
+    def record_upload_disconnect(self) -> None:
+        with self._cond:
+            self._upload_disconnects += 1
+
+    def stats(self) -> dict[str, Any]:
+        with self._cond:
+            return {
+                "busy_503": dict(self._busy_503),
+                "busy_503_by_site": dict(self._busy_503_by_site),
+                "upload_broken_pipe": self._upload_disconnects,
+                "heavy_parses": self._heavy_parses,
+                "normal_parses": self._total_normal_parses,
+                "uploads": self._total_uploads,
+            }
 
     def _wait_for(self, pred: Callable[[], bool], timeout: float) -> bool:
         deadline = time.monotonic() + max(0.0, timeout)
@@ -2163,6 +2189,7 @@ def make_server(gw: Gateway, host: str = "127.0.0.1", port: int = 8780, ingest_t
         max_heavy_parse=MAX_PARSE,
         max_normal_per_site=MAX_NORMAL_PARSE_PER_SITE,
     )
+    gw._admission = admission
     allowed_site_buckets = set(gw.sites) | set(KNOWN_SITES) | {a for a, _ in AUX.values()} | {TELEMETRY_SITE, "other"}
 
     class Handler(BaseHTTPRequestHandler):
@@ -2376,10 +2403,21 @@ def make_server(gw: Gateway, host: str = "127.0.0.1", port: int = 8780, ingest_t
             bucket = self._site_bucket(path)
             upload_kind = admission.acquire_upload(bucket, size, timeout=2.0, is_control=is_control)
             if upload_kind is None:    # preťaženie: automat dávku zopakuje, nič sa nestratí
+                admission.record_503("upload", bucket)
+                log.warning("upload_busy_503 stage=upload site=%s size=%d gzip=%s", bucket, size, is_gzip)
                 self.close_connection = True
-                return self._send(503, {"error": "busy"})
+                try:
+                    return self._send(503, {"error": "busy"})
+                except (BrokenPipeError, ConnectionResetError):
+                    admission.record_upload_disconnect()
+                    return
             try:
                 self._upload(path, size, bucket, is_gzip=is_gzip, is_control=is_control)
+            except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
+                admission.record_upload_disconnect()
+                log.warning("upload_client_disconnected site=%s size=%d gzip=%s elapsed_ms=%d",
+                            bucket, size, is_gzip, int((time.monotonic() - received_at) * 1000))
             finally:
                 admission.release_upload(bucket, upload_kind)
 
@@ -2391,6 +2429,8 @@ def make_server(gw: Gateway, host: str = "127.0.0.1", port: int = 8780, ingest_t
                 return self._send(400, {"error": "incomplete_body"})
             parse_kind = admission.acquire_parse(bucket, size, timeout=2.0, is_control=is_control)
             if parse_kind is None:     # pamäť viazaná počtom súbežných spracovaní, nie len týmto telom
+                admission.record_503("parse", bucket)
+                log.warning("upload_busy_503 stage=parse site=%s size=%d gzip=%s", bucket, size, is_gzip)
                 self.close_connection = True
                 return self._send(503, {"error": "busy"})
             try:    # povolenie platí až do odpovede: `body` žije aj počas čakania na zámok v `gw.ingest`
@@ -2412,6 +2452,8 @@ def make_server(gw: Gateway, host: str = "127.0.0.1", port: int = 8780, ingest_t
                             if d.unconsumed_tail or len(head) > HEAVY_DECOMPRESSED_BYTES:
                                 upgraded = admission.upgrade_to_heavy(bucket, parse_kind, timeout=2.0)
                                 if upgraded is None:
+                                    admission.record_503("upgrade_heavy", bucket)
+                                    log.warning("upload_busy_503 stage=upgrade_heavy site=%s size=%d gzip=%s", bucket, size, is_gzip)
                                     self.close_connection = True
                                     return self._send(503, {"error": "busy"})
                                 parse_kind = upgraded
@@ -2433,6 +2475,8 @@ def make_server(gw: Gateway, host: str = "127.0.0.1", port: int = 8780, ingest_t
                     elif parse_kind != "heavy" and len(raw) > HEAVY_DECOMPRESSED_BYTES:
                         upgraded = admission.upgrade_to_heavy(bucket, parse_kind, timeout=2.0)
                         if upgraded is None:
+                            admission.record_503("upgrade_heavy", bucket)
+                            log.warning("upload_busy_503 stage=upgrade_heavy site=%s size=%d gzip=%s", bucket, size, is_gzip)
                             self.close_connection = True
                             return self._send(503, {"error": "busy"})
                         parse_kind = upgraded

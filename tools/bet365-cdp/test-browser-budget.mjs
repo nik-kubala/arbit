@@ -432,14 +432,15 @@ const tick = () => new Promise(r => setTimeout(r, 0));
   assert.equal(DEFAULT_SITE_QUEUE_BUDGET.keep, 120);
   assert.equal(DEFAULT_SITE_QUEUE_BUDGET.bytes, 24 * MIB);
   assert.equal(DEFAULT_SITE_QUEUE_BUDGET.synottipBytes, 32 * MIB);
-  assert.equal(DEFAULT_SITE_QUEUE_BUDGET.batchMaxBytes, 8 * MIB);
+  assert.equal(DEFAULT_SITE_QUEUE_BUDGET.batchMaxBytes, 3 * MIB);
+  assert.equal(DEFAULT_SITE_QUEUE_BUDGET.synottipBatchMaxBytes, 1536 * 1024);
   assert.equal(DEFAULT_SITE_QUEUE_BUDGET.minSiteBytes, 16 * MIB);
   assert.equal(DEFAULT_SITE_QUEUE_BUDGET.globalMaxBytes, 128 * MIB);
 
   const defNike = siteQueueBudget('nike');
-  assert.deepEqual(defNike, {keep: 120, size: 30, bytes: 24 * MIB, batchMaxBytes: 8 * MIB});
+  assert.deepEqual(defNike, {keep: 120, size: 30, bytes: 24 * MIB, batchMaxBytes: 3 * MIB});
   const defSyn = siteQueueBudget('SYNOTTIP');
-  assert.deepEqual(defSyn, {keep: 120, size: 30, bytes: 32 * MIB, batchMaxBytes: 8 * MIB});
+  assert.deepEqual(defSyn, {keep: 120, size: 30, bytes: 32 * MIB, batchMaxBytes: 1536 * 1024});
 
   // Per-site override má prednosť pred globálnym kľúčom a bezpečne sa clampuje do RAM limitov.
   const custom = siteQueueBudget('stake', {

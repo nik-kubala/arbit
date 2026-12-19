@@ -757,7 +757,7 @@ export class TiposCollector {
         if (this.disposed || this.blocked() || this.d.paused?.() || this.stopped?.()) return null;
         await this.d.sleep(100);
       }
-      if (this.disposed || this.stopped?.()) return null;
+      if (this.disposed || this.blocked() || this.d.paused?.() || this.stopped?.()) return null;
       if (scoped) {
         const pageCost = this.filterPageCost(), now = this.d.now();
         const remaining = Math.max(1, (declared < 0 ? base.pages : Math.ceil(declared / this.pageSize)) - page);

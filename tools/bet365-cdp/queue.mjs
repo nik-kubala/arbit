@@ -31,17 +31,30 @@ export function createQueue({
   sent = () => {},
   isStopped = () => false,
   onChange = null,
+  clockMs = () => Date.now(),
 }) {
   const maxKeep = Number.isFinite(Number(keep)) && Number(keep) >= 0 ? Math.floor(Number(keep)) : 300;
   const batchSize = Number.isFinite(Number(size)) && Number(size) >= 1 ? Math.floor(Number(size)) : 30;
   const maxBytes = Number.isFinite(Number(bytes)) && Number(bytes) >= 1 ? Math.floor(Number(bytes)) : 64 * 1024 * 1024;
   const maxBatchBytes = Number.isFinite(Number(batchMaxBytes)) && Number(batchMaxBytes) >= 1 ? Math.floor(Number(batchMaxBytes)) : Infinity;
   const siteHeader = typeof site === 'string' && SITE_HEADER_RE.test(site) ? site : null;
-  const up = {queue: null, busy: false, last: 0, errors: 0, error: '', dropped: 0, bytes: 0};
+  const up = {queue: null, busy: false, last: 0, errors: 0, error: '', errorsByCode: {}, dropped: 0, bytes: 0};
   const sizes = new WeakMap();
   const receipts = new WeakMap();
   const isObj = v => v !== null && typeof v === 'object';
   let chainTimer = null;
+  let consecutive503 = 0;
+  let backoffUntilMs = 0;
+
+  function recordErrorCode(code) {
+    if (Object.prototype.hasOwnProperty.call(up.errorsByCode, code)) {
+      up.errorsByCode[code]++;
+    } else if (Object.keys(up.errorsByCode).length < 16) {
+      up.errorsByCode[code] = 1;
+    } else {
+      up.errorsByCode.other = (up.errorsByCode.other || 0) + 1;
+    }
+  }
 
   const sizeOf = item => {
     if (!isObj(item)) return -1;
@@ -223,18 +236,38 @@ export function createQueue({
 
   async function flush() {
     if (up.busy || !up.queue.length) return;
+    // Priority C4 receipts bypass 503 bulk backoff so revalidation stays responsive.
+    const hasPriority = receipts.has(up.queue[0]);
+    if (!hasPriority && backoffUntilMs > clockMs()) return;
     if (chainTimer) { clearImmediate(chainTimer); chainTimer = null; }
     up.busy = true;
     let failed = false;
+    const prevError = up.error;
     const items = takeBatch(), dropped = [], unsent = [];
     for (const item of items) up.bytes = Math.max(0, up.bytes - Math.max(0, sizeOf(item)));      // odosielané položky už v strope fronty nie sú
     try {
       await deliver(items, dropped, unsent);
-      if (dropped.length) { up.errors++; up.error = 'HTTP 413'; say('Server odmietol príliš veľkú položku (HTTP 413) – ' + dropped.length + ' položiek zahodených.'); }
-      else { up.last = now(); up.error = ''; }
+      if (dropped.length) {
+        up.errors++; up.error = 'HTTP 413'; recordErrorCode('HTTP 413');
+        say('Server odmietol príliš veľkú položku (HTTP 413) – ' + dropped.length + ' položiek zahodených.');
+      } else {
+        consecutive503 = 0; backoffUntilMs = 0;
+        up.last = now(); up.error = '';
+      }
     } catch (e) {
       failed = true;
-      up.errors++; up.error = /^HTTP [1-5]\d\d$/.test(e.message) ? e.message : 'network';
+      const code = /^HTTP [1-5]\d\d$/.test(e.message)
+        ? e.message
+        : (e?.name === 'TimeoutError' || e?.name === 'AbortError' ? 'timeout' : 'network');
+      up.errors++; up.error = code; recordErrorCode(code);
+      if (code === 'HTTP 503') {
+        consecutive503++;
+        backoffUntilMs = clockMs() + Math.min(4000, 500 * (2 ** Math.min(3, consecutive503 - 1)));
+      }
+      if (code !== prevError || up.errors === 1 || up.errors % 10 === 0) {
+        say('Upload chyba (' + code + ', #' + up.errors + ', fronta ' + (up.queue.length + unsent.length)
+          + ' položiek, ' + Math.round(up.bytes / 1048576) + ' MiB).');
+      }
     } finally {
       for (const item of items) receipts.get(item)?.(false);
       up.dropped += dropped.length;
@@ -393,7 +426,7 @@ export function createSiteQueueRouter({
   function siteSummary(site) {
     const entry = queues.get(keyFor(site));
     if (!entry) {
-      return {queue: 0, bytes: 0, dropped: 0, last: 0, last_ok_age: null, errors: 0, error: '', busy: false};
+      return {queue: 0, bytes: 0, dropped: 0, last: 0, last_ok_age: null, errors: 0, error: '', errors_by_code: {}, busy: false};
     }
     const u = entry.up;
     return {
@@ -404,6 +437,7 @@ export function createSiteQueueRouter({
       last_ok_age: u.last ? Math.round(now() - u.last) : null,
       errors: u.errors,
       error: u.error,
+      errors_by_code: {...u.errorsByCode},
       busy: u.busy,
     };
   }
@@ -411,6 +445,7 @@ export function createSiteQueueRouter({
   function summary() {
     let queue = 0, bytes = 0, dropped = 0, last = 0, errors = 0, busy = false;
     let error = '';
+    const errors_by_code = {};
     for (const entry of queues.values()) {
       const u = entry.up;
       queue += u.queue.length;
@@ -419,9 +454,12 @@ export function createSiteQueueRouter({
       if (u.last > last) last = u.last;
       errors += u.errors;
       if (u.error) error = u.error;
+      for (const [k, v] of Object.entries(u.errorsByCode || {})) {
+        errors_by_code[k] = (errors_by_code[k] || 0) + v;
+      }
       if (u.busy) busy = true;
     }
-    return {queue, bytes, dropped, last, last_ok_age: last ? Math.round(now() - last) : null, errors, error, busy};
+    return {queue, bytes, dropped, last, last_ok_age: last ? Math.round(now() - last) : null, errors, error, errors_by_code, busy};
   }
 
   return {enqueue, receipt, flush, purge, get, siteSummary, summary, queues};

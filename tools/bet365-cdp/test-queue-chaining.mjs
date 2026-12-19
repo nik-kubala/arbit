@@ -84,6 +84,59 @@ import {createQueue} from './queue.mjs';
   }
 }
 
+// 3b) HTTP 503 exponenciálny backoff (500..4000 ms), per-code counters a priority C4 receipt bypass.
+{
+  let nowMs = 10000;
+  let calls = 0;
+  let status = 503;
+  const said = [];
+  const q = createQueue({
+    api: async (_path, init) => {
+      calls++;
+      if (status !== 200) return {ok: false, status};
+      const items = JSON.parse(zlib.gunzipSync(init.body).toString('utf8')).items;
+      return {ok: true, status: 200, json: async () => ({ok: true, accepted: items.length, rejected_indices: []})};
+    },
+    now: () => nowMs / 1000,
+    clockMs: () => nowMs,
+    say: msg => said.push(msg),
+    size: 2,
+  });
+  q.up.queue.push({n: 1});
+  await q.flush();
+  assert.equal(calls, 1);
+  assert.equal(q.up.error, 'HTTP 503');
+  assert.deepEqual(q.up.errorsByCode, {'HTTP 503': 1});
+  assert.equal(said.length, 1);
+  assert.ok(said[0].includes('HTTP 503'), said[0]);
+  // Before 500 ms backoff expires, bulk flush skips without retrying.
+  nowMs += 400;
+  await q.flush();
+  assert.equal(calls, 1, 'HTTP 503 nesmie búšiť každých 250 ms');
+  // Priority C4 receipt bypasses bulk 503 backoff immediately.
+  status = 200;
+  const okReceipt = await q.receipt({n: 99, verify: true});
+  assert.equal(okReceipt, true);
+  await new Promise(r => setImmediate(r));
+  assert.equal(calls, 2, 'C4 receipt smie obísť bulk 503 backoff');
+  assert.equal(q.up.error, '');
+  assert.deepEqual(q.up.errorsByCode, {'HTTP 503': 1}, 'per-code counter ostáva po zotavení');
+  // Drain remaining bulk item immediately (backoff reset on success).
+  await q.flush();
+  assert.equal(calls, 3);
+  assert.equal(q.up.queue.length, 0);
+  // TimeoutError/AbortError tracked distinctly as 'timeout'.
+  const qt = createQueue({
+    api: async () => { const e = new Error('aborted'); e.name = 'TimeoutError'; throw e; },
+    now: () => 1000,
+    size: 2,
+  });
+  qt.up.queue.push({n: 1});
+  await qt.flush();
+  assert.equal(qt.up.error, 'timeout');
+  assert.deepEqual(qt.up.errorsByCode, {timeout: 1});
+}
+
 // 4) isStopped() zastaví reťazenie pri shutdown-e.
 {
   let stopped = false, calls = 0;

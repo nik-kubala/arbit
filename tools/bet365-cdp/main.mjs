@@ -1407,7 +1407,7 @@ async function main() {
       done: stats.done, skipped: stats.skipped, verifies: stats.verifies, lists_done: stats.lists_done, stop: stats.stop, connected: stats.connected, last_skip: stats.lastSkip,
       stake: {phase: stakeLc.phase, status: stakeLc.status, generation: stakeLc.generation, server_generation: stakeServerGen(),
         revoked_at: stakeLc.revokedAt || null, stop_proof: stakeLc.stopProof, resource_metrics: stakeResLast, access_blocked: stakeAccessMemo().blocked || null},
-      lanes: Object.fromEntries(Object.entries(l).map(([k, v]) => [k, v.reason])), budgets, upload: {queue: uploadAgg.queue, bytes: uploadAgg.bytes, dropped: uploadAgg.dropped, last_ok_age: uploadAgg.last_ok_age, errors: uploadAgg.errors, error: uploadAgg.error}, plan: s})); } catch (_) {}
+      lanes: Object.fromEntries(Object.entries(l).map(([k, v]) => [k, v.reason])), budgets, upload: {queue: uploadAgg.queue, bytes: uploadAgg.bytes, dropped: uploadAgg.dropped, last_ok_age: uploadAgg.last_ok_age, errors: uploadAgg.errors, error: uploadAgg.error, errors_by_code: uploadAgg.errors_by_code}, plan: s})); } catch (_) {}
   }, 30000);
   let downSince = 0, gateStop = '';
   for (;;) {

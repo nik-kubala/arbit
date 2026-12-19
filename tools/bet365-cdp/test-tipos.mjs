@@ -259,12 +259,14 @@ assert.equal(c.events, 5, 'počet zápasov športu = UnpaginatedEventCount');
 assert.equal(await c.step(), false, 'ďalšia dávka až po listSec');
 
 // A slow gateway must not evict prior pages or turn a paused pass into a new one.
-for (const stop of [false, true]) {
+for (const stop of [false, true, 'blocked', 'paused']) {
   const page = world((ep, b) => ({Result: 1, ReturnValue: listPage(b.Skip ? 1 : 2, 3)}),
     {cfg: {synottip_sports: [28], synottip_page_size: 2}});
   const q = {up: {queue: [], bytes: 0}, budget: {keep: 120, bytes: 32 * 1024 * 1024}};
+  let extPaused = false;
   page.d.site = SITES.synottip;
   page.d.uploadQueue = q;
+  page.d.paused = () => extPaused;
   page.d.upload = async item => { page.sent.push(item); q.up.bytes = 18 * 1024 * 1024; };
   const collector = new TiposCollector(page.d);
   const pause = page.d.sleep;
@@ -274,7 +276,9 @@ for (const stop of [false, true]) {
     if (!q.up.bytes) return;
     assert.equal(page.calls.length, 1);
     waits++;
-    if (stop) collector.stop();
+    if (stop === true) collector.stop();
+    else if (stop === 'blocked') { collector.blockedUntil = page.t + 60; q.up.bytes = 0; }
+    else if (stop === 'paused') { extPaused = true; q.up.bytes = 0; }
     else q.up.bytes = 0;
   };
   await collector.step();

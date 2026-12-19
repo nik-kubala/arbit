@@ -3338,6 +3338,10 @@ def test_http_upload_admission_isolation_and_ram_guard() -> None:
                     timeout=5.0,
                 )
                 assert r_tiny_gz.status_code == 503 and r_tiny_gz.json()["error"] == "busy", (r_tiny_gz.status_code, r_tiny_gz.text)
+                adm_stats = gw.status()["admission"]
+                assert adm_stats["busy_503"] == {"parse": 1, "upgrade_heavy": 1, "upload": 1}, adm_stats
+                assert adm_stats["busy_503_by_site"] == {"nike": 2, "synottip": 1}, adm_stats
+                assert adm_stats["upload_broken_pipe"] == 0, adm_stats
 
                 # 5) Priamy dôkaz control-reserve na tej istej stávkovke: aj keď má synottip 2/2 data uploady,
                 #    nekomprimovaný malý marker (is_control=True) dostane okamžite "control" slot, kým gzipovaná
