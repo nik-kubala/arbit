@@ -52,19 +52,6 @@ PILOT_LEG2_BOOKMAKER: str = "NikeSK"
 PILOT_BOOKMAKERS: tuple[str, str] = (PILOT_LEG1_BOOKMAKER, PILOT_LEG2_BOOKMAKER)
 PILOT_BOOKMAKERS_SET: frozenset[str] = frozenset(PILOT_BOOKMAKERS)
 
-# Canonical session books (ordered): manual login/check/logout/headless sessions only.
-# Submit, warm, automation, relogin and keepalive stay strictly PILOT_BOOKMAKERS.
-PILOT_DRY_PAIRS = (PILOT_BOOKMAKERS, ("FortunaSK", "Tipos"), ("NikeSK", "Tipos"))
-
-
-def pilot_pair(books, *, dry_run: bool) -> tuple[str, str] | None:
-    if len(books) != 2:
-        return None
-    for pair in PILOT_DRY_PAIRS if dry_run is True else (PILOT_BOOKMAKERS,):
-        if pair[0] in books and pair[1] in books:
-            return pair
-    return None
-
 SESSION_BOOKMAKERS: tuple[str, ...] = (
     "FortunaSK",
     "NikeSK",
@@ -75,6 +62,32 @@ SESSION_BOOKMAKERS: tuple[str, ...] = (
     "MonacoBetSK",
 )
 SESSION_BOOKMAKERS_SET: frozenset[str] = frozenset(SESSION_BOOKMAKERS)
+NON_LIVE_BOOKMAKERS: frozenset[str] = frozenset(
+    b for b in SESSION_BOOKMAKERS if b not in PILOT_BOOKMAKERS_SET
+)
+
+# Canonical session books (ordered): manual login/check/logout/headless sessions.
+# LIVE submit, warm browsers, automation, relogin stay strictly PILOT_BOOKMAKERS;
+# DRY-RUN allows all 21 unordered pairs from SESSION_BOOKMAKERS.
+PILOT_DRY_PAIRS: tuple[tuple[str, str], ...] = tuple(
+    (SESSION_BOOKMAKERS[i], SESSION_BOOKMAKERS[j])
+    for i in range(len(SESSION_BOOKMAKERS))
+    for j in range(i + 1, len(SESSION_BOOKMAKERS))
+)
+
+
+def is_dry_only_pair(pair: tuple[str, str] | list[str]) -> bool:
+    """True when either leg is outside PILOT_BOOKMAKERS (strictly DRY-RUN only)."""
+    return any(b in NON_LIVE_BOOKMAKERS for b in pair)
+
+
+def pilot_pair(books, *, dry_run: bool) -> tuple[str, str] | None:
+    if len(books) != 2:
+        return None
+    for pair in PILOT_DRY_PAIRS if dry_run is True else (PILOT_BOOKMAKERS,):
+        if pair[0] in books and pair[1] in books:
+            return pair
+    return None
 
 PILOT_MIN_STAKE_EUR: int = 2
 PILOT_HARD_MAX_STAKE_EUR: int = 15
@@ -906,8 +919,7 @@ class PilotPrepareRequest:
     metadata: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_META)
 
     def __post_init__(self) -> None:
-        if self.bookmaker != "Tipos" or self.leg_role != LegRole.LEG2:
-            validate_pilot_bookmaker(self.bookmaker)
+        validate_session_bookmaker(self.bookmaker)
         if not isinstance(self.leg_role, LegRole):
             raise TypeError("leg_role must be a LegRole")
         require_strict_int(self.stake_cents, "stake_cents", min_val=1, max_val=PILOT_HARD_MAX_STAKE_CENTS)
@@ -952,8 +964,7 @@ class PilotPrepareResult:
     def __post_init__(self) -> None:
         if not isinstance(self.status, PrepareStatus):
             raise TypeError("status must be a PrepareStatus")
-        if self.bookmaker != "Tipos":
-            validate_pilot_bookmaker(self.bookmaker)
+        validate_session_bookmaker(self.bookmaker)
         object.__setattr__(self, "observed_at", require_finite_ts(self.observed_at, "observed_at"))
         if self.live_odds is not None:
             object.__setattr__(self, "live_odds", coerce_exact_odds(self.live_odds, "live_odds"))
@@ -3198,8 +3209,10 @@ __all__ = [
     "PILOT_ACTIVE_HOURS_START_LOCAL",
     "PILOT_AUDITS_LIST_SCHEMA",
     "PILOT_AUDIT_DETAIL_SCHEMA",
+    "NON_LIVE_BOOKMAKERS",
     "PILOT_BOOKMAKERS",
     "PILOT_BOOKMAKERS_SET",
+    "PILOT_DRY_PAIRS",
     "SESSION_BOOKMAKERS",
     "SESSION_BOOKMAKERS_SET",
     "PILOT_DEFAULT_AUDIT_ROOT",
@@ -3262,9 +3275,11 @@ __all__ = [
     "compute_desired_warm",
     "format_eur_cents_short",
     "format_eur_exact",
+    "is_dry_only_pair",
     "is_pilot_env_live_allowed",
     "normalize_warm_pool",
     "parse_timestamp_float",
+    "pilot_pair",
     "pilot_service_day",
     "require_finite_ts",
     "require_strict_int",

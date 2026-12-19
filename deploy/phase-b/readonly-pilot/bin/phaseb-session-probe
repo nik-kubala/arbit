@@ -956,6 +956,29 @@ def _tipos_account_visible(page: Any) -> bool:
             and button.is_visible() and _node_is_enabled(button) and clock.is_visible())
 
 
+def _synottip_account_visible(page: Any) -> bool:
+    account = page.locator('a[data-test-role="menu__toggle menu__toggle--player"]')
+    deposit = page.locator('a[data-test-role="header--deposit"]')
+    if account.count() != 1 or deposit.count() != 1:
+        return False
+    acct_btn, dep_btn = account.first, deposit.first
+    return (acct_btn.is_visible() and _node_is_enabled(acct_btn) and _control_labels(acct_btn) == {"moj ucet"}
+            and dep_btn.is_visible() and _node_is_enabled(dep_btn) and _control_labels(dep_btn) == {"vklad"}
+            and acct_btn.is_visible() and _node_is_enabled(acct_btn)
+            and dep_btn.is_visible() and _node_is_enabled(dep_btn))
+
+
+def _monacobet_account_visible(page: Any) -> bool:
+    # Never call inner_text() on the account toggle (it contains currency balance/PII).
+    account = page.locator('a.shf-button[data-test-role="menu__toggle menu__toggle--player"]')
+    icon = page.locator('a.shf-button[data-test-role="menu__toggle menu__toggle--player"] .monacobet-icon--user')
+    if account.count() != 1 or icon.count() != 1:
+        return False
+    acct_btn, user_icon = account.first, icon.first
+    return (acct_btn.is_visible() and _node_is_enabled(acct_btn) and user_icon.is_visible()
+            and acct_btn.is_visible() and _node_is_enabled(acct_btn) and user_icon.is_visible())
+
+
 def _parse_eur_balance_from_text(text: str) -> tuple[int | None, str | None, str | None]:
     if not text:
         return None, None, None
@@ -1456,6 +1479,10 @@ def _inspect_session_dom(page: Any, bookmaker: str, final_url: str, redirect_cha
         auth_markers = _matched_control_selectors(page, SESSION_LOGOUT_CONTROLS, _LOGOUT_LABELS, logout=True)
         if bookmaker == "Tipos" and host == "tipkurz.etipos.sk" and _tipos_account_visible(page):
             auth_markers.append("tipos:account_and_session_timer")
+        if bookmaker == "Synottip" and host == "sport.synottip.sk" and _synottip_account_visible(page):
+            auth_markers.append("synottip:account_and_deposit")
+        if bookmaker == "MonacoBetSK" and host == "kurzy.monacobet.sk" and _monacobet_account_visible(page):
+            auth_markers.append("monacobet:account_user_icon")
         if auth_markers:
             return _make_report(
                 logged_in=True,

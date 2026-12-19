@@ -723,6 +723,155 @@ class TestSessionPilotLocks(unittest.TestCase):
         self.assertFalse(store3.get_config().dry_run)
         self.assertEqual(len(store3.get_all_sessions()), 7)
 
+    def test_r27_migration_from_r26_tipos_schema_and_live_pair_locks(self) -> None:
+        import sqlite3
+        from surebet.execution.pilot_contracts import PILOT_DRY_PAIRS, PilotConflictError, PilotValidationError
+
+        tmp = _tmp_root()
+        self.addCleanup(tmp.cleanup)
+        db = Path(tmp.name) / "r26.sqlite3"
+        conn = sqlite3.connect(db)
+        try:
+            conn.execute(
+                """CREATE TABLE pilot_attempts (
+                    attempt_id TEXT PRIMARY KEY CHECK (length(attempt_id) > 0),
+                    execution_id TEXT NOT NULL UNIQUE CHECK (length(execution_id) > 0),
+                    mode TEXT NOT NULL CHECK (mode IN ('LIVE', 'DRY_RUN')),
+                    status TEXT NOT NULL CHECK (status IN (
+                        'IN_PROGRESS', 'DRY_RUN_COMPLETE', 'HEDGED', 'STORNO_CONFIRMED',
+                        'ABORTED', 'MANUAL_INTERVENTION_REQUIRED', 'FAILED'
+                    )),
+                    execution_state TEXT,
+                    started_at REAL NOT NULL,
+                    finished_at REAL,
+                    bratislava_date TEXT NOT NULL CHECK (length(bratislava_date) = 10),
+                    match_name TEXT NOT NULL,
+                    sport TEXT NOT NULL,
+                    market TEXT NOT NULL,
+                    leg1_bookmaker TEXT NOT NULL,
+                    leg2_bookmaker TEXT NOT NULL CHECK (
+                        (leg1_bookmaker = 'FortunaSK' AND leg2_bookmaker = 'NikeSK') OR
+                        (mode = 'DRY_RUN' AND leg1_bookmaker IN ('FortunaSK', 'NikeSK') AND leg2_bookmaker = 'Tipos')
+                    ),
+                    leg1_ticket_id TEXT,
+                    leg2_ticket_id TEXT,
+                    leg1_bt_op_id TEXT,
+                    leg1_bt_ticket_id TEXT,
+                    leg1_stake_cents INTEGER CHECK (leg1_stake_cents IS NULL OR leg1_stake_cents >= 0),
+                    leg2_stake_cents INTEGER CHECK (leg2_stake_cents IS NULL OR leg2_stake_cents >= 0),
+                    total_stake_cents INTEGER CHECK (total_stake_cents IS NULL OR total_stake_cents >= 0),
+                    guaranteed_net_cents INTEGER,
+                    unverified_pilot_override INTEGER NOT NULL CHECK (unverified_pilot_override IN (0, 1)),
+                    anomaly_code TEXT NOT NULL,
+                    halt_triggered INTEGER NOT NULL CHECK (halt_triggered IN (0, 1)),
+                    counts_toward_daily_cap INTEGER NOT NULL CHECK (counts_toward_daily_cap IN (0, 1)),
+                    reason TEXT NOT NULL,
+                    audit_dir TEXT,
+                    meta_json TEXT NOT NULL CHECK (json_valid(meta_json))
+                ) STRICT"""
+            )
+            conn.execute(
+                "INSERT INTO pilot_attempts VALUES ('att-1','ex-1','LIVE','HEDGED','DONE',1700000000,1700000010,"
+                "'2023-11-14','A - B','soccer','1x2','FortunaSK','NikeSK','t1','t2',NULL,NULL,500,500,1000,50,0,"
+                "'none',0,1,'ok',NULL,'{}')"
+            )
+            conn.execute(
+                "INSERT INTO pilot_attempts VALUES ('att-2','ex-2','DRY_RUN','DRY_RUN_COMPLETE','DONE',1700000020,1700000030,"
+                "'2023-11-14','C - D','soccer','1x2','FortunaSK','Tipos',NULL,NULL,NULL,NULL,500,500,1000,50,0,"
+                "'none',0,0,'ok',NULL,'{}')"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        store = PilotStore(db, env={"PHASE_B_LIVE_EXECUTION": "0"}, clock=lambda: T0)
+        self.addCleanup(store.close)
+        # Existing rows + indexes preserved
+        rows = store.list_attempts()
+        self.assertEqual({r["attempt_id"] for r in rows}, {"att-1", "att-2"})
+        idx_names = {
+            r[0]
+            for r in store._conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='pilot_attempts'"
+            ).fetchall()
+        }
+        self.assertTrue({"idx_pilot_attempts_started", "idx_pilot_attempts_status"}.issubset(idx_names))
+
+        # Every non-FN pair is rejected for LIVE at both reserve_attempt and SQLite CHECK layers.
+        for pair in PILOT_DRY_PAIRS:
+            if pair == ("FortunaSK", "NikeSK"):
+                continue
+            with self.assertRaises(PilotValidationError):
+                store.reserve_attempt(
+                    attempt_id=f"live-{pair[0]}-{pair[1]}",
+                    execution_id=f"ex-live-{pair[0]}-{pair[1]}",
+                    mode="LIVE",
+                    started_at=T0,
+                    match_name="A - B",
+                    sport="soccer",
+                    market="totals",
+                    unverified_pilot_override=False,
+                    pair=pair,
+                )
+            with self.assertRaises(sqlite3.IntegrityError):
+                store._conn.execute(
+                    "INSERT INTO pilot_attempts VALUES (?,?,'LIVE','ABORTED',NULL,?,NULL,'2026-01-01','A - B',"
+                    "'soccer','totals',?,?,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,0,'none',0,0,'bad',NULL,'{}')",
+                    (f"sql-live-{pair[0]}-{pair[1]}", f"ex-sql-live-{pair[0]}-{pair[1]}", T0, pair[0], pair[1]),
+                )
+        # Same-book pair rejected even in DRY_RUN
+        with self.assertRaises(sqlite3.IntegrityError):
+            store._conn.execute(
+                "INSERT INTO pilot_attempts VALUES ('dup','ex-dup','DRY_RUN','ABORTED',NULL,?,NULL,'2026-01-01','A - B',"
+                "'soccer','totals','Synottip','Synottip',NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,0,'none',0,0,'bad',NULL,'{}')",
+                (T0,),
+            )
+
+        # Non-Tipos dry-only pair requires dry_run=True and fresh logged-in sessions
+        store.update_config({"mode": "off"}, now_ts=T0)
+        with self.assertRaises(PilotConflictError):
+            store.reserve_attempt(
+                attempt_id="dry-syn-st-off",
+                execution_id="ex-dry-syn-st-off",
+                mode="DRY_RUN",
+                started_at=T0,
+                match_name="A - B",
+                sport="soccer",
+                market="totals",
+                unverified_pilot_override=False,
+                pair=("Synottip", "Stake"),
+            )
+        store.update_config({"mode": "dry_run"}, now_ts=T0)
+        with self.assertRaises(PilotConflictError):
+            store.reserve_attempt(
+                attempt_id="dry-syn-st-unlogged",
+                execution_id="ex-dry-syn-st-unlogged",
+                mode="DRY_RUN",
+                started_at=T0,
+                match_name="A - B",
+                sport="soccer",
+                market="totals",
+                unverified_pilot_override=False,
+                pair=("Synottip", "Stake"),
+            )
+        for bm in ("Synottip", "Stake"):
+            store.update_session_state(
+                bm,
+                SessionHealthResult(bookmaker=bm, status=PilotSessionStatus.LOGGED_IN, logged_in=True, checked_at=T0),
+                now_ts=T0,
+            )
+        store.reserve_attempt(
+            attempt_id="dry-syn-st-ok",
+            execution_id="ex-dry-syn-st-ok",
+            mode="DRY_RUN",
+            started_at=T0,
+            match_name="A - B",
+            sport="soccer",
+            market="totals",
+            unverified_pilot_override=False,
+            pair=("Synottip", "Stake"),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

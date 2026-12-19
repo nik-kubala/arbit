@@ -440,6 +440,167 @@ class TestFiveBookSessionMarkers(unittest.TestCase):
         for token in (".click(", ".submit(", "dispatchEvent(", "javascript:", "Runtime.evaluate", "Runtime.callFunctionOn"):
             self.assertNotIn(token, src)
 
+    def test_synottip_account_and_deposit_proves_logged_in_without_balance(self) -> None:
+        acct_sel = 'a[data-test-role="menu__toggle menu__toggle--player"]'
+        dep_sel = 'a[data-test-role="header--deposit"]'
+        page = _Page(SYNOTTIP_URL, {
+            acct_sel: [_Node(text="Môj účet")],
+            dep_sel: [_Node(text="Vklad")],
+        })
+        rep = _report(page, "Synottip", SYNOTTIP_URL)
+        self.assertTrue(rep["logged_in"])
+        self.assertEqual(rep["status"], "logged_in")
+        self.assertEqual(rep["reason"], "probe_authenticated")
+        self.assertIn("synottip:account_and_deposit", rep["metadata"]["auth_markers"])
+        self.assertIsNone(rep["metadata"]["balance_minor"])
+        self.assertIsNone(rep["metadata"]["balance_eur"])
+        self.assertIsNone(rep["metadata"]["balance_display"])
+
+    def test_synottip_missing_duplicate_wrong_label_or_disabled_fails_closed(self) -> None:
+        acct_sel = 'a[data-test-role="menu__toggle menu__toggle--player"]'
+        dep_sel = 'a[data-test-role="header--deposit"]'
+        base = {acct_sel: [_Node(text="Môj účet")], dep_sel: [_Node(text="Vklad")]}
+        cases = (
+            ("missing_deposit", {dep_sel: []}),
+            ("missing_account", {acct_sel: []}),
+            ("duplicate_account", {acct_sel: [_Node(text="Môj účet"), _Node(text="Môj účet")]}),
+            ("duplicate_deposit", {dep_sel: [_Node(text="Vklad"), _Node(text="Vklad")]}),
+            ("wrong_account_label", {acct_sel: [_Node(text="Môj účet 12,50 €")]}),
+            ("wrong_deposit_label", {dep_sel: [_Node(text="Bonus")]}),
+            ("hidden_account", {acct_sel: [_Node(text="Môj účet", visible=False)]}),
+            ("hidden_deposit", {dep_sel: [_Node(text="Vklad", visible=False)]}),
+            ("disabled_account", {acct_sel: [_Node(text="Môj účet", disabled=True)]}),
+            ("disabled_deposit", {dep_sel: [_Node(text="Vklad", disabled=True)]}),
+            ("aria_disabled_account", {acct_sel: [_Node(text="Môj účet", **{"aria-disabled": "true"})]}),
+            ("aria_disabled_deposit", {dep_sel: [_Node(text="Vklad", **{"aria-disabled": "true"})]}),
+        )
+        for name, override in cases:
+            with self.subTest(case=name):
+                rep = _report(_Page(SYNOTTIP_URL, base | override), "Synottip", SYNOTTIP_URL)
+                self.assertFalse(rep["logged_in"])
+                self.assertEqual(rep["status"], "needs_attention")
+                self.assertEqual(rep["reason"], "probe_inconclusive")
+        with self.subTest(case="opaque_locator"):
+            page = _Page(SYNOTTIP_URL, dict(base))
+            page.locator = lambda sel: _OpaqueLocator(page._nodes.get(sel, ()))
+            rep = _report(page, "Synottip", SYNOTTIP_URL)
+            self.assertFalse(rep["logged_in"])
+            self.assertEqual(rep["reason"], "probe_inconclusive")
+        with self.subTest(case="non_sport_host"):
+            rep = _report(_Page("https://www.synottip.sk/", dict(base)), "Synottip", "https://www.synottip.sk/")
+            self.assertFalse(rep["logged_in"])
+            self.assertEqual(rep["reason"], "probe_inconclusive")
+
+    def test_synottip_guest_and_password_win(self) -> None:
+        acct_sel = 'a[data-test-role="menu__toggle menu__toggle--player"]'
+        dep_sel = 'a[data-test-role="header--deposit"]'
+        base = {acct_sel: [_Node(text="Môj účet")], dep_sel: [_Node(text="Vklad")]}
+        for extra in ({GUEST_LOGIN_SEL: [_Node(text="Prihlásiť sa")]}, {PASSWORD_SEL: [_Node()]}):
+            rep = _report(_Page(SYNOTTIP_URL, base | extra), "Synottip", SYNOTTIP_URL)
+            self.assertFalse(rep["logged_in"])
+            self.assertEqual(rep["status"], "logged_out")
+            self.assertTrue(rep["guest_detected"])
+
+    def test_monacobet_account_user_icon_proves_logged_in_without_reading_balance(self) -> None:
+        acct_sel = 'a.shf-button[data-test-role="menu__toggle menu__toggle--player"]'
+        icon_sel = acct_sel + ' .monacobet-icon--user'
+
+        class _NoTextNode(_Node):
+            def inner_text(self) -> str:
+                raise AssertionError("MonacoBetSK account/icon inner_text must never be read")
+
+        page = _Page(MONACO_URL, {
+            acct_sel: [_NoTextNode()],
+            icon_sel: [_NoTextNode()],
+        })
+        page.frames = [page, _Page("https://ibet-monaco.dualsoft.bet/")]
+        rep = _report(page, "MonacoBetSK", MONACO_URL)
+        self.assertTrue(rep["logged_in"])
+        self.assertEqual(rep["status"], "logged_in")
+        self.assertEqual(rep["reason"], "probe_authenticated")
+        self.assertEqual(rep["metadata"]["auth_markers"], ["monacobet:account_user_icon"])
+        self.assertIsNone(rep["metadata"]["balance_minor"])
+        self.assertIsNone(rep["metadata"]["balance_eur"])
+        self.assertIsNone(rep["metadata"]["balance_display"])
+
+    def test_monacobet_missing_duplicate_disabled_hidden_or_iframe_only_fails_closed(self) -> None:
+        acct_sel = 'a.shf-button[data-test-role="menu__toggle menu__toggle--player"]'
+        icon_sel = acct_sel + ' .monacobet-icon--user'
+        base = {acct_sel: [_Node(text="123,45 €")], icon_sel: [_Node()]}
+        cases = (
+            ("missing_icon", {icon_sel: []}),
+            ("missing_account", {acct_sel: []}),
+            ("duplicate_account", {acct_sel: [_Node(), _Node()]}),
+            ("duplicate_icon", {icon_sel: [_Node(), _Node()]}),
+            ("hidden_account", {acct_sel: [_Node(visible=False)]}),
+            ("hidden_icon", {icon_sel: [_Node(visible=False)]}),
+            ("disabled_account", {acct_sel: [_Node(disabled=True)]}),
+            ("aria_disabled_account", {acct_sel: [_Node(**{"aria-disabled": "true"})]}),
+        )
+        for name, override in cases:
+            with self.subTest(case=name):
+                rep = _report(_Page(MONACO_URL, base | override), "MonacoBetSK", MONACO_URL)
+                self.assertFalse(rep["logged_in"])
+                self.assertEqual(rep["reason"], "probe_inconclusive")
+                self.assertNotIn("123,45", str(rep))
+        with self.subTest(case="opaque_locator"):
+            page = _Page(MONACO_URL, dict(base))
+            page.locator = lambda sel: _OpaqueLocator(page._nodes.get(sel, ()))
+            rep = _report(page, "MonacoBetSK", MONACO_URL)
+            self.assertFalse(rep["logged_in"])
+            self.assertEqual(rep["reason"], "probe_inconclusive")
+        with self.subTest(case="iframe_only"):
+            page = _Page(MONACO_URL, {})
+            page.frames = [page, _Page("https://ibet-monaco.dualsoft.bet/", dict(base))]
+            rep = _report(page, "MonacoBetSK", MONACO_URL)
+            self.assertFalse(rep["logged_in"])
+            self.assertEqual(rep["reason"], "probe_inconclusive")
+        with self.subTest(case="wrong_origin"):
+            rep = _report(_Page("https://evil.example/kurzy", dict(base)), "MonacoBetSK", "https://evil.example/kurzy")
+            self.assertFalse(rep["logged_in"])
+            self.assertEqual(rep["gate"]["kind"], "unexpected_origin")
+
+    def test_monacobet_guest_password_and_iframe_challenges_block(self) -> None:
+        acct_sel = 'a.shf-button[data-test-role="menu__toggle menu__toggle--player"]'
+        icon_sel = acct_sel + ' .monacobet-icon--user'
+        base = {acct_sel: [_Node()], icon_sel: [_Node()]}
+        for extra in ({GUEST_LOGIN_SEL: [_Node(text="Prihlásiť sa")]}, {PASSWORD_SEL: [_Node()]}):
+            rep = _report(_Page(MONACO_URL, base | extra), "MonacoBetSK", MONACO_URL)
+            self.assertFalse(rep["logged_in"])
+            self.assertEqual(rep["status"], "logged_out")
+        for chal_sel, kind in (("#challenge-form", "cloudflare_waf"), (CAPTCHA_SEL, "captcha"),
+                               ('input[autocomplete="one-time-code"]', "challenge_2fa")):
+            with self.subTest(gate=kind):
+                page = _Page(MONACO_URL, dict(base))
+                page.frames = [page, _Page("https://ibet-monaco.dualsoft.bet/", {chal_sel: [_Node()]})]
+                rep = _report(page, "MonacoBetSK", MONACO_URL)
+                self.assertFalse(rep["logged_in"])
+                self.assertTrue(rep["gate"]["blocked"])
+                self.assertEqual(rep["gate"]["kind"], kind)
+
+    def test_tipsport_403_and_stake_login_link_stay_fail_closed(self) -> None:
+        ts_page = _Page(TIPSPORT_URL, {LOGOUT_SEL: [_Node(text="Odhlásiť sa", href="/logout")]},
+                        title="Tipsport.sk | Chyba")
+        rep_403 = _report(ts_page, "TipsportSK", TIPSPORT_URL, status=403)
+        self.assertFalse(rep_403["logged_in"])
+        self.assertTrue(rep_403["gate"]["blocked"])
+        self.assertEqual(rep_403["gate"]["kind"], "http_403_forbidden")
+        rep_200 = _report(ts_page, "TipsportSK", TIPSPORT_URL, status=200)
+        self.assertFalse(rep_200["logged_in"])
+        self.assertTrue(rep_200["gate"]["blocked"])
+        self.assertEqual(rep_200["gate"]["kind"], "cloudflare_waf")
+
+        stake_login = 'a[data-testid*="login" i], button[data-testid*="login" i]'
+        stake_page = _Page(STAKE_URL, {
+            stake_login: [_Node(text="Sign In", **{"data-testid": "login-link"})],
+            'button[data-testid="register-link"]': [_Node(text="Register", **{"data-testid": "register-link"})],
+            LOGOUT_SEL: [_Node(text="Sign Out", href="/logout")],
+        })
+        stake_rep = _report(stake_page, "Stake", STAKE_URL, status=200)
+        self.assertFalse(stake_rep["logged_in"])
+        self.assertEqual(stake_rep["status"], "logged_out")
+        self.assertTrue(stake_rep["guest_detected"])
+
 
 if __name__ == "__main__":
     unittest.main()

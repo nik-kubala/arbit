@@ -25,10 +25,13 @@ import socket
 import threading
 import time
 from typing import Any
+from urllib.parse import urlsplit
 
 from .adapter import CancelStatus, DualProofCancellationEvidence, LegRole, PrepareStatus, TicketStatus
 from .pilot_contracts import (
+    NON_LIVE_BOOKMAKERS,
     PILOT_BOOKMAKERS,
+    SESSION_BOOKMAKERS_SET,
     pilot_pair,
     PILOT_LEG1_BOOKMAKER,
     PILOT_LEG2_BOOKMAKER,
@@ -215,6 +218,27 @@ def _safe_https_url(raw: Any) -> str | None:
     if s.startswith("https://") or s.startswith("http://"):
         return s
     return None
+
+
+def _safe_portal_https_url(raw: Any, host: str, path_prefix: str = "/") -> str | None:
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s.startswith("https://"):
+        return None
+    try:
+        parts = urlsplit(s)
+    except ValueError:
+        return None
+    if (
+        parts.scheme != "https"
+        or parts.hostname != host
+        or parts.username is not None
+        or parts.password is not None
+        or not parts.path.startswith(path_prefix)
+    ):
+        return None
+    return s
 
 
 def _build_dual_proof_from_dict(raw_ev: Any) -> DualProofCancellationEvidence:
@@ -740,7 +764,7 @@ class UnixSocketBookmakerAdapter:
 
     def __init__(self, bookmaker: str, client: UnixSocketExecClient) -> None:
         canon = canonical_bookmaker(bookmaker)
-        if canon not in PILOT_BOOKMAKERS and canon != "Tipos":
+        if canon not in SESSION_BOOKMAKERS_SET:
             raise ValueError(f"Unsupported pilot bookmaker: {bookmaker!r}")
         self._bookmaker = canon
         self._client = client
@@ -1195,6 +1219,41 @@ def arb_opp_to_pilot_opportunity(
             if (not expected_url or not isinstance(match_url, str)
                     or not re.fullmatch(re.escape(expected_url) + r"(?:cxx[0-9]+)?", match_url)):
                 return None
+        elif cbm == "Synottip":
+            expected_base = f"https://sport.synottip.sk/zapas/{fid_str}" if fid_str.isdigit() else None
+            raw_extra = lg.get("extra") if isinstance(lg.get("extra"), Mapping) else {}
+            cat_id = str(raw_extra.get("category_id") or "").strip()
+            fallback_url = (
+                f"{expected_base}c{cat_id}"
+                if expected_base and re.fullmatch(r"xx[0-9]+", cat_id)
+                else expected_base
+            )
+            cand = next((lg[k] for k in url_fields if lg.get(k)), None)
+            if (
+                isinstance(cand, str)
+                and expected_base
+                and re.fullmatch(re.escape(expected_base) + r"(?:cxx[0-9]+)?", cand.strip())
+            ):
+                match_url = cand.strip()
+            elif (portal_url := _safe_portal_https_url(cand, "sport.synottip.sk", "/zapas/")):
+                match_url = portal_url
+            else:
+                match_url = fallback_url
+        elif cbm == "MonacoBetSK":
+            match_url = next(
+                (u for k in url_fields if (u := _safe_portal_https_url(lg.get(k), "kurzy.monacobet.sk", "/"))),
+                "https://kurzy.monacobet.sk/kurzy",
+            )
+        elif cbm == "TipsportSK":
+            match_url = next(
+                (u for k in url_fields if (u := _safe_portal_https_url(lg.get(k), "www.tipsport.sk", "/kurzy/zapas/"))),
+                None,
+            )
+        elif cbm == "Stake":
+            match_url = next(
+                (u for k in url_fields if (u := _safe_portal_https_url(lg.get(k), "stake.com", "/sports/"))),
+                None,
+            )
         else:
             match_url = next((url for k in url_fields if (url := _safe_https_url(lg.get(k)))), None)
         if match_url and cbm == PILOT_LEG1_BOOKMAKER and "ifortuna.sk/" in match_url and "filter=" not in match_url:
@@ -1226,8 +1285,8 @@ def arb_opp_to_pilot_opportunity(
                 semantics=sem,
                 event_start_at=leg_start,
                 is_live=bool(lg.get("live") or lg.get("is_live") or is_live),
-                storno_verified=cbm != "Tipos",
-                storno_activated=cbm != "Tipos",
+                storno_verified=cbm not in NON_LIVE_BOOKMAKERS,
+                storno_activated=cbm not in NON_LIVE_BOOKMAKERS,
                 match_url=match_url,
                 event_name=lg_event_name,
                 home=lg_home,
@@ -1397,7 +1456,7 @@ class PilotArbDispatcher:
         parsed: list[tuple[tuple[int, float], PilotOpportunity]] = []
         for raw in candidates:
             opp = arb_opp_to_pilot_opportunity(raw, now_ts=now)
-            if opp is None or (mode != PilotMode.DRY_RUN.value and any(l.bookmaker == "Tipos" for l in opp.legs)):
+            if opp is None or (mode != PilotMode.DRY_RUN.value and any(l.bookmaker in NON_LIVE_BOOKMAKERS for l in opp.legs)):
                 continue
             roi = _finite_float_or_none(opp.extra.get("profit")) or 0.0
             prio = (1 if opp.identity_verified else 0, roi)

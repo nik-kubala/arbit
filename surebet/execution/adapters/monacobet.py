@@ -7,10 +7,11 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 from ..journal import LiveExecutionForbiddenError
 from ..readers.models import parse_countdown_seconds, parse_eur_cents, parse_odds_decimal
-from ..readers.selectors import MONACOBET_ALLOWED_FRAME_ORIGINS
+from ..readers.selectors import MONACOBET_ALLOWED_FRAME_ORIGINS, UNSAFE_ACTION_SELECTORS
 from ..readers.waf import detect_access_gate
 from ..state_machine import assert_offline_only
 from ..storno import evaluate_storno_window
@@ -19,7 +20,7 @@ from .base import (
     SessionHealthStatus, StornoResult, StornoStatus, _clean_ticket_id, _is_unsafe_control,
     _resolve_expected_refund_cents,
 )
-from .driver import NavigationResponse, PlaywrightElement, PlaywrightPageDriver
+from .driver import ActiveCdpPageDriver, BrowserDriverError, NavigationResponse, PlaywrightElement, PlaywrightPageDriver
 
 _PORTAL = 'https://kurzy.monacobet.sk/kurzy'
 _WRAPPER = 'https://kurzy.monacobet.sk/wrapper'
@@ -399,3 +400,295 @@ class MonacoBetSKAdapter(BaseBrowserExecutionAdapter):
             expected_stake_cents=kwargs.get('expected_stake_cents'), expected_stake_eur=kwargs.get('expected_stake_eur'))
         return super().cancel_leg_online(ticket_id, accepted_at=accepted_at, event_start_at=event_start_at,
                                          dry_run=True, now_ts=now, audit=audit, leg=leg, **kwargs)
+
+
+_MONACOBET_ALLOWED_ORIGIN = MONACOBET_ALLOWED_FRAME_ORIGINS[0]
+_MONACOBET_PLAYER_TOGGLE = 'a.shf-button[data-test-role="menu__toggle menu__toggle--player"]'
+_MONACOBET_USER_ICON = 'a.shf-button[data-test-role="menu__toggle menu__toggle--player"] .monacobet-icon--user'
+_MONACOBET_FIXTURE_ID = re.compile(r'[A-Za-z0-9_.:-]{1,128}')
+
+MONACOBET_DRY_RUN_SELECTORS = ActiveSelectorMap(
+    bookmaker='MonacoBetSK',
+    dom_source='Live R27 DualSoft OOPIF probe (kurzy.monacobet.sk + ibet-monaco.dualsoft.bet)',
+    logged_in_indicators=(_MONACOBET_USER_ICON,),
+    guest_text_markers=('Prihlásiť sa', 'Prihlásiť'),
+    selection_candidates=('ds-odd button.odd-btn',),
+    betslip_wrapper=('ds-ticket',),
+    betslip_leg=(),  # Non-empty DualSoft betslip item selectors pending live capture; fail closed.
+    betslip_empty_markers=('div.empty-ticket--wrapper',),
+    betslip_empty_texts=('Kliknutím na kurz začnete stávkovať',),
+    require_empty_marker_before_pick=True,
+    betslip_count=('span.ticket-header--matches-nmb',),
+    betslip_stake_input=(),
+    betslip_payout=(),
+    submit_button=(),
+    unsafe_action_selectors=UNSAFE_ACTION_SELECTORS['MonacoBetSK'],
+)
+
+
+def _is_dualsoft_origin_url(url: str) -> bool:
+    if not isinstance(url, str) or not url:
+        return False
+    parsed = urlsplit(url)
+    allowed = urlsplit(_MONACOBET_ALLOWED_ORIGIN)
+    return parsed.scheme == allowed.scheme and parsed.netloc == allowed.netloc
+
+
+class _MonacoCdpCompositeDriver:
+    """Keep navigation/screenshots on the portal; attach DOM queries to the single DualSoft OOPIF."""
+
+    def __init__(self, top_driver: ActiveCdpPageDriver) -> None:
+        self._top = top_driver
+        self._oopif_target_id: str | None = None
+        self._oopif_session_id: str | None = None
+        self._oopif_driver: ActiveCdpPageDriver | None = None
+
+    @property
+    def top_driver(self) -> ActiveCdpPageDriver:
+        return self._top
+
+    @property
+    def url(self) -> str:
+        return self._top.url
+
+    def title(self) -> str:
+        return self._top.title()
+
+    def top_query_all(self, selector: str):
+        return self._top.query_all(selector)
+
+    def detach_oopif(self) -> None:
+        sid = self._oopif_session_id
+        self._oopif_target_id = None
+        self._oopif_session_id = None
+        self._oopif_driver = None
+        if sid:
+            try:
+                self._top._client.send('Target.detachFromTarget', {'sessionId': sid})
+            except Exception:
+                pass
+
+    def oopif(self) -> ActiveCdpPageDriver | None:
+        if self._top.url != _PORTAL:
+            self.detach_oopif()
+            return None
+        iframes = [el for el in self._top.query_all('iframe#dynamicIframe') if el.is_visible()]
+        if len(iframes) != 1:
+            self.detach_oopif()
+            return None
+        try:
+            infos = self._top._client.send('Target.getTargets').get('targetInfos') or ()
+        except BrowserDriverError:
+            self.detach_oopif()
+            return None
+        matches = [
+            t for t in infos
+            if isinstance(t, dict)
+            and t.get('type') == 'iframe'
+            and t.get('targetId')
+            and _is_dualsoft_origin_url(str(t.get('url') or ''))
+        ]
+        if len(matches) != 1:
+            self.detach_oopif()
+            return None
+        target_id = str(matches[0]['targetId'])
+        target_url = str(matches[0]['url'])
+        if self._oopif_target_id == target_id and self._oopif_driver is not None:
+            self._oopif_driver._url = target_url
+            return self._oopif_driver
+        self.detach_oopif()
+        try:
+            attached = self._top._client.send(
+                'Target.attachToTarget',
+                {'targetId': target_id, 'flatten': True},
+            )
+            session_id = attached.get('sessionId')
+            if not isinstance(session_id, str) or not session_id:
+                return None
+            try:
+                oopif_driver = ActiveCdpPageDriver(
+                    self._top._client,
+                    session_id=session_id,
+                    url=target_url,
+                )
+            except Exception:
+                try:
+                    self._top._client.send('Target.detachFromTarget', {'sessionId': session_id})
+                except Exception:
+                    pass
+                return None
+        except BrowserDriverError:
+            return None
+        self._oopif_target_id = target_id
+        self._oopif_session_id = session_id
+        self._oopif_driver = oopif_driver
+        return oopif_driver
+
+    def goto(self, url: str, *, timeout_ms: int = 20000) -> NavigationResponse:
+        self.detach_oopif()
+        return self._top.goto(url, timeout_ms=timeout_ms)
+
+    def park_blank(self, *, timeout_ms: int = 5000) -> str:
+        self.detach_oopif()
+        return self._top.park_blank(timeout_ms=timeout_ms)
+
+    def query_all(self, selector: str):
+        frame = self.oopif()
+        return frame.query_all(selector) if frame is not None else []
+
+    def outer_html(self, selector: str | None = None) -> str:
+        frame = self.oopif()
+        return frame.outer_html(selector) if frame is not None else self._top.outer_html(selector)
+
+    def screenshot(self, *, full_page: bool = False) -> bytes:
+        return self._top.screenshot(full_page=full_page)
+
+    def wait_ms(self, ms: int) -> None:
+        self._top.wait_ms(ms)
+
+    def readonly_page_view(self):
+        frame = self.oopif()
+        return frame.readonly_page_view() if frame is not None else self._top.readonly_page_view()
+
+
+class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
+    """Preparation-only CDP OOPIF adapter for MonacoBetSK DualSoft. Never submit or cancel."""
+
+    BOOKMAKER = 'MonacoBetSK'
+
+    def __init__(self, driver, **kwargs):
+        if not isinstance(driver, ActiveCdpPageDriver):
+            raise TypeError('Expected managed CDP slot')
+        self._composite = _MonacoCdpCompositeDriver(driver)
+        super().__init__(
+            self._composite,
+            bookmaker=self.BOOKMAKER,
+            selectors=MONACOBET_DRY_RUN_SELECTORS,
+            **kwargs,
+        )
+        self._event_id = self._match_url = None
+
+    def detach_oopif(self) -> None:
+        self._composite.detach_oopif()
+
+    def _on_event(self) -> bool:
+        return self._composite.url == _PORTAL
+
+    def _top_account_visible(self) -> bool:
+        # Check presence/visibility/enabled only; NEVER read or emit balance/PII text.
+        if not self._on_event():
+            return False
+        toggles = self._composite.top_query_all(_MONACOBET_PLAYER_TOGGLE)
+        if len(toggles) != 1 or not toggles[0].is_visible() or not toggles[0].is_enabled():
+            return False
+        icons = self._composite.top_query_all(_MONACOBET_USER_ICON)
+        return len(icons) == 1 and icons[0].is_visible()
+
+    def check_session_health(self, **kwargs):
+        reason = None
+        if not self._on_event():
+            reason = 'unexpected_portal_url'
+        else:
+            top_view = self._composite.top_driver.readonly_page_view()
+            top_gate = detect_access_gate(top_view, self.bookmaker)
+            if top_gate.blocked or top_gate.signals.has_login_input:
+                reason = top_gate.kind.value if top_gate.blocked else 'login_input'
+            elif self._composite.top_query_all(','.join(self.selectors.two_fa_selectors)):
+                reason = 'two_factor_challenge'
+            else:
+                oopif = self._composite.oopif()
+                if oopif is None:
+                    reason = 'unexpected_frame_chain'
+                else:
+                    frame_gate = detect_access_gate(oopif.readonly_page_view(), self.bookmaker)
+                    if frame_gate.blocked or frame_gate.signals.has_login_input:
+                        reason = frame_gate.kind.value if frame_gate.blocked else 'login_input'
+                    elif oopif.query_all(','.join(self.selectors.two_fa_selectors)):
+                        reason = 'two_factor_challenge'
+        if not reason:
+            return super().check_session_health(**kwargs)
+        seq = None
+        if kwargs.get('record_audit', True):
+            seq = self._record_audit(
+                audit=kwargs.get('audit'),
+                leg=kwargs.get('leg'),
+                state=kwargs.get('state', 'SESSION_CHECK'),
+                action='check_login',
+                outcome='needs_attention',
+                error=reason,
+            )
+        return SessionHealthResult(
+            self.bookmaker,
+            SessionHealthStatus.NEEDS_ATTENTION,
+            False,
+            False,
+            needs_attention=True,
+            attention_reason=reason,
+            detail=reason,
+            checked_at=self._now(kwargs.get('observed_at')),
+            audit_step_seq=seq,
+        )
+
+    def _read_logged_in_and_balance(self):
+        if (not self._top_account_visible() or self._composite.oopif() is None
+                or len([el for el in self.driver.query_all('ds-ticket') if el.is_visible()]) != 1):
+            return False, None, None, None
+        return True, None, None, _MONACOBET_USER_ICON
+
+    def prepare_leg(self, match_url, *args, fixture, **kwargs):
+        if (not isinstance(match_url, str) or match_url != _PORTAL
+                or not isinstance(fixture, str) or not _MONACOBET_FIXTURE_ID.fullmatch(fixture)
+                or self._event_id is not None):
+            raise LiveExecutionForbiddenError('Unbound or repeated MonacoBetSK preparation')
+        self._event_id = fixture
+        self._match_url = match_url
+        kwargs['clear_betslip_if_non_empty'] = False
+        kwargs['allow_balance_below_stake'] = False
+        return super().prepare_leg(match_url, *args, **kwargs)
+
+    def _parse_live_match_rows(self) -> list[dict[str, object]]:
+        """Read-only structural parser for live DualSoft ``ds-es-match-desk`` / ``ds-odd`` rows."""
+        if not self._on_event():
+            return []
+        rows: list[dict[str, object]] = []
+        for row in self.driver.query_all('ds-es-match-desk'):
+            if not row.is_visible():
+                continue
+            odds = []
+            for btn in row.query_all('ds-odd button.odd-btn'):
+                if not btn.is_visible():
+                    continue
+                spans = [sp for sp in btn.query_all('span.odd-btn--odd') if sp.is_visible()]
+                if len(spans) != 1:
+                    continue
+                parsed = parse_odds_decimal(spans[0].inner_text())
+                if parsed is not None:
+                    odds.append(parsed)
+            lines = [ln.strip() for ln in (row.inner_text() or '').splitlines() if ln.strip()]
+            rows.append({'lines': lines, 'odds': odds})
+        return rows
+
+    def _find_selection_candidates(self, **kwargs):
+        del kwargs
+        # Live DualSoft Angular build exposes zero native data-ds-*/data-dualsoft-* IDs and
+        # non-empty betslip DOM is not yet verified live: fail closed (never guess by text).
+        return 'ds-es-match-desk ds-odd button.odd-btn', []
+
+    def _locate_stake_input(self):
+        return None, None, 'dualsoft_betslip_unverified'
+
+    def _read_betslip_payout_cents(self):
+        return None
+
+    def _verify_betslip_leg_matches(self, leg_info, *, selection, selection_id):
+        del leg_info, selection, selection_id
+        return False
+
+    def clear_betslip(self, **kwargs):
+        return self._is_betslip_clean_empty()[0]
+
+    def submit_leg(self, *args, **kwargs):
+        raise LiveExecutionForbiddenError('MonacoBetSK preparation only')
+
+    def cancel_leg_online(self, *args, **kwargs):
+        raise LiveExecutionForbiddenError('MonacoBetSK preparation only')

@@ -69,11 +69,14 @@ from .journal import (
 from .pilot_audit import AuditAttemptSession, PilotAuditStore, format_utc_iso, generate_attempt_id
 from .pilot_contracts import (
     CRITICAL_HALT_ANOMALIES,
+    NON_LIVE_BOOKMAKERS,
     NullPilotLedgerBridge,
     NullPilotTelegramNotifier,
     PILOT_ACTIVE_HOURS_SKIP_LABEL_SK,
     PILOT_ACTIVE_HOURS_SKIP_REASON,
     PILOT_BOOKMAKERS,
+    SESSION_BOOKMAKERS,
+    is_dry_only_pair,
     pilot_pair,
     PILOT_HARD_DAILY_LIMIT,
     PILOT_HARD_MAX_STAKE_EUR,
@@ -1158,9 +1161,10 @@ class PilotGate:
                 unverified_override_reasons=(),
             )
 
-        # Deterministic R16 storno-first ordering
+        dry_only = dry_run and is_dry_only_pair(pair)
+        # Deterministic R16 storno-first ordering (dry-only pairs without verified storno still proceed in DRY-RUN)
         try:
-            ordered = select_leg_order(opportunity.legs, require_verified_leg1=True)
+            ordered = select_leg_order(opportunity.legs, require_verified_leg1=not dry_only)
         except ValueError:
             return PilotGateDecision(
                 allowed=False,
@@ -1173,7 +1177,10 @@ class PilotGate:
         leg1: PilotLegInput = ordered[0].leg
         leg2: PilotLegInput = ordered[1].leg
         if (ordered[0].canonical_bookmaker, ordered[1].canonical_bookmaker) != pair:
-            blocks.append("pilot_leg_order_mismatch")
+            if dry_only and (ordered[1].canonical_bookmaker, ordered[0].canonical_bookmaker) == pair:
+                leg1, leg2 = leg2, leg1
+            else:
+                blocks.append("pilot_leg_order_mismatch")
 
         # PREMATCH, start time, availability, currency, exact native IDs
         if opportunity.is_live or leg1.is_live or leg2.is_live:
@@ -1199,7 +1206,7 @@ class PilotGate:
             if isinstance(lg.price, float) or parse_price_fraction(lg.price) is None:
                 blocks.append(f"leg{idx}_invalid_price")
 
-        if not (leg1.storno_verified and leg1.storno_activated):
+        if not dry_only and not (leg1.storno_verified and leg1.storno_activated):
             blocks.append("leg1_storno_unavailable")
 
         # ------------------------------------------------------------------
@@ -1629,7 +1636,9 @@ class PilotEngine:
             )
 
         if exec_client is not None:
-            self.adapters["Tipos"] = UnixSocketBookmakerAdapter("Tipos", exec_client)
+            for bm in SESSION_BOOKMAKERS:
+                if bm not in self.adapters:
+                    self.adapters[bm] = UnixSocketBookmakerAdapter(bm, exec_client)
 
         self.ledger_bridge = ledger_bridge if ledger_bridge is not None else NullPilotLedgerBridge()
         self.telegram = telegram_notifier if telegram_notifier is not None else NullPilotTelegramNotifier()
@@ -2285,8 +2294,8 @@ class PilotEngine:
         leg2_in = gate.leg2
         book1, book2 = pair = (canonical_bookmaker(leg1_in.bookmaker), canonical_bookmaker(leg2_in.bookmaker))
         first, second = self.adapters.get(book1), self.adapters.get(book2)
-        tipos_dry = book2 == "Tipos"
-        if first is None or second is None or (tipos_dry and not (
+        dry_only_pair = is_dry_only_pair(pair)
+        if first is None or second is None or (dry_only_pair and not (
             is_dry_run and isinstance(first, UnixSocketBookmakerAdapter)
             and isinstance(second, UnixSocketBookmakerAdapter) and first.exec_client is second.exec_client
         )):
@@ -2411,7 +2420,7 @@ class PilotEngine:
             )
         try:
             audit = self.audit_store.start_attempt(
-                attempt_id=attempt_id, started_at=now, dry_run=is_dry_run, **({"pair": pair} if tipos_dry else {})
+                attempt_id=attempt_id, started_at=now, dry_run=is_dry_run, **({"pair": pair} if dry_only_pair else {})
             )
         except PilotDeferError as exc:
             self.store.finalize_attempt(
@@ -2729,9 +2738,9 @@ class PilotEngine:
                 require_verified_completed_settlement="settlement_unverified" not in gate.unverified_override_reasons,
                 require_verified_postponement_settlement=False,
                 require_verified_identity=not gate.diagnostic_identity_override,
-                require_online_cancellable_leg1=True,
-                block_jurisdiction_blocked=True,
-                enforce_storno_window_before_leg2=True,
+                require_online_cancellable_leg1=not dry_only_pair,
+                block_jurisdiction_blocked=not dry_only_pair,
+                enforce_storno_window_before_leg2=not dry_only_pair,
             )
 
             ev_start_l1 = leg1_in.event_start_at if leg1_in.event_start_at is not None else opportunity.event_start_at
@@ -2749,7 +2758,7 @@ class PilotEngine:
                 semantics=leg1_in.semantics,
                 event_start_at=ev_start_l1,
                 is_live=False,
-                storno_verified=True,
+                storno_verified=leg1_in.storno_verified if dry_only_pair else True,
                 storno_activated=leg1_in.storno_activated,
                 ticket_storno_deadline_at=leg1_in.ticket_storno_deadline_at,
             )
@@ -2830,6 +2839,8 @@ class PilotEngine:
             # ------------------------------------------------------------------
             planned_s1 = int(sm.runtime["planned_leg1_cents"])
             planned_s2 = int(sm.runtime["planned_leg2_cents"])
+            if canonical_bookmaker(sm.leg1.bookmaker) == book2:
+                planned_s1, planned_s2 = planned_s2, planned_s1
             exp_odds1 = coerce_exact_odds(q1.price, "q1.price")
             exp_odds2 = coerce_exact_odds(q2.price, "q2.price")
 
@@ -2844,7 +2855,7 @@ class PilotEngine:
                 min_acceptable_odds=exp_odds1,
                 requested_at=clock_now,
                 match_url=leg1_in.match_url,
-                match_name=match_name,
+                match_name=(leg1_in.event_name or match_name) if dry_only_pair else match_name,
                 market=leg1_in.market_name or opportunity.market,
                 selection=leg1_in.selection_name or leg1_in.outcome,
                 outcome=leg1_in.outcome,
@@ -2864,7 +2875,7 @@ class PilotEngine:
                 min_acceptable_odds=exp_odds2,
                 requested_at=clock_now,
                 match_url=leg2_in.match_url,
-                match_name=(leg2_in.event_name or match_name) if tipos_dry else match_name,
+                match_name=(leg2_in.event_name or match_name) if dry_only_pair else match_name,
                 market=leg2_in.market_name or opportunity.market,
                 selection=leg2_in.selection_name or leg2_in.outcome,
                 outcome=leg2_in.outcome,
@@ -3189,7 +3200,7 @@ class PilotEngine:
             if prep1.status in (PrepareStatus.REJECTED, PrepareStatus.UNCERTAIN) or prep1.live_odds is None:
                 barrier_fail_reason = prep1.reason or f"leg1_prepare_{prep1.status.value.lower()}"
                 leg1_outcome_label = prep1.status.value
-            elif prep1.storno_available is False:
+            elif not dry_only_pair and prep1.storno_available is False:
                 barrier_fail_reason = "leg1_storno_not_activated_on_betslip"
                 leg1_outcome_label = "STORNO_UNAVAILABLE"
             elif prep2.status in (PrepareStatus.REJECTED, PrepareStatus.UNCERTAIN) or prep2.live_odds is None:
@@ -3332,8 +3343,8 @@ class PilotEngine:
             # DRY-RUN BRANCH (BOTH legs already prepared — 0 submit clicks!)
             # ------------------------------------------------------------------
             if is_dry_run:
-                if tipos_dry:
-                    # No submit RPC (even simulated) on either side of a Tipos rehearsal.
+                if dry_only_pair:
+                    # No submit RPC (even simulated) on either side of any dry-only rehearsal.
                     leg1_outcome_label = leg2_outcome_label = PilotSubmitStatus.DRY_RUN_STOPPED.value
                     final_status = PilotAttemptStatus.DRY_RUN_COMPLETE
                     final_reason = "dry_run_stop_before_submit"
@@ -3445,7 +3456,7 @@ class PilotEngine:
                 # retry/double-submit anything.
                 cleanup_attempted, cleanup_verified, cleanup_reason = _clear_both_betslips_and_park(park=True)
                 if final_status == PilotAttemptStatus.DRY_RUN_COMPLETE:
-                    if (tipos_dry or cleanup_attempted) and not cleanup_verified:
+                    if (dry_only_pair or cleanup_attempted) and not cleanup_verified:
                         final_status = PilotAttemptStatus.ABORTED
                         final_reason = f"dry_run_cleanup_incomplete:{cleanup_reason or 'unverified'}"
                         audit.record_step(

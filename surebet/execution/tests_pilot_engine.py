@@ -512,22 +512,30 @@ class TestSessionBookmakers(unittest.TestCase):
         self.assertEqual(ok.bookmaker, "Tipos")
         with self.assertRaises(PilotValidationError):
             SessionHealthResult(bookmaker="Bet365", status=PilotSessionStatus.LOGGED_OUT, logged_in=False)
-        # Pilot leg DTOs keep pair-only validation.
+        # Prepare DTOs accept all 7 session books (dry-run); submit DTOs stay strictly pair-only.
         from surebet.execution.adapter import LegRole
+        from surebet.execution.pilot_contracts import PilotSubmitRequest
 
         params = dict(
             attempt_id="a", execution_id="e", command_id="c",
             leg_role=LegRole.LEG1,
             stake_cents=200, expected_odds=Decimal("2.00"), requested_at=T0,
         )
-        # Params are valid: a pair bookmaker constructs cleanly.
-        self.assertEqual(PilotPrepareRequest(bookmaker="FortunaSK", **params).bookmaker, "FortunaSK")
-        # Only the bookmaker is rejected, and by the pair contract (not an incidental error).
-        with self.assertRaises(PilotValidationError) as ctx_leg:
-            PilotPrepareRequest(bookmaker="Tipos", **params)
-        self.assertEqual(ctx_leg.exception.code, "invalid_bookmaker")
-        self.assertEqual(ctx_leg.exception.http_status, 400)
-        self.assertEqual(ctx_leg.exception.extra["allowed"], ["FortunaSK", "NikeSK"])
+        for bm in SESSION_BOOKMAKERS:
+            self.assertEqual(PilotPrepareRequest(bookmaker=bm, **params).bookmaker, bm)
+        with self.assertRaises(PilotValidationError) as ctx_unknown:
+            PilotPrepareRequest(bookmaker="Bet365", **params)
+        self.assertEqual(ctx_unknown.exception.code, "invalid_bookmaker")
+        for extra in SESSION_BOOKMAKERS[2:]:
+            with self.assertRaises(PilotValidationError) as ctx_sub:
+                PilotSubmitRequest(
+                    attempt_id="a", execution_id="e", intent_id="i", command_id="c",
+                    leg_role=LegRole.LEG1, bookmaker=extra,
+                    stake_cents=200, expected_odds=Decimal("2.00"), submitted_at=T0,
+                )
+            self.assertEqual(ctx_sub.exception.code, "invalid_bookmaker")
+            self.assertEqual(ctx_sub.exception.http_status, 400)
+            self.assertEqual(ctx_sub.exception.extra["allowed"], ["FortunaSK", "NikeSK"])
 
     def test_status_and_get_all_sessions_expose_seven(self) -> None:
         with _tmp_root() as tmp:
@@ -551,15 +559,21 @@ class TestSessionBookmakers(unittest.TestCase):
                 with self.assertRaises(PilotValidationError):
                     store.update_session_state("Bet365", {"status": "logged_out"}, now_ts=T0)
                 with self.assertRaises(PilotValidationError):
-                    store.record_keepalive_defer("Stake", status="deferred_busy", now_ts=T0)
-                before = store.get_session("Tipos")
-                deferred = store.record_keepalive_defer("Tipos", status="deferred_busy", now_ts=T0)
-                self.assertEqual(deferred.keepalive_status, "deferred_busy")
-                self.assertEqual(deferred.checked_at, before.checked_at)
-                with self.assertRaises(PilotValidationError):
-                    store.record_relogin_failure("Tipos", reason="x", now_ts=T0)
-                with self.assertRaises(PilotValidationError):
-                    store.record_relogin_failure("Stake", reason="x", now_ts=T0)
+                    store.record_keepalive_defer("Bet365", status="deferred_busy", now_ts=T0)
+                for bm in SESSION_BOOKMAKERS[2:]:
+                    before = store.get_session(bm)
+                    deferred = store.record_keepalive_defer(bm, status="deferred_busy", now_ts=T0)
+                    self.assertEqual(deferred.keepalive_status, "deferred_busy")
+                    self.assertEqual(deferred.checked_at, before.checked_at)
+                    # Non-live read-only failure records manual VNC without halting live pilot.
+                    failed_sess, halted = store.record_relogin_failure(
+                        bm, reason="logged_out", auto_relogin_attempted=False, now_ts=T0
+                    )
+                    self.assertTrue(failed_sess.manual_vnc_required)
+                    self.assertFalse(halted)
+                    # Auto-relogin failure path stays strictly PILOT_BOOKMAKERS.
+                    with self.assertRaises(PilotValidationError):
+                        store.record_relogin_failure(bm, reason="x", auto_relogin_attempted=True, now_ts=T0)
                 # Pair-only automation still validates pair strictly.
                 with self.assertRaises(PilotValidationError):
                     validate_pilot_bookmaker("Tipos")
@@ -3397,6 +3411,175 @@ class TestRound2ReviewRegressions(unittest.TestCase):
             finally:
                 store.close()
                 journal.close()
+
+    def test_r27_all_21_dry_pairs_url_resolution_and_adapters(self) -> None:
+        from surebet.execution.pilot_contracts import (
+            NON_LIVE_BOOKMAKERS,
+            PILOT_DRY_PAIRS,
+            SESSION_BOOKMAKERS,
+            is_dry_only_pair,
+            pilot_pair,
+        )
+        from surebet.execution.pilot_exec_bridge import UnixSocketBookmakerAdapter, arb_opp_to_pilot_opportunity
+        from surebet.execution import tests_pilot_warm_parallel as warm
+        from surebet.execution.tests_pilot_prepare_veto import _LocalClient
+
+        expected_pairs = tuple(
+            (SESSION_BOOKMAKERS[i], SESSION_BOOKMAKERS[j])
+            for i in range(len(SESSION_BOOKMAKERS))
+            for j in range(i + 1, len(SESSION_BOOKMAKERS))
+        )
+        self.assertEqual(len(PILOT_DRY_PAIRS), 21)
+        self.assertEqual(PILOT_DRY_PAIRS, expected_pairs)
+        self.assertEqual(PILOT_DRY_PAIRS[0], ("FortunaSK", "NikeSK"))
+        self.assertEqual(
+            NON_LIVE_BOOKMAKERS,
+            frozenset({"Tipos", "TipsportSK", "Synottip", "Stake", "MonacoBetSK"}),
+        )
+        self.assertFalse(is_dry_only_pair(("FortunaSK", "NikeSK")))
+        self.assertEqual(pilot_pair(("FortunaSK", "NikeSK"), dry_run=False), ("FortunaSK", "NikeSK"))
+        self.assertEqual(pilot_pair(("NikeSK", "FortunaSK"), dry_run=False), ("FortunaSK", "NikeSK"))
+
+        for pair in PILOT_DRY_PAIRS:
+            self.assertEqual(pilot_pair(pair, dry_run=True), pair)
+            self.assertEqual(pilot_pair((pair[1], pair[0]), dry_run=True), pair)
+            if pair != ("FortunaSK", "NikeSK"):
+                self.assertTrue(is_dry_only_pair(pair))
+                self.assertIsNone(pilot_pair(pair, dry_run=False))
+                d_live = PilotGate.evaluate(
+                    _make_opp(book1=pair[0], book2=pair[1]),
+                    allow_unverified_pilot=True,
+                    max_stake_eur=15,
+                    dry_run=False,
+                    now_ts=T0,
+                )
+                self.assertFalse(d_live.allowed, pair)
+                self.assertIn("pilot_pair_not_allowed", d_live.blocks)
+            opp_d = _make_opp(book1=pair[0], book2=pair[1])
+            legs_unver = tuple(
+                PilotLegInput(
+                    bookmaker=lg.bookmaker, price=lg.price, outcome=lg.outcome,
+                    fixture=lg.fixture, market_id=lg.market_id, selection_id=lg.selection_id,
+                    confirmed_at=lg.confirmed_at, status=lg.status, currency=lg.currency,
+                    semantics=lg.semantics, event_start_at=lg.event_start_at, is_live=lg.is_live,
+                    storno_verified=lg.bookmaker not in NON_LIVE_BOOKMAKERS,
+                    storno_activated=lg.bookmaker not in NON_LIVE_BOOKMAKERS,
+                    match_url=lg.match_url, event_name=lg.event_name, home=lg.home, away=lg.away,
+                    sport=lg.sport, league=lg.league, market_name=lg.market_name,
+                    selection_name=lg.selection_name, type_id=lg.type_id, observed_at=lg.observed_at,
+                )
+                for lg in opp_d.legs
+            )
+            opp_d = PilotOpportunity(**{**opp_d.__dict__, "legs": legs_unver})
+            d_dry = PilotGate.evaluate(opp_d, allow_unverified_pilot=True, max_stake_eur=15, dry_run=True, now_ts=T0)
+            self.assertTrue(d_dry.allowed, f"{pair}: {d_dry.blocks}")
+
+        # URL resolution + non-live storno flags
+        def _raw_pair(b1, b2, l1_extra=None, l2_extra=None):
+            raw = warm._make_arb_opp(T0, nike_odds=2.10)
+            raw["legs"][0].update(bookmaker=b1, fixture="4015890", hud_event_url=None, match_url=None, url=None)
+            raw["legs"][1].update(bookmaker=b2, fixture="999", hud_event_url=None, match_url=None, url=None)
+            if l1_extra:
+                raw["legs"][0].update(l1_extra)
+            if l2_extra:
+                raw["legs"][1].update(l2_extra)
+            return raw
+
+        # Synottip exact c{category_id}, extra.category_id fallback, valid /zapas/ without cxx, rejects http
+        o_syn_cat = arb_opp_to_pilot_opportunity(
+            _raw_pair("Synottip", "MonacoBetSK", {"extra": {"category_id": "xx89"}})
+        )
+        self.assertEqual(o_syn_cat.legs[0].match_url, "https://sport.synottip.sk/zapas/4015890cxx89")
+        self.assertEqual(o_syn_cat.legs[1].match_url, "https://kurzy.monacobet.sk/kurzy")
+        self.assertFalse(o_syn_cat.legs[0].storno_verified)
+        self.assertFalse(o_syn_cat.legs[0].storno_activated)
+        self.assertFalse(o_syn_cat.legs[1].storno_verified)
+        self.assertFalse(o_syn_cat.legs[1].storno_activated)
+        o_syn_plain = arb_opp_to_pilot_opportunity(
+            _raw_pair(
+                "Synottip",
+                "MonacoBetSK",
+                {"match_url": "https://sport.synottip.sk/zapas/liverpool-tottenham"},
+                {"match_url": "https://evil.example/fake"},
+            )
+        )
+        self.assertEqual(o_syn_plain.legs[0].match_url, "https://sport.synottip.sk/zapas/liverpool-tottenham")
+        self.assertEqual(o_syn_plain.legs[1].match_url, "https://kurzy.monacobet.sk/kurzy")
+        o_syn_evil = arb_opp_to_pilot_opportunity(
+            _raw_pair("Synottip", "TipsportSK", {"match_url": "http://sport.synottip.sk/zapas/4015890"})
+        )
+        self.assertEqual(o_syn_evil.legs[0].match_url, "https://sport.synottip.sk/zapas/4015890")
+        o_ts_st = arb_opp_to_pilot_opportunity(
+            _raw_pair(
+                "TipsportSK",
+                "Stake",
+                {"match_url": "https://www.tipsport.sk/kurzy/zapas/a-b/12345"},
+                {"match_url": "https://stake.com/sports/soccer/epl/match"},
+            )
+        )
+        self.assertEqual(o_ts_st.legs[0].match_url, "https://www.tipsport.sk/kurzy/zapas/a-b/12345")
+        self.assertEqual(o_ts_st.legs[1].match_url, "https://stake.com/sports/soccer/epl/match")
+        o_ts_bad = arb_opp_to_pilot_opportunity(
+            _raw_pair(
+                "TipsportSK",
+                "Stake",
+                {"match_url": "https://evil.example/kurzy/zapas/1"},
+                {"match_url": "http://stake.com/sports/soccer/x"},
+            )
+        )
+        self.assertIsNone(o_ts_bad.legs[0].match_url)
+        self.assertIsNone(o_ts_bad.legs[1].match_url)
+
+        # End-to-end PilotEngine registers all 7 UnixSocketBookmakerAdapters and executes Stake x MonacoBetSK (out of storno rank order) with 0 submits
+        with _tmp_root() as tmp:
+            ads = {b: warm._FakeWarmAdapter(b, clock=lambda: T0) for b in SESSION_BOOKMAKERS}
+            ads["Stake"].live_odds = Decimal("1.85")
+            ads["MonacoBetSK"].live_odds = Decimal("2.35")
+            fixture = warm.TestPilotWarmParallelAndWaterfall()
+            pool, handler = fixture._make_clear_pool_and_handler(Path(tmp), ads)
+            try:
+                client = _LocalClient(handler)
+                env = {"PHASE_B_LIVE_EXECUTION": "0"}
+                store = PilotStore(Path(tmp) / "pilot.db", env=env, clock=lambda: T0)
+                journal = ExecutionJournal(Path(tmp) / "journal.db")
+                try:
+                    for bm in SESSION_BOOKMAKERS:
+                        store.update_session_state(
+                            bm,
+                            SessionHealthResult(bookmaker=bm, status=PilotSessionStatus.LOGGED_IN, logged_in=True, checked_at=T0),
+                            now_ts=T0,
+                        )
+                    store.update_config({"mode": "dry_run"}, now_ts=T0)
+                    engine = PilotEngine(
+                        store, journal, warm.UnixSocketExecAuditStore(client),
+                        exec_client=client, env=env, clock=lambda: T0,
+                    )
+                    self.assertEqual(set(engine.adapters.keys()), set(SESSION_BOOKMAKERS))
+                    for bm in SESSION_BOOKMAKERS:
+                        self.assertIsInstance(engine.adapters[bm], UnixSocketBookmakerAdapter)
+                    opp_sm = _make_opp(book1="Stake", book2="MonacoBetSK", price1="1.85", price2="2.35")
+                    legs_sm = tuple(
+                        PilotLegInput(**{**lg.__dict__, "storno_verified": False, "storno_activated": False})
+                        for lg in opp_sm.legs
+                    )
+                    opp_sm = PilotOpportunity(**{**opp_sm.__dict__, "legs": legs_sm})
+                    res = engine.execute_opportunity(opp_sm, now_ts=T0)
+                    self.assertEqual(res.status, PilotAttemptStatus.DRY_RUN_COMPLETE, res.reason)
+                    self.assertNotIn("submit_leg", client.ops)
+                    # Verify stake alignment matches each bookmaker's own odds despite select_leg_order swap!
+                    self.assertEqual(ads["Stake"].prepare_calls[0]["expected_odds"], "1.85")
+                    self.assertEqual(ads["MonacoBetSK"].prepare_calls[0]["expected_odds"], "2.35")
+                    self.assertGreater(
+                        ads["Stake"].prepare_calls[0]["stake_eur"],
+                        ads["MonacoBetSK"].prepare_calls[0]["stake_eur"],
+                    )
+                    self.assertFalse(pool.has_active_slot("Stake"))
+                    self.assertFalse(pool.has_active_slot("MonacoBetSK"))
+                finally:
+                    store.close()
+                    journal.close()
+            finally:
+                handler.cleanup_all()
 
 
 if __name__ == "__main__":

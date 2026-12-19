@@ -986,7 +986,7 @@ export function deriveSessionResilienceDisplay(sessionObj, pilotStatus = null) {
       tone: "muted",
       urgent: false,
       icon: "clock",
-      headline: "Len relácia — bez exekúcie a bez keep-alive/auto-relogin.",
+      headline: "Len relácia pre DRY-RUN — bez živej exekúcie a bez auto-relogin.",
       detail: null,
     };
   }
@@ -3377,7 +3377,7 @@ export function createPilotController({
             "data-warm-pool-state": warmPoolDisp.state,
             "data-warm-pool-tone": warmPoolDisp.tone,
             "data-warm-scope": "pair-only",
-            title: `${warmPoolDisp.tooltip} · Warm len FortunaSK × NikeSK.`,
+            title: `${warmPoolDisp.tooltip} · Warm a live len FortunaSK × NikeSK · DRY-RUN: všetkých 21 dvojíc.`,
           },
             h("span", { class: `dot ${warmPoolDotCls}`.trim(), "aria-hidden": "true" }),
             h("span", `${warmPoolDisp.labelPrefix} `),
@@ -3440,7 +3440,7 @@ export function createPilotController({
           h("div", { class: "p-pl-resilience-item" },
             h("label", {
               class: "p-pl-check-label",
-              title: `Pravidelne udržiava prihlásené relácie FortunaSK a NikeSK nažive (každých ${keepaliveIntervalMin} min, sériovo bez prekryvu). Iné relácie sú len manuálne (VNC/check/logout).`,
+              title: `Pravidelne udržiava všetkých 7 prihlásených relácií nažive (každých ${keepaliveIntervalMin} min, sériovo bez prekryvu). Warm, auto-relogin a live exekúcia zostávajú len pre FortunaSK × NikeSK.`,
             },
               keepaliveCheckbox,
               h("span", "Automatické udržiavanie relácií")),
@@ -3465,7 +3465,7 @@ export function createPilotController({
           class: "btn sm ghost",
           "data-pilot-action": "sessions-keepalive",
           disabled: Boolean(busyAction) || !status || anyVncActive,
-          title: "Spustiť okamžitú kontrolu a keep-alive pre FortunaSK a NikeSK",
+          title: "Spustiť okamžitú kontrolu a keep-alive pre prihlásené relácie (7 stávkoviek)",
           onclick: () => triggerSessionsKeepalive(),
         },
           ico("refresh", { size: 15 }),
@@ -3530,7 +3530,7 @@ export function createPilotController({
       h("div", { class: "p-pl-head" },
         h("div", { class: "p-pl-title-wrap" },
           h("h3", { class: "p-pl-title" }, "Automat (Fortuna × Niké)"),
-          h("p", { class: "p-pl-sub" }, "Sedem relácií cez VNC bez hesiel v UI · warm/exekúcia len FortunaSK × NikeSK · limity mikro-pilota a forenzný audit klikov")),
+          h("p", { class: "p-pl-sub" }, "Sedem prihlásených relácií cez VNC (keep-alive s rozostupom) · všetkých 21 DRY-RUN dvojíc · warm/auto-relogin/live len FortunaSK × NikeSK · forenzný audit klikov")),
         h("div", { class: "p-pl-head-controls" },
           h("span", {
             class: "p-pl-mode-badge",

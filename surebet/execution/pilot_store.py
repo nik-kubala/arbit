@@ -61,6 +61,7 @@ from .pilot_contracts import (
     _session_verdict,
     active_hours_window_for_service_day,
     compute_active_hours_offset,
+    is_dry_only_pair,
     is_pilot_env_live_allowed,
     parse_timestamp_float,
     pilot_service_day,
@@ -189,7 +190,12 @@ _PILOT_DDL: tuple[str, ...] = (
         leg1_bookmaker TEXT NOT NULL,
         leg2_bookmaker TEXT NOT NULL CHECK (
             (leg1_bookmaker = 'FortunaSK' AND leg2_bookmaker = 'NikeSK') OR
-            (mode = 'DRY_RUN' AND leg1_bookmaker IN ('FortunaSK', 'NikeSK') AND leg2_bookmaker = 'Tipos')
+            (
+                mode = 'DRY_RUN'
+                AND leg1_bookmaker IN ('FortunaSK', 'NikeSK', 'Tipos', 'TipsportSK', 'Synottip', 'Stake', 'MonacoBetSK')
+                AND leg2_bookmaker IN ('FortunaSK', 'NikeSK', 'Tipos', 'TipsportSK', 'Synottip', 'Stake', 'MonacoBetSK')
+                AND leg1_bookmaker <> leg2_bookmaker
+            )
         ),
         leg1_ticket_id TEXT,
         leg2_ticket_id TEXT,
@@ -357,14 +363,39 @@ class PilotStore:
             now = self._now()
             self._conn.execute("BEGIN IMMEDIATE")
             try:
-                # Rebuild only the original pair-locked schema inside this transaction.
+                # Rebuild original NikeSK-only or R26 Tipos-only pilot_attempts schema inside this tx.
                 prior = self._conn.execute(
                     "SELECT sql FROM sqlite_master WHERE type='table' AND name='pilot_attempts'"
                 ).fetchone()
-                if prior and "CHECK (leg2_bookmaker = 'NikeSK')" in prior[0]:
+                if prior and (
+                    "CHECK (leg2_bookmaker = 'NikeSK')" in prior[0]
+                    or "AND leg2_bookmaker = 'Tipos'" in prior[0]
+                ):
                     ddl = next(s for s in _PILOT_DDL if s.startswith("CREATE TABLE IF NOT EXISTS pilot_attempts "))
                     self._conn.execute(ddl.replace("IF NOT EXISTS pilot_attempts", "pilot_attempts_new"))
-                    self._conn.execute("INSERT INTO pilot_attempts_new SELECT * FROM pilot_attempts")
+                    canonical_att = {
+                        str(r["name"]).lower()
+                        for r in self._conn.execute("PRAGMA table_info(pilot_attempts_new)").fetchall()
+                    }
+                    att_names: list[str] = []
+                    for col in self._conn.execute("PRAGMA table_info(pilot_attempts)").fetchall():
+                        name = '"' + str(col["name"]).replace('"', '""') + '"'
+                        att_names.append(name)
+                        if str(col["name"]).lower() in canonical_att:
+                            continue
+                        kind = str(col["type"]).upper()
+                        if kind not in {"INT", "INTEGER", "REAL", "TEXT", "BLOB", "ANY"}:
+                            raise PilotUnavailableError("unavailable", "Unsupported pilot_attempts column type")
+                        definition = f"{name} {kind}"
+                        if col["notnull"]:
+                            definition += " NOT NULL"
+                        if col["dflt_value"] is not None:
+                            definition += f" DEFAULT ({col['dflt_value']})"
+                        self._conn.execute(f"ALTER TABLE pilot_attempts_new ADD COLUMN {definition}")
+                    att_col_list = ", ".join(att_names)
+                    self._conn.execute(
+                        f"INSERT INTO pilot_attempts_new ({att_col_list}) SELECT {att_col_list} FROM pilot_attempts"
+                    )
                     self._conn.execute("DROP TABLE pilot_attempts")
                     self._conn.execute("ALTER TABLE pilot_attempts_new RENAME TO pilot_attempts")
                 for stmt in _PILOT_DDL:
@@ -1645,7 +1676,7 @@ class PilotStore:
 
         NEVER overwrites ``logged_in``, ``last_checked_at``, ``balance_minor``, or ``halted``.
         """
-        bm = "Tipos" if bookmaker == "Tipos" else validate_pilot_bookmaker(bookmaker)
+        bm = validate_session_bookmaker(bookmaker)
         st_clean = str(status or "deferred_busy").strip().lower()
         if st_clean not in ("deferred_cpu_psi", "deferred_busy", "error"):
             st_clean = "deferred_busy"
@@ -1680,7 +1711,7 @@ class PilotStore:
 
         Tipos can latch manual attention on a read-only check, never an attempted relogin.
         """
-        bm = "Tipos" if bookmaker == "Tipos" and not auto_relogin_attempted else validate_pilot_bookmaker(bookmaker)
+        bm = validate_session_bookmaker(bookmaker) if not auto_relogin_attempted else validate_pilot_bookmaker(bookmaker)
         clean_reason = sanitize_pilot_text(str(reason or "login_failed").strip())[:256] or "login_failed"
         eff_cd_sec = max(PILOT_RELOGIN_COOLDOWN_SEC, int(cooldown_sec))
         with self._lock:
@@ -1796,10 +1827,10 @@ class PilotStore:
                         raise PilotConflictError("single_dry_run_requires_hard_dry", "Single dry-run requires PHASE_B_LIVE_EXECUTION=0")
                     if cfg.live_enabled:
                         raise PilotConflictError("single_dry_run_blocked_in_live", "Single dry-run is blocked when live_enabled=1")
-                if "Tipos" in pair:
+                if is_dry_only_pair(pair):
                     if (not single_dry and not cfg.dry_run) or cfg.live_enabled or is_pilot_env_live_allowed(self._env):
-                        raise PilotConflictError("pilot_not_dry_run", "Tipos requires dry-only mode")
-                if single_dry or "Tipos" in pair:
+                        raise PilotConflictError("pilot_not_dry_run", f"{pair[0]} x {pair[1]} requires dry-only mode")
+                if single_dry or is_dry_only_pair(pair):
                     for bk in pair:
                         session = self._read_session_tx(bk)
                         if (not session.logged_in or session.status != PilotSessionStatus.LOGGED_IN

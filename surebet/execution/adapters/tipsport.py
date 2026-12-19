@@ -9,10 +9,12 @@ import re
 from decimal import Decimal
 
 from ..adapter import CancelTicketRequest
+from ..journal import LiveExecutionForbiddenError
+from ..readers.models import parse_eur_cents, parse_odds_decimal
 from ..readers.selectors import TIPSPORT_SELECTORS as R
-from .base import (ActiveSelectorMap, AnomalyCode, BaseBrowserExecutionAdapter, PilotLockError,
-                   StornoResult, StornoStatus, _clean_ticket_id, _is_unsafe_control)
-from .driver import BrowserDriverError
+from .base import (ActiveSelectorMap, AdapterPrepareStatus, AnomalyCode, BaseBrowserExecutionAdapter,
+                   PilotLockError, StornoResult, StornoStatus, _clean_ticket_id, _is_unsafe_control)
+from .driver import ActiveCdpPageDriver, BrowserDriverError
 
 _MATCH = re.compile(r'https://www\.tipsport\.sk/kurzy/zapas/[\w-]+/([0-9]+)(?:/co-sa-tipuje)?/?')
 _PRICE = re.compile(r'[0-9]+\.[0-9]{2}')
@@ -184,3 +186,122 @@ class TipsportSKAdapter(BaseBrowserExecutionAdapter):
             return StornoResult(StornoStatus.STORNO_FAILED, self.BOOKMAKER, ticket_id, True, False,
                                 now, reason=reason, anomaly_code=code, audit_step_seq=seq)
         return super().cancel_leg_online(ticket_id, dry_run=True, now_ts=now, **kwargs)
+
+
+class TipsportDryRunAdapter(BaseBrowserExecutionAdapter):
+    """Preparation-only CDP adapter for TipsportSK. Never dismiss overlays, submit, or cancel."""
+
+    BOOKMAKER = R.bookmaker
+    _event_pattern = _MATCH
+
+    def __init__(self, driver, **kwargs):
+        if not isinstance(driver, ActiveCdpPageDriver):
+            raise TypeError('Expected managed CDP slot')
+        super().__init__(driver, bookmaker=self.BOOKMAKER, selectors=TIPSPORT_ACTIVE_SELECTORS, **kwargs)
+        self._event_id = self._pick = None
+
+    def _on_event(self):
+        current = self._event_pattern.fullmatch(self.driver.url)
+        return bool(current and self._event_id is not None and current[1] == self._event_id)
+
+    def _overlay_visible(self):
+        return any(e.is_visible() for e in self.driver.query_all('#tp-cookie,#tp-promo'))
+
+    def _read_logged_in_and_balance(self):
+        if not self._on_event():
+            return False, None, None, None
+        return super()._read_logged_in_and_balance()
+
+    def clear_betslip(self, **kwargs):
+        return self._is_betslip_clean_empty()[0]
+
+    def prepare_leg(self, match_url, *args, fixture, **kwargs):
+        match = self._event_pattern.fullmatch(match_url) if isinstance(match_url, str) else None
+        if (not isinstance(fixture, str) or not re.fullmatch(r'[0-9]+', fixture)
+                or not match or match[1] != fixture or self._event_id is not None):
+            raise LiveExecutionForbiddenError('Unbound or repeated TipsportSK preparation')
+        self._event_id = fixture
+        self._pick = None
+        kwargs['clear_betslip_if_non_empty'] = False
+        kwargs['allow_balance_below_stake'] = False
+        return super().prepare_leg(match_url, *args, **kwargs)
+
+    def _find_selection_candidates(self, *, market, selection, selection_id=None, market_id=None, event_name=None):
+        self._pick = None
+        if (not self._on_event() or self._overlay_visible() or not event_name or not market or not selection
+                or not all(isinstance(i, str) and re.fullmatch(r'[0-9]+', i) for i in (selection_id, market_id))
+                or not self._is_betslip_clean_empty()[0]):
+            return None, []
+        css = f'[data-id="{selection_id}"][data-event-id="{market_id}"]'
+        els = self.driver.query_all(css)
+        if len(els) != 1:
+            return css, []
+        el = els[0]
+        lines = (el.inner_text() or '').splitlines()
+        if (not el.is_visible() or not el.is_enabled() or _is_unsafe_control(el)
+                or len(lines) != 2 or lines[0] != selection
+                or not _PRICE.fullmatch(lines[1]) or Decimal(lines[1]) <= 1):
+            return css, []
+        key = f'{selection_id}||{market_id}||{lines[1]}||{self._event_id}'
+        if el.get_attribute('data-atid') != 'content||ODD||' + key:
+            return css, []
+        self._pick = (key, event_name, f'{market}: {selection}', lines[1])
+        return css, els
+
+    def _pick_matches_request(self, el, **kwargs):
+        return bool(
+            self._pick
+            and super()._pick_matches_request(el, **kwargs)
+            and self._on_event()
+            and not self._overlay_visible()
+            and self.check_session_health(record_audit=False).healthy
+            and self._is_betslip_clean_empty()[0]
+            and el.get_attribute('data-atid') == 'content||ODD||' + self._pick[0]
+        )
+
+    def _read_candidate_odds(self, el):
+        if not self._pick or not self._on_event() or el.get_attribute('data-atid') != 'content||ODD||' + self._pick[0]:
+            raise BrowserDriverError('TipsportSK selection changed')
+        return Decimal(self._pick[3])
+
+    def _locate_stake_input(self):
+        selector, field, error = super()._locate_stake_input()
+        if field and (not self._on_event() or field.get_attribute('readonly') is not None
+                      or (field.get_attribute('type') or 'text').lower() not in ('text', 'number', 'tel')):
+            return selector, None, 'unsafe_stake_input'
+        return selector, field, error
+
+    def _read_betslip_payout_cents(self):
+        if not self._on_event() or self._betslip_root() is None:
+            return None
+        return super()._read_betslip_payout_cents()
+
+    def _read_betslip_leg_info(self, leg_el):
+        info = super()._read_betslip_leg_info(leg_el)
+        if not self._pick:
+            info.update(suspended=True, live_odds=None)
+            return info
+        key, event, label, price = self._pick
+        if (not self._on_event() or leg_el.get_attribute('data-atid') != 'oppRow||' + key
+                or (leg_el.inner_text() or '').splitlines()[-3:] != [event, label, price]):
+            info.update(suspended=True, live_odds=None)
+        else:
+            info.update(selection_id=key.split('||', 1)[0], match_text=event,
+                        selection_text=label, live_odds=parse_odds_decimal(price))
+        return info
+
+    def _verify_betslip_leg_matches(self, leg_info, *, selection, selection_id):
+        if not self._pick or leg_info.get('suspended'):
+            return False
+        key, _event, label, _price = self._pick
+        return (
+            key.split('||', 1)[0] == selection_id
+            and leg_info.get('selection_id') == selection_id
+            and label.endswith(f': {selection}')
+        )
+
+    def submit_leg(self, *args, **kwargs):
+        raise LiveExecutionForbiddenError('TipsportSK preparation only')
+
+    def cancel_leg_online(self, *args, **kwargs):
+        raise LiveExecutionForbiddenError('TipsportSK preparation only')

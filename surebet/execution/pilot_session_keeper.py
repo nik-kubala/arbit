@@ -23,13 +23,16 @@ from typing import Any
 
 from .pilot_contracts import (
     PILOT_BOOKMAKERS,
+    PILOT_BOOKMAKERS_SET,
     PILOT_KEEPALIVE_STAGGER_SEC,
     PILOT_RELOGIN_COOLDOWN_SEC,
+    SESSION_BOOKMAKERS,
     PilotSessionStatus,
     SessionHealthResult,
     parse_timestamp_float,
     sanitize_pilot_text,
     validate_pilot_bookmaker,
+    validate_session_bookmaker,
 )
 from .pilot_exec_bridge import PilotDeferError
 from .pilot_store import PilotStore
@@ -246,9 +249,12 @@ class PilotSessionKeeper:
         return None
 
     def _call_bridge_keepalive(self, bookmaker: str) -> dict[str, Any]:
-        if bookmaker == "Tipos":
+        if bookmaker not in PILOT_BOOKMAKERS_SET:
             # Use the bounded read-only probe, never the pair's warm slot or login form.
-            return dict(self._bridge.check(bookmaker))
+            res = self._bridge.check(bookmaker)
+            if not isinstance(res, Mapping):
+                raise RuntimeError("invalid_keepalive_response")
+            return dict(res)
         warm_res = self._try_warm_exec_keepalive(bookmaker)
         if warm_res is not None:
             return warm_res
@@ -262,10 +268,11 @@ class PilotSessionKeeper:
         return dict(res)
 
     def _call_bridge_relogin(self, bookmaker: str) -> dict[str, Any]:
+        bm = validate_pilot_bookmaker(bookmaker)
         fn = getattr(self._bridge, "relogin", None)
         if not callable(fn):
             raise RuntimeError("relogin_unsupported")
-        res = fn(bookmaker)
+        res = fn(bm)
         if not isinstance(res, Mapping):
             raise RuntimeError("invalid_relogin_response")
         return dict(res)
@@ -302,7 +309,8 @@ class PilotSessionKeeper:
             return False
         if not sess.logged_in or sess.status != PilotSessionStatus.LOGGED_IN:
             # A local deferral never attempted login. Require fresh guest proof before trying it.
-            return (sess.status == PilotSessionStatus.LOGGED_OUT and sess.detail == "guest_relogin_deferred"
+            return (sess.bookmaker in PILOT_BOOKMAKERS_SET
+                    and sess.status == PilotSessionStatus.LOGGED_OUT and sess.detail == "guest_relogin_deferred"
                     and sess.keepalive_status.startswith("deferred_"))
         candidates = [t for t in (sess.checked_at, sess.last_keepalive_at) if t is not None]
         if not candidates:
@@ -650,8 +658,8 @@ class PilotSessionKeeper:
                 True,
             )
 
-        if needs_att or (guest and bookmaker == "Tipos"):
-            # No verified Tipos autofill form; a guest must use the owner-controlled login.
+        if needs_att or (guest and bookmaker not in PILOT_BOOKMAKERS_SET):
+            # No verified autofill form for non-live bookmakers; a guest must use owner-controlled login.
             if not needs_att:
                 raw = {"attention_reason": "session_logged_out"}
             reason = str(
@@ -815,8 +823,11 @@ class PilotSessionKeeper:
         bookmakers: Sequence[str] | None = None,
         acquire_lock: bool = True,
     ) -> dict[str, dict[str, Any]]:
-        """Serialize checks. Tipos participates only after a confirmed manual login."""
-        targets = tuple(validate_pilot_bookmaker(b) for b in (bookmakers or PILOT_BOOKMAKERS))
+        """Serialize checks. Non-live session books participate only after a confirmed manual login."""
+        if bookmakers:
+            targets = tuple(validate_session_bookmaker(b) for b in bookmakers)
+        else:
+            targets = PILOT_BOOKMAKERS
         locked = False
         if acquire_lock:
             if force:
@@ -832,8 +843,12 @@ class PilotSessionKeeper:
             delay_between = self._manual_stagger_sec if force else self._stagger_sec
             if not force and self._store.get_config().auto_keepalive_enabled:
                 self._reconcile_vnc()
-                if not bookmakers and self._store.get_session("Tipos").logged_in:
-                    targets += ("Tipos",)
+                if not bookmakers:
+                    targets += tuple(
+                        bm
+                        for bm in SESSION_BOOKMAKERS
+                        if bm not in PILOT_BOOKMAKERS_SET and self._store.get_session(bm).logged_in
+                    )
             for bm in targets:
                 if self._stop_event.is_set() and not force:
                     break

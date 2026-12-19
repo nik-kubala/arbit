@@ -1287,5 +1287,134 @@ class TestPilotBroker(unittest.TestCase):
             self.assertEqual(stop_cmds[0][3:], ["stop", "Tipos", "--json"], stop_cmds[0])
 
 
+class TestExecBrokerR27DryOnlyPairs(unittest.TestCase):
+    """R27: WARM stays pair-only; all 21 pairs dry-run; 19 non-FN pairs locked dry-only."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        exec_bin = BROKER_DIR / "phaseb-exec-broker"
+        loader = importlib.machinery.SourceFileLoader("phaseb_exec_broker_mod_r27", str(exec_bin))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        assert spec is not None
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        cls.exec_mod = mod
+
+    def test_warm_order_locked_and_seven_slots_and_adapter_factory_wiring(self) -> None:
+        from surebet.execution.pilot_contracts import SESSION_BOOKMAKERS
+
+        self.assertEqual(self.exec_mod.WARM_BOOKMAKER_ORDER, ("FortunaSK", "NikeSK"))
+        with tempfile.TemporaryDirectory() as td:
+            mgr = self.exec_mod._WarmBrowserPoolManager(
+                profiles_dir=Path(td) / "profiles",
+                proxy_config=Path(td) / "proxy.json",
+                chrome_bin="/bin/false",
+                cpu_psi_path="",
+                meminfo_path="",
+                warm_stagger_sec=0.0,
+            )
+            self.assertEqual(set(mgr._slots.keys()), set(SESSION_BOOKMAKERS))
+            self.assertEqual(set(mgr._slot_holdoff_until.keys()), {"FortunaSK", "NikeSK"})
+
+        src = (BROKER_DIR / "phaseb-exec-broker").read_text(encoding="utf-8")
+        for cls_name in (
+            "TiposDryRunAdapter",
+            "SynottipDryRunAdapter",
+            "TipsportDryRunAdapter",
+            "StakeDryRunAdapter",
+            "MonacoBetDryRunAdapter",
+        ):
+            self.assertIn(cls_name, src)
+
+    def test_all_21_pairs_dry_only_guards_and_no_park_for_non_warm(self) -> None:
+        from surebet.execution.pilot_contracts import NON_LIVE_BOOKMAKERS, PILOT_DRY_PAIRS
+        from surebet.execution import tests_pilot_warm_parallel as warm
+
+        with tempfile.TemporaryDirectory() as td:
+            ads = {b: warm._FakeWarmAdapter(b, clock=lambda: 1790000000.0) for b in (
+                "FortunaSK", "NikeSK", "Tipos", "TipsportSK", "Synottip", "Stake", "MonacoBetSK"
+            )}
+            fixture = warm.TestPilotWarmParallelAndWaterfall()
+            pool, handler = fixture._make_clear_pool_and_handler(Path(td), ads)
+            try:
+                self.assertEqual(len(PILOT_DRY_PAIRS), 21)
+                for idx, pair in enumerate(PILOT_DRY_PAIRS):
+                    pair_list = list(pair)
+                    if pair != ("FortunaSK", "NikeSK"):
+                        for bad_dry in (False, 1, "true", None):
+                            res = handler.handle({
+                                "op": "start_attempt",
+                                "attempt_id": f"bad-{idx}-{bad_dry}",
+                                "dry_run": bad_dry,
+                                "pair": pair_list,
+                            })
+                            self.assertFalse(res["ok"], (pair, bad_dry, res))
+                    aid = f"r27-ok-{idx}"
+                    res_ok = handler.handle({
+                        "op": "start_attempt",
+                        "attempt_id": aid,
+                        "dry_run": True,
+                        "pair": pair_list,
+                    })
+                    self.assertTrue(res_ok["ok"], (pair, res_ok))
+                    if pair != ("FortunaSK", "NikeSK"):
+                        for bk in pair:
+                            for forbidden_op in ("submit_leg", "recheck_prepared_leg", "cancel_leg_online", "prepare_leg"):
+                                denied = handler.handle({
+                                    "op": forbidden_op,
+                                    "attempt_id": aid,
+                                    "bookmaker": bk,
+                                    "dry_run": True,
+                                })
+                                self.assertFalse(denied["ok"], (pair, forbidden_op, denied))
+                        # Second prepare_parallel (retry) must be blocked.
+                        if pair in (("FortunaSK", "Synottip"), ("TipsportSK", "Stake"), ("Stake", "MonacoBetSK"), ("Tipos", "Synottip")):
+                            legs = {
+                                bk: {
+                                    "match_url": self.exec_mod.DEFAULT_SESSION_URLS[bk],
+                                    "market": "1x2",
+                                    "selection": "1",
+                                    "stake_eur": 5,
+                                    "min_acceptable_odds": "2.00",
+                                    "expected_odds": "2.00",
+                                }
+                                for bk in pair
+                            }
+                            p1 = handler.handle({"op": "prepare_parallel", "attempt_id": aid, "legs": legs})
+                            self.assertTrue(p1["ok"], (pair, p1))
+                            p2 = handler.handle({"op": "prepare_parallel", "attempt_id": aid, "legs": legs})
+                            self.assertFalse(p2["ok"], (pair, p2))
+                            self.assertEqual(p2["error"], "prepare_retry_blocked")
+                            clr = handler.handle({
+                                "op": "clear_betslips_and_park",
+                                "attempt_id": aid,
+                                "bookmakers": pair_list,
+                                "park": True,
+                            })
+                            self.assertTrue(clr["ok"], clr)
+                            for bk in pair:
+                                if bk in NON_LIVE_BOOKMAKERS:
+                                    self.assertNotIn(bk, clr["parked"])
+                    fin = handler.handle({"op": "finish_attempt", "attempt_id": aid, "summary": None})
+                    self.assertTrue(fin["ok"], (pair, fin))
+                    self.assertEqual(handler._owned_cleanup_cache, {})
+                    for bk in pair:
+                        if bk in NON_LIVE_BOOKMAKERS:
+                            self.assertFalse(pool.has_active_slot(bk))
+
+                # Live env lock blocks every non-FN pair even when dry_run=True
+                handler._env["PHASE_B_LIVE_EXECUTION"] = "1"
+                denied_env = handler.handle({
+                    "op": "start_attempt",
+                    "attempt_id": "r27-env-live-blocked",
+                    "dry_run": True,
+                    "pair": ["TipsportSK", "Stake"],
+                })
+                self.assertFalse(denied_env["ok"])
+                self.assertEqual(denied_env["error"], "dry_only")
+            finally:
+                handler.cleanup_all()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -70,6 +70,7 @@ UNSAFE_ACTION_SELECTORS: dict[str, tuple[str, ...]] = {
     ),
     "Synottip": (
         '[data-test-role="summary__submit"]',
+        '[data-test-role="ticket-submit"]',
         '[data-test-role="ticket__storno"]',
         '[data-test-role="storno-button"]',
         *SHARED_UNSAFE_ACTION_SELECTORS,
