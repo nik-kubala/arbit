@@ -787,8 +787,13 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
         odd_rows = [el for el in row.query_all('.odds-row') if el.is_visible()]
         qualifying = []
         for odd_row in odd_rows:
+            if odd_row.query_all('ds-special-value-column'):
+                continue
             c3 = [el for el in odd_row.query_all('.odd-col.oddColCount3') if el.is_visible()]
-            if len(c3) == 3:
+            if len(c3) == 3 and all(
+                len([b for b in col.query_all('ds-odd button.odd-btn') if b.is_visible()]) == 1
+                for col in c3
+            ):
                 qualifying.append(c3)
         if len(qualifying) != 1:
             return 'ds-es-match-desk ds-odd button.odd-btn', []

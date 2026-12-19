@@ -811,6 +811,18 @@ class TestMonacoBetDryRunAdapter(unittest.TestCase):
                 [],
             )
             match_row._children[".odds-row"] = orig_odd_rows
+            # Real DualSoft rows carry a 2nd Over/Under row with ds-special-value-column (line + 2 odds).
+            ou_col0 = _FakeEl("57.5", children={"ds-special-value-column": [_FakeEl("57.5")]})
+            ou_col1 = _FakeEl("1.85", children={"ds-odd button.odd-btn": [_FakeEl("1.85")]})
+            ou_col2 = _FakeEl("1.89", children={"ds-odd button.odd-btn": [_FakeEl("1.89")]})
+            ou_row = _FakeEl(
+                "57.5 1.85 1.89",
+                children={
+                    "ds-special-value-column": [_FakeEl("57.5")],
+                    ".odd-col.oddColCount3": [ou_col0, ou_col1, ou_col2],
+                },
+            )
+            match_row._children[".odds-row"] = [odd_row, ou_row]
             _sel, cands = ad._find_selection_candidates(
                 market="Výsledok zápasu",
                 selection="1",
