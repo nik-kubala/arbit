@@ -30,7 +30,9 @@ class _FakeTelegram:
 
 
 class _FakeExecClient:
-    """Pretends every bookmaker has a warm slot to verify keeper never touches warm slots for non-live books."""
+    """Reflects exec-broker's real 3 warm slots (FortunaSK, NikeSK, Tipos)."""
+
+    _WARM_BOOKS = ("FortunaSK", "NikeSK", "Tipos")
 
     def __init__(self) -> None:
         self.warm_checks: list[str] = []
@@ -42,7 +44,7 @@ class _FakeExecClient:
             "warm_pool": {
                 "browsers": {
                     bm: {"state": "ready", "browser_mode": "warm"}
-                    for bm in SESSION_BOOKMAKERS
+                    for bm in self._WARM_BOOKS
                 }
             },
         }
@@ -215,8 +217,8 @@ class TestPilotSessionKeeperAllSeven(unittest.TestCase):
             res = keeper.run_cycle(now_ts=NOW, force=False)
             self.assertEqual(tuple(res.keys()), SESSION_BOOKMAKERS)
             self.assertTrue(all(res[bm]["outcome"] == "ok" for bm in SESSION_BOOKMAKERS))
-            self.assertEqual(exec_client.warm_checks, list(PILOT_BOOKMAKERS))
-            self.assertEqual(bridge.calls, [("check", bm) for bm in NON_LIVE_BOOKS])
+            self.assertEqual(exec_client.warm_checks, ["FortunaSK", "NikeSK", "Tipos"])
+            self.assertEqual(bridge.calls, [("check", bm) for bm in NON_LIVE_BOOKS if bm != "Tipos"])
             self.assertEqual(sleeps, [25.0] * (len(SESSION_BOOKMAKERS) - 1))
             for bm in SESSION_BOOKMAKERS:
                 sess = raw_store.get_session(bm)
@@ -277,7 +279,8 @@ class TestPilotSessionKeeperAllSeven(unittest.TestCase):
 
             res = keeper.run_cycle(now_ts=NOW, force=False)
             self.assertEqual(tuple(res.keys()), ("FortunaSK", "NikeSK", "Tipos"))
-            self.assertEqual(bridge.calls, [("check", "Tipos")])
+            self.assertEqual(exec_client.warm_checks, ["FortunaSK", "NikeSK", "Tipos"])
+            self.assertEqual(bridge.calls, [])
 
     def test_explicit_bookmakers_allow_all_7_while_preexec_relogin_stays_pilot_only(self) -> None:
         bridge = _FakeSessionBridge()
@@ -422,10 +425,12 @@ class TestPilotSessionKeeperAllSeven(unittest.TestCase):
             keeper.run_cycle(now_ts=NOW + 60.0, force=False)
             self.assertEqual(bridge.calls, [])
 
-            # After interval elapses: Tipos + newly logged_in Synottip & MonacoBetSK DO join periodic keep-alive!
+            # After interval elapses: warm Tipos uses exec-broker while newly logged_in Synottip & MonacoBetSK use bridge.check.
             bridge.calls.clear()
+            exec_client.warm_checks.clear()
             keeper.run_cycle(now_ts=NOW + 700.0, force=False)
-            self.assertEqual(bridge.calls, [("check", "Tipos"), ("check", "Synottip"), ("check", "MonacoBetSK")])
+            self.assertEqual(exec_client.warm_checks, ["FortunaSK", "NikeSK", "Tipos"])
+            self.assertEqual(bridge.calls, [("check", "Synottip"), ("check", "MonacoBetSK")])
 
     def test_tipos_real_store_logout_never_halts_live_pilot(self) -> None:
         env_live = {"PHASE_B_LIVE_EXECUTION": "1"}

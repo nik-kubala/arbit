@@ -628,8 +628,20 @@ class TiposDryRunAdapter(_TiposPreparation):
 
     def _read_logged_in_and_balance(self):
         w = self._wrapper()
-        if not self._on_event() or not w or w[0] is not True:
-            return False, None, None, None
+        if self._event_id is not None:
+            if not self._on_event() or not w or w[0] is not True:
+                return False, None, None, None
+        else:
+            url = self.driver.url
+            if (
+                not isinstance(url, str)
+                or not url.startswith('https://tipkurz.etipos.sk/')
+                or 'logout-rg' in url.lower()
+                or '/error/' in url.lower()
+                or not w
+                or w[0] is not True
+            ):
+                return False, None, None, None
         return True, None, None, '.ticket-main-wrapper'
 
     def prepare_leg(self, match_url, *args, fixture, **kwargs):

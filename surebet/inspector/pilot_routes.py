@@ -2992,8 +2992,7 @@ def register_pilot_routes(
                         # R24 P0-3: Reuse warm exec-broker slot directly when ready (0 2nd Chromium, 0 SingletonLock!).
                         used_warm_check = False
                         if (
-                            bookmaker in ALLOWED_BOOKMAKER_SET
-                            and exec_client is not None
+                            exec_client is not None
                             and callable(getattr(exec_client, "check_session_health", None))
                         ):
                             health = _get_exec_broker_health() or {}

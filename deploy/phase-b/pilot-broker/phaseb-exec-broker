@@ -30,6 +30,7 @@ import errno
 import fcntl
 import importlib.machinery
 import importlib.util
+import inspect
 import json
 import math
 import os
@@ -88,7 +89,7 @@ DEFAULT_CHROME_BIN: str = "/usr/bin/chromium"
 DEFAULT_SESSION_URLS: dict[str, str] = {
     "FortunaSK": "https://www.ifortuna.sk/stavkovanie",
     "NikeSK": "https://www.nike.sk/tipovanie",
-    "Tipos": "https://tipkurz.etipos.sk/",
+    "Tipos": "https://tipkurz.etipos.sk/sk/top-zapasy",
     "TipsportSK": "https://www.tipsport.sk/kurzy",
     "Synottip": "https://sport.synottip.sk/",
     "Stake": "https://stake.com/sports",
@@ -738,7 +739,7 @@ def _apply_nonfunctional_asset_blocks(driver: Any, env: Mapping[str, str] | None
         return False
 
 
-def _settling_ready_js(bookmaker: str) -> str:
+def _settling_ready_js(bookmaker: str, *, target_url: str = "") -> str:
     """Build a single atomic JS readiness predicate preserving per-bookmaker semantics."""
     helpers = (
         "const vis = (el) => {"
@@ -752,10 +753,18 @@ def _settling_ready_js(bookmaker: str) -> str:
         "const hasAny = (sel) => document.querySelectorAll(sel).length > 0;"
     )
     if bookmaker == "Tipos":
-        body = (
-            'if (String(location.href || "").includes("logout-rg")) return "logout_rg";'
-            ' return hasAny(".ticket-main-wrapper") && hasAny(".event-detail-content [data-test-role=\\"rate\\"]");'
-        )
+        _, target_path, _ = _url_origin_and_path(target_url) if target_url else ("", "", "")
+        if target_path and not _TIPOS_MATCH_PATH_RE.fullmatch(target_path):
+            body = (
+                'if (String(location.href || "").toLowerCase().includes("logout-rg")) return "logout_rg";'
+                ' return hasAny(".ticket-main-wrapper")'
+                ' || anyVis("input[type=\'password\'], [data-test-role=\'login\']");'
+            )
+        else:
+            body = (
+                'if (String(location.href || "").includes("logout-rg")) return "logout_rg";'
+                ' return hasAny(".ticket-main-wrapper") && hasAny(".event-detail-content [data-test-role=\\"rate\\"]");'
+            )
     elif bookmaker == "Synottip":
         body = 'return hasAny(".ticket-main-wrapper") && hasAny(".event-detail-content [data-test-role=\\"rate\\"]");'
     elif bookmaker == "TipsportSK":
@@ -825,12 +834,13 @@ def _settle_page_after_goto(
     driver: Any,
     bookmaker: str,
     *,
+    target_url: str = "",
     poll_interval_s: float = SETTLING_POLL_INTERVAL_S,
     timeout_s: float = SETTLING_TIMEOUT_S,
     oopif_cap_s: float = MONACOBET_OOPIF_SETTLE_CAP_S,
 ) -> Any:
     """Poll one atomic JS readiness predicate every 40ms with zero trailing sleep."""
-    js = _settling_ready_js(bookmaker)
+    js = _settling_ready_js(bookmaker, target_url=target_url)
     deadline = time.monotonic() + timeout_s
     verdict: Any = False
     while time.monotonic() < deadline:
@@ -1398,13 +1408,14 @@ class _WarmBrowserPoolManager:
                     timeout_ms=timeout_ms,
                 )
 
-            def goto(self, url: str, *, timeout_ms: int = 25000):
+            def goto(self, url: str, *, timeout_ms: int = 25000, force_full: bool = False):
                 self.ensure_network_enabled()
-                spa_resp = _try_spa_goto(self, self._bk, url)
-                if spa_resp is not None:
-                    return spa_resp
+                if not force_full:
+                    spa_resp = _try_spa_goto(self, self._bk, url)
+                    if spa_resp is not None:
+                        return spa_resp
                 resp = super().goto(url, timeout_ms=timeout_ms)
-                _settle_page_after_goto(self, self._bk)
+                _settle_page_after_goto(self, self._bk, target_url=url)
                 return resp
 
         cdp_port = _pick_free_port()
@@ -3077,7 +3088,18 @@ class ExecBrokerHandler:
         else:
             books = (req.get("bookmaker"),)
         with self._state_lock:
-            if any(not isinstance(b, str) or b not in self._pair for b in books):
+            if any(
+                not isinstance(b, str)
+                or (
+                    b not in self._pair
+                    and not (
+                        op == "check_session_health"
+                        and self._active_attempt_id is None
+                        and b in WARM_BOOKMAKER_ORDER
+                    )
+                )
+                for b in books
+            ):
                 return _json_err(400, "invalid_bookmaker", "Kancelária nepatrí do dvojice.")
             if _is_dry_only_pair(self._pair):
                 if (not self._active_dry_run or attempt_id != self._active_attempt_id
@@ -3255,7 +3277,16 @@ class ExecBrokerHandler:
             try:
                 adapter, drv, browser_mode, _ready_ms = self._acquire_bookmaker(bookmaker)
                 target_url = str(req.get("url") or DEFAULT_SESSION_URLS[bookmaker])
-                nav = drv.goto(target_url, timeout_ms=25000)
+                if bookmaker == "Tipos":
+                    goto_params = inspect.signature(drv.goto).parameters
+                    if "force_full" in goto_params or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in goto_params.values()
+                    ):
+                        nav = drv.goto(target_url, timeout_ms=25000, force_full=True)
+                    else:
+                        nav = drv.goto(target_url, timeout_ms=25000)
+                else:
+                    nav = drv.goto(target_url, timeout_ms=25000)
                 meta = nav.to_response_meta()
                 health = adapter.check_session_health(response_meta=meta, audit=session, leg=req.get("leg"))
                 result = _serialize_session_health(health)

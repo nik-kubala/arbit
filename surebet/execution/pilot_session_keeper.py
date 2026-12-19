@@ -250,15 +250,15 @@ class PilotSessionKeeper:
         return None
 
     def _call_bridge_keepalive(self, bookmaker: str) -> dict[str, Any]:
+        warm_res = self._try_warm_exec_keepalive(bookmaker)
+        if warm_res is not None:
+            return warm_res
         if bookmaker not in PILOT_BOOKMAKERS_SET:
-            # Use the bounded read-only probe, never the pair's warm slot or login form.
+            # Fall back to the bounded read-only probe, never the login form.
             res = self._bridge.check(bookmaker)
             if not isinstance(res, Mapping):
                 raise RuntimeError("invalid_keepalive_response")
             return dict(res)
-        warm_res = self._try_warm_exec_keepalive(bookmaker)
-        if warm_res is not None:
-            return warm_res
         fn = getattr(self._bridge, "keepalive", None)
         if callable(fn):
             res = fn(bookmaker)
