@@ -1346,6 +1346,38 @@ def test_offer_views_respect_coded_known_and_fail_closed_on_conflict():
         assert roles["Alpha"] == "home" and roles["Beta"] == "away", (m.id, roles)
 
 
+def test_named_period_lru_cache_equivalence() -> None:
+    """Overí, že `_named_period` s `lru_cache(maxsize=512)` vracia nemenné a zhodné výsledky."""
+    mapping._named_period.cache_clear()
+    info0 = mapping._named_period.cache_info()
+    assert info0.maxsize == 512 and info0.hits == 0
+    cases = [
+        ("WINNER_3W", "Výsledok 1. polčasu", "soccer", "half1", 3),
+        ("WINNER_3W", "Výsledok 2. polčasu", "handball", "half2", 3),
+        ("WINNER_3W", "Výsledok 3. štvrtiny", "basketball", "quarter3", 3),
+        ("WINNER_3W", "Výsledok 2. tretiny", "icehockey", "period2", 3),
+        ("WINNER_3W", "Výsledok 1. polčasu", "tennis", None, -1),
+        ("WINNER_2W", "Víťaz 4. setu", "tennis", "set4", 2),
+        ("WINNER_2W", "Víťaz 1. setu", "soccer", None, -1),
+        ("WINNER_2W", "Neznáma tabuľka", "tennis", None, None),
+        ("TOTALS", "Víťaz 1. setu", "tennis", None, None),
+        ("WINNER_3W", "", "soccer", None, None),
+    ]
+    first = [mapping._named_period(fam, name, sport) for fam, name, sport, _, _ in cases]
+    second = [mapping._named_period(fam, name, sport) for fam, name, sport, _, _ in cases]
+    assert first == second
+    for (fam, name, sport, period, way), rules in zip(cases, first):
+        if way is None:
+            assert rules is None, (fam, name, sport, rules)
+        elif way == -1:
+            assert rules == (), (fam, name, sport, rules)
+        else:
+            assert isinstance(rules, tuple) and rules
+            assert rules[0].semantics.period == period and rules[0].semantics.way == way
+    info1 = mapping._named_period.cache_info()
+    assert info1.hits >= len(cases) and info1.misses == len(cases)
+
+
 def run() -> None:
     tests = [value for name, value in sorted(globals().items()) if name.startswith("test_")]
     for test in tests:

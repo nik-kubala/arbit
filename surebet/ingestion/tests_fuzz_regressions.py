@@ -537,6 +537,97 @@ class IngestionPipelineRegressionTests(unittest.TestCase):
                     runtime._RUNNERS.clear()
                     runtime._RUNNERS.update(saved)
 
+    def test_vectors_encode_byte_equivalence_and_basis_isolation(self):
+        import json
+        import marshal
+        from hashlib import blake2b
+        from types import MappingProxyType
+        from . import contract as c
+
+        enc_json = json.JSONEncoder(ensure_ascii=False, separators=(",", ":")).encode
+
+        def ref_encode(batch, basis):
+            yield (enc_json(c._batch_out(batch)) + "\n").encode()
+            for fid in batch.removed:
+                basis.pop(fid, None)
+            for fixture in batch.fixtures:
+                prev = basis.get(fixture.id, {})
+                head = c._fixture_out(fixture, compact=True)
+                rows = head["markets"]
+                index = {}
+                for i, row in enumerate(rows):
+                    observed = row.pop("observed_at")
+                    confirmed = row.pop("confirmed_at", None)
+                    transport = row.pop("transport")
+                    try:
+                        raw = marshal.dumps(row, 2)
+                    except ValueError:
+                        raw = enc_json(row).encode()
+                    key = blake2b(raw, digest_size=16).digest()
+                    pos = prev.get(key)
+                    if pos is not None:
+                        rows[i] = [pos, observed, confirmed, transport]
+                    else:
+                        row["observed_at"] = observed
+                        if confirmed is not None:
+                            row["confirmed_at"] = confirmed
+                        row["transport"] = transport
+                    index[key] = i
+                basis[fixture.id] = index
+                yield (enc_json(head) + "\n").encode()
+
+        m_extra = {"flag": 1, "zero": 0.0}
+        s_extra = {"k": "v"}
+        combo = c.Semantics(
+            c.COMBO, 6, "match", c.REGULATION, None, None, None,
+            (c.Semantics(c.WINNER, 3), c.Semantics(c.TOTALS, 2, "match", c.REGULATION, "goals", 2.5)),
+        )
+        m1 = c.Market(
+            "m1", "Combo",
+            (c.Selection("s1", "A", 2.0, c.OPEN, "home+over", s_extra),
+             c.Selection("s2", "B", 3.5, c.SUSPENDED, None, MappingProxyType({}))),
+            "C1", c.OPEN, combo, None, BASE_NOW, 900.0, "rest", BASE_NOW, 60.0, m_extra,
+        )
+        m2 = c.Market(
+            "m2", "Total",
+            (c.Selection("o", "Over", 1.9, c.OPEN, "over", {}),
+             c.Selection("u", "Under", 1.9, c.OPEN, "under", {})),
+            "T1", c.OPEN, c.Semantics(c.TOTALS, 2, "match", c.REGULATION, "goals", 2.5),
+            "note", BASE_NOW, None, "rest", None, None, MappingProxyType({"p": True}),
+        )
+        fx = c.Fixture("f1", "H - A", "soccer", BASE_NOW, 60.0, (m1, m2), "soccer", "L", "lid", "H", "A", BASE_NOW + 3600)
+        b_snap = c.Batch("BookA", "prematch", "ep", 1, c.SNAPSHOT, BASE_NOW, c.Health(True, "ok", (), 60.0), None, (fx,))
+        ref_b, new_b = {}, {}
+        self.assertEqual(b"".join(ref_encode(b_snap, ref_b)), b"".join(vectors.encode(b_snap, new_b)))
+        # Ensure basis stores only 16-byte digests (no Market/extra object references)
+        self.assertTrue(all(type(k) is bytes and len(k) == 16 and type(v) is int for k, v in new_b["f1"].items()))
+
+        # 100% hit delta with changed timestamps/transport (confirmed_at None vs float)
+        m1_t = c.Market(**{**{f: getattr(m1, f) for f in m1.__slots__}, "observed_at": BASE_NOW + 2, "confirmed_at": BASE_NOW + 2, "transport": "ws"})
+        m2_t = c.Market(**{**{f: getattr(m2, f) for f in m2.__slots__}, "observed_at": BASE_NOW + 2, "confirmed_at": None, "transport": "ws"})
+        fx_t = c.Fixture(**{**{f: getattr(fx, f) for f in fx.__slots__}, "markets": (m1_t, m2_t)})
+        b_hit = c.Batch("BookA", "prematch", "ep", 2, c.DELTA, BASE_NOW + 2, c.Health(True, "ok", (), 60.0), 1, (fx_t,))
+        self.assertEqual(b"".join(ref_encode(b_hit, ref_b)), b"".join(vectors.encode(b_hit, new_b)))
+        hit_rows = [json.loads(chunk) for chunk in list(vectors.encode(b_hit, dict(new_b)))]
+        self.assertEqual(hit_rows[1]["markets"], [[0, BASE_NOW + 2, BASE_NOW + 2, "ws"], [1, BASE_NOW + 2, None, "ws"]])
+
+        # True vs 1 vs 1.0 and -0.0 vs +0.0 and in-place extra mutation must miss (never reuse stale row!)
+        m_extra["flag"] = True
+        m_extra["zero"] = -0.0
+        s_extra["k"] = "v2"
+        b_mut = c.Batch("BookA", "prematch", "ep", 3, c.DELTA, BASE_NOW + 3, c.Health(True, "ok", (), 60.0), 2, (fx_t,))
+        ref_mut = b"".join(ref_encode(b_mut, ref_b))
+        new_mut = b"".join(vectors.encode(b_mut, new_b))
+        self.assertEqual(ref_mut, new_mut)
+        mut_rows = [json.loads(chunk) for chunk in new_mut.splitlines()]
+        self.assertIsInstance(mut_rows[1]["markets"][0], dict)
+        self.assertIsInstance(mut_rows[1]["markets"][1], list)
+
+        # Removal clears basis
+        b_rm = c.Batch("BookA", "prematch", "ep", 4, c.DELTA, BASE_NOW + 4, c.Health(True, "ok", (), 60.0), 3, (), ("f1",))
+        self.assertEqual(b"".join(ref_encode(b_rm, ref_b)), b"".join(vectors.encode(b_rm, new_b)))
+        self.assertNotIn("f1", new_b)
+
 
 if __name__ == "__main__":
     unittest.main()

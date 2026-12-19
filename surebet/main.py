@@ -1666,7 +1666,7 @@ def _match_diff(pair_sources: list, events: list) -> dict | None:
 def _near_misses(events: list) -> list:
     """Diagnostika chýb v názvoch: dvojice zlúčených zápasov (rovnaký šport, blízky čas, žiadna spoločná stávkovka),
     ktoré sa menami podobajú, ale párovanie ich NEspojilo. Počíta sa raz za 5 min (je to drahšie)."""
-    from .matcher import similarity
+    from . import matcher
     if time.time() - _NEAR["at"] < 300:
         return _NEAR["rows"]
     _NEAR["at"] = time.time()
@@ -1676,23 +1676,42 @@ def _near_misses(events: list) -> list:
         if ev.start <= lim and not ev.live:
             books = frozenset(q.bookmaker for outs in ev.markets.values() for qs in outs.values() for q in qs)
             by.setdefault(ev.sport, []).append((ev, books))
+    v2 = matcher._v2(None)
+    norm = matcher._normalize
+    sim_n = matcher._sim_normed
     rows = []
     for sport, lst in by.items():
+        if not lst:
+            continue
         win = 8 * 3600 if sport == "tennis" else 3 * 3600
         lst.sort(key=lambda x: x[0].start)
-        for i, (a, ba) in enumerate(lst):
-            for b, bb in lst[i + 1:]:
-                dt = (b.start - a.start).total_seconds()
-                if dt > win:
+        t0 = lst[0][0].start
+        pre = [(ev, (ev.start - t0).total_seconds(), bk, norm(ev.home, v2), norm(ev.away, v2))
+               for ev, bk in lst]
+        for i, (a, at, ba, ah, aa) in enumerate(pre):
+            lim_t = at + win
+            for b, bt, bb, bh, ba_n in pre[i + 1:]:
+                if bt > lim_t:
                     break
                 if ba & bb:
                     continue
-                s1, s2 = similarity(a.home, b.home), similarity(a.away, b.away)
-                t1, t2 = similarity(a.home, b.away), similarity(a.away, b.home)
+                # Pri s1 < 0.2 (resp. t1 < 0.2) nemôže orientácia prejsť (min < 0.3 aj priemer < 0.6).
+                s1 = sim_n(ah, bh, v2, False)
+                s2 = sim_n(aa, ba_n, v2, False) if s1 >= 0.2 else None
+                t1 = sim_n(ah, ba_n, v2, False)
+                t2 = sim_n(aa, bh, v2, False) if t1 >= 0.2 else None
+                ok_s = s2 is not None and (max(s1, s2) >= 0.8 and min(s1, s2) >= 0.3 or (s1 + s2) / 2 >= 0.6)
+                ok_t = t2 is not None and (max(t1, t2) >= 0.8 and min(t1, t2) >= 0.3 or (t1 + t2) / 2 >= 0.6)
+                if not ok_s and not ok_t:
+                    continue
+                if s2 is None:
+                    s2 = sim_n(aa, ba_n, v2, False)
+                if t2 is None:
+                    t2 = sim_n(aa, bh, v2, False)
                 if s1 + s2 < t1 + t2:
                     s1, s2 = t1, t2
                 if max(s1, s2) >= 0.8 and min(s1, s2) >= 0.3 or (s1 + s2) / 2 >= 0.6:
-                    rows.append({"sport": sport, "score": round((s1 + s2) / 2, 2), "dt_min": round(dt / 60),
+                    rows.append({"sport": sport, "score": round((s1 + s2) / 2, 2), "dt_min": round((bt - at) / 60),
                                  "a": f"{a.home} – {a.away}", "a_books": sorted(ba)[:4],
                                  "b": f"{b.home} – {b.away}", "b_books": sorted(bb)[:4]})
     rows.sort(key=lambda r: -r["score"])

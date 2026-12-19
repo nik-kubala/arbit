@@ -18,6 +18,7 @@ import math
 import re
 from dataclasses import dataclass, replace
 from datetime import datetime
+from functools import lru_cache
 from typing import Any, Callable, Iterable, Mapping
 
 from ...ingestion.contract import (BTTS, CLOSED, COMBO, DOUBLE_CHANCE, DRAW_NO_BET, HANDICAP, INTERVAL, MARGIN,
@@ -456,6 +457,7 @@ _SOCCER_HOCKEY = frozenset({"soccer", "icehockey"})
 _SET_SPORTS = frozenset({"tennis", "tabletennis", "volleyball"})
 
 
+@lru_cache(maxsize=512)
 def _named_period(fam: str, table_name: str, sport_name: str | None) -> tuple[NamedRule, ...] | None:
     """Pravidlá tabuľky bez kódov odvodené z obdobia v názve; neznámy tvar alebo šport bez obdobia = None."""
     tname = table_name or ""
@@ -475,15 +477,16 @@ def _named_period(fam: str, table_name: str, sport_name: str | None) -> tuple[Na
                               f"{rule.evidence}; obdobie {period} je doslovne v názve tabuľky „{tname}“")
                     for rule in (_WINNER_NAMED, _DC_NAMED))
             return ()
-    set_match = _PERIOD_SET_WINNER.match(tname)
-    if set_match and fam == "WINNER_2W":
-        if sport_name in _SET_SPORTS:
-            period = f"set{set_match.group(1)}"
-            return (NamedRule(Semantics(WINNER, 2, period, NOT_APPLICABLE), frozenset({"home", "away"}),
-                              _SET_SPORTS,
-                              f"tabuľka „{tname}“ nesie mená hráčov doložené kódmi 1/2 víťaza zápasu; "
-                              f"remíza v sete neexistuje (zodpovedá LIVE typu WINNER_2W_SET)"),)
-        return ()
+    if fam == "WINNER_2W":
+        set_match = _PERIOD_SET_WINNER.match(tname)
+        if set_match:
+            if sport_name in _SET_SPORTS:
+                period = f"set{set_match.group(1)}"
+                return (NamedRule(Semantics(WINNER, 2, period, NOT_APPLICABLE), frozenset({"home", "away"}),
+                                  _SET_SPORTS,
+                                  f"tabuľka „{tname}“ nesie mená hráčov doložené kódmi 1/2 víťaza zápasu; "
+                                  f"remíza v sete neexistuje (zodpovedá LIVE typu WINNER_2W_SET)"),)
+            return ()
     return None
 
 

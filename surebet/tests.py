@@ -6,7 +6,79 @@ from .matcher import similarity
 import json
 
 
+def _test_near_misses_equivalence():
+    """Rýchla zhoda `_near_misses` s referenčnou implementáciou vrátane hraničného prípadu `s1 < 0.2, s1+s2 > t1+t2`."""
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    from . import main as _m
+    from .matcher import similarity as _sim
+
+    base = datetime.now(timezone.utc) + timedelta(hours=2)
+
+    def mk(home, away, book, minutes=0, sport="soccer"):
+        q = SimpleNamespace(bookmaker=book)
+        return SimpleNamespace(sport=sport, live=False, start=base + timedelta(minutes=minutes),
+                               home=home, away=away, markets={"h2h": {"home": [q]}})
+
+    evs = [
+        mk("Manchester United", "Liverpool", "FortunaSK", 0),
+        mk("Man Utd", "Liverpool FC", "NikeSK", 10),
+        mk("Liverpool FC", "Man United", "Tipos", 15),   # prehodené strany
+        mk("Arsenal", "Chelsea", "FortunaSK", 20),
+        mk("ZZZZZ", "Chelsea FC", "NikeSK", 25),         # s1 < 0.2, s2 > 0.8
+        mk("Chelsea FC", "QQQQQ", "TipsportSK", 30),     # t1 = 0, t2 > 0.8
+        mk("Slovan Bratislava", "Spartak Trnava", "Stake", 35),
+        mk("Slovan Bratislava", "Trencin", "Synottip", 40),
+        mk("Real Madrid", "Barcelona", "FortunaSK", 500),  # mimo 3h okna
+        mk("Real Madrid CF", "FC Barcelona", "NikeSK", 10),
+        mk("Djokovic N.", "Alcaraz C.", "FortunaSK", 0, sport="tennis"),
+        mk("Novak Djokovic", "Carlos Alcaraz", "NikeSK", 400, sport="tennis"),  # v 8h tenis okne
+        # Hraničný prípad: priama orientácia má s1 < 0.2 (neprejde), ale s1+s2 > t1+t2 (t prejde samo o sebe!)
+        mk("X", "Barcelona FC", "FortunaSK", 60, sport="handball"),
+        mk("Barcelona FC", "Barcelona FC", "NikeSK", 65, sport="handball"),
+    ]
+    saved = dict(_m._NEAR)
+    try:
+        _m._NEAR["at"] = 0.0
+        _m._NEAR["rows"] = []
+        got = _m._near_misses(evs)
+
+        # Referenčná implementácia bez skratiek
+        lim = datetime.now(timezone.utc) + timedelta(hours=24)
+        by = {}
+        for ev in evs:
+            if ev.start <= lim and not ev.live:
+                books = frozenset(q.bookmaker for outs in ev.markets.values() for qs in outs.values() for q in qs)
+                by.setdefault(ev.sport, []).append((ev, books))
+        exp = []
+        for sport, lst in by.items():
+            win = 8 * 3600 if sport == "tennis" else 3 * 3600
+            lst.sort(key=lambda x: x[0].start)
+            for i, (a, ba) in enumerate(lst):
+                for b, bb in lst[i + 1:]:
+                    dt = (b.start - a.start).total_seconds()
+                    if dt > win:
+                        break
+                    if ba & bb:
+                        continue
+                    s1, s2 = _sim(a.home, b.home), _sim(a.away, b.away)
+                    t1, t2 = _sim(a.home, b.away), _sim(a.away, b.home)
+                    if s1 + s2 < t1 + t2:
+                        s1, s2 = t1, t2
+                    if max(s1, s2) >= 0.8 and min(s1, s2) >= 0.3 or (s1 + s2) / 2 >= 0.6:
+                        exp.append({"sport": sport, "score": round((s1 + s2) / 2, 2), "dt_min": round(dt / 60),
+                                    "a": f"{a.home} – {a.away}", "a_books": sorted(ba)[:4],
+                                    "b": f"{b.home} – {b.away}", "b_books": sorted(bb)[:4]})
+        exp.sort(key=lambda r: -r["score"])
+        exp = exp[:80]
+        assert got == exp, (got, exp)
+    finally:
+        _m._NEAR.clear()
+        _m._NEAR.update(saved)
+
+
 def run():
+    _test_near_misses_equivalence()
     # scan_once v starších testoch presmeruje len sent/history/state – neisté tipy (D2) by inak
     # zapisovali provisional_sent.json / surebets_provisional.jsonl do pracovného adresára
     import tempfile as _tfp

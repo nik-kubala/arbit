@@ -39,33 +39,74 @@ def _key(row):
     return blake2b(raw, digest_size=16).digest()
 
 
+_dumps = marshal.dumps
+_blake2b = blake2b
+
+
+def _sem_key(sem):
+    if sem is None:
+        return None
+    if not sem.parts:
+        return (sem.family, sem.way, sem.period, sem.scope, sem.unit, sem.line, sem.side)
+    return (sem.family, sem.way, sem.period, sem.scope, sem.unit, sem.line, sem.side,
+            tuple(_sem_key(p) for p in sem.parts))
+
+
+def _market_key(m):
+    # Neprenáša sa po drôte ani nedrží odkazy na objekty; basis ostáva čistých 16 B/trh.
+    sels = [(s.id, s.name, s.price, s.status, s.role,
+             None if not s.extra else (s.extra if type(s.extra) is dict else dict(s.extra)))
+            for s in m.selections]
+    me = m.extra
+    tup = (m.id, m.name, m.type_id, m.status, _sem_key(m.semantics), m.note, m.source_ts, m.max_age,
+           None if not me else (me if type(me) is dict else dict(me)), sels)
+    try:
+        raw = _dumps(tup, 2)
+    except ValueError:
+        raw = _encode(tup).encode()
+    return _blake2b(raw, digest_size=16).digest()
+
+
+def _reorder_market_row(row):
+    observed = row.pop('observed_at')
+    confirmed = row.pop('confirmed_at', None)
+    transport = row.pop('transport')
+    row['observed_at'] = observed
+    if confirmed is not None:
+        row['confirmed_at'] = confirmed
+    row['transport'] = transport
+    return row
+
+
 def encode(batch, basis):
     yield (_encode(c._batch_out(batch)) + '\n').encode()
     for fid in batch.removed:
         basis.pop(fid, None)
     for fixture in batch.fixtures:
-        prev = basis.get(fixture.id, {})
-        head = c._fixture_out(fixture, compact=True)
-        rows = head['markets']
+        prev = basis.get(fixture.id)
+        if not prev:
+            head = c._fixture_out(fixture, compact=True)
+            rows = head['markets']
+            index = {}
+            for i, (m, row) in enumerate(zip(fixture.markets, rows)):
+                _reorder_market_row(row)
+                index[_market_key(m)] = i
+            basis[fixture.id] = index
+            yield (_encode(head) + '\n').encode()
+            continue
+        # Na delte s hitom nevytvárame _market_out slovníky; výstup ostáva byte-for-byte rovnaký.
+        head = c._fixture_out(replace(fixture, markets=()), compact=True)
+        rows = []
         index = {}
-        for i, row in enumerate(rows):
-            observed = row.pop('observed_at')
-            confirmed = row.pop('confirmed_at', None)
-            transport = row.pop('transport')
-            try:
-                raw = marshal.dumps(row, 2)
-            except ValueError:
-                raw = _encode(row).encode()
-            key = blake2b(raw, digest_size=16).digest()
+        for i, m in enumerate(fixture.markets):
+            key = _market_key(m)
             pos = prev.get(key)
             if pos is not None:
-                rows[i] = [pos, observed, confirmed, transport]
+                rows.append([pos, m.observed_at, m.confirmed_at, m.transport])
             else:
-                row['observed_at'] = observed
-                if confirmed is not None:
-                    row['confirmed_at'] = confirmed
-                row['transport'] = transport
+                rows.append(_reorder_market_row(c._market_out(m, True)))
             index[key] = i
+        head['markets'] = rows
         basis[fixture.id] = index
         yield (_encode(head) + '\n').encode()
 
