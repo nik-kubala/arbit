@@ -447,6 +447,7 @@ class TestPilotSessionKeeper(unittest.TestCase):
         with PilotStore(":memory:", clock=lambda: now) as store:
             store.update_session_state("Tipos", {"status": "logged_in", "logged_in": True}, now_ts=now - 700)
             keeper = PilotSessionKeeper(store, bridge, clock=lambda: now, sleep_fn=lambda _: None)
+            keeper._startup_reconciled_non_live.update(("TipsportSK", "Synottip", "Stake", "MonacoBetSK"))
             keeper.run_cycle()
             keeper.run_cycle(now_ts=now + 1800)
             self.assertEqual(seen, ["Tipos"])
@@ -483,6 +484,7 @@ class TestPilotSessionKeeper(unittest.TestCase):
                 clock=lambda: now,
                 sleep_fn=sleeps.append,
             )
+            keeper._startup_reconciled_non_live.update(("Tipos", "TipsportSK", "Synottip", "Stake", "MonacoBetSK"))
             res = keeper.run_cycle(now_ts=now, force=False)
             self.assertEqual(bridge.calls, [("keepalive", "FortunaSK"), ("keepalive", "NikeSK")])
             self.assertEqual(sleeps, [25.0])  # >= 20s stagger enforced between FortunaSK and NikeSK!

@@ -18,9 +18,10 @@ from ..storno import evaluate_storno_window
 from .base import (
     ActiveSelectorMap, AnomalyCode, BaseBrowserExecutionAdapter, SessionHealthResult,
     SessionHealthStatus, StornoResult, StornoStatus, _clean_ticket_id, _is_unsafe_control,
-    _resolve_expected_refund_cents,
+    _norm_ci, _resolve_expected_refund_cents,
 )
 from .driver import ActiveCdpPageDriver, BrowserDriverError, NavigationResponse, PlaywrightElement, PlaywrightPageDriver
+from .tipos import _evaluate
 
 _PORTAL = 'https://kurzy.monacobet.sk/kurzy'
 _WRAPPER = 'https://kurzy.monacobet.sk/wrapper'
@@ -406,24 +407,63 @@ _MONACOBET_ALLOWED_ORIGIN = MONACOBET_ALLOWED_FRAME_ORIGINS[0]
 _MONACOBET_PLAYER_TOGGLE = 'a.shf-button[data-test-role="menu__toggle menu__toggle--player"]'
 _MONACOBET_USER_ICON = 'a.shf-button[data-test-role="menu__toggle menu__toggle--player"] .monacobet-icon--user'
 _MONACOBET_FIXTURE_ID = re.compile(r'[A-Za-z0-9_.:-]{1,128}')
+_MONACOBET_SUBMIT_LABEL_RE = re.compile(r'poda|vsad|stavi|submit|place|accept|prija|potvrd|confirm', re.I)
+_MONACOBET_1X2_MARKETS = frozenset({
+    'výsledok zápasu', 'vysledok zapasu', '1x2', 'zápas', 'zapas', 'winner',
+})
+_MONACOBET_1X2_PREFIXES = ('552:', '562:', '563:', '558:')
+_MONACOBET_DRAW_TOKENS = frozenset({'x', '0', 'remíza', 'remiza', 'draw'})
 
 MONACOBET_DRY_RUN_SELECTORS = ActiveSelectorMap(
     bookmaker='MonacoBetSK',
-    dom_source='Live R27 DualSoft OOPIF probe (kurzy.monacobet.sk + ibet-monaco.dualsoft.bet)',
+    dom_source='Live R27b DualSoft OOPIF betslip DOM (kurzy.monacobet.sk + ibet-monaco.dualsoft.bet)',
     logged_in_indicators=(_MONACOBET_USER_ICON,),
     guest_text_markers=('Prihlásiť sa', 'Prihlásiť'),
-    selection_candidates=('ds-odd button.odd-btn',),
+    selection_candidates=('ds-es-match-desk ds-odd button.odd-btn',),
     betslip_wrapper=('ds-ticket',),
-    betslip_leg=(),  # Non-empty DualSoft betslip item selectors pending live capture; fail closed.
+    betslip_leg=('ds-ticket-match',),
+    betslip_match=('.ticket-match-teams',),
+    betslip_selection=('.ticket-match-tip',),
+    betslip_odds=('.ticket-match-tip', 'ds-ticket-odd'),
     betslip_empty_markers=('div.empty-ticket--wrapper',),
     betslip_empty_texts=('Kliknutím na kurz začnete stávkovať',),
     require_empty_marker_before_pick=True,
     betslip_count=('span.ticket-header--matches-nmb',),
-    betslip_stake_input=(),
-    betslip_payout=(),
-    submit_button=(),
+    betslip_remove_marker=('div.ticket-match-close-btn',),
+    betslip_stake_input=('input.ticket-payin-input-field',),
+    betslip_payout=('.ticket-details-max-win',),
+    submit_button=('button.ticket-payin-btn',),
     unsafe_action_selectors=UNSAFE_ACTION_SELECTORS['MonacoBetSK'],
 )
+
+
+def _split_event_teams(event_name: str | None) -> tuple[str, str] | None:
+    if not isinstance(event_name, str):
+        return None
+    for sep in (' – ', ' - '):
+        parts = event_name.split(sep)
+        if len(parts) == 2:
+            home, away = parts[0].strip(), parts[1].strip()
+            if home and away:
+                return home, away
+    return None
+
+
+def _parse_monaco_tip_parts(raw: str | None) -> tuple[str | None, str | None, object]:
+    """Parse DualSoft ``.ticket-match-tip`` text into (market_label, tip_token, odd_decimal)."""
+    if not isinstance(raw, str):
+        return None, None, None
+    tokens = [tok.strip() for ln in raw.splitlines() for tok in ln.split('•') if tok.strip()]
+    if not tokens:
+        return None, None, None
+    odd_val = parse_odds_decimal(tokens[-1])
+    if odd_val is not None:
+        tokens = tokens[:-1]
+    if len(tokens) == 2:
+        return tokens[0], tokens[1], odd_val
+    if len(tokens) == 1:
+        return None, tokens[0], odd_val
+    return None, None, odd_val
 
 
 def _is_dualsoft_origin_url(url: str) -> bool:
@@ -566,7 +606,7 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
             selectors=MONACOBET_DRY_RUN_SELECTORS,
             **kwargs,
         )
-        self._event_id = self._match_url = None
+        self._event_id = self._match_url = self._target = None
 
     def detach_oopif(self) -> None:
         self._composite.detach_oopif()
@@ -593,7 +633,7 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
             top_gate = detect_access_gate(top_view, self.bookmaker)
             if top_gate.blocked or top_gate.signals.has_login_input:
                 reason = top_gate.kind.value if top_gate.blocked else 'login_input'
-            elif self._composite.top_query_all(','.join(self.selectors.two_fa_selectors)):
+            elif any(el.is_visible() for el in self._composite.top_query_all(','.join(self.selectors.two_fa_selectors))):
                 reason = 'two_factor_challenge'
             else:
                 oopif = self._composite.oopif()
@@ -603,7 +643,7 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
                     frame_gate = detect_access_gate(oopif.readonly_page_view(), self.bookmaker)
                     if frame_gate.blocked or frame_gate.signals.has_login_input:
                         reason = frame_gate.kind.value if frame_gate.blocked else 'login_input'
-                    elif oopif.query_all(','.join(self.selectors.two_fa_selectors)):
+                    elif any(el.is_visible() for el in oopif.query_all(','.join(self.selectors.two_fa_selectors))):
                         reason = 'two_factor_challenge'
         if not reason:
             return super().check_session_health(**kwargs)
@@ -668,24 +708,233 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
             rows.append({'lines': lines, 'odds': odds})
         return rows
 
-    def _find_selection_candidates(self, **kwargs):
+    def _overlay_visible(self) -> bool:
+        sel = '#CybotCookiebotDialog, [id*="cookie" i], dialog, [role="dialog"], [aria-modal="true"]'
+        return (
+            any(el.is_visible() for el in self._composite.top_query_all(sel))
+            or any(el.is_visible() for el in self.driver.query_all(sel))
+        )
+
+    def _is_betslip_clean_empty(self):
+        counts = [el for el in self.driver.query_all('span.ticket-header--matches-nmb') if el.is_visible()]
+        empties = [el for el in self.driver.query_all('div.empty-ticket--wrapper') if el.is_visible()]
+        legs = [el for el in self.driver.query_all('ds-ticket-match') if el.is_visible()]
+        if len(counts) != 1 or (counts[0].inner_text() or '').strip() != '0' or len(empties) != 1 or legs:
+            return False, 'betslip_not_empty'
+        return True, None
+
+    def _row_teams(self, row) -> tuple[str, str] | None:
+        homes = [el for el in row.query_all('.es-match-top--teams.home') if el.is_visible()]
+        aways = [el for el in row.query_all('.es-match-top--teams.away') if el.is_visible()]
+        if len(homes) != 1 or len(aways) != 1:
+            return None
+        home = (homes[0].inner_text() or '').strip()
+        away = (aways[0].inner_text() or '').strip()
+        return (home, away) if home and away else None
+
+    def _slip_teams(self, leg_el) -> tuple[str, str] | None:
+        teams = [el for el in leg_el.query_all('.ticket-match-teams--team') if el.is_visible()]
+        if len(teams) != 2:
+            return None
+        away_els = [el for el in leg_el.query_all('.ticket-match-teams--team.away') if el.is_visible()]
+        if len(away_els) != 1:
+            return None
+        home_els = [el for el in teams if 'away' not in (el.get_attribute('class') or '').split()]
+        if len(home_els) != 1:
+            return None
+        home = (home_els[0].inner_text() or '').strip()
+        away = (away_els[0].inner_text() or '').strip()
+        return (home, away) if home and away else None
+
+    def _find_selection_candidates(self, *, market, selection, market_id=None, selection_id=None, event_name=None):
+        self._target = None
+        if (not self._on_event() or not self._top_account_visible() or self._composite.oopif() is None
+                or self._overlay_visible() or not self._is_betslip_clean_empty()[0]):
+            return 'ds-es-match-desk ds-odd button.odd-btn', []
+        teams = _split_event_teams(event_name)
+        if not teams or not isinstance(market, str) or not market.strip() or not isinstance(selection, str) or not selection.strip():
+            return 'ds-es-match-desk ds-odd button.odd-btn', []
+        if not isinstance(selection_id, str) or not selection_id.strip():
+            return 'ds-es-match-desk ds-odd button.odd-btn', []
+        mkt_norm = _norm_ci(market)
+        mid_str = str(market_id or '').strip()
+        if mkt_norm not in _MONACOBET_1X2_MARKETS and not mid_str.startswith(_MONACOBET_1X2_PREFIXES):
+            return 'ds-es-match-desk ds-odd button.odd-btn', []
+        home, away = teams
+        sel_norm = _norm_ci(selection)
+        if sel_norm in ('1', _norm_ci(home)):
+            col_idx, tip_token = 0, '1'
+        elif sel_norm in _MONACOBET_DRAW_TOKENS:
+            col_idx, tip_token = 1, 'X'
+        elif sel_norm in ('2', _norm_ci(away)):
+            col_idx, tip_token = 2, '2'
+        else:
+            return 'ds-es-match-desk ds-odd button.odd-btn', []
+        matched_rows = []
+        for row in self.driver.query_all('ds-es-match-desk'):
+            if not row.is_visible():
+                continue
+            rt = self._row_teams(row)
+            if rt and _norm_ci(rt[0]) == _norm_ci(home) and _norm_ci(rt[1]) == _norm_ci(away):
+                matched_rows.append((row, rt))
+        if len(matched_rows) != 1:
+            return 'ds-es-match-desk ds-odd button.odd-btn', []
+        row, (row_home, row_away) = matched_rows[0]
+        odd_rows = [el for el in row.query_all('.odds-row') if el.is_visible()]
+        cols = []
+        for odd_row in odd_rows:
+            c3 = [el for el in odd_row.query_all('.odd-col.oddColCount3') if el.is_visible()]
+            if len(c3) == 3:
+                cols = c3
+                break
+        if len(cols) != 3:
+            return 'ds-es-match-desk ds-odd button.odd-btn', []
+        btns = [
+            btn for btn in cols[col_idx].query_all('ds-odd button.odd-btn')
+            if btn.is_visible() and btn.is_enabled() and not _is_unsafe_control(btn)
+        ]
+        if len(btns) != 1 or self._read_candidate_odds(btns[0]) is None:
+            return 'ds-es-match-desk ds-odd button.odd-btn', []
+        self._target = (row_home, row_away, market, selection, selection_id, tip_token)
+        return 'ds-es-match-desk ds-odd button.odd-btn', btns
+
+    def _read_candidate_odds(self, el):
+        spans = [sp for sp in el.query_all('span.odd-btn--odd') if sp.is_visible()]
+        if len(spans) != 1:
+            return None
+        return parse_odds_decimal(spans[0].inner_text())
+
+    def _pick_matches_request(self, el, **kwargs):
         del kwargs
-        # Live DualSoft Angular build exposes zero native data-ds-*/data-dualsoft-* IDs and
-        # non-empty betslip DOM is not yet verified live: fail closed (never guess by text).
-        return 'ds-es-match-desk ds-odd button.odd-btn', []
+        return bool(
+            self._target
+            and self._on_event()
+            and self._top_account_visible()
+            and self._composite.oopif() is not None
+            and not self._overlay_visible()
+            and el.is_visible()
+            and el.is_enabled()
+            and not _is_unsafe_control(el)
+            and self._is_betslip_clean_empty()[0]
+            and self._read_candidate_odds(el) is not None
+            and self.check_session_health(record_audit=False).healthy
+        )
 
-    def _locate_stake_input(self):
-        return None, None, 'dualsoft_betslip_unverified'
+    def _read_betslip_leg_info(self, leg_el):
+        info = super()._read_betslip_leg_info(leg_el)
+        if not self._target or not self._on_event() or self._composite.oopif() is None:
+            info['suspended'] = True
+            return info
+        counts = [el for el in self.driver.query_all('span.ticket-header--matches-nmb') if el.is_visible()]
+        if len(counts) != 1 or (counts[0].inner_text() or '').strip() != '1':
+            info['suspended'] = True
+            return info
+        st = self._slip_teams(leg_el)
+        tip_els = [el for el in leg_el.query_all('.ticket-match-tip') if el.is_visible()]
+        if not st or len(tip_els) != 1:
+            info['suspended'] = True
+            return info
+        row_home, row_away, market, selection, selection_id, expected_tip = self._target
+        market_label, tip_token, odd_val = _parse_monaco_tip_parts(tip_els[0].inner_text())
+        info['live_odds'] = odd_val
+        info['match_text'] = f'{st[0]} - {st[1]}'
+        info['market_text'] = market_label or ''
+        info['selection_text'] = tip_token or ''
+        tip_ok = tip_token is not None and _norm_ci(tip_token) == _norm_ci(expected_tip)
+        teams_ok = _norm_ci(st[0]) == _norm_ci(row_home) and _norm_ci(st[1]) == _norm_ci(row_away)
+        mkt_ok = (market_label is None) or (
+            _norm_ci(market_label) == _norm_ci(market)
+            or (_norm_ci(market_label) in _MONACOBET_1X2_MARKETS and _norm_ci(market) in _MONACOBET_1X2_MARKETS)
+        )
+        susp_els = leg_el.query_all('.suspended, [data-suspended="true"], .tip-error, .error')
+        if not teams_ok or not tip_ok or not mkt_ok or odd_val is None or any(el.is_visible() for el in susp_els):
+            info['suspended'] = True
+            return info
+        info['selection_id'] = selection_id
+        info['market_text'] = market
+        info['selection_text'] = selection
+        return info
 
-    def _read_betslip_payout_cents(self):
-        return None
+    def _leg_labels_match(self, leg_info, *, market, selection, event_name):
+        if not self._target:
+            return False
+        teams = _split_event_teams(event_name)
+        slip_teams = _split_event_teams(leg_info.get('match_text'))
+        if not teams or not slip_teams:
+            return False
+        if _norm_ci(teams[0]) != _norm_ci(slip_teams[0]) or _norm_ci(teams[1]) != _norm_ci(slip_teams[1]):
+            return False
+        return (
+            _norm_ci(leg_info.get('market_text')) == _norm_ci(market)
+            and _norm_ci(leg_info.get('selection_text')) == _norm_ci(selection)
+        )
 
     def _verify_betslip_leg_matches(self, leg_info, *, selection, selection_id):
-        del leg_info, selection, selection_id
-        return False
+        return bool(
+            self._target
+            and not leg_info.get('suspended')
+            and leg_info.get('selection_id') == selection_id
+            and self._target[3:5] == (selection, selection_id)
+        )
 
-    def clear_betslip(self, **kwargs):
-        return self._is_betslip_clean_empty()[0]
+    def _locate_stake_input(self):
+        selector, field, error = super()._locate_stake_input()
+        if field and (
+            not self._on_event()
+            or field.get_attribute('readonly') is not None
+            or (field.get_attribute('type') or 'text').lower() not in ('text', 'number', 'tel')
+        ):
+            return selector, None, 'unsafe_stake_input'
+        return selector, field, error
+
+    def _read_betslip_payout_cents(self):
+        stake_sel, stake_el, stake_err = self._locate_stake_input()
+        if stake_el is not None and stake_err is None:
+            if _evaluate(stake_el, 'e => { if (document.activeElement === e) { e.blur(); return true; } return false; }') is True:
+                self._driver.wait_ms(250)
+        payout = super()._read_betslip_payout_cents()
+        if payout is not None:
+            return payout
+        matches = []
+        for el in self.driver.query_all('.ticket-details-max-win'):
+            if not el.is_visible():
+                continue
+            parsed = parse_eur_cents(el.inner_text() or '')
+            if parsed is not None:
+                matches.append(parsed)
+        return matches[0] if len(matches) == 1 else None
+
+    def clear_betslip(self, audit=None, **kwargs):
+        del audit, kwargs
+        if self._is_betslip_clean_empty()[0]:
+            return True
+        if not self._on_event() or self._composite.oopif() is None:
+            return False
+        close_btns = [
+            el for el in self.driver.query_all('ds-ticket-match div.ticket-match-close-btn')
+            if el.is_visible() and not _is_unsafe_control(el)
+        ]
+        target = close_btns[0] if len(close_btns) == 1 else None
+        if target is None and not close_btns:
+            hdr_btns = [
+                el for el in self.driver.query_all('ds-ticket button.ticket-header--button')
+                if el.is_visible()
+                and not _is_unsafe_control(el)
+                and any(ic.is_visible() for ic in el.query_all('.icon-delete'))
+                and not _MONACOBET_SUBMIT_LABEL_RE.search(
+                    ' '.join(filter(None, (el.inner_text(), el.get_attribute('aria-label'), el.get_attribute('title'))))
+                )
+            ]
+            if len(hdr_btns) == 1:
+                target = hdr_btns[0]
+        if target is None:
+            return False
+        target.click()
+        for _ in range(10):
+            self._driver.wait_ms(400)
+            if self._is_betslip_clean_empty()[0]:
+                return True
+        return False
 
     def submit_leg(self, *args, **kwargs):
         raise LiveExecutionForbiddenError('MonacoBetSK preparation only')

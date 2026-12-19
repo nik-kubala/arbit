@@ -93,6 +93,8 @@ UNSAFE_ACTION_SELECTORS: dict[str, tuple[str, ...]] = {
         '[data-dualsoft-role="betslip-submit"]',
         '.dualsoft-betslip-submit',
         '.betslip-submit',
+        'button.ticket-payin-btn',
+        'button.ticket-express-btn',
         '[data-action="place-bet"]',
         '[data-dualsoft-role="storno-button"]',
         '.dualsoft-storno-btn',

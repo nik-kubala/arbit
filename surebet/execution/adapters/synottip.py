@@ -190,7 +190,8 @@ class SynottipDryRunAdapter(_TiposPreparation):
           for (const sels of ticketSels) {
             for (const s of sels) {
               if (!s || typeof s !== 'object') { keys.push(null); continue; }
-              const errsOk = Array.isArray(s.errors) ? s.errors.length === 0 : s.errors == null;
+              const errs = toArr(s.errors);
+              const errsOk = errs ? errs.length === 0 : s.errors == null;
               if (!errsOk) { keys.push(null); continue; }
               if (typeof s.key === 'string' && s.key) { keys.push(s.key); continue; }
               if (s.id != null && s.gameId != null && s.fixtureId != null) {
@@ -271,7 +272,9 @@ class SynottipDryRunAdapter(_TiposPreparation):
         ]
         if len(matching) != 1:
             return None
-        val = _text(matching[0], '.fake-input .value')
+        val = (_text(matching[0], '.fake-input .value')
+               or _text(matching[0], 'span.value')
+               or _text(matching[0], '.value'))
         return parse_eur_cents(val) if val else None
 
     def submit_leg(self, *args, **kwargs):

@@ -1235,7 +1235,7 @@ def arb_opp_to_pilot_opportunity(
                 and re.fullmatch(re.escape(expected_base) + r"(?:cxx[0-9]+)?", cand.strip())
             ):
                 match_url = cand.strip()
-            elif (portal_url := _safe_portal_https_url(cand, "sport.synottip.sk", "/zapas/")):
+            elif expected_base is None and (portal_url := _safe_portal_https_url(cand, "sport.synottip.sk", "/zapas/")):
                 match_url = portal_url
             else:
                 match_url = fallback_url

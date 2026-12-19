@@ -3465,7 +3465,7 @@ export function createPilotController({
           class: "btn sm ghost",
           "data-pilot-action": "sessions-keepalive",
           disabled: Boolean(busyAction) || !status || anyVncActive,
-          title: "Spustiť okamžitú kontrolu a keep-alive pre prihlásené relácie (7 stávkoviek)",
+          title: "Spustiť okamžitú kontrolu a keep-alive pre FortunaSK a NikeSK (ostatné prihlásené relácie udržiava periodický keep-alive)",
           onclick: () => triggerSessionsKeepalive(),
         },
           ico("refresh", { size: 15 }),

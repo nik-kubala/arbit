@@ -262,6 +262,8 @@ class TestPilotSessionKeeperAllSeven(unittest.TestCase):
                 clock=lambda: NOW,
                 sleep_fn=lambda _: None,
             )
+            # Mark startup reconciliation complete to verify steady-state post-startup skipping.
+            keeper._startup_reconciled_non_live.update(NON_LIVE_BOOKS)
             self.assertFalse(keeper._is_due_for_periodic(raw_store.get_session("Synottip"), 1200, NOW))
             nike_deferred = SessionHealthResult(
                 bookmaker="NikeSK",
@@ -334,6 +336,7 @@ class TestPilotSessionKeeperAllSeven(unittest.TestCase):
                 clock=lambda: NOW,
                 sleep_fn=lambda _: None,
             )
+            keeper._startup_reconciled_non_live.update(("Tipos", "TipsportSK", "Stake"))
             res = keeper.run_cycle(now_ts=NOW, force=False)
             self.assertEqual(res["Synottip"]["outcome"], "manual_vnc_required")
             self.assertFalse(res["Synottip"]["relogin_attempted"])
@@ -354,6 +357,75 @@ class TestPilotSessionKeeperAllSeven(unittest.TestCase):
             keeper.run_cycle(now_ts=NOW + 60.0, force=True, bookmakers=("Synottip", "MonacoBetSK"))
             self.assertEqual(len(tg.alerts), 2)
             self.assertTrue(all(op == "check" for op, _ in bridge.calls))
+
+    def test_startup_reconcile_non_live_once_without_alerts_or_spam(self) -> None:
+        tg = _FakeTelegram()
+        bridge = _FakeSessionBridge()
+        exec_client = _FakeExecClient()
+        bridge.check_replies["Synottip"] = {
+            "ok": True, "bookmaker": "Synottip", "status": "logged_in",
+            "logged_in": True, "guest_detected": False,
+        }
+        bridge.check_replies["MonacoBetSK"] = {
+            "ok": True, "bookmaker": "MonacoBetSK", "status": "logged_in",
+            "logged_in": True, "guest_detected": False,
+        }
+        bridge.check_replies["Stake"] = {
+            "ok": True, "bookmaker": "Stake", "status": "logged_out",
+            "logged_in": False, "guest_detected": True,
+        }
+        bridge.check_replies["TipsportSK"] = {
+            "ok": True, "bookmaker": "TipsportSK", "status": "needs_attention",
+            "logged_in": False, "needs_attention": True,
+            "attention_reason": "access_gate_blocked:http_403_forbidden",
+        }
+        with PilotStore(":memory:", clock=lambda: NOW) as raw_store:
+            _seed_logged_in(raw_store, ("FortunaSK", "NikeSK", "Tipos"), NOW)
+            raw_store.update_session_state(
+                "Synottip",
+                {"status": "needs_attention", "logged_in": False, "needs_attention": True, "attention_reason": "probe_inconclusive"},
+                now_ts=NOW - 1300.0,
+            )
+            raw_store.update_session_state(
+                "MonacoBetSK", {"status": "logged_out", "logged_in": False}, now_ts=NOW - 1300.0
+            )
+            raw_store.update_session_state(
+                "Stake", {"status": "logged_out", "logged_in": False}, now_ts=NOW - 1300.0
+            )
+            raw_store.update_session_state(
+                "TipsportSK", {"status": "logged_out", "logged_in": False}, now_ts=NOW - 1300.0
+            )
+            keeper = PilotSessionKeeper(
+                raw_store,
+                bridge,
+                exec_client=exec_client,
+                telegram_notifier=tg,
+                clock=lambda: NOW,
+                sleep_fn=lambda _: None,
+            )
+            res1 = keeper.run_cycle(now_ts=NOW, force=False)
+            self.assertEqual(res1["Synottip"]["outcome"], "ok")
+            self.assertEqual(res1["MonacoBetSK"]["outcome"], "ok")
+            self.assertEqual(res1["Stake"]["outcome"], "logged_out")
+            self.assertEqual(res1["TipsportSK"]["outcome"], "needs_attention")
+            self.assertTrue(raw_store.get_session("Synottip").logged_in)
+            self.assertTrue(raw_store.get_session("MonacoBetSK").logged_in)
+            self.assertFalse(raw_store.get_session("Stake").logged_in)
+            self.assertFalse(raw_store.get_session("TipsportSK").logged_in)
+            self.assertEqual(raw_store.get_session("TipsportSK").attention_reason, "access_gate_blocked:http_403_forbidden")
+            self.assertFalse(raw_store.get_session("TipsportSK").manual_vnc_required)
+            self.assertEqual(tg.alerts, [])
+            self.assertEqual(exec_client.warm_checks, [])
+
+            # Cycle 2 right after: Stake & TipsportSK are NOT re-probed (reconciled once per boot!).
+            bridge.calls.clear()
+            keeper.run_cycle(now_ts=NOW + 60.0, force=False)
+            self.assertEqual(bridge.calls, [])
+
+            # After interval elapses: Tipos + newly logged_in Synottip & MonacoBetSK DO join periodic keep-alive!
+            bridge.calls.clear()
+            keeper.run_cycle(now_ts=NOW + 700.0, force=False)
+            self.assertEqual(bridge.calls, [("check", "Tipos"), ("check", "Synottip"), ("check", "MonacoBetSK")])
 
     def test_tipos_real_store_logout_never_halts_live_pilot(self) -> None:
         env_live = {"PHASE_B_LIVE_EXECUTION": "1"}

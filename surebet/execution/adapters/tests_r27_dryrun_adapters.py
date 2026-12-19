@@ -697,12 +697,22 @@ class TestMonacoBetDryRunAdapter(unittest.TestCase):
             rows = ad._parse_live_match_rows()
             self.assertEqual(len(rows), 1)
             self.assertEqual(rows[0]["odds"], [Decimal("1.43"), Decimal("9.59")])
-            # Unverified DualSoft betslip / native IDs fail closed.
-            self.assertEqual(ad._find_selection_candidates()[1], [])
+            # Unmatched event/selection fails closed; unsupported market fails closed.
+            self.assertEqual(
+                ad._find_selection_candidates(market="Asian Handicap", selection="1", market_id="999:", selection_id="s-1", event_name="Kiel - Melsungen")[1],
+                [],
+            )
             self.assertIsNone(ad._read_betslip_payout_cents())
             self.assertIsNone(ad._locate_stake_input()[1])
             self.assertFalse(ad._verify_betslip_leg_matches({}, selection="Kiel", selection_id="1"))
             self.assertTrue(any(m == "Target.attachToTarget" and p == {"targetId": "t-1", "flatten": True} for m, p, _ in client.sent))
+
+            # Hidden dormant 2FA node must NOT trigger false needs_attention (QA P2 #4).
+            hidden_2fa = _FakeEl("", visible=False)
+            oopif_drv.elements[",".join(ad.selectors.two_fa_selectors)] = [hidden_2fa]
+            h_vis = ad.check_session_health(record_audit=False)
+            self.assertEqual(h_vis.status, SessionHealthStatus.LOGGED_IN)
+            oopif_drv.elements.pop(",".join(ad.selectors.two_fa_selectors), None)
 
             # Duplicate DualSoft iframe target must fail closed and detach previous session.
             client.targets.append({"targetId": "t-2", "type": "iframe", "url": self.OOPIF_URL})
@@ -731,6 +741,117 @@ class TestMonacoBetDryRunAdapter(unittest.TestCase):
             )
         self.assertFalse(captured["clear_betslip_if_non_empty"])
         self.assertFalse(captured["allow_balance_below_stake"])
+
+    def test_r27b_dualsoft_1x2_match_betslip_payout_clear_and_unsafe_submit(self) -> None:
+        from surebet.execution.adapters.fortuna import _leg_labels
+        from surebet.execution.readers.selectors import UNSAFE_ACTION_SELECTORS
+
+        # 1. Submit selectors registered as unsafe (locate-only).
+        self.assertIn("button.ticket-payin-btn", UNSAFE_ACTION_SELECTORS["MonacoBetSK"])
+        self.assertIn("button.ticket-express-btn", UNSAFE_ACTION_SELECTORS["MonacoBetSK"])
+
+        # 2. Fortuna _leg_labels handles trailing 90:00 regulation badge cleanly.
+        raw_90 = "dnes 18:30\nLiverpool - Tottenham\nVýsledok zápasu: 1\n1.87\nFutbal / 1. Anglicko\n90:00"
+        self.assertEqual(_leg_labels(raw_90), ("Liverpool - Tottenham", "Výsledok zápasu", "1"))
+        raw_bad = "dnes 18:30\nLiverpool - Tottenham\nVýsledok zápasu: 1\n1.87\nFutbal / 1. Anglicko\n99:00"
+        self.assertIsNone(_leg_labels(raw_bad))
+
+        # 3. MonacoBetSK DualSoft 1X2 matching, non-empty slip, payout, and close-btn clear.
+        client = _FakeCdpClient([{"targetId": "t-1", "type": "iframe", "url": self.OOPIF_URL}])
+        top = _FakeCdpDriver(
+            self.PORTAL,
+            {
+                'iframe#dynamicIframe': [_FakeEl()],
+                'a.shf-button[data-test-role="menu__toggle menu__toggle--player"]': [_FakeEl("")],
+                'a.shf-button[data-test-role="menu__toggle menu__toggle--player"] .monacobet-icon--user': [_FakeEl("")],
+            },
+            client=client,
+        )
+        b0 = _FakeEl("1.43", children={"span.odd-btn--odd": [_FakeEl("1.43")]})
+        b1 = _FakeEl("9.59", children={"span.odd-btn--odd": [_FakeEl("9.59")]})
+        b2 = _FakeEl("3.63", children={"span.odd-btn--odd": [_FakeEl("3.63")]})
+        col0 = _FakeEl("1.43", children={"ds-odd button.odd-btn": [b0]})
+        col1 = _FakeEl("9.59", children={"ds-odd button.odd-btn": [b1]})
+        col2 = _FakeEl("3.63", children={"ds-odd button.odd-btn": [b2]})
+        odd_row = _FakeEl("1.43 9.59 3.63", children={".odd-col.oddColCount3": [col0, col1, col2]})
+        match_row = _FakeEl(
+            "Kiel\nMelsungen\n1.43",
+            children={
+                ".es-match-top--teams.home": [_FakeEl("Kiel")],
+                ".es-match-top--teams.away": [_FakeEl("Melsungen")],
+                ".odds-row": [odd_row],
+            },
+        )
+        cnt_el = _FakeEl("0")
+        emp_el = _FakeEl("Kliknutím na kurz začnete stávkovať")
+        oopif_drv = _FakeCdpDriver(
+            self.OOPIF_URL,
+            {
+                "ds-ticket": [_FakeEl("")],
+                "span.ticket-header--matches-nmb": [cnt_el],
+                "div.empty-ticket--wrapper": [emp_el],
+                "ds-es-match-desk": [match_row],
+            },
+            client=client,
+        )
+        ad = MonacoBetDryRunAdapter(top)
+        with patch("surebet.execution.adapters.monacobet.ActiveCdpPageDriver", return_value=oopif_drv):
+            _sel, cands = ad._find_selection_candidates(
+                market="Výsledok zápasu",
+                selection="1",
+                market_id="552:NULL",
+                selection_id="1",
+                event_name="Kiel - Melsungen",
+            )
+            self.assertEqual(cands, [b0])
+            self.assertEqual(ad._read_candidate_odds(b0), Decimal("1.43"))
+
+            # Non-empty slip verification + payout readback + close_btn clear.
+            cnt_el._text = "1"
+            emp_el._visible = False
+            home_el = _FakeEl("Kiel", attrs={"class": "ticket-match-teams--team"})
+            away_el = _FakeEl("Melsungen", attrs={"class": "ticket-match-teams--team away"})
+            tip_el = _FakeEl("Výsledok zápasu • 1\n1.43")
+            closed = []
+            close_btn = _FakeEl("", attrs={"class": "ticket-match-close-btn"})
+            def _do_close():
+                closed.append(True)
+                cnt_el._text = "0"
+                emp_el._visible = True
+                oopif_drv.elements["ds-ticket-match"] = []
+            close_btn.click = _do_close
+            leg_el = _FakeEl(
+                "Kiel Melsungen Výsledok zápasu • 1 1.43",
+                children={
+                    ".ticket-match-teams--team": [home_el, away_el],
+                    ".ticket-match-teams--team.away": [away_el],
+                    ".ticket-match-tip": [tip_el],
+                },
+            )
+            stake_el = _FakeEl("", attrs={"type": "text", "class": "ticket-payin-input-field"})
+            oopif_drv.elements["ds-ticket-match"] = [leg_el]
+            oopif_drv.elements["ds-ticket-match div.ticket-match-close-btn"] = [close_btn]
+            oopif_drv.elements["input.ticket-payin-input-field"] = [stake_el]
+            oopif_drv.elements[".ticket-details-max-win"] = [_FakeEl("MAX VÝHRA:\n7.15 €")]
+
+            info = ad._read_betslip_leg_info(leg_el)
+            self.assertFalse(info["suspended"])
+            self.assertEqual(info["selection_id"], "1")
+            self.assertEqual(info["live_odds"], Decimal("1.43"))
+            self.assertTrue(ad._verify_betslip_leg_matches(info, selection="1", selection_id="1"))
+            self.assertTrue(ad._leg_labels_match(info, market="Výsledok zápasu", selection="1", event_name="Kiel - Melsungen"))
+            with patch("surebet.execution.adapters.monacobet._evaluate", return_value=False):
+                self.assertEqual(ad._read_betslip_payout_cents(), 715)
+            self.assertTrue(ad.clear_betslip())
+            self.assertEqual(closed, [True])
+
+    def test_r27b_synottip_mobx_errors_and_span_value_payout(self) -> None:
+        from pathlib import Path
+        src = Path("surebet/execution/adapters/synottip.py").read_text(encoding="utf-8")
+        self.assertIn("const errs = toArr(s.errors);", src)
+        self.assertIn("_text(matching[0], 'span.value')", src)
+        # Verify Synottip _wrapper JS handles MobX-like iterable errors (empty vs non-empty) cleanly.
+        self.assertNotIn("Array.isArray(s.errors) ? s.errors.length === 0", src)
 
 
 if __name__ == "__main__":

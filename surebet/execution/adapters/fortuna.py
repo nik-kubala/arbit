@@ -432,6 +432,9 @@ def _leg_labels(raw: str) -> Optional[tuple[str, str, str]]:
         if weekday.casefold() != ("po", "ut", "st", "št", "pi", "so", "ne")[index]:
             return None
         lines.pop(0)
+    if (len(lines) == 5 and re.fullmatch(r"(?:40|48|60|90):00", lines[-1])
+            and " / " in lines[3] and ":" not in lines[3] and re.fullmatch(r"\d+[.,]\d{1,4}", lines[2])):
+        lines.pop()
     if len(lines) == 4 and " / " in lines[-1] and ":" not in lines[-1]:
         lines.pop()
     if len(lines) != 3 or not re.fullmatch(r"\d+[.,]\d{1,4}", lines[2]):

@@ -3503,7 +3503,7 @@ class TestRound2ReviewRegressions(unittest.TestCase):
                 {"match_url": "https://evil.example/fake"},
             )
         )
-        self.assertEqual(o_syn_plain.legs[0].match_url, "https://sport.synottip.sk/zapas/liverpool-tottenham")
+        self.assertEqual(o_syn_plain.legs[0].match_url, "https://sport.synottip.sk/zapas/4015890")
         self.assertEqual(o_syn_plain.legs[1].match_url, "https://kurzy.monacobet.sk/kurzy")
         o_syn_evil = arb_opp_to_pilot_opportunity(
             _raw_pair("Synottip", "TipsportSK", {"match_url": "http://sport.synottip.sk/zapas/4015890"})

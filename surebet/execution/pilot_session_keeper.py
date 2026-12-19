@@ -82,6 +82,7 @@ class PilotSessionKeeper:
         self._thread: threading.Thread | None = None
         self._alert_lock = threading.Lock()
         self._alerted_episodes: set[str] = set()
+        self._startup_reconciled_non_live: set[str] = set()
 
     @property
     def stagger_sec(self) -> float:
@@ -304,14 +305,26 @@ class PilotSessionKeeper:
             return True, "deferred_busy", code or "lock_busy"
         return False, "", code or type(exc).__name__
 
+    def _needs_startup_reconcile(self, sess: SessionHealthResult) -> bool:
+        return (
+            sess.bookmaker not in PILOT_BOOKMAKERS_SET
+            and not sess.logged_in
+            and not sess.login_active
+            and not sess.manual_vnc_required
+            and sess.bookmaker not in self._startup_reconciled_non_live
+        )
+
     def _is_due_for_periodic(self, sess: SessionHealthResult, interval_sec: int, now: float) -> bool:
         if sess.login_active or sess.manual_vnc_required:
             return False
         if not sess.logged_in or sess.status != PilotSessionStatus.LOGGED_IN:
             # A local deferral never attempted login. Require fresh guest proof before trying it.
-            return (sess.bookmaker in PILOT_BOOKMAKERS_SET
-                    and sess.status == PilotSessionStatus.LOGGED_OUT and sess.detail == "guest_relogin_deferred"
-                    and sess.keepalive_status.startswith("deferred_"))
+            return (
+                (sess.bookmaker in PILOT_BOOKMAKERS_SET
+                 and sess.status == PilotSessionStatus.LOGGED_OUT and sess.detail == "guest_relogin_deferred"
+                 and sess.keepalive_status.startswith("deferred_"))
+                or self._needs_startup_reconcile(sess)
+            )
         candidates = [t for t in (sess.checked_at, sess.last_keepalive_at) if t is not None]
         if not candidates:
             return True
@@ -624,6 +637,8 @@ class PilotSessionKeeper:
                         "needs_attention" if needs_att else raw_status, int(now - last) if last else "unknown")
 
         if logged_in:
+            if bookmaker not in PILOT_BOOKMAKERS_SET:
+                self._startup_reconciled_non_live.add(bookmaker)
             checked_ts = parse_timestamp_float(raw.get("checked_at")) or now
             if checked_ts > now + 60.0:
                 checked_ts = now
@@ -660,6 +675,37 @@ class PilotSessionKeeper:
 
         if needs_att or (guest and bookmaker not in PILOT_BOOKMAKERS_SET):
             # No verified autofill form for non-live bookmakers; a guest must use owner-controlled login.
+            is_non_live = bookmaker not in PILOT_BOOKMAKERS_SET
+            is_startup_non_live = is_non_live and not sess.logged_in
+            if is_non_live:
+                self._startup_reconciled_non_live.add(bookmaker)
+            if is_startup_non_live and guest and not needs_att:
+                self._store.update_session_state(
+                    bookmaker,
+                    {
+                        "status": "logged_out",
+                        "logged_in": False,
+                        "needs_attention": False,
+                        "attention_reason": None,
+                        "last_checked_at": now,
+                        "keepalive_status": "logged_out",
+                        "keepalive_reason": "session_logged_out",
+                        "manual_vnc_required": False,
+                        "detail": "session_logged_out",
+                    },
+                    now_ts=now,
+                )
+                return (
+                    {
+                        "bookmaker": bookmaker,
+                        "outcome": "logged_out",
+                        "logged_in": False,
+                        "relogin_attempted": False,
+                        "manual_vnc_required": False,
+                        "detail": "session_logged_out",
+                    },
+                    True,
+                )
             if not needs_att:
                 raw = {"attention_reason": "session_logged_out"}
             reason = str(
@@ -668,6 +714,33 @@ class PilotSessionKeeper:
                 or raw.get("reason")
                 or "needs_attention"
             ).strip() or "needs_attention"
+            if is_startup_non_live:
+                self._store.update_session_state(
+                    bookmaker,
+                    {
+                        "status": "needs_attention",
+                        "logged_in": False,
+                        "needs_attention": True,
+                        "attention_reason": reason,
+                        "last_checked_at": now,
+                        "keepalive_status": "needs_attention",
+                        "keepalive_reason": sanitize_pilot_text(reason)[:160],
+                        "manual_vnc_required": False,
+                        "detail": sanitize_pilot_text(reason)[:160],
+                    },
+                    now_ts=now,
+                )
+                return (
+                    {
+                        "bookmaker": bookmaker,
+                        "outcome": "needs_attention",
+                        "logged_in": False,
+                        "relogin_attempted": False,
+                        "manual_vnc_required": False,
+                        "detail": sanitize_pilot_text(reason)[:160],
+                    },
+                    True,
+                )
             _sess_after, halted = self._store.record_relogin_failure(
                 bookmaker,
                 reason=reason,
@@ -847,7 +920,11 @@ class PilotSessionKeeper:
                     targets += tuple(
                         bm
                         for bm in SESSION_BOOKMAKERS
-                        if bm not in PILOT_BOOKMAKERS_SET and self._store.get_session(bm).logged_in
+                        if bm not in PILOT_BOOKMAKERS_SET
+                        and (
+                            (s := self._store.get_session(bm)).logged_in
+                            or self._needs_startup_reconcile(s)
+                        )
                     )
             for bm in targets:
                 if self._stop_event.is_set() and not force:

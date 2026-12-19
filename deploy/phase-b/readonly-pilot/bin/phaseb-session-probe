@@ -963,9 +963,7 @@ def _synottip_account_visible(page: Any) -> bool:
         return False
     acct_btn, dep_btn = account.first, deposit.first
     return (acct_btn.is_visible() and _node_is_enabled(acct_btn) and _control_labels(acct_btn) == {"moj ucet"}
-            and dep_btn.is_visible() and _node_is_enabled(dep_btn) and _control_labels(dep_btn) == {"vklad"}
-            and acct_btn.is_visible() and _node_is_enabled(acct_btn)
-            and dep_btn.is_visible() and _node_is_enabled(dep_btn))
+            and dep_btn.is_visible() and _node_is_enabled(dep_btn) and _control_labels(dep_btn) == {"vklad"})
 
 
 def _monacobet_account_visible(page: Any) -> bool:
@@ -975,8 +973,7 @@ def _monacobet_account_visible(page: Any) -> bool:
     if account.count() != 1 or icon.count() != 1:
         return False
     acct_btn, user_icon = account.first, icon.first
-    return (acct_btn.is_visible() and _node_is_enabled(acct_btn) and user_icon.is_visible()
-            and acct_btn.is_visible() and _node_is_enabled(acct_btn) and user_icon.is_visible())
+    return acct_btn.is_visible() and _node_is_enabled(acct_btn) and user_icon.is_visible()
 
 
 def _parse_eur_balance_from_text(text: str) -> tuple[int | None, str | None, str | None]:
