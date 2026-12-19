@@ -365,6 +365,23 @@ def _has_dualsoft_oopif_target(client: Any) -> bool:
     return False
 
 
+def _eval_driver_js(driver: Any, js: str) -> Any:
+    """Evaluate a JS expression via CDP ``Runtime.evaluate`` (falling back to mock ``evaluate``)."""
+    send_fn = getattr(driver, "_send", None)
+    if callable(send_fn):
+        res = send_fn("Runtime.evaluate", {"expression": js, "returnByValue": True})
+        if not isinstance(res, Mapping) or res.get("exceptionDetails"):
+            return False
+        result_obj = res.get("result")
+        if not isinstance(result_obj, Mapping):
+            return False
+        return result_obj.get("value")
+    eval_fn = getattr(driver, "evaluate", None)
+    if callable(eval_fn):
+        return eval_fn(js)
+    return False
+
+
 def _settle_page_after_goto(
     driver: Any,
     bookmaker: str,
@@ -379,7 +396,7 @@ def _settle_page_after_goto(
     verdict: Any = False
     while time.monotonic() < deadline:
         try:
-            verdict = driver.evaluate(js)
+            verdict = _eval_driver_js(driver, js)
         except Exception:
             verdict = False
         if verdict:

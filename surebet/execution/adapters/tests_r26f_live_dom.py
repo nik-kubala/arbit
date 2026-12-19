@@ -813,7 +813,7 @@ console.log(JSON.stringify({{
         )):
             self.assertEqual(ad._read_betslip_payout_cents(), 705)
         self.assertEqual(blurred, [True])
-        self.assertEqual(drv.waits, [])
+        self.assertEqual(sum(drv.waits), 240)
 
         # Unfocused stake input must NOT blur or wait
         drv2 = _Drv([item_ok], stake)

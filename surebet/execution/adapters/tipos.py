@@ -664,13 +664,17 @@ class TiposDryRunAdapter(_TiposPreparation):
     def _read_betslip_payout_cents(self):
         # Live Tipos Betsys commits/formats stake & recalculates Eventuálna výhra on input blur.
         blurred = False
+        before_payout = None
         stake_sel, stake_el, stake_err = self._locate_stake_input()
         if stake_el is not None and stake_err is None and self._stake_field_matches(stake_el, stake_sel):
             if _evaluate(stake_el, 'e => document.activeElement === e') is True:
+                before_payout = super()._read_betslip_payout_cents()
                 _evaluate(stake_el, 'e => { e.blur(); return true; }')
                 blurred = True
         payout = super()._read_betslip_payout_cents()
-        if not blurred or payout is not None:
+        if not blurred:
+            return payout
+        if payout is not None and (before_payout is None or payout != before_payout):
             return payout
         waited_ms = 0
         while waited_ms < 400:
@@ -678,9 +682,11 @@ class TiposDryRunAdapter(_TiposPreparation):
             self._driver.wait_ms(step_ms)
             waited_ms += step_ms
             payout = super()._read_betslip_payout_cents()
-            if payout is not None:
+            if payout is not None and (before_payout is None or payout != before_payout):
                 return payout
-        return None
+            if before_payout is not None and payout == before_payout and waited_ms >= 240:
+                return payout
+        return payout
 
     def submit_leg(self, *args, **kwargs):
         raise LiveExecutionForbiddenError('Tipos preparation only')

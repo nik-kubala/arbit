@@ -275,12 +275,16 @@ class SynottipDryRunAdapter(_TiposPreparation):
     def _read_betslip_payout_cents(self):
         # Atomic focus-check-and-blur on the verified active stake input (Betsys recalculates on blur).
         blurred = False
+        before_payout = None
         stake_sel, stake_el, stake_err = self._locate_stake_input()
         if stake_el is not None and stake_err is None and self._stake_field_matches(stake_el, stake_sel):
+            before_payout = self._read_betslip_payout_once()
             if _evaluate(stake_el, 'e => { if (document.activeElement === e) { e.blur(); return true; } return false; }') is True:
                 blurred = True
         payout = self._read_betslip_payout_once()
-        if not blurred or payout is not None:
+        if not blurred:
+            return payout
+        if payout is not None and (before_payout is None or payout != before_payout):
             return payout
         waited_ms = 0
         while waited_ms < 400:
@@ -288,9 +292,11 @@ class SynottipDryRunAdapter(_TiposPreparation):
             self._driver.wait_ms(step_ms)
             waited_ms += step_ms
             payout = self._read_betslip_payout_once()
-            if payout is not None:
+            if payout is not None and (before_payout is None or payout != before_payout):
                 return payout
-        return None
+            if before_payout is not None and payout == before_payout and waited_ms >= 240:
+                return payout
+        return payout
 
     def submit_leg(self, *args, **kwargs):
         raise LiveExecutionForbiddenError('Synottip preparation only')

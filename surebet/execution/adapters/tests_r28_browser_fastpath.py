@@ -240,6 +240,51 @@ class TestR28BrokerContractAndFastpath(unittest.TestCase):
         self.assertEqual(len(drv.calls), 4)
         self.assertEqual(sleeps, [0.04, 0.04, 0.04])
 
+    def test_settle_page_after_goto_uses_cdp_send_without_evaluate_and_handles_exception_details(self) -> None:
+        class _SendOnlyCdpDriver:
+            def __init__(self, responses) -> None:
+                self._responses = list(responses)
+                self.sent: list[tuple[str, dict | None]] = []
+
+            def _send(self, method: str, params=None):
+                self.sent.append((method, params))
+                idx = min(len(self.sent) - 1, len(self._responses) - 1)
+                return self._responses[idx]
+
+        # ActiveCdpPageDriver shape: _send("Runtime.evaluate", ...) and NO .evaluate() method.
+        drv_ok = _SendOnlyCdpDriver([{"result": {"type": "boolean", "value": True}}])
+        self.assertFalse(hasattr(drv_ok, "evaluate"))
+        sleeps: list[float] = []
+        with patch.object(self.mod.time, "sleep", side_effect=sleeps.append):
+            verdict = self.mod._settle_page_after_goto(drv_ok, "FortunaSK")
+        self.assertIs(verdict, True)
+        self.assertEqual(sleeps, [])
+        self.assertEqual(len(drv_ok.sent), 1)
+        self.assertEqual(drv_ok.sent[0][0], "Runtime.evaluate")
+        self.assertEqual(drv_ok.sent[0][1], {"expression": self.mod._settling_ready_js("FortunaSK"), "returnByValue": True})
+
+        # exceptionDetails and non-Mapping responses must return False cleanly without crashing.
+        drv_err = _SendOnlyCdpDriver([{"exceptionDetails": {"text": "ReferenceError"}, "result": {"value": True}}])
+        self.assertIs(self.mod._eval_driver_js(drv_err, "1+1"), False)
+        clock = [10.0]
+
+        def fake_sleep(dt: float):
+            sleeps.append(dt)
+            clock[0] += dt
+
+        sleeps.clear()
+        with (
+            patch.object(self.mod.time, "monotonic", side_effect=lambda: clock[0]),
+            patch.object(self.mod.time, "sleep", side_effect=fake_sleep),
+        ):
+            self.assertIs(self.mod._settle_page_after_goto(drv_err, "FortunaSK", timeout_s=0.05), False)
+        self.assertGreaterEqual(len(drv_err.sent), 2)
+
+        drv_bad = _SendOnlyCdpDriver([None])
+        self.assertIs(self.mod._eval_driver_js(drv_bad, "1+1"), False)
+        drv_bad_result = _SendOnlyCdpDriver([{"result": "not-a-mapping"}])
+        self.assertIs(self.mod._eval_driver_js(drv_bad_result, "1+1"), False)
+
     def test_settle_monacobet_guest_zero_wait_and_auth_bounded_oopif(self) -> None:
         sleeps: list[float] = []
         client = _FakeClient([])
@@ -354,7 +399,19 @@ class TestR28AdapterSleepTightening(unittest.TestCase):
         ad._driver = drv
         stake_el = _StubEl()
 
-        # Immediate payout after blur -> zero waits!
+        # Stale pre-blur payout (220) is ignored; updated post-blur payout (1540) returns in 1 poll (30ms).
+        waits.clear()
+        with (
+            patch.object(ad, "_locate_stake_input", return_value=("input", stake_el, None)),
+            patch.object(ad, "_stake_field_matches", return_value=True),
+            patch("surebet.execution.adapters.tipos._evaluate", side_effect=[True, True]),
+            patch("surebet.execution.adapters.tipos._TiposPreparation._read_betslip_payout_cents", side_effect=[220, 220, 1540]),
+        ):
+            self.assertEqual(ad._read_betslip_payout_cents(), 1540)
+        self.assertEqual(waits, [30])
+
+        # Static unchanged payout after blur returns after bounded 240ms wait.
+        waits.clear()
         with (
             patch.object(ad, "_locate_stake_input", return_value=("input", stake_el, None)),
             patch.object(ad, "_stake_field_matches", return_value=True),
@@ -362,7 +419,8 @@ class TestR28AdapterSleepTightening(unittest.TestCase):
             patch("surebet.execution.adapters.tipos._TiposPreparation._read_betslip_payout_cents", return_value=1250),
         ):
             self.assertEqual(ad._read_betslip_payout_cents(), 1250)
-        self.assertEqual(waits, [])
+        self.assertEqual(sum(waits), 240)
+        self.assertTrue(all(w <= 30 for w in waits))
 
         # Delayed payout returns on first non-None poll (2 x 30ms = 60ms).
         waits.clear()
@@ -370,10 +428,21 @@ class TestR28AdapterSleepTightening(unittest.TestCase):
             patch.object(ad, "_locate_stake_input", return_value=("input", stake_el, None)),
             patch.object(ad, "_stake_field_matches", return_value=True),
             patch("surebet.execution.adapters.tipos._evaluate", side_effect=[True, True]),
-            patch("surebet.execution.adapters.tipos._TiposPreparation._read_betslip_payout_cents", side_effect=[None, None, 1250]),
+            patch("surebet.execution.adapters.tipos._TiposPreparation._read_betslip_payout_cents", side_effect=[None, None, None, 1250]),
         ):
             self.assertEqual(ad._read_betslip_payout_cents(), 1250)
         self.assertEqual(waits, [30, 30])
+
+        # Unfocused stake input returns immediately with zero wait.
+        waits.clear()
+        with (
+            patch.object(ad, "_locate_stake_input", return_value=("input", stake_el, None)),
+            patch.object(ad, "_stake_field_matches", return_value=True),
+            patch("surebet.execution.adapters.tipos._evaluate", return_value=False),
+            patch("surebet.execution.adapters.tipos._TiposPreparation._read_betslip_payout_cents", return_value=1250),
+        ):
+            self.assertEqual(ad._read_betslip_payout_cents(), 1250)
+        self.assertEqual(waits, [])
 
         # Persistently absent payout caps at exactly 400ms and fails closed (None).
         waits.clear()
@@ -395,6 +464,18 @@ class TestR28AdapterSleepTightening(unittest.TestCase):
         ad._driver = drv
         stake_el = _StubEl()
 
+        # Stale pre-blur payout (220) is ignored; updated post-blur payout (1540) returns in 1 poll (30ms).
+        with (
+            patch.object(ad, "_locate_stake_input", return_value=("input", stake_el, None)),
+            patch.object(ad, "_stake_field_matches", return_value=True),
+            patch("surebet.execution.adapters.synottip._evaluate", return_value=True),
+            patch.object(ad, "_read_betslip_payout_once", side_effect=[220, 220, 1540]),
+        ):
+            self.assertEqual(ad._read_betslip_payout_cents(), 1540)
+        self.assertEqual(waits, [30])
+
+        # Static unchanged payout after blur returns after bounded 240ms wait.
+        waits.clear()
         with (
             patch.object(ad, "_locate_stake_input", return_value=("input", stake_el, None)),
             patch.object(ad, "_stake_field_matches", return_value=True),
@@ -402,14 +483,15 @@ class TestR28AdapterSleepTightening(unittest.TestCase):
             patch.object(ad, "_read_betslip_payout_once", return_value=975),
         ):
             self.assertEqual(ad._read_betslip_payout_cents(), 975)
-        self.assertEqual(waits, [])
+        self.assertEqual(sum(waits), 240)
+        self.assertTrue(all(w <= 30 for w in waits))
 
         waits.clear()
         with (
             patch.object(ad, "_locate_stake_input", return_value=("input", stake_el, None)),
             patch.object(ad, "_stake_field_matches", return_value=True),
             patch("surebet.execution.adapters.synottip._evaluate", return_value=True),
-            patch.object(ad, "_read_betslip_payout_once", side_effect=[None, 975]),
+            patch.object(ad, "_read_betslip_payout_once", side_effect=[None, None, 975]),
         ):
             self.assertEqual(ad._read_betslip_payout_cents(), 975)
         self.assertEqual(waits, [30])
@@ -443,12 +525,33 @@ class TestR28AdapterSleepTightening(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(waits, [40, 40])
 
+        # Stale pre-blur payout (220) is ignored; updated post-blur payout (1540) returns in 1 poll (40ms).
         waits.clear()
         stake_el = _StubEl()
         with (
             patch.object(ad, "_locate_stake_input", return_value=("input", stake_el, None)),
             patch("surebet.execution.adapters.monacobet._evaluate", return_value=True),
-            patch.object(ad, "_read_betslip_payout_once", side_effect=[None, 1400]),
+            patch.object(ad, "_read_betslip_payout_once", side_effect=[220, 220, 1540]),
+        ):
+            self.assertEqual(ad._read_betslip_payout_cents(), 1540)
+        self.assertEqual(waits, [40])
+
+        # Static unchanged payout after blur returns after bounded 240ms wait.
+        waits.clear()
+        with (
+            patch.object(ad, "_locate_stake_input", return_value=("input", stake_el, None)),
+            patch("surebet.execution.adapters.monacobet._evaluate", return_value=True),
+            patch.object(ad, "_read_betslip_payout_once", return_value=1400),
+        ):
+            self.assertEqual(ad._read_betslip_payout_cents(), 1400)
+        self.assertEqual(sum(waits), 240)
+        self.assertTrue(all(w <= 40 for w in waits))
+
+        waits.clear()
+        with (
+            patch.object(ad, "_locate_stake_input", return_value=("input", stake_el, None)),
+            patch("surebet.execution.adapters.monacobet._evaluate", return_value=True),
+            patch.object(ad, "_read_betslip_payout_once", side_effect=[None, None, 1400]),
         ):
             self.assertEqual(ad._read_betslip_payout_cents(), 1400)
         self.assertEqual(waits, [40])

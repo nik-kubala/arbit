@@ -431,7 +431,7 @@ console.log(JSON.stringify({{
         self.assertEqual(len(seen_js), 1)
         self.assertIn("activeElement === e", seen_js[0])
         self.assertIn("e.blur()", seen_js[0])
-        self.assertEqual(drv.waits, [])
+        self.assertEqual(sum(drv.waits), 240)
 
         # Unparseable duplicate matching-label item must fail closed (P2 #3 fix).
         wrap._children[".ticket-summary-item"] = [item_ok, item_bad]
