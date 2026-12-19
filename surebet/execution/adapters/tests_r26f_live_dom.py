@@ -579,5 +579,305 @@ class TestR26fLiveDomFixes(unittest.TestCase):
         self.assertEqual(opp.legs[1].event_name, "CSM CSU Oradea - CSM Ploiesti")
 
 
+class R26gLiveDomAndFenceTests(unittest.TestCase):
+    def test_fence_js_top_frame_float32_and_concentric_focus_border(self) -> None:
+        import json
+        import shutil
+        import subprocess
+        from surebet.execution.adapters.driver import _FENCE_JS
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+        script = r"""
+const fence = (""" + _FENCE_JS + r""");
+function makeCase({tag='input', type='text', box=[953, 604.5, 230.125, 38], dx=0, dy=0, shiftAt=null, shiftBox=null, form=null, parent=false, activeAfterDown=true}) {
+  const listeners = new Map();
+  let curBox = box.slice();
+  let active = null;
+  class HTMLInputElement {}
+  class HTMLFormElement {}
+  const doc = {
+    activeElement: null,
+    hasFocus: () => true,
+    elementFromPoint: () => el,
+    querySelector: () => null,
+    createTreeWalker: () => ({nextNode: () => false}),
+  };
+  const win = {
+    top: null,
+    addEventListener: (name, fn) => { if (!listeners.has(name)) listeners.set(name, []); listeners.get(name).push(fn); },
+    removeEventListener: (name, fn) => { const a = listeners.get(name) || []; listeners.set(name, a.filter(x => x !== fn)); },
+  };
+  win.top = win;
+  const el = tag === 'input' ? new HTMLInputElement() : {};
+  Object.assign(el, {
+    tagName: tag.toUpperCase(),
+    type,
+    isConnected: true,
+    readOnly: false,
+    form: form ? Object.assign(new HTMLFormElement(), {isConnected: true, action: '', target: '', method: 'get', enctype: '', noValidate: false}) : null,
+    parentElement: null,
+    onclick: null, onpointerdown: null, onmousedown: null,
+    clientLeft: 0, clientTop: 0,
+    value: '',
+    isContentEditable: false,
+    getAttributeNames: () => ['type', 'data-test'],
+    getAttribute: k => k === 'type' ? type : (k === 'data-test' ? 'betslip-payin-input' : null),
+    matches: sel => {
+      if (sel === ':autofill') return false;
+      if (sel === 'button,input') return tag === 'button' || tag === 'input';
+      if (sel === 'input,textarea,select,iframe') return tag === 'input';
+      return false;
+    },
+    querySelector: () => null,
+    contains: n => n === el,
+    getBoundingClientRect: () => ({left: curBox[0], top: curBox[1], width: curBox[2], height: curBox[3]}),
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    innerText: 'OK',
+    textContent: 'OK',
+  });
+  globalThis.window = win;
+  globalThis.document = doc;
+  globalThis.HTMLInputElement = HTMLInputElement;
+  globalThis.HTMLFormElement = HTMLFormElement;
+  globalThis.NodeFilter = {SHOW_TEXT: 4, FILTER_REJECT: 2, FILTER_ACCEPT: 1};
+  globalThis.Event = {NONE: 0};
+  globalThis.getComputedStyle = () => ({opacity: '1', visibility: 'visible', pointerEvents: 'auto', borderLeftWidth: '0px', borderTopWidth: '0px'});
+
+  const cx = Math.round(box[0] + box[2] / 2);
+  const cy = Math.round(box[1] + box[3] / 2);
+  const proof = fence(el, [cx, cy, parent]);
+  if (shiftAt === 'pre_arm') curBox = shiftBox.slice();
+  const arm = proof('arm');
+  if (!arm) return {armOk: false, stopOk: false};
+  for (const name of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+    if (shiftAt === name) curBox = shiftBox.slice();
+    if (name === 'mousedown' && activeAfterDown) doc.activeElement = el;
+    const ev = {
+      isTrusted: true, type: name, button: 0,
+      clientX: name.startsWith('pointer') ? cx + dx : cx,
+      clientY: name.startsWith('pointer') ? cy + dy : cy,
+      target: el, eventPhase: 0, defaultPrevented: false,
+      composedPath: () => [el],
+      preventDefault() { this.defaultPrevented = true; },
+      stopImmediatePropagation() {},
+    };
+    for (const fn of (listeners.get(name) || []).slice()) fn(ev);
+  }
+  return {armOk: true, stopOk: proof('stop') === true};
+}
+const results = {
+  nike_float32_ok: makeCase({tag: 'button', type: 'button', box: [277.20703125, 265.48828125, 308.0859375, 26.50390625], dx: 0.000030517578125}),
+  top_frame_1px_rejected: makeCase({tag: 'button', type: 'button', box: [277, 265, 308, 26], dx: 1.0}),
+  fortuna_concentric_focus_ok: makeCase({shiftAt: 'pointerup', shiftBox: [954, 605.5, 228.125, 36]}),
+  offcenter_shift_rejected: makeCase({shiftAt: 'pointerup', shiftBox: [963, 604.5, 230.125, 38]}),
+  pre_mousedown_shift_rejected: makeCase({shiftAt: 'pointerdown', shiftBox: [954, 605.5, 228.125, 36], activeAfterDown: false}),
+  button_shift_rejected: makeCase({tag: 'button', type: 'button', shiftAt: 'pointerup', shiftBox: [954, 605.5, 228.125, 36]}),
+  submitter_shift_rejected: makeCase({tag: 'input', type: 'submit', form: true, shiftAt: 'pointerup', shiftBox: [954, 605.5, 228.125, 36]}),
+};
+console.log(JSON.stringify(results));
+"""
+        proc = subprocess.run([node, "-e", script], capture_output=True, text=True, check=True, timeout=10)
+        res = json.loads(proc.stdout)
+        self.assertTrue(res["nike_float32_ok"]["stopOk"], res)
+        self.assertFalse(res["top_frame_1px_rejected"]["stopOk"], res)
+        self.assertTrue(res["fortuna_concentric_focus_ok"]["stopOk"], res)
+        self.assertFalse(res["offcenter_shift_rejected"]["stopOk"], res)
+        self.assertFalse(res["pre_mousedown_shift_rejected"]["stopOk"], res)
+        self.assertFalse(res["button_shift_rejected"]["stopOk"], res)
+        self.assertFalse(res["submitter_shift_rejected"]["stopOk"], res)
+
+    def test_tipos_live_wrapper_key_and_selectors_and_payout(self) -> None:
+        from surebet.execution.journal import LiveExecutionForbiddenError
+        from surebet.execution.readers.selectors import TIPOS_SELECTORS, UNSAFE_ACTION_SELECTORS
+
+        # Selectors & hard safety denylist
+        self.assertIn("i.remove-link", TIPOS_ACTIVE_SELECTORS.betslip_remove_marker)
+        self.assertIn('button[data-test-role="ticket-submit"]', TIPOS_ACTIVE_SELECTORS.submit_button)
+        self.assertIn('[data-test-role="ticket-submit"]', UNSAFE_ACTION_SELECTORS["Tipos"])
+        self.assertIn('[data-test-role="ticket-submit"]', TIPOS_SELECTORS.unsafe_action_selectors)
+        self.assertIn('[data-test-role="ticket-submit"]', TIPOS_ACTIVE_SELECTORS.unsafe_action_selectors)
+
+        # Wrapper selection matching: live tuple & offline string & fail-closed negatives
+        key = "3068471-0-19d437292563-437292563_1184070336"
+        self.assertTrue(TiposDryRunAdapter._wrapper_selection_matches([key], key, "3068471", "1184070336"))
+        self.assertTrue(TiposDryRunAdapter._wrapper_selection_matches(
+            [["live", "3068471", "19d437292563", "1184070336"]], key, "3068471", "1184070336"
+        ))
+        for bad in (
+            [],
+            [None],
+            [["live", "9999999", "19d437292563", "1184070336"]],
+            [["live", "3068471", "othergame", "1184070336"]],
+            [["live", "3068471", "19d437292563", "9999999"]],
+            [["live", "3068471", "19d437292563", "1184070336"], ["live", "3068471", "19d437292563", "1184070336"]],
+            ["3068471-0-19d437292563-437292563_999"],
+        ):
+            self.assertFalse(
+                TiposDryRunAdapter._wrapper_selection_matches(bad, key, "3068471", "1184070336"),
+                f"should reject {bad!r}",
+            )
+
+        # Execute actual _wrapper JS in node to verify live selections w/o .key, errors, and null
+        import json
+        import shutil
+        import subprocess
+        node = shutil.which("node")
+        if node:
+            ad_src = Path(__file__).with_name("tipos.py").read_text(encoding="utf-8")
+            start = ad_src.index("def _wrapper(self):")
+            block = ad_src[start:ad_src.index("def _detect_bookmaker_logged_out")]
+            js_expr = block[block.index("'''") + 3:block.rindex("'''")]
+            fw = ad_src[ad_src.index("_FIBER_WALK_JS = '''") + len("_FIBER_WALK_JS = '''"):]
+            fw = fw[:fw.index("'''")].replace("\\\\", "\\")
+            js_expr = js_expr.replace("''' + _FIBER_WALK_JS + '''", fw)
+            test_js = f"""
+const fn = ({js_expr});
+function run(selections) {{
+  const root = {{
+    __reactFiber$1: {{
+      return: {{
+        memoizedProps: {{
+          ticketWrapper: {{
+            activeTicketIndex: 0,
+            tickets: [{{isLoggedUser: true, isOTBSettingSet: false, selections}}]
+          }}
+        }}
+      }}
+    }}
+  }};
+  globalThis.document = {{ querySelectorAll: () => [root] }};
+  return fn();
+}}
+console.log(JSON.stringify({{
+  live_ok: run([{{fixtureId: 3068471, gameId: '19d437292563', id: '1184070336', errors: []}}]),
+  live_err: run([{{fixtureId: 3068471, gameId: '19d437292563', id: '1184070336', errors: ['err']}}]),
+  live_null: run([null]),
+  offline_key: run([{{key: '555-0-19d778-778_1'}}]),
+  missing_fid: run([{{gameId: '19d437292563', id: '1184070336', errors: []}}]),
+}}));
+"""
+            res = json.loads(subprocess.run([node, "-e", test_js], capture_output=True, text=True, check=True, timeout=10).stdout)
+            self.assertEqual(res["live_ok"], [True, False, [["live", "3068471", "19d437292563", "1184070336"]]])
+            self.assertEqual(res["live_err"], [True, False, [None]])
+            self.assertEqual(res["live_null"], [True, False, [None]])
+            self.assertEqual(res["offline_key"], [True, False, ["555-0-19d778-778_1"]])
+            self.assertEqual(res["missing_fid"], [True, False, [None]])
+
+        # Payout fallback & blur-on-active-stake & submit/storno hard block
+        class _El:
+            def __init__(self, text="", attrs=None, children=None):
+                self._text = text
+                self._attrs = attrs or {}
+                self._children = children or {}
+            def is_visible(self):
+                return True
+            def is_enabled(self):
+                return True
+            def inner_text(self):
+                return self._text
+            def get_attribute(self, k):
+                return self._attrs.get(k)
+            def query_all(self, sel):
+                return self._children.get(sel, [])
+
+        class _Drv(ActiveCdpPageDriver):
+            def __init__(self, items, stake_el=None):
+                self._url = "https://tipkurz.etipos.sk/zapas/3068471"
+                self._items = items
+                self._stake_el = stake_el
+                self.waits = []
+            @property
+            def url(self):
+                return self._url
+            def wait_ms(self, ms):
+                self.waits.append(ms)
+            def query_all(self, sel):
+                if sel == ".ticket-main-wrapper":
+                    return [_El(children={
+                        ".ticket-summary-item": self._items,
+                        'input[data-test-role="summary__total-stake"]': [self._stake_el] if self._stake_el else [],
+                    })]
+                return []
+
+        item_ok = _El(children={".label-text": [_El("Eventuálna výhra")], ".fake-input .value": [_El("7,05")]})
+        stake = _El(attrs={"type": "text", "data-test-role": "summary__total-stake"})
+        drv = _Drv([item_ok], stake)
+        ad = TiposDryRunAdapter(drv)
+        ad._event_id = "3068471"
+        blurred = []
+        with patch("surebet.execution.adapters.tipos._evaluate", side_effect=lambda e, js, arg=None: (
+            True if "activeElement" in js else (blurred.append(True) or True)
+        )):
+            self.assertEqual(ad._read_betslip_payout_cents(), 705)
+        self.assertEqual(blurred, [True])
+        self.assertEqual(drv.waits, [250])
+
+        # Unfocused stake input must NOT blur or wait
+        drv2 = _Drv([item_ok], stake)
+        ad2 = TiposDryRunAdapter(drv2)
+        ad2._event_id = "3068471"
+        with patch("surebet.execution.adapters.tipos._evaluate", return_value=False):
+            self.assertEqual(ad2._read_betslip_payout_cents(), 705)
+        self.assertEqual(drv2.waits, [])
+
+        # Duplicate summary items fail closed
+        drv3 = _Drv([item_ok, item_ok], stake)
+        ad3 = TiposDryRunAdapter(drv3)
+        ad3._event_id = "3068471"
+        with patch("surebet.execution.adapters.tipos._evaluate", return_value=False):
+            self.assertIsNone(ad3._read_betslip_payout_cents())
+
+        # Hard-blocked submit & storno
+        with self.assertRaises(LiveExecutionForbiddenError):
+            ad.submit_leg(object())
+        with self.assertRaises(LiveExecutionForbiddenError):
+            ad.cancel_leg_online("T1")
+
+    def test_tipos_ambiguous_candidates_do_not_mutate_target(self) -> None:
+        class _El:
+            def __init__(self, text):
+                self._text = text
+            def is_visible(self):
+                return True
+            def inner_text(self):
+                return self._text
+            def get_attribute(self, k):
+                return None
+
+        class _Drv(ActiveCdpPageDriver):
+            def __init__(self):
+                self._url = "https://tipkurz.etipos.sk/zapas/3068471"
+                self._rates = [_El("Bournemouth\n1,41"), _El("Bournemouth\n1,41")]
+            @property
+            def url(self):
+                return self._url
+            def query_all(self, sel):
+                if sel == ".event-detail-title":
+                    return [_El("Bournemouth - Coventry City")]
+                if sel == "#CybotCookiebotDialog":
+                    return []
+                if 'rate-btn' in sel:
+                    return self._rates
+                return []
+
+        ad = TiposDryRunAdapter(_Drv())
+        ad._event_id = "3068471"
+        ad._is_betslip_clean_empty = lambda: (True, "ok")
+        probes = [
+            {"key": "3068471-0-19d437292563-437292563_1184070336", "bad": None, "selectable": True, "market_match": True, "odd_name": "Bournemouth"},
+            {"key": "3068471-0-19d437292563-437292563_1184070336", "bad": None, "selectable": True, "market_match": True, "odd_name": "Bournemouth"},
+        ]
+        with patch("surebet.execution.adapters.tipos._evaluate", side_effect=probes):
+            _, cands = ad._find_selection_candidates(
+                market="Zápas", selection="1", market_id="437292563", selection_id="1184070336",
+                event_name="Bournemouth - Coventry City",
+            )
+        self.assertEqual(len(cands), 2)
+        self.assertIsNone(ad._target)
+
+
 if __name__ == "__main__":
     unittest.main()

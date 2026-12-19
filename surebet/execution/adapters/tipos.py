@@ -27,14 +27,14 @@ TIPOS_ACTIVE_SELECTORS = ActiveSelectorMap(
     betslip_selection=S.betslip_selection, betslip_match=S.betslip_match, betslip_odds=S.betslip_odds,
     betslip_suspended=S.betslip_suspended, betslip_empty_markers=S.betslip_empty_markers,
     betslip_empty_texts=S.betslip_empty_texts, require_empty_marker_before_pick=True,
-    betslip_remove_marker=S.betslip_remove_marker,
+    betslip_remove_marker=('[data-test-role="tips__remove"]', 'i.remove-link'),
     betslip_count=S.betslip_count, betslip_stake_input=S.betslip_stake_input,
     betslip_payout=S.betslip_payout, stake_cap_banner=S.stake_cap_banner,
-    submit_button=('button[type="button"][data-test-role="summary__submit"]', 'button[data-test-role="summary__submit"]'),
+    submit_button=('button[type="button"][data-test-role="summary__submit"]', 'button[data-test-role="summary__submit"]', 'button[data-test-role="ticket-submit"]'),
     ticket_receipt=(_DETAIL,), open_ticket_row=(_DETAIL,), storno_countdown=(','.join(S.storno_countdown),),
     storno_button=('button[type="button"][data-test-role="ticket__storno"]',),
     ledger_credit_row=('[data-test-role="ledger__credit-row"]',),
-    unsafe_action_selectors=(*S.unsafe_action_selectors, '[data-test-role="logout"]'),
+    unsafe_action_selectors=(*S.unsafe_action_selectors, '[data-test-role="ticket-submit"]', '[data-test-role="logout"]'),
 )
 
 
@@ -110,10 +110,34 @@ class _TiposPreparation(BaseBrowserExecutionAdapter):
           const anyOtb = !w.tickets.every(t => t.isOTBSettingSet === false);
           const keys = [];
           for (const t of w.tickets) {
-            for (const s of t.selections) keys.push(s?.key ?? null);
+            for (const s of t.selections) {
+              if (!s || typeof s !== 'object') { keys.push(null); continue; }
+              if (typeof s.key === 'string' && s.key) { keys.push(s.key); continue; }
+              const errsOk = Array.isArray(s.errors) ? s.errors.length === 0 : s.errors == null;
+              if (s.id != null && s.gameId != null && s.fixtureId != null && errsOk) {
+                keys.push(['live', String(s.fixtureId), String(s.gameId), String(s.id)]);
+              } else {
+                keys.push(null);
+              }
+            }
           }
           return [allLogged, anyOtb, keys];
         }''')
+
+    @staticmethod
+    def _wrapper_selection_matches(keys, target_key, event_id, selection_id):
+        if not isinstance(keys, list) or len(keys) != 1:
+            return False
+        entry = keys[0]
+        if isinstance(entry, str):
+            return entry == target_key
+        if (isinstance(entry, list) and len(entry) == 4 and entry[0] == 'live'
+                and all(isinstance(x, str) and x for x in entry[1:])):
+            fid, gid, sid = entry[1], entry[2], entry[3]
+            return (fid == str(event_id) and sid == str(selection_id)
+                    and target_key.startswith(f'{fid}-0-{gid}-')
+                    and target_key.endswith(f'_{sid}'))
+        return False
 
     def _detect_bookmaker_logged_out(self, body_raw):
         wrapper = self._wrapper()
@@ -168,6 +192,7 @@ class _TiposPreparation(BaseBrowserExecutionAdapter):
         key_pattern = rf'{self._event_id}-0-[0-9]+(?:d{market_id})?-{market_id}_{selection_id}'
         key_re = re.compile(key_pattern)
         candidates = []
+        matched_targets = []
         # Live Tipos mounts oddKey at fiber depth >= 1 and omits tooltips on some rate buttons.
         for el in self.driver.query_all(_RATE):
             if not el.is_visible():
@@ -221,12 +246,32 @@ class _TiposPreparation(BaseBrowserExecutionAdapter):
                     or not self._read_candidate_odds(el)):
                 return None, []
             candidates.append(el)
-            self._target = (key, title, market, label_text, selection, selection_id)
+            matched_targets.append((key, title, market, label_text, selection, selection_id))
+        self._target = matched_targets[0] if len(candidates) == 1 else None
         return _RATE, candidates
 
     def _read_candidate_odds(self, el):
         _label_text, odds_text = _rate_parts(el)
         return parse_odds_decimal(odds_text)
+
+    def _read_betslip_payout_cents(self):
+        payout = super()._read_betslip_payout_cents()
+        if payout is not None:
+            return payout
+        root = self._betslip_root()
+        if root is None:
+            return None
+        matches = []
+        for item in root.query_all('.ticket-summary-item'):
+            if not item.is_visible():
+                continue
+            label = _norm_ci(_text(item, '.label-text'))
+            if label in ('eventuálna výhra', 'možná výhra'):
+                val = _text(item, '.fake-input .value')
+                parsed = parse_eur_cents(val) if val else None
+                if parsed is not None:
+                    matches.append(parsed)
+        return matches[0] if len(matches) == 1 else None
 
     def _read_betslip_leg_info(self, leg_el):
         info = super()._read_betslip_leg_info(leg_el)
@@ -239,7 +284,8 @@ class _TiposPreparation(BaseBrowserExecutionAdapter):
             mkt_txt = _text(leg_el, '.game-name > span:first-child')
             tip_txt = _text(leg_el, '.game-name > span:last-child')
         if (not self._on_event() or not self._target or not w or w[0] is not True or w[1] is not False
-                or w[2] != [self._target[0]] or leg_el.get_attribute('data-selection-id') not in (None, self._target[5])
+                or not self._wrapper_selection_matches(w[2], self._target[0], self._event_id, self._target[5])
+                or leg_el.get_attribute('data-selection-id') not in (None, self._target[5])
                 or _norm_dash(_text(leg_el, '.event-name')) != _norm_dash(self._target[1])
                 or _norm_ci(mkt_txt) != _norm_ci(self._target[2])
                 or _norm_ci(tip_txt) != _norm_ci('Tip: ' + self._target[3])):
@@ -302,6 +348,15 @@ class TiposDryRunAdapter(_TiposPreparation):
             return e.isConnected && !e.closest('form,button,a') && e.classList.contains('selectable')
                 && foundKey === key && tipOk && suspOk;
         }''', self._target[0]) is True
+
+    def _read_betslip_payout_cents(self):
+        # Live Tipos Betsys commits/formats stake & recalculates Eventuálna výhra on input blur.
+        stake_sel, stake_el, stake_err = self._locate_stake_input()
+        if stake_el is not None and stake_err is None and self._stake_field_matches(stake_el, stake_sel):
+            if _evaluate(stake_el, 'e => document.activeElement === e') is True:
+                _evaluate(stake_el, 'e => { e.blur(); return true; }')
+                self._driver.wait_ms(250)
+        return super()._read_betslip_payout_cents()
 
     def submit_leg(self, *args, **kwargs):
         raise LiveExecutionForbiddenError('Tipos preparation only')

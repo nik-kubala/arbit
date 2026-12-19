@@ -171,6 +171,21 @@ _FENCE_JS = r"""(el, [x, y, parent]) => {
     // destination, not just the button's form attribute or the form's id.
     const form = el.form;
     const expectsSubmit = !!form && el.matches('button,input') && el.type === 'submit';
+    const isSafeInput = !parent && !expectsSubmit && safeField(el) && !el.readOnly;
+    let step = 0, rejected = false, armed = false, editing = false, wrote = false, timer, click, submitted = false, pendingInput, selectKey;
+    const boxUnchanged = () => {
+        const cur = rect();
+        if (!cur.some((v,i) => v !== box[i])) return true;
+        // Allow only tiny concentric focus-border shifts on verified non-submit inputs.
+        if (!isSafeInput || !(editing || (armed && step >= 2) || document.activeElement === el)) return false;
+        const dx = Math.abs(cur[0] - box[0]), dy = Math.abs(cur[1] - box[1]);
+        const dw = Math.abs(cur[2] - box[2]), dh = Math.abs(cur[3] - box[3]);
+        const ocx = box[0] + box[2] / 2, ocy = box[1] + box[3] / 2;
+        const ncx = cur[0] + cur[2] / 2, ncy = cur[1] + cur[3] / 2;
+        return dx <= 2 && dy <= 2 && dw <= 4 && dh <= 4 &&
+            Math.abs(ncx - ocx) <= 0.5 && Math.abs(ncy - ocy) <= 0.5 &&
+            x >= cur[0] && x <= cur[0] + cur[2] && y >= cur[1] && y <= cur[1] + cur[3];
+    };
     const destination = () => JSON.stringify([
         form.action, form.target, form.method, form.enctype, form.noValidate,
         el.formAction, el.formTarget, el.formMethod, el.formEnctype, el.formNoValidate,
@@ -184,7 +199,7 @@ _FENCE_JS = r"""(el, [x, y, parent]) => {
     const valid = () => {
         if (el.form !== form || (expectsSubmit && (el.type !== 'submit' || !ownerIsValid()))) return false;
         if (!el.isConnected || !el.contains(leaf) || document.elementFromPoint(x,y) !== leaf ||
-            rect().some((v,i) => v !== box[i])) return false;
+            !boxUnchanged()) return false;
         let n = leaf;
         for (const [original, signature, click, pointer, mouse] of path) {
             if (n !== original || meaning(n) !== signature || n.onclick !== click ||
@@ -199,7 +214,6 @@ _FENCE_JS = r"""(el, [x, y, parent]) => {
     const editable = () => valid() && (parent || (safeField(el) && !el.readOnly));
     const focused = () => !rejected && editable() && document.activeElement === el && document.hasFocus();
     const keys = ['keydown','keyup','beforeinput','input','blur'];
-    let editing = false, wrote = false, pendingInput, selectKey;
     // Blink can send the default insertion to a different field if a handler
     // moves focus during beforeinput. Cancel that original event synchronously.
     function lostFocus(e) {
@@ -233,7 +247,6 @@ _FENCE_JS = r"""(el, [x, y, parent]) => {
     }
     const events = ['pointerdown','mousedown','pointerup','mouseup','click'];
     const watched = [...events, 'auxclick', 'dblclick', 'contextmenu', 'submit'];
-    let step = 0, rejected = false, armed = false, timer, click, submitted = false;
     function capture(e) {
         if (!e.isTrusted && e.type !== 'submit' && e.type !== 'click') return;
         try {
@@ -243,9 +256,9 @@ _FENCE_JS = r"""(el, [x, y, parent]) => {
                 submitted = true;
                 return;
             }
-            // Blink snaps fractional iframe offsets to device pixels.
-            const at = (actual, expected) => actual === expected ||
-                (window !== window.top && Math.abs(actual - expected) < 1);
+            // Blink rounds PointerEvent coordinates via float32 (~3e-5px) in top frame
+            // and snaps fractional iframe offsets to device pixels.
+            const at = (actual, expected) => Math.abs(actual - expected) < (window !== window.top ? 1 : 0.01);
             if (e.isTrusted && !parent && !rejected && e.type === events[step] && e.button === 0 &&
                 at(e.clientX, x) && at(e.clientY, y) && e.target === leaf &&
                 document.elementFromPoint(e.clientX, e.clientY) === leaf &&

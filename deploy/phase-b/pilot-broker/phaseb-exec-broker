@@ -2400,8 +2400,21 @@ class ExecBrokerHandler:
             results: dict[str, Any] = {}
             errors: dict[str, Any] = {}
 
+            stagger_delays: dict[str, float] = {}
+            if len(books) > 1 and self._is_warm_pool() and getattr(self._browsers, "_slot_launcher", None) is None:
+                cold_books = [bk for bk in books if not self._browsers.is_slot_warm_ready(bk)]
+                for idx, bk in enumerate(cold_books):
+                    if idx > 0:
+                        stagger_delays[bk] = 1.5 * idx
+
+            def _prep_one(bk: str) -> dict[str, Any]:
+                delay_s = stagger_delays.get(bk, 0.0)
+                if delay_s > 0:
+                    time.sleep(delay_s)
+                return self._execute_prepare_one(bk, legs[bk], session)
+
             with ThreadPoolExecutor(max_workers=len(books), thread_name_prefix="exec-prep") as pool:
-                fut_map = {pool.submit(self._execute_prepare_one, bk, legs[bk], session): bk for bk in books}
+                fut_map = {pool.submit(_prep_one, bk): bk for bk in books}
                 for fut, bk in fut_map.items():
                     resp = fut.result()
                     _update_peaks()
@@ -2443,6 +2456,7 @@ class ExecBrokerHandler:
                         self._owned_cleanup_cache.pop(bk, None)
                         self._touched_slots.discard(bk)
                     else:
+                        self._owned_cleanup_cache.pop(bk, None)
                         clean = self._browsers.clear_slot(bk, audit=self._active_audit_session)
                     if not clean:
                         # Never report cleared; retire so a dirty slot cannot stay "ready".
