@@ -699,13 +699,22 @@ class PilotSessionKeeper:
             )
             if outcome["outcome"] in ("deferred_cpu_psi", "deferred_busy"):
                 # The guest result is authoritative even when the subsequent fallback could not start.
-                self._store.update_session_state(
+                _sess_upd, halted = self._store.update_session_state(
                     bookmaker,
                     {"status": "logged_out", "logged_in": False, "last_checked_at": now,
                      "keepalive_status": outcome["outcome"], "keepalive_reason": outcome["detail"],
                      "detail": "guest_relogin_deferred"},
                     now_ts=now,
                 )
+                if halted:
+                    self._notify_vnc_once(
+                        bookmaker,
+                        "guest_relogin_deferred",
+                        auto_relogin_attempted=False,
+                        pilot_halted=True,
+                        prev_manual_vnc=sess_fresh.manual_vnc_required,
+                        prev_logged_in=sess_fresh.logged_in,
+                    )
                 outcome["logged_in"] = False
             return outcome, True
 

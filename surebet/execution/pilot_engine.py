@@ -2091,10 +2091,12 @@ class PilotEngine:
         *,
         now_ts: float | None = None,
         record_active_hours_skip: bool = True,
+        allow_single_dry_run_when_off: bool = False,
     ) -> PilotAttemptResult:
         """Evaluate and execute one candidate opportunity in current pilot mode (DRY_RUN or LIVE)."""
         now = self._now(now_ts)
         match_name = opportunity.resolved_match_name()
+        single_dry_when_off = allow_single_dry_run_when_off is True
 
         def _extract_roi_pct() -> float | None:
             raw_roi = opportunity.extra.get("profit") if isinstance(opportunity.extra, Mapping) else None
@@ -2149,20 +2151,59 @@ class PilotEngine:
                 blocks=("pilot_halted",),
                 reason=str(status_snap.get("halted_reason") or "pilot_halted"),
             )
-        if mode_enum == PilotMode.OFF:
-            return PilotAttemptResult(
-                attempt_id="",
-                execution_id="",
-                mode="DRY_RUN",
-                status=PilotAttemptStatus.ABORTED,
-                execution_state=None,
-                allowed=False,
-                blocks=("pilot_mode_off",),
-                reason="Pilot mode is off",
-            )
+        if single_dry_when_off:
+            if is_pilot_env_live_allowed(self._env):
+                return PilotAttemptResult(
+                    attempt_id="",
+                    execution_id="",
+                    mode="DRY_RUN",
+                    status=PilotAttemptStatus.ABORTED,
+                    execution_state=None,
+                    allowed=False,
+                    blocks=("single_dry_run_requires_hard_dry",),
+                    halt_triggered=False,
+                    reason="Single dry-run requires PHASE_B_LIVE_EXECUTION=0",
+                )
+            if status_snap["live_enabled"] or mode_enum == PilotMode.LIVE or self.store.get_config().live_enabled:
+                return PilotAttemptResult(
+                    attempt_id="",
+                    execution_id="",
+                    mode="DRY_RUN",
+                    status=PilotAttemptStatus.ABORTED,
+                    execution_state=None,
+                    allowed=False,
+                    blocks=("single_dry_run_blocked_in_live",),
+                    halt_triggered=False,
+                    reason="Single dry-run is blocked when live mode is enabled",
+                )
+            if mode_enum not in (PilotMode.OFF, PilotMode.DRY_RUN):
+                return PilotAttemptResult(
+                    attempt_id="",
+                    execution_id="",
+                    mode="DRY_RUN",
+                    status=PilotAttemptStatus.ABORTED,
+                    execution_state=None,
+                    allowed=False,
+                    blocks=("pilot_mode_off",),
+                    reason=f"Single dry-run disallowed in mode {mode_enum.value}",
+                )
+            is_dry_run = True
+            run_mode = "DRY_RUN"
+        else:
+            if mode_enum == PilotMode.OFF:
+                return PilotAttemptResult(
+                    attempt_id="",
+                    execution_id="",
+                    mode="DRY_RUN",
+                    status=PilotAttemptStatus.ABORTED,
+                    execution_state=None,
+                    allowed=False,
+                    blocks=("pilot_mode_off",),
+                    reason="Pilot mode is off",
+                )
 
-        is_dry_run = mode_enum == PilotMode.DRY_RUN
-        run_mode = "DRY_RUN" if is_dry_run else "LIVE"
+            is_dry_run = mode_enum == PilotMode.DRY_RUN
+            run_mode = "DRY_RUN" if is_dry_run else "LIVE"
 
         # 1.5. Owner availability active-hours check at new-opportunity entry ONLY
         # (NEVER interrupts an already-started Leg 1 -> Leg 2 / storno flow).
@@ -2351,6 +2392,7 @@ class PilotEngine:
                 require_mode_armed=True,
                 enforce_active_hours=True,
                 pair=pair,
+                allow_single_dry_run_when_off=single_dry_when_off,
             )
         except (PilotConflictError, PilotPreconditionError) as exc:
             if exc.code == PILOT_ACTIVE_HOURS_SKIP_REASON:
@@ -3089,7 +3131,12 @@ class PilotEngine:
                 if not cfg_bar.live_enabled:
                     bar_abort_reasons.append("live_disabled")
             else:
-                if not cfg_bar.dry_run and not cfg_bar.live_enabled:
+                if single_dry_when_off:
+                    if env_live_bar:
+                        bar_abort_reasons.append("single_dry_run_requires_hard_dry")
+                    if cfg_bar.live_enabled:
+                        bar_abort_reasons.append("single_dry_run_blocked_in_live")
+                elif not cfg_bar.dry_run and not cfg_bar.live_enabled:
                     bar_abort_reasons.append("dry_run_disabled")
             if ks_bar:
                 bar_abort_reasons.append(f"kill_switch_engaged:{ks_bar_reason}")

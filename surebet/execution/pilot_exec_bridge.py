@@ -1476,12 +1476,19 @@ class PilotArbDispatcher:
         raw_opp: Mapping[str, Any],
         *,
         now_ts: float | None = None,
+        allow_when_off: bool = False,
     ) -> PilotAttemptResult:
         """Run one explicit DRY-RUN through the exact same conversion + engine path."""
         now = self._clock() if now_ts is None else float(now_ts)
         opp = arb_opp_to_pilot_opportunity(raw_opp, now_ts=now)
         if opp is None:
             raise ValueError("Unsupported dry-run pair")
+        if allow_when_off is True:
+            return self._engine.execute_opportunity(
+                opp,
+                now_ts=now,
+                allow_single_dry_run_when_off=True,
+            )
         return self._engine.execute_opportunity(opp, now_ts=now)
 
     def _worker_loop(self) -> None:

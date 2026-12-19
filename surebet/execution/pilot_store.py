@@ -1771,12 +1771,14 @@ class PilotStore:
         require_mode_armed: bool = False,
         enforce_active_hours: bool = False,
         pair: tuple[str, str] = PILOT_BOOKMAKERS,
+        allow_single_dry_run_when_off: bool = False,
     ) -> None:
         """Atomically acquire single-attempt lock and enforce DST-safe 3/day cap for LIVE mode."""
         if pair not in PILOT_DRY_PAIRS or (pair != PILOT_BOOKMAKERS and mode != "DRY_RUN"):
             raise PilotValidationError("invalid_pair", "Unsupported pilot pair for this mode")
         if mode not in ("LIVE", "DRY_RUN"):
             raise PilotValidationError("invalid_field", f"Invalid attempt mode: {mode!r}")
+        single_dry = allow_single_dry_run_when_off is True
         ts = require_finite_ts(started_at, "started_at")
         bdate = bratislava_local_dt(ts).strftime("%Y-%m-%d")
 
@@ -1787,9 +1789,17 @@ class PilotStore:
                 if cfg.halted:
                     raise PilotConflictError("pilot_halted", "Pilot is halted", reasons=["halted"])
                 self._require_idle_tx(cfg)
+                if single_dry:
+                    if mode != "DRY_RUN":
+                        raise PilotConflictError("single_dry_run_requires_dry_mode", "Single dry-run requires mode=DRY_RUN")
+                    if is_pilot_env_live_allowed(self._env):
+                        raise PilotConflictError("single_dry_run_requires_hard_dry", "Single dry-run requires PHASE_B_LIVE_EXECUTION=0")
+                    if cfg.live_enabled:
+                        raise PilotConflictError("single_dry_run_blocked_in_live", "Single dry-run is blocked when live_enabled=1")
                 if "Tipos" in pair:
-                    if not cfg.dry_run or cfg.live_enabled or is_pilot_env_live_allowed(self._env):
+                    if (not single_dry and not cfg.dry_run) or cfg.live_enabled or is_pilot_env_live_allowed(self._env):
                         raise PilotConflictError("pilot_not_dry_run", "Tipos requires dry-only mode")
+                if single_dry or "Tipos" in pair:
                     for bk in pair:
                         session = self._read_session_tx(bk)
                         if (not session.logged_in or session.status != PilotSessionStatus.LOGGED_IN
@@ -1815,7 +1825,7 @@ class PilotStore:
                             f"Daily pilot limit {today_count}/{cfg.daily_limit} reached ({bdate} {PILOT_TIMEZONE})",
                             reasons=["daily_limit_reached"],
                         )
-                elif require_mode_armed and not cfg.dry_run:
+                elif require_mode_armed and not cfg.dry_run and not single_dry:
                     raise PilotConflictError("pilot_not_dry_run", "Pilot dry_run mode is not enabled")
 
                 self._conn.execute(
