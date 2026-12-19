@@ -430,7 +430,7 @@ MONACOBET_DRY_RUN_SELECTORS = ActiveSelectorMap(
     require_empty_marker_before_pick=True,
     betslip_count=('span.ticket-header--matches-nmb',),
     betslip_remove_marker=('div.ticket-match-close-btn',),
-    betslip_stake_input=('input.ticket-payin-input-field',),
+    betslip_stake_input=('input.ticket-payin-input-field[type="number"][id="change"]',),
     betslip_payout=('.ticket-details-max-win',),
     submit_button=('button.ticket-payin-btn',),
     unsafe_action_selectors=UNSAFE_ACTION_SELECTORS['MonacoBetSK'],

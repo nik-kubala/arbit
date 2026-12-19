@@ -855,12 +855,14 @@ class TestMonacoBetDryRunAdapter(unittest.TestCase):
                     ".ticket-match-tip": [tip_el],
                 },
             )
-            stake_el = _FakeEl("", attrs={"type": "text", "class": "ticket-payin-input-field"})
+            stake_el = _FakeEl("", attrs={"type": "number", "id": "change", "class": "ticket-payin-input-field"})
+            stake_sel = 'input.ticket-payin-input-field[type="number"][id="change"]'
             oopif_drv.elements["ds-ticket-match"] = [_FakeEl("", visible=False)]
             oopif_drv.elements["ds-ticket-match .ticket-match--wrapper"] = [leg_el]
             oopif_drv.elements["ds-ticket-match .ticket-match--wrapper div.ticket-match-close-btn"] = [close_btn]
-            oopif_drv.elements["input.ticket-payin-input-field"] = [stake_el]
+            oopif_drv.elements[stake_sel] = [stake_el]
             oopif_drv.elements[".ticket-details-max-win"] = [_FakeEl("MAX VÝHRA:\n7.15 €")]
+            self.assertTrue(ad._stake_field_matches(stake_el, stake_sel))
 
             # Reject missing market_label inside .ticket-match-tip (QA R27b P2 #2).
             tip_el._text = "1\n1.43"
