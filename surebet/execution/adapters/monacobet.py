@@ -638,7 +638,7 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
         }
         if selectors and any(sel in auth_selectors for sel in selectors):
             ordered = []
-            for sel in (_MONACOBET_PLAYER_TOGGLE, 'header', *selectors):
+            for sel in (_MONACOBET_USER_ICON, _MONACOBET_PLAYER_TOGGLE, 'header', *selectors):
                 if sel and sel not in ordered:
                     ordered.append(sel)
             for sel in ordered:
@@ -649,7 +649,10 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
                 if html:
                     from ..audit import sanitize_dom_html
                     sanitized, _truncated = sanitize_dom_html(html)
-                    return sanitized or None
+                    if not sanitized:
+                        return None
+                    # Never persist plain balance figures or usernames inside top-frame auth HTML.
+                    return re.sub(r">([^<]*\S[^<]*)<", ">[redacted]<", sanitized)
             return None
         return super()._capture_dom_html(selectors)
 
@@ -713,6 +716,8 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
                 seq = None
             finally:
                 self._suppress_audit_io = prev_suppress
+        status_int = status if isinstance(status, int) and not isinstance(status, bool) else None
+        result_meta = {'http_status': status_int} if status_int is not None else {}
         return SessionHealthResult(
             self.bookmaker,
             SessionHealthStatus.NEEDS_ATTENTION,
@@ -723,6 +728,7 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
             detail=reason,
             checked_at=self._now(kwargs.get('observed_at')),
             audit_step_seq=seq,
+            metadata=result_meta,
         )
 
     def _read_logged_in_and_balance(self):

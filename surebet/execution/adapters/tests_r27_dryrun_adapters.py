@@ -1162,7 +1162,7 @@ class TestMonacoBetDryRunAdapter(unittest.TestCase):
                 self.assertIn(str(code), res_4xx.detail)
 
     def test_r32_monacobet_check_login_2x_gate_slim_dom_and_fail_closed_gates(self) -> None:
-        from surebet.execution.adapters.monacobet import _MONACOBET_PLAYER_TOGGLE
+        from surebet.execution.adapters.monacobet import _MONACOBET_PLAYER_TOGGLE, _MONACOBET_USER_ICON
         from surebet.execution.readers.models import AccessGateKind, AccessGateSignals, AccessGateVerdict
         from surebet.execution.readers.waf import detect_access_gate as real_detect
 
@@ -1191,7 +1191,7 @@ class TestMonacoBetDryRunAdapter(unittest.TestCase):
         def _top_outer(sel=None):
             top_calls.append(sel)
             if sel == _MONACOBET_PLAYER_TOGGLE:
-                return '<a data-test-role="menu__toggle menu__toggle--player"><input type="password" value="secret">ok</a>'
+                return '<a data-test-role="menu__toggle menu__toggle--player"><span>123.45 EUR</span><input type="password" value="secret">ok</a>'
             return ""
 
         def _oopif_outer(sel=None):
@@ -1205,7 +1205,10 @@ class TestMonacoBetDryRunAdapter(unittest.TestCase):
             self.assertIsNotNone(auth_html)
             self.assertIn("menu__toggle", auth_html)
             self.assertNotIn("secret", auth_html)
-            self.assertEqual(top_calls[0], _MONACOBET_PLAYER_TOGGLE)
+            self.assertNotIn("123.45", auth_html)
+            self.assertIn("[redacted]", auth_html)
+            self.assertEqual(top_calls[0], _MONACOBET_USER_ICON)
+            self.assertEqual(top_calls[1], _MONACOBET_PLAYER_TOGGLE)
             self.assertEqual(oopif_calls, [])
             self.assertNotIn(None, top_calls)
 

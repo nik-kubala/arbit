@@ -1365,7 +1365,10 @@ def _check_tier23_shell_session_health(
         )
     if "logout-rg" in cur_url.lower():
         return _res(SessionHealthStatus.LOGGED_OUT, detail="logout_rg")
-    if status_int is None and not cur_url.lower().startswith("https://"):
+    if status_int is None and (
+        not cur_url
+        or cur_url.lower().startswith(("about:blank", "chrome-error://", "about:neterror", "edge-error://"))
+    ):
         return _res(
             SessionHealthStatus.NEEDS_ATTENTION,
             needs_attention=True,
@@ -4100,7 +4103,7 @@ class ExecBrokerHandler:
                         "gate_reason": "transport_error",
                         "anomaly_code": "none",
                         "http_status": http_status,
-                        "transient": True,
+                        "transient": not (http_status is not None and 400 <= http_status < 500),
                         "detail": err_detail,
                     }
                     print(

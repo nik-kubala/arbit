@@ -422,13 +422,15 @@ class PilotSessionKeeper:
             return True, "deferred_busy", "active_browser_lock"
         # Retryable transport/load failures (never mask guests or permanent auth/WAF/HTML gates).
         if not raw.get("guest_detected"):
+            if is_http_4xx:
+                return False, "", ""
             is_5xx_legacy = gate_tok == "unexpected_html" and bool(_HTTP_5XX_REASON_RE.match(gate_reason_tok))
             is_load_legacy = gate_tok == "unexpected_html" and gate_reason_tok == "main_document_load_failed"
             if is_5xx_legacy:
                 return True, "deferred_busy", "http_5xx"
             if is_load_legacy:
                 return True, "deferred_busy", "main_document_load_failed"
-            if gate_tok in _PERMANENT_GATE_KINDS or att_tok in _PERMANENT_GATE_KINDS or reason_tok in _PERMANENT_GATE_KINDS or is_http_4xx:
+            if gate_tok in _PERMANENT_GATE_KINDS or att_tok in _PERMANENT_GATE_KINDS or reason_tok in _PERMANENT_GATE_KINDS:
                 return False, "", ""
             if any(_HTTP_5XX_REASON_RE.match(tok) for tok in (gate_reason_tok, att_tok, reason_tok)):
                 return True, "deferred_busy", "http_5xx"
@@ -443,7 +445,12 @@ class PilotSessionKeeper:
                 detail_low = f"{raw.get('detail') or ''} {raw.get('error') or ''}".strip().lower()
                 detail_is_perm = any(
                     tok in detail_low
-                    for tok in ("401", "403", "407", "429", "captcha", "2fa", "waf", "proxy config", "symlink", "permission")
+                    for tok in (
+                        "401", "403", "404", "407", "429",
+                        "captcha", "2fa", "waf", "geo_block", "maintenance",
+                        "unexpected_origin", "unexpected_html",
+                        "proxy config", "symlink", "permission",
+                    )
                 )
                 if detail_is_perm:
                     return False, "", ""
