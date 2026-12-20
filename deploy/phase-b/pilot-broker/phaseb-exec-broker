@@ -24,6 +24,7 @@ Hard financial & safety guarantees:
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal, InvalidOperation
 import errno
@@ -1248,12 +1249,17 @@ def _check_tier23_shell_session_health(
     """Strictly read-only shell-URL session check for unbound Tier 2/3 dry-run adapters."""
     _ensure_repo_on_syspath()
     from surebet.execution.adapters.base import SessionHealthResult, SessionHealthStatus
-    from surebet.execution.readers.models import AccessGateKind
+    from surebet.execution.readers.models import AccessGateKind, sanitize_text
     from surebet.execution.readers.waf import detect_access_gate
 
     now = time.time()
     meta = dict(response_meta or {})
     status_code = meta.get("status")
+    status_int = (
+        status_code
+        if isinstance(status_code, int) and not isinstance(status_code, bool)
+        else None
+    )
     err_text = str(meta.get("error_text") or "")
     cur_url = str(getattr(drv, "url", "") or meta.get("url") or "")
     parsed = urlsplit(cur_url)
@@ -1269,7 +1275,21 @@ def _check_tier23_shell_session_health(
         gate: AccessGateKind = AccessGateKind.NONE,
         detail: str = "",
         balance_minor: int | None = None,
+        transient: bool = False,
+        http_status: int | None = status_int,
     ) -> SessionHealthResult:
+        safe_http = (
+            http_status
+            if isinstance(http_status, int) and not isinstance(http_status, bool)
+            else None
+        )
+        meta_out: dict[str, Any] = {}
+        if transient:
+            meta_out["transient"] = True
+        if safe_http is not None:
+            meta_out["http_status"] = safe_http
+        if reason:
+            meta_out["gate_reason"] = reason
         return SessionHealthResult(
             bookmaker=bookmaker,
             status=st,
@@ -1282,27 +1302,84 @@ def _check_tier23_shell_session_health(
             attention_reason=reason,
             gate=gate,
             detail=detail or reason or st.value,
+            metadata=meta_out,
+        )
+
+    def _gate_res_to_health(gr: Any) -> SessionHealthResult:
+        gr_reason = str(getattr(gr, "reason", "") or "")
+        if (
+            gr.kind == AccessGateKind.UNEXPECTED_HTML
+            and gr_reason.startswith(("browser_error_page_dom:neterror", "browser_error_page:", "navigation_error:"))
+        ):
+            return _res(
+                SessionHealthStatus.NEEDS_ATTENTION,
+                needs_attention=True,
+                reason="main_document_load_failed",
+                gate=AccessGateKind.NONE,
+                detail=sanitize_text(gr_reason)[:120],
+                transient=True,
+            )
+        return _res(
+            SessionHealthStatus.NEEDS_ATTENTION,
+            needs_attention=True,
+            reason=gr.kind.value,
+            gate=gr.kind,
+            detail=gr.kind.value,
         )
 
     if err_text:
-        return _res(SessionHealthStatus.NEEDS_ATTENTION, needs_attention=True, reason="navigation_error", detail=err_text[:120])
-    if isinstance(status_code, int) and status_code >= 400:
+        return _res(
+            SessionHealthStatus.NEEDS_ATTENTION,
+            needs_attention=True,
+            reason="transport_error",
+            gate=AccessGateKind.NONE,
+            detail=sanitize_text(err_text)[:120],
+            transient=True,
+        )
+    if status_int is not None and status_int >= 400:
+        if 500 <= status_int <= 599:
+            return _res(
+                SessionHealthStatus.NEEDS_ATTENTION,
+                needs_attention=True,
+                reason=f"http_{status_int}",
+                gate=AccessGateKind.NONE,
+                detail=f"http_{status_int}",
+                transient=True,
+                http_status=status_int,
+            )
         _http_gate_map = {
             401: AccessGateKind.HTTP_401_UNAUTHORIZED,
             403: AccessGateKind.HTTP_403_FORBIDDEN,
             407: AccessGateKind.HTTP_407_PROXY_AUTH,
             429: AccessGateKind.HTTP_429_RATE_LIMIT,
         }
-        gate_kind = _http_gate_map.get(status_code, AccessGateKind.UNEXPECTED_HTML)
-        return _res(SessionHealthStatus.NEEDS_ATTENTION, needs_attention=True, reason=f"http_{status_code}", gate=gate_kind, detail=f"http_{status_code}")
+        gate_kind = _http_gate_map.get(status_int, AccessGateKind.UNEXPECTED_HTML)
+        return _res(
+            SessionHealthStatus.NEEDS_ATTENTION,
+            needs_attention=True,
+            reason=f"http_{status_int}",
+            gate=gate_kind,
+            detail=f"http_{status_int}",
+            transient=False,
+            http_status=status_int,
+        )
     if "logout-rg" in cur_url.lower():
         return _res(SessionHealthStatus.LOGGED_OUT, detail="logout_rg")
+    if status_int is None and not cur_url.lower().startswith("https://"):
+        return _res(
+            SessionHealthStatus.NEEDS_ATTENTION,
+            needs_attention=True,
+            reason="main_document_load_failed",
+            gate=AccessGateKind.NONE,
+            detail=f"status_none:{host or 'blank'}",
+            transient=True,
+        )
     if parsed.scheme != "https" or host not in allowed_hosts:
         return _res(SessionHealthStatus.NEEDS_ATTENTION, needs_attention=True, reason="unexpected_origin", detail=f"host:{host}")
 
     gate_res = detect_access_gate(drv.readonly_page_view(), bookmaker)
     if gate_res.blocked:
-        return _res(SessionHealthStatus.NEEDS_ATTENTION, needs_attention=True, reason=gate_res.kind.value, gate=gate_res.kind, detail=gate_res.kind.value)
+        return _gate_res_to_health(gate_res)
     if gate_res.signals.has_login_input:
         return _res(SessionHealthStatus.LOGGED_OUT, detail="visible_login_input")
 
@@ -1332,7 +1409,7 @@ def _check_tier23_shell_session_health(
                 return _res(SessionHealthStatus.NEEDS_ATTENTION, needs_attention=True, reason="unexpected_origin", detail=f"host:{host_now}")
             poll_gate = detect_access_gate(drv.readonly_page_view(), bookmaker)
             if poll_gate.blocked:
-                return _res(SessionHealthStatus.NEEDS_ATTENTION, needs_attention=True, reason=poll_gate.kind.value, gate=poll_gate.kind, detail=poll_gate.kind.value)
+                return _gate_res_to_health(poll_gate)
             if poll_gate.signals.has_login_input:
                 return _res(SessionHealthStatus.LOGGED_OUT, detail="visible_login_input")
 
@@ -1845,14 +1922,24 @@ class _WarmBrowserPoolManager:
                 _apply_nonfunctional_asset_blocks(self)
 
             def ensure_network_enabled(self) -> bool:
+                if getattr(self._client, "is_broken", False) is True:
+                    self._network_enabled = False
+                    return False
                 if self._network_enabled:
                     return True
                 try:
                     self._send("Network.enable")
+                    if getattr(self._client, "is_broken", False) is True:
+                        self._network_enabled = False
+                        return False
                     self._network_enabled = True
                     _apply_nonfunctional_asset_blocks(self)
+                    if getattr(self._client, "is_broken", False) is True:
+                        self._network_enabled = False
+                        return False
                     return True
                 except Exception:
+                    self._network_enabled = False
                     return False
 
             def disable_network(self) -> bool:
@@ -1879,12 +1966,21 @@ class _WarmBrowserPoolManager:
                 )
 
             def goto(self, url: str, *, timeout_ms: int = 25000, force_full: bool = False):
-                self.ensure_network_enabled()
+                if not self.ensure_network_enabled() or getattr(self._client, "is_broken", False) is True:
+                    _ensure_repo_on_syspath()
+                    from surebet.execution.adapters.driver import NavigationResponse
+
+                    return NavigationResponse(url=url, status=None, error_text="cdp_transport_broken")
                 if not force_full:
                     spa_resp = _try_spa_goto(self, self._bk, url)
                     if spa_resp is not None:
                         return spa_resp
                 resp = super().goto(url, timeout_ms=timeout_ms)
+                if (
+                    bool(str(getattr(resp, "error_text", "") or "").strip())
+                    or getattr(self._client, "is_broken", False) is True
+                ):
+                    return resp
                 _settle_page_after_goto(self, self._bk, target_url=url)
                 return resp
 
@@ -2032,29 +2128,42 @@ class _WarmBrowserPoolManager:
                 raise RuntimeError(CLOSE_UNCONFIRMED)
             if self._refresh_slot_liveness_locked(slot):
                 enable_fn = getattr(slot.driver, "ensure_network_enabled", None)
+                enable_ok = True
                 if callable(enable_fn):
-                    enable_fn()
-                if bookmaker in NON_LIVE_BOOKMAKERS:
-                    _ensure_repo_on_syspath()
-                    from surebet.execution.adapters.driver import ActiveCdpPageDriver
-                    if self._slot_launcher is None or isinstance(slot.driver, ActiveCdpPageDriver):
-                        detach_fn = getattr(slot.adapter, "detach_oopif", None)
-                        if callable(detach_fn):
-                            try:
-                                detach_fn()
-                            except Exception:
-                                pass
-                        slot.adapter = _build_dry_run_adapter(bookmaker, slot.driver)
-                if pilot_guard is not None and slot.adapter is not None:
-                    slot.adapter._pilot_guard = pilot_guard
-                slot.state = "busy"
-                slot.last_used_at = time.time()
-                slot.parked_url = None
-                slot.parked_at = None
-                with self._pool_lock:
-                    self._last_active_bookmaker = bookmaker
-                    self._updated_at = time.time()
-                return slot.adapter, slot.driver, "warm", round((time.monotonic() - t0) * 1000.0, 2)
+                    try:
+                        enable_res = enable_fn()
+                        enable_ok = True if enable_res is None else bool(enable_res)
+                    except Exception:
+                        enable_ok = False
+                drv_client = getattr(slot.driver, "_client", None)
+                client_broken = (
+                    getattr(slot.client, "is_broken", False) is True
+                    or getattr(drv_client, "is_broken", False) is True
+                )
+                if not enable_ok or client_broken:
+                    self._close_slot_locked(slot, mark_error="cdp_network_enable_failed")
+                else:
+                    if bookmaker in NON_LIVE_BOOKMAKERS:
+                        _ensure_repo_on_syspath()
+                        from surebet.execution.adapters.driver import ActiveCdpPageDriver
+                        if self._slot_launcher is None or isinstance(slot.driver, ActiveCdpPageDriver):
+                            detach_fn = getattr(slot.adapter, "detach_oopif", None)
+                            if callable(detach_fn):
+                                try:
+                                    detach_fn()
+                                except Exception:
+                                    pass
+                            slot.adapter = _build_dry_run_adapter(bookmaker, slot.driver)
+                    if pilot_guard is not None and slot.adapter is not None:
+                        slot.adapter._pilot_guard = pilot_guard
+                    slot.state = "busy"
+                    slot.last_used_at = time.time()
+                    slot.parked_url = None
+                    slot.parked_at = None
+                    with self._pool_lock:
+                        self._last_active_bookmaker = bookmaker
+                        self._updated_at = time.time()
+                    return slot.adapter, slot.driver, "warm", round((time.monotonic() - t0) * 1000.0, 2)
 
             if self.has_unconfirmed_close:
                 raise RuntimeError(CLOSE_UNCONFIRMED)
@@ -2214,7 +2323,7 @@ class _WarmBrowserPoolManager:
             return None
         return round(sum(vals), 1)
 
-    def warm_status(self) -> dict[str, Any]:
+    def warm_status(self, *, include_bookmakers: Iterable[str] = ()) -> dict[str, Any]:
         # Fast non-blocking RAM shed check strictly outside slot.lock / _pool_lock.
         self._maybe_shed_warm_slots()
 
@@ -2226,13 +2335,14 @@ class _WarmBrowserPoolManager:
             tearing = self._tearing_down
             updated_at = self._updated_at
 
+        extra_include = frozenset(include_bookmakers)
         logged_set = frozenset(logged_in) if logged_in is not None else frozenset()
         visible_bks = list(WARM_BOOKMAKER_ORDER)
         browsers: dict[str, dict[str, Any]] = {}
         rss_vals: list[float] = []
         for bk in WARM_ALL_BOOKMAKER_ORDER:
             slot = self._slots[bk]
-            include_extra = bk in WARM_BOOKMAKER_ORDER or bk in logged_set
+            include_extra = bk in WARM_BOOKMAKER_ORDER or bk in logged_set or bk in extra_include
             with slot.lock:
                 self._refresh_slot_liveness_locked(slot)
                 if not include_extra and slot.state == "off":
@@ -2653,20 +2763,90 @@ def _enum_str(val: Any) -> str:
     return str(val)
 
 
+_HTTP_5XX_REASON_RE = re.compile(r"^http_5\d\d$")
+_TRANSIENT_HEALTH_REASONS: frozenset[str] = frozenset(
+    {
+        "http_5xx",
+        "main_document_load_failed",
+        "transport_error",
+        "cdp_transport_broken",
+    }
+)
+_PERMANENT_HEALTH_GATES: frozenset[str] = frozenset(
+    {
+        "unexpected_html",
+        "unexpected_origin",
+        "captcha",
+        "2fa",
+        "challenge_2fa",
+        "challenge_2fa_captcha",
+        "cloudflare_waf",
+        "http_401_unauthorized",
+        "http_403_forbidden",
+        "http_407_proxy_auth",
+        "http_429_rate_limit",
+        "maintenance",
+        "geo_block",
+        "session_logged_out",
+        "login_required",
+    }
+)
+
+
 def _serialize_session_health(h: Any) -> dict[str, Any]:
+    meta_raw = getattr(h, "metadata", None)
+    meta = meta_raw if isinstance(meta_raw, Mapping) else {}
+    status_str = _enum_str(getattr(h, "status", "logged_out"))
+    gate_str = _enum_str(getattr(h, "gate", "none")) or "none"
+    att_reason = getattr(h, "attention_reason", None)
+    detail_str = _redact(str(getattr(h, "detail", getattr(h, "reason", "")) or ""))[:240]
+    raw_gate_reason = meta.get("gate_reason") or att_reason or detail_str or ""
+    gate_reason = _redact(str(raw_gate_reason))[:120]
+    raw_http_status = getattr(h, "http_status", None)
+    if raw_http_status is None:
+        raw_http_status = meta.get("http_status")
+    http_status = (
+        raw_http_status
+        if isinstance(raw_http_status, int) and not isinstance(raw_http_status, bool)
+        else None
+    )
+    att_low = str(att_reason or "").strip().lower()
+    gate_low = gate_str.strip().lower()
+    gr_low = gate_reason.strip().lower()
+    is_guest_or_logged_out = (
+        status_str == "logged_out"
+        or bool(getattr(h, "guest_detected", False))
+        or bool(meta.get("guest_detected"))
+    )
+    is_perm_gate = (
+        gate_low in _PERMANENT_HEALTH_GATES
+        or att_low in _PERMANENT_HEALTH_GATES
+        or (isinstance(http_status, int) and 400 <= http_status < 500)
+    )
+    raw_transient = bool(getattr(h, "transient", False)) or meta.get("transient") is True
+    derived_transient = (
+        att_low in _TRANSIENT_HEALTH_REASONS
+        or gr_low in _TRANSIENT_HEALTH_REASONS
+        or bool(_HTTP_5XX_REASON_RE.match(att_low))
+        or bool(_HTTP_5XX_REASON_RE.match(gr_low))
+    )
+    transient = (not is_guest_or_logged_out) and (not is_perm_gate) and (raw_transient or derived_transient)
     return {
         "bookmaker": str(getattr(h, "bookmaker", "")),
-        "status": _enum_str(getattr(h, "status", "logged_out")),
+        "status": status_str,
         "logged_in": bool(getattr(h, "logged_in", False)),
         "healthy": bool(getattr(h, "healthy", False)),
         "checked_at": getattr(h, "checked_at", getattr(h, "observed_at", time.time())),
         "balance_minor": getattr(h, "balance_minor", None),
         "currency": str(getattr(h, "currency", "EUR") or "EUR"),
         "needs_attention": bool(getattr(h, "needs_attention", False)),
-        "attention_reason": getattr(h, "attention_reason", None),
-        "gate": _enum_str(getattr(h, "gate", "none")) or "none",
+        "attention_reason": att_reason,
+        "gate": gate_str,
+        "gate_reason": gate_reason,
+        "http_status": http_status,
+        "transient": transient,
         "anomaly_code": _enum_str(getattr(h, "anomaly_code", "none")) or "none",
-        "detail": _redact(str(getattr(h, "detail", getattr(h, "reason", "")) or ""))[:240],
+        "detail": detail_str,
     }
 
 
@@ -2932,9 +3112,19 @@ class ExecBrokerHandler:
     def _is_warm_pool(self) -> bool:
         return hasattr(self._browsers, "warm_status") and hasattr(self._browsers, "acquire_slot_adapter")
 
-    def _warm_pool_snapshot(self) -> dict[str, Any]:
+    def _warm_pool_snapshot(self, *, include_bookmakers: Iterable[str] = ()) -> dict[str, Any]:
         fn = getattr(self._browsers, "warm_status", None)
         if callable(fn):
+            extra = tuple(include_bookmakers)
+            if extra:
+                try:
+                    sig = inspect.signature(fn)
+                    if "include_bookmakers" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                    ):
+                        return fn(include_bookmakers=extra)
+                except (TypeError, ValueError):
+                    return fn(include_bookmakers=extra)
             return fn()
         pool = _default_off_warm_pool()
         if self._close_failed:
@@ -3477,7 +3667,7 @@ class ExecBrokerHandler:
                 if recovering:
                     self._release_lock()
                     self._release_warm_lock()
-                return {"ok": True, "torn_down": torn, "warm_pool": self._warm_pool_snapshot()}
+                return {"ok": True, "torn_down": torn, "warm_pool": self._warm_pool_snapshot(include_bookmakers=torn)}
             except Exception:
                 self._set_close_failed(True)
                 return self._close_error()
@@ -3866,8 +4056,11 @@ class ExecBrokerHandler:
             def _slot_client_is_broken() -> bool:
                 slots = getattr(self._browsers, "_slots", None)
                 slot_obj = slots.get(bookmaker) if isinstance(slots, Mapping) else None
-                client_obj = getattr(slot_obj, "client", None) if slot_obj is not None else None
-                return getattr(client_obj, "is_broken", False) is True
+                if slot_obj is None:
+                    return False
+                client_obj = getattr(slot_obj, "client", None)
+                drv_client = getattr(getattr(slot_obj, "driver", None), "_client", None)
+                return getattr(client_obj, "is_broken", False) is True or getattr(drv_client, "is_broken", False) is True
 
             try:
                 adapter, drv, browser_mode, _ready_ms = self._acquire_bookmaker(bookmaker)
@@ -3883,8 +4076,46 @@ class ExecBrokerHandler:
                 else:
                     nav = drv.goto(target_url, timeout_ms=25000)
                 meta = nav.to_response_meta()
-                if bool(str(meta.get("error_text") or "").strip()):
+                err_text = str(meta.get("error_text") or "").strip()
+                raw_http_status = meta.get("status")
+                http_status = (
+                    raw_http_status
+                    if isinstance(raw_http_status, int) and not isinstance(raw_http_status, bool)
+                    else None
+                )
+                if err_text or _slot_client_is_broken():
                     browser_errored = True
+                    err_detail = _redact(err_text)[:120] if err_text else "cdp_transport_broken"
+                    result = {
+                        "bookmaker": bookmaker,
+                        "status": "needs_attention",
+                        "logged_in": False,
+                        "healthy": False,
+                        "checked_at": time.time(),
+                        "balance_minor": None,
+                        "currency": "EUR",
+                        "needs_attention": True,
+                        "attention_reason": "transport_error",
+                        "gate": "none",
+                        "gate_reason": "transport_error",
+                        "anomaly_code": "none",
+                        "http_status": http_status,
+                        "transient": True,
+                        "detail": err_detail,
+                    }
+                    print(
+                        f"phaseb-exec-broker: check_session_health bookmaker={bookmaker} status={result['status']} "
+                        f"reason={result['attention_reason']} http_status={result['http_status']} "
+                        f"transient={result['transient']} browser_mode={browser_mode}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    return {
+                        "ok": True,
+                        "health": result,
+                        "tab_count": self._slot_tab_count(bookmaker),
+                        "browser_mode": browser_mode,
+                    }
                 if _should_use_tier23_shell_health(bookmaker, adapter, target_url):
                     health = _check_tier23_shell_session_health(bookmaker, drv, adapter, meta)
                 else:
@@ -3907,6 +4138,17 @@ class ExecBrokerHandler:
                         reason = "conflicting_session" if conflict else "session_page_changed"
                         result.update(status="needs_attention", logged_in=False, healthy=False, balance_minor=None,
                                       needs_attention=True, attention_reason=reason, detail=reason)
+                if not result.get("logged_in"):
+                    diag_reason = _redact(
+                        str(result.get("attention_reason") or result.get("gate_reason") or result.get("status") or "")
+                    )[:80]
+                    print(
+                        f"phaseb-exec-broker: check_session_health bookmaker={bookmaker} status={result.get('status')} "
+                        f"reason={diag_reason} http_status={result.get('http_status')} "
+                        f"transient={bool(result.get('transient'))} browser_mode={browser_mode}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
                 return {
                     "ok": True,
                     "health": result,

@@ -1545,6 +1545,401 @@ class TestExecBrokerR27DryOnlyPairs(unittest.TestCase):
             finally:
                 handler.cleanup_all()
 
+    def test_r32_warm_teardown_includes_tier23_slots_and_reports_unconfirmed_close(self) -> None:
+        from surebet.execution import tests_pilot_warm_parallel as warm
+
+        with tempfile.TemporaryDirectory() as td:
+            active_books = ("FortunaSK", "NikeSK", "Tipos", "Synottip", "MonacoBetSK", "TipsportSK")
+            ads = {
+                b: warm._FakeWarmAdapter(b, clock=lambda: 1790000000.0)
+                for b in (*active_books, "Stake")
+            }
+            fixture = warm.TestPilotWarmParallelAndWaterfall()
+            pool, handler = fixture._make_clear_pool_and_handler(Path(td), ads)
+            try:
+                for bk in active_books:
+                    pool.acquire_slot_adapter(bk)
+                    pool.park_slot(bk, clear_betslip=False)
+                # Ensure Stake stays off and is not reported as torn down.
+                self.assertFalse(pool.has_active_slot("Stake"))
+
+                res = handler.handle({"op": "warm_teardown", "reason": "vnc_login_start:Synottip"})
+                self.assertTrue(res["ok"], res)
+                self.assertEqual(set(res["torn_down"]), set(active_books))
+                self.assertNotIn("Stake", res["torn_down"])
+                wp = res["warm_pool"]
+                self.assertEqual(wp["state"], "off")
+                self.assertFalse(wp["desired_warm"])
+                for bk in active_books:
+                    self.assertIn(bk, wp["browsers"], wp)
+                    self.assertEqual(wp["browsers"][bk]["state"], "off", (bk, wp["browsers"][bk]))
+
+                # Single-slot Tier-2/3 teardown also includes that slot in warm_pool["browsers"].
+                pool.acquire_slot_adapter("Synottip")
+                pool.park_slot("Synottip", clear_betslip=False)
+                res_one = handler.handle(
+                    {"op": "warm_teardown", "bookmaker": "Synottip", "reason": "vnc_login_start:Synottip"}
+                )
+                self.assertTrue(res_one["ok"], res_one)
+                self.assertEqual(res_one["torn_down"], ["Synottip"])
+                self.assertEqual(res_one["warm_pool"]["browsers"]["Synottip"]["state"], "off")
+
+                # Unconfirmed close on Tier-2/3 slot surfaces state="error" / CLOSE_UNCONFIRMED (fail-closed!).
+                class _StuckProc:
+                    pid = 999999
+
+                    def poll(self):
+                        return None
+
+                    def send_signal(self, _sig):
+                        pass
+
+                    def terminate(self):
+                        pass
+
+                    def kill(self):
+                        pass
+
+                    def wait(self, timeout=None):
+                        del timeout
+                        raise subprocess.TimeoutExpired("chromium", 1)
+
+                slot = pool._slots["Synottip"]
+                with slot.lock:
+                    slot.proc = _StuckProc()
+                    slot.state = "ready"
+                    slot.browser_mode = "warm"
+                res_fail = handler.handle({"op": "warm_teardown", "reason": "vnc_login_start:Synottip"})
+                self.assertFalse(res_fail["ok"], res_fail)
+                self.assertEqual(res_fail["http_status"], 503)
+                self.assertEqual(res_fail["error"], self.exec_mod.CLOSE_UNCONFIRMED)
+                snap = pool.warm_status(include_bookmakers=("Synottip",))
+                self.assertEqual(snap["state"], "degraded")
+                self.assertEqual(snap["browsers"]["Synottip"]["state"], "error")
+                self.assertEqual(snap["browsers"]["Synottip"]["last_error"], self.exec_mod.CLOSE_UNCONFIRMED)
+                # Clear fake stuck proc so cleanup_all exits cleanly.
+                with slot.lock:
+                    slot.proc = None
+                    slot.state = "off"
+                    slot.last_error = None
+                pool.set_close_failed(False)
+            finally:
+                handler.cleanup_all()
+
+    def test_r32_tier23_health_transient_vs_fail_closed_and_broken_cdp_recovery(self) -> None:
+        from contextlib import nullcontext, redirect_stderr
+        import io
+        import types
+        from unittest import mock
+
+        from surebet.execution.adapters.base import SessionHealthResult as AdpHealth, SessionHealthStatus
+        from surebet.execution.adapters.driver import NavigationResponse
+        from surebet.execution.readers.models import AccessGateKind, AccessGateSignals, AccessGateVerdict
+        from surebet.execution import tests_pilot_warm_parallel as warm
+
+        class _StubDriver:
+            def __init__(self, url: str) -> None:
+                self.url = url
+
+            def readonly_page_view(self):
+                return object()
+
+            def query_all(self, _sel: str):
+                return []
+
+            def wait_ms(self, _ms: int) -> None:
+                pass
+
+        class _StubAdapter:
+            def _wrapper(self):
+                return None
+
+        no_gate = AccessGateVerdict(blocked=False, kind=AccessGateKind.NONE, signals=AccessGateSignals())
+        with mock.patch("surebet.execution.readers.waf.detect_access_gate", return_value=no_gate):
+            # Transport error_text -> transient=True, gate="none", redacted
+            for bk, url in (
+                ("Synottip", "https://sport.synottip.sk/"),
+                ("MonacoBetSK", "https://kurzy.monacobet.sk/kurzy"),
+            ):
+                drv = _StubDriver(url)
+                h = self.exec_mod._check_tier23_shell_session_health(
+                    bk, drv, _StubAdapter(), {"status": None, "error_text": "net::ERR_CONNECTION_RESET Bearer secret999", "url": url}
+                )
+                ser = self.exec_mod._serialize_session_health(h)
+                self.assertEqual(ser["attention_reason"], "transport_error", ser)
+                self.assertEqual(ser["gate"], "none", ser)
+                self.assertTrue(ser["transient"], ser)
+                self.assertNotIn("secret999", ser["detail"])
+
+                # HTTP 502 / 503 / 504 -> transient=True, gate="none", http_status preserved
+                for code in (502, 503, 504):
+                    h5 = self.exec_mod._check_tier23_shell_session_health(
+                        bk, drv, _StubAdapter(), {"status": code, "url": url}
+                    )
+                    s5 = self.exec_mod._serialize_session_health(h5)
+                    self.assertEqual(s5["attention_reason"], f"http_{code}", s5)
+                    self.assertEqual(s5["gate"], "none", s5)
+                    self.assertEqual(s5["gate_reason"], f"http_{code}", s5)
+                    self.assertEqual(s5["http_status"], code, s5)
+                    self.assertTrue(s5["transient"], s5)
+
+                # status=None with non-https URL -> transient main_document_load_failed
+                for bad_url in ("about:blank", "chrome-error://chromewebdata/", ""):
+                    hb = self.exec_mod._check_tier23_shell_session_health(
+                        bk, _StubDriver(bad_url), _StubAdapter(), {"status": None, "url": bad_url}
+                    )
+                    sb = self.exec_mod._serialize_session_health(hb)
+                    self.assertEqual(sb["attention_reason"], "main_document_load_failed", (bad_url, sb))
+                    self.assertEqual(sb["gate"], "none", (bad_url, sb))
+                    self.assertTrue(sb["transient"], (bad_url, sb))
+
+                # HTTP 401 / 403 / 407 / 429 / 404 -> STRICTLY non-transient & exact gate
+                for code, expected_gate in (
+                    (401, "http_401_unauthorized"),
+                    (403, "http_403_forbidden"),
+                    (407, "http_407_proxy_auth"),
+                    (429, "http_429_rate_limit"),
+                    (404, "unexpected_html"),
+                ):
+                    h4 = self.exec_mod._check_tier23_shell_session_health(
+                        bk, drv, _StubAdapter(), {"status": code, "url": url}
+                    )
+                    s4 = self.exec_mod._serialize_session_health(h4)
+                    self.assertEqual(s4["gate"], expected_gate, (code, s4))
+                    self.assertEqual(s4["http_status"], code, (code, s4))
+                    self.assertFalse(s4["transient"], (code, s4))
+
+                # HTTP 200 on wrong origin -> non-transient unexpected_origin
+                ho = self.exec_mod._check_tier23_shell_session_health(
+                    bk, _StubDriver("http://evil.example/"), _StubAdapter(), {"status": 200, "url": "http://evil.example/"}
+                )
+                so = self.exec_mod._serialize_session_health(ho)
+                self.assertEqual(so["attention_reason"], "unexpected_origin", so)
+                self.assertFalse(so["transient"], so)
+
+        # Chromium error-page verdicts -> transient main_document_load_failed; real gates -> non-transient
+        for err_reason in (
+            "browser_error_page_dom:neterror",
+            "browser_error_page:chrome-error://chromewebdata/",
+            "navigation_error:ERR_TIMED_OUT",
+        ):
+            v = AccessGateVerdict(
+                blocked=True,
+                kind=AccessGateKind.UNEXPECTED_HTML,
+                reason=err_reason,
+                signals=AccessGateSignals(),
+            )
+            with mock.patch("surebet.execution.readers.waf.detect_access_gate", return_value=v):
+                hs = self.exec_mod._check_tier23_shell_session_health(
+                    "Synottip", _StubDriver("https://sport.synottip.sk/"), _StubAdapter(), {"status": 200}
+                )
+                ss = self.exec_mod._serialize_session_health(hs)
+                self.assertEqual(ss["attention_reason"], "main_document_load_failed", ss)
+                self.assertEqual(ss["gate"], "none", ss)
+                self.assertTrue(ss["transient"], ss)
+
+        for perm_kind, perm_reason in (
+            (AccessGateKind.CLOUDFLARE_WAF, "cf_challenge"),
+            (AccessGateKind.CAPTCHA, "recaptcha"),
+            (AccessGateKind.LOGIN_REQUIRED, "otp_required"),
+            (AccessGateKind.GEO_BLOCK, "geo_blocked"),
+            (AccessGateKind.MAINTENANCE, "maintenance_banner"),
+            (AccessGateKind.UNEXPECTED_HTML, "unexpected_body_shape"),
+        ):
+            v = AccessGateVerdict(blocked=True, kind=perm_kind, reason=perm_reason, signals=AccessGateSignals())
+            with mock.patch("surebet.execution.readers.waf.detect_access_gate", return_value=v):
+                hp = self.exec_mod._check_tier23_shell_session_health(
+                    "Synottip", _StubDriver("https://sport.synottip.sk/"), _StubAdapter(), {"status": 200}
+                )
+                sp = self.exec_mod._serialize_session_health(hp)
+                self.assertEqual(sp["gate"], perm_kind.value, sp)
+                self.assertFalse(sp["transient"], sp)
+
+        # _serialize_session_health refuses transient=True on permanent gates, 4xx, or logged_out
+        for bad_h in (
+            AdpHealth(
+                bookmaker="Synottip",
+                status=SessionHealthStatus.NEEDS_ATTENTION,
+                logged_in=False,
+                healthy=False,
+                needs_attention=True,
+                attention_reason="http_404",
+                gate=AccessGateKind.UNEXPECTED_HTML,
+                metadata={"transient": True, "http_status": 404},
+            ),
+            AdpHealth(
+                bookmaker="Synottip",
+                status=SessionHealthStatus.NEEDS_ATTENTION,
+                logged_in=False,
+                healthy=False,
+                needs_attention=True,
+                attention_reason="transport_error",
+                gate=AccessGateKind.HTTP_403_FORBIDDEN,
+                metadata={"transient": True, "http_status": 403},
+            ),
+            AdpHealth(
+                bookmaker="Synottip",
+                status=SessionHealthStatus.LOGGED_OUT,
+                logged_in=False,
+                healthy=False,
+                metadata={"transient": True},
+            ),
+            AdpHealth(
+                bookmaker="Synottip",
+                status=SessionHealthStatus.NEEDS_ATTENTION,
+                logged_in=False,
+                healthy=False,
+                needs_attention=True,
+                attention_reason="challenge_2fa",
+                gate=AccessGateKind.NONE,
+                metadata={"transient": True},
+            ),
+        ):
+            self.assertFalse(self.exec_mod._serialize_session_health(bad_h)["transient"], bad_h)
+
+        # _SettlingDriver: broken client short-circuits ensure_network_enabled() & goto() without 7s settle sleep
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            prof = td_p / "profiles" / "Synottip"
+            prof.mkdir(parents=True, mode=0o700)
+            pool = self.exec_mod._WarmBrowserPoolManager(
+                profiles_dir=td_p / "profiles",
+                proxy_config=td_p / "proxy.json",
+                chrome_bin="/bin/false",
+                cpu_psi_path="",
+                meminfo_path="",
+                warm_stagger_sec=0.0,
+            )
+
+            class _FakeClient:
+                def __init__(self, _ws: str, timeout: float = 18.0) -> None:
+                    del timeout
+                    self._broken = False
+                    self.sent: list[str] = []
+
+                @property
+                def is_broken(self) -> bool:
+                    return self._broken
+
+                def send(self, method: str, params=None, *, session_id=None, timeout=None):
+                    del params, session_id, timeout
+                    self.sent.append(method)
+                    if method == "Target.getTargets":
+                        return {"targetInfos": [{"targetId": "t1", "type": "page"}]}
+                    if method == "Target.attachToTarget":
+                        return {"sessionId": "s1"}
+                    if method == "Network.enable":
+                        self._broken = True
+                        return {}
+                    return {}
+
+                def close(self) -> None:
+                    pass
+
+            class _FakeProc:
+                pid = 12345
+
+                def poll(self):
+                    return 0
+
+            class _FakeRelayHandle:
+                port = 18080
+
+            with (
+                mock.patch.object(self.exec_mod, "_load_proxy_route_fail_closed", return_value={"mode": "proxy", "scheme": "http", "host": "127.0.0.1", "port": 3128, "username": "u", "password": "p"}),
+                mock.patch("tools.prefill_proxy.relay", return_value=nullcontext(_FakeRelayHandle())),
+                mock.patch("subprocess.Popen", return_value=_FakeProc()),
+                mock.patch.object(self.exec_mod, "_wait_cdp_ws", return_value="ws://127.0.0.1:9999/devtools/browser/1"),
+                mock.patch("surebet.execution.adapters.driver.ActiveCdpClient", _FakeClient),
+                mock.patch("surebet.execution.adapters.driver.enforce_single_cdp_tab", return_value=1),
+                mock.patch.object(self.exec_mod, "_settle_page_after_goto") as settle_mock,
+            ):
+                slot = pool._slots["Synottip"]
+                with slot.lock:
+                    _ad, drv = pool._launch_slot_locked(slot)
+                drv._network_enabled = False
+                self.assertFalse(drv.ensure_network_enabled())
+                self.assertTrue(slot.client.is_broken)
+                t0 = time.monotonic()
+                resp = drv.goto("https://sport.synottip.sk/", force_full=True)
+                self.assertEqual(resp.error_text, "cdp_transport_broken")
+                self.assertLess(time.monotonic() - t0, 0.5)
+                settle_mock.assert_not_called()
+
+                # super().goto returning error_text also skips _settle_page_after_goto
+                slot.client._broken = False
+                drv._network_enabled = True
+                with mock.patch(
+                    "surebet.execution.adapters.driver.ActiveCdpPageDriver.goto",
+                    return_value=NavigationResponse(url="https://sport.synottip.sk/", status=None, error_text="net::ERR_ABORTED"),
+                ):
+                    r2 = drv.goto("https://sport.synottip.sk/", force_full=True)
+                self.assertEqual(r2.error_text, "net::ERR_ABORTED")
+                settle_mock.assert_not_called()
+                pool.close_browser()
+
+        # acquire_slot_adapter retires broken warm slot and falls back to cold_fallback;
+        # check_session_health on broken CDP client returns transient transport_error & retires slot.
+        with tempfile.TemporaryDirectory() as td:
+            ads = {
+                "FortunaSK": warm._FakeWarmAdapter("FortunaSK", clock=lambda: 1790000000.0),
+                "NikeSK": warm._FakeWarmAdapter("NikeSK", clock=lambda: 1790000000.0),
+                "Synottip": warm._FakeWarmAdapter("Synottip", clock=lambda: 1790000000.0),
+            }
+            fixture = warm.TestPilotWarmParallelAndWaterfall()
+            pool, handler = fixture._make_clear_pool_and_handler(Path(td), ads)
+            try:
+                pool.acquire_slot_adapter("Synottip")
+                pool.park_slot("Synottip", clear_betslip=False)
+                slot = pool._slots["Synottip"]
+                with slot.lock:
+                    slot.driver.ensure_network_enabled = lambda: False
+                    slot.client = types.SimpleNamespace(is_broken=True)
+                launch_count = [0]
+                orig_launcher = pool._slot_launcher
+
+                def _counting_launcher(bk, *, pilot_guard=None):
+                    launch_count[0] += 1
+                    return orig_launcher(bk, pilot_guard=pilot_guard)
+
+                pool._slot_launcher = _counting_launcher
+                _ad2, _drv2, mode2, _ms2 = pool.acquire_slot_adapter("Synottip")
+                self.assertEqual(mode2, "cold_fallback")
+                self.assertEqual(launch_count[0], 1)
+
+                # Now simulate dead WebSocket during check_session_health RPC
+                slot.state = "ready"
+                slot.browser_mode = "warm"
+                live_client = types.SimpleNamespace(is_broken=False)
+
+                def _broken_goto(url, **_kw):
+                    live_client.is_broken = True
+                    return NavigationResponse(url=url, status=None, error_text="cdp_transport_broken")
+
+                with slot.lock:
+                    slot.driver.ensure_network_enabled = lambda: True
+                    slot.driver.goto = _broken_goto
+                    slot.adapter.check_session_health = lambda **_kw: self.fail(
+                        "DOM check must not run on dead WS"
+                    )
+                    slot.client = live_client
+                stderr_buf = io.StringIO()
+                with redirect_stderr(stderr_buf):
+                    chk = handler.handle({"op": "check_session_health", "bookmaker": "Synottip"})
+                self.assertTrue(chk["ok"], chk)
+                self.assertEqual(chk["health"]["status"], "needs_attention", chk)
+                self.assertEqual(chk["health"]["attention_reason"], "transport_error", chk)
+                self.assertEqual(chk["health"]["gate"], "none", chk)
+                self.assertTrue(chk["health"]["transient"], chk)
+                self.assertEqual(chk["health"]["detail"], "cdp_transport_broken", chk)
+                self.assertFalse(pool.has_active_slot("Synottip"))
+                self.assertEqual(slot.state, "error")
+                self.assertIn("bookmaker=Synottip", stderr_buf.getvalue())
+                self.assertIn("reason=transport_error", stderr_buf.getvalue())
+                self.assertIn("transient=True", stderr_buf.getvalue())
+            finally:
+                handler.cleanup_all()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

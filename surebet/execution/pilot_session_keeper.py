@@ -49,6 +49,7 @@ _TRANSIENT_GATE_KINDS: frozenset[str] = frozenset(
         "main_document_load_failed",
         "http_5xx",
         "transport_error",
+        "cdp_transport_broken",
         "probe_timeout",
     }
 )
@@ -79,6 +80,7 @@ _STARTUP_RECONCILE_ALLOWED_REASONS: frozenset[str] = frozenset(
         "main_document_load_failed",
         "http_5xx",
         "transport_error",
+        "cdp_transport_broken",
         "probe_timeout",
     }
 )
@@ -371,11 +373,15 @@ class PilotSessionKeeper:
         att_tok = _strip_gate_prefix(raw.get("attention_reason"))
         reason_tok = _strip_gate_prefix(raw.get("reason"))
         defer_reason_tok = str(raw.get("defer_reason") or "").strip().lower()
+        raw_status_low = str(raw.get("status") or "").strip().lower()
+        raw_http_st = raw.get("http_status")
+        is_http_4xx = isinstance(raw_http_st, int) and not isinstance(raw_http_st, bool) and 400 <= raw_http_st < 500
         has_perm_or_guest = bool(
             raw.get("guest_detected")
             or gate_tok in _PERMANENT_GATE_KINDS
             or att_tok in _PERMANENT_GATE_KINDS
             or reason_tok in _PERMANENT_GATE_KINDS
+            or is_http_4xx
         )
         if raw.get("deferred") is True:
             defer_reason = str(raw.get("defer_reason") or raw.get("error") or "cpu_psi_high").strip().lower()
@@ -422,8 +428,10 @@ class PilotSessionKeeper:
                 return True, "deferred_busy", "http_5xx"
             if is_load_legacy:
                 return True, "deferred_busy", "main_document_load_failed"
-            if gate_tok in _PERMANENT_GATE_KINDS or att_tok in _PERMANENT_GATE_KINDS or reason_tok in _PERMANENT_GATE_KINDS:
+            if gate_tok in _PERMANENT_GATE_KINDS or att_tok in _PERMANENT_GATE_KINDS or reason_tok in _PERMANENT_GATE_KINDS or is_http_4xx:
                 return False, "", ""
+            if any(_HTTP_5XX_REASON_RE.match(tok) for tok in (gate_reason_tok, att_tok, reason_tok)):
+                return True, "deferred_busy", "http_5xx"
             for cand in (defer_reason_tok, err_raw, reason_tok, att_tok):
                 if cand in _FORK_BUSY_CODES:
                     return True, "deferred_busy", cand
@@ -437,15 +445,29 @@ class PilotSessionKeeper:
                     tok in detail_low
                     for tok in ("401", "403", "407", "429", "captcha", "2fa", "waf", "proxy config", "symlink", "permission")
                 )
-                if not detail_is_perm:
-                    if transient_flag:
-                        return True, "deferred_busy", "probe_failed"
-                    if "timed out" in detail_low or "timeout" in detail_low:
-                        return True, "deferred_busy", "probe_timeout"
-                    if _HTTP_5XX_DETAIL_RE.search(detail_low) or "http_5" in detail_low:
-                        return True, "deferred_busy", "http_5xx"
-                    if any(tok in detail_low for tok in _PROBE_FAILED_TRANSIENT_TOKENS):
-                        return True, "deferred_busy", "probe_failed"
+                if detail_is_perm:
+                    return False, "", ""
+                if transient_flag:
+                    return True, "deferred_busy", "probe_failed"
+                if "timed out" in detail_low or "timeout" in detail_low:
+                    return True, "deferred_busy", "probe_timeout"
+                if _HTTP_5XX_DETAIL_RE.search(detail_low) or "http_5" in detail_low:
+                    return True, "deferred_busy", "http_5xx"
+                if any(tok in detail_low for tok in _PROBE_FAILED_TRANSIENT_TOKENS):
+                    return True, "deferred_busy", "probe_failed"
+            if (
+                raw_status_low != "logged_out"
+                and (raw.get("transient") is True or gate_dict.get("transient") is True)
+            ):
+                if att_tok in _TRANSIENT_GATE_KINDS:
+                    return True, "deferred_busy", att_tok
+                if reason_tok in _TRANSIENT_GATE_KINDS:
+                    return True, "deferred_busy", reason_tok
+                if gate_reason_tok in _TRANSIENT_GATE_KINDS:
+                    return True, "deferred_busy", gate_reason_tok
+                if att_tok == "navigation_error" or reason_tok == "navigation_error":
+                    return True, "deferred_busy", "transport_error"
+                return True, "deferred_busy", (att_tok or reason_tok or gate_reason_tok or "transport_error")
         return False, "", ""
 
     @staticmethod
@@ -811,8 +833,27 @@ class PilotSessionKeeper:
 
         if not logged_in or sess.keepalive_status.startswith("deferred_"):
             last = sess.last_keepalive_at or sess.checked_at
-            log.warning("keepalive %s via=%s outcome=%s gap_sec=%s", bookmaker, via,
-                        "needs_attention" if needs_att else raw_status, int(now - last) if last else "unknown")
+            log_reason = sanitize_pilot_text(
+                str(
+                    (gate if gate_blocked else None)
+                    or raw.get("attention_reason")
+                    or raw.get("gate_reason")
+                    or raw.get("reason")
+                    or raw_status
+                    or "unknown"
+                )
+            )[:80]
+            raw_http = raw.get("http_status")
+            log_http = raw_http if isinstance(raw_http, int) and not isinstance(raw_http, bool) else "none"
+            log.warning(
+                "keepalive %s via=%s outcome=%s reason=%s http_status=%s gap_sec=%s",
+                bookmaker,
+                via,
+                "needs_attention" if needs_att else raw_status,
+                log_reason,
+                log_http,
+                int(now - last) if last else "unknown",
+            )
 
         if logged_in:
             if bookmaker not in PILOT_BOOKMAKERS_SET:

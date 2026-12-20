@@ -1471,5 +1471,101 @@ class TestOfflineChromiumSessionResilienceE2E(unittest.TestCase):
         self.assertEqual(self.state.submit_count, 1)
 
 
+class TestR32TransientDefersAndFailClosed(unittest.TestCase):
+    """R32 P0-2: transient 5xx/neterror/broken-CDP defer without false logout; permanent gates still fail closed."""
+
+    def test_synottip_and_monacobet_transient_defers_preserve_logged_in(self) -> None:
+        now = 1765950000.0
+        transient_payloads = (
+            ("http_502_with_flag", {"status": "needs_attention", "logged_in": False, "healthy": False, "needs_attention": True, "attention_reason": "http_502", "gate": "none", "gate_reason": "http_502", "http_status": 502, "transient": True}),
+            ("http_503_no_flag", {"status": "needs_attention", "logged_in": False, "healthy": False, "needs_attention": True, "attention_reason": "http_503", "gate": "none", "gate_reason": "http_503", "http_status": 503}),
+            ("http_504_gate_reason_only", {"status": "needs_attention", "logged_in": False, "healthy": False, "needs_attention": True, "attention_reason": "needs_attention", "gate": "none", "gate_reason": "http_504", "http_status": 504}),
+            ("neterror_main_doc", {"status": "needs_attention", "logged_in": False, "healthy": False, "needs_attention": True, "attention_reason": "main_document_load_failed", "gate": "none", "gate_reason": "browser_error_page_dom:neterror", "transient": True}),
+            ("transport_error", {"status": "needs_attention", "logged_in": False, "healthy": False, "needs_attention": True, "attention_reason": "transport_error", "gate": "none", "gate_reason": "transport_error", "transient": True}),
+            ("cdp_transport_broken", {"status": "needs_attention", "logged_in": False, "healthy": False, "needs_attention": True, "attention_reason": "cdp_transport_broken", "gate": "none", "gate_reason": "cdp_transport_broken", "transient": True}),
+            ("nav_error_transient_true", {"status": "needs_attention", "logged_in": False, "healthy": False, "needs_attention": True, "attention_reason": "navigation_error", "gate": "none", "gate_reason": "navigation_error", "transient": True}),
+        )
+        for bk in ("Synottip", "MonacoBetSK"):
+            for label, payload in transient_payloads:
+                with self.subTest(bookmaker=bk, case=label), PilotStore(":memory:", clock=lambda: now) as store:
+                    store.update_session_state(
+                        bk,
+                        {"status": "logged_in", "logged_in": True, "last_checked_at": now - 1300.0, "balance_minor": 3450},
+                        now_ts=now - 1300.0,
+                    )
+                    bridge = _FakeSessionBridge()
+                    bridge.check = lambda b, _p=payload: {"ok": True, "bookmaker": b, **_p}
+                    tg = _MockTelegramCapture()
+                    keeper = PilotSessionKeeper(store, bridge, telegram_notifier=PilotTelegramNotifier(sender=tg))
+                    out = keeper.run_cycle(now_ts=now, bookmakers=(bk,))[bk]
+                    self.assertEqual(out["outcome"], "deferred_busy", (bk, label, out))
+                    sess = store.get_session(bk)
+                    self.assertTrue(sess.logged_in, (bk, label))
+                    self.assertFalse(sess.manual_vnc_required, (bk, label))
+                    self.assertEqual(sess.balance_minor, 3450, (bk, label))
+                    self.assertEqual(sess.keepalive_status, "deferred_busy", (bk, label))
+                    self.assertEqual(tg.sent, [], (bk, label))
+                    self.assertFalse(store.get_config().halted)
+
+    def test_is_deferred_permanent_gates_4xx_nav_no_flag_and_guest_fail_closed(self) -> None:
+        fail_closed_cases = (
+            ("http_401", {"status": "needs_attention", "gate": "http_401_unauthorized", "attention_reason": "http_401", "http_status": 401}),
+            ("http_403", {"status": "needs_attention", "gate": "http_403_forbidden", "attention_reason": "http_403", "http_status": 403}),
+            ("http_407", {"status": "needs_attention", "gate": "http_407_proxy_auth", "attention_reason": "http_407", "http_status": 407}),
+            ("http_429", {"status": "needs_attention", "gate": "http_429_rate_limit", "attention_reason": "http_429", "http_status": 429}),
+            ("http_401_spoofed_transient", {"status": "needs_attention", "gate": "none", "attention_reason": "http_401", "http_status": 401, "transient": True}),
+            ("http_403_spoofed_transient", {"status": "needs_attention", "gate": "http_403_forbidden", "attention_reason": "transport_error", "http_status": 403, "transient": True}),
+            ("http_404_unexpected_html", {"status": "needs_attention", "gate": "unexpected_html", "gate_reason": "http_404", "attention_reason": "http_404", "http_status": 404}),
+            ("http_404_spoofed_transient", {"status": "needs_attention", "gate": "none", "attention_reason": "main_document_load_failed", "http_status": 404, "transient": True}),
+            ("captcha", {"status": "needs_attention", "gate": "captcha", "attention_reason": "captcha", "transient": True}),
+            ("2fa", {"status": "needs_attention", "gate": "2fa", "attention_reason": "2fa", "transient": True}),
+            ("challenge_2fa", {"status": "needs_attention", "gate": "challenge_2fa", "attention_reason": "challenge_2fa", "transient": True}),
+            ("cloudflare_waf", {"status": "needs_attention", "gate": "cloudflare_waf", "attention_reason": "cloudflare_waf", "transient": True}),
+            ("geo_block", {"status": "needs_attention", "gate": "geo_block", "attention_reason": "geo_block", "transient": True}),
+            ("maintenance", {"status": "needs_attention", "gate": "maintenance", "attention_reason": "maintenance", "transient": True}),
+            ("unexpected_origin", {"status": "needs_attention", "gate": "none", "attention_reason": "unexpected_origin", "transient": True}),
+            ("nav_error_no_transient", {"status": "needs_attention", "gate": "none", "attention_reason": "navigation_error", "transient": False}),
+            ("guest_detected", {"status": "logged_out", "logged_in": False, "guest_detected": True, "attention_reason": "http_503", "transient": True}),
+            ("logged_out_spoofed_transient", {"status": "logged_out", "logged_in": False, "guest_detected": False, "transient": True}),
+            ("probe_failed_403_transient", {"status": "needs_attention", "attention_reason": "probe_failed", "detail": "HTTP 403 denied", "transient": True}),
+        )
+        for label, payload in fail_closed_cases:
+            with self.subTest(case=label):
+                self.assertEqual(PilotSessionKeeper._is_deferred(payload), (False, "", ""), label)
+
+        # Also prove a previously logged-in Synottip session logs redacted reason + http_status on real 403.
+        now = 1765950100.0
+        with PilotStore(":memory:", clock=lambda: now) as store:
+            store.update_session_state(
+                "Synottip",
+                {"status": "logged_in", "logged_in": True, "last_checked_at": now - 1300.0, "balance_minor": 9999},
+                now_ts=now - 1300.0,
+            )
+            bridge = _FakeSessionBridge()
+            bridge.check = lambda b: {
+                "ok": True,
+                "bookmaker": b,
+                "status": "needs_attention",
+                "logged_in": False,
+                "healthy": False,
+                "needs_attention": True,
+                "gate_kind": "http_403_forbidden",
+                "gate_blocked": True,
+                "attention_reason": "http_403",
+                "http_status": 403,
+                "balance_minor": 9999,
+            }
+            keeper = PilotSessionKeeper(store, bridge, telegram_notifier=PilotTelegramNotifier(sender=_MockTelegramCapture()))
+            with self.assertLogs("surebet.execution.pilot_session_keeper", level="WARNING") as logs:
+                out = keeper.run_cycle(now_ts=now, bookmakers=("Synottip",))["Synottip"]
+            self.assertEqual(out["outcome"], "manual_vnc_required")
+            self.assertTrue(store.get_session("Synottip").manual_vnc_required)
+            joined = "\n".join(logs.output)
+            self.assertIn("reason=http_403_forbidden", joined)
+            self.assertIn("http_status=403", joined)
+            self.assertIn("gap_sec=1300", joined)
+            self.assertNotIn("9999", joined)
+
+
 if __name__ == "__main__":
     unittest.main()

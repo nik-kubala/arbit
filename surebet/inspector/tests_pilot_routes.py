@@ -3238,6 +3238,7 @@ class PilotRoutesTest(unittest.TestCase):
                 store.update_config({"mode": "dry_run"}, now_ts=t_day)
                 bridge_calls: list[tuple[str, str]] = []
                 td_resp: list[dict] = [{}]
+                td_reasons: list[tuple[str | None, str]] = []
 
                 class _Bridge:
                     def login_start(self, bk: str) -> dict:
@@ -3261,7 +3262,8 @@ class PilotRoutesTest(unittest.TestCase):
                         return {"ok": True, "exec_broker_live_allowed": False, "warm_pool": {"state": "ready", "desired_warm": True}}
 
                     def warm_teardown(self, *, bookmaker=None, reason: str = "", holdoff_sec=None, timeout_sec=None) -> dict:
-                        del bookmaker, reason, holdoff_sec, timeout_sec
+                        del holdoff_sec, timeout_sec
+                        td_reasons.append((bookmaker, reason))
                         return dict(td_resp[0])
 
                 routes = RouteRegistry()
@@ -3382,6 +3384,56 @@ class PilotRoutesTest(unittest.TestCase):
                         self.assertEqual(bridge_calls, [("login_start", "FortunaSK")])
                         st_stop, _, raw_stop = _call(port, "POST", "/api/pilot/session/FortunaSK/login-stop", body={}, headers=POST_CREDS)
                         self.assertEqual(st_stop, 200, (torn_list, raw_stop))
+
+                    # R32 P0-1: vnc_login_start:Synottip succeeds on 1st try with Tier-2/3 slots all "off"
+                    # and STILL fails closed with 503 if any torn-down slot is missing or not "off".
+                    tier23_torn = ["FortunaSK", "NikeSK", "Tipos", "Synottip", "MonacoBetSK", "TipsportSK"]
+                    td_reasons.clear()
+                    bridge_calls.clear()
+                    td_resp[0] = {
+                        "ok": True,
+                        "torn_down": tier23_torn,
+                        "warm_pool": {
+                            "state": "off",
+                            "desired_warm": False,
+                            "browsers": {bk: {"state": "off"} for bk in tier23_torn},
+                        },
+                    }
+                    st, _, raw = _call(port, "POST", "/api/pilot/session/Synottip/login-start", body={}, headers=POST_CREDS)
+                    self.assertEqual(st, 200, raw)
+                    self.assertEqual(td_reasons, [(None, "vnc_login_start:Synottip")])
+                    self.assertEqual(bridge_calls, [("login_start", "Synottip")])
+                    st_stop, _, raw_stop = _call(port, "POST", "/api/pilot/session/Synottip/login-stop", body={}, headers=POST_CREDS)
+                    self.assertEqual(st_stop, 200, raw_stop)
+
+                    for label, bad_browsers in (
+                        ("missing_synottip", {bk: {"state": "off"} for bk in tier23_torn if bk != "Synottip"}),
+                        ("missing_monacobet", {bk: {"state": "off"} for bk in tier23_torn if bk != "MonacoBetSK"}),
+                        (
+                            "tipsport_error",
+                            {bk: {"state": "error" if bk == "TipsportSK" else "off"} for bk in tier23_torn},
+                        ),
+                        (
+                            "synottip_ready",
+                            {bk: {"state": "ready" if bk == "Synottip" else "off"} for bk in tier23_torn},
+                        ),
+                    ):
+                        bridge_calls.clear()
+                        td_reasons.clear()
+                        td_resp[0] = {
+                            "ok": True,
+                            "torn_down": tier23_torn,
+                            "warm_pool": {
+                                "state": "off",
+                                "desired_warm": False,
+                                "browsers": bad_browsers,
+                            },
+                        }
+                        st, _, raw = _call(port, "POST", "/api/pilot/session/Synottip/login-start", body={}, headers=POST_CREDS)
+                        self.assertEqual(st, 503, (label, raw))
+                        self.assertEqual(json.loads(raw)["error"], "warm_teardown_failed", label)
+                        self.assertEqual(td_reasons, [(None, "vnc_login_start:Synottip")], label)
+                        self.assertEqual(bridge_calls, [], label)
             finally:
                 store.close()
 
