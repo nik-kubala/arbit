@@ -2812,7 +2812,7 @@ def cohort_compatible(event: Event, evidence, candidates, *, spelling: bool = Tr
             outside.update(_identity.trusted_anchors(native, evidence))
             continue
         if sig.instance != first.instance:
-            if fx:
+            if fx or (spelling and not proof.anchor_bridge):
                 other_inst.append((native, sig))
             else:
                 outside.update(sig.anchors)
@@ -2909,6 +2909,55 @@ def cohort_compatible(event: Event, evidence, candidates, *, spelling: bool = Tr
                 absent_books = {m.partition(":")[0].lower() for m in (active_approved - item_ids)}
                 if not _fx_is_rotated_legacy_eviction_allowed(evicted_items, outsider_id_set, absent_books):
                     return False
+    elif not proof.anchor_bridge and other_inst:
+        anchor_outsiders = [(ev, s) for ev, s in other_inst if s.anchors & refs]
+        if anchor_outsiders:
+            if not spelling:
+                return False
+            for ref in sorted(refs):
+                u_peers = [(ev, s) for ev, s in other_inst if ref in s.anchors]
+                if not u_peers:
+                    continue
+                i_by_id: dict[str, tuple[Event, _identity.FixtureEvidence]] = {}
+                for ev, s in items:
+                    if ref in s.anchors:
+                        i_by_id[ev.id] = (ev, s)
+                seen_mirror_ids: set[str] = set()
+                for ev, s in mirrors:
+                    if ref in s.anchors:
+                        if ev.id in seen_mirror_ids:
+                            return False
+                        seen_mirror_ids.add(ev.id)
+                        i_by_id[ev.id] = (ev, s)
+                if not i_by_id:
+                    return False
+                all_peers = list(i_by_id.values()) + u_peers
+                mids = [ev.id for ev, _ in all_peers]
+                if len(set(mids)) != len(mids):
+                    return False
+                if _denied_members(sorted(mids), evidence.denied):
+                    return False
+                if not _spelling_only([s for _, s in all_peers]):
+                    return False
+                for u_ev, u_s in all_peers:
+                    unmapped_parts = [
+                        raw_side
+                        for raw_side, (side_key, _cls) in zip((u_ev.home, u_ev.away), u_s.sides)
+                        if side_key[0] != "mapped"
+                    ]
+                    if not unmapped_parts:
+                        continue
+                    utext = " ".join(_identity.exact_name(part) for part in unmapped_parts)
+                    uw = set(re.findall(r"[^\W_]{3,}", utext)) or set(re.findall(r"[^\W_]+", utext))
+                    if not uw:
+                        return False
+                    for p_ev, _ in all_peers:
+                        if p_ev.id == u_ev.id:
+                            continue
+                        ptext = _identity.exact_name(p_ev.home) + " " + _identity.exact_name(p_ev.away)
+                        pw = set(re.findall(r"[^\W_]{3,}", ptext)) or set(re.findall(r"[^\W_]+", ptext))
+                        if not pw or not (uw & pw):
+                            return False
     return bool(not refs.intersection(outside) and observed == proof.native.keys()
                 and _identity_claims_compatible(items + mirrors) and _cohort_evidence(items)
                 and not _denied_members(sorted(ev.id for ev, _ in items), evidence.denied))
