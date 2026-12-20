@@ -2726,3 +2726,130 @@ describe("R25: Seven Slovak operator session cards (pair-only execution)", () =>
     }
   });
 });
+
+describe("R31c: Uncapped DRY-RUN metric & multi-book warm pool display", () => {
+  it("parses todayDryRunCount safely and defaults invalid/boolean values to 0", () => {
+    assert.equal(normalizePilotStatus(makeStatusPayload()).todayDryRunCount, 0);
+    assert.equal(normalizePilotStatus({ ...makeStatusPayload(), today_dry_run_count: 7 }).todayDryRunCount, 7);
+    assert.equal(normalizePilotStatus({ ...makeStatusPayload(), today_dry_run_count: 4.9 }).todayDryRunCount, 4);
+    assert.equal(normalizePilotStatus({ ...makeStatusPayload(), today_dry_run_count: true }).todayDryRunCount, 0);
+    assert.equal(normalizePilotStatus({ ...makeStatusPayload(), today_dry_run_count: -2 }).todayDryRunCount, 0);
+    assert.equal(normalizePilotStatus({ ...makeStatusPayload(), today_dry_run_count: "bad" }).todayDryRunCount, 0);
+  });
+
+  it("renders uncapped DRY-RUN daily counter and keeps X / 3 cap in LIVE, OFF, and HALTED", withDomAndBlobMocks(async (dom) => {
+    const renderMode = async (payload) => {
+      const root = dom.document.createElement("section");
+      const pilot = createPilotController({
+        getAuthKey: () => VALID_KEY,
+        fetchFn: async (url) => {
+          if (url === "/api/pilot/status") return jsonResponse(200, payload);
+          return jsonResponse(404, { error: "not_found" });
+        },
+        onChange: () => {
+          const sec = pilot.renderSection();
+          if (sec) { root.childNodes = []; root.appendChild(sec); }
+        },
+      });
+      await pilot.load({ includeAudits: false });
+      const dailyPill = root.find((e) => e.attrs["data-pilot-metric"] === "daily");
+      const warmPill = root.find((e) => e.attrs["data-pilot-metric"] === "warm-pool");
+      pilot.wipe();
+      return { dailyPill, warmPill };
+    };
+
+    const dry = await renderMode({
+      ...makeStatusPayload({
+        mode: "dry_run",
+        dry_run: true,
+        live_enabled: false,
+        today_count: 3,
+        daily_limit: 3,
+        warm_pool: {
+          desired_warm: true,
+          reason: "mode_dry_run",
+          state: "ready",
+          browsers: {
+            FortunaSK: { state: "ready", browser_mode: "warm", rss_mib: 300 },
+            NikeSK: { state: "ready", browser_mode: "warm", rss_mib: 310 },
+            Synottip: { state: "ready", browser_mode: "warm", rss_mib: 250 },
+            MonacoBetSK: { state: "ready", browser_mode: "warm", rss_mib: 240 },
+          },
+        },
+      }),
+      today_dry_run_count: 7,
+    });
+    assert.equal(dry.dailyPill.textContent, "Dnes: 7 (bez limitu v DRY-RUN)");
+    assert.doesNotMatch(dry.dailyPill.className || "", /\bis-limit\b/);
+    assert.equal(dry.warmPill.attrs["data-warm-scope"], "pair-only");
+    assert.match(dry.warmPill.textContent, /Predhriate \(Fortuna \+ Niké \+ Synottip \+ MonacoBet\)/);
+    assert.doesNotMatch(dry.warmPill.attrs.title || "", /Warm a live len/);
+    assert.match(dry.warmPill.attrs.title || "", /Live len FortunaSK × NikeSK/);
+
+    const live = await renderMode({
+      ...makeStatusPayload({
+        mode: "live",
+        live_enabled: true,
+        dry_run: false,
+        today_count: 3,
+        daily_limit: 3,
+        fortuna: { logged_in: true, status: "logged_in" },
+        nike: { logged_in: true, status: "logged_in" },
+      }),
+      today_dry_run_count: 9,
+    });
+    assert.equal(live.dailyPill.textContent, "Dnes: 3 / 3 arbitráží");
+    assert.match(live.dailyPill.className || "", /\bis-limit\b/);
+
+    const off = await renderMode({
+      ...makeStatusPayload({ mode: "off", live_enabled: false, dry_run: false, today_count: 2, daily_limit: 3 }),
+      today_dry_run_count: 9,
+    });
+    assert.equal(off.dailyPill.textContent, "Dnes: 2 / 3 arbitráží");
+
+    const halted = await renderMode({
+      ...makeStatusPayload({ mode: "halted", halted: true, today_count: 1, daily_limit: 3 }),
+      today_dry_run_count: 9,
+    });
+    assert.equal(halted.dailyPill.textContent, "Dnes: 1 / 3 arbitráží");
+  }));
+
+  it("keeps normalizeWarmPoolStatus backward-compatible and supports all 7 SESSION_BOOKS", () => {
+    const pairOnly = normalizeWarmPoolStatus({
+      desired_warm: true,
+      state: "ready",
+      browsers: {
+        FortunaSK: { state: "ready", browser_mode: "warm", rss_mib: 300 },
+        NikeSK: { state: "ready", browser_mode: "warm", rss_mib: 320 },
+      },
+    });
+    assert.deepEqual(Object.keys(pairOnly.browsers), ["FortunaSK", "NikeSK"]);
+    assert.equal(deriveWarmPoolDisplay(pairOnly).fullText, "Prehliadače: Predhriate (Fortuna + Niké)");
+
+    const multi = normalizeWarmPoolStatus({
+      desired_warm: true,
+      state: "degraded",
+      browsers: {
+        FortunaSK: { state: "ready", browser_mode: "warm", rss_mib: 300 },
+        NikeSK: { state: "ready", browser_mode: "warm", rss_mib: 300 },
+        Tipos: { state: "ready", browser_mode: "warm", rss_mib: 200 },
+        TipsportSK: { state: "busy", browser_mode: "warm", rss_mib: 210 },
+        Synottip: { state: "error", browser_mode: "off", last_error: "timeout" },
+        Stake: "not-an-object",
+        MonacoBetSK: { state: "ready", browser_mode: "warm", rss_mib: 220 },
+        UnknownBook: { state: "ready", browser_mode: "warm", rss_mib: 999 },
+      },
+    });
+    assert.deepEqual(
+      Object.keys(multi.browsers),
+      ["FortunaSK", "NikeSK", "Tipos", "TipsportSK", "Synottip", "MonacoBetSK"],
+    );
+    assert.equal(multi.totalRssMib, 1230);
+    const disp = deriveWarmPoolDisplay(multi);
+    assert.equal(disp.tone, "warn");
+    assert.match(disp.tooltip, /Tipos: pripravený/);
+    assert.match(disp.tooltip, /TipsportSK: pracuje/);
+    assert.match(disp.tooltip, /Synottip: chyba/);
+    assert.match(disp.tooltip, /MonacoBetSK: pripravený/);
+  });
+});

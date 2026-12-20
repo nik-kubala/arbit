@@ -631,12 +631,31 @@ class TestPilotBroker(unittest.TestCase):
                     self.assertIn("Slice=surebet-phase-b.slice", argv)
                     self.assertIn("BindsTo=surebet-server-collection-guard.service", argv)
                     self.assertIn("User=surebet-exec", argv)
+                    self.assertIn("MemoryHigh=1792M", argv)
                     self.assertIn("MemoryMax=2G", argv)
                     self.assertIn("MemorySwapMax=0", argv)
+                    self.assertIn("CPUWeight=10", argv)
+                    self.assertIn("IOWeight=10", argv)
                     self.assertIn("Nice=10", argv)
+                    self.assertIn("TasksMax=512", argv)
+                    self.assertNotIn("TasksMax=256", argv)
                     self.assertIn("PHASE_B_LIVE_EXECUTION=0", argv)
                     self.assertNotIn("CPUQuota=", joined)
                     self.assertIn(act, argv)
+                calls.clear()
+                out_chk = h_sd.handle({"action": "check", "bookmaker": "TipsportSK", "mode": "probe"})
+                self.assertEqual(out_chk["http_status"], 200)
+                self.assertEqual(len(calls), 1)
+                chk_argv = calls[0]
+                self.assertIn("MemoryHigh=1792M", chk_argv)
+                self.assertIn("MemoryMax=2G", chk_argv)
+                self.assertIn("MemorySwapMax=0", chk_argv)
+                self.assertIn("CPUWeight=10", chk_argv)
+                self.assertIn("IOWeight=10", chk_argv)
+                self.assertIn("Nice=10", chk_argv)
+                self.assertIn("TasksMax=512", chk_argv)
+                self.assertNotIn("TasksMax=256", chk_argv)
+                self.assertNotIn("CPUQuota=", " ".join(chk_argv))
             finally:
                 BROKER.shutil.which = orig_which
 
@@ -1068,7 +1087,7 @@ class TestPilotBroker(unittest.TestCase):
 
 
     def test_seven_canonical_books_cli_mapping_no_warm_and_fail_closed(self) -> None:
-        """7 canonical books x 4 manual actions map to vnc-login-profile; extras never touch warm; pair keeps warm; bad input fails closed."""
+        """7 canonical books x manual actions map to vnc-login-profile; all 7 request warm_teardown before profile-touching ops; bad input fails closed."""
         books = ("FortunaSK", "NikeSK", "Tipos", "TipsportSK", "Synottip", "Stake", "MonacoBetSK")
         self.assertEqual(BROKER.CANONICAL_SESSION_BOOKMAKERS, books)
         self.assertEqual(BROKER.ALLOWED_BOOKMAKERS, frozenset(books))
@@ -1140,17 +1159,14 @@ class TestPilotBroker(unittest.TestCase):
                             self.assertEqual(argv[-1], "--json", (act, bk, argv))
                         else:
                             self.assertEqual(argv[5:], ["--json"], (act, bk, argv))
-                        # Pair keeps warm handoff; the other 5 never touch the exec socket.
-                        if bk in ("FortunaSK", "NikeSK"):
-                            rpcs = [ev[1] for ev in events if ev[0] == "exec_rpc"]
-                            if act in ("login-start", "logout", "check"):
-                                self.assertEqual(len(rpcs), 1, (act, bk, events))
-                            else:  # login-stop never tears down
-                                self.assertEqual(rpcs, [], (act, bk, events))
-                        else:
-                            self.assertEqual(
-                                [ev[1] for ev in events if ev[0] == "exec_rpc"], [], (act, bk, events)
-                            )
+                        # All 7 canonical bookmakers coordinate warm_teardown before touching their profile.
+                        rpcs = [ev[1] for ev in events if ev[0] == "exec_rpc"]
+                        if act in ("login-start", "logout", "check"):
+                            self.assertEqual(len(rpcs), 1, (act, bk, events))
+                            self.assertEqual(rpcs[0].get("op"), "warm_teardown", (act, bk, rpcs))
+                            self.assertEqual(rpcs[0].get("bookmaker"), bk, (act, bk, rpcs))
+                        else:  # login-stop and login-status never tear down
+                            self.assertEqual(rpcs, [], (act, bk, events))
                 # keepalive/relogin: pair only, never widened.
                 for act in ("keepalive", "relogin"):
                     events.clear()
@@ -1225,6 +1241,117 @@ class TestPilotBroker(unittest.TestCase):
                 resp = h_crash.handle({"action": "check", "bookmaker": "Synottip"})
                 self.assertEqual(resp["http_status"], 503, resp)
                 self.assertEqual(resp["error"], "vnc_helper_error", resp)
+
+    def test_r31c_fork_exhaustion_deferral_and_non_masking(self) -> None:
+        """R31c: fork/thread exhaustion defers keepalive/relogin and marks check transient without masking guests or permanent gates."""
+        with tempfile.TemporaryDirectory(prefix="pilot_broker_r31c_") as td:
+            td_p = Path(td)
+            fake_vnc = td_p / "vnc-login-profile"
+            fake_vnc.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            os.chmod(str(fake_vnc), 0o700)
+            fake_relogin = td_p / "phaseb-session-relogin"
+            fake_relogin.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            os.chmod(str(fake_relogin), 0o700)
+            psi_ok = td_p / "psi_ok"
+            mem_ok = td_p / "mem_ok"
+            psi_ok.write_text("some avg10=3.10 avg60=3.00 avg300=2.50 total=1\n", encoding="utf-8")
+            mem_ok.write_text("MemAvailable:   16777216 kB\n", encoding="utf-8")
+
+            def _make_handler(run_fn):
+                return BROKER.SessionBrokerHandler(
+                    fake_vnc,
+                    relogin_helper_path=fake_relogin,
+                    run_fn=run_fn,
+                    use_systemd_run_for_probe=False,
+                    cpu_psi_path=str(psi_ok),
+                    meminfo_path=str(mem_ok),
+                    exec_broker_socket="",
+                )
+
+            tokens = (
+                "can't start new thread",
+                "Resource temporarily unavailable",
+                "fork rejected",
+                "pthread_create failed",
+                "fork_limit_busy",
+                "broker_thread_exhausted",
+            )
+            for idx, tok in enumerate(tokens):
+                # keepalive & relogin with token in stderr and no JSON stdout -> deferred_busy, no raw stderr leak
+                secret_stderr = f"{tok} Bearer supersecret123 cookie=sid999"
+                h_ka = _make_handler(lambda cmd, _s=secret_stderr, **_kw: subprocess.CompletedProcess(cmd, 1, stdout="", stderr=_s))
+                for act in ("keepalive", "relogin"):
+                    resp = h_ka.handle({"action": act, "bookmaker": "FortunaSK"})
+                    self.assertEqual(resp["http_status"], 200, (tok, act, resp))
+                    self.assertTrue(resp["ok"], (tok, act, resp))
+                    self.assertTrue(resp["deferred"], (tok, act, resp))
+                    self.assertEqual(resp["defer_reason"], "fork_limit_busy", (tok, act, resp))
+                    self.assertEqual(resp["keepalive_status"], "deferred_busy", (tok, act, resp))
+                    self.assertNotIn("supersecret123", resp["detail"])
+                    self.assertNotIn("sid999", resp["detail"])
+
+                # check with parsed JSON -> sanitized + transient=True + defer_reason=fork_limit_busy
+                h_chk_parsed = _make_handler(
+                    lambda cmd, _t=tok, **_kw: subprocess.CompletedProcess(
+                        cmd,
+                        1,
+                        stdout=json.dumps(
+                            {
+                                "ok": False,
+                                "bookmaker": "TipsportSK",
+                                "status": "needs_attention",
+                                "logged_in": False,
+                                "error": "probe_failed",
+                                "detail": f"{_t} token=abc123",
+                            }
+                        ),
+                        stderr="",
+                    )
+                )
+                resp_cp = h_chk_parsed.handle({"action": "check", "bookmaker": "TipsportSK", "mode": "probe"})
+                self.assertEqual(resp_cp["http_status"], 200, (tok, resp_cp))
+                self.assertTrue(resp_cp["transient"], (tok, resp_cp))
+                self.assertEqual(resp_cp["defer_reason"], "fork_limit_busy", (tok, resp_cp))
+                self.assertNotIn("abc123", resp_cp["detail"])
+
+                # check with no parsed JSON -> 503 probe_failed transient=True defer_reason=fork_limit_busy
+                h_chk_raw = _make_handler(
+                    lambda cmd, _s=secret_stderr, _i=idx, **_kw: subprocess.CompletedProcess(
+                        cmd, 1, stdout=_s if _i % 2 == 0 else "", stderr="" if _i % 2 == 0 else _s
+                    )
+                )
+                resp_cr = h_chk_raw.handle({"action": "check", "bookmaker": "MonacoBetSK", "mode": "probe"})
+                self.assertEqual(resp_cr["http_status"], 503, (tok, resp_cr))
+                self.assertFalse(resp_cr["ok"], (tok, resp_cr))
+                self.assertEqual(resp_cr["error"], "probe_failed", (tok, resp_cr))
+                self.assertTrue(resp_cr["transient"], (tok, resp_cr))
+                self.assertEqual(resp_cr["defer_reason"], "fork_limit_busy", (tok, resp_cr))
+                self.assertNotIn("supersecret123", resp_cr["detail"])
+                self.assertNotIn("sid999", resp_cr["detail"])
+
+            # Never mask guest_detected=True or permanent HTTP/WAF/CAPTCHA/2FA gates
+            permanent_cases = [
+                {"ok": False, "guest_detected": True, "detail": "can't start new thread"},
+                {"ok": False, "gate_kind": "http_401_unauthorized", "detail": "can't start new thread"},
+                {"ok": False, "gate_kind": "http_403_forbidden", "detail": "fork rejected"},
+                {"ok": False, "gate_kind": "http_407_proxy_auth", "detail": "pthread_create"},
+                {"ok": False, "gate_kind": "http_429_rate_limit", "detail": "fork_limit_busy"},
+                {"ok": False, "gate_kind": "captcha", "detail": "broker_thread_exhausted"},
+                {"ok": False, "gate_kind": "challenge_2fa", "detail": "resource temporarily unavailable"},
+                {"ok": False, "gate_kind": "cloudflare_waf", "detail": "can't start new thread"},
+            ]
+            for payload in permanent_cases:
+                h_perm = _make_handler(
+                    lambda cmd, _p=payload, **_kw: subprocess.CompletedProcess(
+                        cmd, 1, stdout=json.dumps(_p), stderr="can't start new thread"
+                    )
+                )
+                r_chk = h_perm.handle({"action": "check", "bookmaker": "TipsportSK", "mode": "probe"})
+                self.assertNotIn("defer_reason", r_chk, (payload, r_chk))
+                self.assertNotIn("transient", r_chk, (payload, r_chk))
+                r_ka = h_perm.handle({"action": "keepalive", "bookmaker": "FortunaSK"})
+                self.assertEqual(r_ka["http_status"], 503, (payload, r_ka))
+                self.assertEqual(r_ka["error"], "vnc_helper_error", (payload, r_ka))
 
     def test_session_handle_strictly_serialized_and_stop_owns_active_login(self) -> None:
         """Serialized handle calls; login-stop forwards only the named bookmaker, never a bare stop."""
@@ -1306,7 +1433,7 @@ class TestExecBrokerR27DryOnlyPairs(unittest.TestCase):
         self.assertEqual(self.exec_mod.WARM_BOOKMAKER_ORDER, ("FortunaSK", "NikeSK", "Tipos"))
         self.assertEqual(self.exec_mod.DEFAULT_PILOT_PAIR, ("FortunaSK", "NikeSK"))
         self.assertEqual(self.exec_mod.ALLOWED_BOOKMAKERS, frozenset(("FortunaSK", "NikeSK")))
-        self.assertEqual(self.exec_mod.WARM_SLOT3_MIN_MEM_GIB, 12.0)
+        self.assertEqual(self.exec_mod.WARM_SLOT3_MIN_MEM_GIB, 10.2)
         with tempfile.TemporaryDirectory() as td:
             mgr = self.exec_mod._WarmBrowserPoolManager(
                 profiles_dir=Path(td) / "profiles",

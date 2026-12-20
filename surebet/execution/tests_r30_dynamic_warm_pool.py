@@ -316,9 +316,10 @@ class TestR30DynamicWarmPool(unittest.TestCase):
     def test_constants_and_shell_urls_preserve_r29_compat(self) -> None:
         self.assertEqual(self.mod.WARM_BOOKMAKER_ORDER, ("FortunaSK", "NikeSK", "Tipos"))
         self.assertEqual(self.mod.WARM_ALL_BOOKMAKER_ORDER, ALL_7)
-        self.assertEqual(self.mod.WARM_ADMIT_MIN_MEM_GIB, 12.0)
-        self.assertEqual(self.mod.WARM_SLOT3_MIN_MEM_GIB, 12.0)
-        self.assertEqual(self.mod.WARM_SHED_MIN_MEM_GIB, 11.4)
+        self.assertEqual(self.mod.WARM_ADMIT_MIN_MEM_GIB, 10.2)
+        self.assertEqual(self.mod.WARM_SLOT3_MIN_MEM_GIB, 10.2)
+        self.assertEqual(self.mod.WARM_SHED_MIN_MEM_GIB, 9.5)
+        self.assertEqual(self.mod.HARD_MIN_MEM_GIB, 9)
         self.assertEqual(set(self.mod.WARM_SHELL_URLS.keys()), {"FortunaSK", "NikeSK", "Tipos"})
         self.assertEqual(self.mod.WARM_ALL_SHELL_URLS, _SHELLS)
 
@@ -359,10 +360,10 @@ class TestR30DynamicWarmPool(unittest.TestCase):
                 self.assertEqual(close_log, ["MonacoBetSK", "Synottip"])
                 self.assertEqual(set(res2["warm_pool"]["browsers"].keys()), {"FortunaSK", "NikeSK", "Tipos"})
 
-                # 3) Below 12.0 GiB skips all non-primary admissions cleanly while keeping FortunaSK/NikeSK ready.
+                # 3) Below 10.2 GiB skips all non-primary admissions cleanly while keeping FortunaSK/NikeSK ready.
                 pool.warm_sync(False, reason="reset", blocking=True)
                 launch_log.clear()
-                self._set_mem(mem_p, 11.8)
+                self._set_mem(mem_p, 10.0)
                 res3 = handler.handle({
                     "op": "warm_sync",
                     "desired_warm": True,
@@ -391,7 +392,7 @@ class TestR30DynamicWarmPool(unittest.TestCase):
 
             def _on_launch(bk: str) -> None:
                 if bk == "Tipos" and mem_ref:
-                    self._set_mem(mem_ref[0], 11.7)
+                    self._set_mem(mem_ref[0], 10.0)
 
             pool, handler, mem_p, _ads, _drvs, _alive, launch_log, _close_log = self._make_env(
                 root, mem_gib=16.0, on_launch=_on_launch
@@ -437,9 +438,9 @@ class TestR30DynamicWarmPool(unittest.TestCase):
 
             def _on_close(bk: str) -> None:
                 closed_order.append(bk)
-                # Closing Stake frees enough RAM to cross back >= 11.4 GiB!
+                # Closing Stake frees enough RAM to cross back >= 9.5 GiB!
                 if bk == "Stake" and mem_ref:
-                    self._set_mem(mem_ref[0], 11.5)
+                    self._set_mem(mem_ref[0], 9.6)
 
             pool, handler, mem_p, _ads, _drvs, _alive, _launch_log, _close_log = self._make_env(
                 root, mem_gib=16.0, on_close=_on_close
@@ -448,13 +449,13 @@ class TestR30DynamicWarmPool(unittest.TestCase):
             try:
                 pool.warm_sync(True, blocking=True, logged_in_bookmakers=list(ALL_7))
 
-                # 1) Hysteresis: 11.5 GiB does NOT shed anything.
-                self._set_mem(mem_p, 11.5)
+                # 1) Hysteresis: 9.6 GiB does NOT shed anything.
+                self._set_mem(mem_p, 9.6)
                 self.assertEqual(pool._maybe_shed_warm_slots(), [])
                 self.assertEqual(len(closed_order), 0)
 
-                # 2) Drop to 11.2 GiB: sheds TipsportSK then Stake, stops once RAM returns to 11.5 GiB.
-                self._set_mem(mem_p, 11.2)
+                # 2) Drop to 9.3 GiB: sheds TipsportSK then Stake, stops once RAM returns to 9.6 GiB.
+                self._set_mem(mem_p, 9.3)
                 st = pool.warm_status()
                 self.assertEqual(closed_order, ["TipsportSK", "Stake"])
                 self.assertEqual(st["state"], "ready")
@@ -466,7 +467,7 @@ class TestR30DynamicWarmPool(unittest.TestCase):
                 # 3) Persistent low RAM with MonacoBetSK busy in _bookmaker_op_in_flight & Synottip busy in active attempt:
                 #    sheds Tipos ONLY; NEVER sheds busy or primary slots!
                 closed_order.clear()
-                self._set_mem(mem_p, 10.9)
+                self._set_mem(mem_p, 9.1)
                 with handler._state_lock:
                     handler._bookmaker_op_in_flight.add("MonacoBetSK")
                     handler._active_attempt_id = "att_shed_guard"
@@ -501,7 +502,7 @@ class TestR30DynamicWarmPool(unittest.TestCase):
                 pool.warm_sync(True, blocking=True, logged_in_bookmakers=list(ALL_7))
                 start = handler.handle({"op": "start_attempt", "attempt_id": "att_r30_shed_prep", "dry_run": True})
                 self.assertTrue(start["ok"], start)
-                self._set_mem(mem_p, 11.1)
+                self._set_mem(mem_p, 9.2)
                 legs = {
                     bk: {
                         "match_url": self.mod.DEFAULT_SESSION_URLS[bk],

@@ -83,6 +83,12 @@ _STARTUP_RECONCILE_ALLOWED_REASONS: frozenset[str] = frozenset(
     }
 )
 _STARTUP_RECONCILE_FORBIDDEN_REASONS: frozenset[str] = _PERMANENT_GATE_KINDS - frozenset({"unexpected_html"})
+_FORK_BUSY_CODES: frozenset[str] = frozenset(
+    {
+        "fork_limit_busy",
+        "broker_thread_exhausted",
+    }
+)
 _PROBE_FAILED_TRANSIENT_TOKENS: tuple[str, ...] = (
     "timed out",
     "timeout",
@@ -96,6 +102,11 @@ _PROBE_FAILED_TRANSIENT_TOKENS: tuple[str, ...] = (
     "network error",
     "temporary failure",
     "http_5",
+    "can't start new thread",
+    "resource temporarily unavailable",
+    "fork rejected",
+    "fork_limit_busy",
+    "broker_thread_exhausted",
 )
 
 
@@ -353,17 +364,42 @@ class PilotSessionKeeper:
 
     @staticmethod
     def _is_deferred(raw: Mapping[str, Any]) -> tuple[bool, str, str]:
+        gate_raw = raw.get("gate")
+        gate_dict = gate_raw if isinstance(gate_raw, Mapping) else {}
+        gate_tok = _strip_gate_prefix(gate_dict.get("kind") if gate_dict else (raw.get("gate_kind") or gate_raw))
+        gate_reason_tok = str(raw.get("gate_reason") or gate_dict.get("reason") or "").strip().lower()
+        att_tok = _strip_gate_prefix(raw.get("attention_reason"))
+        reason_tok = _strip_gate_prefix(raw.get("reason"))
+        defer_reason_tok = str(raw.get("defer_reason") or "").strip().lower()
+        has_perm_or_guest = bool(
+            raw.get("guest_detected")
+            or gate_tok in _PERMANENT_GATE_KINDS
+            or att_tok in _PERMANENT_GATE_KINDS
+            or reason_tok in _PERMANENT_GATE_KINDS
+        )
         if raw.get("deferred") is True:
             defer_reason = str(raw.get("defer_reason") or raw.get("error") or "cpu_psi_high").strip().lower()
+            if defer_reason in _FORK_BUSY_CODES and has_perm_or_guest:
+                return False, "", ""
             ka_st = (
                 "deferred_busy"
-                if defer_reason in ("lock_busy", "single_flight_busy", "bookmaker_operation_busy", "active_browser_lock", "warm_slot_warming", "busy")
+                if defer_reason in (
+                    "lock_busy",
+                    "single_flight_busy",
+                    "bookmaker_operation_busy",
+                    "active_browser_lock",
+                    "warm_slot_warming",
+                    "busy",
+                    *_FORK_BUSY_CODES,
+                )
                 else "deferred_cpu_psi"
             )
             return True, ka_st, defer_reason
         ka_raw = str(raw.get("keepalive_status") or "").strip().lower()
         if ka_raw in ("deferred_cpu_psi", "deferred_busy"):
             defer_reason = str(raw.get("defer_reason") or raw.get("detail") or ka_raw).strip().lower()
+            if defer_reason in _FORK_BUSY_CODES and has_perm_or_guest:
+                return False, "", ""
             return True, ka_raw, defer_reason
         err_raw = str(raw.get("error") or "").strip().lower()
         if err_raw in ("host_headroom_pause", "cpu_psi_high", "cpu_psi_guard", "mem_low", "mem_guard"):
@@ -371,7 +407,7 @@ class PilotSessionKeeper:
         if err_raw in ("session_conflict", "profile_locked", "lock_busy", "single_flight_busy", "bookmaker_operation_busy", "active_browser_lock"):
             return True, "deferred_busy", err_raw
         if (
-            str(raw.get("attention_reason") or "").strip().lower() == "active_browser_lock"
+            att_tok == "active_browser_lock"
             and not raw.get("guest_detected")
             and not raw.get("gate_blocked")
             and raw.get("gate_kind") in (None, "", "none")
@@ -380,20 +416,17 @@ class PilotSessionKeeper:
             return True, "deferred_busy", "active_browser_lock"
         # Retryable transport/load failures (never mask guests or permanent auth/WAF/HTML gates).
         if not raw.get("guest_detected"):
-            gate_raw = raw.get("gate")
-            gate_dict = gate_raw if isinstance(gate_raw, Mapping) else {}
-            gate_tok = _strip_gate_prefix(gate_dict.get("kind") if gate_dict else (raw.get("gate_kind") or gate_raw))
-            gate_reason_tok = str(raw.get("gate_reason") or gate_dict.get("reason") or "").strip().lower()
-            att_tok = _strip_gate_prefix(raw.get("attention_reason"))
-            reason_tok = _strip_gate_prefix(raw.get("reason"))
             is_5xx_legacy = gate_tok == "unexpected_html" and bool(_HTTP_5XX_REASON_RE.match(gate_reason_tok))
             is_load_legacy = gate_tok == "unexpected_html" and gate_reason_tok == "main_document_load_failed"
             if is_5xx_legacy:
                 return True, "deferred_busy", "http_5xx"
             if is_load_legacy:
                 return True, "deferred_busy", "main_document_load_failed"
-            if gate_tok in _PERMANENT_GATE_KINDS or att_tok in _PERMANENT_GATE_KINDS:
+            if gate_tok in _PERMANENT_GATE_KINDS or att_tok in _PERMANENT_GATE_KINDS or reason_tok in _PERMANENT_GATE_KINDS:
                 return False, "", ""
+            for cand in (defer_reason_tok, err_raw, reason_tok, att_tok):
+                if cand in _FORK_BUSY_CODES:
+                    return True, "deferred_busy", cand
             for cand in (gate_tok, att_tok, err_raw, reason_tok):
                 if cand in _TRANSIENT_GATE_KINDS:
                     return True, "deferred_busy", cand
@@ -428,6 +461,7 @@ class PilotSessionKeeper:
             "single_flight_busy",
             "bookmaker_operation_busy",
             "active_browser_lock",
+            *_FORK_BUSY_CODES,
             *_TRANSIENT_GATE_KINDS,
         ):
             return True, "deferred_busy", code or "lock_busy"

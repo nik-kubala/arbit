@@ -403,6 +403,58 @@ def solve_dry_run_rehearsal_stakes(
     return best_tuple
 
 
+def solve_dry_run_diagnostic_floor_stakes(
+    price1: Any,
+    price2: Any,
+    *,
+    max_stake_eur: int = PILOT_HARD_MAX_STAKE_EUR,
+    target_total_eur: int = 5,
+) -> tuple[int, int, int, Decimal] | None:
+    """Find whole-euro diagnostic floor stakes for true implied arbs in DRY-RUN only.
+
+    Used when exact implied ROI > 0 but no whole-euro allocation inside
+    ``max_stake_eur`` yields positive net profit. NEVER called in LIVE mode.
+    Hard-clamped to ``PILOT_HARD_MAX_STAKE_EUR`` with >= 1 EUR per leg.
+    """
+    if isinstance(max_stake_eur, bool) or not isinstance(max_stake_eur, int):
+        raise TypeError("max_stake_eur must be a strict int")
+    if isinstance(target_total_eur, bool) or not isinstance(target_total_eur, int):
+        raise TypeError("target_total_eur must be a strict int")
+    eff_total_eur = min(max_stake_eur, PILOT_HARD_MAX_STAKE_EUR)
+    if eff_total_eur < PILOT_MIN_STAKE_EUR:
+        return None
+    if isinstance(price1, float) or isinstance(price2, float):
+        raise TypeError("Raw float odds are forbidden; pass Decimal, Fraction, int, or str")
+
+    f1 = parse_price_fraction(price1)
+    f2 = parse_price_fraction(price2)
+    if f1 is None or f2 is None or f1 <= 1 or f2 <= 1:
+        return None
+    inv1 = Fraction(1, 1) / f1
+    inv2 = Fraction(1, 1) / f2
+    inv_sum = inv1 + inv2
+    if inv_sum >= Fraction(1, 1):
+        return None
+    implied_dec = implied_roi_pct(f1, f2)
+    if implied_dec is None or implied_dec <= 0:
+        return None
+
+    total_eur = min(max(2, target_total_eur), eff_total_eur)
+    prop_ratio = inv1 / inv_sum
+    best_key: tuple[int, Fraction, int] | None = None
+    best_tuple: tuple[int, int, int, Decimal] | None = None
+    for s1_e in range(1, total_eur):
+        s2_e = total_eur - s1_e
+        w_cents = worst_net_cents(s1_e * 100, f1, s2_e * 100, f2)
+        if w_cents is None:
+            continue
+        key = (w_cents, -abs(Fraction(s1_e, total_eur) - prop_ratio), -s1_e)
+        if best_key is None or key > best_key:
+            best_key = key
+            best_tuple = (s1_e * 100, s2_e * 100, w_cents, implied_dec)
+    return best_tuple
+
+
 # ---------------------------------------------------------------------------
 # Strict Event / Team Identity, Exhaustive 2-Way Partition & Settlement Checks
 # ---------------------------------------------------------------------------
@@ -1180,9 +1232,13 @@ class PilotGate:
         active_hours_allowed: bool | None = None,
         dry_run: bool = False,
         dry_run_telegram_parity: bool = False,
+        dry_run_all_matched: bool = False,
     ) -> PilotGateDecision:
         if dry_run_telegram_parity and not dry_run:
             raise ValueError("dry_run_telegram_parity requires dry_run=True")
+        if dry_run_all_matched and not dry_run:
+            raise ValueError("dry_run_all_matched requires dry_run=True")
+        dry_relaxed = bool(dry_run_telegram_parity or dry_run_all_matched)
         now = require_finite_ts(now_ts, "now_ts")
         if isinstance(max_stake_eur, bool) or not isinstance(max_stake_eur, int):
             raise TypeError("max_stake_eur must be a strict int")
@@ -1331,12 +1387,12 @@ class PilotGate:
                 league_right=leg2.league or opportunity.competition,
             )
             if not ok_teams and team_err:
-                if dry_run_telegram_parity and team_err == "identity_team_mismatch":
+                if dry_relaxed and team_err == "identity_team_mismatch":
                     live_would_skip.append("identity_team_mismatch")
                 else:
                     blocks.append(team_err)
             if (
-                (ok_teams or (dry_run_telegram_parity and team_err == "identity_team_mismatch"))
+                (ok_teams or (dry_relaxed and team_err == "identity_team_mismatch"))
                 and opportunity.home.strip()
                 and opportunity.away.strip()
             ):
@@ -1350,7 +1406,7 @@ class PilotGate:
                     league_right=leg1.league or opportunity.competition,
                 )
                 if not ok_hdr and hdr_err:
-                    if dry_run_telegram_parity and hdr_err == "identity_team_mismatch":
+                    if dry_relaxed and hdr_err == "identity_team_mismatch":
                         live_would_skip.append("identity_team_mismatch")
                     else:
                         blocks.append(hdr_err)
@@ -1378,7 +1434,7 @@ class PilotGate:
             swapped=teams_swapped,
         )
         if (
-            dry_cross_line_ok
+            ((dry_run_all_matched and "~" in opportunity.market) or dry_cross_line_ok)
             and "same_outcome_not_hedge" not in mkt_blocks
             and "three_way_market_not_exhaustive" not in mkt_blocks
         ):
@@ -1391,10 +1447,13 @@ class PilotGate:
             blocks.extend(mkt_blocks)
 
         # ------------------------------------------------------------------
-        # HARD-BLOCK #3: Known INCOMPATIBLE settlement (NEVER overridable! P0-2)
+        # HARD-BLOCK #3: Known INCOMPATIBLE settlement (NEVER overridable in LIVE! P0-2)
         # ------------------------------------------------------------------
         if _check_known_incompatible_settlement(opportunity, leg1, leg2, swapped=teams_swapped):
-            if (
+            if dry_run_all_matched:
+                live_would_skip.append("settlement_incompatible")
+                warnings.append("settlement_incompatible")
+            elif (
                 dry_cross_line_ok
                 and not _check_known_incompatible_settlement(
                     opportunity,
@@ -1453,7 +1512,7 @@ class PilotGate:
                     diagnostic_identity_override = True
                     override_reasons.append("diagnostic_identity")
                     warnings.append("diagnostic_identity_override_active")
-                elif dry_run_telegram_parity:
+                elif dry_relaxed:
                     live_would_skip.append("identity_unverified")
                     diagnostic_identity_override = True
                     override_reasons.append("diagnostic_identity")
@@ -1495,13 +1554,13 @@ class PilotGate:
         if not settlement_verified and "settlement_incompatible" not in blocks:
             if allow_unverified_pilot:
                 override_reasons.append("settlement_unverified")
-            elif dry_run_telegram_parity:
+            elif dry_relaxed:
                 live_would_skip.append("settlement_unverified")
                 override_reasons.append("settlement_unverified")
             else:
                 blocks.append("settlement_unverified")
 
-        unverified_override = bool(override_reasons) and (allow_unverified_pilot or dry_run_telegram_parity)
+        unverified_override = bool(override_reasons) and (allow_unverified_pilot or dry_relaxed)
         if unverified_override:
             warnings.append("unverified_pilot_override_active")
 
@@ -1526,15 +1585,21 @@ class PilotGate:
                 max_stake_eur=min(int(max_stake_eur), PILOT_HARD_MAX_STAKE_EUR),
             )
             if solved is None:
-                rehearsal = (
-                    solve_dry_run_rehearsal_stakes(
+                if dry_run_all_matched:
+                    rehearsal = solve_dry_run_diagnostic_floor_stakes(
+                        leg1.price,
+                        leg2.price,
+                        max_stake_eur=min(int(max_stake_eur), PILOT_HARD_MAX_STAKE_EUR),
+                        target_total_eur=5,
+                    )
+                elif dry_run_telegram_parity:
+                    rehearsal = solve_dry_run_rehearsal_stakes(
                         leg1.price,
                         leg2.price,
                         max_stake_eur=min(int(max_stake_eur), PILOT_HARD_MAX_STAKE_EUR),
                     )
-                    if dry_run_telegram_parity
-                    else None
-                )
+                else:
+                    rehearsal = None
                 if rehearsal is not None:
                     s1_c, s2_c, w_cents, roi_dec = rehearsal
                     live_would_skip.append("no_profitable_whole_euro_allocation")
@@ -2445,7 +2510,13 @@ class PilotEngine:
 
         # 2. Pre-execution PilotGate (allowed pair, incompatible/identity hard-blocks, WholeEuroAlloc <= max_stake_eur <= 15)
         eff_max_stake_eur = min(cfg.max_stake_eur, PILOT_HARD_MAX_STAKE_EUR)
-        eff_dry_only = is_dry_run and not status_snap["master_env_live_allowed"] and not cfg.live_enabled
+        eff_dry_only = (
+            is_dry_run
+            and not is_pilot_env_live_allowed(self._env)
+            and not status_snap["master_env_live_allowed"]
+            and not cfg.live_enabled
+        )
+        dry_run_all_matched = eff_dry_only
         dry_run_telegram_parity = eff_dry_only and bool(opportunity.extra.get("telegram_alertable"))
         gate = PilotGate.evaluate(
             opportunity,
@@ -2453,6 +2524,7 @@ class PilotEngine:
             max_stake_eur=eff_max_stake_eur,
             dry_run=is_dry_run and not status_snap["master_env_live_allowed"],
             dry_run_telegram_parity=dry_run_telegram_parity,
+            dry_run_all_matched=dry_run_all_matched,
             now_ts=now,
         )
         if outside_active_hours_bypassed:
@@ -3041,7 +3113,6 @@ class PilotEngine:
             if (
                 eff_dry_only
                 and "no_profitable_whole_euro_allocation" in gate.live_would_skip_reasons
-                and (planned_s2 <= 0 or planned_s1 < 100 or planned_s2 < 100)
                 and gate.leg1_stake_cents >= 100
                 and gate.leg2_stake_cents >= 100
                 and (gate.leg1_stake_cents + gate.leg2_stake_cents) <= eff_max_stake_eur * 100
@@ -3272,7 +3343,11 @@ class PilotEngine:
                     reasons.append("dry_run_enabled")
                 if snapshot.max_stake_eur < eff_max_stake_eur:
                     reasons.append("stake_limit_reduced")
-                if gate.unverified_pilot_override and not snapshot.allow_unverified_pilot and not dry_run_telegram_parity:
+                if (
+                    gate.unverified_pilot_override
+                    and not snapshot.allow_unverified_pilot
+                    and not (dry_run_telegram_parity or dry_run_all_matched)
+                ):
                     reasons.append("unverified_override_revoked")
                 return reasons
 
@@ -5721,6 +5796,7 @@ class PilotEngine:
 __all__ = [
     "PilotEngine",
     "PilotGate",
+    "solve_dry_run_diagnostic_floor_stakes",
     "solve_dry_run_rehearsal_stakes",
     "solve_whole_euro_pilot_stakes",
 ]

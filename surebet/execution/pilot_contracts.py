@@ -2952,7 +2952,12 @@ def normalize_warm_pool(
     browsers: dict[str, dict[str, Any]] = {}
     rss_sum = 0.0
     rss_seen = False
-    for bk in PILOT_BOOKMAKERS:
+    ordered_bks = list(PILOT_BOOKMAKERS) + [
+        bk
+        for bk in SESSION_BOOKMAKERS
+        if bk not in PILOT_BOOKMAKERS_SET and isinstance(raw_browsers.get(bk), Mapping)
+    ]
+    for bk in ordered_bks:
         b = raw_browsers.get(bk) if isinstance(raw_browsers.get(bk), Mapping) else {}
         st = str(b.get("state") or "off").strip().lower()
         if st not in WARM_BROWSER_STATES:
@@ -2991,7 +2996,7 @@ def normalize_warm_pool(
     if raw_state in WARM_POOL_STATES:
         pool_state = raw_state
     else:
-        b_states = [browsers[bk]["state"] for bk in PILOT_BOOKMAKERS]
+        b_states = [b["state"] for b in browsers.values()]
         if not eff_desired:
             pool_state = "off" if all(s in ("off", "error") for s in b_states) else "tearing_down"
         elif any(s == "warming" for s in b_states):

@@ -150,6 +150,11 @@ const WARM_BROWSER_STATES = Object.freeze(["off", "warming", "ready", "busy", "e
 const WARM_BOOK_SHORT = Object.freeze({
   FortunaSK: "Fortuna",
   NikeSK: "Niké",
+  Tipos: "Tipos",
+  TipsportSK: "Tipsport",
+  Synottip: "Synottip",
+  Stake: "Stake",
+  MonacoBetSK: "MonacoBet",
 });
 const WARM_POOL_REASON_LABELS_SK = Object.freeze({
   mode_dry_run: "Testovací režim (DRY-RUN)",
@@ -456,7 +461,15 @@ export function normalizeWarmPoolStatus(raw) {
   const browsers = {};
   let rssSum = 0;
   let hasAnyBrowserRss = false;
-  for (const bk of PILOT_BOOKS) {
+  const orderedBooks = [
+    ...PILOT_BOOKS,
+    ...SESSION_BOOKS.filter((bk) => {
+      if (PILOT_BOOKS.includes(bk)) return false;
+      const entry = rawBrowsers[bk];
+      return Boolean(entry && typeof entry === "object" && !Array.isArray(entry));
+    }),
+  ];
+  for (const bk of orderedBooks) {
     const bRaw = rawBrowsers[bk] && typeof rawBrowsers[bk] === "object" ? rawBrowsers[bk] : {};
     const bRawState = typeof bRaw.state === "string" ? bRaw.state.trim().toLowerCase() : "off";
     const bState = WARM_BROWSER_STATES.includes(bRawState) ? bRawState : "off";
@@ -502,11 +515,15 @@ export function normalizeWarmPoolStatus(raw) {
 
 export function deriveWarmPoolDisplay(warmPool) {
   const wp = warmPool && typeof warmPool === "object" ? warmPool : normalizeWarmPoolStatus(null);
-  const warmBooks = PILOT_BOOKS.filter((bk) => {
+  const poolBooks = [
+    ...PILOT_BOOKS,
+    ...SESSION_BOOKS.filter((bk) => !PILOT_BOOKS.includes(bk) && wp.browsers?.[bk] && typeof wp.browsers[bk] === "object"),
+  ];
+  const warmBooks = poolBooks.filter((bk) => {
     const st = wp.browsers?.[bk]?.state;
     return st === "ready" || st === "busy";
   });
-  const errorBooks = PILOT_BOOKS.filter((bk) => wp.browsers?.[bk]?.state === "error");
+  const errorBooks = poolBooks.filter((bk) => wp.browsers?.[bk]?.state === "error");
   const warmNames = warmBooks.map((bk) => WARM_BOOK_SHORT[bk] || bk);
   const ramText = wp.totalRssMib != null && wp.totalRssMib > 0
     ? formatMibLabel(wp.totalRssMib, { approx: true })
@@ -547,7 +564,7 @@ export function deriveWarmPoolDisplay(warmPool) {
 
   const tooltipParts = [];
   if (wp.reasonLabelSk) tooltipParts.push(`Stav: ${wp.reasonLabelSk}`);
-  for (const bk of PILOT_BOOKS) {
+  for (const bk of poolBooks) {
     const b = wp.browsers?.[bk];
     if (!b) continue;
     const stSk = WARM_BROWSER_STATE_LABELS_SK[b.state] || b.state;
@@ -1200,6 +1217,13 @@ export function normalizePilotStatus(raw) {
   const todayCountRaw = Number(data.today_count ?? data.daily_count ?? data.executions_today ?? 0);
   const todayCount = Number.isFinite(todayCountRaw) && todayCountRaw >= 0 ? Math.floor(todayCountRaw) : 0;
 
+  const todayDryRunCountRaw = data.today_dry_run_count != null && data.today_dry_run_count !== "" && typeof data.today_dry_run_count !== "boolean"
+    ? Number(data.today_dry_run_count)
+    : Number.NaN;
+  const todayDryRunCount = Number.isFinite(todayDryRunCountRaw) && todayDryRunCountRaw >= 0
+    ? Math.floor(todayDryRunCountRaw)
+    : 0;
+
   const dailyLimitRaw = Number(data.daily_limit ?? data.max_daily_arbs ?? DEFAULT_DAILY_LIMIT);
   const dailyLimit = Number.isFinite(dailyLimitRaw) && dailyLimitRaw > 0 ? Math.floor(dailyLimitRaw) : DEFAULT_DAILY_LIMIT;
 
@@ -1300,6 +1324,7 @@ export function normalizePilotStatus(raw) {
     liveEnabled: mode.isLive,
     dryRun: mode.isDryRun,
     todayCount,
+    todayDryRunCount,
     dailyLimit,
     maxStakeEur,
     allowUnverified,
@@ -3220,7 +3245,7 @@ export function createPilotController({
       : liveGate();
     const liveSwitchDisabled = Boolean(busyAction) || (!st.liveEnabled && !gate.allowed);
     const dryRunSwitchDisabled = Boolean(busyAction) || !verified || Boolean(mode.isHalted);
-    const limitReached = st.todayCount >= st.dailyLimit;
+    const limitReached = !mode.isDryRun && st.todayCount >= st.dailyLimit;
     const maxStakeStr = Number.isInteger(st.maxStakeEur) ? String(st.maxStakeEur) : st.maxStakeEur.toFixed(2).replace(".", ",");
     const sectionStateCls = mode.isLive ? "is-live" : mode.isHalted ? "is-halted" : "";
 
@@ -3306,6 +3331,7 @@ export function createPilotController({
         h("span", { class: "p-pl-last-skip-time" }, st.lastSkip.skippedAtText))
       : null;
 
+    const hasExtraWarmBooks = Object.keys(st.warmPool?.browsers || {}).some((bk) => !PILOT_BOOKS.includes(bk));
     const warmPoolDisp = deriveWarmPoolDisplay(st.warmPool);
     const warmPoolToneCls = warmPoolDisp.tone === "ok"
       ? "is-warm-ok"
@@ -3366,7 +3392,9 @@ export function createPilotController({
           h("span", {
             class: `p-pl-metric-pill ${limitReached ? "is-limit" : ""}`.trim(),
             "data-pilot-metric": "daily",
-          }, "Dnes: ", h("strong", `${st.todayCount} / ${st.dailyLimit}`), " arbitráží"),
+          }, ...(mode.isDryRun
+            ? ["Dnes: ", h("strong", String(st.todayDryRunCount)), " (bez limitu v DRY-RUN)"]
+            : ["Dnes: ", h("strong", `${st.todayCount} / ${st.dailyLimit}`), " arbitráží"])),
           h("span", {
             class: "p-pl-metric-pill",
             "data-pilot-metric": "max-stake",
@@ -3377,7 +3405,9 @@ export function createPilotController({
             "data-warm-pool-state": warmPoolDisp.state,
             "data-warm-pool-tone": warmPoolDisp.tone,
             "data-warm-scope": "pair-only",
-            title: `${warmPoolDisp.tooltip} · Warm a live len FortunaSK × NikeSK · DRY-RUN: všetkých 21 dvojíc.`,
+            title: hasExtraWarmBooks
+              ? `${warmPoolDisp.tooltip} · Live len FortunaSK × NikeSK · DRY-RUN: všetkých 21 dvojíc.`
+              : `${warmPoolDisp.tooltip} · Warm a live len FortunaSK × NikeSK · DRY-RUN: všetkých 21 dvojíc.`,
           },
             h("span", { class: `dot ${warmPoolDotCls}`.trim(), "aria-hidden": "true" }),
             h("span", `${warmPoolDisp.labelPrefix} `),

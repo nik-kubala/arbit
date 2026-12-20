@@ -16,7 +16,8 @@ permissions or granting ``sudo`` to Inspector:
   actions (``login-start``, ``login-stop``, ``check``, ``logout``) are open to
   exactly the 7 canonical session bookmakers (FortunaSK, NikeSK, Tipos,
   TipsportSK, Synottip, Stake, MonacoBetSK); automation (``keepalive``,
-  ``relogin``) and exec-broker warm SIGINT handoff stay FortunaSK/NikeSK only.
+  ``relogin``) stays FortunaSK/NikeSK only, while exec-broker warm SIGINT
+  handoff covers all 7 canonical bookmakers.
   Every request is strictly serialized through one broker lock, wraps
   ``check --mode probe`` in a Guard-bound ``systemd-run`` transient unit
   as ``User=surebet-exec`` (``MemoryMax=2G``, ``0`` swap, ``Nice=10``,
@@ -104,6 +105,25 @@ DEFAULT_PROBE_USER: str = "surebet-exec"
 DEFAULT_PROBE_GROUP: str = "surebet-exec"
 DEFAULT_PROBE_PYTHONPATH: str = "/opt/surebet-phase-b/current"
 _PSI_AVG10_RE = re.compile(r"^avg10=([0-9]+(?:\.[0-9]+)?)$")
+_FORK_EXHAUSTION_TOKENS: tuple[str, ...] = (
+    "can't start new thread",
+    "resource temporarily unavailable",
+    "fork rejected",
+    "pthread_create",
+    "fork_limit_busy",
+    "broker_thread_exhausted",
+)
+_PERMANENT_PROBE_GATE_KINDS: frozenset[str] = frozenset(
+    (
+        "http_401_unauthorized",
+        "http_403_forbidden",
+        "http_407_proxy_auth",
+        "http_429_rate_limit",
+        "captcha",
+        "challenge_2fa",
+        "cloudflare_waf",
+    )
+)
 
 _ATTEMPT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{1,127}$")
 _SCREENSHOT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}\.png$")
@@ -865,7 +885,7 @@ class SessionBrokerHandler:
             "-p",
             "Nice=10",
             "-p",
-            "TasksMax=256",
+            "TasksMax=512",
             "-p",
             "OOMPolicy=kill",
             "-p",
@@ -1062,11 +1082,10 @@ class SessionBrokerHandler:
         elif not self._helper.is_file():
             return _json_err(503, "vnc_helper_unavailable", "Helper vnc-login-profile neexistuje.")
 
-        # R24 zero-SingletonLock coordination: cleanly SIGINT-teardown any warm browser
+        # R24/R31c zero-SingletonLock coordination: cleanly SIGINT-teardown any warm browser
         # for this bookmaker in exec-broker BEFORE touching its 0700 Chromium profile.
-        # Pair only: the other 5 books have no exec-broker warm slot, so never
-        # touch the exec socket for them (extras run straight to the helper).
-        if bookmaker in PAIR_BOOKMAKERS and (
+        # Covers all 7 canonical bookmakers so no warm slot can collide on SingletonLock.
+        if bookmaker in ALLOWED_BOOKMAKERS and (
             action in ("login-start", "logout", "relogin", "keepalive") or (action == "check" and mode == "probe")
         ):
             ok_td, td_reply = self._request_exec_warm_teardown(bookmaker, action)
@@ -1226,17 +1245,66 @@ class SessionBrokerHandler:
                 reason = str((parsed or {}).get("detail") or (parsed or {}).get("reason") or "host_headroom_pause")
                 return _json_err(503, "host_headroom_pause", reason)
 
-        if parsed is not None and action == "check":
-            out = _sanitize_obj(dict(parsed))
-            out.setdefault("http_status", 200)
-            return out
-
         reason = str(
             (parsed or {}).get("detail")
             or (parsed or {}).get("reason")
             or (parsed or {}).get("error")
             or f"helper_rc_{res.returncode}"
         )
+        if res.returncode != 0:
+            parsed_gate_kind = str((parsed or {}).get("gate_kind") or "").strip().lower()
+            if parsed_gate_kind.startswith("access_gate_blocked:"):
+                parsed_gate_kind = parsed_gate_kind.split(":", 1)[1].strip()
+            is_perm_or_guest = bool(
+                parsed
+                and (
+                    parsed.get("guest_detected")
+                    or parsed_gate_kind in _PERMANENT_PROBE_GATE_KINDS
+                )
+            )
+            fork_haystack = "\n".join(
+                (
+                    res.stderr or "",
+                    res.stdout or "",
+                    str((parsed or {}).get("detail") or ""),
+                    str((parsed or {}).get("reason") or ""),
+                    str((parsed or {}).get("error") or ""),
+                )
+            ).lower()
+            if not is_perm_or_guest and any(tok in fork_haystack for tok in _FORK_EXHAUSTION_TOKENS):
+                safe_detail = _redact_text(reason)[:240]
+                if action in ("keepalive", "relogin"):
+                    return {
+                        "ok": True,
+                        "http_status": 200,
+                        "deferred": True,
+                        "defer_reason": "fork_limit_busy",
+                        "keepalive_status": "deferred_busy",
+                        "bookmaker": bookmaker,
+                        "action": action,
+                        "detail": safe_detail,
+                    }
+                if action == "check":
+                    if parsed is not None:
+                        out = _sanitize_obj(dict(parsed))
+                        out.setdefault("http_status", 200)
+                        out["transient"] = True
+                        out["defer_reason"] = "fork_limit_busy"
+                        return out
+                    return {
+                        "ok": False,
+                        "http_status": 503,
+                        "error": "probe_failed",
+                        "transient": True,
+                        "defer_reason": "fork_limit_busy",
+                        "detail": safe_detail,
+                    }
+
+        if parsed is not None and action == "check":
+            out = _sanitize_obj(dict(parsed))
+            out.setdefault("http_status", 200)
+            return out
+
         return _json_err(503, "vnc_helper_error", reason)
 
 

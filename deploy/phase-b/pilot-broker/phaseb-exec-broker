@@ -16,7 +16,7 @@ Hard financial & safety guarantees:
 - Serial 1-browser-at-a-time lifecycle: closes the previous bookmaker cleanly via
   ``SIGINT`` (flushing Chromium cookies) + ``clear_saved_session_tabs`` before opening
   the next bookmaker, enforcing strictly 1 CDP tab per launch.
-- CPU PSI (``some avg10 < 35.0``) + MemAvailable (``>= 11 GiB``) preflight before every
+- CPU PSI (``some avg10 < 35.0``) + MemAvailable (``>= 9 GiB``) preflight before every
   Chromium launch (returns clean non-halting ``cpu_psi_guard`` / ``mem_guard`` defer).
 - Fail-closed proxy relay via ``tools.prefill_proxy.relay`` (ZERO direct fallback).
 - Never logs or returns cookies, passwords, proxy credentials, or tokens.
@@ -63,9 +63,9 @@ WARM_ALL_BOOKMAKER_ORDER: tuple[str, ...] = (
     "Stake",
     "TipsportSK",
 )
-WARM_ADMIT_MIN_MEM_GIB: float = 12.0
+WARM_ADMIT_MIN_MEM_GIB: float = 10.2
 WARM_SLOT3_MIN_MEM_GIB: float = WARM_ADMIT_MIN_MEM_GIB
-WARM_SHED_MIN_MEM_GIB: float = 11.4
+WARM_SHED_MIN_MEM_GIB: float = 9.5
 WARM_SHELL_URLS: dict[str, str] = {
     "FortunaSK": "https://www.ifortuna.sk/stavkovanie/vysledky",
     "NikeSK": "https://www.nike.sk/o-nas",
@@ -120,7 +120,7 @@ DEFAULT_READ_DEADLINE_SEC: float = 5.0
 DEFAULT_WRITE_DEADLINE_SEC: float = 10.0
 DEFAULT_ATTEMPT_IDLE_SEC: float = 150.0
 CLOSE_UNCONFIRMED = "browser_close_unconfirmed"
-HARD_MIN_MEM_GIB: int = 11
+HARD_MIN_MEM_GIB: int = 9
 HARD_MAX_CPU_PSI_AVG10: float = 35.0
 WARM_MAX_CPU_PSI_AVG10: float = 32.0
 DEFAULT_WARM_STAGGER_SEC: float = 4.0
@@ -253,8 +253,8 @@ def _sendall_bounded(conn: socket.socket, data: bytes, *, deadline_sec: float = 
         rem = deadline - time.monotonic()
         if rem <= 0:
             return False
-        conn.settimeout(rem)
         try:
+            conn.settimeout(rem)
             n = conn.send(view[sent:])
         except (socket.timeout, OSError):
             return False
@@ -1235,6 +1235,10 @@ def _extract_shell_balance_minor(bookmaker: str, drv: Any) -> int | None:
     return None
 
 
+_TIER23_SHELL_HYDRATION_TIMEOUT_S: float = 4.0
+_TIER23_SHELL_HYDRATION_STEP_MS: int = 150
+
+
 def _check_tier23_shell_session_health(
     bookmaker: str,
     drv: Any,
@@ -1308,67 +1312,111 @@ def _check_tier23_shell_session_health(
         except Exception:
             return False
 
-    if bookmaker == "Synottip":
-        if _any_vis('[data-test-role="login"], [data-test-role="guest"], input[type="password"]'):
-            return _res(SessionHealthStatus.LOGGED_OUT, detail="synottip_guest")
-        wrapper = adapter._wrapper() if callable(getattr(adapter, "_wrapper", None)) else None
-        if isinstance(wrapper, (list, tuple)) and wrapper:
-            if wrapper[0] is False:
+    if bookmaker not in ("Synottip", "Stake", "TipsportSK"):
+        return _res(SessionHealthStatus.LOGGED_OUT, detail="unverified")
+
+    unverified_detail = {
+        "Synottip": "synottip_shell_unverified",
+        "Stake": "stake_shell_unverified",
+        "TipsportSK": "tipsport_shell_unverified",
+    }[bookmaker]
+
+    def _probe_once(*, is_poll: bool) -> SessionHealthResult | None:
+        if is_poll:
+            cur_now = str(getattr(drv, "url", "") or cur_url)
+            if "logout-rg" in cur_now.lower():
+                return _res(SessionHealthStatus.LOGGED_OUT, detail="logout_rg")
+            parsed_now = urlsplit(cur_now)
+            host_now = (parsed_now.hostname or "").lower()
+            if parsed_now.scheme != "https" or host_now not in allowed_hosts:
+                return _res(SessionHealthStatus.NEEDS_ATTENTION, needs_attention=True, reason="unexpected_origin", detail=f"host:{host_now}")
+            poll_gate = detect_access_gate(drv.readonly_page_view(), bookmaker)
+            if poll_gate.blocked:
+                return _res(SessionHealthStatus.NEEDS_ATTENTION, needs_attention=True, reason=poll_gate.kind.value, gate=poll_gate.kind, detail=poll_gate.kind.value)
+            if poll_gate.signals.has_login_input:
+                return _res(SessionHealthStatus.LOGGED_OUT, detail="visible_login_input")
+
+        if bookmaker == "Synottip":
+            if _any_vis('[data-test-role="login"], [data-test-role="guest"], input[type="password"]'):
                 return _res(SessionHealthStatus.LOGGED_OUT, detail="synottip_guest")
-            if wrapper[0] is True:
+            wrapper = adapter._wrapper() if callable(getattr(adapter, "_wrapper", None)) else None
+            if isinstance(wrapper, (list, tuple)) and wrapper:
+                if wrapper[0] is False:
+                    return _res(SessionHealthStatus.LOGGED_OUT, detail="synottip_guest")
+                if wrapper[0] is True:
+                    return _res(
+                        SessionHealthStatus.LOGGED_IN,
+                        logged_in=True,
+                        detail="synottip_shell_ok",
+                        balance_minor=_extract_shell_balance_minor(bookmaker, drv),
+                    )
+            if (
+                _any_vis('a[data-test-role="menu__toggle menu__toggle--player"]')
+                and _any_vis('a[data-test-role="header--deposit"]')
+            ):
                 return _res(
                     SessionHealthStatus.LOGGED_IN,
                     logged_in=True,
-                    detail="synottip_shell_ok",
+                    detail="synottip_shell_account",
                     balance_minor=_extract_shell_balance_minor(bookmaker, drv),
                 )
-        if (
-            _any_vis('a[data-test-role="menu__toggle menu__toggle--player"]')
-            and _any_vis('a[data-test-role="header--deposit"]')
-        ):
-            return _res(
-                SessionHealthStatus.LOGGED_IN,
-                logged_in=True,
-                detail="synottip_shell_account",
-                balance_minor=_extract_shell_balance_minor(bookmaker, drv),
-            )
-        return _res(SessionHealthStatus.LOGGED_OUT, detail="synottip_shell_unverified")
+            return None
 
-    if bookmaker == "Stake":
-        if _any_vis('[data-testid="login-link"], [data-testid="register-link"], input[type="password"]'):
-            return _res(SessionHealthStatus.LOGGED_OUT, detail="stake_logged_out")
-        if _any_vis('[data-testid="user-dropdown-toggle"], [data-testid="wallet-button"]'):
-            return _res(
-                SessionHealthStatus.LOGGED_IN,
-                logged_in=True,
-                detail="stake_shell_ok",
-                balance_minor=_extract_shell_balance_minor(bookmaker, drv),
-            )
-        return _res(SessionHealthStatus.LOGGED_OUT, detail="stake_shell_unverified")
+        if bookmaker == "Stake":
+            if _any_vis('[data-testid="login-link"], [data-testid="register-link"], input[type="password"]'):
+                return _res(SessionHealthStatus.LOGGED_OUT, detail="stake_logged_out")
+            if _any_vis('[data-testid="user-dropdown-toggle"], [data-testid="wallet-button"]'):
+                return _res(
+                    SessionHealthStatus.LOGGED_IN,
+                    logged_in=True,
+                    detail="stake_shell_ok",
+                    balance_minor=_extract_shell_balance_minor(bookmaker, drv),
+                )
+            return None
 
-    if bookmaker == "TipsportSK":
-        title = ""
-        try:
-            title = str(drv.title() or "").lower()
-        except Exception:
+        if bookmaker == "TipsportSK":
             title = ""
-        if "chyba" in title:
-            return _res(SessionHealthStatus.NEEDS_ATTENTION, needs_attention=True, reason="tipsport_error_page", detail="tipsport_chyba")
-        if _any_vis('button#loginBtn, a[href*="prihlasenie"], a[data-atid*="login" i], button[data-atid*="login" i], input[type="password"]'):
-            return _res(SessionHealthStatus.LOGGED_OUT, detail="tipsport_logged_out")
-        if (
-            _any_vis('a[href*="odhlas" i], [data-atid*="logout" i], [data-testid*="logout" i], [data-test-role*="logout" i]')
-            or (_any_vis('div[class*="ClientMenu-styled__Avatar"]') and _any_vis('a[href="/moj-ucet/vlozit-peniaze"]'))
-        ):
-            return _res(
-                SessionHealthStatus.LOGGED_IN,
-                logged_in=True,
-                detail="tipsport_shell_ok",
-                balance_minor=_extract_shell_balance_minor(bookmaker, drv),
-            )
-        return _res(SessionHealthStatus.LOGGED_OUT, detail="tipsport_shell_unverified")
+            try:
+                title = str(drv.title() or "").lower()
+            except Exception:
+                title = ""
+            if "chyba" in title:
+                return _res(SessionHealthStatus.NEEDS_ATTENTION, needs_attention=True, reason="tipsport_error_page", detail="tipsport_chyba")
+            if _any_vis('button#loginBtn, a[href*="prihlasenie"], a[data-atid*="login" i], button[data-atid*="login" i], input[type="password"]'):
+                return _res(SessionHealthStatus.LOGGED_OUT, detail="tipsport_logged_out")
+            if (
+                _any_vis('a[href*="odhlas" i], [data-atid*="logout" i], [data-testid*="logout" i], [data-test-role*="logout" i]')
+                or (_any_vis('div[class*="ClientMenu-styled__Avatar"]') and _any_vis('a[href="/moj-ucet/vlozit-peniaze"]'))
+            ):
+                return _res(
+                    SessionHealthStatus.LOGGED_IN,
+                    logged_in=True,
+                    detail="tipsport_shell_ok",
+                    balance_minor=_extract_shell_balance_minor(bookmaker, drv),
+                )
+            return None
 
-    return _res(SessionHealthStatus.LOGGED_OUT, detail="unverified")
+        return None
+
+    first_res = _probe_once(is_poll=False)
+    if first_res is not None:
+        return first_res
+
+    wait_fn = getattr(drv, "wait_ms", None)
+    max_polls = int(_TIER23_SHELL_HYDRATION_TIMEOUT_S * 1000 // _TIER23_SHELL_HYDRATION_STEP_MS)
+    deadline = time.monotonic() + _TIER23_SHELL_HYDRATION_TIMEOUT_S
+    for _ in range(max_polls):
+        if time.monotonic() >= deadline:
+            break
+        if callable(wait_fn):
+            wait_fn(_TIER23_SHELL_HYDRATION_STEP_MS)
+        else:
+            time.sleep(_TIER23_SHELL_HYDRATION_STEP_MS / 1000.0)
+        poll_res = _probe_once(is_poll=True)
+        if poll_res is not None:
+            return poll_res
+
+    return _res(SessionHealthStatus.LOGGED_OUT, detail=unverified_detail)
 
 
 class _WarmBrowserPoolManager:
@@ -1376,8 +1424,8 @@ class _WarmBrowserPoolManager:
 
     Guarantees:
     - Staggered CPU-PSI-gated startup (``FortunaSK`` -> ``NikeSK`` -> RAM-guarded Tier 1/2/3
-      with ``WARM_ADMIT_MIN_MEM_GIB=12.0`` and reverse-priority shedding below
-      ``WARM_SHED_MIN_MEM_GIB=11.4``); NEVER launches cold browsers simultaneously.
+      with ``WARM_ADMIT_MIN_MEM_GIB=10.2`` and reverse-priority shedding below
+      ``WARM_SHED_MIN_MEM_GIB=9.5``); NEVER launches cold browsers simultaneously.
     - Isolated per-slot fail-closed proxy relay, isolated Xvfb display (passed strictly via child
       ``env``, never mutating process-global ``os.environ["DISPLAY"]``), isolated CDP port, 1 tab.
     - Parked on lightest verified same-origin shell (``about:blank`` fallback / kill-switch) with
@@ -1523,7 +1571,7 @@ class _WarmBrowserPoolManager:
         exclude: frozenset[str] | set[str] = frozenset(),
         busy_bookmakers: frozenset[str] | set[str] | None = None,
     ) -> list[str]:
-        """Auto-shed non-busy non-primary warm slots in reverse priority when MemAvailable < 11.4 GiB."""
+        """Auto-shed non-busy non-primary warm slots in reverse priority when MemAvailable < 9.5 GiB."""
         mem = _read_mem_avail_gib(self._meminfo_path)
         if mem is None or mem >= WARM_SHED_MIN_MEM_GIB:
             return []
@@ -2475,6 +2523,7 @@ class _WarmBrowserPoolManager:
             return self.warm_status()
 
         started_async = False
+        start_failed = False
         with self._pool_lock:
             if self._warming_active and self._warm_thread is not None and self._warm_thread.is_alive():
                 existing = self._warm_thread
@@ -2494,12 +2543,19 @@ class _WarmBrowserPoolManager:
                         daemon=True,
                     )
                     self._warm_thread = t
-                    t.start()
-                    started_async = True
+                    try:
+                        t.start()
+                    except RuntimeError:
+                        self._warming_active = False
+                        self._warm_thread = None
+                        self._updated_at = time.time()
+                        start_failed = True
+                    else:
+                        started_async = True
 
         # IMPORTANT: Call warm_status() strictly OUTSIDE self._pool_lock to preserve the
         # global lock order (slot.lock -> _pool_lock) and prevent AB-BA deadlock.
-        if started_async:
+        if started_async or start_failed:
             return self.warm_status()
 
         if existing is not None:
@@ -4150,7 +4206,22 @@ def serve_forever(listen_sock: socket.socket, handler: ExecBrokerHandler, allowe
                 raise
             if stop:
                 break
-            conn_pool.submit(_handle_client_conn, conn, handler, allowed_uids, stopping)
+            try:
+                conn_pool.submit(_handle_client_conn, conn, handler, allowed_uids, stopping)
+            except RuntimeError:
+                try:
+                    _sendall_bounded(
+                        conn,
+                        (json.dumps(_json_err(503, "broker_thread_exhausted", "Broker dočasne nemá voľné vlákno.")) + "\n").encode("utf-8"),
+                    )
+                except OSError:
+                    pass
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                conn = None
+                continue
             conn = None  # The worker now owns the socket, including queued work.
     except BaseException as exc:
         failure = exc
