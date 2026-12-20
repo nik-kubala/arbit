@@ -1382,6 +1382,135 @@ _CDP_BETSLIP_LEG_INFO_JS = (
     "}"
 )
 
+_CDP_CLICK_TARGET_PRECHECK_JS = (
+    "function(){"
+    "if(!this||!this.isConnected)return {visible:false,enabled:false,in_viewport:false,x:0,y:0,width:0,height:0};"
+    "const hidden=this.hasAttribute('hidden');"
+    "const win=(this.ownerDocument&&this.ownerDocument.defaultView)||window;"
+    "const cs=win.getComputedStyle(this);"
+    "const r=this.getBoundingClientRect();"
+    "const width=r?Number(r.width):0;"
+    "const height=r?Number(r.height):0;"
+    "const x=r?Number(r.left):0;"
+    "const y=r?Number(r.top):0;"
+    "const finite=Number.isFinite(x)&&Number.isFinite(y)&&Number.isFinite(width)&&Number.isFinite(height);"
+    "const styleOk=!hidden&&cs.display!=='none'&&cs.visibility!=='hidden'&&cs.visibility!=='collapse'&&cs.opacity!=='0';"
+    "const visible=Boolean(styleOk&&finite&&width>0&&height>0);"
+    "const ariaDis=this.getAttribute('aria-disabled');"
+    "const enabled=!this.hasAttribute('disabled')&&!(ariaDis!==null&&ariaDis.trim().toLowerCase()==='true');"
+    "const vw=win.innerWidth||0;"
+    "const vh=win.innerHeight||0;"
+    "const in_viewport=Boolean(visible&&x>=0&&y>=0&&x+width<=vw&&y+height<=vh);"
+    "return {visible,enabled,in_viewport,x,y,width,height};"
+    "}"
+)
+
+_CDP_STEP7_SNAPSHOT_JS = (
+    "function(arg){"
+    "const safeQsa=(root,sel)=>{try{return Array.from(root.querySelectorAll(sel));}catch(e){return [];}};"
+    "const isVis=el=>{"
+    "if(!el||!el.isConnected||el.hasAttribute('hidden'))return false;"
+    "const win=(el.ownerDocument&&el.ownerDocument.defaultView)||window;"
+    "const cs=win.getComputedStyle(el);"
+    "if(cs.display==='none'||cs.visibility==='hidden'||cs.visibility==='collapse'||cs.opacity==='0')return false;"
+    "const r=el.getBoundingClientRect();"
+    "return Boolean(r&&r.width>0&&r.height>0);};"
+    "const findWrapper=(self,sels)=>{"
+    "const doc=self.ownerDocument||document;"
+    "const seen=new Set();"
+    "const containing=[];"
+    "const allVis=[];"
+    "for(const sel of sels){"
+    "for(const el of safeQsa(doc,sel)){"
+    "if(seen.has(el))continue;seen.add(el);"
+    "if(!isVis(el))continue;"
+    "allVis.push(el);"
+    "if(el.contains(self))containing.push(el);}}"
+    "if(containing.length===1)return containing[0];"
+    "if(containing.length>1)return null;"
+    "if(allVis.length===1)return allVis[0];"
+    "return null;};"
+    "const legSig=root=>{"
+    "const idAttrs=['data-event-id','data-market-id','data-selection-id','data-odds','data-suspended'];"
+    "const parts=idAttrs.map(k=>root.hasAttribute(k)?`${k}=${root.getAttribute(k)}`:`${k}=`);"
+    "for(const k of idAttrs){"
+    "for(const c of safeQsa(root,`[${k}]`))parts.push(`c:${k}=${c.getAttribute(k)}`);}"
+    "return parts.join(';');};"
+    "const wrapper=findWrapper(this,arg.wrapper_sels||[]);"
+    "if(!wrapper)return null;"
+    "let leg_count=0;let leg_sel='';let leg_el=null;"
+    "for(const sel of (arg.leg_sels||[])){"
+    "const els=safeQsa(wrapper,sel).filter(isVis);"
+    "if(els.length){leg_count=els.length;leg_sel=sel;leg_el=els[0];break;}}"
+    "if(leg_count!==1||!leg_el)return null;"
+    "const wrapper_text=String(wrapper.innerText??wrapper.textContent??'');"
+    "if(!wrapper_text)return null;"
+    "return {wrapper_text,leg_sel,leg_count,leg_sig:legSig(leg_el),attr_names:arg.attr_names||[]};"
+    "}"
+)
+
+_CDP_STEP7_FINAL_VERIFY_JS = (
+    "function(arg){"
+    "const safeQsa=(root,sel)=>{try{return Array.from(root.querySelectorAll(sel));}catch(e){return [];}};"
+    "const isVis=el=>{"
+    "if(!el||!el.isConnected||el.hasAttribute('hidden'))return false;"
+    "const win=(el.ownerDocument&&el.ownerDocument.defaultView)||window;"
+    "const cs=win.getComputedStyle(el);"
+    "if(cs.display==='none'||cs.visibility==='hidden'||cs.visibility==='collapse'||cs.opacity==='0')return false;"
+    "const r=el.getBoundingClientRect();"
+    "return Boolean(r&&r.width>0&&r.height>0);};"
+    "const findWrapper=(self,sels)=>{"
+    "const doc=self.ownerDocument||document;"
+    "const seen=new Set();"
+    "const containing=[];"
+    "const allVis=[];"
+    "for(const sel of sels){"
+    "for(const el of safeQsa(doc,sel)){"
+    "if(seen.has(el))continue;seen.add(el);"
+    "if(!isVis(el))continue;"
+    "allVis.push(el);"
+    "if(el.contains(self))containing.push(el);}}"
+    "if(containing.length===1)return containing[0];"
+    "if(containing.length>1)return null;"
+    "if(allVis.length===1)return allVis[0];"
+    "return null;};"
+    "const legSig=root=>{"
+    "const idAttrs=['data-event-id','data-market-id','data-selection-id','data-odds','data-suspended'];"
+    "const parts=idAttrs.map(k=>root.hasAttribute(k)?`${k}=${root.getAttribute(k)}`:`${k}=`);"
+    "for(const k of idAttrs){"
+    "for(const c of safeQsa(root,`[${k}]`))parts.push(`c:${k}=${c.getAttribute(k)}`);}"
+    "return parts.join(';');};"
+    "const connected=Boolean(this&&this.isConnected);"
+    "const visible=isVis(this);"
+    "const ariaDis=connected?this.getAttribute('aria-disabled'):null;"
+    "const enabled=connected&&!this.hasAttribute('disabled')&&!(ariaDis!==null&&ariaDis.trim().toLowerCase()==='true');"
+    "const attrs={};"
+    "if(connected){for(const k of (arg.attr_names||[])){attrs[k]=this.hasAttribute(k)?this.getAttribute(k):null;}}"
+    "const tag_name=connected?(this.tagName||''):'';"
+    "const inner_text=connected?(this.innerText??this.textContent??''):'';"
+    "let value=null;"
+    "if(connected&&String(tag_name).toUpperCase()==='INPUT'){"
+    "const t=String(this.type||'').toLowerCase();"
+    "let autofilled=false;try{autofilled=Boolean(this.matches&&this.matches(':autofill'));}catch(e){autofilled=false;}"
+    "const auto=(this.getAttribute('autocomplete')??(this.form?this.form.getAttribute('autocomplete'):null)??'').trim();"
+    "const sens=/password|passwd|passcode|otp|one.time|verification|security.code|2fa|mfa|(?<!\\bs)pin\\b|cvv|cvc|heslo|overovací/i;"
+    "const safeAttr=!['id','name','aria-label','placeholder','title','data-test','data-atid'].some(k=>sens.test(this.getAttribute(k)||''));"
+    "if(['text','number','tel'].includes(t)&&!autofilled&&(!auto||/^off$/i.test(auto))&&safeAttr){"
+    "value=typeof this.value==='string'?this.value:'';"
+    "}}"
+    "const wrapper=connected?findWrapper(this,arg.wrapper_sels||[]):null;"
+    "if(!wrapper){return {connected,visible,enabled,tag_name,inner_text,attrs,value,wrapper_found:false,wrapper_matches:false,leg_count:0,leg_sel:'',leg_sig:''};}"
+    "const wrapper_text=String(wrapper.innerText??wrapper.textContent??'');"
+    "const wrapper_matches=wrapper_text===arg.expected_wrapper_text;"
+    "let leg_count=0;let leg_sel='';let leg_el=null;"
+    "for(const sel of (arg.leg_sels||[])){"
+    "const els=safeQsa(wrapper,sel).filter(isVis);"
+    "if(els.length){leg_count=els.length;leg_sel=sel;leg_el=els[0];break;}}"
+    "const leg_sig=(leg_count===1&&leg_el)?legSig(leg_el):'';"
+    "return {connected,visible,enabled,tag_name,inner_text,attrs,value,wrapper_found:true,wrapper_matches,leg_count,leg_sel,leg_sig};"
+    "}"
+)
+
 
 def _join_safe_css(selectors: Sequence[str]) -> Optional[str]:
     cleaned = [s.strip() for s in selectors if isinstance(s, str) and s.strip()]
@@ -1812,6 +1941,7 @@ class BaseBrowserExecutionAdapter:
         self._poll_interval_s = max(0.01, float(poll_interval_s))
         self._action_timeout_s = max(0.2, float(action_timeout_s))
         self._minimal_prep_screenshots = bool(minimal_prep_screenshots)
+        self._last_prepare_click_scrolled: bool = True
         self._storno_rule = get_storno_rule(self._bookmaker)
 
     @property
@@ -2255,6 +2385,46 @@ class BaseBrowserExecutionAdapter:
         el: BrowserElement,
     ) -> tuple[Optional[tuple[int, int]], Optional[str]]:
         self._last_hit_error = None
+        self._last_prepare_click_scrolled = True
+        if isinstance(el, ActiveCdpElement) and callable(getattr(el, "assert_hit_target", None)):
+            snap: Any = None
+            try:
+                snap = el._call_on_remote(_CDP_CLICK_TARGET_PRECHECK_JS)
+            except Exception:
+                snap = None
+            if (
+                isinstance(snap, Mapping)
+                and isinstance(snap.get("visible"), bool)
+                and isinstance(snap.get("enabled"), bool)
+            ):
+                if not snap["visible"]:
+                    return None, "element_not_visible"
+                if not snap["enabled"]:
+                    return None, "element_disabled"
+                if snap.get("in_viewport") is True:
+                    x = snap.get("x")
+                    y = snap.get("y")
+                    width = snap.get("width")
+                    height = snap.get("height")
+                    if (
+                        all(
+                            isinstance(v, (int, float))
+                            and not isinstance(v, bool)
+                            and math.isfinite(float(v))
+                            for v in (x, y, width, height)
+                        )
+                        and float(width) > 0.0
+                        and float(height) > 0.0
+                    ):
+                        hit_err = self._assert_hit_target_safe(el)
+                        if hit_err is not None:
+                            return None, f"hit_target_blocked:{hit_err}"
+                        center_xy = (
+                            int(round(float(x) + float(width) / 2.0)),
+                            int(round(float(y) + float(height) / 2.0)),
+                        )
+                        self._last_prepare_click_scrolled = False
+                        return center_xy, None
         if not el.is_visible():
             return None, "element_not_visible"
         if not el.is_enabled():
@@ -3054,62 +3224,71 @@ class BaseBrowserExecutionAdapter:
         return identity if isinstance(identity, _LegIdentity) and identity.request == expected else None
 
     @staticmethod
+    def _stake_field_attr_spec(selector: str) -> tuple[list[list[tuple[str, str]]], list[str]]:
+        alternatives = [
+            re.findall(r'\[([\w-]+)(?:="([^"]*)")?\]', alternative)
+            for alternative in selector.split(",")
+        ]
+        attr_names: list[str] = list(_STAKE_FIELD_BASE_ATTRS)
+        seen = set(attr_names)
+        for attrs in alternatives:
+            for k, _v in attrs:
+                kl = k.lower()
+                if kl not in seen:
+                    seen.add(kl)
+                    attr_names.append(kl)
+        return alternatives, attr_names
+
+    @staticmethod
+    def _stake_field_snapshot_matches(snap: Any, alternatives: list[list[tuple[str, str]]]) -> bool:
+        if not isinstance(snap, Mapping) or not isinstance(snap.get("attrs"), Mapping):
+            return False
+        raw_attrs = {str(k).lower(): v for k, v in snap["attrs"].items()}
+
+        def _attr(name: str) -> Optional[str]:
+            val = raw_attrs.get(name.lower())
+            return None if val is None else str(val)
+
+        if _attr("data-harness-trap") is not None or _attr("data-unsafe-action") is not None:
+            return False
+        el_type = (_attr("type") or "").strip().lower()
+        if el_type == "submit":
+            return False
+        aria = _norm_text(_attr("aria-label"))
+        txt = _norm_text(str(snap.get("inner_text") or ""))
+        if aria and _SUBMIT_TRAP_LABEL_RE.fullmatch(aria):
+            return False
+        if txt and _SUBMIT_TRAP_LABEL_RE.fullmatch(txt):
+            return False
+        if (
+            _attr("readonly") is not None
+            or (_attr("type") or "text").lower() not in ("text", "number", "tel")
+            or (_attr("autocomplete") or "").lower() not in ("", "off")
+            or _SENSITIVE_FIELD_RE.search(
+                " ".join(
+                    _attr(k) or ""
+                    for k in ("id", "name", "aria-label", "placeholder", "title", "data-test", "data-atid")
+                )
+            )
+        ):
+            return False
+        for attrs in alternatives:
+            if attrs and all((_attr(k) is not None if not v else _attr(k) == v) for k, v in attrs):
+                return True
+        return False
+
+    @staticmethod
     def _stake_field_matches(el, selector) -> bool:
         # Check the resolved field itself, not another lookup that might find a replacement.
         if not selector:
             return False
         if isinstance(el, ActiveCdpElement):
-            alternatives = [
-                re.findall(r'\[([\w-]+)(?:="([^"]*)")?\]', alternative)
-                for alternative in selector.split(",")
-            ]
-            attr_names: list[str] = list(_STAKE_FIELD_BASE_ATTRS)
-            seen = set(attr_names)
-            for attrs in alternatives:
-                for k, _v in attrs:
-                    kl = k.lower()
-                    if kl not in seen:
-                        seen.add(kl)
-                        attr_names.append(kl)
+            alternatives, attr_names = BaseBrowserExecutionAdapter._stake_field_attr_spec(selector)
             try:
                 snap = el._call_on_remote(_CDP_STAKE_FIELD_SNAPSHOT_JS, [{"value": attr_names}])
             except BrowserDriverError:
                 return False
-            if not isinstance(snap, Mapping) or not isinstance(snap.get("attrs"), Mapping):
-                return False
-            raw_attrs = {str(k).lower(): v for k, v in snap["attrs"].items()}
-
-            def _attr(name: str) -> Optional[str]:
-                val = raw_attrs.get(name.lower())
-                return None if val is None else str(val)
-
-            if _attr("data-harness-trap") is not None or _attr("data-unsafe-action") is not None:
-                return False
-            el_type = (_attr("type") or "").strip().lower()
-            if el_type == "submit":
-                return False
-            aria = _norm_text(_attr("aria-label"))
-            txt = _norm_text(str(snap.get("inner_text") or ""))
-            if aria and _SUBMIT_TRAP_LABEL_RE.fullmatch(aria):
-                return False
-            if txt and _SUBMIT_TRAP_LABEL_RE.fullmatch(txt):
-                return False
-            if (
-                _attr("readonly") is not None
-                or (_attr("type") or "text").lower() not in ("text", "number", "tel")
-                or (_attr("autocomplete") or "").lower() not in ("", "off")
-                or _SENSITIVE_FIELD_RE.search(
-                    " ".join(
-                        _attr(k) or ""
-                        for k in ("id", "name", "aria-label", "placeholder", "title", "data-test", "data-atid")
-                    )
-                )
-            ):
-                return False
-            for attrs in alternatives:
-                if attrs and all((_attr(k) is not None if not v else _attr(k) == v) for k, v in attrs):
-                    return True
-            return False
+            return BaseBrowserExecutionAdapter._stake_field_snapshot_matches(snap, alternatives)
 
         if (_is_unsafe_control(el) or el.get_attribute("readonly") is not None
                 or (el.get_attribute("type") or "text").lower() not in ("text", "number", "tel")
@@ -3840,7 +4019,30 @@ class BaseBrowserExecutionAdapter:
 
         # 5. Read & validate betslip leg, live odds, and pre-stake cap banner.
         leg_info = self._read_betslip_leg_info(legs[0])
+        read_odds_retried = False
+        if leg_info["live_odds"] is None and not leg_info["suspended"]:
+            for _ in range(2):
+                read_odds_retried = True
+                self._driver.wait_ms(100)
+                legs = self._betslip_leg_elements()
+                if len(legs) != 1:
+                    return _fail(
+                        AdapterPrepareStatus.SELECTION_NOT_FOUND if len(legs) == 0 else AdapterPrepareStatus.BETSLIP_NOT_EMPTY,
+                        f"unexpected_betslip_leg_count:{len(legs)}",
+                        anomaly=AnomalyCode.DOM_SELECTOR_MISSING if len(legs) == 0 else AnomalyCode.NONE,
+                        health=post_pick_health,
+                        audit_seq=pick_seq,
+                    )
+                leg_info = self._read_betslip_leg_info(legs[0])
+                if leg_info["live_odds"] is not None or leg_info["suspended"]:
+                    break
         observed_odds: Optional[Decimal] = leg_info["live_odds"]
+        odds_ok = observed_odds is not None and observed_odds >= min_odds and not leg_info["suspended"]
+        read_odds_dom = (
+            self._capture_dom_html(self._selectors.betslip_wrapper)
+            if (not odds_ok or read_odds_retried)
+            else betslip_dom
+        )
         odds_seq = self._record_audit(
             audit=eff_audit,
             leg=leg,
@@ -3851,8 +4053,8 @@ class BaseBrowserExecutionAdapter:
             expected_odds=min_odds,
             observed_odds=observed_odds,
             stake_eur=valid_stake,
-            outcome="ok" if (observed_odds is not None and observed_odds >= min_odds and not leg_info["suspended"]) else "odds_check_failed",
-            dom_snapshot=betslip_dom,
+            outcome="ok" if odds_ok else "odds_check_failed",
+            dom_snapshot=read_odds_dom,
         )
         if leg_info["suspended"]:
             return _fail(
@@ -4137,6 +4339,52 @@ class BaseBrowserExecutionAdapter:
                 leg_identity=identity,
             )
 
+        step7_snap: Optional[dict[str, Any]] = None
+        step7_stake_alts: list[list[tuple[str, str]]] = []
+        final_slip_unpatched = (
+            type(self)._final_slip_matches is BaseBrowserExecutionAdapter._final_slip_matches
+            and "_final_slip_matches" not in self.__dict__
+            and type(self)._stake_field_matches is BaseBrowserExecutionAdapter._stake_field_matches
+            and "_stake_field_matches" not in self.__dict__
+        )
+        if (
+            final_slip_unpatched
+            and stake_sel
+            and isinstance(self._driver, ActiveCdpPageDriver)
+            and isinstance(stake_el, ActiveCdpElement)
+            and isinstance(fresh_legs[0], ActiveCdpElement)
+        ):
+            step7_stake_alts, step7_attr_names = self._stake_field_attr_spec(stake_sel)
+            try:
+                raw_snap = stake_el._call_on_remote(
+                    _CDP_STEP7_SNAPSHOT_JS,
+                    [{
+                        "value": {
+                            "wrapper_sels": list(self._selectors.betslip_wrapper),
+                            "leg_sels": list(self._selectors.betslip_leg),
+                            "attr_names": step7_attr_names,
+                        }
+                    }],
+                )
+            except Exception:
+                raw_snap = None
+            if (
+                isinstance(raw_snap, Mapping)
+                and isinstance(raw_snap.get("wrapper_text"), str)
+                and raw_snap["wrapper_text"]
+                and raw_snap.get("leg_count") == 1
+                and isinstance(raw_snap.get("leg_sel"), str)
+                and raw_snap["leg_sel"]
+                and isinstance(raw_snap.get("leg_sig"), str)
+            ):
+                step7_snap = {
+                    "wrapper_text": raw_snap["wrapper_text"],
+                    "leg_sel": raw_snap["leg_sel"],
+                    "leg_count": 1,
+                    "leg_sig": raw_snap["leg_sig"],
+                    "attr_names": step7_attr_names,
+                }
+
         sub_sel, sub_btn, sub_err = self._locate_submit_button()
         if sub_btn is None or sub_err is not None:
             return _fail(
@@ -4178,7 +4426,54 @@ class BaseBrowserExecutionAdapter:
                 leg_identity=identity,
             )
 
-        if not self._final_slip_matches(identity, stake_cents, fresh_odds, payout_cents):
+        final_ok = False
+        final_slip_unpatched_now = (
+            type(self)._final_slip_matches is BaseBrowserExecutionAdapter._final_slip_matches
+            and "_final_slip_matches" not in self.__dict__
+            and type(self)._stake_field_matches is BaseBrowserExecutionAdapter._stake_field_matches
+            and "_stake_field_matches" not in self.__dict__
+        )
+        if (
+            final_slip_unpatched_now
+            and not self._last_prepare_click_scrolled
+            and step7_snap is not None
+            and isinstance(self._driver, ActiveCdpPageDriver)
+            and isinstance(stake_el, ActiveCdpElement)
+        ):
+            verify: Any = None
+            try:
+                verify = stake_el._call_on_remote(
+                    _CDP_STEP7_FINAL_VERIFY_JS,
+                    [{
+                        "value": {
+                            "wrapper_sels": list(self._selectors.betslip_wrapper),
+                            "leg_sels": list(self._selectors.betslip_leg),
+                            "attr_names": step7_snap["attr_names"],
+                            "expected_wrapper_text": step7_snap["wrapper_text"],
+                        }
+                    }],
+                )
+            except Exception:
+                verify = None
+            if (
+                isinstance(verify, Mapping)
+                and verify.get("connected") is True
+                and verify.get("visible") is True
+                and verify.get("enabled") is True
+                and str(verify.get("tag_name") or "").upper() == "INPUT"
+                and verify.get("wrapper_found") is True
+                and verify.get("wrapper_matches") is True
+                and verify.get("leg_count") == 1
+                and verify.get("leg_sel") == step7_snap["leg_sel"]
+                and verify.get("leg_sig") == step7_snap["leg_sig"]
+                and isinstance(verify.get("value"), str)
+                and self._stake_field_snapshot_matches(verify, step7_stake_alts)
+                and parse_eur_cents(verify["value"]) == stake_cents
+            ):
+                final_ok = True
+        if not final_ok:
+            final_ok = self._final_slip_matches(identity, stake_cents, fresh_odds, payout_cents)
+        if not final_ok:
             return _fail(AdapterPrepareStatus.SELECTION_AMBIGUOUS, "betslip_changed_before_ready",
                          health=post_pick_health, audit_seq=fill_seq)
         stage_timings["fill_stake_ms"] = round(max(0.0, (time.monotonic() - stake_t0) * 1000.0), 2)
