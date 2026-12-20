@@ -6,6 +6,7 @@ proposition in the one DualSoft frame, then verify both again on the slip.
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
@@ -615,9 +616,42 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
             **kwargs,
         )
         self._event_id = self._match_url = self._target = None
+        self._suppress_audit_io = False
 
     def detach_oopif(self) -> None:
         self._composite.detach_oopif()
+
+    def _safe_screenshot(self):
+        if self._suppress_audit_io:
+            return None
+        return super()._safe_screenshot()
+
+    def _capture_dom_html(self, selectors=()):
+        if self._suppress_audit_io:
+            return None
+        auth_selectors = {
+            _MONACOBET_PLAYER_TOGGLE,
+            _MONACOBET_USER_ICON,
+            'header',
+            *self._selectors.logged_in_indicators,
+            *self._selectors.logged_out_indicators,
+        }
+        if selectors and any(sel in auth_selectors for sel in selectors):
+            ordered = []
+            for sel in (_MONACOBET_PLAYER_TOGGLE, 'header', *selectors):
+                if sel and sel not in ordered:
+                    ordered.append(sel)
+            for sel in ordered:
+                try:
+                    html = self._composite.top_driver.outer_html(sel)
+                except Exception:
+                    continue
+                if html:
+                    from ..audit import sanitize_dom_html
+                    sanitized, _truncated = sanitize_dom_html(html)
+                    return sanitized or None
+            return None
+        return super()._capture_dom_html(selectors)
 
     def _on_event(self) -> bool:
         return self._composite.url == _PORTAL
@@ -633,8 +667,21 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
         return len(icons) == 1 and icons[0].is_visible()
 
     def check_session_health(self, **kwargs):
+        raw_meta = kwargs.get('response_meta')
+        meta = raw_meta if isinstance(raw_meta, Mapping) else {}
+        client = getattr(self._composite.top_driver, '_client', None)
+        is_broken = bool(getattr(client, 'is_broken', False))
+        error_text = str(meta.get('error_text') or '').strip()
+        status = meta.get('status')
         reason = None
-        if not self._on_event():
+        suppress_audit_io = False
+        if is_broken or error_text:
+            reason = 'transport_error'
+            suppress_audit_io = True
+        elif isinstance(status, int) and not isinstance(status, bool) and 500 <= status <= 599:
+            reason = f'http_{status}'
+            suppress_audit_io = True
+        elif not self._on_event():
             reason = 'unexpected_portal_url'
         else:
             top_view = self._composite.top_driver.readonly_page_view()
@@ -643,28 +690,29 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
                 reason = top_gate.kind.value if top_gate.blocked else 'login_input'
             elif any(el.is_visible() for el in self._composite.top_query_all(','.join(self.selectors.two_fa_selectors))):
                 reason = 'two_factor_challenge'
-            else:
-                oopif = self._composite.oopif()
-                if oopif is None:
-                    reason = 'unexpected_frame_chain'
-                else:
-                    frame_gate = detect_access_gate(oopif.readonly_page_view(), self.bookmaker)
-                    if frame_gate.blocked or frame_gate.signals.has_login_input:
-                        reason = frame_gate.kind.value if frame_gate.blocked else 'login_input'
-                    elif any(el.is_visible() for el in oopif.query_all(','.join(self.selectors.two_fa_selectors))):
-                        reason = 'two_factor_challenge'
+            elif self._composite.oopif() is None:
+                if isinstance(status, int) and not isinstance(status, bool) and status in (401, 403, 407, 429):
+                    return super().check_session_health(**kwargs)
+                reason = 'unexpected_frame_chain'
         if not reason:
             return super().check_session_health(**kwargs)
         seq = None
         if kwargs.get('record_audit', True):
-            seq = self._record_audit(
-                audit=kwargs.get('audit'),
-                leg=kwargs.get('leg'),
-                state=kwargs.get('state', 'SESSION_CHECK'),
-                action='check_login',
-                outcome='needs_attention',
-                error=reason,
-            )
+            prev_suppress = self._suppress_audit_io
+            self._suppress_audit_io = suppress_audit_io
+            try:
+                seq = self._record_audit(
+                    audit=kwargs.get('audit'),
+                    leg=kwargs.get('leg'),
+                    state=kwargs.get('state', 'SESSION_CHECK'),
+                    action='check_login',
+                    outcome='needs_attention',
+                    error=reason,
+                )
+            except Exception:
+                seq = None
+            finally:
+                self._suppress_audit_io = prev_suppress
         return SessionHealthResult(
             self.bookmaker,
             SessionHealthStatus.NEEDS_ATTENTION,
@@ -713,7 +761,7 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
         self._event_id = fixture
         self._match_url = match_url
         kwargs['clear_betslip_if_non_empty'] = False
-        kwargs['allow_balance_below_stake'] = False
+        kwargs.setdefault('allow_balance_below_stake', False)
         return super().prepare_leg(match_url, *args, **kwargs)
 
     def _parse_live_match_rows(self) -> list[dict[str, object]]:

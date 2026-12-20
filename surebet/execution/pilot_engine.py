@@ -82,9 +82,11 @@ from .pilot_contracts import (
     pilot_pair,
     PILOT_HARD_DAILY_LIMIT,
     PILOT_HARD_MAX_STAKE_EUR,
+    PILOT_KICKOFF_TOO_CLOSE_SKIP_REASON,
     PILOT_LEG1_BOOKMAKER,
     PILOT_LEG2_BOOKMAKER,
     PILOT_MIN_STAKE_EUR,
+    PILOT_PRE_KICKOFF_GUARD_SEC,
     PILOT_TIMEZONE,
     PilotAdapterAnomalyError,
     PilotAnomalyCode,
@@ -1323,6 +1325,9 @@ class PilotGate:
                     blocks.append("invalid_event_start")
                 elif now >= float(ev_start):
                     blocks.append("event_already_started")
+                elif (float(ev_start) - now) < PILOT_PRE_KICKOFF_GUARD_SEC:
+                    if PILOT_KICKOFF_TOO_CLOSE_SKIP_REASON not in blocks:
+                        blocks.append(PILOT_KICKOFF_TOO_CLOSE_SKIP_REASON)
             if isinstance(lg.price, float) or parse_price_fraction(lg.price) is None:
                 blocks.append(f"leg{idx}_invalid_price")
 

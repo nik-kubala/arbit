@@ -399,6 +399,64 @@ console.log(JSON.stringify({{
         with self.assertRaises(LiveExecutionForbiddenError):
             ad.prepare_leg(url, "Zápas", "1", 5, "2.00", fixture="4015890")
 
+        # Explicit allow_balance_below_stake=True is forwarded for both Synottip adapters.
+        captured_true = {}
+        ad_true = SynottipDryRunAdapter(drv)
+        with patch.object(
+            SynottipDryRunAdapter.__mro__[1],
+            "prepare_leg",
+            lambda self, m_url, *a, **kw: captured_true.update(kw) or "ok",
+        ):
+            self.assertEqual(
+                ad_true.prepare_leg(
+                    url,
+                    "Zápas",
+                    "1",
+                    5,
+                    "2.00",
+                    fixture="4015890",
+                    clear_betslip_if_non_empty=True,
+                    allow_balance_below_stake=True,
+                ),
+                "ok",
+            )
+        self.assertFalse(captured_true["clear_betslip_if_non_empty"])
+        self.assertTrue(captured_true["allow_balance_below_stake"])
+
+        leg_default = {}
+        leg_true = {}
+        leg_ad = SynottipAdapter(drv)
+        with patch.object(
+            SynottipAdapter.__mro__[1],
+            "prepare_leg",
+            lambda self, *a, **kw: leg_default.update(kw) or "ok",
+        ):
+            self.assertEqual(
+                leg_ad.prepare_leg(url, "Zápas", "1", 5, "2.00", clear_betslip_if_non_empty=True),
+                "ok",
+            )
+        self.assertFalse(leg_default["clear_betslip_if_non_empty"])
+        self.assertFalse(leg_default["allow_balance_below_stake"])
+        with patch.object(
+            SynottipAdapter.__mro__[1],
+            "prepare_leg",
+            lambda self, *a, **kw: leg_true.update(kw) or "ok",
+        ):
+            self.assertEqual(
+                leg_ad.prepare_leg(
+                    url,
+                    "Zápas",
+                    "1",
+                    5,
+                    "2.00",
+                    clear_betslip_if_non_empty=True,
+                    allow_balance_below_stake=True,
+                ),
+                "ok",
+            )
+        self.assertFalse(leg_true["clear_betslip_if_non_empty"])
+        self.assertTrue(leg_true["allow_balance_below_stake"])
+
     def test_guest_reason_stale_target_reset_and_atomic_blur_and_duplicate_payout(self) -> None:
         item_ok = _FakeEl(children={".label-text": [_FakeEl("Eventuálna výhra")], ".fake-input .value": [_FakeEl("9,75 €")]})
         item_bad = _FakeEl(children={".label-text": [_FakeEl("Eventuálna výhra")], ".fake-input .value": [_FakeEl("???")]})
@@ -468,6 +526,43 @@ class TestTipsportDryRunAdapter(unittest.TestCase):
         self.assertEqual(res.status, AdapterPrepareStatus.SESSION_UNHEALTHY)
         with self.assertRaises(LiveExecutionForbiddenError):
             ad.prepare_leg(self.URL, "Výsledok", "Alpha", 5, "2.00", fixture="123")
+
+        captured_default = {}
+        ad_def = TipsportDryRunAdapter(drv)
+        with patch.object(
+            TipsportDryRunAdapter.__mro__[1],
+            "prepare_leg",
+            lambda self, m_url, *a, **kw: captured_default.update(kw) or "ok",
+        ):
+            self.assertEqual(
+                ad_def.prepare_leg(self.URL, "Výsledok", "Alpha", 5, "2.00", fixture="123", clear_betslip_if_non_empty=True),
+                "ok",
+            )
+        self.assertFalse(captured_default["clear_betslip_if_non_empty"])
+        self.assertFalse(captured_default["allow_balance_below_stake"])
+
+        captured_true = {}
+        ad_true = TipsportDryRunAdapter(drv)
+        with patch.object(
+            TipsportDryRunAdapter.__mro__[1],
+            "prepare_leg",
+            lambda self, m_url, *a, **kw: captured_true.update(kw) or "ok",
+        ):
+            self.assertEqual(
+                ad_true.prepare_leg(
+                    self.URL,
+                    "Výsledok",
+                    "Alpha",
+                    5,
+                    "2.00",
+                    fixture="123",
+                    clear_betslip_if_non_empty=True,
+                    allow_balance_below_stake=True,
+                ),
+                "ok",
+            )
+        self.assertFalse(captured_true["clear_betslip_if_non_empty"])
+        self.assertTrue(captured_true["allow_balance_below_stake"])
 
     def test_selection_identity_overlay_refusal_and_leg_verification(self) -> None:
         key = "789||456||2.10||123"
@@ -591,6 +686,28 @@ class TestStakeDryRunAdapter(unittest.TestCase):
             )
         self.assertFalse(captured["clear_betslip_if_non_empty"])
         self.assertFalse(captured["allow_balance_below_stake"])
+        captured_true = {}
+        ad_true = StakeDryRunAdapter(drv)
+        with patch.object(
+            StakeDryRunAdapter.__mro__[1],
+            "prepare_leg",
+            lambda self, m_url, *a, **kw: captured_true.update(kw) or "ok",
+        ):
+            self.assertEqual(
+                ad_true.prepare_leg(
+                    self.URL,
+                    "1x2",
+                    "Liverpool",
+                    5,
+                    "1.90",
+                    fixture="fx-1",
+                    clear_betslip_if_non_empty=True,
+                    allow_balance_below_stake=True,
+                ),
+                "ok",
+            )
+        self.assertFalse(captured_true["clear_betslip_if_non_empty"])
+        self.assertTrue(captured_true["allow_balance_below_stake"])
         _, cands = ad._find_selection_candidates(
             market="1x2", selection="Liverpool", market_id="m-1", selection_id="s-1", event_name="Liverpool - Tottenham"
         )
@@ -743,6 +860,28 @@ class TestMonacoBetDryRunAdapter(unittest.TestCase):
             )
         self.assertFalse(captured["clear_betslip_if_non_empty"])
         self.assertFalse(captured["allow_balance_below_stake"])
+        captured_true = {}
+        ad3 = MonacoBetDryRunAdapter(top)
+        with patch.object(
+            MonacoBetDryRunAdapter.__mro__[1],
+            "prepare_leg",
+            lambda self, m_url, *a, **kw: captured_true.update(kw) or "ok",
+        ):
+            self.assertEqual(
+                ad3.prepare_leg(
+                    self.PORTAL,
+                    "1x2",
+                    "Kiel",
+                    5,
+                    "1.40",
+                    fixture="m-1",
+                    clear_betslip_if_non_empty=True,
+                    allow_balance_below_stake=True,
+                ),
+                "ok",
+            )
+        self.assertFalse(captured_true["clear_betslip_if_non_empty"])
+        self.assertTrue(captured_true["allow_balance_below_stake"])
 
     def test_r27b_dualsoft_1x2_match_betslip_payout_clear_and_unsafe_submit(self) -> None:
         from surebet.execution.adapters.fortuna import _leg_labels
@@ -887,6 +1026,246 @@ class TestMonacoBetDryRunAdapter(unittest.TestCase):
         self.assertIn("_text(matching[0], 'span.value')", src)
         # Verify Synottip _wrapper JS handles MobX-like iterable errors (empty vs non-empty) cleanly.
         self.assertNotIn("Array.isArray(s.errors) ? s.errors.length === 0", src)
+
+    def _make_monaco_health_harness(self):
+        toggle = _FakeEl("", on_inner_text=lambda: "")
+        user_icon = _FakeEl("")
+        iframe_el = _FakeEl("")
+        ticket_el = _FakeEl(
+            "Kliknutím na kurz začnete stávkovať",
+            children={
+                "span.ticket-header--matches-nmb": [_FakeEl("0")],
+                "div.empty-ticket--wrapper": [_FakeEl("Kliknutím na kurz začnete stávkovať")],
+            },
+        )
+        client = _FakeCdpClient([{"targetId": "t-1", "type": "iframe", "url": self.OOPIF_URL}])
+        top = _FakeCdpDriver(
+            self.PORTAL,
+            {
+                'a.shf-button[data-test-role="menu__toggle menu__toggle--player"]': [toggle],
+                'a.shf-button[data-test-role="menu__toggle menu__toggle--player"] .monacobet-icon--user': [user_icon],
+                "iframe#dynamicIframe": [iframe_el],
+            },
+            client=client,
+        )
+        oopif_drv = _FakeCdpDriver(
+            self.OOPIF_URL,
+            {
+                "ds-ticket": [_FakeEl("", visible=False)],
+                "ds-ticket .ticket-wrapper": [ticket_el],
+                "span.ticket-header--matches-nmb": [_FakeEl("0")],
+                "div.empty-ticket--wrapper": [_FakeEl("Kliknutím na kurz začnete stávkovať")],
+            },
+            client=client,
+        )
+        ad = MonacoBetDryRunAdapter(top)
+        return client, top, oopif_drv, ad
+
+    def test_r32_monacobet_transport_error_and_http_5xx_short_circuit_without_oopif(self) -> None:
+        from surebet.execution.pilot_audit import AuditAttemptSession
+
+        client, top, oopif_drv, ad = self._make_monaco_health_harness()
+        oopif_calls = 0
+        shot_calls = 0
+        orig_oopif = ad._composite.oopif
+
+        def _counting_oopif():
+            nonlocal oopif_calls
+            oopif_calls += 1
+            return orig_oopif()
+
+        def _counting_shot(*, full_page: bool = False):
+            nonlocal shot_calls
+            del full_page
+            shot_calls += 1
+            return b"png"
+
+        ad._composite.oopif = _counting_oopif
+        top.screenshot = _counting_shot
+
+        class _FakePilotAudit(AuditAttemptSession):
+            def __init__(self):
+                self.steps = []
+
+            def record_step(self, **kwargs):
+                self.steps.append(kwargs)
+                return len(self.steps)
+
+        audit = _FakePilotAudit()
+        # 1. is_broken=True with record_audit=True must NOT touch oopif() or screenshot() or emit unexpected_frame_chain.
+        client.is_broken = True
+        with patch("surebet.execution.adapters.monacobet.ActiveCdpPageDriver", return_value=oopif_drv):
+            res_broken = ad.check_session_health(record_audit=True, audit=audit)
+        self.assertEqual(res_broken.status, SessionHealthStatus.NEEDS_ATTENTION)
+        self.assertFalse(res_broken.logged_in)
+        self.assertFalse(res_broken.healthy)
+        self.assertTrue(res_broken.needs_attention)
+        self.assertEqual(res_broken.attention_reason, "transport_error")
+        self.assertEqual(res_broken.detail, "transport_error")
+        self.assertNotEqual(res_broken.attention_reason, "unexpected_frame_chain")
+        self.assertEqual(res_broken.audit_step_seq, 1)
+        self.assertEqual(oopif_calls, 0)
+        self.assertEqual(shot_calls, 0)
+        client.is_broken = False
+
+        # 2. Non-empty response_meta.error_text -> transport_error without oopif().
+        with patch("surebet.execution.adapters.monacobet.ActiveCdpPageDriver", return_value=oopif_drv):
+            res_err = ad.check_session_health(
+                record_audit=True,
+                audit=audit,
+                response_meta={"error_text": "net::ERR_CONNECTION_RESET"},
+            )
+        self.assertEqual(res_err.attention_reason, "transport_error")
+        self.assertEqual(res_err.detail, "transport_error")
+        self.assertEqual(oopif_calls, 0)
+        self.assertEqual(shot_calls, 0)
+
+        # 3. HTTP 502 and 503 -> http_502 / http_503 (never unexpected_frame_chain, never oopif()).
+        for code in (502, 503):
+            with self.subTest(status=code):
+                with patch("surebet.execution.adapters.monacobet.ActiveCdpPageDriver", return_value=oopif_drv):
+                    res_5xx = ad.check_session_health(
+                        record_audit=True,
+                        audit=audit,
+                        response_meta={"status": code},
+                    )
+                self.assertEqual(res_5xx.status, SessionHealthStatus.NEEDS_ATTENTION)
+                self.assertTrue(res_5xx.needs_attention)
+                self.assertEqual(res_5xx.attention_reason, f"http_{code}")
+                self.assertEqual(res_5xx.detail, f"http_{code}")
+                self.assertEqual(oopif_calls, 0)
+
+        # 4. HTTP 401/403/407/429 remain strictly fail-closed via normal super() gate path (both with & without OOPIF).
+        for code in (401, 403, 407, 429):
+            with self.subTest(fail_closed_status=code, with_oopif=True):
+                with patch("surebet.execution.adapters.monacobet.ActiveCdpPageDriver", return_value=oopif_drv):
+                    res_4xx = ad.check_session_health(
+                        record_audit=False,
+                        response_meta={"status": code},
+                    )
+                self.assertFalse(res_4xx.healthy)
+                self.assertFalse(res_4xx.logged_in)
+                self.assertNotIn("unexpected_frame_chain", res_4xx.detail)
+                self.assertIn(str(code), res_4xx.detail)
+
+        client.targets.clear()
+        for code in (401, 403, 407, 429):
+            with self.subTest(fail_closed_status=code, with_oopif=False):
+                with patch("surebet.execution.adapters.monacobet.ActiveCdpPageDriver", return_value=oopif_drv):
+                    res_4xx = ad.check_session_health(
+                        record_audit=False,
+                        response_meta={"status": code},
+                    )
+                self.assertFalse(res_4xx.healthy)
+                self.assertFalse(res_4xx.logged_in)
+                self.assertNotIn("unexpected_frame_chain", res_4xx.detail)
+                self.assertIn(str(code), res_4xx.detail)
+
+    def test_r32_monacobet_check_login_2x_gate_slim_dom_and_fail_closed_gates(self) -> None:
+        from surebet.execution.adapters.monacobet import _MONACOBET_PLAYER_TOGGLE
+        from surebet.execution.readers.models import AccessGateKind, AccessGateSignals, AccessGateVerdict
+        from surebet.execution.readers.waf import detect_access_gate as real_detect
+
+        client, top, oopif_drv, ad = self._make_monaco_health_harness()
+        seen_views = []
+
+        def _counting_gate(page, bookmaker, response_meta=None, **kw):
+            seen_views.append(page.url)
+            return real_detect(page, bookmaker, response_meta=response_meta, **kw)
+
+        with (
+            patch("surebet.execution.adapters.monacobet.ActiveCdpPageDriver", return_value=oopif_drv),
+            patch("surebet.execution.adapters.monacobet.detect_access_gate", side_effect=_counting_gate),
+            patch("surebet.execution.adapters.base.detect_access_gate", side_effect=_counting_gate),
+        ):
+            res = ad.check_session_health(record_audit=False)
+        self.assertEqual(res.status, SessionHealthStatus.LOGGED_IN)
+        self.assertTrue(res.healthy)
+        # Exactly 2x total: 1x top frame + 1x OOPIF (NOT 3x).
+        self.assertEqual(seen_views, [self.PORTAL, self.OOPIF_URL])
+
+        # _capture_dom_html on auth/header selectors captures top-frame snippet (never full OOPIF outer_html(None)).
+        top_calls = []
+        oopif_calls = []
+
+        def _top_outer(sel=None):
+            top_calls.append(sel)
+            if sel == _MONACOBET_PLAYER_TOGGLE:
+                return '<a data-test-role="menu__toggle menu__toggle--player"><input type="password" value="secret">ok</a>'
+            return ""
+
+        def _oopif_outer(sel=None):
+            oopif_calls.append(sel)
+            return f"<div>oopif:{sel}</div>"
+
+        top.outer_html = _top_outer
+        oopif_drv.outer_html = _oopif_outer
+        with patch("surebet.execution.adapters.monacobet.ActiveCdpPageDriver", return_value=oopif_drv):
+            auth_html = ad._capture_dom_html((*ad.selectors.logged_in_indicators, "header"))
+            self.assertIsNotNone(auth_html)
+            self.assertIn("menu__toggle", auth_html)
+            self.assertNotIn("secret", auth_html)
+            self.assertEqual(top_calls[0], _MONACOBET_PLAYER_TOGGLE)
+            self.assertEqual(oopif_calls, [])
+            self.assertNotIn(None, top_calls)
+
+            # When no auth/header selector matches, return None (never fall back to full OOPIF outer_html(None)).
+            top.outer_html = lambda sel=None: (top_calls.append(sel) or "")
+            top_calls.clear()
+            oopif_calls.clear()
+            self.assertIsNone(ad._capture_dom_html((*ad.selectors.logged_in_indicators, "header")))
+            self.assertEqual(oopif_calls, [])
+            self.assertNotIn(None, top_calls)
+
+            # Betslip selectors still delegate to OOPIF via super()._capture_dom_html.
+            oopif_calls.clear()
+            slip_html = ad._capture_dom_html(ad.selectors.betslip_wrapper)
+            self.assertEqual(slip_html, "<div>oopif:ds-ticket .ticket-wrapper</div>")
+            self.assertEqual(oopif_calls, ["ds-ticket .ticket-wrapper"])
+
+        # Top-frame WAF / CAPTCHA / login_input / 2FA still fail closed.
+        for label, verdict in (
+            ("top_waf", AccessGateVerdict(True, AccessGateKind.CLOUDFLARE_WAF, "cf")),
+            ("top_captcha", AccessGateVerdict(True, AccessGateKind.CAPTCHA, "captcha")),
+            ("top_login", AccessGateVerdict(False, AccessGateKind.NONE, "", signals=AccessGateSignals(has_login_input=True))),
+        ):
+            with self.subTest(case=label):
+                with (
+                    patch("surebet.execution.adapters.monacobet.ActiveCdpPageDriver", return_value=oopif_drv),
+                    patch("surebet.execution.adapters.monacobet.detect_access_gate", return_value=verdict),
+                ):
+                    r = ad.check_session_health(record_audit=False)
+                    self.assertFalse(r.healthy)
+                    self.assertEqual(r.status, SessionHealthStatus.NEEDS_ATTENTION)
+
+        top.elements[ad.selectors.two_fa_selectors[0]] = [_FakeEl("2FA", visible=True)]
+        with patch("surebet.execution.adapters.monacobet.ActiveCdpPageDriver", return_value=oopif_drv):
+            r_2fa_top = ad.check_session_health(record_audit=False)
+        self.assertFalse(r_2fa_top.healthy)
+        self.assertEqual(r_2fa_top.attention_reason, "two_factor_challenge")
+        top.elements.pop(ad.selectors.two_fa_selectors[0], None)
+
+        # OOPIF WAF / CAPTCHA / login_input / 2FA still fail closed via super().
+        for label, verdict in (
+            ("oopif_waf", AccessGateVerdict(True, AccessGateKind.CLOUDFLARE_WAF, "cf")),
+            ("oopif_captcha", AccessGateVerdict(True, AccessGateKind.CAPTCHA, "captcha")),
+            ("oopif_login", AccessGateVerdict(False, AccessGateKind.NONE, "", signals=AccessGateSignals(has_login_input=True))),
+        ):
+            with self.subTest(case=label):
+                with (
+                    patch("surebet.execution.adapters.monacobet.ActiveCdpPageDriver", return_value=oopif_drv),
+                    patch("surebet.execution.adapters.base.detect_access_gate", return_value=verdict),
+                ):
+                    r = ad.check_session_health(record_audit=False)
+                    self.assertFalse(r.healthy)
+                    self.assertFalse(r.logged_in)
+
+        oopif_drv.elements[ad.selectors.two_fa_selectors[0]] = [_FakeEl("2FA", visible=True)]
+        with patch("surebet.execution.adapters.monacobet.ActiveCdpPageDriver", return_value=oopif_drv):
+            r_2fa_oopif = ad.check_session_health(record_audit=False)
+        self.assertFalse(r_2fa_oopif.healthy)
+        self.assertEqual(r_2fa_oopif.status, SessionHealthStatus.NEEDS_ATTENTION)
+        self.assertIn("2fa_selector:", r_2fa_oopif.attention_reason)
 
 
 if __name__ == "__main__":

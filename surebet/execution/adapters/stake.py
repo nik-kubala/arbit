@@ -293,7 +293,7 @@ class StakeDryRunAdapter(BaseBrowserExecutionAdapter):
         self._match_url = match_url
         self._target = None
         kwargs['clear_betslip_if_non_empty'] = False
-        kwargs['allow_balance_below_stake'] = False
+        kwargs.setdefault('allow_balance_below_stake', False)
         return super().prepare_leg(match_url, *args, **kwargs)
 
     @staticmethod

@@ -40,7 +40,7 @@ class SynottipAdapter(BaseBrowserExecutionAdapter):
         self._pick = None
         self._price = str(kwargs.get('expected_odds') or min_acceptable_odds)
         kwargs['clear_betslip_if_non_empty'] = False
-        kwargs['allow_balance_below_stake'] = False
+        kwargs.setdefault('allow_balance_below_stake', False)
         return super().prepare_leg(self._url, market, selection, stake_eur, min_acceptable_odds, **kwargs)
 
     def _clear_view(self):
@@ -224,7 +224,7 @@ class SynottipDryRunAdapter(_TiposPreparation):
             raise LiveExecutionForbiddenError('Unbound or repeated Synottip preparation')
         self._event_id = fixture
         kwargs['clear_betslip_if_non_empty'] = False
-        kwargs['allow_balance_below_stake'] = False
+        kwargs.setdefault('allow_balance_below_stake', False)
         return super().prepare_leg(match_url, *args, **kwargs)
 
     def _find_selection_candidates(self, **kwargs):

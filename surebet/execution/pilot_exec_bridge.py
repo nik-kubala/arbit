@@ -99,6 +99,7 @@ SKIP_REASON_LABELS_SK: dict[str, str] = {
     "exec_broker_unavailable": "Izolovaný exec-broker nie je dostupný",
     "non_exhaustive_market": "Trh nie je úplný 2-cestný arbitrážny pár",
     "event_already_started": "Zápas už začal (povolený len PREMATCH)",
+    "kickoff_too_close": "Príliš blízko výkopu (< 15 s do štartu zápasu)",
     "live_not_allowed": "LIVE zápasy sú v mikro-pilote zakázané",
     "insufficient_balance": "Nedostatočný zostatok na účte pre plánovaný vklad",
     "cooldown_active": "Čakacia doba medzi pokusmi (ochrana CPU PSI)",
@@ -139,6 +140,7 @@ def classify_skip_reason(blocks: Sequence[str], *, fallback: str = "") -> tuple[
         "missing_match_url",
         "cooldown_active",
         "dry_run_opp_cooldown",
+        "kickoff_too_close",
     ):
         if exact in cleaned or exact in fb:
             return _pick(exact)

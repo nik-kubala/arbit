@@ -271,7 +271,7 @@ class TipsportDryRunAdapter(BaseBrowserExecutionAdapter):
         self._event_id = fixture
         self._pick = None
         kwargs['clear_betslip_if_non_empty'] = False
-        kwargs['allow_balance_below_stake'] = False
+        kwargs.setdefault('allow_balance_below_stake', False)
         return super().prepare_leg(match_url, *args, **kwargs)
 
     def _find_selection_candidates(self, *, market, selection, selection_id=None, market_id=None, event_name=None):
