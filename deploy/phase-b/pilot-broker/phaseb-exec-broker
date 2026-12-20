@@ -53,12 +53,30 @@ from typing import Any, Callable, Mapping
 ALLOWED_BOOKMAKERS: frozenset[str] = frozenset(("FortunaSK", "NikeSK"))
 DEFAULT_PILOT_PAIR: tuple[str, str] = ("FortunaSK", "NikeSK")
 WARM_BOOKMAKER_ORDER: tuple[str, ...] = ("FortunaSK", "NikeSK", "Tipos")
-WARM_SLOT3_MIN_MEM_GIB: float = 12.0
+WARM_ALL_BOOKMAKER_ORDER: tuple[str, ...] = (
+    "FortunaSK",
+    "NikeSK",
+    "Tipos",
+    "Synottip",
+    "MonacoBetSK",
+    "Stake",
+    "TipsportSK",
+)
+WARM_ADMIT_MIN_MEM_GIB: float = 12.0
+WARM_SLOT3_MIN_MEM_GIB: float = WARM_ADMIT_MIN_MEM_GIB
+WARM_SHED_MIN_MEM_GIB: float = 11.4
 WARM_SHELL_URLS: dict[str, str] = {
     "FortunaSK": "https://www.ifortuna.sk/stavkovanie/vysledky",
     "NikeSK": "https://www.nike.sk/o-nas",
     "Tipos": "https://tipkurz.etipos.sk/sk/top-zapasy",
 }
+WARM_TIER23_SHELL_URLS: dict[str, str] = {
+    "Synottip": "https://sport.synottip.sk/",
+    "MonacoBetSK": "https://kurzy.monacobet.sk/kurzy",
+    "Stake": "https://stake.com/",
+    "TipsportSK": "https://www.tipsport.sk/",
+}
+WARM_ALL_SHELL_URLS: dict[str, str] = {**WARM_SHELL_URLS, **WARM_TIER23_SHELL_URLS}
 SPA_NAV_TIMEOUT_S: float = 2.0
 SPA_PARK_TIMEOUT_S: float = 2.0
 ALLOWED_OPS: frozenset[str] = frozenset(
@@ -310,6 +328,15 @@ def _should_use_warm_spa_shell(env: Mapping[str, str] | None = None) -> bool:
 
 _NIKE_MATCH_PATH_RE = re.compile(r"^/tipovanie/zapas/([^/?#]+)/?$")
 _TIPOS_MATCH_PATH_RE = re.compile(r"^/zapas/([0-9]+)(?:c[A-Za-z0-9]+)?/?$")
+_SYNOTTIP_MATCH_PATH_RE = re.compile(r"^/zapas/([0-9]+)(?:c[A-Za-z0-9]+)?/?$")
+_TIPSPORT_MATCH_PATH_RE = re.compile(r"^/kurzy/zapas/[\w-]+/([0-9]+)(?:/co-sa-tipuje)?/?$")
+_STAKE_MATCH_PATH_RE = re.compile(r"^/sports/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+){1,8}/?$")
+_TIER23_SHELL_HOSTS: dict[str, frozenset[str]] = {
+    "Synottip": frozenset({"sport.synottip.sk", "www.synottip.sk"}),
+    "MonacoBetSK": frozenset({"kurzy.monacobet.sk"}),
+    "Stake": frozenset({"stake.com"}),
+    "TipsportSK": frozenset({"www.tipsport.sk", "tipsport.sk"}),
+}
 
 
 def _url_origin_and_path(url: str) -> tuple[str, str, str]:
@@ -457,6 +484,36 @@ def _shell_ready_js(bookmaker: str, shell_path: str) -> str:
             f" if (!String(location.pathname || '').startsWith({norm_shell})) return false;"
             " return document.querySelectorAll('.event-detail-content [data-test-role=\"rate\"]').length === 0;"
         )
+    elif bookmaker == "Synottip":
+        body = (
+            "if (String(location.href || '').toLowerCase().includes('logout-rg')) return 'logout_rg';"
+            " if (anyVis('[data-test-role=\"login\"], [data-test-role=\"guest\"], input[type=\"password\"]')) return 'logged_out';"
+            f" if (!String(location.pathname || '').startsWith({norm_shell})) return false;"
+            " return document.querySelectorAll('.event-detail-content [data-test-role=\"rate\"]').length === 0"
+            " && (hasAny('.ticket-main-wrapper') || anyVis('a[data-test-role=\"menu__toggle menu__toggle--player\"]'));"
+        )
+    elif bookmaker == "MonacoBetSK":
+        body = (
+            f"if (norm(location.pathname) !== {norm_shell}) return false;"
+            " if (!anyVis('iframe#dynamicIframe')) return false;"
+            " if (anyVis('a.shf-button[data-test-role=\"menu__toggle menu__toggle--player\"]')) return true;"
+            " if (anyVis('button[data-test-role*=\"login\" i], a[href*=\"prihlas\" i], input[type=\"password\"]')) return 'logged_out';"
+            " return false;"
+        )
+    elif bookmaker == "Stake":
+        body = (
+            f"if (norm(location.pathname) !== {norm_shell}) return false;"
+            " if (anyVis('[data-testid=\"login-link\"], [data-testid=\"register-link\"], input[type=\"password\"]')) return 'logged_out';"
+            " return anyVis('[data-testid=\"user-dropdown-toggle\"], [data-testid=\"wallet-button\"]');"
+        )
+    elif bookmaker == "TipsportSK":
+        body = (
+            "const title = String(document.title || '').toLowerCase();"
+            " if (title.includes('chyba')) return 'logged_out';"
+            " if (anyVis('button#loginBtn, a[href*=\"prihlasenie\"], a[data-atid*=\"login\" i], button[data-atid*=\"login\" i], input[type=\"password\"]')) return 'logged_out';"
+            f" if (!String(location.pathname || '').startsWith({norm_shell})) return false;"
+            " return anyVis('a[href*=\"odhlas\" i], [data-atid*=\"logout\" i], [data-testid*=\"logout\" i], [data-atid*=\"account\" i]');"
+        )
     else:
         body = "return false;"
     return f"(() => {{ {helpers} {body} }})()"
@@ -572,7 +629,7 @@ def _park_warm_shell(
             disable_fn()
         return "about:blank"
 
-    shell_url = WARM_SHELL_URLS.get(bookmaker)
+    shell_url = WARM_ALL_SHELL_URLS.get(bookmaker)
     if not _should_use_warm_spa_shell(env) or not shell_url:
         return _fallback_blank()
 
@@ -585,11 +642,13 @@ def _park_warm_shell(
     if not shell_origin:
         return _fallback_blank()
 
-    if cur_origin == shell_origin:
+    if cur_origin == shell_origin and bookmaker in WARM_SHELL_URLS:
         if cur_path.rstrip("/") != shell_path.rstrip("/"):
             triggered = _eval_driver_js(driver, _spa_trigger_js(bookmaker, shell_path_search))
             if triggered is not True:
                 return _fallback_blank()
+        deadline_s = spa_timeout_s
+    elif cur_origin == shell_origin and cur_path.rstrip("/") == shell_path.rstrip("/"):
         deadline_s = spa_timeout_s
     else:
         enable_fn = getattr(driver, "ensure_network_enabled", None)
@@ -766,16 +825,41 @@ def _settling_ready_js(bookmaker: str, *, target_url: str = "") -> str:
                 ' return hasAny(".ticket-main-wrapper") && hasAny(".event-detail-content [data-test-role=\\"rate\\"]");'
             )
     elif bookmaker == "Synottip":
-        body = 'return hasAny(".ticket-main-wrapper") && hasAny(".event-detail-content [data-test-role=\\"rate\\"]");'
+        _, target_path, _ = _url_origin_and_path(target_url) if target_url else ("", "", "")
+        if target_path and not _SYNOTTIP_MATCH_PATH_RE.fullmatch(target_path):
+            body = (
+                'if (String(location.href || "").toLowerCase().includes("logout-rg")) return "logout_rg";'
+                ' return hasAny(".ticket-main-wrapper")'
+                ' || anyVis("a[data-test-role=\'menu__toggle menu__toggle--player\']")'
+                ' || anyVis("input[type=\'password\'], [data-test-role=\'login\']");'
+            )
+        else:
+            body = 'return hasAny(".ticket-main-wrapper") && hasAny(".event-detail-content [data-test-role=\\"rate\\"]");'
     elif bookmaker == "TipsportSK":
-        body = (
-            'const title = String(document.title || "").toLowerCase();'
-            ' return title.includes("chyba")'
-            ' || hasAny("[data-atid=\'odd\'], .btnRate, .oddValue, [data-testid*=\'odd\']")'
-            ' || anyVis("button#loginBtn, a[href*=\'prihlasenie\'], input[type=\'password\']");'
-        )
+        _, target_path, _ = _url_origin_and_path(target_url) if target_url else ("", "", "")
+        if target_path and not _TIPSPORT_MATCH_PATH_RE.fullmatch(target_path):
+            body = (
+                'const title = String(document.title || "").toLowerCase();'
+                ' return title.includes("chyba")'
+                ' || anyVis("a[href*=\'odhlas\' i], [data-atid*=\'logout\' i], [data-testid*=\'logout\' i], [data-atid*=\'account\' i]")'
+                ' || anyVis("button#loginBtn, a[href*=\'prihlasenie\'], a[data-atid*=\'login\' i], button[data-atid*=\'login\' i], input[type=\'password\']");'
+            )
+        else:
+            body = (
+                'const title = String(document.title || "").toLowerCase();'
+                ' return title.includes("chyba")'
+                ' || hasAny("[data-atid=\'odd\'], .btnRate, .oddValue, [data-testid*=\'odd\']")'
+                ' || anyVis("button#loginBtn, a[href*=\'prihlasenie\'], input[type=\'password\']");'
+            )
     elif bookmaker == "Stake":
-        body = 'return hasAny("[data-testid=\\"fixture-outcome\\"]") || hasAny("[data-testid=\\"login-link\\"]");'
+        _, target_path, _ = _url_origin_and_path(target_url) if target_url else ("", "", "")
+        if target_path and not _STAKE_MATCH_PATH_RE.fullmatch(target_path):
+            body = (
+                'return anyVis("[data-testid=\'user-dropdown-toggle\'], [data-testid=\'wallet-button\']")'
+                ' || anyVis("[data-testid=\'login-link\'], [data-testid=\'register-link\'], input[type=\'password\']");'
+            )
+        else:
+            body = 'return hasAny("[data-testid=\\"fixture-outcome\\"]") || hasAny("[data-testid=\\"login-link\\"]");'
     elif bookmaker == "MonacoBetSK":
         body = (
             'if (!anyVis("iframe#dynamicIframe")) return false;'
@@ -1011,12 +1095,194 @@ class _ManagedBrowserSlot:
         }
 
 
+def _build_dry_run_adapter(bookmaker: str, driver: Any) -> Any:
+    """Instantiate a fresh dry-run adapter for any non-live bookmaker slot."""
+    _ensure_repo_on_syspath()
+    if bookmaker == "Tipos":
+        from surebet.execution.adapters.tipos import TiposDryRunAdapter
+        return TiposDryRunAdapter(
+            driver,
+            poll_interval_s=BROKER_ADAPTER_POLL_INTERVAL_S,
+            minimal_prep_screenshots=True,
+        )
+    if bookmaker == "Synottip":
+        from surebet.execution.adapters.synottip import SynottipDryRunAdapter
+        return SynottipDryRunAdapter(
+            driver,
+            poll_interval_s=BROKER_ADAPTER_POLL_INTERVAL_S,
+            minimal_prep_screenshots=True,
+        )
+    if bookmaker == "TipsportSK":
+        from surebet.execution.adapters.tipsport import TipsportDryRunAdapter
+        return TipsportDryRunAdapter(
+            driver,
+            poll_interval_s=BROKER_ADAPTER_POLL_INTERVAL_S,
+            minimal_prep_screenshots=True,
+        )
+    if bookmaker == "Stake":
+        from surebet.execution.adapters.stake import StakeDryRunAdapter
+        return StakeDryRunAdapter(
+            driver,
+            poll_interval_s=BROKER_ADAPTER_POLL_INTERVAL_S,
+            minimal_prep_screenshots=True,
+        )
+    if bookmaker == "MonacoBetSK":
+        from surebet.execution.adapters.monacobet import MonacoBetDryRunAdapter
+        return MonacoBetDryRunAdapter(
+            driver,
+            poll_interval_s=BROKER_ADAPTER_POLL_INTERVAL_S,
+            minimal_prep_screenshots=True,
+        )
+    raise RuntimeError(f"unsupported_bookmaker:{bookmaker}")
+
+
+def _is_non_match_shell_url(bookmaker: str, url: str) -> bool:
+    _, path, _ = _url_origin_and_path(url)
+    if not path:
+        return False
+    if bookmaker == "Synottip":
+        return not _SYNOTTIP_MATCH_PATH_RE.fullmatch(path)
+    if bookmaker == "TipsportSK":
+        return not _TIPSPORT_MATCH_PATH_RE.fullmatch(path)
+    if bookmaker == "Stake":
+        return not _STAKE_MATCH_PATH_RE.fullmatch(path)
+    if bookmaker == "Tipos":
+        return not _TIPOS_MATCH_PATH_RE.fullmatch(path)
+    if bookmaker == "MonacoBetSK":
+        return True
+    return False
+
+
+def _should_use_tier23_shell_health(bookmaker: str, adapter: Any, target_url: str) -> bool:
+    if bookmaker not in ("Synottip", "Stake", "TipsportSK"):
+        return False
+    if not _is_non_match_shell_url(bookmaker, target_url):
+        return False
+    if getattr(adapter, "_event_id", None) is not None:
+        return False
+    cls_name = type(adapter).__name__
+    return cls_name in ("SynottipDryRunAdapter", "StakeDryRunAdapter", "TipsportDryRunAdapter")
+
+
+def _check_tier23_shell_session_health(
+    bookmaker: str,
+    drv: Any,
+    adapter: Any,
+    response_meta: Mapping[str, Any] | None = None,
+) -> Any:
+    """Strictly read-only shell-URL session check for unbound Tier 2/3 dry-run adapters."""
+    _ensure_repo_on_syspath()
+    from surebet.execution.adapters.base import SessionHealthResult, SessionHealthStatus
+    from surebet.execution.readers.models import AccessGateKind
+    from surebet.execution.readers.waf import detect_access_gate
+
+    now = time.time()
+    meta = dict(response_meta or {})
+    status_code = meta.get("status")
+    err_text = str(meta.get("error_text") or "")
+    cur_url = str(getattr(drv, "url", "") or meta.get("url") or "")
+    parsed = urlsplit(cur_url)
+    host = (parsed.hostname or "").lower()
+    allowed_hosts = _TIER23_SHELL_HOSTS.get(bookmaker, frozenset())
+
+    def _res(
+        st: SessionHealthStatus,
+        *,
+        logged_in: bool = False,
+        needs_attention: bool = False,
+        reason: str | None = None,
+        gate: AccessGateKind = AccessGateKind.NONE,
+        detail: str = "",
+    ) -> SessionHealthResult:
+        return SessionHealthResult(
+            bookmaker=bookmaker,
+            status=st,
+            logged_in=logged_in,
+            healthy=logged_in,
+            checked_at=now,
+            balance_minor=None,
+            currency="EUR",
+            needs_attention=needs_attention,
+            attention_reason=reason,
+            gate=gate,
+            detail=detail or reason or st.value,
+        )
+
+    if err_text:
+        return _res(SessionHealthStatus.NEEDS_ATTENTION, needs_attention=True, reason="navigation_error", detail=err_text[:120])
+    if isinstance(status_code, int) and status_code >= 400:
+        _http_gate_map = {
+            401: AccessGateKind.HTTP_401_UNAUTHORIZED,
+            403: AccessGateKind.HTTP_403_FORBIDDEN,
+            407: AccessGateKind.HTTP_407_PROXY_AUTH,
+            429: AccessGateKind.HTTP_429_RATE_LIMIT,
+        }
+        gate_kind = _http_gate_map.get(status_code, AccessGateKind.UNEXPECTED_HTML)
+        return _res(SessionHealthStatus.NEEDS_ATTENTION, needs_attention=True, reason=f"http_{status_code}", gate=gate_kind, detail=f"http_{status_code}")
+    if "logout-rg" in cur_url.lower():
+        return _res(SessionHealthStatus.LOGGED_OUT, detail="logout_rg")
+    if parsed.scheme != "https" or host not in allowed_hosts:
+        return _res(SessionHealthStatus.NEEDS_ATTENTION, needs_attention=True, reason="unexpected_origin", detail=f"host:{host}")
+
+    gate_res = detect_access_gate(drv.readonly_page_view(), bookmaker)
+    if gate_res.blocked:
+        return _res(SessionHealthStatus.NEEDS_ATTENTION, needs_attention=True, reason=gate_res.kind.value, gate=gate_res.kind, detail=gate_res.kind.value)
+    if gate_res.signals.has_login_input:
+        return _res(SessionHealthStatus.LOGGED_OUT, detail="visible_login_input")
+
+    def _any_vis(selector: str) -> bool:
+        try:
+            return any(el.is_visible() for el in drv.query_all(selector))
+        except Exception:
+            return False
+
+    if bookmaker == "Synottip":
+        if _any_vis('[data-test-role="login"], [data-test-role="guest"], input[type="password"]'):
+            return _res(SessionHealthStatus.LOGGED_OUT, detail="synottip_guest")
+        wrapper = adapter._wrapper() if callable(getattr(adapter, "_wrapper", None)) else None
+        if isinstance(wrapper, (list, tuple)) and wrapper:
+            if wrapper[0] is False:
+                return _res(SessionHealthStatus.LOGGED_OUT, detail="synottip_guest")
+            if wrapper[0] is True:
+                return _res(SessionHealthStatus.LOGGED_IN, logged_in=True, detail="synottip_shell_ok")
+        if (
+            _any_vis('a[data-test-role="menu__toggle menu__toggle--player"]')
+            and _any_vis('a[data-test-role="header--deposit"]')
+        ):
+            return _res(SessionHealthStatus.LOGGED_IN, logged_in=True, detail="synottip_shell_account")
+        return _res(SessionHealthStatus.LOGGED_OUT, detail="synottip_shell_unverified")
+
+    if bookmaker == "Stake":
+        if _any_vis('[data-testid="login-link"], [data-testid="register-link"], input[type="password"]'):
+            return _res(SessionHealthStatus.LOGGED_OUT, detail="stake_logged_out")
+        if _any_vis('[data-testid="user-dropdown-toggle"], [data-testid="wallet-button"]'):
+            return _res(SessionHealthStatus.LOGGED_IN, logged_in=True, detail="stake_shell_ok")
+        return _res(SessionHealthStatus.LOGGED_OUT, detail="stake_shell_unverified")
+
+    if bookmaker == "TipsportSK":
+        title = ""
+        try:
+            title = str(drv.title() or "").lower()
+        except Exception:
+            title = ""
+        if "chyba" in title:
+            return _res(SessionHealthStatus.NEEDS_ATTENTION, needs_attention=True, reason="tipsport_error_page", detail="tipsport_chyba")
+        if _any_vis('button#loginBtn, a[href*="prihlasenie"], a[data-atid*="login" i], button[data-atid*="login" i], input[type="password"]'):
+            return _res(SessionHealthStatus.LOGGED_OUT, detail="tipsport_logged_out")
+        if _any_vis('a[href*="odhlas" i], [data-atid*="logout" i], [data-testid*="logout" i], [data-test-role*="logout" i]'):
+            return _res(SessionHealthStatus.LOGGED_IN, logged_in=True, detail="tipsport_shell_ok")
+        return _res(SessionHealthStatus.LOGGED_OUT, detail="tipsport_shell_unverified")
+
+    return _res(SessionHealthStatus.LOGGED_OUT, detail="unverified")
+
+
 class _WarmBrowserPoolManager:
-    """Manages up to 3 independent pre-warmed Chromium slots (``FortunaSK`` + ``NikeSK`` + ``Tipos``).
+    """Manages priority-ordered, RAM-gated pre-warmed Chromium slots across all 7 bookmakers.
 
     Guarantees:
-    - Staggered CPU-PSI-gated startup (``FortunaSK`` -> ``NikeSK`` -> RAM-guarded ``Tipos``
-      with ``WARM_SLOT3_MIN_MEM_GIB=12.0``); NEVER launches cold browsers simultaneously.
+    - Staggered CPU-PSI-gated startup (``FortunaSK`` -> ``NikeSK`` -> RAM-guarded Tier 1/2/3
+      with ``WARM_ADMIT_MIN_MEM_GIB=12.0`` and reverse-priority shedding below
+      ``WARM_SHED_MIN_MEM_GIB=11.4``); NEVER launches cold browsers simultaneously.
     - Isolated per-slot fail-closed proxy relay, isolated Xvfb display (passed strictly via child
       ``env``, never mutating process-global ``os.environ["DISPLAY"]``), isolated CDP port, 1 tab.
     - Parked on lightest verified same-origin shell (``about:blank`` fallback / kill-switch) with
@@ -1062,7 +1328,9 @@ class _WarmBrowserPoolManager:
 
         self._desired_warm: bool = False
         self._desired_reason: str = "mode_off"
-        self._slot_holdoff_until: dict[str, float] = {bk: 0.0 for bk in WARM_BOOKMAKER_ORDER}
+        self._logged_in_warm_bks: tuple[str, ...] | None = None
+        self._busy_bookmakers_fn: Callable[[], frozenset[str]] | None = None
+        self._slot_holdoff_until: dict[str, float] = {bk: 0.0 for bk in WARM_ALL_BOOKMAKER_ORDER}
         self._warm_gen: int = 0
         self._warm_cancel_event = threading.Event()
         self._warm_thread: threading.Thread | None = None
@@ -1093,12 +1361,23 @@ class _WarmBrowserPoolManager:
         with self._pool_lock:
             return self._desired_warm
 
+    def eligible_warm_bookmakers(self) -> tuple[str, ...]:
+        with self._pool_lock:
+            logged_in = self._logged_in_warm_bks
+        if logged_in is None:
+            return WARM_BOOKMAKER_ORDER
+        logged_set = frozenset(logged_in)
+        return tuple(
+            bk for bk in WARM_ALL_BOOKMAKER_ORDER
+            if bk in DEFAULT_PILOT_PAIR or bk in logged_set
+        )
+
     @property
     def active_bookmaker(self) -> str | None:
         with self._pool_lock:
             if self._last_active_bookmaker and self._is_slot_alive_locked(self._slots[self._last_active_bookmaker]):
                 return self._last_active_bookmaker
-            for bk in WARM_BOOKMAKER_ORDER:
+            for bk in WARM_ALL_BOOKMAKER_ORDER:
                 if self._is_slot_alive_locked(self._slots[bk]):
                     return bk
             return None
@@ -1106,7 +1385,7 @@ class _WarmBrowserPoolManager:
     @property
     def tab_count(self) -> int:
         with self._pool_lock:
-            for bk in WARM_BOOKMAKER_ORDER:
+            for bk in WARM_ALL_BOOKMAKER_ORDER:
                 if self._slots[bk].tab_count > 0:
                     return self._slots[bk].tab_count
             return 0
@@ -1134,11 +1413,56 @@ class _WarmBrowserPoolManager:
                 return False
             return slot.state in ("ready", "busy") and slot.browser_mode == "warm"
 
-    def _slot3_mem_ok(self) -> tuple[bool, float | None]:
+    def _admit_mem_ok(self) -> tuple[bool, float | None]:
         mem = _read_mem_avail_gib(self._meminfo_path)
-        if mem is not None and mem < WARM_SLOT3_MIN_MEM_GIB:
+        if mem is not None and mem < WARM_ADMIT_MIN_MEM_GIB:
             return False, mem
         return True, mem
+
+    def _slot3_mem_ok(self) -> tuple[bool, float | None]:
+        return self._admit_mem_ok()
+
+    def _maybe_shed_warm_slots(
+        self,
+        *,
+        exclude: frozenset[str] | set[str] = frozenset(),
+        busy_bookmakers: frozenset[str] | set[str] | None = None,
+    ) -> list[str]:
+        """Auto-shed non-busy non-primary warm slots in reverse priority when MemAvailable < 11.4 GiB."""
+        mem = _read_mem_avail_gib(self._meminfo_path)
+        if mem is None or mem >= WARM_SHED_MIN_MEM_GIB:
+            return []
+        busy: set[str] = set(exclude)
+        if busy_bookmakers is not None:
+            busy.update(busy_bookmakers)
+        cb = self._busy_bookmakers_fn
+        if callable(cb):
+            try:
+                busy.update(cb())
+            except Exception:
+                pass
+        shed: list[str] = []
+        for bk in reversed(WARM_ALL_BOOKMAKER_ORDER):
+            if bk in DEFAULT_PILOT_PAIR or bk in busy:
+                continue
+            cur_mem = _read_mem_avail_gib(self._meminfo_path)
+            if cur_mem is None or cur_mem >= WARM_SHED_MIN_MEM_GIB:
+                break
+            slot = self._slots.get(bk)
+            if slot is None:
+                continue
+            if not slot.lock.acquire(blocking=False):
+                continue
+            try:
+                if bk in busy or slot.state in ("busy", "warming"):
+                    continue
+                if slot.adapter is None and slot.proc is None and slot.xvfb is None and slot.relay_cm is None and slot.state == "off":
+                    continue
+                self._close_slot_locked(slot)
+                shed.append(bk)
+            finally:
+                slot.lock.release()
+        return shed
 
     def check_host_guard(self, *, for_warm: bool = False) -> tuple[bool, str, str]:
         psi = _read_cpu_psi_avg10(self._cpu_psi_path)
@@ -1518,41 +1842,8 @@ class _WarmBrowserPoolManager:
                     poll_interval_s=BROKER_ADAPTER_POLL_INTERVAL_S,
                     minimal_prep_screenshots=True,
                 )
-            elif bookmaker == "Tipos":
-                from surebet.execution.adapters.tipos import TiposDryRunAdapter
-                slot.adapter = TiposDryRunAdapter(
-                    slot.driver,
-                    poll_interval_s=BROKER_ADAPTER_POLL_INTERVAL_S,
-                    minimal_prep_screenshots=True,
-                )
-            elif bookmaker == "Synottip":
-                from surebet.execution.adapters.synottip import SynottipDryRunAdapter
-                slot.adapter = SynottipDryRunAdapter(
-                    slot.driver,
-                    poll_interval_s=BROKER_ADAPTER_POLL_INTERVAL_S,
-                    minimal_prep_screenshots=True,
-                )
-            elif bookmaker == "TipsportSK":
-                from surebet.execution.adapters.tipsport import TipsportDryRunAdapter
-                slot.adapter = TipsportDryRunAdapter(
-                    slot.driver,
-                    poll_interval_s=BROKER_ADAPTER_POLL_INTERVAL_S,
-                    minimal_prep_screenshots=True,
-                )
-            elif bookmaker == "Stake":
-                from surebet.execution.adapters.stake import StakeDryRunAdapter
-                slot.adapter = StakeDryRunAdapter(
-                    slot.driver,
-                    poll_interval_s=BROKER_ADAPTER_POLL_INTERVAL_S,
-                    minimal_prep_screenshots=True,
-                )
-            elif bookmaker == "MonacoBetSK":
-                from surebet.execution.adapters.monacobet import MonacoBetDryRunAdapter
-                slot.adapter = MonacoBetDryRunAdapter(
-                    slot.driver,
-                    poll_interval_s=BROKER_ADAPTER_POLL_INTERVAL_S,
-                    minimal_prep_screenshots=True,
-                )
+            elif bookmaker in NON_LIVE_BOOKMAKERS:
+                slot.adapter = _build_dry_run_adapter(bookmaker, slot.driver)
             else:
                 raise RuntimeError(f"unsupported_bookmaker:{bookmaker}")
             slot.parked_url = "about:blank"
@@ -1577,6 +1868,7 @@ class _WarmBrowserPoolManager:
         Reuses a live warm slot (``browser_mode="warm"``) or transparently cold-launches a
         replacement slot (``browser_mode="cold_fallback"``) if the slot was off or crashed.
         """
+        self._maybe_shed_warm_slots(exclude={bookmaker})
         slot = self._slots[bookmaker]
         with slot.lock:
             t0 = time.monotonic()
@@ -1586,16 +1878,17 @@ class _WarmBrowserPoolManager:
                 enable_fn = getattr(slot.driver, "ensure_network_enabled", None)
                 if callable(enable_fn):
                     enable_fn()
-                if bookmaker == "Tipos":
+                if bookmaker in NON_LIVE_BOOKMAKERS:
                     _ensure_repo_on_syspath()
                     from surebet.execution.adapters.driver import ActiveCdpPageDriver
                     if self._slot_launcher is None or isinstance(slot.driver, ActiveCdpPageDriver):
-                        from surebet.execution.adapters.tipos import TiposDryRunAdapter
-                        slot.adapter = TiposDryRunAdapter(
-                            slot.driver,
-                            poll_interval_s=BROKER_ADAPTER_POLL_INTERVAL_S,
-                            minimal_prep_screenshots=True,
-                        )
+                        detach_fn = getattr(slot.adapter, "detach_oopif", None)
+                        if callable(detach_fn):
+                            try:
+                                detach_fn()
+                            except Exception:
+                                pass
+                        slot.adapter = _build_dry_run_adapter(bookmaker, slot.driver)
                 if pilot_guard is not None and slot.adapter is not None:
                     slot.adapter._pilot_guard = pilot_guard
                 slot.state = "busy"
@@ -1689,7 +1982,7 @@ class _WarmBrowserPoolManager:
                 self._close_slot_locked(slot, mark_error="betslip_clear_unverified")
                 return None
             parked = "about:blank"
-            use_shell = _should_use_warm_spa_shell() and bookmaker in WARM_SHELL_URLS
+            use_shell = _should_use_warm_spa_shell() and bookmaker in WARM_ALL_SHELL_URLS
             park_shell_fn = getattr(slot.driver, "park_shell", None) if use_shell else None
             park_blank_fn = getattr(slot.driver, "park_blank", None)
             if callable(park_shell_fn):
@@ -1728,7 +2021,7 @@ class _WarmBrowserPoolManager:
             return parked
 
     def park_all_live(self, *, clear_betslip: bool = False, audit: Any = None) -> None:
-        for bk in WARM_BOOKMAKER_ORDER:
+        for bk in WARM_ALL_BOOKMAKER_ORDER:
             self.park_slot(bk, clear_betslip=clear_betslip, audit=audit)
 
     def close_slot(self, bookmaker: str) -> None:
@@ -1766,12 +2059,30 @@ class _WarmBrowserPoolManager:
         return round(sum(vals), 1)
 
     def warm_status(self) -> dict[str, Any]:
+        # Fast non-blocking RAM shed check strictly outside slot.lock / _pool_lock.
+        self._maybe_shed_warm_slots()
+
+        with self._pool_lock:
+            logged_in = self._logged_in_warm_bks
+            desired = self._desired_warm
+            reason = self._desired_reason
+            warming = self._warming_active
+            tearing = self._tearing_down
+            updated_at = self._updated_at
+
+        logged_set = frozenset(logged_in) if logged_in is not None else frozenset()
+        visible_bks = list(WARM_BOOKMAKER_ORDER)
         browsers: dict[str, dict[str, Any]] = {}
         rss_vals: list[float] = []
-        for bk in WARM_BOOKMAKER_ORDER:
+        for bk in WARM_ALL_BOOKMAKER_ORDER:
             slot = self._slots[bk]
+            include_extra = bk in WARM_BOOKMAKER_ORDER or bk in logged_set
             with slot.lock:
                 self._refresh_slot_liveness_locked(slot)
+                if not include_extra and slot.state == "off":
+                    continue
+                if bk not in visible_bks:
+                    visible_bks.append(bk)
                 snap = slot.snapshot()
                 if self._close_failed and slot.state != "off":
                     snap.update(state="error", last_error=CLOSE_UNCONFIRMED)
@@ -1779,32 +2090,29 @@ class _WarmBrowserPoolManager:
                 if snap["rss_mib"] is not None:
                     rss_vals.append(float(snap["rss_mib"]))
 
-        with self._pool_lock:
-            desired = self._desired_warm
-            reason = self._desired_reason
-            warming = self._warming_active
-            tearing = self._tearing_down
-            updated_at = self._updated_at
-
-        states = [browsers[bk]["state"] for bk in WARM_BOOKMAKER_ORDER]
-        ok_mem3, _mem3 = self._slot3_mem_ok()
-        tipos_optional_off = (not ok_mem3) and browsers.get("Tipos", {}).get("state") == "off"
-        required_states = (
-            [browsers[bk]["state"] for bk in DEFAULT_PILOT_PAIR]
-            if tipos_optional_off
-            else states
+        eligible_bks = (
+            tuple(bk for bk in WARM_ALL_BOOKMAKER_ORDER if bk in DEFAULT_PILOT_PAIR or bk in logged_set)
+            if logged_in is not None
+            else WARM_BOOKMAKER_ORDER
         )
+        all_states = [browsers[bk]["state"] for bk in visible_bks if bk in browsers]
+        ok_admit, _mem_admit = self._admit_mem_ok()
+        required_states = [
+            browsers[bk]["state"]
+            for bk in eligible_bks
+            if bk in DEFAULT_PILOT_PAIR or ok_admit or browsers.get(bk, {}).get("state") != "off"
+        ]
         if self.has_unconfirmed_close or any(b["last_error"] == CLOSE_UNCONFIRMED for b in browsers.values()):
             pool_state = "degraded"
             reason = CLOSE_UNCONFIRMED
         elif tearing:
             pool_state = "tearing_down"
         elif not desired:
-            if all(s in ("off", "error") for s in states):
+            if all(s in ("off", "error") for s in all_states):
                 pool_state = "off"
             else:
                 pool_state = "tearing_down"
-        elif warming or any(s == "warming" for s in states):
+        elif warming or any(s == "warming" for s in all_states):
             pool_state = "warming"
         elif all(s in ("ready", "busy") for s in required_states):
             pool_state = "ready"
@@ -1829,7 +2137,8 @@ class _WarmBrowserPoolManager:
     ) -> None:
         launched_count = 0
         try:
-            for bk in WARM_BOOKMAKER_ORDER:
+            eligible_bks = self.eligible_warm_bookmakers()
+            for bk in eligible_bks:
                 with self._pool_lock:
                     if gen != self._warm_gen or not self._desired_warm or self._warm_cancel_event.is_set():
                         return
@@ -1842,9 +2151,9 @@ class _WarmBrowserPoolManager:
                     if self.has_unconfirmed_close:
                         return
 
-                if bk == "Tipos":
-                    ok_mem3, _mem3 = self._slot3_mem_ok()
-                    if not ok_mem3:
+                if bk not in DEFAULT_PILOT_PAIR:
+                    ok_admit, _mem_admit = self._admit_mem_ok()
+                    if not ok_admit:
                         with slot.lock:
                             if self.has_unconfirmed_close:
                                 return
@@ -1861,6 +2170,19 @@ class _WarmBrowserPoolManager:
                     with self._pool_lock:
                         if gen != self._warm_gen or not self._desired_warm:
                             return
+
+                if bk not in DEFAULT_PILOT_PAIR:
+                    ok_admit_now, _mem_now = self._admit_mem_ok()
+                    if not ok_admit_now:
+                        with slot.lock:
+                            if self.has_unconfirmed_close:
+                                return
+                            slot.state = "off"
+                            slot.browser_mode = "off"
+                            slot.last_error = None
+                        with self._pool_lock:
+                            self._updated_at = time.time()
+                        continue
 
                 ok_g, g_code, g_msg = self.check_host_guard(for_warm=True)
                 if not ok_g:
@@ -1901,7 +2223,7 @@ class _WarmBrowserPoolManager:
                             self._updated_at = time.time()
                         self._launch_slot_locked(slot)
                         # Park on lightest same-origin shell (or about:blank fallback / kill-switch)
-                        use_shell = _should_use_warm_spa_shell() and bk in WARM_SHELL_URLS
+                        use_shell = _should_use_warm_spa_shell() and bk in WARM_ALL_SHELL_URLS
                         park_shell_fn = getattr(slot.driver, "park_shell", None) if use_shell else None
                         park_blank_fn = getattr(slot.driver, "park_blank", None)
                         if callable(park_shell_fn):
@@ -1953,6 +2275,7 @@ class _WarmBrowserPoolManager:
         reason: str = "",
         blocking: bool = False,
         clear_holdoff: bool = False,
+        logged_in_bookmakers: list[str] | tuple[str, ...] | None = None,
         lock_acquire: Callable[[str], bool] | None = None,
         lock_release: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
@@ -1963,6 +2286,7 @@ class _WarmBrowserPoolManager:
                 self._warm_cancel_event.set()
                 self._desired_warm = False
                 self._desired_reason = str(reason or "mode_off")[:120]
+                self._logged_in_warm_bks = None
                 self._tearing_down = True
                 self._warming_active = False
                 self._updated_at = time.time()
@@ -1978,21 +2302,66 @@ class _WarmBrowserPoolManager:
         if self.has_unconfirmed_close:
             return self.warm_status()
 
+        self._maybe_shed_warm_slots()
+
+        normalized_logged_in: tuple[str, ...] | None = None
+        if logged_in_bookmakers is not None:
+            valid_set = {
+                bk for bk in logged_in_bookmakers
+                if isinstance(bk, str) and bk in WARM_ALL_BOOKMAKER_ORDER
+            }
+            normalized_logged_in = tuple(
+                bk for bk in WARM_ALL_BOOKMAKER_ORDER
+                if bk in DEFAULT_PILOT_PAIR or bk in valid_set
+            )
+
         now_m = time.monotonic()
         with self._pool_lock:
             self._desired_warm = True
             self._desired_reason = str(reason or "mode_dry_run")[:120]
+            if normalized_logged_in is not None:
+                self._logged_in_warm_bks = normalized_logged_in
+            eff_logged = self._logged_in_warm_bks
+            eff_order = (
+                tuple(bk for bk in WARM_ALL_BOOKMAKER_ORDER if bk in DEFAULT_PILOT_PAIR or bk in eff_logged)
+                if eff_logged is not None
+                else WARM_BOOKMAKER_ORDER
+            )
             if clear_holdoff:
-                for bk in WARM_BOOKMAKER_ORDER:
+                for bk in WARM_ALL_BOOKMAKER_ORDER:
                     self._slot_holdoff_until[bk] = 0.0
-            candidate_bks = [bk for bk in WARM_BOOKMAKER_ORDER if now_m >= self._slot_holdoff_until.get(bk, 0.0)]
+            candidate_bks = [bk for bk in eff_order if now_m >= self._slot_holdoff_until.get(bk, 0.0)]
             self._updated_at = time.time()
 
-        ok_mem3, _mem3 = self._slot3_mem_ok()
+        # If caller explicitly narrowed logged_in_bookmakers, prune idle non-primary ineligible slots.
+        if normalized_logged_in is not None:
+            eff_set = frozenset(eff_order)
+            busy: set[str] = set()
+            cb = self._busy_bookmakers_fn
+            if callable(cb):
+                try:
+                    busy.update(cb())
+                except Exception:
+                    pass
+            for bk in reversed(WARM_ALL_BOOKMAKER_ORDER):
+                if bk in DEFAULT_PILOT_PAIR or bk in eff_set or bk in busy:
+                    continue
+                slot = self._slots[bk]
+                if not slot.lock.acquire(blocking=False):
+                    continue
+                try:
+                    if slot.state in ("busy", "warming"):
+                        continue
+                    if slot.adapter is not None or slot.proc is not None or slot.state != "off":
+                        self._close_slot_locked(slot)
+                finally:
+                    slot.lock.release()
+
+        ok_admit, _mem_admit = self._admit_mem_ok()
         eligible_bks = [
             bk
             for bk in candidate_bks
-            if not (bk == "Tipos" and not ok_mem3 and not self.is_slot_warm_ready(bk))
+            if not (bk not in DEFAULT_PILOT_PAIR and not ok_admit and not self.is_slot_warm_ready(bk))
         ]
         if not eligible_bks or all(self.is_slot_warm_ready(bk) for bk in eligible_bks):
             return self.warm_status()
@@ -2064,13 +2433,21 @@ class _WarmBrowserPoolManager:
             eff_holdoff = max(0.0, min(120.0, float(holdoff_sec)))
 
         if bookmaker is None:
+            extra_active: list[str] = []
+            for bk in WARM_ALL_BOOKMAKER_ORDER:
+                if bk in WARM_BOOKMAKER_ORDER:
+                    continue
+                slot = self._slots[bk]
+                with slot.lock:
+                    if slot.adapter is not None or slot.proc is not None or slot.xvfb is not None or slot.relay_cm is not None or slot.state != "off":
+                        extra_active.append(bk)
             if eff_holdoff > 0.0:
                 until = time.monotonic() + eff_holdoff
                 with self._pool_lock:
-                    for bk in WARM_BOOKMAKER_ORDER:
+                    for bk in WARM_ALL_BOOKMAKER_ORDER:
                         self._slot_holdoff_until[bk] = max(self._slot_holdoff_until.get(bk, 0.0), until)
             self.warm_sync(False, reason=clean_reason, blocking=True)
-            return list(WARM_BOOKMAKER_ORDER)
+            return list(dict.fromkeys([*WARM_BOOKMAKER_ORDER, *extra_active]))
 
         t_wait: threading.Thread | None = None
         with self._pool_lock:
@@ -2371,6 +2748,22 @@ class ExecBrokerHandler:
         self._owned_cleanup_cache: dict[str, Any] = {}
         self._touched_slots: set[str] = set()
         self._pending_warm_teardown_reason: str | None = None
+        if hasattr(self._browsers, "_busy_bookmakers_fn"):
+            self._browsers._busy_bookmakers_fn = self._busy_warm_bookmakers
+
+    def _busy_warm_bookmakers(self) -> frozenset[str]:
+        with self._state_lock:
+            busy = set(self._bookmaker_op_in_flight)
+            if self._active_attempt_id is not None:
+                busy.update(self._touched_slots)
+                busy.update(self._pair)
+            return frozenset(busy)
+
+    def _eligible_warm_bookmakers(self) -> tuple[str, ...]:
+        fn = getattr(self._browsers, "eligible_warm_bookmakers", None)
+        if callable(fn):
+            return tuple(fn())
+        return WARM_BOOKMAKER_ORDER
 
     def _is_warm_pool(self) -> bool:
         return hasattr(self._browsers, "warm_status") and hasattr(self._browsers, "acquire_slot_adapter")
@@ -2532,7 +2925,8 @@ class ExecBrokerHandler:
                 and self._is_warm_pool()
                 and bool(getattr(self._browsers, "desired_warm", False))
             )
-            warm_keep_non_live = frozenset(WARM_BOOKMAKER_ORDER) & NON_LIVE_BOOKMAKERS
+            warm_eligible = self._eligible_warm_bookmakers()
+            warm_keep_non_live = (frozenset(warm_eligible) & NON_LIVE_BOOKMAKERS) if warm_park_allowed else frozenset()
             if _is_dry_only_pair(self._pair):
                 try:
                     for bk in self._pair:
@@ -2556,7 +2950,7 @@ class ExecBrokerHandler:
             if (not full_cleanup and reason == "attempt_finished" and not pending and self._is_warm_pool()
                     and getattr(self._browsers, "desired_warm", False)):
                 try:
-                    for bk in WARM_BOOKMAKER_ORDER:
+                    for bk in warm_eligible:
                         with self._state_lock:
                             if self._pending_warm_teardown_reason:
                                 break
@@ -2817,6 +3211,12 @@ class ExecBrokerHandler:
             reason = str(req.get("reason") or ("mode_dry_run" if desired else "mode_off"))[:120]
             blocking = bool(req.get("blocking", False))
             clear_holdoff = bool(req.get("clear_holdoff", False))
+            raw_logged_in = req.get("logged_in_bookmakers")
+            logged_in_bks: list[str] | None = None
+            if raw_logged_in is not None:
+                if not isinstance(raw_logged_in, (list, tuple)) or not all(isinstance(x, str) for x in raw_logged_in):
+                    return _json_err(400, "invalid_request", "logged_in_bookmakers musí byť zoznam reťazcov.")
+                logged_in_bks = [x for x in raw_logged_in if x in WARM_ALL_BOOKMAKER_ORDER]
             if not self._is_warm_pool():
                 if self._close_blocked():
                     return self._close_error()
@@ -2844,14 +3244,20 @@ class ExecBrokerHandler:
                     "warm_pool": self._warm_pool_snapshot(),
                 }
             try:
-                pool = self._browsers.warm_sync(
-                    desired,
-                    reason=reason,
-                    blocking=blocking,
-                    clear_holdoff=clear_holdoff,
-                    lock_acquire=self._acquire_warm_lock,
-                    lock_release=self._release_warm_lock,
-                )
+                ws_params = inspect.signature(self._browsers.warm_sync).parameters
+                ws_kwargs: dict[str, Any] = {
+                    "reason": reason,
+                    "blocking": blocking,
+                    "clear_holdoff": clear_holdoff,
+                    "lock_acquire": self._acquire_warm_lock,
+                    "lock_release": self._release_warm_lock,
+                }
+                if logged_in_bks is not None and (
+                    "logged_in_bookmakers" in ws_params
+                    or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ws_params.values())
+                ):
+                    ws_kwargs["logged_in_bookmakers"] = logged_in_bks
+                pool = self._browsers.warm_sync(desired, **ws_kwargs)
                 if self._close_blocked():
                     return self._close_error()
                 return {"ok": True, "warm_pool": pool}
@@ -2869,8 +3275,8 @@ class ExecBrokerHandler:
             raw_bk = req.get("bookmaker")
             bk: str | None = None
             if raw_bk is not None and raw_bk != "":
-                if not isinstance(raw_bk, str) or raw_bk not in WARM_BOOKMAKER_ORDER:
-                    return _json_err(400, "invalid_bookmaker", "Povolené sú len FortunaSK, NikeSK a Tipos.")
+                if not isinstance(raw_bk, str) or raw_bk not in WARM_ALL_BOOKMAKER_ORDER:
+                    return _json_err(400, "invalid_bookmaker", "Nepodporovaná kancelária pre warm_teardown.")
                 bk = raw_bk
             reason = str(req.get("reason") or "teardown_requested")[:120]
             raw_holdoff = req.get("holdoff_sec")
@@ -3087,6 +3493,20 @@ class ExecBrokerHandler:
             books = tuple(raw_books) if isinstance(raw_books, list) and raw_books else DEFAULT_PILOT_PAIR
         else:
             books = (req.get("bookmaker"),)
+        if op == "check_session_health" and len(books) == 1:
+            chk_bk = books[0]
+            with self._state_lock:
+                chk_needs_active = (
+                    isinstance(chk_bk, str)
+                    and chk_bk in WARM_ALL_BOOKMAKER_ORDER
+                    and chk_bk not in WARM_BOOKMAKER_ORDER
+                    and self._active_attempt_id is None
+                    and chk_bk not in self._pair
+                )
+            if chk_needs_active:
+                active_fn = getattr(self._browsers, "has_active_slot", None)
+                if not (self._is_warm_pool() and callable(active_fn) and active_fn(chk_bk)):
+                    return _json_err(400, "invalid_bookmaker", "Kancelária nemá aktívny warm slot.")
         with self._state_lock:
             if any(
                 not isinstance(b, str)
@@ -3095,7 +3515,7 @@ class ExecBrokerHandler:
                     and not (
                         op == "check_session_health"
                         and self._active_attempt_id is None
-                        and b in WARM_BOOKMAKER_ORDER
+                        and b in WARM_ALL_BOOKMAKER_ORDER
                     )
                 )
                 for b in books
@@ -3164,6 +3584,9 @@ class ExecBrokerHandler:
             for bk in books:
                 if error := self._validate_prepare(legs[bk]):
                     return error
+            shed_fn = getattr(self._browsers, "_maybe_shed_warm_slots", None)
+            if callable(shed_fn):
+                shed_fn(exclude=set(books))
             peak_psi, peak_mem = self._sample_resources()
 
             def _update_peaks() -> None:
@@ -3243,7 +3666,7 @@ class ExecBrokerHandler:
                         self._browsers.retire_slot(bk, reason="betslip_clear_unverified")
                         continue
                     cleared.append(bk)
-                    if bk in WARM_BOOKMAKER_ORDER and park and self._browsers.desired_warm:
+                    if bk in self._eligible_warm_bookmakers() and park and self._browsers.desired_warm:
                         parked[bk] = self._browsers.park_slot(bk, clear_betslip=False)
                 else:
                     # Legacy single browser manager best-effort clear
@@ -3277,7 +3700,7 @@ class ExecBrokerHandler:
             try:
                 adapter, drv, browser_mode, _ready_ms = self._acquire_bookmaker(bookmaker)
                 target_url = str(req.get("url") or DEFAULT_SESSION_URLS[bookmaker])
-                if bookmaker == "Tipos":
+                if bookmaker in ("Tipos", "Synottip", "MonacoBetSK", "Stake", "TipsportSK"):
                     goto_params = inspect.signature(drv.goto).parameters
                     if "force_full" in goto_params or any(
                         p.kind == inspect.Parameter.VAR_KEYWORD for p in goto_params.values()
@@ -3288,7 +3711,10 @@ class ExecBrokerHandler:
                 else:
                     nav = drv.goto(target_url, timeout_ms=25000)
                 meta = nav.to_response_meta()
-                health = adapter.check_session_health(response_meta=meta, audit=session, leg=req.get("leg"))
+                if _should_use_tier23_shell_health(bookmaker, adapter, target_url):
+                    health = _check_tier23_shell_session_health(bookmaker, drv, adapter, meta)
+                else:
+                    health = adapter.check_session_health(response_meta=meta, audit=session, leg=req.get("leg"))
                 result = _serialize_session_health(health)
                 if (temp_lock and bookmaker == "NikeSK" and result["status"] == "logged_out"
                         and result["gate"] == "none" and not result["needs_attention"]
@@ -3331,7 +3757,7 @@ class ExecBrokerHandler:
                         if pending:
                             self._stop_browsers(pending)
                         elif self._is_warm_pool():
-                            if bookmaker in WARM_BOOKMAKER_ORDER and (browser_mode == "warm" or self._browsers.desired_warm):
+                            if bookmaker in self._eligible_warm_bookmakers() and (browser_mode == "warm" or self._browsers.desired_warm):
                                 self._browsers.park_slot(bookmaker, clear_betslip=False)
                             else:
                                 self._browsers.close_slot(bookmaker)

@@ -24,6 +24,7 @@ Pure Python stdlib + frozen ``surebet.execution`` modules. 100% offline-testable
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 import logging
 import math
 import re
@@ -2342,26 +2343,39 @@ class PilotEngine:
 
         # 1.5. Owner availability active-hours check at new-opportunity entry ONLY
         # (NEVER interrupts an already-started Leg 1 -> Leg 2 / storno flow).
+        cfg = self.store.get_config()
+        dry_24x7_bypass = (
+            is_dry_run
+            and not single_dry_when_off
+            and not status_snap["master_env_live_allowed"]
+            and not is_pilot_env_live_allowed(self._env)
+            and not cfg.live_enabled
+            and cfg.dry_run
+        )
+        outside_active_hours_bypassed = False
         active_hours = status_snap.get("active_hours")
         if (
             isinstance(active_hours, Mapping)
             and active_hours.get("enabled") is True
             and active_hours.get("in_window") is False
         ):
-            win_lbl = str(active_hours.get("window_label") or "08:00 – 00:00")
-            ah_detail = f"Mimo aktívnych hodín ({win_lbl} {PILOT_TIMEZONE})"
-            _record_outside_hours_skip(run_mode, ah_detail)
-            return PilotAttemptResult(
-                attempt_id="",
-                execution_id="",
-                mode=run_mode,
-                status=PilotAttemptStatus.ABORTED,
-                execution_state=None,
-                allowed=False,
-                blocks=(PILOT_ACTIVE_HOURS_SKIP_REASON,),
-                halt_triggered=False,
-                reason=ah_detail,
-            )
+            if dry_24x7_bypass:
+                outside_active_hours_bypassed = True
+            else:
+                win_lbl = str(active_hours.get("window_label") or "08:00 – 00:00")
+                ah_detail = f"Mimo aktívnych hodín ({win_lbl} {PILOT_TIMEZONE})"
+                _record_outside_hours_skip(run_mode, ah_detail)
+                return PilotAttemptResult(
+                    attempt_id="",
+                    execution_id="",
+                    mode=run_mode,
+                    status=PilotAttemptStatus.ABORTED,
+                    execution_state=None,
+                    allowed=False,
+                    blocks=(PILOT_ACTIVE_HOURS_SKIP_REASON,),
+                    halt_triggered=False,
+                    reason=ah_detail,
+                )
 
         if not is_dry_run:
             # Double-verify master env lock & preconditions fail-closed
@@ -2391,7 +2405,6 @@ class PilotEngine:
                 )
 
         # 2. Pre-execution PilotGate (allowed pair, incompatible/identity hard-blocks, WholeEuroAlloc <= max_stake_eur <= 15)
-        cfg = self.store.get_config()
         eff_max_stake_eur = min(cfg.max_stake_eur, PILOT_HARD_MAX_STAKE_EUR)
         eff_dry_only = is_dry_run and not status_snap["master_env_live_allowed"] and not cfg.live_enabled
         dry_run_telegram_parity = eff_dry_only and bool(opportunity.extra.get("telegram_alertable"))
@@ -2403,6 +2416,13 @@ class PilotEngine:
             dry_run_telegram_parity=dry_run_telegram_parity,
             now_ts=now,
         )
+        if outside_active_hours_bypassed:
+            gate = replace(
+                gate,
+                live_would_skip_reasons=tuple(
+                    dict.fromkeys((*gate.live_would_skip_reasons, PILOT_ACTIVE_HOURS_SKIP_REASON))
+                ),
+            )
         if not gate.allowed:
             return PilotAttemptResult(
                 attempt_id="",
@@ -2533,7 +2553,7 @@ class PilotEngine:
                 unverified_pilot_override=gate.unverified_pilot_override,
                 audit_dir=planned_audit_dir,
                 require_mode_armed=True,
-                enforce_active_hours=True,
+                enforce_active_hours=not dry_24x7_bypass,
                 pair=pair,
                 allow_single_dry_run_when_off=single_dry_when_off,
             )

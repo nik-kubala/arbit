@@ -601,6 +601,68 @@ class TestFiveBookSessionMarkers(unittest.TestCase):
         self.assertEqual(stake_rep["status"], "logged_out")
         self.assertTrue(stake_rep["guest_detected"])
 
+    def test_transient_load_failure_and_5xx_are_distinct_from_unexpected_html(self) -> None:
+        page = _Page(SYNOTTIP_URL, {})
+        for http_code in (500, 502, 503, 504):
+            with self.subTest(http_status=http_code):
+                rep = MOD._inspect_live_page_session(page, "Synottip", {"status": http_code, "url": SYNOTTIP_URL})
+                self.assertFalse(rep["logged_in"])
+                self.assertEqual(rep["status"], "needs_attention")
+                self.assertEqual(rep["reason"], "transient_load_failure")
+                self.assertTrue(rep["gate"]["blocked"])
+                self.assertEqual(rep["gate"]["kind"], "http_5xx")
+                self.assertEqual(rep["gate"]["reason"], f"http_{http_code}")
+                self.assertTrue(rep["gate"].get("transient"))
+
+        for meta in (
+            {"status": None, "url": SYNOTTIP_URL},
+            {"status": 200, "url": SYNOTTIP_URL, "loading_failed": True},
+            {"status": 200, "url": SYNOTTIP_URL, "error_text": "net::ERR_CONNECTION_RESET"},
+        ):
+            with self.subTest(nav_meta=meta):
+                rep = MOD._inspect_live_page_session(page, "Synottip", meta)
+                self.assertFalse(rep["logged_in"])
+                self.assertEqual(rep["status"], "needs_attention")
+                self.assertEqual(rep["reason"], "transient_load_failure")
+                self.assertTrue(rep["gate"]["blocked"])
+                self.assertEqual(rep["gate"]["kind"], "main_document_load_failed")
+                self.assertEqual(rep["gate"]["reason"], "main_document_load_failed")
+                self.assertTrue(rep["gate"].get("transient"))
+
+        # Auth/WAF HTTP errors stay non-transient fail-closed gates.
+        for http_code, kind in (
+            (401, "http_401_unauthorized"),
+            (403, "http_403_forbidden"),
+            (407, "http_407_proxy_auth"),
+            (429, "http_429_rate_limit"),
+        ):
+            with self.subTest(http_status=http_code):
+                rep = MOD._inspect_live_page_session(page, "TipsportSK", {"status": http_code, "url": TIPSPORT_URL})
+                self.assertFalse(rep["logged_in"])
+                self.assertEqual(rep["gate"]["kind"], kind)
+                self.assertNotIn("transient", rep["gate"])
+
+    def test_synottip_visible_password_and_monaco_dormant_password(self) -> None:
+        syn_page = _Page(SYNOTTIP_URL, {
+            PASSWORD_SEL: [_Node(visible=True)],
+            'a[data-test-role*="login" i], button[data-test-role*="login" i]': [_Node(text="Prihlásiť")],
+        })
+        syn_rep = _report(syn_page, "Synottip", SYNOTTIP_URL, status=200)
+        self.assertFalse(syn_rep["logged_in"])
+        self.assertEqual(syn_rep["status"], "logged_out")
+        self.assertTrue(syn_rep["gate"]["signals"]["has_login_input"])
+        self.assertFalse(syn_rep["gate"]["signals"]["has_dormant_password_input"])
+
+        mon_page = _Page(MONACO_URL, {
+            PASSWORD_SEL: [_Node(visible=False)],
+            'a[data-test-role*="login" i], button[data-test-role*="login" i]': [_Node(text="Prihlásiť sa")],
+        })
+        mon_rep = _report(mon_page, "MonacoBetSK", MONACO_URL, status=200)
+        self.assertFalse(mon_rep["logged_in"])
+        self.assertEqual(mon_rep["status"], "logged_out")
+        self.assertFalse(mon_rep["gate"]["signals"]["has_login_input"])
+        self.assertTrue(mon_rep["gate"]["signals"]["has_dormant_password_input"])
+
 
 if __name__ == "__main__":
     unittest.main()

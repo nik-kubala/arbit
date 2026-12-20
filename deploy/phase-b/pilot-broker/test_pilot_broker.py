@@ -1317,7 +1317,7 @@ class TestExecBrokerR27DryOnlyPairs(unittest.TestCase):
                 warm_stagger_sec=0.0,
             )
             self.assertEqual(set(mgr._slots.keys()), set(SESSION_BOOKMAKERS))
-            self.assertEqual(set(mgr._slot_holdoff_until.keys()), {"FortunaSK", "NikeSK", "Tipos"})
+            self.assertEqual(set(mgr._slot_holdoff_until.keys()), set(self.exec_mod.WARM_ALL_BOOKMAKER_ORDER))
 
         src = (BROKER_DIR / "phaseb-exec-broker").read_text(encoding="utf-8")
         for cls_name in (

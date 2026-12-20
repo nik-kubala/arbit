@@ -475,8 +475,8 @@ class TestActiveHoursEnforcementAndInFlightSafety(unittest.TestCase):
         with ExitStack() as stack:
             t_night = _ts_sk(2026, 12, 17, 3, 30, 0)
             now_ref = [t_night]
-            engine, store, fa, na = self._build_engine(stack, now_ref=now_ref, arm_live=False)
-            store.update_config({"mode": "dry_run", "allow_unverified_pilot": True}, now_ts=t_night)
+            engine, store, fa, na = self._build_engine(stack, now_ref=now_ref, arm_live=True)
+            store.update_config({"allow_unverified_pilot": True}, now_ts=t_night)
 
             # Stateless PilotGate.evaluate honors explicit active_hours_allowed=False
             gate = PilotGate.evaluate(

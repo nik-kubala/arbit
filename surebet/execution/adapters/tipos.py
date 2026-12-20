@@ -1,4 +1,5 @@
 """Tipos Betsys: offline Playwright and preparation-only CDP. Never submit, cancel or log out."""
+import json
 import math
 import re
 from dataclasses import replace
@@ -65,6 +66,24 @@ def _evaluate(el, expression, arg=None):
         return None
 
 
+_JS_UNSUPPORTED = object()
+
+
+def _eval_page_js(driver, expression, arg=None):
+    if not isinstance(driver, ActiveCdpPageDriver):
+        return _JS_UNSUPPORTED
+    expr = f'({expression})({json.dumps(arg)})' if arg is not None else f'({expression})()'
+    res = driver._send('Runtime.evaluate', {'expression': expr, 'returnByValue': True})
+    if not isinstance(res, dict) or 'result' not in res:
+        return _JS_UNSUPPORTED
+    if res.get('exceptionDetails'):
+        raise BrowserDriverError('Runtime.evaluate failed')
+    result_obj = res.get('result')
+    if not isinstance(result_obj, dict):
+        return _JS_UNSUPPORTED
+    return result_obj.get('value')
+
+
 def _norm_dash(text):
     return _norm_ci(re.sub(r'[–—]', '-', text or ''))
 
@@ -83,6 +102,112 @@ _FIBER_WALK_JS = '''function walkFiber(el, pred) {
     if (val !== undefined) return val;
   }
   return null;
+}'''
+
+_IS_VIS_JS = '''function isVis(el) {
+  if (!el || el.hasAttribute('hidden')) return false;
+  const cs = getComputedStyle(el);
+  if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse' || cs.opacity === '0') return false;
+  const r = el.getBoundingClientRect();
+  return Boolean(r && r.width > 0 && r.height > 0);
+}'''
+
+_SCAN_VISIBLE_RATES_JS = '''(arg) => {
+  ''' + _FIBER_WALK_JS + '''
+  ''' + _IS_VIS_JS + '''
+  const keyRe = new RegExp('^(?:' + arg.pattern + ')$');
+  const els = document.querySelectorAll(arg.rate_sel);
+  const matches = [];
+  for (let idx = 0; idx < els.length; idx++) {
+    const e = els[idx];
+    if (!isVis(e)) continue;
+    const key = walkFiber(e, mp => mp?.oddKey != null ? mp.oddKey : undefined);
+    if (typeof key !== 'string' || !keyRe.test(key)) continue;
+    let bad = null;
+    const tips = e.querySelectorAll('[id^="tooltip_eventDetail_"]');
+    if (tips.length > 1 || (tips.length === 1 && tips[0].id !== 'tooltip_eventDetail_' + key)) bad = 'tooltip';
+    const oddObj = walkFiber(e, mp => {
+      for (const field of ['odd', 'odd1', 'oddX', 'odd2']) {
+        const o = mp?.[field];
+        if (o && typeof o === 'object' && o.key === key) return o;
+      }
+      return undefined;
+    });
+    if (bad === null && oddObj && oddObj.isSuspended != null && oddObj.isSuspended !== false) bad = 'suspended';
+    let block = e.parentElement;
+    while (block && !block.querySelector('.game-label-wrapper') && !block.matches('.event-detail-content')) {
+      block = block.parentElement;
+    }
+    let hdr_text = null;
+    if (block && block.querySelector('.game-label-wrapper')) {
+      const glws = block.querySelectorAll('.game-label-wrapper');
+      if (glws.length !== 1) {
+        if (bad === null) bad = 'market_ambiguous';
+      } else {
+        hdr_text = glws[0].innerText ?? glws[0].textContent ?? '';
+      }
+    } else if (e.parentElement && e.parentElement.firstElementChild) {
+      hdr_text = e.parentElement.firstElementChild.innerText ?? e.parentElement.firstElementChild.textContent ?? '';
+    }
+    const raw = e.innerText ?? e.textContent ?? '';
+    const lines = raw.split(/\\r?\\n/).map(s => s.trim()).filter(Boolean);
+    matches.push({
+      idx,
+      key,
+      bad,
+      selectable: e.classList.contains('selectable'),
+      hdr_text,
+      odd_name: (oddObj && typeof oddObj.name === 'string') ? oddObj.name : null,
+      label_text: lines.length === 2 ? lines[0] : null,
+      odds_text: lines.length === 2 ? lines[1] : null,
+    });
+  }
+  return { matches };
+}'''
+
+_READ_GROUP_TABS_META_JS = '''(arg) => {
+  ''' + _IS_VIS_JS + '''
+  let tabs = document.querySelectorAll(arg.tab_sel);
+  if (!tabs.length) tabs = document.querySelectorAll(arg.fallback_sel);
+  const out = [];
+  for (let idx = 0; idx < tabs.length; idx++) {
+    const tab = tabs[idx];
+    const cls = tab.getAttribute('class') || '';
+    const parts = cls.trim() ? cls.trim().split(/\\s+/) : [];
+    out.push({
+      idx,
+      data_id: tab.hasAttribute('data-id') ? tab.getAttribute('data-id') : null,
+      text: tab.innerText ?? tab.textContent ?? '',
+      aria_label: tab.hasAttribute('aria-label') ? tab.getAttribute('aria-label') : null,
+      selected: parts.includes('selected'),
+      visible: isVis(tab),
+      unsafe_trap: tab.hasAttribute('data-harness-trap'),
+      unsafe_action: tab.hasAttribute('data-unsafe-action'),
+      type_attr: tab.hasAttribute('type') ? tab.getAttribute('type') : null,
+    });
+  }
+  return out;
+}'''
+
+_TAB_SELECTED_AND_RATES_JS = '''(arg) => {
+  let tabs = document.querySelectorAll(arg.tab_sel);
+  if (!tabs.length) tabs = document.querySelectorAll(arg.fallback_sel);
+  const matching = [];
+  for (let i = 0; i < tabs.length; i++) {
+    const tab = tabs[i];
+    const did = tab.hasAttribute('data-id') ? tab.getAttribute('data-id') : null;
+    if (arg.tab_id !== null && did !== arg.tab_id) continue;
+    const cls = tab.getAttribute('class') || '';
+    const parts = cls.trim() ? cls.trim().split(/\\s+/) : [];
+    matching.push({
+      text: tab.innerText ?? tab.textContent ?? '',
+      selected: parts.includes('selected'),
+    });
+  }
+  return {
+    rates_loaded: document.querySelectorAll(arg.rate_sel).length > 0,
+    tabs: matching,
+  };
 }'''
 
 
@@ -149,6 +274,23 @@ def _build_allowed_labels(selection, event_name):
                             labels.add(f'{base} {line}')
                         break
     return _expand_decimal_variants(labels)
+
+
+def _tab_meta_is_safe(meta):
+    if meta.get('unsafe_trap') or meta.get('unsafe_action'):
+        return False
+    el_type = (meta.get('type_attr') or '').strip().lower()
+    if el_type == 'submit':
+        return False
+    aria = _norm_ci(meta.get('aria_label'))
+    tab_text = _norm_ci(meta.get('text'))
+    if not tab_text:
+        return False
+    if _UNSAFE_TAB_KW_RE.search(tab_text) or _SUBMIT_TRAP_LABEL_RE.fullmatch(tab_text):
+        return False
+    if aria and (_UNSAFE_TAB_KW_RE.search(aria) or _SUBMIT_TRAP_LABEL_RE.fullmatch(aria)):
+        return False
+    return True
 
 
 def _tab_is_safe(tab):
@@ -294,7 +436,36 @@ class _TiposPreparation(BaseBrowserExecutionAdapter):
     def _query_group_tabs(self):
         return self.driver.query_all(_TAB_CONTAINER_SEL) or self.driver.query_all(_TAB_FALLBACK_SEL)
 
+    def _read_group_tabs_meta(self):
+        meta = _eval_page_js(
+            self.driver,
+            _READ_GROUP_TABS_META_JS,
+            {'tab_sel': _TAB_CONTAINER_SEL, 'fallback_sel': _TAB_FALLBACK_SEL},
+        )
+        if meta is _JS_UNSUPPORTED or not isinstance(meta, list):
+            return _JS_UNSUPPORTED
+        return meta
+
     def _find_group_tab(self, tab_id, tab_text):
+        meta = self._read_group_tabs_meta()
+        if meta is not _JS_UNSUPPORTED:
+            matched_idxs = [
+                m['idx'] for m in meta
+                if isinstance(m, dict)
+                and _norm_ci(m.get('text')) == tab_text
+                and (tab_id is None or m.get('data_id') == tab_id)
+                and isinstance(m.get('idx'), int) and not isinstance(m.get('idx'), bool)
+            ]
+            if len(matched_idxs) != 1:
+                return None
+            tabs = self._query_group_tabs()
+            idx = matched_idxs[0]
+            if 0 <= idx < len(tabs):
+                tab = tabs[idx]
+                if (_norm_ci(tab.inner_text()) == tab_text
+                        and (tab_id is None or tab.get_attribute('data-id') == tab_id)):
+                    return tab
+            return None
         matches = []
         for tab in self._query_group_tabs():
             if _norm_ci(tab.inner_text()) != tab_text:
@@ -307,6 +478,27 @@ class _TiposPreparation(BaseBrowserExecutionAdapter):
     def _tab_is_selected(self, tab_id, tab_text):
         tab = self._find_group_tab(tab_id, tab_text)
         return bool(tab is not None and _tab_has_selected_class(tab))
+
+    def _poll_tab_selected_and_rates(self, tab_id, tab_text):
+        res = _eval_page_js(
+            self.driver,
+            _TAB_SELECTED_AND_RATES_JS,
+            {
+                'tab_sel': _TAB_CONTAINER_SEL,
+                'fallback_sel': _TAB_FALLBACK_SEL,
+                'rate_sel': _RATE,
+                'tab_id': tab_id,
+            },
+        )
+        if res is _JS_UNSUPPORTED or not isinstance(res, dict) or not isinstance(res.get('tabs'), list):
+            return _JS_UNSUPPORTED
+        if not res.get('rates_loaded'):
+            return False
+        matched = [
+            t for t in res['tabs']
+            if isinstance(t, dict) and _norm_ci(t.get('text')) == tab_text
+        ]
+        return len(matched) == 1 and matched[0].get('selected') is True
 
     def _selection_not_found_meta(self):
         trace = getattr(self, '_last_tab_trace', None)
@@ -337,6 +529,87 @@ class _TiposPreparation(BaseBrowserExecutionAdapter):
         key_re = re.compile(key_pattern)
         candidates = []
         matched_targets = []
+
+        # Single-JS V8 scan fast path on ActiveCdpPageDriver (exact Python fallback otherwise).
+        fast = _eval_page_js(
+            self.driver,
+            _SCAN_VISIBLE_RATES_JS,
+            {'rate_sel': _RATE, 'pattern': key_pattern},
+        )
+        if fast is not _JS_UNSUPPORTED and isinstance(fast, dict) and isinstance(fast.get('matches'), list):
+            market_norm = _norm_ci(market)
+            valid_entries = []
+            for entry in fast['matches']:
+                if not isinstance(entry, dict):
+                    continue
+                key = entry.get('key')
+                if not isinstance(key, str) or not key_re.fullmatch(key):
+                    continue
+                bad = entry.get('bad')
+                label_text = entry.get('label_text')
+                odds_text = entry.get('odds_text')
+                odd_name = entry.get('odd_name')
+                hdr_text = entry.get('hdr_text')
+                reject_reason = None
+                if bad is not None:
+                    reject_reason = str(bad)
+                elif entry.get('selectable') is not True:
+                    reject_reason = 'not_selectable'
+                elif _norm_ci(hdr_text) != market_norm:
+                    reject_reason = 'market_match'
+                elif not label_text or _norm_ci(label_text) not in allowed_labels:
+                    reject_reason = 'label_mismatch'
+                elif odd_name is not None and _norm_ci(odd_name) != _norm_ci(label_text):
+                    reject_reason = 'odd_name'
+                elif not parse_odds_decimal(odds_text):
+                    reject_reason = 'odds'
+                if reject_reason is not None:
+                    self._scan_rejected = True
+                    self._last_scan_reject_reason = reject_reason
+                    self._target = None
+                    return []
+                idx = entry.get('idx')
+                if not isinstance(idx, int) or isinstance(idx, bool) or idx < 0:
+                    self._scan_rejected = True
+                    self._last_scan_reject_reason = 'stale_index'
+                    self._target = None
+                    return []
+                valid_entries.append((idx, key, label_text, odds_text))
+            if not valid_entries:
+                self._target = None
+                return []
+            all_rates = self.driver.query_all(_RATE)
+            for idx, key, label_text, odds_text in valid_entries:
+                if idx >= len(all_rates) or all_rates[idx] is None:
+                    self._scan_rejected = True
+                    self._last_scan_reject_reason = 'stale_index'
+                    self._target = None
+                    return []
+                el = all_rates[idx]
+                if _is_unsafe_control(el):
+                    self._scan_rejected = True
+                    self._last_scan_reject_reason = 'unsafe_control'
+                    self._target = None
+                    return []
+                cur_label, cur_odds_text = _rate_parts(el)
+                live_odds = self._read_candidate_odds(el)
+                expected_odds = parse_odds_decimal(odds_text)
+                if not live_odds:
+                    self._scan_rejected = True
+                    self._last_scan_reject_reason = 'odds'
+                    self._target = None
+                    return []
+                if (not cur_label or _norm_ci(cur_label) != _norm_ci(label_text)
+                        or live_odds != expected_odds or parse_odds_decimal(cur_odds_text) != expected_odds):
+                    self._scan_rejected = True
+                    self._last_scan_reject_reason = 'stale_index'
+                    self._target = None
+                    return []
+                candidates.append(el)
+                matched_targets.append((key, title, market, cur_label, selection, selection_id))
+            self._target = matched_targets[0] if len(candidates) == 1 else None
+            return candidates
+
         # Live Tipos mounts oddKey at fiber depth >= 1 and omits tooltips on some rate buttons.
         for el in self.driver.query_all(_RATE):
             if not el.is_visible():
@@ -453,18 +726,38 @@ class _TiposPreparation(BaseBrowserExecutionAdapter):
 
         market_norm = _norm_ci(market)
         ranked = []
-        raw_tabs = self._query_group_tabs()
-        if not raw_tabs:
-            self._last_tab_trace.append(self._trace_entry(tab_id=None, tab_idx=-1, step='no_tabs', reason='no_group_tabs'))
-            self._target = None
-            return _RATE, []
-        for idx, tab in enumerate(raw_tabs):
-            if not tab.is_visible() or _tab_has_selected_class(tab) or not _tab_is_safe(tab):
-                skip_r = 'selected' if _tab_has_selected_class(tab) else ('not_visible' if not tab.is_visible() else 'unsafe')
-                self._last_tab_trace.append(self._trace_entry(tab_id=tab.get_attribute('data-id'), tab_idx=idx, step='skipped_pre', reason=skip_r))
-                continue
-            tab_text = _norm_ci(tab.inner_text())
-            ranked.append((_tab_rank(market_norm, tab_text, idx), idx, tab.get_attribute('data-id'), tab_text))
+        tabs_meta = self._read_group_tabs_meta()
+        if tabs_meta is not _JS_UNSUPPORTED:
+            if not tabs_meta:
+                self._last_tab_trace.append(self._trace_entry(tab_id=None, tab_idx=-1, step='no_tabs', reason='no_group_tabs'))
+                self._target = None
+                return _RATE, []
+            for entry in tabs_meta:
+                if not isinstance(entry, dict):
+                    continue
+                idx = entry.get('idx')
+                data_id = entry.get('data_id')
+                is_sel = entry.get('selected') is True
+                is_vis = entry.get('visible') is True
+                if not is_vis or is_sel or not _tab_meta_is_safe(entry):
+                    skip_r = 'selected' if is_sel else ('not_visible' if not is_vis else 'unsafe')
+                    self._last_tab_trace.append(self._trace_entry(tab_id=data_id, tab_idx=idx, step='skipped_pre', reason=skip_r))
+                    continue
+                tab_text = _norm_ci(entry.get('text'))
+                ranked.append((_tab_rank(market_norm, tab_text, idx), idx, data_id, tab_text))
+        else:
+            raw_tabs = self._query_group_tabs()
+            if not raw_tabs:
+                self._last_tab_trace.append(self._trace_entry(tab_id=None, tab_idx=-1, step='no_tabs', reason='no_group_tabs'))
+                self._target = None
+                return _RATE, []
+            for idx, tab in enumerate(raw_tabs):
+                if not tab.is_visible() or _tab_has_selected_class(tab) or not _tab_is_safe(tab):
+                    skip_r = 'selected' if _tab_has_selected_class(tab) else ('not_visible' if not tab.is_visible() else 'unsafe')
+                    self._last_tab_trace.append(self._trace_entry(tab_id=tab.get_attribute('data-id'), tab_idx=idx, step='skipped_pre', reason=skip_r))
+                    continue
+                tab_text = _norm_ci(tab.inner_text())
+                ranked.append((_tab_rank(market_norm, tab_text, idx), idx, tab.get_attribute('data-id'), tab_text))
         ranked.sort(key=lambda item: item[0])
 
         switches = 0
@@ -527,12 +820,26 @@ class _TiposPreparation(BaseBrowserExecutionAdapter):
                 self._last_tab_trace.append(self._trace_entry(tab_id=tab_id, tab_idx=dom_idx, step='click_err', reason=type(exc).__name__))
                 continue
             switched = False
-            for _ in range(50):
-                if self._tab_is_selected(tab_id, tab_text) and self._rates_loaded():
+            first_poll = (
+                self._poll_tab_selected_and_rates(tab_id, tab_text)
+                if isinstance(self.driver, ActiveCdpPageDriver)
+                else _JS_UNSUPPORTED
+            )
+            if first_poll is not _JS_UNSUPPORTED:
+                for attempt in range(75):
+                    ready = first_poll if attempt == 0 else self._poll_tab_selected_and_rates(tab_id, tab_text)
+                    if ready is True:
+                        self._driver.wait_ms(30)
+                        switched = True
+                        break
+                    self._driver.wait_ms(20)
+            else:
+                for _ in range(50):
+                    if self._tab_is_selected(tab_id, tab_text) and self._rates_loaded():
+                        self._driver.wait_ms(30)
+                        switched = True
+                        break
                     self._driver.wait_ms(30)
-                    switched = True
-                    break
-                self._driver.wait_ms(30)
             if not switched:
                 self._last_tab_trace.append(self._trace_entry(tab_id=tab_id, tab_idx=dom_idx, step='timeout', reason='not_selected'))
                 continue

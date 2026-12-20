@@ -1837,7 +1837,13 @@ class PilotStore:
                                 or session.needs_attention or session.checked_at is None
                                 or not -60 <= ts - session.checked_at <= self.max_session_age_sec):
                             raise PilotConflictError("session_not_logged_in", f"Unconfirmed session: {bk}")
-                if enforce_active_hours and cfg.active_hours_enabled:
+                must_enforce_active_hours = (
+                    enforce_active_hours
+                    or mode == "LIVE"
+                    or is_pilot_env_live_allowed(self._env)
+                    or cfg.live_enabled
+                )
+                if must_enforce_active_hours and cfg.active_hours_enabled:
                     ah = self._active_hours_state_tx(cfg, ts)
                     if not ah["in_window"]:
                         raise PilotPreconditionError(

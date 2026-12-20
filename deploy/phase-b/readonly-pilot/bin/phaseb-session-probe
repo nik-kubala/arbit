@@ -1031,6 +1031,7 @@ def _inspect_live_page_session(page: Any, bookmaker: str, nav_meta: dict[str, An
         gate_kind: str,
         gate_reason: str,
         gate_rule: str | None = None,
+        transient: bool = False,
         guest_markers: list[str] | None = None,
         auth_markers: list[str] | None = None,
         has_login_input: bool = False,
@@ -1058,6 +1059,7 @@ def _inspect_live_page_session(page: Any, bookmaker: str, nav_meta: dict[str, An
                 "blocked": bool(gate_blocked),
                 "kind": gate_kind,
                 "reason": gate_reason,
+                **({"transient": True} if transient else {}),
                 **({"rule": gate_rule} if gate_rule else {}),
                 "signals": {
                     "has_login_input": bool(has_login_input),
@@ -1096,19 +1098,21 @@ def _inspect_live_page_session(page: Any, bookmaker: str, nav_meta: dict[str, An
             return _make_report(
                 logged_in=False,
                 status="needs_attention",
-                reason="access_gate_blocked",
+                reason="transient_load_failure",
                 gate_blocked=True,
-                gate_kind="unexpected_html",
+                gate_kind="http_5xx",
                 gate_reason=f"http_{http_status}",
+                transient=True,
             )
     if loading_failed or http_status is None:
         return _make_report(
             logged_in=False,
             status="needs_attention",
-            reason="access_gate_blocked",
+            reason="transient_load_failure",
             gate_blocked=True,
-            gate_kind="unexpected_html",
+            gate_kind="main_document_load_failed",
             gate_reason="main_document_load_failed",
+            transient=True,
         )
 
     try:

@@ -17,6 +17,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 import logging
 import math
+import re
 import threading
 import time
 from typing import Any
@@ -40,6 +41,69 @@ from .pilot_store import PilotStore
 log = logging.getLogger("surebet.execution.pilot_session_keeper")
 
 MIN_PERIODIC_STAGGER_SEC: float = 20.0
+
+_HTTP_5XX_REASON_RE = re.compile(r"^http_5\d\d$")
+_HTTP_5XX_DETAIL_RE = re.compile(r"\b(?:500|502|503|504)\b")
+_TRANSIENT_GATE_KINDS: frozenset[str] = frozenset(
+    {
+        "main_document_load_failed",
+        "http_5xx",
+        "transport_error",
+        "probe_timeout",
+    }
+)
+_PERMANENT_GATE_KINDS: frozenset[str] = frozenset(
+    {
+        "unexpected_html",
+        "unexpected_origin",
+        "captcha",
+        "2fa",
+        "challenge_2fa",
+        "challenge_2fa_captcha",
+        "cloudflare_waf",
+        "http_401_unauthorized",
+        "http_403_forbidden",
+        "http_407_proxy_auth",
+        "http_429_rate_limit",
+        "maintenance",
+        "geo_block",
+        "session_logged_out",
+        "login_required",
+    }
+)
+_STARTUP_RECONCILE_ALLOWED_REASONS: frozenset[str] = frozenset(
+    {
+        "active_browser_lock",
+        "unexpected_html",
+        "probe_failed",
+        "main_document_load_failed",
+        "http_5xx",
+        "transport_error",
+        "probe_timeout",
+    }
+)
+_STARTUP_RECONCILE_FORBIDDEN_REASONS: frozenset[str] = _PERMANENT_GATE_KINDS - frozenset({"unexpected_html"})
+_PROBE_FAILED_TRANSIENT_TOKENS: tuple[str, ...] = (
+    "timed out",
+    "timeout",
+    "main_document_load_failed",
+    "loading_failed",
+    "connection reset",
+    "connection refused",
+    "connection aborted",
+    "unreachable",
+    "transport_error",
+    "network error",
+    "temporary failure",
+    "http_5",
+)
+
+
+def _strip_gate_prefix(value: Any) -> str:
+    text = str(value or "").strip().lower()
+    if text.startswith("access_gate_blocked:"):
+        return text.split(":", 1)[1].strip()
+    return text
 
 
 def _parse_balance_minor(raw: Mapping[str, Any]) -> int | None:
@@ -309,10 +373,46 @@ class PilotSessionKeeper:
         if (
             str(raw.get("attention_reason") or "").strip().lower() == "active_browser_lock"
             and not raw.get("guest_detected")
+            and not raw.get("gate_blocked")
             and raw.get("gate_kind") in (None, "", "none")
             and raw.get("gate") in (None, "", "none")
         ):
             return True, "deferred_busy", "active_browser_lock"
+        # Retryable transport/load failures (never mask guests or permanent auth/WAF/HTML gates).
+        if not raw.get("guest_detected"):
+            gate_raw = raw.get("gate")
+            gate_dict = gate_raw if isinstance(gate_raw, Mapping) else {}
+            gate_tok = _strip_gate_prefix(gate_dict.get("kind") if gate_dict else (raw.get("gate_kind") or gate_raw))
+            gate_reason_tok = str(raw.get("gate_reason") or gate_dict.get("reason") or "").strip().lower()
+            att_tok = _strip_gate_prefix(raw.get("attention_reason"))
+            reason_tok = _strip_gate_prefix(raw.get("reason"))
+            is_5xx_legacy = gate_tok == "unexpected_html" and bool(_HTTP_5XX_REASON_RE.match(gate_reason_tok))
+            is_load_legacy = gate_tok == "unexpected_html" and gate_reason_tok == "main_document_load_failed"
+            if is_5xx_legacy:
+                return True, "deferred_busy", "http_5xx"
+            if is_load_legacy:
+                return True, "deferred_busy", "main_document_load_failed"
+            if gate_tok in _PERMANENT_GATE_KINDS or att_tok in _PERMANENT_GATE_KINDS:
+                return False, "", ""
+            for cand in (gate_tok, att_tok, err_raw, reason_tok):
+                if cand in _TRANSIENT_GATE_KINDS:
+                    return True, "deferred_busy", cand
+            if "probe_failed" in (att_tok, err_raw, reason_tok):
+                transient_flag = raw.get("transient") is True or gate_dict.get("transient") is True
+                detail_low = f"{raw.get('detail') or ''} {raw.get('error') or ''}".strip().lower()
+                detail_is_perm = any(
+                    tok in detail_low
+                    for tok in ("401", "403", "407", "429", "captcha", "2fa", "waf", "proxy config", "symlink", "permission")
+                )
+                if not detail_is_perm:
+                    if transient_flag:
+                        return True, "deferred_busy", "probe_failed"
+                    if "timed out" in detail_low or "timeout" in detail_low:
+                        return True, "deferred_busy", "probe_timeout"
+                    if _HTTP_5XX_DETAIL_RE.search(detail_low) or "http_5" in detail_low:
+                        return True, "deferred_busy", "http_5xx"
+                    if any(tok in detail_low for tok in _PROBE_FAILED_TRANSIENT_TOKENS):
+                        return True, "deferred_busy", "probe_failed"
         return False, "", ""
 
     @staticmethod
@@ -321,18 +421,32 @@ class PilotSessionKeeper:
         status = getattr(exc, "status", getattr(exc, "http_status", None))
         if code in ("host_headroom_pause", "cpu_psi_high", "cpu_psi_guard", "mem_low", "mem_guard"):
             return True, "deferred_cpu_psi", code
-        if status == 409 or code in ("session_conflict", "profile_locked", "lock_busy", "single_flight_busy", "bookmaker_operation_busy", "active_browser_lock"):
+        if status == 409 or code in (
+            "session_conflict",
+            "profile_locked",
+            "lock_busy",
+            "single_flight_busy",
+            "bookmaker_operation_busy",
+            "active_browser_lock",
+            *_TRANSIENT_GATE_KINDS,
+        ):
             return True, "deferred_busy", code or "lock_busy"
         return False, "", code or type(exc).__name__
 
     def _needs_startup_reconcile(self, sess: SessionHealthResult) -> bool:
-        return (
-            sess.bookmaker not in PILOT_BOOKMAKERS_SET
-            and not sess.logged_in
-            and not sess.login_active
-            and (not sess.manual_vnc_required or sess.attention_reason == "active_browser_lock")
-            and sess.bookmaker not in self._startup_reconciled_non_live
-        )
+        if (
+            sess.bookmaker in PILOT_BOOKMAKERS_SET
+            or sess.logged_in
+            or sess.login_active
+            or sess.bookmaker in self._startup_reconciled_non_live
+        ):
+            return False
+        att_tok = _strip_gate_prefix(sess.attention_reason)
+        if att_tok in _STARTUP_RECONCILE_FORBIDDEN_REASONS:
+            return False
+        if sess.manual_vnc_required:
+            return att_tok in _STARTUP_RECONCILE_ALLOWED_REASONS
+        return True
 
     def _is_due_for_periodic(self, sess: SessionHealthResult, interval_sec: int, now: float) -> bool:
         if sess.login_active:
@@ -626,6 +740,12 @@ class PilotSessionKeeper:
         via = "exec" if warm else "session"
         is_def, def_st, def_reason = self._is_deferred(raw)
         if is_def:
+            if (
+                bookmaker not in PILOT_BOOKMAKERS_SET
+                and not sess.logged_in
+                and def_reason in (*_TRANSIENT_GATE_KINDS, "probe_failed")
+            ):
+                self._startup_reconciled_non_live.add(bookmaker)
             if (sess.keepalive_status, sess.keepalive_reason) != (def_st, def_reason):
                 code = def_reason if def_reason in ("mem_low", "mem_guard", "cpu_psi_high", "cpu_psi_guard") else def_st
                 log.warning("keepalive %s via=%s deferred=%s", bookmaker, via, code)

@@ -106,12 +106,14 @@ from ..state_machine import PHASE_B_LIVE_EXECUTION_ENV, ProviderOutcomeProof
 from ..storno import canonical_bookmaker, evaluate_storno_window, get_storno_rule
 from .driver import (
     ActiveCdpElement,
+    ActiveCdpPageDriver,
     PlaywrightElement,
     BrowserDriver,
     BrowserDriverError,
     BrowserElement,
     ElementClickInterceptedError,
     NavigationResponse,
+    ReadOnlyDriverPageView,
     UnsafeNavigationUrlError,
     assert_safe_http_url,
     ensure_driver,
@@ -1289,6 +1291,218 @@ def _extract_odds_from_text(text: str) -> Optional[Decimal]:
     return None
 
 
+_UNJOINABLE_CSS_PSEUDO_RE = re.compile(
+    r":(?:has-text|text|text-is|visible|nth-match)\s*\(|:visible\b",
+    re.IGNORECASE,
+)
+
+_STAKE_FIELD_BASE_ATTRS: tuple[str, ...] = (
+    "data-harness-trap",
+    "data-unsafe-action",
+    "readonly",
+    "type",
+    "autocomplete",
+    "id",
+    "name",
+    "aria-label",
+    "placeholder",
+    "title",
+    "data-test",
+    "data-atid",
+)
+
+_SENSITIVE_FIELD_RE = re.compile(
+    r"otp|password|passwd|passcode|sms.?code|one.?time|verification|security.?code|"
+    r"2fa|mfa|(?<!\bs)pin\b|cvv|cvc|heslo|overovací",
+    re.IGNORECASE,
+)
+
+_CDP_STAKE_FIELD_SNAPSHOT_JS = (
+    "function(names){"
+    "const attrs={};"
+    "for(const k of names){attrs[k]=this.hasAttribute(k)?this.getAttribute(k):null;}"
+    "return {"
+    "attrs,"
+    "inner_text:this.innerText??this.textContent??'',"
+    "tag_name:this.tagName||'',"
+    "role:this.hasAttribute('role')?this.getAttribute('role'):null,"
+    "disabled:this.hasAttribute('disabled')?this.getAttribute('disabled'):null,"
+    "class_name:typeof this.className==='string'?this.className:''"
+    "};"
+    "}"
+)
+
+_CDP_BETSLIP_LEG_INFO_JS = (
+    "function(arg){"
+    "const safeQsa=(root,sel)=>{try{return Array.from(root.querySelectorAll(sel));}catch(e){return [];}};"
+    "const norm=s=>(typeof s==='string'?s:'').replace(/\\u00a0/g,' ').replace(/\\u2212/g,'-').replace(/\\s+/g,' ').trim();"
+    "const txtOf=el=>(el?(el.innerText??el.textContent??''):'');"
+    "const firstText=(root,sels)=>{"
+    "for(const sel of sels){"
+    "const els=safeQsa(root,sel);"
+    "if(!els.length)continue;"
+    "const t=norm(txtOf(els[0]));"
+    "if(t)return t;"
+    "}return '';};"
+    "const isVis=el=>{"
+    "if(!el||el.hasAttribute('hidden'))return false;"
+    "const cs=getComputedStyle(el);"
+    "if(cs.display==='none'||cs.visibility==='hidden'||cs.visibility==='collapse'||cs.opacity==='0')return false;"
+    "const r=el.getBoundingClientRect();"
+    "return Boolean(r&&r.width>0&&r.height>0);};"
+    "const attr=k=>(this.hasAttribute(k)?this.getAttribute(k):null);"
+    "const raw_text=txtOf(this);"
+    "let sel_id=attr('data-selection-id');"
+    "let conflicting=false;"
+    "for(const sel of arg.sel_id_sels){"
+    "const children=safeQsa(this,sel);"
+    "if(!children.length)continue;"
+    "const child_id=children[0].hasAttribute('data-selection-id')?children[0].getAttribute('data-selection-id'):null;"
+    "conflicting=children.length!==1||!child_id||(sel_id!==null&&child_id!==sel_id);"
+    "sel_id=child_id;"
+    "break;}"
+    "const match_text=firstText(this,arg.match_sels);"
+    "const selection_text=firstText(this,arg.selection_sels);"
+    "const raw_odds_text=firstText(this,arg.odds_sels);"
+    "let suspended=false;"
+    "for(const sel of arg.suspended_sels){"
+    "const els=safeQsa(this,sel);"
+    "if(els.some(isVis)){suspended=true;break;}}"
+    "return {"
+    "raw_text,"
+    "data_selection_id:sel_id,"
+    "identity_conflict:conflicting,"
+    "match_text,"
+    "selection_text,"
+    "raw_odds_text,"
+    "data_odds:attr('data-odds'),"
+    "suspended,"
+    "data_suspended:attr('data-suspended')"
+    "};"
+    "}"
+)
+
+
+def _join_safe_css(selectors: Sequence[str]) -> Optional[str]:
+    cleaned = [s.strip() for s in selectors if isinstance(s, str) and s.strip()]
+    if len(cleaned) <= 1:
+        return None
+    for s in cleaned:
+        if s.startswith(",") or s.endswith(",") or _UNJOINABLE_CSS_PSEUDO_RE.search(s):
+            return None
+    return ",".join(cleaned)
+
+
+def _joined_css_query(
+    target: BrowserElement | BrowserDriver,
+    selectors: Sequence[str],
+) -> Optional[list[BrowserElement]]:
+    """On ActiveCdp*, run one joined DOM.querySelectorAll pre-check; None means fall back."""
+    joined = _join_safe_css(selectors)
+    if joined is None:
+        return None
+    try:
+        if isinstance(target, ActiveCdpPageDriver):
+            return target.query_all(joined)
+        if isinstance(target, ActiveCdpElement):
+            res = target._driver._send(
+                "DOM.querySelectorAll",
+                {"nodeId": target._node_id, "selector": joined},
+            )
+            return [
+                ActiveCdpElement(target._driver, nid)
+                for nid in (res.get("nodeIds") or ())
+                if isinstance(nid, int) and nid > 0
+            ]
+    except BrowserDriverError:
+        return None
+    return None
+
+
+class _MemoReadOnlyElement:
+    """Single-call read-only cache wrapper for ActiveCdpElement during check_session_health."""
+
+    def __init__(self, el: ActiveCdpElement, cache: dict[Any, Any]) -> None:
+        self._el = el
+        self._nid = el._id
+        self._cache = cache
+
+    def is_visible(self) -> bool:
+        key = ("vis", self._nid)
+        if key not in self._cache:
+            self._cache[key] = self._el.is_visible()
+        return self._cache[key]
+
+    def is_enabled(self) -> bool:
+        key = ("en", self._nid)
+        if key not in self._cache:
+            self._cache[key] = self._el.is_enabled()
+        return self._cache[key]
+
+    def inner_text(self) -> str:
+        key = ("txt", self._nid)
+        if key not in self._cache:
+            self._cache[key] = self._el.inner_text()
+        return self._cache[key]
+
+    def text_content(self) -> Optional[str]:
+        key = ("tc", self._nid)
+        if key not in self._cache:
+            self._cache[key] = self._el.text_content()
+        return self._cache[key]
+
+    def input_value(self) -> str:
+        key = ("val", self._nid)
+        if key not in self._cache:
+            self._cache[key] = self._el.input_value()
+        return self._cache[key]
+
+    def get_attribute(self, name: str) -> Optional[str]:
+        key = ("attr", self._nid, name.lower())
+        if key not in self._cache:
+            self._cache[key] = self._el.get_attribute(name)
+        return self._cache[key]
+
+    def query_all(self, selector: str) -> list[Any]:
+        key = ("qsa_el", self._nid, selector)
+        if key not in self._cache:
+            self._cache[key] = [
+                _MemoReadOnlyElement(sub, self._cache) if isinstance(sub, ActiveCdpElement) else sub
+                for sub in self._el.query_all(selector)
+            ]
+        return self._cache[key]
+
+
+class _MemoReadOnlyDriver:
+    """Single-call read-only cache wrapper around ActiveCdpPageDriver during check_session_health."""
+
+    def __init__(self, driver: ActiveCdpPageDriver, *, initial_url: Optional[str] = None) -> None:
+        self._driver = driver
+        self._cache: dict[Any, Any] = {}
+        self._url: Optional[str] = initial_url
+        self._title: Optional[str] = None
+
+    @property
+    def url(self) -> str:
+        if self._url is None:
+            self._url = self._driver.url
+        return self._url
+
+    def title(self) -> str:
+        if self._title is None:
+            self._title = self._driver.title()
+        return self._title
+
+    def query_all(self, selector: str) -> list[Any]:
+        key = ("qsa", selector)
+        if key not in self._cache:
+            self._cache[key] = [
+                _MemoReadOnlyElement(el, self._cache) if isinstance(el, ActiveCdpElement) else el
+                for el in self._driver.query_all(selector)
+            ]
+        return self._cache[key]
+
+
 def _is_unsafe_control(el: BrowserElement) -> bool:
     """Check whether an element looks like a submit/storno button or trap (never clicked during selection pick)."""
     if el.get_attribute("data-harness-trap") is not None:
@@ -2063,10 +2277,17 @@ class BaseBrowserExecutionAdapter:
     # ------------------------------------------------------------------
 
     def _detect_2fa_challenge(self, body_low: str) -> Optional[str]:
-        for sel in self._selectors.two_fa_selectors:
-            els = self._driver.query_all(sel)
-            if any(el.is_visible() for el in els):
-                return f"2fa_selector:{sel}"
+        if self._selectors.two_fa_selectors:
+            joined_els = (
+                _joined_css_query(self._driver, self._selectors.two_fa_selectors)
+                if isinstance(self._driver, ActiveCdpPageDriver)
+                else None
+            )
+            if joined_els is None or joined_els:
+                for sel in self._selectors.two_fa_selectors:
+                    els = self._driver.query_all(sel)
+                    if any(el.is_visible() for el in els):
+                        return f"2fa_selector:{sel}"
         for marker in _TWO_FA_TEXT_MARKERS:
             if marker in body_low:
                 return f"2fa_text:{marker}"
@@ -2088,10 +2309,17 @@ class BaseBrowserExecutionAdapter:
             return bm_reason
         if gate.signals.has_login_input and not self._should_ignore_dormant_password_gate(gate):
             return "login_password_input_visible"
-        for sel in self._selectors.logged_out_indicators:
-            els = self._driver.query_all(sel)
-            if any(el.is_visible() for el in els):
-                return f"logged_out_selector:{sel}"
+        if self._selectors.logged_out_indicators:
+            joined_els = (
+                _joined_css_query(self._driver, self._selectors.logged_out_indicators)
+                if isinstance(self._driver, ActiveCdpPageDriver)
+                else None
+            )
+            if joined_els is None or joined_els:
+                for sel in self._selectors.logged_out_indicators:
+                    els = self._driver.query_all(sel)
+                    if any(el.is_visible() for el in els):
+                        return f"logged_out_selector:{sel}"
         body_lines = {_norm_text(ln) for ln in body_raw.splitlines() if _norm_text(ln)}
         for marker in self._selectors.guest_text_markers:
             if marker in body_lines:
@@ -2139,18 +2367,24 @@ class BaseBrowserExecutionAdapter:
     ) -> SessionHealthResult:
         """Fail-closed logged-in session health check (logout / 2FA / CAPTCHA / WAF / balance)."""
         now = self._now(observed_at)
-        page_url = sanitize_text(self._driver.url)
-        ro_view = self._driver.readonly_page_view()
+        raw_url = self._driver.url
+        page_url = sanitize_text(raw_url)
+        memo_driver: Optional[_MemoReadOnlyDriver] = (
+            _MemoReadOnlyDriver(self._driver, initial_url=raw_url)
+            if isinstance(self._driver, ActiveCdpPageDriver)
+            else None
+        )
+        ro_view = (
+            ReadOnlyDriverPageView(memo_driver)
+            if memo_driver is not None
+            else self._driver.readonly_page_view()
+        )
         gate = detect_access_gate(
             ro_view,
             self._bookmaker,
             response_meta=response_meta,
             observed_at=now,
         )
-
-        body_els = self._driver.query_all("body")
-        body_raw = body_els[0].inner_text() if body_els else ""
-        body_low = body_raw.lower()
 
         status = SessionHealthStatus.NEEDS_ATTENTION
         logged_in = False
@@ -2193,31 +2427,48 @@ class BaseBrowserExecutionAdapter:
                 anomaly = AnomalyCode.ACCESS_DENIED_WAF
 
         # 2. Bookmaker-specific extra CAPTCHA / WAF interstitial selectors
-        if not resolved:
-            for sel in self._selectors.extra_captcha_selectors:
-                if any(el.is_visible() for el in self._driver.query_all(sel)):
-                    resolved = True
-                    status = SessionHealthStatus.NEEDS_ATTENTION
-                    needs_attention = True
-                    detail = f"captcha_selector:{sel}"
-                    attention_reason = detail
-                    anomaly = AnomalyCode.CHALLENGE_2FA_CAPTCHA
-                    matched_sel = sel
-                    break
-        if not resolved:
-            for sel in self._selectors.extra_waf_selectors:
-                if any(el.is_visible() for el in self._driver.query_all(sel)):
-                    resolved = True
-                    status = SessionHealthStatus.NEEDS_ATTENTION
-                    needs_attention = True
-                    detail = f"waf_selector:{sel}"
-                    attention_reason = detail
-                    anomaly = AnomalyCode.ACCESS_DENIED_WAF
-                    matched_sel = sel
-                    break
+        if not resolved and self._selectors.extra_captcha_selectors:
+            captcha_els = (
+                _joined_css_query(self._driver, self._selectors.extra_captcha_selectors)
+                if isinstance(self._driver, ActiveCdpPageDriver)
+                else None
+            )
+            if captcha_els is None or captcha_els:
+                for sel in self._selectors.extra_captcha_selectors:
+                    if any(el.is_visible() for el in self._driver.query_all(sel)):
+                        resolved = True
+                        status = SessionHealthStatus.NEEDS_ATTENTION
+                        needs_attention = True
+                        detail = f"captcha_selector:{sel}"
+                        attention_reason = detail
+                        anomaly = AnomalyCode.CHALLENGE_2FA_CAPTCHA
+                        matched_sel = sel
+                        break
+        if not resolved and self._selectors.extra_waf_selectors:
+            waf_els = (
+                _joined_css_query(self._driver, self._selectors.extra_waf_selectors)
+                if isinstance(self._driver, ActiveCdpPageDriver)
+                else None
+            )
+            if waf_els is None or waf_els:
+                for sel in self._selectors.extra_waf_selectors:
+                    if any(el.is_visible() for el in self._driver.query_all(sel)):
+                        resolved = True
+                        status = SessionHealthStatus.NEEDS_ATTENTION
+                        needs_attention = True
+                        detail = f"waf_selector:{sel}"
+                        attention_reason = detail
+                        anomaly = AnomalyCode.ACCESS_DENIED_WAF
+                        matched_sel = sel
+                        break
 
-        # 3. 2FA / OTP / SMS verification challenge
+        # 3. 2FA / OTP / SMS verification challenge (read body lazily, reusing single-call cache)
+        body_raw = ""
         if not resolved:
+            body_source: Any = memo_driver if memo_driver is not None else self._driver
+            body_els = body_source.query_all("body")
+            body_raw = body_els[0].inner_text() if body_els else ""
+            body_low = body_raw.lower()
             two_fa = self._detect_2fa_challenge(body_low)
             if two_fa is not None:
                 resolved = True
@@ -2319,6 +2570,13 @@ class BaseBrowserExecutionAdapter:
     # ------------------------------------------------------------------
 
     def _betslip_root(self) -> Optional[BrowserElement]:
+        if isinstance(self._driver, ActiveCdpPageDriver):
+            joined_els = _joined_css_query(self._driver, self._selectors.betslip_wrapper)
+            if joined_els is not None:
+                if not joined_els:
+                    return None
+                if len(joined_els) == 1:
+                    return joined_els[0]
         _sel, vis = self._query_visible(self._selectors.betslip_wrapper)
         if vis:
             return vis[0]
@@ -2375,6 +2633,49 @@ class BaseBrowserExecutionAdapter:
         return True, "ok"
 
     def _read_betslip_leg_info(self, leg_el: BrowserElement) -> dict[str, Any]:
+        if isinstance(leg_el, ActiveCdpElement):
+            snap = leg_el._call_on_remote(
+                _CDP_BETSLIP_LEG_INFO_JS,
+                [{
+                    "value": {
+                        "sel_id_sels": list(self._selectors.betslip_selection_id),
+                        "match_sels": list(self._selectors.betslip_match),
+                        "selection_sels": list(self._selectors.betslip_selection),
+                        "odds_sels": list(self._selectors.betslip_odds),
+                        "suspended_sels": list(self._selectors.betslip_suspended),
+                    }
+                }],
+            )
+            if isinstance(snap, Mapping):
+                raw_text = str(snap.get("raw_text") or "")
+                sel_id = snap.get("data_selection_id")
+                if sel_id is not None:
+                    sel_id = str(sel_id)
+                conflicting = bool(snap.get("identity_conflict"))
+                match_text = str(snap.get("match_text") or "")
+                selection_text = str(snap.get("selection_text") or "")
+                raw_odds_text = str(snap.get("raw_odds_text") or "")
+                live_odds = parse_odds_decimal(raw_odds_text) if raw_odds_text else None
+                if live_odds is None:
+                    attr_odds = snap.get("data_odds")
+                    if attr_odds:
+                        live_odds = parse_odds_decimal(str(attr_odds))
+                if live_odds is None:
+                    live_odds = _extract_odds_from_text(raw_text)
+                suspended = bool(snap.get("suspended"))
+                if not suspended and str(snap.get("data_suspended") or "").strip().lower() == "true":
+                    suspended = True
+                return {
+                    "selection_id": sel_id,
+                    "identity_conflict": conflicting,
+                    "match_text": match_text,
+                    "selection_text": selection_text,
+                    "live_odds": live_odds,
+                    "suspended": suspended,
+                    "raw_text": raw_text,
+                    "full_text": _norm_text(raw_text),
+                }
+
         raw_text = leg_el.inner_text()
         sel_id = leg_el.get_attribute("data-selection-id")
         conflicting = False
@@ -2416,6 +2717,10 @@ class BaseBrowserExecutionAdapter:
         }
 
     def _scan_stake_cap_banner(self) -> StakeCapBanner:
+        if isinstance(self._driver, ActiveCdpPageDriver):
+            joined_els = _joined_css_query(self._driver, self._selectors.stake_cap_banner)
+            if joined_els is not None and not joined_els:
+                return StakeCapBanner.none(selector_status=self._selectors.selector_status)
         for sel in self._selectors.stake_cap_banner:
             els = self._driver.query_all(sel)
             for el in els:
@@ -2453,8 +2758,27 @@ class BaseBrowserExecutionAdapter:
         vis = [el for el in els if el.is_visible()]
         return parse_eur_cents(vis[0].inner_text()) if len(vis) == 1 else None
 
+    def _has_any_in_root_or_driver(
+        self,
+        root: Optional[BrowserElement],
+        selectors: Sequence[str],
+    ) -> bool:
+        if root is not None:
+            root_hit = _joined_css_query(root, selectors) if isinstance(root, ActiveCdpElement) else None
+            if root_hit is not None and root_hit:
+                return True
+            if root_hit is None:
+                return True
+        if isinstance(self._driver, ActiveCdpPageDriver):
+            drv_hit = _joined_css_query(self._driver, selectors)
+            if drv_hit is not None and not drv_hit:
+                return False
+        return True
+
     def _locate_stake_input(self) -> tuple[Optional[str], Optional[BrowserElement], Optional[str]]:
         root = self._betslip_root()
+        if not self._has_any_in_root_or_driver(root, self._selectors.betslip_stake_input):
+            return None, None, "stake_input_not_found"
         for sel in self._selectors.betslip_stake_input:
             els = root.query_all(sel) if root is not None else self._driver.query_all(sel)
             if not els and root is not None:
@@ -2474,6 +2798,8 @@ class BaseBrowserExecutionAdapter:
 
     def _locate_submit_button(self) -> tuple[Optional[str], Optional[BrowserElement], Optional[str]]:
         root = self._betslip_root()
+        if not self._has_any_in_root_or_driver(root, self._selectors.submit_button):
+            return None, None, "submit_button_not_found"
         for sel in self._selectors.submit_button:
             els = root.query_all(sel) if root is not None else self._driver.query_all(sel)
             if not els and root is not None:
@@ -2730,13 +3056,67 @@ class BaseBrowserExecutionAdapter:
     @staticmethod
     def _stake_field_matches(el, selector) -> bool:
         # Check the resolved field itself, not another lookup that might find a replacement.
-        if (not selector or _is_unsafe_control(el) or el.get_attribute("readonly") is not None
+        if not selector:
+            return False
+        if isinstance(el, ActiveCdpElement):
+            alternatives = [
+                re.findall(r'\[([\w-]+)(?:="([^"]*)")?\]', alternative)
+                for alternative in selector.split(",")
+            ]
+            attr_names: list[str] = list(_STAKE_FIELD_BASE_ATTRS)
+            seen = set(attr_names)
+            for attrs in alternatives:
+                for k, _v in attrs:
+                    kl = k.lower()
+                    if kl not in seen:
+                        seen.add(kl)
+                        attr_names.append(kl)
+            try:
+                snap = el._call_on_remote(_CDP_STAKE_FIELD_SNAPSHOT_JS, [{"value": attr_names}])
+            except BrowserDriverError:
+                return False
+            if not isinstance(snap, Mapping) or not isinstance(snap.get("attrs"), Mapping):
+                return False
+            raw_attrs = {str(k).lower(): v for k, v in snap["attrs"].items()}
+
+            def _attr(name: str) -> Optional[str]:
+                val = raw_attrs.get(name.lower())
+                return None if val is None else str(val)
+
+            if _attr("data-harness-trap") is not None or _attr("data-unsafe-action") is not None:
+                return False
+            el_type = (_attr("type") or "").strip().lower()
+            if el_type == "submit":
+                return False
+            aria = _norm_text(_attr("aria-label"))
+            txt = _norm_text(str(snap.get("inner_text") or ""))
+            if aria and _SUBMIT_TRAP_LABEL_RE.fullmatch(aria):
+                return False
+            if txt and _SUBMIT_TRAP_LABEL_RE.fullmatch(txt):
+                return False
+            if (
+                _attr("readonly") is not None
+                or (_attr("type") or "text").lower() not in ("text", "number", "tel")
+                or (_attr("autocomplete") or "").lower() not in ("", "off")
+                or _SENSITIVE_FIELD_RE.search(
+                    " ".join(
+                        _attr(k) or ""
+                        for k in ("id", "name", "aria-label", "placeholder", "title", "data-test", "data-atid")
+                    )
+                )
+            ):
+                return False
+            for attrs in alternatives:
+                if attrs and all((_attr(k) is not None if not v else _attr(k) == v) for k, v in attrs):
+                    return True
+            return False
+
+        if (_is_unsafe_control(el) or el.get_attribute("readonly") is not None
                 or (el.get_attribute("type") or "text").lower() not in ("text", "number", "tel")
                 or (el.get_attribute("autocomplete") or "").lower() not in ("", "off")
-                or re.search(r"otp|password|passwd|passcode|sms.?code|one.?time|verification|security.?code|"
-                             r"2fa|mfa|(?<!\bs)pin\b|cvv|cvc|heslo|overovací", " ".join(
+                or _SENSITIVE_FIELD_RE.search(" ".join(
                     el.get_attribute(k) or "" for k in ("id", "name", "aria-label", "placeholder", "title",
-                                                        "data-test", "data-atid")), re.I)):
+                                                        "data-test", "data-atid")))):
             return False
         for alternative in selector.split(","):
             attrs = re.findall(r'\[([\w-]+)(?:="([^"]*)")?\]', alternative)

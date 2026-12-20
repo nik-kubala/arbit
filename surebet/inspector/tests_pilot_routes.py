@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import socket
 import tempfile
+import threading
 from threading import Thread
 import time
 from types import SimpleNamespace
@@ -3319,8 +3320,26 @@ class PilotRoutesTest(unittest.TestCase):
                             "unknown_bookmaker",
                             {
                                 "ok": True,
-                                "torn_down": ["FortunaSK", "NikeSK", "Stake"],
+                                "torn_down": ["FortunaSK", "NikeSK", "BogusSK"],
                                 "warm_pool": off_pool,
+                            },
+                        ),
+                        (
+                            "tier23_still_ready",
+                            {
+                                "ok": True,
+                                "torn_down": ["FortunaSK", "NikeSK", "Tipos", "Synottip", "Stake"],
+                                "warm_pool": {
+                                    "state": "off",
+                                    "desired_warm": False,
+                                    "browsers": {
+                                        "FortunaSK": {"state": "off"},
+                                        "NikeSK": {"state": "off"},
+                                        "Tipos": {"state": "off"},
+                                        "Synottip": {"state": "off"},
+                                        "Stake": {"state": "ready"},
+                                    },
+                                },
                             },
                         ),
                         (
@@ -3339,8 +3358,119 @@ class PilotRoutesTest(unittest.TestCase):
                         self.assertEqual(st, 503, (label, raw))
                         self.assertEqual(json.loads(raw)["error"], "warm_teardown_failed", label)
                         self.assertEqual(bridge_calls, [], label)
+
+                    # R30: 2/3/4/5/7-slot valid subsets containing ALLOWED_BOOKMAKERS all succeed.
+                    for torn_list in (
+                        ["FortunaSK", "NikeSK"],
+                        ["FortunaSK", "NikeSK", "Tipos"],
+                        ["FortunaSK", "NikeSK", "Tipos", "Synottip"],
+                        ["FortunaSK", "NikeSK", "Tipos", "Synottip", "MonacoBetSK"],
+                        ["FortunaSK", "NikeSK", "Tipos", "Synottip", "MonacoBetSK", "Stake", "TipsportSK"],
+                    ):
+                        bridge_calls.clear()
+                        td_resp[0] = {
+                            "ok": True,
+                            "torn_down": torn_list,
+                            "warm_pool": {
+                                "state": "off",
+                                "desired_warm": False,
+                                "browsers": {bk: {"state": "off"} for bk in torn_list},
+                            },
+                        }
+                        st, _, raw = _call(port, "POST", "/api/pilot/session/FortunaSK/login-start", body={}, headers=POST_CREDS)
+                        self.assertEqual(st, 200, (torn_list, raw))
+                        self.assertEqual(bridge_calls, [("login_start", "FortunaSK")])
+                        st_stop, _, raw_stop = _call(port, "POST", "/api/pilot/session/FortunaSK/login-stop", body={}, headers=POST_CREDS)
+                        self.assertEqual(st_stop, 200, (torn_list, raw_stop))
             finally:
                 store.close()
+
+    def test_r30_sync_warm_pool_passes_logged_in_bookmakers_and_typeerror_fallback(self) -> None:
+        t_day = 1797418800.0  # 2026-12-16 12:00:00 Europe/Bratislava
+        for stub_kind in ("modern", "no_logged_in_kw", "legacy_minimal"):
+            with self.subTest(stub_kind=stub_kind):
+                with tempfile.TemporaryDirectory() as td:
+                    td_p = Path(td).resolve()
+                    os.chmod(td_p, 0o700)
+                    auth = td_p / "bt.auth"
+                    _write_auth(auth)
+                    store = PilotStore(td_p / "pilot.sqlite3", env={"PHASE_B_LIVE_EXECUTION": "0"}, clock=lambda: t_day)
+                    try:
+                        for bk in ("FortunaSK", "NikeSK", "Tipos", "Synottip", "Stake"):
+                            store.update_session_state(bk, {"status": "logged_in", "logged_in": True, "last_checked_at": t_day}, now_ts=t_day)
+                        store.update_session_state("MonacoBetSK", {"status": "logged_out", "logged_in": False, "last_checked_at": t_day}, now_ts=t_day)
+                        store.update_session_state("TipsportSK", {"status": "logged_out", "logged_in": False, "last_checked_at": t_day}, now_ts=t_day)
+                        done = threading.Event()
+                        calls: list[dict] = []
+
+                        class _ExecModern:
+                            def health(self, *, timeout_sec: float | None = None) -> dict:
+                                del timeout_sec
+                                return {"ok": True, "exec_broker_live_allowed": False, "warm_pool": {"state": "off", "desired_warm": False}}
+
+                            def warm_sync(self, desired_warm: bool, *, reason: str = "", blocking: bool = False, clear_holdoff: bool = False, logged_in_bookmakers=None) -> dict:
+                                calls.append({
+                                    "desired": desired_warm,
+                                    "reason": reason,
+                                    "blocking": blocking,
+                                    "clear_holdoff": clear_holdoff,
+                                    "logged_in_bookmakers": logged_in_bookmakers,
+                                })
+                                if clear_holdoff:
+                                    done.set()
+                                return {"ok": True}
+
+                        class _ExecNoLoggedIn:
+                            def health(self, *, timeout_sec: float | None = None) -> dict:
+                                del timeout_sec
+                                return {"ok": True, "exec_broker_live_allowed": False, "warm_pool": {"state": "off", "desired_warm": False}}
+
+                            def warm_sync(self, desired_warm: bool, *, reason: str = "", blocking: bool = False, clear_holdoff: bool = False) -> dict:
+                                calls.append({
+                                    "desired": desired_warm,
+                                    "reason": reason,
+                                    "blocking": blocking,
+                                    "clear_holdoff": clear_holdoff,
+                                })
+                                if clear_holdoff:
+                                    done.set()
+                                return {"ok": True}
+
+                        class _ExecLegacyMinimal:
+                            def health(self, *, timeout_sec: float | None = None) -> dict:
+                                del timeout_sec
+                                return {"ok": True, "exec_broker_live_allowed": False, "warm_pool": {"state": "off", "desired_warm": False}}
+
+                            def warm_sync(self, desired_warm: bool, *, reason: str = "", blocking: bool = False) -> dict:
+                                calls.append({"desired": desired_warm, "reason": reason, "blocking": blocking})
+                                done.set()
+                                return {"ok": True}
+
+                        exec_obj = {
+                            "modern": _ExecModern(),
+                            "no_logged_in_kw": _ExecNoLoggedIn(),
+                            "legacy_minimal": _ExecLegacyMinimal(),
+                        }[stub_kind]
+                        routes = RouteRegistry()
+                        register_pilot_routes(routes, store, ORIGIN, auth, exec_client=exec_obj, clock=lambda: t_day)
+                        with _running_server(routes) as port:
+                            st, _, raw = _call(port, "POST", "/api/pilot/config", body={"mode": "dry_run"}, headers=POST_CREDS)
+                            self.assertEqual(st, 200, raw)
+                            self.assertTrue(done.wait(timeout=3.0), f"warm_sync was not invoked for {stub_kind}")
+                            self.assertGreaterEqual(len(calls), 1)
+                            last = calls[-1]
+                            self.assertTrue(last["desired"])
+                            self.assertFalse(last["blocking"])
+                            if stub_kind == "modern":
+                                self.assertTrue(any(c["clear_holdoff"] for c in calls))
+                                self.assertTrue(all(
+                                    set(c["logged_in_bookmakers"]) == {"FortunaSK", "NikeSK", "Tipos", "Synottip", "Stake"}
+                                    for c in calls
+                                ))
+                            elif stub_kind == "no_logged_in_kw":
+                                self.assertTrue(any(c["clear_holdoff"] for c in calls))
+                    finally:
+                        store.close()
 
 
 def run() -> None:

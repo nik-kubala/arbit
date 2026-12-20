@@ -413,6 +413,7 @@ class UnixSocketExecClient:
         reason: str = "",
         blocking: bool = False,
         clear_holdoff: bool = False,
+        logged_in_bookmakers: Sequence[str] | None = None,
         timeout_sec: float = 45.0,
     ) -> dict[str, Any]:
         eff_timeout = float(timeout_sec) if blocking else min(10.0, float(timeout_sec))
@@ -425,6 +426,8 @@ class UnixSocketExecClient:
             }
             if clear_holdoff:
                 payload["clear_holdoff"] = True
+            if logged_in_bookmakers is not None:
+                payload["logged_in_bookmakers"] = [str(bm) for bm in logged_in_bookmakers]
             res = self.call(payload, timeout_sec=eff_timeout)
             return res
         except Exception as exc:
@@ -1603,10 +1606,18 @@ class PilotArbDispatcher:
 
         run_mode = "LIVE" if mode == PilotMode.LIVE.value else "DRY_RUN"
 
-        # Active-hours gate at new-opportunity entry (before touching adapters/broker)
+        # Active-hours gate at new-opportunity entry (before touching adapters/broker).
+        # 24/7 DRY-RUN bypass applies strictly when dry-run only (never LIVE or env live allowed).
+        dry_24x7_bypass = (
+            run_mode == "DRY_RUN"
+            and st.get("dry_run") is True
+            and st.get("live_enabled") is not True
+            and st.get("master_env_live_allowed") is not True
+        )
         active_hours = st.get("active_hours")
         if (
-            isinstance(active_hours, Mapping)
+            not dry_24x7_bypass
+            and isinstance(active_hours, Mapping)
             and active_hours.get("enabled") is True
             and active_hours.get("in_window") is False
         ):
