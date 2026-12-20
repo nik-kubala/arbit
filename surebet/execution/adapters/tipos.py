@@ -919,6 +919,47 @@ class _TiposPreparation(BaseBrowserExecutionAdapter):
     def _verify_betslip_leg_matches(self, leg_info, *, selection, selection_id):
         return bool(self._target and not leg_info['suspended'] and self._target[4:] == (selection, selection_id))
 
+TIPOS_BALANCE_SELECTORS = (
+    'header.header .top-row__desktop-buttons [class*="balance" i]',
+    'header.header .top-row__desktop-buttons [class*="money" i]',
+    'header.header .top-row__desktop-buttons [class*="credit" i]',
+    'header.header .top-row__desktop-buttons [class*="kredit" i]',
+    'header.header [data-test-role="user-balance"]',
+    'header.header .user-information__balance',
+    '[data-test-role="user-balance"]',
+)
+_STRICT_EUR_AMOUNT_RE = re.compile(
+    r"(?<![\d.,\-\u2212])(\d{1,3}(?:[\s\u00a0]\d{3})+|\d{1,3}(?:\.\d{3})+|\d{1,3}(?:,\d{3})+|\d+)(?:([.,])(\d{1,2}))?(?![\d]|[.,]\d)\s*(?:€|EUR\b)",
+    re.IGNORECASE,
+)
+_STRICT_EUR_PREFIX_RE = re.compile(
+    r"(?<![\-\u2212])(?:€|\bEUR)\s*(\d{1,3}(?:[\s\u00a0]\d{3})+|\d{1,3}(?:\.\d{3})+|\d{1,3}(?:,\d{3})+|\d+)(?:([.,])(\d{1,2}))?(?![\d]|[.,]\d)(?!\s*b\.)",
+    re.IGNORECASE,
+)
+
+
+def _extract_strict_eur_cents(text):
+    if not isinstance(text, str) or not text:
+        return None
+    cleaned = " ".join(text.split())
+    for pat in (_STRICT_EUR_AMOUNT_RE, _STRICT_EUR_PREFIX_RE):
+        for m in pat.finditer(cleaned):
+            if re.search(r"(?:^|:)\s*[\-\u2212]\s*$", cleaned[:m.start()]):
+                continue
+            raw_whole = m.group(1)
+            dec_sep = m.group(2)
+            frac = m.group(3) or "00"
+            if dec_sep and dec_sep in raw_whole:
+                continue
+            whole = re.sub(r"[\s\u00a0.,]", "", raw_whole)
+            if len(frac) == 1:
+                frac = frac + "0"
+            cents = parse_eur_cents(f"{whole}.{frac} EUR")
+            if cents is not None and cents >= 0:
+                return cents
+    return None
+
+
 class TiposDryRunAdapter(_TiposPreparation):
     """Cold CDP slot. No cookie interaction, authentication, submission or cancellation."""
 
@@ -949,7 +990,25 @@ class TiposDryRunAdapter(_TiposPreparation):
                 or w[0] is not True
             ):
                 return False, None, None, None
-        return True, None, None, '.ticket-main-wrapper'
+        balance_minor = None
+        for sel in TIPOS_BALANCE_SELECTORS:
+            try:
+                els = self.driver.query_all(sel)
+            except Exception:
+                continue
+            for el in els[:4]:
+                try:
+                    if not el.is_visible():
+                        continue
+                    parsed = _extract_strict_eur_cents(el.inner_text())
+                except Exception:
+                    continue
+                if parsed is not None:
+                    balance_minor = parsed
+                    break
+            if balance_minor is not None:
+                break
+        return True, balance_minor, None, '.ticket-main-wrapper'
 
     def prepare_leg(self, match_url, *args, fixture, **kwargs):
         match = self._event_pattern.fullmatch(match_url)

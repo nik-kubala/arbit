@@ -28,6 +28,7 @@ Hard safety guarantees:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import errno
 import fcntl
 import grp
@@ -144,6 +145,7 @@ CANONICAL_BOOKMAKERS: tuple[str, ...] = (
     "Stake",
     "MonacoBetSK",
 )
+DIRECT_EGRESS_ALLOWED_BOOKMAKERS: frozenset[str] = frozenset({"TipsportSK"})
 
 BOOKMAKER_ALIASES: dict[str, str] = {
     "fortuna": "FortunaSK",
@@ -690,13 +692,22 @@ def _validate_proxy_credentials(username: Any, password: Any) -> tuple[str, str]
     return username, password
 
 
-def _parse_proxy_entry(raw_entry: Any, label: str, *, allow_loopback: bool = False) -> dict[str, Any]:
+def _parse_proxy_entry(
+    raw_entry: Any,
+    label: str,
+    *,
+    allow_loopback: bool = False,
+    canon_bookmaker: str | None = None,
+) -> dict[str, Any]:
     if raw_entry is None:
-        raise VncLoginFailure(f"Proxy route[{label}] is null (DIRECT routing is strictly forbidden).", exit_code=12)
+        raise VncLoginFailure(f"Proxy route[{label}] is null (DIRECT forbidden).", exit_code=12)
     if isinstance(raw_entry, str):
         stripped = raw_entry.strip()
         if stripped.lower() in FORBIDDEN_PROXY_LITERALS:
-            raise VncLoginFailure(f"Proxy route[{label}] uses forbidden DIRECT/empty literal.", exit_code=12)
+            raise VncLoginFailure(
+                f"Proxy route[{label}] uses forbidden DIRECT/empty literal (DIRECT forbidden).",
+                exit_code=12,
+            )
         if re.search(r"[\s\x00-\x1f]|%(?![0-9a-fA-F]{2})", stripped):
             raise VncLoginFailure(f"Proxy route[{label}] contains malformed characters.", exit_code=12)
         parsed = urlsplit(stripped)
@@ -720,9 +731,25 @@ def _parse_proxy_entry(raw_entry: Any, label: str, *, allow_loopback: bool = Fal
         return {"scheme": parsed.scheme, "host": host, "port": port, "username": u_ok, "password": p_ok}
 
     if isinstance(raw_entry, dict):
+        if (
+            set(raw_entry.keys()) == {"mode"}
+            and isinstance(raw_entry.get("mode"), str)
+            and str(raw_entry.get("mode") or "").strip().lower() == "direct"
+        ):
+            if canon_bookmaker in DIRECT_EGRESS_ALLOWED_BOOKMAKERS:
+                return {"mode": "direct", "bookmaker": canon_bookmaker}
+            raise VncLoginFailure(
+                f"Proxy route[{label}] has forbidden mode={raw_entry.get('mode')!r} for '{canon_bookmaker}' (DIRECT forbidden).",
+                exit_code=12,
+            )
         allowed_keys = {"mode", "type", "scheme", "host", "port", "username", "password"}
         extra = set(raw_entry.keys()) - allowed_keys
         if extra:
+            if isinstance(raw_entry.get("mode"), str) and raw_entry["mode"].strip().lower() == "direct":
+                raise VncLoginFailure(
+                    f"Proxy route[{label}] has disallowed keys with mode='direct': {sorted(extra)} (DIRECT forbidden).",
+                    exit_code=12,
+                )
             raise VncLoginFailure(f"Proxy route[{label}] has disallowed keys: {sorted(extra)}", exit_code=12)
         if "mode" in raw_entry:
             mode_val = raw_entry["mode"]
@@ -810,15 +837,27 @@ def load_and_verify_proxy_route(
                 f"Duplicate proxy alias for canonical bookmaker '{canon_key}' in '{proxy_config_path}'.",
                 exit_code=12,
             )
-        routes[canon_key] = _parse_proxy_entry(raw_val, raw_key, allow_loopback=allow_loopback_proxy)
+        routes[canon_key] = _parse_proxy_entry(
+            raw_val,
+            raw_key,
+            allow_loopback=allow_loopback_proxy,
+            canon_bookmaker=canon_key,
+        )
 
     if bookmaker not in routes:
         raise VncLoginFailure(
-            f"Proxy config '{proxy_config_path}' has no route for '{bookmaker}' (DIRECT fallback forbidden).",
+            f"Proxy config '{proxy_config_path}' has no route for '{bookmaker}' (DIRECT forbidden).",
             exit_code=12,
         )
 
     route = routes[bookmaker]
+    if route.get("mode") == "direct":
+        if bookmaker not in DIRECT_EGRESS_ALLOWED_BOOKMAKERS:
+            raise VncLoginFailure(
+                f"Proxy route for '{bookmaker}' forbids direct egress (DIRECT forbidden).",
+                exit_code=12,
+            )
+        return route, {"mode": "direct", "bookmaker": bookmaker, "has_auth": False, "tcp_reachable": True}
     try:
         addrinfos = socket.getaddrinfo(route["host"], route["port"], type=socket.SOCK_STREAM)
     except OSError as exc:
@@ -1596,7 +1635,10 @@ def _print_owner_instructions(
     prefix = "[DRY-RUN] " if dry_run else ""
     print(f"{prefix}=== Phase B Owner Manual VNC Login: {bookmaker} ===")
     print(f"{prefix}Persistent profile   : {profile_dir} (0700 surebet-exec:surebet-exec)")
-    print(f"{prefix}Fail-closed proxy    : {proxy_summary['scheme']}://{proxy_summary['host']}:{proxy_summary['port']} (auth=yes, direct=FORBIDDEN)")
+    if proxy_summary.get("mode") == "direct":
+        print(f"{prefix}Egress mode          : direct (allowlisted={proxy_summary.get('bookmaker', bookmaker)}, cdp=DISABLED)")
+    else:
+        print(f"{prefix}Fail-closed proxy    : {proxy_summary['scheme']}://{proxy_summary['host']}:{proxy_summary['port']} (auth=yes, direct=FORBIDDEN)")
     print(f"{prefix}VNC listener         : 127.0.0.1:{vnc_port} ONLY (password-protected, SSH tunnel only)")
     print(
         f"{prefix}Cgroup isolation     : surebet-phase-b.slice "
@@ -2253,7 +2295,13 @@ def _cmd_run_session(args: argparse.Namespace, env: dict[str, str]) -> int:
         if not chrome_bin or not os.path.isfile(chrome_bin) or not os.access(chrome_bin, os.X_OK):
             raise VncLoginFailure(f"Chromium binary missing or not executable: '{chrome_bin}'.", exit_code=12)
 
-        relay_fn = _load_prefill_relay()
+        is_direct = route.get("mode") == "direct"
+        if is_direct and bookmaker not in DIRECT_EGRESS_ALLOWED_BOOKMAKERS:
+            raise VncLoginFailure(
+                f"Proxy route for '{bookmaker}' forbids direct egress (DIRECT forbidden).",
+                exit_code=12,
+            )
+        relay_fn = None if is_direct else _load_prefill_relay()
         proc: subprocess.Popen[Any] | None = None
         received_signal: list[int] = []
 
@@ -2265,41 +2313,55 @@ def _cmd_run_session(args: argparse.Namespace, env: dict[str, str]) -> int:
         prev_int = signal.signal(signal.SIGINT, _on_sig)
         old_umask = os.umask(0o077)
         try:
-            with relay_fn(
-                route["scheme"],
-                route["host"],
-                route["port"],
-                route["username"],
-                route["password"],
-            ) as relay_handle:
+            relay_cm = (
+                contextlib.nullcontext(None)
+                if is_direct
+                else relay_fn(
+                    route["scheme"],
+                    route["host"],
+                    route["port"],
+                    route["username"],
+                    route["password"],
+                )
+            )
+            with relay_cm as relay_handle:
                 chrome_cmd = [
                     chrome_bin,
                     f"--user-data-dir={profile_dir}",
-                    f"--proxy-server=http://127.0.0.1:{relay_handle.port}",
-                    "--proxy-bypass-list=<-loopback>",
-                    "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
-                    "--disable-quic",
-                    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-                    "--disable-gpu",
-                    "--disable-dev-shm-usage",
-                    "--password-store=basic",
-                    "--no-first-run",
-                    "--no-default-browser-check",
-                    "--disable-extensions",
-                    "--disable-background-networking",
-                    "--disable-component-update",
-                    "--disable-domain-reliability",
-                    "--disable-breakpad",
-                    "--disable-sync",
-                    "--metrics-recording-only",
-                    "--renderer-process-limit=1",
-                    "--num-raster-threads=1",
-                    "--js-flags=--max-old-space-size=256",
-                    "--mute-audio",
-                    "--window-position=0,0",
-                    "--window-size=1024,768",
-                    target_url,
                 ]
+                if not is_direct:
+                    chrome_cmd.extend(
+                        [
+                            f"--proxy-server=http://127.0.0.1:{relay_handle.port}",
+                            "--proxy-bypass-list=<-loopback>",
+                            "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+                        ]
+                    )
+                chrome_cmd.extend(
+                    [
+                        "--disable-quic",
+                        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+                        "--disable-gpu",
+                        "--disable-dev-shm-usage",
+                        "--password-store=basic",
+                        "--no-first-run",
+                        "--no-default-browser-check",
+                        "--disable-extensions",
+                        "--disable-background-networking",
+                        "--disable-component-update",
+                        "--disable-domain-reliability",
+                        "--disable-breakpad",
+                        "--disable-sync",
+                        "--metrics-recording-only",
+                        "--renderer-process-limit=1",
+                        "--num-raster-threads=1",
+                        "--js-flags=--max-old-space-size=256",
+                        "--mute-audio",
+                        "--window-position=0,0",
+                        "--window-size=1024,768",
+                        target_url,
+                    ]
+                )
                 assert_safe_login_chrome_args(chrome_cmd[1:])
 
                 child_env = dict(env)
@@ -2309,12 +2371,19 @@ def _cmd_run_session(args: argparse.Namespace, env: dict[str, str]) -> int:
                 for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy", "NO_PROXY", "no_proxy"):
                     child_env.pop(k, None)
 
-                print(
-                    f"VNC-LOGIN SESSION STARTED: bookmaker={bookmaker} profile={profile_dir} "
-                    f"display={display_str} proxy={proxy_summary['scheme']}://{proxy_summary['host']}:{proxy_summary['port']} "
-                    "(auth=yes, relay=127.0.0.1, cdp=DISABLED)",
-                    flush=True,
-                )
+                if is_direct:
+                    print(
+                        f"VNC-LOGIN SESSION STARTED: bookmaker={bookmaker} profile={profile_dir} "
+                        f"display={display_str} egress=direct (allowlisted=TipsportSK, cdp=DISABLED)",
+                        flush=True,
+                    )
+                else:
+                    print(
+                        f"VNC-LOGIN SESSION STARTED: bookmaker={bookmaker} profile={profile_dir} "
+                        f"display={display_str} proxy={proxy_summary['scheme']}://{proxy_summary['host']}:{proxy_summary['port']} "
+                        "(auth=yes, relay=127.0.0.1, cdp=DISABLED)",
+                        flush=True,
+                    )
 
                 proc = subprocess.Popen(
                     chrome_cmd,
@@ -2333,7 +2402,7 @@ def _cmd_run_session(args: argparse.Namespace, env: dict[str, str]) -> int:
                     if received_signal:
                         _terminate_chromium_gracefully(proc)
                         break
-                    if relay_handle.failed.is_set():
+                    if relay_handle is not None and relay_handle.failed.is_set():
                         print(
                             f"VNC-LOGIN FAIL-CLOSED: upstream proxy relay failed for {bookmaker} "
                             "(HTTP 407 or upstream unreachable) — stopping Chromium cleanly.",

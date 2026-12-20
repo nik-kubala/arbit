@@ -1701,6 +1701,18 @@ def _build_leg_fill_payload(
     }
 
 
+def _logged_in_warm_bookmakers(status: Mapping[str, Any]) -> list[str]:
+    """Return canonical session bookmakers marked ``logged_in is True`` in deterministic order."""
+    sessions = status.get("sessions") if isinstance(status, Mapping) else None
+    if not isinstance(sessions, Mapping):
+        return []
+    return [
+        bk
+        for bk in SESSION_BOOKMAKERS
+        if isinstance(sessions.get(bk), Mapping) and sessions[bk].get("logged_in") is True
+    ]
+
+
 # ---------------------------------------------------------------------------
 # PilotEngine — Core Micro-Pilot Orchestrator & Service Layer for pilot-api
 # ---------------------------------------------------------------------------
@@ -1828,20 +1840,46 @@ class PilotEngine:
         now = self._now(now_ts)
         st = self.store.build_status(now_ts=now, env=self._env, recent_audit_count=0)
         desired, reason = compute_desired_warm(st)
+        logged_in_bks = _logged_in_warm_bookmakers(st)
         try:
-            return ec.warm_sync(desired, reason=reason, blocking=blocking)
+            try:
+                return ec.warm_sync(
+                    desired,
+                    reason=reason,
+                    blocking=blocking,
+                    logged_in_bookmakers=logged_in_bks,
+                )
+            except TypeError:
+                return ec.warm_sync(desired, reason=reason, blocking=blocking)
         except Exception as exc:
             log.debug("warm_sync failed: %s", type(exc).__name__)
             return None
 
-    def _trigger_warm_sync_async(self, desired: bool, reason: str) -> None:
+    def _trigger_warm_sync_async(
+        self,
+        desired: bool,
+        reason: str,
+        logged_in_bookmakers: list[str] | None = None,
+    ) -> None:
         ec = self._exec_client
         if ec is None or not callable(getattr(ec, "warm_sync", None)):
             return
+        bks = list(logged_in_bookmakers) if logged_in_bookmakers is not None else None
 
         def _run() -> None:
             try:
-                ec.warm_sync(bool(desired), reason=str(reason), blocking=False)
+                if bks is not None:
+                    try:
+                        ec.warm_sync(
+                            bool(desired),
+                            reason=str(reason),
+                            blocking=False,
+                            logged_in_bookmakers=bks,
+                        )
+                    except TypeError:
+                        ec.warm_sync(bool(desired), reason=str(reason), blocking=False)
+                else:
+                    ec.warm_sync(bool(desired), reason=str(reason), blocking=False)
             except Exception as exc:
                 log.debug("async warm_sync failed: %s", type(exc).__name__)
 
@@ -1865,7 +1903,8 @@ class PilotEngine:
             recent_audit_count=audit_cnt,
         )
         desired, reason = compute_desired_warm(status)
-        self._trigger_warm_sync_async(desired, reason)
+        logged_in_bks = _logged_in_warm_bookmakers(status)
+        self._trigger_warm_sync_async(desired, reason, logged_in_bookmakers=logged_in_bks)
         return status
 
     def emergency_stop(

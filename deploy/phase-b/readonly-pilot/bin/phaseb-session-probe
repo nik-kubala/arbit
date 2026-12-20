@@ -52,8 +52,14 @@ MAX_MEMINFO_BYTES = 65536
 MAX_PSI_BYTES = 65536
 PSI_AVG10_RE = re.compile(r"^avg10=([0-9]+(?:\.[0-9]+)?)$")
 HOST_RE = re.compile(r"^[A-Za-z0-9._-]+$")
-EUR_AMOUNT_RE = re.compile(r"(?<!\d)(\d{1,3}(?:[\s\u00a0]\d{3})+|\d+)(?:[.,](\d{1,2}))?\s*(?:€|EUR\b)", re.IGNORECASE)
-EUR_PREFIX_RE = re.compile(r"(?:€|\bEUR)\s*(\d{1,3}(?:[\s\u00a0]\d{3})+|\d+)(?:[.,](\d{1,2}))?(?!\d)", re.IGNORECASE)
+EUR_AMOUNT_RE = re.compile(
+    r"(?<![\d.,\-\u2212])(\d{1,3}(?:[\s\u00a0]\d{3})+|\d{1,3}(?:\.\d{3})+|\d{1,3}(?:,\d{3})+|\d+)(?:([.,])(\d{1,2}))?(?![\d]|[.,]\d)\s*(?:€|EUR\b)",
+    re.IGNORECASE,
+)
+EUR_PREFIX_RE = re.compile(
+    r"(?<![\-\u2212])(?:€|\bEUR)\s*(\d{1,3}(?:[\s\u00a0]\d{3})+|\d{1,3}(?:\.\d{3})+|\d{1,3}(?:,\d{3})+|\d+)(?:([.,])(\d{1,2}))?(?![\d]|[.,]\d)(?!\s*b\.)",
+    re.IGNORECASE,
+)
 
 RESERVED_CDP_PORTS = frozenset({9222, 9223})
 RESERVED_DISPLAYS = frozenset({"91", "92", "93"})
@@ -112,6 +118,7 @@ CANONICAL_BOOKMAKERS: tuple[str, ...] = (
     "Stake",
     "MonacoBetSK",
 )
+DIRECT_EGRESS_ALLOWED_BOOKMAKERS: frozenset[str] = frozenset({"TipsportSK"})
 
 BOOKMAKER_ALIASES: dict[str, str] = {
     "fortuna": "FortunaSK",
@@ -214,6 +221,48 @@ NIKE_BALANCE_SELECTORS: tuple[str, ...] = (
     '[data-atid="header-balance"]',
     '[data-atid="user-balance"]',
 )
+
+# Fail-safe EUR balance selectors for the remaining 5 bookmakers (read strictly when logged_in=True).
+SYNOTTIP_BALANCE_SELECTORS: tuple[str, ...] = (
+    'header .info-panel__i-konto span[data-test-role~="player-account__balance--money"]',
+    'span[data-test-role="player-account__balance player-account__balance--money"]',
+    'header .info-panel__money .info-panel__i-konto .value',
+)
+TIPOS_BALANCE_SELECTORS: tuple[str, ...] = (
+    'header.header .top-row__desktop-buttons [class*="balance" i]',
+    'header.header .top-row__desktop-buttons [class*="money" i]',
+    'header.header .top-row__desktop-buttons [class*="credit" i]',
+    'header.header .top-row__desktop-buttons [class*="kredit" i]',
+    'header.header [data-test-role="user-balance"]',
+    'header.header .user-information__balance',
+    '[data-test-role="user-balance"]',
+)
+MONACOBET_BALANCE_SELECTORS: tuple[str, ...] = (
+    'a.shf-button[data-test-role="menu__toggle menu__toggle--player"] [class*="balance" i]',
+    'a.shf-button[data-test-role="menu__toggle menu__toggle--player"] [class*="money" i]',
+    'header [data-test-role~="player-account__balance--money"]',
+    'a.shf-button[data-test-role="menu__toggle menu__toggle--player"]',
+)
+TIPSPORT_BALANCE_SELECTORS: tuple[str, ...] = (
+    'header [data-atid="account-balance"]',
+    'header [data-atid*="balance" i]',
+    'header [data-testid*="balance" i]',
+    'header [class*="balance" i]',
+)
+STAKE_BALANCE_SELECTORS: tuple[str, ...] = (
+    '[data-testid="wallet-button"]',
+    '[data-testid="balance-toggle"]',
+    'header [data-testid*="balance" i]',
+)
+BOOKMAKER_BALANCE_SELECTORS: dict[str, tuple[str, ...]] = {
+    "FortunaSK": FORTUNA_BALANCE_SELECTORS,
+    "NikeSK": NIKE_BALANCE_SELECTORS,
+    "Tipos": TIPOS_BALANCE_SELECTORS,
+    "Synottip": SYNOTTIP_BALANCE_SELECTORS,
+    "TipsportSK": TIPSPORT_BALANCE_SELECTORS,
+    "Stake": STAKE_BALANCE_SELECTORS,
+    "MonacoBetSK": MONACOBET_BALANCE_SELECTORS,
+}
 
 # New seven-book extension (Tipos/TipsportSK/Synottip/Stake/MonacoBetSK): no verified
 # login selectors exist, so authenticated proof is restricted to visible enabled
@@ -592,13 +641,22 @@ def _validate_proxy_credentials(username: Any, password: Any) -> tuple[str, str]
     return username, password
 
 
-def _parse_proxy_entry(raw_entry: Any, label: str, *, allow_loopback: bool) -> dict[str, Any]:
+def _parse_proxy_entry(
+    raw_entry: Any,
+    label: str,
+    *,
+    allow_loopback: bool,
+    canon_bookmaker: str | None = None,
+) -> dict[str, Any]:
     if raw_entry is None:
         raise SessionProbeFailure(f"Proxy route[{label}] is null (DIRECT forbidden).", exit_code=12)
     if isinstance(raw_entry, str):
         stripped = raw_entry.strip()
         if stripped.lower() in FORBIDDEN_PROXY_LITERALS:
-            raise SessionProbeFailure(f"Proxy route[{label}] uses forbidden DIRECT/empty literal.", exit_code=12)
+            raise SessionProbeFailure(
+                f"Proxy route[{label}] uses forbidden DIRECT/empty literal (DIRECT forbidden).",
+                exit_code=12,
+            )
         parsed = urlsplit(stripped)
         if parsed.scheme not in ("http", "https") or parsed.path not in ("", "/") or parsed.query or parsed.fragment:
             raise SessionProbeFailure(f"Proxy route[{label}] URL is invalid.", exit_code=12)
@@ -614,13 +672,29 @@ def _parse_proxy_entry(raw_entry: Any, label: str, *, allow_loopback: bool) -> d
         u_ok, p_ok = _validate_proxy_credentials(user, pw)
         return {"scheme": parsed.scheme, "host": host, "port": port, "username": u_ok, "password": p_ok}
     if isinstance(raw_entry, dict):
+        if (
+            set(raw_entry.keys()) == {"mode"}
+            and isinstance(raw_entry.get("mode"), str)
+            and str(raw_entry.get("mode") or "").strip().lower() == "direct"
+        ):
+            if canon_bookmaker in DIRECT_EGRESS_ALLOWED_BOOKMAKERS:
+                return {"mode": "direct", "bookmaker": canon_bookmaker}
+            raise SessionProbeFailure(
+                f"Proxy route[{label}] forbids mode={raw_entry.get('mode')!r} for '{canon_bookmaker}' (DIRECT forbidden).",
+                exit_code=12,
+            )
         allowed = {"mode", "type", "scheme", "host", "port", "username", "password"}
         if set(raw_entry.keys()) - allowed:
+            if isinstance(raw_entry.get("mode"), str) and raw_entry["mode"].strip().lower() == "direct":
+                raise SessionProbeFailure(
+                    f"Proxy route[{label}] has disallowed keys with mode='direct' (DIRECT forbidden).",
+                    exit_code=12,
+                )
             raise SessionProbeFailure(f"Proxy route[{label}] has disallowed keys.", exit_code=12)
         if "mode" in raw_entry:
             mv = raw_entry["mode"]
             if not isinstance(mv, str) or mv.strip().lower() != "proxy":
-                raise SessionProbeFailure(f"Proxy route[{label}] forbids mode={mv!r}.", exit_code=12)
+                raise SessionProbeFailure(f"Proxy route[{label}] forbids mode={mv!r} (DIRECT forbidden).", exit_code=12)
         scheme_raw = raw_entry.get("type")
         alt_scheme = raw_entry.get("scheme")
         if scheme_raw is not None and alt_scheme is not None and scheme_raw != alt_scheme:
@@ -676,10 +750,17 @@ def _load_and_verify_proxy_route(
         canon = normalize_bookmaker(raw_key)
         if canon in routes:
             raise SessionProbeFailure(f"Duplicate proxy alias for '{canon}'.", exit_code=12)
-        routes[canon] = _parse_proxy_entry(raw_val, raw_key, allow_loopback=allow_loopback)
+        routes[canon] = _parse_proxy_entry(raw_val, raw_key, allow_loopback=allow_loopback, canon_bookmaker=canon)
     if bookmaker not in routes:
         raise SessionProbeFailure(f"Proxy config has no route for '{bookmaker}' (DIRECT forbidden).", exit_code=12)
     route = routes[bookmaker]
+    if route.get("mode") == "direct":
+        if bookmaker not in DIRECT_EGRESS_ALLOWED_BOOKMAKERS:
+            raise SessionProbeFailure(
+                f"Proxy route for '{bookmaker}' forbids direct egress (DIRECT forbidden).",
+                exit_code=12,
+            )
+        return route
     try:
         addrinfos = socket.getaddrinfo(route["host"], route["port"], type=socket.SOCK_STREAM)
     except OSError as exc:
@@ -981,15 +1062,22 @@ def _parse_eur_balance_from_text(text: str) -> tuple[int | None, str | None, str
         return None, None, None
     cleaned = " ".join(text.split())
     for pat in (EUR_AMOUNT_RE, EUR_PREFIX_RE):
-        m = pat.search(cleaned)
-        if m:
-            whole = re.sub(r"[\s\u00a0]", "", m.group(1))
-            frac = m.group(2) or "00"
+        for m in pat.finditer(cleaned):
+            if re.search(r"(?:^|:)\s*[\-\u2212]\s*$", cleaned[:m.start()]):
+                continue
+            raw_whole = m.group(1)
+            dec_sep = m.group(2)
+            frac = m.group(3) or "00"
+            if dec_sep and dec_sep in raw_whole:
+                continue
+            whole = re.sub(r"[\s\u00a0.,]", "", raw_whole)
             if len(frac) == 1:
                 frac = frac + "0"
             try:
                 dec = Decimal(f"{whole}.{frac}").quantize(Decimal("0.01"))
             except InvalidOperation:
+                continue
+            if dec < 0:
                 continue
             eur_str = f"{dec:.2f}"
             return int(dec * 100), eur_str, f"{eur_str} EUR"
@@ -1455,8 +1543,8 @@ def _inspect_session_dom(page: Any, bookmaker: str, final_url: str, redirect_cha
         )
 
     if bookmaker in BOOKMAKER_TOP_ORIGIN_HOSTS:
-        # Visible explicit login control (guest) outranks logout control; balances/PII
-        # are never read for these books. Tipos keeps logout inside a collapsed menu.
+        # Visible explicit login control (guest) outranks logout control; optional EUR
+        # balance is extracted strictly when authenticated (never raw text/PII).
         login_hits = _matched_control_selectors(page, SESSION_GUEST_CONTROLS, _LOGIN_LABELS)
         for sel in login_hits:
             if sel not in guest_markers:
@@ -1485,6 +1573,12 @@ def _inspect_session_dom(page: Any, bookmaker: str, final_url: str, redirect_cha
         if bookmaker == "MonacoBetSK" and host == "kurzy.monacobet.sk" and _monacobet_account_visible(page):
             auth_markers.append("monacobet:account_user_icon")
         if auth_markers:
+            try:
+                b_minor, b_eur, b_disp = _extract_balance_from_selectors(
+                    page, BOOKMAKER_BALANCE_SELECTORS.get(bookmaker, ())
+                )
+            except Exception:
+                b_minor, b_eur, b_disp = None, None, None
             return _make_report(
                 logged_in=True,
                 status="logged_in",
@@ -1495,6 +1589,9 @@ def _inspect_session_dom(page: Any, bookmaker: str, final_url: str, redirect_cha
                 auth_markers=auth_markers,
                 has_login_input=False,
                 has_dormant_pw=dormant_pw_only,
+                balance_minor=b_minor,
+                balance_eur=b_eur,
+                balance_display=b_disp,
             )
         return _make_report(
             logged_in=False,
@@ -1824,6 +1921,11 @@ def main(argv: list[str] | None = None) -> int:
                 tcp_timeout_sec=args.proxy_tcp_timeout,
                 allow_loopback=bool(args.allow_loopback_proxy_for_test),
             )
+            if route.get("mode") == "direct" and bookmaker not in DIRECT_EGRESS_ALLOWED_BOOKMAKERS:
+                raise SessionProbeFailure(
+                    f"Proxy route for '{bookmaker}' forbids direct egress (DIRECT forbidden).",
+                    exit_code=12,
+                )
 
         _ensure_repo_on_syspath()
         from surebet.execution.readers.cdp import launch_readonly_cdp_browser
@@ -1852,8 +1954,10 @@ def main(argv: list[str] | None = None) -> int:
                 "--disable-dev-shm-usage",
                 "--disable-component-update",
                 "--js-flags=--max-old-space-size=256",
+                "--disable-quic",
+                "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
             ]
-            if route is not None:
+            if route is not None and route.get("mode") != "direct":
                 relay_handle = stack.enter_context(
                     prefill_relay(
                         route["scheme"],
@@ -1868,8 +1972,6 @@ def main(argv: list[str] | None = None) -> int:
                         f"--proxy-server=http://127.0.0.1:{relay_handle.port}",
                         "--proxy-bypass-list=<-loopback>",
                         "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
-                        "--disable-quic",
-                        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
                     ]
                 )
             page = stack.enter_context(
@@ -1888,6 +1990,11 @@ def main(argv: list[str] | None = None) -> int:
                 _wait_for_session_header_hydration(page, bookmaker, args.settle_ms)
             report = _inspect_live_page_session(page, bookmaker, nav_meta, offline_fixture=args.offline_fixture)
             report.setdefault("metadata", {})["tab_count"] = tab_count
+            report.setdefault("metadata", {})["egress_mode"] = (
+                "direct"
+                if (route is not None and route.get("mode") == "direct")
+                else ("proxy" if route is not None else "offline_fixture")
+            )
 
         if args.report_out:
             _atomic_write_0600_json(Path(args.report_out), report)

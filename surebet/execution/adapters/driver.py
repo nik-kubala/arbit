@@ -1276,6 +1276,11 @@ class ActiveCdpClient:
         self._next_id = 1
         self._events: list[dict[str, Any]] = []
         self._default_timeout = timeout
+        self._broken: bool = False
+
+    @property
+    def is_broken(self) -> bool:
+        return self._broken
 
     def send(
         self,
@@ -1285,6 +1290,8 @@ class ActiveCdpClient:
         session_id: Optional[str] = None,
         timeout: Optional[float] = None,
     ) -> dict[str, Any]:
+        if self._broken:
+            raise BrowserDriverError("CDP WebSocket closed after prior timeout")
         if method == "Page.navigate":
             nav_url = params.get("url") if isinstance(params, Mapping) else None
             assert_safe_http_url(nav_url)
@@ -1300,8 +1307,18 @@ class ActiveCdpClient:
         while True:
             rem = deadline - time.monotonic()
             if rem <= 0:
+                self._broken = True
+                with suppress(Exception):
+                    self._ws.close()
                 raise TimeoutError(f"Active CDP command {method!r} timed out")
-            msg = json.loads(self._ws.recv_text(timeout=rem))
+            try:
+                raw = self._ws.recv_text(timeout=rem)
+            except (socket.timeout, TimeoutError) as exc:
+                self._broken = True
+                with suppress(Exception):
+                    self._ws.close()
+                raise TimeoutError(f"Active CDP command {method!r} timed out") from exc
+            msg = json.loads(raw)
             if "id" not in msg:
                 self._events.append(msg)
                 continue
@@ -1320,6 +1337,8 @@ class ActiveCdpClient:
         timeout: Optional[float] = None,
     ) -> dict[str, Any]:
         """Park a CDP page session on hardcoded ``about:blank`` (zero caller-controlled URL)."""
+        if self._broken:
+            raise BrowserDriverError("CDP WebSocket closed after prior timeout")
         req_id = self._next_id
         self._next_id += 1
         payload: dict[str, Any] = {
@@ -1334,8 +1353,18 @@ class ActiveCdpClient:
         while True:
             rem = deadline - time.monotonic()
             if rem <= 0:
+                self._broken = True
+                with suppress(Exception):
+                    self._ws.close()
                 raise TimeoutError("Active CDP command 'Page.navigate' (about:blank) timed out")
-            msg = json.loads(self._ws.recv_text(timeout=rem))
+            try:
+                raw = self._ws.recv_text(timeout=rem)
+            except (socket.timeout, TimeoutError) as exc:
+                self._broken = True
+                with suppress(Exception):
+                    self._ws.close()
+                raise TimeoutError("Active CDP command 'Page.navigate' (about:blank) timed out") from exc
+            msg = json.loads(raw)
             if "id" not in msg:
                 self._events.append(msg)
                 continue
@@ -1348,6 +1377,8 @@ class ActiveCdpClient:
             return result if isinstance(result, dict) else {}
 
     def pump_events(self, *, duration: float = 0.1) -> list[dict[str, Any]]:
+        if self._broken:
+            return self.drain_events()
         deadline = time.monotonic() + max(0.0, duration)
         while True:
             rem = deadline - time.monotonic()

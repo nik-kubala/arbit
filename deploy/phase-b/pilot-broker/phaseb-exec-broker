@@ -51,6 +51,7 @@ import urllib.request
 from typing import Any, Callable, Mapping
 
 ALLOWED_BOOKMAKERS: frozenset[str] = frozenset(("FortunaSK", "NikeSK"))
+DIRECT_EGRESS_ALLOWED_BOOKMAKERS: frozenset[str] = frozenset({"TipsportSK"})
 DEFAULT_PILOT_PAIR: tuple[str, str] = ("FortunaSK", "NikeSK")
 WARM_BOOKMAKER_ORDER: tuple[str, ...] = ("FortunaSK", "NikeSK", "Tipos")
 WARM_ALL_BOOKMAKER_ORDER: tuple[str, ...] = (
@@ -1164,6 +1165,74 @@ def _should_use_tier23_shell_health(bookmaker: str, adapter: Any, target_url: st
     return cls_name in ("SynottipDryRunAdapter", "StakeDryRunAdapter", "TipsportDryRunAdapter")
 
 
+_TIER23_SHELL_EUR_AMOUNT_RE = re.compile(
+    r"(?<![\d.,\-\u2212])(\d{1,3}(?:[\s\u00a0]\d{3})+|\d{1,3}(?:\.\d{3})+|\d{1,3}(?:,\d{3})+|\d+)(?:([.,])(\d{1,2}))?(?![\d]|[.,]\d)\s*(?:€|EUR\b)",
+    re.IGNORECASE,
+)
+_TIER23_SHELL_EUR_PREFIX_RE = re.compile(
+    r"(?<![\-\u2212])(?:€|\bEUR)\s*(\d{1,3}(?:[\s\u00a0]\d{3})+|\d{1,3}(?:\.\d{3})+|\d{1,3}(?:,\d{3})+|\d+)(?:([.,])(\d{1,2}))?(?![\d]|[.,]\d)(?!\s*b\.)",
+    re.IGNORECASE,
+)
+_TIER23_SHELL_BALANCE_SELECTORS: dict[str, tuple[str, ...]] = {
+    "Synottip": (
+        'header .info-panel__i-konto span[data-test-role~="player-account__balance--money"]',
+        'span[data-test-role="player-account__balance player-account__balance--money"]',
+        'header .info-panel__money .info-panel__i-konto .value',
+    ),
+    "Stake": (
+        '[data-testid="wallet-button"]',
+        '[data-testid="balance-toggle"]',
+        'header [data-testid*="balance" i]',
+    ),
+    "TipsportSK": (
+        'header [data-atid="account-balance"]',
+        'header [data-atid*="balance" i]',
+        'header [data-testid*="balance" i]',
+        'header [class*="balance" i]',
+    ),
+}
+
+
+def _extract_shell_balance_minor(bookmaker: str, drv: Any) -> int | None:
+    """Read exact non-negative EUR cents from verified shell selectors (pure stdlib)."""
+    selectors = _TIER23_SHELL_BALANCE_SELECTORS.get(bookmaker, ())
+    for sel in selectors:
+        try:
+            els = drv.query_all(sel)
+        except Exception:
+            continue
+        for el in els[:4]:
+            try:
+                if not el.is_visible():
+                    continue
+                raw = el.inner_text()
+            except Exception:
+                continue
+            if not isinstance(raw, str) or not raw:
+                continue
+            cleaned = " ".join(raw.split())
+            for pat in (_TIER23_SHELL_EUR_AMOUNT_RE, _TIER23_SHELL_EUR_PREFIX_RE):
+                for m in pat.finditer(cleaned):
+                    if re.search(r"(?:^|:)\s*[\-\u2212]\s*$", cleaned[:m.start()]):
+                        continue
+                    raw_whole = m.group(1)
+                    dec_sep = m.group(2)
+                    frac = m.group(3) or "00"
+                    if dec_sep and dec_sep in raw_whole:
+                        continue
+                    whole = re.sub(r"[\s\u00a0.,]", "", raw_whole)
+                    if len(frac) == 1:
+                        frac = frac + "0"
+                    try:
+                        dec = Decimal(f"{whole}.{frac}").quantize(Decimal("0.01"))
+                    except InvalidOperation:
+                        continue
+                    if dec < 0:
+                        continue
+                    return int(dec * 100)
+    return None
+
+
 def _check_tier23_shell_session_health(
     bookmaker: str,
     drv: Any,
@@ -1193,6 +1262,7 @@ def _check_tier23_shell_session_health(
         reason: str | None = None,
         gate: AccessGateKind = AccessGateKind.NONE,
         detail: str = "",
+        balance_minor: int | None = None,
     ) -> SessionHealthResult:
         return SessionHealthResult(
             bookmaker=bookmaker,
@@ -1200,7 +1270,7 @@ def _check_tier23_shell_session_health(
             logged_in=logged_in,
             healthy=logged_in,
             checked_at=now,
-            balance_minor=None,
+            balance_minor=balance_minor if logged_in else None,
             currency="EUR",
             needs_attention=needs_attention,
             attention_reason=reason,
@@ -1244,19 +1314,34 @@ def _check_tier23_shell_session_health(
             if wrapper[0] is False:
                 return _res(SessionHealthStatus.LOGGED_OUT, detail="synottip_guest")
             if wrapper[0] is True:
-                return _res(SessionHealthStatus.LOGGED_IN, logged_in=True, detail="synottip_shell_ok")
+                return _res(
+                    SessionHealthStatus.LOGGED_IN,
+                    logged_in=True,
+                    detail="synottip_shell_ok",
+                    balance_minor=_extract_shell_balance_minor(bookmaker, drv),
+                )
         if (
             _any_vis('a[data-test-role="menu__toggle menu__toggle--player"]')
             and _any_vis('a[data-test-role="header--deposit"]')
         ):
-            return _res(SessionHealthStatus.LOGGED_IN, logged_in=True, detail="synottip_shell_account")
+            return _res(
+                SessionHealthStatus.LOGGED_IN,
+                logged_in=True,
+                detail="synottip_shell_account",
+                balance_minor=_extract_shell_balance_minor(bookmaker, drv),
+            )
         return _res(SessionHealthStatus.LOGGED_OUT, detail="synottip_shell_unverified")
 
     if bookmaker == "Stake":
         if _any_vis('[data-testid="login-link"], [data-testid="register-link"], input[type="password"]'):
             return _res(SessionHealthStatus.LOGGED_OUT, detail="stake_logged_out")
         if _any_vis('[data-testid="user-dropdown-toggle"], [data-testid="wallet-button"]'):
-            return _res(SessionHealthStatus.LOGGED_IN, logged_in=True, detail="stake_shell_ok")
+            return _res(
+                SessionHealthStatus.LOGGED_IN,
+                logged_in=True,
+                detail="stake_shell_ok",
+                balance_minor=_extract_shell_balance_minor(bookmaker, drv),
+            )
         return _res(SessionHealthStatus.LOGGED_OUT, detail="stake_shell_unverified")
 
     if bookmaker == "TipsportSK":
@@ -1270,7 +1355,12 @@ def _check_tier23_shell_session_health(
         if _any_vis('button#loginBtn, a[href*="prihlasenie"], a[data-atid*="login" i], button[data-atid*="login" i], input[type="password"]'):
             return _res(SessionHealthStatus.LOGGED_OUT, detail="tipsport_logged_out")
         if _any_vis('a[href*="odhlas" i], [data-atid*="logout" i], [data-testid*="logout" i], [data-test-role*="logout" i]'):
-            return _res(SessionHealthStatus.LOGGED_IN, logged_in=True, detail="tipsport_shell_ok")
+            return _res(
+                SessionHealthStatus.LOGGED_IN,
+                logged_in=True,
+                detail="tipsport_shell_ok",
+                balance_minor=_extract_shell_balance_minor(bookmaker, drv),
+            )
         return _res(SessionHealthStatus.LOGGED_OUT, detail="tipsport_shell_unverified")
 
     return _res(SessionHealthStatus.LOGGED_OUT, detail="unverified")
@@ -1690,6 +1780,9 @@ class _WarmBrowserPoolManager:
         ensure_persist_session_cookies_pref(prof)
         clear_saved_session_tabs(prof)
         route = _load_proxy_route_fail_closed(self._proxy_config, bookmaker)
+        is_direct = route.get("mode") == "direct"
+        if is_direct and bookmaker not in DIRECT_EGRESS_ALLOWED_BOOKMAKERS:
+            raise RuntimeError("direct_egress_forbidden")
 
         class _SettlingDriver(ActiveCdpPageDriver):
             def __init__(self, client_obj: Any, *, session_id: str, bk: str) -> None:
@@ -1766,38 +1859,48 @@ class _WarmBrowserPoolManager:
                             time.sleep(0.05)
                         child_env["DISPLAY"] = chosen
 
-            relay_cm = prefill_relay(
-                route["scheme"], route["host"], route["port"], route["username"], route["password"]
-            )
-            rh = relay_cm.__enter__()
-            slot.relay_cm = relay_cm
-
             cmd = [
                 self._chrome_bin,
                 "--remote-debugging-address=127.0.0.1",
                 f"--remote-debugging-port={cdp_port}",
                 f"--user-data-dir={prof}",
-                f"--proxy-server=http://127.0.0.1:{rh.port}",
-                "--proxy-bypass-list=<-loopback>",
-                "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
-                "--disable-quic",
-                "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-                "--disable-gpu",
-                "--disable-dev-shm-usage",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--password-store=basic",
-                "--disable-extensions",
-                "--disable-background-networking",
-                "--disable-component-update",
-                "--disable-sync",
-                "--metrics-recording-only",
-                "--renderer-process-limit=1",
-                "--num-raster-threads=1",
-                "--js-flags=--max-old-space-size=256",
-                "--mute-audio",
-                "--window-size=1280,920",
             ]
+            if is_direct:
+                slot.relay_cm = None
+            else:
+                relay_cm = prefill_relay(
+                    route["scheme"], route["host"], route["port"], route["username"], route["password"]
+                )
+                rh = relay_cm.__enter__()
+                slot.relay_cm = relay_cm
+                cmd.extend(
+                    [
+                        f"--proxy-server=http://127.0.0.1:{rh.port}",
+                        "--proxy-bypass-list=<-loopback>",
+                        "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+                    ]
+                )
+            cmd.extend(
+                [
+                    "--disable-quic",
+                    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+                    "--disable-gpu",
+                    "--disable-dev-shm-usage",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    "--password-store=basic",
+                    "--disable-extensions",
+                    "--disable-background-networking",
+                    "--disable-component-update",
+                    "--disable-sync",
+                    "--metrics-recording-only",
+                    "--renderer-process-limit=1",
+                    "--num-raster-threads=1",
+                    "--js-flags=--max-old-space-size=256",
+                    "--mute-audio",
+                    "--window-size=1280,920",
+                ]
+            )
             if not use_headed:
                 cmd.append("--headless=new")
             cmd.append("about:blank")
@@ -3697,6 +3800,14 @@ class ExecBrokerHandler:
                 if not self._acquire_lock(req.get("attempt_id") or f"check-{bookmaker}"):
                     return _json_err(409, "single_flight_busy", "Single-flight zámok je obsadený.")
             browser_mode = "cold_fallback"
+            browser_errored = False
+
+            def _slot_client_is_broken() -> bool:
+                slots = getattr(self._browsers, "_slots", None)
+                slot_obj = slots.get(bookmaker) if isinstance(slots, Mapping) else None
+                client_obj = getattr(slot_obj, "client", None) if slot_obj is not None else None
+                return getattr(client_obj, "is_broken", False) is True
+
             try:
                 adapter, drv, browser_mode, _ready_ms = self._acquire_bookmaker(bookmaker)
                 target_url = str(req.get("url") or DEFAULT_SESSION_URLS[bookmaker])
@@ -3711,6 +3822,8 @@ class ExecBrokerHandler:
                 else:
                     nav = drv.goto(target_url, timeout_ms=25000)
                 meta = nav.to_response_meta()
+                if bool(str(meta.get("error_text") or "").strip()):
+                    browser_errored = True
                 if _should_use_tier23_shell_health(bookmaker, adapter, target_url):
                     health = _check_tier23_shell_session_health(bookmaker, drv, adapter, meta)
                 else:
@@ -3740,15 +3853,19 @@ class ExecBrokerHandler:
                     "browser_mode": browser_mode,
                 }
             except RuntimeError as exc:
+                browser_errored = True
                 msg = str(exc)
                 if msg.startswith("cpu_psi_guard:") or msg.startswith("mem_guard:"):
                     code, _, detail = msg.partition(":")
                     return _json_err(503, code, detail)
                 return _json_err(503, "exec_browser_error", msg)
             except Exception as exc:
+                browser_errored = True
                 return _json_err(503, "exec_browser_error", f"{type(exc).__name__}: {exc}")
             finally:
                 if temp_lock:
+                    if not browser_errored and _slot_client_is_broken():
+                        browser_errored = True
                     with self._state_lock:
                         self._cleanup_in_flight = True
                         pending = self._pending_warm_teardown_reason
@@ -3757,7 +3874,9 @@ class ExecBrokerHandler:
                         if pending:
                             self._stop_browsers(pending)
                         elif self._is_warm_pool():
-                            if bookmaker in self._eligible_warm_bookmakers() and (browser_mode == "warm" or self._browsers.desired_warm):
+                            if browser_errored:
+                                self._browsers.retire_slot(bookmaker, reason="session_check_timeout_or_error")
+                            elif bookmaker in self._eligible_warm_bookmakers() and (browser_mode == "warm" or self._browsers.desired_warm):
                                 self._browsers.park_slot(bookmaker, clear_betslip=False)
                             else:
                                 self._browsers.close_slot(bookmaker)

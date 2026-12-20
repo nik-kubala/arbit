@@ -935,7 +935,7 @@ export function normalizeSessionEntry(bookmaker, raw, nowRef = null) {
     pillTone,
     lastCheckedAt: src.last_checked_at ?? src.checked_at ?? null,
     lastCheckedText: formatPilotTimestamp(src.last_checked_at ?? src.checked_at ?? null, { seconds: true }),
-    balanceText: loggedIn && PILOT_BOOKS.includes(bk) ? formatSessionBalance(src) : "–",
+    balanceText: loggedIn ? formatSessionBalance(src) : "–",
     reason,
     gateBlocked: Boolean(src.gate_blocked),
     gateKind: typeof src.gate_kind === "string" && src.gate_kind.trim() ? src.gate_kind.trim() : null,

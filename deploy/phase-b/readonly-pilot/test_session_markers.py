@@ -663,6 +663,116 @@ class TestFiveBookSessionMarkers(unittest.TestCase):
         self.assertFalse(mon_rep["gate"]["signals"]["has_login_input"])
         self.assertTrue(mon_rep["gate"]["signals"]["has_dormant_password_input"])
 
+    def test_eur_balance_parsing_strict_formats_and_rejections(self) -> None:
+        valid = (
+            ("45,00 €", 4500, "45.00", "45.00 EUR"),
+            ("45.50 EUR", 4550, "45.50", "45.50 EUR"),
+            ("45,5 €", 4550, "45.50", "45.50 EUR"),
+            ("100 €", 10000, "100.00", "100.00 EUR"),
+            ("0,00 €", 0, "0.00", "0.00 EUR"),
+            ("1 234,56 €", 123456, "1234.56", "1234.56 EUR"),
+            ("1\u00a0234,56\u00a0€", 123456, "1234.56", "1234.56 EUR"),
+            ("1.234,56 €", 123456, "1234.56", "1234.56 EUR"),
+            ("1,234.56 EUR", 123456, "1234.56", "1234.56 EUR"),
+            ("€ 12,34", 1234, "12.34", "12.34 EUR"),
+            ("EUR\u00a098.76", 9876, "98.76", "98.76 EUR"),
+            ("123 b. 45,67 €", 4567, "45.67", "45.67 EUR"),
+        )
+        for text, minor, eur, disp in valid:
+            with self.subTest(valid=text):
+                self.assertEqual(MOD._parse_eur_balance_from_text(text), (minor, eur, disp))
+        invalid = (
+            "",
+            "123 b.",
+            "1 234 b.",
+            "EUR 123 b.",
+            "2.15",
+            "12,50",
+            "100 euro",
+            "-10,00 €",
+            "\u221210,00 €",
+            "- 10,00 €",
+            "-€10,00",
+            "€-10,00",
+            "EUR -10.00",
+            "Zostatok: -10,00 €",
+            "12.3456 €",
+            "1.234.56 €",
+            "1,234,56 €",
+        )
+        for text in invalid:
+            with self.subTest(invalid=text):
+                self.assertEqual(MOD._parse_eur_balance_from_text(text), (None, None, None))
+
+    def test_five_book_balance_extraction_only_when_logged_in_and_no_leaks(self) -> None:
+        cases = (
+            ("Tipos", TIPOS_URL, MOD.TIPOS_BALANCE_SELECTORS[0], "1 234,56 €", 123456, "1234.56"),
+            ("Synottip", SYNOTTIP_URL, MOD.SYNOTTIP_BALANCE_SELECTORS[0], "123 b. 42,50 €", 4250, "42.50"),
+            ("MonacoBetSK", MONACO_URL, MOD.MONACOBET_BALANCE_SELECTORS[0], "TestUser 88,25 €", 8825, "88.25"),
+            ("TipsportSK", TIPSPORT_URL, MOD.TIPSPORT_BALANCE_SELECTORS[0], "1\u00a0050,10\u00a0€", 105010, "1050.10"),
+            ("Stake", STAKE_URL, MOD.STAKE_BALANCE_SELECTORS[0], "€ 19.75", 1975, "19.75"),
+        )
+        for bk, url, bal_sel, bal_text, expected_minor, expected_eur in cases:
+            with self.subTest(bookmaker=bk):
+                logged_in_nodes = {
+                    LOGOUT_SEL: [_Node(text="Odhlásiť sa", href="/logout")],
+                    bal_sel: [_Node(text=bal_text)],
+                }
+                rep = _report(_Page(url, logged_in_nodes), bk, url)
+                self.assertTrue(rep["logged_in"])
+                self.assertEqual(rep["metadata"]["balance_minor"], expected_minor)
+                self.assertEqual(rep["metadata"]["balance_eur"], expected_eur)
+                self.assertEqual(rep["metadata"]["balance_display"], f"{expected_eur} EUR")
+                for field in (rep["reason"], rep["gate"], rep["metadata"]["auth_markers"], rep["metadata"]["guest_markers"]):
+                    blob = str(field)
+                    self.assertNotIn("TestUser", blob)
+                    self.assertNotIn(bal_text, blob)
+                    self.assertNotIn(expected_eur, blob)
+
+                # Logged-out must never return balance even if selector text exists.
+                guest_nodes = {
+                    GUEST_LOGIN_SEL: [_Node(text="Prihlásiť sa")],
+                    bal_sel: [_Node(text=bal_text)],
+                }
+                rep_out = _report(_Page(url, guest_nodes), bk, url)
+                self.assertFalse(rep_out["logged_in"])
+                self.assertIsNone(rep_out["metadata"]["balance_minor"])
+                self.assertIsNone(rep_out["metadata"]["balance_eur"])
+                self.assertIsNone(rep_out["metadata"]["balance_display"])
+
+                # Needs-attention (inconclusive) must never return balance.
+                rep_inc = _report(_Page(url, {bal_sel: [_Node(text=bal_text)]}), bk, url)
+                self.assertEqual(rep_inc["status"], "needs_attention")
+                self.assertIsNone(rep_inc["metadata"]["balance_minor"])
+
+        # MonacoBetSK balance in DualSoft iframe only must never be extracted.
+        page = _Page(MONACO_URL, {LOGOUT_SEL: [_Node(text="Odhlásiť sa", href="/logout")]})
+        page.frames = [page, _Page("https://ibet-monaco.dualsoft.bet/", {MOD.MONACOBET_BALANCE_SELECTORS[0]: [_Node(text="99,00 €")]})]
+        rep_frame = _report(page, "MonacoBetSK", MONACO_URL)
+        self.assertTrue(rep_frame["logged_in"])
+        self.assertIsNone(rep_frame["metadata"]["balance_minor"])
+
+        # Locator exception during balance extraction must never fail logged_in.
+        bad_node = _Node(text="10,00 €")
+        def boom():
+            raise RuntimeError("detached balance node")
+        bad_node.inner_text = boom
+        rep_err = _report(_Page(TIPOS_URL, {
+            LOGOUT_SEL: [_Node(text="Odhlásiť sa", href="/logout")],
+            MOD.TIPOS_BALANCE_SELECTORS[0]: [bad_node],
+        }), "Tipos", TIPOS_URL)
+        self.assertTrue(rep_err["logged_in"])
+        self.assertIsNone(rep_err["metadata"]["balance_minor"])
+        self.assertNotIn("detached balance node", str(rep_err))
+
+        # Synottip bonus points only -> balance_minor stays None while logged_in=True.
+        rep_pts = _report(_Page(SYNOTTIP_URL, {
+            LOGOUT_SEL: [_Node(text="Odhlásiť sa", href="/logout")],
+            MOD.SYNOTTIP_BALANCE_SELECTORS[0]: [_Node(text="123 b.")],
+        }), "Synottip", SYNOTTIP_URL)
+        self.assertTrue(rep_pts["logged_in"])
+        self.assertIsNone(rep_pts["metadata"]["balance_minor"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -21,7 +21,7 @@ from .base import (
     _norm_ci, _resolve_expected_refund_cents,
 )
 from .driver import ActiveCdpPageDriver, BrowserDriverError, NavigationResponse, PlaywrightElement, PlaywrightPageDriver
-from .tipos import _evaluate
+from .tipos import _evaluate, _extract_strict_eur_cents
 
 _PORTAL = 'https://kurzy.monacobet.sk/kurzy'
 _WRAPPER = 'https://kurzy.monacobet.sk/wrapper'
@@ -591,6 +591,14 @@ class _MonacoCdpCompositeDriver:
         return frame.readonly_page_view() if frame is not None else self._top.readonly_page_view()
 
 
+MONACOBET_BALANCE_SELECTORS = (
+    'a.shf-button[data-test-role="menu__toggle menu__toggle--player"] [class*="balance" i]',
+    'a.shf-button[data-test-role="menu__toggle menu__toggle--player"] [class*="money" i]',
+    'header [data-test-role~="player-account__balance--money"]',
+    'a.shf-button[data-test-role="menu__toggle menu__toggle--player"]',
+)
+
+
 class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
     """Preparation-only CDP OOPIF adapter for MonacoBetSK DualSoft. Never submit or cancel."""
 
@@ -674,7 +682,25 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
         for attempt in range(70):
             if (self._top_account_visible() and self._composite.oopif() is not None
                     and len([el for el in self.driver.query_all('ds-ticket .ticket-wrapper') if el.is_visible()]) == 1):
-                return True, None, None, _MONACOBET_USER_ICON
+                balance_minor = None
+                for sel in MONACOBET_BALANCE_SELECTORS:
+                    try:
+                        els = self._composite.top_query_all(sel)
+                    except Exception:
+                        continue
+                    for el in els[:4]:
+                        try:
+                            if not el.is_visible():
+                                continue
+                            parsed = _extract_strict_eur_cents(el.inner_text())
+                        except Exception:
+                            continue
+                        if parsed is not None:
+                            balance_minor = parsed
+                            break
+                    if balance_minor is not None:
+                        break
+                return True, balance_minor, None, _MONACOBET_USER_ICON
             if attempt < 69:
                 self._driver.wait_ms(40)
         return False, None, None, None

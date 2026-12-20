@@ -2575,12 +2575,12 @@ describe("R25: Seven Slovak operator session cards (pair-only execution)", () =>
     return payload;
   }
 
-  it("normalizes all seven books, masks extra balances and marks absent data inconclusive", () => {
+  it("normalizes all seven books, displays logged-in balances and marks absent data inconclusive", () => {
     assert.deepEqual([...SESSION_BOOKS], ["FortunaSK", "NikeSK", "Tipos", "TipsportSK", "Synottip", "Stake", "MonacoBetSK"]);
     const st = normalizePilotStatus(statusWithAllSessions());
     assert.deepEqual(Object.keys(st.sessions), [...SESSION_BOOKS]);
     assert.equal(st.sessions.FortunaSK.balanceText, "425,00 €");
-    assert.equal(st.sessions.Tipos.balanceText, "–", "Extra book balance must never be exposed");
+    assert.equal(st.sessions.Tipos.balanceText, "1 234,00 €");
     assert.equal(st.sessions.Synottip.state, "inconclusive");
     assert.equal(st.sessions.Synottip.labelSk, "Neoverené");
     assert.equal(st.sessions.Synottip.loggedIn, false);
@@ -2651,7 +2651,7 @@ describe("R25: Seven Slovak operator session cards (pair-only execution)", () =>
     const cards = root.findAll((e) => e.attrs["data-pilot-session"]);
     assert.deepEqual(cards.map((c) => c.attrs["data-session-book"]), [...SESSION_BOOKS]);
     const card = (bk) => root.find((e) => e.attrs["data-pilot-session"] === bk);
-    assert.equal(card("Tipos").find((e) => e.attrs["data-session-balance"] === "true").textContent, "–");
+    assert.equal(card("Tipos").find((e) => e.attrs["data-session-balance"] === "true").textContent, "1 234,00 €");
     assert.equal(card("Synottip").attrs["data-session-status"], "inconclusive");
     assert.match(card("Synottip").textContent, /Neoverené/);
     assert.equal(root.find((e) => e.attrs["data-warm-scope"])?.attrs["data-warm-scope"], "pair-only");
@@ -2669,13 +2669,13 @@ describe("R25: Seven Slovak operator session cards (pair-only execution)", () =>
     assert.notEqual(root.find((e) => e.attrs.id === "p-pl-live-switch").getAttribute("disabled"), null,
       "Active VNC on any session book must keep the live pilot gate closed");
 
-    // Finish VNC -> sequential login-stop + check, extra balance stays masked
+    // Finish VNC -> sequential login-stop + check, extra balance stays shown while logged in
     const vncActions = card("Tipos").find((e) => e.attrs["data-session-vnc-actions"] === "Tipos");
     vncActions.findAll((e) => e.tagName === "BUTTON").find((b) => b.textContent.includes("Hotovo / Skontrolovať")).dispatch("click");
     await new Promise((r) => setTimeout(r, 25));
     const paths = calls.filter((c) => c.method === "POST").map((c) => c.url);
     assert.deepEqual(paths.slice(-2), ["/api/pilot/session/Tipos/login-stop", "/api/pilot/session/Tipos/check"]);
-    assert.equal(card("Tipos").find((e) => e.attrs["data-session-balance"] === "true").textContent, "–");
+    assert.equal(card("Tipos").find((e) => e.attrs["data-session-balance"] === "true").textContent, "1 234,00 €");
     assert.match(root.textContent, /VNC zastavené · Tipos: Prihlásený/);
     assert.equal(root.find((e) => e.attrs.id === "p-pl-live-switch").getAttribute("disabled"), null);
 
@@ -2702,4 +2702,27 @@ describe("R25: Seven Slovak operator session cards (pair-only execution)", () =>
     assert.equal(root.findAll((e) => e.tagName === "INPUT" && e.attrs.type === "password").length, 0);
     pilot.wipe();
   }));
+
+  it("shows formatted balance for logged-in non-pilot books and hides it otherwise", () => {
+    const loggedInCases = [
+      ["Tipos", { status: "logged_in", logged_in: true, balance_display: "10,00 €" }, "10,00 €"],
+      ["Synottip", { status: "logged_in", logged_in: true, balance_eur: "25.50" }, "25,50 €"],
+      ["MonacoBetSK", { status: "logged_in", logged_in: true, balance_minor: 4275 }, "42,75 €"],
+      ["TipsportSK", { status: "logged_in", logged_in: true, balance_minor: 0 }, "0,00 €"],
+      ["Stake", { status: "logged_in", logged_in: true, balance_display: "123,45 EUR" }, "123,45 EUR"],
+    ];
+    for (const [bk, raw, expected] of loggedInCases) {
+      assert.equal(normalizeSessionEntry(bk, raw).balanceText, expected, bk);
+    }
+    const hiddenCases = [
+      ["Tipos", { status: "logged_out", logged_in: false, balance_display: "10,00 €", balance_minor: 1000 }],
+      ["Synottip", { status: "needs_attention", logged_in: false, balance_eur: "25.50" }],
+      ["MonacoBetSK", { status: "needs_attention", logged_in: true, balance_minor: 4275 }],
+      ["TipsportSK", null],
+      ["Stake", { status: "inconclusive", balance_display: "123,45 €" }],
+    ];
+    for (const [bk, raw] of hiddenCases) {
+      assert.equal(normalizeSessionEntry(bk, raw).balanceText, "–", bk);
+    }
+  });
 });

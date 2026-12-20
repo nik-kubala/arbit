@@ -2531,7 +2531,7 @@ class BaseBrowserExecutionAdapter:
                 state=state,
                 action="check_login",
                 selector=matched_sel,
-                element_text=balance_text,
+                element_text=None,
                 outcome="ok" if healthy else status.value,
                 error_code=None if anomaly == AnomalyCode.NONE else anomaly.value,
                 error=None if healthy else detail,
@@ -2542,7 +2542,7 @@ class BaseBrowserExecutionAdapter:
                     "status": status.value,
                     "anomaly_code": anomaly.value,
                     "gate_kind": effective_gate.value,
-                    "balance_minor": balance_minor,
+                    "balance_present": balance_minor is not None,
                 },
             )
 

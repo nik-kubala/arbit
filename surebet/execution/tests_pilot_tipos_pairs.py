@@ -54,7 +54,8 @@ class TiposDryPairs(unittest.TestCase):
             self.assertEqual(len(ad.prepare_calls), int(bk in (partner, 'Tipos')))
             self.assertEqual(ad.clear_betslip_calls, int(bk in (partner, 'Tipos')))
             self.assertFalse(ad.submit_calls or ad.cancel_calls)
-        self.assertFalse(self.pool.has_active_slot('Tipos'))
+        self.assertEqual(self.pool.warm_status()['browsers']['Tipos']['state'], 'ready')
+        self.assertIs(self.pool._slots['Tipos'].betslip_clean, True)
         self.assertEqual(self.ads['Tipos'].prepare_calls[0]['match_url'], 'https://tipkurz.etipos.sk/zapas/555')
         self.assertEqual(self.pool.warm_status()['state'], 'ready')
 
@@ -91,4 +92,8 @@ class TiposDryPairs(unittest.TestCase):
             for op in ('submit_leg', 'cancel_leg', 'prepare_leg'):
                 self.assertFalse(call(op, bookmaker=bk, dry_run=True)['ok'])
         self.assertFalse(call('clear_betslips_and_park', bookmakers=['FortunaSK','Tipos'])['ok'])
-        self.assertFalse(self.pool.has_active_slot('Tipos'))
+        self.assertEqual(self.pool.warm_status()['browsers']['Tipos']['state'], 'ready')
+        # Untouched warm slot: betslip_clean stays False until a verified clear executes.
+        self.assertIs(self.pool._slots['Tipos'].betslip_clean, False)
+        self.assertFalse(self.ads['Tipos'].prepare_calls or self.ads['Tipos'].clear_betslip_calls)
+        self.assertFalse(self.ads['Tipos'].submit_calls or self.ads['Tipos'].cancel_calls)
