@@ -84,6 +84,10 @@ DEFAULT_CHROME_CANDIDATES: tuple[str, ...] = (
 _WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 _URL_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_LOGGED_OUT_JS_DIALOG_RE = re.compile(
+    r"odhl[aá]s|vypr[sš]|platnos[tť]\s+prihl[aá]senia|session\s+expired|auto.?logout",
+    re.IGNORECASE,
+)
 
 
 def assert_safe_navigation_url(url: Any, *, allow_about_blank: bool = False) -> str:
@@ -845,10 +849,27 @@ class ReadOnlyCdpPage(ReadOnlyCdpFrame):
         main_request_ids: set[str] = set()
         subframe_document_request_ids: set[str] = set()
         subframe_loading_errors: list[str] = []
+        js_dialog: Optional[dict[str, Any]] = None
+
+        def _check_js_dialog(ev_obj: Mapping[str, Any]) -> bool:
+            nonlocal js_dialog
+            if ev_obj.get("sessionId") and ev_obj.get("sessionId") != self._session_id:
+                return False
+            if ev_obj.get("method") != "Page.javascriptDialogOpening":
+                return False
+            p = ev_obj.get("params") or {}
+            # Never store or log raw dialog message text (may carry PII/account tokens).
+            js_dialog = {
+                "type": str(p.get("type") or ""),
+                "logged_out_alert": bool(_LOGGED_OUT_JS_DIALOG_RE.search(str(p.get("message") or ""))),
+            }
+            return True
 
         while time.monotonic() < deadline:
             events = self._client.pump_events(duration=0.1)
             for ev in events:
+                if _check_js_dialog(ev):
+                    break
                 if ev.get("sessionId") and ev.get("sessionId") != self._session_id:
                     continue
                 method = ev.get("method")
@@ -935,28 +956,37 @@ class ReadOnlyCdpPage(ReadOnlyCdpFrame):
                 elif method == "Page.loadEventFired":
                     loaded = True
 
+            if js_dialog is not None:
+                break
             if loaded:
                 # Brief passive settle for child iframe navigation/attachment.
-                self._client.pump_events(duration=0.15)
+                for settle_ev in self._client.pump_events(duration=0.15):
+                    if _check_js_dialog(settle_ev):
+                        break
                 break
             if nav_error_text or loading_failed:
-                self._client.pump_events(duration=0.1)
+                for fail_ev in self._client.pump_events(duration=0.1):
+                    if _check_js_dialog(fail_ev):
+                        break
                 break
             if dom_ready_at is not None and (time.monotonic() - dom_ready_at) >= 1.5:
                 break
 
-        # Refresh actual committed URL from frame tree.
-        try:
-            tree = self._send("Page.getFrameTree")
-            frame = tree.get("frameTree", {}).get("frame", {})
-            if isinstance(frame, Mapping) and frame.get("url"):
-                self._url = str(frame["url"])
-                main_url = self._url
-        except CdpProtocolError:
+        # Refresh actual committed URL from frame tree (skip when a modal JS dialog blocks Blink).
+        if js_dialog is not None:
             self._url = main_url
+        else:
+            try:
+                tree = self._send("Page.getFrameTree")
+                frame = tree.get("frameTree", {}).get("frame", {})
+                if isinstance(frame, Mapping) and frame.get("url"):
+                    self._url = str(frame["url"])
+                    main_url = self._url
+            except CdpProtocolError:
+                self._url = main_url
 
         self._invalidate_doc_cache()
-        self._last_response_meta = {
+        meta_out: dict[str, Any] = {
             "status": main_status,
             "headers": main_headers,
             "url": main_url,
@@ -967,6 +997,9 @@ class ReadOnlyCdpPage(ReadOnlyCdpFrame):
             "subframe_loading_errors": subframe_loading_errors,
             "is_subresource": False,
         }
+        if js_dialog is not None:
+            meta_out["javascript_dialog"] = js_dialog
+        self._last_response_meta = meta_out
         return self.last_response_meta or {}
 
     @property

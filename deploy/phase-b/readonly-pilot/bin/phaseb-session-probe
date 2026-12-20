@@ -244,6 +244,8 @@ MONACOBET_BALANCE_SELECTORS: tuple[str, ...] = (
     'a.shf-button[data-test-role="menu__toggle menu__toggle--player"]',
 )
 TIPSPORT_BALANCE_SELECTORS: tuple[str, ...] = (
+    'span[class*="ClientMenu-styled__AccountState"]',
+    'div[class*="ClientMenu-styled__MoneyRow"] span[class*="AccountState"]',
     'header [data-atid="account-balance"]',
     'header [data-atid*="balance" i]',
     'header [data-testid*="balance" i]',
@@ -1057,6 +1059,16 @@ def _monacobet_account_visible(page: Any) -> bool:
     return acct_btn.is_visible() and _node_is_enabled(acct_btn) and user_icon.is_visible()
 
 
+def _tipsport_account_visible(page: Any) -> bool:
+    # Check presence/visibility only; NEVER emit balance/PII into auth_markers.
+    avatar = page.locator('div[class*="ClientMenu-styled__Avatar"]')
+    deposit = page.locator('a[href="/moj-ucet/vlozit-peniaze"]')
+    acct_state = page.locator('span[class*="ClientMenu-styled__AccountState"]')
+    if avatar.count() < 1 or deposit.count() < 1 or acct_state.count() < 1:
+        return False
+    return avatar.first.is_visible() and deposit.first.is_visible() and acct_state.first.is_visible()
+
+
 def _parse_eur_balance_from_text(text: str) -> tuple[int | None, str | None, str | None]:
     if not text:
         return None, None, None
@@ -1192,6 +1204,27 @@ def _inspect_live_page_session(page: Any, bookmaker: str, nav_meta: dict[str, An
                 gate_reason=f"http_{http_status}",
                 transient=True,
             )
+    js_dialog = nav_meta.get("javascript_dialog")
+    if isinstance(js_dialog, dict):
+        if js_dialog.get("logged_out_alert") is True:
+            return _make_report(
+                logged_in=False,
+                status="logged_out",
+                reason="session_expired_or_logged_out",
+                gate_blocked=False,
+                gate_kind="none",
+                gate_reason="ok",
+                guest_markers=["js_alert:session_expired"],
+            )
+        return _make_report(
+            logged_in=False,
+            status="needs_attention",
+            reason="javascript_dialog_blocking",
+            gate_blocked=False,
+            gate_kind="none",
+            gate_reason="javascript_dialog",
+        )
+
     if loading_failed or http_status is None:
         return _make_report(
             logged_in=False,
@@ -1572,6 +1605,8 @@ def _inspect_session_dom(page: Any, bookmaker: str, final_url: str, redirect_cha
             auth_markers.append("synottip:account_and_deposit")
         if bookmaker == "MonacoBetSK" and host == "kurzy.monacobet.sk" and _monacobet_account_visible(page):
             auth_markers.append("monacobet:account_user_icon")
+        if bookmaker == "TipsportSK" and host in ("www.tipsport.sk", "tipsport.sk") and _tipsport_account_visible(page):
+            auth_markers.append("tipsport:client_menu_account")
         if auth_markers:
             try:
                 b_minor, b_eur, b_disp = _extract_balance_from_selectors(
@@ -1937,9 +1972,10 @@ def main(argv: list[str] | None = None) -> int:
             stack.callback(_clear_saved_session_tabs, profile_dir)
 
             use_headed = bool(args.headed)
-            if not use_headed and not args.offline_fixture and bookmaker == "FortunaSK" and sys.platform.startswith("linux"):
-                # Live FortunaSK header MFE stalls on spinner under --headless=new; use authentic
-                # unmodified headed Chromium on an isolated ephemeral Xvfb (zero UA spoofing).
+            if not use_headed and not args.offline_fixture and bookmaker in ("FortunaSK", "TipsportSK") and sys.platform.startswith("linux"):
+                # Live FortunaSK stalls on spinner and TipsportSK hits Cloudflare 403 under
+                # --headless=new; use authentic unmodified headed Chromium on an isolated
+                # ephemeral Xvfb (zero UA spoofing).
                 if os.environ.get("DISPLAY"):
                     use_headed = True
                 else:
@@ -1986,7 +2022,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             tab_count = _enforce_single_page_target(page)
             nav_meta = page.goto(target_url, timeout_ms=args.timeout_ms)
-            if not args.offline_fixture:
+            if not args.offline_fixture and not nav_meta.get("javascript_dialog"):
                 _wait_for_session_header_hydration(page, bookmaker, args.settle_ms)
             report = _inspect_live_page_session(page, bookmaker, nav_meta, offline_fixture=args.offline_fixture)
             report.setdefault("metadata", {})["tab_count"] = tab_count

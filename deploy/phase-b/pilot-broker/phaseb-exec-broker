@@ -1185,6 +1185,8 @@ _TIER23_SHELL_BALANCE_SELECTORS: dict[str, tuple[str, ...]] = {
         'header [data-testid*="balance" i]',
     ),
     "TipsportSK": (
+        'span[class*="ClientMenu-styled__AccountState"]',
+        'div[class*="ClientMenu-styled__MoneyRow"] span[class*="AccountState"]',
         'header [data-atid="account-balance"]',
         'header [data-atid*="balance" i]',
         'header [data-testid*="balance" i]',
@@ -1354,7 +1356,10 @@ def _check_tier23_shell_session_health(
             return _res(SessionHealthStatus.NEEDS_ATTENTION, needs_attention=True, reason="tipsport_error_page", detail="tipsport_chyba")
         if _any_vis('button#loginBtn, a[href*="prihlasenie"], a[data-atid*="login" i], button[data-atid*="login" i], input[type="password"]'):
             return _res(SessionHealthStatus.LOGGED_OUT, detail="tipsport_logged_out")
-        if _any_vis('a[href*="odhlas" i], [data-atid*="logout" i], [data-testid*="logout" i], [data-test-role*="logout" i]'):
+        if (
+            _any_vis('a[href*="odhlas" i], [data-atid*="logout" i], [data-testid*="logout" i], [data-test-role*="logout" i]')
+            or (_any_vis('div[class*="ClientMenu-styled__Avatar"]') and _any_vis('a[href="/moj-ucet/vlozit-peniaze"]'))
+        ):
             return _res(
                 SessionHealthStatus.LOGGED_IN,
                 logged_in=True,
@@ -1839,7 +1844,7 @@ class _WarmBrowserPoolManager:
         slot.profile_path = prof
         try:
             child_env = dict(os.environ)
-            use_headed = bookmaker == "FortunaSK" and sys.platform.startswith("linux")
+            use_headed = bookmaker in ("FortunaSK", "TipsportSK") and sys.platform.startswith("linux")
             if use_headed:
                 xvfb_bin = shutil.which("Xvfb") or ("/usr/bin/Xvfb" if os.path.isfile("/usr/bin/Xvfb") else "")
                 if xvfb_bin:

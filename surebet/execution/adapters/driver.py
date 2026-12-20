@@ -1787,13 +1787,28 @@ class ActiveCdpPageDriver:
         headers: dict[str, str] = {}
         redirect_chain: list[dict[str, Any]] = []
         loaded = False
+        dialog_blocked = False
         while time.monotonic() < deadline and not err_text:
             for ev in self._client.pump_events(duration=0.025):
                 if ev.get("sessionId") and ev.get("sessionId") != self._session_id:
                     continue
                 m = ev.get("method")
                 p = ev.get("params") or {}
-                if m == "Network.requestWillBeSent" and p.get("type") == "Document":
+                if m == "Page.javascriptDialogOpening":
+                    if str(p.get("type") or "") == "alert":
+                        try:
+                            self._send("Page.handleJavaScriptDialog", {"accept": False}, timeout=3.0)
+                        except BrowserDriverError:
+                            pass
+                        except Exception:
+                            err_text = "javascript_dialog_blocking"
+                            dialog_blocked = True
+                            break
+                    else:
+                        err_text = "javascript_dialog_blocking"
+                        dialog_blocked = True
+                        break
+                elif m == "Network.requestWillBeSent" and p.get("type") == "Document":
                     ev_frame_id = str(p.get("frameId") or "")
                     if main_frame_id and ev_frame_id and ev_frame_id != main_frame_id:
                         continue
@@ -1818,10 +1833,10 @@ class ActiveCdpPageDriver:
                     headers = {str(k).lower(): str(v) for k, v in (resp.get("headers") or {}).items()}
                 elif m in ("Page.loadEventFired", "Page.domContentEventFired"):
                     loaded = True
-            if loaded:
+            if loaded or dialog_blocked:
                 break
         self._invalidate_doc_cache()
-        final_url = self.url or safe_url
+        final_url = (self._url or safe_url) if dialog_blocked else (self.url or safe_url)
         return NavigationResponse(
             url=final_url,
             status=status,

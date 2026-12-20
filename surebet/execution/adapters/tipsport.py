@@ -188,6 +188,45 @@ class TipsportSKAdapter(BaseBrowserExecutionAdapter):
         return super().cancel_leg_online(ticket_id, dry_run=True, now_ts=now, **kwargs)
 
 
+_TIPSPORT_CLIENT_BALANCE_SELECTORS: tuple[str, ...] = (
+    'span[class*="ClientMenu-styled__AccountState"]',
+    'div[class*="ClientMenu-styled__MoneyRow"] span[class*="AccountState"]',
+    'header [data-atid="account-balance"]',
+)
+_TIPSPORT_EUR_RE = re.compile(
+    r"(?<![\-\u2212])(\d{1,3}(?:[\s\u00a0]\d{3})+|\d+)(?:([.,])(\d{1,2}))?\s*(?:€|EUR\b)(?!\s*b\.)",
+    re.IGNORECASE,
+)
+
+
+def _extract_tipsport_balance_minor(driver) -> int | None:
+    for sel in _TIPSPORT_CLIENT_BALANCE_SELECTORS:
+        try:
+            els = driver.query_all(sel)
+        except Exception:
+            continue
+        for el in els[:4]:
+            try:
+                if not el.is_visible():
+                    continue
+                txt = " ".join((el.inner_text() or "").split())
+            except Exception:
+                continue
+            m = _TIPSPORT_EUR_RE.search(txt)
+            if not m or re.search(r"(?:^|:)\s*[\-\u2212]\s*$", txt[:m.start()]):
+                continue
+            raw_whole, dec_sep, frac = m.group(1), m.group(2), m.group(3) or "00"
+            if dec_sep and dec_sep in raw_whole:
+                continue
+            whole = re.sub(r"[\s\u00a0.,]", "", raw_whole)
+            if len(frac) == 1:
+                frac += "0"
+            cents = parse_eur_cents(f"{whole}.{frac} EUR")
+            if cents is not None and cents >= 0:
+                return cents
+    return None
+
+
 class TipsportDryRunAdapter(BaseBrowserExecutionAdapter):
     """Preparation-only CDP adapter for TipsportSK. Never dismiss overlays, submit, or cancel."""
 
@@ -210,7 +249,16 @@ class TipsportDryRunAdapter(BaseBrowserExecutionAdapter):
     def _read_logged_in_and_balance(self):
         if not self._on_event():
             return False, None, None, None
-        return super()._read_logged_in_and_balance()
+        logged_in, cents, _txt, sel = super()._read_logged_in_and_balance()
+        if logged_in:
+            if cents is None:
+                cents = _extract_tipsport_balance_minor(self.driver)
+            return True, cents, None, sel
+        avatars = [e for e in self.driver.query_all('div[class*="ClientMenu-styled__Avatar"]') if e.is_visible()]
+        deposits = [e for e in self.driver.query_all('a[href="/moj-ucet/vlozit-peniaze"]') if e.is_visible()]
+        if avatars and deposits:
+            return True, _extract_tipsport_balance_minor(self.driver), None, 'div[class*="ClientMenu-styled__Avatar"]'
+        return False, None, None, None
 
     def clear_betslip(self, **kwargs):
         return self._is_betslip_clean_empty()[0]
