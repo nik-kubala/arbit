@@ -592,9 +592,14 @@ class TestProofLifetime(unittest.TestCase):
                     self.assertEqual(adapter.submit_leg(prep, dry_run=True).status, AdapterSubmitStatus.DRY_RUN_HALT)
                     released(button, refs)
 
+                # Place the button below the fold so _prepare_click_target exercises the post-hit scroll+bbox path.
+                if not framed:
+                    page.evaluate("() => { document.querySelector('button').style.marginTop = '2000px'; }")
                 button, refs = target(lambda: setattr(button, "bounding_box", lambda: None))
                 self.assertFalse(adapter.recheck_prepared_leg(prep).ready)
                 released(button, refs)
+                if not framed:
+                    page.evaluate("() => { document.querySelector('button').style.marginTop = ''; }")
 
                 # Two nested calls: the innermost raises after acquiring its proof.
                 # The outer proof must remain usable across both inner exits.
