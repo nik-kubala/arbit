@@ -29,6 +29,7 @@ import os
 import re
 import secrets
 import stat
+import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
@@ -106,6 +107,7 @@ from ..readers.waf import detect_access_gate
 from ..state_machine import PHASE_B_LIVE_EXECUTION_ENV, ProviderOutcomeProof
 from ..storno import canonical_bookmaker, evaluate_storno_window, get_storno_rule
 from .driver import (
+    ActiveCdpClient,
     ActiveCdpElement,
     ActiveCdpPageDriver,
     PlaywrightElement,
@@ -1989,6 +1991,116 @@ def _hit_proof_scope(method):
     return scoped
 
 
+def _profile_prepare(method):
+    """Opt-in, thread-local dry-run timing. Never export arguments, URLs, payloads or IDs."""
+    spans = frozenset((
+        "_open_match", "_try_spa_goto", "_settle_page_after_goto", "goto", "oopif",
+        "check_session_health", "_is_betslip_clean_empty", "_ensure_detail_view",
+        "_find_detail_selection_button", "_find_selection_candidates", "_prepare_click_target",
+        "_pick_matches_request", "_dispatch_click", "_betslip_leg_elements", "_read_betslip_leg_info",
+        "_locate_stake_input", "fill", "_read_betslip_payout_cents", "_final_slip_matches",
+        "_safe_screenshot", "_capture_dom_html", "_record_audit", "_scan_stake_cap_banner",
+        "_wait_for_dom", "_detail_scan", "_retry_betslip_payout_recalc", "_locate_submit_button",
+    ))
+    commands = frozenset((
+        "Page.navigate", "Page.captureScreenshot", "Page.getFrameTree", "Target.getTargets",
+        "Target.attachToTarget", "Runtime.evaluate", "Runtime.callFunctionOn", "DOM.getBoxModel",
+        "DOM.scrollIntoViewIfNeeded", "CSS.getComputedStyleForNode", "Input.dispatchMouseEvent",
+        "Input.dispatchKeyEvent", "Input.insertText",
+    ))
+    send = ActiveCdpClient.send.__code__
+    reads = (ActiveCdpClient.drain_events.__code__, ActiveCdpClient.pump_events.__code__)
+
+    @wraps(method)
+    def measured(self, *args, **kwargs):
+        if (self._bookmaker not in ("FortunaSK", "MonacoBetSK")
+                or not kwargs.get("allow_balance_below_stake")
+                or os.environ.get(PHASE_B_LIVE_EXECUTION_ENV, "0") != "0"
+                or not str(getattr(kwargs.get("audit"), "attempt_id", "")).startswith("profile-")
+                or sys.getprofile() is not None):
+            return method(self, *args, **kwargs)
+
+        driver = getattr(self._driver, "top_driver", self._driver)
+        client = getattr(driver, "_client", None)
+        trace = []
+        starts = {}
+        requests = {}
+        origin = time.monotonic_ns() // 1000
+
+        def network(events):
+            # Chromium TimeTicks and Python monotonic use CLOCK_MONOTONIC on the Linux host.
+            for event in events:
+                if len(trace) >= 2048:
+                    break
+                kind = event.get("method")
+                params = event.get("params") or {}
+                stamp = params.get("timestamp")
+                if type(stamp) not in (float, int) or not 0 <= stamp < 1e12:
+                    continue
+                at = int(stamp * 1_000_000) - origin
+                if at < 0:
+                    continue
+                key = (event.get("sessionId"), params.get("requestId"))
+                if kind in ("Network.responseReceived", "Network.requestWillBeSent"):
+                    name = params.get("type")
+                    if name not in ("XHR", "Fetch", "Document"):
+                        continue
+                    if kind == "Network.requestWillBeSent":
+                        if len(requests) < 2048 or key in requests:
+                            requests[key] = (name, at)
+                    else:
+                        trace.append((name, requests.get(key, (name, at))[1], at))
+                elif kind == "Network.loadingFailed":
+                    requests.pop(key, None)
+                elif kind == "Network.loadingFinished" and key in requests:
+                    name, start = requests.pop(key)
+                    trace.append((name + "Done", start, at))
+                elif kind in ("Page.domContentEventFired", "Network.webSocketFrameReceived"):
+                    trace.append((kind, at, at))
+
+        def record(frame, event, result):
+            if len(trace) >= 2048:
+                return
+            if event in ("c_call", "c_return") and result is time.sleep:
+                name = "sleep"
+            elif event in ("call", "return"):
+                code = frame.f_code
+                name = code.co_name
+                if code is send:
+                    cmd = frame.f_locals["method"]
+                    name = cmd if cmd in commands else "CDP"
+                    if cmd in ("Runtime.evaluate", "Runtime.callFunctionOn") and (
+                        frame.f_locals["params"] or {}
+                    ).get("awaitPromise"):
+                        name += ".await"
+                elif code is reads[0] or code is reads[1]:
+                    name = "pump"
+                    if event == "return" and result:
+                        network(result)
+                elif name not in spans:
+                    return
+            else:
+                return
+            now = time.monotonic_ns() // 1000 - origin
+            if event in ("call", "c_call"):
+                starts[id(frame), name] = now
+            else:
+                trace.append((name, starts.pop((id(frame), name), now), now))
+
+        sys.setprofile(record)
+        try:
+            result = method(self, *args, **kwargs)
+        finally:
+            sys.setprofile(None)
+        if isinstance(client, ActiveCdpClient):
+            network(client._events)
+        if "timings" in result.metadata:
+            result.metadata["timings"]["trace_us"] = trace
+        return result
+
+    return measured
+
+
 class BaseBrowserExecutionAdapter:
     """Shared active browser execution engine for logged-in Phase B bookmakers."""
 
@@ -3458,6 +3570,7 @@ class BaseBrowserExecutionAdapter:
     # 2. prepare_leg()
     # ------------------------------------------------------------------
 
+    @_profile_prepare
     @_hit_proof_scope
     def prepare_leg(
         self,

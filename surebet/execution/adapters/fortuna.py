@@ -40,7 +40,13 @@ from .base import (
     AdapterPrepareStatus,
     BaseBrowserExecutionAdapter,
     SELECTOR_STATUS_HYBRID_LIVE_R21,
+    _CDP_CLICK_TARGET_PRECHECK_JS,
+    _CDP_STAKE_FIELD_SNAPSHOT_JS,
+    _CDP_TICKET_VISIBILITY,
+    _CONTROL_ATTRS,
     _GUARD_ERRORS,
+    _TWO_FA_TEXT_MARKERS,
+    _extract_odds_from_text,
     _first_element_text,
     _hit_proof_scope,
     _is_unsafe_control,
@@ -49,8 +55,12 @@ from .base import (
     _payout_matches_expected,
     _pick_attributes,
     _ticket_visible,
+    _unsafe_control_values,
 )
-from .driver import ActiveCdpElement, BrowserDriverError, BrowserElement, PlaywrightElement
+from .driver import (
+    ActiveCdpElement, ActiveCdpPageDriver, BrowserDriverError, BrowserElement, PlaywrightElement,
+    _CDP_HIT_TEST,
+)
 
 _MODAL = ('.bonus-manager-popup-root .bonus-popup-toast, #CybotCookiebotDialog, '
           '#notification-hub-app[role="dialog"]')
@@ -189,6 +199,40 @@ class _CloseHandle:
         if not _close_allowed(self.handle.evaluate(_BLOCKER_CLOSE, self.args), self.meta):
             return {"ok": False, "reason": "close_changed"}
         return self.handle.evaluate(script, arg)
+
+
+_INITIAL_HIT_JS = """function(pt) {
+    const s = (""" + _CDP_CLICK_TARGET_PRECHECK_JS + """).call(this);
+    if (!s.visible || !s.enabled) return {ok:false, reason:s.visible?'disabled':'invisible'};
+    if (!s.in_viewport) return {ok:false, reason:'scroll-required'};
+    if (Math.abs(s.x+s.width/2-pt[0]) > 0.5 || Math.abs(s.y+s.height/2-pt[1]) > 0.5)
+        return {ok:false, reason:'target-changed'};
+    return (""" + _CDP_HIT_TEST + """).call(this, pt);
+}"""
+
+
+class _InitialHit(ActiveCdpElement):
+    """Batch preflight only. The driver creates and checks its normal proof on this exact node."""
+
+    def __init__(self, target):
+        super().__init__(target._driver, target._node_id)
+        self.target = target
+
+    def _validate_hit(self):
+        cx, cy = self._center_xy()
+        result = self._call_on_remote(_INITIAL_HIT_JS, [{"value": [cx, cy]}])
+        if result.get("ok") is not True:
+            self._raise_intercepted("Hit-target validation failed", result, cx, cy)
+        return cx, cy
+
+    def assert_hit_target(self):
+        super().assert_hit_target()
+        # Click/fill must revalidate this same fence, never bind a new leaf.
+        self.target._point, self.target._proof = self._point, self._proof
+        self._proof = None
+
+    def dispose_hit_proof(self):
+        self.target.dispose_hit_proof()
 
 
 class _CdpClose(ActiveCdpElement):
@@ -453,6 +497,96 @@ FORTUNA_ACTIVE_SELECTORS = ActiveSelectorMap(
 )
 
 
+def _page_read(driver, body, arg, *, wait=False):
+    """One read-only renderer snapshot. Never treat a failed evaluation as negative evidence."""
+    expression = "((arg)=>{" + _CDP_TICKET_VISIBILITY + body + "})(" + json.dumps(arg) + ")"
+    reply = driver._send("Runtime.evaluate", {"expression": expression, "returnByValue": True, "awaitPromise": wait})
+    result = reply.get("result")
+    if reply.get("exceptionDetails") or not isinstance(result, dict) or "value" not in result:
+        raise BrowserDriverError("Incomplete Fortuna DOM snapshot")
+    return result["value"]
+
+
+_HEADER_BOXES = ("div#user-box-view", "button#my-account-button", "div#user-box", "div#user-box-view-mobile")
+_GUEST_CONTROLS = ("#login-modal", "button#login-btn", "button#login-btn-mobile", 'a[href="/registracia"]')
+
+_HEADER_JS = """
+    const [boxes, displays, indicators] = arg;
+    const visible = sel => Array.from(document.querySelectorAll(sel)).some(isVis);
+    let box = boxes.find(visible);
+    if (!box) {
+        // Preserve the more restrictive checks on partially mounted header apps.
+        const app = 'div#my-account-app,div#uwpLoginTimeCounter,div#notification-hub-app';
+        if (visible(app)) return null;
+        box = ['header#header a[href="/my-account/deposit"]', 'header a[href="/my-account/deposit"]',
+               ...indicators].find(visible);
+        if (!box) return visible(displays.join(',')) ? null : [null, null, null];
+    }
+    const nodes = Array.from(document.querySelectorAll(displays.join(','))).filter(isVis);
+    let first = null;
+    for (const sel of displays) {
+        const node = nodes.find(n => n.matches(sel));
+        if (!node) continue;
+        if (first) return [box, first, sel];
+        const text = node.innerText ?? node.textContent ?? '';
+        if (text.trim()) first = text;
+    }
+    return [box, first, null];
+"""
+
+_CARD_JS = """function([selector, header]) {
+    """ + _CDP_TICKET_VISIBILITY + """
+    const matches = [];
+    const heads = document.querySelectorAll(selector + ' ' + header);
+    for (const [index, head] of heads.entries()) {
+        const card = head.closest('.match-detail-card');
+        if (!card || !card.matches(selector) || !isVis(head) || !isVis(card)) continue;
+        if (card.parentElement?.closest('.match-detail-card')) continue;
+        if (Array.from(card.querySelectorAll('h2')).filter(isVis).length !== 1) continue;
+        matches.push([index, card.getAttribute('aria-label'), head.innerText, head === this]);
+    }
+    return matches;
+}"""
+
+# A readiness hint only. Re-query the live document and bind native IDs after waking.
+_WAIT_FOR_PICK_JS = """
+    const [selector, ms] = arg;
+    if (document.hidden) return false;
+    const url = location.href;
+    return new Promise(resolve => {
+        let frame;
+        const timer = setTimeout(finish, ms);
+        function finish() {
+            cancelAnimationFrame(frame);
+            clearTimeout(timer);
+            resolve(true);
+        }
+        function check() {
+            if (document.hidden || location.href !== url ||
+                Array.from(document.querySelectorAll(selector)).some(isVis)) finish();
+            else frame = requestAnimationFrame(check);
+        }
+        check();
+    });
+"""
+
+
+_PRICE_JS = """function(sels) {
+    """ + _CDP_TICKET_VISIBILITY + """
+    if (!this.isConnected || !isVis(this)) return null;
+    const exact = 'button.odds-button[data-id="' + CSS.escape(this.getAttribute('data-id')) + '"]';
+    if (this.matches(exact) && Array.from(document.querySelectorAll(exact)).filter(isVis).length !== 1)
+        return null;
+    for (const sel of sels) {
+        const prices = this.querySelectorAll(sel);
+        if (prices.length > 1) return null;
+        const text = prices[0]?.innerText ?? prices[0]?.textContent;
+        if (text?.trim()) return [text, null, null, null];
+    }
+    return [null, this.getAttribute('data-outcome'), this.getAttribute('data-odds'), this.innerText];
+}"""
+
+
 def _unique_outcome_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     fields = dict(pairs)
     if len(fields) != len(pairs):
@@ -592,7 +726,25 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
         # This adapter must not activate on an older, coordinate-only browser driver.
         if isinstance(el, (ActiveCdpElement, PlaywrightElement)) and not callable(getattr(el, "assert_hit_target", None)):
             return None, "hit_target_unverifiable"
-        xy, err = super()._prepare_click_target(el)
+        context = _dismiss_context.get()
+        if (type(el) is ActiveCdpElement and el._point is None and el._proof is None
+                and context and context[0] is self and context[3] == "PREPARE"
+                and "assert_hit_target" not in vars(el)):
+            self._last_prepare_click_scrolled = False
+            try:
+                initial = _InitialHit(el)
+            except BrowserDriverError as exc:
+                self._last_hit_error = exc
+                return None, "hit_target_unverifiable"
+            err = self._assert_hit_target_safe(initial)
+            if not err:
+                return el._point, None
+            if getattr(self._last_hit_error, "reason", None) == "scroll-required":
+                xy, err = super()._prepare_click_target(el)
+            else:
+                xy, err = None, f"hit_target_blocked:{err}"
+        else:
+            xy, err = super()._prepare_click_target(el)
         blocked = getattr(self, "_last_hit_error", None)
         if not err or getattr(blocked, "reason", None) != "occluded":
             return xy, err
@@ -920,30 +1072,38 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
 
     def _detect_2fa_challenge(self, body_low: str) -> Optional[str]:
         # The second step need not use autocomplete=one-time-code.
-        if any(el.is_visible() for el in self._driver.query_all(
-            'input[name*="sms" i], input[name*="otp" i], input[id*="otp" i]'
-        )):
+        extra = 'input[name*="sms" i], input[name*="otp" i], input[id*="otp" i]'
+        if isinstance(self._driver, ActiveCdpPageDriver):
+            match = _page_read(self._driver, """
+                const nodes = Array.from(document.querySelectorAll(arg.join(','))).filter(isVis);
+                return arg.find(s => nodes.some(n => n.matches(s))) ?? null;
+            """, (extra, *self._selectors.two_fa_selectors))
+            if match == extra:
+                return "fortuna_verification_input"
+            if match:
+                return f"2fa_selector:{match}"
+            return next((f"2fa_text:{m}" for m in _TWO_FA_TEXT_MARKERS if m in body_low), None)
+        if any(el.is_visible() for el in self._driver.query_all(extra)):
             return "fortuna_verification_input"
         return super()._detect_2fa_challenge(body_low)
 
     def _detect_bookmaker_logged_out(self, body_raw: str) -> Optional[str]:
-        # 1. Verified live toast on /user/betslips: <div class="info-card__text f-text-xs">Nie ste prihlásený.</div>
-        for el in self._driver.query_all(".info-card__text"):
-            if not el.is_visible():
-                continue
-            txt = _norm_ci(el.inner_text())
+        if isinstance(self._driver, ActiveCdpPageDriver):
+            toasts, guest = _page_read(self._driver, """
+                const toasts = Array.from(document.querySelectorAll('.info-card__text'))
+                    .filter(isVis).map(n => n.innerText ?? n.textContent ?? '');
+                return [toasts, arg.find(sel => Array.from(document.querySelectorAll(sel)).some(isVis)) ?? null];
+            """, _GUEST_CONTROLS)
+        else:
+            toasts = [el.inner_text() for el in self._driver.query_all(".info-card__text") if el.is_visible()]
+            guest = next((sel for sel in _GUEST_CONTROLS
+                          if any(el.is_visible() for el in self._driver.query_all(sel))), None)
+        for text in toasts:
+            txt = _norm_ci(text)
             if "nie ste prihlásený" in txt or "nie ste prihlaseny" in txt:
                 return "fortuna_toast:nie_ste_prihlaseny"
-
-        # Note (R21.1 / R21.2 live logged-in capture):
-        # - div#notification-hub-app stays `.hidden` even when genuinely logged in.
-        # - div#my-account-app stays `.w-0` even when genuinely logged in (collapsed account drawer!).
-        # Neither may be classified as logged out.
-
-        # 2. Verified live desktop/mobile login buttons & registration link
-        for sel in ("#login-modal", "button#login-btn", "button#login-btn-mobile", 'a[href="/registracia"]'):
-            if any(el.is_visible() for el in self._driver.query_all(sel)):
-                return f"fortuna_guest_marker:{sel}"
+        if guest:
+            return f"fortuna_guest_marker:{guest}"
 
         # 3. Fallback body-text toast match
         low_body = _norm_ci(body_raw)
@@ -956,10 +1116,25 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
         matched_sel: Optional[str] = None
 
         # 0. Verified live R21.2 authenticated header box (#user-box-view / #my-account-button / #user-box)
-        for sel in ("div#user-box-view", "button#my-account-button", "div#user-box", "div#user-box-view-mobile"):
-            if any(el.is_visible() for el in self._driver.query_all(sel)):
-                matched_sel = sel
-                break
+        displays = self._selectors.balance_display
+        if isinstance(self._driver, ActiveCdpPageDriver) and displays:
+            snap = _page_read(self._driver, _HEADER_JS, (_HEADER_BOXES, displays, self._selectors.logged_in_indicators))
+            if snap is not None:
+                matched_sel, raw, next_sel = snap
+                if not matched_sel:
+                    return False, None, None, None
+                txt = _norm_text(raw)
+                parsed = parse_eur_cents(txt) if txt else None
+                if parsed is not None:
+                    return True, parsed, sanitize_text(txt), matched_sel
+                if next_sel is None:
+                    return True, None, None, matched_sel
+                displays = displays[displays.index(next_sel):]
+        else:
+            for sel in _HEADER_BOXES:
+                if any(el.is_visible() for el in self._driver.query_all(sel)):
+                    matched_sel = sel
+                    break
 
         # 1. Verified live mount point: div#my-account-app populated and NOT .w-0
         if matched_sel is None:
@@ -1016,7 +1191,7 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
         balance_minor: Optional[int] = None
         balance_text: Optional[str] = None
         balance_sel: Optional[str] = None
-        for sel in self._selectors.balance_display:
+        for sel in displays:
             vis = [el for el in self._driver.query_all(sel) if el.is_visible()]
             if not vis:
                 continue
@@ -1142,31 +1317,54 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
         selector = 'div.match-detail-card[aria-expanded="false"]'
         if headings:
             selector += ':is([aria-label*="počet gólov" i], :not([aria-label]))'
-        chosen = None
-        for card in self._driver.query_all(selector):
-            label = _norm_ci(card.get_attribute("aria-label"))
-            if label and _market_label(label) not in allowed:
-                continue
-            if not card.is_visible():
-                continue
-            header = "h2"
-            if isinstance(card, (ActiveCdpElement, PlaywrightElement)):
-                unsafe = ",".join(self._selectors.unsafe_action_selectors)
-                header += f":not({unsafe}, form *, a *, button *):not(:has({unsafe}, a, button))"
-            hdrs = [el for el in card.query_all(header) if el.is_visible()]
-            if len(hdrs) != 1 or _market_label(_norm_ci(hdrs[0].inner_text())) not in allowed:
-                continue
-            if chosen is not None:
+        unsafe = ",".join(self._selectors.unsafe_action_selectors)
+        header = f"h2:not({unsafe}, form *, a *, button *):not(:has({unsafe}, a, button))"
+        cdp = isinstance(self._driver, ActiveCdpPageDriver)
+        if cdp:
+            nodes = self._driver.query_all(f"{selector} {header}")
+            if not nodes:
+                return None
+
+            def matching_heads(anchor):
+                rows = anchor._call_on_remote(_CARD_JS, [{"value": [selector, header]}])
+                return [(i, same) for i, label, title, same in rows
+                        if (not _norm_ci(label) or _market_label(_norm_ci(label)) in allowed)
+                        and _market_label(_norm_ci(title)) in allowed]
+
+            matches = matching_heads(nodes[0])
+            if not matches:
+                return None
+            if len(matches) != 1 or matches[0][0] >= len(nodes):
                 return False
-            chosen = hdrs[0]
+            index = matches[0][0]
+            chosen = nodes[index]
+        else:
+            chosen = None
+            for card in self._driver.query_all(selector):
+                label = _norm_ci(card.get_attribute("aria-label"))
+                if label and _market_label(label) not in allowed:
+                    continue
+                if not card.is_visible():
+                    continue
+                css = header if isinstance(card, PlaywrightElement) else "h2"
+                hdrs = [el for el in card.query_all(css) if el.is_visible()]
+                if len(hdrs) != 1 or _market_label(_norm_ci(hdrs[0].inner_text())) not in allowed:
+                    continue
+                if chosen is not None:
+                    return False
+                chosen = hdrs[0]
         if chosen is None:
             return None  # The card may still be mounting. Never retry a dispatched click.
         if _is_unsafe_control(chosen):
             return False
         try:
             xy, err = self._prepare_click_target(chosen)
-            if (not xy or err or not self._url_matches_requested() or _is_unsafe_control(chosen)
-                    or _market_label(_norm_ci(chosen.inner_text())) not in allowed):
+            if not xy or err or not self._url_matches_requested() or _is_unsafe_control(chosen):
+                return False
+            if cdp:
+                if matching_heads(chosen) != [(index, True)]:
+                    return False
+            elif _market_label(_norm_ci(chosen.inner_text())) not in allowed:
                 return False
             chosen.click()
             return True
@@ -1186,21 +1384,23 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
         if not selection_id or headings == ():
             return None, []
         remaining_polls = 20
-        while not self._url_matches_requested():
-            if remaining_polls <= 0:
-                return None, []
-            self._driver.wait_ms(30)
-            remaining_polls -= 1
         safe_id = selection_id.replace("\\", "\\\\").replace('"', '\\"')
         css = f'button.odds-button[data-id="{safe_id}"]'
         expanded = None
-        first_poll = remaining_polls
-        while self._url_matches_requested():
+        first_poll = True
+        while True:
+            if not self._url_matches_requested():
+                if not first_poll or not remaining_polls:
+                    return None, []
+                self._driver.wait_ms(30)
+                remaining_polls -= 1
+                continue
             buttons = self._driver.query_all(css)
-            visible = [el for el in buttons if el.is_visible()]
+            visible = [el for el in buttons if _ticket_visible(el)]
             if visible:
                 break
-            if expanded is None and (remaining_polls == first_poll or (headings and remaining_polls % 5 == 0)):
+            if expanded is None and (first_poll or (remaining_polls and remaining_polls % 5 == 0)):
+                first_poll = False
                 expanded = self._expand_collapsed_market_card(market=market, headings=headings)
                 if expanded is True:
                     continue
@@ -1208,10 +1408,13 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
                     return None, []
             if not remaining_polls or (not expanded and self._requested_match_url is None):
                 break
+            if isinstance(self._driver, ActiveCdpPageDriver):
+                ticks = min(5, remaining_polls)
+                if _page_read(self._driver, _WAIT_FOR_PICK_JS, [css, ticks * 30], wait=True) is True:
+                    remaining_polls -= ticks
+                    continue
             self._driver.wait_ms(30)
             remaining_polls -= 1
-        else:
-            return None, []
         if not visible and not buttons and headings is None:
             css, visible = super()._find_selection_candidates(
                 market=market, selection=selection, selection_id=selection_id,
@@ -1225,17 +1428,63 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
             and _goal_pick_matches(el, headings, selection)
         ]
 
+    def _single_ticket_control(self, selectors, *, stake):
+        # A first-selector fallback would hide a competing submit control or ticket.
+        nodes = self._driver.query_all(",".join(selectors))
+        kind = "stake_input" if stake else "submit_button"
+        if not nodes:
+            return None, None, kind + "_not_found"
+        if len(nodes) != 1:
+            return None, None, f"{kind}_ambiguous:{len(nodes)}"
+        el = nodes[0]
+        names = (*_CONTROL_ATTRS, "disabled", "aria-disabled")
+        snap = el._call_on_remote("""function([wrapper, selectors, attrs]) {
+            """ + _CDP_TICKET_VISIBILITY + """
+            const roots = document.querySelectorAll(wrapper);
+            if (!this.isConnected || !isVis(this) || roots.length !== 1 || !roots[0].contains(this)) return null;
+            if (document.querySelectorAll(selectors.join(',')).length !== 1) return null;
+            const sel = selectors.find(s => this.matches(s));
+            if (!sel) return null;
+            return [sel, (""" + _CDP_STAKE_FIELD_SNAPSHOT_JS + """).call(this, attrs)];
+        }""", [{"value": [",".join(self._selectors.betslip_wrapper), selectors, names]}])
+        if snap is None:
+            return None, None, kind + "_unverified"
+        sel, control = snap
+        attrs = control["attrs"]
+        if stake and _unsafe_control_values(attrs, control["inner_text"]):
+            return sel, None, "stake_input_unsafe_control"
+        if attrs["disabled"] is not None or (attrs["aria-disabled"] or "").strip().lower() == "true":
+            return (sel, None, "stake_input_disabled") if stake else (sel, el, "submit_button_disabled")
+        return sel, el, None
+
+    def _locate_stake_input(self):
+        if isinstance(self._driver, ActiveCdpPageDriver):
+            return self._single_ticket_control(self._selectors.betslip_stake_input, stake=True)
+        return super()._locate_stake_input()
+
+    def _locate_submit_button(self):
+        if isinstance(self._driver, ActiveCdpPageDriver):
+            return self._single_ticket_control(self._selectors.submit_button, stake=False)
+        return super()._locate_submit_button()
+
     def _read_betslip_payout_cents(self) -> Optional[int]:
         # A CSS union returns one node for overlapping selectors, not one per match.
         selector = ",".join((*self._selectors.betslip_payout, ".betslip-financial"))
-        nodes = self._driver.query_all(selector)
-        if not nodes:
-            root = self._betslip_root()
-            if root is not None:
-                nodes = root.query_all(selector)
-        visible = [node for node in nodes if _ticket_visible(node)]
-        if len(visible) != 1:
-            return None
+        if isinstance(self._driver, ActiveCdpPageDriver):
+            text = _page_read(self._driver, """
+                const visible = Array.from(document.querySelectorAll(arg)).filter(isVis);
+                return visible.length === 1 ? visible[0].innerText ?? visible[0].textContent : null;
+            """, selector)
+        else:
+            nodes = self._driver.query_all(selector)
+            if not nodes:
+                root = self._betslip_root()
+                if root is not None:
+                    nodes = root.query_all(selector)
+            visible = [node for node in nodes if _ticket_visible(node)]
+            if len(visible) != 1:
+                return None
+            text = visible[0].inner_text()
 
         # R21.3 includes total odds before the labelled payout. Never extract the
         # first number or a stray bold stake from a malformed financial summary.
@@ -1243,7 +1492,7 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
             r"(?:(?:celkový kurz *: *[0-9]+[.,][0-9]+ )?"
             r"(?:(?:možn[aá]|potenci[aá]ln[aá]) )?v[yý]hra *:? *)?"
             r"((?:[0-9]+|[0-9]{1,3}(?: [0-9]{3})+)(?:[.,][0-9]{1,2})?) *(?:€|EUR)",
-            _norm_text(visible[0].inner_text()),
+            _norm_text(text),
             re.IGNORECASE,
         )
         return parse_eur_cents(match[1]) if match else None
@@ -1281,21 +1530,31 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
 
     def _read_candidate_odds(self, el: BrowserElement) -> Optional[Any]:
         # Prefer verified live span.odds-button__value-current first, then data-outcome JSON.
-        sub_txt = _first_element_text(el, self._selectors.selection_odds_subselectors)
-        if sub_txt:
-            parsed = parse_odds_decimal(sub_txt)
-            if parsed is not None:
-                return parsed
-        raw_outcome = el.get_attribute("data-outcome")
+        if type(el) is ActiveCdpElement:
+            price = el._call_on_remote(_PRICE_JS, [{"value": self._selectors.selection_odds_subselectors}])
+            if not price:
+                return None
+            sub_txt, raw_outcome, attr_odds, text = price
+            if sub_txt:
+                return parse_odds_decimal(_norm_text(sub_txt))
+        else:
+            sub_txt = _first_element_text(el, self._selectors.selection_odds_subselectors)
+            if sub_txt:
+                parsed = parse_odds_decimal(sub_txt)
+                if parsed is not None:
+                    return parsed
+            raw_outcome = el.get_attribute("data-outcome")
         if raw_outcome:
             try:
-                outcome = json.loads(raw_outcome)
-            except ValueError:
-                outcome = None
+                outcome = json.loads(raw_outcome, object_pairs_hook=_unique_outcome_fields)
+            except (ValueError, RecursionError):
+                return None
             if isinstance(outcome, dict) and outcome.get("odds") is not None:
                 parsed = parse_odds_decimal(str(outcome["odds"]))
                 if parsed is not None:
                     return parsed
+        if type(el) is ActiveCdpElement:
+            return (parse_odds_decimal(attr_odds) if attr_odds else None) or _extract_odds_from_text(text)
         return super()._read_candidate_odds(el)
 
 

@@ -518,8 +518,13 @@ class TestR28AdapterSleepTightening(unittest.TestCase):
         ad = object.__new__(MonacoBetDryRunAdapter)
         ad._driver = drv
         ad._composite = MagicMock()
-        frame = MagicMock()
-        frame.query_all.return_value = [_StubEl(visible=True)]
+        class Frame:
+            url = "https://offer.invalid/"
+            def query_all(self, selector):
+                return [_StubEl()] if selector == "ds-ticket .ticket-wrapper" else []
+
+        frame = Frame()
+        ad._composite.health_reader._driver = frame
         ad._composite.oopif.side_effect = [None, None, frame]
         with patch.object(ad, "_top_account_visible", return_value=True):
             ok, _bal, _cur, _sel = ad._read_logged_in_and_balance()
@@ -575,7 +580,7 @@ class TestR28AdapterSleepTightening(unittest.TestCase):
             patch.object(ad, "_on_event", return_value=True),
         ):
             ad._composite.oopif.side_effect = None
-            ad._composite.oopif.return_value = object()
+            ad._composite.oopif.return_value = frame
             self.assertTrue(ad.clear_betslip())
         self.assertEqual(close_btn.clicks, 1)
         # Immediate post-click read still nonempty; one delayed read confirms clear.
