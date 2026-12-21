@@ -125,6 +125,33 @@ def _line_row(line: str | None, buttons: list[_FakeEl], *, visible: bool = True)
     return _FakeEl(f"{line or ''}", children=children, visible=visible)
 
 
+def _display_contents_line_row(line: str, buttons: list[_FakeEl], *, visible: bool = True) -> _FakeEl:
+    """Model live DualSoft <ds-special-value-column> with display: contents (0x0 host rect)."""
+    inner_btn = _FakeEl(line, attrs={"class": "odd-btn special-odd-btn"}, visible=visible)
+    inner_col = _FakeEl(
+        line,
+        attrs={"class": "odd-col oddColCount3"},
+        children={".special-odd-btn": [inner_btn]},
+        visible=visible,
+    )
+    sv_host = _FakeEl(
+        line,
+        children={
+            ".special-odd-btn": [inner_btn],
+            ".odd-col": [inner_col],
+        },
+        visible=False,
+    )
+    return _FakeEl(
+        line,
+        children={
+            "ds-special-value-column": [sv_host],
+            "ds-odd button.odd-btn": buttons,
+        },
+        visible=visible,
+    )
+
+
 class TestR32eTopFrameLogoutAndFailClosed(unittest.TestCase):
     PORTAL = "https://kurzy.monacobet.sk/kurzy"
     OOPIF_URL = "https://ibet-monaco.dualsoft.bet/sport-betting/highlights"
@@ -697,6 +724,100 @@ class TestR32eMatchCodeDetailAndMultiMarket(unittest.TestCase):
             ad_b.submit_leg(object(), dry_run=True)
         with self.assertRaises(LiveExecutionForbiddenError):
             ad_b.cancel_leg_online("T-1", dry_run=True)
+
+    def test_display_contents_special_value_column_selects_exact_line_and_clears(self) -> None:
+        btn_under_05 = _odd_btn("Menej", "1.84")
+        btn_over_05 = _odd_btn("Viac", "1.87")
+        btn_under_15 = _odd_btn("Menej", "1.13")
+        btn_over_15 = _odd_btn("Viac", "5.11")
+        away_group = _ExpandableGroupEl(
+            "Počet gólov hostí v zápase",
+            [
+                _display_contents_line_row("0.5", [btn_under_05, btn_over_05]),
+                _display_contents_line_row("1.5", [btn_under_15, btn_over_15]),
+            ],
+            expanded=False,
+        )
+        # Ensure rows are hidden while collapsed, then their row becomes visible on click
+        # while the <ds-special-value-column> host remains visible=False (display: contents).
+        fixture = "513835507"
+        detail_url = f"https://ibet-monaco.dualsoft.bet/sport-betting/highlights?specialWord=special&matchCode={fixture}"
+        _client, _top, oopif, ad, cnt_el, emp_el = self._make_detail_harness(
+            groups=[away_group],
+            header_text="Lusail - Al Gharafa",
+            oopif_url=detail_url,
+            fixture=fixture,
+        )
+        with patch("surebet.execution.adapters.monacobet.ActiveCdpPageDriver", return_value=oopif):
+            sel, cands = ad._find_selection_candidates(
+                market="Away total",
+                selection="Hosť dá viac gólov ako ponuknutý limit",
+                market_id="621:total=0.5",
+                selection_id="358",
+                event_name="Lusail - Al Gharafa",
+            )
+            self.assertEqual(sel, _MONACOBET_DETAIL_BTN_SELECTOR)
+            self.assertEqual(cands, [btn_over_05])
+            self.assertEqual(away_group.header_clicks, 1)
+
+            # Verify betslip matching for Viac 0.5 @ 1.87 and clean clear.
+            cnt_el._text = "1"
+            emp_el._visible = False
+            leg_ok = self._make_slip_leg(
+                "Lusail",
+                "Al Gharafa",
+                "Počet gólov hostí v zápase\n•\nViac\n0.5\n  1.87  ",
+            )
+            info = ad._read_betslip_leg_info(leg_ok)
+            self.assertFalse(info["suspended"])
+            self.assertEqual(info["live_odds"], Decimal("1.87"))
+            self.assertEqual(info["selection_id"], "358")
+            self.assertTrue(
+                ad._verify_betslip_leg_matches(
+                    info,
+                    selection="Hosť dá viac gólov ako ponuknutý limit",
+                    selection_id="358",
+                )
+            )
+            closed = []
+            close_btn = _FakeEl("", attrs={"class": "ticket-match-close-btn"})
+
+            def _do_close() -> None:
+                closed.append(True)
+                cnt_el._text = "0"
+                emp_el._visible = True
+                oopif.elements["ds-ticket-match .ticket-match--wrapper"] = []
+
+            close_btn.click = _do_close
+            oopif.elements["ds-ticket-match .ticket-match--wrapper"] = [leg_ok]
+            oopif.elements["ds-ticket-match .ticket-match--wrapper div.ticket-match-close-btn"] = [close_btn]
+            self.assertTrue(ad.clear_betslip())
+            self.assertEqual(closed, [True])
+
+    def test_display_contents_special_value_column_excluded_for_non_line_market(self) -> None:
+        line_btn_1 = _odd_btn("1", "1.45")
+        line_btn_2 = _odd_btn("2", "2.60")
+        # Non-line market (h2h / winner): a row with a display: contents <ds-special-value-column>
+        # host (visible=False) whose inner .special-odd-btn is visible MUST be excluded!
+        mixed_group = _ExpandableGroupEl(
+            "Víťaz zápasu",
+            [_display_contents_line_row("0.5", [line_btn_1, line_btn_2])],
+            expanded=True,
+        )
+        _client, _top, oopif, ad, _cnt_el, _emp_el = self._make_detail_harness(
+            groups=[mixed_group],
+            oopif_url=self.OOPIF_DETAIL,
+        )
+        with patch("surebet.execution.adapters.monacobet.ActiveCdpPageDriver", return_value=oopif):
+            sel, cands = ad._find_selection_candidates(
+                market="h2h",
+                selection="1",
+                market_id="1213:NULL",
+                selection_id="1",
+                event_name="Safa - Qarabag",
+            )
+            self.assertEqual(sel, _MONACOBET_DETAIL_BTN_SELECTOR)
+            self.assertEqual(cands, [])
 
 
 if __name__ == "__main__":

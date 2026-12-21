@@ -913,6 +913,26 @@ def _extract_odd_btn_label(btn, odd_val) -> str | None:
     label = ' '.join(parts[:-1]).strip()
     return label or None
 
+
+def _visible_special_value_cols(odd_row) -> list:
+    """Return visible line-value elements for ``odd_row``.
+
+    Live DualSoft ``<ds-special-value-column>`` Angular hosts use
+    ``display: contents`` (0x0 rect in Chromium CDP so ``host.is_visible()``
+    is ``False``), while their inner ``.special-odd-btn`` / ``.odd-col``
+    descendant has a real visible layout box.
+    """
+    out = []
+    for sv in odd_row.query_all('ds-special-value-column'):
+        inner = [el for el in sv.query_all('.special-odd-btn') if el.is_visible()]
+        if not inner:
+            inner = [el for el in sv.query_all('.odd-col') if el.is_visible()]
+        if inner:
+            out.append(inner[0])
+        elif sv.is_visible():
+            out.append(sv)
+    return out
+
 MONACOBET_DRY_RUN_SELECTORS = ActiveSelectorMap(
     bookmaker='MonacoBetSK',
     dom_source='Live R27b DualSoft OOPIF betslip DOM (kurzy.monacobet.sk + ibet-monaco.dualsoft.bet)',
@@ -1574,7 +1594,7 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
         if spec.line is not None:
             matched_rows = []
             for odd_row in visible_rows:
-                sv_cols = [el for el in odd_row.query_all('ds-special-value-column') if el.is_visible()]
+                sv_cols = _visible_special_value_cols(odd_row)
                 if len(sv_cols) != 1:
                     continue
                 row_line = _parse_strict_line(sv_cols[0].inner_text())
@@ -1586,7 +1606,7 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
         else:
             target_rows = [
                 odd_row for odd_row in visible_rows
-                if not any(el.is_visible() for el in odd_row.query_all('ds-special-value-column'))
+                if not _visible_special_value_cols(odd_row)
             ]
             if not target_rows:
                 return []
