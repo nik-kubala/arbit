@@ -571,9 +571,17 @@ class TestSessionBookmakers(unittest.TestCase):
                     )
                     self.assertTrue(failed_sess.manual_vnc_required)
                     self.assertFalse(halted)
-                    # Auto-relogin failure path stays strictly PILOT_BOOKMAKERS.
-                    with self.assertRaises(PilotValidationError):
-                        store.record_relogin_failure(bm, reason="x", auto_relogin_attempted=True, now_ts=T0)
+                    # Auto-relogin failure path allows the 6 SK auto-relogin books (never halting live pilot)
+                    # and still strictly rejects non-SK books such as Stake.
+                    if bm in ("FortunaSK", "NikeSK", "Tipos", "TipsportSK", "Synottip", "MonacoBetSK"):
+                        rel_sess, rel_halted = store.record_relogin_failure(
+                            bm, reason="x", auto_relogin_attempted=True, now_ts=T0
+                        )
+                        self.assertTrue(rel_sess.manual_vnc_required)
+                        self.assertFalse(rel_halted)
+                    else:
+                        with self.assertRaises(PilotValidationError):
+                            store.record_relogin_failure(bm, reason="x", auto_relogin_attempted=True, now_ts=T0)
                 # Pair-only automation still validates pair strictly.
                 with self.assertRaises(PilotValidationError):
                     validate_pilot_bookmaker("Tipos")

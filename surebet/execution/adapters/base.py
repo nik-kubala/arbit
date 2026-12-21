@@ -4091,6 +4091,11 @@ class BaseBrowserExecutionAdapter:
                                       market_id=market_id, selection_id=selection_id)
         if (not identity or (pick_event_id and identity.event_id not in (None, pick_event_id))
                 or not self._leg_labels_match(leg_info, market=market, selection=selection, event_name=event_name)):
+            owned_identity = (
+                identity
+                if (identity and (not pick_event_id or identity.event_id in (None, pick_event_id)))
+                else None
+            )
             return _fail(
                 AdapterPrepareStatus.SELECTION_AMBIGUOUS,
                 "betslip_leg_selection_mismatch",
@@ -4098,6 +4103,7 @@ class BaseBrowserExecutionAdapter:
                 observed_odds=observed_odds,
                 health=post_pick_health,
                 audit_seq=odds_seq,
+                leg_identity=owned_identity,
             )
         if observed_odds is None:
             return _fail(

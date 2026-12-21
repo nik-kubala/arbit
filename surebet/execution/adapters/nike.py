@@ -631,6 +631,18 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
                             stripped = header[len(prefix) + len(sep):].strip()
                             if stripped and stripped not in headers:
                                 headers.append(stripped)
+                for h in list(headers):
+                    for team, suffixes in (
+                        (home, (" domaci", " domáci", " domácich", " domacich")),
+                        (away, (" hosti", " hostí", " hostia")),
+                    ):
+                        if h.startswith(team + " "):
+                            for suffix in suffixes:
+                                if h.endswith(suffix):
+                                    stripped = h[:-len(suffix)].strip()
+                                    if stripped and stripped not in headers:
+                                        headers.append(stripped)
+                                    break
                 if "počet gólov" in headers and "počet gólov v zápase" not in headers:
                     headers.append("počet gólov v zápase")
             elif event != requested:

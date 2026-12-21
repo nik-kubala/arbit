@@ -68,6 +68,7 @@ from .pilot_contracts import (
     require_finite_ts,
     sanitize_pilot_payload,
     sanitize_pilot_text,
+    validate_auto_relogin_bookmaker,
     validate_pilot_bookmaker,
     validate_session_bookmaker,
 )
@@ -1709,9 +1710,10 @@ class PilotStore:
     ) -> tuple[SessionHealthResult, bool]:
         """Atomically latch durable cooldown + ``manual_vnc_required`` + HALT if live pilot armed.
 
-        Tipos can latch manual attention on a read-only check, never an attempted relogin.
+        Attempted auto-relogins accept the 6 SK auto-relogin bookmakers (never Stake);
+        read-only checks (``auto_relogin_attempted=False``) accept any session bookmaker.
         """
-        bm = validate_session_bookmaker(bookmaker) if not auto_relogin_attempted else validate_pilot_bookmaker(bookmaker)
+        bm = validate_session_bookmaker(bookmaker) if not auto_relogin_attempted else validate_auto_relogin_bookmaker(bookmaker)
         clean_reason = sanitize_pilot_text(str(reason or "login_failed").strip())[:256] or "login_failed"
         eff_cd_sec = max(PILOT_RELOGIN_COOLDOWN_SEC, int(cooldown_sec))
         with self._lock:

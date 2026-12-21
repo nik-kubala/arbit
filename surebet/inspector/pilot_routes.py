@@ -44,6 +44,8 @@ from urllib.parse import parse_qsl, urlsplit
 from zoneinfo import ZoneInfo
 
 from ..execution.pilot_contracts import (
+    AUTO_RELOGIN_BOOKMAKERS,
+    AUTO_RELOGIN_BOOKMAKERS_SET,
     PILOT_ACTIVE_HOURS_START_LOCAL,
     PilotConflictError,
     SESSION_BOOKMAKERS,
@@ -1222,6 +1224,9 @@ class UnixSocketSessionBridge:
         if action in ALLOWED_SESSION_ACTIONS or action == "login-status":
             if bookmaker not in SESSION_BOOKMAKERS_SET:
                 raise PilotApiError(400, "invalid_bookmaker", extra={"allowed": list(SESSION_BOOKMAKERS)})
+        elif action in ("keepalive", "relogin"):
+            if bookmaker not in AUTO_RELOGIN_BOOKMAKERS_SET:
+                raise PilotApiError(400, "invalid_bookmaker", extra={"allowed": list(AUTO_RELOGIN_BOOKMAKERS)})
         elif bookmaker not in ALLOWED_BOOKMAKER_SET:
             raise PilotApiError(400, "invalid_bookmaker", extra={"allowed": list(ALLOWED_BOOKMAKERS)})
         payload_obj: dict[str, Any] = {"action": action, "bookmaker": bookmaker}

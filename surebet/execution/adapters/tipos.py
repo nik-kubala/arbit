@@ -11,8 +11,8 @@ from ..readers.selectors import TIPOS_SELECTORS as S
 from ..state_machine import assert_offline_only
 from ..storno import evaluate_storno_window
 from .base import (ActiveSelectorMap, AdapterPrepareStatus, AnomalyCode, BaseBrowserExecutionAdapter,
-                   SessionHealthStatus, StornoResult, StornoStatus, _SUBMIT_TRAP_LABEL_RE, _clean_ticket_id,
-                   _is_ledger_debit_row, _is_unsafe_control, _norm_ci, _resolve_expected_refund_cents)
+                   SessionHealthResult, SessionHealthStatus, StornoResult, StornoStatus, _SUBMIT_TRAP_LABEL_RE,
+                   _clean_ticket_id, _is_ledger_debit_row, _is_unsafe_control, _norm_ci, _resolve_expected_refund_cents)
 from .driver import ActiveCdpElement, ActiveCdpPageDriver, BrowserDriverError, PlaywrightPageDriver
 
 _EVENT = re.compile(r'https://tipkurz\.etipos\.sk/zapas/([0-9]+)c[a-zA-Z0-9]+')
@@ -22,7 +22,13 @@ _DETAIL = '[data-test-role="ticket-receipt"]'
 _BALANCE = '[data-test-role="user-balance"]'
 TIPOS_ACTIVE_SELECTORS = ActiveSelectorMap(
     bookmaker='Tipos', dom_source='Offline: tools/e2e/mock_bookmakers.py + readers/fixtures/bookmaker_pages.py',
-    balance_display=(_BALANCE,), logged_out_indicators=('[data-test-role="login"]', '[data-test-role="guest"]'),
+    balance_display=(_BALANCE,),
+    logged_out_indicators=(
+        '[data-test-role="login"]',
+        '[data-test-role="guest"]',
+        'a.top-row__login-btn[data-target="header__login-form__container"]',
+        'a[data-target="header__login-form__container"]',
+    ),
     guest_text_markers=('Prihlásiť', 'Prihlásiť sa', 'Platnosť prihlásenia vypršala'),
     selection_candidates=(_RATE,), betslip_wrapper=S.betslip_wrapper, betslip_leg=S.betslip_leg,
     betslip_selection=S.betslip_selection, betslip_match=S.betslip_match, betslip_odds=S.betslip_odds,
@@ -1067,6 +1073,130 @@ class TiposDryRunAdapter(_TiposPreparation):
             if before_payout is not None and payout == before_payout and waited_ms >= 240:
                 return payout
         return payout
+
+    def _visible_guest_selector(self):
+        for sel in self._selectors.logged_out_indicators:
+            try:
+                els = self.driver.query_all(sel)
+            except BrowserDriverError:
+                raise
+            except Exception:
+                continue
+            for el in els:
+                try:
+                    if el.is_visible():
+                        return sel
+                except BrowserDriverError:
+                    raise
+                except Exception:
+                    continue
+        return None
+
+    def check_session_health(self, **kwargs):
+        record_audit = bool(kwargs.get('record_audit', True))
+        eff_audit = self._resolve_audit(kwargs.get('audit')) if record_audit else None
+        health = super().check_session_health(**{**kwargs, 'record_audit': False})
+        result = health
+
+        # Keep hard access gates (401/403/407/429/CAPTCHA/WAF/unexpected origin) and 2FA strictly fail-closed.
+        if not (
+            health.status == SessionHealthStatus.NEEDS_ATTENTION
+            and health.anomaly_code != AnomalyCode.DOM_SELECTOR_MISSING
+        ):
+            raw_url = self.driver.url
+            if not isinstance(raw_url, str) or not raw_url.startswith('https://tipkurz.etipos.sk/'):
+                result = SessionHealthResult(
+                    self.bookmaker,
+                    SessionHealthStatus.NEEDS_ATTENTION,
+                    logged_in=False,
+                    healthy=False,
+                    needs_attention=True,
+                    attention_reason='unexpected_origin',
+                    anomaly_code=AnomalyCode.ACCESS_DENIED_WAF,
+                    detail='unexpected_origin',
+                    checked_at=self._now(kwargs.get('observed_at')),
+                    gate=health.gate,
+                    page_url=health.page_url,
+                    metadata={'selector': None, 'selector_status': self._selectors.selector_status},
+                )
+            else:
+                url_logout_rg = 'logout-rg' in raw_url.lower()
+                wrapper = self._wrapper()
+                wrapper_logged_out = (
+                    isinstance(wrapper, (list, tuple)) and len(wrapper) >= 1 and wrapper[0] is False
+                )
+                wrapper_logged_in = (
+                    isinstance(wrapper, (list, tuple)) and len(wrapper) >= 1 and wrapper[0] is True
+                )
+                guest_sel = self._visible_guest_selector()
+                if wrapper_logged_in and guest_sel is not None:
+                    result = SessionHealthResult(
+                        self.bookmaker,
+                        SessionHealthStatus.NEEDS_ATTENTION,
+                        logged_in=False,
+                        healthy=False,
+                        needs_attention=True,
+                        attention_reason='conflicting_session',
+                        anomaly_code=AnomalyCode.UNCERTAIN,
+                        detail='conflicting_session',
+                        checked_at=self._now(kwargs.get('observed_at')),
+                        gate=health.gate,
+                        page_url=health.page_url,
+                        metadata={'selector': guest_sel, 'selector_status': self._selectors.selector_status},
+                    )
+                elif url_logout_rg or wrapper_logged_out or (guest_sel is not None and not wrapper_logged_in):
+                    result = SessionHealthResult(
+                        self.bookmaker,
+                        SessionHealthStatus.LOGGED_OUT,
+                        logged_in=False,
+                        healthy=False,
+                        needs_attention=False,
+                        attention_reason=None,
+                        anomaly_code=AnomalyCode.LOGGED_OUT,
+                        detail='tipos_guest_detected',
+                        checked_at=self._now(kwargs.get('observed_at')),
+                        gate=health.gate,
+                        page_url=health.page_url,
+                        metadata={
+                            'selector': guest_sel or '.ticket-main-wrapper',
+                            'selector_status': self._selectors.selector_status,
+                        },
+                    )
+
+        if record_audit and eff_audit is not None:
+            state = kwargs.get('state', 'SESSION_CHECK')
+            skip_shot = (
+                self._minimal_prep_screenshots
+                and state == 'PREPARE'
+                and result.healthy
+                and result.anomaly_code == AnomalyCode.NONE
+            )
+            shot = None if skip_shot else self._safe_screenshot()
+            dom_html = self._capture_dom_html(
+                (*self._selectors.logged_in_indicators, *self._selectors.logged_out_indicators, 'header')
+            )
+            seq = self._record_audit(
+                audit=eff_audit,
+                leg=kwargs.get('leg'),
+                state=state,
+                action='check_login',
+                selector=result.metadata.get('selector'),
+                element_text=None,
+                outcome='ok' if result.healthy else result.status.value,
+                error_code=None if result.anomaly_code == AnomalyCode.NONE else result.anomaly_code.value,
+                error=None if result.healthy else result.detail,
+                after_screenshot=shot,
+                dom_snapshot=dom_html,
+                meta={
+                    'logged_in': result.logged_in,
+                    'status': result.status.value,
+                    'anomaly_code': result.anomaly_code.value,
+                    'gate_kind': result.gate.value,
+                    'balance_present': result.balance_minor is not None,
+                },
+            )
+            result = replace(result, audit_step_seq=seq)
+        return result
 
     def submit_leg(self, *args, **kwargs):
         raise LiveExecutionForbiddenError('Tipos preparation only')
