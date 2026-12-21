@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
   PILOT_BOOKS,
+  AUTO_RELOGIN_BOOKS,
   SESSION_BOOKS,
   DEFAULT_VNC_URL,
   isSafeAttemptId,
@@ -351,6 +352,7 @@ describe("preview_pilot pure validators, formatters & contract normalizers", () 
 
   it("normalizes canonical slugs, click coordinates ({x,y} & [x,y]), and odds drift", () => {
     assert.deepEqual([...PILOT_BOOKS], ["FortunaSK", "NikeSK"]);
+    assert.deepEqual([...AUTO_RELOGIN_BOOKS], ["FortunaSK", "NikeSK", "Tipos", "TipsportSK", "Synottip", "MonacoBetSK"]);
     assert.equal(normalizeBookmakerSlug("FortunaSK"), "FortunaSK");
     assert.equal(normalizeBookmakerSlug("NikeSK"), "NikeSK");
     assert.equal(normalizeBookmakerSlug("fortuna"), "FortunaSK");
@@ -1766,6 +1768,23 @@ describe("R22 Fix #2: Session keep-alive, Chrome autofill auto-relogin & manual 
       }).text,
       /Auto-relogin cez Chrome autofill úspešný \(NikeSK\)/,
     );
+
+    // R32b: 4 additional SK bookmakers support auto-relogin while Stake remains session-only without auto-relogin.
+    for (const skBk of ["Tipos", "TipsportSK", "Synottip", "MonacoBetSK"]) {
+      const skOut = normalizeSessionEntry(skBk, { status: "logged_out", logged_in: false, keepalive_status: "idle" }, nowSec);
+      const skDisp = deriveSessionResilienceDisplay(skOut, st);
+      assert.match(skDisp.headline, /auto-relogin.*bez živej exekúcie/i);
+      const skVnc = normalizeSessionEntry(skBk, {
+        status: "needs_attention",
+        logged_in: false,
+        manual_vnc_required: true,
+        auto_relogin_status: "manual_vnc_required",
+        auto_relogin_reason: "autofill_empty",
+      }, nowSec);
+      assert.equal(deriveSessionResilienceDisplay(skVnc, st).kind, "manual_vnc_required");
+    }
+    const stakeOut = normalizeSessionEntry("Stake", { status: "logged_out", logged_in: false, keepalive_status: "idle" }, nowSec);
+    assert.match(deriveSessionResilienceDisplay(stakeOut, st).headline, /bez auto-relogin/i);
   });
 
   it("wires keep-alive & auto-relogin toggles (even when HALTED), tooltip, manual POST /api/pilot/sessions/keepalive, 409 conflicts, and E-STOP race guard", withDomAndBlobMocks(async (dom) => {
@@ -2584,7 +2603,7 @@ describe("R25: Seven Slovak operator session cards (pair-only execution)", () =>
     assert.equal(st.sessions.Synottip.state, "inconclusive");
     assert.equal(st.sessions.Synottip.labelSk, "Neoverené");
     assert.equal(st.sessions.Synottip.loggedIn, false);
-    assert.equal(deriveSessionResilienceDisplay(st.sessions.Tipos, st).kind, "session_only");
+    assert.equal(deriveSessionResilienceDisplay(st.sessions.Tipos, st).kind, "idle_active");
     assert.equal(deriveSessionResilienceDisplay(st.sessions.Synottip, st).kind, "inconclusive");
 
     // Extra books never widen the live gate / pair-only execution contract

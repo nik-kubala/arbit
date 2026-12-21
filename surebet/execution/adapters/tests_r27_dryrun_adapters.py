@@ -607,6 +607,97 @@ class TestTipsportDryRunAdapter(unittest.TestCase):
         self.assertIsNone(ad._pick)
         self.assertEqual(cookie.clicks, 0)
 
+    def test_r32b_live_tipsport_ticket_builder_payout_unsafe_and_clear(self) -> None:
+        self.assertIn('button[data-atid="btn-betTicket"]', UNSAFE_ACTION_SELECTORS["TipsportSK"])
+        self.assertIn('[data-atid="btn-betTicket"]', UNSAFE_ACTION_SELECTORS["TipsportSK"])
+        self.assertIn("#js-ticketBuilder", TIPSPORT_ACTIVE_SELECTORS.betslip_wrapper)
+        self.assertIn('button[data-atid="btn-betTicket"]', TIPSPORT_ACTIVE_SELECTORS.submit_button)
+
+        key = "2795780685||2307175587||2.56||123"
+        empty_p = _FakeEl("Tiket je prázdny.")
+        wrapper_empty = _FakeEl(
+            "Tiket\n\nTiket je prázdny.",
+            attrs={"id": "js-ticketBuilder"},
+            children={'#js-ticketBuilder p[class*="TicketBuilderEmpty-styled__Text"]': [empty_p]},
+        )
+        drv_empty = _FakeCdpDriver(self.URL, {"#js-ticketBuilder": [wrapper_empty]})
+        ad_empty = TipsportDryRunAdapter(drv_empty)
+        ad_empty._event_id = "123"
+        ok_empty, _ = ad_empty._is_betslip_clean_empty()
+        self.assertTrue(ok_empty)
+        self.assertTrue(ad_empty.clear_betslip())
+
+        # Live selection whitespace, live oppRow format (date + event + market: selection + price), and Možná výhra fallback.
+        cand = _FakeEl(
+            "  Belgicko \n 2.56 \n",
+            attrs={"data-id": "2795780685", "data-event-id": "2307175587", "data-atid": "content||ODD||" + key},
+        )
+        remove_btn = _FakeEl("", attrs={"data-atid": "ticketBuilderRemoveOppButton"})
+        wrapper_filled = _FakeEl(
+            "Tiket\nBelgicko - Nemecko\nMožná výhra\n25,60\n €\nStaviť 10 €",
+            attrs={"id": "js-ticketBuilder"},
+            children={'[data-atid="ticketBuilderRemoveOppButton"]': [remove_btn]},
+        )
+        drv_filled = _FakeCdpDriver(
+            self.URL,
+            {
+                '[data-id="2795780685"][data-event-id="2307175587"]': [cand],
+                "#js-ticketBuilder": [wrapper_filled],
+                '#js-ticketBuilder p[class*="TicketBuilderEmpty-styled__Text"]': [empty_p],
+            },
+        )
+        ad = TipsportDryRunAdapter(drv_filled)
+        ad._event_id = "123"
+        _, cands = ad._find_selection_candidates(
+            market="Výsledok",
+            selection="Belgicko",
+            selection_id="2795780685",
+            market_id="2307175587",
+            event_name="Belgicko - Nemecko",
+        )
+        self.assertEqual(len(cands), 1)
+        self.assertEqual(ad._read_betslip_payout_cents(), 2560)
+
+        live_leg = _FakeEl(
+            "25. 3. 2027 | 20:45\nBelgicko - Nemecko\nVýsledok zápasu: Belgicko\n2.56",
+            attrs={"data-atid": "oppRow||" + key},
+        )
+        info = ad._read_betslip_leg_info(live_leg)
+        self.assertFalse(info["suspended"])
+        self.assertEqual(info["live_odds"], Decimal("2.56"))
+        self.assertTrue(ad._verify_betslip_leg_matches(info, selection="Belgicko", selection_id="2795780685"))
+
+        bad_sel_leg = _FakeEl(
+            "25. 3. 2027 | 20:45\nBelgicko - Nemecko\nVýsledok zápasu: Nemecko\n2.56",
+            attrs={"data-atid": "oppRow||" + key},
+        )
+        self.assertTrue(ad._read_betslip_leg_info(bad_sel_leg)["suspended"])
+
+        # Ambiguous duplicate Možná výhra fails closed.
+        wrapper_dup = _FakeEl("Možná výhra 10,00 € Možná výhra 25,60 €", attrs={"id": "js-ticketBuilder"})
+        drv_dup = _FakeCdpDriver(self.URL, {"#js-ticketBuilder": [wrapper_dup]})
+        ad_dup = TipsportDryRunAdapter(drv_dup)
+        ad_dup._event_id = "123"
+        self.assertIsNone(ad_dup._read_betslip_payout_cents())
+
+        # clear_betslip clicks ticketBuilderRemoveOppButton and verifies clean empty.
+        state = {"empty": False}
+
+        def _orig_click(timeout_ms=None):
+            remove_btn.clicks += 1
+            state["empty"] = True
+
+        remove_btn.click = _orig_click
+        ad._is_betslip_clean_empty = lambda: (state["empty"], "ok" if state["empty"] else "legs_present")
+        ad._prepare_click_target = lambda _el: ((10, 20), None)
+        self.assertTrue(ad.clear_betslip())
+        self.assertEqual(remove_btn.clicks, 1)
+
+        # Stuck non-empty betslip fails closed (returns False).
+        state["empty"] = False
+        remove_btn.click = lambda timeout_ms=None: setattr(remove_btn, "clicks", remove_btn.clicks + 1)
+        self.assertFalse(ad.clear_betslip())
+
 
 class TestStakeDryRunAdapter(unittest.TestCase):
     URL = "https://stake.com/sports/soccer/england/premier-league/1795542300000-alpha-beta"

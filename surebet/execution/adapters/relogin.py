@@ -22,7 +22,7 @@ import time
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 
-from ..pilot_contracts import PILOT_BOOKMAKERS_SET, sanitize_pilot_text
+from ..pilot_contracts import AUTO_RELOGIN_BOOKMAKERS_SET, PILOT_BOOKMAKERS_SET, sanitize_pilot_text
 from .driver import BrowserDriverError
 
 RELOGIN_SCHEMA_VERSION = "surebet.phase_b.session_relogin.v1"
@@ -31,14 +31,27 @@ KEEPALIVE_SCHEMA_VERSION = "surebet.phase_b.session_keepalive.v1"
 DEFAULT_BOOKMAKER_SESSION_URLS: dict[str, str] = {
     "FortunaSK": "https://www.ifortuna.sk/stavkovanie",
     "NikeSK": "https://www.nike.sk/tipovanie",
+    "Tipos": "https://tipkurz.etipos.sk/",
+    "Synottip": "https://sport.synottip.sk/",
+    "MonacoBetSK": "https://kurzy.monacobet.sk/kurzy",
+    "TipsportSK": "https://www.tipsport.sk/",
+}
+
+BOOKMAKER_ALLOWED_ORIGINS: dict[str, frozenset[str]] = {
+    "FortunaSK": frozenset({"https://www.ifortuna.sk"}),
+    "NikeSK": frozenset({"https://www.nike.sk"}),
+    "Tipos": frozenset({"https://tipkurz.etipos.sk", "https://www.etipos.sk"}),
+    "Synottip": frozenset({"https://sport.synottip.sk", "https://www.synottip.sk"}),
+    "MonacoBetSK": frozenset({"https://kurzy.monacobet.sk"}),
+    "TipsportSK": frozenset({"https://www.tipsport.sk", "https://tipsport.sk"}),
 }
 
 EUR_AMOUNT_RE = re.compile(
-    r"(?<!\d)(\d{1,3}(?:[\s\u00a0]\d{3})+|\d+)(?:[.,](\d{1,2}))?\s*(?:€|EUR\b)",
+    r"(?<![\d.,\-\u2212])(\d{1,3}(?:[\s\u00a0]\d{3})+|\d+)(?:[.,](\d{1,2}))?\s*(?:€|EUR\b)(?!\s*b\.)",
     re.IGNORECASE,
 )
 EUR_PREFIX_RE = re.compile(
-    r"(?:€|\bEUR)\s*(\d{1,3}(?:[\s\u00a0]\d{3})+|\d+)(?:[.,](\d{1,2}))?(?!\d)",
+    r"(?<![\-\u2212])(?:€|\bEUR)\s*(\d{1,3}(?:[\s\u00a0]\d{3})+|\d+)(?:[.,](\d{1,2}))?(?!\d)(?!\s*b\.)",
     re.IGNORECASE,
 )
 
@@ -110,6 +123,120 @@ NIKE_BALANCE_SELECTORS: tuple[str, ...] = (
     '[data-atid="user-balance"]',
 )
 
+# Verified live guest/auth selectors for the 4 additional SK bookmakers (R32b)
+TIPOS_VISIBLE_GUEST_SELECTORS: tuple[str, ...] = (
+    'a.top-row__login-btn[data-target="header__login-form__container"]',
+    'a[data-target="header__login-form__container"]',
+)
+TIPOS_BALANCE_SELECTORS: tuple[str, ...] = (
+    'header.header .top-row__desktop-buttons [class*="balance" i]',
+    'header.header .top-row__desktop-buttons [class*="money" i]',
+    'header.header .top-row__desktop-buttons [class*="credit" i]',
+    'header.header .top-row__desktop-buttons [class*="kredit" i]',
+    'header.header [data-test-role="user-balance"]',
+    'header.header .user-information__balance',
+    '[data-test-role="user-balance"]',
+)
+
+SYNOTTIP_VISIBLE_GUEST_SELECTORS: tuple[str, ...] = (
+    '#loginForm input[type="password"]',
+    'a[data-test-role*="login" i]',
+    'button[data-test-role="login__submit"]',
+)
+SYNOTTIP_BALANCE_SELECTORS: tuple[str, ...] = (
+    'header .info-panel__i-konto span[data-test-role~="player-account__balance--money"]',
+    'span[data-test-role="player-account__balance player-account__balance--money"]',
+    'header .info-panel__money .info-panel__i-konto .value',
+)
+
+MONACOBET_VISIBLE_GUEST_SELECTORS: tuple[str, ...] = (
+    'a[data-test-role="menu__toggle menu__toggle--login"]',
+)
+MONACOBET_BALANCE_SELECTORS: tuple[str, ...] = (
+    'a.shf-button[data-test-role="menu__toggle menu__toggle--player"] [class*="balance" i]',
+    'a.shf-button[data-test-role="menu__toggle menu__toggle--player"] [class*="money" i]',
+    'header [data-test-role~="player-account__balance--money"]',
+    'a.shf-button[data-test-role="menu__toggle menu__toggle--player"]',
+)
+
+TIPSPORT_VISIBLE_GUEST_SELECTORS: tuple[str, ...] = (
+    'button[data-atid="headerLogin"]',
+)
+TIPSPORT_BALANCE_SELECTORS: tuple[str, ...] = (
+    'span[class*="ClientMenu-styled__AccountState"]',
+    'div[class*="ClientMenu-styled__MoneyRow"] span[class*="AccountState"]',
+    'header [data-atid="account-balance"]',
+)
+
+_LOGIN_FORM_SPECS: dict[str, dict[str, Any]] = {
+    "FortunaSK": {
+        "triggers": list(FORTUNA_LOGIN_TRIGGER_SELECTORS),
+        "allowedMethods": ["post"],
+        "userSel": None,
+        "pwSel": None,
+        "userAutocomplete": ["username"],
+        "pwAutocomplete": ["current-password"],
+        "submitSel": 'button[data-atid*="login-submit" i],button[data-test*="login-submit" i]',
+        "allowImplicitSubmit": False,
+        "submitLabels": ["prihlásiť", "prihlásiť sa", "log in", "login", "sign in"],
+    },
+    "NikeSK": {
+        "triggers": list(NIKE_LOGIN_TRIGGER_SELECTORS),
+        "allowedMethods": ["post"],
+        "userSel": None,
+        "pwSel": None,
+        "userAutocomplete": ["username"],
+        "pwAutocomplete": ["current-password"],
+        "submitSel": 'button[data-atid*="login-submit" i],button[data-test*="login-submit" i]',
+        "allowImplicitSubmit": False,
+        "submitLabels": ["prihlásiť", "prihlásiť sa", "log in", "login", "sign in"],
+    },
+    "Tipos": {
+        "triggers": list(TIPOS_VISIBLE_GUEST_SELECTORS),
+        "allowedMethods": ["post"],
+        "userSel": 'input[data-test-role="login__user-name"]',
+        "pwSel": 'input[type="password"][data-test-role="login__password"]',
+        "userAutocomplete": None,
+        "pwAutocomplete": None,
+        "submitSel": 'button[data-test-role="login__submit"]',
+        "allowImplicitSubmit": True,
+        "submitLabels": ["prihlásiť", "prihlásiť sa", "log in", "login", "sign in"],
+    },
+    "Synottip": {
+        "triggers": ['a[data-test-role*="login" i]'],
+        "allowedMethods": ["post"],
+        "userSel": 'input[data-test-role="login__user-name"]',
+        "pwSel": 'input[type="password"][data-test-role="login__password"]',
+        "userAutocomplete": None,
+        "pwAutocomplete": None,
+        "submitSel": 'button[type="submit"][data-test-role="login__submit"]',
+        "allowImplicitSubmit": False,
+        "submitLabels": ["prihlásiť", "prihlásiť sa", "log in", "login", "sign in"],
+    },
+    "MonacoBetSK": {
+        "triggers": ['a[data-test-role="menu__toggle menu__toggle--login"]'],
+        "allowedMethods": ["post"],
+        "userSel": 'input[data-test-role="login__user-name"]',
+        "pwSel": 'input[type="password"][data-test-role="login__password"]',
+        "userAutocomplete": ["username"],
+        "pwAutocomplete": ["current-password"],
+        "submitSel": 'button[type="submit"][data-test-role="login__submit"]',
+        "allowImplicitSubmit": False,
+        "submitLabels": ["prihlásiť", "prihlásiť sa", "log in", "login", "sign in"],
+    },
+    "TipsportSK": {
+        "triggers": ['button[data-atid="headerLogin"]'],
+        "allowedMethods": ["get", "post"],
+        "userSel": 'input[data-atid="txt-username"]',
+        "pwSel": 'input[type="password"][data-atid="txt-password"]',
+        "userAutocomplete": None,
+        "pwAutocomplete": None,
+        "submitSel": 'button[type="submit"][data-atid="btn-submit"]',
+        "allowImplicitSubmit": False,
+        "submitLabels": ["prihlásiť", "prihlásiť sa", "log in", "login", "sign in"],
+    },
+}
+
 WAF_SELECTORS: tuple[str, ...] = (
     "#challenge-form",
     "#cf-challenge-running",
@@ -122,6 +249,13 @@ WAF_TEXT_MARKERS: tuple[str, ...] = (
     "checking your browser",
     "verify you are human",
     "access denied",
+    "tipsport.sk | chyba",
+)
+URHH_TEXT_MARKERS: tuple[str, ...] = (
+    "povinná prestávka",
+    "povinna prestavka",
+    "prestávka v hre",
+    "prestavka v hre",
 )
 CAPTCHA_SELECTORS: tuple[str, ...] = (
     'iframe[src*="recaptcha"]',
@@ -246,10 +380,41 @@ _BOOLEAN_AUTOFILL_CHECK_JS = """(() => {
           passAutofillPseudo:pw.matches(':-webkit-autofill')};
 })()"""
 
+_LOGIN_FORM_PARAM_JS = """(spec) => {
+  const visible = el => el.getClientRects().length && getComputedStyle(el).visibility === 'visible';
+  const pwSelector = (spec && spec.pwSel) || 'input[type="password"]';
+  const passwords = Array.from(document.querySelectorAll(pwSelector)).filter(visible);
+  if (passwords.length !== 1) return null;
+  const pw = passwords[0], form = pw.form;
+  const allowedMethods = (spec && spec.allowedMethods) || ['post'];
+  if (!form || !form.contains(pw) || !allowedMethods.includes((form.method || '').toLowerCase()) ||
+      new URL(form.action, location.href).origin !== location.origin ||
+      (form.target && form.target !== '_self') || document.querySelector('base[target]')) return null;
+  if (spec && Array.isArray(spec.pwAutocomplete) && !spec.pwAutocomplete.includes(pw.autocomplete)) return null;
+  const users = Array.from(form.elements).filter(el => {
+    if (!el.matches('input') || !['text','email','tel'].includes(el.type) || !visible(el)) return false;
+    if (spec && spec.userSel && !el.matches(spec.userSel)) return false;
+    return true;
+  });
+  if (users.length !== 1 || !form.contains(users[0])) return null;
+  const user = users[0];
+  if (spec && Array.isArray(spec.userAutocomplete) && !spec.userAutocomplete.includes(user.autocomplete)) return null;
+  if ([user, pw].some(el => el.readOnly || el.matches(':disabled'))) return null;
+  return {form, user, pw};
+}"""
+
+_BOOLEAN_AUTOFILL_CHECK_PARAM_JS = """((spec) => {
+  const fields = (""" + _LOGIN_FORM_PARAM_JS + """)(spec);
+  if (!fields) return {hasForm:false, userFilled:false, passFilled:false, passAutofillPseudo:false};
+  const {user, pw} = fields;
+  return {hasForm:true, userFilled:Boolean(user.value), passFilled:Boolean(pw.value),
+          passAutofillPseudo:pw.matches(':-webkit-autofill')};
+})"""
+
 # Pin the DOM identities across mouseMoved. Re-querying just the selector or
 # coordinates would accept a replacement control at the exact same position.
 _GUARDED_TARGET_JS = """((cfg) => {
-  const loginForm = """ + _LOGIN_FORM_JS + """;
+  const loginForm = """ + _LOGIN_FORM_PARAM_JS + """;
   const point = el => {
     if (!el.isConnected || el.matches(':disabled') || el.closest('[inert],[aria-disabled="true"]')) return null;
     for (let node = el; node; node = node.parentElement) {
@@ -271,20 +436,32 @@ _GUARDED_TARGET_JS = """((cfg) => {
           Array.from(document.querySelectorAll('input[type="password"]')).some(el => el.getClientRects().length)) return null;
       return {button:triggers[0]};
     }
-    const fields = loginForm();
+    const fields = loginForm(cfg.spec);
     if (!fields) return null;
     const {form, user, pw} = fields;
     if (!user.value || !pw.value || !point(user) || !point(pw)) return null;
     if (form.querySelector('input[type="image"]')) return null;
-    const buttons = Array.from(form.elements).filter(el => el.type === 'submit' || el.type === 'image');
+    const allowImplicit = Boolean(cfg.spec && cfg.spec.allowImplicitSubmit);
+    const buttons = Array.from(form.elements).filter(el => {
+      if (el.type === 'image') return true;
+      if (el.type === 'submit') return true;
+      if (allowImplicit && el.tagName === 'BUTTON') {
+        const rawType = (el.getAttribute('type') || '').toLowerCase();
+        return rawType === '' || rawType === 'submit';
+      }
+      return false;
+    });
     if (buttons.length !== 1) return null;
     const button = buttons[0];
-    if (!form.contains(button) || !button.matches('button[type="submit"]') ||
-        !button.matches('button[data-atid*="login-submit" i],button[data-test*="login-submit" i]') ||
+    const submitSel = (cfg.spec && cfg.spec.submitSel) || 'button[data-atid*="login-submit" i],button[data-test*="login-submit" i]';
+    const rawBtnType = (button.getAttribute('type') || '').toLowerCase();
+    const btnTagOk = button.matches('button[type="submit"]') || (allowImplicit && button.tagName === 'BUTTON' && rawBtnType === '');
+    if (!form.contains(button) || !btnTagOk || !button.matches(submitSel) ||
         button.hasAttribute('formaction') || button.hasAttribute('formtarget') ||
         button.hasAttribute('formmethod') || button.hasAttribute('formnovalidate')) return null;
+    const allowedLabels = (cfg.spec && cfg.spec.submitLabels) || ['prihlásiť','prihlásiť sa','log in','login','sign in'];
     const label = (button.innerText || button.getAttribute('aria-label') || '').trim().toLowerCase();
-    if (!['prihlásiť','prihlásiť sa','log in','login','sign in'].includes(label) ||
+    if (!allowedLabels.includes(label) ||
         cfg.forbidden.some(w => (button.getAttribute('aria-label') || '').toLowerCase().includes(w))) return null;
     return {button, form, user, pw, action:form.action};
   };
@@ -373,12 +550,19 @@ def _eval_runtime_json(driver: Any, expression: str) -> dict[str, Any]:
     return dict(val) if isinstance(val, Mapping) else {}
 
 
-def check_autofill_booleans(driver: Any) -> AutofillState:
+def check_autofill_booleans(driver: Any, bookmaker: str = "NikeSK") -> AutofillState:
     """Verify BOTH username & password inputs are non-empty using ONLY a boolean DOM check.
 
     NEVER transmits or reads ``el.value`` into Python — only strict booleans cross CDP!
     """
-    raw = _eval_runtime_json(driver, _BOOLEAN_AUTOFILL_CHECK_JS)
+    if bookmaker in PILOT_BOOKMAKERS_SET:
+        expr = _BOOLEAN_AUTOFILL_CHECK_JS
+    else:
+        spec = _LOGIN_FORM_SPECS.get(bookmaker)
+        if spec is None:
+            raise ValueError(f"Unsupported auto-relogin bookmaker: {bookmaker!r}")
+        expr = f"({_BOOLEAN_AUTOFILL_CHECK_PARAM_JS})({json.dumps(spec)})"
+    raw = _eval_runtime_json(driver, expr)
     if any(type(raw.get(k)) is not bool for k in ("hasForm", "userFilled", "passFilled", "passAutofillPseudo")):
         raise ValueError("invalid_autofill_state")
     return AutofillState(raw["hasForm"], raw["userFilled"], raw["passFilled"], raw["passAutofillPseudo"])
@@ -397,6 +581,11 @@ _DETECT_GATE_TEXT_JS: str = """((cfg) => {
   for (const m of cfg.twofa) {
     if (combined.includes(m)) {
       return { gateKind: 'challenge_2fa', gateReason: '2fa_text:' + m };
+    }
+  }
+  for (const m of (cfg.urhh || [])) {
+    if (combined.includes(m)) {
+      return { gateKind: 'urhh_blocking_modal', gateReason: 'urhh:' + m };
     }
   }
   for (const m of cfg.maint) {
@@ -470,12 +659,13 @@ def detect_blocking_gate(
             return "challenge_2fa", f"2fa_selector:{sel}"
 
     cfg = {"waf": WAF_TEXT_MARKERS, "twofa": TWOFA_TEXT_MARKERS,
+           "urhh": URHH_TEXT_MARKERS,
            "maint": MAINTENANCE_TEXT_MARKERS, "geo": GEOBLOCK_TEXT_MARKERS}
     res = _eval_runtime_json(driver, f"({_DETECT_GATE_TEXT_JS})({json.dumps(cfg)})")
     if res == {"gateKind": None, "gateReason": "ok"}:
         return None, "ok"
     kind = res.get("gateKind")
-    if kind in ("waf_blocked", "challenge_2fa", "maintenance", "geo_block"):
+    if kind in ("waf_blocked", "challenge_2fa", "urhh_blocking_modal", "maintenance", "geo_block"):
         return kind, kind
     return "invalid_runtime", "invalid_runtime"
 
@@ -494,7 +684,8 @@ def _origin(url: str) -> str:
 def _session_origin(bookmaker: str, url: str) -> str:
     parsed = urlsplit(url)
     origin = _origin(url)
-    if origin == _origin(DEFAULT_BOOKMAKER_SESSION_URLS[bookmaker]):
+    allowed = BOOKMAKER_ALLOWED_ORIGINS.get(bookmaker)
+    if allowed is not None and origin in allowed:
         return origin
     # Existing isolated loopback fixtures, never a redirect from a bookmaker.
     if parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "localhost", "::1") and parsed.username is None:
@@ -502,14 +693,37 @@ def _session_origin(bookmaker: str, url: str) -> str:
     return ""
 
 
+def _tipos_auth_visible(driver: Any) -> bool:
+    header = "header.header .top-row__desktop-buttons"
+    accounts = [el for el in driver.query_all(header + ' a.header__btn--secondary[href="#"]') if _safe_visible(el)]
+    timers = [el for el in driver.query_all(header + " .user-information__logged-in-time") if _safe_visible(el)]
+    if len(accounts) != 1 or len(timers) != 1:
+        return False
+    try:
+        acct_txt = " ".join((accounts[0].inner_text() or "").strip().lower().split())
+        timer_txt = " ".join((timers[0].inner_text() or "").strip().lower().split())
+    except Exception:
+        return False
+    acct_ok = acct_txt in ("môj účet", "moj ucet")
+    timer_ok = timer_txt.startswith(("doba prihlásenia:", "doba prihlasenia:"))
+    return acct_ok and timer_ok
+
+
+def _safe_visible(el: Any) -> bool:
+    try:
+        return bool(el.is_visible())
+    except Exception:
+        return False
+
+
 def inspect_session_dom(
     driver: Any,
     bookmaker: str,
     nav_meta: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Inspect current page DOM for FortunaSK / NikeSK session state & display balance."""
-    if bookmaker not in PILOT_BOOKMAKERS_SET:
-        raise ValueError(f"Unsupported pilot bookmaker: {bookmaker!r}")
+    """Inspect current page DOM for any of the 6 SK auto-relogin bookmakers & display balance."""
+    if bookmaker not in AUTO_RELOGIN_BOOKMAKERS_SET:
+        raise ValueError(f"Unsupported auto-relogin bookmaker: {bookmaker!r}")
     meta = nav_meta or {}
     observed_at = round(time.time(), 3)
 
@@ -538,7 +752,17 @@ def inspect_session_dom(
             return attention("invalid_redirect")
         source = hop.get("url") or final_url
         dest = urljoin(source, hop["location"])
-        if _origin(source) != origin or _origin(dest) != origin:
+        src_origin = _session_origin(bookmaker, source)
+        dst_origin = _session_origin(bookmaker, dest)
+        origin_is_loopback = urlsplit(origin).hostname in ("127.0.0.1", "localhost", "::1")
+        if (
+            not src_origin
+            or not dst_origin
+            or (not origin_is_loopback and (
+                urlsplit(src_origin).hostname in ("127.0.0.1", "localhost", "::1")
+                or urlsplit(dst_origin).hostname in ("127.0.0.1", "localhost", "::1")
+            ))
+        ):
             return attention("unexpected_origin")
         redirect_urls.append(dest)
     guest_markers: list[str] = []
@@ -581,13 +805,40 @@ def inspect_session_dom(
             except Exception:
                 pass
         balances = FORTUNA_BALANCE_SELECTORS
-    else:
-        headers = [el for el in driver.query_all(NIKE_HEADER_CONTAINER) if el.is_visible()]
+    elif bookmaker == "NikeSK":
+        headers = [el for el in driver.query_all(NIKE_HEADER_CONTAINER) if _safe_visible(el)]
         if len(headers) != 1:
             return attention("ambiguous_header")
         guest_markers.extend(sel for sel in NIKE_VISIBLE_GUEST_SELECTORS if _any_visible(driver, sel))
         auth_markers.extend(sel for sel in NIKE_POSITIVE_AUTH_SELECTORS if _any_visible(driver, sel))
         balances = NIKE_BALANCE_SELECTORS
+    elif bookmaker == "Tipos":
+        guest_markers.extend(sel for sel in TIPOS_VISIBLE_GUEST_SELECTORS if _any_visible(driver, sel))
+        if _tipos_auth_visible(driver):
+            auth_markers.append("tipos_header_account_timer")
+        balances = TIPOS_BALANCE_SELECTORS
+    elif bookmaker == "Synottip":
+        guest_markers.extend(sel for sel in SYNOTTIP_VISIBLE_GUEST_SELECTORS if _any_visible(driver, sel))
+        if (
+            _any_visible(driver, 'a[data-test-role="menu__toggle menu__toggle--player"]')
+            and _any_visible(driver, 'a[data-test-role="header--deposit"]')
+        ):
+            auth_markers.append("synottip_player_deposit")
+        balances = SYNOTTIP_BALANCE_SELECTORS
+    elif bookmaker == "MonacoBetSK":
+        guest_markers.extend(sel for sel in MONACOBET_VISIBLE_GUEST_SELECTORS if _any_visible(driver, sel))
+        # Never call inner_text() on the MonacoBetSK account toggle into auth_markers (balance/PII).
+        if _any_visible(driver, 'a.shf-button[data-test-role="menu__toggle menu__toggle--player"] .monacobet-icon--user'):
+            auth_markers.append("monacobet_user_icon")
+        balances = MONACOBET_BALANCE_SELECTORS
+    else:  # TipsportSK
+        guest_markers.extend(sel for sel in TIPSPORT_VISIBLE_GUEST_SELECTORS if _any_visible(driver, sel))
+        if (
+            _any_visible(driver, 'div[class*="ClientMenu-styled__Avatar"]')
+            and _any_visible(driver, 'a[href="/moj-ucet/vlozit-peniaze"]')
+        ):
+            auth_markers.append("tipsport_client_menu")
+        balances = TIPSPORT_BALANCE_SELECTORS
 
     if guest_markers and auth_markers:
         return attention("conflicting_session")
@@ -616,7 +867,7 @@ def wait_for_header_hydration(driver: Any, bookmaker: str, *, max_wait_sec: floa
             guest_ok = any(_any_visible(driver, s, max_nodes=2) for s in FORTUNA_VISIBLE_GUEST_SELECTORS)
             if (auth_ok or guest_ok) and not spinner:
                 return
-        else:
+        elif bookmaker == "NikeSK":
             auth_ok = any(
                 _any_visible(driver, s, max_nodes=2)
                 for s in (
@@ -625,6 +876,34 @@ def wait_for_header_hydration(driver: Any, bookmaker: str, *, max_wait_sec: floa
                 )
             )
             guest_ok = any(_any_visible(driver, s, max_nodes=2) for s in NIKE_VISIBLE_GUEST_SELECTORS)
+            if auth_ok or guest_ok:
+                return
+        elif bookmaker == "Tipos":
+            if _tipos_auth_visible(driver) or any(_any_visible(driver, s, max_nodes=2) for s in TIPOS_VISIBLE_GUEST_SELECTORS):
+                return
+        elif bookmaker == "Synottip":
+            auth_ok = (
+                _any_visible(driver, 'a[data-test-role="menu__toggle menu__toggle--player"]', max_nodes=2)
+                and _any_visible(driver, 'a[data-test-role="header--deposit"]', max_nodes=2)
+            )
+            guest_ok = any(_any_visible(driver, s, max_nodes=2) for s in SYNOTTIP_VISIBLE_GUEST_SELECTORS)
+            if auth_ok or guest_ok:
+                return
+        elif bookmaker == "MonacoBetSK":
+            auth_ok = _any_visible(
+                driver,
+                'a.shf-button[data-test-role="menu__toggle menu__toggle--player"] .monacobet-icon--user',
+                max_nodes=2,
+            )
+            guest_ok = any(_any_visible(driver, s, max_nodes=2) for s in MONACOBET_VISIBLE_GUEST_SELECTORS)
+            if auth_ok or guest_ok:
+                return
+        else:  # TipsportSK
+            auth_ok = (
+                _any_visible(driver, 'div[class*="ClientMenu-styled__Avatar"]', max_nodes=2)
+                and _any_visible(driver, 'a[href="/moj-ucet/vlozit-peniaze"]', max_nodes=2)
+            )
+            guest_ok = any(_any_visible(driver, s, max_nodes=2) for s in TIPSPORT_VISIBLE_GUEST_SELECTORS)
             if auth_ok or guest_ok:
                 return
         driver.wait_ms(200)
@@ -648,7 +927,7 @@ def _initial_session(driver: Any, bookmaker: str, url: str, timeout_ms: int,
         return inspect_session_dom(driver, bookmaker, {"status": None})
     nav = driver.goto(url, timeout_ms=timeout_ms)
     meta = nav.to_response_meta() if hasattr(nav, "to_response_meta") else dict(nav or {})
-    if _origin(meta.get("url") or "") != origin:
+    if not _session_origin(bookmaker, meta.get("url") or ""):
         meta["error_text"] = "unexpected_origin"
     deadline = time.monotonic() + settle_sec
     if meta.get("status") == 200 and not meta.get("error_text"):
@@ -671,8 +950,8 @@ def run_session_keepalive(
     tab_count: int = 1,
 ) -> dict[str, Any]:
     """Layer A — strictly zero-click keep-alive visit refreshing cookies & display balance."""
-    if bookmaker not in PILOT_BOOKMAKERS_SET:
-        raise ValueError(f"Unsupported pilot bookmaker: {bookmaker!r}")
+    if bookmaker not in AUTO_RELOGIN_BOOKMAKERS_SET:
+        raise ValueError(f"Unsupported auto-relogin bookmaker: {bookmaker!r}")
     url = target_url or DEFAULT_BOOKMAKER_SESSION_URLS[bookmaker]
     snap = _initial_session(driver, bookmaker, url, timeout_ms, settle_sec, tab_count, keepalive=True)
     return {
@@ -700,9 +979,10 @@ def run_session_keepalive(
 
 def _guarded_click(driver: Any, bookmaker: str, origin: str, *, submit: bool) -> str | None:
     """Refuse before press on any ambiguity. A dispatch error is never retryable."""
-    triggers = FORTUNA_LOGIN_TRIGGER_SELECTORS if bookmaker == "FortunaSK" else NIKE_LOGIN_TRIGGER_SELECTORS
+    spec = _LOGIN_FORM_SPECS[bookmaker]
+    triggers = spec["triggers"]
     cfg = {"origin": origin, "trigger": None if submit else ",".join(triggers),
-           "forbidden": _FORBIDDEN_SUBMIT_WORDS}
+           "forbidden": _FORBIDDEN_SUBMIT_WORDS, "spec": spec}
     handle = None
     pressed = False
 
@@ -783,8 +1063,8 @@ def run_autofill_relogin(
     tab_count: int = 1,
 ) -> dict[str, Any]:
     """Layer B — Strictly 1-attempt Chrome-autofill auto-relogin (ZERO credential reads, ZERO retries)."""
-    if bookmaker not in PILOT_BOOKMAKERS_SET:
-        raise ValueError(f"Unsupported pilot bookmaker: {bookmaker!r}")
+    if bookmaker not in AUTO_RELOGIN_BOOKMAKERS_SET:
+        raise ValueError(f"Unsupported auto-relogin bookmaker: {bookmaker!r}")
     url = target_url or DEFAULT_BOOKMAKER_SESSION_URLS[bookmaker]
     initial = _initial_session(driver, bookmaker, url, timeout_ms, settle_sec, tab_count)
     if initial["logged_in"]:
@@ -849,7 +1129,9 @@ def run_autofill_relogin(
         return _fail_closed("network_disable_failed", attempted=False)
 
     # 2. Reveal login form/modal (unless visible password form is already displayed on the page).
-    origin = _origin(url)
+    origin = _session_origin(bookmaker, getattr(driver, "url", "") or url)
+    if not origin:
+        return _fail_closed("unexpected_origin", attempted=False)
     if not _any_visible(driver, 'input[type="password"]', max_nodes=8):
         refusal = _guarded_click(driver, bookmaker, origin, submit=False)
         if refusal:
@@ -865,7 +1147,7 @@ def run_autofill_relogin(
         if _origin(driver.url) != origin:
             return _fail_closed("unexpected_origin", attempted=True)
         try:
-            af = check_autofill_booleans(driver)
+            af = check_autofill_booleans(driver, bookmaker)
         except ValueError:
             return _fail_closed("invalid_runtime", attempted=True)
         if not af.has_form or af.ready_to_submit or time.monotonic() >= autofill_deadline:

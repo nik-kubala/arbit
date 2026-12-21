@@ -935,7 +935,7 @@ class TestPilotStoreSafetyLocksAndDstDailyCap(unittest.TestCase):
                     SessionHealthResult(bookmaker=bm, status=PilotSessionStatus.LOGGED_IN, logged_in=True, checked_at=t_spring_morning, balance_minor=10000),
                     now_ts=t_spring_morning,
                 )
-            store.update_config({"mode": "live"}, now_ts=t_spring_morning)
+            store.update_config({"mode": "live", "active_hours_enabled": False}, now_ts=t_spring_morning)
 
             for i in range(3):
                 aid = f"20260329-09000{i}_aaaa000{i}"

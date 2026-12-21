@@ -264,9 +264,19 @@ class TestPilotSessionKeeperAllSeven(unittest.TestCase):
                 clock=lambda: NOW,
                 sleep_fn=lambda _: None,
             )
-            # Mark startup reconciliation complete to verify steady-state post-startup skipping.
+            # Mark startup reconciliation complete to verify steady-state post-startup behavior.
+            # R32b: AUTO_RELOGIN SK book (Synottip) retries guest_relogin_deferred; Stake never does.
             keeper._startup_reconciled_non_live.update(NON_LIVE_BOOKS)
-            self.assertFalse(keeper._is_due_for_periodic(raw_store.get_session("Synottip"), 1200, NOW))
+            self.assertTrue(keeper._is_due_for_periodic(raw_store.get_session("Synottip"), 1200, NOW))
+            stake_deferred = SessionHealthResult(
+                bookmaker="Stake",
+                status=PilotSessionStatus.LOGGED_OUT,
+                logged_in=False,
+                checked_at=NOW - 30.0,
+                keepalive_status="deferred_cpu_psi",
+                detail="guest_relogin_deferred",
+            )
+            self.assertFalse(keeper._is_due_for_periodic(stake_deferred, 1200, NOW))
             nike_deferred = SessionHealthResult(
                 bookmaker="NikeSK",
                 status=PilotSessionStatus.LOGGED_OUT,
@@ -299,12 +309,11 @@ class TestPilotSessionKeeperAllSeven(unittest.TestCase):
             self.assertEqual(bridge.calls, [("check", "Synottip"), ("check", "MonacoBetSK")])
             with self.assertRaises(PilotValidationError):
                 keeper.run_cycle(force=True, bookmakers=("UnknownBook",), now_ts=NOW)
-            for bm in NON_LIVE_BOOKS:
-                with self.subTest(preexec_bookmaker=bm):
-                    with self.assertRaises(PilotValidationError):
-                        keeper.attempt_preexec_relogin(bm, now_ts=NOW)
-                    with self.assertRaises(PilotValidationError):
-                        keeper._call_bridge_relogin(bm)
+            # R32b: Stake remains excluded from auto-relogin; 6 SK books are allowed.
+            with self.assertRaises(PilotValidationError):
+                keeper.attempt_preexec_relogin("Stake", now_ts=NOW)
+            with self.assertRaises(PilotValidationError):
+                keeper._call_bridge_relogin("Stake")
 
     def test_non_live_logout_and_attention_never_halt_live_pilot_and_alert_once(self) -> None:
         env_live = {"PHASE_B_LIVE_EXECUTION": "1"}
@@ -329,7 +338,7 @@ class TestPilotSessionKeeperAllSeven(unittest.TestCase):
         with PilotStore(":memory:", env=env_live, clock=lambda: NOW) as raw_store:
             _seed_logged_in(raw_store, ("FortunaSK", "NikeSK"), NOW)
             _seed_logged_in(raw_store, ("Synottip", "MonacoBetSK"), NOW - 1300.0)
-            raw_store.update_config({"mode": "live", "auto_relogin_enabled": True}, now_ts=NOW, env=env_live)
+            raw_store.update_config({"mode": "live", "auto_relogin_enabled": False}, now_ts=NOW, env=env_live)
             store = _All7StoreContract(raw_store)
             keeper = PilotSessionKeeper(
                 store,  # type: ignore[arg-type]
@@ -341,13 +350,13 @@ class TestPilotSessionKeeperAllSeven(unittest.TestCase):
             )
             keeper._startup_reconciled_non_live.update(("Tipos", "TipsportSK", "Stake"))
             res = keeper.run_cycle(now_ts=NOW, force=False)
-            self.assertEqual(res["Synottip"]["outcome"], "manual_vnc_required")
+            self.assertEqual(res["Synottip"]["outcome"], "logged_out")
             self.assertFalse(res["Synottip"]["relogin_attempted"])
             self.assertEqual(res["MonacoBetSK"]["outcome"], "manual_vnc_required")
             self.assertFalse(res["MonacoBetSK"]["relogin_attempted"])
             self.assertEqual(
                 store.failure_calls,
-                [("Synottip", "session_logged_out", False), ("MonacoBetSK", "cloudflare_waf", False)],
+                [("MonacoBetSK", "cloudflare_waf", False)],
             )
             self.assertEqual(bridge.calls, [("check", "Synottip"), ("check", "MonacoBetSK")])
             cfg = raw_store.get_config()
@@ -446,7 +455,7 @@ class TestPilotSessionKeeperAllSeven(unittest.TestCase):
         with PilotStore(":memory:", env=env_live, clock=lambda: NOW) as raw_store:
             _seed_logged_in(raw_store, ("FortunaSK", "NikeSK"), NOW)
             _seed_logged_in(raw_store, ("Tipos",), NOW - 1300.0)
-            raw_store.update_config({"mode": "live", "auto_relogin_enabled": True}, now_ts=NOW, env=env_live)
+            raw_store.update_config({"mode": "live", "auto_relogin_enabled": False}, now_ts=NOW, env=env_live)
             keeper = PilotSessionKeeper(
                 raw_store,
                 bridge,
@@ -455,10 +464,10 @@ class TestPilotSessionKeeperAllSeven(unittest.TestCase):
                 sleep_fn=lambda _: None,
             )
             res = keeper.run_cycle(now_ts=NOW, force=False)
-            self.assertEqual(res["Tipos"]["outcome"], "manual_vnc_required")
+            self.assertEqual(res["Tipos"]["outcome"], "logged_out")
             self.assertFalse(raw_store.get_config().halted)
             self.assertTrue(raw_store.get_config().live_enabled)
-            self.assertTrue(raw_store.get_session("Tipos").manual_vnc_required)
+            self.assertFalse(raw_store.get_session("Tipos").logged_in)
             self.assertEqual(len(tg.alerts), 1)
             self.assertFalse(tg.alerts[0]["pilot_halted"])
 

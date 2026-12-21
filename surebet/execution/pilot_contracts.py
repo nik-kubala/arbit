@@ -65,6 +65,15 @@ SESSION_BOOKMAKERS_SET: frozenset[str] = frozenset(SESSION_BOOKMAKERS)
 NON_LIVE_BOOKMAKERS: frozenset[str] = frozenset(
     b for b in SESSION_BOOKMAKERS if b not in PILOT_BOOKMAKERS_SET
 )
+AUTO_RELOGIN_BOOKMAKERS: tuple[str, ...] = (
+    "FortunaSK",
+    "NikeSK",
+    "Tipos",
+    "TipsportSK",
+    "Synottip",
+    "MonacoBetSK",
+)
+AUTO_RELOGIN_BOOKMAKERS_SET: frozenset[str] = frozenset(AUTO_RELOGIN_BOOKMAKERS)
 
 # Canonical session books (ordered): manual login/check/logout/headless sessions.
 # LIVE submit, warm browsers, automation, relogin stay strictly PILOT_BOOKMAKERS;
@@ -389,6 +398,17 @@ def validate_session_bookmaker(bookmaker: Any) -> str:
             "invalid_bookmaker",
             f"Unsupported session bookmaker: {bookmaker!r}",
             extra={"allowed": list(SESSION_BOOKMAKERS)},
+        )
+    return bookmaker
+
+
+def validate_auto_relogin_bookmaker(bookmaker: Any) -> str:
+    """Strictly validate bookmaker eligible for Chrome-autofill auto-relogin (6 SK books)."""
+    if not isinstance(bookmaker, str) or bookmaker not in AUTO_RELOGIN_BOOKMAKERS_SET:
+        raise PilotValidationError(
+            "invalid_bookmaker",
+            f"Unsupported auto-relogin bookmaker: {bookmaker!r}",
+            extra={"allowed": list(AUTO_RELOGIN_BOOKMAKERS)},
         )
     return bookmaker
 

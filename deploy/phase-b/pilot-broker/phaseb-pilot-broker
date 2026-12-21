@@ -63,6 +63,10 @@ ALLOWED_SESSION_ACTIONS: frozenset[str] = frozenset(("login-start", "login-stop"
 # Automation actions: strictly the pilot pair (warm handoff + relogin/keepalive).
 ALLOWED_BRIDGE_SESSION_ACTIONS: frozenset[str] = ALLOWED_SESSION_ACTIONS | frozenset(("login-status", "keepalive", "relogin"))
 PAIR_BOOKMAKERS: frozenset[str] = frozenset(("FortunaSK", "NikeSK"))
+AUTO_RELOGIN_BOOKMAKERS: frozenset[str] = frozenset(
+    ("FortunaSK", "NikeSK", "Tipos", "TipsportSK", "Synottip", "MonacoBetSK")
+)
+_RELEASE_ROOT_RE = re.compile(r"^/opt/surebet-phase-b/releases/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 ALLOWED_CHECK_MODES: frozenset[str] = frozenset(("probe", "offline"))
 ALLOWED_AUDIT_ACTIONS: frozenset[str] = frozenset(
     ("count_attempts", "list_attempts", "read_attempt", "read_screenshot")
@@ -676,6 +680,7 @@ class SessionBrokerHandler:
         probe_user: str = DEFAULT_PROBE_USER,
         probe_group: str = DEFAULT_PROBE_GROUP,
         probe_pythonpath: str = DEFAULT_PROBE_PYTHONPATH,
+        release_root: str | None = None,
         cpu_psi_path: str | None = None,
         meminfo_path: str | None = None,
         keepalive_max_cpu_psi: float = DEFAULT_KEEPALIVE_MAX_CPU_PSI_AVG10,
@@ -696,6 +701,9 @@ class SessionBrokerHandler:
         self._probe_user = probe_user
         self._probe_group = probe_group
         self._probe_pythonpath = probe_pythonpath
+        self._release_root = (
+            os.environ.get("SUREBET_PHASE_B_RELEASE_ROOT", "") if release_root is None else release_root
+        ).strip()
         self._cpu_psi_path = cpu_psi_path
         self._meminfo_path = meminfo_path
         self._keepalive_max_cpu_psi = min(float(keepalive_max_cpu_psi), DEFAULT_KEEPALIVE_MAX_CPU_PSI_AVG10)
@@ -843,6 +851,22 @@ class SessionBrokerHandler:
         if not sd_run:
             raise RuntimeError("systemd_run_unavailable")
         unit_name = f"{unit_prefix}-{bookmaker}-{secrets.token_hex(4)}.service"
+        bind_props: list[str] = []
+        if self._release_root:
+            rr = self._release_root
+            if (
+                any(ord(c) < 32 or ord(c) == 127 for c in rr)
+                or ":" in rr
+                or ".." in Path(rr).parts
+                or os.path.normpath(rr) != rr
+                or not _RELEASE_ROOT_RE.fullmatch(rr)
+            ):
+                raise RuntimeError("invalid_release_root")
+            if self._run is subprocess.run and (
+                not os.path.isdir(rr) or os.path.islink(rr) or os.path.realpath(rr) != rr
+            ):
+                raise RuntimeError("invalid_release_root")
+            bind_props = ["-p", f"BindReadOnlyPaths={rr}:/opt/surebet-phase-b/current"]
         cmd = [
             sd_run,
             f"--unit={unit_name}",
@@ -856,6 +880,7 @@ class SessionBrokerHandler:
             "BindsTo=surebet-server-collection-guard.service",
             "-p",
             "After=surebet-server-collection-guard.service",
+            *bind_props,
             "-p",
             f"User={self._probe_user}",
             "-p",
@@ -1054,11 +1079,11 @@ class SessionBrokerHandler:
         bookmaker = req.get("bookmaker")
         if not isinstance(action, str) or action not in ALLOWED_BRIDGE_SESSION_ACTIONS:
             return _json_err(400, "invalid_request", "Nepovolená akcia relácie.")
-        allowed_books = PAIR_BOOKMAKERS if action in ("keepalive", "relogin") else ALLOWED_BOOKMAKERS
+        allowed_books = AUTO_RELOGIN_BOOKMAKERS if action in ("keepalive", "relogin") else ALLOWED_BOOKMAKERS
         if not isinstance(bookmaker, str) or bookmaker not in allowed_books:
             if action in ALLOWED_SESSION_ACTIONS:
                 return _json_err(400, "invalid_bookmaker", f"Povolené sú len: {', '.join(CANONICAL_SESSION_BOOKMAKERS)}.")
-            return _json_err(400, "invalid_bookmaker", "Povolené sú len FortunaSK a NikeSK.")
+            return _json_err(400, "invalid_bookmaker", f"Povolené sú len: {', '.join(sorted(AUTO_RELOGIN_BOOKMAKERS))}.")
         raw_mode = req.get("mode", "probe")
         if not isinstance(raw_mode, str) or raw_mode not in ALLOWED_CHECK_MODES:
             return _json_err(400, "invalid_request", "Nepovolený režim kontroly relácie.")

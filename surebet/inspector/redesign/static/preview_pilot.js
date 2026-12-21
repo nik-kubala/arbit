@@ -6,6 +6,14 @@ import { h, render, clear, fmt, ico, btn, bookBadge } from "./core.js";
 const TZ = "Europe/Bratislava";
 
 export const PILOT_BOOKS = Object.freeze(["FortunaSK", "NikeSK"]);
+export const AUTO_RELOGIN_BOOKS = Object.freeze([
+  "FortunaSK",
+  "NikeSK",
+  "Tipos",
+  "TipsportSK",
+  "Synottip",
+  "MonacoBetSK",
+]);
 export const SESSION_BOOKS = Object.freeze([
   "FortunaSK",
   "NikeSK",
@@ -977,7 +985,19 @@ export function normalizeSessionEntry(bookmaker, raw, nowRef = null) {
 
 export function deriveSessionResilienceDisplay(sessionObj, pilotStatus = null) {
   const sess = sessionObj && typeof sessionObj === "object" ? sessionObj : {};
-  if (!PILOT_BOOKS.includes(sess.bookmaker)) {
+  const isPilotBook = PILOT_BOOKS.includes(sess.bookmaker);
+  const hasAutoRelogin = AUTO_RELOGIN_BOOKS.includes(sess.bookmaker);
+  if (!isPilotBook && sess.state === "inconclusive") {
+    return {
+      kind: "inconclusive",
+      tone: "warn",
+      urgent: false,
+      icon: "warn",
+      headline: "Stav relácie nie je dostupný — nie je to overené prihlásenie.",
+      detail: "Klikni na „Skontrolovať“ pre ručné overenie.",
+    };
+  }
+  if (!hasAutoRelogin) {
     if (sess.state === "inconclusive") {
       return {
         kind: "inconclusive",
@@ -1130,6 +1150,17 @@ export function deriveSessionResilienceDisplay(sessionObj, pilotStatus = null) {
     };
   }
 
+  if (!isPilotBook && !sess.loggedIn && !sess.manualVncRequired && sess.keepaliveStatus === "idle") {
+    return {
+      kind: keepaliveEnabled ? "idle_out" : "idle_off",
+      tone: "muted",
+      urgent: false,
+      icon: "clock",
+      headline: "DRY-RUN · auto-relogin (Chrome autofill) aktívny, bez živej exekúcie",
+      detail: null,
+    };
+  }
+
   return {
     kind: keepaliveEnabled ? "idle_out" : "idle_off",
     tone: "muted",
@@ -1186,7 +1217,7 @@ export function buildKeepaliveFeedback(payload, targetBookmaker = null) {
     tone: "ok",
     text: targetBookmaker
       ? `Keep-alive pre ${targetBookmaker} je OK.`
-      : "Keep-alive relácií dokončený (FortunaSK, NikeSK).",
+      : "Keep-alive relácií dokončený.",
   };
 }
 

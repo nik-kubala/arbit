@@ -422,5 +422,37 @@ class TestSanitizeDomResidualBeforeTruncation(unittest.TestCase):
                 self.assertNotIn(prefix, sanitized_text, f"{label} leaked truncated prefix")
 
 
+class TestDeferredPurePythonRedRing(unittest.TestCase):
+    def test_deferred_red_ring_written_on_flush_without_pillow(self) -> None:
+        png = _make_rgb_png(16, 16)
+        with tempfile.TemporaryDirectory(prefix="r32b_defer_ring_") as td:
+            sess = pa.AuditAttemptSession(Path(td), "r32b-defer-01", started_at=1797000000.0, async_artifacts=True)
+            sess.record_step(
+                bookmaker="Tipos",
+                state="PREPARE",
+                action="click_selection",
+                outcome="ok",
+                click_xy=(8, 8),
+                after_screenshot=png,
+                mark_click=True,
+                marker_source="after",
+                ts=1797000001.0,
+            )
+            # Drain worker queue before flush drains deferred red rings (verify deferred path used).
+            with sess._worker_cond:
+                while sess._in_flight > 0:
+                    sess._worker_cond.wait(timeout=2.0)
+            self.assertEqual(len(sess._deferred_red_rings), 1)
+            self.assertFalse((sess.attempt_dir / "0001_click_selection_marked.png").exists())
+            flushed = sess.flush_artifacts(timeout_s=5.0)
+            self.assertTrue(flushed)
+            self.assertEqual(sess.audit_worker_errors, ())
+            marked = sess.attempt_dir / "0001_click_selection_marked.png"
+            self.assertTrue(marked.is_file())
+            self.assertTrue(marked.read_bytes().startswith(pa.PNG_MAGIC))
+            self.assertIn("0001_click_selection_marked.png", sess.screenshots)
+            sess.close()
+
+
 if __name__ == "__main__":
     unittest.main()

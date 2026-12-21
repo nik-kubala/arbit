@@ -467,6 +467,8 @@ class AuditAttemptSession:
         self._stop_worker = False
         self._worker_thread: threading.Thread | None = None
         self._worker_errors: list[str] = []
+        self._deferred_red_rings: list[tuple[int, str, bytes, int, int]] = []
+        self._deferred_flush_lock = threading.Lock()
         self._max_queue_size = DEFAULT_ASYNC_QUEUE_MAXSIZE
 
         if self._audit_root.is_symlink():
@@ -559,6 +561,28 @@ class AuditAttemptSession:
                 if remaining <= 0:
                     return False
                 self._worker_cond.wait(timeout=remaining)
+        with self._deferred_flush_lock:
+            with self._worker_cond:
+                deferred = list(self._deferred_red_rings)
+                self._deferred_red_rings.clear()
+            for seq, action_str, src_bytes, rx, ry in deferred:
+                if time.monotonic() >= deadline:
+                    self._record_worker_error(seq, TimeoutError("deferred_red_ring_timeout"))
+                    return False
+                try:
+                    marked_bytes = _render_red_ring_png(src_bytes, rx, ry)
+                    if marked_bytes is None:
+                        self._record_worker_error(seq, ValueError("deferred_red_ring_render_failed"))
+                        continue
+                    self.save_screenshot(
+                        step_seq=seq,
+                        action=action_str,
+                        phase="marked",
+                        png_bytes=marked_bytes,
+                    )
+                except Exception as exc:
+                    self._record_worker_error(seq, exc)
+        with self._worker_cond:
             return len(self._worker_errors) == 0
 
     def _stop_and_join_worker(self, timeout_s: float = 15.0) -> bool:
@@ -801,14 +825,27 @@ class AuditAttemptSession:
                             except OSError:
                                 pass
             if src_bytes is not None:
-                marked_bytes = _render_red_ring_png(src_bytes, norm_click_xy["x"], norm_click_xy["y"])
-                if marked_bytes is not None:
-                    saved_m = self.save_screenshot(
-                        step_seq=seq,
-                        action=action_str,
-                        phase="marked",
-                        png_bytes=marked_bytes,
-                    )
+                if self._async_artifacts:
+                    # Defer pure-Python Paeth decode/encode out of the betting hot path
+                    # so it cannot contend on the GIL mid-prepare_leg; flush_artifacts()
+                    # drains and fsyncs all deferred marked PNGs before attempt.json.
+                    slug = _ACTION_SLUG_RE.sub("_", action_str.strip().lower()).strip("_")[:48] or "step"
+                    cand_m = f"{seq:04d}_{slug}_marked.png"
+                    if SCREENSHOT_NAME_RE.fullmatch(cand_m):
+                        saved_m = cand_m
+                    with self._worker_lock:
+                        self._deferred_red_rings.append(
+                            (seq, action_str, src_bytes, norm_click_xy["x"], norm_click_xy["y"])
+                        )
+                else:
+                    marked_bytes = _render_red_ring_png(src_bytes, norm_click_xy["x"], norm_click_xy["y"])
+                    if marked_bytes is not None:
+                        saved_m = self.save_screenshot(
+                            step_seq=seq,
+                            action=action_str,
+                            phase="marked",
+                            png_bytes=marked_bytes,
+                        )
         if d_payload is not None:
             saved_d = self.save_dom_snapshot(
                 step_seq=seq,

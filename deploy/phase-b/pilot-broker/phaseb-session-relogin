@@ -47,7 +47,10 @@ MAX_MEMINFO_BYTES = 65536
 MAX_PSI_BYTES = 65536
 PSI_AVG10_RE = re.compile(r"^avg10=([0-9]+(?:\.[0-9]+)?)$")
 
-ALLOWED_BOOKMAKERS: frozenset[str] = frozenset(("FortunaSK", "NikeSK"))
+ALLOWED_BOOKMAKERS: frozenset[str] = frozenset(
+    ("FortunaSK", "NikeSK", "Tipos", "TipsportSK", "Synottip", "MonacoBetSK")
+)
+DIRECT_EGRESS_ALLOWED_BOOKMAKERS: frozenset[str] = frozenset({"TipsportSK"})
 ALLOWED_ACTIONS: frozenset[str] = frozenset(("keepalive", "relogin"))
 RESERVED_CDP_PORTS: frozenset[int] = frozenset((9222, 9223))
 RESERVED_DISPLAYS: frozenset[str] = frozenset(("91", "92", "93"))
@@ -644,11 +647,21 @@ def main(argv: list[str] | None = None) -> int:
 
         route: dict[str, Any] | None = None
         if not args.offline_fixture:
-            route = _load_proxy_route_fail_closed(
+            loaded = _load_proxy_route_fail_closed(
                 args.proxy_config,
                 bookmaker,
                 allow_loopback=bool(args.allow_loopback_proxy_for_test),
             )
+            if loaded.get("mode") == "direct":
+                if bookmaker not in DIRECT_EGRESS_ALLOWED_BOOKMAKERS:
+                    raise SessionReloginFailure(
+                        f"Direct egress is forbidden for {bookmaker}.",
+                        exit_code=12,
+                        code="proxy_error",
+                    )
+                route = None
+            else:
+                route = loaded
 
         chrome_bin = _detect_chrome_binary(args.chrome_bin)
         cdp_port = _pick_free_cdp_port(int(args.cdp_port))

@@ -13,7 +13,8 @@ from ..journal import LiveExecutionForbiddenError
 from ..readers.models import parse_eur_cents, parse_odds_decimal
 from ..readers.selectors import TIPSPORT_SELECTORS as R
 from .base import (ActiveSelectorMap, AdapterPrepareStatus, AnomalyCode, BaseBrowserExecutionAdapter,
-                   PilotLockError, StornoResult, StornoStatus, _clean_ticket_id, _is_unsafe_control)
+                   PilotLockError, StornoResult, StornoStatus, _clean_ticket_id, _hit_proof_scope,
+                   _is_unsafe_control)
 from .driver import ActiveCdpPageDriver, BrowserDriverError
 
 _MATCH = re.compile(r'https://www\.tipsport\.sk/kurzy/zapas/[\w-]+/([0-9]+)(?:/co-sa-tipuje)?/?')
@@ -30,7 +31,7 @@ TIPSPORT_ACTIVE_SELECTORS = ActiveSelectorMap(
     betslip_empty_texts=R.betslip_empty_texts, betslip_count=R.betslip_count,
     betslip_remove_marker=R.betslip_remove_marker, require_empty_marker_before_pick=True,
     betslip_stake_input=R.betslip_stake_input, betslip_payout=R.betslip_payout,
-    stake_cap_banner=R.stake_cap_banner, submit_button=('[data-atid="btnSubmit"]',),
+    stake_cap_banner=R.stake_cap_banner, submit_button=('[data-atid="btnSubmit"]', 'button[data-atid="btn-betTicket"]'),
     ticket_receipt=R.ticket_receipt, open_ticket_row=R.open_ticket_row,
     storno_button=('button[data-atid="btnStorno"]',),
     storno_countdown=R.storno_countdown, ledger_credit_row=R.ledger_credit_row,
@@ -199,6 +200,20 @@ _TIPSPORT_EUR_RE = re.compile(
 )
 
 
+_TIPSPORT_PAYOUT_TEXT_RE = re.compile(
+    r"Možná\s+výhra\s*([0-9][0-9\s\u00a0]*(?:[.,][0-9]{1,2})?)\s*(?:€|EUR\b)",
+    re.IGNORECASE,
+)
+
+
+def _collapse_ws(text: str) -> str:
+    return " ".join((text or "").split())
+
+
+def _nonempty_lines(text: str) -> list[str]:
+    return [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+
+
 def _extract_tipsport_balance_minor(driver) -> int | None:
     for sel in _TIPSPORT_CLIENT_BALANCE_SELECTORS:
         try:
@@ -260,8 +275,85 @@ class TipsportDryRunAdapter(BaseBrowserExecutionAdapter):
             return True, _extract_tipsport_balance_minor(self.driver), None, 'div[class*="ClientMenu-styled__Avatar"]'
         return False, None, None, None
 
-    def clear_betslip(self, **kwargs):
-        return self._is_betslip_clean_empty()[0]
+    @_hit_proof_scope
+    def clear_betslip(self, *, audit=None, leg=None):
+        eff_audit = self._resolve_audit(audit)
+        is_empty, reason = self._is_betslip_clean_empty()
+        if is_empty:
+            self._record_audit(
+                audit=eff_audit, leg=leg, state="CLEANUP", action="clear_betslip",
+                outcome="ok", meta={"already_empty": True},
+            )
+            return True
+        if not self._on_event():
+            self._record_audit(
+                audit=eff_audit, leg=leg, state="CLEANUP", action="clear_betslip",
+                outcome="clear_incomplete", error="off_event",
+            )
+            return False
+        remove_sels = ('[data-atid="ticketBuilderRemoveOppButton"]', '[data-atid="btnRemoveOpp"]')
+        clicked_any = False
+        last_sel = None
+        last_xy = None
+        last_err = reason
+        for _ in range(3):
+            wrapper = self._betslip_root()
+            if wrapper is None:
+                last_err = "betslip_wrapper_missing"
+                break
+            target_sel = None
+            target_el = None
+            for sel in remove_sels:
+                try:
+                    cands = [e for e in wrapper.query_all(sel) if e.is_visible()]
+                except Exception:
+                    continue
+                if cands:
+                    target_sel = sel
+                    target_el = cands[0]
+                    break
+            if target_el is None:
+                last_err = "remove_control_missing"
+                break
+            if _is_unsafe_control(target_el):
+                last_err = "unsafe_remove_control"
+                break
+            last_sel = target_sel
+            xy, xy_err = self._prepare_click_target(target_el)
+            if xy_err is not None or xy is None:
+                last_err = xy_err or "hit_target_blocked"
+                break
+            last_xy = xy
+            try:
+                target_el.click(timeout_ms=int(self._action_timeout_s * 1000))
+            except _click_errors() as exc:
+                last_err = f"remove_click_failed:{type(exc).__name__}"
+                break
+            clicked_any = True
+            waited_ms = 0
+            while waited_ms < 1500:
+                self._driver.wait_ms(50)
+                waited_ms += 50
+                ok, rem_reason = self._is_betslip_clean_empty()
+                if ok:
+                    self._record_audit(
+                        audit=eff_audit, leg=leg, state="CLEANUP", action="clear_betslip",
+                        selector=last_sel, click_xy=last_xy, outcome="ok",
+                        after_screenshot=self._safe_screenshot(),
+                        dom_snapshot=self._capture_dom_html(self._selectors.betslip_wrapper),
+                    )
+                    return True
+                last_err = rem_reason
+        ok, final_reason = self._is_betslip_clean_empty()
+        self._record_audit(
+            audit=eff_audit, leg=leg, state="CLEANUP", action="clear_betslip",
+            selector=last_sel, click_xy=last_xy,
+            outcome="ok" if ok else "clear_incomplete",
+            error=None if ok else (last_err if clicked_any or last_err else final_reason),
+            after_screenshot=self._safe_screenshot(),
+            dom_snapshot=self._capture_dom_html(self._selectors.betslip_wrapper),
+        )
+        return ok
 
     def prepare_leg(self, match_url, *args, fixture, **kwargs):
         match = self._event_pattern.fullmatch(match_url) if isinstance(match_url, str) else None
@@ -285,7 +377,7 @@ class TipsportDryRunAdapter(BaseBrowserExecutionAdapter):
         if len(els) != 1:
             return css, []
         el = els[0]
-        lines = (el.inner_text() or '').splitlines()
+        lines = _nonempty_lines(el.inner_text() or '')
         if (not el.is_visible() or not el.is_enabled() or _is_unsafe_control(el)
                 or len(lines) != 2 or lines[0] != selection
                 or not _PRICE.fullmatch(lines[1]) or Decimal(lines[1]) <= 1):
@@ -320,9 +412,22 @@ class TipsportDryRunAdapter(BaseBrowserExecutionAdapter):
         return selector, field, error
 
     def _read_betslip_payout_cents(self):
-        if not self._on_event() or self._betslip_root() is None:
+        if not self._on_event():
             return None
-        return super()._read_betslip_payout_cents()
+        root = self._betslip_root()
+        if root is None:
+            return None
+        payout = super()._read_betslip_payout_cents()
+        if payout is not None:
+            return payout
+        try:
+            text = root.inner_text() or ''
+        except Exception:
+            return None
+        matches = _TIPSPORT_PAYOUT_TEXT_RE.findall(text)
+        if len(matches) != 1:
+            return None
+        return parse_eur_cents(f'{matches[0]} EUR')
 
     def _read_betslip_leg_info(self, leg_el):
         info = super()._read_betslip_leg_info(leg_el)
@@ -330,8 +435,19 @@ class TipsportDryRunAdapter(BaseBrowserExecutionAdapter):
             info.update(suspended=True, live_odds=None)
             return info
         key, event, label, price = self._pick
-        if (not self._on_event() or leg_el.get_attribute('data-atid') != 'oppRow||' + key
-                or (leg_el.inner_text() or '').splitlines()[-3:] != [event, label, price]):
+        selection = label.split(': ', 1)[1] if ': ' in label else label
+        lines = _nonempty_lines(leg_el.inner_text() or '')
+        legacy_ok = lines[-3:] == [event, label, price]
+        live_ok = (
+            len(lines) >= 3
+            and lines[-1] == price
+            and _collapse_ws(lines[-3]).casefold() == _collapse_ws(event).casefold()
+            and (
+                _collapse_ws(lines[-2]) == _collapse_ws(selection)
+                or _collapse_ws(lines[-2]).endswith(f': {_collapse_ws(selection)}')
+            )
+        )
+        if not self._on_event() or leg_el.get_attribute('data-atid') != 'oppRow||' + key or not (legacy_ok or live_ok):
             info.update(suspended=True, live_odds=None)
         else:
             info.update(selection_id=key.split('||', 1)[0], match_text=event,

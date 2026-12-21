@@ -23,6 +23,7 @@ import time
 from typing import Any
 
 from .pilot_contracts import (
+    AUTO_RELOGIN_BOOKMAKERS_SET,
     PILOT_BOOKMAKERS,
     PILOT_BOOKMAKERS_SET,
     PILOT_KEEPALIVE_STAGGER_SEC,
@@ -32,6 +33,7 @@ from .pilot_contracts import (
     SessionHealthResult,
     parse_timestamp_float,
     sanitize_pilot_text,
+    validate_auto_relogin_bookmaker,
     validate_pilot_bookmaker,
     validate_session_bookmaker,
 )
@@ -355,7 +357,7 @@ class PilotSessionKeeper:
         return dict(res)
 
     def _call_bridge_relogin(self, bookmaker: str) -> dict[str, Any]:
-        bm = validate_pilot_bookmaker(bookmaker)
+        bm = validate_auto_relogin_bookmaker(bookmaker)
         fn = getattr(self._bridge, "relogin", None)
         if not callable(fn):
             raise RuntimeError("relogin_unsupported")
@@ -521,7 +523,7 @@ class PilotSessionKeeper:
         if not sess.logged_in or sess.status != PilotSessionStatus.LOGGED_IN:
             # A local deferral never attempted login. Require fresh guest proof before trying it.
             return (
-                sess.bookmaker in PILOT_BOOKMAKERS_SET
+                sess.bookmaker in AUTO_RELOGIN_BOOKMAKERS_SET
                 and sess.status == PilotSessionStatus.LOGGED_OUT
                 and sess.detail == "guest_relogin_deferred"
                 and sess.keepalive_status.startswith("deferred_")
@@ -899,8 +901,20 @@ class PilotSessionKeeper:
                 True,
             )
 
-        if needs_att or (guest and bookmaker not in PILOT_BOOKMAKERS_SET):
-            # No verified autofill form for non-live bookmakers; a guest must use owner-controlled login.
+        is_relogin_eligible = bookmaker in AUTO_RELOGIN_BOOKMAKERS_SET
+        if needs_att or (
+            guest
+            and (
+                not is_relogin_eligible
+                or (
+                    bookmaker not in PILOT_BOOKMAKERS_SET
+                    and not sess.logged_in
+                    and not force
+                    and sess.detail != "guest_relogin_deferred"
+                )
+            )
+        ):
+            # Stake has no verified autofill form; non-pilot books do not fire unsolicited relogin on startup reconcile.
             is_non_live = bookmaker not in PILOT_BOOKMAKERS_SET
             is_startup_non_live = is_non_live and not sess.logged_in
             if is_non_live:
@@ -1181,7 +1195,7 @@ class PilotSessionKeeper:
         Returns ``(updated_session_or_None, telegram_alert_sent)``.
         Raises ``PilotDeferError`` if deferred by CPU PSI / MemAvailable / busy lock.
         """
-        bm = validate_pilot_bookmaker(bookmaker)
+        bm = validate_auto_relogin_bookmaker(bookmaker)
         now = float(self._clock()) if now_ts is None else float(now_ts)
         cfg = self._store.get_config()
         sess = self._store.get_session(bm)

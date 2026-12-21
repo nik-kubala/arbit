@@ -1167,18 +1167,18 @@ class TestPilotBroker(unittest.TestCase):
                             self.assertEqual(rpcs[0].get("bookmaker"), bk, (act, bk, rpcs))
                         else:  # login-stop and login-status never tear down
                             self.assertEqual(rpcs, [], (act, bk, events))
-                # keepalive/relogin: pair only, never widened.
+                # keepalive/relogin: all 6 SK auto-relogin books allowed; Stake strictly rejected.
                 for act in ("keepalive", "relogin"):
-                    events.clear()
-                    resp = h.handle({"action": act, "bookmaker": "FortunaSK"})
-                    self.assertEqual(resp["http_status"], 200, (act, resp))
-                    self.assertEqual(len([ev for ev in events if ev[0] == "exec_rpc"]), 1, (act, events))
-                    for extra in books[2:]:
+                    for ok_bk in ("FortunaSK", "NikeSK", "Tipos", "TipsportSK", "Synottip", "MonacoBetSK"):
                         events.clear()
-                        resp = h.handle({"action": act, "bookmaker": extra})
-                        self.assertEqual(resp["http_status"], 400, (act, extra, resp))
-                        self.assertEqual(resp["error"], "invalid_bookmaker", (act, extra, resp))
-                        self.assertEqual(events, [], (act, extra, events))
+                        resp = h.handle({"action": act, "bookmaker": ok_bk})
+                        self.assertEqual(resp["http_status"], 200, (act, ok_bk, resp))
+                        self.assertEqual(len([ev for ev in events if ev[0] == "exec_rpc"]), 1, (act, ok_bk, events))
+                    events.clear()
+                    resp = h.handle({"action": act, "bookmaker": "Stake"})
+                    self.assertEqual(resp["http_status"], 400, (act, "Stake", resp))
+                    self.assertEqual(resp["error"], "invalid_bookmaker", (act, "Stake", resp))
+                    self.assertEqual(events, [], (act, "Stake", events))
                 # Invalid / unsupported fail closed with zero subprocess calls.
                 for bad in (
                     {"action": "login-start", "bookmaker": "fortuna"},
