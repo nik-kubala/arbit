@@ -17,20 +17,6 @@ EMPTY = '<aside id="js-ticketBuilder">Tiket je prázdny.</aside>'
 
 
 class TipsportWarmTests(OfflineCase):
-    def setUp(self):
-        super().setUp()
-        events = []
-        self.events = events
-        for method in ('Network.responseReceived', 'Page.javascriptDialogOpening', 'Page.navigatedWithinDocument'):
-            self.driver.session.on(method, lambda params, name=method: events.append({'method': name, 'params': params}))
-
-        def drain():
-            batch = events.copy()
-            events.clear()
-            return batch
-
-        self.driver._client = Mock(drain_events=drain)
-
     def shell(self, detail=SPORT_HTML, *, before=HEADER + EMPTY, after=''):
         self.docs[SHELL] = f'''<!doctype html><meta charset=utf-8>{before}
             <script>window.routes = 0;
@@ -76,6 +62,37 @@ class TipsportWarmTests(OfflineCase):
                                        'fill_stake', 'clear_betslip'])
             print('Tipsport warm offline ms:', {k: v for k, v in leg.metadata['timings'].items()
                                                 if k.endswith('_ms')})
+
+    def test_broker_parks_authenticated_root_not_blank(self):
+        menu = ('<div class="ClientMenu-styled__Avatar">Profil</div>'
+                '<a href="/moj-ucet/vlozit-peniaze">Vložiť</a>')
+        self.shell(before=menu + EMPTY)
+        ready = self.broker._shell_ready_js('TipsportSK', '/')
+        self.assertIs(self.page.evaluate(ready), True)
+        self.page.evaluate("history.pushState({}, '', '/other')")
+        self.assertIs(self.page.evaluate(ready), False)
+        for missing in ('a', 'div'):
+            self.shell(before=menu + EMPTY)
+            self.page.locator(missing).first.evaluate('el => el.remove()')
+            self.assertIs(self.page.evaluate(ready), False)
+        self.shell(before=menu + EMPTY + '<button id="loginBtn">Login</button>')
+        self.assertEqual(self.page.evaluate(ready), 'logged_out')
+
+    def test_history_during_hydration_only_accepts_exact_initial_target(self):
+        for spa in ('1', '0'):
+            for away in (False, True):
+                with self.subTest(spa=spa, away=away), patch.dict(os.environ, PHASEB_WARM_SPA_SHELL=spa):
+                    first = "'/other'" if away else 'original'
+                    script = (f"const original=location.href; history.replaceState({{}}, '', {first});"
+                              "history.replaceState({}, '', original);")
+                    self.docs[URL] = SPORT_HTML + '<script>' + script + '</script>'
+                    adapter = self.shell(after=script)
+                    leg = adapter.prepare_leg(URL, **ARGS)
+                    self.assertEqual(leg.ready, not away, leg.reason)
+                    self.assertEqual(self.page.evaluate('[picks,submits]'), [int(not away), 0])
+                    if leg.ready:
+                        self.page.evaluate("history.replaceState({}, '', location.href)")
+                        self.assertFalse(adapter.clear_prepared_leg(leg))
 
     def test_feed_url_targets_canonical_offer_before_navigation(self):
         for spa in ('1', '0'):
@@ -133,8 +150,8 @@ class TipsportWarmTests(OfflineCase):
                     if method == 'Input.dispatchMouseEvent':
                         seen.append(params['type'])
                         if params['type'] == 'mouseMoved':
-                            self.events.append({'method': 'Network.responseReceived',
-                                                'params': {'type': 'XHR', 'response': {'status': status}}})
+                            self.driver.events.append({'method': 'Network.responseReceived',
+                                                       'params': {'type': 'XHR', 'response': {'status': status}}})
                     return result
 
                 with patch.object(self.driver, '_send', inject):

@@ -296,10 +296,10 @@ def _route_blocked(driver, frame_id=None, *, initial_target=None):
         params = event.get('params') or {}
         if (frame_id and event.get('method') == 'Page.navigatedWithinDocument'
                 and params.get('frameId') == frame_id):
-            # A → B → A retains loaderId. Only our initial pushState is expected.
+            # Hydration rewrites the identical URL twice. Before binding reject even
+            # a transient detour; after binding every history event invalidates proof.
             if initial_target is None or params.get('url') != initial_target:
                 return 'tipsport_route_changed'
-            initial_target = None
         if event.get('method') != 'Network.responseReceived' or params.get('type') not in ('Document', 'XHR', 'Fetch'):
             continue
         response = params.get('response') or {}
@@ -394,6 +394,10 @@ class TipsportDryRunAdapter(BaseBrowserExecutionAdapter):
             if not response.error_text:
                 self._document_key = _main_document(driver, url)
                 if self._document_key:
+                    blocked = _route_blocked(driver, self._document_key[0], initial_target=url)
+                    if blocked:
+                        self._route_invalid = True
+                        return NavigationResponse(url, error_text=blocked)
                     driver._input_guard = self._route_valid
             return response
         except (BrowserDriverError, TimeoutError):

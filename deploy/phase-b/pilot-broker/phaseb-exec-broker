@@ -513,8 +513,9 @@ def _shell_ready_js(bookmaker: str, shell_path: str) -> str:
             "const title = String(document.title || '').toLowerCase();"
             " if (title.includes('chyba')) return 'logged_out';"
             " if (anyVis('button#loginBtn, a[href*=\"prihlasenie\"], a[data-atid*=\"login\" i], button[data-atid*=\"login\" i], input[type=\"password\"]')) return 'logged_out';"
-            f" if (!String(location.pathname || '').startsWith({norm_shell})) return false;"
-            " return anyVis('a[href*=\"odhlas\" i], [data-atid*=\"logout\" i], [data-testid*=\"logout\" i], [data-atid*=\"account\" i]');"
+            f" if (location.href !== {json.dumps(WARM_TIER23_SHELL_URLS[bookmaker])}) return false;"
+            " return anyVis('a[href*=\"odhlas\" i], [data-atid*=\"logout\" i], [data-testid*=\"logout\" i], [data-atid*=\"account\" i]')"
+            " || (anyVis('div[class*=\"ClientMenu-styled__Avatar\"]') && anyVis('a[href=\"/moj-ucet/vlozit-peniaze\"]'));"
         )
     else:
         body = "return false;"

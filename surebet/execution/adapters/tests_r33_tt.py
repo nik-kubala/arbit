@@ -68,7 +68,14 @@ class OfflineDriver(ActiveCdpPageDriver):
         self.broker = broker
         self.session = page.context.new_cdp_session(page)
         self.calls = Counter()
-        super().__init__(None, session_id='offline')
+        super().__init__(self, session_id='offline')
+        self.events = []
+        for method in ('Network.responseReceived', 'Page.javascriptDialogOpening', 'Page.navigatedWithinDocument'):
+            self.session.on(method, lambda params, name=method: self.events.append({'method': name, 'params': params}))
+
+    def drain_events(self):
+        batch, self.events = self.events, []
+        return batch
 
     def _send(self, method, params=None, *, timeout=None):
         self.calls[method] += 1
