@@ -376,6 +376,8 @@ class TipsportDryRunAdapter(BaseBrowserExecutionAdapter):
         return NavigationResponse(url)
 
     def _open_match(self, url, market_id, selection_id):
+        # The feed omits the offer tab. Pin the final URL before binding the document.
+        url = url.rstrip('/').removesuffix('/co-sa-tipuje') + '/co-sa-tipuje'
         self._match_url = url
         driver = self.driver
         try:

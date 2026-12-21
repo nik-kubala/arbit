@@ -77,6 +77,18 @@ class TipsportWarmTests(OfflineCase):
             print('Tipsport warm offline ms:', {k: v for k, v in leg.metadata['timings'].items()
                                                 if k.endswith('_ms')})
 
+    def test_feed_url_targets_canonical_offer_before_navigation(self):
+        for spa in ('1', '0'):
+            with self.subTest(spa=spa), patch.dict(os.environ, PHASEB_WARM_SPA_SHELL=spa):
+                adapter = self.shell()
+                feed = URL.removesuffix('/co-sa-tipuje')
+                leg = adapter.prepare_leg(feed, **ARGS)
+                self.assertTrue(leg.ready, leg.reason)
+                self.assertEqual(self.page.url, URL)
+                self.assertEqual(leg.match_url, feed)
+                self.assertTrue(adapter.clear_prepared_leg(leg))
+                self.assertEqual(self.page.evaluate('[picks,submits]'), [1, 0])
+
     def test_old_document_or_disabled_spa_uses_broker(self):
         for before, enabled in ((SPORT_HTML, '1'), (HEADER + EMPTY, '0')):
             with self.subTest(enabled=enabled), patch.dict(os.environ, PHASEB_WARM_SPA_SHELL=enabled):
