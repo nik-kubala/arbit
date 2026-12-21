@@ -255,5 +255,110 @@ class TestReloginCliAndBrokerAll6(unittest.TestCase):
             store.close()
 
 
+class TestPostSubmitTransientHydrationR32d(unittest.TestCase):
+    def _make_relogin_driver(self) -> Mock:
+        url = relogin.DEFAULT_BOOKMAKER_SESSION_URLS["NikeSK"]
+        drv = Mock(spec=["goto", "url", "query_all", "eval_json_readonly", "wait_ms", "_send", "_client"])
+        drv.url = url
+        drv.goto.return_value = {"status": 200, "url": url}
+        drv._client = Mock()
+        drv.query_all.side_effect = lambda sel: (
+            [Mock(is_visible=Mock(return_value=True))] if sel == 'input[type="password"]' else []
+        )
+        drv.eval_json_readonly.side_effect = lambda expr: (
+            {"hasForm": True, "userFilled": True, "passFilled": True, "passAutofillPseudo": True}
+            if "userFilled" in expr
+            else ({"hasError": False} if "hasError" in expr else {"gateKind": None, "gateReason": "ok"})
+        )
+        drv._send.side_effect = lambda method, _p=None: (
+            {"result": {"type": "function", "objectId": "obj-1"}}
+            if method == "Runtime.evaluate"
+            else ({"result": {"value": {"x": 20, "y": 30}}} if method == "Runtime.callFunctionOn" else {})
+        )
+        return drv
+
+    def test_transient_ambiguous_header_then_logged_in_succeeds(self) -> None:
+        drv = self._make_relogin_driver()
+        transient = {
+            "status": "needs_attention", "logged_in": False, "needs_attention": True,
+            "attention_reason": "ambiguous_header", "gate_blocked": False, "gate_kind": "none",
+        }
+        authed = {
+            "status": "logged_in", "logged_in": True, "needs_attention": False,
+            "attention_reason": None, "gate_blocked": False, "gate_kind": "none",
+            "checked_at": 1.0, "observed_at": 1.0, "balance_minor": None,
+            "balance_eur": None, "balance_display": None,
+        }
+        seq = [
+            {"status": "logged_out", "logged_in": False, "needs_attention": False, "attention_reason": None, "gate_blocked": False, "gate_kind": "none"},
+            transient,
+            transient,
+            authed,
+            authed,
+        ]
+        with patch.object(relogin, "wait_for_header_hydration"), \
+             patch.object(relogin, "detect_blocking_gate", return_value=(None, "ok")), \
+             patch.object(relogin, "check_autofill_booleans", return_value=relogin.AutofillState(True, True, True, True)), \
+             patch.object(relogin, "_guarded_click", return_value=None), \
+             patch.object(relogin, "_has_visible_login_error", return_value=False), \
+             patch.object(relogin, "inspect_session_dom", side_effect=seq) as mock_inspect:
+            res = relogin.run_autofill_relogin(drv, "NikeSK", autofill_wait_sec=0.5, post_submit_wait_sec=2.0)
+        self.assertTrue(res["ok"], res)
+        self.assertTrue(res["logged_in"])
+        self.assertFalse(res["manual_vnc_required"])
+        self.assertEqual(res["submit_clicks"], 1)
+        self.assertEqual(mock_inspect.call_count, 5)
+
+    def test_persistent_ambiguous_header_past_deadline_fails_closed(self) -> None:
+        drv = self._make_relogin_driver()
+        transient = {
+            "status": "needs_attention", "logged_in": False, "needs_attention": True,
+            "attention_reason": "ambiguous_header", "gate_blocked": False, "gate_kind": "none",
+        }
+        clock = [0.0]
+
+        def fake_wait(_ms):
+            clock[0] += 0.4
+
+        drv.wait_ms.side_effect = fake_wait
+        seq = [
+            {"status": "logged_out", "logged_in": False, "needs_attention": False, "attention_reason": None, "gate_blocked": False, "gate_kind": "none"},
+            transient,
+            transient,
+            transient,
+            transient,
+        ]
+        with patch.object(relogin, "wait_for_header_hydration"), \
+             patch.object(relogin, "detect_blocking_gate", return_value=(None, "ok")), \
+             patch.object(relogin, "check_autofill_booleans", return_value=relogin.AutofillState(True, True, True, True)), \
+             patch.object(relogin, "_guarded_click", return_value=None), \
+             patch.object(relogin, "_has_visible_login_error", return_value=False), \
+             patch.object(relogin.time, "monotonic", side_effect=lambda: clock[0]), \
+             patch.object(relogin, "inspect_session_dom", side_effect=seq):
+            res = relogin.run_autofill_relogin(drv, "NikeSK", autofill_wait_sec=0.5, post_submit_wait_sec=1.0)
+        self.assertTrue(res["manual_vnc_required"])
+        self.assertEqual(res["auto_relogin_reason"], "ambiguous_header")
+        self.assertEqual(res["submit_clicks"], 1)
+
+    def test_blocking_gate_after_submit_aborts_immediately(self) -> None:
+        drv = self._make_relogin_driver()
+        seq = [
+            {"status": "logged_out", "logged_in": False, "needs_attention": False, "attention_reason": None, "gate_blocked": False, "gate_kind": "none"},
+            {"status": "needs_attention", "logged_in": False, "needs_attention": True, "attention_reason": "two_factor_challenge", "gate_blocked": True, "gate_kind": "two_factor"},
+        ]
+        with patch.object(relogin, "wait_for_header_hydration"), \
+             patch.object(relogin, "detect_blocking_gate", return_value=(None, "ok")), \
+             patch.object(relogin, "check_autofill_booleans", return_value=relogin.AutofillState(True, True, True, True)), \
+             patch.object(relogin, "_guarded_click", return_value=None), \
+             patch.object(relogin, "_has_visible_login_error", return_value=False), \
+             patch.object(relogin, "inspect_session_dom", side_effect=seq) as mock_inspect:
+            res = relogin.run_autofill_relogin(drv, "NikeSK", autofill_wait_sec=0.5, post_submit_wait_sec=5.0)
+        self.assertTrue(res["manual_vnc_required"])
+        self.assertEqual(res["auto_relogin_reason"], "two_factor_challenge")
+        self.assertEqual(res["submit_clicks"], 1)
+        # 1 pre-submit + strictly 1 post-submit check (zero extra polling!).
+        self.assertEqual(mock_inspect.call_count, 2)
+
+
 if __name__ == "__main__":
     unittest.main()

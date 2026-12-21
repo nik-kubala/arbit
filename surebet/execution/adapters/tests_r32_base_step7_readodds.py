@@ -1022,5 +1022,104 @@ class TestR32Step7AtomicVerification(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0, proc.stderr)
 
 
+class TestFortunaPayoutRecalcRetryR32d(unittest.TestCase):
+    def _run_fortuna(self, *, stake_eur: int, payouts: list[Optional[int]], active: bool = True):
+        from surebet.execution.adapters.fortuna import FortunaSKAdapter
+
+        driver = _FakeCdpDriver()
+        adapter = FortunaSKAdapter(driver, audit=_RecordingAudit())
+        remote_calls: list[str] = []
+
+        def remote(fn, _arg):
+            remote_calls.append(fn)
+            if "activeElement" in fn:
+                return active
+            if "blur" in fn:
+                return True
+            return None
+
+        pick_el = _FakeCdpElement(text="1.36", attrs={"data-id": "ufo:opt:1yr-0jc-000-00"}, remote_handler=remote)
+        leg_el = _FakeCdpElement(text="Home 1.36", remote_handler=remote)
+        stake_el = _FakeCdpElement(value=str(stake_eur), attrs={"data-test": "betslip-payin-input"}, remote_handler=remote)
+        sub_el = _FakeCdpElement(text="STAVIŤ", remote_handler=remote)
+        health = SessionHealthResult(
+            bookmaker="FortunaSK",
+            status=SessionHealthStatus.LOGGED_IN,
+            healthy=True,
+            logged_in=True,
+            balance_minor=10000,
+        )
+        p_idx = {"i": 0}
+
+        def next_payout():
+            idx = min(p_idx["i"], len(payouts) - 1)
+            p_idx["i"] += 1
+            return payouts[idx]
+
+        leg_info = {
+            "selection_id": "ufo:opt:1yr-0jc-000-00",
+            "market_text": "Víťaz zápasu",
+            "selection_text": "1",
+            "match_text": "A - B",
+            "live_odds": Decimal("1.36"),
+            "suspended": False,
+            "full_text": "A - B Víťaz zápasu: 1 1.36",
+        }
+        with (
+            patch.object(adapter, "_url_matches_requested", return_value=True),
+            patch.object(adapter, "check_session_health", return_value=health),
+            patch.object(adapter, "_is_betslip_clean_empty", return_value=(True, None)),
+            patch.object(adapter, "_find_selection_candidates", return_value=("button.odds-button", [pick_el])),
+            patch.object(adapter, "_pick_matches_request", return_value=True),
+            patch.object(adapter, "_read_candidate_odds", return_value=Decimal("1.36")),
+            patch.object(adapter, "_betslip_leg_elements", return_value=[leg_el]),
+            patch.object(adapter, "_read_betslip_leg_info", return_value=leg_info),
+            patch.object(adapter, "_leg_labels_match", return_value=True),
+            patch.object(adapter, "_scan_stake_cap_banner", return_value=StakeCapBanner.none()),
+            patch.object(adapter, "_locate_stake_input", return_value=('input[data-test="betslip-payin-input"]', stake_el, None)),
+            patch.object(adapter, "_stake_field_matches", return_value=True),
+            patch.object(adapter, "_prepare_click_target", return_value=((10.0, 20.0), None)),
+            patch.object(adapter, "_still_valid", return_value=True),
+            patch.object(adapter, "_same_leg", return_value=True),
+            patch.object(adapter, "_read_betslip_payout_cents", side_effect=next_payout),
+            patch.object(adapter, "_locate_submit_button", return_value=("button[data-test='betslip-submit']", sub_el, None)),
+            patch.object(adapter, "_final_slip_matches", return_value=True),
+            patch.object(adapter, "_capture_dom_html", return_value="<div></div>"),
+            patch.object(adapter, "_safe_screenshot", return_value=None),
+        ):
+            res = adapter.prepare_leg(
+                match_url="https://www.ifortuna.sk/stavkovanie/basketbal/cesko/a-b",
+                market="Víťaz zápasu",
+                selection="1",
+                stake_eur=stake_eur,
+                min_acceptable_odds=Decimal("1.01"),
+                selection_id="ufo:opt:1yr-0jc-000-00",
+                event_name="A - B",
+            )
+        return res, driver, remote_calls, p_idx["i"]
+
+    def test_stale_680_recovers_to_272_after_blur_and_poll(self) -> None:
+        res, drv, remote_calls, payout_reads = self._run_fortuna(stake_eur=2, payouts=[680, 680, 680, 272])
+        self.assertTrue(res.ready, res.reason)
+        self.assertTrue(any("blur" in fn for fn in remote_calls))
+        self.assertEqual(drv.waits_ms, [30, 30])
+        self.assertEqual(payout_reads, 4)
+
+    def test_matching_680_first_read_has_zero_overhead(self) -> None:
+        res, drv, remote_calls, payout_reads = self._run_fortuna(stake_eur=5, payouts=[680])
+        self.assertTrue(res.ready, res.reason)
+        self.assertFalse(any("blur" in fn or "activeElement" in fn for fn in remote_calls))
+        self.assertEqual(drv.waits_ms, [])
+        self.assertEqual(payout_reads, 1)
+
+    def test_persistently_wrong_payout_fails_closed(self) -> None:
+        res, drv, remote_calls, _ = self._run_fortuna(stake_eur=2, payouts=[999])
+        self.assertFalse(res.ready)
+        self.assertEqual(res.status, AdapterPrepareStatus.PAYOUT_MISMATCH)
+        self.assertIn("observed=999", res.reason)
+        self.assertTrue(any("blur" in fn for fn in remote_calls))
+        self.assertEqual(sum(drv.waits_ms), 450)
+
+
 if __name__ == "__main__":
     unittest.main()

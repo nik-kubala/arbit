@@ -1693,6 +1693,16 @@ def _expected_payout_bounds_cents(stake_cents: int, odds: Decimal) -> tuple[int,
     return (floored, rounded)
 
 
+def _payout_matches_expected(
+    payout_cents: Optional[int], stake_cents: int, floor_pay: int, round_pay: int
+) -> bool:
+    return (
+        payout_cents is not None
+        and payout_cents > stake_cents
+        and min(abs(payout_cents - floor_pay), abs(payout_cents - round_pay)) <= 2
+    )
+
+
 def _call_session_save_screenshot(
     save_fn: Callable[..., Any],
     *,
@@ -2927,6 +2937,19 @@ class BaseBrowserExecutionAdapter:
             els = self._driver.query_all(selector)
         vis = [el for el in els if el.is_visible()]
         return parse_eur_cents(vis[0].inner_text()) if len(vis) == 1 else None
+
+    def _retry_betslip_payout_recalc(
+        self,
+        *,
+        stake_el: BrowserElement,
+        stake_sel: Optional[str],
+        stake_cents: int,
+        floor_pay: int,
+        round_pay: int,
+        initial_payout: Optional[int],
+    ) -> Optional[int]:
+        del stake_el, stake_sel, stake_cents, floor_pay, round_pay
+        return initial_payout
 
     def _has_any_in_root_or_driver(
         self,
@@ -4315,6 +4338,16 @@ class BaseBrowserExecutionAdapter:
             )
 
         payout_cents = self._read_betslip_payout_cents()
+        floor_pay, round_pay = _expected_payout_bounds_cents(stake_cents, fresh_odds)
+        if not _payout_matches_expected(payout_cents, stake_cents, floor_pay, round_pay):
+            payout_cents = self._retry_betslip_payout_recalc(
+                stake_el=stake_el,
+                stake_sel=stake_sel,
+                stake_cents=stake_cents,
+                floor_pay=floor_pay,
+                round_pay=round_pay,
+                initial_payout=payout_cents,
+            )
         if payout_cents is None:
             return _fail(
                 AdapterPrepareStatus.PAYOUT_MISMATCH,
@@ -4326,8 +4359,7 @@ class BaseBrowserExecutionAdapter:
                 audit_seq=fill_seq,
                 leg_identity=identity,
             )
-        floor_pay, round_pay = _expected_payout_bounds_cents(stake_cents, fresh_odds)
-        if payout_cents <= stake_cents or min(abs(payout_cents - floor_pay), abs(payout_cents - round_pay)) > 2:
+        if not _payout_matches_expected(payout_cents, stake_cents, floor_pay, round_pay):
             return _fail(
                 AdapterPrepareStatus.PAYOUT_MISMATCH,
                 f"potential_payout_mismatch:observed={payout_cents},expected~={round_pay}",

@@ -257,6 +257,11 @@ URHH_TEXT_MARKERS: tuple[str, ...] = (
     "prestávka v hre",
     "prestavka v hre",
 )
+_POST_SUBMIT_TRANSIENT_REASONS: frozenset[str] = frozenset({
+    "ambiguous_header",
+    "probe_inconclusive",
+    "conflicting_session",
+})
 CAPTCHA_SELECTORS: tuple[str, ...] = (
     'iframe[src*="recaptcha"]',
     'iframe[src*="hcaptcha"]',
@@ -1174,12 +1179,23 @@ def run_autofill_relogin(
     while True:
         driver.wait_ms(300)
         post = inspect_session_dom(driver, bookmaker)
-        if post["needs_attention"]:
-            return _fail_closed(post["attention_reason"], attempted=True, submit_clicks=submit_clicks)
         if _origin(driver.url) != origin:
             return _fail_closed("unexpected_origin", attempted=True, submit_clicks=submit_clicks)
+        if post.get("gate_blocked"):
+            return _fail_closed(
+                post["attention_reason"] or post.get("gate_kind") or "access_gate",
+                attempted=True,
+                submit_clicks=submit_clicks,
+            )
         if _has_visible_login_error(driver):
             return _fail_closed("login_failed", attempted=True, submit_clicks=submit_clicks)
+        if post["needs_attention"]:
+            if (
+                post["attention_reason"] not in _POST_SUBMIT_TRANSIENT_REASONS
+                or time.monotonic() >= post_deadline
+            ):
+                return _fail_closed(post["attention_reason"], attempted=True, submit_clicks=submit_clicks)
+            continue
         if post["logged_in"]:
             # Brief settle so Chromium commits Set-Cookie / storage before SIGINT flush.
             driver.wait_ms(500)

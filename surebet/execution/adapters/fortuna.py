@@ -46,6 +46,7 @@ from .base import (
     _is_unsafe_control,
     _norm_ci,
     _norm_text,
+    _payout_matches_expected,
 )
 from .driver import ActiveCdpElement, BrowserDriverError, BrowserElement, PlaywrightElement
 
@@ -1197,6 +1198,39 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
             re.IGNORECASE,
         )
         return parse_eur_cents(match[1]) if match else None
+
+    def _retry_betslip_payout_recalc(
+        self,
+        *,
+        stake_el: BrowserElement,
+        stake_sel: Optional[str],
+        stake_cents: int,
+        floor_pay: int,
+        round_pay: int,
+        initial_payout: Optional[int],
+    ) -> Optional[int]:
+        # Live FortunaSK Vue betslip can leave Možná výhra stale on default 5 €
+        # until txt/payin input blurs and recalculates. Zero overhead when first read matches.
+        if not isinstance(stake_el, ActiveCdpElement) or not self._stake_field_matches(stake_el, stake_sel):
+            return initial_payout
+        try:
+            is_active = stake_el._call_on_remote("function(){return document.activeElement === this;}") is True
+            if is_active:
+                stake_el._call_on_remote("function(){this.blur(); return true;}")
+        except Exception:
+            pass
+        payout = self._read_betslip_payout_cents()
+        if _payout_matches_expected(payout, stake_cents, floor_pay, round_pay):
+            return payout
+        waited_ms = 0
+        while waited_ms < 450:
+            step_ms = min(30, 450 - waited_ms)
+            self._driver.wait_ms(step_ms)
+            waited_ms += step_ms
+            payout = self._read_betslip_payout_cents()
+            if _payout_matches_expected(payout, stake_cents, floor_pay, round_pay):
+                return payout
+        return payout
 
     def _read_candidate_odds(self, el: BrowserElement) -> Optional[Any]:
         # Prefer verified live span.odds-button__value-current first, then data-outcome JSON.
