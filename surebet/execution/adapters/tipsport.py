@@ -272,7 +272,7 @@ _ROUTE_MATCH = r"""async ({target, shell, selector, prefix, suffix}) => {
             if (rect.width && rect.height && el.innerText.trim()) finish('ready');
         };
         const observer = new MutationObserver(check);
-        const timer = setTimeout(() => finish('timeout'), 1300);
+        const timer = setTimeout(() => finish('timeout'), 5500);
         observer.observe(document, {subtree:true, childList:true, characterData:true, attributes:true});
         check();
     });
@@ -359,7 +359,7 @@ class TipsportDryRunAdapter(BaseBrowserExecutionAdapter):
         result = driver._send('Runtime.evaluate', {
             'expression': f'({_ROUTE_MATCH})({json.dumps(args)})',
             'returnByValue': True, 'awaitPromise': True, 'includeCommandLineAPI': True,
-        }, timeout=2.0)
+        }, timeout=6.5)
         driver._invalidate_doc_cache()
         verdict = result.get('result', {}).get('value')
         current = _main_document(driver, _SHELL if verdict == 'full' else url)

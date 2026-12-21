@@ -196,6 +196,17 @@ class TipsportWarmTests(OfflineCase):
                 self.assertFalse(leg.ready)
                 self.assertEqual(self.page.evaluate('[picks,submits]'), [0, 0])
 
+    def test_slow_initial_hydration_does_not_reload_or_pick_early(self):
+        adapter = self.shell(HEADER + EMPTY, after=f"""
+            for (const ms of [1390, 2170])
+                setTimeout(() => history.replaceState({{}}, '', location.href), ms);
+            setTimeout(() => document.body.innerHTML = {json.dumps(SPORT_HTML)}, 4550);
+        """)
+        leg = self.warm(adapter)
+        self.assertTrue(leg.ready, leg.reason)
+        self.assertEqual(self.page.evaluate('[routes,picks,submits]'), [1, 1, 0])
+        self.assertTrue(adapter.clear_prepared_leg(leg))
+
     def test_delayed_detail_uses_the_rendered_selection_not_shell_odds(self):
         menu = ('<div class="ClientMenu-styled__Avatar">Profil</div>'
                 '<a href="/moj-ucet/vlozit-peniaze">Vložiť</a>')
