@@ -8,7 +8,8 @@ from ..readers.selectors import SYNOTTIP_SELECTORS as R
 from .base import (ActiveSelectorMap, AnomalyCode, BaseBrowserExecutionAdapter, PilotLockError,
                    StornoResult, StornoStatus, _contains_exact_ticket_id, _is_unsafe_control, _norm_ci)
 from .driver import ActiveCdpPageDriver
-from .tipos import _FIBER_WALK_JS, _JS_UNSUPPORTED, _RATE, _TiposPreparation, _eval_page_js, _evaluate, _text
+from .tipos import (_FIBER_WALK_JS, _IS_VIS_JS, _JS_UNSUPPORTED, _RATE, _TiposPreparation,
+                    _UNIQUE_TEXT_JS, _eval_page_js, _evaluate, _text)
 
 _MATCH = re.compile(r'https://sport\.synottip\.sk/zapas/([0-9]+)cxx[0-9]+')
 SYNOTTIP_ACTIVE_SELECTORS = ActiveSelectorMap(
@@ -260,6 +261,24 @@ class SynottipDryRunAdapter(_TiposPreparation):
         }''', self._target[0]) is True
 
     def _read_betslip_payout_once(self):
+        # One fresh snapshot per poll, including after blur. Keep the summary scoped to this ticket.
+        snap = _eval_page_js(self.driver, '''sel => {
+            ''' + _IS_VIS_JS + _UNIQUE_TEXT_JS + '''
+            const roots = document.querySelectorAll('.ticket-main-wrapper');
+            if (roots.length !== 1) return null;
+            const root = roots[0];
+            let payouts = root.querySelectorAll(sel);
+            if (!payouts.length) payouts = document.querySelectorAll(sel);
+            const direct = Array.from(payouts).filter(isVis);
+            if (direct.length) return direct.length === 1 ? direct[0].innerText : null;
+            const rows = Array.from(root.querySelectorAll('.ticket-summary-item')).filter(el =>
+                isVis(el) && /^(eventuálna|možná)\\s+výhra$/i.test(uniqueText(el, '.label-text') || ''));
+            if (rows.length !== 1) return null;
+            return uniqueText(rows[0], '.fake-input .value') || uniqueText(rows[0], 'span.value')
+                || uniqueText(rows[0], '.value');
+        }''', ','.join(self._selectors.betslip_payout))
+        if snap is not _JS_UNSUPPORTED:
+            return parse_eur_cents(snap) if isinstance(snap, str) else None
         payout = BaseBrowserExecutionAdapter._read_betslip_payout_cents(self)
         if payout is not None:
             return payout

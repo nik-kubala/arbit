@@ -21,9 +21,10 @@ from ..storno import evaluate_storno_window
 from .base import (
     ActiveSelectorMap, AnomalyCode, BaseBrowserExecutionAdapter, SessionHealthResult,
     SessionHealthStatus, StornoResult, StornoStatus, _clean_ticket_id, _is_unsafe_control,
-    _norm_ci, _resolve_expected_refund_cents,
+    _MemoReadOnlyDriver, _TWO_FA_TEXT_MARKERS, _norm_ci, _resolve_expected_refund_cents,
 )
 from .driver import ActiveCdpElement, ActiveCdpPageDriver, BrowserDriverError, NavigationResponse, PlaywrightElement, PlaywrightPageDriver
+from .driver import ReadOnlyDriverPageView
 from .tipos import _IS_VIS_JS, _JS_UNSUPPORTED, _eval_page_js, _evaluate, _extract_strict_eur_cents
 
 _PORTAL = 'https://kurzy.monacobet.sk/kurzy'
@@ -460,10 +461,13 @@ _MONACOBET_FAMILY_LABELS: dict[str, frozenset[str]] = {
     ),
     'total_goals': _label_set('počet gólov v zápase', 'počet gólov', 'total', 'total goals'),
     'total_points': _label_set('počet bodov v zápase', 'počet bodov', 'total points'),
+    'basket_half': _label_set('1. polčas - počet bodov', 'počet bodov v 1. polčase', '1st half - total'),
     'total_sets': _label_set('počet setov v zápase', 'počet setov', 'total sets'),
     'total_games': _label_set('počet gemov v zápase', 'počet gemov', 'total games'),
     'total_ot': _label_set(
         'počet bodov v zápase (vr. predĺženia)', 'počet bodov vrátane predĺženia',
+        'počet bodov v zápase (vrátane predĺženia)', 'počet bodov v zápase vrátane predĺženia',
+        'celkový počet bodov s predĺžením', 'počet bodov s predĺžením',
         'total (incl. overtime)', 'total incl. overtime',
     ),
     'home_total': _label_set(
@@ -552,6 +556,7 @@ _MONACOBET_FAMILY_OUTCOME_KIND: dict[str, str] = {
     'double_chance': 'dc', 'h1_dc': 'dc', 'h2_dc': 'dc',
     'btts': 'btts', 'h1_btts': 'btts', 'h2_btts': 'btts',
     'total': 'ou', 'total_goals': 'ou', 'total_points': 'ou', 'total_sets': 'ou', 'total_games': 'ou',
+    'basket_half': 'ou',
     'total_ot': 'ou', 'home_total': 'ou', 'home_total_ot': 'ou', 'away_total': 'ou', 'away_total_ot': 'ou',
     'h1_total': 'ou', 'h1_home_total': 'ou', 'h1_away_total': 'ou',
     'h2_total': 'ou', 'h2_home_total': 'ou', 'h2_away_total': 'ou',
@@ -559,7 +564,7 @@ _MONACOBET_FAMILY_OUTCOME_KIND: dict[str, str] = {
 }
 
 _MONACOBET_LINE_FAMILIES = frozenset({
-    'total', 'total_goals', 'total_points', 'total_sets', 'total_games', 'total_ot',
+    'total', 'total_goals', 'total_points', 'total_sets', 'total_games', 'total_ot', 'basket_half',
     'home_total', 'home_total_ot', 'away_total', 'away_total_ot',
     'handicap', 'game_handicap', 'set_handicap', 'handicap_ot',
     'h1_total', 'h1_home_total', 'h1_away_total',
@@ -567,7 +572,7 @@ _MONACOBET_LINE_FAMILIES = frozenset({
 })
 
 _MONACOBET_TOTAL_FAMILIES = frozenset({
-    'total', 'total_goals', 'total_points', 'total_sets', 'total_games', 'total_ot',
+    'total', 'total_goals', 'total_points', 'total_sets', 'total_games', 'total_ot', 'basket_half',
     'home_total', 'home_total_ot', 'away_total', 'away_total_ot',
     'h1_total', 'h1_home_total', 'h1_away_total',
     'h2_total', 'h2_home_total', 'h2_away_total',
@@ -587,7 +592,7 @@ _MONACOBET_BETCODE_TO_FAMILY: dict[str, str] = {
     '604': 'handicap', '985': 'game_handicap', '987': 'set_handicap', '146': 'handicap_ot',
     '681': 'h1_1x2', '684': 'h1_1x2', '686': 'h1_1x2',
     '287': 'h2_1x2',
-    '260': 'h1_total', '263': 'h1_total',
+    '260': 'h1_total', '263': 'basket_half',
     '265': 'h1_home_total', '268': 'h1_home_total',
     '270': 'h1_away_total', '273': 'h1_away_total',
     '301': 'h2_total', '304': 'h2_home_total', '305': 'h2_away_total',
@@ -639,6 +644,7 @@ _MONACOBET_SELECTION_ID_TO_TOKEN: dict[str, str] = {
 
 _MONACOBET_GENERIC_TOTAL_SUB = frozenset({'total_goals', 'total_points', 'total_sets', 'total_games'})
 _MONACOBET_HANDICAP_SUB = frozenset({'game_handicap', 'set_handicap'})
+_POINTS_IDS = {'150': ('50444', '50445'), '263': ('50979', '50980')}
 _MONACOBET_CANONICAL_SUFFIX_RE = re.compile(
     r'^((?:away|home)_(?:pts_)?totals?|totals?|ou|ah|hcp|handicap)_([+-]?[0-9]+(?:[.,][0-9]+)?)$'
 )
@@ -734,7 +740,7 @@ def _resolve_market_text_family(market: str) -> tuple[str | None, Decimal | None
     if norm in ('ah', 'hcp', 'handicap'):
         return 'handicap', None
     for fam, labels in _MONACOBET_FAMILY_LABELS.items():
-        if fam == 'h2h_any':
+        if fam in ('h2h_any', 'basket_half'):
             continue
         if norm in labels:
             return fam, None
@@ -769,6 +775,22 @@ def _resolve_monaco_market_spec(market: str | None, market_id: str | None) -> _M
         return None
     bc_fam = _MONACOBET_BETCODE_TO_FAMILY.get(bc) if bc is not None else None
     mkt_fam, mkt_line = _resolve_market_text_family(market)
+    norm = _norm_monaco_label(market)
+    # Pilot prefers the native caption. Only its canonical fallback carries a line in the name.
+    if bc in _POINTS_IDS:
+        if sv_line is None or not re.fullmatch(r'[0-9]+:total=[0-9]+(?:\.[0-9]+)?', str(market_id)):
+            return None
+        points = re.fullmatch(r'(1h_)?pts_totals_([0-9]+(?:[.,][0-9]+)?)', norm)
+        if points:
+            if bool(points[1]) != (bc == '263') or _parse_strict_line(points[2]) != sv_line:
+                return None
+        elif norm not in _MONACOBET_FAMILY_LABELS[bc_fam]:
+            return None
+        mkt_fam = bc_fam
+    elif (norm in _MONACOBET_FAMILY_LABELS['total_ot'] or norm.startswith('1h_pts_totals_')
+          or (norm.startswith('pts_totals_') and bc_fam != 'total_points')
+          or (norm == 'total' and bc_fam is None)):
+        return None
     # A generic betCode fallback must not override a conflicting team, period or line.
     if mkt_fam in ('home_total_ot', 'away_total_ot') or bc_fam in ('home_total_ot', 'away_total_ot'):
         if (mkt_fam != bc_fam or sv_line is None
@@ -839,6 +861,21 @@ def _resolve_monaco_outcome(
     sid = str(selection_id or '').strip()
     sid_tok = _MONACOBET_SELECTION_ID_TO_TOKEN.get(sid)
     txt_tok = _selection_text_to_token(selection, spec.outcome_kind, home, away)
+    if spec.bet_code in _POINTS_IDS:
+        if sid not in _POINTS_IDS[spec.bet_code] or txt_tok != sid_tok:
+            return None
+        text = _norm_monaco_label(selection)
+        if re.search(r'\b(?:domac\w*|host\w*|home|away|stvrtin\w*|quarter|bez predlzenia|excluding overtime|regulation)\b', text):
+            return None
+        if spec.bet_code != '150' and re.search(r'\b(?:predlzen\w*|overtime|ot)\b', text):
+            return None
+        if spec.bet_code == '263':
+            text = re.sub(r'\b(?:1\.\s*polcas\w*|prv\w* polcas\w*|1st half)\b', '', text)
+        if re.search(r'\b(?:polcas\w*|half)\b', text):
+            return None
+        numbers = _MONACOBET_LINE_RE.findall(text)
+        if numbers and (len(numbers) != 1 or _parse_strict_line(numbers[0]) != spec.line):
+            return None
     if spec.family in ('home_total_ot', 'away_total_ot'):
         valid_ids = ('50466', '50467') if spec.family == 'home_total_ot' else ('50478', '50479')
         if sid not in valid_ids or txt_tok != sid_tok:
@@ -981,7 +1018,7 @@ _DETAIL_SCAN_JS = r'''(button, labels) => {
     });
     found = [i, rows];
   }
-  return found;
+  return found ?? false;
 }'''
 
 
@@ -991,13 +1028,15 @@ def _detail_scan(frame, spec, button=None):
         data = _eval_page_js(frame, 'labels => (' + _DETAIL_SCAN_JS + ')(null, labels)', labels)
     else:
         data = _evaluate(button, _DETAIL_SCAN_JS, labels)
-    if data is _JS_UNSUPPORTED or data is None:
+    if data is _JS_UNSUPPORTED or data is None or data is False:
         return data
     group_idx, rows = data
     matching = [(idx, bound) for idx, lines, bound in rows
                 if (not lines if spec.line is None else len(lines) == 1 and _parse_strict_line(lines[0]) == spec.line)]
-    if rows and (not matching or (spec.line is not None and len(matching) != 1)):
+    if spec.line is not None and len(matching) > 1:
         return None
+    if rows and not matching:
+        return False
     return group_idx, [idx for idx, bound in matching if bound]
 
 
@@ -1090,6 +1129,10 @@ def _is_dualsoft_origin_url(url: str) -> bool:
     return parsed.scheme == allowed.scheme and parsed.netloc == allowed.netloc
 
 
+def _gate_view(driver):
+    return ReadOnlyDriverPageView(_MemoReadOnlyDriver(driver))
+
+
 class _MonacoCdpCompositeDriver:
     """Keep navigation/screenshots on the portal; attach DOM queries to the single DualSoft OOPIF."""
 
@@ -1130,8 +1173,13 @@ class _MonacoCdpCompositeDriver:
         if self._top.url != _PORTAL:
             self.detach_oopif()
             return None
-        iframes = [el for el in self._top.query_all('iframe#dynamicIframe') if el.is_visible()]
-        if len(iframes) != 1:
+        single = _eval_page_js(self._top, '''() => {
+          ''' + _IS_VIS_JS + '''
+          return Array.from(document.querySelectorAll('iframe#dynamicIframe')).filter(isVis).length === 1;
+        }''')
+        if single is _JS_UNSUPPORTED:
+            single = sum(el.is_visible() for el in self._top.query_all('iframe#dynamicIframe')) == 1
+        if single is not True:
             self.detach_oopif()
             return None
         try:
@@ -1209,7 +1257,7 @@ class _MonacoCdpCompositeDriver:
 
     def readonly_page_view(self):
         frame = self.oopif()
-        return frame.readonly_page_view() if frame is not None else self._top.readonly_page_view()
+        return _gate_view(frame) if frame is not None else self._top.readonly_page_view()
 
 
 MONACOBET_BALANCE_SELECTORS = (
@@ -1224,6 +1272,7 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
     """Preparation-only CDP OOPIF adapter for MonacoBetSK DualSoft. Never submit or cancel."""
 
     BOOKMAKER = 'MonacoBetSK'
+    _payout_may_blur = True
 
     def __init__(self, driver, **kwargs):
         if not isinstance(driver, ActiveCdpPageDriver):
@@ -1327,11 +1376,29 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
         # Check presence/visibility/enabled only; NEVER read or emit balance/PII text.
         if not self._on_event():
             return False
+        visible = _eval_page_js(self._composite.top_driver, '''([toggle, icon]) => {
+          ''' + _IS_VIS_JS + '''
+          const t = document.querySelectorAll(toggle), i = document.querySelectorAll(icon);
+          return t.length === 1 && isVis(t[0]) && !t[0].hasAttribute('disabled')
+            && (t[0].getAttribute('aria-disabled') || '').trim().toLowerCase() !== 'true'
+            && i.length === 1 && isVis(i[0]);
+        }''', [_MONACOBET_PLAYER_TOGGLE, _MONACOBET_USER_ICON])
+        if visible is not _JS_UNSUPPORTED:
+            return visible is True
         toggles = self._composite.top_query_all(_MONACOBET_PLAYER_TOGGLE)
         if len(toggles) != 1 or not toggles[0].is_visible() or not toggles[0].is_enabled():
             return False
         icons = self._composite.top_query_all(_MONACOBET_USER_ICON)
         return len(icons) == 1 and icons[0].is_visible()
+
+    def _detect_2fa_challenge(self, body_low):
+        frame = self._composite.oopif()
+        if frame is None:
+            return 'unexpected_frame_chain'
+        clear = _eval_page_js(frame, 'sel => !document.querySelector(sel)', ','.join(self.selectors.two_fa_selectors))
+        if clear is not True:
+            return super()._detect_2fa_challenge(body_low)
+        return next((f'2fa_text:{m}' for m in _TWO_FA_TEXT_MARKERS if m in body_low), None)
 
     def check_session_health(self, **kwargs):
         raw_meta = kwargs.get('response_meta')
@@ -1351,7 +1418,7 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
         elif not self._on_event():
             reason = 'unexpected_portal_url'
         else:
-            top_view = self._composite.top_driver.readonly_page_view()
+            top_view = _gate_view(self._composite.top_driver)
             top_gate = detect_access_gate(top_view, self.bookmaker)
             if top_gate.blocked or top_gate.signals.has_login_input:
                 reason = top_gate.kind.value if top_gate.blocked else 'login_input'
@@ -1440,8 +1507,16 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
     def _read_logged_in_and_balance(self):
         # Poll briefly while top-frame player toggle and DualSoft OOPIF block wrapper hydrate after cold goto.
         for attempt in range(70):
-            if (self._top_account_visible() and self._composite.oopif() is not None
-                    and len([el for el in self.driver.query_all('ds-ticket .ticket-wrapper') if el.is_visible()]) == 1):
+            frame = self._composite.oopif() if self._top_account_visible() else None
+            ready = False
+            if frame is not None:
+                ready = _eval_page_js(frame, '''() => {
+                  ''' + _IS_VIS_JS + '''
+                  return Array.from(document.querySelectorAll('ds-ticket .ticket-wrapper')).filter(isVis).length === 1;
+                }''')
+                if ready is _JS_UNSUPPORTED:
+                    ready = sum(el.is_visible() for el in frame.query_all('ds-ticket .ticket-wrapper')) == 1
+            if ready is True:
                 balance_minor = None
                 for sel in MONACOBET_BALANCE_SELECTORS:
                     try:
@@ -1555,6 +1630,18 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
         norm_away = _norm_monaco_label(away)
         if not norm_home or not norm_away:
             return False
+        pair = _eval_page_js(drv, '''() => {
+          ''' + _IS_VIS_JS + '''
+          const visible = (root, sel) => Array.from(root.querySelectorAll(sel)).filter(isVis);
+          const headers = visible(document, 'ds-match-special-header');
+          if (headers.length !== 1) return null;
+          const h = visible(headers[0], '.match-special--header-teams-home, .match-special-header--teams.home, .home');
+          const a = visible(headers[0], '.match-special--header-teams-away, .match-special-header--teams.away, .away');
+          if (!h.length && !a.length) return null;
+          return h.length === 1 && a.length === 1 && h[0] !== a[0] ? [h[0].innerText, a[0].innerText] : [];
+        }''')
+        if pair is not _JS_UNSUPPORTED and pair is not None:
+            return list(map(_norm_monaco_label, pair)) == [norm_home, norm_away]
         raw_headers = drv.query_all('ds-match-special-header')
         vis_headers = [el for el in raw_headers if el.is_visible()]
         headers = vis_headers if vis_headers else [el for el in raw_headers if (el.inner_text() or '').strip()]
@@ -1629,8 +1716,19 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
         *,
         frame,
     ):
+        # The first hydrated group need not be ours. False = missing; None = ambiguous.
         scan = _detail_scan(frame, spec)
-        if scan is None:
+        remaining = 25
+        wait_for_group = spec.bet_code in _POINTS_IDS or spec.family == 'winner'
+        while scan is False and remaining and wait_for_group:
+            self._driver.wait_ms(60)
+            remaining -= 1
+            scan = _detail_scan(frame, spec)
+        if scan is None or scan is False:
+            return []
+        if remaining < 25 and (self._composite.oopif() is not frame
+                               or not _oopif_has_match_code(frame.url, self._event_id)
+                               or not self._detail_header_matches(home, away, frame=frame)):
             return []
         groups = frame.query_all('ds-match-special ds-bet-group')
         if scan is not _JS_UNSUPPORTED:
@@ -1675,17 +1773,20 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
             ):
                 return []
             header.click()
-            # Poll up to 1.5 s (25 * 60 ms) for .odds-row to appear inside this group; never click twice.
-            for attempt in range(26):
+        if not visible_rows:
+            # Already selected groups may still be mounting. Share the heading wait budget.
+            for attempt in range(remaining + 1):
+                if attempt:
+                    self._driver.wait_ms(60)
                 expanded = _detail_scan(frame, spec)
-                if (expanded is None or (expanded is _JS_UNSUPPORTED) != (scan is _JS_UNSUPPORTED)
+                if expanded is False and wait_for_group:
+                    continue
+                if (not expanded or (expanded is _JS_UNSUPPORTED) != (scan is _JS_UNSUPPORTED)
                         or (scan is not _JS_UNSUPPORTED and expanded[0] != scan[0])):
                     return []
                 visible_rows = bound_rows(expanded)
                 if visible_rows:
                     break
-                if attempt < 25:
-                    self._driver.wait_ms(60)
         if not visible_rows:
             return []
         if spec.line is not None:
@@ -1805,6 +1906,13 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
         return _MONACOBET_HIGHLIGHTS_BTN_SELECTOR, btns
 
     def _read_candidate_odds(self, el):
+        if isinstance(el, ActiveCdpElement):
+            price = _evaluate(el, '''e => {
+              ''' + _IS_VIS_JS + '''
+              const spans = Array.from(e.querySelectorAll('span.odd-btn--odd')).filter(isVis);
+              return e.isConnected && spans.length === 1 ? spans[0].innerText : null;
+            }''')
+            return parse_odds_decimal(price) if price else None
         spans = [sp for sp in el.query_all('span.odd-btn--odd') if sp.is_visible()]
         if len(spans) != 1:
             return None
@@ -1836,20 +1944,44 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
 
     def _read_betslip_leg_info(self, leg_el):
         info = super()._read_betslip_leg_info(leg_el)
-        if not self._target or not self._on_event() or self._composite.oopif() is None:
+        frame = self._composite.oopif()
+        if not self._target or frame is None:
             info['suspended'] = True
             return info
-        counts = [el for el in self.driver.query_all('span.ticket-header--matches-nmb') if el.is_visible()]
-        if len(counts) != 1 or (counts[0].inner_text() or '').strip() != '1':
-            info['suspended'] = True
-            return info
-        st = self._slip_teams(leg_el)
-        tip_els = [el for el in leg_el.query_all('.ticket-match-tip') if el.is_visible()]
-        if not st or len(tip_els) != 1:
-            info['suspended'] = True
-            return info
+        if isinstance(leg_el, ActiveCdpElement):
+            if leg_el._driver is not frame or (self._detail_spec and not _oopif_has_match_code(frame.url, self._event_id)):
+                info['suspended'] = True
+                return info
+            snap = _evaluate(leg_el, '''leg => {
+              ''' + _IS_VIS_JS + '''
+              const visible = (root, sel) => Array.from(root.querySelectorAll(sel)).filter(isVis);
+              const counts = visible(document, 'span.ticket-header--matches-nmb');
+              const legs = visible(document, 'ds-ticket-match .ticket-match--wrapper');
+              const teams = visible(leg, '.ticket-match-teams--team');
+              const away = teams.filter(t => t.classList.contains('away'));
+              const tips = visible(leg, '.ticket-match-tip');
+              if (!leg.isConnected || legs.length !== 1 || legs[0] !== leg ||
+                  counts.length !== 1 || counts[0].innerText.trim() !== '1' ||
+                  teams.length !== 2 || away.length !== 1 || tips.length !== 1 ||
+                  visible(leg, '.suspended, [data-suspended="true"], .tip-error, .error').length) return null;
+              return [teams.find(t => t !== away[0]).innerText, away[0].innerText, tips[0].innerText];
+            }''')
+            if not snap:
+                info['suspended'] = True
+                return info
+            st, tip_text = snap[:2], snap[2]
+        else:
+            counts = [el for el in frame.query_all('span.ticket-header--matches-nmb') if el.is_visible()]
+            st = self._slip_teams(leg_el)
+            tip_els = [el for el in leg_el.query_all('.ticket-match-tip') if el.is_visible()]
+            susp_els = leg_el.query_all('.suspended, [data-suspended="true"], .tip-error, .error')
+            if (len(counts) != 1 or (counts[0].inner_text() or '').strip() != '1'
+                    or not st or len(tip_els) != 1 or any(el.is_visible() for el in susp_els)):
+                info['suspended'] = True
+                return info
+            tip_text = tip_els[0].inner_text()
         row_home, row_away, market, selection, selection_id, expected_tip = self._target
-        market_label, tip_token, line_val, odd_val = _parse_monaco_tip_detail(tip_els[0].inner_text())
+        market_label, tip_token, line_val, odd_val = _parse_monaco_tip_detail(tip_text)
         info['live_odds'] = odd_val
         info['match_text'] = f'{st[0]} - {st[1]}'
         info['market_text'] = market_label or ''
@@ -1866,8 +1998,7 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
             or (mkt_norm in _MONACOBET_FAMILY_LABELS['1x2'] and target_mkt_norm in _MONACOBET_FAMILY_LABELS['1x2'])
         )
         line_ok = line_val == self._target_line
-        susp_els = leg_el.query_all('.suspended, [data-suspended="true"], .tip-error, .error')
-        if not teams_ok or not tip_ok or not mkt_ok or not line_ok or odd_val is None or any(el.is_visible() for el in susp_els):
+        if not teams_ok or not tip_ok or not mkt_ok or not line_ok or odd_val is None:
             info['suspended'] = True
             return info
         info['selection_id'] = selection_id
@@ -1911,6 +2042,16 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
         return selector, field, error
 
     def _read_betslip_payout_once(self):
+        frame = self._composite.oopif()
+        if frame is None:
+            return None
+        text = _eval_page_js(frame, '''() => {
+          ''' + _IS_VIS_JS + '''
+          const payouts = Array.from(document.querySelectorAll('.ticket-details-max-win')).filter(isVis);
+          return payouts.length === 1 ? payouts[0].innerText : null;
+        }''')
+        if text is not _JS_UNSUPPORTED:
+            return parse_eur_cents(text) if text else None
         payout = super()._read_betslip_payout_cents()
         if payout is not None:
             return payout
@@ -1975,8 +2116,9 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
         if target is None:
             return False
         target.click()
-        for _ in range(67):
-            self._driver.wait_ms(60)
+        for attempt in range(68):
+            if attempt:
+                self._driver.wait_ms(60)
             if self._is_betslip_clean_empty()[0]:
                 return True
         return False

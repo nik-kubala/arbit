@@ -41,6 +41,7 @@ from .base import (
     _is_unsafe_control,
     _norm_ci,
     _norm_text,
+    _pick_attributes,
 )
 from .driver import (
     ActiveCdpElement,
@@ -491,8 +492,8 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
     def _locate_stake_input(self) -> tuple[Optional[str], Optional[BrowserElement], Optional[str]]:
         sel, field, error = super()._locate_stake_input()
         if field is not None:
-            field_type = (field.get_attribute("type") or "text").lower()
-            if field_type not in ("text", "number", "tel") or field.get_attribute("readonly") is not None:
+            field_type, readonly = _pick_attributes(field, "type", "readonly")
+            if (field_type or "text").lower() not in ("text", "number", "tel") or readonly is not None:
                 return sel, None, "unsafe_stake_input"
         return sel, field, error
 
@@ -622,10 +623,10 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
                 key = getattr(box, "_node_id", None)
                 if key is not None and key in seen_nodes:
                     continue
-                if not box.is_visible():
-                    continue
-                ids = box.get_attribute("data-selection-id"), box.get_attribute("data-id")
+                ids = _pick_attributes(box, "data-selection-id", "data-id")
                 if any(value is not None and value != selection_id for value in ids):
+                    continue
+                if not box.is_visible():
                     continue
                 if _norm_ci(_first_element_text(box, self._selectors.selection_label_subselectors)) != target_sel:
                     continue
@@ -658,7 +659,7 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
             return (super()._pick_matches_request(
                         el, market=market, selection=selection, market_id=native[0],
                         selection_id=selection_id, event_name=event_name)
-                    and (box.get_attribute("data-selection-id"), box.get_attribute("data-id")) == ids
+                    and _pick_attributes(box, "data-selection-id", "data-id") == ids
                     and _norm_ci(_first_element_text(box, self._selectors.selection_label_subselectors))
                     == _norm_ci(selection))
         except BrowserDriverError:

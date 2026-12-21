@@ -208,6 +208,8 @@ class R33Tests(OfflineCase):
           <output id="win" data-test="betslip-potential-win">1.00 €</output>
           <button type="button" data-test="betslip-placement-button" onclick="submits++">Podať</button></template>'''
         for js in ('', "slip.firstElementChild.dataset.selectionId='other'",
+                   "document.querySelector('header').remove()",
+                   "document.body.insertAdjacentHTML('beforeend','<input type=password>')",
                    "slip.querySelector('.label').textContent='Beta: počet gólov v zápase : Menej ako 2.5'",
                    "slip.querySelector('span').textContent='2.20'", "this.value='4'", "win.textContent='9.99 €'"):
             with self.subTest(change=js):
@@ -220,6 +222,7 @@ class R33Tests(OfflineCase):
     def test_synottip_revalidates_after_mobx_blur(self):
         url = 'https://sport.synottip.sk/zapas/123'
         for js in ('', "ticket.selections[0].key='other'",
+                   "ticket.isLoggedUser=false",
                    "root.querySelector('.game-name span').innerText='Počet bodov 2. štvrtina 9.5'",
                    "root.querySelector('.tip-rate').innerText='2,20'", "root.querySelector('input').value='4'",
                    "root.querySelector('.value').textContent='99,99 €'"):

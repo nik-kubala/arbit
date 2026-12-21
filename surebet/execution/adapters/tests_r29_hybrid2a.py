@@ -764,6 +764,7 @@ function runWith(env, expr) {{
   global.location = env.location;
   global.document = {{
     getElementById: (id) => (env.byId && env.byId[id]) || null,
+    querySelector: (sel) => (env.sel && env.sel[sel]?.[0]) || null,
     querySelectorAll: (sel) => (env.sel && env.sel[sel]) || [],
   }};
   return eval(expr);

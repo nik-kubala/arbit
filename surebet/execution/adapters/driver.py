@@ -1641,6 +1641,11 @@ class ActiveCdpElement:
                 self._raise_intercepted("Hit-target revalidation after hover failed", result, cx, cy)
             if self._center_xy() != (cx, cy) or not self._command("arm"):
                 raise ElementClickInterceptedError("Click target changed", reason="target-changed", cx=cx, cy=cy)
+            # Hover and fence commands can receive late denials or SPA navigations.
+            guard = getattr(self._driver, "_input_guard", None)
+            if guard is not None and not guard():
+                self._command("cancel")
+                raise BrowserDriverError("Page changed or access denied before press")
             args = {"x": cx, "y": cy, "button": "left", "clickCount": 1}
             try:
                 try:
@@ -1732,6 +1737,7 @@ class ActiveCdpPageDriver:
 
     def _invalidate_doc_cache(self) -> None:
         self._document = object()
+        self._input_guard = None
         self._cached_root_id = None
 
     def _root_node_id(self) -> Optional[int]:

@@ -47,6 +47,8 @@ from .base import (
     _norm_ci,
     _norm_text,
     _payout_matches_expected,
+    _pick_attributes,
+    _ticket_visible,
 )
 from .driver import ActiveCdpElement, BrowserDriverError, BrowserElement, PlaywrightElement
 
@@ -1090,17 +1092,15 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
     @staticmethod
     def _native_pick_matches(el: BrowserElement, selection_id: Optional[str], market_id: Optional[str]) -> bool:
         # UFO identifiers are opaque. An option suffix is neither a market nor an event ID.
-        if not selection_id or el.get_attribute("data-id") != selection_id:
+        native, sid, oid, mid, pressed, raw = _pick_attributes(
+            el, "data-id", "data-selection-id", "data-outcome-id", "data-market-id", "aria-pressed", "data-outcome"
+        )
+        if not selection_id or native != selection_id or sid not in (None, selection_id) or oid not in (None, selection_id):
             return False
-        for key in ("data-selection-id", "data-outcome-id"):
-            if el.get_attribute(key) not in (None, selection_id):
-                return False
-        mid = el.get_attribute("data-market-id")
         if mid is not None and (not mid.strip() or (market_id and mid != market_id)):
             return False
-        if (el.get_attribute("aria-pressed") or "").strip().lower() == "true":
+        if (pressed or "").strip().lower() == "true":
             return False
-        raw = el.get_attribute("data-outcome")
         if raw is None:
             return True
         try:
@@ -1233,7 +1233,7 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
             root = self._betslip_root()
             if root is not None:
                 nodes = root.query_all(selector)
-        visible = [node for node in nodes if node.is_visible()]
+        visible = [node for node in nodes if _ticket_visible(node)]
         if len(visible) != 1:
             return None
 
@@ -1263,9 +1263,7 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
         if not isinstance(stake_el, ActiveCdpElement) or not self._stake_field_matches(stake_el, stake_sel):
             return initial_payout
         try:
-            is_active = stake_el._call_on_remote("function(){return document.activeElement === this;}") is True
-            if is_active:
-                stake_el._call_on_remote("function(){this.blur(); return true;}")
+            stake_el._call_on_remote("function(){if (document.activeElement === this) this.blur();}")
         except Exception:
             pass
         payout = self._read_betslip_payout_cents()

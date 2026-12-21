@@ -4,7 +4,9 @@ execution/storno.py: conditional online cancellation, at least 30 s if activated
 not a fixed deadline. Never infer activation from elapsed time or a receipt.
 Authenticated controls are provisional; only the guest offer/row has R18 evidence.
 """
+import json
 import math
+import os
 import re
 from decimal import Decimal
 
@@ -15,7 +17,7 @@ from ..readers.selectors import TIPSPORT_SELECTORS as R
 from .base import (ActiveSelectorMap, AdapterPrepareStatus, AnomalyCode, BaseBrowserExecutionAdapter,
                    PilotLockError, StornoResult, StornoStatus, _clean_ticket_id, _hit_proof_scope,
                    _is_unsafe_control)
-from .driver import ActiveCdpElement, ActiveCdpPageDriver, BrowserDriverError
+from .driver import ActiveCdpElement, ActiveCdpPageDriver, BrowserDriverError, NavigationResponse
 
 _MATCH = re.compile(r'https://www\.tipsport\.sk/kurzy/zapas/[\w-]+/([0-9]+)(?:/co-sa-tipuje)?/?')
 _PRICE = re.compile(r'[0-9]+\.[0-9]{2}')
@@ -242,6 +244,72 @@ def _extract_tipsport_balance_minor(driver) -> int | None:
     return None
 
 
+_SHELL = 'https://www.tipsport.sk/'
+_AVATAR = 'div[class*="ClientMenu-styled__Avatar"]'
+_DEPOSIT = 'a[href="/moj-ucet/vlozit-peniaze"]'
+
+
+# Only the application router changes the offer. An existing card, URL change or
+# another match's prices are not evidence that the requested detail was loaded.
+_ROUTE_MATCH = r"""async ({target, shell, selector, prefix, suffix}) => {
+    if (location.href !== shell || window !== top || document.readyState === 'loading') return 'blocked';
+    if (document.querySelector(selector) || typeof getEventListeners !== 'function'
+        || !getEventListeners(window).popstate?.length) return 'full';
+    history.pushState({}, '', target);
+    window.dispatchEvent(new PopStateEvent('popstate'));
+    return new Promise(resolve => {
+        const finish = result => { observer.disconnect(); clearTimeout(timer); resolve(result); };
+        const check = () => {
+            if (location.href !== target) return finish('blocked');
+            const matches = document.querySelectorAll(selector);
+            if (matches.length > 1) return finish('blocked');
+            const el = matches[0];
+            if (!el) return;
+            const key = el.getAttribute('data-atid') || '';
+            if (!key.startsWith(prefix) || !key.endsWith(suffix)) return;
+            if (!/^[0-9]+\.[0-9]{2}$/.test(key.slice(prefix.length, -suffix.length))) return;
+            const rect = el.getBoundingClientRect();
+            if (rect.width && rect.height && el.innerText.trim()) finish('ready');
+        };
+        const observer = new MutationObserver(check);
+        const timer = setTimeout(() => finish('timeout'), 1300);
+        observer.observe(document, {subtree:true, childList:true, characterData:true, attributes:true});
+        check();
+    });
+}"""
+
+
+def _main_document(driver, url):
+    frame = driver._send('Page.getFrameTree').get('frameTree', {}).get('frame', {})
+    if (frame.get('url') != url or frame.get('urlFragment') or frame.get('unreachableUrl')
+            or not frame.get('id') or not frame.get('loaderId')):
+        return None
+    return frame['id'], frame['loaderId']
+
+
+def _route_blocked(driver, frame_id=None, *, initial_target=None):
+    for event in driver._client.drain_events():
+        if event.get('sessionId') and event['sessionId'] != driver._session_id:
+            continue
+        if event.get('method') == 'Page.javascriptDialogOpening':
+            return 'javascript_dialog_blocking'
+        params = event.get('params') or {}
+        if (frame_id and event.get('method') == 'Page.navigatedWithinDocument'
+                and params.get('frameId') == frame_id):
+            # A → B → A retains loaderId. Only our initial pushState is expected.
+            if initial_target is None or params.get('url') != initial_target:
+                return 'tipsport_route_changed'
+            initial_target = None
+        if event.get('method') != 'Network.responseReceived' or params.get('type') not in ('Document', 'XHR', 'Fetch'):
+            continue
+        response = params.get('response') or {}
+        if response.get('status') in (401, 403, 407, 429):
+            return f"tipsport_route_http_{int(response['status'])}"
+        if any(k.lower() == 'cf-mitigated' for k in response.get('headers') or {}):
+            return 'tipsport_route_challenge'
+    return ''
+
+
 class TipsportDryRunAdapter(BaseBrowserExecutionAdapter):
     """Preparation-only CDP adapter for TipsportSK. Never dismiss overlays, submit, or cancel."""
 
@@ -254,8 +322,93 @@ class TipsportDryRunAdapter(BaseBrowserExecutionAdapter):
             raise TypeError('Expected managed CDP slot')
         super().__init__(driver, bookmaker=self.BOOKMAKER, selectors=TIPSPORT_ACTIVE_SELECTORS, **kwargs)
         self._event_id = self._pick = None
+        self._match_url = self._document_key = None
+        self._route_invalid = False
+        self._checking_shell = False
+
+    def _audit_market_selectors(self, market, market_id, selection_id):
+        if all(isinstance(i, str) and re.fullmatch(r'[0-9]+', i) for i in (selection_id, market_id)):
+            return (f'[data-id="{selection_id}"][data-event-id="{market_id}"]',)
+        return ()
+
+    def _capture_dom_html(self, selectors=()):
+        # ClientMenu is not always inside a header. Avoid capturing the entire document.
+        if selectors == (*self._selectors.logged_in_indicators, *self._selectors.logged_out_indicators, 'header'):
+            selectors = (*selectors, _AVATAR, _DEPOSIT)
+        return super()._capture_dom_html(selectors)
+
+    def _warm_navigation(self, url, market_id, selection_id):
+        driver = self.driver
+        shell = _main_document(driver, _SHELL)
+        if not shell:
+            return NavigationResponse(url, error_text='tipsport_shell_changed')
+        self._checking_shell = True
+        try:
+            health = self.check_session_health(record_audit=False)
+        finally:
+            self._checking_shell = False
+        if not health.healthy or self._overlay_visible() or 'chyba' in driver.title().lower():
+            return NavigationResponse(_SHELL, error_text='tipsport_shell_blocked:' + health.status.value)
+        if _main_document(driver, _SHELL) != shell:
+            return NavigationResponse(url, error_text='tipsport_shell_changed')
+        blocked = _route_blocked(driver)
+        if blocked:
+            return NavigationResponse(_SHELL, error_text=blocked)
+        args = dict(target=url, shell=_SHELL, selector=self._audit_market[0],
+                    prefix=f'content||ODD||{selection_id}||{market_id}||', suffix=f'||{self._event_id}')
+        result = driver._send('Runtime.evaluate', {
+            'expression': f'({_ROUTE_MATCH})({json.dumps(args)})',
+            'returnByValue': True, 'awaitPromise': True, 'includeCommandLineAPI': True,
+        }, timeout=2.0)
+        driver._invalidate_doc_cache()
+        verdict = result.get('result', {}).get('value')
+        current = _main_document(driver, _SHELL if verdict == 'full' else url)
+        blocked = _route_blocked(driver, shell[0], initial_target=url if verdict == 'ready' else None)
+        if blocked:
+            return NavigationResponse(url, error_text=blocked)
+        if verdict == 'full' and current == shell:
+            return None
+        if verdict != 'ready' or current != shell:
+            return NavigationResponse(url, error_text='tipsport_route_unverified')
+        self._document_key = shell
+        driver._input_guard = self._route_valid
+        # Same-document navigation has no new main-document HTTP status.
+        return NavigationResponse(url)
+
+    def _open_match(self, url, market_id, selection_id):
+        self._match_url = url
+        driver = self.driver
+        try:
+            if (self._audit_market and driver._client is not None
+                    and os.environ.get('PHASEB_WARM_SPA_SHELL', '1').strip() != '0'
+                    and driver.url == _SHELL):
+                enable = getattr(driver, 'ensure_network_enabled', None)
+                if enable and not enable():
+                    return NavigationResponse(url, error_text='cdp_transport_broken')
+                response = self._warm_navigation(url, market_id, selection_id)
+                if response is not None:
+                    return response
+            response = driver.goto(url)
+            if not response.error_text:
+                self._document_key = _main_document(driver, url)
+                if self._document_key:
+                    driver._input_guard = self._route_valid
+            return response
+        except (BrowserDriverError, TimeoutError):
+            return NavigationResponse(url, error_text='tipsport_navigation_failed')
+
+    def _route_valid(self):
+        if not self._route_invalid and self.driver._client is not None:
+            self._route_invalid = bool(_route_blocked(self.driver, self._document_key[0]))
+        return not self._route_invalid
 
     def _on_event(self):
+        if self._match_url is not None:
+            try:
+                return bool(self._document_key and _main_document(self.driver, self._match_url) == self._document_key
+                            and self._route_valid())
+            except (BrowserDriverError, TimeoutError):
+                return False
         current = self._event_pattern.fullmatch(self.driver.url)
         return bool(current and self._event_id is not None and current[1] == self._event_id)
 
@@ -263,17 +416,16 @@ class TipsportDryRunAdapter(BaseBrowserExecutionAdapter):
         return any(e.is_visible() for e in self.driver.query_all('#tp-cookie,#tp-promo'))
 
     def _read_logged_in_and_balance(self):
-        if not self._on_event():
+        if not self._checking_shell and not self._on_event():
             return False, None, None, None
         logged_in, cents, _txt, sel = super()._read_logged_in_and_balance()
         if logged_in:
             if cents is None:
                 cents = _extract_tipsport_balance_minor(self.driver)
             return True, cents, None, sel
-        avatars = [e for e in self.driver.query_all('div[class*="ClientMenu-styled__Avatar"]') if e.is_visible()]
-        deposits = [e for e in self.driver.query_all('a[href="/moj-ucet/vlozit-peniaze"]') if e.is_visible()]
-        if avatars and deposits:
-            return True, _extract_tipsport_balance_minor(self.driver), None, 'div[class*="ClientMenu-styled__Avatar"]'
+        if (any(e.is_visible() for e in self.driver.query_all(_AVATAR))
+                and any(e.is_visible() for e in self.driver.query_all(_DEPOSIT))):
+            return True, _extract_tipsport_balance_minor(self.driver), None, _AVATAR
         return False, None, None, None
 
     @_hit_proof_scope
@@ -365,6 +517,11 @@ class TipsportDryRunAdapter(BaseBrowserExecutionAdapter):
         kwargs['clear_betslip_if_non_empty'] = False
         kwargs.setdefault('allow_balance_below_stake', False)
         return super().prepare_leg(match_url, *args, **kwargs)
+
+    def _confirmed_empty(self):
+        if self._document_key and not self._on_event():
+            return False, 'tipsport_document_changed'
+        return super()._confirmed_empty()
 
     def _find_selection_candidates(self, *, market, selection, selection_id=None, market_id=None, event_name=None):
         self._pick = None

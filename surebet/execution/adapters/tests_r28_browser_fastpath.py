@@ -518,8 +518,9 @@ class TestR28AdapterSleepTightening(unittest.TestCase):
         ad = object.__new__(MonacoBetDryRunAdapter)
         ad._driver = drv
         ad._composite = MagicMock()
-        ad._composite.oopif.side_effect = [None, None, object()]
-        drv.query_all.return_value = [_StubEl(visible=True)]
+        frame = MagicMock()
+        frame.query_all.return_value = [_StubEl(visible=True)]
+        ad._composite.oopif.side_effect = [None, None, frame]
         with patch.object(ad, "_top_account_visible", return_value=True):
             ok, _bal, _cur, _sel = ad._read_logged_in_and_balance()
         self.assertTrue(ok)
@@ -577,7 +578,8 @@ class TestR28AdapterSleepTightening(unittest.TestCase):
             ad._composite.oopif.return_value = object()
             self.assertTrue(ad.clear_betslip())
         self.assertEqual(close_btn.clicks, 1)
-        self.assertEqual(waits, [60, 60])
+        # Immediate post-click read still nonempty; one delayed read confirms clear.
+        self.assertEqual(waits, [60])
 
 
 if __name__ == "__main__":

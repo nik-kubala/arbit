@@ -101,6 +101,7 @@ from ..readers.selectors import (
     TICKET_STAKE_SUBSELECTORS,
     TICKET_STATUS_SUBSELECTORS,
 )
+from ..readers import waf
 from ..readers.waf import detect_access_gate
 from ..state_machine import PHASE_B_LIVE_EXECUTION_ENV, ProviderOutcomeProof
 from ..storno import canonical_bookmaker, evaluate_storno_window, get_storno_rule
@@ -1332,6 +1333,23 @@ _CDP_STAKE_FIELD_SNAPSHOT_JS = (
     "}"
 )
 
+_CDP_TICKET_VISIBILITY = (
+    "const isVis=el=>{"
+    "if(!el||el.hasAttribute('hidden'))return false;"
+    "const cs=getComputedStyle(el);"
+    "if(cs.display==='none'||cs.visibility==='hidden'||cs.visibility==='collapse'||cs.opacity==='0')return false;"
+    "const r=el.getBoundingClientRect();"
+    "return Boolean(r&&r.width>0&&r.height>0);};"
+)
+
+
+def _ticket_visible(el: BrowserElement) -> bool:
+    # Avoid serializing hundreds of CSS properties on every slip re-read.
+    if type(el) is ActiveCdpElement:
+        return el._call_on_remote("function(){" + _CDP_TICKET_VISIBILITY + "return this.isConnected && isVis(this)}") is True
+    return el.is_visible()
+
+
 _CDP_BETSLIP_LEG_INFO_JS = (
     "function(arg){"
     "const safeQsa=(root,sel)=>{try{return Array.from(root.querySelectorAll(sel));}catch(e){return [];}};"
@@ -1344,12 +1362,7 @@ _CDP_BETSLIP_LEG_INFO_JS = (
     "const t=norm(txtOf(els[0]));"
     "if(t)return t;"
     "}return '';};"
-    "const isVis=el=>{"
-    "if(!el||el.hasAttribute('hidden'))return false;"
-    "const cs=getComputedStyle(el);"
-    "if(cs.display==='none'||cs.visibility==='hidden'||cs.visibility==='collapse'||cs.opacity==='0')return false;"
-    "const r=el.getBoundingClientRect();"
-    "return Boolean(r&&r.width>0&&r.height>0);};"
+    + _CDP_TICKET_VISIBILITY +
     "const attr=k=>(this.hasAttribute(k)?this.getAttribute(k):null);"
     "const raw_text=txtOf(this);"
     "let sel_id=attr('data-selection-id');"
@@ -1602,6 +1615,18 @@ class _MemoReadOnlyElement:
         return self._cache[key]
 
 
+# Probe each gate family only when the reader reaches it. A hit still goes
+# through the reader's original priority, presence and visibility checks.
+_GATE_GROUPS = {
+    group[0]: (group, ",".join(group))
+    for group in (
+        waf._CLOUDFLARE_DOM_SELECTORS, waf._CAPTCHA_DOM_SELECTORS,
+        waf._MAINTENANCE_DOM_SELECTORS, waf._GEO_BLOCK_DOM_SELECTORS,
+        waf._EXPLICIT_LOGIN_WALL_SELECTORS, waf._BLOCKING_LOGIN_MODAL_SELECTORS,
+    )
+}
+
+
 class _MemoReadOnlyDriver:
     """Single-call read-only cache wrapper around ActiveCdpPageDriver during check_session_health."""
 
@@ -1625,11 +1650,30 @@ class _MemoReadOnlyDriver:
     def query_all(self, selector: str) -> list[Any]:
         key = ("qsa", selector)
         if key not in self._cache:
+            if selector in _GATE_GROUPS and type(self._driver).query_all is ActiveCdpPageDriver.query_all:
+                group, joined = _GATE_GROUPS[selector]
+                result = self._driver._read_document("DOM.querySelector", selector=joined)
+                # A failed document read returns {}, not proof of absence.
+                if result.get("nodeId") == 0:
+                    for member in group:
+                        self._cache[("qsa", member)] = []
+                    return self._cache[key]
             self._cache[key] = [
                 _MemoReadOnlyElement(el, self._cache) if isinstance(el, ActiveCdpElement) else el
                 for el in self._driver.query_all(selector)
             ]
         return self._cache[key]
+
+
+def _pick_attributes(el: BrowserElement, *names: str) -> tuple[Optional[str], ...]:
+    """One fresh CDP read per identity check, never cached across actions."""
+    if type(el) is not ActiveCdpElement:
+        return tuple(el.get_attribute(name) for name in names)
+    raw = el._driver._send("DOM.getAttributes", {"nodeId": el._node_id}).get("attributes")
+    if not isinstance(raw, list) or len(raw) % 2:
+        raise BrowserDriverError("Incomplete pick attributes")
+    attrs = {raw[i].lower(): raw[i + 1] for i in range(0, len(raw), 2)}
+    return tuple(attrs.get(name) for name in names)
 
 
 _CONTROL_ATTRS = ("data-harness-trap", "data-unsafe-action", "type", "aria-label")
@@ -2036,6 +2080,9 @@ class BaseBrowserExecutionAdapter:
         except Exception:
             return None
 
+    def _open_match(self, url, market_id, selection_id) -> NavigationResponse:
+        return self._driver.goto(url)
+
     def _audit_market_selectors(self, market, market_id, selection_id):
         return ()
 
@@ -2043,7 +2090,17 @@ class BaseBrowserExecutionAdapter:
         def first(group):
             for sel in group:
                 try:
-                    html = self._driver.outer_html(sel)
+                    if sel and isinstance(self._driver, ActiveCdpPageDriver):
+                        # Audit needs the first match, not CDP handles for every odds cell.
+                        node = self._driver._read_document("DOM.querySelector", selector=sel).get("nodeId")
+                        if node == 0:
+                            continue
+                        if node:
+                            html = ActiveCdpElement(self._driver, node).outer_html()
+                        else:
+                            html = self._driver.outer_html(sel)
+                    else:
+                        html = self._driver.outer_html(sel)
                     if html:
                         return html
                 except Exception:
@@ -2534,10 +2591,12 @@ class BaseBrowserExecutionAdapter:
                     els = self._driver.query_all(sel)
                     if any(el.is_visible() for el in els):
                         return f"logged_out_selector:{sel}"
-        body_lines = {_norm_text(ln) for ln in body_raw.splitlines() if _norm_text(ln)}
-        for marker in self._selectors.guest_text_markers:
-            if marker in body_lines:
-                return f"guest_marker_text:{marker}"
+        markers = self._selectors.guest_text_markers
+        if markers:
+            body_lines = {_norm_text(ln) for ln in body_raw.splitlines()}
+            for marker in markers:
+                if marker and marker in body_lines:
+                    return f"guest_marker_text:{marker}"
         return None
 
     def _read_logged_in_and_balance(self) -> tuple[bool, Optional[int], Optional[str], Optional[str]]:
@@ -2785,7 +2844,8 @@ class BaseBrowserExecutionAdapter:
 
     def _betslip_root(self) -> Optional[BrowserElement]:
         if isinstance(self._driver, ActiveCdpPageDriver):
-            joined_els = _joined_css_query(self._driver, self._selectors.betslip_wrapper)
+            wrappers = self._selectors.betslip_wrapper
+            joined_els = self._driver.query_all(wrappers[0]) if len(wrappers) == 1 else _joined_css_query(self._driver, wrappers)
             if joined_els is not None:
                 if not joined_els:
                     return None
@@ -2801,11 +2861,11 @@ class BaseBrowserExecutionAdapter:
         root = self._betslip_root()
         if root is not None:
             for sel in self._selectors.betslip_leg:
-                els = [el for el in root.query_all(sel) if el.is_visible()]
+                els = [el for el in root.query_all(sel) if _ticket_visible(el)]
                 if els:
                     return els
         for sel in self._selectors.betslip_leg:
-            els = [el for el in self._driver.query_all(sel) if el.is_visible()]
+            els = [el for el in self._driver.query_all(sel) if _ticket_visible(el)]
             if els:
                 return els
         return []
@@ -2983,7 +3043,7 @@ class BaseBrowserExecutionAdapter:
         els = root.query_all(selector) if root is not None else self._driver.query_all(selector)
         if not els and root is not None:
             els = self._driver.query_all(selector)
-        vis = [el for el in els if el.is_visible()]
+        vis = [el for el in els if _ticket_visible(el)]
         return parse_eur_cents(vis[0].inner_text()) if len(vis) == 1 else None
 
     def _retry_betslip_payout_recalc(
@@ -3024,16 +3084,23 @@ class BaseBrowserExecutionAdapter:
             els = root.query_all(sel) if root is not None else self._driver.query_all(sel)
             if not els and root is not None:
                 els = self._driver.query_all(sel)
-            vis = [el for el in els if el.is_visible()]
+            vis = [el for el in els if _ticket_visible(el)]
             if not vis:
                 continue
             if len(vis) > 1:
                 return sel, None, f"stake_input_ambiguous:{len(vis)}"
             field_el = vis[0]
-            if _is_unsafe_control(field_el):
-                return sel, None, "stake_input_unsafe_control"
-            if not field_el.is_enabled():
-                return sel, None, "stake_input_disabled"
+            if type(field_el) is ActiveCdpElement:
+                attrs, text = _control_snapshot(field_el, ("disabled", "aria-disabled"))
+                if _unsafe_control_values(attrs, text):
+                    return sel, None, "stake_input_unsafe_control"
+                if attrs["disabled"] is not None or (attrs["aria-disabled"] or "").strip().lower() == "true":
+                    return sel, None, "stake_input_disabled"
+            else:
+                if _is_unsafe_control(field_el):
+                    return sel, None, "stake_input_unsafe_control"
+                if not field_el.is_enabled():
+                    return sel, None, "stake_input_disabled"
             return sel, field_el, None
         return None, None, "stake_input_not_found"
 
@@ -3297,7 +3364,8 @@ class BaseBrowserExecutionAdapter:
             return False
         bounds = _expected_payout_bounds_cents(stake_cents, odds)
         return (min(abs(payout - amount) for amount in bounds) <= 2
-                and self._still_valid(identity, odds, observed_odds=odds))
+                and self._still_valid(identity, odds, observed_odds=odds)
+                and (not self._payout_may_blur or self.check_session_health(record_audit=False).healthy))
 
     @staticmethod
     def _prepared_identity(prepared):
@@ -3555,7 +3623,7 @@ class BaseBrowserExecutionAdapter:
         self._audit_market = self._audit_market_selectors(market, market_id, selection_id)
         stage_timings["open_match_started_at"] = round(time.time(), 6)
         nav_t0 = time.monotonic()
-        nav_resp: NavigationResponse = self._driver.goto(safe_url)
+        nav_resp = self._open_match(safe_url, market_id, selection_id)
         stage_timings["open_match_done_ms"] = round(max(0.0, (time.monotonic() - nav_t0) * 1000.0), 2)
         after_nav_png = (
             None
