@@ -55,9 +55,14 @@ class TestAutoReloginContractsAndAll6(unittest.TestCase):
     def test_all6_relogin_happy_path_and_fail_closed_guards(self) -> None:
         self.assertIn("tipsport.sk | chyba", relogin.WAF_TEXT_MARKERS)
         self.assertEqual(set(relogin._LOGIN_FORM_SPECS.keys()), AUTO_RELOGIN_BOOKMAKERS_SET)
-        self.assertEqual(relogin._LOGIN_FORM_SPECS["TipsportSK"]["allowedMethods"], ["get", "post"])
-        for bm in ("FortunaSK", "NikeSK", "Tipos", "Synottip", "MonacoBetSK"):
+        for bm in ("FortunaSK", "NikeSK", "TipsportSK"):
+            self.assertEqual(relogin._LOGIN_FORM_SPECS[bm]["allowedMethods"], ["get", "post"])
+        for bm in ("Tipos", "Synottip", "MonacoBetSK"):
             self.assertEqual(relogin._LOGIN_FORM_SPECS[bm]["allowedMethods"], ["post"])
+        self.assertIn("login-dialog-sign-in", relogin._LOGIN_FORM_SPECS["FortunaSK"]["submitSel"])
+        self.assertTrue(relogin._LOGIN_FORM_SPECS["FortunaSK"]["allowImplicitSubmit"])
+        self.assertIn("el.matches(submitSel)", relogin._GUARDED_TARGET_JS)
+        self.assertIn("['post', 'get'].includes", relogin._LOGIN_FORM_JS)
 
         for bm in ("Tipos", "Synottip", "MonacoBetSK", "TipsportSK"):
             with self.subTest(bookmaker=bm):

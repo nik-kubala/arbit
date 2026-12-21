@@ -171,18 +171,18 @@ TIPSPORT_BALANCE_SELECTORS: tuple[str, ...] = (
 _LOGIN_FORM_SPECS: dict[str, dict[str, Any]] = {
     "FortunaSK": {
         "triggers": list(FORTUNA_LOGIN_TRIGGER_SELECTORS),
-        "allowedMethods": ["post"],
+        "allowedMethods": ["get", "post"],
         "userSel": None,
         "pwSel": None,
-        "userAutocomplete": ["username"],
-        "pwAutocomplete": ["current-password"],
-        "submitSel": 'button[data-atid*="login-submit" i],button[data-test*="login-submit" i]',
-        "allowImplicitSubmit": False,
+        "userAutocomplete": None,
+        "pwAutocomplete": None,
+        "submitSel": 'button[data-test*="login-submit" i],button#login-dialog-sign-in[data-test-id="login-dialog-sign-in-btn"]',
+        "allowImplicitSubmit": True,
         "submitLabels": ["prihlásiť", "prihlásiť sa", "log in", "login", "sign in"],
     },
     "NikeSK": {
         "triggers": list(NIKE_LOGIN_TRIGGER_SELECTORS),
-        "allowedMethods": ["post"],
+        "allowedMethods": ["get", "post"],
         "userSel": None,
         "pwSel": None,
         "userAutocomplete": ["username"],
@@ -360,7 +360,7 @@ _LOGIN_FORM_JS = """() => {
   const passwords = Array.from(document.querySelectorAll('input[type="password"]')).filter(visible);
   if (passwords.length !== 1) return null;
   const pw = passwords[0], form = pw.form;
-  if (!form || !form.contains(pw) || form.method !== 'post' ||
+  if (!form || !form.contains(pw) || !['post', 'get'].includes((form.method || '').toLowerCase()) ||
       new URL(form.action).origin !== location.origin ||
       (form.target && form.target !== '_self') || document.querySelector('base[target]') ||
       pw.autocomplete !== 'current-password') return null;
@@ -441,19 +441,18 @@ _GUARDED_TARGET_JS = """((cfg) => {
     const {form, user, pw} = fields;
     if (!user.value || !pw.value || !point(user) || !point(pw)) return null;
     if (form.querySelector('input[type="image"]')) return null;
+    const submitSel = (cfg.spec && cfg.spec.submitSel) || 'button[data-atid*="login-submit" i],button[data-test*="login-submit" i]';
     const allowImplicit = Boolean(cfg.spec && cfg.spec.allowImplicitSubmit);
     const buttons = Array.from(form.elements).filter(el => {
       if (el.type === 'image') return true;
-      if (el.type === 'submit') return true;
       if (allowImplicit && el.tagName === 'BUTTON') {
         const rawType = (el.getAttribute('type') || '').toLowerCase();
-        return rawType === '' || rawType === 'submit';
+        return (rawType === '' || rawType === 'submit') && el.matches(submitSel);
       }
-      return false;
+      return el.type === 'submit';
     });
     if (buttons.length !== 1) return null;
     const button = buttons[0];
-    const submitSel = (cfg.spec && cfg.spec.submitSel) || 'button[data-atid*="login-submit" i],button[data-test*="login-submit" i]';
     const rawBtnType = (button.getAttribute('type') || '').toLowerCase();
     const btnTagOk = button.matches('button[type="submit"]') || (allowImplicit && button.tagName === 'BUTTON' && rawBtnType === '');
     if (!form.contains(button) || !btnTagOk || !button.matches(submitSel) ||
@@ -555,7 +554,7 @@ def check_autofill_booleans(driver: Any, bookmaker: str = "NikeSK") -> AutofillS
 
     NEVER transmits or reads ``el.value`` into Python — only strict booleans cross CDP!
     """
-    if bookmaker in PILOT_BOOKMAKERS_SET:
+    if bookmaker == "NikeSK":
         expr = _BOOLEAN_AUTOFILL_CHECK_JS
     else:
         spec = _LOGIN_FORM_SPECS.get(bookmaker)

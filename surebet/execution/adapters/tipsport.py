@@ -15,7 +15,7 @@ from ..readers.selectors import TIPSPORT_SELECTORS as R
 from .base import (ActiveSelectorMap, AdapterPrepareStatus, AnomalyCode, BaseBrowserExecutionAdapter,
                    PilotLockError, StornoResult, StornoStatus, _clean_ticket_id, _hit_proof_scope,
                    _is_unsafe_control)
-from .driver import ActiveCdpPageDriver, BrowserDriverError
+from .driver import ActiveCdpElement, ActiveCdpPageDriver, BrowserDriverError
 
 _MATCH = re.compile(r'https://www\.tipsport\.sk/kurzy/zapas/[\w-]+/([0-9]+)(?:/co-sa-tipuje)?/?')
 _PRICE = re.compile(r'[0-9]+\.[0-9]{2}')
@@ -411,7 +411,7 @@ class TipsportDryRunAdapter(BaseBrowserExecutionAdapter):
             return selector, None, 'unsafe_stake_input'
         return selector, field, error
 
-    def _read_betslip_payout_cents(self):
+    def _read_payout_once(self):
         if not self._on_event():
             return None
         root = self._betslip_root()
@@ -428,6 +428,45 @@ class TipsportDryRunAdapter(BaseBrowserExecutionAdapter):
         if len(matches) != 1:
             return None
         return parse_eur_cents(f'{matches[0]} EUR')
+
+    def _read_betslip_payout_cents(self):
+        # Live TipsportSK React betslip recalculates Možná výhra after txtAmountPaid blur.
+        blurred = False
+        before_payout = None
+        stake_sel, stake_el, stake_err = self._locate_stake_input()
+        if (
+            stake_el is not None
+            and stake_err is None
+            and isinstance(stake_el, ActiveCdpElement)
+            and self._stake_field_matches(stake_el, stake_sel)
+        ):
+            try:
+                is_active = stake_el._call_on_remote('function(){return document.activeElement === this;}') is True
+            except Exception:
+                is_active = False
+            if is_active:
+                before_payout = self._read_payout_once()
+                try:
+                    stake_el._call_on_remote('function(){this.blur(); return true;}')
+                    blurred = True
+                except Exception:
+                    blurred = False
+        payout = self._read_payout_once()
+        if not blurred:
+            return payout
+        if payout is not None and (before_payout is None or payout != before_payout):
+            return payout
+        waited_ms = 0
+        while waited_ms < 450:
+            step_ms = min(30, 450 - waited_ms)
+            self._driver.wait_ms(step_ms)
+            waited_ms += step_ms
+            payout = self._read_payout_once()
+            if payout is not None and (before_payout is None or payout != before_payout):
+                return payout
+            if before_payout is not None and payout == before_payout and waited_ms >= 270:
+                return payout
+        return payout
 
     def _read_betslip_leg_info(self, leg_el):
         info = super()._read_betslip_leg_info(leg_el)

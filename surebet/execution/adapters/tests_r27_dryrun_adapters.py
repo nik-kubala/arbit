@@ -7,7 +7,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from surebet.execution.adapters.base import (
     AdapterPrepareStatus,
@@ -697,6 +697,42 @@ class TestTipsportDryRunAdapter(unittest.TestCase):
         state["empty"] = False
         remove_btn.click = lambda timeout_ms=None: setattr(remove_btn, "clicks", remove_btn.clicks + 1)
         self.assertFalse(ad.clear_betslip())
+
+    def test_r32c_tipsport_payout_blurs_focused_stake_input_and_waits(self) -> None:
+        from surebet.execution.adapters.driver import ActiveCdpElement
+        wrapper = _FakeEl("Možná výhra\n0,12\n €", attrs={"id": "js-ticketBuilder"})
+        drv = _FakeCdpDriver(self.URL, {"#js-ticketBuilder": [wrapper]})
+        ad = TipsportDryRunAdapter(drv)
+        ad._event_id = "123"
+        fake_stake = Mock(spec=ActiveCdpElement)
+        calls = []
+
+        def call_on_remote(js, *_a, **_kw):
+            calls.append(js)
+            if "activeElement" in js:
+                return True
+            if "blur()" in js:
+                # Simulate React updating Možná výhra after 2nd poll step (60 ms)
+                state["polls_before_update"] = 2
+                return True
+            return None
+
+        state = {"polls_before_update": -1, "reads": 0}
+        fake_stake._call_on_remote.side_effect = call_on_remote
+
+        def wait_ms(ms):
+            drv.waits.append(ms)
+            if state["polls_before_update"] > 0:
+                state["polls_before_update"] -= 1
+                if state["polls_before_update"] == 0:
+                    wrapper._text = "Možná výhra\n2,46\n €"
+
+        drv.wait_ms = wait_ms
+        ad._locate_stake_input = lambda: ('input[data-atid="txtAmountPaid"]', fake_stake, None)
+        ad._stake_field_matches = lambda _el, _sel: True
+        self.assertEqual(ad._read_betslip_payout_cents(), 246)
+        self.assertTrue(any("blur()" in c for c in calls))
+        self.assertEqual(sum(drv.waits), 60)
 
 
 class TestStakeDryRunAdapter(unittest.TestCase):
