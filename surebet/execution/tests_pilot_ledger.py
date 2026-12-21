@@ -648,8 +648,8 @@ class PilotLedgerBridgeTests(unittest.TestCase):
         # Unsupported bookmaker rejected
         with self.assertRaises(PilotLedgerError):
             self.bridge.resolve_account_id("Stake")
-        # Leg 1 must be FortunaSK
-        bad_leg1 = PilotLegFill(**{**fill1.__dict__, "bookmaker": "NikeSK", "audit_attempt_id": "att-bad-bk"})
+        # A first leg must have online cancellation.
+        bad_leg1 = PilotLegFill(**{**fill1.__dict__, "bookmaker": "Synottip", "audit_attempt_id": "att-bad-bk"})
         with self.assertRaises(PilotLedgerError):
             self.bridge.record_leg1_placed(bad_leg1)
         # Sensitive token in ticket_id rejected
@@ -801,11 +801,11 @@ class PilotLedgerBridgeTests(unittest.TestCase):
             ))
         self.assertEqual(ctx_tid.exception.code, "ticket_mismatch")
 
-        # P2-1a: record_submit_uncertain enforces LEG1->FortunaSK and LEG2->NikeSK
+        # Uncertain submits must obey the same first-leg restriction.
         with self.assertRaises(PilotLedgerError) as ctx_ph:
             self.bridge.record_submit_uncertain(PilotUncertainRecord(
                 audit_attempt_id="20261216-115501_badph",
-                bookmaker="NikeSK",
+                bookmaker="Synottip",
                 phase="LEG1",
                 stake_cents=700,
                 effective_us=t_cancel,

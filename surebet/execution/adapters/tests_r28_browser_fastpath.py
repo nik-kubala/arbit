@@ -525,8 +525,9 @@ class TestR28AdapterSleepTightening(unittest.TestCase):
 
         frame = Frame()
         ad._composite.health_reader._driver = frame
-        ad._composite.oopif.side_effect = [None, None, frame]
-        with patch.object(ad, "_top_account_visible", return_value=True):
+        ad._composite.bound_frame = None
+        ad._composite.read_frame.side_effect = [None, None, frame]
+        with patch.object(ad, "_top_account_snapshot", return_value=[]):
             ok, _bal, _cur, _sel = ad._read_logged_in_and_balance()
         self.assertTrue(ok)
         self.assertEqual(waits, [40, 40])

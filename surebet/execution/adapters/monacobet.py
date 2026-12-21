@@ -9,6 +9,7 @@ import json
 import re
 import unicodedata
 from collections.abc import Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from time import monotonic
@@ -1222,24 +1223,164 @@ def _current_url(driver):
     return (tree.get('frame') or {}).get('url') or ''
 
 
+class _MonacoFrame(ActiveCdpPageDriver):
+    """Reuse only node handles in this document. Never cache values, hit proofs or input."""
+
+    def __init__(self, portal, **kwargs):
+        self.portal = portal
+        self._nodes = {}
+        self._handles = set()
+        self._group = 'monaco-' + kwargs['session_id']
+        self._invalid = False
+        self._cursor = len(getattr(portal.top_driver._client, '_events', ()))
+        super().__init__(portal.top_driver._client, **kwargs)
+        self._pin_events()
+        self._input_guard = self._before_press
+
+    def _pin_events(self):
+        # drain_events/pump_events clear the same list in place. Length alone cannot
+        # distinguish a drain followed by a refill, even if the cursor was zero.
+        events = getattr(self._client, '_events', None)
+        if events is None:
+            return
+        if not events:
+            # Request real lifecycle events on our private session, never inject a marker.
+            self._send('Page.setLifecycleEventsEnabled', {'enabled': True})
+            self._send('Page.setLifecycleEventsEnabled', {'enabled': False})
+        self._anchor = events[0] if events else None
+
+    def release_nodes(self):
+        if self._nodes:
+            self._nodes.clear()
+            self._handles.clear()
+            with suppress(BrowserDriverError):
+                super()._send('Runtime.releaseObjectGroup', {'objectGroup': self._group})
+
+    def _invalidate_doc_cache(self):
+        self.release_nodes()
+        super()._invalidate_doc_cache()
+        self._input_guard = self._before_press
+
+    def goto(self, url, **kwargs):
+        if self.portal.bound_frame is not None or not self.current():
+            raise BrowserDriverError('Stale MonacoBet frame')
+        # The shared navigation consumes the old event queue and verifies the new response.
+        response = super().goto(url, **kwargs)
+        self._cursor = 0
+        if response.error_text or (response.status is not None and response.status >= 400):
+            self._invalid = True
+        else:
+            self._pin_events()
+        return response
+
+    def current(self):
+        # Observe the client's pending events, never drain events belonging to the broker.
+        events = getattr(self._client, '_events', ())
+        if (self._invalid or self._cursor > len(events) or getattr(self._client, 'is_broken', False)
+                or (hasattr(self, '_anchor') and (not events or events[0] is not self._anchor))):
+            self._invalid = True
+            return False
+        while self._cursor < len(events):
+            event = events[self._cursor]
+            self._cursor += 1
+            method, sid = event.get('method'), event.get('sessionId')
+            params = event.get('params') or {}
+            sessions = (self._session_id, self.portal.top_driver._session_id)
+            if method == 'Target.detachedFromTarget' and params.get('sessionId') in sessions:
+                self._invalid = True
+            elif sid in sessions:
+                if method in ('Inspector.detached', 'Inspector.targetCrashed', 'DOM.documentUpdated'):
+                    self._invalid = True
+                elif method == 'Page.frameNavigated':
+                    frame = params.get('frame') or {}
+                    self._invalid = not frame.get('parentId') or frame.get('id') == self.portal._oopif_target_id
+                elif method in ('Page.frameDetached', 'Page.navigatedWithinDocument', 'Page.frameStartedLoading'):
+                    self._invalid = (params.get('frameId') == self.portal._oopif_target_id
+                                     or method != 'Page.frameDetached')
+                elif method == 'Network.responseReceived':
+                    status = (params.get('response') or {}).get('status')
+                    self._invalid = status in (401, 403, 407, 429) or (
+                        params.get('type') == 'Document' and isinstance(status, int) and status >= 400)
+            if self._invalid:
+                return False
+        return True
+
+    def bound_url(self):
+        # The Page/DOM domains are enabled for both sessions. Only use the target URL
+        # between proofs on clients retaining the events since the most recent proof.
+        if self.portal.bound_frame is self and hasattr(self._client, '_events'):
+            return self.portal._oopif_target_url if self.current() else ''
+        return _current_url(self)
+
+    def _before_press(self):
+        # Don't detach here: the armed fence still needs cancel/stop on a veto.
+        if (not self.current() or self.portal._oopif_driver is not self
+                or not self.portal._owner_current(require_url=True)
+                or _current_url(self) != self.portal._oopif_target_url):
+            return False
+        node = self.portal.top_driver._send('DOM.describeNode', {'nodeId': self.portal._owner._node_id, 'depth': 0})
+        return node.get('node', {}).get('frameId') == self.portal._oopif_target_id and self.current()
+
+    def _send(self, method, params=None, *, timeout=None):
+        if method.startswith('Input.') and params.get('type') not in ('mouseReleased', 'keyUp'):
+            if not self.current() or (method == 'Input.insertText' and not self._before_press()):
+                raise BrowserDriverError('MonacoBet frame or access changed')
+        # ActiveCdpElement normally resolves/releases the same node for each individual read.
+        # Group only plain DOM handles; the fence's closure still has its own check/stop/release.
+        if method == 'DOM.resolveNode' and params.keys() == {'nodeId'} and self.portal.preparing:
+            node_id = params['nodeId']
+            if node_id not in self._nodes:
+                result = super()._send(method, {**params, 'objectGroup': self._group}, timeout=timeout)
+                handle = (result.get('object') or {}).get('objectId')
+                if not handle:
+                    raise BrowserDriverError('No MonacoBet node handle')
+                self._handles.add(handle)
+                self._nodes[node_id] = result
+            return self._nodes[node_id]
+        if method == 'Runtime.releaseObject' and params['objectId'] in self._handles:
+            return {}
+        return super()._send(method, params, timeout=timeout)
+
+
+_TWO_FA = ','.join(MONACOBET_DRY_RUN_SELECTORS.two_fa_selectors)
+
+
+@dataclass(frozen=True, repr=False)
+class _GateBody:
+    text: str
+
+    def inner_text(self):
+        return self.text
+
+    def text_content(self):
+        return self.text
+
+
 def _gate_reader(driver, url=None):
     reader = _MemoReadOnlyDriver(driver, initial_url=url)
     status = 0
     # Negative proof only, scoped to this gate. Hits use the original reader's ordering/visibility.
     if type(driver).query_all is ActiveCdpPageDriver.query_all:
-        if driver._read_document('DOM.querySelector', selector=_GATE_UNION).get('nodeId') == 0:
+        title, text, status, clear, no_otp, no_guest, ticket = _eval_page_js(driver, '''([gate, otp, guest]) => {
+          ''' + _IS_VIS_JS + '''
+          const title = document.querySelector('title'), body = document.querySelector('body');
+          return [title?.innerText ?? title?.textContent ?? '', body?.innerText,
+                  performance.getEntriesByType('navigation')[0]?.responseStatus || 0,
+                  !document.querySelector(gate), !document.querySelector(otp), !document.querySelector(guest),
+                  Array.from(document.querySelectorAll('ds-ticket .ticket-wrapper')).filter(isVis).length === 1];
+        }''', [_GATE_UNION, _TWO_FA, _MONACOBET_LOGIN_TOGGLE])
+        reader._cache['ticket_ready'] = ticket
+        if clear is True:
             for sel in _GATE_PROBES:
                 reader._cache['qsa', sel] = []
-        # The gate and 2FA scan consume the same body. Preserve the reader's empty-text fallback.
-        bodies = reader.query_all('body')
-        title, text, status = _eval_page_js(driver, '''() => {
-          const title = document.querySelector('title'), body = document.querySelector('body');
-          return [title?.innerText ?? title?.textContent ?? '', body?.innerText ?? body?.textContent,
-                  performance.getEntriesByType('navigation')[0]?.responseStatus || 0];
-        }''')
+        if no_otp is True:
+            reader._cache['qsa', _TWO_FA] = []
+        if no_guest is True:
+            reader._cache['qsa', _MONACOBET_LOGIN_TOGGLE] = []
         reader._title = title
-        if len(bodies) == 1 and isinstance(text, str):
-            reader._cache['txt', bodies[0]._nid] = text
+        # Empty innerText still needs the ordinary textContent fallback in the WAF reader.
+        if text:
+            reader._cache['qsa', 'body'] = [_GateBody(text)]
     return reader, status
 
 
@@ -1253,6 +1394,8 @@ class _MonacoCdpCompositeDriver:
         self._oopif_session_id: str | None = None
         self._oopif_driver: ActiveCdpPageDriver | None = None
         self._owner = None
+        self._owner_handle = None
+        self.preparing = False
         self.health_reader = None
         self.bound_frame = None
 
@@ -1262,6 +1405,12 @@ class _MonacoCdpCompositeDriver:
 
     @property
     def url(self) -> str:
+        frame = self._oopif_driver
+        if isinstance(frame, _MonacoFrame) and hasattr(self._top._client, '_events'):
+            if not frame.current() or self._owner._document is not self._top._document:
+                return ''
+            # Top URL is proved on every health check and again at the actual press.
+            return _PORTAL
         return _current_url(self._top)
 
     def title(self) -> str:
@@ -1272,6 +1421,13 @@ class _MonacoCdpCompositeDriver:
 
     def detach_oopif(self) -> None:
         sid = self._oopif_session_id
+        if isinstance(self._oopif_driver, _MonacoFrame):
+            self._oopif_driver._invalid = True
+            self._oopif_driver._invalidate_doc_cache()
+        if self._owner_handle:
+            with suppress(BrowserDriverError):
+                self._top._send('Runtime.releaseObject', {'objectId': self._owner_handle})
+            self._owner_handle = None
         self._oopif_target_id = None
         self._oopif_target_url = None
         self._oopif_session_id = None
@@ -1283,20 +1439,51 @@ class _MonacoCdpCompositeDriver:
             except Exception:
                 pass
 
+    def read_frame(self):
+        """Passive reads between proofs may use the pinned session, never select another target."""
+        if isinstance(self.bound_frame, _MonacoFrame):
+            frame = self.bound_frame
+            return frame if frame is self._oopif_driver and frame.current() else None
+        return self.oopif()
+
+    def _owner_current(self, *, require_url=False):
+        if not self._oopif_driver.current() or self._owner._document is not self._top._document:
+            return False
+        reply = self._top._send('Runtime.callFunctionOn', {
+            'objectId': self._owner_handle, 'returnByValue': True,
+            'arguments': [{'value': _PORTAL}],
+            'functionDeclaration': '''function(portal) {
+              ''' + _IS_VIS_JS + '''
+              const owners = document.querySelectorAll('iframe#dynamicIframe');
+              if (!this.isConnected || owners.length !== 1 || owners[0] !== this || !isVis(this)) return false;
+              return location.href === portal ? true : null;
+            }''',
+        })
+        result = reply.get('result') or {}
+        if result.get('value') is True:
+            return True
+        if result.get('subtype') != 'null':
+            return False
+        return (_current_url(self._top) if require_url else self.url) == _PORTAL
+
     def oopif(self) -> ActiveCdpPageDriver | None:
-        if self.url != _PORTAL:
-            self.detach_oopif()
-            return None
-        single = _eval_page_js(self._top, '''() => {
-          ''' + _IS_VIS_JS + '''
-          return Array.from(document.querySelectorAll('iframe#dynamicIframe')).filter(isVis).length === 1;
-        }''')
-        if single is _JS_UNSUPPORTED:
-            single = sum(el.is_visible() for el in self._top.query_all('iframe#dynamicIframe')) == 1
-        if single is not True:
-            self.detach_oopif()
-            return None
         try:
+            if self._owner_handle:
+                single = self._owner_current()
+            elif self.bound_frame is not None and not self._oopif_driver:
+                return None
+            elif self.url != _PORTAL:
+                single = False
+            else:
+                single = _eval_page_js(self._top, '''() => {
+                  ''' + _IS_VIS_JS + '''
+                  return Array.from(document.querySelectorAll('iframe#dynamicIframe')).filter(isVis).length === 1;
+                }''')
+                if single is _JS_UNSUPPORTED:
+                    single = sum(el.is_visible() for el in self._top.query_all('iframe#dynamicIframe')) == 1
+            if single is not True:
+                self.detach_oopif()
+                return None
             infos = self._top._client.send('Target.getTargets').get('targetInfos') or ()
         except BrowserDriverError:
             self.detach_oopif()
@@ -1317,6 +1504,14 @@ class _MonacoCdpCompositeDriver:
                                              or target_id != self._oopif_target_id):
             self.detach_oopif()
             return None
+        if self._owner_handle:
+            frame = self._oopif_driver
+            if (not frame.current() or target_id != self._oopif_target_id
+                    or (self.bound_frame is not None and target_url != self._oopif_target_url)):
+                self.detach_oopif()
+                return None
+            self._oopif_target_url = target_url
+            return frame
         # The target list is browser-wide. A still-open iframe can lose its role to a different node.
         owner = None
         if type(self._top).url is _NATIVE_URL:
@@ -1325,9 +1520,6 @@ class _MonacoCdpCompositeDriver:
                 self.detach_oopif()
                 return None
             owner = owners[0]
-            if self._owner and (self._owner._document is not owner._document or self._owner._node_id != owner._node_id):
-                self.detach_oopif()
-                return None
         if self._oopif_target_id == target_id and self._oopif_driver is not None:
             if target_url != self._oopif_target_url:
                 self._oopif_target_url = target_url
@@ -1348,16 +1540,18 @@ class _MonacoCdpCompositeDriver:
             if not isinstance(session_id, str) or not session_id:
                 return None
             try:
-                oopif_driver = ActiveCdpPageDriver(
-                    self._top._client,
-                    session_id=session_id,
-                    url=target_url,
-                )
+                if owner is not None:
+                    handle = self._top._send('DOM.resolveNode', {'nodeId': owner._node_id})
+                    self._owner_handle = handle['object']['objectId']
+                    oopif_driver = _MonacoFrame(self, session_id=session_id, url=target_url)
+                else:
+                    oopif_driver = ActiveCdpPageDriver(self._top._client, session_id=session_id, url=target_url)
             except Exception:
                 try:
                     self._top._client.send('Target.detachFromTarget', {'sessionId': session_id})
                 except Exception:
                     pass
+                self.detach_oopif()
                 return None
         except BrowserDriverError:
             return None
@@ -1395,11 +1589,13 @@ class _MonacoCdpCompositeDriver:
     def query_all(self, selector: str):
         if self.health_reader is not None:
             return self.health_reader.query_all(selector)
-        frame = self.oopif()
+        frame = self.read_frame()
         return frame.query_all(selector) if frame is not None else []
 
     def outer_html(self, selector: str | None = None) -> str:
-        frame = self.oopif()
+        frame = self.read_frame()
+        if frame is None and self.bound_frame is not None:
+            return ''
         return frame.outer_html(selector) if frame is not None else self._top.outer_html(selector)
 
     def screenshot(self, *, full_page: bool = False) -> bytes:
@@ -1537,19 +1733,24 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
     def _on_event(self) -> bool:
         return self._composite.url == _PORTAL
 
-    def _top_account_visible(self) -> bool:
-        # Check presence/visibility/enabled only; NEVER read or emit balance/PII text.
+    def _top_account_snapshot(self, selectors=()):
+        # Only the login check requests amount candidates. Other probes read no account text.
         if not self._on_event():
-            return False
-        visible = _eval_page_js(self._composite.top_driver, '''([toggle, icon]) => {
+            return None
+        return _eval_page_js(self._composite.top_driver, '''([toggle, icon, sels]) => {
           ''' + _IS_VIS_JS + '''
           const t = document.querySelectorAll(toggle), i = document.querySelectorAll(icon);
-          return t.length === 1 && isVis(t[0]) && !t[0].hasAttribute('disabled')
-            && (t[0].getAttribute('aria-disabled') || '').trim().toLowerCase() !== 'true'
-            && i.length === 1 && isVis(i[0]);
-        }''', [_MONACOBET_PLAYER_TOGGLE, _MONACOBET_USER_ICON])
-        if visible is not _JS_UNSUPPORTED:
-            return visible is True
+          if (t.length !== 1 || !isVis(t[0]) || t[0].hasAttribute('disabled')
+            || (t[0].getAttribute('aria-disabled') || '').trim().toLowerCase() === 'true'
+            || i.length !== 1 || !isVis(i[0])) return null;
+          return sels.flatMap(sel => Array.from(document.querySelectorAll(sel)).slice(0,4)
+            .filter(isVis).map(e => e.innerText).filter(t => /€|EUR/i.test(t)));
+        }''', [_MONACOBET_PLAYER_TOGGLE, _MONACOBET_USER_ICON, selectors])
+
+    def _top_account_visible(self) -> bool:
+        snapshot = self._top_account_snapshot()
+        if snapshot is not _JS_UNSUPPORTED:
+            return isinstance(snapshot, list)
         toggles = self._composite.top_query_all(_MONACOBET_PLAYER_TOGGLE)
         if len(toggles) != 1 or not toggles[0].is_visible() or not toggles[0].is_enabled():
             return False
@@ -1561,8 +1762,7 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
         frame = reader._driver if reader is not None else self._composite.oopif()
         if frame is None:
             return 'unexpected_frame_chain'
-        clear = _eval_page_js(frame, 'sel => !document.querySelector(sel)', ','.join(self.selectors.two_fa_selectors))
-        if clear is not True:
+        if reader is None or reader._cache.get(('qsa', _TWO_FA)) != []:
             return super()._detect_2fa_challenge(body_low)
         return next((f'2fa_text:{m}' for m in _TWO_FA_TEXT_MARKERS if m in body_low), None)
 
@@ -1581,7 +1781,7 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
         elif isinstance(status, int) and not isinstance(status, bool) and 500 <= status <= 599:
             reason = f'http_{status}'
             suppress_audit_io = True
-        elif not self._on_event():
+        elif _current_url(self._composite.top_driver) != _PORTAL:
             reason = 'unexpected_portal_url'
         else:
             top_reader, top_status = _gate_reader(self._composite.top_driver, _PORTAL)
@@ -1591,11 +1791,11 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
             top_gate = detect_access_gate(ReadOnlyDriverPageView(top_reader), self.bookmaker)
             if top_gate.blocked or top_gate.signals.has_login_input:
                 reason = top_gate.kind.value if top_gate.blocked else 'login_input'
-            elif any(el.is_visible() for el in self._composite.top_query_all(','.join(self.selectors.two_fa_selectors))):
+            elif any(el.is_visible() for el in top_reader.query_all(_TWO_FA)):
                 reason = 'two_factor_challenge'
             elif isinstance(status, int) and status >= 400:
                 return super().check_session_health(**kwargs)
-            elif any(el.is_visible() for el in self._composite.top_query_all(_MONACOBET_LOGIN_TOGGLE)):
+            elif any(el.is_visible() for el in top_reader.query_all(_MONACOBET_LOGIN_TOGGLE)):
                 if self._top_account_visible():
                     reason = 'conflicting_session'
                 else:
@@ -1643,7 +1843,8 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
                     reason = 'unexpected_frame_chain'
                 else:
                     # One gate, one body. Never carry this cache over a wait, click or another check.
-                    reader, frame_status = _gate_reader(frame, _current_url(frame))
+                    verified_url = self._composite._oopif_target_url if isinstance(frame, _MonacoFrame) else _current_url(frame)
+                    reader, frame_status = _gate_reader(frame, verified_url)
                     if frame_status >= 400:
                         kwargs['response_meta'] = {**meta, 'status': frame_status}
                     self._composite.health_reader = reader
@@ -1687,23 +1888,26 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
     def _read_logged_in_and_balance(self):
         # Poll briefly while top-frame player toggle and DualSoft OOPIF block wrapper hydrate after cold goto.
         for attempt in range(70):
-            frame = self._composite.oopif() if self._top_account_visible() else None
+            amounts = self._top_account_snapshot(MONACOBET_BALANCE_SELECTORS)
+            visible = self._top_account_visible() if amounts is _JS_UNSUPPORTED else isinstance(amounts, list)
+            frame = self._composite.read_frame() if visible else None
+            if frame is None and self._composite.bound_frame is not None:
+                return False, None, None, None
             ready = False
             if frame is not None:
-                ready = _eval_page_js(frame, '''() => {
-                  ''' + _IS_VIS_JS + '''
-                  return Array.from(document.querySelectorAll('ds-ticket .ticket-wrapper')).filter(isVis).length === 1;
-                }''')
+                reader = self._composite.health_reader
+                if attempt == 0 and reader is not None and reader._driver is frame and reader._cache.get('ticket_ready'):
+                    ready = True
+                else:
+                    ready = _eval_page_js(frame, '''() => {
+                      ''' + _IS_VIS_JS + '''
+                      return Array.from(document.querySelectorAll('ds-ticket .ticket-wrapper')).filter(isVis).length === 1;
+                    }''')
                 if ready is _JS_UNSUPPORTED:
                     ready = sum(el.is_visible() for el in frame.query_all('ds-ticket .ticket-wrapper')) == 1
             if ready is True:
                 if self._composite.health_reader is not None and self._composite.health_reader._driver is not frame:
                     return False, None, None, None
-                amounts = _eval_page_js(self._composite.top_driver, '''sels => {
-                  ''' + _IS_VIS_JS + '''
-                  return sels.flatMap(sel => Array.from(document.querySelectorAll(sel)).slice(0,4)
-                    .filter(isVis).map(e => e.innerText).filter(t => /€|EUR/i.test(t)));
-                }''', MONACOBET_BALANCE_SELECTORS)
                 if amounts is not _JS_UNSUPPORTED:
                     balance_minor = next((v for t in amounts if (v := _extract_strict_eur_cents(t)) is not None), None)
                     return True, balance_minor, None, _MONACOBET_USER_ICON
@@ -1739,7 +1943,14 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
         self._match_url = match_url
         kwargs['clear_betslip_if_non_empty'] = False
         kwargs.setdefault('allow_balance_below_stake', False)
-        return super().prepare_leg(match_url, *args, **kwargs)
+        self._composite.preparing = True
+        try:
+            return super().prepare_leg(match_url, *args, **kwargs)
+        finally:
+            self._composite.preparing = False
+            frame = self._composite._oopif_driver
+            if isinstance(frame, _MonacoFrame):
+                frame.release_nodes()
 
     def _parse_live_match_rows(self) -> list[dict[str, object]]:
         """Read-only structural parser for live DualSoft ``ds-es-match-desk`` / ``ds-odd`` rows."""
@@ -1831,39 +2042,39 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
         pair = _eval_page_js(drv, '''() => {
           ''' + _IS_VIS_JS + '''
           const visible = (root, sel) => Array.from(root.querySelectorAll(sel)).filter(isVis);
-          const headers = visible(document, 'ds-match-special-header');
-          if (headers.length !== 1) return null;
+          let headers = visible(document, 'ds-match-special-header');
+          if (!headers.length) headers = Array.from(document.querySelectorAll('ds-match-special-header'))
+            .filter(h => h.innerText.trim());
+          if (headers.length !== 1) return [];
           const h = visible(headers[0], '.match-special--header-teams-home, .match-special-header--teams.home, .home');
           const a = visible(headers[0], '.match-special--header-teams-away, .match-special-header--teams.away, .away');
-          if (!h.length && !a.length) return null;
+          if (!h.length && !a.length) return headers[0].innerText;
           return h.length === 1 && a.length === 1 && h[0] !== a[0] ? [h[0].innerText, a[0].innerText] : [];
         }''')
-        if pair is not _JS_UNSUPPORTED and pair is not None:
-            return list(map(_norm_monaco_label, pair)) == [norm_home, norm_away]
-        raw_headers = drv.query_all('ds-match-special-header')
-        vis_headers = [el for el in raw_headers if el.is_visible()]
-        headers = vis_headers if vis_headers else [el for el in raw_headers if (el.inner_text() or '').strip()]
-        if len(headers) != 1:
-            return False
-        hdr = headers[0]
-        # Prefer explicit home/away sub-elements when present.
-        h_els = [el for el in hdr.query_all('.match-special--header-teams-home, .match-special-header--teams.home, .home') if el.is_visible()]
-        a_els = [el for el in hdr.query_all('.match-special--header-teams-away, .match-special-header--teams.away, .away') if el.is_visible()]
-        if h_els or a_els:
-            return (
-                len(h_els) == 1
-                and len(a_els) == 1
-                and _norm_monaco_label(h_els[0].inner_text()) == norm_home
-                and _norm_monaco_label(a_els[0].inner_text()) == norm_away
-            )
-        lines = [_norm_monaco_label(ln) for ln in (hdr.inner_text() or '').splitlines() if _norm_monaco_label(ln)]
+        if pair is _JS_UNSUPPORTED:
+            raw_headers = drv.query_all('ds-match-special-header')
+            vis_headers = [el for el in raw_headers if el.is_visible()]
+            headers = vis_headers if vis_headers else [el for el in raw_headers if (el.inner_text() or '').strip()]
+            if len(headers) != 1:
+                return False
+            hdr = headers[0]
+            h_els = [el for el in hdr.query_all('.match-special--header-teams-home, .match-special-header--teams.home, .home') if el.is_visible()]
+            a_els = [el for el in hdr.query_all('.match-special--header-teams-away, .match-special-header--teams.away, .away') if el.is_visible()]
+            if h_els or a_els:
+                return (len(h_els) == len(a_els) == 1
+                        and _norm_monaco_label(h_els[0].inner_text()) == norm_home
+                        and _norm_monaco_label(a_els[0].inner_text()) == norm_away)
+            pair = hdr.inner_text() or ''
+        if not isinstance(pair, str):
+            return isinstance(pair, list) and list(map(_norm_monaco_label, pair)) == [norm_home, norm_away]
+        lines = [_norm_monaco_label(ln) for ln in pair.splitlines() if _norm_monaco_label(ln)]
         if not lines:
             return False
         pair_matches = []
-        for raw_ln in (hdr.inner_text() or '').splitlines():
-            pair = _split_event_teams(raw_ln.strip())
-            if pair is not None:
-                pair_matches.append((_norm_monaco_label(pair[0]), _norm_monaco_label(pair[1])))
+        for raw_ln in pair.splitlines():
+            teams = _split_event_teams(raw_ln.strip())
+            if teams is not None:
+                pair_matches.append((_norm_monaco_label(teams[0]), _norm_monaco_label(teams[1])))
         if pair_matches:
             return len(pair_matches) == 1 and pair_matches[0] == (norm_home, norm_away)
         try:
@@ -1885,17 +2096,20 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
                 return False
             if nav_resp.error_text or (isinstance(nav_resp.status, int) and nav_resp.status >= 400):
                 return False
-            if self._composite.oopif() is not frame or not _is_dualsoft_origin_url(_current_url(frame)):
+            if self._composite.oopif() is not frame or not _is_dualsoft_origin_url(nav_resp.url):
                 return False
         if type(frame).url is _NATIVE_URL:
             if not _wait_for_dom(frame, r'''teams => {
               const norm = s => s.trim().replace(/\s+/g,' ').toLowerCase().normalize('NFKD').replace(/\p{M}/gu,'');
               return Array.from(document.querySelectorAll('ds-match-special-header')).some(h =>
-                teams.every(t => norm(h.innerText).includes(t))) && !!document.querySelector('ds-match-special ds-bet-group');
+                teams.every(t => norm(h.textContent).includes(t) || norm(h.innerText).includes(t)))
+                && !!document.querySelector('ds-match-special ds-bet-group');
             }''', [_norm_monaco_label(home), _norm_monaco_label(away)], 5000):
                 return False
-            return (self._composite.oopif() is frame and self._top_account_visible()
-                    and _oopif_has_match_code(_current_url(frame), fixture)
+            # Target.getTargets is browser-side; avoid waiting for another renderer frame-tree walk.
+            return (self._composite.oopif() is frame
+                    and _oopif_has_match_code(self._composite._oopif_target_url, fixture)
+                    and self._top_account_visible()
                     and self._detail_header_matches(home, away, frame=frame))
         # Non-native drivers have no renderer-side observer.
         for attempt in range(51):
@@ -2042,6 +2256,9 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
                 header.click()
             except ElementClickInterceptedError as exc:
                 self._header_blocked = self._occlusion_meta(selector='.match-special-bet-pick-group', exc=exc)
+                return []
+            except BrowserDriverError:
+                self._header_blocked = {'reason': 'header_delivery_unverified'}
                 return []
         if not visible_rows:
             # Already selected groups may still be mounting. Share the heading wait budget.
@@ -2212,7 +2429,8 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
                 return False
             if self._detail_spec is not None:
                 home, away, _, _, _, tip = self._target
-                if not (_oopif_has_match_code(_current_url(frame), self._event_id)
+                url = frame.bound_url() if isinstance(frame, _MonacoFrame) else _current_url(frame)
+                if not (_oopif_has_match_code(url, self._event_id)
                         and self._detail_header_matches(home, away, frame=frame)):
                     return False
                 scan = _detail_scan(frame, self._detail_spec, el)
@@ -2236,7 +2454,7 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
 
     def _betslip_leg_elements(self):
         # DualSoft has a single leg selector. Never let a preferred wrapper hide a second leg.
-        frame = self._composite.oopif()
+        frame = self._composite.read_frame()
         if frame is None:
             return []
         if type(frame).url is not _NATIVE_URL:
@@ -2246,12 +2464,13 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
 
     def _read_betslip_leg_info(self, leg_el):
         info = super()._read_betslip_leg_info(leg_el)
-        frame = self._composite.oopif()
+        frame = self._composite.read_frame()
         if not self._target or frame is None:
             info['suspended'] = True
             return info
         if isinstance(leg_el, ActiveCdpElement):
-            if leg_el._driver is not frame or (self._detail_spec and not _oopif_has_match_code(_current_url(frame), self._event_id)):
+            url = frame.bound_url() if isinstance(frame, _MonacoFrame) else _current_url(frame)
+            if leg_el._driver is not frame or (self._detail_spec and not _oopif_has_match_code(url, self._event_id)):
                 info['suspended'] = True
                 return info
             snap = _evaluate(leg_el, '''leg => {
@@ -2334,7 +2553,7 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
         )
 
     def _locate_stake_input(self):
-        frame = self._composite.oopif()
+        frame = self._composite.read_frame()
         if frame is None:
             return None, None, 'stake_input_not_found'
         if type(frame).url is _NATIVE_URL:
@@ -2353,9 +2572,10 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
                   field.matches(':disabled, [aria-disabled="true" i]')) return null;
               return (''' + _CDP_STAKE_FIELD_SNAPSHOT_JS + ''').call(field, names);
             }''', [selector, names + ['aria-disabled']])
+            url = frame.bound_url() if isinstance(frame, _MonacoFrame) else _current_url(frame)
             if (not self._stake_field_snapshot_matches(snap, alternatives)
                     or (snap['attrs']['aria-disabled'] or '').strip().lower() == 'true'
-                    or (self._detail_spec and not _oopif_has_match_code(_current_url(frame), self._event_id))):
+                    or (self._detail_spec and not _oopif_has_match_code(url, self._event_id))):
                 return selector, None, 'unsafe_stake_input'
             return selector, field, None
         selector, field, error = super()._locate_stake_input()
@@ -2367,8 +2587,28 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
             return selector, None, 'unsafe_stake_input'
         return selector, field, error
 
+    def _locate_submit_button(self):
+        frame = self._composite.read_frame()
+        if not isinstance(frame, _MonacoFrame):
+            return super()._locate_submit_button()
+        selector, = self._selectors.submit_button
+        buttons = frame.query_all(selector)
+        if not buttons:
+            return selector, None, 'submit_button_not_found'
+        if len(buttons) != 1:
+            return selector, None, f'submit_button_ambiguous:{len(buttons)}'
+        button = buttons[0]
+        if _evaluate(button, '''(b, sel) => {
+          ''' + _IS_VIS_JS + '''
+          return b.isConnected && b.matches(sel) && !!b.closest('ds-ticket') && isVis(b)
+            && document.querySelectorAll(sel).length === 1 && !b.matches(':disabled, [disabled]')
+            && (b.getAttribute('aria-disabled') || '').trim().toLowerCase() !== 'true';
+        }''', selector) is not True:
+            return selector, button, 'submit_button_disabled'
+        return selector, button, None
+
     def _read_betslip_payout_once(self):
-        frame = self._composite.oopif()
+        frame = self._composite.read_frame()
         if frame is None:
             return None
         text = _eval_page_js(frame, '''() => {

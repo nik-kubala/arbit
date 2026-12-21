@@ -60,6 +60,7 @@ from .pilot_contracts import (
     _coerce_cancel_status,
     _coerce_prepare_status,
     _coerce_submit_status,
+    _submit_amount,
     _parse_minor_cents,
     coerce_exact_odds,
     sanitize_pilot_payload,
@@ -842,7 +843,9 @@ class UnixSocketBookmakerAdapter:
             status = PrepareStatus.UNCERTAIN
             sel_open = False
         obs_at = _finite_float_or_none(raw.get("observed_at")) or request.requested_at
-        dl = _finite_float_or_none(raw.get("storno_deadline_at"))
+        dl = raw.get("ticket_storno_deadline_at", raw.get("storno_deadline_at"))
+        if raw.get("max_stake_cents") is not None and max_cents is None:
+            raise ValueError("Invalid stake limit")
         meta = dict(raw.get("metadata") or {}) if isinstance(raw.get("metadata"), Mapping) else {}
         prep_stake_c = _parse_minor_cents(raw.get("stake_cents"))
         meta["prepared_stake_cents"] = prep_stake_c if prep_stake_c is not None else request.stake_cents
@@ -946,6 +949,8 @@ class UnixSocketBookmakerAdapter:
         audit: AuditStepRecorder | None = None,
     ) -> PilotSubmitResult:
         del audit
+        if request.bookmaker != self._bookmaker or self._bookmaker in NON_LIVE_BOOKMAKERS:
+            raise PilotUnavailableError("invalid_bookmaker", "Submit mimo pilotného páru")
         resp = self._client.call(
             {
                 "op": "submit_leg",
@@ -953,6 +958,8 @@ class UnixSocketBookmakerAdapter:
                 "bookmaker": self._bookmaker,
                 "dry_run": bool(dry_run),
                 "request": {
+                    "intent_id": request.intent_id,
+                    "command_id": request.command_id,
                     "stake_eur": request.stake_eur,
                     "expected_odds": str(request.expected_odds),
                     "armed_token": request.armed_token,
@@ -967,17 +974,13 @@ class UnixSocketBookmakerAdapter:
             raise PilotUnavailableError("invalid_broker_reply", "Chýba submit_leg result.")
         obs = _finite_float_or_none(raw.get("observed_at")) or request.submitted_at
         status = _coerce_submit_status(raw.get("status") or PilotSubmitStatus.UNCERTAIN)
-        acc_cents = _parse_minor_cents(raw.get("accepted_cents") if raw.get("accepted_cents") is not None else raw.get("accepted_stake_cents"))
-        acc_odds = _dec_or_none(raw.get("accepted_odds") or raw.get("observed_odds"))
+        acc_cents = _submit_amount(raw, status, request)
+        acc_odds = _dec_or_none(raw.get("accepted_odds"))
         acc_at = _finite_float_or_none(raw.get("accepted_at"))
-        if acc_at is None and status in (PilotSubmitStatus.ACCEPTED, PilotSubmitStatus.CAPPED):
-            acc_at = obs
-        if status in (PilotSubmitStatus.REJECTED, PilotSubmitStatus.DRY_RUN_STOPPED):
-            acc_cents = None
         anom = _coerce_anomaly_code(raw.get("anomaly_code"))
         if status == PilotSubmitStatus.UNCERTAIN and anom == PilotAnomalyCode.NONE:
             anom = PilotAnomalyCode.UNCERTAIN
-        dl = _finite_float_or_none(raw.get("storno_deadline_at"))
+        dl = raw.get("ticket_storno_deadline_at", raw.get("storno_deadline_at"))
         if dl is None and acc_at is not None:
             win = raw.get("storno_window_seconds")
             if isinstance(win, (int, float)) and not isinstance(win, bool) and win > 0:
@@ -990,7 +993,7 @@ class UnixSocketBookmakerAdapter:
             accepted_cents=acc_cents,
             accepted_odds=acc_odds,
             accepted_at=acc_at,
-            storno_activated=raw.get("storno_activated") if isinstance(raw.get("storno_activated"), bool) else None,
+            storno_activated=raw.get("storno_activated"),
             ticket_storno_deadline_at=dl,
             anomaly_code=anom,
             reason=str(raw.get("reason") or ""),
@@ -1004,6 +1007,8 @@ class UnixSocketBookmakerAdapter:
         dry_run: bool = True,
         audit: AuditStepRecorder | None = None,
     ) -> PilotCancelResult:
+        if self._bookmaker != PILOT_LEG1_BOOKMAKER or request.bookmaker != self._bookmaker:
+            raise PilotUnavailableError("invalid_bookmaker", "Storno mimo prvej pilotnej nohy")
         attempt_id = audit.attempt_id if audit is not None else None
         resp = self._client.call(
             {

@@ -731,6 +731,9 @@ class TestPilotEnginePreExecReloginHook(unittest.TestCase):
                 )
 
                 keeper = PilotSessionKeeper(store, bridge, telegram_notifier=notifier, clock=lambda: now)
+                from .tests_pilot_engine import _test_ledger
+                ledger, ledger_bridge = _test_ledger(td, lambda: now)
+                self.addCleanup(ledger.close)
                 f_ad = _FlakyAuthAdapter("FortunaSK", logged_out_first=False)
                 n_ad = _FlakyAuthAdapter("NikeSK", logged_out_first=True)
                 engine = PilotEngine(
@@ -739,6 +742,7 @@ class TestPilotEnginePreExecReloginHook(unittest.TestCase):
                     audit_store=audit_store,
                     fortuna_adapter=f_ad,
                     nike_adapter=n_ad,
+                    ledger_bridge=ledger_bridge,
                     telegram_notifier=notifier,
                     session_keeper=keeper,
                     env=env_live,

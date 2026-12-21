@@ -3182,6 +3182,42 @@ def _run_spec_only_verification(stats: VerifierStats) -> None:
     stats.record_suite(suite5, s5_seqs, s5_trans, stats.assertions - a0, div0)
 
 
+def verify_pilot_order(stats: VerifierStats) -> None:
+    """Check the real pilot planner, independently of its capability registry."""
+    from surebet.execution.pilot_contracts import PilotLegInput
+    from surebet.execution.pilot_engine import plan_live_legs
+
+    suite = "pilot_cancel_protection"
+    start, divs = stats.assertions, len(stats.divergences)
+    now = 1_800_000_000.0
+    cancellable = ("FortunaSK", "NikeSK", "Tipos", "TipsportSK", "MonacoBetSK")
+    states = ("valid", "expired", "inactive", "unverified")
+
+    def leg(book: str, state: str) -> PilotLegInput:
+        return PilotLegInput(
+            bookmaker=book, price="2.10", outcome="home", fixture="event",
+            market_id="match", selection_id=book, event_start_at=now + 3600,
+            storno_verified=state != "unverified", storno_activated=state != "inactive",
+            ticket_storno_deadline_at=now if state == "expired" else now + 30,
+        )
+
+    for a, b in itertools.permutations((*cancellable, "Synottip"), 2):
+        for x, y in itertools.product(states, repeat=2):
+            legs = (leg(a, x), replace(leg(b, y), outcome="away"))
+            protected = [item for item, state in zip(legs, (x, y))
+                         if item.bookmaker in cancellable and state == "valid"]
+            try:
+                order = plan_live_legs(legs, now_ts=now)
+            except ValueError:
+                # Rejecting an unprotected pair is mandatory; no fallback to SYNOTtip.
+                valid = not protected
+            else:
+                valid = order in (legs, legs[::-1]) and order[0] in protected
+            stats.check(valid, suite, f"{a}:{x}/{b}:{y}", "incorrect first-leg protection")
+    count = stats.assertions - start
+    stats.record_suite(suite, count, 0, count, divs)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Adversarial verifier for the Phase B 16-State Execution State Machine (Domain 6 / R19)."
@@ -3214,6 +3250,8 @@ def main(argv: list[str] | None = None) -> int:
                 suite_6_replay_driver_end_to_end,
             ):
                 fn(ex, stats)
+            if source_label == "direct_import":
+                verify_pilot_order(stats)
 
         elapsed = round(time.monotonic() - t0, 3)
         summary = {

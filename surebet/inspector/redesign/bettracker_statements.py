@@ -37,7 +37,7 @@ from zoneinfo import ZoneInfo
 
 from .bettracker_commands import MAX_INT, _SENSITIVE
 from .bettracker_journal import balances as _verify_balances, derive as _derive_op
-from .bettracker_store import BOOK_KEYS, BetError, _json, transaction
+from .bettracker_store import V2_BOOK_KEYS, BetError, _json, transaction
 
 __all__ = [
     "DEFAULT_MAX_BYTES",
@@ -99,6 +99,8 @@ _BOOK_ALIASES = {
     "synottipsk": "synottip",
     "stake": "stake",
     "stakecom": "stake",
+    "monacobet": "monacobet",
+    "monacobetsk": "monacobet",
     "tipsport": "tipsport",
     "tipsportsk": "tipsport",
     "tipsportcz": "tipsport",
@@ -451,7 +453,7 @@ def normalize_bookmaker(value: str | None) -> str | None:
 
 def _require_bookmaker(value: str | None) -> str:
     book = normalize_bookmaker(value)
-    if book not in BOOK_KEYS:
+    if book not in V2_BOOK_KEYS:
         raise BetError("invalid_request", 422, f"Neznáma stávkovka: {value!r}")
     return book
 

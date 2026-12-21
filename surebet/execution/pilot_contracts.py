@@ -33,6 +33,7 @@ from .adapter import (
     coerce_exact_odds,
 )
 from .journal import ExecutionState
+from .storno import get_storno_rule
 from .policy import BRATISLAVA_TZ, EventIdentity
 from .readers.models import AccessGateKind
 from .state_machine import (
@@ -74,6 +75,29 @@ AUTO_RELOGIN_BOOKMAKERS: tuple[str, ...] = (
     "MonacoBetSK",
 )
 AUTO_RELOGIN_BOOKMAKERS_SET: frozenset[str] = frozenset(AUTO_RELOGIN_BOOKMAKERS)
+
+
+@dataclass(frozen=True, slots=True)
+class LiveCapability:
+    online_cancel_supported: bool
+    cancel_window_sec: int | None
+    cancel_conditional: bool
+    live_adapter_unlocked: bool
+    max_leg_order_role: str
+
+
+# An evidence snapshot, not an authorization. A conditional minimum is not a deadline.
+LIVE_CAPABILITIES = MappingProxyType({
+    book: LiveCapability(
+        rule.is_verified_online_cancellable,
+        rule.window_seconds if rule.is_verified_online_cancellable else None,
+        rule.online_conditional,
+        book in PILOT_BOOKMAKERS_SET,
+        "EITHER" if rule.is_verified_online_cancellable else "LEG2_ONLY",
+    )
+    for book in ("FortunaSK", "NikeSK", "Tipos", "TipsportSK", "Synottip", "MonacoBetSK")
+    for rule in (get_storno_rule(book),)
+})
 
 # Canonical session books (ordered): manual login/check/logout/headless sessions.
 # LIVE submit, warm browsers, automation, relogin stay strictly PILOT_BOOKMAKERS;
@@ -1106,8 +1130,14 @@ class PilotSubmitResult:
                 raise ValueError(
                     f"PilotSubmitStatus.{self.status.value} requires ticket_id, accepted_cents, accepted_odds, accepted_at"
                 )
-        if self.status in (PilotSubmitStatus.REJECTED, PilotSubmitStatus.DRY_RUN_STOPPED) and self.accepted_cents is not None:
-            raise ValueError(f"PilotSubmitStatus.{self.status.value} must not report accepted_cents")
+        if self.storno_activated is not None and type(self.storno_activated) is not bool:
+            raise ValueError("invalid storno activation")
+        if self.ticket_storno_deadline_at is not None:
+            require_finite_ts(self.ticket_storno_deadline_at, "ticket_storno_deadline_at")
+        if self.status in (PilotSubmitStatus.REJECTED, PilotSubmitStatus.DRY_RUN_STOPPED) and any(
+            x is not None for x in (self.accepted_cents, self.ticket_id, self.accepted_at, self.accepted_odds)
+        ):
+            raise ValueError("Conflicting submit evidence")
         object.__setattr__(self, "reason", sanitize_pilot_text(self.reason))
         object.__setattr__(self, "metadata", _freeze_meta(self.metadata))
 
@@ -1477,8 +1507,8 @@ def _coerce_submit_status(val: Any) -> PilotSubmitStatus:
         "ACCEPTED": PilotSubmitStatus.ACCEPTED,
         "CONFIRMED": PilotSubmitStatus.ACCEPTED,
         "CAPPED": PilotSubmitStatus.CAPPED,
+        "PARTIAL_ACCEPT": PilotSubmitStatus.CAPPED,
         "REJECTED": PilotSubmitStatus.REJECTED,
-        "ABORTED": PilotSubmitStatus.REJECTED,
         "UNCERTAIN": PilotSubmitStatus.UNCERTAIN,
         "DRY_RUN_STOPPED": PilotSubmitStatus.DRY_RUN_STOPPED,
         "DRY_RUN_HALT": PilotSubmitStatus.DRY_RUN_STOPPED,
@@ -1659,6 +1689,27 @@ def _first_attr(obj: Any, *names: str, default: Any = None) -> Any:
         if val is not None:
             return val
     return default
+
+
+def _submit_amount(raw: Any, status: PilotSubmitStatus, request: PilotSubmitRequest) -> int | None:
+    """Never turn an invalid or contradictory fill into a clean rejection."""
+    for field in ("bookmaker", "intent_id", "command_id", "attempt_id"):
+        actual = _first_attr(raw, field)
+        if actual is not None and actual != getattr(request, field):
+            raise ValueError("Submit identity mismatch")
+    if status in (PilotSubmitStatus.REJECTED, PilotSubmitStatus.DRY_RUN_STOPPED) and _first_attr(
+        raw, "ticket_id", "accepted_at", "accepted_odds", "accepted_cents", "accepted_stake_cents", "accepted_stake_eur"
+    ) is not None:
+        raise ValueError("Conflicting submit evidence")
+    amount = None
+    for field in ("accepted_cents", "accepted_stake_cents", "accepted_stake_eur"):
+        value = _first_attr(raw, field)
+        if value is not None:
+            cents = _parse_eur_to_cents(value) if field == "accepted_stake_eur" else _parse_minor_cents(value)
+            if cents is None or (amount is not None and cents != amount):
+                raise ValueError("Invalid submit amount")
+            amount = cents
+    return amount
 
 
 def parse_timestamp_float(val: Any) -> float | None:
@@ -2032,23 +2083,13 @@ class KwargPilotAdapterWrapper:
         raw = self._inner.submit_leg(**kwargs)
         if isinstance(raw, PilotSubmitResult):
             return raw
-        acc_cents = _parse_minor_cents(_first_attr(raw, "accepted_cents", "accepted_stake_cents", default=None))
-        if acc_cents is None:
-            acc_eur = _first_attr(raw, "accepted_stake_eur", default=None)
-            if acc_eur is not None:
-                acc_cents = _parse_eur_to_cents(acc_eur)
-        acc_odds_raw = _first_attr(raw, "accepted_odds", "observed_odds", default=None)
+        acc_odds_raw = _first_attr(raw, "accepted_odds", default=None)
         acc_odds = coerce_exact_odds(acc_odds_raw, "accepted_odds") if acc_odds_raw is not None else None
         obs = _safe_ts(_first_attr(raw, "observed_at", default=None), request.submitted_at)
         status = _coerce_submit_status(_first_attr(raw, "status", default=PilotSubmitStatus.UNCERTAIN))
+        acc_cents = _submit_amount(raw, status, request)
         acc_at_raw = _first_attr(raw, "accepted_at", default=None)
-        acc_at = (
-            _safe_ts(acc_at_raw, obs)
-            if acc_at_raw is not None
-            else (obs if status in (PilotSubmitStatus.ACCEPTED, PilotSubmitStatus.CAPPED) else None)
-        )
-        if status in (PilotSubmitStatus.REJECTED, PilotSubmitStatus.DRY_RUN_STOPPED):
-            acc_cents = None
+        acc_at = require_finite_ts(acc_at_raw, "accepted_at") if acc_at_raw is not None else None
         anom = _coerce_anomaly_code(_first_attr(raw, "anomaly_code", default=None))
         if status == PilotSubmitStatus.UNCERTAIN and anom == PilotAnomalyCode.NONE:
             anom = PilotAnomalyCode.UNCERTAIN
@@ -3246,6 +3287,8 @@ __all__ = [
     "SESSION_BOOKMAKERS_SET",
     "PILOT_DEFAULT_AUDIT_ROOT",
     "PILOT_DEFAULT_KEEPALIVE_INTERVAL_SEC",
+    "LIVE_CAPABILITIES",
+    "LiveCapability",
     "PILOT_HARD_DAILY_LIMIT",
     "PILOT_HARD_MAX_STAKE_CENTS",
     "PILOT_HARD_MAX_STAKE_EUR",

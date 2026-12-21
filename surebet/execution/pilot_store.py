@@ -13,6 +13,7 @@ Hard safety lock on boot (R21 lock #4):
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -32,6 +33,8 @@ from .pilot_contracts import (
     CRITICAL_HALT_ANOMALIES,
     PILOT_ACTIVE_HOURS_SKIP_REASON,
     PILOT_BOOKMAKERS,
+    LIVE_CAPABILITIES,
+    PILOT_HARD_MAX_STAKE_CENTS,
     PILOT_DRY_PAIRS,
     PILOT_DEFAULT_KEEPALIVE_INTERVAL_SEC,
     PILOT_HARD_DAILY_LIMIT,
@@ -213,6 +216,21 @@ _PILOT_DDL: tuple[str, ...] = (
         reason TEXT NOT NULL,
         audit_dir TEXT,
         meta_json TEXT NOT NULL CHECK (json_valid(meta_json))
+    ) STRICT""",
+    """CREATE TABLE IF NOT EXISTS pilot_exposure_limits (
+        scope TEXT PRIMARY KEY CHECK(scope IN ('GLOBAL','FortunaSK','NikeSK','Tipos','TipsportSK','Synottip','MonacoBetSK')),
+        cents INTEGER NOT NULL CHECK(cents>=0)
+    ) STRICT""",
+    """CREATE TABLE IF NOT EXISTS pilot_submit_intents (
+        attempt_id TEXT NOT NULL REFERENCES pilot_attempts(attempt_id),
+        phase TEXT NOT NULL CHECK(phase IN ('LEG1','LEG2')),
+        opportunity_hash TEXT NOT NULL CHECK(length(opportunity_hash)=64),
+        intent_id TEXT NOT NULL UNIQUE CHECK(length(intent_id)>0),
+        bookmaker TEXT NOT NULL CHECK(bookmaker IN ('FortunaSK','NikeSK','Tipos','TipsportSK','Synottip','MonacoBetSK')),
+        cents INTEGER NOT NULL CHECK(cents>0), submitted_at REAL NOT NULL,
+        observed_cents INTEGER CHECK(observed_cents>0),
+        outcome TEXT CHECK(outcome IN ('ACCEPTED','REJECTED','PARTIAL_ACCEPT','AMBIGUOUS_SUBMIT')),
+        PRIMARY KEY(attempt_id,phase), UNIQUE(opportunity_hash,phase)
     ) STRICT""",
     """CREATE TABLE IF NOT EXISTS pilot_config_events (
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -472,6 +490,10 @@ class PilotStore:
                     self._conn.execute("DROP TABLE pilot_sessions")
                     self._conn.execute("ALTER TABLE pilot_sessions_new RENAME TO pilot_sessions")
 
+                self._conn.executemany(
+                    "INSERT OR IGNORE INTO pilot_exposure_limits(scope,cents) VALUES(?,?)",
+                    ((scope, self._exposure_ceiling(scope)) for scope in ("GLOBAL", *LIVE_CAPABILITIES)),
+                )
                 cfg_row = self._conn.execute("SELECT * FROM pilot_config WHERE id = 1").fetchone()
                 if cfg_row is None:
                     ah_seed = secrets.token_hex(16)
@@ -1788,6 +1810,121 @@ class PilotStore:
     # ------------------------------------------------------------------
     # Attempt Reservation, Lifecycle, & Crash Recovery
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _exposure_ceiling(scope):
+        # Outstanding risk never exceeds one full pilot day, including earlier unsettled days.
+        return PILOT_HARD_DAILY_LIMIT * (PILOT_HARD_MAX_STAKE_CENTS - (0 if scope == "GLOBAL" else 100))
+
+    def set_exposure_limit(self, scope: str, cents: int) -> None:
+        if (scope != "GLOBAL" and scope not in LIVE_CAPABILITIES) or type(cents) is not int or not (
+            0 <= cents <= self._exposure_ceiling(scope)
+        ):
+            raise PilotValidationError("invalid_exposure_limit", "Invalid exposure limit")
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._require_idle_tx(self._read_config_tx())
+                self._conn.execute("UPDATE pilot_exposure_limits SET cents=? WHERE scope=?", (cents, scope))
+                self._append_event_tx("exposure_limit", self._now(), {"scope": scope, "cents": cents})
+                self._conn.commit()
+            except BaseException:
+                self._conn.rollback()
+                raise
+
+    def pending_submits(self):
+        with self._lock:
+            return [dict(row) for row in self._conn.execute(
+                "SELECT i.*, a.leg1_bt_op_id FROM pilot_submit_intents i JOIN pilot_attempts a USING(attempt_id) "
+                "WHERE i.outcome IS NULL"
+            )]
+
+    def submit_block(self, opportunity_id, exposure, stakes, *, phase="LEG1"):
+        if not isinstance(opportunity_id, str) or not opportunity_id.strip():
+            return "missing_opportunity_id"
+        key = hashlib.sha256(opportunity_id.strip().encode()).hexdigest()
+        with self._lock:
+            if self._conn.execute("SELECT 1 FROM pilot_submit_intents WHERE opportunity_hash=? AND phase=?",
+                                  (key, phase)).fetchone():
+                return "duplicate_submit"
+            if self._conn.execute("SELECT 1 FROM pilot_submit_intents WHERE outcome IS NULL").fetchone():
+                return "pending_submit"
+            limits = dict(self._conn.execute("SELECT scope,cents FROM pilot_exposure_limits"))
+            if (exposure.keys() != LIVE_CAPABILITIES.keys() or not stakes or not stakes.keys() <= exposure.keys()
+                    or any(type(c) is not int or c < 0 for c in exposure.values())
+                    or any(type(c) is not int or c <= 0 for c in stakes.values())):
+                return "invalid_exposure"
+            total = {b: exposure[b] + stakes.get(b, 0) for b in exposure}
+            total["GLOBAL"] = sum(total.values())
+            for scope, amount in total.items():
+                if amount > min(limits.get(scope, -1), self._exposure_ceiling(scope)):
+                    return "exposure_limit:" + scope
+        return ""
+
+    def claim_submit(self, attempt_id, opportunity_id, phase, intent_id, cents, submitted_at):
+        """One irrevocable dispatch claim. Only the single active pilot can acquire it."""
+        key = hashlib.sha256(opportunity_id.strip().encode()).hexdigest()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                cfg = self._read_config_tx()
+                attempt = self._conn.execute(
+                    "SELECT * FROM pilot_attempts WHERE attempt_id=? AND mode='LIVE' AND status='IN_PROGRESS'",
+                    (attempt_id,),
+                ).fetchone()
+                if (cfg.halted or cfg.dry_run or not cfg.live_enabled or cfg.active_attempt_id != attempt_id
+                        or not attempt or not is_pilot_env_live_allowed(self._env)
+                        or phase not in ("LEG1", "LEG2") or type(cents) is not int or cents % 100
+                        or not 100 <= cents < cfg.max_stake_eur * 100 or not opportunity_id.strip()
+                        or self.pending_submits()):
+                    raise PilotConflictError("submit_blocked", "Inactive or unresolved pilot")
+                if phase == "LEG2" and not self._conn.execute(
+                    "SELECT 1 FROM pilot_submit_intents WHERE attempt_id=? AND phase='LEG1' AND outcome='ACCEPTED' "
+                    "AND opportunity_hash=? AND cents+?<=?", (attempt_id, key, cents, cfg.max_stake_eur * 100)
+                ).fetchone():
+                    raise PilotConflictError("submit_blocked", "No protected first leg")
+                book = attempt[phase.lower() + "_bookmaker"]
+                if not LIVE_CAPABILITIES[book].live_adapter_unlocked:
+                    raise PilotConflictError("submit_blocked", "Locked adapter")
+                self._conn.execute(
+                    "INSERT INTO pilot_submit_intents VALUES(?,?,?,?,?,?,?,NULL,NULL)",
+                    (attempt_id, phase, key, intent_id, book, cents, submitted_at),
+                )
+                self._append_event_tx("submit_claimed", self._now(), {"attempt_id": attempt_id, "phase": phase})
+                self._conn.commit()
+            except BaseException:
+                self._conn.rollback()
+                raise
+
+    def observe_submit(self, attempt_id, phase, cents):
+        """Persist the largest reported fill before the separate ledger transaction."""
+        if type(cents) is not int or cents <= 0:
+            raise ValueError("Invalid observed submit amount")
+        with self._lock, self._conn:
+            updated = self._conn.execute(
+                "UPDATE pilot_submit_intents SET observed_cents=max(coalesce(observed_cents,0),?) "
+                "WHERE attempt_id=? AND phase=? AND outcome IS NULL", (cents, attempt_id, phase),
+            )
+            if updated.rowcount != 1:
+                raise PilotConflictError("submit_conflict", "Missing or resolved submit intent")
+
+    def resolve_submit(self, attempt_id, phase, outcome):
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                updated = self._conn.execute(
+                    "UPDATE pilot_submit_intents SET outcome=? WHERE attempt_id=? AND phase=? AND outcome IS NULL",
+                    (outcome, attempt_id, phase),
+                )
+                if updated.rowcount != 1:
+                    raise PilotConflictError("submit_conflict", "Missing or resolved submit intent")
+                self._append_event_tx("submit_resolved", self._now(), {
+                    "attempt_id": attempt_id, "phase": phase, "outcome": outcome,
+                })
+                self._conn.commit()
+            except BaseException:
+                self._conn.rollback()
+                raise
 
     def reserve_attempt(
         self,

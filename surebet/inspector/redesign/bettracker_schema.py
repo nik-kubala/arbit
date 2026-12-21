@@ -18,7 +18,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from .bettracker_store import (
-    BOOK_KEYS, BetError, BetStore, _APPLICATION_ID, _MIGRATION, _connect_rw, _uri,
+    BOOK_KEYS, V2_BOOK_KEYS, BetError, BetStore, _APPLICATION_ID, _MIGRATION, _connect_rw, _uri,
     _exact_cents, _invalid, _json, _legacy_float, _is_num, transaction,
 )
 
@@ -43,7 +43,7 @@ _DDL = (
         version INTEGER NOT NULL CHECK (version >= 0),
         restore_pending INTEGER NOT NULL CHECK (restore_pending IN (0, 1))) STRICT""",
     f"""CREATE TABLE accounts (id TEXT PRIMARY KEY CHECK (length(id) > 0),
-        book TEXT NOT NULL CHECK (book IN ({",".join(repr(b) for b in BOOK_KEYS)})),
+        book TEXT NOT NULL CHECK (book IN ({",".join(repr(b) for b in V2_BOOK_KEYS)})),
         alias TEXT NOT NULL CHECK (length(alias) > 0), currency TEXT NOT NULL CHECK (length(currency) > 0),
         scale INTEGER NOT NULL CHECK (scale >= 0),
         status TEXT NOT NULL CHECK (status IN ('active', 'paused', 'restricted', 'reconcile', 'closed')),
@@ -196,6 +196,33 @@ _TRIGGER_DDL = tuple(
     "OR NEW.ticket IS NOT OLD.ticket "
     "BEGIN SELECT RAISE(ABORT, 'legacy_map je insert-only okrem statusu'); END",
 )
+
+
+def _upgrade_account_books(db):
+    """Expand only the original v2 CHECK, under Ledger's exclusive writer lock."""
+    ddl = _V2_DDL[1]
+    sql, = db.execute("SELECT sql FROM sqlite_schema WHERE name='accounts'").fetchone()
+    if sql == ddl:
+        return
+    if sql != ddl.replace(",'monacobet'", "") or db.execute(
+        "SELECT 1 FROM sqlite_schema WHERE tbl_name='accounts' AND type!='table' AND sql IS NOT NULL"
+    ).fetchone():
+        raise _conflict("Neznáma schéma účtov BetTrackera")
+    # SQLite cannot alter a CHECK in place. Keep child keys and the journal intact.
+    db.execute("PRAGMA foreign_keys = OFF")
+    try:
+        with transaction(db):
+            db.execute("CREATE TEMP TABLE saved_accounts AS SELECT * FROM accounts")
+            db.execute("DROP TABLE accounts")
+            db.execute(ddl)
+            db.execute("INSERT INTO accounts SELECT * FROM saved_accounts")
+            db.execute("DROP TABLE temp.saved_accounts")
+            if db.execute("PRAGMA foreign_key_check").fetchone():
+                raise _conflict("Neplatné väzby účtov BetTrackera")
+    finally:
+        db.execute("PRAGMA foreign_keys = ON")
+    if db.execute("PRAGMA foreign_keys").fetchone()[0] != 1:
+        raise _conflict("Kontrola väzieb účtov nie je aktívna")
 
 
 def _check_sqlite():

@@ -23,8 +23,10 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from collections.abc import Mapping
 from contextvars import ContextVar
+from copy import copy
 from dataclasses import replace
 from datetime import date
 from functools import wraps
@@ -44,6 +46,7 @@ from .base import (
     _CDP_STAKE_FIELD_SNAPSHOT_JS,
     _CDP_TICKET_VISIBILITY,
     _CONTROL_ATTRS,
+    _GATE_GROUPS,
     _GUARD_ERRORS,
     _TWO_FA_TEXT_MARKERS,
     _extract_odds_from_text,
@@ -138,6 +141,8 @@ def _with_dismiss_context(method, state):
     def wrapped(self, *args, **kwargs):
         unhealthy = []
         prev_url = getattr(self, "_requested_match_url", None)
+        prev_wait = getattr(self, "_await_ticket", False)
+        self._await_ticket = False
         if state == "PREPARE":
             req_url = args[0] if args else kwargs.get("match_url")
             self._requested_match_url = req_url if isinstance(req_url, str) and req_url else None
@@ -148,6 +153,8 @@ def _with_dismiss_context(method, state):
         token = _dismiss_context.set((self, self._resolve_audit(kwargs.get("audit")), kwargs.get("leg"), state, unhealthy))
         try:
             result = method(self, *args, **kwargs)
+            if state in ("PREPARE", "RECHECK") and result.ready and not unhealthy:
+                return replace(result, storno_available=self._storno_evidence(result))
             if not unhealthy or state == "CLEANUP":
                 return result
             # A failed session check takes precedence over the generic blocked-input result.
@@ -158,6 +165,7 @@ def _with_dismiss_context(method, state):
                            audit_step_seq=health.audit_step_seq or result.audit_step_seq)
         finally:
             self._requested_match_url = prev_url
+            self._await_ticket = prev_wait
             _dismiss_context.reset(token)
     return wrapped
 
@@ -507,8 +515,138 @@ def _page_read(driver, body, arg, *, wait=False):
     return result["value"]
 
 
+class _ReadNode:
+    """One read-only observation for the shared control, odds and native-ID parsers."""
+
+    def __init__(self, data):
+        self.data = data
+
+    def inner_text(self):
+        return self.data["text"]
+
+    def get_attribute(self, name):
+        return self.data["attrs"][name]
+
+    def is_visible(self):
+        return self.data["visible"]
+
+    def is_enabled(self):
+        return (self.get_attribute("disabled") is None
+                and (self.get_attribute("aria-disabled") or "").strip().lower() != "true")
+
+    def query_all(self, selector):
+        return [_ReadNode(row) for row in self.data["children"][selector]]
+
+
+class _HealthRead(ActiveCdpPageDriver):
+    """Single check only. Delegate every positive selector and all audit I/O to the real driver."""
+
+    def __init__(self, driver, selectors):
+        self._source = driver
+        groups = list(_GATE_GROUPS.values())
+        for selector in ("#main-frame-error", "body.neterror", 'input[type="password"]', "iframe",
+                         ",".join(selectors.logged_out_indicators), ",".join(selectors.extra_captcha_selectors),
+                         ",".join(selectors.extra_waf_selectors)):
+            if selector:
+                groups.append(((selector,), selector))
+        # The positive header must come from the same observation as the gate checks.
+        absent, self._title, self._body, self.otp, self.guest, self.header = _page_read(driver, """
+            const [groups, otp, guest, header] = arg;
+            const title = document.querySelector('title');
+            return [groups.map(s => !document.querySelector(s)), title?.innerText ?? title?.textContent ?? '',
+                    document.body?.innerText ?? '', (arg => {""" + _OTP_JS + """})(otp),
+                    (arg => {""" + _GUEST_JS + """})(guest),
+                    header[1].length ? (arg => {""" + _HEADER_JS + """})(header) : null];
+        """, ([joined for _, joined in groups], (_EXTRA_OTP, *selectors.two_fa_selectors), _GUEST_CONTROLS,
+              (_HEADER_BOXES, selectors.balance_display, selectors.logged_in_indicators)))
+        self._absent = {s for (members, _), empty in zip(groups, absent, strict=True)
+                        if empty is True for s in members}
+
+    @property
+    def url(self):
+        return self._source.url
+
+    def title(self):
+        return self._title
+
+    def query_all(self, selector):
+        if selector in self._absent:
+            return []
+        if selector == "body" and self._body:
+            return [_ReadNode({"text": self._body})]
+        return self._source.query_all(selector)
+
+
+# The timer also bounds background tabs where RAF can be suspended. Only observe;
+# never synthesize an input or assume that a mutation means a successful read.
+_WAIT_READ_JS = """
+    const [ms, ...params] = arg;
+    const url = location.href;
+    const initial = read(params);
+    if (!ms || ready(initial)) return initial;
+    return new Promise((resolve, reject) => {
+        let frame;
+        const observer = new MutationObserver(check);
+        const timer = setTimeout(() => check(true), ms);
+        function stop() {
+            observer.disconnect();
+            cancelAnimationFrame(frame);
+            clearTimeout(timer);
+        }
+        function check(timeout) {
+            try {
+                const value = read(params);
+                if (timeout === true || url !== location.href || ready(value)) {
+                    stop();
+                    resolve(value);
+                }
+            } catch (e) { stop(); reject(e); }
+        }
+        function tick() {
+            frame = requestAnimationFrame(tick);
+            check(false);
+        }
+        observer.observe(document, {subtree:true, childList:true, attributes:true, characterData:true});
+        frame = requestAnimationFrame(tick);
+    });
+"""
+
+_TICKET_JS = """
+    const ready = rows => rows.length !== 0;
+    function read([legs, children]) {
+        const node = el => ({
+            text:el.innerText ?? el.textContent ?? '', visible:isVis(el),
+            attrs:Object.fromEntries(['data-event-id','data-market-id','data-selection-id',
+                                      'data-odds','data-suspended'].map(k => [k, el.getAttribute(k)]))
+        });
+        return Array.from(document.querySelectorAll(legs)).filter(isVis).map(el => ({
+            ...node(el), children:Object.fromEntries(children.map(s =>
+                [s, Array.from(el.querySelectorAll(s), node)]))
+        }));
+    }
+""" + _WAIT_READ_JS
+
+_PAYOUT_JS = """
+    const ready = text => text !== arg[2];
+    function read([selector]) {
+        const visible = Array.from(document.querySelectorAll(selector)).filter(isVis);
+        return visible.length === 1 ? visible[0].innerText ?? visible[0].textContent : null;
+    }
+""" + _WAIT_READ_JS
+
+
 _HEADER_BOXES = ("div#user-box-view", "button#my-account-button", "div#user-box", "div#user-box-view-mobile")
 _GUEST_CONTROLS = ("#login-modal", "button#login-btn", "button#login-btn-mobile", 'a[href="/registracia"]')
+_EXTRA_OTP = 'input[name*="sms" i], input[name*="otp" i], input[id*="otp" i]'
+_OTP_JS = """
+    const nodes = Array.from(document.querySelectorAll(arg.join(','))).filter(isVis);
+    return arg.find(s => nodes.some(n => n.matches(s))) ?? null;
+"""
+_GUEST_JS = """
+    const toasts = Array.from(document.querySelectorAll('.info-card__text'))
+        .filter(isVis).map(n => n.innerText ?? n.textContent ?? '');
+    return [toasts, arg.find(sel => Array.from(document.querySelectorAll(sel)).some(isVis)) ?? null];
+"""
 
 _HEADER_JS = """
     const [boxes, displays, indicators] = arg;
@@ -629,7 +767,9 @@ _GOAL_CARD = """el => {
 def _goal_pick_matches(el, headings, selection):
     if headings is None:
         return True
-    if isinstance(el, ActiveCdpElement):
+    if isinstance(el, _ReadNode):
+        snap = el.data["card"]
+    elif isinstance(el, ActiveCdpElement):
         snap = el._call_on_remote(f"function(){{return ({_GOAL_CARD})(this);}}")
     elif isinstance(el, PlaywrightElement):
         snap = el._locator.evaluate(_GOAL_CARD, timeout=500)
@@ -639,6 +779,19 @@ def _goal_pick_matches(el, headings, selection):
         return False
     labels = [_norm_ci(value) for value in snap[:2] if value]
     return bool(labels) and all(label in headings for label in labels)
+
+
+def _pick_read(el, headings):
+    # Read the same bound button each time; never reuse an observation across the hit proof.
+    names = (*_CONTROL_ATTRS, "data-id", "data-selection-id", "data-outcome-id", "data-market-id",
+             "aria-pressed", "data-outcome", "data-suspended", "disabled", "aria-disabled")
+    row = el._call_on_remote("""function([names, goal]) {
+        """ + _CDP_TICKET_VISIBILITY + """
+        const control = (""" + _CDP_STAKE_FIELD_SNAPSHOT_JS + """).call(this, names);
+        return {attrs:control.attrs, text:control.inner_text, visible:this.isConnected && isVis(this),
+                card:goal ? (""" + _GOAL_CARD + """)(this) : null};
+    }""", [{"value": [names, bool(headings)]}])
+    return _ReadNode(row)
 
 
 def _leg_labels(raw: str) -> Optional[tuple[str, str, str]]:
@@ -692,6 +845,90 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
     _requested_match_url: Optional[str] = None
     prepare_leg = _with_dismiss_context(BaseBrowserExecutionAdapter.prepare_leg, "PREPARE")
     recheck_prepared_leg = _with_dismiss_context(BaseBrowserExecutionAdapter.recheck_prepared_leg, "RECHECK")
+
+    def _storno_evidence(self, prepared):
+        # Never infer current ticket eligibility from the operator's general time window.
+        if not isinstance(self._driver, ActiveCdpPageDriver) or not prepared._leg_identity:
+            return None
+        try:
+            proved = _page_read(self._driver, r"""
+                const [wrap, leg, market, selection] = arg;
+                const slips = document.querySelectorAll(wrap), rows = document.querySelectorAll(leg);
+                if (slips.length !== 1 || rows.length !== 1 || !isVis(rows[0]) ||
+                    !slips[0].contains(rows[0]) || !market || !selection ||
+                    rows[0].dataset.selectionId !== selection || rows[0].dataset.marketId !== market)
+                    return false;
+                const lines = slips[0].innerText.split(/\n/).map(x => x.trim())
+                    .filter(x => /storn|zruš|cancel/i.test(x));
+                if (lines.length !== 1 || lines[0] !== 'Online storno tiketu je dostupné') return false;
+                return Array.from(slips[0].children).some(el => el.tagName === 'P' &&
+                    isVis(el) && !el.contains(rows[0]) && !el.childElementCount && el.innerText.trim() === lines[0]);
+            """, [",".join(self._selectors.betslip_wrapper), ",".join(self._selectors.betslip_leg),
+                  prepared.market_id, prepared.selection_id])
+            if proved is True and self._still_valid(prepared._leg_identity, prepared.min_acceptable_odds,
+                                                     observed_odds=prepared.observed_odds):
+                return True
+        except BrowserDriverError:
+            pass
+        return None
+
+    def _preparing_cdp(self):
+        context = _dismiss_context.get()
+        return (isinstance(self._driver, ActiveCdpPageDriver) and context
+                and context[0] is self and context[3] == "PREPARE")
+
+    def check_session_health(self, **kwargs):
+        if not self._preparing_cdp() or type(self._driver).query_all is not ActiveCdpPageDriver.query_all:
+            return super().check_session_health(**kwargs)
+        # Keep the original driver (including its navigation and input guards) untouched.
+        reader = copy(self)
+        reader._driver = _HealthRead(self._driver, self._selectors)
+        reader._capture_dom_html = self._capture_dom_html
+        reader._safe_screenshot = self._safe_screenshot
+        reader._record_audit = self._record_audit
+        return BaseBrowserExecutionAdapter.check_session_health(reader, **kwargs)
+
+    def _capture_dom_html(self, selectors=()):
+        if self._preparing_cdp() and selectors:
+            paired = self._audit_market and selectors in (
+                self._selectors.betslip_wrapper, self._selectors.market_container_selectors)
+            groups = (self._selectors.betslip_wrapper, self._audit_market) if paired else (selectors,)
+            try:
+                parts = _page_read(self._driver, """
+                    return arg.map(group => {
+                        for (const sel of group) {
+                            const html = document.querySelector(sel)?.outerHTML;
+                            if (html) return html;
+                        }
+                        return '';
+                    });
+                """, groups)
+                if any(parts):
+                    return "\n".join(parts)
+            except BrowserDriverError:
+                pass  # Preserve the original selector and whole-document fallbacks.
+        return super()._capture_dom_html(selectors)
+
+    def _betslip_leg_elements(self):
+        if not self._preparing_cdp():
+            return super()._betslip_leg_elements()
+        s = self._selectors
+        children = tuple(dict.fromkeys(("[data-event-id]", "[data-market-id]", "[data-selection-id]",
+                                       *s.betslip_selection_id, *s.betslip_match, *s.betslip_selection,
+                                       *s.betslip_odds, *s.betslip_suspended)))
+        # Spend the observation budget once. Subsequent reads, including post-blur, must be immediate.
+        wait_ms = min(750, int(1000 * self._action_timeout_s)) if self._await_ticket else 0
+        self._await_ticket = False
+        rows = _page_read(self._driver, _TICKET_JS, [wait_ms, ",".join(s.betslip_leg), children], wait=bool(wait_ms))
+        return [_ReadNode(row) for row in rows]
+
+    def _leg_identity(self, el, info, **kwargs):
+        if isinstance(el, _ReadNode):
+            # The odds audit can run between the first observation and identity binding.
+            fresh = self._betslip_leg_elements()
+            if len(fresh) != 1 or fresh[0].data != el.data:
+                return None
+        return super()._leg_identity(el, info, **kwargs)
 
     def _url_matches_requested(self) -> bool:
         return _fortuna_url_matches(self._requested_match_url, self._driver.url)
@@ -1072,28 +1309,22 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
 
     def _detect_2fa_challenge(self, body_low: str) -> Optional[str]:
         # The second step need not use autocomplete=one-time-code.
-        extra = 'input[name*="sms" i], input[name*="otp" i], input[id*="otp" i]'
         if isinstance(self._driver, ActiveCdpPageDriver):
-            match = _page_read(self._driver, """
-                const nodes = Array.from(document.querySelectorAll(arg.join(','))).filter(isVis);
-                return arg.find(s => nodes.some(n => n.matches(s))) ?? null;
-            """, (extra, *self._selectors.two_fa_selectors))
-            if match == extra:
+            match = (self._driver.otp if isinstance(self._driver, _HealthRead) else
+                     _page_read(self._driver, _OTP_JS, (_EXTRA_OTP, *self._selectors.two_fa_selectors)))
+            if match == _EXTRA_OTP:
                 return "fortuna_verification_input"
             if match:
                 return f"2fa_selector:{match}"
             return next((f"2fa_text:{m}" for m in _TWO_FA_TEXT_MARKERS if m in body_low), None)
-        if any(el.is_visible() for el in self._driver.query_all(extra)):
+        if any(el.is_visible() for el in self._driver.query_all(_EXTRA_OTP)):
             return "fortuna_verification_input"
         return super()._detect_2fa_challenge(body_low)
 
     def _detect_bookmaker_logged_out(self, body_raw: str) -> Optional[str]:
         if isinstance(self._driver, ActiveCdpPageDriver):
-            toasts, guest = _page_read(self._driver, """
-                const toasts = Array.from(document.querySelectorAll('.info-card__text'))
-                    .filter(isVis).map(n => n.innerText ?? n.textContent ?? '');
-                return [toasts, arg.find(sel => Array.from(document.querySelectorAll(sel)).some(isVis)) ?? null];
-            """, _GUEST_CONTROLS)
+            toasts, guest = (self._driver.guest if isinstance(self._driver, _HealthRead) else
+                             _page_read(self._driver, _GUEST_JS, _GUEST_CONTROLS))
         else:
             toasts = [el.inner_text() for el in self._driver.query_all(".info-card__text") if el.is_visible()]
             guest = next((sel for sel in _GUEST_CONTROLS
@@ -1118,7 +1349,8 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
         # 0. Verified live R21.2 authenticated header box (#user-box-view / #my-account-button / #user-box)
         displays = self._selectors.balance_display
         if isinstance(self._driver, ActiveCdpPageDriver) and displays:
-            snap = _page_read(self._driver, _HEADER_JS, (_HEADER_BOXES, displays, self._selectors.logged_in_indicators))
+            snap = (self._driver.header if isinstance(self._driver, _HealthRead) else
+                    _page_read(self._driver, _HEADER_JS, (_HEADER_BOXES, displays, self._selectors.logged_in_indicators)))
             if snap is not None:
                 matched_sel, raw, next_sel = snap
                 if not matched_sel:
@@ -1296,14 +1528,20 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
         self, el: BrowserElement, *, market: str, selection: str, market_id: Optional[str],
         selection_id: Optional[str], event_name: Optional[str],
     ) -> bool:
+        headings = _goal_headings(market, selection, event_name)
+        if not self._url_matches_requested():
+            return False
+        if type(el) is ActiveCdpElement and self._preparing_cdp():
+            el = _pick_read(el, headings)
+            if not el.is_visible():
+                return False
         return (
-            self._url_matches_requested()
-            and super()._pick_matches_request(
+            super()._pick_matches_request(
                 el, market=market, selection=selection, market_id=market_id,
                 selection_id=selection_id, event_name=event_name,
             )
             and self._native_pick_matches(el, selection_id, market_id)
-            and _goal_pick_matches(el, _goal_headings(market, selection, event_name), selection)
+            and _goal_pick_matches(el, headings, selection)
         )
 
     def _expand_collapsed_market_card(self, *, market: str, headings=None) -> Optional[bool]:
@@ -1396,7 +1634,18 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
                 remaining_polls -= 1
                 continue
             buttons = self._driver.query_all(css)
-            visible = [el for el in buttons if _ticket_visible(el)]
+            if len(buttons) == 1 and type(buttons[0]) is ActiveCdpElement and self._preparing_cdp():
+                pick = _pick_read(buttons[0], headings)
+                if pick.is_visible():
+                    if (not self._url_matches_requested() or _is_unsafe_control(pick)
+                            or not self._native_pick_matches(pick, selection_id, market_id)
+                            or not _goal_pick_matches(pick, headings, selection)):
+                        return css, []
+                    self._await_ticket = True
+                    return css, buttons
+                visible = []
+            else:
+                visible = [el for el in buttons if _ticket_visible(el)]
             if visible:
                 break
             if expanded is None and (first_poll or (remaining_polls and remaining_polls % 5 == 0)):
@@ -1422,6 +1671,8 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
             )
         if not self._url_matches_requested():
             return None, []
+        if self._preparing_cdp():
+            self._await_ticket = True
         return css, [
             el for el in visible if not _is_unsafe_control(el)
             and self._native_pick_matches(el, selection_id, market_id)
@@ -1470,11 +1721,8 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
     def _read_betslip_payout_cents(self) -> Optional[int]:
         # A CSS union returns one node for overlapping selectors, not one per match.
         selector = ",".join((*self._selectors.betslip_payout, ".betslip-financial"))
-        if isinstance(self._driver, ActiveCdpPageDriver):
-            text = _page_read(self._driver, """
-                const visible = Array.from(document.querySelectorAll(arg)).filter(isVis);
-                return visible.length === 1 ? visible[0].innerText ?? visible[0].textContent : null;
-            """, selector)
+        if self._preparing_cdp():
+            text = _page_read(self._driver, _PAYOUT_JS, [0, selector])
         else:
             nodes = self._driver.query_all(selector)
             if not nodes:
@@ -1486,6 +1734,10 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
                 return None
             text = visible[0].inner_text()
 
+        return self._parse_payout(text)
+
+    @staticmethod
+    def _parse_payout(text):
         # R21.3 includes total odds before the labelled payout. Never extract the
         # first number or a stray bold stake from a malformed financial summary.
         match = re.fullmatch(
@@ -1515,18 +1767,15 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
             stake_el._call_on_remote("function(){if (document.activeElement === this) this.blur();}")
         except Exception:
             pass
-        payout = self._read_betslip_payout_cents()
-        if _payout_matches_expected(payout, stake_cents, floor_pay, round_pay):
-            return payout
-        waited_ms = 0
-        while waited_ms < 450:
-            step_ms = min(30, 450 - waited_ms)
-            self._driver.wait_ms(step_ms)
-            waited_ms += step_ms
-            payout = self._read_betslip_payout_cents()
-            if _payout_matches_expected(payout, stake_cents, floor_pay, round_pay):
+        selector = ",".join((*self._selectors.betslip_payout, ".betslip-financial"))
+        deadline = time.monotonic() + 0.450
+        text = _page_read(self._driver, _PAYOUT_JS, [0, selector])
+        while True:
+            payout = self._parse_payout(text)
+            remaining = int((deadline - time.monotonic()) * 1000)
+            if remaining <= 0 or _payout_matches_expected(payout, stake_cents, floor_pay, round_pay):
                 return payout
-        return payout
+            text = _page_read(self._driver, _PAYOUT_JS, [remaining, selector, text], wait=True)
 
     def _read_candidate_odds(self, el: BrowserElement) -> Optional[Any]:
         # Prefer verified live span.odds-button__value-current first, then data-outcome JSON.

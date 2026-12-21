@@ -25,6 +25,8 @@ from ...arbitrage import allocation_presentation
 from ...models import CONFIRMED
 
 BOOK_KEYS = ("fortuna", "nike", "tipos", "synottip", "stake", "tipsport")
+# V1 import requires exactly its original six balances, including Stake.
+V2_BOOK_KEYS = (*BOOK_KEYS, "monacobet")
 
 _BOOK_ALIASES = {
     "fortuna": "fortuna", "fortunask": "fortuna",
@@ -839,6 +841,8 @@ class Ledger:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self._db = open_writer(self.path)
             verify(self._db)
+            from .bettracker_schema import _upgrade_account_books
+            _upgrade_account_books(self._db)
         except BaseException as exc:
             self.close()
             if isinstance(exc, Exception):

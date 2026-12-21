@@ -273,8 +273,10 @@ class TestActiveHoursEnforcementAndInFlightSafety(unittest.TestCase):
             nike=na,
             now_ref=now_ref,
             arm_live=arm_live,
-            with_real_ledger_and_telegram=False,
+            with_real_ledger_and_telegram=True,
+            max_stake_eur=8,
         )
+        stack.callback(bt_ledger.close)
         stack.callback(store.close)
         stack.callback(journal.close)
         return engine, store, fa, na
@@ -334,7 +336,7 @@ class TestActiveHoursEnforcementAndInFlightSafety(unittest.TestCase):
             t_late = _ts_sk(2026, 12, 16, 23, 25, 0)
             now_ref[0] = t_late
             self._refresh_sessions(store, t_late)
-            res_late = engine.execute_opportunity(_make_opp(now_ts=t_late), now_ts=t_late)
+            res_late = engine.execute_opportunity(_make_opp(opp_id="late", now_ts=t_late), now_ts=t_late)
             self.assertTrue(res_late.allowed)
             self.assertEqual(res_late.status, PilotAttemptStatus.HEDGED)
             self.assertEqual(store.get_today_live_count(now_ts=t_late), 2)
@@ -343,7 +345,7 @@ class TestActiveHoursEnforcementAndInFlightSafety(unittest.TestCase):
             t_0020 = _ts_sk(2026, 12, 17, 0, 20, 0)
             now_ref[0] = t_0020
             self._refresh_sessions(store, t_0020)
-            res_0020 = engine.execute_opportunity(_make_opp(now_ts=t_0020), now_ts=t_0020)
+            res_0020 = engine.execute_opportunity(_make_opp(opp_id="midnight", now_ts=t_0020), now_ts=t_0020)
             self.assertTrue(res_0020.allowed)
             self.assertEqual(res_0020.status, PilotAttemptStatus.HEDGED)
             self.assertEqual(store.get_today_live_count(now_ts=t_0020), 1)
@@ -366,7 +368,7 @@ class TestActiveHoursEnforcementAndInFlightSafety(unittest.TestCase):
             now_ref[0] = t_0315
             self._refresh_sessions(store, t_0315)
             store.update_config({"active_hours_enabled": False}, now_ts=t_0315)
-            res_247 = engine.execute_opportunity(_make_opp(now_ts=t_0315), now_ts=t_0315)
+            res_247 = engine.execute_opportunity(_make_opp(opp_id="always", now_ts=t_0315), now_ts=t_0315)
             self.assertTrue(res_247.allowed)
             self.assertEqual(res_247.status, PilotAttemptStatus.HEDGED)
             self.assertEqual(store.get_today_live_count(now_ts=t_0315), 2)
@@ -374,7 +376,7 @@ class TestActiveHoursEnforcementAndInFlightSafety(unittest.TestCase):
             # 7) Daily 3/day cap still enforced!
             t_0320 = _ts_sk(2026, 12, 17, 3, 20, 0)
             now_ref[0] = t_0320
-            res_3 = engine.execute_opportunity(_make_opp(now_ts=t_0320), now_ts=t_0320)
+            res_3 = engine.execute_opportunity(_make_opp(opp_id="third", now_ts=t_0320), now_ts=t_0320)
             self.assertTrue(res_3.allowed)
             self.assertEqual(store.get_today_live_count(now_ts=t_0320), 3)
             res_4 = engine.execute_opportunity(_make_opp(now_ts=t_0320 + 5), now_ts=t_0320 + 5)

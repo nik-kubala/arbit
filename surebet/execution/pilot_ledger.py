@@ -18,7 +18,7 @@ WITHOUT weakening any BetTracker v2 conservation or schema invariants:
   stock `decision(result='cancelled')` + `credit(gross=stake, fee=0)` ->
   `tickets.result='cancelled'`, `operations.state='fully_refunded'`, `pnl=0`.
 - Submit UNCERTAIN (Leg 1 or Leg 2): stock `record_external(submission='unknown')`
-  with `upper_minor=stake_cents` -> `tickets.submission='unknown'`,
+  with no proven upper bound -> `tickets.submission='unknown'`,
   `holds(kind='unknown_upper')`, unresolved `reviews(reason='unknown')`,
   `operations.state='submission_unknown'`.
 - Storno FAILED/UNCERTAIN or post-accept NEEDS_MANUAL: keeps Leg 1 accepted open
@@ -50,6 +50,7 @@ from ..inspector.redesign import bettracker_commands as _bt_cmd
 from ..inspector.redesign import bettracker_journal as _bt_journal
 from ..inspector.redesign.bettracker_store import BetError, _BOOK_ALIASES, _json
 from .journal import BalanceDeltaInsufficientError, StornoConfirmationError
+from .pilot_contracts import LIVE_CAPABILITIES
 from .storno import canonical_bookmaker
 
 __all__ = [
@@ -69,11 +70,12 @@ __all__ = [
 _CANON_TO_BT_BOOK: dict[str, str] = {
     "FortunaSK": "fortuna",
     "NikeSK": "nike",
+    "Tipos": "tipos",
+    "TipsportSK": "tipsport",
+    "Synottip": "synottip",
+    "MonacoBetSK": "monacobet",
 }
-_BT_BOOK_TO_CANON: dict[str, str] = {
-    "fortuna": "FortunaSK",
-    "nike": "NikeSK",
-}
+_BT_BOOK_TO_CANON = {v: k for k, v in _CANON_TO_BT_BOOK.items()}
 _ODDS_RE = re.compile(r"^[1-9][0-9]*(?:\.[0-9]*[1-9])?$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _STRONG_EVIDENCE_TYPES = frozenset({"operator_receipt", "account_history", "account_statement", "support", "legacy"})
@@ -212,7 +214,7 @@ def _unwrap_enum(value: Any) -> Any:
 
 
 def _normalize_bt_book(bookmaker: str) -> tuple[str, str]:
-    """Return `(canonical_name, bt_book_key)` for FortunaSK / NikeSK only."""
+    """Return `(canonical_name, bt_book_key)` for the SK ledger, not execution permission."""
     bookmaker = _unwrap_enum(bookmaker)
     if not isinstance(bookmaker, str) or not bookmaker.strip():
         raise PilotLedgerError("invalid_bookmaker", "bookmaker must be a non-empty string")
@@ -226,7 +228,7 @@ def _normalize_bt_book(bookmaker: str) -> tuple[str, str]:
             bt_key = alias
             canon = _BT_BOOK_TO_CANON[alias]
     if bt_key is None:
-        raise PilotLedgerError("unsupported_bookmaker", f"Micro-pilot only allows FortunaSK/NikeSK, got {bookmaker!r}")
+        raise PilotLedgerError("unsupported_bookmaker", "Unsupported SK ledger bookmaker")
     return canon, bt_key
 
 
@@ -422,7 +424,7 @@ class PilotStornoConfirmed:
 
 @dataclass(frozen=True)
 class PilotUncertainRecord:
-    """Uncertain submit outcome for Leg 1 or Leg 2 (never retried; holds upper-bound exposure)."""
+    """Unknown exposure: reserve the greatest evidence and block until reconciliation."""
 
     audit_attempt_id: str
     bookmaker: str
@@ -451,6 +453,7 @@ class PilotUncertainRecord:
     submitted_us: int | None = None
     observed_ticket_id: str | None = None
     observed_odds: Decimal | str | int | None = None
+    observed_cents: int | None = None
 
 
 @dataclass(frozen=True)
@@ -712,6 +715,7 @@ def _coerce_uncertain_record(raw: PilotUncertainRecord | Mapping[str, Any], *, n
         start=raw.get("start") if raw.get("start") is not None else raw.get("event_start_at"),
         submitted_us=int(submitted_us) if submitted_us is not None else None,
         observed_ticket_id=raw.get("observed_ticket_id"),
+        observed_cents=raw.get("observed_cents"),
         observed_odds=raw.get("observed_odds"),
     )
 
@@ -903,13 +907,13 @@ class PilotLedgerBridge:
     # -- account & version resolution ----------------------------------------
 
     def resolve_account_id(self, bookmaker: str) -> str:
-        """Resolve the EUR/scale=2 BetTracker v2 account UUID for FortunaSK or NikeSK."""
+        """Resolve an open EUR/scale=2 account. Recording facts is not permission to submit."""
         canon, bt_book = _normalize_bt_book(bookmaker)
         if bt_book in self._explicit_accounts:
             aid = self._explicit_accounts[bt_book]
             with self._ledger.locked() as db:
-                row = db.execute("SELECT id, book, currency, scale FROM accounts WHERE id=?", (aid,)).fetchone()
-            if row is None:
+                row = db.execute("SELECT id, book, currency, scale, status FROM accounts WHERE id=?", (aid,)).fetchone()
+            if row is None or row["status"] == "closed":
                 raise PilotLedgerError("account_not_found", f"Configured account {aid} for {canon} does not exist", status=404)
             if row["book"] != bt_book or row["currency"] != "EUR" or row["scale"] != 2:
                 raise PilotLedgerError(
@@ -938,6 +942,132 @@ class PilotLedgerBridge:
                 status=409,
             )
         return str(pool[0]["id"])
+
+    def exposure_cents(self, *, require_active=()) -> dict[str, int]:
+        """Open cost + holds, including unknown submissions and all accounts, even paused ones."""
+        ids = [self.resolve_account_id(b) for b in require_active]
+        amounts = dict.fromkeys(LIVE_CAPABILITIES, 0)
+        with self._ledger.locked() as db:
+            # Acknowledging a HALT is not proof of what happened at the bookmaker.
+            if ids and any(row[0] in _BT_BOOK_TO_CANON for row in db.execute(
+                "SELECT a.book FROM tickets t JOIN accounts a ON a.id=t.account "
+                "LEFT JOIN holds h ON h.ticket=t.id "
+                "WHERE t.submission IN ('intent_recorded','attempted','unknown','legacy_unverified') "
+                "OR h.kind IN ('intent','unknown','unknown_upper','legacy_unknown')"
+            )):
+                raise PilotLedgerError("unresolved_submit", "SK submission requires reconciliation")
+            if ids and (db.execute("SELECT stopped OR restore_pending FROM control WHERE id=1").fetchone()[0] or any(
+                not db.execute("SELECT 1 FROM accounts WHERE id=? AND status='active'", (aid,)).fetchone()
+                for aid in ids
+            )):
+                raise PilotLedgerError("ledger_unavailable", "Inactive ledger or bookmaker account")
+            for key, amount in db.execute(
+                "SELECT a.book, SUM(e.held+e.open_cost) FROM entries e JOIN accounts a ON a.id=e.account "
+                "WHERE a.currency='EUR' AND a.scale=2 GROUP BY a.book"
+            ):
+                if key in _BT_BOOK_TO_CANON:
+                    amounts[_BT_BOOK_TO_CANON[key]] = amount
+        return amounts
+
+    def recover_submit(self, claim):
+        """Close the crash gap between the dispatch claim and the independently committed BT fact."""
+        aid = claim["attempt_id"]
+        phase = claim["phase"]
+        prefix = phase.lower()
+        with self._ledger.locked() as db:
+            for step in (prefix + "_placed", prefix + "_unhedged", prefix + "_submit_uncertain"):
+                row = db.execute(
+                    "SELECT t.accepted_minor, a.book FROM events e JOIN tickets t ON e.ticket=t.id "
+                    "JOIN accounts a ON t.account=a.id WHERE e.request_id=?",
+                    (deterministic_pilot_uuid4(aid, step),),
+                ).fetchone()
+                if row:
+                    if row["book"] != _CANON_TO_BT_BOOK[claim["bookmaker"]]:
+                        raise PilotLedgerError("submit_mismatch", "Conflicting recovered submit")
+                    if step.endswith("_submit_uncertain"):
+                        return "AMBIGUOUS_SUBMIT"
+                    return "PARTIAL_ACCEPT" if row["accepted_minor"] < claim["cents"] else "ACCEPTED"
+        self.record_submit_uncertain(PilotUncertainRecord(
+            audit_attempt_id=aid, phase=phase, bookmaker=claim["bookmaker"], stake_cents=claim["cents"],
+            observed_cents=claim.get("observed_cents"),
+            effective_us=min(int(claim["submitted_at"] * 1_000_000), self._now_us()),
+            reason="crash_recovery_uncertain", sport="other", home="Home", away="Away",
+            outcome="unknown", leg1_op_id=claim["leg1_bt_op_id"] if phase == "LEG2" else None,
+        ))
+        return "AMBIGUOUS_SUBMIT"
+
+    def _validate_parent(self, op_id, child, attempt_id, *, complete=False):
+        with self._ledger.locked() as db:
+            rows = db.execute(
+                "SELECT a.book, e.data FROM tickets t JOIN accounts a ON t.account=a.id "
+                "JOIN events e ON e.ticket=t.id AND e.kind='pilot_meta' "
+                "WHERE t.op=? AND t.submission='accepted' AND e.request_id=?",
+                (op_id, deterministic_pilot_uuid4(attempt_id, "leg1_meta")),
+            ).fetchall()
+        if len(rows) != 1:
+            raise PilotLedgerError("not_found", "Missing accepted first leg", status=404)
+        if complete and json.loads(rows[0]["data"]).get("capped"):
+            raise PilotLedgerError("partial_accept", "A partial first leg cannot complete a hedge")
+        parent = _BT_BOOK_TO_CANON.get(rows[0][0])
+        if parent == child:
+            raise PilotLedgerError("invalid_leg2_bookmaker", "The hedge requires a distinct bookmaker")
+        if not parent or not LIVE_CAPABILITIES[parent].online_cancel_supported:
+            raise PilotLedgerError("leg1_mismatch", "Invalid parent bookmaker")
+
+    def reconcile_ticket(self, outcome: str, *, ticket_id: str, at_us: int, evidence_ref: str,
+                         gross_cents: int = 0, credit_ref: str | None = None,
+                         credited_us: int | None = None) -> dict[str, Any]:
+        """Full-ticket settlement. Never release exposure on postponement or an uncredited win."""
+        _bt_cmd.check_id(ticket_id)
+        at_us = _require_us(at_us, "at_us")
+        ref = _require_strict_bt_id(evidence_ref, "evidence_ref")
+        with self._ledger.locked() as db:
+            row = db.execute("SELECT t.*, a.book FROM tickets t JOIN accounts a ON t.account=a.id "
+                             "WHERE t.id=?", (ticket_id,)).fetchone()
+        if not row or row["book"] not in _BT_BOOK_TO_CANON or row["submission"] != "accepted":
+            raise PilotLedgerError("invalid_transition", "Expected an accepted SK ticket")
+        cost = row["accepted_minor"]
+        if at_us < row["accepted_us"] or at_us > self._now_us() or _is_balance_delta_label(ref):
+            raise PilotLedgerError("invalid_evidence", "Invalid receipt")
+        if type(gross_cents) is not int or gross_cents < 0:
+            raise PilotLedgerError("invalid_gross", "Expected non-negative integer cents")
+        states = {"WIN": "won", "LOSS": "lost", "VOID": "void", "PUSH": "refunded", "REFUND": "refunded"}
+        evidence = {"type": "operator_receipt", "reference": ref, "at_us": at_us}
+        ids = dict(op_id=row["op"], ticket_id=ticket_id, account_id=row["account"])
+        if outcome == "POSTPONED":
+            if row["result"] != "open" or gross_cents or credit_ref is not None or credited_us is not None:
+                raise PilotLedgerError("invalid_transition", "Postponement is not settlement")
+            return self._append_pilot_event(
+                request_id=deterministic_pilot_uuid4(ticket_id, "postponed:" + ref),
+                event_kind="pilot_postponed", event_data={"outcome": outcome},
+                effective_us=at_us, evidence=evidence, **ids)
+        if (outcome not in states or (outcome == "LOSS" and (gross_cents or credit_ref or credited_us))
+                or (outcome == "WIN" and gross_cents <= cost)
+                or (outcome in ("PUSH", "VOID", "REFUND") and gross_cents != cost)):
+            raise PilotLedgerError("invalid_settlement", "Invalid gross for ticket result")
+        if gross_cents:
+            credit_ref = _require_strict_bt_id(credit_ref, "credit_ref")
+            credited_us = at_us if credited_us is None else _require_us(credited_us, "credited_us")
+            if (ref.casefold() == credit_ref.casefold() or _is_balance_delta_label(credit_ref)
+                    or not at_us <= credited_us <= self._now_us()):
+                raise PilotLedgerError("invalid_credit", "Independent credit evidence required")
+
+        def apply(action, proof, **fields):
+            data = dict(op=row["op"], ticket=ticket_id, cost_minor=cost, **fields)
+            return self._replay_or_apply(
+                request_id=deterministic_pilot_uuid4(ticket_id, "settle:" + action),
+                action=action, data=dict(data, evidence=proof),
+                semantic_key=dict(action=action, evidence_ref=proof["reference"], **data), **ids)
+
+        decision = apply("decision", evidence, result=states[outcome], decided_us=at_us)
+        if gross_cents:
+            apply("credit", {"type": "account_history", "reference": credit_ref, "at_us": credited_us},
+                  decision_seq=decision["detail"]["seq"], gross_minor=gross_cents, fee_minor=0,
+                  credited_us=credited_us)
+        return self._append_pilot_event(
+            request_id=deterministic_pilot_uuid4(ticket_id, "settle:summary"),
+            event_kind="pilot_settlement", event_data={"outcome": outcome, "gross_cents": gross_cents},
+            effective_us=at_us, evidence=evidence, **ids)
 
     def _current_expected(
         self,
@@ -1069,6 +1199,7 @@ class PilotLedgerBridge:
                     "reason": ev_data.get("reason"),
                     "effective_us": ev_data.get("effective_us"),
                     "upper_minor": ev_data.get("upper_minor"),
+                    "observed_cents": (ev_data.get("observed") or {}).get("accepted_minor"),
                     "attempted_minor": ev_data.get("attempted_minor"),
                 })
             return base
@@ -1142,6 +1273,12 @@ class PilotLedgerBridge:
 
             ts_now = int(self._now_us())
             eff_us = ts_now if effective_us is None else int(effective_us)
+            if event_kind == "pilot_postponed" and not db.execute(
+                "SELECT 1 FROM tickets WHERE id=? AND submission='accepted' AND result='open' "
+                "AND NOT EXISTS (SELECT 1 FROM events WHERE ticket=? AND kind='decision')",
+                (ticket_id, ticket_id)
+            ).fetchone():
+                raise PilotLedgerError("invalid_transition", "Only open tickets can be postponed")
             n_counter = 0
             touched: dict[str, set[str]] = {"accounts": set(), "tickets": set(), "operations": set()}
 
@@ -1274,8 +1411,8 @@ class PilotLedgerBridge:
         fill = _coerce_leg_fill(fill, now_us=int(self._now_us()))
         attempt_id = _require_strict_bt_id(fill.audit_attempt_id, "audit_attempt_id")
         canon_book, _bt_book = _normalize_bt_book(fill.bookmaker)
-        if canon_book != "FortunaSK":
-            raise PilotLedgerError("invalid_leg1_bookmaker", f"Leg 1 must be FortunaSK, got {canon_book}")
+        if not LIVE_CAPABILITIES[canon_book].online_cancel_supported:
+            raise PilotLedgerError("invalid_leg1_bookmaker", "First leg cannot be cancelled online")
         ticket_ext_id = _require_strict_bt_id(fill.ticket_id, "ticket_id")
         stake_cents = _require_pos_cents(fill.stake_cents, "stake_cents")
         odds_str = canonical_bt_odds(fill.odds)
@@ -1368,6 +1505,7 @@ class PilotLedgerBridge:
                 "stake_cents": stake_cents,
                 "odds": odds_str,
                 "capped": bool(fill.capped),
+                "transition": "PARTIAL_ACCEPT" if fill.capped else "ACCEPTED",
                 "unverified_pilot_override": bool(fill.unverified_pilot_override),
                 "unverified_override_reasons": list(fill.unverified_override_reasons),
             },
@@ -1411,8 +1549,8 @@ class PilotLedgerBridge:
         if fill.audit_attempt_id.strip() != attempt_id:
             raise PilotLedgerError("attempt_mismatch", "leg2_fill.audit_attempt_id must match arb.audit_attempt_id")
         canon_book, _bt_book = _normalize_bt_book(fill.bookmaker)
-        if canon_book != "NikeSK":
-            raise PilotLedgerError("invalid_leg2_bookmaker", f"Leg 2 must be NikeSK, got {canon_book}")
+        if fill.capped:
+            raise PilotLedgerError("partial_accept", "A partial fill is not a complete hedge")
         leg2_ext_id = _require_strict_bt_id(fill.ticket_id, "leg2_ticket_id")
         leg2_stake = _require_pos_cents(fill.stake_cents, "leg2_stake_cents")
         leg2_odds_str = canonical_bt_odds(fill.odds)
@@ -1426,21 +1564,17 @@ class PilotLedgerBridge:
             "evidence_reference",
         )
 
-        # Verify Leg 1 exists, belongs to FortunaSK, is accepted, and matches external_id & stake
+        self._validate_parent(arb.leg1_op_id, canon_book, attempt_id, complete=True)
         with self._ledger.locked() as db:
             t1 = db.execute(
-                """SELECT t.id, t.op, t.submission, t.external_id, t.accepted_minor, a.book
+                """SELECT t.id, t.op, t.submission, t.external_id, t.accepted_minor, t.accepted_odds, a.book
                    FROM tickets t JOIN accounts a ON a.id = t.account WHERE t.id=?""",
                 (arb.leg1_bt_ticket_id,),
             ).fetchone()
             if t1 is None or t1["op"] != arb.leg1_op_id:
                 raise PilotLedgerError("not_found", "Leg 1 ticket/operation not found in BetTracker v2", status=404)
-            if t1["book"] != "fortuna":
-                raise PilotLedgerError(
-                    "leg1_mismatch",
-                    f"Leg 1 ticket {arb.leg1_bt_ticket_id} belongs to book={t1['book']!r}, expected 'fortuna'",
-                    status=409,
-                )
+            if t1["accepted_odds"] != leg1_odds_str:
+                raise PilotLedgerError("leg1_mismatch", "First leg odds mismatch", status=409)
             if t1["submission"] != "accepted" or t1["external_id"] != leg1_ext_id:
                 raise PilotLedgerError(
                     "leg1_mismatch",
@@ -1527,6 +1661,8 @@ class PilotLedgerBridge:
             "leg1_op_id": arb.leg1_op_id,
             "leg1_bt_ticket_id": arb.leg1_bt_ticket_id,
             "leg1_external_id": leg1_ext_id,
+            "leg1_bookmaker": _BT_BOOK_TO_CANON[t1["book"]],
+            "leg2_bookmaker": canon_book,
             "leg1_stake_cents": leg1_stake,
             "leg1_odds": leg1_odds_str,
             "leg2_op_id": leg2_op_id,
@@ -1574,8 +1710,8 @@ class PilotLedgerBridge:
         _bt_cmd.check_id(storno.leg1_bt_ticket_id)
         leg1_ext_id = _require_strict_bt_id(storno.leg1_ticket_id, "leg1_ticket_id")
         canon_book, bt_book = _normalize_bt_book(storno.bookmaker)
-        if canon_book != "FortunaSK":
-            raise StornoConfirmationError(f"Leg 1 storno must be FortunaSK, got {canon_book!r}")
+        if not LIVE_CAPABILITIES[canon_book].online_cancel_supported:
+            raise StornoConfirmationError("Online cancellation unsupported")
         refunded_cents = _require_pos_cents(storno.refunded_cents, "refunded_cents")
         cancelled_us = _require_us(storno.cancelled_us, "cancelled_us")
         refunded_us = _require_us(storno.refunded_us, "refunded_us")
@@ -1744,14 +1880,11 @@ class PilotLedgerBridge:
         phase = str(_unwrap_enum(rec.phase) or "").strip().upper()
         if phase not in ("LEG1", "LEG2"):
             raise PilotLedgerError("invalid_phase", f"phase must be LEG1 or LEG2, got {rec.phase!r}")
-        expected_book = "FortunaSK" if phase == "LEG1" else "NikeSK"
-        if canon_book != expected_book:
-            raise PilotLedgerError(
-                "invalid_phase_bookmaker",
-                f"Phase {phase} requires {expected_book}, got {canon_book}",
-            )
+        if phase == "LEG1" and (not LIVE_CAPABILITIES[canon_book].online_cancel_supported or rec.leg1_op_id):
+            raise PilotLedgerError("invalid_phase_bookmaker", "Invalid first leg")
         if rec.leg1_op_id is not None:
             _bt_cmd.check_id(rec.leg1_op_id)
+            self._validate_parent(rec.leg1_op_id, canon_book, attempt_id)
         stake_cents = _require_pos_cents(rec.stake_cents, "stake_cents")
         effective_us = _require_us(rec.effective_us, "effective_us")
         reason = _safe_bt_text(rec.reason, fallback=f"pilot_{phase.lower()}_submit_uncertain", max_len=256)
@@ -1763,11 +1896,12 @@ class PilotLedgerBridge:
         details: dict[str, Any] = {
             "reason": reason,
             "effective_us": effective_us,
-            "upper_minor": stake_cents,
             "attempted_minor": stake_cents,
             "evidence": evidence,
         }
         observed: dict[str, Any] = {}
+        if rec.observed_cents is not None:
+            observed["accepted_minor"] = _require_pos_cents(rec.observed_cents, "observed_cents")
         if rec.observed_ticket_id:
             observed["external_id"] = _require_strict_bt_id(rec.observed_ticket_id, "observed_ticket_id")
         if rec.observed_odds is not None:
@@ -1818,7 +1952,8 @@ class PilotLedgerBridge:
             "evidence_ref": ev_ref,
             "reason": reason,
             "effective_us": effective_us,
-            "upper_minor": stake_cents,
+            "upper_minor": None,
+            "observed_cents": rec.observed_cents,
             "attempted_minor": stake_cents,
         }
         reply = self._replay_or_apply(
@@ -1843,6 +1978,7 @@ class PilotLedgerBridge:
             request_id=deterministic_pilot_uuid4(attempt_id, f"{phase.lower()}_uncertain_meta"),
             event_kind="pilot_submit_uncertain",
             event_data={
+                "transition": "AMBIGUOUS_SUBMIT",
                 "audit_attempt_id": attempt_id,
                 "phase": phase,
                 "bookmaker": canon_book,
@@ -1878,8 +2014,8 @@ class PilotLedgerBridge:
         _bt_cmd.check_id(req.leg1_bt_ticket_id)
         leg1_ext_id = _require_strict_bt_id(req.leg1_ticket_id, "leg1_ticket_id")
         canon_book, bt_book = _normalize_bt_book(req.bookmaker)
-        if canon_book != "FortunaSK":
-            raise PilotLedgerError("invalid_leg1_bookmaker", f"Leg 1 manual intervention must be FortunaSK, got {canon_book}")
+        if not LIVE_CAPABILITIES[canon_book].online_cancel_supported:
+            raise PilotLedgerError("invalid_leg1_bookmaker", "Invalid first leg")
         effective_us = _require_us(req.effective_us, "effective_us")
         due_us = _require_us(req.storno_deadline_us, "storno_deadline_us") if req.storno_deadline_us is not None else None
         status_tag = _safe_bt_text(req.status, fallback="NEEDS_MANUAL", max_len=64)
@@ -2003,8 +2139,6 @@ class PilotLedgerBridge:
         attempt_id = _require_strict_bt_id(rec.audit_attempt_id, "audit_attempt_id")
         _bt_cmd.check_id(rec.leg1_op_id)
         canon_book, _bt_book = _normalize_bt_book(rec.bookmaker)
-        if canon_book != "NikeSK":
-            raise PilotLedgerError("invalid_leg2_bookmaker", f"Unhedged Leg 2 must be NikeSK, got {canon_book}")
         leg2_ext_id = _require_strict_bt_id(rec.ticket_id, "ticket_id")
         leg2_stake = _require_pos_cents(rec.stake_cents, "stake_cents")
         leg2_odds_str = canonical_bt_odds(rec.odds)
@@ -2020,10 +2154,7 @@ class PilotLedgerBridge:
         )
         safe_reason = _safe_bt_text(rec.reason, fallback="leg2_unhedged_manual_required", max_len=320)
 
-        with self._ledger.locked() as db:
-            parent_op = db.execute("SELECT id FROM operations WHERE id=?", (rec.leg1_op_id,)).fetchone()
-            if parent_op is None:
-                raise PilotLedgerError("not_found", f"Leg 1 operation {rec.leg1_op_id} not found", status=404)
+        self._validate_parent(rec.leg1_op_id, canon_book, attempt_id)
 
         account_id = self.resolve_account_id(canon_book)
         evidence: dict[str, Any] = {"type": ev_type, "reference": ev_ref, "at_us": accepted_us}
@@ -2104,6 +2235,7 @@ class PilotLedgerBridge:
                 "stake_cents": leg2_stake,
                 "odds": leg2_odds_str,
                 "capped": bool(rec.capped),
+                "transition": "PARTIAL_ACCEPT" if rec.capped else "UNHEDGED",
                 "unverified_pilot_override": bool(rec.unverified_pilot_override),
                 "reason": safe_reason,
                 "storno_deadline_us": due_us,

@@ -294,6 +294,9 @@ class TestR31cUncapDryRunAndEligibility(unittest.TestCase):
         with _tmp_root() as td:
             root = Path(td)
             store, engine, _f, _n = _make_pair_engine(root, live_mode=True)
+            from .tests_pilot_engine import _test_ledger
+            ledger, engine.ledger_bridge = _test_ledger(root, lambda: T0)
+            self.addCleanup(ledger.close)
             try:
                 for i in range(3):
                     res = engine.execute_opportunity(_make_opp(opp_id=f"live-{i}"), now_ts=T0 + i)

@@ -798,10 +798,13 @@ class PrepareLegResult:
     metadata: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_META)
     # Only the cached browser result retains the proof. Metadata crosses the broker boundary.
     _leg_identity: Optional[_LegIdentity] = field(default=None, repr=False, compare=False)
+    storno_available: Optional[bool] = None
 
     def __post_init__(self) -> None:
         if type(self.ready) is not bool:
             raise TypeError("PrepareLegResult.ready must be a bool")
+        if self.storno_available is not None and type(self.storno_available) is not bool:
+            raise TypeError("storno_available must be bool or None")
         if not isinstance(self.status, AdapterPrepareStatus):
             raise TypeError("PrepareLegResult.status must be an AdapterPrepareStatus")
         if not isinstance(self.anomaly_code, AnomalyCode):

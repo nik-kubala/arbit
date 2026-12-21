@@ -394,7 +394,7 @@ def _interrupted_mock_worker(tmp: str, phase: str) -> None:
     """Exit only this disposable test child, without context-manager cleanup."""
     fa = MockPilotAdapter(PILOT_LEG1_BOOKMAKER)
     na = MockPilotAdapter(PILOT_LEG2_BOOKMAKER)
-    engine, store, _, _, _, _ = _setup_live_engine(tmp, fortuna=fa, nike=na)
+    engine, store, _, _, _, _ = _setup_live_engine(tmp, fortuna=fa, nike=na, with_real_ledger_and_telegram=True)
     if phase in ("before_first_reply", "after_first_reply"):
         target, method = fa, "submit_leg"
     elif phase == "before_store_receipt":
@@ -497,9 +497,10 @@ class TestProcessRecovery(unittest.TestCase):
                 child.close()
                 fa = MockPilotAdapter(PILOT_LEG1_BOOKMAKER)
                 na = MockPilotAdapter(PILOT_LEG2_BOOKMAKER)
-                engine, store, journal, _, _, _ = _setup_live_engine(
-                    tmp, fortuna=fa, nike=na, now_ref=[T0 + 30], arm_live=False,
+                engine, store, journal, _, _, ledger = _setup_live_engine(
+                    tmp, fortuna=fa, nike=na, now_ref=[T0 + 30], arm_live=False, with_real_ledger_and_telegram=True,
                 )
+                self.addCleanup(ledger.close)
                 try:
                     cfg = store.get_config()
                     self.assertTrue(cfg.halted)
@@ -531,9 +532,11 @@ class TestStopBoundaries(unittest.TestCase):
         self.fa = MockPilotAdapter(PILOT_LEG1_BOOKMAKER)
         self.na = MockPilotAdapter(PILOT_LEG2_BOOKMAKER)
         self.clock = [now]
-        self.engine, self.store, journal, self.audit, _, _ = _setup_live_engine(
+        self.engine, self.store, journal, self.audit, _, ledger = _setup_live_engine(
             tmp.name, fortuna=self.fa, nike=self.na, now_ref=self.clock, allow_unverified=allow_unverified,
+            with_real_ledger_and_telegram=True,
         )
+        self.addCleanup(ledger.close)
         self.addCleanup(self.store.close)
         self.addCleanup(journal.close)
 
@@ -575,10 +578,13 @@ class TestStopBoundaries(unittest.TestCase):
                     adapter.submit_status = PilotSubmitStatus.UNCERTAIN
                 observations = []
 
+                record = self.engine._safe_ledger
+
                 def observe(method, payload):
                     if method == "record_submit_uncertain":
                         cfg = self.store.get_config()
                         observations.append((payload["phase"], cfg.halted, cfg.live_enabled, cfg.halted_attempt_id))
+                    return record(method, payload)
 
                 with patch.object(self.engine, "_safe_ledger", side_effect=observe):
                     result = self.engine.execute_opportunity(_make_opp())

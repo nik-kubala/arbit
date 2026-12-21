@@ -15,7 +15,7 @@ import uuid
 from decimal import Decimal, InvalidOperation
 
 from .bettracker_reports import boundaries as _boundaries, completed_weeks as _completed_weeks, verdict_metrics
-from .bettracker_store import BOOK_KEYS, BetError, _json
+from .bettracker_store import V2_BOOK_KEYS, BetError, _json
 
 
 _STATUSES = ("active", "paused", "restricted", "reconcile", "closed")
@@ -393,7 +393,7 @@ def apply(tx, action, data):
 def _account(tx, data):
     book, alias = data.get("book"), data.get("alias")
     currency, scale = data.get("currency"), data.get("scale")
-    if book not in BOOK_KEYS:
+    if book not in V2_BOOK_KEYS:
         raise _invalid("Neznáma stávkovka")
     if not isinstance(alias, str) or not alias.strip():
         raise _invalid("Alias účtu je povinný")

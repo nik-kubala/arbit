@@ -547,6 +547,7 @@ def _spa_match_ready_js(
     )
     if bookmaker == "FortunaSK":
         body = (
+            "if (location.href.toLowerCase().includes('logout-rg')) return 'logout_rg';"
             f"if (norm(location.pathname) !== {norm_target}) return false;"
             " if (hasAny('header#header svg.spinner')) return false;"
             " if (!((anyVis('div#user-box-view') && hasAny('button.odds-button[data-id]')) || anyVis('button#login-btn'))) return false;"
@@ -759,10 +760,28 @@ def _try_spa_goto(
         pre_fp=pre_fp,
         expected_event_id=expected_event_id,
     )
+    in_page = bookmaker == "FortunaSK" and callable(getattr(driver, "_send", None))
+    if in_page:
+        # Keep the same URL, spinner and pre-navigation fingerprint proof inside the renderer.
+        ready_js = """new Promise((resolve, reject) => {
+            const observer = new MutationObserver(() => check(false));
+            const timer = setTimeout(() => check(true), %d);
+            function stop() { clearTimeout(timer); observer.disconnect(); }
+            function check(timeout) {
+                try {
+                    const state = %s;
+                    if (!state && !timeout) return;
+                    stop();
+                    resolve(state);
+                } catch (e) { stop(); reject(e); }
+            }
+            observer.observe(document, {subtree:true, childList:true, attributes:true});
+            check(false);
+        })""" % (int(timeout_s * 1000), ready_js)
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         try:
-            verdict = _eval_driver_js(driver, ready_js)
+            verdict = _eval_driver_js(driver, ready_js, await_promise=True) if in_page else _eval_driver_js(driver, ready_js)
         except Exception:
             verdict = False
         if verdict == "logout_rg":
@@ -786,6 +805,8 @@ def _try_spa_goto(
             except Exception:
                 pass
             return NavigationResponse(url=url, status=200, content_type="text/html")
+        if in_page:
+            break
         time.sleep(poll_interval_s)
     return None
 
@@ -907,11 +928,14 @@ def _has_dualsoft_oopif_target(client: Any) -> bool:
     return False
 
 
-def _eval_driver_js(driver: Any, js: str) -> Any:
+def _eval_driver_js(driver: Any, js: str, *, await_promise: bool = False) -> Any:
     """Evaluate a JS expression via CDP ``Runtime.evaluate`` (falling back to mock ``evaluate``)."""
     send_fn = getattr(driver, "_send", None)
     if callable(send_fn):
-        res = send_fn("Runtime.evaluate", {"expression": js, "returnByValue": True})
+        params = {"expression": js, "returnByValue": True}
+        if await_promise:
+            params["awaitPromise"] = True
+        res = send_fn("Runtime.evaluate", params)
         if not isinstance(res, Mapping) or res.get("exceptionDetails"):
             return False
         result_obj = res.get("result")
@@ -2958,14 +2982,6 @@ def _serialize_prepare_result(
     exp_odds = getattr(res, "expected_odds", None)
     max_cents = getattr(res, "max_stake_cents", getattr(res, "max_stake_cap_cents", None))
     storno_avail = getattr(res, "storno_available", None)
-    if storno_avail is None:
-        try:
-            _ensure_repo_on_syspath()
-            from surebet.execution.storno import get_storno_rule
-
-            storno_avail = get_storno_rule(str(getattr(res, "bookmaker", ""))).is_verified_online_cancellable
-        except Exception:
-            storno_avail = True
     meta = dict(getattr(res, "metadata", None) or {})
     if browser_mode is not None:
         meta["browser_mode"] = browser_mode
@@ -3002,10 +3018,10 @@ def _serialize_prepare_result(
 
 def _serialize_submit_result(res: Any) -> dict[str, Any]:
     obs_odds = getattr(res, "observed_odds", getattr(res, "accepted_odds", None))
-    acc_odds = getattr(res, "accepted_odds", obs_odds)
+    acc_odds = getattr(res, "accepted_odds", None)
     acc_cents = getattr(res, "accepted_stake_cents", getattr(res, "accepted_cents", None))
     return {
-        "status": _enum_str(getattr(res, "status", "REJECTED")),
+        "status": _enum_str(getattr(res, "status", "UNCERTAIN")),
         "bookmaker": str(getattr(res, "bookmaker", "")),
         "dry_run": bool(getattr(res, "dry_run", True)),
         "observed_at": getattr(res, "observed_at", time.time()),
@@ -4282,6 +4298,10 @@ class ExecBrokerHandler:
                 prep = self._submit_ready.get(bookmaker)
                 if prep is not self._prepared_cache.get(bookmaker):
                     prep = None
+                elif not eff_dry and prep is not None:
+                    # Consume before handing off: a lost response must not allow replay.
+                    self._submit_ready.pop(bookmaker)
+                    self._prepare_blocked.add(bookmaker)
             if prep is None or not getattr(prep, "ready", False) or not self._bookmaker_slot_ready_for_submit(bookmaker):
                 return _json_err(409, "not_prepared", f"Noha {bookmaker} nie je pripravená v aktívnom prehliadači.")
             try:

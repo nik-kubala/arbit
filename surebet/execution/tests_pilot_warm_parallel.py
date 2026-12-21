@@ -148,6 +148,7 @@ class _FakeWarmAdapter:
         self.recheck_calls: list[dict[str, Any]] = []
         self.clear_betslip_calls: int = 0
         self.submit_calls: list[dict[str, Any]] = []
+        self.ticket_seq = 0
         self.cancel_calls: list[dict[str, Any]] = []
         self.health_calls: int = 0
 
@@ -229,7 +230,9 @@ class _FakeWarmAdapter:
                 ts=now,
             )
         status = AdapterPrepareStatus.READY if self.live_odds >= min_acceptable_odds else AdapterPrepareStatus.ODDS_DROPPED
+
         return PrepareLegResult(
+            storno_available=status == AdapterPrepareStatus.READY,
             ready=(status == AdapterPrepareStatus.READY),
             status=status,
             bookmaker=self.bookmaker,
@@ -348,12 +351,13 @@ class _FakeWarmAdapter:
         self.event_log.append(("submit_end", self.bookmaker, t_end))
         if self.on_submit_end is not None:
             self.on_submit_end(self.bookmaker)
+        self.ticket_seq += 1
         return SubmitLegResult(
             status=AdapterSubmitStatus.ACCEPTED,
             bookmaker=self.bookmaker,
             dry_run=False,
             observed_at=now,
-            ticket_id=f"TKT-{self.bookmaker}-001",
+            ticket_id=f"TKT-{self.bookmaker}-{self.ticket_seq:03d}",
             accepted_stake_cents=prepared.stake_eur * 100,
             accepted_odds=prepared.observed_odds,
             accepted_at=now,
@@ -1334,7 +1338,10 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
             journal_a = ExecutionJournal(root / "journal_a.sqlite3")
             self.addCleanup(journal_a.close)
             _seed_logged_in_sessions(store_a, now_ts)
-            store_a.update_config({"mode": "live"}, now_ts=now_ts, env=live_env)
+            store_a.update_config({"mode": "live", "max_stake_eur": 10}, now_ts=now_ts, env=live_env)
+            from .tests_pilot_engine import _test_ledger
+            ledger, bridge = _test_ledger(root, lambda: t_live[0])
+            self.addCleanup(ledger.close)
 
             with _ExecBrokerThread(sock_a, handler_a):
                 ec = UnixSocketExecClient(sock_a)
@@ -1342,6 +1349,7 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
                 engine = PilotEngine(
                     store=store_a,
                     journal=journal_a,
+                    ledger_bridge=bridge,
                     audit_store=UnixSocketExecAuditStore(ec),
                     fortuna_adapter=UnixSocketBookmakerAdapter("FortunaSK", ec),
                     nike_adapter=UnixSocketBookmakerAdapter("NikeSK", ec),
@@ -1385,16 +1393,16 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
                 self.assertEqual(drivers_a["FortunaSK"].url, "about:blank")
                 self.assertEqual(drivers_a["NikeSK"].url, "about:blank")
 
-                # --- Part A2: Post-Leg-1 Nike odds shift slightly (2.15 -> 2.08, still profitable!) -> in-place adjust! ---
+                # --- Part A2: a favourable move still permits an in-place adjustment. ---
                 t_live[0] = now_ts + 2.0
                 adapters_a["FortunaSK"].prep_barrier = threading.Barrier(2, timeout=3.0)
                 adapters_a["NikeSK"].prep_barrier = adapters_a["FortunaSK"].prep_barrier
-                adapters_a["NikeSK"].recheck_odds = Decimal("2.08")
+                adapters_a["NikeSK"].recheck_odds = Decimal("2.18")
                 prep_count_before = len(adapters_a["NikeSK"].prepare_calls)
                 recheck_count_before = len(adapters_a["NikeSK"].recheck_calls)
                 opp_a2 = arb_opp_to_pilot_opportunity(_make_arb_opp(now_ts + 2.0), now_ts=now_ts + 2.0)
                 assert opp_a2 is not None
-                res_a2 = engine.execute_opportunity(opp_a2, now_ts=now_ts + 2.0)
+                res_a2 = engine.execute_opportunity(replace(opp_a2, opportunity_id="improved"), now_ts=now_ts + 2.0)
                 self.assertEqual(res_a2.status, PilotAttemptStatus.HEDGED, res_a2.reason)
                 # Only 1 full prepare_leg (initial parallel prep), followed by fast in-place recheck adjustment!
                 self.assertEqual(len(adapters_a["NikeSK"].prepare_calls) - prep_count_before, 1)
@@ -1411,7 +1419,7 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
 
                 opp_b = arb_opp_to_pilot_opportunity(_make_arb_opp(now_ts + 5.0), now_ts=now_ts + 5.0)
                 assert opp_b is not None
-                res_b = engine.execute_opportunity(opp_b, now_ts=now_ts + 5.0)
+                res_b = engine.execute_opportunity(replace(opp_b, opportunity_id="dropped"), now_ts=now_ts + 5.0)
                 self.assertEqual(res_b.status, PilotAttemptStatus.STORNO_CONFIRMED, res_b.reason)
                 self.assertEqual(len(adapters_a["FortunaSK"].submit_calls), 1)
                 self.assertEqual(len(adapters_a["NikeSK"].submit_calls), 0)
@@ -1431,7 +1439,7 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
 
                 opp_c = arb_opp_to_pilot_opportunity(_make_arb_opp(now_ts + 10.0), now_ts=now_ts + 10.0)
                 assert opp_c is not None
-                res_c = engine.execute_opportunity(opp_c, now_ts=now_ts + 10.0)
+                res_c = engine.execute_opportunity(replace(opp_c, opportunity_id="stopped"), now_ts=now_ts + 10.0)
                 self.assertEqual(res_c.status, PilotAttemptStatus.STORNO_CONFIRMED, res_c.reason)
                 self.assertEqual(len(adapters_a["FortunaSK"].submit_calls), 1)
                 self.assertEqual(len(adapters_a["NikeSK"].submit_calls), 0)

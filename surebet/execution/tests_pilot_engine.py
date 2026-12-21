@@ -199,6 +199,20 @@ def _make_opp(
     )
 
 
+def _test_ledger(tmp, clock):
+    path = Path(tmp) / "bettracker.sqlite3"
+    new = not path.exists()
+    os.chmod(tmp, 0o700)
+    now = lambda: int(clock() * 1_000_000)
+    if new:
+        bt_migrate(None, path, now=now())
+    ledger = Ledger(path, now=now)
+    if new:
+        for book in ("fortuna", "nike"):
+            bt_configure(ledger, book, now())
+    return ledger, PilotLedgerBridge(ledger, now_us=now)
+
+
 def _setup_live_engine(
     tmp: str,
     *,
@@ -228,13 +242,7 @@ def _setup_live_engine(
     telegram_notifier: Any = None
 
     if with_real_ledger_and_telegram:
-        bt_path = Path(tmp) / "bettracker.sqlite3"
-        os.chmod(tmp, 0o700)
-        bt_migrate(None, bt_path, now=int(clock() * 1_000_000))
-        bt_ledger = Ledger(bt_path, now=lambda: int(clock() * 1_000_000))
-        bt_configure(bt_ledger, "fortuna", int(clock() * 1_000_000))
-        bt_configure(bt_ledger, "nike", int(clock() * 1_000_000))
-        ledger_bridge = PilotLedgerBridge(bt_ledger, now_us=lambda: int(clock() * 1_000_000))
+        bt_ledger, ledger_bridge = _test_ledger(tmp, clock)
         telegram_notifier = PilotTelegramNotifier(transport=lambda text: (sent_msgs.append(text) or ("successes", True)), clock=clock)
 
     engine = PilotEngine(
@@ -1088,7 +1096,7 @@ class TestPilotEngineExecutionFlows(unittest.TestCase):
             journal.close()
             bt_ledger.close()
 
-    def test_leg1_capped_fractional_cents_preserves_cents_and_hedges_whole_euro_leg2(self) -> None:
+    def test_leg1_capped_fractional_cents_preserves_cents_and_cancels_without_leg2(self) -> None:
         with _tmp_root() as tmp:
             fa = MockPilotAdapter(PILOT_LEG1_BOOKMAKER, submit_status=PilotSubmitStatus.CAPPED, submit_accepted_cents=413)
             na = MockPilotAdapter(PILOT_LEG2_BOOKMAKER)
@@ -1097,12 +1105,11 @@ class TestPilotEngineExecutionFlows(unittest.TestCase):
             )
             assert bt_ledger is not None
             res = engine.execute_opportunity(_make_opp(price1="2.20", price2="2.10"), now_ts=T0)
-            self.assertEqual(res.status, PilotAttemptStatus.HEDGED)
+            self.assertEqual(res.status, PilotAttemptStatus.STORNO_CONFIRMED)
             self.assertEqual(res.leg1_accepted_cents, 413)
-            assert res.leg2_accepted_cents is not None
-            self.assertEqual(res.leg2_accepted_cents % 100, 0)
-            self.assertLessEqual(res.leg1_accepted_cents + res.leg2_accepted_cents, 1500)
-            self.assertGreater(res.guaranteed_net_cents or 0, 0)
+            self.assertFalse(na.submit_calls)
+            self.assertEqual(len(fa.cancel_calls), 1)
+            self.assertEqual(engine.ledger_bridge.exposure_cents()["FortunaSK"], 0)
             self.assertIn("4.13 €", msgs[0])
             with bt_ledger.locked() as db:
                 bt_journal.verify(db)
@@ -1249,12 +1256,10 @@ class TestPilotEngineExecutionFlows(unittest.TestCase):
             journal.close()
             bt_ledger.close()
 
-        # 3b) NikeSK 2FA/CAPTCHA during post-Leg-1 re-prepare AFTER Leg 1 filled (capped) -> FortunaSK storno runs to save Leg 1, AND circuit-breaker latches HALT!
+        # 3b) NikeSK challenge on re-check after a full fill -> cancel Fortuna and latch HALT.
         with _tmp_root() as tmp:
             fa = MockPilotAdapter(
                 PILOT_LEG1_BOOKMAKER,
-                submit_status=PilotSubmitStatus.CAPPED,
-                submit_accepted_cents=400,
                 cancel_mode="valid_dual_proof",
             )
 
@@ -1657,8 +1662,6 @@ class TestAgAdaptersFnCompatAndAuditSecurity(unittest.TestCase):
         with _tmp_root() as tmp:
             fa = MockPilotAdapter(
                 PILOT_LEG1_BOOKMAKER,
-                submit_status=PilotSubmitStatus.CAPPED,
-                submit_accepted_cents=400,
                 cancel_mode="valid_dual_proof",
             )
 
@@ -1935,6 +1938,7 @@ class TestAgAdaptersFnCompatAndAuditSecurity(unittest.TestCase):
                     "status": _AgPrep.READY,
                     "live_odds": None,
                     "observed_odds": Decimal("2.15"),
+                    "storno_available": True,
                     "observed_at": "2026-12-16T11:00:01Z",
                 }
 
@@ -1942,7 +1946,7 @@ class TestAgAdaptersFnCompatAndAuditSecurity(unittest.TestCase):
                 if dry_run:
                     return _ShadowSubmitResp(status=_AgSubmit.DRY_RUN_HALT, ticket_id=None, accepted_stake_cents=None)
                 assert pilot_guard is not None and pilot_guard["armed"]
-                return _ShadowSubmitResp(status=_AgSubmit.ACCEPTED)
+                return _ShadowSubmitResp(status=_AgSubmit.ACCEPTED, accepted_at=T0 + 2, observed_at=T0 + 2)
 
             def cancel_leg_online(
                 self,
@@ -2032,6 +2036,8 @@ class TestAgAdaptersFnCompatAndAuditSecurity(unittest.TestCase):
             journal = ExecutionJournal(Path(tmp) / "j.sqlite3")
             audit_store = PilotAuditStore(Path(tmp) / "audit", max_attempts=1)
             try:
+                ledger, bridge = _test_ledger(tmp, lambda: T0)
+                self.addCleanup(ledger.close)
                 # Verify PilotEngine forwards pilot_guard_factory AND wraps kwarg-style adapter even though it defines bookmaker & query_ticket_status!
                 na = MockPilotAdapter(PILOT_LEG2_BOOKMAKER, submit_status=PilotSubmitStatus.REJECTED)
                 eng = PilotEngine(
@@ -2041,6 +2047,7 @@ class TestAgAdaptersFnCompatAndAuditSecurity(unittest.TestCase):
                     fortuna_adapter=ag,
                     nike_adapter=na,
                     pilot_guard_factory=guard_factory,
+                    ledger_bridge=bridge,
                     env={PHASE_B_LIVE_EXECUTION_ENV: "1"},
                     clock=lambda: T0,
                 )
@@ -2232,7 +2239,7 @@ class TestAgAdaptersFnCompatAndAuditSecurity(unittest.TestCase):
     def test_verifier_p1_5_capped_eq_planned_clock_skew_and_leg1_rejected_critical_anomaly(self) -> None:
         from surebet.execution.pilot_contracts import PilotSubmitResult
 
-        # 1) CAPPED status with accepted_cents == planned_s1 + clock skew (accepted_at < submitted_at) MUST succeed cleanly!
+        # 1) A CAPPED receipt is not a full-fill guarantee, even at the requested amount.
         with _tmp_root() as tmp:
             class _SkewCappedEqAdapter(MockPilotAdapter):
                 def submit_leg(self, request: Any, *, dry_run: bool = True, audit: Any = None) -> Any:
@@ -2256,14 +2263,15 @@ class TestAgAdaptersFnCompatAndAuditSecurity(unittest.TestCase):
             )
             try:
                 res = engine.execute_opportunity(_make_opp(), now_ts=T0)
-                self.assertEqual(res.status, PilotAttemptStatus.HEDGED)
+                self.assertEqual(res.status, PilotAttemptStatus.STORNO_CONFIRMED)
                 self.assertFalse(res.halt_triggered)
+                self.assertFalse(na.submit_calls)
+                self.assertEqual(len(fa.cancel_calls), 1)
                 assert bt_ledger is not None
                 with bt_ledger.locked() as db:
                     bt_journal.verify(db)
                 ops = bt_ledger.read("operations", {})["items"]
-                self.assertEqual(len(ops), 2)
-                self.assertTrue(all(op["state"] == "all_accepted" for op in ops))
+                self.assertEqual([op["state"] for op in ops], ["fully_refunded"])
             finally:
                 store.close()
                 journal.close()
@@ -2790,7 +2798,10 @@ class TestRound2ReviewRegressions(unittest.TestCase):
                     )
 
             na = _MismatchStakeNikeAdapter(PILOT_LEG2_BOOKMAKER)
-            engine, store, journal, _, _, _ = _setup_live_engine(tmp, fortuna=fa, nike=na)
+            engine, store, journal, _, _, ledger = _setup_live_engine(
+                tmp, fortuna=fa, nike=na, with_real_ledger_and_telegram=True
+            )
+            self.addCleanup(ledger.close)
             try:
                 res = engine.execute_opportunity(_make_opp(price1="2.15", price2="2.10"), now_ts=T0)
                 self.assertEqual(res.status, PilotAttemptStatus.STORNO_CONFIRMED)
@@ -3335,7 +3346,7 @@ class TestRound2ReviewRegressions(unittest.TestCase):
                         "live_odds": "2.50",
                         "stake_eur": stake_eur,
                         "prepare_token": f"nk-bs-{self._call_idx}",
-                        "observed_at": T0 + 0.1 * self._call_idx,
+                        "observed_at": T0 + 0.3 * self._call_idx,
                     }
 
                 def submit_leg(

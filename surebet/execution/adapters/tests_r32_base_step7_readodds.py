@@ -1071,6 +1071,15 @@ class TestFortunaPayoutRecalcRetryR32d(unittest.TestCase):
             p_idx["i"] += 1
             return payouts[idx]
 
+        def payout_snapshot(driver, body, args, *, wait=False):
+            from .fortuna import _PAYOUT_JS
+            if body != _PAYOUT_JS:
+                return None
+            if wait and p_idx["i"] >= len(payouts):
+                driver.wait_ms(args[0])
+            cents = next_payout()
+            return None if cents is None else f"Výhra: {cents // 100},{cents % 100:02d} EUR"
+
         leg_info = {
             "selection_id": "ufo:opt:1yr-0jc-000-00",
             "market_text": "Víťaz zápasu",
@@ -1102,6 +1111,9 @@ class TestFortunaPayoutRecalcRetryR32d(unittest.TestCase):
             patch.object(adapter, "_capture_dom_html", return_value="<div></div>"),
             patch.object(adapter, "_safe_screenshot", return_value=None),
         ):
+            self.enterContext(patch("surebet.execution.adapters.fortuna._page_read", side_effect=payout_snapshot))
+            clock = self.enterContext(patch("surebet.execution.adapters.fortuna.time"))
+            clock.monotonic.side_effect = lambda: sum(driver.waits_ms) / 1000
             res = adapter.prepare_leg(
                 match_url="https://www.ifortuna.sk/stavkovanie/basketbal/cesko/a-b",
                 market="Víťaz zápasu",
@@ -1117,7 +1129,7 @@ class TestFortunaPayoutRecalcRetryR32d(unittest.TestCase):
         res, drv, remote_calls, payout_reads = self._run_fortuna(stake_eur=2, payouts=[680, 680, 680, 272])
         self.assertTrue(res.ready, res.reason)
         self.assertTrue(any("blur" in fn for fn in remote_calls))
-        self.assertEqual(drv.waits_ms, [30, 30])
+        self.assertEqual(drv.waits_ms, [])
         self.assertEqual(payout_reads, 4)
 
     def test_matching_680_first_read_has_zero_overhead(self) -> None:

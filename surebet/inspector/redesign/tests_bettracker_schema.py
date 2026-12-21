@@ -149,6 +149,7 @@ def _pending_bet(bet_id="bt_neg", stake_f=10.0, stake_t=10.0):
 def run():
     with tempfile.TemporaryDirectory() as tmp:
         _empty(Path(tmp))
+        _extend_accounts(Path(tmp))
         _pending_case(Path(tmp))
         _settled_cancelled(Path(tmp))
         _negative_and_broken(Path(tmp))
@@ -158,6 +159,43 @@ def run():
         _strict_and_writer(Path(tmp))
         _v1_unchanged(Path(tmp))
     print("Schéma, migrácia, záloha a obnova BetTrackera v2 prešli")
+
+
+def _extend_accounts(tmp):
+    from unittest.mock import patch
+    from ..tests_bettracker_v2 import request
+    from .bettracker_statements import normalize_bookmaker
+    from .bettracker_store import Ledger
+
+    source = tmp / "old-books.sqlite3"
+    _raw_v1(source, {}, [], [])
+    path = tmp / "upgrade.sqlite3"
+    old = tuple(sql.replace(",'monacobet'", "") for sql in schema._V2_DDL)
+    with patch.object(schema, "_V2_DDL", old):
+        receipt = schema.migrate(source, path, now=NOW_US)
+    db = _writer(path)
+    try:
+        before = tuple(map(tuple, db.execute("SELECT * FROM accounts ORDER BY id")))
+        assert len(before) == len(BOOK_KEYS)
+        assert "monacobet" not in db.execute("SELECT sql FROM sqlite_schema WHERE name='accounts'").fetchone()[0]
+    finally:
+        db.close()
+
+    assert normalize_bookmaker("MonacoBetSK") == "monacobet"
+    cmd = request("account", dict(book="monacobet", alias="A", currency="EUR", scale=2))
+    for replay in (False, True):
+        ledger = Ledger(path)
+        try:
+            assert ledger.apply("owner", cmd)["duplicate"] is replay
+            with ledger.locked() as db:
+                assert db.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+                assert not db.execute("PRAGMA foreign_key_check").fetchall()
+                assert schema._read_v2_receipt(db)[1] == receipt
+                assert tuple(map(tuple, db.execute(
+                    "SELECT * FROM accounts WHERE book!='monacobet' ORDER BY id"))) == before
+                assert db.execute("SELECT status FROM accounts WHERE book='monacobet'").fetchone()[0] == "reconcile"
+        finally:
+            ledger.close()
 
 
 def _empty(tmp):
