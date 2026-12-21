@@ -2,6 +2,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from playwright.sync_api import sync_playwright
 
@@ -9,6 +10,7 @@ from ..audit import AuditRecorder, read_attempt
 from ..adapter import CancelTicketRequest
 from .base import AdapterPrepareStatus, AdapterSubmitStatus, PilotLockError, StornoStatus
 from .tipsport import TipsportSKAdapter
+from .tests_r33_tt import ARGS, OfflineCase, SPORT_HTML
 
 URL = 'https://www.tipsport.sk/kurzy/zapas/futbal-a-b/123/co-sa-tipuje'
 HTML = '''<!doctype html><meta charset=utf-8>
@@ -152,3 +154,26 @@ class TipsportTests(unittest.TestCase):
         self.assertFalse(self.page.evaluate('!!window.cancelled'))
         with self.assertRaises(PilotLockError):
             self.adapter.cancel_leg_online('TS-12345', dry_run=False)
+
+
+class TipsportDryRunBlurPayoutTests(OfflineCase):
+    def test_delayed_payout_requires_unchanged_pick(self):
+        self.docs[URL] = SPORT_HTML.replace(
+            '<span data-atid="txtPossibleWin">10.50 EUR</span>',
+            '<span id="win">Možná výhra 10,05 €</span>').replace(
+                '<input ', '<input onblur="window.recalculating=true" ')
+        for swap in ('', 'r.dataset.atid = "oppRow||788||456||2.10||123"',
+                     'r.innerHTML = r.innerHTML.replace("2.10", "1.89")'):
+            with self.subTest(swap=swap):
+                def advance(_ms):
+                    self.assertTrue(self.page.evaluate('window.recalculating'))
+                    self.page.locator('[data-atid^=oppRow]').evaluate(
+                        'r => {document.querySelector("#win").textContent="Možná výhra 10,50 €";' + swap + '}')
+
+                with patch.object(self.driver, 'wait_ms', advance):
+                    leg = self.adapter(URL).prepare_leg(URL, **ARGS)
+                self.assertEqual(leg.ready, not swap, leg.reason)
+                if not swap:
+                    self.assertEqual(leg.potential_payout_cents, 1050)
+                    self.assertEqual(self.page.locator('input').input_value(), '5')
+                self.assertEqual(self.page.evaluate('[picks, submits]'), [1, 0])

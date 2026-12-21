@@ -64,6 +64,9 @@ class TiposTest(unittest.TestCase):
         session = self.context.new_cdp_session(page)
 
         class Driver(ActiveCdpPageDriver):
+            def screenshot(self, **kwargs):
+                return None
+
             def _send(self, method, params=None, *, timeout=None):
                 return session.send(method, params or {})
 
@@ -101,6 +104,49 @@ class TiposTest(unittest.TestCase):
         self.page.evaluate('ticketWrapper.tickets[0].selections[0].key="other"')
         self.assertFalse(adapter.clear_prepared_leg(leg))
         self.assertEqual(self.page.evaluate('ticketWrapper.tickets[0].selections[0].key'), 'other')
+
+    def _tab_switch_hook(self, *, misbind=False):
+        self.page.add_init_script('''document.addEventListener("DOMContentLoaded", () => {
+            document.querySelectorAll('[data-test-role="game-group-tabs__item"]').forEach(t =>
+                t.addEventListener('click', () => {
+                    document.querySelectorAll('[data-test-role="game-group-tabs__item"]')
+                        .forEach(x => x.classList.remove('selected'));
+                    t.classList.add('selected');
+                    document.querySelector('.event-detail-content').innerHTML = '';
+                }));
+        });''')
+        if misbind:
+            self.page.add_init_script('''document.addEventListener("DOMContentLoaded", () => {
+                const content = document.querySelector('.event-detail-content');
+                new MutationObserver(() => {
+                    const el = content.querySelector('[data-harness-price="correct"]');
+                    if (el && el.firstElementChild.textContent === 'Tím 2 (+3.5)')
+                        el.firstElementChild.textContent = 'Tím 2 (+3.0)';
+                }).observe(content, {childList:true});
+            });''')
+
+    def test_cdp_tab_switch_correct_second_tab_and_misbound_no_click(self):
+        args = self.args | {'market': 'Handicap', 'selection': 'Tím 2 (+3.5)',
+                            'market_id': '778', 'selection_id': '2'}
+        for misbind in (False, True):
+            with self.subTest(misbind=misbind):
+                self.page.close()
+                self.page = self.context.new_page()
+                self._tab_switch_hook(misbind=misbind)
+                adapter = self._cdp_adapter()
+                leg = adapter.prepare_leg(**args, fixture='555')
+                clicks = self.page.evaluate('window.__clicks.map(c => c.price || c.text || c.tag)')
+                if misbind:
+                    self.assertFalse(leg.ready)
+                    self.assertEqual(clicks, ['Handicap'])
+                    self.assertEqual(self.page.evaluate('ticketWrapper.tickets[0].selections'), [])
+                else:
+                    self.assertTrue(leg.ready, leg.reason)
+                    self.assertEqual(clicks, ['Handicap', 'correct', 'INPUT'])
+                    self.assertEqual(
+                        self.page.evaluate('ticketWrapper.tickets[0].selections[0].key'), '555-0-24-778_2')
+                    self.assertEqual(leg.potential_payout_cents, 1470)
+                    self.assertTrue(adapter.clear_prepared_leg(leg))
 
     def test_cookie_exact_pick_stake_and_halt(self):
         self.server.configure(cookie_banner=True)

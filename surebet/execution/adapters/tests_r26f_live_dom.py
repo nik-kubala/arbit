@@ -789,6 +789,9 @@ console.log(JSON.stringify({{
                 self._items = items
                 self._stake_el = stake_el
                 self.waits = []
+            def _send(self, method, params):
+                # DOM-only driver: exercise the selector fallback without a CDP transport.
+                return {}
             @property
             def url(self):
                 return self._url

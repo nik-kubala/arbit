@@ -1632,22 +1632,37 @@ class _MemoReadOnlyDriver:
         return self._cache[key]
 
 
+_CONTROL_ATTRS = ("data-harness-trap", "data-unsafe-action", "type", "aria-label")
+
+
+def _control_snapshot(el: ActiveCdpElement, extra: tuple[str, ...] = ()):
+    names = _CONTROL_ATTRS + extra
+    snap = el._call_on_remote(_CDP_STAKE_FIELD_SNAPSHOT_JS, [{"value": names}])
+    if (not isinstance(snap, Mapping) or not isinstance(snap.get("attrs"), Mapping)
+            or not isinstance(snap.get("inner_text"), str) or not all(k in snap["attrs"] for k in names)):
+        raise BrowserDriverError("Incomplete control snapshot")
+    return snap["attrs"], snap["inner_text"]
+
+
+def _unsafe_control_values(attrs, text):
+    return bool(
+        attrs["data-harness-trap"] is not None or attrs["data-unsafe-action"] is not None
+        or (attrs["type"] or "").strip().lower() == "submit"
+        or _SUBMIT_TRAP_LABEL_RE.fullmatch(_norm_text(attrs["aria-label"]))
+        or _SUBMIT_TRAP_LABEL_RE.fullmatch(_norm_text(text))
+    )
+
+
 def _is_unsafe_control(el: BrowserElement) -> bool:
     """Check whether an element looks like a submit/storno button or trap (never clicked during selection pick)."""
-    if el.get_attribute("data-harness-trap") is not None:
+    if type(el) is ActiveCdpElement:
+        return _unsafe_control_values(*_control_snapshot(el))
+    if el.get_attribute("data-harness-trap") is not None or el.get_attribute("data-unsafe-action") is not None:
         return True
-    if el.get_attribute("data-unsafe-action") is not None:
+    if (el.get_attribute("type") or "").strip().lower() == "submit":
         return True
-    el_type = (el.get_attribute("type") or "").strip().lower()
-    if el_type == "submit":
-        return True
-    aria = _norm_text(el.get_attribute("aria-label"))
-    txt = _norm_text(el.inner_text())
-    if aria and _SUBMIT_TRAP_LABEL_RE.fullmatch(aria):
-        return True
-    if txt and _SUBMIT_TRAP_LABEL_RE.fullmatch(txt):
-        return True
-    return False
+    return bool(_SUBMIT_TRAP_LABEL_RE.fullmatch(_norm_text(el.get_attribute("aria-label")))
+                or _SUBMIT_TRAP_LABEL_RE.fullmatch(_norm_text(el.inner_text())))
 
 
 @dataclass(frozen=True)
@@ -1660,14 +1675,32 @@ class _LegIdentity:
 
 def _native_ids(el: BrowserElement) -> Optional[tuple]:
     """Record both sources: losing a child ID is a change even if the row still agrees."""
-    evidence = []
-    for attr in ("data-event-id", "data-market-id", "data-selection-id"):
-        own = el.get_attribute(attr)
-        children = el.query_all(f"[{attr}]")
-        if len(children) > 1 or (own is not None and not own.strip()):
+    names = ("data-event-id", "data-market-id", "data-selection-id")
+    if type(el) is ActiveCdpElement:
+        try:
+            rows = el._call_on_remote("""function(names) {
+                if (!this.isConnected) return null;
+                return names.map(k => {
+                    const children = this.querySelectorAll('[' + k + ']');
+                    return [this.getAttribute(k), children.length, children[0]?.getAttribute(k) ?? null];
+                });
+            }""", [{"value": names}])
+        except BrowserDriverError:
+            # Reparenting can invalidate the node between reading odds and proving identity.
             return None
-        child = children[0].get_attribute(attr) if children else None
-        if children and (not child or not child.strip() or (own is not None and own != child)):
+        if not isinstance(rows, list) or len(rows) != len(names):
+            return None
+    else:
+        rows = []
+        for attr in names:
+            own = el.get_attribute(attr)
+            children = el.query_all(f"[{attr}]")
+            rows.append((own, len(children), children[0].get_attribute(attr) if children else None))
+    evidence = []
+    for own, count, child in rows:
+        if count > 1 or (own is not None and not own.strip()):
+            return None
+        if count and (not child or not child.strip() or (own is not None and own != child)):
             return None
         evidence.append((own, child))
     return tuple(evidence)
@@ -1916,6 +1949,7 @@ class BaseBrowserExecutionAdapter:
     """Shared active browser execution engine for logged-in Phase B bookmakers."""
 
     BOOKMAKER: str = ""
+    _payout_may_blur = False
 
     def __init__(
         self,
@@ -2777,6 +2811,20 @@ class BaseBrowserExecutionAdapter:
         return []
 
     def _is_betslip_clean_empty(self) -> tuple[bool, str]:
+        s = self._selectors
+        if isinstance(self._driver, ActiveCdpPageDriver) and s.betslip_empty_texts:
+            # Only short-circuit on affirmative wrapper text with no competing evidence anywhere.
+            blockers = _join_safe_css((*s.betslip_leg, *s.betslip_remove_marker, *s.betslip_count))
+            if blockers and ":scope" not in blockers:
+                root = self._betslip_root()
+                if type(root) is ActiveCdpElement:
+                    text = root._call_on_remote("""function(blockers) {
+                        if (!this.isConnected || this.ownerDocument.querySelector(blockers)) return null;
+                        return this.innerText;
+                    }""", [{"value": blockers}])
+                    scope_txt = _norm_ci(text)
+                    if scope_txt and any(_norm_ci(t) in scope_txt for t in s.betslip_empty_texts):
+                        return True, "ok"
         legs = self._betslip_leg_elements()
         if legs:
             return False, f"betslip_has_existing_legs:{len(legs)}"
@@ -3157,6 +3205,17 @@ class BaseBrowserExecutionAdapter:
 
     def _pick_matches_request(self, el, *, market, selection, market_id, selection_id, event_name) -> bool:
         """Source-specific checks may veto the same candidate, never choose a replacement."""
+        if type(el) is ActiveCdpElement:
+            attrs, text = _control_snapshot(el, ("data-selection-id", "data-market-id", "data-suspended",
+                                                 "disabled", "aria-disabled"))
+            return (
+                bool(selection_id and selection_id.strip())
+                and attrs["data-selection-id"] in (None, selection_id)
+                and (not market_id or attrs["data-market-id"] in (None, market_id))
+                and (attrs["data-suspended"] or "").strip().lower() != "true"
+                and attrs["disabled"] is None and (attrs["aria-disabled"] or "").strip().lower() != "true"
+                and not _unsafe_control_values(attrs, text)
+            )
         return (
             bool(selection_id and selection_id.strip())
             and el.get_attribute("data-selection-id") in (None, selection_id)
@@ -4387,6 +4446,8 @@ class BaseBrowserExecutionAdapter:
         )
         if (
             final_slip_unpatched
+            # A post-blur DOM signature cannot attest the pre-blur pick or React ticket.
+            and not self._payout_may_blur
             and stake_sel
             and isinstance(self._driver, ActiveCdpPageDriver)
             and isinstance(stake_el, ActiveCdpElement)
@@ -4554,12 +4615,12 @@ class BaseBrowserExecutionAdapter:
         return self._is_betslip_clean_empty()
 
     def _wait_for_empty(self) -> tuple[bool, str]:
-        ok, reason = False, "clear_timeout"
+        ok, reason = self._confirmed_empty()
         for _ in range(25):
-            self._driver.wait_ms(30)
-            ok, reason = self._confirmed_empty()
             if ok:
                 break
+            self._driver.wait_ms(30)
+            ok, reason = self._confirmed_empty()
         return ok, reason
 
     @_hit_proof_scope
@@ -4646,8 +4707,10 @@ class BaseBrowserExecutionAdapter:
                         meta=meta,
                     )
                     return False
-                self._driver.wait_ms(150)
                 ok, _r = self._is_betslip_clean_empty()
+                if not ok:
+                    self._driver.wait_ms(150)
+                    ok, _r = self._is_betslip_clean_empty()
                 self._record_audit(
                     audit=eff_audit,
                     leg=leg,
@@ -4704,8 +4767,10 @@ class BaseBrowserExecutionAdapter:
                     meta=meta,
                 )
                 return False
-            self._driver.wait_ms(120)
             ok, _r = self._is_betslip_clean_empty()
+            if not ok:
+                self._driver.wait_ms(120)
+                ok, _r = self._is_betslip_clean_empty()
             if ok:
                 self._record_audit(
                     audit=eff_audit,

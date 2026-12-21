@@ -118,17 +118,22 @@ _IS_VIS_JS = '''function isVis(el) {
   return Boolean(r && r.width > 0 && r.height > 0);
 }'''
 
-_SCAN_VISIBLE_RATES_JS = '''(arg) => {
+_UNIQUE_TEXT_JS = '''function uniqueText(root, sel) {
+  const els = root.querySelectorAll(sel);
+  return els.length === 1 && isVis(els[0]) ? els[0].innerText.trim() : null;
+}'''
+
+_SCAN_VISIBLE_RATES_JS = '''(arg, pinned) => {
   ''' + _FIBER_WALK_JS + '''
   ''' + _IS_VIS_JS + '''
   const keyRe = new RegExp('^(?:' + arg.pattern + ')$');
-  const els = document.querySelectorAll(arg.rate_sel);
+  const els = pinned ? [pinned] : document.querySelectorAll(arg.rate_sel);
   const matches = [];
   for (let idx = 0; idx < els.length; idx++) {
     const e = els[idx];
-    if (!isVis(e)) continue;
+    if (pinned && (!e.isConnected || !e.matches(arg.rate_sel) || e.closest('form,button,a'))) continue;
     const key = walkFiber(e, mp => mp?.oddKey != null ? mp.oddKey : undefined);
-    if (typeof key !== 'string' || !keyRe.test(key)) continue;
+    if (typeof key !== 'string' || !keyRe.test(key) || !isVis(e)) continue;
     let bad = null;
     const tips = e.querySelectorAll('[id^="tooltip_eventDetail_"]');
     if (tips.length > 1 || (tips.length === 1 && tips[0].id !== 'tooltip_eventDetail_' + key)) bad = 'tooltip';
@@ -167,6 +172,10 @@ _SCAN_VISIBLE_RATES_JS = '''(arg) => {
       label_text: lines.length === 2 ? lines[0] : null,
       odds_text: lines.length === 2 ? lines[1] : null,
     });
+  }
+  if (pinned) {
+    ''' + _UNIQUE_TEXT_JS + '''
+    return { matches, title: uniqueText(document, '.event-detail-title') };
   }
   return { matches };
 }'''
@@ -350,10 +359,7 @@ class _TiposPreparation(BaseBrowserExecutionAdapter):
     def _wrapper(self):
         # Same affirmative OTB-off requirement as tools/prefill.js, even when logged in.
         # Live Tipos mounts ticketWrapper on fiber depth >= 1 and holds multiple tickets (e.g. 5).
-        roots = self.driver.query_all('.ticket-main-wrapper')
-        if len(roots) != 1:
-            return None
-        return _evaluate(roots[0], '''() => {
+        probe = '''() => {
           const roots = document.querySelectorAll('.ticket-main-wrapper');
           if (roots.length !== 1) return null;
           ''' + _FIBER_WALK_JS + '''
@@ -379,7 +385,12 @@ class _TiposPreparation(BaseBrowserExecutionAdapter):
             }
           }
           return [allLogged, anyOtb, keys];
-        }''')
+        }'''
+        result = _eval_page_js(self.driver, probe)
+        if result is not _JS_UNSUPPORTED:
+            return result
+        roots = self.driver.query_all('.ticket-main-wrapper')
+        return _evaluate(roots[0], probe) if len(roots) == 1 else None
 
     @staticmethod
     def _wrapper_selection_matches(keys, target_key, event_id, selection_id):
@@ -598,7 +609,7 @@ class _TiposPreparation(BaseBrowserExecutionAdapter):
                     self._target = None
                     return []
                 cur_label, cur_odds_text = _rate_parts(el)
-                live_odds = self._read_candidate_odds(el)
+                live_odds = parse_odds_decimal(cur_odds_text)
                 expected_odds = parse_odds_decimal(odds_text)
                 if not live_odds:
                     self._scan_rejected = True
@@ -606,7 +617,7 @@ class _TiposPreparation(BaseBrowserExecutionAdapter):
                     self._target = None
                     return []
                 if (not cur_label or _norm_ci(cur_label) != _norm_ci(label_text)
-                        or live_odds != expected_odds or parse_odds_decimal(cur_odds_text) != expected_odds):
+                        or live_odds != expected_odds):
                     self._scan_rejected = True
                     self._last_scan_reject_reason = 'stale_index'
                     self._target = None
@@ -882,6 +893,27 @@ class _TiposPreparation(BaseBrowserExecutionAdapter):
         return parse_odds_decimal(odds_text)
 
     def _read_betslip_payout_cents(self):
+        if isinstance(self.driver, ActiveCdpPageDriver):
+            # One fresh read per poll, including the Betsys summary fallback.
+            snap = _eval_page_js(self.driver, '''sel => {
+                ''' + _IS_VIS_JS + _UNIQUE_TEXT_JS + '''
+                const roots = document.querySelectorAll('.ticket-main-wrapper');
+                if (roots.length !== 1) return null;
+                const root = roots[0];
+                let payouts = root.querySelectorAll(sel);
+                if (!payouts.length) payouts = document.querySelectorAll(sel);
+                const direct = Array.from(payouts).filter(isVis);
+                if (direct.length) return direct.length === 1 ? direct[0].innerText : null;
+                return Array.from(root.querySelectorAll('.ticket-summary-item')).filter(isVis)
+                    .map(el => [uniqueText(el,'.label-text'), uniqueText(el,'.fake-input .value')]);
+            }''', ','.join(self._selectors.betslip_payout))
+            if snap is not _JS_UNSUPPORTED:
+                if isinstance(snap, str):
+                    return parse_eur_cents(snap)
+                if not isinstance(snap, list):
+                    return None
+                values = [v for k, v in snap if _norm_ci(k) in ('eventuálna výhra', 'možná výhra')]
+                return parse_eur_cents(values[0]) if len(values) == 1 and values[0] else None
         payout = super()._read_betslip_payout_cents()
         if payout is not None:
             return payout
@@ -903,23 +935,38 @@ class _TiposPreparation(BaseBrowserExecutionAdapter):
     def _read_betslip_leg_info(self, leg_el):
         info = super()._read_betslip_leg_info(leg_el)
         w = self._wrapper()
-        game_raw = _text(leg_el, '.game-name') or ''
-        game_lines = [ln.strip() for ln in game_raw.splitlines() if ln.strip()]
-        if len(game_lines) == 2:
-            mkt_txt, tip_txt = game_lines
+        if isinstance(leg_el, ActiveCdpElement):
+            fields = _evaluate(leg_el, '''e => {
+                ''' + _IS_VIS_JS + _UNIQUE_TEXT_JS + '''
+                if (!e.isConnected) return null;
+                return [e.getAttribute('data-selection-id'), uniqueText(e,'.event-name'),
+                        uniqueText(e,'.game-name'), uniqueText(e,'.game-name > span:first-child'),
+                        uniqueText(e,'.game-name > span:last-child'), uniqueText(e,'.tip-rate')];
+            }''')
+            if not fields:
+                info.update(suspended=True, live_odds=None)
+                return info
+            sid, event, game_raw, mkt_txt, tip_txt, odds = fields
         else:
+            sid = leg_el.get_attribute('data-selection-id')
+            event = _text(leg_el, '.event-name')
+            game_raw = _text(leg_el, '.game-name')
             mkt_txt = _text(leg_el, '.game-name > span:first-child')
             tip_txt = _text(leg_el, '.game-name > span:last-child')
+            odds = _text(leg_el, '.tip-rate')
+        game_lines = [ln.strip() for ln in (game_raw or '').splitlines() if ln.strip()]
+        if len(game_lines) == 2:
+            mkt_txt, tip_txt = game_lines
         if (not self._on_event() or not self._target or not w or w[0] is not True or w[1] is not False
                 or not self._wrapper_selection_matches(w[2], self._target[0], self._event_id, self._target[5])
-                or leg_el.get_attribute('data-selection-id') not in (None, self._target[5])
-                or _norm_dash(_text(leg_el, '.event-name')) != _norm_dash(self._target[1])
+                or sid not in (None, self._target[5])
+                or _norm_dash(event) != _norm_dash(self._target[1])
                 or _norm_ci(mkt_txt) != _norm_ci(self._target[2])
                 or _norm_ci(tip_txt) != _norm_ci('Tip: ' + self._target[3])):
             info['suspended'] = True
         elif not info['suspended']:
             info['selection_id'] = self._target[5]
-        info['live_odds'] = parse_odds_decimal(_text(leg_el, '.tip-rate'))
+        info['live_odds'] = parse_odds_decimal(odds)
         return info
 
     def _verify_betslip_leg_matches(self, leg_info, *, selection, selection_id):
@@ -970,6 +1017,7 @@ class TiposDryRunAdapter(_TiposPreparation):
     """Cold CDP slot. No cookie interaction, authentication, submission or cancellation."""
 
     _event_pattern = re.compile(r'https://tipkurz\.etipos\.sk/zapas/([0-9]+)(?:c[a-zA-Z0-9]+)?')
+    _payout_may_blur = True
 
     def __init__(self, driver, **kwargs):
         if not isinstance(driver, ActiveCdpPageDriver):
@@ -978,7 +1026,8 @@ class TiposDryRunAdapter(_TiposPreparation):
         self._event_id = self._target = None
 
     def _rates_loaded(self):
-        return bool(self.driver.query_all(_RATE))
+        found = _eval_page_js(self.driver, 'sel => !!document.querySelector(sel)', _RATE)
+        return bool(self.driver.query_all(_RATE)) if found is _JS_UNSUPPORTED else found is True
 
     def _read_logged_in_and_balance(self):
         w = self._wrapper()
@@ -1030,22 +1079,17 @@ class TiposDryRunAdapter(_TiposPreparation):
                 or not self.check_session_health(record_audit=False).healthy
                 or not self._is_betslip_clean_empty()[0]):
             return False
-        return _evaluate(el, '''(e, key) => {
-            ''' + _FIBER_WALK_JS + '''
-            const foundKey = walkFiber(e, mp => mp?.oddKey != null ? mp.oddKey : undefined);
-            const oddObj = walkFiber(e, mp => {
-                for (const field of ['odd', 'odd1', 'oddX', 'odd2']) {
-                    const o = mp?.[field];
-                    if (o && typeof o === 'object' && o.key === key) return o;
-                }
-                return undefined;
-            });
-            const tips = e.querySelectorAll('[id^="tooltip_eventDetail_"]');
-            const tipOk = tips.length === 0 || (tips.length === 1 && tips[0].id === 'tooltip_eventDetail_' + key);
-            const suspOk = !oddObj || oddObj.isSuspended == null || oddObj.isSuspended === false;
-            return e.isConnected && !e.closest('form,button,a') && e.classList.contains('selectable')
-                && foundKey === key && tipOk && suspOk;
-        }''', self._target[0]) is True
+        key, title, market, label, _, _ = self._target
+        probe = _evaluate(el, '(e,arg) => (' + _SCAN_VISIBLE_RATES_JS + ')(arg,e)',
+                          {'rate_sel': _RATE, 'pattern': re.escape(key)})
+        if (not isinstance(probe, dict) or _norm_dash(probe.get('title')) != _norm_dash(title)
+                or len(probe.get('matches', [])) != 1):
+            return False
+        rate = probe['matches'][0]
+        return (rate['key'] == key and rate['bad'] is None and rate['selectable'] is True
+                and _norm_ci(rate['hdr_text']) == _norm_ci(market)
+                and _norm_ci(rate['label_text']) == _norm_ci(label)
+                and (rate['odd_name'] is None or _norm_ci(rate['odd_name']) == _norm_ci(label)))
 
     def _read_betslip_payout_cents(self):
         # Live Tipos Betsys commits/formats stake & recalculates Eventuálna výhra on input blur.

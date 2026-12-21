@@ -681,6 +681,19 @@ class TestTelegramParityDryRunAndLiveIsolation(unittest.TestCase):
             self.assertIn("no_profitable_whole_euro_allocation", res.live_would_skip_reasons)
             store.close()
 
+    def test_first_leg_price_drop_erases_profit_at_barrier(self) -> None:
+        with _tmp_root() as td:
+            store, engine, _f, _n = _build_engine(
+                Path(td), live_mode=False, allow_unverified_pilot=False, prep_odds1="1.30", prep_odds2="4.33"
+            )
+            try:
+                opp = _make_pilot_opp(opp_id="first-drop", market="ah_+5.5", price1="1.33", price2="4.33")
+                res = engine.execute_opportunity(opp, now_ts=T0)
+                self.assertEqual(res.status, PilotAttemptStatus.ABORTED)
+                self.assertEqual(res.reason, "leg1_live_odds_shift_non_positive")
+            finally:
+                store.close()
+
     def test_live_mode_fails_closed_with_identical_blocks(self) -> None:
         live_cases = [
             (
@@ -812,6 +825,23 @@ class _StubEngine:
 
 
 class TestDispatcherCooldownAndSkipRetention(unittest.TestCase):
+    def test_reserved_dry_run_defer_throttles_retries_without_300s_dedup(self) -> None:
+        for reason in ("single_flight_busy", "cpu_psi_guard", "mem_guard"):
+            with self.subTest(reason=reason):
+                eng = _StubEngine()
+                disp = PilotArbDispatcher(eng, skip_dedup_sec=0.0)
+                opp = _lane_view_opp(now=T0, fixture1="101", fixture2="201", group_key="grp-A", profit=3.0)
+                from unittest.mock import patch
+                deferred = PilotAttemptResult(
+                    attempt_id="reserved", execution_id="exec", mode="DRY_RUN",
+                    status=PilotAttemptStatus.ABORTED, execution_state=None, allowed=False, blocks=(reason,),
+                )
+                with patch.object(eng, "execute_opportunity", return_value=deferred):
+                    self.assertIs(disp.process_batch([opp], now_ts=T0), deferred)
+                self.assertIsNone(disp.process_batch([opp], now_ts=T0 + 1))
+                self.assertEqual(eng.skips[-1]["reason_code"], "cooldown_active")
+                self.assertTrue(disp.process_batch([opp], now_ts=T0 + 5).allowed)
+
     def test_dry_run_5s_cooldown_and_300s_opp_dedup(self) -> None:
         eng = _StubEngine(mode="dry_run")
         disp = PilotArbDispatcher(eng, skip_dedup_sec=0.0)

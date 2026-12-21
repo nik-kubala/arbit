@@ -8,7 +8,7 @@ from ..readers.selectors import SYNOTTIP_SELECTORS as R
 from .base import (ActiveSelectorMap, AnomalyCode, BaseBrowserExecutionAdapter, PilotLockError,
                    StornoResult, StornoStatus, _contains_exact_ticket_id, _is_unsafe_control, _norm_ci)
 from .driver import ActiveCdpPageDriver
-from .tipos import _FIBER_WALK_JS, _RATE, _TiposPreparation, _evaluate, _text
+from .tipos import _FIBER_WALK_JS, _JS_UNSUPPORTED, _RATE, _TiposPreparation, _eval_page_js, _evaluate, _text
 
 _MATCH = re.compile(r'https://sport\.synottip\.sk/zapas/([0-9]+)cxx[0-9]+')
 SYNOTTIP_ACTIVE_SELECTORS = ActiveSelectorMap(
@@ -146,6 +146,7 @@ class SynottipDryRunAdapter(_TiposPreparation):
     """Cold CDP slot for Synottip Betsys. Handles MobX ObservableArray tickets. Never submit or cancel."""
 
     BOOKMAKER = R.bookmaker
+    _payout_may_blur = True
     _event_pattern = re.compile(r'https://sport\.synottip\.sk/zapas/([0-9]+)(?:c[a-zA-Z0-9]+)?')
 
     def __init__(self, driver, **kwargs):
@@ -155,15 +156,13 @@ class SynottipDryRunAdapter(_TiposPreparation):
         self._event_id = self._target = None
 
     def _rates_loaded(self):
-        return bool(self.driver.query_all(_RATE))
+        loaded = _eval_page_js(self.driver, 'sel => document.querySelector(sel) !== null', _RATE)
+        return bool(self.driver.query_all(_RATE)) if loaded is _JS_UNSUPPORTED else loaded is True
 
     def _wrapper(self):
         # Live Synottip exposes ticketWrapper.tickets and t.selections as MobX ObservableArrays
         # (Array.isArray === false, iterable with numeric length) and carries top-level w.isOTB.
-        roots = self.driver.query_all('.ticket-main-wrapper')
-        if len(roots) != 1:
-            return None
-        return _evaluate(roots[0], '''() => {
+        probe = '''() => {
           const roots = document.querySelectorAll('.ticket-main-wrapper');
           if (roots.length !== 1) return null;
           const toArr = v => Array.isArray(v)
@@ -202,7 +201,13 @@ class SynottipDryRunAdapter(_TiposPreparation):
             }
           }
           return [allLogged, anyOtb, keys];
-        }''')
+        }'''
+        # Re-read the entire wrapper on each guard, without resolving a remote node first.
+        result = _eval_page_js(self.driver, probe)
+        if result is not _JS_UNSUPPORTED:
+            return result
+        roots = self.driver.query_all('.ticket-main-wrapper')
+        return _evaluate(roots[0], probe) if len(roots) == 1 else None
 
     def _detect_bookmaker_logged_out(self, body_raw):
         del body_raw

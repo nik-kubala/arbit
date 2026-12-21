@@ -514,6 +514,21 @@ class TestR32ReadOddsFreshDomAndRetry(unittest.TestCase):
         self.assertEqual(odds_step["dom_html"], "<div>fresh_drop_dom</div>")
         self.assertEqual(odds_step["outcome"], "odds_check_failed")
 
+    def test_empty_slip_after_click_never_reclicks_or_fills(self) -> None:
+        from itertools import count
+
+        with patch("time.monotonic", side_effect=count(0, 0.1)):
+            res, driver, audit = self._run_prepare(
+                dom_sequence=["<div>nav</div>", "<div>empty</div>"],
+                leg_infos=[], leg_calls_sequence=[[]],
+            )
+        self.assertFalse(res.ready)
+        self.assertEqual(res.reason, "unexpected_betslip_leg_count:0")
+        self.assertTrue(driver.waits_ms)
+        self.assertEqual([s["outcome"] for s in audit.steps if s["action"] == "click_selection"],
+                         ["unexpected_leg_count:0"])
+        self.assertFalse(any(s["action"] == "fill_stake" for s in audit.steps))
+
     def test_leg_count_change_during_retry_fails_closed(self) -> None:
         slip = _PlainElement(text="Home")
         res0, drv0, _ = self._run_prepare(

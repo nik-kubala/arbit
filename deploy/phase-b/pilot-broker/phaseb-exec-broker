@@ -839,7 +839,8 @@ def _settling_ready_js(bookmaker: str, *, target_url: str = "") -> str:
             body = 'return hasAny(".ticket-main-wrapper") && hasAny(".event-detail-content [data-test-role=\\"rate\\"]");'
     elif bookmaker == "TipsportSK":
         _, target_path, _ = _url_origin_and_path(target_url) if target_url else ("", "", "")
-        if target_path and not _TIPSPORT_MATCH_PATH_RE.fullmatch(target_path):
+        match = _TIPSPORT_MATCH_PATH_RE.fullmatch(target_path)
+        if target_path and not match:
             body = (
                 'const title = String(document.title || "").toLowerCase();'
                 ' return title.includes("chyba")'
@@ -847,9 +848,15 @@ def _settling_ready_js(bookmaker: str, *, target_url: str = "") -> str:
                 ' || anyVis("button#loginBtn, a[href*=\'prihlasenie\'], a[data-atid*=\'login\' i], button[data-atid*=\'login\' i], input[type=\'password\']");'
             )
         else:
+            # Native content odds can be the only readiness marker on an authenticated detail.
+            native = (
+                f''' || anyVis("[data-id][data-event-id][data-atid^='content||ODD||'][data-atid$='||{match[1]}']")'''
+                if match else ""
+            )
             body = (
                 'const title = String(document.title || "").toLowerCase();'
                 ' return title.includes("chyba")'
+                f'{native}'
                 ' || hasAny("[data-atid=\'odd\'], .btnRate, .oddValue, [data-testid*=\'odd\']")'
                 ' || anyVis("button#loginBtn, a[href*=\'prihlasenie\'], input[type=\'password\']");'
             )

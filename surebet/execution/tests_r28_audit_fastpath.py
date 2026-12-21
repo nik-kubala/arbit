@@ -618,7 +618,7 @@ class TestMinimalPrepScreenshotsAndTightWaits(unittest.TestCase):
             ok, reason = adapter._wait_for_empty()
         self.assertTrue(ok)
         self.assertEqual(reason, "ok")
-        self.assertEqual(driver.waits_ms, [30, 30, 30])
+        self.assertEqual(driver.waits_ms, [30, 30])
 
         driver2 = _StubDriver(_make_rgb_png(8, 8))
         adapter2 = _StubAdapter(driver2)

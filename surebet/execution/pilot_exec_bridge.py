@@ -1702,6 +1702,12 @@ class PilotArbDispatcher:
                 )
                 return res
 
+            # A reserved attempt hit broker backpressure, not a market rejection.
+            if run_mode == "DRY_RUN" and res.attempt_id and any(
+                b in ("cpu_psi_guard", "mem_guard", "single_flight_busy") for b in res.blocks
+            ):
+                self._last_attempt_finished_ts = now if now_ts is not None else self._clock()
+
             # Cleanly record why this candidate was skipped (never silent!)
             self._record_skip_dedup(
                 opp=opp,

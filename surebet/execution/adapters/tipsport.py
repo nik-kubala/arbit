@@ -247,6 +247,7 @@ class TipsportDryRunAdapter(BaseBrowserExecutionAdapter):
 
     BOOKMAKER = R.bookmaker
     _event_pattern = _MATCH
+    _payout_may_blur = True
 
     def __init__(self, driver, **kwargs):
         if not isinstance(driver, ActiveCdpPageDriver):
@@ -330,10 +331,9 @@ class TipsportDryRunAdapter(BaseBrowserExecutionAdapter):
                 last_err = f"remove_click_failed:{type(exc).__name__}"
                 break
             clicked_any = True
-            waited_ms = 0
-            while waited_ms < 1500:
-                self._driver.wait_ms(50)
-                waited_ms += 50
+            for attempt in range(31):
+                if attempt:
+                    self._driver.wait_ms(50)
                 ok, rem_reason = self._is_betslip_clean_empty()
                 if ok:
                     self._record_audit(
@@ -385,7 +385,7 @@ class TipsportDryRunAdapter(BaseBrowserExecutionAdapter):
         key = f'{selection_id}||{market_id}||{lines[1]}||{self._event_id}'
         if el.get_attribute('data-atid') != 'content||ODD||' + key:
             return css, []
-        self._pick = (key, event_name, f'{market}: {selection}', lines[1])
+        self._pick = (key, event_name, market, selection, lines[1])
         return css, els
 
     def _pick_matches_request(self, el, **kwargs):
@@ -400,9 +400,19 @@ class TipsportDryRunAdapter(BaseBrowserExecutionAdapter):
         )
 
     def _read_candidate_odds(self, el):
-        if not self._pick or not self._on_event() or el.get_attribute('data-atid') != 'content||ODD||' + self._pick[0]:
-            raise BrowserDriverError('TipsportSK selection changed')
-        return Decimal(self._pick[3])
+        if not self._pick or not self._on_event():
+            return None
+        key, _, _, selection, price = self._pick
+        if isinstance(el, ActiveCdpElement):
+            text = el._call_on_remote("""function(key) {
+                const [id, market] = key.split('||');
+                if (!this.isConnected || this.dataset.id !== id || this.dataset.eventId !== market
+                    || this.dataset.atid !== 'content||ODD||' + key) return null;
+                return this.innerText;
+            }""", [{'value': key}])
+        else:
+            text = el.inner_text() if el.get_attribute('data-atid') == 'content||ODD||' + key else None
+        return Decimal(price) if _nonempty_lines(text) == [selection, price] else None
 
     def _locate_stake_input(self):
         selector, field, error = super()._locate_stake_input()
@@ -473,20 +483,19 @@ class TipsportDryRunAdapter(BaseBrowserExecutionAdapter):
         if not self._pick:
             info.update(suspended=True, live_odds=None)
             return info
-        key, event, label, price = self._pick
-        selection = label.split(': ', 1)[1] if ': ' in label else label
-        lines = _nonempty_lines(leg_el.inner_text() or '')
-        legacy_ok = lines[-3:] == [event, label, price]
+        key, event, market, selection, price = self._pick
+        label = f'{market}: {selection}'
+        lines = _nonempty_lines(info['raw_text'])
+        labels = {_collapse_ws(label)}
+        if market == 'Výsledok':
+            labels.add(_collapse_ws(f'Výsledok zápasu: {selection}'))
         live_ok = (
             len(lines) >= 3
             and lines[-1] == price
             and _collapse_ws(lines[-3]).casefold() == _collapse_ws(event).casefold()
-            and (
-                _collapse_ws(lines[-2]) == _collapse_ws(selection)
-                or _collapse_ws(lines[-2]).endswith(f': {_collapse_ws(selection)}')
-            )
+            and _collapse_ws(lines[-2]) in labels
         )
-        if not self._on_event() or leg_el.get_attribute('data-atid') != 'oppRow||' + key or not (legacy_ok or live_ok):
+        if not self._on_event() or leg_el.get_attribute('data-atid') != 'oppRow||' + key or not live_ok:
             info.update(suspended=True, live_odds=None)
         else:
             info.update(selection_id=key.split('||', 1)[0], match_text=event,
@@ -496,11 +505,11 @@ class TipsportDryRunAdapter(BaseBrowserExecutionAdapter):
     def _verify_betslip_leg_matches(self, leg_info, *, selection, selection_id):
         if not self._pick or leg_info.get('suspended'):
             return False
-        key, _event, label, _price = self._pick
+        key, _event, _market, choice, _price = self._pick
         return (
             key.split('||', 1)[0] == selection_id
             and leg_info.get('selection_id') == selection_id
-            and label.endswith(f': {selection}')
+            and choice == selection
         )
 
     def submit_leg(self, *args, **kwargs):

@@ -462,6 +462,49 @@ def _market_label(text):
     return re.sub(r"^([12])\.\s*(?=polčas\b)", r"\1. ", _norm_text(text), flags=re.I)
 
 
+_TEAM_GOALS = re.compile(r"([^:]+):? počet gólov v zápase(?: ([0-9]+[.,][0-9]+))?", re.I)
+
+
+def _goal_headings(market, selection, event_name):
+    """Only the team separator and a line repeated on the option may be omitted."""
+    match = _TEAM_GOALS.fullmatch(_norm_ci(market))
+    if not match:
+        return None
+    team, line = match.groups()
+    teams = re.split(r" (?:-|–|—|vs\.?) ", _norm_ci(event_name))
+    tip = re.fullmatch(r"(?:menej|viac) ako ([0-9]+[.,][0-9]+)", _norm_ci(selection))
+    if (len(teams) != 2 or not all(teams) or teams.count(team) != 1
+            or not tip or (line and line != tip[1])):
+        return ()
+    return tuple(f"{team}{sep} počet gólov v zápase{suffix}"
+                 for sep in (":", "") for suffix in ("", " " + tip[1]))
+
+
+_GOAL_CARD = """el => {
+    const card = el.closest('.match-detail-card');
+    if (!card || card.parentElement?.closest('.match-detail-card')) return null;
+    const heads = card.querySelectorAll('h2');
+    const names = el.querySelectorAll('.odds-button__name,[data-test="odds-button-name"],.odds-name,.selection-name');
+    if (heads.length > 1 || names.length !== 1 || !names[0].getClientRects().length) return null;
+    return [card.getAttribute('aria-label'), heads[0]?.innerText, names[0].innerText];
+}"""
+
+
+def _goal_pick_matches(el, headings, selection):
+    if headings is None:
+        return True
+    if isinstance(el, ActiveCdpElement):
+        snap = el._call_on_remote(f"function(){{return ({_GOAL_CARD})(this);}}")
+    elif isinstance(el, PlaywrightElement):
+        snap = el._locator.evaluate(_GOAL_CARD, timeout=500)
+    else:
+        return False
+    if not snap or _norm_ci(snap[2]) != _norm_ci(selection):
+        return False
+    labels = [_norm_ci(value) for value in snap[:2] if value]
+    return bool(labels) and all(label in headings for label in labels)
+
+
 def _leg_labels(raw: str) -> Optional[tuple[str, str, str]]:
     # Observed leg: optional kickoff, event, market : selection, odds, optional competition.
     lines = [text for line in raw.splitlines() if (text := _norm_text(line))]
@@ -493,7 +536,8 @@ def _leg_labels(raw: str) -> Optional[tuple[str, str, str]]:
     event, label, _ = lines
     market, sep, selection = label.rpartition(":")
     if (":" in event or not sep or
-            (":" in market and not re.fullmatch(r"[12]\.\s*polčas:\s*[^:]+", market, re.I))):
+            (":" in market and not re.fullmatch(r"[12]\.\s*polčas:\s*[^:]+", market, re.I)
+             and not _TEAM_GOALS.fullmatch(market.strip()))):
         return None
     market, selection = market.strip(), selection.strip()
     return (event, market, selection) if market and selection else None
@@ -508,6 +552,7 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
     """Active browser execution adapter for FortunaSK (600s / 10 min online storno)."""
 
     BOOKMAKER = "FortunaSK"
+    _payout_may_blur = True
     _requested_match_url: Optional[str] = None
     prepare_leg = _with_dismiss_context(BaseBrowserExecutionAdapter.prepare_leg, "PREPARE")
     recheck_prepared_leg = _with_dismiss_context(BaseBrowserExecutionAdapter.recheck_prepared_leg, "RECHECK")
@@ -1026,6 +1071,11 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
         return info
 
     def _leg_labels_match(self, leg_info, *, market, selection, event_name):
+        headings = _goal_headings(market, selection, event_name)
+        if headings is not None:
+            if _norm_ci(leg_info.get("market_text")) not in headings or not leg_info.get("match_text"):
+                return False
+            market = leg_info["market_text"]
         return super()._leg_labels_match(
             {**leg_info, "market_text": _market_label(leg_info.get("market_text"))},
             market=_market_label(market), selection=selection, event_name=event_name)
@@ -1078,47 +1128,47 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
                 selection_id=selection_id, event_name=event_name,
             )
             and self._native_pick_matches(el, selection_id, market_id)
+            and _goal_pick_matches(el, _goal_headings(market, selection, event_name), selection)
         )
 
-    def _expand_collapsed_market_card(self, *, market: str) -> bool:
+    def _expand_collapsed_market_card(self, *, market: str, headings=None) -> Optional[bool]:
         """Expand a collapsed live FortunaSK ``div.match-detail-card[aria-expanded="false"]`` accordion."""
         target = _market_label(market).casefold()
         if not target:
             return False
         # Strip trailing numeric line from market name (e.g. "Počet gólov 2.5" -> "počet gólov")
         base_target = re.sub(r"\s+[+-]?\d+(?:[.,]\d+)?\s*$", "", target).strip()
-        cards = self._driver.query_all('div.match-detail-card[aria-expanded="false"]')
-        if not cards:
-            return False
-        exact_hit = None
-        prefix_hit = None
-        for card in cards:
+        allowed = headings if headings is not None else (target, base_target)
+        selector = 'div.match-detail-card[aria-expanded="false"]'
+        if headings:
+            selector += ':is([aria-label*="počet gólov" i], :not([aria-label]))'
+        chosen = None
+        for card in self._driver.query_all(selector):
+            label = _norm_ci(card.get_attribute("aria-label"))
+            if label and _market_label(label) not in allowed:
+                continue
             if not card.is_visible():
                 continue
-            lbl = _norm_ci(card.get_attribute("aria-label"))
-            if not lbl:
-                h2s = card.query_all("h2")
-                if h2s:
-                    lbl = _norm_ci(h2s[0].inner_text())
-            if not lbl:
+            header = "h2"
+            if isinstance(card, (ActiveCdpElement, PlaywrightElement)):
+                unsafe = ",".join(self._selectors.unsafe_action_selectors)
+                header += f":not({unsafe}, form *, a *, button *):not(:has({unsafe}, a, button))"
+            hdrs = [el for el in card.query_all(header) if el.is_visible()]
+            if len(hdrs) != 1 or _market_label(_norm_ci(hdrs[0].inner_text())) not in allowed:
                 continue
-            lbl = _market_label(lbl)
-            if lbl == target or (base_target and lbl == base_target):
-                exact_hit = card
-                break
-            if prefix_hit is None and (target.startswith(lbl + " ") or (base_target and lbl.startswith(base_target))):
-                prefix_hit = card
-        chosen = exact_hit or prefix_hit
+            if chosen is not None:
+                return False
+            chosen = hdrs[0]
         if chosen is None:
-            return False
-        hdrs = [el for el in chosen.query_all("h2") if el.is_visible()]
-        if len(hdrs) != 1 or _is_unsafe_control(hdrs[0]):
+            return None  # The card may still be mounting. Never retry a dispatched click.
+        if _is_unsafe_control(chosen):
             return False
         try:
-            xy, err = self._prepare_click_target(hdrs[0])
-            if not xy or err:
+            xy, err = self._prepare_click_target(chosen)
+            if (not xy or err or not self._url_matches_requested() or _is_unsafe_control(chosen)
+                    or _market_label(_norm_ci(chosen.inner_text())) not in allowed):
                 return False
-            hdrs[0].click()
+            chosen.click()
             return True
         except _GUARD_ERRORS:
             return False
@@ -1132,7 +1182,8 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
         market_id: Optional[str] = None,
         event_name: Optional[str] = None,
     ) -> tuple[Optional[str], list[BrowserElement]]:
-        if not selection_id:
+        headings = _goal_headings(market, selection, event_name)
+        if not selection_id or headings == ():
             return None, []
         remaining_polls = 20
         while not self._url_matches_requested():
@@ -1142,38 +1193,36 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
             remaining_polls -= 1
         safe_id = selection_id.replace("\\", "\\\\").replace('"', '\\"')
         css = f'button.odds-button[data-id="{safe_id}"]'
-        buttons = self._driver.query_all(css)
-        if not any(el.is_visible() for el in buttons):
-            if not self._url_matches_requested():
-                return None, []
-            if self._expand_collapsed_market_card(market=market):
-                while remaining_polls > 0:
-                    if not self._url_matches_requested():
-                        return None, []
-                    buttons = self._driver.query_all(css)
-                    if any(el.is_visible() for el in buttons):
-                        break
-                    self._driver.wait_ms(30)
-                    remaining_polls -= 1
-            elif not buttons and self._requested_match_url is not None:
-                while remaining_polls > 0 and not buttons:
-                    if not self._url_matches_requested():
-                        return None, []
-                    self._driver.wait_ms(30)
-                    remaining_polls -= 1
-                    buttons = self._driver.query_all(css)
-        if not self._url_matches_requested():
+        expanded = None
+        first_poll = remaining_polls
+        while self._url_matches_requested():
+            buttons = self._driver.query_all(css)
+            visible = [el for el in buttons if el.is_visible()]
+            if visible:
+                break
+            if expanded is None and (remaining_polls == first_poll or (headings and remaining_polls % 5 == 0)):
+                expanded = self._expand_collapsed_market_card(market=market, headings=headings)
+                if expanded is True:
+                    continue
+                if expanded is False:
+                    return None, []
+            if not remaining_polls or (not expanded and self._requested_match_url is None):
+                break
+            self._driver.wait_ms(30)
+            remaining_polls -= 1
+        else:
             return None, []
-        if not buttons:
-            css, buttons = super()._find_selection_candidates(
+        if not visible and not buttons and headings is None:
+            css, visible = super()._find_selection_candidates(
                 market=market, selection=selection, selection_id=selection_id,
                 market_id=market_id, event_name=event_name,
             )
         if not self._url_matches_requested():
             return None, []
         return css, [
-            el for el in buttons if el.is_visible() and not _is_unsafe_control(el)
+            el for el in visible if not _is_unsafe_control(el)
             and self._native_pick_matches(el, selection_id, market_id)
+            and _goal_pick_matches(el, headings, selection)
         ]
 
     def _read_betslip_payout_cents(self) -> Optional[int]:

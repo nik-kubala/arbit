@@ -126,6 +126,22 @@ def _title_teams_match(text: str, event_name: Optional[str]) -> bool:
     return pair_re.search(norm_text) is not None
 
 
+_MATCH_DOUBLE = {"52": "1x", "51": "12", "53": "x2"}
+
+
+def _native_bet(market_id, market, selection_id, selection):
+    # Ingestion splits one native bet into winner and /double; the ticket uses the parent ID.
+    if not isinstance(market_id, str) or not re.fullmatch(r"[0-9]+(?:/double)?", market_id):
+        return None
+    if not isinstance(selection_id, str) or not re.fullmatch(r"[0-9]+", selection_id):
+        return None
+    if market_id.endswith("/double"):
+        if _norm_ci(market) != "zápas – dvojtip" or _MATCH_DOUBLE.get(selection_id) != _norm_ci(selection):
+            return None
+        return market_id.removesuffix("/double"), "zápas"
+    return market_id, _norm_ci(market)
+
+
 def _title_matches(row, title, market_id, market, event_name):
     parts = title.split("|")
     if title.casefold().count("bet id:") != 1 or parts[-1].strip() != f"Bet ID: {market_id}":
@@ -530,9 +546,41 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
         return sel, buttons
 
     def _audit_market_selectors(self, market, market_id, selection_id):
-        if market_id and re.fullmatch(r"[0-9]+", market_id):
-            return (f'{_PREMATCH}[title$="Bet ID: {market_id}"]',)
+        if market_id and re.fullmatch(r"[0-9]+(?:/double)?", market_id):
+            return (f'{_PREMATCH}[title$="Bet ID: {market_id.removesuffix("/double")}"]',)
         return ()
+
+    def _open_match_section(self, row_selector):
+        # Never toggle a period by its position, or use a tab/submit control as an accordion.
+        unsafe = ",".join(self._selectors.unsafe_action_selectors)
+        selector = ('.market-accordion > button.market-accordion-btn[aria-expanded="false"]'
+                    f':not([form], form *, {unsafe}):not(:has({unsafe}))')
+        buttons = [el for el in self._driver.query_all(selector)
+                   if el.is_visible() and _norm_ci(el.inner_text()) == "zápas"]
+        if len(buttons) != 1 or _is_unsafe_control(buttons[0]):
+            return []
+        button = buttons[0]
+        xy, error = self._prepare_click_target(button)
+        if (error or not xy or not self._url_matches_requested() or _is_unsafe_control(button)
+                or _norm_ci(button.inner_text()) != "zápas" or button.get_attribute("aria-expanded") != "false"):
+            return []
+        button.click(timeout_ms=500)
+        for _ in range(12):
+            rows = self._driver.query_all(row_selector)
+            if any(row.is_visible() for row in rows):
+                return rows
+            self._driver.wait_ms(25)
+        return []
+
+    def _leg_identity(self, el, info, *, market, selection, market_id, selection_id):
+        native = _native_bet(market_id, market, selection_id, selection)
+        if not native:
+            return None
+        identity = super()._leg_identity(el, info, market=market, selection=selection,
+                                         market_id=native[0], selection_id=selection_id)
+        if identity and native[0] != market_id:
+            return replace(identity, request=(market, selection, market_id, selection_id))
+        return identity
 
     def _find_selection_candidates(
         self,
@@ -543,10 +591,11 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
         market_id: Optional[str] = None,
         event_name: Optional[str] = None,
     ) -> tuple[Optional[str], list[BrowserElement]]:
-        if not all(isinstance(value, str) and re.fullmatch(r"[0-9]+", value)
-                   for value in (market_id, selection_id)):
+        native = _native_bet(market_id, market, selection_id, selection)
+        if not native:
             return None, []
-        target_mkt, target_sel = _norm_ci(market), _norm_ci(selection)
+        bet_id, target_mkt = native
+        target_sel = _norm_ci(selection)
         if not target_mkt or not target_sel:
             return None, []
         if not self._url_matches_requested():
@@ -554,12 +603,15 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
         row_selector = _PREMATCH
         if isinstance(self._driver, (PlaywrightPageDriver, ActiveCdpPageDriver)):
             # Filter in Chromium, not one CDP round trip per attribute of every market.
-            row_selector += f'[title$="Bet ID: {market_id}"]'
+            row_selector += f'[title$="Bet ID: {bet_id}"]'
+        rows = self._driver.query_all(row_selector)
+        if bet_id != market_id and not any(row.is_visible() for row in rows):
+            rows = self._open_match_section(row_selector)
         matched: list[BrowserElement] = []
         seen_nodes: set[Any] = set()
-        for row in self._driver.query_all(row_selector):
+        for row in rows:
             title = row.get_attribute("title") or ""
-            if not _title_matches(row, title, market_id, target_mkt, event_name):
+            if not _title_matches(row, title, bet_id, target_mkt, event_name):
                 continue
             if not row.is_visible():
                 continue
@@ -587,14 +639,15 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
         return row_selector, matched
 
     def _pick_matches_request(self, el, *, market, selection, market_id, selection_id, event_name):
-        if not self._pick_evidence or not self._url_matches_requested():
+        native = _native_bet(market_id, market, selection_id, selection)
+        if not native or not self._pick_evidence or not self._url_matches_requested():
             return False
         box, row, title, ids = self._pick_evidence
         try:
             if (el is not box or not row.is_visible() or not box.is_visible()
                     or row.get_attribute("data-game-state") != "PREMATCH"
                     or row.get_attribute("title") != title
-                    or not _title_matches(row, title, market_id, _norm_ci(market), event_name)
+                    or not _title_matches(row, title, native[0], native[1], event_name)
                     or row.query_all(_NESTED_MARKET)):
                 return False
             # Playwright's locator is row-scoped. CDP keeps the node even if it moves.
@@ -603,7 +656,7 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
             ):
                 return False
             return (super()._pick_matches_request(
-                        el, market=market, selection=selection, market_id=market_id,
+                        el, market=market, selection=selection, market_id=native[0],
                         selection_id=selection_id, event_name=event_name)
                     and (box.get_attribute("data-selection-id"), box.get_attribute("data-id")) == ids
                     and _norm_ci(_first_element_text(box, self._selectors.selection_label_subselectors))
@@ -618,6 +671,8 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
         if not event or not label or not header or not tip:
             return False
         headers = [header]
+        if header == "zápas – dvojtip" and tip in _MATCH_DOUBLE.values():
+            headers.append("zápas")
         if event_name:
             requested = _norm_ci(event_name)
             teams = re.split(r" (?:-|–|—|vs\.?) ", requested)
