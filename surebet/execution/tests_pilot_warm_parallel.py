@@ -174,7 +174,8 @@ class _FakeWarmAdapter:
         return self.clear_result
 
     def clear_prepared_leg(self, prepared, *, audit=None):
-        return bool(prepared and prepared.ready and self.clear_betslip(audit=audit))
+        # Like the real adapters, a correction (new odds, stake cap) still owns the leg it picked.
+        return prepared is not None and self.clear_betslip(audit=audit)
 
     def prepare_leg(
         self,

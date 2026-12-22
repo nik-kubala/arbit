@@ -1085,6 +1085,14 @@ def _clear_betslip_dom(bookmaker: str, drv: Any, adapter: Any = None, *, audit: 
         return False
 
 
+def _clear_own_leg(adapter: Any, prepared: Any, *, audit: Any = None) -> bool:
+    """True only when the slip is proved empty. Removes nothing but the leg ``prepared`` proves to be ours."""
+    try:
+        return adapter.clear_prepared_leg(prepared, audit=audit) is True
+    except Exception:
+        return False
+
+
 class _ManagedBrowserSlot:
     """Independent managed browser slot for one bookmaker (``FortunaSK`` or ``NikeSK``)."""
 
@@ -2231,10 +2239,8 @@ class _WarmBrowserPoolManager:
         with slot.lock:
             if not self._refresh_slot_liveness_locked(slot):
                 return False
-            try:
-                slot.betslip_clean = slot.adapter.clear_prepared_leg(prepared, audit=audit) is True
-            except Exception:
-                slot.betslip_clean = False
+            if not slot.betslip_clean:
+                slot.betslip_clean = _clear_own_leg(slot.adapter, prepared, audit=audit)
             return slot.betslip_clean
 
     def clear_slot(self, bookmaker: str, *, audit: Any = None) -> bool:
@@ -3379,6 +3385,8 @@ class ExecBrokerHandler:
         with self._state_lock:
             if not self._cleanup_in_flight or self._active_audit_session is not expected_session:
                 return
+            proofs = {**self._owned_cleanup_cache, **self._prepared_cache}
+            dry_run = self._active_dry_run
             self._prepared_cache.clear()
             self._owned_cleanup_cache.clear()
             self._prepare_blocked.clear()
@@ -3425,6 +3433,8 @@ class ExecBrokerHandler:
                         with self._state_lock:
                             if self._pending_warm_teardown_reason:
                                 break
+                        if dry_run and bk in touched and not self._clear_dry_slot(bk, proofs.get(bk), expected_session):
+                            continue
                         park(bk, clear_betslip=bk in touched)
                 except Exception:
                     pending = "park_failed"
@@ -3500,15 +3510,18 @@ class ExecBrokerHandler:
             env=dict(os.environ if self._env is None else self._env),
         )
 
-    def _clear_betslip_after_dry_run(self, bookmaker: str, drv: Any, adapter: Any = None) -> bool:
-        if not self._is_warm_pool():
-            return _clear_betslip_dom(bookmaker, drv, adapter, audit=self._active_audit_session)
-        if self._browsers.clear_slot(bookmaker, audit=self._active_audit_session):
+    def _clear_dry_slot(self, bookmaker: str, prepared: Any, audit: Any) -> bool:
+        if self._browsers.clear_prepared_slot(bookmaker, prepared, audit=audit):
             self._dry_slips.forget(bookmaker)
             return True
         # Unverified clear: retire the dirty slot rather than leave it "ready" or retry blindly.
         self._browsers.retire_slot(bookmaker, reason="betslip_clear_unverified")
         return False
+
+    def _clear_betslip_after_dry_run(self, bookmaker: str, adapter: Any, prepared: Any) -> bool:
+        if not self._is_warm_pool():
+            return _clear_own_leg(adapter, prepared, audit=self._active_audit_session)
+        return self._clear_dry_slot(bookmaker, prepared, self._active_audit_session)
 
     def _acquire_bookmaker(
         self,
@@ -3654,7 +3667,7 @@ class ExecBrokerHandler:
                     market_id=p.get("market_id"),
                     event_name=p.get("event_name"),
                     expected_odds=exp_odds,
-                    clear_betslip_if_non_empty=not _is_dry_only_pair(self._pair) and bool(p.get("clear_betslip_if_non_empty", False)),
+                    clear_betslip_if_non_empty=not self._active_dry_run and bool(p.get("clear_betslip_if_non_empty", False)),
                     **({"fixture": p.get("fixture")} if bookmaker in NON_LIVE_BOOKMAKERS else {}),
                     allow_balance_below_stake=bool(self._active_dry_run),
                     audit=session,
@@ -3669,7 +3682,7 @@ class ExecBrokerHandler:
             if not _is_dry_only_pair(self._pair) and self._active_dry_run and not getattr(prep, "ready", False):
                 st_val = str(getattr(getattr(prep, "status", None), "value", getattr(prep, "status", "")) or "")
                 if st_val.lower() not in ("betslip_not_empty", "session_unhealthy", "logged_out"):
-                    self._clear_betslip_after_dry_run(bookmaker, drv, adapter)
+                    self._clear_betslip_after_dry_run(bookmaker, adapter, prep)
             return self._publish_prepare(bookmaker, session, prep, browser_mode, browser_ready_ms)
         except RuntimeError as exc:
             msg = str(exc)
@@ -4061,7 +4074,7 @@ class ExecBrokerHandler:
             self._last_activity_ts = time.monotonic()
             if op == "clear_betslips_and_park":
                 for bk in books:
-                    if not _is_dry_only_pair(self._pair):
+                    if not self._active_dry_run:
                         self._prepared_cache.pop(bk, None)
                     self._submit_ready.pop(bk, None)
 
@@ -4149,28 +4162,26 @@ class ExecBrokerHandler:
             failed: list[str] = []
             parked: dict[str, str | None] = {}
             for bk in books:
+                owned = self._owned_cleanup_cache.pop(bk, None)
+                proof = self._prepared_cache.pop(bk, None) or owned
                 if self._is_warm_pool():
                     if not self._browsers.has_active_slot(bk):
                         continue
-                    if _is_dry_only_pair(self._pair):
+                    if self._active_dry_run:
                         if bk not in self._touched_slots:
                             continue
-                        clean = self._browsers.clear_prepared_slot(
-                            bk,
-                            self._prepared_cache.pop(bk, None) or self._owned_cleanup_cache.pop(bk, None),
-                            audit=self._active_audit_session,
-                        )
-                        self._owned_cleanup_cache.pop(bk, None)
-                        self._touched_slots.discard(bk)
+                        clean = self._clear_dry_slot(bk, proof, self._active_audit_session)
+                        if _is_dry_only_pair(self._pair):
+                            self._touched_slots.discard(bk)
                     else:
-                        self._owned_cleanup_cache.pop(bk, None)
                         clean = self._browsers.clear_slot(bk, audit=self._active_audit_session)
-                    if clean:
-                        self._dry_slips.forget(bk)
+                        if clean:
+                            self._dry_slips.forget(bk)
+                        else:
+                            self._browsers.retire_slot(bk, reason="betslip_clear_unverified")
                     if not clean:
-                        # Never report cleared; retire so a dirty slot cannot stay "ready".
+                        # Never report cleared; the slot is retired so it cannot stay "ready".
                         failed.append(bk)
-                        self._browsers.retire_slot(bk, reason="betslip_clear_unverified")
                         continue
                     cleared.append(bk)
                     if bk in self._eligible_warm_bookmakers() and park and self._browsers.desired_warm:
@@ -4180,7 +4191,9 @@ class ExecBrokerHandler:
                     if self._browsers.active_bookmaker == bk:
                         try:
                             adapter, drv = self._browsers.ensure_adapter(bk)
-                            if _clear_betslip_dom(bk, drv, adapter, audit=self._active_audit_session):
+                            if (_clear_own_leg(adapter, proof, audit=self._active_audit_session)
+                                    if self._active_dry_run
+                                    else _clear_betslip_dom(bk, drv, adapter, audit=self._active_audit_session)):
                                 cleared.append(bk)
                             else:
                                 failed.append(bk)
@@ -4366,6 +4379,8 @@ class ExecBrokerHandler:
                 if not callable(recheck_fn):
                     return _json_err(501, "recheck_unsupported", "Adaptér nepodporuje in-place recheck.")
                 self._begin_prepare(bookmaker, session)
+                # A failed or raising recheck must not lose the proof that the leg is ours.
+                self._owned_cleanup_cache[bookmaker] = prep
                 fresh = recheck_fn(
                     prep,
                     new_stake_eur=new_stake,
@@ -4413,7 +4428,7 @@ class ExecBrokerHandler:
                     leg=p.get("leg"),
                 )
                 if eff_dry:
-                    self._clear_betslip_after_dry_run(bookmaker, drv, adapter)
+                    self._clear_betslip_after_dry_run(bookmaker, adapter, prep)
                 return {"ok": True, "result": _serialize_submit_result(sub)}
             except Exception as exc:
                 return _json_err(503, "submit_failed", f"{type(exc).__name__}: {exc}")

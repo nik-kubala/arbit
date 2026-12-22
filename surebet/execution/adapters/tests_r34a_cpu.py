@@ -29,6 +29,7 @@ class FinishTests(unittest.TestCase):
         self.pool.acquire_slot_adapter(bk)
         self.pool.mark_slot_dirty(bk)
         self.handler._touched_slots.add(bk)
+        self.handler._prepared_cache[bk] = object()  # proof of the picked leg, the fake adapter only needs it present
 
     def finish(self):
         self.assertTrue(self.handler.handle({'op': 'finish_attempt', 'attempt_id': self.aid})['ok'])
