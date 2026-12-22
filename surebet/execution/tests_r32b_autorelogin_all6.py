@@ -53,7 +53,7 @@ class TestAutoReloginContractsAndAll6(unittest.TestCase):
                 validate_auto_relogin_bookmaker(bad)
 
     def test_all6_relogin_happy_path_and_fail_closed_guards(self) -> None:
-        self.assertIn("tipsport.sk | chyba", relogin.WAF_TEXT_MARKERS)
+        self.assertIn("tipsport.sk | chyba", relogin.SITE_ERROR_TITLE_MARKERS)
         self.assertEqual(set(relogin._LOGIN_FORM_SPECS.keys()), AUTO_RELOGIN_BOOKMAKERS_SET)
         for bm in ("FortunaSK", "NikeSK", "TipsportSK"):
             self.assertEqual(relogin._LOGIN_FORM_SPECS[bm]["allowedMethods"], ["get", "post"])

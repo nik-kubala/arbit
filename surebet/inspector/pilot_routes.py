@@ -57,6 +57,7 @@ from ..execution.pilot_contracts import (
     pilot_service_day,
     sanitize_latency_waterfall,
 )
+from ..execution.pilot_outcome import OUTCOME_CATEGORIES, classify_attempt
 from .bettracker_http import _KEY_RE, _load_hash, _parse_json_object
 from .server import validate_operator_origin
 
@@ -1532,6 +1533,10 @@ def _normalize_attempt_summary(attempt_id: str, raw: Mapping[str, Any]) -> dict[
         wf_clean = sanitize_latency_waterfall(raw_wf)
         if wf_clean is not None:
             clean["latency_waterfall"] = wf_clean
+    # Audits written before R34c carry the balance in this one reason.
+    if str(clean.get("error_message") or "").startswith("insufficient_balance:"):
+        clean["error_message"] = "insufficient_balance"
+    clean["outcome"] = classify_attempt(clean, clean.get("latency_waterfall"))
     return clean
 
 
@@ -2554,6 +2559,33 @@ def register_pilot_routes(
                     return _json_reply(400, {"error": "invalid_request", "detail": "Tento endpoint neprijíma parametre."})
                 status = _read_status()
                 return _json_reply(200, status)
+
+            # GET /api/pilot/attempts: classified history with summary metrics
+            if path == f"{PREFIX}/attempts":
+                params = _parse_strict_query(raw_query, frozenset(("limit", "offset", "category", "bookmaker", "hours")))
+                bounds = {"limit": (50, 1, 200), "offset": (0, 0, 100_000), "hours": (0, 0, 24 * 366)}
+                nums = {}
+                for key, (default, low, high) in bounds.items():
+                    raw_num = params.get(key, str(default))
+                    if not re.fullmatch(r"[0-9]{1,6}", raw_num) or not low <= int(raw_num) <= high:
+                        raise PilotApiError(400, "invalid_request", f"Neplatný parameter {key}.")
+                    nums[key] = int(raw_num)
+                category, bookmaker = params.get("category"), params.get("bookmaker")
+                if category is not None and category not in OUTCOME_CATEGORIES:
+                    raise PilotApiError(400, "invalid_request", "Neplatný filter category.")
+                if bookmaker is not None and bookmaker not in SESSION_BOOKMAKERS_SET:
+                    raise PilotApiError(400, "invalid_request", "Neplatný filter bookmaker.")
+                overview = getattr(store, "attempts_overview", None)
+                if not callable(overview):
+                    raise PilotApiError(503, "unavailable", "História pokusov nie je dostupná.")
+                res = overview(limit=nums["limit"], offset=nums["offset"], category=category, bookmaker=bookmaker,
+                               since=float(clock()) - nums["hours"] * 3600 if nums["hours"] else None)
+                for item in res["items"]:
+                    item["latency_waterfall"] = sanitize_latency_waterfall(item["latency_waterfall"])
+                return _json_reply(200, {
+                    "schema": "surebet.pilot.attempts.list.v1", "limit": nums["limit"], "offset": nums["offset"],
+                    "categories": OUTCOME_CATEGORIES, **_sanitize_payload(res),
+                })
 
             # GET /api/pilot/audits
             if path == f"{PREFIX}/audits":

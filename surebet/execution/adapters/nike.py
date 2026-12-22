@@ -387,6 +387,7 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
         return super()._prepare_click_target(el)
 
     _opening_match = False
+    _market_seen = True
     _pick_evidence = None
     _requested_match_url: Optional[str] = None
 
@@ -608,6 +609,14 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
         rows = self._driver.query_all(row_selector)
         if bet_id != market_id and not any(row.is_visible() for row in rows):
             rows = self._open_match_section(row_selector)
+        elif not rows and isinstance(self._driver, ActiveCdpPageDriver):
+            # The SPA is "ready" with its first market; ours can hydrate a moment later.
+            for _ in range(15):
+                self._driver.wait_ms(50)
+                rows = self._driver.query_all(row_selector)
+                if rows:
+                    break
+        self._market_seen = bool(rows)
         matched: list[BrowserElement] = []
         seen_nodes: set[Any] = set()
         for row in rows:
@@ -638,6 +647,15 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
         if not self._url_matches_requested():
             return None, []
         return row_selector, matched
+
+    def _is_requested_leg(self, info, *, market, selection, market_id, selection_id, event_name):
+        # The row ID names the bet and the tip. A malformed or foreign one is never ours, suspended or not.
+        native = _native_bet(market_id, market, selection_id, selection)
+        return bool(native and info.get("market_id") == native[0] and info["selection_id"] == selection_id
+                    and self._leg_labels_match(info, market=market, selection=selection, event_name=event_name))
+
+    def _selection_miss_reason(self):
+        return "selection_not_found" if self._market_seen else "market_not_found"
 
     def _pick_matches_request(self, el, *, market, selection, market_id, selection_id, event_name):
         native = _native_bet(market_id, market, selection_id, selection)

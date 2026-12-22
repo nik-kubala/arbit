@@ -129,6 +129,11 @@ _PERMANENT_PROBE_GATE_KINDS: frozenset[str] = frozenset(
     )
 )
 
+_RELOGIN_HELPER_CODES: frozenset[str] = frozenset(
+    ("cdp_timeout", "chrome_exited", "chrome_missing", "profile_missing", "invalid_profile", "proxy_error",
+     "safety_lock_violation", "invalid_cdp_port", "invalid_url", "relogin_error")
+)
+
 _ATTEMPT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{1,127}$")
 _SCREENSHOT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}\.png$")
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -1330,6 +1335,11 @@ class SessionBrokerHandler:
             out.setdefault("http_status", 200)
             return out
 
+        if action == "relogin" and parsed is not None and type(parsed.get("submit_started")) is bool:
+            cause = parsed.get("error") if parsed.get("error") in _RELOGIN_HELPER_CODES else "relogin_error"
+            stage = "relogin_failed" if parsed["submit_started"] else "relogin_not_submitted"
+            print(f"relogin {bookmaker} {stage}:{cause}", file=sys.stderr, flush=True)
+            return _json_err(503, f"{stage}:{cause}", reason)
         return _json_err(503, "vnc_helper_error", reason)
 
 

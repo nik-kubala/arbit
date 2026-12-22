@@ -13,7 +13,7 @@ NON-NEGOTIABLE SECURITY INVARIANTS:
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 import json
@@ -249,8 +249,9 @@ WAF_TEXT_MARKERS: tuple[str, ...] = (
     "checking your browser",
     "verify you are human",
     "access denied",
-    "tipsport.sk | chyba",
 )
+# Tipsport's own "Chyba" page behind HTTP 200. A real block answers 403 and is caught by its status.
+SITE_ERROR_TITLE_MARKERS: tuple[str, ...] = ("tipsport.sk | chyba",)
 URHH_TEXT_MARKERS: tuple[str, ...] = (
     "povinná prestávka",
     "povinna prestavka",
@@ -577,6 +578,9 @@ _DETECT_GATE_TEXT_JS: str = """((cfg) => {
   const titleLow = (document.title || '').toLowerCase();
   const bodySample = ((document.body && document.body.innerText) || '').slice(0, 4000).toLowerCase();
   const combined = titleLow + '\\n' + bodySample;
+  if (cfg.siteError.some(m => titleLow.includes(m))) {
+    return { gateKind: 'site_error_page', gateReason: 'site_error_page' };
+  }
   for (const m of cfg.waf) {
     if (titleLow.includes(m) || (bodySample.includes(m) && bodySample.length < 1500)) {
       return { gateKind: 'waf_blocked', gateReason: 'waf_text:' + m };
@@ -662,14 +666,14 @@ def detect_blocking_gate(
         if _any_visible(driver, sel):
             return "challenge_2fa", f"2fa_selector:{sel}"
 
-    cfg = {"waf": WAF_TEXT_MARKERS, "twofa": TWOFA_TEXT_MARKERS,
+    cfg = {"waf": WAF_TEXT_MARKERS, "twofa": TWOFA_TEXT_MARKERS, "siteError": SITE_ERROR_TITLE_MARKERS,
            "urhh": URHH_TEXT_MARKERS,
            "maint": MAINTENANCE_TEXT_MARKERS, "geo": GEOBLOCK_TEXT_MARKERS}
     res = _eval_runtime_json(driver, f"({_DETECT_GATE_TEXT_JS})({json.dumps(cfg)})")
     if res == {"gateKind": None, "gateReason": "ok"}:
         return None, "ok"
     kind = res.get("gateKind")
-    if kind in ("waf_blocked", "challenge_2fa", "urhh_blocking_modal", "maintenance", "geo_block"):
+    if kind in ("waf_blocked", "challenge_2fa", "urhh_blocking_modal", "maintenance", "geo_block", "site_error_page"):
         return kind, kind
     return "invalid_runtime", "invalid_runtime"
 
@@ -1065,8 +1069,12 @@ def run_autofill_relogin(
     autofill_wait_sec: float = 5.0,
     post_submit_wait_sec: float = 10.0,
     tab_count: int = 1,
+    on_submit: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
-    """Layer B — Strictly 1-attempt Chrome-autofill auto-relogin (ZERO credential reads, ZERO retries)."""
+    """Layer B — Strictly 1-attempt Chrome-autofill auto-relogin (ZERO credential reads, ZERO retries).
+
+    ``on_submit`` runs right before the only submit click, so a crash can be told apart from a login attempt.
+    """
     if bookmaker not in AUTO_RELOGIN_BOOKMAKERS_SET:
         raise ValueError(f"Unsupported auto-relogin bookmaker: {bookmaker!r}")
     url = target_url or DEFAULT_BOOKMAKER_SESSION_URLS[bookmaker]
@@ -1169,6 +1177,8 @@ def run_autofill_relogin(
         return _fail_closed("autofill_empty", attempted=True)
 
     # 4. STRICTLY ONE submit click (ZERO retry loops!).
+    if on_submit is not None:
+        on_submit()
     refusal = _guarded_click(driver, bookmaker, origin, submit=True)
     if refusal:
         return _fail_closed(refusal, attempted=True, submit_clicks=int(refusal == "dispatch_uncertain"))

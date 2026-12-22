@@ -1232,6 +1232,7 @@ class _MonacoFrame(ActiveCdpPageDriver):
         self._handles = set()
         self._group = 'monaco-' + kwargs['session_id']
         self._invalid = False
+        self._opened_url = None
         self._cursor = len(getattr(portal.top_driver._client, '_events', ()))
         super().__init__(portal.top_driver._client, **kwargs)
         self._pin_events()
@@ -1267,11 +1268,22 @@ class _MonacoFrame(ActiveCdpPageDriver):
         # The shared navigation consumes the old event queue and verifies the new response.
         response = super().goto(url, **kwargs)
         self._cursor = 0
+        self._opened_url = url
         if response.error_text or (response.status is not None and response.status >= 400):
             self._invalid = True
         else:
             self._pin_events()
         return response
+
+    def _router_echo(self, method, params):
+        # Angular's first navigation rewrites the URL we just opened to itself, ~200 ms after
+        # DOMContentLoaded: startedLoading + navigatedWithinDocument in the same document.
+        # Only before binding, only this frame, only the identical URL. A real document change
+        # still arrives as frameNavigated/documentUpdated; the detail header is proved afterwards.
+        if (self._opened_url is None or self.portal.bound_frame is not None
+                or params.get('frameId') != self.portal._oopif_target_id):
+            return False
+        return method == 'Page.frameStartedLoading' or params.get('url') == self._opened_url
 
     def current(self):
         # Observe the client's pending events, never drain events belonging to the broker.
@@ -1294,9 +1306,10 @@ class _MonacoFrame(ActiveCdpPageDriver):
                 elif method == 'Page.frameNavigated':
                     frame = params.get('frame') or {}
                     self._invalid = not frame.get('parentId') or frame.get('id') == self.portal._oopif_target_id
-                elif method in ('Page.frameDetached', 'Page.navigatedWithinDocument', 'Page.frameStartedLoading'):
-                    self._invalid = (params.get('frameId') == self.portal._oopif_target_id
-                                     or method != 'Page.frameDetached')
+                elif method == 'Page.frameDetached':
+                    self._invalid = params.get('frameId') == self.portal._oopif_target_id
+                elif method in ('Page.navigatedWithinDocument', 'Page.frameStartedLoading'):
+                    self._invalid = sid != self._session_id or not self._router_echo(method, params)
                 elif method == 'Network.responseReceived':
                     status = (params.get('response') or {}).get('status')
                     self._invalid = status in (401, 403, 407, 429) or (
@@ -1624,6 +1637,7 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
 
     BOOKMAKER = 'MonacoBetSK'
     _payout_may_blur = True
+    _miss = 'selection_not_found'
 
     def __init__(self, driver, **kwargs):
         if not isinstance(driver, ActiveCdpPageDriver):
@@ -1885,6 +1899,19 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
             metadata=result_meta,
         )
 
+    def _rebind_health_reader(self, frame):
+        """Hydration replaced the frame mid-check. That is no proof of logout: repeat every gate on the new one."""
+        if self._composite.bound_frame is not None:
+            return False
+        url = self._composite._oopif_target_url if isinstance(frame, _MonacoFrame) else _current_url(frame)
+        reader, status = _gate_reader(frame, url)
+        self._composite.health_reader = reader
+        gate = detect_access_gate(ReadOnlyDriverPageView(reader), self.bookmaker)
+        if status >= 400 or gate.blocked or gate.signals.has_login_input:
+            return False
+        body = next(iter(reader.query_all('body')), None)
+        return self._detect_2fa_challenge((body.inner_text() if body else '').lower()) is None
+
     def _read_logged_in_and_balance(self):
         # Poll briefly while top-frame player toggle and DualSoft OOPIF block wrapper hydrate after cold goto.
         for attempt in range(70):
@@ -1906,7 +1933,8 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
                 if ready is _JS_UNSUPPORTED:
                     ready = sum(el.is_visible() for el in frame.query_all('ds-ticket .ticket-wrapper')) == 1
             if ready is True:
-                if self._composite.health_reader is not None and self._composite.health_reader._driver is not frame:
+                if (self._composite.health_reader is not None and self._composite.health_reader._driver is not frame
+                        and not self._rebind_health_reader(frame)):
                     return False, None, None, None
                 if amounts is not _JS_UNSUPPORTED:
                     balance_minor = next((v for t in amounts if (v := _extract_strict_eur_cents(t)) is not None), None)
@@ -2155,18 +2183,19 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
         # The first hydrated group need not be ours. False = missing; None = ambiguous.
         scan = _detail_scan(frame, spec)
         remaining = 25
-        wait_for_group = spec.bet_code in _POINTS_IDS or spec.family == 'winner'
         native = type(frame).url is _NATIVE_URL
-        if native and scan is False and wait_for_group:
+        if native and scan is False:
             started = monotonic()
             _wait_for_group(frame, spec, remaining, expanded=False)
             remaining = max(0, remaining - max(1, int((monotonic() - started) / .060)))
             scan = _detail_scan(frame, spec)
-        while not native and scan is False and remaining and wait_for_group:
+        while not native and scan is False and remaining:
             self._driver.wait_ms(60)
             remaining -= 1
             scan = _detail_scan(frame, spec)
         if scan is None or scan is False:
+            if scan is False:
+                self._miss = 'market_not_found'
             return []
         if remaining < 25 and (self._composite.oopif() is not frame
                                or not _oopif_has_match_code(_current_url(frame), self._event_id)
@@ -2273,7 +2302,7 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
                     else:
                         self._driver.wait_ms(60)
                 expanded = _detail_scan(frame, spec)
-                if expanded is False and wait_for_group:
+                if expanded is False:
                     continue
                 if (not expanded or (expanded is _JS_UNSUPPORTED) != (scan is _JS_UNSUPPORTED)
                         or (scan is not _JS_UNSUPPORTED and expanded[0] != scan[0])):
@@ -2321,12 +2350,22 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
         return [btn]
 
     def _selection_not_found_meta(self):
-        return self._header_blocked
+        return {**(self._header_blocked or {}), 'miss': self._miss}
 
-    def _find_selection_candidates(self, *, market, selection, market_id=None, selection_id=None, event_name=None):
+    def _selection_miss_reason(self):
+        return self._miss
+
+    def _find_selection_candidates(self, **request):
+        self._miss = 'selection_not_found'
+        frame = self._composite.oopif()
+        found = self._find_in_frame(frame, **request)
+        if not found[1] and (frame is None or (isinstance(frame, _MonacoFrame) and frame._invalid)):
+            self._miss = 'oo_frame_invalidated'
+        return found
+
+    def _find_in_frame(self, frame, *, market, selection, market_id=None, selection_id=None, event_name=None):
         self._header_blocked = None
         self._clear_target()
-        frame = self._composite.oopif()
         if (frame is None or not self._top_account_visible()
                 or self._overlay_visible(frame) or not self._is_betslip_clean_empty(frame)[0]):
             return _MONACOBET_HIGHLIGHTS_BTN_SELECTOR, []
@@ -2359,6 +2398,7 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
         # Fallback path: highlights ds-es-match-desk ONLY for 1X2 when detail panel did not mount.
         if (spec.family not in ('1x2', 'h2h_any')
                 or (type(frame).url is _NATIVE_URL and _MONACOBET_NUMERIC_FIXTURE_ID.fullmatch(self._event_id or ''))):
+            self._miss = 'match_detail_not_loaded'
             return _MONACOBET_DETAIL_BTN_SELECTOR, []
         if expected_tip == '1':
             col_idx = 0

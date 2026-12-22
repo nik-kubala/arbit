@@ -2689,10 +2689,10 @@ class PilotEngine:
             bal_msgs: list[str] = []
             if bal_l1 is not None and bal_l1 < gate.leg1_stake_cents:
                 bal_blocks.append("leg1_insufficient_balance")
-                bal_msgs.append(f"{PILOT_LEG1_BOOKMAKER} balance {bal_l1}c < planned Leg 1 stake {gate.leg1_stake_cents}c")
+                bal_msgs.append(f"{PILOT_LEG1_BOOKMAKER} balance below planned Leg 1 stake")
             if bal_l2 is not None and bal_l2 < gate.leg2_stake_cents:
                 bal_blocks.append("leg2_insufficient_balance")
-                bal_msgs.append(f"{PILOT_LEG2_BOOKMAKER} balance {bal_l2}c < planned Leg 2 stake {gate.leg2_stake_cents}c")
+                bal_msgs.append(f"{PILOT_LEG2_BOOKMAKER} balance below planned Leg 2 stake")
             if bal_blocks:
                 return PilotAttemptResult(
                     attempt_id="",
@@ -3259,6 +3259,8 @@ class PilotEngine:
                     "ready_for_submit_at": ready_at,
                     "total_prep_ms": timings.get("total_prep_ms") if timings.get("total_prep_ms") is not None else round(fallback_elapsed_ms, 2),
                     "outcome": out_lbl,
+                    # Each leg keeps its own cause; the attempt reports only the first one.
+                    "reason": None if prep_res.status == PrepareStatus.READY else prep_res.reason,
                 }
 
             parallel_prep_started_at_wf = _wf_now()

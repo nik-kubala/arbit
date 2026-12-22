@@ -3083,6 +3083,63 @@ def _default_off_warm_pool() -> dict[str, Any]:
     }
 
 
+class _DrySlips:
+    """Durable proof that the one leg left on a slip is ours.
+
+    Written before a DRY-RUN click on a slip just proved empty, dropped once the slip is proved
+    empty again. It outlives the browser and this process, exactly like the leg in the profile.
+    """
+
+    def __init__(self, path: Path | None) -> None:
+        self._path = path
+        self._lock = threading.Lock()
+        self._rows: dict[str, dict[str, Any]] = {}
+        if path is not None:
+            try:
+                raw = json.loads(path.read_text("utf-8"))
+                self._rows = {k: v for k, v in raw.items() if k in WARM_ALL_BOOKMAKER_ORDER and isinstance(v, dict)}
+            except (OSError, ValueError, AttributeError):
+                pass  # No record means no ownership: an unknown leg is never touched.
+
+    def _save(self) -> None:
+        if self._path is None:
+            return
+        self._path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        tmp = self._path.with_name(self._path.name + ".tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(self._rows, fh, ensure_ascii=False)
+        os.replace(tmp, self._path)
+
+    def record(self, bookmaker: str, attempt_id: str | None, mark: Any) -> None:
+        if mark is None:  # The leg that appeared is not the pick we clicked.
+            self.forget(bookmaker)
+            return
+        with self._lock:
+            self._rows[bookmaker] = {
+                "attempt_id": attempt_id, "at": round(time.time(), 3), "market_id": mark.market_id,
+                "selection_id": mark.selection_id, "lines": list(mark.lines), "native": mark.native,
+            }
+            self._save()
+
+    def left_by_other(self, bookmaker: str, attempt_id: str | None) -> Any:
+        from surebet.execution.adapters.base import _LegMark
+
+        with self._lock:
+            row = self._rows.get(bookmaker)
+        if row is None or row.get("attempt_id") == attempt_id:
+            return None
+        lines = row.get("lines")
+        return _LegMark(row.get("market_id"), row.get("selection_id"),
+                        tuple(x for x in lines if isinstance(x, str)) if isinstance(lines, list) else (),
+                        row.get("native"))
+
+    def forget(self, bookmaker: str) -> None:
+        with self._lock:
+            if self._rows.pop(bookmaker, None) is not None:
+                self._save()
+
+
 class ExecBrokerHandler:
     """Allowlisted stateful execution broker handler (runs as ``surebet-exec``)."""
 
@@ -3109,6 +3166,7 @@ class ExecBrokerHandler:
         self._audit_dir = Path(audit_dir)
         self._audit_store = PilotAuditStore(self._audit_dir)
         self._lock_file = Path(lock_file) if lock_file else None
+        self._dry_slips = _DrySlips(self._lock_file.with_name("phaseb-dry-slips.json") if self._lock_file else None)
         self._env = env
         self._cpu_psi_path = cpu_psi_path
         self._meminfo_path = meminfo_path
@@ -3447,6 +3505,7 @@ class ExecBrokerHandler:
         if not self._is_warm_pool():
             return _clear_betslip_dom(bookmaker, drv, adapter, audit=self._active_audit_session)
         if self._browsers.clear_slot(bookmaker, audit=self._active_audit_session):
+            self._dry_slips.forget(bookmaker)
             return True
         # Unverified clear: retire the dirty slot rather than leave it "ready" or retry blindly.
         self._browsers.retire_slot(bookmaker, reason="betslip_clear_unverified")
@@ -3525,10 +3584,12 @@ class ExecBrokerHandler:
                 if ready:
                     self._submit_ready[bookmaker] = prep
                 self._prepare_blocked.discard(bookmaker)
-            elif getattr(prep, "_leg_identity", None) is not None and result["status"] not in (
-                "BETSLIP_NOT_EMPTY",
-                "SESSION_UNHEALTHY",
-                "NAVIGATION_ERROR",
+            elif getattr(prep, "_leg_mark", None) is not None or (
+                getattr(prep, "_leg_identity", None) is not None and result["status"] not in (
+                    "BETSLIP_NOT_EMPTY",
+                    "SESSION_UNHEALTHY",
+                    "NAVIGATION_ERROR",
+                )
             ):
                 # Cleanup-only proof for an owned leg after a post-identity abort; never submit-ready.
                 self._owned_cleanup_cache[bookmaker] = prep
@@ -3545,6 +3606,23 @@ class ExecBrokerHandler:
             return _json_err(400, "invalid_odds", "Chýba platný min_acceptable_odds.")
         return None
 
+    def _dry_only(self) -> bool:
+        return self._active_dry_run and not _is_broker_live_allowed(self._env)
+
+    def _heal_dry_slip(self, bookmaker: str, adapter: Any, prep: Any, session: Any) -> bool:
+        """Remove the leg an earlier DRY-RUN left behind. Never in LIVE, never a leg without our record."""
+        status = getattr(getattr(prep, "status", None), "value", None)
+        clear = getattr(adapter, "clear_owned_leg", None)
+        # A mark on this result means this attempt already clicked: its own cleanup owns the slip.
+        if (status != "BETSLIP_NOT_EMPTY" or getattr(prep, "_leg_mark", None) is not None
+                or not self._dry_only() or not callable(clear)):
+            return False
+        mark = self._dry_slips.left_by_other(bookmaker, self._active_attempt_id)
+        if mark is None or clear(mark, audit=session) is not True:
+            return False
+        self._dry_slips.forget(bookmaker)
+        return True
+
     def _execute_prepare_one(self, bookmaker: str, p: Mapping[str, Any], session: Any) -> dict[str, Any]:
         match_url = str(p.get("match_url") or DEFAULT_SESSION_URLS.get(bookmaker, ""))
         min_odds = _dec_or_none(p.get("min_acceptable_odds"))
@@ -3559,22 +3637,36 @@ class ExecBrokerHandler:
                 dirty_fn(bookmaker)
             self._begin_prepare(bookmaker, session)
             entered = True
-            prep = adapter.prepare_leg(
-                match_url,
-                str(p.get("market") or ""),
-                str(p.get("selection") or ""),
-                p["stake_eur"],
-                min_odds,
-                selection_id=p.get("selection_id"),
-                market_id=p.get("market_id"),
-                event_name=p.get("event_name"),
-                expected_odds=exp_odds,
-                clear_betslip_if_non_empty=not _is_dry_only_pair(self._pair) and bool(p.get("clear_betslip_if_non_empty", False)),
-                **({"fixture": p.get("fixture")} if bookmaker in NON_LIVE_BOOKMAKERS else {}),
-                allow_balance_below_stake=bool(self._active_dry_run),
-                audit=session,
-                leg=p.get("leg"),
-            )
+            attempt_id = self._active_attempt_id
+            if not self._dry_only():
+                self._dry_slips.forget(bookmaker)  # A dry record must never vouch for a LIVE leg.
+
+            def _prepare(ad: Any) -> Any:
+                ad._pick_journal = (
+                    (lambda mark: self._dry_slips.record(bookmaker, attempt_id, mark)) if self._dry_only() else None
+                )
+                return ad.prepare_leg(
+                    match_url,
+                    str(p.get("market") or ""),
+                    str(p.get("selection") or ""),
+                    p["stake_eur"],
+                    min_odds,
+                    selection_id=p.get("selection_id"),
+                    market_id=p.get("market_id"),
+                    event_name=p.get("event_name"),
+                    expected_odds=exp_odds,
+                    clear_betslip_if_non_empty=not _is_dry_only_pair(self._pair) and bool(p.get("clear_betslip_if_non_empty", False)),
+                    **({"fixture": p.get("fixture")} if bookmaker in NON_LIVE_BOOKMAKERS else {}),
+                    allow_balance_below_stake=bool(self._active_dry_run),
+                    audit=session,
+                    leg=p.get("leg"),
+                )
+
+            prep = _prepare(adapter)
+            if self._heal_dry_slip(bookmaker, adapter, prep, session):
+                # The first pass refused before any click, so one fresh preparation replays nothing.
+                adapter, drv, _mode, _ms = self._acquire_bookmaker(bookmaker)
+                prep = _prepare(adapter)
             if not _is_dry_only_pair(self._pair) and self._active_dry_run and not getattr(prep, "ready", False):
                 st_val = str(getattr(getattr(prep, "status", None), "value", getattr(prep, "status", "")) or "")
                 if st_val.lower() not in ("betslip_not_empty", "session_unhealthy", "logged_out"):
@@ -4074,6 +4166,8 @@ class ExecBrokerHandler:
                     else:
                         self._owned_cleanup_cache.pop(bk, None)
                         clean = self._browsers.clear_slot(bk, audit=self._active_audit_session)
+                    if clean:
+                        self._dry_slips.forget(bk)
                     if not clean:
                         # Never report cleared; retire so a dirty slot cannot stay "ready".
                         failed.append(bk)

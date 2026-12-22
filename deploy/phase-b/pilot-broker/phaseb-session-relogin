@@ -597,6 +597,12 @@ def main(argv: list[str] | None = None) -> int:
     lock_fd: int | None = None
     proc: subprocess.Popen[Any] | None = None
     client: Any = None
+    submit_started = False
+
+    def _on_submit() -> None:
+        nonlocal submit_started
+        submit_started = True
+
     try:
         verify_safety_locks(env)
         bookmaker = args.bookmaker
@@ -755,6 +761,7 @@ def main(argv: list[str] | None = None) -> int:
                     client.send("Target.attachToTarget", {"targetId": target_id, "flatten": True})["sessionId"]
                 )
                 driver = ActiveCdpPageDriver(client, session_id=session_id)
+                client.expiry_alerts_to_close = 3
                 if action == "keepalive":
                     report = run_session_keepalive(
                         driver,
@@ -774,6 +781,7 @@ def main(argv: list[str] | None = None) -> int:
                         autofill_wait_sec=args.autofill_wait_sec,
                         post_submit_wait_sec=args.post_submit_wait_sec,
                         tab_count=tab_count,
+                        on_submit=_on_submit,
                     )
                 report["tab_count"] = enforce_single_cdp_tab(client, target_id)
             finally:
@@ -795,6 +803,7 @@ def main(argv: list[str] | None = None) -> int:
             "action": args.action,
             "bookmaker": args.bookmaker,
             "error": exc.code,
+            "submit_started": submit_started,
             "exit_code": exc.exit_code,
             "detail": str(exc)[:240],
         }
@@ -806,7 +815,8 @@ def main(argv: list[str] | None = None) -> int:
             "ok": False,
             "action": args.action,
             "bookmaker": args.bookmaker,
-            "error": "relogin_error",
+            "error": "cdp_timeout" if isinstance(exc, TimeoutError) else "relogin_error",
+            "submit_started": submit_started,
             "exit_code": 12,
             "detail": f"{type(exc).__name__}",
         }

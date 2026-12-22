@@ -35,6 +35,10 @@ import {
   evaluateLiveToggleGate,
   buildLiveConfirmSummary,
   normalizeAuditSummary,
+  normalizeAttemptOutcome,
+  normalizeAttemptStats,
+  ATTEMPT_CATEGORIES,
+  PILOT_ENDPOINTS,
   normalizeTimelineStep,
   createPilotController,
 } from "./preview_pilot.js";
@@ -564,7 +568,7 @@ describe("BetTracker + Pilot full lifecycle, VNC 2-step flow, E-STOP, forensic b
       if (url === "/api/pilot/status" && method === "GET") {
         return jsonResponse(200, currentStatus);
       }
-      if (url.startsWith("/api/pilot/audits?") && method === "GET") {
+      if (url.startsWith("/api/pilot/attempts?") && method === "GET") {
         return jsonResponse(200, { schema: "surebet.pilot.audits.list.v1", total: 1, limit: 50, offset: 0, items: [auditItem] });
       }
       if (url === "/api/pilot/session/NikeSK/login-start" && method === "POST") {
@@ -966,7 +970,7 @@ describe("BetTracker + Pilot full lifecycle, VNC 2-step flow, E-STOP, forensic b
       if (url === "/api/pilot/status") {
         return Promise.resolve(jsonResponse(200, makeStatusPayload()));
       }
-      if (url.startsWith("/api/pilot/audits?")) {
+      if (url.startsWith("/api/pilot/attempts?")) {
         return Promise.resolve(jsonResponse(200, { items: [auditItem] }));
       }
       if (url === "/api/pilot/audits/att_inplace_01") {
@@ -1194,7 +1198,7 @@ describe("Offline reliability: status, audit list & image decoding", () => {
   it("a PNG decode error replaces thumbnail and lightbox exactly once, even after reopening", withDomAndBlobMocks(async (dom, { createdBlobs, revokedBlobs }) => {
     const pilot = pilotFor(async (url) => {
       if (url.endsWith(".png")) return pngResponse();
-      if (url.includes("/audits?")) return jsonResponse(200, { items: [{ attempt_id: "att_decode" }] });
+      if (url.includes("/attempts?")) return jsonResponse(200, { items: [{ attempt_id: "att_decode" }] });
       return jsonResponse(200, {
         attempt_id: "att_decode",
         timeline: [{ step_seq: 1, action: "read", before_screenshot: "0001_before.png" }],
@@ -1300,7 +1304,7 @@ describe("AG-REVIEW NO-GO remediation regressions (P1-1..P1-3 & P2-1..P2-5)", ()
     const cases = [
       ["hedged", "ok", "Zaistené", false],
       ["storno_confirmed", "warn", "Storno potvrdené", false],
-      ["aborted", "warn", "Zrušené", false],
+      ["aborted", "warn", "Nedokončené", false],
       ["manual_intervention_required", "bad", "Vyžaduje ručný zásah", false],
       ["dry_run_complete", "info", "Dry-run dokončený", true],
       ["in_progress", "info", "Prebieha", false],
@@ -1336,7 +1340,7 @@ describe("AG-REVIEW NO-GO remediation regressions (P1-1..P1-3 & P2-1..P2-5)", ()
       if (url === "/api/bettracker/v2/overview") return jsonResponse(200, { stopped: false, backup_verified: true, accounts: [], totals_by_currency: [] });
       if (url.startsWith("/api/bettracker/v2/")) return jsonResponse(200, { items: [], checks: [], remediation_steps: [], totals_by_currency: [] });
       if (url === "/api/pilot/status") return jsonResponse(200, makeStatusPayload());
-      if (url.startsWith("/api/pilot/audits?")) {
+      if (url.startsWith("/api/pilot/attempts?")) {
         return jsonResponse(200, { items: [{ attempt_id: "att_storno_1", status: "manual_intervention_required", mode: "live", match: "Slovan – Sparta" }] });
       }
       if (url === "/api/pilot/audits/att_storno_1") {
@@ -1460,7 +1464,7 @@ describe("AG-REVIEW NO-GO remediation regressions (P1-1..P1-3 & P2-1..P2-5)", ()
     let resolvePngErr = null;
     const mockFetchErr = (url) => {
       if (url === "/api/pilot/status") return Promise.resolve(jsonResponse(200, makeStatusPayload()));
-      if (url.startsWith("/api/pilot/audits?")) {
+      if (url.startsWith("/api/pilot/attempts?")) {
         return Promise.resolve(jsonResponse(200, { items: [{ attempt_id: "att_err_png", status: "failed", match: "X – Y" }] }));
       }
       if (url === "/api/pilot/audits/att_err_png") {
@@ -2489,7 +2493,7 @@ describe("R24: Warm Pool status indicator & Millisecond Latency Waterfall", () =
 
     const mockFetch = async (url) => {
       if (url === "/api/pilot/status") return jsonResponse(200, statusPayload);
-      if (url.startsWith("/api/pilot/audits?")) {
+      if (url.startsWith("/api/pilot/attempts?")) {
         return jsonResponse(200, { items: [auditLive, auditDry, auditLegacy] });
       }
       if (url === "/api/pilot/audits/att_r24_live") {
@@ -2623,7 +2627,7 @@ describe("R25: Seven Slovak operator session cards (pair-only execution)", () =>
       const method = init.method || "GET";
       calls.push({ method, url });
       if (url === "/api/pilot/status" && method === "GET") return jsonResponse(200, currentStatus);
-      if (url.startsWith("/api/pilot/audits?")) return jsonResponse(200, { items: [] });
+      if (url.startsWith("/api/pilot/attempts?")) return jsonResponse(200, { items: [] });
       if (url === "/api/pilot/session/Tipos/login-start" && method === "POST") {
         currentStatus = statusWithAllSessions({
           Tipos: {
@@ -2871,4 +2875,65 @@ describe("R31c: Uncapped DRY-RUN metric & multi-book warm pool display", () => {
     assert.match(disp.tooltip, /Synottip: chyba/);
     assert.match(disp.tooltip, /MonacoBetSK: pripravený/);
   });
+});
+
+describe("R34c: attempt outcome categories, filters and summary metrics", () => {
+  const leg = (total) => ({ browser_mode: "warm", total_prep_ms: total, outcome: "READY" });
+  const items = [
+    { attempt_id: "a_ok", match: "A – B", status: "DRY_RUN_COMPLETE", mode: "DRY_RUN", market: "h2h", started_at: 1797890909,
+      leg1: { bookmaker: "NikeSK" }, leg2: { bookmaker: "Tipos" },
+      latency_waterfall: { leg1_bookmaker: "NikeSK", leg2_bookmaker: "Tipos", browser_mode: "warm", legs: { NikeSK: leg(1790), Tipos: leg(1946) } },
+      outcome: { category: "success", code: "dry_run_complete", reason_sk: "Obe nohy pripravené", leg: null, bookmaker: null } },
+    { attempt_id: "a_bad", match: "C – D", status: "ABORTED", mode: "DRY_RUN", market: "btts", started_at: 1797891121,
+      leg1: { bookmaker: "TipsportSK" }, leg2: { bookmaker: "MonacoBetSK" },
+      outcome: { category: "technical", code: "oo_frame_invalidated", reason_sk: "Rám s ponukou sa počas čítania vymenil", leg: 2, bookmaker: "MonacoBetSK" } },
+  ];
+  const summary = { total: 5, completed: 2, completion_pct: 40, reliability_eligible: 3, technical_reliability_pct: 66.7,
+    by_category: { success: 2, market: 2, guard: 0, technical: 1, access: 0 } };
+
+  it("accepts only known categories and formats both percentages with their exact denominators", () => {
+    assert.equal(normalizeAttemptOutcome({ category: "zrušené" }), null);
+    assert.equal(normalizeAttemptOutcome({ category: "constructor" }), null);
+    assert.equal(normalizeAttemptOutcome(null), null);
+    for (const category of Object.keys(ATTEMPT_CATEGORIES)) assert.equal(normalizeAttemptOutcome({ category }).category, category);
+    const s = normalizeAttemptStats(summary);
+    assert.deepEqual([s.completion, s.reliability, s.completed, s.total, s.eligible], ["40,0 %", "66,7 %", 2, 5, 3]);
+    assert.equal(normalizeAttemptStats({ total: 0, completion_pct: null, technical_reliability_pct: null }).completion, "–");
+    assert.equal(normalizeAttemptStats({ total: "5" }), null);
+    assert.equal(PILOT_ENDPOINTS.attemptsList({ category: "market", bookmaker: "Tipos", hours: 24 }),
+      "/api/pilot/attempts?limit=50&offset=0&category=market&bookmaker=Tipos&hours=24");
+  });
+
+  it("shows badge, failing leg, both leg times and sends category + bookmaker filters", withDomAndBlobMocks(async () => {
+    const urls = [];
+    const pilot = createPilotController({
+      getAuthKey: () => VALID_KEY,
+      fetchFn: async (url) => {
+        urls.push(url);
+        if (url.startsWith("/api/pilot/attempts?")) return jsonResponse(200, { total: 2, summary, items });
+        return jsonResponse(200, makeStatusPayload({}));
+      },
+    });
+    await pilot.load();
+    const root = pilot.renderSection();
+    const row = (id) => root.find((e) => e.attrs["data-pilot-audit-id"] === id);
+    assert.match(row("a_ok").textContent, /Dokončené/);
+    assert.match(row("a_ok").textContent, /L1Niké1,79 s|L1Niké1 790 ms|L1Niké1790 ms/);
+    assert.equal(row("a_bad").attrs["data-cat"], "technical");
+    assert.match(row("a_bad").textContent, /Technická chybaL2 MonacoBet: Rám s ponukou/);
+    assert.match(row("a_bad").textContent, /nemerané/);
+    assert.doesNotMatch(root.textContent, /Zrušené/);
+    assert.match(root.find((e) => e.attrs["data-attempt-metric"] === "completion").textContent, /40,0 %2 z 5/);
+    assert.match(root.find((e) => e.attrs["data-attempt-metric"] === "reliability").textContent, /66,7 %2 z 3/);
+
+    root.find((e) => e.attrs["data-attempt-category"] === "technical").dispatch("click");
+    await new Promise((r) => setTimeout(r, 5));
+    assert.match(urls.at(-1), /category=technical/);
+    const again = pilot.renderSection();
+    assert.equal(again.find((e) => e.attrs["data-attempt-category"] === "technical").attrs["aria-pressed"], "true");
+    const books = again.find((e) => e.attrs["data-attempt-filter"] === "bookmaker");
+    books.dispatch("change", { target: { value: "Tipos" } });
+    await new Promise((r) => setTimeout(r, 5));
+    assert.match(urls.at(-1), /category=technical&bookmaker=Tipos/);
+  }));
 });

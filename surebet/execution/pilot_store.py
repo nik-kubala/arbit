@@ -75,6 +75,7 @@ from .pilot_contracts import (
     validate_pilot_bookmaker,
     validate_session_bookmaker,
 )
+from .pilot_outcome import classify_attempt, summarize_outcomes
 from .policy import bratislava_day_bounds, bratislava_local_dt
 
 _IMMUTABLE_CAP_FIELDS: frozenset[str] = frozenset(
@@ -2388,6 +2389,37 @@ class PilotStore:
                 (int(limit), int(offset)),
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def attempts_overview(
+        self, *, limit: int = 50, offset: int = 0, category: str | None = None, bookmaker: str | None = None,
+        since: float | None = None,
+    ) -> dict[str, Any]:
+        """Classified attempts, newest first. The summary covers every row matching ``bookmaker`` and ``since``."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT attempt_id, mode, status, started_at, finished_at, match_name, sport, market, "
+                "leg1_bookmaker, leg2_bookmaker, leg1_ticket_id, leg2_ticket_id, reason, meta_json "
+                "FROM pilot_attempts WHERE started_at >= ? AND (? IS NULL OR ? IN (leg1_bookmaker, leg2_bookmaker)) "
+                "ORDER BY started_at DESC, attempt_id DESC",
+                (0.0 if since is None else float(since), bookmaker, bookmaker),
+            ).fetchall()
+        items = []
+        for r in rows:
+            waterfall = json.loads(r["meta_json"]).get("latency_waterfall")
+            items.append({
+                "attempt_id": r["attempt_id"], "mode": r["mode"], "status": r["status"],
+                "dry_run": r["mode"] == "DRY_RUN", "started_at": r["started_at"], "finished_at": r["finished_at"],
+                "match": r["match_name"], "sport": r["sport"], "market": r["market"],
+                "leg1": {"bookmaker": r["leg1_bookmaker"], "ticket_id": r["leg1_ticket_id"]},
+                "leg2": {"bookmaker": r["leg2_bookmaker"], "ticket_id": r["leg2_ticket_id"]},
+                # Rows written before R34c carry the balance in this one reason.
+                "reason": "insufficient_balance" if r["reason"].startswith("insufficient_balance:") else r["reason"],
+                "latency_waterfall": waterfall, "outcome": classify_attempt(dict(r), waterfall),
+            })
+        summary = summarize_outcomes(i["outcome"] for i in items)
+        if category is not None:
+            items = [i for i in items if i["outcome"]["category"] == category]
+        return {"total": len(items), "summary": summary, "items": items[offset:offset + limit]}
 
 
 __all__ = [

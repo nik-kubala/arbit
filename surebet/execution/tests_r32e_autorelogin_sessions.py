@@ -282,7 +282,7 @@ class TestR32eTiposDryRunSessionHealth(unittest.TestCase):
         self.assertEqual(res.detail, "tipos_guest_detected")
         self.assertEqual(res.checked_at, 1_800_000_010.0)
 
-    def test_logout_rg_url_returns_logged_out_tipos_guest_detected(self) -> None:
+    def test_logout_rg_url_returns_logged_out_with_its_own_detail(self) -> None:
         drv = _FakeTiposDriver("https://tipkurz.etipos.sk/logout-rg")
         adapter = TiposDryRunAdapter(drv)
         adapter._wrapper = lambda: None
@@ -291,7 +291,7 @@ class TestR32eTiposDryRunSessionHealth(unittest.TestCase):
         self.assertEqual(res.status, SessionHealthStatus.LOGGED_OUT)
         self.assertFalse(res.needs_attention)
         self.assertIsNone(res.attention_reason)
-        self.assertEqual(res.detail, "tipos_guest_detected")
+        self.assertEqual(res.detail, "tipos_logout_rg")
         self.assertEqual(res.audit_step_seq, 1)
         self.assertEqual(len(audit.steps), 1)
         self.assertEqual(audit.steps[0]["outcome"], "logged_out")

@@ -78,6 +78,7 @@ PILOT_MAX_POST = 8 * 1024
 PILOT_MAX_JSON_BYTES = 8 * 1024 * 1024
 PILOT_MAX_PNG_BYTES = 8 * 1024 * 1024
 PILOT_AUDITS_QUERY_KEYS = frozenset(("limit", "offset", "status", "mode", "date"))
+PILOT_ATTEMPTS_QUERY_KEYS = frozenset({"limit", "offset", "category", "bookmaker", "hours"})
 PILOT_SESSION_ACTIONS = frozenset(("login-start", "login-stop", "check", "logout"))
 _PILOT_BOOKMAKER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 _PILOT_ATTEMPT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{1,127}$")
@@ -303,14 +304,15 @@ def _pilot_get_target(raw_target: str) -> tuple[str | None, bool]:
         if sep or raw_query:
             raise ValueError("unexpected_query")
         return raw_path, False
-    if segments == ["audits"]:
+    if segments in (["audits"], ["attempts"]):
         if not sep:
             return raw_path, False
         if not raw_query:
             raise ValueError("invalid_query")
         pairs = parse_qsl(raw_query, strict_parsing=True, keep_blank_values=True, max_num_fields=8, errors="strict")
         q = dict(pairs)
-        if len(q) != len(pairs) or q.keys() - PILOT_AUDITS_QUERY_KEYS:
+        allowed = PILOT_AUDITS_QUERY_KEYS if segments == ["audits"] else PILOT_ATTEMPTS_QUERY_KEYS
+        if len(q) != len(pairs) or q.keys() - allowed:
             raise ValueError("invalid_query")
         if any(not v or not v.strip() or not v.isprintable() or len(v) > 128 for _, v in pairs):
             raise ValueError("invalid_query")

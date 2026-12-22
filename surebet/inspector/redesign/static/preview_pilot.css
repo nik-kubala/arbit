@@ -927,15 +927,93 @@
   min-width: 0;
 }
 
+/* Farba kategórie: jediný zdroj pre odznak, okraj riadka aj filter. */
+.p-pl-section [data-cat], .p-pl-modal [data-cat] { --cat: var(--muted); }
+.p-pl-section [data-cat="success"], .p-pl-modal [data-cat="success"] { --cat: #4ade9b; }
+.p-pl-section [data-cat="market"], .p-pl-modal [data-cat="market"] { --cat: #f7c948; }
+.p-pl-section [data-cat="guard"], .p-pl-modal [data-cat="guard"] { --cat: #ff9a4d; }
+.p-pl-section [data-cat="technical"], .p-pl-modal [data-cat="technical"] { --cat: #ff7683; }
+.p-pl-section [data-cat="access"], .p-pl-modal [data-cat="access"] { --cat: #c9a0ff; }
+
+.p-pl-cat {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  width: fit-content;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--cat) 38%, transparent);
+  background: color-mix(in srgb, var(--cat) 13%, transparent);
+  color: var(--cat);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 650;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+.p-pl-cat.is-filter {
+  cursor: pointer;
+  padding: 6px 10px;
+  background: transparent;
+  color: var(--fg-2);
+  border-color: var(--border);
+}
+
+.p-pl-cat.is-filter b { color: var(--cat); font-variant-numeric: tabular-nums; }
+.p-pl-cat.is-filter:hover { border-color: var(--cat); }
+.p-pl-cat.is-filter[aria-pressed="true"] {
+  border-color: var(--cat);
+  background: color-mix(in srgb, var(--cat) 16%, transparent);
+  color: var(--fg);
+}
+
+.p-pl-attempt-tools, .p-pl-metrics, .p-pl-catbar, .p-pl-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  min-width: 0;
+}
+
+.p-pl-attempt-tools { justify-content: space-between; gap: 14px 24px; }
+.p-pl-metrics { gap: 14px 28px; }
+.p-pl-catbar { gap: 6px; }
+.p-pl-filters { gap: 10px; }
+
+.p-pl-metric { display: grid; gap: 1px; }
+.p-pl-metric-lbl, .p-pl-metric-note, .p-pl-filter { font-size: 12px; color: var(--muted); }
+.p-pl-metric-val {
+  font-size: 24px;
+  font-weight: 680;
+  line-height: 1.15;
+  letter-spacing: -.01em;
+  color: var(--fg);
+  font-variant-numeric: tabular-nums;
+}
+
+.p-pl-filter { display: inline-flex; align-items: center; gap: 7px; }
+.p-pl-filter select {
+  min-height: 34px;
+  padding: 0 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--fg);
+  font: inherit;
+  font-size: 13px;
+}
+
+.p-pl-audit-empty { margin: 4px 0 0; font-size: 13px; }
+
 .p-pl-audit-row {
   width: 100%;
   text-align: left;
   display: grid;
-  grid-template-columns: minmax(0, 1.3fr) auto minmax(0, .9fr) 16px;
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1.2fr) minmax(210px, auto) 16px;
   align-items: center;
-  gap: 10px 14px;
-  padding: 12px 14px;
-  border-radius: 12px;
+  gap: 8px 18px;
+  padding: 11px 14px;
+  border-radius: 10px;
   background: var(--surface-2);
   border: 1px solid var(--border);
   color: var(--fg);
@@ -969,25 +1047,14 @@
   overflow-wrap: anywhere;
 }
 
-.p-pl-audit-badges {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
+.p-pl-audit-result { display: grid; gap: 4px; min-width: 0; }
+.p-pl-audit-reason { font-size: 12.5px; color: var(--fg-2); overflow-wrap: anywhere; }
 
-.p-pl-audit-tickets {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  gap: 2px;
-  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
-  font-size: 11.5px;
-  color: var(--fg-2);
-  min-width: 0;
-  overflow-wrap: anywhere;
-  text-align: right;
-}
+.p-pl-audit-legs { display: grid; gap: 3px; min-width: 0; font-size: 12.5px; color: var(--fg-2); }
+.p-pl-leg { display: grid; grid-template-columns: 20px minmax(0, 1fr) auto; gap: 8px; align-items: baseline; }
+.p-pl-leg b { font-size: 11px; font-weight: 650; color: var(--muted); }
+.p-pl-leg-time { font-variant-numeric: tabular-nums; color: var(--fg); }
+.p-pl-leg.is-failed b, .p-pl-leg.is-failed .p-pl-leg-book { color: var(--cat); }
 
 .p-pl-audit-chev {
   color: var(--muted);
@@ -1792,17 +1859,11 @@
     grid-template-columns: 1fr;
   }
   .p-pl-audit-row {
-    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-columns: minmax(0, 1fr);
   }
-  .p-pl-audit-tickets {
+  .p-pl-audit-legs {
     grid-column: 1 / -1;
-    flex-direction: row;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: flex-start;
-    gap: 6px 12px;
-    text-align: left;
-    padding-top: 6px;
+    padding-top: 7px;
     border-top: 1px solid var(--border);
   }
   .p-pl-audit-chev {

@@ -1,0 +1,344 @@
+"""R34c: inconclusive sessions, relogin accounting, outcome taxonomy, durable DRY-RUN slip ownership. Offline."""
+from __future__ import annotations
+
+from decimal import Decimal
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+
+from surebet.execution.adapters.base import AdapterPrepareStatus, PrepareLegResult, _LegMark
+from surebet.execution.adapters.driver import ActiveCdpClient
+from surebet.execution.pilot_outcome import classify_attempt, summarize_outcomes
+from surebet.execution.pilot_session_keeper import MAX_INCONCLUSIVE_CHECKS, PilotSessionKeeper
+from surebet.execution.pilot_store import PilotStore
+
+NOW = 1_797_900_000.0
+BROKER = Path(__file__).resolve().parents[2] / "deploy/phase-b/pilot-broker/phaseb-exec-broker"
+
+
+class _Bridge:
+    """Session broker double: scripted checks, counted logins."""
+
+    def __init__(self, *checks, relogin=None):
+        self.checks, self.relogin_reply, self.relogins, self.seen = list(checks), relogin, 0, 0
+
+    def check(self, bookmaker):
+        self.seen += 1
+        reply = self.checks.pop(0) if len(self.checks) > 1 else self.checks[0]
+        return {"ok": True, "bookmaker": bookmaker, "logged_in": False, **reply}
+
+    keepalive = check
+
+    def relogin(self, bookmaker):
+        self.relogins += 1
+        if isinstance(self.relogin_reply, Exception):
+            raise self.relogin_reply
+        return {"ok": True, "bookmaker": bookmaker, "status": "logged_in", "logged_in": True, "relogin_attempted": True}
+
+
+IN = {"status": "logged_in", "logged_in": True}
+GUEST = {"status": "logged_out", "guest_detected": True}
+
+
+def unclear(reason, **extra):
+    return {"status": "needs_attention", "needs_attention": True, "attention_reason": reason, **extra}
+
+
+class SessionTests(unittest.TestCase):
+    def setUp(self):
+        self.now = NOW
+        self.store = PilotStore(":memory:", clock=lambda: self.now)
+        self.addCleanup(self.store.close)
+        self.store.update_config({"dry_run": True, "auto_keepalive_enabled": True, "auto_relogin_enabled": True}, now_ts=NOW)
+        self.alerts = []
+
+    def keeper(self, bridge, book="Synottip"):
+        self.store.update_session_state(book, {**IN, "last_checked_at": NOW - 700, "last_keepalive_at": NOW - 700}, now_ts=NOW - 700)
+        keeper = PilotSessionKeeper(self.store, bridge, clock=lambda: self.now, sleep_fn=lambda _s: None,
+                                    telegram_notifier=SimpleNamespace(notify_session_vnc_required=lambda **k: self.alerts.append(k)))
+        keeper._startup_reconciled_non_live.update(("Stake", "Tipos", "TipsportSK", "Synottip", "MonacoBetSK"))
+        return keeper
+
+    def test_one_unclear_check_is_not_a_logout(self):
+        for reason in ("probe_inconclusive", "logged_in_indicator_missing"):
+            bridge = _Bridge(unclear(reason), IN)
+            keeper = self.keeper(bridge)
+            keeper.run_cycle()
+            sess = self.store.get_session("Synottip")
+            self.assertTrue(sess.logged_in)
+            self.assertFalse(sess.manual_vnc_required)
+            self.assertEqual(sess.checked_at, NOW - 700)  # An unclear check never renews freshness.
+            keeper.run_cycle()
+            self.assertEqual(bridge.seen, 1)  # Not hammered on the next 30 s poll.
+            self.now += 61
+            keeper.run_cycle()
+            self.assertEqual(self.store.get_session("Synottip").checked_at, self.now)
+            self.assertEqual((bridge.relogins, self.alerts), (0, []))
+            self.now = NOW
+
+    def test_persistent_uncertainty_parks_then_recovers_without_login(self):
+        bridge = _Bridge(*[unclear("probe_inconclusive")] * MAX_INCONCLUSIVE_CHECKS, IN)
+        keeper = self.keeper(bridge)
+        for _ in range(MAX_INCONCLUSIVE_CHECKS):
+            keeper.run_cycle()
+            self.now += 130
+        sess = self.store.get_session("Synottip")
+        self.assertTrue(sess.manual_vnc_required)
+        self.assertEqual(len(self.alerts), 1)
+        keeper.run_cycle()
+        self.assertEqual(bridge.seen, MAX_INCONCLUSIVE_CHECKS)  # Cooldown holds.
+        self.now += 1200
+        keeper.run_cycle()
+        self.assertTrue(self.store.get_session("Synottip").logged_in)
+        self.assertEqual(bridge.relogins, 0)
+
+    def test_guest_after_uncertainty_gets_exactly_one_login(self):
+        bridge = _Bridge(*[unclear("logged_in_indicator_missing")] * MAX_INCONCLUSIVE_CHECKS, GUEST,
+                         relogin=RuntimeError("submit result unknown"))
+        keeper = self.keeper(bridge, "MonacoBetSK")
+        for _ in range(MAX_INCONCLUSIVE_CHECKS):
+            keeper.run_cycle()
+            self.now += 130
+        for _ in range(6):
+            self.now += 1300
+            keeper.run_cycle()
+        self.assertEqual(bridge.relogins, 1)
+        self.assertTrue(self.store.get_session("MonacoBetSK").manual_vnc_required)
+
+    def test_gates_stop_at_once_and_are_never_rechecked(self):
+        for gate in ("captcha", "challenge_2fa", "cloudflare_waf", "http_403_forbidden"):
+            with self.subTest(gate=gate):
+                bridge = _Bridge(unclear(f"access_gate_blocked:{gate}", gate_blocked=True, gate_kind=gate))
+                keeper = self.keeper(bridge, "TipsportSK")
+                keeper.run_cycle()
+                self.assertTrue(self.store.get_session("TipsportSK").manual_vnc_required)
+                self.now += 90_000
+                keeper.run_cycle()
+                self.assertEqual((bridge.seen, bridge.relogins), (1, 0))
+                self.now = NOW
+
+    def test_crash_before_submit_is_not_an_attempt_but_unknown_is(self):
+        for code, expected in (("relogin_not_submitted:cdp_timeout", 3), ("relogin_failed:cdp_timeout", 1), ("vnc_helper_timeout", 1)):
+            with self.subTest(code=code):
+                error = RuntimeError("helper")
+                error.code = code
+                bridge = _Bridge(GUEST, relogin=error)
+                keeper = self.keeper(bridge, "Tipos")
+                for _ in range(3):
+                    keeper.run_cycle()
+                    self.now += 1300
+                self.assertEqual(bridge.relogins, expected)
+                self.assertEqual(self.store.get_session("Tipos").attention_reason, code)
+                self.now = NOW
+
+    def test_live_keeps_the_immediate_halt(self):
+        self.store._conn.execute("UPDATE pilot_config SET live_enabled=1, dry_run=0")
+        keeper = self.keeper(_Bridge(unclear("probe_inconclusive")), "FortunaSK")
+        keeper._keepalive_one("FortunaSK", now=NOW, force=True)
+        self.assertTrue(self.store.get_config().halted)
+
+
+class DialogTests(unittest.TestCase):
+    def client(self, *incoming):
+        client = ActiveCdpClient.__new__(ActiveCdpClient)
+        sent, queue = [], [json.dumps(m) for m in incoming]
+        client._ws = SimpleNamespace(send_text=lambda raw: sent.append(json.loads(raw)),
+                                     recv_text=lambda timeout=None: queue.pop(0) if queue else (_ for _ in ()).throw(TimeoutError()),
+                                     close=lambda: None)
+        client._next_id, client._events, client._default_timeout, client._broken = 1, [], 1.0, False
+        return client, sent
+
+    @staticmethod
+    def dialog(kind="alert", message="Boli ste odhlásený."):
+        return {"method": "Page.javascriptDialogOpening", "sessionId": "s", "params": {"type": kind, "message": message}}
+
+    def test_only_opted_in_expiry_alert_is_closed(self):
+        client, sent = self.client(self.dialog(), {"id": 2, "result": {}}, {"id": 1, "result": {"ok": 1}})
+        client.expiry_alerts_to_close = 1
+        self.assertEqual(client.send("Runtime.evaluate"), {"ok": 1})
+        self.assertEqual(sent[1], {"id": 2, "method": "Page.handleJavaScriptDialog", "params": {"accept": False}, "sessionId": "s"})
+        for allowed, event in ((0, self.dialog()), (3, self.dialog("confirm")), (3, self.dialog(message="Povinná prestávka v hre"))):
+            client, sent = self.client(event)
+            client.expiry_alerts_to_close = allowed
+            with self.assertRaises(TimeoutError):
+                client.send("Runtime.evaluate")
+            self.assertEqual(len(sent), 1)
+
+
+class OutcomeTests(unittest.TestCase):
+    def test_every_production_reason_has_its_category(self):
+        # All distinct reasons stored on proxmox2 up to 2026-12-22, numbers replaced.
+        for reason, category, code in (
+            ("selection_not_found", "technical", "selection_not_found"),
+            ("Iný pokus alebo teardown práve beží v exec-brokeri.", "guard", "exec_broker_busy"),
+            ("betslip_has_existing_legs:1", "guard", "betslip_not_empty"),
+            ("betslip_leg_selection_mismatch", "technical", "betslip_leg_selection_mismatch"),
+            ("stake_input_unclickable:hit_target_blocked:Hit-target validation failed at center (429,403): occluded", "technical", "hit_target_blocked"),
+            ("selection_unclickable:hit_target_blocked:Click target changed", "technical", "hit_target_blocked"),
+            ("CPU PSI some avg10=41.2 >= ceiling 40.0", "guard", "cpu_psi_guard"),
+            ("leg1_live_odds_shift_non_positive", "market", "odds_dropped"),
+            ("barrier_combined_live_odds_non_positive", "market", "odds_dropped"),
+            ("insufficient_balance:1<2", "guard", "insufficient_balance"),
+            ("unexpected_betslip_leg_count:0", "technical", "unexpected_leg_count"),
+            ("session_unhealthy:logged_out:nike_guest_marker:button", "guard", "session_logged_out"),
+            ("betslip_live_odds_missing", "technical", "odds_unreadable"),
+            ("betslip_selection_suspended", "market", "selection_suspended"),
+            ("potential_payout_mismatch:observed=576,expected~=585", "technical", "payout_mismatch"),
+            ("oo_frame_invalidated", "technical", "oo_frame_invalidated"),
+            ("market_not_found", "technical", "market_not_found"),
+            ("dry_run_cleanup_incomplete:broker_clear_unverified", "technical", "clear_betslip_failed"),
+            ("kickoff_too_close", "market", "kickoff_too_close"),
+            ("session_unhealthy:needs_attention:captcha_selector:iframe", "access", "captcha"),
+            ("session_unhealthy:needs_attention:http_403_forbidden:http_403", "access", "access_denied"),
+            ("navigation_failed:cdp_transport_broken", "technical", "cdp_timeout"),
+            ("something nobody has seen yet", "technical", "unknown_failure"),
+            ("", "technical", "unknown_failure"),
+        ):
+            with self.subTest(reason=reason):
+                got = classify_attempt({"status": "ABORTED", "reason": reason})
+                self.assertEqual((got["category"], got["code"]), (category, code))
+
+    def test_failing_leg_and_metrics(self):
+        row = {"status": "ABORTED", "reason": "betslip_has_existing_legs:1", "leg1_bookmaker": "Tipos", "leg2_bookmaker": "TipsportSK"}
+        legs = {"legs": {"Tipos": {"outcome": "READY"}, "TipsportSK": {"outcome": "REJECTED"}}}
+        self.assertEqual([classify_attempt(row, legs)[k] for k in ("leg", "bookmaker")], [2, "TipsportSK"])
+        both = {"legs": {"Tipos": {"outcome": "REJECTED", "reason": "market_not_found"},
+                         "TipsportSK": {"outcome": "REJECTED", "reason": "betslip_has_existing_legs:1"}}}
+        self.assertEqual(classify_attempt(row, both)["leg"], 2)
+        moved = {"legs": {"Tipos": {"outcome": "ODDS_SHIFTED"}, "TipsportSK": {"outcome": "REJECTED"}}}
+        for reason, leg in (("betslip_selection_suspended", 2), ("barrier_combined_live_odds_non_positive", 1)):
+            self.assertEqual(classify_attempt({**row, "reason": reason}, moved)["leg"], leg)
+        kinds = ["success"] * 2 + ["market"] * 2 + ["technical", "running"]
+        summary = summarize_outcomes({"category": k} for k in kinds)
+        self.assertEqual((summary["total"], summary["completion_pct"]), (5, 40.0))
+        self.assertEqual((summary["reliability_eligible"], summary["technical_reliability_pct"]), (3, 66.7))
+        self.assertIsNone(summarize_outcomes([])["completion_pct"])
+
+    def test_store_overview_filters_history_and_hides_balance(self):
+        with PilotStore(":memory:", clock=lambda: NOW) as store:
+            for n, (status, reason, books) in enumerate((
+                ("DRY_RUN_COMPLETE", "dry_run_stop_before_submit", ("NikeSK", "Tipos")),
+                ("ABORTED", "insufficient_balance:123<700", ("FortunaSK", "Tipos")),
+                ("ABORTED", "selection_not_found", ("NikeSK", "MonacoBetSK")),
+            )):
+                store._conn.execute(
+                    "INSERT INTO pilot_attempts(attempt_id, execution_id, mode, status, started_at, bratislava_date, match_name, "
+                    "sport, market, leg1_bookmaker, leg2_bookmaker, unverified_pilot_override, anomaly_code, halt_triggered, "
+                    "counts_toward_daily_cap, reason, meta_json) VALUES (?,?,'DRY_RUN',?,?,'2026-12-22','A - B','soccer','h2h',?,?,0,'none',0,0,?,'{}')",
+                    (f"a{n}", f"e{n}", status, NOW + n, *books, reason))
+            res = store.attempts_overview()
+            self.assertEqual([i["attempt_id"] for i in res["items"]], ["a2", "a1", "a0"])
+            self.assertNotIn("123", json.dumps(res["items"][1]))
+            tipos = store.attempts_overview(bookmaker="Tipos", category="guard")
+            self.assertEqual(([i["attempt_id"] for i in tipos["items"]], tipos["summary"]["total"]), (["a1"], 2))
+            self.assertEqual(store.attempts_overview(since=NOW + 2)["total"], 1)
+
+
+def _prep(status, **extra):
+    return PrepareLegResult(ready=False, status=status, bookmaker="TipsportSK", match_url="https://www.tipsport.sk/",
+                            market="m", selection="s", stake_eur=5, min_acceptable_odds=Decimal("2"), prepared_at=1.0, **extra)
+
+
+class DrySlipTests(unittest.TestCase):
+    """The broker around a crash: the first process dies between the click and the cleanup."""
+
+    @classmethod
+    def setUpClass(cls):
+        loader = SourceFileLoader("_broker_r34c", str(BROKER))
+        cls.mod = module_from_spec(spec_from_loader(loader.name, loader))
+        loader.exec_module(cls.mod)
+
+    def setUp(self):
+        self.tmp = self.enterContext(TemporaryDirectory())
+        self.events = []
+
+    def broker(self, *results, env=None, dry=True):
+        test = self
+
+        class Adapter:
+            queue = list(results)
+
+            def prepare_leg(self, *args, **kwargs):
+                step = self.queue.pop(0)
+                test.events.append("prepare")
+                if callable(step):
+                    step = step(self)
+                return step
+
+            def clear_owned_leg(self, mark, *, audit=None):
+                test.events.append(("clear", mark))
+                return True
+
+        adapter = Adapter()
+        pool = SimpleNamespace(
+            has_unconfirmed_close=False, desired_warm=True, warm_status=lambda **k: {}, mark_slot_dirty=lambda bk: None,
+            acquire_slot_adapter=lambda bk, pilot_guard=None: (adapter, object(), "warm", 0.0), slot_tab_count=lambda bk: 1)
+        handler = self.mod.ExecBrokerHandler(audit_dir=self.tmp, browser_manager=pool, lock_file=f"{self.tmp}/x.lock",
+                                             env=env or {"PHASE_B_LIVE_EXECUTION": "0"})
+        handler._active_audit_session = object()
+        handler._active_dry_run = dry
+        handler._pair = ("Tipos", "TipsportSK")
+        return handler
+
+    def run_leg(self, handler, attempt):
+        handler._active_attempt_id = attempt
+        return handler._execute_prepare_one(
+            "TipsportSK", {"stake_eur": 5, "min_acceptable_odds": "2", "selection_id": "789", "market_id": "4567890"},
+            handler._active_audit_session)
+
+    MARK = _LegMark("4567890", "789", ("alpha - beta", "výsledok: alpha"), "[]")
+
+    def crash_after_click(self):
+        def click_and_die(adapter):
+            adapter._pick_journal(_LegMark("4567890", "789"))
+            adapter._pick_journal(self.MARK)
+            raise SystemExit("broker killed")
+
+        with self.assertRaises(SystemExit):
+            self.run_leg(self.broker(click_and_die), "a1")
+        self.events.clear()
+
+    def test_restart_heals_once_then_prepares_fresh(self):
+        self.crash_after_click()
+        handler = self.broker(_prep(AdapterPrepareStatus.BETSLIP_NOT_EMPTY), _prep(AdapterPrepareStatus.ODDS_DROPPED))
+        reply = self.run_leg(handler, "a2")
+        self.assertEqual(self.events, ["prepare", ("clear", self.MARK), "prepare"])
+        self.assertEqual(reply["result"]["status"], "ODDS_DROPPED")
+        self.assertEqual(json.loads(Path(self.tmp, "phaseb-dry-slips.json").read_text()), {})
+        self.assertEqual(Path(self.tmp, "phaseb-dry-slips.json").stat().st_mode & 0o777, 0o600)
+
+    def test_unknown_leg_and_live_are_never_cleared(self):
+        stale = _prep(AdapterPrepareStatus.BETSLIP_NOT_EMPTY)
+        self.run_leg(self.broker(stale), "a2")
+        self.assertEqual(self.events, ["prepare"])
+        for env, dry in (({"PHASE_B_LIVE_EXECUTION": "1"}, True), ({"PHASE_B_LIVE_EXECUTION": "0"}, False)):
+            self.crash_after_click()
+            handler = self.broker(stale, env=env, dry=dry)
+            self.run_leg(handler, "a3")
+            self.assertEqual(self.events, ["prepare"])
+            # A LIVE preparation also retires the record, so it can never vouch for a LIVE leg later.
+            self.assertIsNone(handler._dry_slips.left_by_other("TipsportSK", "a4"))
+            self.events.clear()
+
+    def test_own_click_and_foreign_leg_stay_with_normal_cleanup(self):
+        def own(adapter):
+            adapter._pick_journal(self.MARK)
+            return _prep(AdapterPrepareStatus.BETSLIP_NOT_EMPTY, _leg_mark=self.MARK)
+
+        handler = self.broker(own)
+        self.run_leg(handler, "a1")
+        self.assertEqual(self.events, ["prepare"])
+        handler._dry_slips.record("TipsportSK", "a1", None)  # What appeared was not our pick.
+        self.assertIsNone(handler._dry_slips.left_by_other("TipsportSK", "a2"))
+
+    def test_corrupt_journal_means_no_ownership(self):
+        Path(self.tmp, "phaseb-dry-slips.json").write_text("{broken")
+        self.assertIsNone(self.broker()._dry_slips.left_by_other("TipsportSK", "a2"))
+
+
+if __name__ == "__main__":
+    unittest.main()

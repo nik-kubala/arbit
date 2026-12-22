@@ -408,6 +408,7 @@ class PilotRoutesTest(unittest.TestCase):
             get_paths = (
                 "/api/pilot/status",
                 "/api/pilot/audits",
+                "/api/pilot/attempts",
                 "/api/pilot/audits/20261216-123000_att01",
                 "/api/pilot/audits/20261216-123000_att01/screenshot/0001_prepare_before.png",
                 # Invalid / traversal paths MUST still fail closed with 403 when locked!
@@ -772,6 +773,35 @@ class PilotRoutesTest(unittest.TestCase):
                 self.assertEqual(chk["session"]["status_label_sk"], "Vyžaduje kontrolu")
                 self.assertTrue(chk["status"]["halted"])
                 self.assertFalse(chk["status"]["live_enabled"])
+
+    def test_attempts_are_classified_filtered_and_strictly_validated(self):
+        with _tmp_dir() as tmp:
+            root = Path(tmp).resolve()
+            os.chmod(root, 0o700)
+            _auth, store, _wrapper, _bridge, _audit_dir, routes = self._make_stack(root)
+            wf = {"legs": {"NikeSK": {"browser_mode": "warm", "total_prep_ms": 1790, "outcome": "READY", "cookie": "SECRET"}},
+                  "leg1_bookmaker": "NikeSK", "leg2_bookmaker": "Tipos"}
+            for n, (status, reason) in enumerate((("DRY_RUN_COMPLETE", "dry_run_stop_before_submit"),
+                                                  ("ABORTED", "leg1_live_odds_shift_non_positive"))):
+                store._conn.execute(
+                    "INSERT INTO pilot_attempts(attempt_id, execution_id, mode, status, started_at, bratislava_date, match_name, "
+                    "sport, market, leg1_bookmaker, leg2_bookmaker, unverified_pilot_override, anomaly_code, halt_triggered, "
+                    "counts_toward_daily_cap, reason, meta_json) VALUES "
+                    "(?,?,'DRY_RUN',?,?,'2026-12-16','A - B','soccer','h2h','NikeSK','Tipos',0,'none',0,0,?,?)",
+                    (f"20261216-12000{n}_x", f"e{n}", status, 1797424230.0 - 7200 * n, reason, json.dumps({"latency_waterfall": wf})))
+            with _running_server(routes) as port:
+                st, _, raw = _call(port, "GET", "/api/pilot/attempts", headers=GET_CREDS)
+                self.assertEqual(st, 200, raw)
+                self.assertNotIn(b"SECRET", raw)
+                body = json.loads(raw)
+                self.assertEqual([i["outcome"]["category"] for i in body["items"]], ["success", "market"])
+                self.assertEqual(body["items"][0]["latency_waterfall"]["legs"]["NikeSK"]["total_prep_ms"], 1790)
+                self.assertEqual((body["summary"]["completion_pct"], body["summary"]["technical_reliability_pct"]), (50.0, 100.0))
+                for query, ids in (("category=market", 1), ("bookmaker=Tipos", 2), ("bookmaker=Stake", 0), ("hours=1", 1), ("limit=1&offset=1", 1)):
+                    st, _, raw = _call(port, "GET", f"/api/pilot/attempts?{query}", headers=GET_CREDS)
+                    self.assertEqual((st, len(json.loads(raw)["items"])), (200, ids), query)
+                for query in ("category=nope", "bookmaker=nope", "limit=0", "hours=-1", "offset=x", "unknown=1", "limit=1&limit=2"):
+                    self.assertEqual(_call(port, "GET", f"/api/pilot/attempts?{query}", headers=GET_CREDS)[0], 400, query)
 
     def test_audits_timeline_screenshots_path_traversal_and_zero_secret_leak(self):
         for use_pilot_store in (False, True):

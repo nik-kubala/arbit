@@ -34,6 +34,7 @@ from typing import Any, Optional, Protocol, runtime_checkable
 from urllib.parse import urlsplit
 
 from ..journal import ExecutionError
+from ..readers.cdp import _LOGGED_OUT_JS_DIALOG_RE
 from ..readers.models import sanitize_text
 
 _URL_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
@@ -1271,6 +1272,9 @@ class _LoopbackWebSocket:
 class ActiveCdpClient:
     """Loopback-only active CDP JSON-RPC transport (separate from read-only readers)."""
 
+    # A logout alert() raised after load blocks every later reply. Opt-in, for the relogin helper only.
+    expiry_alerts_to_close: int = 0
+
     def __init__(self, ws_url: str, *, timeout: float = 15.0) -> None:
         self._ws = _LoopbackWebSocket(ws_url, timeout=timeout)
         self._next_id = 1
@@ -1321,6 +1325,7 @@ class ActiveCdpClient:
             msg = json.loads(raw)
             if "id" not in msg:
                 self._events.append(msg)
+                self._close_expiry_alert(msg)
                 continue
             if msg.get("id") != req_id:
                 continue
@@ -1329,6 +1334,19 @@ class ActiveCdpClient:
                 raise BrowserDriverError(f"CDP {method} error: {err.get('message', err)}")
             result = msg.get("result")
             return result if isinstance(result, dict) else {}
+
+    def _close_expiry_alert(self, event: Mapping[str, Any]) -> None:
+        """Close a plain session-expiry alert. Any other dialog keeps blocking and fails closed."""
+        params = event.get("params") or {}
+        if (self.expiry_alerts_to_close <= 0 or event.get("method") != "Page.javascriptDialogOpening"
+                or params.get("type") != "alert" or not _LOGGED_OUT_JS_DIALOG_RE.search(str(params.get("message") or ""))):
+            return
+        self.expiry_alerts_to_close -= 1
+        reply: dict[str, Any] = {"id": self._next_id, "method": "Page.handleJavaScriptDialog", "params": {"accept": False}}
+        self._next_id += 1
+        if event.get("sessionId"):
+            reply["sessionId"] = event["sessionId"]
+        self._ws.send_text(json.dumps(reply))
 
     def navigate_blank(
         self,

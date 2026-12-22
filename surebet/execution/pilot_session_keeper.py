@@ -74,6 +74,21 @@ _PERMANENT_GATE_KINDS: frozenset[str] = frozenset(
         "login_required",
     }
 )
+# The check could not decide. That is neither a logout nor an access gate, so look again, read-only.
+_INCONCLUSIVE_REASONS: frozenset[str] = frozenset(
+    {
+        "probe_inconclusive",
+        "logged_in_indicator_missing",
+        "ambiguous_header",
+        "conflicting_session",
+        "session_page_changed",
+        "unexpected_frame_chain",
+        "tipsport_error_page",
+        "site_error_page",
+    }
+)
+_NOT_SUBMITTED_PREFIX = "relogin_not_submitted:"
+MAX_INCONCLUSIVE_CHECKS: int = 3
 _STARTUP_RECONCILE_ALLOWED_REASONS: frozenset[str] = frozenset(
     {
         "active_browser_lock",
@@ -162,6 +177,7 @@ class PilotSessionKeeper:
         self._alert_lock = threading.Lock()
         self._alerted_episodes: set[str] = set()
         self._startup_reconciled_non_live: set[str] = set()
+        self._inconclusive: dict[str, tuple[int, float]] = {}  # bookmaker -> (checks so far, next check at)
 
     @property
     def stagger_sec(self) -> float:
@@ -513,13 +529,28 @@ class PilotSessionKeeper:
             return att_tok in _STARTUP_RECONCILE_ALLOWED_REASONS
         return True
 
+    @staticmethod
+    def _is_unresolved(sess: SessionHealthResult) -> bool:
+        """Parked without proof of logout, gate or a submitted login since the last good check."""
+        token = _strip_gate_prefix(sess.attention_reason)
+        attempted = sess.auto_relogin_attempted_at
+        return (
+            sess.manual_vnc_required
+            and not sess.login_active
+            and sess.bookmaker in AUTO_RELOGIN_BOOKMAKERS_SET
+            and (token in _INCONCLUSIVE_REASONS or token.startswith(_NOT_SUBMITTED_PREFIX))
+            and (attempted is None or (sess.last_keepalive_at is not None and attempted < sess.last_keepalive_at))
+        )
+
     def _is_due_for_periodic(self, sess: SessionHealthResult, interval_sec: int, now: float) -> bool:
         if sess.login_active:
             return False
         if self._needs_startup_reconcile(sess):
             return True
         if sess.manual_vnc_required:
-            return False
+            return self._is_unresolved(sess) and now >= float(sess.auto_relogin_cooldown_until or 0.0)
+        if sess.logged_in and sess.bookmaker in self._inconclusive:
+            return now >= self._inconclusive[sess.bookmaker][1]
         if not sess.logged_in or sess.status != PilotSessionStatus.LOGGED_IN:
             # A local deferral never attempted login. Require fresh guest proof before trying it.
             return (
@@ -541,7 +572,7 @@ class PilotSessionKeeper:
             return False, "auto_relogin_disabled"
         if not callable(getattr(self._bridge, "relogin", None)):
             return False, "relogin_unsupported"
-        if sess.manual_vnc_required:
+        if sess.manual_vnc_required and not self._is_unresolved(sess):
             return False, "manual_vnc_required"
         if sess.auto_relogin_cooldown_until is not None and now < float(sess.auto_relogin_cooldown_until):
             return False, "cooldown_active"
@@ -577,18 +608,20 @@ class PilotSessionKeeper:
                     False,
                 )
             reason = str(getattr(exc, "code", "") or "relogin_error").strip() or "relogin_error"
+            # The helper proves it died before the one submit click. Anything else counts as an attempt.
+            attempted = not reason.startswith(_NOT_SUBMITTED_PREFIX)
             sess_after, halted = self._store.record_relogin_failure(
                 bookmaker,
                 reason=reason,
                 attempted_at=now,
                 cooldown_sec=self._relogin_cooldown_sec,
-                auto_relogin_attempted=True,
+                auto_relogin_attempted=attempted,
                 now_ts=now,
             )
             sent = self._notify_vnc_once(
                 bookmaker,
                 reason,
-                auto_relogin_attempted=True,
+                auto_relogin_attempted=attempted,
                 pilot_halted=halted,
                 prev_manual_vnc=prev_sess.manual_vnc_required,
                 prev_logged_in=prev_sess.logged_in,
@@ -598,7 +631,7 @@ class PilotSessionKeeper:
                     "bookmaker": bookmaker,
                     "outcome": "manual_vnc_required",
                     "logged_in": False,
-                    "relogin_attempted": True,
+                    "relogin_attempted": attempted,
                     "manual_vnc_required": True,
                     "detail": sanitize_pilot_text(reason)[:160],
                 },
@@ -864,6 +897,29 @@ class PilotSessionKeeper:
                 int(now - last) if last else "unknown",
             )
 
+        was_unresolved = self._is_unresolved(sess)
+        token = _strip_gate_prefix((gate if gate_blocked else None) or raw.get("attention_reason") or raw.get("reason"))
+        if needs_att and sess.logged_in and not cfg.live_enabled and token in _INCONCLUSIVE_REASONS:
+            checks = self._inconclusive.get(bookmaker, (0, 0.0))[0] + 1
+            if checks < MAX_INCONCLUSIVE_CHECKS:
+                # Keep the last proven state and its age: execution still expires it after 900 s.
+                self._inconclusive[bookmaker] = (checks, now + 60.0 * checks)
+                self._store.record_keepalive_defer(
+                    bookmaker, status="deferred_busy", reason=f"recheck_{checks}:{token}", now_ts=now
+                )
+                return (
+                    {
+                        "bookmaker": bookmaker,
+                        "outcome": "deferred_busy",
+                        "logged_in": sess.logged_in,
+                        "relogin_attempted": False,
+                        "manual_vnc_required": sess.manual_vnc_required,
+                        "detail": token,
+                    },
+                    True,
+                )
+        self._inconclusive.pop(bookmaker, None)
+
         if logged_in:
             if bookmaker not in PILOT_BOOKMAKERS_SET:
                 self._startup_reconciled_non_live.add(bookmaker)
@@ -911,12 +967,13 @@ class PilotSessionKeeper:
                     and not sess.logged_in
                     and not force
                     and sess.detail != "guest_relogin_deferred"
+                    and not was_unresolved
                 )
             )
         ):
             # Stake has no verified autofill form; non-pilot books do not fire unsolicited relogin on startup reconcile.
             is_non_live = bookmaker not in PILOT_BOOKMAKERS_SET
-            is_startup_non_live = is_non_live and not sess.logged_in
+            is_startup_non_live = is_non_live and not sess.logged_in and not was_unresolved
             if is_non_live:
                 self._startup_reconciled_non_live.add(bookmaker)
             if is_startup_non_live and guest and not needs_att:
@@ -1164,6 +1221,7 @@ class PilotSessionKeeper:
                         and (
                             (s := self._store.get_session(bm)).logged_in
                             or self._needs_startup_reconcile(s)
+                            or self._is_unresolved(s)
                         )
                     )
             for bm in targets:

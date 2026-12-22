@@ -21,6 +21,7 @@ from .driver import ActiveCdpElement, ActiveCdpPageDriver, BrowserDriverError, N
 
 _MATCH = re.compile(r'https://www\.tipsport\.sk/kurzy/zapas/[\w-]+/([0-9]+)(?:/co-sa-tipuje)?/?')
 _PRICE = re.compile(r'[0-9]+\.[0-9]{2}')
+_OPP_ROW = re.compile(r'oppRow\|\|([0-9]+)\|\|([0-9]+)\|\|([0-9]+\.[0-9]{2})\|\|([0-9]+)')
 
 TIPSPORT_ACTIVE_SELECTORS = ActiveSelectorMap(
     bookmaker=R.bookmaker, dom_source='R18 guest + provisional offline authenticated controls',
@@ -643,27 +644,47 @@ class TipsportDryRunAdapter(BaseBrowserExecutionAdapter):
 
     def _read_betslip_leg_info(self, leg_el):
         info = super()._read_betslip_leg_info(leg_el)
+        row = _OPP_ROW.fullmatch(leg_el.get_attribute('data-atid') or '')
+        info['slip_key'] = [row[1], row[2], row[4]] if row else None
         if not self._pick:
             info.update(suspended=True, live_odds=None)
             return info
-        key, event, market, selection, price = self._pick
+        key, event, market, selection, _price = self._pick
+        sel_id, market_id = key.split('||')[:2]
         label = f'{market}: {selection}'
-        lines = _nonempty_lines(info['raw_text'])
+        # The slip re-prices the same pick in place: its key carries the current price.
+        # IDs, event and labels stay exact; the caller compares the price with the minimum.
+        for attempt in range(3):
+            price = row[3] if row and [row[1], row[2], row[4]] == [sel_id, market_id, self._event_id] else None
+            lines = _nonempty_lines(info['raw_text'])
+            if price is None or (lines and lines[-1] == price) or attempt == 2:
+                break
+            self._driver.wait_ms(30)  # Text and key were read on opposite sides of one update.
+            info = super()._read_betslip_leg_info(leg_el)
+            row = _OPP_ROW.fullmatch(leg_el.get_attribute('data-atid') or '')
+            info['slip_key'] = [row[1], row[2], row[4]] if row else None
         labels = {_collapse_ws(label)}
         if market == 'Výsledok':
             labels.add(_collapse_ws(f'Výsledok zápasu: {selection}'))
         live_ok = (
-            len(lines) >= 3
+            price is not None
+            and not info['suspended']
+            and len(lines) >= 3
             and lines[-1] == price
             and _collapse_ws(lines[-3]).casefold() == _collapse_ws(event).casefold()
             and _collapse_ws(lines[-2]) in labels
         )
-        if not self._on_event() or leg_el.get_attribute('data-atid') != 'oppRow||' + key or not live_ok:
+        info['own_row'] = price is not None
+        if not self._on_event() or not live_ok:
             info.update(suspended=True, live_odds=None)
         else:
-            info.update(selection_id=key.split('||', 1)[0], match_text=event,
+            info.update(selection_id=sel_id, match_text=event,
                         selection_text=label, live_odds=parse_odds_decimal(price))
         return info
+
+    def _is_requested_leg(self, info, **request):
+        # The row key repeats the exact selection, market and event we clicked.
+        return info.get('own_row') is True
 
     def _verify_betslip_leg_matches(self, leg_info, *, selection, selection_id):
         if not self._pick or leg_info.get('suspended'):

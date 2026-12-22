@@ -751,8 +751,13 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
         self.assertEqual(compute_desired_warm({"dry_run": False, "live_enabled": False}), (False, "mode_off"))
         self.assertEqual(compute_desired_warm({"dry_run": True, "halted": True}), (False, "pilot_halted"))
         self.assertEqual(
-            compute_desired_warm({"dry_run": True, "active_hours": {"enabled": True, "in_window": False}}),
+            compute_desired_warm({"live_enabled": True, "active_hours": {"enabled": True, "in_window": False}}),
             (False, "outside_active_hours"),
+        )
+        # DRY-RUN prepares around the clock (R30), so a cold pool at night only made its legs slow.
+        self.assertEqual(
+            compute_desired_warm({"dry_run": True, "active_hours": {"enabled": True, "in_window": False}}),
+            (True, "mode_dry_run"),
         )
         self.assertEqual(
             compute_desired_warm({"dry_run": True, "sessions": {"FortunaSK": {"login_active": True}}}),

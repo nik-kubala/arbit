@@ -798,6 +798,7 @@ class PrepareLegResult:
     metadata: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_META)
     # Only the cached browser result retains the proof. Metadata crosses the broker boundary.
     _leg_identity: Optional[_LegIdentity] = field(default=None, repr=False, compare=False)
+    _leg_mark: Optional["_LegMark"] = field(default=None, repr=False, compare=False)
     storno_available: Optional[bool] = None
 
     def __post_init__(self) -> None:
@@ -1722,6 +1723,43 @@ class _LegIdentity:
     labels: tuple[str, str, str]
 
 
+_SLIP_PRICE_RE = re.compile(r"(?<![\d.,])\d{1,4}[.,]\d{2,3}(?![\d.,])")
+_SLIP_DAY_RE = re.compile(r"(?:dnes|zajtra|pozajtra|včera)\b[\s\d.,:|]*")
+
+
+def _slip_lines(text: Any) -> tuple[str, ...]:
+    """Labels of one slip leg without prices, day names and kick-off. Those change while the pick stays."""
+    out = []
+    for raw in str(text or "").splitlines():
+        line = _SLIP_PRICE_RE.sub("", _norm_ci(raw)).strip(" •|")
+        if re.search(r"[^\W\d_]", line) and not _SLIP_DAY_RE.fullmatch(line):
+            out.append(line)
+    return tuple(out)
+
+
+@dataclass(frozen=True)
+class _LegMark:
+    """Our click on a slip proved empty produced this leg. For removal only, never for submit."""
+
+    market_id: Optional[str]
+    selection_id: Optional[str]
+    lines: tuple[str, ...] = ()
+    native: Optional[str] = None  # Native IDs and slip key of the leg itself, as first observed.
+
+    def matches(self, info: Mapping[str, Any], native: Optional[str], html: Callable[[], str]) -> bool:
+        if info.get("identity_conflict") or native is None:
+            return False
+        if self.lines:
+            return (native == self.native and len(self.lines) >= 2
+                    and set(self.lines) <= set(_slip_lines(info.get("raw_text"))))
+        ids = (self.market_id or "", self.selection_id or "")
+        # Interrupted right after the click: only native IDs can still prove the leg is ours.
+        if not all(ids) or sum(map(len, ids)) < 8:
+            return False
+        raw = f"{html()} {native}"
+        return all(re.search(rf"(?<![\w:.]){re.escape(i)}(?![\w:.])", raw) for i in ids)
+
+
 def _native_ids(el: BrowserElement) -> Optional[tuple]:
     """Record both sources: losing a child ID is a change even if the row still agrees."""
     names = ("data-event-id", "data-market-id", "data-selection-id")
@@ -2109,6 +2147,8 @@ class BaseBrowserExecutionAdapter:
 
     BOOKMAKER: str = ""
     _payout_may_blur = False
+    # Set by the exec-broker for DRY-RUN only: durable ownership of the leg a click leaves behind.
+    _pick_journal: Any = None
 
     def __init__(
         self,
@@ -3296,6 +3336,10 @@ class BaseBrowserExecutionAdapter:
         """Optional redacted diagnostics attached to selection_not_found audit steps."""
         return None
 
+    def _selection_miss_reason(self) -> str:
+        """Why the exact pick is missing, as one stable code of the outcome taxonomy."""
+        return "selection_not_found"
+
     def _find_selection_candidates(
         self,
         *,
@@ -3450,6 +3494,27 @@ class BaseBrowserExecutionAdapter:
         labels = tuple(_norm_ci(info.get(k)) for k in ("match_text", "market_text", "selection_text"))
         return _LegIdentity((market, selection, market_id, selection_id), ids[0] or attrs[0][0] or attrs[0][1],
                             (attrs, ids), labels)
+
+    def _is_requested_leg(self, info, *, market, selection, market_id, selection_id, event_name) -> bool:
+        """Labels of the leg our click produced. A suspended leg may keep only its event."""
+        teams = re.split(r" (?:-|–|—|vs\.?) ", _norm_ci(event_name))
+        text = _norm_ci(info.get("raw_text"))
+        return (len(teams) == 2 and all(t and t in text for t in teams)
+                and (info["suspended"] or self._leg_labels_match(info, market=market, selection=selection,
+                                                                 event_name=event_name)))
+
+    def _mark_leg(self, el, info, event_id, **request) -> Optional[_LegMark]:
+        """Durable ownership of the single new leg, or None when anything says it is not the pick we clicked."""
+        native = _native_ids(el)
+        if native is None or info.get("identity_conflict") or not self._is_requested_leg(info, **request):
+            return None
+        # ``slip_key``: identity a bookmaker keeps outside the row's data attributes.
+        key = json.dumps([native, info.get("slip_key")])
+        for present, wanted in zip(native, (event_id, request["market_id"], request["selection_id"])):
+            if wanted and any(value not in (None, wanted) for value in present):
+                return None
+        lines = _slip_lines(info.get("raw_text"))
+        return _LegMark(request["market_id"], request["selection_id"], lines, key) if len(lines) >= 2 else None
 
     def _same_leg(self, el, info, identity) -> bool:
         if not identity or info["suspended"]:
@@ -3614,6 +3679,7 @@ class BaseBrowserExecutionAdapter:
             out["total_prep_ms"] = round(max(0.0, (time.monotonic() - prep_start_mono) * 1000.0), 2)
             return out
 
+        leg_mark: Optional[_LegMark] = None
         try:
             min_odds = coerce_exact_odds(min_acceptable_odds, "min_acceptable_odds")
         except (TypeError, ValueError) as exc:
@@ -3732,6 +3798,7 @@ class BaseBrowserExecutionAdapter:
                 reason=reason,
                 audit_step_seq=audit_seq,
                 _leg_identity=leg_identity,
+                _leg_mark=leg_mark,
                 metadata=merged_meta,
             )
 
@@ -3803,12 +3870,12 @@ class BaseBrowserExecutionAdapter:
                 stake_eur=valid_stake,
                 outcome="insufficient_balance",
                 error_code=AnomalyCode.INSUFFICIENT_BALANCE.value,
-                error=f"balance_minor={health.balance_minor} < stake_cents={stake_cents}",
+                error=f"balance below stake_cents={stake_cents}",
                 after_screenshot=self._safe_screenshot(),
             )
             return _fail(
                 AdapterPrepareStatus.INSUFFICIENT_BALANCE,
-                f"insufficient_balance:{health.balance_minor}<{stake_cents}",
+                "insufficient_balance",
                 anomaly=AnomalyCode.INSUFFICIENT_BALANCE,
                 health=health,
                 audit_seq=seq,
@@ -3971,7 +4038,7 @@ class BaseBrowserExecutionAdapter:
             )
             return _fail(
                 AdapterPrepareStatus.SELECTION_NOT_FOUND,
-                "selection_not_found",
+                self._selection_miss_reason(),
                 anomaly=AnomalyCode.DOM_SELECTOR_MISSING,
                 health=health,
                 audit_seq=seq,
@@ -4184,6 +4251,10 @@ class BaseBrowserExecutionAdapter:
         if final_pick_odds is None or final_pick_odds < min_odds:
             return _fail(AdapterPrepareStatus.ODDS_DROPPED, "selection_odds_unverified_before_click",
                          observed_odds=final_pick_odds, health=health)
+        # The slip was just proved empty. Record the click first: a crash after it must stay cleanable.
+        leg_mark = _LegMark(market_id, selection_id)
+        if self._pick_journal is not None:
+            self._pick_journal(leg_mark)
         try:
             target_el.click()
         except BrowserDriverError as exc:
@@ -4302,6 +4373,10 @@ class BaseBrowserExecutionAdapter:
                 leg_info = self._read_betslip_leg_info(legs[0])
                 if leg_info["live_odds"] is not None or leg_info["suspended"]:
                     break
+        leg_mark = self._mark_leg(legs[0], leg_info, pick_event_id, market=market, selection=selection,
+                                  market_id=market_id, selection_id=selection_id, event_name=event_name)
+        if self._pick_journal is not None:
+            self._pick_journal(leg_mark)
         observed_odds: Optional[Decimal] = leg_info["live_odds"]
         odds_ok = observed_odds is not None and observed_odds >= min_odds and not leg_info["suspended"]
         read_odds_dom = (
@@ -4788,6 +4863,7 @@ class BaseBrowserExecutionAdapter:
             reason="ok",
             audit_step_seq=fill_seq,
             _leg_identity=identity,
+            _leg_mark=leg_mark,
             metadata={
                 "selector_status": self._selectors.selector_status,
                 "stake_selector": stake_sel,
@@ -4807,9 +4883,45 @@ class BaseBrowserExecutionAdapter:
             ok, reason = self._confirmed_empty()
         return ok, reason
 
-    @_hit_proof_scope
     def clear_prepared_leg(self, prepared, *, audit=None) -> bool:
         """One scoped removal only. Never clear a pre-existing, changed or additional pick."""
+        mark = getattr(prepared, "_leg_mark", None)
+        known = bool(
+            prepared
+            and (
+                prepared.ready
+                or mark is not None
+                or (
+                    getattr(prepared, "_leg_identity", None) is not None
+                    and prepared.status not in (
+                        AdapterPrepareStatus.BETSLIP_NOT_EMPTY,
+                        AdapterPrepareStatus.SESSION_UNHEALTHY,
+                        AdapterPrepareStatus.NAVIGATION_ERROR,
+                    )
+                )
+            )
+        )
+        identity = self._prepared_identity(prepared) if known else None
+        if known and prepared.ready and identity is None:
+            mark = None  # A READY result with tampered or missing identity proves nothing.
+        return self._clear_one_leg(known, identity, mark, audit=audit)
+
+    def clear_owned_leg(self, mark: _LegMark, *, audit=None) -> bool:
+        """Remove the leg an interrupted DRY-RUN left behind. The caller holds the durable record of our click."""
+        return self._clear_one_leg(True, None, mark, audit=audit)
+
+    def _owns_leg(self, row, identity, mark) -> bool:
+        # Suspension or a new price must not strand our own pick on the slip.
+        info = self._read_betslip_leg_info(row)
+        if self._same_leg(row, info, identity):
+            return True
+        if mark is None:
+            return False
+        native = _native_ids(row)
+        return mark.matches(info, None if native is None else json.dumps([native, info.get("slip_key")]), row.outer_html)
+
+    @_hit_proof_scope
+    def _clear_one_leg(self, known, identity, mark, *, audit) -> bool:
         selector = ','.join(self._selectors.betslip_remove_marker)
         xy = None
 
@@ -4824,25 +4936,10 @@ class BaseBrowserExecutionAdapter:
             empty, reason = self._confirmed_empty()
             if empty:
                 return finish(True, meta={"already_empty": True})
-            can_clear_owned = bool(
-                prepared
-                and (
-                    prepared.ready
-                    or (
-                        getattr(prepared, "_leg_identity", None) is not None
-                        and prepared.status not in (
-                            AdapterPrepareStatus.BETSLIP_NOT_EMPTY,
-                            AdapterPrepareStatus.SESSION_UNHEALTHY,
-                            AdapterPrepareStatus.NAVIGATION_ERROR,
-                        )
-                    )
-                )
-            )
-            if not can_clear_owned or not self.check_session_health(record_audit=False).healthy:
+            if not known or not self.check_session_health(record_audit=False).healthy:
                 return finish(False, "unverified_preparation_or_session")
-            identity = self._prepared_identity(prepared)
             rows = self._betslip_leg_elements()
-            if not identity or len(rows) != 1:
+            if not (identity or mark) or len(rows) != 1:
                 return finish(False, reason if not rows else "unverified_ownership")
             row = rows[0]
             controls = [el for el in row.query_all(selector) if el.is_visible()]
@@ -4853,7 +4950,7 @@ class BaseBrowserExecutionAdapter:
             if error or not xy:
                 return finish(False, error or "hit_target_unverifiable", self._occlusion_meta(selector=selector))
             if (_is_unsafe_control(target) or len(self._betslip_leg_elements()) != 1
-                    or not self._same_leg(row, self._read_betslip_leg_info(row), identity)):
+                    or not self._owns_leg(row, identity, mark)):
                 return finish(False, "unverified_ownership")
             target.click(timeout_ms=800)
             ok, reason = self._wait_for_empty()

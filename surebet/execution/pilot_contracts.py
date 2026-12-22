@@ -2972,7 +2972,8 @@ def compute_desired_warm(status_or_cfg: Mapping[str, Any]) -> tuple[bool, str]:
     """Compute canonical ``(desired_warm, reason)`` from PilotStore status or config snapshot.
 
     Warm pool is desired ONLY when:
-    ``(dry_run or live_enabled) and not halted and in_active_hours and not (session_action_active or vnc_active)``.
+    ``(dry_run or live_enabled) and not halted and not (session_action_active or vnc_active)``
+    and, for LIVE, inside the active hours. DRY-RUN prepares 24/7, so its browsers stay warm 24/7.
     """
     if not isinstance(status_or_cfg, Mapping):
         return False, "mode_off"
@@ -2985,7 +2986,7 @@ def compute_desired_warm(status_or_cfg: Mapping[str, Any]) -> tuple[bool, str]:
     if not (live_enabled or dry_run):
         return False, "mode_off"
     ah = status_or_cfg.get("active_hours")
-    if isinstance(ah, Mapping) and ah.get("enabled") is True and ah.get("in_window") is False:
+    if live_enabled and isinstance(ah, Mapping) and ah.get("enabled") is True and ah.get("in_window") is False:
         return False, "outside_active_hours"
     if status_or_cfg.get("session_action_active") or cfg.get("session_action_active"):
         return False, "session_action_active"
@@ -3100,6 +3101,7 @@ def _normalize_waterfall_leg(raw: Mapping[str, Any] | None) -> dict[str, Any]:
         "ready_for_submit_at": _opt_ts(src.get("ready_for_submit_at")),
         "total_prep_ms": _opt_nonneg_ms(src.get("total_prep_ms")),
         "outcome": outcome,
+        **({"reason": sanitize_pilot_text(str(src["reason"]))[:160]} if src.get("reason") else {}),
     }
 
 

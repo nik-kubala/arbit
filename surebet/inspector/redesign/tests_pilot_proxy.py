@@ -199,7 +199,7 @@ class PilotProxyTests(unittest.TestCase):
                         },
                     })
 
-                if self.path.startswith("/api/pilot/audits?") or self.path == "/api/pilot/audits":
+                if self.path.startswith(("/api/pilot/audits?", "/api/pilot/attempts?")) or self.path == "/api/pilot/audits":
                     return self._send_json(200, {
                         "schema": "surebet.pilot.audits.list.v1",
                         "path": self.path,
@@ -559,6 +559,9 @@ class PilotProxyTests(unittest.TestCase):
         code, _, raw = self._req(pt_srv.server_port, "GET", q_path, headers={"Authorization": VALID_AUTH})
         self.assertEqual(code, 200)
         self.assertEqual(json.loads(raw)["path"], q_path)
+        a_path = "/api/pilot/attempts?limit=50&offset=0&category=market&bookmaker=Tipos&hours=24"
+        code, _, raw = self._req(pt_srv.server_port, "GET", a_path, headers={"Authorization": VALID_AUTH})
+        self.assertEqual((code, json.loads(raw)["path"]), (200, a_path))
 
         before_bad_q = len(state["seen"])
         for bad_path in (
@@ -572,6 +575,9 @@ class PilotProxyTests(unittest.TestCase):
             "/api/pilot/audits?status=%20",
             "/api/pilot/audits?limit=10&status=",
             "/api/pilot/audits?token=" + VALID_KEY,
+            "/api/pilot/audits?category=market",
+            "/api/pilot/attempts?token=" + VALID_KEY,
+            "/api/pilot/attempts?category=",
             "/api/pilot/audits?limit=10&limit=20",
             "/api/pilot/audits/att_20261216_01?foo=1",
             "/api/pilot/audits/x",  # 1-char attempt_id invalid per ^[A-Za-z0-9][A-Za-z0-9_-]{1,127}$

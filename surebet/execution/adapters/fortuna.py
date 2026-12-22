@@ -845,6 +845,9 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
     _requested_match_url: Optional[str] = None
     prepare_leg = _with_dismiss_context(BaseBrowserExecutionAdapter.prepare_leg, "PREPARE")
     recheck_prepared_leg = _with_dismiss_context(BaseBrowserExecutionAdapter.recheck_prepared_leg, "RECHECK")
+    # The sticky-header retry in _prepare_click_target needs the context for removals too.
+    clear_prepared_leg = _with_dismiss_context(BaseBrowserExecutionAdapter.clear_prepared_leg, "CLEANUP")
+    clear_owned_leg = _with_dismiss_context(BaseBrowserExecutionAdapter.clear_owned_leg, "CLEANUP")
 
     def _storno_evidence(self, prepared):
         # Never infer current ticket eligibility from the operator's general time window.

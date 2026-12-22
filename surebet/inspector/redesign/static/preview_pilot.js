@@ -39,7 +39,13 @@ export const PILOT_ENDPOINTS = Object.freeze({
   sessionLoginStop: (bookmaker) => `/api/pilot/session/${encodeURIComponent(bookmaker)}/login-stop`,
   sessionCheck: (bookmaker) => `/api/pilot/session/${encodeURIComponent(bookmaker)}/check`,
   sessionLogout: (bookmaker) => `/api/pilot/session/${encodeURIComponent(bookmaker)}/logout`,
-  auditsList: "/api/pilot/audits?limit=50&offset=0",
+  attemptsList: ({ category = null, bookmaker = null, hours = 0 } = {}) => {
+    const q = new URLSearchParams({ limit: "50", offset: "0" });
+    if (category) q.set("category", category);
+    if (bookmaker) q.set("bookmaker", bookmaker);
+    if (hours) q.set("hours", String(hours));
+    return `/api/pilot/attempts?${q}`;
+  },
   auditDetail: (id) => `/api/pilot/audits/${encodeURIComponent(id)}`,
   auditScreenshot: (id, file) => `/api/pilot/audits/${encodeURIComponent(id)}/screenshot/${encodeURIComponent(file)}`,
 });
@@ -114,7 +120,7 @@ const ACTION_LABELS_SK = Object.freeze({
 const AUDIT_STATUS_META = Object.freeze({
   hedged: { label: "Zaistené", tone: "ok" },
   storno_confirmed: { label: "Storno potvrdené", tone: "warn" },
-  aborted: { label: "Zrušené", tone: "warn" },
+  aborted: { label: "Nedokončené", tone: "warn" },
   manual_intervention_required: { label: "Vyžaduje ručný zásah", tone: "bad" },
   dry_run_complete: { label: "Dry-run dokončený", tone: "info" },
   in_progress: { label: "Prebieha", tone: "info" },
@@ -135,6 +141,16 @@ const AUDIT_STATUS_META = Object.freeze({
   partial: { label: "Čiastočné", tone: "bad" },
 });
 
+// Rovnaké kategórie ako surebet/execution/pilot_outcome.py.
+export const ATTEMPT_CATEGORIES = Object.freeze({
+  success: { label: "Dokončené", icon: "check" },
+  market: { label: "Zmena trhu", icon: "refresh" },
+  guard: { label: "Účet / ochrana", icon: "info" },
+  technical: { label: "Technická chyba", icon: "warn" },
+  access: { label: "Prístupová brána", icon: "warn" },
+});
+const ATTEMPT_PERIODS = Object.freeze([[24, "24 h"], [168, "7 dní"], [0, "Všetko"]]);
+
 const OUTCOME_META = Object.freeze({
   ok: { label: "OK", tone: "ok" },
   success: { label: "OK", tone: "ok" },
@@ -146,7 +162,7 @@ const OUTCOME_META = Object.freeze({
   skipped: { label: "Preskočené", tone: "" },
   warn: { label: "Upozornenie", tone: "warn" },
   drift: { label: "Posun kurzu", tone: "warn" },
-  aborted: { label: "Zrušené", tone: "warn" },
+  aborted: { label: "Nedokončené", tone: "warn" },
   halted: { label: "Zastavené", tone: "bad" },
   error: { label: "Chyba", tone: "bad" },
   failed: { label: "Zlyhalo", tone: "bad" },
@@ -1452,6 +1468,33 @@ export function buildLiveConfirmSummary(statusModel) {
   return `FortunaSK × NikeSK · max ${stakeStr} € · max ${limit}/deň · okamžitý STOP pri chybe`;
 }
 
+export function normalizeAttemptOutcome(raw) {
+  if (!raw || typeof raw !== "object" || !Object.hasOwn(ATTEMPT_CATEGORIES, raw.category)) return null;
+  const leg = raw.leg === 1 || raw.leg === 2 ? raw.leg : null;
+  return {
+    category: raw.category,
+    ...ATTEMPT_CATEGORIES[raw.category],
+    code: typeof raw.code === "string" ? raw.code : "",
+    reason: typeof raw.reason_sk === "string" ? raw.reason_sk : "",
+    leg,
+    bookmaker: leg ? normalizeBookmakerSlug(raw.bookmaker) : null,
+  };
+}
+
+export function normalizeAttemptStats(raw) {
+  if (!raw || typeof raw !== "object" || !Number.isSafeInteger(raw.total) || raw.total < 0) return null;
+  const pct = (v) => (typeof v === "number" && v >= 0 && v <= 100 ? `${v.toFixed(1).replace(".", ",")} %` : "–");
+  const count = (v) => (Number.isSafeInteger(v) && v >= 0 ? v : 0);
+  return {
+    total: raw.total,
+    completed: count(raw.completed),
+    eligible: count(raw.reliability_eligible),
+    completion: pct(raw.completion_pct),
+    reliability: pct(raw.technical_reliability_pct),
+    counts: Object.fromEntries(Object.keys(ATTEMPT_CATEGORIES).map((c) => [c, count(raw.by_category?.[c])])),
+  };
+}
+
 export function normalizeAuditSummary(raw) {
   if (!raw || typeof raw !== "object") return null;
   const id = String(raw.attempt_id || raw.id || "").trim();
@@ -1481,10 +1524,18 @@ export function normalizeAuditSummary(raw) {
   const errorText = [raw.error_message, raw.error, raw.error_code]
     .find((v) => typeof v === "string" && v.trim())?.trim() || null;
   const waterfall = normalizeLatencyWaterfall(raw.latency_waterfall);
+  const legTime = (book) => {
+    const ms = waterfall?.legs.find((l) => l.bookmaker === book)?.totalPrepMs;
+    return ms != null ? formatLatencyMs(ms) : null;
+  };
 
   return {
     attemptId: id,
     match: matchLabel,
+    market: typeof raw.market === "string" ? raw.market : null,
+    outcome: normalizeAttemptOutcome(raw.outcome),
+    leg1Time: legTime(leg1Book),
+    leg2Time: legTime(leg2Book),
     status: statusKey,
     statusLabel: stMeta.label,
     statusTone: stMeta.tone,
@@ -1622,6 +1673,9 @@ export function createPilotController({
   let feedback = null; // { tone: "ok"|"warn"|"bad"|"info", text: string }
 
   let audits = [];
+  let attemptStats = null;
+  let attemptTotal = 0;
+  const attemptFilter = { category: null, bookmaker: null, hours: 24 };
   let auditSeq = 0;
   let auditsLoading = false;
   let auditsError = null;
@@ -1948,13 +2002,15 @@ export function createPilotController({
       notify();
     }
     try {
-      const data = await pilotRequest("GET", PILOT_ENDPOINTS.auditsList);
+      const data = await pilotRequest("GET", PILOT_ENDPOINTS.attemptsList(attemptFilter));
       if (localGen !== gen || seq !== auditSeq || !isUnlocked()) return [];
       const rawItems = Array.isArray(data)
         ? data
         : (Array.isArray(data?.items) ? data.items : data?.audits);
       if (!Array.isArray(rawItems)) throw new Error("Server nevrátil platnú históriu pokusov.");
       audits = rawItems.map(normalizeAuditSummary).filter(Boolean);
+      attemptStats = normalizeAttemptStats(data?.summary);
+      attemptTotal = Number.isSafeInteger(data?.total) ? data.total : audits.length;
       auditsError = null;
       return audits;
     } catch (err) {
@@ -1976,6 +2032,81 @@ export function createPilotController({
     } else {
       await refreshStatus();
     }
+  }
+
+  function setAttemptFilter(patch) {
+    Object.assign(attemptFilter, patch);
+    refreshAudits();
+  }
+
+  function outcomeBadge(outcome) {
+    return h("span", { class: "p-pl-cat", "data-cat": outcome.category },
+      ico(outcome.icon, { size: 12 }), outcome.label);
+  }
+
+  function renderAttemptTools() {
+    const s = attemptStats;
+    const metric = (key, label, value, note, title) => h("div", { class: "p-pl-metric", "data-attempt-metric": key, title },
+      h("span", { class: "p-pl-metric-lbl" }, label),
+      h("strong", { class: "p-pl-metric-val" }, value),
+      h("span", { class: "p-pl-metric-note" }, note));
+    const select = (key, label, options) => h("label", { class: "p-pl-filter" },
+      h("span", label),
+      h("select", {
+        "data-attempt-filter": key,
+        onchange: (e) => setAttemptFilter({ [key]: key === "hours" ? Number(e.target.value) : e.target.value || null }),
+      }, ...options.map(([value, text]) =>
+        h("option", { value: String(value ?? ""), selected: (attemptFilter[key] ?? "") === (value ?? "") }, text))));
+    return h("div", { class: "p-pl-attempt-tools" },
+      s
+        ? h("div", { class: "p-pl-metrics" },
+          metric("completion", "Celková úspešnosť", s.completion, `${s.completed} z ${s.total} pokusov`,
+            "Dokončené pokusy zo všetkých ukončených"),
+          metric("reliability", "Technická spoľahlivosť", s.reliability, `${s.completed} z ${s.eligible} bez zmien trhu`,
+            "Dokončené pokusy po vynechaní tých, ktoré ukončila zmena trhu"),
+          h("div", { class: "p-pl-catbar", role: "group", "aria-label": "Filter podľa výsledku" },
+            ...Object.entries(ATTEMPT_CATEGORIES).map(([cat, meta]) => h("button", {
+              type: "button",
+              class: "p-pl-cat is-filter",
+              "data-cat": cat,
+              "data-attempt-category": cat,
+              "aria-pressed": String(attemptFilter.category === cat),
+              onclick: () => setAttemptFilter({ category: attemptFilter.category === cat ? null : cat }),
+            }, meta.label, h("b", String(s.counts[cat]))))))
+        : null,
+      h("div", { class: "p-pl-filters" },
+        select("bookmaker", "Stávkovka", [[null, "Všetky"], ...SESSION_BOOKS.map((bk) => [bk, WARM_BOOK_SHORT[bk]])]),
+        select("hours", "Obdobie", ATTEMPT_PERIODS)));
+  }
+
+  function renderAttemptRow(a) {
+    const o = a.outcome;
+    const leg = (n, book, time, ticket) => h("span", { class: `p-pl-leg ${o?.leg === n ? "is-failed" : ""}`.trim(), "data-attempt-leg": String(n) },
+      h("b", `L${n}`),
+      h("span", { class: "p-pl-leg-book" }, [WARM_BOOK_SHORT[book] || book, ticket].filter(Boolean).join(" · ")),
+      h("span", { class: "p-pl-leg-time" }, time || "nemerané"));
+    const where = o?.bookmaker ? `L${o.leg} ${WARM_BOOK_SHORT[o.bookmaker]}: ` : "";
+    return h("button", {
+      type: "button",
+      class: "p-pl-audit-row",
+      "data-pilot-audit-id": a.attemptId,
+      "data-cat": o?.category || "",
+      onclick: () => openAuditDetail(a),
+    },
+      h("div", { class: "p-pl-audit-main" },
+        h("span", { class: "p-pl-audit-match" }, a.match),
+        h("span", { class: "p-pl-audit-sub" }, [
+          a.startedAtText, a.market,
+          a.waterfall ? a.waterfall.browserModeMeta.shortSk : "",
+          a.dryRun ? "" : "LIVE",
+        ].filter(Boolean).join(" · "))),
+      h("div", { class: "p-pl-audit-result" },
+        o ? outcomeBadge(o) : h("span", { class: `pill ${a.statusTone}` }, a.statusLabel),
+        o && o.category !== "success"
+          ? h("span", { class: "p-pl-audit-reason", title: o.code }, `${where}${o.reason}`)
+          : null),
+      h("div", { class: "p-pl-audit-legs" }, leg(1, a.leg1Book, a.leg1Time, a.leg1TicketId), leg(2, a.leg2Book, a.leg2Time, a.leg2TicketId)),
+      ico("right", { size: 15, cls: "p-pl-audit-chev" }));
   }
 
   // ---------------------------------------------------------------------------------------------- akcie relácií (Prihlásiť / Hotovo / Skontrolovať / Odhlásiť)
@@ -2917,7 +3048,7 @@ export function createPilotController({
             h("div", { class: "p-pl-title-row" },
               h("h3", sum.match),
               h("span", { class: `pill ${sum.dryRun ? "info" : "ok"}` }, sum.dryRun ? "DRY-RUN" : "LIVE"),
-              h("span", { class: `pill ${sum.statusTone}` }, sum.statusLabel)),
+              sum.outcome ? outcomeBadge(sum.outcome) : h("span", { class: `pill ${sum.statusTone}` }, sum.statusLabel)),
             h("div", { class: "p-pl-sub p-bt-mono" }, [
               sum.attemptId,
               sum.startedAtText,
@@ -2944,7 +3075,9 @@ export function createPilotController({
               h("span", { class: "p-pl-meta-lbl" }, "Koniec"),
               h("span", { class: "p-pl-meta-val" }, sum.finishedAtText))),
           sum.error
-            ? h("div", { class: "banner bad", role: "alert" }, ico("warn", { size: 16 }), h("span", sum.error))
+            ? h("div", { class: `banner ${sum.outcome?.category === "market" ? "warn" : "bad"}`, role: "alert" },
+              ico("warn", { size: 16 }),
+              h("span", sum.outcome?.reason ? `${sum.outcome.reason} (${sum.error})` : sum.error))
             : null,
           dm.timelineTruncated
             ? h("div", { class: "banner info", role: "note" }, ico("info", { size: 16 }), h("span", "Časová os je skrátená na prvých 500 krokov."))
@@ -3554,33 +3687,20 @@ export function createPilotController({
         })),
       auditsError
         ? h("div", { class: "banner bad", role: "alert" }, ico("warn", { size: 16 }), h("span", auditsError))
-        : audits.length
-          ? h("div", { class: "p-pl-audit-list" },
-            ...audits.map((a) => h("button", {
-              type: "button",
-              class: "p-pl-audit-row",
-              "data-pilot-audit-id": a.attemptId,
-              onclick: () => openAuditDetail(a),
-            },
-              h("div", { class: "p-pl-audit-main" },
-                h("span", { class: "p-pl-audit-match" }, a.match),
-                h("span", { class: "p-pl-audit-sub" }, [
-                  a.startedAtText,
-                  a.stepCount != null ? `${a.stepCount} krokov` : "",
-                  a.screenshotCount ? `${a.screenshotCount} snímok` : "",
-                  a.waterfall?.detectedToReadyMs != null
-                    ? `${formatLatencyMs(a.waterfall.detectedToReadyMs)} · ${a.waterfall.browserModeMeta.shortSk}`
-                    : "",
-                ].filter(Boolean).join(" · "))),
-              h("div", { class: "p-pl-audit-badges" },
-                h("span", { class: `pill ${a.dryRun ? "info" : "ok"}` }, a.dryRun ? "DRY-RUN" : "LIVE"),
-                h("span", { class: `pill ${a.statusTone}` }, a.statusLabel)),
-              h("div", { class: "p-pl-audit-tickets" },
-                h("span", `L1: ${a.leg1TicketId || "–"}`),
-                h("span", `L2: ${a.leg2TicketId || "–"}`)),
-              ico("right", { size: 15, cls: "p-pl-audit-chev" }))))
-          : h("p", { class: "muted", style: { margin: "4px 0 0", fontSize: "13px" } },
-            auditsLoading ? "Načítavam históriu pokusov…" : "Zatiaľ žiadne zaznamenané pokusy mikro-pilota."));
+        : null,
+      renderAttemptTools(),
+      audits.length
+        ? h("div", { class: "p-pl-audit-list" }, ...audits.map(renderAttemptRow))
+        : auditsError
+          ? null
+          : h("p", { class: "muted p-pl-audit-empty" },
+            auditsLoading ? "Načítavam históriu pokusov…"
+              : attemptFilter.category || attemptFilter.bookmaker || attemptFilter.hours
+                ? "Tomuto filtru nezodpovedá žiadny pokus."
+                : "Zatiaľ žiadne zaznamenané pokusy mikro-pilota."),
+      attemptTotal > audits.length && audits.length
+        ? h("p", { class: "muted p-pl-audit-empty" }, `Zobrazených ${audits.length} najnovších z ${attemptTotal}.`)
+        : null);
 
     return h("section", {
       class: `card p-pl-section ${sectionStateCls}`.trim(),
@@ -3643,6 +3763,7 @@ export function createPilotController({
     isLive: () => Boolean(status?.liveEnabled),
     getStatus: () => status,
     getAudits: () => audits,
+    getAttemptStats: () => attemptStats,
     getOpenOverlays: () => ({
       confirm: Boolean(confirmModal),
       detail: Boolean(detailModal),

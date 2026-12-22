@@ -935,6 +935,7 @@ class _TiposPreparation(BaseBrowserExecutionAdapter):
     def _read_betslip_leg_info(self, leg_el):
         info = super()._read_betslip_leg_info(leg_el)
         w = self._wrapper()
+        info['slip_key'] = w[2] if w and len(w) > 2 else None
         if isinstance(leg_el, ActiveCdpElement):
             fields = _evaluate(leg_el, '''e => {
                 ''' + _IS_VIS_JS + _UNIQUE_TEXT_JS + '''
@@ -1197,7 +1198,8 @@ class TiposDryRunAdapter(_TiposPreparation):
                         needs_attention=False,
                         attention_reason=None,
                         anomaly_code=AnomalyCode.LOGGED_OUT,
-                        detail='tipos_guest_detected',
+                        # Responsible-gaming logout is not an ordinary expiry. Keep the cause visible.
+                        detail='tipos_logout_rg' if url_logout_rg else 'tipos_guest_detected',
                         checked_at=self._now(kwargs.get('observed_at')),
                         gate=health.gate,
                         page_url=health.page_url,
