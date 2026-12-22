@@ -1647,6 +1647,9 @@ class PilotStore:
                     ),
                 )
 
+                if eff_ar_status == "ok" and "auto_relogin_attempted_at" in explicit_keys and eff_ar_attempted == now:
+                    self._append_event_tx("auto_login_submitted", eff_ar_attempted, {"bookmaker": bm, "logged_in": True})
+
                 if session_action_owner is not None and updated.rowcount != 1:
                     raise PilotConflictError("execution_in_progress", "VNC promotion not persisted")
 
@@ -1805,6 +1808,8 @@ class PilotStore:
                         bm,
                     ),
                 )
+                if auto_relogin_attempted:
+                    self._append_event_tx("auto_login_submitted", att_ts, {"bookmaker": bm, "logged_in": False})
                 self._append_event_tx(
                     "session_manual_vnc_required",
                     now,

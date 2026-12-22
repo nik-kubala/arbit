@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from contextlib import ExitStack
+import json
+import sqlite3
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -119,7 +121,7 @@ class RestartTests(unittest.TestCase):
                 bridge.relogin = crash
                 with self.assertRaises(Killed):
                     self.restart(bridge).run_cycle(bookmakers=(book,))
-                self.assertEqual(self.store.count_auto_logins(book, since=NOW - 1), 1)
+                self.assertEqual((self.store.count_auto_logins(book, since=NOW - 1), self.submitted()), (1, []))
                 bridge.relogin = submit
                 for _ in range(3):
                     keeper = self.restart(bridge)
@@ -159,6 +161,36 @@ class RestartTests(unittest.TestCase):
                 self.assertEqual((alerts, bridge.relogins), ([(reason, True)], 0))
                 self.assertTrue(self.store.get_session("FortunaSK").manual_vnc_required)
 
+    def submitted(self):
+        return [json.loads(row[0]) for row in self.store._conn.execute(
+            "SELECT details_json FROM pilot_config_events WHERE event_type = 'auto_login_submitted' ORDER BY rowid")]
+
+    def test_each_submitted_login_leaves_one_event_saved_with_its_outcome(self):
+        for reply, logged_in in ((IN, True), (FAILED, False)):
+            with self.subTest(logged_in=logged_in):
+                self.setUp()
+                self.seed("Synottip")
+                append = self.store._append_event_tx
+
+                def broken(event, *args):
+                    if event == "auto_login_submitted":
+                        raise sqlite3.OperationalError("disk I/O error")
+                    return append(event, *args)
+
+                self.store._append_event_tx = broken
+                with self.assertRaises(sqlite3.OperationalError):
+                    self.restart(_Bridge(GUEST, relogin=[dict(reply)])).run_cycle(bookmakers=("Synottip",))
+                sess = self.store.get_session("Synottip")  # The outcome is rolled back, the reservation is not.
+                self.assertNotEqual((sess.logged_in, sess.last_login_at), (True, self.now))
+                self.assertFalse(sess.manual_vnc_required)
+                self.assertEqual(self.store.count_auto_logins("Synottip", since=0), 1)
+
+                self.setUp()
+                self.seed("Synottip")
+                self.restart(_Bridge(GUEST, relogin=[dict(reply)])).run_cycle(bookmakers=("Synottip",))
+                self.assertEqual(self.submitted(), [{"bookmaker": "Synottip", "logged_in": logged_in}])
+                self.assertEqual(self.store.count_auto_logins("Synottip", since=0), 1)
+
     def test_login_that_was_never_sent_costs_nothing(self):
         for reply in ({"status": "needs_attention", "needs_attention": True, "relogin_attempted": False,
                        "auto_relogin_reason": "relogin_not_submitted:login_form_not_found"},
@@ -167,7 +199,7 @@ class RestartTests(unittest.TestCase):
                 self.setUp()
                 self.seed("Synottip")
                 self.restart(_Bridge(GUEST, relogin=[reply])).run_cycle(bookmakers=("Synottip",))
-                self.assertEqual(self.store.count_auto_logins("Synottip", since=0), 0)
+                self.assertEqual((self.store.count_auto_logins("Synottip", since=0), self.submitted()), (0, []))
                 self.assertIsNone(self.store.get_session("Synottip").auto_relogin_attempted_at)
 
     def test_unclear_page_gets_a_cold_read_as_soon_as_the_last_login_is_old_enough(self):

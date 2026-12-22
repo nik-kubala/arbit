@@ -807,7 +807,7 @@ class TestPilotEnginePreExecReloginHook(unittest.TestCase):
                     store.update_session_state(book, {"status": "logged_in", "logged_in": True, "balance_minor": 5000,
                                                       "last_checked_at": now + 30}, now_ts=now + 30)
                 bridge.relogin_replies["NikeSK"] = [
-                    {"ok": True, "deferred": True, "defer_reason": "cpu_psi_high", "keepalive_status": "deferred_cpu_psi"}
+                    {"ok": True, "deferred": True, "defer_reason": "cpu_psi_high", "keepalive_status": "deferred_cpu_psi", "submit_started": False}
                 ]
                 res_def = engine.execute_opportunity(_make_live_opp(now + 40), now_ts=now + 40)
                 self.assertFalse(res_def.allowed)

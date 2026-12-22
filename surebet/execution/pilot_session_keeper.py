@@ -689,12 +689,14 @@ class PilotSessionKeeper:
             )
 
         is_def, def_st, def_reason = self._is_deferred(rel)
-        clean_defer = (is_def and not rel.get("relogin_attempted") and not rel.get("submit_clicks")
-                       and not rel.get("submit_started")
+        # Only an explicit "nothing was sent" counts as proof. A reply that does not say so stays an attempt.
+        attempted = (bool(rel.get("submit_started") or rel.get("submit_clicks") or rel.get("relogin_attempted"))
+                     or not (rel.get("submit_started") is False or rel.get("relogin_attempted") is False))
+        clean_defer = (is_def and not attempted
                        and (def_reason not in _FORK_BUSY_CODES or rel.get("submit_started") is False)
                        and not rel.get("needs_attention") and not rel.get("manual_vnc_required")
                        and rel.get("gate_kind") in (None, "", "none"))
-        if clean_defer or (rel.get("relogin_attempted") is False and not rel.get("submit_clicks") and not rel.get("submit_started")):
+        if not attempted:
             self._store.release_auto_login(bookmaker, reserved_at=now, previous=previous)
         if (clean_defer and def_reason in _TRANSIENT_GATE_KINDS | _FORK_BUSY_CODES
                 and self._site_down_too_long(bookmaker, now)):
@@ -725,7 +727,6 @@ class PilotSessionKeeper:
             checked_ts = parse_timestamp_float(rel.get("checked_at")) or now
             if checked_ts > now + 60.0:
                 checked_ts = now
-            relogin_attempted = bool(rel.get("relogin_attempted", True))
             sess_after, _ = self._store.update_session_state(
                 bookmaker,
                 {
@@ -735,17 +736,17 @@ class PilotSessionKeeper:
                     "attention_reason": None,
                     "balance_minor": _parse_balance_minor(rel),
                     "last_checked_at": checked_ts,
-                    "last_login_at": now if relogin_attempted else prev_sess.last_login_at,
+                    "last_login_at": now if attempted else prev_sess.last_login_at,
                     "login_active": False,
                     "last_keepalive_at": now,
-                    "keepalive_status": "relogin_ok" if relogin_attempted else "ok",
-                    "keepalive_reason": "auto_relogin_succeeded" if relogin_attempted else "ok",
-                    "auto_relogin_status": "ok" if relogin_attempted else "idle",
-                    "auto_relogin_reason": "ok" if relogin_attempted else None,
-                    "auto_relogin_attempted_at": now if relogin_attempted else prev_sess.auto_relogin_attempted_at,
+                    "keepalive_status": "relogin_ok" if attempted else "ok",
+                    "keepalive_reason": "auto_relogin_succeeded" if attempted else "ok",
+                    "auto_relogin_status": "ok" if attempted else "idle",
+                    "auto_relogin_reason": "ok" if attempted else None,
+                    "auto_relogin_attempted_at": now if attempted else prev_sess.auto_relogin_attempted_at,
                     "auto_relogin_cooldown_until": None,
                     "manual_vnc_required": False,
-                    "detail": "auto_relogin_succeeded" if relogin_attempted else "already_logged_in",
+                    "detail": "auto_relogin_succeeded" if attempted else "already_logged_in",
                 },
                 now_ts=now,
             )
@@ -753,11 +754,11 @@ class PilotSessionKeeper:
             return (
                 {
                     "bookmaker": bookmaker,
-                    "outcome": "relogin_ok" if relogin_attempted else "ok",
+                    "outcome": "relogin_ok" if attempted else "ok",
                     "logged_in": True,
-                    "relogin_attempted": relogin_attempted,
+                    "relogin_attempted": attempted,
                     "manual_vnc_required": False,
-                    "detail": "auto_relogin_succeeded" if relogin_attempted else "already_logged_in",
+                    "detail": "auto_relogin_succeeded" if attempted else "already_logged_in",
                 },
                 sess_after,
                 False,
@@ -772,19 +773,18 @@ class PilotSessionKeeper:
             or rel.get("error")
             or "login_failed"
         ).strip() or "login_failed"
-        attempted_flag = bool(rel.get("relogin_attempted", True))
         sess_after, halted = self._store.record_relogin_failure(
             bookmaker,
             reason=reason,
             attempted_at=now,
             cooldown_sec=self._relogin_cooldown_sec,
-            auto_relogin_attempted=attempted_flag,
+            auto_relogin_attempted=attempted,
             now_ts=now,
         )
         sent = self._notify_vnc_once(
             bookmaker,
             reason,
-            auto_relogin_attempted=attempted_flag,
+            auto_relogin_attempted=attempted,
             pilot_halted=halted,
             prev_manual_vnc=prev_sess.manual_vnc_required,
             prev_logged_in=prev_sess.logged_in,
@@ -794,7 +794,7 @@ class PilotSessionKeeper:
                 "bookmaker": bookmaker,
                 "outcome": "manual_vnc_required",
                 "logged_in": False,
-                "relogin_attempted": attempted_flag,
+                "relogin_attempted": attempted,
                 "manual_vnc_required": True,
                 "detail": sanitize_pilot_text(reason)[:160],
             },

@@ -607,6 +607,7 @@ class TestPilotBroker(unittest.TestCase):
             self.assertEqual(res_mem["http_status"], 200)
             self.assertTrue(res_mem["deferred"])
             self.assertEqual(res_mem["defer_reason"], "mem_low")
+            self.assertIs(res_mem["submit_started"], False)
             self.assertEqual(calls, [])
 
             # 3) Hardened transient systemd-run unit for keepalive & relogin (0 CPUQuota=, surebet-exec, Guard-bound)
@@ -671,7 +672,7 @@ class TestPilotBroker(unittest.TestCase):
                     return subprocess.CompletedProcess(
                         cmd,
                         _rc,
-                        stdout=json.dumps({"ok": False, "error": _er, "detail": _er}),
+                        stdout=json.dumps({"ok": False, "error": _er, "detail": _er, "submit_started": False}),
                         stderr="",
                     )
 
@@ -688,6 +689,9 @@ class TestPilotBroker(unittest.TestCase):
                 self.assertTrue(resp["deferred"])
                 self.assertEqual(resp["keepalive_status"], expected_st)
                 self.assertEqual(len(rc_calls), 1)  # Zero retry sleeps!
+                self.assertNotIn("submit_started", resp)
+                resp = h_rc.handle({"action": "relogin", "bookmaker": "FortunaSK"})
+                self.assertEqual((resp["keepalive_status"], resp["submit_started"]), (expected_st, False))
 
     def test_r22_bare_stdlib_session_broker_keepalive_and_relogin_roundtrip(self) -> None:
         """Verify bare python3 -B -S session broker serves keepalive & relogin over AF_UNIX."""
@@ -972,6 +976,7 @@ class TestPilotBroker(unittest.TestCase):
                     self.assertEqual(r_ka["http_status"], 200, (mode_name, r_ka))
                     self.assertTrue(r_ka["deferred"], (mode_name, r_ka))
                     self.assertEqual(r_ka["defer_reason"], "warm_teardown_failed", (mode_name, r_ka))
+                    self.assertIs(h.handle({"action": "relogin", "bookmaker": "FortunaSK"})["submit_started"], False)
                     self.assertEqual(helper_calls, [], mode_name)
                 finally:
                     stop_ev.set()

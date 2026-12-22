@@ -1,6 +1,7 @@
 """R34c: inconclusive sessions, relogin accounting, outcome taxonomy, durable DRY-RUN slip ownership. Offline."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 from decimal import Decimal
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
@@ -219,6 +220,7 @@ class SessionTests(unittest.TestCase):
         for code in ("fork_limit_busy", "transport_error"):
             error.code = code
             for reply in (error, [{"ok": True, "deferred": True, "defer_reason": "fork_limit_busy"}],
+                          [{"ok": True, "deferred": True, "defer_reason": "cpu_psi_high", "keepalive_status": "deferred_cpu_psi"}],
                           [{"ok": True, "deferred": True, "defer_reason": "lock_busy", "submit_started": True}]):
                 with self.subTest(code=code, reply=reply), PilotStore(":memory:", clock=lambda: self.now) as self.store:
                     self.store.update_config({"dry_run": True, "auto_keepalive_enabled": True, "auto_relogin_enabled": True}, now_ts=NOW)
@@ -280,7 +282,56 @@ class SessionTests(unittest.TestCase):
                     sess = self.store.get_session(book)
                     self.assertEqual((len(runs), sess.manual_vnc_required), (1, True) if once else (5, False))
                     self.assertEqual(sess.auto_relogin_attempted_at is not None, once)
+                    self.assertEqual(self.store.count_auto_logins(book, since=0), int(once))
                     self.now = NOW
+
+    def test_real_broker_deferral_gives_the_login_back(self):
+        loader = SourceFileLoader("_session_broker_r34d", str(SESSION_BROKER))
+        broker = module_from_spec(spec_from_loader(loader.name, loader))
+        loader.exec_module(broker)
+        tmp = Path(self.enterContext(TemporaryDirectory()))
+        (tmp / "mem").write_text("MemAvailable: 20000000 kB\n")
+        not_sent = json.dumps({"ok": False, "error": "lock_busy", "submit_started": False})
+        denied = patch("socket.socket", side_effect=PermissionError(13, "denied"))  # The warm browser may still be open.
+        for book in ("Synottip", "FortunaSK"):
+            for name, psi, rc, sock, block in (("busy host", 90, 0, "", None), ("helper lock", 1, 14, "", None),
+                                               ("helper headroom", 1, 11, "", None), ("warm browser kept", 1, 0, "/x", denied),
+                                               ("conflict before start", 1, 0, "", PilotApiError(409, "session_conflict", "busy"))):
+                with self.subTest(book=book, case=name), PilotStore(":memory:", clock=lambda: self.now) as self.store:
+                    self.now = NOW
+                    self.store.update_config({"dry_run": True, "auto_keepalive_enabled": True, "auto_relogin_enabled": True}, now_ts=NOW)
+                    (tmp / "psi").write_text(f"some avg10={psi}.00 avg60=1.00 avg300=1.00 total=1\n")
+                    runs = []
+
+                    def run(cmd, **_kw):
+                        runs.append(cmd)
+                        return subprocess.CompletedProcess(cmd, rc, not_sent, "")
+
+                    handler = broker.SessionBrokerHandler(
+                        run_fn=run, use_systemd_run_for_probe=False, exec_broker_socket=sock, python_bin=sys.executable,
+                        cpu_psi_path=str(tmp / "psi"), meminfo_path=str(tmp / "mem"))
+                    bridge = _Bridge(GUEST)
+
+                    def login(bookmaker):
+                        if isinstance(block, Exception):
+                            raise block
+                        reply = handler.handle({"action": "relogin", "bookmaker": bookmaker})
+                        self.assertEqual((reply["deferred"], reply["submit_started"]), (True, False))
+                        return _sanitize_payload(reply)
+
+                    works, bridge.relogin = bridge.relogin, login
+                    keeper = self.keeper(bridge, book)
+                    with block if block is denied else nullcontext():
+                        keeper.run_cycle(bookmakers=(book,))
+                    sess = self.store.get_session(book)
+                    self.assertEqual(len(runs), 1 if rc else 0)
+                    self.assertEqual((sess.manual_vnc_required, sess.auto_relogin_attempted_at), (False, None))
+                    self.assertEqual(self.store.count_auto_logins(book, since=0), 0)
+                    bridge.relogin = works
+                    self.now += 700
+                    keeper.run_cycle(bookmakers=(book,))
+                    self.assertTrue(self.store.get_session(book).logged_in)
+                    self.assertEqual((bridge.relogins, self.store.count_auto_logins(book, since=0)), (1, 1))
 
     def test_challenge_served_with_a_server_error_is_a_hard_stop(self):
         snap = {"logged_in": False, "gate_blocked": True, "gate_kind": "unexpected_html", "reason": "http_503",
