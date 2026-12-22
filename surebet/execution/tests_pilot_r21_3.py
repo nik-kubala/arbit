@@ -95,7 +95,6 @@ class _FakeAdapter:
         market_id=None,
         event_name=None,
         expected_odds=None,
-        clear_betslip_if_non_empty=False,
         allow_balance_below_stake=False,
         audit=None,
         leg=None,
@@ -145,6 +144,9 @@ class _FakeAdapter:
             session_health=sh,
             reason="ok",
         )
+
+    def clear_prepared_leg(self, prepared, *, audit=None) -> bool:
+        return prepared is not None and self.clear_betslip(audit=audit)
 
     def clear_betslip(self, *, audit=None, leg=None) -> bool:
         self.clear_calls += 1

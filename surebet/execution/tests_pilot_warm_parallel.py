@@ -190,7 +190,6 @@ class _FakeWarmAdapter:
         market_id=None,
         event_name=None,
         expected_odds=None,
-        clear_betslip_if_non_empty=False,
         allow_balance_below_stake=False,
         audit=None,
         leg=None,
@@ -203,7 +202,6 @@ class _FakeWarmAdapter:
                 "match_url": match_url,
                 "stake_eur": stake_eur,
                 "expected_odds": str(expected_odds or min_acceptable_odds),
-                "clear_betslip_if_non_empty": clear_betslip_if_non_empty,
             }
         )
         if self.prep_barrier is not None:
@@ -2071,58 +2069,6 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
             "market": "totals_2.5",
             "selection": "Viac ako 2.5",
         }
-
-    def test_clear_betslip_dom_requires_adapter_proof_never_raw_clicks_or_retries(self) -> None:
-        class _RawButton:
-            def __init__(self) -> None:
-                self.clicks = 0
-
-            def is_visible(self) -> bool:
-                return True
-
-            def click(self) -> None:
-                self.clicks += 1
-
-        class _RawDriver:
-            def __init__(self) -> None:
-                self.button = _RawButton()
-
-            def query_all(self, selector: str) -> list[Any]:
-                del selector
-                return [self.button]
-
-        class _StrictAdapter:
-            def __init__(self, value: Any = None, *, raises: bool = False) -> None:
-                self.value = value
-                self.raises = raises
-                self.calls = 0
-
-            def clear_betslip(self, *, audit=None, leg=None) -> Any:
-                del audit, leg
-                self.calls += 1
-                if self.raises:
-                    raise RuntimeError("clear_betslip_boom")
-                return self.value
-
-        for bk in ("FortunaSK", "NikeSK"):
-            drv = _RawDriver()
-            failing = _StrictAdapter(False)
-            self.assertFalse(EXEC_BROKER._clear_betslip_dom(bk, drv, failing))
-            self.assertEqual(failing.calls, 1)
-            self.assertEqual(drv.button.clicks, 0)  # No raw-DOM fallback!
-
-            raising = _StrictAdapter(raises=True)
-            self.assertFalse(EXEC_BROKER._clear_betslip_dom(bk, drv, raising))
-            self.assertEqual(raising.calls, 1)  # No blind retry after adapter failure!
-            self.assertEqual(drv.button.clicks, 0)
-
-            self.assertTrue(EXEC_BROKER._clear_betslip_dom(bk, drv, _StrictAdapter(True)))
-            self.assertEqual(drv.button.clicks, 0)
-
-            # Missing adapter / truthy non-boolean is NOT a verified empty betslip.
-            self.assertFalse(EXEC_BROKER._clear_betslip_dom(bk, drv, None))
-            self.assertFalse(EXEC_BROKER._clear_betslip_dom(bk, drv, _StrictAdapter(1)))
-            self.assertEqual(drv.button.clicks, 0)
 
     def test_clear_betslips_and_park_reports_only_verified_clears_and_retires_failed_slot(self) -> None:
         with tempfile.TemporaryDirectory(prefix="r24_clear_fail_") as td:

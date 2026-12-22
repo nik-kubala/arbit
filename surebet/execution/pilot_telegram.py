@@ -767,7 +767,7 @@ class PilotTelegramNotifier:
         """Single Slovak alert when auto-relogin fails or 2FA/CAPTCHA/WAF requires manual VNC login."""
         bm_disp = _book_display(bookmaker)
         raw_code = str(_unwrap_enum(reason) or "session_logged_out").strip()
-        code_low = raw_code.lower()
+        code_low = raw_code.lower().removeprefix("relogin_not_submitted:")
         reason_label = _VNC_REQUIRED_REASONS_SK.get(code_low, sanitize_telegram_text(raw_code, max_len=200))
         lines: list[str] = [
             f"🔐 <b>PILOT · Vyžaduje sa ručné VNC prihlásenie ({bm_disp})</b>",

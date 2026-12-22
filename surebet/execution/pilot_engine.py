@@ -3546,7 +3546,9 @@ class PilotEngine:
             if prep1.status in (PrepareStatus.REJECTED, PrepareStatus.UNCERTAIN) or prep1.live_odds is None:
                 barrier_fail_reason = prep1.reason or f"leg1_prepare_{prep1.status.value.lower()}"
                 leg1_outcome_label = prep1.status.value
-            elif not dry_only_pair and prep1.storno_available is False:
+            elif not dry_only_pair and (
+                prep1.storno_available is False or (not is_dry_run and prep1.storno_available is not True)
+            ):
                 barrier_fail_reason = "leg1_storno_not_activated_on_betslip"
                 leg1_outcome_label = "STORNO_UNAVAILABLE"
             elif prep2.status in (PrepareStatus.REJECTED, PrepareStatus.UNCERTAIN) or prep2.live_odds is None:
@@ -4400,7 +4402,6 @@ class PilotEngine:
                             market_id=leg2_in.market_id,
                             selection_id=leg2_in.selection_id,
                             event_start_at=ev_start_l2,
-                            clear_betslip_if_non_empty=True,
                         )
                         prep2 = recheck_fn(
                             req2_recheck, new_stake_eur=req_s2 // 100, min_acceptable_odds=floor2, audit=audit
@@ -4552,7 +4553,6 @@ class PilotEngine:
                                                 market_id=leg2_in.market_id,
                                                 selection_id=leg2_in.selection_id,
                                                 event_start_at=ev_start_l2,
-                                                clear_betslip_if_non_empty=True,
                                             )
                                             prep2_re_opt: PilotPrepareResult | None = None
                                             if callable(recheck_fn):

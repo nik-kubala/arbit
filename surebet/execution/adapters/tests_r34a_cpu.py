@@ -74,7 +74,7 @@ class FinishTests(unittest.TestCase):
 
     def test_reacquisition_invalidates_park_and_failed_clear_retires(self):
         self.acquire('FortunaSK')
-        self.assertTrue(self.pool.clear_slot('FortunaSK'))
+        self.assertTrue(self.pool.clear_prepared_slot('FortunaSK', object(), audit=None))
         self.pool.park_slot('FortunaSK')
         self.acquire('FortunaSK')
         self.acquire('NikeSK')

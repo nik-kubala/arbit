@@ -1785,6 +1785,14 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
         return next((f'2fa_text:{m}' for m in _TWO_FA_TEXT_MARKERS if m in body_low), None)
 
     def check_session_health(self, **kwargs):
+        result = self._check_session_health(**kwargs)
+        # The login link can render after the first look; only a missing account may be asked again.
+        if result.detail == 'logged_in_indicator_missing' and any(
+                el.is_visible() for el in self._composite.top_driver.query_all(_MONACOBET_LOGIN_TOGGLE)):
+            return self._check_session_health(**kwargs)
+        return result
+
+    def _check_session_health(self, **kwargs):
         raw_meta = kwargs.get('response_meta')
         meta = raw_meta if isinstance(raw_meta, Mapping) else {}
         client = getattr(self._composite.top_driver, '_client', None)
@@ -1973,7 +1981,6 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
             raise LiveExecutionForbiddenError('Unbound or repeated MonacoBetSK preparation')
         self._event_id = fixture
         self._match_url = match_url
-        kwargs['clear_betslip_if_non_empty'] = False
         kwargs.setdefault('allow_balance_below_stake', False)
         self._composite.preparing = True
         try:

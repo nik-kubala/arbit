@@ -1463,7 +1463,7 @@ class TestExecBrokerR27DryOnlyPairs(unittest.TestCase):
         ):
             self.assertIn(cls_name, src)
 
-    def test_all_21_pairs_dry_only_guards_and_no_park_for_non_warm(self) -> None:
+    def test_all_15_pairs_dry_only_guards_and_no_park_for_non_warm(self) -> None:
         from surebet.execution.pilot_contracts import NON_LIVE_BOOKMAKERS, PILOT_DRY_PAIRS
         from surebet.execution import tests_pilot_warm_parallel as warm
 
@@ -1474,7 +1474,7 @@ class TestExecBrokerR27DryOnlyPairs(unittest.TestCase):
             fixture = warm.TestPilotWarmParallelAndWaterfall()
             pool, handler = fixture._make_clear_pool_and_handler(Path(td), ads)
             try:
-                self.assertEqual(len(PILOT_DRY_PAIRS), 21)
+                self.assertEqual(len(PILOT_DRY_PAIRS), 15)
                 for idx, pair in enumerate(PILOT_DRY_PAIRS):
                     pair_list = list(pair)
                     if pair != ("FortunaSK", "NikeSK"):

@@ -105,14 +105,16 @@ def _slip_book(book):
         slip.children[leg_key][0].children[remove_key] = [dom.FakeElement(text="x", on_click=clear)]
         driver.elements[clear_key] = [dom.FakeElement(text="Vymazať", on_click=clear)]
 
-    def foreign():
-        """The owner's own pick from another match."""
+    def foreign(beside=False):
+        """The owner's own pick from another match, alone or beside ours."""
+        ours = list(slip.children[leg_key]) if beside else []
         put(box)
         leg = slip.children[leg_key][0]
         leg.text = leg.text.replace("Slovan", "Košice").replace("Trnava", "Žilina")
         leg.attrs = {"data-selection-id": "ufo:opt:other"} if fortuna else {"id": "te-pick-simple-901-902"}
         for child in leg.children.get("[data-selection-id]", ()):
             child.attrs = dict(leg.attrs)
+        slip.children[leg_key] = [*ours, leg]
 
     driver.elements[clear_key] = []
     box.on_click = put
@@ -164,7 +166,7 @@ class TestPrepareVeto(unittest.TestCase):
     def test_uncertain_click_is_neither_replayed_nor_cleared(self):
         self.nike, events, url = _uncertain_pick()
         self.payload.update(match_url=url, market="Zápas", selection="Trnava",
-                            selection_id="777", market_id="555", clear_betslip_if_non_empty=False)
+                            selection_id="777", market_id="555")
         self.open()
         failed = self.prepare()["result"]
         self.assertIn("Click delivery uncertain", failed["reason"])
@@ -233,10 +235,10 @@ class TestPrepareVeto(unittest.TestCase):
         self.rejected(self.prepare())
         self.assertTrue(self.prepare(FORTUNA)["result"]["ready"])
 
-    def test_dry_cleanup_removes_only_a_proven_own_leg(self):
-        for book, end, scene in product((NIKE, FORTUNA), ("clear_betslips_and_park", "finish_attempt"),
-                                        ("foreign_before", "foreign_after_ready", "own", "own_recheck_raised")):
-            with self.subTest(book=book, end=end, scene=scene):
+    def test_cleanup_removes_only_a_proven_own_leg(self):
+        for live, book, end, scene in product((False, True), (NIKE, FORTUNA), ("clear_betslips_and_park", "finish_attempt"),
+                                              ("foreign_before", "foreign_after_ready", "foreign_beside_own", "own", "own_recheck_raised", "proof_lost")):
+            with self.subTest(live=live, book=book, end=end, scene=scene):
                 self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
                 adapter, fields, foreign, legs, removed, counters = _slip_book(book)
                 self.nike, self.fortuna = ((adapter, warm._FakeWarmAdapter(FORTUNA)) if book == NIKE
@@ -244,26 +246,50 @@ class TestPrepareVeto(unittest.TestCase):
                 if scene == "foreign_before":
                     foreign()
                 self.open()
-                # The request flag must not reopen the whole-slip clear in a dry run.
-                request = {**self.fixture._prepare_payload(book), **fields, "clear_betslip_if_non_empty": True}
+                self.handler._active_dry_run = not live  # The broker refuses a real LIVE start here; submit is mocked shut.
+                request = {**self.fixture._prepare_payload(book), **fields}
                 result = self.call("prepare_leg", bookmaker=book, request=request)["result"]
                 if scene == "foreign_before":
                     self.assertEqual(result["status"], Status.BETSLIP_NOT_EMPTY.value)
                 else:
                     self.assertTrue(result["ready"], result)
-                if scene == "foreign_after_ready":
-                    foreign()
+                if scene.startswith("foreign_") and scene != "foreign_before":
+                    foreign(beside=scene == "foreign_beside_own")
                 if scene == "own_recheck_raised":
                     with patch.object(adapter, "recheck_prepared_leg", side_effect=RuntimeError("lost")):
                         self.assertFalse(self.call("recheck_prepared_leg", bookmaker=book,
                                                    request={"new_stake_eur": 3})["ok"])
+                if scene == "proof_lost":
+                    self.handler._prepared_cache.clear()
+                    self.handler._owned_cleanup_cache.clear()
                 ended = self.call(end)
                 self.assertTrue(ended["ok"])
                 own = scene.startswith("own")
-                self.assertEqual((legs(), len(removed)), (0, 1) if own else (1, 0))
+                kept = 2 if scene == "foreign_beside_own" else 1
+                self.assertEqual((legs(), len(removed)), (0, 1) if own else (kept, 0))
                 self.assertEqual(self.pool.has_active_slot(book), own, "an unproven slip must retire its browser")
                 if end == "clear_betslips_and_park":
                     self.assertEqual((ended["cleared"], ended["failed"]), ([book], []) if own else ([], [book]))
+                self.assertEqual(counters["submit_clicks"], 0)
+
+    def test_repeated_prepare_replaces_only_its_own_leg(self):
+        for live, book, foreign_pick in product((False, True), (NIKE, FORTUNA), (False, True)):
+            with self.subTest(live=live, book=book, foreign_pick=foreign_pick):
+                self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+                adapter, fields, foreign, legs, removed, counters = _slip_book(book)
+                self.nike, self.fortuna = ((adapter, warm._FakeWarmAdapter(FORTUNA)) if book == NIKE
+                                           else (warm._FakeWarmAdapter(NIKE), adapter))
+                self.open()
+                self.handler._active_dry_run = not live
+                request = {**self.fixture._prepare_payload(book), **fields}
+                self.assertTrue(self.call("prepare_leg", bookmaker=book, request=request)["result"]["ready"])
+                if foreign_pick:
+                    foreign()
+                again = self.call("prepare_leg", bookmaker=book, request=request)["result"]
+                self.assertEqual(again["ready"], not foreign_pick, again)
+                self.assertEqual((legs(), len(removed)), (1, 0 if foreign_pick else 1))
+                if foreign_pick:
+                    self.assertEqual(again["status"], Status.BETSLIP_NOT_EMPTY.value)
                 self.assertEqual(counters["submit_clicks"], 0)
 
     def test_pre_entry_failures_preserve_ready_and_allow_retry(self):

@@ -1077,7 +1077,6 @@ class TiposDryRunAdapter(_TiposPreparation):
         if not match or match[1] != fixture or self._event_id is not None:
             raise LiveExecutionForbiddenError('Unbound or repeated Tipos preparation')
         self._event_id = fixture
-        kwargs['clear_betslip_if_non_empty'] = False
         return super().prepare_leg(match_url, *args, **kwargs)
 
     def _pick_matches_request(self, el, **kwargs):
@@ -1362,7 +1361,6 @@ class TiposAdapter(_TiposPreparation):
         if not event or self._blocked:
             raise LiveExecutionForbiddenError('blocked or unsupported Tipos event')
         self._event_id = event[1]
-        kwargs['clear_betslip_if_non_empty'] = False
         self._opening = True
         try:
             result = super().prepare_leg(match_url, *args, **kwargs)

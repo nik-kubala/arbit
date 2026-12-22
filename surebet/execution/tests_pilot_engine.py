@@ -10,7 +10,7 @@ import sqlite3
 import tempfile
 import unittest
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from decimal import Decimal
 from fractions import Fraction
@@ -1255,6 +1255,20 @@ class TestPilotEngineExecutionFlows(unittest.TestCase):
             store.close()
             journal.close()
             bt_ledger.close()
+
+        # 3a2) LIVE needs positive storno evidence on Leg 1: "unknown" stops both legs before any submit.
+        with _tmp_root() as tmp:
+            class _UnknownStornoFortuna(MockPilotAdapter):
+                def prepare_leg(self, request: Any, *, audit: Any = None) -> PilotPrepareResult:
+                    return replace(super().prepare_leg(request, audit=audit), storno_available=None)
+
+            fa, na = _UnknownStornoFortuna(PILOT_LEG1_BOOKMAKER), MockPilotAdapter(PILOT_LEG2_BOOKMAKER)
+            engine, store, journal, _, _msgs, bt_ledger = _setup_live_engine(tmp, fortuna=fa, nike=na)
+            res = engine.execute_opportunity(_make_opp(), now_ts=T0)
+            self.assertEqual(res.reason, "leg1_storno_not_activated_on_betslip")
+            self.assertEqual((fa.submit_calls, na.submit_calls), ([], []))
+            store.close()
+            journal.close()
 
         # 3b) NikeSK challenge on re-check after a full fill -> cancel Fortuna and latch HALT.
         with _tmp_root() as tmp:
@@ -3299,13 +3313,11 @@ class TestRound2ReviewRegressions(unittest.TestCase):
                 if bt_ledger is not None:
                     bt_ledger.close()
 
-    def test_p1_new_clear_betslip_if_non_empty_on_leg2_reprepare_and_none_checked_at_preflight(self) -> None:
-        # 1) P1-NEW: initial Leg 1 & Leg 2 prepare pass clear_betslip_if_non_empty=False, while bounded Leg 2
-        #    re-prepare passes clear_betslip_if_non_empty=True through KwargPilotAdapterWrapper (simulating real
-        #    NikeSKAdapter's BETSLIP_NOT_EMPTY guard if False on non-empty betslip -> HEDGED 700c x 600c, halt=False!).
+    def test_leg2_reprepare_uses_recalculated_stake_and_none_checked_at_preflight(self) -> None:
+        # 1) A bounded Leg 2 re-prepare submits the recalculated stake. Removing our first leg is the broker's job.
         with _tmp_root() as tmp:
             fa = MockPilotAdapter(PILOT_LEG1_BOOKMAKER)
-            nike_prep_flags: list[tuple[int, bool]] = []
+            nike_prep_stakes: list[int] = []
             nike_submits: list[int] = []
 
             class _KwargNikeBetslipAdapter:
@@ -3313,7 +3325,6 @@ class TestRound2ReviewRegressions(unittest.TestCase):
                 is_offline_mock = True
 
                 def __init__(self) -> None:
-                    self._betslip_has_item = False
                     self._call_idx = 0
 
                 def check_session_health(self) -> dict[str, Any]:
@@ -3331,15 +3342,10 @@ class TestRound2ReviewRegressions(unittest.TestCase):
                     selection_id: str | None = None,
                     market_id: str | None = None,
                     event_name: str | None = None,
-                    clear_betslip_if_non_empty: bool = False,
                     audit: Any = None,
                 ) -> dict[str, Any]:
                     self._call_idx += 1
-                    nike_prep_flags.append((stake_eur, clear_betslip_if_non_empty))
-                    if self._betslip_has_item and not clear_betslip_if_non_empty:
-                        return {"status": "BETSLIP_NOT_EMPTY", "reason": "betslip_not_empty"}
-                    # Simulate clearing betslip before re-adding updated stake
-                    self._betslip_has_item = True
+                    nike_prep_stakes.append(stake_eur)
                     is_first = self._call_idx == 1
                     return {
                         "status": "ODDS_DROPPED" if is_first else "READY",
@@ -3376,11 +3382,8 @@ class TestRound2ReviewRegressions(unittest.TestCase):
                 res = engine.execute_opportunity(_make_opp(price1="2.15", price2="2.10"), now_ts=T0)
                 self.assertEqual(res.status, PilotAttemptStatus.HEDGED)
                 self.assertFalse(res.halt_triggered)
-                # Initial Leg 1 prepare MUST have clear_betslip_if_non_empty=False
                 self.assertEqual(len(fa.prepare_calls), 1)
-                self.assertFalse(fa.prepare_calls[0].clear_betslip_if_non_empty)
-                # Initial Leg 2 prepare (7 EUR) MUST pass False; bounded Leg 2 re-prepare (6 EUR) MUST pass True!
-                self.assertEqual(nike_prep_flags, [(7, False), (6, True)])
+                self.assertEqual(nike_prep_stakes, [7, 6])
                 self.assertEqual(nike_submits, [6])
                 self.assertEqual(res.leg1_accepted_cents, 700)
                 self.assertEqual(res.leg2_accepted_cents, 600)
@@ -3431,7 +3434,7 @@ class TestRound2ReviewRegressions(unittest.TestCase):
                 store.close()
                 journal.close()
 
-    def test_r27_all_21_dry_pairs_url_resolution_and_adapters(self) -> None:
+    def test_all_15_slovak_dry_pairs_url_resolution_and_adapters(self) -> None:
         from surebet.execution.pilot_contracts import (
             NON_LIVE_BOOKMAKERS,
             PILOT_DRY_PAIRS,
@@ -3443,13 +3446,11 @@ class TestRound2ReviewRegressions(unittest.TestCase):
         from surebet.execution import tests_pilot_warm_parallel as warm
         from surebet.execution.tests_pilot_prepare_veto import _LocalClient
 
-        expected_pairs = tuple(
-            (SESSION_BOOKMAKERS[i], SESSION_BOOKMAKERS[j])
-            for i in range(len(SESSION_BOOKMAKERS))
-            for j in range(i + 1, len(SESSION_BOOKMAKERS))
-        )
-        self.assertEqual(len(PILOT_DRY_PAIRS), 21)
-        self.assertEqual(PILOT_DRY_PAIRS, expected_pairs)
+        slovak = set(SESSION_BOOKMAKERS) - {"Stake"}
+        self.assertEqual(len(PILOT_DRY_PAIRS), 15)
+        self.assertEqual({frozenset(p) for p in PILOT_DRY_PAIRS}, {frozenset((a, b)) for a in slovak for b in slovak if a != b})
+        self.assertTrue(all(p[0] != "Synottip" for p in PILOT_DRY_PAIRS))  # No online storno: never the first leg.
+        self.assertIsNone(pilot_pair(("FortunaSK", "Stake"), dry_run=True))
         self.assertEqual(PILOT_DRY_PAIRS[0], ("FortunaSK", "NikeSK"))
         self.assertEqual(
             NON_LIVE_BOOKMAKERS,
@@ -3528,31 +3529,20 @@ class TestRound2ReviewRegressions(unittest.TestCase):
             _raw_pair("Synottip", "TipsportSK", {"match_url": "http://sport.synottip.sk/zapas/4015890"})
         )
         self.assertEqual(o_syn_evil.legs[0].match_url, "https://sport.synottip.sk/zapas/4015890")
-        o_ts_st = arb_opp_to_pilot_opportunity(
-            _raw_pair(
-                "TipsportSK",
-                "Stake",
-                {"match_url": "https://www.tipsport.sk/kurzy/zapas/a-b/12345"},
-                {"match_url": "https://stake.com/sports/soccer/epl/match"},
-            )
+        o_ts = arb_opp_to_pilot_opportunity(
+            _raw_pair("TipsportSK", "NikeSK", {"match_url": "https://www.tipsport.sk/kurzy/zapas/a-b/12345"})
         )
-        self.assertEqual(o_ts_st.legs[0].match_url, "https://www.tipsport.sk/kurzy/zapas/a-b/12345")
-        self.assertEqual(o_ts_st.legs[1].match_url, "https://stake.com/sports/soccer/epl/match")
+        self.assertEqual(o_ts.legs[0].match_url, "https://www.tipsport.sk/kurzy/zapas/a-b/12345")
         o_ts_bad = arb_opp_to_pilot_opportunity(
-            _raw_pair(
-                "TipsportSK",
-                "Stake",
-                {"match_url": "https://evil.example/kurzy/zapas/1"},
-                {"match_url": "http://stake.com/sports/soccer/x"},
-            )
+            _raw_pair("TipsportSK", "NikeSK", {"match_url": "https://evil.example/kurzy/zapas/1"})
         )
         self.assertIsNone(o_ts_bad.legs[0].match_url)
-        self.assertIsNone(o_ts_bad.legs[1].match_url)
+        self.assertIsNone(arb_opp_to_pilot_opportunity(_raw_pair("TipsportSK", "Stake")))
 
-        # End-to-end PilotEngine registers all 7 UnixSocketBookmakerAdapters and executes Stake x MonacoBetSK (out of storno rank order) with 0 submits
+        # End-to-end PilotEngine registers all 7 UnixSocketBookmakerAdapters and executes Synottip x MonacoBetSK (Synottip has no storno, so it moves to leg 2) with 0 submits
         with _tmp_root() as tmp:
             ads = {b: warm._FakeWarmAdapter(b, clock=lambda: T0) for b in SESSION_BOOKMAKERS}
-            ads["Stake"].live_odds = Decimal("1.85")
+            ads["Synottip"].live_odds = Decimal("1.85")
             ads["MonacoBetSK"].live_odds = Decimal("2.35")
             fixture = warm.TestPilotWarmParallelAndWaterfall()
             pool, handler = fixture._make_clear_pool_and_handler(Path(tmp), ads)
@@ -3576,7 +3566,7 @@ class TestRound2ReviewRegressions(unittest.TestCase):
                     self.assertEqual(set(engine.adapters.keys()), set(SESSION_BOOKMAKERS))
                     for bm in SESSION_BOOKMAKERS:
                         self.assertIsInstance(engine.adapters[bm], UnixSocketBookmakerAdapter)
-                    opp_sm = _make_opp(book1="Stake", book2="MonacoBetSK", price1="1.85", price2="2.35")
+                    opp_sm = _make_opp(book1="Synottip", book2="MonacoBetSK", price1="1.85", price2="2.35")
                     legs_sm = tuple(
                         PilotLegInput(**{**lg.__dict__, "storno_verified": False, "storno_activated": False})
                         for lg in opp_sm.legs
@@ -3586,13 +3576,13 @@ class TestRound2ReviewRegressions(unittest.TestCase):
                     self.assertEqual(res.status, PilotAttemptStatus.DRY_RUN_COMPLETE, res.reason)
                     self.assertNotIn("submit_leg", client.ops)
                     # Verify stake alignment matches each bookmaker's own odds despite select_leg_order swap!
-                    self.assertEqual(ads["Stake"].prepare_calls[0]["expected_odds"], "1.85")
+                    self.assertEqual(ads["Synottip"].prepare_calls[0]["expected_odds"], "1.85")
                     self.assertEqual(ads["MonacoBetSK"].prepare_calls[0]["expected_odds"], "2.35")
                     self.assertGreater(
-                        ads["Stake"].prepare_calls[0]["stake_eur"],
+                        ads["Synottip"].prepare_calls[0]["stake_eur"],
                         ads["MonacoBetSK"].prepare_calls[0]["stake_eur"],
                     )
-                    self.assertFalse(pool.has_active_slot("Stake"))
+                    self.assertFalse(pool.has_active_slot("Synottip"))
                     self.assertFalse(pool.has_active_slot("MonacoBetSK"))
                 finally:
                     store.close()

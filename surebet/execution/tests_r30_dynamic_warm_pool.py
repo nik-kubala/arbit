@@ -408,6 +408,21 @@ class TestR30DynamicWarmPool(unittest.TestCase):
             finally:
                 handler.cleanup_all(reason="test_done")
 
+    def test_one_failed_launch_does_not_keep_later_books_cold(self) -> None:
+        def _on_launch(bk: str) -> None:
+            if bk == "Tipos":
+                raise RuntimeError("launch failed")
+
+        with tempfile.TemporaryDirectory() as td:
+            pool, handler, _mem, _ads, _drvs, _alive, _launch_log, _close_log = self._make_env(
+                Path(td), mem_gib=16.0, on_launch=_on_launch)
+            try:
+                browsers = pool.warm_sync(True, blocking=True, logged_in_bookmakers=list(ALL_7))["browsers"]
+                self.assertNotEqual(browsers["Tipos"]["state"], "ready")
+                self.assertEqual({browsers[bk]["state"] for bk in TIER23}, {"ready"})
+            finally:
+                handler.cleanup_all(reason="test_done")
+
     def test_omitted_logged_in_keeps_r29_three_slot_behavior(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             pool, handler, _mem_p, _ads, _drvs, _alive, launch_log, _close_log = self._make_env(Path(td), mem_gib=20.0)

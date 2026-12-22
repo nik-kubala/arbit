@@ -276,7 +276,7 @@ class SessionTests(unittest.TestCase):
                     with patch("sys.stderr"):
                         for _ in range(5):
                             keeper.run_cycle(bookmakers=(book,))
-                            self.now += 60
+                            self.now += 300  # The pause after a busy host
                     sess = self.store.get_session(book)
                     self.assertEqual((len(runs), sess.manual_vnc_required), (1, True) if once else (5, False))
                     self.assertEqual(sess.auto_relogin_attempted_at is not None, once)

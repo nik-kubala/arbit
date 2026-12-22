@@ -585,6 +585,7 @@ class TestTelegramParityDryRunAndLiveIsolation(unittest.TestCase):
                 self.assertEqual(meta["live_would_skip_reasons"], list(res.live_would_skip_reasons))
                 summary = json.loads((Path(res.audit_dir) / "attempt.json").read_text(encoding="utf-8"))
                 self.assertEqual(summary["live_would_skip_reasons"], list(res.live_would_skip_reasons))
+                engine.journal.close()
                 store.close()
 
         # 4: whole-euro non-positive <= 15 EUR but implied ROI > 0 (both w_cents < 0 and w_cents == 0 at ~2.23%)
@@ -641,6 +642,7 @@ class TestTelegramParityDryRunAndLiveIsolation(unittest.TestCase):
             barrier_steps = [s for s in timeline if s.get("action") == "pre_submit_barrier" and s.get("outcome") == "passed"]
             self.assertEqual(len(barrier_steps), 1)
             self.assertTrue(barrier_steps[0]["meta"].get("dry_run_rehearsal_barrier"))
+            engine.journal.close()
             store.close()
 
         # 5: ah_+5.0~ah_+4.5 +2.60% cross-line middle hedge (raw settlement unverified/unknown)
@@ -667,6 +669,7 @@ class TestTelegramParityDryRunAndLiveIsolation(unittest.TestCase):
             row = store.get_attempt(res.attempt_id)
             assert row is not None
             self.assertEqual(json.loads(row["meta_json"])["live_would_skip_reasons"], list(res.live_would_skip_reasons))
+            engine.journal.close()
             store.close()
 
     def test_rehearsal_barrier_aborts_when_live_implied_roi_turns_non_positive(self) -> None:
@@ -679,6 +682,7 @@ class TestTelegramParityDryRunAndLiveIsolation(unittest.TestCase):
             self.assertTrue(res.allowed)
             self.assertEqual(res.status, PilotAttemptStatus.ABORTED)
             self.assertIn("no_profitable_whole_euro_allocation", res.live_would_skip_reasons)
+            engine.journal.close()
             store.close()
 
     def test_first_leg_price_drop_erases_profit_at_barrier(self) -> None:
@@ -692,6 +696,7 @@ class TestTelegramParityDryRunAndLiveIsolation(unittest.TestCase):
                 self.assertEqual(res.status, PilotAttemptStatus.ABORTED)
                 self.assertEqual(res.reason, "leg1_live_odds_shift_non_positive")
             finally:
+                engine.journal.close()
                 store.close()
 
     def test_live_mode_fails_closed_with_identical_blocks(self) -> None:
@@ -744,6 +749,7 @@ class TestTelegramParityDryRunAndLiveIsolation(unittest.TestCase):
                 self.assertEqual(res.live_would_skip_reasons, ())
                 self.assertEqual(len(f_ad.submit_calls), 0)
                 self.assertEqual(len(n_ad.submit_calls), 0)
+                engine.journal.close()
                 store.close()
 
     def test_hard_blocks_stay_blocked_even_with_telegram_parity(self) -> None:
@@ -927,6 +933,7 @@ class TestDispatcherCooldownAndSkipRetention(unittest.TestCase):
                 self.assertEqual(na.prepare_calls[0].match_name, "Piacenza – Tinet Prata Di Pordenone")
                 self.assertIn("identity_team_mismatch", res.live_would_skip_reasons)
             finally:
+                engine.journal.close()
                 store.close()
 
 

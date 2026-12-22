@@ -368,7 +368,7 @@ export function formatAutoReloginReasonSk(reason) {
   if (typeof reason !== "string") return null;
   const trimmed = reason.trim();
   if (!trimmed) return null;
-  const key = trimmed.toLowerCase();
+  const key = trimmed.toLowerCase().replace(/^relogin_not_submitted:/, "");
   return AUTO_RELOGIN_REASON_LABELS_SK[key] || trimmed;
 }
 
@@ -3570,8 +3570,8 @@ export function createPilotController({
             "data-warm-pool-tone": warmPoolDisp.tone,
             "data-warm-scope": "pair-only",
             title: hasExtraWarmBooks
-              ? `${warmPoolDisp.tooltip} · Live len FortunaSK × NikeSK · DRY-RUN: všetkých 21 dvojíc.`
-              : `${warmPoolDisp.tooltip} · Warm a live len FortunaSK × NikeSK · DRY-RUN: všetkých 21 dvojíc.`,
+              ? `${warmPoolDisp.tooltip} · Live len FortunaSK × NikeSK · DRY-RUN: všetkých 15 dvojíc 6 SK stávkoviek.`
+              : `${warmPoolDisp.tooltip} · Warm a live len FortunaSK × NikeSK · DRY-RUN: všetkých 15 dvojíc 6 SK stávkoviek.`,
           },
             h("span", { class: `dot ${warmPoolDotCls}`.trim(), "aria-hidden": "true" }),
             h("span", `${warmPoolDisp.labelPrefix} `),
@@ -3711,7 +3711,7 @@ export function createPilotController({
       h("div", { class: "p-pl-head" },
         h("div", { class: "p-pl-title-wrap" },
           h("h3", { class: "p-pl-title" }, "Automat (Fortuna × Niké)"),
-          h("p", { class: "p-pl-sub" }, "Sedem prihlásených relácií cez VNC (keep-alive s rozostupom) · všetkých 21 DRY-RUN dvojíc · warm/auto-relogin/live len FortunaSK × NikeSK · forenzný audit klikov")),
+          h("p", { class: "p-pl-sub" }, "Sedem prihlásených relácií cez VNC (keep-alive s rozostupom) · DRY-RUN všetkých 15 dvojíc 6 SK stávkoviek · live len FortunaSK × NikeSK · forenzný audit klikov")),
         h("div", { class: "p-pl-head-controls" },
           h("span", {
             class: "p-pl-mode-badge",

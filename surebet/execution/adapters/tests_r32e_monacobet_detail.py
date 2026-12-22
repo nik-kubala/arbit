@@ -206,6 +206,22 @@ class TestR32eTopFrameLogoutAndFailClosed(unittest.TestCase):
         self.assertNotIn("user@example.com", snap)
         self.assertFalse(audit.steps[0]["meta"]["balance_present"])
 
+    def test_login_link_rendered_after_the_first_look_still_means_logged_out(self) -> None:
+        for appears in (True, False):
+            with self.subTest(appears=appears):
+                _, top, oopif, ad = self._make_harness()
+
+                def wait(_ms):
+                    if appears:
+                        top.elements[_MONACOBET_LOGIN_TOGGLE] = [_FakeEl("Prihlásiť sa")]
+
+                top.wait_ms = oopif.wait_ms = wait
+                with patch("surebet.execution.adapters.monacobet.ActiveCdpPageDriver", return_value=oopif):
+                    res = ad.check_session_health(record_audit=False)
+                self.assertEqual((res.status, res.detail), (
+                    (SessionHealthStatus.LOGGED_OUT, "monacobet_guest_detected") if appears
+                    else (SessionHealthStatus.NEEDS_ATTENTION, "logged_in_indicator_missing")))
+
     def test_conflicting_guest_and_account_fails_closed(self) -> None:
         _, _, oopif, ad = self._make_harness(guest=True, account=True, with_oopif=True)
         with patch("surebet.execution.adapters.monacobet.ActiveCdpPageDriver", return_value=oopif):
@@ -719,7 +735,7 @@ class TestR32eMatchCodeDetailAndMultiMarket(unittest.TestCase):
             self.assertIn("ticket-wrapper", compact)
             self.assertNotIn(None, calls)
 
-        # Safety guards: submit/cancel forbidden, clear_betslip_if_non_empty=False, allow_balance_below_stake=False
+        # Safety guards: submit/cancel forbidden, allow_balance_below_stake=False
         with self.assertRaises(LiveExecutionForbiddenError):
             ad_b.submit_leg(object(), dry_run=True)
         with self.assertRaises(LiveExecutionForbiddenError):

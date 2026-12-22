@@ -759,7 +759,6 @@ class TestMinimalPrepScreenshotsAndTightWaits(unittest.TestCase):
                 min_acceptable_odds=Decimal("1.90"),
                 market_id="m1",
                 selection_id="s1",
-                clear_betslip_if_non_empty=True,
             )
         self.assertFalse(res.ready)
         self.assertEqual(res.status, base_mod.AdapterPrepareStatus.SELECTION_NOT_FOUND)

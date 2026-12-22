@@ -3655,7 +3655,6 @@ class BaseBrowserExecutionAdapter:
         market_id: Optional[str] = None,
         event_name: Optional[str] = None,
         expected_odds: Optional[Decimal | str | int] = None,
-        clear_betslip_if_non_empty: bool = False,
         allow_balance_below_stake: bool = False,
         audit: Any = None,
         leg: Optional[str] = None,
@@ -3887,108 +3886,28 @@ class BaseBrowserExecutionAdapter:
         # 3. Verify clean empty betslip BEFORE clicking selection.
         select_t0 = time.monotonic()
         is_empty, empty_reason = self._is_betslip_clean_empty()
+        if not is_empty and not self._betslip_leg_elements():
+            is_empty, empty_reason = self._wait_for_empty()  # The empty state can still be rendering.
         if not is_empty:
-            if not clear_betslip_if_non_empty:
-                seq = self._record_audit(
-                    audit=eff_audit,
-                    leg=leg,
-                    state="PREPARE",
-                    action="error",
-                    expected_odds=target_ref_odds,
-                    stake_eur=valid_stake,
-                    outcome="betslip_not_empty",
-                    error=empty_reason,
-                    after_screenshot=self._safe_screenshot(),
-                    dom_snapshot=self._capture_dom_html(self._selectors.betslip_wrapper),
-                )
-                return _fail(
-                    AdapterPrepareStatus.BETSLIP_NOT_EMPTY,
-                    empty_reason,
-                    health=health,
-                    audit_seq=seq,
-                )
-            clr_sel, clr_els = self._query_visible(self._selectors.betslip_clear_button)
-            if len(clr_els) != 1 or _is_unsafe_control(clr_els[0]):
-                seq = self._record_audit(
-                    audit=eff_audit,
-                    leg=leg,
-                    state="PREPARE",
-                    action="error",
-                    selector=clr_sel,
-                    outcome="betslip_clear_unavailable",
-                    error_code=AnomalyCode.DOM_SELECTOR_MISSING.value,
-                    error=f"clear_button_count={len(clr_els)}",
-                    after_screenshot=self._safe_screenshot(),
-                )
-                return _fail(
-                    AdapterPrepareStatus.BETSLIP_NOT_EMPTY,
-                    f"betslip_not_empty_and_clear_unavailable:{empty_reason}",
-                    anomaly=AnomalyCode.DOM_SELECTOR_MISSING,
-                    health=health,
-                    audit_seq=seq,
-                )
-            clr_xy, clr_err = self._prepare_click_target(clr_els[0])
-            if clr_err is not None or clr_xy is None:
-                seq = self._record_audit(
-                    audit=eff_audit,
-                    leg=leg,
-                    state="PREPARE",
-                    action="clear_betslip",
-                    selector=clr_sel,
-                    expected_odds=target_ref_odds,
-                    stake_eur=valid_stake,
-                    outcome="hit_target_blocked" if (clr_err or "").startswith("hit_target_blocked") else "betslip_clear_unclickable",
-                    error_code=AnomalyCode.DOM_SELECTOR_MISSING.value,
-                    error=clr_err,
-                    after_screenshot=self._safe_screenshot(),
-                    meta=self._occlusion_meta(selector=clr_sel),
-                )
-                return _fail(
-                    AdapterPrepareStatus.BETSLIP_NOT_EMPTY,
-                    f"betslip_clear_unclickable:{clr_err}",
-                    anomaly=AnomalyCode.DOM_SELECTOR_MISSING,
-                    health=health,
-                    audit_seq=seq,
-                )
-            try:
-                clr_els[0].click()
-            except BrowserDriverError as exc:
-                outcome, meta, reason = self._input_failure(exc, selector=clr_sel)
-                seq = self._record_audit(
-                    audit=eff_audit,
-                    leg=leg,
-                    state="PREPARE",
-                    action="clear_betslip",
-                    selector=clr_sel,
-                    expected_odds=target_ref_odds,
-                    stake_eur=valid_stake,
-                    outcome=outcome,
-                    error_code=AnomalyCode.DOM_SELECTOR_MISSING.value,
-                    error=sanitize_text(str(exc)),
-                    after_screenshot=self._safe_screenshot(),
-                    meta=meta,
-                )
-                return _fail(
-                    AdapterPrepareStatus.BETSLIP_NOT_EMPTY,
-                    f"betslip_clear_click_failed:{reason}",
-                    anomaly=AnomalyCode.DOM_SELECTOR_MISSING,
-                    health=health,
-                    audit_seq=seq,
-                )
-            clear_deadline = time.monotonic() + 0.200
-            waited_clear_ms = 0
-            is_empty_after, empty_reason_after = self._is_betslip_clean_empty()
-            while not is_empty_after and time.monotonic() < clear_deadline and waited_clear_ms < 200:
-                step_ms = min(30, 200 - waited_clear_ms)
-                self._driver.wait_ms(step_ms)
-                waited_clear_ms += step_ms
-                is_empty_after, empty_reason_after = self._is_betslip_clean_empty()
-            if not is_empty_after:
-                return _fail(
-                    AdapterPrepareStatus.BETSLIP_NOT_EMPTY,
-                    f"betslip_still_not_empty_after_clear:{empty_reason_after}",
-                    health=health,
-                )
+            # An unknown leg is never ours to remove. The caller clears its own leg by proof first.
+            seq = self._record_audit(
+                audit=eff_audit,
+                leg=leg,
+                state="PREPARE",
+                action="error",
+                expected_odds=target_ref_odds,
+                stake_eur=valid_stake,
+                outcome="betslip_not_empty",
+                error=empty_reason,
+                after_screenshot=self._safe_screenshot(),
+                dom_snapshot=self._capture_dom_html(self._selectors.betslip_wrapper),
+            )
+            return _fail(
+                AdapterPrepareStatus.BETSLIP_NOT_EMPTY,
+                empty_reason,
+                health=health,
+                audit_seq=seq,
+            )
 
         # 4. Locate exact target selection (fail closed if missing, ambiguous, suspended, or odds dropped).
         sel_css, candidates = self._find_selection_candidates(
@@ -4878,12 +4797,16 @@ class BaseBrowserExecutionAdapter:
         return self._is_betslip_clean_empty()
 
     def _wait_for_empty(self) -> tuple[bool, str]:
-        ok, reason = self._confirmed_empty()
-        for _ in range(25):
+        ok, reason = False, "clear_driver_error"
+        for step in range(26):
+            if step:
+                self._driver.wait_ms(30)
+            try:
+                ok, reason = self._confirmed_empty()
+            except BrowserDriverError:
+                continue  # The removed row can vanish mid-read. Read again, never click again.
             if ok:
                 break
-            self._driver.wait_ms(30)
-            ok, reason = self._confirmed_empty()
         return ok, reason
 
     def clear_prepared_leg(self, prepared, *, audit=None) -> bool:

@@ -391,10 +391,9 @@ console.log(JSON.stringify({{
             lambda self, m_url, *a, **kw: captured.update(kw) or "ok",
         ):
             self.assertEqual(
-                ad.prepare_leg(url, "Zápas", "1", 5, "2.00", fixture="4015890", clear_betslip_if_non_empty=True),
+                ad.prepare_leg(url, "Zápas", "1", 5, "2.00", fixture="4015890"),
                 "ok",
             )
-        self.assertFalse(captured["clear_betslip_if_non_empty"])
         self.assertFalse(captured["allow_balance_below_stake"])
         with self.assertRaises(LiveExecutionForbiddenError):
             ad.prepare_leg(url, "Zápas", "1", 5, "2.00", fixture="4015890")
@@ -415,12 +414,10 @@ console.log(JSON.stringify({{
                     5,
                     "2.00",
                     fixture="4015890",
-                    clear_betslip_if_non_empty=True,
                     allow_balance_below_stake=True,
                 ),
                 "ok",
             )
-        self.assertFalse(captured_true["clear_betslip_if_non_empty"])
         self.assertTrue(captured_true["allow_balance_below_stake"])
 
         leg_default = {}
@@ -432,10 +429,9 @@ console.log(JSON.stringify({{
             lambda self, *a, **kw: leg_default.update(kw) or "ok",
         ):
             self.assertEqual(
-                leg_ad.prepare_leg(url, "Zápas", "1", 5, "2.00", clear_betslip_if_non_empty=True),
+                leg_ad.prepare_leg(url, "Zápas", "1", 5, "2.00"),
                 "ok",
             )
-        self.assertFalse(leg_default["clear_betslip_if_non_empty"])
         self.assertFalse(leg_default["allow_balance_below_stake"])
         with patch.object(
             SynottipAdapter.__mro__[1],
@@ -449,12 +445,10 @@ console.log(JSON.stringify({{
                     "1",
                     5,
                     "2.00",
-                    clear_betslip_if_non_empty=True,
                     allow_balance_below_stake=True,
                 ),
                 "ok",
             )
-        self.assertFalse(leg_true["clear_betslip_if_non_empty"])
         self.assertTrue(leg_true["allow_balance_below_stake"])
 
     def test_guest_reason_stale_target_reset_and_atomic_blur_and_duplicate_payout(self) -> None:
@@ -520,7 +514,6 @@ class TestTipsportDryRunAdapter(unittest.TestCase):
             selection_id="789",
             market_id="456",
             event_name="Alpha - Beta",
-            clear_betslip_if_non_empty=True,
         )
         self.assertFalse(res.ready)
         self.assertEqual(res.status, AdapterPrepareStatus.SESSION_UNHEALTHY)
@@ -535,10 +528,9 @@ class TestTipsportDryRunAdapter(unittest.TestCase):
             lambda self, m_url, *a, **kw: captured_default.update(kw) or "ok",
         ):
             self.assertEqual(
-                ad_def.prepare_leg(self.URL, "Výsledok", "Alpha", 5, "2.00", fixture="123", clear_betslip_if_non_empty=True),
+                ad_def.prepare_leg(self.URL, "Výsledok", "Alpha", 5, "2.00", fixture="123"),
                 "ok",
             )
-        self.assertFalse(captured_default["clear_betslip_if_non_empty"])
         self.assertFalse(captured_default["allow_balance_below_stake"])
 
         captured_true = {}
@@ -556,12 +548,10 @@ class TestTipsportDryRunAdapter(unittest.TestCase):
                     5,
                     "2.00",
                     fixture="123",
-                    clear_betslip_if_non_empty=True,
                     allow_balance_below_stake=True,
                 ),
                 "ok",
             )
-        self.assertFalse(captured_true["clear_betslip_if_non_empty"])
         self.assertTrue(captured_true["allow_balance_below_stake"])
 
     def test_selection_identity_overlay_refusal_and_leg_verification(self) -> None:
@@ -808,10 +798,9 @@ class TestStakeDryRunAdapter(unittest.TestCase):
             lambda self, m_url, *a, **kw: captured.update(kw) or "ok",
         ):
             self.assertEqual(
-                ad_fresh.prepare_leg(self.URL, "1x2", "Liverpool", 5, "1.90", fixture="fx-1", clear_betslip_if_non_empty=True),
+                ad_fresh.prepare_leg(self.URL, "1x2", "Liverpool", 5, "1.90", fixture="fx-1"),
                 "ok",
             )
-        self.assertFalse(captured["clear_betslip_if_non_empty"])
         self.assertFalse(captured["allow_balance_below_stake"])
         captured_true = {}
         ad_true = StakeDryRunAdapter(drv)
@@ -828,12 +817,10 @@ class TestStakeDryRunAdapter(unittest.TestCase):
                     5,
                     "1.90",
                     fixture="fx-1",
-                    clear_betslip_if_non_empty=True,
                     allow_balance_below_stake=True,
                 ),
                 "ok",
             )
-        self.assertFalse(captured_true["clear_betslip_if_non_empty"])
         self.assertTrue(captured_true["allow_balance_below_stake"])
         _, cands = ad._find_selection_candidates(
             market="1x2", selection="Liverpool", market_id="m-1", selection_id="s-1", event_name="Liverpool - Tottenham"
@@ -982,10 +969,9 @@ class TestMonacoBetDryRunAdapter(unittest.TestCase):
             lambda self, m_url, *a, **kw: captured.update(kw) or "ok",
         ):
             self.assertEqual(
-                ad2.prepare_leg(self.PORTAL, "1x2", "Kiel", 5, "1.40", fixture="m-1", clear_betslip_if_non_empty=True),
+                ad2.prepare_leg(self.PORTAL, "1x2", "Kiel", 5, "1.40", fixture="m-1"),
                 "ok",
             )
-        self.assertFalse(captured["clear_betslip_if_non_empty"])
         self.assertFalse(captured["allow_balance_below_stake"])
         captured_true = {}
         ad3 = MonacoBetDryRunAdapter(top)
@@ -1002,12 +988,10 @@ class TestMonacoBetDryRunAdapter(unittest.TestCase):
                     5,
                     "1.40",
                     fixture="m-1",
-                    clear_betslip_if_non_empty=True,
                     allow_balance_below_stake=True,
                 ),
                 "ok",
             )
-        self.assertFalse(captured_true["clear_betslip_if_non_empty"])
         self.assertTrue(captured_true["allow_balance_below_stake"])
 
     def test_r27b_dualsoft_1x2_match_betslip_payout_clear_and_unsafe_submit(self) -> None:

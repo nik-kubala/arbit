@@ -806,7 +806,6 @@ class UnixSocketBookmakerAdapter:
             "market_id": request.market_id or None,
             "event_name": request.match_name or None,
             "fixture": request.fixture,
-            "clear_betslip_if_non_empty": bool(request.clear_betslip_if_non_empty),
             "leg": request.leg_role.value,
         }
 

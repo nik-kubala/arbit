@@ -18,6 +18,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
 from fractions import Fraction
+from itertools import combinations
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Protocol, runtime_checkable
@@ -100,12 +101,10 @@ LIVE_CAPABILITIES = MappingProxyType({
 })
 
 # Canonical session books (ordered): manual login/check/logout/headless sessions.
-# LIVE submit, warm browsers, automation, relogin stay strictly PILOT_BOOKMAKERS;
-# DRY-RUN allows all 21 unordered pairs from SESSION_BOOKMAKERS.
+# LIVE submit stays strictly PILOT_BOOKMAKERS. DRY-RUN allows all 15 pairs of the six Slovak books, never Stake.
+# Order is leg order: Synottip has no online storno, so it is always the second leg.
 PILOT_DRY_PAIRS: tuple[tuple[str, str], ...] = tuple(
-    (SESSION_BOOKMAKERS[i], SESSION_BOOKMAKERS[j])
-    for i in range(len(SESSION_BOOKMAKERS))
-    for j in range(i + 1, len(SESSION_BOOKMAKERS))
+    combinations(("FortunaSK", "NikeSK", "Tipos", "TipsportSK", "MonacoBetSK", "Synottip"), 2)
 )
 
 
@@ -961,7 +960,6 @@ class PilotPrepareRequest:
     selection_id: str = ""
     currency: str = "EUR"
     event_start_at: float | None = None
-    clear_betslip_if_non_empty: bool = False
     metadata: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_META)
 
     def __post_init__(self) -> None:
@@ -981,8 +979,6 @@ class PilotPrepareRequest:
             object.__setattr__(self, "event_start_at", require_finite_ts(self.event_start_at, "event_start_at"))
         if self.currency != "EUR":
             raise ValueError(f"Only EUR currency supported, got {self.currency!r}")
-        if not isinstance(self.clear_betslip_if_non_empty, bool):
-            raise TypeError("clear_betslip_if_non_empty must be a bool")
         object.__setattr__(self, "metadata", _freeze_meta(self.metadata))
 
     @property
@@ -1972,7 +1968,6 @@ class KwargPilotAdapterWrapper:
                 "event_name": request.match_name or None,
                 "fixture": request.fixture or None,
                 "outcome": request.outcome or None,
-                "clear_betslip_if_non_empty": request.clear_betslip_if_non_empty,
                 "audit": audit,
                 "leg": request.leg_role.value,
             },

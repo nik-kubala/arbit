@@ -1205,18 +1205,6 @@ class TestPrepareAndSubmitLeg(unittest.TestCase):
         self.assertEqual(res_stale.status, AdapterPrepareStatus.BETSLIP_NOT_EMPTY)
         self.assertEqual(state_stale["selection_clicks"], 0)
 
-        # Opt-in safe clear succeeds
-        res_cleared = FortunaSKAdapter(drv_stale, poll_interval_s=0.01).prepare_leg(
-            "https://www.ifortuna.sk/match/1",
-            "Zápas",
-            "Slovan",
-            5,
-            Decimal("2.00"),
-            selection_id="ufo:opt:m1-k1-1",
-            clear_betslip_if_non_empty=True,
-        )
-        self.assertTrue(res_cleared.ready)
-
         # Odds drop before click
         drv_drop, state_drop = _build_fortuna_match_driver(odds="1.85")
         res_drop = FortunaSKAdapter(drv_drop, poll_interval_s=0.01).prepare_leg(

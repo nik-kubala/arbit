@@ -93,7 +93,7 @@ class TiposTest(unittest.TestCase):
         for flag in ('otb_enabled', 'foreign_slip'):
             self.server.configure(**{flag: True})
             adapter = self._cdp_adapter()
-            leg = adapter.prepare_leg(**self.args, fixture='555', clear_betslip_if_non_empty=True)
+            leg = adapter.prepare_leg(**self.args, fixture='555')
             self.assertFalse(leg.ready)
             self.assertFalse(adapter.clear_prepared_leg(leg))
             self.assertEqual(self.page.evaluate('window.__clicks'), [])
@@ -165,7 +165,7 @@ class TiposTest(unittest.TestCase):
                             ('disabled', True), ('logged_in', False)]:
             with self.subTest(flag=flag):
                 self.server.configure(**{flag: value})
-                self.assertFalse(self.adapter.prepare_leg(**self.args, clear_betslip_if_non_empty=True).ready)
+                self.assertFalse(self.adapter.prepare_leg(**self.args).ready)
                 self.assertEqual(self.page.evaluate('window.__clicks'), [])
                 self.server.configure(**{flag: not value})
         for key in ('market_id', 'selection_id', 'event_name', 'selection', 'market'):

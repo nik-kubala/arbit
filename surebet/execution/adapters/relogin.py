@@ -987,6 +987,10 @@ def run_session_keepalive(
     }
 
 
+# Every one of these is returned before the mouse button goes down.
+_UNPRESSED_TARGET_REFUSALS = frozenset({"unverified_login_target", "blocked_login_target", "login_target_changed"})
+
+
 def _guarded_click(driver: Any, bookmaker: str, origin: str, *, submit: bool) -> str | None:
     """Refuse before press on any ambiguity. A dispatch error is never retryable."""
     spec = _LOGIN_FORM_SPECS[bookmaker]
@@ -1157,14 +1161,29 @@ def run_autofill_relogin(
     origin = _session_origin(bookmaker, getattr(driver, "url", "") or url)
     if not origin:
         return _fail_closed("unexpected_origin", attempted=False)
+    form_wait = max(0.5, float(autofill_wait_sec))
     if not _any_visible(driver, 'input[type="password"]', max_nodes=8):
-        refusal = _guarded_click(driver, bookmaker, origin, submit=False)
+        reveal_deadline = time.monotonic() + form_wait
+        while True:
+            refusal = _guarded_click(driver, bookmaker, origin, submit=False)
+            if refusal not in _UNPRESSED_TARGET_REFUSALS or time.monotonic() >= reveal_deadline:
+                break
+            # Nothing was pressed: the login button may still be rendering.
+            driver.wait_ms(250)
+            gate_kind, _ = detect_blocking_gate(driver)
+            if gate_kind is not None:
+                return _fail_closed(gate_kind, attempted=True)
+            if _origin(driver.url) != origin:
+                return _fail_closed("unexpected_origin", attempted=True)
+        if refusal in _UNPRESSED_TARGET_REFUSALS:
+            return _fail_closed(f"relogin_not_submitted:{refusal}", attempted=False)
         if refusal:
             return _fail_closed(refusal, attempted=True)
         driver.wait_ms(350)
 
-    # 3. Poll briefly for Chromium Password Manager autofill using ONLY boolean DOM checks.
-    autofill_deadline = time.monotonic() + max(0.5, float(autofill_wait_sec))
+    # 3. Poll briefly for the form, then for Chromium Password Manager autofill, using ONLY boolean DOM checks.
+    autofill_deadline = time.monotonic() + form_wait
+    form_seen = False
     while True:
         gate_kind, _ = detect_blocking_gate(driver)
         if gate_kind is not None:
@@ -1175,7 +1194,10 @@ def run_autofill_relogin(
             af = check_autofill_booleans(driver, bookmaker)
         except ValueError:
             return _fail_closed("invalid_runtime", attempted=True)
-        if not af.has_form or af.ready_to_submit or time.monotonic() >= autofill_deadline:
+        if af.has_form and not form_seen:
+            form_seen = True
+            autofill_deadline = time.monotonic() + form_wait  # A late form still gets its full autofill time.
+        if (form_seen and not af.has_form) or af.ready_to_submit or time.monotonic() >= autofill_deadline:
             break
         driver.wait_ms(250)
 
@@ -1185,7 +1207,7 @@ def run_autofill_relogin(
         return _fail_closed(gate_kind, attempted=True)
 
     if not af.has_form:
-        return _fail_closed("login_form_not_found", attempted=True)
+        return _fail_closed("relogin_not_submitted:login_form_not_found", attempted=False)
     if not af.ready_to_submit:
         return _fail_closed("autofill_empty", attempted=True)
 
