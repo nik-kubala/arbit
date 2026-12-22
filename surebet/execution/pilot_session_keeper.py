@@ -89,6 +89,8 @@ _INCONCLUSIVE_REASONS: frozenset[str] = frozenset(
 )
 _NOT_SUBMITTED_PREFIX = "relogin_not_submitted:"
 MAX_INCONCLUSIVE_CHECKS: int = 3
+SITE_DOWN_RETRY_SEC: float = 300.0
+MAX_SITE_DOWN_RETRIES: int = 12  # One hour, then the outage is reported instead of retried.
 MAX_PARKED_CHECKS: int = 6  # About two hours of 20 min cooldowns, then only the operator can wake it.
 _STARTUP_RECONCILE_ALLOWED_REASONS: frozenset[str] = frozenset(
     {
@@ -179,6 +181,7 @@ class PilotSessionKeeper:
         self._alerted_episodes: set[str] = set()
         self._startup_reconciled_non_live: set[str] = set()
         self._parked_checks: dict[str, int] = {}
+        self._site_down: dict[str, tuple[int, float]] = {}  # Logged-out book: (failures so far, next try at).
         self._inconclusive: dict[str, tuple[int, float]] = {}  # bookmaker -> (checks so far, next check at)
 
     @property
@@ -417,6 +420,7 @@ class PilotSessionKeeper:
                     "warm_slot_warming",
                     "busy",
                     *_FORK_BUSY_CODES,
+                    *_TRANSIENT_GATE_KINDS,
                 )
                 else "deferred_cpu_psi"
             )
@@ -545,7 +549,7 @@ class PilotSessionKeeper:
         )
 
     def _is_due_for_periodic(self, sess: SessionHealthResult, interval_sec: int, now: float) -> bool:
-        if sess.login_active:
+        if sess.login_active or now < self._site_down.get(sess.bookmaker, (0, 0.0))[1]:
             return False
         if self._needs_startup_reconcile(sess):
             return True
@@ -569,6 +573,15 @@ class PilotSessionKeeper:
         # Leave one third for staggering, cold startup and host-pressure deferrals.
         last_touch = sess.checked_at if sess.checked_at is not None else max(candidates)
         return now - last_touch >= min(interval_sec, self._store.max_session_age_sec * 2 / 3)
+
+    def _site_down_too_long(self, bookmaker: str, now: float) -> bool:
+        failures = self._site_down.get(bookmaker, (0, 0.0))[0] + 1
+        if failures > MAX_SITE_DOWN_RETRIES:
+            # Keep the count until a real login: later checks of the parked session get no new hour.
+            self._site_down[bookmaker] = (MAX_SITE_DOWN_RETRIES, now)
+            return True
+        self._site_down[bookmaker] = (failures, now + SITE_DOWN_RETRY_SEC)
+        return False
 
     def _can_attempt_relogin(self, cfg_relogin_enabled: bool, sess: SessionHealthResult, now: float) -> tuple[bool, str]:
         if not cfg_relogin_enabled:
@@ -643,8 +656,13 @@ class PilotSessionKeeper:
             )
 
         is_def, def_st, def_reason = self._is_deferred(rel)
-        if (is_def and not rel.get("relogin_attempted") and not rel.get("needs_attention")
-                and not rel.get("manual_vnc_required") and rel.get("gate_kind") in (None, "", "none")):
+        clean_defer = (is_def and not rel.get("relogin_attempted") and not rel.get("submit_clicks")
+                       and not rel.get("needs_attention") and not rel.get("manual_vnc_required")
+                       and rel.get("gate_kind") in (None, "", "none"))
+        if clean_defer and def_reason in _TRANSIENT_GATE_KINDS and self._site_down_too_long(bookmaker, now):
+            clean_defer = False
+            rel = {"auto_relogin_reason": f"{_NOT_SUBMITTED_PREFIX}{def_reason}", "relogin_attempted": False}
+        if clean_defer:
             self._store.record_keepalive_defer(bookmaker, status=def_st, reason=def_reason, now_ts=now)
             return (
                 {
@@ -840,6 +858,10 @@ class PilotSessionKeeper:
         warm = raw.get("via_warm_pool") is True
         via = "exec" if warm else "session"
         is_def, def_st, def_reason = self._is_deferred(raw)
+        if (is_def and sess.detail == "guest_relogin_deferred" and def_reason in _TRANSIENT_GATE_KINDS
+                and self._site_down_too_long(bookmaker, now)):
+            is_def = False
+            raw = {"attention_reason": f"{_NOT_SUBMITTED_PREFIX}{def_reason}", "status": "needs_attention"}
         if is_def:
             if (
                 bookmaker not in PILOT_BOOKMAKERS_SET
@@ -905,6 +927,7 @@ class PilotSessionKeeper:
             self._parked_checks[bookmaker] = self._parked_checks.get(bookmaker, 0) + 1
         elif logged_in:
             self._parked_checks.pop(bookmaker, None)
+            self._site_down.pop(bookmaker, None)
         token = _strip_gate_prefix((gate if gate_blocked else None) or raw.get("attention_reason") or raw.get("reason"))
         if needs_att and sess.logged_in and not cfg.live_enabled and token in _INCONCLUSIVE_REASONS:
             checks = self._inconclusive.get(bookmaker, (0, 0.0))[0] + 1
@@ -1087,6 +1110,7 @@ class PilotSessionKeeper:
                 _sess_upd, halted = self._store.update_session_state(
                     bookmaker,
                     {"status": "logged_out", "logged_in": False, "last_checked_at": now,
+                     "manual_vnc_required": False, "needs_attention": False, "attention_reason": None,
                      "keepalive_status": outcome["outcome"], "keepalive_reason": outcome["detail"],
                      "detail": "guest_relogin_deferred"},
                     now_ts=now,
@@ -1229,6 +1253,7 @@ class PilotSessionKeeper:
                             (s := self._store.get_session(bm)).logged_in
                             or self._needs_startup_reconcile(s)
                             or self._is_unresolved(s)
+                            or s.detail == "guest_relogin_deferred"
                         )
                     )
             for bm in targets:

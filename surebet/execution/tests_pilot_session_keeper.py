@@ -288,9 +288,10 @@ class TestPilotSessionKeeperAllSeven(unittest.TestCase):
             self.assertTrue(keeper._is_due_for_periodic(nike_deferred, 1200, NOW))
 
             res = keeper.run_cycle(now_ts=NOW, force=False)
-            self.assertEqual(tuple(res.keys()), ("FortunaSK", "NikeSK", "Tipos"))
+            # R34c: the cycle really visits the deferred guest instead of only calling it due.
+            self.assertEqual(set(res), {"FortunaSK", "NikeSK", "Tipos", "Synottip"})
             self.assertEqual(exec_client.warm_checks, ["FortunaSK", "NikeSK", "Tipos"])
-            self.assertEqual(bridge.calls, [])
+            self.assertEqual(bridge.calls, [("check", "Synottip")])
 
     def test_explicit_bookmakers_allow_all_7_while_preexec_relogin_stays_pilot_only(self) -> None:
         bridge = _FakeSessionBridge()

@@ -4,6 +4,7 @@ from unittest.mock import patch
 
 from . import tests_r34a2_monacobet as shell
 from ..pilot_outcome import classify_attempt
+from . import relogin
 from .base import AdapterPrepareStatus, _LegMark
 from .driver import ElementClickInterceptedError
 from .fortuna import FortunaSKAdapter, _dismiss_context
@@ -82,6 +83,41 @@ class SlipTests(OfflineCase):
                 self.assertTrue(fresh.clear_owned_leg(marks[-1]))
                 self.assertTrue(fresh._confirmed_empty()[0])
                 self.assertEqual(self.page.evaluate("submits"), 0)
+
+
+class LoginTriggerTests(OfflineCase):
+    def test_hidden_password_does_not_block_the_login_button(self):
+        # MonacoBet keeps its closed login form laid out with visibility:hidden, so its rects are never empty.
+        for style, ready in (("visibility:hidden", True), ("display:none", True), ("", False)):
+            with self.subTest(style=style):
+                self.docs[URL] = ("<a data-test-role='menu__toggle menu__toggle--login' style='display:block;width:90px;height:30px'>Prihlásiť</a>"
+                                  f"<form method=post style='{style}'><input type=password></form>")
+                self.page.goto(URL)
+                cfg = {"origin": self.page.evaluate("location.origin"), "forbidden": [], "spec": relogin._LOGIN_FORM_SPECS["MonacoBetSK"],
+                       "trigger": ",".join(relogin._LOGIN_FORM_SPECS["MonacoBetSK"]["triggers"])}
+                self.assertIs(self.page.evaluate(f"cfg => typeof ({relogin._GUARDED_TARGET_JS})(cfg) === 'function'", cfg), ready)
+
+
+    def test_submit_still_needs_one_visible_filled_same_origin_form(self):
+        spec = relogin._LOGIN_FORM_SPECS["MonacoBetSK"]
+        user = "<input type=text name=u autocomplete=username data-test-role='login__user-name' value=a>"
+        password = "<input type=password autocomplete=current-password data-test-role='login__password' value=b>"
+        button = "<button type=submit data-test-role='login__submit'>Prihlásiť</button>"
+        for name, form, ready in (
+            ("valid", f"<form method=post>{user}{password}{button}</form>", True),
+            ("hidden form", f"<form method=post style='visibility:hidden'>{user}{password}{button}</form>", False),
+            ("hidden password", f"<form method=post>{user}<span style='visibility:hidden'>{password}</span>{button}</form>", False),
+            ("hidden button", f"<form method=post>{user}{password}<span style='visibility:hidden'>{button}</span></form>", False),
+            ("two buttons", f"<form method=post>{user}{password}{button}{button}</form>", False),
+            ("foreign action", f"<form method=post action='https://evil.invalid/x'>{user}{password}{button}</form>", False),
+            ("empty password", f"<form method=post>{user}{password.replace('value=b', '')}{button}</form>", False),
+        ):
+            with self.subTest(form=name):
+                self.docs[URL] = "<style>input,button{display:block;width:160px;height:30px}</style>" + form
+                self.page.goto(URL)
+                cfg = {"origin": self.page.evaluate("location.origin"), "forbidden": list(relogin._FORBIDDEN_SUBMIT_WORDS), "spec": spec, "trigger": None}
+                got = self.page.evaluate(f"cfg => {{ const f = ({relogin._GUARDED_TARGET_JS})(cfg); return typeof f === 'function' && !!f(); }}", cfg)
+                self.assertIs(got, ready)
 
 
 class FortunaStickyHeaderTests(unittest.TestCase):

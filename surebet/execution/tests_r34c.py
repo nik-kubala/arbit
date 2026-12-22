@@ -9,11 +9,13 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
+from surebet.execution.adapters import relogin
 from surebet.execution.adapters.base import AdapterPrepareStatus, PrepareLegResult, _LegMark
 from surebet.execution.adapters.driver import ActiveCdpClient
 from surebet.execution.pilot_outcome import classify_attempt, summarize_outcomes
-from surebet.execution.pilot_session_keeper import MAX_INCONCLUSIVE_CHECKS, MAX_PARKED_CHECKS, PilotSessionKeeper
+from surebet.execution.pilot_session_keeper import MAX_INCONCLUSIVE_CHECKS, MAX_PARKED_CHECKS, MAX_SITE_DOWN_RETRIES, PilotSessionKeeper
 from surebet.execution.pilot_store import PilotStore
 
 NOW = 1_797_900_000.0
@@ -39,6 +41,8 @@ class _Bridge:
         self.relogins += 1
         if isinstance(self.relogin_reply, Exception):
             raise self.relogin_reply
+        if self.relogin_reply:
+            return {"bookmaker": bookmaker, **self.relogin_reply.pop(0)}
         return {"ok": True, "bookmaker": bookmaker, "status": "logged_in", "logged_in": True, "relogin_attempted": True}
 
 
@@ -148,6 +152,81 @@ class SessionTests(unittest.TestCase):
             first = MAX_INCONCLUSIVE_CHECKS if book == "TipsportSK" else 1
             self.assertEqual(bridge.books.count(book), first + MAX_PARKED_CHECKS)
             self.now = NOW
+
+    def test_site_down_during_login_is_retried_later_not_parked(self):
+        # 2026-12-22 12:21:33: Synottip answered HTTP 500 to the login page and stayed logged out for good.
+        for reason, book in (("http_5xx", "Synottip"), ("cpu_psi_high", "MonacoBetSK")):
+            with self.subTest(reason=reason):
+                bridge = _Bridge(GUEST, relogin=[{"ok": True, "deferred": True, "defer_reason": reason, "relogin_attempted": False}])
+                keeper = self.keeper(bridge, book)
+                keeper.run_cycle()
+                sess = self.store.get_session(book)
+                self.assertEqual((sess.logged_in, sess.manual_vnc_required, sess.auto_relogin_attempted_at), (False, False, None))
+                if reason == "http_5xx":
+                    self.now += 60
+                    keeper.run_cycle()
+                    self.assertEqual(bridge.relogins, 1)  # A failing site is not polled every minute.
+                self.now += 301
+                keeper.run_cycle()
+                self.assertTrue(self.store.get_session(book).logged_in)
+                self.assertEqual((bridge.relogins, self.alerts), (2, []))
+                self.now = NOW
+
+    def test_busy_host_during_parked_recovery_does_not_strand_the_session(self):
+        busy = {"ok": True, "deferred": True, "defer_reason": "cpu_psi_high", "relogin_attempted": False}
+        bridge = _Bridge(*[unclear("probe_inconclusive")] * MAX_INCONCLUSIVE_CHECKS, GUEST, relogin=[busy])
+        keeper = self.keeper(bridge)
+        for _ in range(MAX_INCONCLUSIVE_CHECKS + 2):
+            keeper.run_cycle()
+            self.now += 1300
+        self.assertTrue(self.store.get_session("Synottip").logged_in)
+        self.assertEqual(bridge.relogins, 2)
+
+    def test_long_outage_is_bounded_and_ends_visible(self):
+        down = {"ok": True, "deferred": True, "defer_reason": "http_5xx", "relogin_attempted": False}
+        for book, bridge in (("Synottip", _Bridge(GUEST, relogin=[dict(down) for _ in range(99)])),
+                             ("MonacoBetSK", _Bridge(GUEST, unclear("http_5xx", transient=True), relogin=[dict(down)]))):
+            with self.subTest(book=book):
+                keeper = self.keeper(bridge, book)
+                for _ in range(200):
+                    keeper.run_cycle()
+                    self.now += 301
+                self.assertLessEqual(bridge.books.count(book), 1 + MAX_SITE_DOWN_RETRIES + 1 + MAX_PARKED_CHECKS)
+                self.assertGreater(bridge.books.count(book), MAX_SITE_DOWN_RETRIES)
+                self.assertTrue(self.store.get_session(book).needs_attention)
+                self.now = NOW
+
+    def test_deferral_after_or_without_certainty_about_submit_is_never_repeated(self):
+        for n, reply in enumerate(({"deferred": True, "defer_reason": "http_5xx", "relogin_attempted": True},
+                                   {"deferred": True, "defer_reason": "http_5xx", "submit_clicks": 1})):
+            book = ("Synottip", "MonacoBetSK")[n]
+            bridge = _Bridge(GUEST, relogin=[{"ok": True, **reply}])
+            keeper = self.keeper(bridge, book)
+            for _ in range(8):
+                keeper.run_cycle()
+                self.now += 1300
+            self.assertEqual(bridge.relogins, 1, reply)
+            self.assertTrue(self.store.get_session(book).manual_vnc_required)
+            self.now = NOW
+
+    def test_challenge_served_with_a_server_error_is_a_hard_stop(self):
+        snap = {"logged_in": False, "gate_blocked": True, "gate_kind": "unexpected_html", "reason": "http_503",
+                "attention_reason": "unexpected_html", "status": "needs_attention"}
+        for gate in ("waf_blocked", "captcha", "challenge_2fa", "maintenance", "invalid_runtime"):
+            with patch.object(relogin, "_initial_session", return_value=snap), patch.object(relogin, "detect_blocking_gate", return_value=(gate, gate)):
+                got = relogin.run_autofill_relogin(None, "Synottip")
+            self.assertEqual((got["manual_vnc_required"], got["attention_reason"], got["submit_clicks"]), (True, gate, 0))
+
+    def test_relogin_helper_defers_only_when_the_site_failed(self):
+        def initial(reason, kind="unexpected_html"):
+            return {"logged_in": False, "gate_blocked": True, "gate_kind": kind, "reason": reason, "attention_reason": kind, "status": "needs_attention"}
+
+        for snap, deferred in ((initial("http_500"), True), (initial("main_document_load_failed"), True), (initial("http_404"), False),
+                               (initial("missing_http_status"), False), (initial("http_403", "http_403_forbidden"), False), (initial("captcha", "captcha"), False)):
+            with patch.object(relogin, "_initial_session", return_value=snap), patch.object(relogin, "detect_blocking_gate", return_value=(None, "ok")):
+                got = relogin.run_autofill_relogin(None, "Synottip")
+            self.assertEqual((got.get("deferred", False), got.get("manual_vnc_required", False)), (deferred, not deferred), snap)
+            self.assertEqual((got["submit_clicks"], got["relogin_attempted"]), (0, False))
 
     def test_live_keeps_the_immediate_halt(self):
         self.store._conn.execute("UPDATE pilot_config SET live_enabled=1, dry_run=0")

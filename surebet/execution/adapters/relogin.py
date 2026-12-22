@@ -439,7 +439,8 @@ _GUARDED_TARGET_JS = """((cfg) => {
     if (cfg.trigger) {
       const triggers = Array.from(document.querySelectorAll(cfg.trigger)).filter(el => el.getClientRects().length);
       if (triggers.length !== 1 || triggers[0].form ||
-          Array.from(document.querySelectorAll('input[type="password"]')).some(el => el.getClientRects().length)) return null;
+          Array.from(document.querySelectorAll('input[type="password"]')).some(el =>
+            el.getClientRects().length && getComputedStyle(el).visibility === 'visible')) return null;
       return {button:triggers[0]};
     }
     const fields = loginForm(cfg.spec);
@@ -1132,6 +1133,17 @@ def run_autofill_relogin(
             "tab_count": int(tab_count),
         }
 
+    if initial["gate_kind"] == "unexpected_html" and re.fullmatch(r"http_5\d\d|main_document_load_failed", initial["reason"]):
+        # Challenges are also served as HTTP 503. Any gate in the body is a hard stop, not an outage.
+        body_gate, _ = detect_blocking_gate(driver)
+        if body_gate is not None:
+            return _fail_closed(body_gate, attempted=False)
+        # The site itself failed before any login step. Nothing was tried, so the caller may come back later.
+        return {
+            "schema": RELOGIN_SCHEMA_VERSION, "ok": True, "action": "relogin", "bookmaker": bookmaker,
+            "deferred": True, "keepalive_status": "deferred_busy", "relogin_attempted": False, "submit_clicks": 0,
+            "defer_reason": "http_5xx" if initial["reason"].startswith("http_5") else "main_document_load_failed",
+        }
     if initial["gate_blocked"] or initial["status"] == "needs_attention":
         return _fail_closed(initial["gate_kind"] if initial["gate_blocked"] else (initial["attention_reason"] or "needs_attention"), attempted=False)
 
