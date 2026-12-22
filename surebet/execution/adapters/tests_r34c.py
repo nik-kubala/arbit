@@ -277,7 +277,7 @@ class FortunaStickyHeaderTests(unittest.TestCase):
 class MonacoRouterEchoTests(_BoundFrame):
     """Only the inherited fixture is wanted here; its own tests run in their module."""
 
-    def echo(self, url, frame="frame"):
+    def echo(self, url, frame="frame", attached=()):
         original = self.client.send
 
         def send(method, params=None, **kw):
@@ -285,6 +285,8 @@ class MonacoRouterEchoTests(_BoundFrame):
             if method == "Runtime.evaluate" and "new Promise" in (params or {}).get("expression", "") and not self.sent:
                 self.sent = True
                 self.client._events += [
+                    *({"sessionId": "frame", "method": "Page.frameAttached",
+                       "params": {"frameId": child, "parentFrameId": "frame"}} for child in attached),
                     {"sessionId": "frame", "method": "Page.frameStartedLoading", "params": {"frameId": frame}},
                     {"sessionId": "frame", "method": "Page.navigatedWithinDocument", "params": {"frameId": frame, "url": url}}]
             return result
@@ -299,15 +301,26 @@ class MonacoRouterEchoTests(_BoundFrame):
         self.assertTrue(self.sent)
         self.assertTrue(result.ready, result.reason)
 
+    def test_nested_frame_activity_keeps_the_frame(self):
+        self.client.urls["frame"] = shell._DETAIL.replace("123", "456")
+        with self.echo("https://chat.invalid/", "chat", attached=("chat",)):
+            result = self.prepare()
+        self.assertTrue(self.sent)
+        self.assertTrue(result.ready, result.reason)
+
     def test_other_route_or_frame_still_invalidates(self):
-        for url, frame in ((shell._DETAIL.replace("123", "999"), "frame"), (shell._DETAIL, "other")):
+        # The offer frame itself and frames without a proven parent are never "nested".
+        for url, frame, attached in ((shell._DETAIL.replace("123", "999"), "frame", ("frame",)), (shell._DETAIL, "other", ()),
+                                     (shell._DETAIL, "top", ()), (shell._DETAIL, None, ())):
             with self.subTest(url=url, frame=frame):
                 self.setUp()
                 self.client.urls["frame"] = shell._DETAIL.replace("123", "456")
-                with self.echo(url, frame):
+                with self.echo(url, frame, attached):
                     result = self.prepare()
                 self.assertFalse(result.ready)
                 self.assertEqual(result.reason, "oo_frame_invalidated")
+                self.assertRegex(self.ad._composite.frame_loss,
+                                 r"^Page\.(frameStartedLoading|navigatedWithinDocument):frame$")
                 self.assertTrue(self.page.locator("section").first.is_hidden())
 
 

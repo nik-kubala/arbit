@@ -1099,6 +1099,9 @@ class PilotSessionKeeper:
                 reason=reason,
                 auto_relogin_attempted=False,
                 cooldown_sec=self._relogin_cooldown_sec,
+                # The first unclear parking pauses from the last automatic login (none: from now), so logins stay a full cooldown apart.
+                cooldown_from=(sess.auto_relogin_attempted_at
+                               if token in _INCONCLUSIVE_REASONS and not sess.manual_vnc_required else None),
                 now_ts=now,
             )
             self._notify_vnc_once(

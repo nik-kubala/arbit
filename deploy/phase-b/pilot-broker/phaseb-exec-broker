@@ -4266,6 +4266,7 @@ class ExecBrokerHandler:
                 else:
                     health = adapter.check_session_health(response_meta=meta, audit=session, leg=req.get("leg"))
                 result = _serialize_session_health(health)
+                missing = (getattr(health, "metadata", None) or {}).get("missing", "none")
                 if (temp_lock and bookmaker == "NikeSK" and result["status"] == "logged_out"
                         and result["gate"] == "none" and not result["needs_attention"]
                         and meta.get("status") == 200 and not meta.get("error_text")
@@ -4290,7 +4291,7 @@ class ExecBrokerHandler:
                     print(
                         f"phaseb-exec-broker: check_session_health bookmaker={bookmaker} status={result.get('status')} "
                         f"reason={diag_reason} http_status={result.get('http_status')} "
-                        f"transient={bool(result.get('transient'))} browser_mode={browser_mode}",
+                        f"transient={bool(result.get('transient'))} browser_mode={browser_mode} missing={missing}",
                         file=sys.stderr,
                         flush=True,
                     )

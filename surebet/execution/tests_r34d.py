@@ -79,6 +79,29 @@ class RestartTests(unittest.TestCase):
         self.assertEqual(bridge.relogins, 2)
         self.assertTrue(self.store.get_session("MonacoBetSK").manual_vnc_required)
 
+    def test_unclear_page_gets_a_cold_read_as_soon_as_the_last_login_is_old_enough(self):
+        for login_age, wait in ((5000, 0), (0, 1200)):
+            with self.subTest(login_age=login_age):
+                self.now = NOW
+                self.seed("MonacoBetSK")
+                self.store.update_session_state("MonacoBetSK", {**IN, "last_checked_at": NOW, "last_keepalive_at": NOW,
+                                                                "auto_relogin_attempted_at": NOW - login_age}, now_ts=NOW)
+                bridge = _Bridge(*[unclear("logged_in_indicator_missing")] * 3, GUEST)
+                keeper = self.restart(bridge)
+                self.now += 700
+                while not self.store.get_session("MonacoBetSK").manual_vnc_required:
+                    keeper.run_cycle(bookmakers=("MonacoBetSK",))
+                    self.now += 30
+                parked = self.now
+                while not bridge.relogins:
+                    keeper.run_cycle(bookmakers=("MonacoBetSK",))
+                    self.now += 30
+                    self.assertLess(self.now, NOW + 2000)
+                login = self.now - 30
+                self.assertGreaterEqual(login - (NOW - login_age), 1200)
+                self.assertLessEqual(login - max(parked, NOW - login_age + wait), 60)
+                self.assertTrue(self.store.get_session("MonacoBetSK").logged_in)
+
     def test_operator_logout_is_not_undone(self):
         self.seed("Tipos", status="logged_out", logged_in=False, detail="logout")
         bridge = _Bridge(GUEST)

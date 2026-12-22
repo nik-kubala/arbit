@@ -222,6 +222,16 @@ class TestR32eTopFrameLogoutAndFailClosed(unittest.TestCase):
                     (SessionHealthStatus.LOGGED_OUT, "monacobet_guest_detected") if appears
                     else (SessionHealthStatus.NEEDS_ATTENTION, "logged_in_indicator_missing")))
 
+    def test_unclear_page_names_the_missing_part(self) -> None:
+        for account, missing in ((False, "account"), (True, "ticket")):
+            with self.subTest(missing=missing):
+                _, _, oopif, ad = self._make_harness(account=account)
+                if account:
+                    oopif.elements["ds-ticket .ticket-wrapper"] = []
+                with patch("surebet.execution.adapters.monacobet.ActiveCdpPageDriver", return_value=oopif):
+                    res = ad.check_session_health(record_audit=False)
+                self.assertEqual((res.detail, res.metadata.get("missing")), ("logged_in_indicator_missing", missing))
+
     def test_conflicting_guest_and_account_fails_closed(self) -> None:
         _, _, oopif, ad = self._make_harness(guest=True, account=True, with_oopif=True)
         with patch("surebet.execution.adapters.monacobet.ActiveCdpPageDriver", return_value=oopif):

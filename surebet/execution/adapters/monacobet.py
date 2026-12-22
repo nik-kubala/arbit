@@ -10,10 +10,10 @@ import re
 import unicodedata
 from collections.abc import Mapping
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
 from time import monotonic
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, parse_qsl, urlsplit
 
 from ..journal import LiveExecutionForbiddenError
 from ..readers.models import parse_countdown_seconds, parse_eur_cents, parse_odds_decimal
@@ -1210,6 +1210,11 @@ def _is_dualsoft_origin_url(url: str) -> bool:
     return parsed.scheme == allowed.scheme and parsed.netloc == allowed.netloc
 
 
+def _route(url):
+    parsed = urlsplit(url or '')
+    return parsed._replace(query=''), sorted(parse_qsl(parsed.query, keep_blank_values=True))
+
+
 _NATIVE_URL = ActiveCdpPageDriver.url
 _GATE_PROBES = ('#main-frame-error', 'body.neterror', 'input[type="password"]',
                 *(sel for group, _ in _GATE_GROUPS.values() for sel in group))
@@ -1235,6 +1240,7 @@ class _MonacoFrame(ActiveCdpPageDriver):
         self._invalid = False
         self._opened_url = None
         self._cursor = len(getattr(portal.top_driver._client, '_events', ()))
+        self._children = set()
         super().__init__(portal.top_driver._client, **kwargs)
         self._pin_events()
         self._input_guard = self._before_press
@@ -1250,6 +1256,13 @@ class _MonacoFrame(ActiveCdpPageDriver):
             self._send('Page.setLifecycleEventsEnabled', {'enabled': True})
             self._send('Page.setLifecycleEventsEnabled', {'enabled': False})
         self._anchor = events[0] if events else None
+        # Frames attached before this point have no event left to prove their parent.
+        for driver in (self.portal.top_driver, self):
+            trees = list((driver._send('Page.getFrameTree').get('frameTree') or {}).get('childFrames') or ())
+            while trees:
+                tree = trees.pop()
+                self._children.add(tree['frame']['id'])
+                trees += tree.get('childFrames') or ()
 
     def release_nodes(self):
         if self._nodes:
@@ -1279,18 +1292,26 @@ class _MonacoFrame(ActiveCdpPageDriver):
     def _router_echo(self, method, params):
         # Angular's first navigation rewrites the URL we just opened to itself, ~200 ms after
         # DOMContentLoaded: startedLoading + navigatedWithinDocument in the same document.
-        # Only before binding, only this frame, only the identical URL. A real document change
-        # still arrives as frameNavigated/documentUpdated; the detail header is proved afterwards.
+        # Only before binding, only this frame, only the same route (query order aside). A real document
+        # change still arrives as frameNavigated/documentUpdated; the detail header is proved afterwards.
         if (self._opened_url is None or self.portal.bound_frame is not None
                 or params.get('frameId') != self.portal._oopif_target_id):
             return False
-        return method == 'Page.frameStartedLoading' or params.get('url') == self._opened_url
+        return method == 'Page.frameStartedLoading' or _route(params.get('url')) == _route(self._opened_url)
+
+    def _nested(self, frame_id):
+        # Chat, consent or ad frames inside either page load at any time and leave our document alone.
+        # Only a frame with a proven parent counts; an unknown one invalidates.
+        target = self.portal._oopif_target_id
+        return bool(target) and frame_id != target and frame_id in self._children
 
     def current(self):
         # Observe the client's pending events, never drain events belonging to the broker.
         events = getattr(self._client, '_events', ())
         if (self._invalid or self._cursor > len(events) or getattr(self._client, 'is_broken', False)
                 or (hasattr(self, '_anchor') and (not events or events[0] is not self._anchor))):
+            if not self._invalid:
+                self.portal.frame_loss = 'event_queue_reset'
             self._invalid = True
             return False
         while self._cursor < len(events):
@@ -1307,15 +1328,24 @@ class _MonacoFrame(ActiveCdpPageDriver):
                 elif method == 'Page.frameNavigated':
                     frame = params.get('frame') or {}
                     self._invalid = not frame.get('parentId') or frame.get('id') == self.portal._oopif_target_id
+                elif method == 'Page.frameAttached':
+                    if params.get('frameId') and params.get('parentFrameId'):
+                        self._children.add(params['frameId'])
                 elif method == 'Page.frameDetached':
                     self._invalid = params.get('frameId') == self.portal._oopif_target_id
                 elif method in ('Page.navigatedWithinDocument', 'Page.frameStartedLoading'):
-                    self._invalid = sid != self._session_id or not self._router_echo(method, params)
+                    self._invalid = not self._nested(params.get('frameId')) and (
+                        sid != self._session_id or not self._router_echo(method, params))
                 elif method == 'Network.responseReceived':
                     status = (params.get('response') or {}).get('status')
                     self._invalid = status in (401, 403, 407, 429) or (
                         params.get('type') == 'Document' and isinstance(status, int) and status >= 400)
             if self._invalid:
+                # Names only, never a URL: tells a real document change from an over-strict rule.
+                status = (params.get('response') or {}).get('status')
+                self.portal.frame_loss = ':'.join(map(str, filter(None, (
+                    method, 'frame' if sid == self._session_id else 'top', params.get('type'), status,
+                    self.portal.bound_frame is self and 'bound'))))
                 return False
         return True
 
@@ -1412,6 +1442,7 @@ class _MonacoCdpCompositeDriver:
         self.preparing = False
         self.health_reader = None
         self.bound_frame = None
+        self.frame_loss = None
 
     @property
     def top_driver(self) -> ActiveCdpPageDriver:
@@ -1787,10 +1818,15 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
     def check_session_health(self, **kwargs):
         result = self._check_session_health(**kwargs)
         # The login link can render after the first look; only a missing account may be asked again.
-        if result.detail == 'logged_in_indicator_missing' and any(
-                el.is_visible() for el in self._composite.top_driver.query_all(_MONACOBET_LOGIN_TOGGLE)):
-            return self._check_session_health(**kwargs)
+        if result.detail == 'logged_in_indicator_missing' and self._login_link_visible():
+            result = self._check_session_health(**kwargs)
+        if result.detail == 'logged_in_indicator_missing':
+            missing = ('ticket' if self._composite.oopif() is not None else 'frame') if self._top_account_visible() else 'account'
+            result = replace(result, metadata={**result.metadata, 'missing': missing})
         return result
+
+    def _login_link_visible(self):
+        return any(el.is_visible() for el in self._composite.top_driver.query_all(_MONACOBET_LOGIN_TOGGLE))
 
     def _check_session_health(self, **kwargs):
         raw_meta = kwargs.get('response_meta')
@@ -2361,13 +2397,15 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
         return [btn]
 
     def _selection_not_found_meta(self):
-        return {**(self._header_blocked or {}), 'miss': self._miss}
+        lost = self._composite.frame_loss if self._miss == 'oo_frame_invalidated' else None
+        return {**(self._header_blocked or {}), 'miss': self._miss, **({'frame_loss': lost} if lost else {})}
 
     def _selection_miss_reason(self):
         return self._miss
 
     def _find_selection_candidates(self, **request):
         self._miss = 'selection_not_found'
+        self._composite.frame_loss = None
         frame = self._composite.oopif()
         found = self._find_in_frame(frame, **request)
         if not found[1] and (frame is None or (isinstance(frame, _MonacoFrame) and frame._invalid)):

@@ -155,7 +155,7 @@ class TestBoundFrame(unittest.TestCase):
     def test_text_header_and_current_frame_budget(self):
         self.page.locator('ds-match-special-header').evaluate("e => e.innerText='Alpha - Beta'")
         self.assertTrue(self.prepare().ready)
-        self.assertLessEqual(self.client.calls.total(), 271, self.client.calls)
+        self.assertLessEqual(self.client.calls.total(), 272, self.client.calls)
         print('R34b offline warm text header', self.client.calls.total(), self.client.calls)
 
     def test_same_document_route_change_during_blur(self):

@@ -148,6 +148,7 @@ class _All7StoreContract:
         reason: str,
         attempted_at: float | None = None,
         cooldown_sec: int = PILOT_RELOGIN_COOLDOWN_SEC,
+        cooldown_from: float | None = None,
         auto_relogin_attempted: bool = True,
         now_ts: float | None = None,
     ) -> tuple[SessionHealthResult, bool]:
@@ -156,6 +157,7 @@ class _All7StoreContract:
             return self._store.record_relogin_failure(
                 bookmaker,
                 reason=reason,
+                cooldown_from=cooldown_from,
                 attempted_at=attempted_at,
                 cooldown_sec=cooldown_sec,
                 auto_relogin_attempted=auto_relogin_attempted,

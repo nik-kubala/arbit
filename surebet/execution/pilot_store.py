@@ -1728,6 +1728,7 @@ class PilotStore:
         reason: str,
         attempted_at: float | None = None,
         cooldown_sec: int = PILOT_RELOGIN_COOLDOWN_SEC,
+        cooldown_from: float | None = None,
         auto_relogin_attempted: bool = True,
         now_ts: float | None = None,
     ) -> tuple[SessionHealthResult, bool]:
@@ -1735,6 +1736,7 @@ class PilotStore:
 
         Attempted auto-relogins accept the 6 SK auto-relogin bookmakers (never Stake);
         read-only checks (``auto_relogin_attempted=False``) accept any session bookmaker.
+        ``cooldown_from`` (read-only checks only) counts the pause from the last submitted login.
         """
         bm = validate_session_bookmaker(bookmaker) if not auto_relogin_attempted else validate_auto_relogin_bookmaker(bookmaker)
         clean_reason = sanitize_pilot_text(str(reason or "login_failed").strip())[:256] or "login_failed"
@@ -1742,7 +1744,8 @@ class PilotStore:
         with self._lock:
             now = self._now(now_ts)
             att_ts = require_finite_ts(attempted_at, "attempted_at") if attempted_at is not None else now
-            cooldown_until = now + float(eff_cd_sec)
+            start = now if cooldown_from is None or auto_relogin_attempted else min(now, float(cooldown_from))
+            cooldown_until = start + float(eff_cd_sec)
             halt_triggered = False
             self._conn.execute("BEGIN IMMEDIATE")
             try:
