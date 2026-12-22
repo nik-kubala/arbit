@@ -250,7 +250,7 @@ WAF_TEXT_MARKERS: tuple[str, ...] = (
     "verify you are human",
     "access denied",
 )
-# Tipsport's own "Chyba" page behind HTTP 200. A real block answers 403 and is caught by its status.
+# Tipsport's own "Chyba" page behind HTTP 200 without any gate. Checked only after every gate.
 SITE_ERROR_TITLE_MARKERS: tuple[str, ...] = ("tipsport.sk | chyba",)
 URHH_TEXT_MARKERS: tuple[str, ...] = (
     "povinná prestávka",
@@ -578,9 +578,6 @@ _DETECT_GATE_TEXT_JS: str = """((cfg) => {
   const titleLow = (document.title || '').toLowerCase();
   const bodySample = ((document.body && document.body.innerText) || '').slice(0, 4000).toLowerCase();
   const combined = titleLow + '\\n' + bodySample;
-  if (cfg.siteError.some(m => titleLow.includes(m))) {
-    return { gateKind: 'site_error_page', gateReason: 'site_error_page' };
-  }
   for (const m of cfg.waf) {
     if (titleLow.includes(m) || (bodySample.includes(m) && bodySample.length < 1500)) {
       return { gateKind: 'waf_blocked', gateReason: 'waf_text:' + m };
@@ -605,6 +602,10 @@ _DETECT_GATE_TEXT_JS: str = """((cfg) => {
     if (combined.includes(m)) {
       return { gateKind: 'geo_block', gateReason: 'geo_block:' + m };
     }
+  }
+  // Last on purpose: any real gate on the same page wins and stops hard.
+  if (cfg.siteError.some(m => titleLow.includes(m))) {
+    return { gateKind: 'site_error_page', gateReason: 'site_error_page' };
   }
   return { gateKind: null, gateReason: 'ok' };
 })"""

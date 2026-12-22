@@ -3,6 +3,7 @@ import unittest
 from unittest.mock import patch
 
 from . import tests_r34a2_monacobet as shell
+from ..pilot_outcome import classify_attempt
 from .base import AdapterPrepareStatus, _LegMark
 from .driver import ElementClickInterceptedError
 from .fortuna import FortunaSKAdapter, _dismiss_context
@@ -46,9 +47,23 @@ class SlipTests(OfflineCase):
         marks = []
         adapter._pick_journal = marks.append
         leg = adapter.prepare_leg(URL, **ARGS)
-        self.assertEqual((leg.ready, leg.status), (False, AdapterPrepareStatus.SELECTION_SUSPENDED))
+        self.assertEqual((leg.ready, leg.status, leg.reason),
+                         (False, AdapterPrepareStatus.SELECTION_SUSPENDED, "betslip_selection_suspended"))
         self.assertEqual([len(m.lines) for m in marks], [0, 2])
         self.assertTrue(adapter.clear_prepared_leg(leg))
+
+    def test_changed_page_is_our_failure_not_a_market_move(self):
+        # A redesigned slip must lower technical reliability, not hide as a suspension.
+        changes = {URL: ("aside > div", "Alpha - Beta", "Alpha vs Beta"), TIPOS: (".event-name", "Alpha - Beta", "Alpha vs Beta")}
+        for url, (row, old, new) in changes.items():
+            with self.subTest(url=url):
+                script = f"document.querySelector('{row}').innerHTML = document.querySelector('{row}').innerHTML.replace('{old}','{new}')"
+                self.docs[url] += ("<script>addEventListener('click', e => { if (e.target.closest('[data-id],.rate-btn')) "
+                                   + script + "; });</script>")
+                leg = self.adapter(url).prepare_leg(url, **ARGS)
+                self.assertEqual((leg.ready, leg.status, leg.reason),
+                                 (False, AdapterPrepareStatus.SELECTION_SUSPENDED, "betslip_leg_unverified"))
+                self.assertEqual(classify_attempt({"status": "ABORTED", "reason": leg.reason})["category"], "technical")
 
     def test_next_adapter_heals_by_record_only(self):
         for url in (URL, TIPOS):

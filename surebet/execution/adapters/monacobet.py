@@ -1131,6 +1131,7 @@ MONACOBET_DRY_RUN_SELECTORS = ActiveSelectorMap(
     betslip_match=('.ticket-match-teams',),
     betslip_selection=('.ticket-match-tip',),
     betslip_odds=('.ticket-match-tip', 'ds-ticket-odd'),
+    betslip_suspended=('.suspended', '[data-suspended="true"]'),
     betslip_empty_markers=('div.empty-ticket--wrapper',),
     betslip_empty_texts=('Kliknutím na kurz začnete stávkovať',),
     require_empty_marker_before_pick=True,

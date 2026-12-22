@@ -13,7 +13,7 @@ import unittest
 from surebet.execution.adapters.base import AdapterPrepareStatus, PrepareLegResult, _LegMark
 from surebet.execution.adapters.driver import ActiveCdpClient
 from surebet.execution.pilot_outcome import classify_attempt, summarize_outcomes
-from surebet.execution.pilot_session_keeper import MAX_INCONCLUSIVE_CHECKS, PilotSessionKeeper
+from surebet.execution.pilot_session_keeper import MAX_INCONCLUSIVE_CHECKS, MAX_PARKED_CHECKS, PilotSessionKeeper
 from surebet.execution.pilot_store import PilotStore
 
 NOW = 1_797_900_000.0
@@ -25,9 +25,11 @@ class _Bridge:
 
     def __init__(self, *checks, relogin=None):
         self.checks, self.relogin_reply, self.relogins, self.seen = list(checks), relogin, 0, 0
+        self.books = []
 
     def check(self, bookmaker):
         self.seen += 1
+        self.books.append(bookmaker)
         reply = self.checks.pop(0) if len(self.checks) > 1 else self.checks[0]
         return {"ok": True, "bookmaker": bookmaker, "logged_in": False, **reply}
 
@@ -135,6 +137,18 @@ class SessionTests(unittest.TestCase):
                 self.assertEqual(self.store.get_session("Tipos").attention_reason, code)
                 self.now = NOW
 
+    def test_parked_rechecks_are_bounded(self):
+        error = RuntimeError("helper")
+        error.code = "relogin_not_submitted:cdp_timeout"
+        for bridge, book in ((_Bridge(unclear("site_error_page", gate_kind="site_error_page")), "TipsportSK"), (_Bridge(GUEST, relogin=error), "Tipos")):
+            keeper = self.keeper(bridge, book)
+            for _ in range(MAX_INCONCLUSIVE_CHECKS + MAX_PARKED_CHECKS + 10):
+                keeper.run_cycle()
+                self.now += 1300
+            first = MAX_INCONCLUSIVE_CHECKS if book == "TipsportSK" else 1
+            self.assertEqual(bridge.books.count(book), first + MAX_PARKED_CHECKS)
+            self.now = NOW
+
     def test_live_keeps_the_immediate_halt(self):
         self.store._conn.execute("UPDATE pilot_config SET live_enabled=1, dry_run=0")
         keeper = self.keeper(_Bridge(unclear("probe_inconclusive")), "FortunaSK")
@@ -161,7 +175,8 @@ class DialogTests(unittest.TestCase):
         client.expiry_alerts_to_close = 1
         self.assertEqual(client.send("Runtime.evaluate"), {"ok": 1})
         self.assertEqual(sent[1], {"id": 2, "method": "Page.handleJavaScriptDialog", "params": {"accept": False}, "sessionId": "s"})
-        for allowed, event in ((0, self.dialog()), (3, self.dialog("confirm")), (3, self.dialog(message="Povinná prestávka v hre"))):
+        for allowed, event in ((0, self.dialog()), (3, self.dialog("confirm")), (3, self.dialog(message="Povinná prestávka v hre")),
+                               (3, self.dialog(message="Dosiahli ste denný limit, boli ste odhlásený."))):
             client, sent = self.client(event)
             client.expiry_alerts_to_close = allowed
             with self.assertRaises(TimeoutError):
@@ -187,6 +202,7 @@ class OutcomeTests(unittest.TestCase):
             ("session_unhealthy:logged_out:nike_guest_marker:button", "guard", "session_logged_out"),
             ("betslip_live_odds_missing", "technical", "odds_unreadable"),
             ("betslip_selection_suspended", "market", "selection_suspended"),
+            ("betslip_leg_unverified", "technical", "betslip_leg_unverified"),
             ("potential_payout_mismatch:observed=576,expected~=585", "technical", "payout_mismatch"),
             ("oo_frame_invalidated", "technical", "oo_frame_invalidated"),
             ("market_not_found", "technical", "market_not_found"),

@@ -358,7 +358,7 @@ WAF_TEXT_MARKERS: tuple[str, ...] = (
     "verify you are human",
     "access denied",
 )
-# Tipsport's own "Chyba" page behind HTTP 200. A real block answers 403 and is caught by its status.
+# Tipsport's own "Chyba" page behind HTTP 200 without any gate. Checked only after every gate.
 SITE_ERROR_TITLE_MARKERS: tuple[str, ...] = ("tipsport.sk | chyba",)
 CAPTCHA_SELECTORS: tuple[str, ...] = (
     'iframe[src*="recaptcha"]',
@@ -1276,16 +1276,6 @@ def _inspect_session_dom(page: Any, bookmaker: str, final_url: str, redirect_cha
     body_text_sample = body[:4000].lower()
     combined_low = f"{title_low}\n{body_text_sample}"
 
-    if any(marker in title_low for marker in SITE_ERROR_TITLE_MARKERS):
-        return _make_report(
-            logged_in=False,
-            status="needs_attention",
-            reason="access_gate_blocked",
-            gate_blocked=True,
-            gate_kind="site_error_page",
-            gate_reason="site_error_page",
-        )
-
     for sel in WAF_SELECTORS:
         if page.locator(sel).count() > 0:
             return _make_report(
@@ -1370,6 +1360,17 @@ def _inspect_session_dom(page: Any, bookmaker: str, final_url: str, redirect_cha
                 gate_kind="geo_block",
                 gate_reason=f"geo_block:{marker}",
             )
+
+    # Last on purpose: any real gate on the same page wins and stops hard.
+    if any(marker in title_low for marker in SITE_ERROR_TITLE_MARKERS):
+        return _make_report(
+            logged_in=False,
+            status="needs_attention",
+            reason="access_gate_blocked",
+            gate_blocked=True,
+            gate_kind="site_error_page",
+            gate_reason="site_error_page",
+        )
 
     # 2b. MonacoBetSK: blocking challenges in ANY frame (top or DualSoft iframe) block;
     # frame contents never count as session proof (top-level only).

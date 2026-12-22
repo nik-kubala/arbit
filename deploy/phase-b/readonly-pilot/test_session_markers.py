@@ -588,7 +588,8 @@ class TestFiveBookSessionMarkers(unittest.TestCase):
         rep_200 = _report(ts_page, "TipsportSK", TIPSPORT_URL, status=200)
         self.assertFalse(rep_200["logged_in"])
         self.assertTrue(rep_200["gate"]["blocked"])
-        self.assertEqual(rep_200["gate"]["kind"], "cloudflare_waf")
+        # R34c: HTTP 200 without any gate is Tipsport's own error page: still blocked, but not a WAF verdict.
+        self.assertEqual(rep_200["gate"]["kind"], "site_error_page")
 
         stake_login = 'a[data-testid*="login" i], button[data-testid*="login" i]'
         stake_page = _Page(STAKE_URL, {
@@ -600,6 +601,22 @@ class TestFiveBookSessionMarkers(unittest.TestCase):
         self.assertFalse(stake_rep["logged_in"])
         self.assertEqual(stake_rep["status"], "logged_out")
         self.assertTrue(stake_rep["guest_detected"])
+
+    def test_error_title_never_hides_a_real_gate(self) -> None:
+        def body(text):
+            return {"body": [_Node(text=text)]}
+
+        cases = [({sel: [_Node()]}, "cloudflare_waf") for sel in MOD.WAF_SELECTORS]
+        cases += [({sel: [_Node()]}, "captcha") for sel in MOD.CAPTCHA_SELECTORS]
+        cases += [({sel: [_Node()]}, "challenge_2fa") for sel in MOD.TWOFA_SELECTORS]
+        cases += [(body(m), "cloudflare_waf") for m in MOD.WAF_TEXT_MARKERS]
+        cases += [(body(m), "challenge_2fa") for m in MOD.TWOFA_TEXT_MARKERS]
+        cases += [(body(m), "maintenance") for m in MOD.MAINTENANCE_TEXT_MARKERS]
+        cases += [(body(m), "geo_block") for m in MOD.GEOBLOCK_TEXT_MARKERS]
+        for nodes, kind in cases:
+            with self.subTest(kind=kind, nodes=list(nodes)):
+                rep = _report(_Page(TIPSPORT_URL, nodes, title="Tipsport.sk | Chyba"), "TipsportSK", TIPSPORT_URL, status=200)
+                self.assertEqual((rep["gate"]["blocked"], rep["gate"]["kind"]), (True, kind))
 
     def test_transient_load_failure_and_5xx_are_distinct_from_unexpected_html(self) -> None:
         page = _Page(SYNOTTIP_URL, {})

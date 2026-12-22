@@ -2395,17 +2395,26 @@ class PilotStore:
         since: float | None = None,
     ) -> dict[str, Any]:
         """Classified attempts, newest first. The summary covers every row matching ``bookmaker`` and ``since``."""
+        where = "started_at >= ? AND (? IS NULL OR ? IN (leg1_bookmaker, leg2_bookmaker))"
         with self._lock:
+            # The category needs only status and reason. Waterfalls are read for the visible page alone.
             rows = self._conn.execute(
-                "SELECT attempt_id, mode, status, started_at, finished_at, match_name, sport, market, "
-                "leg1_bookmaker, leg2_bookmaker, leg1_ticket_id, leg2_ticket_id, reason, meta_json "
-                "FROM pilot_attempts WHERE started_at >= ? AND (? IS NULL OR ? IN (leg1_bookmaker, leg2_bookmaker)) "
+                "SELECT attempt_id, mode, status, started_at, finished_at, match_name, sport, market, leg1_bookmaker, "
+                f"leg2_bookmaker, leg1_ticket_id, leg2_ticket_id, reason FROM pilot_attempts WHERE {where} "
                 "ORDER BY started_at DESC, attempt_id DESC",
                 (0.0 if since is None else float(since), bookmaker, bookmaker),
             ).fetchall()
+        outcomes = [classify_attempt(dict(r)) for r in rows]
+        hits = [r for r, o in zip(rows, outcomes) if category in (None, o["category"])]
+        page = hits[offset:offset + limit]
+        with self._lock:
+            metas = dict(self._conn.execute(
+                f"SELECT attempt_id, meta_json FROM pilot_attempts WHERE attempt_id IN ({','.join('?' * len(page))})",
+                [r["attempt_id"] for r in page],
+            ).fetchall()) if page else {}
         items = []
-        for r in rows:
-            waterfall = json.loads(r["meta_json"]).get("latency_waterfall")
+        for r in page:
+            waterfall = json.loads(metas.get(r["attempt_id"], "{}")).get("latency_waterfall")
             items.append({
                 "attempt_id": r["attempt_id"], "mode": r["mode"], "status": r["status"],
                 "dry_run": r["mode"] == "DRY_RUN", "started_at": r["started_at"], "finished_at": r["finished_at"],
@@ -2416,11 +2425,7 @@ class PilotStore:
                 "reason": "insufficient_balance" if r["reason"].startswith("insufficient_balance:") else r["reason"],
                 "latency_waterfall": waterfall, "outcome": classify_attempt(dict(r), waterfall),
             })
-        summary = summarize_outcomes(i["outcome"] for i in items)
-        if category is not None:
-            items = [i for i in items if i["outcome"]["category"] == category]
-        return {"total": len(items), "summary": summary, "items": items[offset:offset + limit]}
-
+        return {"total": len(hits), "summary": summarize_outcomes(outcomes), "items": items}
 
 __all__ = [
     "PilotConfigState",

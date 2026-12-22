@@ -3115,6 +3115,7 @@ class BaseBrowserExecutionAdapter:
                     "selection_text": selection_text,
                     "live_odds": live_odds,
                     "suspended": suspended,
+                    "offer_suspended": suspended,
                     "raw_text": raw_text,
                     "full_text": _norm_text(raw_text),
                 }
@@ -3155,6 +3156,7 @@ class BaseBrowserExecutionAdapter:
             "selection_text": selection_text,
             "live_odds": live_odds,
             "suspended": suspended,
+            "offer_suspended": suspended,
             "raw_text": raw_text,
             "full_text": _norm_text(raw_text),
         }
@@ -3494,6 +3496,11 @@ class BaseBrowserExecutionAdapter:
         labels = tuple(_norm_ci(info.get(k)) for k in ("match_text", "market_text", "selection_text"))
         return _LegIdentity((market, selection, market_id, selection_id), ids[0] or attrs[0][0] or attrs[0][1],
                             (attrs, ids), labels)
+
+    @staticmethod
+    def _closed_leg_reason(info, suspended: str) -> str:
+        """``suspended`` also means "row not verified". Only the page's own flag is a market move, the rest is our failure."""
+        return suspended if info.get("offer_suspended") else "betslip_leg_unverified"
 
     def _is_requested_leg(self, info, *, market, selection, market_id, selection_id, event_name) -> bool:
         """Labels of the leg our click produced. A suspended leg may keep only its event."""
@@ -4400,7 +4407,7 @@ class BaseBrowserExecutionAdapter:
         if leg_info["suspended"]:
             return _fail(
                 AdapterPrepareStatus.SELECTION_SUSPENDED,
-                "betslip_selection_suspended",
+                self._closed_leg_reason(leg_info, "betslip_selection_suspended"),
                 observed_odds=observed_odds,
                 health=post_pick_health,
                 audit_seq=odds_seq,
@@ -4643,7 +4650,7 @@ class BaseBrowserExecutionAdapter:
         if fresh_info["suspended"]:
             return _fail(
                 AdapterPrepareStatus.SELECTION_SUSPENDED,
-                "selection_suspended_after_stake",
+                self._closed_leg_reason(fresh_info, "selection_suspended_after_stake"),
                 observed_odds=fresh_odds,
                 health=post_pick_health,
                 audit_seq=fill_seq,
@@ -5183,7 +5190,7 @@ class BaseBrowserExecutionAdapter:
         if leg_info["suspended"]:
             return _fail(
                 AdapterPrepareStatus.SELECTION_SUSPENDED,
-                "recheck_selection_suspended",
+                self._closed_leg_reason(leg_info, "recheck_selection_suspended"),
                 observed_odds=observed_odds,
                 health=health,
             )

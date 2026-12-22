@@ -89,6 +89,7 @@ _INCONCLUSIVE_REASONS: frozenset[str] = frozenset(
 )
 _NOT_SUBMITTED_PREFIX = "relogin_not_submitted:"
 MAX_INCONCLUSIVE_CHECKS: int = 3
+MAX_PARKED_CHECKS: int = 6  # About two hours of 20 min cooldowns, then only the operator can wake it.
 _STARTUP_RECONCILE_ALLOWED_REASONS: frozenset[str] = frozenset(
     {
         "active_browser_lock",
@@ -177,6 +178,7 @@ class PilotSessionKeeper:
         self._alert_lock = threading.Lock()
         self._alerted_episodes: set[str] = set()
         self._startup_reconciled_non_live: set[str] = set()
+        self._parked_checks: dict[str, int] = {}
         self._inconclusive: dict[str, tuple[int, float]] = {}  # bookmaker -> (checks so far, next check at)
 
     @property
@@ -548,7 +550,8 @@ class PilotSessionKeeper:
         if self._needs_startup_reconcile(sess):
             return True
         if sess.manual_vnc_required:
-            return self._is_unresolved(sess) and now >= float(sess.auto_relogin_cooldown_until or 0.0)
+            return (self._is_unresolved(sess) and now >= float(sess.auto_relogin_cooldown_until or 0.0)
+                    and self._parked_checks.get(sess.bookmaker, 0) < MAX_PARKED_CHECKS)
         if sess.logged_in and sess.bookmaker in self._inconclusive:
             return now >= self._inconclusive[sess.bookmaker][1]
         if not sess.logged_in or sess.status != PilotSessionStatus.LOGGED_IN:
@@ -898,6 +901,10 @@ class PilotSessionKeeper:
             )
 
         was_unresolved = self._is_unresolved(sess)
+        if was_unresolved and not logged_in:
+            self._parked_checks[bookmaker] = self._parked_checks.get(bookmaker, 0) + 1
+        elif logged_in:
+            self._parked_checks.pop(bookmaker, None)
         token = _strip_gate_prefix((gate if gate_blocked else None) or raw.get("attention_reason") or raw.get("reason"))
         if needs_att and sess.logged_in and not cfg.live_enabled and token in _INCONCLUSIVE_REASONS:
             checks = self._inconclusive.get(bookmaker, (0, 0.0))[0] + 1

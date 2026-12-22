@@ -1269,6 +1269,9 @@ class _LoopbackWebSocket:
             pass
 
 
+_GAMING_LIMIT_RE = re.compile(r"limit|prest[aá]vk|zodpovedn|vyl[uú]č|[uú]rhh", re.IGNORECASE)
+
+
 class ActiveCdpClient:
     """Loopback-only active CDP JSON-RPC transport (separate from read-only readers)."""
 
@@ -1339,7 +1342,9 @@ class ActiveCdpClient:
         """Close a plain session-expiry alert. Any other dialog keeps blocking and fails closed."""
         params = event.get("params") or {}
         if (self.expiry_alerts_to_close <= 0 or event.get("method") != "Page.javascriptDialogOpening"
-                or params.get("type") != "alert" or not _LOGGED_OUT_JS_DIALOG_RE.search(str(params.get("message") or ""))):
+                or params.get("type") != "alert" or not _LOGGED_OUT_JS_DIALOG_RE.search(str(params.get("message") or ""))
+                # A gaming limit or break may also mention logout. Never close it, never log in after it.
+                or _GAMING_LIMIT_RE.search(str(params.get("message") or ""))):
             return
         self.expiry_alerts_to_close -= 1
         reply: dict[str, Any] = {"id": self._next_id, "method": "Page.handleJavaScriptDialog", "params": {"accept": False}}
