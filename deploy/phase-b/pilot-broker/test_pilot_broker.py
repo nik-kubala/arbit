@@ -1243,7 +1243,9 @@ class TestPilotBroker(unittest.TestCase):
                 self.assertEqual(resp["error"], "vnc_helper_error", resp)
 
     def test_r31c_fork_exhaustion_deferral_and_non_masking(self) -> None:
-        """R31c: fork/thread exhaustion defers keepalive/relogin and marks check transient without masking guests or permanent gates."""
+        """Fork/thread exhaustion defers keepalive, defers relogin only with submit_started=false, and marks check transient without masking gates."""
+        from unittest.mock import patch
+
         with tempfile.TemporaryDirectory(prefix="pilot_broker_r31c_") as td:
             td_p = Path(td)
             fake_vnc = td_p / "vnc-login-profile"
@@ -1277,11 +1279,16 @@ class TestPilotBroker(unittest.TestCase):
                 "broker_thread_exhausted",
             )
             for idx, tok in enumerate(tokens):
-                # keepalive & relogin with token in stderr and no JSON stdout -> deferred_busy, no raw stderr leak
+                # keepalive without JSON and relogin with submit_started=false -> deferred_busy, no raw stderr leak
                 secret_stderr = f"{tok} Bearer supersecret123 cookie=sid999"
                 h_ka = _make_handler(lambda cmd, _s=secret_stderr, **_kw: subprocess.CompletedProcess(cmd, 1, stdout="", stderr=_s))
-                for act in ("keepalive", "relogin"):
-                    resp = h_ka.handle({"action": act, "bookmaker": "FortunaSK"})
+                h_re = _make_handler(lambda cmd, _s=secret_stderr, **_kw: subprocess.CompletedProcess(
+                    cmd, 12, stdout='{"ok": false, "error": "relogin_error", "submit_started": false}', stderr=_s))
+                with patch("sys.stderr"):
+                    unproven = h_ka.handle({"action": "relogin", "bookmaker": "FortunaSK"})
+                self.assertEqual((unproven["http_status"], unproven["error"], unproven["detail"]), (503, "vnc_helper_error", "helper_rc_1"), tok)
+                for act, handler in (("keepalive", h_ka), ("relogin", h_re)):
+                    resp = handler.handle({"action": act, "bookmaker": "FortunaSK"})
                     self.assertEqual(resp["http_status"], 200, (tok, act, resp))
                     self.assertTrue(resp["ok"], (tok, act, resp))
                     self.assertTrue(resp["deferred"], (tok, act, resp))

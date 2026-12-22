@@ -609,7 +609,8 @@ class PilotSessionKeeper:
             rel = self._call_bridge_relogin(bookmaker)
         except Exception as exc:
             is_def, def_st, def_reason = self._classify_defer_exc(exc)
-            if is_def:
+            # A process or transport failure can also hit after the submit, so it never proves a clean deferral.
+            if is_def and def_reason not in _FORK_BUSY_CODES | _TRANSIENT_GATE_KINDS:
                 self._store.record_keepalive_defer(bookmaker, status=def_st, reason=def_reason, now_ts=now)
                 return (
                     {
@@ -657,6 +658,8 @@ class PilotSessionKeeper:
 
         is_def, def_st, def_reason = self._is_deferred(rel)
         clean_defer = (is_def and not rel.get("relogin_attempted") and not rel.get("submit_clicks")
+                       and not rel.get("submit_started")
+                       and (def_reason not in _FORK_BUSY_CODES or rel.get("submit_started") is False)
                        and not rel.get("needs_attention") and not rel.get("manual_vnc_required")
                        and rel.get("gate_kind") in (None, "", "none"))
         if clean_defer and def_reason in _TRANSIENT_GATE_KINDS and self._site_down_too_long(bookmaker, now):

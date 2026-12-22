@@ -1190,6 +1190,15 @@ class SessionBrokerHandler:
             out.setdefault("http_status", 200)
             return out
 
+        relogin_cause = (parsed or {}).get("error")
+        if relogin_cause not in _RELOGIN_HELPER_CODES:
+            relogin_cause = "relogin_error"
+        if action == "relogin" and (parsed or {}).get("submit_started") is not False:
+            # Only the helper's explicit submit_started=false proves that no login was sent. Never defer without it.
+            code = f"relogin_failed:{relogin_cause}" if (parsed or {}).get("submit_started") is True else "vnc_helper_error"
+            print(f"relogin {bookmaker} {code}", file=sys.stderr, flush=True)
+            return _json_err(503, code, str((parsed or {}).get("detail") or f"helper_rc_{res.returncode}"))
+
         if res.returncode in (14, 15):
             if action in ("keepalive", "relogin"):
                 reason = str((parsed or {}).get("detail") or (parsed or {}).get("error") or "lock_busy")
@@ -1313,6 +1322,7 @@ class SessionBrokerHandler:
                         "bookmaker": bookmaker,
                         "action": action,
                         "detail": safe_detail,
+                        **({"submit_started": False} if action == "relogin" else {}),
                     }
                 if action == "check":
                     if parsed is not None:
@@ -1335,11 +1345,9 @@ class SessionBrokerHandler:
             out.setdefault("http_status", 200)
             return out
 
-        if action == "relogin" and parsed is not None and type(parsed.get("submit_started")) is bool:
-            cause = parsed.get("error") if parsed.get("error") in _RELOGIN_HELPER_CODES else "relogin_error"
-            stage = "relogin_failed" if parsed["submit_started"] else "relogin_not_submitted"
-            print(f"relogin {bookmaker} {stage}:{cause}", file=sys.stderr, flush=True)
-            return _json_err(503, f"{stage}:{cause}", reason)
+        if action == "relogin":
+            print(f"relogin {bookmaker} relogin_not_submitted:{relogin_cause}", file=sys.stderr, flush=True)
+            return _json_err(503, f"relogin_not_submitted:{relogin_cause}", reason)
         return _json_err(503, "vnc_helper_error", reason)
 
 

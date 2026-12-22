@@ -6,6 +6,8 @@ from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 import json
 from pathlib import Path
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -17,9 +19,11 @@ from surebet.execution.adapters.driver import ActiveCdpClient
 from surebet.execution.pilot_outcome import classify_attempt, summarize_outcomes
 from surebet.execution.pilot_session_keeper import MAX_INCONCLUSIVE_CHECKS, MAX_PARKED_CHECKS, MAX_SITE_DOWN_RETRIES, PilotSessionKeeper
 from surebet.execution.pilot_store import PilotStore
+from surebet.inspector.pilot_routes import PilotApiError, _sanitize_payload
 
 NOW = 1_797_900_000.0
 BROKER = Path(__file__).resolve().parents[2] / "deploy/phase-b/pilot-broker/phaseb-exec-broker"
+SESSION_BROKER = BROKER.with_name("phaseb-pilot-broker")
 
 
 class _Bridge:
@@ -208,6 +212,74 @@ class SessionTests(unittest.TestCase):
             self.assertEqual(bridge.relogins, 1, reply)
             self.assertTrue(self.store.get_session(book).manual_vnc_required)
             self.now = NOW
+
+    def test_fork_or_transport_failure_without_submit_proof_is_never_repeated(self):
+        error = RuntimeError("helper")
+        for code in ("fork_limit_busy", "transport_error"):
+            error.code = code
+            for reply in (error, [{"ok": True, "deferred": True, "defer_reason": "fork_limit_busy"}],
+                          [{"ok": True, "deferred": True, "defer_reason": "lock_busy", "submit_started": True}]):
+                with self.subTest(code=code, reply=reply), PilotStore(":memory:", clock=lambda: self.now) as self.store:
+                    self.store.update_config({"dry_run": True, "auto_keepalive_enabled": True, "auto_relogin_enabled": True}, now_ts=NOW)
+                    bridge = _Bridge(GUEST, relogin=reply)
+                    keeper = self.keeper(bridge)
+                    for _ in range(5):
+                        keeper.run_cycle()
+                        self.now += 1300
+                    self.assertEqual(bridge.relogins, 1)
+                    self.assertTrue(self.store.get_session("Synottip").manual_vnc_required)
+                    self.now = NOW
+
+    def test_real_broker_and_keeper_send_at_most_one_login(self):
+        loader = SourceFileLoader("_session_broker_r34c", str(SESSION_BROKER))
+        broker = module_from_spec(spec_from_loader(loader.name, loader))
+        loader.exec_module(broker)
+        tmp = Path(self.enterContext(TemporaryDirectory()))
+        (tmp / "psi").write_text("some avg10=1.00 avg60=1.00 avg300=1.00 total=1\n")
+        (tmp / "mem").write_text("MemAvailable: 20000000 kB\n")
+        fork, other = "RuntimeError: can't start new thread", "RuntimeError: other"
+
+        def out(submit):
+            return json.dumps({"ok": False, "error": "relogin_error", "detail": "RuntimeError", "submit_started": submit})
+
+        for book in ("Synottip", "FortunaSK"):
+            for name, rc, stdout, stderr, once in (
+                ("sent, fork text", 12, out(True), fork, True), ("sent, other text", 12, out(True), other, True),
+                ("sent, lock code", 14, out(True), "", True), ("sent, headroom code", 11, out(True), "", True),
+                ("no JSON", 1, "", fork, True), ("broken JSON", 12, "{broken", fork, True),
+                ("flag missing", 12, '{"ok": false, "error": "relogin_error"}', fork, True),
+                ("flag not a boolean", 12, out(0), fork, True), ("not sent, fork text", 12, out(False), fork, False),
+                ("not sent, lock busy", 14, out(False), "", False),
+            ):
+                with self.subTest(book=book, case=name), PilotStore(":memory:", clock=lambda: self.now) as self.store:
+                    self.store.update_config({"dry_run": True, "auto_keepalive_enabled": True, "auto_relogin_enabled": True}, now_ts=NOW)
+                    runs = []
+
+                    def run(cmd, **_kw):
+                        runs.append(cmd)
+                        return subprocess.CompletedProcess(cmd, rc, stdout, stderr)
+
+                    handler = broker.SessionBrokerHandler(
+                        run_fn=run, use_systemd_run_for_probe=False, exec_broker_socket="", python_bin=sys.executable,
+                        cpu_psi_path=str(tmp / "psi"), meminfo_path=str(tmp / "mem"))
+                    bridge = _Bridge(GUEST)
+
+                    def login(bookmaker):
+                        reply = handler.handle({"action": "relogin", "bookmaker": bookmaker})
+                        if reply["http_status"] != 200:
+                            raise PilotApiError(reply["http_status"], reply["error"], reply.get("detail"))
+                        return _sanitize_payload(reply)
+
+                    bridge.relogin = login
+                    keeper = self.keeper(bridge, book)
+                    with patch("sys.stderr"):
+                        for _ in range(5):
+                            keeper.run_cycle(bookmakers=(book,))
+                            self.now += 60
+                    sess = self.store.get_session(book)
+                    self.assertEqual((len(runs), sess.manual_vnc_required), (1, True) if once else (5, False))
+                    self.assertEqual(sess.auto_relogin_attempted_at is not None, once)
+                    self.now = NOW
 
     def test_challenge_served_with_a_server_error_is_a_hard_stop(self):
         snap = {"logged_in": False, "gate_blocked": True, "gate_kind": "unexpected_html", "reason": "http_503",
