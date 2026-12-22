@@ -1000,7 +1000,7 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
                 cy = getattr(blocked, "cy", None)
                 data_test = el.get_attribute("data-test")
                 odds_button = data_test == "odds-button" or "odds-button" in (el.get_attribute("class") or "").split()
-                if context[3] == "PREPARE" and odds_button and not portal_present:
+                if context and context[3] == "PREPARE" and odds_button and not portal_present:
                     # Market groups slide open under the odds. Nothing was pressed, so test the same element again.
                     for _ in range(5):
                         dispose = getattr(el, "dispose_hit_proof", None)

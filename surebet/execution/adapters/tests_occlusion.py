@@ -478,6 +478,20 @@ class TestHitTargetObstruction(unittest.TestCase):
         self.assertIsNone(res.ticket_id)
         self.assertEqual(state["submit_clicks"], 0, "pre-press interception never dispatches")
 
+    def test_live_submit_covered_before_the_press_aborts_with_zero_clicks(self) -> None:
+        drv, state = _build_fortuna_match_driver(odds="2.15")
+        guard = PilotArmGuard.armed(arm_token="arm-1", env={"PHASE_B_LIVE_EXECUTION": "1"})
+        adapter = FortunaSKAdapter(drv, pilot_guard=guard, poll_interval_s=0.01)
+        prep = _prepare(adapter)
+        self.assertTrue(prep.ready, prep.reason)
+        _occlude_after(state["submit_btn"], pass_times=0)
+
+        res = adapter.submit_leg(prep, dry_run=False, leg="LEG1", receipt_timeout_s=0.05)
+
+        self.assertEqual(res.status, AdapterSubmitStatus.ABORTED)
+        self.assertIn("hit_target_blocked", res.reason)
+        self.assertEqual(state["submit_clicks"], 0)
+
     def test_postpress_driver_failure_stays_uncertain_single_click(self) -> None:
         drv, state = _build_fortuna_match_driver(odds="2.15")
         guard = PilotArmGuard.armed(arm_token="arm-1", env={"PHASE_B_LIVE_EXECUTION": "1"})
