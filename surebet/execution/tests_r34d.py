@@ -19,6 +19,10 @@ from surebet.execution.tests_r34c import GUEST, IN, NOW, _Bridge, unclear
 BUSY = {"ok": True, "deferred": True, "defer_reason": "cpu_psi_high", "relogin_attempted": False}
 
 
+FAILED = {"ok": True, "status": "needs_attention", "needs_attention": True, "manual_vnc_required": True,
+          "attention_reason": "unexpected_html", "relogin_attempted": True}
+
+
 class RestartTests(unittest.TestCase):
     def setUp(self):
         self.now = NOW
@@ -39,9 +43,7 @@ class RestartTests(unittest.TestCase):
             with self.subTest(book=book):
                 self.now = NOW
                 self.seed(book, status="logged_out", logged_in=False)
-                failed = {"ok": True, "status": "needs_attention", "needs_attention": True, "manual_vnc_required": True,
-                          "attention_reason": "unexpected_html", "relogin_attempted": True}
-                bridge = _Bridge(GUEST, relogin=[dict(failed) for _ in range(9)])
+                bridge = _Bridge(GUEST, relogin=[dict(FAILED) for _ in range(9)])
                 for _ in range(4):  # Every restart forgets the in-memory counters.
                     keeper = self.restart(bridge)
                     for _ in range(3):
@@ -57,6 +59,25 @@ class RestartTests(unittest.TestCase):
         self.restart(bridge).run_cycle(bookmakers=("Synottip",))
         self.assertTrue(self.store.get_session("Synottip").logged_in)
         self.assertEqual(bridge.relogins, 1)
+
+    def test_session_lost_right_after_a_successful_login_is_recovered(self):
+        # Production 22.12. 21:29: login ok, no good check in between, page unclear three times.
+        self.seed("MonacoBetSK")
+        bridge = _Bridge(GUEST, *[unclear("logged_in_indicator_missing")] * 3, GUEST, relogin=[dict(IN), dict(FAILED), dict(IN)])
+        keeper = self.restart(bridge)
+        keeper.run_cycle(bookmakers=("MonacoBetSK",))
+        sess = self.store.get_session("MonacoBetSK")
+        self.assertEqual((sess.logged_in, sess.auto_relogin_attempted_at), (True, sess.last_keepalive_at))
+        self.now += 700
+        for _ in range(3):
+            keeper.run_cycle(bookmakers=("MonacoBetSK",))
+            self.now += 130
+        self.assertTrue(self.store.get_session("MonacoBetSK").manual_vnc_required)
+        for _ in range(5):  # The second login fails, so there must be no third one.
+            self.now += 1300
+            keeper.run_cycle(bookmakers=("MonacoBetSK",))
+        self.assertEqual(bridge.relogins, 2)
+        self.assertTrue(self.store.get_session("MonacoBetSK").manual_vnc_required)
 
     def test_operator_logout_is_not_undone(self):
         self.seed("Tipos", status="logged_out", logged_in=False, detail="logout")

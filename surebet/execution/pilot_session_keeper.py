@@ -536,30 +536,36 @@ class PilotSessionKeeper:
         return True
 
     @staticmethod
-    def _is_unresolved(sess: SessionHealthResult) -> bool:
-        """Parked without proof of logout, gate or a submitted login since the last good check."""
+    def _last_login_worked(sess: SessionHealthResult) -> bool:
+        """No auto-login failed since the last good state. Read from the DB, so a restart grants no extra attempt."""
+        good = max((t for t in (sess.last_keepalive_at, sess.last_login_at) if t is not None), default=None)
+        tried = sess.auto_relogin_attempted_at
+        # A successful auto-login writes both times equal; a failed one leaves the good time behind.
+        return tried is None or (good is not None and tried <= good)
+
+    @classmethod
+    def _is_unresolved(cls, sess: SessionHealthResult) -> bool:
+        """Parked without proof of logout, gate or a failed login since the last good state."""
         token = _strip_gate_prefix(sess.attention_reason)
-        attempted = sess.auto_relogin_attempted_at
         return (
             sess.manual_vnc_required
             and not sess.login_active
             and sess.bookmaker in AUTO_RELOGIN_BOOKMAKERS_SET
             and (token in _INCONCLUSIVE_REASONS or token.startswith(_NOT_SUBMITTED_PREFIX))
-            and (attempted is None or (sess.last_keepalive_at is not None and attempted < sess.last_keepalive_at))
+            and cls._last_login_worked(sess)
         )
 
-    @staticmethod
-    def _login_untried(sess: SessionHealthResult) -> bool:
-        """No auto-login was submitted since the last good check. Read from the DB, so a restart grants no extra attempt."""
-        good = max((t for t in (sess.last_keepalive_at, sess.last_login_at) if t is not None), default=None)
-        tried = sess.auto_relogin_attempted_at
+    @classmethod
+    def _login_untried(cls, sess: SessionHealthResult) -> bool:
+        """A logged-out profile that may still get its one automatic login."""
         return (
             sess.bookmaker in AUTO_RELOGIN_BOOKMAKERS_SET
             and not sess.manual_vnc_required
             and not sess.login_active
             and sess.detail != "logout"  # The operator logged out on purpose.
-            and good is not None  # A profile that never held a session is the operator's to log in.
-            and (tried is None or tried < good)
+            # A profile that never held a session is the operator's to log in.
+            and (sess.last_keepalive_at is not None or sess.last_login_at is not None)
+            and cls._last_login_worked(sess)
         )
 
     def _is_due_for_periodic(self, sess: SessionHealthResult, interval_sec: int, now: float) -> bool:
