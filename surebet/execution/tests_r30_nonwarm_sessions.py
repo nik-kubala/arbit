@@ -418,7 +418,7 @@ class TestR30KeeperTransientAndStartupReconcile(unittest.TestCase):
                     self.assertEqual(bridge.calls, [])
                     self.assertFalse(store.get_session(bm).logged_in)
 
-    def test_startup_reconcile_recovers_unexpected_html_to_honest_logged_out(self) -> None:
+    def test_guest_after_unexpected_html_stays_parked_for_the_operator(self) -> None:
         bridge = _FakeBridge({
             "Synottip": {
                 "ok": True,
@@ -445,11 +445,11 @@ class TestR30KeeperTransientAndStartupReconcile(unittest.TestCase):
             )
             keeper = PilotSessionKeeper(store, bridge, telegram_notifier=tg, clock=lambda: NOW, sleep_fn=lambda _: None)
             r1 = keeper.run_cycle(now_ts=NOW, force=False, bookmakers=("Synottip",))
-            self.assertEqual(r1["Synottip"]["outcome"], "logged_out")
+            self.assertEqual(r1["Synottip"]["outcome"], "manual_vnc_required")
             sess = store.get_session("Synottip")
             self.assertFalse(sess.logged_in)
-            self.assertFalse(sess.manual_vnc_required)
-            self.assertEqual(sess.status.value, "logged_out")
+            self.assertTrue(sess.manual_vnc_required)
+            self.assertEqual(sess.attention_reason, "unexpected_html")
             self.assertEqual(tg.alerts, [])
             # Strictly 1-shot per boot.
             r2 = keeper.run_cycle(now_ts=NOW + 60.0, force=False, bookmakers=("Synottip",))

@@ -1422,7 +1422,7 @@ class TestPilotBroker(unittest.TestCase):
 
 
 class TestExecBrokerR27DryOnlyPairs(unittest.TestCase):
-    """R27: WARM stays pair-only; all 21 pairs dry-run; 19 non-FN pairs locked dry-only."""
+    """All 15 Slovak pairs dry-run; the 14 non-FN pairs are locked dry-only; Stake is excluded."""
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -1505,7 +1505,7 @@ class TestExecBrokerR27DryOnlyPairs(unittest.TestCase):
                                 })
                                 self.assertFalse(denied["ok"], (pair, forbidden_op, denied))
                         # Second prepare_parallel (retry) must be blocked.
-                        if pair in (("FortunaSK", "Synottip"), ("TipsportSK", "Stake"), ("Stake", "MonacoBetSK"), ("Tipos", "Synottip")):
+                        if pair in (("FortunaSK", "Synottip"), ("TipsportSK", "MonacoBetSK"), ("Tipos", "Synottip")):
                             legs = {
                                 bk: {
                                     "match_url": self.exec_mod.DEFAULT_SESSION_URLS[bk],
@@ -1539,13 +1539,17 @@ class TestExecBrokerR27DryOnlyPairs(unittest.TestCase):
                         if bk in NON_LIVE_BOOKMAKERS:
                             self.assertFalse(pool.has_active_slot(bk))
 
+                stake = handler.handle({"op": "start_attempt", "attempt_id": "stake", "dry_run": True,
+                                        "pair": ["TipsportSK", "Stake"]})
+                self.assertFalse(stake["ok"])
+
                 # Live env lock blocks every non-FN pair even when dry_run=True
                 handler._env["PHASE_B_LIVE_EXECUTION"] = "1"
                 denied_env = handler.handle({
                     "op": "start_attempt",
                     "attempt_id": "r27-env-live-blocked",
                     "dry_run": True,
-                    "pair": ["TipsportSK", "Stake"],
+                    "pair": ["TipsportSK", "MonacoBetSK"],
                 })
                 self.assertFalse(denied_env["ok"])
                 self.assertEqual(denied_env["error"], "dry_only")

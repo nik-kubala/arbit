@@ -364,7 +364,8 @@ class TestPilotSessionKeeper(unittest.TestCase):
             self.assertEqual(lost["NikeSK"]["outcome"], "logged_out")
             self.assertEqual(sum("mem_low" in line for line in logs.output), 1)
             self.assertTrue(any("via=session" in line and "logged_out" in line and "2040" in line for line in logs.output))
-            self.assertEqual(keeper.run_cycle(now_ts=now + 3600, bookmakers=("NikeSK",)), {})
+            # Auto-login is off: a later check may find the operator's login, but never logs in itself.
+            keeper.run_cycle(now_ts=now + 3600, bookmakers=("NikeSK",))
             keeper.run_cycle(now_ts=now + 3610, force=True, bookmakers=("NikeSK",))
             self.assertEqual(len(tg.sent), 1)
             self.assertFalse(store.get_config().halted)
@@ -392,7 +393,8 @@ class TestPilotSessionKeeper(unittest.TestCase):
                 self.assertFalse(sess.logged_in)
                 self.assertEqual(sess.keepalive_status, "deferred_cpu_psi")
                 self.assertIsNone(sess.auto_relogin_attempted_at)
-                keeper.run_cycle(now_ts=now + 930, bookmakers=(bm,))
+                self.assertEqual(keeper.run_cycle(now_ts=now + 930, bookmakers=(bm,)), {})
+                keeper.run_cycle(now_ts=now + 1200, bookmakers=(bm,))
                 self.assertTrue(store.get_session(bm).logged_in)
                 self.assertEqual(bridge.calls[2:], [("keepalive", bm)] + ([] if recovered else [("relogin", bm)]))
 

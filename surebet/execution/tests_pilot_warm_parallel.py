@@ -147,6 +147,7 @@ class _FakeWarmAdapter:
         self.prepare_calls: list[dict[str, Any]] = []
         self.recheck_calls: list[dict[str, Any]] = []
         self.clear_betslip_calls: int = 0
+        self.slip_empty = True
         self.submit_calls: list[dict[str, Any]] = []
         self.ticket_seq = 0
         self.cancel_calls: list[dict[str, Any]] = []
@@ -171,7 +172,11 @@ class _FakeWarmAdapter:
         self.event_log.append(("clear_betslip", self.bookmaker, time.monotonic()))
         if self.clear_raises:
             raise RuntimeError("clear_betslip_boom")
+        self.slip_empty = self.clear_result
         return self.clear_result
+
+    def _confirmed_empty(self):
+        return self.slip_empty, "ok" if self.slip_empty else "betslip_has_existing_legs:1"
 
     def clear_prepared_leg(self, prepared, *, audit=None):
         # Like the real adapters, a correction (new odds, stake cap) still owns the leg it picked.
@@ -197,6 +202,7 @@ class _FakeWarmAdapter:
         t0 = time.monotonic()
         started_wall = float(self._clock())
         self.event_log.append(("prepare_start", self.bookmaker, t0))
+        self.slip_empty = False
         self.prepare_calls.append(
             {
                 "match_url": match_url,

@@ -845,7 +845,7 @@ class TestSessionPilotLocks(unittest.TestCase):
                 sport="soccer",
                 market="totals",
                 unverified_pilot_override=False,
-                pair=("Synottip", "Stake"),
+                pair=("MonacoBetSK", "Synottip"),
             )
         store.update_config({"mode": "dry_run"}, now_ts=T0)
         with self.assertRaises(PilotConflictError):
@@ -858,9 +858,9 @@ class TestSessionPilotLocks(unittest.TestCase):
                 sport="soccer",
                 market="totals",
                 unverified_pilot_override=False,
-                pair=("Synottip", "Stake"),
+                pair=("MonacoBetSK", "Synottip"),
             )
-        for bm in ("Synottip", "Stake"):
+        for bm in ("Synottip", "MonacoBetSK"):
             store.update_session_state(
                 bm,
                 SessionHealthResult(bookmaker=bm, status=PilotSessionStatus.LOGGED_IN, logged_in=True, checked_at=T0),
@@ -875,7 +875,7 @@ class TestSessionPilotLocks(unittest.TestCase):
             sport="soccer",
             market="totals",
             unverified_pilot_override=False,
-            pair=("Synottip", "Stake"),
+            pair=("MonacoBetSK", "Synottip"),
         )
 
 

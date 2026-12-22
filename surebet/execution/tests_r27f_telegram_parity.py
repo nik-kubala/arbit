@@ -933,7 +933,7 @@ class TestDispatcherCooldownAndSkipRetention(unittest.TestCase):
                 self.assertEqual(na.prepare_calls[0].match_name, "Piacenza – Tinet Prata Di Pordenone")
                 self.assertIn("identity_team_mismatch", res.live_would_skip_reasons)
             finally:
-                engine.journal.close()
+                eng.journal.close()
                 store.close()
 
 

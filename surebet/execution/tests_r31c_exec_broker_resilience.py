@@ -506,7 +506,8 @@ class TestR31cExecBrokerResilience(unittest.TestCase):
                     patch.object(self.mod, "_extract_shell_balance_minor") as mock_bal,
                 ):
                     res = self.mod._check_tier23_shell_session_health(bk, drv, ad, {"status": 200})
-                self.assertEqual(res.status, SessionHealthStatus.LOGGED_OUT)
+                # Neither account nor login link: proof of nothing, so no auto-login may follow.
+                self.assertEqual(res.status, SessionHealthStatus.NEEDS_ATTENTION)
                 self.assertFalse(res.logged_in)
                 self.assertIsNone(res.balance_minor)
                 mock_bal.assert_not_called()
@@ -522,7 +523,7 @@ class TestR31cExecBrokerResilience(unittest.TestCase):
             patch.object(self.mod.time, "sleep") as mock_sleep,
         ):
             res = self.mod._check_tier23_shell_session_health("Stake", drv_no_wait, ad_stake, {"status": 200})
-        self.assertEqual(res.status, SessionHealthStatus.LOGGED_OUT)
+        self.assertEqual(res.status, SessionHealthStatus.NEEDS_ATTENTION)
         self.assertEqual(mock_sleep.call_count, 26)
         self.assertTrue(all(c.args == (0.15,) for c in mock_sleep.call_args_list))
 
