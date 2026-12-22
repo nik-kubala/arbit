@@ -773,6 +773,9 @@ class TestPilotEnginePreExecReloginHook(unittest.TestCase):
                 self.assertTrue(store.get_config().halted)
 
                 # Reset via manual VNC check + acknowledge halt -> now test Case 2: Pre-exec relogin SUCCEEDS!
+                now += 1300  # Two submitted logins are always at least 1200 s apart.
+                store.update_session_state("FortunaSK", {"status": "logged_in", "logged_in": True, "balance_minor": 5000,
+                                                         "last_checked_at": now}, now_ts=now)
                 store.update_session_state(
                     "NikeSK",
                     {"status": "logged_in", "logged_in": True, "balance_minor": 5000, "last_checked_at": now + 20},
@@ -799,6 +802,10 @@ class TestPilotEnginePreExecReloginHook(unittest.TestCase):
                 self.assertFalse(store.get_config().halted)
 
                 # Case 3: Pre-exec relogin deferred by CPU PSI -> aborts cleanly WITHOUT halting or burning cooldown!
+                now += 1300
+                for book in ("FortunaSK", "NikeSK"):
+                    store.update_session_state(book, {"status": "logged_in", "logged_in": True, "balance_minor": 5000,
+                                                      "last_checked_at": now + 30}, now_ts=now + 30)
                 bridge.relogin_replies["NikeSK"] = [
                     {"ok": True, "deferred": True, "defer_reason": "cpu_psi_high", "keepalive_status": "deferred_cpu_psi"}
                 ]

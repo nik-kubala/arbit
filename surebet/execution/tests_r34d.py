@@ -32,7 +32,7 @@ class RestartTests(unittest.TestCase):
 
     def seed(self, book, **state):
         self.store.update_session_state(book, {**IN, "last_checked_at": NOW - 9000, "last_keepalive_at": NOW - 9000}, now_ts=NOW - 9000)
-        self.store.update_session_state(book, {"last_checked_at": NOW - 7000, **state}, now_ts=NOW - 7000)
+        self.store.update_session_state(book, {**IN, "last_checked_at": NOW - 7000, **state}, now_ts=NOW - 7000)
 
     def restart(self, bridge):
         return PilotSessionKeeper(self.store, bridge, clock=lambda: self.now, sleep_fn=lambda _s: None,
@@ -78,6 +78,97 @@ class RestartTests(unittest.TestCase):
             keeper.run_cycle(bookmakers=("MonacoBetSK",))
         self.assertEqual(bridge.relogins, 2)
         self.assertTrue(self.store.get_session("MonacoBetSK").manual_vnc_required)
+
+    def test_bookmaker_that_keeps_ending_sessions_gets_a_bounded_number_of_logins(self):
+        for book, checks in (("MonacoBetSK", (GUEST,)), ("MonacoBetSK", (unclear("logged_in_indicator_missing"),) * 3 + (GUEST,)), ("FortunaSK", (GUEST,))):
+            with self.subTest(book=book, checks=len(checks)):
+                self.setUp()
+                self.seed(book)
+                bridge, logins = _Bridge(*checks), []
+                scripted = bridge.check
+                bridge.check = bridge.keepalive = lambda b: scripted(b) if b == book else {"ok": True, "bookmaker": b, **GUEST}
+                keeper = self.restart(bridge)
+                while self.now < NOW + 80000:
+                    before = bridge.relogins
+                    keeper.run_cycle()  # As the service loop does: the keeper itself picks the books.
+                    if bridge.relogins > before:
+                        logins.append(self.now)
+                        bridge.checks = list(checks)
+                        keeper = self.restart(bridge)  # A restart must not reset the limit.
+                    self.now += 30
+                self.assertEqual(len(logins), 12)
+                self.assertGreaterEqual(min(b - a for a, b in zip(logins, logins[1:])), 1200)
+                sess = self.store.get_session(book)
+                self.assertEqual((sess.manual_vnc_required, sess.attention_reason), (True, "auto_relogin_daily_limit"))
+
+    def test_login_interrupted_by_a_crash_is_counted_and_never_repeated(self):
+        class Killed(BaseException):
+            pass
+
+        for book, was_in in (("FortunaSK", True), ("Synottip", True), ("Synottip", False), ("MonacoBetSK", False)):
+            with self.subTest(book=book, was_in=was_in):
+                self.setUp()
+                self.seed(book, **({} if was_in else {"status": "logged_out", "logged_in": False}))
+                bridge = _Bridge(GUEST)
+                submit = bridge.relogin
+
+                def crash(bookmaker):
+                    submit(bookmaker)
+                    raise Killed
+
+                bridge.relogin = crash
+                with self.assertRaises(Killed):
+                    self.restart(bridge).run_cycle(bookmakers=(book,))
+                self.assertEqual(self.store.count_auto_logins(book, since=NOW - 1), 1)
+                bridge.relogin = submit
+                for _ in range(3):
+                    keeper = self.restart(bridge)
+                    for _ in range(4):
+                        keeper.run_cycle(bookmakers=(book,))
+                        self.now += 1300
+                self.assertEqual(bridge.relogins, 1)
+                sess = self.store.get_session(book)
+                self.assertEqual((sess.manual_vnc_required, sess.attention_reason), (True, "auto_relogin_outcome_unknown"))
+
+    def test_login_stop_before_an_attempt_is_recorded_and_reported_once(self):
+        for reason in ("auto_relogin_daily_limit", "auto_relogin_outcome_unknown"):
+            with self.subTest(reason=reason):
+                self.setUp()
+                for book in ("FortunaSK", "NikeSK"):
+                    self.store.update_session_state(book, {**IN, "balance_minor": 5000, "last_checked_at": NOW,
+                                                           "last_keepalive_at": NOW - 70000, "last_login_at": NOW - 70000}, now_ts=NOW)
+                logins = 12 if reason == "auto_relogin_daily_limit" else 1
+                for i in range(logins):
+                    self.store.reserve_auto_login("FortunaSK", now_ts=NOW - 60000 + i)
+                if logins == 12:
+                    self.store.update_session_state("FortunaSK", {**IN, "last_checked_at": NOW, "last_keepalive_at": NOW}, now_ts=NOW)
+                alerts = []
+                tg = SimpleNamespace(notify_session_vnc_required=lambda **k: alerts.append((k["reason"], k["pilot_halted"])))
+                bridge = _Bridge(GUEST)
+                with patch.dict("os.environ", {"PHASE_B_LIVE_EXECUTION": "1"}):
+                    self.store.update_config({"dry_run": False, "live_enabled": True}, now_ts=NOW)
+                    keeper = PilotSessionKeeper(self.store, bridge, clock=lambda: self.now, sleep_fn=lambda _s: None, telegram_notifier=tg)
+                    sess, sent = keeper.attempt_preexec_relogin("FortunaSK")
+                    self.assertEqual((sess.manual_vnc_required, sess.logged_in, sess.attention_reason, sent), (True, False, reason, True))
+                    self.assertTrue(self.store.get_config().halted)
+                    self.now += 100000  # The day passing by does not lift the stop.
+                    self.assertEqual(keeper.attempt_preexec_relogin("FortunaSK"), (None, False))
+                    for _ in range(3):
+                        keeper.run_cycle(bookmakers=("FortunaSK",))
+                        self.now += 1300
+                self.assertEqual((alerts, bridge.relogins), ([(reason, True)], 0))
+                self.assertTrue(self.store.get_session("FortunaSK").manual_vnc_required)
+
+    def test_login_that_was_never_sent_costs_nothing(self):
+        for reply in ({"status": "needs_attention", "needs_attention": True, "relogin_attempted": False,
+                       "auto_relogin_reason": "relogin_not_submitted:login_form_not_found"},
+                      {**IN, "relogin_attempted": False}):
+            with self.subTest(reply=reply["status"]):
+                self.setUp()
+                self.seed("Synottip")
+                self.restart(_Bridge(GUEST, relogin=[reply])).run_cycle(bookmakers=("Synottip",))
+                self.assertEqual(self.store.count_auto_logins("Synottip", since=0), 0)
+                self.assertIsNone(self.store.get_session("Synottip").auto_relogin_attempted_at)
 
     def test_unclear_page_gets_a_cold_read_as_soon_as_the_last_login_is_old_enough(self):
         for login_age, wait in ((5000, 0), (0, 1200)):

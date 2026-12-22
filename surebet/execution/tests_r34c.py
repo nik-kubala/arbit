@@ -135,6 +135,7 @@ class SessionTests(unittest.TestCase):
     def test_crash_before_submit_is_not_an_attempt_but_unknown_is(self):
         for code, expected in (("relogin_not_submitted:cdp_timeout", 3), ("relogin_failed:cdp_timeout", 1), ("vnc_helper_timeout", 1)):
             with self.subTest(code=code):
+                self.setUp()  # Login records are durable, so each case needs its own store.
                 error = RuntimeError("helper")
                 error.code = code
                 bridge = _Bridge(GUEST, relogin=error)
@@ -144,7 +145,6 @@ class SessionTests(unittest.TestCase):
                     self.now += 1300
                 self.assertEqual(bridge.relogins, expected)
                 self.assertEqual(self.store.get_session("Tipos").attention_reason, code)
-                self.now = NOW
 
     def test_parked_rechecks_are_bounded(self):
         error = RuntimeError("helper")

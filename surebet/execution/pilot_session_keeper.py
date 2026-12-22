@@ -91,6 +91,8 @@ _NOT_SUBMITTED_PREFIX = "relogin_not_submitted:"
 MAX_INCONCLUSIVE_CHECKS: int = 3
 SITE_DOWN_RETRY_SEC: float = 300.0
 MAX_SITE_DOWN_RETRIES: int = 12  # One hour, then the outage is reported instead of retried.
+_LOGIN_STOPS: tuple[str, ...] = ("auto_relogin_outcome_unknown", "auto_relogin_daily_limit")
+MAX_AUTO_LOGINS_PER_DAY: int = 12  # Submitted logins per bookmaker in 24 h, successful ones too.
 MAX_PARKED_CHECKS: int = 6  # About two hours of 20 min cooldowns, then only the operator can wake it.
 _STARTUP_RECONCILE_ALLOWED_REASONS: frozenset[str] = frozenset(
     {
@@ -555,9 +557,9 @@ class PilotSessionKeeper:
             and cls._last_login_worked(sess)
         )
 
-    @classmethod
-    def _login_untried(cls, sess: SessionHealthResult) -> bool:
-        """A logged-out profile that may still get its one automatic login."""
+    @staticmethod
+    def _login_recoverable(sess: SessionHealthResult) -> bool:
+        """A logged-out profile to look at again: for its automatic login, or to report one with an unknown outcome."""
         return (
             sess.bookmaker in AUTO_RELOGIN_BOOKMAKERS_SET
             and not sess.manual_vnc_required
@@ -565,7 +567,6 @@ class PilotSessionKeeper:
             and sess.detail != "logout"  # The operator logged out on purpose.
             # A profile that never held a session is the operator's to log in.
             and (sess.last_keepalive_at is not None or sess.last_login_at is not None)
-            and cls._last_login_worked(sess)
         )
 
     def _is_due_for_periodic(self, sess: SessionHealthResult, interval_sec: int, now: float) -> bool:
@@ -588,7 +589,7 @@ class PilotSessionKeeper:
             # A local deferral never attempted login. Require fresh guest proof before trying it.
             if sess.detail == "guest_relogin_deferred" and sess.keepalive_status.startswith("deferred_"):
                 return sess.bookmaker in AUTO_RELOGIN_BOOKMAKERS_SET
-            return self._login_untried(sess) and (sess.checked_at is None or now - sess.checked_at >= period)
+            return self._login_recoverable(sess) and (sess.checked_at is None or now - sess.checked_at >= period)
         candidates = [t for t in (sess.checked_at, sess.last_keepalive_at) if t is not None]
         if not candidates:
             return True
@@ -608,8 +609,15 @@ class PilotSessionKeeper:
             return False, "relogin_unsupported"
         if sess.manual_vnc_required and not self._is_unresolved(sess):
             return False, "manual_vnc_required"
-        if sess.auto_relogin_cooldown_until is not None and now < float(sess.auto_relogin_cooldown_until):
+        if not sess.manual_vnc_required and not self._last_login_worked(sess):
+            return False, "auto_relogin_outcome_unknown"  # Reserved, then the process died: never submit again blindly.
+        # A bookmaker that keeps ending good sessions must not get a login every few minutes either.
+        paused_until = max(float(sess.auto_relogin_cooldown_until or 0.0),
+                           float(sess.auto_relogin_attempted_at or 0.0) + self._relogin_cooldown_sec)
+        if now < paused_until:
             return False, "cooldown_active"
+        if self._store.count_auto_logins(sess.bookmaker, since=now - 86400.0) >= MAX_AUTO_LOGINS_PER_DAY:
+            return False, "auto_relogin_daily_limit"
         return True, "ok"
 
     def _execute_single_relogin(
@@ -623,12 +631,16 @@ class PilotSessionKeeper:
 
         Returns ``(outcome_dict, updated_session_or_None, telegram_sent)``.
         """
+        # Durable before the browser can submit. Only a proven "nothing was sent" gives the attempt back.
+        self._store.reserve_auto_login(bookmaker, now_ts=now)
+        previous = prev_sess.auto_relogin_attempted_at
         try:
             rel = self._call_bridge_relogin(bookmaker)
         except Exception as exc:
             is_def, def_st, def_reason = self._classify_defer_exc(exc)
             # A process or transport failure can also hit after the submit, so it never proves a clean deferral.
             if is_def and def_reason not in _FORK_BUSY_CODES | _TRANSIENT_GATE_KINDS:
+                self._store.release_auto_login(bookmaker, reserved_at=now, previous=previous)
                 self._store.record_keepalive_defer(bookmaker, status=def_st, reason=def_reason, now_ts=now)
                 return (
                     {
@@ -645,6 +657,8 @@ class PilotSessionKeeper:
             reason = str(getattr(exc, "code", "") or "relogin_error").strip() or "relogin_error"
             # The helper proves it died before the one submit click. Anything else counts as an attempt.
             attempted = not reason.startswith(_NOT_SUBMITTED_PREFIX)
+            if not attempted:
+                self._store.release_auto_login(bookmaker, reserved_at=now, previous=previous)
             sess_after, halted = self._store.record_relogin_failure(
                 bookmaker,
                 reason=reason,
@@ -680,6 +694,8 @@ class PilotSessionKeeper:
                        and (def_reason not in _FORK_BUSY_CODES or rel.get("submit_started") is False)
                        and not rel.get("needs_attention") and not rel.get("manual_vnc_required")
                        and rel.get("gate_kind") in (None, "", "none"))
+        if clean_defer or (rel.get("relogin_attempted") is False and not rel.get("submit_clicks") and not rel.get("submit_started")):
+            self._store.release_auto_login(bookmaker, reserved_at=now, previous=previous)
         if (clean_defer and def_reason in _TRANSIENT_GATE_KINDS | _FORK_BUSY_CODES
                 and self._site_down_too_long(bookmaker, now)):
             clean_defer = False
@@ -1020,7 +1036,7 @@ class PilotSessionKeeper:
                     and not force
                     and sess.detail != "guest_relogin_deferred"
                     and not was_unresolved
-                    and not self._login_untried(sess)
+                    and not self._login_recoverable(sess)
                 )
             )
         ):
@@ -1163,6 +1179,20 @@ class PilotSessionKeeper:
                 outcome["logged_in"] = False
             return outcome, True
 
+        if skip_reason in _LOGIN_STOPS:
+            self._park_login_stop(bookmaker, skip_reason, now, sess_fresh)
+            return (
+                {
+                    "bookmaker": bookmaker,
+                    "outcome": "manual_vnc_required",
+                    "logged_in": False,
+                    "relogin_attempted": False,
+                    "manual_vnc_required": True,
+                    "detail": skip_reason,
+                },
+                True,
+            )
+
         if skip_reason in ("cooldown_active", "manual_vnc_required"):
             self._store.update_session_state(
                 bookmaker,
@@ -1290,6 +1320,7 @@ class PilotSessionKeeper:
                             or self._needs_startup_reconcile(s)
                             or self._is_unresolved(s)
                             or s.detail == "guest_relogin_deferred"
+                            or self._login_recoverable(s)
                         )
                     )
             for bm in targets:
@@ -1310,6 +1341,26 @@ class PilotSessionKeeper:
             if locked:
                 self._session_lock.release()
 
+    def _park_login_stop(
+        self, bookmaker: str, reason: str, now: float, prev: SessionHealthResult
+    ) -> tuple[SessionHealthResult, bool]:
+        """No further automatic login: only a proven login or the operator lifts this. Caller holds the session lock."""
+        sess, halted = self._store.record_relogin_failure(
+            bookmaker,
+            reason=reason,
+            cooldown_sec=self._relogin_cooldown_sec,
+            auto_relogin_attempted=False,
+            now_ts=now,
+        )
+        return sess, self._notify_vnc_once(
+            bookmaker,
+            reason,
+            auto_relogin_attempted=False,
+            pilot_halted=halted,
+            prev_manual_vnc=prev.manual_vnc_required,
+            prev_logged_in=prev.logged_in,
+        )
+
     def attempt_preexec_relogin(
         self,
         bookmaker: str,
@@ -1325,8 +1376,8 @@ class PilotSessionKeeper:
         now = float(self._clock()) if now_ts is None else float(now_ts)
         cfg = self._store.get_config()
         sess = self._store.get_session(bm)
-        can_relogin, _skip_reason = self._can_attempt_relogin(cfg.auto_relogin_enabled, sess, now)
-        if not can_relogin:
+        can_relogin, skip_reason = self._can_attempt_relogin(cfg.auto_relogin_enabled, sess, now)
+        if not can_relogin and skip_reason not in _LOGIN_STOPS:
             return None, False
 
         if not self._session_lock.acquire(blocking=False):
@@ -1335,7 +1386,9 @@ class PilotSessionKeeper:
             # Re-verify after acquiring lock
             cfg2 = self._store.get_config()
             sess2 = self._store.get_session(bm)
-            can2, _ = self._can_attempt_relogin(cfg2.auto_relogin_enabled, sess2, now)
+            can2, skip2 = self._can_attempt_relogin(cfg2.auto_relogin_enabled, sess2, now)
+            if skip2 in _LOGIN_STOPS:
+                return self._park_login_stop(bm, skip2, now, sess2)
             if not can2:
                 return None, False
             outcome, updated_sess, tg_sent = self._execute_single_relogin(bm, now=now, prev_sess=sess2)

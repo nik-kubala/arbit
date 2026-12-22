@@ -112,6 +112,8 @@ _ANOMALY_LABELS_SK: dict[str, str] = {
 }
 
 _VNC_REQUIRED_REASONS_SK: dict[str, str] = {
+    "auto_relogin_outcome_unknown": "Výsledok posledného automatického prihlásenia sa nepodarilo zistiť",
+    "auto_relogin_daily_limit": "Denný strop automatických prihlásení je vyčerpaný, stávkovňa opakovane ukončuje reláciu",
     "autofill_empty": "Chrome Password Manager nevyplnil prihlasovacie údaje (prázdne polia)",
     "login_form_not_found": "Prihlasovací formulár sa na stránke nenašiel",
     "login_failed": "Automatické prihlásenie zlyhalo (účet ostal odhlásený)",

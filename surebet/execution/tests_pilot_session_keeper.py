@@ -141,6 +141,15 @@ class _All7StoreContract:
         )
         return sess
 
+    def reserve_auto_login(self, bookmaker: str, **kwargs: Any) -> None:
+        self._store.reserve_auto_login(bookmaker, **kwargs)
+
+    def release_auto_login(self, bookmaker: str, **kwargs: Any) -> None:
+        self._store.release_auto_login(bookmaker, **kwargs)
+
+    def count_auto_logins(self, bookmaker: str, *, since: float) -> int:
+        return self._store.count_auto_logins(bookmaker, since=since)
+
     def record_relogin_failure(
         self,
         bookmaker: str,

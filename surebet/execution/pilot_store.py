@@ -1721,6 +1721,38 @@ class PilotStore:
                 raise
             return self._read_session_tx(bm)
 
+    def _mark_auto_login(self, bookmaker: str, event: str, at: float, attempted_at: float | None) -> None:
+        bm = validate_auto_relogin_bookmaker(bookmaker)
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute(
+                    "UPDATE pilot_sessions SET auto_relogin_attempted_at = ? WHERE bookmaker = ?", (attempted_at, bm))
+                self._append_event_tx(event, at, {"bookmaker": bm})
+                self._conn.execute("COMMIT")
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
+
+    def reserve_auto_login(self, bookmaker: str, *, now_ts: float | None = None) -> None:
+        """Count one automatic login before it can be submitted, so a crash can never hide it."""
+        now = self._now(now_ts)
+        self._mark_auto_login(bookmaker, "auto_login_reserved", now, now)
+
+    def release_auto_login(self, bookmaker: str, *, reserved_at: float, previous: float | None) -> None:
+        """Give the reservation back. Call only with proof that no login was submitted."""
+        self._mark_auto_login(bookmaker, "auto_login_released", reserved_at, previous)
+
+    def count_auto_logins(self, bookmaker: str, *, since: float) -> int:
+        with self._lock:
+            return int(self._conn.execute(
+                "SELECT COALESCE(SUM(CASE event_type WHEN 'auto_login_reserved' THEN 1 WHEN 'auto_login_released' THEN -1 "
+                "ELSE 0 END), 0) FROM pilot_config_events "
+                "WHERE recorded_at > ? AND json_extract(details_json, '$.bookmaker') = ?",
+                (float(since), validate_session_bookmaker(bookmaker)),
+            ).fetchone()[0])
+
     def record_relogin_failure(
         self,
         bookmaker: str,

@@ -89,6 +89,8 @@ const KEEPALIVE_STATUS_LABELS_SK = Object.freeze({
 
 const AUTO_RELOGIN_REASON_LABELS_SK = Object.freeze({
   ok: "Auto-relogin úspešný",
+  auto_relogin_outcome_unknown: "Výsledok posledného automatického prihlásenia nie je známy",
+  auto_relogin_daily_limit: "Denný strop automatických prihlásení je vyčerpaný",
   autofill_empty: "Chrome autofill nevyplnil prihlasovacie údaje",
   challenge_2fa: "Vyžaduje 2FA / SMS overenie",
   captcha: "Zachytila sa CAPTCHA",
