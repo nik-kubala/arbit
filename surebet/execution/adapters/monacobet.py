@@ -1639,6 +1639,9 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
     BOOKMAKER = 'MonacoBetSK'
     _payout_may_blur = True
     _miss = 'selection_not_found'
+    # A slip row carries no fixture ID, only a short number that may be reused. That cannot prove a leg
+    # left by an earlier attempt is ours, so such a leg stays: BETSLIP_NOT_EMPTY until someone removes it.
+    clear_owned_leg = None
 
     def __init__(self, driver, **kwargs):
         if not isinstance(driver, ActiveCdpPageDriver):
@@ -2514,7 +2517,7 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
             if leg_el._driver is not frame or (self._detail_spec and not _oopif_has_match_code(url, self._event_id)):
                 info['suspended'] = True
                 return info
-            snap = _evaluate(leg_el, '''leg => {
+            whole, labels, ticket = _evaluate(leg_el, '''leg => {
               ''' + _IS_VIS_JS + '''
               const visible = (root, sel) => Array.from(root.querySelectorAll(sel)).filter(isVis);
               const counts = visible(document, 'span.ticket-header--matches-nmb');
@@ -2522,18 +2525,20 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
               const teams = visible(leg, '.ticket-match-teams--team');
               const away = teams.filter(t => t.classList.contains('away'));
               const tips = visible(leg, '.ticket-match-tip');
-              if (!leg.isConnected || legs.length !== 1 || legs[0] !== leg ||
-                  counts.length !== 1 || counts[0].innerText.trim() !== '1' ||
-                  teams.length !== 2 || away.length !== 1 || tips.length !== 1 ||
-                  visible(leg, '.suspended, [data-suspended="true"], .tip-error, .error').length) return null;
-              return [teams.find(t => t !== away[0]).innerText, away[0].innerText, tips[0].innerText];
+              const labels = teams.length === 2 && away.length === 1 && tips.length === 1
+                ? [teams.find(t => t !== away[0]), away[0], tips[0]].map(e => e.innerText.trim()) : null;
+              const whole = !!labels && leg.isConnected && legs.length === 1 && legs[0] === leg &&
+                  counts.length === 1 && counts[0].innerText.trim() === '1' &&
+                  !visible(leg, '.suspended, [data-suspended="true"], .tip-error, .error').length;
+              return [whole, labels, leg.closest('ds-ticket-match')?.id ?? null];
             }''')
-            if not snap:
+            st, tip_text = (labels[:2], labels[2]) if labels else (None, None)
+            if not whole:
                 info['suspended'] = True
-                self._set_tip(info, self._slip_teams(leg_el), _one_text(leg_el, '.ticket-match-tip'))
+                self._set_tip(info, st, tip_text, ticket)
                 return info
-            st, tip_text = snap[:2], snap[2]
         else:
+            ticket = None
             counts = [el for el in frame.query_all('span.ticket-header--matches-nmb') if el.is_visible()]
             st = self._slip_teams(leg_el)
             tip_els = [el for el in leg_el.query_all('.ticket-match-tip') if el.is_visible()]
@@ -2545,7 +2550,7 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
                 return info
             tip_text = tip_els[0].inner_text()
         _home, _away, market, selection, selection_id, _tip = self._target
-        market_label, tip_token, line_val, odd_val = self._set_tip(info, st, tip_text)
+        market_label, tip_token, line_val, odd_val = self._set_tip(info, st, tip_text, ticket)
         info['live_odds'] = odd_val
         info['match_text'] = f'{st[0]} - {st[1]}'
         info['market_text'] = market_label or ''
@@ -2559,13 +2564,16 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
         info['selection_text'] = selection
         return info
 
-    def _set_tip(self, info, teams, tip_text):
+    def _set_tip(self, info, teams, tip_text, ticket=None):
         """Key of the row and whether it names our target. A suspended row still has to prove both."""
         market_label, tip_token, line_val, odd_val = parsed = _parse_monaco_tip_detail(tip_text)
         if not teams or not tip_token:
             info['own_row'] = False
             return parsed
-        info['slip_key'] = [*teams, market_label, tip_token, None if line_val is None else str(line_val)]
+        # Used only within the attempt that clicked. The labels are the same in a rematch, so a row
+        # whose parent lost or changed its "<number>-ticket" ID is no longer the one we marked.
+        if re.fullmatch(r'[0-9]+-ticket', ticket or ''):
+            info['slip_key'] = [ticket, *teams, market_label, tip_token, None if line_val is None else str(line_val)]
         row_home, row_away, market, _selection, _selection_id, expected_tip = self._target
         outcome_kind = self._target_outcome_kind or '1x2'
         tip_ok = _tip_token_matches_expected(tip_token, expected_tip, outcome_kind, row_home, row_away)

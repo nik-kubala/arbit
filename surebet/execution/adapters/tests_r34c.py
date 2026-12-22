@@ -1,18 +1,16 @@
 """R34c on a real offline Chromium: re-priced and suspended slips, sticky header, Angular's own URL echo."""
 from decimal import Decimal
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from playwright.sync_api import sync_playwright
-
-from tools.e2e.mock_bookmakers import chromium_executable
 from . import tests_r34a2_monacobet as shell
 from ..pilot_outcome import classify_attempt
 from . import relogin
 from .base import AdapterPrepareStatus, _LegMark, _leg_key
-from .driver import ActiveCdpElement, ElementClickInterceptedError, PlaywrightElement
+from .driver import ActiveCdpElement, ElementClickInterceptedError
 from .fortuna import FORTUNA_ACTIVE_SELECTORS, FortunaSKAdapter, _dismiss_context
-from .monacobet import MonacoBetDryRunAdapter
+from .monacobet import MONACOBET_DRY_RUN_SELECTORS, MonacoBetDryRunAdapter
 from .tests_r33_tt import ARGS, TIPOS, URL, OfflineCase
 from .tests_r34a3_monacobet import TestBoundFrame as _BoundFrame
 
@@ -161,44 +159,63 @@ class LoginTriggerTests(OfflineCase):
                 self.assertIs(got, ready)
 
 
-class LineKeyTests(unittest.TestCase):
-    """Two lines of one market differ only in a number. Each source must keep it in the key."""
+class LineKeyTests(OfflineCase):
+    """Two lines of one market, or two matches of one pair, look almost the same. The key must tell them apart."""
 
-    def test_monacobet_line_row_and_fixture_order(self):
-        slip = ("<ds-ticket-match><div class='ticket-match--wrapper'><span class='ticket-match-teams--team'>{0}</span>"
-                "<span class='ticket-match-teams--team away'>{1}</span><div class='ticket-match-tip'>"
-                "<div>Počet gólov</div><div>•</div><div>Menej</div><div>{2}</div><div>{3}</div></div>{4}</div></ds-ticket-match>")
-        with sync_playwright() as pw:
-            browser = pw.chromium.launch(executable_path=chromium_executable(pw), headless=True)
-            page = browser.new_context(offline=True).new_page()
-            adapter = MonacoBetDryRunAdapter.__new__(MonacoBetDryRunAdapter)
-            adapter._target = ("Alpha", "Beta", "Počet gólov", "Menej ako 2.25", "77", "Menej")
-            adapter._target_line, adapter._target_outcome_kind = Decimal("2.25"), "total"
-            adapter._target_group_labels = ()
+    def test_monacobet_line_row_fixture_order_and_rematch(self):
+        slip = ("<span class='ticket-header--matches-nmb'>1</span><ds-ticket-match {5}><div class='ticket-match--wrapper'>"
+                "<span class='ticket-match-teams--team'>{0}</span><span class='ticket-match-teams--team away'>{1}</span>"
+                "<div class='ticket-match-tip'><div>Počet gólov</div><div>•</div><div>Menej</div><div>{2}</div>"
+                "<div>{3}</div></div>{4}</div></ds-ticket-match>")
+        driver = self.adapter(URL).driver
+        adapter = MonacoBetDryRunAdapter.__new__(MonacoBetDryRunAdapter)
+        adapter._selectors = MONACOBET_DRY_RUN_SELECTORS
+        adapter._target = ("Alpha", "Beta", "Počet gólov", "Menej ako 2.25", "77", "Menej")
+        adapter._target_line, adapter._target_outcome_kind = Decimal("2.25"), "total"
+        adapter._target_group_labels, adapter._detail_spec = (), None
+        adapter._composite = SimpleNamespace(read_frame=lambda: driver)
 
-            def read(home, away, line, price, extra=""):
-                page.set_content(slip.format(home, away, line, price, extra))
-                row = PlaywrightElement(page.locator(".ticket-match--wrapper"))
-                info = {"raw_text": row.inner_text(), "suspended": bool(extra)}
-                adapter._set_tip(info, adapter._slip_teams(row), row.query_all(".ticket-match-tip")[0].inner_text())
-                return row, info
+        def read(home, away, line, price, extra="", ticket="id='138-ticket'"):
+            self.page.evaluate("html => { document.body.innerHTML = html; }",
+                               slip.format(home, away, line, price, extra, ticket))
+            row, = driver.query_all(".ticket-match--wrapper")
+            return row, adapter._read_betslip_leg_info(row)
 
-            row, info = read("Alpha", "Beta", "2.25", "1.90")
-            self.assertTrue(info["own_row"], info)
-            mark = adapter._mark_leg(row, info, None, market="Počet gólov", selection="Menej ako 2.25",
+        def mark(row, info):
+            return adapter._mark_leg(row, info, None, market="Počet gólov", selection="Menej ako 2.25",
                                      market_id="5", selection_id="77", event_name="Alpha - Beta")
-            self.assertIsNotNone(mark)
-            for args, ours in ((("Alpha", "Beta", "2.25", "1.85"), True),
-                               (("Alpha", "Beta", "2.25", "1.90", "<b class='suspended'>Pozastavené</b>"), True),
+
+        ours = ("Alpha", "Beta", "2.25", "1.90")
+        row, info = read(*ours)
+        self.assertFalse(info["suspended"], info)
+        own = mark(row, info)
+        self.assertIsNotNone(own)
+        suspended = "<b class='suspended'>Pozastavené</b>"
+        for args, expected in (((*ours[:3], "1.85"), True), ((*ours, suspended), True),
                                (("Alpha", "Beta", "2.75", "1.90"), False), (("Alpha", "Beta", "0.5", "1.90"), False),
                                (("Alpha", "Beta", "2.75", ""), False), (("Beta", "Alpha", "2.25", "1.90"), False),
-                               (("Gamma", "Delta", "2.25", "1.90"), False)):
-                with self.subTest(args=args):
-                    row, info = read(*args)
-                    self.assertIs(mark.matches(info, _leg_key(row, info)), ours)
-                    if not ours:
-                        self.assertFalse(info["own_row"])
-            browser.close()
+                               (("Gamma", "Delta", "2.25", "1.90"), False),
+                               ((*ours, "", "id='139-ticket'"), False), ((*ours, suspended, "id='139-ticket'"), False),
+                               ((*ours, "", ""), False), ((*ours, "", "id='ticket'"), False)):
+            with self.subTest(args=args):
+                row, info = read(*args)
+                self.assertIs(own.matches(info, _leg_key(row, info)), expected)
+        # Without the match number a leg can still be verified, but nothing may claim it later.
+        row, info = read(*ours, "", "")
+        self.assertFalse(info["suspended"])
+        self.assertIsNone(mark(row, info))
+
+    def test_fortuna_without_native_selection_has_no_key(self):
+        from .tests_r26f_live_dom import _FakeEl
+        adapter = FortunaSKAdapter.__new__(FortunaSKAdapter)
+        adapter._selectors = FORTUNA_ACTIVE_SELECTORS
+        keys = []
+        for attrs in ({"data-selection-id": "ufo:opt:1x"}, {"data-selection-id": "ufo:opt:2y"}, {}):
+            row = _FakeEl("Alpha - Beta\nVýsledok zápasu: Alpha\n1.90", attrs=attrs)
+            keys.append(_leg_key(row, adapter._read_betslip_leg_info(row)))
+        self.assertIsNotNone(keys[0])
+        self.assertNotEqual(keys[0], keys[1])
+        self.assertIsNone(keys[2])
 
     def test_fortuna_and_nike_keep_the_line(self):
         from .tests_r26f_live_dom import _FakeEl, _make_nike_adapter, _FakeDriver
@@ -211,7 +228,8 @@ class LineKeyTests(unittest.TestCase):
             with self.subTest(adapter=adapter.BOOKMAKER):
                 keys = []
                 for line, tip in (("2.25", "1"), ("2.75", "2")):
-                    row = _FakeEl(text.format(line), attrs={"id": row_id.format(tip)})
+                    row = _FakeEl(text.format(line), attrs={"id": row_id.format(tip), **(
+                        {"data-selection-id": "same"} if adapter is fortuna else {})})
                     keys.append(_leg_key(row, adapter._read_betslip_leg_info(row)))
                 self.assertNotIn(None, keys)
                 self.assertNotEqual(*keys)

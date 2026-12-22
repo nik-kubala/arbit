@@ -16,6 +16,7 @@ from unittest.mock import patch
 from surebet.execution.adapters import relogin
 from surebet.execution.adapters.base import AdapterPrepareStatus, PrepareLegResult, _LegMark
 from surebet.execution.adapters.driver import ActiveCdpClient
+from surebet.execution.adapters.monacobet import MonacoBetDryRunAdapter
 from surebet.execution.pilot_outcome import classify_attempt, summarize_outcomes
 from surebet.execution.pilot_session_keeper import MAX_INCONCLUSIVE_CHECKS, MAX_PARKED_CHECKS, MAX_SITE_DOWN_RETRIES, PilotSessionKeeper
 from surebet.execution.pilot_store import PilotStore
@@ -477,6 +478,15 @@ class DrySlipTests(unittest.TestCase):
         self.assertEqual(reply["result"]["status"], "ODDS_DROPPED")
         self.assertEqual(json.loads(Path(self.tmp, "phaseb-dry-slips.json").read_text()), {})
         self.assertEqual(Path(self.tmp, "phaseb-dry-slips.json").stat().st_mode & 0o777, 0o600)
+
+    def test_monacobet_leg_of_an_earlier_attempt_is_never_cleared(self):
+        self.crash_after_click()
+        handler = self.broker(_prep(AdapterPrepareStatus.BETSLIP_NOT_EMPTY))
+        adapter = handler._browsers.acquire_slot_adapter("TipsportSK")[0]
+        adapter.clear_owned_leg = MonacoBetDryRunAdapter.clear_owned_leg
+        reply = self.run_leg(handler, "a2")
+        self.assertEqual(self.events, ["prepare"])
+        self.assertEqual(reply["result"]["status"], "BETSLIP_NOT_EMPTY")
 
     def test_unknown_leg_and_live_are_never_cleared(self):
         stale = _prep(AdapterPrepareStatus.BETSLIP_NOT_EMPTY)
