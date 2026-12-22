@@ -3086,8 +3086,8 @@ def _default_off_warm_pool() -> dict[str, Any]:
 class _DrySlips:
     """Durable proof that the one leg left on a slip is ours.
 
-    Written before a DRY-RUN click on a slip just proved empty, dropped once the slip is proved
-    empty again. It outlives the browser and this process, exactly like the leg in the profile.
+    Written once our DRY-RUN click on a slip proved empty shows the exact leg, dropped once the slip is
+    proved empty again. It outlives the browser and this process, exactly like the leg in the profile.
     """
 
     def __init__(self, path: Path | None) -> None:
@@ -3112,13 +3112,12 @@ class _DrySlips:
         os.replace(tmp, self._path)
 
     def record(self, bookmaker: str, attempt_id: str | None, mark: Any) -> None:
-        if mark is None:  # The leg that appeared is not the pick we clicked.
+        if mark is None:  # The slip is empty, or the leg that appeared is not the pick we clicked.
             self.forget(bookmaker)
             return
         with self._lock:
             self._rows[bookmaker] = {
-                "attempt_id": attempt_id, "at": round(time.time(), 3), "market_id": mark.market_id,
-                "selection_id": mark.selection_id, "lines": list(mark.lines), "native": mark.native,
+                "attempt_id": attempt_id, "at": round(time.time(), 3), "lines": list(mark.lines), "native": mark.key,
             }
             self._save()
 
@@ -3130,8 +3129,8 @@ class _DrySlips:
         if row is None or row.get("attempt_id") == attempt_id:
             return None
         lines = row.get("lines")
-        return _LegMark(row.get("market_id"), row.get("selection_id"),
-                        tuple(x for x in lines if isinstance(x, str)) if isinstance(lines, list) else (),
+        # Records without lines come from an older release and match no leg.
+        return _LegMark(tuple(x for x in lines if isinstance(x, str)) if isinstance(lines, list) else (),
                         row.get("native"))
 
     def forget(self, bookmaker: str) -> None:

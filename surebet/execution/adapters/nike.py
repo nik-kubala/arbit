@@ -740,7 +740,7 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
         if (info["selection_id"] not in (None, tip) or info.get("market_id") not in (None, bet)
                 or info.get("identity_conflict")):
             info["suspended"] = True
-        info.update(market_id=bet, selection_id=tip)
+        info.update(market_id=bet, selection_id=tip, slip_key=[bet, tip])
         return info
 
     def _confirmed_empty(self) -> tuple[bool, str]:

@@ -1479,7 +1479,7 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
         if ((info["match_text"] and _norm_ci(info["match_text"]) != _norm_ci(event))
                 or (info["selection_text"] and _norm_ci(explicit) != _norm_ci(selection))):
             info["identity_conflict"] = True
-        info.update(match_text=event, market_text=market, selection_text=selection)
+        info.update(match_text=event, market_text=market, selection_text=selection, slip_key=[event, market, selection])
         return info
 
     def _leg_labels_match(self, leg_info, *, market, selection, event_name):

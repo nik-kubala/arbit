@@ -1,13 +1,18 @@
 """R34c on a real offline Chromium: re-priced and suspended slips, sticky header, Angular's own URL echo."""
+from decimal import Decimal
 import unittest
 from unittest.mock import patch
 
+from playwright.sync_api import sync_playwright
+
+from tools.e2e.mock_bookmakers import chromium_executable
 from . import tests_r34a2_monacobet as shell
 from ..pilot_outcome import classify_attempt
 from . import relogin
-from .base import AdapterPrepareStatus, _LegMark
-from .driver import ElementClickInterceptedError
-from .fortuna import FortunaSKAdapter, _dismiss_context
+from .base import AdapterPrepareStatus, _LegMark, _leg_key
+from .driver import ActiveCdpElement, ElementClickInterceptedError, PlaywrightElement
+from .fortuna import FORTUNA_ACTIVE_SELECTORS, FortunaSKAdapter, _dismiss_context
+from .monacobet import MonacoBetDryRunAdapter
 from .tests_r33_tt import ARGS, TIPOS, URL, OfflineCase
 from .tests_r34a3_monacobet import TestBoundFrame as _BoundFrame
 
@@ -50,7 +55,8 @@ class SlipTests(OfflineCase):
         leg = adapter.prepare_leg(URL, **ARGS)
         self.assertEqual((leg.ready, leg.status, leg.reason),
                          (False, AdapterPrepareStatus.SELECTION_SUSPENDED, "betslip_selection_suspended"))
-        self.assertEqual([len(m.lines) for m in marks], [0, 2])
+        self.assertIsNone(marks[0])
+        self.assertEqual([len(m.lines) for m in marks[1:]], [2])
         self.assertTrue(adapter.clear_prepared_leg(leg))
 
     def test_changed_page_is_our_failure_not_a_market_move(self):
@@ -76,13 +82,48 @@ class SlipTests(OfflineCase):
                 # A new browser and a new adapter meet the leg the profile kept.
                 fresh = self.adapter(url)
                 fresh._event_id = "123"
-                for foreign in (_LegMark("456", "789", ("gamma - delta", "iný trh: x"), marks[-1].native),
-                                _LegMark("456", "789", marks[-1].lines, '[[["9", null]], null]'),
-                                _LegMark("456", "111")):
+                for foreign in (_LegMark(("gamma - delta", "iný trh: x"), marks[-1].key),
+                                _LegMark(marks[-1].lines, '[[["9", null]], null]'),
+                                _LegMark(marks[-1].lines, None),
+                                _LegMark((), marks[-1].key)):
                     self.assertFalse(fresh.clear_owned_leg(foreign))
                 self.assertTrue(fresh.clear_owned_leg(marks[-1]))
                 self.assertTrue(fresh._confirmed_empty()[0])
                 self.assertEqual(self.page.evaluate("submits"), 0)
+
+
+    def test_same_ids_in_another_match_are_never_removed(self):
+        adapter = self.adapter(URL)
+        marks = []
+        adapter._pick_journal = marks.append
+        self.assertTrue(adapter.prepare_leg(URL, **ARGS).ready)
+        row = "document.querySelector('aside > div')"
+        for change in (f"{row}.innerHTML = {row}.innerHTML.replace('Alpha - Beta', 'Gamma - Delta')",
+                       f"{row}.dataset.atid = {row}.dataset.atid.replace('||123', '||999')"):
+            with self.subTest(change=change):
+                before = self.page.evaluate("document.querySelector('aside').innerHTML")
+                self.page.evaluate(change)
+                fresh = self.adapter(URL)
+                fresh._event_id = "123"
+                self.assertFalse(fresh.clear_owned_leg(marks[-1]))
+                self.assertEqual(self.page.locator("aside > div").count(), 1)
+                self.page.evaluate("html => { document.querySelector('aside').innerHTML = html; }", before)
+        self.assertEqual(self.page.evaluate("submits"), 0)
+
+    def test_failed_click_claims_nothing(self):
+        for url in (URL, TIPOS):
+            with self.subTest(url=url):
+                adapter = self.adapter(url)
+                marks = []
+                adapter._pick_journal = marks.append
+                with patch.object(ActiveCdpElement, "click", side_effect=ElementClickInterceptedError("occluded")):
+                    leg = adapter.prepare_leg(url, **ARGS)
+                self.assertFalse(leg.ready)
+                self.assertEqual(marks, [None])
+                # Someone now picks the very same tip by hand.
+                self.page.evaluate("document.querySelector('[data-id],.rate-btn').click()")
+                self.assertFalse(adapter.clear_prepared_leg(leg))
+                self.assertFalse(adapter._confirmed_empty()[0])
 
 
 class LoginTriggerTests(OfflineCase):
@@ -120,6 +161,62 @@ class LoginTriggerTests(OfflineCase):
                 self.assertIs(got, ready)
 
 
+class LineKeyTests(unittest.TestCase):
+    """Two lines of one market differ only in a number. Each source must keep it in the key."""
+
+    def test_monacobet_line_row_and_fixture_order(self):
+        slip = ("<ds-ticket-match><div class='ticket-match--wrapper'><span class='ticket-match-teams--team'>{0}</span>"
+                "<span class='ticket-match-teams--team away'>{1}</span><div class='ticket-match-tip'>"
+                "<div>Počet gólov</div><div>•</div><div>Menej</div><div>{2}</div><div>{3}</div></div>{4}</div></ds-ticket-match>")
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=chromium_executable(pw), headless=True)
+            page = browser.new_context(offline=True).new_page()
+            adapter = MonacoBetDryRunAdapter.__new__(MonacoBetDryRunAdapter)
+            adapter._target = ("Alpha", "Beta", "Počet gólov", "Menej ako 2.25", "77", "Menej")
+            adapter._target_line, adapter._target_outcome_kind = Decimal("2.25"), "total"
+            adapter._target_group_labels = ()
+
+            def read(home, away, line, price, extra=""):
+                page.set_content(slip.format(home, away, line, price, extra))
+                row = PlaywrightElement(page.locator(".ticket-match--wrapper"))
+                info = {"raw_text": row.inner_text(), "suspended": bool(extra)}
+                adapter._set_tip(info, adapter._slip_teams(row), row.query_all(".ticket-match-tip")[0].inner_text())
+                return row, info
+
+            row, info = read("Alpha", "Beta", "2.25", "1.90")
+            self.assertTrue(info["own_row"], info)
+            mark = adapter._mark_leg(row, info, None, market="Počet gólov", selection="Menej ako 2.25",
+                                     market_id="5", selection_id="77", event_name="Alpha - Beta")
+            self.assertIsNotNone(mark)
+            for args, ours in ((("Alpha", "Beta", "2.25", "1.85"), True),
+                               (("Alpha", "Beta", "2.25", "1.90", "<b class='suspended'>Pozastavené</b>"), True),
+                               (("Alpha", "Beta", "2.75", "1.90"), False), (("Alpha", "Beta", "0.5", "1.90"), False),
+                               (("Alpha", "Beta", "2.75", ""), False), (("Beta", "Alpha", "2.25", "1.90"), False),
+                               (("Gamma", "Delta", "2.25", "1.90"), False)):
+                with self.subTest(args=args):
+                    row, info = read(*args)
+                    self.assertIs(mark.matches(info, _leg_key(row, info)), ours)
+                    if not ours:
+                        self.assertFalse(info["own_row"])
+            browser.close()
+
+    def test_fortuna_and_nike_keep_the_line(self):
+        from .tests_r26f_live_dom import _FakeEl, _make_nike_adapter, _FakeDriver
+        nike = _make_nike_adapter(_FakeDriver("https://www.nike.sk/tipovanie/zapas/1", {}))
+        fortuna = FortunaSKAdapter.__new__(FortunaSKAdapter)
+        fortuna._selectors = FORTUNA_ACTIVE_SELECTORS
+        cases = ((nike, "Alpha vs Beta\nPočet gólov viac ako {}\n1.90", "te-pick-simple-10-{}"),
+                 (fortuna, "Alpha - Beta\nPočet gólov: Viac ako {}\n1.90", "x{}"))
+        for adapter, text, row_id in cases:
+            with self.subTest(adapter=adapter.BOOKMAKER):
+                keys = []
+                for line, tip in (("2.25", "1"), ("2.75", "2")):
+                    row = _FakeEl(text.format(line), attrs={"id": row_id.format(tip)})
+                    keys.append(_leg_key(row, adapter._read_betslip_leg_info(row)))
+                self.assertNotIn(None, keys)
+                self.assertNotEqual(*keys)
+
+
 class FortunaStickyHeaderTests(unittest.TestCase):
     def test_every_removal_entry_point_carries_the_dismiss_context(self):
         # 2026-12-21 22:58: occluded at (1226,62); the scroll retry exists but needs this context.
@@ -134,7 +231,7 @@ class FortunaStickyHeaderTests(unittest.TestCase):
         with patch.object(FortunaSKAdapter, "_resolve_audit", lambda self, audit: audit), \
                 patch.object(FortunaSKAdapter, "_clear_one_leg", probe):
             self.assertTrue(adapter.clear_prepared_leg(None))
-            self.assertTrue(adapter.clear_owned_leg(_LegMark("1", "2")))
+            self.assertTrue(adapter.clear_owned_leg(_LegMark((), None)))
         self.assertEqual(seen, ["CLEANUP", "CLEANUP"])
 
     def test_scroll_retry_runs_in_cleanup(self):
@@ -154,7 +251,7 @@ class FortunaStickyHeaderTests(unittest.TestCase):
         adapter = FortunaSKAdapter(driver)
         with patch.object(adapter, "_scroll_element_center"), patch.object(
                 FortunaSKAdapter, "_clear_one_leg", lambda self, *a, **k: self._prepare_click_target(target)):
-            xy, err = adapter.clear_owned_leg(_LegMark("1", "2"))
+            xy, err = adapter.clear_owned_leg(_LegMark((), None))
         self.assertIsNone(err)
         self.assertIsNotNone(xy)
 

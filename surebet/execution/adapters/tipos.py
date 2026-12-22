@@ -936,6 +936,8 @@ class _TiposPreparation(BaseBrowserExecutionAdapter):
         info = super()._read_betslip_leg_info(leg_el)
         w = self._wrapper()
         info['slip_key'] = w[2] if w and len(w) > 2 else None
+        info['own_row'] = bool(self._target) and self._wrapper_selection_matches(
+            info['slip_key'], self._target[0], self._event_id, self._target[5])
         if isinstance(leg_el, ActiveCdpElement):
             fields = _evaluate(leg_el, '''e => {
                 ''' + _IS_VIS_JS + _UNIQUE_TEXT_JS + '''
@@ -969,6 +971,10 @@ class _TiposPreparation(BaseBrowserExecutionAdapter):
             info['selection_id'] = self._target[5]
         info['live_odds'] = parse_odds_decimal(odds)
         return info
+
+    def _is_requested_leg(self, info, **request):
+        # The ticket state names the exact event, market and tip, suspended or not.
+        return info.get('own_row') is True
 
     def _verify_betslip_leg_matches(self, leg_info, *, selection, selection_id):
         return bool(self._target and not leg_info['suspended'] and self._target[4:] == (selection, selection_id))

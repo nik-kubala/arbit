@@ -457,11 +457,11 @@ class DrySlipTests(unittest.TestCase):
             "TipsportSK", {"stake_eur": 5, "min_acceptable_odds": "2", "selection_id": "789", "market_id": "4567890"},
             handler._active_audit_session)
 
-    MARK = _LegMark("4567890", "789", ("alpha - beta", "výsledok: alpha"), "[]")
+    MARK = _LegMark(("alpha - beta", "výsledok: alpha"), "[]")
 
     def crash_after_click(self):
         def click_and_die(adapter):
-            adapter._pick_journal(_LegMark("4567890", "789"))
+            adapter._pick_journal(None)
             adapter._pick_journal(self.MARK)
             raise SystemExit("broker killed")
 
@@ -501,6 +501,27 @@ class DrySlipTests(unittest.TestCase):
         self.assertEqual(self.events, ["prepare"])
         handler._dry_slips.record("TipsportSK", "a1", None)  # What appeared was not our pick.
         self.assertIsNone(handler._dry_slips.left_by_other("TipsportSK", "a2"))
+
+    def test_crash_before_the_leg_is_observed_leaves_no_ownership(self):
+        self.crash_after_click()  # An older leg is on record.
+
+        def click_and_die(adapter):
+            adapter._pick_journal(None)
+            raise SystemExit("broker killed")
+
+        with self.assertRaises(SystemExit):
+            self.run_leg(self.broker(click_and_die), "a2")
+        self.events.clear()
+        self.run_leg(self.broker(_prep(AdapterPrepareStatus.BETSLIP_NOT_EMPTY)), "a3")
+        self.assertEqual(self.events, ["prepare"])
+
+    def test_record_of_the_older_release_matches_no_leg(self):
+        # Production held one such row, TipsportSK of 2026-12-21: IDs only, no event.
+        Path(self.tmp, "phaseb-dry-slips.json").write_text(json.dumps({"TipsportSK": {
+            "attempt_id": "a1", "at": 1.0, "market_id": "4567890", "selection_id": "789", "lines": [], "native": None}}))
+        mark = self.broker()._dry_slips.left_by_other("TipsportSK", "a2")
+        for key in (None, '[[["789", null]], ["789", "4567890", "123"]]'):
+            self.assertFalse(mark.matches({"raw_text": "Alpha - Beta\nVýsledok: Alpha\n2.10"}, key))
 
     def test_corrupt_journal_means_no_ownership(self):
         Path(self.tmp, "phaseb-dry-slips.json").write_text("{broken")

@@ -2530,6 +2530,7 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
             }''')
             if not snap:
                 info['suspended'] = True
+                self._set_tip(info, self._slip_teams(leg_el), _one_text(leg_el, '.ticket-match-tip'))
                 return info
             st, tip_text = snap[:2], snap[2]
         else:
@@ -2540,18 +2541,36 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
             if (len(counts) != 1 or (counts[0].inner_text() or '').strip() != '1'
                     or not st or len(tip_els) != 1 or any(el.is_visible() for el in susp_els)):
                 info['suspended'] = True
+                self._set_tip(info, st, tip_els[0].inner_text() if len(tip_els) == 1 else None)
                 return info
             tip_text = tip_els[0].inner_text()
-        row_home, row_away, market, selection, selection_id, expected_tip = self._target
-        market_label, tip_token, line_val, odd_val = _parse_monaco_tip_detail(tip_text)
+        _home, _away, market, selection, selection_id, _tip = self._target
+        market_label, tip_token, line_val, odd_val = self._set_tip(info, st, tip_text)
         info['live_odds'] = odd_val
         info['match_text'] = f'{st[0]} - {st[1]}'
         info['market_text'] = market_label or ''
         info['selection_text'] = tip_token or ''
         info['line'] = line_val
+        if not info['own_row'] or odd_val is None:
+            info['suspended'] = True
+            return info
+        info['selection_id'] = selection_id
+        info['market_text'] = market
+        info['selection_text'] = selection
+        return info
+
+    def _set_tip(self, info, teams, tip_text):
+        """Key of the row and whether it names our target. A suspended row still has to prove both."""
+        market_label, tip_token, line_val, odd_val = parsed = _parse_monaco_tip_detail(tip_text)
+        if not teams or not tip_token:
+            info['own_row'] = False
+            return parsed
+        info['slip_key'] = [*teams, market_label, tip_token, None if line_val is None else str(line_val)]
+        row_home, row_away, market, _selection, _selection_id, expected_tip = self._target
         outcome_kind = self._target_outcome_kind or '1x2'
         tip_ok = _tip_token_matches_expected(tip_token, expected_tip, outcome_kind, row_home, row_away)
-        teams_ok = _norm_monaco_label(st[0]) == _norm_monaco_label(row_home) and _norm_monaco_label(st[1]) == _norm_monaco_label(row_away)
+        teams_ok = (_norm_monaco_label(teams[0]) == _norm_monaco_label(row_home)
+                    and _norm_monaco_label(teams[1]) == _norm_monaco_label(row_away))
         mkt_norm = _norm_monaco_label(market_label)
         target_mkt_norm = _norm_monaco_label(market)
         mkt_ok = bool(mkt_norm) and (
@@ -2559,14 +2578,11 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
             or mkt_norm in self._target_group_labels
             or (mkt_norm in _MONACOBET_FAMILY_LABELS['1x2'] and target_mkt_norm in _MONACOBET_FAMILY_LABELS['1x2'])
         )
-        line_ok = line_val == self._target_line
-        if not teams_ok or not tip_ok or not mkt_ok or not line_ok or odd_val is None:
-            info['suspended'] = True
-            return info
-        info['selection_id'] = selection_id
-        info['market_text'] = market
-        info['selection_text'] = selection
-        return info
+        info['own_row'] = teams_ok and tip_ok and mkt_ok and line_val == self._target_line
+        return parsed
+
+    def _is_requested_leg(self, info, **request):
+        return info.get('own_row') is True
 
     def _leg_labels_match(self, leg_info, *, market, selection, event_name):
         if not self._target:

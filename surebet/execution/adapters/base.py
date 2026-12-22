@@ -1741,23 +1741,12 @@ def _slip_lines(text: Any) -> tuple[str, ...]:
 class _LegMark:
     """Our click on a slip proved empty produced this leg. For removal only, never for submit."""
 
-    market_id: Optional[str]
-    selection_id: Optional[str]
-    lines: tuple[str, ...] = ()
-    native: Optional[str] = None  # Native IDs and slip key of the leg itself, as first observed.
+    lines: tuple[str, ...]
+    key: Optional[str]  # ``_leg_key`` of the leg itself, as first observed.
 
-    def matches(self, info: Mapping[str, Any], native: Optional[str], html: Callable[[], str]) -> bool:
-        if info.get("identity_conflict") or native is None:
-            return False
-        if self.lines:
-            return (native == self.native and len(self.lines) >= 2
-                    and set(self.lines) <= set(_slip_lines(info.get("raw_text"))))
-        ids = (self.market_id or "", self.selection_id or "")
-        # Interrupted right after the click: only native IDs can still prove the leg is ours.
-        if not all(ids) or sum(map(len, ids)) < 8:
-            return False
-        raw = f"{html()} {native}"
-        return all(re.search(rf"(?<![\w:.]){re.escape(i)}(?![\w:.])", raw) for i in ids)
+    def matches(self, info: Mapping[str, Any], key: Optional[str]) -> bool:
+        return (key is not None and key == self.key and len(self.lines) >= 2
+                and set(self.lines) <= set(_slip_lines(info.get("raw_text"))))
 
 
 def _native_ids(el: BrowserElement) -> Optional[tuple]:
@@ -1791,6 +1780,16 @@ def _native_ids(el: BrowserElement) -> Optional[tuple]:
             return None
         evidence.append((own, child))
     return tuple(evidence)
+
+
+def _leg_key(el: BrowserElement, info: Mapping[str, Any]) -> Optional[str]:
+    """Exact selection of one slip row, or None. Its text alone cannot tell two lines of one market apart."""
+    native = _native_ids(el)
+    # ``slip_key``: identity a bookmaker keeps outside the row's data attributes.
+    slip_key = info.get("slip_key")
+    if native is None or info.get("identity_conflict") or not (slip_key or any(native[2])):
+        return None
+    return json.dumps([native, slip_key])
 
 
 def _validate_whole_euro_stake(stake_eur: Any) -> tuple[Optional[int], Optional[str]]:
@@ -3503,25 +3502,22 @@ class BaseBrowserExecutionAdapter:
         return suspended if info.get("offer_suspended") else "betslip_leg_unverified"
 
     def _is_requested_leg(self, info, *, market, selection, market_id, selection_id, event_name) -> bool:
-        """Labels of the leg our click produced. A suspended leg may keep only its event."""
+        """Labels of the leg our click produced, suspended or not."""
         teams = re.split(r" (?:-|–|—|vs\.?) ", _norm_ci(event_name))
         text = _norm_ci(info.get("raw_text"))
         return (len(teams) == 2 and all(t and t in text for t in teams)
-                and (info["suspended"] or self._leg_labels_match(info, market=market, selection=selection,
-                                                                 event_name=event_name)))
+                and self._leg_labels_match(info, market=market, selection=selection, event_name=event_name))
 
     def _mark_leg(self, el, info, event_id, **request) -> Optional[_LegMark]:
         """Durable ownership of the single new leg, or None when anything says it is not the pick we clicked."""
-        native = _native_ids(el)
-        if native is None or info.get("identity_conflict") or not self._is_requested_leg(info, **request):
+        key = _leg_key(el, info)
+        if key is None or not self._is_requested_leg(info, **request):
             return None
-        # ``slip_key``: identity a bookmaker keeps outside the row's data attributes.
-        key = json.dumps([native, info.get("slip_key")])
-        for present, wanted in zip(native, (event_id, request["market_id"], request["selection_id"])):
+        for present, wanted in zip(json.loads(key)[0], (event_id, request["market_id"], request["selection_id"])):
             if wanted and any(value not in (None, wanted) for value in present):
                 return None
         lines = _slip_lines(info.get("raw_text"))
-        return _LegMark(request["market_id"], request["selection_id"], lines, key) if len(lines) >= 2 else None
+        return _LegMark(lines, key) if len(lines) >= 2 else None
 
     def _same_leg(self, el, info, identity) -> bool:
         if not identity or info["suspended"]:
@@ -4258,10 +4254,10 @@ class BaseBrowserExecutionAdapter:
         if final_pick_odds is None or final_pick_odds < min_odds:
             return _fail(AdapterPrepareStatus.ODDS_DROPPED, "selection_odds_unverified_before_click",
                          observed_odds=final_pick_odds, health=health)
-        # The slip was just proved empty. Record the click first: a crash after it must stay cleanable.
-        leg_mark = _LegMark(market_id, selection_id)
+        # The slip was just proved empty, so an older record vouches for nothing. Ownership starts only
+        # with the leg we observe: a failed click or a crash in between leaves none.
         if self._pick_journal is not None:
-            self._pick_journal(leg_mark)
+            self._pick_journal(None)
         try:
             target_el.click()
         except BrowserDriverError as exc:
@@ -4922,10 +4918,7 @@ class BaseBrowserExecutionAdapter:
         info = self._read_betslip_leg_info(row)
         if self._same_leg(row, info, identity):
             return True
-        if mark is None:
-            return False
-        native = _native_ids(row)
-        return mark.matches(info, None if native is None else json.dumps([native, info.get("slip_key")]), row.outer_html)
+        return mark is not None and mark.matches(info, _leg_key(row, info))
 
     @_hit_proof_scope
     def _clear_one_leg(self, known, identity, mark, *, audit) -> bool:
