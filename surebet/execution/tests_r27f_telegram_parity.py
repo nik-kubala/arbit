@@ -835,7 +835,7 @@ class TestDispatcherCooldownAndSkipRetention(unittest.TestCase):
         for reason in ("single_flight_busy", "cpu_psi_guard", "mem_guard"):
             with self.subTest(reason=reason):
                 eng = _StubEngine()
-                disp = PilotArbDispatcher(eng, skip_dedup_sec=0.0)
+                disp = PilotArbDispatcher(eng, skip_dedup_sec=0.0, dry_run_match_spacing_sec=0.0)
                 opp = _lane_view_opp(now=T0, fixture1="101", fixture2="201", group_key="grp-A", profit=3.0)
                 from unittest.mock import patch
                 deferred = PilotAttemptResult(
@@ -846,11 +846,12 @@ class TestDispatcherCooldownAndSkipRetention(unittest.TestCase):
                     self.assertIs(disp.process_batch([opp], now_ts=T0), deferred)
                 self.assertIsNone(disp.process_batch([opp], now_ts=T0 + 1))
                 self.assertEqual(eng.skips[-1]["reason_code"], "cooldown_active")
-                self.assertTrue(disp.process_batch([opp], now_ts=T0 + 5).allowed)
+                self.assertIsNone(disp.process_batch([opp], now_ts=T0 + 5))
+                self.assertTrue(disp.process_batch([opp], now_ts=T0 + 31).allowed)
 
-    def test_dry_run_5s_cooldown_and_300s_opp_dedup(self) -> None:
+    def test_dry_run_30s_cooldown_and_300s_opp_dedup(self) -> None:
         eng = _StubEngine(mode="dry_run")
-        disp = PilotArbDispatcher(eng, skip_dedup_sec=0.0)
+        disp = PilotArbDispatcher(eng, skip_dedup_sec=0.0, dry_run_match_spacing_sec=0.0)
         opp_a = _lane_view_opp(now=T0, fixture1="101", fixture2="201", group_key="grp-A", profit=3.0)
         opp_b = _lane_view_opp(now=T0, fixture1="102", fixture2="202", group_key="grp-B", profit=2.5)
 
@@ -858,18 +859,18 @@ class TestDispatcherCooldownAndSkipRetention(unittest.TestCase):
         self.assertIsNotNone(res1)
         self.assertEqual([e[0] for e in eng.executed], ["arb:101:ah_+5.5"])
 
-        # 2s later: blocked by 5s DRY-RUN inter-attempt cooldown
+        # 2s later: blocked by 30s DRY-RUN inter-attempt cooldown
         self.assertIsNone(disp.process_batch([opp_b], now_ts=T0 + 2.0))
         self.assertEqual(eng.skips[-1]["reason_code"], "cooldown_active")
 
-        # 6s later: opp_a skipped by 300s dedup -> proceeds to opp_b!
-        res2 = disp.process_batch([opp_a, opp_b], now_ts=T0 + 6.0)
+        # 31s later: cooldown expired; opp_a skipped by 300s dedup -> proceeds to opp_b!
+        res2 = disp.process_batch([opp_a, opp_b], now_ts=T0 + 31.0)
         self.assertIsNotNone(res2)
         self.assertEqual([e[0] for e in eng.executed], ["arb:101:ah_+5.5", "arb:102:ah_+5.5"])
         self.assertTrue(any(s["reason_code"] == "dry_run_opp_cooldown" for s in eng.skips))
 
-        # 307s later: opp_a dedup expired -> runs again!
-        res3 = disp.process_batch([opp_a], now_ts=T0 + 307.0)
+        # 338s later: opp_a dedup expired -> runs again!
+        res3 = disp.process_batch([opp_a], now_ts=T0 + 338.0)
         self.assertIsNotNone(res3)
         self.assertEqual(eng.executed[-1][0], "arb:101:ah_+5.5")
 

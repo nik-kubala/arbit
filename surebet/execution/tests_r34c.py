@@ -19,7 +19,13 @@ from surebet.execution.adapters.base import AdapterPrepareStatus, PrepareLegResu
 from surebet.execution.adapters.driver import ActiveCdpClient
 from surebet.execution.adapters.monacobet import MonacoBetDryRunAdapter
 from surebet.execution.pilot_outcome import classify_attempt, summarize_outcomes
-from surebet.execution.pilot_session_keeper import MAX_INCONCLUSIVE_CHECKS, MAX_PARKED_CHECKS, MAX_SITE_DOWN_RETRIES, PilotSessionKeeper
+from surebet.execution.pilot_session_keeper import (
+    MAX_INCONCLUSIVE_CHECKS,
+    MAX_PARKED_CHECKS,
+    MAX_SITE_DOWN_RETRIES,
+    SITE_DOWN_RETRY_SEC,
+    PilotSessionKeeper,
+)
 from surebet.execution.pilot_store import PilotStore
 from surebet.inspector.pilot_routes import PilotApiError, _sanitize_payload
 
@@ -88,6 +94,9 @@ class SessionTests(unittest.TestCase):
             self.assertEqual(bridge.seen, 1)  # Not hammered on the next 30 s poll.
             self.now += 61
             keeper.run_cycle()
+            self.assertEqual(bridge.seen, 1)  # No cold re-probe before the pause ends.
+            self.now += SITE_DOWN_RETRY_SEC
+            keeper.run_cycle()
             self.assertEqual(self.store.get_session("Synottip").checked_at, self.now)
             self.assertEqual((bridge.relogins, self.alerts), (0, []))
             self.now = NOW
@@ -97,7 +106,7 @@ class SessionTests(unittest.TestCase):
         keeper = self.keeper(bridge)
         for _ in range(MAX_INCONCLUSIVE_CHECKS):
             keeper.run_cycle()
-            self.now += 130
+            self.now += SITE_DOWN_RETRY_SEC
         sess = self.store.get_session("Synottip")
         self.assertTrue(sess.manual_vnc_required)
         self.assertEqual(len(self.alerts), 1)
@@ -431,11 +440,12 @@ class OutcomeTests(unittest.TestCase):
         moved = {"legs": {"Tipos": {"outcome": "ODDS_SHIFTED"}, "TipsportSK": {"outcome": "REJECTED"}}}
         for reason, leg in (("betslip_selection_suspended", 2), ("barrier_combined_live_odds_non_positive", 1)):
             self.assertEqual(classify_attempt({**row, "reason": reason}, moved)["leg"], leg)
-        kinds = ["success"] * 2 + ["market"] * 2 + ["technical", "running"]
+        kinds = ["success"] * 2 + ["market"] * 2 + ["technical", "running", "guard", "access"]
         summary = summarize_outcomes({"category": k} for k in kinds)
-        self.assertEqual((summary["total"], summary["completion_pct"]), (5, 40.0))
+        self.assertEqual((summary["total"], summary["completion_pct"]), (7, 28.6))
         self.assertEqual((summary["reliability_eligible"], summary["technical_reliability_pct"]), (3, 66.7))
         self.assertIsNone(summarize_outcomes([])["completion_pct"])
+        self.assertIsNone(summarize_outcomes([{"category": "guard"}])["technical_reliability_pct"])
 
     def test_store_overview_filters_history_and_hides_balance(self):
         with PilotStore(":memory:", clock=lambda: NOW) as store:

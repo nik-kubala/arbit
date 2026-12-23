@@ -4123,6 +4123,16 @@ class TestSessionLogoutAndCheckCLIs(unittest.TestCase):
                 self.assertTrue(verdict["needs_attention"])
                 self.assertNotIn("private", str(verdict))
 
+    def test_waf_marker_code_passes_only_from_the_fixed_list(self) -> None:
+        mod = self._load_vnc_login_module()
+        for rule, passes in (("waf:selector:0:hidden", True), ("waf:selector:3:visible", True), ("waf:text:4", True),
+                             ("waf:selector:9:hidden", False), ("waf:text:0?secret=example", False), (None, False)):
+            report = {"gate": {"blocked": True, "kind": "cloudflare_waf", "rule": rule, "reason": "private"}}
+            verdict = mod._evaluate_probe_report_session(report, "TipsportSK")
+            self.assertEqual(verdict.get("gate_rule"), rule if passes else None)
+            self.assertTrue(verdict["gate_blocked"])
+            self.assertNotIn("private", str(verdict))
+
     def test_session_verdict_preserves_inconclusive_guest_and_challenge(self) -> None:
         mod = self._load_vnc_login_module()
         for fields, expected, reason in (

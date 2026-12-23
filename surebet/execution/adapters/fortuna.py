@@ -962,6 +962,32 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
             return
         self._driver.wait_ms(40)
 
+    def _scroll_odds_button(self, el: BrowserElement) -> None:
+        # One scroll to a non-centre viewport slot, so a fixed cover at the old centre misses.
+        move = ("const r = %s.getBoundingClientRect(); const vh = window.innerHeight || 1;"
+                " const c = r.top + r.height / 2;"
+                " window.scrollBy(0, c - (c < vh / 2 ? vh * 0.75 : vh * 0.25)); return true;")
+        try:
+            if isinstance(el, ActiveCdpElement):
+                el._call_on_remote("function(){" + move % "this" + "}")
+            elif isinstance(el, PlaywrightElement):
+                el._locator.evaluate("e => {" + move % "e" + "}", timeout=500)
+            else:
+                el.scroll_into_view()
+        except _GUARD_ERRORS:
+            return
+
+    def _wait_scroll_settle(self, el: BrowserElement) -> None:
+        # Smooth scrolling can animate; re-read the box until it stops moving, bounded.
+        previous = None
+        for _ in range(6):
+            box = el.bounding_box()
+            current = (box.x, box.y) if box is not None and box.is_valid else None
+            if current is not None and current == previous:
+                return
+            previous = current
+            self._driver.wait_ms(50)
+
     def _prepare_click_target(self, el: BrowserElement) -> tuple[Optional[tuple[int, int]], Optional[str]]:
         # This adapter must not activate on an older, coordinate-only browser driver.
         if isinstance(el, (ActiveCdpElement, PlaywrightElement)) and not callable(getattr(el, "assert_hit_target", None)):
@@ -1010,6 +1036,16 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
                         retry_xy, retry_err = super()._prepare_click_target(el)
                         if not retry_err and retry_xy is not None:
                             return retry_xy, None
+                    # Exactly one scroll moves the button out from under a fixed cover;
+                    # the complete existing hit check then decides. Never click through.
+                    dispose = getattr(el, "dispose_hit_proof", None)
+                    if callable(dispose):
+                        dispose()
+                    self._scroll_odds_button(el)
+                    self._wait_scroll_settle(el)
+                    retry_xy, retry_err = super()._prepare_click_target(el)
+                    if not retry_err and retry_xy is not None:
+                        return retry_xy, None
                     self._last_hit_error = blocked
                     return None, err
                 if (

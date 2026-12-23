@@ -185,6 +185,7 @@ class PilotSessionKeeper:
         self._parked_checks: dict[str, int] = {}
         self._site_down: dict[str, tuple[int, float]] = {}  # Logged-out book: (failures so far, next try at).
         self._inconclusive: dict[str, tuple[int, float]] = {}  # bookmaker -> (checks so far, next check at)
+        self._last_cold_probe_at: dict[str, float] = {}  # bookmaker -> last via=session probe time
 
     @property
     def stagger_sec(self) -> float:
@@ -895,6 +896,8 @@ class PilotSessionKeeper:
 
         warm = raw.get("via_warm_pool") is True
         via = "exec" if warm else "session"
+        if not warm:
+            self._last_cold_probe_at[bookmaker] = now
         is_def, def_st, def_reason = self._is_deferred(raw)
         if (is_def and sess.detail == "guest_relogin_deferred" and def_reason in _TRANSIENT_GATE_KINDS | _FORK_BUSY_CODES
                 and self._site_down_too_long(bookmaker, now)):
@@ -971,7 +974,8 @@ class PilotSessionKeeper:
             checks = self._inconclusive.get(bookmaker, (0, 0.0))[0] + 1
             if checks < MAX_INCONCLUSIVE_CHECKS:
                 # Keep the last proven state and its age: execution still expires it after 900 s.
-                self._inconclusive[bookmaker] = (checks, now + 60.0 * checks)
+                # A cold probe starts a fresh Chromium, so it never repeats inside the site-down pause.
+                self._inconclusive[bookmaker] = (checks, now + (60.0 * checks if warm else SITE_DOWN_RETRY_SEC))
                 self._store.record_keepalive_defer(
                     bookmaker, status="deferred_busy", reason=f"recheck_{checks}:{token}", now_ts=now
                 )
@@ -986,6 +990,46 @@ class PilotSessionKeeper:
                     },
                     True,
                 )
+            if warm and bookmaker == "MonacoBetSK" and not gate_blocked:
+                # Before parking on unclear WARM checks, confirm once with a cold read-only probe.
+                # Only a positive proof there may report logged_in; an unclear or failed cold
+                # check parks exactly as today. The confirm respects the pause between cold probes.
+                if now - self._last_cold_probe_at.get(bookmaker, 0.0) < SITE_DOWN_RETRY_SEC:
+                    # The pause is still active: look again later, never park unconfirmed.
+                    self._inconclusive[bookmaker] = (checks, now + SITE_DOWN_RETRY_SEC)
+                    self._store.record_keepalive_defer(
+                        bookmaker, status="deferred_busy", reason=f"recheck_{checks}:{token}", now_ts=now
+                    )
+                    return (
+                        {
+                            "bookmaker": bookmaker,
+                            "outcome": "deferred_busy",
+                            "logged_in": sess.logged_in,
+                            "relogin_attempted": False,
+                            "manual_vnc_required": sess.manual_vnc_required,
+                            "detail": token,
+                        },
+                        True,
+                    )
+                try:
+                    cold = self._bridge.check(bookmaker)
+                except Exception:
+                    cold = None
+                self._last_cold_probe_at[bookmaker] = now
+                if isinstance(cold, Mapping):
+                    cold_gate = cold.get("gate")
+                    cold_gate_kind = (cold_gate.get("kind") if isinstance(cold_gate, Mapping) else cold_gate)
+                    if (cold.get("ok", True) is True
+                            and str(cold.get("status") or "").strip().lower() == "logged_in"
+                            and cold.get("logged_in") is True
+                            and not cold.get("needs_attention")
+                            and not cold.get("guest_detected")
+                            and not cold.get("gate_blocked")
+                            and cold_gate_kind in (None, "", "none")
+                            and cold.get("manual_vnc_required") is not True):
+                        raw = dict(cold)
+                        logged_in = True
+                        needs_att = False
         self._inconclusive.pop(bookmaker, None)
 
         if logged_in:

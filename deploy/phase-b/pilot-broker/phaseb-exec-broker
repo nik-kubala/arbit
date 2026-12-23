@@ -1067,7 +1067,17 @@ def _read_process_tree_rss_mib(root_pid: int | None) -> float | None:
     return round(total_kb / 1024.0, 1) if found else None
 
 
+def _broken_cdp_client(adapter: Any, driver: Any = None) -> Any | None:
+    for obj in (driver, getattr(adapter, "_driver", None), getattr(adapter, "driver", None), adapter):
+        client = getattr(obj, "_client", None)
+        if getattr(client, "is_broken", False) is True:
+            return client
+    return None
+
+
 def _reads_empty(adapter: Any) -> bool:
+    if _broken_cdp_client(adapter) is not None:
+        return False
     try:
         return adapter._confirmed_empty()[0] is True
     except Exception:
@@ -1076,6 +1086,8 @@ def _reads_empty(adapter: Any) -> bool:
 
 def _clear_own_leg(adapter: Any, prepared: Any, *, audit: Any = None) -> bool:
     """True only when the slip is proved empty. Removes nothing but the leg ``prepared`` proves to be ours."""
+    if _broken_cdp_client(adapter) is not None:
+        return False
     try:
         return adapter.clear_prepared_leg(prepared, audit=audit) is True
     except Exception:
@@ -1721,7 +1733,7 @@ class _WarmBrowserPoolManager:
                     continue
                 if slot.adapter is None and slot.proc is None and slot.xvfb is None and slot.relay_cm is None and slot.state == "off":
                     continue
-                self._close_slot_locked(slot)
+                self._close_slot_locked(slot, reason="shed_low_memory")
                 shed.append(bk)
             finally:
                 slot.lock.release()
@@ -1772,7 +1784,7 @@ class _WarmBrowserPoolManager:
         if self._is_slot_alive_locked(slot):
             return True
         # Warm browser died unexpectedly -> clean up dead handles & mark error so cold_fallback fires
-        self._close_slot_locked(slot, mark_error="browser_process_exited")
+        self._close_slot_locked(slot, mark_error="browser_process_exited", reason="dead_process")
         return False
 
     @staticmethod
@@ -1799,7 +1811,7 @@ class _WarmBrowserPoolManager:
             return False
         return False
 
-    def _close_slot_locked(self, slot: _ManagedBrowserSlot, *, mark_error: str | None = None) -> None:
+    def _close_slot_locked(self, slot: _ManagedBrowserSlot, *, mark_error: str | None = None, reason: str = "") -> None:
         _ensure_repo_on_syspath()
         from surebet.execution.adapters.driver import clear_saved_session_tabs
 
@@ -1810,6 +1822,14 @@ class _WarmBrowserPoolManager:
         relay_cm = slot.relay_cm
         xvfb = slot.xvfb
         disp_num = slot.xvfb_display_num
+        prev_state = slot.state
+        opened_at = slot.warmed_at or slot.last_used_at
+        was_live = (
+            prev_state not in ("off", "error")
+            or slot.adapter is not None or slot.driver is not None or client is not None
+            or proc is not None or xvfb is not None or relay_cm is not None or prof is not None
+        )
+        log_reason = reason or mark_error or "close"
 
         with self._pool_lock:
             first_close = slot.bookmaker not in self._closing
@@ -1893,6 +1913,19 @@ class _WarmBrowserPoolManager:
         with self._pool_lock:
             self._closing.discard(slot.bookmaker)
             self._updated_at = time.time()
+
+        if was_live:
+            # One journal line per real close; an already-closed slot logs nothing.
+            # Allowlisted characters only: no URLs, whitespace or exception text.
+            safe_reason = re.sub(r"[A-Za-z][A-Za-z0-9+.-]*://\S*", "?", str(log_reason))
+            safe_reason = re.sub(r"[^A-Za-z0-9_.:-]+", "?", _redact(safe_reason))[:80]
+            age_s = round(time.time() - opened_at, 1) if opened_at else -1
+            # One write call so concurrent closes cannot interleave journal lines.
+            sys.stderr.write(
+                f"phaseb-exec-broker: slot_close bookmaker={slot.bookmaker} prev_state={prev_state} "
+                f"reason={safe_reason} age_s={age_s}\n"
+            )
+            sys.stderr.flush()
 
     def _claim_xvfb_display(self) -> tuple[int | None, str | None]:
         with self._pool_lock:
@@ -2148,7 +2181,7 @@ class _WarmBrowserPoolManager:
             slot.rss_mib = self._measure_slot_rss_locked(slot)
             return slot.adapter, slot.driver
         except Exception as exc:
-            self._close_slot_locked(slot, mark_error=f"{type(exc).__name__}: {exc}")
+            self._close_slot_locked(slot, mark_error=f"{type(exc).__name__}: {exc}", reason=f"launch_failed:{type(exc).__name__}")
             raise
 
     def acquire_slot_adapter(
@@ -2183,7 +2216,7 @@ class _WarmBrowserPoolManager:
                     or getattr(drv_client, "is_broken", False) is True
                 )
                 if not enable_ok or client_broken:
-                    self._close_slot_locked(slot, mark_error="cdp_network_enable_failed")
+                    self._close_slot_locked(slot, mark_error="cdp_network_enable_failed", reason="cdp_broken")
                 else:
                     if bookmaker in NON_LIVE_BOOKMAKERS:
                         _ensure_repo_on_syspath()
@@ -2231,6 +2264,9 @@ class _WarmBrowserPoolManager:
         slot = self._slots[bookmaker]
         with slot.lock:
             if not self._refresh_slot_liveness_locked(slot):
+                return False
+            if (_broken_cdp_client(slot.adapter, slot.driver) is not None
+                    or getattr(slot.client, "is_broken", False) is True):
                 return False
             # A leg can land after the clear, so an unparked slot is read again before anyone calls it ready.
             if slot.betslip_clean and (slot.state == "ready" or _reads_empty(slot.adapter)):
@@ -2337,14 +2373,14 @@ class _WarmBrowserPoolManager:
         for bk in WARM_ALL_BOOKMAKER_ORDER:
             self.park_slot(bk, clear_betslip=clear_betslip, audit=audit)
 
-    def close_slot(self, bookmaker: str) -> None:
+    def close_slot(self, bookmaker: str, *, reason: str = "") -> None:
         slot = self._slots.get(bookmaker)
         if slot is None:
             return
         with slot.lock:
-            self._close_slot_locked(slot)
+            self._close_slot_locked(slot, reason=reason)
 
-    def close_browser(self) -> None:
+    def close_browser(self, *, reason: str = "") -> None:
         """Close live slots concurrently; unconfirmed browsers stay quarantined."""
         live_bks: list[str] = []
         for bk in self._slots:
@@ -2353,10 +2389,10 @@ class _WarmBrowserPoolManager:
                 live_bks.append(bk)
         if len(live_bks) <= 1:
             for bk in self._slots:
-                self.close_slot(bk)
+                self.close_slot(bk, reason=reason)
             return
         with ThreadPoolExecutor(max_workers=len(live_bks), thread_name_prefix="exec-close") as close_pool:
-            futs = [close_pool.submit(self.close_slot, bk) for bk in live_bks]
+            futs = [close_pool.submit(self.close_slot, bk, reason=reason) for bk in live_bks]
             for f in futs:
                 f.result()
 
@@ -2580,11 +2616,11 @@ class _WarmBrowserPoolManager:
                         self._updated_at = time.time()
                         cancelled = gen != self._warm_gen or not self._desired_warm or self._warm_cancel_event.is_set()
                     if cancelled:
-                        self.close_slot(bk)
+                        self.close_slot(bk, reason="warmup_cancelled")
                         return
                 except Exception as exc:
                     with slot.lock:
-                        self._close_slot_locked(slot, mark_error=f"{type(exc).__name__}: {exc}")
+                        self._close_slot_locked(slot, mark_error=f"{type(exc).__name__}: {exc}", reason=f"warmup_failed:{type(exc).__name__}")
                     continue  # One broken book must not keep the later ones cold.
                 finally:
                     if lock_release is not None and got_lock:
@@ -2620,7 +2656,7 @@ class _WarmBrowserPoolManager:
                 t_wait = self._warm_thread
             if t_wait is not None and t_wait.is_alive() and t_wait is not threading.current_thread():
                 t_wait.join(timeout=8.0)
-            self.close_browser()
+            self.close_browser(reason=f"warm_sync_off:{self._desired_reason}")
             with self._pool_lock:
                 self._tearing_down = False
                 self._updated_at = time.time()
@@ -2680,7 +2716,7 @@ class _WarmBrowserPoolManager:
                     if slot.state in ("busy", "warming"):
                         continue
                     if slot.adapter is not None or slot.proc is not None or slot.state != "off":
-                        self._close_slot_locked(slot)
+                        self._close_slot_locked(slot, reason="not_eligible")
                 finally:
                     slot.lock.release()
 
@@ -2799,7 +2835,7 @@ class _WarmBrowserPoolManager:
             t_wait = self._warm_thread
         if t_wait is not None and t_wait.is_alive() and t_wait is not threading.current_thread():
             t_wait.join(timeout=8.0)
-        self.close_slot(bookmaker)
+        self.close_slot(bookmaker, reason=clean_reason)
         return [bookmaker]
 
 
@@ -3152,6 +3188,7 @@ class ExecBrokerHandler:
         warm_stagger_sec: float = DEFAULT_WARM_STAGGER_SEC,
         env: Mapping[str, str] | None = None,
         browser_manager: Any | None = None,
+        initially_halted: bool = False,
     ) -> None:
         _ensure_repo_on_syspath()
         from surebet.execution.pilot_audit import PilotAuditStore
@@ -3180,6 +3217,8 @@ class ExecBrokerHandler:
         )
         self._state_lock = threading.RLock()
         self._file_lock_mutex = threading.RLock()
+        self._halted = bool(initially_halted)
+        self._halted_as_of = time.monotonic()
         self._close_failed = False
         self._lock_fd: int | None = None
         self._warm_lock_fd: int | None = None
@@ -3221,6 +3260,10 @@ class ExecBrokerHandler:
 
     def _is_warm_pool(self) -> bool:
         return hasattr(self._browsers, "warm_status") and hasattr(self._browsers, "acquire_slot_adapter")
+
+    def _halted_snapshot(self) -> bool:
+        with self._state_lock:
+            return self._halted
 
     def _warm_pool_snapshot(self, *, include_bookmakers: Iterable[str] = ()) -> dict[str, Any]:
         fn = getattr(self._browsers, "warm_status", None)
@@ -3337,12 +3380,26 @@ class ExecBrokerHandler:
                     pass
                 self._warm_lock_fd = None
 
+    def _close_browser_with_reason(self, reason: str) -> None:
+        close_fn = getattr(self._browsers, "close_browser", None)
+        if not callable(close_fn):
+            return
+        try:
+            params = inspect.signature(close_fn).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if "reason" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            close_fn(reason=reason)
+        else:
+            # Legacy managers have no reason parameter and no slot journal.
+            close_fn()
+
     def _stop_browsers(self, reason: str, *, full_cleanup: bool = False) -> None:
         try:
             if self._is_warm_pool():
                 self._browsers.warm_sync(False, reason=reason, blocking=True)
             else:
-                self._browsers.close_browser()
+                self._close_browser_with_reason(reason)
         except Exception:
             self._set_close_failed(True)
         else:
@@ -3398,7 +3455,7 @@ class ExecBrokerHandler:
                         if bk in NON_LIVE_BOOKMAKERS:
                             if warm_park_allowed and bk in warm_keep_non_live:
                                 continue
-                            self._browsers.close_slot(bk)
+                            self._browsers.close_slot(bk, reason="dry_cleanup")
                     # No unscoped cleanup on finish, including a lost preparation response.
                     for bk in (touched - NON_LIVE_BOOKMAKERS) | (touched & warm_keep_non_live):
                         self._browsers.retire_slot(bk, reason="dry_cleanup_unverified")
@@ -3552,6 +3609,17 @@ class ExecBrokerHandler:
             self._submit_ready.pop(bookmaker, None)
             self._prepare_blocked.add(bookmaker)
 
+    @staticmethod
+    def _has_prepare_cleanup_proof(prep: Any) -> bool:
+        status = _enum_str(getattr(prep, "status", "ERROR"))
+        return getattr(prep, "_leg_mark", None) is not None or (
+            getattr(prep, "_leg_identity", None) is not None and status not in (
+                "BETSLIP_NOT_EMPTY",
+                "SESSION_UNHEALTHY",
+                "NAVIGATION_ERROR",
+            )
+        )
+
     def _publish_prepare(
         self, bookmaker: str, session: Any, prep: Any, browser_mode: str, ready_ms: float,
         *, previous: Any = None,
@@ -3583,13 +3651,7 @@ class ExecBrokerHandler:
                 if ready:
                     self._submit_ready[bookmaker] = prep
                 self._prepare_blocked.discard(bookmaker)
-            elif getattr(prep, "_leg_mark", None) is not None or (
-                getattr(prep, "_leg_identity", None) is not None and result["status"] not in (
-                    "BETSLIP_NOT_EMPTY",
-                    "SESSION_UNHEALTHY",
-                    "NAVIGATION_ERROR",
-                )
-            ):
+            elif self._has_prepare_cleanup_proof(prep):
                 # Cleanup-only proof for an owned leg after a post-identity abort; never submit-ready.
                 self._owned_cleanup_cache[bookmaker] = prep
         return {"ok": True, "result": result}
@@ -3622,11 +3684,34 @@ class ExecBrokerHandler:
         self._dry_slips.forget(bookmaker)
         return True
 
+    def _prepare_connection_lost(
+        self, bookmaker: str, method: str, elapsed_ms: int, *, own: Any = None, prep: Any = None,
+    ) -> dict[str, Any]:
+        proof = prep if self._has_prepare_cleanup_proof(prep) else own
+        if proof is not None:
+            with self._state_lock:
+                self._owned_cleanup_cache[bookmaker] = proof
+                self._submit_ready.pop(bookmaker, None)
+        # The slip on the lost browser is NOT proved clean: the durable own-leg
+        # record stays for ownership-based cleanup and is never reported cleared.
+        retire = getattr(self._browsers, "retire_slot", None)
+        if callable(retire):
+            try:
+                retire(bookmaker, reason="cdp_broken")
+            except Exception:
+                self._set_close_failed(True)
+        return _json_err(503, "driver_connection_lost", f"{method}:{int(elapsed_ms)}ms")
+
     def _execute_prepare_one(self, bookmaker: str, p: Mapping[str, Any], session: Any) -> dict[str, Any]:
+        _ensure_repo_on_syspath()
+        from surebet.execution.adapters.driver import CdpCommandTimeoutError, CdpConnectionLostError
+
         match_url = str(p.get("match_url") or DEFAULT_SESSION_URLS.get(bookmaker, ""))
         min_odds = _dec_or_none(p.get("min_acceptable_odds"))
         exp_odds = _dec_or_none(p.get("expected_odds"))
         entered = False
+        own = None
+        prep = None
         try:
             adapter, drv, browser_mode, browser_ready_ms = self._acquire_bookmaker(bookmaker)
             with self._state_lock:
@@ -3664,16 +3749,38 @@ class ExecBrokerHandler:
                     leg=p.get("leg"),
                 )
 
+            def _broken_result(ad: Any, driver: Any) -> dict[str, Any] | None:
+                client = _broken_cdp_client(ad, driver)
+                if client is None:
+                    return None
+                return self._prepare_connection_lost(
+                    bookmaker,
+                    str(getattr(client, "_broken_method", "") or "CDP"),
+                    int(getattr(client, "_broken_elapsed_ms", 0) or 0),
+                    own=own,
+                    prep=prep,
+                )
+
             prep = _prepare(adapter)
+            lost = _broken_result(adapter, drv)
+            if lost is not None:
+                return lost
             if self._heal_dry_slip(bookmaker, adapter, prep, session):
                 # The first pass refused before any click, so one fresh preparation replays nothing.
                 adapter, drv, _mode, _ms = self._acquire_bookmaker(bookmaker)
                 prep = _prepare(adapter)
+                lost = _broken_result(adapter, drv)
+                if lost is not None:
+                    return lost
             if not _is_dry_only_pair(self._pair) and self._active_dry_run and not getattr(prep, "ready", False):
                 st_val = str(getattr(getattr(prep, "status", None), "value", getattr(prep, "status", "")) or "")
                 if st_val.lower() not in ("betslip_not_empty", "session_unhealthy", "logged_out"):
                     self._clear_leg_after_dry_run(bookmaker, adapter, prep)
             return self._publish_prepare(bookmaker, session, prep, browser_mode, browser_ready_ms)
+        except (CdpCommandTimeoutError, CdpConnectionLostError) as exc:
+            return self._prepare_connection_lost(
+                bookmaker, exc.cdp_method, exc.elapsed_ms, own=own, prep=prep,
+            )
         except RuntimeError as exc:
             msg = str(exc)
             if not entered and msg.startswith(("cpu_psi_guard:", "mem_guard:")):
@@ -3687,6 +3794,28 @@ class ExecBrokerHandler:
         op = req.get("op")
         if not isinstance(op, str) or op not in ALLOWED_OPS:
             return _json_err(400, "invalid_request", "Nepovolená operácia exec-brokera.")
+
+        if op == "warm_sync":
+            raw_halted, read_at = req.get("halted"), req.get("halted_read_at")
+            if type(raw_halted) is bool:
+                with self._state_lock:
+                    # CLOCK_MONOTONIC is shared by all processes on the host. HALT always applies; an unlock
+                    # only if the store was read after the newest HALT, so a delayed one cannot undo it.
+                    now_m = time.monotonic()
+                    timed = type(read_at) is float and 0.0 <= read_at <= now_m
+                    if raw_halted:
+                        self._halted = True
+                        self._halted_as_of = max(self._halted_as_of, read_at if timed else now_m)
+                    elif timed and read_at > self._halted_as_of:
+                        self._halted = False
+        elif op == "start_attempt":
+            with self._state_lock:
+                if self._halted:
+                    return _json_err(409, "pilot_halted", "Pilot je pozastavený.")
+        elif op in ("prepare_leg", "prepare_parallel"):
+            with self._state_lock:
+                if self._halted and (self._active_attempt_id is None or self._active_dry_run):
+                    return _json_err(409, "pilot_halted", "Pilot je pozastavený.")
 
         # A foreign finish must not expire the rightful owner, even when idle.
         if op not in ("finish_attempt", "start_attempt"):
@@ -3703,6 +3832,7 @@ class ExecBrokerHandler:
         if op == "health":
             return {
                 "ok": True,
+                "halted": self._halted_snapshot(),
                 "exec_broker_live_allowed": _is_broker_live_allowed(self._env),
                 "active_attempt_id": self._active_attempt_id,
                 "active_bookmaker": self._browsers.active_bookmaker,
@@ -3712,7 +3842,7 @@ class ExecBrokerHandler:
             }
 
         if op == "warm_status":
-            return {"ok": True, "warm_pool": self._warm_pool_snapshot()}
+            return {"ok": True, "halted": self._halted_snapshot(), "warm_pool": self._warm_pool_snapshot()}
 
         if op == "warm_sync":
             desired = bool(req.get("desired_warm", False))
@@ -3812,7 +3942,7 @@ class ExecBrokerHandler:
                 if self._is_warm_pool():
                     torn = self._browsers.warm_teardown(bookmaker=bk, reason=reason, holdoff_sec=holdoff_val)
                 else:
-                    self._browsers.close_browser()
+                    self._close_browser_with_reason(reason)
                     torn = [bk] if bk else list(WARM_BOOKMAKER_ORDER)
                 if bk is None:
                     self._set_close_failed(False)
@@ -4328,9 +4458,11 @@ class ExecBrokerHandler:
                             elif bookmaker in self._eligible_warm_bookmakers() and (browser_mode == "warm" or self._browsers.desired_warm):
                                 self._browsers.park_slot(bookmaker, clear_betslip=False)
                             else:
-                                self._browsers.close_slot(bookmaker)
+                                self._browsers.close_slot(bookmaker, reason="not_eligible")
                         else:
-                            self._browsers.close_browser()
+                            self._close_browser_with_reason(
+                                "session_check_timeout_or_error" if browser_errored else "session_check"
+                            )
                     except Exception:
                         self._set_close_failed(True)
                         raise
@@ -4656,6 +4788,7 @@ def main(argv: list[str] | None = None) -> int:
         cpu_psi_path=args.cpu_psi_path or None,
         meminfo_path=args.meminfo_path or None,
         warm_stagger_sec=args.warm_stagger_sec,
+        initially_halted=True,
     )
     sock = _acquire_listen_socket(args.socket or None)
     return serve_forever(sock, handler, allowed_uids)

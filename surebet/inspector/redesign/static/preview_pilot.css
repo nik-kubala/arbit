@@ -991,6 +991,8 @@
   font-variant-numeric: tabular-nums;
 }
 
+.p-pl-metric[data-cat] .p-pl-metric-val { color: var(--cat); }
+
 .p-pl-filter { display: inline-flex; align-items: center; gap: 7px; }
 .p-pl-filter select {
   min-height: 34px;

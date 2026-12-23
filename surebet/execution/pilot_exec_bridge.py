@@ -78,8 +78,13 @@ DEFER_BROKER_ERROR_CODES: frozenset[str] = frozenset(
         "single_flight_busy",
         "live_locked_by_exec_broker_env",
         "exec_broker_unavailable",
+        "pilot_halted",
     }
 )
+
+# Mirrors the exec-broker's HARD_MAX_CPU_PSI_AVG10; the broker remains the authority and
+# re-checks the guard atomically at prepare time. Never raise this ceiling here.
+PILOT_BROKER_MAX_CPU_PSI_AVG10 = 35.0
 
 SKIP_REASON_LABELS_SK: dict[str, str] = {
     "diagnostic_identity": "Neoverená / diagnostická identita zápasu",
@@ -104,6 +109,8 @@ SKIP_REASON_LABELS_SK: dict[str, str] = {
     "live_not_allowed": "LIVE zápasy sú v mikro-pilote zakázané",
     "insufficient_balance": "Nedostatočný zostatok na účte pre plánovaný vklad",
     "cooldown_active": "Čakacia doba medzi pokusmi (ochrana CPU PSI)",
+    "dry_run_match_cooldown": "Odložené: rovnaký zápas už bol v DRY-RUN skúšaný (odstup medzi pokusmi)",
+    "driver_connection_cooldown": "Odložené: cooldown po strate spojenia prehliadača (driver_connection_lost)",
     "dry_run_opp_cooldown": "Príležitosť už bola v DRY-RUN skúšaná (dedup 300s)",
     "missing_native_ids": "Chýbajú natívne ID zápasu / trhu / výberu",
     "master_env_disabled": "Živý režim je zamknutý v prostredí Inspectora (PHASE_B_LIVE_EXECUTION=0)",
@@ -141,6 +148,8 @@ def classify_skip_reason(blocks: Sequence[str], *, fallback: str = "") -> tuple[
         "missing_match_url",
         "cooldown_active",
         "dry_run_opp_cooldown",
+        "dry_run_match_cooldown",
+        "driver_connection_cooldown",
         "kickoff_too_close",
     ):
         if exact in cleaned or exact in fb:
@@ -417,6 +426,8 @@ class UnixSocketExecClient:
         blocking: bool = False,
         clear_holdoff: bool = False,
         logged_in_bookmakers: Sequence[str] | None = None,
+        halted: bool | None = None,
+        halted_read_at: float | None = None,
         timeout_sec: float = 45.0,
     ) -> dict[str, Any]:
         eff_timeout = float(timeout_sec) if blocking else min(10.0, float(timeout_sec))
@@ -431,6 +442,9 @@ class UnixSocketExecClient:
                 payload["clear_holdoff"] = True
             if logged_in_bookmakers is not None:
                 payload["logged_in_bookmakers"] = [str(bm) for bm in logged_in_bookmakers]
+            if isinstance(halted, bool):
+                payload["halted"] = halted
+                payload["halted_read_at"] = halted_read_at
             res = self.call(payload, timeout_sec=eff_timeout)
             return res
         except Exception as exc:
@@ -1470,6 +1484,7 @@ class PilotArbDispatcher:
         attempt_cooldown_sec: float = 30.0,
         dry_run_attempt_cooldown_sec: float | None = None,
         dry_run_opp_dedup_sec: float | None = None,
+        dry_run_match_spacing_sec: float = 120.0,
         skip_dedup_sec: float = 30.0,
         require_match_urls: bool = True,
         clock: Callable[[], float] | None = None,
@@ -1477,10 +1492,11 @@ class PilotArbDispatcher:
         self._engine = engine
         self._attempt_cooldown_sec = max(0.0, float(attempt_cooldown_sec))
         self._dry_run_attempt_cooldown_sec = (
-            min(5.0, self._attempt_cooldown_sec)
+            min(30.0, self._attempt_cooldown_sec)
             if dry_run_attempt_cooldown_sec is None
             else max(0.0, float(dry_run_attempt_cooldown_sec))
         )
+        self._dry_run_match_spacing_sec = max(0.0, float(dry_run_match_spacing_sec))
         self._dry_run_opp_dedup_sec = (
             (0.0 if self._attempt_cooldown_sec == 0.0 else 300.0)
             if dry_run_opp_dedup_sec is None
@@ -1498,6 +1514,7 @@ class PilotArbDispatcher:
         self._busy = False
         self._last_attempt_finished_ts: float = 0.0
         self._last_dry_opp_attempted: dict[str, float] = {}
+        self._last_dry_match_attempted: dict[str, float] = {}
         self._last_skip_seen: dict[tuple[str, str], float] = {}
         self._thread: threading.Thread | None = None
 
@@ -1640,6 +1657,31 @@ class PilotArbDispatcher:
 
         eff_cooldown = self._dry_run_attempt_cooldown_sec if run_mode == "DRY_RUN" else self._attempt_cooldown_sec
 
+        if run_mode == "DRY_RUN":
+            # Advisory broker pre-check BEFORE any attempt row is reserved: busy broker or
+            # CPU PSI at/above the hard ceiling waits for the next notification (ArbSearch
+            # re-sends the full current candidate list). The broker re-checks both guards
+            # at prepare time.
+            block_reason: str | None = None
+            probe_fn = getattr(self._engine, "broker_dispatch_block_reason", None)
+            if callable(probe_fn):
+                try:
+                    probed = probe_fn()
+                    if isinstance(probed, str) and probed:
+                        block_reason = probed
+                except Exception:
+                    block_reason = None
+            if block_reason:
+                if parsed:
+                    self._record_skip_dedup(
+                        opp=parsed[0][1],
+                        mode=run_mode,
+                        blocks=(block_reason,),
+                        detail=f"Exec-broker {block_reason} pred rezervaciou pokusu",
+                        now=now,
+                    )
+                return None
+
         for _prio, opp in parsed:
             if self._require_match_urls:
                 missing_urls = [lg.bookmaker for lg in opp.legs if not _safe_https_url(lg.match_url)]
@@ -1667,6 +1709,20 @@ class PilotArbDispatcher:
                     )
                     continue
 
+            if run_mode == "DRY_RUN" and self._dry_run_match_spacing_sec > 0:
+                match_key = opp.resolved_match_name()
+                prev_match = self._last_dry_match_attempted.get(match_key, 0.0)
+                if prev_match > 0 and (now - prev_match) < self._dry_run_match_spacing_sec:
+                    rem_match = self._dry_run_match_spacing_sec - (now - prev_match)
+                    self._record_skip_dedup(
+                        opp=opp,
+                        mode=run_mode,
+                        blocks=("dry_run_match_cooldown",),
+                        detail=f"DRY-RUN odstup {rem_match:.0f}s pre ten isty zapas {match_key}",
+                        now=now,
+                    )
+                    continue
+
             if eff_cooldown > 0 and self._last_attempt_finished_ts > 0:
                 rem = eff_cooldown - (now - self._last_attempt_finished_ts)
                 if rem > 0:
@@ -1685,6 +1741,12 @@ class PilotArbDispatcher:
                 self._last_attempt_finished_ts = finished
                 if run_mode == "DRY_RUN":
                     self._last_dry_opp_attempted[opp_key] = finished
+                    self._last_dry_match_attempted[opp.resolved_match_name()] = finished
+                    if len(self._last_dry_match_attempted) > 256:
+                        cutoff_m = finished - max(60.0, self._dry_run_match_spacing_sec * 2.0)
+                        self._last_dry_match_attempted = {
+                            k: v for k, v in self._last_dry_match_attempted.items() if v >= cutoff_m
+                        }
                     if len(self._last_dry_opp_attempted) > 256:
                         cutoff = finished - max(60.0, self._dry_run_opp_dedup_sec * 2.0)
                         self._last_dry_opp_attempted = {
@@ -1706,11 +1768,18 @@ class PilotArbDispatcher:
                 )
                 return res
 
-            # A reserved attempt hit broker backpressure, not a market rejection.
-            if run_mode == "DRY_RUN" and res.attempt_id and any(
-                b in ("cpu_psi_guard", "mem_guard", "single_flight_busy") for b in res.blocks
-            ):
-                self._last_attempt_finished_ts = now if now_ts is not None else self._clock()
+            # Any reserved DRY-RUN attempt (incl. broker backpressure and ABORTED) counts as
+            # the previous attempt for the general gap AND the same-match spacing; reserve
+            # rejections return attempt_id="" (no row) and mark nothing.
+            if run_mode == "DRY_RUN" and getattr(res, "attempt_id", ""):
+                finished = now if now_ts is not None else self._clock()
+                self._last_attempt_finished_ts = finished
+                self._last_dry_match_attempted[opp.resolved_match_name()] = finished
+                if len(self._last_dry_match_attempted) > 256:
+                    cutoff_m = finished - max(60.0, self._dry_run_match_spacing_sec * 2.0)
+                    self._last_dry_match_attempted = {
+                        k: v for k, v in self._last_dry_match_attempted.items() if v >= cutoff_m
+                    }
 
             # Cleanly record why this candidate was skipped (never silent!)
             self._record_skip_dedup(

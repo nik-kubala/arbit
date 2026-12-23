@@ -1338,8 +1338,11 @@ class _MonacoFrame(ActiveCdpPageDriver):
                         sid != self._session_id or not self._router_echo(method, params))
                 elif method == 'Network.responseReceived':
                     status = (params.get('response') or {}).get('status')
+                    rtype = params.get('type')
+                    if status == 403 and rtype == 'Script' and self._script_denial_tolerated(params):
+                        continue
                     self._invalid = status in (401, 403, 407, 429) or (
-                        params.get('type') == 'Document' and isinstance(status, int) and status >= 400)
+                        rtype == 'Document' and isinstance(status, int) and status >= 400)
             if self._invalid:
                 # Names only, never a URL: tells a real document change from an over-strict rule.
                 status = (params.get('response') or {}).get('status')
@@ -1348,6 +1351,40 @@ class _MonacoFrame(ActiveCdpPageDriver):
                     self.portal.bound_frame is self and 'bound'))))
                 return False
         return True
+
+    def _script_denial_tolerated(self, params):
+        # One separable rule (independently audited): a 403 on a Script resource alone never
+        # drops the offer frame. Before binding it is only noted: binding afterwards must
+        # prove the same frame, matchCode in the URL, a visible account and the match header
+        # (_ensure_detail_view is the only path that sets bound_frame), so a real document
+        # or session change still fails the leg there. After binding the frame document,
+        # the frame itself and the match header must all be re-proved unchanged; any missing
+        # proof keeps the fail-closed invalidation. Script + 403 only: every other type and
+        # all 401/407/429 still invalidate before and after binding. No URL is recorded.
+        response = params.get('response') or {}
+        url = response.get('url')
+        doc_url = self.portal._oopif_target_url
+        same_origin = False
+        if isinstance(url, str) and isinstance(doc_url, str) and url and doc_url:
+            a, b = urlsplit(url), urlsplit(doc_url)
+            same_origin = (a.scheme, a.netloc) == (b.scheme, b.netloc)
+        bound = self.portal.bound_frame is not None
+        note = {'type': params.get('type'), 'status': response.get('status'),
+                'same_origin': same_origin, 'bound': bound}
+        if not bound:
+            self.portal.frame_diagnostics.append(note)
+            return True
+        proof = self.portal.header_proof
+        ok = False
+        if (self.portal._oopif_driver is self and isinstance(doc_url, str) and doc_url
+                and callable(proof) and _current_url(self) == doc_url):
+            try:
+                ok = proof() is True
+            except Exception:
+                ok = False
+        if ok:
+            self.portal.frame_diagnostics.append(note)
+        return ok
 
     def bound_url(self):
         # The Page/DOM domains are enabled for both sessions. Only use the target URL
@@ -1443,6 +1480,8 @@ class _MonacoCdpCompositeDriver:
         self.health_reader = None
         self.bound_frame = None
         self.frame_loss = None
+        self.frame_diagnostics = []
+        self.header_proof = None
 
     @property
     def top_driver(self) -> ActiveCdpPageDriver:
@@ -1478,6 +1517,7 @@ class _MonacoCdpCompositeDriver:
         self._oopif_session_id = None
         self._oopif_driver = None
         self._owner = None
+        self.header_proof = None
         if sid:
             try:
                 self._top._client.send('Target.detachFromTarget', {'sessionId': sid})
@@ -1966,7 +2006,9 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
             amounts = self._top_account_snapshot(MONACOBET_BALANCE_SELECTORS)
             visible = self._top_account_visible() if amounts is _JS_UNSUPPORTED else isinstance(amounts, list)
             frame = self._composite.read_frame() if visible else None
-            if frame is None and self._composite.bound_frame is not None:
+            if visible and frame is None and self._composite.bound_frame is not None:
+                # Account proved but the bound frame is gone: fail fast. A missing
+                # account header alone keeps the bounded poll below (late hydration).
                 return False, None, None, None
             ready = False
             if frame is not None:
@@ -2017,6 +2059,10 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
             raise LiveExecutionForbiddenError('Unbound or repeated MonacoBetSK preparation')
         self._event_id = fixture
         self._match_url = match_url
+        # Leg boundary for frame diagnostics: a Script 403 noted during the health check
+        # must survive until the leg ends, not be wiped by the selection search.
+        self._composite.frame_loss = None
+        self._composite.frame_diagnostics = []
         kwargs.setdefault('allow_balance_below_stake', False)
         self._composite.preparing = True
         try:
@@ -2077,13 +2123,17 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
             && !visible('ds-ticket-match .ticket-match--wrapper').length;
         }''')
         if clean is not _JS_UNSUPPORTED:
-            return (True, None) if clean is True else (False, 'betslip_not_empty')
+            if clean is not True:
+                return False, 'betslip_not_empty'
+            ok, reason = self._empty_proof_true(frame)
+            return (True, None) if ok else (False, reason)
         counts = [el for el in frame.query_all('span.ticket-header--matches-nmb') if el.is_visible()]
         empties = [el for el in frame.query_all('div.empty-ticket--wrapper') if el.is_visible()]
         legs = [el for el in frame.query_all('ds-ticket-match .ticket-match--wrapper') if el.is_visible()]
         if len(counts) != 1 or (counts[0].inner_text() or '').strip() != '0' or len(empties) != 1 or legs:
             return False, 'betslip_not_empty'
-        return True, None
+        ok, reason = self._empty_proof_true(frame)
+        return (True, None) if ok else (False, reason)
 
     def _row_teams(self, row) -> tuple[str, str] | None:
         homes = [el for el in row.query_all('.es-match-top--teams.home') if el.is_visible()]
@@ -2398,14 +2448,16 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
 
     def _selection_not_found_meta(self):
         lost = self._composite.frame_loss if self._miss == 'oo_frame_invalidated' else None
-        return {**(self._header_blocked or {}), 'miss': self._miss, **({'frame_loss': lost} if lost else {})}
+        notes = list(self._composite.frame_diagnostics)
+        return {**(self._header_blocked or {}), 'miss': self._miss,
+                **({'frame_loss': lost} if lost else {}),
+                **({'frame_diagnostics': notes} if notes else {})}
 
     def _selection_miss_reason(self):
         return self._miss
 
     def _find_selection_candidates(self, **request):
         self._miss = 'selection_not_found'
-        self._composite.frame_loss = None
         frame = self._composite.oopif()
         found = self._find_in_frame(frame, **request)
         if not found[1] and (frame is None or (isinstance(frame, _MonacoFrame) and frame._invalid)):
@@ -2434,6 +2486,7 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
         # Primary path: direct DualSoft matchCode=<fixture> detail panel (multi-market).
         if self._ensure_detail_view(frame, self._event_id, home, away):
             self._composite.bound_frame = frame
+            self._composite.header_proof = lambda: self._detail_header_matches(home, away, frame=frame)
             btns = self._find_detail_selection_button(spec, expected_tip, home, away, frame=frame)
             if len(btns) != 1:
                 return _MONACOBET_DETAIL_BTN_SELECTOR, []

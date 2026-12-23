@@ -374,7 +374,7 @@ class TestWholeEuroAllocAndGate(unittest.TestCase):
         self.assertIn("settlement_unverified", d_strict.blocks)
 
         # Permitted ONLY when allow_unverified_pilot=True, explicitly tagged unverified_pilot_override=True
-        d_pilot = PilotGate.evaluate(opp_unver, allow_unverified_pilot=True, max_stake_eur=15, now_ts=T0)
+        d_pilot = PilotGate.evaluate(opp_unver, allow_unverified_pilot=True, max_stake_eur=15, dry_run=True, now_ts=T0)
         self.assertTrue(d_pilot.allowed)
         self.assertTrue(d_pilot.unverified_pilot_override)
         self.assertEqual(set(d_pilot.unverified_override_reasons), {"settlement_unverified"})
@@ -394,7 +394,7 @@ class TestWholeEuroAllocAndGate(unittest.TestCase):
         self.assertFalse(d_unver_id_off.allowed)
         self.assertIn("identity_unverified", d_unver_id_off.blocks)
 
-        d_unver_id_on = PilotGate.evaluate(opp_unver_id, allow_unverified_pilot=True, max_stake_eur=15, now_ts=T0)
+        d_unver_id_on = PilotGate.evaluate(opp_unver_id, allow_unverified_pilot=True, max_stake_eur=15, dry_run=True, now_ts=T0)
         self.assertTrue(d_unver_id_on.allowed)
         self.assertTrue(d_unver_id_on.unverified_pilot_override)
         self.assertTrue(d_unver_id_on.diagnostic_identity_override)
@@ -1006,7 +1006,8 @@ class TestPilotEngineExecutionFlows(unittest.TestCase):
             fa = MockPilotAdapter(PILOT_LEG1_BOOKMAKER)
             na = MockPilotAdapter(PILOT_LEG2_BOOKMAKER)
             engine, store, journal, audit_store, msgs, bt_ledger = _setup_live_engine(
-                tmp, fortuna=fa, nike=na, arm_live=False, with_real_ledger_and_telegram=True
+                tmp, fortuna=fa, nike=na, arm_live=False, with_real_ledger_and_telegram=True,
+                env={PHASE_B_LIVE_EXECUTION_ENV: "0"},
             )
             engine.update_config({"mode": "dry_run", "allow_unverified_pilot": True})
             opp = _make_opp(settlement="unverified", settlement_completed="unverified", settlement_status="unknown")
@@ -1046,24 +1047,18 @@ class TestPilotEngineExecutionFlows(unittest.TestCase):
             na = MockPilotAdapter(PILOT_LEG2_BOOKMAKER)
             now = [T0]
             engine, store, journal, audit_store, msgs, bt_ledger = _setup_live_engine(
-                tmp, fortuna=fa, nike=na, now_ref=now, allow_unverified=True, with_real_ledger_and_telegram=True
+                tmp, fortuna=fa, nike=na, now_ref=now, with_real_ledger_and_telegram=True
             )
             assert bt_ledger is not None
 
             for idx in range(1, 4):
                 now[0] += 30.0
-                opp = _make_opp(
-                    opp_id=f"opp-{idx}",
-                    settlement="unverified",
-                    settlement_completed="unverified",
-                    settlement_status="unknown",
-                    now_ts=now[0],
-                )
+                opp = _make_opp(opp_id=f"opp-{idx}", now_ts=now[0])
                 res = engine.execute_opportunity(opp, now_ts=now[0])
                 self.assertTrue(res.allowed)
                 self.assertEqual(res.status, PilotAttemptStatus.HEDGED)
                 self.assertEqual(res.execution_state, ExecutionState.HEDGED)
-                self.assertTrue(res.unverified_pilot_override)
+                self.assertFalse(res.unverified_pilot_override)
                 self.assertIsNotNone(res.leg1_ticket_id)
                 self.assertIsNotNone(res.leg2_ticket_id)
                 assert res.leg1_accepted_cents and res.leg2_accepted_cents and res.guaranteed_net_cents
@@ -1071,9 +1066,8 @@ class TestPilotEngineExecutionFlows(unittest.TestCase):
                 self.assertGreater(res.guaranteed_net_cents, 0)
                 journal.verify_execution_integrity(res.execution_id)
 
-            # Verify Telegram alerts: 2 per hedged arb = 6 messages, with unverified warning & X / 3 counter
+            # Verify Telegram alerts: 2 per hedged arb = 6 messages with the X / 3 counter
             self.assertEqual(len(msgs), 6)
-            self.assertIn(UNVERIFIED_OVERRIDE_WARNING_SK, msgs[0])
             self.assertIn("1 / 3", msgs[1])
             self.assertIn("3 / 3", msgs[5])
 
@@ -2668,28 +2662,16 @@ class TestRound2ReviewRegressions(unittest.TestCase):
                 store.close()
                 journal.close()
 
-        # 1b) R21.4: diagnostic_identity IS allowed when allow_unverified_pilot=True, preserving
-        # truthful identity_verified=False in ExecutionJournal snapshot and tagging audit + Telegram!
+        # 1b) R35: LIVE never honours allow_unverified_pilot — diagnostic identity and
+        # unverified settlement are stopped at the gate with 0 adapter calls, even with the
+        # option armed (the override is DRY-RUN only now).
         with _tmp_root() as tmp:
             fa = MockPilotAdapter(PILOT_LEG1_BOOKMAKER)
             na = MockPilotAdapter(PILOT_LEG2_BOOKMAKER)
-            from .pilot_telegram import DIAGNOSTIC_IDENTITY_WARNING_SK
-
-            engine, store, journal, audit_store, sent_tg, bt_ledger = _setup_live_engine(
-                tmp,
-                fortuna=fa,
-                nike=na,
-                allow_unverified=True,
-                arm_live=True,
-                with_real_ledger_and_telegram=True,
+            engine, store, journal, _, _, _ = _setup_live_engine(
+                tmp, fortuna=fa, nike=na, allow_unverified=True, arm_live=True
             )
-            with ExitStack() as cleanup:
-                # Close all owners before TemporaryDirectory, even if another close fails.
-                if bt_ledger is not None:
-                    cleanup.callback(bt_ledger.close)
-                cleanup.callback(journal.close)
-                cleanup.callback(store.close)
-                self.assertIsNotNone(bt_ledger)
+            try:
                 opp_diag = _make_opp(
                     sport="volleyball",
                     market="h2h",
@@ -2709,27 +2691,14 @@ class TestRound2ReviewRegressions(unittest.TestCase):
                     identity_status="diagnostic",
                 )
                 res = engine.execute_opportunity(opp_diag, now_ts=T0)
-                self.assertTrue(res.allowed, f"Expected diagnostic identity override allowed, got {res.blocks}")
-                self.assertEqual(res.status, PilotAttemptStatus.HEDGED)
-                self.assertTrue(res.unverified_pilot_override)
-                self.assertTrue(res.diagnostic_identity_override)
-                self.assertIn("diagnostic_identity", res.unverified_override_reasons)
-                self.assertIn("settlement_unverified", res.unverified_override_reasons)
-                # Upstream object & journal snapshot NEVER falsify identity_verified!
-                self.assertFalse(opp_diag.identity_verified)
-                jrec = journal.get_execution(res.execution_id)
-                assert jrec is not None
-                self.assertFalse(jrec.snapshot["identity_verified"])
-                # Audit summary records diagnostic_identity_override=True + raw_identity_verified=False
-                summary = json.loads((Path(res.audit_dir or "") / "attempt.json").read_text(encoding="utf-8"))
-                self.assertTrue(summary["diagnostic_identity_override"])
-                self.assertFalse(summary["raw_identity_verified"])
-                self.assertEqual(summary["raw_identity_status"], "diagnostic")
-                # Both Leg 1 and Leg 2 Telegram alerts include BOTH diagnostic identity & unverified settlement warnings!
-                self.assertGreaterEqual(len(sent_tg), 2)
-                for msg in sent_tg[:2]:
-                    self.assertIn(DIAGNOSTIC_IDENTITY_WARNING_SK, msg)
-                    self.assertIn(UNVERIFIED_OVERRIDE_WARNING_SK, msg)
+                self.assertFalse(res.allowed)
+                self.assertIn("identity_unverified", res.blocks)
+                self.assertIn("settlement_unverified", res.blocks)
+                self.assertEqual(len(fa.prepare_calls), 0)
+                self.assertEqual(len(fa.submit_calls) + len(na.submit_calls), 0)
+            finally:
+                store.close()
+                journal.close()
 
         # 2) Single-token collisions MUST be rejected
         collision_pairs = [

@@ -480,6 +480,42 @@ _GUARDED_TARGET_JS = """((cfg) => {
   };
 })"""
 
+# One trusted gesture into the username field: Chromium can withhold autofilled values
+# from page script until a real user interaction. Pins the same form/field identities
+# across mouseMoved; the hit test targets the input itself, so an overlapping submit
+# control fails the point test and the click refuses before the press.
+_GUARDED_FIELD_TARGET_JS = """((cfg) => {
+  const loginForm = """ + _LOGIN_FORM_PARAM_JS + """;
+  const point = el => {
+    if (!el.isConnected || el.matches(':disabled') || el.closest('[inert],[aria-disabled="true"]')) return null;
+    for (let node = el; node; node = node.parentElement) {
+      const s = getComputedStyle(node);
+      if (s.visibility !== 'visible' || s.opacity === '0' || s.pointerEvents === 'none') return null;
+    }
+    const r = el.getBoundingClientRect();
+    const x = Math.round(r.left+r.width/2), y = Math.round(r.top+r.height/2);
+    const hit = document.elementFromPoint(x, y);
+    if (!hit || !r.width || !r.height || !el.contains(hit) ||
+        (hit !== el && hit.closest('button,a,input,select,textarea,[role="button"],[tabindex]') !== el)) return null;
+    return {x, y};
+  };
+  const find = () => {
+    if (location.origin !== cfg.origin || window !== window.top) return null;
+    const fields = loginForm(cfg.spec);
+    if (!fields) return null;
+    const {form, user, pw} = fields;
+    if (['submit', 'button', 'image', 'reset'].includes(user.type)) return null;
+    return {form, user, pw};
+  };
+  const pinned = find();
+  if (!pinned) return null;
+  return () => {
+    const current = find();
+    if (!current || Object.keys(pinned).some(k => current[k] !== pinned[k])) return null;
+    return point(pinned.user);
+  };
+})"""
+
 @dataclass(frozen=True)
 class AutofillState:
     """Boolean-only autofill verification result (NEVER holds string values)."""
@@ -988,11 +1024,20 @@ def run_session_keepalive(
 
 
 # Every one of these is returned before the mouse button goes down.
+# Chrome fills most forms on its own within this time; only then does the page need a gesture.
+_FIELD_CLICK_DELAY_SEC = 1.5
 _UNPRESSED_TARGET_REFUSALS = frozenset({"unverified_login_target", "blocked_login_target", "login_target_changed"})
 
 
-def _guarded_click(driver: Any, bookmaker: str, origin: str, *, submit: bool) -> str | None:
-    """Refuse before press on any ambiguity. A dispatch error is never retryable."""
+def _guarded_click(driver: Any, bookmaker: str, origin: str, *, submit: bool,
+                  prior_handle: str | None = None) -> str | None:
+    """Refuse before press on any ambiguity. A dispatch error is never retryable.
+
+    ``prior_handle`` is the pinned username-field closure from the autofill gesture: before
+    the submit press it is re-verified, so a form replaced after the gesture is never
+    submitted. The handle is released by that re-verify; on earlier refusals it dies with
+    the browser context at teardown.
+    """
     spec = _LOGIN_FORM_SPECS[bookmaker]
     triggers = spec["triggers"]
     cfg = {"origin": origin, "trigger": None if submit else ",".join(triggers),
@@ -1033,6 +1078,8 @@ def _guarded_click(driver: Any, bookmaker: str, origin: str, *, submit: bool) ->
             return state["attention_reason"] or "session_changed"
         if point() != xy:
             return "login_target_changed"
+        if prior_handle is not None and not _field_target_unchanged(driver, prior_handle):
+            return "login_target_changed"
         pressed = True
         for event in ("mousePressed", "mouseReleased"):
             driver._send("Input.dispatchMouseEvent", {"type": event, **xy, "button": "left", "clickCount": 1})
@@ -1046,6 +1093,91 @@ def _guarded_click(driver: Any, bookmaker: str, origin: str, *, submit: bool) ->
             except (BrowserDriverError, RuntimeError, OSError):
                 # Successful navigation destroys the execution context and the pinned object.
                 pass
+
+
+def _guarded_field_click(driver: Any, bookmaker: str, origin: str) -> tuple[str | None, str | None]:
+    """ONE trusted click into the username field so Chromium may release autofill values.
+
+    Returns ``(refusal, handle)``. A clean press returns ``(None, handle)`` and keeps the
+    pinned form identity alive so the submit can re-verify the SAME form (the caller
+    releases it); any refusal returns ``(reason, None)``. Same refuse-before-press
+    discipline as _guarded_click: the pinned hit test targets the input itself, so a
+    covered field or an overlapping submit control refuses the click. Never types, never
+    presses keys, never reads a value; only booleans may leave the page.
+    """
+    spec = _LOGIN_FORM_SPECS[bookmaker]
+    cfg = {"origin": origin, "forbidden": _FORBIDDEN_SUBMIT_WORDS, "spec": spec}
+    handle = None
+    pressed = False
+    keep = False
+
+    def point() -> dict[str, int] | None:
+        reply = driver._send("Runtime.callFunctionOn", {
+            "objectId": handle, "functionDeclaration": "function(){return this()}",
+            "returnByValue": True,
+        })
+        if "exceptionDetails" in reply:
+            return None
+        xy = reply["result"]["value"]
+        if (isinstance(xy, dict) and xy.keys() == {"x", "y"}
+                and all(type(v) is int and v >= 0 for v in xy.values())):
+            return xy
+        return None
+
+    try:
+        reply = driver._send("Runtime.evaluate", {
+            "expression": f"({_GUARDED_FIELD_TARGET_JS})({json.dumps(cfg)})",
+            "returnByValue": False,
+        })
+        result = reply["result"]
+        if "exceptionDetails" in reply or result.get("type") != "function":
+            return "unverified_login_target", None
+        handle = result.get("objectId")
+        if not isinstance(handle, str) or not handle:
+            return "invalid_runtime", None
+        xy = point()
+        if not xy:
+            return "blocked_login_target", None
+        driver._send("Input.dispatchMouseEvent", {"type": "mouseMoved", **xy})
+        if _origin(getattr(driver, "url", "") or "") != origin:
+            return "unexpected_origin", None
+        if point() != xy:
+            return "login_target_changed", None
+        pressed = True
+        for event in ("mousePressed", "mouseReleased"):
+            driver._send("Input.dispatchMouseEvent", {"type": event, **xy, "button": "left", "clickCount": 1})
+        keep = True
+        return None, handle
+    except (BrowserDriverError, RuntimeError, OSError, KeyError, TypeError, ValueError, AttributeError):
+        return ("dispatch_uncertain" if pressed else "invalid_runtime"), None
+    finally:
+        if handle and not keep:
+            try:
+                driver._send("Runtime.releaseObject", {"objectId": handle})
+            except (BrowserDriverError, RuntimeError, OSError):
+                pass
+
+
+def _field_target_unchanged(driver: Any, handle: str) -> bool:
+    """Re-verify the pinned form/field identity before the submit; always releases the handle.
+
+    Fail-closed: a CDP error or a replaced/covered form returns False, so a form that
+    changed between the gesture and the submit is never submitted.
+    """
+    try:
+        reply = driver._send("Runtime.callFunctionOn", {
+            "objectId": handle, "functionDeclaration": "function(){return this()}",
+            "returnByValue": True,
+        })
+        xy = reply["result"]["value"] if "exceptionDetails" not in reply else None
+        return bool(isinstance(xy, dict) and xy.keys() == {"x", "y"})
+    except (BrowserDriverError, RuntimeError, OSError, KeyError, TypeError, ValueError, AttributeError):
+        return False
+    finally:
+        try:
+            driver._send("Runtime.releaseObject", {"objectId": handle})
+        except (BrowserDriverError, RuntimeError, OSError, KeyError, TypeError, AttributeError):
+            pass
 
 
 def _disable_network_capture_fail_closed(driver: Any) -> bool:
@@ -1110,6 +1242,21 @@ def run_autofill_relogin(
             "tab_count": int(tab_count),
         }
 
+    last_af: AutofillState | None = None
+    field_click_done = False
+    # Held until the pre-submit re-verify; otherwise it dies with the browser context at teardown.
+    field_handle: str | None = None
+
+    def _diag() -> dict[str, bool]:
+        """Boolean-only autofill diagnostics for the reply; never a value or a length."""
+        return {
+            "autofill_has_form": bool(last_af is not None and last_af.has_form),
+            "autofill_user_filled": bool(last_af is not None and last_af.user_filled),
+            "autofill_pass_filled": bool(last_af is not None and last_af.pass_filled),
+            "autofill_pass_pseudo": bool(last_af is not None and last_af.pass_autofill_pseudo),
+            "autofill_field_click_done": field_click_done,
+        }
+
     def _fail_closed(reason_code: str, *, attempted: bool, submit_clicks: int = 0) -> dict[str, Any]:
         now_ts = round(time.time(), 3)
         clean_r = sanitize_pilot_text(str(reason_code or "login_failed"))[:128] or "login_failed"
@@ -1135,6 +1282,7 @@ def run_autofill_relogin(
             "balance_display": None,
             "currency": "EUR",
             "tab_count": int(tab_count),
+            **_diag(),
         }
 
     if initial["gate_kind"] == "unexpected_html" and re.fullmatch(r"http_5\d\d|main_document_load_failed", initial["reason"]):
@@ -1184,6 +1332,7 @@ def run_autofill_relogin(
     # 3. Poll briefly for the form, then for Chromium Password Manager autofill, using ONLY boolean DOM checks.
     autofill_deadline = time.monotonic() + form_wait
     form_seen = False
+    field_refusal: str | None = None
     while True:
         gate_kind, _ = detect_blocking_gate(driver)
         if gate_kind is not None:
@@ -1194,9 +1343,22 @@ def run_autofill_relogin(
             af = check_autofill_booleans(driver, bookmaker)
         except ValueError:
             return _fail_closed("invalid_runtime", attempted=True)
+        last_af = af
         if af.has_form and not form_seen:
             form_seen = True
-            autofill_deadline = time.monotonic() + form_wait  # A late form still gets its full autofill time.
+            form_seen_at = time.monotonic()
+            autofill_deadline = form_seen_at + form_wait  # A late form still gets its full autofill time.
+        if (af.has_form and not af.ready_to_submit and not field_click_done
+                and form_seen_at + _FIELD_CLICK_DELAY_SEC <= time.monotonic() < autofill_deadline):
+            # Chromium can withhold autofilled values from page script until a trusted gesture.
+            # At most ONE press into the username field; never type, never choose an entry.
+            field_refusal, field_handle = _guarded_field_click(driver, bookmaker, origin)
+            if field_refusal is None:
+                field_click_done = True
+                continue  # Re-check gates, origin and the boolean values after the gesture.
+            if field_refusal not in _UNPRESSED_TARGET_REFUSALS:
+                return _fail_closed(field_refusal, attempted=field_refusal == "dispatch_uncertain")
+            # Nothing was pressed (the form may still be moving in), so the loop may look again.
         if (form_seen and not af.has_form) or af.ready_to_submit or time.monotonic() >= autofill_deadline:
             break
         driver.wait_ms(250)
@@ -1209,12 +1371,15 @@ def run_autofill_relogin(
     if not af.has_form:
         return _fail_closed("relogin_not_submitted:login_form_not_found", attempted=False)
     if not af.ready_to_submit:
+        if field_refusal is not None:
+            return _fail_closed(f"relogin_not_submitted:{field_refusal}", attempted=False)
         return _fail_closed("autofill_empty", attempted=True)
 
     # 4. STRICTLY ONE submit click (ZERO retry loops!).
+    handle, field_handle = field_handle, None
     if on_submit is not None:
         on_submit()
-    refusal = _guarded_click(driver, bookmaker, origin, submit=True)
+    refusal = _guarded_click(driver, bookmaker, origin, submit=True, prior_handle=handle)
     if refusal:
         return _fail_closed(refusal, attempted=True, submit_clicks=int(refusal == "dispatch_uncertain"))
     submit_clicks = 1
@@ -1268,6 +1433,7 @@ def run_autofill_relogin(
                     "balance_display": final_check["balance_display"],
                     "currency": "EUR",
                     "tab_count": int(tab_count),
+                    **_diag(),
                 }
             return _fail_closed(final_check["attention_reason"] or "session_changed",
                                 attempted=True, submit_clicks=submit_clicks)

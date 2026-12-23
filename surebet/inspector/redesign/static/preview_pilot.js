@@ -2048,7 +2048,7 @@ export function createPilotController({
 
   function renderAttemptTools() {
     const s = attemptStats;
-    const metric = (key, label, value, note, title) => h("div", { class: "p-pl-metric", "data-attempt-metric": key, title },
+    const metric = (key, label, value, note, title) => h("div", { class: "p-pl-metric", "data-attempt-metric": key, "data-cat": key === "guard" ? "guard" : null, title },
       h("span", { class: "p-pl-metric-lbl" }, label),
       h("strong", { class: "p-pl-metric-val" }, value),
       h("span", { class: "p-pl-metric-note" }, note));
@@ -2064,8 +2064,10 @@ export function createPilotController({
         ? h("div", { class: "p-pl-metrics" },
           metric("completion", "Celková úspešnosť", s.completion, `${s.completed} z ${s.total} pokusov`,
             "Dokončené pokusy zo všetkých ukončených"),
-          metric("reliability", "Technická spoľahlivosť", s.reliability, `${s.completed} z ${s.eligible} bez zmien trhu`,
-            "Dokončené pokusy po vynechaní tých, ktoré ukončila zmena trhu"),
+          metric("reliability", "Spoľahlivosť adaptérov", s.reliability, `${s.completed} z ${s.eligible} · dokončené a technické chyby`,
+            "Dokončené / (dokončené + technické chyby). Nepočíta zmeny trhu, ochrany účtu a servera ani prístupové brány."),
+          metric("guard", "Účet / ochrana", String(s.counts.guard), "nepočíta sa ako chyba adaptéra",
+            "Pokusy zastavené pre účet, zostatok, CPU, pamäť alebo obsadený exec-broker"),
           h("div", { class: "p-pl-catbar", role: "group", "aria-label": "Filter podľa výsledku" },
             ...Object.entries(ATTEMPT_CATEGORIES).map(([cat, meta]) => h("button", {
               type: "button",

@@ -1,14 +1,15 @@
 """Offline broker lifetime regressions: no listener, browser, profile or file lock."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
-from io import BytesIO
+from io import BytesIO, StringIO
 from itertools import product
 import json
 from pathlib import Path
 import signal
+import socket
 from subprocess import TimeoutExpired
 from threading import Barrier, Event
 import time
@@ -36,8 +37,10 @@ def _pool(launch):
     return pool
 
 
-def _handler(pool):
-    handler = broker.ExecBrokerHandler(browser_manager=pool, lock_file="", env={})
+def _handler(pool, *, initially_halted=False):
+    handler = broker.ExecBrokerHandler(
+        browser_manager=pool, lock_file="", env={}, initially_halted=initially_halted,
+    )
     handler._audit_store = Mock()
     handler._audit_store.start_attempt.side_effect = lambda **kw: Mock(attempt_dir=kw["attempt_id"])
     return handler
@@ -212,22 +215,36 @@ class TestBrokerDrain(unittest.TestCase):
         self._assert_rejected()
 
     def test_failed_submit_closes_client_and_wins_over_cleanup_error(self):
+        # A failed thread submit is answered 503 broker_thread_exhausted and the
+        # broker keeps serving (tests_r31c_exec_broker_resilience contract); the next
+        # real failure still wins over a cleanup error without leaking its detail.
         client = BytesIO()
-        self.listener.accept.side_effect = [(client, None)]
-        primary = RuntimeError("submit failed")
+        listener_error = OSError("listener interrupted")
+        served = []
+
+        def accept():
+            if not served:
+                served.append(True)
+                return client, None
+            raise listener_error
+
+        self.listener.accept.side_effect = accept
         with (
-            patch.object(broker.ThreadPoolExecutor, "submit", side_effect=primary),
+            patch.object(broker.ThreadPoolExecutor, "submit", side_effect=RuntimeError("submit failed")),
             patch.object(self.handler, "cleanup_all", side_effect=RuntimeError("private-detail")) as shutdown,
-            self.assertRaises(RuntimeError) as raised,
+            self.assertRaises(OSError) as raised,
         ):
             broker.serve_forever(self.listener, self.handler, set())
-        self.assertIs(raised.exception, primary)
-        self.assertTrue(primary.__notes__)
-        self.assertNotIn("private-detail", "\n".join(primary.__notes__))
+        self.assertIs(raised.exception, listener_error)
+        self.assertTrue(raised.exception.__notes__)
+        self.assertNotIn("private-detail", "\n".join(raised.exception.__notes__))
         self.assertTrue(client.closed)
         self.assertTrue(self.closed.is_set())
         shutdown.assert_called_once_with(reason="broker_exit")
-        self._assert_rejected()
+        reply = json.loads(self.send.call_args.args[1])
+        self.assertEqual((reply["http_status"], reply["error"]), (503, "broker_thread_exhausted"))
+        self.dispatch.assert_not_called()
+        self.handler._audit_store.start_attempt.assert_not_called()
 
 
 class _PublicationLock:
@@ -255,7 +272,15 @@ class TestFinishOwnership(unittest.TestCase):
         self.park = Mock(return_value="about:blank")
         self.adapter = Mock()
         self.adapter.check_session_health.return_value = object()
-        self.pool = _pool(lambda *a, **kw: {"adapter": self.adapter, "driver": Mock(park_blank=self.park)})
+
+        def _launch(*a, **kw):
+            drv = Mock(park_blank=self.park)
+            nav = Mock()
+            nav.to_response_meta.return_value = {"status": 200, "error_text": ""}
+            drv.goto.return_value = nav
+            return {"adapter": self.adapter, "driver": drv}
+
+        self.pool = _pool(_launch)
         self.pool.warm_sync(True, blocking=True)
         self.handler = _handler(self.pool)
         self.store = self.handler._audit_store
@@ -276,7 +301,10 @@ class TestFinishOwnership(unittest.TestCase):
 
     def assert_slots(self, state):
         browsers = self.pool.warm_status()["browsers"]
-        self.assertEqual({bk: s["state"] for bk, s in browsers.items()}, {"FortunaSK": state, "NikeSK": state})
+        self.assertEqual(
+            {bk: s["state"] for bk, s in browsers.items()},
+            {"FortunaSK": state, "NikeSK": state, "Tipos": state},
+        )
 
     def test_bad_or_missing_id_cannot_finish_owner(self):
         session = self.open_attempt()
@@ -899,3 +927,573 @@ class TestBrowserExit(unittest.TestCase):
                 self.assertIsNone(getattr(handler, field))
                 os_api.close.assert_called_once_with(sentinel.held)
                 flock.flock.assert_called_once_with(sentinel.held, flock.LOCK_UN)
+
+
+class TestSlotCloseLogging(unittest.TestCase):
+    """One journal line per real slot close: bookmaker, previous state, reason, age."""
+
+    def setUp(self):
+        self.park = Mock(return_value="about:blank")
+        self.adapter = Mock()
+        self.pool = _pool(lambda *a, **kw: {"adapter": self.adapter, "driver": Mock(park_blank=self.park)})
+        self.pool.warm_sync(True, blocking=True)
+
+    def _lines(self, fn):
+        buf = StringIO()
+        with redirect_stderr(buf):
+            fn()
+        return [ln for ln in buf.getvalue().splitlines() if "slot_close" in ln]
+
+    def test_close_logs_once_with_reason_and_age_and_never_for_a_closed_slot(self):
+        lines = self._lines(lambda: self.pool.close_slot(BOOK, reason="dry_cleanup"))
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn("bookmaker=FortunaSK", lines[0])
+        self.assertIn("prev_state=ready", lines[0])
+        self.assertIn("reason=dry_cleanup", lines[0])
+        self.assertRegex(lines[0], r"age_s=\d")
+        self.assertEqual(len(lines[0].split()), 6, lines[0])
+        # An already-closed slot is a no-op and logs nothing.
+        self.assertEqual(self._lines(lambda: self.pool.close_slot(BOOK, reason="dry_cleanup")), [])
+
+    def test_retire_and_warm_sync_off_log_their_reasons(self):
+        lines = self._lines(lambda: self.pool.retire_slot("NikeSK", reason="cdp_broken"))
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn("bookmaker=NikeSK", lines[0])
+        self.assertIn("prev_state=ready", lines[0])
+        self.assertIn("reason=cdp_broken", lines[0])
+        lines = self._lines(lambda: self.pool.warm_sync(False, reason="pilot_halted", blocking=True))
+        self.assertEqual(len(lines), 2, lines)  # FortunaSK and Tipos; NikeSK is already closed
+        for ln in lines:
+            self.assertIn("reason=warm_sync_off:pilot_halted", ln)
+        self.assertEqual(self._lines(lambda: self.pool.warm_sync(False, reason="pilot_halted", blocking=True)), [])
+
+    def test_handler_forwards_close_reason_when_manager_supports_it(self):
+        handler = _handler(self.pool)
+        with patch.object(handler, "_is_warm_pool", return_value=False), patch.object(
+            self.pool, "close_browser", wraps=self.pool.close_browser,
+        ) as close:
+            handler._stop_browsers("shutdown")
+        close.assert_called_once_with(reason="shutdown")
+
+    def test_close_log_reason_never_contains_urls_or_extra_whitespace(self):
+        lines = self._lines(lambda: self.pool.close_slot(BOOK, reason="see https://user:pass@evil.example/x y"))
+        self.assertEqual(len(lines), 1, lines)
+        self.assertNotIn("evil.example", lines[0])
+        self.assertNotIn("user", lines[0])
+        self.assertEqual(len(lines[0].split()), 6, lines[0])
+
+
+class TestPrepareConnectionLost(unittest.TestCase):
+    """A CDP timeout during prepare retires the slot and reports driver_connection_lost."""
+
+    def setUp(self):
+        self.park = Mock(return_value="about:blank")
+        self.adapter = Mock()
+        self.client = Mock()
+        self.client.is_broken = False
+        self.client._broken_method = ""
+        self.client._broken_elapsed_ms = 0
+        self.driver = Mock(park_blank=self.park)
+        self.driver._client = self.client
+        self.adapter._driver = self.driver
+        self.pool = _pool(lambda *a, **kw: {"adapter": self.adapter, "driver": self.driver})
+        self.pool.warm_sync(True, blocking=True)
+        self.handler = _handler(self.pool)
+        self.assertTrue(self.handler.handle({"op": "start_attempt", "attempt_id": A, "dry_run": True})["ok"])
+
+    def _prepare(self):
+        return self.handler.handle({
+            "op": "prepare_leg",
+            "bookmaker": BOOK,
+            "request": {
+                "match_url": "https://example.com/match",
+                "market": "1X2",
+                "selection": "home",
+                "stake_eur": 5,
+                "min_acceptable_odds": "2.0",
+            },
+        })
+
+    def _lines(self, fn):
+        buf = StringIO()
+        with redirect_stderr(buf):
+            result = fn()
+        return result, [ln for ln in buf.getvalue().splitlines() if "slot_close" in ln]
+
+    def test_cdp_timeout_gives_driver_connection_lost_and_retires_slot_with_one_log_line(self):
+        own = Mock()
+        self.handler._owned_cleanup_cache[BOOK] = own
+        self.adapter.clear_prepared_leg.return_value = False
+        self.adapter.prepare_leg.side_effect = driver.CdpCommandTimeoutError(
+            "Active CDP command 'Page.navigate' timed out", method="Page.navigate", elapsed_ms=15000,
+        )
+        result, lines = self._lines(self._prepare)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["http_status"], 503)
+        self.assertEqual(result["error"], "driver_connection_lost")
+        self.assertEqual(result["detail"], "Page.navigate:15000ms")
+        # The slot is retired so it is never reused as warm-ready.
+        slot = self.pool.warm_status()["browsers"][BOOK]
+        self.assertEqual((slot["state"], slot["last_error"]), ("error", "cdp_broken"))
+        self.assertIsNone(self.pool._slots[BOOK].adapter)
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn("bookmaker=FortunaSK", lines[0])
+        self.assertIn("prev_state=busy", lines[0])
+        self.assertIn("reason=cdp_broken", lines[0])
+        # The uncertain result keeps its veto: the slip is not proved clean and
+        # a later run must handle it by ownership, never as cleared.
+        self.assertIn(BOOK, self.handler._prepare_blocked)
+        self.assertIs(self.handler._owned_cleanup_cache[BOOK], own)
+        retry = self._prepare()
+        self.assertEqual((retry["http_status"], retry["error"]), (409, "prepare_retry_blocked"))
+        self.assertTrue(self.handler.handle({"op": "finish_attempt", "attempt_id": A, "summary": {}})["ok"])
+
+    def test_prior_timeout_also_maps_to_driver_connection_lost(self):
+        own = Mock()
+        self.handler._owned_cleanup_cache[BOOK] = own
+        self.adapter.clear_prepared_leg.return_value = False
+        self.adapter.prepare_leg.side_effect = driver.CdpConnectionLostError(
+            "CDP WebSocket closed after prior timeout", method="Page.navigate", elapsed_ms=15000,
+        )
+        result, lines = self._lines(self._prepare)
+        self.assertFalse(result["ok"])
+        self.assertEqual((result["http_status"], result["error"]), (503, "driver_connection_lost"))
+        self.assertEqual(result["detail"], "Page.navigate:15000ms")
+        self.assertEqual(self.pool.warm_status()["browsers"][BOOK]["state"], "error")
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn(BOOK, self.handler._prepare_blocked)
+        self.assertIs(self.handler._owned_cleanup_cache[BOOK], own)
+
+    def test_timeout_after_successful_prior_clear_restores_own_proof(self):
+        own = Mock()
+        self.handler._owned_cleanup_cache[BOOK] = own
+        self.adapter.clear_prepared_leg.return_value = True
+        self.adapter.prepare_leg.side_effect = driver.CdpCommandTimeoutError(
+            "Active CDP command 'Page.navigate' timed out", method="Page.navigate", elapsed_ms=15000,
+        )
+        result, _lines = self._lines(self._prepare)
+        self.assertEqual((result["http_status"], result["error"]), (503, "driver_connection_lost"))
+        self.assertIs(self.handler._owned_cleanup_cache[BOOK], own)
+        self.assertNotIn(BOOK, self.handler._submit_ready)
+
+    def test_converted_failed_prepare_with_broken_client_is_connection_lost_before_cleanup(self):
+        from types import SimpleNamespace
+
+        prep = SimpleNamespace(
+            ready=False, status="ERROR", bookmaker=BOOK, observed_odds=None, expected_odds=None,
+            max_stake_cents=None, storno_available=None, metadata={}, observed_at=0.0,
+            stake_eur=5, stake_cents=500, selection_open=None, prepare_token=None,
+            storno_deadline_at=None, anomaly_code="NONE", reason="converted", session_health=None,
+            _leg_mark="mark-1",
+        )
+
+        def converted(*args, **kwargs):
+            self.client.is_broken = True
+            self.client._broken_method = "Runtime.evaluate"
+            self.client._broken_elapsed_ms = 23
+            return prep
+
+        self.adapter.prepare_leg.side_effect = converted
+        result, lines = self._lines(self._prepare)
+        self.assertFalse(result["ok"])
+        self.assertEqual((result["http_status"], result["error"]), (503, "driver_connection_lost"))
+        self.assertEqual(result["detail"], "Runtime.evaluate:23ms")
+        self.adapter.clear_prepared_leg.assert_not_called()
+        self.assertIs(self.handler._owned_cleanup_cache[BOOK], prep)
+        self.assertNotIn(BOOK, self.handler._submit_ready)
+        self.assertEqual(self.pool.warm_status()["browsers"][BOOK]["state"], "error")
+        self.assertEqual(len(lines), 1, lines)
+
+    def test_broken_client_cannot_prove_empty_or_clear_a_slot(self):
+        self.client.is_broken = True
+        self.adapter._confirmed_empty.return_value = (True, "ok")
+        self.adapter.clear_prepared_leg.return_value = True
+        self.assertFalse(broker._reads_empty(self.adapter))
+        self.assertFalse(broker._clear_own_leg(self.adapter, Mock()))
+        self.adapter._confirmed_empty.assert_not_called()
+        self.adapter.clear_prepared_leg.assert_not_called()
+        slot = self.pool._slots[BOOK]
+        slot.betslip_clean = True
+        with patch.object(self.pool, "_refresh_slot_liveness_locked", return_value=True):
+            self.assertFalse(self.pool.clear_prepared_slot(BOOK, Mock(), audit=None))
+        self.adapter.clear_prepared_leg.assert_not_called()
+
+    def test_ordinary_exception_keeps_prepare_failed_and_the_slot(self):
+        self.adapter.prepare_leg.side_effect = ValueError("boom")
+        result, lines = self._lines(self._prepare)
+        self.assertFalse(result["ok"])
+        self.assertEqual((result["http_status"], result["error"]), (503, "prepare_failed"))
+        self.assertIn("ValueError", result["detail"])
+        self.assertEqual(lines, [])
+        self.assertIsNotNone(self.pool._slots[BOOK].adapter)
+        self.assertNotEqual(self.pool.warm_status()["browsers"][BOOK]["state"], "error")
+
+
+class TestCdpCommandTimeoutError(unittest.TestCase):
+    """The dedicated timeout error keeps old except clauses working and leaks no params."""
+
+    class _FakeWS:
+        def __init__(self, url, timeout=15.0):
+            pass
+
+        def send_text(self, data):
+            pass
+
+        def recv_text(self, timeout=None):
+            raise socket.timeout("timed out")
+
+        def close(self):
+            pass
+
+    def _make_driver(self):
+        client = driver.ActiveCdpClient.__new__(driver.ActiveCdpClient)
+        client._ws = self._FakeWS("ws://127.0.0.1:9")
+        client._next_id = 1
+        client._events = []
+        client._default_timeout = 0.05
+        client._broken = False
+        client._broken_method = ""
+        client._broken_elapsed_ms = 0
+        drv = driver.ActiveCdpPageDriver.__new__(driver.ActiveCdpPageDriver)
+        drv._client = client
+        drv._session_id = "s"
+        drv._cached_root_id = 5
+        drv._url = "https://x.example/"
+        drv._document = object()
+        return drv
+
+    def test_send_timeout_carries_first_method_and_elapsed_and_later_calls_fail_closed(self):
+        with patch.object(driver, "_LoopbackWebSocket", self._FakeWS):
+            client = driver.ActiveCdpClient("ws://127.0.0.1:9", timeout=0.05)
+            with self.assertRaises(driver.CdpCommandTimeoutError) as raised:
+                client.send("Page.navigate", {"url": "https://example.com/match?a=1&b=2"})
+            exc = raised.exception
+            self.assertIsInstance(exc, TimeoutError)
+            self.assertNotIsInstance(exc, driver.BrowserDriverError)
+            self.assertEqual(exc.cdp_method, "Page.navigate")
+            self.assertGreaterEqual(exc.elapsed_ms, 0)
+            self.assertNotIn("example.com", str(exc))
+            self.assertTrue(client.is_broken)
+            with self.assertRaises(driver.CdpConnectionLostError) as prior:
+                client.send("Runtime.evaluate", {"expression": "1+1"})
+            self.assertIsInstance(prior.exception, driver.BrowserDriverError)
+            self.assertNotIsInstance(prior.exception, TimeoutError)
+            self.assertEqual(prior.exception.cdp_method, "Page.navigate")
+            self.assertEqual(prior.exception.elapsed_ms, exc.elapsed_ms)
+            self.assertEqual(str(prior.exception), "CDP WebSocket closed after prior timeout")
+
+    def test_first_timeout_in_query_all_and_url_never_becomes_empty_or_stale(self):
+        with self.assertRaises(TimeoutError) as query:
+            self._make_driver().query_all(".leg")
+        self.assertNotIsInstance(query.exception, driver.BrowserDriverError)
+        with self.assertRaises(TimeoutError) as url:
+            _ = self._make_driver().url
+        self.assertNotIsInstance(url.exception, driver.BrowserDriverError)
+
+
+class TestCdpTimeoutAdapterOutcomes(unittest.TestCase):
+    """Post-press CDP loss stays UNCERTAIN through the real adapter/base path."""
+
+    def test_submit_timeout_after_press_is_uncertain_for_fortuna_and_nike(self):
+        from decimal import Decimal
+        from surebet.execution.adapters import (
+            AdapterSubmitStatus, AnomalyCode, FortunaSKAdapter, NikeSKAdapter, PilotArmGuard,
+        )
+        from surebet.execution.adapters.tests_adapters import _build_fortuna_match_driver, _build_nike_match_driver
+
+        guard = PilotArmGuard.armed(arm_token="arm-cdp-timeout", env={"PHASE_B_LIVE_EXECUTION": "1"})
+        cases = (
+            (
+                "FortunaSK", _build_fortuna_match_driver, FortunaSKAdapter,
+                "https://www.ifortuna.sk/match/1", "Slovan", Decimal("2.10"), "ufo:opt:m1-k1-1", None,
+            ),
+            (
+                "NikeSK", _build_nike_match_driver, NikeSKAdapter,
+                "https://www.nike.sk/tipovanie/futbal/slovan-trnava", "Trnava", Decimal("1.90"), "777", "555",
+            ),
+        )
+        for bookmaker, builder, adapter_cls, url, selection, min_odds, selection_id, market_id in cases:
+            with self.subTest(bookmaker=bookmaker):
+                drv, state = builder()
+                original = state["submit_btn"].on_click
+
+                def after_press(el, original=original):
+                    original(el)
+                    raise driver.CdpCommandTimeoutError(
+                        "Active CDP command 'Input.dispatchMouseEvent' timed out",
+                        method="Input.dispatchMouseEvent", elapsed_ms=17,
+                    )
+
+                state["submit_btn"].on_click = after_press
+                adapter = adapter_cls(drv, pilot_guard=guard, poll_interval_s=0.01)
+                kwargs = {"selection_id": selection_id}
+                if market_id is not None:
+                    kwargs["market_id"] = market_id
+                prep = adapter.prepare_leg(url, "Zápas", selection, 5, min_odds, **kwargs)
+                self.assertTrue(prep.ready)
+                result = adapter.submit_leg(prep, dry_run=False, receipt_timeout_s=0.05)
+                self.assertEqual(result.status, AdapterSubmitStatus.UNCERTAIN)
+                self.assertEqual(result.anomaly_code, AnomalyCode.UNCERTAIN)
+                self.assertNotIn("not_submitted", str(result.reason))
+                self.assertEqual(state["submit_clicks"], 1)
+
+    def test_prior_broken_client_cannot_prove_empty_or_prepare(self):
+        from decimal import Decimal
+        from surebet.execution.adapters import AdapterPrepareStatus, FortunaSKAdapter, NikeSKAdapter
+
+        class WS:
+            def send_text(self, text):
+                pass
+
+            def recv_text(self, timeout=None):
+                raise TimeoutError("x")
+
+            def close(self):
+                pass
+
+        cases = (
+            (FortunaSKAdapter, "https://www.ifortuna.sk/match/1", "Slovan", Decimal("2.10"), "ufo:opt:m1-k1-1", None),
+            (NikeSKAdapter, "https://www.nike.sk/tipovanie/futbal/slovan-trnava", "Trnava", Decimal("1.90"), "777", "555"),
+        )
+        for adapter_cls, url, selection, odds, selection_id, market_id in cases:
+            with self.subTest(adapter=adapter_cls.__name__):
+                client = driver.ActiveCdpClient.__new__(driver.ActiveCdpClient)
+                client._ws = WS()
+                client._next_id = 1
+                client._events = []
+                client._default_timeout = 0.01
+                client._broken = True
+                client._broken_method = "Page.navigate"
+                client._broken_elapsed_ms = 5
+                drv = driver.ActiveCdpPageDriver.__new__(driver.ActiveCdpPageDriver)
+                drv._client = client
+                drv._session_id = "s"
+                drv._cached_root_id = 5
+                drv._url = "https://x.example/"
+                drv._document = object()
+                adapter = adapter_cls(drv)
+                self.assertFalse(adapter._confirmed_empty()[0])
+                kwargs = {"selection_id": selection_id, "allow_balance_below_stake": True}
+                if market_id is not None:
+                    kwargs["market_id"] = market_id
+                try:
+                    result = adapter.prepare_leg(url, "Zápas", selection, 5, odds, **kwargs)
+                except driver.CdpConnectionLostError:
+                    continue
+                self.assertFalse(result.ready)
+                self.assertNotEqual(result.status, AdapterPrepareStatus.READY)
+
+    def test_storno_timeout_after_press_is_uncertain(self):
+        from surebet.execution.adapters import AnomalyCode, FortunaSKAdapter, PilotArmGuard, StornoStatus
+        from surebet.execution.adapters.tests_adapters import _build_storno_driver
+
+        drv, state = _build_storno_driver(bookmaker="FortunaSK", ticket_id="FT-9001", mode="dual_proof")
+        row = drv.elements['[data-test="open-ticket-row"]'][1]
+        button = row.children['[data-test="storno-button"]'][0]
+        original = button.on_click
+
+        def after_press(el):
+            original(el)
+            raise driver.CdpCommandTimeoutError(
+                "Active CDP command 'Input.dispatchMouseEvent' timed out",
+                method="Input.dispatchMouseEvent", elapsed_ms=17,
+            )
+
+        button.on_click = after_press
+        guard = PilotArmGuard.armed(arm_token="arm-cdp-storno", env={"PHASE_B_LIVE_EXECUTION": "1"})
+        adapter = FortunaSKAdapter(drv, pilot_guard=guard, poll_interval_s=0.01)
+        result = adapter.cancel_leg_online(
+            "FT-9001", accepted_at=1000.0, expected_stake_eur=5, dry_run=False, now_ts=1050.0,
+        )
+        self.assertEqual(result.status, StornoStatus.UNCERTAIN)
+        self.assertEqual(result.anomaly_code, AnomalyCode.UNCERTAIN)
+        self.assertNotIn("not_submitted", str(result.reason))
+        self.assertEqual(state["storno_clicks"], 1)
+        self.assertEqual(state["confirm_clicks"], 0)
+
+
+class TestBrokerHaltedFlag(unittest.TestCase):
+    """The broker records the engine's trusted halt bool without blocking LIVE recovery."""
+
+    def setUp(self):
+        self.park = Mock(return_value="about:blank")
+        self.adapter = Mock()
+        self.adapter.check_session_health.return_value = object()
+
+        def _launch(*args, **kwargs):
+            drv = Mock(park_blank=self.park)
+            nav = Mock()
+            nav.to_response_meta.return_value = {"status": 200, "error_text": ""}
+            drv.goto.return_value = nav
+            return {"adapter": self.adapter, "driver": drv}
+
+        self.pool = _pool(_launch)
+        self.pool.warm_sync(True, blocking=True)
+        self.handler = _handler(self.pool)
+        self.store = self.handler._audit_store
+
+    def _sync(self, desired, **fields):
+        if "halted" in fields:
+            fields.setdefault("halted_read_at", time.monotonic())
+        return self.handler.handle({
+            "op": "warm_sync", "desired_warm": desired, "blocking": True, **fields,
+        })
+
+    def _prepare(self):
+        return self.handler.handle({
+            "op": "prepare_leg",
+            "bookmaker": BOOK,
+            "request": {
+                "match_url": "https://example.com/match",
+                "market": "1X2",
+                "selection": "home",
+                "stake_eur": 5,
+                "min_acceptable_odds": "2.0",
+            },
+        })
+
+    def _assert_halted(self, result):
+        self.assertFalse(result["ok"])
+        self.assertEqual((result["http_status"], result["error"]), (409, "pilot_halted"))
+
+    def test_halted_sync_blocks_start_and_prepare_but_not_health_or_status(self):
+        self.assertTrue(self._sync(True, halted=True)["ok"])
+        self.assertTrue(self.handler.handle({"op": "health"})["halted"])
+        self.assertTrue(self.handler.handle({"op": "warm_status"})["halted"])
+        self._assert_halted(self.handler.handle({"op": "start_attempt", "attempt_id": A, "dry_run": True}))
+        self._assert_halted(self.handler.handle({"op": "start_attempt", "attempt_id": A, "dry_run": False}))
+        self._assert_halted(self._prepare())
+        self.store.start_attempt.assert_not_called()
+        self.adapter.prepare_leg.assert_not_called()
+        health = self.handler.handle({"op": "check_session_health", "bookmaker": BOOK, "url": "about:blank"})
+        self.assertTrue(health["ok"], health)
+
+        # Missing and non-boolean fields never clear a recorded halt.
+        self.assertTrue(self._sync(True)["ok"])
+        self.assertTrue(self.handler.handle({"op": "health"})["halted"])
+        self.assertTrue(self._sync(True, halted=1)["ok"])
+        self.assertTrue(self.handler.handle({"op": "health"})["halted"])
+        self.assertTrue(self._sync(True, halted=False)["ok"])
+        self.assertFalse(self.handler.handle({"op": "health"})["halted"])
+        self.assertTrue(self.handler.handle({"op": "start_attempt", "attempt_id": A, "dry_run": True})["ok"])
+        self.assertTrue(self.handler.handle({"op": "finish_attempt", "attempt_id": A, "summary": {}})["ok"])
+
+    def test_unlock_read_before_the_newest_halt_never_unlocks(self):
+        before = time.monotonic()
+        self.assertTrue(self._sync(False, halted=True)["ok"])
+        for read_at in (before, None, 0, int(time.monotonic()) + 1, True, "1.0", float("nan"), time.monotonic() + 60.0):
+            with self.subTest(read_at=read_at):
+                self._sync(True, halted=False, halted_read_at=read_at)
+                self.assertTrue(self.handler.handle({"op": "health"})["halted"])
+        self._sync(True, halted=False)
+        self.assertFalse(self.handler.handle({"op": "health"})["halted"])
+        self._sync(False, halted=True, halted_read_at=None)  # A halt needs no proof of time.
+        self.assertTrue(self.handler.handle({"op": "health"})["halted"])
+
+    def test_halted_false_sync_also_blocks_start_and_prepare(self):
+        self.assertTrue(self._sync(False, halted=True)["ok"])
+        self._assert_halted(self.handler.handle({"op": "start_attempt", "attempt_id": A, "dry_run": True}))
+        self._assert_halted(self._prepare())
+        self.adapter.prepare_leg.assert_not_called()
+
+    def test_halt_is_recorded_before_busy_early_return(self):
+        with self.handler._state_lock:
+            self.handler._starting_attempt = True
+        result = self._sync(True, halted=True)
+        self.assertEqual((result["http_status"], result["error"]), (409, "single_flight_busy"))
+        self.assertTrue(self.handler.handle({"op": "health"})["halted"])
+        with self.handler._state_lock:
+            self.handler._starting_attempt = False
+        self.assertTrue(self._sync(True, halted=False)["ok"])
+
+    def test_active_live_attempt_keeps_recovery_operations_allowed(self):
+        self.handler._env = {"PHASE_B_LIVE_EXECUTION": "1"}
+        started = self.handler.handle({"op": "start_attempt", "attempt_id": A, "dry_run": False})
+        self.assertTrue(started["ok"], started)
+        self.assertTrue(self._sync(False, halted=True)["ok"])
+        prepared = self._prepare()
+        self.assertNotEqual(prepared.get("error"), "pilot_halted")
+        recheck = self.handler.handle({"op": "recheck_prepared_leg", "bookmaker": BOOK, "request": {}})
+        self.assertNotEqual(recheck.get("error"), "pilot_halted")
+        submit = self.handler.handle({"op": "submit_leg", "bookmaker": BOOK, "dry_run": False, "request": {}})
+        self.assertNotEqual(submit.get("error"), "pilot_halted")
+        cancel = self.handler.handle({"op": "cancel_leg_online", "bookmaker": BOOK, "request": {}})
+        self.assertNotEqual(cancel.get("error"), "pilot_halted")
+        finished = self.handler.handle({"op": "finish_attempt", "attempt_id": A, "summary": {}})
+        self.assertTrue(finished["ok"], finished)
+
+    def test_main_constructs_production_handler_initially_halted(self):
+        created = {}
+        fake_handler = Mock()
+
+        def factory(**kwargs):
+            created.update(kwargs)
+            return fake_handler
+
+        with (
+            patch.object(broker, "ExecBrokerHandler", side_effect=factory),
+            patch.object(broker, "_resolve_allowed_uids", return_value=set()),
+            patch.object(broker, "_acquire_listen_socket", return_value=Mock()),
+            patch.object(broker, "serve_forever", return_value=0) as serve,
+        ):
+            self.assertEqual(broker.main(["--socket", "/tmp/unused-r35.sock"]), 0)
+        self.assertIs(created["initially_halted"], True)
+        serve.assert_called_once()
+
+    def test_restart_stays_locked_until_explicit_false_and_allows_recovery(self):
+        self.handler = _handler(self.pool, initially_halted=True)
+        self.store = self.handler._audit_store
+        self.assertTrue(self.handler.handle({"op": "health"})["halted"])
+        self.assertTrue(self.handler.handle({"op": "warm_status"})["halted"])
+        self._assert_halted(self.handler.handle({"op": "start_attempt", "attempt_id": A, "dry_run": True}))
+        self._assert_halted(self._prepare())
+        self.store.start_attempt.assert_not_called()
+        self.adapter.prepare_leg.assert_not_called()
+
+        for fields in ({}, {"halted": 0}, {"halted": "false"}):
+            with self.subTest(fields=fields):
+                self.assertTrue(self._sync(True, **fields)["ok"])
+                self.assertTrue(self.handler.handle({"op": "health"})["halted"])
+        self._assert_halted(self.handler.handle({"op": "start_attempt", "attempt_id": A, "dry_run": True}))
+
+        self.assertTrue(self._sync(True, halted=False)["ok"])
+        self.assertFalse(self.handler.handle({"op": "health"})["halted"])
+        started = self.handler.handle({"op": "start_attempt", "attempt_id": A, "dry_run": True})
+        self.assertTrue(started["ok"], started)
+        self.assertTrue(self._sync(True, halted=True)["ok"])
+        cleared = self.handler.handle({
+            "op": "clear_betslips_and_park", "attempt_id": A, "bookmakers": [BOOK],
+        })
+        self.assertTrue(cleared["ok"], cleared)
+        health = self.handler.handle({
+            "op": "check_session_health", "attempt_id": A, "bookmaker": BOOK, "url": "about:blank",
+        })
+        self.assertTrue(health["ok"], health)
+        finished = self.handler.handle({"op": "finish_attempt", "attempt_id": A, "summary": {}})
+        self.assertTrue(finished["ok"], finished)
+
+    def test_restart_refuses_direct_client_start_and_prepare_without_adapter_calls(self):
+        from surebet.execution.pilot_exec_bridge import UnixSocketExecClient
+        from surebet.execution.tests_pilot_warm_parallel import _ExecBrokerThread
+
+        self.handler = _handler(self.pool, initially_halted=True)
+        self.store = self.handler._audit_store
+        sock_path = Path("/tmp") / f"sb_r35_restart_{time.time_ns()}.sock"
+        with _ExecBrokerThread(sock_path, self.handler):
+            client = UnixSocketExecClient(sock_path, default_timeout_sec=2.0)
+            started = client.call({"op": "start_attempt", "attempt_id": A, "dry_run": True})
+            prepared = client.call({
+                "op": "prepare_leg",
+                "bookmaker": BOOK,
+                "request": {
+                    "match_url": "https://example.com/match",
+                    "market": "1X2",
+                    "selection": "home",
+                    "stake_eur": 5,
+                    "min_acceptable_odds": "2.0",
+                },
+            })
+            self._assert_halted(started)
+            self._assert_halted(prepared)
+            self.store.start_attempt.assert_not_called()
+            self.adapter.prepare_leg.assert_not_called()

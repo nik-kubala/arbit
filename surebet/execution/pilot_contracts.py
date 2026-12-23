@@ -242,6 +242,10 @@ class PilotAnomalyCode(str, Enum):
     CRASH_RECOVERY_UNCERTAIN = "crash_recovery_uncertain"
     UNHANDLED_EXCEPTION = "unhandled_exception"
     OPERATOR_EMERGENCY_STOP = "operator_emergency_stop"
+    # R35: repeat DRY-RUN pre-submit driver-connection loss (durable 3-strike HALT).
+    # Written ONLY from the engine's DRY-RUN pre-submit branch, never from LIVE; the
+    # halted-pool allowlist in compute_desired_warm keys on this exact value.
+    DRIVER_CONNECTION_LOST_REPEATED = "driver_connection_lost_repeated"
 
     def __str__(self) -> str:
         return self.value
@@ -2963,18 +2967,33 @@ def _opt_num(val: Any, *, digits: int = 2) -> float | None:
     return None
 
 
+HALTED_WARM_POOL_ALLOWED_CODES: frozenset[str] = frozenset(
+    (PilotAnomalyCode.DRIVER_CONNECTION_LOST_REPEATED.value,)
+)
+
+
 def compute_desired_warm(status_or_cfg: Mapping[str, Any]) -> tuple[bool, str]:
     """Compute canonical ``(desired_warm, reason)`` from PilotStore status or config snapshot.
 
     Warm pool is desired ONLY when:
     ``(dry_run or live_enabled) and not halted and not (session_action_active or vnc_active)``
     and, for LIVE, inside the active hours. DRY-RUN prepares 24/7, so its browsers stay warm 24/7.
+    Exception: only the stored DRIVER_CONNECTION_LOST_REPEATED halt code, with
+    live_enabled off and the LIVE environment off, keeps the pool wanted for
+    read-only session checks (reason ``halted_session_checks``). Every other halt closes it.
     """
     if not isinstance(status_or_cfg, Mapping):
         return False, "mode_off"
     cfg = status_or_cfg.get("config") if isinstance(status_or_cfg.get("config"), Mapping) else status_or_cfg
     halted = bool(status_or_cfg.get("halted", cfg.get("halted", False)))
     if halted:
+        live_enabled = bool(cfg.get("live_enabled", False))
+        env_live = bool(status_or_cfg.get("master_env_live_allowed", cfg.get("master_env_live_allowed", False)))
+        halted_code = str(status_or_cfg.get("halted_code", cfg.get("halted_code")) or "").strip()
+        if halted_code in HALTED_WARM_POOL_ALLOWED_CODES and not live_enabled and not env_live:
+            # Only EngineGates' durable DRY-RUN pre-submit driver-loss repeat
+            # code may keep read-only session checks warm. Default is close.
+            return True, "halted_session_checks"
         return False, "pilot_halted"
     live_enabled = bool(cfg.get("live_enabled", False))
     dry_run = bool(cfg.get("dry_run", False))
@@ -3338,6 +3357,7 @@ __all__ = [
     "TINY_VALID_PNG",
     "WARM_BROWSER_STATES",
     "WARM_POOL_STATES",
+    "HALTED_WARM_POOL_ALLOWED_CODES",
     "active_hours_window_for_service_day",
     "adapt_kwarg_adapter",
     "anomaly_from_access_gate",

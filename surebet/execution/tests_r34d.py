@@ -71,9 +71,11 @@ class RestartTests(unittest.TestCase):
         sess = self.store.get_session("MonacoBetSK")
         self.assertEqual((sess.logged_in, sess.auto_relogin_attempted_at), (True, sess.last_keepalive_at))
         self.now += 700
-        for _ in range(3):
+        for _ in range(8):  # A cold inconclusive result is re-probed only after the 300 s pause.
             keeper.run_cycle(bookmakers=("MonacoBetSK",))
-            self.now += 130
+            self.now += 310
+            if self.store.get_session("MonacoBetSK").manual_vnc_required:
+                break
         self.assertTrue(self.store.get_session("MonacoBetSK").manual_vnc_required)
         for _ in range(5):  # The second login fails, so there must be no third one.
             self.now += 1300
@@ -275,7 +277,7 @@ class LoginFormTests(unittest.TestCase):
 
         reveal = step(clicks)
 
-        def click(_driver, _book, _origin, *, submit):
+        def click(_driver, _book, _origin, *, submit, prior_handle=None):
             seen.append("submit" if submit else "reveal")
             return "dispatch_uncertain" if submit else reveal()
 
@@ -284,6 +286,7 @@ class LoginFormTests(unittest.TestCase):
         with ExitStack() as stack:
             for name, value in (("_initial_session", lambda *_a: guest), ("_disable_network_capture_fail_closed", lambda _d: True),
                                 ("_any_visible", lambda *_a, **_k: False), ("_guarded_click", click),
+                                ("_guarded_field_click", lambda *_a, **_k: (None, None)),
                                 ("check_autofill_booleans", step(forms)), ("detect_blocking_gate", step(gates))):
                 stack.enter_context(patch.object(relogin, name, value))
             stack.enter_context(patch.object(relogin.time, "monotonic", lambda: clock.t))

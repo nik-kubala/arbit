@@ -930,6 +930,7 @@ class _MockBookmakerState:
         self.logged_in_tokens: set[str] = set()
         self.submit_count: int = 0
         self.last_post_had_canary_pw: bool = False
+        self.gesture_beacons: int = 0
         self.requests: list[tuple[str, str, str]] = []
 
 
@@ -1040,12 +1041,74 @@ def _make_mock_handler(state: _MockBookmakerState):
                 self.wfile.write(html.encode("utf-8"))
                 return
 
+            if self.path.startswith("/synottip"):
+                if authed:
+                    html = """<!doctype html><html><head><title>Synottip</title></head><body>
+                    <header class="info-panel">
+                      <a data-test-role="menu__toggle menu__toggle--player">Účet</a>
+                      <a data-test-role="header--deposit">Vklad</a>
+                      <div class="info-panel__i-konto"><span data-test-role="player-account__balance--money">12,00 €</span></div>
+                    </header>
+                    </body></html>"""
+                else:
+                    pw_js = _js_charcodes_expr(_CANARY_PASSWORD)
+                    overlay = ('<div style="position:absolute;top:0;left:0;right:0;bottom:0;"></div>'
+                               if sc == "synottip_covered_field" else "")
+                    if sc == "synottip_swapped_late_ready":
+                        onclick = "swapAndFill(); navigator.sendBeacon('/synottip/gesture', '');"
+                        extra_js = (
+                            "function swapAndFill() {"
+                            " var old = document.getElementById('loginForm');"
+                            " var clone = old.cloneNode(true);"
+                            " old.parentNode.replaceChild(clone, old);"
+                            " document.getElementById('su').value = 'demo_owner';"
+                            f" document.getElementById('sp').value = {pw_js};"
+                            " }"
+                        )
+                    elif sc == "synottip_gesture_autofill":
+                        onclick = "fillValues(); navigator.sendBeacon('/synottip/gesture', '');"
+                        extra_js = (
+                            "function fillValues() {"
+                            " document.getElementById('su').value = 'demo_owner';"
+                            f" document.getElementById('sp').value = {pw_js};"
+                            " }"
+                        )
+                    else:
+                        onclick = "navigator.sendBeacon('/synottip/gesture', '');"
+                        extra_js = ""
+                    html = f"""<!doctype html><html><head><title>Synottip</title></head><body>
+                    <header><a data-test-role="login" onclick="showForm()">Prihlásiť</a></header>
+                    <div id="formWrap" style="display:none; width:360px;">
+                      <form id="loginForm" method="POST" action="/synottip/login">
+                        <div style="position:relative; display:inline-block">
+                          <input id="su" name="username" type="text" data-test-role="login__user-name" value="" onclick="{onclick}">
+                          {overlay}
+                        </div>
+                        <input id="sp" name="password" type="password" data-test-role="login__password" value="">
+                        <button type="submit" data-test-role="login__submit">Prihlásiť sa</button>
+                      </form>
+                    </div>
+                    <script>
+                      function showForm() {{ document.getElementById('formWrap').style.display = 'block'; }}
+                      {extra_js}
+                    </script>
+                    </body></html>"""
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(html.encode("utf-8"))
+                return
             self.send_response(404)
             self.end_headers()
 
         def do_POST(self) -> None:
             cl = int(self.headers.get("Content-Length") or "0")
             body = self.rfile.read(cl) if cl > 0 else b""
+            if self.path.startswith("/synottip/gesture"):
+                state.gesture_beacons += 1
+                self.send_response(204)
+                self.end_headers()
+                return
             state.last_post_had_canary_pw = urllib.parse.quote_plus(_CANARY_PASSWORD).encode("utf-8") in body
             state.submit_count += 1
             sc = state.scenario
@@ -1076,7 +1139,8 @@ def _make_mock_handler(state: _MockBookmakerState):
 
             tok = f"tok_{state.submit_count}"
             state.logged_in_tokens.add(tok)
-            dest = "/fortuna" if self.path.startswith("/fortuna") else "/nike"
+            dest = ("/synottip" if self.path.startswith("/synottip")
+                    else "/fortuna" if self.path.startswith("/fortuna") else "/nike")
             self.send_response(303)
             self.send_header("Set-Cookie", f"sid={tok}; Path=/")
             self.send_header("Location", dest)
@@ -1482,6 +1546,76 @@ class TestOfflineChromiumSessionResilienceE2E(unittest.TestCase):
         self.assertEqual(d_2["auto_relogin_reason"], "challenge_2fa")
         self.assertEqual(d_2["submit_clicks"], 1)
         self.assertEqual(self.state.submit_count, 1)
+
+
+    def test_e2e_synottip_gesture_click_releases_values_then_single_submit(self) -> None:
+        """Values appear only after the one guarded username-field click -> exactly 1 submit."""
+        lock = self.tmp / "ro-probe.lock"
+        self.state.scenario = "synottip_gesture_autofill"
+        self.state.submit_count = 0
+        self.state.gesture_beacons = 0
+        rc, d, _, _ = self._run_cli(
+            action="relogin",
+            bookmaker="Synottip",
+            path="/synottip",
+            profile_dir=self.tmp / "SynottipGesture",
+            lock_file=lock,
+        )
+        self.assertEqual(rc, 0)
+        self.assertTrue(d["logged_in"])
+        self.assertTrue(d["relogin_attempted"])
+        self.assertEqual(d["submit_clicks"], 1)
+        self.assertEqual(self.state.submit_count, 1)
+        self.assertGreaterEqual(self.state.gesture_beacons, 1, "the field click must reach the page")
+        self.assertTrue(self.state.last_post_had_canary_pw)
+        self.assertTrue(d["autofill_field_click_done"])
+        self.assertTrue(d["autofill_user_filled"])
+        self.assertTrue(d["autofill_pass_filled"])
+        self.assertEqual(d["balance_minor"], 1200)
+        self.assertEqual(d["tab_count"], 1)
+
+    def test_e2e_synottip_covered_field_refuses_and_never_submits(self) -> None:
+        """An overlay over the username field refuses the gesture before press: 0 submits."""
+        lock = self.tmp / "ro-probe.lock"
+        self.state.scenario = "synottip_covered_field"
+        self.state.submit_count = 0
+        self.state.gesture_beacons = 0
+        rc, d, _, _ = self._run_cli(
+            action="relogin",
+            bookmaker="Synottip",
+            path="/synottip",
+            profile_dir=self.tmp / "SynottipCovered",
+            lock_file=lock,
+        )
+        self.assertEqual(rc, 0)
+        self.assertFalse(d["logged_in"])
+        self.assertTrue(d["manual_vnc_required"])
+        self.assertEqual(d["auto_relogin_reason"], "relogin_not_submitted:blocked_login_target")
+        self.assertFalse(d["relogin_attempted"])
+        self.assertEqual(d["submit_clicks"], 0)
+        self.assertEqual(self.state.submit_count, 0)
+        self.assertEqual(self.state.gesture_beacons, 0, "a refused click never reaches the page")
+
+    def test_e2e_synottip_form_swapped_after_gesture_is_never_submitted(self) -> None:
+        """Late READY on a replacement form: the pinned identity refuses the submit."""
+        lock = self.tmp / "ro-probe.lock"
+        self.state.scenario = "synottip_swapped_late_ready"
+        self.state.submit_count = 0
+        self.state.gesture_beacons = 0
+        rc, d, _, _ = self._run_cli(
+            action="relogin",
+            bookmaker="Synottip",
+            path="/synottip",
+            profile_dir=self.tmp / "SynottipSwapped",
+            lock_file=lock,
+        )
+        self.assertEqual(rc, 0)
+        self.assertFalse(d["logged_in"])
+        self.assertTrue(d["manual_vnc_required"])
+        self.assertEqual(d["auto_relogin_reason"], "login_target_changed")
+        self.assertEqual(d["submit_clicks"], 0)
+        self.assertEqual(self.state.submit_count, 0, "the replacement form must never be submitted")
+        self.assertGreaterEqual(self.state.gesture_beacons, 1, "the gesture itself did happen")
 
 
 class TestR32TransientDefersAndFailClosed(unittest.TestCase):

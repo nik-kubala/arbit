@@ -615,12 +615,14 @@ class TestStopBoundaries(unittest.TestCase):
         self.assertEqual(self.store.get_today_live_count(), 0)
 
     def test_revoked_override_stops_before_first_intent(self) -> None:
+        # R35: LIVE never honours allow_unverified_pilot, so an unverified opportunity is
+        # stopped at the gate before any prepare; a mid-attempt revocation is moot in LIVE.
         self.make_engine(allow_unverified=True)
         opp = _make_opp(settlement="unverified", settlement_completed="unverified", settlement_status="unknown")
-        with self.during_prepare(lambda: self.store.update_config({"allow_unverified_pilot": False})):
-            result = self.engine.execute_opportunity(opp)
+        result = self.engine.execute_opportunity(opp)
         self.assertEqual(result.status, PilotAttemptStatus.ABORTED)
-        self.assertIn("unverified_override_revoked", result.reason)
+        self.assertIn("settlement_unverified", result.blocks)
+        self.assertEqual(self.fa.prepare_calls + self.na.prepare_calls, [])
         self.assertEqual(self.fa.submit_calls + self.na.submit_calls, [])
         self.assertEqual(self.store.get_today_live_count(), 0)
 

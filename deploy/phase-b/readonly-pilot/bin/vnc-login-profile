@@ -3386,8 +3386,10 @@ def _evaluate_probe_report_session(
                 "detail": f"Probe observed login required / expired session ({gate_kind}) for {bookmaker}.",
             }
         rule = gate_dict.get("rule")
-        safe_rule = (bookmaker == "Tipos" and gate_kind == "challenge_2fa" and isinstance(rule, str)
-                     and re.fullmatch(r"(?:tipkurz|www)\.etipos\.sk:(?:selector:[0-5]|(?:title|body):[0-6])", rule))
+        safe_rule = isinstance(rule, str) and (
+            (bookmaker == "Tipos" and gate_kind == "challenge_2fa"
+             and re.fullmatch(r"(?:tipkurz|www)\.etipos\.sk:(?:selector:[0-5]|(?:title|body):[0-6])", rule))
+            or (gate_kind == "cloudflare_waf" and re.fullmatch(r"waf:(?:selector:[0-3]:(?:visible|hidden|unknown)|text:[0-4])", rule)))
         return {
             "status": "needs_attention",
             "reason": "access_gate_blocked",

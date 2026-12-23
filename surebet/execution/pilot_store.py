@@ -81,6 +81,15 @@ from .policy import bratislava_day_bounds, bratislava_local_dt
 _IMMUTABLE_CAP_FIELDS: frozenset[str] = frozenset(
     {"daily_limit", "hard_max_stake_eur", "allowed_pair", "leg_order", "whole_euro_only"}
 )
+
+# DRY-RUN transient browser-driver loss (exec-broker error code `driver_connection_lost`).
+# Counted durably in the append-only `pilot_config_events` so the cooldown and the
+# repeat-offender HALT survive a restart. The exec-broker remains the authority on
+# slot retirement; these constants only govern engine-side dispatch behaviour.
+DRIVER_CONNECTION_LOST_CODE = "driver_connection_lost"
+DRIVER_LOST_WINDOW_SEC = 3600.0
+DRIVER_LOST_HALT_THRESHOLD = 3
+DRIVER_LOST_COOLDOWN_SEC = 60.0
 _ALLOWED_CONFIG_FIELDS: frozenset[str] = frozenset(
     {
         "mode",
@@ -1746,6 +1755,64 @@ class PilotStore:
     def release_auto_login(self, bookmaker: str, *, reserved_at: float, previous: float | None) -> None:
         """Give the reservation back. Call only with proof that no login was submitted."""
         self._mark_auto_login(bookmaker, "auto_login_released", reserved_at, previous)
+
+    def record_driver_connection_lost(
+        self,
+        *,
+        attempt_id: str,
+        detail: str = "",
+        now_ts: float | None = None,
+        halt_code: str | None = None,
+        halt_reason: str = "",
+    ) -> int:
+        """Append one durable `driver_connection_lost` event; return the count inside the window (incl. this one).
+
+        With `halt_code` given, reaching `DRIVER_LOST_HALT_THRESHOLD` latches the
+        circuit-breaker HALT in the SAME transaction, so a crash between the event and
+        the latch can never strand the repeat-offender threshold.
+        """
+        now = self._now(now_ts)
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._append_event_tx(
+                    DRIVER_CONNECTION_LOST_CODE,
+                    now,
+                    {"attempt_id": str(attempt_id), "detail": sanitize_pilot_text(str(detail))[:240]},
+                )
+                count = int(
+                    self._conn.execute(
+                        "SELECT COUNT(*) FROM pilot_config_events WHERE event_type = ? AND recorded_at > ?",
+                        (DRIVER_CONNECTION_LOST_CODE, now - DRIVER_LOST_WINDOW_SEC),
+                    ).fetchone()[0]
+                )
+                if halt_code and count >= DRIVER_LOST_HALT_THRESHOLD and not self._read_config_tx().halted:
+                    # Never overwrite an existing (operator or more severe) halt code.
+                    self._write_halt_tx(
+                        str(halt_code),
+                        sanitize_pilot_text((halt_reason or str(halt_code)).strip())[:512],
+                        now,
+                        str(attempt_id),
+                    )
+                self._conn.execute("COMMIT")
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
+        return count
+
+    def driver_connection_lost_cooldown_remaining(self, *, now_ts: float | None = None) -> float:
+        """Seconds until the DRY-RUN driver-loss cooldown expires (0.0 when none is active)."""
+        now = self._now(now_ts)
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT MAX(recorded_at) FROM pilot_config_events WHERE event_type = ?",
+                (DRIVER_CONNECTION_LOST_CODE,),
+            ).fetchone()
+        last = float(row[0]) if row is not None and row[0] is not None else 0.0
+        if last <= 0.0:
+            return 0.0
+        return max(0.0, DRIVER_LOST_COOLDOWN_SEC - (now - last))
 
     def count_auto_logins(self, bookmaker: str, *, since: float) -> int:
         with self._lock:

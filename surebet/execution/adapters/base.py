@@ -130,6 +130,33 @@ except ImportError:  # CDP-only installation
 else:
     _GUARD_ERRORS += (PlaywrightError,)
 
+# Diagnostic cover identification, read-only, run only after a hit-target refusal through
+# the refused element's own session. Static shapes only (tag / computed position /
+# z-index); never class names, text, ids, URLs, attribute values or input data.
+_COVER_READ_JS = (
+    "function(pt) {"
+    " const clean = (n) => {"
+    " if (!n || n.nodeType !== 1) return null;"
+    " const cs = getComputedStyle(n);"
+    " return {tag: String(n.tagName || '').toLowerCase(),"
+    " position: String(cs.position || ''), z_index: String(cs.zIndex || '')};"
+    " };"
+    " let hit = null;"
+    " try { hit = document.elementFromPoint(pt[0], pt[1]); } catch (e) { return null; }"
+    " if (!hit) return null;"
+    " const isTarget = hit === this || this.contains(hit);"
+    " let anchor = null;"
+    " for (let x = hit; x && x.nodeType === 1;"
+    " x = x.parentElement || (x.getRootNode ? x.getRootNode().host : null)) {"
+    " const p = getComputedStyle(x).position;"
+    " if (p === 'fixed' || p === 'sticky') { anchor = x; break; }"
+    " if (x === document.body || x === document.documentElement) break;"
+    " }"
+    " return {cover: isTarget ? null : clean(hit),"
+    " anchor: isTarget ? null : clean(anchor), is_target: isTarget};"
+    "}"
+)
+
 SELECTOR_STATUS_PROVISIONAL: str = "provisional_pending_live_dom"
 SELECTOR_STATUS_VERIFIED_LIVE_R21: str = "verified_live_r21"
 SELECTOR_STATUS_HYBRID_LIVE_R21: str = "verified_live_r21_public_and_provisional_auth"
@@ -2553,6 +2580,7 @@ class BaseBrowserExecutionAdapter:
 
     def _assert_hit_target_safe(self, el: BrowserElement) -> Optional[str]:
         self._last_hit_error = None
+        self._last_hit_refused_el = None
         fn = getattr(el, "assert_hit_target", None)
         if not callable(fn):
             return None
@@ -2568,8 +2596,10 @@ class BaseBrowserExecutionAdapter:
             fn()
         except ElementClickInterceptedError as exc:
             self._last_hit_error = exc  # type: ignore[attr-defined]
+            self._last_hit_refused_el = el
             return sanitize_text(str(exc)) or "hit_target_intercepted"
         except BrowserDriverError as exc:
+            self._last_hit_refused_el = el
             return sanitize_text(str(exc)) or "hit_target_unverifiable"
         return None
 
@@ -2633,7 +2663,50 @@ class BaseBrowserExecutionAdapter:
                     sub[prefix + "classes"] = list(dict.fromkeys(classes))
             if sub:
                 meta[scope] = sub
+        meta.update(self._cover_read_meta(detail))
         return meta
+
+    def _cover_read_meta(self, detail: Mapping) -> dict[str, Any]:
+        """Diagnostic only, after a refusal: name the cover at the refused point.
+
+        One read-only elementFromPoint through the refused element's own session. It
+        never influences whether a click is allowed; any failure records nulls.
+        """
+        out: dict[str, Any] = {"cover": None, "cover_anchor": None, "cover_is_target": None}
+        cx, cy = detail.get("cx"), detail.get("cy")
+        el = getattr(self, "_last_hit_refused_el", None)
+        if (type(cx) is not int or type(cy) is not int
+                or not -(2**31) <= cx < 2**31 or not -(2**31) <= cy < 2**31
+                or not isinstance(el, ActiveCdpElement)):
+            return out
+        try:
+            reply = el._call_on_remote(_COVER_READ_JS, [{"value": [cx, cy]}])
+        except Exception:
+            return out
+        if not isinstance(reply, Mapping):
+            return out
+        out["cover"] = self._cover_fields(reply.get("cover"))
+        out["cover_anchor"] = self._cover_fields(reply.get("anchor"))
+        if type(reply.get("is_target")) is bool:
+            out["cover_is_target"] = reply["is_target"]
+        return out
+
+    @staticmethod
+    def _cover_fields(raw: Any) -> Optional[dict[str, Any]]:
+        """Python-side filter: static shapes only, never class names, text, ids or values."""
+        if not isinstance(raw, Mapping):
+            return None
+        out: dict[str, Any] = {}
+        tag = raw.get("tag")
+        if isinstance(tag, str) and re.fullmatch(r"[a-z][a-z0-9-]{0,31}", tag):
+            out["tag"] = tag
+        position = raw.get("position")
+        if position in ("static", "relative", "absolute", "fixed", "sticky"):
+            out["position"] = position
+        z_index = raw.get("z_index")
+        if z_index == "auto" or (isinstance(z_index, str) and re.fullmatch(r"-?\d{1,10}", z_index)):
+            out["z_index"] = z_index
+        return out or None
 
     def _prepare_click_target(
         self,
@@ -3025,6 +3098,25 @@ class BaseBrowserExecutionAdapter:
         return []
 
     def _is_betslip_clean_empty(self) -> tuple[bool, str]:
+        empty, reason = self._read_betslip_empty()
+        if not empty:
+            return empty, reason
+        return self._empty_proof_true()
+
+    def _empty_proof_true(self, drv=None) -> tuple[bool, str]:
+        """Empty counts only with one live read after the empty reads; a broken transport never reads as empty."""
+        drv = self._driver if drv is None else drv
+        if not isinstance(drv, ActiveCdpPageDriver):
+            return True, "ok"
+        if getattr(getattr(drv, "_client", None), "is_broken", False):
+            return False, "driver_connection_lost"
+        try:
+            drv._send("Runtime.evaluate", {"expression": "1", "returnByValue": True})
+        except (BrowserDriverError, TimeoutError):
+            return False, "driver_connection_lost"
+        return True, "ok"
+
+    def _read_betslip_empty(self) -> tuple[bool, str]:
         s = self._selectors
         if isinstance(self._driver, ActiveCdpPageDriver) and s.betslip_empty_texts:
             # Only short-circuit on affirmative wrapper text with no competing evidence anywhere.

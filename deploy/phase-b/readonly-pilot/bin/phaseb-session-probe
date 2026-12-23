@@ -1140,13 +1140,19 @@ def _inspect_live_page_session(page: Any, bookmaker: str, nav_meta: dict[str, An
         balance_minor: int | None = None,
         balance_eur: str | None = None,
         balance_display: str | None = None,
+        gate_marker: str | None = None,
+        gate_marker_visible: bool | None = None,
+        gate_markers: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         # Strictly zero out balance on any non-logged_in result.
         if not logged_in:
             balance_minor = None
             balance_eur = None
             balance_display = None
-        return {
+        if gate_marker in WAF_SELECTORS:
+            seen = {True: "visible", False: "hidden"}.get(gate_marker_visible, "unknown")
+            gate_rule = f"waf:selector:{WAF_SELECTORS.index(gate_marker)}:{seen}"
+        report = {
             "schema": SCHEMA_VERSION,
             "bookmaker": bookmaker,
             "readonly_mode": True,
@@ -1177,6 +1183,13 @@ def _inspect_live_page_session(page: Any, bookmaker: str, nav_meta: dict[str, An
                 "balance_display": balance_display,
             },
         }
+        if gate_marker is not None:
+            # Marker NAME from the fixed in-code list plus its visibility; never page text or URL.
+            report["gate"]["marker"] = gate_marker
+            report["gate"]["marker_visible"] = gate_marker_visible
+        if gate_markers:
+            report["gate"]["markers"] = gate_markers
+        return report
 
     # 1. HTTP transport / status gate check (check explicit HTTP status codes first).
     if isinstance(http_status, int):
@@ -1237,18 +1250,48 @@ def _inspect_live_page_session(page: Any, bookmaker: str, nav_meta: dict[str, An
             transient=True,
         )
 
+    deferred_waf: list[tuple[str, str, bool | None]] = []
     try:
-        return _inspect_session_dom(page, bookmaker, final_url, redirect_chain, offline_fixture, _make_report)
+        report = _inspect_session_dom(
+            page, bookmaker, final_url, redirect_chain, offline_fixture, _make_report, deferred_waf
+        )
     except (RuntimeError, OSError, IndexError):
         # CDP can lose the node/frame between reads. Never infer absence or echo exception data.
+        if deferred_waf:
+            # An invisible marker matched before the read broke: with no positive login
+            # proof in the same read it stays a hard stop.
+            reason, sel, vis = deferred_waf[0]
+            return _make_report(
+                logged_in=False, status="needs_attention", reason="access_gate_blocked",
+                gate_blocked=True, gate_kind="cloudflare_waf", gate_reason=reason,
+                gate_marker=sel, gate_marker_visible=vis,
+            )
         return _make_report(
             logged_in=False, status="needs_attention", reason="probe_inconclusive",
             gate_blocked=False, gate_kind="none", gate_reason="dom_unavailable",
         )
+    if deferred_waf:
+        markers = [{"marker": sel, "visible": vis} for _reason, sel, vis in deferred_waf]
+        gate = report.setdefault("gate", {})
+        if report.get("logged_in"):
+            # Positive login proof in the same read lifts the invisible marker; record it only.
+            gate["markers"] = markers
+        elif not gate.get("blocked"):
+            # No positive login proof: the invisible marker stays a hard stop.
+            reason, sel, vis = deferred_waf[0]
+            return _make_report(
+                logged_in=False, status="needs_attention", reason="access_gate_blocked",
+                gate_blocked=True, gate_kind="cloudflare_waf", gate_reason=reason,
+                gate_marker=sel, gate_marker_visible=vis, gate_markers=markers,
+            )
+        else:
+            gate["markers"] = markers
+    return report
 
 
 def _inspect_session_dom(page: Any, bookmaker: str, final_url: str, redirect_chain: list,
-                         offline_fixture: bool, _make_report: Any) -> dict[str, Any]:
+                         offline_fixture: bool, _make_report: Any,
+                         deferred_waf: list[tuple[str, str, bool | None]]) -> dict[str, Any]:
     final_url = final_url or page.url
     for url in (final_url, page.url):
         try:
@@ -1278,15 +1321,25 @@ def _inspect_session_dom(page: Any, bookmaker: str, final_url: str, redirect_cha
 
     for sel in WAF_SELECTORS:
         if page.locator(sel).count() > 0:
-            return _make_report(
-                logged_in=False,
-                status="needs_attention",
-                reason="access_gate_blocked",
-                gate_blocked=True,
-                gate_kind="cloudflare_waf",
-                gate_reason=f"waf_selector:{sel}",
-            )
-    for marker in WAF_TEXT_MARKERS:
+            try:
+                marker_visible: bool | None = _any_visible(page, sel)
+            except Exception:
+                marker_visible = None  # Unknown visibility stays a hard stop.
+            if marker_visible is not False:
+                return _make_report(
+                    logged_in=False,
+                    status="needs_attention",
+                    reason="access_gate_blocked",
+                    gate_blocked=True,
+                    gate_kind="cloudflare_waf",
+                    gate_reason=f"waf_selector:{sel}",
+                    gate_marker=sel,
+                    gate_marker_visible=marker_visible,
+                )
+            # Invisible marker: deferred. It stays a hard stop unless this same read
+            # ends with positive login proof (enforced by the caller).
+            deferred_waf.append((f"waf_selector:{sel}", sel, marker_visible))
+    for index, marker in enumerate(WAF_TEXT_MARKERS):
         if marker in title_low or (marker in body_text_sample and len(body_text_sample) < 1500):
             return _make_report(
                 logged_in=False,
@@ -1295,6 +1348,7 @@ def _inspect_session_dom(page: Any, bookmaker: str, final_url: str, redirect_cha
                 gate_blocked=True,
                 gate_kind="cloudflare_waf",
                 gate_reason=f"waf_text:{marker}",
+                gate_rule=f"waf:text:{index}",
             )
     for sel in CAPTCHA_SELECTORS:
         if _any_visible(page, sel):
@@ -1385,14 +1439,22 @@ def _inspect_session_dom(page: Any, bookmaker: str, final_url: str, redirect_cha
                     raise RuntimeError("Session frame detached")
                 for sel in WAF_SELECTORS:
                     if frame.locator(sel).count() > 0:
-                        return _make_report(
-                            logged_in=False,
-                            status="needs_attention",
-                            reason="access_gate_blocked",
-                            gate_blocked=True,
-                            gate_kind="cloudflare_waf",
-                            gate_reason=f"waf_selector_in_frame:{sel}",
-                        )
+                        try:
+                            marker_visible = _any_visible(frame, sel)
+                        except Exception:
+                            marker_visible = None  # Unknown visibility stays a hard stop.
+                        if marker_visible is not False:
+                            return _make_report(
+                                logged_in=False,
+                                status="needs_attention",
+                                reason="access_gate_blocked",
+                                gate_blocked=True,
+                                gate_kind="cloudflare_waf",
+                                gate_reason=f"waf_selector_in_frame:{sel}",
+                                gate_marker=sel,
+                                gate_marker_visible=marker_visible,
+                            )
+                        deferred_waf.append((f"waf_selector_in_frame:{sel}", sel, marker_visible))
                 for sel in CAPTCHA_SELECTORS:
                     if _any_visible(frame, sel):
                         return _make_report(

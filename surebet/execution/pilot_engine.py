@@ -4,10 +4,13 @@ Orchestrates:
 - PREMATCH: FortunaSK × NikeSK; Tipos only as a dry preparation partner.
 - ``WholeEuroAlloc`` exact rational/integer-cent stake solver (<= ``max_stake_eur`` <= 15 EUR,
   0 float drift; preserves exact cents on capped Leg 1 fills via ``fit_fixed``).
-- ``allow_unverified_pilot`` override (permits ``unverified`` settlement ONLY for
-  ``FortunaSK x NikeSK`` while keeping ``identity_verified=True`` mandatory and STRICTLY
-  HARD-BLOCKING known ``INCOMPATIBLE`` settlement, non-exhaustive 3-way markets, and
-  mismatched/conflicting/expired event or team identity; NEVER weakens Scanner/Inspector).
+- ``allow_unverified_pilot`` override (DRY-RUN ONLY: permits ``unverified`` settlement and
+  diagnostic identity for approved pairs while STRICTLY HARD-BLOCKING known ``INCOMPATIBLE``
+  settlement, non-exhaustive 3-way markets, and mismatched/conflicting/expired event or team
+  identity; in LIVE both ``require_verified_identity`` and ``require_verified_completed_settlement``
+  are hard True regardless of this option, and the pre-submit barrier rejects any LIVE attempt
+  carrying ``unverified_pilot_override``/``diagnostic_identity_override``; NEVER weakens
+  Scanner/Inspector).
 - Master safety lock (``PHASE_B_LIVE_EXECUTION=0`` env default, ``live_enabled=False`` boot
   default, explicit 2-step unlock-then-arm after halt, ``dry_run`` ``stop_before_submit=True``).
 - 16-state ``ExecutionStateMachine`` + crash-safe SQLite WAL ``ExecutionJournal`` + ``PilotStore``
@@ -32,7 +35,7 @@ import secrets
 import threading
 import time
 import unicodedata
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
@@ -108,6 +111,7 @@ from .pilot_contracts import (
     PilotSubmitRequest,
     PilotSubmitResult,
     PilotSubmitStatus,
+    PilotUnavailableError,
     SessionHealthResult,
     _parse_eur_to_cents,
     _parse_minor_cents,
@@ -120,8 +124,13 @@ from .pilot_contracts import (
     sanitize_pilot_text,
     validate_pilot_bookmaker,
 )
-from .pilot_exec_bridge import PilotDeferError, UnixSocketBookmakerAdapter
-from .pilot_store import PilotConfigState, PilotStore
+from .pilot_exec_bridge import PILOT_BROKER_MAX_CPU_PSI_AVG10, PilotDeferError, UnixSocketBookmakerAdapter
+from .pilot_store import (
+    DRIVER_CONNECTION_LOST_CODE,
+    DRIVER_LOST_HALT_THRESHOLD,
+    PilotConfigState,
+    PilotStore,
+)
 from .policy import EventIdentity, ExecutionPolicy, LegQuote, bratislava_local_dt
 from .state_machine import ExecutionStateMachine
 from .storno import canonical_bookmaker, evaluate_storno_window, select_leg_order
@@ -1514,7 +1523,7 @@ class PilotGate:
         diagnostic_identity_override = False
         if not identity_verified_clean and not identity_hard_blocked:
             if id_status in _UNVERIFIED_IDENTITY_STATUSES:
-                if allow_unverified_pilot:
+                if allow_unverified_pilot and dry_run:
                     diagnostic_identity_override = True
                     override_reasons.append("diagnostic_identity")
                     warnings.append("diagnostic_identity_override_active")
@@ -1558,7 +1567,7 @@ class PilotGate:
         )
 
         if not settlement_verified and "settlement_incompatible" not in blocks:
-            if allow_unverified_pilot:
+            if allow_unverified_pilot and dry_run:
                 override_reasons.append("settlement_unverified")
             elif dry_relaxed:
                 live_would_skip.append("settlement_unverified")
@@ -1566,7 +1575,7 @@ class PilotGate:
             else:
                 blocks.append("settlement_unverified")
 
-        unverified_override = bool(override_reasons) and (allow_unverified_pilot or dry_relaxed)
+        unverified_override = bool(override_reasons) and dry_run and (allow_unverified_pilot or dry_relaxed)
         if unverified_override:
             warnings.append("unverified_pilot_override_active")
 
@@ -1946,6 +1955,7 @@ class PilotEngine:
         if ec is None or not callable(getattr(ec, "warm_sync", None)):
             return None
         now = self._now(now_ts)
+        read_at = time.monotonic()  # Before the read: the broker orders halt states by it.
         st = self.store.build_status(now_ts=now, env=self._env, recent_audit_count=0)
         desired, reason = compute_desired_warm(st)
         logged_in_bks = _logged_in_warm_bookmakers(st)
@@ -1956,18 +1966,74 @@ class PilotEngine:
                     reason=reason,
                     blocking=blocking,
                     logged_in_bookmakers=logged_in_bks,
+                    halted=bool(st.get("halted")) or bool(self.store.get_config().halted),
+                    halted_read_at=read_at,
                 )
             except TypeError:
-                return ec.warm_sync(desired, reason=reason, blocking=blocking)
+                try:
+                    return ec.warm_sync(
+                        desired, reason=reason, blocking=blocking, logged_in_bookmakers=logged_in_bks
+                    )
+                except TypeError:
+                    return ec.warm_sync(desired, reason=reason, blocking=blocking)
         except Exception as exc:
             log.debug("warm_sync failed: %s", type(exc).__name__)
             return None
+
+    def broker_dispatch_block_reason(self) -> str | None:
+        """Advisory DRY-RUN dispatch pre-check: "single_flight_busy" / "cpu_psi_guard" or None.
+
+        Read-only probe of the exec-broker health op; the broker remains the authority and
+        re-checks both guards atomically at prepare time, so a failed probe never blocks dispatch.
+        """
+        ec = self._exec_client
+        health_fn = getattr(ec, "health", None)
+        if not callable(health_fn):
+            return None
+        try:
+            health = health_fn(timeout_sec=2.5)
+        except Exception:
+            return None
+        if not isinstance(health, Mapping) or health.get("ok") is not True:
+            return None
+        if health.get("halted"):
+            # Broker still locked from a previous HALT.
+            if self.store.get_config().halted:
+                # Store agrees: stay locked and never send halted=False.
+                return "pilot_halted"
+            # Operator cleared the HALT in the store but the broker has not seen it
+            # yet: push the durable state once (non-blocking), then defer this batch.
+            try:
+                self.sync_warm_pool()
+            except Exception:
+                pass
+            return "pilot_halted"
+        # health.active_bookmaker is only the first live warm slot, so it says nothing about work in progress.
+        if health.get("active_attempt_id"):
+            return "single_flight_busy"
+        pool = health.get("warm_pool")
+        if isinstance(pool, Mapping):
+            browsers = pool.get("browsers")
+            if isinstance(browsers, Mapping):
+                for slot in browsers.values():
+                    if isinstance(slot, Mapping) and slot.get("state") == "busy":
+                        return "single_flight_busy"
+        psi = health.get("cpu_psi_avg10")
+        if (
+            isinstance(psi, (int, float))
+            and not isinstance(psi, bool)
+            and math.isfinite(float(psi))
+            and float(psi) >= PILOT_BROKER_MAX_CPU_PSI_AVG10
+        ):
+            return "cpu_psi_guard"
+        return None
 
     def _trigger_warm_sync_async(
         self,
         desired: bool,
         reason: str,
         logged_in_bookmakers: list[str] | None = None,
+        halted: bool | None = None,
     ) -> None:
         ec = self._exec_client
         if ec is None or not callable(getattr(ec, "warm_sync", None)):
@@ -1975,6 +2041,16 @@ class PilotEngine:
         bks = list(logged_in_bookmakers) if logged_in_bookmakers is not None else None
 
         def _run() -> None:
+            # Re-read the durable halt state at send time: a sync computed before a
+            # HALT must never arrive afterwards and unlock the broker.
+            read_at = time.monotonic()
+            send_halted = bool(halted) or bool(self.store.get_config().halted)
+            if send_halted:
+                halt_kw: dict[str, Any] = {"halted": True, "halted_read_at": read_at}
+            elif halted is not None:
+                halt_kw = {"halted": False, "halted_read_at": read_at}
+            else:
+                halt_kw = {}
             try:
                 if bks is not None:
                     try:
@@ -1983,11 +2059,20 @@ class PilotEngine:
                             reason=str(reason),
                             blocking=False,
                             logged_in_bookmakers=bks,
+                            **halt_kw,
                         )
                     except TypeError:
-                        ec.warm_sync(bool(desired), reason=str(reason), blocking=False)
+                        try:
+                            ec.warm_sync(
+                                bool(desired), reason=str(reason), blocking=False, logged_in_bookmakers=bks
+                            )
+                        except TypeError:
+                            ec.warm_sync(bool(desired), reason=str(reason), blocking=False)
                 else:
-                    ec.warm_sync(bool(desired), reason=str(reason), blocking=False)
+                    try:
+                        ec.warm_sync(bool(desired), reason=str(reason), blocking=False, **halt_kw)
+                    except TypeError:
+                        ec.warm_sync(bool(desired), reason=str(reason), blocking=False)
             except Exception as exc:
                 log.debug("async warm_sync failed: %s", type(exc).__name__)
 
@@ -2012,7 +2097,9 @@ class PilotEngine:
         )
         desired, reason = compute_desired_warm(status)
         logged_in_bks = _logged_in_warm_bookmakers(status)
-        self._trigger_warm_sync_async(desired, reason, logged_in_bookmakers=logged_in_bks)
+        self._trigger_warm_sync_async(
+            desired, reason, logged_in_bookmakers=logged_in_bks, halted=bool(status.get("halted"))
+        )
         return status
 
     def emergency_stop(
@@ -2036,7 +2123,7 @@ class PilotEngine:
             env=self._env,
         )
         # Non-blocking async teardown AFTER durable HALT commit so STOP never blocks on socket I/O!
-        self._trigger_warm_sync_async(False, "pilot_halted")
+        self._trigger_warm_sync_async(False, "pilot_halted", halted=True)
         self._safe_notify(
             "notify_anomaly_stop",
             PilotAnomalyCode.OPERATOR_EMERGENCY_STOP.value.upper(),
@@ -2047,7 +2134,7 @@ class PilotEngine:
     def force_pilot_off(self, reason: str, *, now_ts: float | None = None) -> None:
         """Force live_enabled=False and dry_run=False (e.g. on login-start or logout)."""
         self.store.force_pilot_off(reason, now_ts=self._now(now_ts))
-        self._trigger_warm_sync_async(False, reason)
+        self._trigger_warm_sync_async(False, reason, halted=bool(self.store.get_config().halted))
 
     def update_session_state(
         self,
@@ -2187,7 +2274,19 @@ class PilotEngine:
             self.store.latch_attempt_halt(attempt_id, code=code, reason=reason, now_ts=now_ts)
         else:
             self.store.latch_halt(code=code, reason=reason, now_ts=now_ts, env=self._env)
-        self._trigger_warm_sync_async(False, f"halt:{code.value}")
+        if code == PilotAnomalyCode.DRIVER_CONNECTION_LOST_REPEATED:
+            # Only the DRY-RUN pre-submit repeat driver-loss halt may keep the pool (read-only
+            # session checks); compute_desired_warm allowlists exactly this code. Every other
+            # code closes the pool unconditionally: live_enabled=0 is NOT evidence, because any
+            # HALT forces it to 0, including after LIVE.
+            try:
+                st = self.store.build_status(now_ts=now_ts, env=self._env, recent_audit_count=0)
+                desired, warm_reason = compute_desired_warm(st)
+            except Exception:
+                desired, warm_reason = False, f"halt:{code.value}"
+            self._trigger_warm_sync_async(bool(desired), str(warm_reason), halted=True)
+        else:
+            self._trigger_warm_sync_async(False, f"halt:{code.value}", halted=True)
         drop_bm = session_drop_bookmaker if session_drop_bookmaker is not None else bookmaker
         if drop_bm in PILOT_BOOKMAKERS and code in (
             PilotAnomalyCode.LOGGED_OUT,
@@ -2506,6 +2605,22 @@ class PilotEngine:
             is_dry_run = mode_enum == PilotMode.DRY_RUN
             run_mode = "DRY_RUN" if is_dry_run else "LIVE"
 
+        # 1.4. Durable DRY-RUN driver-loss cooldown: no new attempt row until it expires.
+        if is_dry_run:
+            drv_cooldown_rem = self.store.driver_connection_lost_cooldown_remaining(now_ts=now)
+            if drv_cooldown_rem > 0:
+                return PilotAttemptResult(
+                    attempt_id="",
+                    execution_id="",
+                    mode=run_mode,
+                    status=PilotAttemptStatus.ABORTED,
+                    execution_state=None,
+                    allowed=False,
+                    blocks=("driver_connection_cooldown",),
+                    halt_triggered=False,
+                    reason=f"DRY-RUN driver cooldown {drv_cooldown_rem:.0f}s after driver_connection_lost",
+                )
+
         # 1.5. Owner availability active-hours check at new-opportunity entry ONLY
         # (NEVER interrupts an already-started Leg 1 -> Leg 2 / storno flow).
         cfg = self.store.get_config()
@@ -2732,9 +2847,11 @@ class PilotEngine:
         except (PilotConflictError, PilotPreconditionError) as exc:
             if exc.code == PILOT_ACTIVE_HOURS_SKIP_REASON:
                 _record_outside_hours_skip(run_mode, exc.detail or exc.code)
+            # No attempt row exists on reserve rejection: return empty ids so callers
+            # can distinguish "reserved" from "rejected" (same convention as gate blocks).
             return PilotAttemptResult(
-                attempt_id=attempt_id,
-                execution_id=execution_id,
+                attempt_id="",
+                execution_id="",
                 mode=run_mode,
                 status=PilotAttemptStatus.ABORTED,
                 execution_state=None,
@@ -2897,20 +3014,27 @@ class PilotEngine:
                 peak_mem_mib=peak_mem_mib_wf,
             )
 
-        def _clear_both_betslips_and_park(*, park: bool = True) -> tuple[bool, bool | None, str | None]:
-            """Clear both betslips; return ``(attempted, verified, reason)``.
+        def _clear_both_betslips_and_park(
+            *, park: bool = True, only: Collection[str] | None = None
+        ) -> tuple[bool, bool | None, str | None]:
+            """Clear betslips; return ``(attempted, verified, reason)``.
 
-            ``verified`` is True only on explicit broker evidence (both bookmakers in
-            the broker's ``cleared`` list, neither in ``failed``) or a True direct
-            adapter ``clear_betslip`` bool. ``None`` marks an unsupported operation
-            (e.g. an offline mock), which callers must not treat as a failure.
+            ``verified`` is True only on explicit broker evidence (the targeted bookmakers in
+            the broker's ``cleared`` list, none in ``failed``) or a True direct adapter
+            ``clear_betslip`` bool. ``None`` marks an unsupported operation (e.g. an offline
+            mock), which callers must not treat as a failure. ``only`` restricts both the
+            broker request and the verification to a subset of the pair; a driver-lost slot
+            is already retired by the broker and is never targeted or reported here.
             """
+            targets = {book1, book2} if only is None else ({str(b) for b in only} & {book1, book2})
+            if not targets:
+                return (False, None, "unsupported")
             ec = self._exec_client
             if ec is not None and callable(getattr(ec, "clear_betslips_and_park", None)):
                 try:
                     resp = ec.clear_betslips_and_park(
                         attempt_id=attempt_id,
-                        bookmakers=[book1, book2],
+                        bookmakers=sorted(targets),
                         park=park,
                     )
                 except Exception:
@@ -2918,7 +3042,7 @@ class PilotEngine:
                 # ``ok`` only marks a handled RPC; the cleared/failed lists are the evidence.
                 if not isinstance(resp, Mapping) or not resp.get("ok"):
                     return (True, False, "broker_clear_error")
-                expected = {book1, book2}
+                expected = targets
 
                 def _names(key: str) -> set[str]:
                     raw = resp.get(key)
@@ -2932,6 +3056,8 @@ class PilotEngine:
             attempted = 0
             verified = True
             for ad in (first, second):
+                if getattr(ad, "bookmaker", None) not in targets:
+                    continue
                 clr_fn = getattr(ad, "clear_betslip", None)
                 if callable(clr_fn):
                     attempted += 1
@@ -2942,9 +3068,82 @@ class PilotEngine:
                         verified = False
             if attempted == 0:
                 return (False, None, "unsupported")
-            # Both legs are always prepared, so verified evidence requires both clears.
-            verified = verified and attempted == 2
+            # Every targeted leg was prepared, so verified evidence requires all their clears.
+            verified = verified and attempted == len(targets)
             return (True, verified, None if verified else "adapter_clear_failed")
+
+        def _clear_healthy_legs_after_driver_loss(lost: set[str]) -> None:
+            """Settle the healthy legs after a driver_connection_lost prepare failure.
+
+            The broker already retired each driver-lost slot (cdp_broken) and owns that
+            leg's record; it is never reported as cleared. A dry-only pair accepts the
+            clear only as the FULL pair (the retired lost slot is skipped silently, in
+            neither list); other pairs get a subset request for the healthy legs only.
+            A healthy leg is settled when the reply lists it in cleared, or proves its
+            slot retired in the SAME reply (warm_pool state off/error without an
+            unconfirmed close). Anything else fails closed into the standard HALT path.
+            """
+            healthy = [bk for bk in (book1, book2) if bk not in lost]
+            if not healthy:
+                return
+            ec = self._exec_client
+            clear_fn = getattr(ec, "clear_betslips_and_park", None) if ec is not None else None
+            if not callable(clear_fn):
+                # Offline mock without a broker reply to judge; driver_connection_lost
+                # itself only originates from a broker, so production always judges a reply.
+                _clear_both_betslips_and_park(park=True, only=set(healthy))
+                return
+            books = [book1, book2] if dry_only_pair else sorted(healthy)
+            try:
+                resp = clear_fn(attempt_id=attempt_id, bookmakers=books, park=True)
+            except Exception:
+                raise PilotUnavailableError("betslip_clear_unverified", "broker_clear_exception")
+            if not isinstance(resp, Mapping) or not resp.get("ok"):
+                raise PilotUnavailableError("betslip_clear_unverified", "broker_clear_error")
+            raw_cleared = resp.get("cleared")
+            cleared = (
+                {str(b) for b in raw_cleared}
+                if isinstance(raw_cleared, (list, tuple, set, frozenset))
+                else set()
+            )
+            pool = resp.get("warm_pool")
+            pool = pool if isinstance(pool, Mapping) else {}
+            raw_browsers = pool.get("browsers")
+            browsers = raw_browsers if isinstance(raw_browsers, Mapping) else {}
+            pool_reason = str(pool.get("reason") or "")
+            for bk in healthy:
+                if bk in cleared:
+                    continue
+                slot = browsers.get(bk)
+                slot = slot if isinstance(slot, Mapping) else {}
+                state = str(slot.get("state") or "")
+                last_error = str(slot.get("last_error") or "")
+                if state in ("off", "error") and "browser_close_unconfirmed" not in (last_error, pool_reason):
+                    log.info("driver-lost cleanup: healthy leg %s slot retired (not cleared)", bk)
+                    continue
+                raise PilotUnavailableError(
+                    "betslip_clear_unverified",
+                    f"healthy leg {bk} not settled after driver_connection_lost (state={state or 'missing'})",
+                )
+
+        def _raise_prepare_failure(failures: Sequence[Exception], results: Sequence[PilotPrepareResult]) -> None:
+            """Raise the most serious cause: neither a lost connection nor a deferral may hide the other leg's HALT."""
+            for exc in failures:
+                if isinstance(exc, PilotAdapterAnomalyError):
+                    raise exc
+            for res in results:
+                if res.anomaly_code in CRITICAL_HALT_ANOMALIES:
+                    raise PilotAdapterAnomalyError(
+                        res.anomaly_code, res.reason or res.anomaly_code.value, bookmaker=res.bookmaker
+                    )
+
+            def _rank(exc: Exception) -> int:
+                if isinstance(exc, PilotDeferError):
+                    return 2
+                return int(isinstance(exc, PilotUnavailableError) and exc.code == DRIVER_CONNECTION_LOST_CODE)
+
+            if failures:
+                raise min(failures, key=_rank)
 
         def _stop_before_io() -> None:
             # A local durable stop precedes optional audit/ledger I/O. The
@@ -3065,9 +3264,14 @@ class PilotEngine:
                 active_hours_end=None,
                 spacing_sec=0,
                 two_leg_only=True,
-                require_verified_completed_settlement="settlement_unverified" not in gate.unverified_override_reasons,
+                # LIVE hard-requires verified identity AND settlement, independent of override reasons.
+                require_verified_completed_settlement=(
+                    True
+                    if not is_dry_run
+                    else "settlement_unverified" not in gate.unverified_override_reasons
+                ),
                 require_verified_postponement_settlement=False,
-                require_verified_identity=not gate.diagnostic_identity_override,
+                require_verified_identity=True if not is_dry_run else not gate.diagnostic_identity_override,
                 require_online_cancellable_leg1=not dry_only_pair,
                 block_jurisdiction_blocked=not dry_only_pair,
                 enforce_storno_window_before_leg2=not dry_only_pair,
@@ -3304,10 +3508,28 @@ class PilotEngine:
                 pp_results = pp_resp.get("results") if isinstance(pp_resp.get("results"), Mapping) else {}
                 if pp_errors:
                     # Any deferrable broker guard (cpu_psi_guard/mem_guard/single_flight_busy) -> non-halting defer!
+                    lost = {
+                        bk
+                        for bk in (book1, book2)
+                        if isinstance(pp_errors.get(bk), Mapping)
+                        and str(pp_errors[bk].get("error") or "") == DRIVER_CONNECTION_LOST_CODE
+                    }
+                    if lost:
+                        _clear_healthy_legs_after_driver_loss(lost)
+                    else:
+                        _clear_both_betslips_and_park(park=True)
+                    failures: list[Exception] = []
                     for _err_bk in (book1, book2):
-                        if _err_bk in pp_errors and isinstance(pp_errors[_err_bk], Mapping):
-                            _clear_both_betslips_and_park(park=True)
-                            first._raise_if_broker_error(pp_errors[_err_bk], defer_allowed=True)
+                        if isinstance(pp_errors.get(_err_bk), Mapping):
+                            try:
+                                first._raise_if_broker_error(pp_errors[_err_bk], defer_allowed=True)
+                            except (PilotDeferError, PilotUnavailableError) as leg_exc:
+                                failures.append(leg_exc)
+                    _raise_prepare_failure(failures, [
+                        UnixSocketBookmakerAdapter.deserialize_prepare_result(bk, pp_results[bk], req)
+                        for bk, req in ((book1, req_prep1), (book2, req_prep2))
+                        if bk not in pp_errors and isinstance(pp_results.get(bk), Mapping)
+                    ])
                 if book1 not in pp_results or book2 not in pp_results:
                     _clear_both_betslips_and_park(park=True)
                     raise RuntimeError("prepare_parallel_incomplete_results")
@@ -3371,15 +3593,17 @@ class PilotEngine:
                     }
 
                 if p1_exc is not None or p2_exc is not None:
-                    _clear_both_betslips_and_park(park=True)
-                    # Prioritize PilotDeferError when neither leg raised a critical anomaly; else raise anomaly/exc
-                    first_exc = p1_exc if p1_exc is not None else p2_exc
-                    if isinstance(p1_exc, PilotAdapterAnomalyError):
-                        raise p1_exc
-                    if isinstance(p2_exc, PilotAdapterAnomalyError):
-                        raise p2_exc
-                    assert first_exc is not None
-                    raise first_exc
+                    lost = {
+                        bk
+                        for bk, leg_exc in ((book1, p1_exc), (book2, p2_exc))
+                        if isinstance(leg_exc, PilotUnavailableError) and leg_exc.code == DRIVER_CONNECTION_LOST_CODE
+                    }
+                    if lost:
+                        _clear_healthy_legs_after_driver_loss(lost)
+                    else:
+                        _clear_both_betslips_and_park(park=True)
+                    _raise_prepare_failure([e for e in (p1_exc, p2_exc) if e is not None],
+                                           [r for r in (p1_res, p2_res) if r is not None])
                 assert p1_res is not None and p2_res is not None
                 prep1, prep2 = p1_res, p2_res
 
@@ -3414,6 +3638,10 @@ class PilotEngine:
                     and not (dry_run_telegram_parity or dry_run_all_matched)
                 ):
                     reasons.append("unverified_override_revoked")
+                if not is_dry_run and (gate.unverified_pilot_override or gate.diagnostic_identity_override):
+                    # LIVE never executes on unverified identity/settlement, even when the
+                    # option was armed at attempt start.
+                    reasons.append("unverified_override_live_forbidden")
                 return reasons
 
             # Barrier check 1: Critical halt anomalies on either leg -> 0 submits + HALT!
@@ -5427,6 +5655,110 @@ class PilotEngine:
                 # Recovery or another finalizer owns the durable result. Do
                 # not dispatch, finalize again or mutate a newer reservation.
                 raise
+            if (
+                isinstance(exc, PilotUnavailableError)
+                and exc.code == DRIVER_CONNECTION_LOST_CODE
+                and is_dry_run
+                and not is_pilot_env_live_allowed(self._env)
+                and not status_snap["master_env_live_allowed"]
+                and not self.store.get_config().live_enabled
+                and not self.store.get_config().halted
+                and not leg1_submit_dispatched
+                and leg1_ticket_id is None
+                and leg2_ticket_id is None
+                and (sm is None or (not sm.is_terminal and sm.state == ExecutionState.PLANNED))
+            ):
+                # Narrow DRY-RUN-only transient driver loss: exact broker code, LIVE fully
+                # off, no submit sent, state before submit (the broker emits this code for
+                # PREPARE only), pilot not already halted. The broker retires the failed
+                # slot and keeps its own-leg record; below the repeat threshold the attempt
+                # ends ABORTED with a durable cooldown. Any other code, any LIVE context or
+                # any post-submit state still HALTs below. Fail-closed: an error inside
+                # this branch falls through to the standard HALT path instead of escaping.
+                try:
+                    drv_reason = sanitize_pilot_text(f"driver_connection_lost: {exc.detail or exc.code}")[:400]
+                    drv_count = self.store.record_driver_connection_lost(
+                        attempt_id=attempt_id,
+                        detail=exc.detail or exc.code,
+                        now_ts=clock_now,
+                        halt_code=PilotAnomalyCode.DRIVER_CONNECTION_LOST_REPEATED.value,
+                        halt_reason=f"repeat driver_connection_lost: {exc.detail or exc.code}",
+                    )
+                    if drv_count < DRIVER_LOST_HALT_THRESHOLD:
+                        if sm is not None and not sm.is_terminal:
+                            try:
+                                sm.abort(next_cmd("abort_driver_lost"), clock_now, reason=drv_reason)
+                            except Exception:
+                                pass
+                        return self._finish(
+                            attempt_id=attempt_id,
+                            execution_id=execution_id,
+                            run_mode=run_mode,
+                            status=PilotAttemptStatus.ABORTED,
+                            sm=sm,
+                            allowed=False,
+                            gate=gate,
+                            counts_for_daily=False,
+                            finished_ts=clock_now,
+                            write_summary=_write_final_summary,
+                            leg1_ticket_id=None,
+                            leg2_ticket_id=None,
+                            leg1_acc_cents=None,
+                            leg2_acc_cents=None,
+                            leg1_acc_odds=None,
+                            leg2_acc_odds=None,
+                            guaranteed_net_cents=None,
+                            storno_triggered=False,
+                            storno_confirmed=False,
+                            anomaly=PilotAnomalyCode.NONE,
+                            halt_triggered=False,
+                            reason=drv_reason,
+                            audit_dir=str(audit.attempt_dir),
+                            extra_blocks=(exc.code,),
+                        )
+                    # Repeat offender inside the window: the durable HALT was latched
+                    # atomically with the event under the dedicated code; run the standard
+                    # halt sequence with that code so the pool decision follows its allowlist.
+                    if sm is not None and not sm.is_terminal:
+                        try:
+                            sm.abort(next_cmd("abort_driver_lost_repeat"), clock_now, reason=drv_reason)
+                        except Exception:
+                            pass
+                    self._trigger_halt(
+                        code=PilotAnomalyCode.DRIVER_CONNECTION_LOST_REPEATED,
+                        reason=drv_reason,
+                        now_ts=clock_now,
+                        attempt_id=attempt_id,
+                        match=match_name,
+                    )
+                    return self._finish(
+                        attempt_id=attempt_id,
+                        execution_id=execution_id,
+                        run_mode=run_mode,
+                        status=PilotAttemptStatus.FAILED,
+                        sm=sm,
+                        allowed=True,
+                        gate=gate,
+                        counts_for_daily=False,
+                        finished_ts=clock_now,
+                        write_summary=_write_final_summary,
+                        leg1_ticket_id=None,
+                        leg2_ticket_id=None,
+                        leg1_acc_cents=None,
+                        leg2_acc_cents=None,
+                        leg1_acc_odds=None,
+                        leg2_acc_odds=None,
+                        guaranteed_net_cents=None,
+                        storno_triggered=False,
+                        storno_confirmed=False,
+                        anomaly=PilotAnomalyCode.DRIVER_CONNECTION_LOST_REPEATED,
+                        halt_triggered=True,
+                        reason=drv_reason,
+                        audit_dir=str(audit.attempt_dir),
+                        extra_blocks=(exc.code,),
+                    )
+                except Exception:
+                    log.warning("driver-lost narrow path failed; using standard HALT path", exc_info=True)
             if isinstance(exc, PilotDeferError) and not (leg1_submit_dispatched or leg1_ticket_id is not None):
                 defer_reason = exc.detail or exc.code
                 if sm is not None and not sm.is_terminal:

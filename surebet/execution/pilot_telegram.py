@@ -108,6 +108,7 @@ _ANOMALY_LABELS_SK: dict[str, str] = {
     "INSUFFICIENT_BALANCE": "Nedostatočný zostatok na účte",
     "DOM_SELECTOR_MISSING": "Chýbajúci alebo zmenený DOM prvok stávkovky",
     "UNHANDLED_EXCEPTION": "Neočakávaná interná výnimka motora",
+    "DRIVER_CONNECTION_LOST_REPEATED": "Opakovaná strata spojenia s prehliadačom v DRY-RUN (3× za hodinu)",
     "OPERATOR_EMERGENCY_STOP": "Núdzové zastavenie operátorom (Emergency STOP)",
 }
 

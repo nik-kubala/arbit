@@ -2888,8 +2888,8 @@ describe("R34c: attempt outcome categories, filters and summary metrics", () => 
       leg1: { bookmaker: "TipsportSK" }, leg2: { bookmaker: "MonacoBetSK" },
       outcome: { category: "technical", code: "oo_frame_invalidated", reason_sk: "Rám s ponukou sa počas čítania vymenil", leg: 2, bookmaker: "MonacoBetSK" } },
   ];
-  const summary = { total: 5, completed: 2, completion_pct: 40, reliability_eligible: 3, technical_reliability_pct: 66.7,
-    by_category: { success: 2, market: 2, guard: 0, technical: 1, access: 0 } };
+  const summary = { total: 11, completed: 2, completion_pct: 18.2, reliability_eligible: 3, technical_reliability_pct: 66.7,
+    by_category: { success: 2, market: 2, guard: 6, technical: 1, access: 0 } };
 
   it("accepts only known categories and formats both percentages with their exact denominators", () => {
     assert.equal(normalizeAttemptOutcome({ category: "zrušené" }), null);
@@ -2897,7 +2897,7 @@ describe("R34c: attempt outcome categories, filters and summary metrics", () => 
     assert.equal(normalizeAttemptOutcome(null), null);
     for (const category of Object.keys(ATTEMPT_CATEGORIES)) assert.equal(normalizeAttemptOutcome({ category }).category, category);
     const s = normalizeAttemptStats(summary);
-    assert.deepEqual([s.completion, s.reliability, s.completed, s.total, s.eligible], ["40,0 %", "66,7 %", 2, 5, 3]);
+    assert.deepEqual([s.completion, s.reliability, s.completed, s.total, s.eligible], ["18,2 %", "66,7 %", 2, 11, 3]);
     assert.equal(normalizeAttemptStats({ total: 0, completion_pct: null, technical_reliability_pct: null }).completion, "–");
     assert.equal(normalizeAttemptStats({ total: "5" }), null);
     assert.equal(PILOT_ENDPOINTS.attemptsList({ category: "market", bookmaker: "Tipos", hours: 24 }),
@@ -2923,8 +2923,9 @@ describe("R34c: attempt outcome categories, filters and summary metrics", () => 
     assert.match(row("a_bad").textContent, /Technická chybaL2 MonacoBet: Rám s ponukou/);
     assert.match(row("a_bad").textContent, /nemerané/);
     assert.doesNotMatch(root.textContent, /Zrušené/);
-    assert.match(root.find((e) => e.attrs["data-attempt-metric"] === "completion").textContent, /40,0 %2 z 5/);
-    assert.match(root.find((e) => e.attrs["data-attempt-metric"] === "reliability").textContent, /66,7 %2 z 3/);
+    assert.match(root.find((e) => e.attrs["data-attempt-metric"] === "completion").textContent, /18,2 %2 z 11/);
+    assert.match(root.find((e) => e.attrs["data-attempt-metric"] === "reliability").textContent, /Spoľahlivosť adaptérov66,7 %2 z 3/);
+    assert.match(root.find((e) => e.attrs["data-attempt-metric"] === "guard").textContent, /Účet \/ ochrana6nepočíta sa/);
 
     root.find((e) => e.attrs["data-attempt-category"] === "technical").dispatch("click");
     await new Promise((r) => setTimeout(r, 5));

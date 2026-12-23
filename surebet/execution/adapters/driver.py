@@ -346,6 +346,29 @@ class BrowserDriverError(ExecutionError):
     """Raised on browser transport, navigation, or unsafe URL errors."""
 
 
+class CdpCommandTimeoutError(TimeoutError):
+    """First CDP command timeout; deliberately not a BrowserDriverError.
+
+    Keeping the old TimeoutError topology prevents adapter BrowserDriverError
+    handlers from turning a lost transport into an empty DOM or stale URL.
+    Carries only the method and elapsed milliseconds, never params or payloads.
+    """
+
+    def __init__(self, message: str, *, method: str, elapsed_ms: int) -> None:
+        super().__init__(message)
+        self.cdp_method: str = str(method)
+        self.elapsed_ms: int = int(elapsed_ms)
+
+
+class CdpConnectionLostError(BrowserDriverError):
+    """Later use of a transport broken by the first CDP timeout."""
+
+    def __init__(self, message: str, *, method: str, elapsed_ms: int) -> None:
+        super().__init__(message)
+        self.cdp_method: str = str(method)
+        self.elapsed_ms: int = int(elapsed_ms)
+
+
 class ElementClickInterceptedError(BrowserDriverError):
     """Certified pre-press hit-target failure only. Never raised after dispatch.
 
@@ -1277,6 +1300,8 @@ class ActiveCdpClient:
 
     # A logout alert() raised after load blocks every later reply. Opt-in, for the relogin helper only.
     expiry_alerts_to_close: int = 0
+    _broken_method: str = ""
+    _broken_elapsed_ms: int = 0
 
     def __init__(self, ws_url: str, *, timeout: float = 15.0) -> None:
         self._ws = _LoopbackWebSocket(ws_url, timeout=timeout)
@@ -1284,10 +1309,28 @@ class ActiveCdpClient:
         self._events: list[dict[str, Any]] = []
         self._default_timeout = timeout
         self._broken: bool = False
+        self._broken_method: str = ""
+        self._broken_elapsed_ms: int = 0
 
     @property
     def is_broken(self) -> bool:
         return self._broken
+
+    def _break_transport(self, method: str, started: float) -> None:
+        """Latch the transport broken, keeping only the first timed-out method and elapsed ms."""
+        if not self._broken:
+            self._broken_method = str(method)
+            self._broken_elapsed_ms = int(round((time.monotonic() - started) * 1000.0))
+        self._broken = True
+        with suppress(Exception):
+            self._ws.close()
+
+    def _prior_timeout_error(self) -> CdpConnectionLostError:
+        return CdpConnectionLostError(
+            "CDP WebSocket closed after prior timeout",
+            method=self._broken_method,
+            elapsed_ms=self._broken_elapsed_ms,
+        )
 
     def send(
         self,
@@ -1298,7 +1341,7 @@ class ActiveCdpClient:
         timeout: Optional[float] = None,
     ) -> dict[str, Any]:
         if self._broken:
-            raise BrowserDriverError("CDP WebSocket closed after prior timeout")
+            raise self._prior_timeout_error()
         if method == "Page.navigate":
             nav_url = params.get("url") if isinstance(params, Mapping) else None
             assert_safe_http_url(nav_url)
@@ -1310,21 +1353,26 @@ class ActiveCdpClient:
         if session_id:
             payload["sessionId"] = session_id
         self._ws.send_text(json.dumps(payload))
-        deadline = time.monotonic() + (timeout if timeout is not None else self._default_timeout)
+        started = time.monotonic()
+        deadline = started + (timeout if timeout is not None else self._default_timeout)
         while True:
             rem = deadline - time.monotonic()
             if rem <= 0:
-                self._broken = True
-                with suppress(Exception):
-                    self._ws.close()
-                raise TimeoutError(f"Active CDP command {method!r} timed out")
+                self._break_transport(method, started)
+                raise CdpCommandTimeoutError(
+                    f"Active CDP command {method!r} timed out",
+                    method=method,
+                    elapsed_ms=self._broken_elapsed_ms,
+                )
             try:
                 raw = self._ws.recv_text(timeout=rem)
             except (socket.timeout, TimeoutError) as exc:
-                self._broken = True
-                with suppress(Exception):
-                    self._ws.close()
-                raise TimeoutError(f"Active CDP command {method!r} timed out") from exc
+                self._break_transport(method, started)
+                raise CdpCommandTimeoutError(
+                    f"Active CDP command {method!r} timed out",
+                    method=method,
+                    elapsed_ms=self._broken_elapsed_ms,
+                ) from exc
             msg = json.loads(raw)
             if "id" not in msg:
                 self._events.append(msg)
@@ -1361,7 +1409,7 @@ class ActiveCdpClient:
     ) -> dict[str, Any]:
         """Park a CDP page session on hardcoded ``about:blank`` (zero caller-controlled URL)."""
         if self._broken:
-            raise BrowserDriverError("CDP WebSocket closed after prior timeout")
+            raise self._prior_timeout_error()
         req_id = self._next_id
         self._next_id += 1
         payload: dict[str, Any] = {
@@ -1372,21 +1420,26 @@ class ActiveCdpClient:
         if session_id:
             payload["sessionId"] = session_id
         self._ws.send_text(json.dumps(payload))
-        deadline = time.monotonic() + (timeout if timeout is not None else self._default_timeout)
+        started = time.monotonic()
+        deadline = started + (timeout if timeout is not None else self._default_timeout)
         while True:
             rem = deadline - time.monotonic()
             if rem <= 0:
-                self._broken = True
-                with suppress(Exception):
-                    self._ws.close()
-                raise TimeoutError("Active CDP command 'Page.navigate' (about:blank) timed out")
+                self._break_transport("Page.navigate", started)
+                raise CdpCommandTimeoutError(
+                    "Active CDP command 'Page.navigate' (about:blank) timed out",
+                    method="Page.navigate",
+                    elapsed_ms=self._broken_elapsed_ms,
+                )
             try:
                 raw = self._ws.recv_text(timeout=rem)
             except (socket.timeout, TimeoutError) as exc:
-                self._broken = True
-                with suppress(Exception):
-                    self._ws.close()
-                raise TimeoutError("Active CDP command 'Page.navigate' (about:blank) timed out") from exc
+                self._break_transport("Page.navigate", started)
+                raise CdpCommandTimeoutError(
+                    "Active CDP command 'Page.navigate' (about:blank) timed out",
+                    method="Page.navigate",
+                    elapsed_ms=self._broken_elapsed_ms,
+                ) from exc
             msg = json.loads(raw)
             if "id" not in msg:
                 self._events.append(msg)
@@ -2198,6 +2251,8 @@ __all__ = [
     "BrowserDriver",
     "BrowserDriverError",
     "BrowserElement",
+    "CdpCommandTimeoutError",
+    "CdpConnectionLostError",
     "ElementClickInterceptedError",
     "NavigationResponse",
     "PlaywrightElement",

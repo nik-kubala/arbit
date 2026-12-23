@@ -2287,6 +2287,7 @@ def register_pilot_routes(
 
         def _run() -> None:
             try:
+                read_at = time.monotonic()  # Before the read: the broker orders halt states by it.
                 status_snap = store.build_status(now_ts=float(clock()))
                 # A GET can have captured its snapshot before the action, then waited on broker health.
                 if desired and not compute_desired_warm(status_snap)[0]:
@@ -2297,19 +2298,26 @@ def register_pilot_routes(
                     for bk in SESSION_BOOKMAKERS
                     if isinstance(sessions_map.get(bk), Mapping) and sessions_map[bk].get("logged_in") is True
                 ]
+                halted_now = bool(status_snap.get("halted")) or bool(store.get_config().halted)
                 if clear_holdoff:
                     try:
-                        sync_fn(desired, reason=reason, blocking=False, clear_holdoff=True, logged_in_bookmakers=logged_in_bks)
+                        sync_fn(desired, reason=reason, blocking=False, clear_holdoff=True, logged_in_bookmakers=logged_in_bks, halted=halted_now, halted_read_at=read_at)
                     except TypeError:
                         try:
-                            sync_fn(desired, reason=reason, blocking=False, clear_holdoff=True)
+                            sync_fn(desired, reason=reason, blocking=False, clear_holdoff=True, logged_in_bookmakers=logged_in_bks)
                         except TypeError:
-                            sync_fn(desired, reason=reason, blocking=False)
+                            try:
+                                sync_fn(desired, reason=reason, blocking=False, clear_holdoff=True)
+                            except TypeError:
+                                sync_fn(desired, reason=reason, blocking=False)
                 else:
                     try:
-                        sync_fn(desired, reason=reason, blocking=False, logged_in_bookmakers=logged_in_bks)
+                        sync_fn(desired, reason=reason, blocking=False, logged_in_bookmakers=logged_in_bks, halted=halted_now, halted_read_at=read_at)
                     except TypeError:
-                        sync_fn(desired, reason=reason, blocking=False)
+                        try:
+                            sync_fn(desired, reason=reason, blocking=False, logged_in_bookmakers=logged_in_bks)
+                        except TypeError:
+                            sync_fn(desired, reason=reason, blocking=False)
                 _invalidate_exec_health_cache()
             except Exception:
                 pass

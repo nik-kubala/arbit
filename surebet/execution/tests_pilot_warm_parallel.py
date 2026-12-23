@@ -36,6 +36,7 @@ from surebet.execution.adapters.base import (
 from surebet.execution.journal import ExecutionJournal
 from surebet.execution.pilot_contracts import (
     PILOT_LATENCY_WATERFALL_SCHEMA,
+    PilotAnomalyCode,
     PilotAttemptStatus,
     PilotSessionStatus,
     SessionHealthResult,
@@ -754,7 +755,25 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
         """Verify desired_warm policy, per-bookmaker warm_teardown, 409 single_flight_busy, and deferred teardown."""
         # 1) Policy matrix (compute_desired_warm)
         self.assertEqual(compute_desired_warm({"dry_run": False, "live_enabled": False}), (False, "mode_off"))
+        # HALT closes the pool by default. Only the durable DRY-RUN pre-submit
+        # driver-loss repeat code can keep it for read-only session checks.
         self.assertEqual(compute_desired_warm({"dry_run": True, "halted": True}), (False, "pilot_halted"))
+        allow_code = PilotAnomalyCode.DRIVER_CONNECTION_LOST_REPEATED.value
+        self.assertEqual(
+            compute_desired_warm({"dry_run": True, "halted": True, "halted_code": allow_code}),
+            (True, "halted_session_checks"),
+        )
+        self.assertEqual(
+            compute_desired_warm({
+                "dry_run": True, "halted": True, "halted_code": allow_code, "master_env_live_allowed": True,
+            }),
+            (False, "pilot_halted"),
+        )
+        self.assertEqual(
+            compute_desired_warm({"live_enabled": True, "halted": True, "halted_code": allow_code}),
+            (False, "pilot_halted"),
+        )
+        self.assertEqual(compute_desired_warm({"live_enabled": True, "halted": True}), (False, "pilot_halted"))
         self.assertEqual(
             compute_desired_warm({"live_enabled": True, "active_hours": {"enabled": True, "in_window": False}}),
             (False, "outside_active_hours"),
@@ -842,6 +861,131 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
                 self.assertTrue(fin["ok"])
                 self.assertEqual(fin["warm_pool"]["state"], "off")
                 self.assertFalse(fin["warm_pool"]["desired_warm"])
+
+    def test_non_allowlisted_halt_closes_pool_and_refuses_start(self) -> None:
+        """A WAF HALT closes the warm pool; preparation remains refused on every path."""
+        with tempfile.TemporaryDirectory(prefix="r35_halted_pool_") as td:
+            root = Path(td)
+            profiles_dir = root / "profiles"
+            audit_dir = root / "audit"
+            psi_ok = root / "psi_ok"
+            mem_ok = root / "mem_ok"
+            psi_ok.write_text("some avg10=5.00 avg60=5.00 avg300=4.00 total=1\n", encoding="utf-8")
+            mem_ok.write_text("MemAvailable:   16777216 kB\n", encoding="utf-8")
+
+            now_ts = 1797418800.0
+            env = {"PHASE_B_LIVE_EXECUTION": "0"}
+            adapters = {"FortunaSK": _FakeWarmAdapter("FortunaSK"), "NikeSK": _FakeWarmAdapter("NikeSK")}
+            launch_log: list[tuple[str, float]] = []
+            pool = EXEC_BROKER._WarmBrowserPoolManager(
+                profiles_dir=profiles_dir,
+                proxy_config="/nonexistent/proxy.json",
+                cpu_psi_path=str(psi_ok),
+                meminfo_path=str(mem_ok),
+                warm_stagger_sec=0.0,
+                slot_launcher=self._make_slot_launcher(profiles_dir, adapters, launch_log=launch_log),
+            )
+            handler = EXEC_BROKER.ExecBrokerHandler(
+                audit_dir=audit_dir,
+                profiles_dir=profiles_dir,
+                proxy_config="/nonexistent/proxy.json",
+                lock_file=root / "locks" / "probe.lock",
+                cpu_psi_path=str(psi_ok),
+                meminfo_path=str(mem_ok),
+                browser_manager=pool,
+                env=env,
+            )
+            sock_path = Path("/tmp") / f"sb_r35_halt_{os.getpid()}.sock"
+            store = PilotStore(root / "pilot.sqlite3", env=env, clock=lambda: now_ts)
+            self.addCleanup(store.close)
+            journal = ExecutionJournal(root / "journal.sqlite3")
+            self.addCleanup(journal.close)
+            _seed_logged_in_sessions(store, now_ts)
+            store.update_config({"mode": "dry_run"}, now_ts=now_ts)
+
+            with _ExecBrokerThread(sock_path, handler):
+                ec = UnixSocketExecClient(sock_path)
+                ec.warm_sync(True, reason="mode_dry_run", blocking=True)
+                self.assertEqual(ec.warm_status()["warm_pool"]["state"], "ready")
+                launches_before = len(launch_log)
+                engine = PilotEngine(
+                    store=store,
+                    journal=journal,
+                    audit_store=UnixSocketExecAuditStore(ec),
+                    fortuna_adapter=UnixSocketBookmakerAdapter("FortunaSK", ec),
+                    nike_adapter=UnixSocketBookmakerAdapter("NikeSK", ec),
+                    exec_client=ec,
+                    env=env,
+                    clock=lambda: now_ts,
+                )
+                store.latch_halt(
+                    code=PilotAnomalyCode.ACCESS_DENIED_WAF, reason="waf_stop", now_ts=now_ts, env=env,
+                )
+                self.assertTrue(store.get_config().halted)
+
+                # WAF is not the one allowlisted technical DRY-RUN pre-submit code.
+                status = engine.get_status(now_ts=now_ts)
+                self.assertEqual(compute_desired_warm(status), (False, "pilot_halted"))
+                sync = engine.sync_warm_pool(blocking=True, now_ts=now_ts)
+                self.assertIsNotNone(sync)
+                assert sync is not None
+                self.assertFalse(sync["warm_pool"]["desired_warm"])
+                self.assertEqual(sync["warm_pool"]["state"], "off")
+                self.assertEqual(len(launch_log), launches_before)
+
+                # Preparation remains blocked by the HALT on every path.
+                opp = arb_opp_to_pilot_opportunity(_make_arb_opp(now_ts), now_ts=now_ts)
+                assert opp is not None
+                res = engine.execute_opportunity(opp, now_ts=now_ts)
+                self.assertEqual(res.status, PilotAttemptStatus.ABORTED, res.reason)
+                self.assertIn("pilot_halted", res.blocks)
+                self.assertEqual(adapters["FortunaSK"].submit_calls, [])
+                self.assertEqual(adapters["NikeSK"].submit_calls, [])
+                self.assertEqual(ec.warm_status()["warm_pool"]["state"], "off")
+                self.assertEqual(len(launch_log), launches_before)
+
+    def test_halted_warm_pool_allowlist_is_close_by_default(self) -> None:
+        allow_code = PilotAnomalyCode.DRIVER_CONNECTION_LOST_REPEATED.value
+        closed_codes = (
+            PilotAnomalyCode.OPERATOR_EMERGENCY_STOP.value,
+            PilotAnomalyCode.LOGGED_OUT.value,
+            PilotAnomalyCode.CHALLENGE_2FA_CAPTCHA.value,
+            PilotAnomalyCode.ACCESS_DENIED_WAF.value,
+            PilotAnomalyCode.PROXY_ERROR.value,
+            PilotAnomalyCode.UNCERTAIN.value,
+            PilotAnomalyCode.STORNO_FAILED.value,
+            PilotAnomalyCode.STORNO_UNVERIFIED.value,
+            "unknown_future_code",
+            None,
+        )
+        for code in closed_codes:
+            with self.subTest(code=code):
+                self.assertEqual(
+                    compute_desired_warm({"dry_run": True, "halted": True, "halted_code": code}),
+                    (False, "pilot_halted"),
+                )
+        self.assertEqual(
+            compute_desired_warm({
+                "config": {"halted": True, "halted_code": allow_code, "live_enabled": False},
+                "master_env_live_allowed": False,
+            }),
+            (True, "halted_session_checks"),
+        )
+        now_ts = 1797418800.0
+        env = {"PHASE_B_LIVE_EXECUTION": "0"}
+        with PilotStore(":memory:", env=env, clock=lambda: now_ts) as store:
+            store.update_config({"mode": "dry_run"}, now_ts=now_ts)
+            store.latch_halt(
+                code=PilotAnomalyCode.DRIVER_CONNECTION_LOST_REPEATED,
+                reason="repeat_driver_loss",
+                now_ts=now_ts,
+                env=env,
+            )
+            status = store.build_status(now_ts=now_ts, env=env)
+        self.assertEqual(status["halted_code"], allow_code)
+        self.assertFalse(status["live_enabled"])
+        self.assertFalse(status["master_env_live_allowed"])
+        self.assertEqual(compute_desired_warm(status), (True, "halted_session_checks"))
 
     def test_warm_browser_crash_triggers_automatic_cold_fallback_and_mixed_waterfall(self) -> None:
         """If NikeSK warm browser died before an attempt, exec-broker transparently recovers via cold_fallback."""

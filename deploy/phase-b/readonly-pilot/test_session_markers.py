@@ -791,5 +791,61 @@ class TestFiveBookSessionMarkers(unittest.TestCase):
         self.assertIsNone(rep_pts["metadata"]["balance_minor"])
 
 
+class TestWafMarkerDiagnostics(unittest.TestCase):
+    """R35: a matched WAF selector marker is recorded by NAME and visibility.
+
+    A visible or unknown-visibility marker stops hard; an invisible marker stays a
+    stop unless the same read ends with positive login proof. Never page text or URL.
+    """
+
+    WAF_SEL = "#challenge-form"
+
+    def test_visible_marker_stops_and_records_name_and_visibility(self) -> None:
+        rep = _report(_Page(TIPOS_URL, {self.WAF_SEL: [_Node()]}), "Tipos", TIPOS_URL)
+        self.assertFalse(rep["logged_in"])
+        self.assertTrue(rep["gate"]["blocked"])
+        self.assertEqual(rep["gate"]["kind"], "cloudflare_waf")
+        self.assertEqual(rep["gate"]["marker"], self.WAF_SEL)
+        self.assertIs(rep["gate"]["marker_visible"], True)
+        self.assertEqual(rep["gate"]["rule"], "waf:selector:0:visible")
+
+    def test_invisible_marker_without_login_proof_stays_a_stop(self) -> None:
+        page = _Page(TIPOS_URL, {
+            GUEST_LOGIN_SEL: [_Node(text="Prihlásiť")],
+            self.WAF_SEL: [_Node(visible=False)],
+        })
+        rep = _report(page, "Tipos", TIPOS_URL)
+        self.assertFalse(rep["logged_in"])
+        self.assertTrue(rep["gate"]["blocked"])
+        self.assertEqual(rep["gate"]["kind"], "cloudflare_waf")
+        self.assertEqual(rep["gate"]["marker"], self.WAF_SEL)
+        self.assertIs(rep["gate"]["marker_visible"], False)
+        self.assertEqual(rep["gate"]["rule"], "waf:selector:0:hidden")
+        self.assertEqual(rep["gate"]["markers"], [{"marker": self.WAF_SEL, "visible": False}])
+
+    def test_invisible_marker_with_positive_login_proof_is_recorded_not_a_stop(self) -> None:
+        page = _Page(TIPOS_URL, {
+            LOGOUT_SEL: [_Node(text="Odhlásiť sa", href="/logout")],
+            self.WAF_SEL: [_Node(visible=False)],
+        })
+        rep = _report(page, "Tipos", TIPOS_URL)
+        self.assertTrue(rep["logged_in"])
+        self.assertFalse(rep["gate"]["blocked"])
+        self.assertEqual(rep["gate"]["markers"], [{"marker": self.WAF_SEL, "visible": False}])
+
+    def test_unknown_marker_visibility_stays_a_hard_stop(self) -> None:
+        class _BoomNode(_Node):
+            def is_visible(self) -> bool:
+                raise RuntimeError("detached challenge node")
+
+        rep = _report(_Page(TIPOS_URL, {self.WAF_SEL: [_BoomNode()]}), "Tipos", TIPOS_URL)
+        self.assertFalse(rep["logged_in"])
+        self.assertTrue(rep["gate"]["blocked"])
+        self.assertEqual(rep["gate"]["kind"], "cloudflare_waf")
+        self.assertEqual(rep["gate"]["marker"], self.WAF_SEL)
+        self.assertIsNone(rep["gate"]["marker_visible"])
+        self.assertEqual(rep["gate"]["rule"], "waf:selector:0:unknown")
+
+
 if __name__ == "__main__":
     unittest.main()

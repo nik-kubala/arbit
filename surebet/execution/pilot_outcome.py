@@ -117,10 +117,13 @@ def classify_attempt(row: Mapping[str, Any], waterfall: Mapping[str, Any] | None
 
 
 def summarize_outcomes(outcomes: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
-    """Completion over all finished attempts; technical reliability leaves out legitimate market moves."""
+    """Completion over all finished attempts; adapter reliability over those the adapters completed or failed.
+
+    Market moves, account/host guards and bookmaker gates say nothing about our adapters.
+    """
     counts = Counter(o["category"] for o in outcomes if o["category"] != RUNNING)
     total, done = sum(counts.values()), counts[SUCCESS]
-    eligible = total - counts[MARKET]
+    eligible = done + counts[TECHNICAL]
     return {
         "total": total,
         "by_category": {c: counts[c] for c in OUTCOME_CATEGORIES},
