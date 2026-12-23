@@ -3559,6 +3559,149 @@ class TestRound2ReviewRegressions(unittest.TestCase):
             finally:
                 handler.cleanup_all()
 
+    def test_stake_anchor_respects_select_leg_order_swap_repro_19(self) -> None:
+        """Regression for #19/#03/#05/#18: anchor_euros must match sm.leg1 when select_leg_order swaps legs."""
+        from surebet.execution import tests_pilot_warm_parallel as warm
+        from surebet.execution.pilot_contracts import SESSION_BOOKMAKERS
+        from surebet.execution.storno import select_leg_order
+        from surebet.execution.tests_pilot_prepare_veto import _LocalClient
+        cases = (
+            # Exact #19 repro: TipsportSK@1.85 + Synottip@2.46, both storno_verified=False -> select_leg_order puts Synottip first
+            ("TipsportSK", "Synottip", "1.85", "2.46", False, 15, 8, 6, 76, True),
+            # Opposite odds direction on the same swapped pair
+            ("TipsportSK", "Synottip", "2.46", "1.85", False, 15, 6, 8, 76, True),
+            # #03/#05 pair: Tipos + Synottip (Synottip sorts before Tipos when unverified)
+            ("Tipos", "Synottip", "1.85", "2.46", False, 15, 8, 6, 76, True),
+            # Equal-rank tie-break swap even when BOTH legs have storno_verified=True (MonacoBetSK < TipsportSK)
+            ("TipsportSK", "MonacoBetSK", "1.85", "2.46", True, 15, 8, 6, 76, True),
+            # Tight cap (max_stake_eur=5): 3 EUR @ 1.70 + 2 EUR @ 2.80 -> w=+10c (buggy swap gave -160c)
+            ("TipsportSK", "Synottip", "1.70", "2.80", False, 5, 3, 2, 10, True),
+            # Non-swapped dry-only control pair: MonacoBetSK + Synottip (MonacoBetSK < Synottip)
+            ("MonacoBetSK", "Synottip", "1.85", "2.46", False, 15, 8, 6, 76, False),
+        )
+        for b1, b2, p1, p2, storno_ver, max_eur, exp_s1_eur, exp_s2_eur, exp_w, expect_swap in cases:
+            with self.subTest(pair=(b1, b2), odds=(p1, p2), storno_ver=storno_ver, max_eur=max_eur):
+                with _tmp_root() as tmp:
+                    ads = {b: warm._FakeWarmAdapter(b, clock=lambda: T0) for b in SESSION_BOOKMAKERS}
+                    ads[b1].live_odds = Decimal(p1)
+                    ads[b2].live_odds = Decimal(p2)
+                    fixture = warm.TestPilotWarmParallelAndWaterfall()
+                    pool, handler = fixture._make_clear_pool_and_handler(Path(tmp), ads)
+                    try:
+                        client = _LocalClient(handler)
+                        env = {"PHASE_B_LIVE_EXECUTION": "0"}
+                        store = PilotStore(Path(tmp) / "pilot.db", env=env, clock=lambda: T0)
+                        journal = ExecutionJournal(Path(tmp) / "journal.db")
+                        try:
+                            for bm in SESSION_BOOKMAKERS:
+                                store.update_session_state(
+                                    bm,
+                                    SessionHealthResult(
+                                        bookmaker=bm,
+                                        status=PilotSessionStatus.LOGGED_IN,
+                                        logged_in=True,
+                                        checked_at=T0,
+                                    ),
+                                    now_ts=T0,
+                                )
+                            store.update_config({"mode": "dry_run", "max_stake_eur": max_eur}, now_ts=T0)
+                            engine = PilotEngine(
+                                store, journal, warm.UnixSocketExecAuditStore(client),
+                                exec_client=client, env=env, clock=lambda: T0,
+                            )
+                            opp = _make_opp(book1=b1, book2=b2, price1=p1, price2=p2)
+                            opp = PilotOpportunity(
+                                **{
+                                    **opp.__dict__,
+                                    "legs": tuple(
+                                        PilotLegInput(
+                                            **{
+                                                **lg.__dict__,
+                                                "storno_verified": storno_ver,
+                                                "storno_activated": storno_ver,
+                                            }
+                                        )
+                                        for lg in opp.legs
+                                    ),
+                                }
+                            )
+                            ordered = select_leg_order(opp.legs)
+                            self.assertEqual(ordered[0].canonical_bookmaker == b2, expect_swap)
+
+                            res = engine.execute_opportunity(opp, now_ts=T0)
+                            self.assertEqual(res.status, PilotAttemptStatus.DRY_RUN_COMPLETE, res.reason)
+                            self.assertEqual(res.guaranteed_net_cents, exp_w)
+                            self.assertEqual(ads[b1].prepare_calls[0]["stake_eur"], exp_s1_eur)
+                            self.assertEqual(ads[b2].prepare_calls[0]["stake_eur"], exp_s2_eur)
+                            self.assertNotIn("submit_leg", client.ops)
+
+                            rec = journal.get_execution(res.execution_id)
+                            self.assertEqual(rec.runtime["planned_worst_net_cents"], exp_w)
+                            if expect_swap:
+                                self.assertEqual(rec.runtime["leg1_bookmaker"], b2)
+                                self.assertEqual(rec.runtime["planned_leg1_cents"], exp_s2_eur * 100)
+                                self.assertEqual(rec.runtime["planned_leg2_cents"], exp_s1_eur * 100)
+                            else:
+                                self.assertEqual(rec.runtime["leg1_bookmaker"], b1)
+                                self.assertEqual(rec.runtime["planned_leg1_cents"], exp_s1_eur * 100)
+                                self.assertEqual(rec.runtime["planned_leg2_cents"], exp_s2_eur * 100)
+                        finally:
+                            store.close()
+                            journal.close()
+                    finally:
+                        handler.cleanup_all()
+
+        # Negative check: genuine live odds drop on the swapped #19 pair STILL aborts at pre-submit barrier.
+        with _tmp_root() as tmp:
+            ads = {b: warm._FakeWarmAdapter(b, clock=lambda: T0) for b in SESSION_BOOKMAKERS}
+            ads["TipsportSK"].live_odds = Decimal("1.50")  # dropped from 1.85 -> non-positive combined odds
+            ads["Synottip"].live_odds = Decimal("2.46")
+            fixture = warm.TestPilotWarmParallelAndWaterfall()
+            pool, handler = fixture._make_clear_pool_and_handler(Path(tmp), ads)
+            try:
+                client = _LocalClient(handler)
+                env = {"PHASE_B_LIVE_EXECUTION": "0"}
+                store = PilotStore(Path(tmp) / "pilot.db", env=env, clock=lambda: T0)
+                journal = ExecutionJournal(Path(tmp) / "journal.db")
+                try:
+                    for bm in SESSION_BOOKMAKERS:
+                        store.update_session_state(
+                            bm,
+                            SessionHealthResult(
+                                bookmaker=bm,
+                                status=PilotSessionStatus.LOGGED_IN,
+                                logged_in=True,
+                                checked_at=T0,
+                            ),
+                            now_ts=T0,
+                        )
+                    store.update_config({"mode": "dry_run"}, now_ts=T0)
+                    engine = PilotEngine(
+                        store, journal, warm.UnixSocketExecAuditStore(client),
+                        exec_client=client, env=env, clock=lambda: T0,
+                    )
+                    opp = _make_opp(book1="TipsportSK", book2="Synottip", price1="1.85", price2="2.46")
+                    opp = PilotOpportunity(
+                        **{
+                            **opp.__dict__,
+                            "legs": tuple(
+                                PilotLegInput(**{**lg.__dict__, "storno_verified": False, "storno_activated": False})
+                                for lg in opp.legs
+                            ),
+                        }
+                    )
+                    res = engine.execute_opportunity(opp, now_ts=T0)
+                    self.assertEqual(res.status, PilotAttemptStatus.ABORTED)
+                    self.assertEqual(res.reason, "leg1_live_odds_shift_non_positive")
+                    self.assertEqual(ads["TipsportSK"].prepare_calls[0]["stake_eur"], 8)
+                    self.assertEqual(ads["Synottip"].prepare_calls[0]["stake_eur"], 6)
+                    self.assertNotIn("submit_leg", client.ops)
+                finally:
+                    store.close()
+                    journal.close()
+            finally:
+                handler.cleanup_all()
+
 
 if __name__ == "__main__":
     unittest.main()

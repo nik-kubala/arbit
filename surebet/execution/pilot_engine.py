@@ -3333,6 +3333,10 @@ class PilotEngine:
                 ),
             )
             raw_sett_completed = opportunity.settlement_completed or opportunity.settlement or "unverified"
+            # ExecutionStateMachine.plan applies anchor_euros to select_leg_order((q1, q2))[0],
+            # which can reverse (q1, q2) on dry-only/unverified or equal-rank pairs.
+            sm_leg1_is_q2 = select_leg_order((q1, q2))[0].original_index == 1
+            plan_anchor_cents = gate.leg2_stake_cents if sm_leg1_is_q2 else gate.leg1_stake_cents
             sm = ExecutionStateMachine.plan(
                 self.journal,
                 next_cmd("plan"),
@@ -3340,7 +3344,7 @@ class PilotEngine:
                 legs=(q1, q2),
                 policy=exec_policy,
                 now_ts=clock_now,
-                anchor_euros=gate.leg1_stake_cents // 100,
+                anchor_euros=plan_anchor_cents // 100,
                 event=ev_meta,
                 detected_at=opportunity.detected_at,
                 settlement_completed=raw_sett_completed,
