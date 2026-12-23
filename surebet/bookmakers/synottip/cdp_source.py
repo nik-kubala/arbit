@@ -112,9 +112,9 @@ def _clone_fixture_times(fx: Fixture, confirmed_at: float, observed_at: float,
 
 def _restamp_markets(markets: tuple[Market, ...], at: float) -> tuple[Market, ...]:
     return tuple(
-        Market(m.id, m.name, restamp_identical(m, at), m.type_id, m.status, m.semantics, m.note,
+        Market(m.id, m.name, restamp_identical(m, at, share=True), m.type_id, m.status, m.semantics, m.note,
                at, m.source_ts, m.transport, at, m.max_age, m.extra)
-        if type(m) is Market else replace(m, confirmed_at=at, observed_at=at, selections=restamp_identical(m, at))
+        if type(m) is Market else replace(m, confirmed_at=at, observed_at=at, selections=restamp_identical(m, at, share=True))
         for m in markets
     )
 

@@ -403,9 +403,11 @@ def test_inspector_reprices_all_three_outcomes_after_targeted_observation():
         now = 40.
 
         class OfflineHub:
-            def current_fixture(self, bk, src, fid, at, market_id):
+            def current_fixture(self, bk, src, fid, at, *, market_id=None):
                 assert fid == peer.id and market_id == mid
-                return (peer if bk == "Peer" else replay.store.get(fid, at).fixture,)
+                fx = peer if bk == "Peer" else replay.store.get(fid, at).fixture
+                # One continuous replay stream per book, no transport expiry.
+                return fx, None, (bk, 1, 1)
 
             def refresh_market(self, bk, src, req):
                 nonlocal now

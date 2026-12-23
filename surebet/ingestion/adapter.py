@@ -14,7 +14,7 @@ import uuid
 from dataclasses import dataclass, replace
 from typing import Any, Callable, Iterable
 
-from .contract import DELTA, OPEN, SNAPSHOT, Batch, Coverage, Fixture, Health, selection_stamp
+from .contract import DELTA, OPEN, SNAPSHOT, Batch, Coverage, Fixture, Health, Selection, _Stamp, selection_stamp
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,25 +121,39 @@ def same_selection_metadata(a, b):
             == {k: v for k, v in b.extra.items() if k != "confirmed_at"})
 
 
-def restamp_identical(market, at):
+def restamp_identical(market, at, *, share=False):
     """Only for a byte-identical native response, never a partial merge or heartbeat."""
-    return tuple(replace(s, extra={**s.extra, "confirmed_at": at})
-                 if "confirmed_at" in s.extra and s.offered else s for s in market.selections)
+    stamp = _Stamp(at) if share else None
+    out = None
+    for i, s in enumerate(market.selections):
+        if not s.offered or "confirmed_at" not in s.extra:
+            continue
+        if out is None:
+            out = list(market.selections)
+        if share and len(s.extra) == 1 and type(s) is Selection:
+            out[i] = Selection(s.id, s.name, s.price, s.status, s.role, stamp)
+        else:
+            out[i] = replace(s, extra={**s.extra, "confirmed_at": at})
+    return tuple(out) if out is not None else market.selections
 
 
-def _receipt_changes(old, fx, rows):
+def _receipt_changes(old, fx, rows, hints):
     if old is fx or old is None or fx is None or fx.status != OPEN or fx.live:
         return
     # Stable content token guarantees the same ordered prices and roles.
     for before, m in zip(old.markets, fx.markets):
         if before is m or m.status != OPEN or before.id != m.id:
             continue
+        hinted = False
         for prev, s in zip(before.selections, m.selections):
             if prev is s or not s.offered or prev != s:
                 continue
             at = selection_stamp(s)
             if at is not None and at > (selection_stamp(prev) or 0):
                 rows.append((fx.id, m.id, s.id, s.price, s.role, at))
+                if not hinted and type(s.extra) is _Stamp:
+                    hints[fx.id, m.id] = m.selections
+                    hinted = True
 
 
 class BatchBuilder:
@@ -157,7 +171,7 @@ class BatchBuilder:
     def build(self, items: Iterable[Item], health: Health, coverage: Coverage | None = None) -> Batch:
         snapshot, prev = self._sent is None, self._sent or {}
         cur: dict[str, tuple[Any, float, Any, Fixture | None]] = {}
-        receipts = []
+        receipts, hints = [], {}
         fixtures: list[Fixture] = []
         confirmed: list[tuple[str, float]] = []
         market_confirmed: list[tuple[str, str, float]] = []
@@ -185,7 +199,7 @@ class BatchBuilder:
                 cur[it.id] = (it.token, fx.confirmed_at, it.markets, it.evidence)
                 continue
             if it.evidence is not old[3]:
-                _receipt_changes(old[3], it.evidence, receipts)
+                _receipt_changes(old[3], it.evidence, receipts, hints)
             at = old[1]
             if it.confirmed_at > at:
                 confirmed.append((it.id, it.confirmed_at))
@@ -210,6 +224,9 @@ class BatchBuilder:
         after = self.seq
         if fixtures or confirmed or removed or market_confirmed or receipts:
             self.seq += 1
-        return Batch(seq=self.seq, kind=DELTA, after=after, fixtures=tuple(fixtures), removed=removed,
-                     confirmed=tuple(confirmed), market_confirmed=tuple(market_confirmed),
-                     selection_confirmed=tuple(receipts), **base)
+        batch = Batch(seq=self.seq, kind=DELTA, after=after, fixtures=tuple(fixtures), removed=removed,
+                      confirmed=tuple(confirmed), market_confirmed=tuple(market_confirmed),
+                      selection_confirmed=tuple(receipts), **base)
+        if hints:
+            object.__setattr__(batch, "_local_selections", hints)
+        return batch

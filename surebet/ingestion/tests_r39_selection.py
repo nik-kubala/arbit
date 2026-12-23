@@ -1,9 +1,10 @@
 """Offline native receipt deltas: market age and exact selection age are independent."""
 import json
 import unittest
-from dataclasses import replace
+from dataclasses import asdict, replace
 
 from . import contract as c, vectors, wire, refresh
+from .adapter import restamp_identical
 from .tests import BatchBuilder, Clock, Item, OddsStore, OK, fix, market_times, winner3
 
 
@@ -30,6 +31,72 @@ class Receipts(unittest.TestCase):
         self.a = self.bb.build([item(fixture(1000., 1000., 1004.))], OK)
         self.b = self.bb.build([item(fixture(1000., 1002., 1004.))], OK)
         self.gw.apply(self.a)
+
+    def local_delta(self):
+        old = self.a.fixtures[0].markets[0]
+        fresh = restamp_identical(old, 1008., share=True)
+        self.bb.reset()
+        self.bb.build([item(self.a.fixtures[0])], OK)
+        delta = self.bb.build([item(replace(self.a.fixtures[0], markets=(
+            replace(old, selections=fresh, confirmed_at=1008.),)))], OK)
+        store = OddsStore(self.clock)
+        store.apply(replace(self.a, seq=delta.after))
+        return delta, fresh, store
+
+    def test_shared_local_receipts_are_not_wire_or_generation_state(self):
+        delta, fresh, store = self.local_delta()
+        plain = replace(delta)
+        self.assertFalse(hasattr(plain, '_local_selections'))
+        self.assertNotIn('_local_selections', asdict(delta))
+        self.assertEqual(asdict(delta), asdict(plain))
+        for encode in (c.iter_json, lambda b: c.iter_json(b, framed=True), lambda b: vectors.encode(b, {})):
+            self.assertEqual(b''.join(encode(delta)), b''.join(encode(plain)))
+        self.assertFalse(hasattr(c.from_json(c.to_json(delta)), '_local_selections'))
+        self.assertEqual(len(delta.selection_confirmed), 3)
+        self.assertEqual(store.apply(delta).status, 'applied')
+        fx, = store.changes(delta.bookmaker, delta.source).fixtures
+        self.assertIs(fx.markets[0].selections, fresh)
+        with self.assertRaises(TypeError):
+            fresh[0].extra['confirmed_at'] = 9999.
+        self.assertEqual(asdict(fresh[0])['extra'], {'confirmed_at': 1008.})
+        self.assertEqual(stamps(store), (1008.,) * 3)
+        self.assertEqual(store.apply(delta).status, 'duplicate')
+        self.assertFalse(hasattr(store.changes(delta.bookmaker, delta.source), '_local_selections'))
+
+    def test_wrong_local_hint_cannot_override_validated_receipts(self):
+        for change in (dict(price=9.), dict(role='away'), dict(id='sibling'), dict(name='other'),
+                       dict(status=c.CLOSED), dict(extra={'confirmed_at': 1008.}),
+                       dict(extra={'confirmed_at': 1008., 'state': 9})):
+            delta, fresh, store = self.local_delta()
+            bad = (replace(fresh[0], **change), *fresh[1:])
+            delta._local_selections['f', 'm'] = bad
+            store.apply(delta)
+            fx, = store.changes(delta.bookmaker, delta.source).fixtures
+            self.assertIsNot(fx.markets[0].selections, bad)
+            self.assertEqual(fx.markets[0].selections, fresh)
+            self.assertEqual(fx.markets[0].selections[0].extra, {'confirmed_at': 1008.})
+        for at in (998., 1007., 1011.):
+            delta, fresh, store = self.local_delta()
+            bad = restamp_identical(self.a.fixtures[0].markets[0], at, share=True)
+            delta._local_selections['f', 'm'] = bad
+            store.apply(delta)
+            self.assertEqual(stamps(store), (1008.,) * 3)
+        for i, bad in ((2, 'missing'), (3, 5.), (4, 'wrong-role'), (5, 999.), (5, 1011.)):
+            delta, fresh, store = self.local_delta()
+            row = delta.selection_confirmed[0]
+            modified = row[:i] + (bad,) + row[i+1:]
+            broken = replace(delta, selection_confirmed=(modified, *delta.selection_confirmed[1:]))
+            object.__setattr__(broken, '_local_selections', delta._local_selections)
+            store.apply(broken)
+            self.assertEqual(stamps(store), (1000., 1008., 1008.))
+        delta, fresh, store = self.local_delta()
+        # A compact delta that only covered one sibling must never import the others.
+        partial = replace(delta, selection_confirmed=delta.selection_confirmed[1:2])
+        object.__setattr__(partial, '_local_selections', delta._local_selections)
+        store.apply(partial)
+        self.assertEqual(stamps(store), (1000., 1008., 1004.))
+        self.assertEqual(store.apply(replace(delta, epoch='other')).status, 'gap')
+        self.assertEqual(stamps(store), (1000., 1008., 1004.))
 
     def test_partial_and_coalesced_relay(self):
         consumer = OddsStore(self.clock)

@@ -24,7 +24,7 @@ from dataclasses import dataclass, replace
 from ..identity import exact_name, participant_parts
 from .contract import (CLOCK_AHEAD_SEC, DELTA, OPEN, SNAPSHOT, Batch, Coverage, Fixture, Health, Market,
                        Selection, _finite, batch_problems, fixture_problems, market_confirmed_at,
-                       market_problems, selection_stamp)
+                       market_problems, selection_stamp, _Stamp)
 
 _INF = math.inf
 _NEG_INF = -math.inf
@@ -55,6 +55,30 @@ def _clone_fixture(fx: Fixture, *, confirmed_at=_SENTINEL, markets=_SENTINEL) ->
     if markets is not _SENTINEL:
         _OBJ_SET(out, "markets", markets)
     return out
+
+
+def _matches_receipts(current, candidate, wanted):
+    """A local tuple may only replace the exact result of applying this market's valid receipts."""
+    if type(candidate) is not tuple or len(candidate) != len(current):
+        return False
+    remaining = len(wanted)
+    for old, new in zip(current, candidate):
+        change = wanted.get(old.id)
+        if change is None:
+            if old is not new:
+                return False
+            continue
+        if (type(new) is not Selection or type(new.extra) is not _Stamp or not old.offered
+                or old != new or len(old.extra) != 1 or "confirmed_at" not in old.extra
+                or type(new.price) is not type(old.price) or change[0] != old.price
+                or change[1] != old.role or type(change[2]) is not type(new.extra.confirmed_at)
+                or change[2] != new.extra.confirmed_at):
+            return False
+        previous = selection_stamp(old)
+        if previous is None or change[2] <= previous:
+            return False
+        remaining -= 1
+    return not remaining
 
 
 def _confirmation_current(fx: Fixture, now: float) -> bool:
@@ -471,6 +495,7 @@ class OddsStore:
     def _selection_confirmed(self, src, batch, now):
         """Overlay native evidence only. No market/fixture clock, price, continuity or TTL change."""
         updates = {}
+        hints = getattr(batch, "_local_selections", None)
         for fid, mid, sid, price, role, at in batch.selection_confirmed:
             if at <= now and at <= batch.at:
                 updates.setdefault(fid, {}).setdefault(mid, {})[sid] = (price, role, at)
@@ -484,23 +509,28 @@ class OddsStore:
                 wanted = by_market.get(m.id)
                 if not wanted or m.status != OPEN:
                     continue
-                sels = None
+                candidate = hints.get((fid, m.id)) if hints else None
+                shared = candidate is not None and _matches_receipts(m.selections, candidate, wanted)
+                sels = candidate if shared else None
                 for j, s in enumerate(m.selections):
                     change = wanted.get(s.id)
-                    if not change or not s.offered or change[0] != s.price or change[1] != s.role:
+                    if not change:
                         continue
-                    stamp = selection_stamp(s)
-                    at = change[2]
-                    if stamp is None or at <= stamp:
-                        continue
-                    extra = dict(s.extra)
-                    if "cdp" in extra:
-                        extra["cdp"] = {**extra["cdp"], "confirmed_at": at}
-                    if "confirmed_at" in extra:
-                        extra["confirmed_at"] = at
-                    if sels is None:
-                        sels = list(m.selections)
-                    sels[j] = Selection(s.id, s.name, s.price, s.status, s.role, extra)
+                    if not shared:
+                        if not s.offered or change[0] != s.price or change[1] != s.role:
+                            continue
+                        stamp = selection_stamp(s)
+                        at = change[2]
+                        if stamp is None or at <= stamp:
+                            continue
+                        extra = dict(s.extra)
+                        if "cdp" in extra:
+                            extra["cdp"] = {**extra["cdp"], "confirmed_at": at}
+                        if "confirmed_at" in extra:
+                            extra["confirmed_at"] = at
+                        if sels is None:
+                            sels = list(m.selections)
+                        sels[j] = Selection(s.id, s.name, s.price, s.status, s.role, extra)
                     if markets is None:
                         markets = list(fx.markets)
                         rev = self._bump()

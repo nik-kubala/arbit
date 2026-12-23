@@ -286,8 +286,13 @@ class Coverage:
     gaps: tuple[str, ...] = ()      # známe medzery slovne (neprístupné športy, limity odberov…)
 
 
+class _LocalHints:
+    # Not a dataclass field: never serialized or carried into another batch by replace().
+    __slots__ = ("_local_selections",)
+
+
 @dataclass(frozen=True, slots=True)
-class Batch:
+class Batch(_LocalHints):
     bookmaker: str                  # identita stávkovky v scanneri (FortunaSK)
     source: str                     # zdroj v rámci stávkovky (prematch / live / browser)
     epoch: str                      # mení sa pri reštarte zdroja; delta platí len v epoche svojej snímky
@@ -329,6 +334,26 @@ def _finite(v) -> bool:
         return math.isfinite(v)
     except OverflowError:
         return False
+
+@dataclass(frozen=True, slots=True, eq=False)
+class _Stamp(Mapping):
+    """Immutable metadata for selections reconfirmed together on a local raw-cache hit."""
+    confirmed_at: float
+
+    def __iter__(self):
+        return iter(("confirmed_at",))
+
+    def __len__(self):
+        return 1
+
+    def __getitem__(self, key):
+        if key == "confirmed_at":
+            return self.confirmed_at
+        raise KeyError(key)
+
+    def get(self, key, default=None):
+        return self.confirmed_at if key == "confirmed_at" else default
+
 
 def selection_stamp(s: Selection) -> float | None:
     """Only explicit evidence; legacy captures have no request provenance."""
