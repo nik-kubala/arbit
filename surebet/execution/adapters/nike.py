@@ -43,6 +43,7 @@ from .base import (
     _norm_text,
     _pick_attributes,
 )
+from .submit_evidence import with_submit_evidence
 from .driver import (
     ActiveCdpElement,
     ActiveCdpPageDriver,
@@ -370,6 +371,8 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
     """Active browser execution adapter for NikeSK (300s / 5 min online storno)."""
 
     BOOKMAKER = "NikeSK"
+    _submit_label_shows_stake = True
+    submit_leg = with_submit_evidence(BaseBrowserExecutionAdapter.submit_leg)
 
     def _default_selector_map(self) -> ActiveSelectorMap:
         return NIKE_ACTIVE_SELECTORS

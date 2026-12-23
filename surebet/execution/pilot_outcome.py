@@ -46,6 +46,8 @@ _RULES: tuple[tuple[re.Pattern[str], str, str, str], ...] = tuple(
         (r"suspended|selection_locked", MARKET, "selection_suspended", "Stávkovka trh pozastavila"),
         (r"live_odds_shift|barrier_combined_live_odds|odds_dropped|odds_shift|odds_unverified_before_click|reprepare_drift",
          MARKET, "odds_dropped", "Kurz sa pohol a zisk zanikol"),
+        (r"submit_amount_mismatch|stake_amount_mismatch", TECHNICAL, "submit_amount_mismatch", "Suma na tlačidle nesedela s vkladom"),
+        (r"odds_policy", GUARD, "odds_policy_unproven", "Nastavenie zmeny kurzu na tikete nie je overené"),
         (r"stake_cap|capped", MARKET, "stake_capped", "Stávkovka znížila maximálny vklad"),
         (r"oo_frame_invalidated|frame_chain|frame_changed", TECHNICAL, "oo_frame_invalidated",
          "Rám s ponukou sa počas čítania vymenil"),

@@ -16,7 +16,7 @@ import time
 import unittest
 from unittest.mock import Mock, call, patch, sentinel
 
-from surebet.execution.adapters import driver
+from surebet.execution.adapters import FortunaSKAdapter, driver
 
 
 BROKER_PATH = Path(__file__).resolve().parents[2] / "deploy/phase-b/pilot-broker/phaseb-exec-broker"
@@ -27,6 +27,11 @@ loader.exec_module(broker)
 A = "20261217-200000_aaaaaaaa"
 B = "20261217-200001_bbbbbbbb"
 BOOK = "FortunaSK"
+
+
+def setUpModule() -> None:
+    # These cases are about the rest of the LIVE path; tests_r36_submit covers the odds-change stop.
+    unittest.enterModuleContext(patch.object(FortunaSKAdapter, "_odds_policy", lambda self: None))
 
 
 def _pool(launch):

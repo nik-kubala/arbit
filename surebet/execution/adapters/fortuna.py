@@ -60,6 +60,7 @@ from .base import (
     _ticket_visible,
     _unsafe_control_values,
 )
+from .submit_evidence import with_submit_evidence
 from .driver import (
     ActiveCdpElement, ActiveCdpPageDriver, BrowserDriverError, BrowserElement, PlaywrightElement,
     _CDP_HIT_TEST,
@@ -841,6 +842,7 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
     """Active browser execution adapter for FortunaSK (600s / 10 min online storno)."""
 
     BOOKMAKER = "FortunaSK"
+    _submit_label_shows_stake = True
     _payout_may_blur = True
     _requested_match_url: Optional[str] = None
     prepare_leg = _with_dismiss_context(BaseBrowserExecutionAdapter.prepare_leg, "PREPARE")
@@ -848,6 +850,17 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
     # The sticky-header retry in _prepare_click_target needs the context for removals too.
     clear_prepared_leg = _with_dismiss_context(BaseBrowserExecutionAdapter.clear_prepared_leg, "CLEANUP")
     clear_owned_leg = _with_dismiss_context(BaseBrowserExecutionAdapter.clear_owned_leg, "CLEANUP")
+
+    # No captured page proves what this choice looks like when lower odds are refused, and the visible
+    # text equals the element's own default label. Until the owner captures it, LIVE stops here.
+    submit_leg = with_submit_evidence(BaseBrowserExecutionAdapter.submit_leg)
+
+    def _odds_policy(self) -> str:
+        try:
+            labels = self._driver.query_all("#combine-betslip-odds-policy .fortuna-smart-dropdown__trigger-label")
+            return sanitize_text(" ".join(labels[0].inner_text().split()))[:80] if len(labels) == 1 else ""
+        except BrowserDriverError:
+            return ""
 
     def _storno_evidence(self, prepared):
         # Never infer current ticket eligibility from the operator's general time window.

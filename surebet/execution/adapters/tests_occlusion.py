@@ -17,7 +17,7 @@ import unittest
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
@@ -45,6 +45,11 @@ from surebet.execution.audit import AuditRecorder, read_attempt
 from surebet.execution.pilot_audit import PilotAuditStore
 
 MATCH_URL = "https://www.ifortuna.sk/stavkovanie/futbal/slovan-trnav"
+
+
+def setUpModule() -> None:
+    # These cases are about the rest of the LIVE path; tests_r36_submit covers the odds-change stop.
+    unittest.enterModuleContext(patch.object(FortunaSKAdapter, "_odds_policy", lambda self: None))
 
 
 def _occluded_error(*, reason: str = "occluded") -> ElementClickInterceptedError:
@@ -593,6 +598,7 @@ class TestProofLifetime(unittest.TestCase):
                 drv, _ = _build_fortuna_match_driver()
                 adapter = FortunaSKAdapter(drv)
                 adapter._locate_submit_button = lambda: ("button", button, None)
+                adapter._submit_label_shows_stake = False  # The shared button is a bare "Target".
                 button, refs = target()
                 prep = _prepare(adapter)
                 self.assertTrue(prep.ready, prep.reason)

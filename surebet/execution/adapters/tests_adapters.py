@@ -41,6 +41,7 @@ from collections.abc import Callable, Mapping
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Optional
+from unittest.mock import patch
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
@@ -92,6 +93,11 @@ from surebet.execution.adapters import (
 from surebet.execution.adapters.driver import ElementClickInterceptedError
 from surebet.execution.audit import AuditRecorder, read_attempt
 from surebet.execution.readers.models import AccessGateKind
+
+
+def setUpModule() -> None:
+    # These cases are about the rest of the LIVE path; tests_r36_submit covers the odds-change stop.
+    unittest.enterModuleContext(patch.object(FortunaSKAdapter, "_odds_policy", lambda self: None))
 
 
 def _make_solid_png(width: int = 80, height: int = 60, rgb: tuple[int, int, int] = (240, 240, 240)) -> bytes:
@@ -299,6 +305,7 @@ def _build_fortuna_match_driver(
     )
 
     def _on_fill(_el: FakeElement, val: str) -> None:
+        submit_btn.text = f"STAVIŤ {val} €"
         if state["payout_override"] is not None:
             payout_el.text = state["payout_override"]
             return
@@ -474,6 +481,7 @@ def _build_nike_match_driver(
 
     def _on_fill(_el: FakeElement, val: str) -> None:
         eur = Decimal(val)
+        submit_btn.text = f"Staviť {val} €"
         win = (eur * Decimal(leg_odds_el.text)).quantize(Decimal("0.01"))
         payout_el.text = f"{win:.2f} €".replace(".", ",")
 
@@ -2668,6 +2676,7 @@ class TestR213LiveDomSelectors(unittest.TestCase):
 
         def _on_fill(_el: FakeElement, val: str) -> None:
             win = (Decimal(val) * Decimal("2.14")).quantize(Decimal("0.01"))
+            submit_btn.text = f"Staviť {val} €"
             payout_el.text = f"{win:.2f} €".replace(".", ",")
 
         stake_el.on_fill = _on_fill

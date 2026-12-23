@@ -25,7 +25,7 @@ import socket
 import stat
 import struct
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from copy import copy
 from dataclasses import dataclass, field
@@ -1302,6 +1302,9 @@ class ActiveCdpClient:
     expiry_alerts_to_close: int = 0
     _broken_method: str = ""
     _broken_elapsed_ms: int = 0
+    # Sees every event as it arrives; the event list itself stays with its readers.
+    observer: Optional[Callable[[Mapping[str, Any]], None]] = None
+    _unawaited: Optional[dict[int, Optional[dict[str, Any]]]] = None
 
     def __init__(self, ws_url: str, *, timeout: float = 15.0) -> None:
         self._ws = _LoopbackWebSocket(ws_url, timeout=timeout)
@@ -1375,16 +1378,49 @@ class ActiveCdpClient:
                 ) from exc
             msg = json.loads(raw)
             if "id" not in msg:
-                self._events.append(msg)
+                self._on_event(msg)
                 self._close_expiry_alert(msg)
                 continue
             if msg.get("id") != req_id:
+                self._keep_unawaited(msg)
                 continue
             if "error" in msg:
                 err = msg["error"]
                 raise BrowserDriverError(f"CDP {method} error: {err.get('message', err)}")
             result = msg.get("result")
             return result if isinstance(result, dict) else {}
+
+    def _on_event(self, msg: dict[str, Any]) -> None:
+        self._events.append(msg)
+        if self.observer is not None:
+            with suppress(Exception):
+                self.observer(msg)
+
+    def post_unawaited(self, method: str, params: Mapping[str, Any], *, session_id: Optional[str] = None) -> int:
+        """Send a read-only command nobody waits for: a missing reply can never break the transport."""
+        if method != "Network.getResponseBody":
+            raise ValueError(f"post_unawaited does not allow {method!r}")
+        if self._broken:
+            raise self._prior_timeout_error()
+        req_id = self._next_id
+        self._next_id += 1
+        payload: dict[str, Any] = {"id": req_id, "method": method, "params": dict(params)}
+        if session_id:
+            payload["sessionId"] = session_id
+        self._ws.send_text(json.dumps(payload))
+        self._unawaited = {**(self._unawaited or {}), req_id: None}
+        return req_id
+
+    def _keep_unawaited(self, msg: Mapping[str, Any]) -> None:
+        if self._unawaited and msg.get("id") in self._unawaited:
+            self._unawaited[msg["id"]] = msg.get("result") if isinstance(msg.get("result"), dict) else {}
+
+    def unawaited_reply(self, req_id: int) -> Optional[dict[str, Any]]:
+        """``None`` while nothing came back, ``{}`` after an error."""
+        return (self._unawaited or {}).get(req_id)
+
+    def stop_observing(self) -> None:
+        self.observer = self._unawaited = None
 
     def _close_expiry_alert(self, event: Mapping[str, Any]) -> None:
         """Close a plain session-expiry alert. Any other dialog keeps blocking and fails closed."""
@@ -1442,9 +1478,10 @@ class ActiveCdpClient:
                 ) from exc
             msg = json.loads(raw)
             if "id" not in msg:
-                self._events.append(msg)
+                self._on_event(msg)
                 continue
             if msg.get("id") != req_id:
+                self._keep_unawaited(msg)
                 continue
             if "error" in msg:
                 err = msg["error"]
@@ -1466,7 +1503,9 @@ class ActiveCdpClient:
                 break
             msg = json.loads(raw)
             if "id" not in msg:
-                self._events.append(msg)
+                self._on_event(msg)
+            else:
+                self._keep_unawaited(msg)
         out = list(self._events)
         self._events.clear()
         return out

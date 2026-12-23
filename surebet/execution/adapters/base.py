@@ -1251,6 +1251,9 @@ class TicketQueryResult:
 # ---------------------------------------------------------------------------
 
 
+_SUBMIT_AMOUNT_RE = re.compile(r"stavi[tť] ([\d.,\s]+(?:€|eur))", re.IGNORECASE)
+
+
 def _norm_text(value: Optional[str]) -> str:
     if not isinstance(value, str):
         return ""
@@ -2173,6 +2176,8 @@ class BaseBrowserExecutionAdapter:
 
     BOOKMAKER: str = ""
     _payout_may_blur = False
+    _safe_odds_policies: frozenset[str] = frozenset()
+    _submit_label_shows_stake = False  # True: the button reads "Staviť 5,00 €" and that amount must be our stake.
     # Set by the exec-broker for DRY-RUN only: durable ownership of the leg a click leaves behind.
     _pick_journal: Any = None
 
@@ -3642,6 +3647,25 @@ class BaseBrowserExecutionAdapter:
                 and self._still_valid(identity, odds, observed_odds=odds)
                 and (not self._payout_may_blur or self.check_session_health(record_audit=False).healthy))
 
+    def _submit_label_matches(self, label: str, stake_cents: int) -> bool:
+        if not self._submit_label_shows_stake:
+            return True
+        amount = _SUBMIT_AMOUNT_RE.fullmatch(_norm_text(label))
+        return amount is not None and parse_eur_cents(amount[1]) == stake_cents
+
+    def _submit_amount_shown(self, button: BrowserElement, stake_cents: int) -> bool:
+        """The button repaints shortly after the stake is filled. Checked on both legs before the first submit."""
+        for attempt in range(6):
+            if self._submit_label_matches(button.inner_text(), stake_cents):
+                return True
+            if attempt < 5:
+                self._driver.wait_ms(50)
+        return False
+
+    def _odds_policy(self) -> Optional[str]:
+        """The slip's odds-change choice; ``""`` is unreadable, ``None`` a book where we found no such choice."""
+        return None
+
     @staticmethod
     def _prepared_identity(prepared):
         identity = prepared._leg_identity
@@ -4770,6 +4794,17 @@ class BaseBrowserExecutionAdapter:
                 audit_seq=fill_seq,
                 leg_identity=identity,
             )
+        if not self._submit_amount_shown(sub_btn, stake_cents):
+            return _fail(
+                AdapterPrepareStatus.SUBMIT_UNAVAILABLE,
+                "submit_amount_mismatch",
+                anomaly=AnomalyCode.DOM_SELECTOR_MISSING,
+                observed_odds=fresh_odds,
+                payout_cents=payout_cents,
+                health=post_pick_health,
+                audit_seq=fill_seq,
+                leg_identity=identity,
+            )
         sub_xy, sub_xy_err = self._prepare_click_target(sub_btn)
         if sub_xy_err is not None or sub_xy is None:
             seq = self._record_audit(
@@ -5417,6 +5452,17 @@ class BaseBrowserExecutionAdapter:
                 audit_seq=fill_seq,
                 reported_stake_eur=dom_stake_eur,
             )
+        if not self._submit_amount_shown(sub_btn, stake_cents):
+            return _fail(
+                AdapterPrepareStatus.SUBMIT_UNAVAILABLE,
+                "recheck_submit_amount_mismatch",
+                anomaly=AnomalyCode.DOM_SELECTOR_MISSING,
+                observed_odds=observed_odds,
+                payout_cents=payout_cents,
+                health=health,
+                audit_seq=fill_seq,
+                reported_stake_eur=dom_stake_eur,
+            )
         sub_xy, sub_xy_err = self._prepare_click_target(sub_btn)
         if sub_xy_err is not None or sub_xy is None:
             seq = self._record_audit(
@@ -5956,6 +6002,36 @@ class BaseBrowserExecutionAdapter:
                 reason="pre_submit_betslip_changed", session_health=health, audit_step_seq=seq,
             )
 
+        # The amount the bookmaker itself is about to take, read again after the last slip check.
+        submit_label = _norm_text(sub_btn.inner_text())
+        if not self._submit_label_matches(submit_label, prepared_leg.stake_cents):
+            seq = self._record_audit(
+                audit=eff_audit, leg=leg, state="PRE_SUBMIT", action="pre_submit_check",
+                selector=sub_sel, element_text=submit_label, stake_eur=prepared_leg.stake_eur,
+                outcome="submit_amount_mismatch", error="submit_button_amount_is_not_the_stake",
+                error_code=AnomalyCode.DOM_SELECTOR_MISSING.value, after_screenshot=self._safe_screenshot(),
+            )
+            return SubmitLegResult(
+                status=AdapterSubmitStatus.ABORTED, bookmaker=self._bookmaker, dry_run=dry_run,
+                observed_at=self._now(now_ts), observed_odds=live_odds, submit_selector=sub_sel,
+                anomaly_code=AnomalyCode.DOM_SELECTOR_MISSING, reason="pre_submit_stake_amount_mismatch",
+                session_health=health, audit_step_seq=seq,
+            )
+
+        odds_policy = self._odds_policy()
+        if not dry_run and odds_policy is not None and odds_policy not in self._safe_odds_policies:
+            seq = self._record_audit(
+                audit=eff_audit, leg=leg, state="PRE_SUBMIT", action="pre_submit_check",
+                stake_eur=prepared_leg.stake_eur, outcome="odds_policy_unproven", error="odds_policy_not_proved_safe",
+                error_code=AnomalyCode.DOM_SELECTOR_MISSING.value, meta={"odds_policy": odds_policy},
+            )
+            return SubmitLegResult(
+                status=AdapterSubmitStatus.ABORTED, bookmaker=self._bookmaker, dry_run=False,
+                observed_at=self._now(now_ts), observed_odds=live_odds, submit_selector=sub_sel,
+                anomaly_code=AnomalyCode.DOM_SELECTOR_MISSING, reason="pre_submit_odds_policy_unproven",
+                session_health=health, audit_step_seq=seq,
+            )
+
         # Final pre-submit / DRY_RUN_HALT revalidation: overlay may have appeared
         # after the earlier _prepare_click_target (e.g. /kurzy promo). Non-clicking only.
         _halt_hit_err = self._assert_hit_target_safe(sub_btn)
@@ -6009,7 +6085,7 @@ class BaseBrowserExecutionAdapter:
                 before_screenshot=pre_submit_png,
                 dom_snapshot=betslip_dom,
                 mark_click=True,
-                meta={"dry_run": True, "zero_submit_click": True},
+                meta={"dry_run": True, "zero_submit_click": True, "odds_policy": odds_policy},
             )
             return SubmitLegResult(
                 status=AdapterSubmitStatus.DRY_RUN_HALT,
@@ -6396,6 +6472,7 @@ class BaseBrowserExecutionAdapter:
                 dom_snapshot=rec_dom,
                 meta={
                     "accepted_stake_cents": acc_stake_cents,
+                    "accepted_odds_below_shown": acc_odds < live_odds,
                     "storno_window_seconds": self.storno_window_seconds,
                 },
             )

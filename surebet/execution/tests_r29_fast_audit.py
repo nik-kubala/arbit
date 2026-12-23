@@ -9,6 +9,7 @@ import unittest
 import zlib
 from decimal import Decimal
 from pathlib import Path
+from unittest.mock import patch
 
 from surebet.execution import pilot_audit as pa
 from surebet.execution.adapters.base import (
@@ -23,6 +24,11 @@ from surebet.execution.adapters.fortuna import FortunaSKAdapter
 from surebet.execution.adapters.tests_adapters import FakeElement, _build_fortuna_match_driver
 from surebet.execution.audit import AuditRecorder, TRUNCATED_MARKER, read_attempt
 from surebet.execution.pilot_audit import MAX_DOM_SNAPSHOT_BYTES, PNG_MAGIC, PilotAuditStore
+
+
+def setUpModule() -> None:
+    # These cases are about the rest of the LIVE path; tests_r36_submit covers the odds-change stop.
+    unittest.enterModuleContext(patch.object(FortunaSKAdapter, "_odds_policy", lambda self: None))
 
 
 def _make_rgb_png(width: int = 32, height: int = 32, rgb: tuple[int, int, int] = (20, 60, 180)) -> bytes:

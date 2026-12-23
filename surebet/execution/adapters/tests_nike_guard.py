@@ -18,7 +18,7 @@ SLIP = '''<div data-atid="te-slip"><div class="te-empty">Váš tiket je prázdny
 <div hidden id="selected"><div data-atid="ts-pick-view" id="te-pick-simple-555-777">
 <div>Slovan vs Trnava</div><div>Trnava</div><span data-atid="ts-pick-odd">1.95</span></div>
 <input type="text" data-atid="te-simple-stake-input"
- oninput="document.querySelector('output').textContent=(this.value * 1.95).toFixed(2)+' €'">
+ oninput="document.querySelector('output').textContent=(this.value * 1.95).toFixed(2)+' €';document.querySelector('[data-atid=te-submit]').textContent='Staviť '+Number(this.value).toFixed(2)+' €'">
 <output data-atid="te-submit-win"></output><button type="button" data-atid="te-submit">Staviť</button>
 </div></div>'''
 COVER = '<div class="cover"><button>Pokračovať</button></div>'
