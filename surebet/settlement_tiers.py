@@ -18,29 +18,25 @@ from .ingestion.contract import Semantics, interval_role
 from .ingestion.semantics import SPORTS, engine_market
 from .markets import combo_outcomes, combo_parts, parse, role_interval
 from .settlement import INCOMPATIBLE, UNVERIFIED, VERIFIED
+from .settlement_profiles import POSTPONEMENT, postponement_status
 
 
 @dataclass(frozen=True, slots=True)
 class TierRule:
-    """Doložené pravidlo riadneho dohrania pre (šport, stávkovka, type_id, základ trhu)."""
+    """Dôkaz natívnej identity; pre predĺženie navyše vyžadujeme výnimku v HP."""
     title: str       # presná natívna šablóna `market_name` ({h}, {a}, {x}, {x:+})
     citation: str    # presný článok oficiálneho herného plánu + cesta v repozitári + fixture
 
 
-# Rodina a preukázaná hranica pre odklad bežného časovo ohraničeného zápasu.
-# Fortuna §14.1 (D+1); TIPOS čl. 14/9 (D+2); Niké §14.1 (24h); PERIX čl. 7.1 (12h);
-# Tipsport §14.1 (12h); Stake 48h (len soccer/volleyball); SYNOTtip §13.1 f vs §14.1
-# nejednoznačné (None). Zhoda jednej hranice nestačí -> postponement NIKDY nie je
-# samovoľne „verified“ bez doloženého prerušenia/zmeny dejiska.
-_BOOKS: dict[str, tuple[str, str | None]] = {
-    'FortunaSK': ('Fortuna', 'D+1'),
-    'Tipos': ('Tipos', 'D+2'),
-    'NikeSK': ('Nike', '24h'),
-    'MonacoBetSK': ('PERIX', '12h'),
-    'TipsportSK': ('Tipsport', '12h'),
-    'Synottip': ('Synottip', None),
-    'Stake': ('Stake', '48h'),
+# Druhú položku používa aj prioritizácia; nie je to dôkaz zhody celého profilu.
+_BOOKS = {
+    book: (family, POSTPONEMENT[family].window)
+    for book, family in (
+        ('FortunaSK', 'Fortuna'), ('Tipos', 'Tipos'), ('NikeSK', 'Nike'),
+        ('MonacoBetSK', 'PERIX'), ('TipsportSK', 'Tipsport'), ('Synottip', 'Synottip'),
+    )
 }
+_BOOKS['Stake'] = ('Stake', '48h')
 
 # Citácie oficiálnych herných plánov v repozitári (bez externého hádania):
 _C_FORT_RT = (
@@ -52,7 +48,7 @@ _C_FORT_HC = (
     "[surebet/settlement_rules.py:39-43; surebet/bookmakers/fortuna/mapping.py:85-91]"
 )
 _C_FORT_OT = (
-    "HP FORTUNA SK (ÚRHH 000884/2025) §15.2 výslovná OT ponuka "
+    "HP FORTUNA SK §15.2 RT; §14.11, §14.14 a §15.3 nedokladajú výnimku OT [docs/settlement/fortuna.md] "
     "[surebet/bookmakers/fortuna/mapping.py:401-416; surebet/settlement_tiers.py R12]"
 )
 _C_NIKE_RT = (
@@ -64,11 +60,11 @@ _C_NIKE_HC = (
     "[surebet/bookmakers/nike/mapping.py:71,98,129,196; fixtures/prematch*.json.gz]"
 )
 _C_NIKE_OT = (
-    "HP Niké (ÚRHH 000836/2026) §15.1 výslovná OT ponuka "
+    "HP Niké (ÚRHH 000836/2026) §14 bod 6 s. 34 výslovná OT ponuka "
     "[surebet/bookmakers/nike/mapping.py:173-176; fixtures/prematch-extra.json.gz]"
 )
 _C_NIKE_OT_HC = (
-    "HP Niké (ÚRHH 000836/2026) §14.3, §15.1 výslovná OT ponuka "
+    "HP Niké (ÚRHH 000836/2026) §14 body 3 a 6 s. 34 výslovná OT ponuka "
     "[surebet/bookmakers/nike/mapping.py:98,175; surebet/bookmakers/nike/fixtures/prematch-extra.json.gz]"
 )
 _C_NIKE_DNB = (
@@ -93,7 +89,7 @@ _C_TIPOS_INT = (
     "[surebet/bookmakers/tipos/mapping.py:63-72,361-371; fixtures/events_*.json.gz]"
 )
 _C_TIPOS_OT = (
-    "HP TIPOS (ÚRHH 000350/2026) čl. 11/14 výslovná OT ponuka "
+    "HP TIPOS (ÚRHH 000350/2026 + dod. 000632/2026) čl. 11/6, 14/2a, 14/7 výslovná OT ponuka [docs/settlement/tipos.md] "
     "[surebet/bookmakers/tipos/mapping.py:52,270-275; fixtures/events_5.json.gz]"
 )
 _C_TIPOS_SET = (
@@ -113,7 +109,7 @@ _C_SYNOT_2W = (
     "[surebet/bookmakers/synottip/mapping.py:48,154,157; fixtures/probe_ext_3993929.json.gz]"
 )
 _C_PERIX_RT = (
-    "HP PERIX (ÚRHH 2026 + dod. č. 2) čl. 2.1.8 ods. 2, čl. 7 bod 3, čl. 7.1 (xii) "
+    "HP PERIX (000249/2026 + dod. 1, 2) čl. 2.1.10 (pôv. 2.1.8), čl. 7 bod 3, čl. 7.1 (xii) [docs/settlement/monacobet.md] "
     "[surebet/bookmakers/monacobet/INTEGRATION.md:51-56; mapping.py:12-113; fixtures/{detail,indoor,overview,labels}.json]"
 )
 _C_PERIX_HC = (
@@ -121,20 +117,20 @@ _C_PERIX_HC = (
     "[surebet/bookmakers/monacobet/INTEGRATION.md:54; mapping.py:12-13,58-59; fixtures/{detail,labels}.json]"
 )
 _C_PERIX_OT = (
-    "HP PERIX (ÚRHH 2026 + dod. č. 2) čl. 7 bod 3 výslovná OT ponuka "
+    "HP PERIX čl. 7 bod 3 RT, bez výnimky OT pre súčty bodov [docs/settlement/monacobet.md] "
     "[surebet/bookmakers/monacobet/INTEGRATION.md:56; mapping.py:61,83-94; fixtures/{indoor,labels}.json]"
 )
 _C_PERIX_OT_HC = (
-    "HP PERIX (ÚRHH 2026 + dod. č. 2) čl. 7 bod 3 výslovná OT ponuka, čl. 7.1 (xii), (xv) "
+    "HP PERIX čl. 7 bod 3 RT, čl. 7.1 (xii), (xv) bez výnimky OT pre handicap [docs/settlement/monacobet.md] "
     "[surebet/bookmakers/monacobet/INTEGRATION.md:54,56; surebet/bookmakers/monacobet/mapping.py:14-15,63]"
 )
 _C_PERIX_VB_SET = (
-    "HP PERIX (ÚRHH 2026 + dod. č. 2) čl. 2.1.8, čl. 7 (1.-3. set bez zlatého setu) "
+    "HP PERIX (000249/2026 + dod. 1, 2) čl. 2.1.10 (pôv. 2.1.8), čl. 7 (1.-3. set bez zlatého setu) "
     "[surebet/bookmakers/monacobet/INTEGRATION.md:57; "
     "surebet/bookmakers/monacobet/fixtures/indoor.json; surebet/bookmakers/monacobet/fixtures/labels.json]"
 )
 _C_PERIX_TT = (
-    "HP PERIX (ÚRHH 2026 + dod. č. 2) čl. 2.1.8, čl. 7 (stolný tenis bez pevného času) "
+    "HP PERIX (000249/2026 + dod. 1, 2) čl. 2.1.10 (pôv. 2.1.8), čl. 7 (stolný tenis bez pevného času) "
     "[surebet/bookmakers/monacobet/INTEGRATION.md:57; mapping.py:120-125; fixtures/{overview,labels}.json]"
 )
 _C_TIPS_RT = (
@@ -1396,6 +1392,22 @@ def _cross_specs(sport: str, market: str) -> tuple[str, list[tuple[str, str]] | 
     return '', None, False
 
 
+# Výnimka z RT: Niké §14 bod 6 a TIPOS čl. 14/7, len pri výslovnom označení v ponuke.
+_OT_POINTS = {
+    'NikeSK': frozenset({'3124', '3125', '3126', '3127'}),
+    'Tipos': frozenset({'183', '184', '185'}),
+}
+
+
+def _completed_result(sport, legs, proofs) -> str:
+    # Až po kontrole konfliktov: aj názov bez opory v HP môže preukázať rozdiel čiar.
+    if sport == 'basketball':
+        for leg, (_, sem) in zip(legs, proofs):
+            if sem.scope == 'overtime' and leg['type_id'] not in _OT_POINTS.get(leg['bookmaker'], ()):
+                return UNVERIFIED
+    return VERIFIED
+
+
 def _completed_cross(sport: str, market: str, legs, *, all_known: bool) -> str:
     kind, specs, axis_ok = _cross_specs(sport, market)
     proofs = [_proof(sport, leg) for leg in legs]
@@ -1425,7 +1437,7 @@ def _completed_cross(sport: str, market: str, legs, *, all_known: bool) -> str:
                 return UNVERIFIED
     if len(legs) != len(specs) or {(p[0], leg['outcome']) for leg, p in zip(legs, proofs)} != set(specs):
         return UNVERIFIED
-    return VERIFIED
+    return _completed_result(sport, legs, proofs)
 
 
 def _completed(sport: str, market: str, legs, *, all_known: bool) -> str:
@@ -1462,7 +1474,7 @@ def _completed(sport: str, market: str, legs, *, all_known: bool) -> str:
             roles = ('yes', 'no')
     if key != market or len(legs) != len(roles) or {leg['outcome'] for leg in legs} != set(roles):
         return UNVERIFIED
-    return VERIFIED
+    return _completed_result(sport, legs, proofs)
 
 
 def settlement_tiers(sport: str, market: str, legs) -> dict[str, str]:
@@ -1486,7 +1498,7 @@ def settlement_tiers(sport: str, market: str, legs) -> dict[str, str]:
         return result
     if sport not in _RULES:
         return result
-    windows = set()
+    families = set()
     books = set()
     all_known = True
     for leg in legs:
@@ -1496,18 +1508,18 @@ def settlement_tiers(sport: str, market: str, legs) -> dict[str, str]:
             all_known = False
             continue
         books.add(leg['bookmaker'])
-        ok, window = _leg_book_ok(sport, leg)
+        ok, _ = _leg_book_ok(sport, leg)
         if not ok:
             all_known = False
             continue
-        if window:
-            windows.add(window)
+        families.add(leg['family'])
     if len(books) < 2:
         return result
-    if sport not in ('tabletennis', 'tennis') and len(windows) > 1:
-        result['postponement'] = 'different'
     if is_cross:
         result['completed'] = _completed_cross(sport, market, legs, all_known=all_known)
     else:
         result['completed'] = _completed(sport, market, legs, all_known=all_known)
+    status = postponement_status(sport, market, families)
+    if status == 'different' or (all_known and result['completed'] == VERIFIED):
+        result['postponement'] = status
     return result

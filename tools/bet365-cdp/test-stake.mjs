@@ -1080,6 +1080,29 @@ const richFixture = (i, markets, opts = {}) => {
   assert.equal(c.blocked(), true);
 }
 
+// Posledné voľné sloty pred termínom: EDF, nie najväčšia stránka. Bez posunu meraného cieľa.
+{
+  const a = 'soccer|cat/early', b = 'soccer|cat/late';
+  const w = world((q, v) => fxPage([richFixture(v.tournament === 'early' ? 1 : 2, 1)]),
+    {stake_disc_sec: 1e9, freshness_mode: 'unified_300s'});
+  const c = new StakeCollector(w.d);
+  seed(c, w, [b, a]);
+  await c.pass(a);
+  await c.pass(b);
+  c.workload();
+  for (const [key, lead] of [[a, 1], [b, 2]]) {
+    const t = c.tours.get(key);
+    t.passAt = w.t - t.evalCache.goal + lead;
+  }
+  assert.equal(c.workload().overdue, 0);
+  assert.equal(c.pickJob(w.t, false), null);
+  assert.equal(c.pickJob(w.t)?.key, a);
+  c.busy.add('pass:' + a);
+  assert.equal(c.pickJob(w.t)?.key, b);
+  w.t += 2;
+  assert.equal(c.workload().overdue, 2);
+}
+
 // Pri voľnej kapacite opätovne potvrď celú výnosnú stránku, ale nikdy nie na úkor splatného pozadia.
 {
   const hi = 'soccer|cat/rich', lo = 'soccer|cat/sparse';
@@ -1786,6 +1809,22 @@ const richFixture = (i, markets, opts = {}) => {
   w.t += 25;
   assert.deepEqual(c.pickJob(w.t), {kind: 'detail', id: '1000001', key: 'soccer|cat/multi', lane: 'fast'},
     'high_overlap >6h po 60 s fast detail spustí');
+
+  const key = 'soccer|cat/multi';
+  seed(c, w, [key]);
+  c.tourFx.set(key, new Set(['1000001']));
+  Object.assign(c.tours.get(key), {passAt: w.t - 62, pagesDone: 1, pageYield: 2});
+  assert.equal(c.pickJob(w.t)?.kind, 'detail');
+  c.busy.add('detail:1000001');
+  assert.equal(c.pickJob(w.t), null, 'druhý worker nesmie súčasne spustiť spare pass');
+  c.busy.clear();
+  c.tours.get(key).evalCache = null;
+  c.fxIndex.get('1000001').start = w.t + 0.1;
+  c.workload();
+  w.t += 0.2;
+  assert.equal(c.pickJob(w.t), null, 'cache horizontu nesmie držať začatú ponuku');
+  c.tours.delete(key);
+  c.fxIndex.get('1000001').start = w.t + 43200;
 
   // 53c) Kriticky meškajúci turnaj (bestCritical) má prednosť pred ne-arb high_overlap fast detailom.
   w.t += 2;

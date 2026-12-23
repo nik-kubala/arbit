@@ -726,13 +726,15 @@ export class TipsportCollector {
     if (m) { m.detailBackoffUntil = 0; m.absent = false; }
     op.rows += scan.tables;
     op.cells += scan.cells.length;
-    op.open_cells += scan.cells.filter(c => c.open).length;
+    let detailCells = 0;
+    for (const c of scan.cells) if (c.open) detailCells++;
+    op.open_cells += detailCells;
     const makeItem = () => this.item(TIPSPORT_ORIGIN + detailPath(id).split('?')[0], 'detail',
       {op: 'v3/matches', match_id: id}, null, r.data, r.startedAt, r.capturedAt);
     const vs = this.scanVerify(scan, 'detail', r.startedAt);
     const settled = await this.settleVerify(vs, makeItem);
     if (!settled) this.enqueueUpload(makeItem());
-    ingestDetail(scan, r.capturedAt, this.matches);
+    ingestDetail(scan, r.capturedAt, this.matches, detailCells);
     return r;
   }
 

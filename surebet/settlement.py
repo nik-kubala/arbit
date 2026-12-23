@@ -18,6 +18,7 @@ import itertools
 import logging
 
 from .markets import combo_parts, leg_key, parse
+from .settlement_profiles import POSTPONEMENT, TEAM_SPORTS
 
 log = logging.getLogger("surebet.settlement")
 
@@ -32,6 +33,8 @@ RISKS = {
     "player_not_starting": "hráč nezačne hrať – stávka sa vracia len u niektorých",
     "min_duration": "minimálne odohraná doba (napr. 1 set) – inak stávka void",
     "palpable_error": "zjavný preklep kurzu – stávkovka ho anuluje",
+    "result_correction": "oprava výsledku: PERIX 7/2 uvádza 24 h od zverejnenia, Tipsport §15.1 bez rovnakej lehoty",
+    **{f"postponement_{book}": rule.citation for book, rule in POSTPONEMENT.items()},
 }
 
 # Dvojcestné trhy jednotlivých športov, kde rozhoduje odstúpenie súpera (tenis a pod.)
@@ -133,6 +136,14 @@ def settlement_status(market: str, sport: str, bookmakers) -> tuple[str, list[st
         ):
             status = INCOMPATIBLE
     risks = risk_lines(market, sport) if status != VERIFIED else []
+    if status != VERIFIED and sport in TEAM_SPORTS:
+        known = [book for book in fams if book in POSTPONEMENT]
+        if len(known) >= 2:
+            if "postponement" in risks:
+                risks.remove("postponement")
+            risks.extend(f"postponement_{book}" for book in known)
+            if "PERIX" in known and "Tipsport" in known:
+                risks.append("result_correction")
     return status, risks
 
 

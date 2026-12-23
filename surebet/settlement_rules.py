@@ -190,4 +190,5 @@ def worst_profit(sb, fams, keys, assume: bool) -> float | None:
 def text(code: str) -> str | None:
     if code in ASSUMPTIONS:
         return ASSUMPTIONS[code][1]
-    return INCOMPATIBLE_TEXT.get(code)
+    from .settlement import RISKS
+    return INCOMPATIBLE_TEXT.get(code) or RISKS.get(code)

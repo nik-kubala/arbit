@@ -1464,6 +1464,8 @@ class PrematchEngine:
                 st = self._fixtures.get(fid)
                 if st is not None and self._market_schedulable(st.fixture, now) and not self._inflight_fx[fid]:
                     tasks.append(task)
+                    self._inflight_fx[fid] += 1  # rezervuj ešte pred výberom detailov aj dopĺňaním dávok
+            urgent_count = len(tasks)
             structure, refreshed = self._structure_tasks(now, slots - len(tasks),
                                                          int(self._structure_budget(now)))
             tasks += structure
@@ -1483,13 +1485,14 @@ class PrematchEngine:
                 if len(tasks) < slots and self._rank_pos < len(self._rank):
                     tasks += self._market_tasks(now, slots - len(tasks), spare=True)
             self._structure_tokens = max(0.0, self._structure_tokens - refreshed)
-            for task in tasks:
+            for index, task in enumerate(tasks):
                 if task.kind in STRUCTURE:
                     self._inflight_structure.add((task.kind, task.key))
                 else:
                     side = set()
                     for fid in task.fixtures:
-                        self._inflight_fx[fid] += 1
+                        if index >= urgent_count:
+                            self._inflight_fx[fid] += 1
                         st = self._fixtures.get(fid)
                         if st is not None:
                             st.last_attempt_at = now
@@ -1738,6 +1741,10 @@ class PrematchEngine:
             entry = self._fast_overlap(st, now)
             if entry and entry.active_arb_candidate and now >= at + 5:
                 return (3, 0, at + 5, start)
+            # Voľný slot po katalógu: najprv dokonči blízky termín, až potom bežné bonusy.
+            deadline = at + interval
+            if deadline - now <= min(5.0, interval / 10):
+                return (3, 1, deadline, start)
             # Častejšie celé detaily by znovu prenášali aj stovky nezmenených vedľajších trhov.
             ready = at + (55.0 if entry else max(60.0, interval / 2))
             if now >= ready:

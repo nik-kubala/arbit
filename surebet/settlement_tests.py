@@ -62,12 +62,10 @@ def test_profiles_cite_evidence() -> None:
 
 
 def test_derived_table_deterministic() -> None:
-    # znovu odvodená tabuľka musí byť identická s EVIDENCE; všetky dnesné statusy UNVERIFIED
+    # Opätovné odvodenie aj pri nenulovom počte konfliktov.
     fresh = dict(settlement_profiles.compatibility_table())
     assert fresh == dict(settlement_profiles.compatibility_table()), "tabuľka nie je deterministická"
-    # fáza 1/2: kým nič nie je schválené (APPROVALS prázdne), nič nie je verified
-    assert not settlement_profiles.APPROVALS, "APPROVALS majú ostať prázdne, kým revízor neschváli"
-    assert set(fresh.values()) <= {settlement.UNVERIFIED}, "bez schválení nesmie byť nič verified/incompatible"
+    assert {k for k, v in fresh.items() if v == settlement.VERIFIED} <= settlement_profiles.APPROVALS.keys()
     assert fresh, "tabuľka nesmie byť prázdna"
     # kľúče sedia na tvary, ktoré používa settlement_status
     for (sport, family, fams), status in fresh.items():
@@ -337,7 +335,29 @@ def test_settlement_tiers() -> None:
                  selection_name="Viac Celkový počet bodov s predĺžením nad")
     low = dict(under, semantics=pts, type_id="ufo:mtyp:0i-07", selection_name="Menej ako 178.5",
                market_name="Počet bodov (vrátane predĺženia) 178.5")
-    assert check(perix, low, sport="basketball", market="pts_totals_178.5")["completed"] == "verified"
+    # OT z názvu bez výnimky v HP nestačí. Každú spornú nohu skúšame aj samostatne.
+    for side, tid, title, sid, pick, ft, nk, nk_title, tp in (
+        (None, "150", "Total", "50445", perix["selection_name"], "07", "3126",
+         "Počet bodov vrátane predĺženia", "183"),
+        ("home", "362", "Home total", "50467", "Viac Domáci tím dá viac bodov ako ponúknutý limit s predĺžením",
+         "08", "3124", "Viking TIF poč.bodov vrátane predl.", "184"),
+        ("away", "364", "Away total", "50479", "Viac Hosť dá viac bodov ako ponúknutý limit s predĺžením",
+         "09", "3125", "Elverum počet bodov vrátane predĺ.", "185"),
+    ):
+        team = {None: "", "home": "Viking TIF ", "away": "Elverum "}[side]
+        points = dict(pts, side=side)
+        key = (f"{side}_" if side else "") + "pts_totals_178.5"
+        mb = dict(perix, semantics=points, type_id=tid, market_id=f"{tid}:total=178.5",
+                  market_name=f"{title} (incl. overtime)", selection_id=sid, selection_name=pick)
+        f = dict(low, semantics=points, type_id="ufo:mtyp:0i-" + ft,
+                 market_name=(team + "počet" if team else "Počet") + " bodov (vrátane predĺženia) 178.5")
+        t = dict(over, semantics=points, type_id=tp, selection_name="Nad (178.5)",
+                 market_name=(team + "počet" if team else "Počet") + " bodov (vrátane predĺženia)")
+        n = dict(low, semantics=points, type_id=nk, bookmaker="NikeSK", family="Nike",
+                 market_name="Viking TIF-Elverum:" + ("" if side == "away" else " ") + nk_title)
+        assert check(t, n, sport="basketball", market=key)["completed"] == "verified", key
+        for high, under_leg in ((mb, f), (mb, n), (t, f)):
+            assert check(high, under_leg, sport="basketball", market=key)["completed"] == "unverified", key
     for bad in (dict(market_id="150:total=180.5"), dict(selection_name="Menej"), dict(selection_id="50446"),
                 dict(semantics=dict(pts, scope="regulation")), dict(semantics=dict(pts, period="half1"))):
         assert check(dict(perix, **bad), low, sport="basketball", market="pts_totals_178.5")["completed"] == "unverified"
@@ -525,7 +545,7 @@ def test_settlement_tiers_3way_incompatible_propagation() -> None:
                 legs.insert(index, missing)
                 result = settlement_tiers("soccer", "h2h", legs)
                 assert result == {"completed": expected, "postponement": "different"}, result
-    # Same postponement window (MonacoBet 12h + Tipsport 12h) MUST keep postponement=unverified (never verified)
+    # Spoločné pravidlo 12/48/12 nezaručuje rovnakú opravu výsledku.
     mb_home = dict(base, bookmaker="MonacoBetSK", family="PERIX", type_id="552", market_id="552:NULL",
                    selection_id="1", outcome="home", market_name="1x2", selection_name="$h vyhrá", semantics=win_ft)
     mb_draw = dict(mb_home, selection_id="2", outcome="draw", selection_name="Remíza")
@@ -533,6 +553,33 @@ def test_settlement_tiers_3way_incompatible_propagation() -> None:
                    outcome="away", market_name="Výsledok zápasu", selection_name="Beta", semantics=win_ft)
     res4 = settlement_tiers("soccer", "h2h", [mb_home, mb_draw, tp_away])
     assert res4 == {"completed": "verified", "postponement": "unverified"}, res4
+    # Len syntetický dôkaz úplnej zhody. Reálne HP nedokladajú opakovanie ani zmenu dejiska.
+    from dataclasses import replace
+    from unittest.mock import patch
+    rules = settlement_profiles.POSTPONEMENT
+    full = replace(rules["Tipsport"], abandonment="void undecided", replay="void", venue="void",
+                   scopes=frozenset({("soccer", "h2h")}))
+    with patch.dict(rules, {"Tipsport": full, "PERIX": replace(full, citation="test B")}):
+        def tier(away=tp_away):
+            return settlement_tiers("soccer", "h2h", [mb_home, mb_draw, away])["postponement"]
+        assert tier() == "verified"
+        for sport, key in (("icehockey", "h2h"), ("soccer", "1h_h2h"), ("soccer", "h2h_regtime")):
+            assert settlement_profiles.postponement_status(sport, key, {"Tipsport", "PERIX"}) == "unverified"
+        assert tier(dict(tp_away, source="live")) == "unverified"
+        assert tier(dict(tp_away, type_id=None)) == "unverified"
+        assert settlement.settlement_status("h2h", "soccer", ("Tipsport", "PERIX"))[0] == "unverified"
+        for field in ("window", "interruption", "missing_result", "abandonment", "replay", "venue"):
+            rules["PERIX"] = replace(full, **{field: None})
+            assert tier() == "unverified", field
+            rules["PERIX"] = replace(full, **{field: "other"})
+            assert tier() == "different", field
+        rules["PERIX"] = replace(full, citation="")
+        assert tier() == "unverified"
+    for bad in (dict(source="live"), dict(family="PERIX"), dict(type_id=None),
+                dict(outcome="draw"), dict(semantics=win_1h), dict(market_name="Víťaz vrátane predĺženia")):
+        assert settlement_tiers("soccer", "h2h", [mb_home, mb_draw, dict(tp_away, **bad)]) == {
+            "completed": "unverified", "postponement": "unverified",
+        }, bad
     # Same-bookmaker 3-leg conflicting proven markets + another bookmaker MUST still return INCOMPATIBLE
     f_ft_home = dict(f_ft_away, outcome="home", selection_id="31", selection_name="1")
     res5 = settlement_tiers("soccer", "h2h", [f_ft_home, f_1h_away, t_home])
@@ -654,7 +701,6 @@ def test_settlement_tiers_promoted_real_fixtures_and_negative_ledger() -> None:
         res = st.settlement_tiers(sport, market, [leg_a, leg_b])
         assert res["completed"] == "verified", (sport, market, res)
         assert res["postponement"] == want_postp, (sport, market, res)
-        assert res["postponement"] != "verified"
 
     # 1. Soccer AH: FortunaSK 00-0b (home +0.5) vs MonacoBetSK 604 (away -0.5) & NikeSK 458 (double-space away)
     sem_ah = dict(family="handicap", way=2, period="match", scope="regulation", unit="goals", line=0.5, side=None, parts=())
@@ -697,13 +743,16 @@ def test_settlement_tiers_promoted_real_fixtures_and_negative_ledger() -> None:
               market_name="Počet gólov 2.5", selection_name="Viac ako 2.5"), "different"),
         (dict(t_over, bookmaker="NikeSK", family="Nike", type_id="3675",
               market_name="Alpha - Beta Počet gólov", selection_name="viac ako 2.5"), "different"),
-        (dict(t_over, bookmaker="Synottip", family="Synottip"), "unverified"),
+        (dict(t_over, bookmaker="Synottip", family="Synottip"), "different"),
         (mb_under, "unverified"),
     ):
         assert_pair("soccer", "totals_2.5", tp_over if peer is mb_under else tp_under, peer,
                     want_postp=postponement)
     legacy = tp_under.copy()
     legacy.pop("tipsport_total_pair")
+    assert st.settlement_tiers("soccer", "totals_2.5", [mb_under, dict(tp_over, tipsport_total_pair=False)]) == {
+        "completed": "unverified", "postponement": "unverified",
+    }
     assert st.settlement_tiers("soccer", "totals_2.5", [legacy, t_over])["completed"] == "unverified"
     for field, variants in {
         "tipsport_total_pair": [None, False, 1, "true", {}],
@@ -953,7 +1002,7 @@ def test_settlement_tiers_r19_eh_combos_cross_and_bball_ah() -> None:
     assert st.settlement_tiers("soccer", "eh_-1.0", [f_eh_h, sy_eh_d, t_eh_a]) == {
         "completed": "verified", "postponement": "different",
     }
-    # Fortuna × Synottip postponement stays unverified (Synottip window None)
+    # Fortuna §14.2 je nejednoznačný, SYNOTtip §13.1 f a §14.1 si odporujú.
     f_eh_a = leg("FortunaSK", "ufo:mtyp:00-61", "Zápas: handicap 0:1", "2", "away", eh_m1, sid="s3")
     assert st.settlement_tiers("soccer", "eh_-1.0", [f_eh_h, sy_eh_d, f_eh_a]) == {
         "completed": "verified", "postponement": "unverified",
@@ -1232,12 +1281,12 @@ def test_settlement_tiers_r19_eh_combos_cross_and_bball_ah() -> None:
     nk_bah_a = leg("NikeSK", "3127", "Alpha-Beta Handicap vrátane predĺženia", "Beta +1.5", "away", sem_bah, sid="2")
     mb_bah_a = leg("MonacoBetSK", "146", "Handicap (incl. overtime)", "Handicap hostia $a vyhrá na základe handicapu",
                    "away", sem_bah, mid="146:hcp=-1.5", sid="50431")
-    assert st.settlement_tiers("basketball", "pts_ah_-1.5", [f_bah_h, nk_bah_a]) == {"completed": "verified", "postponement": "different"}
-    assert st.settlement_tiers("basketball", "pts_ah_-1.5", [f_bah_h, mb_bah_a]) == {"completed": "verified", "postponement": "different"}
+    assert st.settlement_tiers("basketball", "pts_ah_-1.5", [f_bah_h, nk_bah_a]) == {"completed": "unverified", "postponement": "different"}
+    assert st.settlement_tiers("basketball", "pts_ah_-1.5", [f_bah_h, mb_bah_a]) == {"completed": "unverified", "postponement": "different"}
     assert st.settlement_tiers("basketball", "pts_ah_-1.5", [
         leg("NikeSK", "3127", "Alpha-Beta Handicap vrátane predĺženia", "Alpha -1.5", "home", sem_bah, sid="1"),
         mb_bah_a,
-    ]) == {"completed": "verified", "postponement": "different"}
+    ]) == {"completed": "unverified", "postponement": "different"}
     sem_1h_bah = dict(family="handicap", way=2, period="half1", scope="regulation", unit="points", line=-1.5, side=None, parts=())
     assert st.settlement_tiers("basketball", "1h_pts_ah_-1.5", [
         leg("FortunaSK", "ufo:mtyp:0i-0j", "Handicap v 1. polčase", "1 (-1.5)", "home", sem_1h_bah, sid="1"),
@@ -1397,11 +1446,48 @@ def test_tipsport_total_mixed_versions():
         row = arb._record(sb, False, 30, now, {"TipsportSK": "Tipsport", "Tipos": "Tipos"}, {}, False)
         assert row["settlement_tiers"] == {"completed": expected, "postponement": "different"}, row
         assert row["settlement"] == "unverified" and row["verified_at"] is None
+        assert "12 h" in row["settlement_warning_reason"] and "D+2" in row["settlement_warning_reason"]
         row["legs"][0].pop("tipsport_total_pair", None)
         assert settlement_tiers("soccer", sb.market, row["legs"])["completed"] == "unverified"
 
 
+def test_six_book_matrix():
+    from itertools import combinations
+    from .settlement_tiers import settlement_tiers
+
+    sources = {"FortunaSK": "Fortuna", "NikeSK": "Nike", "Tipos": "Tipos",
+               "Synottip": "Synottip", "TipsportSK": "Tipsport", "MonacoBetSK": "PERIX"}
+    for sport in ("soccer", "handball", "basketball", "icehockey", "volleyball"):
+        for a, b in combinations(sources, 2):
+            families = (sources[a], sources[b])
+            # Samotný názov zdroja nestačí na zhodu. Rozpor nesmie skryť ani neúplná noha.
+            legs = [dict(bookmaker=k, family=sources[k], source="prematch-cdp" if k == "TipsportSK" else "prematch")
+                    for k in (a, b)]
+            for key in ("h2h", "h2h_regtime", "1h_h2h", "set1_h2h", "pts_ah_-1.5", "pts_totals_95.5",
+                        "totals_2.5", "home_totals_2.5", "btts", "dc", "dnb_home"):
+                status, risks = settlement.settlement_status(key, sport, families)
+                assert status != settlement.VERIFIED, (sport, key, families)
+                unresolved = set(families) in ({"Tipsport", "PERIX"}, {"Fortuna", "Synottip"})
+                assert all(f"postponement_{f}" in risks for f in families)
+                if set(families) == {"Tipsport", "PERIX"}:
+                    assert "oprava" in " ".join(settlement.RISKS[r] for r in risks).lower()
+                for pair in (legs, legs[::-1]):
+                    assert settlement_tiers(sport, key, pair) == {
+                        "completed": "unverified", "postponement": "unverified" if unresolved else "different",
+                    }, (sport, key, families)
+    # Široký kľúč EVIDENCE nesmie zakryť neistotu ani pri platnej časovej zhode.
+    for a, b in combinations(sources, 2):
+        legs = [dict(bookmaker=k, family=sources[k], source="prematch-cdp" if k == "TipsportSK" else "prematch")
+                for k in (a, b)]
+        assert settlement_tiers("tennis", "h2h", legs)["postponement"] == "unverified"
+        assert settlement.settlement_status("h2h", "tennis", (sources[a], sources[b]))[0] == "unverified"
+    for sport in ("soccer", "basketball", "handball", "icehockey", "volleyball", "tennis"):
+        for market in ("h2h", "h2h_regtime", "set1_h2h", "1h_h2h", "totals_2.5", "totals_2.0"):
+            assert settlement.settlement_status(market, sport, ("PERIX", "Tipsport"))[0] == "unverified"
+
+
 def run() -> None:
+    test_six_book_matrix()
     test_tipsport_total_mixed_versions()
     test_profiles_cite_evidence()
     test_derived_table_deterministic()

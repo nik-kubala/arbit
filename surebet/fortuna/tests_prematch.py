@@ -2372,6 +2372,14 @@ def test_unified_spare_detail_yields_to_catalogue_and_due_work():
     try:
         eng.run_cycle(clock.t + 100)
         first = eng.view(c).detail_at
+        st = eng._fixtures[a]
+        deadline = st.detail_at + eng._scheduled_interval(st, "detail", clock.t)
+        # Bez posunu cieľa dostane blížiaci sa termín prednosť pred bežným bonusom.
+        assert eng._main_prio(st, deadline - 1) == (3, 1, deadline, float(st.fixture.start_ms))
+        assert eng._main_prio(st, deadline)[0] == -1
+        st.detail_retry_at = deadline + 1
+        assert eng._main_prio(st, deadline - 1) is None
+        st.detail_retry_at = 0
         clock.tick(170)
         assert eng.refresh_fixture(b)
         clock.tick(121)
@@ -2382,6 +2390,13 @@ def test_unified_spare_detail_yields_to_catalogue_and_due_work():
         assert [(t.kind, t.fixtures) for t in tasks] == [
             ("detail", (a,)), ("tournaments", ()), ("detail", (c,)), ("detail", (b,))]
         assert eng.view(c).detail_at == first
+        from .prematch import _Task
+        eng._release_fixtures((a, b, c))
+        eng._urgent.append(_Task("overview", key=1, fixtures=(b,), probe=True))
+        eng._rank_dirty = True
+        tasks = eng._take_tasks(eng.view(b).detail_at + eng._scheduled_interval(eng._fixtures[b], "detail", clock.t) - 1, 8)
+        assert [t.kind for t in tasks if b in t.fixtures] == ["overview"]
+        assert eng._inflight_fx[b] == 1
     finally:
         eng.close()
 

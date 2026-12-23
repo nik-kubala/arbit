@@ -286,4 +286,49 @@ assert.ok(workZ2.viewJobs[0].view === 'WINNER_WHOLE_MATCH', 'po rezerve pokrýva
   assert.equal(pickDetail(planNext(args).detailJobs, [], w.shares).id, 'near');
 }
 
+// Zaplnený rozpočet: krátky horizont nesmie spotrebovať všetky sloty opakovaním.
+{
+  const t = 100000, matches = new MatchBook(), rows = {};
+  for (let i = 0; i < 80; i++) {
+    matches.observe(i, {start: t + 900 + i, detailAt: t - 65, detailCells: 2}, t);
+    rows[i] = [1, 0, 0, t + 235, 0];
+  }
+  rows.rich = [1, 1, 0, t + 20, 1];
+  matches.observe('rich', {start: t + 15000, detailAt: t - 280, detailCells: 200}, t);
+  const plan = {at: t, hot: {tipsport: ['0']}, scheduling: {tipsport: {rows, native_due: {}}}};
+  const work = () => planNext({now: t, matches, plan, budgetRps: 0.3, views: new ViewBook(),
+    discovery: {complete: true, finishedAt: t}});
+  assert.deepEqual(work().detailJobs.map(j => j.id).sort(), ['0', 'rich']);
+  matches.get('rich').detailBackoffUntil = t + 1;
+  assert.deepEqual(work().detailJobs.map(j => j.id), ['0']);
+  ingestDetail({id: 'rich', tables: 1, cells: []}, t - 400, matches);
+  assert.equal(matches.get('rich').detailAt, t - 280);
+  assert.equal(matches.get('rich').detailCells, 200);
+  plan.at -= 61;
+  assert.ok(!work().detailJobs.some(j => j.id === 'rich'));
+}
+// Prednosť poslednej hodiny musí skončiť, keď vzdialený detail čaká o viac než 60 s dlhšie.
+{
+  const near = {id: 'N', startIn: 100, cls: 0, admittedAge: 190};
+  const far = {id: 'F', startIn: 200000, far: true, cls: 0, admittedAge: 220};
+  assert.equal(pickDetail([far, near], [], {}).id, 'N');
+  far.admittedAge = 260;
+  assert.equal(pickDetail([near, far], [], {}).id, 'F');
+}
+// Tri miesta: husté D/E nesmú odsunúť posledný oprávnený prvý detail.
+for (const missing of [false, true]) {
+  const t = 100000, matches = new MatchBook(), rows = {};
+  for (const [i, id] of [...'ABCDE'].entries()) {
+    const read = 'ADE'.includes(id);
+    matches.observe(id, {start: t + 2000 * (i + 1), countTables: 2,
+      detailAt: read ? t - 400 : null, detailCells: read ? i * 100 + 1 : null}, t);
+    if (!missing || id !== 'B') rows[id] = [1, 0, 0, null, 0];
+  }
+  const plan = {at: t, scheduling: {tipsport: {rows}}};
+  const w = planNext({now: t, matches, plan, budgetRps: 0.032, views: new ViewBook(),
+    discovery: {complete: true, finishedAt: t}});
+  assert.equal(w.detailBudget.cap, 3);
+  assert.equal(pickDetail(w.detailJobs, [], w.shares).id, missing ? 'C' : 'B');
+  assert.ok(w.detailJobs.some(j => j.id === 'E'));
+}
 console.log('tipsport-plan: všetky testy prešli');
