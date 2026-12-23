@@ -74,7 +74,7 @@ class _DryUncertainNike(MockPilotAdapter):
 
 def _run_dry(tmp: str, *, fortuna, nike):
     engine, store, journal, audit_store, msgs, bt_ledger = _setup_live_engine(
-        tmp, fortuna=fortuna, nike=nike, arm_live=False
+        tmp, fortuna=fortuna, nike=nike, arm_live=False, env={"PHASE_B_LIVE_EXECUTION": "0"}
     )
     engine.update_config({"mode": "dry_run", "allow_unverified_pilot": True})
     try:
