@@ -24,6 +24,7 @@ import time
 import unittest
 from decimal import Decimal
 from pathlib import Path
+from unittest.mock import patch
 
 from playwright.sync_api import sync_playwright
 
@@ -81,6 +82,14 @@ from tools.e2e.phaseb_fn_mock_sites import (  # noqa: E402
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 STRICT_PNG_BASENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}\.png$")
 STRICT_ATTEMPT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{1,127}$")
+
+
+_REAL_ODDS_POLICY = FortunaSKAdapter._odds_policy
+
+
+def setUpModule() -> None:
+    # These cases are about the rest of the LIVE path; tests_r36_submit covers the odds-change stop.
+    unittest.enterModuleContext(patch.object(FortunaSKAdapter, "_odds_policy", lambda self: None))
 
 
 class PhaseBFNAdaptersE2ETest(unittest.TestCase):
@@ -646,6 +655,44 @@ class PhaseBFNAdaptersE2ETest(unittest.TestCase):
                 self.assertEqual(page.locator("#betslip-count-badge").inner_text(), "0")
                 self.assertTrue(page.locator("#betslip-empty-box").is_visible())
                 self._assert_no_page_errors_or_dom_markers(page)
+
+    def _prepare_ten(self, book, page):
+        adapter = get_execution_adapter(book, page, pilot_guard=self._armed_guard(), poll_interval_s=0.05)
+        prep = adapter.prepare_leg(self._book_urls(book)[0], stake_eur=10, min_acceptable_odds=Decimal("2.05"),
+                                   **self._book_target(book))
+        return adapter, prep
+
+    def test_button_amount_other_than_the_stake_never_submits(self) -> None:
+        button = '[data-test="betslip-submit"], [data-atid="te-submit"]'
+        for book in ("FortunaSK", "NikeSK"):
+            with self.subTest(bookmaker=book, when="after prepare"):
+                page = self._new_page()
+                adapter, prep = self._prepare_ten(book, page)
+                self.assertTrue(prep.ready, prep)
+                self.assertEqual(page.locator(button).inner_text(), "Staviť 10 €")
+                page.locator(button).evaluate("el => el.textContent = 'Staviť 11 €'")
+                result = adapter.submit_leg(prep, dry_run=False)
+                self.assertEqual((result.status, result.reason),
+                                 (AdapterSubmitStatus.ABORTED, "pre_submit_stake_amount_mismatch"))
+                self.assertEqual((self.cluster.server(book).submit_hits, self._dom_submit_clicks(page)), (0, 0))
+            with self.subTest(bookmaker=book, when="during prepare"):
+                page = self._new_page()
+                page.add_init_script("document.addEventListener('input', () => { document.querySelector("
+                                     f"{json.dumps(button)}).textContent = 'Staviť 11 €'; }})")
+                _, prep = self._prepare_ten(book, page)
+                self.assertFalse(prep.ready)
+                self.assertEqual(prep.reason, "submit_amount_mismatch")
+                self.assertEqual((self.cluster.server(book).submit_hits, self._dom_submit_clicks(page)), (0, 0))
+
+    def test_fortuna_live_stops_without_a_proven_odds_change_choice(self) -> None:
+        with patch.object(FortunaSKAdapter, "_odds_policy", _REAL_ODDS_POLICY):
+            page = self._new_page()
+            adapter, prep = self._prepare_ten("FortunaSK", page)
+            self.assertTrue(prep.ready, prep)
+            result = adapter.submit_leg(prep, dry_run=False)
+        self.assertEqual((result.status, result.reason),
+                         (AdapterSubmitStatus.ABORTED, "pre_submit_odds_policy_unproven"))
+        self.assertEqual((self.cluster.fortuna.submit_hits, self._dom_submit_clicks(page)), (0, 0))
 
     # ------------------------------------------------------------------
     # 4. Max-stake cap banner below requested stake & non-whole-euro stake

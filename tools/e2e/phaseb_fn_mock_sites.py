@@ -1416,6 +1416,8 @@ class MockBookmakerSiteServer:
               if (CFG.stakeCapRewriteEur != null && String(stakeInput.value) !== String(CFG.stakeCapRewriteEur)) {{
                 stakeInput.value = String(CFG.stakeCapRewriteEur);
               }}
+              const stakeBtn = document.querySelector('button[' + CFG.attr + '="' + CFG.betslipSubmitAttr + '"]');
+              if (stakeBtn) stakeBtn.textContent = 'Staviť ' + stakeInput.value + ' €';
               if (CFG.oddsDropOnStake != null && activeLeg) {{
                 activeLeg.odds = String(CFG.oddsDropOnStake);
                 const oddsEl = document.getElementById('active-slip-odds');
