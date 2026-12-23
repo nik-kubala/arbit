@@ -286,15 +286,122 @@ assert.ok(workZ2.viewJobs[0].view === 'WINNER_WHOLE_MATCH', 'po rezerve pokrýva
   assert.equal(pickDetail(planNext(args).detailJobs, [], w.shares).id, 'near');
 }
 
+// Čerstvé zoznamy neobnovia detail. Mimo pracovnej množiny musí rotovať aj zápas
+// bez native_due, nie znovu tá istá dlžná cena pred termínom ďalšieho detailu.
+{
+  const t = 100000, matches = new MatchBook();
+  const add = (id, patch) => matches.observe(id, {start: t + 200000, ...patch}, t - 5000);
+  add('near', {start: t + 600, detailAt: t - 500});
+  add('debt', {detailAt: t - 400});
+  add('due', {detailAt: t - 3600});
+  add('first', {});
+  add('blocked', {detailBackoffUntil: t + 10});
+  add('gone', {absent: true});
+  add('started', {start: t - 1});
+  add('live', {inLive: true});
+  add('404', {});
+  const plan = {at: t, scheduling: {tipsport: {rows: {near: [1,0,0,t + 120,0]}, native_due: {debt: [t - 400, 40]}}}};
+  const args = {now: t, matches, plan, notFoundIds: new Set(['404']), views: new ViewBook(),
+    budgetRps: 0.02, cfg: {detailCycleSec: 60}, discovery: {complete: true, finishedAt: t}};
+  const pick = (history = []) => {
+    const w = planNext(args);
+    return pickDetail(w.detailJobs, history, w.shares);
+  };
+  assert.equal(planNext(args).detailBudget.cap, 1);
+  const debt = pick();
+  assert.equal(debt.id, 'debt');
+  assert.equal(pick([debt]).id, 'near', 'rotácia chvosta nesmie prevziať celý rozpočet');
+  const rotation = [debt, {}, {}, {}, debt, {}, {}, {}, debt, {}, {}, {}, {}];
+  assert.equal(pick(rotation).id, 'first', 'pri trvalom dlhu nesmie vyhladovať prvé čítanie');
+  matches.get('first').detailAt = t;
+  assert.equal(pick(rotation).id, 'due');
+  matches.get('due').detailAt = t - 3599;
+  assert.equal(pick(rotation).id, 'debt');
+  add('unknown', {start: null, detailAt: t - 1800});
+  assert.equal(pick(rotation).id, 'unknown');
+  plan.at -= 61;
+  assert.equal(pick().id, 'near');
+}
+// Vlna blízkych štartov > kapacita. Riedky detail za hranicou musí prežiť aj
+// pri jedinom mieste, permanentnej rotácii, vyššom dlhu a bohatých ďalekých.
+for (const cap of [1, 10]) {
+  const t = 100000, matches = new MatchBook(), rows = {}, native_due = {};
+  const plan = {at: t, scheduling: {tipsport: {rows, native_due}}};
+  const args = {now: t, matches, views: new ViewBook(), discovery: {complete: true, finishedAt: t},
+    budgetRps: (cap + .1) / 60 + 1 / 60, cfg: {detailCycleSec: 60}, plan};
+  for (let i = 0; i < 20; i++) {
+    matches.observe(i, {start: t + 300 + i, detailCells: 2, detailAt: t - 200}, t);
+    rows[i] = [2,0,0,t + 100,0];
+  }
+  for (const [id, lead] of [['rich', 200000], ['stranded', 20000], ['bulk', 300000]]) {
+    matches.observe(id, {start: t + lead, detailCells: id === 'rich' ? 100 : 1,
+      detailAt: t - (id === 'bulk' ? 50000 : 400)}, t);
+    rows[id] = [1,0,0,t + 120,0];
+  }
+  native_due.stranded = [t - 400, 40];
+  matches.observe('thin', {start: t + 1800, detailAt: t - 270, detailCells: 1}, t);
+  const pick = () => {
+    const w = planNext(args);
+    assert.equal(w.detailBudget.cap, cap);
+    return pickDetail(w.detailJobs, [], w.shares);
+  };
+  for (const lead of [0, 1, 60]) {
+    rows.thin = [1,1,0,t + lead,1];
+    assert.equal(pick().id, 'thin');
+  }
+  rows.thin = [1,1,0,t + 61,1];
+  assert.equal(pick().id, 'stranded');
+  matches.get('thin').detailBackoffUntil = t + 60;
+  rows.thin[3] = t + 10;
+  assert.equal(pick().id, 'stranded');
+}
+// Pri reštarte nemáme lokálnu veľkosť detailu, ale brána už vidí natívny dlh.
+{
+  const t = 100000, matches = new MatchBook(), rows = {};
+  for (const [i, id] of ['near', 'other', 'debt'].entries()) {
+    matches.observe(id, {start: t + 20000 * (i + 1), detailAt: t - 900}, t);
+    rows[id] = [0,0,0,null,0];
+  }
+  const plan = {at: t, scheduling: {tipsport: {rows, native_due: {debt: [t - 600, 100]}}}};
+  const w = planNext({now: t, matches, views: new ViewBook(), plan, budgetRps: .02,
+    discovery: {complete: true, finishedAt: t}});
+  assert.equal(w.detailBudget.cap, 2);
+  assert.ok(w.detailJobs.some(j => j.id === 'debt' && !j.nativeRepair));
+}
+// Presný prienik pohľadu s detailom mení iba odhad dodatočného výnosu.
+{
+  const t = 100000, matches = new MatchBook(), views = new ViewBook();
+  const scan = detailScan(detailBody(42, [detailTable('B', [dCell(1, 7, 2), dCell(2, 7, 3)])]));
+  ingestDetail(scan, t, matches, 2);
+  const observe = (at, cells) => ingestList(listScan(listPage([ss(1, 'Šport', [
+    tab('Z', 'WINNER', annual([matchRow(42, cells)]))], 1)])), at, matches, views, {sports: new Map()}, {complete: false});
+  observe(t - 1, [cell(1, 7, 2)]);
+  observe(t + 1, [cell(1, 8, 2), cell(2, 7, 3, false)]);
+  const m = matches.get(42);
+  assert.equal(m.remainingDetail.size, 2);
+  observe(t + 2, [cell(1, 7, 3)]);
+  assert.deepEqual([...m.remainingDetail], [[2, 7]]);
+  assert.equal(m.detailAt, t);
+  for (const patch of [{eventTableGroups: []}, {countEventTables: 2}]) {
+    const partial = detailScan({match: {...scan.match, ...patch}});
+    assert.equal(ingestDetail(partial, t + 3, matches, 2), null);
+    assert.deepEqual([...m.remainingDetail], [[2, 7]]);
+    assert.equal(m.detailAt, t);
+  }
+  observe(t + 3, [cell(2, 7, 4)]);
+  assert.equal(m.remainingDetail.size, 0);
+  ingestDetail(scan, t + 4, matches, 2);
+  assert.equal(m.remainingDetail.size, 2);
+}
 // Zaplnený rozpočet: krátky horizont nesmie spotrebovať všetky sloty opakovaním.
 {
   const t = 100000, matches = new MatchBook(), rows = {};
   for (let i = 0; i < 80; i++) {
-    matches.observe(i, {start: t + 900 + i, detailAt: t - 65, detailCells: 2}, t);
+    matches.observe(i, {start: t + 900 + i, detailAt: t - 65, detailCells: 1}, t);
     rows[i] = [1, 0, 0, t + 235, 0];
   }
   rows.rich = [1, 1, 0, t + 20, 1];
-  matches.observe('rich', {start: t + 15000, detailAt: t - 280, detailCells: 200}, t);
+  matches.observe('rich', {start: t + 15000, detailAt: t - 280, detailCells: 100}, t);
   const plan = {at: t, hot: {tipsport: ['0']}, scheduling: {tipsport: {rows, native_due: {}}}};
   const work = () => planNext({now: t, matches, plan, budgetRps: 0.3, views: new ViewBook(),
     discovery: {complete: true, finishedAt: t}});
@@ -303,7 +410,7 @@ assert.ok(workZ2.viewJobs[0].view === 'WINNER_WHOLE_MATCH', 'po rezerve pokrýva
   assert.deepEqual(work().detailJobs.map(j => j.id), ['0']);
   ingestDetail({id: 'rich', tables: 1, cells: []}, t - 400, matches);
   assert.equal(matches.get('rich').detailAt, t - 280);
-  assert.equal(matches.get('rich').detailCells, 200);
+  assert.equal(matches.get('rich').detailCells, 100);
   plan.at -= 61;
   assert.ok(!work().detailJobs.some(j => j.id === 'rich'));
 }

@@ -212,6 +212,7 @@ export function planNext({
   // NEEXISTUJE – žiadne domýšľanie z výnosu pohľadov ani posledných hodnôt; poradie ostáva neutrálne.
   const schedRaw = planFresh ? p.scheduling?.tipsport : null;
   const schedRows = schedRaw && typeof schedRaw.rows === 'object' && schedRaw.rows ? schedRaw.rows : null;
+  const nativeDue = schedRaw?.native_due;
   const schedViews = schedRaw && typeof schedRaw.views === 'object' && schedRaw.views ? schedRaw.views : null;
   const rowOf = id => {
     const r = schedRows && schedRows[String(id)];
@@ -379,7 +380,7 @@ export function planNext({
     const pool = [];
     const pinned = new Set();
     for (const m of matches.all()) {
-      if (m.srl || m.absent || (notFoundIds && notFoundIds.has(m.id))) continue;
+      if (m.srl || m.absent || m.inLive || (notFoundIds && notFoundIds.has(m.id))) continue;
       const start = num(m.start);
       const startIn = start !== null ? start - now : Infinity;
       if (start !== null && startIn <= 0) continue;
@@ -399,11 +400,11 @@ export function planNext({
       const rankGroup = verified ? 0 : (tier !== 'unmatched' ? 1 : (eligible ? (singleTableOnly ? 3 : 2) : 4));
       const lead = hasDetail && row?.dd > 0 && !row.mk && startIn < URGENT_NEAR_SEC &&
         !(m.detailBackoffUntil > now) ? expiryLead(row) : null;
-      // Iba pozorované bunky, nie odhad podľa počtu tabuliek. Po reštarte máme z brány
-      // aspoň dolnú hranicu dlhu. Nie je to dôkaz klasifikácie ani potvrdenie ceny.
-      const debt = schedRaw?.native_due?.[m.id];
+      // Výnos detailu je iba to, čo sme odvtedy nenašli aj v zozname. Po reštarte
+      // alebo pri neúplnom detaile má nezávislý dlh z brány vždy prednosť pred nulou.
+      const debt = num(nativeDue?.[m.id]?.[1]) ?? 0;
       const cells = schedRows && eligible && !(m.detailBackoffUntil > now)
-        ? m.detailCells ?? (Array.isArray(debt) ? num(debt[1]) : null) ?? 0 : 0;
+        ? Math.max(debt, m.remainingDetail?.size ?? m.detailCells ?? 0) : 0;
       pool.push({id: m.id, rankGroup, effStartIn, countTables: m.countTables ?? 0, hasDetail, lead, m, cells, eligible, startIn});
     }
     pool.sort((a, b) =>
@@ -434,10 +435,11 @@ export function planNext({
         if (best) pool[remaining - 1] = best;
       }
     }
-    // Pätina miest podľa horizontu + všetky vyššie priority, potom maximálny počet
-    // otvorených buniek na rovnaký náklad (1 detail). Pri zhode ponechaj pôvodné poradie.
+    // Chráň najbližšie štarty a všetky vyššie priority, potom čo najviac otvorených
+    // trhov na rovnaký náklad (1 detail). Pri zhode ponechaj pôvodné poradie.
     // Neber zachránený detail na hrane ani poslednú rezervu prvého čítania.
-    let keep = Math.ceil(remaining / 5);
+    // S rotáciou chvosta už netreba napevno obnovovať aj riedke detaily za hranicou hodiny.
+    let keep = nativeDue ? Math.min(1, remaining) : Math.ceil(remaining / 5);
     while (keep < remaining && keep < pool.length && pool[keep].rankGroup < 2) keep++;
     if (schedRows && keep < remaining && remaining < pool.length) {
       for (let i = 0; i < keep; i++) workingSet.add(pool[i].id);
@@ -449,8 +451,7 @@ export function planNext({
           break;
         }
       }
-      // Do hodiny chráň aj riedke detaily. Pri preťažení nechaj pätinu
-      // miest na meranú výťažnosť, inak by jediná vlna štartov vypla zvyšok.
+      // Ponechaj ochranu poslednej hodiny aj pri vlne riedkych štartov.
       const nearLimit = pinned.size + Math.floor(remaining * 0.8);
       const byYield = [];
       for (let i = keep; i < pool.length; i++) {
@@ -492,9 +493,7 @@ export function planNext({
         eff = Math.min(eff, 900);
       }
     }
-    // Zápas prijatý do rozpočtovej pracovnej množiny detailov sa obnovuje v rámci <300 s cyklu
-    // (aj pre 3–12 h / 12–48 h a neklasifikované detailové trhy), aby žiadny prijatý detail neexpiroval;
-    // Pri saturácii aj samotná skupina <1 h môže žiadať viac než celý rozpočet.
+    // Cieľ kadencie, nie garancia TTL: verify, výpadok či 429 uberajú zo spoločného rozpočtu.
     if (workingSet !== null) {
       eff = Math.min(eff, wsRefreshSec);
       if (!isHot && !verified && (detailBudget?.deferred > 0 || !(Number.isFinite(startIn) && startIn < 3600))) {
@@ -508,27 +507,39 @@ export function planNext({
   }
 
   const due = [];
-  let repair = null;
-  let repairCount = 0;
+  let repair = null, sweep = null, deferredDue = 0;
   for (const m of matches.all()) {
-    if (m.srl || m.absent || (notFoundIds && notFoundIds.has(m.id))) continue;
+    if (m.srl || m.absent || m.inLive || (notFoundIds && notFoundIds.has(m.id))) continue;
     const start = num(m.start);
     const startIn = start !== null ? start - now : Infinity;
     if (start !== null && startIn < -300) continue;
     if ((m.detailBackoffUntil || 0) > now) continue;
     if (workingSet !== null && !workingSet.has(m.id)) {
-      const stale = schedRaw?.native_due?.[m.id];
-      // Ani starý plán nesmie po prijatí detailu vynútiť ďalšie čítanie toho istého zápasu.
-      if (startIn <= 0 || !Array.isArray(stale) || !Number.isFinite(stale[0])
-          || !Number.isFinite(stale[1]) || stale[1] <= 0 || now - (m.detailAt || 0) < wsRefreshSec) continue;
-      repairCount++;
-      // Pri rovnakej strate rozhoduje vek. Po neúspešnej oprave nedrž starý dlh
-      // na čele donekonečna: posledný detail obmedzuje iba prioritu, nie vek cien.
-      const age = Math.min(planEpoch - stale[0], m.detailAt ? now - m.detailAt : Infinity);
-      const weight = age * Math.sqrt(Math.sqrt(stale[1]));
-      if (weight > (repair?.weight ?? 0)) repair = {id: m.id, nativeRepair: true, weight, cls: 0,
-        tier: tierOf(m.id), never: !m.detailAt && !gatewayRead(m.id), far: isFar(startIn), startIn};
-      continue;
+      if (!nativeDue || startIn <= 0) continue;
+      const age = m.detailAt ? now - m.detailAt : Infinity;
+      if (age < wsRefreshSec) continue;
+      const row = rowOf(m.id);
+      const lead = expiryLead(row);
+      // Aj mimo množiny zachráň blízku detail-only expiráciu. Patrí do normálneho
+      // EDF poradia, nie do súťaže s dávno expirovaným dlhom. Neopakuj čerstvý detail.
+      if (!(startIn < 3600 && row?.dd > 0 && lead !== null && lead >= 0 && lead <= URGENT_LEAD_SEC)) {
+        const stale = nativeDue[m.id];
+        const debt = Array.isArray(stale) && Number.isFinite(stale[0]) && num(stale[1]) > 0;
+        const overdue = age >= (start === null ? 1800 : targetFor(startIn));
+        if (!debt && !overdue) continue;
+        deferredDue++;
+        // Dlžné výbery a FIFO prvých/zmeškaných čítaní majú rozdielne jednotky.
+        // Ani veľmi stará hlavička s čerstvým bulk nesmie prebiť opravu v jej slote.
+        const weight = debt ? Math.min(planEpoch - stale[0], age) * Math.sqrt(Math.sqrt(stale[1]))
+          : (m.detailAt ? age : now - m.firstSeen + wsRefreshSec);
+        if (weight > ((debt ? repair : sweep)?.weight ?? -Infinity)) {
+          const job = {id: m.id, sweep: !debt, nativeRepair: debt, weight, cls: 0,
+            tier: tierOf(m.id), never: !m.detailAt && !gatewayRead(m.id), far: isFar(startIn), startIn};
+          if (debt) repair = job;
+          else sweep = job;
+        }
+        continue;
+      }
     }
     const tier = tierOf(m.id);
     const isHot = hot.has(m.id);
@@ -562,6 +573,7 @@ export function planNext({
     const viewCovered = !!(row && row.dk > 0 && row.dd === 0 && !(row.mk > 0));
     const ordScore = viewCovered && !wanted.has(m.id) ? score * 0.25 : score;
     due.push({id: m.id, score: ordScore, baseScore: score, cls, lead, viewCovered,
+      nativeDebt: !!nativeDue?.[m.id],
       admittedAge: detailBudget?.deferred && m.detailCells && m.detailAt && row && !viewCovered ? age : 0,
       dd: row ? row.dd : 0, eligible: !schedRows || !!row,
       countTables: m.countTables ?? 0, firstSeen: m.firstSeen,
@@ -595,9 +607,9 @@ export function planNext({
     (a.cls >= 1 ? compareActiveDetail(a, b) : ((a.lead === null ? Infinity : a.lead) - (b.lead === null ? Infinity : b.lead))) ||
     (b.score - a.score) || (a.start - b.start) || (a.id < b.id ? -1 : 1));
 
-  if (repair) {
-    repair.saturated = repairCount > detailBudget.cap;
-    due.push(repair);
+  for (const job of [repair, sweep]) if (job) {
+    job.saturated = deferredDue > detailBudget.cap;
+    due.push(job);
   }
   return {discoverJob, viewJobs: candidates, detailJobs: due, detailBudget,
     verifyFixtureIds, shares: {neverShare, bgShare, farShare}, tierOf, hot, wanted, snapshot: snap};
@@ -658,10 +670,18 @@ export function pickDetail(detailJobs, history, {neverShare, bgShare, farShare},
   const recent = history.slice(-window);
   const ratio = pred => recent.length ? recent.filter(pred).length / recent.length : 0;
   const isNever = j => j.never, isBackground = j => j.tier === 'unmatched' && !j.cls, isFar = j => j.far;
-  const repair = detailJobs.at(-1).nativeRepair ? detailJobs.at(-1) : null;
-  if (repair) {
-    if (detailJobs.length === 1) return repair;
-    detailJobs = detailJobs.slice(0, -1);
+  const sweep = detailJobs.at(-1).sweep ? detailJobs.at(-1) : null;
+  const last = detailJobs.at(sweep ? -2 : -1);
+  const repair = last?.nativeRepair ? last : null;
+  const tail = j => j.nativeRepair || j.sweep;
+  let deferred = repair || sweep;
+  if (deferred) {
+    if (sweep && repair) {
+      const previous = recent.filter(tail).slice(-3);
+      if (previous.length === 3 && previous.every(j => j.nativeRepair)) deferred = sweep;
+    }
+    detailJobs = detailJobs.slice(0, repair && sweep ? -2 : -1);
+    if (!detailJobs.length) return deferred;
   }
   const near = detailJobs.filter(j => !j.far);
   const far = detailJobs.filter(j => j.far);
@@ -674,10 +694,17 @@ export function pickDetail(detailJobs, history, {neverShare, bgShare, farShare},
     if (!urgent || compareActiveDetail(j, urgent) < 0) urgent = j;
   }
   if (urgent?.never) return urgent;
-  // Ak dlh presahuje celý cyklus, aj po expirácii hlavy zachovaj rezervu pre chvost.
-  // Zachrániteľný blízky termín má stále prednosť.
-  if (repair && (!urgent || (repair.saturated && urgent.lead <= 0))
-      && !recent.slice(-4).some(j => j.nativeRepair)) return repair;
+  // Jedna spoločná rezerva pre oba druhy dlhu. Pri preťažení 1 zo 4 namiesto 1 z 5,
+  // nikdy na úkor overeného prekryvu ani zachrániteľnej blízkej expirácie.
+  if (deferred && (!urgent || (deferred.saturated && urgent.lead < 0))
+      && !recent.slice(deferred.saturated ? -3 : -4).some(tail)) {
+    // Ak je dlh už prijatý, nepredbiehaj ho prvým čítaním s čerstvým bulk.
+    if (!repair && !recent.some(j => j.nativeDebt)) {
+      const admitted = detailJobs.find(j => j.nativeDebt);
+      if (admitted) return admitted;
+    }
+    return deferred;
+  }
   // Pri veľkom rade známych neprečítaných zápasov dočasne presuň časť opakovaní na prvé čítanie,
   // ale stropuj na 0,50 (nie 0,80) a iba pri absencii naliehavej expirácie – 0 overeného prekryvu
   // tak nikdy nezabije čerstvosť detail-only trhov.
@@ -780,6 +807,13 @@ export function ingestList(scan, now, matches, views, catalogue, {complete, rese
     if (srl) stats.srl++;
     const existed = matches.get(m.id);
     if (!existed) stats.matchesNew++;
+    // Len pre plánovanie: zhodný zápas + eventId + oppId v novšej ponuke.
+    // Neprenášame čas ani neodvodzujeme odstránenie z neúplného pohľadu.
+    if (existed?.remainingDetail?.size && now > existed.detailAt) {
+      for (const c of m.cells) {
+        if (c.open && existed.remainingDetail.get(c.oppId) === c.eventId) existed.remainingDetail.delete(c.oppId);
+      }
+    }
     const keepAbsent = !resetAbsent && existed?.absent === true;
     matches.observe(m.id, {
       sportId: m.sportId, sportName: m.sportName, competition: m.competition,
@@ -787,7 +821,7 @@ export function ingestList(scan, now, matches, views, catalogue, {complete, rese
       name: typeof m.match.nameFull === 'string' ? m.match.nameFull : null,
       home: typeof m.match.participantHome === 'string' ? m.match.participantHome : null,
       away: typeof m.match.participantVisiting === 'string' ? m.match.participantVisiting : null,
-      start, url: typeof m.match.url === 'string' ? m.match.url : null,
+      start, inLive: m.live, url: typeof m.match.url === 'string' ? m.match.url : null,
       countTables: num(m.match.countEventTables), listAt: now, srl, absent: keepAbsent,
     }, now);
     stats.matches++;
@@ -797,12 +831,14 @@ export function ingestList(scan, now, matches, views, catalogue, {complete, rese
 
 // Pozorovanie detailu: aktualizuje vek a štruktúru zápasu v katalógu.
 export function ingestDetail(scan, now, matches, detailCells) {
-  if (!scan || scan.id === null || matches.get(scan.id)?.detailAt > now) return null;
+  if (!scan?.completeTables || scan.id === null || matches.get(scan.id)?.detailAt > now) return null;
+  const remainingDetail = new Map();
+  for (const c of scan.cells) if (c.open) remainingDetail.set(c.oppId, c.eventId);
   matches.observe(scan.id, {
-    detailCells,
+    detailCells, remainingDetail,
     detailAt: now, countTables: scan.tables || undefined, superSportId: scan.superSportId ?? undefined,
     competitionId: scan.competitionId ?? undefined,
-    name: scan.name, url: scan.url, start: scan.start, inLive: scan.inLive,
+    name: scan.name, url: scan.url, start: scan.start, inLive: scan.live,
   }, now);
   return scan;
 }

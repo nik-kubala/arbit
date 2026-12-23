@@ -33,6 +33,8 @@ function replay({MatchBook, ViewBook, planNext, pickDetail}) {
     for (const m of matches.all()) {
       m.start = now + load[m.id][0];
       const age = now - m.detailAt, n = m.countTables - 1;
+      // Model vyššie: prvý trh vráti aj každé discovery.
+      m.remainingDetail = {size: disc > m.detailAt ? 2 * n : m.detailCells};
       const due = n && age >= ttl - 120 ? 1 : 0;
       rows[m.id] = [1 + (n > 0), due, 0, (n ? m.detailAt : disc) + ttl, due];
       if (n && age >= ttl) native_due[m.id] = [m.detailAt, 2 * n];

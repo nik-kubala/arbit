@@ -721,9 +721,18 @@ export class TipsportCollector {
       if (m) m.detailBackoffUntil = now + Math.min(900, 5 * 2 ** (this.fails.get(id) || 1));
       return {...r, outcome: 'invalid'};
     }
-    this.fails.delete(id); this.failAt.delete(id); this.notFoundAt.delete(id);
+    this.notFoundAt.delete(id);
     const m = this.matches.get(id);
-    if (m) { m.detailBackoffUntil = 0; m.absent = false; }
+    if (m) m.absent = false;
+    if (scan.completeTables) {
+      this.fails.delete(id); this.failAt.delete(id);
+      if (m) m.detailBackoffUntil = 0;
+    } else {
+      // Fragment odošli na presné potvrdenia, nie ako obnovenie celého detailu.
+      this.fails.set(id, Math.min(8, (this.fails.get(id) || 0) + 1));
+      this.failAt.set(id, now);
+      if (m) m.detailBackoffUntil = now + Math.min(900, 5 * 2 ** this.fails.get(id));
+    }
     op.rows += scan.tables;
     op.cells += scan.cells.length;
     let detailCells = 0;
@@ -868,7 +877,8 @@ export class TipsportCollector {
       if (lane === 'detail') {
         if (detailPick) {
           this.detailHistory.push({never: detailPick.never, tier: detailPick.tier, cls: detailPick.cls, far: detailPick.far,
-            nativeRepair: !!detailPick.nativeRepair, fifo: !!detailPick.fifo});
+            nativeRepair: !!detailPick.nativeRepair, nativeDebt: !!detailPick.nativeDebt,
+            sweep: !!detailPick.sweep, fifo: !!detailPick.fifo});
           if (this.detailHistory.length > 40) this.detailHistory.shift();
           // Telemetria výberu (nie obsahu odpovede): prvé čítanie vs opakovanie, dôkazná medzera
           // štruktúry z manifestu a mŕtva práca view-covered opakovaní – produkčne overiteľné čísla.
@@ -876,6 +886,7 @@ export class TipsportCollector {
           dt[detailPick.never ? 'never_picks' : 'repeat_picks'] = (dt[detailPick.never ? 'never_picks' : 'repeat_picks'] || 0) + 1;
           if (detailPick.mk > 0) dt.gap_picks = (dt.gap_picks || 0) + 1;
           if (detailPick.nativeRepair) dt.native_repairs = (dt.native_repairs || 0) + 1;
+          if (detailPick.sweep) dt.overdue_picks = (dt.overdue_picks || 0) + 1;
           if (!detailPick.never && detailPick.viewCovered) dt.view_covered_repeats = (dt.view_covered_repeats || 0) + 1;
           return await this.execute('detail:' + detailPick.id, () => this.runDetail(detailPick.id), {kind: 'detail', fixtureId: detailPick.id});
         }
