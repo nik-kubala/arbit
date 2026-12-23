@@ -2445,6 +2445,1334 @@ theorem r21_journal_uncertain_guard (l1 l2 : LegSpec) (plannedCents : Nat)
     fun h => uncertain_states_reject_all_submits_and_retries _ h
       policyAllowed worstNetPos gatePassed windowEligible⟩
 
+/-! ## 8. R34b-R35 6-SK Capability Contract & SYNOTtip Leg-2-Only Invariant -/
+
+/-- Exact 6 Slovak bookmakers covered by `LIVE_CAPABILITIES`
+    (`surebet/execution/pilot_contracts.py:88-98`). -/
+inductive SkBookmaker where
+  | fortunaSK
+  | nikeSK
+  | tipos
+  | tipsportSK
+  | monacoBetSK
+  | synottip
+  deriving Repr, DecidableEq
+
+/-- Exhaustive enumeration of all 6 SK bookmakers. -/
+def allSkBookmakers : List SkBookmaker :=
+  [ .fortunaSK, .nikeSK, .tipos, .tipsportSK, .monacoBetSK, .synottip ]
+
+/-- Embedding of the 6 SK bookmakers into the R16 `Bookmaker` type. -/
+def SkBookmaker.toBookmaker : SkBookmaker → Bookmaker
+  | .fortunaSK => .fortunaSK
+  | .nikeSK => .nikeSK
+  | .tipos => .tipos
+  | .tipsportSK => .tipsportSK
+  | .monacoBetSK => .monacoBetSK
+  | .synottip => .synottip
+
+/-- Exact `max_leg_order_role` values in `LIVE_CAPABILITIES`. -/
+inductive LegOrderRole where
+  | either
+  | leg2Only
+  deriving Repr, DecidableEq
+
+/-- Exact Lean mirror of `LiveCapability` (`pilot_contracts.py:79-85`). -/
+structure SkLiveCapability where
+  onlineCancelSupported : Bool
+  cancelWindowSec : Option Nat
+  cancelConditional : Bool
+  liveAdapterUnlocked : Bool
+  maxLegOrderRole : LegOrderRole
+  deriving Repr, DecidableEq
+
+/-- Exact `LIVE_CAPABILITIES` snapshot (`pilot_contracts.py:88-98`).
+    Conditional books (`tipsportSK`, `monacoBetSK`) carry `cancelWindowSec = none`
+    and `cancelConditional = true` (minimum window 30s in `STORNO_MATRIX`). -/
+def skLiveCapability : SkBookmaker → SkLiveCapability
+  | .fortunaSK =>
+      { onlineCancelSupported := true
+        cancelWindowSec := some 600
+        cancelConditional := false
+        liveAdapterUnlocked := true
+        maxLegOrderRole := .either }
+  | .nikeSK =>
+      { onlineCancelSupported := true
+        cancelWindowSec := some 300
+        cancelConditional := false
+        liveAdapterUnlocked := true
+        maxLegOrderRole := .either }
+  | .tipos =>
+      { onlineCancelSupported := true
+        cancelWindowSec := some 60
+        cancelConditional := false
+        liveAdapterUnlocked := false
+        maxLegOrderRole := .either }
+  | .tipsportSK =>
+      { onlineCancelSupported := true
+        cancelWindowSec := none
+        cancelConditional := true
+        liveAdapterUnlocked := false
+        maxLegOrderRole := .either }
+  | .monacoBetSK =>
+      { onlineCancelSupported := true
+        cancelWindowSec := none
+        cancelConditional := true
+        liveAdapterUnlocked := false
+        maxLegOrderRole := .either }
+  | .synottip =>
+      { onlineCancelSupported := false
+        cancelWindowSec := none
+        cancelConditional := false
+        liveAdapterUnlocked := false
+        maxLegOrderRole := .leg2Only }
+
+/-- R16 bookmaker rank on the 6 SK books (`storno.py:75-235`). -/
+def skBookRank : SkBookmaker → Nat
+  | .fortunaSK => 1
+  | .nikeSK => 2
+  | .tipos => 3
+  | .monacoBetSK => 4
+  | .tipsportSK => 4
+  | .synottip => 5
+
+/-- Alphabetical tie-break key matching `select_leg_order` (`storno.py:352`):
+    `"FortunaSK" < "MonacoBetSK" < "NikeSK" < "Synottip" < "Tipos" < "TipsportSK"`. -/
+def skBookLexKey : SkBookmaker → Nat
+  | .fortunaSK => 0
+  | .monacoBetSK => 1
+  | .nikeSK => 2
+  | .synottip => 3
+  | .tipos => 4
+  | .tipsportSK => 5
+
+/-- Leg candidate input for `planLiveLegs` (`pilot_engine.py:1697-1715`). -/
+structure SkLegCandidate where
+  bookmaker : SkBookmaker
+  isLive : Bool
+  stornoVerified : Bool
+  stornoActivated : Bool
+  eventStartTs : Nat
+  ticketDeadlineTs : Option Nat
+  deriving Repr, DecidableEq
+
+/-- Effective storno deadline computed by `plan_live_legs` + `evaluate_storno_window`
+    (`storno.py:450-470`, `pilot_engine.py:1711-1712`). Uses `ticketDeadlineTs` if `some`,
+    else `nowTs + windowSec` if `cancelWindowSec = some w`, else `nowTs + 30` for
+    conditional books; capped at `eventStartTs`. -/
+def effectiveCancelDeadline (c : SkLegCandidate) (nowTs : Nat) : Option Nat :=
+  let cap := skLiveCapability c.bookmaker
+  if !cap.onlineCancelSupported then
+    none
+  else
+    let base? : Option Nat :=
+      match c.ticketDeadlineTs with
+      | some d => some d
+      | none =>
+          match cap.cancelWindowSec with
+          | some w => some (nowTs + w)
+          | none => if cap.cancelConditional then some (nowTs + 30) else none
+    match base? with
+    | none => none
+    | some base => some (if c.eventStartTs < base then c.eventStartTs else base)
+
+/-- Exact cancel-protection check mirroring `plan_live_legs` + `evaluate_storno_window`
+    with strictly positive remaining seconds (`nowTs < effectiveDeadline`). -/
+def legCancelProtectionValid (c : SkLegCandidate) (nowTs : Nat) : Bool :=
+  let cap := skLiveCapability c.bookmaker
+  if !cap.onlineCancelSupported || c.isLive || !c.stornoVerified || !c.stornoActivated then
+    false
+  else if !(nowTs < c.eventStartTs) then
+    false
+  else
+    match effectiveCancelDeadline c nowTs with
+    | none => false
+    | some eff => decide (nowTs < eff)
+
+/-- Protected-first predicate for SK leg candidates. -/
+def skLegVerifiedOnline (c : SkLegCandidate) : Bool :=
+  (skLiveCapability c.bookmaker).onlineCancelSupported &&
+    c.stornoVerified && c.stornoActivated && !c.isLive
+
+/-- Effective rank for SK leg candidates (`storno.py:335-341`). -/
+def skLegEffectiveRank (c : SkLegCandidate) : Nat :=
+  if !c.stornoVerified || c.isLive then
+    99
+  else if (skLiveCapability c.bookmaker).onlineCancelSupported && !c.stornoActivated then
+    50
+  else
+    skBookRank c.bookmaker
+
+/-- Priority group (`0` for verified online-cancellable, `1` otherwise). -/
+def skLegPriorityGroup (c : SkLegCandidate) : Nat :=
+  if skLegVerifiedOnline c then 0 else 1
+
+/-- Sort rank matching `storno.py:346`. -/
+def skLegSortRank (c : SkLegCandidate) : Nat :=
+  if skLegPriorityGroup c = 1 ∧ skLegEffectiveRank c = 50 then
+    skBookRank c.bookmaker
+  else
+    skLegEffectiveRank c
+
+/-- Total preorder matching R16 `select_leg_order` (`monacoBetSK` before `tipsportSK`). -/
+def skLegLe (a b : SkLegCandidate) : Bool :=
+  if skLegPriorityGroup a < skLegPriorityGroup b then true
+  else if skLegPriorityGroup b < skLegPriorityGroup a then false
+  else if skLegSortRank a < skLegSortRank b then true
+  else if skLegSortRank b < skLegSortRank a then false
+  else if skBookLexKey a.bookmaker < skBookLexKey b.bookmaker then true
+  else if skBookLexKey b.bookmaker < skBookLexKey a.bookmaker then false
+  else true
+
+/-- Exact Lean mirror of `plan_live_legs` (`pilot_engine.py:1697-1715`). -/
+def planLiveLegs (a b : SkLegCandidate) (nowTs : Nat) : Option (SkLegCandidate × SkLegCandidate) :=
+  if a.bookmaker == b.bookmaker then none
+  else if a.isLive || b.isLive then none
+  else if !(nowTs < a.eventStartTs) || !(nowTs < b.eventStartTs) then none
+  else
+    let pair := if skLegLe a b then (a, b) else (b, a)
+    let first := pair.1
+    let second := pair.2
+    if legCancelProtectionValid first nowTs then
+      some (first, second)
+    else if legCancelProtectionValid second nowTs then
+      some (second, first)
+    else
+      none
+
+/-- Phases of the reachable LIVE two-leg execution trace model. -/
+inductive LiveTwoLegPhase where
+  | idle
+  | planned
+  | prepared
+  | leg1Submitting
+  | leg1Confirmed
+  | leg2Submitting
+  | hedged
+  | abortedOrHalted
+  deriving Repr, DecidableEq
+
+/-- State of the reachable LIVE two-leg execution trace model. -/
+structure LiveTwoLegState where
+  phase : LiveTwoLegPhase
+  leg1 : Option SkLegCandidate
+  leg2 : Option SkLegCandidate
+  nowTs : Nat
+  stornoAvailable : Bool
+  leg1SubmitBook : Option SkBookmaker
+  deriving Repr, DecidableEq
+
+/-- Initial state before planning a LIVE two-leg pair. -/
+def LiveTwoLegState.init (nowTs : Nat) : LiveTwoLegState :=
+  { phase := .idle
+    leg1 := none
+    leg2 := none
+    nowTs := nowTs
+    stornoAvailable := false
+    leg1SubmitBook := none }
+
+/-- Operations in the reachable LIVE two-leg trace model. -/
+inductive LiveTwoLegOp where
+  | planPair (a b : SkLegCandidate)
+  | prepareComplete (stornoAvailable : Bool) (ticketDeadlineTs : Option Nat)
+  | advanceClock (newTs : Nat)
+  | beginLiveLeg1
+  | confirmLeg1
+  | beginLiveLeg2
+  | confirmLeg2
+  | abortOrHalt
+  deriving Repr, DecidableEq
+
+/-- Single-step transition mirroring `plan_live_legs` + `prepareComplete` +
+    pre-submit protection re-check (`pilot_engine.py:4110-4118`). -/
+def liveTwoLegStep (s : LiveTwoLegState) (op : LiveTwoLegOp) : LiveTwoLegState :=
+  match op with
+  | .planPair a b =>
+      match s.phase with
+      | .idle =>
+          match planLiveLegs a b s.nowTs with
+          | some (l1, l2) =>
+              { s with
+                phase := .planned
+                leg1 := some l1
+                leg2 := some l2
+                stornoAvailable := false
+                leg1SubmitBook := none }
+          | none => s
+      | _ => s
+  | .prepareComplete stornoAvail td =>
+      match s.phase, s.leg1 with
+      | .planned, some l1 =>
+          { s with
+            phase := .prepared
+            leg1 := some { l1 with ticketDeadlineTs := td }
+            stornoAvailable := stornoAvail }
+      | _, _ => s
+  | .advanceClock newTs =>
+      if s.nowTs ≤ newTs then { s with nowTs := newTs } else s
+  | .beginLiveLeg1 =>
+      match s.phase, s.leg1 with
+      | .prepared, some l1 =>
+          let cap := skLiveCapability l1.bookmaker
+          if cap.onlineCancelSupported && cap.liveAdapterUnlocked &&
+              s.stornoAvailable && legCancelProtectionValid l1 s.nowTs then
+            { s with phase := .leg1Submitting, leg1SubmitBook := some l1.bookmaker }
+          else
+            { s with phase := .abortedOrHalted }
+      | _, _ => s
+  | .confirmLeg1 =>
+      match s.phase with
+      | .leg1Submitting => { s with phase := .leg1Confirmed }
+      | _ => s
+  | .beginLiveLeg2 =>
+      match s.phase, s.leg2 with
+      | .leg1Confirmed, some l2 =>
+          if (skLiveCapability l2.bookmaker).liveAdapterUnlocked then
+            { s with phase := .leg2Submitting }
+          else
+            { s with phase := .abortedOrHalted }
+      | _, _ => s
+  | .confirmLeg2 =>
+      match s.phase with
+      | .leg2Submitting => { s with phase := .hedged }
+      | _ => s
+  | .abortOrHalt =>
+      match s.phase with
+      | .hedged => s
+      | _ => { s with phase := .abortedOrHalted }
+
+/-- Execute a list of LIVE two-leg trace operations. -/
+def runLiveTwoLegOps (s : LiveTwoLegState) : List LiveTwoLegOp → LiveTwoLegState
+  | [] => s
+  | op :: rest => runLiveTwoLegOps (liveTwoLegStep s op) rest
+
+/-- Exact 6-SK capability contract matching `LIVE_CAPABILITIES` and `STORNO_MATRIX`. -/
+theorem skLiveCapability_contract_exact :
+    allSkBookmakers.length = 6 ∧
+    (∀ b : SkBookmaker, ListMem b allSkBookmakers) ∧
+    skLiveCapability .fortunaSK = ⟨true, some 600, false, true, .either⟩ ∧
+    skLiveCapability .nikeSK = ⟨true, some 300, false, true, .either⟩ ∧
+    skLiveCapability .tipos = ⟨true, some 60, false, false, .either⟩ ∧
+    skLiveCapability .tipsportSK = ⟨true, none, true, false, .either⟩ ∧
+    skLiveCapability .monacoBetSK = ⟨true, none, true, false, .either⟩ ∧
+    skLiveCapability .synottip = ⟨false, none, false, false, .leg2Only⟩ ∧
+    (∀ b : SkBookmaker,
+      let cap := skLiveCapability b
+      let r := stornoRule b.toBookmaker
+      cap.onlineCancelSupported = r.isVerifiedOnlineCancellable ∧
+      cap.cancelWindowSec = (if r.isVerifiedOnlineCancellable then r.windowSeconds else none) ∧
+      cap.cancelConditional = r.onlineConditional ∧
+      cap.maxLegOrderRole = (if r.isVerifiedOnlineCancellable then .either else .leg2Only) ∧
+      skBookRank b = r.rank) := by
+  refine ⟨rfl, ?_, rfl, rfl, rfl, rfl, rfl, rfl, ?_⟩
+  · intro b
+    cases b
+    · exact .head _
+    · exact .tail _ (.head _)
+    · exact .tail _ (.tail _ (.head _))
+    · exact .tail _ (.tail _ (.tail _ (.head _)))
+    · exact .tail _ (.tail _ (.tail _ (.tail _ (.head _))))
+    · exact .tail _ (.tail _ (.tail _ (.tail _ (.tail _ (.head _)))))
+  · intro b
+    cases b <;> refine ⟨rfl, rfl, rfl, rfl, rfl⟩
+
+/-- `SYNOTtip` is the ONLY non-cancellable and `leg2Only` bookmaker among the 6 SK books. -/
+theorem skLiveCapability_synottip_only_non_cancellable (b : SkBookmaker) :
+    ((skLiveCapability b).onlineCancelSupported = false ↔ b = .synottip) ∧
+    ((skLiveCapability b).maxLegOrderRole = .leg2Only ↔ b = .synottip) := by
+  cases b <;> decide
+
+/-- Every unlocked LIVE adapter bookmaker is online-cancellable and permitted as either leg
+    (specifically `{fortunaSK, nikeSK}`). -/
+theorem skLiveCapability_unlocked_subset_cancellable (b : SkBookmaker) :
+    ((skLiveCapability b).liveAdapterUnlocked = true →
+      (skLiveCapability b).onlineCancelSupported = true ∧
+      (skLiveCapability b).maxLegOrderRole = .either) ∧
+    ((skLiveCapability b).liveAdapterUnlocked = true ↔ b = .fortunaSK ∨ b = .nikeSK) := by
+  cases b <;> decide
+
+/-- Helper: an expired ticket deadline (`d ≤ nowTs`) forces `legCancelProtectionValid = false`. -/
+private theorem legCancelProtectionValid_false_of_expired_deadline
+    (c : SkLegCandidate) (nowTs d : Nat)
+    (htd : c.ticketDeadlineTs = some d) (hd : d ≤ nowTs) :
+    legCancelProtectionValid c nowTs = false := by
+  unfold legCancelProtectionValid effectiveCancelDeadline
+  cases hc : (skLiveCapability c.bookmaker).onlineCancelSupported <;> simp [hc, htd]
+  intro _ _ _ _
+  split <;> omega
+
+/-- Helper: extract ordering and protection witness from `planLiveLegs = some (l1, l2)`. -/
+private theorem planLiveLegs_cases (a b l1 l2 : SkLegCandidate) (nowTs : Nat)
+    (hplan : planLiveLegs a b nowTs = some (l1, l2)) :
+    legCancelProtectionValid l1 nowTs = true ∧ ((l1 = a ∧ l2 = b) ∨ (l1 = b ∧ l2 = a)) := by
+  unfold planLiveLegs at hplan
+  dsimp only at hplan
+  split at hplan
+  · cases hplan
+  · split at hplan
+    · cases hplan
+    · split at hplan
+      · cases hplan
+      · cases hle : skLegLe a b
+        · simp only [hle, Bool.false_eq_true, ↓reduceIte] at hplan
+          cases hp1 : legCancelProtectionValid b nowTs
+          · simp only [hp1, Bool.false_eq_true, ↓reduceIte] at hplan
+            cases hp2 : legCancelProtectionValid a nowTs
+            · simp only [hp2, Bool.false_eq_true, ↓reduceIte] at hplan
+              cases hplan
+            · simp only [hp2, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hplan
+              exact ⟨hplan.1 ▸ hp2, Or.inl ⟨hplan.1.symm, hplan.2.symm⟩⟩
+          · simp only [hp1, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hplan
+            exact ⟨hplan.1 ▸ hp1, Or.inr ⟨hplan.1.symm, hplan.2.symm⟩⟩
+        · simp only [hle, ↓reduceIte] at hplan
+          cases hp1 : legCancelProtectionValid a nowTs
+          · simp only [hp1, Bool.false_eq_true, ↓reduceIte] at hplan
+            cases hp2 : legCancelProtectionValid b nowTs
+            · simp only [hp2, Bool.false_eq_true, ↓reduceIte] at hplan
+              cases hplan
+            · simp only [hp2, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hplan
+              exact ⟨hplan.1 ▸ hp2, Or.inr ⟨hplan.1.symm, hplan.2.symm⟩⟩
+          · simp only [hp1, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hplan
+            exact ⟨hplan.1 ▸ hp1, Or.inl ⟨hplan.1.symm, hplan.2.symm⟩⟩
+
+/-- `planLiveLegs` NEVER places `SYNOTtip` as Leg 1; Leg 1 is always online-cancellable
+    and has valid cancel protection at `nowTs`. -/
+theorem planLiveLegs_never_synottip_leg1 (a b l1 l2 : SkLegCandidate) (nowTs : Nat)
+    (hplan : planLiveLegs a b nowTs = some (l1, l2)) :
+    l1.bookmaker ≠ .synottip ∧
+    (skLiveCapability l1.bookmaker).onlineCancelSupported = true ∧
+    legCancelProtectionValid l1 nowTs = true := by
+  have hprot := (planLiveLegs_cases a b l1 l2 nowTs hplan).1
+  have hcap : (skLiveCapability l1.bookmaker).onlineCancelSupported = true := by
+    unfold legCancelProtectionValid at hprot
+    cases hc : (skLiveCapability l1.bookmaker).onlineCancelSupported with
+    | false => simp [hc] at hprot
+    | true => rfl
+  have hne : l1.bookmaker ≠ .synottip := by
+    intro heq
+    rw [heq] at hcap
+    cases hcap
+  exact ⟨hne, hcap, hprot⟩
+
+/-- Whenever `SYNOTtip` is one of the two legs in a successful `planLiveLegs` call,
+    `SYNOTtip` is ALWAYS placed as Leg 2 and Leg 1 is never `SYNOTtip`. -/
+theorem planLiveLegs_synottip_always_leg2 (a b l1 l2 : SkLegCandidate) (nowTs : Nat)
+    (hplan : planLiveLegs a b nowTs = some (l1, l2))
+    (hsyn : a.bookmaker = .synottip ∨ b.bookmaker = .synottip) :
+    l2.bookmaker = .synottip ∧ l1.bookmaker ≠ .synottip := by
+  have hne1 := (planLiveLegs_never_synottip_leg1 a b l1 l2 nowTs hplan).1
+  have hswap := (planLiveLegs_cases a b l1 l2 nowTs hplan).2
+  cases hswap with
+  | inl hab =>
+    cases hab with
+    | intro h1 h2 =>
+      subst h1; subst h2
+      cases hsyn with
+      | inl ha => exact absurd ha hne1
+      | inr hb => exact ⟨hb, hne1⟩
+  | inr hba =>
+    cases hba with
+    | intro h1 h2 =>
+      subst h1; subst h2
+      cases hsyn with
+      | inl ha => exact ⟨ha, hne1⟩
+      | inr hb => exact absurd hb hne1
+
+/-- `planLiveLegs` rejects pairs with no protected leg, expired event start, expired
+    ticket deadline, live legs, or duplicate bookmakers. -/
+theorem planLiveLegs_rejects_unprotected_or_expired (a b : SkLegCandidate) (nowTs : Nat) :
+    (legCancelProtectionValid a nowTs = false → legCancelProtectionValid b nowTs = false →
+      planLiveLegs a b nowTs = none) ∧
+    ((a.eventStartTs ≤ nowTs ∨ b.eventStartTs ≤ nowTs) →
+      planLiveLegs a b nowTs = none) ∧
+    ((∃ d1 d2, a.ticketDeadlineTs = some d1 ∧ d1 ≤ nowTs ∧
+               b.ticketDeadlineTs = some d2 ∧ d2 ≤ nowTs) →
+      planLiveLegs a b nowTs = none) ∧
+    ((a.isLive = true ∨ b.isLive = true) →
+      planLiveLegs a b nowTs = none) ∧
+    (a.bookmaker = b.bookmaker →
+      planLiveLegs a b nowTs = none) := by
+  have hunprot : legCancelProtectionValid a nowTs = false →
+      legCancelProtectionValid b nowTs = false →
+      planLiveLegs a b nowTs = none := by
+    intro ha hb
+    unfold planLiveLegs
+    dsimp only
+    split
+    · rfl
+    · split
+      · rfl
+      · split
+        · rfl
+        · cases hle : skLegLe a b <;> simp [hle, ha, hb]
+  refine ⟨hunprot, ?_, ?_, ?_, ?_⟩
+  · intro hst
+    unfold planLiveLegs
+    dsimp only
+    split
+    · rfl
+    · split
+      · rfl
+      · cases hst with
+        | inl h1 =>
+          have hn : ¬ (nowTs < a.eventStartTs) := by omega
+          simp [hn]
+        | inr h2 =>
+          have hn : ¬ (nowTs < b.eventStartTs) := by omega
+          simp [hn]
+  · intro hexp
+    cases hexp with
+    | intro d1 hrest =>
+      cases hrest with
+      | intro d2 h =>
+        have ⟨ha_td, hd1, hb_td, hd2⟩ := h
+        exact hunprot
+          (legCancelProtectionValid_false_of_expired_deadline a nowTs d1 ha_td hd1)
+          (legCancelProtectionValid_false_of_expired_deadline b nowTs d2 hb_td hd2)
+  · intro hlive
+    unfold planLiveLegs
+    dsimp only
+    split
+    · rfl
+    · cases hlive with
+      | inl h1 => simp [h1]
+      | inr h2 => simp [h2]
+  · intro heq
+    simp [planLiveLegs, heq]
+
+/-- Positive witness: `FortunaSK` + `NikeSK` with valid prematch storno protection
+    reaches `.hedged` with `leg1SubmitBook = some .fortunaSK`, and `monacoBetSK` precedes
+    `tipsportSK` on the R16 rank-4 tie-break. -/
+theorem liveTwoLeg_reachable_witness_hedged :
+    let fLeg : SkLegCandidate := ⟨.fortunaSK, false, true, true, 2000, none⟩
+    let nLeg : SkLegCandidate := ⟨.nikeSK, false, true, true, 2000, none⟩
+    let mLeg : SkLegCandidate := ⟨.monacoBetSK, false, true, true, 2000, none⟩
+    let tLeg : SkLegCandidate := ⟨.tipsportSK, false, true, true, 2000, none⟩
+    let sFinal := runLiveTwoLegOps (LiveTwoLegState.init 1000)
+      [ .planPair nLeg fLeg,
+        .prepareComplete true (some 1600),
+        .advanceClock 1010,
+        .beginLiveLeg1,
+        .confirmLeg1,
+        .beginLiveLeg2,
+        .confirmLeg2 ]
+    sFinal.phase = .hedged ∧
+    sFinal.leg1SubmitBook = some .fortunaSK ∧
+    (planLiveLegs tLeg mLeg 1000).map (fun p => p.1.bookmaker) = some .monacoBetSK := by
+  decide
+
+/-- Reachability invariant for `LiveTwoLegState`. -/
+private def liveTwoLegInv (s : LiveTwoLegState) : Prop :=
+  (∀ l1, s.leg1 = some l1 →
+    l1.bookmaker ≠ .synottip ∧
+    (skLiveCapability l1.bookmaker).onlineCancelSupported = true) ∧
+  (∀ b, s.leg1SubmitBook = some b →
+    b ≠ .synottip ∧
+    (skLiveCapability b).onlineCancelSupported = true ∧
+    (skLiveCapability b).liveAdapterUnlocked = true ∧
+    (skLiveCapability b).maxLegOrderRole = .either)
+
+private theorem liveTwoLegStep_preserves_inv (s : LiveTwoLegState) (op : LiveTwoLegOp)
+    (hinv : liveTwoLegInv s) :
+    liveTwoLegInv (liveTwoLegStep s op) := by
+  cases op with
+  | planPair a b =>
+    simp only [liveTwoLegStep]
+    cases hs : s.phase with
+    | idle =>
+      cases hp : planLiveLegs a b s.nowTs with
+      | none => exact hinv
+      | some pair =>
+        cases pair with
+        | mk l1 l2 =>
+          have ⟨hne, hcap, _⟩ := planLiveLegs_never_synottip_leg1 a b l1 l2 s.nowTs hp
+          refine ⟨?_, ?_⟩
+          · intro l h; simp only [Option.some.injEq] at h; subst h; exact ⟨hne, hcap⟩
+          · intro _ h; cases h
+    | planned | prepared | leg1Submitting | leg1Confirmed | leg2Submitting | hedged | abortedOrHalted =>
+      exact hinv
+  | prepareComplete sa td =>
+    simp only [liveTwoLegStep]
+    cases hs : s.phase <;> cases hl : s.leg1
+    all_goals first
+      | exact hinv
+      | (rename_i l1
+         have ⟨hne, hcap⟩ := hinv.1 l1 hl
+         refine ⟨?_, hinv.2⟩
+         intro l h; simp only [Option.some.injEq] at h; subst h; exact ⟨hne, hcap⟩)
+  | advanceClock newTs =>
+    simp only [liveTwoLegStep]
+    split
+    · exact hinv
+    · exact hinv
+  | beginLiveLeg1 =>
+    simp only [liveTwoLegStep]
+    cases hs : s.phase <;> cases hl : s.leg1
+    all_goals first
+      | exact hinv
+      | (rename_i l1
+         dsimp only
+         split
+         · rename_i hcond
+           simp only [Bool.and_eq_true] at hcond
+           have hcap : (skLiveCapability l1.bookmaker).onlineCancelSupported = true := hcond.1.1.1
+           have hunl : (skLiveCapability l1.bookmaker).liveAdapterUnlocked = true := hcond.1.1.2
+           have hrole : (skLiveCapability l1.bookmaker).maxLegOrderRole = .either :=
+             ((skLiveCapability_unlocked_subset_cancellable l1.bookmaker).1 hunl).2
+           have hne : l1.bookmaker ≠ .synottip := by
+             intro heq; rw [heq] at hcap; cases hcap
+           refine ⟨?_, ?_⟩
+           · intro l h; simp only [Option.some.injEq] at h; subst h; exact ⟨hne, hcap⟩
+           · intro b hb; simp only [Option.some.injEq] at hb; subst hb
+             exact ⟨hne, hcap, hunl, hrole⟩
+         · exact ⟨(fun l h => hinv.1 l (by rw [hl]; exact h)), hinv.2⟩)
+  | confirmLeg1 =>
+    simp only [liveTwoLegStep]
+    cases s.phase <;> exact hinv
+  | beginLiveLeg2 =>
+    simp only [liveTwoLegStep]
+    cases s.phase <;> cases s.leg2
+    all_goals first
+      | exact hinv
+      | (dsimp only; split <;> exact hinv)
+  | confirmLeg2 =>
+    simp only [liveTwoLegStep]
+    cases s.phase <;> exact hinv
+  | abortOrHalt =>
+    simp only [liveTwoLegStep]
+    cases s.phase <;> exact hinv
+
+/-- Along ANY reachable LIVE two-leg trace starting from `LiveTwoLegState.init now0`,
+    neither the planned Leg 1 nor any submitted Leg 1 is ever `SYNOTtip` or non-cancellable;
+    every submitted Leg 1 is online-cancellable, unlocked, and `either`-role. -/
+theorem liveTwoLeg_trace_never_non_cancellable_leg1 (now0 : Nat) (ops : List LiveTwoLegOp) :
+    let sf := runLiveTwoLegOps (LiveTwoLegState.init now0) ops
+    (∀ l1, sf.leg1 = some l1 →
+      l1.bookmaker ≠ .synottip ∧
+      (skLiveCapability l1.bookmaker).onlineCancelSupported = true) ∧
+    (∀ b, sf.leg1SubmitBook = some b →
+      b ≠ .synottip ∧
+      (skLiveCapability b).onlineCancelSupported = true ∧
+      (skLiveCapability b).liveAdapterUnlocked = true ∧
+      (skLiveCapability b).maxLegOrderRole = .either) := by
+  suffices ∀ s, liveTwoLegInv s → liveTwoLegInv (runLiveTwoLegOps s ops) from
+    this (LiveTwoLegState.init now0) ⟨(by intro _ h; cases h), (by intro _ h; cases h)⟩
+  induction ops with
+  | nil => intro s hs; exact hs
+  | cons op rest ih =>
+    intro s hs
+    exact ih (liveTwoLegStep s op) (liveTwoLegStep_preserves_inv s op hs)
+
+/-- If Leg 1 storno protection is unavailable or expired (ticket deadline or event start
+    reached at monotonic `newTs`), advancing the clock and running `beginLiveLeg1`
+    blocks submission and transitions to `.abortedOrHalted`. -/
+theorem liveTwoLeg_expired_protection_blocks_submit (s : LiveTwoLegState)
+    (l1 : SkLegCandidate) (newTs : Nat)
+    (hph : s.phase = .prepared)
+    (hl1 : s.leg1 = some l1)
+    (hsub0 : s.leg1SubmitBook = none)
+    (hmono : s.nowTs ≤ newTs)
+    (hbad : s.stornoAvailable = false ∨
+            (∃ d, l1.ticketDeadlineTs = some d ∧ d ≤ newTs) ∨
+            l1.eventStartTs ≤ newTs) :
+    let sAfter := runLiveTwoLegOps s [.advanceClock newTs, .beginLiveLeg1]
+    sAfter.phase = .abortedOrHalted ∧ sAfter.leg1SubmitBook = none := by
+  dsimp only [runLiveTwoLegOps, liveTwoLegStep]
+  simp only [hmono, ↓reduceIte, hph, hl1]
+  have hcond_false :
+      ((skLiveCapability l1.bookmaker).onlineCancelSupported &&
+        (skLiveCapability l1.bookmaker).liveAdapterUnlocked &&
+        s.stornoAvailable &&
+        legCancelProtectionValid l1 newTs) = false := by
+    cases hbad with
+    | inl hsa => simp [hsa]
+    | inr hrest =>
+      cases hrest with
+      | inl htd =>
+        cases htd with
+        | intro d hd =>
+          have hprot := legCancelProtectionValid_false_of_expired_deadline l1 newTs d hd.1 hd.2
+          simp [hprot]
+      | inr hst =>
+        have hprot : legCancelProtectionValid l1 newTs = false := by
+          unfold legCancelProtectionValid
+          have hn : ¬ (newTs < l1.eventStartTs) := by omega
+          simp [hn]
+        simp [hprot]
+  simp only [hcond_false, Bool.false_eq_true, ↓reduceIte]
+  exact ⟨trivial, hsub0⟩
+
+/-! ## 9. Strict LIVE Isolation from `allow_unverified_pilot` -/
+
+/-- Operating mode of the pilot engine. -/
+inductive PilotOpMode where
+  | off
+  | dryRun
+  | live
+  | halted
+  deriving Repr, DecidableEq
+
+/-- Identity verification verdicts entering `PilotGate.evaluate`
+    (`pilot_engine.py:187-192, 1349-1370, 1525-1538`). -/
+inductive IdentityVerdict where
+  | verified
+  | unverified
+  | diagnostic
+  | provisional
+  | conflict
+  | mismatch
+  | expired
+  deriving Repr, DecidableEq
+
+/-- Hard identity blocks — never overridable in any mode. -/
+def IdentityVerdict.isHardBlock : IdentityVerdict → Bool
+  | .conflict => true
+  | .mismatch => true
+  | .expired => true
+  | _ => false
+
+/-- Settlement verification verdicts entering `PilotGate.evaluate`
+    (`pilot_engine.py:1460-1476, 1560-1568`). -/
+inductive SettlementVerdict where
+  | verified
+  | unverified
+  | incompatible
+  deriving Repr, DecidableEq
+
+/-- Effective `dry_run` flag passed to `PilotGate.evaluate`
+    (`pilot_engine.py:2705`: `is_dry_run and not master_env_live_allowed`). -/
+def effectiveGateDryRun (mode : PilotOpMode) (phaseBLiveEnv : Bool) : Bool :=
+  (mode == .dryRun) && !phaseBLiveEnv
+
+/-- True when either identity or settlement is not verified. -/
+def isUnverifiedAttempt (idv : IdentityVerdict) (setv : SettlementVerdict) : Bool :=
+  (idv != .verified) || (setv != .verified)
+
+/-- Exact Lean model of the identity/settlement/mode portion of `PilotGate.evaluate`
+    (`pilot_engine.py:1249-1252, 1349-1568, 2695-2707`). -/
+def pilotGateAccepts
+    (mode : PilotOpMode) (phaseBLiveEnv allowUnverifiedPilot dryAllMatched : Bool)
+    (idv : IdentityVerdict) (setv : SettlementVerdict) (otherGuardsOk : Bool) : Bool :=
+  let effDry := effectiveGateDryRun mode phaseBLiveEnv
+  if !otherGuardsOk then false
+  else if mode == .off || mode == .halted then false
+  else if dryAllMatched && !effDry then false
+  else if idv.isHardBlock then false
+  else
+    let idOk :=
+      match idv with
+      | .verified => true
+      | .unverified | .diagnostic | .provisional =>
+          effDry && (allowUnverifiedPilot || dryAllMatched)
+      | .conflict | .mismatch | .expired => false
+    let setOk :=
+      match setv with
+      | .verified => true
+      | .unverified => effDry && (allowUnverifiedPilot || dryAllMatched)
+      | .incompatible => effDry && dryAllMatched
+    idOk && setOk
+
+/-- Exact Lean model of `_policy_blocks` at the synchronized pre-submit barrier
+    (`pilot_engine.py:3631-3653`). -/
+def policyBarrierBlocks
+    (mode : PilotOpMode) (phaseBLiveEnv allowUnverifiedPilot dryAllMatched : Bool)
+    (usedUnverifiedOverride : Bool) : Bool :=
+  let effDry := effectiveGateDryRun mode phaseBLiveEnv
+  if mode == .off || mode == .halted then true
+  else if !effDry && usedUnverifiedOverride then true
+  else if usedUnverifiedOverride && !allowUnverifiedPilot && !(effDry && dryAllMatched) then true
+  else false
+
+/-- State for the reachable LIVE-isolation trace model. -/
+structure PilotIsolationState where
+  mode : PilotOpMode
+  phaseBLiveEnv : Bool
+  allowUnverifiedPilot : Bool
+  dryAllMatched : Bool
+  gatePassed : Bool
+  gateUsedUnverified : Bool
+  liveAcceptedUnverified : Bool
+  submittedUnverifiedInLive : Bool
+  submittedVerifiedInLive : Bool
+  deriving Repr, DecidableEq
+
+/-- Initial state before any attempt. -/
+def PilotIsolationState.init (mode : PilotOpMode) (phaseBLiveEnv : Bool) : PilotIsolationState :=
+  { mode := mode
+    phaseBLiveEnv := phaseBLiveEnv
+    allowUnverifiedPilot := false
+    dryAllMatched := false
+    gatePassed := false
+    gateUsedUnverified := false
+    liveAcceptedUnverified := false
+    submittedUnverifiedInLive := false
+    submittedVerifiedInLive := false }
+
+/-- Operations in the reachable LIVE-isolation trace model.
+    Notably, `setMode` and `setPhaseBLiveEnv` deliberately leave pending `gatePassed`
+    and `gateUsedUnverified` intact to prove `policyBarrierBlocks` independently blocks
+    stale DRY-RUN approvals from crossing into LIVE. -/
+inductive PilotIsolationOp where
+  | toggleAllowUnverified (v : Bool)
+  | setDryAllMatched (v : Bool)
+  | setMode (m : PilotOpMode)
+  | setPhaseBLiveEnv (v : Bool)
+  | attemptOpportunity (idv : IdentityVerdict) (setv : SettlementVerdict) (otherGuardsOk : Bool)
+  | passBarrierAndSubmit
+  deriving Repr, DecidableEq
+
+/-- Single-step transition of the LIVE-isolation trace model. -/
+def pilotIsolationStep (s : PilotIsolationState) (op : PilotIsolationOp) : PilotIsolationState :=
+  match op with
+  | .toggleAllowUnverified v =>
+      { s with allowUnverifiedPilot := v }
+  | .setDryAllMatched v =>
+      { s with dryAllMatched := v }
+  | .setMode m =>
+      { s with mode := m }
+  | .setPhaseBLiveEnv v =>
+      { s with phaseBLiveEnv := v }
+  | .attemptOpportunity idv setv otherGuardsOk =>
+      if pilotGateAccepts s.mode s.phaseBLiveEnv s.allowUnverifiedPilot s.dryAllMatched
+          idv setv otherGuardsOk then
+        let unv := isUnverifiedAttempt idv setv
+        let isLiveEff := !effectiveGateDryRun s.mode s.phaseBLiveEnv
+        { s with
+          gatePassed := true
+          gateUsedUnverified := unv
+          liveAcceptedUnverified := s.liveAcceptedUnverified || (isLiveEff && unv) }
+      else
+        { s with gatePassed := false, gateUsedUnverified := false }
+  | .passBarrierAndSubmit =>
+      if s.gatePassed &&
+          !policyBarrierBlocks s.mode s.phaseBLiveEnv s.allowUnverifiedPilot
+            s.dryAllMatched s.gateUsedUnverified then
+        let isLiveEff := !effectiveGateDryRun s.mode s.phaseBLiveEnv
+        if isLiveEff && s.gateUsedUnverified then
+          { s with submittedUnverifiedInLive := true, gatePassed := false }
+        else if isLiveEff && !s.gateUsedUnverified then
+          { s with submittedVerifiedInLive := true, gatePassed := false }
+        else
+          { s with gatePassed := false }
+      else
+        { s with gatePassed := false }
+
+/-- Execute a list of LIVE-isolation trace operations. -/
+def runPilotIsolationOps (s : PilotIsolationState) : List PilotIsolationOp → PilotIsolationState
+  | [] => s
+  | op :: rest => runPilotIsolationOps (pilotIsolationStep s op) rest
+
+/-- Positive DRY-RUN witness: with `phaseBLiveEnv = false` and `allowUnverifiedPilot = true`,
+    diagnostic/unverified opportunities pass both `pilotGateAccepts` and `policyBarrierBlocks`. -/
+theorem dryRun_unverified_override_witness :
+    pilotGateAccepts .dryRun false true false .diagnostic .unverified true = true ∧
+    pilotGateAccepts .dryRun false true false .unverified .unverified true = true ∧
+    policyBarrierBlocks .dryRun false true false true = false := by
+  decide
+
+/-- Positive LIVE witness: a verified opportunity passes both gate and barrier and reaches
+    `submittedVerifiedInLive = true` with `submittedUnverifiedInLive = false`. -/
+theorem live_verified_opportunity_witness :
+    pilotGateAccepts .live true true false .verified .verified true = true ∧
+    pilotGateAccepts .live false false false .verified .verified true = true ∧
+    policyBarrierBlocks .live true false false false = false ∧
+    let sf := runPilotIsolationOps (PilotIsolationState.init .live true)
+      [ .attemptOpportunity .verified .verified true, .passBarrierAndSubmit ]
+    sf.submittedVerifiedInLive = true ∧ sf.submittedUnverifiedInLive = false := by
+  decide
+
+/-- In `mode = .live`, ANY non-verified identity verdict is rejected regardless of
+    `phaseBLiveEnv`, `allowUnverifiedPilot`, `dryAllMatched`, settlement, or other guards. -/
+theorem live_mode_rejects_unverified_identity
+    (phaseBLiveEnv allowUnverifiedPilot dryAllMatched otherGuardsOk : Bool)
+    (idv : IdentityVerdict) (setv : SettlementVerdict)
+    (hunv : idv ≠ .verified) :
+    pilotGateAccepts .live phaseBLiveEnv allowUnverifiedPilot dryAllMatched
+      idv setv otherGuardsOk = false := by
+  cases phaseBLiveEnv <;> cases allowUnverifiedPilot <;> cases dryAllMatched <;>
+    cases otherGuardsOk <;> cases idv <;> cases setv <;>
+    first | exact absurd rfl hunv | rfl
+
+/-- In `mode = .live`, ANY non-verified settlement verdict is rejected regardless of
+    `phaseBLiveEnv`, `allowUnverifiedPilot`, `dryAllMatched`, identity, or other guards. -/
+theorem live_mode_rejects_unverified_settlement
+    (phaseBLiveEnv allowUnverifiedPilot dryAllMatched otherGuardsOk : Bool)
+    (idv : IdentityVerdict) (setv : SettlementVerdict)
+    (hunv : setv ≠ .verified) :
+    pilotGateAccepts .live phaseBLiveEnv allowUnverifiedPilot dryAllMatched
+      idv setv otherGuardsOk = false := by
+  cases phaseBLiveEnv <;> cases allowUnverifiedPilot <;> cases dryAllMatched <;>
+    cases otherGuardsOk <;> cases idv <;> cases setv <;>
+    first | exact absurd rfl hunv | rfl
+
+/-- When `phaseBLiveEnv = true`, ANY non-verified identity or settlement is rejected
+    in EVERY mode (`off`, `dryRun`, `live`, `halted`). -/
+theorem phaseB_live_env_rejects_unverified_any_mode
+    (mode : PilotOpMode) (allowUnverifiedPilot dryAllMatched otherGuardsOk : Bool)
+    (idv : IdentityVerdict) (setv : SettlementVerdict)
+    (hunv : idv ≠ .verified ∨ setv ≠ .verified) :
+    pilotGateAccepts mode true allowUnverifiedPilot dryAllMatched
+      idv setv otherGuardsOk = false := by
+  cases mode <;> cases allowUnverifiedPilot <;> cases dryAllMatched <;>
+    cases otherGuardsOk <;> cases idv <;> cases setv <;>
+    first
+      | rfl
+      | (cases hunv with | inl h => exact absurd rfl h | inr h => exact absurd rfl h)
+
+/-- Whenever `mode = .live` or `phaseBLiveEnv = true`, `pilotGateAccepts` is completely
+    independent of `allowUnverifiedPilot`. -/
+theorem live_or_env_independent_of_allowUnverifiedPilot
+    (mode : PilotOpMode) (phaseBLiveEnv a1 a2 dryAllMatched otherGuardsOk : Bool)
+    (idv : IdentityVerdict) (setv : SettlementVerdict)
+    (hlive : mode = .live ∨ phaseBLiveEnv = true) :
+    pilotGateAccepts mode phaseBLiveEnv a1 dryAllMatched idv setv otherGuardsOk =
+    pilotGateAccepts mode phaseBLiveEnv a2 dryAllMatched idv setv otherGuardsOk := by
+  cases hlive with
+  | inl hm =>
+    subst hm
+    unfold pilotGateAccepts effectiveGateDryRun
+    cases phaseBLiveEnv <;> cases dryAllMatched <;> cases otherGuardsOk <;>
+      cases idv <;> cases setv <;> rfl
+  | inr he =>
+    subst he
+    unfold pilotGateAccepts effectiveGateDryRun
+    cases mode <;> cases dryAllMatched <;> cases otherGuardsOk <;>
+      cases idv <;> cases setv <;> rfl
+
+/-- Hard identity blocks (`conflict`, `mismatch`, `expired`) are rejected in ALL modes
+    regardless of `phaseBLiveEnv`, `allowUnverifiedPilot`, or `dryAllMatched`. -/
+theorem hard_identity_conflict_rejected_all_modes
+    (mode : PilotOpMode) (phaseBLiveEnv allowUnverifiedPilot dryAllMatched otherGuardsOk : Bool)
+    (idv : IdentityVerdict) (setv : SettlementVerdict)
+    (hhard : idv = .conflict ∨ idv = .mismatch ∨ idv = .expired) :
+    pilotGateAccepts mode phaseBLiveEnv allowUnverifiedPilot dryAllMatched
+      idv setv otherGuardsOk = false := by
+  cases mode <;> cases phaseBLiveEnv <;> cases allowUnverifiedPilot <;>
+    cases dryAllMatched <;> cases otherGuardsOk <;> cases setv <;>
+    cases hhard with
+    | inl h => subst h; rfl
+    | inr hrest => cases hrest with | inl h => subst h; rfl | inr h => subst h; rfl
+
+private theorem pilotIsolationStep_preserves_inv (s : PilotIsolationState) (op : PilotIsolationOp)
+    (hacc : s.liveAcceptedUnverified = false)
+    (hsub : s.submittedUnverifiedInLive = false) :
+    (pilotIsolationStep s op).liveAcceptedUnverified = false ∧
+    (pilotIsolationStep s op).submittedUnverifiedInLive = false := by
+  cases op with
+  | toggleAllowUnverified _ => exact ⟨hacc, hsub⟩
+  | setDryAllMatched _ => exact ⟨hacc, hsub⟩
+  | setMode _ => exact ⟨hacc, hsub⟩
+  | setPhaseBLiveEnv _ => exact ⟨hacc, hsub⟩
+  | attemptOpportunity idv setv ok =>
+    simp only [pilotIsolationStep]
+    split
+    · rename_i hgate
+      have hno : (!effectiveGateDryRun s.mode s.phaseBLiveEnv &&
+          isUnverifiedAttempt idv setv) = false := by
+        cases hmode : s.mode <;> cases henv : s.phaseBLiveEnv <;>
+          cases idv <;> cases setv <;>
+          simp [pilotGateAccepts, effectiveGateDryRun, isUnverifiedAttempt,
+            IdentityVerdict.isHardBlock, hmode, henv] at hgate ⊢
+      simp [hacc, hsub, hno]
+    · exact ⟨hacc, hsub⟩
+  | passBarrierAndSubmit =>
+    simp only [pilotIsolationStep]
+    split
+    · rename_i hpass
+      simp only [Bool.and_eq_true, Bool.not_eq_true'] at hpass
+      have hbar := hpass.2
+      have hno : (!effectiveGateDryRun s.mode s.phaseBLiveEnv && s.gateUsedUnverified) = false := by
+        cases hmode : s.mode <;> cases henv : s.phaseBLiveEnv <;>
+          cases hallow : s.allowUnverifiedPilot <;> cases hd : s.dryAllMatched <;>
+          cases hunv : s.gateUsedUnverified <;>
+          simp [policyBarrierBlocks, effectiveGateDryRun, hmode, henv, hallow, hd, hunv] at hbar ⊢
+      split
+      · rename_i hbad
+        simp [hno] at hbad
+      · split <;> exact ⟨hacc, hsub⟩
+    · exact ⟨hacc, hsub⟩
+
+/-- Along ANY trace of mode switches, `phaseBLiveEnv` flips, `allowUnverifiedPilot`
+    toggles, opportunity attempts, and barrier checks (even without clearing stale
+    `gatePassed`), an unverified opportunity is NEVER accepted or submitted in LIVE. -/
+theorem live_isolation_trace_never_accepts_unverified
+    (mode0 : PilotOpMode) (env0 : Bool) (ops : List PilotIsolationOp) :
+    let sf := runPilotIsolationOps (PilotIsolationState.init mode0 env0) ops
+    sf.liveAcceptedUnverified = false ∧ sf.submittedUnverifiedInLive = false := by
+  suffices ∀ s, s.liveAcceptedUnverified = false → s.submittedUnverifiedInLive = false →
+      (runPilotIsolationOps s ops).liveAcceptedUnverified = false ∧
+      (runPilotIsolationOps s ops).submittedUnverifiedInLive = false from
+    this (PilotIsolationState.init mode0 env0) rfl rfl
+  induction ops with
+  | nil => intro s h1 h2; exact ⟨h1, h2⟩
+  | cons op rest ih =>
+    intro s h1 h2
+    have hstep := pilotIsolationStep_preserves_inv s op h1 h2
+    exact ih (pilotIsolationStep s op) hstep.1 hstep.2
+
+/-! ## 10. Ownership-Verified Betslip Clearing (P1-5 Safety) -/
+
+/-- Mode under which betslip clearing runs (`clear_prepared_leg` vs `clear_owned_leg`). -/
+inductive BetslipClearMode where
+  | dryRun
+  | live
+  deriving Repr, DecidableEq
+
+/-- Ownership tag for each leg currently present on a browser betslip. -/
+inductive SlipLegOwner where
+  | owned (key : Nat)
+  | foreign (key : Nat)
+  | ambiguous
+  deriving Repr, DecidableEq
+
+/-- True iff a slip leg is foreign or ambiguous (must never be removed). -/
+def isForeignOrAmbiguous : SlipLegOwner → Bool
+  | .foreign _ => true
+  | .ambiguous => true
+  | .owned _ => false
+
+/-- Ownership proof supplied to `clearBetslipStep` (`adapters/base.py:4904-4929`).
+    `durableDryMark` models `_LegMark` from interrupted DRY-RUN cleanup and is
+    strictly forbidden in `live` mode. -/
+inductive ClearProof where
+  | noProof
+  | preparedLeg (key : Nat) (labelsOk : Bool) (identityValid : Bool) (statusSafe : Bool)
+  | durableDryMark (key : Nat) (labelsOk : Bool) (fromOtherAttempt : Bool)
+  deriving Repr, DecidableEq
+
+/-- Slot lifecycle (`active` vs retired/quarantined via `retire_slot`). -/
+inductive SlotLifecycle where
+  | active
+  | retiredQuarantined
+  deriving Repr, DecidableEq
+
+/-- Model of one managed browser betslip slot (`phaseb-exec-broker:2269-2299`). -/
+structure BetslipSlot where
+  lifecycle : SlotLifecycle
+  legs : List SlipLegOwner
+  betslipClean : Bool
+  sessionHealthy : Bool
+  cdpAlive : Bool
+  safeRemoveControl : Bool
+  deriving Repr, DecidableEq
+
+/-- Proof-authorization check mirroring `clear_prepared_leg` and `clear_owned_leg`
+    (`adapters/base.py:4904-4968`). `durableDryMark` is accepted ONLY in `dryRun`. -/
+def proofAuthorizesKey (mode : BetslipClearMode) (proof : ClearProof) (k : Nat) : Bool :=
+  match proof with
+  | .noProof => false
+  | .preparedLeg pk labelsOk identityValid statusSafe =>
+      decide (pk = k) && labelsOk && identityValid && statusSafe
+  | .durableDryMark pk labelsOk fromOtherAttempt =>
+      (mode == .dryRun) && decide (pk = k) && labelsOk && !fromOtherAttempt
+
+/-- Exact single-step ownership-verified betslip clear (`adapters/base.py:4939-4972`,
+    `phaseb-exec-broker:2269-2299`). -/
+def clearBetslipStep (mode : BetslipClearMode) (slot : BetslipSlot) (proof : ClearProof) :
+    BetslipSlot × Bool :=
+  if slot.lifecycle == .retiredQuarantined || !slot.cdpAlive then
+    (slot, false)
+  else
+    match slot.legs with
+    | [] => ({ slot with betslipClean := true }, true)
+    | [.owned k] =>
+        if slot.sessionHealthy && slot.safeRemoveControl && proofAuthorizesKey mode proof k then
+          ({ slot with legs := [], betslipClean := true }, true)
+        else
+          ({ slot with lifecycle := .retiredQuarantined, betslipClean := false }, false)
+    | _ =>
+        ({ slot with lifecycle := .retiredQuarantined, betslipClean := false }, false)
+
+/-- Trace operations over a managed browser betslip slot. -/
+inductive ClearTraceOp where
+  | prepareOwned (key : Nat)
+  | injectForeign (key : Nat)
+  | injectForeignBesideOwned (ownedKey foreignKey : Nat)
+  | injectAmbiguous
+  | runClear (mode : BetslipClearMode) (proof : ClearProof)
+  | finishAttemptClear (mode : BetslipClearMode) (proof : ClearProof)
+  | cdpDrop
+  deriving Repr, DecidableEq
+
+/-- Single-step transition for the betslip clear trace model. -/
+def applyClearTraceOp (slot : BetslipSlot) (op : ClearTraceOp) : BetslipSlot :=
+  match op with
+  | .prepareOwned k =>
+      if slot.lifecycle == .active && slot.cdpAlive then
+        { slot with legs := slot.legs ++ [.owned k], betslipClean := false }
+      else
+        slot
+  | .injectForeign k =>
+      { slot with legs := slot.legs ++ [.foreign k], betslipClean := false }
+  | .injectForeignBesideOwned ok fk =>
+      { slot with legs := slot.legs ++ [.owned ok, .foreign fk], betslipClean := false }
+  | .injectAmbiguous =>
+      { slot with legs := slot.legs ++ [.ambiguous], betslipClean := false }
+  | .runClear mode proof =>
+      (clearBetslipStep mode slot proof).1
+  | .finishAttemptClear mode proof =>
+      let r := clearBetslipStep mode slot proof
+      if r.2 then r.1
+      else if slot.lifecycle == .active && slot.cdpAlive then
+        { r.1 with lifecycle := .retiredQuarantined, betslipClean := false }
+      else
+        r.1
+  | .cdpDrop =>
+      { slot with cdpAlive := false, betslipClean := false }
+
+/-- Execute a sequence of betslip clear trace operations. -/
+def runClearTrace (slot : BetslipSlot) : List ClearTraceOp → BetslipSlot
+  | [] => slot
+  | op :: rest => runClearTrace (applyClearTraceOp slot op) rest
+
+private theorem listMem_append_left {α : Type} {x : α} {xs ys : List α}
+    (h : ListMem x xs) : ListMem x (xs ++ ys) := by
+  induction h with
+  | head rest => exact .head (rest ++ ys)
+  | tail y _ ih => exact .tail y ih
+
+private theorem clearBetslipStep_preserves_non_owned
+    (mode : BetslipClearMode) (slot : BetslipSlot) (proof : ClearProof)
+    (x : SlipLegOwner) (hno : isForeignOrAmbiguous x = true)
+    (hmem : ListMem x slot.legs) :
+    (clearBetslipStep mode slot proof).2 = false ∧
+    (clearBetslipStep mode slot proof).1.legs = slot.legs ∧
+    ListMem x (clearBetslipStep mode slot proof).1.legs := by
+  unfold clearBetslipStep
+  split
+  · exact ⟨rfl, rfl, hmem⟩
+  · cases hl : slot.legs with
+    | nil =>
+      rw [hl] at hmem
+      cases hmem
+    | cons y rest =>
+      cases y with
+      | owned k =>
+        cases rest with
+        | nil =>
+          rw [hl] at hmem
+          cases hmem with
+          | head _ => cases hno
+          | tail _ h2 => cases h2
+        | cons z zs =>
+          simp only [hl] at hmem ⊢
+          exact ⟨trivial, trivial, hmem⟩
+      | foreign fk =>
+        simp only [hl] at hmem ⊢
+        exact ⟨trivial, trivial, hmem⟩
+      | ambiguous =>
+        simp only [hl] at hmem ⊢
+        exact ⟨trivial, trivial, hmem⟩
+
+private theorem clearBetslipStep_filter_eq
+    (mode : BetslipClearMode) (slot : BetslipSlot) (proof : ClearProof) :
+    (clearBetslipStep mode slot proof).1.legs.filter isForeignOrAmbiguous =
+    slot.legs.filter isForeignOrAmbiguous := by
+  unfold clearBetslipStep
+  split
+  · rfl
+  · cases hl : slot.legs with
+    | nil => rfl
+    | cons y rest =>
+      cases y with
+      | owned k =>
+        cases rest with
+        | nil =>
+          dsimp only
+          split <;> rfl
+        | cons z zs => rfl
+      | foreign fk => rfl
+      | ambiguous => rfl
+
+/-- Positive witness: a single owned leg with valid proof is cleanly removed in both
+    `live` (via `preparedLeg`) and `dryRun` (via `preparedLeg` and `durableDryMark`). -/
+theorem clear_owned_single_leg_witness_dry_and_live :
+    let slot : BetslipSlot := ⟨.active, [.owned 42], false, true, true, true⟩
+    let rLive := clearBetslipStep .live slot (.preparedLeg 42 true true true)
+    let rDryPrep := clearBetslipStep .dryRun slot (.preparedLeg 42 true true true)
+    let rDryMark := clearBetslipStep .dryRun slot (.durableDryMark 42 true false)
+    rLive.2 = true ∧ rLive.1.legs = [] ∧ rLive.1.betslipClean = true ∧
+    rDryPrep.2 = true ∧ rDryPrep.1.legs = [] ∧ rDryPrep.1.betslipClean = true ∧
+    rDryMark.2 = true ∧ rDryMark.1.legs = [] ∧ rDryMark.1.betslipClean = true := by
+  decide
+
+/-- `clearBetslipStep` NEVER deletes a foreign leg (whether alone or alongside other legs). -/
+theorem clear_never_deletes_foreign_leg
+    (mode : BetslipClearMode) (slot : BetslipSlot) (proof : ClearProof) (fk : Nat)
+    (hmem : ListMem (.foreign fk) slot.legs) :
+    (clearBetslipStep mode slot proof).2 = false ∧
+    (clearBetslipStep mode slot proof).1.legs = slot.legs ∧
+    ListMem (.foreign fk) (clearBetslipStep mode slot proof).1.legs :=
+  clearBetslipStep_preserves_non_owned mode slot proof (.foreign fk) rfl hmem
+
+/-- `clearBetslipStep` NEVER deletes an ambiguous leg. -/
+theorem clear_never_deletes_ambiguous_leg
+    (mode : BetslipClearMode) (slot : BetslipSlot) (proof : ClearProof)
+    (hmem : ListMem .ambiguous slot.legs) :
+    (clearBetslipStep mode slot proof).2 = false ∧
+    (clearBetslipStep mode slot proof).1.legs = slot.legs ∧
+    ListMem .ambiguous (clearBetslipStep mode slot proof).1.legs :=
+  clearBetslipStep_preserves_non_owned mode slot proof .ambiguous rfl hmem
+
+/-- Even with a single owned leg, missing/invalid proof, unhealthy session, or unsafe
+    remove control leaves the betslip intact, returns `false`, and quarantines the slot. -/
+theorem clear_unproven_leaves_betslip_intact_and_quarantines
+    (mode : BetslipClearMode) (slot : BetslipSlot) (proof : ClearProof) (k : Nat)
+    (hact : slot.lifecycle = .active)
+    (hcdp : slot.cdpAlive = true)
+    (hleg : slot.legs = [.owned k])
+    (hbad : slot.sessionHealthy = false ∨ slot.safeRemoveControl = false ∨
+            proofAuthorizesKey mode proof k = false) :
+    clearBetslipStep mode slot proof =
+      ({ slot with lifecycle := .retiredQuarantined, betslipClean := false }, false) := by
+  unfold clearBetslipStep
+  simp only [hact, hcdp, hleg]
+  cases hbad with
+  | inl hh => simp [hh]
+  | inr hrest =>
+    cases hrest with
+    | inl hc => simp [hc]
+    | inr hp => simp [hp]
+
+/-- Any multi-leg betslip (`legs.length ≥ 2`) is NEVER cleared; every leg stays intact
+    and an active CDP-alive slot is quarantined. -/
+theorem clear_multi_leg_never_deletes_any_leg
+    (mode : BetslipClearMode) (slot : BetslipSlot) (proof : ClearProof)
+    (hmulti : 2 ≤ slot.legs.length) :
+    (clearBetslipStep mode slot proof).2 = false ∧
+    (clearBetslipStep mode slot proof).1.legs = slot.legs ∧
+    (slot.lifecycle = .active → slot.cdpAlive = true →
+      (clearBetslipStep mode slot proof).1.lifecycle = .retiredQuarantined ∧
+      (clearBetslipStep mode slot proof).1.betslipClean = false) := by
+  unfold clearBetslipStep
+  cases hl : slot.legs with
+  | nil => rw [hl] at hmulti; simp at hmulti
+  | cons x rest =>
+    cases rest with
+    | nil => rw [hl] at hmulti; simp at hmulti
+    | cons y ys =>
+      cases x <;>
+        (cases hlc : slot.lifecycle <;> cases hcdp : slot.cdpAlive <;>
+          simp [hlc, hcdp, hl])
+
+/-- A `durableDryMark` proof is strictly rejected in `live` mode and quarantines
+    any active CDP-alive non-empty slot while leaving all legs intact. -/
+theorem live_clear_rejects_durable_dry_mark
+    (slot : BetslipSlot) (pk k : Nat) (labelsOk fromOtherAttempt : Bool) :
+    proofAuthorizesKey .live (.durableDryMark pk labelsOk fromOtherAttempt) k = false ∧
+    (slot.legs ≠ [] →
+      (clearBetslipStep .live slot (.durableDryMark pk labelsOk fromOtherAttempt)).2 = false ∧
+      (clearBetslipStep .live slot (.durableDryMark pk labelsOk fromOtherAttempt)).1.legs = slot.legs ∧
+      (slot.lifecycle = .active → slot.cdpAlive = true →
+        (clearBetslipStep .live slot (.durableDryMark pk labelsOk fromOtherAttempt)).1.lifecycle =
+          .retiredQuarantined ∧
+        (clearBetslipStep .live slot (.durableDryMark pk labelsOk fromOtherAttempt)).1.betslipClean =
+          false)) := by
+  have hp : ∀ key, proofAuthorizesKey .live (.durableDryMark pk labelsOk fromOtherAttempt) key = false := by
+    intro key; simp [proofAuthorizesKey]
+  refine ⟨hp k, ?_⟩
+  intro hne
+  unfold clearBetslipStep
+  cases hl : slot.legs with
+  | nil => exact absurd hl hne
+  | cons x rest =>
+    cases x with
+    | owned ok =>
+      cases rest with
+      | nil =>
+        cases hlc : slot.lifecycle <;> cases hcdp : slot.cdpAlive <;>
+          simp [hlc, hcdp, hl, hp ok]
+      | cons y ys =>
+        cases hlc : slot.lifecycle <;> cases hcdp : slot.cdpAlive <;>
+          simp [hlc, hcdp, hl]
+    | foreign fk =>
+      cases hlc : slot.lifecycle <;> cases hcdp : slot.cdpAlive <;>
+        simp [hlc, hcdp, hl]
+    | ambiguous =>
+      cases hlc : slot.lifecycle <;> cases hcdp : slot.cdpAlive <;>
+        simp [hlc, hcdp, hl]
+
+private theorem list_filter_append_length_ge (xs ys : List SlipLegOwner) :
+    (xs.filter isForeignOrAmbiguous).length ≤ ((xs ++ ys).filter isForeignOrAmbiguous).length := by
+  induction xs with
+  | nil => simp
+  | cons x rest ih =>
+    simp only [List.cons_append, List.filter_cons]
+    cases hx : isForeignOrAmbiguous x <;> simp [hx] <;> omega
+
+/-- Across ANY trace of preparations, foreign/ambiguous injections (alone or beside owned
+    legs), clear attempts, finish cleanups, and CDP drops, EVERY foreign and ambiguous leg
+    is preserved and their count never decreases. -/
+theorem clear_trace_preserves_all_foreign_and_ambiguous_legs
+    (slot : BetslipSlot) (ops : List ClearTraceOp) :
+    (∀ x, isForeignOrAmbiguous x = true →
+      ListMem x slot.legs → ListMem x (runClearTrace slot ops).legs) ∧
+    (slot.legs.filter isForeignOrAmbiguous).length ≤
+      ((runClearTrace slot ops).legs.filter isForeignOrAmbiguous).length := by
+  induction ops generalizing slot with
+  | nil => exact ⟨fun _ _ hm => hm, Nat.le_refl _⟩
+  | cons op rest ih =>
+    simp only [runClearTrace]
+    have hstep_mem : ∀ x, isForeignOrAmbiguous x = true →
+        ListMem x slot.legs → ListMem x (applyClearTraceOp slot op).legs := by
+      intro x hno hmem
+      cases op with
+      | prepareOwned k =>
+        dsimp only [applyClearTraceOp]
+        split
+        · exact listMem_append_left hmem
+        · exact hmem
+      | injectForeign k =>
+        exact listMem_append_left hmem
+      | injectForeignBesideOwned ok fk =>
+        exact listMem_append_left hmem
+      | injectAmbiguous =>
+        exact listMem_append_left hmem
+      | runClear mode proof =>
+        exact (clearBetslipStep_preserves_non_owned mode slot proof x hno hmem).2.2
+      | finishAttemptClear mode proof =>
+        dsimp only [applyClearTraceOp]
+        have hp := clearBetslipStep_preserves_non_owned mode slot proof x hno hmem
+        simp only [hp.1, Bool.false_eq_true, ↓reduceIte]
+        split
+        · exact hp.2.2
+        · exact hp.2.2
+      | cdpDrop =>
+        exact hmem
+    have hstep_len : (slot.legs.filter isForeignOrAmbiguous).length ≤
+        ((applyClearTraceOp slot op).legs.filter isForeignOrAmbiguous).length := by
+      cases op with
+      | prepareOwned k =>
+        dsimp only [applyClearTraceOp]
+        split
+        · exact list_filter_append_length_ge slot.legs [.owned k]
+        · exact Nat.le_refl _
+      | injectForeign k =>
+        exact list_filter_append_length_ge slot.legs [.foreign k]
+      | injectForeignBesideOwned ok fk =>
+        exact list_filter_append_length_ge slot.legs [.owned ok, .foreign fk]
+      | injectAmbiguous =>
+        exact list_filter_append_length_ge slot.legs [.ambiguous]
+      | runClear mode proof =>
+        dsimp only [applyClearTraceOp]
+        rw [clearBetslipStep_filter_eq]
+        exact Nat.le_refl _
+      | finishAttemptClear mode proof =>
+        dsimp only [applyClearTraceOp]
+        split
+        · rw [clearBetslipStep_filter_eq]
+          exact Nat.le_refl _
+        · split
+          · dsimp only
+            rw [clearBetslipStep_filter_eq]
+            exact Nat.le_refl _
+          · rw [clearBetslipStep_filter_eq]
+            exact Nat.le_refl _
+      | cdpDrop =>
+        exact Nat.le_refl _
+    have hrest := ih (applyClearTraceOp slot op)
+    exact ⟨fun x hno hm => hrest.1 x hno (hstep_mem x hno hm), Nat.le_trans hstep_len hrest.2⟩
+
 end Surebet.ExecutionStateMachine
 
 /-! ## Axiom Verification (`#print axioms` for every public theorem) -/
@@ -2517,3 +3845,27 @@ end Surebet.ExecutionStateMachine
 #print axioms Surebet.ExecutionStateMachine.r21_count_monotone
 #print axioms Surebet.ExecutionStateMachine.r21_day_trace_bounded
 #print axioms Surebet.ExecutionStateMachine.r21_journal_uncertain_guard
+#print axioms Surebet.ExecutionStateMachine.skLiveCapability_contract_exact
+#print axioms Surebet.ExecutionStateMachine.skLiveCapability_synottip_only_non_cancellable
+#print axioms Surebet.ExecutionStateMachine.skLiveCapability_unlocked_subset_cancellable
+#print axioms Surebet.ExecutionStateMachine.planLiveLegs_never_synottip_leg1
+#print axioms Surebet.ExecutionStateMachine.planLiveLegs_synottip_always_leg2
+#print axioms Surebet.ExecutionStateMachine.planLiveLegs_rejects_unprotected_or_expired
+#print axioms Surebet.ExecutionStateMachine.liveTwoLeg_reachable_witness_hedged
+#print axioms Surebet.ExecutionStateMachine.liveTwoLeg_trace_never_non_cancellable_leg1
+#print axioms Surebet.ExecutionStateMachine.liveTwoLeg_expired_protection_blocks_submit
+#print axioms Surebet.ExecutionStateMachine.dryRun_unverified_override_witness
+#print axioms Surebet.ExecutionStateMachine.live_verified_opportunity_witness
+#print axioms Surebet.ExecutionStateMachine.live_mode_rejects_unverified_identity
+#print axioms Surebet.ExecutionStateMachine.live_mode_rejects_unverified_settlement
+#print axioms Surebet.ExecutionStateMachine.phaseB_live_env_rejects_unverified_any_mode
+#print axioms Surebet.ExecutionStateMachine.live_or_env_independent_of_allowUnverifiedPilot
+#print axioms Surebet.ExecutionStateMachine.hard_identity_conflict_rejected_all_modes
+#print axioms Surebet.ExecutionStateMachine.live_isolation_trace_never_accepts_unverified
+#print axioms Surebet.ExecutionStateMachine.clear_owned_single_leg_witness_dry_and_live
+#print axioms Surebet.ExecutionStateMachine.clear_never_deletes_foreign_leg
+#print axioms Surebet.ExecutionStateMachine.clear_never_deletes_ambiguous_leg
+#print axioms Surebet.ExecutionStateMachine.clear_unproven_leaves_betslip_intact_and_quarantines
+#print axioms Surebet.ExecutionStateMachine.clear_multi_leg_never_deletes_any_leg
+#print axioms Surebet.ExecutionStateMachine.live_clear_rejects_durable_dry_mark
+#print axioms Surebet.ExecutionStateMachine.clear_trace_preserves_all_foreign_and_ambiguous_legs

@@ -1020,6 +1020,2007 @@ theorem same_direction_legs_never_conflict (openBook : Nat) (orient : Orientatio
         exact hall b' d' (ListMem.tail (b, d) hmem') hb'
       simp [hhd, hrest]
 
+/-! ## 6. R34b-R35 `pilot_ledger` Exposure Conservation, Idempotency, `AMBIGUOUS_SUBMIT`, `PARTIAL_ACCEPT`, Cancel Recovery & HALT -/
+
+/-- Canonical SK bookmakers modeled in `pilot_store.pilot_exposure_limits` and
+    `pilot_ledger._CANON_TO_BT_BOOK`. -/
+inductive PilotBook where
+  | fortuna
+  | nike
+  | tipos
+  | tipsport
+  | monacobet
+  | synottip
+  deriving Repr, DecidableEq
+
+/-- Complete enumeration of `PilotBook`. -/
+def allPilotBooks : List PilotBook :=
+  [.fortuna, .nike, .tipos, .tipsport, .monacobet, .synottip]
+
+/-- Dispatch phase in `pilot_store.pilot_submit_intents`. -/
+inductive SubmitPhase where
+  | leg1
+  | leg2
+  deriving Repr, DecidableEq
+
+/-- Submit outcome lifecycle for a pilot submit intent.
+    Note: uses `partialAccept` to avoid Lean's `partial` keyword. -/
+inductive SubmitOutcome where
+  | pending
+  | accepted
+  | rejected
+  | partialAccept
+  | ambiguousSubmit
+  deriving Repr, DecidableEq
+
+/-- Settlement state of a pilot ticket (`pilot_ledger.reconcile_ticket` and
+    `record_leg1_storno_confirmed`). -/
+inductive TicketSettlement where
+  | openTicket
+  | postponed
+  | won
+  | lost
+  | void
+  | push
+  | refund
+  | stornoConfirmed
+  deriving Repr, DecidableEq
+
+/-- Recovery mode tracked alongside `halted`. -/
+inductive RecoveryStatus where
+  | running
+  | leg1CancelRecovery
+  | halted
+  deriving Repr, DecidableEq
+
+/-- One durable ticket / submit-intent row in the abstract `pilot_ledger` model. -/
+structure PilotLedgerTicket where
+  tid : Nat
+  oppHash : Nat
+  phase : SubmitPhase
+  book : PilotBook
+  plannedCents : Nat
+  acceptedCents : Nat
+  observedCents : Nat
+  submitOutcome : SubmitOutcome
+  settlement : TicketSettlement
+  deriving Repr, DecidableEq
+
+/-- Worst-case EUR-cent exposure contribution of a single ticket.
+    - Pending / ambiguous submissions reserve `max(plannedCents, observedCents)`.
+    - Rejected submissions contribute `0`.
+    - Accepted / partial-accept submissions retain `acceptedCents` while `openTicket`
+      or `postponed`, and drop to `0` only upon verified settlement or storno. -/
+def ticketWorstCaseExposure (t : PilotLedgerTicket) : Nat :=
+  match t.submitOutcome with
+  | .pending => Nat.max t.plannedCents t.observedCents
+  | .ambiguousSubmit => Nat.max t.plannedCents t.observedCents
+  | .rejected => 0
+  | .accepted =>
+      match t.settlement with
+      | .openTicket => t.acceptedCents
+      | .postponed => t.acceptedCents
+      | .won | .lost | .void | .push | .refund | .stornoConfirmed => 0
+  | .partialAccept =>
+      match t.settlement with
+      | .openTicket => t.acceptedCents
+      | .postponed => t.acceptedCents
+      | .won | .lost | .void | .push | .refund | .stornoConfirmed => 0
+
+/-- Per-bookmaker worst-case exposure (`pilot_ledger.exposure_cents`). -/
+def bookWorstCaseExposure : List PilotLedgerTicket → PilotBook → Nat
+  | [], _ => 0
+  | t :: rest, b =>
+      (if t.book = b then ticketWorstCaseExposure t else 0) + bookWorstCaseExposure rest b
+
+/-- Global worst-case exposure across all tickets. -/
+def globalWorstCaseExposure : List PilotLedgerTicket → Nat
+  | [] => 0
+  | t :: rest => ticketWorstCaseExposure t + globalWorstCaseExposure rest
+
+/-- Sum of per-bookmaker worst-case exposures across an explicit book list. -/
+def sumBooksExposure (tickets : List PilotLedgerTicket) : List PilotBook → Nat
+  | [] => 0
+  | b :: bs => bookWorstCaseExposure tickets b + sumBooksExposure tickets bs
+
+/-- Complete abstract state of the R34b-R35 pilot ledger and submit-intent store. -/
+structure PilotLedgerState where
+  bookCap : PilotBook → Nat
+  globalCap : Nat
+  tickets : List PilotLedgerTicket
+  claimedKeys : List (Nat × SubmitPhase)
+  recovery : RecoveryStatus
+  halted : Bool
+  realizedPnl : Int
+
+/-- Initial clean pilot ledger state with zero tickets, zero claims, and running mode. -/
+def PilotLedgerState.init (bookCap : PilotBook → Nat) (globalCap : Nat) : PilotLedgerState where
+  bookCap := bookCap
+  globalCap := globalCap
+  tickets := []
+  claimedKeys := []
+  recovery := .running
+  halted := false
+  realizedPnl := 0
+
+/-- Per-bookmaker and global worst-case exposure cap invariant. -/
+def PilotLedgerState.capsOk (s : PilotLedgerState) : Prop :=
+  (∀ b : PilotBook, bookWorstCaseExposure s.tickets b ≤ s.bookCap b) ∧
+  globalWorstCaseExposure s.tickets ≤ s.globalCap
+
+/-- Decidable check whether `(oppHash, phase)` has already been irrevocably claimed
+    (`UNIQUE(opportunity_hash, phase)` in `pilot_store.pilot_submit_intents`). -/
+def keyClaimed : List (Nat × SubmitPhase) → Nat → SubmitPhase → Bool
+  | [], _, _ => false
+  | (h, p) :: rest, oppHash, phase =>
+      if h = oppHash ∧ p = phase then true else keyClaimed rest oppHash phase
+
+/-- Whether a ticket represents an unresolved submit blocking further dispatch. -/
+def isUnresolvedSubmit (t : PilotLedgerTicket) : Bool :=
+  match t.submitOutcome with
+  | .pending => true
+  | .ambiguousSubmit => true
+  | .accepted => false
+  | .rejected => false
+  | .partialAccept => false
+
+/-- True iff no ticket is in `.pending` or `.ambiguousSubmit`. -/
+def noUnresolvedSubmit : List PilotLedgerTicket → Bool
+  | [] => true
+  | t :: rest => !(isUnresolvedSubmit t) && noUnresolvedSubmit rest
+
+/-- True iff at least one ticket is in `.pending` or `.ambiguousSubmit`. -/
+def hasUnresolvedOrPending : List PilotLedgerTicket → Bool
+  | [] => false
+  | t :: rest => isUnresolvedSubmit t || hasUnresolvedOrPending rest
+
+/-- Whether a ticket ID is already present in `tickets`. -/
+def hasTid : List PilotLedgerTicket → Nat → Bool
+  | [], _ => false
+  | t :: rest, tid => if t.tid = tid then true else hasTid rest tid
+
+/-- Lookup the first ticket matching `tid`. -/
+def findTicket : List PilotLedgerTicket → Nat → Option PilotLedgerTicket
+  | [], _ => none
+  | t :: rest, tid => if t.tid = tid then some t else findTicket rest tid
+
+/-- Total map over ticket rows (self-contained core helper). -/
+def mapTickets (f : PilotLedgerTicket → PilotLedgerTicket) :
+    List PilotLedgerTicket → List PilotLedgerTicket
+  | [] => []
+  | t :: rest => f t :: mapTickets f rest
+
+/-- Pointwise update of the first ticket matching `tid` (matching `findTicket` lookup
+    semantics so no shadowed duplicate row can ever be mutated). -/
+def updateTicket : List PilotLedgerTicket → Nat →
+    (PilotLedgerTicket → PilotLedgerTicket) → List PilotLedgerTicket
+  | [], _, _ => []
+  | t :: rest, tid, f =>
+      if t.tid = tid then f t :: rest else t :: updateTicket rest tid f
+
+/-- Crash-restart transformation on a single ticket: `.pending` becomes
+    `.ambiguousSubmit` while preserving `plannedCents`, `observedCents`, and exposure. -/
+def crashTicket (t : PilotLedgerTicket) : PilotLedgerTicket :=
+  if t.submitOutcome = .pending then
+    { t with submitOutcome := .ambiguousSubmit }
+  else
+    t
+
+/-- Atomic transitions modeling `pilot_store`, `pilot_ledger`, and `pilot_engine`
+    including submit claims, fills, ambiguous submits, cancel recovery, settlement,
+    process crash/restart, and halt acknowledgement. -/
+inductive PilotLedgerOp where
+  | claimLeg1 (tid oppHash : Nat) (b1 b2 : PilotBook) (s1 s2 : Nat)
+  | resolveLeg1Accepted (tid acc : Nat)
+  | resolveLeg1PartialAccept (tid acc : Nat) (cancelWindowOpen : Bool)
+  | resolveLeg1Rejected (tid : Nat)
+  | resolveLeg1Ambiguous (tid obs : Nat)
+  | claimLeg2 (tid oppHash leg1Tid : Nat) (b2 : PilotBook) (s2 : Nat)
+  | resolveLeg2Accepted (tid acc : Nat)
+  | resolveLeg2Rejected (tid : Nat) (cancelWindowOpen : Bool)
+  | resolveLeg2PartialAccept (tid acc : Nat)
+  | resolveLeg2Ambiguous (tid obs : Nat)
+  | completeLeg1CancelRecovery (leg1Tid : Nat) (dualProofValid : Bool)
+  | reconcileTicket (tid : Nat) (outcome : TicketSettlement) (grossCents : Nat) (hasIndependentCredit : Bool)
+  | reconcileAmbiguous (tid : Nat) (wasAccepted : Bool) (accCents : Nat)
+  | processCrashRestart
+  | acknowledgeHalt
+  deriving Repr, DecidableEq
+
+/-- Total fail-closed single-step transition semantics for the pilot ledger.
+    Note: `resolveLeg1Ambiguous` and `resolveLeg2Ambiguous` enforce `obs ≤ plannedCents`
+    for the cap-bounded transition model; in Python (`pilot_ledger.py`/`pilot_engine.py`),
+    an unbounded overfill above `plannedCents` records `observed_cents` and latches `HALT`,
+    blocking all further submits until manually reconciled. -/
+def pilotLedgerStep (s : PilotLedgerState) (op : PilotLedgerOp) : PilotLedgerState :=
+  match op with
+  | .claimLeg1 tid oppHash b1 b2 s1 s2 =>
+      if s.halted = false ∧ s.recovery = .running ∧
+         noUnresolvedSubmit s.tickets = true ∧
+         keyClaimed s.claimedKeys oppHash .leg1 = false ∧
+         hasTid s.tickets tid = false ∧
+         b1 ≠ .synottip ∧ b1 ≠ b2 ∧ 0 < s1 ∧ 0 < s2 ∧
+         bookWorstCaseExposure s.tickets b1 + s1 ≤ s.bookCap b1 ∧
+         bookWorstCaseExposure s.tickets b2 + s2 ≤ s.bookCap b2 ∧
+         globalWorstCaseExposure s.tickets + s1 + s2 ≤ s.globalCap then
+        { s with
+          tickets := {
+            tid := tid
+            oppHash := oppHash
+            phase := .leg1
+            book := b1
+            plannedCents := s1
+            acceptedCents := 0
+            observedCents := 0
+            submitOutcome := .pending
+            settlement := .openTicket
+          } :: s.tickets
+          claimedKeys := s.claimedKeys ++ [(oppHash, .leg1)] }
+      else
+        s
+  | .resolveLeg1Accepted tid acc =>
+      match findTicket s.tickets tid with
+      | some t =>
+          if t.phase = .leg1 ∧ t.submitOutcome = .pending ∧ 0 < acc ∧ acc ≤ t.plannedCents then
+            { s with
+              tickets := updateTicket s.tickets tid (fun row =>
+                { row with
+                  submitOutcome := .accepted
+                  settlement := .openTicket
+                  acceptedCents := acc }) }
+          else
+            s
+      | none => s
+  | .resolveLeg1PartialAccept tid acc cancelWindowOpen =>
+      match findTicket s.tickets tid with
+      | some t =>
+          if t.phase = .leg1 ∧ t.submitOutcome = .pending ∧ 0 < acc ∧ acc < t.plannedCents then
+            { s with
+              tickets := updateTicket s.tickets tid (fun row =>
+                { row with
+                  submitOutcome := .partialAccept
+                  settlement := .openTicket
+                  acceptedCents := acc })
+              recovery := if cancelWindowOpen then .leg1CancelRecovery else .halted
+              halted := if cancelWindowOpen then s.halted else true }
+          else
+            s
+      | none => s
+  | .resolveLeg1Rejected tid =>
+      match findTicket s.tickets tid with
+      | some t =>
+          if t.phase = .leg1 ∧ t.submitOutcome = .pending then
+            { s with
+              tickets := updateTicket s.tickets tid (fun row =>
+                { row with submitOutcome := .rejected, acceptedCents := 0 }) }
+          else
+            s
+      | none => s
+  | .resolveLeg1Ambiguous tid obs =>
+      match findTicket s.tickets tid with
+      | some t =>
+          if t.phase = .leg1 ∧ t.submitOutcome = .pending ∧ obs ≤ t.plannedCents then
+            { s with
+              tickets := updateTicket s.tickets tid (fun row =>
+                { row with
+                  submitOutcome := .ambiguousSubmit
+                  observedCents := Nat.max row.observedCents obs })
+              recovery := .halted
+              halted := true }
+          else
+            s
+      | none => s
+  | .claimLeg2 tid oppHash leg1Tid b2 s2 =>
+      match findTicket s.tickets leg1Tid with
+      | some t1 =>
+          if s.halted = false ∧ s.recovery = .running ∧
+             noUnresolvedSubmit s.tickets = true ∧
+             keyClaimed s.claimedKeys oppHash .leg2 = false ∧
+             hasTid s.tickets tid = false ∧
+             t1.phase = .leg1 ∧ t1.oppHash = oppHash ∧
+             t1.submitOutcome = .accepted ∧ t1.settlement = .openTicket ∧
+             t1.book ≠ b2 ∧ t1.book ≠ .synottip ∧ 0 < s2 ∧
+             bookWorstCaseExposure s.tickets b2 + s2 ≤ s.bookCap b2 ∧
+             globalWorstCaseExposure s.tickets + s2 ≤ s.globalCap then
+            { s with
+              tickets := {
+                tid := tid
+                oppHash := oppHash
+                phase := .leg2
+                book := b2
+                plannedCents := s2
+                acceptedCents := 0
+                observedCents := 0
+                submitOutcome := .pending
+                settlement := .openTicket
+              } :: s.tickets
+              claimedKeys := s.claimedKeys ++ [(oppHash, .leg2)] }
+          else
+            s
+      | none => s
+  | .resolveLeg2Accepted tid acc =>
+      match findTicket s.tickets tid with
+      | some t =>
+          if t.phase = .leg2 ∧ t.submitOutcome = .pending ∧ 0 < acc ∧ acc ≤ t.plannedCents then
+            { s with
+              tickets := updateTicket s.tickets tid (fun row =>
+                { row with
+                  submitOutcome := .accepted
+                  settlement := .openTicket
+                  acceptedCents := acc }) }
+          else
+            s
+      | none => s
+  | .resolveLeg2Rejected tid cancelWindowOpen =>
+      match findTicket s.tickets tid with
+      | some t =>
+          if t.phase = .leg2 ∧ t.submitOutcome = .pending then
+            { s with
+              tickets := updateTicket s.tickets tid (fun row =>
+                { row with submitOutcome := .rejected, acceptedCents := 0 })
+              recovery := if cancelWindowOpen then .leg1CancelRecovery else .halted
+              halted := if cancelWindowOpen then s.halted else true }
+          else
+            s
+      | none => s
+  | .resolveLeg2PartialAccept tid acc =>
+      match findTicket s.tickets tid with
+      | some t =>
+          if t.phase = .leg2 ∧ t.submitOutcome = .pending ∧ 0 < acc ∧ acc < t.plannedCents then
+            { s with
+              tickets := updateTicket s.tickets tid (fun row =>
+                { row with
+                  submitOutcome := .partialAccept
+                  settlement := .openTicket
+                  acceptedCents := acc })
+              recovery := .halted
+              halted := true }
+          else
+            s
+      | none => s
+  | .resolveLeg2Ambiguous tid obs =>
+      match findTicket s.tickets tid with
+      | some t =>
+          if t.phase = .leg2 ∧ t.submitOutcome = .pending ∧ obs ≤ t.plannedCents then
+            { s with
+              tickets := updateTicket s.tickets tid (fun row =>
+                { row with
+                  submitOutcome := .ambiguousSubmit
+                  observedCents := Nat.max row.observedCents obs })
+              recovery := .halted
+              halted := true }
+          else
+            s
+      | none => s
+  | .completeLeg1CancelRecovery leg1Tid dualProofValid =>
+      match findTicket s.tickets leg1Tid with
+      | some t =>
+          if s.recovery = .leg1CancelRecovery ∧ t.phase = .leg1 ∧
+             (t.submitOutcome = .accepted ∨ t.submitOutcome = .partialAccept) ∧
+             (t.settlement = .openTicket ∨ t.settlement = .postponed) then
+            if dualProofValid then
+              { s with
+                tickets := updateTicket s.tickets leg1Tid (fun row =>
+                  { row with settlement := .stornoConfirmed })
+                recovery := .running }
+            else
+              { s with recovery := .halted, halted := true }
+          else
+            s
+      | none => s
+  | .reconcileTicket tid outcome grossCents hasIndependentCredit =>
+      match findTicket s.tickets tid with
+      | some t =>
+          if t.submitOutcome = .accepted ∨ t.submitOutcome = .partialAccept then
+            match outcome with
+            | .postponed =>
+                if t.settlement = .openTicket ∧ grossCents = 0 ∧ hasIndependentCredit = false then
+                  { s with
+                    tickets := updateTicket s.tickets tid (fun row =>
+                      { row with settlement := .postponed }) }
+                else
+                  s
+            | .lost =>
+                if (t.settlement = .openTicket ∨ t.settlement = .postponed) ∧
+                   grossCents = 0 ∧ hasIndependentCredit = false then
+                  { s with
+                    tickets := updateTicket s.tickets tid (fun row =>
+                      { row with settlement := .lost })
+                    realizedPnl := s.realizedPnl - Int.ofNat t.acceptedCents }
+                else
+                  s
+            | .won =>
+                if (t.settlement = .openTicket ∨ t.settlement = .postponed) ∧
+                   t.acceptedCents < grossCents ∧ hasIndependentCredit = true then
+                  { s with
+                    tickets := updateTicket s.tickets tid (fun row =>
+                      { row with settlement := .won })
+                    realizedPnl := s.realizedPnl + Int.ofNat grossCents - Int.ofNat t.acceptedCents }
+                else
+                  s
+            | .void =>
+                if (t.settlement = .openTicket ∨ t.settlement = .postponed) ∧
+                   grossCents = t.acceptedCents ∧ hasIndependentCredit = true then
+                  { s with
+                    tickets := updateTicket s.tickets tid (fun row =>
+                      { row with settlement := .void }) }
+                else
+                  s
+            | .push =>
+                if (t.settlement = .openTicket ∨ t.settlement = .postponed) ∧
+                   grossCents = t.acceptedCents ∧ hasIndependentCredit = true then
+                  { s with
+                    tickets := updateTicket s.tickets tid (fun row =>
+                      { row with settlement := .push }) }
+                else
+                  s
+            | .refund =>
+                if (t.settlement = .openTicket ∨ t.settlement = .postponed) ∧
+                   grossCents = t.acceptedCents ∧ hasIndependentCredit = true then
+                  { s with
+                    tickets := updateTicket s.tickets tid (fun row =>
+                      { row with settlement := .refund }) }
+                else
+                  s
+            | .openTicket => s
+            | .stornoConfirmed => s
+          else
+            s
+      | none => s
+  | .reconcileAmbiguous tid wasAccepted accCents =>
+      match findTicket s.tickets tid with
+      | some t =>
+          if t.submitOutcome = .ambiguousSubmit then
+            if wasAccepted then
+              if 0 < accCents ∧ accCents ≤ Nat.max t.plannedCents t.observedCents then
+                { s with
+                  tickets := updateTicket s.tickets tid (fun row =>
+                    { row with
+                      submitOutcome := .accepted
+                      settlement := .openTicket
+                      acceptedCents := accCents }) }
+              else
+                s
+            else
+              { s with
+                tickets := updateTicket s.tickets tid (fun row =>
+                  { row with submitOutcome := .rejected, acceptedCents := 0 }) }
+          else
+            s
+      | none => s
+  | .processCrashRestart =>
+      let needsHalt := hasUnresolvedOrPending s.tickets = true ∨ s.recovery = .leg1CancelRecovery
+      { s with
+        tickets := mapTickets crashTicket s.tickets
+        recovery := if needsHalt then .halted else s.recovery
+        halted := if needsHalt then true else s.halted }
+  | .acknowledgeHalt =>
+      { s with
+        halted := false
+        recovery :=
+          if noUnresolvedSubmit s.tickets = true ∧ s.recovery ≠ .leg1CancelRecovery then
+            .running
+          else
+            s.recovery }
+
+/-- Multi-step execution of an arbitrary sequence of pilot ledger operations. -/
+def runPilotLedgerOps (s : PilotLedgerState) : List PilotLedgerOp → PilotLedgerState
+  | [] => s
+  | op :: rest => runPilotLedgerOps (pilotLedgerStep s op) rest
+
+/-! ### Private Helpers for Section 6 -/
+
+private theorem sumBooksExposure_cons (t : PilotLedgerTicket) (rest : List PilotLedgerTicket)
+    (bs : List PilotBook) :
+    sumBooksExposure (t :: rest) bs =
+      sumBooksExposure [t] bs + sumBooksExposure rest bs := by
+  induction bs with
+  | nil => rfl
+  | cons b bs ih =>
+    simp only [sumBooksExposure, bookWorstCaseExposure] at ih ⊢
+    omega
+
+private theorem sumBooksExposure_singleton_all (t : PilotLedgerTicket) :
+    sumBooksExposure [t] allPilotBooks = ticketWorstCaseExposure t := by
+  cases hb : t.book <;>
+    simp [sumBooksExposure, allPilotBooks, bookWorstCaseExposure, hb]
+
+private theorem bookWorstCaseExposure_map_le (f : PilotLedgerTicket → PilotLedgerTicket)
+    (tickets : List PilotLedgerTicket) (b : PilotBook)
+    (hbook : ∀ t, (f t).book = t.book)
+    (hexp : ∀ t, ticketWorstCaseExposure (f t) ≤ ticketWorstCaseExposure t) :
+    bookWorstCaseExposure (mapTickets f tickets) b ≤ bookWorstCaseExposure tickets b := by
+  induction tickets with
+  | nil => exact Nat.le_refl 0
+  | cons t rest ih =>
+    simp only [mapTickets, bookWorstCaseExposure, hbook t]
+    have h1 := hexp t
+    split <;> omega
+
+private theorem globalWorstCaseExposure_map_le (f : PilotLedgerTicket → PilotLedgerTicket)
+    (tickets : List PilotLedgerTicket)
+    (hexp : ∀ t, ticketWorstCaseExposure (f t) ≤ ticketWorstCaseExposure t) :
+    globalWorstCaseExposure (mapTickets f tickets) ≤ globalWorstCaseExposure tickets := by
+  induction tickets with
+  | nil => exact Nat.le_refl 0
+  | cons t rest ih =>
+    simp only [mapTickets, globalWorstCaseExposure]
+    have h1 := hexp t
+    omega
+
+private theorem bookWorstCaseExposure_map_eq (f : PilotLedgerTicket → PilotLedgerTicket)
+    (tickets : List PilotLedgerTicket) (b : PilotBook)
+    (hbook : ∀ t, (f t).book = t.book)
+    (hexp : ∀ t, ticketWorstCaseExposure (f t) = ticketWorstCaseExposure t) :
+    bookWorstCaseExposure (mapTickets f tickets) b = bookWorstCaseExposure tickets b := by
+  induction tickets with
+  | nil => rfl
+  | cons t rest ih =>
+    simp only [mapTickets, bookWorstCaseExposure, hbook t, hexp t, ih]
+
+private theorem globalWorstCaseExposure_map_eq (f : PilotLedgerTicket → PilotLedgerTicket)
+    (tickets : List PilotLedgerTicket)
+    (hexp : ∀ t, ticketWorstCaseExposure (f t) = ticketWorstCaseExposure t) :
+    globalWorstCaseExposure (mapTickets f tickets) = globalWorstCaseExposure tickets := by
+  induction tickets with
+  | nil => rfl
+  | cons t rest ih =>
+    simp only [mapTickets, globalWorstCaseExposure, hexp t, ih]
+
+private theorem bookWorstCaseExposure_updateTicket_le (tickets : List PilotLedgerTicket)
+    (tid : Nat) (f : PilotLedgerTicket → PilotLedgerTicket) (t : PilotLedgerTicket)
+    (b : PilotBook) (hfind : findTicket tickets tid = some t)
+    (hbook : (f t).book = t.book)
+    (hexp : ticketWorstCaseExposure (f t) ≤ ticketWorstCaseExposure t) :
+    bookWorstCaseExposure (updateTicket tickets tid f) b ≤ bookWorstCaseExposure tickets b := by
+  induction tickets with
+  | nil => simp [findTicket] at hfind
+  | cons hd rest ih =>
+    simp only [findTicket] at hfind
+    by_cases heq : hd.tid = tid
+    · simp [heq] at hfind
+      subst hfind
+      simp only [updateTicket, if_pos heq, bookWorstCaseExposure, hbook]
+      split <;> omega
+    · simp [heq] at hfind
+      simp only [updateTicket, if_neg heq, bookWorstCaseExposure]
+      have hrest := ih hfind
+      omega
+
+private theorem globalWorstCaseExposure_updateTicket_le (tickets : List PilotLedgerTicket)
+    (tid : Nat) (f : PilotLedgerTicket → PilotLedgerTicket) (t : PilotLedgerTicket)
+    (hfind : findTicket tickets tid = some t)
+    (hexp : ticketWorstCaseExposure (f t) ≤ ticketWorstCaseExposure t) :
+    globalWorstCaseExposure (updateTicket tickets tid f) ≤ globalWorstCaseExposure tickets := by
+  induction tickets with
+  | nil => simp [findTicket] at hfind
+  | cons hd rest ih =>
+    simp only [findTicket] at hfind
+    by_cases heq : hd.tid = tid
+    · simp [heq] at hfind
+      subst hfind
+      simp only [updateTicket, if_pos heq, globalWorstCaseExposure]
+      omega
+    · simp [heq] at hfind
+      simp only [updateTicket, if_neg heq, globalWorstCaseExposure]
+      have hrest := ih hfind
+      omega
+
+private theorem bookWorstCaseExposure_updateTicket_eq (tickets : List PilotLedgerTicket)
+    (tid : Nat) (f : PilotLedgerTicket → PilotLedgerTicket) (t : PilotLedgerTicket)
+    (b : PilotBook) (hfind : findTicket tickets tid = some t)
+    (hbook : (f t).book = t.book)
+    (hexp : ticketWorstCaseExposure (f t) = ticketWorstCaseExposure t) :
+    bookWorstCaseExposure (updateTicket tickets tid f) b = bookWorstCaseExposure tickets b := by
+  induction tickets with
+  | nil => simp [findTicket] at hfind
+  | cons hd rest ih =>
+    simp only [findTicket] at hfind
+    by_cases heq : hd.tid = tid
+    · simp [heq] at hfind
+      subst hfind
+      simp only [updateTicket, if_pos heq, bookWorstCaseExposure, hbook, hexp]
+    · simp [heq] at hfind
+      simp only [updateTicket, if_neg heq, bookWorstCaseExposure, ih hfind]
+
+private theorem globalWorstCaseExposure_updateTicket_eq (tickets : List PilotLedgerTicket)
+    (tid : Nat) (f : PilotLedgerTicket → PilotLedgerTicket) (t : PilotLedgerTicket)
+    (hfind : findTicket tickets tid = some t)
+    (hexp : ticketWorstCaseExposure (f t) = ticketWorstCaseExposure t) :
+    globalWorstCaseExposure (updateTicket tickets tid f) = globalWorstCaseExposure tickets := by
+  induction tickets with
+  | nil => simp [findTicket] at hfind
+  | cons hd rest ih =>
+    simp only [findTicket] at hfind
+    by_cases heq : hd.tid = tid
+    · simp [heq] at hfind
+      subst hfind
+      simp only [updateTicket, if_pos heq, globalWorstCaseExposure, hexp]
+    · simp [heq] at hfind
+      simp only [updateTicket, if_neg heq, globalWorstCaseExposure, ih hfind]
+
+private theorem updateTicket_caps_preserved (s : PilotLedgerState) (tid : Nat)
+    (f : PilotLedgerTicket → PilotLedgerTicket) (t : PilotLedgerTicket)
+    (hfind : findTicket s.tickets tid = some t)
+    (hcaps : s.capsOk)
+    (hbook : (f t).book = t.book)
+    (hexp : ticketWorstCaseExposure (f t) ≤ ticketWorstCaseExposure t) :
+    (∀ b : PilotBook, bookWorstCaseExposure (updateTicket s.tickets tid f) b ≤ s.bookCap b) ∧
+    globalWorstCaseExposure (updateTicket s.tickets tid f) ≤ s.globalCap := by
+  constructor
+  · intro b
+    exact Nat.le_trans (bookWorstCaseExposure_updateTicket_le s.tickets tid f t b hfind hbook hexp)
+      (hcaps.1 b)
+  · exact Nat.le_trans (globalWorstCaseExposure_updateTicket_le s.tickets tid f t hfind hexp)
+      hcaps.2
+
+private theorem findTicket_updateTicket_some (tickets : List PilotLedgerTicket) (tid : Nat)
+    (f : PilotLedgerTicket → PilotLedgerTicket) (t : PilotLedgerTicket)
+    (hfind : findTicket tickets tid = some t)
+    (htid : ∀ r, (f r).tid = r.tid) :
+    findTicket (updateTicket tickets tid f) tid = some (f t) := by
+  induction tickets with
+  | nil =>
+    simp [findTicket] at hfind
+  | cons hd rest ih =>
+    simp only [findTicket] at hfind
+    by_cases heq : hd.tid = tid
+    · simp [heq] at hfind
+      subst hfind
+      simp [updateTicket, findTicket, htid hd, heq]
+    · simp [heq] at hfind
+      simp only [updateTicket, findTicket, heq, if_false]
+      exact ih hfind
+
+private theorem ticketWorstCaseExposure_crashTicket (t : PilotLedgerTicket) :
+    ticketWorstCaseExposure (crashTicket t) = ticketWorstCaseExposure t := by
+  unfold crashTicket
+  split
+  · rename_i hpend
+    simp [ticketWorstCaseExposure, hpend]
+  · rfl
+
+private theorem crashTicket_idempotent (t : PilotLedgerTicket) :
+    crashTicket (crashTicket t) = crashTicket t := by
+  unfold crashTicket
+  by_cases h : t.submitOutcome = .pending
+  · simp [h]
+  · simp [h]
+
+private theorem mapTickets_crashTicket_idempotent (tickets : List PilotLedgerTicket) :
+    mapTickets crashTicket (mapTickets crashTicket tickets) = mapTickets crashTicket tickets := by
+  induction tickets with
+  | nil => rfl
+  | cons t rest ih =>
+    simp only [mapTickets, crashTicket_idempotent, ih]
+
+private theorem isUnresolvedSubmit_crashTicket (t : PilotLedgerTicket) :
+    isUnresolvedSubmit (crashTicket t) = isUnresolvedSubmit t := by
+  unfold crashTicket
+  split
+  · rename_i hpend
+    simp [isUnresolvedSubmit, hpend]
+  · rfl
+
+private theorem hasUnresolvedOrPending_map_crash (tickets : List PilotLedgerTicket) :
+    hasUnresolvedOrPending (mapTickets crashTicket tickets) = hasUnresolvedOrPending tickets := by
+  induction tickets with
+  | nil => rfl
+  | cons t rest ih =>
+    simp only [mapTickets, hasUnresolvedOrPending, isUnresolvedSubmit_crashTicket, ih]
+
+private theorem noUnresolvedSubmit_eq_false_of_mem (tickets : List PilotLedgerTicket)
+    (t : PilotLedgerTicket) (hmem : ListMem t tickets)
+    (hunres : isUnresolvedSubmit t = true) :
+    noUnresolvedSubmit tickets = false := by
+  induction hmem with
+  | head xs =>
+    simp [noUnresolvedSubmit, hunres]
+  | tail y _ ih =>
+    simp [noUnresolvedSubmit, ih]
+
+private theorem hasUnresolvedOrPending_eq_true_of_mem (tickets : List PilotLedgerTicket)
+    (t : PilotLedgerTicket) (hmem : ListMem t tickets)
+    (hunres : isUnresolvedSubmit t = true) :
+    hasUnresolvedOrPending tickets = true := by
+  induction hmem with
+  | head xs =>
+    simp [hasUnresolvedOrPending, hunres]
+  | tail y _ ih =>
+    simp [hasUnresolvedOrPending, ih]
+
+private theorem listMem_mapTickets {f : PilotLedgerTicket → PilotLedgerTicket}
+    {t : PilotLedgerTicket} {tickets : List PilotLedgerTicket}
+    (hmem : ListMem t tickets) : ListMem (f t) (mapTickets f tickets) := by
+  induction hmem with
+  | head xs => exact ListMem.head (mapTickets f xs)
+  | tail y _ ih => exact ListMem.tail (f y) ih
+
+private theorem listMem_of_mapTickets {f : PilotLedgerTicket → PilotLedgerTicket}
+    {t' : PilotLedgerTicket} {tickets : List PilotLedgerTicket}
+    (hmem : ListMem t' (mapTickets f tickets)) :
+    ∃ t, ListMem t tickets ∧ f t = t' := by
+  induction tickets with
+  | nil =>
+    cases hmem
+  | cons hd rest ih =>
+    cases hmem with
+    | head _ =>
+      exact ⟨hd, ListMem.head rest, rfl⟩
+    | tail _ htail =>
+      let ⟨t, htmem, hteq⟩ := ih htail
+      exact ⟨t, ListMem.tail hd htmem, hteq⟩
+
+private theorem listMem_updateTicket_fixed (tickets : List PilotLedgerTicket) (tid : Nat)
+    (f : PilotLedgerTicket → PilotLedgerTicket) (t : PilotLedgerTicket)
+    (hmem : ListMem t tickets) (hfix : t.tid = tid → f t = t) :
+    ListMem t (updateTicket tickets tid f) := by
+  induction hmem with
+  | head xs =>
+    simp only [updateTicket]
+    by_cases heq : t.tid = tid
+    · simp [heq, hfix heq]
+      exact ListMem.head _
+    · simp [heq]
+      exact ListMem.head _
+  | tail y _ ih =>
+    simp only [updateTicket]
+    by_cases hy : y.tid = tid
+    · simp only [if_pos hy]
+      exact ListMem.tail (f y) (by assumption)
+    · simp only [if_neg hy]
+      exact ListMem.tail y ih
+
+private theorem ticketWorstCaseExposure_le_book (tickets : List PilotLedgerTicket)
+    (t : PilotLedgerTicket) (hmem : ListMem t tickets) :
+    ticketWorstCaseExposure t ≤ bookWorstCaseExposure tickets t.book := by
+  induction hmem with
+  | head xs =>
+    simp [bookWorstCaseExposure]
+  | tail y _ ih =>
+    simp only [bookWorstCaseExposure]
+    by_cases hb : y.book = t.book
+    · simp only [if_pos hb]
+      omega
+    · simp only [if_neg hb]
+      omega
+
+private theorem ticketWorstCaseExposure_le_global (tickets : List PilotLedgerTicket)
+    (t : PilotLedgerTicket) (hmem : ListMem t tickets) :
+    ticketWorstCaseExposure t ≤ globalWorstCaseExposure tickets := by
+  induction hmem with
+  | head xs =>
+    simp only [globalWorstCaseExposure]
+    omega
+  | tail y _ ih =>
+    simp only [globalWorstCaseExposure]
+    omega
+
+private theorem keyClaimed_append_left (keys extra : List (Nat × SubmitPhase))
+    (oppHash : Nat) (phase : SubmitPhase)
+    (h : keyClaimed keys oppHash phase = true) :
+    keyClaimed (keys ++ extra) oppHash phase = true := by
+  induction keys with
+  | nil =>
+    simp [keyClaimed] at h
+  | cons kp rest ih =>
+    cases kp with
+    | mk h0 p0 =>
+      simp only [List.cons_append, keyClaimed] at h ⊢
+      by_cases heq : h0 = oppHash ∧ p0 = phase
+      · simp [heq]
+      · simp [heq] at h ⊢
+        exact ih h
+
+private theorem listMem_updateTicket_of_find_ne (tickets : List PilotLedgerTicket) (tid : Nat)
+    (f : PilotLedgerTicket → PilotLedgerTicket) (t0 t : PilotLedgerTicket)
+    (hfind : findTicket tickets tid = some t0)
+    (hmem : ListMem t tickets) (hne : t ≠ t0) :
+    ListMem t (updateTicket tickets tid f) := by
+  induction hmem with
+  | head xs =>
+    simp only [findTicket] at hfind
+    by_cases heq : t.tid = tid
+    · simp [heq] at hfind
+      exact absurd hfind hne
+    · simp only [updateTicket, if_neg heq]
+      exact ListMem.head _
+  | tail y htail ih =>
+    simp only [findTicket] at hfind
+    by_cases hy : y.tid = tid
+    · simp only [updateTicket, if_pos hy]
+      exact ListMem.tail (f y) htail
+    · simp only [hy, if_false] at hfind
+      simp only [updateTicket, if_neg hy]
+      exact ListMem.tail y (ih hfind)
+
+private theorem claimLeg1_blocked_of_unresolved (s : PilotLedgerState)
+    (hno : noUnresolvedSubmit s.tickets = false)
+    (tid oppHash : Nat) (b1 b2 : PilotBook) (s1 s2 : Nat) :
+    pilotLedgerStep s (.claimLeg1 tid oppHash b1 b2 s1 s2) = s := by
+  unfold pilotLedgerStep
+  simp [hno]
+
+private theorem claimLeg2_blocked_of_unresolved (s : PilotLedgerState)
+    (hno : noUnresolvedSubmit s.tickets = false)
+    (tid oppHash leg1Tid : Nat) (b2 : PilotBook) (s2 : Nat) :
+    pilotLedgerStep s (.claimLeg2 tid oppHash leg1Tid b2 s2) = s := by
+  dsimp only [pilotLedgerStep]
+  cases hf : findTicket s.tickets leg1Tid with
+  | none => simp
+  | some t1 => simp [hno]
+
+private theorem claimLeg2_blocked_of_partial (s : PilotLedgerState)
+    (leg1Tid : Nat) (t1 : PilotLedgerTicket)
+    (hfind : findTicket s.tickets leg1Tid = some t1)
+    (hpart : t1.submitOutcome = .partialAccept)
+    (tid oppHash : Nat) (b2 : PilotBook) (s2 : Nat) :
+    pilotLedgerStep s (.claimLeg2 tid oppHash leg1Tid b2 s2) = s := by
+  dsimp only [pilotLedgerStep]
+  simp [hfind, hpart]
+
+private theorem claimLeg1_blocked_of_recovery_ne (s : PilotLedgerState)
+    (hrec : s.recovery ≠ .running)
+    (tid oppHash : Nat) (b1 b2 : PilotBook) (s1 s2 : Nat) :
+    pilotLedgerStep s (.claimLeg1 tid oppHash b1 b2 s1 s2) = s := by
+  dsimp only [pilotLedgerStep]
+  simp [hrec]
+
+private theorem claimLeg2_blocked_of_recovery_ne (s : PilotLedgerState)
+    (hrec : s.recovery ≠ .running)
+    (tid oppHash leg1Tid : Nat) (b2 : PilotBook) (s2 : Nat) :
+    pilotLedgerStep s (.claimLeg2 tid oppHash leg1Tid b2 s2) = s := by
+  dsimp only [pilotLedgerStep]
+  cases hf : findTicket s.tickets leg1Tid with
+  | none => simp
+  | some t1 => simp [hrec]
+
+private theorem pilotLedgerStep_claimedKeys_prefix (s : PilotLedgerState) (op : PilotLedgerOp) :
+    ∃ extra, (pilotLedgerStep s op).claimedKeys = s.claimedKeys ++ extra := by
+  cases op with
+  | claimLeg1 tid oppHash b1 b2 s1 s2 =>
+    dsimp only [pilotLedgerStep]
+    split
+    · exact ⟨[(oppHash, .leg1)], rfl⟩
+    · exact ⟨[], by simp⟩
+  | resolveLeg1Accepted tid acc =>
+    dsimp only [pilotLedgerStep]
+    cases hf : findTicket s.tickets tid with
+    | none => exact ⟨[], by simp⟩
+    | some t => simp only [hf]; split <;> exact ⟨[], by simp⟩
+  | resolveLeg1PartialAccept tid acc cancelWindowOpen =>
+    dsimp only [pilotLedgerStep]
+    cases hf : findTicket s.tickets tid with
+    | none => exact ⟨[], by simp⟩
+    | some t => simp only [hf]; split <;> exact ⟨[], by simp⟩
+  | resolveLeg1Rejected tid =>
+    dsimp only [pilotLedgerStep]
+    cases hf : findTicket s.tickets tid with
+    | none => exact ⟨[], by simp⟩
+    | some t => simp only [hf]; split <;> exact ⟨[], by simp⟩
+  | resolveLeg1Ambiguous tid obs =>
+    dsimp only [pilotLedgerStep]
+    cases hf : findTicket s.tickets tid with
+    | none => exact ⟨[], by simp⟩
+    | some t => simp only [hf]; split <;> exact ⟨[], by simp⟩
+  | claimLeg2 tid oppHash leg1Tid b2 s2 =>
+    dsimp only [pilotLedgerStep]
+    cases hf : findTicket s.tickets leg1Tid with
+    | none => exact ⟨[], by simp⟩
+    | some t1 =>
+      simp only [hf]
+      split
+      · exact ⟨[(oppHash, .leg2)], rfl⟩
+      · exact ⟨[], by simp⟩
+  | resolveLeg2Accepted tid acc =>
+    dsimp only [pilotLedgerStep]
+    cases hf : findTicket s.tickets tid with
+    | none => exact ⟨[], by simp⟩
+    | some t => simp only [hf]; split <;> exact ⟨[], by simp⟩
+  | resolveLeg2Rejected tid cancelWindowOpen =>
+    dsimp only [pilotLedgerStep]
+    cases hf : findTicket s.tickets tid with
+    | none => exact ⟨[], by simp⟩
+    | some t => simp only [hf]; split <;> exact ⟨[], by simp⟩
+  | resolveLeg2PartialAccept tid acc =>
+    dsimp only [pilotLedgerStep]
+    cases hf : findTicket s.tickets tid with
+    | none => exact ⟨[], by simp⟩
+    | some t => simp only [hf]; split <;> exact ⟨[], by simp⟩
+  | resolveLeg2Ambiguous tid obs =>
+    dsimp only [pilotLedgerStep]
+    cases hf : findTicket s.tickets tid with
+    | none => exact ⟨[], by simp⟩
+    | some t => simp only [hf]; split <;> exact ⟨[], by simp⟩
+  | completeLeg1CancelRecovery leg1Tid dualProofValid =>
+    dsimp only [pilotLedgerStep]
+    cases hf : findTicket s.tickets leg1Tid with
+    | none => exact ⟨[], by simp⟩
+    | some t =>
+      simp only [hf]
+      split
+      · cases dualProofValid <;> exact ⟨[], by simp⟩
+      · exact ⟨[], by simp⟩
+  | reconcileTicket tid outcome grossCents hasIndependentCredit =>
+    dsimp only [pilotLedgerStep]
+    cases hf : findTicket s.tickets tid with
+    | none => exact ⟨[], by simp⟩
+    | some t =>
+      simp only [hf]
+      split
+      · cases outcome <;> dsimp only <;> (try split) <;> exact ⟨[], by simp⟩
+      · exact ⟨[], by simp⟩
+  | reconcileAmbiguous tid wasAccepted accCents =>
+    dsimp only [pilotLedgerStep]
+    cases hf : findTicket s.tickets tid with
+    | none => exact ⟨[], by simp⟩
+    | some t =>
+      simp only [hf]
+      split
+      · cases wasAccepted with
+        | false => exact ⟨[], by simp⟩
+        | true => simp only [if_true]; split <;> exact ⟨[], by simp⟩
+      · exact ⟨[], by simp⟩
+  | processCrashRestart =>
+    exact ⟨[], by simp [pilotLedgerStep]⟩
+  | acknowledgeHalt =>
+    exact ⟨[], by simp [pilotLedgerStep]⟩
+
+private def notReconcileFor (tid : Nat) : PilotLedgerOp → Prop
+  | .reconcileAmbiguous t _ _ => t ≠ tid
+  | _ => True
+
+private theorem findTicket_tid_eq (tickets : List PilotLedgerTicket) (tid : Nat)
+    (t0 : PilotLedgerTicket) (hf : findTicket tickets tid = some t0) : t0.tid = tid := by
+  induction tickets with
+  | nil => simp [findTicket] at hf
+  | cons hd rest ih =>
+    simp only [findTicket] at hf
+    by_cases hhd : hd.tid = tid
+    · simp [hhd] at hf; rw [← hf]; exact hhd
+    · simp [hhd] at hf; exact ih hf
+
+private theorem ambiguous_mem_preserved_step (s : PilotLedgerState) (op : PilotLedgerOp)
+    (t : PilotLedgerTicket) (hmem : ListMem t s.tickets)
+    (hamb : t.submitOutcome = .ambiguousSubmit)
+    (hop : notReconcileFor t.tid op) :
+    ListMem t (pilotLedgerStep s op).tickets := by
+  have hunres : isUnresolvedSubmit t = true := by simp [isUnresolvedSubmit, hamb]
+  have hno : noUnresolvedSubmit s.tickets = false :=
+    noUnresolvedSubmit_eq_false_of_mem s.tickets t hmem hunres
+  cases op with
+  | claimLeg1 tid oppHash b1 b2 s1 s2 =>
+    rw [claimLeg1_blocked_of_unresolved s hno]
+    exact hmem
+  | claimLeg2 tid oppHash leg1Tid b2 s2 =>
+    rw [claimLeg2_blocked_of_unresolved s hno]
+    exact hmem
+  | resolveLeg1Accepted tid acc =>
+    dsimp only [pilotLedgerStep]
+    cases hf : findTicket s.tickets tid with
+    | none => exact hmem
+    | some t0 =>
+      simp only [hf]
+      split
+      · rename_i hg
+        have hne : t ≠ t0 := fun heq => by rw [heq, hg.2.1] at hamb; cases hamb
+        exact listMem_updateTicket_of_find_ne _ _ _ t0 t hf hmem hne
+      · exact hmem
+  | resolveLeg1PartialAccept tid acc cancelWindowOpen =>
+    dsimp only [pilotLedgerStep]
+    cases hf : findTicket s.tickets tid with
+    | none => exact hmem
+    | some t0 =>
+      simp only [hf]
+      split
+      · rename_i hg
+        have hne : t ≠ t0 := fun heq => by rw [heq, hg.2.1] at hamb; cases hamb
+        exact listMem_updateTicket_of_find_ne _ _ _ t0 t hf hmem hne
+      · exact hmem
+  | resolveLeg1Rejected tid =>
+    dsimp only [pilotLedgerStep]
+    cases hf : findTicket s.tickets tid with
+    | none => exact hmem
+    | some t0 =>
+      simp only [hf]
+      split
+      · rename_i hg
+        have hne : t ≠ t0 := fun heq => by rw [heq, hg.2] at hamb; cases hamb
+        exact listMem_updateTicket_of_find_ne _ _ _ t0 t hf hmem hne
+      · exact hmem
+  | resolveLeg1Ambiguous tid obs =>
+    dsimp only [pilotLedgerStep]
+    cases hf : findTicket s.tickets tid with
+    | none => exact hmem
+    | some t0 =>
+      simp only [hf]
+      split
+      · rename_i hg
+        have hne : t ≠ t0 := fun heq => by rw [heq, hg.2.1] at hamb; cases hamb
+        exact listMem_updateTicket_of_find_ne _ _ _ t0 t hf hmem hne
+      · exact hmem
+  | resolveLeg2Accepted tid acc =>
+    dsimp only [pilotLedgerStep]
+    cases hf : findTicket s.tickets tid with
+    | none => exact hmem
+    | some t0 =>
+      simp only [hf]
+      split
+      · rename_i hg
+        have hne : t ≠ t0 := fun heq => by rw [heq, hg.2.1] at hamb; cases hamb
+        exact listMem_updateTicket_of_find_ne _ _ _ t0 t hf hmem hne
+      · exact hmem
+  | resolveLeg2Rejected tid cancelWindowOpen =>
+    dsimp only [pilotLedgerStep]
+    cases hf : findTicket s.tickets tid with
+    | none => exact hmem
+    | some t0 =>
+      simp only [hf]
+      split
+      · rename_i hg
+        have hne : t ≠ t0 := fun heq => by rw [heq, hg.2] at hamb; cases hamb
+        exact listMem_updateTicket_of_find_ne _ _ _ t0 t hf hmem hne
+      · exact hmem
+  | resolveLeg2PartialAccept tid acc =>
+    dsimp only [pilotLedgerStep]
+    cases hf : findTicket s.tickets tid with
+    | none => exact hmem
+    | some t0 =>
+      simp only [hf]
+      split
+      · rename_i hg
+        have hne : t ≠ t0 := fun heq => by rw [heq, hg.2.1] at hamb; cases hamb
+        exact listMem_updateTicket_of_find_ne _ _ _ t0 t hf hmem hne
+      · exact hmem
+  | resolveLeg2Ambiguous tid obs =>
+    dsimp only [pilotLedgerStep]
+    cases hf : findTicket s.tickets tid with
+    | none => exact hmem
+    | some t0 =>
+      simp only [hf]
+      split
+      · rename_i hg
+        have hne : t ≠ t0 := fun heq => by rw [heq, hg.2.1] at hamb; cases hamb
+        exact listMem_updateTicket_of_find_ne _ _ _ t0 t hf hmem hne
+      · exact hmem
+  | completeLeg1CancelRecovery leg1Tid dualProofValid =>
+    dsimp only [pilotLedgerStep]
+    cases hf : findTicket s.tickets leg1Tid with
+    | none => exact hmem
+    | some t0 =>
+      simp only [hf]
+      split
+      · rename_i hg
+        have hne : t ≠ t0 := by
+          intro heq
+          rw [heq] at hamb
+          cases hg.2.2.1 with
+          | inl ha => rw [ha] at hamb; cases hamb
+          | inr hp => rw [hp] at hamb; cases hamb
+        cases dualProofValid
+        · exact hmem
+        · exact listMem_updateTicket_of_find_ne _ _ _ t0 t hf hmem hne
+      · exact hmem
+  | reconcileTicket tid outcome grossCents hasIndependentCredit =>
+    dsimp only [pilotLedgerStep]
+    cases hf : findTicket s.tickets tid with
+    | none => exact hmem
+    | some t0 =>
+      simp only [hf]
+      split
+      · rename_i hg
+        have hne : t ≠ t0 := by
+          intro heq
+          rw [heq] at hamb
+          cases hg with
+          | inl ha => rw [ha] at hamb; cases hamb
+          | inr hp => rw [hp] at hamb; cases hamb
+        cases outcome with
+        | postponed =>
+          dsimp only; split
+          · exact listMem_updateTicket_of_find_ne _ _ _ t0 t hf hmem hne
+          · exact hmem
+        | lost =>
+          dsimp only; split
+          · exact listMem_updateTicket_of_find_ne _ _ _ t0 t hf hmem hne
+          · exact hmem
+        | won =>
+          dsimp only; split
+          · exact listMem_updateTicket_of_find_ne _ _ _ t0 t hf hmem hne
+          · exact hmem
+        | void =>
+          dsimp only; split
+          · exact listMem_updateTicket_of_find_ne _ _ _ t0 t hf hmem hne
+          · exact hmem
+        | push =>
+          dsimp only; split
+          · exact listMem_updateTicket_of_find_ne _ _ _ t0 t hf hmem hne
+          · exact hmem
+        | refund =>
+          dsimp only; split
+          · exact listMem_updateTicket_of_find_ne _ _ _ t0 t hf hmem hne
+          · exact hmem
+        | openTicket => exact hmem
+        | stornoConfirmed => exact hmem
+      · exact hmem
+  | reconcileAmbiguous tid wasAccepted accCents =>
+    dsimp only [notReconcileFor] at hop
+    dsimp only [pilotLedgerStep]
+    cases hf : findTicket s.tickets tid with
+    | none => exact hmem
+    | some t0 =>
+      simp only [hf]
+      split
+      · have hne : t ≠ t0 := by
+          intro heq
+          rw [heq, findTicket_tid_eq s.tickets tid t0 hf] at hop
+          exact hop rfl
+        cases wasAccepted with
+        | false =>
+          exact listMem_updateTicket_of_find_ne _ _ _ t0 t hf hmem hne
+        | true =>
+          simp only [if_true]
+          split
+          · exact listMem_updateTicket_of_find_ne _ _ _ t0 t hf hmem hne
+          · exact hmem
+      · exact hmem
+  | processCrashRestart =>
+    dsimp only [pilotLedgerStep]
+    have hfix : crashTicket t = t := by simp [crashTicket, hamb]
+    rw [← hfix]
+    exact listMem_mapTickets hmem
+  | acknowledgeHalt =>
+    exact hmem
+
+private theorem ambiguous_mem_preserved_trace (s : PilotLedgerState) (ops : List PilotLedgerOp)
+    (t : PilotLedgerTicket) (hmem : ListMem t s.tickets)
+    (hamb : t.submitOutcome = .ambiguousSubmit)
+    (hnorec : ∀ wasAcc acc, ¬ ListMem (.reconcileAmbiguous t.tid wasAcc acc) ops) :
+    ListMem t (runPilotLedgerOps s ops).tickets := by
+  induction ops generalizing s with
+  | nil => exact hmem
+  | cons op rest ih =>
+    have hop : notReconcileFor t.tid op := by
+      cases op with
+      | reconcileAmbiguous tid wasAcc acc =>
+        dsimp only [notReconcileFor]
+        intro heq
+        subst heq
+        exact hnorec wasAcc acc (ListMem.head rest)
+      | _ => trivial
+    have hmem' := ambiguous_mem_preserved_step s op t hmem hamb hop
+    have hnorec' : ∀ wasAcc acc, ¬ ListMem (.reconcileAmbiguous t.tid wasAcc acc) rest := by
+      intro wasAcc acc hm
+      exact hnorec wasAcc acc (ListMem.tail op hm)
+    exact ih (pilotLedgerStep s op) hmem' hnorec'
+
+/-! ### Required Public Theorems (Section 6) -/
+
+/-- **1. Positive End-to-End Witness**: claim & accept a 2-leg Fortuna/Nike arb
+    (30 EUR + 20 EUR), confirm exact midpoint exposure (3000 + 2000 = 5000) within
+    caps, then settle Leg 1 as `won` (54 EUR gross with independent credit) and
+    Leg 2 as `lost`, yielding `0` final exposure and exact `realizedPnl = 400`. -/
+theorem pilotLedger_hedged_and_settled_witness :
+    let cap : PilotBook → Nat := fun _ => 5000
+    let s0 := PilotLedgerState.init cap 10000
+    let mid := runPilotLedgerOps s0 [
+      .claimLeg1 1 100 .fortuna .nike 3000 2000,
+      .resolveLeg1Accepted 1 3000,
+      .claimLeg2 2 100 1 .nike 2000,
+      .resolveLeg2Accepted 2 2000
+    ]
+    let fin := runPilotLedgerOps mid [
+      .reconcileTicket 1 .won 5400 true,
+      .reconcileTicket 2 .lost 0 false
+    ]
+    mid.halted = false ∧
+    mid.recovery = .running ∧
+    bookWorstCaseExposure mid.tickets .fortuna = 3000 ∧
+    bookWorstCaseExposure mid.tickets .nike = 2000 ∧
+    globalWorstCaseExposure mid.tickets = 5000 ∧
+    mid.capsOk ∧
+    fin.halted = false ∧
+    fin.recovery = .running ∧
+    bookWorstCaseExposure fin.tickets .fortuna = 0 ∧
+    bookWorstCaseExposure fin.tickets .nike = 0 ∧
+    globalWorstCaseExposure fin.tickets = 0 ∧
+    fin.realizedPnl = 400 ∧
+    fin.capsOk := by
+  refine ⟨by decide, by decide, by decide, by decide, by decide, ?_,
+          by decide, by decide, by decide, by decide, by decide, by decide, ?_⟩
+  · constructor
+    · intro b; cases b <;> decide
+    · decide
+  · constructor
+    · intro b; cases b <;> decide
+    · decide
+
+/-- **2. Global Exposure Equals Sum of All Books**: for every ticket list,
+    `globalWorstCaseExposure` equals the sum of `bookWorstCaseExposure` over all
+    six canonical SK bookmakers. -/
+theorem pilotLedger_global_eq_sum_books (tickets : List PilotLedgerTicket) :
+    globalWorstCaseExposure tickets = sumBooksExposure tickets allPilotBooks := by
+  induction tickets with
+  | nil => rfl
+  | cons t rest ih =>
+    rw [globalWorstCaseExposure, sumBooksExposure_cons, sumBooksExposure_singleton_all, ih]
+
+/-- **3. Single-Step Exposure Cap Conservation**: every transition in
+    `pilotLedgerStep` preserves both per-bookmaker caps and the global cap. -/
+theorem pilotLedger_caps_preserved_step (s : PilotLedgerState) (op : PilotLedgerOp)
+    (hcaps : s.capsOk) : (pilotLedgerStep s op).capsOk := by
+  cases op with
+  | claimLeg1 tid oppHash b1 b2 s1 s2 =>
+    dsimp only [pilotLedgerStep]
+    split
+    · rename_i hg
+      let ⟨_, _, _, _, _, _, _, _, _, hcap1, _, hglob⟩ := hg
+      constructor
+      · intro b
+        simp only [bookWorstCaseExposure, ticketWorstCaseExposure, Nat.max_zero]
+        by_cases hb : b1 = b
+        · subst hb
+          simp only [if_true]
+          omega
+        · simp only [if_neg hb, Nat.zero_add]
+          exact hcaps.1 b
+      · simp only [globalWorstCaseExposure, ticketWorstCaseExposure, Nat.max_zero]
+        omega
+    · exact hcaps
+  | resolveLeg1Accepted tid acc =>
+    dsimp only [pilotLedgerStep]
+    cases hfind : findTicket s.tickets tid with
+    | none => exact hcaps
+    | some t =>
+      simp only [hfind]
+      split
+      · rename_i hg
+        exact updateTicket_caps_preserved s tid _ t hfind hcaps rfl (by
+          simp [ticketWorstCaseExposure, hg.2.1]; simp only [Nat.max_def]; split <;> omega)
+      · exact hcaps
+  | resolveLeg1PartialAccept tid acc cancelWindowOpen =>
+    dsimp only [pilotLedgerStep]
+    cases hfind : findTicket s.tickets tid with
+    | none => exact hcaps
+    | some t =>
+      simp only [hfind]
+      split
+      · rename_i hg
+        exact updateTicket_caps_preserved s tid _ t hfind hcaps rfl (by
+          simp [ticketWorstCaseExposure, hg.2.1]; simp only [Nat.max_def]; split <;> omega)
+      · exact hcaps
+  | resolveLeg1Rejected tid =>
+    dsimp only [pilotLedgerStep]
+    cases hfind : findTicket s.tickets tid with
+    | none => exact hcaps
+    | some t =>
+      simp only [hfind]
+      split
+      · exact updateTicket_caps_preserved s tid _ t hfind hcaps rfl (by
+          simp [ticketWorstCaseExposure])
+      · exact hcaps
+  | resolveLeg1Ambiguous tid obs =>
+    dsimp only [pilotLedgerStep]
+    cases hfind : findTicket s.tickets tid with
+    | none => exact hcaps
+    | some t =>
+      simp only [hfind]
+      split
+      · rename_i hg
+        exact updateTicket_caps_preserved s tid _ t hfind hcaps rfl (by
+          simp [ticketWorstCaseExposure, hg.2.1]; simp only [Nat.max_def]
+          split <;> split <;> (try split) <;> omega)
+      · exact hcaps
+  | claimLeg2 tid oppHash leg1Tid b2 s2 =>
+    dsimp only [pilotLedgerStep]
+    cases hfind : findTicket s.tickets leg1Tid with
+    | none => exact hcaps
+    | some t1 =>
+      simp only [hfind]
+      split
+      · rename_i hg
+        let ⟨_, _, _, _, _, _, _, _, _, _, _, _, hcap2, hglob⟩ := hg
+        constructor
+        · intro b
+          simp only [bookWorstCaseExposure, ticketWorstCaseExposure, Nat.max_zero]
+          by_cases hb : b2 = b
+          · subst hb
+            simp only [if_true]
+            omega
+          · simp only [if_neg hb, Nat.zero_add]
+            exact hcaps.1 b
+        · simp only [globalWorstCaseExposure, ticketWorstCaseExposure, Nat.max_zero]
+          omega
+      · exact hcaps
+  | resolveLeg2Accepted tid acc =>
+    dsimp only [pilotLedgerStep]
+    cases hfind : findTicket s.tickets tid with
+    | none => exact hcaps
+    | some t =>
+      simp only [hfind]
+      split
+      · rename_i hg
+        exact updateTicket_caps_preserved s tid _ t hfind hcaps rfl (by
+          simp [ticketWorstCaseExposure, hg.2.1]; simp only [Nat.max_def]; split <;> omega)
+      · exact hcaps
+  | resolveLeg2Rejected tid cancelWindowOpen =>
+    dsimp only [pilotLedgerStep]
+    cases hfind : findTicket s.tickets tid with
+    | none => exact hcaps
+    | some t =>
+      simp only [hfind]
+      split
+      · exact updateTicket_caps_preserved s tid _ t hfind hcaps rfl (by
+          simp [ticketWorstCaseExposure])
+      · exact hcaps
+  | resolveLeg2PartialAccept tid acc =>
+    dsimp only [pilotLedgerStep]
+    cases hfind : findTicket s.tickets tid with
+    | none => exact hcaps
+    | some t =>
+      simp only [hfind]
+      split
+      · rename_i hg
+        exact updateTicket_caps_preserved s tid _ t hfind hcaps rfl (by
+          simp [ticketWorstCaseExposure, hg.2.1]; simp only [Nat.max_def]; split <;> omega)
+      · exact hcaps
+  | resolveLeg2Ambiguous tid obs =>
+    dsimp only [pilotLedgerStep]
+    cases hfind : findTicket s.tickets tid with
+    | none => exact hcaps
+    | some t =>
+      simp only [hfind]
+      split
+      · rename_i hg
+        exact updateTicket_caps_preserved s tid _ t hfind hcaps rfl (by
+          simp [ticketWorstCaseExposure, hg.2.1]; simp only [Nat.max_def]
+          split <;> split <;> (try split) <;> omega)
+      · exact hcaps
+  | completeLeg1CancelRecovery leg1Tid dualProofValid =>
+    dsimp only [pilotLedgerStep]
+    cases hfind : findTicket s.tickets leg1Tid with
+    | none => exact hcaps
+    | some t =>
+      simp only [hfind]
+      split
+      · rename_i hg
+        cases dualProofValid
+        · exact hcaps
+        · exact updateTicket_caps_preserved s leg1Tid _ t hfind hcaps rfl (by
+            cases hg.2.2.1 with
+            | inl h => simp [ticketWorstCaseExposure, h]
+            | inr h => simp [ticketWorstCaseExposure, h])
+      · exact hcaps
+  | reconcileTicket tid outcome grossCents hasIndependentCredit =>
+    dsimp only [pilotLedgerStep]
+    cases hfind : findTicket s.tickets tid with
+    | none => exact hcaps
+    | some t =>
+      simp only [hfind]
+      split
+      · rename_i hacc
+        cases outcome with
+        | postponed =>
+          dsimp only; split
+          · rename_i hg
+            exact updateTicket_caps_preserved s tid _ t hfind hcaps rfl (by
+              cases hacc with
+              | inl h => simp [ticketWorstCaseExposure, h, hg.1]
+              | inr h => simp [ticketWorstCaseExposure, h, hg.1])
+          · exact hcaps
+        | lost =>
+          dsimp only; split
+          · exact updateTicket_caps_preserved s tid _ t hfind hcaps rfl (by
+              cases hacc with
+              | inl h => simp [ticketWorstCaseExposure, h]
+              | inr h => simp [ticketWorstCaseExposure, h])
+          · exact hcaps
+        | won =>
+          dsimp only; split
+          · exact updateTicket_caps_preserved s tid _ t hfind hcaps rfl (by
+              cases hacc with
+              | inl h => simp [ticketWorstCaseExposure, h]
+              | inr h => simp [ticketWorstCaseExposure, h])
+          · exact hcaps
+        | void =>
+          dsimp only; split
+          · exact updateTicket_caps_preserved s tid _ t hfind hcaps rfl (by
+              cases hacc with
+              | inl h => simp [ticketWorstCaseExposure, h]
+              | inr h => simp [ticketWorstCaseExposure, h])
+          · exact hcaps
+        | push =>
+          dsimp only; split
+          · exact updateTicket_caps_preserved s tid _ t hfind hcaps rfl (by
+              cases hacc with
+              | inl h => simp [ticketWorstCaseExposure, h]
+              | inr h => simp [ticketWorstCaseExposure, h])
+          · exact hcaps
+        | refund =>
+          dsimp only; split
+          · exact updateTicket_caps_preserved s tid _ t hfind hcaps rfl (by
+              cases hacc with
+              | inl h => simp [ticketWorstCaseExposure, h]
+              | inr h => simp [ticketWorstCaseExposure, h])
+          · exact hcaps
+        | openTicket => exact hcaps
+        | stornoConfirmed => exact hcaps
+      · exact hcaps
+  | reconcileAmbiguous tid wasAccepted accCents =>
+    dsimp only [pilotLedgerStep]
+    cases hfind : findTicket s.tickets tid with
+    | none => exact hcaps
+    | some t =>
+      simp only [hfind]
+      split
+      · rename_i hamb
+        cases wasAccepted with
+        | false =>
+          exact updateTicket_caps_preserved s tid _ t hfind hcaps rfl (by
+            simp [ticketWorstCaseExposure])
+        | true =>
+          simp only [if_true]
+          split
+          · rename_i hacc
+            exact updateTicket_caps_preserved s tid _ t hfind hcaps rfl (by
+              simp [ticketWorstCaseExposure, hamb]
+              exact hacc.2)
+          · exact hcaps
+      · exact hcaps
+  | processCrashRestart =>
+    dsimp only [pilotLedgerStep]
+    constructor
+    · intro b
+      rw [bookWorstCaseExposure_map_eq crashTicket s.tickets b
+        (fun row => by unfold crashTicket; split <;> rfl)
+        ticketWorstCaseExposure_crashTicket]
+      exact hcaps.1 b
+    · rw [globalWorstCaseExposure_map_eq crashTicket s.tickets
+        ticketWorstCaseExposure_crashTicket]
+      exact hcaps.2
+  | acknowledgeHalt =>
+    exact hcaps
+
+/-- **4. Multi-Step Exposure Cap Conservation**: ANY arbitrary trace of pilot ledger
+    operations (including crashes, restarts, partial fills, ambiguous submits, and
+    reconciliations) preserves all per-bookmaker caps and the global cap. -/
+theorem pilotLedger_caps_preserved_trace (s : PilotLedgerState) (ops : List PilotLedgerOp)
+    (hcaps : s.capsOk) : (runPilotLedgerOps s ops).capsOk := by
+  induction ops generalizing s with
+  | nil => exact hcaps
+  | cons op rest ih =>
+    exact ih (pilotLedgerStep s op) (pilotLedger_caps_preserved_step s op hcaps)
+
+/-- **5. Postponement Never Releases Exposure**: postponing an open accepted or
+    partial-accept ticket preserves ticket exposure, per-bookmaker exposure, global
+    exposure, and `realizedPnl` unchanged. -/
+theorem pilotLedger_postponed_preserves_exposure (s : PilotLedgerState) (tid : Nat)
+    (t : PilotLedgerTicket)
+    (hfind : findTicket s.tickets tid = some t)
+    (hacc : t.submitOutcome = .accepted ∨ t.submitOutcome = .partialAccept)
+    (hopen : t.settlement = .openTicket) :
+    let s' := pilotLedgerStep s (.reconcileTicket tid .postponed 0 false)
+    findTicket s'.tickets tid = some { t with settlement := .postponed } ∧
+    ticketWorstCaseExposure { t with settlement := .postponed } = ticketWorstCaseExposure t ∧
+    (∀ b : PilotBook, bookWorstCaseExposure s'.tickets b = bookWorstCaseExposure s.tickets b) ∧
+    globalWorstCaseExposure s'.tickets = globalWorstCaseExposure s.tickets ∧
+    s'.realizedPnl = s.realizedPnl := by
+  have hstep : pilotLedgerStep s (.reconcileTicket tid .postponed 0 false) =
+      { s with tickets := updateTicket s.tickets tid (fun row =>
+          { row with settlement := .postponed }) } := by
+    simp [pilotLedgerStep, hfind, hacc, hopen]
+  have hpost_eq :
+      ticketWorstCaseExposure { t with settlement := .postponed } =
+        ticketWorstCaseExposure t := by
+    cases hacc with
+    | inl h => simp [ticketWorstCaseExposure, h, hopen]
+    | inr h => simp [ticketWorstCaseExposure, h, hopen]
+  have hfind_post : findTicket (updateTicket s.tickets tid (fun row =>
+      { row with settlement := .postponed })) tid =
+      some { t with settlement := .postponed } :=
+    findTicket_updateTicket_some s.tickets tid _ t hfind (fun _ => rfl)
+  dsimp only
+  rw [hstep]
+  refine ⟨hfind_post, hpost_eq, ?_, ?_, rfl⟩
+  · intro b
+    exact bookWorstCaseExposure_updateTicket_eq s.tickets tid _ t b hfind rfl hpost_eq
+  · exact globalWorstCaseExposure_updateTicket_eq s.tickets tid _ t hfind hpost_eq
+
+/-- **6. Settlement Without Independent Credit Is a Strict No-Op**: attempting to
+    reconcile `won`, `void`, `push`, or `refund` with `hasIndependentCredit = false`
+    leaves the entire state (tickets, exposure, and `realizedPnl`) strictly unchanged. -/
+theorem pilotLedger_settlement_without_credit_preserves_exposure
+    (s : PilotLedgerState) (tid grossCents : Nat) (outcome : TicketSettlement)
+    (hout : outcome = .won ∨ outcome = .void ∨ outcome = .push ∨ outcome = .refund) :
+    let s' := pilotLedgerStep s (.reconcileTicket tid outcome grossCents false)
+    s' = s ∧
+    globalWorstCaseExposure s'.tickets = globalWorstCaseExposure s.tickets ∧
+    s'.realizedPnl = s.realizedPnl := by
+  have heq : pilotLedgerStep s (.reconcileTicket tid outcome grossCents false) = s := by
+    dsimp only [pilotLedgerStep]
+    cases findTicket s.tickets tid with
+    | none => rfl
+    | some t =>
+      split
+      · cases hout with
+        | inl hw => subst hw; simp
+        | inr hr =>
+          cases hr with
+          | inl hv => subst hv; simp
+          | inr hr2 =>
+            cases hr2 with
+            | inl hp => subst hp; simp
+            | inr hf => subst hf; simp
+      · rfl
+  simp [heq]
+
+/-- **7. Exact Settlement P&L Accounting**: every valid settlement updates
+    `realizedPnl` by the exact integer minor-unit formula and zeroes exposure for
+    terminal outcomes (`won`, `lost`, `void`, `push`, `refund`). -/
+theorem pilotLedger_settlement_pnl_exact (s : PilotLedgerState) (tid : Nat)
+    (t : PilotLedgerTicket)
+    (hfind : findTicket s.tickets tid = some t)
+    (hacc : t.submitOutcome = .accepted ∨ t.submitOutcome = .partialAccept)
+    (hset : t.settlement = .openTicket ∨ t.settlement = .postponed) :
+    (pilotLedgerStep s (.reconcileTicket tid .lost 0 false)).realizedPnl =
+      s.realizedPnl - Int.ofNat t.acceptedCents ∧
+    ticketWorstCaseExposure { t with settlement := .lost } = 0 ∧
+    (∀ gross, t.acceptedCents < gross →
+      (pilotLedgerStep s (.reconcileTicket tid .won gross true)).realizedPnl =
+        s.realizedPnl + Int.ofNat gross - Int.ofNat t.acceptedCents ∧
+      ticketWorstCaseExposure { t with settlement := .won } = 0) ∧
+    (pilotLedgerStep s (.reconcileTicket tid .void t.acceptedCents true)).realizedPnl =
+      s.realizedPnl ∧
+    ticketWorstCaseExposure { t with settlement := .void } = 0 ∧
+    (pilotLedgerStep s (.reconcileTicket tid .push t.acceptedCents true)).realizedPnl =
+      s.realizedPnl ∧
+    ticketWorstCaseExposure { t with settlement := .push } = 0 ∧
+    (pilotLedgerStep s (.reconcileTicket tid .refund t.acceptedCents true)).realizedPnl =
+      s.realizedPnl ∧
+    ticketWorstCaseExposure { t with settlement := .refund } = 0 := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · simp [pilotLedgerStep, hfind, hacc, hset]
+  · cases hacc with
+    | inl h => simp [ticketWorstCaseExposure, h]
+    | inr h => simp [ticketWorstCaseExposure, h]
+  · intro gross hlt
+    constructor
+    · simp [pilotLedgerStep, hfind, hacc, hset, hlt]
+    · cases hacc with
+      | inl h => simp [ticketWorstCaseExposure, h]
+      | inr h => simp [ticketWorstCaseExposure, h]
+  · simp [pilotLedgerStep, hfind, hacc, hset]
+  · cases hacc with
+    | inl h => simp [ticketWorstCaseExposure, h]
+    | inr h => simp [ticketWorstCaseExposure, h]
+  · simp [pilotLedgerStep, hfind, hacc, hset]
+  · cases hacc with
+    | inl h => simp [ticketWorstCaseExposure, h]
+    | inr h => simp [ticketWorstCaseExposure, h]
+  · simp [pilotLedgerStep, hfind, hacc, hset]
+  · cases hacc with
+    | inl h => simp [ticketWorstCaseExposure, h]
+    | inr h => simp [ticketWorstCaseExposure, h]
+
+/-- **8. Monotonicity of `claimedKeys`**: across ANY arbitrary sequence of operations
+    (including rejections, reconciliations, crash/restarts, and halt acknowledgements),
+    `claimedKeys` is strictly append-only and no claimed `(oppHash, phase)` is ever lost. -/
+theorem pilotLedger_claimedKeys_monotone (s : PilotLedgerState) (ops : List PilotLedgerOp) :
+    (∃ extra, (runPilotLedgerOps s ops).claimedKeys = s.claimedKeys ++ extra) ∧
+    (∀ oppHash phase,
+      keyClaimed s.claimedKeys oppHash phase = true →
+      keyClaimed (runPilotLedgerOps s ops).claimedKeys oppHash phase = true) := by
+  have hprefix : ∃ extra, (runPilotLedgerOps s ops).claimedKeys = s.claimedKeys ++ extra := by
+    induction ops generalizing s with
+    | nil =>
+      exact ⟨[], by simp [runPilotLedgerOps]⟩
+    | cons op rest ih =>
+      let ⟨e1, he1⟩ := pilotLedgerStep_claimedKeys_prefix s op
+      let ⟨e2, he2⟩ := ih (pilotLedgerStep s op)
+      refine ⟨e1 ++ e2, ?_⟩
+      simp only [runPilotLedgerOps]
+      rw [he2, he1, List.append_assoc]
+  refine ⟨hprefix, ?_⟩
+  intro oppHash phase hcl
+  let ⟨extra, hex⟩ := hprefix
+  rw [hex]
+  exact keyClaimed_append_left s.claimedKeys extra oppHash phase hcl
+
+/-- **9. `AMBIGUOUS_SUBMIT` Blocks Duplicate Resubmission Forever**: once `(oppHash, phase)`
+    is claimed for an ambiguous ticket, ANY arbitrary trace `ops` (including reconciliation,
+    `processCrashRestart`, and `acknowledgeHalt`) preserves the claim and ensures every
+    subsequent `claimLeg1`/`claimLeg2` for that `(oppHash, phase)` is a strict no-op. -/
+theorem pilotLedger_ambiguous_blocks_duplicate_resubmit
+    (s : PilotLedgerState) (t : PilotLedgerTicket) (ops : List PilotLedgerOp)
+    (ht : findTicket s.tickets t.tid = some t)
+    (hamb : t.submitOutcome = .ambiguousSubmit)
+    (hclaimed : keyClaimed s.claimedKeys t.oppHash t.phase = true) :
+    let s' := runPilotLedgerOps s ops
+    keyClaimed s'.claimedKeys t.oppHash t.phase = true ∧
+    (t.phase = .leg1 →
+      ∀ tid b1 b2 s1 s2,
+        pilotLedgerStep s' (.claimLeg1 tid t.oppHash b1 b2 s1 s2) = s') ∧
+    (t.phase = .leg2 →
+      ∀ tid leg1Tid b2 s2,
+        pilotLedgerStep s' (.claimLeg2 tid t.oppHash leg1Tid b2 s2) = s') := by
+  let _ := ht
+  let _ := hamb
+  have hcl' : keyClaimed (runPilotLedgerOps s ops).claimedKeys t.oppHash t.phase = true :=
+    (pilotLedger_claimedKeys_monotone s ops).2 t.oppHash t.phase hclaimed
+  dsimp only
+  refine ⟨hcl', ?_, ?_⟩
+  · intro hp1 tid b1 b2 s1 s2
+    have hcl1 : keyClaimed (runPilotLedgerOps s ops).claimedKeys t.oppHash .leg1 = true := by
+      simpa only [hp1] using hcl'
+    simp [pilotLedgerStep, hcl1]
+  · intro hp2 tid leg1Tid b2 s2
+    have hcl2 : keyClaimed (runPilotLedgerOps s ops).claimedKeys t.oppHash .leg2 = true := by
+      simpa only [hp2] using hcl'
+    dsimp only [pilotLedgerStep]
+    cases findTicket (runPilotLedgerOps s ops).tickets leg1Tid with
+    | none => rfl
+    | some t1 => simp [hcl2]
+
+/-- **10. `AMBIGUOUS_SUBMIT` Survives Crash/Restart and Blocks ALL New Claims**:
+    restarting with an ambiguous ticket forces `halted = true` and `recovery = .halted`;
+    subsequently, across ANY trace containing no `reconcileAmbiguous t.tid`, the ambiguous
+    ticket and its exposure survive intact, `noUnresolvedSubmit` stays `false`, and EVERY
+    `claimLeg1`/`claimLeg2` (for ANY `oppHash`, ANY bookmaker, even after `acknowledgeHalt`)
+    is rejected as a strict no-op. -/
+theorem pilotLedger_ambiguous_survives_restart_and_blocks_all_claims
+    (s : PilotLedgerState) (t : PilotLedgerTicket) (ops : List PilotLedgerOp)
+    (hmem : ListMem t s.tickets)
+    (hamb : t.submitOutcome = .ambiguousSubmit)
+    (hnorec : ∀ wasAcc acc, ¬ ListMem (.reconcileAmbiguous t.tid wasAcc acc) ops) :
+    let s1 := pilotLedgerStep s .processCrashRestart
+    let s2 := runPilotLedgerOps s1 ops
+    s1.halted = true ∧
+    s1.recovery = .halted ∧
+    ListMem t s1.tickets ∧
+    ListMem t s2.tickets ∧
+    noUnresolvedSubmit s2.tickets = false ∧
+    ticketWorstCaseExposure t ≤ bookWorstCaseExposure s2.tickets t.book ∧
+    ticketWorstCaseExposure t ≤ globalWorstCaseExposure s2.tickets ∧
+    (∀ tid oppHash b1 b2 s1amt s2amt,
+      pilotLedgerStep s2 (.claimLeg1 tid oppHash b1 b2 s1amt s2amt) = s2) ∧
+    (∀ tid oppHash leg1Tid b2 s2amt,
+      pilotLedgerStep s2 (.claimLeg2 tid oppHash leg1Tid b2 s2amt) = s2) := by
+  have hunres : isUnresolvedSubmit t = true := by simp [isUnresolvedSubmit, hamb]
+  have hhas : hasUnresolvedOrPending s.tickets = true :=
+    hasUnresolvedOrPending_eq_true_of_mem s.tickets t hmem hunres
+  have hmem1 : ListMem t (pilotLedgerStep s .processCrashRestart).tickets := by
+    dsimp only [pilotLedgerStep]
+    have hfix : crashTicket t = t := by simp [crashTicket, hamb]
+    rw [← hfix]
+    exact listMem_mapTickets hmem
+  have hmem2 : ListMem t (runPilotLedgerOps (pilotLedgerStep s .processCrashRestart) ops).tickets :=
+    ambiguous_mem_preserved_trace (pilotLedgerStep s .processCrashRestart) ops t hmem1 hamb hnorec
+  have hno2 : noUnresolvedSubmit (runPilotLedgerOps (pilotLedgerStep s .processCrashRestart) ops).tickets = false :=
+    noUnresolvedSubmit_eq_false_of_mem _ t hmem2 hunres
+  dsimp only
+  refine ⟨?_, ?_, hmem1, hmem2, hno2,
+          ticketWorstCaseExposure_le_book _ t hmem2,
+          ticketWorstCaseExposure_le_global _ t hmem2, ?_, ?_⟩
+  · simp [pilotLedgerStep, hhas]
+  · simp [pilotLedgerStep, hhas]
+  · exact fun tid oppHash b1 b2 s1amt s2amt =>
+      claimLeg1_blocked_of_unresolved _ hno2 tid oppHash b1 b2 s1amt s2amt
+  · exact fun tid oppHash leg1Tid b2 s2amt =>
+      claimLeg2_blocked_of_unresolved _ hno2 tid oppHash leg1Tid b2 s2amt
+
+/-- **11. Crash/Restart Is Unconditionally Idempotent**: running `processCrashRestart`
+    twice produces the exact same state as running it once. -/
+theorem pilotLedger_crash_restart_idempotent (s : PilotLedgerState) :
+    pilotLedgerStep (pilotLedgerStep s .processCrashRestart) .processCrashRestart =
+      pilotLedgerStep s .processCrashRestart := by
+  dsimp only [pilotLedgerStep]
+  rw [mapTickets_crashTicket_idempotent, hasUnresolvedOrPending_map_crash]
+  by_cases h : hasUnresolvedOrPending s.tickets = true ∨ s.recovery = .leg1CancelRecovery
+  · cases h with
+    | inl hp => simp [hp]
+    | inr hrec => simp [hrec]
+  · simp [h]
+
+/-- **12. Crash/Restart Converts Every `.pending` Ticket to `.ambiguousSubmit`**:
+    preserves exact ticket, per-bookmaker, and global exposure, preserves `claimedKeys`,
+    forces `halted = true` and `recovery = .halted`, and leaves zero `.pending` tickets. -/
+theorem pilotLedger_crash_converts_pending_to_ambiguous (s : PilotLedgerState)
+    (t : PilotLedgerTicket) (hmem : ListMem t s.tickets)
+    (hpend : t.submitOutcome = .pending) :
+    let s' := pilotLedgerStep s .processCrashRestart
+    ListMem { t with submitOutcome := .ambiguousSubmit } s'.tickets ∧
+    ticketWorstCaseExposure { t with submitOutcome := .ambiguousSubmit } = ticketWorstCaseExposure t ∧
+    (∀ b : PilotBook, bookWorstCaseExposure s'.tickets b = bookWorstCaseExposure s.tickets b) ∧
+    globalWorstCaseExposure s'.tickets = globalWorstCaseExposure s.tickets ∧
+    s'.claimedKeys = s.claimedKeys ∧
+    s'.halted = true ∧
+    s'.recovery = .halted ∧
+    noUnresolvedSubmit s'.tickets = false ∧
+    (∀ t', ListMem t' s'.tickets → t'.submitOutcome ≠ .pending) := by
+  have hunres : isUnresolvedSubmit t = true := by simp [isUnresolvedSubmit, hpend]
+  have hhas : hasUnresolvedOrPending s.tickets = true :=
+    hasUnresolvedOrPending_eq_true_of_mem s.tickets t hmem hunres
+  have hct : crashTicket t = { t with submitOutcome := .ambiguousSubmit } := by
+    simp [crashTicket, hpend]
+  have hmem' : ListMem { t with submitOutcome := .ambiguousSubmit }
+      (pilotLedgerStep s .processCrashRestart).tickets := by
+    dsimp only [pilotLedgerStep]
+    rw [← hct]
+    exact listMem_mapTickets hmem
+  have hno' : noUnresolvedSubmit (pilotLedgerStep s .processCrashRestart).tickets = false :=
+    noUnresolvedSubmit_eq_false_of_mem _ _ hmem' (by simp [isUnresolvedSubmit])
+  dsimp only
+  refine ⟨hmem', ?_, ?_, ?_, rfl, ?_, ?_, hno', ?_⟩
+  · simp [ticketWorstCaseExposure, hpend]
+  · intro b
+    dsimp only [pilotLedgerStep]
+    exact bookWorstCaseExposure_map_eq crashTicket s.tickets b
+      (fun row => by unfold crashTicket; split <;> rfl)
+      ticketWorstCaseExposure_crashTicket
+  · dsimp only [pilotLedgerStep]
+    exact globalWorstCaseExposure_map_eq crashTicket s.tickets
+      ticketWorstCaseExposure_crashTicket
+  · simp [pilotLedgerStep, hhas]
+  · simp [pilotLedgerStep, hhas]
+  · intro t' htmem'
+    dsimp only [pilotLedgerStep] at htmem'
+    let ⟨r, _, hreq⟩ := listMem_of_mapTickets htmem'
+    rw [← hreq]
+    unfold crashTicket
+    split
+    · intro hbad; cases hbad
+    · rename_i hne; exact hne
+
+/-- **13. Leg 1 `PARTIAL_ACCEPT` Enters Cancel Recovery or Halts (Never Proceeds to Leg 2)**:
+    a partial fill on Leg 1 routes to `.leg1CancelRecovery` when the cancel window is open,
+    otherwise immediately latches `halted = true` and `recovery = .halted`, and in both cases
+    blocks both `claimLeg2` against that partial Leg 1 and any new `claimLeg1`. -/
+theorem pilotLedger_leg1_partial_accept_recovers_or_halts (s : PilotLedgerState)
+    (tid acc : Nat) (t : PilotLedgerTicket) (cancelWindowOpen : Bool)
+    (hfind : findTicket s.tickets tid = some t)
+    (hphase : t.phase = .leg1)
+    (hpend : t.submitOutcome = .pending)
+    (hpos : 0 < acc)
+    (hlt : acc < t.plannedCents) :
+    let s' := pilotLedgerStep s (.resolveLeg1PartialAccept tid acc cancelWindowOpen)
+    findTicket s'.tickets tid =
+      some { t with submitOutcome := .partialAccept, settlement := .openTicket, acceptedCents := acc } ∧
+    (cancelWindowOpen = true → s'.recovery = .leg1CancelRecovery ∧ s'.halted = s.halted) ∧
+    (cancelWindowOpen = false → s'.recovery = .halted ∧ s'.halted = true) ∧
+    (∀ tid2 oppHash b2 s2, pilotLedgerStep s' (.claimLeg2 tid2 oppHash tid b2 s2) = s') ∧
+    (∀ tid2 oppHash b1 b2 s1 s2, pilotLedgerStep s' (.claimLeg1 tid2 oppHash b1 b2 s1 s2) = s') := by
+  have hstep : pilotLedgerStep s (.resolveLeg1PartialAccept tid acc cancelWindowOpen) =
+      { s with
+        tickets := updateTicket s.tickets tid (fun row =>
+          { row with submitOutcome := .partialAccept, settlement := .openTicket, acceptedCents := acc })
+        recovery := if cancelWindowOpen then .leg1CancelRecovery else .halted
+        halted := if cancelWindowOpen then s.halted else true } := by
+    simp [pilotLedgerStep, hfind, hphase, hpend, hpos, hlt]
+  have hfind' : findTicket (pilotLedgerStep s (.resolveLeg1PartialAccept tid acc cancelWindowOpen)).tickets tid =
+      some { t with submitOutcome := .partialAccept, settlement := .openTicket, acceptedCents := acc } := by
+    rw [hstep]
+    exact findTicket_updateTicket_some s.tickets tid _ t hfind (fun _ => rfl)
+  dsimp only
+  refine ⟨hfind', ?_, ?_, ?_, ?_⟩
+  · intro hopen; rw [hstep]; simp [hopen]
+  · intro hclosed; rw [hstep]; simp [hclosed]
+  · exact fun tid2 oppHash b2 s2 =>
+      claimLeg2_blocked_of_partial _ tid _ hfind' rfl tid2 oppHash b2 s2
+  · intro tid2 oppHash b1 b2 s1 s2
+    exact claimLeg1_blocked_of_recovery_ne _ (by rw [hstep]; cases cancelWindowOpen <;> simp)
+      tid2 oppHash b1 b2 s1 s2
+
+/-- **14. Leg 2 Rejection Routes to Leg 1 Cancel Recovery or Halts**:
+    rejecting Leg 2 zeroes Leg 2 exposure, keeps `claimedKeys` intact, and enters
+    `.leg1CancelRecovery` (if cancel window open) or `.halted` with `halted = true`
+    (if closed), blocking new `claimLeg1` calls in both cases. -/
+theorem pilotLedger_leg2_reject_recovers_or_halts (s : PilotLedgerState)
+    (tid : Nat) (t : PilotLedgerTicket) (cancelWindowOpen : Bool)
+    (hfind : findTicket s.tickets tid = some t)
+    (hphase : t.phase = .leg2)
+    (hpend : t.submitOutcome = .pending) :
+    let s' := pilotLedgerStep s (.resolveLeg2Rejected tid cancelWindowOpen)
+    findTicket s'.tickets tid = some { t with submitOutcome := .rejected, acceptedCents := 0 } ∧
+    s'.claimedKeys = s.claimedKeys ∧
+    (cancelWindowOpen = true → s'.recovery = .leg1CancelRecovery ∧ s'.halted = s.halted) ∧
+    (cancelWindowOpen = false → s'.recovery = .halted ∧ s'.halted = true) ∧
+    (∀ tid2 oppHash b1 b2 s1 s2, pilotLedgerStep s' (.claimLeg1 tid2 oppHash b1 b2 s1 s2) = s') := by
+  have hstep : pilotLedgerStep s (.resolveLeg2Rejected tid cancelWindowOpen) =
+      { s with
+        tickets := updateTicket s.tickets tid (fun row =>
+          { row with submitOutcome := .rejected, acceptedCents := 0 })
+        recovery := if cancelWindowOpen then .leg1CancelRecovery else .halted
+        halted := if cancelWindowOpen then s.halted else true } := by
+    simp [pilotLedgerStep, hfind, hphase, hpend]
+  have hfind' : findTicket (pilotLedgerStep s (.resolveLeg2Rejected tid cancelWindowOpen)).tickets tid =
+      some { t with submitOutcome := .rejected, acceptedCents := 0 } := by
+    rw [hstep]
+    exact findTicket_updateTicket_some s.tickets tid _ t hfind (fun _ => rfl)
+  dsimp only
+  refine ⟨hfind', ?_, ?_, ?_, ?_⟩
+  · rw [hstep]
+  · intro hopen; rw [hstep]; simp [hopen]
+  · intro hclosed; rw [hstep]; simp [hclosed]
+  · intro tid2 oppHash b1 b2 s1 s2
+    rw [hstep]
+    cases cancelWindowOpen <;> simp [pilotLedgerStep]
+
+/-- **15. Leg 2 `PARTIAL_ACCEPT` Directly Halts (Fail-Closed)**:
+    a partial fill on Leg 2 immediately sets `halted = true` and `recovery = .halted`,
+    bypassing cancel recovery and blocking all further `claimLeg1` and `claimLeg2` calls. -/
+theorem pilotLedger_leg2_partial_accept_direct_halt (s : PilotLedgerState)
+    (tid acc : Nat) (t : PilotLedgerTicket)
+    (hfind : findTicket s.tickets tid = some t)
+    (hphase : t.phase = .leg2)
+    (hpend : t.submitOutcome = .pending)
+    (hpos : 0 < acc)
+    (hlt : acc < t.plannedCents) :
+    let s' := pilotLedgerStep s (.resolveLeg2PartialAccept tid acc)
+    s'.halted = true ∧
+    s'.recovery = .halted ∧
+    findTicket s'.tickets tid =
+      some { t with submitOutcome := .partialAccept, settlement := .openTicket, acceptedCents := acc } ∧
+    (∀ tid2 oppHash b1 b2 s1 s2, pilotLedgerStep s' (.claimLeg1 tid2 oppHash b1 b2 s1 s2) = s') ∧
+    (∀ tid2 oppHash leg1Tid b2 s2, pilotLedgerStep s' (.claimLeg2 tid2 oppHash leg1Tid b2 s2) = s') := by
+  have hstep : pilotLedgerStep s (.resolveLeg2PartialAccept tid acc) =
+      { s with
+        tickets := updateTicket s.tickets tid (fun row =>
+          { row with submitOutcome := .partialAccept, settlement := .openTicket, acceptedCents := acc })
+        recovery := .halted
+        halted := true } := by
+    simp [pilotLedgerStep, hfind, hphase, hpend, hpos, hlt]
+  have hfind' : findTicket (pilotLedgerStep s (.resolveLeg2PartialAccept tid acc)).tickets tid =
+      some { t with submitOutcome := .partialAccept, settlement := .openTicket, acceptedCents := acc } := by
+    rw [hstep]
+    exact findTicket_updateTicket_some s.tickets tid _ t hfind (fun _ => rfl)
+  dsimp only
+  refine ⟨?_, ?_, hfind', ?_, ?_⟩
+  · rw [hstep]
+  · rw [hstep]
+  · intro tid2 oppHash b1 b2 s1 s2
+    exact claimLeg1_blocked_of_recovery_ne _ (by rw [hstep]; intro h; cases h) tid2 oppHash b1 b2 s1 s2
+  · intro tid2 oppHash leg1Tid b2 s2
+    exact claimLeg2_blocked_of_recovery_ne _ (by rw [hstep]; intro h; cases h) tid2 oppHash leg1Tid b2 s2
+
+/-- **16. Cancel Recovery Has Only Bounded Exits**:
+    from `.leg1CancelRecovery`, `completeLeg1CancelRecovery` either confirms dual-proof
+    storno (zeroing Leg 1 exposure and returning to `.running`) or fails closed into
+    `.halted` with `halted = true` while preserving Leg 1 open exposure; furthermore,
+    NO other operation (including `acknowledgeHalt`) can exit `.leg1CancelRecovery`
+    to `.running`. -/
+theorem pilotLedger_cancel_recovery_bounded_exit (s : PilotLedgerState)
+    (hrec : s.recovery = .leg1CancelRecovery) :
+    (∀ leg1Tid t,
+      findTicket s.tickets leg1Tid = some t →
+      t.phase = .leg1 →
+      (t.submitOutcome = .accepted ∨ t.submitOutcome = .partialAccept) →
+      (t.settlement = .openTicket ∨ t.settlement = .postponed) →
+      let sOk := pilotLedgerStep s (.completeLeg1CancelRecovery leg1Tid true)
+      let sFail := pilotLedgerStep s (.completeLeg1CancelRecovery leg1Tid false)
+      sOk.recovery = .running ∧
+      sOk.halted = s.halted ∧
+      findTicket sOk.tickets leg1Tid = some { t with settlement := .stornoConfirmed } ∧
+      ticketWorstCaseExposure { t with settlement := .stornoConfirmed } = 0 ∧
+      sFail.recovery = .halted ∧
+      sFail.halted = true ∧
+      sFail.tickets = s.tickets ∧
+      globalWorstCaseExposure sFail.tickets = globalWorstCaseExposure s.tickets) ∧
+    (∀ op, (pilotLedgerStep s op).recovery = .running →
+      ∃ leg1Tid, op = .completeLeg1CancelRecovery leg1Tid true) := by
+  constructor
+  · intro leg1Tid t hfind hphase hacc hset
+    have hok : pilotLedgerStep s (.completeLeg1CancelRecovery leg1Tid true) =
+        { s with
+          tickets := updateTicket s.tickets leg1Tid (fun row =>
+            { row with settlement := .stornoConfirmed })
+          recovery := .running } := by
+      simp [pilotLedgerStep, hrec, hfind, hphase, hacc, hset]
+    have hfail : pilotLedgerStep s (.completeLeg1CancelRecovery leg1Tid false) =
+        { s with recovery := .halted, halted := true } := by
+      simp [pilotLedgerStep, hrec, hfind, hphase, hacc, hset]
+    dsimp only
+    refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+    · rw [hok]
+    · rw [hok]
+    · rw [hok]
+      exact findTicket_updateTicket_some s.tickets leg1Tid _ t hfind (fun _ => rfl)
+    · cases hacc with
+      | inl h => simp [ticketWorstCaseExposure, h]
+      | inr h => simp [ticketWorstCaseExposure, h]
+    · rw [hfail]
+    · rw [hfail]
+    · rw [hfail]
+    · rw [hfail]
+  · intro op hrun
+    cases op with
+    | claimLeg1 tid oppHash b1 b2 s1 s2 =>
+      simp [pilotLedgerStep, hrec] at hrun
+    | resolveLeg1Accepted tid acc =>
+      dsimp only [pilotLedgerStep] at hrun
+      cases hf : findTicket s.tickets tid with
+      | none => simp [hf, hrec] at hrun
+      | some t => simp only [hf] at hrun; split at hrun <;> simp [hrec] at hrun
+    | resolveLeg1PartialAccept tid acc cancelWindowOpen =>
+      dsimp only [pilotLedgerStep] at hrun
+      cases hf : findTicket s.tickets tid with
+      | none => simp [hf, hrec] at hrun
+      | some t =>
+        simp only [hf] at hrun
+        split at hrun
+        · cases cancelWindowOpen <;> simp at hrun
+        · simp [hrec] at hrun
+    | resolveLeg1Rejected tid =>
+      dsimp only [pilotLedgerStep] at hrun
+      cases hf : findTicket s.tickets tid with
+      | none => simp [hf, hrec] at hrun
+      | some t => simp only [hf] at hrun; split at hrun <;> simp [hrec] at hrun
+    | resolveLeg1Ambiguous tid obs =>
+      dsimp only [pilotLedgerStep] at hrun
+      cases hf : findTicket s.tickets tid with
+      | none => simp [hf, hrec] at hrun
+      | some t => simp only [hf] at hrun; split at hrun <;> simp [hrec] at hrun
+    | claimLeg2 tid oppHash leg1Tid b2 s2 =>
+      dsimp only [pilotLedgerStep] at hrun
+      cases hf : findTicket s.tickets leg1Tid with
+      | none => simp [hf, hrec] at hrun
+      | some t1 => simp [hf, hrec] at hrun
+    | resolveLeg2Accepted tid acc =>
+      dsimp only [pilotLedgerStep] at hrun
+      cases hf : findTicket s.tickets tid with
+      | none => simp [hf, hrec] at hrun
+      | some t => simp only [hf] at hrun; split at hrun <;> simp [hrec] at hrun
+    | resolveLeg2Rejected tid cancelWindowOpen =>
+      dsimp only [pilotLedgerStep] at hrun
+      cases hf : findTicket s.tickets tid with
+      | none => simp [hf, hrec] at hrun
+      | some t =>
+        simp only [hf] at hrun
+        split at hrun
+        · cases cancelWindowOpen <;> simp at hrun
+        · simp [hrec] at hrun
+    | resolveLeg2PartialAccept tid acc =>
+      dsimp only [pilotLedgerStep] at hrun
+      cases hf : findTicket s.tickets tid with
+      | none => simp [hf, hrec] at hrun
+      | some t => simp only [hf] at hrun; split at hrun <;> simp [hrec] at hrun
+    | resolveLeg2Ambiguous tid obs =>
+      dsimp only [pilotLedgerStep] at hrun
+      cases hf : findTicket s.tickets tid with
+      | none => simp [hf, hrec] at hrun
+      | some t => simp only [hf] at hrun; split at hrun <;> simp [hrec] at hrun
+    | completeLeg1CancelRecovery leg1Tid dualProofValid =>
+      cases dualProofValid with
+      | true => exact ⟨leg1Tid, rfl⟩
+      | false =>
+        dsimp only [pilotLedgerStep] at hrun
+        cases hf : findTicket s.tickets leg1Tid with
+        | none => simp [hf, hrec] at hrun
+        | some t => simp only [hf] at hrun; split at hrun <;> simp [hrec] at hrun
+    | reconcileTicket tid outcome grossCents hasIndependentCredit =>
+      dsimp only [pilotLedgerStep] at hrun
+      cases hf : findTicket s.tickets tid with
+      | none => simp [hf, hrec] at hrun
+      | some t =>
+        simp only [hf] at hrun
+        split at hrun
+        · cases outcome <;> dsimp only at hrun <;> (try split at hrun) <;> simp [hrec] at hrun
+        · simp [hrec] at hrun
+    | reconcileAmbiguous tid wasAccepted accCents =>
+      dsimp only [pilotLedgerStep] at hrun
+      cases hf : findTicket s.tickets tid with
+      | none => simp [hf, hrec] at hrun
+      | some t =>
+        simp only [hf] at hrun
+        split at hrun
+        · cases wasAccepted with
+          | false => simp [hrec] at hrun
+          | true => simp only [if_true] at hrun; split at hrun <;> simp [hrec] at hrun
+        · simp [hrec] at hrun
+    | processCrashRestart =>
+      simp [pilotLedgerStep, hrec] at hrun
+    | acknowledgeHalt =>
+      simp [pilotLedgerStep, hrec] at hrun
+
 end Surebet.LedgerInvariants
 
 /-! ## Axiom Verification (`#print axioms` for every theorem) -/
@@ -1077,3 +3078,19 @@ end Surebet.LedgerInvariants
 #print axioms Surebet.LedgerInvariants.intra_op_same_book_opposite_blocked
 #print axioms Surebet.LedgerInvariants.anyBookConflict_catches_multileg_conflict
 #print axioms Surebet.LedgerInvariants.same_direction_legs_never_conflict
+#print axioms Surebet.LedgerInvariants.pilotLedger_hedged_and_settled_witness
+#print axioms Surebet.LedgerInvariants.pilotLedger_global_eq_sum_books
+#print axioms Surebet.LedgerInvariants.pilotLedger_caps_preserved_step
+#print axioms Surebet.LedgerInvariants.pilotLedger_caps_preserved_trace
+#print axioms Surebet.LedgerInvariants.pilotLedger_postponed_preserves_exposure
+#print axioms Surebet.LedgerInvariants.pilotLedger_settlement_without_credit_preserves_exposure
+#print axioms Surebet.LedgerInvariants.pilotLedger_settlement_pnl_exact
+#print axioms Surebet.LedgerInvariants.pilotLedger_claimedKeys_monotone
+#print axioms Surebet.LedgerInvariants.pilotLedger_ambiguous_blocks_duplicate_resubmit
+#print axioms Surebet.LedgerInvariants.pilotLedger_ambiguous_survives_restart_and_blocks_all_claims
+#print axioms Surebet.LedgerInvariants.pilotLedger_crash_restart_idempotent
+#print axioms Surebet.LedgerInvariants.pilotLedger_crash_converts_pending_to_ambiguous
+#print axioms Surebet.LedgerInvariants.pilotLedger_leg1_partial_accept_recovers_or_halts
+#print axioms Surebet.LedgerInvariants.pilotLedger_leg2_reject_recovers_or_halts
+#print axioms Surebet.LedgerInvariants.pilotLedger_leg2_partial_accept_direct_halt
+#print axioms Surebet.LedgerInvariants.pilotLedger_cancel_recovery_bounded_exit

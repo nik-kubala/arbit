@@ -3181,6 +3181,19 @@ def _run_spec_only_verification(stats: VerifierStats) -> None:
 
     stats.record_suite(suite5, s5_seqs, s5_trans, stats.assertions - a0, div0)
 
+    r35_path = Path(__file__).resolve().parent / "verify_pilot_r35.py"
+    if r35_path.is_file():
+        _load_r35_verifier().run_spec_only_r35_suites(stats)
+
+
+def _load_r35_verifier():
+    verify_dir = str(Path(__file__).resolve().parent)
+    if verify_dir not in sys.path:
+        sys.path.insert(0, verify_dir)
+    import verify_pilot_r35
+
+    return verify_pilot_r35
+
 
 def verify_pilot_order(stats: VerifierStats) -> None:
     """Check the real pilot planner, independently of its capability registry."""
@@ -3252,6 +3265,9 @@ def main(argv: list[str] | None = None) -> int:
                 fn(ex, stats)
             if source_label == "direct_import":
                 verify_pilot_order(stats)
+                r35_path = Path(__file__).resolve().parent / "verify_pilot_r35.py"
+                if r35_path.is_file():
+                    _load_r35_verifier().run_execution_r35_suites(stats)
 
         elapsed = round(time.monotonic() - t0, 3)
         summary = {
