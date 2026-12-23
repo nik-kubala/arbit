@@ -762,7 +762,11 @@ def test_fast_path_differential_equivalence_comprehensive():
         for fid, fx in sf_fx.items():
             for mf, cf, ms, cs in zip(fx.markets, fast._fixtures[fid].markets,
                                       ss_fx[fid].markets, slow._fixtures[fid].markets, strict=True):
-                # Receipts make immutable replacements in each store. Check native values, not pointers.
+                # Zhodu obsahu aj extra kontrolujeme nezávisle od zdieľania výberov s lokálnym store.
+                if ms.selections is cs.selections:
+                    assert mf.selections is cf.selections
+                if strict_sel_identity:
+                    assert mf.selections is cf.selections
                 assert mf.selections == ms.selections == cf.selections == cs.selections
                 for a, b, observed in zip(mf.selections, ms.selections, cf.selections, strict=True):
                     assert a.extra == b.extra
