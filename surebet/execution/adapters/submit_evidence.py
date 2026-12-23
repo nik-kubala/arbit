@@ -129,8 +129,10 @@ def with_submit_evidence(submit):
             result = submit(self, prepared_leg, dry_run=dry_run, **kwargs)
             if result.status not in (AdapterSubmitStatus.ACCEPTED, AdapterSubmitStatus.CAPPED, AdapterSubmitStatus.REJECTED):
                 return result
+            state = known = id_match = None
             try:
                 state, id_match = evidence.state()
+                known = state
                 deadline = time.monotonic() + SETTLE_S
                 doubt = _contradicts(result.status, state)
                 while doubt and time.monotonic() < deadline and not client.is_broken:
@@ -138,9 +140,10 @@ def with_submit_evidence(submit):
                     # An ordinary command receives whatever arrived meanwhile, without cutting a frame in half.
                     client.send("Runtime.evaluate", {"expression": "1"}, session_id=driver._session_id)
                     state, id_match = evidence.state()
+                    known = state or known
                     doubt = evidence.outstanding() or _contradicts(result.status, state)
             except Exception:  # noqa: BLE001 - evidence must never break the path after the click.
-                return result
+                state = known  # A contradiction already seen is not lost with the connection.
             veto = _contradicts(result.status, state)
             seq = result.audit_step_seq
             try:

@@ -1251,7 +1251,7 @@ class TicketQueryResult:
 # ---------------------------------------------------------------------------
 
 
-_SUBMIT_AMOUNT_RE = re.compile(r"stavi[tť] ([\d.,\s]+(?:€|eur))", re.IGNORECASE)
+_SUBMIT_AMOUNT_RE = re.compile(r"stavi[tť] ((?:\d+|[1-9]\d{0,2}(?: \d{3})+)(?:[.,]\d{1,2})? ?(?:€|eur))", re.IGNORECASE)
 
 
 def _norm_text(value: Optional[str]) -> str:
@@ -3655,6 +3655,8 @@ class BaseBrowserExecutionAdapter:
 
     def _submit_amount_shown(self, button: BrowserElement, stake_cents: int) -> bool:
         """The button repaints shortly after the stake is filled. Checked on both legs before the first submit."""
+        if not self._submit_label_shows_stake:
+            return True
         for attempt in range(6):
             if self._submit_label_matches(button.inner_text(), stake_cents):
                 return True
@@ -6003,7 +6005,8 @@ class BaseBrowserExecutionAdapter:
             )
 
         # The amount the bookmaker itself is about to take, read again after the last slip check.
-        submit_label = _norm_text(sub_btn.inner_text())
+        if self._submit_label_shows_stake:
+            submit_label = _norm_text(sub_btn.inner_text())
         if not self._submit_label_matches(submit_label, prepared_leg.stake_cents):
             seq = self._record_audit(
                 audit=eff_audit, leg=leg, state="PRE_SUBMIT", action="pre_submit_check",

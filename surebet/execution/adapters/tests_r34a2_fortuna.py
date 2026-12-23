@@ -10,7 +10,7 @@ REQUEST = dict(match_url='https://test.invalid/offline', market='Počet gólov 2
                selection_id='ufo:opt:1', market_id='ufo:m:1', event_name='Alfa - Beta',
                min_acceptable_odds='1.95', stake_eur=1)
 HEADER = '<div id="user-box-view">Menu</div>'
-SLIP = '''<div class="betslip-container-root"><div class="betslip"><p>Tiket je prázdny</p></div></div>
+SLIP = '''<div class="betslip-container-root" oninput='document.querySelector("[data-test=betslip-placement-button]").textContent="Staviť "+event.target.value+" €"'><div class="betslip"><p>Tiket je prázdny</p></div></div>
 <template id="ticket"><div data-test="betslip-leg" data-market-id="ufo:m:1" data-selection-id="ufo:opt:1" data-event-id="e1">Alfa - Beta<br>Počet gólov 2.5 : Menej ako 2.5<br><span class="odds-value">1.95</span></div>
 <input data-test="betslip-payin-input" oninput="this.nextElementSibling.textContent=(this.value*1.95).toFixed(2)+' €'"><output data-test="betslip-potential-win"></output>
 <button type="button" data-test="betslip-placement-button" onclick="window.bad=true">Inert</button></template>'''

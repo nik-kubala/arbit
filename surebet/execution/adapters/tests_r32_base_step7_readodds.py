@@ -1056,7 +1056,7 @@ class TestFortunaPayoutRecalcRetryR32d(unittest.TestCase):
         pick_el = _FakeCdpElement(text="1.36", attrs={"data-id": "ufo:opt:1yr-0jc-000-00"}, remote_handler=remote)
         leg_el = _FakeCdpElement(text="Home 1.36", remote_handler=remote)
         stake_el = _FakeCdpElement(value=str(stake_eur), attrs={"data-test": "betslip-payin-input"}, remote_handler=remote)
-        sub_el = _FakeCdpElement(text="STAVIŤ", remote_handler=remote)
+        sub_el = _FakeCdpElement(text=f"STAVIŤ {stake_eur},00 €", remote_handler=remote)
         health = SessionHealthResult(
             bookmaker="FortunaSK",
             status=SessionHealthStatus.LOGGED_IN,

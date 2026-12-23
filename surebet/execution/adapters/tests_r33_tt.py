@@ -211,7 +211,7 @@ class R33Tests(OfflineCase):
           <template><div data-test="betslip-leg" data-selection-id="ufo:opt:1">
           <div>13 - Beta</div><div class="label">13: počet gólov v zápase : Menej ako 2.5</div>
           <span data-test="betslip-leg-odds">1.95</span></div>
-          <input data-test="betslip-payin-input" onblur="window.blurred=true;win.textContent='9.75 €';CHANGE">
+          <input data-test="betslip-payin-input" oninput="slip.querySelector('button').textContent='Staviť '+this.value+' €'" onblur="window.blurred=true;win.textContent='9.75 €';CHANGE">
           <output id="win" data-test="betslip-potential-win">1.00 €</output>
           <button type="button" data-test="betslip-placement-button" onclick="submits++">Podať</button></template>'''
         for js in ('', "slip.firstElementChild.dataset.selectionId='other'",

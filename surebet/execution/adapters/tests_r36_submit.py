@@ -40,6 +40,7 @@ class AmountTests(unittest.TestCase):
     def test_prepare_refuses_any_other_amount(self):
         for book in BOOKS:
             for label in ("Staviť 50,00 €", "Staviť", "", "Staviť 5,00 € 5,00 €", "Staviť 5,00 CZK", "Staviť 5,00",
+                          "Staviť 5,00 5,00 €", "Staviť 5 00 €", "Staviť 5,000 €", "Staviť 0 005 €",
                           "Staviť 5,00 € z 9,00 €"):
                 with self.subTest(book=book, label=label):
                     _, state, _, prep = leg(book, label)
@@ -47,6 +48,8 @@ class AmountTests(unittest.TestCase):
                     self.assertEqual(state["submit_clicks"], 0)
             for label in ("STAVIŤ 5,00 €", "Staviť 5.00 €"):
                 self.assertTrue(leg(book, label)[3].ready, (book, label))
+            adapter = leg(book)[2]
+            self.assertTrue(adapter._submit_label_matches("Staviť 1\xa0000,50 €", 100050))
 
     def test_recheck_and_submit_read_the_amount_again(self):
         for book in BOOKS:
@@ -210,6 +213,28 @@ class EvidenceTests(unittest.TestCase):
             with self.subTest(final), patch.object(ev.time, "sleep", late):
                 self.assertEqual(self.run_submit([(NIKE + ID, nike("Submitting"))]).status, want)
                 self.assertEqual(self.steps[-1]["meta"]["network_state"], final.lower())
+
+    def test_known_contradiction_survives_a_lost_connection(self):
+        for page, late in ((S.ACCEPTED, False), (S.CAPPED, False), (S.ACCEPTED, True)):
+            def lost(_seconds):
+                if late:  # A newer answer is announced, but its body never comes.
+                    self.ws.answer("late", NIKE + ID, None)
+                    self.client.send("Runtime.evaluate")
+                failure = patch.object(self.client, "send", side_effect=TimeoutError("lost"))
+                failure.start()
+                self.addCleanup(failure.stop)
+                self.lost = failure
+
+            stop = ActiveCdpClient.stop_observing
+
+            def restored(client):
+                self.lost.stop()
+                stop(client)
+
+            with (self.subTest(page=page, late=late), patch.object(ev.time, "sleep", lost),
+                  patch.object(ActiveCdpClient, "stop_observing", restored)):
+                self.assertEqual(self.run_submit([(NIKE + ID, nike("Rejected"))], page).status, S.UNCERTAIN)
+                self.assertEqual(self.steps[-1]["meta"]["network_state"], "rejected")
 
     def test_fortuna_needs_a_ticket_number(self):
         def body(status, numbers=()):

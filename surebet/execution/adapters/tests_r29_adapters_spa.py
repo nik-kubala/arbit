@@ -239,6 +239,7 @@ def _build_nike_spa_driver(
 
     def on_fill(val: str) -> None:
         payout_el._text = f"{(Decimal(val) * Decimal(odds)).quantize(Decimal('0.01')):.2f} €".replace(".", ",")
+        submit_btn._text = f"Staviť {Decimal(val):.2f} €"
 
     stake_el.fill = lambda value, *, timeout_ms=5000: (
         setattr(stake_el, "_value", value),

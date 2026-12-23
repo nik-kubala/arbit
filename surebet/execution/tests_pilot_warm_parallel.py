@@ -1806,7 +1806,8 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
                 return []
 
         stake_el = _FakeEl(value="7", attrs={"data-atid": "te-input-stake"})
-        sub_el = _FakeEl(text="Podať tiket")
+        sub_el = _FakeEl()
+        sub_el.inner_text = lambda: f"Staviť {stake_el.input_value()} €"  # type: ignore[method-assign]
         live_odds_str = ["2.15"]
 
         class _DomDriver:
