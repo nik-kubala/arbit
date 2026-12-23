@@ -64,7 +64,6 @@ from .pilot_contracts import (
     _submit_amount,
     _parse_minor_cents,
     coerce_exact_odds,
-    is_pilot_env_live_allowed,
     sanitize_pilot_payload,
     sanitize_pilot_text,
 )
@@ -1634,20 +1633,6 @@ class PilotArbDispatcher:
             if len(self._last_skip_seen) >= 1024 and key not in self._last_skip_seen:
                 self._last_skip_seen.pop(next(iter(self._last_skip_seen)))
             self._last_skip_seen[key] = now
-
-    def refresh_mode(self) -> str | None:
-        """Read once before a candidate batch, outside search and dispatcher locks."""
-        if self._stop:
-            return None
-        try:
-            # get_status also walks every audit directory; keep that off the scan path.
-            store = self._engine.store
-            return store.effective_mode(
-                store.get_config(), master_env_live_allowed=is_pilot_env_live_allowed(self._engine._env)
-            ).value
-        except Exception as exc:
-            log.warning("Pilot refresh mode unavailable: %s", type(exc).__name__)
-            return None
 
     def process_batch(self, candidates: Sequence[Mapping[str, Any]], *, now_ts: float | None = None,
                       snapshot_seq: int | None = None, is_current: Callable[[str], bool] | None = None) -> PilotAttemptResult | None:

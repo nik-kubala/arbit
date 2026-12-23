@@ -68,7 +68,14 @@ def _confirmed(row, now, **kw):
                      "market_id": leg["market_id"], "selection_id": leg["selection_id"],
                      "outcome": leg["outcome"], "source": leg.get("source"),
                      "price": leg["price"] + kw.get("price_delta", 0.0),
-                     "status": "refreshed", "confirmed_at": cat, "quote_updated_at": cat})
+                     "status": "refreshed", "confirmed_at": cat, "quote_updated_at": cat,
+                     "selection_confirmed_at": cat})
+    if kw.get("legacy"):
+        del legs[1]["selection_confirmed_at"]
+    if kw.get("retained"):
+        legs[0]["selection_confirmed_at"] = cat - 1
+    if kw.get("leg_status"):
+        legs[1]["status"] = kw["leg_status"]
     if kw.get("source_delta"):
         legs[0]["source"] = "other"
     alloc_legs = [{"bookmaker": l["bookmaker"], "fixture": l["fixture_id"],
@@ -81,7 +88,7 @@ def _confirmed(row, now, **kw):
             "quotes_fresh": kw.get("quotes_fresh", True),
             "guarantee_verified": kw.get("guarantee", True),
             "force_fresh": kw.get("force_fresh", False),
-            "requested_at": kw.get("requested_at"),
+            "requested_at": kw.get("requested_at", now),
             "fingerprint": _opp_fingerprint(row),
             "allocation": ({"valid": True, "guarantee_safe": True, "profit_pct": 5.0,
                             "total_stake": 100.0, "payout_basis": "market_outcomes",
@@ -158,6 +165,12 @@ def test_adoption_upgrades_only_on_genuine_current_proof():
         return lane.opps[sb.key]
 
     assert adopt()["publication_verified"] is True
+    assert adopt(legacy=True)["publication_verified"] is False
+    assert adopt(retained=True)["publication_verified"] is False
+    assert adopt(leg_status="suspended")["publication_verified"] is False
+    assert adopt(force_fresh=True, requested_at=None)["publication_verified"] is False
+    assert adopt(force_fresh=True, requested_at=clock.t + 2)["publication_verified"] is False
+    assert adopt(force_fresh=True, leg_status="fresh_enough")["publication_verified"] is False
     assert adopt(status="estimated")["publication_verified"] is False
     assert adopt(quotes_fresh=False)["publication_verified"] is False
     assert adopt(guarantee=False)["publication_verified"] is False
@@ -240,6 +253,19 @@ def test_transition_callback_sets_flag_and_persists():
                     "SELECT publication_verified FROM episodes")] == [1]
         finally:
             con.close()
+        clock.t = now + 1
+        retained = _confirmed(row, clock.t, retained=True)
+        arb.revalidator.state_for = lambda k: retained
+        arb._on_revalidation_transition(retained)
+        assert row["publication_verified"] is False
+        reader = sqlite3.connect(db)
+        try:
+            assert reader.execute("SELECT publication_verified FROM episodes").fetchall() == [(0,)]
+            assert reader.execute(
+                "SELECT publication_verified, reval_status FROM transitions ORDER BY id"
+            ).fetchall() == [(1, "confirmed"), (0, "confirmed")]
+        finally:
+            reader.close()
         clock.t = now + 5
         bad = {"opp_key": sb.key, "key": sb.key, "status": "invalidated",
                "confirmed_profit": None, "completed_at": clock.t,
@@ -252,10 +278,19 @@ def test_transition_callback_sets_flag_and_persists():
         con = sqlite3.connect(db)
         try:
             assert [r[0] for r in con.execute(
-                    "SELECT publication_verified FROM transitions ORDER BY id")] == [1, 0]
+                    "SELECT publication_verified FROM transitions ORDER BY id")] == [1, 0, 0]
         finally:
             con.close()
         hist.close()
+
+
+def _held_snapshot(search):
+    dispatcher = search.pilot_dispatcher
+    with patch.object(dispatcher, "notify_opportunities", wraps=dispatcher.notify_opportunities) as sent:
+        search._notify_pilot_dispatcher()
+    assert not dispatcher._pending and not dispatcher._has_work
+    (view,), = sent.call_args.args
+    return view, sent.call_args.kwargs["is_current"]
 
 
 def test_bettracker_and_dispatch_recheck_real_proof():
@@ -263,6 +298,7 @@ def test_bettracker_and_dispatch_recheck_real_proof():
     from .revalidator import ArbRevalidator
     from ..execution.pilot_exec_bridge import PilotArbDispatcher
     from ..execution.tests_r27f_telegram_parity import _StubEngine
+    from ..execution.tests_r38_receipts import synthetic_pair
 
     clock = _Clock()
     now = clock.t
@@ -280,22 +316,22 @@ def test_bettracker_and_dispatch_recheck_real_proof():
     engine = _StubEngine()
     disp = search.pilot_dispatcher = PilotArbDispatcher(engine, clock=clock, require_match_urls=False)
     try:
-        proof = rev.revalidate_sync(row, now=now, force=True, pilot=True)
+        proof = rev.revalidate_sync(row, now=now, force=True)
         assert proof["status"] == "confirmed", proof
-        search._notify_pilot_dispatcher()
-        assert len(disp._pending) == 1
-        view = disp._pending[0]
+        view, claim = _held_snapshot(search)
         request = dict(key=row["key"], episode=row["active_since"], until=now + 10,
                        legs=[[leg.get(k) for k in betproof.FIELDS] for leg in view["legs"]])
         result = dict(ok=True, key=row["key"], revalidation=proof,
                       state=dict(running=True, eligibility={"ok": True}, now=now, opportunities=[view]))
         assert betproof.checked_row(request, result, now)["row"]["publication_verified"] is True
+        # The downstream race uses an explicitly synthetic receipt, never the ordinary proof.
         def dispatch():
-            return disp.process_batch(disp._pending, snapshot_seq=disp._snapshot_seq, is_current=disp._is_current)
+            return disp.process_batch([synthetic_pair(view, now)], is_current=claim)
 
         def revoke():
             hub.fixtures.clear()
             assert rev.revalidate_sync(row, now=now, force=True)["status"] == "invalidated"
+            assert not claim(row["key"])
         saved = hub.fixtures.copy()
         refresh = hub.on_refresh
         hub.on_refresh = None
@@ -305,12 +341,9 @@ def test_bettracker_and_dispatch_recheck_real_proof():
         hub.fixtures.update(saved)
         engine.broker_dispatch_block_reason = lambda: None
         hub.on_refresh = refresh
-        rev.revalidate_sync(row, now=now, force=True, pilot=True)
+        rev.revalidate_sync(row, now=now, force=True)
         clock.t += 0.25
-        search._notify_pilot_dispatcher()
-        from ..execution.pilot_exec_bridge import arb_opp_to_pilot_opportunity
-        received = arb_opp_to_pilot_opportunity(disp._pending[0], now_ts=clock.t)
-        assert max(clock.t - leg.observed_at for leg in received.legs) == 0.25
+        view, claim = _held_snapshot(search)
         assert dispatch().allowed and engine.executed == [(row["key"], clock.t)]
     finally:
         disp.stop()
@@ -347,23 +380,26 @@ def test_manual_replacement_withdraws_both_modes_without_changing_inspector():
 
     rev = search.revalidator = ArbRevalidator(hub, clock=clock, auto_enabled=False)
     try:
-        old = rev.revalidate_sync(row, now=now, force=True, pilot=True)
+        old = rev.revalidate_sync(row, now=now, force=True)
         assert old["status"] == "confirmed"
         row.update(publication_verified=True, revalidation=old, allocation=old["allocation"])
         previous = search.pilot_dispatcher = PilotArbDispatcher(_StubEngine(mode="live"), clock=clock)
-        search._notify_pilot_dispatcher()
-        claim = previous._is_current
+        _, claim = _held_snapshot(search)
         assert claim(row["key"])
         lane._active.clear()
         hub.on_refresh = unstamped
-        with patch.object(previous, "refresh_mode", return_value="live"):
-            result = search.revalidate_opportunity(row["key"], force=True)
+        result = search.revalidate_opportunity(row["key"], force=True)
         assert not claim(row["key"])
         previous.stop()
         proof = result["revalidation"]
-        assert proof["status"] == "confirmed" and not proof["pilot"], proof
+        assert proof["status"] == "confirmed" and "pilot" not in proof, proof
         view, = lane.view(True)
-        assert view["actionable"] and view["publication_verified"]
+        assert view["actionable"] and view["publication_verified"] is False
+        request = dict(key=row["key"], episode=row["active_since"], until=now + 10,
+                       legs=[[leg.get(k) for k in betproof.FIELDS] for leg in view["legs"]])
+        checked = betproof.checked_row(request, dict(ok=True, key=row["key"], revalidation=proof,
+            state=dict(running=True, eligibility={"ok": True}, now=now, opportunities=[view])), now)
+        assert checked["row"]["publication_verified"] is False
         for mode in ("live", "dry_run"):
             engine = _StubEngine(mode=mode)
             disp = search.pilot_dispatcher = PilotArbDispatcher(engine, clock=clock, require_match_urls=False)
@@ -380,6 +416,59 @@ def test_manual_replacement_withdraws_both_modes_without_changing_inspector():
         rev.close()
 
 
+def test_retained_selection_and_future_evidence_never_turn_green():
+    from dataclasses import replace
+    from .tests_latency import _pilot_hub, _pilot_opp
+    from .revalidator import ArbRevalidator
+    from ..execution.pilot_exec_bridge import PilotArbDispatcher
+    from ..execution.tests_r27f_telegram_parity import _StubEngine
+
+    for mode in ("off", "dry_run"):
+        clock = _Clock()
+        now = clock.t
+        for label, extra, good in (
+            ("retained", {"confirmed_at": now - 1}, False),
+            ("missing", {}, False),
+            ("boolean", {"confirmed_at": True}, False),
+            ("conflict", {"confirmed_at": now, "cdp": {"confirmed_at": now - 1}}, False),
+            ("future", {"cdp": {"confirmed_at": now + 1}}, False),
+            ("cdp", {"cdp": {"confirmed_at": now}}, True),
+            ("both", {"confirmed_at": now, "cdp": {"confirmed_at": now}}, True),
+        ):
+            clock.t = now
+            hub = _pilot_hub(clock, age=0)
+            row = dict(_row(clock), **_pilot_opp(now, age=0), settlement_status="compatible")
+            # The same market still includes s1, but only s2 has necessarily been seen.
+            key = "FortunaSK", "prematch", "f1"
+            fx = hub.fixtures[key]
+            market = fx.markets[0]
+            s1 = replace(market.selections[0], extra=extra)
+            s2 = replace(s1, id="s2", price=1.81, extra={"confirmed_at": now})
+            market = replace(market, selections=(s2, s1), confirmed_at=now)
+            hub.fixtures[key] = replace(fx, markets=(market,))
+            lane = _lane_with(clock, row, {})
+            search = lane.search
+            search._lock = threading.Lock()
+            search.running, search.lanes = True, {"A": lane}
+            rev = search.revalidator = ArbRevalidator(hub, clock=clock)
+            disp = search.pilot_dispatcher = PilotArbDispatcher(_StubEngine(mode=mode), clock=clock)
+            try:
+                proof = rev.revalidate_sync(row)
+                assert proof["status"] == "confirmed" and not hub.refresh_calls, label
+                assert proof["legs"][0]["selection_id"] == "s1"
+                if label == "future":
+                    assert proof["legs"][0]["selection_confirmed_at"] is None
+                for viewed_at in (now, now + 2):
+                    clock.t = viewed_at
+                    view, = lane.view(True)
+                    assert view["actionable"] and view["publication_verified"] is good, (mode, label)
+                    dispatched, _ = _held_snapshot(search)
+                    assert dispatched["publication_verified"] is good
+            finally:
+                disp.stop()
+                rev.close()
+
+
 def run() -> None:
     test_real_pipeline_detection_false_and_history_zero()
     test_adoption_upgrades_only_on_genuine_current_proof()
@@ -387,6 +476,7 @@ def run() -> None:
     test_transition_callback_sets_flag_and_persists()
     test_bettracker_and_dispatch_recheck_real_proof()
     test_manual_replacement_withdraws_both_modes_without_changing_inspector()
+    test_retained_selection_and_future_evidence_never_turn_green()
     print("inspector publication-verified tests: OK")
 
 

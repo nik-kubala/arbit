@@ -22,9 +22,6 @@ LEGACY_MODE = "legacy"
 UNIFIED_300S_MODE = "unified_300s"
 VALID_MODES = (LEGACY_MODE, UNIFIED_300S_MODE)
 
-# Pilot-only fresh_enough target; the global 15 s policy is unchanged.
-PILOT_STALE_LEG_SEC = 2.0
-
 DEFAULT_REFRESH_TARGETS_SEC: dict[str, float] = {
     "lt_1h": 30.0,
     "h1_6": 60.0,

@@ -127,25 +127,6 @@ class DispatchTests(unittest.TestCase):
         self.assertFalse(self.engine.executed)
         self.assertEqual(self.reasons(), {"a": "mode_changed"})
 
-    def test_idle_mode_changes_precede_first_snapshot_without_audit_scan(self):
-        from dataclasses import replace
-        root = self.enterContext(tempfile.TemporaryDirectory())
-        engine, store, journal, *_ = _setup_live_engine(root, now_ref=[NOW])
-        self.addCleanup(store.close)
-        self.addCleanup(journal.close)
-        disp = PilotArbDispatcher(engine)
-        cfg = store.get_config()
-        with patch.object(engine, "get_status", side_effect=AssertionError("full status")):
-            for live, dry, halted, expected in (
-                (False, False, False, "off"), (False, True, False, "dry_run"),
-                (False, False, False, "off"), (True, False, False, "live"), (True, False, True, "halted"),
-            ):
-                with patch.object(store, "get_config", return_value=replace(
-                        cfg, live_enabled=live, dry_run=dry, halted=halted)):
-                    self.assertEqual(disp.refresh_mode(), expected)
-        disp.stop()
-        self.assertIsNone(disp.refresh_mode())
-
     def test_engine_pins_mode_and_rechecks_after_blocked_live_preflight(self):
         clock = [NOW]
         root = self.enterContext(tempfile.TemporaryDirectory())
@@ -208,7 +189,9 @@ class DispatchTests(unittest.TestCase):
                 raw = dict(published(), revalidation=status)
                 self.disp.notify_opportunities([published()])
                 self.assertTrue(self.disp._has_work)
-                self.disp.notify_opportunities([raw])
+                with self.assertLogs(level="INFO") as capture:
+                    self.disp.notify_opportunities([raw])
+                self.assertTrue(any("selection_proof_missing episode=" in line for line in capture.output))
                 self.assertFalse(self.disp._has_work or self.disp._pending)
                 self.disp.process_batch([raw], is_current=lambda _: True)
                 with self.assertRaisesRegex(ValueError, "selection_proof_missing"):

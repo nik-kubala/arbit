@@ -415,7 +415,8 @@ class TestR31dEndToEndFeederReplay(unittest.TestCase):
         mode: str = "DRY_RUN",
         live_odds: dict[str, str] | None = None,
     ):
-        """Feed real Fixtures through Hub -> ArbSearch.run_once -> PilotArbDispatcher -> PilotEngine -> exec-broker."""
+        """Check automatic HOLD first, then replay synthetic paired receipts into the broker."""
+        from .tests_r38_receipts import synthetic_pair
         snap = EvidenceSnapshot(NOW, True, (), frozenset())
         with tempfile.TemporaryDirectory(prefix="r31d_replay_") as td:
             td_p = Path(td)
@@ -516,6 +517,18 @@ class TestR31dEndToEndFeederReplay(unittest.TestCase):
                     with mock.patch.object(hub, "refresh_market", side_effect=_offline_refresh(hub)):
                         try:
                             search.run_once()
+                            rev = search.revalidator
+                            with rev._lock:
+                                self.assertTrue(rev._lock.wait_for(lambda: not rev._inflight_opps, timeout=3))
+                            with mock.patch.object(dispatcher, "notify_opportunities",
+                                                   wraps=dispatcher.notify_opportunities) as delivery:
+                                search._notify_pilot_dispatcher()
+                            self.assertFalse(dispatcher._pending or dispatcher._has_work)
+                            rows, = delivery.call_args.args
+                            # Inject only at the downstream boundary, not into the shared record.
+                            dispatcher.notify_opportunities(
+                                [synthetic_pair(r, NOW) for r in rows],
+                                is_current=delivery.call_args.kwargs["is_current"])
                         finally:
                             search.revalidator.close()
                     _drain_dispatcher(dispatcher)
@@ -539,12 +552,18 @@ class TestR31dEndToEndFeederReplay(unittest.TestCase):
                 return lane_opps, attempts, skips, audit_files, bm_mgr
 
     def test_native_fortuna_nike_auto_manual_parity_without_selection_stamps(self):
+        self._standard_publication(stamped=False)
+
+    def test_stamped_three_second_pair_keeps_ordinary_auto_and_manual_publication(self):
+        self._standard_publication(stamped=True)
+
+    def _standard_publication(self, *, stamped):
         from surebet.bookmakers.fortuna import mapping as fortuna
         from surebet.bookmakers.fortuna.tests import FOutcome
         from surebet.bookmakers.nike import mapping as nike
         from .tests_r27f_telegram_parity import _StubEngine
 
-        # No selection metadata injected: the two actual mappers own these fields.
+        # Native mappers do not stamp selections. Simulate future capability separately.
         def mapped(book, mid, prices, at, seq):
             selections = []
             for side, price in zip(("home", "away"), prices):
@@ -554,8 +573,9 @@ class TestR31dEndToEndFeederReplay(unittest.TestCase):
                     sel = nike._selection({"name": side, "odds": price, "enabled": True, "locked": False},
                                           side, OPEN)
                     sel = replace(sel, role=side)
-                self.assertIsNone(arb_mod._selection_timestamp(sel))
-                selections.append(sel)
+                self.assertNotIn("confirmed_at", sel.extra)
+                self.assertNotIn("confirmed_at", sel.extra.get("cdp", {}))
+                selections.append(replace(sel, extra={**sel.extra, "confirmed_at": at}) if stamped else sel)
             fx = _mk_fx_with_market(
                 book, "ufo:mtch:1yp-1nq" if book == "FortunaSK" else "1021224100",
                 "tabletennis", "Pietraszko L.", "Mleczko B.", "TT Elite Series",
@@ -565,17 +585,22 @@ class TestR31dEndToEndFeederReplay(unittest.TestCase):
             wire = contract.to_json(Batch(book, SOURCE, "r31d-test", seq, SNAPSHOT, at,
                                           Health(True, "ok", ttl=600), fixtures=(fx,)))
             decoded = contract.from_json(json.loads(json.dumps(wire)))
-            self.assertTrue(all(arb_mod._selection_timestamp(s) is None
-                                for s in decoded.fixtures[0].markets[0].selections))
+            for sel in decoded.fixtures[0].markets[0].selections:
+                self.assertEqual(sel.extra.get("confirmed_at"), at if stamped else None)
             return decoded
 
         markets = {"FortunaSK": ("m1", (1.84, 1.90)), "NikeSK": ("m2", (1.50, 2.60))}
-        fixtures = {b: list(mapped(b, *args, NOW - 1, 0).fixtures) for b, args in markets.items()}
+        observed = NOW - (3 if stamped else 1)
+        fixtures = {b: list(mapped(b, *args, observed, 0).fixtures) for b, args in markets.items()}
         for mode in ("off", "dry_run"):
-            with tempfile.TemporaryDirectory() as td, mock.patch.object(
-                    arb_mod, "evidence_snapshot", return_value=EvidenceSnapshot(NOW, True, (), frozenset())):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as td, mock.patch.object(
+                    arb_mod, "evidence_snapshot", return_value=EvidenceSnapshot(NOW, True, (), frozenset())), \
+                    PilotStore(Path(td) / "pilot.sqlite3", env={"PHASE_B_LIVE_EXECUTION": "0"}) as store:
                 hub = _make_hub(Path(td), fixtures)
                 engine = _StubEngine(mode=mode)
+                engine.store, engine._env = store, {"PHASE_B_LIVE_EXECUTION": "0"}
+                store.update_config({"dry_run": mode == "dry_run", "live_enabled": False}, now_ts=NOW)
+                self.assertEqual(store.effective_mode(store.get_config(), master_env_live_allowed=False).value, mode)
                 disp = PilotArbDispatcher(engine, clock=lambda: NOW, require_match_urls=False)
                 search = _make_arb_search(hub, Path(td), disp)
                 try:
@@ -585,22 +610,21 @@ class TestR31dEndToEndFeederReplay(unittest.TestCase):
                         self.assertEqual(hub.lane(book).store.apply(batch).status, APPLIED)
                         return _offline_refresh(hub)(book, source, req)
 
-                    with mock.patch.object(disp, "refresh_mode", return_value=mode), mock.patch.object(
-                            hub, "refresh_market", side_effect=manual_response) as calls:
+                    with mock.patch.object(hub, "refresh_market", side_effect=TimeoutError) as calls:
                         search.run_once()
                         rev = search.revalidator
                         with rev._lock:
                             self.assertTrue(rev._lock.wait_for(lambda: not rev._inflight_opps, timeout=3))
                         lane = search.lanes["A"]
                         row, = lane.view(True, history_ctx={})
-                        self.assertTrue(all(not leg["selection_stamped"] for leg in row["legs"]))
                         self.assertEqual({leg["bookmaker"] for leg in row["legs"]}, {"FortunaSK", "NikeSK"})
                         auto = row["revalidation"]
                         calls.assert_not_called()
+                        calls.side_effect = manual_response
                         manual = search.revalidate_opportunity(row["key"], force=True)["revalidation"]
                         self.assertEqual(calls.call_count, 2)
                         final, = lane.view(True, history_ctx={})
-                        for result, view, at in ((auto, row, NOW - 1), (manual, final, NOW)):
+                        for result, view, at in ((auto, row, observed), (manual, final, NOW)):
                             self.assertTrue(view["identity_verified"])
                             self.assertEqual(view["settlement"], "unverified")
                             self.assertEqual(result["status"], "estimated")
@@ -609,7 +633,7 @@ class TestR31dEndToEndFeederReplay(unittest.TestCase):
                             self.assertFalse(result["guarantee_verified"])
                             self.assertFalse(view["actionable"])
                             self.assertIs(view["publication_verified"], False)
-                            self.assertFalse(result["pilot"])
+                            self.assertNotIn("pilot", result)
                             self.assertEqual([l["confirmed_at"] for l in result["legs"]], [at, at])
                             self.assertTrue(all(not l.get("pilot_confirmed_at") for l in result["legs"]))
                         search._notify_pilot_dispatcher()

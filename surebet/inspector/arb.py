@@ -52,7 +52,7 @@ from .arb_history import (
     group_key as _history_group_key,
 )
 from .freshness_ux import build_opportunity_freshness
-from .revalidator import ArbRevalidator, _leg_key, _num, _opp_fingerprint, _proof_matches, _selection_timestamp
+from .revalidator import ArbRevalidator, _leg_key, _num, _opp_fingerprint, _proof_matches
 log = logging.getLogger("surebet.inspector")
 _timing = log.getChild("timing")
 if not _timing.hasHandlers():
@@ -1165,6 +1165,7 @@ class Lane:
             rec.update(sig=sig, lane=self.key, input_seq=inp.seq, checked_at=check.at)
             if (old is None or old["state"] != "active" or old["profit"] != rec["profit"]
                     or old.get("identity_verified") != rec.get("identity_verified")
+                    or old.get("publication_verified") != rec.get("publication_verified")
                     or old.get("last_seen") != rec.get("last_seen")):
                 changes.append(rec)
             self.opps[rec["key"]] = rec
@@ -1178,7 +1179,7 @@ class Lane:
                 else:
                     reason, cause = search._terminal_reason(opp, now)
                     kind = _end_kind_for_cause(cause)
-                fields = {"state": "invalid", "invalid_at": now,
+                fields = {"state": "invalid", "invalid_at": now, "publication_verified": False,
                           "last_seen": max(float(opp.get("last_seen") or 0.0), float(now)),
                           "reason": reason, "end_cause": cause, "end_kind": kind}
                 if _identity_revoked(cause):
@@ -1298,7 +1299,7 @@ class Lane:
         revoked = _identity_revoked(cause)
         for opp in self.opps.values():
             if opp["state"] == "active":
-                fields = {"state": "invalid", "invalid_at": now, "reason": reason,
+                fields = {"state": "invalid", "invalid_at": now, "reason": reason, "publication_verified": False,
                           "censored": censored, "end_cause": cause, "end_kind": kind}
                 if revoked:
                     fields["identity_verified"] = False
@@ -1351,7 +1352,7 @@ class Lane:
                 why = None
             if why is not None:
                 wcause = cause or "native_invalid"
-                fields = {"state": "invalid", "invalid_at": now, "reason": why,
+                fields = {"state": "invalid", "invalid_at": now, "reason": why, "publication_verified": False,
                           "last_seen": max(float(self.opps[key].get("last_seen") or 0.0), float(now)),
                           "end_cause": wcause, "end_kind": _end_kind_for_cause(wcause)}
                 if _identity_revoked(wcause):
@@ -1464,14 +1465,7 @@ class Lane:
         return True
 
     def _publication_proof(self, row: dict, reval: dict | None, alloc: dict | None, *, now) -> bool:
-        """publication_verified=True len pri genuine current PREMATCH proof: aktívny
-        riadok s overenou identitou (nevypršaná identity_valid_until, nie provisional;
-        pending_recheck blokuj len ak force_fresh revalidácia nepotvrdila nohy po
-        requested_at — rovnako ako _manual_deadline), verified settlement, confirmed
-        klass a potvrdená revalidácia s guarantee_verified/quotes_fresh, presnými
-        nohami (source/outcome/price) a čerstvým confirmed_at v publikačnom okne
-        (_current_proof). Inak False (fail-closed); nikdy sa neodvodzuje
-        z identity_verified samotného."""
+        """Publication is stricter than actionable: prove the selected price, not just its market."""
         if not isinstance(row, dict) or row.get("live") or row.get("state") != "active":
             return False
         if (row.get("identity_verified") is not True or row.get("identity_provisional")
@@ -1486,18 +1480,30 @@ class Lane:
         if not isinstance(reval, dict) or reval.get("status") != "confirmed" \
                 or reval.get("guarantee_verified") is not True or reval.get("quotes_fresh") is not True:
             return False
-        rlegs = {_leg_key(l, "fixture_id"): l for l in reval.get("legs") or () if isinstance(l, dict)}
+        completed = _num(reval.get("completed_at"))
+        episode = _num(row.get("active_since"))
+        if (completed is None or completed > now_f or not episode or _num(reval.get("episode_since")) != episode
+                or not reval.get("fingerprint") or not self._current_proof(row, reval, alloc, now=now_f)):
+            return False
+        forced = reval.get("force_fresh") is True
+        if row.get("pending_recheck") and not forced:
+            return False
         requested = _num(reval.get("requested_at"))
-        for leg in row.get("legs") or ():
-            rl = rlegs.get(_leg_key(leg, "fixture"))
-            if rl is None or any(leg.get(k) != rl.get(k) for k in ("price", "outcome", "source")):
+        rlegs = {_leg_key(l, "fixture_id"): l for l in reval["legs"]}
+        for leg in row["legs"]:
+            rl = rlegs[_leg_key(leg, "fixture")]
+            if (rl.get("status") not in ("refreshed", "fresh_enough")
+                    or any(not leg.get(k) or leg[k] != rl.get(k) for k in ("price", "outcome", "source"))):
                 return False
-            if row.get("pending_recheck") and (reval.get("force_fresh") is not True
-                                               or requested is None
-                                               or _num(rl.get("confirmed_at")) is None
-                                               or rl["confirmed_at"] < requested):
+            stamp = _num(rl.get("selection_confirmed_at"))
+            if (not stamp or stamp > completed or stamp != _num(rl.get("confirmed_at"))
+                    or stamp != _num(rl.get("quote_updated_at"))):
                 return False
-        return bool(self._current_proof(row, reval, alloc, now=now_f))
+            if forced and rl["status"] != "refreshed":
+                return False
+            if rl["status"] == "refreshed" and (requested is None or requested <= 0 or stamp < requested):
+                return False
+        return True
 
     def _estimated_live(self, row: dict, reval: dict | None, *, running: bool,
                         row_now: float | None) -> bool:
@@ -2066,27 +2072,6 @@ def _review_proposals(cases, native, known):
 
 
 
-def _pilot_revalidation_kwargs(mode, opp_row) -> dict:
-    """Opt in only for the currently attached, enabled exact pilot pair."""
-    if mode not in ("dry_run", "live"):
-        return {}
-    if opp_row.get("state") != "active" or opp_row.get("live"):
-        return {}
-    legs = opp_row.get("legs") or ()
-    # Capability only, never evidence: re-read both selected IDs at pickup and after refresh.
-    if len(legs) != 2 or any(not isinstance(leg, dict) or leg.get("selection_stamped") is not True for leg in legs):
-        return {}
-    try:
-        from ..execution.pilot_contracts import pilot_pair
-        from ..execution.storno import canonical_bookmaker
-        books = {canonical_bookmaker(str(leg.get("bookmaker") or "")) for leg in legs}
-        if not pilot_pair(books, dry_run=mode == "dry_run"):
-            return {}
-    except Exception:
-        return {}
-    return {"pilot": True}
-
-
 def _err_str(e: BaseException) -> str:
     return f"{type(e).__name__}: {e}"
 
@@ -2478,8 +2463,7 @@ class ArbSearch:
                         if cur.get("confirmed_at") is None:
                             cur["confirmed_at"] = conf_ts
                         opp["confirmed_at"] = cur.get("confirmed_at") or conf_ts
-                _pub = bool(lane_obj._publication_proof(opp, reval, reval.get("allocation"),
-                                                        now=_now_asof))
+                _pub = lane_obj._publication_proof(opp, reval, reval.get("allocation"), now=_now_from_clock(self))
                 opp["publication_verified"] = _pub
                 cur["publication_verified"] = _pub
                 meta = self._meta(lane_obj, lane_obj.last_input)
@@ -3201,9 +3185,7 @@ class ArbSearch:
         self._finish([(lane.key, o) for o in changes], info)
         # Až po prvom commite histórie spusti revalidácie (#3 ordering).
         if lane.key == "A" and self.revalidator is not None:
-            dispatcher = getattr(self, "pilot_dispatcher", None)
-            mode_fn = getattr(dispatcher, "refresh_mode", None)
-            pilot_mode = mode_fn() if pending and mode_fn else None
+            # Auto and manual share the publication record. Never opt it into pilot refresh.
             for entry in pending:
                 try:
                     # atomický fence+admission: _lock držíme cez trigger() — ten len
@@ -3233,8 +3215,7 @@ class ArbSearch:
                         self._reval_runs[opp_row.get("key")] = _run_id
                         self.revalidator.trigger(opp_row, ci[0], now=max(t_now, self._clock()),
                                                  run_id=_run_id,
-                                                 worker_id=int(getattr(self, "_worker_id", 0) or 0),
-                                                 **_pilot_revalidation_kwargs(pilot_mode, cur))
+                                                 worker_id=int(getattr(self, "_worker_id", 0) or 0))
                 except Exception as exc:
                     log.warning("Odložená revalidácia zlyhala: %s", type(exc).__name__)
         summary = summarize(lane.key, inp.seq, lane.params, comp, lightweight=("B" not in self.lanes))
@@ -3410,7 +3391,6 @@ class ArbSearch:
                          "link": dl["event_url"] if leg.bookmaker == "Tipos" and not live else leg.link,
                          "updated": leg.updated,
                          "observed_at": leg_obs_at,
-                         "selection_stamped": bool(s and _selection_timestamp(s)),
                          "event_link": dl["event_url"] if leg.bookmaker == "Tipos" and not live else (fx.url if fx else None),
                          "deep_link": dl, "hud_event_url": target,
                          **fields,
@@ -3756,7 +3736,7 @@ class ArbSearch:
             if ep_row is not None and ep_cur is not None and ep_cur != ep_row:
                 continue
             cur.update(state="invalid", invalid_at=snap.get("invalid_at") or row.get("reported_at"),
-                       identity_verified=False,
+                       identity_verified=False, publication_verified=False,
                        last_seen=max(float(cur.get("last_seen") or 0.0), float(snap.get("last_seen") or row.get("reported_at") or 0.0)),
                        reason=snap.get("reason"), end_cause=snap.get("end_cause") or "operator_incorrect_match",
                        end_kind=snap.get("end_kind") or "rejected")
@@ -4102,7 +4082,7 @@ class ArbSearch:
         author = author or "operator"
         # Snapshot finish riadkov vopred (pod _lock, pred lookupmi sa nezmení).
         def _inv(snap):
-            snap.update(state="invalid", invalid_at=now, identity_verified=False,
+            snap.update(state="invalid", invalid_at=now, identity_verified=False, publication_verified=False,
                         last_seen=max(float(snap.get("last_seen") or 0.0), float(now)),
                         reason=f"operator_incorrect_match: {note}",
                         end_cause="operator_incorrect_match", end_kind="rejected")

@@ -1,4 +1,4 @@
-"""Synthetic inputs to test downstream guards only. Never used by mapping or feeder tests."""
+"""Synthetic inputs for downstream guards only, never Inspector publication or mapping."""
 
 
 def synthetic_pair(row, stamp):
