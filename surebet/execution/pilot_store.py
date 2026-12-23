@@ -248,6 +248,11 @@ _PILOT_DDL: tuple[str, ...] = (
         recorded_at REAL NOT NULL,
         details_json TEXT NOT NULL CHECK (json_valid(details_json))
     ) STRICT""",
+    """CREATE TABLE IF NOT EXISTS pilot_skip_receipts (
+        episode_tag TEXT NOT NULL, opportunity_key TEXT NOT NULL, episode_since REAL,
+        mode TEXT NOT NULL, reason_code TEXT NOT NULL, first_at REAL NOT NULL, last_at REAL NOT NULL,
+        detail TEXT NOT NULL, PRIMARY KEY (episode_tag, mode, reason_code)
+    ) STRICT, WITHOUT ROWID""",
     """CREATE TABLE IF NOT EXISTS pilot_skips (
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
         skipped_at REAL NOT NULL,
@@ -2433,15 +2438,23 @@ class PilotStore:
         detail: str = "",
         skipped_at: float | None = None,
         max_rows: int = 50,
+        episode_tag: str | None = None,
+        episode_since: float | None = None,
+        dedup_sec: float = 0.0,
     ) -> dict[str, Any]:
-        """Record a bounded FortunaSK × NikeSK candidate skip diagnostic (retains latest 50 rows)."""
+        """Keep durable per-episode reasons and the bounded recent UI window in one transaction."""
         with self._lock:
             now = self._now(skipped_at)
             clean_key = sanitize_pilot_text(str(opportunity_key or ""))[:160]
             clean_match = sanitize_pilot_text(str(match_name or ""))[:160]
             clean_sport = sanitize_pilot_text(str(sport or ""))[:64]
             clean_market = sanitize_pilot_text(str(market or ""))[:96]
-            clean_mode = "LIVE" if str(mode).upper() == "LIVE" else "DRY_RUN"
+            clean_mode = str(mode).upper()
+            if clean_mode == "AUTO":
+                clean_mode = self.effective_mode(self.get_config(),
+                    master_env_live_allowed=is_pilot_env_live_allowed(self._env)).value.upper()
+            if clean_mode not in ("LIVE", "DRY_RUN", "OFF", "HALTED", "UNKNOWN"):
+                clean_mode = "UNKNOWN"
             clean_code = sanitize_pilot_text(str(reason_code or "other")).strip().lower()[:64] or "other"
             clean_label = sanitize_pilot_text(str(reason_label_sk or clean_code))[:160]
             clean_detail = sanitize_pilot_text(str(detail or ""))[:240]
@@ -2451,6 +2464,17 @@ class PilotStore:
             keep = max(1, min(int(max_rows), 50))
             self._conn.execute("BEGIN IMMEDIATE")
             try:
+                if episode_tag:
+                    receipt = self._conn.execute(
+                        "INSERT INTO pilot_skip_receipts VALUES (?,?,?,?,?,?,?,?) "
+                        "ON CONFLICT(episode_tag,mode,reason_code) DO UPDATE SET "
+                        "last_at=excluded.last_at, detail=excluded.detail "
+                        "WHERE excluded.last_at >= pilot_skip_receipts.last_at + ?",
+                        (episode_tag, clean_key, episode_since, clean_mode, clean_code,
+                         now, now, clean_detail, dedup_sec))
+                    if not receipt.rowcount:
+                        self._conn.execute("COMMIT")
+                        return {"deduplicated": True, "reason_code": clean_code}
                 self._conn.execute(
                     "INSERT INTO pilot_skips("
                     "skipped_at, opportunity_key, match_name, sport, market, roi_pct, mode, "

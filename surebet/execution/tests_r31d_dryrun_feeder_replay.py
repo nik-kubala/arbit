@@ -415,8 +415,7 @@ class TestR31dEndToEndFeederReplay(unittest.TestCase):
         mode: str = "DRY_RUN",
         live_odds: dict[str, str] | None = None,
     ):
-        """Check automatic HOLD first, then replay synthetic paired receipts into the broker."""
-        from .tests_r38_receipts import synthetic_pair
+        """Replay the ordinary revalidator and actual paired projection into the offline broker."""
         snap = EvidenceSnapshot(NOW, True, (), frozenset())
         with tempfile.TemporaryDirectory(prefix="r31d_replay_") as td:
             td_p = Path(td)
@@ -523,12 +522,8 @@ class TestR31dEndToEndFeederReplay(unittest.TestCase):
                             with mock.patch.object(dispatcher, "notify_opportunities",
                                                    wraps=dispatcher.notify_opportunities) as delivery:
                                 search._notify_pilot_dispatcher()
-                            self.assertFalse(dispatcher._pending or dispatcher._has_work)
                             rows, = delivery.call_args.args
-                            # Inject only at the downstream boundary, not into the shared record.
-                            dispatcher.notify_opportunities(
-                                [synthetic_pair(r, NOW) for r in rows],
-                                is_current=delivery.call_args.kwargs["is_current"])
+                            self.assertTrue(all(r["revalidation"].get("pilot") for r in rows))
                         finally:
                             search.revalidator.close()
                     _drain_dispatcher(dispatcher)
@@ -563,19 +558,18 @@ class TestR31dEndToEndFeederReplay(unittest.TestCase):
         from surebet.bookmakers.nike import mapping as nike
         from .tests_r27f_telegram_parity import _StubEngine
 
-        # Native mappers do not stamp selections. Simulate future capability separately.
+        # Replay new and pre-R39 source payloads through the same ordinary confirmation path.
         def mapped(book, mid, prices, at, seq):
             selections = []
             for side, price in zip(("home", "away"), prices):
                 if book == "FortunaSK":
-                    sel = fortuna._selection(FOutcome(side, side, price, market_id=mid), side)
+                    sel = fortuna._selection(FOutcome(side, side, price, market_id=mid), side,
+                                             at if stamped else None)
                 else:
                     sel = nike._selection({"name": side, "odds": price, "enabled": True, "locked": False},
-                                          side, OPEN)
+                                          side, OPEN, at if stamped else None)
                     sel = replace(sel, role=side)
-                self.assertNotIn("confirmed_at", sel.extra)
-                self.assertNotIn("confirmed_at", sel.extra.get("cdp", {}))
-                selections.append(replace(sel, extra={**sel.extra, "confirmed_at": at}) if stamped else sel)
+                selections.append(sel)
             fx = _mk_fx_with_market(
                 book, "ufo:mtch:1yp-1nq" if book == "FortunaSK" else "1021224100",
                 "tabletennis", "Pietraszko L.", "Mleczko B.", "TT Elite Series",
@@ -635,9 +629,12 @@ class TestR31dEndToEndFeederReplay(unittest.TestCase):
                             self.assertIs(view["publication_verified"], False)
                             self.assertNotIn("pilot", result)
                             self.assertEqual([l["confirmed_at"] for l in result["legs"]], [at, at])
-                            self.assertTrue(all(not l.get("pilot_confirmed_at") for l in result["legs"]))
+                            self.assertEqual([l.get("pilot_confirmed_at") for l in result["legs"]],
+                                             [at if stamped else None] * 2)
                         search._notify_pilot_dispatcher()
-                        self.assertFalse(disp._has_work or disp._pending)
+                        self.assertEqual(disp._has_work, stamped)
+                        if stamped:
+                            self.assertTrue(all(l["selection_stamped"] for l in disp._pending[0]["legs"]))
                         self.assertFalse(engine.executed)
                 finally:
                     search.revalidator.close()

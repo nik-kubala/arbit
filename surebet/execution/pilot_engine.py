@@ -2899,7 +2899,7 @@ class PilotEngine:
         # Preflight may block. Reclaim against the current episode and wall clock,
         # then release all search locks before the store checks the armed mode.
         if dispatch_claim is not None:
-            now = self._now()
+            now = self._now(now_ts)
             if not dispatch_claim(now):
                 return PilotAttemptResult(
                     attempt_id="", execution_id="", mode=run_mode,

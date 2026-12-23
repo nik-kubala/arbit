@@ -964,10 +964,13 @@ def _over_under(m: fm.Market, rule: Rule) -> tuple[Semantics | None, dict[str, s
     return replace(rule.semantics, line=float(line)), roles, None
 
 
-def _selection(o: fm.Outcome, role: str | None) -> Selection:
+def _selection(o: fm.Outcome, role: str | None, confirmed_at: float | None = None) -> Selection:
     extra = {k: v for k, v in (("display_type", o.display_type), ("raw_odds", o.raw_odds if o.odds is None else None),
                                ("option_type_id", o.option_type_id), ("long_name", o.long_name)) if v is not None}
     # všetko okrem OPEN sa nedá staviť; neznámy stav sa zachová v extra a správa sa ako pozastavený
+    if confirmed_at is not None and o.available:
+        # Dôkaz pozorovania: čas prijatia surovej odpovede nesúcej tento OPEN kurz+ID (pred merge).
+        extra["confirmed_at"] = confirmed_at
     return Selection(o.id, o.name, o.odds, OPEN if o.display_type == fm.OPEN else SUSPENDED, role, extra)
 
 
@@ -1091,7 +1094,7 @@ def _market_classification(fx: fm.Fixture, m: fm.Market) -> tuple[Semantics | No
 
 
 def market(fixture: fm.Fixture, m: fm.Market, confirmed_at: float | None = None,
-           max_age: float | None = None) -> Market:
+           max_age: float | None = None, *, live: bool = False) -> Market:
     sem, roles, note = _market_classification(fixture, m)
     extra = {k: v for k, v in (("type_name", m.market_type_name), ("kind", m.kind), ("variant", m.variant),
                                ("specifiers", m.specifiers), ("group", m.synthetic_group_key),
@@ -1103,7 +1106,9 @@ def market(fixture: fm.Fixture, m: fm.Market, confirmed_at: float | None = None,
             continue
         seen_sids.add(o.id)
         unique_outcomes.append(o)
-    return Market(m.id, m.name, tuple(_selection(o, roles.get(o.id) if sem else None) for o in unique_outcomes),
+    stamp = _selection_time(m, live)
+    return Market(m.id, m.name, tuple(_selection(o, roles.get(o.id) if sem else None, stamp)
+                                      for o in unique_outcomes),
                   type_id=m.market_type_id, semantics=sem, note=note, observed_at=m.received_at,
                   transport=f"{m.source}:{m.endpoint}", confirmed_at=confirmed_at, max_age=max_age, extra=extra)
 
@@ -1139,6 +1144,13 @@ def _sportradar_ref(ids: tuple) -> dict[str, str]:
     return {}
 
 
+def _selection_time(m: fm.Market, live: bool) -> float | None:
+    """Dôkazom je iba čas prijatia surovej PREMATCH odpovede, ktorá niesla výbery."""
+    live = live or m.kind == LIVE_KIND or m.source == fm.WS or m.endpoint.startswith("ws")
+    at = m.received_at
+    return at if not live and type(at) in (int, float) and math.isfinite(at) and at > 0 else None
+
+
 def fixture(fx: fm.Fixture, league: str | None, markets: Iterable[fm.Market], *, live: bool, confirmed_at: float,
             max_age: float, complete: bool = True, source: str = fm.REST,
             market_time: Callable[[fm.Market], tuple[float | None, float | None]] | None = None,
@@ -1172,7 +1184,8 @@ def fixture(fx: fm.Fixture, league: str | None, markets: Iterable[fm.Market], *,
     return Fixture(
         id=fx.id, name=fx.name, sport_raw=fx.sport_id or fx.sport_seo or "unknown", confirmed_at=confirmed_at,
         max_age=max_age,
-        markets=tuple(market(fx, m, *(market_time(m) if market_time else (None, None))) for m in markets),
+        markets=tuple(market(fx, m, *(market_time(m) if market_time else (None, None)), live=live)
+                      for m in markets),
         sport=sport, competition=league or fx.tournament_seo or "", competition_id=fx.tournament_id,
         home=fx.home, away=fx.away, start=_safe_start_sec(fx.start_ms), live=live,
         status=SUSPENDED if closed else OPEN,

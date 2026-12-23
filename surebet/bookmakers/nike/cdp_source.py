@@ -39,7 +39,7 @@ from typing import Any, Callable, Sequence
 from urllib.parse import parse_qs, urlparse
 
 from ...bookmaker_config import load_bookmaker_config
-from ...ingestion.adapter import BatchBuilder, Item, market_times
+from ...ingestion.adapter import BatchBuilder, Item, market_times, same_selection_metadata
 from ...ingestion.contract import CLOSED, INTERVAL, SUSPENDED, Coverage, Fixture, Health, Market
 from ...ingestion.freshness import DEFAULT_PREMATCH_POLICY, PrematchFreshnessPolicy
 from ...ingestion.semantics import engine_market
@@ -118,7 +118,7 @@ def _same_content(a: Fixture, b: Fixture) -> bool:
             continue
         if (old.confirmed_at is None) != (new.confirmed_at is None) or _market(old) != _market(new):
             return False
-        if any(x.extra != y.extra for x, y in zip(old.selections, new.selections)):
+        if any(not same_selection_metadata(x, y) for x, y in zip(old.selections, new.selections)):
             return False
     return True
 
@@ -815,7 +815,7 @@ class CaptureSource:
         if previous and previous[0] is fx:
             return previous
         token = previous[1].token if previous and _same_content(previous[0], fx) else object()
-        return fx, Item(fx.id, token, fx.confirmed_at, lambda: fx, market_times(fx))
+        return fx, Item(fx.id, token, fx.confirmed_at, lambda: fx, market_times(fx), fx)
 
     def collect(self) -> list:
         with self._lock:

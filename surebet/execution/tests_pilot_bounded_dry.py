@@ -242,6 +242,7 @@ class TestBoundedOneShotDryRunWhenOff(unittest.TestCase):
                 blocked = ctx["dispatcher"].trigger_dry_run_for_opportunity(raw, now_ts=NOW)
                 self.assertFalse(blocked.allowed)
                 self.assertEqual(blocked.blocks, ("pilot_mode_off",))
+                self.assertEqual(ctx["store"].get_recent_skips()[0]["reason_code"], "pilot_mode_off")
                 self.assertEqual(ctx["launch_log"], [])
 
                 # Bounded one-shot succeeds while Pilot remains OFF

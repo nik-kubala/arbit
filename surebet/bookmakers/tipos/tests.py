@@ -2874,7 +2874,10 @@ def test_partial_confirmation_delta_and_removed_market_race():
     assert delta.confirmed == ((fid, clock.t),)
     current = ad._items["prematch"][fid].make()
     assert asdict(current) == asdict(replace(first, confirmed_at=clock.t, markets=tuple(
-        replace(m, confirmed_at=clock.t) if m.id == market.id else m for m in first.markets)))
+        replace(m, confirmed_at=clock.t, selections=tuple(
+            replace(s, extra={**s.extra, "confirmed_at": clock.t}) if "confirmed_at" in s.extra else s
+            for s in m.selections)) if m.id == market.id else m for m in first.markets)))
+    assert {r[2] for r in delta.selection_confirmed} == {s.id for s in market.selections if s.offered}
     changed = copy.deepcopy(narrow)
     detail(changed, "19")["LineNumber"] = 777
     late = send(changed, started=clock.t - 1)
@@ -3601,6 +3604,44 @@ def test_wave2b_oddeven_and_corners():
         },
     )
     assert {sb.market for sb in arb.find_surebets([ev_ok])} == {"corners_totals_9.5", "corners_ah_-1.5", "oddeven"}
+
+
+def test_selection_observation_evidence():
+    """Selection.extra['confirmed_at'] = observed_at surovej odpovede (len PREMATCH, len OPEN s platným kurzom);
+    stamp sa musí zhodovať so strict potvrdením trhu, inak publikácia odmietne fail-closed."""
+    from ...ingestion.contract import market_confirmed_at
+    path = ({"Id": "28", "Name": "Futbal"}, {"Id": "1", "Name": "Liga"})
+    event = {
+        "Id": 2968621, "Name": "Slovan - Trnava", "Date": {"Value": 1794920764000},
+        "GameGroups": [{"ID": 1, "Name": "Main", "Games": [
+            {"ID": "22", "Name": "1X2", "State": 2, "Details": [{"ID": 1, "State": 2, "OddsList": [
+                {"TipID": "1", "Name": "Slovan", "Rate": 2.0, "State": 2},
+                {"TipID": "2", "Name": "Remíza", "Rate": 3.0, "State": 3},
+                {"TipID": "3", "Name": "Trnava", "Rate": 0, "State": 2},
+            ]}]},
+        ]}],
+    }
+    fx = mapping.prematch("28", path, event, confirmed_at=1000.0, max_age=300.0, observed_at=1000.0)
+    sels = {s.id: s for s in fx.markets[0].selections}
+    assert sels["1"].extra["confirmed_at"] == 1000.0      # OPEN + platný kurz
+    assert "confirmed_at" not in sels["2"].extra           # State 3 = pozastavený
+    assert "confirmed_at" not in sels["3"].extra           # Rate 0 = mimo ponuky (price None)
+    cat, _prov = market_confirmed_at(fx, fx.markets[0], strict=True)
+    assert cat == 1000.0 and sels["1"].extra["confirmed_at"] == cat
+    # Partial (complete=False) nesie čas vlastnej odpovede, nie obálky.
+    part = mapping.prematch("28", path, event, confirmed_at=2000.0, max_age=300.0, observed_at=2000.0,
+                            complete=False, market_confirmed_at=2000.0)
+    psels = {s.id: s for s in part.markets[0].selections}
+    assert psels["1"].extra["confirmed_at"] == 2000.0
+    pcat, _prov = market_confirmed_at(part, part.markets[0], strict=True)
+    assert pcat == 2000.0 and psels["1"].extra["confirmed_at"] == pcat
+    # LIVE bez stampu.
+    live_fx = mapping.live("28", {"ID": 2968621, "Name": "Slovan - Trnava", "State": 2,
+                                  "GameGroups": event["GameGroups"]},
+                           confirmed_at=3000.0, max_age=60.0, observed_at=3000.0)
+    assert all("confirmed_at" not in s.extra for m in live_fx.markets for s in m.selections)
+    # Compat: selection() bez explicitného času nedáva dôkaz.
+    assert "confirmed_at" not in mapping.selection({"TipID": "1", "Name": "A", "Rate": 2.0, "State": 2}, None).extra
 
 
 def run() -> None:

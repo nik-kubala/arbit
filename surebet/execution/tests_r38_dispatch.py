@@ -1,4 +1,5 @@
 """Offline R38: full-snapshot ordering, exact observations, no booking or broker."""
+import sqlite3
 import tempfile
 import threading
 import unittest
@@ -7,6 +8,7 @@ from unittest.mock import Mock, patch
 from .pilot_contracts import PILOT_DRY_PAIRS
 from .pilot_exec_bridge import PilotArbDispatcher, arb_opp_to_pilot_opportunity
 from .tests_pilot_engine import _setup_live_engine
+from .pilot_store import PilotStore
 from .tests_r38_receipts import dispatch_row, synthetic_pair
 from .tests_r27f_telegram_parity import _StubEngine
 
@@ -67,6 +69,61 @@ class DispatchTests(unittest.TestCase):
         self.assertFalse(self.engine.executed)
         self.assertEqual(self.reasons(), {"a": "snapshot_superseded"})
 
+    def test_ticks_preserve_claim_but_withdraw_readd_and_rotation_revoke(self):
+        for race in ("tick", "withdraw", "generation", "episode"):
+            eng = _StubEngine()
+            disp = PilotArbDispatcher(eng, clock=lambda: NOW)
+            a = candidate()
+            disp.notify_opportunities([a], snapshot_seq=1)
+            def probe():
+                b = candidate()
+                if race == "withdraw":
+                    disp.notify_opportunities([], snapshot_seq=2)
+                elif race == "generation":
+                    b["revalidation"]["generation"] += 1
+                elif race == "episode":
+                    b["active_since"] += 1
+                    b["revalidation"]["episode_since"] += 1
+                disp.notify_opportunities([b], snapshot_seq=3)
+            eng.broker_dispatch_block_reason = probe
+            disp.process_batch([a], now_ts=NOW, snapshot_seq=1, is_current=lambda _: True)
+            self.assertEqual(len(eng.executed), int(race == "tick"), race)
+            disp.stop()
+
+    def test_receipts_survive_restart_burst_and_recent_ring_eviction(self):
+        path = self.enterContext(tempfile.TemporaryDirectory()) + "/receipts.sqlite3"
+        for run in (1, 2):
+            with PilotStore(path, env={"PHASE_B_LIVE_EXECUTION": "0"}) as store:
+                engine = _StubEngine()
+                engine.record_skip = store.record_skip
+                disp = PilotArbDispatcher(engine, clock=lambda: NOW)
+                missing = dict(candidate("no-stamp"), revalidation={})
+                for n in range(25):
+                    disp.notify_opportunities([missing])
+                self.assertFalse(disp._has_work)
+                if run == 1:
+                    disp.notify_opportunities([candidate("a")])
+                    disp.notify_opportunities([candidate("b")])
+                    disp.notify_opportunities([])
+                    disp.notify_opportunities([candidate("c")])
+                    engine.mode = "halted"
+                    disp.process_batch([candidate("halt")])
+                    engine.mode = "off"
+                    disp.process_batch([candidate("off")])
+                disp.stop()
+                if run == 2:
+                    self.assertEqual(sum(r["reason_code"] == "selection_proof_missing"
+                                         for r in store.get_recent_skips()), 1)
+                    for n in range(55):
+                        store.record_skip(opportunity_key=str(n), match_name="", skipped_at=NOW+1)
+        with sqlite3.connect(path) as con:
+            counts = dict(con.execute("SELECT reason_code,count(*) FROM pilot_skip_receipts GROUP BY reason_code"))
+            self.assertEqual(counts["selection_proof_missing"], 1)
+            self.assertEqual(counts["snapshot_superseded"], 2)
+            for reason in ("dispatcher_stopped", "pilot_halted", "pilot_mode_off"):
+                self.assertEqual(counts[reason], 1)
+            self.assertEqual(con.execute("SELECT count(*) FROM pilot_skips").fetchone()[0], 50)
+
     def test_batch_wide_veto_accounts_for_every_episode(self):
         self.engine.broker_dispatch_block_reason = lambda: "cpu_psi_guard"
         batch = [candidate("a"), candidate("b")]
@@ -79,7 +136,7 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(len(self.engine.skips), 3)
 
     def test_busy_and_cooldown_explain_losers_without_broker_work(self):
-        self.disp.process_batch([candidate("second"), candidate("first", 5)])
+        self.disp.process_batch([candidate("second"), candidate("first", 5)], now_ts=NOW)
         self.assertEqual(self.engine.executed, [("first", NOW)])
         self.assertEqual(self.reasons(), {"second": "single_flight_busy"})
         self.engine.broker_dispatch_block_reason = Mock(return_value=None)
@@ -96,7 +153,7 @@ class DispatchTests(unittest.TestCase):
         self.disp.process_batch(batch)
         self.assertFalse(self.engine.executed)
         self.assertEqual(self.reasons(), {"refreshing": "revalidation_pending", "invalidated": "revalidation_invalidated"})
-        self.disp.process_batch([candidate("refreshing")])
+        self.disp.process_batch([candidate("refreshing")], now_ts=NOW)
         self.assertEqual(self.engine.executed, [("refreshing", NOW)])
 
     def test_live_cannot_use_unpublished_or_dry_only_pairs(self):
@@ -172,6 +229,22 @@ class DispatchTests(unittest.TestCase):
                     self.assertEqual(record.call_args.kwargs["reason_code"], "snapshot_superseded")
                     reserve.assert_not_called()
 
+    def test_explicit_replay_time_is_used_after_preflight(self):
+        clock = [NOW]
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        engine, store, journal, *_ = _setup_live_engine(root, now_ref=clock)
+        self.addCleanup(store.close)
+        self.addCleanup(journal.close)
+        disp = PilotArbDispatcher(engine, clock=lambda: clock[0])
+        def advance(now):
+            clock[0] += 60
+            return True, None, None, "", {}
+        engine._preflight_live_sessions = advance
+        with patch.object(store, "reserve_attempt", side_effect=RuntimeError("offline boundary")) as reserve:
+            with self.assertRaisesRegex(RuntimeError, "offline boundary"):
+                disp.process_batch([published()], now_ts=NOW, is_current=lambda _: True)
+            self.assertEqual(reserve.call_args.kwargs["started_at"], NOW)
+
     def test_reserved_live_defer_also_arms_cooldown(self):
         self.engine.mode = "live"
         self.engine.execute_opportunity = Mock(return_value=Mock(allowed=False, attempt_id="reserved",
@@ -189,9 +262,8 @@ class DispatchTests(unittest.TestCase):
                 raw = dict(published(), revalidation=status)
                 self.disp.notify_opportunities([published()])
                 self.assertTrue(self.disp._has_work)
-                with self.assertLogs(level="INFO") as capture:
-                    self.disp.notify_opportunities([raw])
-                self.assertTrue(any("selection_proof_missing episode=" in line for line in capture.output))
+                self.disp.notify_opportunities([raw])
+                self.assertIn("selection_proof_missing", [s["reason_code"] for s in self.engine.skips])
                 self.assertFalse(self.disp._has_work or self.disp._pending)
                 self.disp.process_batch([raw], is_current=lambda _: True)
                 with self.assertRaisesRegex(ValueError, "selection_proof_missing"):
@@ -207,7 +279,8 @@ class DispatchTests(unittest.TestCase):
                 self.assertFalse(self.disp._has_work or self.disp._pending)
                 self.disp.process_batch([raw], is_current=lambda _: True)
                 self.assertFalse(self.engine.executed)
-            for key, val in (("pilot_confirmed_at", True), ("source", "other"), ("outcome", "other"),
+            for key, val in (("pilot_confirmed_at", True), ("selection_confirmed_at", NOW - 4),
+                             ("native_role", "other"), ("source", "other"), ("outcome", "other"),
                              ("price", 1.01), ("selection_id", "sibling")):
                 raw = published()
                 raw["revalidation"]["legs"][0][key] = val
@@ -222,7 +295,8 @@ class DispatchTests(unittest.TestCase):
         raw["revalidation"] = rv
         for leg in raw["legs"]:
             leg.update(source="prematch", observed_at=NOW - 7.49, confirmed_at=NOW - 0.1, quote_updated_at=NOW - 0.1)
-            rv["legs"].append(dict(leg, fixture_id=leg["fixture"], status="refreshed", pilot_confirmed_at=NOW - 0.1))
+            rv["legs"].append(dict(leg, fixture_id=leg["fixture"], status="refreshed",
+                                   selection_confirmed_at=NOW - 0.1, pilot_confirmed_at=NOW - 0.1))
         def converted():
             return arb_opp_to_pilot_opportunity(raw, now_ts=NOW).legs
         self.assertAlmostEqual(max(NOW - leg.observed_at for leg in converted()), 0.1, places=5)
@@ -248,7 +322,7 @@ class DispatchTests(unittest.TestCase):
                     url = {"Tipos": "https://tipkurz.etipos.sk/zapas/123",
                            "TipsportSK": "https://www.tipsport.sk/kurzy/zapas/123"}.get(book, leg["hud_event_url"])
                     leg.update(bookmaker=book, fixture="123", hud_event_url=url)
-                disp.process_batch([synthetic_pair(raw, NOW - 1)])
+                disp.process_batch([synthetic_pair(raw, NOW - 1)], now_ts=NOW)
                 self.assertEqual(eng.executed, [("a", NOW)])
                 self.assertIs(arb_opp_to_pilot_opportunity(raw, now_ts=NOW).identity_verified, False)
 

@@ -30,7 +30,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from typing import Any, Callable, Iterable, NamedTuple
 
-from ...ingestion.adapter import Adapter, BatchBuilder, Item, market_times
+from ...ingestion.adapter import Adapter, BatchBuilder, Item, market_times, same_selection_metadata
 from ...ingestion.contract import OPEN, Batch, Coverage, Fixture, Health, Market, market_confirmed_at
 from ...ingestion.freshness import LEGACY_MODE, PrematchFreshnessPolicy
 from ...ingestion.refresh import RefreshResult, STATUS_NOT_FOUND
@@ -104,9 +104,9 @@ def _confirmation(previous: Market, incoming: Market) -> Market | None:
     before, after = dict(previous.extra), dict(incoming.extra)
     before.pop("overview_request_id", None)
     after.pop("overview_request_id", None)
-    if before != after or any(a.extra != b.extra for a, b in zip(previous.selections, incoming.selections)):
+    if before != after or any(not same_selection_metadata(a, b) for a, b in zip(previous.selections, incoming.selections)):
         return None
-    return confirmed
+    return replace(confirmed, selections=incoming.selections)
 
 
 def _odds(event: dict) -> dict:
@@ -1080,7 +1080,7 @@ class TiposAdapter(Adapter):
                 token = (sport, league, sig)
                 self._prematch_state[fid] = _PrematchState(sport, league, incoming, obs, req_started, at, False)
                 self._state_version += 1
-                items[fid] = Item(fid, token, at, lambda fx=incoming: fx)
+                items[fid] = Item(fid, token, at, lambda fx=incoming: fx, evidence=incoming)
                 self._scheduler_stats["full_markets_confirmed"] += len(incoming.markets)
                 return
 
@@ -1110,7 +1110,7 @@ class TiposAdapter(Adapter):
                 self._prematch_state[fid] = _PrematchState(sport, league, merged_fx, final_obs,
                                                            new_auth_started, at, True)
                 self._state_version += 1
-                items[fid] = Item(fid, token, fx_confirmed, lambda fx=merged_fx: fx, market_times(merged_fx))
+                items[fid] = Item(fid, token, fx_confirmed, lambda fx=merged_fx: fx, market_times(merged_fx), merged_fx)
                 self._scheduler_stats["full_markets_confirmed"] += sum(
                     1 for o in final_obs.values() if o.authoritative)
                 return
@@ -1121,21 +1121,22 @@ class TiposAdapter(Adapter):
             sig = _content_signature(merged_fx)
             if (old_item is not None and not old_state.has_partial and len(old_item.token) == 3
                     and old_item.token[0] == sport and old_item.token[1] == league and old_item.token[2] == sig):
-                # Nezmenený plný prechod: podrž pôvodný token a graf objektov, posuň iba confirmed_at
+                # Retain observation times, but take explicit evidence from the incoming response.
                 if at > old_item.confirmed_at:
-                    kept_fx = replace(old_state.fixture, confirmed_at=at)
+                    kept_fx = replace(old_state.fixture, confirmed_at=at, markets=tuple(
+                        replace(m, selections=n.selections) for m, n in zip(old_state.fixture.markets, merged_markets)))
                     kept_obs = {m.id: MarketObservation(m, req_started, True) for m in kept_fx.markets}
                     self._prematch_state[fid] = _PrematchState(sport, league, kept_fx, kept_obs,
                                                                new_auth_started, at, False)
                     self._state_version += 1
-                    items[fid] = Item(fid, old_item.token, at, lambda fx=kept_fx: fx)
+                    items[fid] = Item(fid, old_item.token, at, lambda fx=kept_fx: fx, evidence=kept_fx)
                     self._scheduler_stats["full_markets_confirmed"] += len(kept_fx.markets)
                 return
             token = (sport, league, sig)
             self._prematch_state[fid] = _PrematchState(sport, league, merged_fx, merged_obs,
                                                        new_auth_started, at, False)
             self._state_version += 1
-            items[fid] = Item(fid, token, at, lambda fx=merged_fx: fx)
+            items[fid] = Item(fid, token, at, lambda fx=merged_fx: fx, evidence=merged_fx)
             self._scheduler_stats["full_markets_confirmed"] += len(merged_fx.markets)
             return
 
@@ -1155,7 +1156,7 @@ class TiposAdapter(Adapter):
             token = (sport, league, object())
             self._prematch_state[fid] = _PrematchState(sport, league, incoming, obs, 0.0, 0.0, True)
             self._state_version += 1
-            items[fid] = Item(fid, token, at, lambda fx=incoming: fx, market_times(incoming))
+            items[fid] = Item(fid, token, at, lambda fx=incoming: fx, market_times(incoming), incoming)
             self._scheduler_stats[counter] += len(incoming.markets)
             return
 
@@ -1225,7 +1226,7 @@ class TiposAdapter(Adapter):
             old_state.last_auth_started_at, old_state.last_auth_at, True,
         )
         self._state_version += 1
-        items[fid] = Item(fid, token, fx_confirmed, lambda fx=merged_fx: fx, market_times(merged_fx))
+        items[fid] = Item(fid, token, fx_confirmed, lambda fx=merged_fx: fx, market_times(merged_fx), merged_fx)
         self._scheduler_stats[counter] += updated_count
     # ------------------------------------------------------------------ LIVE: zoznam
     def poll(self) -> None:

@@ -1496,14 +1496,37 @@ class Lane:
                     or any(not leg.get(k) or leg[k] != rl.get(k) for k in ("price", "outcome", "source"))):
                 return False
             stamp = _num(rl.get("selection_confirmed_at"))
-            if (not stamp or stamp > completed or stamp != _num(rl.get("confirmed_at"))
-                    or stamp != _num(rl.get("quote_updated_at"))):
+            if (not stamp or stamp > completed or stamp < _num(rl.get("confirmed_at"))
+                    or stamp < (_num(rl.get("quote_updated_at")) or math.inf)
+                    or leg.get("native_role") != rl.get("native_role")):
                 return False
             if forced and rl["status"] != "refreshed":
                 return False
             if rl["status"] == "refreshed" and (requested is None or requested <= 0 or stamp < requested):
                 return False
         return True
+
+    @staticmethod
+    def _pilot_projection(view, by_key, now):
+        """Never mutate the ordinary market timestamps or partially stamp a pair."""
+        rv = view["revalidation"]
+        if (len(by_key) != 2 or not rv.get("quotes_fresh") or not rv.get("episode_since")
+                or rv["episode_since"] != view.get("active_since")):
+            return
+        proofs = []
+        for leg in view["legs"]:
+            proof = by_key.get(_leg_key(leg, "fixture"))
+            if not proof or any(leg.get(k) != proof.get(k) for k in ("native_role", "source", "price", "outcome")):
+                return
+            at = _num(proof.get("pilot_confirmed_at"))
+            if (not at or at != _num(proof.get("selection_confirmed_at"))
+                    or not at <= (_num(rv.get("completed_at")) or 0) <= now):
+                return
+            proofs.append(dict(proof, confirmed_at=at, quote_updated_at=at))
+        for leg, proof in zip(view["legs"], proofs):
+            at = proof["pilot_confirmed_at"]
+            leg.update(selection_stamped=True, confirmed_at=at, quote_updated_at=at, quote_age_sec=now-at)
+        view["revalidation"] = dict(rv, pilot=True, legs=proofs)
 
     def _estimated_live(self, row: dict, reval: dict | None, *, running: bool,
                         row_now: float | None) -> bool:
@@ -1888,8 +1911,7 @@ class Lane:
                 # The dispatcher needs the same proof as the UI, not history, feasibility or UX metrics.
                 view["group_key"] = _history_group_key(row)
                 if _use_reval_legs:
-                    for leg in view["legs"]:
-                        leg["confirmed_at"] = _num(_reval_by_key[_leg_key(leg, "fixture")].get("confirmed_at"))
+                    self._pilot_projection(view, _reval_by_key, row_now)
                 opps.append(view)
                 continue
 
@@ -2158,7 +2180,11 @@ class ArbSearch:
                 seq = self._pilot_snapshot_seq
                 opps = (lane.view(True, history_ctx={}, pilot_only=True)
                         if lane and self.running and not self._archive_ram_blocked() else [])
-                owners = {o["key"]: (lane.opps[o["key"]], o, _opp_fingerprint(lane.opps[o["key"]])) for o in opps}
+                owners = {o["key"]: (o, _opp_fingerprint(lane.opps[o["key"]])) for o in opps}
+                previous = getattr(self, "_pilot_present", {})
+                present = self._pilot_present = {
+                    o["key"]: previous.get(o["key"], seq) for o in opps
+                    if (o.get("revalidation") or {}).get("pilot") is True}
                 revalidator = self.revalidator
                 worker = getattr(self, "_worker_id", 0)
                 dispatched_at = float(self._clock())
@@ -2166,17 +2192,25 @@ class ArbSearch:
                     o["pilot_dispatched_at"] = dispatched_at
 
             def is_current(key):
-                # Called outside dispatcher locks, after broker I/O, immediately before reservation.
+                # Read native offers outside the search lock, then fence manual replacements.
+                if (key not in present or
+                        not revalidator.pilot_still_current(owners[key][0]["revalidation"]["legs"], self._clock())):
+                    return False
                 with self._lock:
-                    if (key not in owners or not self.running or self.pilot_dispatcher is not disp
-                            or self._pilot_snapshot_seq != seq or getattr(self, "_worker_id", 0) != worker
+                    if (not self.running or self.pilot_dispatcher is not disp
+                            or self._pilot_present.get(key) != present[key]
+                            or getattr(self, "_worker_id", 0) != worker
                             or self.lanes.get("A") is not lane or self.revalidator is not revalidator
                             or self._archive_ram_blocked()):
                         return False
-                    row, view, fingerprint = owners[key]
-                    if (lane.opps.get(key) is not row or row["state"] != "active"
+                    view, fingerprint = owners[key]
+                    row = lane.opps.get(key)
+                    if (not row or row["state"] != "active"
                             or row.get("active_since") != view.get("active_since") or row.get("live")
-                            or _opp_fingerprint(row) != fingerprint):
+                            or _opp_fingerprint(row) != fingerprint
+                            or any(row.get(k) != view.get(k) for k in (
+                                "identity_verified", "identity_valid_until", "settlement", "settlement_status",
+                                "klass", "pending_recheck", "identity_provisional"))):
                         return False
                     # A forced revalidation can revoke a proof without publishing a new snapshot.
                     if revalidator is None:
@@ -2187,9 +2221,12 @@ class ArbSearch:
                             or any(rv.get(k) != prior.get(k) for k in (
                                 "generation", "status", "episode_since", "fingerprint", "completed_at"))):
                         return False
+                    now = self._clock()
                     if view["publication_verified"]:
-                        return lane._publication_proof(row, rv, rv.get("allocation"), now=self._clock())
-                    return True
+                        return lane._publication_proof(row, rv, rv.get("allocation"), now=now)
+                    if rv["status"] == "estimated":
+                        return lane._estimated_live(row, rv, running=True, row_now=now)
+                    return lane._current_proof(row, rv, rv.get("allocation"), now=now)
 
             disp.notify_opportunities(opps, snapshot_seq=seq, is_current=is_current)
         except Exception as exc:  # noqa: BLE001
@@ -2798,7 +2835,6 @@ class ArbSearch:
         vráti False a volateli nesmie zavrieť DB/históriu pred zastavením workera (Main).
         Revalidator pool sa tu NEzatvára (žije s procesom, zatvára ho `__main__`).
         ArchiveWriter sa tu NEzatvára ani nereplayuje — retry vlastní proces/bootstrap."""
-        self._cancel_hub_wake()
         thread = None
         try:
             with self._lock:
@@ -2814,6 +2850,9 @@ class ArbSearch:
                     self.error = f"{type(e).__name__}: {e}"
             log.error("finalizácia behu pri zastavení zlyhala: %s: %s", type(e).__name__, e, exc_info=True)
             return False
+        finally:
+            # A late Hub callback must see running=False before the wake worker exits.
+            self._cancel_hub_wake()
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             with self._lock:
                 claimed = self._thread is thread
@@ -3394,6 +3433,7 @@ class ArbSearch:
                          "event_link": dl["event_url"] if leg.bookmaker == "Tipos" and not live else (fx.url if fx else None),
                          "deep_link": dl, "hud_event_url": target,
                          **fields,
+                         "native_role": s.role if s else None,
                          "native_start": fx.start if fx else None, "native_competition": fx.competition if fx else None,
                          "event_name": fx.name if fx else None, "market_name": m.name if m else None,
                          "selection_name": s.name if s else None, "type_id": m.type_id if m else None,

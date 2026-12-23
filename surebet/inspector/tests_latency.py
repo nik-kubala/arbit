@@ -155,8 +155,20 @@ def test_wake_debounce_burst_compute_guard_and_interval_floor():
     arb._wake = threading.Event()
     arb._on_hub_change()
     assert len(_wake_threads(arb)) == 1
-    arb._cancel_hub_wake()
-    assert not _wake_threads(arb)
+    arb._clock = lambda: now[0]
+    arb._thread = None
+    arb._end_run = lambda at: None
+    arb._stop_ops_review_sync = lambda timeout: None
+    cancel = arb._cancel_hub_wake
+    def concurrent_batch():
+        cancel()
+        arb._on_hub_change()
+    arb._cancel_hub_wake = concurrent_batch
+    try:
+        assert arb.stop()
+        assert not _wake_threads(arb)
+    finally:
+        cancel()
 
 
 def run():

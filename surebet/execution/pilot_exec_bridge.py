@@ -119,6 +119,11 @@ SKIP_REASON_LABELS_SK: dict[str, str] = {
     "pilot_mode_off": "Mikro-pilot je vypnutý (OFF)",
     "outside_active_hours": "Mimo aktívnych hodín",
     "snapshot_superseded": "Príležitosť už nie je v aktuálnej snímke",
+    "selection_proof_missing": "Chýba potvrdenie presného výberu",
+    "conversion_rejected": "Neúplné údaje príležitosti",
+    "dispatcher_stopped": "Dispečer Pilota je zastavený",
+    "status_unavailable": "Stav Pilota nie je dostupný",
+    "dispatch_error": "Chyba odovzdania príležitosti",
     "revalidation_pending": "Čaká sa na potvrdenie kurzov",
     "revalidation_invalidated": "Kontrola kurzov alebo výnosu neprešla",
     "publication_unverified": "Publikácia nie je overená",
@@ -1244,13 +1249,15 @@ def _pilot_times(raw, now):
         proof = next((p for p in proofs if isinstance(p, Mapping) and p.get("bookmaker") == book), None)
         if (not proof or proof.get("status") not in ("fresh_enough", "refreshed")
                 or not leg.get("fixture") or proof.get("fixture_id") != leg["fixture"]
+                or proof.get("native_role") != leg.get("native_role")
                 or leg.get("source") not in ("prematch", "prematch-cdp")
                 or any(not leg.get(k) or proof.get(k) != leg[k]
                        for k in ("market_id", "selection_id", "source", "outcome", "price"))):
             return None
         stamp = proof.get("pilot_confirmed_at")
         if (type(stamp) not in (int, float) or not 0 < stamp <= now
-                or not stamp == proof.get("confirmed_at") == proof.get("quote_updated_at")
+                or type(proof.get("selection_confirmed_at")) not in (int, float)
+                or not stamp == proof["selection_confirmed_at"] == proof.get("confirmed_at") == proof.get("quote_updated_at")
                 or leg.get("quote_updated_at") != stamp or leg.get("confirmed_at") != stamp):
             return None
         times[book] = stamp
@@ -1476,6 +1483,15 @@ def arb_opp_to_pilot_opportunity(
     )
 
 
+def _dispatch_identity(row):
+    """Continuous proof identity, ignoring re-render time and object identity."""
+    rv = row.get("revalidation") or {}
+    return (row.get("active_since"), rv.get("generation"), rv.get("fingerprint"), rv.get("status"),
+            rv.get("completed_at"), row.get("publication_verified"), row.get("actionable_until"),
+            tuple(tuple(l.get(k) for k in ("bookmaker", "source", "fixture", "market_id", "selection_id",
+                                           "native_role", "outcome", "price", "confirmed_at")) for l in row["legs"]))
+
+
 def _episode_tag(key, since) -> str:
     """Correlate skips with local history without logging names or raw opportunity keys."""
     return blake2s(f"{key}|{since}".encode(), digest_size=10).hexdigest()
@@ -1517,6 +1533,8 @@ class PilotArbDispatcher:
         self._cond = threading.Condition(self._lock)
         self._pending: list[dict[str, Any]] = []
         self._snapshot_seq = 0
+        self._current = {}
+        self._skip_lock = threading.Lock()
         self._is_current = None
         self._has_work = False
         self._stop = False
@@ -1542,11 +1560,14 @@ class PilotArbDispatcher:
     def stop(self, *, timeout: float = 5.0) -> None:
         with self._cond:
             self._stop = True
-            self._pending = []
+            stopped, self._pending = self._pending, []
+            self._current.clear()
             self._has_work = False
             self._is_current = None
             self._cond.notify_all()
             th = self._thread
+        for row in stopped:
+            self._raw_skip(row, "dispatcher_stopped")
         if th is not None and th.is_alive():
             th.join(timeout=timeout)
 
@@ -1554,6 +1575,7 @@ class PilotArbDispatcher:
                              is_current: Callable[[str], bool] | None = None) -> None:
         """Replace the full Lane A snapshot, including empty withdrawals, outside ArbSearch._lock."""
         fn_candidates: list[dict[str, Any]] = []
+        rejected = []
         for opp in opps:
             if not isinstance(opp, Mapping):
                 continue
@@ -1571,29 +1593,42 @@ class PilotArbDispatcher:
                         pass
             if pilot_pair(bks, dry_run=True):
                 if not _pilot_times(opp, self._clock()):
-                    log.info("Pilot selection_proof_missing episode=%s",
-                             _episode_tag(opp.get("key"), opp.get("active_since")))
+                    status = (opp.get("revalidation") or {}).get("status")
+                    rejected.append((opp, {"refreshing": "revalidation_pending",
+                                           "invalidated": "revalidation_invalidated"}.get(status, "selection_proof_missing")))
                     continue  # still deliver the full withdrawal, without waking an execution worker
                 if opp.get("pilot_dispatched_at") is None:
                     opp = dict(opp, pilot_dispatched_at=float(self._clock()))
                 fn_candidates.append(opp)
         with self._cond:
             if self._stop or (snapshot_seq is not None and snapshot_seq <= self._snapshot_seq):
-                superseded = fn_candidates
+                rejected.extend((o, "dispatcher_stopped" if self._stop else "snapshot_superseded") for o in fn_candidates)
             else:
                 self._snapshot_seq = snapshot_seq if snapshot_seq is not None else self._snapshot_seq + 1
-                superseded = self._pending
+                current = {}
+                for o in fn_candidates:
+                    key, identity = o.get("key"), _dispatch_identity(o)
+                    old = self._current.get(key)
+                    current[key] = old if old and old[0] == identity else (identity, self._snapshot_seq)
+                for old in self._pending:
+                    key = old.get("key")
+                    if self._current.get(key) != current.get(key):
+                        rejected.append((old, "snapshot_superseded"))
+                self._current = current
                 self._pending = fn_candidates
                 self._is_current = is_current if fn_candidates else None
                 self._has_work = bool(fn_candidates)
                 if self._has_work:
                     self._cond.notify()
-        if superseded:
-            current = {(o.get("key"), o.get("active_since")) for o in fn_candidates}
-            for old in superseded:
-                if superseded is fn_candidates or (old.get("key"), old.get("active_since")) not in current:
-                    log.info("Pilot snapshot_superseded episode=%s",
-                             _episode_tag(old.get("key"), old.get("active_since")))
+        # Neither the search lock nor the snapshot condition may be held across SQLite I/O.
+        for row, reason in rejected:
+            self._raw_skip(row, reason)
+
+    def _raw_skip(self, row, reason, mode="AUTO", now=None):
+        self._persist_skip(str(row.get("key") or ""), _finite_float_or_none(row.get("active_since")),
+                           mode, (reason,), reason, self._clock() if now is None else now,
+                           match_name="", sport=str((row.get("event") or {}).get("sport") or ""),
+                           market=str(row.get("market") or ""), roi_pct=_finite_float_or_none(row.get("profit")))
 
     def _record_skip_dedup(
         self,
@@ -1604,35 +1639,30 @@ class PilotArbDispatcher:
         detail: str,
         now: float,
     ) -> None:
-        reason_code, label_sk = classify_skip_reason(blocks, fallback=detail)
-        since = opp.extra.get("active_since")
-        key = (opp.opportunity_id, since, mode, reason_code)
-        prev = self._last_skip_seen.get(key)
-        if prev is not None and 0 <= now - prev < self._skip_dedup_sec:
-            return
-        roi = _finite_float_or_none(opp.extra.get("profit") if isinstance(opp.extra, Mapping) else None)
-        try:
-            self._engine.record_skip(
-                opportunity_key=opp.opportunity_id,
-                match_name=opp.resolved_match_name(),
-                sport=opp.sport,
-                market=opp.market,
-                roi_pct=roi,
-                mode=mode,
-                reason_code=reason_code,
-                reason_label_sk=label_sk,
-                detail=detail or ",".join(blocks),
-                skipped_at=now,
-            )
-        except Exception as exc:
-            log.warning("Pilot record_skip failed episode=%s reason=%s error=%s",
-                        _episode_tag(opp.opportunity_id, since), reason_code, type(exc).__name__)
-            return
-        log.info("Pilot skip episode=%s mode=%s reason=%s", _episode_tag(opp.opportunity_id, since), mode, reason_code)
-        if self._skip_dedup_sec > 0:
-            if len(self._last_skip_seen) >= 1024 and key not in self._last_skip_seen:
-                self._last_skip_seen.pop(next(iter(self._last_skip_seen)))
-            self._last_skip_seen[key] = now
+        self._persist_skip(opp.opportunity_id, opp.extra.get("active_since"), mode, blocks, detail, now,
+                           match_name=opp.resolved_match_name(), sport=opp.sport, market=opp.market,
+                           roi_pct=_finite_float_or_none(opp.extra.get("profit")))
+
+    def _persist_skip(self, opportunity_key, since, mode, blocks, detail, now, **fields):
+        reason, label = classify_skip_reason(blocks, fallback=detail)
+        tag = _episode_tag(opportunity_key, since)
+        key = (opportunity_key, since, mode, reason)
+        with self._skip_lock:
+            prev = self._last_skip_seen.get(key)
+            if prev is not None and 0 <= now - prev < self._skip_dedup_sec:
+                return
+            try:
+                self._engine.record_skip(
+                    opportunity_key=opportunity_key, episode_tag=tag, episode_since=since,
+                    mode=mode, reason_code=reason, reason_label_sk=label, detail=detail or ",".join(blocks),
+                    skipped_at=now, dedup_sec=self._skip_dedup_sec, **fields)
+            except Exception as exc:
+                log.warning("Pilot record_skip failed episode=%s reason=%s error=%s", tag, reason, type(exc).__name__)
+                return
+            if self._skip_dedup_sec > 0:
+                if len(self._last_skip_seen) >= 1024 and key not in self._last_skip_seen:
+                    self._last_skip_seen.pop(next(iter(self._last_skip_seen)))
+                self._last_skip_seen[key] = now
 
     def process_batch(self, candidates: Sequence[Mapping[str, Any]], *, now_ts: float | None = None,
                       snapshot_seq: int | None = None, is_current: Callable[[str], bool] | None = None) -> PilotAttemptResult | None:
@@ -1642,6 +1672,8 @@ class PilotArbDispatcher:
             st = self._engine.get_status(now_ts=now)
         except Exception as exc:
             log.warning("PilotArbDispatcher get_status error: %s, deferred=%d", type(exc).__name__, len(candidates))
+            for row in candidates:
+                self._raw_skip(row, "status_unavailable", "UNKNOWN", now)
             return None
         mode = str(st.get("mode") or "off")
         run_mode = "LIVE" if mode == PilotMode.LIVE.value else "DRY_RUN"
@@ -1659,12 +1691,11 @@ class PilotArbDispatcher:
         for raw in candidates:
             opp = arb_opp_to_pilot_opportunity(raw, now_ts=now)
             if opp is None:
-                log.warning("Pilot conversion_rejected episode=%s",
-                            _episode_tag(raw.get("key"), raw.get("active_since")))
+                self._raw_skip(raw, "conversion_rejected", run_mode, now)
                 continue
             if self._stop or mode not in (PilotMode.DRY_RUN.value, PilotMode.LIVE.value):
                 reason = "pilot_halted" if mode == PilotMode.HALTED.value else "pilot_mode_off"
-                log.info("Pilot %s episode=%s", reason, _episode_tag(opp.opportunity_id, opp.extra["active_since"]))
+                self._raw_skip(raw, "dispatcher_stopped" if self._stop else reason, mode.upper(), now)
                 continue
             if outside_hours:
                 win_lbl = str(active_hours.get("window_label") or "08:00 – 00:00")
@@ -1788,15 +1819,24 @@ class PilotArbDispatcher:
                 if is_current is not None and not is_current(opp.opportunity_id):
                     return False
                 with self._lock:
-                    return not self._stop and (snapshot_seq is None or snapshot_seq == self._snapshot_seq)
+                    if self._stop:
+                        return False
+                    if snapshot_seq is None or snapshot_seq == self._snapshot_seq:
+                        return True
+                    current = self._current.get(opp.opportunity_id)
+                    return current is not None and current[1] <= snapshot_seq <= self._snapshot_seq
 
             if now_ts is None:
                 now = self._clock()
             if not claim(now):
                 self._record_skip_dedup(opp=opp, mode=run_mode, blocks=("snapshot_superseded",), detail="", now=now)
                 continue
-            res = self._engine.execute_opportunity(opp, now_ts=now, record_active_hours_skip=False,
-                                                   expected_mode=mode, dispatch_claim=claim)
+            try:
+                res = self._engine.execute_opportunity(opp, now_ts=now_ts, record_active_hours_skip=False,
+                                                       expected_mode=mode, dispatch_claim=claim)
+            except Exception:
+                defer_remaining(index, "dispatch_error")
+                raise
             if res.allowed:
                 finished = float(now) if now_ts is not None else self._clock()
                 self._last_attempt_finished_ts = finished
@@ -1868,16 +1908,23 @@ class PilotArbDispatcher:
         now = self._clock() if now_ts is None else float(now_ts)
         opp = arb_opp_to_pilot_opportunity(raw_opp, now_ts=now)
         if opp is None:
+            self._raw_skip(raw_opp, "conversion_rejected", "DRY_RUN", now)
             raise ValueError("Unsupported dry-run pair")
         if any(leg.confirmed_at is None for leg in opp.legs):
+            self._raw_skip(raw_opp, "selection_proof_missing", "DRY_RUN", now)
             raise ValueError("selection_proof_missing")
-        if allow_when_off is True:
-            return self._engine.execute_opportunity(
-                opp,
-                now_ts=now,
-                allow_single_dry_run_when_off=True,
+        try:
+            result = self._engine.execute_opportunity(
+                opp, now_ts=now_ts, record_active_hours_skip=False,
+                allow_single_dry_run_when_off=allow_when_off is True,
+                expected_mode=None if allow_when_off is True else PilotMode.DRY_RUN.value,
             )
-        return self._engine.execute_opportunity(opp, now_ts=now, expected_mode=PilotMode.DRY_RUN.value)
+        except Exception:
+            self._raw_skip(raw_opp, "dispatch_error", "DRY_RUN", now)
+            raise
+        if not result.allowed:
+            self._record_skip_dedup(opp=opp, mode="DRY_RUN", blocks=result.blocks, detail=result.reason, now=now)
+        return result
 
     def _worker_loop(self) -> None:
         last_warm_sync_mono = 0.0

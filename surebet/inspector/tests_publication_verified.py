@@ -284,11 +284,11 @@ def test_transition_callback_sets_flag_and_persists():
         hist.close()
 
 
-def _held_snapshot(search):
+def _snapshot(search, *, eligible=True):
     dispatcher = search.pilot_dispatcher
     with patch.object(dispatcher, "notify_opportunities", wraps=dispatcher.notify_opportunities) as sent:
         search._notify_pilot_dispatcher()
-    assert not dispatcher._pending and not dispatcher._has_work
+    assert bool(dispatcher._pending) == dispatcher._has_work == eligible
     (view,), = sent.call_args.args
     return view, sent.call_args.kwargs["is_current"]
 
@@ -298,7 +298,6 @@ def test_bettracker_and_dispatch_recheck_real_proof():
     from .revalidator import ArbRevalidator
     from ..execution.pilot_exec_bridge import PilotArbDispatcher
     from ..execution.tests_r27f_telegram_parity import _StubEngine
-    from ..execution.tests_r38_receipts import synthetic_pair
 
     clock = _Clock()
     now = clock.t
@@ -318,15 +317,15 @@ def test_bettracker_and_dispatch_recheck_real_proof():
     try:
         proof = rev.revalidate_sync(row, now=now, force=True)
         assert proof["status"] == "confirmed", proof
-        view, claim = _held_snapshot(search)
+        view, claim = _snapshot(search)
         request = dict(key=row["key"], episode=row["active_since"], until=now + 10,
                        legs=[[leg.get(k) for k in betproof.FIELDS] for leg in view["legs"]])
         result = dict(ok=True, key=row["key"], revalidation=proof,
                       state=dict(running=True, eligibility={"ok": True}, now=now, opportunities=[view]))
         assert betproof.checked_row(request, result, now)["row"]["publication_verified"] is True
-        # The downstream race uses an explicitly synthetic receipt, never the ordinary proof.
+        assert [leg["pilot_confirmed_at"] for leg in proof["legs"]] == [now, now]
         def dispatch():
-            return disp.process_batch([synthetic_pair(view, now)], is_current=claim)
+            return disp.process_batch([view], now_ts=clock.t, is_current=claim)
 
         def revoke():
             hub.fixtures.clear()
@@ -339,11 +338,23 @@ def test_bettracker_and_dispatch_recheck_real_proof():
         assert dispatch() is None and not engine.executed
         assert engine.skips[-1]["reason_code"] == "snapshot_superseded"
         hub.fixtures.update(saved)
-        engine.broker_dispatch_block_reason = lambda: None
+        hub.on_refresh = refresh
+        rev.revalidate_sync(row, now=now, force=True)
+        view, claim = _snapshot(search)
+        def rotate():
+            original = hub.current_fixture
+            hub.current_fixture = lambda *a, **k: (original(*a, **k)[0], None, ("new-source", 1, 1))
+        engine.broker_dispatch_block_reason = rotate
+        with patch.object(hub, "current_fixture", hub.current_fixture):
+            assert dispatch() is None and not engine.executed
+        def unchanged_tick():
+            lane.opps[row["key"]] = dict(row)
+            search._notify_pilot_dispatcher()
+        engine.broker_dispatch_block_reason = unchanged_tick
         hub.on_refresh = refresh
         rev.revalidate_sync(row, now=now, force=True)
         clock.t += 0.25
-        view, claim = _held_snapshot(search)
+        view, claim = _snapshot(search)
         assert dispatch().allowed and engine.executed == [(row["key"], clock.t)]
     finally:
         disp.stop()
@@ -384,7 +395,7 @@ def test_manual_replacement_withdraws_both_modes_without_changing_inspector():
         assert old["status"] == "confirmed"
         row.update(publication_verified=True, revalidation=old, allocation=old["allocation"])
         previous = search.pilot_dispatcher = PilotArbDispatcher(_StubEngine(mode="live"), clock=clock)
-        _, claim = _held_snapshot(search)
+        _, claim = _snapshot(search)
         assert claim(row["key"])
         lane._active.clear()
         hub.on_refresh = unstamped
@@ -462,11 +473,60 @@ def test_retained_selection_and_future_evidence_never_turn_green():
                     clock.t = viewed_at
                     view, = lane.view(True)
                     assert view["actionable"] and view["publication_verified"] is good, (mode, label)
-                    dispatched, _ = _held_snapshot(search)
+                    dispatched, _ = _snapshot(search, eligible=good)
                     assert dispatched["publication_verified"] is good
             finally:
                 disp.stop()
                 rev.close()
+
+
+def test_refresh_needs_exact_ack_even_if_store_advanced():
+    from dataclasses import replace
+    from .tests_latency import _pilot_hub, _pilot_opp
+    from .revalidator import ArbRevalidator
+
+    clock = _Clock()
+    now = clock.t
+    for defect in ("legacy", "bool", "role", "request", "fixture", "stale", "future", "book", "status"):
+        hub = _pilot_hub(clock, age=21)
+        refresh = hub.on_refresh
+        def changed(req):
+            r = refresh(req)
+            if req.bookmaker != "FortunaSK":
+                return r
+            if defect == "request":
+                return replace(r, request_id="other")
+            if defect == "fixture":
+                return replace(r, fixture_id="other")
+            if defect == "book":
+                return replace(r, bookmaker="NikeSK")
+            m = r.markets["m1"]
+            if defect == "legacy":
+                del m["selection_confirmed_at"]
+            elif defect == "bool":
+                m["prices"]["s1"] = True
+            elif defect == "status":
+                m["selection_statuses"]["s1"] = "suspended"
+            elif defect == "role":
+                m["selection_roles"]["s1"] = "away"
+            else:
+                m["selection_confirmed_at"]["s1"] = now + (1 if defect == "future" else -1)
+            return r
+        hub.on_refresh = changed
+        rev = ArbRevalidator(hub, clock=clock)
+        try:
+            row = dict(_row(clock), **_pilot_opp(now, age=21), settlement_status="compatible")
+            lane = _lane_with(clock, row, {})
+            lane.search.revalidator = rev
+            proof = rev.revalidate_sync(row, now=now, force=True)
+            assert proof["status"] == "confirmed"  # ordinary market confirmation unchanged
+            assert not proof["legs"][0].get("pilot_confirmed_at"), defect
+            assert proof["legs"][1]["pilot_confirmed_at"] == now
+            view, = lane.view(True, pilot_only=True)
+            assert not view["publication_verified"] and not view["revalidation"].get("pilot"), defect
+            assert not any(l.get("selection_stamped") for l in view["legs"])
+        finally:
+            rev.close(wait=True)
 
 
 def run() -> None:
@@ -477,6 +537,7 @@ def run() -> None:
     test_bettracker_and_dispatch_recheck_real_proof()
     test_manual_replacement_withdraws_both_modes_without_changing_inspector()
     test_retained_selection_and_future_evidence_never_turn_green()
+    test_refresh_needs_exact_ack_even_if_store_advanced()
     print("inspector publication-verified tests: OK")
 
 

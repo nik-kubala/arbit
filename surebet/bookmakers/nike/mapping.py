@@ -428,13 +428,16 @@ def _price_status(bet: dict) -> str:
     return CLOSED if state in ("closed", "cancelled", "finished", "resulted") else SUSPENDED
 
 
-def _selection(cell: dict, code: str, status: str) -> Selection:
+def _selection(cell: dict, code: str, status: str, evidence_at: float | None = None) -> Selection:
     raw_price = cell.get("odds")
     price = _safe_price(raw_price)
     if status == OPEN and (cell.get("enabled") is not True or cell.get("locked") is not False or price is None):
         status = SUSPENDED
-    return Selection(code, text(cell.get("name")), price, status,
-                     extra={"odds": raw_price, "enabled": cell.get("enabled"), "locked": cell.get("locked")})
+    extra = {"odds": raw_price, "enabled": cell.get("enabled"), "locked": cell.get("locked")}
+    if evidence_at is not None and status == OPEN:
+        # Dôkaz publikácie: presný natívny OPEN výber s cenou z tohto capture (čas prijatia, nie mapovania).
+        extra["confirmed_at"] = evidence_at
+    return Selection(code, text(cell.get("name")), price, status, extra=extra)
 
 
 def _line(name: str) -> float | None:
@@ -816,7 +819,7 @@ def merge_incomplete(previous: Fixture, fresh: Fixture) -> Fixture:
 
 def _markets(bets: Iterable[dict], *, at: float, sport: str | None,
              teams: tuple[str | None, str | None], special_bets: frozenset[str] = frozenset(),
-             transport: str, classify: bool) -> Iterable[Market]:
+             transport: str, classify: bool, evidence_at: float | None = None) -> Iterable[Market]:
     seen_ids: set[str] = set()
     for b in bets:
         if not (isinstance(b, dict) and isinstance(b.get("betId"), str) and b["betId"].strip()
@@ -839,7 +842,9 @@ def _markets(bets: Iterable[dict], *, at: float, sport: str | None,
                         pairs.append((tip, c))
         ids = [code for code, _ in pairs]
         dup = len(set(ids)) != len(ids)
-        selections = tuple(_selection(c, f"{code}/{i}" if dup else code, state) for i, (code, c) in enumerate(pairs))
+        # Duplikát tipu dostáva syntetické ID (code/i) – nie presný natívny výber, dôkaz nedávame.
+        selections = tuple(_selection(c, f"{code}/{i}" if dup else code, state, None if dup else evidence_at)
+                           for i, (code, c) in enumerate(pairs))
         params, extras = b.get("betParams", []), b.get("extras", [])
         # `special_bets` = trh prišiel cez promo box (`boxes[].special`). To je prezentácia boxu, nie
         # vlastnosť trhu: promo box záznamu nesie CELÝ zoznam trhov zápasu (92 = `betCount`) a skutočná
@@ -986,8 +991,10 @@ def prematch_fixture(event: dict, bets: Iterable[dict], at: float, slug: str = "
     bets = tuple(bets) if isinstance(bets, Iterable) and not isinstance(bets, (str, bytes, dict)) else ()
     refs, alternatives = _statistics_refs(event)
     ttl = effective_max_age(freshness_policy) if max_age is None else float(max_age)
+    # Dôkaz publikácie len pre PREMATCH: živý zápas má PREMATCH kópiu neplatnú okamžite (status CLOSED).
+    evidence_at = None if event.get("isLive") is True else at
     markets = tuple(_markets(bets, at=at, sport=sport, teams=teams, special_bets=special_bets,
-                             transport=transport,
+                             transport=transport, evidence_at=evidence_at,
                              classify=complete if classify is None else classify)) if keep_markets else ()
     count = event.get("betCount")
     tid = event.get("tournamentId")
