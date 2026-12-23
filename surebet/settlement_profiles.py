@@ -62,8 +62,7 @@ def _p(book: str, sport: str, family: str, evidence: tuple[str, ...],
 # Tipos, herný plán https://hp.etipos.sk/kurzove-stavky (prevzaté z INTEGRATION.md, offline repozitár)
 _TIPOS_EVID = ("surebet/bookmakers/tipos/INTEGRATION.md:127,137 (herný plán čl. 11 „dva výsledky – víťaz“, "
                "čl. 14 písm. b); rev. 2026-11-18")
-_TIPOS_SKREC = ("surebet/bookmakers/tipos/INTEGRATION.md:182 (tenis: skreč/diskvalifikácia = stávka kurzom 1,00, "
-                "herný plán čl. 14); rev. 2026-11-18")
+_TIPOS_SKREC = "docs/settlement/tipos.md čl. 14/11,16c,18 (skreč, nerozhodnuté tipy); rev. 2026-12-23"
 _TIPOS_HOCKEY_OT = ("surebet/bookmakers/tipos/INTEGRATION.md:137 (hokej typy 100–102 „vrátane predlženia a nájazdov“, "
                     "z nájazdov len rozhodujúci gól – čl. 14 písm. g); rev. 2026-11-18")
 _TIPOS_DNB = ("surebet/bookmakers/tipos/INTEGRATION.md:129 (futbal typ 21 „Stávka bez remízy“, draw_no_bet/2/match/"
@@ -101,8 +100,8 @@ PROFILES: tuple[Profile, ...] = (
     _p("Bet365", "tennis", "h2h", (_B365_UNKNOWN,),
        retirement=None, player_not_starting=None, min_duration=None),
     # --- Stolný tenis: víťaz zápasu ---------------------------------------------------------------
-    _p("Tipos", "tabletennis", "h2h", (_TIPOS_EVID, _TIPOS_SKREC),
-       retirement="at_odds", player_not_starting=None, min_duration=None),
+    _p("Tipos", "tabletennis", "h2h", (_TIPOS_EVID,),
+       retirement=None, player_not_starting=None, min_duration=None),
     _p("Tipsport", "tabletennis", "h2h", (_TIPS_WIN2,),
        retirement=None, player_not_starting=None, min_duration=None),
     # --- Esporty: 2-way víťaz ---------------------------------------------------------------------
@@ -164,6 +163,63 @@ PROFILES: tuple[Profile, ...] = (
        postponement=None, regulation_vs_overtime=None),
 )
 
+# PREMATCH: dôkazy pre bežné zápasy dvoch tímov, nie turnajové výnimky.
+# Plné znenia a výklad hraníc: docs/settlement/sk_6books_rules_evidence.md (23. 12. 2026).
+TEAM_SPORTS = frozenset({"soccer", "handball", "icehockey", "basketball", "volleyball"})
+
+
+@dataclass(frozen=True)
+class Postponement:
+    citation: str
+    window: str | None
+    interruption: str | None = None
+    missing_result: str | None = None
+    abandonment: str | None = None
+    replay: str | None = None
+    venue: str | None = None
+    # Zhoda sa neprenáša ani medzi RT, OT a časťami rovnakej rodiny.
+    scopes: frozenset[tuple[str, str]] = frozenset()
+
+    def terms(self) -> tuple[str | None, ...]:
+        return (self.window, self.interruption, self.missing_result, self.abandonment, self.replay, self.venue)
+
+
+POSTPONEMENT = {
+    "Fortuna": Postponement("Fortuna §14.1–3: začiatok do polnoci D+1, výklad prerušenia neistý", "D+1",
+                            missing_result="D+1 od termínu"),
+    "Nike": Postponement("Niké §14.1/1–4: uskutočnenie alebo dohranie do 24 h, ak tip ešte nevrátili", "24h",
+                         replay="vyhodnotené platia, ostatné vrátiť"),
+    "Tipos": Postponement("TIPOS čl. 14/9–11,16: D+2 od pôvodného termínu, pri dohrávke sporná kotva", "D+2"),
+    "Synottip": Postponement("SYNOTtip §13.1 f vs. §14.1: D+1 alebo 48 h; §14.2: prerušenie 48 h", None,
+                             ">48 h od posledného prerušenia: vrátiť nerozhodnuté", "D+1 od termínu"),
+    "Tipsport": Postponement("Tipsport §14.1–3: začiatok 12 h, prerušenie 48 h; §13.1: povinné vrátenie",
+                             "12h", ">48 h od posledného prerušenia: vrátiť nerozhodnuté", "12 h od termínu"),
+    "PERIX": Postponement("PERIX čl. 7.1/1 ii–v: začiatok 12 h, prerušenie 48 h; 6/3: právo zrušiť",
+                          "12h", ">48 h od posledného prerušenia: vrátiť nerozhodnuté", "12 h od termínu"),
+}
+
+
+def postponement_status(sport: str, market: str, families: set[str]) -> str:
+    """Neúplnosť nezakryje konflikt, ani zhoda čiastkových lehôt nepotvrdí celý profil."""
+    if sport not in TEAM_SPORTS or len(families) < 2:
+        return UNVERIFIED
+    rules = [POSTPONEMENT[f] for f in families if f in POSTPONEMENT and POSTPONEMENT[f].citation.strip()]
+    if "Stake" in families and any(r.window and r.window != "48h" for r in rules):
+        return "different"
+    # Aj pri oboch čítaniach SYNOTtipu platí začiatok v pôvodný deň (+13 h),
+    # nie po +51 h; prerušenie má 48 h namiesto 24 h Niké. S Fortunou neisté.
+    if "Synottip" in families and families.intersection(("Tipos", "Nike", "Tipsport", "PERIX")):
+        return "different"
+    complete = len(rules) == len(families) and all((sport, market) in r.scopes for r in rules)
+    for values in zip(*(r.terms() for r in rules)):
+        if len(set(values) - {None}) > 1:
+            return "different"
+        if not all(values):
+            complete = False
+    return VERIFIED if complete else UNVERIFIED
+
+
+# PREMATCH dôkaz nie je podpis pre rodinu: kľúč zahŕňa aj iné obdobia a LIVE.
 # Schválenia kompatibility (fáza 2): (šport, rodina, utriedená n.-tica rodín) -> {approved_by, approved_at}.
 # VERIFIED vyžaduje zhodu dôkazov AJ záznam tu. Dnes prázdne – nič nie je schválené.
 APPROVALS: dict[tuple[str, str, tuple[str, ...]], dict] = {}
