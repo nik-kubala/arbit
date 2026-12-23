@@ -17,11 +17,11 @@
       `dry_run_all_matched` checks, `PilotEngine` zero-adapter-call isolation,
       mid-flight `_policy_blocks` barrier, and `PilotArbDispatcher.process_batch`.
   - Suite R35-4 (`r35_ownership_verified_betslip_clear`):
-      `ExecutionStateMachine.lean` Section 10 — real `ExecBrokerHandler` +
+      `ExecutionStateMachine.lean` Section 10 & Section 8 — real `ExecBrokerHandler` +
       real `FortunaSKAdapter`/`NikeSKAdapter` offline ownership-verified clear
-      matrix, repeated `prepare_leg` replacement, `_heal_dry_slip`, and
-      tracked upstream counterexample probes (`UPSTREAM-P1-5-DIRECT-CLEAR`,
-      `UPSTREAM-R34B-CONDITIONAL-WINDOW-NONE`).
+      matrix, repeated `prepare_leg` replacement, `_heal_dry_slip`, and mandatory
+      strict checks verifying that `UPSTREAM-P1-5-DIRECT-CLEAR` and
+      `UPSTREAM-R34B-CONDITIONAL-WINDOW-NONE` remain permanently fixed.
 
 Callable integration entry points (zero top-level `surebet.execution` imports so
 `.git`-free archives without `surebet/execution/` can call spec-only checks):
@@ -1708,119 +1708,175 @@ def _suite_r35_4_clear(sa: _StatsAdapter) -> None:
             finally:
                 handler.cleanup_all()
 
-    # 4. Tracked upstream counterexample probes (do NOT fail normal exit unless --strict-upstream)
-    # 4a. UPSTREAM-P1-5-DIRECT-CLEAR
-    direct_details: list[str] = []
-    # BaseBrowserExecutionAdapter.clear_betslip via NikeSKAdapter
-    with _real_tmpdir("r35_4_up_base_") as td:
-        ad_n, _fields_n, foreign_n, legs_n, rem_n, _cnt_n = veto._slip_book("NikeSK")
+    # 4. Mandatory strict checks (former UPSTREAM-P1-5-DIRECT-CLEAR & UPSTREAM-R34B-CONDITIONAL-WINDOW-NONE)
+    # 4a. P1-5 direct clear_betslip() + PilotEngine fallback (exec_client=None) + durableDryMark in LIVE
+    # BaseBrowserExecutionAdapter.clear_betslip via NikeSKAdapter: foreign leg stays intact (1->1, 0 clicks, False)
+    seqs += 1
+    with _real_tmpdir("r35_4_fix_base_foreign_") as td:
+        ad_n, fields_n, foreign_n, legs_n, rem_n, cnt_n = veto._slip_book("NikeSK")
         foreign_n()
         before_n = legs_n()
-        adapter_base.BaseBrowserExecutionAdapter.clear_betslip(ad_n)
+        ret_n = adapter_base.BaseBrowserExecutionAdapter.clear_betslip(ad_n)
         after_n = legs_n()
-        if before_n == 1 and after_n == 0 and len(rem_n) == 1:
-            direct_details.append("BaseBrowserExecutionAdapter.clear_betslip(NikeSK) deleted foreign leg (1->0)")
+        sa.check(ret_n is False, suite, "direct_clear:nike_foreign:ret", f"ret={ret_n}")
+        sa.check((before_n, after_n, len(rem_n)) == (1, 1, 0), suite, "direct_clear:nike_foreign:slip", f"before={before_n} after={after_n} rem={len(rem_n)}")
+        sa.check(cnt_n["submit_clicks"] == 0, suite, "direct_clear:nike_foreign:submits", "0 submit clicks")
+        trans += 1
 
-    # FortunaSKAdapter.clear_betslip
-    with _real_tmpdir("r35_4_up_fort_") as td:
-        ad_f, _fields_f, foreign_f, legs_f, rem_f, _cnt_f = veto._slip_book("FortunaSK")
+    # FortunaSKAdapter.clear_betslip: foreign leg stays intact (1->1, 0 clicks, False)
+    seqs += 1
+    with _real_tmpdir("r35_4_fix_fort_foreign_") as td:
+        ad_f, fields_f, foreign_f, legs_f, rem_f, cnt_f = veto._slip_book("FortunaSK")
         foreign_f()
         before_f = legs_f()
-        ad_f.clear_betslip()
+        ret_f = ad_f.clear_betslip()
         after_f = legs_f()
-        if before_f == 1 and after_f == 0 and len(rem_f) == 1:
-            direct_details.append("FortunaSKAdapter.clear_betslip deleted foreign leg (1->0)")
+        sa.check(ret_f is False, suite, "direct_clear:fortuna_foreign:ret", f"ret={ret_f}")
+        sa.check((before_f, after_f, len(rem_f)) == (1, 1, 0), suite, "direct_clear:fortuna_foreign:slip", f"before={before_f} after={after_f} rem={len(rem_f)}")
+        sa.check(cnt_f["submit_clicks"] == 0, suite, "direct_clear:fortuna_foreign:submits", "0 submit clicks")
+        trans += 1
 
-    # PilotEngine._clear_both_betslips_and_park direct fallback (exec_client=None)
-    with _real_tmpdir("r35_4_up_eng_") as td:
-        ad_fe, fields_fe, foreign_fe, legs_fe, rem_fe, _cnt_fe = veto._slip_book("FortunaSK")
-        foreign_fe()
-        na_ok = MockPilotAdapter("NikeSK", emit_screenshots=False)
-        engine, store, journal, _, _, bt_led = eng._setup_live_engine(
-            os.path.realpath(td), fortuna=ad_fe, nike=na_ok, env={"PHASE_B_LIVE_EXECUTION": "0"}, arm_live=False
-        )
-        try:
-            engine.update_config({"mode": "dry_run", "active_hours_enabled": False}, now_ts=eng.T0)
-            for bk in ("FortunaSK", "NikeSK"):
-                engine.store.update_session_state(
-                    bk,
-                    eng.SessionHealthResult(bookmaker=bk, status=eng.PilotSessionStatus.LOGGED_IN, logged_in=True, checked_at=eng.T0, balance_minor=25000),
-                )
-            # KwargPilotAdapterWrapper does not forward clear_betslip; expose it directly as a PilotBookmakerAdapter would.
-            engine.adapters["FortunaSK"].clear_betslip = ad_fe.clear_betslip
-            opp = eng._make_opp(now_ts=eng.T0)
-            opp = replace(opp, legs=(
-                replace(opp.legs[0], match_url=fields_fe["match_url"], market_id=fields_fe["market_id"], selection_id=fields_fe["selection_id"], market_name="Zápas", selection_name=fields_fe["selection"]),
-                opp.legs[1],
-            ))
-            before_fe = legs_fe()
-            # Trigger _clear_both_betslips_and_park direct fallback via abort/policy change during prep2
-            orig_na_prep = na_ok.prepare_leg
-            def _trip_stop(*args: Any, **kw: Any) -> Any:
-                store.latch_halt(code="test_stop", reason="stop", now_ts=eng.T0)
-                return orig_na_prep(*args, **kw)
-            with patch.object(na_ok, "prepare_leg", _trip_stop):
-                engine.execute_opportunity(opp, now_ts=eng.T0)
-            after_fe = legs_fe()
-            if before_fe == 1 and after_fe == 0 and len(rem_fe) == 1:
-                direct_details.append("PilotEngine._clear_both_betslips_and_park fallback (exec_client=None, clear_betslip exposed) deleted foreign leg (1->0)")
-        finally:
-            for o in (store, journal, bt_led):
-                if o is not None:
-                    o.close()
+    # Owned single-leg cleanup via clear_betslip() still succeeds (1->0, True) & durableDryMark rejected in LIVE mode
+    for book in ("NikeSK", "FortunaSK"):
+        seqs += 1
+        with _real_tmpdir("r35_4_fix_owned_") as td:
+            ad_o, fields_o, _for_o, legs_o, rem_o, cnt_o = veto._slip_book(book)
+            prep_o = ad_o.prepare_leg(
+                fields_o["match_url"], fields_o["market"], fields_o["selection"], 5, Decimal("1.90"),
+                selection_id=fields_o["selection_id"], market_id=fields_o["market_id"], event_name=fields_o["event_name"],
+            )
+            sa.check(prep_o.ready is True and legs_o() == 1, suite, f"direct_clear:{book}:owned_prep", f"ready={prep_o.ready} legs={legs_o()}")
+            ok_o = (
+                adapter_base.BaseBrowserExecutionAdapter.clear_betslip(ad_o)
+                if book == "NikeSK"
+                else ad_o.clear_betslip()
+            )
+            sa.check(ok_o is True, suite, f"direct_clear:{book}:owned_ret", f"ok={ok_o}")
+            sa.check((legs_o(), len(rem_o)) == (0, 1), suite, f"direct_clear:{book}:owned_slip", f"legs={legs_o()} rem={len(rem_o)}")
+            sa.check(cnt_o["submit_clicks"] == 0, suite, f"direct_clear:{book}:owned_submits", "0 submit clicks")
+            trans += 1
 
-    sa.record_upstream(
-        finding_id="UPSTREAM-P1-5-DIRECT-CLEAR",
-        file_line="surebet/execution/adapters/base.py:4977; surebet/execution/adapters/fortuna.py:1176; surebet/execution/pilot_engine.py:3064-3071",
-        summary="Direct clear_betslip() and PilotEngine direct fallback (exec_client=None) clear unowned/foreign legs without ownership proof.",
-        counterexample="; ".join(direct_details) if direct_details else "not reproduced",
-        reproduced=len(direct_details) == 3,
-        suite=suite,
-    )
+        seqs += 1
+        with _real_tmpdir("r35_4_fix_live_mark_") as td:
+            ad_lm, fields_lm, _for_lm, legs_lm, rem_lm, cnt_lm = veto._slip_book(book)
+            prep_lm = ad_lm.prepare_leg(
+                fields_lm["match_url"], fields_lm["market"], fields_lm["selection"], 5, Decimal("1.90"),
+                selection_id=fields_lm["selection_id"], market_id=fields_lm["market_id"], event_name=fields_lm["event_name"],
+            )
+            mark_lm = prep_lm._leg_mark
+            sa.check(prep_lm.ready is True and mark_lm is not None, suite, f"direct_clear:{book}:live_mark_prep", "expected ready + mark")
+            ad_lm._last_owned_prepared = None
+            ret_live_flag = ad_lm.clear_betslip(mark=mark_lm, dry_run=False)
+            sa.check(ret_live_flag is False and legs_lm() == 1 and len(rem_lm) == 0, suite, f"direct_clear:{book}:live_mark_dry_false", f"ret={ret_live_flag} legs={legs_lm()} rem={len(rem_lm)}")
+            ad_lm._pilot_guard = adapter_base.PilotArmGuard.armed(arm_token="r35-verify", env={"PHASE_B_LIVE_EXECUTION": "1"})
+            ret_armed = ad_lm.clear_betslip(mark=mark_lm)
+            ret_owned_armed = ad_lm.clear_owned_leg(mark_lm)
+            sa.check(ret_armed is False and ret_owned_armed is False, suite, f"direct_clear:{book}:live_mark_armed_ret", f"ret={ret_armed}/{ret_owned_armed}")
+            sa.check((legs_lm(), len(rem_lm), cnt_lm["submit_clicks"]) == (1, 0, 0), suite, f"direct_clear:{book}:live_mark_armed_slip", f"legs={legs_lm()} rem={len(rem_lm)}")
+            trans += 1
 
-    # 4b. UPSTREAM-R34B-CONDITIONAL-WINDOW-NONE
+    # PilotEngine._clear_both_betslips_and_park direct fallback (exec_client=None): foreign intact, owned cleared
+    for with_foreign in (True, False):
+        seqs += 1
+        with _real_tmpdir("r35_4_fix_eng_") as td:
+            ad_fe, fields_fe, foreign_fe, legs_fe, rem_fe, cnt_fe = veto._slip_book("FortunaSK")
+            if with_foreign:
+                foreign_fe()
+            na_ok = MockPilotAdapter("NikeSK", emit_screenshots=False)
+            engine, store, journal, _, _, bt_led = eng._setup_live_engine(
+                os.path.realpath(td), fortuna=ad_fe, nike=na_ok, env={"PHASE_B_LIVE_EXECUTION": "0"}, arm_live=False
+            )
+            try:
+                engine.update_config({"mode": "dry_run", "active_hours_enabled": False}, now_ts=eng.T0)
+                for bk in ("FortunaSK", "NikeSK"):
+                    engine.store.update_session_state(
+                        bk,
+                        eng.SessionHealthResult(bookmaker=bk, status=eng.PilotSessionStatus.LOGGED_IN, logged_in=True, checked_at=eng.T0, balance_minor=25000),
+                    )
+                engine.adapters["FortunaSK"].clear_betslip = ad_fe.clear_betslip
+                opp = eng._make_opp(now_ts=eng.T0)
+                opp = replace(opp, legs=(
+                    replace(opp.legs[0], match_url=fields_fe["match_url"], market_id=fields_fe["market_id"], selection_id=fields_fe["selection_id"], market_name="Zápas", selection_name=fields_fe["selection"]),
+                    opp.legs[1],
+                ))
+                orig_na_prep = na_ok.prepare_leg
+                def _trip_stop(*args: Any, **kw: Any) -> Any:
+                    store.latch_halt(code="test_stop", reason="stop", now_ts=eng.T0)
+                    return orig_na_prep(*args, **kw)
+                with patch.object(na_ok, "prepare_leg", _trip_stop):
+                    engine.execute_opportunity(opp, now_ts=eng.T0)
+                after_fe = legs_fe()
+                tag = "foreign" if with_foreign else "owned"
+                exp_legs_fe = 1 if with_foreign else 0
+                exp_rem_fe = 0 if with_foreign else 1
+                sa.check(after_fe == exp_legs_fe, suite, f"direct_clear:engine_{tag}:legs", f"after={after_fe} exp={exp_legs_fe}")
+                sa.check(len(rem_fe) == exp_rem_fe, suite, f"direct_clear:engine_{tag}:removed", f"rem={len(rem_fe)} exp={exp_rem_fe}")
+                sa.check(cnt_fe["submit_clicks"] == 0, suite, f"direct_clear:engine_{tag}:submits", "0 submit clicks")
+                trans += 1
+            finally:
+                for o in (store, journal, bt_led):
+                    if o is not None:
+                        o.close()
+
+    # 4b. R34b conditional storno deadline & parameterized _remaining_storno_sec (ZERO TypeError, ZERO hardcoded PILOT_LEG1_BOOKMAKER)
+    seqs += 1
     pe_path = REPO_ROOT / "surebet" / "execution" / "pilot_engine.py"
     pe_src = pe_path.read_text(encoding="utf-8")
     pe_lines = pe_src.splitlines()
-    fixed_dl_line = next((i + 1 for i, ln in enumerate(pe_lines) if "LIVE_CAPABILITIES[book1].cancel_window_sec" in ln), None)
-    type_err_books: list[str] = []
-    for cond_bk in ("TipsportSK", "MonacoBetSK"):
-        try:
-            _ = float(eng.T0) + LIVE_CAPABILITIES[cond_bk].cancel_window_sec  # type: ignore[operator]
-        except TypeError:
-            type_err_books.append(cond_bk)
-    tipos_hardcoded = pe._remaining_storno_sec(1000.0, 1000.0)
-    tipos_real = evaluate_storno_window("Tipos", 1000.0, 1000.0).remaining_sec
+    raw_add_line = next((i + 1 for i, ln in enumerate(pe_lines) if "LIVE_CAPABILITIES[book1].cancel_window_sec" in ln), None)
+    sa.check(raw_add_line is None, suite, "r34b_storno:no_raw_cancel_window_add", f"found raw add at line {raw_add_line}")
     hardcoded_fortuna = False
-    rem_range = ""
+    found_rem_fn = False
+    found_dl_fn = False
     pe_tree = ast.parse(pe_src)
     for node in pe_tree.body:
         if isinstance(node, ast.FunctionDef) and node.name == "_remaining_storno_sec":
-            rem_range = f"{node.lineno}-{node.end_lineno}"
+            found_rem_fn = True
             for sub in ast.walk(node):
                 if isinstance(sub, ast.Name) and sub.id == "PILOT_LEG1_BOOKMAKER":
                     hardcoded_fortuna = True
-    reproduced_r34b = (
-        fixed_dl_line is not None
-        and len(type_err_books) == 2
-        and hardcoded_fortuna
-        and tipos_hardcoded == 600.0
-        and tipos_real == 60.0
-    )
-    sa.record_upstream(
-        finding_id="UPSTREAM-R34B-CONDITIONAL-WINDOW-NONE",
-        file_line=f"surebet/execution/pilot_engine.py:{fixed_dl_line}; surebet/execution/pilot_engine.py:{rem_range or '1726-1742'}",
-        summary=(
-            "fixed_deadline adds LIVE_CAPABILITIES[book1].cancel_window_sec (None for TipsportSK/MonacoBetSK -> TypeError); "
-            "_remaining_storno_sec hardcodes PILOT_LEG1_BOOKMAKER (FortunaSK=600s) instead of book1 (e.g. Tipos=60s)."
-        ),
-        counterexample=(
-            f"line {fixed_dl_line}: TypeError for {type_err_books}; "
-            f"_remaining_storno_sec(1000,1000)={tipos_hardcoded} vs evaluate_storno_window('Tipos',1000,1000).remaining_sec={tipos_real}"
-        ),
-        reproduced=reproduced_r34b,
-        suite=suite,
-    )
+        elif isinstance(node, ast.FunctionDef) and node.name == "_resolve_leg1_storno_deadline":
+            found_dl_fn = True
+    sa.check(found_rem_fn and found_dl_fn, suite, "r34b_storno:helpers_present", f"rem={found_rem_fn} dl={found_dl_fn}")
+    sa.check(hardcoded_fortuna is False, suite, "r34b_storno:no_hardcoded_pilot_leg1", "PILOT_LEG1_BOOKMAKER found in _remaining_storno_sec")
+
+    # Fixed-window SK books: exact remaining seconds & deadlines
+    for book, exp_win in (("Tipos", 60.0), ("NikeSK", 300.0), ("FortunaSK", 600.0)):
+        rem_val = pe._remaining_storno_sec(book, 1000.0, 1000.0)
+        exp_eval = evaluate_storno_window(book, 1000.0, 1000.0).remaining_sec
+        dl_val = pe._resolve_leg1_storno_deadline(book, 1000.0)
+        sa.check(rem_val == exp_win and rem_val == exp_eval, suite, f"r34b_storno:{book}:rem", f"rem={rem_val} eval={exp_eval} exp={exp_win}")
+        sa.check(dl_val == 1000.0 + exp_win, suite, f"r34b_storno:{book}:deadline", f"dl={dl_val} exp={1000.0 + exp_win}")
+        sa.check(pe._resolve_leg1_storno_deadline(book, 1000.0, ticket_deadline_at=1025.0) == 1025.0, suite, f"r34b_storno:{book}:tight_dl", "tight ticket deadline must win")
+        sa.check(pe._resolve_leg1_storno_deadline(book, 1000.0, event_start_at=1015.0) == 1015.0, suite, f"r34b_storno:{book}:start_clamp", "event_start_at must clamp deadline")
+
+    # Conditional-window (None) SK books: ZERO TypeError; explicit deadline, storno_activated=True (30s), fail-closed without proof
+    for cond_bk in ("TipsportSK", "MonacoBetSK"):
+        sa.check(LIVE_CAPABILITIES[cond_bk].cancel_window_sec is None, suite, f"r34b_storno:{cond_bk}:cap_none", "expected cancel_window_sec=None")
+        try:
+            dl_none = pe._resolve_leg1_storno_deadline(cond_bk, 1000.0, storno_activated=None)
+            dl_false = pe._resolve_leg1_storno_deadline(cond_bk, 1000.0, storno_activated=False)
+            dl_act = pe._resolve_leg1_storno_deadline(cond_bk, 1000.0, storno_activated=True)
+            dl_exp = pe._resolve_leg1_storno_deadline(cond_bk, 1000.0, ticket_deadline_at=1045.0)
+            dl_clamp = pe._resolve_leg1_storno_deadline(cond_bk, 1000.0, event_start_at=1020.0, ticket_deadline_at=1045.0)
+            rem_none = pe._remaining_storno_sec(cond_bk, 1000.0, 1000.0, storno_activated=None)
+            rem_false = pe._remaining_storno_sec(cond_bk, 1000.0, 1000.0, storno_activated=False)
+            rem_act = pe._remaining_storno_sec(cond_bk, 1000.0, 1000.0, storno_activated=True)
+            rem_exp = pe._remaining_storno_sec(cond_bk, 1000.0, 1010.0, ticket_deadline_at=1045.0)
+            no_type_err = True
+        except TypeError as exc:
+            dl_none = dl_false = dl_act = dl_exp = dl_clamp = rem_none = rem_false = rem_act = rem_exp = exc
+            no_type_err = False
+        sa.check(no_type_err is True, suite, f"r34b_storno:{cond_bk}:no_typeerror", f"got TypeError: {dl_none}")
+        sa.check(dl_none is None and dl_false is None, suite, f"r34b_storno:{cond_bk}:dl_fail_closed", f"none={dl_none} false={dl_false}")
+        sa.check(dl_act == 1030.0 and dl_exp == 1045.0 and dl_clamp == 1020.0, suite, f"r34b_storno:{cond_bk}:dl_valid", f"act={dl_act} exp={dl_exp} clamp={dl_clamp}")
+        sa.check(rem_none == 0.0 and rem_false == 0.0, suite, f"r34b_storno:{cond_bk}:rem_fail_closed", f"none={rem_none} false={rem_false}")
+        sa.check(rem_act == 30.0 and rem_exp == 35.0, suite, f"r34b_storno:{cond_bk}:rem_valid", f"act={rem_act} exp={rem_exp}")
+
+    # Non-cancellable bookmaker (Synottip): fail closed (0.0 / None)
+    sa.check(pe._remaining_storno_sec("Synottip", 1000.0, 1000.0, storno_activated=True, ticket_deadline_at=1500.0) == 0.0, suite, "r34b_storno:Synottip:rem", "Synottip must be 0.0")
+    sa.check(pe._resolve_leg1_storno_deadline("Synottip", 1000.0, storno_activated=True, ticket_deadline_at=1500.0) is None, suite, "r34b_storno:Synottip:dl", "Synottip deadline must be None")
+    trans += 1
 
     sa.record_suite(suite, seqs, trans, sa.assertions - a0, d0)
 
