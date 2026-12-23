@@ -2044,19 +2044,25 @@ class PilotEngine:
             # Re-read the durable halt state at send time: a sync computed before a
             # HALT must never arrive afterwards and unlock the broker.
             read_at = time.monotonic()
-            send_halted = bool(halted) or bool(self.store.get_config().halted)
-            if send_halted:
-                halt_kw: dict[str, Any] = {"halted": True, "halted_read_at": read_at}
-            elif halted is not None:
-                halt_kw = {"halted": False, "halted_read_at": read_at}
-            else:
-                halt_kw = {}
+            want, why = bool(desired), str(reason)
+            try:
+                send_halted = bool(halted) or bool(self.store.get_config().halted)
+                if want:  # The state may have changed since; only ever downgrade to closing the pool.
+                    want, why = compute_desired_warm(
+                        self.store.build_status(now_ts=self._now(), env=self._env, recent_audit_count=0)
+                    )
+            except Exception as exc:
+                log.warning("warm_sync state read failed, closing the pool: %s", type(exc).__name__)
+                want, why, send_halted = False, "state_unreadable", True
+            halt_kw: dict[str, Any] = {}
+            if send_halted or halted is not None:
+                halt_kw = {"halted": send_halted, "halted_read_at": read_at}
             try:
                 if bks is not None:
                     try:
                         ec.warm_sync(
-                            bool(desired),
-                            reason=str(reason),
+                            want,
+                            reason=why,
                             blocking=False,
                             logged_in_bookmakers=bks,
                             **halt_kw,
@@ -2064,15 +2070,15 @@ class PilotEngine:
                     except TypeError:
                         try:
                             ec.warm_sync(
-                                bool(desired), reason=str(reason), blocking=False, logged_in_bookmakers=bks
+                                want, reason=why, blocking=False, logged_in_bookmakers=bks
                             )
                         except TypeError:
-                            ec.warm_sync(bool(desired), reason=str(reason), blocking=False)
+                            ec.warm_sync(want, reason=why, blocking=False)
                 else:
                     try:
-                        ec.warm_sync(bool(desired), reason=str(reason), blocking=False, **halt_kw)
+                        ec.warm_sync(want, reason=why, blocking=False, **halt_kw)
                     except TypeError:
-                        ec.warm_sync(bool(desired), reason=str(reason), blocking=False)
+                        ec.warm_sync(want, reason=why, blocking=False)
             except Exception as exc:
                 log.debug("async warm_sync failed: %s", type(exc).__name__)
 
@@ -5680,7 +5686,7 @@ class PilotEngine:
                     drv_count = self.store.record_driver_connection_lost(
                         attempt_id=attempt_id,
                         detail=exc.detail or exc.code,
-                        now_ts=clock_now,
+                        now_ts=max(clock_now, self._now()),  # The cooldown starts at the loss, not at the start.
                         halt_code=PilotAnomalyCode.DRIVER_CONNECTION_LOST_REPEATED.value,
                         halt_reason=f"repeat driver_connection_lost: {exc.detail or exc.code}",
                     )

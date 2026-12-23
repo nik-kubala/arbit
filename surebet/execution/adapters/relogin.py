@@ -1332,7 +1332,6 @@ def run_autofill_relogin(
     # 3. Poll briefly for the form, then for Chromium Password Manager autofill, using ONLY boolean DOM checks.
     autofill_deadline = time.monotonic() + form_wait
     form_seen = False
-    field_refusal: str | None = None
     while True:
         gate_kind, _ = detect_blocking_gate(driver)
         if gate_kind is not None:
@@ -1371,8 +1370,6 @@ def run_autofill_relogin(
     if not af.has_form:
         return _fail_closed("relogin_not_submitted:login_form_not_found", attempted=False)
     if not af.ready_to_submit:
-        if field_refusal is not None:
-            return _fail_closed(f"relogin_not_submitted:{field_refusal}", attempted=False)
         return _fail_closed("autofill_empty", attempted=True)
 
     # 4. STRICTLY ONE submit click (ZERO retry loops!).

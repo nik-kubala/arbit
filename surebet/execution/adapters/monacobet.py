@@ -1355,7 +1355,7 @@ class _MonacoFrame(ActiveCdpPageDriver):
 
     def _script_denial_tolerated(self, params):
         # One separable rule (independently audited): a 403 on a Script resource alone never
-        # drops the offer frame. Before binding it is only noted: binding afterwards must
+        # drops the offer frame. While binding it is only noted: binding afterwards must
         # prove the same frame, matchCode in the URL, a visible account and the match header
         # (_ensure_detail_view is the only path that sets bound_frame), so a real document
         # or session change still fails the leg there. After binding the frame document,
@@ -1373,14 +1373,14 @@ class _MonacoFrame(ActiveCdpPageDriver):
         note = {'type': params.get('type'), 'status': response.get('status'),
                 'same_origin': same_origin, 'bound': bound}
         if not bound:
-            self.portal.frame_diagnostics.append(note)
-            return True
+            if self.portal.binding:
+                self.portal.frame_diagnostics.append(note)
+            return self.portal.binding
         proof = self.portal.header_proof
         ok = False
-        if (self.portal._oopif_driver is self and isinstance(doc_url, str) and doc_url
-                and callable(proof) and _current_url(self) == doc_url):
+        if self.portal._oopif_driver is self and isinstance(doc_url, str) and doc_url and callable(proof):
             try:
-                ok = proof() is True
+                ok = _current_url(self) == doc_url and proof() is True
             except Exception:
                 ok = False
         if ok:
@@ -1483,6 +1483,7 @@ class _MonacoCdpCompositeDriver:
         self.frame_loss = None
         self.frame_diagnostics = []
         self.header_proof = None
+        self.binding = False  # True only while a selection search that must end in a full proof runs.
 
     @property
     def top_driver(self) -> ActiveCdpPageDriver:
@@ -2007,9 +2008,11 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
             amounts = self._top_account_snapshot(MONACOBET_BALANCE_SELECTORS)
             visible = self._top_account_visible() if amounts is _JS_UNSUPPORTED else isinstance(amounts, list)
             frame = self._composite.read_frame() if visible else None
-            if visible and frame is None and self._composite.bound_frame is not None:
-                # Account proved but the bound frame is gone: fail fast. A missing
-                # account header alone keeps the bounded poll below (late hydration).
+            bound = self._composite.bound_frame
+            if frame is None and bound is not None and (
+                    visible or (isinstance(bound, _MonacoFrame) and not bound.current())):
+                # The bound frame is gone: fail fast. A missing account header alone
+                # keeps the bounded poll below (late hydration).
                 return False, None, None, None
             ready = False
             if frame is not None:
@@ -2066,10 +2069,12 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
         self._composite.frame_diagnostics = []
         kwargs.setdefault('allow_balance_below_stake', False)
         self._composite.preparing = True
+        # Without a numeric fixture the highlights fallback never binds, so nothing would prove the frame later.
+        self._composite.binding = bool(_MONACOBET_NUMERIC_FIXTURE_ID.fullmatch(fixture))
         try:
             return super().prepare_leg(match_url, *args, **kwargs)
         finally:
-            self._composite.preparing = False
+            self._composite.preparing = self._composite.binding = False
             frame = self._composite._oopif_driver
             if isinstance(frame, _MonacoFrame):
                 frame.release_nodes()

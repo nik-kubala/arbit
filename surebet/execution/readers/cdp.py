@@ -719,6 +719,22 @@ class ReadOnlyCdpLocator:
         except CdpProtocolError:
             return False
 
+    def is_proven_hidden(self) -> bool:
+        """True only on readable evidence. Unlike ``not is_visible()``, a failed read proves nothing."""
+        nid = self._resolve_single_node_id()
+        if nid is None:
+            return False
+        try:
+            entries = self._scope._send("CSS.getComputedStyleForNode", {"nodeId": nid}).get("computedStyle") or ()
+            styles = {e.get("name"): str(e.get("value", "")).strip().lower() for e in entries if isinstance(e, Mapping)}
+            if (styles.get("display") == "none" or styles.get("visibility") in ("hidden", "collapse")
+                    or styles.get("opacity") == "0"):
+                return True
+            model = self._scope._send("DOM.getBoxModel", {"nodeId": nid}).get("model")
+        except CdpProtocolError:
+            return False
+        return isinstance(model, Mapping) and (model.get("width") == 0 or model.get("height") == 0)
+
 
 class ReadOnlyCdpFrame:
     """Playwright-compatible read-only frame handle (main frame, same-process frame, or OOPIF)."""

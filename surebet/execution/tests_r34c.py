@@ -19,13 +19,7 @@ from surebet.execution.adapters.base import AdapterPrepareStatus, PrepareLegResu
 from surebet.execution.adapters.driver import ActiveCdpClient
 from surebet.execution.adapters.monacobet import MonacoBetDryRunAdapter
 from surebet.execution.pilot_outcome import classify_attempt, summarize_outcomes
-from surebet.execution.pilot_session_keeper import (
-    MAX_INCONCLUSIVE_CHECKS,
-    MAX_PARKED_CHECKS,
-    MAX_SITE_DOWN_RETRIES,
-    SITE_DOWN_RETRY_SEC,
-    PilotSessionKeeper,
-)
+from surebet.execution.pilot_session_keeper import MAX_INCONCLUSIVE_CHECKS, MAX_PARKED_CHECKS, MAX_SITE_DOWN_RETRIES, PilotSessionKeeper
 from surebet.execution.pilot_store import PilotStore
 from surebet.inspector.pilot_routes import PilotApiError, _sanitize_payload
 
@@ -94,9 +88,6 @@ class SessionTests(unittest.TestCase):
             self.assertEqual(bridge.seen, 1)  # Not hammered on the next 30 s poll.
             self.now += 61
             keeper.run_cycle()
-            self.assertEqual(bridge.seen, 1)  # No cold re-probe before the pause ends.
-            self.now += SITE_DOWN_RETRY_SEC
-            keeper.run_cycle()
             self.assertEqual(self.store.get_session("Synottip").checked_at, self.now)
             self.assertEqual((bridge.relogins, self.alerts), (0, []))
             self.now = NOW
@@ -106,7 +97,7 @@ class SessionTests(unittest.TestCase):
         keeper = self.keeper(bridge)
         for _ in range(MAX_INCONCLUSIVE_CHECKS):
             keeper.run_cycle()
-            self.now += SITE_DOWN_RETRY_SEC
+            self.now += 130
         sess = self.store.get_session("Synottip")
         self.assertTrue(sess.manual_vnc_required)
         self.assertEqual(len(self.alerts), 1)
@@ -402,7 +393,7 @@ class OutcomeTests(unittest.TestCase):
         for reason, category, code in (
             ("selection_not_found", "technical", "selection_not_found"),
             ("Iný pokus alebo teardown práve beží v exec-brokeri.", "guard", "exec_broker_busy"),
-            ("betslip_has_existing_legs:1", "guard", "betslip_not_empty"),
+            ("betslip_has_existing_legs:1", "technical", "betslip_not_empty"),
             ("betslip_leg_selection_mismatch", "technical", "betslip_leg_selection_mismatch"),
             ("stake_input_unclickable:hit_target_blocked:Hit-target validation failed at center (429,403): occluded", "technical", "hit_target_blocked"),
             ("selection_unclickable:hit_target_blocked:Click target changed", "technical", "hit_target_blocked"),

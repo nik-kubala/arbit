@@ -974,8 +974,9 @@ class PilotSessionKeeper:
             checks = self._inconclusive.get(bookmaker, (0, 0.0))[0] + 1
             if checks < MAX_INCONCLUSIVE_CHECKS:
                 # Keep the last proven state and its age: execution still expires it after 900 s.
-                # A cold probe starts a fresh Chromium, so it never repeats inside the site-down pause.
-                self._inconclusive[bookmaker] = (checks, now + (60.0 * checks if warm else SITE_DOWN_RETRY_SEC))
+                # A cold probe starts a fresh Chromium; Tipsport answered a quick repeat with a WAF page.
+                pause = SITE_DOWN_RETRY_SEC if bookmaker == "TipsportSK" and not warm else 60.0 * checks
+                self._inconclusive[bookmaker] = (checks, now + pause)
                 self._store.record_keepalive_defer(
                     bookmaker, status="deferred_busy", reason=f"recheck_{checks}:{token}", now_ts=now
                 )
@@ -1020,6 +1021,9 @@ class PilotSessionKeeper:
                     cold_gate = cold.get("gate")
                     cold_gate_kind = (cold_gate.get("kind") if isinstance(cold_gate, Mapping) else cold_gate)
                     if (cold.get("ok", True) is True
+                            and cold.get("bookmaker") == bookmaker
+                            and cold.get("healthy", True) is True
+                            and cold.get("gate_kind") in (None, "", "none")
                             and str(cold.get("status") or "").strip().lower() == "logged_in"
                             and cold.get("logged_in") is True
                             and not cold.get("needs_attention")

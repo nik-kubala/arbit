@@ -1110,6 +1110,11 @@ class PilotStore:
                     elif req_dry is False:
                         new_dry = False
 
+                if (new_halted and new_halted_code == PilotAnomalyCode.DRIVER_CONNECTION_LOST_REPEATED.value
+                        and (req_mode == PilotMode.OFF.value or req_dry is False)):
+                    # The owner's OFF also closes the pool, which this one code would keep warm.
+                    new_halted_code = PilotAnomalyCode.OPERATOR_EMERGENCY_STOP.value
+
                 # STOP/OFF must always remain available.  Conversely, never
                 # acknowledge a halt or re-arm while its owner is still
                 # unwinding the attempt.  This check shares the writer lock
@@ -1250,7 +1255,10 @@ class PilotStore:
                     preserve_existing_if_more_severe
                     and cfg.halted
                     and cfg.halted_code
-                    and cfg.halted_code.strip().lower() != PilotAnomalyCode.OPERATOR_EMERGENCY_STOP.value
+                    and cfg.halted_code.strip().lower() not in (
+                        PilotAnomalyCode.OPERATOR_EMERGENCY_STOP.value,
+                        PilotAnomalyCode.DRIVER_CONNECTION_LOST_REPEATED.value,  # The mildest one: it keeps the pool.
+                    )
                 ):
                     # Preserve earlier more severe anomaly code/reason while ensuring live/dry are OFF.
                     self._conn.execute(

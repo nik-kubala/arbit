@@ -119,12 +119,12 @@ class FieldClickTests(unittest.TestCase):
         self.assertEqual(seen, ["reveal", "field", "field", "submit"])
         self.assertTrue(got["autofill_field_click_done"])
 
-    def test_field_covered_until_the_deadline_is_not_an_attempt(self):
+    def test_field_covered_until_the_deadline_stays_a_hard_stop(self):
         got, seen, waited = self.run_login(field=(("blocked_login_target", None),), forms=(EMPTY,))
         self.assertLess(waited, 6.0)
-        self.assertEqual(got["auto_relogin_reason"], "relogin_not_submitted:blocked_login_target")
+        self.assertEqual(got["auto_relogin_reason"], "autofill_empty")
         self.assertEqual(got["submit_clicks"], 0)
-        self.assertFalse(got["relogin_attempted"])
+        self.assertTrue(got["relogin_attempted"])
         self.assertNotIn("submit", seen)
 
     def test_field_click_dispatch_uncertain_fails_closed(self):
@@ -337,19 +337,19 @@ class KeeperColdProbeTests(unittest.TestCase):
                                   sleep_fn=lambda _s: None, **kw)
 
     def test_cold_inconclusive_waits_out_the_pause(self):
-        self.seed("Synottip")
+        self.seed("TipsportSK")
         bridge = _Bridge(unclear("probe_inconclusive"), IN)
         keeper = self.keeper(bridge)
-        out = keeper.run_cycle(bookmakers=("Synottip",))
-        self.assertEqual(out["Synottip"]["outcome"], "deferred_busy")
+        out = keeper.run_cycle(bookmakers=("TipsportSK",))
+        self.assertEqual(out["TipsportSK"]["outcome"], "deferred_busy")
         self.assertEqual(bridge.seen, 1)
         self.now += 61
-        keeper.run_cycle(bookmakers=("Synottip",))
+        keeper.run_cycle(bookmakers=("TipsportSK",))
         self.assertEqual(bridge.seen, 1, "no cold re-probe inside the site-down pause")
         self.now += SITE_DOWN_RETRY_SEC
-        keeper.run_cycle(bookmakers=("Synottip",))
+        keeper.run_cycle(bookmakers=("TipsportSK",))
         self.assertEqual(bridge.seen, 2)
-        self.assertTrue(self.store.get_session("Synottip").logged_in)
+        self.assertTrue(self.store.get_session("TipsportSK").logged_in)
 
     def test_warm_inconclusive_keeps_its_cadence(self):
         self.seed("MonacoBetSK")
@@ -425,8 +425,9 @@ class MonacoBetColdConfirmTests(KeeperColdProbeTests):
 
     def test_unclear_or_failed_cold_check_parks_as_today(self):
         for cold_reply in (unclear("probe_inconclusive"), GUEST,
-                           {"status": "logged_in", "logged_in": True, "needs_attention": True}):
-            with self.subTest(reply=cold_reply.get("status")):
+                           {"status": "logged_in", "logged_in": True, "needs_attention": True},
+                           {**IN, "bookmaker": "Tipos"}, {**IN, "healthy": False}, {**IN, "gate_kind": "cloudflare_waf"}):
+            with self.subTest(reply=cold_reply):
                 self.setUp()
                 self.seed("MonacoBetSK")
                 bridge = _Bridge(cold_reply)

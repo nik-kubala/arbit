@@ -71,11 +71,9 @@ class RestartTests(unittest.TestCase):
         sess = self.store.get_session("MonacoBetSK")
         self.assertEqual((sess.logged_in, sess.auto_relogin_attempted_at), (True, sess.last_keepalive_at))
         self.now += 700
-        for _ in range(8):  # A cold inconclusive result is re-probed only after the 300 s pause.
+        for _ in range(3):
             keeper.run_cycle(bookmakers=("MonacoBetSK",))
-            self.now += 310
-            if self.store.get_session("MonacoBetSK").manual_vnc_required:
-                break
+            self.now += 130
         self.assertTrue(self.store.get_session("MonacoBetSK").manual_vnc_required)
         for _ in range(5):  # The second login fails, so there must be no third one.
             self.now += 1300

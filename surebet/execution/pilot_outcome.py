@@ -37,7 +37,7 @@ _RULES: tuple[tuple[re.Pattern[str], str, str, str], ...] = tuple(
         (r"cleanup_incomplete|clear_betslip|betslip_clear|betslip_still_not_empty|broker_clear|adapter_clear",
          TECHNICAL, "clear_betslip_failed", "Tiket sa nepodarilo vyčistiť"),
         (r"betslip_has_existing_legs|betslip_has_remove_control|betslip_count_nonzero|betslip_not_empty",
-         GUARD, "betslip_not_empty", "Tiket nebol prázdny, ostal na ňom starší výber"),
+         TECHNICAL, "betslip_not_empty", "Tiket nebol prázdny, ostal na ňom starší výber"),
         (r"session_unhealthy:logged_out|session_logged_out|session_not_logged_in|not_logged_in",
          GUARD, "session_logged_out", "Účet bol odhlásený"),
         (r"session_unhealthy|unconfirmed session", GUARD, "session_unverified", "Prihlásenie sa nepodarilo overiť"),

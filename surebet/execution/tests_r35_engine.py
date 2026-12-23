@@ -35,6 +35,7 @@ from .pilot_contracts import (
     PilotSessionStatus,
     PilotUnavailableError,
     SessionHealthResult,
+    compute_desired_warm,
 )
 from .pilot_engine import PilotEngine, PilotGate
 from .pilot_exec_bridge import (
@@ -302,6 +303,36 @@ class TestLiveOverrideForbidden(unittest.TestCase):
                 journal.close()
 
 
+    def test_last_barrier_names_a_revoked_or_live_override(self) -> None:
+        for live, reason in ((True, "unverified_override_live_forbidden"), (False, "unverified_override_revoked")):
+            with self.subTest(live=live), _tmp_root() as tmp:
+                fa, na = MockPilotAdapter(PILOT_LEG1_BOOKMAKER), MockPilotAdapter(PILOT_LEG2_BOOKMAKER)
+                engine, store, journal, _a, _m, _l = _setup_live_engine(
+                    tmp, fortuna=fa, nike=na, allow_unverified=True, arm_live=live
+                )
+                if not live:
+                    engine.update_config({"mode": "dry_run", "active_hours_enabled": False}, now_ts=T0)
+                evaluate, prepare = PilotGate.evaluate, na.prepare_leg
+
+                def overridden(*a, **kw):  # The gate itself no longer lets such a LIVE decision through.
+                    return replace(evaluate(*a, **kw), unverified_pilot_override=True)
+
+                def revoke(*a, **kw):
+                    if not live:
+                        store.update_config({"allow_unverified_pilot": False}, now_ts=T0)
+                    return prepare(*a, **kw)
+
+                try:
+                    with patch.object(PilotGate, "evaluate", overridden), patch.object(na, "prepare_leg", revoke):
+                        res = engine.execute_opportunity(_make_opp(), now_ts=T0)
+                    self.assertEqual(res.status, PilotAttemptStatus.ABORTED)
+                    self.assertIn(reason, res.reason)
+                    self.assertEqual(fa.submit_calls + na.submit_calls, [])
+                finally:
+                    store.close()
+                    journal.close()
+
+
 class TestDriverConnectionLost(unittest.TestCase):
     """DRY-RUN-only transient driver loss: ABORTED + cooldown, 3-strike dedicated HALT."""
 
@@ -328,6 +359,41 @@ class TestDriverConnectionLost(unittest.TestCase):
             finally:
                 store.close()
                 journal.close()
+
+    def test_cooldown_starts_at_the_loss_not_at_the_attempt_start(self) -> None:
+        with _tmp_root() as tmp:
+            clock = [T0]
+            fa, na = MockPilotAdapter(PILOT_LEG1_BOOKMAKER), MockPilotAdapter(PILOT_LEG2_BOOKMAKER)
+            engine, store, journal = _dry_engine(tmp, clock, fa, na)
+
+            def slow(*_a, **_k):
+                clock[0] = T0 + 40.0
+                raise _lost()
+
+            try:
+                with patch.object(fa, "prepare_leg", slow):
+                    engine.execute_opportunity(_make_opp(now_ts=T0), now_ts=T0)
+                self.assertAlmostEqual(store.driver_connection_lost_cooldown_remaining(now_ts=T0 + 40.0), 60.0)
+            finally:
+                store.close()
+                journal.close()
+
+    def test_owner_stop_or_off_replaces_the_code_that_keeps_the_pool(self) -> None:
+        for act in (lambda e: e.emergency_stop("STOP", now_ts=T0 + 1),
+                    lambda e: e.update_config({"mode": "off"}, now_ts=T0 + 1)):
+            with _tmp_root() as tmp:
+                engine, store, journal = _dry_engine(
+                    tmp, [T0], MockPilotAdapter(PILOT_LEG1_BOOKMAKER), MockPilotAdapter(PILOT_LEG2_BOOKMAKER))
+                try:
+                    store.latch_halt(code=DEDICATED_HALT_CODE, reason="r", now_ts=T0)
+                    self.assertTrue(compute_desired_warm(store.build_status(now_ts=T0, env=HARD_DRY_ENV))[0])
+                    act(engine)
+                    status = store.build_status(now_ts=T0 + 1, env=HARD_DRY_ENV)
+                    self.assertEqual(store.get_config().halted_code, "operator_emergency_stop")
+                    self.assertEqual(compute_desired_warm(status), (False, "pilot_halted"))
+                finally:
+                    store.close()
+                    journal.close()
 
     def test_third_loss_within_window_latches_dedicated_halt_durably(self) -> None:
         with _tmp_root() as tmp:
@@ -1050,6 +1116,35 @@ class TestBrokerHaltGate(unittest.TestCase):
                 time.sleep(0.01)
             self.assertEqual(len(fake.warm_sync_calls), 1)
             self.assertIs(fake.warm_sync_calls[0]["halted"], True)
+
+    def test_sync_wanted_before_a_halt_arrives_as_a_close(self):
+        import threading
+
+        with _tmp_root() as tmp:
+            engine, store = self._engine(tmp)
+            sent = []
+            engine._exec_client = SimpleNamespace(warm_sync=lambda desired, **kw: sent.append((desired, kw["halted"])))
+            store.latch_halt(code="uncertain", reason="x", now_ts=T0)
+            engine._trigger_warm_sync_async(True, "mode_dry_run", halted=False)
+            for thread in threading.enumerate():
+                if thread.name == "pilot-warm-sync":
+                    thread.join(2.0)
+            self.assertEqual(sent, [(False, True)])
+
+    def test_unreadable_state_closes_and_locks_the_broker(self):
+        import threading
+
+        for broken in ("get_config", "build_status"):
+            with self.subTest(broken=broken), _tmp_root() as tmp:
+                engine, store = self._engine(tmp)
+                sent = []
+                engine._exec_client = SimpleNamespace(warm_sync=lambda desired, **kw: sent.append((desired, kw["halted"])))
+                with patch.object(store, broken, side_effect=RuntimeError("disk I/O error")):
+                    engine._trigger_warm_sync_async(True, "mode_dry_run", halted=False)
+                    for thread in threading.enumerate():
+                        if thread.name == "pilot-warm-sync":
+                            thread.join(2.0)
+                self.assertEqual(sent, [(False, True)])
 
 
 if __name__ == "__main__":

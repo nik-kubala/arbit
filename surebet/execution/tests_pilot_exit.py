@@ -1104,6 +1104,33 @@ class TestPrepareConnectionLost(unittest.TestCase):
         self.assertEqual(self.pool.warm_status()["browsers"][BOOK]["state"], "error")
         self.assertEqual(len(lines), 1, lines)
 
+    def test_proved_gate_survives_a_later_timeout(self):
+        from types import SimpleNamespace
+
+        for code, reason in (("ACCESS_DENIED_WAF", "gate"), ("CHALLENGE_2FA_CAPTCHA", "gate"), ("LOGGED_OUT", "gate"),
+                             ("PROXY_ERROR", "navigation_failed:net::ERR_PROXY_CONNECTION_FAILED"),
+                             ("PROXY_ERROR", "navigation_failed:cdp_transport_broken")):
+            with self.subTest(code=code, reason=reason):
+                self.setUp()
+
+                def gated(*_a, **_k):
+                    self.client.is_broken = True
+                    return SimpleNamespace(
+                        ready=False, status="SESSION_UNHEALTHY", bookmaker=BOOK, observed_odds=None, expected_odds=None,
+                        max_stake_cents=None, storno_available=None, metadata={}, observed_at=0.0,
+                        stake_eur=5, stake_cents=500, selection_open=None, prepare_token=None,
+                        storno_deadline_at=None, anomaly_code=code, reason=reason, session_health=None)
+
+                self.adapter.prepare_leg.side_effect = gated
+                result, _lines = self._lines(self._prepare)
+                if reason.endswith("cdp_transport_broken"):  # The dead socket itself, not a proxy refusal.
+                    self.assertEqual((result["ok"], result["error"]), (False, "driver_connection_lost"))
+                else:
+                    self.assertTrue(result["ok"], result)
+                    self.assertEqual(str(result["result"]["anomaly_code"]).upper(), code)
+                self.assertNotIn(BOOK, self.handler._submit_ready)
+                self.assertEqual(self.pool.warm_status()["browsers"][BOOK]["state"], "error")
+
     def test_broken_client_cannot_prove_empty_or_clear_a_slot(self):
         self.client.is_broken = True
         self.adapter._confirmed_empty.return_value = (True, "ok")

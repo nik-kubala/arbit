@@ -1067,6 +1067,12 @@ def _read_process_tree_rss_mib(root_pid: int | None) -> float | None:
     return round(total_kb / 1024.0, 1) if found else None
 
 
+# Every HALT anomaly except UNHANDLED_EXCEPTION, which a lost connection itself can produce.
+_VERDICTS_OVER_LOST_CONNECTION = frozenset({
+    "UNCERTAIN", "LOGGED_OUT", "CHALLENGE_2FA_CAPTCHA", "ACCESS_DENIED_WAF", "PROXY_ERROR",
+})
+
+
 def _broken_cdp_client(adapter: Any, driver: Any = None) -> Any | None:
     for obj in (driver, getattr(adapter, "_driver", None), getattr(adapter, "driver", None), adapter):
         client = getattr(obj, "_client", None)
@@ -3712,6 +3718,17 @@ class ExecBrokerHandler:
         entered = False
         own = None
         prep = None
+
+        def _lost(method: str, elapsed_ms: int) -> dict[str, Any]:
+            reply = self._prepare_connection_lost(bookmaker, method, elapsed_ms, own=own, prep=prep)
+            anomaly = str(getattr(getattr(prep, "anomaly_code", None), "value", getattr(prep, "anomaly_code", "")))
+            # Navigation over a dead socket is reported as PROXY_ERROR; that is the lost connection itself.
+            if (anomaly.upper() in _VERDICTS_OVER_LOST_CONNECTION
+                    and getattr(prep, "reason", None) != "navigation_failed:cdp_transport_broken"):
+                # The adapter had already proved a gate or a logout; the later timeout must not hide it.
+                return self._publish_prepare(bookmaker, session, prep, browser_mode, browser_ready_ms)
+            return reply
+
         try:
             adapter, drv, browser_mode, browser_ready_ms = self._acquire_bookmaker(bookmaker)
             with self._state_lock:
@@ -3753,12 +3770,9 @@ class ExecBrokerHandler:
                 client = _broken_cdp_client(ad, driver)
                 if client is None:
                     return None
-                return self._prepare_connection_lost(
-                    bookmaker,
+                return _lost(
                     str(getattr(client, "_broken_method", "") or "CDP"),
                     int(getattr(client, "_broken_elapsed_ms", 0) or 0),
-                    own=own,
-                    prep=prep,
                 )
 
             prep = _prepare(adapter)
@@ -3778,9 +3792,7 @@ class ExecBrokerHandler:
                     self._clear_leg_after_dry_run(bookmaker, adapter, prep)
             return self._publish_prepare(bookmaker, session, prep, browser_mode, browser_ready_ms)
         except (CdpCommandTimeoutError, CdpConnectionLostError) as exc:
-            return self._prepare_connection_lost(
-                bookmaker, exc.cdp_method, exc.elapsed_ms, own=own, prep=prep,
-            )
+            return _lost(exc.cdp_method, exc.elapsed_ms)
         except RuntimeError as exc:
             msg = str(exc)
             if not entered and msg.startswith(("cpu_psi_guard:", "mem_guard:")):

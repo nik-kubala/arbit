@@ -80,6 +80,9 @@ class _Locator:
     def is_visible(self) -> bool:
         return bool(self._nodes) and self._nodes[0].is_visible()
 
+    def is_proven_hidden(self) -> bool:
+        return bool(self._nodes) and getattr(self._nodes[0], "readable", True) and not self._nodes[0].is_visible()
+
     def inner_text(self) -> str:
         return self._nodes[0].inner_text() if self._nodes else ""
 
@@ -833,6 +836,46 @@ class TestWafMarkerDiagnostics(unittest.TestCase):
         self.assertFalse(rep["gate"]["blocked"])
         self.assertEqual(rep["gate"]["markers"], [{"marker": self.WAF_SEL, "visible": False}])
         self.assertEqual(rep["gate"]["rule"], "waf:selector:0:hidden")
+
+    def test_hidden_marker_outranks_the_site_error_page(self) -> None:
+        page = _Page(TIPSPORT_URL, {self.WAF_SEL: [_Node(visible=False)]}, title="Tipsport.sk | Chyba")
+        rep = _report(page, "TipsportSK", TIPSPORT_URL)
+        self.assertEqual((rep["logged_in"], rep["gate"]["kind"]), (False, "cloudflare_waf"))
+
+    def test_login_proof_never_outweighs_an_unreadable_or_late_visible_marker(self) -> None:
+        unreadable = _Node(visible=False)
+        unreadable.readable = False
+        for nodes in ([unreadable], [_Node(visible=False)] * 9 + [_Node()]):
+            with self.subTest(nodes=len(nodes)):
+                page = _Page(TIPOS_URL, {LOGOUT_SEL: [_Node(text="Odhlásiť sa", href="/logout")], self.WAF_SEL: nodes})
+                rep = _report(page, "Tipos", TIPOS_URL)
+                self.assertEqual((rep["logged_in"], rep["gate"]["kind"]), (False, "cloudflare_waf"))
+
+    def test_real_locator_proves_hidden_only_on_readable_evidence(self) -> None:
+        from surebet.execution.readers.cdp import CdpProtocolError, ReadOnlyCdpLocator
+
+        def style(**kw):
+            return {"computedStyle": [{"name": k, "value": v} for k, v in kw.items()]}
+
+        for css, box, hidden in (
+            (style(display="none"), CdpProtocolError("no box"), True),
+            (style(display="block"), {"model": {"width": 0, "height": 0}}, True),
+            (style(display="block"), {"model": {"width": 9, "height": 9}}, False),
+            (style(display="block"), CdpProtocolError("no box"), False),
+            (CdpProtocolError("gone"), {"model": {"width": 0, "height": 0}}, False),
+            (style(display="block"), {}, False),
+        ):
+            with self.subTest(css=css, box=box):
+                def send(method, _params, css=css, box=box):
+                    reply = css if method.startswith("CSS.") else box
+                    if isinstance(reply, Exception):
+                        raise reply
+                    return reply
+
+                loc = ReadOnlyCdpLocator.__new__(ReadOnlyCdpLocator)
+                loc._scope = type("Scope", (), {"_send": staticmethod(send)})()
+                loc._resolve_single_node_id = lambda: 1
+                self.assertIs(loc.is_proven_hidden(), hidden)
 
     def test_unknown_marker_visibility_stays_a_hard_stop(self) -> None:
         class _BoomNode(_Node):

@@ -915,6 +915,20 @@ def _any_visible(page: Any, selector: str, *, max_nodes: int = 8) -> bool:
     return False
 
 
+def _marker_visibility(scope: Any, selector: str) -> bool | None:
+    """False only when every matched node is proven hidden; None when any of them could not be read."""
+    try:
+        loc = scope.locator(selector)
+        nodes = [loc.nth(i) for i in range(loc.count())]
+        if any(node.is_visible() for node in nodes):
+            return True
+        if nodes and all(node.is_proven_hidden() is True for node in nodes):
+            return False
+    except Exception:
+        pass
+    return None
+
+
 def _fold_control_label(text: str) -> str:
     decomposed = unicodedata.normalize("NFKD", text or "")
     folded = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
@@ -1277,16 +1291,14 @@ def _inspect_live_page_session(page: Any, bookmaker: str, nav_meta: dict[str, An
             # Positive login proof in the same read lifts the invisible marker; record it only.
             gate["markers"] = markers
             gate["rule"] = f"waf:selector:{WAF_SELECTORS.index(markers[0]['marker'])}:hidden"
-        elif not gate.get("blocked"):
-            # No positive login proof: the invisible marker stays a hard stop.
+        else:
+            # No positive login proof: the marker stays a hard stop and outranks any softer verdict.
             reason, sel, vis = deferred_waf[0]
             return _make_report(
                 logged_in=False, status="needs_attention", reason="access_gate_blocked",
                 gate_blocked=True, gate_kind="cloudflare_waf", gate_reason=reason,
                 gate_marker=sel, gate_marker_visible=vis, gate_markers=markers,
             )
-        else:
-            gate["markers"] = markers
     return report
 
 
@@ -1322,10 +1334,7 @@ def _inspect_session_dom(page: Any, bookmaker: str, final_url: str, redirect_cha
 
     for sel in WAF_SELECTORS:
         if page.locator(sel).count() > 0:
-            try:
-                marker_visible: bool | None = _any_visible(page, sel)
-            except Exception:
-                marker_visible = None  # Unknown visibility stays a hard stop.
+            marker_visible = _marker_visibility(page, sel)  # Unknown visibility stays a hard stop.
             if marker_visible is not False:
                 return _make_report(
                     logged_in=False,
@@ -1440,10 +1449,7 @@ def _inspect_session_dom(page: Any, bookmaker: str, final_url: str, redirect_cha
                     raise RuntimeError("Session frame detached")
                 for sel in WAF_SELECTORS:
                     if frame.locator(sel).count() > 0:
-                        try:
-                            marker_visible = _any_visible(frame, sel)
-                        except Exception:
-                            marker_visible = None  # Unknown visibility stays a hard stop.
+                        marker_visible = _marker_visibility(frame, sel)
                         if marker_visible is not False:
                             return _make_report(
                                 logged_in=False,

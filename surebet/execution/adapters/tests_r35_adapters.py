@@ -270,6 +270,7 @@ class TestMonacoScript403Rule(unittest.TestCase):
             _oopif_target_url=doc_url,
             _oopif_target_id="frame",
             bound_frame=frame if bound else None,
+            binding=not bound,
             header_proof=(lambda: proof) if proof is not None else None,
             frame_diagnostics=[],
             frame_loss=None,
@@ -311,6 +312,19 @@ class TestMonacoScript403Rule(unittest.TestCase):
         self.assertIsNone(portal.frame_loss)
         self.assertEqual(portal.frame_diagnostics,
                          [{"type": "Script", "status": 403, "same_origin": True, "bound": False}])
+
+    def test_script_403_outside_a_provable_search_or_on_a_broken_read_invalidates(self):
+        frame, portal = self._frame([self._denial("Script", 403)], bound=False)
+        portal.binding = False
+        self.assertFalse(frame.current())
+        frame, portal = self._frame([self._denial("Script", 403)])
+
+        def broken(*_a, **_k):
+            raise BrowserDriverError("CDP closed")
+
+        frame._send = broken
+        self.assertFalse(frame.current())
+        self.assertFalse(frame.current())  # The consumed event must not be forgotten.
 
     def test_script_403_in_the_portal_page_still_invalidates(self):
         for bound in (False, True):
