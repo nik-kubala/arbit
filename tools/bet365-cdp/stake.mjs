@@ -551,7 +551,8 @@ export class StakeCollector {
   evalTour(key, now, overlap) {
     const t = this.tours.get(key);
     if (!t) return {goal: HORIZON_GOALS.unmatched_bg, weight: 1, minStart: null, background: true, yieldW: 1};
-    if (t.evalCache && now - t.evalCache.at < GOAL_CACHE_SEC) return t.evalCache;
+    if (t.evalCache && now - t.evalCache.at < GOAL_CACHE_SEC
+        && (t.evalCache.minStart === null || t.evalCache.minStart > now)) return t.evalCache;
     let best = Infinity, weight = 1, minStart = null, background = true;
     // Odhad výťažnosti z posledných vlastných pozorovaní: použiteľné natívne trhy na stránku turnaja.
     // Bez akéhokoľvek pozorovania neutrálne 1.0; staré pozorovania (> 3× TTL) sa nerátajú, takže turnaj,
@@ -614,6 +615,7 @@ export class StakeCollector {
     const overlap = overlapSnapshot(this.d.plan(), 'stake');
     let best = null, bestScore = 0, bestCritical = null, bestCriticalScore = 0, oldestBg = null, oldestBgAge = -1, missed = 0;
     let spare = null, spareYield = 0;
+    let nextDue = null, slack = Infinity;
     for (const [key, t] of this.tours) {
       if (this.busy.has('pass:' + key)) continue;
       const ev = this.evalTour(key, now, overlap);
@@ -626,9 +628,25 @@ export class StakeCollector {
       if (this.passCooledDown(t, now)) continue;
       const due = !last || effAge >= Math.min(ev.goal, this.candidateTtlSec);
       if (!due) {
+        if (!spareWorker || !t.pageYield || ev.minStart === null) continue;
+        // Opačný smer deduplikácie fast vrstvy: detail už môže čakať v poole.
+        let covered = false;
+        for (const job of this.busy) {
+          if (job.startsWith('detail:') && this.fxIndex.get(job.slice(7))?.key === key) {
+            covered = true;
+            break;
+          }
+        }
+        if (covered) continue;
+        // Len posledná úplná, užitočná jednostránková ponuka a skutočne voľný worker.
+        // Najbližší termín má prednosť pred bonusom, nikdy nie pred splatnou prácou.
+        const left = ev.goal - age;
+        if (this.freshnessMode === 'unified_300s' && left <= Math.min(5, ev.goal / 10) && left < slack) {
+          nextDue = key; slack = left;
+        }
         // Voľný worker: hustá, naposledy úplná stránka môže obnoviť viac cien než čakanie na horizont.
         // 16 trhov → 180 s; štvornásobná výťažnosť polovičný interval, nikdy skôr než za 30 s.
-        if (spareWorker && t.pageYield > spareYield
+        if (t.pageYield > spareYield
             && age >= Math.max(FAST_LAYER_SEC, HORIZON_GOALS.gt_24h * Math.sqrt(16 / t.pageYield))) {
           spare = key; spareYield = t.pageYield;
         }
@@ -700,7 +718,10 @@ export class StakeCollector {
         if ((t.pagesDone || 0) === 1 && size >= 2 && batchReady && !this.passCooledDown(t, now)) preferPass = true;
       }
     }
-    if (!best && !oldestBg && !fast) return spare ? {kind: 'pass', key: spare, lane: 'spare'} : null;
+    if (!best && !oldestBg && !fast) {
+      const key = nextDue ?? spare;
+      return key ? {kind: 'pass', key, lane: 'spare'} : null;
+    }
     let job;
     if (needBg) job = {kind: 'pass', key: oldestBg, lane: 'background'};
     else if (preferPass) job = {kind: 'pass', key: fast.key, lane: 'refresh'};
