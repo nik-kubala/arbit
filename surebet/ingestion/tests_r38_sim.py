@@ -18,8 +18,9 @@ Fortuna = fixture so start > 0; Stake = competition (ops.json overdue_unit = "to
 (Fortuna cycle ~91 s vs age p50 43 s; Stake ~41 s vs p50 21 s). Kapacita: spacing 1/R medzi startmi,
 R = min(current_rps, hard_max_rps), workers W = max(1, ceil(observed_rps * servis)) – všetko z meraných
 ops.json hodnôt, nie ladené na výsledok. Žiadny float token bucket (žiadny zero-delay loop).
-matched: load.json nemá match status – prepínač --matched true|false; demand0 sa vypisuje pre obe
-hodnoty ako bounds (matched=False dáva unmatched_bg 240 s, t.j. až ~8× nižší near-term demand).
+--matched true|false sa týka iba Fortuny: bez match statusu v load.json uvádzame oba extrémy
+(matched=False dáva unmatched_bg 240 s). Stake evalTour používa pri známom štarte horizont
+aj bez prekrytia. Nepoznáme pageYield ani overlap multiplikátor, simulujeme len základný cieľ.
 
 Triedy (relevant): riadok load.json môže mať 4. prvok klass (napr. "relevant"); bez neho sa použije
 predpoklad relevant pre všetky detaily; skutočný klasifikátor legacy schedulera je
@@ -108,7 +109,8 @@ class Sim:
     """Jeden deterministický beh (kniha × politika × matched)."""
 
     def __init__(self, book, rows, R, service, W, candidate, hours, matched):
-        self.book, self.candidate, self.matched = book, candidate, matched
+        self.book, self.candidate = book, candidate
+        self.matched = matched if book == "FortunaSK" else None
         self.R, self.service, self.W = R, service, W
         self.T = hours * 3600.0
         self.fixtures, self.units, self.started, self.fixture_unit = _build_units(book, rows)
@@ -130,7 +132,7 @@ class Sim:
             for i in u.members:
                 self.confirmed[i] = u.last_collect
         self.demand0 = self._demand(self.matched)
-        self.demand0_alt = self._demand(not self.matched)
+        self.demand0_alt = self._demand(not self.matched) if self.matched is not None else None
         for i, (s, _c, _k) in enumerate(self.fixtures):
             self._push(s, "start", i)
         t = 0.0
@@ -157,7 +159,8 @@ class Sim:
             starts = [self.fixtures[i][0] for i in u.members if self.active[i]]
             if not starts:
                 return None
-            return min(POLICY.refresh_target_for(s, now, matched=True) for s in starts)
+            horizon = min(starts) - now
+            return 30 if horizon <= 3600 else 60 if horizon <= 21600 else 120 if horizon <= 86400 else 180
         return POLICY.refresh_target_for(u.start, now, matched=m)
 
     def _demand(self, matched):
@@ -349,7 +352,7 @@ def benchmark(load_path=None, ops_path=None, hours=DEFAULT_HOURS, matched=True, 
         out(f"snapshot: ops.json epoch age={age:.0f}s"
             + ("  POZOR – snapshot starší ako 1 h, load nemusí zodpovedať produkcii" if age > 3600 else ""))
     out(f"model: freshness mode={POLICY.mode} candidate_ttl={TTL}s "
-        f"targets={dict(POLICY.refresh_targets_sec)} matched={matched}")
+        f"targets={dict(POLICY.refresh_targets_sec)} FortunaSK.matched={matched}")
     units_meta = ops.get("units") or {}
     if units_meta:
         out("deployed (ops.json units): " + ", ".join(
@@ -381,10 +384,12 @@ def benchmark(load_path=None, ops_path=None, hours=DEFAULT_HOURS, matched=True, 
             m2 = Sim(book, rows, R, service, W, candidate, hours, matched).run()
             assert m1 == m2, f"determinizmus: {book}/{kind}/matched={matched} sa líši medzi behmi"
             assert 0 <= m1["peak_overdue_incl_inflight"] <= m1["units"] and m1["collects"] > 0
-            out(f"  {kind:9s} matched={m1['matched']} peak_overdue_incl_inflight={m1['peak_overdue_incl_inflight']} "
+            scenario = "horizon_only" if m1["matched"] is None else f"matched={m1['matched']}"
+            alt = "" if m1["demand0_alt_rps"] is None else f" (alt_matched={m1['demand0_alt_rps']:.4g}rps)"
+            out(f"  {kind:9s} {scenario} peak_overdue_incl_inflight={m1['peak_overdue_incl_inflight']} "
                 f"age_p50={m1['age_p50']:.1f}s age_p95={m1['age_p95']:.1f}s "
                 f"expired={m1['expired_samples']}/{m1['age_samples']} rps={m1['rps']:.4g} "
-                f"demand0={m1['demand0_rps']:.4g}rps (alt_matched={m1['demand0_alt_rps']:.4g}rps) "
+                f"demand0={m1['demand0_rps']:.4g}rps{alt} "
                 f"collects={m1['collects']}")
             if m1["demand0_rps"] > eff:
                 out(f"  {kind:9s} POZOR: demand0 {m1['demand0_rps']:.4g} > eff {eff:.4g} rps – "
