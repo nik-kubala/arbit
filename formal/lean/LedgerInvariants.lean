@@ -1066,10 +1066,11 @@ inductive TicketSettlement where
   | stornoConfirmed
   deriving Repr, DecidableEq
 
-/-- Recovery mode tracked alongside `halted`; cancel recovery names its exact Leg 1 ticket. -/
+/-- Recovery mode tracked alongside `halted`; cancel and crash recovery name their Leg 1 ticket. -/
 inductive RecoveryStatus where
   | running
   | leg1CancelRecovery (leg1Tid : Nat)
+  | crashRecovery (leg1Tid : Nat)
   | halted
   deriving Repr, DecidableEq
 
@@ -1077,6 +1078,12 @@ inductive RecoveryStatus where
 def isLeg1CancelRecovery (r : RecoveryStatus) : Bool :=
   match r with
   | .leg1CancelRecovery _ => true
+  | _ => false
+
+/-- Whether recovery retains a crashed active-attempt generation. -/
+def isCrashRecovery (r : RecoveryStatus) : Bool :=
+  match r with
+  | .crashRecovery _ => true
   | _ => false
 
 /-- One durable ticket / submit-intent row in the abstract `pilot_ledger` model. -/
@@ -1137,16 +1144,19 @@ structure PilotLedgerState where
   globalCap : Nat
   tickets : List PilotLedgerTicket
   claimedKeys : List (Nat × SubmitPhase)
+  /-- Exact Leg 1 ticket owning the normal claimLeg1-to-Leg 2 dispatch window. -/
+  activeLeg1Tid : Option Nat
   recovery : RecoveryStatus
   halted : Bool
   realizedPnl : Int
 
-/-- Initial clean pilot ledger state with zero tickets, zero claims, and running mode. -/
+/-- Initial clean pilot ledger state with no tickets, claims, active attempt, and running mode. -/
 def PilotLedgerState.init (bookCap : PilotBook → Nat) (globalCap : Nat) : PilotLedgerState where
   bookCap := bookCap
   globalCap := globalCap
   tickets := []
   claimedKeys := []
+  activeLeg1Tid := none
   recovery := .running
   halted := false
   realizedPnl := 0
@@ -1244,6 +1254,7 @@ def pilotLedgerStep (s : PilotLedgerState) (op : PilotLedgerOp) : PilotLedgerSta
   match op with
   | .claimLeg1 tid oppHash b1 b2 s1 s2 =>
       if s.halted = false ∧ s.recovery = .running ∧
+         s.activeLeg1Tid = none ∧
          noUnresolvedSubmit s.tickets = true ∧
          keyClaimed s.claimedKeys oppHash .leg1 = false ∧
          hasTid s.tickets tid = false ∧
@@ -1264,7 +1275,8 @@ def pilotLedgerStep (s : PilotLedgerState) (op : PilotLedgerOp) : PilotLedgerSta
             submitOutcome := .pending
             settlement := .openTicket
           } :: s.tickets
-          claimedKeys := s.claimedKeys ++ [(oppHash, .leg1)] }
+          claimedKeys := s.claimedKeys ++ [(oppHash, .leg1)]
+          activeLeg1Tid := some tid }
       else
         s
   | .resolveLeg1Accepted tid acc =>
@@ -1291,7 +1303,8 @@ def pilotLedgerStep (s : PilotLedgerState) (op : PilotLedgerOp) : PilotLedgerSta
                   settlement := .openTicket
                   acceptedCents := acc })
               recovery := if cancelWindowOpen then .leg1CancelRecovery tid else .halted
-              halted := if cancelWindowOpen then s.halted else true }
+              halted := if cancelWindowOpen then s.halted else true
+              activeLeg1Tid := none }
           else
             s
       | none => s
@@ -1301,7 +1314,8 @@ def pilotLedgerStep (s : PilotLedgerState) (op : PilotLedgerOp) : PilotLedgerSta
           if t.phase = .leg1 ∧ t.submitOutcome = .pending then
             { s with
               tickets := updateTicket s.tickets tid (fun row =>
-                { row with submitOutcome := .rejected, acceptedCents := 0 }) }
+                { row with submitOutcome := .rejected, acceptedCents := 0 })
+              activeLeg1Tid := none }
           else
             s
       | none => s
@@ -1315,7 +1329,8 @@ def pilotLedgerStep (s : PilotLedgerState) (op : PilotLedgerOp) : PilotLedgerSta
                   submitOutcome := .ambiguousSubmit
                   observedCents := Nat.max row.observedCents obs })
               recovery := .halted
-              halted := true }
+              halted := true
+              activeLeg1Tid := none }
           else
             s
       | none => s
@@ -1323,6 +1338,7 @@ def pilotLedgerStep (s : PilotLedgerState) (op : PilotLedgerOp) : PilotLedgerSta
       match findTicket s.tickets leg1Tid with
       | some t1 =>
           if s.halted = false ∧ s.recovery = .running ∧
+             s.activeLeg1Tid = some leg1Tid ∧
              noUnresolvedSubmit s.tickets = true ∧
              keyClaimed s.claimedKeys oppHash .leg2 = false ∧
              hasTid s.tickets tid = false ∧
@@ -1358,7 +1374,8 @@ def pilotLedgerStep (s : PilotLedgerState) (op : PilotLedgerOp) : PilotLedgerSta
                 { row with
                   submitOutcome := .accepted
                   settlement := .openTicket
-                  acceptedCents := acc }) }
+                  acceptedCents := acc })
+              activeLeg1Tid := none }
           else
             s
       | none => s
@@ -1372,13 +1389,15 @@ def pilotLedgerStep (s : PilotLedgerState) (op : PilotLedgerOp) : PilotLedgerSta
                   tickets := updateTicket s.tickets tid (fun row =>
                     { row with submitOutcome := .rejected, acceptedCents := 0 })
                   recovery := if cancelWindowOpen then .leg1CancelRecovery leg1Tid else .halted
-                  halted := if cancelWindowOpen then s.halted else true }
+                  halted := if cancelWindowOpen then s.halted else true
+                  activeLeg1Tid := none }
             | none =>
                 { s with
                   tickets := updateTicket s.tickets tid (fun row =>
                     { row with submitOutcome := .rejected, acceptedCents := 0 })
                   recovery := .halted
-                  halted := true }
+                  halted := true
+                  activeLeg1Tid := none }
           else
             s
       | none => s
@@ -1393,7 +1412,8 @@ def pilotLedgerStep (s : PilotLedgerState) (op : PilotLedgerOp) : PilotLedgerSta
                   settlement := .openTicket
                   acceptedCents := acc })
               recovery := .halted
-              halted := true }
+              halted := true
+              activeLeg1Tid := none }
           else
             s
       | none => s
@@ -1407,7 +1427,8 @@ def pilotLedgerStep (s : PilotLedgerState) (op : PilotLedgerOp) : PilotLedgerSta
                   submitOutcome := .ambiguousSubmit
                   observedCents := Nat.max row.observedCents obs })
               recovery := .halted
-              halted := true }
+              halted := true
+              activeLeg1Tid := none }
           else
             s
       | none => s
@@ -1508,16 +1529,29 @@ def pilotLedgerStep (s : PilotLedgerState) (op : PilotLedgerOp) : PilotLedgerSta
             s
       | none => s
   | .processCrashRestart =>
-      let needsHalt := hasUnresolvedOrPending s.tickets = true ∨ isLeg1CancelRecovery s.recovery = true
+      let hasUnresolved := hasUnresolvedOrPending s.tickets = true
+      let inCancelRecovery := isLeg1CancelRecovery s.recovery = true
+      let inCrashRecovery := isCrashRecovery s.recovery = true
+      let hasActive := s.activeLeg1Tid ≠ none
+      let needsHalt := hasUnresolved ∨ inCancelRecovery ∨ inCrashRecovery ∨ hasActive
       { s with
         tickets := mapTickets crashTicket s.tickets
-        recovery := if needsHalt then .halted else s.recovery
-        halted := if needsHalt then true else s.halted }
+        recovery :=
+          if hasUnresolved then .halted
+          else if inCrashRecovery then s.recovery
+          else if inCancelRecovery then s.recovery
+          else
+            match s.activeLeg1Tid with
+            | some activeTid => .crashRecovery activeTid
+            | none => s.recovery
+        halted := if needsHalt then true else s.halted
+        activeLeg1Tid := none }
   | .acknowledgeHalt =>
       { s with
         halted := false
         recovery :=
-          if noUnresolvedSubmit s.tickets = true ∧ isLeg1CancelRecovery s.recovery = false then
+          if noUnresolvedSubmit s.tickets = true ∧ isLeg1CancelRecovery s.recovery = false ∧
+            (isCrashRecovery s.recovery = false ∨ globalWorstCaseExposure s.tickets = 0) then
             .running
           else
             s.recovery }
@@ -2275,7 +2309,7 @@ theorem pilotLedger_caps_preserved_step (s : PilotLedgerState) (op : PilotLedger
     dsimp only [pilotLedgerStep]
     split
     · rename_i hg
-      let ⟨_, _, _, _, _, _, _, _, _, hcap1, _, hglob⟩ := hg
+      let ⟨_, _, _, _, _, _, _, _, _, _, hcap1, _, hglob⟩ := hg
       constructor
       · intro b
         simp only [bookWorstCaseExposure, ticketWorstCaseExposure, Nat.max_zero]
@@ -2340,7 +2374,7 @@ theorem pilotLedger_caps_preserved_step (s : PilotLedgerState) (op : PilotLedger
       simp only [hfind]
       split
       · rename_i hg
-        let ⟨_, _, _, _, _, _, _, _, _, _, _, _, hcap2, hglob⟩ := hg
+        let ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, hcap2, hglob⟩ := hg
         constructor
         · intro b
           simp only [bookWorstCaseExposure, ticketWorstCaseExposure, Nat.max_zero]
@@ -2736,9 +2770,10 @@ theorem pilotLedger_ambiguous_survives_restart_and_blocks_all_claims
 theorem pilotLedger_crash_restart_idempotent (s : PilotLedgerState) :
     pilotLedgerStep (pilotLedgerStep s .processCrashRestart) .processCrashRestart =
       pilotLedgerStep s .processCrashRestart := by
-  cases hrec : s.recovery <;>
+  cases hactive : s.activeLeg1Tid <;>
+    cases hrec : s.recovery <;>
     by_cases h : hasUnresolvedOrPending s.tickets = true <;>
-    simp [pilotLedgerStep, hrec, isLeg1CancelRecovery, h,
+    simp [pilotLedgerStep, hactive, hrec, isLeg1CancelRecovery, isCrashRecovery, h,
       mapTickets_crashTicket_idempotent, hasUnresolvedOrPending_map_crash]
 
 /-- **12. Crash/Restart Converts Every `.pending` Ticket to `.ambiguousSubmit`**:
@@ -2814,7 +2849,8 @@ theorem pilotLedger_leg1_partial_accept_recovers_or_halts (s : PilotLedgerState)
         tickets := updateTicket s.tickets tid (fun row =>
           { row with submitOutcome := .partialAccept, settlement := .openTicket, acceptedCents := acc })
         recovery := if cancelWindowOpen then .leg1CancelRecovery tid else .halted
-        halted := if cancelWindowOpen then s.halted else true } := by
+        halted := if cancelWindowOpen then s.halted else true
+        activeLeg1Tid := none } := by
     simp [pilotLedgerStep, hfind, hphase, hpend, hpos, hlt]
   have hfind' : findTicket (pilotLedgerStep s (.resolveLeg1PartialAccept tid acc cancelWindowOpen)).tickets tid =
       some { t with submitOutcome := .partialAccept, settlement := .openTicket, acceptedCents := acc } := by
@@ -2856,7 +2892,8 @@ theorem pilotLedger_leg2_reject_recovers_or_halts (s : PilotLedgerState)
             tickets := updateTicket s.tickets tid (fun row =>
               { row with submitOutcome := .rejected, acceptedCents := 0 })
             recovery := .halted
-            halted := true } := by
+            halted := true
+            activeLeg1Tid := none } := by
         simp [pilotLedgerStep, hfind, hphase, hpend, hparent]
       have hfind' : findTicket (pilotLedgerStep s (.resolveLeg2Rejected tid cancelWindowOpen)).tickets tid =
           some { t with submitOutcome := .rejected, acceptedCents := 0 } := by
@@ -2880,7 +2917,8 @@ theorem pilotLedger_leg2_reject_recovers_or_halts (s : PilotLedgerState)
             tickets := updateTicket s.tickets tid (fun row =>
               { row with submitOutcome := .rejected, acceptedCents := 0 })
             recovery := if cancelWindowOpen then .leg1CancelRecovery leg1Tid else .halted
-            halted := if cancelWindowOpen then s.halted else true } := by
+            halted := if cancelWindowOpen then s.halted else true
+            activeLeg1Tid := none } := by
         simp [pilotLedgerStep, hfind, hphase, hpend, hparent]
       have hfind' : findTicket (pilotLedgerStep s (.resolveLeg2Rejected tid cancelWindowOpen)).tickets tid =
           some { t with submitOutcome := .rejected, acceptedCents := 0 } := by
@@ -2921,7 +2959,8 @@ theorem pilotLedger_leg2_partial_accept_direct_halt (s : PilotLedgerState)
         tickets := updateTicket s.tickets tid (fun row =>
           { row with submitOutcome := .partialAccept, settlement := .openTicket, acceptedCents := acc })
         recovery := .halted
-        halted := true } := by
+        halted := true
+        activeLeg1Tid := none } := by
     simp [pilotLedgerStep, hfind, hphase, hpend, hpos, hlt]
   have hfind' : findTicket (pilotLedgerStep s (.resolveLeg2PartialAccept tid acc)).tickets tid =
       some { t with submitOutcome := .partialAccept, settlement := .openTicket, acceptedCents := acc } := by
@@ -3093,9 +3132,108 @@ theorem pilotLedger_cancel_recovery_bounded_exit (s : PilotLedgerState)
           | true => simp only [if_true] at hrun; split at hrun <;> simp [hrec] at hrun
         · simp [hrec] at hrun
     | processCrashRestart =>
-      simp [pilotLedgerStep, hrec, isLeg1CancelRecovery] at hrun
+      cases ha : s.activeLeg1Tid <;>
+        by_cases hunres : hasUnresolvedOrPending s.tickets = true <;>
+        simp [pilotLedgerStep, hrec, isLeg1CancelRecovery, isCrashRecovery, ha, hunres] at hrun
     | acknowledgeHalt =>
-      simp [pilotLedgerStep, hrec, isLeg1CancelRecovery] at hrun
+      simp [pilotLedgerStep, hrec, isLeg1CancelRecovery, isCrashRecovery] at hrun
+
+/-- An active Leg 1 attempt excludes every parallel Leg 1 claim. -/
+theorem pilotLedger_claimLeg1_blocked_of_active (s : PilotLedgerState) (activeTid : Nat)
+    (hactive : s.activeLeg1Tid = some activeTid)
+    (tid oppHash : Nat) (b1 b2 : PilotBook) (s1 s2 : Nat) :
+    pilotLedgerStep s (.claimLeg1 tid oppHash b1 b2 s1 s2) = s := by
+  unfold pilotLedgerStep
+  simp [hactive]
+
+private theorem claimLeg1_blocked_of_halted (s : PilotLedgerState) (hhalt : s.halted = true)
+    (tid oppHash : Nat) (b1 b2 : PilotBook) (s1 s2 : Nat) :
+    pilotLedgerStep s (.claimLeg1 tid oppHash b1 b2 s1 s2) = s := by
+  unfold pilotLedgerStep
+  simp [hhalt]
+
+private theorem claimLeg2_blocked_of_halted (s : PilotLedgerState) (hhalt : s.halted = true)
+    (tid oppHash leg1Tid : Nat) (b2 : PilotBook) (s2 : Nat) :
+    pilotLedgerStep s (.claimLeg2 tid oppHash leg1Tid b2 s2) = s := by
+  dsimp only [pilotLedgerStep]
+  cases hf : findTicket s.tickets leg1Tid with
+  | none => simp
+  | some t1 => simp [hhalt]
+
+
+/-- Crash during any active attempt HALTs, invalidates the active ID, and blocks both claims. -/
+theorem pilotLedger_crash_active_attempt_blocks_claims (s : PilotLedgerState) (activeTid : Nat)
+    (hactive : s.activeLeg1Tid = some activeTid) :
+    let s' := pilotLedgerStep s .processCrashRestart
+    s'.halted = true ∧
+    s'.recovery ≠ .running ∧
+    s'.activeLeg1Tid = none ∧
+    (∀ tid oppHash b1 b2 s1 s2,
+      pilotLedgerStep s' (.claimLeg1 tid oppHash b1 b2 s1 s2) = s') ∧
+    (∀ tid oppHash leg1Tid b2 s2,
+      pilotLedgerStep s' (.claimLeg2 tid oppHash leg1Tid b2 s2) = s') := by
+  dsimp only
+  have hhalt : (pilotLedgerStep s .processCrashRestart).halted = true := by
+    simp [pilotLedgerStep, hactive]
+  have hrec : (pilotLedgerStep s .processCrashRestart).recovery ≠ .running := by
+    cases hr : s.recovery <;>
+      by_cases hu : hasUnresolvedOrPending s.tickets = true <;>
+      simp [pilotLedgerStep, hactive, hr, isLeg1CancelRecovery, isCrashRecovery, hu]
+  have hactive' : (pilotLedgerStep s .processCrashRestart).activeLeg1Tid = none := by
+    simp [pilotLedgerStep]
+  refine ⟨hhalt, hrec, hactive', ?_, ?_⟩
+  · intro tid oppHash b1 b2 s1 s2
+    exact claimLeg1_blocked_of_halted _ hhalt tid oppHash b1 b2 s1 s2
+  · intro tid oppHash leg1Tid b2 s2
+    exact claimLeg2_blocked_of_halted _ hhalt tid oppHash leg1Tid b2 s2
+
+/-- Crash generation with exposure survives HALT ack and blocks both new claims. -/
+theorem pilotLedger_crash_ack_blocks_claims_with_exposure
+    (s : PilotLedgerState) (crashTid : Nat)
+    (hrec : s.recovery = .crashRecovery crashTid)
+    (hexp : globalWorstCaseExposure s.tickets ≠ 0) :
+    let s' := pilotLedgerStep s .acknowledgeHalt
+    s'.recovery = s.recovery ∧
+    (∀ tid oppHash b1 b2 s1 s2,
+      pilotLedgerStep s' (.claimLeg1 tid oppHash b1 b2 s1 s2) = s') ∧
+    (∀ tid oppHash leg1Tid b2 s2,
+      pilotLedgerStep s' (.claimLeg2 tid oppHash leg1Tid b2 s2) = s') := by
+  have hrec' : (pilotLedgerStep s .acknowledgeHalt).recovery = s.recovery := by
+    simp [pilotLedgerStep, hrec, isLeg1CancelRecovery, isCrashRecovery, hexp]
+  dsimp only
+  refine ⟨hrec', ?_, ?_⟩
+  · intro tid oppHash b1 b2 s1 s2
+    exact claimLeg1_blocked_of_recovery_ne _ (by simp [hrec', hrec]) tid oppHash b1 b2 s1 s2
+  · intro tid oppHash leg1Tid b2 s2
+    exact claimLeg2_blocked_of_recovery_ne _ (by simp [hrec', hrec]) tid oppHash leg1Tid b2 s2
+
+/-- Crash generation permits manual ack only after unresolved submits and exposure are cleared. -/
+theorem pilotLedger_acknowledge_crash_recovery_zero_exposure
+    (s : PilotLedgerState) (crashTid : Nat)
+    (hrec : s.recovery = .crashRecovery crashTid)
+    (hno : noUnresolvedSubmit s.tickets = true)
+    (hexp : globalWorstCaseExposure s.tickets = 0) :
+    let s' := pilotLedgerStep s .acknowledgeHalt
+    s'.recovery = .running ∧ s'.halted = false := by
+  dsimp only
+  simp [pilotLedgerStep, hrec, isLeg1CancelRecovery, isCrashRecovery, hno, hexp]
+
+
+/-- P2 fail-closed proof: terminal settlement makes recovery completion a strict no-op.
+    Safety is preserved; exiting the still-bound recovery is a separate liveness problem. -/
+theorem pilotLedger_complete_recovery_after_terminal_settlement_noop
+    (s : PilotLedgerState) (leg1Tid : Nat) (t : PilotLedgerTicket)
+    (hrec : s.recovery = .leg1CancelRecovery leg1Tid)
+    (hfind : findTicket s.tickets leg1Tid = some t)
+    (hsettled : t.settlement = .void ∨ t.settlement = .lost)
+    (dualProofValid : Bool) :
+    pilotLedgerStep s (.completeLeg1CancelRecovery leg1Tid dualProofValid) = s := by
+  dsimp only [pilotLedgerStep]
+  rw [hfind]
+  cases hsettled with
+  | inl h => simp [hrec, h]
+  | inr h => simp [hrec, h]
+
 
 /-- Regression: a reduced Leg 1 fill is not a full acceptance. -/
 theorem pilotLedger_leg1_underfill_is_not_full_accept_regression :
@@ -3135,6 +3273,7 @@ theorem pilotLedger_accepted_underfill_blocks_leg2_regression :
       globalCap := 20000
       tickets := [t]
       claimedKeys := [(100, .leg1)]
+      activeLeg1Tid := some 1
       recovery := .running
       halted := false
       realizedPnl := 0 }
@@ -3171,9 +3310,12 @@ theorem pilotLedger_recovery_wrong_leg1_is_noop_regression :
     let s1 := runPilotLedgerOps s0 [
       .claimLeg1 1 100 .fortuna .nike 3000 2000,
       .resolveLeg1Accepted 1 3000,
-      .claimLeg1 2 200 .fortuna .nike 3000 2000,
-      .resolveLeg1PartialAccept 2 1000 true]
+      .claimLeg2 2 100 1 .nike 2000,
+      .resolveLeg2Accepted 2 2000,
+      .claimLeg1 3 200 .fortuna .nike 3000 2000,
+      .resolveLeg1PartialAccept 3 1000 true]
     let s2 := pilotLedgerStep s1 (.completeLeg1CancelRecovery 1 true)
+    s1.recovery = .leg1CancelRecovery 3 ∧
     s2.recovery = s1.recovery ∧ s2.tickets = s1.tickets := by
   decide
 
@@ -3186,8 +3328,115 @@ theorem pilotLedger_crash_ack_preserves_cancel_recovery_regression :
       .resolveLeg1PartialAccept 1 1000 true]
     let s2 := runPilotLedgerOps s1 [.processCrashRestart, .acknowledgeHalt]
     s2.recovery = .leg1CancelRecovery 1 ∧
-    s2.halted = true ∧
     (pilotLedgerStep s2 (.claimLeg1 2 200 .fortuna .nike 3000 2000)).tickets = s2.tickets := by
+  decide
+
+/-- Regression: a full Leg 1 fill still owns the active attempt and blocks parallel Leg 1 B. -/
+theorem pilotLedger_accepted_leg1_blocks_parallel_claim_regression :
+    let cap : PilotBook → Nat := fun _ => 10000
+    let s0 := PilotLedgerState.init cap 20000
+    let s1 := runPilotLedgerOps s0 [
+      .claimLeg1 1 100 .fortuna .nike 3000 2000,
+      .resolveLeg1Accepted 1 3000]
+    let s2 := pilotLedgerStep s1 (.claimLeg1 2 200 .fortuna .nike 3000 2000)
+    s2.tickets = s1.tickets := by
+  decide
+
+/-- Regression: crash during the accepted Leg 1 to Leg 2 window HALTs and blocks both claims. -/
+theorem pilotLedger_crash_blocks_active_leg1_window_regression :
+    let cap : PilotBook → Nat := fun _ => 10000
+    let s0 := PilotLedgerState.init cap 20000
+    let s1 := runPilotLedgerOps s0 [
+      .claimLeg1 1 100 .fortuna .nike 3000 2000,
+      .resolveLeg1Accepted 1 3000]
+    let s2 := pilotLedgerStep s1 .processCrashRestart
+    s2.halted = true ∧
+    s2.recovery = .crashRecovery 1 ∧
+    (pilotLedgerStep s2 (.claimLeg2 2 100 1 .nike 2000)).tickets = s2.tickets ∧
+    (pilotLedgerStep s2 (.claimLeg1 2 200 .fortuna .nike 3000 2000)).tickets = s2.tickets := by
+  decide
+
+/-- Regression: crash after a closed hedged pair causes neither false HALT nor a claim lock. -/
+theorem pilotLedger_closed_pair_crash_no_false_halt_regression :
+    let cap : PilotBook → Nat := fun _ => 10000
+    let s0 := PilotLedgerState.init cap 20000
+    let s1 := runPilotLedgerOps s0 [
+      .claimLeg1 1 100 .fortuna .nike 3000 2000,
+      .resolveLeg1Accepted 1 3000,
+      .claimLeg2 2 100 1 .nike 2000,
+      .resolveLeg2Accepted 2 2000]
+    let s2 := pilotLedgerStep s1 .processCrashRestart
+    s2.halted = false ∧
+    s2.recovery = .running ∧
+    (pilotLedgerStep s2 (.claimLeg1 3 300 .fortuna .nike 3000 2000)).tickets ≠ s2.tickets := by
+  decide
+
+/-- P2 safety regression: settlement before recovery completion stays fail-closed with zero exposure.
+    The remaining bound recovery is a liveness limitation, not permission to rewrite settlement. -/
+theorem pilotLedger_reconciled_recovery_completion_fail_closed_regression :
+    let cap : PilotBook → Nat := fun _ => 10000
+    let s0 := PilotLedgerState.init cap 20000
+    let s1 := runPilotLedgerOps s0 [
+      .claimLeg1 1 100 .fortuna .nike 3000 2000,
+      .resolveLeg1PartialAccept 1 1000 true,
+      .reconcileTicket 1 .void 1000 true,
+      .completeLeg1CancelRecovery 1 true]
+    s1.recovery = .leg1CancelRecovery 1 ∧
+    globalWorstCaseExposure s1.tickets = 0 ∧
+    (findTicket s1.tickets 1).map (fun t => t.settlement) = some .void ∧
+    (pilotLedgerStep s1 (.claimLeg1 2 200 .fortuna .nike 3000 2000)).tickets = s1.tickets := by
+  decide
+
+/-- Blocker regression: crash then HALT ack cannot release a parallel Leg 1 B. -/
+theorem pilotLedger_crash_ack_blocks_parallel_leg1_regression :
+    let cap : PilotBook → Nat := fun _ => 10000
+    let s0 := PilotLedgerState.init cap 20000
+    let s1 := runPilotLedgerOps s0 [
+      .claimLeg1 1 100 .fortuna .nike 3000 2000,
+      .resolveLeg1Accepted 1 3000]
+    let s2 := runPilotLedgerOps s1 [.processCrashRestart, .acknowledgeHalt]
+    s2.recovery ≠ .running ∧
+    (pilotLedgerStep s2 (.claimLeg1 2 200 .fortuna .nike 3000 2000)).tickets = s2.tickets := by
+  decide
+
+/-- Blocker regression: crash then HALT ack cannot release the crashed attempt's Leg 2 A. -/
+theorem pilotLedger_crash_ack_blocks_leg2_active_attempt_regression :
+    let cap : PilotBook → Nat := fun _ => 10000
+    let s0 := PilotLedgerState.init cap 20000
+    let s1 := runPilotLedgerOps s0 [
+      .claimLeg1 1 100 .fortuna .nike 3000 2000,
+      .resolveLeg1Accepted 1 3000]
+    let s2 := runPilotLedgerOps s1 [.processCrashRestart, .acknowledgeHalt]
+    s2.recovery ≠ .running ∧
+    (pilotLedgerStep s2 (.claimLeg2 2 100 1 .nike 2000)).tickets = s2.tickets := by
+  decide
+
+/-- Liveness control: terminal settlement and zero exposure permit manual crash-generation ack. -/
+theorem pilotLedger_crash_settled_ack_recovers_generation_regression :
+    let cap : PilotBook → Nat := fun _ => 10000
+    let s0 := PilotLedgerState.init cap 20000
+    let s1 := runPilotLedgerOps s0 [
+      .claimLeg1 1 100 .fortuna .nike 3000 2000,
+      .resolveLeg1Accepted 1 3000,
+      .processCrashRestart,
+      .reconcileTicket 1 .lost 0 false,
+      .acknowledgeHalt]
+    s1.recovery = .running ∧
+    s1.halted = false ∧
+    (pilotLedgerStep s1 (.claimLeg1 2 200 .fortuna .nike 3000 2000)).tickets ≠ s1.tickets := by
+  decide
+
+/-- Blocker regression: ambiguous crash reconciliation must not erase crash generation before ack. -/
+theorem pilotLedger_crash_reconcile_ack_blocks_parallel_leg1_regression :
+    let cap : PilotBook → Nat := fun _ => 10000
+    let s0 := PilotLedgerState.init cap 20000
+    let s1 := runPilotLedgerOps s0 [
+      .claimLeg1 1 100 .fortuna .nike 3000 2000,
+      .processCrashRestart,
+      .reconcileAmbiguous 1 true 3000,
+      .acknowledgeHalt]
+    s1.recovery ≠ .running ∧
+    (pilotLedgerStep s1 (.claimLeg1 2 200 .fortuna .nike 3000 2000)).tickets = s1.tickets := by
   decide
 
 end Surebet.LedgerInvariants
@@ -3271,3 +3520,16 @@ end Surebet.LedgerInvariants
 #print axioms Surebet.LedgerInvariants.pilotLedger_accepted_underfill_blocks_leg2_regression
 #print axioms Surebet.LedgerInvariants.pilotLedger_ambiguous_underfill_is_not_full_accept_regression
 #print axioms Surebet.LedgerInvariants.pilotLedger_crash_ack_preserves_cancel_recovery_regression
+#print axioms Surebet.LedgerInvariants.pilotLedger_accepted_leg1_blocks_parallel_claim_regression
+#print axioms Surebet.LedgerInvariants.pilotLedger_crash_blocks_active_leg1_window_regression
+#print axioms Surebet.LedgerInvariants.pilotLedger_closed_pair_crash_no_false_halt_regression
+#print axioms Surebet.LedgerInvariants.pilotLedger_reconciled_recovery_completion_fail_closed_regression
+#print axioms Surebet.LedgerInvariants.pilotLedger_claimLeg1_blocked_of_active
+#print axioms Surebet.LedgerInvariants.pilotLedger_crash_active_attempt_blocks_claims
+#print axioms Surebet.LedgerInvariants.pilotLedger_complete_recovery_after_terminal_settlement_noop
+#print axioms Surebet.LedgerInvariants.pilotLedger_crash_ack_blocks_parallel_leg1_regression
+#print axioms Surebet.LedgerInvariants.pilotLedger_crash_ack_blocks_leg2_active_attempt_regression
+#print axioms Surebet.LedgerInvariants.pilotLedger_crash_settled_ack_recovers_generation_regression
+#print axioms Surebet.LedgerInvariants.pilotLedger_crash_ack_blocks_claims_with_exposure
+#print axioms Surebet.LedgerInvariants.pilotLedger_acknowledge_crash_recovery_zero_exposure
+#print axioms Surebet.LedgerInvariants.pilotLedger_crash_reconcile_ack_blocks_parallel_leg1_regression

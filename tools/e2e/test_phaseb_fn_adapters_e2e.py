@@ -649,11 +649,12 @@ class PhaseBFNAdaptersE2ETest(unittest.TestCase):
                 self.assertEqual(self.cluster.server(book).submit_hits, 0)
                 self.assertEqual(self._dom_submit_clicks(page), 0)
                 page.evaluate("document.addEventListener('click', e => window.lastTarget = e.target.localName, true)")
-                self.assertTrue(adapter.clear_betslip())
-                self.assertEqual(page.evaluate("window.lastTarget"), "use" if book == "FortunaSK" else "button")
-                self.assertEqual(leg.count(), 0)
-                self.assertEqual(page.locator("#betslip-count-badge").inner_text(), "0")
-                self.assertTrue(page.locator("#betslip-empty-box").is_visible())
+                # A changed pick is no longer ours, even if the original DOM node survives.
+                self.assertFalse(adapter.clear_betslip())
+                self.assertIsNone(page.evaluate("window.lastTarget"))
+                self.assertEqual(leg.count(), 1)
+                self.assertEqual(page.locator("#betslip-count-badge").inner_text(), "1")
+                self.assertFalse(page.locator("#betslip-empty-box").is_visible())
                 self._assert_no_page_errors_or_dom_markers(page)
 
     def _prepare_ten(self, book, page):

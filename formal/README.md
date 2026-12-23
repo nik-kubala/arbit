@@ -10,9 +10,9 @@ Machine-verified Lean 4 (`leanprover/lean4:v4.14.0`, pure `Init` only) formal pr
 | `formal/lean/lakefile.toml` | Lake package manifest (`SurebetFormal`, 6 roots: `ArbPartition`, `WholeEuroAlloc`, `LedgerInvariants`, `SubsetIdentity`, `ExecutionStateMachine`, `ArbPartitionR19`). |
 | `formal/lean/ArbPartition.lean` | Domain 1 Lean 4 proofs — exact rational arbitrage iff, market outcome partitions, settlement monotonicity (**45** public + **26** private theorems). |
 | `formal/lean/WholeEuroAlloc.lean` | Domains 2 & 3 Lean 4 proofs — tick-step/whole-euro cent-floor allocation, grid dominance, exact Leg 2 bounds, storno impossibility & minimax optimality (**25** public + **27** private theorems). |
-| `formal/lean/LedgerInvariants.lean` | Domain 4 — BetTracker conservation, reversal, idempotency, limits, unknown-state safety, match exposure symmetry, plus Section 6 `pilot_ledger` exposure caps, crash-safe idempotency, `AMBIGUOUS_SUBMIT`, exact full versus partial fills, settlement matrix and bounded cancel recovery for the exact parent ticket / HALT (**76** public + **35** private theorems). |
+| `formal/lean/LedgerInvariants.lean` | Domain 4 — BetTracker conservation, reversal, idempotency, limits, unknown-state safety, match exposure symmetry, plus Section 6 `pilot_ledger` exposure caps, crash recovery between legs, `AMBIGUOUS_SUBMIT`, exact full versus partial fills, settlement matrix and bounded cancel recovery for the exact parent ticket / HALT. |
 | `formal/lean/SubsetIdentity.lean` | Domain 5 Lean 4 proofs — R18 subset-verified group identity (`fxv1`): triplet integrity, kickoff expiry, tombstone-preserving revocation, Z/2Z orientation algebra, offline drop / ID-rotation subset preservation, non-absorption, non-forgery, and fail-closed dual-group HOLD (**44** public + **15** private = **59** theorems, **44** `#print axioms`). |
-| `formal/lean/ExecutionStateMachine.lean` | Domain 6 — Phase B 16-state execution machine plus Section 8 (`SYNOTtip` leg-2-only, 6-SK capabilities and re-checking Leg 1 protection without extending its deadline), Section 9 (strict `LIVE` / `PHASE_B_LIVE_EXECUTION` isolation from `allow_unverified_pilot`), and Section 10 (ownership-verified clearing; durable marks only from another DRY attempt in DRY mode) (**97** public + **10** private theorems). |
+| `formal/lean/ExecutionStateMachine.lean` | Domain 6 — Phase B 16-state execution machine plus Section 8 (`SYNOTtip` leg-2-only, 6-SK capabilities and re-checking Leg 1 protection without extending its deadline), Section 9 (strict `LIVE` / `PHASE_B_LIVE_EXECUTION` isolation from `allow_unverified_pilot`), and Section 10 (ownership-verified clearing; durable marks only from another DRY attempt in DRY mode). |
 | `formal/lean/ArbPartitionR19.lean` | Domain 7 Lean 4 proofs — R19 market-family partition completeness (`n`-way reciprocal portfolios, same-scope combos, Odd/Even, countable non-goal/team/period Totals & AH, esports BO3/BO5 `maps`/`map_k`, basketball `pts_ah`/`1h_pts_ah`/`q1_pts_ah`, soccer `dc` vs `ah` equivalence & `dc 12` impossibility) + 15 exact-rational false-arb counterexamples (**66** public + **33** private = **99** theorems, **66** `#print axioms`). |
 | `formal/verify/run_all.py` | Unified runner executing all 6 adversarial Python/Node verifiers (including integrated R34b–R35 suites from `verify_pilot_r35.py`). |
 | `formal/verify/verify_pilot_r35.py` | Standalone & integrated differential verifier against `surebet/execution/` and `phaseb-exec-broker`. `--strict-upstream` also fails on tracked findings; `--spec-only` tests the Python model without the runtime. Neither substitutes for checking the Lean proofs. |
@@ -25,14 +25,14 @@ Machine-verified Lean 4 (`leanprover/lean4:v4.14.0`, pure `Init` only) formal pr
 | `formal/verify/check_lean_static.py` | Fast (~0.2s) offline Lean 4 static integrity auditor + optional `--lake` machine-check gate (supports multiline `#print axioms` output). |
 | `surebet/formal_tests.py` | `unittest` & CLI CI gate integrating both static Lean verification and unweakened `formal/verify/run_all.py`. |
 
-All six `.lean` files use **Lean 4 core (`Init` only)**. `check_lean_static.py --lake` checks for forbidden constructs, builds the modules and verifies `#print axioms` output for all **353** public theorems (+ **146** private = **499** total). Only the standard core axioms (`propext`, `Classical.choice`, `Quot.sound`) are allowed.
+All six `.lean` files use **Lean 4 core (`Init` only)**. `check_lean_static.py --lake` reports the current theorem counts, checks for forbidden constructs, builds the modules and verifies `#print axioms` output for all public theorems. Only the standard core axioms (`propext`, `Classical.choice`, `Quot.sound`) are allowed.
 
 ## 1-Command Local Lean 4 Verification
 
 When Lean 4 (`elan` + `leanprover/lean4:v4.14.0`) is installed locally:
 
 ```bash
-# Direct Lake machine-check of all 295 public (+103 private) theorems + #print axioms output
+# Direct Lake machine-check of all theorems + #print axioms output
 (cd formal/lean && lake build)
 ```
 

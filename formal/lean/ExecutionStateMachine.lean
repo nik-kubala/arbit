@@ -2589,21 +2589,63 @@ def legCancelProtectionValid (c : SkLegCandidate) (nowTs : Nat) : Bool :=
     | none => false
     | some eff => decide (nowTs < eff)
 
-/-- Cancel protection evaluated at a later submission time, with the storno window
-    anchored at Leg 1 acceptance rather than recomputed from `nowTs`
-    (`storno.py:460-466`, `pilot_engine.py:5083-5089`). -/
-def legCancelProtectionValidFrom (c : SkLegCandidate) (acceptedAt nowTs : Nat) : Bool :=
+/-- Resolve the Leg 1 storno deadline after acceptance, mirroring
+    `_resolve_leg1_storno_deadline` (`pilot_engine.py:1727-1764`).
+    Fixed-window books use the earlier of the ticket deadline and
+    `acceptedAt + cancelWindowSec`; conditional books use their ticket
+    deadline or an activated 30-second window. Event start caps the result. -/
+def resolveLeg1StornoDeadline (c : SkLegCandidate) (acceptedAt : Nat)
+    (stornoActivated : Option Bool) : Option Nat :=
   let cap := skLiveCapability c.bookmaker
-  if !cap.onlineCancelSupported || c.isLive || !c.stornoVerified || !c.stornoActivated then
+  if !cap.onlineCancelSupported then
+    none
+  else
+    let base? : Option Nat :=
+      match cap.cancelWindowSec with
+      | some w =>
+          let fixed := acceptedAt + w
+          some (match c.ticketDeadlineTs with
+                | some ticket => min ticket fixed
+                | none => fixed)
+      | none =>
+          match c.ticketDeadlineTs with
+          | some ticket => some ticket
+          | none =>
+              if cap.cancelConditional && (stornoActivated == some true) &&
+                  acceptedAt < c.eventStartTs then
+                some (acceptedAt + 30)
+              else
+                none
+    match base? with
+    | none => none
+    | some base => some (if c.eventStartTs < base then c.eventStartTs else base)
+
+/-- Apply the optional submit-response deadline before resolving Leg 1
+    (`pilot_engine.py:4375-4379`, `pilot_engine.py:4532-4539`). -/
+def resolveLeg1SubmitDeadline (c : SkLegCandidate) (acceptedAt : Nat)
+    (submitDeadlineTs : Option Nat) (stornoActivated : Option Bool) : Option Nat :=
+  let deadline :=
+    match c.ticketDeadlineTs, submitDeadlineTs with
+    | some current, some updated => some (min current updated)
+    | some current, none => some current
+    | none, updated => updated
+  resolveLeg1StornoDeadline { c with ticketDeadlineTs := deadline } acceptedAt stornoActivated
+
+/-- Cancel protection at Leg 2 submission using the final acceptance timestamp
+    and the deadline resolved from bookmaker acceptance. Only effective `some true`
+    activation authorizes Leg 2; missing activation fails closed. -/
+def legCancelProtectionValidResolved (c : SkLegCandidate) (finalAcceptedAt nowTs resolvedDeadline : Nat)
+    (stornoActivated : Option Bool) : Bool :=
+  let cap := skLiveCapability c.bookmaker
+  if !cap.onlineCancelSupported || c.isLive || !c.stornoVerified || !c.stornoActivated ||
+      !(stornoActivated == some true) then
     false
-  else if nowTs < acceptedAt then
+  else if nowTs < finalAcceptedAt then
     false
   else if !(nowTs < c.eventStartTs) then
     false
   else
-    match effectiveCancelDeadline c acceptedAt with
-    | none => false
-    | some eff => decide (nowTs < eff)
+    decide (nowTs < resolvedDeadline)
 
 /-- Protected-first predicate for SK leg candidates. -/
 def skLegVerifiedOnline (c : SkLegCandidate) : Bool :=
@@ -2676,7 +2718,10 @@ structure LiveTwoLegState where
   nowTs : Nat
   stornoAvailable : Bool
   leg1SubmitBook : Option SkBookmaker
-  leg1AcceptedAtTs : Option Nat
+  leg1ResolverAcceptedAtTs : Option Nat
+  leg1SubmittedAtTs : Option Nat
+  leg1StornoActivated : Option Bool
+  leg1ResolvedDeadlineTs : Option Nat
   deriving Repr, DecidableEq
 
 /-- Initial state before planning a LIVE two-leg pair. -/
@@ -2687,7 +2732,10 @@ def LiveTwoLegState.init (nowTs : Nat) : LiveTwoLegState :=
     nowTs := nowTs
     stornoAvailable := false
     leg1SubmitBook := none
-    leg1AcceptedAtTs := none }
+    leg1ResolverAcceptedAtTs := none
+    leg1SubmittedAtTs := none
+    leg1StornoActivated := none
+    leg1ResolvedDeadlineTs := none }
 
 /-- Operations in the reachable LIVE two-leg trace model. -/
 inductive LiveTwoLegOp where
@@ -2695,19 +2743,27 @@ inductive LiveTwoLegOp where
   | prepareComplete (stornoAvailable : Bool) (ticketDeadlineTs : Option Nat)
   | advanceClock (newTs : Nat)
   | beginLiveLeg1
-  | confirmLeg1
+  | confirmLeg1 (acceptedAt : Nat) (submitDeadlineTs : Option Nat) (submitStornoActivated : Option Bool)
   | beginLiveLeg2
   | confirmLeg2
   | abortOrHalt
   deriving Repr, DecidableEq
 
-/-- Leg 1 protection for the Leg 2 barrier. A missing acceptance anchor is
-    fail-closed; otherwise the window starts at acceptance, not at the Leg 2 clock. -/
+/-- Final Leg 1 acceptance used by the final barrier: the later of bookmaker
+    acceptance and local submit time (`pilot_engine.py:4532`). -/
+def leg1FinalAcceptedAt (s : LiveTwoLegState) : Option Nat :=
+  match s.leg1ResolverAcceptedAtTs, s.leg1SubmittedAtTs with
+  | some acceptedAt, some submittedAt => some (max acceptedAt submittedAt)
+  | _, _ => none
+
+/-- Leg 1 protection for the Leg 2 barrier. Missing acceptance, submit time,
+    resolved deadline, or effective activation is fail-closed. -/
 def leg1ProtectedForLeg2 (s : LiveTwoLegState) : Bool :=
-  match s.leg1, s.leg1AcceptedAtTs with
-  | some l1, some acceptedAt =>
-      s.stornoAvailable && legCancelProtectionValidFrom l1 acceptedAt s.nowTs
-  | _, _ => false
+  match s.leg1, leg1FinalAcceptedAt s, s.leg1ResolvedDeadlineTs, s.leg1StornoActivated with
+  | some l1, some finalAcceptedAt, some resolvedDeadline, activation =>
+      s.stornoAvailable &&
+        legCancelProtectionValidResolved l1 finalAcceptedAt s.nowTs resolvedDeadline activation
+  | _, _, _, _ => false
 
 /-- Single-step transition mirroring `plan_live_legs` + `prepareComplete` +
     the Leg 1/Leg 2 pre-submit protection re-checks (`pilot_engine.py:3747, 5083`). -/
@@ -2724,7 +2780,10 @@ def liveTwoLegStep (s : LiveTwoLegState) (op : LiveTwoLegOp) : LiveTwoLegState :
                 leg2 := some l2
                 stornoAvailable := false
                 leg1SubmitBook := none
-                leg1AcceptedAtTs := none }
+                leg1ResolverAcceptedAtTs := none
+                leg1SubmittedAtTs := none
+                leg1StornoActivated := none
+                leg1ResolvedDeadlineTs := none }
           | none => s
       | _ => s
   | .prepareComplete stornoAvail td =>
@@ -2738,7 +2797,8 @@ def liveTwoLegStep (s : LiveTwoLegState) (op : LiveTwoLegOp) : LiveTwoLegState :
           { s with
             phase := .prepared
             leg1 := some { l1 with ticketDeadlineTs := deadline }
-            stornoAvailable := stornoAvail }
+            stornoAvailable := stornoAvail
+            leg1StornoActivated := some stornoAvail }
       | _, _ => s
   | .advanceClock newTs =>
       if s.nowTs ≤ newTs then { s with nowTs := newTs } else s
@@ -2748,14 +2808,30 @@ def liveTwoLegStep (s : LiveTwoLegState) (op : LiveTwoLegOp) : LiveTwoLegState :
           let cap := skLiveCapability l1.bookmaker
           if cap.onlineCancelSupported && cap.liveAdapterUnlocked &&
               s.stornoAvailable && legCancelProtectionValid l1 s.nowTs then
-            { s with phase := .leg1Submitting, leg1SubmitBook := some l1.bookmaker }
+            { s with
+              phase := .leg1Submitting
+              leg1SubmitBook := some l1.bookmaker
+              leg1SubmittedAtTs := some s.nowTs }
           else
             { s with phase := .abortedOrHalted }
       | _, _ => s
-  | .confirmLeg1 =>
-      match s.phase with
-      | .leg1Submitting => { s with phase := .leg1Confirmed, leg1AcceptedAtTs := some s.nowTs }
-      | _ => s
+  | .confirmLeg1 acceptedAt submitDeadlineTs submitStornoActivated =>
+      match s.phase, s.leg1SubmittedAtTs with
+      | .leg1Submitting, some submittedAt =>
+          let finalAcceptedAt := max acceptedAt submittedAt
+          let effectiveActivation :=
+            match submitStornoActivated with
+            | some activated => some activated
+            | none => s.leg1StornoActivated
+          { s with
+            phase := .leg1Confirmed
+            nowTs := max s.nowTs finalAcceptedAt
+            leg1ResolverAcceptedAtTs := some acceptedAt
+            leg1StornoActivated := effectiveActivation
+            leg1ResolvedDeadlineTs :=
+              s.leg1.bind (fun l1 =>
+                resolveLeg1SubmitDeadline l1 acceptedAt submitDeadlineTs effectiveActivation) }
+      | _, _ => s
   | .beginLiveLeg2 =>
       match s.phase, s.leg2 with
       | .leg1Confirmed, some l2 =>
@@ -2985,7 +3061,7 @@ theorem liveTwoLeg_reachable_witness_hedged :
         .prepareComplete true (some 1600),
         .advanceClock 1010,
         .beginLiveLeg1,
-        .confirmLeg1,
+        .confirmLeg1 1010 none none,
         .beginLiveLeg2,
         .confirmLeg2 ]
     sFinal.phase = .hedged ∧
@@ -3058,9 +3134,9 @@ private theorem liveTwoLegStep_preserves_inv (s : LiveTwoLegState) (op : LiveTwo
            · intro b hb; simp only [Option.some.injEq] at hb; subst hb
              exact ⟨hne, hcap, hunl, hrole⟩
          · exact ⟨(fun l h => hinv.1 l (by rw [hl]; exact h)), hinv.2⟩)
-  | confirmLeg1 =>
+  | confirmLeg1 acceptedAt submitDeadlineTs submitStornoActivated =>
     simp only [liveTwoLegStep]
-    cases s.phase <;> exact hinv
+    cases s.phase <;> cases s.leg1SubmittedAtTs <;> exact hinv
   | beginLiveLeg2 =>
     simp only [liveTwoLegStep]
     cases s.phase <;> cases s.leg2
@@ -3836,13 +3912,16 @@ theorem beginLiveLeg2_rechecks_leg1_protection :
         nowTs := 1500
         stornoAvailable := true
         leg1SubmitBook := some .fortunaSK
-        leg1AcceptedAtTs := some 1000 }
+        leg1ResolverAcceptedAtTs := some 1000
+        leg1SubmittedAtTs := some 1000
+        leg1StornoActivated := some true
+        leg1ResolvedDeadlineTs := some 1500 }
     let valid := { expired with nowTs := 1499 }
     (liveTwoLegStep expired .beginLiveLeg2).phase = .abortedOrHalted ∧
     (liveTwoLegStep valid .beginLiveLeg2).phase = .leg2Submitting := by
   decide
 
-/-- Without a ticket deadline, Leg 2 uses the window anchored at Leg 1 acceptance,
+/-- Without a ticket deadline, Leg 2 uses the deadline resolved at Leg 1 acceptance,
     not a fresh window recomputed from the later Leg 2 clock (`storno.py:460-466`). -/
 theorem beginLiveLeg2_uses_fixed_acceptance_anchor :
     let fLeg : SkLegCandidate := ⟨.fortunaSK, false, true, true, 5000, none⟩
@@ -3850,7 +3929,7 @@ theorem beginLiveLeg2_uses_fixed_acceptance_anchor :
     let runTo (newTs : Nat) :=
       runLiveTwoLegOps (LiveTwoLegState.init 1000)
         [.planPair fLeg nLeg, .prepareComplete true none,
-         .beginLiveLeg1, .confirmLeg1, .advanceClock newTs, .beginLiveLeg2]
+         .beginLiveLeg1, .confirmLeg1 1000 none none, .advanceClock newTs, .beginLiveLeg2]
     (runTo 1600).phase = .abortedOrHalted ∧
     (runTo 1599).phase = .leg2Submitting := by
   decide
@@ -3863,9 +3942,61 @@ theorem beginLiveLeg2_uses_resolved_fixed_window_deadline :
     let runTo (newTs : Nat) :=
       runLiveTwoLegOps (LiveTwoLegState.init 1000)
         [.planPair fLeg nLeg, .prepareComplete true none,
-         .beginLiveLeg1, .confirmLeg1, .advanceClock newTs, .beginLiveLeg2]
+         .beginLiveLeg1, .confirmLeg1 1000 none none, .advanceClock newTs, .beginLiveLeg2]
     (runTo 1700).phase = .abortedOrHalted ∧
     (runTo 1599).phase = .leg2Submitting := by
+  decide
+
+/-- Resolver acceptance and final acceptance are distinct under clock skew:
+    the resolver uses bookmaker A, while the final barrier uses max A S. -/
+theorem beginLiveLeg2_separates_resolver_and_final_acceptance :
+    let fLeg : SkLegCandidate := ⟨.fortunaSK, false, true, true, 5000, none⟩
+    let nLeg : SkLegCandidate := ⟨.nikeSK, false, true, true, 5000, none⟩
+    let runTo (newTs : Nat) :=
+      runLiveTwoLegOps (LiveTwoLegState.init 1000)
+        [.planPair fLeg nLeg, .prepareComplete true none,
+         .advanceClock 1100, .beginLiveLeg1, .confirmLeg1 1000 none none,
+         .advanceClock newTs, .beginLiveLeg2]
+    (runTo 1650).leg1ResolverAcceptedAtTs = some 1000 ∧
+    (runTo 1650).leg1SubmittedAtTs = some 1100 ∧
+    (runTo 1650).leg1ResolvedDeadlineTs = some 1600 ∧
+    leg1FinalAcceptedAt (runTo 1650) = some 1100 ∧
+    (runTo 1650).phase = .abortedOrHalted ∧
+    (runTo 1599).phase = .leg2Submitting := by
+  decide
+
+/-- Submit response deadlines shorten the prepared deadline before resolution. -/
+theorem beginLiveLeg2_uses_submit_deadline :
+    let fLeg : SkLegCandidate := ⟨.fortunaSK, false, true, true, 5000, none⟩
+    let nLeg : SkLegCandidate := ⟨.nikeSK, false, true, true, 5000, none⟩
+    let runWith (prepared : Option Nat) (newTs : Nat) :=
+      runLiveTwoLegOps (LiveTwoLegState.init 1000)
+        [.planPair fLeg nLeg, .prepareComplete true prepared,
+         .beginLiveLeg1, .confirmLeg1 1000 (some 1100) none,
+         .advanceClock newTs, .beginLiveLeg2]
+    (runWith none 1100).leg1ResolvedDeadlineTs = some 1100 ∧
+    (runWith (some 1500) 1100).leg1ResolvedDeadlineTs = some 1100 ∧
+    (runWith none 1100).phase = .abortedOrHalted ∧
+    (runWith none 1099).phase = .leg2Submitting := by
+  decide
+
+/-- Conditional resolution uses the effective submit activation, including None. -/
+theorem resolveLeg1StornoDeadline_models_conditional_activation :
+    let c : SkLegCandidate := ⟨.tipsportSK, false, true, true, 5000, none⟩
+    resolveLeg1StornoDeadline c 1000 none = none ∧
+    resolveLeg1StornoDeadline c 1000 (some false) = none ∧
+    resolveLeg1StornoDeadline c 1000 (some true) = some 1030 := by
+  decide
+
+/-- A submit activation report replaces the prepared activation and fails closed. -/
+theorem confirmLeg1_applies_submit_activation :
+    let fLeg : SkLegCandidate := ⟨.fortunaSK, false, true, true, 5000, none⟩
+    let nLeg : SkLegCandidate := ⟨.nikeSK, false, true, true, 5000, none⟩
+    let s := runLiveTwoLegOps (LiveTwoLegState.init 1000)
+      [.planPair fLeg nLeg, .prepareComplete true none,
+       .beginLiveLeg1, .confirmLeg1 1000 none (some false)]
+    s.leg1StornoActivated = some false ∧
+    (liveTwoLegStep s .beginLiveLeg2).phase = .abortedOrHalted := by
   decide
 
 /-- A durable DRY mark authorizes recovery only for a different attempt; the current
@@ -3984,5 +4115,9 @@ end Surebet.ExecutionStateMachine
 #print axioms Surebet.ExecutionStateMachine.beginLiveLeg2_rechecks_leg1_protection
 #print axioms Surebet.ExecutionStateMachine.beginLiveLeg2_uses_fixed_acceptance_anchor
 #print axioms Surebet.ExecutionStateMachine.beginLiveLeg2_uses_resolved_fixed_window_deadline
+#print axioms Surebet.ExecutionStateMachine.beginLiveLeg2_separates_resolver_and_final_acceptance
+#print axioms Surebet.ExecutionStateMachine.beginLiveLeg2_uses_submit_deadline
+#print axioms Surebet.ExecutionStateMachine.resolveLeg1StornoDeadline_models_conditional_activation
+#print axioms Surebet.ExecutionStateMachine.confirmLeg1_applies_submit_activation
 #print axioms Surebet.ExecutionStateMachine.durable_dry_mark_requires_other_attempt
 #print axioms Surebet.ExecutionStateMachine.off_halted_remain_rejected
