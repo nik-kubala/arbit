@@ -24,7 +24,7 @@ from dataclasses import dataclass, replace
 from ..identity import exact_name, participant_parts
 from .contract import (CLOCK_AHEAD_SEC, DELTA, OPEN, SNAPSHOT, Batch, Coverage, Fixture, Health, Market,
                        Selection, _finite, batch_problems, fixture_problems, market_confirmed_at,
-                       market_problems)
+                       market_problems, selection_stamp)
 
 _INF = math.inf
 _NEG_INF = -math.inf
@@ -133,6 +133,7 @@ class _Entry:
     mrev: int = 0   # revízia posledného potvrdenia jednotlivého trhu (`market_confirmed`)
     mconf: dict[str, int] | None = None   # ID trhu -> revízia jeho posledného potvrdenia
     safe_markets: bool = False  # True = tuple(Market) s tuple(Selection), hĺbkovo nemenné pre bad_markets
+    receipts: dict[tuple[int, int], int] | None = None  # positions within this immutable content revision
 
 
 def _bad_markets_inc(fx: Fixture, old: _Entry | None) -> tuple[dict[str, list[str]], bool]:
@@ -361,6 +362,8 @@ class OddsStore:
                         self._dirty(src)
                 if b.market_confirmed:
                     self._market_confirmed(src, b, now, validated)
+                if b.selection_confirmed:
+                    self._selection_confirmed(src, b, now)
             seen_in_batch: dict[str, float] = {}
             for fx in b.fixtures:
                 fid = getattr(fx, "id", None)
@@ -464,6 +467,54 @@ class OddsStore:
             src.counters["market_confirmed"] += len(moved)
             if validated is not None:
                 validated[fid] = e.fixture
+
+    def _selection_confirmed(self, src, batch, now):
+        """Overlay native evidence only. No market/fixture clock, price, continuity or TTL change."""
+        updates = {}
+        for fid, mid, sid, price, role, at in batch.selection_confirmed:
+            if at <= now and at <= batch.at:
+                updates.setdefault(fid, {}).setdefault(mid, {})[sid] = (price, role, at)
+        for fid, by_market in updates.items():
+            entry = src.entries.get(fid)
+            if not entry or entry.fixture.live or entry.fixture.status != OPEN:
+                continue
+            fx = entry.fixture
+            markets = None
+            for i, m in enumerate(fx.markets):
+                wanted = by_market.get(m.id)
+                if not wanted or m.status != OPEN:
+                    continue
+                sels = None
+                for j, s in enumerate(m.selections):
+                    change = wanted.get(s.id)
+                    if not change or not s.offered or change[0] != s.price or change[1] != s.role:
+                        continue
+                    stamp = selection_stamp(s)
+                    at = change[2]
+                    if stamp is None or at <= stamp:
+                        continue
+                    extra = dict(s.extra)
+                    if "cdp" in extra:
+                        extra["cdp"] = {**extra["cdp"], "confirmed_at": at}
+                    if "confirmed_at" in extra:
+                        extra["confirmed_at"] = at
+                    if sels is None:
+                        sels = list(m.selections)
+                    sels[j] = Selection(s.id, s.name, s.price, s.status, s.role, extra)
+                    if markets is None:
+                        markets = list(fx.markets)
+                        rev = self._bump()
+                        if entry.receipts is None:
+                            entry.receipts = {}
+                    entry.receipts[i, j] = rev
+                if sels is not None:
+                    markets[i] = replace(m, selections=tuple(sels))
+            if markets is not None:
+                entry.fixture = _clone_fixture(fx, markets=tuple(markets))
+                entry.revision = (rev, batch.epoch, batch.seq)
+                src._changed.pop(fid, None)
+                src._changed[fid] = src._last_rev = rev
+                self._dirty(src)
 
     def _source(self, bookmaker: str, source: str) -> _Source:
         """Zdroj vzniká s revíziou, od ktorej platí; po `drop_source` je to nová inkarnácia a staré
@@ -910,7 +961,7 @@ class OddsStore:
             if after >= src._last_rev:
                 return Batch(bookmaker, source, self.id, self._rev, DELTA, now, health, after=after,
                              coverage=src.coverage)
-            fixtures, confirmed, market_confirmed = [], [], []
+            fixtures, confirmed, market_confirmed, receipts = [], [], [], []
             entries = src.entries
             for fid, max_rev in reversed(src._changed.items()):
                 if max_rev <= after:
@@ -919,6 +970,12 @@ class OddsStore:
                 if e.rev > after or (e.mrev > after and not market_level):
                     fixtures.append(e.fixture)
                     continue
+                if e.receipts:
+                    for (i, j), rev in e.receipts.items():
+                        if rev > after:
+                            m = e.fixture.markets[i]
+                            s = m.selections[j]
+                            receipts.append((fid, m.id, s.id, s.price, s.role, selection_stamp(s)))
                 if e.crev > after:
                     confirmed.append((fid, e.fixture.confirmed_at))
                 if e.mrev > after and e.mconf:
@@ -959,4 +1016,4 @@ class OddsStore:
             return Batch(bookmaker, source, self.id, self._rev, DELTA, now, health, after=after,
                          fixtures=tuple(fixtures), confirmed=tuple(confirmed),
                          removed=tuple(removed), coverage=src.coverage,
-                         market_confirmed=tuple(market_confirmed))
+                         market_confirmed=tuple(market_confirmed), selection_confirmed=tuple(receipts))

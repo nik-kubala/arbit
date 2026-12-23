@@ -603,6 +603,9 @@ def test_refresh_proof():
     hit = refresh([row])
     assert hit.status == "refreshed" and hit.markets["558:NULL"]["prices"] == {"1": 1.46}
     assert hit.markets["558:NULL"]["confirmed_at"] == now
+    assert hit.markets["558:NULL"]["selection_confirmed_at"] == {"1": now}
+    market = next(m for m in runner.store.sources()[0].fixtures[0].markets if m.id == "558:NULL")
+    assert next(s for s in market.selections if s.id == "1").extra["confirmed_at"] == now
     now += 1
     assert refresh([row], "140:NULL", "1").status == "not_found"
     assert refresh([row], "140:NULL", "50291").markets["140:NULL"]["prices"] == {"50291": 1.38}
@@ -1197,7 +1200,45 @@ def test_oddeven_and_soccer_corners():
         assert settlement_tiers("soccer", mkey, legs)["completed"] == "unverified", (mid, mkey)
 
 
+def test_selection_observation_evidence():
+    """Selection.extra['confirmed_at'] = čas prijatia surovej odpovede (at) pre natívne OPEN bunky s platným
+    kurzom; pozastavené a neplatné bunky bez stampu; surová odpoveď sa mappingom nemodifikuje."""
+    from ...ingestion.contract import OPEN
+    at = 1797157795.984
+    raw = load("detail")
+    fx = mapping.fixture(raw, load("labels"), at, True)
+    stamped = unstamped = 0
+    for m in fx.markets:
+        for s in m.selections:
+            if s.status == OPEN and s.price is not None:
+                assert s.extra["confirmed_at"] == at, (m.id, s.id)
+                stamped += 1
+            else:
+                assert "confirmed_at" not in s.extra, (m.id, s.id)
+                unstamped += 1
+    assert stamped > 0 and unstamped > 0
+    # Surové bunky odpovede nesmú dostať stamp (adaptér ňou porovnáva tokeny riadkov).
+    for variants in raw["betMap"].values():
+        for cell in variants.values():
+            assert "confirmed_at" not in cell
+    # OPEN bunka s neplatným kurzom: price None a žiadny stamp.
+    broken = load("detail")
+    for variants in broken["betMap"].values():
+        for cell in variants.values():
+            if cell.get("s") == "U":
+                cell["ov"] = 1.0
+    bfx = mapping.fixture(broken, load("labels"), at, True)
+    open_sels = [s for m in bfx.markets for s in m.selections if s.status == OPEN]
+    assert open_sels and all(s.price is None and "confirmed_at" not in s.extra for s in open_sels)
+    # Overview cesta nesie vlastný čas prijatia.
+    ov_at = 1797157703.093
+    ov = mapping.fixture(load("overview")[0], load("labels"), ov_at, False)
+    ov_open = [s for m in ov.markets for s in m.selections if s.status == OPEN and s.price is not None]
+    assert ov_open and all(s.extra["confirmed_at"] == ov_at for s in ov_open)
+
+
 def run():
+    test_selection_observation_evidence()
     test_recorded()
     test_football_classification()
     test_combos_ranges_and_indoor_additions()

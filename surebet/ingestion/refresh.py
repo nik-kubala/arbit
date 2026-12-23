@@ -289,6 +289,7 @@ def extract_market_confirmations(fx: Fixture | None, *, market_ids: Iterable[str
     """
     if fx is None:
         return {}, False, False
+    from .contract import selection_stamp
     want_m = set(market_ids) if market_ids else ()
     want_s = set(selection_ids) if selection_ids else ()
     out: dict[str, dict[str, Any]] = {}
@@ -300,12 +301,15 @@ def extract_market_confirmations(fx: Fixture | None, *, market_ids: Iterable[str
         trusted = market_confirmation_trusted(fx, m)
         prices: dict[str, float | None] = {}
         statuses: dict[str, str] = {}
+        stamps = {}
         for s in m.selections:
             if not want_s or s.id in want_s:
                 prices[s.id] = s.price
                 statuses[s.id] = s.status
                 if m.status == OPEN and s.offered:
                     found_selections.add(s.id)
+                    if fx.status == OPEN and (stamp := selection_stamp(s)) is not None:
+                        stamps[s.id] = stamp
         out[m.id] = {
             "confirmed_at": at,
             "confirmation_provenance": provenance,
@@ -313,6 +317,8 @@ def extract_market_confirmations(fx: Fixture | None, *, market_ids: Iterable[str
             "status": m.status,
             "prices": prices,
             "selection_statuses": statuses,
+            **({"selection_confirmed_at": stamps,
+                "selection_roles": {s.id: s.role for s in m.selections if s.id in stamps}} if stamps else {}),
         }
     matched_markets = (want_m <= out.keys()) if want_m else bool(out)
     matched_selections = (want_s <= found_selections) if want_s else bool(out)

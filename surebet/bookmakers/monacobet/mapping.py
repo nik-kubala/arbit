@@ -664,6 +664,8 @@ def _market(sport, bc, sv, cells, labels, at):
 
     selections = []
     seen_sids = set()
+    # Dôkaz pozorovania: čas prijatia surovej odpovede nesúcej bunky (celý balík je PREMATCH).
+    stamp = at if type(at) in (int, float) and math.isfinite(at) and at > 0 else None
     for c, pick in zip(cells, descriptions):
         tt = c["tt"]
         sid = str(tt)
@@ -672,10 +674,13 @@ def _market(sport, bc, sv, cells, labels, at):
         seen_sids.add(sid)
         raw_label = pick.get("label") if isinstance(pick.get("label"), str) and pick.get("label") else None
         raw_cap = pick.get("caption") if isinstance(pick.get("caption"), str) and pick.get("caption") else None
+        price = _safe_price(c.get("ov"))
+        status = OPEN if c.get("s") == "U" else SUSPENDED
+        # Pri stampe kopia extra: surová bunka sa nesmie modifikovať (adaptér ňou porovnáva tokeny riadkov).
+        extra = {**c, "confirmed_at": stamp} if stamp is not None and status == OPEN and price is not None else c
         selections.append(Selection(
-            sid, raw_label or raw_cap or sid,
-            _safe_price(c.get("ov")), OPEN if c.get("s") == "U" else SUSPENDED,
-            rule.roles[tt][2] if semantics else None, extra=c))
+            sid, raw_label or raw_cap or sid, price, status,
+            rule.roles[tt][2] if semantics else None, extra=extra))
     mkt_cap = meta.get("caption")
     if not (isinstance(mkt_cap, str) and mkt_cap) and bc in codes:
         bm = bet_map.get(str(bc))

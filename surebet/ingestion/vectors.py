@@ -172,5 +172,5 @@ def decode(header, rows, basis):
     if type(batch) is c.Batch:
         return c.Batch(batch.bookmaker, batch.source, batch.epoch, batch.seq, batch.kind, batch.at,
                        batch.health, batch.after, tuple(fixtures), batch.removed, batch.confirmed,
-                       batch.coverage, batch.schema, batch.market_confirmed)
+                       batch.coverage, batch.schema, batch.market_confirmed, batch.selection_confirmed)
     return replace(batch, fixtures=tuple(fixtures))

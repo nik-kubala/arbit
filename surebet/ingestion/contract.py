@@ -304,6 +304,8 @@ class Batch:
     # (zápas, trh, čas): potvrdenie jednotlivých trhov bez prenosu celého zápasu; len pre čitateľa,
     # ktorý o ne požiada (`changes(..., market_level=True)`), inak ich store pošle ako celý zápas.
     market_confirmed: tuple[tuple[str, str, float], ...] = ()
+    # Native receipt only. Never renew a market or fixture from this delta.
+    selection_confirmed: tuple[tuple[str, str, str, float, str | None, float], ...] = ()
 
 def _squad_out(s) -> dict | None:
     """SquadClass -> JSON (tri dimenzie, každá hodnota alebo unknown)."""
@@ -327,6 +329,36 @@ def _finite(v) -> bool:
         return math.isfinite(v)
     except OverflowError:
         return False
+
+def selection_stamp(s: Selection) -> float | None:
+    """Only explicit evidence; legacy captures have no request provenance."""
+    cdp = s.extra.get("cdp")
+    at = s.extra.get("confirmed_at")
+    if cdp is not None:
+        if not isinstance(cdp, Mapping) or cdp.get("legacy"):
+            return None
+        cell = cdp.get("confirmed_at")
+        if "confirmed_at" in s.extra and (not _finite(at) or at != cell):
+            return None
+        at = cell
+    return at if _finite(at) and at > 0 else None
+
+
+def _check_receipts(rows) -> bool:
+    if not isinstance(rows, (tuple, list)):
+        return False
+    seen = set()
+    for row in rows:
+        if not isinstance(row, tuple) or len(row) != 6:
+            return False
+        fid, mid, sid, price, role, at = row
+        if (not fid or not mid or not sid or type(fid) is not str or type(mid) is not str or type(sid) is not str
+                or not valid_price(price) or (role is not None and type(role) is not str)
+                or not _finite(at) or at <= 0 or row[:3] in seen):
+            return False
+        seen.add(row[:3])
+    return True
+
 
 def valid_price(v) -> bool:
     if type(v) is float:
@@ -489,12 +521,12 @@ def batch_problems(b: Batch) -> list[str]:
     if not isinstance(b.fixtures, (tuple, list)):
         out.append("neplatné fixtures")
     if b.kind == SNAPSHOT:
-        if b.after is not None or b.removed or b.confirmed or b.market_confirmed:
+        if b.after is not None or b.removed or b.confirmed or b.market_confirmed or b.selection_confirmed:
             out.append("snapshot nesmie mať after/removed/confirmed/market_confirmed")
     elif b.kind == DELTA:
         if not isinstance(b.after, int) or isinstance(b.after, bool) or not 0 <= b.after <= b.seq:
             out.append("delta bez platného after")
-        elif b.after == b.seq and (b.fixtures or b.removed or b.confirmed or b.market_confirmed):
+        elif b.after == b.seq and (b.fixtures or b.removed or b.confirmed or b.market_confirmed or b.selection_confirmed):
             out.append("delta s after == seq nesmie niesť zmeny")
     else:
         out.append(f"neznámy druh dávky {b.kind!r}")
@@ -526,6 +558,8 @@ def batch_problems(b: Batch) -> list[str]:
                     and _finite(x[2]) and x[2] > 0):
                 out.append("neplatné market_confirmed")
                 break
+    if b.selection_confirmed != () and not _check_receipts(b.selection_confirmed):
+        out.append("neplatné selection_confirmed")
     if not _finite(b.at):
         out.append("chýba čas dávky")
     if not isinstance(b.health, Health) or not _finite(b.health.ttl) or b.health.ttl <= 0:
@@ -657,6 +691,7 @@ def _batch_out(b: Batch) -> dict:
                 "complete": b.coverage.complete, "gaps": list(b.coverage.gaps)},
             "removed": list(b.removed),
             "confirmed": [[i, t] for i, t in b.confirmed],
+            **({"selection_confirmed": [list(x) for x in b.selection_confirmed]} if b.selection_confirmed else {}),
             **({"market_confirmed": [list(x) for x in b.market_confirmed]} if b.market_confirmed else {})}
 
 
@@ -833,10 +868,16 @@ def from_json(d: Mapping, *, fixture_stream=None, _consume_header=False) -> Batc
         cov_obj = _pick(Coverage, cov, gaps=tuple(gaps), declared=declared, pending=pending)
     if any(not isinstance(i, str) or not i for i in removed_raw):
         raise ContractError("Batch: removed musí obsahovať neprázdne reťazce")
+    receipts = d.get("selection_confirmed", ())
+    if not isinstance(receipts, (list, tuple)) or any(not isinstance(r, (list, tuple)) for r in receipts):
+        raise ContractError("Batch: neplatné selection_confirmed")
+    receipts = tuple(map(tuple, receipts))
+    if receipts and not _check_receipts(receipts):
+        raise ContractError("Batch: neplatné selection_confirmed")
     return _pick(Batch, d, health=_pick(Health, health, reasons=tuple(reasons)),
                  coverage=cov_obj,
                  fixtures=out, removed=tuple(removed_raw), confirmed=pairs,
-                 market_confirmed=triples)
+                 market_confirmed=triples, selection_confirmed=receipts)
 
 
 def _as_map(val: Any) -> Mapping[str, Any] | None:
