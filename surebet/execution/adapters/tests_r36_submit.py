@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import deque
 from decimal import Decimal
+from itertools import product
 import json
 import tempfile
 from types import SimpleNamespace
@@ -293,6 +294,38 @@ class EvidenceTests(unittest.TestCase):
             with self.subTest(book=book, late=0), patch.object(ev.time, "sleep", late):
                 self.assertEqual(self.run_submit([wait, yes], S.REJECTED, book, finish=(1,)).status, S.UNCERTAIN)
                 self.assertEqual(self.steps[-1]["meta"]["network_state"], "accepted")
+
+    def test_every_short_sequence_of_answers(self):
+        def fortuna(state, bid):
+            return "/betslips/current/submit", {
+                "overaskStatusId": bid, "overaskStatus": {"rejected": "REJECTED", "waiting": "PENDING"}.get(state),
+                "betslipNumbers": ["N1"] if state == "accepted" else []}
+
+        def nike_answer(state, bid):
+            name = {"accepted": "Accepted", "rejected": "Rejected", "waiting": "Submitting"}.get(state, "Brandnew")
+            return "/betslip/submit/", nike(name, bid)
+
+        states = ("accepted", "rejected", "waiting", None)
+        for book, make in (("NikeSK", nike_answer), ("FortunaSK", fortuna)):
+            answer = {(s, i): make(s, i) for s in states for i in (ID, OTHER, None)}
+            for seq in (q for n in range(1, 6) for q in product(states, repeat=n)):
+                known = [s for s in seq if s]
+                want = "mixed" if {"accepted", "rejected"} <= set(known) else known[-1] if known else None
+                self.assertEqual(ev.latest_state(book, [answer[s, ID] for s in seq]), (want, True), (book, seq))
+            for seq in (q for n in range(1, 5) for q in product(answer, repeat=n)):
+                state, match = ev.latest_state(book, [answer[a] for a in seq])
+                ours = [(s, i) for s, i in seq if i]
+                known = {s for s, _ in ours if s}
+                last = {i: s for s, i in ours if s}
+                self.assertEqual(match, len({i for _, i in ours}) == 1, (book, seq))
+                if not known:
+                    self.assertIsNone(state, (book, seq))
+                elif len(known) == 1:
+                    self.assertEqual(state, *known, (book, seq))
+                else:  # A verdict survives only without the opposite one and with no submit still waiting.
+                    clean = "waiting" not in last.values() and not {"accepted", "rejected"} <= known
+                    self.assertEqual(state in ("accepted", "rejected"), clean, (book, seq))
+                    self.assertIsNotNone(state, (book, seq))
 
     def test_final_state_arriving_during_the_settle_time_lifts_the_doubt(self):
         real = ev.time.sleep

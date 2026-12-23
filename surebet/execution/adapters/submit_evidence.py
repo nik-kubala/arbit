@@ -61,14 +61,15 @@ def latest_state(bookmaker: str, answers: list[tuple[str, Mapping[str, Any]]]) -
     if not parsed:
         return None, None
     latest: dict[str, Optional[str]] = {}
+    seen: set[Optional[str]] = set()
     for submit_id, state in parsed:
         if submit_id:  # Without an ID an answer cannot be attributed, so it cannot cancel one that can.
-            known = latest.get(submit_id)
-            # A newer known state replaces an older one, but arrival order does not prove which verdict is final.
-            verdicts_clash = known == MIXED or {known, state} == {ACCEPTED, REJECTED}
-            latest[submit_id] = MIXED if verdicts_clash else state or known
+            latest[submit_id] = state or latest.get(submit_id)  # Only a newer known state replaces an older one.
+            seen.add(state)
     states = {state for state in latest.values() if state}
-    return (MIXED if len(states) > 1 else next(iter(states), None)), len(latest) == 1
+    # Arrival order does not prove which verdict is final, so two verdicts clash whatever came between or after.
+    mixed = len(states) > 1 or {ACCEPTED, REJECTED} <= seen
+    return (MIXED if mixed else next(iter(states), None)), len(latest) == 1
 
 
 class SubmitEvidence:
