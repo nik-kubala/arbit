@@ -7,24 +7,20 @@ from unittest.mock import Mock, patch
 from .pilot_contracts import PILOT_DRY_PAIRS
 from .pilot_exec_bridge import PilotArbDispatcher, arb_opp_to_pilot_opportunity
 from .tests_pilot_engine import _setup_live_engine
-from .tests_pilot_warm_parallel import _make_arb_opp
+from .tests_r38_receipts import dispatch_row, synthetic_pair
 from .tests_r27f_telegram_parity import _StubEngine
 
 NOW = 1797418800.0
 
 
 def candidate(key="a", profit=3.0):
-    row = _make_arb_opp(NOW)
-    row.update(key=key, profit=profit, active_since=NOW - 10, publication_verified=True)
+    row = dispatch_row(NOW)
+    row.update(key=key, profit=profit, publication_verified=True)
     return row
 
 
 def published():
-    row = dict(candidate(), actionable=True, actionable_until=NOW + 5)
-    row["revalidation"] = dict(status="confirmed", pilot=True, guarantee_verified=True, quotes_fresh=True,
-                               generation=1, episode_since=row["active_since"], legs=[
-                                   dict(l, fixture_id=l["fixture"], status="refreshed") for l in row["legs"]])
-    return row
+    return dict(candidate(), actionable=True, actionable_until=NOW + 5)
 
 
 class DispatchTests(unittest.TestCase):
@@ -160,6 +156,12 @@ class DispatchTests(unittest.TestCase):
         opp = arb_opp_to_pilot_opportunity(published(), now_ts=NOW)
         changed = engine.execute_opportunity(opp, now_ts=NOW, expected_mode="dry_run")
         self.assertEqual(changed.blocks, ("mode_changed",))
+        for mode, reason in (("halted", "pilot_halted"), ("off", "pilot_mode_off")):
+            with patch.object(engine, "get_status", return_value={"mode": mode, "live_enabled": False}):
+                denied = engine.execute_opportunity(opp, now_ts=NOW, expected_mode="dry_run")
+                self.assertEqual(denied.blocks, (reason,))
+                self.assertFalse(denied.allowed)
+                reserve.assert_not_called()
         for race in ("expired", "withdrawn", "stop"):
             with self.subTest(race=race):
                 clock[0] = NOW
@@ -198,13 +200,46 @@ class DispatchTests(unittest.TestCase):
         self.engine.execute_opportunity.assert_called_once()
         self.assertEqual(self.reasons(), {"a": "cooldown_active"})
 
+    def test_no_proof_withdraws_without_waking_or_executing_either_mode(self):
+        for mode in ("dry_run", "live"):
+            self.engine.mode = mode
+            for status in (None, {}, {"status": "detected"},
+                           {"status": "detected", "reason": "selection_timestamp_missing"}):
+                raw = dict(published(), revalidation=status)
+                self.disp.notify_opportunities([published()])
+                self.assertTrue(self.disp._has_work)
+                self.disp.notify_opportunities([raw])
+                self.assertFalse(self.disp._has_work or self.disp._pending)
+                self.disp.process_batch([raw], is_current=lambda _: True)
+                with self.assertRaisesRegex(ValueError, "selection_proof_missing"):
+                    self.disp.trigger_dry_run_for_opportunity(raw, allow_when_off=True)
+            for marker in (None, False, "absent", 1):
+                raw = published()
+                leg = raw["legs"][1]
+                if marker == "absent":
+                    del leg["selection_stamped"]
+                else:
+                    leg["selection_stamped"] = marker
+                self.disp.notify_opportunities([raw])
+                self.assertFalse(self.disp._has_work or self.disp._pending)
+                self.disp.process_batch([raw], is_current=lambda _: True)
+                self.assertFalse(self.engine.executed)
+            for key, val in (("pilot_confirmed_at", True), ("source", "other"), ("outcome", "other"),
+                             ("price", 1.01), ("selection_id", "sibling")):
+                raw = published()
+                raw["revalidation"]["legs"][0][key] = val
+                self.disp.process_batch([raw], is_current=lambda _: True)
+                self.assertTrue(all(leg.confirmed_at is None for leg in
+                                    arb_opp_to_pilot_opportunity(raw, now_ts=NOW).legs))
+            self.assertFalse(self.engine.executed)
+
     def test_quote_age_uses_exact_refreshed_observation_not_detection(self):
         raw = candidate()
-        rv = {"status": "confirmed", "quotes_fresh": True, "episode_since": raw["active_since"], "legs": []}
+        rv = {"status": "confirmed", "pilot": True, "quotes_fresh": True, "episode_since": raw["active_since"], "legs": []}
         raw["revalidation"] = rv
         for leg in raw["legs"]:
             leg.update(source="prematch", observed_at=NOW - 7.49, confirmed_at=NOW - 0.1, quote_updated_at=NOW - 0.1)
-            rv["legs"].append(dict(leg, fixture_id=leg["fixture"], status="refreshed"))
+            rv["legs"].append(dict(leg, fixture_id=leg["fixture"], status="refreshed", pilot_confirmed_at=NOW - 0.1))
         def converted():
             return arb_opp_to_pilot_opportunity(raw, now_ts=NOW).legs
         self.assertAlmostEqual(max(NOW - leg.observed_at for leg in converted()), 0.1, places=5)
@@ -216,7 +251,7 @@ class DispatchTests(unittest.TestCase):
                 rv["legs"][0][attr] = orig
         rv["status"] = "refreshing"
         raw["legs"][0]["confirmed_at"] = None
-        self.assertEqual(converted()[0].confirmed_at, NOW - 7.49)
+        self.assertIsNone(converted()[0].confirmed_at)
         self.assertEqual(converted()[0].observed_at, NOW - 7.49)
 
     def test_all_15_dry_pairs_are_delivered_without_upgrading_proof(self):
@@ -230,7 +265,7 @@ class DispatchTests(unittest.TestCase):
                     url = {"Tipos": "https://tipkurz.etipos.sk/zapas/123",
                            "TipsportSK": "https://www.tipsport.sk/kurzy/zapas/123"}.get(book, leg["hud_event_url"])
                     leg.update(bookmaker=book, fixture="123", hud_event_url=url)
-                disp.process_batch([raw])
+                disp.process_batch([synthetic_pair(raw, NOW - 1)])
                 self.assertEqual(eng.executed, [("a", NOW)])
                 self.assertIs(arb_opp_to_pilot_opportunity(raw, now_ts=NOW).identity_verified, False)
 

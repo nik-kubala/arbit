@@ -202,7 +202,9 @@ class TestPrepareVeto(unittest.TestCase):
         )
         raw = warm._make_arb_opp(NOW)
         raw["legs"][1].update(market_id="555", selection_id="777")
-        result = engine.execute_opportunity(warm.arb_opp_to_pilot_opportunity(raw, now_ts=NOW), now_ts=NOW)
+        from .tests_r38_receipts import synthetic_pair
+        opp = warm.arb_opp_to_pilot_opportunity(synthetic_pair(raw, NOW - 1), now_ts=NOW)
+        result = engine.execute_opportunity(opp, now_ts=NOW)
         self.assertEqual(result.status, warm.PilotAttemptStatus.ABORTED)
         self.assertIn("Click delivery uncertain", result.reason)
         self.assertEqual(events, ["pick"])

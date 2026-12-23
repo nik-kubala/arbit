@@ -317,12 +317,76 @@ def test_bettracker_and_dispatch_recheck_real_proof():
         rev.close(wait=True)
 
 
+def test_manual_replacement_withdraws_both_modes_without_changing_inspector():
+    from dataclasses import replace
+    from .tests_latency import _pilot_hub, _pilot_opp
+    from .revalidator import ArbRevalidator
+    from ..execution.pilot_exec_bridge import PilotArbDispatcher, arb_opp_to_pilot_opportunity
+    from ..execution.tests_r27f_telegram_parity import _StubEngine
+
+    clock = _Clock()
+    now = clock.t
+    row = dict(_row(clock), **_pilot_opp(now, age=7.49), settlement_status="compatible")
+    for leg in row["legs"]:
+        leg.update(observed_at=now - 7.49, native_start=now + 3600, stake=50)
+    lane = _lane_with(clock, row, {})
+    search = lane.search
+    search._lock = threading.Lock()
+    search.running, search.lanes = True, {"A": lane}
+    hub = _pilot_hub(clock, age=7.49)
+    refresh = hub.on_refresh
+
+    def unstamped(req):
+        res = refresh(req)
+        key = req.bookmaker, "prematch", req.fixture_id
+        fx = hub.fixtures[key]
+        market = fx.markets[0]
+        sel = replace(market.selections[0], extra={})
+        hub.fixtures[key] = replace(fx, markets=(replace(market, selections=(sel,)),))
+        return res
+
+    rev = search.revalidator = ArbRevalidator(hub, clock=clock, auto_enabled=False)
+    try:
+        old = rev.revalidate_sync(row, now=now, force=True, pilot=True)
+        assert old["status"] == "confirmed"
+        row.update(publication_verified=True, revalidation=old, allocation=old["allocation"])
+        previous = search.pilot_dispatcher = PilotArbDispatcher(_StubEngine(mode="live"), clock=clock)
+        search._notify_pilot_dispatcher()
+        claim = previous._is_current
+        assert claim(row["key"])
+        lane._active.clear()
+        hub.on_refresh = unstamped
+        with patch.object(previous, "refresh_mode", return_value="live"):
+            result = search.revalidate_opportunity(row["key"], force=True)
+        assert not claim(row["key"])
+        previous.stop()
+        proof = result["revalidation"]
+        assert proof["status"] == "confirmed" and not proof["pilot"], proof
+        view, = lane.view(True)
+        assert view["actionable"] and view["publication_verified"]
+        for mode in ("live", "dry_run"):
+            engine = _StubEngine(mode=mode)
+            disp = search.pilot_dispatcher = PilotArbDispatcher(engine, clock=clock, require_match_urls=False)
+            try:
+                search._notify_pilot_dispatcher()
+                assert not disp._has_work and not disp._pending
+                converted = arb_opp_to_pilot_opportunity(view, now_ts=now)
+                assert all(leg.confirmed_at is None for leg in converted.legs)
+                disp.process_batch([view], is_current=lambda _: True)
+                assert not engine.executed
+            finally:
+                disp.stop()
+    finally:
+        rev.close()
+
+
 def run() -> None:
     test_real_pipeline_detection_false_and_history_zero()
     test_adoption_upgrades_only_on_genuine_current_proof()
     test_adoption_fail_closed_row_gates()
     test_transition_callback_sets_flag_and_persists()
     test_bettracker_and_dispatch_recheck_real_proof()
+    test_manual_replacement_withdraws_both_modes_without_changing_inspector()
     print("inspector publication-verified tests: OK")
 
 

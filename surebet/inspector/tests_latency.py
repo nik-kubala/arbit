@@ -19,7 +19,7 @@ def _pilot_opp(now, *, age=1.0, key="pilot"):
     for leg, bk, fid, mid, sid in zip(
             opp["legs"], ("FortunaSK", "NikeSK"), ("f1", "f2"), ("m1", "m2"), ("s1", "s2")):
         leg.update(bookmaker=bk, fixture=fid, market_id=mid, selection_id=sid,
-                   price=2.05, updated=now - age)
+                   price=2.05, updated=now - age, selection_stamped=True)
     return opp
 
 
@@ -36,7 +36,9 @@ def _pilot_hub(clock, *, age=1.0):
         key = (req.bookmaker, "prematch", req.fixture_id)
         mid = req.market_ids[0]
         sid = req.selection_ids[0]
-        hub.fixtures[key] = _fx(req.fixture_id, [_market(mid, sid, 2.05, t, confirmed_at=t)], t)
+        market = _market(mid, sid, 2.05, t, confirmed_at=t)
+        seen = replace(market.selections[0], extra={"confirmed_at": t})
+        hub.fixtures[key] = _fx(req.fixture_id, [replace(market, selections=(seen,))], t)
         markets, _, _ = refresh_mod.extract_market_confirmations(
             hub.fixtures[key], market_ids=(mid,), selection_ids=(sid,))
         return refresh_mod.RefreshResult(
@@ -183,7 +185,106 @@ def test_selection_proof_failure_and_wire_age():
             else:
                 assert result["status"] == "invalidated", (defect, result)
                 if defect in ("stale", "invalid"):
-                    assert rev.revalidate_sync(row, now=start, force=True)["status"] == "invalidated"
+                    manual = rev.revalidate_sync(row, now=start, force=True)
+                    assert not manual["pilot"] and not any(l.get("pilot_confirmed_at") for l in manual["legs"])
+        finally:
+            rev.close()
+
+
+def test_future_or_conflicting_selection_proof_never_promoted_by_wire():
+    for force in (False, True):
+        for conflict in (False, True):
+            clock = _Clock()
+            start = clock.t
+            hub = _pilot_hub(clock)
+            key = "FortunaSK", "prematch", "f1"
+
+            def install(at):
+                market = _market("m1", "s1", 2.05, at, confirmed_at=at)
+                extra = {"confirmed_at": start + 5}
+                if conflict:
+                    extra = {"confirmed_at": at, "cdp": extra}
+                sel = replace(market.selections[0], extra=extra)
+                hub.fixtures[key] = _fx("f1", [replace(market, selections=(sel,))], at)
+
+            install(start)
+            normal = hub.on_refresh
+
+            def refresh(req):
+                if req.bookmaker != key[0]:
+                    return normal(req)
+                clock.t = start + 1
+                result = normal(req)
+                install(clock.t)
+                clock.t = start + 2
+                return result
+
+            hub.on_refresh = refresh
+            rev = ArbRevalidator(hub, clock=clock, parallel_legs=False)
+            try:
+                result = rev.revalidate_sync(_pilot_opp(start), now=start, force=force, pilot=True)
+                assert any(req.bookmaker == key[0] for req in hub.refresh_calls)
+                assert result["status"] == "invalidated" and not result["quotes_fresh"], result
+                assert not result["legs"][0].get("pilot_confirmed_at")
+            finally:
+                rev.close()
+
+
+def test_retained_selection_without_timestamp_never_inherits_sibling_proof():
+    for force, defect in ((False, None), (True, None), (False, "repriced"), (True, "delayed")):
+        clock = _Clock()
+        hub = _pilot_hub(clock, age=8)
+        key = "FortunaSK", "prematch", "f1"
+        fx = hub.fixtures[key]
+        old = fx.markets[0]
+        retained = replace(old.selections[0], extra={})
+        sibling = replace(retained, id="s3", price=3.0)
+        hub.fixtures[key] = replace(fx, markets=(replace(old, selections=(retained, sibling)),))
+        refresh = hub.on_refresh
+
+        def sibling_only(req):
+            if req.bookmaker != key[0]:
+                if defect == "delayed":
+                    clock.t += 31
+                result = refresh(req)
+                if defect == "repriced":
+                    other = req.bookmaker, "prematch", req.fixture_id
+                    current = hub.fixtures[other]
+                    market = current.markets[0]
+                    offer = replace(market.selections[0], price=1.5)
+                    hub.fixtures[other] = replace(current, markets=(replace(market, selections=(offer,)),))
+                    result.markets[market.id]["prices"][offer.id] = offer.price
+                return result
+            new = replace(sibling, price=3.1, extra={"confirmed_at": clock.t})
+            market = replace(old, confirmed_at=clock.t, observed_at=clock.t, selections=(retained, new))
+            current = hub.fixtures[key] = replace(fx, markets=(market,), confirmed_at=clock.t)
+            wire, matched, offered = refresh_mod.extract_market_confirmations(
+                current, market_ids=req.market_ids, selection_ids=req.selection_ids)
+            assert matched and offered and wire["m1"]["prices"]["s1"] == 2.05
+            return refresh_mod.RefreshResult(
+                req.request_id, req.candidate_id, req.bookmaker, req.fixture_id,
+                refresh_mod.STATUS_REFRESHED, markets=wire,
+                matched_requested_markets=True, matched_requested_selections=True)
+
+        hub.on_refresh = sibling_only
+        rev = ArbRevalidator(hub, clock=clock, parallel_legs=False)
+        try:
+            row = _pilot_opp(clock.t, age=8)
+            result = rev.revalidate_sync(row, now=clock.t, force=force, pilot=True)
+            if defect:
+                assert result["status"] == "invalidated", result
+                assert result["reason"] == ("selection_price_changed" if defect == "repriced"
+                                             else "FortunaSK:selection_proof_missing"), result
+                assert not result["quotes_fresh"] and not result["allocation"]
+                continue
+            assert result["status"] == "detected" and result["reason"] == "selection_timestamp_missing", result
+            assert not result["quotes_fresh"] and not result["guarantee_verified"]
+            assert result["allocation"] is result["confirmed_profit"] is None
+            leg = result["legs"][0]
+            assert leg["confirmed_at"] is leg["quote_updated_at"] is leg["quote_age_sec"] is None
+            other = rev.revalidate_sync(dict(row, key="other"), now=clock.t, force=force, pilot=True)
+            assert other["legs"][0]["error"] == "pilot_leg_backoff"
+            assert sum(r.bookmaker == key[0] for r in hub.refresh_calls) == 1
         finally:
             rev.close()
 
@@ -196,12 +297,21 @@ def test_staggered_pickups_share_network_and_back_off():
         hub.fixtures[key] = _fx("f1", [_market("m1", "s1", 2.05, clock.t - 5)], clock.t)
         refresh = hub.on_refresh
         entered, release = threading.Event(), threading.Event()
-        done = {name: threading.Event() for name in ("a", "b", "c")}
+        done = {name: threading.Event() for name in ("a", "b")}
         def block(req):
-            early = refresh(req) if outcome == "pre_pickup" else None
+            prior = hub.fixtures[key]
+            if outcome == "pre_pickup":
+                result = refresh(req)
+                delayed, hub.fixtures[key] = hub.fixtures[key], prior
             entered.set()
             assert release.wait(3)
-            result = early or refresh(req)
+            if outcome == "pre_pickup":
+                hub.fixtures[key] = delayed
+            else:
+                result = refresh(req)
+            if outcome in ("wrong_id", "outage", "false_match"):
+                # No independent fresh observation in the store during the failing path.
+                hub.fixtures[key] = prior
             if outcome == "wrong_id":
                 return replace(result, request_id="foreign")
             if outcome == "outage":
@@ -238,6 +348,12 @@ def test_staggered_pickups_share_network_and_back_off():
 def test_pilot_gate_requires_attached_enabled_supported_active_pair():
     opp = _pilot_opp(1000.0, age=5.0)
     opp["state"] = "active"
+    leg = opp["legs"][0]
+    del leg["selection_stamped"]
+    assert not arb_mod._pilot_revalidation_kwargs("dry_run", opp)
+    leg["selection_stamped"] = None
+    assert not arb_mod._pilot_revalidation_kwargs("dry_run", opp)
+    leg["selection_stamped"] = True
     for mode in ("off", "dry_run", "halted", "live"):
         expected = {"pilot": True} if mode in ("dry_run", "live") else {}
         assert arb_mod._pilot_revalidation_kwargs(mode, opp) == expected
@@ -387,6 +503,8 @@ def run():
     test_pilot_two_second_scope_leaves_general_and_manual_policy()
     test_pilot_selection_update_refreshes_and_preserves_store_times()
     test_selection_proof_failure_and_wire_age()
+    test_future_or_conflicting_selection_proof_never_promoted_by_wire()
+    test_retained_selection_without_timestamp_never_inherits_sibling_proof()
     test_staggered_pickups_share_network_and_back_off()
     test_pilot_gate_requires_attached_enabled_supported_active_pair()
     test_first_pilot_pickup_does_not_inherit_general_cooldown()

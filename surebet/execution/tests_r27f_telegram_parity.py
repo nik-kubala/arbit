@@ -377,14 +377,16 @@ def _build_engine(
 
 
 class TestBridgeFixtureIdAndAlertable(unittest.TestCase):
-    def test_fixture_id_populates_confirmed_at_without_cross_leg_leak(self) -> None:
-        raw = _lane_view_opp(now=T0, leg_confirmed_at=T0 - 4.0)
-        # Mismatch second leg's fixture_id so it must NOT get a timestamp.
+    def test_fixture_id_mismatch_rejects_pair_without_cross_leg_leak(self) -> None:
+        raw = _dispatch_row(now=T0, leg_confirmed_at=T0 - 4.0)
+        self.assertTrue(all(l.confirmed_at == T0 - 1 for l in
+                            arb_opp_to_pilot_opportunity(raw, now_ts=T0).legs))
+        # Mismatch second leg's fixture_id so the pair must lose its timestamps.
         raw["revalidation"]["legs"][1]["fixture_id"] = "fx-other"
         opp = arb_opp_to_pilot_opportunity(raw, now_ts=T0)
         self.assertIsNotNone(opp)
         assert opp is not None
-        self.assertEqual(opp.legs[0].confirmed_at, T0 - 4.0)
+        self.assertIsNone(opp.legs[0].confirmed_at)
         self.assertIsNone(opp.legs[1].confirmed_at)
         self.assertEqual(opp.extra["group_key"], "grp-oradea-ploiesti")
         self.assertEqual(opp.extra["klass"], "provisional")
@@ -833,13 +835,18 @@ class _StubEngine:
         return kwargs
 
 
+def _dispatch_row(**kw):
+    from .tests_r38_receipts import synthetic_pair
+    return synthetic_pair(_lane_view_opp(**kw), kw["now"] - 1)
+
+
 class TestDispatcherCooldownAndSkipRetention(unittest.TestCase):
     def test_reserved_dry_run_defer_throttles_retries_without_300s_dedup(self) -> None:
         for reason in ("single_flight_busy", "cpu_psi_guard", "mem_guard"):
             with self.subTest(reason=reason):
                 eng = _StubEngine()
                 disp = PilotArbDispatcher(eng, skip_dedup_sec=0.0, dry_run_match_spacing_sec=0.0)
-                opp = _lane_view_opp(now=T0, fixture1="101", fixture2="201", group_key="grp-A", profit=3.0)
+                opp = _dispatch_row(now=T0, fixture1="101", fixture2="201", group_key="grp-A", profit=3.0)
                 from unittest.mock import patch
                 deferred = PilotAttemptResult(
                     attempt_id="reserved", execution_id="exec", mode="DRY_RUN",
@@ -855,8 +862,8 @@ class TestDispatcherCooldownAndSkipRetention(unittest.TestCase):
     def test_dry_run_30s_cooldown_and_300s_opp_dedup(self) -> None:
         eng = _StubEngine(mode="dry_run")
         disp = PilotArbDispatcher(eng, skip_dedup_sec=0.0, dry_run_match_spacing_sec=0.0)
-        opp_a = _lane_view_opp(now=T0, fixture1="101", fixture2="201", group_key="grp-A", profit=3.0)
-        opp_b = _lane_view_opp(now=T0, fixture1="102", fixture2="202", group_key="grp-B", profit=2.5)
+        opp_a = _dispatch_row(now=T0, fixture1="101", fixture2="201", group_key="grp-A", profit=3.0)
+        opp_b = _dispatch_row(now=T0, fixture1="102", fixture2="202", group_key="grp-B", profit=2.5)
 
         res1 = disp.process_batch([opp_a, opp_b], now_ts=T0)
         self.assertIsNotNone(res1)
@@ -881,7 +888,7 @@ class TestDispatcherCooldownAndSkipRetention(unittest.TestCase):
         eng = _StubEngine(mode="live")
         disp = PilotArbDispatcher(eng, skip_dedup_sec=0.0)
         def dispatch(t):
-            row = _lane_view_opp(now=t, fixture1="101", fixture2="201", group_key="grp-A",
+            row = _dispatch_row(now=t, fixture1="101", fixture2="201", group_key="grp-A",
                                  identity_verified=True, identity_provisional=False, klass="confirmed",
                                  settlement="verified", settlement_status="compatible",
                                  settlement_tiers={"completed": "verified", "postponement": "verified"},

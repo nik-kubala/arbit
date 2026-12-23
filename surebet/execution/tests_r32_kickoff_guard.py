@@ -282,8 +282,13 @@ class TestR32PreKickoffGuard(unittest.TestCase):
                     skip_dedup_sec=0.0,
                     clock=lambda: T0,
                 )
+                from .tests_r38_receipts import synthetic_pair
+                row = _raw_arb_opp(opp_id="opp-koff-1499", ev_start=T0 + 14.99)
+                for leg in row["legs"]:
+                    leg["fixture"] = leg["fixture_id"]
+                    leg["price"] = float(leg["price"])
                 res = dispatcher.process_batch(
-                    [_raw_arb_opp(opp_id="opp-koff-1499", ev_start=T0 + 14.99)],
+                    [synthetic_pair(row, T0 - 1)],
                     now_ts=T0,
                 )
                 self.assertIsNone(res)

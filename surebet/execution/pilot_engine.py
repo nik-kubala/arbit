@@ -2605,7 +2605,8 @@ class PilotEngine:
         # 1. Inspect durable config, env lock, sessions, and daily cap
         status_snap = self.get_status(now_ts=now)
         mode_enum = PilotMode(status_snap["mode"])
-        if expected_mode is not None and mode_enum.value != expected_mode:
+        if (expected_mode is not None and mode_enum in (PilotMode.DRY_RUN, PilotMode.LIVE)
+                and mode_enum.value != expected_mode):
             return PilotAttemptResult(
                 attempt_id="", execution_id="", mode=expected_mode.upper(),
                 status=PilotAttemptStatus.ABORTED, execution_state=None, allowed=False,

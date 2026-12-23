@@ -1226,6 +1226,38 @@ def _is_telegram_alertable(
     return True
 
 
+def _pilot_times(raw, now):
+    """Both native selections or neither. Ordinary Inspector evidence is market-level."""
+    rv = raw.get("revalidation")
+    episode = raw.get("active_since")
+    if (not isinstance(rv, Mapping) or rv.get("pilot") is not True
+            or rv.get("status") not in ("confirmed", "estimated") or rv.get("quotes_fresh") is not True
+            or not episode or rv.get("episode_since") != episode or raw.get("live")):
+        return None
+    proofs = rv.get("legs")
+    if not isinstance(proofs, (tuple, list)) or len(proofs) != 2:
+        return None
+    times = {}
+    for leg in raw["legs"]:
+        if not isinstance(leg, Mapping) or leg.get("selection_stamped") is not True:
+            return None
+        book = leg.get("bookmaker")
+        proof = next((p for p in proofs if isinstance(p, Mapping) and p.get("bookmaker") == book), None)
+        if (not proof or proof.get("status") not in ("fresh_enough", "refreshed")
+                or not leg.get("fixture") or proof.get("fixture_id") != leg["fixture"]
+                or leg.get("source") not in ("prematch", "prematch-cdp")
+                or any(not leg.get(k) or proof.get(k) != leg[k]
+                       for k in ("market_id", "selection_id", "source", "outcome", "price"))):
+            return None
+        stamp = proof.get("pilot_confirmed_at")
+        if (type(stamp) not in (int, float) or not 0 < stamp <= now
+                or not stamp == proof.get("confirmed_at") == proof.get("quote_updated_at")
+                or leg.get("quote_updated_at") != stamp or leg.get("confirmed_at") != stamp):
+            return None
+        times[book] = stamp
+    return times if len(times) == 2 else None
+
+
 def arb_opp_to_pilot_opportunity(
     raw_opp: Mapping[str, Any],
     *,
@@ -1293,17 +1325,7 @@ def arb_opp_to_pilot_opportunity(
         id_status = "unverified"
         id_verified = False
 
-    # Index per-leg revalidation confirmed_at strictly by exact native leg tuple (never cross-leg!)
-    raw_reval = raw_opp.get("revalidation")
-    proofs = {}
-    if (isinstance(raw_reval, Mapping) and raw_reval.get("status") in ("confirmed", "estimated")
-            and raw_reval.get("quotes_fresh") is True
-            and raw_reval.get("episode_since") == raw_opp.get("active_since")):
-        proof_legs = raw_reval.get("legs")
-        if isinstance(proof_legs, (list, tuple)) and len(proof_legs) == 2:
-            for proof in proof_legs:
-                if isinstance(proof, Mapping) and proof.get("status") in ("fresh_enough", "refreshed"):
-                    proofs[proof.get("bookmaker")] = proof
+    proof_times = _pilot_times(raw_opp, eff_now)
 
     # Preserve raw settlement classification verbatim
     sett_tiers = raw_opp.get("settlement_tiers") if isinstance(raw_opp.get("settlement_tiers"), Mapping) else None
@@ -1324,27 +1346,7 @@ def arb_opp_to_pilot_opportunity(
             leg_start = _finite_float_or_none(lg.get("event_start_at"))
         if leg_start is None:
             leg_start = ev_start
-        conf_at = _finite_float_or_none(lg.get("confirmed_at"))
-        proof = proofs.get(cbm)
-        proof_obs = None
-        if (proof and len(proofs) == 2 and lg.get("fixture")
-                and (proof.get("fixture_id") or proof.get("fixture")) == lg["fixture"]
-                and lg.get("market_id") and lg.get("selection_id")
-                and all(proof.get(k) == lg.get(k) for k in ("market_id", "selection_id", "source", "price"))
-                and proof.get("outcome", lg.get("outcome")) == lg.get("outcome")):
-            confirmed = _finite_float_or_none(proof.get("confirmed_at"))
-            if confirmed is not None and confirmed > 0:
-                if conf_at is None:
-                    conf_at = confirmed
-                # Lane.view attaches quote_updated_at only to a current proof. Never use
-                # callback/dispatch time or a retained leg from a previous refresh.
-                if (lg.get("quote_updated_at") == proof.get("quote_updated_at") == confirmed
-                        and conf_at == confirmed and proof.get("source") and proof.get("outcome")):
-                    proof_obs = confirmed
-        if conf_at is None:
-            conf_at = _finite_float_or_none(lg.get("observed_at"))
-        if conf_at is None:
-            conf_at = _finite_float_or_none(lg.get("updated"))
+        conf_at = proof_times[lg["bookmaker"]] if proof_times else None
         url_fields = ("hud_event_url", "match_url", "event_link", "url")
         fid_str = str(lg.get("fixture") or "").strip()
         if cbm == "Tipos":
@@ -1396,12 +1398,7 @@ def arb_opp_to_pilot_opportunity(
             match_url = f"{match_url}{'&' if '?' in match_url else '?'}filter=all&tab=offer"
         elif cbm == PILOT_LEG2_BOOKMAKER and fid_str.isdigit() and (not match_url or "/tipovanie/zapas/" not in match_url):
             match_url = f"https://www.nike.sk/tipovanie/zapas/{fid_str}"
-        obs_at = (
-            proof_obs
-            or _finite_float_or_none(lg.get("observed_at"))
-            or _finite_float_or_none(lg.get("updated"))
-            or conf_at
-        )
+        obs_at = conf_at or _finite_float_or_none(lg.get("observed_at")) or _finite_float_or_none(lg.get("updated"))
         lg_home = str(lg.get("home") or "").strip()
         lg_away = str(lg.get("away") or "").strip()
         lg_event_name = str(lg.get("event_name") or "").strip() or (
@@ -1574,6 +1571,10 @@ class PilotArbDispatcher:
                     except Exception:
                         pass
             if pilot_pair(bks, dry_run=True):
+                if not _pilot_times(opp, self._clock()):
+                    log.info("Pilot selection_proof_missing episode=%s",
+                             _episode_tag(opp.get("key"), opp.get("active_since")))
+                    continue  # still deliver the full withdrawal, without waking an execution worker
                 if opp.get("pilot_dispatched_at") is None:
                     opp = dict(opp, pilot_dispatched_at=float(self._clock()))
                 fn_candidates.append(opp)
@@ -1689,8 +1690,7 @@ class PilotArbDispatcher:
             reason = None
             if run_mode == "LIVE" and any(l.bookmaker in NON_LIVE_BOOKMAKERS for l in opp.legs):
                 reason = "dry_only_pair"
-            elif reval.get("status") == "refreshing" or (
-                    reval.get("pilot") is False and reval.get("status") in ("confirmed", "estimated")):
+            elif reval.get("status") == "refreshing":
                 reason = "revalidation_pending"
             elif reval.get("status") == "invalidated":
                 reason = "revalidation_invalidated"
@@ -1703,6 +1703,8 @@ class PilotArbDispatcher:
                 or reval.get("episode_since") != opp.extra["active_since"]
             ):
                 reason = "publication_unverified"
+            elif any(leg.confirmed_at is None for leg in opp.legs):
+                reason = "selection_proof_missing"
             if reason:
                 self._record_skip_dedup(opp=opp, mode=run_mode, blocks=(reason,), detail=reason, now=now)
                 continue
@@ -1882,6 +1884,8 @@ class PilotArbDispatcher:
         opp = arb_opp_to_pilot_opportunity(raw_opp, now_ts=now)
         if opp is None:
             raise ValueError("Unsupported dry-run pair")
+        if any(leg.confirmed_at is None for leg in opp.legs):
+            raise ValueError("selection_proof_missing")
         if allow_when_off is True:
             return self._engine.execute_opportunity(
                 opp,

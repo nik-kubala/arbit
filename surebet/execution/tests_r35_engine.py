@@ -48,7 +48,7 @@ from .pilot_exec_bridge import (
 )
 from .pilot_store import PilotStore
 from .tests_pilot_engine import T0, _make_opp, _setup_live_engine, _tmp_root
-from .tests_pilot_warm_parallel import _make_arb_opp
+from .tests_r38_receipts import dispatch_row as _make_arb_opp
 
 HARD_DRY_ENV = {PHASE_B_LIVE_EXECUTION_ENV: "0"}
 DEDICATED_HALT_CODE = PilotAnomalyCode.DRIVER_CONNECTION_LOST_REPEATED.value

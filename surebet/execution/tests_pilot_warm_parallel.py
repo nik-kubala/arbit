@@ -559,6 +559,11 @@ def _make_arb_opp(
     }
 
 
+def _warm_request(now):
+    from .tests_r38_receipts import dispatch_row
+    return arb_opp_to_pilot_opportunity(dispatch_row(now), now_ts=now)
+
+
 def _seed_logged_in_sessions(store: PilotStore, now_ts: float) -> None:
     for bk in ("FortunaSK", "NikeSK"):
         store.update_session_state(
@@ -934,7 +939,7 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
                 self.assertEqual(len(launch_log), launches_before)
 
                 # Preparation remains blocked by the HALT on every path.
-                opp = arb_opp_to_pilot_opportunity(_make_arb_opp(now_ts), now_ts=now_ts)
+                opp = _warm_request(now_ts)
                 assert opp is not None
                 res = engine.execute_opportunity(opp, now_ts=now_ts)
                 self.assertEqual(res.status, PilotAttemptStatus.ABORTED, res.reason)
@@ -1065,7 +1070,7 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
                     env={"PHASE_B_LIVE_EXECUTION": "0"},
                     clock=lambda: now_ts,
                 )
-                opp = arb_opp_to_pilot_opportunity(_make_arb_opp(now_ts), now_ts=now_ts)
+                opp = _warm_request(now_ts)
                 assert opp is not None
                 res = engine.execute_opportunity(opp, now_ts=now_ts)
                 self.assertEqual(res.status, PilotAttemptStatus.DRY_RUN_COMPLETE, res.reason)
@@ -1245,7 +1250,7 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
                     env={"PHASE_B_LIVE_EXECUTION": "0"},
                     clock=lambda: now_ts,
                 )
-                opp = arb_opp_to_pilot_opportunity(_make_arb_opp(now_ts), now_ts=now_ts)
+                opp = _warm_request(now_ts)
                 assert opp is not None
                 res = engine.execute_opportunity(opp, now_ts=now_ts)
 
@@ -1340,7 +1345,7 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
                     env=live_env,
                     clock=lambda: now_ts,
                 )
-                opp = arb_opp_to_pilot_opportunity(_make_arb_opp(now_ts), now_ts=now_ts)
+                opp = _warm_request(now_ts)
                 assert opp is not None
                 res = engine.execute_opportunity(opp, now_ts=now_ts)
 
@@ -1424,7 +1429,7 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
                     clock=lambda: now_ts,
                 )
                 engine_ref.append(engine)
-                opp = arb_opp_to_pilot_opportunity(_make_arb_opp(now_ts), now_ts=now_ts)
+                opp = _warm_request(now_ts)
                 assert opp is not None
                 res = engine.execute_opportunity(opp, now_ts=now_ts)
 
@@ -1521,7 +1526,7 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
                     env=live_env,
                     clock=lambda: now_ts,
                 )
-                opp = arb_opp_to_pilot_opportunity(_make_arb_opp(now_ts), now_ts=now_ts)
+                opp = _warm_request(now_ts)
                 assert opp is not None
                 res_a = engine.execute_opportunity(opp, now_ts=now_ts)
                 self.assertEqual(res_a.status, PilotAttemptStatus.HEDGED, res_a.reason)
@@ -1564,7 +1569,7 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
                 adapters_a["NikeSK"].recheck_odds = Decimal("2.18")
                 prep_count_before = len(adapters_a["NikeSK"].prepare_calls)
                 recheck_count_before = len(adapters_a["NikeSK"].recheck_calls)
-                opp_a2 = arb_opp_to_pilot_opportunity(_make_arb_opp(now_ts + 2.0), now_ts=now_ts + 2.0)
+                opp_a2 = _warm_request(now_ts + 2.0)
                 assert opp_a2 is not None
                 res_a2 = engine.execute_opportunity(replace(opp_a2, opportunity_id="improved"), now_ts=now_ts + 2.0)
                 self.assertEqual(res_a2.status, PilotAttemptStatus.HEDGED, res_a2.reason)
@@ -1581,7 +1586,7 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
                 adapters_a["NikeSK"].submit_calls.clear()
                 adapters_a["FortunaSK"].cancel_calls.clear()
 
-                opp_b = arb_opp_to_pilot_opportunity(_make_arb_opp(now_ts + 5.0), now_ts=now_ts + 5.0)
+                opp_b = _warm_request(now_ts + 5.0)
                 assert opp_b is not None
                 res_b = engine.execute_opportunity(replace(opp_b, opportunity_id="dropped"), now_ts=now_ts + 5.0)
                 self.assertEqual(res_b.status, PilotAttemptStatus.STORNO_CONFIRMED, res_b.reason)
@@ -1601,7 +1606,7 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
                 adapters_a["NikeSK"].submit_calls.clear()
                 adapters_a["FortunaSK"].cancel_calls.clear()
 
-                opp_c = arb_opp_to_pilot_opportunity(_make_arb_opp(now_ts + 10.0), now_ts=now_ts + 10.0)
+                opp_c = _warm_request(now_ts + 10.0)
                 assert opp_c is not None
                 res_c = engine.execute_opportunity(replace(opp_c, opportunity_id="stopped"), now_ts=now_ts + 10.0)
                 self.assertEqual(res_c.status, PilotAttemptStatus.STORNO_CONFIRMED, res_c.reason)
@@ -2176,7 +2181,7 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
                 # Disable async warm_sync thread to PROVE finish_attempt tears down synchronously!
                 engine._trigger_warm_sync_async = lambda *_a, **_kw: None  # type: ignore[method-assign]
 
-                opp = arb_opp_to_pilot_opportunity(_make_arb_opp(now_ts), now_ts=now_ts)
+                opp = _warm_request(now_ts)
                 assert opp is not None
                 res = engine.execute_opportunity(opp, now_ts=now_ts)
                 self.assertEqual(res.status, PilotAttemptStatus.FAILED)

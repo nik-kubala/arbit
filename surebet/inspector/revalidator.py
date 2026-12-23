@@ -118,14 +118,14 @@ def _selection_timestamp(selection) -> float | None:
     for obj in (extra, extra.get("cdp")):
         if isinstance(obj, Mapping) and "confirmed_at" in obj:
             value = _num(obj["confirmed_at"])
-            if value is None or value <= 0:
+            if value is None or value <= 0 or (stamp is not None and value != stamp):
                 return 0.0
-            stamp = value if stamp is None else min(stamp, value)
+            stamp = value
     return stamp
 
 
 def _wire_selection_at(result, mid, selection, cutoff, now, store_at):
-    """Exact forced response per /refresh contract, not a physical per-cell clock."""
+    """Validate the requested ID and price. Wire time bounds, never proves, a selection timestamp."""
     if result.status != refresh_mod.STATUS_REFRESHED or store_at is None:
         return None
     market = result.markets.get(mid)
@@ -326,9 +326,7 @@ class ArbRevalidator:
         if episode is not None and stamp < episode - self.policy.clock_ahead_sec:
             return True
         age = now - stamp
-        if age < -self.policy.clock_ahead_sec:
-            return True
-        return age > freshness.PILOT_STALE_LEG_SEC
+        return age < 0 or age > freshness.PILOT_STALE_LEG_SEC
 
     def _enqueue_high_roi_review(self, opp_rec: dict[str, Any], anom: consistency.PriceAnomalyReport, now: float) -> str | None:
         if self.review_queue is None or not anom.requires_review:
@@ -556,7 +554,7 @@ class ArbRevalidator:
                 if sel and market.status == sel.status == contract.OPEN:
                     cat, _ = contract.market_confirmed_at(cur[0], market, strict=True)
                     stamp = _selection_timestamp(sel)
-                    valid = ((stamp is None or join_cutoff <= stamp <= now)
+                    valid = (stamp is not None and join_cutoff <= stamp <= now
                              and _wire_selection_at(res, mid, sel, join_cutoff, now, cat) is not None)
             box[0] = res
             return res
@@ -913,6 +911,7 @@ class ArbRevalidator:
             clock_ahead = float(getattr(self.policy, "clock_ahead_sec", contract.CLOCK_AHEAD_SEC))
             refreshed_prices: list[float] = []
             failure_reason: str | None = None
+            missing_timestamp = False
             leg_statuses: list[dict[str, Any]] = []
 
             with self._hub_snapshot(now_done):
@@ -987,14 +986,23 @@ class ArbRevalidator:
                                              "quote_age_sec": None, "confirmed_at": None})
                         continue
                     cat, _prov = contract.market_confirmed_at(fx, m, strict=True)
-                    stamp = _selection_timestamp(s)
+                    stamp = _selection_timestamp(s) if pilot else None
                     if pilot and rres is not None:
                         cat = _wire_selection_at(rres, mid, s, proof_cutoff, now_done, cat)
-                    elif pilot and (not stamp or decision_at - stamp > fresh_window):
+                        # A store snapshot can retain this ID when only its sibling changed.
+                        # Keep the original detection for DRY diagnostics, never certify it.
+                        if stamp is None and cat is not None and now_done - cat <= age_limit:
+                            missing_timestamp = True
+                            leg_statuses.append({**base, "status": "selection_timestamp_missing", "price": s.price,
+                                                 "confirmed_at": None, "quote_updated_at": None, "quote_age_sec": None})
+                            continue
+                        if stamp is None:
+                            cat = None
+                    elif pilot and (not stamp or not 0 <= decision_at - stamp <= fresh_window):
                         cat = None
                     if stamp is not None and cat is not None:
-                        cat = min(cat, stamp) if 0 < stamp <= now_done + clock_ahead else None
-                    if (pilot or stamp is not None) and cat is None:
+                        cat = min(cat, stamp) if 0 < stamp <= now_done else None
+                    if pilot and cat is None:
                         failure_reason = failure_reason or f"{bk}:selection_proof_missing"
                         leg_statuses.append({**base, "status": "selection_proof_missing", "price": s.price,
                                              "confirmed_at": None, "quote_updated_at": None, "quote_age_sec": None})
@@ -1009,7 +1017,7 @@ class ArbRevalidator:
                     if not (isinstance(leg_upd, (int, float)) and not isinstance(leg_upd, bool)
                             and math.isfinite(leg_upd) and leg_upd > 0 and leg_upd <= now_done + clock_ahead):
                         leg_upd = None
-                    if pilot or stamp is not None:
+                    if pilot:
                         quote_updated = cat
                     elif store_at is not None and (mandatory.get(key, False) or leg_upd is None or store_at >= leg_upd):
                         quote_updated = store_at
@@ -1033,10 +1041,22 @@ class ArbRevalidator:
                         leg_statuses.append({**base, "quote_updated_at": quote_updated, "status": "stale_after_refresh", "price": float(s.price),
                                              "confirmed_at": cat, "quote_age_sec": quote_age})
                         continue
+                    if pilot:
+                        base["pilot_confirmed_at"] = cat
                     refreshed_prices.append(float(s.price))
                     leg_statuses.append({**base, "quote_updated_at": quote_updated,
                                          "status": rres.status if rres is not None else refresh_mod.STATUS_FRESH_ENOUGH,
                                          "price": float(s.price), "confirmed_at": cat, "quote_age_sec": quote_age})
+
+            if missing_timestamp and failure_reason is None and any(
+                    ls["price"] != leg.get("price") for leg, ls in zip(legs, leg_statuses)):
+                failure_reason = "selection_price_changed"
+            if missing_timestamp and failure_reason is None:
+                return self._finish_record(
+                    rec, generation, status=STATE_DETECTED, reason="selection_timestamp_missing",
+                    completed_at=now_done, force_fresh=global_force, review_id=review_id,
+                    leg_statuses=leg_statuses, confirmed_profit=None, allocation=None,
+                    collector_roundtrip_ms=parallel_collector_ms)
 
             confirmed_profit: float | None = None
             estimated_profit: float | None = None

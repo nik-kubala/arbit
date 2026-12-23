@@ -52,7 +52,7 @@ from .arb_history import (
     group_key as _history_group_key,
 )
 from .freshness_ux import build_opportunity_freshness
-from .revalidator import ArbRevalidator, _leg_key, _num, _opp_fingerprint, _proof_matches
+from .revalidator import ArbRevalidator, _leg_key, _num, _opp_fingerprint, _proof_matches, _selection_timestamp
 log = logging.getLogger("surebet.inspector")
 _timing = log.getChild("timing")
 if not _timing.hasHandlers():
@@ -2073,7 +2073,8 @@ def _pilot_revalidation_kwargs(mode, opp_row) -> dict:
     if opp_row.get("state") != "active" or opp_row.get("live"):
         return {}
     legs = opp_row.get("legs") or ()
-    if len(legs) != 2 or any(not isinstance(leg, dict) for leg in legs):
+    # Capability only, never evidence: re-read both selected IDs at pickup and after refresh.
+    if len(legs) != 2 or any(not isinstance(leg, dict) or leg.get("selection_stamped") is not True for leg in legs):
         return {}
     try:
         from ..execution.pilot_contracts import pilot_pair
@@ -2194,7 +2195,7 @@ class ArbSearch:
                         return False
                     # A forced revalidation can revoke a proof without publishing a new snapshot.
                     if revalidator is None:
-                        return not view["publication_verified"]
+                        return False
                     rv = revalidator.state_for(key)
                     prior = view["revalidation"]
                     if (rv["status"] in ("refreshing", "invalidated")
@@ -2515,8 +2516,9 @@ class ArbSearch:
                     self.error = f"{type(e).__name__}: {e}"
                     self.running = False
                     self._wake.set()
+        # A failed/manual replacement must also withdraw the previous pilot snapshot.
+        self._notify_pilot_dispatcher()
         if _alert_key is not None:
-            self._notify_pilot_dispatcher()
             self._alert(_alert_key, episode=_alert_episode)
 
     @property
@@ -3408,6 +3410,7 @@ class ArbSearch:
                          "link": dl["event_url"] if leg.bookmaker == "Tipos" and not live else leg.link,
                          "updated": leg.updated,
                          "observed_at": leg_obs_at,
+                         "selection_stamped": bool(s and _selection_timestamp(s)),
                          "event_link": dl["event_url"] if leg.bookmaker == "Tipos" and not live else (fx.url if fx else None),
                          "deep_link": dl, "hud_event_url": target,
                          **fields,
@@ -3517,11 +3520,9 @@ class ArbSearch:
         if lane is None:
             raise KeyError("opportunity_not_found")
         # Bez zámkov: pomalá sieťová revalidácia nesie immutable stamp.
-        mode_fn = getattr(getattr(self, "pilot_dispatcher", None), "refresh_mode", None)
         res = self.revalidator.state_for(opp_key) if is_live else \
             self.revalidator.revalidate_sync(
-                opp, sb, force=force, run_id=stamp_run, worker_id=stamp_worker,
-                **_pilot_revalidation_kwargs(mode_fn() if mode_fn and lane.key == "A" else None, opp))
+                opp, sb, force=force, run_id=stamp_run, worker_id=stamp_worker)
         with self._lock:
             cur = lane.opps.get(opp_key)
             now = _now_from_clock(self)

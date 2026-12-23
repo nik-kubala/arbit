@@ -54,7 +54,7 @@ from surebet.execution.pilot_store import PilotStore
 from surebet.execution.state_machine import PHASE_B_LIVE_EXECUTION_ENV
 from surebet.execution.tests_pilot_active_hours import _force_service_day_cutoff
 from surebet.execution.tests_pilot_engine import _make_opp, _setup_live_engine, _ts_sk
-from surebet.execution.tests_pilot_warm_parallel import _make_arb_opp
+from surebet.execution.tests_r38_receipts import dispatch_row
 
 
 class _FallbackEl:
@@ -781,7 +781,7 @@ class TestR30ActiveHours24x7DryAndWarmSync(unittest.TestCase):
 
     def test_dispatcher_24x7_dry_bypass_and_strict_live_blocks(self) -> None:
         now = _ts_sk(2026, 12, 17, 3, 30, 0)
-        batch = [_make_arb_opp(now)]
+        batch = [dispatch_row(now)]
         hours_closed = {"enabled": True, "in_window": False, "window_label": "08:00 – 00:42"}
         fake_res = MagicMock(allowed=True, mode="DRY_RUN", attempt_id="a1", reason="ok")
         fake_res.status.value = "ABORTED"

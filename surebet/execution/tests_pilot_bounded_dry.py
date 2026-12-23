@@ -111,7 +111,8 @@ def _make_raw_opp(
     raw["settlement"] = settlement
     raw["settlement_status"] = settlement
     raw["settlement_tiers"] = {"completed": settlement, "postponement": settlement}
-    return raw
+    from .tests_r38_receipts import synthetic_pair
+    return synthetic_pair(raw, now - 1)
 
 
 class TestBoundedOneShotDryRunWhenOff(unittest.TestCase):
