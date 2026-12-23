@@ -193,11 +193,32 @@ class EvidenceTests(unittest.TestCase):
             "no id": [("https://api.nike.sk/betslip/submit/", {"submission": {"status": {"type": "Rejected"}}})],
             "other host": [("https://nike.sk.evil.example/betslip/submit/" + ID, nike("Rejected"))],
             "other session": [(NIKE + ID, nike("Rejected"), "foreign")],
-            "newest body never came": [waiting, (NIKE + ID, None)],
-            "body request failed": [waiting, (NIKE + ID, "error")],
+            "other submit after ours": [(NIKE + ID, nike("Rejected")), (NIKE + OTHER, nike("Accepted", OTHER))],
+            "unknown then accepted": [waiting, (NIKE + ID, None), (NIKE + ID, nike("Accepted"))],
         }.items():
             with self.subTest(name):
                 self.assertEqual(self.run_submit(answers).status, S.ACCEPTED)
+
+    def test_only_a_newer_known_state_replaces_a_contradiction(self):
+        real, bare = ev.time.sleep, "https://api.nike.sk/betslip/submit/"
+        for old in ("Rejected", "AwaitingBookmakerDecision"):
+            first = (NIKE + ID, nike(old))
+            for name, newer in {"body never came": (NIKE + ID, None), "body request failed": (NIKE + ID, "error"),
+                                "unknown state": (NIKE + ID, nike("Brandnew")), "empty, no id": (bare, {}),
+                                "body never came, no id": (bare, None)}.items():
+                with self.subTest(name, old=old, arrives="before the first read"):
+                    self.assertEqual(self.run_submit([first, newer]).status, S.UNCERTAIN)
+                sent = []
+
+                def late(seconds):
+                    if not sent:
+                        sent.append(1)
+                        self.ws.answer("late", *newer)
+                    real(seconds)
+
+                with self.subTest(name, old=old, arrives="while settling"), patch.object(ev.time, "sleep", late):
+                    self.assertEqual(self.run_submit([first]).status, S.UNCERTAIN)
+                    self.assertEqual(self.steps[-1]["meta"]["network_id_match"], True)
 
     def test_final_state_arriving_during_the_settle_time_lifts_the_doubt(self):
         real = ev.time.sleep
