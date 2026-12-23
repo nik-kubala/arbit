@@ -301,6 +301,39 @@ class TestR37MonacoBetBasketballChromium(shell.TestH2H):
         self.assertIn('HC 1 -9.5', self.page.locator('.ticket-match-tip').inner_text())
         self.assertTrue(ad3.clear_betslip())
 
+    def test_hidden_quarter_heading_still_bounds_rows(self) -> None:
+        groups = _quarter_grouped_ds_bet_group([
+            ('1. štvrtina - počet bodov', [_ou_row('54.5')], True),
+            ('2. štvrtina - počet bodov', [_ou_row('55.5')], True),
+        ])
+        self._mount_basketball(groups, home='Boston Celtics', away='Portland Trail Blazers')
+        self.page.locator('.match-special-bet-pick-group').nth(1).evaluate('e => e.style.display="none"')
+        ad = self._fresh_adapter()
+        self.client.calls.clear()
+        res = ad.prepare_leg(
+            _PORTAL, 'q1_pts_totals_55.5', '{!quarternr} quarter - total_+ {total}', 1, Decimal('1.50'),
+            fixture='123', event_name='Boston Celtics - Portland Trail Blazers',
+            market_id='378:quarternr=1,total=55.5', selection_id='201175',
+        )
+        self.assertFalse(res.ready)
+        self.assertEqual(self.client.calls['Input.dispatchMouseEvent'], 0)
+
+    def test_inline_handicap_requires_two_readable_opposing_sides(self) -> None:
+        for row in (_hc_row('-9.5', '+9.5', draw_odd=''),
+                    _simple_row((('HC 2 +9.5', '1.90'),)),
+                    _hc_row('-9.5', '+9.5', home_odd='--')):
+            with self.subTest(row=row):
+                self._mount_basketball(_ds_group('Handicap (vrátane predĺženia)', row))
+                ad = self._fresh_adapter()
+                self.client.calls.clear()
+                res = ad.prepare_leg(
+                    _PORTAL, 'Handicap (incl. overtime)', 'Handicap hostia $a vyhrá na základe handicapu',
+                    1, Decimal('1.50'), fixture='123', event_name='BC Vienna - Nitra Blue Wings',
+                    market_id='146:hcp=-9.5', selection_id='50431',
+                )
+                self.assertFalse(res.ready)
+                self.assertEqual(self.client.calls['Input.dispatchMouseEvent'], 0)
+
     def test_146_rejects_opposite_sign_only_3way_row_bare_button_and_duplicates(self) -> None:
         # Only opposite sign +9.5 (HC 1 +9.5 / HC 2 -9.5) offered when -9.5 requested -> market_not_found!
         self._mount_basketball(_ds_group('Handicap (vrátane predĺženia)', _hc_row('+9.5', '-9.5', '1.12', '5.50')))

@@ -12,14 +12,17 @@
       `AMBIGUOUS_SUBMIT` (incl. unbounded overfill), `PARTIAL_ACCEPT`, and
       bounded cancel recovery / direct fail-closed `HALT`.
   - Suite R35-3 (`r35_live_isolation_unverified_toggle`):
-      `ExecutionStateMachine.lean` Section 9 — exhaustive `mode x env x
-      allow_unverified_pilot x identity x settlement` parity matrix,
-      `dry_run_all_matched` checks, `PilotEngine` zero-adapter-call isolation,
+      `ExecutionStateMachine.lean` Section 9 — exhaustive gate-local `mode x env x
+      allow_unverified_pilot x identity x settlement` matrix, real OFF/HALTED
+      entry-gate counterexamples, `dry_run_all_matched` checks, and
+      `PilotEngine` zero-adapter-call isolation,
       mid-flight `_policy_blocks` barrier, and `PilotArbDispatcher.process_batch`.
   - Suite R35-4 (`r35_ownership_verified_betslip_clear`):
       `ExecutionStateMachine.lean` Section 10 & Section 8 — real `ExecBrokerHandler` +
       real `FortunaSKAdapter`/`NikeSKAdapter` offline ownership-verified clear
-      matrix, repeated `prepare_leg` replacement, `_heal_dry_slip`, and mandatory
+      matrix, repeated `prepare_leg` replacement, a Lean-faithful durable-mark
+      predicate with explicit Lean/broker parity counterexamples, real
+      current-prepared versus another-attempt DRY `_heal_dry_slip` checks, and mandatory
       strict checks verifying that `UPSTREAM-P1-5-DIRECT-CLEAR` and
       `UPSTREAM-R34B-CONDITIONAL-WINDOW-NONE` remain permanently fixed.
 
@@ -55,7 +58,7 @@ from unittest.mock import Mock, patch
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 # ---------------------------------------------------------------------------
-# Pure Lean 4 Reference Models (zero surebet.* imports!)
+# Pure formal reference models (zero surebet.* imports!)
 # ---------------------------------------------------------------------------
 
 SK_BOOKS: tuple[str, ...] = (
@@ -212,6 +215,8 @@ def lean_pilot_gate_accepts(
 ) -> tuple[bool, bool]:
     """Return `(allowed, unverified_pilot_override)` matching `ExecutionStateMachine.lean` Section 9."""
     eff_dry = lean_effective_dry_run(mode, env_val)
+    if mode in ("OFF", "HALTED"):
+        return (False, False)
     if dry_run_all_matched and not eff_dry:
         raise ValueError("dry_run_all_matched requires eff_dry")
     if id_verdict in LEAN_HARD_ID_BLOCKS:
@@ -265,12 +270,15 @@ def lean_clear_betslip_step(
     *,
     proof_kind: str,
     proof_key: str | None = None,
+    from_other_attempt: bool = False,
     session_healthy: bool = True,
     cdp_alive: bool = True,
     safe_remove_control: bool = True,
 ) -> tuple[tuple[tuple[str, str], ...], bool, str]:
-    """Exact mirror of `ExecutionStateMachine.lean` Section 10 `clearBetslipStep`.
+    """Lean-faithful mirror of Section 10 `clearBetslipStep`.
 
+    Lean's current `durableDryMark` polarity is `!fromOtherAttempt`; production
+    broker semantics are modeled separately and compared explicitly below.
     Returns `(remaining_legs, cleared_ok, lifecycle)`.
     """
     if not cdp_alive:
@@ -281,9 +289,19 @@ def lean_clear_betslip_step(
         owner_key = legs[0][1]
         if proof_kind == "preparedLeg" and proof_key == owner_key:
             return ((), True, "active")
-        if proof_kind == "durableDryMark" and mode == "DRY_RUN" and proof_key == owner_key:
+        if (
+            proof_kind == "durableDryMark"
+            and mode == "DRY_RUN"
+            and proof_key == owner_key
+            and from_other_attempt is False
+        ):
             return ((), True, "active")
     return (legs, False, "retiredQuarantined")
+
+
+def broker_durable_dry_mark_authorizes(mode: str, from_other_attempt: bool) -> bool:
+    """Production durable-mark authorization after key/session/control checks pass."""
+    return mode == "DRY_RUN" and from_other_attempt is True
 
 
 # ---------------------------------------------------------------------------
@@ -485,6 +503,8 @@ def run_spec_only_r35_suites(stats: Any) -> dict[str, Any]:
         if mode == "LIVE" or lean_env_live_allowed(env_val):
             sa.check(r0 == r1, suite3, f"{mode}:{env_val}:{id_v}:{set_v}", "allow_unverified must have zero effect in LIVE/env-live")
             sa.check(r1[1] is False, suite3, f"{mode}:{env_val}:no_override", "override flag must be False in LIVE/env-live")
+        if mode in ("OFF", "HALTED"):
+            sa.check(r0 == (False, False) and r1 == (False, False), suite3, f"{mode}:{env_val}:{id_v}:{set_v}:entry_block", "OFF/HALTED must block before PilotGate")
         if id_v in LEAN_HARD_ID_BLOCKS:
             sa.check(r0[0] is False and r1[0] is False, suite3, f"{mode}:{env_val}:{id_v}:hard_block", "hard identity conflict must block")
     sa.record_suite(suite3, combos, 0, sa.assertions - a0, d0)
@@ -494,13 +514,30 @@ def run_spec_only_r35_suites(stats: Any) -> dict[str, Any]:
     a0, d0 = sa.assertions, sa.div_count()
     for mode in ("DRY_RUN", "LIVE"):
         sa.check(lean_clear_betslip_step(mode, (), proof_kind="noProof") == ((), True, "active"), suite4, f"{mode}:empty", "empty slip clean")
-        sa.check(lean_clear_betslip_step(mode, (("owned", "k1"),), proof_kind="preparedLeg", proof_key="k1") == ((), True, "active"), suite4, f"{mode}:owned", "owned cleared")
+        sa.check(lean_clear_betslip_step(mode, (("owned", "k1"),), proof_kind="preparedLeg", proof_key="k1") == ((), True, "active"), suite4, f"{mode}:current_prepared", "current prepared proof cleared")
         sa.check(lean_clear_betslip_step(mode, (("foreign", "k2"),), proof_kind="preparedLeg", proof_key="k1") == ((("foreign", "k2"),), False, "retiredQuarantined"), suite4, f"{mode}:foreign", "foreign kept")
         sa.check(lean_clear_betslip_step(mode, (("owned", "k1"), ("foreign", "k2")), proof_kind="preparedLeg", proof_key="k1") == ((("owned", "k1"), ("foreign", "k2")), False, "retiredQuarantined"), suite4, f"{mode}:beside", "multi-leg kept")
         sa.check(lean_clear_betslip_step(mode, (("ambiguous", "k1"),), proof_kind="preparedLeg", proof_key="k1") == ((("ambiguous", "k1"),), False, "retiredQuarantined"), suite4, f"{mode}:ambig", "ambiguous kept")
-        dm_ok = lean_clear_betslip_step(mode, (("owned", "k1"),), proof_kind="durableDryMark", proof_key="k1")[1]
-        sa.check(dm_ok == (mode == "DRY_RUN"), suite4, f"{mode}:dry_mark", "durableDryMark only valid in DRY_RUN")
-    sa.record_suite(suite4, 12, 0, sa.assertions - a0, d0)
+        for from_other_attempt in (False, True):
+            dm_ok = lean_clear_betslip_step(
+                mode, (("owned", "k1"),), proof_kind="durableDryMark", proof_key="k1",
+                from_other_attempt=from_other_attempt,
+            )[1]
+            broker_ok = broker_durable_dry_mark_authorizes(mode, from_other_attempt)
+            exp_lean = mode == "DRY_RUN" and from_other_attempt is False
+            exp_broker = mode == "DRY_RUN" and from_other_attempt is True
+            sa.check(
+                (dm_ok, broker_ok) == (exp_lean, exp_broker), suite4,
+                f"{mode}:dry_mark:other={from_other_attempt}:predicates",
+                f"Lean={dm_ok} exp={exp_lean}; broker={broker_ok} exp={exp_broker}",
+            )
+            sa.check(
+                dm_ok == broker_ok, suite4,
+                f"{mode}:dry_mark:other={from_other_attempt}:lean_broker_parity",
+                f"Lean/broker counterexample: Lean={dm_ok}, production broker={broker_ok}; "
+                "broker left_by_other rejects same-attempt marks and accepts another attempt's exact DRY mark",
+            )
+    sa.record_suite(suite4, 18, 0, sa.assertions - a0, d0)
     return {
         "suites": sa.suites,
         "assertions": sa.assertions,
@@ -1359,7 +1396,7 @@ def _suite_r35_3_isolation(sa: _StatsAdapter) -> None:
     trans = 0
     now = eng.T0
 
-    # 1. Exhaustive 4 * 6 * 2 * 7 * 3 = 1,008 matrix vs Lean pilotGateAccepts
+    # 1. Exhaustive gate-local 4 * 6 * 2 * 7 * 3 = 1,008 matrix vs Lean pilotGateAccepts
     for mode, env_val, allow_unv, id_v, set_v in itertools.product(
         LEAN_MODES, LEAN_ENV_VALUES, (False, True), LEAN_ID_VERDICTS, LEAN_SET_VERDICTS
     ):
@@ -1370,11 +1407,15 @@ def _suite_r35_3_isolation(sa: _StatsAdapter) -> None:
         opp = _opp_for_verdicts(eng, id_v, set_v, now)
         dec = PilotGate.evaluate(opp, allow_unverified_pilot=allow_unv, max_stake_eur=15, now_ts=now, dry_run=eff_dry)
         exp_allowed, exp_override = lean_pilot_gate_accepts(mode, env_val, allow_unv, id_v, set_v)
+        # execute_opportunity rejects OFF/HALTED before PilotGate; the real
+        # entry-gate counterexamples below pin that production boundary.
+        entry_allowed = mode not in ("OFF", "HALTED")
+        py_allowed = dec.allowed and entry_allowed
         sa.check(
-            dec.allowed == exp_allowed,
+            py_allowed == exp_allowed,
             suite,
             f"gate:{mode}:{env_val}:unv={allow_unv}:id={id_v}:set={set_v}:allowed",
-            f"py=({dec.allowed}, {dec.unverified_pilot_override}, blocks={dec.blocks}) lean=({exp_allowed}, {exp_override})",
+            f"gate={dec.allowed} entry={entry_allowed} py={py_allowed} override={dec.unverified_pilot_override} blocks={dec.blocks} lean=({exp_allowed}, {exp_override})",
         )
         if not eff_dry:
             sa.check(
@@ -1390,6 +1431,46 @@ def _suite_r35_3_isolation(sa: _StatsAdapter) -> None:
                 f"gate:{mode}:{env_val}:unv={allow_unv}:id={id_v}:set={set_v}:dry_override",
                 f"py={dec.unverified_pilot_override} lean={exp_override}",
             )
+
+    # 1a. Real production counterexamples: PilotGate alone is not execution permission.
+    seqs += 2
+    with _real_tmpdir("r35_3_entry_") as td:
+        fa = MockPilotAdapter("FortunaSK", emit_screenshots=False)
+        na = MockPilotAdapter("NikeSK", emit_screenshots=False)
+        engine, store, journal, _, _, bt_led = eng._setup_live_engine(
+            os.path.realpath(td), fortuna=fa, nike=na,
+            env={PHASE_B_LIVE_EXECUTION_ENV: "0"}, allow_unverified=True, arm_live=False,
+        )
+        try:
+            opp = _opp_for_verdicts(eng, "verified", "verified", now)
+            direct = PilotGate.evaluate(
+                opp, allow_unverified_pilot=True, max_stake_eur=15, now_ts=now, dry_run=False,
+            )
+            sa.check(direct.allowed is True, suite, "entry:counterexample_premise", "verified gate-local counterexample must pass PilotGate")
+
+            engine.update_config({"mode": "off", "allow_unverified_pilot": True}, now_ts=now)
+            off = engine.execute_opportunity(opp, now_ts=now, allow_single_dry_run_when_off=False)
+            sa.check(
+                off.allowed is False and off.status == PilotAttemptStatus.ABORTED and "pilot_mode_off" in off.blocks,
+                suite, "entry:OFF", f"allowed={off.allowed} status={off.status} blocks={off.blocks}",
+            )
+            sa.check(fa.prepare_calls + na.prepare_calls + fa.submit_calls + na.submit_calls == [], suite, "entry:OFF:no_adapters", "OFF must not reach adapters")
+
+            store.latch_halt(
+                code="test_stop", reason="r35 entry counterexample", now_ts=now,
+                env={PHASE_B_LIVE_EXECUTION_ENV: "0"},
+            )
+            halted = engine.execute_opportunity(opp, now_ts=now, allow_single_dry_run_when_off=False)
+            sa.check(
+                halted.allowed is False and halted.status == PilotAttemptStatus.ABORTED and "pilot_halted" in halted.blocks,
+                suite, "entry:HALTED", f"allowed={halted.allowed} status={halted.status} blocks={halted.blocks}",
+            )
+            sa.check(fa.prepare_calls + na.prepare_calls + fa.submit_calls + na.submit_calls == [], suite, "entry:HALTED:no_adapters", "HALTED must not reach adapters")
+            trans += 2
+        finally:
+            for o in (store, journal, bt_led):
+                if o is not None:
+                    o.close()
 
     # 2. dry_run_all_matched invariants + dry_run=False rejection
     for id_v, set_v in itertools.product(LEAN_ID_VERDICTS, LEAN_SET_VERDICTS):
@@ -1659,6 +1740,7 @@ def _suite_r35_4_clear(sa: _StatsAdapter) -> None:
                 handler.cleanup_all()
 
     # 3. _heal_dry_slip safety (LIVE rejects mark; DRY_RUN heals ONLY exact matching mark from another attempt)
+    heal_results: dict[str, bool] = {}
     for case in ("live_exact", "dry_exact", "dry_same_attempt", "dry_wrong_lines", "dry_wrong_key", "dry_empty_lines", "dry_none_mark", "dry_prep_has_mark"):
         seqs += 1
         with _real_tmpdir("r35_4_heal_") as td:
@@ -1700,6 +1782,7 @@ def _suite_r35_4_clear(sa: _StatsAdapter) -> None:
                     "_leg_mark": real_mark if case == "dry_prep_has_mark" else None,
                 })()
                 healed = handler._heal_dry_slip(book, adapter, fake_prep, handler._active_audit_session)
+                heal_results[case] = healed
                 exp_healed = (case == "dry_exact")
                 sa.check(healed is exp_healed, suite, f"heal:{case}:ret", f"healed={healed} exp={exp_healed}")
                 sa.check((legs(), len(removed)) == ((0, 1) if exp_healed else (1, 0)), suite, f"heal:{case}:slip", f"legs={legs()} removed={len(removed)}")
@@ -1707,6 +1790,21 @@ def _suite_r35_4_clear(sa: _StatsAdapter) -> None:
                 trans += 1
             finally:
                 handler.cleanup_all()
+
+    lean_same = lean_clear_betslip_step(
+        "DRY_RUN", (("owned", "k1"),), proof_kind="durableDryMark", proof_key="k1", from_other_attempt=False,
+    )[1]
+    lean_other = lean_clear_betslip_step(
+        "DRY_RUN", (("owned", "k1"),), proof_kind="durableDryMark", proof_key="k1", from_other_attempt=True,
+    )[1]
+    broker_same = heal_results["dry_same_attempt"]
+    broker_other = heal_results["dry_exact"]
+    sa.check(
+        (lean_same, lean_other) == (broker_same, broker_other),
+        suite, "heal:lean_broker_parity",
+        f"Lean same/other={(lean_same, lean_other)}; real broker same/other={(broker_same, broker_other)}. "
+        "Broker left_by_other rejects same-attempt marks and heals only another attempt's exact DRY mark.",
+    )
 
     # 4. Mandatory strict checks (former UPSTREAM-P1-5-DIRECT-CLEAR & UPSTREAM-R34B-CONDITIONAL-WINDOW-NONE)
     # 4a. P1-5 direct clear_betslip() + PilotEngine fallback (exec_client=None) + durableDryMark in LIVE

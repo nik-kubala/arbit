@@ -275,6 +275,31 @@ class TestUpstreamP15DirectClear(unittest.TestCase):
                 self.assertEqual(len(rem_l), 0)
                 self.assertIs(audit_armed.steps[-1]["meta"]["quarantine_slot"], True)
 
+    def test_suspended_mark_cannot_replace_live_identity(self) -> None:
+        for book in ("NikeSK", "FortunaSK"):
+            with self.subTest(book=book):
+                ad, fields, _, legs, removed, counters = veto._slip_book(book)
+                prep = self._prepare_slip_book(ad, fields)
+                self.assertTrue(prep.ready and prep._leg_mark is not None)
+                partial = replace(prep, status=AdapterPrepareStatus.SELECTION_SUSPENDED, ready=False,
+                                  betslip_verified=False, selection_open=False, _leg_identity=None)
+                ad._last_owned_prepared = partial
+                self.assertFalse(ad.clear_betslip(prepared=partial, dry_run=False))
+                self.assertFalse(ad.clear_betslip(dry_run=False))
+                self.assertFalse(ad.clear_prepared_leg(partial, dry_run=False))
+                # Broker acquires an unarmed slot before it builds a submit guard.
+                with patch.dict("os.environ", {"PHASE_B_LIVE_EXECUTION": "1"}):
+                    self.assertFalse(ad.clear_prepared_leg(partial))
+                    self.assertFalse(ad.clear_betslip(mark=partial._leg_mark))
+                guard = PilotArmGuard.armed(arm_token="arm-r35-test", env={"PHASE_B_LIVE_EXECUTION": "1"})
+                with patch.object(ad, "_pilot_guard", guard):
+                    self.assertFalse(ad.clear_prepared_leg(partial))
+                    self.assertFalse(ad.clear_betslip(dry_run=True))
+                    self.assertFalse(ad.clear_betslip(prepared=partial))
+                self.assertEqual((legs(), len(removed), counters["submit_clicks"]), (1, 0, 0))
+                self.assertTrue(ad.clear_prepared_leg(partial))
+                self.assertEqual((legs(), len(removed)), (0, 1))
+
     def test_live_submit_dispatch_resets_last_owned_prepared(self) -> None:
         drv, state = _build_fortuna_match_driver(odds="2.15", submit_mode="timeout")
         guard = PilotArmGuard.armed(arm_token="arm-r35-reset", env={"PHASE_B_LIVE_EXECUTION": "1"})
@@ -290,12 +315,16 @@ class TestUpstreamP15DirectClear(unittest.TestCase):
         state["betslip_wrapper"].children['[data-test="betslip-leg"]'][0].children[
             '[data-test="betslip-leg-remove-button"]'
         ] = [remove_btn]
-        sub = ad.submit_leg(prep, dry_run=False, receipt_timeout_s=0.05)
+        self.assertEqual(ad.submit_leg(prep, dry_run=False).reason, "pre_submit_odds_policy_unproven")
+        self.assertEqual(state["submit_clicks"], 0)
+        # Isolate dispatch in the fake driver; Fortuna's real allowlist stays empty.
+        with patch.object(ad, "_odds_policy", return_value="fixture"), \
+                patch.object(ad, "_safe_odds_policies", frozenset({"fixture"})):
+            ad.submit_leg(prep, dry_run=False, receipt_timeout_s=0.05)
         self.assertEqual(state["submit_clicks"], 1)
         self.assertIsNone(ad._last_owned_prepared)
         self.assertFalse(ad.clear_betslip())
         self.assertEqual(remove_btn.click_count, 0)
-        del sub
 
     def test_pilot_engine_direct_fallback_preserves_foreign_leg_and_clears_owned_leg(self) -> None:
         for with_foreign in (True, False):

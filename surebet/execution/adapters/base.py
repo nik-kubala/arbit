@@ -4959,7 +4959,18 @@ class BaseBrowserExecutionAdapter:
                 break
         return ok, reason
 
-    def clear_prepared_leg(self, prepared: Any, *, audit: Any = None, leg: Optional[str] = None) -> bool:
+    def _allow_mark_clear(self, dry_run: Optional[bool]) -> bool:
+        guard = getattr(self, "_pilot_guard", None)
+        return (
+            (dry_run is None or dry_run is True)
+            and os.environ.get(PHASE_B_LIVE_EXECUTION_ENV, "0").strip() == "0"
+            and not getattr(guard, "is_armed", False)
+            and not getattr(guard, "allow_live_submit", False)
+        )
+
+    def clear_prepared_leg(
+        self, prepared: Any, *, audit: Any = None, leg: Optional[str] = None, dry_run: Optional[bool] = None,
+    ) -> bool:
         """One scoped removal only. Never clear a pre-existing, changed or additional pick."""
         mark = getattr(prepared, "_leg_mark", None)
         known = bool(
@@ -4978,8 +4989,8 @@ class BaseBrowserExecutionAdapter:
             )
         )
         identity = self._prepared_identity(prepared) if known else None
-        if known and prepared.ready and identity is None:
-            mark = None  # A READY result with tampered or missing identity proves nothing.
+        if not self._allow_mark_clear(dry_run) or (known and prepared.ready and identity is None):
+            mark = None  # LIVE requires identity on every ownership re-read, never a mark fallback.
         return self._clear_one_leg(known, identity, mark, audit=audit, leg=leg)
 
     def clear_owned_leg(
@@ -4995,8 +5006,7 @@ class BaseBrowserExecutionAdapter:
         Strictly rejected in LIVE mode (``not dry_run`` or armed ``pilot_guard``):
         matches Lean ``live_clear_rejects_durable_dry_mark``.
         """
-        guard = getattr(self, "_pilot_guard", None)
-        if not dry_run or bool(getattr(guard, "is_armed", False) or getattr(guard, "allow_live_submit", False)):
+        if dry_run is not True or not self._allow_mark_clear(dry_run):
             return self._clear_one_leg(False, None, None, audit=audit, leg=leg)
         return self._clear_one_leg(True, None, mark, audit=audit, leg=leg)
 
@@ -5090,14 +5100,11 @@ class BaseBrowserExecutionAdapter:
         dry_run: Optional[bool] = None,
     ) -> bool:
         """Ownership-verified single-leg betslip clear without EVER clicking Submit or unowned picks."""
-        if prepared is not None:
-            return self.clear_prepared_leg(prepared, audit=audit, leg=leg)
-        if mark is not None:
-            guard = getattr(self, "_pilot_guard", None)
-            armed = bool(getattr(guard, "is_armed", False) or getattr(guard, "allow_live_submit", False))
-            eff_dry = (not armed) if dry_run is None else bool(dry_run)
-            return self.clear_owned_leg(mark, audit=audit, leg=leg, dry_run=eff_dry)
-        return self.clear_prepared_leg(getattr(self, "_last_owned_prepared", None), audit=audit, leg=leg)
+        if prepared is None:
+            if mark is not None:
+                return self.clear_owned_leg(mark, audit=audit, leg=leg, dry_run=dry_run is None or dry_run is True)
+            prepared = getattr(self, "_last_owned_prepared", None)
+        return self.clear_prepared_leg(prepared, audit=audit, leg=leg, dry_run=dry_run)
 
     @_hit_proof_scope
     def recheck_prepared_leg(

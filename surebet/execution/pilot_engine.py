@@ -3120,6 +3120,8 @@ class PilotEngine:
                 return (True, False, "broker_clear_unverified")
             attempted = 0
             verified = True
+            # Legacy offline adapters lack the mode keyword; never infer DRY in a LIVE attempt.
+            clear_mode = {} if is_dry_run else {"dry_run": False}
             for ad in (first, second):
                 bk = getattr(ad, "bookmaker", None)
                 if bk not in targets:
@@ -3138,14 +3140,14 @@ class PilotEngine:
                 if callable(ad_clear_prep):
                     attempted += 1
                     try:
-                        if not ad_clear_prep(raw_prep if raw_prep is not None else prep, audit=audit):
+                        if not ad_clear_prep(raw_prep if raw_prep is not None else prep, audit=audit, **clear_mode):
                             verified = False
                     except Exception:
                         verified = False
                 elif callable(inner_clear_prep):
                     attempted += 1
                     try:
-                        if not inner_clear_prep(raw_prep, audit=audit):
+                        if not inner_clear_prep(raw_prep, audit=audit, **clear_mode):
                             verified = False
                     except Exception:
                         verified = False
@@ -3166,11 +3168,11 @@ class PilotEngine:
                     if accepts_prepared:
                         proof = raw_prep if raw_prep is not None else (prep if prep_owned else None)
                         try:
-                            if not clr_fn(prepared=proof, audit=audit):
+                            if not clr_fn(prepared=proof, audit=audit, **clear_mode):
                                 verified = False
                         except Exception:
                             verified = False
-                    elif prep_owned:
+                    elif prep_owned and is_dry_run:
                         try:
                             if not clr_fn(audit=audit):
                                 verified = False

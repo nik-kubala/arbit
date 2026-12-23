@@ -1136,7 +1136,7 @@ _DETAIL_SCAN_JS = r'''(button, [labels, attrs, collectDiag]) => {
       if (!labels.includes(name)) continue;
       if (found) return null;
       let scopedRows;
-      if (visHeaders.length === 1) {
+      if (allHeaders.length === 1) {
         scopedRows = allRows.map((row, idx) => [row, idx]);
       } else {
         const owned = new Set();
@@ -1164,8 +1164,7 @@ _DETAIL_SCAN_JS = r'''(button, [labels, attrs, collectDiag]) => {
         row.querySelectorAll('ds-odd button.odd-btn').forEach((b, pos) => {
           if (!isVis(b)) return;
           const prices = visible(b, 'span.odd-btn--odd');
-          if (prices.length !== 1) return;
-          choices.push([pos, !button || b === button, b.innerText, prices[0].innerText,
+          choices.push([pos, !button || b === button, b.innerText, prices.length === 1 ? prices[0].innerText : '',
                         Object.fromEntries(attrs.map(k => [k, b.getAttribute(k)]))]);
         });
         rows.push([idx, lines, choices]);
@@ -1186,20 +1185,21 @@ _CHOICE_ATTRS = _CONTROL_ATTRS + (
 
 def _inline_handicap_row_matches(choices, spec_line: Decimal) -> bool:
     """Verify a DualSoft svPos='I' handicap row (``HC 1 {+hcp}`` / ``HC 2 {-hcp}``) matches exact ``spec_line``."""
-    matched_any = False
+    if len(choices) != 2:
+        return False
+    sides = set()
     for _pos, _bound, text, raw_price, _attrs in choices:
-        label = _odd_label(text, parse_odds_decimal(raw_price))
-        norm = _norm_monaco_label(label)
-        if norm in ('hc x', 'x', 'remiza', 'draw'):
+        price = parse_odds_decimal(raw_price)
+        if price is None:
             return False
-        hc = _parse_inline_handicap_label(label)
+        hc = _parse_inline_handicap_label(_odd_label(text, price))
         if hc is None:
             return False
         side, hc_line = hc
         if hc_line != _expected_handicap_side_line(spec_line, side):
             return False
-        matched_any = True
-    return matched_any
+        sides.add(side)
+    return sides == {'1', '2'}
 
 
 def _choice_label_matches_expected(
@@ -2533,8 +2533,8 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
                     return []
                 matching_groups.append((group, headers[hdr_idx]))
                 continue
-            headers = [el for el in group.query_all('.match-special-bet-pick-group') if el.is_visible()]
-            if len(headers) != 1:
+            headers = group.query_all('.match-special-bet-pick-group')
+            if len(headers) != 1 or not headers[0].is_visible():
                 continue
             header = headers[0]
             labels = [el for el in header.query_all('.match-special-bet-pick-group--label') if el.is_visible()]
