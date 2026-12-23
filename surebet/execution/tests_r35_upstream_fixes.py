@@ -9,16 +9,27 @@ Commit 1 (`UPSTREAM-P1-5-DIRECT-CLEAR`):
 - `PilotEngine._clear_both_betslips_and_park` (`exec_client=None` fallback): foreign leg
   preservation, owned single-leg removal, and legacy `_DirectClearMock` ownership gating
   with `quarantine_slot=True` audit evidence.
+
+Commit 2 (`UPSTREAM-R34B-CONDITIONAL-WINDOW-NONE`):
+- `_remaining_storno_sec` and `_resolve_leg1_storno_deadline` across all 6 SK bookmakers
+  (`FortunaSK=600s`, `NikeSK=300s`, `Tipos=60s`, `TipsportSK`/`MonacoBetSK` conditional
+  `None` window with explicit deadline / `storno_activated=True` / fail-closed `False`/`None`,
+  `Synottip` non-cancellable `0.0`/`None`, plus unknown/`Stake` fail-closed, `event_start_at`
+  clamping, receipt-tighter-than-fixed deadline, and AST proof of zero `PILOT_LEG1_BOOKMAKER`
+  hardcoding inside `_remaining_storno_sec`).
 """
 from __future__ import annotations
 
+import ast
 from dataclasses import replace
 from decimal import Decimal
+import inspect
 import tempfile
 import unittest
 from typing import Any
 from unittest.mock import patch
 
+from surebet.execution import pilot_engine as pe
 from surebet.execution import tests_pilot_engine as eng
 from surebet.execution import tests_pilot_prepare_veto as veto
 from surebet.execution.adapters import base as adapter_base
@@ -389,6 +400,141 @@ class TestUpstreamP15DirectClear(unittest.TestCase):
                 for obj in (store, journal, bt_led):
                     if obj is not None:
                         obj.close()
+
+
+class TestUpstreamR34bConditionalStornoWindow(unittest.TestCase):
+    """Verify UPSTREAM-R34B-CONDITIONAL-WINDOW-NONE fixes in pilot_engine."""
+
+    def test_remaining_storno_sec_has_no_hardcoded_pilot_leg1_bookmaker(self) -> None:
+        src = inspect.getsource(pe._remaining_storno_sec)
+        tree = ast.parse(src)
+        names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
+        self.assertNotIn("PILOT_LEG1_BOOKMAKER", names)
+
+    def test_fixed_window_books_exact_remaining_and_deadline(self) -> None:
+        for book, window in (("Tipos", 60.0), ("NikeSK", 300.0), ("FortunaSK", 600.0)):
+            with self.subTest(book=book):
+                self.assertIsNone(pe._remaining_storno_sec(book, None, 1000.0))
+                self.assertEqual(pe._remaining_storno_sec(book, 1000.0, 1000.0), window)
+                self.assertEqual(pe._remaining_storno_sec(book, 1000.0, 1015.0), window - 15.0)
+                self.assertEqual(pe._remaining_storno_sec(book, 1000.0, 1000.0 + window + 1.0), 0.0)
+                self.assertEqual(pe._resolve_leg1_storno_deadline(book, 1000.0), 1000.0 + window)
+
+                # Receipt deadline tighter than fixed window wins.
+                tight = 1000.0 + 25.0
+                self.assertEqual(
+                    pe._resolve_leg1_storno_deadline(book, 1000.0, ticket_deadline_at=tight),
+                    tight,
+                )
+                self.assertEqual(
+                    pe._remaining_storno_sec(book, 1000.0, 1005.0, ticket_deadline_at=tight),
+                    20.0,
+                )
+
+                # Receipt deadline looser than fixed window is still capped by fixed window.
+                loose = 1000.0 + window + 120.0
+                self.assertEqual(
+                    pe._resolve_leg1_storno_deadline(book, 1000.0, ticket_deadline_at=loose),
+                    1000.0 + window,
+                )
+
+                # Event start earlier than deadline clamps both helpers.
+                early_start = 1000.0 + 18.0
+                self.assertEqual(
+                    pe._resolve_leg1_storno_deadline(book, 1000.0, event_start_at=early_start),
+                    early_start,
+                )
+                self.assertEqual(
+                    pe._remaining_storno_sec(book, 1000.0, 1008.0, event_start_at=early_start),
+                    10.0,
+                )
+                self.assertEqual(
+                    pe._remaining_storno_sec(book, 1000.0, early_start, event_start_at=early_start),
+                    0.0,
+                )
+
+    def test_conditional_window_none_books_zero_typeerror_and_fail_closed(self) -> None:
+        for book in ("TipsportSK", "MonacoBetSK"):
+            with self.subTest(book=book):
+                # Without explicit deadline and without storno_activated=True -> fail closed (0.0 / None), NO TypeError!
+                for act in (None, False):
+                    self.assertEqual(
+                        pe._remaining_storno_sec(book, 1000.0, 1000.0, storno_activated=act),
+                        0.0,
+                    )
+                    self.assertIsNone(
+                        pe._resolve_leg1_storno_deadline(book, 1000.0, storno_activated=act)
+                    )
+
+                # Explicit ticket deadline works (and clamps to event_start_at if earlier).
+                self.assertEqual(
+                    pe._resolve_leg1_storno_deadline(book, 1000.0, ticket_deadline_at=1045.0),
+                    1045.0,
+                )
+                self.assertEqual(
+                    pe._resolve_leg1_storno_deadline(
+                        book, 1000.0, event_start_at=1020.0, ticket_deadline_at=1045.0
+                    ),
+                    1020.0,
+                )
+                self.assertEqual(
+                    pe._remaining_storno_sec(book, 1000.0, 1010.0, ticket_deadline_at=1045.0),
+                    35.0,
+                )
+                self.assertEqual(
+                    pe._remaining_storno_sec(
+                        book, 1000.0, 1010.0, event_start_at=1020.0, ticket_deadline_at=1045.0
+                    ),
+                    10.0,
+                )
+                # Explicit deadline but storno_activated=False still fails closed in _remaining_storno_sec.
+                self.assertEqual(
+                    pe._remaining_storno_sec(
+                        book, 1000.0, 1010.0, ticket_deadline_at=1045.0, storno_activated=False
+                    ),
+                    0.0,
+                )
+
+                # Confirmed storno_activated=True without explicit deadline -> 30s min window (clamped by event_start_at).
+                self.assertEqual(
+                    pe._resolve_leg1_storno_deadline(book, 1000.0, storno_activated=True),
+                    1030.0,
+                )
+                self.assertEqual(
+                    pe._remaining_storno_sec(book, 1000.0, 1005.0, storno_activated=True),
+                    25.0,
+                )
+                self.assertEqual(
+                    pe._resolve_leg1_storno_deadline(
+                        book, 1000.0, event_start_at=1012.0, storno_activated=True
+                    ),
+                    1012.0,
+                )
+                self.assertEqual(
+                    pe._remaining_storno_sec(
+                        book, 1000.0, 1005.0, event_start_at=1012.0, storno_activated=True
+                    ),
+                    7.0,
+                )
+                # Event already started at acceptance -> None / 0.0.
+                self.assertIsNone(
+                    pe._resolve_leg1_storno_deadline(
+                        book, 1000.0, event_start_at=999.0, storno_activated=True
+                    )
+                )
+
+    def test_non_cancellable_and_unknown_books_fail_closed(self) -> None:
+        for book in ("Synottip", "Stake", "UnknownBook"):
+            with self.subTest(book=book):
+                self.assertEqual(
+                    pe._remaining_storno_sec(book, 1000.0, 1000.0, storno_activated=True, ticket_deadline_at=1500.0),
+                    0.0,
+                )
+                self.assertIsNone(
+                    pe._resolve_leg1_storno_deadline(
+                        book, 1000.0, storno_activated=True, ticket_deadline_at=1500.0
+                    )
+                )
 
 
 if __name__ == "__main__":
