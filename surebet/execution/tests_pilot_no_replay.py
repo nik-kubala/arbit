@@ -6,13 +6,13 @@ import unittest
 from unittest.mock import MagicMock, Mock, patch
 
 from surebet.execution import pilot_exec_bridge as bridge
-from surebet.execution.tests_pilot_warm_parallel import _make_arb_opp
+from surebet.execution.tests_r38_receipts import dispatch_row
 
 
 class TestDispatchOnce(unittest.TestCase):
     def setUp(self):
         now = 1797418800.0
-        self.batch = [_make_arb_opp(now)]
+        self.batch = [dispatch_row(now)]
         self.engine = Mock()
         self.hours = {"enabled": True, "in_window": True}
         self.engine.get_status.return_value = {"mode": "dry_run", "active_hours": self.hours}
@@ -21,7 +21,7 @@ class TestDispatchOnce(unittest.TestCase):
     def test_internal_type_error_after_effect_is_not_replayed(self):
         entered = []
 
-        def execute(opp, *, now_ts, record_active_hours_skip=True):
+        def execute(opp, *, now_ts, expected_mode, dispatch_claim, record_active_hours_skip=True):
             entered.append(opp.opportunity_id)
             raise TypeError("after entry")
 

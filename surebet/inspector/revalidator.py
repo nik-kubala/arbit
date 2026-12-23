@@ -17,6 +17,7 @@ import logging
 import math
 import threading
 import time
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
@@ -106,6 +107,34 @@ def _opp_fingerprint(opp_rec: dict[str, Any]) -> str:
 def _num(v):
     return float(v) if (isinstance(v, (int, float)) and not isinstance(v, bool)
                         and math.isfinite(float(v))) else None
+
+
+def _selection_confirmed_at(selection, market, leg, result, started, now, cat, updated):
+    """The store and a mandatory refresh must independently prove the selected offer."""
+    stamp = contract.selection_stamp(selection)
+    if (stamp is None or cat is None or updated is None or not max(cat, updated) <= stamp <= now
+            or leg.get("native_role", selection.role) != selection.role
+            or sum(s.id == selection.id for s in market.selections) != 1):
+        return None
+    if result is None:
+        return stamp
+    if (result.status != refresh_mod.STATUS_REFRESHED or result.bookmaker != leg["bookmaker"]
+            or result.fixture_id != leg["fixture"] or stamp < started
+            or not isinstance(result.markets, Mapping)):
+        return None
+    ack = result.markets.get(market.id)
+    if not isinstance(ack, Mapping) or ack.get("status") != contract.OPEN or ack.get("confirmation_trusted") is not True:
+        return None
+    sid = selection.id
+    for field in ("prices", "selection_statuses", "selection_roles", "selection_confirmed_at"):
+        if not isinstance(ack.get(field), Mapping) or sid not in ack[field]:
+            return None
+    price, received = ack["prices"][sid], _num(ack["selection_confirmed_at"][sid])
+    if (not contract.valid_price(price) or price != selection.price or ack["selection_statuses"][sid] != contract.OPEN
+            or ack["selection_roles"][sid] != selection.role or received != stamp):
+        return None
+    return stamp
+
 
 def _leg_key(leg: dict, fixture_key: str) -> tuple:
     return (leg.get("bookmaker"), leg.get(fixture_key) or leg.get("fixture_id") or leg.get("fixture"),
@@ -214,6 +243,28 @@ class ArbRevalidator:
     def _hub_snapshot(self, now: float):
         snap_fn = getattr(self.hub, "snapshot", None)
         return snap_fn(now) if callable(snap_fn) else nullcontext()
+
+    def pilot_still_current(self, proofs, now):
+        """Recheck native continuity and the offered price after a blocking broker call."""
+        with self._hub_snapshot(now):
+            for p in proofs:
+                current = self.hub.current_fixture(p["bookmaker"], p["source"], p["fixture_id"], now,
+                                                   market_id=p["market_id"])
+                if not current or current[2] != p["continuity"] or (current[1] is not None and current[1] <= now):
+                    return False
+                fx = current[0]
+                m = next((x for x in fx.markets if x.id == p["market_id"]), None)
+                if fx.live or fx.status != contract.OPEN or not m or m.status != contract.OPEN:
+                    return False
+                s = next((x for x in m.selections if x.id == p["selection_id"]), None)
+                if not s or not s.offered or s.price != p["price"] or s.role != p["native_role"]:
+                    return False
+                stamp = contract.selection_stamp(s)
+                cat, _ = contract.market_confirmed_at(fx, m, strict=True)
+                if (stamp is None or cat is None or not max(p["pilot_confirmed_at"], cat) <= stamp <= now
+                        or now - cat > (m.max_age if m.max_age is not None else fx.max_age)):
+                    return False
+        return True
 
     def _next_generation(self, opp_key: str) -> int:
         with self._lock:
@@ -487,6 +538,9 @@ class ArbRevalidator:
                            deduplicated=True)
         try:
             res = self.hub.refresh_market(bookmaker, source, req)
+            # Followers replace the leader's request ID. Strip unbound evidence before sharing.
+            if res.request_id != req.request_id or res.candidate_id != req.candidate_id:
+                res = replace(res, markets={})
             box[0] = res
             return res
         finally:
@@ -938,7 +992,10 @@ class ArbRevalidator:
                                              "confirmed_at": cat, "quote_age_sec": quote_age})
                         continue
                     refreshed_prices.append(float(s.price))
+                    stamp = _selection_confirmed_at(s, m, leg, rres, started_at, now_done, cat, quote_updated)
                     leg_statuses.append({**base, "quote_updated_at": quote_updated,
+                                         "selection_confirmed_at": stamp, "native_role": s.role, "continuity": cur[2],
+                                         "pilot_confirmed_at": stamp if len(legs) == 2 else None,
                                          "status": rres.status if rres is not None else refresh_mod.STATUS_FRESH_ENOUGH,
                                          "price": float(s.price), "confirmed_at": cat, "quote_age_sec": quote_age})
 

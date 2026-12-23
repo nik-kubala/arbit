@@ -58,7 +58,7 @@ BOOST_READ_SEC = 5.0           # celé telo POST do tohto času, inak 400 (pomal
 def _with_health(b: Batch, health: Health) -> Batch:
     if type(b) is Batch:
         return Batch(b.bookmaker, b.source, b.epoch, b.seq, b.kind, b.at, health, b.after, b.fixtures,
-                     b.removed, b.confirmed, b.coverage, b.schema, b.market_confirmed)
+                     b.removed, b.confirmed, b.coverage, b.schema, b.market_confirmed, b.selection_confirmed)
     return replace(b, health=health)
 
 

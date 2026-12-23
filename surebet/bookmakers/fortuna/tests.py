@@ -2479,6 +2479,51 @@ def test_prematch_health_healthy_vs_degraded():
     assert err.usable is False and err.state == "error" and "http_500" in err.reasons[0], err
 
 
+def test_selection_observation_evidence():
+    """Selection.extra['confirmed_at'] nesie čas prijatia surovej odpovede, ktorá niesla presný OPEN kurz+ID:
+    len PREMATCH, len natívne platný OPEN výber, hodnota z raw inputu pred merge (nie obálkový čas zápasu)."""
+    fx = FFixture(id="ufo:mtch:evidence", name="A - B", sport_id="ufo:sprt:00",
+                  participants=(Participant("A", 1), Participant("B", 2)))
+    overview = FMarket("m-ov", fx.id, "1x2", "1X2", "OPEN", 1000.0, "overview",
+                       outcomes=(FOutcome("o1", "A", 2.0, market_id="m-ov"),
+                                 FOutcome("o2", "X", 3.0, market_id="m-ov"),
+                                 FOutcome("o3", "B", 4.0, display_type="SUSPENDED", market_id="m-ov"),
+                                 FOutcome("o4", "B2", None, market_id="m-ov")))
+    detail = FMarket("m-de", fx.id, "1x2", "1X2", "OPEN", 2000.0, "detail",
+                     outcomes=(FOutcome("o1", "A", 2.1, market_id="m-de"),))
+    out = mapping.fixture(fx, "Liga", (overview, detail), live=False, confirmed_at=3000.0, max_age=60.0,
+                          market_time=lambda m: (m.received_at, 60.0))
+    by_id = {m.id: m for m in out.markets}
+    # Prehľad a detail nesú vlastný raw-input čas; stamp sa zhoduje s potvrdením trhu z toho istého zdroja.
+    assert by_id["m-ov"].confirmed_at == 1000.0 and by_id["m-de"].confirmed_at == 2000.0
+    ov = {s.id: s for s in by_id["m-ov"].selections}
+    assert ov["o1"].extra["confirmed_at"] == 1000.0 and ov["o2"].extra["confirmed_at"] == 1000.0
+    assert "confirmed_at" not in ov["o3"].extra        # SUSPENDED: dôkaz ho neoživí
+    assert "confirmed_at" not in ov["o4"].extra        # OPEN bez platného kurzu
+    assert by_id["m-de"].selections[0].extra["confirmed_at"] == 2000.0
+    # Obálkový čas zápasu (3000.0) sa na výbery nenalepí.
+    assert all(s.extra.get("confirmed_at") != 3000.0 for m in out.markets for s in m.selections)
+    # LIVE: dôkaz publikácie je len PREMATCH.
+    live_out = mapping.fixture(fx, "Liga", (overview,), live=True, confirmed_at=3000.0, max_age=60.0)
+    assert all("confirmed_at" not in s.extra for s in live_out.markets[0].selections)
+    # received_at <= 0 nie je dôkaz pozorovania.
+    zero = FMarket("m-zero", fx.id, "1x2", "1X2", "OPEN", 0.0, "detail",
+                   outcomes=(FOutcome("o1", "A", 2.0, market_id="m-zero"),))
+    zero_out = mapping.fixture(fx, "Liga", (zero,), live=False, confirmed_at=3000.0, max_age=60.0)
+    assert "confirmed_at" not in zero_out.markets[0].selections[0].extra
+    # Compat: _selection bez explicitného argumentu nedáva dôkaz.
+    assert "confirmed_at" not in mapping._selection(FOutcome("o9", "A", 2.0), "home").extra
+    # market() priamo odvodí dôkaz z received_at (PREMATCH); LIVE bráni explicitný aj natívny gate.
+    direct = mapping.market(fx, overview)
+    assert direct.selections[0].extra["confirmed_at"] == 1000.0
+    assert "confirmed_at" not in direct.selections[2].extra     # SUSPENDED ani pri odvodenom čase
+    assert "confirmed_at" not in mapping.market(fx, overview, live=True).selections[0].extra
+    ws_market = FMarket("m-ws", fx.id, "1x2", "1X2", "OPEN", 1000.0, "ws-market",
+                        outcomes=(FOutcome("o1", "A", 2.0, market_id="m-ws"),))
+    assert "confirmed_at" not in mapping.market(fx, ws_market).selections[0].extra
+    assert "confirmed_at" not in mapping.market(fx, ws_market, live=False).selections[0].extra
+
+
 def run() -> None:
     test_mapping_name_rules_per_sport()
     test_mapping_production_rules_fail_closed()
@@ -2510,6 +2555,7 @@ def run() -> None:
     test_wave1_http_redirects_fail_closed()
     test_fuzz_mapping_regressions()
     test_wave2b_oddeven_and_corners()
+    test_selection_observation_evidence()
     labels = [label for label, _fixtures in recorded()]
     print(f"Fortuna adaptér (kontrakt, zhoda so starou cestou, správanie): testy prešli – OK; "
           f"`recorded()` pokrýva {len(labels)} zachytení")

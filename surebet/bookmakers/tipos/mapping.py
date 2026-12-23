@@ -831,7 +831,7 @@ def _status(*states: Any) -> str:
     return out
 
 
-def selection(raw: Mapping[str, Any], role: str | None) -> Selection:
+def selection(raw: Mapping[str, Any], role: str | None, confirmed_at: float | None = None) -> Selection:
     """Kurz 0/1 (LIVE „State 3, Rate 0“) = mimo ponuky: price None, pôvodná hodnota v `extra`."""
     rate, state = raw.get("Rate"), raw.get("State") or 0
     price: float | None = None
@@ -845,16 +845,20 @@ def selection(raw: Mapping[str, Any], role: str | None) -> Selection:
             if valid_price(rounded):
                 price = rounded
     ok = price is not None
+    status = _status(state)
     extra = {k: v for k, v in (("state", None if state in _OPEN_STATES else state),
                                ("rate", None if ok else rate)) if v is not None}
+    if confirmed_at is not None and ok and status == OPEN:
+        # Dôkaz pozorovania: čas prijatia surovej odpovede nesúcej tento OPEN kurz+ID (pred merge).
+        extra["confirmed_at"] = confirmed_at
     sid = _clean_id(raw.get("TipID")) or str(raw.get("TipID"))
-    return Selection(sid, sys.intern(str(raw.get("Name") or "")), price, _status(state), role, extra)
+    return Selection(sid, sys.intern(str(raw.get("Name") or "")), price, status, role, extra)
 
 
 def market(sport_id: str, group: Mapping[str, Any], game: Mapping[str, Any], detail: Mapping[str, Any],
            home: str | None, away: str | None, observed_at: float, transport: str, *,
            confirmed_at: float | None = None, partial: bool = False,
-           overview_request_id: str | None = None) -> Market:
+           overview_request_id: str | None = None, selection_confirmed_at: float | None = None) -> Market:
     type_id = sys.intern(type_of(game))
     name = sys.intern(str(game.get("Name") or detail.get("Name") or ""))
     raw_odds = detail.get("OddsList")
@@ -884,7 +888,7 @@ def market(sport_id: str, group: Mapping[str, Any], game: Mapping[str, Any], det
         if sid is None or sid in seen_sids:
             continue
         seen_sids.add(sid)
-        sels.append(selection(o, roles.get(sid) if sem else None))
+        sels.append(selection(o, roles.get(sid) if sem else None, selection_confirmed_at))
     mid = _clean_id(detail.get("ID")) or str(detail.get("ID"))
     return Market(mid, name, tuple(sels),
                   type_id=type_id, status=status, semantics=sem, note=sys.intern(note) if note else None,
@@ -893,7 +897,7 @@ def market(sport_id: str, group: Mapping[str, Any], game: Mapping[str, Any], det
 
 def _markets(sport_id: str, event: Mapping[str, Any], home: str | None, away: str | None, observed_at: float,
              transport: str, *, confirmed_at: float | None = None, partial: bool = False,
-             overview_request_id: str | None = None) -> tuple[Market, ...]:
+             overview_request_id: str | None = None, selection_confirmed_at: float | None = None) -> tuple[Market, ...]:
     """Všetky detaily zápasu. Skupina „NOVÉ“ opakuje detaily z iných skupín s rovnakým ID -> berie sa prvý."""
     seen: set[str] = set()
     out = []
@@ -921,7 +925,8 @@ def _markets(sport_id: str, event: Mapping[str, Any], home: str | None, away: st
                 seen.add(did)
                 out.append(market(sport_id, group, game, detail, home, away, observed_at, transport,
                                   confirmed_at=confirmed_at, partial=partial,
-                                  overview_request_id=overview_request_id))
+                                  overview_request_id=overview_request_id,
+                                  selection_confirmed_at=selection_confirmed_at))
     return tuple(out)
 
 def _teams(name: str) -> tuple[str | None, str | None]:
@@ -968,13 +973,15 @@ def prematch(sport_id: str, path: tuple[Mapping[str, Any], ...], event: Mapping[
         extra["header_only_confirm"] = True
         extra["partial_overview"] = True
     eff_market_ts = market_confirmed_at if market_confirmed_at is not None else (confirmed_at if not complete else None)
+    selection_ts = observed_at if type(observed_at) in (int, float) and math.isfinite(observed_at) and observed_at > 0 else None
     declared = event.get("DetailCount")
     comp_id = _clean_id(league[-1].get("Id")) if league else None
     return Fixture(
         id=fid, name=name, sport_raw=sys.intern(str(sport_id)), confirmed_at=confirmed_at, max_age=max_age,
         markets=_markets(sport_id, event, home, away, observed_at, transport,
                          confirmed_at=eff_market_ts, partial=not complete,
-                         overview_request_id=overview_request_id),
+                         overview_request_id=overview_request_id,
+                         selection_confirmed_at=selection_ts),
         sport=SPORTS.get(sport_id),
         competition=" / ".join(str(b.get("Name")) for b in league if b.get("Name")),
         competition_id=comp_id,

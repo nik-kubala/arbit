@@ -27,6 +27,7 @@ from surebet.execution.adapters.base import (
     SubmitLegResult,
 )
 from surebet.execution.journal import ExecutionJournal
+from surebet.execution.tests_r38_receipts import synthetic_pair
 from surebet.execution.pilot_contracts import PilotAttemptStatus, PilotSessionStatus, SessionHealthResult
 from surebet.execution.pilot_engine import PilotEngine
 from surebet.execution.pilot_exec_bridge import (
@@ -412,11 +413,15 @@ class TestPilotR213Integration(unittest.TestCase):
                 gks_diag["market"] = "h2h"
                 gks_diag["label"] = "GKS Katowice - Kedzierzyn Kozle"
                 gks_diag["event"].update({"sport": "volleyball", "home": "GKS Katowice", "away": "Kedzierzyn Kozle"})
-                # Test exact live ArbSearch leg["updated"] timestamp format (no confirmed_at on raw leg!)
-                gks_diag["legs"][0].pop("confirmed_at", None)
-                gks_diag["legs"][1].pop("confirmed_at", None)
+                # Detection-only rows have updated, never a pilot receipt.
+                for leg in gks_diag["legs"]:
+                    leg.pop("confirmed_at")
                 gks_diag["legs"][0].update({"updated": now - 3.0, "event_name": "GKS Katowice - Kedzierzyn Kozle", "outcome": "home"})
                 gks_diag["legs"][1].update({"updated": now - 3.0, "event_name": "GKS Katowice – Kedzierzyn-Kozle", "outcome": "away"})
+                self.assertIsNone(disp.process_batch([gks_diag], now_ts=now))
+                self.assertEqual(store.build_status(now_ts=now)["last_skip"]["reason_code"], "selection_proof_missing")
+                self.assertFalse(store.list_attempts())
+                gks_diag = synthetic_pair(gks_diag, now - 1)
                 res_v = disp.process_batch([gks_diag], now_ts=now)
                 self.assertIsNone(res_v)
                 st_v = store.build_status(now_ts=now)
@@ -433,7 +438,7 @@ class TestPilotR213Integration(unittest.TestCase):
                 # 1b. Explicitly blocked / mismatched identity stays HARD-BLOCKED even when allow_unverified_pilot=True!
                 blocked_pair = _make_skjern_opp(now, identity_verified=False, identity_provisional=True, settlement="unverified")
                 blocked_pair["identity_blocked"] = True
-                res_b = disp.process_batch([blocked_pair], now_ts=now)
+                res_b = disp.process_batch([synthetic_pair(blocked_pair, now - 1)], now_ts=now)
                 self.assertIsNone(res_b)
                 self.assertEqual(len(bm_mgr.adapters["FortunaSK"].submit_calls), 0)
 
@@ -457,20 +462,21 @@ class TestPilotR213Integration(unittest.TestCase):
 
                 # 2. INCOMPATIBLE settlement -> HARD-BLOCKED & recorded as incompatible_settlement!
                 incompat = _make_skjern_opp(now, identity_verified=True, settlement="incompatible")
-                res_i = disp.process_batch([incompat], now_ts=now)
+                res_i = disp.process_batch([synthetic_pair(incompat, now - 1)], now_ts=now)
                 self.assertIsNone(res_i)
                 st_i = store.build_status(now_ts=now)
                 self.assertEqual(st_i["last_skip"]["reason_code"], "incompatible_settlement")
 
                 # 3. Missing match_url -> skipped cleanly before touching browser!
                 no_url = _make_skjern_opp(now, fortuna_url=None)
-                res_u = disp.process_batch([no_url], now_ts=now)
+                res_u = disp.process_batch([synthetic_pair(no_url, now - 1)], now_ts=now)
                 self.assertIsNone(res_u)
                 self.assertEqual(store.build_status(now_ts=now)["last_skip"]["reason_code"], "missing_match_url")
 
                 # 4. Eligible Skjern-like unverified arb -> executes FULL DRY-RUN through exec-broker!
                 self.assertTrue(client.warm_sync(True, blocking=True)["ok"])
                 skjern = _make_skjern_opp(now, identity_verified=True, settlement="unverified")
+                skjern = synthetic_pair(skjern, now - 1)
                 res_ok = disp.process_batch([skjern], now_ts=now)
                 self.assertIsNotNone(res_ok)
                 assert res_ok is not None
@@ -571,7 +577,7 @@ class TestPilotR213Integration(unittest.TestCase):
                     now_ts=now,
                 )
                 disp = PilotArbDispatcher(engine, attempt_cooldown_sec=0.0, skip_dedup_sec=0.0)
-                res = disp.process_batch([_make_skjern_opp(now)], now_ts=now)
+                res = disp.process_batch([synthetic_pair(_make_skjern_opp(now), now - 1)], now_ts=now)
                 self.assertIsNotNone(res)
                 assert res is not None
                 self.assertFalse(res.allowed)

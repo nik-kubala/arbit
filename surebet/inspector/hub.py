@@ -36,7 +36,7 @@ from ..arbitrage import BOOK_FAMILY
 from ..ingestion import bridge, coverage, deeplink, registry
 from ..ingestion.adapter import BookmakerInfo
 from ..ingestion.contract import OPEN, SNAPSHOT, ContractError, Fixture, Health, from_json
-from ..ingestion.store import DUPLICATE, REJECTED, Applied, OddsStore, SourceView, candidate_index_keys, identity_index_keys
+from ..ingestion.store import APPLIED, DUPLICATE, REJECTED, Applied, OddsStore, SourceView, candidate_index_keys, identity_index_keys
 from ..ingestion.wire import MAX_CLOCK_SKEW_SEC, TOKEN_HEADER, clock_skew, read_changes
 from . import bandwidth
 from . import rates as rate_metrics
@@ -404,6 +404,8 @@ class Hub:
         self._local = threading.local()
         self._stop = threading.Event()
         self._started = False
+        self._change_lock = threading.Lock()
+        self._change_listeners = []
         self._quality_history = quality.QualityHistory(self.history_dir)
         self._traffic = bandwidth.TrafficHistory(self.history_dir)
         self._quality_resources = ResourceSampler()
@@ -473,6 +475,20 @@ class Hub:
 
     # ------------------------------------------------------------------ čítanie exportov
 
+    def add_change_listener(self, listener):
+        """Register a callback invoked after a batch is committed, never under lane locks."""
+        with self._change_lock:
+            self._change_listeners.append(listener)
+
+    def _notify_change(self) -> None:
+        with self._change_lock:
+            listeners = tuple(self._change_listeners)
+        for listener in listeners:
+            try:
+                listener()
+            except Exception:
+                log.debug("Hub change listener zlyhal", exc_info=True)
+
     def start(self) -> None:
         self._started = True
         for ln in self.lanes():
@@ -491,6 +507,8 @@ class Hub:
         if self._stop.is_set() and not self._lanes:
             return
         self.stop()
+        with self._change_lock:
+            self._change_listeners.clear()
         if self._quality_thread is not None:
             self._quality_thread.join()
         with self._lock:
@@ -797,6 +815,8 @@ class Hub:
             ln.wait_sec += waited
             ln.ingest_sec += time.perf_counter() - started - waited
             ln.last_batch = ln.last_at[b.source] = self._clock()
+        if applied.status == APPLIED and bool(b.kind == SNAPSHOT or b.fixtures or b.removed):
+            self._notify_change()
         return applied
 
     # ------------------------------------------------------------------ príjem od producentov (push)

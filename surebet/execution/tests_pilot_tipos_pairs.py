@@ -39,7 +39,8 @@ class TiposDryPairs(unittest.TestCase):
                               hud_event_url=None)
         raw['legs'].reverse()
         dispatch = PilotArbDispatcher(self.engine, clock=lambda: NOW)
-        return dispatch.process_batch([raw], now_ts=NOW)
+        from .tests_r38_receipts import synthetic_pair
+        return dispatch.process_batch([synthetic_pair(raw, NOW - 1)], now_ts=NOW)
 
     def check_pair(self, partner):
         result = self.run_pair(partner)

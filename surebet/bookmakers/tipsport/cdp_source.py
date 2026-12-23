@@ -1078,8 +1078,24 @@ class CaptureSource:
                     return False
                 at = ev["started"] if ev["started"] is not None else ev["captured"]
                 low, top = min(low, at), max(top, at)
-            if low != markets[i].confirmed_at:
-                markets[i], moved = replace(markets[i], confirmed_at=low), True
+            m = markets[i]
+            sels = None
+            for j, sel in enumerate(m.selections):
+                ev = cells.get(int(sel.id))
+                if not ev or str(ev["event_id"]) != m.id or ev["price"] != sel.price:
+                    return False
+                cell = sel.extra.get("cdp", {})
+                at = ev["started"] if ev["started"] is not None else ev["captured"]
+                if cell.get("confirmed_at") != at:
+                    if sels is None:
+                        sels = list(m.selections)
+                    meta = {**cell, "confirmed_at": at, "captured_at": ev["captured"],
+                            "request_started_at": ev["started"], "legacy": ev["started"] is None,
+                            "channel": ev["channel"]}
+                    sels[j] = replace(sel, extra={**sel.extra, "cdp": meta})
+            if low != m.confirmed_at or sels is not None:
+                markets[i] = replace(m, confirmed_at=low, selections=tuple(sels) if sels else m.selections)
+                moved = True
         if moved or top != fx.confirmed_at:
             state["export"] = replace(fx, confirmed_at=top, markets=tuple(markets))
             if moved:
@@ -1142,7 +1158,7 @@ class CaptureSource:
             fixtures = [(eid, fx) for eid, fx in fixtures if fx is not None]
             if not fixtures and not self._exported:
                 return []
-            items = [Item(eid, state["token"], fx.confirmed_at, lambda fx=fx: fx, state["mtimes"])
+            items = [Item(eid, state["token"], fx.confirmed_at, lambda fx=fx: fx, state["mtimes"], fx)
                      for eid, fx in fixtures for state in (self._fixtures[eid],)]
             pending = sum(1 for eid, state in self._fixtures.items()
                           if not self._detail_fresh(state, now))

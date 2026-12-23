@@ -377,14 +377,16 @@ def _build_engine(
 
 
 class TestBridgeFixtureIdAndAlertable(unittest.TestCase):
-    def test_fixture_id_populates_confirmed_at_without_cross_leg_leak(self) -> None:
-        raw = _lane_view_opp(now=T0, leg_confirmed_at=T0 - 4.0)
-        # Mismatch second leg's fixture_id so it must NOT get a timestamp.
+    def test_fixture_id_mismatch_rejects_pair_without_cross_leg_leak(self) -> None:
+        raw = _dispatch_row(now=T0, leg_confirmed_at=T0 - 4.0)
+        self.assertTrue(all(l.confirmed_at == T0 - 1 for l in
+                            arb_opp_to_pilot_opportunity(raw, now_ts=T0).legs))
+        # Mismatch second leg's fixture_id so the pair must lose its timestamps.
         raw["revalidation"]["legs"][1]["fixture_id"] = "fx-other"
         opp = arb_opp_to_pilot_opportunity(raw, now_ts=T0)
         self.assertIsNotNone(opp)
         assert opp is not None
-        self.assertEqual(opp.legs[0].confirmed_at, T0 - 4.0)
+        self.assertIsNone(opp.legs[0].confirmed_at)
         self.assertIsNone(opp.legs[1].confirmed_at)
         self.assertEqual(opp.extra["group_key"], "grp-oradea-ploiesti")
         self.assertEqual(opp.extra["klass"], "provisional")
@@ -813,8 +815,11 @@ class _StubEngine:
         del now_ts
         return {"mode": self.mode, "active_hours": {"enabled": False, "in_window": True}}
 
-    def execute_opportunity(self, opp: PilotOpportunity, *, now_ts: float | None = None, record_active_hours_skip: bool = True) -> PilotAttemptResult:
-        del record_active_hours_skip
+    def execute_opportunity(self, opp: PilotOpportunity, *, now_ts: float | None = None,
+                            record_active_hours_skip: bool = True, expected_mode=None,
+                            dispatch_claim=None) -> PilotAttemptResult:
+        assert expected_mode == self.mode
+        assert dispatch_claim is None or dispatch_claim(now_ts)
         self.executed.append((opp.opportunity_id, float(now_ts or 0.0)))
         return PilotAttemptResult(
             attempt_id=f"att-{len(self.executed)}",
@@ -830,13 +835,18 @@ class _StubEngine:
         return kwargs
 
 
+def _dispatch_row(**kw):
+    from .tests_r38_receipts import synthetic_pair
+    return synthetic_pair(_lane_view_opp(**kw), kw["now"] - 1)
+
+
 class TestDispatcherCooldownAndSkipRetention(unittest.TestCase):
     def test_reserved_dry_run_defer_throttles_retries_without_300s_dedup(self) -> None:
         for reason in ("single_flight_busy", "cpu_psi_guard", "mem_guard"):
             with self.subTest(reason=reason):
                 eng = _StubEngine()
                 disp = PilotArbDispatcher(eng, skip_dedup_sec=0.0, dry_run_match_spacing_sec=0.0)
-                opp = _lane_view_opp(now=T0, fixture1="101", fixture2="201", group_key="grp-A", profit=3.0)
+                opp = _dispatch_row(now=T0, fixture1="101", fixture2="201", group_key="grp-A", profit=3.0)
                 from unittest.mock import patch
                 deferred = PilotAttemptResult(
                     attempt_id="reserved", execution_id="exec", mode="DRY_RUN",
@@ -852,8 +862,8 @@ class TestDispatcherCooldownAndSkipRetention(unittest.TestCase):
     def test_dry_run_30s_cooldown_and_300s_opp_dedup(self) -> None:
         eng = _StubEngine(mode="dry_run")
         disp = PilotArbDispatcher(eng, skip_dedup_sec=0.0, dry_run_match_spacing_sec=0.0)
-        opp_a = _lane_view_opp(now=T0, fixture1="101", fixture2="201", group_key="grp-A", profit=3.0)
-        opp_b = _lane_view_opp(now=T0, fixture1="102", fixture2="202", group_key="grp-B", profit=2.5)
+        opp_a = _dispatch_row(now=T0, fixture1="101", fixture2="201", group_key="grp-A", profit=3.0)
+        opp_b = _dispatch_row(now=T0, fixture1="102", fixture2="202", group_key="grp-B", profit=2.5)
 
         res1 = disp.process_batch([opp_a, opp_b], now_ts=T0)
         self.assertIsNotNone(res1)
@@ -877,13 +887,21 @@ class TestDispatcherCooldownAndSkipRetention(unittest.TestCase):
     def test_live_keeps_30s_cooldown_and_no_opp_dedup(self) -> None:
         eng = _StubEngine(mode="live")
         disp = PilotArbDispatcher(eng, skip_dedup_sec=0.0)
-        opp_a = _lane_view_opp(now=T0, fixture1="101", fixture2="201", group_key="grp-A")
+        def dispatch(t):
+            row = _dispatch_row(now=t, fixture1="101", fixture2="201", group_key="grp-A",
+                                 identity_verified=True, identity_provisional=False, klass="confirmed",
+                                 settlement="verified", settlement_status="compatible",
+                                 settlement_tiers={"completed": "verified", "postponement": "verified"},
+                                 reval_status="confirmed")
+            row["publication_verified"] = True
+            row["revalidation"]["pilot"] = True
+            return disp.process_batch([row], now_ts=t, is_current=lambda key: key == row["key"])
 
-        self.assertIsNotNone(disp.process_batch([opp_a], now_ts=T0))
-        self.assertIsNone(disp.process_batch([opp_a], now_ts=T0 + 10.0))
+        self.assertIsNotNone(dispatch(T0))
+        self.assertIsNone(dispatch(T0 + 10.0))
         self.assertEqual(eng.skips[-1]["reason_code"], "cooldown_active")
-        # 31s later: same opp allowed immediately (no 300s DRY-RUN dedup in LIVE).
-        self.assertIsNotNone(disp.process_batch([opp_a], now_ts=T0 + 31.0))
+        # 31s later: fresh proof for same opp allowed immediately (no DRY-RUN dedup in LIVE).
+        self.assertIsNotNone(dispatch(T0 + 31.0))
         self.assertEqual(len(eng.executed), 2)
 
     def test_pilot_skips_retains_50_rows_while_default_read_is_10(self) -> None:

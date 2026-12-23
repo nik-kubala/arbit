@@ -51,7 +51,7 @@ from surebet.execution.tests_pilot_r21_3 import (
     _ExecBrokerThread,
     _FakeBrowserManager,
 )
-from surebet.ingestion import bridge
+from surebet.ingestion import bridge, contract, refresh
 from surebet.ingestion.contract import (
     NOT_APPLICABLE,
     OPEN,
@@ -198,12 +198,22 @@ def _make_arb_search(hub: Hub, tmpdir: Path, dispatcher: PilotArbDispatcher) -> 
         interval=60.0,
         profiles=profiles,
         history=None,
-        revalidator=None,
+        revalidator=arb_mod.ArbRevalidator(hub, clock=lambda: NOW, auto_enabled=True),
     )
-    search.revalidator = None
     search.running = True
     search.pilot_dispatcher = dispatcher
     return search
+
+
+def _offline_refresh(hub):
+    def respond(book, source, req):
+        fx = hub.current_fixture(book, source, req.fixture_id, NOW, market_id=req.market_ids[0])[0]
+        markets, matched, offered = refresh.extract_market_confirmations(
+            fx, market_ids=req.market_ids, selection_ids=req.selection_ids)
+        return refresh.RefreshResult(req.request_id, req.candidate_id, book, req.fixture_id,
+                                     refresh.STATUS_REFRESHED, markets=markets,
+                                     matched_requested_markets=matched, matched_requested_selections=offered)
+    return respond
 
 
 def _drain_dispatcher(dispatcher: PilotArbDispatcher, timeout: float = 5.0) -> None:
@@ -405,7 +415,7 @@ class TestR31dEndToEndFeederReplay(unittest.TestCase):
         mode: str = "DRY_RUN",
         live_odds: dict[str, str] | None = None,
     ):
-        """Feed real Fixtures through Hub -> ArbSearch.run_once -> PilotArbDispatcher -> PilotEngine -> exec-broker."""
+        """Replay the ordinary revalidator and actual paired projection into the offline broker."""
         snap = EvidenceSnapshot(NOW, True, (), frozenset())
         with tempfile.TemporaryDirectory(prefix="r31d_replay_") as td:
             td_p = Path(td)
@@ -493,9 +503,29 @@ class TestR31dEndToEndFeederReplay(unittest.TestCase):
                 )
                 dispatcher.start()
                 try:
-                    hub = _make_hub(td_p, fixtures_by_book)
+                    # Synthetic positive replay only. Native mapping parity is tested separately below.
+                    observed = {
+                        book: [replace(f, confirmed_at=NOW, markets=tuple(
+                            replace(m, confirmed_at=NOW, selections=tuple(
+                                replace(s, extra={**s.extra, "confirmed_at": NOW}) for s in m.selections))
+                            for m in f.markets)) for f in fixtures]
+                        for book, fixtures in fixtures_by_book.items()
+                    }
+                    hub = _make_hub(td_p, observed)
                     search = _make_arb_search(hub, td_p, dispatcher)
-                    search.run_once()
+                    with mock.patch.object(hub, "refresh_market", side_effect=_offline_refresh(hub)):
+                        try:
+                            search.run_once()
+                            rev = search.revalidator
+                            with rev._lock:
+                                self.assertTrue(rev._lock.wait_for(lambda: not rev._inflight_opps, timeout=3))
+                            with mock.patch.object(dispatcher, "notify_opportunities",
+                                                   wraps=dispatcher.notify_opportunities) as delivery:
+                                search._notify_pilot_dispatcher()
+                            rows, = delivery.call_args.args
+                            self.assertTrue(all(r["revalidation"].get("pilot") for r in rows))
+                        finally:
+                            search.revalidator.close()
                     _drain_dispatcher(dispatcher)
                     lane_opps = list(search.lanes["A"].view(True, history_ctx={}))
                 finally:
@@ -515,6 +545,101 @@ class TestR31dEndToEndFeederReplay(unittest.TestCase):
                     for p in sorted(audit_dir.glob("*/attempt.json"))
                 ]
                 return lane_opps, attempts, skips, audit_files, bm_mgr
+
+    def test_native_fortuna_nike_auto_manual_parity_without_selection_stamps(self):
+        self._standard_publication(stamped=False)
+
+    def test_stamped_three_second_pair_keeps_ordinary_auto_and_manual_publication(self):
+        self._standard_publication(stamped=True)
+
+    def _standard_publication(self, *, stamped):
+        from surebet.bookmakers.fortuna import mapping as fortuna
+        from surebet.bookmakers.fortuna.tests import FOutcome
+        from surebet.bookmakers.nike import mapping as nike
+        from .tests_r27f_telegram_parity import _StubEngine
+
+        # Replay new and pre-R39 source payloads through the same ordinary confirmation path.
+        def mapped(book, mid, prices, at, seq):
+            selections = []
+            for side, price in zip(("home", "away"), prices):
+                if book == "FortunaSK":
+                    sel = fortuna._selection(FOutcome(side, side, price, market_id=mid), side,
+                                             at if stamped else None)
+                else:
+                    sel = nike._selection({"name": side, "odds": price, "enabled": True, "locked": False},
+                                          side, OPEN, at if stamped else None)
+                    sel = replace(sel, role=side)
+                selections.append(sel)
+            fx = _mk_fx_with_market(
+                book, "ufo:mtch:1yp-1nq" if book == "FortunaSK" else "1021224100",
+                "tabletennis", "Pietraszko L.", "Mleczko B.", "TT Elite Series",
+                "sportradar" if book == "FortunaSK" else "nike-betradar", "999001",
+                mid=mid, mname="Víťaz", selections=tuple(selections),
+                semantics=Semantics(WINNER, 2, scope=NOT_APPLICABLE), confirmed_at=at)
+            wire = contract.to_json(Batch(book, SOURCE, "r31d-test", seq, SNAPSHOT, at,
+                                          Health(True, "ok", ttl=600), fixtures=(fx,)))
+            decoded = contract.from_json(json.loads(json.dumps(wire)))
+            for sel in decoded.fixtures[0].markets[0].selections:
+                self.assertEqual(sel.extra.get("confirmed_at"), at if stamped else None)
+            return decoded
+
+        markets = {"FortunaSK": ("m1", (1.84, 1.90)), "NikeSK": ("m2", (1.50, 2.60))}
+        observed = NOW - (3 if stamped else 1)
+        fixtures = {b: list(mapped(b, *args, observed, 0).fixtures) for b, args in markets.items()}
+        for mode in ("off", "dry_run"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as td, mock.patch.object(
+                    arb_mod, "evidence_snapshot", return_value=EvidenceSnapshot(NOW, True, (), frozenset())), \
+                    PilotStore(Path(td) / "pilot.sqlite3", env={"PHASE_B_LIVE_EXECUTION": "0"}) as store:
+                hub = _make_hub(Path(td), fixtures)
+                engine = _StubEngine(mode=mode)
+                engine.store, engine._env = store, {"PHASE_B_LIVE_EXECUTION": "0"}
+                store.update_config({"dry_run": mode == "dry_run", "live_enabled": False}, now_ts=NOW)
+                self.assertEqual(store.effective_mode(store.get_config(), master_env_live_allowed=False).value, mode)
+                disp = PilotArbDispatcher(engine, clock=lambda: NOW, require_match_urls=False)
+                search = _make_arb_search(hub, Path(td), disp)
+                try:
+                    def manual_response(book, source, req):
+                        # Separate, later offline snapshot, not an upstream observation.
+                        batch = mapped(book, *markets[book], NOW, 1)
+                        self.assertEqual(hub.lane(book).store.apply(batch).status, APPLIED)
+                        return _offline_refresh(hub)(book, source, req)
+
+                    with mock.patch.object(hub, "refresh_market", side_effect=TimeoutError) as calls:
+                        search.run_once()
+                        rev = search.revalidator
+                        with rev._lock:
+                            self.assertTrue(rev._lock.wait_for(lambda: not rev._inflight_opps, timeout=3))
+                        lane = search.lanes["A"]
+                        row, = lane.view(True, history_ctx={})
+                        self.assertEqual({leg["bookmaker"] for leg in row["legs"]}, {"FortunaSK", "NikeSK"})
+                        auto = row["revalidation"]
+                        calls.assert_not_called()
+                        calls.side_effect = manual_response
+                        manual = search.revalidate_opportunity(row["key"], force=True)["revalidation"]
+                        self.assertEqual(calls.call_count, 2)
+                        final, = lane.view(True, history_ctx={})
+                        for result, view, at in ((auto, row, observed), (manual, final, NOW)):
+                            self.assertTrue(view["identity_verified"])
+                            self.assertEqual(view["settlement"], "unverified")
+                            self.assertEqual(result["status"], "estimated")
+                            self.assertEqual(result["reason"], "fresh_estimate_not_guaranteed")
+                            self.assertTrue(result["quotes_fresh"])
+                            self.assertFalse(result["guarantee_verified"])
+                            self.assertFalse(view["actionable"])
+                            self.assertIs(view["publication_verified"], False)
+                            self.assertNotIn("pilot", result)
+                            self.assertEqual([l["confirmed_at"] for l in result["legs"]], [at, at])
+                            self.assertEqual([l.get("pilot_confirmed_at") for l in result["legs"]],
+                                             [at if stamped else None] * 2)
+                        search._notify_pilot_dispatcher()
+                        self.assertEqual(disp._has_work, stamped)
+                        if stamped:
+                            self.assertTrue(all(l["selection_stamped"] for l in disp._pending[0]["legs"]))
+                        self.assertFalse(engine.executed)
+                finally:
+                    search.revalidator.close()
+                    disp.stop()
+                    hub.close()
 
     def test_pietraszko_confirmed_with_spelling_peers_executes_dry_run_only(self) -> None:
         fixtures = {

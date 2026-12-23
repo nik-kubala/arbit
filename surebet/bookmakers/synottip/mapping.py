@@ -564,7 +564,7 @@ def _status(*states: Any) -> str:
     return out
 
 
-def selection(raw: Mapping[str, Any], role: str | None) -> Selection:
+def selection(raw: Mapping[str, Any], role: str | None, evidence_at: float | None = None) -> Selection:
     """Kurz mimo ponuky (Rate 0/1, v LIVE aj State 3) = price None, originál v extra."""
     rate, state = raw.get("Rate"), raw.get("State")
     price: float | None = None
@@ -580,12 +580,18 @@ def selection(raw: Mapping[str, Any], role: str | None) -> Selection:
     ok = price is not None
     extra = {k: v for k, v in (("state", None if state is None or state in _OPEN_STATES else state),
                                ("rate", None if ok else rate)) if v is not None}
-    sid = _clean_id(raw.get("TipID")) or str(raw.get("TipID"))
-    return Selection(sid, str(raw.get("Name") or ""), price, _status(state), role, extra)
+    native = _clean_id(raw.get("TipID"))
+    sid = native or str(raw.get("TipID"))
+    status = _status(state)
+    if evidence_at is not None and ok and status == OPEN and native is not None:
+        # Dôkaz publikácie: presný natívny OPEN výber s cenou z tohto capture (čas prijatia, nie mapovania).
+        extra["confirmed_at"] = evidence_at
+    return Selection(sid, str(raw.get("Name") or ""), price, status, role, extra)
 
 
 def market(sport: str, group: Mapping[str, Any], game: Mapping[str, Any], detail: Mapping[str, Any],
-           transport: str, observed_at: float = 0.0, *, home: str | None = None, away: str | None = None) -> Market:
+           transport: str, observed_at: float = 0.0, *, home: str | None = None, away: str | None = None,
+           evidence_at: float | None = None) -> Market:
     type_id, name = type_of(game), str(game.get("Name") or detail.get("Name") or "")
     raw_odds = detail.get("OddsList")
     odds = [o for o in raw_odds if isinstance(o, Mapping)] if isinstance(raw_odds, (list, tuple)) else []
@@ -603,7 +609,7 @@ def market(sport: str, group: Mapping[str, Any], game: Mapping[str, Any], detail
         if sid is None or sid in seen_sids:
             continue
         seen_sids.add(sid)
-        sels.append(selection(o, roles.get(sid) if sem else None))
+        sels.append(selection(o, roles.get(sid) if sem else None, evidence_at))
     mid = _clean_id(detail.get("ID")) or str(detail.get("ID"))
     return Market(mid, name, tuple(sels),
                   type_id=type_id, status=status, semantics=sem, note=note, transport=transport, extra=extra,
@@ -611,7 +617,8 @@ def market(sport: str, group: Mapping[str, Any], game: Mapping[str, Any], detail
 
 
 def _markets(sport: str, event: Mapping[str, Any], transport: str, observed_at: float = 0.0, *,
-             home: str | None = None, away: str | None = None) -> tuple[Market, ...]:
+             home: str | None = None, away: str | None = None,
+             evidence_at: float | None = None) -> tuple[Market, ...]:
     """Všetky detaily zápasu; opakované detaily (rovnaké ID v Skupine NOVÉ) sa berie prvý výskyt."""
     seen: set[str] = set()
     out = []
@@ -637,7 +644,8 @@ def _markets(sport: str, event: Mapping[str, Any], transport: str, observed_at: 
                 if did is None or did in seen:
                     continue
                 seen.add(did)
-                out.append(market(sport, group, game, detail, transport, observed_at, home=home, away=away))
+                out.append(market(sport, group, game, detail, transport, observed_at, home=home, away=away,
+                                  evidence_at=evidence_at))
     return tuple(out)
 
 
@@ -689,7 +697,8 @@ def prematch(sport: str, path: tuple[Mapping[str, Any], ...], event: Mapping[str
     name = str(event.get("Name") or "")
     home, away = _teams(name)
     stamp = confirmed_at if observed_at is None else observed_at     # čas prijatia obsahu (nie vymyslená čerstvosť)
-    markets = _markets(sport, event, "rest:event", stamp, home=home, away=away)
+    # Dôkaz publikácie viaže výber na capture, ktorý ho potvrdil – zhodný s confirmed_at trhu aj zápasu.
+    markets = _markets(sport, event, "rest:event", stamp, home=home, away=away, evidence_at=confirmed_at)
     league = [b for b in (path[1:] if isinstance(path, (list, tuple)) else ()) if isinstance(b, Mapping)]
     raw_declared = event.get("DetailCount")
     declared = raw_declared if type(raw_declared) is int and raw_declared >= 0 else None

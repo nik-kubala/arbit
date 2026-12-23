@@ -14,7 +14,7 @@ import uuid
 from dataclasses import dataclass, replace
 from typing import Any, Callable, Iterable
 
-from .contract import DELTA, SNAPSHOT, Batch, Coverage, Fixture, Health
+from .contract import DELTA, OPEN, SNAPSHOT, Batch, Coverage, Fixture, Health, selection_stamp
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,6 +102,7 @@ class Item:
     confirmed_at: float
     make: Callable[[], Fixture]
     markets: tuple[tuple[str, float], ...] | None = None
+    evidence: Fixture | None = None  # pre-mapped immutable fixture, never invoke lazy make on heartbeats
 
     @classmethod
     def of(cls, fx: Fixture) -> "Item":
@@ -113,13 +114,41 @@ def market_times(fx: Fixture) -> tuple[tuple[str, float], ...]:
     return tuple((str(m.id), m.confirmed_at) for m in fx.markets if m.confirmed_at is not None)
 
 
+def same_selection_metadata(a, b):
+    if a.extra == b.extra:
+        return True
+    return ({k: v for k, v in a.extra.items() if k != "confirmed_at"}
+            == {k: v for k, v in b.extra.items() if k != "confirmed_at"})
+
+
+def restamp_identical(market, at):
+    """Only for a byte-identical native response, never a partial merge or heartbeat."""
+    return tuple(replace(s, extra={**s.extra, "confirmed_at": at})
+                 if "confirmed_at" in s.extra and s.offered else s for s in market.selections)
+
+
+def _receipt_changes(old, fx, rows):
+    if old is fx or old is None or fx is None or fx.status != OPEN or fx.live:
+        return
+    # Stable content token guarantees the same ordered prices and roles.
+    for before, m in zip(old.markets, fx.markets):
+        if before is m or m.status != OPEN or before.id != m.id:
+            continue
+        for prev, s in zip(before.selections, m.selections):
+            if prev is s or not s.offered or prev != s:
+                continue
+            at = selection_stamp(s)
+            if at is not None and at > (selection_stamp(prev) or 0):
+                rows.append((fx.id, m.id, s.id, s.price, s.role, at))
+
+
 class BatchBuilder:
     def __init__(self, bookmaker: str, source: str, clock=time.time):
         self.bookmaker, self.source, self._clock = bookmaker, source, clock
         self.epoch = uuid.uuid4().hex[:12]
         self.seq = 0
         # id -> (token, confirmed_at, časy trhov naposledy odoslané; None = adaptér ich nesleduje)
-        self._sent: dict[str, tuple[Any, float, Any]] | None = None
+        self._sent: dict[str, tuple[Any, float, Any, Fixture | None]] | None = None
 
     def reset(self) -> None:
         """Ďalšia dávka bude snapshot."""
@@ -127,7 +156,8 @@ class BatchBuilder:
 
     def build(self, items: Iterable[Item], health: Health, coverage: Coverage | None = None) -> Batch:
         snapshot, prev = self._sent is None, self._sent or {}
-        cur: dict[str, tuple[Any, float, Any]] = {}
+        cur: dict[str, tuple[Any, float, Any, Fixture | None]] = {}
+        receipts = []
         fixtures: list[Fixture] = []
         confirmed: list[tuple[str, float]] = []
         market_confirmed: list[tuple[str, str, float]] = []
@@ -152,8 +182,10 @@ class BatchBuilder:
             if snapshot or old is None or old[0] != it.token or moved is None:
                 fx = it.make()
                 fixtures.append(fx)
-                cur[it.id] = (it.token, fx.confirmed_at, it.markets)
+                cur[it.id] = (it.token, fx.confirmed_at, it.markets, it.evidence)
                 continue
+            if it.evidence is not old[3]:
+                _receipt_changes(old[3], it.evidence, receipts)
             at = old[1]
             if it.confirmed_at > at:
                 confirmed.append((it.id, it.confirmed_at))
@@ -167,7 +199,7 @@ class BatchBuilder:
                     tracked_markets = tuple(sent.items())
             else:
                 tracked_markets = old[2]
-            cur[it.id] = (it.token, at, tracked_markets)
+            cur[it.id] = (it.token, at, tracked_markets, it.evidence)
         removed = () if snapshot else tuple(i for i in prev if i not in cur)
         self._sent = cur
         base = dict(bookmaker=self.bookmaker, source=self.source, epoch=self.epoch, at=self._clock(),
@@ -176,7 +208,8 @@ class BatchBuilder:
             self.seq += 1
             return Batch(seq=self.seq, kind=SNAPSHOT, fixtures=tuple(fixtures), **base)
         after = self.seq
-        if fixtures or confirmed or removed or market_confirmed:
+        if fixtures or confirmed or removed or market_confirmed or receipts:
             self.seq += 1
         return Batch(seq=self.seq, kind=DELTA, after=after, fixtures=tuple(fixtures), removed=removed,
-                     confirmed=tuple(confirmed), market_confirmed=tuple(market_confirmed), **base)
+                     confirmed=tuple(confirmed), market_confirmed=tuple(market_confirmed),
+                     selection_confirmed=tuple(receipts), **base)

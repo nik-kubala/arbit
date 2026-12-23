@@ -59,7 +59,8 @@ if not _timing.hasHandlers():
     _timing.addHandler(logging.StreamHandler())
     _timing.setLevel(logging.INFO)
     _timing.propagate = False
-SCAN_SEC = 2.0
+SCAN_SEC = 0.5
+HUB_WAKE_DEBOUNCE_SEC = 0.25
 KEEP_INVALID_SEC = 600.0
 KEEP_INVALID_MAX = 200
 RUN_SAVE_SEC = 30.0
@@ -1159,9 +1160,12 @@ class Lane:
                     rec["revalidation"] = _raw
                     if _raw.get("status") == "confirmed" and rec.get("confirmed_at") is None:
                         rec["confirmed_at"] = _num(_raw.get("completed_at")) or now
+                    if self._publication_proof(rec, _raw, _raw.get("allocation"), now=now):
+                        rec["publication_verified"] = True
             rec.update(sig=sig, lane=self.key, input_seq=inp.seq, checked_at=check.at)
             if (old is None or old["state"] != "active" or old["profit"] != rec["profit"]
                     or old.get("identity_verified") != rec.get("identity_verified")
+                    or old.get("publication_verified") != rec.get("publication_verified")
                     or old.get("last_seen") != rec.get("last_seen")):
                 changes.append(rec)
             self.opps[rec["key"]] = rec
@@ -1175,7 +1179,7 @@ class Lane:
                 else:
                     reason, cause = search._terminal_reason(opp, now)
                     kind = _end_kind_for_cause(cause)
-                fields = {"state": "invalid", "invalid_at": now,
+                fields = {"state": "invalid", "invalid_at": now, "publication_verified": False,
                           "last_seen": max(float(opp.get("last_seen") or 0.0), float(now)),
                           "reason": reason, "end_cause": cause, "end_kind": kind}
                 if _identity_revoked(cause):
@@ -1295,7 +1299,7 @@ class Lane:
         revoked = _identity_revoked(cause)
         for opp in self.opps.values():
             if opp["state"] == "active":
-                fields = {"state": "invalid", "invalid_at": now, "reason": reason,
+                fields = {"state": "invalid", "invalid_at": now, "reason": reason, "publication_verified": False,
                           "censored": censored, "end_cause": cause, "end_kind": kind}
                 if revoked:
                     fields["identity_verified"] = False
@@ -1348,7 +1352,7 @@ class Lane:
                 why = None
             if why is not None:
                 wcause = cause or "native_invalid"
-                fields = {"state": "invalid", "invalid_at": now, "reason": why,
+                fields = {"state": "invalid", "invalid_at": now, "reason": why, "publication_verified": False,
                           "last_seen": max(float(self.opps[key].get("last_seen") or 0.0), float(now)),
                           "end_cause": wcause, "end_kind": _end_kind_for_cause(wcause)}
                 if _identity_revoked(wcause):
@@ -1459,6 +1463,70 @@ class Lane:
                 if now - upd_f > age_limit and upd_f < cat:
                     return False
         return True
+
+    def _publication_proof(self, row: dict, reval: dict | None, alloc: dict | None, *, now) -> bool:
+        """Publication is stricter than actionable: prove the selected price, not just its market."""
+        if not isinstance(row, dict) or row.get("live") or row.get("state") != "active":
+            return False
+        if (row.get("identity_verified") is not True or row.get("identity_provisional")
+                or row.get("klass") != "confirmed" or row.get("settlement") != "verified"
+                or row.get("settlement_status") != "compatible"
+                or row.get("end_cause") == "operator_incorrect_match"):
+            return False
+        now_f = _num(now)
+        until = _num(row.get("identity_valid_until"))
+        if now_f is None or until is None or until <= now_f:
+            return False
+        if not isinstance(reval, dict) or reval.get("status") != "confirmed" \
+                or reval.get("guarantee_verified") is not True or reval.get("quotes_fresh") is not True:
+            return False
+        completed = _num(reval.get("completed_at"))
+        episode = _num(row.get("active_since"))
+        if (completed is None or completed > now_f or not episode or _num(reval.get("episode_since")) != episode
+                or not reval.get("fingerprint") or not self._current_proof(row, reval, alloc, now=now_f)):
+            return False
+        forced = reval.get("force_fresh") is True
+        if row.get("pending_recheck") and not forced:
+            return False
+        requested = _num(reval.get("requested_at"))
+        rlegs = {_leg_key(l, "fixture_id"): l for l in reval["legs"]}
+        for leg in row["legs"]:
+            rl = rlegs[_leg_key(leg, "fixture")]
+            if (rl.get("status") not in ("refreshed", "fresh_enough")
+                    or any(not leg.get(k) or leg[k] != rl.get(k) for k in ("price", "outcome", "source"))):
+                return False
+            stamp = _num(rl.get("selection_confirmed_at"))
+            if (not stamp or stamp > completed or stamp < _num(rl.get("confirmed_at"))
+                    or stamp < (_num(rl.get("quote_updated_at")) or math.inf)
+                    or leg.get("native_role") != rl.get("native_role")):
+                return False
+            if forced and rl["status"] != "refreshed":
+                return False
+            if rl["status"] == "refreshed" and (requested is None or requested <= 0 or stamp < requested):
+                return False
+        return True
+
+    @staticmethod
+    def _pilot_projection(view, by_key, now):
+        """Never mutate the ordinary market timestamps or partially stamp a pair."""
+        rv = view["revalidation"]
+        if (len(by_key) != 2 or not rv.get("quotes_fresh") or not rv.get("episode_since")
+                or rv["episode_since"] != view.get("active_since")):
+            return
+        proofs = []
+        for leg in view["legs"]:
+            proof = by_key.get(_leg_key(leg, "fixture"))
+            if not proof or any(leg.get(k) != proof.get(k) for k in ("native_role", "source", "price", "outcome")):
+                return
+            at = _num(proof.get("pilot_confirmed_at"))
+            if (not at or at != _num(proof.get("selection_confirmed_at"))
+                    or not at <= (_num(rv.get("completed_at")) or 0) <= now):
+                return
+            proofs.append(dict(proof, confirmed_at=at, quote_updated_at=at))
+        for leg, proof in zip(view["legs"], proofs):
+            at = proof["pilot_confirmed_at"]
+            leg.update(selection_stamped=True, confirmed_at=at, quote_updated_at=at, quote_age_sec=now-at)
+        view["revalidation"] = dict(rv, pilot=True, legs=proofs)
 
     def _estimated_live(self, row: dict, reval: dict | None, *, running: bool,
                         row_now: float | None) -> bool:
@@ -1636,7 +1704,8 @@ class Lane:
         cands = [v for v in (ident, quote_until) if v is not None and math.isfinite(v)]
         return min(cands) if cands else None
 
-    def view(self, running: bool, *, history_ctx: dict | None = None, support_module=None) -> list[dict]:
+    def view(self, running: bool, *, history_ctx: dict | None = None, support_module=None,
+             pilot_only: bool = False) -> list[dict]:
         opps = []
         if history_ctx is None:
             hist = getattr(self.search, "history", None)
@@ -1660,7 +1729,12 @@ class Lane:
         prep_stats = history_ctx.get("prep_stats")
         policy = getattr(getattr(self.search, "revalidator", None), "policy", None) or freshness.DEFAULT_PREMATCH_POLICY
 
-        for row in sorted(self.opps.values(), key=lambda o: (o["state"] != "active", -o["profit"])):
+        rows = self.opps.values()
+        if not pilot_only:
+            rows = sorted(rows, key=lambda o: (o["state"] != "active", -o["profit"]))
+        for row in rows:
+            if pilot_only and (row.get("live") or row["state"] != "active" or len(row["legs"]) != 2):
+                continue
             reval = self.search.revalidator.state_for(row["key"]) if self.search.revalidator is not None else None
             reval_status = reval.get("status") if reval else None
             reval_invalid = bool(reval_status == "invalidated")
@@ -1729,7 +1803,7 @@ class Lane:
                                   or (not row.get("identity_verified")
                                       and not row.get("identity_provisional"))
                                   or (row.get("live") and live_deadline is None))
-                prelim = self._preliminary_allocation(row) if (exact_ids and not prelim_blocked) else None
+                prelim = self._preliminary_allocation(row) if (not pilot_only and exact_ids and not prelim_blocked) else None
                 if reval_status == "estimated" and _est_live and exact_ids and not prelim_blocked \
                         and isinstance(view_reval, dict) \
                         and isinstance(view_reval.get("allocation"), dict):
@@ -1830,6 +1904,16 @@ class Lane:
                 view["legs"] = [dict(leg, stake=None, link=None) for leg in view["legs"]]
             if not actionable:
                 view["actionable_until"] = None
+
+            view["publication_verified"] = bool(
+                actionable and self._publication_proof(row, reval, alloc, now=row_now))
+            if pilot_only:
+                # The dispatcher needs the same proof as the UI, not history, feasibility or UX metrics.
+                view["group_key"] = _history_group_key(row)
+                if _use_reval_legs:
+                    self._pilot_projection(view, _reval_by_key, row_now)
+                opps.append(view)
+                continue
 
             # Features 1, 2, 3 enrichment (strictly read-only, zero BetTracker balances, zero TTL loosening)
             gk = _history_group_key(row)
@@ -2076,8 +2160,13 @@ class ArbSearch:
         self._saved_run = 0.0
         self._state_rev = None
         self.pilot_dispatcher = None
+        self._pilot_snapshot_seq = 0
         self.lanes: dict[str, Lane] = {}
         self._sync(self.profiles.snapshot(), self._clock())
+        self._hub_wake_guard()
+        add_listener = getattr(hub, "add_change_listener", None)
+        if callable(add_listener):
+            add_listener(self._on_hub_change)
 
     def _notify_pilot_dispatcher(self) -> None:
         """Ne-blokujúco odovzdá aktuálne príležitosti dráhy A mikro-pilot dispečeru (mimo _lock)."""
@@ -2087,14 +2176,61 @@ class ArbSearch:
         try:
             with self._lock:
                 lane = self.lanes.get("A")
-                if lane is None or not self.running:
-                    return
-                opps = list(lane.view(self.running, history_ctx={}))
-            dispatched_at = float(self._clock())
-            stamped = [{**o, "pilot_dispatched_at": dispatched_at} if isinstance(o, dict) else o for o in opps]
-            disp.notify_opportunities(stamped)
+                self._pilot_snapshot_seq = getattr(self, "_pilot_snapshot_seq", 0) + 1
+                seq = self._pilot_snapshot_seq
+                opps = (lane.view(True, history_ctx={}, pilot_only=True)
+                        if lane and self.running and not self._archive_ram_blocked() else [])
+                owners = {o["key"]: (o, _opp_fingerprint(lane.opps[o["key"]])) for o in opps}
+                previous = getattr(self, "_pilot_present", {})
+                present = self._pilot_present = {
+                    o["key"]: previous.get(o["key"], seq) for o in opps
+                    if (o.get("revalidation") or {}).get("pilot") is True}
+                revalidator = self.revalidator
+                worker = getattr(self, "_worker_id", 0)
+                dispatched_at = float(self._clock())
+                for o in opps:
+                    o["pilot_dispatched_at"] = dispatched_at
+
+            def is_current(key):
+                # Read native offers outside the search lock, then fence manual replacements.
+                if (key not in present or
+                        not revalidator.pilot_still_current(owners[key][0]["revalidation"]["legs"], self._clock())):
+                    return False
+                with self._lock:
+                    if (not self.running or self.pilot_dispatcher is not disp
+                            or self._pilot_present.get(key) != present[key]
+                            or getattr(self, "_worker_id", 0) != worker
+                            or self.lanes.get("A") is not lane or self.revalidator is not revalidator
+                            or self._archive_ram_blocked()):
+                        return False
+                    view, fingerprint = owners[key]
+                    row = lane.opps.get(key)
+                    if (not row or row["state"] != "active"
+                            or row.get("active_since") != view.get("active_since") or row.get("live")
+                            or _opp_fingerprint(row) != fingerprint
+                            or any(row.get(k) != view.get(k) for k in (
+                                "identity_verified", "identity_valid_until", "settlement", "settlement_status",
+                                "klass", "pending_recheck", "identity_provisional"))):
+                        return False
+                    # A forced revalidation can revoke a proof without publishing a new snapshot.
+                    if revalidator is None:
+                        return False
+                    rv = revalidator.state_for(key)
+                    prior = view["revalidation"]
+                    if (rv["status"] in ("refreshing", "invalidated")
+                            or any(rv.get(k) != prior.get(k) for k in (
+                                "generation", "status", "episode_since", "fingerprint", "completed_at"))):
+                        return False
+                    now = self._clock()
+                    if view["publication_verified"]:
+                        return lane._publication_proof(row, rv, rv.get("allocation"), now=now)
+                    if rv["status"] == "estimated":
+                        return lane._estimated_live(row, rv, running=True, row_now=now)
+                    return lane._current_proof(row, rv, rv.get("allocation"), now=now)
+
+            disp.notify_opportunities(opps, snapshot_seq=seq, is_current=is_current)
         except Exception as exc:  # noqa: BLE001
-            log.debug("Pilot dispatcher notify zlyhal: %s", type(exc).__name__)
+            log.warning("Pilot dispatcher notify zlyhal: %s", type(exc).__name__)
 
     def _alert(self, key: str, episode=None) -> None:
         """Telegram pre aktuálne preverené PREMATCH kurzy. Volá sa VÝLUČNE mimo
@@ -2309,9 +2445,10 @@ class ArbSearch:
         _alert_episode = None
         try:
             key = str(reval.get("opp_key") or reval.get("key") or "")
-            if not key or (self.history is None and getattr(self, "archive_writer", None) is None):
+            if not key or (self._archive_sink() is None and getattr(self, "pilot_dispatcher", None) is None):
                 return
-            sig = (reval.get("status"), reval.get("confirmed_profit"), reval.get("completed_at"))
+            sig = (reval.get("status"), reval.get("confirmed_profit"), reval.get("completed_at"),
+                   reval.get("episode_since"), reval.get("generation"))
             with self._lock:
                 claim = self._callback_claim_locked(reval)
                 if not self._owns_callback_locked(claim):
@@ -2363,6 +2500,9 @@ class ArbSearch:
                         if cur.get("confirmed_at") is None:
                             cur["confirmed_at"] = conf_ts
                         opp["confirmed_at"] = cur.get("confirmed_at") or conf_ts
+                _pub = lane_obj._publication_proof(opp, reval, reval.get("allocation"), now=_now_from_clock(self))
+                opp["publication_verified"] = _pub
+                cur["publication_verified"] = _pub
                 meta = self._meta(lane_obj, lane_obj.last_input)
                 try:
                     self._archive_write([("A", admitted_run, opp, meta)])
@@ -2397,9 +2537,10 @@ class ArbSearch:
                     self.error = f"{type(e).__name__}: {e}"
                     self.running = False
                     self._wake.set()
+        # A failed/manual replacement must also withdraw the previous pilot snapshot.
+        self._notify_pilot_dispatcher()
         if _alert_key is not None:
             self._alert(_alert_key, episode=_alert_episode)
-            self._notify_pilot_dispatcher()
 
     @property
     def runs(self) -> int:
@@ -2709,6 +2850,9 @@ class ArbSearch:
                     self.error = f"{type(e).__name__}: {e}"
             log.error("finalizácia behu pri zastavení zlyhala: %s: %s", type(e).__name__, e, exc_info=True)
             return False
+        finally:
+            # A late Hub callback must see running=False before the wake worker exits.
+            self._cancel_hub_wake()
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             with self._lock:
                 claimed = self._thread is thread
@@ -2837,6 +2981,89 @@ class ArbSearch:
                 self.running = False
                 self.stopped_at = now
 
+    def _hub_wake_guard(self):
+        cond = getattr(self, "_hub_wake_cond", None)
+        if cond is None:
+            self._hub_wake_lock = threading.Lock()
+            cond = self._hub_wake_cond = threading.Condition(self._hub_wake_lock)
+            self._hub_wake_deadline = None
+            self._hub_wake_thread = None
+            self._hub_wake_stop = threading.Event()
+            self._hub_wake_name = f"inspector-arb-hub-wake-{id(self):x}"
+            self._hub_monotonic = time.monotonic
+            self._hub_computing = False
+        return cond
+
+    def _on_hub_change(self) -> None:
+        """Move one monotonic deadline; never create a thread per Hub change."""
+        with self._hub_wake_guard():
+            cond = self._hub_wake_cond
+            if not getattr(self, "running", False) or getattr(self, "_hub_computing", False):
+                return
+            thread = getattr(self, "_hub_wake_thread", None)
+            if thread is not None and thread.is_alive() and self._hub_wake_stop.is_set():
+                return
+            self._hub_wake_deadline = self._hub_monotonic() + HUB_WAKE_DEBOUNCE_SEC
+            if thread is None or not thread.is_alive():
+                self._hub_wake_stop.clear()
+                thread = threading.Thread(target=self._hub_wake_worker, daemon=True, name=self._hub_wake_name)
+                self._hub_wake_thread = thread
+                thread.start()
+            cond.notify_all()
+
+    def _hub_wake_worker(self) -> None:
+        try:
+            while True:
+                fire = False
+                with self._hub_wake_guard():
+                    cond = self._hub_wake_cond
+                    if self._hub_wake_stop.is_set():
+                        return
+                    deadline = self._hub_wake_deadline
+                    if deadline is None:
+                        cond.wait()
+                        continue
+                    remaining = deadline - self._hub_monotonic()
+                    if remaining > 0:
+                        cond.wait(remaining)
+                        continue
+                    self._hub_wake_deadline = None
+                    fire = bool(getattr(self, "running", False) and not self._hub_computing)
+                    cond.notify_all()
+                if fire:
+                    self._wake.set()
+        finally:
+            with self._hub_wake_guard():
+                cond = self._hub_wake_cond
+                if self._hub_wake_thread is threading.current_thread():
+                    self._hub_wake_thread = None
+                cond.notify_all()
+
+    def _cancel_hub_wake(self) -> None:
+        with self._hub_wake_guard():
+            cond = self._hub_wake_cond
+            self._hub_wake_deadline = None
+            self._hub_wake_stop.set()
+            thread = getattr(self, "_hub_wake_thread", None)
+            cond.notify_all()
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=1.0)
+        with self._hub_wake_guard():
+            if self._hub_wake_thread is thread and (thread is None or not thread.is_alive()):
+                self._hub_wake_thread = None
+
+    def _wait_for_next_scan(self, spent: float) -> None:
+        delay = max(0.0, float(self.interval) - float(spent))
+        if delay <= 0.0:
+            delay = min(HUB_WAKE_DEBOUNCE_SEC, max(0.001, float(self.interval)))
+        # A wake raised during compute is deliberately consumed by this tick;
+        # it must not turn the remaining interval into a zero-delay spin.
+        with self._lock:
+            if getattr(self, "running", False):
+                self._wake.clear()
+        self._wake.wait(delay)
+        self._wake.clear()
+
     def _loop(self) -> None:
         try:
             while True:
@@ -2847,6 +3074,8 @@ class ArbSearch:
                     self._archive_gate_stop()
                     return
                 spent = 0.0
+                with self._hub_wake_guard():
+                    self._hub_computing = True
                 try:
                     spent = self.run_once()
                 except Exception as e:  # noqa: BLE001 – chyba výpočtu nesmie zhodiť inšpektor; je vidno v UI
@@ -2861,6 +3090,9 @@ class ArbSearch:
                         self._finish(changes, None)
                     with self._stats_lock:
                         self.compare.failed("A", self.error)
+                finally:
+                    with self._hub_wake_guard():
+                        self._hub_computing = False
                 if self._archive_ram_blocked():
                     self._archive_gate_stop()
                     return
@@ -2868,8 +3100,7 @@ class ArbSearch:
                 maybe_gc = getattr(self.hub, "maybe_full_gc", None)
                 if maybe_gc is not None:
                     maybe_gc()
-                self._wake.wait(max(0.0, self.interval - spent))
-                self._wake.clear()
+                self._wait_for_next_scan(spent)
         except Exception as e:  # noqa: BLE001 - nečakaná chyba (vrátane priameho zapisu bez writera)
             self._worker_fatal(e)
         finally:
@@ -2993,6 +3224,7 @@ class ArbSearch:
         self._finish([(lane.key, o) for o in changes], info)
         # Až po prvom commite histórie spusti revalidácie (#3 ordering).
         if lane.key == "A" and self.revalidator is not None:
+            # Auto and manual share the publication record. Never opt it into pilot refresh.
             for entry in pending:
                 try:
                     # atomický fence+admission: _lock držíme cez trigger() — ten len
@@ -3023,14 +3255,14 @@ class ArbSearch:
                         self.revalidator.trigger(opp_row, ci[0], now=max(t_now, self._clock()),
                                                  run_id=_run_id,
                                                  worker_id=int(getattr(self, "_worker_id", 0) or 0))
-                except Exception:
-                    log.debug("odložený revalidation trigger zlyhal", exc_info=True)
+                except Exception as exc:
+                    log.warning("Odložená revalidácia zlyhala: %s", type(exc).__name__)
         summary = summarize(lane.key, inp.seq, lane.params, comp, lightweight=("B" not in self.lanes))
         with self._stats_lock:
             self.compare.processed(lane.key, inp, summary, metrics, active, comp.counts, run_id)
         if lane.key == "A":
-            self._route_tipsport_review(comp, inp)
             self._notify_pilot_dispatcher()
+            self._route_tipsport_review(comp, inp)
         return check, summary, metrics
 
     def run_once(self) -> float:
@@ -3201,6 +3433,7 @@ class ArbSearch:
                          "event_link": dl["event_url"] if leg.bookmaker == "Tipos" and not live else (fx.url if fx else None),
                          "deep_link": dl, "hud_event_url": target,
                          **fields,
+                         "native_role": s.role if s else None,
                          "native_start": fx.start if fx else None, "native_competition": fx.competition if fx else None,
                          "event_name": fx.name if fx else None, "market_name": m.name if m else None,
                          "selection_name": s.name if s else None, "type_id": m.type_id if m else None,
@@ -3239,7 +3472,8 @@ class ArbSearch:
         reval_state = {"status": "detected"}
 
         return {"key": sb.key, "live": live, "market": sb.market, "label": market_label(sb.market),
-                "identity_verified": sb.identity_verified, "settlement": verdict, "klass": sb.klass,
+                "identity_verified": sb.identity_verified, "publication_verified": False,
+                "settlement": verdict, "klass": sb.klass,
                 "settlement_tiers": tiers,
                 "settlement_status": settlement_status,
                 "settlement_warning": settlement_warning,
@@ -3542,7 +3776,7 @@ class ArbSearch:
             if ep_row is not None and ep_cur is not None and ep_cur != ep_row:
                 continue
             cur.update(state="invalid", invalid_at=snap.get("invalid_at") or row.get("reported_at"),
-                       identity_verified=False,
+                       identity_verified=False, publication_verified=False,
                        last_seen=max(float(cur.get("last_seen") or 0.0), float(snap.get("last_seen") or row.get("reported_at") or 0.0)),
                        reason=snap.get("reason"), end_cause=snap.get("end_cause") or "operator_incorrect_match",
                        end_kind=snap.get("end_kind") or "rejected")
@@ -3888,7 +4122,7 @@ class ArbSearch:
         author = author or "operator"
         # Snapshot finish riadkov vopred (pod _lock, pred lookupmi sa nezmení).
         def _inv(snap):
-            snap.update(state="invalid", invalid_at=now, identity_verified=False,
+            snap.update(state="invalid", invalid_at=now, identity_verified=False, publication_verified=False,
                         last_seen=max(float(snap.get("last_seen") or 0.0), float(now)),
                         reason=f"operator_incorrect_match: {note}",
                         end_cause="operator_incorrect_match", end_kind="rejected")

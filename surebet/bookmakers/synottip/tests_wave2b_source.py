@@ -742,6 +742,7 @@ def test_fast_path_differential_equivalence_comprehensive():
         assert bf.removed == bs.removed
         assert bf.confirmed == bs.confirmed
         assert bf.market_confirmed == bs.market_confirmed
+        assert bf.selection_confirmed == bs.selection_confirmed
         assert bf.coverage == bs.coverage
         assert bf.health == bs.health
         assert len(bf.fixtures) == len(bs.fixtures)
@@ -761,10 +762,12 @@ def test_fast_path_differential_equivalence_comprehensive():
         for fid, fx in sf_fx.items():
             for mf, cf, ms, cs in zip(fx.markets, fast._fixtures[fid].markets,
                                       ss_fx[fid].markets, slow._fixtures[fid].markets, strict=True):
-                if ms.selections is cs.selections:
-                    assert mf.selections is cf.selections
-                if strict_sel_identity:
-                    assert mf.selections is cf.selections
+                # Receipts make immutable replacements in each store. Check native values, not pointers.
+                assert mf.selections == ms.selections == cf.selections == cs.selections
+                for a, b, observed in zip(mf.selections, ms.selections, cf.selections, strict=True):
+                    assert a.extra == b.extra
+                    if strict_sel_identity:
+                        assert a.extra == observed.extra
         return bf, bs
 
     ev101 = _event_at(101, int((T0 + 7200) * 1000))

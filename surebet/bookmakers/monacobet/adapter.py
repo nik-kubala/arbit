@@ -7,7 +7,7 @@ import threading
 import time
 from urllib.parse import quote
 
-from ...ingestion.adapter import Adapter, BatchBuilder, Item, market_times
+from ...ingestion.adapter import Adapter, BatchBuilder, Item, market_times, restamp_identical
 from ...ingestion.contract import OPEN, Coverage, Health
 from ...ingestion.freshness import PrematchFreshnessPolicy, UNIFIED_300S_MODE
 from ...ingestion.refresh import (RefreshResult, STATUS_ERROR, STATUS_NOT_FOUND, STATUS_REFRESHED,
@@ -261,13 +261,14 @@ class MonacoBet(Adapter):
         if previous and previous.token == token:
             old = previous.make()
             fx = replace(old, confirmed_at=at, max_age=self.max_age,
-                         markets=tuple(replace(m, confirmed_at=at) for m in old.markets))
+                         markets=tuple(replace(m, confirmed_at=at, selections=restamp_identical(m, at))
+                                       for m in old.markets))
             token = previous.token
         else:
             fx = mapping.fixture(row, self.labels, at, True)
             if fx.max_age != self.max_age:
                 fx = replace(fx, max_age=self.max_age)
-        return Item(fx.id, token, at, lambda: fx, market_times(fx))
+        return Item(fx.id, token, at, lambda: fx, market_times(fx), fx)
 
     def _details(self, ids, endpoint, overview=None, overview_at=None, *, stale=None):
         if not ids:
