@@ -72,6 +72,7 @@ from ..adapter import (
     cents_to_decimal_eur,
     coerce_exact_odds,
 )
+from ..audit import AuditRecorder, VALID_AUDIT_ACTIONS
 from ..journal import BalanceDeltaInsufficientError, ExecutionError, StornoConfirmationError
 from ..readers.models import (
     AccessGateKind,
@@ -432,6 +433,10 @@ class PilotArmGuard:
         if self.allowed_bookmakers:
             norm_books = tuple(canonical_bookmaker(b) for b in self.allowed_bookmakers)
             object.__setattr__(self, "allowed_bookmakers", norm_books)
+
+    @property
+    def is_armed(self) -> bool:
+        return bool(self.allow_live_submit and self.arm_token.strip())
 
     @classmethod
     def disarmed(cls, *, kill_switch: Optional[KillSwitch] = None) -> PilotArmGuard:
@@ -2211,6 +2216,7 @@ class BaseBrowserExecutionAdapter:
         self._action_timeout_s = max(0.2, float(action_timeout_s))
         self._minimal_prep_screenshots = bool(minimal_prep_screenshots)
         self._last_prepare_click_scrolled: bool = True
+        self._last_owned_prepared: Optional[PrepareLegResult] = None
         self._storno_rule = get_storno_rule(self._bookmaker)
 
     @property
@@ -3753,6 +3759,7 @@ class BaseBrowserExecutionAdapter:
         now_ts: Optional[float] = None,
     ) -> PrepareLegResult:
         """Navigate, verify logged-in health, pick exact selection, fill whole-EUR stake, verify odds & payout."""
+        self._last_owned_prepared = None
         now = self._now(now_ts)
         eff_audit = self._resolve_audit(audit)
         prep_start_mono = time.monotonic()
@@ -3870,7 +3877,7 @@ class BaseBrowserExecutionAdapter:
         ) -> PrepareLegResult:
             merged_meta: dict[str, Any] = dict(extra_meta) if extra_meta else {}
             merged_meta["timings"] = _snapshot_timings(ready_at=None)
-            return PrepareLegResult(
+            res = PrepareLegResult(
                 ready=False,
                 status=status,
                 bookmaker=self._bookmaker,
@@ -3895,6 +3902,18 @@ class BaseBrowserExecutionAdapter:
                 _leg_mark=leg_mark,
                 metadata=merged_meta,
             )
+            if (
+                (res._leg_identity is not None or res._leg_mark is not None)
+                and res.status not in (
+                    AdapterPrepareStatus.BETSLIP_NOT_EMPTY,
+                    AdapterPrepareStatus.SESSION_UNHEALTHY,
+                    AdapterPrepareStatus.NAVIGATION_ERROR,
+                )
+            ):
+                self._last_owned_prepared = res
+            else:
+                self._last_owned_prepared = None
+            return res
 
         # 1. Navigate to match_url.
         self._audit_market = self._audit_market_selectors(market, market_id, selection_id)
@@ -4852,7 +4871,7 @@ class BaseBrowserExecutionAdapter:
         ready_wall_ts = time.time()
         timings_out = _snapshot_timings(ready_at=ready_wall_ts)
         token = f"prep-{self._bookmaker}-{secrets.token_hex(8)}"
-        return PrepareLegResult(
+        res = PrepareLegResult(
             ready=True,
             status=AdapterPrepareStatus.READY,
             bookmaker=self._bookmaker,
@@ -4884,6 +4903,8 @@ class BaseBrowserExecutionAdapter:
                 "timings": timings_out,
             },
         )
+        self._last_owned_prepared = res
+        return res
 
     def _confirmed_empty(self) -> tuple[bool, str]:
         return self._is_betslip_clean_empty()
@@ -4901,7 +4922,7 @@ class BaseBrowserExecutionAdapter:
                 break
         return ok, reason
 
-    def clear_prepared_leg(self, prepared, *, audit=None) -> bool:
+    def clear_prepared_leg(self, prepared: Any, *, audit: Any = None, leg: Optional[str] = None) -> bool:
         """One scoped removal only. Never clear a pre-existing, changed or additional pick."""
         mark = getattr(prepared, "_leg_mark", None)
         known = bool(
@@ -4922,11 +4943,25 @@ class BaseBrowserExecutionAdapter:
         identity = self._prepared_identity(prepared) if known else None
         if known and prepared.ready and identity is None:
             mark = None  # A READY result with tampered or missing identity proves nothing.
-        return self._clear_one_leg(known, identity, mark, audit=audit)
+        return self._clear_one_leg(known, identity, mark, audit=audit, leg=leg)
 
-    def clear_owned_leg(self, mark: _LegMark, *, audit=None) -> bool:
-        """Remove the leg an interrupted DRY-RUN left behind. The caller holds the durable record of our click."""
-        return self._clear_one_leg(True, None, mark, audit=audit)
+    def clear_owned_leg(
+        self,
+        mark: _LegMark,
+        *,
+        audit: Any = None,
+        leg: Optional[str] = None,
+        dry_run: bool = True,
+    ) -> bool:
+        """Remove the leg an interrupted DRY-RUN left behind. The caller holds the durable record of our click.
+
+        Strictly rejected in LIVE mode (``not dry_run`` or armed ``pilot_guard``):
+        matches Lean ``live_clear_rejects_durable_dry_mark``.
+        """
+        guard = getattr(self, "_pilot_guard", None)
+        if not dry_run or bool(getattr(guard, "is_armed", False) or getattr(guard, "allow_live_submit", False)):
+            return self._clear_one_leg(False, None, None, audit=audit, leg=leg)
+        return self._clear_one_leg(True, None, mark, audit=audit, leg=leg)
 
     def _owns_leg(self, row, identity, mark) -> bool:
         # Suspension or a new price must not strand our own pick on the slip.
@@ -4936,15 +4971,40 @@ class BaseBrowserExecutionAdapter:
         return mark is not None and mark.matches(info, _leg_key(row, info))
 
     @_hit_proof_scope
-    def _clear_one_leg(self, known, identity, mark, *, audit) -> bool:
+    def _clear_one_leg(
+        self,
+        known,
+        identity,
+        mark,
+        *,
+        audit,
+        leg: Optional[str] = None,
+    ) -> bool:
+        eff_audit = self._resolve_audit(audit)
+        if isinstance(eff_audit, AuditRecorder) and "clear_betslip" not in VALID_AUDIT_ACTIONS:
+            return False
         selector = ','.join(self._selectors.betslip_remove_marker)
+        matched_sel = selector
         xy = None
 
         def finish(ok, reason=None, meta=None):
-            self._record_audit(audit=audit, state="CLEANUP", action="clear_betslip",
-                               selector=selector, click_xy=xy, outcome="ok" if ok else "clear_incomplete",
-                               error=None if ok else reason, after_screenshot=self._safe_screenshot(),
-                               dom_snapshot=self._capture_dom_html(self._selectors.betslip_wrapper), meta=meta)
+            self._last_owned_prepared = None
+            out_meta = dict(meta) if isinstance(meta, Mapping) else {}
+            if not ok:
+                out_meta["quarantine_slot"] = True
+            self._record_audit(
+                audit=eff_audit,
+                leg=leg,
+                state="CLEANUP",
+                action="clear_betslip",
+                selector=matched_sel,
+                click_xy=xy,
+                outcome="ok" if ok else "clear_incomplete",
+                error=None if ok else reason,
+                after_screenshot=self._safe_screenshot(),
+                dom_snapshot=self._capture_dom_html(self._selectors.betslip_wrapper),
+                meta=out_meta or None,
+            )
             return ok
 
         try:
@@ -4957,142 +5017,50 @@ class BaseBrowserExecutionAdapter:
             if not (identity or mark) or len(rows) != 1:
                 return finish(False, reason if not rows else "unverified_ownership")
             row = rows[0]
+            if not self._owns_leg(row, identity, mark):
+                return finish(False, "unverified_ownership")
             controls = [el for el in row.query_all(selector) if el.is_visible()]
             if len(controls) != 1 or _is_unsafe_control(controls[0]):
                 return finish(False, "clear_unavailable_or_ambiguous")
+            for cand_sel in self._selectors.betslip_remove_marker:
+                if any(el.is_visible() for el in row.query_all(cand_sel)):
+                    matched_sel = cand_sel
+                    break
             target = controls[0]
             xy, error = self._prepare_click_target(target)
             if error or not xy:
-                return finish(False, error or "hit_target_unverifiable", self._occlusion_meta(selector=selector))
+                return finish(False, error or "hit_target_unverifiable", self._occlusion_meta(selector=matched_sel))
             if (_is_unsafe_control(target) or len(self._betslip_leg_elements()) != 1
                     or not self._owns_leg(row, identity, mark)):
                 return finish(False, "unverified_ownership")
             target.click(timeout_ms=800)
             ok, reason = self._wait_for_empty()
         except _GUARD_ERRORS as exc:
-            return finish(False, "clear_driver_error", self._occlusion_meta(selector=selector, exc=exc))
+            if isinstance(exc, BrowserDriverError) and hasattr(self, "_input_failure"):
+                _, fail_meta, fail_reason = self._input_failure(exc, selector=matched_sel)
+                return finish(False, fail_reason, fail_meta)
+            return finish(False, "clear_driver_error", self._occlusion_meta(selector=matched_sel, exc=exc))
         return finish(ok, reason)
 
     @_hit_proof_scope
-    def clear_betslip(self, *, audit: Any = None, leg: Optional[str] = None) -> bool:
-        """Safely clear any open selections from the betslip without EVER clicking Submit."""
-        eff_audit = self._resolve_audit(audit)
-        is_empty, _reason = self._is_betslip_clean_empty()
-        if is_empty:
-            self._record_audit(audit=eff_audit, leg=leg, state="CLEANUP", action="clear_betslip",
-                               meta={"already_empty": True})
-            return True
-        clr_sel, clr_els = self._query_visible(self._selectors.betslip_clear_button)
-        if len(clr_els) == 1 and not _is_unsafe_control(clr_els[0]):
-            xy, err = self._prepare_click_target(clr_els[0])
-            if err is None and xy is not None:
-                try:
-                    clr_els[0].click()
-                except BrowserDriverError as exc:
-                    outcome, meta, reason = self._input_failure(exc, selector=clr_sel)
-                    self._record_audit(
-                        audit=eff_audit,
-                        leg=leg,
-                        state="CLEANUP",
-                        action="clear_betslip",
-                        selector=clr_sel,
-                        click_xy=xy,
-                        outcome="clear_incomplete",
-                        error=reason,
-                        after_screenshot=self._safe_screenshot(),
-                        meta=meta,
-                    )
-                    return False
-                ok, _r = self._is_betslip_clean_empty()
-                if not ok:
-                    self._driver.wait_ms(150)
-                    ok, _r = self._is_betslip_clean_empty()
-                self._record_audit(
-                    audit=eff_audit,
-                    leg=leg,
-                    state="CLEANUP",
-                    action="clear_betslip",
-                    selector=clr_sel,
-                    click_xy=xy,
-                    outcome="ok" if ok else "clear_incomplete",
-                    error=None if ok else _r,
-                    after_screenshot=self._safe_screenshot(),
-                )
-                if ok:
-                    return True
-                return False
-            # Unclickable clear control: record evidence, then fall through to the
-            # per-leg remove controls (different controls, never the same selector).
-            self._record_audit(
-                audit=eff_audit,
-                leg=leg,
-                state="CLEANUP",
-                action="clear_betslip",
-                selector=clr_sel,
-                outcome="clear_incomplete",
-                error=err,
-                after_screenshot=self._safe_screenshot(),
-                meta=self._occlusion_meta(selector=clr_sel),
-            )
-        # Fallback: click individual safe remove controls (max 5 iterations) without touching unsafe buttons.
-        # Stop at the first driver/occlusion failure: never re-click the same control blindly.
-        last_err: Optional[str] = None
-        for _ in range(5):
-            rem_sel, rem_els = self._query_visible(self._selectors.betslip_remove_marker)
-            safe_rems = [el for el in rem_els if not _is_unsafe_control(el)]
-            if not safe_rems:
-                break
-            xy, err = self._prepare_click_target(safe_rems[0])
-            if err is not None or xy is None:
-                last_err = err
-                break
-            try:
-                safe_rems[0].click()
-            except BrowserDriverError as exc:
-                _outcome, meta, last_err = self._input_failure(exc, selector=rem_sel)
-                self._record_audit(
-                    audit=eff_audit,
-                    leg=leg,
-                    state="CLEANUP",
-                    action="clear_betslip",
-                    selector=rem_sel,
-                    click_xy=xy,
-                    outcome="clear_incomplete",
-                    error=last_err,
-                    after_screenshot=self._safe_screenshot(),
-                    meta=meta,
-                )
-                return False
-            ok, _r = self._is_betslip_clean_empty()
-            if not ok:
-                self._driver.wait_ms(120)
-                ok, _r = self._is_betslip_clean_empty()
-            if ok:
-                self._record_audit(
-                    audit=eff_audit,
-                    leg=leg,
-                    state="CLEANUP",
-                    action="clear_betslip",
-                    selector=rem_sel,
-                    click_xy=xy,
-                    outcome="ok",
-                )
-                return True
-        ok_final, _r_final = self._is_betslip_clean_empty()
-        if ok_final:
-            self._record_audit(audit=eff_audit, leg=leg, state="CLEANUP", action="clear_betslip")
-        else:
-            self._record_audit(
-                audit=eff_audit,
-                leg=leg,
-                state="CLEANUP",
-                action="clear_betslip",
-                outcome="clear_incomplete",
-                error=last_err or _r_final,
-                after_screenshot=self._safe_screenshot(),
-                meta=self._occlusion_meta(selector=None),
-            )
-        return ok_final
+    def clear_betslip(
+        self,
+        *,
+        prepared: Any = None,
+        mark: Optional[_LegMark] = None,
+        audit: Any = None,
+        leg: Optional[str] = None,
+        dry_run: Optional[bool] = None,
+    ) -> bool:
+        """Ownership-verified single-leg betslip clear without EVER clicking Submit or unowned picks."""
+        if prepared is not None:
+            return self.clear_prepared_leg(prepared, audit=audit, leg=leg)
+        if mark is not None:
+            guard = getattr(self, "_pilot_guard", None)
+            armed = bool(getattr(guard, "is_armed", False) or getattr(guard, "allow_live_submit", False))
+            eff_dry = (not armed) if dry_run is None else bool(dry_run)
+            return self.clear_owned_leg(mark, audit=audit, leg=leg, dry_run=eff_dry)
+        return self.clear_prepared_leg(getattr(self, "_last_owned_prepared", None), audit=audit, leg=leg)
 
     @_hit_proof_scope
     def recheck_prepared_leg(
@@ -5106,6 +5074,7 @@ class BaseBrowserExecutionAdapter:
         now_ts: Optional[float] = None,
     ) -> PrepareLegResult:
         """Fast in-place recheck (and optional stake update) on an already-open prepared tab."""
+        self._last_owned_prepared = None
         now = self._now(now_ts)
         eff_audit = self._resolve_audit(audit)
         min_odds = (
@@ -5449,7 +5418,7 @@ class BaseBrowserExecutionAdapter:
             return _fail(AdapterPrepareStatus.SELECTION_AMBIGUOUS, "recheck_betslip_changed_before_ready",
                          health=health, audit_seq=fill_seq, reported_stake_eur=dom_stake_eur)
         token = f"prep-{self._bookmaker}-{secrets.token_hex(8)}"
-        return PrepareLegResult(
+        res = PrepareLegResult(
             ready=True,
             status=AdapterPrepareStatus.READY,
             bookmaker=self._bookmaker,
@@ -5480,6 +5449,8 @@ class BaseBrowserExecutionAdapter:
                 "stake_selector": stake_sel,
             },
         )
+        self._last_owned_prepared = res if (res._leg_identity is not None or res._leg_mark is not None) else None
+        return res
 
     # ------------------------------------------------------------------
     # Receipt & rejection parsers (overridable by bookmaker subclasses)
@@ -6028,6 +5999,7 @@ class BaseBrowserExecutionAdapter:
             )
 
         # LIVE SUBMIT: click Submit EXACTLY ONCE — STRICTLY ZERO BLIND RETRY!
+        self._last_owned_prepared = None
         pre_click_alerts = self._snapshot_visible_alert_texts()
         click_timeout_ms = max(1000, min(int(receipt_timeout_s * 1000), 10000))
         click_exc: Optional[Exception] = None

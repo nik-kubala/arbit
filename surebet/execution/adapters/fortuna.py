@@ -48,6 +48,7 @@ from .base import (
     _CONTROL_ATTRS,
     _GATE_GROUPS,
     _GUARD_ERRORS,
+    _LegMark,
     _TWO_FA_TEXT_MARKERS,
     _extract_odds_from_text,
     _first_element_text,
@@ -154,10 +155,13 @@ def _with_dismiss_context(method, state):
         try:
             result = method(self, *args, **kwargs)
             if state in ("PREPARE", "RECHECK") and result.ready and not unhealthy:
-                return replace(result, storno_available=self._storno_evidence(result))
+                enriched = replace(result, storno_available=self._storno_evidence(result))
+                self._last_owned_prepared = enriched
+                return enriched
             if not unhealthy or state == "CLEANUP":
                 return result
             # A failed session check takes precedence over the generic blocked-input result.
+            self._last_owned_prepared = None
             health = unhealthy[-1]
             return replace(result, ready=False, status=AdapterPrepareStatus.SESSION_UNHEALTHY,
                            anomaly_code=health.anomaly_code, session_health=health,
@@ -1172,47 +1176,26 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
             return True, "ok"
         return False, "empty_marker_missing"
 
-    @_hit_proof_scope
-    def clear_betslip(self, *, audit: Any = None, leg: Optional[str] = None) -> bool:
-        """One guarded removal; Vue may replace the leg after the click, not synchronously."""
+    def clear_betslip(
+        self,
+        *,
+        prepared: Any = None,
+        mark: Optional[_LegMark] = None,
+        audit: Any = None,
+        leg: Optional[str] = None,
+        dry_run: Optional[bool] = None,
+    ) -> bool:
+        """Ownership-verified guarded removal; never clears unowned or foreign picks."""
         if isinstance(self._resolve_audit(audit), AuditRecorder) and "clear_betslip" not in VALID_AUDIT_ACTIONS:
             return False
-        empty, reason = self._confirmed_empty()
-        if empty:
-            self._record_audit(audit=audit, leg=leg, state="CLEANUP", action="clear_betslip",
-                               meta={"already_empty": True})
-            return True
-        selector, controls = self._query_visible(self._selectors.betslip_clear_button)
-        if reason == "empty_marker_missing":
-            controls = []
-        else:
-            reason = "clear_unavailable_or_ambiguous"
-        xy = None
-        ok = False
-        meta = {}
-        if len(controls) == 1 and not _is_unsafe_control(controls[0]):
-            try:
-                xy, reason = self._prepare_click_target(controls[0])
-                if xy and not reason:
-                    controls[0].click(timeout_ms=800)
-                    ok, reason = self._wait_for_empty()
-                elif hasattr(self, "_occlusion_meta"):
-                    meta = self._occlusion_meta(selector=selector)
-                else:
-                    meta = {"hit_reason": "unverified"}
-            except _GUARD_ERRORS as exc:
-                if isinstance(exc, BrowserDriverError) and hasattr(self, "_input_failure"):
-                    _, meta, reason = self._input_failure(exc, selector=selector)
-                else:
-                    reason = "clear_driver_error"
-                    meta = {"hit_reason": "unverified"}
-        self._record_audit(
-            audit=audit, leg=leg, state="CLEANUP", action="clear_betslip", selector=selector,
-            click_xy=xy, outcome="ok" if ok else "clear_incomplete", error=None if ok else reason,
-            after_screenshot=self._safe_screenshot(), dom_snapshot=self._capture_dom_html(self._selectors.betslip_wrapper),
-            meta=meta,
+        return BaseBrowserExecutionAdapter.clear_betslip(
+            self,
+            prepared=prepared,
+            mark=mark,
+            audit=audit,
+            leg=leg,
+            dry_run=dry_run,
         )
-        return ok
 
     clear_betslip = _with_dismiss_context(clear_betslip, "CLEANUP")
 

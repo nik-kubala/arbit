@@ -1,4 +1,5 @@
 """Offline DOM only. The browser cases exercise the shared hit-target guard with Fortuna."""
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -6,12 +7,19 @@ from unittest.mock import Mock, patch
 
 from ..audit import AuditRecorder, VALID_AUDIT_ACTIONS, read_attempt
 from ..pilot_audit import PilotAuditStore
+from .base import _LegMark, _slip_lines
 from .driver import ActiveCdpElement, ActiveCdpPageDriver, BrowserDriverError, NavigationResponse, PlaywrightElement
 from .fortuna import FortunaSKAdapter, _leg_labels
 from .tests_adapters import FakeDriver, FakeElement, _build_fortuna_match_driver
 
 REMOVE = '[data-test="betslip-leg-remove-button"]'
 LEG = '[data-test="betslip-leg"]'
+_OWNED_LEG_TEXT = 'Alfa - Beta\nVýsledok : Alfa\n2.15'
+_OWNED_LEG_ID = 'ufo:opt:m1-k1-1'
+_OWNED_MARK = _LegMark(
+    _slip_lines(_OWNED_LEG_TEXT),
+    json.dumps([[[None, None], [None, None], [_OWNED_LEG_ID, None]], ['Alfa - Beta', 'Výsledok', 'Alfa']]),
+)
 
 
 class FortunaKickoffTests(unittest.TestCase):
@@ -259,7 +267,8 @@ class FortunaGuardTests(unittest.TestCase):
 
     def test_slow_remove_waits_without_second_click(self):
         remove = FakeElement()
-        driver = FakeDriver(elements={REMOVE: [remove], LEG: [FakeElement()]})
+        leg = FakeElement(text=_OWNED_LEG_TEXT, attrs={'data-selection-id': _OWNED_LEG_ID}, children={REMOVE: [remove]})
+        driver = FakeDriver(elements={'#user-box-view': [FakeElement(text='VKLAD 25,00 €')], LEG: [leg]})
         waits = []
 
         def tick(ms):
@@ -269,16 +278,21 @@ class FortunaGuardTests(unittest.TestCase):
                 driver.elements['.betslip-empty'] = [FakeElement(text='Tiket je prázdny')]
 
         driver.wait_ms = tick
-        self.assertTrue(FortunaSKAdapter(driver).clear_betslip())
+        # Negative: unowned clear_betslip() must fail closed with 0 clicks and keep the leg intact.
+        self.assertFalse(FortunaSKAdapter(driver).clear_betslip())
+        self.assertEqual(remove.click_count, 0)
+        self.assertEqual(len(driver.elements[LEG]), 1)
+        self.assertTrue(FortunaSKAdapter(driver).clear_betslip(mark=_OWNED_MARK))
         self.assertEqual(remove.click_count, 1)
 
     def test_stuck_and_ambiguous_never_reclick(self):
         for n in (1, 2):
             with self.subTest(n=n):
                 controls = [FakeElement() for _ in range(n)]
-                driver = FakeDriver(elements={REMOVE: controls, LEG: [FakeElement()]})
+                leg = FakeElement(text=_OWNED_LEG_TEXT, attrs={'data-selection-id': _OWNED_LEG_ID}, children={REMOVE: controls})
+                driver = FakeDriver(elements={'#user-box-view': [FakeElement(text='VKLAD 25,00 €')], LEG: [leg]})
                 audit = Mock(spec=['record_step'])
-                self.assertFalse(FortunaSKAdapter(driver).clear_betslip(audit=audit))
+                self.assertFalse(FortunaSKAdapter(driver).clear_betslip(mark=_OWNED_MARK, audit=audit))
                 self.assertEqual(sum(c.click_count for c in controls), 1 if n == 1 else 0)
                 self.assertEqual(audit.record_step.call_args.kwargs['outcome'], 'clear_incomplete')
 
@@ -300,7 +314,7 @@ class FortunaGuardTests(unittest.TestCase):
 SLIP = '''<!doctype html><meta charset=utf-8>
 <script>window.events=[];document.addEventListener('click',e=>events.push(e.target.localName))</script>
 <div id="user-box-view">VKLAD <a class="user-box-balance">25,00 €</a></div>
-<div data-test="betslip"><div data-test="betslip-leg">Alpha
+<div data-test="betslip"><div data-test="betslip-leg" data-selection-id="ufo:opt:m1-k1-1">Alfa - Beta<br>Výsledok : Alfa<br>2.15
 <div data-test="betslip-leg-remove-button" class="betslip-leg__close" style="width:32px;height:32px"
  onclick="setTimeout(()=>this.parentElement.replaceWith(Object.assign(document.createElement('span'),{className:'betslip-empty',textContent:'Tiket je prázdny'})),250)">
 <svg width="32" height="32"><defs><rect id="cross" width="32" height="32"/></defs><use href="#cross"/></svg></div></div></div>'''
@@ -349,7 +363,11 @@ class FortunaChromiumTests(unittest.TestCase):
         self.page.set_content(SLIP.replace('data-test="betslip"', 'class="betslip-container-root"><div class="betslip"')
                               .replace("createElement('span')", "createElement('p')")
                               .replace("className:'betslip-empty'", "className:'text-content-primary'"))
-        self.assertTrue(self.adapter.clear_betslip())
+        # Unowned clear_betslip() leaves slip intact with 0 clicks.
+        self.assertFalse(self.adapter.clear_betslip())
+        self.assertEqual(self.page.locator(LEG).count(), 1)
+        self.assertEqual(self.page.evaluate('events.length'), 0)
+        self.assertTrue(self.adapter.clear_betslip(mark=_OWNED_MARK))
         self.assertEqual(self.page.locator(LEG).count(), 0)
         self.assertEqual(self.page.evaluate('events.length'), 1)
         self.page.locator('.betslip p').evaluate('el => el.textContent="Nie je pravda, že Tiket je prázdny"')
@@ -393,7 +411,7 @@ class FortunaChromiumTests(unittest.TestCase):
             with self.subTest(attrs=attrs, button=button):
                 self.page.set_content(SLIP + '<div class="bonus-manager-popup-root">' + OVERLAY.format(attrs, button) + '</div>')
                 audit = Mock(spec=['record_step'])
-                self.assertFalse(self.adapter.clear_betslip(audit=audit))
+                self.assertFalse(self.adapter.clear_betslip(mark=_OWNED_MARK, audit=audit))
                 self.assertEqual(self.page.evaluate('events'), [])
                 step = audit.record_step.call_args.kwargs
                 self.assertEqual(step['outcome'], 'clear_incomplete')
@@ -423,7 +441,7 @@ class FortunaChromiumTests(unittest.TestCase):
                     store = PilotAuditStore(tmp)
                     with store.start_attempt() as audit, patch.object(adapter, '_safe_screenshot', return_value=None), \
                             patch.object(adapter, '_capture_dom_html', return_value=None):
-                        self.assertEqual(adapter.clear_betslip(audit=audit), veto is None)
+                        self.assertEqual(adapter.clear_betslip(mark=_OWNED_MARK, audit=audit), veto is None)
                         audit.write_summary({})
                     rows = store.read_attempt(audit.attempt_id)['timeline']
                     self.assertNotIn('private-canary', str(rows))
@@ -446,7 +464,7 @@ class FortunaChromiumTests(unittest.TestCase):
             self.promo(CLOSE)
             audit = Mock(spec=['record_step'])
             with patch.object(cls, 'click', side_effect=BrowserDriverError('Click delivery uncertain')) as click:
-                self.assertFalse(adapter.clear_betslip(audit=audit))
+                self.assertFalse(adapter.clear_betslip(mark=_OWNED_MARK, audit=audit))
             click.assert_called_once()
             audit.record_step.assert_called_once()
             step = audit.record_step.call_args.kwargs
@@ -461,16 +479,16 @@ class FortunaChromiumTests(unittest.TestCase):
                       '<mfe-wc></mfe-wc>', '<input type="password">'):
             with self.subTest(extra=extra):
                 self.promo(extra + CLOSE)
-                self.assertFalse(self.adapter.clear_betslip())
+                self.assertFalse(self.adapter.clear_betslip(mark=_OWNED_MARK))
                 self.assertEqual(self.page.evaluate('events'), [])
         self.page.set_content(SLIP + OVERLAY.format('id="login-modal"', CLOSE))
-        self.assertFalse(self.adapter.clear_betslip())
+        self.assertFalse(self.adapter.clear_betslip(mark=_OWNED_MARK))
         self.assertEqual(self.page.evaluate('events'), [])
         self.page.set_content(SLIP + '<div style="position:absolute;inset:0;background:red;z-index:10"></div>'
                               '<div class="bonus-manager-popup-root" style="height:3000px">'
                               '<div class="bonus-popup-toast" style="position:absolute;top:1200px;width:100%;height:900px">'
                               + CLOSE.replace('type=', 'style="margin-top:350px" type=') + '</div></div>')
-        self.assertFalse(self.adapter.clear_betslip())
+        self.assertFalse(self.adapter.clear_betslip(mark=_OWNED_MARK))
         self.assertEqual(self.page.evaluate('[events,scrollY]'), [[], 0])
 
     def test_close_replaced_or_repurposed_on_hover_never_press(self):
@@ -478,7 +496,7 @@ class FortunaChromiumTests(unittest.TestCase):
                        "this.parentElement.id='login-modal'", "this.parentElement.className='other'"):
             with self.subTest(change=change):
                 self.promo(CLOSE.replace('onclick=', f'onmouseenter="{change}" onclick='))
-                self.assertFalse(self.adapter.clear_betslip())
+                self.assertFalse(self.adapter.clear_betslip(mark=_OWNED_MARK))
                 self.assertEqual(self.page.evaluate('events'), [])
 
     @unittest.skipUnless(hasattr(PlaywrightElement, 'assert_hit_target'), 'requires guarded driver')
@@ -487,7 +505,7 @@ class FortunaChromiumTests(unittest.TestCase):
                       "<div id=login-modal>Log in</div>", "<input type=tel name=sms_code>"):
             self.promo(CLOSE.replace('this.parentElement.remove()', f"this.parentElement.outerHTML='{guest}'"))
             audit = Mock(spec=['record_step'])
-            self.assertFalse(self.adapter.clear_betslip(audit=audit, leg="LEG1"))
+            self.assertFalse(self.adapter.clear_betslip(mark=_OWNED_MARK, audit=audit, leg="LEG1"))
             self.assertEqual(self.page.evaluate('events'), ['button'])
             steps = [c.kwargs for c in audit.record_step.call_args_list]
             self.assertEqual([(s['action'], s['leg'], s['state']) for s in steps], [
@@ -501,10 +519,10 @@ class FortunaChromiumTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with AuditRecorder(audit_root=Path(tmp) / 'audit', bookmaker='FortunaSK', dry_run=True) as rec:
                 if 'dismiss_overlay' not in VALID_AUDIT_ACTIONS:
-                    self.assertFalse(self.adapter.clear_betslip(audit=rec, leg='LEG1'))
+                    self.assertFalse(self.adapter.clear_betslip(mark=_OWNED_MARK, audit=rec, leg='LEG1'))
                     self.assertEqual(self.page.evaluate('events'), [])
                     return
-                self.assertTrue(self.adapter.clear_betslip(audit=rec, leg='LEG1'))
+                self.assertTrue(self.adapter.clear_betslip(mark=_OWNED_MARK, audit=rec, leg='LEG1'))
                 steps = read_attempt(rec.attempt_dir).steps
                 self.assertEqual([(s['action'], s['state'], s['leg']) for s in steps], [
                     ('dismiss_overlay', 'CLEANUP', 'LEG1'), ('check_login', 'CLEANUP', 'LEG1'),
@@ -549,7 +567,7 @@ class FortunaChromiumTests(unittest.TestCase):
     def test_blocked_close_preserves_original_obstruction(self):
         self.promo(CLOSE + '<div style="position:fixed;top:0;left:0;width:40px;height:24px"></div>')
         audit = Mock(spec=['record_step'])
-        self.assertFalse(self.adapter.clear_betslip(audit=audit))
+        self.assertFalse(self.adapter.clear_betslip(mark=_OWNED_MARK, audit=audit))
         self.assertEqual(self.page.evaluate('events'), [])
         box = self.page.locator(REMOVE).bounding_box()
         meta = audit.record_step.call_args.kwargs['meta']
@@ -562,10 +580,10 @@ class FortunaChromiumTests(unittest.TestCase):
                 self.page.set_content(SLIP + '<div class="bonus-manager-popup-root">' + overlay + '</div>')
                 if not hasattr(PlaywrightElement, 'assert_hit_target'):
                     # Standalone R24 has no guard; never enable a real browser click on that base.
-                    self.assertFalse(self.adapter.clear_betslip())
+                    self.assertFalse(self.adapter.clear_betslip(mark=_OWNED_MARK))
                     self.assertEqual(self.page.evaluate('events'), [])
                     continue
-                self.assertTrue(self.adapter.clear_betslip())
+                self.assertTrue(self.adapter.clear_betslip(mark=_OWNED_MARK))
                 self.assertEqual(self.page.evaluate('events'), ['button', 'use'] if attrs else ['use'])
 
     def test_rerender_does_not_remove_replacement(self):
@@ -574,7 +592,7 @@ class FortunaChromiumTests(unittest.TestCase):
             old.replaceWith(old.cloneNode(true));this.parentElement.remove()''')
         self.promo(close)
         audit = Mock(spec=['record_step'])
-        self.assertFalse(self.adapter.clear_betslip(audit=audit))
+        self.assertFalse(self.adapter.clear_betslip(mark=_OWNED_MARK, audit=audit))
         if hasattr(PlaywrightElement, 'assert_hit_target'):
             self.assertEqual(audit.record_step.call_args.kwargs['meta']['hit_reason'], 'detached')
         self.assertEqual(self.page.evaluate('events'), ['button'] if hasattr(PlaywrightElement, 'assert_hit_target') else [])
@@ -625,7 +643,7 @@ class FortunaChromiumTests(unittest.TestCase):
                                 el.bounding_box = lambda: None
 
                     with patch.object(Locator, 'element_handle', track_handle), patch.object(cls, 'assert_hit_target', checked):
-                        self.assertEqual(adapter.clear_betslip(), veto_at is None)
+                        self.assertEqual(adapter.clear_betslip(mark=_OWNED_MARK), veto_at is None)
                     self.assertEqual(self.page.evaluate('events'), clicks)
                     self.assertEqual(len(proofs), veto_at or 2)
                     for target, proof in proofs.items():
@@ -673,7 +691,7 @@ class FortunaChromiumTests(unittest.TestCase):
         for driver, adapter in [('cdp', self._cdp_adapter()), ('pw', self.adapter)]:
             with self.subTest(driver=driver):
                 self._fence_slip('clean')
-                self.assertTrue(adapter.clear_betslip())
+                self.assertTrue(adapter.clear_betslip(mark=_OWNED_MARK))
                 self.assertEqual(self.page.evaluate('delivered'), [
                     ['remove', event, 'use', True, 120, 120]
                     for event in ('pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click')
@@ -686,7 +704,7 @@ class FortunaChromiumTests(unittest.TestCase):
                     self._fence_slip(mode)
                     presses = []
                     adapter = self._cdp_adapter(presses.append) if driver == 'cdp' else self.adapter
-                    ok = adapter.clear_betslip()
+                    ok = adapter.clear_betslip(mark=_OWNED_MARK)
                     self.assertTrue(self.page.evaluate('entered'))
                     self.assertEqual(self.page.evaluate('delivered'), [])
                     self.assertEqual(presses, [])
@@ -718,7 +736,7 @@ class FortunaChromiumTests(unittest.TestCase):
 
                 audit = Mock(spec=['record_step'])
                 with patch.object(adapter, '_safe_screenshot', screenshot_then_move):
-                    ok = adapter.clear_betslip(audit=audit)
+                    ok = adapter.clear_betslip(mark=_OWNED_MARK, audit=audit)
                 self.assertTrue(moved)
                 dismiss_xy = [c.kwargs['click_xy'] for c in audit.record_step.call_args_list
                               if c.kwargs['action'] == 'dismiss_overlay']
@@ -737,7 +755,7 @@ class FortunaChromiumTests(unittest.TestCase):
             }''', params))
 
         audit = Mock(spec=['record_step'])
-        ok = self._cdp_adapter(reveal_before_forward).clear_betslip(audit=audit)
+        ok = self._cdp_adapter(reveal_before_forward).clear_betslip(mark=_OWNED_MARK, audit=audit)
         self.assertEqual(hits, ['cta'])
         self.assertEqual(self.page.evaluate('delivered'), [])
         self.assertFalse(ok)
@@ -770,7 +788,7 @@ class FortunaChromiumTests(unittest.TestCase):
                     store = PilotAuditStore(tmp)
                     with store.start_attempt() as audit, patch.object(adapter, '_safe_screenshot', return_value=None), \
                             patch.object(adapter, '_capture_dom_html', return_value=None):
-                        self.assertFalse(adapter.clear_betslip(audit=audit, leg='LEG1'))
+                        self.assertFalse(adapter.clear_betslip(mark=_OWNED_MARK, audit=audit, leg='LEG1'))
                         audit.write_summary({})
                     self.assertTrue(self.page.locator('.bonus-popup-toast').is_visible())
                     self.assertTrue(self.page.locator(REMOVE).is_visible())
@@ -821,11 +839,11 @@ class FortunaChromiumTests(unittest.TestCase):
             self.assertTrue(adapter.driver.query_all(REMOVE))
             self.assertIsNone(adapter._prepare_click_target(old)[0])
             self.assertEqual(self.page.evaluate('events'), [])
-            self.assertTrue(adapter.clear_betslip())
+            self.assertTrue(adapter.clear_betslip(mark=_OWNED_MARK))
             self.assertEqual(self.page.evaluate('events'), ['button', 'use'])
             self.promo(CLOSE.replace('onclick=', 'onmouseenter="this.innerText=\'IDEM NA TO\'" onclick='))
             self.page.mouse.move(700, 500)
-            self.assertFalse(adapter.clear_betslip())
+            self.assertFalse(adapter.clear_betslip(mark=_OWNED_MARK))
             self.assertEqual(self.page.evaluate('events'), [])
 
     def test_late_overlay_and_unrelated_close(self):
@@ -835,5 +853,5 @@ class FortunaChromiumTests(unittest.TestCase):
                 const block=()=>document.body.insertAdjacentHTML('beforeend',cover);
                 if(late)document.querySelector(sel).addEventListener('mouseenter',block,{once:true});else block();
             }''', [REMOVE, late, OVERLAY.format('', 'blocked')])
-            self.assertFalse(self.adapter.clear_betslip())
+            self.assertFalse(self.adapter.clear_betslip(mark=_OWNED_MARK))
             self.assertEqual(self.page.evaluate('events'), [])

@@ -28,6 +28,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+import inspect
 import logging
 import math
 import re
@@ -3020,6 +3021,8 @@ class PilotEngine:
                 peak_mem_mib=peak_mem_mib_wf,
             )
 
+        local_preps: dict[str, PilotPrepareResult | None] = {book1: None, book2: None}
+
         def _clear_both_betslips_and_park(
             *, park: bool = True, only: Collection[str] | None = None
         ) -> tuple[bool, bool | None, str | None]:
@@ -3062,16 +3065,74 @@ class PilotEngine:
             attempted = 0
             verified = True
             for ad in (first, second):
-                if getattr(ad, "bookmaker", None) not in targets:
+                bk = getattr(ad, "bookmaker", None)
+                if bk not in targets:
                     continue
+                prep = local_preps.get(bk)
+                inner = getattr(ad, "_inner", None)
+                raw_prep: Any = None
+                cache = getattr(ad, "_prepared_cache", None)
+                if prep is not None and prep.prepare_token and isinstance(cache, Mapping):
+                    raw_prep = cache.get(str(prep.prepare_token))
+
+                ad_clear_prep = getattr(ad, "clear_prepared_leg", None)
+                inner_clear_prep = getattr(inner, "clear_prepared_leg", None) if inner is not None else None
                 clr_fn = getattr(ad, "clear_betslip", None)
-                if callable(clr_fn):
+
+                if callable(ad_clear_prep):
                     attempted += 1
                     try:
-                        if not clr_fn(audit=audit):
+                        if not ad_clear_prep(raw_prep if raw_prep is not None else prep, audit=audit):
                             verified = False
                     except Exception:
                         verified = False
+                elif callable(inner_clear_prep):
+                    attempted += 1
+                    try:
+                        if not inner_clear_prep(raw_prep, audit=audit):
+                            verified = False
+                    except Exception:
+                        verified = False
+                elif callable(clr_fn):
+                    attempted += 1
+                    try:
+                        sig = inspect.signature(clr_fn)
+                        accepts_prepared = (
+                            "prepared" in sig.parameters
+                            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+                        )
+                    except (TypeError, ValueError):
+                        accepts_prepared = False
+                    prep_owned = (
+                        prep is not None
+                        and prep.status in (PrepareStatus.READY, PrepareStatus.ODDS_SHIFTED, PrepareStatus.CAPPED)
+                    )
+                    if accepts_prepared:
+                        proof = raw_prep if raw_prep is not None else (prep if prep_owned else None)
+                        try:
+                            if not clr_fn(prepared=proof, audit=audit):
+                                verified = False
+                        except Exception:
+                            verified = False
+                    elif prep_owned:
+                        try:
+                            if not clr_fn(audit=audit):
+                                verified = False
+                        except Exception:
+                            verified = False
+                    else:
+                        verified = False
+                        try:
+                            audit.record_step(
+                                bookmaker=str(bk),
+                                state="CLEANUP",
+                                action="clear_betslip",
+                                outcome="clear_incomplete",
+                                error="unverified_ownership",
+                                meta={"quarantine_slot": True},
+                            )
+                        except Exception:
+                            pass
             if attempted == 0:
                 return (False, None, "unsupported")
             # Every targeted leg was prepared, so verified evidence requires all their clears.
@@ -3573,6 +3634,8 @@ class PilotEngine:
                     fut2 = prep_pool.submit(_run_local_prep, second, req_prep2)
                     p1_res, p1_exc, p1_st, p1_ms, p1_fin = fut1.result()
                     p2_res, p2_exc, p2_st, p2_ms, p2_fin = fut2.result()
+                local_preps[book1] = p1_res
+                local_preps[book2] = p2_res
                 parallel_prep_wall_ms_wf = round(max(0.0, (time.monotonic() - prep_wall_t0) * 1000.0), 2)
 
                 if p1_res is not None:
