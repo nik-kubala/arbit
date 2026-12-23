@@ -971,6 +971,16 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
             }),
             (True, "halted_session_checks"),
         )
+        for busy, reason in (
+            ({"session_action_active": True}, "session_action_active"),
+            ({"vnc_active_bookmaker": "Tipos"}, "vnc_login_active"),
+            ({"sessions": {"Tipos": {"login_active": True}}}, "vnc_login_active"),
+        ):
+            with self.subTest(busy=busy):
+                self.assertEqual(
+                    compute_desired_warm({"halted": True, "halted_code": allow_code, "live_enabled": False, **busy}),
+                    (False, reason),
+                )
         now_ts = 1797418800.0
         env = {"PHASE_B_LIVE_EXECUTION": "0"}
         with PilotStore(":memory:", env=env, clock=lambda: now_ts) as store:

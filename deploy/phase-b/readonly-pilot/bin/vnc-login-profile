@@ -3443,7 +3443,11 @@ def _evaluate_probe_report_session(
     )
     if (positive_auth_evidence and False not in auth_flags
             and report.get("status") != "needs_attention" and report.get("reason") != "probe_inconclusive"):
+        # An invisible gate marker the login proof outweighed. Kept only for the journal.
+        rule = gate_dict.get("rule")
+        noted = isinstance(rule, str) and re.fullmatch(r"waf:selector:[0-3]:hidden", rule)
         return {
+            **({"gate_rule": rule} if noted else {}),
             "status": "logged_in",
             "reason": "probe_authenticated",
             "logged_in": True,

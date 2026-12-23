@@ -1339,7 +1339,8 @@ class _MonacoFrame(ActiveCdpPageDriver):
                 elif method == 'Network.responseReceived':
                     status = (params.get('response') or {}).get('status')
                     rtype = params.get('type')
-                    if status == 403 and rtype == 'Script' and self._script_denial_tolerated(params):
+                    if (status == 403 and rtype == 'Script' and sid == self._session_id
+                            and self._script_denial_tolerated(params)):
                         continue
                     self._invalid = status in (401, 403, 407, 429) or (
                         rtype == 'Document' and isinstance(status, int) and status >= 400)

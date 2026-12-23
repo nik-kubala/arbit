@@ -1276,6 +1276,7 @@ def _inspect_live_page_session(page: Any, bookmaker: str, nav_meta: dict[str, An
         if report.get("logged_in"):
             # Positive login proof in the same read lifts the invisible marker; record it only.
             gate["markers"] = markers
+            gate["rule"] = f"waf:selector:{WAF_SELECTORS.index(markers[0]['marker'])}:hidden"
         elif not gate.get("blocked"):
             # No positive login proof: the invisible marker stays a hard stop.
             reason, sel, vis = deferred_waf[0]

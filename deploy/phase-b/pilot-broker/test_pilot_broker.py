@@ -1,8 +1,10 @@
 """Offline unit, bare-stdlib subprocess, slowloris & AF_UNIX tests for deploy/phase-b/pilot-broker."""
 from __future__ import annotations
 
+from contextlib import redirect_stderr
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -502,6 +504,28 @@ class TestPilotBroker(unittest.TestCase):
                 self.assertEqual(len(calls), 2)
             finally:
                 BROKER.time.sleep = orig_sleep
+
+    def test_session_broker_journals_only_fixed_waf_marker_codes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            helper = Path(td) / "vnc-login-profile"
+            helper.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            os.chmod(str(helper), 0o700)
+            waf = {"status": "needs_attention", "logged_in": False, "gate_kind": "cloudflare_waf"}
+            good = {"status": "logged_in", "logged_in": True, "gate_kind": "none"}
+            for fields, line in (
+                ({**waf, "gate_rule": "waf:selector:1:visible"}, "TipsportSK cloudflare_waf rule=waf:selector:1:visible\n"),
+                ({**waf, "gate_rule": "https://x.invalid/?secret=1"}, "TipsportSK cloudflare_waf rule=unavailable\n"),
+                (waf, "TipsportSK cloudflare_waf rule=unavailable\n"),
+                ({**good, "gate_rule": "waf:selector:1:hidden"}, "TipsportSK cloudflare_waf rule=waf:selector:1:hidden\n"),
+                (good, ""),
+            ):
+                reply = json.dumps({"ok": True, "bookmaker": "TipsportSK", **fields})
+                handler = BROKER.SessionBrokerHandler(
+                    helper, use_systemd_run_for_probe=False,
+                    run_fn=lambda cmd, _r=reply, **_kw: subprocess.CompletedProcess(cmd, 0, stdout=_r, stderr=""))
+                with self.subTest(fields=fields), redirect_stderr(io.StringIO()) as err:
+                    handler.handle({"action": "check", "bookmaker": "TipsportSK", "mode": "probe"})
+                    self.assertEqual(err.getvalue(), line)
 
     def test_exec_broker_systemd_hardening_and_double_lock(self) -> None:
         """R21.3: isolated surebet-exec exec-broker socket/service hardening & PHASE_B_LIVE_EXECUTION=0 default."""

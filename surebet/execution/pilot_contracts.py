@@ -2986,18 +2986,14 @@ def compute_desired_warm(status_or_cfg: Mapping[str, Any]) -> tuple[bool, str]:
         return False, "mode_off"
     cfg = status_or_cfg.get("config") if isinstance(status_or_cfg.get("config"), Mapping) else status_or_cfg
     halted = bool(status_or_cfg.get("halted", cfg.get("halted", False)))
+    live_enabled = bool(cfg.get("live_enabled", False))
     if halted:
-        live_enabled = bool(cfg.get("live_enabled", False))
         env_live = bool(status_or_cfg.get("master_env_live_allowed", cfg.get("master_env_live_allowed", False)))
         halted_code = str(status_or_cfg.get("halted_code", cfg.get("halted_code")) or "").strip()
-        if halted_code in HALTED_WARM_POOL_ALLOWED_CODES and not live_enabled and not env_live:
-            # Only EngineGates' durable DRY-RUN pre-submit driver-loss repeat
-            # code may keep read-only session checks warm. Default is close.
-            return True, "halted_session_checks"
-        return False, "pilot_halted"
-    live_enabled = bool(cfg.get("live_enabled", False))
+        if halted_code not in HALTED_WARM_POOL_ALLOWED_CODES or live_enabled or env_live:
+            return False, "pilot_halted"
     dry_run = bool(cfg.get("dry_run", False))
-    if not (live_enabled or dry_run):
+    if not (live_enabled or dry_run or halted):
         return False, "mode_off"
     ah = status_or_cfg.get("active_hours")
     if live_enabled and isinstance(ah, Mapping) and ah.get("enabled") is True and ah.get("in_window") is False:
@@ -3015,6 +3011,8 @@ def compute_desired_warm(status_or_cfg: Mapping[str, Any]) -> tuple[bool, str]:
                 if (s.get("login_active") or str(s.get("status") or "").strip().lower() == "login_in_progress"
                         or (isinstance(vnc, Mapping) and vnc.get("active"))):
                     return False, "vnc_login_active"
+    if halted:
+        return True, "halted_session_checks"
     return True, ("mode_live" if live_enabled else "mode_dry_run")
 
 

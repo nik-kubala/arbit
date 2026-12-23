@@ -832,6 +832,7 @@ class TestWafMarkerDiagnostics(unittest.TestCase):
         self.assertTrue(rep["logged_in"])
         self.assertFalse(rep["gate"]["blocked"])
         self.assertEqual(rep["gate"]["markers"], [{"marker": self.WAF_SEL, "visible": False}])
+        self.assertEqual(rep["gate"]["rule"], "waf:selector:0:hidden")
 
     def test_unknown_marker_visibility_stays_a_hard_stop(self) -> None:
         class _BoomNode(_Node):

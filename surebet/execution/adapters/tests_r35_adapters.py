@@ -312,6 +312,13 @@ class TestMonacoScript403Rule(unittest.TestCase):
         self.assertEqual(portal.frame_diagnostics,
                          [{"type": "Script", "status": 403, "same_origin": True, "bound": False}])
 
+    def test_script_403_in_the_portal_page_still_invalidates(self):
+        for bound in (False, True):
+            with self.subTest(bound=bound):
+                frame, portal = self._frame([{**self._denial("Script", 403), "sessionId": "top"}], bound=bound)
+                self.assertFalse(frame.current())
+                self.assertEqual(portal.frame_diagnostics, [])
+
     def test_script_403_before_binding_then_bound_without_proof_invalidates(self):
         frame, portal = self._frame([self._denial("Script", 403)], proof=None, bound=False)
         self.assertTrue(frame.current())
