@@ -223,6 +223,7 @@ class PoliteHTTP:
         if proxy is None and os.environ.get(_proxy.ENV_PROXIES_FILE):
             proxy = _proxy.resolve_proxy_for_bookmaker(name)
         self._proxy: _proxy.ResolvedProxy = proxy if proxy is not None else _proxy.ResolvedProxy(bookmaker=name)
+        self._private_proxy = self._proxy.enabled and self._proxy.private_route
         self._proxy_error: str | None = None
         if session is None:
             session = requests.Session()
@@ -232,14 +233,14 @@ class PoliteHTTP:
             try:
                 _proxy.apply_proxy_to_session(session, self._proxy)
             except _proxy.ProxyConfigError as e:
-                self._proxy_error = str(e)
+                self._proxy_error = (self._proxy._error_code or "proxy_config_error") if self._private_proxy else str(e)
                 session.trust_env = False
                 session.proxies = {}
         elif self._proxy.enabled:
             try:
                 _proxy.apply_proxy_to_session(session, self._proxy)
             except _proxy.ProxyConfigError as e:
-                self._proxy_error = str(e)
+                self._proxy_error = (self._proxy._error_code or "proxy_config_error") if self._private_proxy else str(e)
         self.session = session
         self.session.headers.update(headers)
         self.clock = clock
@@ -490,8 +491,8 @@ class PoliteHTTP:
         except requests.exceptions.ProxyError as e:
             self._count_traffic(endpoint, None, None, False, 0)
             # Fail-closed: zlyhaná proxy NIKDY nespadne na priame spojenie; prihlasovacie údaje redigujeme.
-            return self._fail(endpoint, None, "proxy_error", started,
-                              _proxy.redact_proxy_text(f"{type(e).__name__}: {e}"), kind=kind, demand=demand,
+            detail = "" if self._proxy.private_route else _proxy.redact_proxy_text(f"{type(e).__name__}: {e}")
+            return self._fail(endpoint, None, "proxy_error", started, detail, kind=kind, demand=demand,
                               timing=(queue_wait, None))
         except requests.Timeout:
             self._count_traffic(endpoint, None, None, False, 0)
@@ -548,7 +549,7 @@ class PoliteHTTP:
             return Result(False, status, None, "not_found", finished - started, started, finished)
         # API s redirects=False legitímne nepresmerováva: 3xx (offline/údržba len pre túto IP) = brána prístupu
         gate = bool(self._redirects) and 300 <= status < 400
-        where = f" presmerovanie -> {_where(headers.get('Location'))}" if gate else ""
+        where = f" presmerovanie -> {_where(headers.get('Location'))}" if gate and not self._private_proxy else ""
         if (gate or status in (401, 403, 407, 429)) and self._stop_file is not None:
             self._stop_access(f"HTTP {status}{where}")
             self._record(endpoint, "blocked", started, finished, 0, 0, status, timing)
@@ -575,7 +576,8 @@ class PoliteHTTP:
             self._record(endpoint, "rate_limited", started, finished, 0, 0, status, timing)
             self.rate.observe(started, "transient", kind, demand, retry=retry or 0.0)
             self._sync_rate()
-            self._pause(max(wait, 1.0), f"HTTP {status}, Retry-After {r.headers.get('Retry-After')!r}")
+            reason = f"HTTP {status}" if self._private_proxy else f"HTTP {status}, Retry-After {r.headers.get('Retry-After')!r}"
+            self._pause(max(wait, 1.0), reason)
             return Result(False, status, None, "rate_limited", finished - started, started, finished)
         return self._fail(endpoint, status, "server_error" if status >= 500 else f"http_{status}", started,
                           kind=kind, demand=demand, timing=timing)
@@ -599,7 +601,8 @@ class PoliteHTTP:
             try:
                 data = json.loads(body)
             except ValueError as e:
-                return self._fail(endpoint, 200, "invalid_json", started, body_hint(r, body, e), wire=wire,
+                detail = "" if self._private_proxy else body_hint(r, body, e)
+                return self._fail(endpoint, 200, "invalid_json", started, detail, wire=wire,
                                   body=body_len, kind=kind, demand=demand, timing=timing)
         else:                                       # injektovaná testovacia session bez streamovania
             try:

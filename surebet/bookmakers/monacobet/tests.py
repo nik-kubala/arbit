@@ -331,6 +331,151 @@ def _isolated_stops():
         yield Path(tmp) / "ACCESS-STOP"
 
 
+def test_proxy_public_state():
+    from tempfile import TemporaryDirectory
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from requests.exceptions import ProxyError
+    from ...ingestion.transport import proxy
+    from ...ingestion.transport.http import PoliteHTTP
+
+    key, marker = INFO.key, "canary-route-r39"
+    host = marker + ".invalid"
+
+    def private(value):
+        assert marker not in str(value)
+
+    with TemporaryDirectory() as tmp, patch.dict("os.environ", {}, clear=True):
+        file = Path(tmp) / "registry"
+        old = {"ok": False, "error": marker, "status": "unreachable", "effective_route": host,
+               "tested_at": 123, "debug": marker}
+        store = proxy.ProxyConfigStore(file, probe_fn=lambda *_: old)
+        routes = {}
+        proxy.register_proxy_routes(SimpleNamespace(add_get=routes.__setitem__, add_post=routes.__setitem__), store)
+        assert store.view_one(key)["effective_route"] == "direct"
+        assert not proxy.resolve_proxy_for_bookmaker(key).enabled
+
+        payload = dict(bookmaker=key, enabled=True, protocol="http", host=host, port=3128,
+                       username=marker, password=marker)
+        code, result = routes["/api/proxies/save"](payload, {}, {})
+        assert code == 200 and result["config"]["has_credentials"]
+        private(result)
+        spec = proxy.resolve_proxy_for_bookmaker(key, proxies_file=file)
+        assert spec.enabled and not spec.error and spec.host == host
+        assert spec.public_dict()["effective_route"] == "proxy"
+        private((spec, spec.public_dict(), spec.effective_route))
+        code, result = routes["/api/proxies/test"]({"bookmaker": key}, {}, {})
+        assert code == 200 and not result["ok"] and result["test"]["status"] == "unreachable"
+        private(result)
+        doc = json.loads(file.read_text())
+        private(doc["bookmakers"][key]["last_test"])
+        doc["bookmakers"][key]["last_test"] = old
+        file.write_text(json.dumps(doc))
+        private(routes["/api/proxies"]({}, {}))
+        private(store.view_one(key))
+        private(store.save(key, dict(payload, username=None, password=None)))
+        assert store.view_one(key)["last_test"]["tested_at"] == 123
+        for path in ("/api/proxies/save", "/api/proxies/test"):
+            code, result = routes[path](dict(payload, protocol=marker), {}, {})
+            assert not result.get("ok")
+            private(result)
+
+        with patch.object(proxy.socket, "create_connection", side_effect=OSError(marker)):
+            private(proxy.test_proxy_connection(spec))
+        # Ten istý register môže obsahovať iné zdroje, ktorých verejný kontrakt sa nemení.
+        other = store.save("fortuna", dict(enabled=True, host="other.invalid", port=3128))
+        assert other["host"] == "other.invalid" and other["effective_route"] == "http://other.invalid:3128"
+
+        with patch.dict("os.environ", {proxy.ENV_PROXIES_FILE: str(file)}):
+            running = PoliteHTTP("https://example.invalid", {}, key, rate_wait=lambda *_: None)
+        doc["bookmakers"][key]["credentials_ref"] = marker
+        for raw in (json.dumps(doc), "{", None):
+            if raw is None:
+                file.unlink()
+            else:
+                file.write_text(raw)
+            blocked = proxy.resolve_proxy_for_bookmaker(key, proxies_file=file)
+            assert blocked.enabled and blocked.error
+            client = PoliteHTTP("https://example.invalid", {}, key, proxy=blocked)
+            with patch.object(client.session, "send") as send:
+                assert client.get("/").error == "proxy_config_error"
+                assert not send.called and client.total == 0
+            private((blocked, client.stats(), client))
+            try:
+                blocked.proxy_url()
+            except proxy.ProxyConfigError as exc:
+                private(exc)
+            else:
+                raise AssertionError("poškodená konfigurácia už vyžiadanej proxy nesmie povoliť direct")
+
+        # Živý klient po strate súboru musí ostať na pôvodnej trase, aj keď požiadavka zlyhá.
+        with patch.object(running.session, "send", side_effect=ProxyError("unavailable")) as send:
+            assert running.get("/").error == "proxy_error"
+            assert send.call_count == 1 and not running.session.trust_env
+            assert send.call_args.kwargs["proxies"] == dict.fromkeys(("http", "https"), spec.proxy_url())
+            private(running.stats())
+
+
+def test_proxy_failure_diagnostics():
+    from io import StringIO
+    from logging import StreamHandler
+    from unittest.mock import patch
+
+    import requests
+    from ...ingestion.transport import http, proxy
+    from .adapter import MonacoBet
+
+    marker = "canary-error-r39"
+    spec = proxy.ResolvedProxy(INFO.key, True, host=marker + ".invalid", port=3128,
+                               username=marker, password=marker, credentials_ref=marker)
+    output = StringIO()
+    handler = StreamHandler(output)
+    http.log.addHandler(handler)
+    try:
+        for case in ("proxy_error", 403, 407, 302, 503, "challenge", "invalid_json"):
+            with _isolated_stops() as stop, patch.dict("os.environ", {"SUREBET_NATIVE_STOP_FILE": str(stop)}):
+                client = http.PoliteHTTP("https://example.invalid", {}, INFO.key, proxy=spec, redirects=False,
+                                         rate_wait=lambda *_: None)
+                adapter = MonacoBet(client, stop_file=stop)
+
+                def respond(req, **kwargs):
+                    assert not client.session.trust_env and not kwargs["allow_redirects"]
+                    assert kwargs["proxies"]["https"] == spec.proxy_url()
+                    if case == "proxy_error":
+                        raise requests.exceptions.ProxyError("tunnel", OSError(f"{marker}: {spec.proxy_url()}"))
+                    response = requests.Response()
+                    response.status_code = case if isinstance(case, int) else 200
+                    response.headers["Location"] = "https://" + marker + ".invalid/"
+                    if case == 503:
+                        response.headers["Retry-After"] = marker
+                    if case == "challenge":
+                        response.headers["cf-mitigated"] = "challenge"
+                    response._content, response._content_consumed = marker.encode(), True
+                    return response
+
+                with patch.object(client.session, "send", side_effect=respond) as send:
+                    try:
+                        adapter._get("/ttg_lang", "labels")
+                    except ConnectionError as exc:
+                        assert case in ("proxy_error", 503) and marker not in str(exc)
+                        assert ("proxy_error" if case == "proxy_error" else "rate_limited") in str(exc)
+                        assert not stop.exists()
+                    except InterruptedError:
+                        assert case not in ("proxy_error", 503) and stop.exists() and adapter._blocked()
+                        if case in (403, 407):
+                            assert str(case) in stop.read_text()
+                        MonacoBet(client, stop_file=stop)._run()
+                    else:
+                        raise AssertionError("chyba nikdy nesmie potvrdiť zber")
+                    assert send.call_count == 1
+                assert not adapter.health.usable
+                assert marker not in str((spec, client, client.stats(), adapter.status(), adapter.health,
+                                          stop.read_text() if stop.exists() else "", output.getvalue()))
+    finally:
+        http.log.removeHandler(handler)
+
+
 def test_split_categories():
     with _isolated_stops() as stop_file:
         _check_split_categories(stop_file)
@@ -1239,6 +1384,8 @@ def test_selection_observation_evidence():
 
 def run():
     test_selection_observation_evidence()
+    test_proxy_public_state()
+    test_proxy_failure_diagnostics()
     test_recorded()
     test_football_classification()
     test_combos_ranges_and_indoor_additions()
