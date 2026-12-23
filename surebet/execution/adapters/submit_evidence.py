@@ -20,7 +20,7 @@ from .base import AdapterSubmitStatus, AnomalyCode
 from .driver import ActiveCdpClient, ActiveCdpPageDriver
 
 ACCEPTED, REJECTED, WAITING = "accepted", "rejected", "waiting"
-MIXED = "mixed"  # One click, several submits in different states: neither page result can be trusted.
+MIXED = "mixed"  # Accepted and rejected at once, or two submits that differ: no page result can be trusted.
 SETTLE_S = 2.0  # Only spent when the page and the network disagree: the final answer may be on its way.
 _MAX_BODIES = 40
 _NIKE_SUBMIT = re.compile(r"/betslip/submit(?:/([0-9a-f-]{36}))?(?:/|$)")
@@ -63,7 +63,10 @@ def latest_state(bookmaker: str, answers: list[tuple[str, Mapping[str, Any]]]) -
     latest: dict[str, Optional[str]] = {}
     for submit_id, state in parsed:
         if submit_id:  # Without an ID an answer cannot be attributed, so it cannot cancel one that can.
-            latest[submit_id] = state or latest.get(submit_id)  # Only a newer known state replaces an older one.
+            known = latest.get(submit_id)
+            # A newer known state replaces an older one, but arrival order does not prove which verdict is final.
+            verdicts_clash = known == MIXED or {known, state} == {ACCEPTED, REJECTED}
+            latest[submit_id] = MIXED if verdicts_clash else state or known
     states = {state for state in latest.values() if state}
     return (MIXED if len(states) > 1 else next(iter(states), None)), len(latest) == 1
 
@@ -71,8 +74,8 @@ def latest_state(bookmaker: str, answers: list[tuple[str, Mapping[str, Any]]]) -
 class SubmitEvidence:
     def __init__(self, bookmaker: str, client: ActiveCdpClient, session_id: Optional[str]) -> None:
         self._bookmaker, self._client, self._session = bookmaker, client, session_id
-        self._paths: dict[str, str] = {}  # Network request ID -> URL path
-        self._asked: list[tuple[int, str]] = []  # (CDP command ID, URL path)
+        # Request ID -> (URL path, CDP command ID or None while the body loads), in the order answers arrived.
+        self._answers: dict[str, tuple[str, Optional[int]]] = {}
 
     def observe(self, event: Mapping[str, Any]) -> None:
         params = _map(event.get("params"))
@@ -87,26 +90,29 @@ class SubmitEvidence:
                       else _FORTUNA_SUBMIT.search(url.path) or "overask" in url.path.lower())
             status = response.get("status")
             if (wanted and (host == own or host.endswith("." + own)) and isinstance(status, int)
-                    and 200 <= status < 300 and len(self._paths) < _MAX_BODIES):
-                self._paths[request] = url.path
-        elif event.get("method") == "Network.loadingFinished" and request in self._paths:
-            self._asked.append((self._client.post_unawaited(
-                "Network.getResponseBody", {"requestId": request}, session_id=self._session), self._paths.pop(request)))
+                    and 200 <= status < 300
+                    and sum(command is None for _, command in self._answers.values()) < _MAX_BODIES):
+                self._answers.setdefault(request, (url.path, None))
+        elif event.get("method") == "Network.loadingFinished":
+            path, command = self._answers.get(request, (None, None))
+            if path is not None and command is None:
+                self._answers[request] = (path, self._client.post_unawaited(
+                    "Network.getResponseBody", {"requestId": request}, session_id=self._session))
 
     def outstanding(self) -> bool:
-        return bool(self._paths) or any(self._client.unawaited_reply(command) is None for command, _ in self._asked)
+        return any(command is None or self._client.unawaited_reply(command) is None
+                   for _, command in self._answers.values())
 
     def state(self) -> tuple[Optional[str], Optional[bool]]:
         answers = []
-        for command, path in self._asked:
-            reply = self._client.unawaited_reply(command) or {}
+        for path, command in self._answers.values():
+            reply = {} if command is None else self._client.unawaited_reply(command) or {}
             try:
                 raw = reply["body"]
                 body = json.loads(base64.b64decode(raw) if reply.get("base64Encoded") else raw)
             except (KeyError, TypeError, ValueError):
                 body = None
             answers.append((path, _map(body)))
-        answers += [(path, {}) for path in self._paths.values()]  # Answered, body still loading.
         return latest_state(self._bookmaker, answers)
 
 

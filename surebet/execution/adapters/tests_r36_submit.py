@@ -125,9 +125,15 @@ class Socket:
         pass
 
     def answer(self, request, url, body, session="top-sess"):
+        self.receive(request, url, body, session)
+        self.finish(request, session)
+
+    def receive(self, request, url, body, session="top-sess"):
         self.bodies[request] = body if body in (None, "error") else json.dumps(body)
         self.queue.append({"method": "Network.responseReceived", "sessionId": session,
                            "params": {"requestId": request, "response": {"url": url, "status": 200}}})
+
+    def finish(self, request, session="top-sess"):
         self.queue.append({"method": "Network.loadingFinished", "sessionId": session, "params": {"requestId": request}})
 
 
@@ -141,8 +147,10 @@ def nike(state, bid=ID):
 
 
 class EvidenceTests(unittest.TestCase):
-    def run_submit(self, answers, page=S.ACCEPTED, book="NikeSK", dry_run=False):
-        """``answers``: (url, body) pairs that arrive while the page result is being read."""
+    def run_submit(self, answers, page=S.ACCEPTED, book="NikeSK", dry_run=False, finish=None):
+        """``answers``: (url, body) pairs that arrive while the page result is being read.
+
+        ``finish``: the order in which their bodies finish loading; one left out is still loading."""
         self.ws, self.steps = Socket(), []
         client = ActiveCdpClient.__new__(ActiveCdpClient)
         client._ws, client._next_id, client._events, client._default_timeout, client._broken = self.ws, 1, [], 1.0, False
@@ -150,7 +158,9 @@ class EvidenceTests(unittest.TestCase):
 
         def submit(_self, _leg, *, dry_run=True, **_kw):
             for n, answer in enumerate(answers):
-                self.ws.answer(f"r{n}", *answer)
+                (self.ws.answer if finish is None else self.ws.receive)(f"r{n}", *answer)
+            for n in finish or ():
+                self.ws.finish(f"r{n}")
             for _ in range(4):
                 client.send("Runtime.evaluate", {"expression": "1"})
             return SubmitLegResult(status=page, bookmaker=book, dry_run=dry_run, observed_at=1.0, ticket_id="T-1",
@@ -192,7 +202,6 @@ class EvidenceTests(unittest.TestCase):
             "no id": [("https://api.nike.sk/betslip/submit/", {"submission": {"status": {"type": "Rejected"}}})],
             "other host": [("https://nike.sk.evil.example/betslip/submit/" + ID, nike("Rejected"))],
             "other session": [(NIKE + ID, nike("Rejected"), "foreign")],
-            "rejected then accepted": [(NIKE + ID, nike("Rejected")), (NIKE + ID, nike("Accepted"))],
             "both submits accepted": [(NIKE + ID, nike("Accepted")), (NIKE + OTHER, nike("Accepted", OTHER))],
             "unknown then accepted": [waiting, (NIKE + ID, None), (NIKE + ID, nike("Accepted"))],
         }.items():
@@ -244,6 +253,46 @@ class EvidenceTests(unittest.TestCase):
                                 "body never came, no id": (bare, None)}.items():
                 with self.subTest(name, old=old):
                     self.check_contradiction_stays(first, newer, state="rejected" if old == "Rejected" else "waiting")
+
+    def test_answers_count_in_arrival_order_and_clashing_verdicts_are_mixed(self):
+        def fortuna(status, numbers=()):
+            return FORTUNA, {"overaskStatusId": 9, "overaskStatus": status, "betslipNumbers": list(numbers)}
+
+        for book, wait, yes, no in (
+            ("NikeSK", *((NIKE + ID, nike(s)) for s in ("AwaitingBookmakerDecision", "Accepted", "Rejected"))),
+            ("FortunaSK", fortuna("PENDING"), fortuna("ACCEPTED", ["N1"]), fortuna("REJECTED")),
+        ):
+            for order in ((0, 1), (1, 0)):
+                for answers in ([yes, no], [no, yes]):
+                    for page in (S.ACCEPTED, S.CAPPED, S.REJECTED):
+                        with self.subTest(book=book, order=order, first=answers[0][1], page=page):
+                            self.assertEqual(self.run_submit(answers, page, book, finish=order).status, S.UNCERTAIN)
+                            self.assertEqual(self.steps[-1]["meta"]["network_state"], "mixed")
+                for answers, page, want, state in (
+                    ([wait, yes], S.ACCEPTED, S.ACCEPTED, "accepted"), ([wait, no], S.REJECTED, S.REJECTED, "rejected"),
+                    ([yes, wait], S.ACCEPTED, S.UNCERTAIN, "waiting"), ([no, wait], S.REJECTED, S.UNCERTAIN, "waiting"),
+                ):
+                    with self.subTest(book=book, order=order, page=page, state=state):
+                        self.assertEqual(self.run_submit(answers, page, book, finish=order).status, want)
+                        self.assertEqual(self.steps[-1]["meta"]["network_state"], state)
+            # The middle body is still loading: it keeps its place and says nothing yet.
+            for answers, want, state in (([wait, no, yes], S.ACCEPTED, "accepted"), ([wait, yes, no], S.UNCERTAIN, "rejected"),
+                                         ([yes, wait, no], S.UNCERTAIN, "mixed")):
+                with self.subTest(book=book, loading=1, state=state):
+                    self.assertEqual(self.run_submit(answers, S.ACCEPTED, book, finish=(2, 0)).status, want)
+                    self.assertEqual(self.steps[-1]["meta"]["network_state"], state)
+            # An older body that finishes last must not become the newest state.
+            real, sent = ev.time.sleep, []
+
+            def late(seconds):
+                if not sent:
+                    sent.append(1)
+                    self.ws.finish("r0")
+                real(seconds)
+
+            with self.subTest(book=book, late=0), patch.object(ev.time, "sleep", late):
+                self.assertEqual(self.run_submit([wait, yes], S.REJECTED, book, finish=(1,)).status, S.UNCERTAIN)
+                self.assertEqual(self.steps[-1]["meta"]["network_state"], "accepted")
 
     def test_final_state_arriving_during_the_settle_time_lifts_the_doubt(self):
         real = ev.time.sleep
