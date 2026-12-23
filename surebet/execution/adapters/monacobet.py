@@ -752,17 +752,6 @@ def _expected_handicap_side_line(spec_line: Decimal, expected_tip: str) -> Decim
     return None
 
 
-def _sanitize_diag_heading(raw: object) -> str | None:
-    """Redact currency/numbers/emails from group headings before recording miss diagnostics."""
-    if not isinstance(raw, str):
-        return None
-    s = re.sub(r'\S+@\S+', ' ', raw.replace('\xa0', ' '))
-    s = re.sub(r'[0-9]+', ' ', s).replace('@', ' ')
-    s = re.sub(r'€|\beur\b', ' ', s, flags=re.I)
-    s = re.sub(r'\s+', ' ', s).strip(' .,-:')
-    return s[:48] if s else None
-
-
 def _resolve_market_text_family(market: str) -> tuple[str | None, Decimal | None]:
     norm = _norm_monaco_label(market)
     if not norm:
@@ -1133,7 +1122,6 @@ _DETAIL_SCAN_JS = r'''(button, [labels, attrs, collectDiag]) => {
   const visible = (root, sel) => Array.from(root.querySelectorAll(sel)).filter(isVis);
   const groups = document.querySelectorAll('ds-match-special ds-bet-group');
   let found = null;
-  const seenHeadings = collectDiag ? [] : null;
   for (let i = 0; i < groups.length; ++i) {
     const allHeaders = Array.from(groups[i].querySelectorAll('.match-special-bet-pick-group'));
     const visHeaders = [];
@@ -1144,7 +1132,6 @@ _DETAIL_SCAN_JS = r'''(button, [labels, attrs, collectDiag]) => {
       const names = visible(header, '.match-special-bet-pick-group--label');
       if (names.length !== 1) continue;
       const rawName = names[0].innerText.trim().replace(/\s+/g, ' ');
-      if (seenHeadings && seenHeadings.length < 16) seenHeadings.push(rawName);
       const name = rawName.toLowerCase().normalize('NFKD').replace(/\p{M}/gu, '');
       if (!labels.includes(name)) continue;
       if (found) return null;
@@ -1187,7 +1174,7 @@ _DETAIL_SCAN_JS = r'''(button, [labels, attrs, collectDiag]) => {
     }
   }
   if (found) return found;
-  return collectDiag ? {miss: 'group', groupCount: groups.length, headings: seenHeadings} : false;
+  return collectDiag ? {miss: 'group', groupCount: groups.length} : false;
 }'''
 
 
@@ -1244,16 +1231,8 @@ def _detail_scan(frame, spec, button=None, *, diag: dict | None = None):
         return data
     if isinstance(data, dict) and data.get('miss') == 'group':
         if diag is not None:
-            seen: list[str] = []
-            for raw in data.get('headings') or ():
-                clean = _sanitize_diag_heading(raw)
-                if clean and clean not in seen:
-                    seen.append(clean)
-                if len(seen) >= 12:
-                    break
             diag['detail_miss_stage'] = 'group_missing'
             diag['detail_group_count'] = int(data.get('groupCount') or 0)
-            diag['detail_group_headings'] = seen
         return False
     group_idx, hdr_idx, rows = data[0], data[1], data[2]
     is_hcp = spec.family in _MONACOBET_HANDICAP_FAMILIES

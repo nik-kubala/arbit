@@ -496,11 +496,8 @@ class TestR37MonacoBetBasketballChromium(shell.TestH2H):
         self.assertEqual(meta['miss'], 'market_not_found')
         self.assertEqual(meta['detail_miss_stage'], 'group_missing')
         self.assertEqual(meta['detail_group_count'], 22)
-        headings = meta['detail_group_headings']
-        self.assertLessEqual(len(headings), 12)
-        for h in headings:
-            self.assertLessEqual(len(h), 48)
-            self.assertNotRegex(h, r'€|EUR|[0-9]|@', f'Unredacted heading: {h!r}')
+        self.assertNotIn('detail_group_headings', meta)
+        self.assertNotIn('Tajná', repr(meta))
         # Safety invariant: submit/cancel remain forbidden.
         for fn in (ad.submit_leg, ad.cancel_leg_online):
             with self.assertRaises(LiveExecutionForbiddenError):
