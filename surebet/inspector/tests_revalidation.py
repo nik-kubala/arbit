@@ -412,11 +412,11 @@ def test_replaced_leader_survives_old_leader_completion_third_joins():
     assert not tA.is_alive(), "leader A never finished"
     tC = threading.Thread(target=call, args=("C", _leg_req("reqC", "candC"), 1001.0))
     tC.start()
-    # Condition-based sync bez sleepu: C sa pripojil k B (deduped_leg==2) alebo,
+    # Condition-based sync bez sleepu: C sa pripojil k B (jediný follower) alebo,
     # ak registrácia náhradníka zmizla, stal sa tretím leaderom (hub volanie 3).
     deadline = time.monotonic() + 5.0
     with rev._lock:
-        while rev._stats["deduped_leg"] < 2 and len(hub.calls) < 3:
+        while rev._stats["deduped_leg"] < 1 and len(hub.calls) < 3:
             left = deadline - time.monotonic()
             assert left > 0, "third caller neither joined replacement nor called hub"
             rev._lock.wait(timeout=min(0.05, left))

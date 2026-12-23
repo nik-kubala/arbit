@@ -2555,6 +2555,8 @@ class PilotEngine:
         now_ts: float | None = None,
         record_active_hours_skip: bool = True,
         allow_single_dry_run_when_off: bool = False,
+        expected_mode: str | None = None,
+        dispatch_claim: Callable[[float], bool] | None = None,
     ) -> PilotAttemptResult:
         """Evaluate and execute one candidate opportunity in current pilot mode (DRY_RUN or LIVE)."""
         now = self._now(now_ts)
@@ -2603,6 +2605,12 @@ class PilotEngine:
         # 1. Inspect durable config, env lock, sessions, and daily cap
         status_snap = self.get_status(now_ts=now)
         mode_enum = PilotMode(status_snap["mode"])
+        if expected_mode is not None and mode_enum.value != expected_mode:
+            return PilotAttemptResult(
+                attempt_id="", execution_id="", mode=expected_mode.upper(),
+                status=PilotAttemptStatus.ABORTED, execution_state=None, allowed=False,
+                blocks=("mode_changed",), reason="Pilot mode changed during dispatch",
+            )
         if mode_enum == PilotMode.HALTED:
             return PilotAttemptResult(
                 attempt_id="",
@@ -2885,6 +2893,17 @@ class PilotEngine:
                     diagnostic_identity_override=gate.diagnostic_identity_override,
                     reason="; ".join(bal_msgs),
                     live_would_skip_reasons=gate.live_would_skip_reasons,
+                )
+
+        # Preflight may block. Reclaim against the current episode and wall clock,
+        # then release all search locks before the store checks the armed mode.
+        if dispatch_claim is not None:
+            now = self._now()
+            if not dispatch_claim(now):
+                return PilotAttemptResult(
+                    attempt_id="", execution_id="", mode=run_mode,
+                    status=PilotAttemptStatus.ABORTED, execution_state=None, allowed=False,
+                    blocks=("snapshot_superseded",), reason="Pilot dispatch no longer current",
                 )
 
         # 4. Atomically reserve attempt + DST-safe 3/day cap BEFORE creating audit dir (no orphan dirs on reject)

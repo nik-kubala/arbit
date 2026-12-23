@@ -625,6 +625,8 @@ def run():
     from .inspector.tests_quality_resources import run as run_quality_resources
     from .inspector.tests_revalidation import run as run_inspector_revalidation
     from .inspector.tests_revalidation2 import run as run_inspector_revalidation2
+    from .inspector.tests_latency import run as run_inspector_latency
+    from .inspector.tests_publication_verified import run as run_inspector_publication
     from .inspector.tests_blocked_capture import run as run_inspector_blocked
     from .inspector.tests_proof_gates import run as run_inspector_proof_gates
     from .inspector.tests_restart_profit import run as run_inspector_restart_profit
@@ -664,6 +666,8 @@ def run():
     run_quality_resources()
     run_inspector_revalidation()        # exaktná revalidácia: Niké/15–30s force, live guard, race, pull serializácia
     run_inspector_revalidation2()       # vláknové _pull+refresh, E2E button POST, stop-race, timestamps
+    run_inspector_latency()             # R38 pilot freshness + Hub wake deterministic latency regressions
+    run_inspector_publication()
     run_inspector_blocked()             # blocked genuine detekcie: preliminary→invalid, last_seen/verification
     run_inspector_proof_gates()       # genuine current proof, LIVE lane proof, coalescing/silent/1-leg gates
     run_inspector_restart_profit()  # start() explicit->default: revalidator prah=MIN_PROFIT, repriced <min neconfirm

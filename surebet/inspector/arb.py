@@ -59,7 +59,8 @@ if not _timing.hasHandlers():
     _timing.addHandler(logging.StreamHandler())
     _timing.setLevel(logging.INFO)
     _timing.propagate = False
-SCAN_SEC = 2.0
+SCAN_SEC = 0.5
+HUB_WAKE_DEBOUNCE_SEC = 0.25
 KEEP_INVALID_SEC = 600.0
 KEEP_INVALID_MAX = 200
 RUN_SAVE_SEC = 30.0
@@ -1159,6 +1160,8 @@ class Lane:
                     rec["revalidation"] = _raw
                     if _raw.get("status") == "confirmed" and rec.get("confirmed_at") is None:
                         rec["confirmed_at"] = _num(_raw.get("completed_at")) or now
+                    if self._publication_proof(rec, _raw, _raw.get("allocation"), now=now):
+                        rec["publication_verified"] = True
             rec.update(sig=sig, lane=self.key, input_seq=inp.seq, checked_at=check.at)
             if (old is None or old["state"] != "active" or old["profit"] != rec["profit"]
                     or old.get("identity_verified") != rec.get("identity_verified")
@@ -1460,6 +1463,42 @@ class Lane:
                     return False
         return True
 
+    def _publication_proof(self, row: dict, reval: dict | None, alloc: dict | None, *, now) -> bool:
+        """publication_verified=True len pri genuine current PREMATCH proof: aktívny
+        riadok s overenou identitou (nevypršaná identity_valid_until, nie provisional;
+        pending_recheck blokuj len ak force_fresh revalidácia nepotvrdila nohy po
+        requested_at — rovnako ako _manual_deadline), verified settlement, confirmed
+        klass a potvrdená revalidácia s guarantee_verified/quotes_fresh, presnými
+        nohami (source/outcome/price) a čerstvým confirmed_at v publikačnom okne
+        (_current_proof). Inak False (fail-closed); nikdy sa neodvodzuje
+        z identity_verified samotného."""
+        if not isinstance(row, dict) or row.get("live") or row.get("state") != "active":
+            return False
+        if (row.get("identity_verified") is not True or row.get("identity_provisional")
+                or row.get("klass") != "confirmed" or row.get("settlement") != "verified"
+                or row.get("settlement_status") != "compatible"
+                or row.get("end_cause") == "operator_incorrect_match"):
+            return False
+        now_f = _num(now)
+        until = _num(row.get("identity_valid_until"))
+        if now_f is None or until is None or until <= now_f:
+            return False
+        if not isinstance(reval, dict) or reval.get("status") != "confirmed" \
+                or reval.get("guarantee_verified") is not True or reval.get("quotes_fresh") is not True:
+            return False
+        rlegs = {_leg_key(l, "fixture_id"): l for l in reval.get("legs") or () if isinstance(l, dict)}
+        requested = _num(reval.get("requested_at"))
+        for leg in row.get("legs") or ():
+            rl = rlegs.get(_leg_key(leg, "fixture"))
+            if rl is None or any(leg.get(k) != rl.get(k) for k in ("price", "outcome", "source")):
+                return False
+            if row.get("pending_recheck") and (reval.get("force_fresh") is not True
+                                               or requested is None
+                                               or _num(rl.get("confirmed_at")) is None
+                                               or rl["confirmed_at"] < requested):
+                return False
+        return bool(self._current_proof(row, reval, alloc, now=now_f))
+
     def _estimated_live(self, row: dict, reval: dict | None, *, running: bool,
                         row_now: float | None) -> bool:
         """Genuine-current odhad: exact bijekcia row/reval/alloc + čerstvostný
@@ -1636,7 +1675,8 @@ class Lane:
         cands = [v for v in (ident, quote_until) if v is not None and math.isfinite(v)]
         return min(cands) if cands else None
 
-    def view(self, running: bool, *, history_ctx: dict | None = None, support_module=None) -> list[dict]:
+    def view(self, running: bool, *, history_ctx: dict | None = None, support_module=None,
+             pilot_only: bool = False) -> list[dict]:
         opps = []
         if history_ctx is None:
             hist = getattr(self.search, "history", None)
@@ -1660,7 +1700,12 @@ class Lane:
         prep_stats = history_ctx.get("prep_stats")
         policy = getattr(getattr(self.search, "revalidator", None), "policy", None) or freshness.DEFAULT_PREMATCH_POLICY
 
-        for row in sorted(self.opps.values(), key=lambda o: (o["state"] != "active", -o["profit"])):
+        rows = self.opps.values()
+        if not pilot_only:
+            rows = sorted(rows, key=lambda o: (o["state"] != "active", -o["profit"]))
+        for row in rows:
+            if pilot_only and (row.get("live") or row["state"] != "active" or len(row["legs"]) != 2):
+                continue
             reval = self.search.revalidator.state_for(row["key"]) if self.search.revalidator is not None else None
             reval_status = reval.get("status") if reval else None
             reval_invalid = bool(reval_status == "invalidated")
@@ -1729,7 +1774,7 @@ class Lane:
                                   or (not row.get("identity_verified")
                                       and not row.get("identity_provisional"))
                                   or (row.get("live") and live_deadline is None))
-                prelim = self._preliminary_allocation(row) if (exact_ids and not prelim_blocked) else None
+                prelim = self._preliminary_allocation(row) if (not pilot_only and exact_ids and not prelim_blocked) else None
                 if reval_status == "estimated" and _est_live and exact_ids and not prelim_blocked \
                         and isinstance(view_reval, dict) \
                         and isinstance(view_reval.get("allocation"), dict):
@@ -1830,6 +1875,17 @@ class Lane:
                 view["legs"] = [dict(leg, stake=None, link=None) for leg in view["legs"]]
             if not actionable:
                 view["actionable_until"] = None
+
+            view["publication_verified"] = bool(
+                actionable and self._publication_proof(row, reval, alloc, now=row_now))
+            if pilot_only:
+                # The dispatcher needs the same proof as the UI, not history, feasibility or UX metrics.
+                view["group_key"] = _history_group_key(row)
+                if _use_reval_legs:
+                    for leg in view["legs"]:
+                        leg["confirmed_at"] = _num(_reval_by_key[_leg_key(leg, "fixture")].get("confirmed_at"))
+                opps.append(view)
+                continue
 
             # Features 1, 2, 3 enrichment (strictly read-only, zero BetTracker balances, zero TTL loosening)
             gk = _history_group_key(row)
@@ -2010,6 +2066,26 @@ def _review_proposals(cases, native, known):
 
 
 
+def _pilot_revalidation_kwargs(mode, opp_row) -> dict:
+    """Opt in only for the currently attached, enabled exact pilot pair."""
+    if mode not in ("dry_run", "live"):
+        return {}
+    if opp_row.get("state") != "active" or opp_row.get("live"):
+        return {}
+    legs = opp_row.get("legs") or ()
+    if len(legs) != 2 or any(not isinstance(leg, dict) for leg in legs):
+        return {}
+    try:
+        from ..execution.pilot_contracts import pilot_pair
+        from ..execution.storno import canonical_bookmaker
+        books = {canonical_bookmaker(str(leg.get("bookmaker") or "")) for leg in legs}
+        if not pilot_pair(books, dry_run=mode == "dry_run"):
+            return {}
+    except Exception:
+        return {}
+    return {"pilot": True}
+
+
 def _err_str(e: BaseException) -> str:
     return f"{type(e).__name__}: {e}"
 
@@ -2076,8 +2152,13 @@ class ArbSearch:
         self._saved_run = 0.0
         self._state_rev = None
         self.pilot_dispatcher = None
+        self._pilot_snapshot_seq = 0
         self.lanes: dict[str, Lane] = {}
         self._sync(self.profiles.snapshot(), self._clock())
+        self._hub_wake_guard()
+        add_listener = getattr(hub, "add_change_listener", None)
+        if callable(add_listener):
+            add_listener(self._on_hub_change)
 
     def _notify_pilot_dispatcher(self) -> None:
         """Ne-blokujúco odovzdá aktuálne príležitosti dráhy A mikro-pilot dispečeru (mimo _lock)."""
@@ -2087,14 +2168,46 @@ class ArbSearch:
         try:
             with self._lock:
                 lane = self.lanes.get("A")
-                if lane is None or not self.running:
-                    return
-                opps = list(lane.view(self.running, history_ctx={}))
-            dispatched_at = float(self._clock())
-            stamped = [{**o, "pilot_dispatched_at": dispatched_at} if isinstance(o, dict) else o for o in opps]
-            disp.notify_opportunities(stamped)
+                self._pilot_snapshot_seq = getattr(self, "_pilot_snapshot_seq", 0) + 1
+                seq = self._pilot_snapshot_seq
+                opps = (lane.view(True, history_ctx={}, pilot_only=True)
+                        if lane and self.running and not self._archive_ram_blocked() else [])
+                owners = {o["key"]: (lane.opps[o["key"]], o, _opp_fingerprint(lane.opps[o["key"]])) for o in opps}
+                revalidator = self.revalidator
+                worker = getattr(self, "_worker_id", 0)
+                dispatched_at = float(self._clock())
+                for o in opps:
+                    o["pilot_dispatched_at"] = dispatched_at
+
+            def is_current(key):
+                # Called outside dispatcher locks, after broker I/O, immediately before reservation.
+                with self._lock:
+                    if (key not in owners or not self.running or self.pilot_dispatcher is not disp
+                            or self._pilot_snapshot_seq != seq or getattr(self, "_worker_id", 0) != worker
+                            or self.lanes.get("A") is not lane or self.revalidator is not revalidator
+                            or self._archive_ram_blocked()):
+                        return False
+                    row, view, fingerprint = owners[key]
+                    if (lane.opps.get(key) is not row or row["state"] != "active"
+                            or row.get("active_since") != view.get("active_since") or row.get("live")
+                            or _opp_fingerprint(row) != fingerprint):
+                        return False
+                    # A forced revalidation can revoke a proof without publishing a new snapshot.
+                    if revalidator is None:
+                        return not view["publication_verified"]
+                    rv = revalidator.state_for(key)
+                    prior = view["revalidation"]
+                    if (rv["status"] in ("refreshing", "invalidated")
+                            or any(rv.get(k) != prior.get(k) for k in (
+                                "generation", "status", "episode_since", "fingerprint", "completed_at"))):
+                        return False
+                    if view["publication_verified"]:
+                        return lane._publication_proof(row, rv, rv.get("allocation"), now=self._clock())
+                    return True
+
+            disp.notify_opportunities(opps, snapshot_seq=seq, is_current=is_current)
         except Exception as exc:  # noqa: BLE001
-            log.debug("Pilot dispatcher notify zlyhal: %s", type(exc).__name__)
+            log.warning("Pilot dispatcher notify zlyhal: %s", type(exc).__name__)
 
     def _alert(self, key: str, episode=None) -> None:
         """Telegram pre aktuálne preverené PREMATCH kurzy. Volá sa VÝLUČNE mimo
@@ -2309,9 +2422,10 @@ class ArbSearch:
         _alert_episode = None
         try:
             key = str(reval.get("opp_key") or reval.get("key") or "")
-            if not key or (self.history is None and getattr(self, "archive_writer", None) is None):
+            if not key or (self._archive_sink() is None and getattr(self, "pilot_dispatcher", None) is None):
                 return
-            sig = (reval.get("status"), reval.get("confirmed_profit"), reval.get("completed_at"))
+            sig = (reval.get("status"), reval.get("confirmed_profit"), reval.get("completed_at"),
+                   reval.get("episode_since"), reval.get("generation"))
             with self._lock:
                 claim = self._callback_claim_locked(reval)
                 if not self._owns_callback_locked(claim):
@@ -2363,6 +2477,10 @@ class ArbSearch:
                         if cur.get("confirmed_at") is None:
                             cur["confirmed_at"] = conf_ts
                         opp["confirmed_at"] = cur.get("confirmed_at") or conf_ts
+                _pub = bool(lane_obj._publication_proof(opp, reval, reval.get("allocation"),
+                                                        now=_now_asof))
+                opp["publication_verified"] = _pub
+                cur["publication_verified"] = _pub
                 meta = self._meta(lane_obj, lane_obj.last_input)
                 try:
                     self._archive_write([("A", admitted_run, opp, meta)])
@@ -2398,8 +2516,8 @@ class ArbSearch:
                     self.running = False
                     self._wake.set()
         if _alert_key is not None:
-            self._alert(_alert_key, episode=_alert_episode)
             self._notify_pilot_dispatcher()
+            self._alert(_alert_key, episode=_alert_episode)
 
     @property
     def runs(self) -> int:
@@ -2694,6 +2812,7 @@ class ArbSearch:
         vráti False a volateli nesmie zavrieť DB/históriu pred zastavením workera (Main).
         Revalidator pool sa tu NEzatvára (žije s procesom, zatvára ho `__main__`).
         ArchiveWriter sa tu NEzatvára ani nereplayuje — retry vlastní proces/bootstrap."""
+        self._cancel_hub_wake()
         thread = None
         try:
             with self._lock:
@@ -2837,6 +2956,89 @@ class ArbSearch:
                 self.running = False
                 self.stopped_at = now
 
+    def _hub_wake_guard(self):
+        cond = getattr(self, "_hub_wake_cond", None)
+        if cond is None:
+            self._hub_wake_lock = threading.Lock()
+            cond = self._hub_wake_cond = threading.Condition(self._hub_wake_lock)
+            self._hub_wake_deadline = None
+            self._hub_wake_thread = None
+            self._hub_wake_stop = threading.Event()
+            self._hub_wake_name = f"inspector-arb-hub-wake-{id(self):x}"
+            self._hub_monotonic = time.monotonic
+            self._hub_computing = False
+        return cond
+
+    def _on_hub_change(self) -> None:
+        """Move one monotonic deadline; never create a thread per Hub change."""
+        with self._hub_wake_guard():
+            cond = self._hub_wake_cond
+            if not getattr(self, "running", False) or getattr(self, "_hub_computing", False):
+                return
+            thread = getattr(self, "_hub_wake_thread", None)
+            if thread is not None and thread.is_alive() and self._hub_wake_stop.is_set():
+                return
+            self._hub_wake_deadline = self._hub_monotonic() + HUB_WAKE_DEBOUNCE_SEC
+            if thread is None or not thread.is_alive():
+                self._hub_wake_stop.clear()
+                thread = threading.Thread(target=self._hub_wake_worker, daemon=True, name=self._hub_wake_name)
+                self._hub_wake_thread = thread
+                thread.start()
+            cond.notify_all()
+
+    def _hub_wake_worker(self) -> None:
+        try:
+            while True:
+                fire = False
+                with self._hub_wake_guard():
+                    cond = self._hub_wake_cond
+                    if self._hub_wake_stop.is_set():
+                        return
+                    deadline = self._hub_wake_deadline
+                    if deadline is None:
+                        cond.wait()
+                        continue
+                    remaining = deadline - self._hub_monotonic()
+                    if remaining > 0:
+                        cond.wait(remaining)
+                        continue
+                    self._hub_wake_deadline = None
+                    fire = bool(getattr(self, "running", False) and not self._hub_computing)
+                    cond.notify_all()
+                if fire:
+                    self._wake.set()
+        finally:
+            with self._hub_wake_guard():
+                cond = self._hub_wake_cond
+                if self._hub_wake_thread is threading.current_thread():
+                    self._hub_wake_thread = None
+                cond.notify_all()
+
+    def _cancel_hub_wake(self) -> None:
+        with self._hub_wake_guard():
+            cond = self._hub_wake_cond
+            self._hub_wake_deadline = None
+            self._hub_wake_stop.set()
+            thread = getattr(self, "_hub_wake_thread", None)
+            cond.notify_all()
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=1.0)
+        with self._hub_wake_guard():
+            if self._hub_wake_thread is thread and (thread is None or not thread.is_alive()):
+                self._hub_wake_thread = None
+
+    def _wait_for_next_scan(self, spent: float) -> None:
+        delay = max(0.0, float(self.interval) - float(spent))
+        if delay <= 0.0:
+            delay = min(HUB_WAKE_DEBOUNCE_SEC, max(0.001, float(self.interval)))
+        # A wake raised during compute is deliberately consumed by this tick;
+        # it must not turn the remaining interval into a zero-delay spin.
+        with self._lock:
+            if getattr(self, "running", False):
+                self._wake.clear()
+        self._wake.wait(delay)
+        self._wake.clear()
+
     def _loop(self) -> None:
         try:
             while True:
@@ -2847,6 +3049,8 @@ class ArbSearch:
                     self._archive_gate_stop()
                     return
                 spent = 0.0
+                with self._hub_wake_guard():
+                    self._hub_computing = True
                 try:
                     spent = self.run_once()
                 except Exception as e:  # noqa: BLE001 – chyba výpočtu nesmie zhodiť inšpektor; je vidno v UI
@@ -2861,6 +3065,9 @@ class ArbSearch:
                         self._finish(changes, None)
                     with self._stats_lock:
                         self.compare.failed("A", self.error)
+                finally:
+                    with self._hub_wake_guard():
+                        self._hub_computing = False
                 if self._archive_ram_blocked():
                     self._archive_gate_stop()
                     return
@@ -2868,8 +3075,7 @@ class ArbSearch:
                 maybe_gc = getattr(self.hub, "maybe_full_gc", None)
                 if maybe_gc is not None:
                     maybe_gc()
-                self._wake.wait(max(0.0, self.interval - spent))
-                self._wake.clear()
+                self._wait_for_next_scan(spent)
         except Exception as e:  # noqa: BLE001 - nečakaná chyba (vrátane priameho zapisu bez writera)
             self._worker_fatal(e)
         finally:
@@ -2993,6 +3199,9 @@ class ArbSearch:
         self._finish([(lane.key, o) for o in changes], info)
         # Až po prvom commite histórie spusti revalidácie (#3 ordering).
         if lane.key == "A" and self.revalidator is not None:
+            dispatcher = getattr(self, "pilot_dispatcher", None)
+            mode_fn = getattr(dispatcher, "refresh_mode", None)
+            pilot_mode = mode_fn() if pending and mode_fn else None
             for entry in pending:
                 try:
                     # atomický fence+admission: _lock držíme cez trigger() — ten len
@@ -3022,15 +3231,16 @@ class ArbSearch:
                         self._reval_runs[opp_row.get("key")] = _run_id
                         self.revalidator.trigger(opp_row, ci[0], now=max(t_now, self._clock()),
                                                  run_id=_run_id,
-                                                 worker_id=int(getattr(self, "_worker_id", 0) or 0))
-                except Exception:
-                    log.debug("odložený revalidation trigger zlyhal", exc_info=True)
+                                                 worker_id=int(getattr(self, "_worker_id", 0) or 0),
+                                                 **_pilot_revalidation_kwargs(pilot_mode, cur))
+                except Exception as exc:
+                    log.warning("Odložená revalidácia zlyhala: %s", type(exc).__name__)
         summary = summarize(lane.key, inp.seq, lane.params, comp, lightweight=("B" not in self.lanes))
         with self._stats_lock:
             self.compare.processed(lane.key, inp, summary, metrics, active, comp.counts, run_id)
         if lane.key == "A":
-            self._route_tipsport_review(comp, inp)
             self._notify_pilot_dispatcher()
+            self._route_tipsport_review(comp, inp)
         return check, summary, metrics
 
     def run_once(self) -> float:
@@ -3239,7 +3449,8 @@ class ArbSearch:
         reval_state = {"status": "detected"}
 
         return {"key": sb.key, "live": live, "market": sb.market, "label": market_label(sb.market),
-                "identity_verified": sb.identity_verified, "settlement": verdict, "klass": sb.klass,
+                "identity_verified": sb.identity_verified, "publication_verified": False,
+                "settlement": verdict, "klass": sb.klass,
                 "settlement_tiers": tiers,
                 "settlement_status": settlement_status,
                 "settlement_warning": settlement_warning,
@@ -3306,9 +3517,11 @@ class ArbSearch:
         if lane is None:
             raise KeyError("opportunity_not_found")
         # Bez zámkov: pomalá sieťová revalidácia nesie immutable stamp.
+        mode_fn = getattr(getattr(self, "pilot_dispatcher", None), "refresh_mode", None)
         res = self.revalidator.state_for(opp_key) if is_live else \
             self.revalidator.revalidate_sync(
-                opp, sb, force=force, run_id=stamp_run, worker_id=stamp_worker)
+                opp, sb, force=force, run_id=stamp_run, worker_id=stamp_worker,
+                **_pilot_revalidation_kwargs(mode_fn() if mode_fn and lane.key == "A" else None, opp))
         with self._lock:
             cur = lane.opps.get(opp_key)
             now = _now_from_clock(self)

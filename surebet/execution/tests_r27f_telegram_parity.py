@@ -813,8 +813,11 @@ class _StubEngine:
         del now_ts
         return {"mode": self.mode, "active_hours": {"enabled": False, "in_window": True}}
 
-    def execute_opportunity(self, opp: PilotOpportunity, *, now_ts: float | None = None, record_active_hours_skip: bool = True) -> PilotAttemptResult:
-        del record_active_hours_skip
+    def execute_opportunity(self, opp: PilotOpportunity, *, now_ts: float | None = None,
+                            record_active_hours_skip: bool = True, expected_mode=None,
+                            dispatch_claim=None) -> PilotAttemptResult:
+        assert expected_mode == self.mode
+        assert dispatch_claim is None or dispatch_claim(now_ts)
         self.executed.append((opp.opportunity_id, float(now_ts or 0.0)))
         return PilotAttemptResult(
             attempt_id=f"att-{len(self.executed)}",
@@ -877,13 +880,21 @@ class TestDispatcherCooldownAndSkipRetention(unittest.TestCase):
     def test_live_keeps_30s_cooldown_and_no_opp_dedup(self) -> None:
         eng = _StubEngine(mode="live")
         disp = PilotArbDispatcher(eng, skip_dedup_sec=0.0)
-        opp_a = _lane_view_opp(now=T0, fixture1="101", fixture2="201", group_key="grp-A")
+        def dispatch(t):
+            row = _lane_view_opp(now=t, fixture1="101", fixture2="201", group_key="grp-A",
+                                 identity_verified=True, identity_provisional=False, klass="confirmed",
+                                 settlement="verified", settlement_status="compatible",
+                                 settlement_tiers={"completed": "verified", "postponement": "verified"},
+                                 reval_status="confirmed")
+            row["publication_verified"] = True
+            row["revalidation"]["pilot"] = True
+            return disp.process_batch([row], now_ts=t, is_current=lambda key: key == row["key"])
 
-        self.assertIsNotNone(disp.process_batch([opp_a], now_ts=T0))
-        self.assertIsNone(disp.process_batch([opp_a], now_ts=T0 + 10.0))
+        self.assertIsNotNone(dispatch(T0))
+        self.assertIsNone(dispatch(T0 + 10.0))
         self.assertEqual(eng.skips[-1]["reason_code"], "cooldown_active")
-        # 31s later: same opp allowed immediately (no 300s DRY-RUN dedup in LIVE).
-        self.assertIsNotNone(disp.process_batch([opp_a], now_ts=T0 + 31.0))
+        # 31s later: fresh proof for same opp allowed immediately (no DRY-RUN dedup in LIVE).
+        self.assertIsNotNone(dispatch(T0 + 31.0))
         self.assertEqual(len(eng.executed), 2)
 
     def test_pilot_skips_retains_50_rows_while_default_read_is_10(self) -> None:

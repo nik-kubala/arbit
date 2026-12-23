@@ -21,7 +21,7 @@ class TestDispatchOnce(unittest.TestCase):
     def test_internal_type_error_after_effect_is_not_replayed(self):
         entered = []
 
-        def execute(opp, *, now_ts, record_active_hours_skip=True):
+        def execute(opp, *, now_ts, expected_mode, dispatch_claim, record_active_hours_skip=True):
             entered.append(opp.opportunity_id)
             raise TypeError("after entry")
 
