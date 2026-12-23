@@ -132,8 +132,11 @@ class TestHitTargetObstruction(unittest.TestCase):
                 self.assertEqual(meta, {"input_error": "hover timeout", "selector": None})
 
     def test_pilot_clear_proof_for_empty_removed_and_blocked_slips(self) -> None:
+        from surebet.execution.adapters.base import _LegMark, _leg_key, _slip_lines
+
         for case in ("fortuna_empty", "nike_empty", "remove", "blocked", "clear"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                mark = None
                 if case == "fortuna_empty":
                     drv, state = _build_fortuna_match_driver()
                     adapter = FortunaSKAdapter(drv)
@@ -144,20 +147,34 @@ class TestHitTargetObstruction(unittest.TestCase):
                         marker = drv.elements.pop(".te-empty .te-empty-text")
                         slip = drv.elements['[data-atid="te-slip"]'][0]
                         slip.text = "Trnava"
-                        sel = '[data-atid="te-clear-button"]' if case == "clear" else '[data-atid="ts-pick-remove"]'
+                        sel = '[data-atid="te-pick-close-button"]' if case == "clear" else '[data-atid="ts-pick-remove"]'
 
                         def remove(el):
                             el.visible = False
+                            slip.children['[data-atid="ts-pick-view"]'] = []
+                            drv.elements['[data-atid="ts-pick-view"]'] = []
                             drv.elements[".te-empty .te-empty-text"] = marker
 
                         button = FakeElement(on_click=remove)
                         if case == "blocked":
                             button.click = Mock(side_effect=_occluded_error())
-                        drv.elements[sel] = [button]
+                        leg_el = FakeElement(
+                            text="Slovan - Trnava\nZápas : Trnava\n2.15",
+                            attrs={"id": "te-pick-simple-555-777"},
+                            children={sel: [button]},
+                        )
+                        slip.children['[data-atid="ts-pick-view"]'] = [leg_el]
+                        drv.elements['[data-atid="ts-pick-view"]'] = [leg_el]
+                        info = adapter._read_betslip_leg_info(leg_el)
+                        mark = _LegMark(_slip_lines(info["raw_text"]), _leg_key(leg_el, info))
+                        # Negative check: unowned clear_betslip() leaves slip intact with 0 clicks.
+                        self.assertFalse(adapter.clear_betslip())
+                        self.assertEqual(button.click_count, 0)
+                        self.assertEqual(len(slip.children['[data-atid="ts-pick-view"]']), 1)
                 drv.outer_html = Mock(return_value='<div title="private-canary"><input value="private-canary"></div>')
                 store = PilotAuditStore(tmp)
                 with store.start_attempt() as audit:
-                    self.assertEqual(adapter.clear_betslip(audit=audit), case != "blocked")
+                    self.assertEqual(adapter.clear_betslip(mark=mark, audit=audit), case != "blocked")
                     audit.write_summary({})
                 step, = store.read_attempt(audit.attempt_id)["timeline"]
                 self.assertEqual(step["action"], "clear_betslip")
@@ -170,15 +187,25 @@ class TestHitTargetObstruction(unittest.TestCase):
                 self.assertNotIn("private-canary", str(step))
 
     def test_pilot_audit_retains_late_promo_without_retry(self) -> None:
-        drv, _ = _build_fortuna_match_driver(odds="2.15", stale_leg=True)
+        from surebet.execution.adapters.base import _LegMark, _leg_key, _slip_lines
+
+        drv, state = _build_fortuna_match_driver(odds="2.15", stale_leg=True)
         clear = drv.elements['[data-test="betslip-clear"]'][0]
         exc = _occluded_error()
         exc.close = {"present": False}
         clear.click = Mock(side_effect=exc)
+        leg_el = state["betslip_wrapper"].children['[data-test="betslip-leg"]'][0]
+        leg_el.children['[data-test="betslip-leg-remove-button"]'] = [clear]
+        ad = FortunaSKAdapter(drv)
+        info = ad._read_betslip_leg_info(leg_el)
+        mark = _LegMark(_slip_lines(info["raw_text"]), _leg_key(leg_el, info))
+        # Negative check: unowned clear_betslip() leaves leg intact with 0 clicks.
+        self.assertFalse(ad.clear_betslip())
+        clear.click.assert_not_called()
         with tempfile.TemporaryDirectory() as tmp:
             store = PilotAuditStore(Path(tmp) / "audit")
             with store.start_attempt() as audit:
-                self.assertFalse(FortunaSKAdapter(drv).clear_betslip(audit=audit, leg="LEG1"))
+                self.assertFalse(ad.clear_betslip(mark=mark, audit=audit, leg="LEG1"))
                 audit.write_summary({"mode": "DRY_RUN", "status": "ABORTED"})
             clear.click.assert_called_once()
             steps = store.read_attempt(audit.attempt_id)["timeline"]
@@ -432,7 +459,9 @@ class TestHitTargetObstruction(unittest.TestCase):
         self.assertEqual(stake_el.value, "")
 
     def test_clear_incomplete_does_not_reclick_same_control(self) -> None:
-        drv, _state = _build_fortuna_match_driver(odds="2.15", stale_leg=True)
+        from surebet.execution.adapters.base import _LegMark, _leg_key, _slip_lines
+
+        drv, state = _build_fortuna_match_driver(odds="2.15", stale_leg=True)
         clear_btn = drv.elements['[data-test="betslip-clear"]'][0]
 
         def _click(*, timeout_ms: int = 5000) -> None:
@@ -441,6 +470,8 @@ class TestHitTargetObstruction(unittest.TestCase):
             raise _occluded_error()
 
         clear_btn.click = _click  # type: ignore[method-assign]
+        leg_el = state["betslip_wrapper"].children['[data-test="betslip-leg"]'][0]
+        leg_el.children['[data-test="betslip-leg-remove-button"]'] = [clear_btn]
 
         class _Audit:
             def __init__(self) -> None:
@@ -452,7 +483,12 @@ class TestHitTargetObstruction(unittest.TestCase):
 
         audit = _Audit()
         adapter = FortunaSKAdapter(drv, poll_interval_s=0.01)
-        self.assertFalse(adapter.clear_betslip(audit=audit, leg="LEG1"))
+        info = adapter._read_betslip_leg_info(leg_el)
+        mark = _LegMark(_slip_lines(info["raw_text"]), _leg_key(leg_el, info))
+        # Negative check: unowned clear_betslip() leaves leg intact with 0 clicks.
+        self.assertFalse(adapter.clear_betslip())
+        self.assertEqual(clear_btn.click_count, 0)
+        self.assertFalse(adapter.clear_betslip(mark=mark, audit=audit, leg="LEG1"))
         self.assertEqual(clear_btn.click_count, 1, "obstructed control must not be re-clicked")
         self.assertEqual(len(audit.steps), 1, "no fallback retry after a failed clear press")
         self.assertEqual(audit.steps[0]["outcome"], "clear_incomplete")
@@ -623,13 +659,22 @@ class TestProofLifetime(unittest.TestCase):
 
                 # Two nested calls: the innermost raises after acquiring its proof.
                 # The outer proof must remain usable across both inner exits.
-                clean, _ = _build_fortuna_match_driver(stale_leg=True)
+                from surebet.execution.adapters.base import _LegMark, _leg_key, _slip_lines
+
+                clean, clean_state = _build_fortuna_match_driver(stale_leg=True)
                 inner, inner_refs = target(Mock(side_effect=RuntimeError("interrupted after hit")))
-                clean.elements['[data-test="betslip-clear"]'] = [inner]
+                clean_leg = clean_state["betslip_wrapper"].children['[data-test="betslip-leg"]'][0]
+                clean_leg.children['[data-test="betslip-leg-remove-button"]'] = [inner]
+                clean_adapter = FortunaSKAdapter(clean)
+                clean_info = clean_adapter._read_betslip_leg_info(clean_leg)
+                clean_mark = _LegMark(_slip_lines(clean_info["raw_text"]), _leg_key(clean_leg, clean_info))
+                # Negative check: unowned clear_betslip() fails closed without touching inner target.
+                self.assertFalse(BaseBrowserExecutionAdapter.clear_betslip(clean_adapter))
+                self.assertEqual(inner_refs, [])
 
                 def interrupt():
                     with self.assertRaisesRegex(RuntimeError, "interrupted after hit"):
-                        BaseBrowserExecutionAdapter.clear_betslip(FortunaSKAdapter(clean))
+                        BaseBrowserExecutionAdapter.clear_betslip(clean_adapter, mark=clean_mark)
                     released(inner, inner_refs)
                     self.assertTrue(all(map(probe, middle_refs)))
 

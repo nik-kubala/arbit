@@ -452,11 +452,12 @@ _MONACOBET_FAMILY_LABELS: dict[str, frozenset[str]] = {
     '1x2': _label_set('výsledok zápasu', '1x2', 'zápas', 'konečný výsledok'),
     'winner': _label_set('víťaz zápasu', 'winner', '12', 'kto vyhrá'),
     'winner_ot': _label_set(
+        'výsledok zápasu (vrátane predĺženia)',
         'víťaz zápasu (vr. predĺženia)', 'víťaz zápasu vrátane predĺženia',
         'winner (incl. overtime)', 'winner incl. overtime',
     ),
     'h2h_any': _label_set('výsledok zápasu', '1x2', 'zápas', 'konečný výsledok', 'víťaz zápasu', 'winner', '12'),
-    'dnb': _label_set('stávka bez remízy', 'draw no bet', 'dnb'),
+    'dnb': _label_set('stávka bez remízy', 'stávky bez remízy', 'draw no bet', 'dnb'),
     'double_chance': _label_set('dvojitá šanca', 'double chance', 'dc'),
     'btts': _label_set('oba tímy dajú gól', 'obaja dajú gól', 'oba tímy skórujú', 'both teams to score', 'btts'),
     'total': _label_set(
@@ -496,12 +497,15 @@ _MONACOBET_FAMILY_LABELS: dict[str, frozenset[str]] = {
     ),
     'away_total_ot': _label_set(
         'počet bodov hostí (vr. predĺženia)', 'počet bodov hostí vrátane predĺženia',
+        'počet bodov hostí (vrátane predĺženia)', 'počet bodov hostí v zápase (vr. predĺženia)',
+        'počet bodov hostí v zápase (vrátane predĺženia)', 'počet bodov hostí v zápase vrátane predĺženia',
         'away total (incl. overtime)', 'away total incl. overtime',
     ),
     'handicap': _label_set('handicap', 'ázijský handicap'),
-    'game_handicap': _label_set('gem handicap', 'handicap gemov', 'game handicap'),
-    'set_handicap': _label_set('set handicap', 'handicap setov', 'set handicap'),
+    'game_handicap': _label_set('gem handicap', 'handicap gemov', 'handicap gemov v zápase', 'game handicap'),
+    'set_handicap': _label_set('set handicap', 'handicap setov', 'handicap setov v zápase', 'set handicap'),
     'handicap_ot': _label_set(
+        'handicap (vrátane predĺženia)',
         'handicap (vr. predĺženia)', 'handicap vrátane predĺženia',
         'handicap (incl. overtime)', 'handicap incl. overtime',
     ),
@@ -552,6 +556,9 @@ _MONACOBET_FAMILY_LABELS: dict[str, frozenset[str]] = {
         '2. polčas - oba tímy dajú gól', 'oba tímy dajú gól v 2. polčase', 'oba tímy dajú gól 2. polčas',
         '2nd half - both teams to score',
     ),
+    'q1_total': _label_set('1. štvrtina - počet bodov', '1st quarter - total'),
+    'q2_total': _label_set('2. štvrtina - počet bodov', '2nd quarter - total'),
+    'q3_total': _label_set('3. štvrtina - počet bodov', '3rd quarter - total'),
 }
 
 _MONACOBET_FAMILY_OUTCOME_KIND: dict[str, str] = {
@@ -566,6 +573,7 @@ _MONACOBET_FAMILY_OUTCOME_KIND: dict[str, str] = {
     'total_ot': 'ou', 'home_total': 'ou', 'home_total_ot': 'ou', 'away_total': 'ou', 'away_total_ot': 'ou',
     'h1_total': 'ou', 'h1_home_total': 'ou', 'h1_away_total': 'ou',
     'h2_total': 'ou', 'h2_home_total': 'ou', 'h2_away_total': 'ou',
+    'q1_total': 'ou', 'q2_total': 'ou', 'q3_total': 'ou',
     'handicap': 'winner2', 'game_handicap': 'winner2', 'set_handicap': 'winner2', 'handicap_ot': 'winner2',
 }
 
@@ -575,6 +583,7 @@ _MONACOBET_LINE_FAMILIES = frozenset({
     'handicap', 'game_handicap', 'set_handicap', 'handicap_ot',
     'h1_total', 'h1_home_total', 'h1_away_total',
     'h2_total', 'h2_home_total', 'h2_away_total',
+    'q1_total', 'q2_total', 'q3_total',
 })
 
 _MONACOBET_TOTAL_FAMILIES = frozenset({
@@ -582,7 +591,13 @@ _MONACOBET_TOTAL_FAMILIES = frozenset({
     'home_total', 'home_total_ot', 'away_total', 'away_total_ot',
     'h1_total', 'h1_home_total', 'h1_away_total',
     'h2_total', 'h2_home_total', 'h2_away_total',
+    'q1_total', 'q2_total', 'q3_total',
 })
+
+_MONACOBET_HANDICAP_FAMILIES = frozenset({'handicap', 'game_handicap', 'set_handicap', 'handicap_ot'})
+_MONACOBET_QUARTER_TOTAL_FAMILIES = {'1': 'q1_total', '2': 'q2_total', '3': 'q3_total'}
+_MONACOBET_INLINE_HC_RE = re.compile(r'^hc\s*([12])\s+([+-]?[0-9]+(?:[.,][0-9]+)?)$')
+_MONACOBET_HC_SIDE_RE = re.compile(r'^hc\s*([12])$')
 
 _MONACOBET_BETCODE_TO_FAMILY: dict[str, str] = {
     '552': '1x2', '556': '1x2', '558': '1x2', '562': '1x2', '563': '1x2',
@@ -646,6 +661,7 @@ _MONACOBET_SELECTION_ID_TO_TOKEN: dict[str, str] = {
     '251': '1', '253': '2',
     '50538': '1', '50539': '2',
     '50291': '1', '50293': '2',
+    '201175': 'Viac', '201176': 'Menej',
 }
 
 _MONACOBET_GENERIC_TOTAL_SUB = frozenset({'total_goals', 'total_points', 'total_sets', 'total_games'})
@@ -680,34 +696,71 @@ def _parse_strict_line(raw: str | None) -> Decimal | None:
 
 def _parse_monaco_market_id(market_id: str | None) -> tuple[str | None, Decimal | None, bool]:
     """Parse ``<betCode>:<sv>`` into ``(bet_code, line, ok)``."""
+    bc, line, _specifiers, ok = _parse_monaco_market_id_parts(market_id)
+    return bc, line, ok
+
+
+def _parse_monaco_market_id_parts(
+    market_id: str | None,
+) -> tuple[str | None, Decimal | None, dict[str, str], bool]:
+    """Parse ``<betCode>:<sv>`` into ``(bet_code, line, specifiers, ok)``."""
     if market_id is None:
-        return None, None, True
+        return None, None, {}, True
     mid = str(market_id).strip()
     if not mid:
-        return None, None, True
+        return None, None, {}, True
     m = _MONACOBET_MARKET_CODE_RE.fullmatch(mid)
     if not m:
-        return None, None, False
+        return None, None, {}, False
     bc, sv = m.group(1), m.group(2).strip()
     if not sv or sv == 'NULL':
-        return bc, None, True
+        return bc, None, {}, True
     seen: dict[str, str] = {}
     for item in sv.split(','):
         k, sep, v = item.partition('=')
         if not sep or not k or not v or k in seen:
-            return bc, None, False
+            return bc, None, {}, False
         seen[k] = v
     has_total = 'total' in seen
     has_hcp = 'hcp' in seen
     if has_total and has_hcp:
-        return bc, None, False
+        return bc, None, seen, False
     if has_total:
         line = _parse_strict_line(seen['total'])
-        return bc, line, line is not None
+        return bc, line, seen, line is not None
     if has_hcp:
         line = _parse_strict_line(seen['hcp'])
-        return bc, line, line is not None
-    return bc, None, True
+        return bc, line, seen, line is not None
+    return bc, None, seen, True
+
+
+def _parse_inline_handicap_label(raw: str | None) -> tuple[str, Decimal] | None:
+    """Parse DualSoft inline handicap button label (``HC 1 -9.5`` / ``HC 2 +9.5``) into ``(side, signed_line)``."""
+    norm = _norm_monaco_label(raw)
+    m = _MONACOBET_INLINE_HC_RE.fullmatch(norm)
+    if not m:
+        return None
+    line = _parse_strict_line(m.group(2))
+    return (m.group(1), line) if line is not None else None
+
+
+def _expected_handicap_side_line(spec_line: Decimal, expected_tip: str) -> Decimal | None:
+    if expected_tip == '1':
+        return spec_line
+    if expected_tip == '2':
+        return -spec_line
+    return None
+
+
+def _sanitize_diag_heading(raw: object) -> str | None:
+    """Redact currency/numbers/emails from group headings before recording miss diagnostics."""
+    if not isinstance(raw, str):
+        return None
+    s = re.sub(r'\S+@\S+', ' ', raw.replace('\xa0', ' '))
+    s = re.sub(r'[0-9]+', ' ', s).replace('@', ' ')
+    s = re.sub(r'€|\beur\b', ' ', s, flags=re.I)
+    s = re.sub(r'\s+', ' ', s).strip(' .,-:')
+    return s[:48] if s else None
 
 
 def _resolve_market_text_family(market: str) -> tuple[str | None, Decimal | None]:
@@ -776,12 +829,44 @@ def _families_compatible(mkt_fam: str | None, bc_fam: str | None) -> str | None:
 def _resolve_monaco_market_spec(market: str | None, market_id: str | None) -> _MonacoMarketSpec | None:
     if not isinstance(market, str) or not market.strip():
         return None
-    bc, sv_line, mid_ok = _parse_monaco_market_id(market_id)
+    bc, sv_line, sv_map, mid_ok = _parse_monaco_market_id_parts(market_id)
     if not mid_ok:
         return None
     bc_fam = _MONACOBET_BETCODE_TO_FAMILY.get(bc) if bc is not None else None
     mkt_fam, mkt_line = _resolve_market_text_family(market)
     norm = _norm_monaco_label(market)
+    # Quarter totals (bc 378): strictly isolate Q1-Q3 (never Q4 due to OT ambiguity).
+    if bc == '378' or norm == '{!quarternr} quarter - total' or re.fullmatch(r'q[1-9]_pts_totals_.*', norm):
+        if bc != '378' or set(sv_map) != {'quarternr', 'total'} or sv_line is None or sv_line <= 0:
+            return None
+        qnr = sv_map.get('quarternr')
+        q_fam = _MONACOBET_QUARTER_TOTAL_FAMILIES.get(qnr or '')
+        if q_fam is None:
+            return None
+        q_can = re.fullmatch(r'q([1-3])_pts_totals_([0-9]+(?:[.,][0-9]+)?)', norm)
+        if q_can:
+            if q_can.group(1) != qnr or _parse_strict_line(q_can.group(2)) != sv_line:
+                return None
+        elif norm != '{!quarternr} quarter - total' and norm not in _MONACOBET_FAMILY_LABELS[q_fam]:
+            return None
+        return _MonacoMarketSpec(
+            family=q_fam,
+            group_labels=_MONACOBET_FAMILY_LABELS[q_fam],
+            line=sv_line,
+            outcome_kind='ou',
+            bet_code=bc,
+        )
+    # Basketball OT handicap (bc 146): strictly require hcp-only sv and accept native or canonical pts_ah_<line>.
+    if bc == '146' or norm.startswith('pts_ah_'):
+        if bc != '146' or set(sv_map) != {'hcp'} or sv_line is None:
+            return None
+        pts_ah = re.fullmatch(r'pts_ah_([+-]?[0-9]+(?:[.,][0-9]+)?)', norm)
+        if pts_ah:
+            if _parse_strict_line(pts_ah.group(1)) != sv_line:
+                return None
+            mkt_fam, mkt_line = 'handicap_ot', sv_line
+        elif mkt_fam is None:
+            return None
     # Pilot prefers the native caption. Only its canonical fallback carries a line in the name.
     if bc in _POINTS_IDS:
         if sv_line is None or not re.fullmatch(r'[0-9]+:total=[0-9]+(?:\.[0-9]+)?', str(market_id)):
@@ -802,12 +887,16 @@ def _resolve_monaco_market_spec(market: str | None, market_id: str | None) -> _M
         if (mkt_fam != bc_fam or sv_line is None
                 or not re.fullmatch(r'(?:362|364):total=[0-9]+(?:\.[0-9]+)?', str(market_id))):
             return None
+    if bc == '140' and sv_map:
+        return None
     family = _families_compatible(mkt_fam, bc_fam)
     if family is None:
         return None
     if sv_line is not None and mkt_line is not None and sv_line != mkt_line:
         return None
     line = sv_line if sv_line is not None else mkt_line
+    if family in _MONACOBET_HANDICAP_FAMILIES and bc is not None and set(sv_map) != {'hcp'}:
+        return None
     if family in _MONACOBET_LINE_FAMILIES:
         if line is None:
             return None
@@ -895,6 +984,44 @@ def _resolve_monaco_outcome(
         if spec.family == 'home_total_ot' and re.search(r'\b(?:host\w*|away)\b', text):
             return None
         if spec.family == 'away_total_ot' and re.search(r'\b(?:domac\w*|home)\b', text):
+            return None
+    if spec.bet_code == '140':
+        if sid not in ('50291', '50293'):
+            return None
+    if spec.bet_code == '146':
+        if sid not in ('50430', '50431'):
+            return None
+        text = _norm_monaco_label(selection)
+        if re.search(r'\b(?:polcas\w*|stvrtin\w*|half|quarter|bez predlzenia|excluding overtime|regulation)\b', text):
+            return None
+        hc_inline = _parse_inline_handicap_label(selection)
+        if hc_inline is not None:
+            if hc_inline[0] != sid_tok or hc_inline[1] != _expected_handicap_side_line(spec.line, sid_tok):
+                return None
+        else:
+            has_home = bool(re.search(r'\b(?:domac\w*|home|hc\s*1)\b', text))
+            has_away = bool(re.search(r'\b(?:host\w*|away|hc\s*2)\b', text))
+            if (sid_tok == '1' and has_away and not has_home) or (sid_tok == '2' and has_home and not has_away):
+                return None
+    if spec.bet_code == '378':
+        if sid not in ('201175', '201176'):
+            return None
+        text = _norm_monaco_label(selection)
+        if re.search(r'\b(?:domac\w*|host\w*|home|away|polcas\w*|half|predlzen\w*|overtime|ot)\b', text):
+            return None
+        if 'total_+' in text and 'total_-' not in text:
+            txt_tok = 'Viac'
+        elif 'total_-' in text and 'total_+' not in text:
+            txt_tok = 'Menej'
+        if txt_tok != sid_tok:
+            return None
+        q_num = spec.family[1]
+        for other_q in ('1', '2', '3', '4'):
+            if other_q != q_num and re.search(rf'\b(?:q{other_q}|{other_q}\.\s*stvrtin\w*|{other_q}(?:st|nd|rd|th)\s+quarter)\b', text):
+                return None
+        cleaned = re.sub(rf'\b{q_num}\.\s*stvrtin\w*', '', text)
+        numbers = _MONACOBET_LINE_RE.findall(cleaned)
+        if numbers and (len(numbers) != 1 or _parse_strict_line(numbers[0]) != spec.line):
             return None
     if sid_tok is not None and txt_tok is not None and _norm_monaco_label(sid_tok) != _norm_monaco_label(txt_tok):
         return None
@@ -1001,42 +1128,66 @@ def _visible_special_value_cols(odd_row) -> list:
 
 
 # Indexes are only hints. Re-read the bound native header, line and button before acting.
-_DETAIL_SCAN_JS = r'''(button, [labels, attrs]) => {
+_DETAIL_SCAN_JS = r'''(button, [labels, attrs, collectDiag]) => {
   ''' + _IS_VIS_JS + r'''
   const visible = (root, sel) => Array.from(root.querySelectorAll(sel)).filter(isVis);
   const groups = document.querySelectorAll('ds-match-special ds-bet-group');
   let found = null;
+  const seenHeadings = collectDiag ? [] : null;
   for (let i = 0; i < groups.length; ++i) {
-    const headers = visible(groups[i], '.match-special-bet-pick-group');
-    if (headers.length !== 1) continue;
-    const names = visible(headers[0], '.match-special-bet-pick-group--label');
-    if (names.length !== 1) continue;
-    const name = names[0].innerText.trim().replace(/\s+/g,' ').toLowerCase().normalize('NFKD').replace(/\p{M}/gu,'');
-    if (!labels.includes(name)) continue;
-    if (found) return null;
-    const rows = [];
-    groups[i].querySelectorAll('.odds-row').forEach((row, idx) => {
-      if (!isVis(row)) return;
-      const lines = [];
-      for (const host of row.querySelectorAll('ds-special-value-column')) {
-        let cols = visible(host, '.special-odd-btn');
-        if (!cols.length) cols = visible(host, '.odd-col');
-        if (!cols.length && isVis(host)) cols = [host];
-        for (const col of cols) lines.push(col.innerText);
+    const allHeaders = Array.from(groups[i].querySelectorAll('.match-special-bet-pick-group'));
+    const visHeaders = [];
+    allHeaders.forEach((h, hIdx) => { if (isVis(h)) visHeaders.push([h, hIdx]); });
+    if (!visHeaders.length) continue;
+    const allRows = Array.from(groups[i].querySelectorAll('.odds-row'));
+    for (const [header, hIdx] of visHeaders) {
+      const names = visible(header, '.match-special-bet-pick-group--label');
+      if (names.length !== 1) continue;
+      const rawName = names[0].innerText.trim().replace(/\s+/g, ' ');
+      if (seenHeadings && seenHeadings.length < 16) seenHeadings.push(rawName);
+      const name = rawName.toLowerCase().normalize('NFKD').replace(/\p{M}/gu, '');
+      if (!labels.includes(name)) continue;
+      if (found) return null;
+      let scopedRows;
+      if (visHeaders.length === 1) {
+        scopedRows = allRows.map((row, idx) => [row, idx]);
+      } else {
+        const owned = new Set();
+        let sib = header.nextElementSibling;
+        while (sib && !sib.matches('.match-special-bet-pick-group')
+               && !sib.querySelector('.match-special-bet-pick-group')) {
+          if (sib.matches('.odds-row')) owned.add(sib);
+          for (const r of sib.querySelectorAll('.odds-row')) owned.add(r);
+          sib = sib.nextElementSibling;
+        }
+        scopedRows = [];
+        allRows.forEach((row, idx) => { if (owned.has(row)) scopedRows.push([row, idx]); });
       }
-      const choices = [];
-      row.querySelectorAll('ds-odd button.odd-btn').forEach((b, pos) => {
-        if (!isVis(b)) return;
-        const prices = visible(b, 'span.odd-btn--odd');
-        if (prices.length !== 1) return;
-        choices.push([pos, !button || b === button, b.innerText, prices[0].innerText,
-                      Object.fromEntries(attrs.map(k => [k, b.getAttribute(k)]))]);
-      });
-      rows.push([idx, lines, choices]);
-    });
-    found = [i, rows];
+      const rows = [];
+      for (const [row, idx] of scopedRows) {
+        if (!isVis(row)) continue;
+        const lines = [];
+        for (const host of row.querySelectorAll('ds-special-value-column')) {
+          let cols = visible(host, '.special-odd-btn');
+          if (!cols.length) cols = visible(host, '.odd-col');
+          if (!cols.length && isVis(host)) cols = [host];
+          for (const col of cols) lines.push(col.innerText);
+        }
+        const choices = [];
+        row.querySelectorAll('ds-odd button.odd-btn').forEach((b, pos) => {
+          if (!isVis(b)) return;
+          const prices = visible(b, 'span.odd-btn--odd');
+          if (prices.length !== 1) return;
+          choices.push([pos, !button || b === button, b.innerText, prices[0].innerText,
+                        Object.fromEntries(attrs.map(k => [k, b.getAttribute(k)]))]);
+        });
+        rows.push([idx, lines, choices]);
+      }
+      found = collectDiag ? [i, hIdx, rows, groups.length] : [i, hIdx, rows];
+    }
   }
-  return found ?? false;
+  if (found) return found;
+  return collectDiag ? {miss: 'group', groupCount: groups.length, headings: seenHeadings} : false;
 }'''
 
 
@@ -1046,22 +1197,84 @@ _CHOICE_ATTRS = _CONTROL_ATTRS + (
 )
 
 
-def _detail_scan(frame, spec, button=None):
-    labels = [list(spec.group_labels), _CHOICE_ATTRS]
+def _inline_handicap_row_matches(choices, spec_line: Decimal) -> bool:
+    """Verify a DualSoft svPos='I' handicap row (``HC 1 {+hcp}`` / ``HC 2 {-hcp}``) matches exact ``spec_line``."""
+    matched_any = False
+    for _pos, _bound, text, raw_price, _attrs in choices:
+        label = _odd_label(text, parse_odds_decimal(raw_price))
+        norm = _norm_monaco_label(label)
+        if norm in ('hc x', 'x', 'remiza', 'draw'):
+            return False
+        hc = _parse_inline_handicap_label(label)
+        if hc is None:
+            return False
+        side, hc_line = hc
+        if hc_line != _expected_handicap_side_line(spec_line, side):
+            return False
+        matched_any = True
+    return matched_any
+
+
+def _choice_label_matches_expected(
+    label: str | None,
+    tip: str,
+    spec: _MonacoMarketSpec,
+    home: str,
+    away: str,
+    *,
+    has_col_line: bool,
+) -> bool:
+    if spec.family in _MONACOBET_HANDICAP_FAMILIES and spec.line is not None:
+        hc = _parse_inline_handicap_label(label)
+        if hc is not None:
+            return hc == (tip, _expected_handicap_side_line(spec.line, tip))
+        if not has_col_line:
+            return False
+    return _tip_token_matches_expected(label, tip, spec.outcome_kind, home, away)
+
+
+def _detail_scan(frame, spec, button=None, *, diag: dict | None = None):
+    collect = diag is not None and button is None
+    labels = [list(spec.group_labels), _CHOICE_ATTRS, collect]
     if button is None:
         data = _eval_page_js(frame, 'labels => (' + _DETAIL_SCAN_JS + ')(null, labels)', labels)
     else:
         data = _evaluate(button, _DETAIL_SCAN_JS, labels)
     if data is _JS_UNSUPPORTED or data is None or data is False:
         return data
-    group_idx, rows = data
-    matching = [(idx, choices) for idx, lines, choices in rows
-                if (not lines if spec.line is None else len(lines) == 1 and _parse_strict_line(lines[0]) == spec.line)]
+    if isinstance(data, dict) and data.get('miss') == 'group':
+        if diag is not None:
+            seen: list[str] = []
+            for raw in data.get('headings') or ():
+                clean = _sanitize_diag_heading(raw)
+                if clean and clean not in seen:
+                    seen.append(clean)
+                if len(seen) >= 12:
+                    break
+            diag['detail_miss_stage'] = 'group_missing'
+            diag['detail_group_count'] = int(data.get('groupCount') or 0)
+            diag['detail_group_headings'] = seen
+        return False
+    group_idx, hdr_idx, rows = data[0], data[1], data[2]
+    is_hcp = spec.family in _MONACOBET_HANDICAP_FAMILIES
+    matching = []
+    for idx, lines, choices in rows:
+        if spec.line is None:
+            if not lines:
+                matching.append((idx, False, choices))
+        elif len(lines) == 1:
+            if _parse_strict_line(lines[0]) == spec.line:
+                matching.append((idx, True, choices))
+        elif not lines and is_hcp and _inline_handicap_row_matches(choices, spec.line):
+            matching.append((idx, False, choices))
     if spec.line is not None and len(matching) > 1:
         return None
     if rows and not matching:
+        if diag is not None:
+            diag['detail_miss_stage'] = 'line_missing'
+            diag['detail_group_count'] = int(data[3]) if len(data) > 3 else 0
         return False
-    return group_idx, matching
+    return group_idx, hdr_idx, matching
 
 
 def _unsafe_choice(attrs, text):
@@ -1073,12 +1286,12 @@ def _unsafe_choice(attrs, text):
             or bool({'ticket-payin-btn', 'ticket-express-btn'}.intersection((attrs['class'] or '').split())))
 
 
-def _unique_choice(scan, tip, kind, home, away, *, request_ids=None):
+def _unique_choice(scan, tip, spec, home, away, *, request_ids=None):
     match = None
-    for row, choices in scan[1]:
+    for row, has_col_line, choices in scan[2]:
         for pos, bound, text, raw_price, attrs in choices:
             label = _odd_label(text, parse_odds_decimal(raw_price))
-            if not _tip_token_matches_expected(label, tip, kind, home, away):
+            if not _choice_label_matches_expected(label, tip, spec, home, away, has_col_line=has_col_line):
                 continue
             if not bound or match is not None or _unsafe_choice(attrs, text):
                 return None
@@ -1111,13 +1324,24 @@ def _wait_for_dom(frame, expression, arg, timeout_ms):
 
 def _wait_for_group(frame, spec, remaining, *, expanded):
     # Number equivalence is only a wakeup hint. The subsequent scan requires the exact Decimal.
-    return _wait_for_dom(frame, '''([labels, line, expanded]) => {
-      const data = (''' + _DETAIL_SCAN_JS + ''')(null, [labels, []]);
+    is_hcp = spec.family in _MONACOBET_HANDICAP_FAMILIES
+    return _wait_for_dom(frame, '''([labels, line, expanded, isHcp]) => {
+      const data = (''' + _DETAIL_SCAN_JS + ''')(null, [labels, [], false]);
       if (!data) return data === null;
-      if (!data[1].length) return !expanded;
-      return data[1].some(([,lines]) => line === null ? !lines.length :
-        lines.length === 1 && Number(lines[0].replace(',', '.')) === Number(line));
-    }''', [list(spec.group_labels), str(spec.line) if spec.line is not None else None, expanded], remaining * 60)
+      if (!data[2].length) return !expanded;
+      return data[2].some(([,lines,choices]) => {
+        if (line === null) return !lines.length;
+        if (lines.length === 1) return Number(lines[0].replace(',', '.')) === Number(line);
+        if (!isHcp || lines.length) return false;
+        const want = Number(line);
+        return choices.some(([,,txt]) => {
+          const m = txt.trim().replace(/\\s+/g, ' ').toLowerCase().match(/^hc\\s*([12])\\s+([+-]?[0-9]+(?:[.,][0-9]+)?)\\s+/);
+          if (!m) return false;
+          const v = Number(m[2].replace(',', '.'));
+          return (m[1] === '1' && v === want) || (m[1] === '2' && v === -want);
+        });
+      });
+    }''', [list(spec.group_labels), str(spec.line) if spec.line is not None else None, expanded, is_hcp], remaining * 60)
 
 
 MONACOBET_DRY_RUN_SELECTORS = ActiveSelectorMap(
@@ -1728,6 +1952,7 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
         )
         self._event_id = self._match_url = self._target = None
         self._header_blocked = None
+        self._miss_diag: dict | None = None
         self._target_line: Decimal | None = None
         self._detail_spec: _MonacoMarketSpec | None = None
         self._target_group_labels: frozenset[str] = frozenset()
@@ -2256,7 +2481,7 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
         return False
 
     def _bound_choice(self, frame, scan, spec, expected_tip, home, away):
-        coords = _unique_choice(scan, expected_tip, spec.outcome_kind, home, away)
+        coords = _unique_choice(scan, expected_tip, spec, home, away)
         if coords is None:
             return []
         row_idx, btn_idx = coords
@@ -2269,7 +2494,7 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
             root = items[idx]
         # Never trust a position across CDP calls, even if a replacement has the same price.
         fresh = _detail_scan(frame, spec, root)
-        if not fresh or _unique_choice(fresh, expected_tip, spec.outcome_kind, home, away) is None:
+        if not fresh or _unique_choice(fresh, expected_tip, spec, home, away) is None:
             return []
         return [root]
 
@@ -2284,6 +2509,7 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
         frame,
     ):
         # The first hydrated group need not be ours. False = missing; None = ambiguous.
+        diag: dict = {}
         scan = _detail_scan(frame, spec)
         remaining = 25
         native = type(frame).url is _NATIVE_URL
@@ -2291,20 +2517,21 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
             started = monotonic()
             _wait_for_group(frame, spec, remaining, expanded=False)
             remaining = max(0, remaining - max(1, int((monotonic() - started) / .060)))
-            scan = _detail_scan(frame, spec)
+            scan = _detail_scan(frame, spec, diag=diag)
         while not native and scan is False and remaining:
             self._driver.wait_ms(60)
             remaining -= 1
-            scan = _detail_scan(frame, spec)
+            scan = _detail_scan(frame, spec, diag=diag if remaining == 0 else None)
         if scan is None or scan is False:
             if scan is False:
                 self._miss = 'market_not_found'
+                self._miss_diag = diag or None
             return []
         if remaining < 25 and (self._composite.oopif() is not frame
                                or not _oopif_has_match_code(_current_url(frame), self._event_id)
                                or not self._detail_header_matches(home, away, frame=frame)):
             return []
-        if scan is not _JS_UNSUPPORTED and scan[1]:
+        if scan is not _JS_UNSUPPORTED and scan[2]:
             return self._bound_choice(frame, scan, spec, expected_tip, home, away)
         groups = frame.query_all('ds-match-special ds-bet-group')
         if scan is not _JS_UNSUPPORTED:
@@ -2314,9 +2541,10 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
         for group in groups:
             if scan is not _JS_UNSUPPORTED:
                 headers = group.query_all('.match-special-bet-pick-group')
-                if len(headers) != 1:
+                hdr_idx = scan[1]
+                if hdr_idx >= len(headers):
                     return []
-                header_snapshot = _evaluate(headers[0], '''(h, attrs) => {
+                header_snapshot = _evaluate(headers[hdr_idx], '''(h, attrs) => {
                   ''' + _IS_VIS_JS + '''
                   const names = Array.from(h.querySelectorAll('.match-special-bet-pick-group--label')).filter(isVis);
                   if (!h.isConnected || !isVis(h) || names.length !== 1) return null;
@@ -2324,7 +2552,7 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
                 }''', _CHOICE_ATTRS + ('title',))
                 if not header_snapshot or _norm_monaco_label(header_snapshot[0]) not in spec.group_labels:
                     return []
-                matching_groups.append((group, headers[0]))
+                matching_groups.append((group, headers[hdr_idx]))
                 continue
             headers = [el for el in group.query_all('.match-special-bet-pick-group') if el.is_visible()]
             if len(headers) != 1:
@@ -2345,7 +2573,7 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
         def bound_rows(snapshot):
             rows = group.query_all('.odds-row')
             if snapshot is not _JS_UNSUPPORTED:
-                rows = [rows[i] for i, _ in snapshot[1] if i < len(rows)]
+                rows = [rows[i] for i, _, _ in snapshot[2] if i < len(rows)]
             return [row for row in rows if row.is_visible()]
 
         visible_rows = bound_rows(scan) if scan is _JS_UNSUPPORTED else []
@@ -2357,11 +2585,11 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
                     return []
                 # Pin the header before the last classification, including changes during scroll.
                 if (_detail_scan(frame, spec) != scan or not self._detail_header_matches(home, away, frame=frame)
-                        or _evaluate(header, '''(h, index) => {
-                          const group = document.querySelectorAll('ds-match-special ds-bet-group')[index];
+                        or _evaluate(header, '''(h, [gIdx, hIdx]) => {
+                          const group = document.querySelectorAll('ds-match-special ds-bet-group')[gIdx];
                           const headers = group?.querySelectorAll('.match-special-bet-pick-group');
-                          return h.isConnected && headers?.length === 1 && headers[0] === h && !h.classList.contains('selected');
-                        }''', scan[0]) is not True):
+                          return h.isConnected && !!headers && hIdx < headers.length && headers[hIdx] === h && !h.classList.contains('selected');
+                        }''', [scan[0], scan[1]]) is not True):
                     return []
             if attrs:
                 text, fresh = _evaluate(header, '''(h, attrs) => [
@@ -2408,42 +2636,48 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
                 if expanded is False:
                     continue
                 if (not expanded or (expanded is _JS_UNSUPPORTED) != (scan is _JS_UNSUPPORTED)
-                        or (scan is not _JS_UNSUPPORTED and expanded[0] != scan[0])):
+                        or (scan is not _JS_UNSUPPORTED and expanded[:2] != scan[:2])):
                     return []
-                if expanded is not _JS_UNSUPPORTED and expanded[1]:
+                if expanded is not _JS_UNSUPPORTED and expanded[2]:
                     return self._bound_choice(frame, expanded, spec, expected_tip, home, away)
                 visible_rows = bound_rows(expanded)
                 if visible_rows:
                     break
         if not visible_rows:
             return []
+        is_hcp = spec.family in _MONACOBET_HANDICAP_FAMILIES
         if spec.line is not None:
             matched_rows = []
             for odd_row in visible_rows:
                 sv_cols = _visible_special_value_cols(odd_row)
-                if len(sv_cols) != 1:
-                    continue
-                row_line = _parse_strict_line(sv_cols[0].inner_text())
-                if row_line is not None and row_line == spec.line:
-                    matched_rows.append(odd_row)
+                if len(sv_cols) == 1:
+                    row_line = _parse_strict_line(sv_cols[0].inner_text())
+                    if row_line is not None and row_line == spec.line:
+                        matched_rows.append((odd_row, True))
+                elif not sv_cols and is_hcp:
+                    vis_btns = [b for b in odd_row.query_all('ds-odd button.odd-btn') if b.is_visible()]
+                    row_choices = [(i, True, b.inner_text(), str(self._read_candidate_odds(b) or ''), {})
+                                   for i, b in enumerate(vis_btns)]
+                    if vis_btns and _inline_handicap_row_matches(row_choices, spec.line):
+                        matched_rows.append((odd_row, False))
             if len(matched_rows) != 1:
                 return []
             target_rows = matched_rows
         else:
             target_rows = [
-                odd_row for odd_row in visible_rows
+                (odd_row, False) for odd_row in visible_rows
                 if not _visible_special_value_cols(odd_row)
             ]
             if not target_rows:
                 return []
         matched_btns = []
-        for odd_row in target_rows:
+        for odd_row, has_col_line in target_rows:
             for btn in odd_row.query_all('ds-odd button.odd-btn'):
                 if not btn.is_visible():
                     continue
                 odd_val = self._read_candidate_odds(btn)
                 btn_label = _extract_odd_btn_label(btn, odd_val)
-                if _tip_token_matches_expected(btn_label, expected_tip, spec.outcome_kind, home, away):
+                if _choice_label_matches_expected(btn_label, expected_tip, spec, home, away, has_col_line=has_col_line):
                     matched_btns.append(btn)
         if len(matched_btns) != 1:
             return []
@@ -2455,7 +2689,8 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
     def _selection_not_found_meta(self):
         lost = self._composite.frame_loss if self._miss == 'oo_frame_invalidated' else None
         notes = list(self._composite.frame_diagnostics)
-        return {**(self._header_blocked or {}), 'miss': self._miss,
+        diag = self._miss_diag if self._miss == 'market_not_found' and self._miss_diag else {}
+        return {**(self._header_blocked or {}), 'miss': self._miss, **diag,
                 **({'frame_loss': lost} if lost else {}),
                 **({'frame_diagnostics': notes} if notes else {})}
 
@@ -2464,6 +2699,7 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
 
     def _find_selection_candidates(self, **request):
         self._miss = 'selection_not_found'
+        self._miss_diag = None
         frame = self._composite.oopif()
         found = self._find_in_frame(frame, **request)
         if not found[1] and (frame is None or (isinstance(frame, _MonacoFrame) and frame._invalid)):
@@ -2582,7 +2818,7 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
                         and self._detail_header_matches(home, away, frame=frame)):
                     return False
                 scan = _detail_scan(frame, self._detail_spec, el)
-                return bool(scan and _unique_choice(scan, tip, self._detail_spec.outcome_kind, home, away,
+                return bool(scan and _unique_choice(scan, tip, self._detail_spec, home, away,
                     request_ids={'data-event-id': self._event_id, 'data-market-id': kwargs.get('market_id'),
                                  'data-selection-id': self._target[4]}))
         if not el.is_visible() or not el.is_enabled() or _is_monaco_unsafe_control(el):
@@ -2595,8 +2831,8 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
         home, away, _, _, _, tip = self._target
         if not (_oopif_has_match_code(frame.url, self._event_id)
                 and self._detail_header_matches(home, away, frame=frame)
-                and _tip_token_matches_expected(_extract_odd_btn_label(el, odds), tip,
-                                                self._detail_spec.outcome_kind, home, away)):
+                and _choice_label_matches_expected(_extract_odd_btn_label(el, odds), tip,
+                                                   self._detail_spec, home, away, has_col_line=True)):
             return False
         return True
 
@@ -2680,7 +2916,19 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
             info['slip_key'] = [ticket, *teams, market_label, tip_token, None if line_val is None else str(line_val)]
         row_home, row_away, market, _selection, _selection_id, expected_tip = self._target
         outcome_kind = self._target_outcome_kind or '1x2'
-        tip_ok = _tip_token_matches_expected(tip_token, expected_tip, outcome_kind, row_home, row_away)
+        is_hcp = bool(self._detail_spec and self._detail_spec.family in _MONACOBET_HANDICAP_FAMILIES)
+        hc_side = _MONACOBET_HC_SIDE_RE.fullmatch(_norm_monaco_label(tip_token)) if is_hcp else None
+        canonical_line = line_val
+        if hc_side is not None and self._target_line is not None:
+            # DualSoft betslip renders "HC 1 {+hcp}" (home) or "HC 2 {-hcp}" (away) with away sign negated.
+            side = hc_side.group(1)
+            tip_ok = side == expected_tip
+            line_ok = line_val is not None and line_val == _expected_handicap_side_line(self._target_line, side)
+            if side == '2' and line_val is not None:
+                canonical_line = -line_val
+        else:
+            tip_ok = _tip_token_matches_expected(tip_token, expected_tip, outcome_kind, row_home, row_away)
+            line_ok = line_val == self._target_line
         teams_ok = (_norm_monaco_label(teams[0]) == _norm_monaco_label(row_home)
                     and _norm_monaco_label(teams[1]) == _norm_monaco_label(row_away))
         mkt_norm = _norm_monaco_label(market_label)
@@ -2690,8 +2938,8 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
             or mkt_norm in self._target_group_labels
             or (mkt_norm in _MONACOBET_FAMILY_LABELS['1x2'] and target_mkt_norm in _MONACOBET_FAMILY_LABELS['1x2'])
         )
-        info['own_row'] = teams_ok and tip_ok and mkt_ok and line_val == self._target_line
-        return parsed
+        info['own_row'] = teams_ok and tip_ok and mkt_ok and line_ok
+        return market_label, tip_token, canonical_line, odd_val
 
     def _is_requested_leg(self, info, **request):
         return info.get('own_row') is True

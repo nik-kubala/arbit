@@ -1,0 +1,642 @@
+"""Comprehensive tests for surebet.analytics.privacy and surebet.analytics.telemetry."""
+from __future__ import annotations
+
+import json
+import math
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+import zlib
+from pathlib import Path
+
+from surebet.analytics.privacy import (
+    assert_zero_pii_text,
+    require_zero_pii_text,
+    sanitize_analytics_mapping,
+    sanitize_analytics_text,
+)
+from surebet.analytics.schemas import SK_BOOKMAKERS, SK_PAIRS_15
+from surebet.analytics.telemetry import (
+    KaplanMeierCurve,
+    _REMOTE_EXTRACT_SCRIPT,
+    _remote_config,
+    extract_from_local_sqlite,
+    fit_lognormal_sec,
+    load_snapshot_json,
+    normalize_market_family,
+    save_snapshot_json,
+    summarize_quantiles,
+    wilson_ci,
+)
+
+
+def _zblob(obj: dict) -> bytes:
+    return zlib.compress(json.dumps(obj, separators=(",", ":")).encode("utf-8"))
+
+
+class TestPrivacyRedaction(unittest.TestCase):
+    def test_sanitize_text_redacts_all_sensitive_patterns(self) -> None:
+        raw = (
+            "err insufficient_balance:0<600 user=alice.smith@example.org "
+            "jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.abcdefghijklmnop "
+            "tg=123456789:ABCdefGHIjklMNOpqrSTUvwxyz1234 "
+            "Authorization: Bearer sk_live_abcdef1234567890 "
+            "Basic dXNlcjpwYXNzMTIzNDU= "
+            "Cookie: sessionid=xyz987; other=1 "
+            "Set-Cookie: sid=secret123 "
+            "proxy=socks5h://proxyuser:proxypass@10.0.0.1:1080 "
+            "display=vnc://127.0.0.1:5900 "
+            "path=/var/lib/surebet-phase-b/audit/20261223_abc "
+            "balance_minor=12345 balance_eur: 99.50 EUR balance_cents=500 "
+            "key=" + "a" * 64
+        )
+        cleaned = sanitize_analytics_text(raw)
+        self.assertNotIn("0<600", cleaned)
+        self.assertNotIn("alice.smith@example.org", cleaned)
+        self.assertNotIn("proxyuser", cleaned)
+        self.assertNotIn("proxypass", cleaned)
+        self.assertNotIn("vnc://", cleaned)
+        self.assertNotIn("20261223_abc", cleaned)
+        self.assertNotIn("12345", cleaned)
+        self.assertNotIn("99.50", cleaned)
+        self.assertNotIn("500", cleaned)
+        self.assertNotIn("xyz987", cleaned)
+        self.assertNotIn("secret123", cleaned)
+        self.assertNotIn("a" * 64, cleaned)
+        self.assertEqual(assert_zero_pii_text(cleaned), [])
+
+    def test_sanitize_mapping_redacts_forbidden_keys(self) -> None:
+        dirty = {
+            "balance_minor": 12345,
+            "balance_eur": 12.34,
+            "balance_cents": 1234,
+            "ticket_id": "T-999",
+            "match_name": "Team A vs Team B",
+            "audit_dir": "/var/lib/surebet-phase-b/audit/foo",
+            "home": "Slovan",
+            "away": "Spartak",
+            "nested": {
+                "email": "bob@example.com",
+                "cookie": "sid=123",
+                "reason": "insufficient_balance:0<600",
+                "safe_count": 7,
+            },
+        }
+        clean = sanitize_analytics_mapping(dirty)
+        for key in ("balance_minor", "balance_eur", "balance_cents", "ticket_id", "match_name", "audit_dir", "home", "away"):
+            self.assertEqual(clean[key], "<REDACTED>")
+        self.assertEqual(clean["nested"]["email"], "<REDACTED>")
+        self.assertEqual(clean["nested"]["cookie"], "<REDACTED>")
+        self.assertEqual(clean["nested"]["reason"], "insufficient_balance:<REDACTED>")
+        self.assertEqual(clean["nested"]["safe_count"], 7)
+        # Forbidden key values are redacted; only the literal key name 'audit_dir' matches audit_dir_key.
+        self.assertEqual(assert_zero_pii_text(json.dumps(clean)), ["audit_dir_key"])
+        clean_without_key = {k: v for k, v in clean.items() if k != "audit_dir"}
+        self.assertEqual(assert_zero_pii_text(json.dumps(clean_without_key)), [])
+
+    def test_require_zero_pii_raises_on_leaks(self) -> None:
+        samples = [
+            "insufficient_balance:0<600",
+            "contact owner@example.org",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.abcdefghijklmnop",
+            "bot123456789:ABCdefGHIjklMNOpqrSTUvwxyz",
+            "Bearer abcdef123456",
+            "Basic dXNlcjpwYXNz",
+            "Cookie: sid=abc",
+            "Set-Cookie: sid=abc",
+            "balance_minor=100",
+            "balance_eur=12.50",
+            "balance_cents=500",
+            '{"audit_dir": "/tmp/x"}',
+            "http://user:pass@proxy.local:8080",
+            "vnc://127.0.0.1:5900",
+            "f" * 64,
+        ]
+        for s in samples:
+            with self.subTest(sample=s[:30]):
+                with self.assertRaises(ValueError):
+                    require_zero_pii_text(s)
+
+
+class TestTelemetryMath(unittest.TestCase):
+    def test_normalize_market_family(self) -> None:
+        cases = {
+            "pts_ah_-9.5~pts_ah_-10.5": "pts_ah",
+            "pts_ah_+4.5": "pts_ah",
+            "pts_ou_155.5~pts_ou_156.5": "pts_totals",
+            "pts_total_210.5": "pts_totals",
+            "h2h": "h2h",
+            "rt_h2h": "h2h",
+            "dc=1X": "h2h",
+            "ah_-0.5": "ah",
+            "eh_-1": "ah",
+            "totals_2.5": "totals",
+            "ou_2.5": "totals",
+            "home_totals_1.5": "team_totals",
+            "away_ou_0.5": "team_totals",
+            "btts": "btts",
+            "set1_winner": "sets_periods",
+            "sets_ou_2.5": "sets_periods",
+            "1h_ah_-0.5": "sets_periods",
+            "2h_totals_1.5": "sets_periods",
+            "q1_winner": "sets_periods",
+            "q2_totals": "sets_periods",
+            "p1_h2h": "sets_periods",
+            "p2_ou": "sets_periods",
+            "p3_ah": "sets_periods",
+            "corners_ou_9.5": "other",
+            "": "other",
+            None: "other",
+        }
+        for raw, expected in cases.items():
+            with self.subTest(raw=raw):
+                self.assertEqual(normalize_market_family(raw), expected)
+
+    def test_wilson_ci(self) -> None:
+        empty = wilson_ci(0, 0)
+        self.assertIsNone(empty.rate)
+        self.assertIsNone(empty.ci_low)
+        self.assertIsNone(empty.ci_high)
+        self.assertTrue(empty.low_sample)
+
+        half = wilson_ci(10, 20)
+        self.assertAlmostEqual(half.rate or 0.0, 0.5, places=10)
+        self.assertAlmostEqual(half.ci_low or 0.0, 0.299298, places=5)
+        self.assertAlmostEqual(half.ci_high or 0.0, 0.700702, places=5)
+        self.assertFalse(half.low_sample)
+
+        zero_hit = wilson_ci(0, 5)
+        self.assertEqual(zero_hit.ci_low, 0.0)
+        self.assertTrue(0.0 < (zero_hit.ci_high or 0.0) < 1.0)
+        self.assertTrue(zero_hit.low_sample)
+
+        all_hit = wilson_ci(5, 5)
+        self.assertEqual(all_hit.ci_high, 1.0)
+        self.assertTrue(0.0 < (all_hit.ci_low or 0.0) < 1.0)
+
+        with self.assertRaises(ValueError):
+            wilson_ci(6, 5)
+
+    def test_summarize_quantiles_linear_interpolation(self) -> None:
+        q_empty = summarize_quantiles([])
+        self.assertEqual(q_empty.n, 0)
+        self.assertIsNone(q_empty.p50)
+        self.assertTrue(q_empty.low_sample)
+
+        q = summarize_quantiles([10.0, 20.0, 30.0, 40.0, float("nan"), float("inf")])
+        self.assertEqual(q.n, 4)
+        self.assertAlmostEqual(q.mean or 0.0, 25.0)
+        self.assertAlmostEqual(q.p10 or 0.0, 13.0)
+        self.assertAlmostEqual(q.p25 or 0.0, 17.5)
+        self.assertAlmostEqual(q.p50 or 0.0, 25.0)
+        self.assertAlmostEqual(q.p75 or 0.0, 32.5)
+        self.assertAlmostEqual(q.p90 or 0.0, 37.0)
+        self.assertAlmostEqual(q.p95 or 0.0, 38.5)
+        self.assertAlmostEqual(q.min_val or 0.0, 10.0)
+        self.assertAlmostEqual(q.max_val or 0.0, 40.0)
+        self.assertTrue(q.low_sample)
+
+    def test_kaplan_meier_exact_and_greenwood_ci(self) -> None:
+        km = KaplanMeierCurve([(5.0, True), (5.0, False), (10.0, True), (12.0, False)])
+        self.assertAlmostEqual(km.survival_at(0.0), 1.0)
+        self.assertAlmostEqual(km.survival_at(4.99), 1.0)
+        self.assertAlmostEqual(km.survival_at(5.0), 0.75)
+        self.assertAlmostEqual(km.survival_at(9.99), 0.75)
+        self.assertAlmostEqual(km.survival_at(10.0), 0.375)
+        self.assertAlmostEqual(km.survival_at(99.0), 0.375)
+
+        ci5 = km.survival_ci_at(5.0)
+        se5 = 0.75 * math.sqrt(1.0 / (4.0 * 3.0))
+        z = 1.959963984540054
+        self.assertAlmostEqual(ci5.rate or 0.0, 0.75, places=10)
+        self.assertAlmostEqual(ci5.ci_low or 0.0, max(0.0, 0.75 - z * se5), places=8)
+        self.assertAlmostEqual(ci5.ci_high or 0.0, min(1.0, 0.75 + z * se5), places=8)
+        self.assertTrue(ci5.low_sample)
+
+        ci0 = km.survival_ci_at(0.0)
+        self.assertEqual(ci0.rate, 1.0)
+        self.assertEqual(ci0.ci_high, 1.0)
+        self.assertLess(ci0.ci_low or 1.0, 1.0)
+
+        exp_s = km.expected_survival_against_samples([2.0, 5.0, 10.0])
+        self.assertAlmostEqual(exp_s or 0.0, (1.0 + 0.75 + 0.375) / 3.0, places=10)
+
+        km_all_end = KaplanMeierCurve([(2.0, True), (4.0, True)])
+        ci_end = km_all_end.survival_ci_at(4.0)
+        self.assertEqual(ci_end.rate, 0.0)
+        self.assertEqual(ci_end.ci_low, 0.0)
+        self.assertGreater(ci_end.ci_high or 0.0, 0.0)
+
+        self.assertIsNone(KaplanMeierCurve([]).expected_survival_against_samples([1.0]))
+
+    def test_fit_lognormal_sec(self) -> None:
+        self.assertEqual(fit_lognormal_sec([]), (0.85, 0.35))
+        self.assertEqual(fit_lognormal_sec([-5.0, 0.0]), (0.85, 0.35))
+        mu1, sig1 = fit_lognormal_sec([2000.0])
+        self.assertAlmostEqual(mu1, math.log(2.0))
+        self.assertEqual(sig1, 0.35)
+        mu_zv, sig_zv = fit_lognormal_sec([1000.0, 1000.0, 1000.0])
+        self.assertAlmostEqual(mu_zv, 0.0)
+        self.assertEqual(sig_zv, 0.35)
+        _, sig_hi = fit_lognormal_sec([10.0, 1_000_000.0])
+        self.assertEqual(sig_hi, 1.50)
+        _, sig_lo = fit_lognormal_sec([1000.0, 1001.0])
+        self.assertEqual(sig_lo, 0.10)
+
+
+class TestSQLiteTelemetryExtraction(unittest.TestCase):
+    def _seed_dbs(self, tmpdir: Path) -> tuple[Path, Path, Path]:
+        arb_db = tmpdir / "arb_history.sqlite3"
+        pilot_db = tmpdir / "pilot_state.sqlite3"
+        seen_path = tmpdir / "surebets_seen.jsonl"
+        base_ts = 1_700_000_000.0
+        day = 86_400.0
+
+        con = sqlite3.connect(arb_db)
+        con.execute(
+            """CREATE TABLE episodes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                producer TEXT NOT NULL, origin TEXT NOT NULL, state TEXT NOT NULL,
+                end_kind TEXT, end_cause TEXT,
+                since REAL NOT NULL, last REAL NOT NULL, ended REAL,
+                seen_count INTEGER NOT NULL, first_profit REAL, profit REAL, best REAL,
+                sport TEXT, books TEXT,
+                identity_verified INTEGER, was_verified INTEGER, publication_verified INTEGER,
+                first_summary BLOB, latest_summary BLOB,
+                first_data BLOB, latest_data BLOB
+            )"""
+        )
+
+        def add_ep(
+            producer: str,
+            state: str,
+            end_kind: str | None,
+            since: float,
+            last: float,
+            ended: float | None,
+            fp: float,
+            sport: str,
+            books: str,
+            legs_first: list[dict],
+            legs_latest: list[dict] | None = None,
+            market: str = "pts_ah_-9.5~pts_ah_-10.5",
+            ev_start: float | None = None,
+            id_ver: int = 1,
+            was_ver: int = 1,
+            pub_ver: int = 1,
+            settlement: str = "verified",
+        ) -> None:
+            fs = {
+                "event": {"home": "SECRET_HOME", "away": "SECRET_AWAY", "start": ev_start},
+                "market": market,
+                "settlement": settlement,
+                "legs": legs_first,
+            }
+            ls = {
+                "event": {"home": "SECRET_HOME", "away": "SECRET_AWAY", "start": ev_start},
+                "market": market,
+                "settlement": settlement,
+                "legs": legs_latest if legs_latest is not None else legs_first,
+            }
+            con.execute(
+                "INSERT INTO episodes (producer, origin, state, end_kind, end_cause, since, last, ended, "
+                "seen_count, first_profit, profit, best, sport, books, identity_verified, was_verified, "
+                "publication_verified, first_summary, latest_summary, first_data, latest_data) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    producer, "live", state, end_kind, "cause", since, last, ended,
+                    2, fp, fp, fp, sport, books, id_ver, was_ver, pub_ver,
+                    _zblob(fs), _zblob(ls), b"secret_blob", b"secret_blob",
+                ),
+            )
+
+        # FortunaSK + NikeSK: overlap 4 days (FortunaSK [0, 6] via Tipos ep at day 0; NikeSK [2, 6])
+        add_ep(
+            "inspector", "ended", "ended",
+            base_ts + 2 * day, base_ts + 2 * day + 8.0, base_ts + 2 * day + 10.0, 2.5, "soccer",
+            "|FortunaSK|NikeSK|",
+            [
+                {"bookmaker": "FortunaSK", "outcome": "1", "price": 2.10, "stake": 40.0},
+                {"bookmaker": "NikeSK", "outcome": "2", "price": 2.00, "stake": 60.0},
+            ],
+            [
+                {"bookmaker": "FortunaSK", "outcome": "1", "price": 2.05, "stake": 40.0},
+                {"bookmaker": "NikeSK", "outcome": "2", "price": 2.00, "stake": 60.0},
+            ],
+            market="h2h",
+            ev_start=base_ts + 2 * day + 7200.0,
+        )
+        # Right-censored active FortunaSK + NikeSK
+        add_ep(
+            "inspector", "active", None,
+            base_ts + 2 * day + 100.0, base_ts + 2 * day + 120.0, None, 1.2, "soccer",
+            "|FortunaSK|NikeSK|",
+            [
+                {"bookmaker": "FortunaSK", "outcome": "1", "price": 2.05, "stake": 50.0},
+                {"bookmaker": "NikeSK", "outcome": "2", "price": 2.05, "stake": 50.0},
+            ],
+            market="pts_ah_-9.5~pts_ah_-10.5",
+            ev_start=base_ts + 2 * day + 3700.0,
+            id_ver=0,
+        )
+        # End of FortunaSK + NikeSK window at day 6: rejected episode (must NOT be in ended lifespan)
+        add_ep(
+            "inspector", "ended", "rejected",
+            base_ts + 6 * day, base_ts + 6 * day + 1.0, base_ts + 6 * day + 1.0, 4.0, "basketball",
+            "|FortunaSK|NikeSK|",
+            [
+                {"bookmaker": "FortunaSK", "outcome": "1", "price": 2.20, "stake": 50.0},
+                {"bookmaker": "NikeSK", "outcome": "2", "price": 2.00, "stake": 50.0},
+            ],
+            market="pts_ou_155.5",
+        )
+        # Expired episode under FortunaSK + Tipos (anchors FortunaSK window at day 0)
+        add_ep(
+            "inspector", "ended", "expired",
+            base_ts + 0.0, base_ts + 3.0, base_ts + 3.0, 0.8, "tennis",
+            "|FortunaSK|Tipos|",
+            [
+                {"bookmaker": "FortunaSK", "outcome": "1", "price": 2.02, "stake": 50.0},
+                {"bookmaker": "Tipos", "outcome": "2", "price": 2.02, "stake": 50.0},
+            ],
+            market="set1_winner",
+        )
+        # 3-leg row hidden under 2-book string -> must be excluded from strict_2leg_sk_episodes
+        add_ep(
+            "inspector", "ended", "ended",
+            base_ts + 3 * day, base_ts + 3 * day + 15.0, base_ts + 3 * day + 15.0, 3.0, "soccer",
+            "|FortunaSK|NikeSK|",
+            [
+                {"bookmaker": "FortunaSK", "outcome": "1", "price": 3.0, "stake": 33.0},
+                {"bookmaker": "FortunaSK", "outcome": "X", "price": 3.2, "stake": 33.0},
+                {"bookmaker": "NikeSK", "outcome": "2", "price": 3.1, "stake": 34.0},
+            ],
+            market="h2h",
+        )
+        # Stake episode -> MUST be strictly excluded
+        add_ep(
+            "inspector", "ended", "ended",
+            base_ts + 3 * day, base_ts + 3 * day + 30.0, base_ts + 3 * day + 30.0, 5.0, "soccer",
+            "|FortunaSK|Stake|",
+            [
+                {"bookmaker": "FortunaSK", "outcome": "1", "price": 2.1, "stake": 50.0},
+                {"bookmaker": "Stake", "outcome": "2", "price": 2.1, "stake": 50.0},
+            ],
+            market="h2h",
+        )
+        # Scanner episode -> tracked in scanner_crosscheck only, NOT inspector funnel
+        add_ep(
+            "scanner", "ended", "ended",
+            base_ts + 1 * day, base_ts + 1 * day + 12.0, base_ts + 1 * day + 14.0, 2.2, "soccer",
+            "|FortunaSK|NikeSK|",
+            [
+                {"bookmaker": "FortunaSK", "outcome": "1", "price": 2.08, "stake": 50.0},
+                {"bookmaker": "NikeSK", "outcome": "2", "price": 2.02, "stake": 50.0},
+            ],
+            market="h2h",
+        )
+        con.commit()
+        con.close()
+
+        pcon = sqlite3.connect(pilot_db)
+        # FAKE pilot_sessions with sensitive fields that must NEVER be queried!
+        pcon.execute(
+            """CREATE TABLE pilot_sessions (
+                bookmaker TEXT, balance_minor INTEGER, email TEXT, cookie TEXT,
+                proxy_url TEXT, token TEXT
+            )"""
+        )
+        pcon.execute(
+            "INSERT INTO pilot_sessions VALUES (?,?,?,?,?,?)",
+            (
+                "FortunaSK", 987654, "leak@example.org", "sessionid=DO_NOT_READ",
+                "socks5h://u:p@1.2.3.4:1080", "eyJhbGciOiJIUzI1NiJ9.eyJhIjoxfQ.sig1234567890",
+            ),
+        )
+        pcon.execute(
+            """CREATE TABLE pilot_attempts (
+                mode TEXT, status TEXT, started_at REAL, finished_at REAL,
+                bratislava_date TEXT, match_name TEXT, sport TEXT, market TEXT,
+                leg1_bookmaker TEXT, leg2_bookmaker TEXT, leg1_ticket_id TEXT,
+                reason TEXT, anomaly_code TEXT, audit_dir TEXT, meta_json TEXT
+            )"""
+        )
+        wf_warm_ready = {
+            "latency_waterfall": {
+                "browser_mode": "warm",
+                "parallel_prep_wall_ms": 2000,
+                "detected_to_ready_ms": 2200,
+                "oldest_odds_to_ready_ms": 5000,
+                "legs": {
+                    "FortunaSK": {
+                        "browser_mode": "warm",
+                        "outcome": "READY",
+                        "total_prep_ms": 1800,
+                        "browser_ready_ms": 50,
+                        "check_login_ms": 100,
+                        "open_match_done_ms": 900,
+                        "select_and_odds_ms": 500,
+                        "fill_stake_ms": 250,
+                    },
+                    "NikeSK": {
+                        "browser_mode": "warm",
+                        "outcome": "READY",
+                        "total_prep_ms": 2000,
+                        "browser_ready_ms": 60,
+                        "check_login_ms": 120,
+                        "open_match_done_ms": 1000,
+                        "select_and_odds_ms": 520,
+                        "fill_stake_ms": 300,
+                    },
+                },
+            }
+        }
+        wf_warm_shift = {
+            "latency_waterfall": {
+                "browser_mode": "warm",
+                "parallel_prep_wall_ms": 2400,
+                "detected_to_ready_ms": 2600,
+                "oldest_odds_to_ready_ms": 6400,
+                "legs": {
+                    "FortunaSK": {"browser_mode": "warm", "outcome": "READY", "total_prep_ms": 1900},
+                    "NikeSK": {"browser_mode": "warm", "outcome": "ODDS_SHIFTED", "total_prep_ms": 2300},
+                },
+            }
+        }
+        pcon.execute(
+            "INSERT INTO pilot_attempts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                "DRY_RUN", "DRY_RUN_COMPLETE", base_ts + 100, base_ts + 103, "2023-11-14",
+                "SECRET_MATCH", "soccer", "h2h", "FortunaSK", "NikeSK", "TICKET_99",
+                "", "", "/var/lib/surebet-phase-b/audit/SECRET_DIR", json.dumps(wf_warm_ready),
+            ),
+        )
+        pcon.execute(
+            "INSERT INTO pilot_attempts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                "DRY_RUN", "ABORTED", base_ts + 200, base_ts + 204, "2023-11-14",
+                "SECRET_MATCH2", "soccer", "pts_ah_-9.5", "FortunaSK", "NikeSK", "TICKET_88",
+                "insufficient_balance:0<600", "bal", "/var/lib/surebet-phase-b/audit/SECRET_DIR2",
+                json.dumps(wf_warm_shift),
+            ),
+        )
+        pcon.execute(
+            "INSERT INTO pilot_attempts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                "DRY_RUN", "ABORTED", base_ts + 300, base_ts + 302, "2023-11-14",
+                "SECRET_MATCH3", "soccer", "h2h", "FortunaSK", "Stake", "TICKET_77",
+                "live_odds_shift", "shift", None, "{}",
+            ),
+        )
+        pcon.execute(
+            "INSERT INTO pilot_attempts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                "DRY_RUN", "ABORTED", base_ts + 400, base_ts + 402, "2023-11-14",
+                "SECRET_MATCH4", "soccer", "h2h", "FortunaSK", "NikeSK", "TICKET_66",
+                "live_odds_shift", "shift", None, json.dumps(wf_warm_shift),
+            ),
+        )
+        pcon.execute(
+            """CREATE TABLE pilot_skips (
+                skipped_at REAL, opportunity_key TEXT, match_name TEXT,
+                sport TEXT, market TEXT, roi_pct REAL, mode TEXT,
+                reason_code TEXT, reason_label_sk TEXT, detail TEXT
+            )"""
+        )
+        pcon.execute(
+            "INSERT INTO pilot_skips VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (
+                base_ts + 500, "secret_key", "SECRET_MATCH", "soccer", "totals_2.5",
+                1.5, "DRY_RUN", "roi_below_min", "Nizke ROI", "secret@example.org",
+            ),
+        )
+        pcon.commit()
+        pcon.close()
+
+        seen_lines = [
+            json.dumps({
+                "key": "k1", "home": "SECRET_H", "away": "SECRET_A",
+                "dur": 14, "max": 2.1, "first": base_ts, "last": base_ts + 14,
+                "legs": [{"b": "FortunaSK", "o": "1", "p": 2.0}, {"b": "NikeSK", "o": "2", "p": 2.1}],
+            }),
+            json.dumps({
+                "key": "k2", "home": "SECRET_H2", "away": "SECRET_A2",
+                "dur": 9, "max": 3.5, "first": base_ts, "last": base_ts + 9,
+                "legs": [{"b": "FortunaSK", "o": "1", "p": 2.0}, {"b": "Stake", "o": "2", "p": 2.2}],
+            }),
+        ]
+        seen_path.write_text("\n".join(seen_lines) + "\n", encoding="utf-8")
+        return arb_db, pilot_db, seen_path
+
+    def test_extract_from_local_sqlite_and_roundtrip_and_remote_parity(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmpdir = Path(td)
+            arb_db, pilot_db, seen_path = self._seed_dbs(tmpdir)
+            snap = extract_from_local_sqlite(arb_db, pilot_db, seen_jsonl=seen_path)
+
+            # Funnel & exclusions
+            self.assertEqual(snap.filter_funnel["total_inspector_episodes"], 6)
+            self.assertEqual(snap.filter_funnel["two_book_sk_episodes"], 5)
+            self.assertEqual(snap.filter_funnel["strict_2leg_sk_episodes"], 4)
+            self.assertEqual(snap.filter_funnel["market_ended"], 1)
+            self.assertEqual(snap.filter_funnel["right_censored"], 1)
+            self.assertEqual(snap.filter_funnel["instant_rejected_or_stale"], 2)
+            self.assertEqual(snap.filter_funnel["identity_verified_2leg"], 3)
+
+            # Scanner and seen_jsonl crosschecks separate from inspector
+            self.assertEqual(snap.scanner_crosscheck["total_scanner_episodes"], 1)
+            self.assertEqual(snap.scanner_crosscheck["strict_2leg_sk_episodes"], 1)
+            self.assertAlmostEqual(snap.scanner_crosscheck["median_dur_ended_sec"], 14.0)
+            self.assertTrue(snap.seen_jsonl_crosscheck["present"])
+            self.assertEqual(snap.seen_jsonl_crosscheck["line_count"], 2)
+            self.assertEqual(snap.seen_jsonl_crosscheck["sk_2leg_count"], 1)
+
+            # All 6 books & all 15 pairs populated even with n == 0
+            self.assertEqual(set(snap.bookmaker_latencies.keys()), set(SK_BOOKMAKERS))
+            self.assertEqual(set(snap.pair_stats.keys()), set(SK_PAIRS_15))
+
+            # Exact overlap days: FortunaSK [0, 6d+1s], NikeSK [2d, 6d+1s] => 4d + 1s
+            fn_pair = snap.pair_stats[("FortunaSK", "NikeSK")]
+            self.assertAlmostEqual(fn_pair.overlap_days, 4.0 + 1.0 / 86_400.0, places=6)
+            self.assertEqual(fn_pair.n_all_2leg, 3)
+            self.assertEqual(fn_pair.n_market_ended, 1)
+            self.assertEqual(fn_pair.n_right_censored, 1)
+            self.assertEqual(fn_pair.n_instant_rejected_or_stale, 1)
+            self.assertAlmostEqual(fn_pair.freq_per_day_market, 1.0 / fn_pair.overlap_days, places=6)
+            self.assertAlmostEqual(fn_pair.lifespan_ended_sec.p50 or 0.0, 10.0, places=6)
+            self.assertAlmostEqual(fn_pair.lifespan_lower_bound_sec.p50 or 0.0, 14.0, places=6)
+            self.assertAlmostEqual(fn_pair.avg_leg1_stake_share, (0.4 + 0.5 + 0.5) / 3.0, places=6)
+            # lockup_hours: (2.0 + 2.0 + 0.5)=4.5 and (1.0 + 2.0 + 0.5)=3.5
+            self.assertAlmostEqual(fn_pair.lockup_hours.mean or 0.0, 4.0, places=6)
+            self.assertEqual(fn_pair.roi_above_thresholds["1.0"], 2)
+            self.assertEqual(fn_pair.roi_above_thresholds["2.0"], 1)
+            self.assertEqual(fn_pair.roi_above_thresholds["3.0"], 0)
+
+            # Bookmaker odds-down rate: FortunaSK went 2.10 -> 2.05 (1 down / 4 strict 2-leg episodes)
+            fort_lat = snap.bookmaker_latencies["FortunaSK"]
+            self.assertEqual(fort_lat.arb_history_odds_down_rate.k, 1)
+            self.assertEqual(fort_lat.arb_history_odds_down_rate.n, 4)
+            self.assertEqual(fort_lat.stage_medians_ms["open_match_done_ms"], 900.0)
+            self.assertEqual(snap.bookmaker_latencies["NikeSK"].odds_shifted_rate.k, 2)
+            self.assertEqual(snap.bookmaker_latencies["NikeSK"].odds_shifted_rate.n, 3)
+
+            # Zero-episode pair has safe zero overlap & freq
+            empty_pair = snap.pair_stats[("MonacoBetSK", "Synottip")]
+            self.assertEqual(empty_pair.n_all_2leg, 0)
+            self.assertEqual(empty_pair.freq_per_day_market, 0.0)
+            self.assertIsNone(empty_pair.cond_survive_leg2_gap)
+
+            # Global waterfall quote age at detect: [3000, 4000, 4000] => p50=4000
+            self.assertAlmostEqual(snap.global_waterfall_ms["quote_age_at_detect_ms"].p50 or 0.0, 4000.0)
+
+            # Failure breakdown excludes Stake & sanitizes balance numbers
+            self.assertEqual(snap.failure_breakdown["excluded_non_sk_attempts"], 1)
+            self.assertEqual(snap.failure_breakdown["summary"]["total"], 3)
+            self.assertEqual(snap.failure_breakdown["summary"]["completed"], 1)
+            self.assertEqual(snap.failure_breakdown["by_code"]["insufficient_balance"], 1)
+            self.assertEqual(snap.failure_breakdown["by_code"]["odds_dropped"], 1)
+
+            # Zero PII anywhere in JSON (no secret DB rows, emails, cookies, balances, match names)
+            serialized = json.dumps(snap.to_dict(), ensure_ascii=False)
+            self.assertEqual(assert_zero_pii_text(serialized), [])
+            for forbidden in (
+                "987654", "DO_NOT_READ", "leak@example.org", "SECRET_HOME",
+                "SECRET_MATCH", "TICKET_99", "SECRET_DIR", "0<600", "secret@example.org",
+            ):
+                self.assertNotIn(forbidden, serialized)
+
+            # Round-trip persistence
+            out_path = tmpdir / "snapshot.json"
+            save_snapshot_json(snap, out_path)
+            loaded = load_snapshot_json(out_path)
+            self.assertEqual(loaded.filter_funnel, snap.filter_funnel)
+            self.assertEqual(loaded.pair_stats[("FortunaSK", "NikeSK")], fn_pair)
+
+            # Verify remote script parity against extract_from_local_sqlite
+            cfg = _remote_config(
+                arb_history_db=str(arb_db),
+                pilot_state_db=str(pilot_db),
+                seen_jsonl=str(seen_path),
+                submit_latency_sec=1.2,
+                recheck_submit_sec=1.5,
+                cancel_latency_sec=1.0,
+                source_mode="local_sqlite_ro",
+            )
+            proc = subprocess.run(
+                [sys.executable, "-", json.dumps(cfg)],
+                input=_REMOTE_EXTRACT_SCRIPT,
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            self.assertEqual(assert_zero_pii_text(proc.stdout), [])
+            remote_snap_dict = json.loads(proc.stdout)
+            local_snap_dict = snap.to_dict()
+            remote_snap_dict["extracted_at_utc"] = local_snap_dict["extracted_at_utc"]
+            self.assertEqual(remote_snap_dict, local_snap_dict)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -28,6 +28,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+import inspect
 import logging
 import math
 import re
@@ -1723,20 +1724,76 @@ def plan_live_legs(legs, *, now_ts: float) -> tuple[PilotLegInput, PilotLegInput
     raise ValueError("leg1_storno_unavailable")
 
 
+def _resolve_leg1_storno_deadline(
+    bookmaker: str,
+    accepted_at: float,
+    *,
+    event_start_at: float | None = None,
+    ticket_deadline_at: float | None = None,
+    storno_activated: bool | None = None,
+) -> float | None:
+    """Compute effective Leg 1 storno deadline without TypeError on conditional (`None`) windows."""
+    canon = canonical_bookmaker(bookmaker)
+    cap = LIVE_CAPABILITIES.get(canon)
+    if cap is None or not cap.online_cancel_supported:
+        return None
+    if cap.cancel_window_sec is not None:
+        fixed_deadline = float(accepted_at) + float(cap.cancel_window_sec)
+        deadline = min(t for t in (ticket_deadline_at, fixed_deadline) if t is not None)
+        if (
+            event_start_at is not None
+            and not isinstance(event_start_at, bool)
+            and math.isfinite(float(event_start_at))
+            and float(event_start_at) < deadline
+        ):
+            return float(event_start_at)
+        return float(deadline)
+    # Conditional cancel books (TipsportSK / MonacoBetSK: cancel_window_sec is None)
+    if ticket_deadline_at is not None:
+        deadline = float(ticket_deadline_at)
+        if (
+            event_start_at is not None
+            and not isinstance(event_start_at, bool)
+            and math.isfinite(float(event_start_at))
+            and float(event_start_at) < deadline
+        ):
+            return float(event_start_at)
+        return deadline
+    if storno_activated is True:
+        sw = evaluate_storno_window(
+            canon,
+            float(accepted_at),
+            float(accepted_at),
+            event_start_at=event_start_at,
+            storno_activated=True,
+        )
+        return sw.deadline_at if sw.eligible else None
+    return None
+
+
 def _remaining_storno_sec(
+    bookmaker: str,
     accepted_at: float | None,
     now_ts: float,
     *,
     event_start_at: float | None = None,
     ticket_deadline_at: float | None = None,
+    storno_activated: bool | None = None,
 ) -> float | None:
     if accepted_at is None:
         return None
+    canon = canonical_bookmaker(bookmaker)
+    cap = LIVE_CAPABILITIES.get(canon)
+    if cap is None or not cap.online_cancel_supported:
+        return 0.0
+    if cap.cancel_conditional and ticket_deadline_at is None and storno_activated is not True:
+        return 0.0
     sw = evaluate_storno_window(
-        PILOT_LEG1_BOOKMAKER,
+        canon,
         accepted_at,
         now_ts,
         event_start_at=event_start_at,
+        storno_activated=storno_activated,
         ticket_deadline_at=ticket_deadline_at,
     )
     return sw.remaining_sec if sw.eligible else 0.0
@@ -3020,6 +3077,8 @@ class PilotEngine:
                 peak_mem_mib=peak_mem_mib_wf,
             )
 
+        local_preps: dict[str, PilotPrepareResult | None] = {book1: None, book2: None}
+
         def _clear_both_betslips_and_park(
             *, park: bool = True, only: Collection[str] | None = None
         ) -> tuple[bool, bool | None, str | None]:
@@ -3062,16 +3121,74 @@ class PilotEngine:
             attempted = 0
             verified = True
             for ad in (first, second):
-                if getattr(ad, "bookmaker", None) not in targets:
+                bk = getattr(ad, "bookmaker", None)
+                if bk not in targets:
                     continue
+                prep = local_preps.get(bk)
+                inner = getattr(ad, "_inner", None)
+                raw_prep: Any = None
+                cache = getattr(ad, "_prepared_cache", None)
+                if prep is not None and prep.prepare_token and isinstance(cache, Mapping):
+                    raw_prep = cache.get(str(prep.prepare_token))
+
+                ad_clear_prep = getattr(ad, "clear_prepared_leg", None)
+                inner_clear_prep = getattr(inner, "clear_prepared_leg", None) if inner is not None else None
                 clr_fn = getattr(ad, "clear_betslip", None)
-                if callable(clr_fn):
+
+                if callable(ad_clear_prep):
                     attempted += 1
                     try:
-                        if not clr_fn(audit=audit):
+                        if not ad_clear_prep(raw_prep if raw_prep is not None else prep, audit=audit):
                             verified = False
                     except Exception:
                         verified = False
+                elif callable(inner_clear_prep):
+                    attempted += 1
+                    try:
+                        if not inner_clear_prep(raw_prep, audit=audit):
+                            verified = False
+                    except Exception:
+                        verified = False
+                elif callable(clr_fn):
+                    attempted += 1
+                    try:
+                        sig = inspect.signature(clr_fn)
+                        accepts_prepared = (
+                            "prepared" in sig.parameters
+                            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+                        )
+                    except (TypeError, ValueError):
+                        accepts_prepared = False
+                    prep_owned = (
+                        prep is not None
+                        and prep.status in (PrepareStatus.READY, PrepareStatus.ODDS_SHIFTED, PrepareStatus.CAPPED)
+                    )
+                    if accepts_prepared:
+                        proof = raw_prep if raw_prep is not None else (prep if prep_owned else None)
+                        try:
+                            if not clr_fn(prepared=proof, audit=audit):
+                                verified = False
+                        except Exception:
+                            verified = False
+                    elif prep_owned:
+                        try:
+                            if not clr_fn(audit=audit):
+                                verified = False
+                        except Exception:
+                            verified = False
+                    else:
+                        verified = False
+                        try:
+                            audit.record_step(
+                                bookmaker=str(bk),
+                                state="CLEANUP",
+                                action="clear_betslip",
+                                outcome="clear_incomplete",
+                                error="unverified_ownership",
+                                meta={"quarantine_slot": True},
+                            )
+                        except Exception:
+                            pass
             if attempted == 0:
                 return (False, None, "unsupported")
             # Every targeted leg was prepared, so verified evidence requires all their clears.
@@ -3333,6 +3450,10 @@ class PilotEngine:
                 ),
             )
             raw_sett_completed = opportunity.settlement_completed or opportunity.settlement or "unverified"
+            # ExecutionStateMachine.plan applies anchor_euros to select_leg_order((q1, q2))[0],
+            # which can reverse (q1, q2) on dry-only/unverified or equal-rank pairs.
+            sm_leg1_is_q2 = select_leg_order((q1, q2))[0].original_index == 1
+            plan_anchor_cents = gate.leg2_stake_cents if sm_leg1_is_q2 else gate.leg1_stake_cents
             sm = ExecutionStateMachine.plan(
                 self.journal,
                 next_cmd("plan"),
@@ -3340,7 +3461,7 @@ class PilotEngine:
                 legs=(q1, q2),
                 policy=exec_policy,
                 now_ts=clock_now,
-                anchor_euros=gate.leg1_stake_cents // 100,
+                anchor_euros=plan_anchor_cents // 100,
                 event=ev_meta,
                 detected_at=opportunity.detected_at,
                 settlement_completed=raw_sett_completed,
@@ -3573,6 +3694,8 @@ class PilotEngine:
                     fut2 = prep_pool.submit(_run_local_prep, second, req_prep2)
                     p1_res, p1_exc, p1_st, p1_ms, p1_fin = fut1.result()
                     p2_res, p2_exc, p2_st, p2_ms, p2_fin = fut2.result()
+                local_preps[book1] = p1_res
+                local_preps[book2] = p2_res
                 parallel_prep_wall_ms_wf = round(max(0.0, (time.monotonic() - prep_wall_t0) * 1000.0), 2)
 
                 if p1_res is not None:
@@ -4109,7 +4232,12 @@ class PilotEngine:
             decision_ts = clock_now = max(clock_now, self._now())
             if (prep1.storno_available is not True or prep1.status == PrepareStatus.CAPPED
                     or prep2.status == PrepareStatus.CAPPED or not _remaining_storno_sec(
-                        decision_ts, decision_ts, event_start_at=ev_start_l1, ticket_deadline_at=leg1_ticket_deadline_at
+                        book1,
+                        decision_ts,
+                        decision_ts,
+                        event_start_at=ev_start_l1,
+                        ticket_deadline_at=leg1_ticket_deadline_at,
+                        storno_activated=prep1.storno_available,
                     )):
                 pre_abort_reasons.append("leg1_unprotected_or_limit_reduced")
             if bratislava_local_dt(decision_ts).date() != bratislava_local_dt(now).date():
@@ -4400,8 +4528,13 @@ class PilotEngine:
             leg1_acc_odds = sub1.accepted_odds
             # Guard against slight bookmaker clock skew behind local submitted_at
             leg1_acc_at = max(float(sub1.accepted_at), float(leg1_submitted_at))
-            fixed_deadline = float(sub1.accepted_at) + LIVE_CAPABILITIES[book1].cancel_window_sec
-            leg1_ticket_deadline_at = min(t for t in (leg1_ticket_deadline_at, fixed_deadline) if t is not None)
+            leg1_ticket_deadline_at = _resolve_leg1_storno_deadline(
+                book1,
+                float(sub1.accepted_at),
+                event_start_at=ev_start_l1,
+                ticket_deadline_at=leg1_ticket_deadline_at,
+                storno_activated=leg1_storno_activated,
+            )
             clock_now = max(clock_now, leg1_acc_at)
 
             # Stop before recording an anomalous fill; still preserve actual spend.
@@ -4433,10 +4566,12 @@ class PilotEngine:
                 leg1_bt_op_id = _bt_field(bt1_over, "op_id")
                 leg1_bt_ticket_id = _bt_field(bt1_over, "ticket_id")
                 rem_s_over = _remaining_storno_sec(
+                    book1,
                     leg1_acc_at,
                     clock_now,
                     event_start_at=ev_start_l1,
                     ticket_deadline_at=leg1_ticket_deadline_at,
+                    storno_activated=leg1_storno_activated,
                 )
                 if leg1_bt_op_id and leg1_bt_ticket_id:
                     self._safe_ledger(
@@ -4583,8 +4718,14 @@ class PilotEngine:
                 raise RuntimeError("leg1_ledger_not_confirmed")
             if (partial_leg1 or leg1_acc_odds < eff_l1_odds or leg1_storno_activated is not True
                     or sub1.anomaly_code in CRITICAL_HALT_ANOMALIES
-                    or not _remaining_storno_sec(leg1_acc_at, clock_now, event_start_at=ev_start_l1,
-                                                 ticket_deadline_at=leg1_ticket_deadline_at)):
+                    or not _remaining_storno_sec(
+                        book1,
+                        leg1_acc_at,
+                        clock_now,
+                        event_start_at=ev_start_l1,
+                        ticket_deadline_at=leg1_ticket_deadline_at,
+                        storno_activated=leg1_storno_activated,
+                    )):
                 if sub1.anomaly_code in CRITICAL_HALT_ANOMALIES:
                     deferred_halt_anomaly = sub1.anomaly_code
                     deferred_halt_reason = "leg1_submit_anomaly"
@@ -4940,8 +5081,12 @@ class PilotEngine:
                                 cfg_final = self.store.get_config()
                                 if (
                                     risk_block or not _remaining_storno_sec(
-                                        leg1_acc_at, clock_now, event_start_at=ev_start_l1,
+                                        book1,
+                                        leg1_acc_at,
+                                        clock_now,
+                                        event_start_at=ev_start_l1,
                                         ticket_deadline_at=leg1_ticket_deadline_at,
+                                        storno_activated=leg1_storno_activated,
                                     )
                                     or _policy_blocks(cfg_final)
                                     or ks_final
@@ -5156,10 +5301,12 @@ class PilotEngine:
                                             final_reason = str(sm.runtime.get("terminal_reason") or "leg2_partial_or_negative_worst_net")
                                             _stop_before_io()
                                             rem_s = _remaining_storno_sec(
+                                                book1,
                                                 leg1_acc_at,
                                                 clock_now,
                                                 event_start_at=ev_start_l1,
                                                 ticket_deadline_at=leg1_ticket_deadline_at,
+                                                storno_activated=leg1_storno_activated,
                                             )
                                             bt_unhedged2: Any = None
                                             if leg1_bt_op_id:
@@ -5259,10 +5406,12 @@ class PilotEngine:
                                         sm.mark_leg2_uncertain(next_cmd("uncertain_leg2"), clock_now, reason=final_reason)
                                         sm.reconcile_leg2(next_cmd("escalate_leg2_unc"), clock_now, outcome="manual", reason=final_reason)
                                         rem_s = _remaining_storno_sec(
+                                            book1,
                                             leg1_acc_at,
                                             clock_now,
                                             event_start_at=ev_start_l1,
                                             ticket_deadline_at=leg1_ticket_deadline_at,
+                                            storno_activated=leg1_storno_activated,
                                         )
                                         bt_unc2 = self._safe_ledger(
                                             "record_submit_uncertain",
@@ -5365,8 +5514,14 @@ class PilotEngine:
                     audit_attempt_id=attempt_id,
                 )
                 clock_now = max(clock_now, self._now())
-                if not _remaining_storno_sec(leg1_acc_at, clock_now, event_start_at=ev_start_l1,
-                                             ticket_deadline_at=leg1_ticket_deadline_at):
+                if not _remaining_storno_sec(
+                    book1,
+                    leg1_acc_at,
+                    clock_now,
+                    event_start_at=ev_start_l1,
+                    ticket_deadline_at=leg1_ticket_deadline_at,
+                    storno_activated=leg1_storno_activated,
+                ):
                     leg1_storno_activated = False
                 out_st = sm.begin_storno(
                     next_cmd("begin_storno"),
@@ -5385,10 +5540,12 @@ class PilotEngine:
                     storno_status_label = "FAILED"
                     _stop_before_io()
                     rem_s = _remaining_storno_sec(
+                        book1,
                         leg1_acc_at,
                         clock_now,
                         event_start_at=ev_start_l1,
                         ticket_deadline_at=leg1_ticket_deadline_at,
+                        storno_activated=leg1_storno_activated,
                     )
                     if leg1_bt_op_id and leg1_bt_ticket_id:
                         self._safe_ledger(
@@ -5553,10 +5710,12 @@ class PilotEngine:
                     final_reason = st_reason
                     _stop_before_io()
                     rem_s = _remaining_storno_sec(
+                        book1,
                         leg1_acc_at,
                         clock_now,
                         event_start_at=ev_start_l1,
                         ticket_deadline_at=leg1_ticket_deadline_at,
+                        storno_activated=leg1_storno_activated,
                     )
                     if leg1_bt_op_id and leg1_bt_ticket_id:
                         self._safe_ledger(
@@ -5845,10 +6004,12 @@ class PilotEngine:
                     pass
 
             rem_s = _remaining_storno_sec(
+                book1,
                 leg1_acc_at,
                 clock_now,
                 event_start_at=leg1_in.event_start_at if leg1_in.event_start_at is not None else opportunity.event_start_at,
                 ticket_deadline_at=leg1_ticket_deadline_at,
+                storno_activated=leg1_storno_activated,
             )
             bt_unc_leg2: Any = None
             if was_leg1_submitting and not is_dry_run and leg1_bt_op_id is None:

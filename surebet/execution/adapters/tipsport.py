@@ -209,6 +209,15 @@ _TIPSPORT_PAYOUT_TEXT_RE = re.compile(
 )
 
 
+# The collector names a BTTS market by its table (mapping._DETAIL_BTTS); the slip appends the box
+# threshold: 'Každý tím dá v zápase 1 a viac gólov: Nie' (12 attempts, 2026-12-23 14:18-15:29).
+# Mapping classifies only the '1 a viac gólov' box, so no other threshold, and the bare table label
+# (threshold not shown), may verify. Half-time tables keep the exact label until their slip is evidenced.
+_SLIP_BOX_LABELS = {('Každý tím dá v zápase', 'Áno'): 'Každý tím dá v zápase 1 a viac gólov: Áno',
+                    ('Každý tím dá v zápase', 'Nie'): 'Každý tím dá v zápase 1 a viac gólov: Nie'}
+_BOXED_TABLES = frozenset(table for table, _ in _SLIP_BOX_LABELS)
+
+
 def _collapse_ws(text: str) -> str:
     return " ".join((text or "").split())
 
@@ -662,7 +671,8 @@ class TipsportDryRunAdapter(BaseBrowserExecutionAdapter):
             info = super()._read_betslip_leg_info(leg_el)
             row = _OPP_ROW.fullmatch(leg_el.get_attribute('data-atid') or '')
             info['slip_key'] = [row[1], row[2], row[4]] if row else None
-        labels = {_collapse_ws(label)}
+        boxed = _SLIP_BOX_LABELS.get((market, selection))
+        labels = {boxed} if boxed else set() if market in _BOXED_TABLES else {_collapse_ws(label)}
         if market == 'Výsledok':
             labels.add(_collapse_ws(f'Výsledok zápasu: {selection}'))
         live_ok = (

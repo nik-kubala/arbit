@@ -48,9 +48,9 @@ EXPECTED_ROOTS = (
 EXPECTED_MIN_PUBLIC_THEOREMS = {
     "ArbPartition": 44,
     "WholeEuroAlloc": 23,
-    "LedgerInvariants": 53,
+    "LedgerInvariants": 69,
     "SubsetIdentity": 44,
-    "ExecutionStateMachine": 65,
+    "ExecutionStateMachine": 92,
     "ArbPartitionR19": 66,
 }
 EXPECTED_VERIFIER_SCRIPTS = (
@@ -490,6 +490,12 @@ def audit_formal(
                     ast.parse(sp.read_text(encoding="utf-8"), filename=str(sp))
                 except SyntaxError as exc:
                     errors.append(f"syntax error in {sp}: {exc}")
+        r35_sp = verify_dir / "verify_pilot_r35.py"
+        if r35_sp.is_file():
+            try:
+                ast.parse(r35_sp.read_text(encoding="utf-8"), filename=str(r35_sp))
+            except SyntaxError as exc:
+                errors.append(f"syntax error in {r35_sp}: {exc}")
 
     # 6. Optional live `lake build` verification
     lake_available = shutil.which("lake") is not None
