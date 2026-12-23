@@ -277,7 +277,7 @@ def lean_clear_betslip_step(
 ) -> tuple[tuple[tuple[str, str], ...], bool, str]:
     """Lean-faithful mirror of Section 10 `clearBetslipStep`.
 
-    Lean's current `durableDryMark` polarity is `!fromOtherAttempt`; production
+    Lean's `durableDryMark` requires `fromOtherAttempt`; production
     broker semantics are modeled separately and compared explicitly below.
     Returns `(remaining_legs, cleared_ok, lifecycle)`.
     """
@@ -293,7 +293,7 @@ def lean_clear_betslip_step(
             proof_kind == "durableDryMark"
             and mode == "DRY_RUN"
             and proof_key == owner_key
-            and from_other_attempt is False
+            and from_other_attempt is True
         ):
             return ((), True, "active")
     return (legs, False, "retiredQuarantined")
@@ -524,8 +524,7 @@ def run_spec_only_r35_suites(stats: Any) -> dict[str, Any]:
                 from_other_attempt=from_other_attempt,
             )[1]
             broker_ok = broker_durable_dry_mark_authorizes(mode, from_other_attempt)
-            exp_lean = mode == "DRY_RUN" and from_other_attempt is False
-            exp_broker = mode == "DRY_RUN" and from_other_attempt is True
+            exp_lean = exp_broker = mode == "DRY_RUN" and from_other_attempt is True
             sa.check(
                 (dm_ok, broker_ok) == (exp_lean, exp_broker), suite4,
                 f"{mode}:dry_mark:other={from_other_attempt}:predicates",

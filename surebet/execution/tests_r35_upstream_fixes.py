@@ -283,8 +283,8 @@ class TestUpstreamP15DirectClear(unittest.TestCase):
                 self.assertTrue(prep.ready and prep._leg_mark is not None)
                 partial = replace(prep, status=AdapterPrepareStatus.SELECTION_SUSPENDED, ready=False,
                                   betslip_verified=False, selection_open=False, _leg_identity=None)
-                ad._last_owned_prepared = partial
                 self.assertFalse(ad.clear_betslip(prepared=partial, dry_run=False))
+                ad._last_owned_prepared = partial
                 self.assertFalse(ad.clear_betslip(dry_run=False))
                 self.assertFalse(ad.clear_prepared_leg(partial, dry_run=False))
                 # Broker acquires an unarmed slot before it builds a submit guard.

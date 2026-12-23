@@ -2589,6 +2589,22 @@ def legCancelProtectionValid (c : SkLegCandidate) (nowTs : Nat) : Bool :=
     | none => false
     | some eff => decide (nowTs < eff)
 
+/-- Cancel protection evaluated at a later submission time, with the storno window
+    anchored at Leg 1 acceptance rather than recomputed from `nowTs`
+    (`storno.py:460-466`, `pilot_engine.py:5083-5089`). -/
+def legCancelProtectionValidFrom (c : SkLegCandidate) (acceptedAt nowTs : Nat) : Bool :=
+  let cap := skLiveCapability c.bookmaker
+  if !cap.onlineCancelSupported || c.isLive || !c.stornoVerified || !c.stornoActivated then
+    false
+  else if nowTs < acceptedAt then
+    false
+  else if !(nowTs < c.eventStartTs) then
+    false
+  else
+    match effectiveCancelDeadline c acceptedAt with
+    | none => false
+    | some eff => decide (nowTs < eff)
+
 /-- Protected-first predicate for SK leg candidates. -/
 def skLegVerifiedOnline (c : SkLegCandidate) : Bool :=
   (skLiveCapability c.bookmaker).onlineCancelSupported &&
@@ -2660,6 +2676,7 @@ structure LiveTwoLegState where
   nowTs : Nat
   stornoAvailable : Bool
   leg1SubmitBook : Option SkBookmaker
+  leg1AcceptedAtTs : Option Nat
   deriving Repr, DecidableEq
 
 /-- Initial state before planning a LIVE two-leg pair. -/
@@ -2669,7 +2686,8 @@ def LiveTwoLegState.init (nowTs : Nat) : LiveTwoLegState :=
     leg2 := none
     nowTs := nowTs
     stornoAvailable := false
-    leg1SubmitBook := none }
+    leg1SubmitBook := none
+    leg1AcceptedAtTs := none }
 
 /-- Operations in the reachable LIVE two-leg trace model. -/
 inductive LiveTwoLegOp where
@@ -2683,8 +2701,16 @@ inductive LiveTwoLegOp where
   | abortOrHalt
   deriving Repr, DecidableEq
 
+/-- Leg 1 protection for the Leg 2 barrier. A missing acceptance anchor is
+    fail-closed; otherwise the window starts at acceptance, not at the Leg 2 clock. -/
+def leg1ProtectedForLeg2 (s : LiveTwoLegState) : Bool :=
+  match s.leg1, s.leg1AcceptedAtTs with
+  | some l1, some acceptedAt =>
+      s.stornoAvailable && legCancelProtectionValidFrom l1 acceptedAt s.nowTs
+  | _, _ => false
+
 /-- Single-step transition mirroring `plan_live_legs` + `prepareComplete` +
-    pre-submit protection re-check (`pilot_engine.py:4110-4118`). -/
+    the Leg 1/Leg 2 pre-submit protection re-checks (`pilot_engine.py:3747, 5083`). -/
 def liveTwoLegStep (s : LiveTwoLegState) (op : LiveTwoLegOp) : LiveTwoLegState :=
   match op with
   | .planPair a b =>
@@ -2697,15 +2723,21 @@ def liveTwoLegStep (s : LiveTwoLegState) (op : LiveTwoLegOp) : LiveTwoLegState :
                 leg1 := some l1
                 leg2 := some l2
                 stornoAvailable := false
-                leg1SubmitBook := none }
+                leg1SubmitBook := none
+                leg1AcceptedAtTs := none }
           | none => s
       | _ => s
   | .prepareComplete stornoAvail td =>
       match s.phase, s.leg1 with
       | .planned, some l1 =>
+          let deadline :=
+            match l1.ticketDeadlineTs, td with
+            | some current, some updated => some (min current updated)
+            | some current, none => some current
+            | none, updated => updated
           { s with
             phase := .prepared
-            leg1 := some { l1 with ticketDeadlineTs := td }
+            leg1 := some { l1 with ticketDeadlineTs := deadline }
             stornoAvailable := stornoAvail }
       | _, _ => s
   | .advanceClock newTs =>
@@ -2722,12 +2754,12 @@ def liveTwoLegStep (s : LiveTwoLegState) (op : LiveTwoLegOp) : LiveTwoLegState :
       | _, _ => s
   | .confirmLeg1 =>
       match s.phase with
-      | .leg1Submitting => { s with phase := .leg1Confirmed }
+      | .leg1Submitting => { s with phase := .leg1Confirmed, leg1AcceptedAtTs := some s.nowTs }
       | _ => s
   | .beginLiveLeg2 =>
       match s.phase, s.leg2 with
       | .leg1Confirmed, some l2 =>
-          if (skLiveCapability l2.bookmaker).liveAdapterUnlocked then
+          if (skLiveCapability l2.bookmaker).liveAdapterUnlocked && leg1ProtectedForLeg2 s then
             { s with phase := .leg2Submitting }
           else
             { s with phase := .abortedOrHalted }
@@ -3432,8 +3464,9 @@ def isForeignOrAmbiguous : SlipLegOwner → Bool
   | .owned _ => false
 
 /-- Ownership proof supplied to `clearBetslipStep` (`adapters/base.py:4904-4929`).
-    `durableDryMark` models `_LegMark` from interrupted DRY-RUN cleanup and is
-    strictly forbidden in `live` mode. -/
+    `preparedLeg` is the current attempt's identity proof. `durableDryMark` models
+    `_LegMark` left by an earlier DRY-RUN attempt (`phaseb-exec-broker:3160-3169,
+    3679-3688`) and is strictly forbidden in `live` mode. -/
 inductive ClearProof where
   | noProof
   | preparedLeg (key : Nat) (labelsOk : Bool) (identityValid : Bool) (statusSafe : Bool)
@@ -3457,14 +3490,15 @@ structure BetslipSlot where
   deriving Repr, DecidableEq
 
 /-- Proof-authorization check mirroring `clear_prepared_leg` and `clear_owned_leg`
-    (`adapters/base.py:4904-4968`). `durableDryMark` is accepted ONLY in `dryRun`. -/
+    (`adapters/base.py:4904-4968`). `preparedLeg` proves the current attempt's identity;
+    `durableDryMark` is accepted ONLY in `dryRun` for a different attempt's durable mark. -/
 def proofAuthorizesKey (mode : BetslipClearMode) (proof : ClearProof) (k : Nat) : Bool :=
   match proof with
   | .noProof => false
   | .preparedLeg pk labelsOk identityValid statusSafe =>
       decide (pk = k) && labelsOk && identityValid && statusSafe
   | .durableDryMark pk labelsOk fromOtherAttempt =>
-      (mode == .dryRun) && decide (pk = k) && labelsOk && !fromOtherAttempt
+      (mode == .dryRun) && decide (pk = k) && labelsOk && fromOtherAttempt
 
 /-- Exact single-step ownership-verified betslip clear (`adapters/base.py:4939-4972`,
     `phaseb-exec-broker:2269-2299`). -/
@@ -3585,12 +3619,13 @@ private theorem clearBetslipStep_filter_eq
       | ambiguous => rfl
 
 /-- Positive witness: a single owned leg with valid proof is cleanly removed in both
-    `live` (via `preparedLeg`) and `dryRun` (via `preparedLeg` and `durableDryMark`). -/
+    `live` (via `preparedLeg`) and `dryRun` (via `preparedLeg` and another attempt's
+    `durableDryMark`). -/
 theorem clear_owned_single_leg_witness_dry_and_live :
     let slot : BetslipSlot := ⟨.active, [.owned 42], false, true, true, true⟩
     let rLive := clearBetslipStep .live slot (.preparedLeg 42 true true true)
     let rDryPrep := clearBetslipStep .dryRun slot (.preparedLeg 42 true true true)
-    let rDryMark := clearBetslipStep .dryRun slot (.durableDryMark 42 true false)
+    let rDryMark := clearBetslipStep .dryRun slot (.durableDryMark 42 true true)
     rLive.2 = true ∧ rLive.1.legs = [] ∧ rLive.1.betslipClean = true ∧
     rDryPrep.2 = true ∧ rDryPrep.1.legs = [] ∧ rDryPrep.1.betslipClean = true ∧
     rDryMark.2 = true ∧ rDryMark.1.legs = [] ∧ rDryMark.1.betslipClean = true := by
@@ -3773,6 +3808,82 @@ theorem clear_trace_preserves_all_foreign_and_ambiguous_legs
     have hrest := ih (applyClearTraceOp slot op)
     exact ⟨fun x hno hm => hrest.1 x hno (hstep_mem x hno hm), Nat.le_trans hstep_len hrest.2⟩
 
+/-- `prepareComplete` keeps the earliest known ticket deadline, including when the
+    preparation result has no deadline (`pilot_engine.py:3746-3748`). -/
+theorem prepareComplete_preserves_earliest_deadline :
+    let fLeg : SkLegCandidate := ⟨.fortunaSK, false, true, true, 2000, some 1500⟩
+    let nLeg : SkLegCandidate := ⟨.nikeSK, false, true, true, 2000, none⟩
+    let sNone := runLiveTwoLegOps (LiveTwoLegState.init 1000)
+      [.planPair fLeg nLeg, .prepareComplete true none]
+    let sLater := runLiveTwoLegOps (LiveTwoLegState.init 1000)
+      [.planPair fLeg nLeg, .prepareComplete true (some 1700)]
+    let sEarlier := runLiveTwoLegOps (LiveTwoLegState.init 1000)
+      [.planPair fLeg nLeg, .prepareComplete true (some 1400)]
+    (sNone.leg1.bind (fun l => l.ticketDeadlineTs)) = some 1500 ∧
+    (sLater.leg1.bind (fun l => l.ticketDeadlineTs)) = some 1500 ∧
+    (sEarlier.leg1.bind (fun l => l.ticketDeadlineTs)) = some 1400 := by
+  decide
+
+/-- Leg 2 submission re-checks Leg 1's protection at the current clock against
+    the deadline anchored at Leg 1 acceptance (`pilot_engine.py:5083-5089`). -/
+theorem beginLiveLeg2_rechecks_leg1_protection :
+    let l1 : SkLegCandidate := ⟨.fortunaSK, false, true, true, 2000, some 1500⟩
+    let l2 : SkLegCandidate := ⟨.nikeSK, false, true, true, 2000, none⟩
+    let expired : LiveTwoLegState :=
+      { phase := .leg1Confirmed
+        leg1 := some l1
+        leg2 := some l2
+        nowTs := 1500
+        stornoAvailable := true
+        leg1SubmitBook := some .fortunaSK
+        leg1AcceptedAtTs := some 1000 }
+    let valid := { expired with nowTs := 1499 }
+    (liveTwoLegStep expired .beginLiveLeg2).phase = .abortedOrHalted ∧
+    (liveTwoLegStep valid .beginLiveLeg2).phase = .leg2Submitting := by
+  decide
+
+/-- Without a ticket deadline, Leg 2 uses the window anchored at Leg 1 acceptance,
+    not a fresh window recomputed from the later Leg 2 clock (`storno.py:460-466`). -/
+theorem beginLiveLeg2_uses_fixed_acceptance_anchor :
+    let fLeg : SkLegCandidate := ⟨.fortunaSK, false, true, true, 5000, none⟩
+    let nLeg : SkLegCandidate := ⟨.nikeSK, false, true, true, 5000, none⟩
+    let runTo (newTs : Nat) :=
+      runLiveTwoLegOps (LiveTwoLegState.init 1000)
+        [.planPair fLeg nLeg, .prepareComplete true none,
+         .beginLiveLeg1, .confirmLeg1, .advanceClock newTs, .beginLiveLeg2]
+    (runTo 1600).phase = .abortedOrHalted ∧
+    (runTo 1599).phase = .leg2Submitting := by
+  decide
+
+/-- After Leg 1 acceptance, a fixed-window book uses the earlier of its ticket
+    deadline and `acceptedAt + cancelWindowSec` (`pilot_engine.py:1727-1764`). -/
+theorem beginLiveLeg2_uses_resolved_fixed_window_deadline :
+    let fLeg : SkLegCandidate := ⟨.fortunaSK, false, true, true, 5000, some 1800⟩
+    let nLeg : SkLegCandidate := ⟨.nikeSK, false, true, true, 5000, none⟩
+    let runTo (newTs : Nat) :=
+      runLiveTwoLegOps (LiveTwoLegState.init 1000)
+        [.planPair fLeg nLeg, .prepareComplete true none,
+         .beginLiveLeg1, .confirmLeg1, .advanceClock newTs, .beginLiveLeg2]
+    (runTo 1700).phase = .abortedOrHalted ∧
+    (runTo 1599).phase = .leg2Submitting := by
+  decide
+
+/-- A durable DRY mark authorizes recovery only for a different attempt; the current
+    attempt must use its prepared identity, and LIVE always rejects the durable mark. -/
+theorem durable_dry_mark_requires_other_attempt :
+    proofAuthorizesKey .dryRun (.durableDryMark 42 true false) 42 = false ∧
+    proofAuthorizesKey .dryRun (.durableDryMark 42 true true) 42 = true ∧
+    proofAuthorizesKey .live (.durableDryMark 42 true true) 42 = false := by
+  decide
+
+/-- OFF and HALTED remain closed even for an otherwise verified opportunity. -/
+theorem off_halted_remain_rejected :
+    pilotGateAccepts .off false false false .verified .verified true = false ∧
+    pilotGateAccepts .halted false false false .verified .verified true = false ∧
+    policyBarrierBlocks .off false false false false = true ∧
+    policyBarrierBlocks .halted false false false false = true := by
+  decide
+
 end Surebet.ExecutionStateMachine
 
 /-! ## Axiom Verification (`#print axioms` for every public theorem) -/
@@ -3869,3 +3980,9 @@ end Surebet.ExecutionStateMachine
 #print axioms Surebet.ExecutionStateMachine.clear_multi_leg_never_deletes_any_leg
 #print axioms Surebet.ExecutionStateMachine.live_clear_rejects_durable_dry_mark
 #print axioms Surebet.ExecutionStateMachine.clear_trace_preserves_all_foreign_and_ambiguous_legs
+#print axioms Surebet.ExecutionStateMachine.prepareComplete_preserves_earliest_deadline
+#print axioms Surebet.ExecutionStateMachine.beginLiveLeg2_rechecks_leg1_protection
+#print axioms Surebet.ExecutionStateMachine.beginLiveLeg2_uses_fixed_acceptance_anchor
+#print axioms Surebet.ExecutionStateMachine.beginLiveLeg2_uses_resolved_fixed_window_deadline
+#print axioms Surebet.ExecutionStateMachine.durable_dry_mark_requires_other_attempt
+#print axioms Surebet.ExecutionStateMachine.off_halted_remain_rejected
