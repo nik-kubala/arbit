@@ -1193,6 +1193,27 @@ class TestPrepareAndSubmitLeg(unittest.TestCase):
         self.assertEqual(res.storno_window_seconds, NIKE_STORNO_WINDOW_SECONDS)
         self.assertEqual(state["submit_clicks"], 1)
 
+    def test_receipt_audit_flags_accepted_odds_below_the_shown_ones(self) -> None:
+        for accepted, below in (("1.94", True), ("1.95", False), ("1.96", False)):
+            with self.subTest(accepted=accepted), tempfile.TemporaryDirectory() as tmp:
+                drv, state = _build_nike_match_driver(odds="1.95")
+                guard = PilotArmGuard.armed(arm_token="arm-1", env={"PHASE_B_LIVE_EXECUTION": "1"})
+                with AuditRecorder(audit_root=Path(tmp) / "audit", bookmaker="NikeSK", dry_run=False) as rec:
+                    adapter = NikeSKAdapter(drv, audit=rec, pilot_guard=guard, poll_interval_s=0.01)
+                    prep = adapter.prepare_leg(
+                        "https://www.nike.sk/tipovanie/futbal/slovan-trnava", "Zápas", "Trnava", 5, Decimal("1.90"),
+                        selection_id="777", market_id="555",
+                    )
+                    read = adapter._inspect_receipt_modal
+                    adapter._inspect_receipt_modal = lambda: (r := read()) and {**r, "accepted_odds": Decimal(accepted)}
+                    res = adapter.submit_leg(prep, dry_run=False)
+                    steps = [s for s in read_attempt(rec.attempt_dir).steps if s["state"] == "SUBMIT_ACCEPTED"]
+                # A warning only: the result, the ticket and the single click stay as they are.
+                self.assertEqual((res.status, res.ticket_id, state["submit_clicks"]),
+                                 (AdapterSubmitStatus.ACCEPTED, "NK-2002", 1))
+                self.assertEqual((res.accepted_odds, res.observed_odds), (Decimal(accepted), Decimal("1.95")))
+                self.assertEqual([s["meta"]["accepted_odds_below_shown"] for s in steps], [below])
+
     def test_prepare_rejects_invalid_stake_and_non_empty_betslip_and_odds_drop_and_cap(self) -> None:
         # Float stake rejected fail-closed
         drv, state = _build_fortuna_match_driver()

@@ -20,6 +20,7 @@ from .base import AdapterSubmitStatus, AnomalyCode
 from .driver import ActiveCdpClient, ActiveCdpPageDriver
 
 ACCEPTED, REJECTED, WAITING = "accepted", "rejected", "waiting"
+MIXED = "mixed"  # One click, several submits in different states: neither page result can be trusted.
 SETTLE_S = 2.0  # Only spent when the page and the network disagree: the final answer may be on its way.
 _MAX_BODIES = 40
 _NIKE_SUBMIT = re.compile(r"/betslip/submit(?:/([0-9a-f-]{36}))?(?:/|$)")
@@ -59,14 +60,12 @@ def latest_state(bookmaker: str, answers: list[tuple[str, Mapping[str, Any]]]) -
     parsed = [parse(path, body) for path, body in answers]
     if not parsed:
         return None, None
-    # An answer with neither ID nor state (body lost, still loading, unreadable) says nothing: skip it.
-    parsed = [answer for answer in parsed if answer != (None, None)]
-    ids = {i for i, _ in parsed}
-    # Two submits, or a state without an ID, cannot be attributed to our click.
-    if None in ids or len(ids) != 1:
-        return None, False
-    # Only a newer known state replaces an older one.
-    return next((state for _, state in reversed(parsed) if state), None), True
+    latest: dict[str, Optional[str]] = {}
+    for submit_id, state in parsed:
+        if submit_id:  # Without an ID an answer cannot be attributed, so it cannot cancel one that can.
+            latest[submit_id] = state or latest.get(submit_id)  # Only a newer known state replaces an older one.
+    states = {state for state in latest.values() if state}
+    return (MIXED if len(states) > 1 else next(iter(states), None)), len(latest) == 1
 
 
 class SubmitEvidence:
@@ -113,8 +112,8 @@ class SubmitEvidence:
 
 def _contradicts(status: AdapterSubmitStatus, state: Optional[str]) -> bool:
     if status in (AdapterSubmitStatus.ACCEPTED, AdapterSubmitStatus.CAPPED):
-        return state in (REJECTED, WAITING)
-    return status == AdapterSubmitStatus.REJECTED and state in (ACCEPTED, WAITING)
+        return state in (REJECTED, WAITING, MIXED)
+    return status == AdapterSubmitStatus.REJECTED and state in (ACCEPTED, WAITING, MIXED)
 
 
 def with_submit_evidence(submit):

@@ -188,37 +188,62 @@ class EvidenceTests(unittest.TestCase):
         for name, answers in {
             "awaiting then accepted": [waiting, (NIKE + ID, nike("Accepted"))],
             "no answer": [],
-            "other submit too": [(NIKE + ID, nike("Rejected")), (NIKE + OTHER, nike("Rejected", OTHER))],
             "ids disagree": [(NIKE + ID, nike("Rejected", OTHER))],
             "no id": [("https://api.nike.sk/betslip/submit/", {"submission": {"status": {"type": "Rejected"}}})],
             "other host": [("https://nike.sk.evil.example/betslip/submit/" + ID, nike("Rejected"))],
             "other session": [(NIKE + ID, nike("Rejected"), "foreign")],
-            "other submit after ours": [(NIKE + ID, nike("Rejected")), (NIKE + OTHER, nike("Accepted", OTHER))],
+            "rejected then accepted": [(NIKE + ID, nike("Rejected")), (NIKE + ID, nike("Accepted"))],
+            "both submits accepted": [(NIKE + ID, nike("Accepted")), (NIKE + OTHER, nike("Accepted", OTHER))],
             "unknown then accepted": [waiting, (NIKE + ID, None), (NIKE + ID, nike("Accepted"))],
         }.items():
             with self.subTest(name):
                 self.assertEqual(self.run_submit(answers).status, S.ACCEPTED)
 
+    def check_contradiction_stays(self, first, newer, book="NikeSK", page=S.ACCEPTED, state=None):
+        real, sent = ev.time.sleep, []
+
+        def late(seconds):
+            if not sent:
+                sent.append(1)
+                self.ws.answer("late", *newer)
+            real(seconds)
+
+        with self.subTest(arrives="before the first read"):
+            self.assertEqual(self.run_submit([first, newer], page, book).status, S.UNCERTAIN)
+            self.assertEqual(self.steps[-1]["meta"]["network_state"], state)
+        with self.subTest(arrives="while settling"), patch.object(ev.time, "sleep", late):
+            self.assertEqual(self.run_submit([first], page, book).status, S.UNCERTAIN)
+            self.assertEqual(self.steps[-1]["meta"]["network_state"], state)
+
+    def test_an_answer_of_unknown_origin_never_cancels_a_contradiction(self):
+        rejected, bare = (NIKE + ID, nike("Rejected")), "https://api.nike.sk/betslip/submit/"
+        for name, newer, state in (
+            ("rejected, no id", (bare, nike("Rejected", None)), "rejected"),
+            ("accepted, no id", (bare, nike("Accepted", None)), "rejected"),
+            ("other submit rejected", (NIKE + OTHER, nike("Rejected", OTHER)), "rejected"),
+            ("other submit accepted", (NIKE + OTHER, nike("Accepted", OTHER)), "mixed"),
+            ("other submit, no body", (NIKE + OTHER, None), "rejected"),
+        ):
+            with self.subTest(name):
+                self.check_contradiction_stays(rejected, newer, state=state)
+                self.assertEqual(self.steps[-1]["meta"]["network_id_match"], OTHER not in newer[0])
+        # The page says rejected, one of two submits went through.
+        self.check_contradiction_stays((NIKE + ID, nike("Accepted")), (NIKE + OTHER, nike("Rejected", OTHER)),
+                                       page=S.REJECTED, state="mixed")
+        for body in ({"overaskStatus": "PENDING"}, {"betslipNumbers": ["N1"]}):
+            with self.subTest(fortuna=body):
+                self.check_contradiction_stays((FORTUNA, {"overaskStatusId": 9, "overaskStatus": "REJECTED"}),
+                                               (FORTUNA, body), "FortunaSK", state="rejected")
+
     def test_only_a_newer_known_state_replaces_a_contradiction(self):
-        real, bare = ev.time.sleep, "https://api.nike.sk/betslip/submit/"
+        bare = "https://api.nike.sk/betslip/submit/"
         for old in ("Rejected", "AwaitingBookmakerDecision"):
             first = (NIKE + ID, nike(old))
             for name, newer in {"body never came": (NIKE + ID, None), "body request failed": (NIKE + ID, "error"),
                                 "unknown state": (NIKE + ID, nike("Brandnew")), "empty, no id": (bare, {}),
                                 "body never came, no id": (bare, None)}.items():
-                with self.subTest(name, old=old, arrives="before the first read"):
-                    self.assertEqual(self.run_submit([first, newer]).status, S.UNCERTAIN)
-                sent = []
-
-                def late(seconds):
-                    if not sent:
-                        sent.append(1)
-                        self.ws.answer("late", *newer)
-                    real(seconds)
-
-                with self.subTest(name, old=old, arrives="while settling"), patch.object(ev.time, "sleep", late):
-                    self.assertEqual(self.run_submit([first]).status, S.UNCERTAIN)
-                    self.assertEqual(self.steps[-1]["meta"]["network_id_match"], True)
+                with self.subTest(name, old=old):
+                    self.check_contradiction_stays(first, newer, state="rejected" if old == "Rejected" else "waiting")
 
     def test_final_state_arriving_during_the_settle_time_lifts_the_doubt(self):
         real = ev.time.sleep
