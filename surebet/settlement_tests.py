@@ -551,7 +551,7 @@ def test_settlement_tiers_3way_incompatible_propagation() -> None:
     tp_away = dict(base, source="prematch-cdp", bookmaker="TipsportSK", family="Tipsport", type_id="WINNER_3W-1/1",
                    outcome="away", market_name="Výsledok zápasu", selection_name="Beta", semantics=win_ft)
     res4 = settlement_tiers("soccer", "h2h", [mb_home, mb_draw, tp_away])
-    assert res4 == {"completed": "verified", "postponement": "different"}, res4
+    assert res4 == {"completed": "unverified", "postponement": "different"}, res4
     # Len syntetický dôkaz úplnej zhody. Reálne HP nedokladajú opakovanie ani zmenu dejiska.
     from dataclasses import replace
     from unittest.mock import patch
@@ -743,10 +743,12 @@ def test_settlement_tiers_promoted_real_fixtures_and_negative_ledger() -> None:
         (dict(t_over, bookmaker="NikeSK", family="Nike", type_id="3675",
               market_name="Alpha - Beta Počet gólov", selection_name="viac ako 2.5"), "different"),
         (dict(t_over, bookmaker="Synottip", family="Synottip"), "different"),
-        (mb_under, "different"),
     ):
-        assert_pair("soccer", "totals_2.5", tp_over if peer is mb_under else tp_under, peer,
-                    want_postp=postponement)
+        assert_pair("soccer", "totals_2.5", tp_under, peer, want_postp=postponement)
+    # Oprava 3:0 na 2:0 po 30 h: PERIX pod aj Tipsport nad môžu prehrať.
+    assert st.settlement_tiers("soccer", "totals_2.5", [tp_over, mb_under]) == {
+        "completed": "unverified", "postponement": "different",
+    }
     legacy = tp_under.copy()
     legacy.pop("tipsport_total_pair")
     assert st.settlement_tiers("soccer", "totals_2.5", [mb_under, dict(tp_over, tipsport_total_pair=False)]) == {

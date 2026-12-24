@@ -1537,4 +1537,7 @@ def settlement_tiers(sport: str, market: str, legs) -> dict[str, str]:
     status = postponement_status(sport, market, families)
     if status == 'different' or (all_known and result['completed'] == VERIFIED):
         result['postponement'] = status
+    # PERIX 7/2 vs Tipsport §15.1: aj pri dohraní sa môže líšiť výsledok po oprave.
+    if result['completed'] == VERIFIED and {'PERIX', 'Tipsport'} <= families:
+        result['completed'] = UNVERIFIED
     return result
