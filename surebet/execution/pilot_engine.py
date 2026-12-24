@@ -2987,6 +2987,12 @@ class PilotEngine:
             audit = self.audit_store.start_attempt(
                 attempt_id=attempt_id, started_at=now, dry_run=is_dry_run, **({"pair": pair} if pair != PILOT_BOOKMAKERS and self._exec_client is not None else {})
             )
+            if getattr(audit, 'proxy_revision', None):
+                try:
+                    self.store.record_route(attempt_id, audit.proxy_revision)
+                except Exception:
+                    audit.close()
+                    raise PilotDeferError('audit_init_failed', 'Chýba revízia pripojenia.') from None
         except PilotDeferError as exc:
             self.store.finalize_attempt(
                 attempt_id,

@@ -137,6 +137,7 @@ class _FakeSessionBridge:
                 "status": "logged_in",
                 "permissions_ok": True,
                 "last_checked_at": "2026-12-16T12:30:00Z",
+                "currency": "EUR",
                 "balance_eur": "124.50",
                 "balance_display": "124.50 €",
                 "vnc_login_active": False,
@@ -150,6 +151,7 @@ class _FakeSessionBridge:
                 "status": "logged_in",
                 "perms_ok": True,
                 "checked_at": 1797424200.0,
+                "currency": "EUR",
                 "balance_eur": "85.00",
                 "vnc_login_active": False,
                 "active_browser_lock": False,
@@ -166,6 +168,7 @@ class _FakeSessionBridge:
                     "status": "logged_in",
                     "permissions_ok": True,
                     "last_checked_at": "2026-12-16T12:30:00Z",
+                    "currency": "EUR",
                     "balance_eur": "50.00",
                     "balance_display": "50.00 €",
                     "vnc_login_active": False,
@@ -337,6 +340,7 @@ class PilotRoutesTest(unittest.TestCase):
         *,
         env_live: str = "0",
         use_pilot_audit_store: bool = False,
+        exec_client=None,
         clock=None,
     ):
         auth_file = root / "owner.sha256"
@@ -365,8 +369,52 @@ class PilotRoutesTest(unittest.TestCase):
             session_bridge=bridge,
             audit_reader=audit_reader,
             clock=eff_clock,
+            exec_client=exec_client,
         )
         return auth_file, store, wrapper, bridge, audit_dir, routes
+
+    def test_route_maintenance_and_sync(self):
+        from unittest.mock import Mock
+        client = Mock()
+        client.call.return_value = dict(ok=True, routes={'NikeSK':dict(slot='ready',stopped=False, observed_after=0)})
+        with tempfile.TemporaryDirectory() as root:
+            now = [1797424220.]
+            _, store, service, _, _, routes = self._make_stack(Path(root), exec_client=client, clock=lambda:now[0])
+            now[0] += 10
+            store.update_config({"mode": "dry_run"})
+            service.ledger_bridge = Mock()
+            with _running_server(routes) as port:
+                def post(path, body, auth=POST_CREDS):
+                    st, _, raw = _call(port, 'POST', '/api/pilot/'+path, body, headers=auth)
+                    return st, json.loads(raw)
+                self.assertEqual(post('chrome-proxy', {}, {})[0], 403)
+                self.assertEqual(post('sync-accounts', {}, {})[0], 403)
+                self.assertEqual(post('chrome-proxy', {'action':'save','password':'invalid'})[0], 400)
+                self.assertFalse(client.call.called)
+                st, reply = post('chrome-proxy', dict(action='validate',book='NikeSK'))
+                self.assertEqual(st, 200)
+                self.assertFalse(reply['routes']['NikeSK']['ready'])
+                store.update_session_state('NikeSK',dict(status='logged_in',logged_in=True,
+                    currency='EUR',checked_at=store.sync_epoch-1,balance_minor=1))
+                self.assertEqual(post('sync-accounts', {'book':'NikeSK'}), (200, {'results':{'NikeSK':'skipped'}}))
+                store.update_session_state('NikeSK',dict(status='logged_in',logged_in=True,
+                    currency='EUR',checked_at=1797424229.,balance_minor=1))
+                route = client.call.return_value['routes']['NikeSK']
+                for stopped, cutoff in [(True,0), (False,1797424230.)]:
+                    route.update(stopped=stopped, observed_after=cutoff)
+                    self.assertEqual(post('sync-accounts', {'book':'NikeSK'}), (200, {'results':{'NikeSK':'skipped'}}))
+                service.ledger_bridge.sync_live_account.assert_not_called()
+                route.update(stopped=False, observed_after=1797424228.)
+                self.assertEqual(post('sync-accounts', {'book':'NikeSK'}), (200, {'results':{'NikeSK':'active'}}))
+                service.ledger_bridge.sync_live_account.assert_called_once()
+                store.reserve_attempt(attempt_id='20261216-151000_inflight', execution_id='exec-1',
+                    mode='DRY_RUN', started_at=1797424230., match_name='A - B', sport='soccer',
+                    market='1X2', unverified_pilot_override=False)
+                self.assertEqual(post('sync-accounts', {})[0], 409)
+                self.assertEqual(post('chrome-proxy', dict(action='recycle'))[0], 409)
+                store.record_route('20261216-151000_inflight', 'b'*32)
+                row, = store.history(bookmaker='NikeSK')['rows']
+                self.assertEqual((row['proxy_revision'],row['journal_id']), ('b'*32,'exec-1'))
 
     def test_unregistered_pilot_returns_404_and_setup_fails_closed_without_bt_auth(self):
         with _running_server(RouteRegistry()) as port:
@@ -1375,7 +1423,7 @@ class PilotRoutesTest(unittest.TestCase):
                 "logged_in": True,
                 "status": _FakeHealthStatus.HEALTHY,
                 "last_checked_at": "2026-12-16T12:30:00Z",
-                "balance_cents": 1500,
+                "currency": "EUR", "balance_cents": 1500,
             },
         )
         self.assertTrue(enum_ok["logged_in"])
@@ -2041,11 +2089,11 @@ class PilotRoutesTest(unittest.TestCase):
             def __init__(self) -> None:
                 super().__init__()
                 self.ka_map = {
-                    "FortunaSK": {"ok": True, "bookmaker": "FortunaSK", "status": "logged_in", "logged_in": True, "balance_minor": 6420},
-                    "NikeSK": {"ok": True, "bookmaker": "NikeSK", "status": "logged_in", "logged_in": True, "balance_minor": 9150},
+                    "FortunaSK": {"ok": True, "bookmaker": "FortunaSK", "status": "logged_in", "logged_in": True, "currency": "EUR", "checked_at": t_now[0], "balance_minor": 6420},
+                    "NikeSK": {"ok": True, "bookmaker": "NikeSK", "status": "logged_in", "logged_in": True, "currency": "EUR", "checked_at": t_now[0], "balance_minor": 9150},
                 }
                 self.relogin_map = {
-                    "FortunaSK": {"ok": True, "bookmaker": "FortunaSK", "status": "logged_in", "logged_in": True, "balance_minor": 6500, "relogin_attempted": True},
+                    "FortunaSK": {"ok": True, "bookmaker": "FortunaSK", "status": "logged_in", "logged_in": True, "currency": "EUR", "checked_at": t_now[0], "balance_minor": 6500, "relogin_attempted": True},
                     "NikeSK": {"ok": True, "bookmaker": "NikeSK", "status": "needs_attention", "logged_in": False, "needs_attention": True, "manual_vnc_required": True, "relogin_attempted": True, "auto_relogin_status": "manual_vnc_required", "auto_relogin_reason": "challenge_2fa"},
                 }
 
@@ -2595,7 +2643,7 @@ class PilotRoutesTest(unittest.TestCase):
                         "logged_in": True,
                         "healthy": True,
                         "checked_at": t_day,
-                        "balance_minor": 10_000,
+                        "currency": "EUR", "balance_minor": 10_000,
                     },
                     now_ts=t_day,
                 )
@@ -2626,7 +2674,7 @@ class PilotRoutesTest(unittest.TestCase):
                         "logged_in": True,
                         "healthy": True,
                         "checked_at": t_day,
-                        "balance_minor": 9450,
+                        "currency": "EUR", "balance_minor": 9450,
                         "detail": "warm_tab_ok",
                     },
                 }
@@ -2742,7 +2790,7 @@ class PilotRoutesTest(unittest.TestCase):
                 td_mode[0] = "ok"
                 store.update_session_state(
                     "FortunaSK",
-                    {"bookmaker": "FortunaSK", "status": "logged_in", "logged_in": True, "healthy": True, "checked_at": t_day, "balance_minor": 10_000},
+                    {"bookmaker": "FortunaSK", "status": "logged_in", "logged_in": True, "healthy": True, "checked_at": t_day, "currency": "EUR", "balance_minor": 10_000},
                     now_ts=t_day,
                 )
                 store.update_config({"mode": "live"}, now_ts=t_day, env=live_env)
@@ -3117,10 +3165,9 @@ class PilotRoutesTest(unittest.TestCase):
                             "logged_in": True,
                             "healthy": True,
                             "checked_at": t_day,
-                            "balance_minor": 3000,
+                            "currency": "EUR", "balance_minor": 3000,
                         },
                     }
-
             routes = RouteRegistry()
             register_pilot_routes(
                 routes,

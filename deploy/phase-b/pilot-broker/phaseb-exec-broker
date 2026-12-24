@@ -87,6 +87,7 @@ ALLOWED_OPS: frozenset[str] = frozenset(
         "warm_status",
         "warm_sync",
         "warm_teardown",
+        "chrome_proxy",
         "start_attempt",
         "record_step",
         "finish_attempt",
@@ -1012,7 +1013,7 @@ def _wait_cdp_ws(port: int, proc: subprocess.Popen[Any], timeout_s: float = 15.0
     raise TimeoutError("CDP /json/version timed out")
 
 
-def _load_proxy_route_fail_closed(proxy_config: str, bookmaker: str) -> dict[str, Any]:
+def _route_probe():
     """Load and verify fail-closed proxy route using phaseb-session-probe's strict validator."""
     probe_script = Path(__file__).resolve().parent.parent / "readonly-pilot" / "bin" / "phaseb-session-probe"
     if not probe_script.is_file():
@@ -1022,7 +1023,11 @@ def _load_proxy_route_fail_closed(proxy_config: str, bookmaker: str) -> dict[str
     assert spec is not None
     mod = importlib.util.module_from_spec(spec)
     loader.exec_module(mod)
-    return mod._load_and_verify_proxy_route(proxy_config, bookmaker)
+    return mod
+
+
+def _load_proxy_route_fail_closed(proxy_config: str, bookmaker: str) -> dict[str, Any]:
+    return _route_probe()._load_and_verify_proxy_route(proxy_config, bookmaker)
 
 
 def _read_process_tree_rss_mib(root_pid: int | None) -> float | None:
@@ -1589,6 +1594,7 @@ class _WarmBrowserPoolManager:
     ) -> None:
         self._profiles_dir = profiles_dir
         self._proxy_config = proxy_config
+        self.routes = None
         self._chrome_bin = chrome_bin
         self._cpu_psi_path = cpu_psi_path
         self._meminfo_path = meminfo_path
@@ -1990,6 +1996,8 @@ class _WarmBrowserPoolManager:
         cleanup_stale_profile_locks(prof)
         ensure_persist_session_cookies_pref(prof)
         clear_saved_session_tabs(prof)
+        if self.routes:
+            self.routes.revision([bookmaker])
         route = _load_proxy_route_fail_closed(self._proxy_config, bookmaker)
         is_direct = route.get("mode") == "direct"
         if is_direct and bookmaker not in DIRECT_EGRESS_ALLOWED_BOOKMAKERS:
@@ -2942,9 +2950,9 @@ def _serialize_session_health(h: Any) -> dict[str, Any]:
         "status": status_str,
         "logged_in": bool(getattr(h, "logged_in", False)),
         "healthy": bool(getattr(h, "healthy", False)),
-        "checked_at": getattr(h, "checked_at", getattr(h, "observed_at", time.time())),
+        "checked_at": getattr(h, "checked_at", getattr(h, "observed_at", None)),
         "balance_minor": getattr(h, "balance_minor", None),
-        "currency": str(getattr(h, "currency", "EUR") or "EUR"),
+        "currency": getattr(h, "currency", None),
         "needs_attention": bool(getattr(h, "needs_attention", False)),
         "attention_reason": att_reason,
         "gate": gate_str,
@@ -3205,6 +3213,10 @@ class ExecBrokerHandler:
         self._audit_dir = Path(audit_dir)
         self._audit_store = PilotAuditStore(self._audit_dir)
         self._lock_file = Path(lock_file) if lock_file else None
+        self._routes = None
+        if browser_manager is None and self._lock_file:
+            from surebet.execution.chrome_routes import Routes
+            self._routes = Routes(proxy_config, self._lock_file.with_name('route-history.sqlite3'), _route_probe())
         self._dry_slips = _DrySlips(self._lock_file.with_name("phaseb-dry-slips.json") if self._lock_file else None)
         self._env = env
         self._cpu_psi_path = cpu_psi_path
@@ -3224,6 +3236,8 @@ class ExecBrokerHandler:
                 warm_stagger_sec=warm_stagger_sec,
             )
         )
+        if self._routes:
+            self._browsers.routes = self._routes
         self._state_lock = threading.RLock()
         self._file_lock_mutex = threading.RLock()
         self._halted = bool(initially_halted)
@@ -3819,11 +3833,66 @@ class ExecBrokerHandler:
         except Exception as exc:
             return _json_err(503, "prepare_failed", f"{type(exc).__name__}: {exc}")
 
+    def _reopen_route(self, book):
+        pool = self._browsers
+        if (self._halted_snapshot() or self._close_blocked() or not pool.check_host_guard(for_warm=True)[0]
+                or not pool._admit_mem_ok()[0]):
+            return False
+        slot = pool._slots[book]
+        with slot.lock:
+            if slot.adapter is not None:
+                return False
+            slot.state = 'warming'
+            adapter, driver = pool._launch_slot_locked(slot)
+            target = DEFAULT_SESSION_URLS[book]
+            meta = driver.goto(target, timeout_ms=20000).to_response_meta()
+            if meta.get('error_text') or not 200 <= (meta.get('status') or 0) < 400:
+                return False
+            health = (_check_tier23_shell_session_health(book, driver, adapter, meta)
+                      if _should_use_tier23_shell_health(book, adapter, target)
+                      else adapter.check_session_health(response_meta=meta))
+            result = _serialize_session_health(health)
+            if (not result['logged_in'] or not result['healthy'] or result['needs_attention']
+                    or result['gate'] != 'none' or self._halted_snapshot()):
+                return False
+            slot.browser_mode = 'warm'
+            slot.betslip_clean = _reads_empty(adapter)
+            slot.state = 'ready'
+            return slot.betslip_clean and pool.is_slot_warm_ready(book)
+
+    def _chrome_proxy(self, req):
+        pool = self._browsers
+        action = req.get('action')
+        try:
+            if action == 'status':
+                return self._routes.status(pool)
+            with self._state_lock:
+                if (self._start_conflict('route') or self._halted or _is_broker_live_allowed(self._env)):
+                    return _json_err(409, 'single_flight_busy', 'Údržba nedostupná.')
+                self._starting_attempt = True
+            try:
+                pool.pause_background_warmup()
+                if not self._acquire_lock('route'):
+                    return _json_err(409, 'single_flight_busy', 'Údržba nedostupná.')
+                try:
+                    blocked = req['data'].get('blocked', [])
+                    return self._routes.change(pool, action, req['data'],
+                                               lambda b: b not in blocked and self._reopen_route(b))
+                finally:
+                    self._release_lock()
+            finally:
+                with self._state_lock:
+                    self._starting_attempt = False
+        except Exception:
+            return _json_err(409, 'route_refused', 'Trasa nie je dostupná.')
+
     def handle(self, req: Mapping[str, Any]) -> dict[str, Any]:
         op = req.get("op")
         if not isinstance(op, str) or op not in ALLOWED_OPS:
             return _json_err(400, "invalid_request", "Nepovolená operácia exec-brokera.")
 
+        if op == 'chrome_proxy':
+            return self._chrome_proxy(req)
         if op == "warm_sync":
             raw_halted, read_at = req.get("halted"), req.get("halted_read_at")
             if type(raw_halted) is bool:
@@ -4031,6 +4100,7 @@ class ExecBrokerHandler:
                 if not self._acquire_lock(attempt_id):
                     return _json_err(409, "single_flight_busy", "Single-flight zámok drží iná VNC alebo probe relácia.")
                 try:
+                    revision = self._routes.revision(pair) if self._routes else None
                     sess = self._audit_store.start_attempt(
                         attempt_id=attempt_id,
                         started_at=st_ts,
@@ -4075,6 +4145,7 @@ class ExecBrokerHandler:
                     "ok": True,
                     "attempt_id": attempt_id,
                     "audit_dir": audit_dir,
+                    "proxy_revision": revision,
                     "dry_run": dry_run,
                     "exec_broker_received_at": round(time.time(), 6),
                 }

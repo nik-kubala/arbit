@@ -747,6 +747,7 @@ export function createBetTrackerV2Controller({
     getAuthKey: () => authKey,
     fetchFn,
     onChange: () => { if (mountedRoot) paint(); },
+    onSynced: () => loadViewData(currentView, { force: true }),
     onAuthRejected: () => {
       if (authKey) wipeState("Oprávnenie bolo odmietnuté. Zadaj kľúč znova.");
     },
@@ -2161,7 +2162,8 @@ export function createBetTrackerV2Controller({
     )) {
       return skeleton(4);
     }
-    if (currentView === "bt-bankroll") return renderBankrollView();
+    if (currentView === "bt-bankroll") return h("div", {class:"p-bt-stack"},
+      resolvedPilotAvailable ? pilotCtrl.renderSync() : null, renderBankrollView());
     if (currentView === "bt-actions") return renderActionsView();
     if (currentView === "bt-attribution") return renderAttributionView();
     if (currentView === "bt-statements") return renderStatementsView();

@@ -135,7 +135,7 @@ class R31TipsportDirectEgressTests(unittest.TestCase):
             self.assertEqual(v_route, {"mode": "direct", "bookmaker": "TipsportSK"})
             self.assertEqual(
                 v_summary,
-                {"mode": "direct", "bookmaker": "TipsportSK", "has_auth": False, "tcp_reachable": True},
+                {"mode": "direct", "bookmaker": "TipsportSK", "tcp_reachable": True},
             )
 
             # 3. phaseb-exec-broker validator.
@@ -511,7 +511,7 @@ class R31TipsportDirectEgressTests(unittest.TestCase):
             dry_payload = json.loads(r_dry_json.stdout)
             self.assertEqual(
                 dry_payload["proxy"],
-                {"mode": "direct", "bookmaker": "TipsportSK", "has_auth": False, "tcp_reachable": True},
+                {"mode": "direct", "bookmaker": "TipsportSK", "tcp_reachable": True},
             )
 
             # _run-session direct mode with fake chrome.
@@ -549,7 +549,7 @@ class R31TipsportDirectEgressTests(unittest.TestCase):
             self.assertFalse(any(a.startswith("--remote-debugging-") for a in direct_argv))
             self.assertFalse(any("sandbox" in a for a in direct_argv))
 
-            # Proxy mode log line remains byte-compatible.
+            # Proxy mode log line redacts the upstream endpoint (R46); loopback relay wiring unchanged.
             srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             try:
                 srv.bind(("127.0.0.1", 0))
@@ -594,9 +594,11 @@ class R31TipsportDirectEgressTests(unittest.TestCase):
                 )
                 self.assertEqual(r_run_proxy.returncode, 0, r_run_proxy.stderr)
                 self.assertIn(
-                    f"proxy=http://127.0.0.1:{port} (auth=yes, relay=127.0.0.1, cdp=DISABLED)",
+                    "proxy=REDACTED (relay=127.0.0.1, cdp=DISABLED)",
                     r_run_proxy.stdout,
                 )
+                self.assertNotIn(f"127.0.0.1:{port}", r_run_proxy.stdout + r_run_proxy.stderr)
+                self.assertNotIn("auth=yes", r_run_proxy.stdout + r_run_proxy.stderr)
                 proxy_argv = json.loads(capture_file.read_text(encoding="utf-8"))["argv"]
                 self.assertTrue(any(a.startswith("--proxy-server=http://127.0.0.1:") for a in proxy_argv))
                 self.assertIn("--proxy-bypass-list=<-loopback>", proxy_argv)

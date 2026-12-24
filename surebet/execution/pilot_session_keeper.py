@@ -141,7 +141,11 @@ def _strip_gate_prefix(value: Any) -> str:
     return text
 
 
-def _parse_balance_minor(raw: Mapping[str, Any]) -> int | None:
+def _parse_balance_minor(raw: Mapping[str, Any], now: float) -> int | None:
+    # Never attach the fallback keepalive clock to a balance without its own observation.
+    checked = parse_timestamp_float(raw.get("checked_at"))
+    if raw.get("currency") != "EUR" or not checked or checked > now + 60.0:
+        return None
     val = raw.get("balance_minor", raw.get("balance_cents"))
     if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
         return val
@@ -735,7 +739,8 @@ class PilotSessionKeeper:
                     "logged_in": True,
                     "needs_attention": False,
                     "attention_reason": None,
-                    "balance_minor": _parse_balance_minor(rel),
+                    "currency": rel.get("currency"),
+                    "balance_minor": _parse_balance_minor(rel, now),
                     "last_checked_at": checked_ts,
                     "last_login_at": now if attempted else prev_sess.last_login_at,
                     "login_active": False,
@@ -1049,7 +1054,8 @@ class PilotSessionKeeper:
                     "logged_in": True,
                     "needs_attention": False,
                     "attention_reason": None,
-                    "balance_minor": _parse_balance_minor(raw),
+                    "currency": raw.get("currency"),
+                    "balance_minor": _parse_balance_minor(raw, now),
                     "last_checked_at": checked_ts,
                     "login_active": False,
                     "last_keepalive_at": now,

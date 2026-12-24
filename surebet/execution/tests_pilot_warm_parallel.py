@@ -1108,8 +1108,8 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
             mem_ok.write_text("MemAvailable:   16777216 kB\n", encoding="utf-8")
 
             adapters = {
-                "FortunaSK": _FakeWarmAdapter("FortunaSK", balance_minor=8850),
-                "NikeSK": _FakeWarmAdapter("NikeSK", balance_minor=9320),
+                "FortunaSK": _FakeWarmAdapter("FortunaSK", clock=lambda: now_ts, balance_minor=8850),
+                "NikeSK": _FakeWarmAdapter("NikeSK", clock=lambda: now_ts, balance_minor=9320),
             }
             drivers: dict[str, _FakeWarmDriver] = {}
             launch_log: list[tuple[str, float]] = []
@@ -1150,7 +1150,7 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
                         "bookmaker": bookmaker,
                         "status": "logged_in",
                         "logged_in": True,
-                        "balance_minor": 7100,
+                        "currency": "EUR", "checked_at": now_ts, "balance_minor": 7100,
                     }
 
                 def relogin(self, bookmaker: str) -> dict[str, Any]:

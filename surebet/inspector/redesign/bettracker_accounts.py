@@ -569,7 +569,7 @@ def _reconcile(tx, data):
             "book_minor": book, "review": review}
 
 
-def _adjust(tx, data):
+def _adjust(tx, data, *, effective_us=None):
     acc = data.get("account") or tx.account
     tx.get("accounts", acc)
     difference, review_id = data.get("difference_minor"), data.get("review")
@@ -604,7 +604,7 @@ def _adjust(tx, data):
     seq = tx.event("adjust",
                    {"account": acc, "difference_minor": difference,
                     "review": review_id, "reason": data.get("reason", "")},
-                   account=acc, evidence=evidence)
+                   account=acc, evidence=evidence, effective_us=effective_us)
     tx.entry(seq, acc, kind="adjust", cash=difference)
     tx.db.execute("INSERT INTO payments(account,reference,decision_seq,event_seq)"
                   " VALUES (?,?,NULL,?)", (acc, ref, seq))

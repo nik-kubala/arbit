@@ -814,7 +814,7 @@ class TestSessionBookmakers(unittest.TestCase):
                 self.assertEqual(fa.balance_minor, 4200)
                 self.assertEqual(len(store.get_all_sessions()), 7)
                 # CHECK widened: extra books writable via session validator.
-                store.update_session_state("Tipos", {"status": "logged_in", "logged_in": True, "balance_minor": 900, "last_checked_at": 1700000100.0}, now_ts=1700000100.0)
+                store.update_session_state("Tipos", {"status": "logged_in", "logged_in": True, "currency": "EUR", "balance_minor": 900, "last_checked_at": 1700000100.0}, now_ts=1700000100.0)
                 self.assertEqual(store.get_session("Tipos").balance_minor, 900)
                 # Extra column + audit event preserved through rebuild.
                 raw = sqlite3.connect(str(db))

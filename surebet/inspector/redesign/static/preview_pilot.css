@@ -1972,6 +1972,9 @@
 }
 
 .p-pl-controls45 { border-top: 1px solid var(--border); padding-top: 12px; overflow-wrap: anywhere; }
+.p-pl-row46 { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 10px 0; }
+.p-pl-history46 { max-height: 26rem; overflow: auto; }
+.p-pl-history46 pre { white-space: pre-wrap; }
 .p-pl-controls45 summary { cursor: pointer; font-weight: 600; padding: 6px 0; }
 .p-pl-controls45 fieldset { border: 0; padding: 0; min-width: 0; width: 100%; }
 .p-pl-controls45 form, .p-pl-controls45 fieldset > div { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin: 10px 0; }

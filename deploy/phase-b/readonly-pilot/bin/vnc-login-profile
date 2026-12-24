@@ -358,7 +358,7 @@ def verify_safety_locks(env: dict[str, str], *, require_explicit_readonly: bool)
     relay_host = env.get("PREFILL_PROXY_RELAY_HOST", "127.0.0.1").strip()
     if relay_host != "127.0.0.1":
         raise VncLoginFailure(
-            f"PREFILL_PROXY_RELAY_HOST={relay_host!r} must be strictly '127.0.0.1'.",
+            "PREFILL_PROXY_RELAY_HOST must be strictly '127.0.0.1' (configured value redacted).",
             exit_code=10,
         )
 
@@ -857,18 +857,18 @@ def load_and_verify_proxy_route(
                 f"Proxy route for '{bookmaker}' forbids direct egress (DIRECT forbidden).",
                 exit_code=12,
             )
-        return route, {"mode": "direct", "bookmaker": bookmaker, "has_auth": False, "tcp_reachable": True}
+        return route, {"mode": "direct", "bookmaker": bookmaker, "tcp_reachable": True}
     try:
         addrinfos = socket.getaddrinfo(route["host"], route["port"], type=socket.SOCK_STREAM)
     except OSError as exc:
         raise VncLoginFailure(
-            f"Upstream proxy {route['scheme']}://{route['host']}:{route['port']} for {bookmaker} is UNREACHABLE "
+            f"Upstream proxy for {bookmaker} is UNREACHABLE "
             f"({exc.strerror or exc}) — failing closed with ZERO direct fallback.",
             exit_code=13,
         ) from None
     if not addrinfos:
         raise VncLoginFailure(
-            f"Upstream proxy {route['scheme']}://{route['host']}:{route['port']} for {bookmaker} is UNREACHABLE.",
+            f"Upstream proxy for {bookmaker} is UNREACHABLE.",
             exit_code=13,
         )
     for _fam, _socktype, _proto, _canon, sockaddr in addrinfos:
@@ -890,7 +890,7 @@ def load_and_verify_proxy_route(
             sock.close()
     if not connected:
         raise VncLoginFailure(
-            f"Upstream proxy {route['scheme']}://{route['host']}:{route['port']} for {bookmaker} is UNREACHABLE "
+            f"Upstream proxy for {bookmaker} is UNREACHABLE "
             f"({(last_exc.strerror if last_exc else None) or last_exc}) — failing closed with ZERO direct fallback.",
             exit_code=13,
         )
@@ -898,10 +898,6 @@ def load_and_verify_proxy_route(
     sanitized = {
         "mode": "proxy",
         "bookmaker": bookmaker,
-        "scheme": route["scheme"],
-        "host": route["host"],
-        "port": route["port"],
-        "has_auth": True,
         "tcp_reachable": True,
     }
     return route, sanitized
@@ -1638,7 +1634,7 @@ def _print_owner_instructions(
     if proxy_summary.get("mode") == "direct":
         print(f"{prefix}Egress mode          : direct (allowlisted={proxy_summary.get('bookmaker', bookmaker)}, cdp=DISABLED)")
     else:
-        print(f"{prefix}Fail-closed proxy    : {proxy_summary['scheme']}://{proxy_summary['host']}:{proxy_summary['port']} (auth=yes, direct=FORBIDDEN)")
+        print(f"{prefix}Fail-closed proxy    : upstream endpoint REDACTED (direct=FORBIDDEN)")
     print(f"{prefix}VNC listener         : 127.0.0.1:{vnc_port} ONLY (password-protected, SSH tunnel only)")
     print(
         f"{prefix}Cgroup isolation     : surebet-phase-b.slice "
@@ -2380,8 +2376,8 @@ def _cmd_run_session(args: argparse.Namespace, env: dict[str, str]) -> int:
                 else:
                     print(
                         f"VNC-LOGIN SESSION STARTED: bookmaker={bookmaker} profile={profile_dir} "
-                        f"display={display_str} proxy={proxy_summary['scheme']}://{proxy_summary['host']}:{proxy_summary['port']} "
-                        "(auth=yes, relay=127.0.0.1, cdp=DISABLED)",
+                        f"display={display_str} proxy=REDACTED "
+                        "(relay=127.0.0.1, cdp=DISABLED)",
                         flush=True,
                     )
 
@@ -2404,8 +2400,7 @@ def _cmd_run_session(args: argparse.Namespace, env: dict[str, str]) -> int:
                         break
                     if relay_handle is not None and relay_handle.failed.is_set():
                         print(
-                            f"VNC-LOGIN FAIL-CLOSED: upstream proxy relay failed for {bookmaker} "
-                            "(HTTP 407 or upstream unreachable) — stopping Chromium cleanly.",
+                            f"VNC-LOGIN FAIL-CLOSED: upstream proxy relay failed for {bookmaker} — stopping Chromium cleanly.",
                             file=sys.stderr,
                             flush=True,
                         )
@@ -3591,7 +3586,7 @@ def _cmd_check_session(
             raise VncLoginFailure(f"PREFILL_PROXY_FAIL_CLOSED={fail_closed!r} must be '1'.", exit_code=10)
         relay_host = env.get("PREFILL_PROXY_RELAY_HOST", "127.0.0.1").strip()
         if relay_host != "127.0.0.1":
-            raise VncLoginFailure(f"PREFILL_PROXY_RELAY_HOST={relay_host!r} must be strictly '127.0.0.1'.", exit_code=10)
+            raise VncLoginFailure("PREFILL_PROXY_RELAY_HOST must be strictly '127.0.0.1' (configured value redacted).", exit_code=10)
 
         if local_info["profile_exists"] and not local_info["perms_ok"]:
             base_payload["status"] = "needs_attention"

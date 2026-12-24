@@ -193,6 +193,8 @@ _PILOT_DDL: tuple[str, ...] = (
         first_at REAL NOT NULL,last_at REAL NOT NULL,repeats INTEGER NOT NULL,
         match_name TEXT NOT NULL,market TEXT NOT NULL,books TEXT NOT NULL,legs TEXT NOT NULL,
         ledger_op_id TEXT, UNIQUE(episode_id,attempt_id,mode,status,reason,config_hash,legs)) STRICT""",
+    "CREATE TABLE IF NOT EXISTS pilot_sync_epoch(id INTEGER PRIMARY KEY CHECK(id=1), cutoff REAL NOT NULL) STRICT",
+    "CREATE TABLE IF NOT EXISTS pilot_routes(attempt_id TEXT PRIMARY KEY,proxy_revision TEXT NOT NULL) STRICT",
     'CREATE INDEX IF NOT EXISTS pilot_decisions_time ON pilot_decisions(last_at DESC)',
     'CREATE INDEX IF NOT EXISTS pilot_decisions_attempt ON pilot_decisions(attempt_id)',
     'CREATE TABLE IF NOT EXISTS pilot_history_errors(id INTEGER PRIMARY KEY, errors INTEGER NOT NULL) STRICT',
@@ -527,6 +529,9 @@ class PilotStore:
                             initial['books'][scope]['exposure_eur'] = cents // 100
                     self._conn.execute('DROP TABLE pilot_exposure_limits')
                 self._conn.execute('INSERT OR IGNORE INTO pilot_policy VALUES(1,?)', (json.dumps(initial),))
+                # Older broker versions supplied EUR and timestamps even when the observation lacked them.
+                self._conn.execute('INSERT OR IGNORE INTO pilot_sync_epoch VALUES(1,?)', (now,))
+                self.sync_epoch = self._conn.execute('SELECT cutoff FROM pilot_sync_epoch').fetchone()[0]
                 cfg_row = self._conn.execute("SELECT * FROM pilot_config WHERE id = 1").fetchone()
                 if cfg_row is None:
                     ah_seed = secrets.token_hex(16)
@@ -1478,6 +1483,8 @@ class PilotStore:
                 if raw_checked is None:
                     raw_checked = snapshot.get("checked_at")
                 checked_at = parse_timestamp_float(raw_checked)
+                if snapshot.get("currency") != "EUR" or checked_at is None:
+                    bal_minor = None
                 if checked_at is None:
                     checked_at = now
                 last_login_at = parse_timestamp_float(snapshot.get("last_login_at"))
@@ -1670,7 +1677,7 @@ class PilotStore:
                         int(sess.logged_in),
                         int(sess.needs_attention),
                         sess.attention_reason,
-                        sess.balance_minor,
+                        sess.balance_minor if sess.currency == "EUR" and sess.checked_at is not None else None,
                         sess.checked_at,
                         last_login,
                         int(sess.login_active),
@@ -1995,6 +2002,12 @@ class PilotStore:
             except (sqlite3.Error, TypeError, ValueError):
                 self._history_error()
 
+    def record_route(self, attempt_id, revision):
+        if not isinstance(revision, str) or not re.fullmatch('[a-f0-9]{32}', revision):
+            raise ValueError('invalid_revision')
+        with self._lock, self._conn:
+            self._conn.execute('INSERT INTO pilot_routes VALUES(?,?)', (attempt_id, revision))
+
     def history(self, *, bookmaker='', match='', status='', reason='', offset=0):
         with self._lock:
             filters, params = [], []
@@ -2004,9 +2017,20 @@ class PilotStore:
                     filters.append('instr(lower('+col+'),lower(?))>0')
                     params.append(value)
             where = ' WHERE '+' AND '.join(filters) if filters else ''
-            rows = self._conn.execute('SELECT d.*,a.execution_id journal_id,a.status result,a.finished_at '
-                'FROM pilot_decisions d LEFT JOIN pilot_attempts a ON d.attempt_id=a.attempt_id' + where +
-                ' ORDER BY d.last_at DESC,d.decision_id DESC LIMIT 51 OFFSET ?', (*params,int(offset))).fetchall()
+            # Pre-R45 attempts have no decision. Never infer a decision, config or receipt for them.
+            rows = self._conn.execute("""WITH timeline AS (
+                SELECT * FROM pilot_decisions UNION ALL
+                SELECT NULL,NULL,p.attempt_id,p.mode,p.status,p.anomaly_code,NULL,
+                       p.started_at,coalesce(p.finished_at,p.started_at),1,p.match_name,p.market,
+                       p.leg1_bookmaker||','||p.leg2_bookmaker,
+                       json_array(json_object('bookmaker',p.leg1_bookmaker,'planned_cents',p.leg1_stake_cents),
+                                  json_object('bookmaker',p.leg2_bookmaker,'planned_cents',p.leg2_stake_cents)),
+                       p.leg1_bt_op_id FROM pilot_attempts p WHERE NOT EXISTS
+                       (SELECT 1 FROM pilot_decisions x WHERE x.attempt_id=p.attempt_id))
+                SELECT d.*,a.execution_id journal_id,a.status result,a.finished_at,r.proxy_revision
+                FROM timeline d LEFT JOIN pilot_attempts a ON d.attempt_id=a.attempt_id
+                LEFT JOIN pilot_routes r ON r.attempt_id=d.attempt_id""" + where +
+                ' ORDER BY d.last_at DESC,d.decision_id DESC,d.attempt_id DESC LIMIT 51 OFFSET ?', (*params,int(offset))).fetchall()
             errors = self._conn.execute('SELECT coalesce(sum(errors),0) FROM pilot_history_errors').fetchone()[0]
             return dict(errors=errors+getattr(self,'_unflushed_errors',0),more=len(rows)>50,
                         rows=[dict(dict(row),legs=json.loads(row['legs'])) for row in rows[:50]])

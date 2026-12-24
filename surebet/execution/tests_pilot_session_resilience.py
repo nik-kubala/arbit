@@ -461,10 +461,10 @@ class TestPilotSessionKeeper(unittest.TestCase):
         sleeps: list[float] = []
         bridge = _FakeSessionBridge()
         bridge.keepalive_replies["FortunaSK"] = [
-            {"ok": True, "bookmaker": "FortunaSK", "status": "logged_in", "logged_in": True, "balance_minor": 7350}
+            {"ok": True, "bookmaker": "FortunaSK", "status": "logged_in", "logged_in": True, "currency": "EUR", "checked_at": now, "balance_minor": 7350}
         ]
         bridge.keepalive_replies["NikeSK"] = [
-            {"ok": True, "bookmaker": "NikeSK", "status": "logged_in", "logged_in": True, "balance_minor": 8120}
+            {"ok": True, "bookmaker": "NikeSK", "status": "logged_in", "logged_in": True, "currency": "EUR", "checked_at": now, "balance_minor": 8120}
         ]
         with PilotStore(":memory:", clock=lambda: now) as store:
             for bm in ("FortunaSK", "NikeSK"):
@@ -610,7 +610,7 @@ class TestPilotSessionKeeper(unittest.TestCase):
                     "relogin_attempted": True,
                     "auto_relogin_status": "ok",
                     "auto_relogin_reason": "ok",
-                    "balance_minor": 9100,
+                    "currency": "EUR", "checked_at": now, "balance_minor": 9100,
                 }
             ]
             bridge.keepalive_replies["NikeSK"] = [
@@ -1638,7 +1638,7 @@ class TestR32TransientDefersAndFailClosed(unittest.TestCase):
                 with self.subTest(bookmaker=bk, case=label), PilotStore(":memory:", clock=lambda: now) as store:
                     store.update_session_state(
                         bk,
-                        {"status": "logged_in", "logged_in": True, "last_checked_at": now - 1300.0, "balance_minor": 3450},
+                        {"status": "logged_in", "logged_in": True, "last_checked_at": now - 1300.0, "currency": "EUR", "balance_minor": 3450},
                         now_ts=now - 1300.0,
                     )
                     bridge = _FakeSessionBridge()
@@ -1686,7 +1686,7 @@ class TestR32TransientDefersAndFailClosed(unittest.TestCase):
         with PilotStore(":memory:", clock=lambda: now) as store:
             store.update_session_state(
                 "Synottip",
-                {"status": "logged_in", "logged_in": True, "last_checked_at": now - 1300.0, "balance_minor": 9999},
+                {"status": "logged_in", "logged_in": True, "last_checked_at": now - 1300.0, "currency": "EUR", "balance_minor": 9999},
                 now_ts=now - 1300.0,
             )
             bridge = _FakeSessionBridge()

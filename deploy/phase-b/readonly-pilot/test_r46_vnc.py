@@ -1,0 +1,314 @@
+"""R46 regression tests: vnc-login-profile must never disclose the upstream proxy
+host/IP/port/auth in any output channel (branch errors, JSON payloads, relay logs,
+owner summaries). Redaction is output-only: the in-memory route keeps its working
+credentials so the fail-closed loopback relay still connects upstream."""
+from __future__ import annotations
+
+import argparse
+import errno
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+PILOT_DIR = Path(__file__).resolve().parent
+VNC_LOGIN_PATH = PILOT_DIR / "bin" / "vnc-login-profile"
+
+BOOKMAKER = "FortunaSK"
+DIRECT_BOOKMAKER = "TipsportSK"
+UPSTREAM_HOST = "198.51.100.77"  # TEST-NET-2: public, passes production host validation
+UPSTREAM_PORT = 8080
+UPSTREAM_USER = "r46_upstream_user"
+UPSTREAM_PASSWORD = "r46_upstream_secret_value"
+RELAY_SENTINEL = "203.0.113.99"  # TEST-NET-3 sentinel for a misconfigured relay host
+
+LOCK_ENV = {
+    "PHASE_B_LIVE_EXECUTION": "0",
+    "PHASE_B_READONLY_ONLY": "1",
+    "SUREBET_PHASE_B_ALLOW_DIRECT": "0",
+    "PREFILL_PROXY_FAIL_CLOSED": "1",
+    "PREFILL_PROXY_RELAY_HOST": "127.0.0.1",
+}
+
+
+def _load_script_module(path: Path, name: str):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def _write_0600_json(path: Path, payload: object) -> Path:
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    os.chmod(path, 0o600)
+    return path
+
+
+def _write_healthy_proc_files(td: Path) -> tuple[Path, Path]:
+    meminfo = td / "meminfo"
+    meminfo.write_text(
+        """MemTotal:       32768000 kB
+MemAvailable:   20971520 kB
+""",
+        encoding="utf-8",
+    )
+    cpu_psi = td / "cpu.pressure"
+    cpu_psi.write_text(
+        """some avg10=1.20 avg60=1.10 avg300=1.00 total=100
+""",
+        encoding="utf-8",
+    )
+    return meminfo, cpu_psi
+
+
+def _write_fake_chrome(path: Path, capture_file: Path) -> Path:
+    lines = [
+        f"#!{sys.executable}",
+        "import json, pathlib, sys",
+        f"pathlib.Path({str(capture_file)!r}).write_text(json.dumps({{'argv': sys.argv[1:]}}), encoding='utf-8')",
+    ]
+    path.write_text(chr(10).join(lines) + chr(10), encoding="utf-8")
+    os.chmod(path, 0o755)
+    return path
+
+
+def _clean_env(overrides: dict[str, str] | None = None) -> dict[str, str]:
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": os.environ.get("HOME", "/tmp"),
+        "LC_ALL": "C",
+        **LOCK_ENV,
+    }
+    if overrides:
+        env.update(overrides)
+    return env
+
+
+def _run_cli(args: list[str], env: dict[str, str] | None = None, timeout: int = 30) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-B", str(VNC_LOGIN_PATH), *args],
+        capture_output=True,
+        text=True,
+        env=env if env is not None else _clean_env(),
+        timeout=timeout,
+        check=False,
+    )
+
+
+def _proxy_entry(host: str, port: int) -> dict[str, object]:
+    return {
+        "mode": "proxy",
+        "type": "http",
+        "host": host,
+        "port": port,
+        "username": UPSTREAM_USER,
+        "password": UPSTREAM_PASSWORD,
+    }
+
+
+class R46VncUpstreamRedactionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.mod = _load_script_module(VNC_LOGIN_PATH, "_r46_vnc_login_profile")
+
+    def _assert_no_upstream_disclosure(self, text: str, host: str, port: int) -> None:
+        self.assertNotIn(f"{host}:{port}", text)
+        self.assertNotIn(f":{port}", text)
+        self.assertNotIn(UPSTREAM_USER, text)
+        self.assertNotIn(UPSTREAM_PASSWORD, text)
+        self.assertNotIn("auth=yes", text)
+        self.assertNotIn("has_auth", text)
+
+    def _assert_unreachable_redacted(self, exc: Exception) -> None:
+        self.assertEqual(getattr(exc, "exit_code", None), 13)
+        msg = str(exc)
+        self.assertIn("UNREACHABLE", msg)
+        self.assertIn(BOOKMAKER, msg)
+        self.assertNotIn(UPSTREAM_HOST, msg)
+        self.assertNotIn(str(UPSTREAM_PORT), msg)
+        self.assertNotIn("://", msg)
+        self.assertNotIn(UPSTREAM_USER, msg)
+        self.assertNotIn(UPSTREAM_PASSWORD, msg)
+
+    def test_unreachable_branch_errors_redact_upstream_endpoint(self) -> None:
+        mod = self.mod
+        with tempfile.TemporaryDirectory() as td:
+            cfg = _write_0600_json(Path(td) / "proxy.json", {BOOKMAKER: _proxy_entry(UPSTREAM_HOST, UPSTREAM_PORT)})
+
+            # (a) getaddrinfo/DNS failure branch.
+            with patch.object(mod.socket, "getaddrinfo", side_effect=socket.gaierror(-2, "Name or service not known")):
+                with self.assertRaises(mod.VncLoginFailure) as ctx:
+                    mod.load_and_verify_proxy_route(str(cfg), BOOKMAKER)
+            self._assert_unreachable_redacted(ctx.exception)
+
+            # (b) empty addrinfo branch.
+            with patch.object(mod.socket, "getaddrinfo", return_value=[]):
+                with self.assertRaises(mod.VncLoginFailure) as ctx:
+                    mod.load_and_verify_proxy_route(str(cfg), BOOKMAKER)
+            self._assert_unreachable_redacted(ctx.exception)
+
+            # (c) TCP connect failure branch.
+            class _RefusingSock:
+                def settimeout(self, _timeout: float) -> None:
+                    pass
+
+                def connect(self, _addr: object) -> None:
+                    raise OSError(errno.ECONNREFUSED, "Connection refused")
+
+                def close(self) -> None:
+                    pass
+
+            fake_addrinfos = [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (UPSTREAM_HOST, UPSTREAM_PORT))]
+            with patch.object(mod.socket, "getaddrinfo", return_value=fake_addrinfos):
+                with patch.object(mod.socket, "socket", new=lambda *a, **k: _RefusingSock()):
+                    with self.assertRaises(mod.VncLoginFailure) as ctx:
+                        mod.load_and_verify_proxy_route(str(cfg), BOOKMAKER)
+            self._assert_unreachable_redacted(ctx.exception)
+
+    def test_route_summary_dict_carries_no_upstream_fields(self) -> None:
+        mod = self.mod
+        with tempfile.TemporaryDirectory() as td:
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                srv.bind(("127.0.0.1", 0))
+                srv.listen(4)
+                port = srv.getsockname()[1]
+                cfg = _write_0600_json(Path(td) / "proxy.json", {BOOKMAKER: _proxy_entry("127.0.0.1", port)})
+                route, summary = mod.load_and_verify_proxy_route(str(cfg), BOOKMAKER, allow_loopback_proxy=True)
+                # Emitted summary: exact key set, zero upstream endpoint/auth fields.
+                self.assertEqual(summary, {"mode": "proxy", "bookmaker": BOOKMAKER, "tcp_reachable": True})
+                # In-memory route keeps working credentials (redaction is output-only).
+                self.assertEqual(route["host"], "127.0.0.1")
+                self.assertEqual(route["port"], port)
+                self.assertEqual(route["username"], UPSTREAM_USER)
+                self.assertEqual(route["password"], UPSTREAM_PASSWORD)
+            finally:
+                srv.close()
+
+            cfg_direct = _write_0600_json(Path(td) / "direct.json", {DIRECT_BOOKMAKER: {"mode": "direct"}})
+            route_d, summary_d = mod.load_and_verify_proxy_route(str(cfg_direct), DIRECT_BOOKMAKER)
+            self.assertEqual(route_d, {"mode": "direct", "bookmaker": DIRECT_BOOKMAKER})
+            self.assertEqual(summary_d, {"mode": "direct", "bookmaker": DIRECT_BOOKMAKER, "tcp_reachable": True})
+
+    def test_dry_run_cli_json_and_summary_redact_upstream(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            profiles = td_p / "profiles"
+            profiles.mkdir(mode=0o700)
+            passwd = td_p / "vnc.passwd"
+            passwd.write_bytes(b"12345678")
+            os.chmod(passwd, 0o600)
+            meminfo, cpu_psi = _write_healthy_proc_files(td_p)
+            lock_file = td_p / "ro.lock"
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                srv.bind(("127.0.0.1", 0))
+                srv.listen(4)
+                port = srv.getsockname()[1]
+                cfg = _write_0600_json(td_p / "proxy.json", {BOOKMAKER: _proxy_entry("127.0.0.1", port)})
+                base_args = [
+                    BOOKMAKER, "--dry-run", "--allow-loopback-proxy-for-test",
+                    "--proxy-config", str(cfg),
+                    "--profiles-root", str(profiles),
+                    "--passwd-file", str(passwd),
+                    "--meminfo", str(meminfo),
+                    "--cpu-psi", str(cpu_psi),
+                    "--lock-file", str(lock_file),
+                ]
+                # JSON channel (dry-run preflight payload).
+                r_json = _run_cli([*base_args, "--json"])
+                self.assertEqual(r_json.returncode, 0, r_json.stderr)
+                payload = json.loads(r_json.stdout)
+                self.assertEqual(payload["proxy"], {"mode": "proxy", "bookmaker": BOOKMAKER, "tcp_reachable": True})
+                self._assert_no_upstream_disclosure(r_json.stdout + r_json.stderr, "127.0.0.1", port)
+                # Human summary channel.
+                r_txt = _run_cli(base_args)
+                self.assertEqual(r_txt.returncode, 0, r_txt.stderr)
+                self.assertIn("Fail-closed proxy", r_txt.stdout)
+                self.assertIn("REDACTED", r_txt.stdout)
+                self._assert_no_upstream_disclosure(r_txt.stdout + r_txt.stderr, "127.0.0.1", port)
+            finally:
+                srv.close()
+
+    def test_run_session_proxy_log_redacts_upstream(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            profiles = td_p / "profiles"
+            profiles.mkdir(mode=0o700)
+            lock_file = td_p / "ro.lock"
+            capture_file = td_p / "chrome_argv.json"
+            fake_chrome = _write_fake_chrome(td_p / "fake-chrome", capture_file)
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                srv.bind(("127.0.0.1", 0))
+                srv.listen(4)
+                port = srv.getsockname()[1]
+                cfg = _write_0600_json(td_p / "proxy.json", {BOOKMAKER: _proxy_entry("127.0.0.1", port)})
+                r = _run_cli(
+                    [
+                        "_run-session",
+                        "--bookmaker", BOOKMAKER,
+                        "--proxy-config", str(cfg),
+                        "--profiles-root", str(profiles),
+                        "--chrome-bin", str(fake_chrome),
+                        "--lock-file", str(lock_file),
+                        "--allow-loopback-proxy-for-test",
+                        "--skip-x11-check-for-test",
+                    ],
+                    env=_clean_env({"DISPLAY": ":99"}),
+                    timeout=30,
+                )
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn("VNC-LOGIN SESSION STARTED", r.stdout)
+                self.assertIn("REDACTED", r.stdout)
+                self._assert_no_upstream_disclosure(r.stdout + r.stderr, "127.0.0.1", port)
+                # Fail-closed relay wiring is preserved (loopback relay only).
+                argv = json.loads(capture_file.read_text(encoding="utf-8"))["argv"]
+                self.assertTrue(any(a.startswith("--proxy-server=http://127.0.0.1:") for a in argv))
+                self.assertIn("--proxy-bypass-list=<-loopback>", argv)
+            finally:
+                srv.close()
+
+    def test_relay_host_lock_errors_withhold_configured_value(self) -> None:
+        mod = self.mod
+        bad_env = dict(LOCK_ENV, PREFILL_PROXY_RELAY_HOST=RELAY_SENTINEL)
+
+        # Site 1: verify_safety_locks (start/status/stop preflight).
+        with self.assertRaises(mod.VncLoginFailure) as ctx:
+            mod.verify_safety_locks(bad_env, require_explicit_readonly=False)
+        self.assertEqual(ctx.exception.exit_code, 10)
+        self.assertIn("PREFILL_PROXY_RELAY_HOST", str(ctx.exception))
+        self.assertNotIn(RELAY_SENTINEL, str(ctx.exception))
+
+        # Site 1 via the real CLI (fails closed before any network access).
+        r = _run_cli(
+            [BOOKMAKER, "--dry-run", "--allow-loopback-proxy-for-test"],
+            env=_clean_env({"PREFILL_PROXY_RELAY_HOST": RELAY_SENTINEL}),
+        )
+        self.assertEqual(r.returncode, 10, r.stderr)
+        self.assertIn("PREFILL_PROXY_RELAY_HOST", r.stderr)
+        self.assertNotIn(RELAY_SENTINEL, r.stdout + r.stderr)
+
+        # Site 2: _cmd_check_session probe-mode lock re-verification.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "profiles"
+            root.mkdir()
+            args = argparse.Namespace(bookmaker=BOOKMAKER, profiles_root=str(root), probe_report=None, mode="probe")
+            with self.assertRaises(mod.VncLoginFailure) as ctx2:
+                mod._cmd_check_session(args, bad_env, unit_state_fn=lambda _u: "inactive", local_hostname="r46-test")
+            self.assertEqual(ctx2.exception.exit_code, 10)
+            self.assertIn("PREFILL_PROXY_RELAY_HOST", str(ctx2.exception))
+            self.assertNotIn(RELAY_SENTINEL, str(ctx2.exception))
+
+
+if __name__ == "__main__":
+    unittest.main()

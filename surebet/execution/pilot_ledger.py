@@ -976,6 +976,65 @@ class PilotLedgerBridge:
                     amounts[_BT_BOOK_TO_CANON[key]] = amount
         return amounts
 
+    def sync_live_account(self, session, *, max_age_sec=600):
+        """One observation, one atomic journal command. Never book over unresolved risk."""
+        from ..inspector.redesign import bettracker_accounts as accounts
+        from .pilot_contracts import PilotSessionStatus
+
+        value, checked = session.balance_minor, session.checked_at
+        if (session.bookmaker not in LIVE_CAPABILITIES or not session.logged_in
+                or session.status != PilotSessionStatus.LOGGED_IN or session.needs_attention
+                or session.manual_vnc_required or session.login_active or session.currency != 'EUR'
+                or type(value) is not int or not 0 <= value <= _bt_cmd.MAX_INT
+                or type(checked) not in (float, int) or not math.isfinite(checked)):
+            raise ValueError('invalid_session')
+        observed = round(checked * 1_000_000)
+        book = _CANON_TO_BT_BOOK[session.bookmaker]
+        source = 'live_session_sync'
+        rid = deterministic_pilot_uuid4(book, f'{source}:{observed}')
+        digest = _bt_cmd.digest([source, book, observed, value])
+        with self._ledger.locked(write=True) as db:
+            now = self._now_us()
+            if not 0 <= now - observed <= min(600, max_age_sec) * 1_000_000:
+                raise ValueError('stale_session')
+            rows = db.execute("SELECT * FROM accounts WHERE book=? AND currency='EUR' AND status!='closed'", (book,)).fetchall()
+            if len(rows) > 1 or (rows and (rows[0]['scale'] != 2 or rows[0]['status'] == 'restricted')):
+                raise ValueError('account_conflict')
+            cmd = dict(request_id=rid, expected={}, action=source, data={})
+            tx = _bt_journal.Transaction(db, 'owner', cmd, now)
+            if rows:
+                row = rows[0]
+                tx.account = row['id']
+                if (row['reconciled_us'] or 0) > observed:
+                    raise ValueError('superseded')
+                if db.execute('SELECT 1 FROM entries x JOIN events e ON e.seq=x.seq WHERE x.account=? AND e.effective_us>?',
+                              (tx.account, observed)).fetchone():
+                    raise ValueError('newer_entry')
+                sums = accounts._sums(db, tx.account)
+                if sums['held'] or sums['open_cost'] or db.execute(
+                        "SELECT 1 FROM tickets WHERE account=? AND submission IN ('unknown','intent_recorded','attempted')",
+                        (tx.account,)).fetchone():
+                    raise ValueError('exposure')
+                if db.execute('SELECT 1 FROM commands WHERE request_id=?', (rid,)).fetchone():
+                    if row['status'] == 'active' and row['reconciled_us'] == observed and sums['cash'] == value:
+                        return
+                    raise ValueError('observation_conflict')
+            else:
+                accounts.apply(tx, 'account', dict(book=book, alias='EUR', currency='EUR', scale=2))
+            data = dict(account=tx.account, reason=source, statement_minor=value, observed_us=observed,
+                        evidence=dict(source=source, reference=rid, type='session_observation'))
+            result = accounts.apply(tx, 'reconcile', data)
+            if not result['matched']:
+                accounts._adjust(tx, dict(data, review=result['review'], difference_minor=result['difference_minor']),
+                                 effective_us=observed)
+                if not accounts.apply(tx, 'reconcile', data)['matched']:
+                    raise ValueError('reconcile_failed')
+            if not rows or rows[0]['status'] != 'active':
+                accounts.apply(tx, 'account_status', dict(data, status='active'))
+            tx.finish()
+            db.execute('INSERT INTO commands VALUES(?,?,?,?,?)', (rid, 'owner', digest, now, _json({'source': source})))
+            _bt_journal.verify(db)
+
     def live_blockers(self, books, *, now_us: int | None = None, max_age_us: int | None = None) -> list[str]:
         """Fail-closed LIVE gate codes for the requested books' EUR ledger accounts.
 

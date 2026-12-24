@@ -1,0 +1,13 @@
+[Unit]
+Description=Phase B execution route commit (exec only)
+
+[Socket]
+ListenStream=/run/surebet-phase-b-broker/route.sock
+SocketUser=surebet-exec
+SocketMode=0600
+Accept=yes
+RemoveOnStop=yes
+MaxConnections=1
+
+[Install]
+WantedBy=sockets.target

@@ -44,6 +44,7 @@ from urllib.parse import parse_qsl, urlsplit
 from zoneinfo import ZoneInfo
 
 from ..execution.pilot_contracts import (
+    LIVE_CAPABILITIES,
     AUTO_RELOGIN_BOOKMAKERS,
     AUTO_RELOGIN_BOOKMAKERS_SET,
     PILOT_ACTIVE_HOURS_START_LOCAL,
@@ -746,6 +747,8 @@ def normalize_check_session_payload(
         if last_login_at is None:
             last_login_at = checked_at
         bal_minor, bal_eur, bal_display = _parse_balance(raw)
+        if raw.get('currency') != 'EUR' or not (_parse_timestamp(raw.get('checked_at')) or _parse_timestamp(raw.get('last_checked_at'))):
+            bal_minor = bal_eur = bal_display = None
     else:
         bal_minor, bal_eur, bal_display = None, None, None
 
@@ -2562,6 +2565,35 @@ def register_pilot_routes(
             raise PilotApiError(503, "unavailable", "Stav pilota nie je dostupný.")
         return _format_status(raw)
 
+    def _proxy_status(action, data):
+        if exec_client is None:
+            raise PilotApiError(503, 'unavailable')
+        if action != 'status':
+            data['blocked'] = [b for b in SESSION_BOOKMAKERS if (s := store.get_session(b)).needs_attention
+                               or s.manual_vnc_required or s.login_active]
+        response = exec_client.call({'op': 'chrome_proxy', 'action': action, 'data': data}, timeout_sec=280)
+        if not response.get('ok'):
+            raise PilotApiError(409, 'proxy_refused', 'Operácia odmietnutá. Skontroluj stav slotu a revíziu.')
+        # Only the broker sees the decrypted route. Join slot liveness with persisted session gates.
+        for book, row in response['routes'].items():
+            session = store.get_session(book)
+            if session.manual_vnc_required or session.needs_attention:
+                reason = session.attention_reason
+                reason = reason if reason in ('challenge_2fa','captcha','waf','transport_error','access_denied') else 'needs_attention'
+            elif session.login_active or not session.logged_in:
+                reason = 'logged_out'
+            elif (not session.checked_at or session.checked_at <= row['observed_after']
+                  or not 0 <= clock() - session.checked_at <= session_max_age_sec):
+                reason = 'stale_session'
+            else:
+                reason = ''
+            row['session'] = reason or 'logged_in'
+            row['ready'] = not reason and row['slot'] == 'ready' and not row['stopped']
+        return response
+
+    def _proxy(action, data):
+        return _json_reply(200, _proxy_status(action, data))
+
     def _handle_get(path: str, raw_query: str, q: dict[str, str], headers: Any):
         # 1) Auth ALWAYS runs first (uniform 403 on any /api/pilot/* path).
         if not _is_authorized(headers, netloc, origin, auth_path, post=False):
@@ -2571,6 +2603,9 @@ def register_pilot_routes(
         try:
             if _has_unsafe_path_chars(path):
                 return _json_reply(400, {"error": "invalid_request", "detail": "Neplatná cesta."})
+
+            if path == f'{PREFIX}/chrome-proxy' and not raw_query and not q:
+                return _proxy('status', {})
 
             # GET /api/pilot/status
             if path == f"{PREFIX}/status":
@@ -2800,6 +2835,44 @@ def register_pilot_routes(
                 return _json_reply(400, {"error": "invalid_request"})
 
             # Route match BEFORE parsing body only for unknown paths? Parse strict JSON first for valid endpoints.
+            if path in (f'{PREFIX}/sync-accounts', f'{PREFIX}/chrome-proxy'):
+                try:
+                    body = _parse_json_object(raw_bytes)
+                except (ValueError, RecursionError):
+                    raise PilotApiError(400, 'invalid_request') from None
+                with _manual_session('maintenance', ''):
+                    auth_cb()
+                    cfg = store.get_config()
+                    if cfg.live_enabled or not cfg.dry_run or store.pending_submits():
+                        raise PilotApiError(409, 'live_armed')
+                    if path.endswith('/chrome-proxy'):
+                        action = body.pop('action', None)
+                        if action not in ('save','validate','recycle') or not body.keys() <= {
+                                'book','affected','revision','sealed','shared'}:
+                            raise PilotApiError(400, 'invalid_request')
+                        _invalidate_exec_health_cache()
+                        return _proxy(action, body)
+                    if body and (body.keys() != {'book'} or not isinstance(body['book'], str)
+                                 or body['book'] not in LIVE_CAPABILITIES):
+                        raise PilotApiError(400, 'invalid_bookmaker')
+                    current = _proxy_status('status', {})['routes']
+                    result = {}
+                    for book in ([body['book']] if body else LIVE_CAPABILITIES):
+                        auth_cb()
+                        try:
+                            route = current.get(book)
+                            session = store.get_session(book)
+                            if (not route or route['stopped'] or route['session'] != 'logged_in'
+                                    or not session.checked_at or session.checked_at <= store.sync_epoch):
+                                raise ValueError
+                            pilot_service.ledger_bridge.sync_live_account(session, max_age_sec=session_max_age_sec)
+                            result[book] = 'active'
+                        except ValueError:
+                            result[book] = 'skipped'
+                        except Exception:
+                            log.warning('pilot ledger sync unavailable book=%s', book)
+                            result[book] = 'unavailable'
+                    return _json_reply(200, {'results': result})
             if path == f'{PREFIX}/live-policy':
                 with session_lock:
                     auth_cb()

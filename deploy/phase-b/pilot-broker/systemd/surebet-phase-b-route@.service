@@ -1,0 +1,23 @@
+[Unit]
+Description=Atomic execution route commit
+
+[Service]
+ExecStart=/usr/bin/python3 -IB /opt/surebet-phase-b/current/deploy/phase-b/pilot-broker/phaseb-route-write
+StandardInput=socket
+StandardOutput=socket
+StandardError=null
+Slice=surebet-phase-b.slice
+MemorySwapMax=0
+MemoryMax=64M
+TasksMax=8
+UMask=0077
+RuntimeMaxSec=10
+LimitCORE=0
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+ReadWritePaths=/etc/surebet-phase-b
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE

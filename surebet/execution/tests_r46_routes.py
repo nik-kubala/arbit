@@ -1,0 +1,96 @@
+"""Local-only route transaction tests. No DNS, sockets, Chrome or operator settings."""
+import json
+import os
+import runpy
+import stat
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+from types import SimpleNamespace
+
+from . import chrome_routes as cr
+
+DEPLOY = Path(__file__).resolve().parents[2] / 'deploy/phase-b/pilot-broker'
+
+
+class RoutesTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.path = root / 'proxy.json'
+        self.old = dict(scheme='https', host='original.invalid', port=9000, username='example', password='synthetic')
+        self.new = dict(self.old, host='updated.invalid')
+        self.path.write_text(json.dumps(dict(FortunaSK=self.old, NikeSK=self.old, TipsportSK=dict(mode='direct'))))
+        self.path.chmod(0o600)
+        self.commit = runpy.run_path(str(DEPLOY / 'phaseb-route-write'))['commit']
+        handler = runpy.run_path(str(DEPLOY / 'phaseb-exec-broker'))['ExecBrokerHandler']
+        self.handler = handler(audit_dir=root / 'audit', proxy_config=str(self.path),
+                               profiles_dir=root, lock_file=str(root / 'test.lock'), env={})
+        self.routes = self.handler._routes
+        self.events = []
+        self.pool = SimpleNamespace(_slots={b:SimpleNamespace(state='off') for b in self.handler._browsers._slots},
+            close_slot=lambda b,reason:self.events.append(('close',b)))
+
+    def test_legacy_http_not_contacted(self):
+        with patch.object(cr.socket, 'getaddrinfo') as lookup:
+            with self.assertRaises(ValueError):
+                cr.validate(dict(self.old,scheme='http'), self.routes.probe)
+            lookup.assert_not_called()
+
+    def test_compare_swap_and_permissions(self):
+        rev, stamp, _, _ = self.routes._snapshot()
+        self.commit(self.path,os.getuid(),stamp,{'NikeSK':self.new})
+        self.assertEqual(stat.S_IMODE(self.path.stat().st_mode),0o600)
+        self.assertNotEqual(rev, self.routes.revision(['NikeSK']))
+        with self.assertRaises(ValueError):
+            self.commit(self.path,os.getuid(),stamp,{'NikeSK':self.old})
+        with self.assertRaises(ValueError):
+            self.commit(self.path,os.getuid(),self.routes._snapshot()[1],{'NikeSK':dict(mode='direct')})
+        self.assertTrue(self.routes._snapshot()[2]['NikeSK']==self.new)
+
+    def test_sequential_recycle_stops_on_failure(self):
+        rev = self.routes.revision(['NikeSK'])
+        data = dict(book='NikeSK', affected=['FortunaSK','NikeSK'], shared=True, revision=rev,sealed='sealed')
+        def reopen(b):
+            self.events.append(('reopen',b))
+            return b != 'NikeSK'
+        def save(expected, changes):
+            self.commit(self.path,os.getuid(),expected,changes)
+        with patch.object(cr,'validate'), patch.object(cr,'write',save), patch.object(self.routes,'_open',return_value=self.new), patch.object(self.routes,'_public',return_value='key'):
+            with self.assertRaises(ValueError):
+                self.routes.change(self.pool,'save',dict(data,affected=['NikeSK']),reopen)
+            status=self.routes.change(self.pool,'save',data,reopen)
+            self.assertEqual(self.events,[('close','FortunaSK'),('reopen','FortunaSK'),('close','NikeSK'),('reopen','NikeSK'),('close','NikeSK')])
+            self.assertTrue(status['routes']['NikeSK']['stopped'])
+            self.assertFalse(any(x in json.dumps(status) for x in ('synthetic','invalid','9000','username','password')))
+            with self.assertRaises(ValueError):
+                self.routes.revision(['NikeSK'])
+            self.assertEqual(self.routes.revision(['FortunaSK']),status['revision'])
+            self.assertEqual(self.routes._snapshot()[2]['NikeSK']['scheme'],'https')
+
+    def test_invalid_route_or_attempt_never_writes(self):
+        req = dict(op='chrome_proxy',action='recycle',data=dict(book='NikeSK',revision=self.routes.revision(['NikeSK']),affected=['NikeSK']))
+        with patch.object(cr,'validate',side_effect=ValueError('synthetic')), patch.object(cr,'write') as write:
+            self.assertNotIn('synthetic',json.dumps(self.handler.handle(req)))
+            self.handler._active_attempt_id='busy'
+            self.assertEqual(self.handler.handle(req)['http_status'],409)
+            write.assert_not_called()
+            again = cr.Routes(self.path, self.routes.journal, self.routes.probe)
+            self.assertEqual(again._states()[0], {'NikeSK':'failed'})
+            with self.assertRaises(ValueError):
+                again.revision(['NikeSK'])
+
+    def test_first_failure_stops_group(self):
+        books = ['FortunaSK','NikeSK']
+        data = dict(book=books[0], affected=books, shared=True, revision=self.routes.revision(books))
+        calls = []
+        with patch.object(cr, 'validate'), patch.object(self.routes,'_public',return_value='key'):
+            status = self.routes.change(self.pool,'recycle',data,calls.append)
+        self.assertEqual(calls,books[:1])
+        self.assertTrue(status['partial_failure'])
+        for book in books:
+            self.assertIn(('close',book),self.events)
+            with self.assertRaises(ValueError):
+                self.routes.revision([book])

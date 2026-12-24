@@ -302,7 +302,7 @@ def _pilot_get_target(raw_target: str) -> tuple[str | None, bool]:
     segments = rel.split("/")
     if any(not seg or ".." in seg or seg == "." for seg in segments):
         raise ValueError("invalid_segment")
-    if segments == ["status"]:
+    if segments in (["status"], ["chrome-proxy"]):
         if sep or raw_query:
             raise ValueError("unexpected_query")
         return raw_path, False
@@ -359,7 +359,7 @@ def _pilot_post_target(raw_target: str) -> str | None:
     segments = rel.split("/")
     if any(not seg or ".." in seg or seg == "." for seg in segments):
         raise ValueError("invalid_segment")
-    if segments in (["config"], ["live-policy"], ["emergency-stop"], ["sessions", "keepalive"]):
+    if segments in (["config"], ["sync-accounts"], ["chrome-proxy"], ["live-policy"], ["emergency-stop"], ["sessions", "keepalive"]):
         return raw_path
     if len(segments) == 3 and segments[0] == "session" and segments[2] in PILOT_SESSION_ACTIONS:
         if not _PILOT_BOOKMAKER_RE.fullmatch(segments[1]):
@@ -1236,7 +1236,7 @@ def make_server(app: AppState, host: str = "127.0.0.1", port: int = 18795) -> Th
             if raw is None:
                 self._json(err_code, err_body)
                 return True
-            timeout = 60.0 if target == "/api/pilot/sessions/keepalive" else 45.0
+            timeout = 290.0 if target == "/api/pilot/chrome-proxy" else (60.0 if target == "/api/pilot/sessions/keepalive" else 45.0)
             code, body = app.upstream.pilot_json("POST", target, raw, auth=auth, timeout=timeout)
             self._send(code, body)
             return True

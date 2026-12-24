@@ -1053,6 +1053,23 @@ describe("Offline reliability: status, audit list & image decoding", () => {
   const ready = () => makeStatusPayload({ nike: { status: "logged_in", logged_in: true } });
   const pilotFor = (fetchFn) => createPilotController({ getAuthKey: () => VALID_KEY, fetchFn });
 
+  it('renders policy, prior attempts, route status and account controls immediately', withDomAndBlobMocks(async () => {
+    const books = Object.fromEntries(['NikeSK','Tipos','Synottip','MonacoBetSK','TipsportSK','FortunaSK']
+      .map(book=>[book,{enabled:true,daily:5,max_eur:25,exposure_eur:125}]));
+    const pilot = pilotFor(async url=>jsonResponse(200,url.includes('/history') ? {
+      rows:[{mode:'DRY_RUN',match_name:'Earlier fixture',legs:[],proxy_revision:'opaque-rev'}]
+    } : url.includes('chrome-proxy') ? {routes:{NikeSK:{protocol:'https',affected:['NikeSK']}}} :
+      url.includes('/status') ? {...ready(),live_policy:{books,min_roi_bp:100,global_eur:400}} : {items:[]}));
+    await pilot.load();
+    const section = pilot.renderSection();
+    for (const book of Object.keys(books)) assert.ok(attr(section,'data-sync-book',book));
+    assert.ok(attr(section,'data-route-book','NikeSK'));
+    assert.match(attr(section,'data-policy','live').textContent,/Týždeň 4/);
+    assert.match(attr(section,'data-history','automation').textContent,/Earlier fixture.*opaque-rev/s);
+    assert.doesNotMatch(section.textContent,/Max vklad: 15/);
+    pilot.wipe();
+  }));
+
   it("only the newest status and audit list paint even if abort was ignored", withDomAndBlobMocks(async () => {
     const pending = [];
     const pilot = pilotFor(() => new Promise((resolve) => pending.push(resolve)));

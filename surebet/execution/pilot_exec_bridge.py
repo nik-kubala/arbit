@@ -340,7 +340,10 @@ def _deserialize_session_health(bookmaker: str, raw: Mapping[str, Any], *, now_t
         status = PilotSessionStatus.LOGGED_OUT
         eff_in = False
     bal_minor = _parse_minor_cents(raw.get("balance_minor")) if eff_in else None
-    checked_at = _finite_float_or_none(raw.get("checked_at")) or now
+    checked_at = _finite_float_or_none(raw.get("checked_at"))
+    if not checked_at or raw.get("currency") != "EUR":
+        bal_minor = None
+    checked_at = checked_at or now
     return SessionHealthResult(
         bookmaker=bookmaker,
         status=status,
@@ -750,7 +753,9 @@ class UnixSocketExecAuditStore:
             raise PilotUnavailableError(err, detail)
         adir = Path(str(resp.get("audit_dir") or (self.audit_root / aid)))
         recv_at = _finite_float_or_none(resp.get("exec_broker_received_at"))
-        return RemoteExecAuditSession(self._client, aid, adir, exec_broker_received_at=recv_at)
+        session = RemoteExecAuditSession(self._client, aid, adir, exec_broker_received_at=recv_at)
+        session.proxy_revision = resp.get('proxy_revision')
+        return session
 
     def enforce_retention(self, *, protect_attempt_ids: set[str] | frozenset[str] = frozenset()) -> list[str]:
         # Retention is executed inside surebet-exec during finish_attempt.
