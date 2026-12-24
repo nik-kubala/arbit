@@ -1647,6 +1647,28 @@ def test_native_signoff() -> None:
             with patch.dict(st.SIGNOFFS, {(sport, "native_label"): {}}):
                 check(sport, "h2h", legs, "unverified")
 
+    # Rovnaký názov oboch strán. Stranu dokazuje natívny box, nie názov celého trhu.
+    from dataclasses import asdict
+    from .bookmakers.tipsport.mapping import classify_verdict
+
+    for sport, typ, title, market in (
+        ("soccer", "ufo:mtyp:00-10", "Alpha počet gólov 0.5", "home_totals_0.5"),
+        ("handball", "ufo:mtyp:0y-06", "Alpha počet gólov v zápase 0.5", "home_rt_totals_0.5"),
+    ):
+        peer = leg("FortunaSK", typ, title, "Menej ako 0.5", "under",
+                   dict(win, family="totals", scope="regulation", side="home", unit="goals", line=0.5))
+        code, label = "TOTAL_PARTICIPANT-1/1", "Počet gólov tímu v zápase"
+        for box, side in (("Alpha", "home"), ("Beta", "away"), ("Unknown", None), ("Conflict", None), (None, None)):
+            mapped = classify_verdict(sport, code, label, ["1", "2"], segment=box,
+                                      names=["Viac ako 0.5", "Menej ako 0.5"],
+                                      known={"Alpha": "home", "Beta": "away", "Conflict": None})
+            if side is None:
+                assert mapped.semantics is None
+                continue
+            assert mapped.semantics.side == side
+            pick = leg("TipsportSK", code, label, "Viac ako 0.5", mapped.roles["1"], asdict(mapped.semantics))
+            check(sport, market, [pick, peer], "verified" if side == "home" else "incompatible")
+
     sets = dict(win, family="handicap", scope="na", unit="sets", line=2.5)
     fa = leg("FortunaSK", "ufo:mtyp:0m-01", "Handicap setov v zápase 2.5", "Alpha +2.5", "home", sets)
     ta = leg("Tipos", "9", "Sety - Handicap", "Tím 2 (-2.5)", "away", sets)

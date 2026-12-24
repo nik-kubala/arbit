@@ -155,6 +155,21 @@ Odkazy v každom riadku smerujú do `surebet/bookmakers/<zdroj>/mapping.py` na R
 | tipos | `9` „Sety - Handicap“, len Tím 2 so zrkadlovým znamienkom; `91` „2. polčas - Tím2 počet gólov“ | 347–348, 255–256 |
 | tipsport | Volejbal `WINNER_WHOLE_MATCH`, vetva `_R2` bez remízy, kódy 1/2, zápas, nie set | 202 |
 
+### Kontrola protikladných príkladov
+
+- TIPOS 14/2a, 14/7a: pri vlastnom góle hráča B do brány B je „jeho družstvom“ B,
+  nie A. Pri skóre A 1:0 B preto A má 1, B má 0. Nepripisujeme gól hráčovi B ani
+  tímu B. [IFAB 10.1, príklad brankára](https://theifab.com/laws/latest/determining-the-outcome-of-a-match/)
+  potvrdzuje platnosť gólu; [IIHF 78.4, s. 136](https://content-delivery-api.iihf.com/media/urwiu40k/iihf-official-rule-book-2026-27.pdf#page=136)
+  ho pripisuje poslednému útočiacemu hráčovi, ktorý sa dotkol puku. Rovnaký výklad ako pri IHF vyššie.
+  Týka sa tímového skóre 27/28, 30 a 91, nie strelcov.
+- Tipsport: strana `TOTAL_PARTICIPANT-1/1` je hodnota `semantics.side` uložená mapovačom,
+  nie záver z názvu. `surebet/bookmakers/tipsport/mapping.py:1179–1182,1282–1300` odovzdá
+  `box_name` (inak `label`) a mená z kódovaných výsledkov, konflikt dá `None`. Riadky
+  785–803 odmietnu neznámy alebo nejednoznačný box. Test posiela oba boxy cez skutočný
+  mapovač: hosťovské nad proti domácemu pod dá `incompatible`. Archív neobsahuje druhú
+  kópiu boxu na nezávislú kontrolu; SIGNOFF vychádza z uloženého výsledku mapovania.
+
 ### Hranice
 
 - Pri 80:80 → 88:87 neplatia výsledok RT a víťaz OT súčasne pre ten istý dvojcestný trh.
