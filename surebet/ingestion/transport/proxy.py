@@ -506,13 +506,11 @@ class ProxyConfigStore:
             has_new_user = "username" in payload and payload.get("username") not in (None, "")
             has_new_pass = "password" in payload and payload.get("password") not in (None, "")
             if clear_creds:
-                if cred_ref and key != "monacobet":
-                    secrets.pop(str(cred_ref), None)
                 cred_ref = None
             elif has_new_user or has_new_pass:
                 # A reader holding the old registry must never send new secrets to the old host.
-                cred_ref = f"proxy:{key}" if key != "monacobet" else "monacobet:" + uuid.uuid4().hex
                 prev_sec = secrets.get(cred_ref, {})
+                cred_ref = f"proxy:{key}:" + uuid.uuid4().hex
                 secrets[cred_ref] = {
                     "username": str(payload.get("username")) if has_new_user else str(prev_sec.get("username") or ""),
                     "password": str(payload.get("password")) if has_new_pass else str(prev_sec.get("password") or ""),
@@ -542,7 +540,9 @@ class ProxyConfigStore:
             _atomic_write_json(self.secrets_path, secrets, mode=0o600)
             _atomic_write_json(self.path, doc, mode=0o600)
             old = prev.get("credentials_ref")
-            if key == "monacobet" and old and old != cred_ref and not any(
+            owned = old and (old == f"proxy:{key}" or str(old).startswith(f"proxy:{key}:")
+                             or (key == "monacobet" and str(old).startswith("monacobet:")))
+            if owned and old != cred_ref and not any(
                     b.get("credentials_ref") == old for b in doc["bookmakers"].values()):
                 secrets.pop(old, None)
                 _atomic_write_json(self.secrets_path, secrets, mode=0o600)

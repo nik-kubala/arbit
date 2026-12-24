@@ -453,6 +453,27 @@ def test_proxy_public_state():
         for op in ("save", "test"):
             changed = dict(payload, bookmaker="nike", host="other.invalid", username=None, password=None)
             assert routes["/api/proxies/" + op](changed, {}, {})[0] == 400
+        previous = store.resolve("nike")
+        replacement = dict(payload, bookmaker="nike", host="other.invalid", password=marker + "2")
+        write = proxy._atomic_write_json
+
+        def fail_registry(path, data, **kwargs):
+            if path == file:
+                assert proxy.ProxyConfigStore(file).resolve("nike") == previous
+                raise OSError("registry unavailable")
+            write(path, data, **kwargs)
+
+        with patch.object(proxy, "_atomic_write_json", fail_registry):
+            try:
+                store.save("nike", replacement)
+            except OSError:
+                pass
+            else:
+                raise AssertionError("failed write reported success")
+        assert store.resolve("nike") == previous
+        store.save("nike", replacement)
+        assert previous.credentials_ref not in store._load_secrets()
+        assert store.resolve("nike").password == marker + "2"
         store._probe_fn = lambda *_: old
         assert spec.public_dict()["effective_route"] == "proxy"
         private((spec, spec.public_dict(), spec.effective_route))
