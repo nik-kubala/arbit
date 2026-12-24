@@ -32,3 +32,78 @@ Pre bežný zápas dvoch tímov vo futbale, hádzanej, basketbale, ľadovom hoke
 - Oprava omylu po 30 h: PERIX 7/2 limit 24 h od prvého zverejnenia vs. 7.1/i; Tipsport §15.1 bez rovnakej hranice, §15.3 nie pre bežný tímový zápas. Pri oprave 0:0 na 1:0 môže prehrať PERIX nad 0,5 podľa prvého a Tipsport pod 0,5 podľa opraveného výsledku. Model, nie pozorovaná výplata. Táto dvojica zostáva pri dohraní neoverená aj v R41; nejde o odklad.
 
 Technické schválenie `completed_only` pre [Niké §14/6](nike.md) a [TIPOS čl. 14/7](tipos.md) pokrýva len vyššie uvedené basketbalové súčty vrátane OT. Odklad 24 h a D+2 sa líši. Nejde o súhlas vlastníka s vynútením rodiny, s LIVE ani s výplatou pri nedohraní. Všetkých šesť základných PDF a dodatky TIPOS a PERIX sa 24. 12. zhodovali s odtlačkami v uvedených kartách.
+
+## R42 – audit 3 991 epizód (24. 12. 2026)
+
+Menovateľ je 9 632 PREMATCH záznamov Inspectora, nie počet jedinečných zápasov.
+Nižšie sú počty pred zmenou, nie počet úspešných dôkazov. Rozhoduje konkrétna noha:
+zdroj, typ, názov, rola, význam a čiara. Čísla typov odkazujú na `surebet/bookmakers/<zdroj>/mapping.py`.
+Plány a dodatky sú v odkazoch hore. Schválenie sa týka iba riadneho dohrania, nie LIVE.
+
+### Presne doložené podmnožiny
+
+- **Futbal `ah~ah` Niké × TIPOS (175).** [TIPOS 11/8/d, 14/7](tipos.md) typ 28/24:
+  dve zrkadlové čiary, H je znamienko domácich. [Niké §14.3 ods. 3](nike.md) 458:
+  hostia s opačným znamienkom, hranica domácich H−0,5. Oba trhy RT. Pre celé nenulové H
+  je d+H celé, d = domáci − hostia. Ak je aspoň 1, vyhráva TIPOS. Pri 0 vráti vklad
+  (bod 3), Niké pri −0,5 už vyhráva. Pri zápornom d+H vyhráva Niké. Napr. +4/+3,5
+  pri 0:4 nie je dvojitá prehra. Obrátený schod +4/+4,5 pri 0:4 pokrytie nemá.
+  Nejde o schválenie všeobecného pushu či delenia štvrťovej čiary; pri +0,25 chýba domáci výsledok.
+- **Hokej `rt_ah` Fortuna × TIPOS (73).** [Fortuna §14.11,14, §15.2](fortuna.md)
+  0w-04 `match:_handicap`, nie 0w-0e. TIPOS 31/24, 14/7: iba góly v RT.
+  Štyri mali TIPOS na hostí: polka má len výsledky ≤ −0,5 (výhra) a ≥ +0,5 (prehra).
+  69 na domácich: pri +0,5 bod 1 dáva plný kurz, bod 2 iba (1+k)/2. **U**.
+  Rovnaký dôkaz pre hostí s polkou platí pre futbal a hádzanú (28/24 a 54/24),
+  len proti už doloženému domácemu RT handicapu. Nededí sa do bodov, gemov ani častí.
+- **Hádzaná `away_rt_totals` Fortuna × TIPOS (92).** 0y-07 „v zápase“ proti 54/28,
+  symetricky 0y-06 proti 54/27. Oba zdroje vyžadujú konkrétny tím, RT a polku.
+  Fortuna §14.11, §15.2 a TIPOS 14/2a,7 používajú oficiálne skóre RT. Výnimka 14/7a
+  sa týka autora vlastného gólu a *jeho* družstva, nie súpera. Podľa
+  [IHF 9:1, s. 28](https://www.ihf.info/sites/default/files/2025-07/09A%20-%20Rules%20of%20the%20Game_Indoor%20Handball_E.pdf#page=28)
+  dostane gól súper, pri vyhadzovaní brankára podľa 12:2 sa gól neprizná. Pri 20 góloch hostí
+  a následnom platnom vlastnom góle domácich je teda súčet hostí 21. Nejde o strelca.
+- **Tenis `away_games_totals` Fortuna × Niké (86).** Iba konkrétny hráč za zápas,
+  0x-06/1990 alebo 0x-05/1989, `match/na/games`, zhodná strana a polka.
+  Fortuna §14.15 a Niké §14 bod 5: TB aj super TB = jeden gem (nie 10 bodov).
+  Fortuna §13.1a, §14.6 a §14.12 oproti Niké §14.1 body 1,3: bez začatia a pri
+  definitívnom zrušení zápasu nie je rozhodnutý žiadny hráčsky súčet, vklad sa vracia.
+  Po skreči sa vyhodnotí už rozhodnutý súčet (8 gemov nad 7,5), nie otvorený (6 pri 7,5,
+  ak bolo možné pokračovať nad hranicu). Fortuna §14.6 o prehre odstupujúceho je pre víťaza,
+  nie automatická prehra jeho súčtu. Niké §14 bod 18 o postupe/umiestnení na turnaji
+  neurčuje počet gemov neodohraného zápasu. Termín čakania na preložený zápas sa
+  neschvaľuje; neplatí pre zmenu formátu, setový trh ani súčet oboch hráčov.
+
+### Zostávajúce blokácie
+
+- **Basketbal `pts_ah`:** Niké × TIPOS 1 244, Fortuna × SYNOTtip 411, Fortuna × TIPOS 277,
+  Niké × SYNOTtip 202, Fortuna × MonacoBet 126, SYNOTtip × TIPOS 87.
+  3127, 182, 0i-06, 146 (PERIX `hcp`) majú v mapovaní dvojcestný OT handicap s orientáciou
+  domácich. Niké §14/3,6 ho dokladá. TIPOS 11/8/d pre iné jednotky pripúšťa odlišné prahy;
+  [návod §12](https://moj.etipos.sk/rychly-navod-ako-hrat) ich neurčuje. Chýbajúci natívny typ
+  nemožno dopočítať z protistrany. Fortuna a [SYNOTtip](synottip.md) §8 I.d a §9.1 umožňujú
+  vypísať osobitný trh, ale §15.3 nehovorí, že názov príležitosti mení hrací formát
+  udalosti podľa §15.2. §14.14/16 určujú pripočítanie, nie výnimku. Rovnaká neistota
+  v [PERIX](monacobet.md) 2.1.10, 7/3 a 7.1/xv. Pri 80:80 → 90:84 domáci −3,5 RT
+  aj hostia +3,5 OT prehrajú. Dva nejednoznačné plány nie sú dôkazom zhody.
+- **Basketbal `pts_totals` Fortuna × TIPOS 638:** 0i-07 a 183 majú OT v názve aj v mapovaní;
+  len TIPOS preukazuje výnimku (príklad 165,5 vyššie). **`h2h` Niké × SYNOTtip 112:**
+  172/13 označujú OT, nie je doložená spoločná výplata pri konečnej remíze bez OT v dvojzápase.
+- **Hokej `totals` Fortuna × TIPOS 259:** 0w-0f `total_goals(incl._ot_and_decisive_so)`
+  a 102 sú OT/SO, ale len TIPOS 14/7g výslovne počíta rozhodujúci gól. Pri 2:2 a nájazdoch
+  je rozdiel 4 alebo 5 rozhodujúci. **`h2h` Niké × SYNOTtip 138:** 324 „do rozhodnutia“
+  podľa §14/6 zahŕňa víťazný nájazd. Typ 100 má nájazdy v názve, §13.1k SYNOTtipu
+  vracia pri remíze, ale nedokladá prednosť pred RT §15.2. Nezamieňať s 1X2.
+- **Futbal `btts` MonacoBet × Tipsport 71:** 636 proti `BOTH_SHOOTS_X_GOALS-1/1`,
+  box „1 a viac gólov“, áno/nie v RT. PERIX 7/2 a [Tipsport §15.1](tipsport.md)
+  pri oprave 1:0 → 1:1 po 30 h nemajú preukázanú rovnakú lehotu. Riziko dvoch prehier,
+  nie dôkaz, že Tipsport musí opraviť po 30 h. Bez prenesenia pravidiel 1X2.
+
+### Sedem historických blokácií
+
+Odtlačky sú prefixy SHA-256 uloženého `latest_data`. Dôvod RT/OT pri 177050ed45,
+1876f5d866 (Niké 365, TIPOS 19) a 54ece362a5 (Niké 365, SYNOTtip 19) je falošný:
+tri roly RT, tri overené nohy, aktuálny rodinný profil U. Nový výpočet bez historickej
+pečiatky už v R41 dáva zhodu. Pri 8e14a79241, e41c0021d3 (SYNOTtip) a 82d5c3a44c,
+ac230ad3d8 (TIPOS) majú obe strany 172/13 rozsah OT, chýba však dôkaz pre remízu.
+Uložené veto a čerstvý výpočet vykazovať oddelene. Neprepisovať históriu, neignorovať
+`incompatible` zo súčasného výpočtu a nerobiť výnimku podľa odtlačku.
