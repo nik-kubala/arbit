@@ -1677,10 +1677,10 @@ def test_native_signoff() -> None:
     home = dict(win, family="totals", scope="regulation", side="home", unit="goals", line=0.5)
     lo = leg("FortunaSK", "ufo:mtyp:00-10", "Alpha počet gólov 0.5", "Viac ako 0.5", "over", home)
     hi = leg("Tipos", "28", "Beta celkový počet gólov", "Pod (1.5)", "under", dict(home, side="away", line=1.5))
-    middle = "home_totals_0.5~home_totals_1.5"
-    check("soccer", middle, [lo, hi], "incompatible")
-    check("soccer", middle, [lo, dict(hi, market_name="Alpha celkový počet gólov", event_name="Beta - Alpha")],
-          "unverified")
+    for middle in ("home_totals_0.5~home_totals_1.5", "home_totals_0.5=over~home_totals_1.5=under"):
+        check("soccer", middle, [lo, hi], "incompatible")
+        check("soccer", middle, [lo, dict(hi, market_name="Alpha celkový počet gólov", event_name="Beta - Alpha")],
+              "unverified")
     sets = dict(win, family="handicap", scope="na", unit="sets", line=2.5)
     fa = leg("FortunaSK", "ufo:mtyp:0m-01", "Handicap setov v zápase 2.5", "Alpha +2.5", "home", sets)
     ta = leg("Tipos", "9", "Sety - Handicap", "Tím 2 (-2.5)", "away", sets)

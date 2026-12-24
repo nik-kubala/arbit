@@ -1597,10 +1597,9 @@ def _completed_cross(sport: str, market: str, legs, *, all_known: bool) -> str:
     proven_dims = [_cross_proven_dim(sport, pk, allow_soccer_h2h=allow_sh) for _, pk, _ in proven]
     opposite = _opposite_sides(legs, proofs)
     # Pri obrátenom poradí tímov porovnaj strany cez swapped_key nižšie.
-    if kind == 'middle':
-        if not opposite and len(set(proven_dims)) > 1:
-            return INCOMPATIBLE
-    elif proven and (None in proven_dims or len(set(proven_dims)) > 1):
+    if kind != 'middle' and None in proven_dims:
+        return INCOMPATIBLE
+    if len(set(proven_dims)) > 1 and not (opposite and axis_ok and kind in ('middle', 'axis')):
         return INCOMPATIBLE
     if axis_ok and specs:
         allowed_keys = {ek for ek, _ in specs}
