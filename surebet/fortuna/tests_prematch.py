@@ -2498,10 +2498,14 @@ def test_unified_policy_drives_real_detail_queue():
     first = eng.view(b).detail_at
     clock.tick(61)
     eng.run_cycle(clock.t + 100)
-    assert eng.view(a).detail_at == clock.t and eng.view(b).detail_at == first
-    clock.tick(181)  # signál vypršal; neoverený zápas musí napriek tomu dostať celý detail
+    assert eng.view(a).detail_at == eng.view(b).detail_at == clock.t > first
+    refreshed = clock.t
+    clock.tick(181)  # po exspirácii signálu sa oba vrátia na 240 s
     eng.run_cycle(clock.t + 100)
-    assert eng.view(b).detail_at == clock.t and eng.view(a).detail_at < clock.t
+    assert eng.view(a).detail_at == eng.view(b).detail_at == refreshed
+    clock.tick(60)
+    eng.run_cycle(clock.t + 100)
+    assert eng.view(a).detail_at == eng.view(b).detail_at == clock.t
     eng.close()
 
 

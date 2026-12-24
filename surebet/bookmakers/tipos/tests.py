@@ -2599,9 +2599,9 @@ def test_full_scheduler_priority_deadline():
             }}},
         })
         if version == 1:
-            assert wait_after_pass() == 180
+            assert wait_after_pass() == 60
             cap = ad.status()["capacity"]
-            assert cap["overlap_matches"] == 1 and cap["priority_candidates"] == cap["priority_sports"] == 0
+            assert cap["overlap_matches"] == cap["priority_candidates"] == cap["priority_sports"] == 1
     clock.t += 120
     assert wait_after_pass() == 60
     cap = ad.status()["capacity"]

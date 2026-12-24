@@ -623,7 +623,7 @@ class TiposAdapter(Adapter):
                     sport_start_in[st.sport] = start_in
             entry = self._overlap.entry(self.info.bookmaker, fid, now) if self._overlap is not None else None
             matches += entry is not None
-            if fid in boosted or (entry is not None and entry.priority_multiplier() < 1.0):
+            if fid in boosted or (entry is not None and entry.refresh_priority):
                 candidates += 1
                 # Čerstvá hlavička po úzkom prehľade neznamená čerstvé kurzy zvyšku zápasu.
                 fx = st.fixture
@@ -793,8 +793,9 @@ class TiposAdapter(Adapter):
             if self.fast_cycle_sec > 0.0 and (now - started) > self.fast_cycle_sec:
                 self._scheduler_stats["fast_deadlines_missed"] += 1
             pending = sum(d[2] for d in self._declared.values())
-            overdue = sum(1 for it in self._items["prematch"].values()
-                          if self.fast_cycle_sec > 0.0 and now - it.confirmed_at > self.fast_cycle_sec)
+            overdue = sum(1 for fid, it in self._items["prematch"].items()
+                          if (not targets or fid in targets.get(self._prematch_state[fid].sport, ()))
+                          and self.fast_cycle_sec > 0.0 and now - it.confirmed_at > self.fast_cycle_sec)
         if self.fast_cycle_sec > 0.0:
             self._pressure("http", now - started, self.fast_cycle_sec, pending, overdue)
 

@@ -10,7 +10,7 @@ import {siteOff, looksHtml, createVerifyPoller} from './plan.mjs';
 import {AdaptiveRate, restrictedStatus, retryAfter, statusOf} from './adaptive-rate.mjs';
 import {createWorkerPool} from './pool.mjs';
 import {classifyResponseStatus} from './blocked.mjs';
-import {overlapFactor, overlapSnapshot, overlapTier, priorityScore} from './overlap.mjs';
+import {overlapFactor, overlapSnapshot, overlapTier, priorityScore, refreshPriority} from './overlap.mjs';
 import {loadBookmakerConfig} from './bookmaker-config.mjs';
 export const NIKE_ORIGIN = 'https://www.nike.sk';
 export const NIKE_HOME = NIKE_ORIGIN + '/';
@@ -572,7 +572,7 @@ export class NikeCollector {
     // použiteľných kľúčov ide riadok na pozadie. Násobiteľ `overlapFactor` je oddelená vec:
     // zrýchľuje len overená identita/živý boost, zastaraný súbor centrálne vypne.
     const eligible = this.eligibleForCalc(row);
-    const base = !eligible ? HORIZON_GOALS.unmatched_bg
+    const base = !eligible || (!overlap.stale && !refreshPriority(overlap, row.id)) ? HORIZON_GOALS.unmatched_bg
       : horizon <= 3600 ? HORIZON_GOALS.lt_1h
       : horizon <= 21600 ? HORIZON_GOALS.h1_6
       : horizon <= 86400 ? HORIZON_GOALS.h6_24
@@ -616,6 +616,7 @@ export class NikeCollector {
     const older = (a, b) => !b || ageOf(a) < ageOf(b) || (ageOf(a) === ageOf(b) && earlier(a, b));
     const halfLife = this.candidateTtlSec / 2;
     let missed = 0, vetoes = 0, skips = 0;
+    let priority = 0, priorityRow = null, priorityGain = 0;
     for (const r of rows) {
       if (tried?.has(r.id) || this.pending.has(r.id) || !this.eligible(r, now)) continue;
       // Úloha už čaká vo fronte poolu (v zahltení cez 10 s): re-pick by spálil slot dávky duplicitou.
@@ -662,6 +663,10 @@ export class NikeCollector {
       const keyBoost = 1 + Math.log2(1 + Math.min(64, keys)) * 0.35;
       const expiryBoost = elapsed >= this.candidateTtlSec * 0.8 ? 4 : 1;
       const gain = pScore * keyBoost * (1 + (elapsed / halfLife) ** 2) * expiryBoost;
+      const rank = refreshPriority(scoring, r.id);
+      if (rank && (rank > priority || (rank === priority && gain > priorityGain))) {
+        priorityRow = r; priority = rank; priorityGain = gain;
+      }
       // Štrukturálne splatné (použiteľné pre výpočet) majú v lane vždy prednosť pred nepoužiteľnými
       // alebo neznámymi: tie lane zaplnia, len keď splatný splatný kandidát neexistuje.
       if (this.eligibleForCalc(r)) {
@@ -681,7 +686,8 @@ export class NikeCollector {
       this.stat.staleKeysVetoes += vetoes;
       this.stat.inflightSkips += skips;
     }
-    const refresh = useful && overlapTier(scoring, useful.id) === 'active_arb' ? useful : deadline || useful || usefulBg;
+    if (priorityRow) return [priorityRow, 'useful'];
+    const refresh = deadline || useful || usefulBg;
     const turn = this.turn % PRIORITY_SHARE;
     if (turn === 0 && fair) return [fair, 'fair'];
     if (turn === 1 && first) return [first, 'first'];

@@ -33,6 +33,11 @@ class OverlapEntry:
     best_profit_pct: float | None = None
     start_ts: float | None = None
 
+    @property
+    def refresh_priority(self) -> bool:
+        """Iba poradie zberu. Diagnostický prekryv nikdy nepotvrdzuje identitu."""
+        return self.active_arb_candidate or self.bookmaker_count >= 2
+
     def priority_multiplier(self) -> float:
         """Násobiteľ cieľového intervalu obnovy (menší = vyššia priorita). Bez záznamu platí 1.0.
 

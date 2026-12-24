@@ -1000,8 +1000,9 @@ assert.ok(w.sent.some(x => /search\/portal/.test(x.url) && x.data.extra === 'x' 
     capture: at - 30, incompleteCount: 0, singleOk: false, eligibleKeys: eligible});
   assert.equal(c.goalSec(row('ver2', 5), at, snap), 21, 'overené 2-knihové prekrytie: 30 × 0.7 = 21 s');
   assert.equal(c.goalSec(row('diag', 5), at, snap), 30, 'diagnostický hint: horizont áno, žiadne zrýchlenie');
-  assert.equal(c.goalSec(row('plain', 5), at, snap), 30, 'splatný bez prekrytia: horizon cadence 30 s');
+  assert.equal(c.goalSec(row('plain', 5), at, snap), 240, 'samostatný zápas je pozadie');
   assert.equal(c.goalSec(row('nokeys', 0), at, snap), 240, 'bez použiteľných kľúčov: pozadie 240 s');
+  assert.equal(c.nextPriority([{...row('plain', 5), capture: at - 600}, row('diag', 5)], at)[0].id, 'diag');
   // Zastaraný súbor: multiplier sa vypne (overlapFactor), cadence zostane horizontová.
   const staleSnap = {signalVersion: 2, stale: true, fixtures: snap.fixtures, boostSet: new Set()};
   assert.equal(c.goalSec(row('ver2', 5), at, staleSnap), 30, 'zastarané overené prekrytie: bez zrýchlenia, ale horizont drží');
@@ -1257,7 +1258,8 @@ assert.ok(w.sent.some(x => /search\/portal/.test(x.url) && x.data.extra === 'x' 
   const w = world(() => page(1, false, 0), {cfg: {freshness_mode: 'unified_300s', nike_rps: 18, nike_workers: 8}});
   const at = w.t;
   const c = new NikeCollector(w.d);
-  const snap = {stale: false, fixtures: {}, boostSet: new Set()};
+  const snap = {stale: false, fixtures: Object.fromEntries([... 'abcd'].map(id =>
+    [id, {bookmaker_count: 2, identity_provenance: 'diagnostic_candidate'}])), boostSet: new Set()};
   const mkRow = (id, startOff, age, eligible) => ({id, target: 0, prior: true, start: at + startOff, keys: 0,
     capture: at - age, incompleteCount: 0, singleOk: false, eligibleKeys: eligible});
   assert.equal(c.goalSec(mkRow('a', 1800, 40, 5), at, snap), 30);
@@ -1265,6 +1267,7 @@ assert.ok(w.sent.some(x => /search\/portal/.test(x.url) && x.data.extra === 'x' 
   assert.equal(c.goalSec(mkRow('c', 43200, 130, 5), at, snap), 120);
   assert.equal(c.goalSec(mkRow('d', 120000, 190, 5), at, snap), 180, 'gt_24h má cieľ 180 s (parita s freshness.py)');
   assert.equal(c.goalSec(mkRow('e', 1800, 250, 0), at, snap), 240);
+  assert.equal(c.goalSec(mkRow('solo', 1800, 40, 5), at, snap), 240);
 
   // Near-expiry (age 250 s >= 80 % z 300 s TTL) dostane 4× urgency boost pred bohatým 130 s riadkom.
   w.plan.detail = {nike: [

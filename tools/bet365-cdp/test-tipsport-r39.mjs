@@ -119,7 +119,7 @@ function replay({MatchBook, ViewBook, planNext, pickLane, pickDetail}, events, w
   const all = fixtures.flatMap(f => f.markets), near = fixtures.filter(f => f.lead < 3600).flatMap(f => f.markets);
   const snapshot = now => {
     assert.ok(fixtures.every(f => f.match.start === base + f.lead && f.match.start > now));
-    const workload = TipsportCollector.prototype.workload.call({matches, d: {now: () => now}});
+    const workload = TipsportCollector.prototype.workload.call({matches, notFoundAt: new Map(), d: {now: () => now}});
     return {...workload, market: freshness(all, now), near: freshness(near, now)};
   };
   const initial = snapshot(base), history = [], lanes = [], counts = {detail: 0, view: 0, discovery: 0};

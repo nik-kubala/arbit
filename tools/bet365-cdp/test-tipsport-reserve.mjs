@@ -34,7 +34,8 @@ function replay(rate, lead, {stale = false, blocked = false, dd = 3, lag = false
   if (onlyEdge) assert.deepEqual(work.detailJobs.filter(j => j.never && j.id !== '143').map(j => j.id),
                                  [String(work.detailBudget.cap - 2)]);
   assert.equal(work.detailJobs.some(j => j.id === '143'), !stale);
-  return pickDetail(work.detailJobs, [], work.shares);
+  if (!stale) assert.equal(pickDetail(work.detailJobs, [], work.shares).id, '143', 'hot pred rezervou');
+  return pickDetail(work.detailJobs.filter(j => j.id !== '143'), [], work.shares);
 }
 for (const rate of [0.47739, 0.50]) {
   assert.equal(replay(rate, 10, {lag:true}).id, '145');

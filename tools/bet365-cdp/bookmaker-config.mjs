@@ -119,7 +119,11 @@ export function loadBookmakerConfig({
     const bounds = [auth.authorized_max_rps, desired, auth.technical_max_rps].filter(v => v !== null && v !== undefined);
     const eff = bounds.length ? Math.min(...bounds) : null;
     const initRaw = numOrNull(entry.initial_rps ?? auth.legacy_operating_rps, `bookmakers.${key}.initial_rps`, 0.05);
-    const init = initRaw !== null && eff !== null ? Math.min(initRaw, eff) : initRaw;
+    // Tipsport: 429 už pri 0,68/s. Technický strop ani uložený backoff nemeníme.
+    const configured = numOrNull(merged.adaptive_rate?.working_ceiling_rps ?? null, `bookmakers.${key}.adaptive_rate.working_ceiling_rps`, 0.05);
+    const working = key === 'tipsport' ? Math.min(0.65, configured ?? Infinity, eff ?? Infinity)
+      : configured !== null && eff !== null ? Math.min(configured, eff) : configured;
+    const init = initRaw !== null && eff !== null ? Math.min(initRaw, eff, working ?? Infinity) : initRaw;
     const fresh = isPlainObject(merged.freshness) ? merged.freshness : {};
     const reval = isPlainObject(merged.revalidation) ? merged.revalidation : {};
     out[key] = {
@@ -138,10 +142,7 @@ export function loadBookmakerConfig({
       workers: Number.isInteger(entry.workers) && entry.workers >= 1 ? entry.workers : 1,
       margin: numOrNull(merged.adaptive_rate?.margin ?? 1, `bookmakers.${key}.adaptive_rate.margin`, 1),
       adaptive_window_sec: numOrNull(merged.adaptive_rate?.window_sec ?? null, `bookmakers.${key}.adaptive_rate.window_sec`, 60),
-      working_ceiling_rps: (() => {
-        const w = numOrNull(merged.adaptive_rate?.working_ceiling_rps ?? null, `bookmakers.${key}.adaptive_rate.working_ceiling_rps`, 0.05);
-        return w !== null && eff !== null ? Math.min(w, eff) : w;
-      })(),
+      working_ceiling_rps: working,
       ramp_factor: numOrNull(merged.adaptive_rate?.ramp_factor ?? null, `bookmakers.${key}.adaptive_rate.ramp_factor`, 1.05),
       ramp_add: numOrNull(merged.adaptive_rate?.ramp_add ?? null, `bookmakers.${key}.adaptive_rate.ramp_add`, 0.1),
       ramp_windows: numOrNull(merged.adaptive_rate?.ramp_windows ?? null, `bookmakers.${key}.adaptive_rate.ramp_windows`, 1),

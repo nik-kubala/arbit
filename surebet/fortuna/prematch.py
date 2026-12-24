@@ -1320,16 +1320,30 @@ class PrematchEngine:
         return (fx.kind == "PREMATCH" and not self._started(fx, now)
                 and fx.has_markets is not False and fx.status in (None, "ACTIVE"))
 
+    def _refresh_tier(self, st: _FixtureState, now: float) -> int:
+        if st.hot_until > now:
+            return 0
+        snap = self._overlap.active_snapshot(now) if self._overlap else None
+        if not snap or not (entries := snap.books.get("FortunaSK")):
+            return 1
+        entry = entries.get(st.fixture.id)
+        if entry and entry.active_arb_candidate:
+            return 0
+        return 1 if entry and entry.refresh_priority else 2
+
     def _scheduled_interval(self, st: _FixtureState, endpoint: str, now: float) -> float:
         if self._priority is None or endpoint != "detail" or self.cfg.mode == "max":
             return self._interval(st, endpoint, now)
         if st.priority in BACKGROUND:
             return BACKGROUND_DUE_SEC
+        if self._refresh_tier(st, now) == 2:
+            return float(self.cfg.max_detail_age)
         scale = self._fit_scale(now, scheduling=True) if self.cfg.fit else None
         interval = self._interval(st, endpoint, now, scale=scale)
         policy = self.cfg.freshness
         if policy is not None and policy.mode == UNIFIED_300S_MODE and st.priority == "relevant":
-            matched = self._overlap is not None and self._overlap.multiplier("FortunaSK", st.fixture.id, now) < 1
+            entry = self._overlap.entry("FortunaSK", st.fixture.id, now) if self._overlap else None
+            matched = bool(entry and entry.refresh_priority)
             start = st.fixture.start_ms
             target = policy.refresh_target_for(start / 1000 if start is not None else None, now, matched=matched)
             return min(interval, target)
@@ -1826,7 +1840,11 @@ class PrematchEngine:
                     ranked.append((side + (fid,), fid, "side"))
                 elif kind == "fill" and (prio is None or prio[0] != -1):
                     fill.append((side + (fid,), fid, "side"))
-        ranked.sort()
+        # Rezerva (3) zostáva za katalógom. Pred bežnými obnovami ide splatný prekryv.
+        if self._overlap and self._overlap.active_snapshot(now):
+            ranked.sort(key=lambda r: (r[0][0] == 3, self._refresh_tier(self._fixtures[r[1]], now), r[0]))
+        else:
+            ranked.sort()
         fill.sort()
         self._rank, self._rank_fill = ranked, fill
         self._rank_pos = self._rank_ov_pos = self._rank_fill_pos = 0

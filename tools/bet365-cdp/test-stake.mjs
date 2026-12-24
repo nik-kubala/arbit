@@ -334,7 +334,7 @@ for (const [extensions, status] of [[{code: 'FORBIDDEN'}, 403], [{code: 'UNAUTHE
   assert.equal(submitted, 3, 'fronta sa doplní presne po strop poolSize + pagesAhead');
 }
 
-// --- 13. Férová rezerva pozadia: podiel background výberov pod rezervou vynúti najstaršie pozadie
+// --- 13. Ani prázdna rezerva pozadia nepredbehne splatný prekryv.
 {
   const w = world(() => null, {stake_disc_sec: 1e9});
   const c = new StakeCollector(w.d);
@@ -346,12 +346,15 @@ for (const [extensions, status] of [[{code: 'FORBIDDEN'}, 403], [{code: 'UNAUTHE
   c.tourFx.set('soccer|cat/plain', new Set(['1000002']));
   c.fxIndex.set('1000001', {slug: 'a-b-1', key: 'soccer|cat/scored', start: 1795542300, at: 1000});
   c.fxIndex.set('1000002', {slug: 'a-b-2', key: 'soccer|cat/plain', start: 1795542300, at: 1000});
-  c.bgWindow = new Array(64).fill(0);                // doteraz takmer len scored: rezerva žiada pozadie
+  assert.equal(c.workload().fx_overdue, 1);
+  assert.equal(c.workload().solo_expired, 1);
   const job = c.pickJob(w.t);
   assert.equal(job.kind, 'pass');
-  assert.equal(job.key, 'soccer|cat/plain', 'rezerva dá najstaršie nespárované pozadie');
-  assert.equal(job.lane, 'background');
-  c.bgWindow = new Array(64).fill(1);                // podiel pozadia je splnený: vyhráva score (overlap)
+  assert.equal(job.key, 'soccer|cat/scored');
+  assert.equal(job.lane, 'refresh');
+  c.busy.add('pass:' + job.key);
+  assert.equal(c.pickJob(w.t).key, 'soccer|cat/plain');
+  c.busy.clear();
   assert.equal(c.pickJob(w.t).key, 'soccer|cat/scored');
 }
 
@@ -1236,7 +1239,7 @@ const richFixture = (i, markets, opts = {}) => {
 }
 
 // --- 44. Rovnaký počet požiadaviek -> viac rozdielnych čerstvých potvrdených trhov (nie len výbery),
-// s rešpektovaním rezervy pozadia a TTL 300 s
+// bez odoberania kapacity prekryvom a pri nezmenenom TTL 300 s
 {
   // Skutočná nedostatkovosť: 6 chudobných + 1 bohatý turnaj, rozpočet 6 prechodov – slepý výber minie
   // požiadavky na chudobné turnaje, výťažnostný výber obslúži bohatý skôr. Počítajú sa len trhy
@@ -1297,7 +1300,7 @@ const richFixture = (i, markets, opts = {}) => {
   const aware = await run(false);
   const blind = await run(true);
   assert.ok(aware.distinct > blind.distinct, 'rovnaké požiadavky, viac potvrdených trhov: ' + aware.distinct + ' > ' + blind.distinct);
-  assert.ok(aware.bgPicked >= 1 && blind.bgPicked >= 1, 'rezerva pozadia platí v oboch režimoch');
+  assert.deepEqual([aware.bgPicked, blind.bgPicked], [0, 0], 'pri splatných prekryvoch nezostala voľná kapacita');
 }
 // --- 45. Regresia: trimFixture(null), poškodené fixture.group a súbežné 429/403 (nesmie skrátiť blockedUntil ani 2× zrezať tempo)
 {
@@ -1785,7 +1788,6 @@ const richFixture = (i, markets, opts = {}) => {
 {
   const w = world(() => null, {stake_disc_sec: 1e9, freshness_mode: 'unified_300s'});
   const c = new StakeCollector(w.d);
-  c.bgWindow = new Array(64).fill(1);
   // 53a) Jednostránkový viaczápasový turnaj s goal=66 s a vekom 35 s (<goal, >=30 s): preferPass zmení fast na 1 pass().
   w.plan = {at: 5000, disabled: [], overlap: {stake: {signal_version: 1, stale: false, fixtures: {
     '1000001': {bookmaker_count: 3, identity_provenance: 'verified_registry'},
@@ -1834,8 +1836,11 @@ const richFixture = (i, markets, opts = {}) => {
   c.tourFx.set('soccer|cat/critical', new Set(['2000001']));
   c.fxIndex.set('2000001', {slug: 'crit-1', key: 'soccer|cat/critical', start: w.t + 7200, at: w.t - 260});
   const jCrit = c.pickJob(w.t);
-  assert.deepEqual([jCrit.kind, jCrit.key], ['pass', 'soccer|cat/critical'],
-    'kriticky meškajúci turnaj predbehne ne-arb high_overlap fast detail');
+  assert.deepEqual([jCrit.kind, jCrit.key], ['detail', 'soccer|cat/multi'],
+    'ani silno oneskorený sólo turnaj nepredbehne potrebný detail prekryvu');
+  c.fxIndex.get('1000001').at = w.t;
+  w.t += 2;
+  assert.equal(c.pickJob(w.t)?.key, 'soccer|cat/critical', 'voľnú kapacitu dostane sólo turnaj');
 }
 
 // --- 54. R20: 197-turnajová post-R19 high-yield (200..500 mk/strana) + 200 ms RTT simulácia +
@@ -1943,7 +1948,6 @@ const richFixture = (i, markets, opts = {}) => {
   seed(c, w, tourKeys);
   c.fxIndex.set('1000001', {slug: 'a-b-1', key: 'soccer|cat/fast', start: w.t + 1800, at: w.t - 100});
   w.plan = {at: w.t, disabled: [], overlap: {stake: {signal_version: 1, stale: false, fixtures: {'1000001': {active_arb: true}}}}};
-  c.bgWindow = new Array(64).fill(1);
   // Naplánuj 1 fast detail + 7 prechodov naraz na všetkých 8 workerov.
   await c.schedule();
   for (let i = 0; i < 15 && pending.length < 8; i++) await new Promise(r => setImmediate(r));

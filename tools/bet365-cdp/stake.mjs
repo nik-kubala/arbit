@@ -8,7 +8,7 @@
 //      skupiny) so statusmi [active, suspended, deactivated]; natívne id/slug/status/špecifikátory/extId sa nestracajú,
 //   3. jeden rozpočet: všetky požiadavky (objavovanie, prechody turnajov, verify) cez jeden AdaptiveRate; worker pool
 //      len prekrýva RTT, nikdy nenásobí tempo; HTTP stránky v produkcii čaká na ten istý permit pred odoslaním,
-//   4. background garantovane dostane podiel výberu (rezerva z konfigurácie) aj pri trvalom prítoku kandidátov;
+//   4. po objavení zdrojov využíva pozadie len kapacitu, ktorá zostane po splatných prekryvoch;
 //      objavovanie je naopak ohraničené dávkami (1 šport + pauza úmerná trvaniu), takže nikdy nevyhladoví ceny
 //   5. verify: cielený dotaz slugFixture(fixture:) – tvar dokladuje Mirov compare.js – striktne len pre známy zápas
 //      z katalógu; Gateway rieši fresh_enough pred dispatchom, takže každý lístok robí čerstvý detail a čaká na
@@ -21,7 +21,7 @@
 import {siteOff, looksHtml, gatewayPlan, createVerifyPoller} from './plan.mjs';
 import {AdaptiveRate, restrictedStatus, retryAfter, statusOf} from './adaptive-rate.mjs';
 import {createWorkerPool} from './pool.mjs';
-import {overlapFactor, overlapSnapshot, overlapTier} from './overlap.mjs';
+import {overlapFactor, overlapSnapshot, overlapTier, refreshPriority} from './overlap.mjs';
 import {loadBookmakerConfig} from './bookmaker-config.mjs';
 
 export const STAKE_ORIGIN = 'https://stake.com';
@@ -217,7 +217,6 @@ export class StakeCollector {
       : (this.freshnessMode === 'unified_300s' ? UNIFIED_MAX_AGE : PRE_MAX_AGE);
     this.explicitWorkers = fin(c.stake_workers);
     this.configuredWorkers = fin(c.stake_workers ?? (central && central.workers));
-    this.bgReserveShare = Math.min(0.9, Math.max(0.05, fin(c.background_reserve_share ?? (central && central.background_reserve_share)) ?? 0.15));
     this.discSec = Math.max(120, Number(c.stake_disc_sec) || DISCOVERY_SEC);
     this.maxPages = Math.min(MAX_PAGES, Math.max(1, Number(c.stake_pages) || MAX_PAGES));
     this.pagesAhead = Math.min(8, Math.max(1, Number(c.stake_pages_ahead) || 2));
@@ -234,7 +233,6 @@ export class StakeCollector {
     this.lastProbe = 0;
 
     this.lanes = {scored: 0, background: 0, discovery: 0, verify: 0, fast: 0};
-    this.bgWindow = [];               // kĺzavé okno posledných výberov: 1 = background, 0 = scored
     this.missedNow = 0;
     this.gaps = new Set();
     this.pool = null; this.poolSize = 0;
@@ -575,7 +573,7 @@ export class StakeCollector {
       // lebo boost je samostatná spätná väzba scannera. Bez boostu stale signál = normálne pozadie.
       const boosted = !!(overlap.boostSet && overlap.boostSet.has(String(id)));
       const tier = overlap.stale && !boosted ? 'unmatched' : this.tierOf(overlap, id, fx);
-      if (tier !== 'unmatched') background = false;
+      if (refreshPriority(overlap, id) || (fx.slug && refreshPriority(overlap, fx.slug))) background = false;
       // Kanonický server multiplier (verified-only, rodiny trhov); boost aj pri stale (0.35),
       // slug fallback pre cudzie-formát ID cez fx.slug. Zastaraný signál bez boostu = pozadie.
       let factor = overlapFactor(overlap, String(id));
@@ -591,7 +589,8 @@ export class StakeCollector {
     // Len neprekrytá jednostránková ponuka. Pri rovnakej cene stránky rozdeľuj frekvenciu
     // podľa √počtu otvorených trhov (16 → 120 s, 64 → 60 s), ale s podlahou odvodenou od
     // dostupnej kapacity (`totalPages / (effRps * 0.5)`), aby vysoký post-R19 yield nepreťažil rozpočet.
-    if (background && this.freshnessMode === 'unified_300s' && t.pageYield > 0 && minStart !== null) {
+    if (background && !overlap.stale) best = HORIZON_GOALS.unmatched_bg;
+    else if (background && this.freshnessMode === 'unified_300s' && t.pageYield > 0 && minStart !== null) {
       const effRps = Math.max(0.5, this.adaptive.effective ? this.adaptive.effective() : this.rate);
       const bgFloor = Math.max(45, Math.min(HORIZON_GOALS.gt_24h, this.totalTourPages(now) / Math.max(0.5, effRps * 0.5)));
       const byYield = HORIZON_GOALS.h1_6 * Math.sqrt(64 / t.pageYield);
@@ -602,9 +601,6 @@ export class StakeCollector {
     t.evalCache = out;
     return out;
   }
-  // Vyberie ďalšiu prácu: splatná discovery > prechody turnajov. Medzi prechodmi je background podiel
-  // vynútený kĺzavým oknom: ak podiel background výberov klesne pod rezervu, vyhrá najstarší background;
-  // inak najvyššie skóre (meškanie/cieľ × overlap váha × horizont). Garantuje prekrytie aj hladovací scenár.
   // Odstup po zlyhaní prvej stránky turnaja: rastúci (5 s → 10 → 20 → …), ohraničený 60 s. Vzťahuje sa
   // na každý výber prechodu turnaja – aj na konverziu fast detailu na prechod – nie len na skórovanie.
   passCooledDown(t, now) {
@@ -653,7 +649,10 @@ export class StakeCollector {
         continue;
       }
       if (last && effAge > ev.goal) missed++;
-      if (ev.background && effAge > oldestBgAge) { oldestBgAge = effAge; oldestBg = key; }
+      if (last && ev.background && !overlap.stale) {
+        if (effAge > oldestBgAge) { oldestBgAge = effAge; oldestBg = key; }
+        continue;
+      }
       const horizon = ev.minStart !== null ? ev.minStart - now : null;
       const horizonW = horizon !== null && horizon >= 0 ? (horizon <= 1800 ? 1.6 : horizon <= 7200 ? 1.25 : 1) : 1;
       const sc = ev.weight * (1 + effAge / Math.max(1, ev.goal)) * horizonW * (ev.yieldW || 1);
@@ -662,14 +661,11 @@ export class StakeCollector {
       if ((!last || effAge >= criticalAge) && sc > bestCriticalScore) { bestCriticalScore = sc; bestCritical = key; }
     }
     this.missedNow = missed;
-    // Vynútenie rezervy: sledovaný podiel v kĺzavom okne 64 výberov.
-    const total = this.bgWindow.reduce((a, b) => a + b, 0);
-    const needBg = !!(oldestBg && (this.bgWindow.length < 8 || total / this.bgWindow.length < this.bgReserveShare));
     // Fast layer (C5 `fast_layer / overlap_high`): preukázateľne prekrytá udalosť dostane vlastný cielený
     // detail skôr, než sa obnoví celý turnaj – jedna úloha na výber, cez ten istý rozpočet. Skenujú sa len
     // udalosti zo spoločného overlap/boost signálu a najviac raz za sekundu (signál má tisíce položiek).
     let fast = null;
-    if (!needBg) {
+    {
       if (now - this.fastScan >= 1) {
         this.fastScan = now; this.fastPick = null;
         let fastRank = -Infinity;
@@ -723,8 +719,7 @@ export class StakeCollector {
       return key ? {kind: 'pass', key, lane: 'spare'} : null;
     }
     let job;
-    if (needBg) job = {kind: 'pass', key: oldestBg, lane: 'background'};
-    else if (preferPass) job = {kind: 'pass', key: fast.key, lane: 'refresh'};
+    if (preferPass) job = {kind: 'pass', key: fast.key, lane: 'refresh'};
     else if (fast && fast.tier === 'active_arb') job = {kind: 'detail', id: fast.id, key: fast.key, lane: 'fast'};
     else if (bestCritical) job = {kind: 'pass', key: bestCritical, lane: 'refresh'};
     else if (fast) job = {kind: 'detail', id: fast.id, key: fast.key, lane: 'fast'};
@@ -732,8 +727,6 @@ export class StakeCollector {
     else job = {kind: 'pass', key: oldestBg, lane: 'background'};
     // Turnaj bez overlap záznamu je background bez ohľadu na to, prečo vyhral skóre (boost je active_arb).
     const isBg = job.kind === 'pass' && this.evalTour(job.key, now, overlap).background ? 1 : 0;
-    this.bgWindow.push(isBg);
-    if (this.bgWindow.length > 64) this.bgWindow.shift();
     this.lanes[isBg ? 'background' : job.kind === 'detail' ? 'fast' : 'scored']++;
     return job;
   }
@@ -1044,10 +1037,16 @@ export class StakeCollector {
       if (!t.passAt || now - t.passAt >= goal) overdue++;
       required += Math.max(1, t.pagesDone || 1) / Math.max(15, goal);
     }
-    for (const fx of this.fxIndex.values()) if (!fx.at || now - fx.at >= this.candidateTtlSec) fxOverdue++;
+    let soloExpired = 0;
+    for (const [id, fx] of this.fxIndex) {
+      if (fx.start != null && fx.start <= now) continue;
+      if (fx.at && now - fx.at < this.candidateTtlSec) continue;
+      if (overlap.stale || refreshPriority(overlap, id) || (fx.slug && refreshPriority(overlap, fx.slug))) fxOverdue++;
+      else soloExpired++;
+    }
     const rps = this.adaptive.effective();
     return {
-      tours_pending: pending, tours_overdue: overdue, overdue, fx_known: this.fxIndex.size, fx_overdue: fxOverdue,
+      tours_pending: pending, tours_overdue: overdue, overdue, fx_known: this.fxIndex.size, fx_overdue: fxOverdue, solo_expired: soloExpired,
       missed_targets: this.missedNow, required_rps: +required.toFixed(2),
       capacity_insufficient: required > rps * 1.2, effective_rps: +rps.toFixed(2),
       sweep_estimate_sec: rps > 0 ? Math.ceil([...this.tours.values()].reduce((n, t) => n + Math.max(1, t.pagesDone || 1), 0) / rps) : null,

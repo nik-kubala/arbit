@@ -4,6 +4,23 @@ import {MatchBook, ViewBook, planNext, pickDetail} from './tipsport-plan.mjs';
 const VERIFIED = {identity_provenance: 'verified_anchor', bookmaker_count: 2, compatible_market_families: 4};
 
 {
+  const now = 10000, matches = new MatchBook();
+  const fixtures = {};
+  for (let i = 0; i < 100; i++) {
+    matches.observe(String(i), {start: now + (i === 99 ? 3000 : 3600), countTables: 2, detailAt: now - 5000}, now);
+    if (i > 0) fixtures[i] = {bookmaker_count: 2, identity_provenance: 'diagnostic_candidate'};
+  }
+  const plan = {at: now, overlap: {tipsport: {signal_version: 1, fixtures}}};
+  const work = planNext({now, matches, views: new ViewBook({}), discovery: {complete: true, finishedAt: now},
+    budgetRps: 0.65, plan});
+  assert.equal(pickDetail(work.detailJobs, [], work.shares).id, '99');
+  assert.equal(work.tierOf('99'), 'unmatched', 'diagnostika nedokazuje identitu');
+  assert.equal(work.detailBudget.overlap, 99);
+  assert.equal(work.detailBudget.overdue, 99);
+  assert.equal(work.detailBudget.solo_due, 1);
+}
+
+{
   const now = 5000;
   const matches = new MatchBook();
   matches.observe('V1f', {sportId: 20, start: now + 7200, countTables: 4, detailAt: now - 1000}, now);

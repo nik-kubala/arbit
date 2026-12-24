@@ -127,9 +127,11 @@ const VECTORS_PATH = path.resolve(HERE, '../../surebet/ingestion/fixtures/adapti
     const tp = loadBookmakerConfig({configPath: tipFile}).bookmakers.tipsport;
     const tpCfg = toAdaptiveCfg(tp);
     assert.equal(tp.adaptive_window_sec, 120);
-    assert.equal(tp.working_ceiling_rps, 6);
+    assert.equal(tp.working_ceiling_rps, 0.65);
+    assert.equal(tp.initial_rps, 0.65);
+    assert.equal(tp.effective_ceiling_rps, 10);
     assert.equal(tpCfg.tipsport_rate_window_sec, 120);
-    assert.equal(tpCfg.tipsport_working_ceiling_rps, 6);
+    assert.equal(tpCfg.tipsport_working_ceiling_rps, 0.65);
     assert.equal(tpCfg.tipsport_ramp_factor, 1.25);
     assert.equal(tpCfg.tipsport_ramp_add, 0.75);
     assert.equal(tpCfg.tipsport_ramp_windows, 1);

@@ -33,7 +33,7 @@
 // Odpoveď je JSON s poľom ReturnValue (base64, protobuf) – posiela sa na server tak, ako prišla; rozbalí ju server
 // (surebet/bookmakers/tipos/api.py), takže zmena čítania trhov nevyžaduje novú verziu tohto programu.
 import {siteOff, looksHtml, createVerifyPoller} from './plan.mjs';
-import * as overlapMod from './overlap.mjs';
+import {overlapFactor, overlapSnapshot, refreshPriority} from './overlap.mjs';
 import {AdaptiveRate, restrictedStatus, retryAfter, statusOf} from './adaptive-rate.mjs';
 export const TIPOS_ORIGIN = 'https://tipkurz.etipos.sk';
 export const TIPOS_HOME = TIPOS_ORIGIN + '/';
@@ -300,11 +300,6 @@ const MATERIAL_BACKLOG = 3;
 // prevádzka ho ako výnimku neakceptuje. Historické kľúče stavu `renewals`/`fresh401` sa ignorujú.
 // Posledné rozboré detaily pre cielenú revalidáciu (najviac VERIFY_CACHE_MAX; LRU vloženie).
 const VERIFY_CACHE_MAX = 128;
-// shortcut: overlap.mjs v tejto vetve je starší snapshot bez kanonického overlapFactor (príde s integračnou
-// vetvou overlap evidence); dovtedy neutrálne ×1 – výmaz po zlúčení overlap.mjs. Namespace import zámerne:
-// statický menovaný import by pri starom module zlyhal už pri načítaní.
-const overlapSnapshot = overlapMod.overlapSnapshot;
-const overlapFactor = typeof overlapMod.overlapFactor === 'function' ? overlapMod.overlapFactor : () => 1;
 const F2_HOURS = 72;              // hodiny UTC, nie lokálne kalendárne dni
 const F2_TTL = 300;               // kandidátsky TTL PREMATCH (C2 unified_300s), nezvyšovať kvôli F2
 // Každá povolená kategória začína plným kolom; zúžené kolo musí potvrdiť brána.
@@ -971,12 +966,13 @@ export class TiposCollector {
   // k surebetu) každých 20 s, ostatné 60 s. Poradie: 1. zoznam športu (každých listSec), 2. horúce, 3. spárované – vždy ten,
   // ktorý najviac mešká voči svojmu cieľu (pri plnom tempe sa tak meškanie rozloží rovnomerne).
   get hotSec() { return 6; }
-  goal(i, id) {
+  goal(i, id, snap = overlapSnapshot(this.d.plan(), this.S.site)) {
     const base = i < 60 ? 20 : 60;
     if (id === undefined) return base;
     // Per-fixture akcelerácia cez overlap signál brány (kanonický server multiplier, verified-only);
     // prerozdeľuje len meškanie v rámci toho istého limitera – žiadne požiadavky navyše.
-    return Math.max(15, base * overlapFactor(overlapSnapshot(this.d.plan(), this.S.site), String(id)));
+    if (!snap.stale && !refreshPriority(snap, id)) return 240;
+    return Math.max(15, base * overlapFactor(snap, String(id)));
   }
   next() {
     const n = this.d.now();
@@ -986,30 +982,35 @@ export class TiposCollector {
     if (dueId) return ['list', dueId];
     let best = null;
     if (this.paged && n - this.catAt >= CATALOGUE_SEC) return ['cats'];
-    const snap = this.paged && overlapSnapshot(this.d.plan(), this.S.site);
+    const snap = overlapSnapshot(this.d.plan(), this.S.site);
     for (const id of this.sports) {
       const age = n - (this.listAt.get(id) || 0);
       if (age < this.listSec) continue;
       // Len preusporiadať splatné dávky v rámci jedného intervalu. Plný termín F2 vyššie má prednosť.
       let factor = 1;
-      const sample = snap && this.f2Timing.get(id);
+      const sample = this.paged && this.f2Timing.get(id);
+      let priority = 0;
       if (sample && n - sample.start < F2_TTL && (!snap.stale || snap.boostSet.size)) {
-        for (const fid of sample.seen) factor = Math.min(factor, overlapFactor(snap, fid));
+        for (const fid of sample.seen) {
+          priority = Math.max(priority, refreshPriority(snap, fid));
+          factor = Math.min(factor, overlapFactor(snap, fid));
+        }
       }
       const score = age + Math.min(this.listSec, 10) * (1 - factor);
-      if (!best || score > best[1]) best = [id, score];
+      if (!best || priority > best[2] || (priority === best[2] && score > best[1])) best = [id, score, priority];
     }
     if (best) return ['list', best[0]];
     if (!this.details) return null;                 // plné zoznamy: detaily netreba
     const hot = this.ids('hot'), hs = new Set(hot);
     for (const id of hot) if (this.due(id, this.hotSec)) return ['detail', id];
-    let pick = null, top = 0;
+    let pick = null, top = 0, rank = 0;
     this.ids('wanted').forEach((id, i) => {
       if (hs.has(id)) return;
-      const g = this.goal(i, id);
+      const g = this.goal(i, id, snap);
       if (!this.due(id, g)) return;
       const late = (n - (this.lastDetail.get(id) || 0)) / g;
-      if (late > top) { top = late; pick = id; }
+      const priority = refreshPriority(snap, id);
+      if (priority > rank || (priority === rank && late > top)) { top = late; pick = id; rank = priority; }
     });
     return pick ? ['detail', pick] : null;
   }

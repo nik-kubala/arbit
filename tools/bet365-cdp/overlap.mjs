@@ -56,8 +56,16 @@ export function overlapFactor(snap, fixtureId) {
   return tier === 'high_overlap' ? 0.55 : tier === 'overlap' ? 0.70 : 1;
 }
 
-// Spätnokompatibilný názov staršej tabuľky: vracia už LEN server multiplier (tier matematika
-// bola duplicitná a obchádzala verified gating aj kompatibilné rodiny trhov).
+// Len na zoradenie práce; diagnostika nemení overený tier ani multiplier.
+export function refreshPriority(snap, fixtureId) {
+  const id = String(fixtureId);
+  if (snap?.boostSet?.has(id)) return 2;
+  if (!snap || snap.stale) return 0;
+  const entry = snap.fixtures?.[id];
+  if (entry?.active_arb || entry?.active_arb_candidate) return 2;
+  return entry?.bookmaker_count >= 2 ? 1 : 0;
+}
+
 export function overlapTargetFactor(snap, fixtureId) {
   return overlapFactor(snap, fixtureId);
 }
