@@ -90,6 +90,29 @@ _SCHEMA_DDL = (
 )
 
 
+# Pohľad k jednému okamihu, nie rozhodnutie. Už prvý štart ukončí PREMATCH;
+# bez známeho času všetkých členov nevieme potvrdiť budúci zápas.
+_REVIEW_STATUS = """
+CASE WHEN category='identity' AND entity_type='event_match'
+          AND status IN ('pending','deferred','quarantined')
+     THEN CASE WHEN json_type(native_identifiers_json,'$.members')='array'
+          THEN (SELECT CASE WHEN min(kickoff) <= julianday(?,'unixepoch') THEN 'archived'
+                            WHEN count(*)=0 OR count(kickoff)<count(*) THEN 'undated'
+                            ELSE status END
+                FROM (SELECT CASE WHEN type='object' THEN
+                      CASE WHEN json_extract(value,'$.start') GLOB '*T*Z'
+                             OR json_extract(value,'$.start') GLOB '*T*[+-]??:??'
+                           THEN julianday(json_extract(value,'$.start')) END END AS kickoff
+                      FROM json_each(native_identifiers_json,'$.members')))
+          WHEN json_type(native_identifiers_json,'$.tipsport.start_epoch') IN ('integer','real')
+               AND json_extract(native_identifiers_json,'$.tipsport.start_epoch') > 0
+          THEN CASE WHEN json_extract(native_identifiers_json,'$.tipsport.start_epoch') <= ?
+                    THEN 'archived' ELSE status END
+          ELSE 'undated' END
+     ELSE status END
+"""
+
+
 def _stable_id(dedup_key: str) -> str:
     return "rq_" + hashlib.sha256(dedup_key.encode("utf-8")).hexdigest()[:16]
 
@@ -334,6 +357,7 @@ class ReviewQueue:
         bookmaker: str | None = None,
         status: str | None = None,
         limit: int = 500,
+        as_of: float | None = None,
     ) -> list[dict[str, Any]]:
         c = self._connect()
         try:
@@ -346,7 +370,11 @@ class ReviewQueue:
                 clauses.append("bookmaker=?")
                 params.append(bookmaker)
             if status:
-                clauses.append("status=?")
+                if as_of is not None and status in ("pending", "deferred", "quarantined", "archived", "undated"):
+                    clauses.append(f"({_REVIEW_STATUS})=?")
+                    params.extend((as_of, as_of))
+                else:
+                    clauses.append("status=?")
                 params.append(status)
             where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
             params.append(max(1, int(limit)))
@@ -368,11 +396,14 @@ class ReviewQueue:
         finally:
             c.close()
 
-    def stats(self) -> dict[str, Any]:
+    def stats(self, *, as_of: float | None = None) -> dict[str, Any]:
+        """Bez as_of vráti pôvodnú účtovnú bilanciu pre audit importov."""
         c = self._connect()
         try:
+            view = _REVIEW_STATUS if as_of is not None else "status"
             rows = c.execute(
-                "SELECT category, status, COUNT(*) AS cnt FROM review_proposal GROUP BY category, status"
+                f"SELECT category, {view} AS status, COUNT(*) AS cnt FROM review_proposal GROUP BY 1, 2",
+                (as_of, as_of) if as_of is not None else (),
             ).fetchall()
             by_cat: dict[str, dict[str, int]] = {cat: {} for cat in CATEGORIES}
             total = 0
@@ -380,9 +411,15 @@ class ReviewQueue:
             for r in rows:
                 by_cat.setdefault(r["category"], {})[r["status"]] = int(r["cnt"])
                 total += int(r["cnt"])
-                if r["status"] in ("pending", "deferred", "quarantined"):
+                if r["status"] == "pending" or (as_of is None and r["status"] in ("deferred", "quarantined")):
                     pending += int(r["cnt"])
-            return {"total": total, "pending": pending, "by_category": by_cat}
+            stats = {"total": total, "pending": pending, "by_category": by_cat}
+            if as_of is not None:
+                stats["archived"] = by_cat["identity"].get("archived", 0)
+                stats["undated"] = by_cat["identity"].get("undated", 0)
+                stats["unresolved"] = pending + stats["archived"] + stats["undated"] + sum(
+                    counts.get("deferred", 0) + counts.get("quarantined", 0) for counts in by_cat.values())
+            return stats
         finally:
             c.close()
 
@@ -419,9 +456,11 @@ class ReviewQueue:
         bookmaker: str | None = None,
         status: str | None = "pending",
         limit: int = 5000,
+        as_of: float | None = None,
     ) -> bytes:
         """Exportuje filtrované návrhy do bezpečného `.xlsx` zošita."""
-        items = self.list_proposals(category=category, bookmaker=bookmaker, status=status, limit=limit)
+        items = self.list_proposals(category=category, bookmaker=bookmaker, status=status, limit=limit,
+                                    as_of=as_of)
         flat_rows = []
         for it in items:
             flat_rows.append({
@@ -740,10 +779,12 @@ def register_review_routes(routes, queue: ReviewQueue, *, registry_path: str | o
     def _get_queue(query, _headers=None):
         cat = query.get("category") or None
         book = query.get("bookmaker") or None
-        status = query.get("status") or None
+        status = query.get("status") or "pending"
+        now = time.time()
         return 200, {
-            "stats": queue.stats(),
-            "proposals": queue.list_proposals(category=cat, bookmaker=book, status=status),
+            "stats": queue.stats(as_of=now),
+            "proposals": queue.list_proposals(category=cat, bookmaker=book,
+                                              status=None if status == "all" else status, as_of=now),
             "audit": queue.audit_log(limit=50),
         }
 
@@ -764,8 +805,9 @@ def register_review_routes(routes, queue: ReviewQueue, *, registry_path: str | o
     def _get_export(query, _headers=None):
         cat = query.get("category") or None
         book = query.get("bookmaker") or None
-        status = query.get("status", "pending")
-        data = queue.export_xlsx(category=cat, bookmaker=book, status=status or None)
+        status = query.get("status") or "pending"
+        data = queue.export_xlsx(category=cat, bookmaker=book,
+                                 status=None if status == "all" else status, as_of=time.time())
         fname = f"surebet-review-{cat or 'all'}.xlsx"
         return 200, data, review_xlsx.XLSX_MIME, {
             "Content-Disposition": f'attachment; filename="{fname}"',
@@ -824,7 +866,7 @@ def register_review_routes(routes, queue: ReviewQueue, *, registry_path: str | o
             return 400, {"error": "bookmaker_and_items_required"}
         src = str(body.get("source") or "prematch")
         n = submit_adapter_review_evidence(queue, bk, items, source=src)
-        return 200, {"ok": True, "submitted": n, "stats": queue.stats()}
+        return 200, {"ok": True, "submitted": n, "stats": queue.stats(as_of=time.time())}
 
     reg.add_get("/api/review/ui.js", _get_ui_js)
     reg.add_get("/api/review/queue", _get_queue)

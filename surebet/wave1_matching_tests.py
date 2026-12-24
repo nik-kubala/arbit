@@ -667,6 +667,41 @@ def test_c3_overlap_producer_and_consumer_contract() -> None:
 # 7. C10: 3-kategóriová Review Queue + bezpečný XLSX round-trip + Inspector HTTP + Deep Links
 # ---------------------------------------------------------------------------
 
+def test_review_kickoff_views() -> None:
+    import tempfile
+    from pathlib import Path
+    from . import review_queue, review_xlsx
+
+    with tempfile.TemporaryDirectory() as td:
+        q = review_queue.ReviewQueue(Path(td) / "review.db")
+        now = 1735689600  # 2025-01-01 00:00 UTC
+        future = "2025-01-01T01:01:00+01:00"
+        for key, native in (
+            ("past", {"members": [{"start": "2024-12-31T23:59:59Z"}]}),
+            ("now", {"members": [{"start": future}, {"start": "2025-01-01T00:00:00Z"}]}),
+            ("legacy", {"tipsport": {"start_epoch": now - 60}}),
+            ("unknown", {"members": [{"start": future}, {}]}),
+            ("future", {"members": [{"start": future}]}),
+        ):
+            q.submit(category="identity", entity_type="event_match", native_identifiers=native,
+                     bookmaker="TipsportSK", source="prematch-cdp", dedup_key=key,
+                     impact_score=1 if key == "future" else 10)
+        q.submit(category="odds_anomaly", entity_type="price", bookmaker="Tipos", source="prematch",
+                 dedup_key="price")
+        stats = q.stats(as_of=now)
+        assert (stats["pending"], stats["archived"], stats["undated"], stats["unresolved"]) == (2, 3, 1, 6)
+        assert stats["by_category"]["identity"]["pending"] == 1
+        rows = q.list_proposals(category="identity", status="pending", limit=1, as_of=now)
+        assert [r["dedup_key"] for r in rows] == ["future"]
+        old = q.list_proposals(status="archived", as_of=now)
+        assert {r["dedup_key"] for r in old} == {"past", "now", "legacy"}
+        assert all(r["status"] == "pending" and r["decision_revision"] == 1 for r in old)
+        cells = review_xlsx.parse_proposals_xlsx(q.export_xlsx(category="identity", as_of=now))
+        assert [r["proposal_id"] for r in cells] == [rows[0]["proposal_id"]]
+        assert q.stats(as_of=now + 60)["archived"] == 5
+        assert q.stats()["pending"] == 6 and not q.audit_log()
+
+
 def test_c10_review_queue_xlsx_security_and_inspector_http() -> None:
     now = 1_765_000_000.0
     with tempfile.TemporaryDirectory() as td:
@@ -854,6 +889,7 @@ def run() -> None:
     test_p3_c9_price_anomalies_and_sister_feeds()
     test_c2_c4_revalidation_orchestration()
     test_c3_overlap_producer_and_consumer_contract()
+    test_review_kickoff_views()
     test_c10_review_queue_xlsx_security_and_inspector_http()
     print("wave1_matching_tests: všetky testy prešli ✅")
 

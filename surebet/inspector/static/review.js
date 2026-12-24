@@ -149,7 +149,7 @@ window.mountReviewView = function mountReviewView(host) {
       ${renderLearningSection()}
       <div class="card">
         <h3 class="rq-head">
-          Jednotná Review Queue (${escHtml(stats.pending || 0)} čakajúcich / ${escHtml(stats.total || 0)} celkom)
+          Na kontrolu: ${escHtml(stats.pending || 0)} · budúce zápasy: ${escHtml(stats.by_category?.identity?.pending || 0)} · po začiatku: ${escHtml(stats.archived || 0)} · bez času: ${escHtml(stats.undated || 0)}
           <span class="spacer"></span>
           <a class="btn" href="${escHtml(exportUrl())}" download>Stiahnuť XLSX</a>
         </h3>
@@ -164,8 +164,11 @@ window.mountReviewView = function mountReviewView(host) {
           </label>
           <label class="rq-field">Stav
             <select id="rq-status">
-              <option value="pending" ${R.status === "pending" ? "selected" : ""}>pending</option>
-              <option value="" ${R.status === "" ? "selected" : ""}>Všetky</option>
+              <option value="pending" ${R.status === "pending" ? "selected" : ""}>Na kontrolu</option>
+              <option value="archived" ${R.status === "archived" ? "selected" : ""}>Archív po začiatku (bez zmeny rozhodnutia)</option>
+              <option value="undated" ${R.status === "undated" ? "selected" : ""}>Neúplný čas zápasu</option>
+              <option value="deferred" ${R.status === "deferred" ? "selected" : ""}>Odložené</option>
+              <option value="all" ${R.status === "all" ? "selected" : ""}>Všetky</option>
               <option value="approved" ${R.status === "approved" ? "selected" : ""}>approved</option>
               <option value="corrected" ${R.status === "corrected" ? "selected" : ""}>corrected</option>
               <option value="rejected" ${R.status === "rejected" ? "selected" : ""}>rejected</option>

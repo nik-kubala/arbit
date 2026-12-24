@@ -466,6 +466,8 @@ async function pageDiagnostika(ctx, feed) {
     const items = live ? review?.proposals : review?.items;
     if (!Array.isArray(items)) throw new Error("review_queue_unavailable");
     reviewEl = h("div", null,
+      live && review.stats ? h("p", { class: "sub" },
+        `Na kontrolu: ${fmt.num(review.stats.pending)} · Archív po začiatku: ${fmt.num(review.stats.archived)} · Bez času: ${fmt.num(review.stats.undated)}`) : null,
       items.length ? h("div", { class: "ad-review-list" }, items.slice(0, 50).map((it) =>
         h("div", { class: "ad-review-row" },
           h("b", live ? `${it.bookmaker} · ${it.category}` : it.label || it.id || "?"),
