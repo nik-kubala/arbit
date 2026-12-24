@@ -363,7 +363,7 @@ class ProxyConfigStore:
             return None
         except OSError:
             return "unknown"
-        data = (st.st_dev, st.st_ino, st.st_ctime_ns, entry.get("updated_at"), entry.get("credentials_ref"),
+        data = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size, entry.get("updated_at"), entry.get("credentials_ref"),
                 entry.get("protocol"), entry.get("host"), entry.get("port"))
         return hashlib.sha256(json.dumps(data).encode()).hexdigest()
 
@@ -396,6 +396,11 @@ class ProxyConfigStore:
         if key == "monacobetsk" or (key == "monacobet" and payload.get("credentials_ref")):
             raise ProxyConfigError("invalid_proxy_reference")
         if key != "monacobet":
+            if ((host, port, proto) != (prev.get("host"), prev.get("port"), prev.get("protocol"))
+                    and host and prev.get("credentials_ref") and not payload.get("clear_credentials")
+                    and not payload.get("credentials_ref")
+                    and not (payload.get("username") and payload.get("password"))):
+                raise ProxyConfigError("enter_both_credentials_or_clear")
             return
         if payload.get("enabled") is not True or proto not in VALID_PROTOCOLS or not host or not port:
             raise ProxyConfigError("proxy_required")
@@ -594,6 +599,8 @@ class ProxyConfigStore:
             # Autorizácia výhradne cez proxy: chýbajúca trasa sa nesmie zobraziť ako direct.
             spec = ResolvedProxy(bookmaker=key, enabled=True, source="direct", error="proxy_required")
         revision = self._revision(self.monaco_stop, pub) if spec.private_route else None
+        if spec.private_route and self.monaco_stop and self._revision(self.monaco_stop.with_name(self.monaco_stop.name + ".resuming"), pub):
+            revision = "unknown"
         return {
             **spec.public_dict(),
             **({"revision": revision, "resume_allowed": bool(revision and revision != "unknown" and not spec.error)}
@@ -712,6 +719,8 @@ def register_proxy_routes(routes, store: ProxyConfigStore) -> None:
         bk = str(payload.get("bookmaker") or q.get("bk") or "").strip().lower()
         if not bk:
             return 400, {"error": "bookmaker_required"}
+        if payload.get("credentials_ref"):
+            return 400, {"error": "invalid_proxy_reference"}
         preview = payload if any(k in payload for k in ("host", "port", "protocol", "enabled")) else None
         try:
             out = store.test(bk, preview)

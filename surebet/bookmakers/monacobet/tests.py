@@ -394,14 +394,65 @@ def test_proxy_public_state():
         from .adapter import MonacoBet
         current = store.view_one(key)
         assert resume(dict(request, revision=current["revision"]), {}, {})[0] == 200
-        fresh = PoliteHTTP("https://example.invalid", {}, key, proxy=spec)
         worker = MonacoBet(client, stop_file=stop)
+        suffixed = Path(tmp) / "stopped.resuming"
+        suffixed.write_text("denied")
+        other = MonacoBet(client, stop_file=suffixed)
+        with patch.object(other.done, "wait", return_value=True):
+            other._serve()
+        assert suffixed.read_text() == "denied" and other.health.state == "blocked"
+        stop.rename(worker.claim)
+        orphan = store.view_one(key)
+        assert orphan["active_restriction"] == "ACCESS-STOP" and not orphan["resume_allowed"]
+        restore = worker._restore_claim
         with patch.dict("os.environ", {proxy.ENV_PROXIES_FILE: str(file)}), \
-             patch.object(worker.done, "wait", return_value=False), \
+             patch.object(worker.done, "wait", side_effect=[False, True]), \
+             patch.object(worker, "_restore_claim") as recover:
+            def retry_claim(*_):
+                if recover.call_count == 1:
+                    raise OSError()
+                assert worker.health.state == "blocked"
+                restore()
+            recover.side_effect = retry_claim
+            worker._serve()
+        assert recover.call_count == 2
+        assert stop.exists() and not worker.claim.exists() and not store.resume_requested(stop)
+        for race in ("replace", "reconfigure", "newer"):
+            revision = store.view_one(key)["revision"]
+            assert resume(dict(request, revision=revision), {}, {})[0] == 200
+            rename = Path.rename
+
+            def race_rename(src, dest):
+                if race == "replace":
+                    src.write_text("replacement")
+                rename(src, dest)
+                if race == "reconfigure":
+                    store.save(key, payload)
+                if race == "newer":
+                    src.write_text("newer")
+
+            candidate = PoliteHTTP("https://example.invalid", {}, key, proxy=store.resolve(key))
+            with patch.dict("os.environ", {proxy.ENV_PROXIES_FILE: str(file)}), \
+                 patch.object(worker.done, "wait", side_effect=[False, True]), patch.object(Path, "rename", race_rename), \
+                 patch("surebet.bookmakers.monacobet.adapter.build", return_value=SimpleNamespace(client=candidate)):
+                worker._serve()
+            assert stop.read_text() == ("newer" if race == "newer" else "replacement")
+            assert not worker.claim.exists() and not store.resume_requested(stop) and worker.client is client
+        assert resume(dict(request, revision=store.view_one(key)["revision"]), {}, {})[0] == 200
+        fresh = PoliteHTTP("https://example.invalid", {}, key, proxy=store.resolve(key))
+        worker.items["before-stop"] = object()
+        worker.finished = True
+        with patch.dict("os.environ", {proxy.ENV_PROXIES_FILE: str(file)}), \
+             patch.object(worker.done, "wait", side_effect=[False, True]), \
              patch("surebet.bookmakers.monacobet.adapter.build", return_value=SimpleNamespace(client=fresh)), \
              patch.object(worker, "_cycle", side_effect=InterruptedError) as cycle:
             worker._serve()
         assert not stop.exists() and worker.client is fresh and cycle.call_count == 1
+        assert not worker.items and not worker.finished and not worker.claim.exists()
+        store.save("nike", dict(payload, bookmaker="nike", host="initial.invalid"))
+        for op in ("save", "test"):
+            changed = dict(payload, bookmaker="nike", host="other.invalid", username=None, password=None)
+            assert routes["/api/proxies/" + op](changed, {}, {})[0] == 400
         store._probe_fn = lambda *_: old
         assert spec.public_dict()["effective_route"] == "proxy"
         private((spec, spec.public_dict(), spec.effective_route))

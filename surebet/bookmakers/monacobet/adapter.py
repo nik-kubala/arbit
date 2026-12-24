@@ -30,6 +30,7 @@ class MonacoBet(Adapter):
                  overlap=None, revalidation=True,
                  freshness_policy: PrematchFreshnessPolicy | None = None):
         self.client, self.clock, self.stop_file = client, clock, stop_file
+        self.claim = stop_file.with_name(stop_file.name + ".resuming")
         self._freshness = freshness_policy or PrematchFreshnessPolicy(mode=UNIFIED_300S_MODE)
         self.max_age = self._freshness.effective_candidate_max_age(mapping.MAX_AGE)
         self.builder = BatchBuilder(INFO.bookmaker, "prematch", clock)
@@ -55,7 +56,7 @@ class MonacoBet(Adapter):
                                   supports_single_fixture_refresh=self.revalidation)
 
     def _blocked(self):
-        return (self.stop_file.exists() or Path("monacobet.ACCESS-STOP").exists()
+        return (self.stop_file.exists() or self.claim.exists() or Path("monacobet.ACCESS-STOP").exists()
                 or self.health.state == "blocked")
 
     def start(self):
@@ -217,17 +218,37 @@ class MonacoBet(Adapter):
             raise ConnectionError(reason)
         return result.data, result.finished_at
 
+    def _restore_claim(self):
+        if self.claim.exists():
+            # Invalidate the interrupted approval; never replace a newer STOP.
+            self.claim.touch(exist_ok=True)
+            try:
+                self.stop_file.hardlink_to(self.claim)
+            except FileExistsError:
+                pass
+            self.claim.unlink()
+
     def _serve(self):
         from ...ingestion.transport.proxy import ENV_PROXIES_FILE, ProxyConfigError, ProxyConfigStore
 
         path = os.environ.get(ENV_PROXIES_FILE)
         while not self.done.is_set():
+            try:
+                self._restore_claim()
+            except OSError:
+                self.health = Health(False, "blocked", ("claim_error",))
+                if self.done.wait(3):
+                    return
+                continue
             self._run()
             if not path or not self.stop_file.exists() or self.health.state != "blocked":
                 return
             store = ProxyConfigStore(path)
-            while not self.done.wait(3):
+            while True:
+                if self.done.wait(3):
+                    return
                 try:
+                    self._restore_claim()
                     if not store.resume_requested(self.stop_file) or Path("monacobet.ACCESS-STOP").exists():
                         continue
                     fresh = build().client
@@ -236,13 +257,27 @@ class MonacoBet(Adapter):
                                 or fresh._proxy != store.resolve(INFO.key, required=True)
                                 or self.done.is_set() or not store.resume_requested(self.stop_file)):
                             continue
-                        self.stop_file.unlink()
-                        self.client = fresh
-                        self.health = Health(False, "syncing")
+                        # Claim first: a concurrent replacement must never be unlinked.
+                        self.stop_file.rename(self.claim)
+                        if (not store.resume_requested(self.claim) or self.stop_file.exists()
+                                or self.done.is_set() or fresh._proxy != store.resolve(INFO.key, required=True)):
+                            continue
+                        with self.lock:
+                            self.items.clear()
+                            self.builder.reset()
+                            self.coverage = Coverage(complete=False)
+                            self.finished = False
+                            self.boosted.clear()
+                            self.last_attempt.clear()
+                            self.next_priority = self.next_overlap = 0.
+                            self.claim.unlink()
+                            self.client = fresh
+                            self.health = Health(False, "syncing")
                         break
                     finally:
                         if fresh is not self.client:
                             fresh.session.close()
+                            self._restore_claim()
                 except (OSError, ProxyConfigError, ValueError):
                     continue
 
