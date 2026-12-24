@@ -28,7 +28,7 @@ from itertools import combinations
 from urllib.parse import urlencode
 
 from .. import config, consistency, match_profiles, settlement
-from ..settlement_tiers import settlement_tiers
+from ..settlement_tiers import completed_verdict, settlement_tiers
 from ..owner_stake import total_stake
 from ..arbitrage import alternative, classify_opportunities
 from ..ingestion.contract import Fixture, OPEN
@@ -3450,13 +3450,7 @@ class ArbSearch:
         )
         risk_text = "; ".join(settlement.RISKS.get(r, r) for r in st_risks)
         tiers = None if live else settlement_tiers(ev.sport, sb.market, legs)
-        verdict = sb.settlement
-        if not live:
-            if settlement.INCOMPATIBLE in (verdict, st_code, tiers["completed"]) or tiers["postponement"] == "different":
-                verdict = settlement.INCOMPATIBLE
-            elif (verdict != settlement.VERIFIED or st_code != settlement.VERIFIED
-                  or tiers["completed"] != "verified" or tiers["postponement"] != "verified"):
-                verdict = settlement.UNVERIFIED
+        verdict = sb.settlement if live else completed_verdict(legs, tiers, sb.settlement, st_code)
         if verdict == "verified" or (live and st_code == settlement.VERIFIED):
             settlement_status = "compatible"
             settlement_warning = None
@@ -3473,7 +3467,7 @@ class ArbSearch:
 
         return {"key": sb.key, "live": live, "market": sb.market, "label": market_label(sb.market),
                 "identity_verified": sb.identity_verified, "publication_verified": False,
-                "settlement": verdict, "klass": sb.klass,
+                "settlement": verdict, "settlement_verified": verdict == settlement.VERIFIED, "klass": sb.klass,
                 "settlement_tiers": tiers,
                 "settlement_status": settlement_status,
                 "settlement_warning": settlement_warning,

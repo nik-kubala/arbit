@@ -873,23 +873,15 @@ class PolicyTests(unittest.TestCase):
             "unverified",
         )
 
-        # Unverified or different Tier-2 postponement fails closed by default!
-        r_p_diff = evaluate_policy(
-            pol, self._pair(now), now, stakes_cents=(1000, 1000),
-            settlement_completed="verified", settlement_postponement="different", identity_verified=True,
-        )
-        self.assertFalse(r_p_diff.allowed)
-        self.assertTrue(r_p_diff.requires_review)
-        self.assertIn("settlement_postponement_different", r_p_diff.block_codes)
-
-        for bad_postp in ("unverified", "", "unknown", 99):
-            r_p_unv = evaluate_policy(
-                pol, self._pair(now), now, stakes_cents=(1000, 1000),
-                settlement_completed="verified", settlement_postponement=bad_postp, identity_verified=True,  # type: ignore[arg-type]
-            )
-            self.assertFalse(r_p_unv.allowed, f"Expected fail-closed for settlement_postponement={bad_postp!r}")
-            self.assertTrue(r_p_unv.requires_review)
-            self.assertIn("settlement_postponement_unverified", r_p_unv.block_codes)
+        for status in ("different", "unverified"):
+            for completed in ("verified", "unverified", "incompatible"):
+                result = evaluate_policy(pol, self._pair(now), now, stakes_cents=(1000, 1000),
+                                         settlement_tiers={"completed": completed, "postponement": status},
+                                         settlement_status="compatible", identity_verified=True)
+                self.assertEqual(result.allowed, completed == "verified", result.blocks)
+                self.assertIn("settlement_postponement_" + status, result.warning_codes)
+                if result.allowed:
+                    self.assertFalse(result.requires_review)
 
         # Incompatible postponement ALWAYS fails closed — even with review_approved=True & relaxed completed!
         r_p_inc = evaluate_policy(
@@ -904,15 +896,6 @@ class PolicyTests(unittest.TestCase):
         )
         self.assertFalse(r_p_inc.allowed)
         self.assertIn("settlement_postponement_incompatible", r_p_inc.block_codes)
-
-        # R18 settlement_tiers dict integration (fail closed on different/unverified/missing/invalid, allow verified).
-        r_tiers_diff = evaluate_policy(
-            pol, self._pair(now), now, stakes_cents=(1000, 1000),
-            settlement_tiers={"completed": "verified", "postponement": "different"},
-            identity_verified=True,
-        )
-        self.assertFalse(r_tiers_diff.allowed)
-        self.assertIn("settlement_postponement_different", r_tiers_diff.block_codes)
 
         r_tiers_missing_postp = evaluate_policy(
             pol, self._pair(now), now, stakes_cents=(1000, 1000),
@@ -930,14 +913,13 @@ class PolicyTests(unittest.TestCase):
         self.assertFalse(r_tiers_bad.allowed)
         self.assertIn("settlement_tiers_invalid", r_tiers_bad.block_codes)
 
-        # Event dict carrying R18 settlement_tiers / postponement_tier / settlement_compatibility fails closed.
+        # The same rule applies to event metadata.
         r_ev_tiers = evaluate_policy(
             pol, self._pair(now), now, stakes_cents=(1000, 1000),
             event={"event_id": "ev-r18", "settlement_tiers": {"completed": "verified", "postponement": "different"}},
             identity_verified=True,
         )
-        self.assertFalse(r_ev_tiers.allowed)
-        self.assertIn("settlement_postponement_different", r_ev_tiers.block_codes)
+        self.assertTrue(r_ev_tiers.allowed)
 
         r_ev_compat = evaluate_policy(
             pol, self._pair(now), now, stakes_cents=(1000, 1000),
@@ -957,30 +939,6 @@ class PolicyTests(unittest.TestCase):
         )
         self.assertFalse(r_ev_conflict.allowed)
         self.assertIn("settlement_postponement_different", r_ev_conflict.block_codes)
-
-        # R18 honesty contradiction: cannot claim settlement_status="compatible" while postponement is "different" even with review_approved=True!
-        r_dishonest = evaluate_policy(
-            pol, self._pair(now), now, stakes_cents=(1000, 1000),
-            settlement_completed="verified",
-            settlement_status="compatible",
-            settlement_postponement="different",
-            identity_verified=True,
-            review_approved=True,
-        )
-        self.assertFalse(r_dishonest.allowed)
-        self.assertIn("settlement_status_unverified", r_dishonest.block_codes)
-
-        # Explicit review_approved=True without dishonest overall status allows with honest warning when require_verified_postponement_settlement=False.
-        r_rev_ok = evaluate_policy(
-            pol, self._pair(now), now, stakes_cents=(1000, 1000),
-            settlement_completed="verified",
-            settlement_postponement="different",
-            identity_verified=True,
-            review_approved=True,
-        )
-        self.assertTrue(r_rev_ok.allowed, r_rev_ok.blocks)
-        self.assertTrue(r_rev_ok.requires_review)
-        self.assertIn("settlement_postponement_different", r_rev_ok.warning_codes)
 
         # Strict require_verified_postponement_settlement=True blocks omitted AND reviewed-different postponement!
         pol_strict_postp = ExecutionPolicy(require_verified_postponement_settlement=True)

@@ -890,14 +890,7 @@ def evaluate_policy(
                 )
             )
 
-    # R18 Tier-2 postponement honesty gate:
-    # - Explicit "incompatible" ALWAYS blocks (never overridable by review_approved).
-    # - Explicit "different" or "unverified"/missing/invalid postponement tier MUST fail closed
-    #   (requires_review=True) when review_approved is not True, or always when
-    #   policy.require_verified_postponement_settlement is True.
-    # - When policy.require_verified_postponement_settlement is True, omitted postponement also blocks.
-    # - Honesty invariant (R18 arb.py / telegram_alerts.py): overall settlement_status cannot claim
-    #   "verified"/"compatible" while Tier-2 postponement is unverified/different.
+    # R41: valid Tier-2 differences are informational. Malformed or conflicting input is not.
     if sp_direct == "incompatible" or sp_from_tiers == "incompatible":
         requires_review = True
         blocks.append(
@@ -913,7 +906,6 @@ def evaluate_policy(
     elif postp_explicit or policy.require_verified_postponement_settlement:
         postp_verified = (sp_norm == "verified") and not sp_conflict and tiers_valid
         if not postp_verified:
-            requires_review = True
             is_different = sp_direct == "different" or sp_from_tiers == "different"
             p_code = "settlement_postponement_different" if is_different else "settlement_postponement_unverified"
             p_msg = (
@@ -929,21 +921,11 @@ def evaluate_policy(
                     "tiers_postponement": tiers_postponement,
                 },
             )
-            if policy.require_verified_postponement_settlement or not is_review_approved:
+            if policy.require_verified_postponement_settlement or sp_conflict or sp_norm not in ("unverified", "different"):
+                requires_review = True
                 blocks.append(p_issue)
             else:
                 warnings.append(p_issue)
-            if status_explicit and ss_norm in ("verified", "compatible"):
-                blocks.append(
-                    PolicyIssue(
-                        "settlement_status_unverified",
-                        "Overall settlement status cannot be 'verified'/'compatible' while Tier-2 postponement is not verified",
-                        {
-                            "settlement_status": eff_status,
-                            "settlement_postponement": eff_postponement,
-                        },
-                    )
-                )
 
     # Pair risk block (e.g. Stake x SYNOTtip — symmetric, canonical/alias-safe).
     if legs and policy.blocked_bookmaker_pairs:

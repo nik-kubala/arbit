@@ -1444,8 +1444,9 @@ def test_tipsport_total_mixed_versions():
         fixtures["TipsportSK"] = replace(fx, markets=(replace(market, extra=extra),))
         row = arb._record(sb, False, 30, now, {"TipsportSK": "Tipsport", "Tipos": "Tipos"}, {}, False)
         assert row["settlement_tiers"] == {"completed": expected, "postponement": "different"}, row
-        assert row["settlement"] == row["settlement_status"] == "incompatible" and row["verified_at"] is None
-        assert "12 h" in row["settlement_warning_reason"] and "D+2" in row["settlement_warning_reason"]
+        assert row["settlement"] == expected and row["verified_at"] is None
+        assert row["settlement_status"] == ("compatible" if expected == "verified" else "unknown")
+        assert row["settlement_verified"] is (expected == "verified")
         row["legs"][0].pop("tipsport_total_pair", None)
         assert settlement_tiers("soccer", sb.market, row["legs"])["completed"] == "unverified"
 

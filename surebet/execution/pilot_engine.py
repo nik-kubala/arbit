@@ -1562,7 +1562,9 @@ class PilotGate:
         ss_norm = opportunity.settlement_status.strip().lower() if isinstance(opportunity.settlement_status, str) else None
 
         settlement_verified = (
-            bool(completed_signals)
+            (opportunity.settlement_completed == settlement.VERIFIED if opportunity.settlement_tiers is None
+             else isinstance(opportunity.settlement_tiers, Mapping)
+             and opportunity.settlement_tiers.get("completed") == settlement.VERIFIED)
             and all(sig == settlement.VERIFIED for sig in completed_signals)
             and (ss_norm in (None, "verified", "compatible"))
         )
@@ -3471,7 +3473,9 @@ class PilotEngine:
                     {"bookmaker": book2, "fixture": leg2_in.fixture},
                 ),
             )
-            raw_sett_completed = opportunity.settlement_completed or opportunity.settlement or "unverified"
+            raw_sett_completed = opportunity.settlement_completed or (
+                opportunity.settlement_tiers.get("completed") if isinstance(opportunity.settlement_tiers, Mapping) else None
+            ) or "unverified"
             # ExecutionStateMachine.plan applies anchor_euros to select_leg_order((q1, q2))[0],
             # which can reverse (q1, q2) on dry-only/unverified or equal-rank pairs.
             sm_leg1_is_q2 = select_leg_order((q1, q2))[0].original_index == 1

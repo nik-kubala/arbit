@@ -1,4 +1,4 @@
-"""R12+: porovnanie výplat pri riadnom dohraní, zvlášť odklad. Nie publikačný gate.
+"""R41: natívne overenie dohraného zápasu; odklad evidujeme samostatne.
 
 Predpoklad: totožný zápas v pôvodnom formáte a poradí, platné stávky.
 Dôkaz: oficiálne herné plány citované v repozitári (`surebet/settlement_rules.py`,
@@ -18,7 +18,7 @@ from .ingestion.contract import Semantics, interval_role
 from .ingestion.semantics import SPORTS, engine_market
 from .markets import combo_outcomes, combo_parts, parse, role_interval
 from .settlement import INCOMPATIBLE, UNVERIFIED, VERIFIED
-from .settlement_profiles import APPROVALS, POSTPONEMENT, SIGNOFFS, postponement_status
+from .settlement_profiles import APPROVALS, COMPLETED_SOURCES, POSTPONEMENT, SIGNOFFS, postponement_status
 
 
 @dataclass(frozen=True, slots=True)
@@ -1315,7 +1315,7 @@ def _proof(sport: str, leg: object):
     else:
         base = key if sem.line is None else key.rsplit('_', 1)[0]
     rule = _RULES.get(sport, {}).get((leg['bookmaker'], leg['type_id'], base))
-    if not rule:
+    if not rule or not rule.citation.strip():
         return None
     teams = [' '.join(t.split()) for t in leg['event_name'].replace(' – ', ' - ').split(' - ')]
     if len(teams) != 2 or not all(teams) or teams[0] == teams[1]:
@@ -1483,8 +1483,17 @@ def _completed(sport: str, market: str, legs, *, all_known: bool) -> str:
     return _completed_result(sport, legs, proofs)
 
 
+def completed_verdict(legs, tiers, *coarse):
+    """Konflikt má prednosť; neúplný rodinný profil nenahrádza natívny dôkaz."""
+    if INCOMPATIBLE in coarse or tiers['completed'] == INCOMPATIBLE:
+        return INCOMPATIBLE
+    if not all(COMPLETED_SOURCES.get(leg.get('family')) for leg in legs):
+        return UNVERIFIED
+    return tiers['completed']
+
+
 def settlement_tiers(sport: str, market: str, legs) -> dict[str, str]:
-    """Diagnostika R11/R12+ ArbSearch._record; nemení celkový settlement ani signoff."""
+    """Dôkaz pre všetky natívne nohy vrátane kombinácií, nezávislý od odkladu."""
     result = {'completed': UNVERIFIED, 'postponement': UNVERIFIED}
     if not isinstance(legs, (list, tuple)) or not isinstance(sport, str) or not isinstance(market, str) or not market:
         return result

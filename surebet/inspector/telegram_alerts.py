@@ -102,7 +102,7 @@ def _manual_axes(row) -> tuple[bool, bool] | None:
             or tiers.get("postponement") not in ("verified", "different", "unverified"):
         return None
     if st == "verified" and ss == "compatible":
-        if tiers["completed"] != "verified" or tiers["postponement"] != "verified":
+        if tiers["completed"] != "verified":
             return None
         rules = True
     elif ss == "unknown" and st in ("unverified", "unknown"):

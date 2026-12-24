@@ -223,7 +223,14 @@ def postponement_status(sport: str, market: str, families: set[str]) -> str:
     return VERIFIED if complete else UNVERIFIED
 
 
-# Technická revízia R40: len explicitné OT body pri riadnom dohraní, nie odklad ani LIVE.
+# R41: pri každej dvojici týchto rodín treba navyše preukázať každú natívnu nohu
+# v registri TierRule. Nejde o schválenie celej rodiny trhov (napr. RT aj OT).
+COMPLETED_SOURCES = {
+    "Fortuna": "fortuna.md §15.2", "Nike": "nike.md §15.1", "Tipos": "tipos.md 14/2a,7",
+    "Synottip": "synottip.md §15.2", "Tipsport": "tipsport.md §15.2", "PERIX": "monacobet.md 7/3",
+}
+
+# Len explicitné OT body pri riadnom dohraní, nie odklad ani LIVE.
 # Typ, polovičnú čiaru, stranu a znenie ponuky overuje settlement_tiers._proof.
 APPROVALS: dict[tuple[str, str, tuple[str, ...]], dict] = {
     ("basketball", "pts_totals", ("Nike", "Tipos")): {

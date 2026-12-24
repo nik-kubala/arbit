@@ -95,7 +95,7 @@ def _opp_fingerprint(opp_rec: dict[str, Any]) -> str:
     parts = [str(opp_rec.get("key") or ""), str(opp_rec.get("budget", opp_rec.get("stake")))]
     tiers = opp_rec.get("settlement_tiers")
     if tiers:
-        parts.extend((str(opp_rec.get("settlement")), tiers["completed"], tiers["postponement"]))
+        parts.extend((str(opp_rec.get("settlement")), tiers["completed"]))
     for leg in opp_rec.get("legs") or ():
         parts.append(
             f"{leg.get('bookmaker')}:{leg.get('fixture')}:{leg.get('market_id')}:"
@@ -578,7 +578,11 @@ class ArbRevalidator:
         try:
             kwargs: dict[str, Any] = {}
             if opp_rec is not None:
-                kwargs = {"sport": ev.get("sport"), "settlement": opp_rec.get("settlement"),
+                verdict = opp_rec.get("settlement")
+                tiers = opp_rec.get("settlement_tiers")
+                if verdict == "verified" and tiers is not None and tiers.get("completed") != "verified":
+                    return None
+                kwargs = {"sport": ev.get("sport"), "settlement": verdict,
                           "klass": opp_rec.get("klass"), "market": opp_market or None}
             try:
                 alloc = allocation_presentation(source, total, round_to=stake_round,

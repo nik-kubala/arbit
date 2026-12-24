@@ -396,12 +396,11 @@ class NativePilotTests(unittest.TestCase):
                 stack.enter_context(patch("surebet.settlement_tiers.postponement_status", return_value="unverified"))
             arb.run_once()
             if conflict:
-                blocked = _find_row(arb.lanes["A"].opps.values(), expected)
-                self.assertEqual(blocked["settlement"], "incompatible")
-                self.assertEqual(blocked["settlement_tiers"]["postponement"], "different")
-                self.assertEqual(revalidator.revalidate_sync(blocked, now=now)["status"], "invalidated")
-                self.assertIsNot(arb.lanes["A"].opps[blocked["key"]]["publication_verified"], True)
-                return
+                current = _find_row(arb.lanes["A"].opps.values(), expected)
+                self.assertEqual(current["settlement_tiers"]["postponement"], "different")
+                verified = pair == ("NikeSK", "TipsportSK")
+                self.assertEqual(current["settlement"], "verified" if verified else "unverified")
+                self.assertIs(current["settlement_verified"], verified)
             if stale:
                 # The ordinary scanner can already reject a 40s quote. Revalidate the genuine
                 # earlier detection against this later Hub view as well, not a fabricated row.
@@ -489,7 +488,7 @@ class NativePilotTests(unittest.TestCase):
             self.assertEqual(live_engine.opportunities, [])
             return dict(row)
 
-    def test_proven_postponement_conflicts_prevent_publication(self):
+    def test_postponement_differences_preserve_completed_verdict_and_dry_dispatch(self):
         for pair in (("NikeSK", "Synottip"), ("NikeSK", "TipsportSK"), ("Synottip", "TipsportSK")):
             with self.subTest(pair=pair):
                 self._exercise(pair, conflict=True)

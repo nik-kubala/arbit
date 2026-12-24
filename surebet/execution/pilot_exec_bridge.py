@@ -1338,9 +1338,7 @@ def arb_opp_to_pilot_opportunity(
     sett_raw = raw_opp.get("settlement")
     sett_status = raw_opp.get("settlement_status")
     sett_completed = (
-        sett_tiers.get("completed")
-        if isinstance(sett_tiers, Mapping) and sett_tiers.get("completed") is not None
-        else sett_raw
+        sett_tiers.get("completed") if sett_tiers is not None else raw_opp.get("settlement_completed")
     )
 
     legs_out: list[PilotLegInput] = []

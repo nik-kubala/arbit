@@ -527,10 +527,9 @@ class TestR31dEndToEndFeederReplay(unittest.TestCase):
                             if conflict:
                                 self.assertTrue(rows)
                                 for row in rows:
-                                    self.assertEqual(row["settlement"], "incompatible")
-                                    self.assertFalse(row["revalidation"].get("pilot"))
-                            else:
-                                self.assertTrue(all(r["revalidation"].get("pilot") for r in rows))
+                                    self.assertEqual(row["settlement_tiers"]["postponement"], "different")
+                                    self.assertEqual(row["settlement"], "unverified")
+                            self.assertTrue(all(r["revalidation"].get("pilot") for r in rows))
                         finally:
                             search.revalidator.close()
                     _drain_dispatcher(dispatcher)
@@ -901,9 +900,11 @@ class TestR31dEndToEndFeederReplay(unittest.TestCase):
                 )
             ],
         }
-        for mode in ("DRY_RUN", "LIVE"):
-            _, blocked, _, _, _ = self._run_replay(confirmed_fx, mode=mode, conflict=True)
-            self.assertEqual(blocked, [])
+        _, blocked, _, _, _ = self._run_replay(confirmed_fx, mode="LIVE", conflict=True)
+        self.assertEqual(blocked, [])
+        _, dry, _, _, _ = self._run_replay(confirmed_fx, conflict=True,
+            live_odds={"FortunaSK": "2.03", "MonacoBetSK": "2.10"})
+        self.assertEqual([a["status"] for a in dry], [PilotAttemptStatus.DRY_RUN_COMPLETE.value])
         # Keep the independent unverified-rule replay without overriding a completed-match verdict.
         self.enterContext(mock.patch.dict("surebet.settlement_profiles.POSTPONEMENT", {}, clear=True))
         lane_opps, attempts, skips, _, bm_mgr = self._run_replay(

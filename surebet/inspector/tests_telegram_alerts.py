@@ -538,7 +538,11 @@ def test_manual_review_accepts_each_unverified_axis() -> None:
 
 def test_postponement_variance_never_guaranteed() -> None:
     tiers = {"completed": "verified", "postponement": "different"}
-    assert not alertable(dict(_row(), settlement_tiers=tiers), NOW)
+    for status in ("different", "unverified"):
+        confirmed = dict(_row(), settlement_tiers=dict(tiers, postponement=status))
+        assert alertable(confirmed, NOW)
+        assert "odložení" in format_alert(confirmed) or "Odklad" in format_alert(confirmed)
+        assert not alertable(dict(confirmed, settlement_tiers=dict(tiers, completed="unverified")), NOW)
     assert not alertable(dict(_row(), settlement_tiers=None), NOW)
     row = _manual_row(settlement="unverified", settlement_status="unknown", settlement_tiers=tiers)
     assert alertable(row, NOW) and not alertable(row, NOW, manual_review=False)

@@ -2910,6 +2910,7 @@ def _finish(sb: Surebet, invalid: Counter, provisional: list[Surebet],
             return False
         if status == settlement.UNVERIFIED and "settlement_unverified" not in reasons:
             reasons.append("settlement_unverified")
+    # Odklad je udalosť, nie rozdiel výplat pri dohraní.
     if rules.payoff:
         reasons.append("settlement_assumption")
     if rules.reference_only:
