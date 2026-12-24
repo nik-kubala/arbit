@@ -1458,7 +1458,11 @@ def _proof(sport: str, leg: object, *, soccer_step: bool = False):
         if type(sem.line) not in (float, int) or not math.isfinite(sem.line):
             return None
         if leg['bookmaker'] == 'Tipos' and sem.family == 'handicap' and leg['outcome'] == 'home':
-            if not (soccer_step and sport == 'soccer' and leg['type_id'] == '24' and sem.line and sem.line % 1 == 0):
+            if sport == 'basketball' and leg['type_id'] == '182':
+                if not (sem.way == 2 and sem.period == 'match' and sem.scope == 'overtime'
+                        and sem.unit == 'points' and sem.line % 1 == 0.5 and _signed(sport, 'tipos_182_home')):
+                    return None
+            elif not (soccer_step and sport == 'soccer' and leg['type_id'] == '24' and sem.line and sem.line % 1 == 0):
                 return None  # 11/8/d sa pri +0,5 pre domácich prekrýva
         elif sem.line % 1 != 0.5:
             return None
@@ -1625,6 +1629,9 @@ def _completed_cross(sport: str, market: str, legs, *, all_known: bool) -> str:
                 return INCOMPATIBLE
     if not axis_ok or not specs or not all_known or not all(proofs):
         return UNVERIFIED
+    if sport == 'basketball' and kind != 'middle' and any(
+            leg['bookmaker'] == 'Tipos' and leg['type_id'] == '182' and leg['outcome'] == 'home' for leg in legs):
+        return UNVERIFIED  # R44 nepovoľuje všeobecné kombinácie osí.
     if kind != 'step' and any(leg['bookmaker'] == 'Tipos' and leg['type_id'] == '24' for leg in legs):
         return UNVERIFIED  # schválený iba rovnaký RT handicap alebo presný schod nižšie
     if kind == 'step' and {(leg['bookmaker'], leg['type_id'], leg['outcome']) for leg in legs} != {
@@ -1700,6 +1707,11 @@ def completed_verdict(legs, tiers, *coarse):
     return tiers['completed']
 
 
+def _signed(sport: str, scope: str) -> bool:
+    rec = SIGNOFFS.get((sport, scope), {})
+    return bool(rec.get('completed_only') and rec.get('approved_by') and rec.get('approved_at') and rec.get('citation'))
+
+
 def settlement_tiers(sport: str, market: str, legs) -> dict[str, str]:
     """Dôkaz pre všetky natívne nohy vrátane kombinácií, nezávislý od odkladu."""
     result = {'completed': UNVERIFIED, 'postponement': UNVERIFIED}
@@ -1747,7 +1759,6 @@ def settlement_tiers(sport: str, market: str, legs) -> dict[str, str]:
         result['postponement'] = status
     # SIGNOFF platí až po úplnom natívnom dôkaze; neprebije konflikt ani nevynúti rodinný profil.
     if result['completed'] == VERIFIED and sport in ('basketball', 'icehockey', 'soccer', 'handball', 'volleyball'):
-        rec = SIGNOFFS.get((sport, 'native_label'), {})
-        if not (rec.get('completed_only') and rec.get('approved_by') and rec.get('approved_at') and rec.get('citation')):
+        if not _signed(sport, 'native_label'):
             result['completed'] = UNVERIFIED
     return result

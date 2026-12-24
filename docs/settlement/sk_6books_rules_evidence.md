@@ -179,7 +179,7 @@ Odkazy v každom riadku smerujú do `surebet/bookmakers/<zdroj>/mapping.py` na R
 - Dvojcestné čiary iba jednotlivé `.5`: pri celočíselných bodoch nie je push.
   TIPOS 11/8/d bod 2 pre domácich pri `d+H=+0,5` stále pripúšťa polovičnú výplatu;
   na hostí sa nevzťahuje. Pri bodoch potvrdzuje prah samotná ponuka „Tím 2 (±x.5)“
-  a zrkadlová druhá strana. SIGNOFF iba hostia; domáce `9/24/68/182/189/265` nie,
+  a zrkadlová druhá strana. R43 SIGNOFF iba hostia; domáce `9/24/68/182/189/265` nie,
   okrem už doloženého celého futbalového schodu R42. Bez štvrťových či delených čiar.
   Pri dvoch polkách tej istej osi iba domáci s vyšším H proti hosťom s nižším H,
   alebo nad nižšou a pod vyššou čiarou. Obrátené poradie necháva dieru.
@@ -187,3 +187,17 @@ Odkazy v každom riadku smerujú do `surebet/bookmakers/<zdroj>/mapping.py` na R
   pri skreči, nenastúpení či náhradnom tajbrejku; žiadne nové schválenie. Stake mimo
   SIGNOFF. Neznámy typ, neúplná množina rolí, zmena strany a protichodné rozsahy
   sa neoveria. Sedem historických viet sa pri porovnaní zachováva bez prepisu DB.
+
+## R44 SIGNOFF – TIPOS, domáci basketbalový handicap 182 (24. 12. 2026)
+
+Vlastník považuje `+0,5` namiesto `+0,25` v [Hernom pláne TIPOS, čl. 11/8/d bod 2](https://www.tipos.sk/Media/Stranky/HernePlany/HernyPlanKS2026v2.pdf#page=10)
+za preklep. Ide o rozhodnutie vlastníka, **nie o potvrdenie podpory TIPOS**.
+Pri rozdiele bodov domácich a hostí `d` po predĺžení a handicape `H` sa ráta plná
+výhra pri `d+H > 0`, inak plná prehra. Pri `d+H = +0,5` zostáva riziko nižšej
+výplaty podľa doslovného výkladu; napríklad pri výhre domácich o dva body a `H = −1,5`.
+
+Výnimka z R43 platí len pre dohraný zápas, dvojcestný „Handicap (vrátane predĺženia)“,
+typ `182`, `Tím 1 (±x.5)`. Druhá stávkovka musí nezávisle doložiť hosťovskú nohu
+na rovnakej čiare alebo pri nižšom H v orientácii domácich (bezpečný prekryv).
+Nie pre celé ani delené čiary, RT, iné obdobia, všeobecné kombinácie, Stake či odklad.
+Bez oboch súhlasov R43 a R44 sa táto dvojica neoverí.

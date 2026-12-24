@@ -245,6 +245,11 @@ APPROVALS: dict[tuple[str, str, tuple[str, ...]], dict] = {
 }
 
 SIGNOFFS: dict[tuple[str, str], dict] = {
+    ("basketball", "tipos_182_home"): {
+        "approved_by": "R44 owner", "approved_at": "2026-12-24", "completed_only": True,
+        "citation": "docs/settlement/sk_6books_rules_evidence.md: R44 SIGNOFF – TIPOS 11/8/d bod 2, "
+                    "+0,5 namiesto +0,25 považuje vlastník za preklep, nie potvrdenie TIPOS",
+    },
     **{(sport, "native_label"): {
         "approved_by": "R43 operator", "approved_at": "2026-12-24", "completed_only": True,
         "citation": "docs/settlement/sk_6books_rules_evidence.md: R43 SIGNOFF",

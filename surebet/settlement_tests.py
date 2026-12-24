@@ -657,7 +657,8 @@ def test_settlement_tiers_promoted_real_fixtures_and_negative_ledger() -> None:
                         continue
                     lg = leg_of(book, fx, m, s)
                     got = st._proof(fx.sport, lg)
-                    if book == "Tipos" and sem.family == "handicap" and sem.way == 2 and s.role == "home":
+                    if (book == "Tipos" and sem.family == "handicap" and sem.way == 2 and s.role == "home"
+                            and (fx.sport, m.type_id, base) != ("basketball", "182", "pts_ah")):
                         assert got is None  # rozpor 11/8/d pri polke domácich
                     elif in_rules:
                         assert got is not None, (book, fx.sport, m.type_id, base, m.name, s.name)
@@ -1709,8 +1710,36 @@ def test_native_signoff() -> None:
         check("basketball", f"pts_ah_{line:+}", [
             dict(f, market_name=f"Handicap (vrátane predĺženia) {line:+}", selection_name=f"1 ({line:+})", semantics=bad),
             dict(away, semantics=bad, selection_name=f"Tím 2 ({-line:+})")], "unverified")
-    check("basketball", "pts_ah_-1.5", [dict(f, selection_name="2 (+1.5)", outcome="away"),
-          dict(away, outcome="home", selection_name="Tím 1 (-1.5)")], "unverified")
+    host = dict(away, outcome="home", selection_id="1", selection_name="Tím 1 (-1.5)")
+    peer = dict(f, selection_name="2 (+1.5)", outcome="away", selection_id="2")
+    check("basketball", "pts_ah_-1.5", [host, peer])
+    check("basketball", "pts_ah_+0.5", [
+        dict(host, selection_name="Tím 1 (+0.5)", semantics=dict(ah, line=0.5)),
+        dict(peer, selection_name="2 (-0.5)", market_name="Handicap (vrátane predĺženia) 0.5",
+             semantics=dict(ah, line=0.5))])
+    peer25 = dict(peer, selection_name="2 (+2.5)", market_name="Handicap (vrátane predĺženia) -2.5",
+                  semantics=dict(ah, line=-2.5))
+    middle = "pts_ah_-1.5~pts_ah_-2.5"
+    check("basketball", middle, [host, peer25])
+    check("basketball", "pts_ah_-2.5~pts_ah_-1.5", [host, peer25], "unverified")
+    check("basketball", "pts_ah_-1.5=home~pts_ah_-2.5=away", [host, peer25], "unverified")
+    with patch.dict(st.SIGNOFFS, {("basketball", "tipos_182_home"): {}}):
+        check("basketball", "pts_ah_-1.5", [host, peer], "unverified")
+        check("basketball", middle, [host, peer25], "unverified")
+        check("basketball", "pts_ah_-1.5", [f, away])
+    for change in (dict(type_id="68"), dict(selection_name="Tím 1 (+1.5)"),
+                   dict(semantics=dict(ah, scope="regulation")), dict(semantics=dict(ah, way=3))):
+        check("basketball", "pts_ah_-1.5", [dict(host, **change), peer], "unverified")
+    for change in (dict(type_id=""), dict(bookmaker="Stake", family="Stake"), dict(market_name="Handicap")):
+        check("basketball", "pts_ah_-1.5", [host, dict(peer, **change)], "unverified")
+        check("basketball", middle, [host, dict(peer25, **change)], "unverified")
+    for line in (-1.25, -1.75, -1.0, 0.0):
+        bad = dict(ah, line=line)
+        invalid = dict(host, semantics=bad, selection_name=f"Tím 1 ({line:+})")
+        assert st._proof("basketball", invalid) is None
+        check("basketball", f"pts_ah_{line}", [
+            invalid, dict(peer, semantics=bad, selection_name=f"2 ({-line:+})",
+                          market_name=f"Handicap (vrátane predĺženia) {line}")], "unverified")
     away25 = dict(away, selection_name="Tím 2 (+2.5)", semantics=dict(ah, line=-2.5))
     check("basketball", "pts_ah_-1.5~pts_ah_-2.5", [f, away25])
     check("basketball", "pts_ah_-2.5~pts_ah_-1.5", [f, away25], "unverified")
