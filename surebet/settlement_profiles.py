@@ -245,6 +245,10 @@ APPROVALS: dict[tuple[str, str, tuple[str, ...]], dict] = {
 }
 
 SIGNOFFS: dict[tuple[str, str], dict] = {
+    **{(sport, "native_label"): {
+        "approved_by": "R43 operator", "approved_at": "2026-12-24", "completed_only": True,
+        "citation": "docs/settlement/sk_6books_rules_evidence.md: R43 SIGNOFF",
+    } for sport in ("basketball", "icehockey", "soccer", "handball", "volleyball")},
     ("basketball", "pts_totals"): {
         "approved_by": "R40 technical review", "approved_at": "2026-12-24", "completed_only": True,
         "citation": "docs/settlement/sk_6books_rules_evidence.md: 80:80 RT, 88:87 OT; Niké §14/6, TIPOS 14/7",

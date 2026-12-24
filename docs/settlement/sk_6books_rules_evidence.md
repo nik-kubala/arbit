@@ -116,3 +116,59 @@ pečiatky už v R41 dáva zhodu. Pri 8e14a79241, e41c0021d3 (SYNOTtip) a 82d5c3a
 ac230ad3d8 (TIPOS) majú obe strany 172/13 rozsah OT, chýba však dôkaz pre remízu.
 Uložené veto a čerstvý výpočet vykazovať oddelene. Neprepisovať históriu, neignorovať
 `incompatible` zo súčasného výpočtu a nerobiť výnimku podľa odtlačku.
+
+## R43 SIGNOFF – natívny rozsah, 24. 12. 2026
+
+Operátor schválil pre **riadne dohraný zápas v pôvodnom formáte** presný názov a typ
+spolu s overeným mapovaním. Týmto sa nahrádzajú nižšie uvedené dôvody blokácie R42
+pre vymenované typy. Nie je to nový článok HP ani záruka konečnej výplaty. Naďalej
+platia citované HP, rodinné riziká aj samostatný výsledok odkladu. Neskoršia oprava
+výsledku PERIX 7/2 oproti Tipsport §15.1 už sama nevetuje zhodu na jednom výsledku.
+Vstup: 9 632 nemenných `latest_data`, z toho 9 121 len SK; 5 839 neoverených v R42
+(285 skupín vrátane kombinácií). Rozsah je prienik overených nôh, nie povolenie
+celej dvojice. Záznam `native_label` nepovoľuje vynucovanie všeobecnej tabuľky.
+
+### Presné podklady SIGNOFF
+
+Odkazy v každom riadku smerujú do `surebet/bookmakers/<zdroj>/mapping.py` na R42.
+`0i-…` a podobne sú typy `ufo:mtyp:`; čísla iných zdrojov sa neprenášajú medzi športmi.
+
+| Zdroj | Trh a dôkaz | Riadky |
+|---|---|---|
+| fortuna | Basketbal `0i-04/06/07/08/09` „Víťaz zápasu“, „Handicap“, „Počet bodov“, tímový počet **(vrátane predĺženia)**; `0i-0h/0j/0k/0l/0m` 1. polčas; `0i-0c/0o/0p/1b` 1. štvrtina | 477–519, 876–886, 938–945 |
+| nike | `172` „Víťaz zápasu do rozhodnutia“, `3127` „Handicap vrátane predĺženia“, `3124–3126` počty bodov vrátane predĺženia; `324` hokej do rozhodnutia | 196, 242–275 |
+| tipos | `13/182/183/184/185` „Víťaz“, „Handicap“, „Počet bodov“ a tím s „(vrátane predĺženia)“; `68/189` explicitný polčas/štvrtina; `265` „1. set - Body handicap“ | 225, 283–318, 353, 791 |
+| synottip | Rovnaké basketbalové názvy `13/182–185`, `68–71` „1. polčas - …“, `189/243–245` menovaná štvrtina a tím; `100` hokej „Víťaz (vrátane predĺženia a nájazdov)“ | 240, 282–318, 550 |
+| monacobet | `140/146/150/362/364` Winner, Handicap, Total, Home/Away total **(incl. overtime)**; `378/871/872` „{!quarternr} quarter - [Home/Away] total“ len s presným `quarternr`, `total`, ID a znamienkom výberu, nie z premennej v texte | 356–404 |
+| tipsport | `ASIAN_HANDICAP_2W_HOME/AWAY-1/0` „Handicap v zápase vrátane predĺženia“ basketbal, `-1/1` „Handicap v zápase“ futbal/hádzaná RT. Rolu určuje meno z `known`, nie HOME/AWAY v kóde. Obe čiary zrkadlové. | 504–551, 805–837 |
+| fortuna | Hokej `0w-0d/0f` „Víťaz zápasu do rozhodnutia“, „Počet gólov do rozhodnutia“, **`total_goals(incl._ot_and_decisive_so)`**, `0w-01` dvojtip RT. Hádzaná `0y-00/01/0c/0g` „Výsledok zápasu“, dvojtip 10/02/12, 1. polčas a jeho súčet | 182–188, 525–551 |
+| tipos | Hokej `100/102` „Víťaz“ / „Počet gólov (vrátane predĺženia a nájazdov)“, 14/7g rozhodujúci gól. Futbal/hokej `27/28` „[tím] celkový počet gólov“, futbal `30` „[domáci] presný počet gólov“, góly pripísané tímu na tabuli, nie autorovi | 206–222, 274–281, 382 |
+| tipsport | `WINNER_3W-1/1` „Výsledok zápasu“ aj „Neprehra [tím]“, `-1/2`, `-2/2` výsledok menovaného polčasu; `ASIAN_TOTAL` „Počet gólov v zápase“/„Počet gólov v 1. polčase“ hádzaná; `TOTAL_PARTICIPANT-1/1` „Počet gólov tímu v zápase“ len pri naviazaní boxu na účastníka. Futbalový zápasový súčet stále vyžaduje `tipsport_total_pair`. | 197–208, 439–490, 504–525, 759–803 |
+| tipsport | Futbal `BOTH_SHOOTS_X_GOALS-1/1` „Každý tím dá v zápase“ iba box 1 a viac gólov, `BOTH_SHOOT_GOALS_1` ten istý prah; `WINNER_AND_BOTH_SHOOT_GOAL-1/1` „Výsledok zápasu a góly tímov“, všetkých šesť rolí | 552–559, 709, 916–938 |
+| synottip | Futbal `36` „Obaja dajú gól“, áno/nie; volejbal `2` „Víťaz zápasu“ | 205, 331–350 |
+| monacobet | Futbal `649` Total & both teams to score: `50904/50903/51623/51622` = nad+áno/pod+áno/nad+nie/pod+nie, presný `total`; `156` Home exact goals, iba variant `3+`, výbery `239/323/324/276`. Slovenské názvy v `fixtures/labels.json`. Volejbal `1213` Winner, `383` Total points | 128–132, 188–192, 430–434 |
+| fortuna | Volejbal `0m-00/09` „Víťaz zápasu“/„Víťaz 1. setu“, `0m-0b/0f` „Počet bodov/setov v zápase“, `0m-0c/0d` handicap a počet bodov v 1. sete | 580–600 |
+| nike | Volejbal `366` „Víťaz zápasu“, `3140` „Prvý set - handicap body“ | 279–285 |
+| tipos | Volejbal `2/197/350` „Víťaz zápasu“, „Celkový počet bodov“, „Počet setov“ | 227–236 |
+| tipsport | Volejbal `WINNER_2W-1/1` „Víťaz zápasu“, `WINNER_2W-1/s` „Víťaz 1. setu“, mená účastníkov | 204–208, 480–488 |
+| fortuna | `0m-01` „Handicap setov v zápase 2.5“, domáci `+2.5`, hostia `-2.5`, menovité roly. `00-3d` „2.polčas: [hostia] počet gólov 0.5“ | 581–582, 236 |
+| tipos | `9` „Sety - Handicap“, len Tím 2 so zrkadlovým znamienkom; `91` „2. polčas - Tím2 počet gólov“ | 347–348, 255–256 |
+| tipsport | Volejbal `WINNER_WHOLE_MATCH`, vetva `_R2` bez remízy, kódy 1/2, zápas, nie set | 202 |
+
+### Hranice
+
+- Pri 80:80 → 88:87 neplatia výsledok RT a víťaz OT súčasne pre ten istý dvojcestný trh.
+  Pri 2:2 a rozhodujúcom nájazde oba uvedené hokejové súčty počítajú 5, nie 4.
+  Bez rozhodnutia, postup, zlatý set a druhý zápas ako súčet série nie sú štandardným
+  výsledkom zápasu. Nepovoľujeme 2. polčas ani Q4 basketbalu z analógie s Q1.
+- Dvojcestné čiary iba jednotlivé `.5`: pri celočíselných bodoch nie je push.
+  TIPOS 11/8/d bod 2 pre domácich pri `d+H=+0,5` stále pripúšťa polovičnú výplatu;
+  na hostí sa nevzťahuje. Pri bodoch potvrdzuje prah samotná ponuka „Tím 2 (±x.5)“
+  a zrkadlová druhá strana. SIGNOFF iba hostia; domáce `9/24/68/182/189/265` nie,
+  okrem už doloženého celého futbalového schodu R42. Bez štvrťových či delených čiar.
+  Pri dvoch polkách tej istej osi iba domáci s vyšším H proti hosťom s nižším H,
+  alebo nad nižšou a pod vyššou čiarou. Obrátené poradie necháva dieru.
+- Stolný tenis: pri 16 prípadoch chýba natívny typ. Tenis: názov nedokazuje zhodu
+  pri skreči, nenastúpení či náhradnom tajbrejku; žiadne nové schválenie. Stake mimo
+  SIGNOFF. Neznámy typ, neúplná množina rolí, zmena strany a protichodné rozsahy
+  sa neoveria. Sedem historických viet sa pri porovnaní zachováva bez prepisu DB.
