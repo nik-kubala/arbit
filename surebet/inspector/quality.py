@@ -432,6 +432,9 @@ def coverage_fields(v, cov, mode, native, collector, *, mixed):
                         discovery_done=number(pkg.get("chains")), discovery_total=number(pkg.get("chains_declared")))
         elif site == "stake":
             data.update(overdue=number(work.get("overdue")), overdue_unit="tournaments")
+        elif site == "tipsport":
+            data.update(overdue=number(work.get("overlap_overdue", work.get("overdue"))),
+                        overdue_unit="prekryvy" if "overlap_overdue" in work else "zápasy")
     return data
 
 def request_yield(earlier, sample, efficiency):

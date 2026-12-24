@@ -755,6 +755,17 @@ function renderOpsTelegramCard(tg) {
   </div>`;
 }
 
+function queueDebt(w) {
+  if (w.overlap_overdue != null) {
+    const priority = `prekryvy po lehote ${w.overlap_overdue}`;
+    return w.fx_overdue != null
+      ? `${priority} · sólo ${w.solo_expired} · po štarte ${w.started_expired} · spolu expirované ${w.fx_overdue} · turnaje po lehote ${w.overdue}`
+      : `${priority} z ${w.overlap} · sólo splatné ${w.solo_due} · podľa horizontu ${w.overdue} z ${w.pending}`;
+  }
+  return w.pending != null || w.overdue != null ? `${w.pending ?? "–"} čaká · ${w.overdue ?? "–"} po lehote`
+    : `${w.demand ?? "–"} dopyt · ${w.requests ?? "–"} požiadaviek`;
+}
+
 function renderOpsBody(d) {
   const el = $("#opsbody");
   if (!d || !el) return;
@@ -812,7 +823,7 @@ function renderOpsBody(d) {
       <td class="num mono">${nf(r.current_rps)} / ${nf(r.initial_rps)} / ${nf(r.adaptive_ceiling_rps)} / ${nf(r.hard_max_rps)}<div class="dim">teraz / štart / adaptívny strop / tvrdý strop · merané ${nf(r.observed_rps)}/s</div></td>
       <td class="num mono">${pct(r.utilization)}<div class="dim">${pct(r.success_rate)} ok · ${pct(r.error_rate)} chyby</div></td>
       <td class="num mono">${nf(lat.p50, 0)} / ${nf(lat.p95, 0)} ms</td>
-      <td class="num mono">${esc(alloc.discovery ?? "–")} / ${esc(alloc.refresh ?? "–")}<div class="dim">${wl.pending != null || wl.overdue != null ? `${esc(wl.pending ?? "–")} čaká · ${esc(wl.overdue ?? "–")} po lehote` : `${esc(wl.demand ?? "–")} dopyt · ${esc(wl.requests ?? "–")} požiadaviek`}</div></td>
+      <td class="num mono">${esc(alloc.discovery ?? "–")} / ${esc(alloc.refresh ?? "–")}<div class="dim">${esc(queueDebt(wl))}</div></td>
       <td class="mono">${r.backoff_until ? `⛔ do ${fmtT(r.backoff_until)}` : "—"}<div class="dim">${last}${recent ? ` · ${recent}` : ""}</div></td>
       <td class="mono">${r.stale ? '<span class="tag stale">stale</span>' : '<span class="dim">čerstvé</span>'}<div class="dim">${r.observed_at ? agoEl(r.observed_at, "") : "bez času"}</div></td></tr>`;
   }).join("");
@@ -1441,7 +1452,7 @@ const Q_COLS = [
       if (!passive && (qn(lat.p50) != null || qn(lat.p95) != null))
         lines.push(`<span class="dim">latencia ${qnum(qn(lat.p50), 0)}/${qnum(qn(lat.p95), 0)} ms</span>`);
       const allocBits = alloc ? `objav ${qnum(qn(alloc.discovery))} · obnova ${qnum(qn(alloc.refresh))}` : "";
-      const wlBits = wl ? `front ${qnum(qn(wl.pending))} čaká · ${qnum(qn(wl.overdue))} po lehote` : "";
+      const wlBits = wl ? esc(queueDebt(wl)) : "";
       if (allocBits || wlBits) lines.push(`<span class="dim">${[allocBits, wlBits].filter(Boolean).join(" · ")}</span>`);
       if (rt.backoff_until) lines.push(`<span class="dim">⛔ backoff do ${esc(fmtT(qn(rt.backoff_until)))}</span>`);
       const changes = Array.isArray(rt.adjustments) ? rt.adjustments : [];

@@ -127,6 +127,17 @@ def test_confirmation_then_redefinition():
 
 
 def test_row_state_and_native_inputs():
+    from types import SimpleNamespace
+    from . import quality, rates
+
+    raw = {"workload": {"pending": 503, "overdue": 503, "overlap": 3, "overlap_overdue": 3, "solo_due": 500}}
+    work = rates.adaptive(raw, 1000, 999)["workload"]
+    assert (work["overdue"], work["overlap_overdue"], work["solo_due"]) == (503, 3, 500)
+    collector = {"site": "tipsport", "collector_state": {"adaptive_rate": raw}}
+    split = quality.coverage_fields(SimpleNamespace(coverage=None), {}, None, None, collector, mixed=False)
+    assert (split["overdue"], split["overdue_unit"]) == (3, "prekryvy")
+    del raw["workload"]["overlap_overdue"]
+    assert quality.coverage_fields(SimpleNamespace(coverage=None), {}, None, None, collector, mixed=False)["overdue"] == 503
     now = 1_000_000.0
     body = {
         "updated": now - 5.0,

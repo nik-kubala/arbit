@@ -616,7 +616,7 @@ export class NikeCollector {
     const older = (a, b) => !b || ageOf(a) < ageOf(b) || (ageOf(a) === ageOf(b) && earlier(a, b));
     const halfLife = this.candidateTtlSec / 2;
     let missed = 0, vetoes = 0, skips = 0;
-    let priority = 0, priorityRow = null, priorityGain = 0;
+    let priority = 0, priorityRow = null, priorityGain = 0, prioritySlack = Infinity;
     for (const r of rows) {
       if (tried?.has(r.id) || this.pending.has(r.id) || !this.eligible(r, now)) continue;
       // Úloha už čaká vo fronte poolu (v zahltení cez 10 s): re-pick by spálil slot dávky duplicitou.
@@ -664,8 +664,12 @@ export class NikeCollector {
       const expiryBoost = elapsed >= this.candidateTtlSec * 0.8 ? 4 : 1;
       const gain = pScore * keyBoost * (1 + (elapsed / halfLife) ** 2) * expiryBoost;
       const rank = refreshPriority(scoring, r.id);
-      if (rank && (rank > priority || (rank === priority && gain > priorityGain))) {
-        priorityRow = r; priority = rank; priorityGain = gain;
+      if (rank >= priority && rank) {
+        const left = r.prior && this.eligibleForCalc(r) ? this.deadlineAge(r, now, goal) - elapsed : Infinity;
+        const slack = left <= 15 ? left : Infinity;
+        if (rank > priority || slack < prioritySlack || (slack === prioritySlack && gain > priorityGain)) {
+          priorityRow = r; priority = rank; priorityGain = gain; prioritySlack = slack;
+        }
       }
       // Štrukturálne splatné (použiteľné pre výpočet) majú v lane vždy prednosť pred nepoužiteľnými
       // alebo neznámymi: tie lane zaplnia, len keď splatný splatný kandidát neexistuje.

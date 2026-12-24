@@ -766,6 +766,12 @@ assert.ok(w.sent.some(x => /search\/portal/.test(x.url) && x.data.extra === 'x' 
   assert.ok(c.stat.missedDeadlines >= 1, 'missed_deadlines hlásené (splatné neservisované riadky)');
   const pick2 = c.nextPriority(c.rows(), at, new Set(['far_arb']));
   assert.equal(pick2[0].id, 'far_stale', 'núdzový vzdialený predbehne čerstvý blízky (ten nie je splatný)');
+  const pair = {bookmaker_count: 2, identity_provenance: 'diagnostic_candidate'};
+  w.plan.overlap.nike.fixtures = {expiring: pair, rich: pair};
+  const due = {prior: true, keys: 0, target: 0, start: at + 1200};
+  const choice = c.nextPriority([{...due, id: 'rich', capture: at - 65, eligibleKeys: 64},
+    {...due, id: 'expiring', capture: at - 86, eligibleKeys: 1}], at, new Set());
+  assert.equal(choice[0].id, 'expiring', 'rovnaká priorita: blížiaca sa lehota pred vyšším výnosom');
   const pick3 = c.nextPriority(c.rows(), at, new Set(['far_arb', 'far_stale']));
   assert.notEqual(pick3 && pick3[0].id, 'near_fresh', 'čerstvý kvalifikovaný riadok sa useful lane netýka');
   // Prázdna mapa prekrytí (MATCH_STORE=0): splatný blízky zápas drží horizontovú cadence (30 s),

@@ -1037,16 +1037,18 @@ export class StakeCollector {
       if (!t.passAt || now - t.passAt >= goal) overdue++;
       required += Math.max(1, t.pagesDone || 1) / Math.max(15, goal);
     }
-    let soloExpired = 0;
+    let soloExpired = 0, startedExpired = 0;
     for (const [id, fx] of this.fxIndex) {
-      if (fx.start != null && fx.start <= now) continue;
       if (fx.at && now - fx.at < this.candidateTtlSec) continue;
-      if (overlap.stale || refreshPriority(overlap, id) || (fx.slug && refreshPriority(overlap, fx.slug))) fxOverdue++;
-      else soloExpired++;
+      fxOverdue++;
+      if (fx.start != null && fx.start <= now) startedExpired++;
+      else if (!overlap.stale && !refreshPriority(overlap, id) && !(fx.slug && refreshPriority(overlap, fx.slug))) soloExpired++;
     }
     const rps = this.adaptive.effective();
     return {
-      tours_pending: pending, tours_overdue: overdue, overdue, fx_known: this.fxIndex.size, fx_overdue: fxOverdue, solo_expired: soloExpired,
+      tours_pending: pending, tours_overdue: overdue, overdue, fx_known: this.fxIndex.size, fx_overdue: fxOverdue,
+      started_expired: startedExpired,
+      ...(!overlap.stale && {solo_expired: soloExpired, overlap_overdue: fxOverdue - soloExpired - startedExpired}),
       missed_targets: this.missedNow, required_rps: +required.toFixed(2),
       capacity_insufficient: required > rps * 1.2, effective_rps: +rps.toFixed(2),
       sweep_estimate_sec: rps > 0 ? Math.ceil([...this.tours.values()].reduce((n, t) => n + Math.max(1, t.pagesDone || 1), 0) / rps) : null,

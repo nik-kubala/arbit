@@ -921,19 +921,21 @@ export class TipsportCollector {
 
   workload() {
     const now = this.d.now();
-    let overdue = 0, pending = 0;
+    let overdue = 0, pending = 0, started = 0;
     for (const m of this.matches.all()) {
-      if (m.absent || m.srl || m.inLive || this.notFoundAt.has(m.id)) continue;
+      if (m.absent || m.srl) continue;
       const start = num(m.start);
-      if (start !== null && start <= now) continue;
+      if (start !== null && start <= now) started++;
+      if (start !== null && start - now < -300) continue;
       pending++;
       const target = start !== null ? targetFor(Math.max(0, start - now)) : 1800;
       const age = m.detailAt ? now - m.detailAt : Infinity;
       if (age >= target) overdue++;
     }
     const b = this.lastDetailBudget;
-    if (!b?.overlap) return {pending, overdue};
-    return {pending, overdue: b.overdue, overlap: b.overlap, solo_due: b.solo_due, all_horizon_due: overdue};
+    // Porovnateľný dlh podľa horizontu neskrývame za splatnosť novej fronty.
+    if (!b?.overlap) return {pending, overdue, started};
+    return {pending, overdue, started, overlap: b.overlap, overlap_overdue: b.overdue, solo_due: b.solo_due};
   }
 
   state() {

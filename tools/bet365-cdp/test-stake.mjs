@@ -346,8 +346,12 @@ for (const [extensions, status] of [[{code: 'FORBIDDEN'}, 403], [{code: 'UNAUTHE
   c.tourFx.set('soccer|cat/plain', new Set(['1000002']));
   c.fxIndex.set('1000001', {slug: 'a-b-1', key: 'soccer|cat/scored', start: 1795542300, at: 1000});
   c.fxIndex.set('1000002', {slug: 'a-b-2', key: 'soccer|cat/plain', start: 1795542300, at: 1000});
-  assert.equal(c.workload().fx_overdue, 1);
-  assert.equal(c.workload().solo_expired, 1);
+  c.fxIndex.set('past', {key: 'soccer|cat/plain', start: w.t - 1, at: 1000});
+  const load = c.workload();
+  assert.equal(load.fx_overdue, 3);
+  assert.equal(load.overlap_overdue, 1);
+  assert.equal(load.solo_expired, 1);
+  assert.equal(load.started_expired, 1);
   const job = c.pickJob(w.t);
   assert.equal(job.kind, 'pass');
   assert.equal(job.key, 'soccer|cat/scored');

@@ -1,6 +1,7 @@
 // Rozhodnutia reálneho plánovača pri vhodných, expirovaných aj doposiaľ nepreskúmaných trhoch.
 import assert from 'node:assert/strict';
 import {MatchBook, ViewBook, planNext, pickDetail} from './tipsport-plan.mjs';
+import {TipsportCollector} from './tipsport.mjs';
 const VERIFIED = {identity_provenance: 'verified_anchor', bookmaker_count: 2, compatible_market_families: 4};
 
 {
@@ -18,6 +19,25 @@ const VERIFIED = {identity_provenance: 'verified_anchor', bookmaker_count: 2, co
   assert.equal(work.detailBudget.overlap, 99);
   assert.equal(work.detailBudget.overdue, 99);
   assert.equal(work.detailBudget.solo_due, 1);
+  const wl = TipsportCollector.prototype.workload.call({matches, lastDetailBudget: work.detailBudget, d: {now: () => now}});
+  assert.equal(wl.overdue, 100, 'pôvodný horizont vrátane sólo ostáva merateľný');
+  assert.equal(wl.overlap_overdue, 99);
+  assert.equal(wl.solo_due, 1);
+}
+
+{
+  const now = 10000, matches = new MatchBook(), fixtures = {};
+  for (let i = 0; i < 100; i++) {
+    matches.observe(String(i), {start: now + 3500 + i, detailAt: now - (i < 20 ? 31 : 2000)}, now);
+    fixtures[i] = {bookmaker_count: 2, active_arb_candidate: i < 20};
+  }
+  const plan = {at: now, overlap: {tipsport: {signal_version: 1, fixtures}}};
+  const w = planNext({now, matches, views: new ViewBook(), discovery: {complete: true, finishedAt: now},
+    cfg: {detailCycleSec: 60}, budgetRps: 0.5, plan});
+  const b = w.detailBudget, fast = w.detailJobs.filter(j => j.priority === 2).length;
+  assert.ok(b.hot_sec > 31 && b.rotation_sec < 2000 && fast > 0);
+  assert.ok(20 / b.hot_sec + fast / 60 + (80 - fast) / b.rotation_sec <= b.rps + 0.0005);
+  assert.equal(pickDetail(w.detailJobs, [], w.shares).id, '20', 'plná horúca fronta nevyhladuje ďalšie prekryvy');
 }
 
 {

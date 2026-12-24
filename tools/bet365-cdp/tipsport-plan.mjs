@@ -372,7 +372,7 @@ export function planNext({
   let workingSet = null;
   let detailBudget = null;
   let detailRps = 0;
-  let fast = null, rotationSec = 0;
+  let fast = null, rotationSec = 0, hotSec = 30;
   if (hasBudget) {
     const discRps = 1 / discSec;
     const cappedViewRps = Math.min(rawViewRps, budgetRps * 0.35);
@@ -414,12 +414,15 @@ export function planNext({
       (b.countTables - a.countTables) ||
       (a.id < b.id ? -1 : 1));
     const paired = pool.filter(j => j.rankGroup < 2);
-    if (paired.length > Math.max(0, detailRps - pinned.size / 30) * wsRefreshSec) {
-      // Nevyčerpaj celú kapacitu prvou dávkou. Zvyšok prekryvov rotuje podľa skutočného veku.
+    if (pinned.size / hotSec + paired.length / wsRefreshSec > detailRps) {
+      // Nevyhladovať rotáciu ani pri návale aktívnych kandidátov. TTL sa tým nemení.
+      hotSec = Math.max(hotSec, Math.ceil(pinned.size / (detailRps * (paired.length ? 0.5 : 1))));
+      const available = detailRps - pinned.size / hotSec;
       paired.sort((a, b) => a.startIn - b.startIn);
-      fast = new Set(paired.slice(0, Math.max(1, Math.floor(detailRps * wsRefreshSec * 0.4))).map(j => j.id));
-      rotationSec = Math.max(wsRefreshSec, Math.ceil((paired.length - fast.size) / Math.max(0.01,
-        detailRps - pinned.size / 30 - fast.size / wsRefreshSec)));
+      fast = new Set(paired.slice(0, Math.floor(available * wsRefreshSec * 0.4)).map(j => j.id));
+      if (paired.length > fast.size) {
+        rotationSec = Math.max(wsRefreshSec, Math.ceil((paired.length - fast.size) / (available - fast.size / wsRefreshSec)));
+      }
     }
     workingSet = new Set(pinned);
     const remaining = Math.max(0, wsCap - workingSet.size);
@@ -480,7 +483,7 @@ export function planNext({
       rps: +detailRps.toFixed(3),
       cap: wsCap,
       working_set: workingSet.size,
-      overlap: pinned.size + paired.length, rotation_sec: rotationSec, overdue: 0, solo_due: 0,
+      overlap: pinned.size + paired.length, hot_sec: hotSec, rotation_sec: rotationSec, overdue: 0, solo_due: 0,
       deferred: Math.max(0, pool.length - Math.min(pool.length, remaining)),
     };
   }
@@ -526,7 +529,7 @@ export function planNext({
     const priority = hot.has(m.id) ? 3 : fast?.has(m.id) ? 2 : refreshPriority(snapUse, m.id) ? 1 : 0;
     if (fast) {
       const age = m.detailAt ? now - m.detailAt : Infinity;
-      const goal = priority === 3 ? 30 : priority === 2 ? wsRefreshSec : priority ? rotationSec : FAR_TARGET_SEC;
+      const goal = priority === 3 ? hotSec : priority === 2 ? wsRefreshSec : priority ? rotationSec : FAR_TARGET_SEC;
       if (age < goal) continue;
       if (priority) detailBudget.overdue++;
       else detailBudget.solo_due++;

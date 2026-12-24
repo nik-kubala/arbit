@@ -83,6 +83,8 @@ def adaptive(raw: dict, now: float, observed_at) -> dict:
            for k, v in timing_keys.items()},
         "allocation": {"discovery": _int(alloc.get("discovery")), "refresh": _int(alloc.get("refresh"))},
         "workload": {"pending": _int(work.get("pending")), "overdue": _int(work.get("overdue")),
+                     **{k: _int(work[k]) for k in ("overlap", "overlap_overdue", "solo_due", "started",
+                                                   "fx_overdue", "solo_expired", "started_expired") if k in work},
                      "demand": _int(work.get("demand")), "requests": _int(work.get("requests")),
                      "demand_ratio": _num(work.get("demand_ratio"))},
         "backoff_until": _num(raw.get("backoff_until")),
