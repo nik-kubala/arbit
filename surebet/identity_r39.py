@@ -27,6 +27,7 @@ from .review_xlsx import parse_proposals_xlsx
 # Content pin, not operational approval. A new review requires a new release.
 RELEASE = '93203e964c19b437fd337dd43404c974ce50aa437af1d6c0d4c6a1f0d739846b'
 SCHEDULED_RELEASE = 'd626388c0c043c70245bf2f822140f3a061eb4ba8a4351adb1c610729d5e5674'
+R41_RELEASE = 'c06a9a7c51d73f3a6f0d6f6c3ece2de3262f9fedd710fff9e464b67d8fd98ec9'
 PREFIX = 'ws3_match_audit|event_match|TipsportSK|prematch-cdp|fixture:'
 BOOKS = {'TipsportSK', 'NikeSK', 'Stake', 'Tipos', 'Synottip', 'FortunaSK'}
 # Only match/result pages reviewed for this release. No arbitrary query strings.
@@ -172,7 +173,7 @@ def _evidence(cell, *, scheduled=False, replay=False):
     _require(all(isinstance(proof[k], str) and proof[k].strip() for k in
                  ('home', 'away', 'competition', 'category', 'round', 'source_url', 'utc', 'local', 'timezone'))
              and proof['home'] != proof['away'] and re.fullmatch('[a-f0-9]{64}', proof['source_sha256'])
-             and proof['sport'] in OFFICIAL and (
+             and (proof['sport'] in OFFICIAL or scheduled and proof['sport'] == 'volleyball') and (
                  re.fullmatch(r'https://[a-z0-9.-]+/[^#\s]*', proof['source_url']) if scheduled else
                  re.fullmatch('https://' + OFFICIAL[proof['sport']], proof['source_url'])),
              'Missing audited source')
@@ -212,7 +213,7 @@ def _bind(proof, pin, members):
             # A division number in a league title is not a squad suffix.
             if field == 'competition' and label in {
                 'Taliansko II. liga', 'Taliansko / Serie B', 'Španielsko II. liga', 'Španielsko / LaLiga 2',
-                'Anglicko II. liga', 'Anglicko III. liga',
+                'Anglicko II. liga', 'Anglicko III. liga', 'Portugalsko II. liga', 'Švajčiarsko II. liga',
             }:
                 continue
             _require(label and not squad_class_from_text(label).known()
@@ -229,10 +230,11 @@ def _bind(proof, pin, members):
                      and not distinctive & (opposite - own), 'Ambiguous side: ' + side)
 
 
-def _targets(db, rows, pins, replay, *, scheduled=False):
+def _targets(db, rows, pins, replay, *, scheduled=False, r41=False):
     keys = set()
     fixtures = {}
     events = {}
+    corroborated, duplicated = set(), set()
     allowed = BOOKS | {'MonacoBetSK'} if scheduled else BOOKS
     earliest = float('inf')
     for pid, cell in rows.items():
@@ -240,7 +242,7 @@ def _targets(db, rows, pins, replay, *, scheduled=False):
         _require(row is not None and row['category'] == 'identity' and row['entity_type'] == 'event_match'
                  and row['bookmaker'] == 'TipsportSK' and row['source'] == 'prematch-cdp'
                  and not row['suggested_canonical'] and not row['corrected_canonical']
-                 and row['sport'] in OFFICIAL
+                 and (row['sport'] in OFFICIAL or scheduled and row['sport'] == 'volleyball')
                  and all(cell[k] == row[k] for k in ('category', 'entity_type', 'sport', 'competition', 'bookmaker', 'source'))
                  and cell['decision_revision'] == '1' and cell['current_status'] == 'pending'
                  and cell['decision'] == 'approve' and not cell['corrected_canonical'] and cell['reviewer_notes'],
@@ -273,8 +275,16 @@ def _targets(db, rows, pins, replay, *, scheduled=False):
                 # Multiple proposed peer sets must point to a single, identical event in both directions.
                 event = pins[pid]['projection_sha256']
                 binding = event, m['home'], m['away'], m['competition']
-                _require(fixtures.setdefault(m['member'], binding) == binding
-                         and events.setdefault((event, book), m['member']) == m['member'], 'Conflicting fixture')
+                _require(fixtures.setdefault(m['member'], binding) == binding, 'Conflicting fixture')
+                ref = m.get('refs', {}).get('sportradar')
+                if ref and book != 'MonacoBetSK':
+                    corroborated.add((event, ref))
+                first, original, original_ref = events.setdefault((event, book), (m['member'], binding, ref))
+                if first != m['member']:
+                    # Only the sealed R41 rows: same event, native sides, competition and independent ref.
+                    _require(r41 and book == 'MonacoBetSK' and binding == original and ref and ref == original_ref,
+                             'Conflicting fixture')
+                    duplicated.add((event, ref))
             _require(book in allowed and book not in books and m['fixture_id'] and (scheduled or m['member'] not in keys)
                      and m['member'] == book + ':' + m['fixture_id'] and start.tzinfo and start.timestamp() == ts
                      and m['home'] and m['away'] and m['home'] != m['away'] and m['competition']
@@ -289,6 +299,7 @@ def _targets(db, rows, pins, replay, *, scheduled=False):
                  and peers == set(json.loads(row['alternative_candidates_json']))
                  and peers == {p['peer'] for p in n['pairs'] if p['orientation'] == 'same'
                                and p['kickoff_delta_seconds'] == 0}, 'Peer or orientation mismatch')
+    _require(duplicated <= corroborated, 'Uncorroborated duplicate')
     return keys, earliest
 
 
@@ -323,9 +334,10 @@ def _receipt(db, digest, rows):
 def run(path, registry, xlsx, manifest, audit_sha256, *, backup=None, author='', expect_state=None,
         quiescent=False):
     """No backup argument = read-only. Pin comes from the two independent reviews."""
-    _require(_digest(manifest) == audit_sha256 and audit_sha256 in (RELEASE, SCHEDULED_RELEASE),
+    _require(_digest(manifest) == audit_sha256 and audit_sha256 in (RELEASE, SCHEDULED_RELEASE, R41_RELEASE),
              'Unaudited manifest')
-    scheduled = audit_sha256 == SCHEDULED_RELEASE
+    r41 = audit_sha256 == R41_RELEASE
+    scheduled = r41 or audit_sha256 == SCHEDULED_RELEASE
     data = json.loads(manifest)
     digest = _digest(xlsx)
     _require(data['xlsx_sha256'] == digest and re.fullmatch('[a-f0-9]{64}', data['snapshot_sha256']),
@@ -342,7 +354,7 @@ def run(path, registry, xlsx, manifest, audit_sha256, *, backup=None, author='',
         before = queue.stats()
         preview = queue.preview_import(xlsx)
         replay = preview['already_applied']
-        keys, earliest = _targets(db, rows, data['rows'], replay, scheduled=scheduled)
+        keys, earliest = _targets(db, rows, data['rows'], replay, scheduled=scheduled, r41=r41)
         _overlaps(db, rows, keys)
         _veto(registry, keys)
         state = _state(db)
@@ -365,7 +377,7 @@ def run(path, registry, xlsx, manifest, audit_sha256, *, backup=None, author='',
         _require(db.in_transaction and written['applied'] == len(rows) and set(written['applied_ids']) == rows.keys()
                  and not written['registry_effects'], 'Partial import')
         _receipt(db, digest, rows)
-        _targets(db, rows, data['rows'], True, scheduled=scheduled)
+        _targets(db, rows, data['rows'], True, scheduled=scheduled, r41=r41)
         _require(_state(db, undo=digest, pins=data['rows']) == state, 'Unexpected additional changes')
         after = queue.stats()
         _require(after['total'] == before['total'] and after['pending'] == result['projected'], 'Count mismatch')
