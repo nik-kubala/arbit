@@ -15,6 +15,8 @@ Bezpečnostné invarianty:
 from __future__ import annotations
 
 import base64
+import hashlib
+import uuid
 import importlib.util
 import json
 import os
@@ -34,7 +36,7 @@ from ... import bookmaker_config
 SCHEMA = "surebet-proxies/1"
 ENV_PROXIES_FILE = "SUREBET_PROXIES_FILE"
 VALID_PROTOCOLS = ("http", "https", "socks5", "socks5h")
-DEFAULT_BOOKMAKERS = ("fortuna", "nike", "tipos", "stake")
+DEFAULT_BOOKMAKERS = ("fortuna", "nike", "tipos", "stake", "monacobet")
 
 _CRED_URL_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@]+)@")
 _HOST_RE = re.compile(r"^[A-Za-z0-9._:\[\]-]{1,253}$")
@@ -279,14 +281,14 @@ def _probe(spec, timeout, probe_fn):
                 resp = sock.recv(2)
                 if len(resp) < 2 or resp[0] != 5:
                     raise OSError("invalid_socks5_greeting")
-                if resp[1] == 0xFF:
+                if resp[1] not in methods:
                     raise OSError("socks5_auth_method_rejected")
                 if resp[1] == 0x02:
                     u = (spec.username or "").encode("utf-8")
                     p = (spec.password or "").encode("utf-8")
                     sock.sendall(bytes([1, len(u)]) + u + bytes([len(p)]) + p)
                     auth_resp = sock.recv(2)
-                    if len(auth_resp) < 2 or auth_resp[1] != 0:
+                    if auth_resp != b"\x01\x00":
                         raise OSError("socks5_auth_failed")
             else:
                 # HTTP/HTTPS proxy: pasívny OPTIONS/CONNECT bez cielenia stávkovky; TCP + validná HTTP odpoveď alebo TCP spojenie stačí
@@ -303,6 +305,8 @@ def _probe(spec, timeout, probe_fn):
                     raise OSError("proxy_auth_required_407")
                 if first[9:12] == b"403":
                     raise OSError("proxy_denied_403")
+                if spec.private_route and first[9:10] != b"2":
+                    raise OSError("proxy_probe_rejected")
         latency = round((time.monotonic() - started) * 1000.0, 1)
         return {
             "ok": True,
@@ -312,7 +316,7 @@ def _probe(spec, timeout, probe_fn):
             "error": None,
             "tested_at": time.time(),
         }
-    except OSError as e:
+    except (OSError, ValueError) as e:
         latency = round((time.monotonic() - started) * 1000.0, 1)
         return {
             "ok": False,
@@ -346,7 +350,61 @@ class ProxyConfigStore:
         self.secrets_path = Path(secrets_path) if secrets_path is not None else self.path.with_name("proxy_secrets.json")
         self._budgets_path = budgets_path
         self._probe_fn = probe_fn
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self.monaco_stop = None
+
+    @staticmethod
+    def _revision(stop, entry):
+        if not stop:
+            return None
+        try:
+            st = stop.stat()
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return "unknown"
+        data = (st.st_dev, st.st_ino, st.st_ctime_ns, entry.get("updated_at"), entry.get("credentials_ref"),
+                entry.get("protocol"), entry.get("host"), entry.get("port"))
+        return hashlib.sha256(json.dumps(data).encode()).hexdigest()
+
+    def resume_requested(self, stop):
+        entry = self._load_public(required=True)["bookmakers"].get("monacobet", {})
+        revision = self._revision(stop, entry)
+        return bool(revision and revision != "unknown" and entry.get("enabled")
+                    and entry.get("resume") == revision and 0 <= time.time() - entry.get("requested_at", 0) < 60)
+
+    def request_resume(self, revision):
+        with self._lock:
+            row = self.view_one("monacobet")
+            if not row["resume_allowed"] or revision != row["revision"]:
+                return False
+            spec = self.resolve("monacobet")
+        probe = test_proxy_connection(spec, probe_fn=self._probe_fn)
+        if not probe["ok"] or probe["status"] != "connected":
+            return False
+        with self._lock:
+            doc = self._load_public(required=True)
+            entry = doc["bookmakers"].get("monacobet", {})
+            if revision != self._revision(self.monaco_stop, entry) or self.resolve("monacobet") != spec:
+                return False
+            entry.update(resume=revision, requested_at=time.time(), last_test=probe)
+            _atomic_write_json(self.path, doc, mode=0o600)
+            return True
+
+    @staticmethod
+    def _check_update(key, payload, prev, proto, host, port):
+        if key == "monacobetsk" or (key == "monacobet" and payload.get("credentials_ref")):
+            raise ProxyConfigError("invalid_proxy_reference")
+        if key != "monacobet":
+            return
+        if payload.get("enabled") is not True or proto not in VALID_PROTOCOLS or not host or not port:
+            raise ProxyConfigError("proxy_required")
+        changed = (host, port, proto) != (prev.get("host"), prev.get("port"), prev.get("protocol"))
+        user, password = payload.get("username"), payload.get("password")
+        if (bool(user) != bool(password) or (user and (not isinstance(user, str) or not isinstance(password, str)
+                or ":" in user or payload.get("clear_credentials"))) or (changed and prev.get("credentials_ref")
+                and not user and not payload.get("clear_credentials"))):
+            raise ProxyConfigError("enter_both_credentials_or_clear")
 
     def _load_public(self, *, required: bool = False) -> dict[str, Any]:
         try:
@@ -437,16 +495,18 @@ class ProxyConfigStore:
             doc = self._load_public()
             secrets = self._load_secrets()
             prev = doc["bookmakers"].get(key) or {}
+            self._check_update(key, payload, prev, proto, host, port)
             cred_ref = prev.get("credentials_ref")
             clear_creds = bool(payload.get("clear_credentials"))
             has_new_user = "username" in payload and payload.get("username") not in (None, "")
             has_new_pass = "password" in payload and payload.get("password") not in (None, "")
             if clear_creds:
-                if cred_ref:
+                if cred_ref and key != "monacobet":
                     secrets.pop(str(cred_ref), None)
                 cred_ref = None
             elif has_new_user or has_new_pass:
-                cred_ref = f"proxy:{key}"
+                # A reader holding the old registry must never send new secrets to the old host.
+                cred_ref = f"proxy:{key}" if key != "monacobet" else "monacobet:" + uuid.uuid4().hex
                 prev_sec = secrets.get(cred_ref, {})
                 secrets[cred_ref] = {
                     "username": str(payload.get("username")) if has_new_user else str(prev_sec.get("username") or ""),
@@ -475,7 +535,12 @@ class ProxyConfigStore:
                     entry["mode"] = "direct"
             doc["bookmakers"][key] = entry
             _atomic_write_json(self.secrets_path, secrets, mode=0o600)
-            _atomic_write_json(self.path, doc, mode=0o644)
+            _atomic_write_json(self.path, doc, mode=0o600)
+            old = prev.get("credentials_ref")
+            if key == "monacobet" and old and old != cred_ref and not any(
+                    b.get("credentials_ref") == old for b in doc["bookmakers"].values()):
+                secrets.pop(old, None)
+                _atomic_write_json(self.secrets_path, secrets, mode=0o600)
         return self.view_one(key)
 
     def test(self, bookmaker: str, payload: dict[str, Any] | None = None, *, timeout: float = 5.0) -> dict[str, Any]:
@@ -497,9 +562,10 @@ class ProxyConfigStore:
             with self._lock:
                 secrets = self._load_secrets()
                 prev = self._load_public()["bookmakers"].get(key) or {}
+            self._check_update(key, payload, prev, proto, host, port)
             user = payload.get("username") or None
             pwd = payload.get("password") or None
-            if user is None and prev.get("credentials_ref"):
+            if user is None and prev.get("credentials_ref") and not payload.get("clear_credentials"):
                 u2, p2, e2 = _resolve_secret(prev.get("credentials_ref"), secrets)
                 user, pwd = u2, p2
                 if err is None and e2 is not None:
@@ -515,7 +581,7 @@ class ProxyConfigStore:
                 doc = self._load_public()
                 entry = doc["bookmakers"].setdefault(key, {"enabled": False, "protocol": "http", "host": None, "port": None})
                 entry["last_test"] = res
-                _atomic_write_json(self.path, doc, mode=0o644)
+                _atomic_write_json(self.path, doc, mode=0o600)
         return {"bookmaker": key, "test": res, "config": self.view_one(key)}
 
     def view_one(self, bookmaker: str) -> dict[str, Any]:
@@ -527,8 +593,11 @@ class ProxyConfigStore:
         if not spec.enabled and (spec.private_route or (auth is not None and auth.proxy_authorization_kind)):
             # Autorizácia výhradne cez proxy: chýbajúca trasa sa nesmie zobraziť ako direct.
             spec = ResolvedProxy(bookmaker=key, enabled=True, source="direct", error="proxy_required")
+        revision = self._revision(self.monaco_stop, pub) if spec.private_route else None
         return {
             **spec.public_dict(),
+            **({"revision": revision, "resume_allowed": bool(revision and revision != "unknown" and not spec.error)}
+               if spec.private_route else {}),
             **({"effective_route": "explicit-direct" if pub.get("mode") == "direct"
                                    else "blocked:explicit_route_required",
                 "protocol": pub.get("protocol"), "host": pub.get("host"), "port": pub.get("port"),
@@ -537,7 +606,8 @@ class ProxyConfigStore:
             "bookmaker_name": auth.bookmaker if auth else key.capitalize(),
             "updated_at": pub.get("updated_at") if not spec.private_route or type(pub.get("updated_at")) in (int, float) else None,
             "last_test": _private_test(pub.get("last_test")) if spec.private_route else pub.get("last_test"),
-            "active_restriction": auth.active_restriction if auth else None,
+            "active_restriction": ("ACCESS-STOP" if revision else None) if spec.private_route else (
+                auth.active_restriction if auth else None),
             "proxy_authorization_kind": auth.proxy_authorization_kind if auth else None,
             "proxy_authorization_note": auth.proxy_authorization_note if auth else "",
             "socks5_supported": socks_available(),
@@ -628,6 +698,8 @@ def register_proxy_routes(routes, store: ProxyConfigStore) -> None:
         bk = str(payload.get("bookmaker") or q.get("bk") or "").strip().lower()
         if not bk:
             return 400, {"error": "bookmaker_required"}
+        if payload.get("credentials_ref"):
+            return 400, {"error": "invalid_proxy_reference"}
         try:
             rec = store.save(bk, payload)
         except ProxyConfigError as e:
@@ -647,6 +719,17 @@ def register_proxy_routes(routes, store: ProxyConfigStore) -> None:
             return 400, {"error": str(e)}
         return 200, {"ok": bool(out["test"].get("ok")), **out}
 
+    def _resume(payload, q, _headers):
+        if not isinstance(payload, dict) or payload.get("bookmaker") != "monacobet" or payload.get("confirmed") is not True:
+            return 400, {"error": "confirmation_required"}
+        try:
+            if store.request_resume(payload.get("revision")):
+                return 200, {"ok": True}
+        except (ProxyConfigError, OSError):
+            return 503, {"error": "proxy_unavailable"}
+        return 409, {"error": "proxy_or_stop_changed"}
+
+    routes.add_post("/api/proxies/resume", _resume)
     routes.add_get("/api/proxies", _list)
     routes.add_post("/api/proxies/save", _save)
     routes.add_post("/api/proxies/test", _test)

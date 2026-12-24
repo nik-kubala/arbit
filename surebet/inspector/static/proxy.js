@@ -148,6 +148,7 @@
     let data;
     try {
       const r = await fetch("/api/proxies", { cache: "no-store" });
+      if (!r.ok) throw new Error(String(r.status));
       data = await r.json();
     } catch (e) {
       app.innerHTML = `<div class="arb"><div class="arb-in"><div class="card"><div class="banner bad">Nepodarilo sa načítať /api/proxies: ${escHtml(e.message)}</div></div></div></div>`;
@@ -155,6 +156,7 @@
     }
     const items = data.bookmakers || [];
     const cards = items.map((b) => {
+      const privateRoute = b.bookmaker === "monacobet";
       const lt = b.last_test || null;
       const testLine = lt
         ? `<span class="tag ${lt.ok ? "ok" : "bad"}">${lt.ok ? "OK" : "Zlyhalo"}${lt.latency_ms != null ? ` (${lt.latency_ms} ms)` : ""}</span> <span class="dim">${escHtml(lt.detail || lt.error || "")} · ${escHtml(fmtTs(lt.tested_at))}</span>`
@@ -166,27 +168,28 @@
       const effCls = b.effective_route === "direct" ? "stale" : "ok";
       return `<div class="card" data-proxy-book="${escHtml(b.bookmaker)}">
         <div class="px-head">
-          <h3>${escHtml(b.bookmaker)}</h3>
+          <h3>${privateRoute ? "MonacoBetSK · iba proxy" : escHtml(b.bookmaker)}</h3>
           <span class="tag ${effCls}">Efektívna trasa: <span class="mono">${escHtml(b.effective_route || "direct")}</span></span>
           ${b.has_credentials ? '<span class="tag ok">Prihlasovacie údaje uložené (skryté)</span>' : ""}
           ${restr}
         </div>
         ${authNote ? `<p class="note" style="margin:0 0 10px">${escHtml(authNote)}</p>` : ""}
+        ${privateRoute ? '<p>Adresa je skrytá. Zadajte host a port. Pri zmene adresy zadajte oba prihlasovacie údaje znova alebo ich vymažte. Uloženie samo neobnoví zber. Nová trasa sa použije po obnove alebo reštarte.</p>' : ""}
         <div class="px-grid">
-          <label class="px-chk"><input type="checkbox" data-f="enabled" ${b.enabled ? "checked" : ""}> Proxy zapnutá</label>
+          <label class="px-chk"><input type="checkbox" data-f="enabled" ${privateRoute ? "disabled" : ""} ${b.enabled ? "checked" : ""}> Proxy zapnutá</label>
           <label class="px-field">Protokol
             <select data-f="protocol">
               ${["http", "https", "socks5", "socks5h"].map((p) => `<option value="${p}"${b.protocol === p ? " selected" : ""}>${p}</option>`).join("")}
             </select>
           </label>
           <label class="px-field">Host
-            <input type="text" data-f="host" value="${escHtml(b.host || "")}" placeholder="127.0.0.1">
+            <input type="${privateRoute ? "password" : "text"}" autocomplete="off" data-f="host" value="${escHtml(b.host || "")}" placeholder="127.0.0.1">
           </label>
           <label class="px-field">Port
             <input type="number" data-f="port" min="1" max="65535" value="${b.port != null ? escHtml(b.port) : ""}" placeholder="8080">
           </label>
           <label class="px-field">Používateľ (voliteľné)
-            <input type="text" data-f="username" value="${escHtml(b.username || "")}" autocomplete="off">
+            <input type="password" data-f="username" value="${escHtml(b.username || "")}" autocomplete="off">
           </label>
           <label class="px-field">Heslo (prázdne = ponechať)
             <input type="password" data-f="password" value="" placeholder="${b.has_credentials ? "••••••••" : ""}" autocomplete="new-password">
@@ -196,6 +199,7 @@
           <button type="button" class="btn primary" data-proxy-save="${escHtml(b.bookmaker)}">Uložiť</button>
           <button type="button" class="btn" data-proxy-test="${escHtml(b.bookmaker)}">Otestovať spojenie</button>
           ${b.has_credentials ? `<label class="chk"><input type="checkbox" data-f="clear_credentials"> Vymazať uložené prihlasovacie údaje</label>` : ""}
+          ${privateRoute && b.active_restriction ? `<button type="button" class="btn" data-proxy-resume ${b.resume_allowed ? "" : "disabled"}>Overiť uloženú proxy a obnoviť zber</button>` : ""}
           <span class="spacer"></span>
           <span class="px-status" data-proxy-status>${testLine}</span>
         </div>
@@ -231,6 +235,15 @@
         if (clearEl && clearEl.checked) payload.clear_credentials = true;
         return payload;
       };
+
+      card.querySelector("[data-proxy-resume]")?.addEventListener("click", async (event) => {
+        if (!confirm("Je ďalší prístup povolený? Zrušiť ACCESS-STOP len pre uloženú proxy MonacoBetSK?")) return;
+        event.currentTarget.disabled = true;
+        const revision = items.find(b => b.bookmaker === bk).revision;
+        const r = await fetch("/api/proxies/resume", {method: "POST", headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({bookmaker: bk, confirmed: true, revision})}).catch(() => null);
+        statusEl.textContent = r?.ok ? "Žiadosť prijatá. O pár sekúnd znova otvorte Proxy a skontrolujte stav." : "Obnova nepotvrdená. Skontrolujte proxy a načítajte stav znova.";
+      });
 
       card.querySelector("[data-proxy-save]").addEventListener("click", async () => {
         statusEl.innerHTML = '<span class="dim">Ukladám…</span>';

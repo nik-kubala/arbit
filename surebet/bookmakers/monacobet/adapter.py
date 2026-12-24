@@ -3,6 +3,7 @@ from collections import Counter
 from concurrent.futures import Future
 from dataclasses import replace
 from pathlib import Path
+import os
 import threading
 import time
 from urllib.parse import quote
@@ -34,7 +35,7 @@ class MonacoBet(Adapter):
         self.builder = BatchBuilder(INFO.bookmaker, "prematch", clock)
         self.lock = threading.Lock()
         self.done = threading.Event()
-        self.thread = threading.Thread(target=self._run, name=INFO.key, daemon=True)
+        self.thread = threading.Thread(target=self._serve, name=INFO.key, daemon=True)
         self.items = {}
         self.health = Health(False, "syncing")
         self.coverage = Coverage(complete=False)
@@ -215,6 +216,35 @@ class MonacoBet(Adapter):
                 raise InterruptedError
             raise ConnectionError(reason)
         return result.data, result.finished_at
+
+    def _serve(self):
+        from ...ingestion.transport.proxy import ENV_PROXIES_FILE, ProxyConfigError, ProxyConfigStore
+
+        path = os.environ.get(ENV_PROXIES_FILE)
+        while not self.done.is_set():
+            self._run()
+            if not path or not self.stop_file.exists() or self.health.state != "blocked":
+                return
+            store = ProxyConfigStore(path)
+            while not self.done.wait(3):
+                try:
+                    if not store.resume_requested(self.stop_file) or Path("monacobet.ACCESS-STOP").exists():
+                        continue
+                    fresh = build().client
+                    try:
+                        if (fresh._proxy_error or not fresh._proxy.enabled or fresh._proxy.error
+                                or fresh._proxy != store.resolve(INFO.key, required=True)
+                                or self.done.is_set() or not store.resume_requested(self.stop_file)):
+                            continue
+                        self.stop_file.unlink()
+                        self.client = fresh
+                        self.health = Health(False, "syncing")
+                        break
+                    finally:
+                        if fresh is not self.client:
+                            fresh.session.close()
+                except (OSError, ProxyConfigError, ValueError):
+                    continue
 
     def _run(self):
         try:

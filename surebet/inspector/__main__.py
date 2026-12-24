@@ -600,6 +600,8 @@ def main(argv: list[str] | None = None) -> int:
     hub.processing_extra = arb.resource_summary
     proxies_path = a.proxies_file or os.environ.get(ENV_PROXIES_FILE) or os.path.join(a.history_dir, "proxies.json")
     proxy_store = ProxyConfigStore(proxies_path)
+    if os.environ.get("SUREBET_MONACOBET_STOP_FILE"):
+        proxy_store.monaco_stop = Path(os.environ["SUREBET_MONACOBET_STOP_FILE"])
     outage_mon = OutageMonitor(hub, state_path=os.path.join(a.history_dir, "outage_incidents.json"))
     routes = RouteRegistry()
     register_overlap_route(routes, overlap)

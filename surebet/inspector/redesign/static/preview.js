@@ -549,6 +549,7 @@ book.append(...BOOK_ORDER.map(key => h('option', { value: key }, bookInfo(key).n
 search.oninput = order.onchange = $('#advanced').oninput = change;
 
 if (!trackerEnabled) delete pages.tracker;
+if (liveArbEnabled) pages.proxy = ['Proxy', 'chart'];
 $('#wallet').hidden = !trackerEnabled;
 render($('nav'), Object.entries(pages).map(([key, [title, name]]) => h('a', { href: href(key), dataset: { page: key } }, icon(name), title)));
 
@@ -592,6 +593,8 @@ async function route() {
   $('#offers').hidden = !['ponuky', 'archiv'].includes(page);
   $('#calculator').hidden = tab !== 'vypocet';
   $('#tracker').hidden = tab !== 'tracker';
+  $('#proxy').hidden = tab !== 'proxy';
+  $('#proxy').replaceChildren();
   $('#stamp').hidden = notice.hidden = page !== 'ponuky';
   helperStatusSlot.hidden = !(page === 'ponuky' && helperCtrl);
   if (page === 'archiv') {
@@ -601,6 +604,7 @@ async function route() {
     archiveSummary.hide();
     archiveSummarySlot.hidden = true;
   }
+  if (tab === 'proxy') return window.renderProxyView($('#proxy'));
   if (tab === 'tracker') {
     if (btV2Ctrl) {
       tracker = btV2Ctrl;

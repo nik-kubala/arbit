@@ -255,3 +255,10 @@ button.bt-cal-cell:hover { border-color: var(--accent); }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+#proxy { max-width:1100px; margin:auto; padding:16px; }
+#proxy .card { padding:18px; border:1px solid currentColor; border-radius:12px; margin-bottom:16px; }
+#proxy :is(.px-head,.px-grid,.px-actions) { display:flex; flex-wrap:wrap; align-items:center; gap:12px; margin:12px 0; }
+#proxy .px-field { display:grid; gap:5px; }
+#proxy :is(input,select,button) { padding:8px; border:1px solid; border-radius:6px; }
+#proxy .bad { color:#c95c31; font-weight:bold; }
+#proxy button:disabled { opacity:.5; cursor:not-allowed; }

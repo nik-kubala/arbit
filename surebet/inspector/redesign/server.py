@@ -31,6 +31,7 @@ from .event_projection import project_event_read
 STATIC = Path(__file__).resolve().parent / "static"
 INSPECTOR_STATIC = Path(__file__).resolve().parents[1] / "static"
 SHARED_STATIC = {
+    "/static/shared/proxy.js": INSPECTOR_STATIC / "proxy.js",
     "/static/shared/execution.js": INSPECTOR_STATIC / "execution.js",
     "/static/shared/assisted.js": INSPECTOR_STATIC / "assisted.js",
 }
@@ -57,6 +58,7 @@ LIVE_GET = frozenset(("/api/books", "/api/ops", "/api/host", "/api/servers", "/a
                       *(f"/api/bandwidth?range={r}" for r in ("1h", "6h", "24h", "7d", "30d")),
                       *(f"/api/odds?bk={b}&limit=50" for b in LIVE_BOOKS)))
 PREVIEW_UPSTREAM_POST_LIMITS = {
+    **{f"/api/proxies/{op}": 8192 for op in ("save", "test", "resume")},
     "/api/arb/start": 64 * 1024,
     "/api/arb/revalidate": 16 * 1024,
     "/api/prefill/telemetry": 8 * 1024,
@@ -208,7 +210,7 @@ def _preview_upstream_get_spec(target: str) -> tuple[str, float, bool] | None:
     path, _, query = target.partition("?")
     if len(target) > 2048:
         raise ValueError("query_too_long")
-    if path in ("/api/arb", "/api/execution-policy/presets", "/api/arb-analytics"):
+    if path in ("/api/proxies", "/api/arb", "/api/execution-policy/presets", "/api/arb-analytics"):
         if query:
             raise ValueError("unexpected_query")
         ttl = 60.0 if path == "/api/execution-policy/presets" else 45.0 if path == "/api/arb-analytics" else 0.0

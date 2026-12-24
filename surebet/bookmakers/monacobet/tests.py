@@ -371,6 +371,38 @@ def test_proxy_public_state():
         private(result)
         spec = proxy.resolve_proxy_for_bookmaker(key, proxies_file=file)
         assert spec.enabled and not spec.error and spec.host == host
+        assert file.stat().st_mode & 0o777 == store.secrets_path.stat().st_mode & 0o777 == 0o600
+        assert routes["/api/proxies/save"](dict(payload, enabled=False), {}, {})[0] == 400
+        for op in ("save", "test"):
+            bad = dict(payload, host="elsewhere.invalid", username=None, password=None)
+            assert routes["/api/proxies/" + op](bad, {}, {})[0] == 400
+        stop = Path(tmp) / "ACCESS-STOP"
+        stop.write_text("403")
+        store.monaco_stop = stop
+        row = store.view_one(key)
+        assert row["active_restriction"] == "ACCESS-STOP" and row["resume_allowed"]
+        resume = routes["/api/proxies/resume"]
+        request = dict(bookmaker=key, confirmed=True, revision=row["revision"])
+        assert resume(dict(request, confirmed=False), {}, {})[0] == 400
+        assert resume(request, {}, {})[0] == 409 and stop.exists()
+        store._probe_fn = lambda *_: {"ok": True, "status": "connected"}
+        assert resume(request, {}, {})[0] == 200 and stop.exists()
+        assert store.resume_requested(stop) and not store.resume_requested(Path(tmp) / "other")
+        stop.write_text("403 again")
+        assert not store.resume_requested(stop) and resume(request, {}, {})[0] == 409
+        assert routes["/api/proxies/save"](dict(payload, bookmaker="stake", credentials_ref="foreign"), {}, {})[0] == 400
+        from .adapter import MonacoBet
+        current = store.view_one(key)
+        assert resume(dict(request, revision=current["revision"]), {}, {})[0] == 200
+        fresh = PoliteHTTP("https://example.invalid", {}, key, proxy=spec)
+        worker = MonacoBet(client, stop_file=stop)
+        with patch.dict("os.environ", {proxy.ENV_PROXIES_FILE: str(file)}), \
+             patch.object(worker.done, "wait", return_value=False), \
+             patch("surebet.bookmakers.monacobet.adapter.build", return_value=SimpleNamespace(client=fresh)), \
+             patch.object(worker, "_cycle", side_effect=InterruptedError) as cycle:
+            worker._serve()
+        assert not stop.exists() and worker.client is fresh and cycle.call_count == 1
+        store._probe_fn = lambda *_: old
         assert spec.public_dict()["effective_route"] == "proxy"
         private((spec, spec.public_dict(), spec.effective_route))
         code, result = routes["/api/proxies/test"]({"bookmaker": key}, {}, {})
