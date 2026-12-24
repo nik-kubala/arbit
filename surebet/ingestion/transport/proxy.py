@@ -20,6 +20,7 @@ import json
 import os
 import re
 import socket
+import ssl
 import tempfile
 import threading
 import time
@@ -73,7 +74,7 @@ class _ProxyFields:
 class ResolvedProxy(_ProxyFields):
     @property
     def private_route(self) -> bool:
-        return self.bookmaker.strip().lower() == "monacobet"
+        return self.bookmaker.strip().lower() in ("monacobet", "monacobetsk")
 
     def __repr__(self):
         if self.private_route:
@@ -208,6 +209,8 @@ def _resolve_secret(credentials_ref: str | None, secrets: dict[str, dict[str, st
 def test_proxy_connection(spec: ResolvedProxy, *, timeout: float = 5.0,
                           probe_fn: Callable[[ResolvedProxy, float], dict[str, Any]] | None = None) -> dict[str, Any]:
     """Overí dosiahnuteľnosť a protokolový handshake samotnej proxy bez akéhokoľvek volania stávkovky."""
+    if spec.private_route and not spec.enabled:
+        return _private_test({"ok": False, "status": "config_error"})
     result = _probe(spec, timeout, probe_fn)
     return _private_test(result) if spec.private_route else result
 
@@ -263,7 +266,11 @@ def _probe(spec, timeout, probe_fn):
             "tested_at": time.time(),
         }
     try:
-        with socket.create_connection((str(spec.host), int(spec.port)), timeout=timeout) as sock:
+        from contextlib import ExitStack
+        with ExitStack() as stack:
+            sock = stack.enter_context(socket.create_connection((str(spec.host), int(spec.port)), timeout=timeout))
+            if spec.protocol == "https":
+                sock = stack.enter_context(ssl.create_default_context().wrap_socket(sock, server_hostname=spec.host))
             sock.settimeout(timeout)
             if spec.protocol in ("socks5", "socks5h"):
                 # SOCKS5 greeting: version 5, 1 or 2 methods (0x00 no-auth, 0x02 user/pass)
@@ -290,8 +297,12 @@ def _probe(spec, timeout, probe_fn):
                 hdrs.append("Connection: close")
                 sock.sendall(("\r\n".join(hdrs) + "\r\n\r\n").encode("ascii"))
                 first = sock.recv(64)
-                if first.startswith(b"HTTP/") and b" 407 " in first.split(b"\r\n", 1)[0]:
+                if not re.match(rb"HTTP/1\.[01] \d{3}\b", first):
+                    raise OSError("invalid_proxy_response")
+                if first[9:12] == b"407":
                     raise OSError("proxy_auth_required_407")
+                if first[9:12] == b"403":
+                    raise OSError("proxy_denied_403")
         latency = round((time.monotonic() - started) * 1000.0, 1)
         return {
             "ok": True,
@@ -513,7 +524,7 @@ class ProxyConfigStore:
         with self._lock:
             pub = self._load_public()["bookmakers"].get(key) or {}
         auth = self._budgets().get(key)
-        if not spec.enabled and auth is not None and auth.proxy_authorization_kind:
+        if not spec.enabled and (spec.private_route or (auth is not None and auth.proxy_authorization_kind)):
             # Autorizácia výhradne cez proxy: chýbajúca trasa sa nesmie zobraziť ako direct.
             spec = ResolvedProxy(bookmaker=key, enabled=True, source="direct", error="proxy_required")
         return {
@@ -562,7 +573,7 @@ def resolve_proxy_for_bookmaker(bookmaker: str, *, bookmaker_cfg: bookmaker_conf
     except (ValueError, KeyError, TypeError, OSError):
         return ResolvedProxy(bookmaker=key, enabled=True, source="source_budgets.json",
                              error="source_policy_unavailable")
-    proxy_only = bool(auth.proxy_authorization_kind)
+    proxy_only = key == "monacobet" or bool(auth.proxy_authorization_kind)
     pf = proxies_file or os.environ.get(ENV_PROXIES_FILE)
     if pf:
         store = ProxyConfigStore(pf)
@@ -575,6 +586,8 @@ def resolve_proxy_for_bookmaker(bookmaker: str, *, bookmaker_cfg: bookmaker_conf
         if proxy_only:
             return ResolvedProxy(bookmaker=key, enabled=True, source="proxies.json",
                                  error="proxy_entry_missing_or_disabled")
+    if key == "monacobet":
+        return ResolvedProxy(bookmaker=key, enabled=True, source="proxies.json", error="proxy_required")
     if bookmaker_cfg is not None and bookmaker_cfg.proxy.mode != "direct":
         ps = bookmaker_cfg.proxy
         secrets: dict[str, dict[str, str]] = {}

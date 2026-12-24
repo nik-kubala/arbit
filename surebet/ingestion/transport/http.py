@@ -220,8 +220,11 @@ class PoliteHTTP:
         self.max_in_flight = max(1, int(max_in_flight))
         self.max_bytes, self.adaptive = max_bytes, adaptive
         self.max_interval = max(max_interval, min_interval)
-        if proxy is None and os.environ.get(_proxy.ENV_PROXIES_FILE):
-            proxy = _proxy.resolve_proxy_for_bookmaker(name)
+        private = name.strip().lower() in ("monacobet", "monacobetsk")
+        if proxy is None and (private or os.environ.get(_proxy.ENV_PROXIES_FILE)):
+            proxy = _proxy.resolve_proxy_for_bookmaker("monacobet" if private else name)
+        if private and (not proxy.private_route or not proxy.enabled):
+            proxy = _proxy.ResolvedProxy("monacobet", True, error="proxy_required")
         self._proxy: _proxy.ResolvedProxy = proxy if proxy is not None else _proxy.ResolvedProxy(bookmaker=name)
         self._private_proxy = self._proxy.enabled and self._proxy.private_route
         self._proxy_error: str | None = None
@@ -241,6 +244,9 @@ class PoliteHTTP:
                 _proxy.apply_proxy_to_session(session, self._proxy)
             except _proxy.ProxyConfigError as e:
                 self._proxy_error = (self._proxy._error_code or "proxy_config_error") if self._private_proxy else str(e)
+        if private and not self._proxy_error:
+            # Pin the proxy per request, independently of mutable Session defaults.
+            self._redirects = dict(allow_redirects=False, verify=True, proxies=session.proxies.copy())
         self.session = session
         self.session.headers.update(headers)
         self.clock = clock
@@ -491,6 +497,12 @@ class PoliteHTTP:
         except requests.exceptions.ProxyError as e:
             self._count_traffic(endpoint, None, None, False, 0)
             # Fail-closed: zlyhaná proxy NIKDY nespadne na priame spojenie; prihlasovacie údaje redigujeme.
+            if self._private_proxy:
+                tunnel = re.search(r"Tunnel connection failed: (403|407)\b", str(e))
+                error = "proxy_connect_" + tunnel[1] if tunnel else "proxy_error"
+                self._stop_access(error)
+                return self._fail(endpoint, None, error, started, kind=kind, demand=demand,
+                                  timing=(queue_wait, None))
             detail = "" if self._proxy.private_route else _proxy.redact_proxy_text(f"{type(e).__name__}: {e}")
             return self._fail(endpoint, None, "proxy_error", started, detail, kind=kind, demand=demand,
                               timing=(queue_wait, None))

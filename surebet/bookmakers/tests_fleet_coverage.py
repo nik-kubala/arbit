@@ -571,12 +571,14 @@ def test_tipos_review_cache_outside_lock_and_bounded_repair():
 def test_monacobet_rate_telemetry_and_300s_freshness():
     from .monacobet import adapter as mb_adapter, mapping as mb_mapping
     from .monacobet.tests import load as mb_load
+    from ..ingestion.transport.proxy import ResolvedProxy
 
     now = [1_797_157_900.0]
     session = Mock(headers={})
     session.get.return_value = _FakeResp(200, {"ok": True})
     http = PoliteHTTP(
         mb_adapter.BASE, {"Accept": "application/json"}, "monacobet",
+        proxy=ResolvedProxy("monacobet", True, "https", "proxy.invalid", 443),
         min_interval=1.0, max_in_flight=1, redirects=False, session=session,
         clock=lambda: now[0], rate_wait=lambda k, i: None,
         rate_initial_rps=1.0, rate_adaptive_ceiling_rps=1.0, rate_hard_max_rps=1.0,

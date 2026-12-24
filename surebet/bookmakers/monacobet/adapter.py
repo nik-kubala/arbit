@@ -20,7 +20,6 @@ BASE = "https://ibet-monaco.dualsoft.bet/restapi/offer/sk"
 # 400 futbalových detailov malo 16 438 180 B pri limite 16 MiB. Menšie dávky uvoľnia slot pre C4.
 BATCH = 160
 REFRESH_BATCH = 64
-HOT_BATCH = 96
 
 
 class MonacoBet(Adapter):
@@ -152,16 +151,15 @@ class MonacoBet(Adapter):
         snap = self.overlap.active_snapshot(now) if self.overlap else None
         if snap:
             for k, entry in snap.books.get(INFO.bookmaker, {}).items():
-                multiplier = entry.priority_multiplier()
-                if multiplier < 1 and k in self.items:
-                    priorities.setdefault(k, multiplier)
+                if entry.refresh_priority and k in self.items:
+                    priorities.setdefault(k, entry.priority_multiplier())
         due = [k for k in priorities if now - self.items[k].confirmed_at >= 1.5
+               and (self.last_attempt.get(k, 0.) <= self.items[k].confirmed_at or now - self.last_attempt[k] >= 5)
                and self.items[k].make().start > now]
         # Samotné nedávno vynechané ID nemá otvárať novú požiadavku.
-        if any(self.last_attempt.get(k, 0.) <= self.items[k].confirmed_at
-               or now - self.last_attempt[k] >= 5 for k in due):
+        if due:
             due.sort(key=lambda k: self._last_turn(k) + 5 * priorities[k])
-            batch = due[:HOT_BATCH]
+            batch = due[:BATCH]
             # V tej istej odpovedi sa zmestia aj staré detaily; bez dodatočného HTTP.
             cold = [k for k, item in self.items.items() if k not in priorities
                     and now - item.confirmed_at >= 12 and item.make().start > now]
@@ -209,7 +207,8 @@ class MonacoBet(Adapter):
         if not result.ok:
             reason = f"{endpoint}: HTTP {result.status} {result.error}"
             if (result.status in (401, 403, 407, 429) or 300 <= (result.status or 0) < 400
-                    or result.error in ("invalid_json", "blocked", "challenge")):
+                    or result.error in ("invalid_json", "blocked", "challenge", "proxy_error", "proxy_config_error",
+                                        "proxy_connect_403", "proxy_connect_407", "connection", "timeout")):
                 self.health = Health(False, "blocked", (reason,))
                 if not self.stop_file.exists():
                     self.stop_file.write_text(reason + "\n", encoding="utf-8")

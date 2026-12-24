@@ -353,8 +353,16 @@ def test_proxy_public_state():
         store = proxy.ProxyConfigStore(file, probe_fn=lambda *_: old)
         routes = {}
         proxy.register_proxy_routes(SimpleNamespace(add_get=routes.__setitem__, add_post=routes.__setitem__), store)
-        assert store.view_one(key)["effective_route"] == "direct"
-        assert not proxy.resolve_proxy_for_bookmaker(key).enabled
+        assert store.view_one(key)["effective_route"] == "blocked:proxy_required"
+        assert proxy.resolve_proxy_for_bookmaker(key).error == "proxy_required"
+        for supplied in (None, proxy.ResolvedProxy(key), proxy.ResolvedProxy("tipos", True, host=host, port=3128)):
+            client = PoliteHTTP("https://example.invalid", {}, key, proxy=supplied)
+            with patch.object(client.session, "send") as send:
+                assert client.get("/").error == client.post("/", {}).error == "proxy_config_error"
+                assert not send.called
+        for entry in ({}, {key: {"enabled": False}}, {key: {"enabled": True, "host": host, "port": False}}):
+            file.write_text(json.dumps({"schema": proxy.SCHEMA, "bookmakers": entry}))
+            assert proxy.resolve_proxy_for_bookmaker(key, proxies_file=file).error
 
         payload = dict(bookmaker=key, enabled=True, protocol="http", host=host, port=3128,
                        username=marker, password=marker)
@@ -381,6 +389,26 @@ def test_proxy_public_state():
             assert not result.get("ok")
             private(result)
 
+        import ssl
+        tls = proxy.ResolvedProxy(key, True, "https", host, 443)
+        with patch.object(proxy.socket, "create_connection") as connect, patch.object(
+                proxy.ssl, "create_default_context", wraps=ssl.create_default_context) as context:
+            with patch.object(ssl.SSLContext, "wrap_socket", side_effect=ssl.SSLError(marker)) as wrap:
+                result = proxy.test_proxy_connection(tls)
+                assert not result["ok"] and context.called and wrap.call_args.kwargs["server_hostname"] == host
+                assert not connect.return_value.__enter__.return_value.sendall.called
+                private(result)
+        for status in (403, 407):
+            client = PoliteHTTP("https://example.invalid", {}, key, proxy=tls, rate_wait=lambda *_: None)
+            client.session.proxies.clear()
+            with patch.object(client.session, "send", side_effect=ProxyError(
+                    "tunnel", OSError(f"Tunnel connection failed: {status} {marker}"))) as send:
+                result = client.get("/")
+                assert result.error == f"proxy_connect_{status}" and result.status is None
+                assert client.get("/").error == "blocked" and send.call_count == 1
+                assert send.call_args.kwargs["proxies"]["https"] == tls.proxy_url()
+                assert send.call_args.kwargs["verify"] is True
+                private((result, client.stats()))
         with patch.object(proxy.socket, "create_connection", side_effect=OSError(marker)):
             private(proxy.test_proxy_connection(spec))
         # Ten istý register môže obsahovať iné zdroje, ktorých verejný kontrakt sa nemení.
@@ -458,11 +486,10 @@ def test_proxy_failure_diagnostics():
                     try:
                         adapter._get("/ttg_lang", "labels")
                     except ConnectionError as exc:
-                        assert case in ("proxy_error", 503) and marker not in str(exc)
-                        assert ("proxy_error" if case == "proxy_error" else "rate_limited") in str(exc)
+                        assert case == 503 and marker not in str(exc) and "rate_limited" in str(exc)
                         assert not stop.exists()
                     except InterruptedError:
-                        assert case not in ("proxy_error", 503) and stop.exists() and adapter._blocked()
+                        assert case != 503 and stop.exists() and adapter._blocked()
                         if case in (403, 407):
                             assert str(case) in stop.read_text()
                         MonacoBet(client, stop_file=stop)._run()
@@ -576,7 +603,9 @@ def test_backoff():
     session.get.return_value = SimpleNamespace(status_code=503, headers={"Retry-After": "90"})
 
     def client():
+        from ...ingestion.transport.proxy import ResolvedProxy
         return PoliteHTTP("https://example.invalid", {}, INFO.key, session=session,
+                          proxy=ResolvedProxy(INFO.key, True, host="proxy.invalid", port=3128),
                           clock=lambda: now, rate_wait=lambda key, interval: None)
 
     with TemporaryDirectory() as tmp:
@@ -625,7 +654,7 @@ def test_priority():
         now += 10
         client.get.side_effect = [Result(True, 200, [rows[0], rows[2]], finished_at=now)]
         adapter._priority()
-        assert client.get.call_args.args[1]["matchIdsToken"].split(",") == ["12", "10", "13"]
+        assert client.get.call_args.args[1]["matchIdsToken"].split(",") == ["12", "10", "11", "13"]
         delta, = adapter.collect()
         assert {k for k, _, _ in delta.market_confirmed} == {"10", "12"}
         assert not delta.fixtures
@@ -661,22 +690,31 @@ def test_absent_rotation():
     now += 20
     adapter.boost(hot)
     seen = set()
-    for turn in range(3):
+    for turn in range(2):
         client.get.return_value = Result(True, 200, [], finished_at=now)
         adapter._priority()
         adapter._priority()
         assert client.get.call_count == turn + 1
         ids = set(client.get.call_args.args[1]["matchIdsToken"].split(","))
-        assert len(ids & hot) == 96 and len(ids - hot) == 64
+        assert len(ids & hot) == (160 if turn == 0 else 33)
+        assert len(ids) == 160
         if turn == 1:
             assert not seen.intersection(ids)
         seen.update(ids)
         now += 2
-    assert seen == adapter.items.keys()
-    adapter.boosted.clear()
-    adapter.boost([next(iter(ids & hot))])
+    assert hot <= seen
+    adapter._priority()
+    assert client.get.call_count == 2  # chýbajúce riadky nemajú potvrdenie, platí 5 s odstup
+    now += 4
     adapter._priority()
     assert client.get.call_count == 3
+    adapter.boosted.clear()
+    adapter.boost([next(iter(ids & hot))])
+    now += 2
+    adapter._priority()
+    assert client.get.call_count == 4
+    seen.update(client.get.call_args.args[1]["matchIdsToken"].split(","))
+    assert seen == adapter.items.keys()
     # Jediný vrátený detail nesmie predĺžiť TTL ostatných.
     now += 95
     client.get.return_value = Result(True, 200, [row], finished_at=now)
