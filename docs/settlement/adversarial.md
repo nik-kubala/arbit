@@ -1,6 +1,6 @@
 # R38 adversarial review: PERIX/MonacoBetSK × TipsportSK
 
-**Verdikt: globálnu zelenú neschváliť.** Pre platné PREMATCH sólo stávky na ten istý zápas možno schváliť len úzko vymedzené **completed-only** prípady: pôvodný a rovnako uvedený formát, riadne dohranie, správne kurzy a žiadna následná oprava výsledku, kontumácia, odstúpenie ani chybné zadanie. Zhodný textový faktor odkladu/prerušenia neznamená overené vyhodnotenie; `postponement` preto ostáva **unverified**, nie `verified`.
+**Verdikt: neschváliť úplnú zhodu.** Pre platné PREMATCH sólo stávky na ten istý zápas možno schváliť len úzko vymedzené **completed-only** prípady: pôvodný a rovnako uvedený formát, riadne dohranie, správne kurzy a žiadna následná oprava výsledku, kontumácia, odstúpenie ani chybné zadanie. V R40 rozlišujeme aj povinnosť vrátiť od práva zrušiť pri predčasnom ukončení (§13.1 a vs. čl. 6/3 ii). Preto `postponement=different` aj pri zhode lehôt.
 
 ## Zdroje a rozsah
 

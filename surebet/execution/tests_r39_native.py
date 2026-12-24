@@ -323,7 +323,7 @@ class NativePilotTests(unittest.TestCase):
             self.assertEqual(selection.extra.get("confirmed_at"), expected["stamp"])
         return market, selection
 
-    def _exercise(self, pair: tuple[str, str], *, stale: bool = False) -> dict | None:
+    def _exercise(self, pair: tuple[str, str], *, stale: bool = False, conflict: bool = False) -> dict | None:
         now, mapped, batches, expected, _details = _scenario(pair, stale=stale)
         for want in expected:
             self._native_selection(mapped[want["bookmaker"]], want)
@@ -391,7 +391,17 @@ class NativePilotTests(unittest.TestCase):
             stack.callback(arb.stop)
             ok, why = arb.start(min_profit=0.0, stake=60.0)
             self.assertTrue(ok, why)
+            if not conflict:
+                # Replay native quotes independently when postponement evidence is absent.
+                stack.enter_context(patch("surebet.settlement_tiers.postponement_status", return_value="unverified"))
             arb.run_once()
+            if conflict:
+                blocked = _find_row(arb.lanes["A"].opps.values(), expected)
+                self.assertEqual(blocked["settlement"], "incompatible")
+                self.assertEqual(blocked["settlement_tiers"]["postponement"], "different")
+                self.assertEqual(revalidator.revalidate_sync(blocked, now=now)["status"], "invalidated")
+                self.assertIsNot(arb.lanes["A"].opps[blocked["key"]]["publication_verified"], True)
+                return
             if stale:
                 # The ordinary scanner can already reject a 40s quote. Revalidate the genuine
                 # earlier detection against this later Hub view as well, not a fabricated row.
@@ -478,6 +488,11 @@ class NativePilotTests(unittest.TestCase):
                                         now_ts=now, is_current=lambda _: True)
             self.assertEqual(live_engine.opportunities, [])
             return dict(row)
+
+    def test_proven_postponement_conflicts_prevent_publication(self):
+        for pair in (("NikeSK", "Synottip"), ("NikeSK", "TipsportSK"), ("Synottip", "TipsportSK")):
+            with self.subTest(pair=pair):
+                self._exercise(pair, conflict=True)
 
     def test_nike_synottip_native_wire_revalidation_and_dry_dispatch(self):
         self._exercise(("NikeSK", "Synottip"))

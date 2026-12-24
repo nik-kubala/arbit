@@ -1,4 +1,4 @@
-# SK: vyhodnotenie PREMATCH, 23. 12. 2026
+# SK: vyhodnotenie PREMATCH, 24. 12. 2026
 
 **0 z 15 dvojíc má úplný dôkaz bez rizika dvojitej straty.** Nejde o meranie produkčných epizód. Každý odkaz nižšie obsahuje URL originálu, verziu, SHA-256, citácie a medzery. [Nezávislé protipríklady](adversarial.md) majú prednosť pred podobnosťou názvov či lehôt.
 
@@ -11,7 +11,7 @@ Pre bežný zápas dvoch tímov vo futbale, hádzanej, basketbale, ľadovom hoke
 | Fortuna | D | D | D | U | D |
 | Niké | — | D | D | D | D |
 | TIPOS | — | — | D | D | D |
-| Tipsport | — | — | — | D | U |
+| Tipsport | — | — | — | D | D |
 | SYNOTtip | — | — | — | — | D |
 
 - [Fortuna](fortuna.md) §13.1 f, §14.1–3: začiatok do polnoci D+1, inak 1,00. §14.2 „najneskôr“ pri prerušení neprepisujeme na „viac ako“. Výklad nie je istý. Dodatok 000741/2026 bod 10 a II nemení §14–15.
@@ -24,11 +24,11 @@ Pre bežný zápas dvoch tímov vo futbale, hádzanej, basketbale, ľadovom hoke
 
 **Basketbal s predĺžením:** Pri 80:80 po RT a 88:87 po OT sa zmení víťaz nad/pod 165,5. PERIX čl. 7/3 (s. 25) vylučuje OT, s. 20 sa týka hráčov, nie tímových bodov. Fortuna §15.2 určuje RT, §14.11 vysvetľuje „v zápase“, §15.3 iný formát udalosti a §14.14 pripočítanie handicapu, nie prednosť OT popisu trhu. Preto aj `completed` = U pri PERIX 146/150/362/364 alebo Fortuna 0i-06 až 0i-09. Niké §14 bod 6 (s. 34) a TIPOS 14/7 výslovne umožňujú OT podľa ponuky: pri overených polovičných súčtoch 3126/183, 3124/184, 3125/185 ostáva `completed` overiteľné. Nie je to súhlas s handicapom TIPOS ani s celkovou kompatibilitou.
 
-Pre všetkých 15 dvojíc je **celkový** stav týchto rodín U bez podpisu. `completed` je samostatný dôkaz pre konkrétne natívne výbery, nie konštanta pre dvojicu. [Register existujúcich typov](../SETTLEMENT_COVERAGE_LEDGER.md) čítať s aktualizáciami vyššie. Rozporná dokázaná čiara, jednotka alebo úsek zostáva `incompatible` aj s treťou neznámou nohou. Neznámy typ, chýbajúci dôkaz alebo nesprávny zdroj nestačí na zhodu.
+Pri doloženom rozdiele je **celkový** verdikt Inspectora `incompatible` (14 dvojíc), pri Fortune so SYNOTtipom najviac `unverified`. Rozdiel práv pri nedohraní je rozdiel pravidiel, nie predpoveď, či PERIX právo uplatní. `completed` je samostatný dôkaz pre konkrétne natívne výbery. [Register existujúcich typov](../SETTLEMENT_COVERAGE_LEDGER.md) čítať s aktualizáciami vyššie. Rozporná doložená čiara, jednotka alebo úsek zostáva `incompatible` aj s treťou neznámou nohou. Neznámy typ, chýbajúci dôkaz alebo nesprávny zdroj nestačí na zhodu.
 
 - Riadny čas: Fortuna §15.2, Niké §15.1, TIPOS 11/6 + 14/2a,7, SYNOTtip §15.2, Tipsport §15.2, PERIX 7/3. Pri 1:1 po RT a 2:1 po OT vyhráva remíza RT, nie domáci RT. Dvojcestný víťaz nie je automaticky vrátane OT. Pri hokeji osobitne preukázať započítanie nájazdov, pri basketbale remízu a pri volejbale zlatý set. PERIX 2.1.8 základ → 2.1.10 po dodatku 1. R37 kontrola dvoch strán handicapu nie je dôkaz vyhodnotenia.
 - Pri 3:0 v 65. minúte môže byť nad 2,5 rozhodnuté, nad 4,5 a handicap nie. Samotná minúta nerozhoduje. Rozlíšiť aj konečný výrok rozhodcu (TIPOS 14/3, Niké 15.1). Polovičná čiara nedokazuje push na celej ani delenie štvrťovej. TIPOS 11/8/d je rozporné. BTTS, dvojtip ani DNB sa nededia z 1X2; nutné samostatné pravidlo remízy.
 - Tenis: všetkých 15 dvojíc U. TIPOS 14/16c,18 pri skreči vracia, 14/11 pri rozhodnutom sete neurčuje prednosť. Fortuna a SYNOTtip §13.1a vs. §14.6, Tipsport §13.1a vs. §14.7 a PERIX 6/3 vs. 7.1/viii nedávajú spoločnú záruku. Niké §14.1 má turnajové výnimky. Časy tímových športov sa neprenášajú.
 - Oprava omylu po 30 h: PERIX 7/2 limit 24 h od prvého zverejnenia vs. 7.1/i; Tipsport §15.1 bez rovnakej hranice, §15.3 nie pre bežný tímový zápas. Pri oprave 0:0 na 1:0 môže prehrať PERIX nad 0,5 podľa prvého a Tipsport pod 0,5 podľa opraveného výsledku. Model, nie pozorovaná výplata.
 
-`APPROVALS` a prevádzkové `SIGNOFFS` preto ostávajú prázdne. Rodinová tabuľka navyše nerozlišuje LIVE, set, polčas a RT. Ani úplná zhoda jedného natívneho typu nesmie schváliť celú rodinu.
+Technické schválenie `completed_only` pre [Niké §14/6](nike.md) a [TIPOS čl. 14/7](tipos.md) pokrýva len vyššie uvedené basketbalové súčty vrátane OT. Odklad 24 h a D+2 sa líši. Nejde o súhlas vlastníka s vynútením rodiny, s LIVE ani s výplatou pri nedohraní. Všetkých šesť základných PDF a dodatky TIPOS a PERIX sa 24. 12. zhodovali s odtlačkami v uvedených kartách.

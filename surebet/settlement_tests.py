@@ -213,8 +213,7 @@ def test_scope_without_signoff_refused() -> None:
     from . import config
 
     old = config.SETTLEMENT_ENFORCED
-    assert settlement_profiles.SIGNOFFS == {}, "SIGNOFFS majú ostať prázdne (žiadne schválenie)"
-    config.SETTLEMENT_ENFORCED = ["tennis:h2h"]
+    config.SETTLEMENT_ENFORCED = ["tennis:h2h", "basketball:pts_totals"]
     try:
         scopes = settlement.enforced_scopes()
         assert scopes == frozenset(), "rozsah bez SIGNOFFS sa musí odmietnuť"
@@ -552,12 +551,12 @@ def test_settlement_tiers_3way_incompatible_propagation() -> None:
     tp_away = dict(base, source="prematch-cdp", bookmaker="TipsportSK", family="Tipsport", type_id="WINNER_3W-1/1",
                    outcome="away", market_name="Výsledok zápasu", selection_name="Beta", semantics=win_ft)
     res4 = settlement_tiers("soccer", "h2h", [mb_home, mb_draw, tp_away])
-    assert res4 == {"completed": "verified", "postponement": "unverified"}, res4
+    assert res4 == {"completed": "verified", "postponement": "different"}, res4
     # Len syntetický dôkaz úplnej zhody. Reálne HP nedokladajú opakovanie ani zmenu dejiska.
     from dataclasses import replace
     from unittest.mock import patch
     rules = settlement_profiles.POSTPONEMENT
-    full = replace(rules["Tipsport"], abandonment="void undecided", replay="void", venue="void",
+    full = replace(rules["Tipsport"], abandonment="void undecided", replay="void", venue="void", correction="24h",
                    scopes=frozenset({("soccer", "h2h")}))
     with patch.dict(rules, {"Tipsport": full, "PERIX": replace(full, citation="test B")}):
         def tier(away=tp_away):
@@ -568,7 +567,7 @@ def test_settlement_tiers_3way_incompatible_propagation() -> None:
         assert tier(dict(tp_away, source="live")) == "unverified"
         assert tier(dict(tp_away, type_id=None)) == "unverified"
         assert settlement.settlement_status("h2h", "soccer", ("Tipsport", "PERIX"))[0] == "unverified"
-        for field in ("window", "interruption", "missing_result", "abandonment", "replay", "venue"):
+        for field in ("window", "interruption", "missing_result", "abandonment", "replay", "venue", "correction"):
             rules["PERIX"] = replace(full, **{field: None})
             assert tier() == "unverified", field
             rules["PERIX"] = replace(full, **{field: "other"})
@@ -578,7 +577,7 @@ def test_settlement_tiers_3way_incompatible_propagation() -> None:
     for bad in (dict(source="live"), dict(family="PERIX"), dict(type_id=None),
                 dict(outcome="draw"), dict(semantics=win_1h), dict(market_name="Víťaz vrátane predĺženia")):
         assert settlement_tiers("soccer", "h2h", [mb_home, mb_draw, dict(tp_away, **bad)]) == {
-            "completed": "unverified", "postponement": "unverified",
+            "completed": "unverified", "postponement": "unverified" if "source" in bad or "family" in bad else "different",
         }, bad
     # Same-bookmaker 3-leg conflicting proven markets + another bookmaker MUST still return INCOMPATIBLE
     f_ft_home = dict(f_ft_away, outcome="home", selection_id="31", selection_name="1")
@@ -744,14 +743,14 @@ def test_settlement_tiers_promoted_real_fixtures_and_negative_ledger() -> None:
         (dict(t_over, bookmaker="NikeSK", family="Nike", type_id="3675",
               market_name="Alpha - Beta Počet gólov", selection_name="viac ako 2.5"), "different"),
         (dict(t_over, bookmaker="Synottip", family="Synottip"), "different"),
-        (mb_under, "unverified"),
+        (mb_under, "different"),
     ):
         assert_pair("soccer", "totals_2.5", tp_over if peer is mb_under else tp_under, peer,
                     want_postp=postponement)
     legacy = tp_under.copy()
     legacy.pop("tipsport_total_pair")
     assert st.settlement_tiers("soccer", "totals_2.5", [mb_under, dict(tp_over, tipsport_total_pair=False)]) == {
-        "completed": "unverified", "postponement": "unverified",
+        "completed": "unverified", "postponement": "different",
     }
     assert st.settlement_tiers("soccer", "totals_2.5", [legacy, t_over])["completed"] == "unverified"
     for field, variants in {
@@ -1445,7 +1444,7 @@ def test_tipsport_total_mixed_versions():
         fixtures["TipsportSK"] = replace(fx, markets=(replace(market, extra=extra),))
         row = arb._record(sb, False, 30, now, {"TipsportSK": "Tipsport", "Tipos": "Tipos"}, {}, False)
         assert row["settlement_tiers"] == {"completed": expected, "postponement": "different"}, row
-        assert row["settlement"] == "unverified" and row["verified_at"] is None
+        assert row["settlement"] == row["settlement_status"] == "incompatible" and row["verified_at"] is None
         assert "12 h" in row["settlement_warning_reason"] and "D+2" in row["settlement_warning_reason"]
         row["legs"][0].pop("tipsport_total_pair", None)
         assert settlement_tiers("soccer", sb.market, row["legs"])["completed"] == "unverified"
@@ -1467,7 +1466,7 @@ def test_six_book_matrix():
                         "totals_2.5", "home_totals_2.5", "btts", "dc", "dnb_home"):
                 status, risks = settlement.settlement_status(key, sport, families)
                 assert status != settlement.VERIFIED, (sport, key, families)
-                unresolved = set(families) in ({"Tipsport", "PERIX"}, {"Fortuna", "Synottip"})
+                unresolved = set(families) == {"Fortuna", "Synottip"}
                 assert all(f"postponement_{f}" in risks for f in families)
                 if set(families) == {"Tipsport", "PERIX"}:
                     assert "oprava" in " ".join(settlement.RISKS[r] for r in risks).lower()

@@ -200,7 +200,7 @@ def infer_r18_postponement_tier(legs: Sequence[Any], sport: str | None = None) -
     Mirrors ``surebet/settlement_tiers.py`` and ``docs/SETTLEMENT_COVERAGE_LEDGER.md``:
     - ``tennis`` and ``tabletennis`` always return ``'unverified'``.
     - On other sports, >= 2 distinct known bookmaker calendar windows return ``'different'``.
-    - Otherwise (including identical single windows like MonacoBet 12h + Tipsport 12h) returns ``'unverified'``.
+    - A shared window does not override different abandonment obligations.
     """
     sport_norm = sport.strip().lower() if isinstance(sport, str) else ""
     if sport_norm in ("tennis", "tabletennis"):
@@ -220,6 +220,11 @@ def infer_r18_postponement_tier(legs: Sequence[Any], sport: str | None = None) -
             windows.add(win)
     if len(books) < 2:
         return "unverified"
+    from ..settlement_profiles import TEAM_SPORTS, postponement_status
+    if sport_norm in TEAM_SPORTS:
+        families = {("PERIX" if b == "MonacoBetSK" else b.removesuffix("SK")) for b in books
+                    if b != "Stake" or sport_norm in ("soccer", "volleyball")}
+        return "different" if postponement_status(sport_norm, "", families) == "different" else "unverified"
     return "different" if len(windows) > 1 else "unverified"
 
 

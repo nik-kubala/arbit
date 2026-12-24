@@ -3452,7 +3452,7 @@ class ArbSearch:
         tiers = None if live else settlement_tiers(ev.sport, sb.market, legs)
         verdict = sb.settlement
         if not live:
-            if settlement.INCOMPATIBLE in (verdict, st_code, tiers["completed"]):
+            if settlement.INCOMPATIBLE in (verdict, st_code, tiers["completed"]) or tiers["postponement"] == "different":
                 verdict = settlement.INCOMPATIBLE
             elif (verdict != settlement.VERIFIED or st_code != settlement.VERIFIED
                   or tiers["completed"] != "verified" or tiers["postponement"] != "verified"):

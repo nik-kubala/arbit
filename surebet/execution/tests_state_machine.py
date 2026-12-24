@@ -862,7 +862,7 @@ class PolicyTests(unittest.TestCase):
             infer_r18_postponement_tier(
                 (LegQuote("MonacoBetSK", "2.10"), LegQuote("TipsportSK", "2.10")), sport="soccer"
             ),
-            "unverified",
+            "different",
         )
         self.assertEqual(
             infer_r18_postponement_tier((LegQuote("FortunaSK", "2.10"), LegQuote("Stake", "2.10")), sport="soccer"),

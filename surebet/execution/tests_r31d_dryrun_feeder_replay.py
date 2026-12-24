@@ -414,6 +414,7 @@ class TestR31dEndToEndFeederReplay(unittest.TestCase):
         *,
         mode: str = "DRY_RUN",
         live_odds: dict[str, str] | None = None,
+        conflict: bool = False,
     ):
         """Replay the ordinary revalidator and actual paired projection into the offline broker."""
         snap = EvidenceSnapshot(NOW, True, (), frozenset())
@@ -523,7 +524,13 @@ class TestR31dEndToEndFeederReplay(unittest.TestCase):
                                                    wraps=dispatcher.notify_opportunities) as delivery:
                                 search._notify_pilot_dispatcher()
                             rows, = delivery.call_args.args
-                            self.assertTrue(all(r["revalidation"].get("pilot") for r in rows))
+                            if conflict:
+                                self.assertTrue(rows)
+                                for row in rows:
+                                    self.assertEqual(row["settlement"], "incompatible")
+                                    self.assertFalse(row["revalidation"].get("pilot"))
+                            else:
+                                self.assertTrue(all(r["revalidation"].get("pilot") for r in rows))
                         finally:
                             search.revalidator.close()
                     _drain_dispatcher(dispatcher)
@@ -894,6 +901,11 @@ class TestR31dEndToEndFeederReplay(unittest.TestCase):
                 )
             ],
         }
+        for mode in ("DRY_RUN", "LIVE"):
+            _, blocked, _, _, _ = self._run_replay(confirmed_fx, mode=mode, conflict=True)
+            self.assertEqual(blocked, [])
+        # Keep the independent unverified-rule replay without overriding a completed-match verdict.
+        self.enterContext(mock.patch.dict("surebet.settlement_profiles.POSTPONEMENT", {}, clear=True))
         lane_opps, attempts, skips, _, bm_mgr = self._run_replay(
             confirmed_fx, mode="DRY_RUN", live_odds={"FortunaSK": "2.03", "MonacoBetSK": "2.10"},
         )

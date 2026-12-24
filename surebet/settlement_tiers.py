@@ -18,7 +18,7 @@ from .ingestion.contract import Semantics, interval_role
 from .ingestion.semantics import SPORTS, engine_market
 from .markets import combo_outcomes, combo_parts, parse, role_interval
 from .settlement import INCOMPATIBLE, UNVERIFIED, VERIFIED
-from .settlement_profiles import POSTPONEMENT, postponement_status
+from .settlement_profiles import APPROVALS, POSTPONEMENT, SIGNOFFS, postponement_status
 
 
 @dataclass(frozen=True, slots=True)
@@ -1393,17 +1393,23 @@ def _cross_specs(sport: str, market: str) -> tuple[str, list[tuple[str, str]] | 
 
 
 # Výnimka z RT: Niké §14 bod 6 a TIPOS čl. 14/7, len pri výslovnom označení v ponuke.
-_OT_POINTS = {
-    'NikeSK': frozenset({'3124', '3125', '3126', '3127'}),
-    'Tipos': frozenset({'183', '184', '185'}),
-}
+_OT_TOTALS = ('basketball', 'pts_totals')
 
 
 def _completed_result(sport, legs, proofs) -> str:
     # Až po kontrole konfliktov: aj názov bez opory v HP môže preukázať rozdiel čiar.
     if sport == 'basketball':
         for leg, (_, sem) in zip(legs, proofs):
-            if sem.scope == 'overtime' and leg['type_id'] not in _OT_POINTS.get(leg['bookmaker'], ()):
+            if sem.scope != 'overtime':
+                continue
+            if leg['bookmaker'] == 'NikeSK' and leg['type_id'] == '3127':
+                continue  # samostatný handicap podľa §14/3,6; nie súčet
+            approval = APPROVALS.get((*_OT_TOTALS, ('Nike', 'Tipos')), {})
+            signoff = SIGNOFFS.get(_OT_TOTALS, {})
+            if not all(r.get('completed_only') and r.get('approved_by') and r.get('approved_at')
+                       and r.get('citation') for r in (approval, signoff)):
+                return UNVERIFIED
+            if leg['type_id'] not in approval['types'].get(leg['bookmaker'], ()):
                 return UNVERIFIED
     return VERIFIED
 

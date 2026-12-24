@@ -16,10 +16,10 @@ Odvodenie kompatibility (deterministické – tie isté dáta dávajú ten istý
 - dva rôzne doložené hodnoty toho istého faktora medzi zúčastnenými stávkovkami -> INCOMPATIBLE;
 - hociktorý relevantný faktor neznámy (None) -> UNVERIFIED;
 - zhoda na všetkých relevantných faktoroch + schválenie recenzenta (APPROVALS) -> VERIFIED;
-  bez schválenia UNVERIFIED (dnes nič nie je schválené).
+  bez schválenia UNVERIFIED.
 
-APPROVALS schvaľuje kompatibilitu páru (fáza 2); SIGNOFFS je prevádzkové schválenie vlastníka
-na vynútenie rozsahu (fáza 3, WP3.5). Obe dnes prázdne.
+Technický podpis completed_only overuje len riadne dohranie na uvedených typoch.
+Nie je schválením celej rodiny ani povolením vynútenia (fáza 3, WP3.5).
 """
 from __future__ import annotations
 
@@ -177,11 +177,13 @@ class Postponement:
     abandonment: str | None = None
     replay: str | None = None
     venue: str | None = None
+    correction: str | None = None
     # Zhoda sa neprenáša ani medzi RT, OT a časťami rovnakej rodiny.
     scopes: frozenset[tuple[str, str]] = frozenset()
 
     def terms(self) -> tuple[str | None, ...]:
-        return (self.window, self.interruption, self.missing_result, self.abandonment, self.replay, self.venue)
+        return (self.window, self.interruption, self.missing_result, self.abandonment, self.replay, self.venue,
+                self.correction)
 
 
 POSTPONEMENT = {
@@ -192,10 +194,12 @@ POSTPONEMENT = {
     "Tipos": Postponement("TIPOS čl. 14/9–11,16: D+2 od pôvodného termínu, pri dohrávke sporná kotva", "D+2"),
     "Synottip": Postponement("SYNOTtip §13.1 f vs. §14.1: D+1 alebo 48 h; §14.2: prerušenie 48 h", None,
                              ">48 h od posledného prerušenia: vrátiť nerozhodnuté", "D+1 od termínu"),
-    "Tipsport": Postponement("Tipsport §14.1–3: začiatok 12 h, prerušenie 48 h; §13.1: povinné vrátenie",
-                             "12h", ">48 h od posledného prerušenia: vrátiť nerozhodnuté", "12 h od termínu"),
-    "PERIX": Postponement("PERIX čl. 7.1/1 ii–v: začiatok 12 h, prerušenie 48 h; 6/3: právo zrušiť",
-                          "12h", ">48 h od posledného prerušenia: vrátiť nerozhodnuté", "12 h od termínu"),
+    "Tipsport": Postponement("Tipsport §14.1–3: začiatok 12 h, prerušenie 48 h; §13.1 a: povinné vrátenie",
+                             "12h", ">48 h od posledného prerušenia: vrátiť nerozhodnuté", "12 h od termínu",
+                             abandonment="povinné vrátenie"),
+    "PERIX": Postponement("PERIX čl. 7.1/1 ii–v: začiatok 12 h, prerušenie 48 h; 6/3 ii–iii: právo zrušiť",
+                          "12h", ">48 h od posledného prerušenia: vrátiť nerozhodnuté", "12 h od termínu",
+                          abandonment="právo zrušiť", correction="24 h od prvého zverejnenia"),
 }
 
 
@@ -219,14 +223,22 @@ def postponement_status(sport: str, market: str, families: set[str]) -> str:
     return VERIFIED if complete else UNVERIFIED
 
 
-# PREMATCH dôkaz nie je podpis pre rodinu: kľúč zahŕňa aj iné obdobia a LIVE.
-# Schválenia kompatibility (fáza 2): (šport, rodina, utriedená n.-tica rodín) -> {approved_by, approved_at}.
-# VERIFIED vyžaduje zhodu dôkazov AJ záznam tu. Dnes prázdne – nič nie je schválené.
-APPROVALS: dict[tuple[str, str, tuple[str, ...]], dict] = {}
+# Technická revízia R40: len explicitné OT body pri riadnom dohraní, nie odklad ani LIVE.
+# Typ, polovičnú čiaru, stranu a znenie ponuky overuje settlement_tiers._proof.
+APPROVALS: dict[tuple[str, str, tuple[str, ...]], dict] = {
+    ("basketball", "pts_totals", ("Nike", "Tipos")): {
+        "approved_by": "R40 technical review", "approved_at": "2026-12-24", "completed_only": True,
+        "citation": "docs/settlement/sk_6books_rules_evidence.md: Niké §14/6 a TIPOS čl. 14/7",
+        "types": {"NikeSK": ("3126", "3124", "3125"), "Tipos": ("183", "184", "185")},
+    },
+}
 
-# Prevádzkové potvrdenie vynútenia rozsahu (fáza 3 / WP3.5): (šport, rodina) -> {by, at}.
-# Rozsah v SETTLEMENT_ENFORCED bez záznamu tu sa odmietne s varovaním do logu. Dnes prázdne.
-SIGNOFFS: dict[tuple[str, str], dict] = {}
+SIGNOFFS: dict[tuple[str, str], dict] = {
+    ("basketball", "pts_totals"): {
+        "approved_by": "R40 technical review", "approved_at": "2026-12-24", "completed_only": True,
+        "citation": "docs/settlement/sk_6books_rules_evidence.md: 80:80 RT, 88:87 OT; Niké §14/6, TIPOS 14/7",
+    },
+}
 
 
 def pair_status(sport: str, family: str, fams: tuple[str, ...], factors: tuple[str, ...]) -> str:
@@ -245,7 +257,7 @@ def pair_status(sport: str, family: str, fams: tuple[str, ...], factors: tuple[s
     if any(p.val(f) is None for p in profs for f in factors):   # neznámy relevantný faktor
         return UNVERIFIED
     rec = APPROVALS.get((sport, family, uniq), {})
-    return VERIFIED if rec.get("approved_by") and rec.get("approved_at") else UNVERIFIED
+    return VERIFIED if not rec.get("completed_only") and rec.get("approved_by") and rec.get("approved_at") else UNVERIFIED
 
 
 def compatibility_table() -> dict[tuple[str, str, tuple[str, ...]], str]:
@@ -282,7 +294,7 @@ def warn_scope(scope: tuple[str, str], msg: str, *args) -> None:
 def signoff_ok(scope: tuple[str, str]) -> bool:
     """True, keď SIGNOFFS nesie pre rozsah záznam s approved_by aj approved_at (kto/kedy)."""
     rec = SIGNOFFS.get(scope)
-    if not (isinstance(rec, dict) and rec.get("approved_by") and rec.get("approved_at")):
+    if not (isinstance(rec, dict) and not rec.get("completed_only") and rec.get("approved_by") and rec.get("approved_at")):
         log.warning("SETTLEMENT_ENFORCED: rozsah %s:%s bez záznamu schválenia "
                     "(approved_by/approved_at v SIGNOFFS) – nie je vynútený", *scope)
         return False

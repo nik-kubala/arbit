@@ -336,7 +336,7 @@ MATCH_RULE_VERSION = os.getenv("MATCH_RULE_VERSION", "1")              # zmena =
 MATCH_PROFILES_FILE = os.getenv("MATCH_PROFILES_FILE", "match_profiles.json")
 # VYHODNOTENIE STÁVOK (D5 fáza 3 / WP3.5): rozsahy „šport:rodina“ (napr. tennis:h2h), v ktorých sa kompatibilita
 # pravidiel vynucuje (unverified -> PROVISIONAL, incompatible -> INVALID; rozhoduje settlement.py).
-# Rozsah bez schválenia vlastníka (APPROVALS v surebet/settlement_profiles.py) sa odmietne s varovaním do logu.
+# Rozsah bez schválenia vlastníka (SIGNOFFS v surebet/settlement_profiles.py) sa odmietne s varovaním do logu.
 # Prázdne = nič sa nevynucuje (predvolené; „zbierať všetko, triediť málo“). Zmena vyžaduje reštart procesu
 # (číta sa pri štarte ako ostatné nastavenia; panel uvádza „zmena vyžaduje reštart“).
 SETTLEMENT_ENFORCED = _list("SETTLEMENT_ENFORCED", "")
