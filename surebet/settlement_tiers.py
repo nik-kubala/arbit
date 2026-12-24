@@ -1586,6 +1586,8 @@ def _opposite_sides(legs, proofs) -> bool:
 
 def _completed_cross(sport: str, market: str, legs, *, all_known: bool) -> str:
     kind, specs, axis_ok = _cross_specs(sport, market)
+    if not kind:
+        return UNVERIFIED
     proofs = [_proof(sport, leg, soccer_step=kind == 'step' and axis_ok) for leg in legs]
     proven = [(leg, p[0], p[1]) for leg, p in zip(legs, proofs) if p is not None]
     # Monotónnosť nezlučiteľnosti PRVÁ (pred all_known / all(proofs)):
@@ -1593,9 +1595,13 @@ def _completed_cross(sport: str, market: str, legs, *, all_known: bool) -> str:
     # pre svoju pozíciu VŽDY vrátia INCOMPATIBLE – aj s neoverenou 3. nohou.
     allow_sh = kind == 'cross'
     proven_dims = [_cross_proven_dim(sport, pk, allow_soccer_h2h=allow_sh) for _, pk, _ in proven]
-    if proven and (len(set(proven_dims)) > 1 or (kind != 'middle' and None in proven_dims)):
-        return INCOMPATIBLE
     opposite = _opposite_sides(legs, proofs)
+    # Pri obrátenom poradí tímov porovnaj strany cez swapped_key nižšie.
+    if kind == 'middle':
+        if not opposite and len(set(proven_dims)) > 1:
+            return INCOMPATIBLE
+    elif proven and (None in proven_dims or len(set(proven_dims)) > 1):
+        return INCOMPATIBLE
     if axis_ok and specs:
         allowed_keys = {ek for ek, _ in specs}
         if opposite:

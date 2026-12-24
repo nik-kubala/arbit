@@ -1669,6 +1669,18 @@ def test_native_signoff() -> None:
             pick = leg("TipsportSK", code, label, "Viac ako 0.5", mapped.roles["1"], asdict(mapped.semantics))
             check(sport, market, [pick, peer], "verified" if side == "home" else "incompatible")
 
+    btts = dict(win, family="btts", scope="regulation")
+    yes = leg("Synottip", "36", "Obaja dajú gól", "Áno", "yes", btts)
+    no = leg("Tipos", "36", "Obaja dajú gól", "Nie", "no", btts)
+    check("soccer", "btts", [yes, no])
+    check("soccer", "btts~btts", [yes, no], "unverified")
+    home = dict(win, family="totals", scope="regulation", side="home", unit="goals", line=0.5)
+    lo = leg("FortunaSK", "ufo:mtyp:00-10", "Alpha počet gólov 0.5", "Viac ako 0.5", "over", home)
+    hi = leg("Tipos", "28", "Beta celkový počet gólov", "Pod (1.5)", "under", dict(home, side="away", line=1.5))
+    middle = "home_totals_0.5~home_totals_1.5"
+    check("soccer", middle, [lo, hi], "incompatible")
+    check("soccer", middle, [lo, dict(hi, market_name="Alpha celkový počet gólov", event_name="Beta - Alpha")],
+          "unverified")
     sets = dict(win, family="handicap", scope="na", unit="sets", line=2.5)
     fa = leg("FortunaSK", "ufo:mtyp:0m-01", "Handicap setov v zápase 2.5", "Alpha +2.5", "home", sets)
     ta = leg("Tipos", "9", "Sety - Handicap", "Tím 2 (-2.5)", "away", sets)

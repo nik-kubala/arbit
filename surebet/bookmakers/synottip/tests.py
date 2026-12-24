@@ -1224,10 +1224,10 @@ def test_fuzz_mapping_regressions():
         assert fx_d.start is None
 
 
-def test_r19_two_tier_expansion_and_settlement_tiers_unverified():
+def test_r19_two_tier_expansion_and_settlement_tiers():
     """R19: HP-doložené (futbal 46/78/248, hokej 27/28) + jednoznačné sondové rodiny (futbal, hokej P1-P3,
     basketbal OT/1H/Q1-Q3, tenis) dostanú kanonickú sémantiku; sporné rodiny ostávajú bez sémantiky a
-    nedoložené v HP 2026 ostávajú v `settlement_tiers` striktne `completed='unverified'`."""
+    samotná klasifikácia bez schválenia dvojice nestačí na overenie vyhodnotenia."""
     from ...settlement_tiers import settlement_tiers
 
     def odds(*pairs):
@@ -1311,7 +1311,7 @@ def test_r19_two_tier_expansion_and_settlement_tiers_unverified():
     assert mapping.classify("Tenis", "170", "B počet gemov",
                             odds(("1", "Pod (9.5)"), ("2", "Nad (9.5)")), home="A", away="B")[0] is None
 
-    # 3. Dvojúrovňová záruka: novo klasifikované ne-HP trhy Synottipu ostávajú v `settlement_tiers` UNVERIFIED!
+    # 3. R43 schvaľuje presné názvy BTTS a bodov s predĺžením, nie hokej 107 ani tenis.
     def _sem_dict(s: Semantics) -> dict:
         return {k: getattr(s, k) for k in Semantics.__dataclass_fields__}
 
@@ -1357,7 +1357,8 @@ def test_r19_two_tier_expansion_and_settlement_tiers_unverified():
     ]
     for sport, mkey, leg_a, leg_b in cases:
         res = settlement_tiers(sport, mkey, [leg_a, leg_b])
-        assert res["completed"] == "unverified", (sport, mkey, res)
+        expected = "verified" if mkey in {"btts", "pts_totals_145.5"} else "unverified"
+        assert res["completed"] == expected, (sport, mkey, res)
 
 
 def test_wave2b_oddeven_probes_isolation_and_unverified():
