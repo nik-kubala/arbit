@@ -26,7 +26,7 @@ from .review_xlsx import parse_proposals_xlsx
 
 # Content pin, not operational approval. A new review requires a new release.
 RELEASE = '93203e964c19b437fd337dd43404c974ce50aa437af1d6c0d4c6a1f0d739846b'
-SCHEDULED_RELEASE = '71315fee49d6bbfc1e9e492170183cf7d5da182f47ca29e27c4a0be93ff0f871'
+SCHEDULED_RELEASE = '2ab3c000c95d55121c8133d8a96baf6ed1fa054fabcbfb0197969900267c93c8'
 PREFIX = 'ws3_match_audit|event_match|TipsportSK|prematch-cdp|fixture:'
 BOOKS = {'TipsportSK', 'NikeSK', 'Stake', 'Tipos', 'Synottip', 'FortunaSK'}
 # Only match/result pages reviewed for this release. No arbitrary query strings.
