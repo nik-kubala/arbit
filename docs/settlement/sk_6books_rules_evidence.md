@@ -40,6 +40,13 @@ Nižšie sú počty pred zmenou, nie počet úspešných dôkazov. Rozhoduje kon
 zdroj, typ, názov, rola, význam a čiara. Čísla typov odkazujú na `surebet/bookmakers/<zdroj>/mapping.py`.
 Plány a dodatky sú v odkazoch hore. Schválenie sa týka iba riadneho dohrania, nie LIVE.
 
+Overujeme dohranie v predpísanom formáte. Nejde o schválenie neohlásenej zmeny
+hracieho času (napr. hokej 3 × 15 namiesto 3 × 20, Niké §14/1 ods. 2, TIPOS 14/2a).
+Zhodu účastníkov a orientáciu overuje samostatne `publication.validate` vrátane
+`verified_orientation` a prekladu natívnej strany. Pri handicape a súčte konkrétneho
+účastníka blokuje aj samotný prepočet prehodené názvy a rozpornú natívnu rolu.
+Nezhoda pravopisu nie je dôkaz identity. Bez nej zostáva LIVE blokované.
+
 ### Presne doložené podmnožiny
 
 - **Futbal `ah~ah` Niké × TIPOS (175).** [TIPOS 11/8/d, 14/7](tipos.md) typ 28/24:
@@ -57,23 +64,25 @@ Plány a dodatky sú v odkazoch hore. Schválenie sa týka iba riadneho dohrania
   len proti už doloženému domácemu RT handicapu. Nededí sa do bodov, gemov ani častí.
 - **Hádzaná `away_rt_totals` Fortuna × TIPOS (92).** 0y-07 „v zápase“ proti 54/28,
   symetricky 0y-06 proti 54/27. Oba zdroje vyžadujú konkrétny tím, RT a polku.
-  Fortuna §14.11, §15.2 a TIPOS 14/2a,7 používajú oficiálne skóre RT. Výnimka 14/7a
-  sa týka autora vlastného gólu a *jeho* družstva, nie súpera. Podľa
+  Fortuna §14.11, §15.2 a TIPOS 14/2a,7 používajú oficiálne skóre RT. [TIPOS 14/7a](https://www.tipos.sk/stranky/spolocnost-tipos/pravne-informacie/herne-plany/kurzove-stavky)
+  vylučuje „vlastné góly hráča pri stávke na góly strelené týmto hráčom alebo jeho družstvom“.
+  Výnimka sa týka autora vlastného gólu a *jeho* družstva, nie súpera. Podľa
   [IHF 9:1, s. 28](https://www.ihf.info/sites/default/files/2025-07/09A%20-%20Rules%20of%20the%20Game_Indoor%20Handball_E.pdf#page=28)
   dostane gól súper, pri vyhadzovaní brankára podľa 12:2 sa gól neprizná. Pri 20 góloch hostí
   a následnom platnom vlastnom góle domácich je teda súčet hostí 21. Nejde o strelca.
-- **Tenis `away_games_totals` Fortuna × Niké (86).** Iba konkrétny hráč za zápas,
-  0x-06/1990 alebo 0x-05/1989, `match/na/games`, zhodná strana a polka.
-  Fortuna §14.15 a Niké §14 bod 5: TB aj super TB = jeden gem (nie 10 bodov).
-  Fortuna §13.1a, §14.6 a §14.12 oproti Niké §14.1 body 1,3: bez začatia a pri
-  definitívnom zrušení zápasu nie je rozhodnutý žiadny hráčsky súčet, vklad sa vracia.
-  Po skreči sa vyhodnotí už rozhodnutý súčet (8 gemov nad 7,5), nie otvorený (6 pri 7,5,
-  ak bolo možné pokračovať nad hranicu). Fortuna §14.6 o prehre odstupujúceho je pre víťaza,
-  nie automatická prehra jeho súčtu. Niké §14 bod 18 o postupe/umiestnení na turnaji
-  neurčuje počet gemov neodohraného zápasu. Termín čakania na preložený zápas sa
-  neschvaľuje; neplatí pre zmenu formátu, setový trh ani súčet oboch hráčov.
 
 ### Zostávajúce blokácie
+
+- **Tenis `away_games_totals` Fortuna × Niké (86): U.** 0x-06/1990 aj 0x-05/1989
+  znamenajú konkrétneho hráča za zápas, `match/na/games`. Fortuna §14.15 a Niké §14 bod 5:
+  TB aj super TB = jeden gem. Po skreči Fortuna §13.1a, §14.6,12 a Niké §14.1 body 1,3
+  vyhodnotia už rozhodnutý súčet (8 gemov nad 7,5), nie otvorený (6 pri 7,5, ak bolo
+  možné pokračovať nad hranicu). Pri nenastúpení Fortuna §13.1a vracia vklad. Niké
+  §14.1 bod 1 pri zrušení udalosti tiež, ale §14 bod 18 hovorí o **všetkých** tipoch
+  na hráča v turnaji. Pri postupe a nenastúpení rozlišuje prijatie pred a po skončení
+  predošlého zápasu. Príklady umiestnenia neobmedzujú výslovne rozsah na umiestnenie.
+  Nie je doložené, čo dostane skorší tip na individuálne gemy. Nejde ani o preukázanú
+  odlišnú výplatu; bez výkladu pre tento trh neschváliť.
 
 - **Basketbal `pts_ah`:** Niké × TIPOS 1 244, Fortuna × SYNOTtip 411, Fortuna × TIPOS 277,
   Niké × SYNOTtip 202, Fortuna × MonacoBet 126, SYNOTtip × TIPOS 87.

@@ -16,10 +16,10 @@ import re
 from .arbitrage import axis_dim, covers, leg_interval
 from .ingestion.contract import Semantics, interval_role
 from .ingestion.semantics import SPORTS, engine_market
-from .markets import combo_outcomes, combo_parts, parse, role_interval
+from .markets import combo_outcomes, combo_parts, parse, role_interval, swapped_key, swapped_outcome
 from .settlement import INCOMPATIBLE, UNVERIFIED, VERIFIED
 from .settlement_profiles import (APPROVALS, COMPLETED_SOURCES, POSTPONEMENT, SIGNOFFS,
-                                  TENNIS_PLAYER_GAMES, TIPOS_GOAL_AH, TIPOS_HANDBALL_TEAM, postponement_status)
+                                  TIPOS_GOAL_AH, TIPOS_HANDBALL_TEAM, postponement_status)
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,7 +158,7 @@ _C_STAKE_SOCCER = (
 # - Basketbal 2. polčas / 4. štvrtina a SYNOTtip 182 OT handicap: neisté započítanie predĺženia.
 # - Hokej OT/SO (do rozhodnutia / vrátane nájazdov): rozdielny rozhodujúci nájazd (Niké §14/6, Fortuna §13.1.k).
 # - Volejbal celozápasové trhy: zlatý set (Niké mapping.py:114-117,206-208).
-# - Tenis: bez prenosu pravidiel počtu gemov jednotlivca na iné typy alebo stávkovky.
+# - Tenis: rovnaké počítanie TB nestačí pri nejasnej výplate za nenastúpenie (Niké §14/18).
 # - Stake mimo futbal 1x2, Tipsport 2-way a polčasy, e-športy, Fortuna športy bez uloženého detail fixture.
 _RULES: dict[str, dict[tuple[str, str, str], TierRule]] = {
     'handball': {
@@ -678,10 +678,6 @@ _RULES: dict[str, dict[tuple[str, str, str], TierRule]] = {
         ('MonacoBetSK', '382', 'pts_totals'): TierRule('Total points', _C_PERIX_TT),
     },
     'tennis': {
-        ('FortunaSK', 'ufo:mtyp:0x-05', 'home_games_totals'): TierRule('{h} počet gemov {x}', TENNIS_PLAYER_GAMES),
-        ('FortunaSK', 'ufo:mtyp:0x-06', 'away_games_totals'): TierRule('{a} počet gemov {x}', TENNIS_PLAYER_GAMES),
-        ('NikeSK', '1989', 'home_games_totals'): TierRule('{h} - {a}: {h} Počet gemov v zápase', TENNIS_PLAYER_GAMES),
-        ('NikeSK', '1990', 'away_games_totals'): TierRule('{h} - {a}: {a} Počet gemov v zápase', TENNIS_PLAYER_GAMES),
         # --- h2h / set1_h2h / set2_h2h ---
         ('FortunaSK', 'ufo:mtyp:0x-01', 'h2h'): TierRule(
             'Víťaz zápasu', f"{_C_FORT_RT}; surebet/bookmakers/fortuna/mapping.py:482,555"),
@@ -1251,7 +1247,7 @@ def _selection(sport: str, leg: dict, sem: Semantics, home: str, away: str,
             return name == f'{team} {signed:+}'
         if book == 'Tipos':
             if role == 'home':  # len celá čiara v overenom dvojčiarovom trhu
-                return name in (f'Tím 1 ({signed:+g})', f'Tím 1 ({signed:+.1f})')
+                return name in (f'Tím 1 ({signed:+.0f})', f'Tím 1 ({signed:+.1f})')
             return name == f'Tím 2 ({signed:+})'
         if book == 'Synottip':
             team = 'Tím 1' if role == 'home' else 'Tím 2'
@@ -1273,6 +1269,10 @@ def _selection(sport: str, leg: dict, sem: Semantics, home: str, away: str,
     return name.lower() == f"{'viac' if role == 'over' else 'menej'} ako {sem.line}"
 
 
+def _participants(leg):
+    return [' '.join(t.split()) for t in leg['event_name'].replace(' – ', ' - ').split(' - ')]
+
+
 def _proof(sport: str, leg: object, *, soccer_step: bool = False):
     if not isinstance(leg, dict):
         return None
@@ -1286,6 +1286,8 @@ def _proof(sport: str, leg: object, *, soccer_step: bool = False):
     if sem is None or sem.family not in _ALLOWED_FAMILIES:
         return None
     # Porovnanie názvu pod/hostia nie je dôkazom ľubovoľnej neznámej roly.
+    if leg.get('native_role', leg['outcome']) != leg['outcome']:
+        return None
     if not sem.role_ok(leg['outcome']):
         return None
     combo_line: float | None = None
@@ -1335,8 +1337,8 @@ def _proof(sport: str, leg: object, *, soccer_step: bool = False):
     rule = _RULES.get(sport, {}).get((leg['bookmaker'], leg['type_id'], base))
     if not rule or not rule.citation.strip():
         return None
-    teams = [' '.join(t.split()) for t in leg['event_name'].replace(' – ', ' - ').split(' - ')]
-    if len(teams) != 2 or not all(teams) or teams[0] == teams[1]:
+    teams = _participants(leg)
+    if len(teams) != 2 or not all(teams) or teams[0].casefold() == teams[1].casefold():
         return None
     title = ' '.join(leg['market_name'].split()).replace(' :', ':')
     x_val = combo_line if sem.family == 'combo' else sem.line
@@ -1422,6 +1424,20 @@ def _cross_specs(sport: str, market: str) -> tuple[str, list[tuple[str, str]] | 
 _OT_TOTALS = ('basketball', 'pts_totals')
 
 
+def _opposite_sides(legs, proofs) -> bool:
+    # Identitu overuje publication.validate. Zjavne obrátené strany sa nedajú
+    # porovnávať ani pri samostatnom prepočte historických nôh.
+    if not any(p and (p[1].side or p[1].family not in ('totals', 'btts')) for p in proofs):
+        return False
+    home, away = set(), set()
+    for leg, proof in zip(legs, proofs):
+        if proof:
+            h, a = _participants(leg)
+            home.add(h.casefold())
+            away.add(a.casefold())
+    return not home.isdisjoint(away)
+
+
 def _completed_result(sport, legs, proofs) -> str:
     # Až po kontrole konfliktov: aj názov bez opory v HP môže preukázať rozdiel čiar.
     if sport == 'basketball':
@@ -1451,8 +1467,23 @@ def _completed_cross(sport: str, market: str, legs, *, all_known: bool) -> str:
     proven_dims = [_cross_proven_dim(sport, pk, allow_soccer_h2h=allow_sh) for _, pk, _ in proven]
     if proven and (any(d is None for d in proven_dims) or len(set(proven_dims)) > 1):
         return INCOMPATIBLE
+    opposite = _opposite_sides(legs, proofs)
     if axis_ok and specs:
         allowed_keys = {ek for ek, _ in specs}
+        if opposite:
+            # Dve nohy s rovnakým poradím účastníkov sa nedajú otočiť nezávisle.
+            orientations = {}
+            for leg, pk, _ in proven:
+                role = leg['outcome']
+                direct = (pk, role) in specs
+                swapped = (swapped_key(pk), swapped_outcome(pk, role)) in specs
+                if not direct and not swapped:
+                    return INCOMPATIBLE
+                if direct != swapped:
+                    order = tuple(t.casefold() for t in _participants(leg))
+                    if orientations.setdefault(order, direct) != direct:
+                        return INCOMPATIBLE
+            return UNVERIFIED
         for leg, pk, _ in proven:
             if pk not in allowed_keys:
                 return INCOMPATIBLE
@@ -1461,6 +1492,8 @@ def _completed_cross(sport: str, market: str, legs, *, all_known: bool) -> str:
                 return INCOMPATIBLE
     if not axis_ok or not specs or not all_known or not all(proofs):
         return UNVERIFIED
+    if kind != 'step' and any(leg['bookmaker'] == 'Tipos' and leg['type_id'] == '24' for leg in legs):
+        return UNVERIFIED  # schválený iba rovnaký RT handicap alebo presný schod nižšie
     if kind == 'step' and {(leg['bookmaker'], leg['type_id'], leg['outcome']) for leg in legs} != {
             ('Tipos', '24', 'home'), ('NikeSK', '458', 'away')}:
         return UNVERIFIED
@@ -1483,7 +1516,19 @@ def _completed(sport: str, market: str, legs, *, all_known: bool) -> str:
     # Monotónnosť nezlučiteľnosti (BUG-04 ekvivalent v 2-úrovňovom vyhodnotení):
     # ak sa dve doložené nohy na jednom trhu/kombinácii rozchádzajú vo význame/čiare,
     # výsledok je VŽDY INCOMPATIBLE – aj keď iná noha nemá dôkaz alebo je z inej stávkovky.
-    if len({k for k, _ in proven}) > 1:
+    keys = {k for k, _ in proven}
+    if _opposite_sides(legs, proofs):
+        # Prehodenie vysvetľuje rozdiel znamienka/strany, nie rozdiel veľkosti čiary.
+        for i, p in enumerate(proofs):
+            if not p:
+                continue
+            for j in range(i):
+                q = proofs[j]
+                if q and p[0] != q[0] and (p[0] != swapped_key(q[0]) or not _opposite_sides(
+                        (legs[i], legs[j]), (p, q))):
+                    return INCOMPATIBLE
+        return UNVERIFIED
+    if len(keys) > 1:
         return INCOMPATIBLE
     if not all_known or not all(proofs):
         return UNVERIFIED
@@ -1516,7 +1561,8 @@ def completed_verdict(legs, tiers, *coarse):
     """Konflikt má prednosť; neúplný rodinný profil nenahrádza natívny dôkaz."""
     if INCOMPATIBLE in coarse or tiers['completed'] == INCOMPATIBLE:
         return INCOMPATIBLE
-    if not all(COMPLETED_SOURCES.get(leg.get('family')) for leg in legs):
+    if not all(isinstance(leg, dict) and isinstance(leg.get('family'), str)
+               and COMPLETED_SOURCES.get(leg['family']) for leg in legs):
         return UNVERIFIED
     return tiers['completed']
 

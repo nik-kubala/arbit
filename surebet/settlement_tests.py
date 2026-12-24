@@ -1200,6 +1200,8 @@ def test_settlement_tiers_r19_eh_combos_cross_and_bball_ah() -> None:
     # cross_home verified (regulation h2h + dc), crossot_home MUST stay unverified!
     f_h2h_h = leg("FortunaSK", "ufo:mtyp:00-00", "Výsledok zápasu", "1", "home", w_ft, sid="1")
     assert st.settlement_tiers("soccer", "cross_home", [f_h2h_h, tp_dc_x2])["completed"] == "verified"
+    assert st.settlement_tiers("soccer", "cross_home", [f_h2h_h, dict(tp_dc_x2, native_role="1X")])[
+        "completed"] == "unverified"
     assert st.settlement_tiers("icehockey", "crossot_home", [
         leg("FortunaSK", "ufo:mtyp:0w-0d", "Víťaz zápasu do rozhodnutia", "1", "home",
             dict(w_ft, way=2, scope="overtime"), sid="1"),
@@ -1518,6 +1520,12 @@ def test_completed_exact_native_thresholds() -> None:
                      {"soccer": "Alpha (-1.5)", "handball": "1 -1.5", "icehockey": "1 (-1.5)"}[sport], "home", ah)]
         for peer in peers:
             check(sport, key, peer, away)
+            check(sport, key, peer, dict(away, event_name="Beta – ALPHA"), "unverified")
+            check(sport, key, peer, dict(away, native_role="home"), "unverified")
+            check(sport, key, peer, None, "unverified")
+            reversed_line = dict(away, semantics=dict(ah, line=1.5), selection_name="Tím 2 (-1.5)")
+            check(sport, key, peer, dict(reversed_line, event_name="Beta - Alpha"), "unverified")
+            check(sport, key, peer, dict(reversed_line, native_role="home"), "unverified")
             check(sport, key, peer, dict(away, selection_name="Tím 2 (-1.5)"), "unverified")
         check(sport, key, peers[0], dict(away, selection_name="Tím 2 (+2.5)", semantics=dict(ah, line=-2.5)),
               "incompatible")
@@ -1525,11 +1533,33 @@ def test_completed_exact_native_thresholds() -> None:
               dict(peers[0], outcome="away", selection_name="Beta +1.5"), "unverified")
         check(sport, key, peers[0], dict(away, semantics=dict(ah, scope="overtime")), "unverified")
 
+    home = leg("NikeSK", "458", "Handicap", "Alpha -1.5", "home", ah)
+    other = leg("FortunaSK", "ufo:mtyp:00-0b", "Handicap +1.5", "Beta (-1.5)", "away", dict(ah, line=1.5))
+    triple = [home, other, dict(away, event_name="Beta - Alpha")]
+    for i in range(3):
+        assert st.settlement_tiers("soccer", "ah_-1.5", triple[i:] + triple[:i])["completed"] == "incompatible"
+
+    dc = leg("NikeSK", "361", "Zápas – dvojtip", "1X", "1X",
+             dict(ah, family="double_chance", way=3, unit=None, line=None))
+    step_away = dict(away, semantics=dict(ah, line=0.5), selection_name="Tím 2 (-0.5)")
+    check("soccer", "ah_+0.5=away~dc=1X", step_away, dc, "unverified")
+    check("soccer", "ah_+0.5=away~dc=1X", step_away, dict(dc, family=[]), "unverified")
+
     for h in (4.0, -2.0):
         k = f"ah_{h:+}~ah_{h-0.5:+}"
         t = leg("Tipos", "24", "Handicap", f"Tím 1 ({h:+g})", "home", dict(ah, line=h))
         n = leg("NikeSK", "458", "Handicap", f"Beta {0.5-h:+}", "away", dict(ah, line=h-0.5))
         check("soccer", k, t, n)
+        opposite = leg("FortunaSK", "ufo:mtyp:00-0b", f"Handicap {0.5-h:+}", f"Alpha ({0.5-h:+})",
+                       "home", dict(ah, line=0.5-h))
+        assert st.settlement_tiers("soccer", k, [n, opposite, dict(t, event_name="Beta - Alpha")])[
+            "completed"] == "incompatible"
+        check("soccer", k, dict(t, event_name="Beta - Alpha"), n, "unverified")
+        check("soccer", k, dict(t, event_name="Alpha - ALPHA"), n, "unverified")
+        check("soccer", k, dict(t, event_name="Beta - Alpha"),
+              dict(n, outcome="home", selection_name=f"Alpha {h-0.5:+}"), "incompatible")
+        check("soccer", k, dict(t, event_name="Beta - Alpha"),
+              dict(n, selection_name="Beta +5.5", semantics=dict(ah, line=-5.5)), "incompatible")
         check("soccer", k, dict(t, selection_name=f"Tím 1 ({h:+})"), n)
         check("soccer", k, dict(t, selection_name=f"Tím 1 ({-h:+})"), n, "unverified")
         check("soccer", k, dict(t, semantics=dict(ah, line=h+0.25)), n, "unverified")
@@ -1551,6 +1581,9 @@ def test_completed_exact_native_thresholds() -> None:
             t = leg("Tipos", ht, f"{team} celkový počet gólov", f"{tip} (7.5)", other, sem)
             f = leg("FortunaSK", "ufo:mtyp:0y-" + ft, f"{team} počet gólov v zápase 7.5", f"{label} ako 7.5", role, sem)
             check("handball", side+"_rt_totals_7.5", f, t)
+            swapped = "Beta" if side == "home" else "Alpha"
+            check("handball", side+"_rt_totals_7.5", f, dict(t, event_name="Beta - Alpha",
+                  market_name=f"{swapped} celkový počet gólov"), "unverified")
             check("handball", side+"_rt_totals_7.5", f, dict(t, market_name="Celkový počet gólov"), "unverified")
             check("handball", side+"_rt_totals_7.5", f, dict(t, semantics=dict(sem, line=8.5),
                                                            selection_name=f"{tip} (8.5)"), "incompatible")
@@ -1558,12 +1591,7 @@ def test_completed_exact_native_thresholds() -> None:
             n = leg("NikeSK", nt, f"Alpha - Beta: {team} Počet gemov v zápase", f"{opp} ako 7.5", other, sem)
             f = leg("FortunaSK", "ufo:mtyp:0x-" + gt, f"{team} počet gemov 7.5", f"{label} ako 7.5", role, sem)
             key = side+"_games_totals_7.5"
-            check("tennis", key, f, n)
-            check("tennis", key, f, dict(n, semantics=dict(sem, period="set1")), "unverified")
-            check("tennis", key, f, dict(n, semantics=dict(sem, line=8.5), selection_name=f"{opp} ako 8.5"),
-                  "incompatible")
-            check("tennis", key, f, dict(n, semantics=dict(sem, line=7.0), selection_name=f"{opp} ako 7.0"),
-                  "unverified")
+            check("tennis", key, f, n, "unverified")  # Niké §14/18, nie počítanie TB
 
 
 def run() -> None:

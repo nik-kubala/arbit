@@ -233,8 +233,6 @@ COMPLETED_SOURCES = {
 # Výnimky pre presné natívne typy, nie pre celú rodinu trhov alebo pri odklade.
 TIPOS_GOAL_AH = "HP TIPOS 11/8/d, 14/7: góly, RT, hostia .5 alebo domáci celé H proti H−0.5 [docs/settlement/tipos.md]"
 TIPOS_HANDBALL_TEAM = "HP TIPOS 14/2a,7a + IHF 9:1 [docs/settlement/sk_6books_rules_evidence.md]"
-TENNIS_PLAYER_GAMES = ("HP Fortuna 13.1a,14.6,12,15 + HP Niké 14/5,18,14.1/1,3 "
-                       "[docs/settlement/sk_6books_rules_evidence.md]")
 
 # Len explicitné OT body pri riadnom dohraní, nie odklad ani LIVE.
 # Typ, polovičnú čiaru, stranu a znenie ponuky overuje settlement_tiers._proof.
