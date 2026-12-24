@@ -524,11 +524,16 @@ def _outcome_dir(outcome: Any) -> str:
 def extract_direction(semantics: Mapping[str, Any] | None, outcome: str | None = None) -> str:
     """Extract team direction ('home', 'away', 'draw', or 'unknown').
 
-    Matches ``lab-lean`` ``surebet/inspector/redesign/bettracker_policy.py::direction`` (BUG-17) 100%.
+    Team logic matches BetTracker; LIVE also compares totals and BTTS on the same axis.
     """
     if not isinstance(semantics, Mapping):
         return _outcome_dir(outcome)
 
+    axis = semantics.get('live_axis') or ''
+    if axis.endswith((':total', ':btts')):
+        side = str(outcome).strip().lower()
+        allowed = ('over', 'under') if axis.endswith(':total') else ('yes', 'no')
+        return side if side in allowed else 'unknown'
     fam = semantics.get("family")
     if fam in ("winner", "draw_no_bet", "handicap"):
         d = _outcome_dir(outcome)
@@ -1198,6 +1203,10 @@ def evaluate_policy(
                 )
                 continue
 
+            old_axis = (exp.semantics or {}).get('live_axis')
+            if old_axis and all((leg.semantics or {}).get('live_axis') not in (None, '', old_axis)
+                                for leg in legs if _exposure_book_key(leg.bookmaker) == cb):
+                continue
             old_dirs: set[str] = set()
             direct_old = extract_direction(exp.semantics, exp.outcome)
             has_explicit_exp_dir = bool(
@@ -1229,7 +1238,7 @@ def evaluate_policy(
                 (md, od)
                 for md in sorted(my_dirs)
                 for od in sorted(aligned_old_dirs)
-                if md in ("home", "away", "draw") and od in ("home", "away", "draw") and md != od
+                if "unknown" not in (md, od) and md != od
             ]
             if opposing_pairs:
                 new_d, open_d = opposing_pairs[0]

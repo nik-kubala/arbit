@@ -156,7 +156,7 @@ class DispatchTests(unittest.TestCase):
         self.disp.process_batch([candidate("refreshing")], now_ts=NOW)
         self.assertEqual(self.engine.executed, [("refreshing", NOW)])
 
-    def test_live_cannot_use_unpublished_or_dry_only_pairs(self):
+    def test_live_cannot_use_unpublished_or_disabled_books(self):
         self.engine.mode = "live"
         for field in ("publication_verified", "actionable_until", "actionable", "revalidation"):
             for val in (False, None, "absent", NOW):
@@ -176,7 +176,7 @@ class DispatchTests(unittest.TestCase):
         other["legs"][0].update(bookmaker="MonacoBetSK")
         self.disp.process_batch([other])
         self.assertFalse(self.engine.executed)
-        self.assertEqual(self.reasons(), {"a": "publication_unverified", "dry": "dry_only_pair"})
+        self.assertEqual(self.reasons(), {"a": "publication_unverified", "dry": "book_disabled"})
 
     def test_dry_probe_cannot_switch_into_live(self):
         self.engine.broker_dispatch_block_reason = lambda: setattr(self.engine, "mode", "live")
@@ -205,7 +205,7 @@ class DispatchTests(unittest.TestCase):
                 clock[0] = NOW
                 disp = PilotArbDispatcher(engine, clock=lambda: clock[0], skip_dedup_sec=0)
                 entered, release = threading.Event(), threading.Event()
-                def preflight(now):
+                def preflight(now, pair):
                     entered.set()
                     release.wait(3)
                     return True, None, None, "", {}
@@ -236,7 +236,7 @@ class DispatchTests(unittest.TestCase):
         self.addCleanup(store.close)
         self.addCleanup(journal.close)
         disp = PilotArbDispatcher(engine, clock=lambda: clock[0])
-        def advance(now):
+        def advance(now, pair):
             clock[0] += 60
             return True, None, None, "", {}
         engine._preflight_live_sessions = advance
@@ -245,14 +245,25 @@ class DispatchTests(unittest.TestCase):
                 disp.process_batch([published()], now_ts=NOW, is_current=lambda _: True)
             self.assertEqual(reserve.call_args.kwargs["started_at"], NOW)
 
-    def test_reserved_live_defer_also_arms_cooldown(self):
+    def test_live_sort_by_whole_euro_roi_not_display_profit(self):
+        from .tests_pilot_warm_parallel import _make_arb_opp
+        self.engine.mode = 'live'
+        def row(key, odd, advertised):
+            raw = _make_arb_opp(NOW, fortuna_odds=odd, nike_odds=odd)
+            return dict(synthetic_pair(raw, NOW-1), key=key, profit=advertised,
+                        publication_verified=True, actionable=True, actionable_until=NOW+5)
+        self.disp.process_batch([row('lower',2.04,12), row('higher',2.08,1)],
+                                now_ts=NOW, is_current=lambda k: True)
+        self.assertEqual(self.engine.executed, [('higher',NOW)])
+
+    def test_reserved_live_defer_no_global_cooldown(self):
         self.engine.mode = "live"
         self.engine.execute_opportunity = Mock(return_value=Mock(allowed=False, attempt_id="reserved",
                                                                   blocks=("cpu_psi_guard",), reason="guard"))
         for t in (NOW, NOW + 1):
             self.disp.process_batch([published()], now_ts=t, is_current=lambda k: True)
-        self.engine.execute_opportunity.assert_called_once()
-        self.assertEqual(self.reasons(), {"a": "cooldown_active"})
+        self.assertEqual(self.engine.execute_opportunity.call_count, 2)
+        self.assertNotIn("cooldown_active", self.reasons().values())
 
     def test_no_proof_withdraws_without_waking_or_executing_either_mode(self):
         for mode in ("dry_run", "live"):

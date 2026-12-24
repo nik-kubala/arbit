@@ -290,7 +290,7 @@ class TestR31cUncapDryRunAndEligibility(unittest.TestCase):
         self.assertGreaterEqual(capped[0], 100)
         self.assertGreaterEqual(capped[1], 100)
 
-    def test_unlimited_dry_run_after_three_live_attempts_while_live_stays_capped(self) -> None:
+    def test_unlimited_dry_run_after_five_live_attempts_while_live_stays_capped(self) -> None:
         with _tmp_root() as td:
             root = Path(td)
             store, engine, _f, _n = _make_pair_engine(root, live_mode=True)
@@ -298,17 +298,17 @@ class TestR31cUncapDryRunAndEligibility(unittest.TestCase):
             ledger, engine.ledger_bridge = _test_ledger(root, lambda: T0)
             self.addCleanup(ledger.close)
             try:
-                for i in range(3):
-                    res = engine.execute_opportunity(_make_opp(opp_id=f"live-{i}"), now_ts=T0 + i,
+                for i in range(5):
+                    res = engine.execute_opportunity(_make_opp(opp_id=f"live-{i}", home=f"Club {i}"), now_ts=T0 + i,
                                                       dispatch_claim=lambda at: True)
                     self.assertTrue(res.allowed, res.blocks)
                     self.assertEqual(res.status, PilotAttemptStatus.HEDGED, res.reason)
 
-                live_blocked = engine.execute_opportunity(_make_opp(opp_id="live-4"), now_ts=T0 + 4)
+                live_blocked = engine.execute_opportunity(_make_opp(opp_id="live-6"), now_ts=T0 + 5, dispatch_claim=lambda at: True)
                 self.assertFalse(live_blocked.allowed)
-                self.assertIn("daily_limit_reached", live_blocked.blocks)
+                self.assertTrue(any(b.startswith("daily_limit_reached") for b in live_blocked.blocks), live_blocked.blocks)
 
-                # Switch to DRY-RUN (with env locked to 0): 4+ dry runs must all pass even with 3 LIVE today.
+                # Switch to DRY-RUN (with env locked to 0): 4+ dry runs must all pass even with 5 LIVE today.
                 store._env = {PHASE_B_LIVE_EXECUTION_ENV: "0"}
                 engine._env = {PHASE_B_LIVE_EXECUTION_ENV: "0"}
                 store.update_config({"mode": "dry_run"}, now_ts=T0 + 5)
@@ -318,10 +318,9 @@ class TestR31cUncapDryRunAndEligibility(unittest.TestCase):
                     self.assertEqual(res_dry.status, PilotAttemptStatus.DRY_RUN_COMPLETE, res_dry.reason)
 
                 snap = store.build_status(now_ts=T0 + 20)
-                self.assertEqual(snap["today_count"], 3)
+                self.assertEqual(snap["today_count"], 5)
                 self.assertEqual(snap["today_dry_run_count"], 4)
-                self.assertEqual(snap["daily_limit"], 3)
-                self.assertIn("daily_limit_reached", snap["enable_live_blockers"])
+                self.assertNotIn("daily_limit_reached", snap["enable_live_blockers"])
             finally:
                 engine.journal.close()
                 store.close()
@@ -601,6 +600,9 @@ class TestR31cUncapDryRunAndEligibility(unittest.TestCase):
             root = Path(td)
             store, engine, _f, _n = _make_pair_engine(root, live_mode=True, allow_unverified_pilot=False)
             try:
+                from .tests_pilot_engine import _test_ledger
+                ledger, engine.ledger_bridge = _test_ledger(root, lambda:T0)
+                self.addCleanup(ledger.close)
                 live_cases = [
                     (
                         _make_opp(
@@ -629,12 +631,12 @@ class TestR31cUncapDryRunAndEligibility(unittest.TestCase):
                         "settlement_incompatible",
                     ),
                     (
-                        _make_opp(opp_id="live-floor", market="ah_+5.5", outcome1="home", outcome2="away", price1="1.33", price2="4.33"),
-                        "no_profitable_whole_euro_allocation",
+                        _make_opp(opp_id="live-floor", market="ah_+5.5", outcome1="home", outcome2="away", price1="1.33", price2="4.00"),
+                        "post_rounding_roi_below_floor",
                     ),
                     (
                         _make_opp(opp_id="live-pair", book1="FortunaSK", book2="Synottip"),
-                        "pilot_pair_not_allowed",
+                        "book_disabled",
                     ),
                 ]
                 for opp, expected in live_cases:

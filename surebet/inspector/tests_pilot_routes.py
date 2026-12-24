@@ -520,7 +520,7 @@ class PilotRoutesTest(unittest.TestCase):
                 self.assertFalse(data["master_env_live_allowed"])
                 self.assertEqual(data["max_stake_eur"], 15)
                 self.assertEqual(data["hard_max_stake_eur"], 15)
-                self.assertEqual(data["daily_limit"], 3)
+                self.assertEqual(data["live_policy"]["books"]["Tipos"]["daily"], 5)
                 self.assertTrue(data["whole_euro_only"])
                 self.assertEqual(data["allowed_pair"], ["FortunaSK", "NikeSK"])
                 # Execution pair stays pair-only; session status covers all 7 canonical books.
@@ -1095,7 +1095,7 @@ class PilotRoutesTest(unittest.TestCase):
                         port,
                         "POST",
                         "/api/pilot/config",
-                        {"mode": "live", "max_stake_eur": 12, "allow_unverified_pilot": True},
+                        {"mode": "live", "max_stake_eur": 12, "allow_unverified_pilot": False},
                         headers=POST_CREDS,
                     )[0],
                     200,
@@ -1165,7 +1165,7 @@ class PilotRoutesTest(unittest.TestCase):
             self.assertFalse(re_st["live_enabled"])
             self.assertEqual(re_st["mode"], "off")
             self.assertEqual(re_st["max_stake_eur"], 12)
-            self.assertTrue(re_st["allow_unverified_pilot"])
+            self.assertFalse(re_st["allow_unverified_pilot"])
 
             # Symlink audit_root fails closed (404 on screenshot, empty list on audits)
             sym_audit = root / "sym_audits"

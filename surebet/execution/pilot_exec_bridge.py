@@ -23,6 +23,7 @@ import math
 from pathlib import Path
 import re
 import socket
+from contextlib import ExitStack
 import threading
 import time
 from typing import Any
@@ -30,7 +31,7 @@ from urllib.parse import urlsplit
 
 from .adapter import CancelStatus, DualProofCancellationEvidence, LegRole, PrepareStatus, TicketStatus
 from .pilot_contracts import (
-    NON_LIVE_BOOKMAKERS,
+    NON_LIVE_BOOKMAKERS, LIVE_CAPABILITIES,
     PILOT_BOOKMAKERS,
     SESSION_BOOKMAKERS_SET,
     pilot_pair,
@@ -362,12 +363,14 @@ class UnixSocketExecClient:
         self.socket_path = str(socket_path)
         self.default_timeout_sec = float(default_timeout_sec)
 
-    def call(self, payload: Mapping[str, Any], *, timeout_sec: float | None = None) -> dict[str, Any]:
+    def call(self, payload: Mapping[str, Any], *, timeout_sec: float | None = None, proof=None) -> dict[str, Any]:
         timeout = self.default_timeout_sec if timeout_sec is None else float(timeout_sec)
         wire = (json.dumps(sanitize_pilot_payload(dict(payload)), ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
         send_started = False
         try:
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            # Hold the authorized ledger snapshot through delivery, including
+            # the terminal reply or transport failure. A disconnected peer cannot retry.
+            with ExitStack() as lease, socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
                 s.settimeout(timeout)
                 s.connect(self.socket_path)
                 # A failed sendall cannot tell us how much reached the broker.
@@ -382,6 +385,16 @@ class UnixSocketExecClient:
                     nl = chunk.find(b"\n")
                     if nl != -1:
                         chunks.append(chunk[:nl])
+                        if b''.join(chunks) == b'PROOF':
+                            ok = False
+                            try:
+                                ok = proof is not None and proof(lease) is True
+                            except Exception:
+                                pass
+                            s.sendall(b'1\n' if ok else b'0\n')
+                            proof = None
+                            chunks.clear()
+                            continue
                         break
                     chunks.append(chunk)
                     total += len(chunk)
@@ -974,7 +987,8 @@ class UnixSocketBookmakerAdapter:
         audit: AuditStepRecorder | None = None,
     ) -> PilotSubmitResult:
         del audit
-        if request.bookmaker != self._bookmaker or self._bookmaker in NON_LIVE_BOOKMAKERS:
+        if (request.bookmaker != self._bookmaker or self._bookmaker not in LIVE_CAPABILITIES
+                or (request.leg_role == LegRole.LEG1 and self._bookmaker == 'Synottip')):
             raise PilotUnavailableError("invalid_bookmaker", "Submit mimo pilotného páru")
         resp = self._client.call(
             {
@@ -988,10 +1002,12 @@ class UnixSocketBookmakerAdapter:
                     "stake_eur": request.stake_eur,
                     "expected_odds": str(request.expected_odds),
                     "armed_token": request.armed_token,
+                    **({"press_deadline": getattr(self, "press_deadline", None)} if not dry_run else {}),
                     "leg": request.leg_role.value,
                 },
             },
             timeout_sec=60.0,
+            **({'proof': getattr(self, 'browser_proof', None)} if not dry_run else {}),
         )
         self._raise_if_broker_error(resp, defer_allowed=(dry_run and request.leg_role == LegRole.LEG1))
         raw = resp.get("result")
@@ -1267,7 +1283,7 @@ def _pilot_times(raw, now):
 def arb_opp_to_pilot_opportunity(
     raw_opp: Mapping[str, Any],
     *,
-    now_ts: float | None = None,
+    now_ts: float | None = None, live_mode=False,
 ) -> PilotOpportunity | None:
     """Convert an approved preparation pair without modifying identity or settlement."""
     if not isinstance(raw_opp, Mapping):
@@ -1423,8 +1439,8 @@ def arb_opp_to_pilot_opportunity(
                 semantics=sem,
                 event_start_at=leg_start,
                 is_live=bool(lg.get("live") or lg.get("is_live") or is_live),
-                storno_verified=cbm not in NON_LIVE_BOOKMAKERS,
-                storno_activated=cbm not in NON_LIVE_BOOKMAKERS,
+                storno_verified=LIVE_CAPABILITIES[cbm].online_cancel_supported if live_mode else cbm not in NON_LIVE_BOOKMAKERS,
+                storno_activated=LIVE_CAPABILITIES[cbm].online_cancel_supported if live_mode else cbm not in NON_LIVE_BOOKMAKERS,
                 match_url=match_url,
                 event_name=lg_event_name,
                 home=lg_home,
@@ -1492,7 +1508,8 @@ def _dispatch_identity(row):
 
 def _episode_tag(key, since) -> str:
     """Correlate skips with local history without logging names or raw opportunity keys."""
-    return blake2s(f"{key}|{since}".encode(), digest_size=10).hexdigest()
+    from .live_policy import episode_id
+    return episode_id(key, since)
 
 
 class PilotArbDispatcher:
@@ -1569,6 +1586,23 @@ class PilotArbDispatcher:
         if th is not None and th.is_alive():
             th.join(timeout=timeout)
 
+    def _decision(self, row, mode, status, reason, now):
+        store = getattr(self._engine,'store',None)
+        if not hasattr(store,'decision'):
+            return
+        if isinstance(row, PilotOpportunity):
+            legs = [dict(bookmaker=l.bookmaker,expected_odds=str(l.price)) for l in row.legs]
+            key, since, match, market = row.opportunity_id,row.extra.get('active_since'),row.resolved_match_name(),row.market
+        else:
+            legs = [dict(bookmaker=l.get('bookmaker') if l.get('bookmaker') in SESSION_BOOKMAKERS_SET else 'unknown',
+                         expected_odds=_finite_float_or_none(l.get('price')))
+                    for l in (row.get('legs') or ()) if isinstance(l,Mapping)]
+            key, since = str(row.get('key') or ''), _finite_float_or_none(row.get('active_since'))
+            event = row.get('event') if isinstance(row.get('event'),Mapping) else {}
+            match = ' – '.join(str(event.get(side) or row.get(side) or '') for side in ('home','away'))
+            market = str(row.get('market') or '')
+        store.decision(key,since,mode,status,reason,now,match,market,legs)
+
     def notify_opportunities(self, opps: Sequence[Mapping[str, Any]], *, snapshot_seq: int | None = None,
                              is_current: Callable[[str], bool] | None = None) -> None:
         """Replace the full Lane A snapshot, including empty withdrawals, outside ArbSearch._lock."""
@@ -1577,10 +1611,13 @@ class PilotArbDispatcher:
         for opp in opps:
             if not isinstance(opp, Mapping):
                 continue
+            self._decision(opp,'AUTO','DETECTED','',self._clock())
             if opp.get("state") not in (None, "active"):
+                self._decision(opp,'AUTO','SKIP','inactive',self._clock())
                 continue
             legs = opp.get("legs")
             if not isinstance(legs, Sequence) or isinstance(legs, (str, bytes)) or len(legs) != 2:
+                self._decision(opp,'AUTO','SKIP','unsupported_leg_count',self._clock())
                 continue
             bks: set[str] = set()
             for lg in legs:
@@ -1598,6 +1635,8 @@ class PilotArbDispatcher:
                 if opp.get("pilot_dispatched_at") is None:
                     opp = dict(opp, pilot_dispatched_at=float(self._clock()))
                 fn_candidates.append(opp)
+            else:
+                self._decision(opp,'AUTO','SKIP','unsupported_pair',self._clock())
         with self._cond:
             if self._stop or (snapshot_seq is not None and snapshot_seq <= self._snapshot_seq):
                 rejected.extend((o, "dispatcher_stopped" if self._stop else "snapshot_superseded") for o in fn_candidates)
@@ -1623,6 +1662,7 @@ class PilotArbDispatcher:
             self._raw_skip(row, reason)
 
     def _raw_skip(self, row, reason, mode="AUTO", now=None):
+        self._decision(row,mode,'SKIP',reason,self._clock() if now is None else now)
         self._persist_skip(str(row.get("key") or ""), _finite_float_or_none(row.get("active_since")),
                            mode, (reason,), reason, self._clock() if now is None else now,
                            match_name="", sport=str((row.get("event") or {}).get("sport") or ""),
@@ -1637,6 +1677,7 @@ class PilotArbDispatcher:
         detail: str,
         now: float,
     ) -> None:
+        self._decision(opp,mode,'SKIP',','.join(str(b) for b in blocks) or classify_skip_reason(blocks,fallback=detail)[0],now)
         self._persist_skip(opp.opportunity_id, opp.extra.get("active_since"), mode, blocks, detail, now,
                            match_name=opp.resolved_match_name(), sport=opp.sport, market=opp.market,
                            roi_pct=_finite_float_or_none(opp.extra.get("profit")))
@@ -1686,8 +1727,9 @@ class PilotArbDispatcher:
 
         # Sort eligible/verified & highest ROI candidates first so we execute the best opportunity first.
         parsed: list[tuple[tuple[int, float], PilotOpportunity]] = []
+        policy = self._engine.store.live_policy() if run_mode == 'LIVE' else None
         for raw in candidates:
-            opp = arb_opp_to_pilot_opportunity(raw, now_ts=now)
+            opp = arb_opp_to_pilot_opportunity(raw, now_ts=now, live_mode=run_mode == "LIVE")
             if opp is None:
                 self._raw_skip(raw, "conversion_rejected", run_mode, now)
                 continue
@@ -1702,8 +1744,8 @@ class PilotArbDispatcher:
                 continue
             reval = raw.get("revalidation") or {}
             reason = None
-            if run_mode == "LIVE" and any(l.bookmaker in NON_LIVE_BOOKMAKERS for l in opp.legs):
-                reason = "dry_only_pair"
+            if run_mode == "LIVE" and any(l.bookmaker not in st.get("enabled_books", LIVE_CAPABILITIES) for l in opp.legs):
+                reason = "book_disabled"
             elif reval.get("status") == "refreshing":
                 reason = "revalidation_pending"
             elif reval.get("status") == "invalidated":
@@ -1723,6 +1765,14 @@ class PilotArbDispatcher:
                 self._record_skip_dedup(opp=opp, mode=run_mode, blocks=(reason,), detail=reason, now=now)
                 continue
             roi = _finite_float_or_none(opp.extra.get("profit")) or 0.0
+            if run_mode == 'LIVE':
+                from . import live_policy as live
+                a,b = opp.legs
+                sizing = live.allocation(a.price, b.price, live.cap(policy, (a.bookmaker,b.bookmaker)), policy['min_roi_bp'])
+                if not sizing:
+                    self._record_skip_dedup(opp=opp, mode=run_mode, blocks=('rounded_roi_floor',), detail='', now=now)
+                    continue
+                roi = live.Fraction(sizing[2], sizing[0]+sizing[1])
             prio = (1 if opp.identity_verified else 0, roi)
             parsed.append((prio, opp))
         parsed.sort(key=lambda item: item[0], reverse=True)
@@ -1735,7 +1785,7 @@ class PilotArbDispatcher:
                 self._record_skip_dedup(opp=parsed[i][1], mode=run_mode, blocks=(reason,),
                                         detail=detail or reason, now=now)
 
-        eff_cooldown = self._dry_run_attempt_cooldown_sec if run_mode == "DRY_RUN" else self._attempt_cooldown_sec
+        eff_cooldown = self._dry_run_attempt_cooldown_sec if run_mode == "DRY_RUN" else 0
 
         probe = getattr(self._engine, "broker_dispatch_block_reason", None) if run_mode == "DRY_RUN" else None
         for index, (_prio, opp) in enumerate(parsed):
@@ -1812,7 +1862,8 @@ class PilotArbDispatcher:
                     return None
 
             def claim(at: float) -> bool:
-                if run_mode == "LIVE" and not at < opp.extra["actionable_until"]:
+                if run_mode == 'LIVE' and (not at < opp.extra['actionable_until'] or not all(
+                        type(l.confirmed_at) in (float,int) and 0 < l.confirmed_at <= at for l in opp.legs)):
                     return False
                 if is_current is not None and not is_current(opp.opportunity_id):
                     return False

@@ -11,6 +11,7 @@ import json
 import sqlite3
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import datetime
 from decimal import Decimal
 from fractions import Fraction
@@ -27,6 +28,7 @@ from ..inspector.redesign.bettracker_schema import migrate
 from ..inspector.redesign.bettracker_store import BetError, Ledger
 from ..inspector.tests_bettracker_v2 import configure, request
 from .journal import BalanceDeltaInsufficientError, StornoConfirmationError
+from .pilot_contracts import LIVE_CAPABILITIES
 from .pilot_ledger import (
     PilotArbComplete,
     PilotLedgerBridge,
@@ -1187,6 +1189,169 @@ class PilotLedgerBridgeTests(unittest.TestCase):
         finally:
             self.ledger.apply = orig_apply  # type: ignore[method-assign]
         _assert_conservation(self.ledger, self.acc_ids, "after_exhausted_version_retry")
+
+    # -- R45 LIVE gate: account blockers & real open positions -----------------
+
+    def _configure_all_six(self) -> tuple[str, ...]:
+        for key in ("tipos", "tipsport", "synottip", "monacobet"):
+            configure(self.ledger, key, self.clock())
+        books = tuple(LIVE_CAPABILITIES)
+        self.assertEqual(len(books), 6)
+        return books
+
+    def test_live_blockers_missing_ambiguous_and_unsupported(self) -> None:
+        self.assertEqual(self.bridge.live_blockers(["Tipos"]), ["ledger_account_Tipos_missing"])
+        self.assertEqual(
+            self.bridge.live_blockers(["FortunaSK", "NikeSK", "Tipos", "TipsportSK", "Synottip", "MonacoBetSK"]),
+            ["ledger_account_Tipos_missing", "ledger_account_TipsportSK_missing",
+             "ledger_account_Synottip_missing", "ledger_account_MonacoBetSK_missing"],
+        )
+        self.assertEqual(self.bridge.live_blockers(["Tipos", "Tipos"]), ["ledger_account_Tipos_missing"])
+        with self.assertRaises(PilotLedgerError) as err:
+            self.bridge.live_blockers(["Stake"])
+        self.assertEqual(err.exception.code, "unsupported_bookmaker")
+
+        # Two open EUR accounts for one book: ambiguous resolution fails closed as missing.
+        second = self.ledger.apply("owner", request(
+            "account", dict(book="nike", alias="B", currency="EUR", scale=2)))["detail"]["account"]
+        self.assertEqual(self.bridge.live_blockers(["NikeSK"]), ["ledger_account_NikeSK_missing"])
+        # An explicit mapping resolves the ambiguity ...
+        self.assertEqual(
+            PilotLedgerBridge(self.ledger, account_ids={"NikeSK": self.nike_acc}).live_blockers(["NikeSK"]), [])
+        # ... and a mapped account that is neither active nor reconciled blocks with exact codes.
+        self.assertEqual(
+            PilotLedgerBridge(self.ledger, account_ids={"NikeSK": second}).live_blockers(["NikeSK"]),
+            ["ledger_account_NikeSK_not_active", "ledger_account_NikeSK_not_reconciled"],
+        )
+
+    def test_live_blockers_not_active_not_reconciled_stale_and_closed(self) -> None:
+        books = ("FortunaSK",)
+        self.assertEqual(self.bridge.live_blockers(books), [])
+
+        with self.ledger.locked(write=True) as db:
+            db.execute("UPDATE accounts SET status='paused' WHERE id=?", (self.fortuna_acc,))
+        self.assertEqual(self.bridge.live_blockers(books), ["ledger_account_FortunaSK_not_active"])
+        with self.ledger.locked(write=True) as db:
+            db.execute("UPDATE accounts SET status='active' WHERE id=?", (self.fortuna_acc,))
+
+        with self.ledger.locked(write=True) as db:
+            db.execute("UPDATE accounts SET reconciled_us=NULL WHERE id=?", (self.fortuna_acc,))
+        self.assertEqual(self.bridge.live_blockers(books), ["ledger_account_FortunaSK_not_reconciled"])
+        with self.ledger.locked(write=True) as db:
+            db.execute("UPDATE accounts SET reconciled_us=? WHERE id=?", (self.clock(), self.fortuna_acc))
+
+        # configure() policy sets max_balance_age_s=86400; one second past it is stale.
+        self.clock.advance_sec(86_401)
+        self.assertEqual(self.bridge.live_blockers(books), ["ledger_account_FortunaSK_stale"])
+        self.assertEqual(self.bridge.live_blockers(books, max_age_us=100_000 * 1_000_000), [])
+        self.assertEqual(self.bridge.live_blockers(books, max_age_us=1), ["ledger_account_FortunaSK_stale"])
+        # A future-dated reconciliation fails closed as stale.
+        with self.ledger.locked(write=True) as db:
+            db.execute("UPDATE accounts SET reconciled_us=? WHERE id=?",
+                       (self.clock() + 3_600 * 1_000_000, self.fortuna_acc))
+        self.assertEqual(self.bridge.live_blockers(books), ["ledger_account_FortunaSK_stale"])
+        for bad in (0, -1, 1.5, "60"):
+            with self.assertRaises(PilotLedgerError):
+                self.bridge.live_blockers(books, max_age_us=bad)
+
+        with self.ledger.locked(write=True) as db:
+            db.execute("UPDATE accounts SET status='closed' WHERE id=?", (self.fortuna_acc,))
+        self.assertEqual(self.bridge.live_blockers(books), ["ledger_account_FortunaSK_missing"])
+
+    def test_live_blockers_healthy_all_six(self) -> None:
+        books = self._configure_all_six()
+        self.assertEqual(self.bridge.live_blockers(books), [])
+        self.assertEqual(self.bridge.live_blockers(list(books) + ["FortunaSK", "nike"]), [])
+        self.clock.advance_sec(3_600)
+        self.assertEqual(self.bridge.live_blockers(books), [])
+
+    def test_open_positions_expose_real_ids_and_no_balances(self) -> None:
+        books = self._configure_all_six()
+        self.assertEqual(self.bridge.open_positions(books), [])
+        self.assertEqual(self.bridge.open_positions([]), [])
+
+        fill = self._leg1_fill()
+        r1 = self.bridge.record_leg1_placed(fill)
+        positions = self.bridge.open_positions(books)
+        self.assertEqual(len(positions), 1)
+        pos = positions[0]
+        self.assertEqual(pos["ticket_id"], r1.ticket_id)
+        self.assertEqual(pos["op_id"], r1.op_id)
+        self.assertEqual(pos["external_id"], "FT-2026-0001")
+        self.assertEqual(pos["book"], "FortunaSK")
+        self.assertEqual(pos["submission"], "accepted")
+        self.assertEqual(pos["result"], "open")
+        self.assertEqual(pos["accepted_minor"], 700)
+        self.assertEqual(pos["accepted_odds"], "2.2")
+        self.assertEqual(pos["accepted_us"], fill.accepted_us)
+        self.assertIsNone(pos["hold_kind"])
+        self.assertIsNone(pos["hold_cents"])
+        self.assertEqual(pos["open_cost_cents"], 700)
+        for sensitive in ("cash", "available", "balance", "alias"):
+            self.assertNotIn(sensitive, pos)
+        self.assertEqual(self.bridge.open_positions(["NikeSK"]), [])
+
+        # An uncertain submit is a real open position (unknown submission + hold).
+        self.bridge.record_submit_uncertain(PilotUncertainRecord(
+            audit_attempt_id="pos-unc-1", bookmaker="NikeSK", phase="LEG1", stake_cents=500,
+            effective_us=self.clock.advance_sec(1), reason="timeout",
+        ))
+        uncertain = self.bridge.open_positions(["NikeSK"])
+        self.assertEqual(len(uncertain), 1)
+        self.assertEqual(uncertain[0]["submission"], "unknown")
+        self.assertEqual(uncertain[0]["book"], "NikeSK")
+        self.assertIsNotNone(uncertain[0]["ticket_id"])
+        self.assertIsNotNone(uncertain[0]["hold_kind"])
+        self.assertGreater(uncertain[0]["hold_cents"], 0)
+
+        # Settlement closes the position; only real ledger state remains.
+        self.bridge.reconcile_ticket("LOSS", ticket_id=r1.ticket_id,
+                                     at_us=self.clock.advance_sec(1), evidence_ref="pos-loss-1")
+        remaining = self.bridge.open_positions(books)
+        self.assertEqual([p["ticket_id"] for p in remaining], [uncertain[0]["ticket_id"]])
+        with self.assertRaises(PilotLedgerError) as err:
+            self.bridge.open_positions(["Stake"])
+        self.assertEqual(err.exception.code, "unsupported_bookmaker")
+        _assert_conservation(self.ledger, self.acc_ids, "after_open_positions")
+
+    def test_exposure_and_settlement_support_all_six_books(self) -> None:
+        books = self._configure_all_six()
+        placed = {}
+        parent = None
+        for i, book in enumerate(books):
+            attempt = f"six-{i}"
+            if book == "Synottip":
+                # Synottip is LEG2-only: record it through a complete arb with a fresh leg1 parent.
+                first = replace(self._leg1_fill(attempt_id=attempt, ticket_id=f"SIX-P-{i}"), bookmaker="FortunaSK")
+                parent = self.bridge.record_leg1_placed(first)
+                second = replace(self._leg2_fill(attempt_id=attempt, ticket_id=f"SIX-L2-{i}"), bookmaker=book)
+                arb = PilotArbComplete(attempt, parent.op_id, parent.ticket_id, first.ticket_id,
+                                       700, first.odds, second, 40)
+                placed[book] = self.bridge.record_arb_complete(arb)
+            else:
+                fill = replace(self._leg1_fill(attempt_id=attempt, ticket_id=f"SIX-{i}"), bookmaker=book)
+                placed[book] = self.bridge.record_leg1_placed(fill)
+
+        exposure = self.bridge.exposure_cents()
+        self.assertEqual(set(exposure), set(books))
+        expected = {book: 700 for book in books}
+        expected["FortunaSK"] = 1400  # own leg1 + the Synottip arb's leg1 parent
+        expected["Synottip"] = 800    # leg2 fill stake
+        self.assertEqual(exposure, expected)
+
+        # reconcile_ticket settles every one of the six books.
+        for i, book in enumerate(books):
+            kwargs = dict(ticket_id=placed[book].ticket_id, at_us=self.clock.advance_sec(1),
+                          evidence_ref=f"six-settle-{i}")
+            if book == "Synottip":
+                self.bridge.reconcile_ticket("WIN", gross_cents=1584, credit_ref=f"six-credit-{i}", **kwargs)
+            else:
+                self.bridge.reconcile_ticket("LOSS", **kwargs)
+        self.bridge.reconcile_ticket("LOSS", ticket_id=parent.ticket_id,
+                                     at_us=self.clock.advance_sec(1), evidence_ref="six-settle-parent")
+        self.assertEqual(self.bridge.exposure_cents(), dict.fromkeys(books, 0))
+        self.assertEqual(self.bridge.open_positions(books), [])
+        _assert_conservation(self.ledger, self.acc_ids, "after_six_book_settlement")
 
 
 if __name__ == "__main__":

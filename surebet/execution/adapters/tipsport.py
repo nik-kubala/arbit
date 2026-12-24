@@ -684,7 +684,15 @@ class TipsportDryRunAdapter(BaseBrowserExecutionAdapter):
             and _collapse_ws(lines[-2]) in labels
         )
         info['own_row'] = price is not None
-        if not self._on_event() or not live_ok:
+        on_event = self._on_event()
+        if not on_event or not live_ok:
+            predicate = next(name for name, ok in (
+                ('event_url', on_event), ('selection_market_event_ids', price is not None),
+                ('not_suspended', not info['suspended']), ('row_length', len(lines) >= 3),
+                ('odds_check_failed', bool(lines) and lines[-1] == price),
+                ('event_label', len(lines) >= 3 and _collapse_ws(lines[-3]).casefold() == _collapse_ws(event).casefold()),
+                ('market_selection_label', False)) if not ok)
+            self.r45_diagnostics = {'failed_predicate': predicate}
             info.update(suspended=True, live_odds=None)
         else:
             info.update(selection_id=sel_id, match_text=event,
@@ -705,8 +713,11 @@ class TipsportDryRunAdapter(BaseBrowserExecutionAdapter):
             and choice == selection
         )
 
-    def submit_leg(self, *args, **kwargs):
-        raise LiveExecutionForbiddenError('TipsportSK preparation only')
+    def submit_leg(self, prepared_leg=None, *, dry_run=True, **kwargs):
+        if (dry_run is not False or getattr(self, '_submit_trace', None) is None
+                or self._last_owned_prepared is not prepared_leg):
+            raise LiveExecutionForbiddenError('Supervised broker required')
+        return super().submit_leg(prepared_leg, dry_run=False, **kwargs)
 
     def cancel_leg_online(self, *args, **kwargs):
         raise LiveExecutionForbiddenError('TipsportSK preparation only')

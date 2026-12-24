@@ -306,7 +306,7 @@ def _pilot_get_target(raw_target: str) -> tuple[str | None, bool]:
         if sep or raw_query:
             raise ValueError("unexpected_query")
         return raw_path, False
-    if segments in (["audits"], ["attempts"]):
+    if segments in (["audits"], ["attempts"], ["history"]):
         if not sep:
             return raw_path, False
         if not raw_query:
@@ -314,6 +314,8 @@ def _pilot_get_target(raw_target: str) -> tuple[str | None, bool]:
         pairs = parse_qsl(raw_query, strict_parsing=True, keep_blank_values=True, max_num_fields=8, errors="strict")
         q = dict(pairs)
         allowed = PILOT_AUDITS_QUERY_KEYS if segments == ["audits"] else PILOT_ATTEMPTS_QUERY_KEYS
+        if segments == ['history']:
+            allowed = {'offset','match','status','reason','bookmaker'}
         if len(q) != len(pairs) or q.keys() - allowed:
             raise ValueError("invalid_query")
         if any(not v or not v.strip() or not v.isprintable() or len(v) > 128 for _, v in pairs):
@@ -357,7 +359,7 @@ def _pilot_post_target(raw_target: str) -> str | None:
     segments = rel.split("/")
     if any(not seg or ".." in seg or seg == "." for seg in segments):
         raise ValueError("invalid_segment")
-    if segments in (["config"], ["emergency-stop"], ["sessions", "keepalive"]):
+    if segments in (["config"], ["live-policy"], ["emergency-stop"], ["sessions", "keepalive"]):
         return raw_path
     if len(segments) == 3 and segments[0] == "session" and segments[2] in PILOT_SESSION_ACTIONS:
         if not _PILOT_BOOKMAKER_RE.fullmatch(segments[1]):

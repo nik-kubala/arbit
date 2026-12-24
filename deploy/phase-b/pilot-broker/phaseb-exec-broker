@@ -2224,7 +2224,7 @@ class _WarmBrowserPoolManager:
                 if not enable_ok or client_broken:
                     self._close_slot_locked(slot, mark_error="cdp_network_enable_failed", reason="cdp_broken")
                 else:
-                    if bookmaker in NON_LIVE_BOOKMAKERS:
+                    if bookmaker in NON_LIVE_BOOKMAKERS and not getattr(slot.adapter, '_live_bound', False):
                         _ensure_repo_on_syspath()
                         from surebet.execution.adapters.driver import ActiveCdpPageDriver
                         if self._slot_launcher is None or isinstance(slot.driver, ActiveCdpPageDriver):
@@ -2344,6 +2344,9 @@ class _WarmBrowserPoolManager:
                 # Dirty slot must never be parked as ready for the next attempt.
                 self._close_slot_locked(slot, mark_error="betslip_clear_unverified")
                 return None
+            if slot.adapter is not None and getattr(slot.adapter, '_live_bound', False):
+                slot.adapter._live_bound = False
+                slot.adapter._pilot_guard = None
             parked = "about:blank"
             use_shell = _should_use_warm_spa_shell() and bookmaker in WARM_ALL_SHELL_URLS
             park_shell_fn = getattr(slot.driver, "park_shell", None) if use_shell else None
@@ -3455,7 +3458,7 @@ class ExecBrokerHandler:
             )
             warm_eligible = self._eligible_warm_bookmakers()
             warm_keep_non_live = (frozenset(warm_eligible) & NON_LIVE_BOOKMAKERS) if warm_park_allowed else frozenset()
-            if _is_dry_only_pair(self._pair):
+            if self._active_dry_run and _is_dry_only_pair(self._pair):
                 try:
                     for bk in self._pair:
                         if bk in NON_LIVE_BOOKMAKERS:
@@ -3556,7 +3559,7 @@ class ExecBrokerHandler:
             armed_by="exec-broker",
             reason="pilot_armed",
             allowed_bookmakers=(bookmaker,),
-            max_stake_eur=15,
+            max_stake_eur=45,
             env=dict(os.environ if self._env is None else self._env),
         )
 
@@ -3628,12 +3631,21 @@ class ExecBrokerHandler:
 
     def _publish_prepare(
         self, bookmaker: str, session: Any, prep: Any, browser_mode: str, ready_ms: float,
-        *, previous: Any = None,
+        *, previous: Any = None, adapter=None,
     ) -> dict[str, Any]:
         result = _serialize_prepare_result(
             prep, tab_count=self._slot_tab_count(bookmaker),
             browser_mode=browser_mode, browser_ready_ms=ready_ms,
         )
+        if not self._active_dry_run and result['ready']:
+            observed = getattr(prep, 'observed_at', getattr(prep, 'prepared_at', None))
+            if type(observed) not in (int, float) or not 0 < observed <= time.time():
+                result.update(status='UNCERTAIN', ready=False, selection_open=False, reason='missing_observation')
+        if not self._active_dry_run and bookmaker == self._pair[0] and result['ready']:
+            if adapter is None or result['storno_available'] is False:
+                result['storno_available'] = False
+            else:
+                result['storno_available'] = adapter.supervised_storno_evidence(prep)
         status = result["status"]
         odds = _dec_or_none(result["observed_odds"])
         cap = result["max_stake_cents"]
@@ -3662,13 +3674,12 @@ class ExecBrokerHandler:
                 self._owned_cleanup_cache[bookmaker] = prep
         return {"ok": True, "result": result}
 
-    @staticmethod
-    def _validate_prepare(p: Any) -> dict[str, Any] | None:
+    def _validate_prepare(self, p: Any) -> dict[str, Any] | None:
         if not isinstance(p, Mapping):
             return _json_err(400, "invalid_request", "Chýba request objekt.")
         stake_eur = p.get("stake_eur")
-        if isinstance(stake_eur, bool) or not isinstance(stake_eur, int) or not (1 <= stake_eur <= 15):
-            return _json_err(400, "invalid_stake", "stake_eur musí byť celé číslo 1..15.")
+        if isinstance(stake_eur, bool) or not isinstance(stake_eur, int) or not (1 <= stake_eur <= (15 if self._active_dry_run else 45)):
+            return _json_err(400, "invalid_stake", "stake_eur je mimo limitu.")
         if _dec_or_none(p.get("min_acceptable_odds")) is None:
             return _json_err(400, "invalid_odds", "Chýba platný min_acceptable_odds.")
         return None
@@ -3775,6 +3786,9 @@ class ExecBrokerHandler:
                     int(getattr(client, "_broken_elapsed_ms", 0) or 0),
                 )
 
+            if not self._active_dry_run and bookmaker in NON_LIVE_BOOKMAKERS:
+                adapter._live_bound = True
+            adapter.r45_diagnostics = {}
             prep = _prepare(adapter)
             lost = _broken_result(adapter, drv)
             if lost is not None:
@@ -3790,7 +3804,10 @@ class ExecBrokerHandler:
                 st_val = str(getattr(getattr(prep, "status", None), "value", getattr(prep, "status", "")) or "")
                 if st_val.lower() not in ("betslip_not_empty", "session_unhealthy", "logged_out"):
                     self._clear_leg_after_dry_run(bookmaker, adapter, prep)
-            return self._publish_prepare(bookmaker, session, prep, browser_mode, browser_ready_ms)
+            reply = self._publish_prepare(bookmaker, session, prep, browser_mode, browser_ready_ms, adapter=adapter)
+            if reply.get('ok'):
+                reply['result']['metadata']['diagnostic'] = getattr(adapter, 'r45_diagnostics', {})
+            return reply
         except (CdpCommandTimeoutError, CdpConnectionLostError) as exc:
             return _lost(exc.cdp_method, exc.elapsed_ms)
         except RuntimeError as exc:
@@ -3976,10 +3993,12 @@ class ExecBrokerHandler:
             if attempt_id is None:
                 return _json_err(400, "invalid_request", "Neplatné attempt_id.")
             pair = req.get("pair", list(DEFAULT_PILOT_PAIR))
-            if not isinstance(pair, list) or tuple(pair) not in PILOT_DRY_PAIRS:
+            from surebet.execution.live_policy import valid_pair
+            if type(req.get('dry_run', True)) is not bool or not isinstance(pair, list) or not all(isinstance(b,str) for b in pair) or not valid_pair(
+                    tuple(pair), 'DRY_RUN' if req.get('dry_run',True) else 'LIVE'):
                 return _json_err(400, "invalid_pair", "Nepovolená dvojica.")
-            if _is_dry_only_pair(pair) and (req.get("dry_run") is not True or _is_broker_live_allowed(self._env)
-                                            or not self._is_warm_pool()):
+            if _is_dry_only_pair(pair) and (not self._is_warm_pool() or
+                    (req.get('dry_run',True) and (req.get('dry_run') is not True or _is_broker_live_allowed(self._env)))):
                 return _json_err(422, "dry_only", "Dvojica vyžaduje výhradne skúšobný režim.")
             dry_run = bool(req.get("dry_run", True))
             if not dry_run and not _is_broker_live_allowed(self._env):
@@ -4031,6 +4050,7 @@ class ExecBrokerHandler:
                     self._active_audit_session = sess
                     self._active_dry_run = dry_run
                     self._pair = tuple(pair)
+                    self._first_accepted = False
                     self._pair_prepared = False
                     self._prepared_cache.clear()
                     self._owned_cleanup_cache.clear()
@@ -4171,7 +4191,7 @@ class ExecBrokerHandler:
                 for b in books
             ):
                 return _json_err(400, "invalid_bookmaker", "Kancelária nepatrí do dvojice.")
-            if _is_dry_only_pair(self._pair):
+            if self._active_dry_run and _is_dry_only_pair(self._pair):
                 if (not self._active_dry_run or attempt_id != self._active_attempt_id
                         or op not in ("prepare_parallel", "clear_betslips_and_park")
                         or len(books) != 2 or set(books) != set(self._pair)):
@@ -4494,8 +4514,8 @@ class ExecBrokerHandler:
             if prep is None or not self._bookmaker_slot_ready_for_submit(bookmaker):
                 return _json_err(409, "not_prepared", f"Noha {bookmaker} nie je pripravená v aktívnom prehliadači.")
             new_stake = p.get("new_stake_eur")
-            if new_stake is not None and (isinstance(new_stake, bool) or not isinstance(new_stake, int) or not (1 <= new_stake <= 15)):
-                return _json_err(400, "invalid_stake", "new_stake_eur musí byť celé číslo 1..15.")
+            if new_stake is not None and (isinstance(new_stake, bool) or not isinstance(new_stake, int) or not (1 <= new_stake <= (15 if self._active_dry_run else 45))):
+                return _json_err(400, "invalid_stake", "new_stake_eur je mimo limitu.")
             min_odds = _dec_or_none(p.get("min_acceptable_odds")) if p.get("min_acceptable_odds") is not None else None
             try:
                 adapter, _drv, browser_mode, ready_ms = self._acquire_bookmaker(bookmaker)
@@ -4512,7 +4532,7 @@ class ExecBrokerHandler:
                     audit=session,
                     leg=p.get("leg"),
                 )
-                return self._publish_prepare(bookmaker, session, fresh, browser_mode, ready_ms, previous=prep)
+                return self._publish_prepare(bookmaker, session, fresh, browser_mode, ready_ms, previous=prep, adapter=adapter)
             except Exception as exc:
                 return _json_err(503, "recheck_failed", f"{type(exc).__name__}: {exc}")
 
@@ -4527,6 +4547,12 @@ class ExecBrokerHandler:
                 )
             p = req.get("request") if isinstance(req.get("request"), Mapping) else {}
             with self._state_lock:
+                if not eff_dry:
+                    expected = 'LEG2' if self._first_accepted else 'LEG1'
+                    if (req.get('dry_run') is not False or req.get('attempt_id') != self._active_attempt_id
+                            or p.get('leg') != expected or bookmaker != self._pair[int(self._first_accepted)]
+                            or not callable(req.get('_proof')) or not p.get('armed_token')):
+                        return _json_err(409, 'submit_order', 'Chýba dôkaz alebo nesprávne poradie nôh.')
                 prep = self._submit_ready.get(bookmaker)
                 if prep is not self._prepared_cache.get(bookmaker):
                     prep = None
@@ -4544,19 +4570,49 @@ class ExecBrokerHandler:
                     arm_token=p.get("armed_token"),
                 )
                 adapter, drv, _bmode, _rms = self._acquire_bookmaker(bookmaker, pilot_guard=guard)
-                sub = adapter.submit_leg(
-                    prep,
-                    dry_run=eff_dry,
-                    pilot_guard=guard,
-                    audit=self._active_audit_session,
-                    leg=p.get("leg"),
-                )
+                trace = None
+                if not eff_dry:
+                    from surebet.execution.adapters.submit_trace import SubmitTrace
+                    if (getattr(adapter,'_last_owned_prepared', None) is not prep
+                            or (p['leg'] == 'LEG1' and not adapter.supervised_storno_evidence(prep))
+                            or p.get('stake_eur') != prep.stake_eur
+                            or _dec_or_none(p.get('expected_odds')) != prep.observed_odds):
+                        return _json_err(409, 'submit_mismatch', 'Nezodpovedá príprave.')
+                    deadline = p.get('press_deadline')
+                    if type(deadline) not in (int,float) or not math.isfinite(deadline) or deadline <= time.time():
+                        return _json_err(409, 'expired_press_proof', 'Platnosť potvrdenia vypršala.')
+                    trace = adapter._submit_trace = SubmitTrace(req['_proof'], deadline)
+                try:
+                    sub = adapter.submit_leg(prep, dry_run=eff_dry, pilot_guard=guard,
+                                             audit=self._active_audit_session, leg=p.get('leg'))
+                    result = _serialize_submit_result(sub)
+                except Exception:
+                    if not trace:
+                        raise
+                    result = {'status':'UNCERTAIN', 'reason':'submit_exception'}
+                finally:
+                    if trace:
+                        adapter._submit_trace = None
+                        timeline = trace.finish()
                 if eff_dry:
                     self._clear_leg_after_dry_run(bookmaker, adapter, prep)
-                return {"ok": True, "result": _serialize_submit_result(sub)}
+                else:
+                    result['metadata'] = {'timeline': timeline}
+                    if trace.press is None and result['status'] == 'ABORTED':
+                        result.update(status='REJECTED', reason='pre_press_refused')
+                    else:
+                        result['reason'] = 'submit_' + result['status'].lower()
+                    if (p['leg'] == 'LEG1' and result['status'] in ('ACCEPTED','CAPPED') and result.get('ticket_id')
+                            and result.get('accepted_cents') and result.get('accepted_odds') and trace.press is not None):
+                        self._first_accepted = True
+                    session.record_step(bookmaker=bookmaker, leg=p['leg'], state='SUBMIT', action='submit_trace',
+                                        outcome=result['status'], meta=result['metadata'], ts=time.time())
+                return {'ok':True, 'result':result}
             except Exception as exc:
-                return _json_err(503, "submit_failed", f"{type(exc).__name__}: {exc}")
+                return _json_err(503, 'submit_failed', type(exc).__name__)
 
+        if op == 'cancel_leg_online' and _is_dry_only_pair(self._pair):
+            return _json_err(409,'manual_only','Storno je iba manuálne.')
         if op == "cancel_leg_online":
             req_dry = bool(req.get("dry_run", True))
             eff_dry = req_dry or self._active_dry_run
@@ -4695,6 +4751,12 @@ def _handle_client_conn(
         if stopping():
             return
         try:
+            if req.get('op') == 'submit_leg':
+                def proof():
+                    _sendall_bounded(conn, b'PROOF\n')
+                    reply, err = _recv_json_line(conn, max_bytes=2, deadline_sec=0.5)
+                    return not err and reply == b'1\n'
+                req['_proof'] = proof
             reply = handler.handle(req)
         except Exception as exc:
             reply = _json_err(503, "broker_error", f"Interná chyba brokera: {type(exc).__name__}")

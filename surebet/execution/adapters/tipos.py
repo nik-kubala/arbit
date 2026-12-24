@@ -1249,8 +1249,11 @@ class TiposDryRunAdapter(_TiposPreparation):
             result = replace(result, audit_step_seq=seq)
         return result
 
-    def submit_leg(self, *args, **kwargs):
-        raise LiveExecutionForbiddenError('Tipos preparation only')
+    def submit_leg(self, prepared_leg=None, *, dry_run=True, **kwargs):
+        if (dry_run is not False or getattr(self, '_submit_trace', None) is None
+                or self._last_owned_prepared is not prepared_leg):
+            raise LiveExecutionForbiddenError('Supervised broker required')
+        return super().submit_leg(prepared_leg, dry_run=False, **kwargs)
 
     def cancel_leg_online(self, *args, **kwargs):
         raise LiveExecutionForbiddenError('Tipos preparation only')

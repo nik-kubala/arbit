@@ -1008,7 +1008,8 @@ def _normalize_status_response(
     sessions = {bk: _normalize_session_snapshot(bk, raw_sessions.get(bk)) for bk in SESSION_BOOKMAKERS}
     max_age = float(session_max_age_sec)
     stale_books: list[str] = []
-    for bk in ALLOWED_BOOKMAKERS:
+    enabled = raw.get('enabled_books', ALLOWED_BOOKMAKERS)
+    for bk in enabled:
         sess = sessions[bk]
         lca = sess.get("last_checked_at")
         if isinstance(lca, (int, float)) and math.isfinite(lca):
@@ -1055,13 +1056,12 @@ def _normalize_status_response(
         blockers.append("halted")
     if vnc_active_bk is not None:
         blockers.append("vnc_login_active")
-    for bk in ALLOWED_BOOKMAKERS:
+    for bk in enabled:
         if not sessions[bk]["logged_in"]:
             blockers.append(f"session_{bk}_not_logged_in")
         elif bk in stale_books:
             blockers.append(f"session_{bk}_stale")
-    if today_count >= HARD_DAILY_LIMIT:
-        blockers.append("daily_limit_reached")
+
 
     if isinstance(raw.get("enable_live_blockers"), list):
         for item in raw["enable_live_blockers"]:
@@ -2449,12 +2449,23 @@ def register_pilot_routes(
         return None
 
     def _format_status(raw: Mapping[str, Any]) -> dict[str, Any]:
+        store = getattr(pilot_service, 'store', None)
+        policy = None
+        if hasattr(store, 'live_policy'):
+            policy = store.live_policy()
+            raw = dict(raw, enabled_books=[b for b,v in policy['books'].items() if v['enabled']])
+            if hasattr(pilot_service, 'ledger_blockers'):
+                raw['enable_live_blockers'] = list(raw.get('enable_live_blockers', [])) + pilot_service.ledger_blockers()
         status = _normalize_status_response(
             raw,
             audit_count=_audit_count(),
             session_max_age_sec=session_max_age_sec,
             now_ts=float(clock()),
         )
+        if policy:
+            status['live_policy'] = policy
+            status['enabled_books'] = raw['enabled_books']
+            status.pop('daily_limit', None)
         raw_sessions = raw.get("sessions") if isinstance(raw.get("sessions"), Mapping) else {}
         with vnc_cache_lock:
             for bk in SESSION_BOOKMAKERS:
@@ -2567,6 +2578,12 @@ def register_pilot_routes(
                     return _json_reply(400, {"error": "invalid_request", "detail": "Tento endpoint neprijíma parametre."})
                 status = _read_status()
                 return _json_reply(200, status)
+
+            if path == f'{PREFIX}/history':
+                params = _parse_strict_query(raw_query, frozenset(('bookmaker','match','reason','status','offset')))
+                if not re.fullmatch(r'[0-9]{1,9}', params.get('offset','0')) or any(len(v)>128 for v in params.values()):
+                    raise PilotApiError(400, 'invalid_query')
+                return _json_reply(200, pilot_service.store.history(**params))
 
             # GET /api/pilot/attempts: classified history with summary metrics
             if path == f"{PREFIX}/attempts":
@@ -2783,6 +2800,14 @@ def register_pilot_routes(
                 return _json_reply(400, {"error": "invalid_request"})
 
             # Route match BEFORE parsing body only for unknown paths? Parse strict JSON first for valid endpoints.
+            if path == f'{PREFIX}/live-policy':
+                with session_lock:
+                    auth_cb()
+                    try:
+                        pilot_service.store.set_live_policy(_parse_json_object(raw_bytes))
+                    except (ValueError, RecursionError):
+                        raise PilotApiError(400, 'invalid_live_policy') from None
+                    return _json_reply(200, _read_status())
             if path == f"{PREFIX}/config":
                 try:
                     payload = _parse_json_object(bytes(raw_bytes or b""))

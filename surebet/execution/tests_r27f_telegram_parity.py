@@ -720,9 +720,9 @@ class TestTelegramParityDryRunAndLiveIsolation(unittest.TestCase):
                     opp_id="live-ah-neg",
                     market="ah_+5.5",
                     price1="1.33",
-                    price2="4.33",
+                    price2="4.00",
                 ),
-                "no_profitable_whole_euro_allocation",
+                "post_rounding_roi_below_floor",
             ),
             (
                 _make_pilot_opp(
@@ -739,12 +739,15 @@ class TestTelegramParityDryRunAndLiveIsolation(unittest.TestCase):
         ]
         for opp, expected_block in live_cases:
             with self.subTest(opp=opp.opportunity_id), _tmp_root() as td:
-                gate = PilotGate.evaluate(opp, allow_unverified_pilot=False, max_stake_eur=15, now_ts=T0, dry_run=False)
+                gate = PilotGate.evaluate(opp, allow_unverified_pilot=False, max_stake_eur=25, now_ts=T0, dry_run=False, live_bp=100)
                 self.assertFalse(gate.allowed)
                 self.assertIn(expected_block, gate.blocks)
                 self.assertEqual(gate.live_would_skip_reasons, ())
 
                 store, engine, f_ad, n_ad = _build_engine(Path(td), live_mode=True, allow_unverified_pilot=False)
+                from .tests_pilot_engine import _test_ledger
+                ledger, engine.ledger_bridge = _test_ledger(Path(td),lambda:T0)
+                self.addCleanup(ledger.close)
                 res = engine.execute_opportunity(opp, now_ts=T0)
                 self.assertFalse(res.allowed)
                 self.assertIn(expected_block, res.blocks)
@@ -807,13 +810,16 @@ class TestTelegramParityDryRunAndLiveIsolation(unittest.TestCase):
 
 class _StubEngine:
     def __init__(self, mode: str = "dry_run") -> None:
+        from .live_policy import default_policy
+        from types import SimpleNamespace
+        self.store = SimpleNamespace(live_policy=default_policy)
         self.mode = mode
         self.executed: list[tuple[str, float]] = []
         self.skips: list[dict[str, Any]] = []
 
     def get_status(self, *, now_ts: float | None = None) -> dict[str, Any]:
         del now_ts
-        return {"mode": self.mode, "active_hours": {"enabled": False, "in_window": True}}
+        return {"mode": self.mode, "enabled_books":["FortunaSK","NikeSK"], "active_hours": {"enabled": False, "in_window": True}}
 
     def execute_opportunity(self, opp: PilotOpportunity, *, now_ts: float | None = None,
                             record_active_hours_skip: bool = True, expected_mode=None,
@@ -884,7 +890,7 @@ class TestDispatcherCooldownAndSkipRetention(unittest.TestCase):
         self.assertIsNotNone(res3)
         self.assertEqual(eng.executed[-1][0], "arb:101:ah_+5.5")
 
-    def test_live_keeps_30s_cooldown_and_no_opp_dedup(self) -> None:
+    def test_live_distinct_opportunities_no_dispatch_cooldown(self) -> None:
         eng = _StubEngine(mode="live")
         disp = PilotArbDispatcher(eng, skip_dedup_sec=0.0)
         def dispatch(t):
@@ -893,15 +899,13 @@ class TestDispatcherCooldownAndSkipRetention(unittest.TestCase):
                                  settlement="verified", settlement_status="compatible",
                                  settlement_tiers={"completed": "verified", "postponement": "verified"},
                                  reval_status="confirmed")
+            row["key"] = f"opp-{t}"
             row["publication_verified"] = True
             row["revalidation"]["pilot"] = True
             return disp.process_batch([row], now_ts=t, is_current=lambda key: key == row["key"])
 
         self.assertIsNotNone(dispatch(T0))
-        self.assertIsNone(dispatch(T0 + 10.0))
-        self.assertEqual(eng.skips[-1]["reason_code"], "cooldown_active")
-        # 31s later: fresh proof for same opp allowed immediately (no DRY-RUN dedup in LIVE).
-        self.assertIsNotNone(dispatch(T0 + 31.0))
+        self.assertIsNotNone(dispatch(T0 + 0.1))
         self.assertEqual(len(eng.executed), 2)
 
     def test_pilot_skips_retains_50_rows_while_default_read_is_10(self) -> None:

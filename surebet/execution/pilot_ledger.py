@@ -76,6 +76,8 @@ _CANON_TO_BT_BOOK: dict[str, str] = {
     "MonacoBetSK": "monacobet",
 }
 _BT_BOOK_TO_CANON = {v: k for k, v in _CANON_TO_BT_BOOK.items()}
+# Fallback reconciliation max age when the account policy sets no max_balance_age_s (24 h).
+_DEFAULT_LIVE_ACCOUNT_MAX_AGE_US = 86_400 * 1_000_000
 _ODDS_RE = re.compile(r"^[1-9][0-9]*(?:\.[0-9]*[1-9])?$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _STRONG_EVIDENCE_TYPES = frozenset({"operator_receipt", "account_history", "account_statement", "support", "legacy"})
@@ -943,6 +945,11 @@ class PilotLedgerBridge:
             )
         return str(pool[0]["id"])
 
+    def submission_snapshot(self):
+        # Shared Ledger RLock + BEGIN IMMEDIATE exclude concurrent manual entries
+        # from final admission through the bounded broker response.
+        return self._ledger.locked(write=True)
+
     def exposure_cents(self, *, require_active=()) -> dict[str, int]:
         """Open cost + holds, including unknown submissions and all accounts, even paused ones."""
         ids = [self.resolve_account_id(b) for b in require_active]
@@ -968,6 +975,118 @@ class PilotLedgerBridge:
                 if key in _BT_BOOK_TO_CANON:
                     amounts[_BT_BOOK_TO_CANON[key]] = amount
         return amounts
+
+    def live_blockers(self, books, *, now_us: int | None = None, max_age_us: int | None = None) -> list[str]:
+        """Fail-closed LIVE gate codes for the requested books' EUR ledger accounts.
+
+        Safe codes only (no balances, no account IDs, no PII), one per blocking condition:
+        `ledger_account_<Book>_missing` (no uniquely resolvable open EUR/scale=2 account;
+        ambiguous or mismatched explicit accounts count as missing),
+        `ledger_account_<Book>_not_active` (status is not 'active'),
+        `ledger_account_<Book>_not_reconciled` (reconciled_us is NULL) and
+        `ledger_account_<Book>_stale` (reconciliation older than the max age or future-dated).
+        Max age: explicit `max_age_us`, else the account policy's `max_balance_age_s`,
+        else a 24 h default. Unsupported books raise like `resolve_account_id`.
+        """
+        now = self._now_us() if now_us is None else _require_us(now_us, "now_us")
+        if max_age_us is not None and (type(max_age_us) is not int or max_age_us <= 0):
+            raise PilotLedgerError("invalid_max_age_us", "max_age_us must be a positive integer of microseconds")
+        requested: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        for raw in books:
+            canon, bt_book = _normalize_bt_book(raw)
+            if canon not in seen:
+                seen.add(canon)
+                requested.append((canon, bt_book))
+        blockers: list[str] = []
+        with self._ledger.locked() as db:
+            for canon, bt_book in requested:
+                prefix = f"ledger_account_{canon}_"
+                if bt_book in self._explicit_accounts:
+                    row = db.execute(
+                        "SELECT id, status, reconciled_us FROM accounts "
+                        "WHERE id=? AND book=? AND currency='EUR' AND scale=2",
+                        (self._explicit_accounts[bt_book], bt_book),
+                    ).fetchone()
+                else:
+                    rows = db.execute(
+                        "SELECT id, status, reconciled_us FROM accounts "
+                        "WHERE book=? AND currency='EUR' AND scale=2 AND status!='closed'",
+                        (bt_book,),
+                    ).fetchall()
+                    row = rows[0] if len(rows) == 1 else None
+                if row is None or row["status"] == "closed":
+                    blockers.append(prefix + "missing")
+                    continue
+                if row["status"] != "active":
+                    blockers.append(prefix + "not_active")
+                rec_us = row["reconciled_us"]
+                if rec_us is None:
+                    blockers.append(prefix + "not_reconciled")
+                    continue
+                limit_us = max_age_us if max_age_us is not None else self._policy_max_age_us(db, row["id"])
+                age_us = now - int(rec_us)
+                if age_us < 0 or age_us > limit_us:
+                    blockers.append(prefix + "stale")
+        return blockers
+
+    def _policy_max_age_us(self, db, account_id: str) -> int:
+        """Account policy `max_balance_age_s` in microseconds, else the module default."""
+        row = db.execute(
+            "SELECT rules FROM policies WHERE account=? ORDER BY rev DESC LIMIT 1", (account_id,)
+        ).fetchone()
+        if row is not None:
+            raw = json.loads(row["rules"]).get("max_balance_age_s")
+            if type(raw) is int and raw > 0:
+                return raw * 1_000_000
+        return _DEFAULT_LIVE_ACCOUNT_MAX_AGE_US
+
+    def open_positions(self, books) -> list[dict[str, Any]]:
+        """Real open or uncertain positions from BetTracker v2 for the requested books.
+
+        Ledger facts only: ticket/op IDs, external IDs, submission/result state and exact
+        stored amounts. Never account balances, never invented values.
+        """
+        canon_of: dict[str, str] = {}
+        for raw in books:
+            canon, bt_book = _normalize_bt_book(raw)
+            canon_of.setdefault(bt_book, canon)
+        if not canon_of:
+            return []
+        marks = ",".join("?" * len(canon_of))
+        with self._ledger.locked() as db:
+            rows = db.execute(
+                "SELECT t.id, t.op, t.external_id, a.book, t.submission, t.result, "
+                "(SELECT json_extract(e.data,'$.audit_attempt_id') FROM events e WHERE e.ticket=t.id "
+                "AND e.kind IN ('pilot_meta','pilot_arb_complete','pilot_submit_uncertain','pilot_leg2_unhedged') LIMIT 1) attempt_id, "
+                "t.accepted_minor, t.accepted_odds, t.accepted_us, h.kind AS hold_kind, "
+                "h.amount AS hold_amount, "
+                "COALESCE((SELECT SUM(e.open_cost) FROM entries e WHERE e.ticket=t.id), 0) AS open_cost "
+                "FROM tickets t JOIN accounts a ON a.id=t.account LEFT JOIN holds h ON h.ticket=t.id "
+                f"WHERE a.book IN ({marks}) AND a.currency='EUR' AND a.scale=2 "
+                "AND (t.result='open' OR t.submission IN "
+                "('intent_recorded','attempted','unknown','legacy_unverified') OR h.ticket IS NOT NULL) "
+                "ORDER BY t.id",
+                tuple(canon_of),
+            ).fetchall()
+        return [
+            {
+                "ticket_id": row["id"],
+                "attempt_id": row["attempt_id"],
+                "op_id": row["op"],
+                "external_id": row["external_id"],
+                "book": canon_of[row["book"]],
+                "submission": row["submission"],
+                "result": row["result"],
+                "accepted_minor": row["accepted_minor"],
+                "accepted_odds": row["accepted_odds"],
+                "accepted_us": row["accepted_us"],
+                "hold_kind": row["hold_kind"],
+                "hold_cents": row["hold_amount"],
+                "open_cost_cents": row["open_cost"],
+            }
+            for row in rows
+        ]
 
     def recover_submit(self, claim):
         """Close the crash gap between the dispatch claim and the independently committed BT fact."""

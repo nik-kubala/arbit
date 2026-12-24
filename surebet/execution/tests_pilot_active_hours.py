@@ -297,7 +297,7 @@ class TestActiveHoursEnforcementAndInFlightSafety(unittest.TestCase):
 
     def test_boundaries_before_0800_cross_midnight_and_after_cutoff(self) -> None:
         with ExitStack() as stack:
-            t_init = _ts_sk(2026, 12, 16, 12, 0, 0)
+            t_init = _ts_sk(2026, 12, 16, 7, 59, 59)
             now_ref = [t_init]
             engine, store, fa, na = self._build_engine(stack, now_ref=now_ref, arm_live=True)
             # Persist exact cutoff 00:42 (offset 72) for service day 2026-12-16
@@ -328,7 +328,7 @@ class TestActiveHoursEnforcementAndInFlightSafety(unittest.TestCase):
             now_ref[0] = t_8
             self._refresh_sessions(store, t_8)
             res_8 = engine.execute_opportunity(_make_opp(now_ts=t_8), now_ts=t_8)
-            self.assertTrue(res_8.allowed)
+            self.assertTrue(res_8.allowed, res_8.reason)
             self.assertEqual(res_8.status, PilotAttemptStatus.HEDGED)
             self.assertEqual(store.get_today_live_count(now_ts=t_8), 1)
 
@@ -336,8 +336,8 @@ class TestActiveHoursEnforcementAndInFlightSafety(unittest.TestCase):
             t_late = _ts_sk(2026, 12, 16, 23, 25, 0)
             now_ref[0] = t_late
             self._refresh_sessions(store, t_late)
-            res_late = engine.execute_opportunity(_make_opp(opp_id="late", now_ts=t_late), now_ts=t_late)
-            self.assertTrue(res_late.allowed)
+            res_late = engine.execute_opportunity(_make_opp(opp_id="late", fixture_suffix="late", now_ts=t_late), now_ts=t_late)
+            self.assertTrue(res_late.allowed, res_late.reason)
             self.assertEqual(res_late.status, PilotAttemptStatus.HEDGED)
             self.assertEqual(store.get_today_live_count(now_ts=t_late), 2)
 
@@ -345,7 +345,7 @@ class TestActiveHoursEnforcementAndInFlightSafety(unittest.TestCase):
             t_0020 = _ts_sk(2026, 12, 17, 0, 20, 0)
             now_ref[0] = t_0020
             self._refresh_sessions(store, t_0020)
-            res_0020 = engine.execute_opportunity(_make_opp(opp_id="midnight", now_ts=t_0020), now_ts=t_0020)
+            res_0020 = engine.execute_opportunity(_make_opp(opp_id="midnight", fixture_suffix="midnight", now_ts=t_0020), now_ts=t_0020)
             self.assertTrue(res_0020.allowed)
             self.assertEqual(res_0020.status, PilotAttemptStatus.HEDGED)
             self.assertEqual(store.get_today_live_count(now_ts=t_0020), 1)
@@ -368,20 +368,22 @@ class TestActiveHoursEnforcementAndInFlightSafety(unittest.TestCase):
             now_ref[0] = t_0315
             self._refresh_sessions(store, t_0315)
             store.update_config({"active_hours_enabled": False}, now_ts=t_0315)
-            res_247 = engine.execute_opportunity(_make_opp(opp_id="always", now_ts=t_0315), now_ts=t_0315)
+            res_247 = engine.execute_opportunity(_make_opp(opp_id="always", fixture_suffix="always", now_ts=t_0315), now_ts=t_0315)
             self.assertTrue(res_247.allowed)
             self.assertEqual(res_247.status, PilotAttemptStatus.HEDGED)
             self.assertEqual(store.get_today_live_count(now_ts=t_0315), 2)
 
-            # 7) Daily 3/day cap still enforced!
+            # 7) Per-book daily counter resets at midnight.
             t_0320 = _ts_sk(2026, 12, 17, 3, 20, 0)
             now_ref[0] = t_0320
-            res_3 = engine.execute_opportunity(_make_opp(opp_id="third", now_ts=t_0320), now_ts=t_0320)
+            res_3 = engine.execute_opportunity(_make_opp(opp_id="third", fixture_suffix="third", now_ts=t_0320), now_ts=t_0320)
             self.assertTrue(res_3.allowed)
             self.assertEqual(store.get_today_live_count(now_ts=t_0320), 3)
-            res_4 = engine.execute_opportunity(_make_opp(now_ts=t_0320 + 5), now_ts=t_0320 + 5)
-            self.assertFalse(res_4.allowed)
-            self.assertIn("daily_limit_reached", res_4.blocks)
+            for i in range(4, 7):
+                opp = _make_opp(opp_id=str(i), fixture_suffix=str(i), home=f"Home {i}", leg1_home=f"Home {i}", leg2_home=f"Home {i}", now_ts=t_0320)
+                result = engine.execute_opportunity(opp, now_ts=t_0320)
+                self.assertEqual(result.allowed, i <= 5, result.reason)
+            self.assertIn("daily_limit_reached:FortunaSK", result.blocks)
 
     def test_in_flight_leg1_finishes_leg2_cleanly_past_cutoff(self) -> None:
         """Leg 1 starts at 00:41:58 (< 00:42 cutoff); clock advances to 00:42:15 during Leg 2 prepare -> HEDGED!"""

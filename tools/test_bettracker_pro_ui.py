@@ -30,6 +30,7 @@ ROOT = Path(__file__).resolve().parents[1]
 JS = (ROOT / "surebet/inspector/static/bettracker.js").read_text()
 CSS = (ROOT / "surebet/inspector/static/bettracker.css").read_text()
 HTML = (ROOT / "surebet/inspector/static/bettracker.html").read_text()
+EUR_JS = (ROOT / "surebet/inspector/redesign/static/bettracker_eur_ledger.js").read_text()
 
 PRODUCTION_CSP = (
     "default-src 'none'; script-src 'self'; style-src 'self'; "
@@ -590,6 +591,8 @@ class BetTrackerProUiTest(unittest.TestCase):
                 return r.abort()
             if parsed.path == "/operator/bettracker/bettracker.js":
                 return r.fulfill(status=200, content_type="text/javascript; charset=utf-8", body=JS)
+            if parsed.path == "/operator/redesign/static/bettracker_eur_ledger.js":
+                return r.fulfill(status=200, content_type="text/javascript; charset=utf-8", body=EUR_JS)
             if parsed.path == "/operator/bettracker/bettracker.css":
                 return r.fulfill(status=200, content_type="text/css; charset=utf-8", body=CSS)
             if parsed.path == "/operator/bettracker/":

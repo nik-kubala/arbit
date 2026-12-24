@@ -746,7 +746,7 @@ describe("BetTracker + Pilot full lifecycle, VNC 2-step flow, E-STOP, forensic b
 
     const pilotSection = root.find((e) => e.attrs.id === "p-bt-pilot-section");
     assert.ok(pilotSection, "Pilot section must render when unlocked and pilot_available is true");
-    assert.match(pilotSection.textContent, /Automat \(Fortuna × Niké\)/);
+    assert.match(pilotSection.textContent, /Automat · SK/);
     assert.match(pilotSection.textContent, /VYPNUTÝ/);
     assert.match(pilotSection.textContent, /Dnes: 1 \/ 3 arbitráží/);
     assert.match(pilotSection.textContent, /Max vklad: 15 €/);
@@ -2677,7 +2677,7 @@ describe("R25: Seven Slovak operator session cards (pair-only execution)", () =>
     assert.equal(card("Tipos").find((e) => e.attrs["data-session-balance"] === "true").textContent, "1 234,00 €");
     assert.equal(card("Synottip").attrs["data-session-status"], "inconclusive");
     assert.match(card("Synottip").textContent, /Neoverené/);
-    assert.equal(root.find((e) => e.attrs["data-warm-scope"])?.attrs["data-warm-scope"], "pair-only");
+    assert.equal(root.find((e) => e.attrs["data-warm-scope"])?.attrs["data-warm-scope"], "sk");
     assert.equal(root.find((e) => e.attrs.id === "p-pl-live-switch").getAttribute("disabled"), null);
 
     // Start VNC on an extra book -> all other session actions conflict-blocked
@@ -2804,10 +2804,10 @@ describe("R31c: Uncapped DRY-RUN metric & multi-book warm pool display", () => {
     });
     assert.equal(dry.dailyPill.textContent, "Dnes: 7 (bez limitu v DRY-RUN)");
     assert.doesNotMatch(dry.dailyPill.className || "", /\bis-limit\b/);
-    assert.equal(dry.warmPill.attrs["data-warm-scope"], "pair-only");
+    assert.equal(dry.warmPill.attrs["data-warm-scope"], "sk");
     assert.match(dry.warmPill.textContent, /Predhriate \(Fortuna \+ Niké \+ Synottip \+ MonacoBet\)/);
     assert.doesNotMatch(dry.warmPill.attrs.title || "", /Warm a live len/);
-    assert.match(dry.warmPill.attrs.title || "", /Live len FortunaSK × NikeSK/);
+    assert.match(dry.warmPill.attrs.title || "", /LIVE podľa limitov SK/);
 
     const live = await renderMode({
       ...makeStatusPayload({

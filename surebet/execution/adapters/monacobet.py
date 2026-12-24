@@ -2505,6 +2505,9 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
             if scan is False:
                 self._miss = 'market_not_found'
                 self._miss_diag = diag or None
+                self.r45_diagnostics = dict(miss=self._miss, iframe=self._composite.oopif() is frame,
+                    hydration_polls=25-remaining, native=bool(native),
+                    counts={k:v for k,v in diag.items() if type(v) is int and k.isidentifier()})
             return []
         if remaining < 25 and (self._composite.oopif() is not frame
                                or not _oopif_has_match_code(_current_url(frame), self._event_id)
@@ -2680,6 +2683,7 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
         self._miss = 'selection_not_found'
         self._miss_diag = None
         frame = self._composite.oopif()
+        self.r45_diagnostics = dict(iframe=frame is not None, frame_loss=bool(self._composite.frame_loss))
         found = self._find_in_frame(frame, **request)
         if not found[1] and (frame is None or (isinstance(frame, _MonacoFrame) and frame._invalid)):
             self._miss = 'oo_frame_invalidated'
@@ -3149,8 +3153,11 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
                 return True
         return False
 
-    def submit_leg(self, *args, **kwargs):
-        raise LiveExecutionForbiddenError('MonacoBetSK preparation only')
+    def submit_leg(self, prepared_leg=None, *, dry_run=True, **kwargs):
+        if (dry_run is not False or getattr(self, '_submit_trace', None) is None
+                or self._last_owned_prepared is not prepared_leg):
+            raise LiveExecutionForbiddenError('Supervised broker required')
+        return super().submit_leg(prepared_leg, dry_run=False, **kwargs)
 
     def cancel_leg_online(self, *args, **kwargs):
         raise LiveExecutionForbiddenError('MonacoBetSK preparation only')

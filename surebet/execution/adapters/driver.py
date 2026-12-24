@@ -197,7 +197,20 @@ _FENCE_JS = r"""(el, [x, y, parent]) => {
         typeof form.action === 'string' && typeof form.target === 'string' &&
         typeof form.method === 'string' && typeof form.enctype === 'string' &&
         typeof form.noValidate === 'boolean' && destination() === originalDestination;
+    // A SPA can reprice siblings without changing the submit button. Keep this
+    // snapshot inside the renderer: only booleans may cross the CDP boundary.
+    let slip, originalSlip, watcher, expires;
+    function invalidateSlip() {
+        rejected = true;
+        watcher.disconnect();
+    }
+    const wager = () => JSON.stringify([slip.innerText, slip.innerHTML,
+        Array.from(slip.querySelectorAll('input,textarea,select'), n => [n.value, n.checked])]);
     const valid = () => {
+        if (slip && (rejected || Date.now() >= expires || watcher.takeRecords().length || !slip.isConnected || wager() !== originalSlip)) {
+            invalidateSlip();
+            return false;
+        }
         if (el.form !== form || (expectsSubmit && (el.type !== 'submit' || !ownerIsValid()))) return false;
         if (!el.isConnected || !el.contains(leaf) || document.elementFromPoint(x,y) !== leaf ||
             !boxUnchanged()) return false;
@@ -255,6 +268,7 @@ _FENCE_JS = r"""(el, [x, y, parent]) => {
                 step === events.length && click.eventPhase === Event.NONE && !click.defaultPrevented &&
                 e.submitter === el && e.target === form && valid()) {
                 submitted = true;
+                watcher?.disconnect();
                 return;
             }
             // Blink rounds PointerEvent coordinates via float32 (~3e-5px) in top frame
@@ -264,7 +278,11 @@ _FENCE_JS = r"""(el, [x, y, parent]) => {
                 at(e.clientX, x) && at(e.clientY, y) && e.target === leaf &&
                 document.elementFromPoint(e.clientX, e.clientY) === leaf &&
                 e.composedPath().includes(el) && valid()) {
-                if (e.type === 'click') click = e;
+                if (e.type === 'click') {
+                    click = e;
+                    // A delivered SPA action may immediately replace the slip.
+                    if (!expectsSubmit) watcher?.disconnect();
+                }
                 step++;
                 return;
             }
@@ -274,6 +292,7 @@ _FENCE_JS = r"""(el, [x, y, parent]) => {
         e.stopImmediatePropagation();
     }
     function stop() {
+        watcher?.disconnect();
         clearTimeout(timer);
         for (const name of watched) window.removeEventListener(name, capture, true);
         for (const name of keys) window.removeEventListener(name, keyboard, true);
@@ -323,6 +342,22 @@ _FENCE_JS = r"""(el, [x, y, parent]) => {
             stop();
             return ok;
         }
+        if (Number.isFinite(op?.bindSlip) && !slip && !armed && !parent && node?.isConnected) {
+            expires = op.bindSlip * 1000;
+            slip = node;
+            // Reject even transient repaint/revert between asynchronous final reads.
+            watcher = new MutationObserver(invalidateSlip);
+            watcher.observe(slip, {subtree:true, childList:true, characterData:true, attributes:true});
+            timer = setTimeout(invalidateSlip, 6500);
+            originalSlip = wager();
+            return valid();
+        }
+        if (op === 'inSlip') return !!slip && slip.contains(node) && valid();
+        if (op?.stakeCents) {
+            const value = String(node.value).trim().replace(',', '.');
+            return !!slip && slip.contains(node) && /^\d+(?:\.0{1,2})?$/.test(value) &&
+                Number(value) * 100 === op.stakeCents && valid();
+        }
         if (op === 'same') return el === node && valid();
         if (!valid()) return false;
         if (op === 'check') return true;
@@ -331,7 +366,10 @@ _FENCE_JS = r"""(el, [x, y, parent]) => {
         if (op !== 'arm' || armed) return false;
         armed = true;
         clearTimeout(timer);
-        timer = setTimeout(stop, 6500);
+        // A suspended CDP client may still send mouseReleased after the timeout.
+        // Keep rejecting events until explicit teardown, never detach on timeout.
+        if (slip) expires = Math.min(expires, Date.now() + 500);
+        timer = slip ? setTimeout(invalidateSlip, 500) : setTimeout(stop, 6500);
         for (const name of watched)
             window.addEventListener(name, capture, {capture:true, passive:false});
         // Playwright's click position uses CSS borders. Input clientLeft can
@@ -1693,6 +1731,17 @@ class ActiveCdpElement:
             self._raise_intercepted("Hit-target validation failed", result, cx, cy)
         return cx, cy
 
+    def bind_wager(self, wrapper, leg, stake, stake_cents, deadline) -> bool:
+        if not self._proof:
+            return False
+        for command, node in (({'bindSlip': deadline}, wrapper), ('inSlip', leg), ({'stakeCents': stake_cents}, stake)):
+            if not isinstance(node, ActiveCdpElement) or node._driver is not self._driver:
+                return False
+            if node._call_on_remote('function(proof,op){return proof(op,this)}',
+                                    [{'objectId': self._proof}, {'value': command}]) is not True:
+                return False
+        return True
+
     def _command(self, op: str):
         if not self._proof:
             raise BrowserDriverError("No target proof")
@@ -1761,6 +1810,13 @@ class ActiveCdpElement:
             if guard is not None and not guard():
                 self._command("cancel")
                 raise BrowserDriverError("Page changed or access denied before press")
+            # The page fence validates the exact target again on each trusted event.
+            # Keep all CDP reads before the final synchronous publication proof.
+            trace = getattr(self, 'submit_trace', None)
+            if trace is not None and (not trace.authorize() or (guard is not None and not guard())
+                                      or not trace.before_press()):
+                self._command('cancel')
+                raise ElementClickInterceptedError('Submit proof expired', reason='proof-expired', cx=cx, cy=cy)
             args = {"x": cx, "y": cy, "button": "left", "clickCount": 1}
             try:
                 try:

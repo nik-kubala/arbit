@@ -237,7 +237,7 @@ class _FakeWarmAdapter:
             )
         status = AdapterPrepareStatus.READY if self.live_odds >= min_acceptable_odds else AdapterPrepareStatus.ODDS_DROPPED
 
-        return PrepareLegResult(
+        self._last_owned_prepared = PrepareLegResult(
             storno_available=status == AdapterPrepareStatus.READY,
             ready=(status == AdapterPrepareStatus.READY),
             status=status,
@@ -268,6 +268,8 @@ class _FakeWarmAdapter:
             },
         )
 
+        return self._last_owned_prepared
+
     def recheck_prepared_leg(
         self,
         prepared: PrepareLegResult,
@@ -286,7 +288,7 @@ class _FakeWarmAdapter:
         self.event_log.append(("recheck", self.bookmaker, time.monotonic()))
         now = float(now_ts) if now_ts is not None else float(self._clock())
         status = AdapterPrepareStatus.READY if eff_odds >= eff_min else AdapterPrepareStatus.ODDS_DROPPED
-        return PrepareLegResult(
+        self._last_owned_prepared = PrepareLegResult(
             ready=(status == AdapterPrepareStatus.READY),
             status=status,
             bookmaker=self.bookmaker,
@@ -305,6 +307,11 @@ class _FakeWarmAdapter:
             metadata={"prepared_stake_cents": eff_stake * 100, "in_place_recheck": True},
         )
 
+        return self._last_owned_prepared
+
+    def supervised_storno_evidence(self, prepared):
+        return prepared is self._last_owned_prepared and prepared.ready
+
     def submit_leg(
         self,
         prepared: PrepareLegResult,
@@ -315,6 +322,8 @@ class _FakeWarmAdapter:
         leg=None,
     ) -> SubmitLegResult:
         del pilot_guard
+        if not dry_run and not (self._submit_trace.authorize() and self._submit_trace.before_press()):
+            raise AssertionError('missing final proof')
         t0 = time.monotonic()
         self.event_log.append(("submit_start" if not dry_run else "dry_submit", self.bookmaker, t0))
         if not dry_run and self.on_submit_start is not None:
@@ -561,7 +570,7 @@ def _make_arb_opp(
 
 def _warm_request(now):
     from .tests_r38_receipts import dispatch_row
-    return arb_opp_to_pilot_opportunity(dispatch_row(now), now_ts=now)
+    return arb_opp_to_pilot_opportunity(dict(dispatch_row(now), actionable_until=now+15), now_ts=now)
 
 
 def _seed_logged_in_sessions(store: PilotStore, now_ts: float) -> None:
@@ -1331,13 +1340,16 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
             self.addCleanup(journal.close)
             _seed_logged_in_sessions(store, now_ts)
             store.update_config({"mode": "live"}, now_ts=now_ts, env=live_env)
+            from .tests_pilot_engine import _test_ledger
+            ledger, bridge = _test_ledger(root, lambda: now_ts)
+            self.addCleanup(ledger.close)
 
             with _ExecBrokerThread(sock_path, handler):
                 ec = UnixSocketExecClient(sock_path)
                 ec.warm_sync(True, reason="mode_live", blocking=True)
                 engine = PilotEngine(
                     store=store,
-                    journal=journal,
+                    journal=journal, ledger_bridge=bridge,
                     audit_store=UnixSocketExecAuditStore(ec),
                     fortuna_adapter=UnixSocketBookmakerAdapter("FortunaSK", ec),
                     nike_adapter=UnixSocketBookmakerAdapter("NikeSK", ec),
@@ -1414,13 +1426,16 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
             self.addCleanup(journal.close)
             _seed_logged_in_sessions(store, now_ts)
             store.update_config({"mode": "live"}, now_ts=now_ts, env=live_env)
+            from .tests_pilot_engine import _test_ledger
+            ledger, bridge = _test_ledger(root, lambda: now_ts)
+            self.addCleanup(ledger.close)
 
             with _ExecBrokerThread(sock_path, handler):
                 ec = UnixSocketExecClient(sock_path)
                 ec.warm_sync(True, reason="mode_live", blocking=True)
                 engine = PilotEngine(
                     store=store,
-                    journal=journal,
+                    journal=journal, ledger_bridge=bridge,
                     audit_store=UnixSocketExecAuditStore(ec),
                     fortuna_adapter=UnixSocketBookmakerAdapter("FortunaSK", ec),
                     nike_adapter=UnixSocketBookmakerAdapter("NikeSK", ec),
@@ -1459,7 +1474,11 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
             live_env = {"PHASE_B_LIVE_EXECUTION": "1"}
             now_ts = 1797418800.0
 
-            t_live = [1797418800.0]
+            t_live = [now_ts]
+            from unittest.mock import patch
+            wall = patch('time.time', new=lambda: t_live[0])
+            wall.start()
+            self.addCleanup(wall.stop)
 
             # --- Part A: Happy path parallel prep + STRICTLY SEQUENTIAL submit (<1s gap) ---
             ev_log: list[tuple[str, str, float]] = []
@@ -1502,7 +1521,7 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
                 env=live_env,
             )
             sock_a = Path("/tmp") / f"sb_r24_live_a_{os.getpid()}.sock"
-            store_a = PilotStore(root / "pilot_a.sqlite3", env=live_env, clock=lambda: now_ts)
+            store_a = PilotStore(root / "pilot_a.sqlite3", env=live_env, clock=lambda: t_live[0])
             self.addCleanup(store_a.close)
             journal_a = ExecutionJournal(root / "journal_a.sqlite3")
             self.addCleanup(journal_a.close)
@@ -1571,7 +1590,7 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
                 recheck_count_before = len(adapters_a["NikeSK"].recheck_calls)
                 opp_a2 = _warm_request(now_ts + 2.0)
                 assert opp_a2 is not None
-                res_a2 = engine.execute_opportunity(replace(opp_a2, opportunity_id="improved"), now_ts=now_ts + 2.0,
+                res_a2 = engine.execute_opportunity(replace(opp_a2, legs=tuple(replace(l, fixture=l.fixture+"a2") for l in opp_a2.legs), event={"canonical_id":"a2"}, opportunity_id="improved"), now_ts=now_ts + 2.0,
                                                      dispatch_claim=lambda at: True)
                 self.assertEqual(res_a2.status, PilotAttemptStatus.HEDGED, res_a2.reason)
                 # Only 1 full prepare_leg (initial parallel prep), followed by fast in-place recheck adjustment!
@@ -1589,7 +1608,7 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
 
                 opp_b = _warm_request(now_ts + 5.0)
                 assert opp_b is not None
-                res_b = engine.execute_opportunity(replace(opp_b, opportunity_id="dropped"), now_ts=now_ts + 5.0,
+                res_b = engine.execute_opportunity(replace(opp_b, legs=tuple(replace(l, fixture=l.fixture+"b") for l in opp_b.legs), event={"canonical_id":"b"}, opportunity_id="dropped"), now_ts=now_ts + 5.0,
                                                     dispatch_claim=lambda at: True)
                 self.assertEqual(res_b.status, PilotAttemptStatus.STORNO_CONFIRMED, res_b.reason)
                 self.assertEqual(len(adapters_a["FortunaSK"].submit_calls), 1)
@@ -1610,7 +1629,7 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
 
                 opp_c = _warm_request(now_ts + 10.0)
                 assert opp_c is not None
-                res_c = engine.execute_opportunity(replace(opp_c, opportunity_id="stopped"), now_ts=now_ts + 10.0,
+                res_c = engine.execute_opportunity(replace(opp_c, legs=tuple(replace(l, fixture=l.fixture+"c") for l in opp_c.legs), event={"canonical_id":"c"}, opportunity_id="stopped"), now_ts=now_ts + 10.0,
                                                     dispatch_claim=lambda at: True)
                 self.assertEqual(res_c.status, PilotAttemptStatus.STORNO_CONFIRMED, res_c.reason)
                 self.assertEqual(len(adapters_a["FortunaSK"].submit_calls), 1)
@@ -1999,7 +2018,7 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
                 )
                 self.assertFalse(sub_denied["ok"])
                 self.assertEqual(sub_denied["http_status"], 409)
-                self.assertEqual(sub_denied["error"], "not_prepared")
+                self.assertEqual(sub_denied["error"], "submit_order")
                 handler.handle({"op": "finish_attempt", "attempt_id": aid})
             finally:
                 handler.cleanup_all(reason="test_done")

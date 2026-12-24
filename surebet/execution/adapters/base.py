@@ -2258,6 +2258,20 @@ class BaseBrowserExecutionAdapter:
     def _now(self, override: Optional[float] = None) -> float:
         return float(override) if override is not None else float(self._clock())
 
+    def supervised_storno_evidence(self, prepared):
+        rule = self._storno_rule
+        if (not rule.is_verified_online_cancellable or prepared is not self._last_owned_prepared
+                or not prepared.ready or not prepared.betslip_verified):
+            return False
+        if not rule.online_conditional:
+            return True
+        _, wrappers = self._query_visible(self._selectors.betslip_wrapper)
+        if len(wrappers) != 1:
+            return False
+        # Never interpret a generic cancel button or an offer to enable storno as activation.
+        return any(_norm_text(line).casefold() in ('storno aktivované', 'storno je aktívne', 'storno povolené')
+                   for line in wrappers[0].inner_text().splitlines())
+
     def _resolve_audit(self, audit_override: Any) -> Any:
         return audit_override if audit_override is not None else self._audit
 
@@ -2369,7 +2383,12 @@ class BaseBrowserExecutionAdapter:
             and error_code is None
             and error is None
         )
-        if is_pilot_session:
+        if getattr(self, '_submit_trace', None) is not None:
+            before_screenshot = after_screenshot = dom_snapshot = element_text = frame_url = None
+            meta = None
+            error = error_code if error else None
+            mark_click = eff_mark = False
+        elif is_pilot_session:
             if before_screenshot is None and after_screenshot is None and not skip_auto_screenshot:
                 after_screenshot = self._safe_screenshot()
             if not dom_snapshot:
@@ -5970,7 +5989,15 @@ class BaseBrowserExecutionAdapter:
             mark_click=False,
         )
 
-        if not self._final_slip_matches(identity, prepared_leg.stake_cents, live_odds, None):
+        trace = getattr(self, '_submit_trace', None)
+        bound = True
+        if trace:
+            _, wrappers = self._query_visible(self._selectors.betslip_wrapper)
+            bound = (live_odds == prepared_leg.observed_odds and len(wrappers) == 1
+                     and isinstance(sub_btn, ActiveCdpElement)
+                     and sub_btn.bind_wager(wrappers[0], legs[0], stake_el, prepared_leg.stake_cents, trace.deadline)
+                     and (leg == 'LEG2' or (leg == 'LEG1' and self.supervised_storno_evidence(prepared_leg))))
+        if not bound or not self._final_slip_matches(identity, prepared_leg.stake_cents, live_odds, None):
             seq = self._record_audit(
                 audit=eff_audit, leg=leg, state="PRE_SUBMIT", action="pre_submit_check",
                 outcome="betslip_changed", error="betslip_changed_before_final_check",
@@ -6085,12 +6112,19 @@ class BaseBrowserExecutionAdapter:
             )
 
         # LIVE SUBMIT: click Submit EXACTLY ONCE — STRICTLY ZERO BLIND RETRY!
-        self._last_owned_prepared = None
+        if trace:
+            trace.begin(sub_btn, self._selectors)
+            if self._inspect_receipt_modal() is not None:
+                return SubmitLegResult(status=AdapterSubmitStatus.ABORTED, bookmaker=self._bookmaker,
+                                       dry_run=False, observed_at=self._now(), reason='preexisting_receipt')
         pre_click_alerts = self._snapshot_visible_alert_texts()
         click_timeout_ms = max(1000, min(int(receipt_timeout_s * 1000), 10000))
         click_exc: Optional[Exception] = None
         try:
             sub_btn.click(timeout_ms=click_timeout_ms)
+            self._last_owned_prepared = None
+            if trace:
+                trace.mark("click_delivered")
         except Exception as exc:
             click_exc = exc
 
@@ -6176,6 +6210,8 @@ class BaseBrowserExecutionAdapter:
             post_gate_health: Optional[SessionHealthResult] = None
 
             while time.monotonic() < deadline:
+                if trace:
+                    trace.poll()
                 receipt = self._inspect_receipt_modal()
                 if receipt is not None:
                     break

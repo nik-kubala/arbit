@@ -320,8 +320,12 @@ class SynottipDryRunAdapter(_TiposPreparation):
                 return payout
         return payout
 
-    def submit_leg(self, *args, **kwargs):
-        raise LiveExecutionForbiddenError('Synottip preparation only')
+    def submit_leg(self, prepared_leg=None, *, dry_run=True, **kwargs):
+        if (dry_run is not False or getattr(self, '_submit_trace', None) is None
+                or self._last_owned_prepared is not prepared_leg
+                or kwargs.get('leg') != 'LEG2'):
+            raise LiveExecutionForbiddenError('Supervised broker required')
+        return super().submit_leg(prepared_leg, dry_run=False, **kwargs)
 
     def cancel_leg_online(self, *args, **kwargs):
         raise LiveExecutionForbiddenError('Synottip preparation only')

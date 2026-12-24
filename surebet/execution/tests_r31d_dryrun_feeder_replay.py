@@ -529,7 +529,7 @@ class TestR31dEndToEndFeederReplay(unittest.TestCase):
                                 for row in rows:
                                     self.assertEqual(row["settlement_tiers"]["postponement"], "different")
                                     self.assertEqual(row["settlement"], "unverified")
-                            self.assertTrue(all(r["revalidation"].get("pilot") for r in rows))
+                            self.assertTrue(all(r["revalidation"].get("pilot") or len(r["legs"]) != 2 for r in rows))
                         finally:
                             search.revalidator.close()
                     _drain_dispatcher(dispatcher)

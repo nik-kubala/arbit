@@ -34,7 +34,7 @@ class Planning(unittest.TestCase):
         books = ('FortunaSK', 'NikeSK', 'Tipos', 'MonacoBetSK', 'TipsportSK', 'Synottip')
         self.assertEqual(set(LIVE_CAPABILITIES), set(books))
         self.assertEqual([LIVE_CAPABILITIES[b].cancel_window_sec for b in books], [600, 300, 60, None, None, None])
-        self.assertEqual({b for b in books if LIVE_CAPABILITIES[b].live_adapter_unlocked}, set(books[:2]))
+        self.assertEqual({b for b in books if LIVE_CAPABILITIES[b].live_adapter_unlocked}, set(books))
         with self.assertRaises(TypeError):
             LIVE_CAPABILITIES['Stake'] = LIVE_CAPABILITIES['Tipos']
         for a, b in permutations(books, 2):
@@ -220,27 +220,28 @@ class Dispatch(unittest.TestCase):
             bt._bt_journal.verify(db)
         return sum(self.engine.ledger_bridge.exposure_cents().values())
 
-    def test_dry_and_three_per_day(self):
+    def test_dry_and_five_per_book(self):
         self.setup_pair()
         self.engine.update_config({'mode': 'dry_run'}, now_ts=eng.T0)
         self.assertEqual(self.run_pair().status, PilotAttemptStatus.DRY_RUN_COMPLETE)
         self.assertEqual(self.risk(), 0)
         self.assertFalse(self.store.pending_submits())
         self.engine.update_config({'mode': 'live'}, now_ts=eng.T0)
-        for i in range(3):
-            self.opp = eng._make_opp(opp_id=f'pair-{i}')
+        for i in range(5):
+            team = f'Club {i}'
+            self.opp = eng._make_opp(opp_id=f'pair-{i}',fixture_suffix=str(i),home=team,leg1_home=team,leg2_home=team)
             self.assertEqual(self.run_pair().status, PilotAttemptStatus.HEDGED)
-        self.opp = eng._make_opp(opp_id='fourth')
+        self.opp = eng._make_opp(opp_id='sixth')
         self.assertNotEqual(self.run_pair().status, PilotAttemptStatus.HEDGED)
-        self.assertEqual(self.store.get_today_live_count(now_ts=eng.T0), 3)
-        self.assertEqual(sum(not dry for _, dry in self.fa.submit_calls), 3)
+        self.assertEqual(self.store.get_today_live_count(now_ts=eng.T0), 5)
+        self.assertEqual(sum(not dry for _, dry in self.fa.submit_calls), 5)
 
     def test_additive_migration_and_six_caps(self):
         self.setup_pair()
         self.assertEqual(self.run_pair().status, PilotAttemptStatus.HEDGED)
         self.store.close()
         with sqlite3.connect(self.root / 'pilot_state.sqlite3') as db:
-            db.executescript('DROP TABLE pilot_submit_intents; DROP TABLE pilot_exposure_limits')
+            db.executescript('DROP TABLE pilot_submit_intents; DROP TABLE pilot_policy; CREATE TABLE pilot_exposure_limits(scope TEXT,cents INTEGER)')
         db.close()
         self.restart()
         self.assertFalse(self.store.get_config().live_enabled)
@@ -284,8 +285,8 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(result.status, PilotAttemptStatus.HEDGED, result.reason)
         initial = self.risk()
         self.assertEqual(initial, result.leg1_accepted_cents + result.leg2_accepted_cents)
-        self.store.set_exposure_limit('GLOBAL', initial)
         self.restart()
+        self.store.set_exposure_limit('GLOBAL', initial)
         self.assertEqual(self.risk(), initial)
         self.assertFalse(self.store.get_config().live_enabled)
         self.engine.update_config({'mode': 'live'}, now_ts=eng.T0 + 1)
@@ -293,11 +294,15 @@ class Dispatch(unittest.TestCase):
         self.opp = eng._make_opp(opp_id='new')
         self.assertIn('exposure_limit:GLOBAL', self.run_pair().reason)
         self.assertEqual(len(self.fa.submit_calls), 1)
+        self.engine.update_config({'mode':'dry_run'}, now_ts=eng.T0+1)
         self.store.set_exposure_limit('GLOBAL', initial * 2)
         self.store.set_exposure_limit('NikeSK', result.leg2_accepted_cents)
+        self.engine.update_config({'mode':'live'}, now_ts=eng.T0+1)
         self.assertIn('exposure_limit:NikeSK', self.run_pair().reason)
         self.assertEqual(len(self.fa.submit_calls), 1)
+        self.engine.update_config({'mode':'dry_run'}, now_ts=eng.T0+1)
         self.store.set_exposure_limit('NikeSK', result.leg2_accepted_cents * 2)
+        self.engine.update_config({'mode':'live'}, now_ts=eng.T0+1)
         self.opp = eng._make_opp()
         self.run_pair()
         self.assertEqual(len(self.fa.submit_calls), 1)

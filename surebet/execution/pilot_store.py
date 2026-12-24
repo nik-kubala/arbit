@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from . import live_policy as live
 from .pilot_contracts import (
     CRITICAL_HALT_ANOMALIES,
     PILOT_ACTIVE_HOURS_SKIP_REASON,
@@ -186,6 +187,17 @@ _PILOT_DDL: tuple[str, ...] = (
         owner TEXT NOT NULL,
         started_at REAL NOT NULL
     ) STRICT""",
+    """CREATE TABLE IF NOT EXISTS pilot_decisions(
+        decision_id INTEGER PRIMARY KEY, episode_id TEXT NOT NULL, attempt_id TEXT NOT NULL,
+        mode TEXT NOT NULL, status TEXT NOT NULL, reason TEXT NOT NULL, config_hash TEXT NOT NULL,
+        first_at REAL NOT NULL,last_at REAL NOT NULL,repeats INTEGER NOT NULL,
+        match_name TEXT NOT NULL,market TEXT NOT NULL,books TEXT NOT NULL,legs TEXT NOT NULL,
+        ledger_op_id TEXT, UNIQUE(episode_id,attempt_id,mode,status,reason,config_hash,legs)) STRICT""",
+    'CREATE INDEX IF NOT EXISTS pilot_decisions_time ON pilot_decisions(last_at DESC)',
+    'CREATE INDEX IF NOT EXISTS pilot_decisions_attempt ON pilot_decisions(attempt_id)',
+    'CREATE TABLE IF NOT EXISTS pilot_history_errors(id INTEGER PRIMARY KEY, errors INTEGER NOT NULL) STRICT',
+    """CREATE TABLE IF NOT EXISTS pilot_policy(id INTEGER PRIMARY KEY CHECK(id=1), settings TEXT NOT NULL) STRICT""",
+    """CREATE TABLE IF NOT EXISTS pilot_positions(attempt_id TEXT PRIMARY KEY, record TEXT NOT NULL) STRICT""",
     """CREATE TABLE IF NOT EXISTS pilot_attempts (
         attempt_id TEXT PRIMARY KEY CHECK (length(attempt_id) > 0),
         execution_id TEXT NOT NULL UNIQUE CHECK (length(execution_id) > 0),
@@ -203,7 +215,9 @@ _PILOT_DDL: tuple[str, ...] = (
         market TEXT NOT NULL,
         leg1_bookmaker TEXT NOT NULL,
         leg2_bookmaker TEXT NOT NULL CHECK (
-            (leg1_bookmaker = 'FortunaSK' AND leg2_bookmaker = 'NikeSK') OR
+            (mode = 'LIVE' AND leg1_bookmaker IN ('FortunaSK','NikeSK','Tipos','TipsportSK','MonacoBetSK')
+             AND leg2_bookmaker IN ('FortunaSK','NikeSK','Tipos','TipsportSK','MonacoBetSK','Synottip')
+             AND leg1_bookmaker <> leg2_bookmaker) OR
             (
                 mode = 'DRY_RUN'
                 AND leg1_bookmaker IN ('FortunaSK', 'NikeSK', 'Tipos', 'TipsportSK', 'Synottip', 'Stake', 'MonacoBetSK')
@@ -226,10 +240,6 @@ _PILOT_DDL: tuple[str, ...] = (
         reason TEXT NOT NULL,
         audit_dir TEXT,
         meta_json TEXT NOT NULL CHECK (json_valid(meta_json))
-    ) STRICT""",
-    """CREATE TABLE IF NOT EXISTS pilot_exposure_limits (
-        scope TEXT PRIMARY KEY CHECK(scope IN ('GLOBAL','FortunaSK','NikeSK','Tipos','TipsportSK','Synottip','MonacoBetSK')),
-        cents INTEGER NOT NULL CHECK(cents>=0)
     ) STRICT""",
     """CREATE TABLE IF NOT EXISTS pilot_submit_intents (
         attempt_id TEXT NOT NULL REFERENCES pilot_attempts(attempt_id),
@@ -395,6 +405,8 @@ class PilotStore:
                     raise PilotUnavailableError("unavailable", f"Expected synchronous >= FULL, got {sync_val!r}")
 
             now = self._now()
+            # SQLite cannot drop a referenced parent with foreign_keys ON. Validate before COMMIT.
+            self._conn.execute("PRAGMA foreign_keys=OFF")
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 # Rebuild original NikeSK-only or R26 Tipos-only pilot_attempts schema inside this tx.
@@ -402,6 +414,7 @@ class PilotStore:
                     "SELECT sql FROM sqlite_master WHERE type='table' AND name='pilot_attempts'"
                 ).fetchone()
                 if prior and (
+                    "leg1_bookmaker = 'FortunaSK' AND leg2_bookmaker = 'NikeSK'" in prior[0] or
                     "CHECK (leg2_bookmaker = 'NikeSK')" in prior[0]
                     or "AND leg2_bookmaker = 'Tipos'" in prior[0]
                 ):
@@ -505,10 +518,15 @@ class PilotStore:
                     self._conn.execute("DROP TABLE pilot_sessions")
                     self._conn.execute("ALTER TABLE pilot_sessions_new RENAME TO pilot_sessions")
 
-                self._conn.executemany(
-                    "INSERT OR IGNORE INTO pilot_exposure_limits(scope,cents) VALUES(?,?)",
-                    ((scope, self._exposure_ceiling(scope)) for scope in ("GLOBAL", *LIVE_CAPABILITIES)),
-                )
+                initial = live.default_policy()
+                if self._conn.execute("SELECT 1 FROM sqlite_master WHERE name='pilot_exposure_limits'").fetchone():
+                    for scope, cents in self._conn.execute('SELECT scope,cents FROM pilot_exposure_limits'):
+                        if scope == 'GLOBAL' and cents != 4500:
+                            initial['global_eur'] = cents // 100
+                        elif scope != 'GLOBAL' and cents != 4200:
+                            initial['books'][scope]['exposure_eur'] = cents // 100
+                    self._conn.execute('DROP TABLE pilot_exposure_limits')
+                self._conn.execute('INSERT OR IGNORE INTO pilot_policy VALUES(1,?)', (json.dumps(initial),))
                 cfg_row = self._conn.execute("SELECT * FROM pilot_config WHERE id = 1").fetchone()
                 if cfg_row is None:
                     ah_seed = secrets.token_hex(16)
@@ -558,11 +576,15 @@ class PilotStore:
                             (bm, now),
                         )
 
+                if self._conn.execute("PRAGMA foreign_key_check").fetchone():
+                    raise PilotUnavailableError("unavailable", "Pilot foreign key mismatch")
                 self._conn.execute("COMMIT")
             except BaseException:
                 if self._conn.in_transaction:
                     self._conn.execute("ROLLBACK")
                 raise
+            finally:
+                self._conn.execute("PRAGMA foreign_keys=ON")
 
     def _append_event_tx(self, event_type: str, recorded_at: float, details: Mapping[str, Any]) -> None:
         clean = sanitize_pilot_payload(dict(details))
@@ -812,7 +834,10 @@ class PilotStore:
             if sessions[bm].login_active or sessions[bm].status == PilotSessionStatus.LOGIN_IN_PROGRESS:
                 vnc_active_bm = bm
                 break
-        for bm in PILOT_BOOKMAKERS:
+        enabled = live.enabled(self.live_policy())
+        if len(enabled) < 2:
+            blockers.append("insufficient_live_books")
+        for bm in enabled:
             if bm not in sessions:
                 continue
             s = sessions[bm]
@@ -827,8 +852,6 @@ class PilotStore:
                 blockers.append(f"session_{bm}_stale")
         if vnc_active_bm is not None:
             blockers.append("vnc_login_active")
-        if today_count >= cfg.daily_limit:
-            blockers.append("daily_limit_reached")
         return (master_env_ok, blockers, vnc_active_bm)
 
     def effective_mode(
@@ -1153,6 +1176,8 @@ class PilotStore:
                             "Live execution is locked by PHASE_B_LIVE_EXECUTION!=1",
                             reasons=["master_env_disabled"],
                         )
+                    if new_unver:
+                        blockers.append("unverified_override_live_forbidden")
                     non_env_blockers = [b for b in blockers if b != "master_env_disabled"]
                     if non_env_blockers:
                         raise PilotPreconditionError(
@@ -1677,7 +1702,7 @@ class PilotStore:
 
                 # Pair-only execution gate: extra session-book drops never HALT.
                 if (
-                    bm in PILOT_BOOKMAKERS
+                    bm in live.enabled(self.live_policy())
                     and cfg.live_enabled
                     and not sess.logged_in
                     and sess.status != PilotSessionStatus.LOGIN_IN_PROGRESS
@@ -1900,7 +1925,7 @@ class PilotStore:
                         "cooldown_sec": eff_cd_sec,
                     },
                 )
-                if bm in PILOT_BOOKMAKERS and cfg.live_enabled:
+                if bm in live.enabled(self.live_policy()) and cfg.live_enabled:
                     halt_triggered = True
                     low_r = clean_reason.lower()
                     if any(tok in low_r for tok in ("2fa", "captcha", "otp", "sms")):
@@ -1932,26 +1957,127 @@ class PilotStore:
     # Attempt Reservation, Lifecycle, & Crash Recovery
     # ------------------------------------------------------------------
 
-    @staticmethod
-    def _exposure_ceiling(scope):
-        # Outstanding risk never exceeds one full pilot day, including earlier unsettled days.
-        return PILOT_HARD_DAILY_LIMIT * (PILOT_HARD_MAX_STAKE_CENTS - (0 if scope == "GLOBAL" else 100))
+    def _decision_tx(self, key, since, mode, status, reason, now, match, market, legs, attempt=''):
+        settings = self.live_policy(), dict(self._conn.execute(
+            'SELECT dry_run,live_enabled,halted,allow_unverified_pilot,max_stake_eur,active_hours_enabled FROM pilot_config').fetchone())
+        digest = hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()
+        episode = live.episode_id(key, since)
+        self._conn.execute("""INSERT INTO pilot_decisions
+          (episode_id,attempt_id,mode,status,reason,config_hash,first_at,last_at,repeats,match_name,market,books,legs)
+          VALUES(?,?,?,?,?,?,?,?,1,?,?,?,?) ON CONFLICT DO UPDATE SET
+          last_at=max(last_at,excluded.last_at),repeats=repeats+1""",
+          (episode,attempt,mode,status,sanitize_pilot_text(reason),digest,now,now,
+           sanitize_pilot_text(match),sanitize_pilot_text(market),
+           ','.join(l['bookmaker'] for l in legs),json.dumps(legs)))
 
-    def set_exposure_limit(self, scope: str, cents: int) -> None:
-        if (scope != "GLOBAL" and scope not in LIVE_CAPABILITIES) or type(cents) is not int or not (
-            0 <= cents <= self._exposure_ceiling(scope)
-        ):
-            raise PilotValidationError("invalid_exposure_limit", "Invalid exposure limit")
+    def _history_error(self):
+        self._unflushed_errors = getattr(self, '_unflushed_errors', 0) + 1
+        try:
+            self._conn.execute('INSERT INTO pilot_history_errors VALUES(1,?) ON CONFLICT DO UPDATE SET errors=errors+excluded.errors',
+                               (self._unflushed_errors,))
+            self._unflushed_errors = 0
+        except sqlite3.Error:
+            import logging
+            logging.getLogger(__name__).error('pilot_history_storage_unavailable')
+
+    def decision(self, *args):
         with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
             try:
-                self._require_idle_tx(self._read_config_tx())
-                self._conn.execute("UPDATE pilot_exposure_limits SET cents=? WHERE scope=?", (cents, scope))
-                self._append_event_tx("exposure_limit", self._now(), {"scope": scope, "cents": cents})
+                self._decision_tx(*args)
+            except (sqlite3.Error, TypeError, ValueError, KeyError):
+                self._history_error()
+
+    def finish_decision(self, attempt, legs, op, reason):
+        with self._lock:
+            try:
+                self._conn.execute('UPDATE pilot_decisions SET legs=?,ledger_op_id=?,reason=? WHERE attempt_id=?',
+                                   (json.dumps(legs),op,sanitize_pilot_text(reason),attempt))
+            except (sqlite3.Error, TypeError, ValueError):
+                self._history_error()
+
+    def history(self, *, bookmaker='', match='', status='', reason='', offset=0):
+        with self._lock:
+            filters, params = [], []
+            for col, value in [('d.books',bookmaker),('d.match_name',match),
+                               ('coalesce(a.status,d.status)',status),('d.reason',reason)]:
+                if value:
+                    filters.append('instr(lower('+col+'),lower(?))>0')
+                    params.append(value)
+            where = ' WHERE '+' AND '.join(filters) if filters else ''
+            rows = self._conn.execute('SELECT d.*,a.execution_id journal_id,a.status result,a.finished_at '
+                'FROM pilot_decisions d LEFT JOIN pilot_attempts a ON d.attempt_id=a.attempt_id' + where +
+                ' ORDER BY d.last_at DESC,d.decision_id DESC LIMIT 51 OFFSET ?', (*params,int(offset))).fetchall()
+            errors = self._conn.execute('SELECT coalesce(sum(errors),0) FROM pilot_history_errors').fetchone()[0]
+            return dict(errors=errors+getattr(self,'_unflushed_errors',0),more=len(rows)>50,
+                        rows=[dict(dict(row),legs=json.loads(row['legs'])) for row in rows[:50]])
+
+    def live_policy(self):
+        with self._lock:
+            row = self._conn.execute('SELECT settings FROM pilot_policy WHERE id=1').fetchone()
+            return live.validate_policy(json.loads(row[0]))
+
+    def set_live_policy(self, policy):
+        live.validate_policy(policy)
+        with self._lock:
+            self._conn.execute('BEGIN IMMEDIATE')
+            try:
+                cfg = self._read_config_tx()
+                self._require_idle_tx(cfg)
+                if cfg.live_enabled or self.pending_submits():
+                    raise PilotConflictError('live_armed', 'Najprv vypni LIVE a vyrieš otvorené podania.')
+                self._conn.execute('UPDATE pilot_policy SET settings=? WHERE id=1', (json.dumps(policy),))
+                self._append_event_tx('live_policy', self._now(), policy)
                 self._conn.commit()
             except BaseException:
                 self._conn.rollback()
                 raise
+
+    def _daily_block(self, pair, ts, policy):
+        counts = dict(self._conn.execute(
+            "SELECT bookmaker,count(*) FROM pilot_submit_intents WHERE submitted_at>=? AND submitted_at<? "
+            "AND outcome IS NOT 'REJECTED' GROUP BY bookmaker", bratislava_day_bounds(ts)))
+        return next(('daily_limit_reached:' + b for b in pair if counts.get(b, 0) >= policy['books'][b]['daily']), '')
+
+    def has_unmapped_submits(self):
+        # Pre-R45 submissions have no direction evidence. Do not infer it from labels.
+        with self._lock:
+            return self._conn.execute(
+                "SELECT 1 FROM pilot_submit_intents i LEFT JOIN pilot_positions p USING(attempt_id) "
+                "WHERE i.outcome IS NOT 'REJECTED' AND p.attempt_id IS NULL LIMIT 1"
+            ).fetchone() is not None
+
+    def positions(self, exclude='', ledger=None):
+        with self._lock:
+            if self.has_unmapped_submits():
+                raise PilotConflictError('unmapped_exposure', 'Historický tiket bez identity zápasu.')
+            positions = []
+            open_legs = {} if ledger is None else {(r['attempt_id'],r['book']): r for r in ledger
+                if r['attempt_id'] != exclude}
+            for attempt, raw, books in self._conn.execute(
+                "SELECT p.attempt_id,p.record,group_concat(i.bookmaker) FROM pilot_positions p JOIN pilot_submit_intents i USING(attempt_id) "
+                "WHERE i.outcome IS NOT 'REJECTED' AND i.attempt_id<>? GROUP BY p.attempt_id", (exclude,)):
+                record = json.loads(raw)
+                record['legs'] = [leg for leg in record['legs'] if leg['bookmaker'] in books.split(',')]
+                record['op_id'] = attempt
+                for leg in record['legs']:
+                    ticket = open_legs.pop((attempt,leg['bookmaker']),None)
+                    if ticket:
+                        leg['open_cents'] = ticket['hold_cents'] or ticket['open_cost_cents'] or ticket['accepted_minor'] or 1
+                positions.append(record)
+            if open_legs:
+                raise PilotConflictError('unmapped_exposure', 'Otvorený tiket bez preukázanej identity.')
+            return positions
+
+    def set_exposure_limit(self, scope: str, cents: int) -> None:
+        if (scope != 'GLOBAL' and scope not in LIVE_CAPABILITIES) or type(cents) is not int or cents % 100:
+            raise PilotValidationError('invalid_exposure_limit', 'Invalid exposure limit')
+        with self._lock:
+            policy = self.live_policy()
+            if scope == 'GLOBAL':
+                policy['global_eur'] = cents // 100
+            else:
+                policy['books'][scope]['exposure_eur'] = cents // 100
+            self.set_live_policy(policy)
 
     def pending_submits(self):
         with self._lock:
@@ -1970,16 +2096,22 @@ class PilotStore:
                 return "duplicate_submit"
             if self._conn.execute("SELECT 1 FROM pilot_submit_intents WHERE outcome IS NULL").fetchone():
                 return "pending_submit"
-            limits = dict(self._conn.execute("SELECT scope,cents FROM pilot_exposure_limits"))
-            if (exposure.keys() != LIVE_CAPABILITIES.keys() or not stakes or not stakes.keys() <= exposure.keys()
-                    or any(type(c) is not int or c < 0 for c in exposure.values())
-                    or any(type(c) is not int or c <= 0 for c in stakes.values())):
-                return "invalid_exposure"
-            total = {b: exposure[b] + stakes.get(b, 0) for b in exposure}
-            total["GLOBAL"] = sum(total.values())
-            for scope, amount in total.items():
-                if amount > min(limits.get(scope, -1), self._exposure_ceiling(scope)):
-                    return "exposure_limit:" + scope
+            return self.exposure_block(exposure, stakes)
+
+    def exposure_block(self, exposure, stakes):
+        # Also used after claim: the active attempt's own intent is not a duplicate.
+        policy = self.live_policy()
+        limits = {b: r['exposure_eur'] * 100 for b, r in policy['books'].items()}
+        limits['GLOBAL'] = policy['global_eur'] * 100
+        if (exposure.keys() != LIVE_CAPABILITIES.keys() or not stakes or not stakes.keys() <= exposure.keys()
+                or any(type(c) is not int or c < 0 for c in exposure.values())
+                or any(type(c) is not int or c <= 0 for c in stakes.values())):
+            return "invalid_exposure"
+        total = {b: exposure[b] + stakes.get(b, 0) for b in exposure}
+        total["GLOBAL"] = sum(total.values())
+        for scope, amount in total.items():
+            if amount > limits[scope]:
+                return "exposure_limit:" + scope
         return ""
 
     def claim_submit(self, attempt_id, opportunity_id, phase, intent_id, cents, submitted_at):
@@ -1993,18 +2125,24 @@ class PilotStore:
                     "SELECT * FROM pilot_attempts WHERE attempt_id=? AND mode='LIVE' AND status='IN_PROGRESS'",
                     (attempt_id,),
                 ).fetchone()
+                policy = self.live_policy()
+                if attempt and not live.valid_pair((attempt['leg1_bookmaker'], attempt['leg2_bookmaker']), 'LIVE'):
+                    raise PilotConflictError('submit_blocked', 'Locked first leg')
+                cap = live.cap(policy, (attempt['leg1_bookmaker'], attempt['leg2_bookmaker'])) if attempt else 0
                 if (cfg.halted or cfg.dry_run or not cfg.live_enabled or cfg.active_attempt_id != attempt_id
                         or not attempt or not is_pilot_env_live_allowed(self._env)
                         or phase not in ("LEG1", "LEG2") or type(cents) is not int or cents % 100
-                        or not 100 <= cents < cfg.max_stake_eur * 100 or not opportunity_id.strip()
+                        or not 100 <= cents < cap * 100 or not opportunity_id.strip()
                         or self.pending_submits()):
                     raise PilotConflictError("submit_blocked", "Inactive or unresolved pilot")
                 if phase == "LEG2" and not self._conn.execute(
                     "SELECT 1 FROM pilot_submit_intents WHERE attempt_id=? AND phase='LEG1' AND outcome='ACCEPTED' "
-                    "AND opportunity_hash=? AND cents+?<=?", (attempt_id, key, cents, cfg.max_stake_eur * 100)
+                    "AND opportunity_hash=? AND cents+?<=?", (attempt_id, key, cents, cap * 100)
                 ).fetchone():
                     raise PilotConflictError("submit_blocked", "No protected first leg")
                 book = attempt[phase.lower() + "_bookmaker"]
+                if self._daily_block((book,), submitted_at, policy):
+                    raise PilotConflictError('daily_limit_reached', 'Denný limit stávkovej kancelárie.')
                 if not LIVE_CAPABILITIES[book].live_adapter_unlocked:
                     raise PilotConflictError("submit_blocked", "Locked adapter")
                 self._conn.execute(
@@ -2017,14 +2155,20 @@ class PilotStore:
                 self._conn.rollback()
                 raise
 
-    def observe_submit(self, attempt_id, phase, cents):
-        """Persist the largest reported fill before the separate ledger transaction."""
-        if type(cents) is not int or cents <= 0:
+    def observe_submit(self, attempt_id, phase, cents, timeline=()):
+        """Charge the actual browser press day, including hedges crossing midnight."""
+        pressed = next((e.get('at') for e in timeline if e.get('kind') == 'submit_press'), None)
+        if pressed is not None and (type(pressed) not in (int, float) or not 0 < pressed <= self._now()):
+            raise ValueError('Invalid press timestamp')
+        if cents is None and pressed is None:
+            return
+        if cents is not None and (type(cents) is not int or cents <= 0):
             raise ValueError("Invalid observed submit amount")
         with self._lock, self._conn:
             updated = self._conn.execute(
-                "UPDATE pilot_submit_intents SET observed_cents=max(coalesce(observed_cents,0),?) "
-                "WHERE attempt_id=? AND phase=? AND outcome IS NULL", (cents, attempt_id, phase),
+                "UPDATE pilot_submit_intents SET observed_cents=coalesce(max(coalesce(observed_cents,0),?),observed_cents), "
+                "submitted_at=max(submitted_at,coalesce(?,submitted_at)) "
+                "WHERE attempt_id=? AND phase=? AND outcome IS NULL", (cents, pressed, attempt_id, phase),
             )
             if updated.rowcount != 1:
                 raise PilotConflictError("submit_conflict", "Missing or resolved submit intent")
@@ -2034,8 +2178,11 @@ class PilotStore:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 updated = self._conn.execute(
-                    "UPDATE pilot_submit_intents SET outcome=? WHERE attempt_id=? AND phase=? AND outcome IS NULL",
-                    (outcome, attempt_id, phase),
+                    # The trusted click can cross midnight after the press marker. Single-flight
+                    # prevents a new admission until resolution. Charge the later day, including recovery.
+                    "UPDATE pilot_submit_intents SET outcome=?, submitted_at=max(submitted_at,?) "
+                    "WHERE attempt_id=? AND phase=? AND outcome IS NULL",
+                    (outcome, self._now(), attempt_id, phase),
                 )
                 if updated.rowcount != 1:
                     raise PilotConflictError("submit_conflict", "Missing or resolved submit intent")
@@ -2062,10 +2209,11 @@ class PilotStore:
         require_mode_armed: bool = False,
         enforce_active_hours: bool = False,
         pair: tuple[str, str] = PILOT_BOOKMAKERS,
+        position=None, expected_policy=None, decision=None,
         allow_single_dry_run_when_off: bool = False,
     ) -> None:
-        """Atomically acquire single-attempt lock and enforce DST-safe 3/day cap for LIVE mode."""
-        if pair not in PILOT_DRY_PAIRS or (pair != PILOT_BOOKMAKERS and mode != "DRY_RUN"):
+        """Atomically acquire single-attempt lock and enforce DST-safe bookmaker limits for LIVE mode."""
+        if not live.valid_pair(pair, mode):
             raise PilotValidationError("invalid_pair", "Unsupported pilot pair for this mode")
         if mode not in ("LIVE", "DRY_RUN"):
             raise PilotValidationError("invalid_field", f"Invalid attempt mode: {mode!r}")
@@ -2087,7 +2235,7 @@ class PilotStore:
                         raise PilotConflictError("single_dry_run_requires_hard_dry", "Single dry-run requires PHASE_B_LIVE_EXECUTION=0")
                     if cfg.live_enabled:
                         raise PilotConflictError("single_dry_run_blocked_in_live", "Single dry-run is blocked when live_enabled=1")
-                if is_dry_only_pair(pair):
+                if mode == "DRY_RUN" and is_dry_only_pair(pair):
                     if (not single_dry and not cfg.dry_run) or cfg.live_enabled or is_pilot_env_live_allowed(self._env):
                         raise PilotConflictError("pilot_not_dry_run", f"{pair[0]} x {pair[1]} requires dry-only mode")
                 if single_dry or is_dry_only_pair(pair):
@@ -2115,13 +2263,16 @@ class PilotStore:
                 if mode == "LIVE":
                     if require_mode_armed and not cfg.live_enabled:
                         raise PilotConflictError("pilot_not_live", "Pilot live mode is not enabled")
-                    _, today_count, _, _ = self._today_counts_tx(ts)
-                    if today_count >= cfg.daily_limit:
-                        raise PilotPreconditionError(
-                            "daily_limit_reached",
-                            f"Daily pilot limit {today_count}/{cfg.daily_limit} reached ({bdate} {PILOT_TIMEZONE})",
-                            reasons=["daily_limit_reached"],
-                        )
+                    policy = self.live_policy()
+                    reason = self._daily_block(pair, ts, policy)
+                    if not live.cap(policy, pair) or (expected_policy is not None and policy != expected_policy):
+                        reason = 'live_policy_changed_or_disabled'
+                    if position is not None:
+                        reason = reason or live.risk_reason(position, self.positions())
+                    if reason:
+                        raise PilotPreconditionError(reason, reason, reasons=[reason])
+                    if position is not None:
+                        self._conn.execute('INSERT INTO pilot_positions VALUES(?,?)', (attempt_id,json.dumps(position)))
                 elif require_mode_armed and not cfg.dry_run and not single_dry:
                     raise PilotConflictError("pilot_not_dry_run", "Pilot dry_run mode is not enabled")
 
@@ -2147,6 +2298,9 @@ class PilotStore:
                         audit_dir,
                     ),
                 )
+                if decision:
+                    key, since, legs = decision
+                    self._decision_tx(key, since, mode, 'ATTEMPT', '', ts, match_name, market, legs, attempt_id)
                 self._conn.execute(
                     "UPDATE pilot_config SET active_attempt_id = ?, updated_at = ? WHERE id = 1",
                     (attempt_id, ts),
@@ -2445,7 +2599,9 @@ class PilotStore:
         """Keep durable per-episode reasons and the bounded recent UI window in one transaction."""
         with self._lock:
             now = self._now(skipped_at)
-            clean_key = sanitize_pilot_text(str(opportunity_key or ""))[:160]
+            clean_key = sanitize_pilot_text(str(opportunity_key or ""))
+            if len(clean_key) > 160:
+                clean_key = hashlib.sha256(str(opportunity_key).encode()).hexdigest()
             clean_match = sanitize_pilot_text(str(match_name or ""))[:160]
             clean_sport = sanitize_pilot_text(str(sport or ""))[:64]
             clean_market = sanitize_pilot_text(str(market or ""))[:96]

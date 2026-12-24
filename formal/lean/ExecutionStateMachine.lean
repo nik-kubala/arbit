@@ -2506,25 +2506,25 @@ def skLiveCapability : SkBookmaker → SkLiveCapability
       { onlineCancelSupported := true
         cancelWindowSec := some 60
         cancelConditional := false
-        liveAdapterUnlocked := false
+        liveAdapterUnlocked := true
         maxLegOrderRole := .either }
   | .tipsportSK =>
       { onlineCancelSupported := true
         cancelWindowSec := none
         cancelConditional := true
-        liveAdapterUnlocked := false
+        liveAdapterUnlocked := true
         maxLegOrderRole := .either }
   | .monacoBetSK =>
       { onlineCancelSupported := true
         cancelWindowSec := none
         cancelConditional := true
-        liveAdapterUnlocked := false
+        liveAdapterUnlocked := true
         maxLegOrderRole := .either }
   | .synottip =>
       { onlineCancelSupported := false
         cancelWindowSec := none
         cancelConditional := false
-        liveAdapterUnlocked := false
+        liveAdapterUnlocked := true
         maxLegOrderRole := .leg2Only }
 
 /-- R16 bookmaker rank on the 6 SK books (`storno.py:75-235`). -/
@@ -2860,10 +2860,10 @@ theorem skLiveCapability_contract_exact :
     (∀ b : SkBookmaker, ListMem b allSkBookmakers) ∧
     skLiveCapability .fortunaSK = ⟨true, some 600, false, true, .either⟩ ∧
     skLiveCapability .nikeSK = ⟨true, some 300, false, true, .either⟩ ∧
-    skLiveCapability .tipos = ⟨true, some 60, false, false, .either⟩ ∧
-    skLiveCapability .tipsportSK = ⟨true, none, true, false, .either⟩ ∧
-    skLiveCapability .monacoBetSK = ⟨true, none, true, false, .either⟩ ∧
-    skLiveCapability .synottip = ⟨false, none, false, false, .leg2Only⟩ ∧
+    skLiveCapability .tipos = ⟨true, some 60, false, true, .either⟩ ∧
+    skLiveCapability .tipsportSK = ⟨true, none, true, true, .either⟩ ∧
+    skLiveCapability .monacoBetSK = ⟨true, none, true, true, .either⟩ ∧
+    skLiveCapability .synottip = ⟨false, none, false, true, .leg2Only⟩ ∧
     (∀ b : SkBookmaker,
       let cap := skLiveCapability b
       let r := stornoRule b.toBookmaker
@@ -2890,13 +2890,11 @@ theorem skLiveCapability_synottip_only_non_cancellable (b : SkBookmaker) :
     ((skLiveCapability b).maxLegOrderRole = .leg2Only ↔ b = .synottip) := by
   cases b <;> decide
 
-/-- Every unlocked LIVE adapter bookmaker is online-cancellable and permitted as either leg
-    (specifically `{fortunaSK, nikeSK}`). -/
+/-- Unlocking submit never grants a non-cancellable bookmaker the first leg. -/
 theorem skLiveCapability_unlocked_subset_cancellable (b : SkBookmaker) :
-    ((skLiveCapability b).liveAdapterUnlocked = true →
-      (skLiveCapability b).onlineCancelSupported = true ∧
+    ((skLiveCapability b).onlineCancelSupported = true →
       (skLiveCapability b).maxLegOrderRole = .either) ∧
-    ((skLiveCapability b).liveAdapterUnlocked = true ↔ b = .fortunaSK ∨ b = .nikeSK) := by
+    (skLiveCapability b).liveAdapterUnlocked = true := by
   cases b <;> decide
 
 /-- Helper: an expired ticket deadline (`d ≤ nowTs`) forces `legCancelProtectionValid = false`. -/
@@ -3126,7 +3124,7 @@ private theorem liveTwoLegStep_preserves_inv (s : LiveTwoLegState) (op : LiveTwo
            have hcap : (skLiveCapability l1.bookmaker).onlineCancelSupported = true := hcond.1.1.1
            have hunl : (skLiveCapability l1.bookmaker).liveAdapterUnlocked = true := hcond.1.1.2
            have hrole : (skLiveCapability l1.bookmaker).maxLegOrderRole = .either :=
-             ((skLiveCapability_unlocked_subset_cancellable l1.bookmaker).1 hunl).2
+             (skLiveCapability_unlocked_subset_cancellable l1.bookmaker).1 hcap
            have hne : l1.bookmaker ≠ .synottip := by
              intro heq; rw [heq] at hcap; cases hcap
            refine ⟨?_, ?_⟩

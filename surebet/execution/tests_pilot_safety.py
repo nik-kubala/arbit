@@ -607,10 +607,15 @@ class TestStopBoundaries(unittest.TestCase):
 
     def test_lowered_limit_stops_before_first_intent(self) -> None:
         self.make_engine()
-        with self.during_prepare(lambda: self.store.update_config({"max_stake_eur": 2})):
+        def reduce_limit():
+            import json
+            p = self.store.live_policy()
+            p['books']['FortunaSK']['max_eur'] = 2
+            self.store._conn.execute('UPDATE pilot_policy SET settings=?', (json.dumps(p),))
+        with self.during_prepare(reduce_limit):
             result = self.engine.execute_opportunity(_make_opp())
         self.assertEqual(result.status, PilotAttemptStatus.ABORTED)
-        self.assertIn("stake_limit_reduced", result.reason)
+        self.assertIn("live_policy_changed", result.reason)
         self.assertEqual(self.fa.submit_calls + self.na.submit_calls, [])
         self.assertEqual(self.store.get_today_live_count(), 0)
 
@@ -713,7 +718,7 @@ class TestSessionPilotLocks(unittest.TestCase):
         # Attempt reservation stays pair-bound (leg1/leg2 constants untouched).
         self.assertEqual(PILOT_BOOKMAKERS, ("FortunaSK", "NikeSK"))
         with self.assertRaises(PilotValidationError):
-            validate_pilot_bookmaker("Tipos")
+            validate_pilot_bookmaker("Stake")
         self.assertEqual(len(SESSION_BOOKMAKERS), 7)
         # Boot reset still fail-closed after reopen.
         store.close()
@@ -805,10 +810,8 @@ class TestSessionPilotLocks(unittest.TestCase):
         }
         self.assertTrue({"idx_pilot_attempts_started", "idx_pilot_attempts_status"}.issubset(idx_names))
 
-        # Every non-FN pair is rejected for LIVE at both reserve_attempt and SQLite CHECK layers.
-        for pair in PILOT_DRY_PAIRS:
-            if pair == ("FortunaSK", "NikeSK"):
-                continue
+        # Roles forbidden regardless of session configuration, also in SQLite.
+        for pair in [('Synottip','Tipos'), ('Stake','NikeSK'), ('Tipos','Stake')]:
             with self.assertRaises(PilotValidationError):
                 store.reserve_attempt(
                     attempt_id=f"live-{pair[0]}-{pair[1]}",

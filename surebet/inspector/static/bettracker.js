@@ -9,7 +9,7 @@ const V2 = "/api/bettracker/v2";
 const HELPER = "http://127.0.0.1:18791/prefill";
 const FIELDS = ["bookmaker", "source", "fixture", "market_id", "selection_id", "outcome", "price",
   "event_name", "market_name", "selection_name", "native_start", "native_competition"];
-const BOOK_KEY_LABEL = { fortuna: "FortunaSK", nike: "NikeSK", tipos: "Tipos", synottip: "SYNOTtip", stake: "Stake", tipsport: "TipsportSK" };
+const BOOK_KEY_LABEL = { fortuna: "FortunaSK", nike: "NikeSK", tipos: "Tipos", synottip: "SYNOTtip", stake: "Stake", tipsport: "TipsportSK", monacobet: "MonacoBetSK" };
 const BOOKS = Object.keys(BOOK_KEY_LABEL); // backend BOOK_KEYS hodnoty; labely len na zobrazenie
 const BOOK_LABEL_TO_KEY = Object.fromEntries(Object.entries(BOOK_KEY_LABEL).map(([k, v]) => [v, k]));
 function bookKeyOf(displayOrKey) {

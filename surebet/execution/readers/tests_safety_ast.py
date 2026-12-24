@@ -53,6 +53,15 @@ def _is_python_script(path: Path) -> bool:
 class TestStaticSafetyAuditPackage(unittest.TestCase):
     """Verify the real ``surebet/execution/readers`` package passes with 0 violations."""
 
+    def test_supervised_adapter_boundary(self):
+        from surebet.execution.pilot_contracts import LIVE_CAPABILITIES
+        from surebet.execution.live_policy import valid_pair
+        self.assertEqual({k for k, v in LIVE_CAPABILITIES.items() if v.live_adapter_unlocked},
+                         {'FortunaSK','NikeSK','Tipos','TipsportSK','MonacoBetSK','Synottip'})
+        for book in LIVE_CAPABILITIES:
+            self.assertFalse(valid_pair(('Synottip',book), 'LIVE'))
+            self.assertFalse(valid_pair((book,'Stake'), 'LIVE'))
+
     def test_readers_package_passes_zero_violations(self) -> None:
         extra: tuple[Path, ...] = (
             tuple(sorted(p for p in PILOT_BIN_DIR.iterdir() if _is_python_script(p)))

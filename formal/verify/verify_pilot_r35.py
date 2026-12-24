@@ -84,10 +84,10 @@ class LeanSkCap:
 LEAN_SK_CAPS: dict[str, LeanSkCap] = {
     "FortunaSK": LeanSkCap(True, 600, False, True, "EITHER", 1),
     "NikeSK": LeanSkCap(True, 300, False, True, "EITHER", 2),
-    "Tipos": LeanSkCap(True, 60, False, False, "EITHER", 3),
-    "TipsportSK": LeanSkCap(True, None, True, False, "EITHER", 4),
-    "MonacoBetSK": LeanSkCap(True, None, True, False, "EITHER", 4),
-    "Synottip": LeanSkCap(False, None, False, False, "LEG2_ONLY", 5),
+    "Tipos": LeanSkCap(True, 60, False, True, "EITHER", 3),
+    "TipsportSK": LeanSkCap(True, None, True, True, "EITHER", 4),
+    "MonacoBetSK": LeanSkCap(True, None, True, True, "EITHER", 4),
+    "Synottip": LeanSkCap(False, None, False, True, "LEG2_ONLY", 5),
 }
 
 LEAN_ENV_TRUTHY: frozenset[str] = frozenset({"1", "true", "yes", "on"})
@@ -458,8 +458,8 @@ def run_spec_only_r35_suites(stats: Any) -> dict[str, Any]:
     sa.check(set(LEAN_SK_CAPS) == set(SK_BOOKS), suite1, "sk_set", "SK book set mismatch")
     sa.check("Stake" not in LEAN_SK_CAPS, suite1, "stake_excluded", "Stake must be excluded")
     for b, cap in LEAN_SK_CAPS.items():
-        if cap.live_adapter_unlocked:
-            sa.check(cap.online_cancel_supported, suite1, f"unlocked:{b}", "unlocked book must be cancellable")
+        if cap.max_leg_order_role == "EITHER":
+            sa.check(cap.online_cancel_supported, suite1, f"unlocked:{b}", "first leg must be cancellable")
         if not cap.online_cancel_supported:
             sa.check(b == "Synottip" and cap.max_leg_order_role == "LEG2_ONLY", suite1, f"non_cancel:{b}", "only Synottip non-cancellable")
     for a, b in itertools.permutations(SK_BOOKS, 2):
@@ -721,17 +721,14 @@ def _suite_r35_1_capability(sa: _StatsAdapter) -> None:
                 ticket_storno_deadline_at=now if sb_lbl == "expired" else now + 30.0,
             )
             dec = PilotGate.evaluate(replace(base_opp, legs=(l1, l2)), allow_unverified_pilot=False, max_stake_eur=15, now_ts=now, dry_run=False)
-            is_pilot_pair = {a, b} == {"FortunaSK", "NikeSK"}
-            if not is_pilot_pair:
-                sa.check(not dec.allowed and "pilot_pair_not_allowed" in dec.blocks, suite, f"gate_pair:{a}/{b}:{sa_lbl}/{sb_lbl}", f"non-pilot allowed: {dec}")
-            elif dec.allowed:
-                assert dec.leg1 is not None
-                sa.check(dec.leg1.bookmaker == "FortunaSK", suite, f"gate_leg1:{a}/{b}:{sa_lbl}/{sb_lbl}", f"leg1={dec.leg1.bookmaker}")
-                f_state = sa_lbl if a == "FortunaSK" else sb_lbl
-                sa.check(f_state == "valid", suite, f"gate_prot:{a}/{b}:{sa_lbl}/{sb_lbl}", f"unprotected FortunaSK allowed: {f_state}")
+            expected = lean_plan_live_legs(*(
+                LeanLegCandidate(l.bookmaker, False, l.storno_verified, l.storno_activated,
+                                 l.event_start_at, l.ticket_storno_deadline_at) for l in (l1, l2)), now)
+            actual = (dec.leg1.bookmaker, dec.leg2.bookmaker) if dec.allowed else None
+            sa.check(actual == expected, suite, f"gate_pair:{a}/{b}:{sa_lbl}/{sb_lbl}",
+                     f"py={actual} lean={expected} blocks={dec.blocks}")
             if dec.allowed and dec.leg1 is not None:
                 sa.check(dec.leg1.bookmaker != "Synottip", suite, f"gate_syn:{a}/{b}", "Synottip allowed as leg1")
-
     # 4. Real PilotLedgerBridge Synottip-as-Leg1 rejections & Leg-2 acceptance + PilotStore locked-adapter check
     with _real_tmpdir("r35_1_led_") as td:
         tmp = Path(os.path.realpath(td))
@@ -800,8 +797,8 @@ def _suite_r35_1_capability(sa: _StatsAdapter) -> None:
         finally:
             ledger.close()
 
-    # PilotStore schema CHECK AND claim_submit reject every locked adapter
-    for book in (b for b in SK_BOOKS if not LEAN_SK_CAPS[b].live_adapter_unlocked):
+    # PilotStore schema CHECK AND claim_submit reject forbidden Leg 1
+    for book in ("Stake", "Synottip"):
         with _real_tmpdir("r35_1_claim_") as td:
             tmp = Path(os.path.realpath(td))
             env = {PHASE_B_LIVE_EXECUTION_ENV: "1"}
@@ -814,7 +811,7 @@ def _suite_r35_1_capability(sa: _StatsAdapter) -> None:
                     None, None, None, None, None, None, None, None,
                     0, "NONE", 0, 0, "test", None, "{}",
                 )
-                # 1) Stock SQLite STRICT CHECK constraint refuses non-(FortunaSK, NikeSK) LIVE attempt
+                # 1) Stock SQLite STRICT CHECK constraint refuses forbidden first legs
                 ddl_blocked = False
                 try:
                     with store._lock, store._conn:
@@ -826,7 +823,7 @@ def _suite_r35_1_capability(sa: _StatsAdapter) -> None:
                     ddl_blocked = True
                 sa.check(ddl_blocked, suite, f"claim_ddl_check:{book}", "pilot_attempts CHECK must block locked LIVE leg1")
 
-                # 2) Even if CHECK constraint is absent, claim_submit() itself rejects live_adapter_unlocked=False
+                # 2) Even if CHECK constraint is absent, claim_submit() itself rejects forbidden first legs
                 with store._lock, store._conn:
                     store._conn.execute("PRAGMA foreign_keys=OFF")
                     store._conn.execute("DROP TABLE pilot_submit_intents")
@@ -1082,21 +1079,25 @@ def _suite_r35_2_ledger(sa: _StatsAdapter) -> None:
             sa.check(res.status == PilotAttemptStatus.HEDGED, suite, "caps:seed_hedged", res.reason)
             exposure = engine.ledger_bridge.exposure_cents()
             total_exp = sum(exposure.values())
+            store.update_config({'mode': 'dry_run'})
             for book in SK_BOOKS:
                 store.set_exposure_limit(book, exposure[book] + 100)
                 sa.check(store.submit_block("cap-new", exposure, {book: 100}) == "", suite, f"caps:{book}:exact", "cap exact must pass")
                 sa.check(store.submit_block("cap-new", exposure, {book: 101}) == f"exposure_limit:{book}", suite, f"caps:{book}:plus1", "cap+1 must block")
-                store.set_exposure_limit(book, store._exposure_ceiling(book))
+                store.set_exposure_limit(book, 12500)
             store.set_exposure_limit("GLOBAL", total_exp + 200)
             sa.check(store.submit_block("cap-glob", exposure, {"FortunaSK": 100, "NikeSK": 100}) == "", suite, "caps:GLOBAL:exact", "GLOBAL exact must pass")
             sa.check(store.submit_block("cap-glob", exposure, {"FortunaSK": 100, "NikeSK": 101}) == "exposure_limit:GLOBAL", suite, "caps:GLOBAL:plus1", "GLOBAL+1 must block")
             # Real engine check against GLOBAL and per-book caps
             store.set_exposure_limit("GLOBAL", total_exp)
-            blocked_res = engine.execute_opportunity(eng._make_opp(opp_id="cap-eng-g", now_ts=now), now_ts=now)
+            store.update_config({'mode': 'live'})
+            blocked_res = engine.execute_opportunity(eng._make_opp(opp_id="cap-eng-g", fixture_suffix='g', home='Gamma', leg1_home='Gamma', leg2_home='Gamma', now_ts=now), now_ts=now)
             sa.check("exposure_limit:GLOBAL" in blocked_res.reason, suite, "caps:engine_GLOBAL", f"got {blocked_res.reason}")
-            store.set_exposure_limit("GLOBAL", store._exposure_ceiling("GLOBAL"))
+            store.update_config({'mode': 'dry_run'})
+            store.set_exposure_limit("GLOBAL", 40000)
             store.set_exposure_limit("NikeSK", exposure["NikeSK"])
-            blocked_n = engine.execute_opportunity(eng._make_opp(opp_id="cap-eng-n", now_ts=now), now_ts=now)
+            store.update_config({'mode': 'live'})
+            blocked_n = engine.execute_opportunity(eng._make_opp(opp_id="cap-eng-n", fixture_suffix='n', home='Nu', leg1_home='Nu', leg2_home='Nu', now_ts=now), now_ts=now)
             sa.check("exposure_limit:NikeSK" in blocked_n.reason, suite, "caps:engine_NikeSK", f"got {blocked_n.reason}")
             sa.check(len(fa.submit_calls) == 1, suite, "caps:engine_no_extra_submits", f"submits={len(fa.submit_calls)}")
             seqs += 1

@@ -93,7 +93,7 @@ LIVE_CAPABILITIES = MappingProxyType({
         rule.is_verified_online_cancellable,
         rule.window_seconds if rule.is_verified_online_cancellable else None,
         rule.online_conditional,
-        book in PILOT_BOOKMAKERS_SET,
+        True,
         "EITHER" if rule.is_verified_online_cancellable else "LEG2_ONLY",
     )
     for book in ("FortunaSK", "NikeSK", "Tipos", "TipsportSK", "Synottip", "MonacoBetSK")
@@ -101,7 +101,7 @@ LIVE_CAPABILITIES = MappingProxyType({
 })
 
 # Canonical session books (ordered): manual login/check/logout/headless sessions.
-# LIVE submit stays strictly PILOT_BOOKMAKERS. DRY-RUN allows all 15 pairs of the six Slovak books, never Stake.
+# Stable DRY-RUN order. LIVE requires policy authorization and separately plans protection.
 # Order is leg order: Synottip has no online storno, so it is always the second leg.
 PILOT_DRY_PAIRS: tuple[tuple[str, str], ...] = tuple(
     combinations(("FortunaSK", "NikeSK", "Tipos", "TipsportSK", "MonacoBetSK", "Synottip"), 2)
@@ -109,14 +109,13 @@ PILOT_DRY_PAIRS: tuple[tuple[str, str], ...] = tuple(
 
 
 def is_dry_only_pair(pair: tuple[str, str] | list[str]) -> bool:
-    """True when either leg is outside PILOT_BOOKMAKERS (strictly DRY-RUN only)."""
+    """Compatibility grouping for extended rehearsal and manual-only reversal."""
     return any(b in NON_LIVE_BOOKMAKERS for b in pair)
-
 
 def pilot_pair(books, *, dry_run: bool) -> tuple[str, str] | None:
     if len(books) != 2:
         return None
-    for pair in PILOT_DRY_PAIRS if dry_run is True else (PILOT_BOOKMAKERS,):
+    for pair in PILOT_DRY_PAIRS:
         if pair[0] in books and pair[1] in books:
             return pair
     return None
@@ -409,11 +408,11 @@ class PilotAdapterAnomalyError(PilotError):
 
 def validate_pilot_bookmaker(bookmaker: Any) -> str:
     """Strictly validate exact canonical pilot bookmaker ('FortunaSK' or 'NikeSK' ONLY)."""
-    if not isinstance(bookmaker, str) or bookmaker not in PILOT_BOOKMAKERS_SET:
+    if not isinstance(bookmaker, str) or bookmaker not in LIVE_CAPABILITIES:
         raise PilotValidationError(
             "invalid_bookmaker",
             f"Unsupported pilot bookmaker: {bookmaker!r}",
-            extra={"allowed": list(PILOT_BOOKMAKERS)},
+            extra={"allowed": list(LIVE_CAPABILITIES)},
         )
     return bookmaker
 
@@ -638,6 +637,8 @@ def sanitize_pilot_text(value: str) -> str:
     """Hardened secret redactor covering proxy URLs, Telegram tokens, Basic/Bearer, Cookie, X-API-Key, DOM/JSON secrets, 64-hex keys."""
     if not isinstance(value, str) or not value:
         return value
+    if re.search(r'(?i)insufficient_balance\s*:', value):
+        return 'insufficient_balance:<REDACTED>'
     out = _TG_API_BOT_URL_RE.sub("https://api.telegram.org/bot<REDACTED>", value)
     out = _URL_USERINFO_RE.sub(r"\1<REDACTED>@", out)
     out = _JWT_EXT_RE.sub("<REDACTED_JWT>", out)
@@ -970,7 +971,7 @@ class PilotPrepareRequest:
         validate_session_bookmaker(self.bookmaker)
         if not isinstance(self.leg_role, LegRole):
             raise TypeError("leg_role must be a LegRole")
-        require_strict_int(self.stake_cents, "stake_cents", min_val=1, max_val=PILOT_HARD_MAX_STAKE_CENTS)
+        require_strict_int(self.stake_cents, "stake_cents", min_val=1, max_val=4500)
         object.__setattr__(self, "expected_odds", coerce_exact_odds(self.expected_odds, "expected_odds"))
         if self.min_acceptable_odds is not None:
             object.__setattr__(
@@ -1070,7 +1071,7 @@ class PilotSubmitRequest:
         validate_pilot_bookmaker(self.bookmaker)
         if not isinstance(self.leg_role, LegRole):
             raise TypeError("leg_role must be a LegRole")
-        require_strict_int(self.stake_cents, "stake_cents", min_val=1, max_val=PILOT_HARD_MAX_STAKE_CENTS)
+        require_strict_int(self.stake_cents, "stake_cents", min_val=1, max_val=4500)
         if self.stake_cents % 100 != 0:
             raise ValueError(f"Pilot submit stake_cents must be whole euros (multiple of 100), got {self.stake_cents}")
         object.__setattr__(self, "expected_odds", coerce_exact_odds(self.expected_odds, "expected_odds"))

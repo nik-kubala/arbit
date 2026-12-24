@@ -1,4 +1,4 @@
-// Automat (Fortuna × Niké) — R21 Micro-Pilot & Session Management pre preview.html (BetTracker).
+// Automat · SK — R21 Micro-Pilot & Session Management pre preview.html (BetTracker).
 // Prísne ohraničené pod odomknutým BetTrackerom: žiadne heslá v UI, žiadne ukladanie kľúča,
 // všetky snímky obrazovky načítané cez Bearer fetch -> blob: URL s okamžitým revokeObjectURL() pri zamknutí.
 import { h, render, clear, fmt, ico, btn, bookBadge } from "./core.js";
@@ -1374,6 +1374,7 @@ export function normalizePilotStatus(raw) {
     dryRun: mode.isDryRun,
     todayCount,
     todayDryRunCount,
+    livePolicy: data.live_policy, enabledBooks: data.enabled_books,
     dailyLimit,
     maxStakeEur,
     allowUnverified,
@@ -1414,7 +1415,8 @@ export function evaluateLiveToggleGate(statusModel) {
 
   if (statusModel.mode?.isHalted) addBlocker("halted");
   if (statusModel.masterEnvLiveAllowed !== true) addBlocker("master_env_disabled");
-  for (const bk of PILOT_BOOKS) {
+  const enabled = statusModel.enabledBooks || PILOT_BOOKS;
+  for (const bk of enabled) {
     if (statusModel.sessions?.[bk]?.manualVncRequired) addBlocker(`session_${bk}_manual_vnc_required`);
     if (!statusModel.sessions?.[bk]?.loggedIn) addBlocker(`session_${bk}_not_logged_in`);
     if (statusModel.sessions?.[bk]?.sessionStale) addBlocker(`session_${bk}_stale`);
@@ -1424,9 +1426,9 @@ export function evaluateLiveToggleGate(statusModel) {
   for (const b of statusModel.enableLiveBlockers || []) addBlocker(b);
 
   if (blockers.length > 0 || statusModel.canEnableLive === false) {
-    const manualVncBooks = PILOT_BOOKS.filter((bk) => blockers.includes(`session_${bk}_manual_vnc_required`));
-    const missingBooks = PILOT_BOOKS.filter((bk) => blockers.includes(`session_${bk}_not_logged_in`));
-    const staleBooks = PILOT_BOOKS.filter((bk) => blockers.includes(`session_${bk}_stale`));
+    const manualVncBooks = enabled.filter((bk) => blockers.includes(`session_${bk}_manual_vnc_required`));
+    const missingBooks = enabled.filter((bk) => blockers.includes(`session_${bk}_not_logged_in`));
+    const staleBooks = enabled.filter((bk) => blockers.includes(`session_${bk}_stale`));
     let reasonSk = "";
     if (blockers.includes("halted")) {
       reasonSk = BLOCKER_LABELS_SK.halted;
@@ -1460,6 +1462,11 @@ export function evaluateLiveToggleGate(statusModel) {
 }
 
 export function buildLiveConfirmSummary(statusModel) {
+  if (statusModel?.livePolicy) {
+    const p = statusModel.livePolicy;
+    return `Min. ROI ${p.min_roi_bp/100} % · expozícia ${p.global_eur} € · ` + Object.entries(p.books).filter(([,v])=>v.enabled)
+      .map(([b,v])=>`${b}: ${v.daily}/deň, ${v.max_eur} €, expozícia ${v.exposure_eur} €`).join(' · ');
+  }
   const stake = Number.isFinite(Number(statusModel?.maxStakeEur)) && Number(statusModel.maxStakeEur) > 0
     ? Number(statusModel.maxStakeEur)
     : DEFAULT_MAX_STAKE_EUR;
@@ -1815,6 +1822,7 @@ export function createPilotController({
 
   function wipe() {
     gen += 1;
+    historySeq++; decisions = draft = null; filters = {}; historyOpen = limitsOpen = saving = false; policyMessage = '';
     statusEpoch += 1;
     detailSeq += 1;
     abortPendingStatusRefresh();
@@ -2288,7 +2296,7 @@ export function createPilotController({
       title: `Odhlásiť účet ${bk}?`,
       summary: PILOT_BOOKS.includes(bk)
         ? `Vymaže uložené session cookies pre ${bk} na proxmox2 a prepne mikro-pilot na OFF.`
-        : `Vymaže uložené session cookies pre ${bk}. Exekúcia zostáva len FortunaSK × NikeSK.`,
+        : `Vymaže uložené session cookies pre ${bk}.`,
       note: PILOT_BOOKS.includes(bk)
         ? "Po odhlásení nebude mikro-pilot aktívny, kým sa znova neprihlásiš cez VNC."
         : "Po odhlásení táto relácia nebude aktívna, kým sa znova neprihlásiš cez VNC.",
@@ -2322,7 +2330,7 @@ export function createPilotController({
         ? { tone: "warn", text: `Odhlásenie ${bk} nie je potvrdené. Obnov stav.` }
         : { tone: "ok", text: PILOT_BOOKS.includes(bk)
           ? `Účet ${bk} bol odhlásený, cookies vymazané a mikro-pilot je OFF.`
-          : `Účet ${bk} bol odhlásený a cookies vymazané (exekúcia: FortunaSK × NikeSK).` };
+          : `Účet ${bk} bol odhlásený a cookies vymazané.` };
     } catch (err) {
       if (localGen !== gen || reqEpoch !== statusEpoch || err?.aborted || err?.stale || err?.locked || err?.status === 401 || err?.status === 403) return;
       feedback = { tone: "bad", text: `Odhlásenie ${bk} zlyhalo: ${err?.message || "chyba"}` };
@@ -3219,7 +3227,7 @@ export function createPilotController({
     }
   }
 
-  // ---------------------------------------------------------------------------------------------- vykreslenie hlavnej sekcie „Automat (Fortuna × Niké)“
+  // ---------------------------------------------------------------------------------------------- vykreslenie hlavnej sekcie „Automat · SK“
 
   function triggerCopyFeedback(key, text) {
     return async () => {
@@ -3399,6 +3407,87 @@ export function createPilotController({
       busyAction === "emergency-stop" ? "Zastavujem…" : "NÚDZOVÝ STOP");
   }
 
+  let draft = null, decisions = null, historyOpen = false, limitsOpen = false;
+  let filters = {}, historySeq = 0, policyMessage = '', saving = false;
+
+  async function historyPage(offset = 0) {
+    const seq = ++historySeq;
+    const query = new URLSearchParams({ offset });
+    for (const [k,v] of Object.entries(filters)) if (v.trim()) query.set(k,v.trim());
+    try {
+      const page = await pilotRequest('GET', `/api/pilot/history?${query}`);
+      if (seq === historySeq) decisions = { ...page, offset };
+    } catch {
+      if (seq === historySeq) decisions = { failed: true };
+    }
+    if (seq === historySeq) notify();
+  }
+
+  function renderHistory() {
+    const page = decisions;
+    return h('details', {class:'p-pl-controls45', open:historyOpen, ontoggle:e=>{
+      historyOpen = e.target.open;
+      if (historyOpen && !decisions) historyPage();
+    }}, h('summary','História automatizácie'),
+    h('form', {onsubmit:e=>{e.preventDefault(); historyPage();}},
+      ...Object.entries({bookmaker:'Stávkovka',match:'Zápas',status:'Stav',reason:'Dôvod'}).map(([field,label])=>
+        h('label',label,h('input',{type:'search',maxlength:128,value:filters[field] || '',oninput:e=>{filters[field]=e.target.value;}}))),
+      h('button',{type:'submit'},'Filtrovať / obnoviť')),
+    page?.failed ? h('p',{role:'alert'},'História nie je dostupná.') : null,
+    page?.errors ? h('p',{role:'alert'},`Chyby zápisu: ${page.errors}`) : null,
+    page?.rows?.length === 0 ? h('p','Bez výsledkov.') : null,
+    ...(page?.rows || []).map(row=>h('details',{},
+      h('summary',`${new Date(row.last_at*1000).toLocaleString('sk')} · ${row.mode} · ${row.match_name} · ${row.market} · ${row.books} · ${row.result || row.status} · ${row.reason || '–'} ×${row.repeats}`),
+      ...(row.legs || []).map(leg=>h('div',{}, h('strong',leg.bookmaker),
+        ` · kurz ${leg.expected_odds ?? '–'} → ${leg.observed_odds ?? '–'} · centy ${leg.planned_cents ?? '–'} → ${leg.observed_cents ?? '–'} · ${leg.error || leg.outcome || leg.submit || '–'}`)),
+      h('pre',JSON.stringify(row,null,2)))),
+    page?.offset ? h('button',{onclick:()=>historyPage(page.offset-50)},'Predošlé') : null,
+    page?.more ? h('button',{onclick:()=>historyPage(page.offset+50)},'Ďalšie') : null);
+  }
+
+  async function saveLimits() {
+    if (saving || !draft) return;
+    const epoch = gen;
+    saving = true;
+    notify();
+    try {
+      const response = await pilotRequest('POST','/api/pilot/live-policy',{body:draft});
+      if (epoch !== gen) return;
+      abortPendingStatusRefresh();
+      applyStatusPayload(response);
+      draft = null;
+      policyMessage = 'Uložené. Režim sa nezmenil.';
+    } catch {
+      if (epoch === gen) policyMessage = 'Neuložené. Skontroluj limity a či je LIVE vypnutý a automat voľný.';
+    } finally {
+      if (epoch === gen) { saving = false; notify(); }
+    }
+  }
+
+  function renderLimits(st) {
+    if (!st.livePolicy) return null;
+    const policy = draft || structuredClone(st.livePolicy);
+    function change(target,key,value) { target[key] = value; draft = policy; policyMessage = ''; }
+    function field(target,key,label,min,max,scale=1) {
+      return h('label',label,h('input',{type:'number',min,max,step:1/scale,required:true,
+        value:target[key]/scale,oninput:e=>change(target,key,Math.round(e.target.valueAsNumber*scale))}));
+    }
+    return h('details',{class:'p-pl-controls45', open:limitsOpen, ontoggle:e=>{limitsOpen=e.target.open;}},
+      h('summary','LIVE · stávkovky a limity'),
+      h('p','Predvoľba upraví počet stávok a spoločný vklad. Platí nižší limit dvojice. Najviac dve arbitráže na zápas. SYNOTtip iba druhý. Pri nejasnom výsledku STOP a ručná kontrola.'),
+      h('form',{onsubmit:e=>{e.preventDefault(); saveLimits();}},h('fieldset',{disabled:saving || st.liveEnabled || !!statusError},
+        ...[[5,25],[8,30],[10,35],[15,45]].map(([daily,max_eur],i)=>h('button',{type:'button',onclick:()=>{
+          for (const row of Object.values(policy.books)) Object.assign(row,{daily,max_eur});
+          draft=policy; policyMessage=''; notify();
+        }},`Týždeň ${i+1} · ${daily} / ${max_eur} €`)),
+        h('div',{},field(policy,'min_roi_bp','Min. ROI %',1,100,100),field(policy,'global_eur','Celková expozícia €',0,10000)),
+        ...Object.entries(policy.books).map(([book,row])=>h('div',{},
+          h('label',h('input',{type:'checkbox',checked:row.enabled,onchange:e=>change(row,'enabled',e.target.checked)}),book),
+          field(row,'daily','Denne',1,100), field(row,'max_eur','Spolu €',2,45),field(row,'exposure_eur','Expozícia €',0,4500))),
+        h('button',{type:'submit'},'Uložiť limity'),h('button',{type:'button',onclick:()=>{draft=null; policyMessage=''; notify();}},'Zahodiť zmeny'))),
+      h('p',{role:'status'},policyMessage));
+  }
+
   function renderSection() {
     if (!isUnlocked()) return null;
 
@@ -3413,7 +3502,7 @@ export function createPilotController({
       : liveGate();
     const liveSwitchDisabled = Boolean(busyAction) || (!st.liveEnabled && !gate.allowed);
     const dryRunSwitchDisabled = Boolean(busyAction) || !verified || Boolean(mode.isHalted);
-    const limitReached = !mode.isDryRun && st.todayCount >= st.dailyLimit;
+    const limitReached = !st.livePolicy && !mode.isDryRun && st.todayCount >= st.dailyLimit;
     const maxStakeStr = Number.isInteger(st.maxStakeEur) ? String(st.maxStakeEur) : st.maxStakeEur.toFixed(2).replace(".", ",");
     const sectionStateCls = mode.isLive ? "is-live" : mode.isHalted ? "is-halted" : "";
 
@@ -3438,7 +3527,7 @@ export function createPilotController({
       : null;
 
     const unverifiedTipId = "p-pl-unverified-tip";
-    const unverifiedTooltipText = "Povolí mikro-pilot (FortunaSK × NikeSK) aj pre neoverené pravidlá vyhodnotenia a diagnostickú identitu zápasu (s upozornením v Telegrame). Páry označené ako INCOMPATIBLE a zablokované nezhody zápasov zostávajú natrvalo zablokované.";
+    const unverifiedTooltipText = "Povolí iba DRY-RUN aj pre neoverené pravidlá vyhodnotenia a diagnostickú identitu zápasu (s upozornením v Telegrame). Páry označené ako INCOMPATIBLE a zablokované nezhody zápasov zostávajú natrvalo zablokované.";
     const unverifiedCheckbox = h("input", {
       type: "checkbox",
       id: "p-pl-allow-unverified",
@@ -3499,7 +3588,6 @@ export function createPilotController({
         h("span", { class: "p-pl-last-skip-time" }, st.lastSkip.skippedAtText))
       : null;
 
-    const hasExtraWarmBooks = Object.keys(st.warmPool?.browsers || {}).some((bk) => !PILOT_BOOKS.includes(bk));
     const warmPoolDisp = deriveWarmPoolDisplay(st.warmPool);
     const warmPoolToneCls = warmPoolDisp.tone === "ok"
       ? "is-warm-ok"
@@ -3555,6 +3643,8 @@ export function createPilotController({
               gate.reasonSk)
             : null)),
       lastSkipRow,
+      ...(st.enableLiveBlockers || []).filter(b=>b.startsWith('ledger_')).map(b=>h('div',{role:'alert'},'LIVE blokované · účet EUR: '+b)),
+      renderLimits(st), renderHistory(),
       h("div", { class: "p-pl-metrics-row" },
         h("div", { class: "p-pl-pills" },
           h("span", {
@@ -3562,20 +3652,18 @@ export function createPilotController({
             "data-pilot-metric": "daily",
           }, ...(mode.isDryRun
             ? ["Dnes: ", h("strong", String(st.todayDryRunCount)), " (bez limitu v DRY-RUN)"]
-            : ["Dnes: ", h("strong", `${st.todayCount} / ${st.dailyLimit}`), " arbitráží"])),
+            : ["Dnes: ", h("strong", st.livePolicy ? String(st.todayCount) : `${st.todayCount} / ${st.dailyLimit}`), " arbitráží"])),
           h("span", {
             class: "p-pl-metric-pill",
             "data-pilot-metric": "max-stake",
-          }, "Max vklad: ", h("strong", `${maxStakeStr} €`)),
+          }, st.livePolicy && !mode.isDryRun ? buildLiveConfirmSummary(st) : `Max vklad: ${maxStakeStr} €`),
           h("span", {
             class: `p-pl-metric-pill p-pl-warm-pill ${warmPoolToneCls} ${warmPoolDisp.state === "warming" ? "is-warming" : ""}`.trim(),
             "data-pilot-metric": "warm-pool",
             "data-warm-pool-state": warmPoolDisp.state,
             "data-warm-pool-tone": warmPoolDisp.tone,
-            "data-warm-scope": "pair-only",
-            title: hasExtraWarmBooks
-              ? `${warmPoolDisp.tooltip} · Live len FortunaSK × NikeSK · DRY-RUN: všetkých 15 dvojíc 6 SK stávkoviek.`
-              : `${warmPoolDisp.tooltip} · Warm a live len FortunaSK × NikeSK · DRY-RUN: všetkých 15 dvojíc 6 SK stávkoviek.`,
+            "data-warm-scope": "sk",
+            title: `${warmPoolDisp.tooltip} · LIVE podľa limitov SK · DRY-RUN: všetkých 15 dvojíc 6 SK stávkoviek.`,
           },
             h("span", { class: `dot ${warmPoolDotCls}`.trim(), "aria-hidden": "true" }),
             h("span", `${warmPoolDisp.labelPrefix} `),
@@ -3638,7 +3726,7 @@ export function createPilotController({
           h("div", { class: "p-pl-resilience-item" },
             h("label", {
               class: "p-pl-check-label",
-              title: `Pravidelne udržiava všetkých 7 prihlásených relácií nažive (každých ${keepaliveIntervalMin} min, sériovo bez prekryvu). Warm, auto-relogin a live exekúcia zostávajú len pre FortunaSK × NikeSK.`,
+              title: `Pravidelne udržiava všetkých 7 prihlásených relácií nažive (každých ${keepaliveIntervalMin} min, sériovo bez prekryvu). LIVE len pre povolené SK účty.`,
             },
               keepaliveCheckbox,
               h("span", "Automatické udržiavanie relácií")),
@@ -3710,12 +3798,12 @@ export function createPilotController({
       class: `card p-pl-section ${sectionStateCls}`.trim(),
       id: "p-bt-pilot-section",
       "data-pilot-mode": badge.code,
-      "aria-label": "Automat (Fortuna × Niké)",
+      "aria-label": "Automat · SK",
     },
       h("div", { class: "p-pl-head" },
         h("div", { class: "p-pl-title-wrap" },
-          h("h3", { class: "p-pl-title" }, "Automat (Fortuna × Niké)"),
-          h("p", { class: "p-pl-sub" }, "Sedem prihlásených relácií cez VNC (keep-alive s rozostupom) · DRY-RUN všetkých 15 dvojíc 6 SK stávkoviek · live len FortunaSK × NikeSK · forenzný audit klikov")),
+          h("h3", { class: "p-pl-title" }, "Automat · SK"),
+          h("p", { class: "p-pl-sub" }, "Sedem prihlásených relácií cez VNC (keep-alive s rozostupom) · DRY-RUN všetkých 15 dvojíc 6 SK stávkoviek · LIVE podľa limitov SK · forenzný audit klikov")),
         h("div", { class: "p-pl-head-controls" },
           h("span", {
             class: "p-pl-mode-badge",

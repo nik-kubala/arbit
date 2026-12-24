@@ -94,6 +94,7 @@ T0 = _ts_sk(2026, 12, 16, 12, 0, 0)
 def _make_opp(
     *,
     opp_id: str = "opp-1",
+    fixture_suffix: str = "",
     book1: str = PILOT_LEG1_BOOKMAKER,
     book2: str = PILOT_LEG2_BOOKMAKER,
     price1: str | Decimal = "2.15",
@@ -141,7 +142,7 @@ def _make_opp(
         bookmaker=book1,
         price=price1,
         outcome=leg1_outcome,
-        fixture="fx-f-101",
+        fixture="fx-f-101" + fixture_suffix,
         market_id="mkt-f-1",
         selection_id="sel-f-1",
         confirmed_at=(now_ts - 1.0) if leg1_confirmed_at is None else leg1_confirmed_at,
@@ -160,7 +161,7 @@ def _make_opp(
         bookmaker=book2,
         price=price2,
         outcome=leg2_outcome,
-        fixture="fx-n-202",
+        fixture="fx-n-202" + fixture_suffix,
         market_id="mkt-n-1",
         selection_id="sel-n-2",
         confirmed_at=(now_ts - 1.0) if leg2_confirmed_at is None else leg2_confirmed_at,
@@ -200,7 +201,7 @@ def _make_opp(
 
 
 def _test_ledger(tmp, clock):
-    path = Path(tmp) / "bettracker.sqlite3"
+    path = Path(tmp).resolve() / "bettracker.sqlite3"
     new = not path.exists()
     os.chmod(tmp, 0o700)
     now = lambda: int(clock() * 1_000_000)
@@ -241,8 +242,9 @@ def _setup_live_engine(
     ledger_bridge: Any = None
     telegram_notifier: Any = None
 
-    if with_real_ledger_and_telegram:
+    if arm_live or with_real_ledger_and_telegram:
         bt_ledger, ledger_bridge = _test_ledger(tmp, clock)
+    if with_real_ledger_and_telegram:
         telegram_notifier = PilotTelegramNotifier(transport=lambda text: (sent_msgs.append(text) or ("successes", True)), clock=clock)
 
     engine = PilotEngine(
@@ -271,6 +273,14 @@ def _setup_live_engine(
                 now_ts=clock(),
             )
         patch: dict[str, Any] = {"mode": "live", "allow_unverified_pilot": allow_unverified, "max_stake_eur": max_stake_eur}
+        if allow_unverified:
+            try:
+                engine.update_config(patch, now_ts=clock())
+            except PilotPreconditionError as exc:
+                assert 'unverified_override_live_forbidden' in exc.reasons
+            else:
+                raise AssertionError('unsafe LIVE override')
+            patch['allow_unverified_pilot'] = False
         engine.update_config(patch, now_ts=clock())
 
     # Standalone simulations have a fixed snapshot unless a test supplies a moving one.
@@ -342,7 +352,7 @@ class TestWholeEuroAllocAndGate(unittest.TestCase):
         self.assertEqual(dec.leg2.bookmaker, PILOT_LEG2_BOOKMAKER)
 
         # Reject any other bookmaker pair
-        for bad_pair in (("FortunaSK", "Tipos"), ("NikeSK", "TipsportSK"), ("FortunaSK", "Synottip"), ("Stake", "NikeSK"), ("FortunaSK", "FortunaSK")):
+        for bad_pair in (("Stake", "NikeSK"), ("FortunaSK", "FortunaSK")):
             d_bad = PilotGate.evaluate(_make_opp(book1=bad_pair[0], book2=bad_pair[1]), allow_unverified_pilot=True, max_stake_eur=15, now_ts=T0)
             self.assertFalse(d_bad.allowed)
             self.assertIn("pilot_pair_not_allowed", d_bad.blocks)
@@ -512,11 +522,9 @@ class TestSessionBookmakers(unittest.TestCase):
         for bad in ("", "fortuna", "Fortuna", "Bet365", None, 42, True):
             with self.assertRaises(PilotValidationError):
                 validate_session_bookmaker(bad)
-        # Original pilot validator untouched: extras rejected, pair accepted.
-        for extra in SESSION_BOOKMAKERS[2:]:
-            with self.assertRaises(PilotValidationError):
-                validate_pilot_bookmaker(extra)
-        for bm in PILOT_BOOKMAKERS:
+        with self.assertRaises(PilotValidationError):
+            validate_pilot_bookmaker('Stake')
+        for bm in set(SESSION_BOOKMAKERS) - {'Stake'}:
             self.assertEqual(validate_pilot_bookmaker(bm), bm)
         # SessionHealthResult accepts extras, rejects unknown.
         ok = SessionHealthResult(bookmaker="Tipos", status=PilotSessionStatus.LOGGED_IN, logged_in=True, checked_at=T0)
@@ -537,7 +545,7 @@ class TestSessionBookmakers(unittest.TestCase):
         with self.assertRaises(PilotValidationError) as ctx_unknown:
             PilotPrepareRequest(bookmaker="Bet365", **params)
         self.assertEqual(ctx_unknown.exception.code, "invalid_bookmaker")
-        for extra in SESSION_BOOKMAKERS[2:]:
+        for extra in ("Stake",):
             with self.assertRaises(PilotValidationError) as ctx_sub:
                 PilotSubmitRequest(
                     attempt_id="a", execution_id="e", intent_id="i", command_id="c",
@@ -546,7 +554,7 @@ class TestSessionBookmakers(unittest.TestCase):
                 )
             self.assertEqual(ctx_sub.exception.code, "invalid_bookmaker")
             self.assertEqual(ctx_sub.exception.http_status, 400)
-            self.assertEqual(ctx_sub.exception.extra["allowed"], ["FortunaSK", "NikeSK"])
+            self.assertEqual(set(ctx_sub.exception.extra["allowed"]), set(SESSION_BOOKMAKERS) - {"Stake"})
 
     def test_status_and_get_all_sessions_expose_seven(self) -> None:
         with _tmp_root() as tmp:
@@ -593,9 +601,8 @@ class TestSessionBookmakers(unittest.TestCase):
                     else:
                         with self.assertRaises(PilotValidationError):
                             store.record_relogin_failure(bm, reason="x", auto_relogin_attempted=True, now_ts=T0)
-                # Pair-only automation still validates pair strictly.
                 with self.assertRaises(PilotValidationError):
-                    validate_pilot_bookmaker("Tipos")
+                    validate_pilot_bookmaker("Stake")
             finally:
                 store.close()
 
@@ -903,7 +910,7 @@ class TestPilotStoreSafetyLocksAndDstDailyCap(unittest.TestCase):
             # Arm with env=1, then advance 20 min (> 15 min stale threshold) -> blocks arming fail-closed!
             store.close()
             store2 = PilotStore(db_path, env={PHASE_B_LIVE_EXECUTION_ENV: "1"}, clock=lambda: now[0])
-            st_armed = store2.update_config({"mode": "live"})
+            st_armed = store2.update_config({"mode": "live", "allow_unverified_pilot": False})
             self.assertEqual(st_armed["mode"], "live")
             self.assertEqual(st_armed["mode_label_sk"], "AKTÍVNY")
             self.assertTrue(st_armed["live_enabled"])
@@ -915,7 +922,7 @@ class TestPilotStoreSafetyLocksAndDstDailyCap(unittest.TestCase):
             self.assertEqual(st_boot["mode"], "off")
             self.assertFalse(st_boot["live_enabled"])
             self.assertEqual(st_boot["max_stake_eur"], 10)
-            self.assertTrue(st_boot["allow_unverified_pilot"])
+            self.assertFalse(st_boot["allow_unverified_pilot"])
 
             # Advance clock 20 minutes -> cached sessions are now stale -> cannot arm live until re-checked
             now[0] += 1200.0
@@ -941,7 +948,7 @@ class TestPilotStoreSafetyLocksAndDstDailyCap(unittest.TestCase):
             self.assertEqual(st_ack["mode"], "off")
             store_after_halt.close()
 
-    def test_daily_cap_3_per_day_bratislava_dst_spring_forward_and_fall_back(self) -> None:
+    def test_daily_counts_bratislava_dst_spring_forward_and_fall_back(self) -> None:
         with _tmp_root() as tmp:
             # 1) Spring-forward 23h day in Europe/Bratislava: 2026-03-29 (02:00 -> 03:00 skipped)
             t_spring_morning = _ts_sk(2026, 3, 29, 9, 0)
@@ -968,16 +975,8 @@ class TestPilotStoreSafetyLocksAndDstDailyCap(unittest.TestCase):
                     finished_at=t_spring_morning + i * 60 + 5, counts_toward_daily_cap=True,
                 )
 
-            # Still 3/3 at 23:59:50 Bratislava on 23-hour DST day -> 4th blocked!
             self.assertEqual(store.get_today_live_count(now_ts=t_spring_late), 3)
-            with self.assertRaises(PilotPreconditionError) as ctx:
-                store.reserve_attempt(
-                    attempt_id="20260329-235950_bbbb0004", execution_id="pilot-4", mode="LIVE",
-                    started_at=t_spring_late, match_name="A - B", sport="soccer", market="h2h", unverified_pilot_override=False,
-                )
-            self.assertEqual(ctx.exception.code, "daily_limit_reached")
-
-            # At 00:00:05 next day -> resets to 0/3!
+            # Attempts without submit intents do not consume bookmaker caps.
             self.assertEqual(store.get_today_live_count(now_ts=t_spring_next), 0)
 
             # 2) Fall-back 25h day in Europe/Bratislava: 2026-10-25 (02:00-03:00 occurs twice)
@@ -1045,7 +1044,7 @@ class TestPilotEngineExecutionFlows(unittest.TestCase):
             bt_ledger.close()
 
     def test_live_reclaims_after_prepare_before_irrevocable_submit(self) -> None:
-        for case in ("current", "vanished", "expired", "missing", "unavailable"):
+        for case in ("current", "vanished", "expired", "missing", "unavailable", "withdrawn_in_ledger"):
             with self.subTest(case=case), _tmp_root() as tmp:
                 now = [T0]
                 fa = MockPilotAdapter(PILOT_LEG1_BOOKMAKER)
@@ -1053,6 +1052,15 @@ class TestPilotEngineExecutionFlows(unittest.TestCase):
                 engine, store, journal, _, _, _ = _setup_live_engine(
                     tmp, fortuna=fa, nike=na, now_ref=now, with_real_ledger_and_telegram=True)
                 seen = []
+                current = True
+                if case == "withdrawn_in_ledger":
+                    check = engine.ledger_blockers
+                    def withdraw():
+                        nonlocal current
+                        if fa.prepare_calls and na.prepare_calls:
+                            current = False
+                        return check()
+                    engine.ledger_blockers = withdraw
 
                 def claim(at):
                     prepared = bool(fa.prepare_calls and na.prepare_calls)
@@ -1062,7 +1070,7 @@ class TestPilotEngineExecutionFlows(unittest.TestCase):
                         return True
                     if case == "unavailable":
                         raise RuntimeError("no current snapshot")
-                    return case != "vanished" and (case != "expired" or at < T0 + 1)
+                    return current and case != "vanished" and (case != "expired" or at < T0 + 1)
 
                 result = engine.execute_opportunity(_make_opp(), now_ts=T0,
                                                     dispatch_claim=None if case == "missing" else claim)
@@ -1080,7 +1088,7 @@ class TestPilotEngineExecutionFlows(unittest.TestCase):
                     self.assertFalse(result.halt_triggered or result.storno_triggered)
                     self.assertEqual(store.get_today_live_count(now_ts=now[0]), 0)
 
-    def test_live_happy_path_end_to_end_with_real_bettracker_and_telegram_and_3_day_cap(self) -> None:
+    def test_live_happy_path_end_to_end_with_real_bettracker_and_telegram_and_book_cap(self) -> None:
         with _tmp_root() as tmp:
             fa = MockPilotAdapter(PILOT_LEG1_BOOKMAKER)
             na = MockPilotAdapter(PILOT_LEG2_BOOKMAKER)
@@ -1090,9 +1098,9 @@ class TestPilotEngineExecutionFlows(unittest.TestCase):
             )
             assert bt_ledger is not None
 
-            for idx in range(1, 4):
+            for idx in range(1, 6):
                 now[0] += 30.0
-                opp = _make_opp(opp_id=f"opp-{idx}", now_ts=now[0])
+                opp = _make_opp(opp_id=f"opp-{idx}", fixture_suffix=str(idx), now_ts=now[0], home=f"Home{idx}", leg1_home=f"Home{idx}", leg2_home=f"Home{idx}")
                 res = engine.execute_opportunity(opp, now_ts=now[0])
                 self.assertTrue(res.allowed)
                 self.assertEqual(res.status, PilotAttemptStatus.HEDGED)
@@ -1101,29 +1109,26 @@ class TestPilotEngineExecutionFlows(unittest.TestCase):
                 self.assertIsNotNone(res.leg1_ticket_id)
                 self.assertIsNotNone(res.leg2_ticket_id)
                 assert res.leg1_accepted_cents and res.leg2_accepted_cents and res.guaranteed_net_cents
-                self.assertLessEqual(res.leg1_accepted_cents + res.leg2_accepted_cents, 1500)
+                self.assertLessEqual(res.leg1_accepted_cents + res.leg2_accepted_cents, 2500)
                 self.assertGreater(res.guaranteed_net_cents, 0)
                 journal.verify_execution_integrity(res.execution_id)
 
-            # Verify Telegram alerts: 2 per hedged arb = 6 messages with the X / 3 counter
-            self.assertEqual(len(msgs), 6)
-            self.assertIn("1 / 3", msgs[1])
-            self.assertIn("3 / 3", msgs[5])
-
-            # Verify BetTracker v2 ledger invariants AND all_accepted states (2 ops per 2-leg arb = 6 ops)!
+            self.assertEqual(len(msgs), 10)
+            self.assertIn("1 / 5", msgs[1])
+            self.assertIn("5 / 5", msgs[9])
             with bt_ledger.locked() as db:
                 bt_journal.verify(db)
             bt_ops = bt_ledger.read("operations", {})["items"]
-            self.assertEqual(len(bt_ops), 6)
+            self.assertEqual(len(bt_ops), 10)
             self.assertTrue(all(op["state"] == "all_accepted" for op in bt_ops))
-            self.assertEqual(store.get_today_live_count(now_ts=now[0]), 3)
+            self.assertEqual(store.get_today_live_count(now_ts=now[0]), 5)
 
-            # 4th execution on same day MUST be blocked by 3/day cap with 0 extra submits
+            # A sixth distinct opportunity must not reach submission.
             now[0] += 30.0
-            res4 = engine.execute_opportunity(_make_opp(opp_id="opp-4", now_ts=now[0]), now_ts=now[0])
+            res4 = engine.execute_opportunity(_make_opp(opp_id="opp-6", now_ts=now[0]), now_ts=now[0])
             self.assertFalse(res4.allowed)
-            self.assertIn("daily_limit_reached", res4.blocks)
-            self.assertEqual(len(fa.submit_calls), 3)
+            self.assertIn("daily_limit_reached:FortunaSK", res4.blocks)
+            self.assertEqual(len(fa.submit_calls), 5)
 
             store.close()
             journal.close()
@@ -2250,6 +2255,7 @@ class TestAgAdaptersFnCompatAndAuditSecurity(unittest.TestCase):
                 eng = PilotEngine(
                     store, journal, audit_store,
                     fortuna_adapter=fa, nike_adapter=na, kill_switch=ks,
+                    ledger_bridge=_test_ledger(tmp, lambda: T0)[1],
                     env={PHASE_B_LIVE_EXECUTION_ENV: "1"}, clock=lambda: T0,
                 )
                 eng.update_config({"mode": "live"}, now_ts=T0)
@@ -3313,8 +3319,8 @@ class TestRound2ReviewRegressions(unittest.TestCase):
                     self.assertTrue(hours["in_window"])
                 res = engine.execute_opportunity(_make_opp(now_ts=t_before_mid), now_ts=t_before_mid)
                 self.assertEqual(res.status, PilotAttemptStatus.HEDGED)
-                # Alert #2 MUST report "1 / 3" (the attempt's reserved Bratislava day), NOT "0 / 3"!
-                self.assertIn("1 / 3", msgs[-1])
+                # Alert #2 MUST report "1 / 5" (the attempt's reserved Bratislava day), NOT "0 / 5"!
+                self.assertIn("1 / 5", msgs[-1])
             finally:
                 store.close()
                 journal.close()
@@ -3391,10 +3397,10 @@ class TestRound2ReviewRegressions(unittest.TestCase):
                 self.assertEqual(res.status, PilotAttemptStatus.HEDGED)
                 self.assertFalse(res.halt_triggered)
                 self.assertEqual(len(fa.prepare_calls), 1)
-                self.assertEqual(nike_prep_stakes, [7, 6])
-                self.assertEqual(nike_submits, [6])
-                self.assertEqual(res.leg1_accepted_cents, 700)
-                self.assertEqual(res.leg2_accepted_cents, 600)
+                self.assertEqual(nike_prep_stakes, [12, 10])
+                self.assertEqual(nike_submits, [10])
+                self.assertEqual(res.leg1_accepted_cents, 1200)
+                self.assertEqual(res.leg2_accepted_cents, 1000)
             finally:
                 store.close()
                 journal.close()
@@ -3435,7 +3441,7 @@ class TestRound2ReviewRegressions(unittest.TestCase):
             na = MockPilotAdapter(PILOT_LEG2_BOOKMAKER)
             engine, store, journal, _, _, _ = _setup_live_engine(tmp, fortuna=fa, nike=na)
             try:
-                ok_s, anom_s, bm_s, msg_s, bals = engine._preflight_live_sessions(T0)
+                ok_s, anom_s, bm_s, msg_s, bals = engine._preflight_live_sessions(T0, PILOT_BOOKMAKERS)
                 self.assertTrue(ok_s, f"Unexpected preflight failure: {anom_s} {bm_s} {msg_s}")
                 self.assertEqual(bals[PILOT_LEG1_BOOKMAKER], 25000)
             finally:
@@ -3473,16 +3479,7 @@ class TestRound2ReviewRegressions(unittest.TestCase):
             self.assertEqual(pilot_pair((pair[1], pair[0]), dry_run=True), pair)
             if pair != ("FortunaSK", "NikeSK"):
                 self.assertTrue(is_dry_only_pair(pair))
-                self.assertIsNone(pilot_pair(pair, dry_run=False))
-                d_live = PilotGate.evaluate(
-                    _make_opp(book1=pair[0], book2=pair[1]),
-                    allow_unverified_pilot=True,
-                    max_stake_eur=15,
-                    dry_run=False,
-                    now_ts=T0,
-                )
-                self.assertFalse(d_live.allowed, pair)
-                self.assertIn("pilot_pair_not_allowed", d_live.blocks)
+                self.assertEqual(set(pilot_pair(pair, dry_run=False)), set(pair))
             opp_d = _make_opp(book1=pair[0], book2=pair[1])
             legs_unver = tuple(
                 PilotLegInput(

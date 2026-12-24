@@ -1733,7 +1733,7 @@ class Lane:
         if not pilot_only:
             rows = sorted(rows, key=lambda o: (o["state"] != "active", -o["profit"]))
         for row in rows:
-            if pilot_only and (row.get("live") or row["state"] != "active" or len(row["legs"]) != 2):
+            if pilot_only and (row.get("live") or row["state"] != "active"):
                 continue
             reval = self.search.revalidator.state_for(row["key"]) if self.search.revalidator is not None else None
             reval_status = reval.get("status") if reval else None

@@ -1970,3 +1970,13 @@
     transition: none !important;
   }
 }
+
+.p-pl-controls45 { border-top: 1px solid var(--border); padding-top: 12px; overflow-wrap: anywhere; }
+.p-pl-controls45 summary { cursor: pointer; font-weight: 600; padding: 6px 0; }
+.p-pl-controls45 fieldset { border: 0; padding: 0; min-width: 0; width: 100%; }
+.p-pl-controls45 form, .p-pl-controls45 fieldset > div { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin: 10px 0; }
+.p-pl-controls45 label { display: inline-flex; gap: 6px; align-items: center; min-width: 9em; }
+.p-pl-controls45 input, .p-pl-controls45 button { background: var(--surface); color: inherit; border: 1px solid var(--border); padding: 6px; border-radius: 6px; }
+.p-pl-controls45 input:not([type=checkbox]) { width: 7em; }
+.p-pl-controls45 button { margin: 3px; cursor: pointer; }
+.p-pl-controls45 pre { white-space: pre-wrap; max-height: 24rem; overflow: auto; }
