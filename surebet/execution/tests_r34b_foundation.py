@@ -213,7 +213,7 @@ class Dispatch(unittest.TestCase):
         self.engine.recover_on_startup()
 
     def run_pair(self):
-        return self.engine.execute_opportunity(self.opp, now_ts=eng.T0)
+        return self.engine.execute_opportunity(self.opp, now_ts=eng.T0, dispatch_claim=lambda at: True)
 
     def risk(self):
         with self.ledger.locked() as db:

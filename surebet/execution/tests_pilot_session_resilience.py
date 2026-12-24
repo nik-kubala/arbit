@@ -796,7 +796,8 @@ class TestPilotEnginePreExecReloginHook(unittest.TestCase):
                     }
                 ]
                 # Case 2: Pre-exec relogin SUCCEEDS -> seamless live execution (HEDGED, zero halt!)
-                res_ok = engine.execute_opportunity(_make_live_opp(now + 25), now_ts=now + 25)
+                res_ok = engine.execute_opportunity(_make_live_opp(now + 25), now_ts=now + 25,
+                                                     dispatch_claim=lambda at: True)
                 self.assertTrue(res_ok.allowed)
                 self.assertEqual(res_ok.status, PilotAttemptStatus.HEDGED)
                 self.assertFalse(store.get_config().halted)

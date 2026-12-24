@@ -4310,9 +4310,21 @@ class PilotEngine:
                 kill_switch_active=ks_now,
                 review_approved=True,
             )
-            if not out_b1.external_submit_allowed:
+            # Journal I/O can outlive the snapshot. No search lock across the durable submit claim.
+            current = False
+            if out_b1.external_submit_allowed:
+                clock_now = max(clock_now, self._now())
+                try:
+                    current = dispatch_claim is not None and dispatch_claim(clock_now) is True
+                except Exception:
+                    log.warning("Pilot: pre-submit snapshot unavailable")
+                if not current:
+                    sm.reject_leg1(next_cmd("abort_stale_leg1"), clock_now,
+                                   reason="snapshot_superseded", auto_abort=True)
+            if not current:
                 _clear_both_betslips_and_park(park=True)
-                final_reason = str(out_b1.details.get("blocks") or "pre_submit_blocked")
+                final_reason = ("snapshot_superseded" if out_b1.external_submit_allowed else
+                                str(out_b1.details.get("blocks") or "pre_submit_blocked"))
                 leg1_outcome_label = "PRE_SUBMIT_BLOCKED"
                 return self._finish(
                     attempt_id=attempt_id,

@@ -299,7 +299,8 @@ class TestR31cUncapDryRunAndEligibility(unittest.TestCase):
             self.addCleanup(ledger.close)
             try:
                 for i in range(3):
-                    res = engine.execute_opportunity(_make_opp(opp_id=f"live-{i}"), now_ts=T0 + i)
+                    res = engine.execute_opportunity(_make_opp(opp_id=f"live-{i}"), now_ts=T0 + i,
+                                                      dispatch_claim=lambda at: True)
                     self.assertTrue(res.allowed, res.blocks)
                     self.assertEqual(res.status, PilotAttemptStatus.HEDGED, res.reason)
 

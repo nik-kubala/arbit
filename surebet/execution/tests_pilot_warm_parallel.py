@@ -1528,7 +1528,7 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
                 )
                 opp = _warm_request(now_ts)
                 assert opp is not None
-                res_a = engine.execute_opportunity(opp, now_ts=now_ts)
+                res_a = engine.execute_opportunity(opp, now_ts=now_ts, dispatch_claim=lambda at: True)
                 self.assertEqual(res_a.status, PilotAttemptStatus.HEDGED, res_a.reason)
                 self.assertEqual(res_a.leg1_ticket_id, "TKT-FortunaSK-001")
                 self.assertEqual(res_a.leg2_ticket_id, "TKT-NikeSK-001")
@@ -1571,7 +1571,8 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
                 recheck_count_before = len(adapters_a["NikeSK"].recheck_calls)
                 opp_a2 = _warm_request(now_ts + 2.0)
                 assert opp_a2 is not None
-                res_a2 = engine.execute_opportunity(replace(opp_a2, opportunity_id="improved"), now_ts=now_ts + 2.0)
+                res_a2 = engine.execute_opportunity(replace(opp_a2, opportunity_id="improved"), now_ts=now_ts + 2.0,
+                                                     dispatch_claim=lambda at: True)
                 self.assertEqual(res_a2.status, PilotAttemptStatus.HEDGED, res_a2.reason)
                 # Only 1 full prepare_leg (initial parallel prep), followed by fast in-place recheck adjustment!
                 self.assertEqual(len(adapters_a["NikeSK"].prepare_calls) - prep_count_before, 1)
@@ -1588,7 +1589,8 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
 
                 opp_b = _warm_request(now_ts + 5.0)
                 assert opp_b is not None
-                res_b = engine.execute_opportunity(replace(opp_b, opportunity_id="dropped"), now_ts=now_ts + 5.0)
+                res_b = engine.execute_opportunity(replace(opp_b, opportunity_id="dropped"), now_ts=now_ts + 5.0,
+                                                    dispatch_claim=lambda at: True)
                 self.assertEqual(res_b.status, PilotAttemptStatus.STORNO_CONFIRMED, res_b.reason)
                 self.assertEqual(len(adapters_a["FortunaSK"].submit_calls), 1)
                 self.assertEqual(len(adapters_a["NikeSK"].submit_calls), 0)
@@ -1608,7 +1610,8 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
 
                 opp_c = _warm_request(now_ts + 10.0)
                 assert opp_c is not None
-                res_c = engine.execute_opportunity(replace(opp_c, opportunity_id="stopped"), now_ts=now_ts + 10.0)
+                res_c = engine.execute_opportunity(replace(opp_c, opportunity_id="stopped"), now_ts=now_ts + 10.0,
+                                                    dispatch_claim=lambda at: True)
                 self.assertEqual(res_c.status, PilotAttemptStatus.STORNO_CONFIRMED, res_c.reason)
                 self.assertEqual(len(adapters_a["FortunaSK"].submit_calls), 1)
                 self.assertEqual(len(adapters_a["NikeSK"].submit_calls), 0)

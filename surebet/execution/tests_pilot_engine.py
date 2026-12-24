@@ -273,6 +273,9 @@ def _setup_live_engine(
         patch: dict[str, Any] = {"mode": "live", "allow_unverified_pilot": allow_unverified, "max_stake_eur": max_stake_eur}
         engine.update_config(patch, now_ts=clock())
 
+    # Standalone simulations have a fixed snapshot unless a test supplies a moving one.
+    from functools import partial
+    engine.execute_opportunity = partial(engine.execute_opportunity, dispatch_claim=lambda at: True)
     return engine, store, journal, audit_store, sent_msgs, bt_ledger
 
 
@@ -1040,6 +1043,42 @@ class TestPilotEngineExecutionFlows(unittest.TestCase):
             store.close()
             journal.close()
             bt_ledger.close()
+
+    def test_live_reclaims_after_prepare_before_irrevocable_submit(self) -> None:
+        for case in ("current", "vanished", "expired", "missing", "unavailable"):
+            with self.subTest(case=case), _tmp_root() as tmp:
+                now = [T0]
+                fa = MockPilotAdapter(PILOT_LEG1_BOOKMAKER)
+                na = MockPilotAdapter(PILOT_LEG2_BOOKMAKER)
+                engine, store, journal, _, _, _ = _setup_live_engine(
+                    tmp, fortuna=fa, nike=na, now_ref=now, with_real_ledger_and_telegram=True)
+                seen = []
+
+                def claim(at):
+                    prepared = bool(fa.prepare_calls and na.prepare_calls)
+                    seen.append((prepared, at))
+                    if not prepared:
+                        now[0] += 1
+                        return True
+                    if case == "unavailable":
+                        raise RuntimeError("no current snapshot")
+                    return case != "vanished" and (case != "expired" or at < T0 + 1)
+
+                result = engine.execute_opportunity(_make_opp(), now_ts=T0,
+                                                    dispatch_claim=None if case == "missing" else claim)
+                if case != "missing":
+                    self.assertEqual(seen, [(False, T0), (True, T0 + 1)])
+                journal.verify_execution_integrity(result.execution_id)
+                if case == "current":
+                    self.assertEqual(result.status, PilotAttemptStatus.HEDGED)
+                    self.assertEqual((len(fa.submit_calls), len(na.submit_calls)), (1, 1))
+                else:
+                    self.assertEqual(result.status, PilotAttemptStatus.ABORTED)
+                    self.assertEqual(result.execution_state, ExecutionState.ABORTED)
+                    self.assertEqual(result.reason, "snapshot_superseded")
+                    self.assertFalse(fa.submit_calls or na.submit_calls or store.pending_submits())
+                    self.assertFalse(result.halt_triggered or result.storno_triggered)
+                    self.assertEqual(store.get_today_live_count(now_ts=now[0]), 0)
 
     def test_live_happy_path_end_to_end_with_real_bettracker_and_telegram_and_3_day_cap(self) -> None:
         with _tmp_root() as tmp:
@@ -2072,7 +2111,7 @@ class TestAgAdaptersFnCompatAndAuditSecurity(unittest.TestCase):
                     now_ts=T0,
                 )
                 eng.update_config({"mode": "live"}, now_ts=T0)
-                res = eng.execute_opportunity(_make_opp(), now_ts=T0)
+                res = eng.execute_opportunity(_make_opp(), now_ts=T0, dispatch_claim=lambda at: at >= T0)
                 self.assertEqual(res.status, PilotAttemptStatus.STORNO_CONFIRMED)
                 self.assertTrue(res.storno_confirmed)
                 self.assertGreaterEqual(len(guard_tokens), 2)  # Leg 1 submit + storno guard
