@@ -1,4 +1,4 @@
-"""R39: schválenie konkrétnych event_match, nikdy aliasov ani fxv1.
+"""R39/R40: schválenie konkrétnych event_match, nikdy aliasov ani fxv1.
 
 Spúšťa iba operátor s dvojitým GO pre kód, manifest aj XLSX. Zastavte všetky
 zápisy do fronty, registra a hlásení, vrátane Inspectora, až po kontrolu replay.
@@ -26,6 +26,7 @@ from .review_xlsx import parse_proposals_xlsx
 
 # Content pin, not operational approval. A new review requires a new release.
 RELEASE = '93203e964c19b437fd337dd43404c974ce50aa437af1d6c0d4c6a1f0d739846b'
+SCHEDULED_RELEASE = 'a549fa52859256df96bf397128b0ae157a2371930583aed53b5ed123608bd704'
 PREFIX = 'ws3_match_audit|event_match|TipsportSK|prematch-cdp|fixture:'
 BOOKS = {'TipsportSK', 'NikeSK', 'Stake', 'Tipos', 'Synottip', 'FortunaSK'}
 # Only match/result pages reviewed for this release. No arbitrary query strings.
@@ -131,7 +132,7 @@ def _inspector_pending():
         conn.request('GET', '/api/review/queue?status=approved&bookmaker=TipsportSK')
         response = conn.getresponse()
         _require(response.status == 200, 'Inspector readback failed')
-        return json.loads(response.read())['stats']['pending']
+        return json.loads(response.read())['stats']['unresolved']
 
 
 def _veto(registry, keys):
@@ -166,18 +167,20 @@ def _overlaps(db, selected, keys):
         _require(keys.isdisjoint(candidates), 'Alternative or resolved fixture overlap')
 
 
-def _evidence(cell):
+def _evidence(cell, *, scheduled=False, replay=False):
     proof = json.loads(cell)
     _require(all(isinstance(proof[k], str) and proof[k].strip() for k in
                  ('home', 'away', 'competition', 'category', 'round', 'source_url', 'utc', 'local', 'timezone'))
              and proof['home'] != proof['away'] and re.fullmatch('[a-f0-9]{64}', proof['source_sha256'])
-             and proof['sport'] in OFFICIAL and re.fullmatch('https://' + OFFICIAL[proof['sport']], proof['source_url']),
+             and proof['sport'] in OFFICIAL and (
+                 re.fullmatch(r'https://[a-z0-9.-]+/[^#\s]*', proof['source_url']) if scheduled else
+                 re.fullmatch('https://' + OFFICIAL[proof['sport']], proof['source_url'])),
              'Missing audited source')
-    college = proof['sport'] == 'basketball'
+    college = not scheduled and proof['sport'] == 'basketball'
     _require(proof['category'] == ('men, college varsity' if college else 'men senior'), 'Unsupported cohort')
     if college:
         _require(re.fullmatch(r'https://www\.ncaa\.com/game/\d+', proof.get('game_url', '')), 'No NCAA game')
-    if proof['sport'] == 'icehockey':
+    if not scheduled and proof['sport'] == 'icehockey':
         stage = proof.get('secondary', {})
         _require(re.fullmatch(r'https://www\.czehockey\.cz/competition/games/(?:18|2)\?gameListWidget-page=\d+',
                               stage.get('source_url', '')) and re.fullmatch('[a-f0-9]{64}', stage.get('source_sha256', '')),
@@ -187,8 +190,12 @@ def _evidence(cell):
     _require(dt.tzinfo and dt.utcoffset().total_seconds() == 0
              and dt.astimezone(ZoneInfo(proof['timezone'])).replace(tzinfo=None) == local,
              'Local kickoff mismatch')
-    _require(proof['status'] == 'finished' and dt.timestamp() < time.time()
-             and re.fullmatch(r'\d+:\d+', proof['score']), 'Missing final result')
+    if scheduled:
+        _require(proof['status'] == 'scheduled' and 'score' not in proof and proof['event_id']
+                 and (replay or dt.timestamp() > time.time()), 'Invalid schedule or past kickoff')
+    else:
+        _require(proof['status'] == 'finished' and dt.timestamp() < time.time()
+                 and re.fullmatch(r'\d+:\d+', proof['score']), 'Missing final result')
     return proof, dt.timestamp()
 
 
@@ -202,6 +209,12 @@ def _bind(proof, pin, members):
         _require(pin['bindings'][field] == {proof[field]: native}, 'Unreviewed ' + field)
         labels[field] = set(native) | {proof[field]}
         for label in labels[field]:
+            # A division number in a league title is not a squad suffix.
+            if field == 'competition' and label in {
+                'Taliansko II. liga', 'Taliansko / Serie B', 'Španielsko II. liga', 'Španielsko / LaLiga 2',
+                'Anglicko II. liga', 'Anglicko III. liga',
+            }:
+                continue
             _require(label and not squad_class_from_text(label).known()
                      and not OTHER_COHORT.search(label)
                      and (field == 'competition' or not team_suffix_marker(label)), 'Cohort veto: ' + field)
@@ -216,8 +229,12 @@ def _bind(proof, pin, members):
                      and not distinctive & (opposite - own), 'Ambiguous side: ' + side)
 
 
-def _targets(db, rows, pins, replay):
+def _targets(db, rows, pins, replay, *, scheduled=False):
     keys = set()
+    fixtures = {}
+    events = {}
+    allowed = BOOKS | {'MonacoBetSK'} if scheduled else BOOKS
+    earliest = float('inf')
     for pid, cell in rows.items():
         row = db.execute('SELECT * FROM review_proposal WHERE proposal_id=?', (pid,)).fetchone()
         _require(row is not None and row['category'] == 'identity' and row['entity_type'] == 'event_match'
@@ -235,18 +252,30 @@ def _targets(db, rows, pins, replay):
         _require(original['status'] == 'pending' and original['decision_revision'] == 1
                  and _hash_row(original.values()) == pins[pid]['row_sha256'], 'Snapshot drift: ' + pid)
         n = json.loads(row['native_identifiers_json'])
+        key = PREFIX + n['tipsport_fixture_id']
+        expected = {'provenance': 'inspector_lane_a_candidates', 'verified': False}
+        if scheduled and row['dedup_key'] != key:
+            candidates = sorted(json.loads(row['alternative_candidates_json']))
+            key += '|alternatives:' + _digest(json.dumps(candidates).encode())
+            expected['collision'] = 'ambiguous:incomplete_clique_or_family'
         _require(set(n) == {'tipsport_fixture_id', 'members', 'pairs'}
-                 and row['dedup_key'] == PREFIX + n['tipsport_fixture_id'] and _stable_id(row['dedup_key']) == pid
-                 and json.loads(row['existing_evidence_json']) == {'provenance': 'inspector_lane_a_candidates',
-                                                                  'verified': False}, 'Collision or wrong lane')
-        proof, ts = _evidence(cell['research_evidence'])
+                 and row['dedup_key'] == key and _stable_id(key) == pid
+                 and json.loads(row['existing_evidence_json']) == expected, 'Collision or wrong lane')
+        proof, ts = _evidence(cell['research_evidence'], scheduled=scheduled, replay=replay)
+        earliest = min(earliest, ts)
         _require(proof['sport'] == row['sport'], 'Wrong sport')
         _bind(proof, pins[pid], n['members'])
         peers, books = set(), set()
         for m in n['members']:
             book, src = m['source']
             start = datetime.fromisoformat(m['start'])
-            _require(book in BOOKS and book not in books and m['fixture_id'] and m['member'] not in keys
+            if scheduled:
+                # Multiple proposed peer sets must point to a single, identical event in both directions.
+                event = pins[pid]['projection_sha256']
+                binding = event, m['home'], m['away'], m['competition']
+                _require(fixtures.setdefault(m['member'], binding) == binding
+                         and events.setdefault((event, book), m['member']) == m['member'], 'Conflicting fixture')
+            _require(book in allowed and book not in books and m['fixture_id'] and (scheduled or m['member'] not in keys)
                      and m['member'] == book + ':' + m['fixture_id'] and start.tzinfo and start.timestamp() == ts
                      and m['home'] and m['away'] and m['home'] != m['away'] and m['competition']
                      and (src == 'prematch-cdp' and n['tipsport_fixture_id'] == m['fixture_id']
@@ -260,7 +289,7 @@ def _targets(db, rows, pins, replay):
                  and peers == set(json.loads(row['alternative_candidates_json']))
                  and peers == {p['peer'] for p in n['pairs'] if p['orientation'] == 'same'
                                and p['kickoff_delta_seconds'] == 0}, 'Peer or orientation mismatch')
-    return keys
+    return keys, earliest
 
 
 def _receipt(db, digest, rows):
@@ -294,7 +323,9 @@ def _receipt(db, digest, rows):
 def run(path, registry, xlsx, manifest, audit_sha256, *, backup=None, author='', expect_state=None,
         quiescent=False):
     """No backup argument = read-only. Pin comes from the two independent reviews."""
-    _require(_digest(manifest) == audit_sha256 == RELEASE, 'Unaudited manifest')
+    _require(_digest(manifest) == audit_sha256 and audit_sha256 in (RELEASE, SCHEDULED_RELEASE),
+             'Unaudited manifest')
+    scheduled = audit_sha256 == SCHEDULED_RELEASE
     data = json.loads(manifest)
     digest = _digest(xlsx)
     _require(data['xlsx_sha256'] == digest and re.fullmatch('[a-f0-9]{64}', data['snapshot_sha256']),
@@ -311,7 +342,7 @@ def run(path, registry, xlsx, manifest, audit_sha256, *, backup=None, author='',
         before = queue.stats()
         preview = queue.preview_import(xlsx)
         replay = preview['already_applied']
-        keys = _targets(db, rows, data['rows'], replay)
+        keys, earliest = _targets(db, rows, data['rows'], replay, scheduled=scheduled)
         _overlaps(db, rows, keys)
         _veto(registry, keys)
         state = _state(db)
@@ -334,12 +365,13 @@ def run(path, registry, xlsx, manifest, audit_sha256, *, backup=None, author='',
         _require(db.in_transaction and written['applied'] == len(rows) and set(written['applied_ids']) == rows.keys()
                  and not written['registry_effects'], 'Partial import')
         _receipt(db, digest, rows)
-        _targets(db, rows, data['rows'], True)
+        _targets(db, rows, data['rows'], True, scheduled=scheduled)
         _require(_state(db, undo=digest, pins=data['rows']) == state, 'Unexpected additional changes')
         after = queue.stats()
         _require(after['total'] == before['total'] and after['pending'] == result['projected'], 'Count mismatch')
         _veto(registry, keys)
         post = _state(db)
+        _require(not scheduled or earliest > time.time(), 'Past kickoff before commit')
         db.execute('COMMIT')
     with closing(_open(path)) as check:
         check.execute('BEGIN')

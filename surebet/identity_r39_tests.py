@@ -73,6 +73,41 @@ class Pilot(unittest.TestCase):
                              backup=self.backup if apply else None, author='test',
                              expect_state=expected or batch._state(self.c), quiescent=quiescent)
 
+    def test_scheduled_release_requires_verified_future_before_commit(self):
+        for i, cell in enumerate(self.rows, 1):
+            pid = cell['proposal_id']
+            row = self.c.execute('SELECT * FROM review_proposal WHERE proposal_id=?', (pid,)).fetchone()
+            native = json.loads(row['native_identifiers_json'])
+            utc = '2035-01-03T11:30:00+00:00'
+            for m in native['members']:
+                m['start'] = utc
+            self.c.execute('UPDATE review_proposal SET sport=?,native_identifiers_json=? WHERE proposal_id=?',
+                           ('soccer', json.dumps(native), pid))
+            self.pins[pid]['row_sha256'] = batch._hash_row(self.c.execute(
+                'SELECT * FROM review_proposal WHERE proposal_id=?', (pid,)).fetchone())
+            proof = self.pins[pid]['official']
+            del proof['score'], proof['secondary']
+            proof.update(utc=utc, local='2035-01-03T12:30:00', sport='soccer', event_id=str(i),
+                         status='scheduled', source_url='https://www.bbc.com/sport/football/scores-fixtures/2035-01-03')
+            self.pins[pid]['projection_sha256'] = digest(batch._json_compact(proof).encode())
+            cell.update(research_evidence=json.dumps(proof), sport='soccer')
+        xlsx = export_proposals_xlsx(self.rows)
+        manifest = json.dumps(dict(snapshot_sha256='2'*64, xlsx_sha256=digest(xlsx), rows=self.pins)).encode()
+        with patch.object(batch, 'SCHEDULED_RELEASE', digest(manifest)):
+            args = self.db, self.registry, xlsx, manifest, digest(manifest)
+            with patch.object(batch.time, 'time', return_value=1900000000):
+                dry = batch.run(*args)
+            with patch.object(batch.time, 'time', return_value=2100000000):
+                with self.assertRaisesRegex(ValueError, 'kickoff'):
+                    batch.run(*args, author='test', backup=self.backup, quiescent=True,
+                              expect_state=dry['state_sha256'])
+            self.assertFalse(self.backup.exists())
+            with patch.object(batch.time, 'time', return_value=1900000000):
+                self.assertEqual(batch.run(*args, author='test', backup=self.backup, quiescent=True,
+                                           expect_state=dry['state_sha256'])['applied'], 2)
+            with patch.object(batch.time, 'time', return_value=2100000000):
+                self.assertTrue(batch.run(*args)['replay'])
+
     def test_self_signed_manifest_is_not_release(self):
         manifest = json.dumps(dict(snapshot_sha256='2'*64, xlsx_sha256=digest(self.xlsx),
                                    rows=self.pins)).encode()
