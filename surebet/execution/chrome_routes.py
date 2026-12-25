@@ -2,7 +2,9 @@
 import base64
 import hashlib
 import json
+import math
 import os
+import re
 import socket
 import sqlite3
 import stat
@@ -14,10 +16,16 @@ from pathlib import Path
 from .. import proxy_probe
 from .pilot_contracts import SESSION_BOOKMAKERS
 
+_STATES = ('pending', 'recycling', 'failed', 'approved')
+
+
+def _timestamp(value):
+    return isinstance(value, (int, float)) and math.isfinite(value) and value >= 0
+
 
 def validate(route, parser):
     if route.get('mode') == 'direct':
-        return  # immutable privileged exception, no upstream to test
+        raise proxy_probe.ProbeError('proxy_config_error')
     result = proxy_probe.probe(route)
     if not result['ok']:
         raise proxy_probe.ProbeError(result['error'])
@@ -52,8 +60,8 @@ class Routes:
             data = json.load(f, object_pairs_hook=self.probe._unique_json_pairs)
         routes, names = {}, {}
         for name, entry in data.items():
-            book = self.probe.normalize_bookmaker(name)
-            if book in routes:
+            book = name if name in SESSION_BOOKMAKERS else self.probe.normalize_bookmaker(name)
+            if book not in SESSION_BOOKMAKERS or book in routes:
                 raise ValueError
             names[book] = name
             routes[book] = self.probe._parse_proxy_entry(entry, name, allow_loopback=False, canon_bookmaker=book)
@@ -69,8 +77,12 @@ class Routes:
     def _states(self):
         with closing(sqlite3.connect(self.journal)) as db:
             db.row_factory = sqlite3.Row
-            history = [dict(x) for x in db.execute('SELECT * FROM changes ORDER BY rowid DESC LIMIT 50')]
-            states = {b:s for b,s,_ in db.execute('SELECT book,state,max(rowid) FROM changes GROUP BY book')}
+            history = [dict(x) for x in db.execute(
+                'SELECT at,revision,book,state FROM changes ORDER BY rowid DESC LIMIT 50')
+                if x['book'] in SESSION_BOOKMAKERS and x['state'] in _STATES and _timestamp(x['at'])
+                and isinstance(x['revision'], str) and re.fullmatch('[0-9a-f]{32}', x['revision'])]
+            states = {b:s if s in _STATES else 'failed' for b,s,_ in db.execute(
+                'SELECT book,state,max(rowid) FROM changes GROUP BY book')}
         return states, history
 
     def revision(self, books):
@@ -134,12 +146,15 @@ class Routes:
                 continue
             group = self._group(routes, b)
             state = states.get(b, 'existing')
+            observed = cutoff.get(b, 0)
+            if not _timestamp(observed):
+                state, observed = 'failed', 0
             slot = pool._slots.get(b)
             ready = slot and slot.state == 'ready' and pool.is_slot_warm_ready(b)
             rows[b] = dict(alias=group[0], affected=group, protocol=route.get('scheme','direct'),
                            mode=route.get('mode','proxy'), slot='ready' if ready else (
                                'offline' if not slot or slot.state == 'ready' else slot.state),
-                           observed_after=cutoff.get(b, 0), stopped=state not in ('existing','approved'), validation=state)
+                           observed_after=observed, stopped=state not in ('existing','approved'), validation=state)
         return dict(ok=True, revision=revision, spki=self._public(), routes=rows, history=history)
 
     def change(self, pool, action, data, reopen):
@@ -164,10 +179,10 @@ class Routes:
         # Commit a durable stop BEFORE the atomic swap. Even a power loss must require a successful recycle.
         self._record(revision, books, 'pending')
         try:
-            if action == 'recycle':
-                validate(candidate, self.probe)
-            else:
+            if action == 'save':
                 write(stamp, {names.get(b, b):candidate for b in books})
+            elif candidate.get('mode') != 'direct':
+                validate(candidate, self.probe)
             current, _, after, _ = self._snapshot()
             if any(after[b] != candidate for b in books) or (action == 'recycle' and current != revision):
                 raise ValueError

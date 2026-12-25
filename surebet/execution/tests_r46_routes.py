@@ -91,6 +91,35 @@ class RoutesTest(unittest.TestCase):
         self.assertEqual(result['error'], 'proxy_auth_required_407')
         self.assertNotIn('secret',json.dumps(result))
 
+    def test_direct_is_not_a_validated_proxy(self):
+        req = dict(op='chrome_proxy', action='validate', data=dict(book='TipsportSK',
+                   revision=self.routes.revision(['TipsportSK']), affected=['TipsportSK']))
+        result = self.handler.handle(req)
+        self.assertNotIn('validated', result)
+        self.assertEqual(result['http_status'], 409)
+
+    def test_unknown_journal_fields_fail_closed_without_echo(self):
+        rev = self.routes.revision(['NikeSK'])
+        self.routes._record(rev, ['NikeSK'], 'legacy.invalid')
+        self.routes._record('legacy.invalid', ['FortunaSK'], 'approved')
+        self.routes._record(rev, ['legacy.invalid'], 'failed')
+        self.routes._record(rev, ['TipsportSK'], 'approved')
+        with patch.object(self.routes, '_public', return_value='key'):
+            status = self.routes.status(self.pool)
+        self.assertTrue(status['routes']['NikeSK']['stopped'])
+        self.assertNotIn('legacy.invalid', json.dumps(status))
+        self.assertEqual([r['book'] for r in status['history']], ['TipsportSK'])
+
+    def test_registered_config_does_not_require_a_browser_adapter(self):
+        config = json.loads(self.path.read_text())
+        config['DemoSK'] = self.new
+        self.path.write_text(json.dumps(config))
+        with patch.object(cr, 'SESSION_BOOKMAKERS', (*cr.SESSION_BOOKMAKERS, 'DemoSK')), \
+                patch.object(self.routes, '_public', return_value='key'):
+            rows = self.routes.status(self.pool)['routes']
+            self.assertEqual(rows['DemoSK']['slot'], 'offline')
+            self.assertEqual(rows['NikeSK']['protocol'], 'https')
+
     def test_compare_swap_and_permissions(self):
         rev, stamp, _, _ = self.routes._snapshot()
         self.commit(self.path,os.getuid(),stamp,{'NikeSK':self.new})
