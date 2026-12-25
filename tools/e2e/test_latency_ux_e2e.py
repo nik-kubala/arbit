@@ -591,7 +591,7 @@ class LatencyUxBrowserE2ETest(unittest.TestCase):
                                 ),
                             )
 
-                            page.goto(f"{origin}/#/arb")
+                            page.goto(f"{origin}/classic#/arb")
                             expect(page.locator("#arblist")).to_be_visible()
 
                             # Shared zero-build helper loaded cleanly
@@ -691,7 +691,7 @@ class LatencyUxBrowserE2ETest(unittest.TestCase):
                                 page.screenshot(path=str(SHOTS_DIR / f"r20-arb-{vp_name}.png"), full_page=False)
 
                             # --- SCENARIO 4: Honest simulation disclaimer stays neatly in Analytics / Shadow Replay ---
-                            page.goto(f"{origin}/#/analytics/shadow")
+                            page.goto(f"{origin}/classic#/analytics/shadow")
                             disc = page.locator('[data-testid="shadow-disclaimer"]')
                             expect(disc).to_be_visible()
                             expect(disc).to_contain_text("Kalibrovaná offline simulácia — nie záruka živého zisku")

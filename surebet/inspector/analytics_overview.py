@@ -1,6 +1,7 @@
 """Small projections for the operator UI. Never return event, account or decision data."""
 from __future__ import annotations
 
+import logging
 import math
 import sqlite3
 import time
@@ -12,6 +13,8 @@ from urllib.parse import parse_qsl
 from ..bookmaker_registry import BOOK_KEYS, DISPLAY_NAMES, SK_BOOKS
 from ..ingestion.contract import CLOCK_AHEAD_SEC
 from .quality import TERMINAL as _QUALITY_TERMINAL
+
+log = logging.getLogger("surebet.inspector.analytics_overview")
 
 WINDOWS = {"24h": 86400, "7d": 7 * 86400, "30d": 30 * 86400}
 
@@ -72,7 +75,8 @@ def _book_map(hub):
         return {}
     try:
         payload = fn()
-    except (OSError, sqlite3.Error, AttributeError, TypeError, ValueError):
+    except Exception as exc:  # noqa: BLE001 — optional diagnostic source must never fail overview
+        log.warning("analytics overview books unavailable (%s)", type(exc).__name__)
         return {}
     rows = payload.get("books") if isinstance(payload, dict) else None
     if not isinstance(rows, list):
@@ -87,8 +91,10 @@ def _book_map(hub):
 def _is_prematch_source(src):
     if not isinstance(src, dict):
         return False
-    name = str(src.get("source") or "")
-    if name == "live" or name.endswith(":live"):
+    native = src.get("native")
+    raw = str(native if isinstance(native, str) and native else src.get("source") or "")
+    tail = raw.rsplit("/", 1)[-1]
+    if tail == "live" or tail.endswith((":live", "-live")):
         return type(src.get("prematch")) is int and src["prematch"] > 0
     return True
 
@@ -108,15 +114,25 @@ def _collector(book, ops, now, book_row=None):
     active_pm = [s for s in pm_sources if s.get("available") is True and s.get("reachable") is not False]
     active_pm_healthy = [
         s for s in active_pm
-        if (type(s.get("prematch")) is int and s["prematch"] > 0) or s.get("state") == "ok"
+        if type(s.get("prematch")) is int and s["prematch"] > 0
     ]
+    terminal_sources = {r.get("source") for r in rows if r.get("state") in _QUALITY_TERMINAL}
+    unblocked_active_pm = [
+        s for s in active_pm_healthy
+        if None not in terminal_sources and s.get("source") not in terminal_sources
+    ]
+    unblocked_counts = [s["prematch"] for s in unblocked_active_pm]
     active_pm_counts = [s["prematch"] for s in active_pm if type(s.get("prematch")) is int and s["prematch"] >= 0]
     pm_counts = [s["prematch"] for s in pm_sources if type(s.get("prematch")) is int and s["prematch"] >= 0]
     if not pm_counts and isinstance(book_row, dict) and pm_sources:
         cov_pm = (book_row.get("coverage") or {}).get("prematch")
         if type(cov_pm) is int and cov_pm >= 0:
             pm_counts = [cov_pm]
-    if active_pm_counts:
+    if unblocked_counts:
+        active_max = max(unblocked_counts)
+        if received is None or received == 0 or all(r.get("stale") is not False for r in rows):
+            received = active_max
+    elif active_pm_counts:
         active_max = max(active_pm_counts)
         if received is None or (active_max > 0 and (received == 0 or all(r.get("stale") is not False for r in rows))):
             received = active_max
@@ -128,14 +144,17 @@ def _collector(book, ops, now, book_row=None):
     elif raw_state in ("blocked", "disabled", "stopped"):
         status = raw_state
     else:
-        has_terminal_row = any(r.get("state") in _QUALITY_TERMINAL for r in rows)
-        all_fresh_rows = bool(rows) and all(r.get("stale") is False for r in rows)
-        if not has_terminal_row and active_pm_healthy:
-            status = "available"
-        elif not has_terminal_row and all_fresh_rows:
+        positive_fresh_rows = [
+            r for r in rows
+            if r.get("stale") is False
+            and r.get("state") not in _QUALITY_TERMINAL
+            and type((r.get("coverage") or {}).get("received")) is int
+            and r["coverage"]["received"] > 0
+        ]
+        if unblocked_active_pm:
             status = "available"
         elif raw_state == "unavailable":
-            status = "unavailable"
+            status = "available" if positive_fresh_rows else "unavailable"
         elif rows:
             status = "stale" if any(r.get("stale") is not False for r in rows) else "available"
         elif isinstance(book_row, dict) and (
@@ -160,7 +179,8 @@ def overview(path, hub, window, now):
         ops = hub.ops_view()
         if not isinstance(ops, dict):
             ops = {}
-    except (OSError, sqlite3.Error, AttributeError, TypeError, ValueError):
+    except Exception as exc:  # noqa: BLE001 — optional diagnostic source must never fail overview
+        log.warning("analytics overview ops unavailable (%s)", type(exc).__name__)
         ops = {}
     books = _book_map(hub)
     collectors = [_collector(book, ops, now, books.get(book)) for book in SK_BOOKS]

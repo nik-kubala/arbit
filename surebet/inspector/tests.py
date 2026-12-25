@@ -914,17 +914,19 @@ def test_server_access() -> None:
 
 
 def test_redesign_operator_shell() -> None:
+    from . import server as srv_mod
     from .server import RouteRegistry
 
     origin = "http://127.0.0.1:18791"
     prefix = "/operator/redesign/"
     legacy = "/operator/legacy/"
     marker = b'<meta name="surebet-operator" content="enabled">'
-    for configured, with_pilot in ((None, False), (origin, False), (origin, True)):
+    for configured, with_pilot, bt_on in ((None, False, False), (origin, False, False), (origin, True, True)):
         routes = RouteRegistry()
         if with_pilot:
             routes.add_get("/api/pilot/status", lambda _q, _h: (200, {"ok": True}))
-        with make_server(None, None, port=0, routes=routes, operator_origin=configured) as srv:
+        with make_server(None, None, port=0, routes=routes, operator_origin=configured,
+                         bettracker_enabled=bt_on) as srv:
             worker = threading.Thread(target=srv.serve_forever)
             worker.start()
             try:
@@ -939,14 +941,21 @@ def test_redesign_operator_shell() -> None:
                 assert code == 200
                 assert b"static/preview.js" in root_page and b"static/obsidian.css" in root_page
                 assert b'<base href="/">' in root_page
+                assert b'<meta name="surebet-classic-url" content="/classic">' in root_page
+                assert b'src="static/classic_redirect.js"' in root_page
                 assert marker not in root_page
                 assert "base-uri 'self'" in root_hdrs["content-security-policy"]
                 assert "img-src 'self' data: blob:" in root_hdrs["content-security-policy"]
                 assert root_hdrs["x-frame-options"] == "DENY"
                 assert get("/favicon.ico")[0] == 204
+                code, classic_page, _ = get("/classic")
+                assert code == 200 and b"/app.js" in classic_page
+                code, _, hdrs = get("/classic/")
+                assert code == 308 and hdrs["location"] == "/classic"
                 for ok_asset in (
                     "/static/obsidian.css", "/static/obsidian.js", "/static/analytics.js",
                     "/static/session_books.js", "/static/operator_proxy.js", "/static/preview_pilot.js",
+                    "/static/classic_redirect.js",
                     "/static/shared/execution.js", "/static/shared/assisted.js",
                     "/static/shared/freshness.js", "/static/ref/logos/fortuna.png", "/static/preview.html",
                 ):
@@ -960,18 +969,24 @@ def test_redesign_operator_shell() -> None:
                 if configured is None:
                     assert get(prefix)[0] == get(prefix + "static/app.js")[0] == 404
                     assert get(legacy)[0] == get(legacy + "static/app.js")[0] == 404
+                    assert get("/operator/classic/")[0] == 404
                     assert get("/api/app/meta")[0] == 404
                     continue
 
-                for guarded in (prefix, legacy, "/api/app/meta"):
+                for guarded in (prefix, legacy, "/operator/classic/", "/api/app/meta"):
                     assert get(guarded, Origin="http://127.0.0.1:18792")[0] == 403, guarded
                     assert get(guarded, Host="localhost:18791")[0] == 403, guarded
                 code, payload, _ = get("/api/app/meta")
                 meta = json.loads(payload)
                 assert code == 200 and meta["mode"] == "operator" and meta["upstream"] is True
                 assert meta["production"] is False and meta["preview_tracker"] is True
-                assert meta["bettracker_v2"] is True and meta["helper_proxy"] is False
+                assert meta["bettracker_v2"] is bt_on and meta["helper_proxy"] is False
                 assert meta["pilot_available"] is with_pilot
+
+                code, _, hdrs = get("/operator/classic")
+                assert code == 308 and hdrs["location"] == "/classic"
+                code, _, hdrs = get("/operator/classic/")
+                assert code == 308 and hdrs["location"] == "/classic"
 
                 code, _, hdrs = get(prefix[:-1])
                 assert code == 308 and hdrs["location"] == prefix
@@ -1004,6 +1019,29 @@ def test_redesign_operator_shell() -> None:
             finally:
                 srv.shutdown()
                 worker.join()
+
+    # Custom STATIC override (e.g. tools/odds_lab.py replay watermark) stays on /.
+    old_static = srv_mod.STATIC
+    with tempfile.TemporaryDirectory() as td:
+        custom = Path(td)
+        (custom / "index.html").write_text("<html><head></head><body>OFFLINE REPLAY – NIE AKTUÁLNE KURZY</body></html>",
+                                           encoding="utf-8")
+        srv_mod.STATIC = custom
+        try:
+            with make_server(None, None, port=0) as srv:
+                worker = threading.Thread(target=srv.serve_forever)
+                worker.start()
+                try:
+                    with closing(http.client.HTTPConnection(*srv.server_address, timeout=5)) as c:
+                        c.request("GET", "/", headers={"Host": f"127.0.0.1:{srv.server_address[1]}"})
+                        resp = c.getresponse()
+                        body = resp.read()
+                        assert resp.status == 200 and "OFFLINE REPLAY – NIE AKTUÁLNE KURZY".encode() in body
+                finally:
+                    srv.shutdown()
+                    worker.join()
+        finally:
+            srv_mod.STATIC = old_static
 
 
 def test_redesign_read_only_archive_query() -> None:

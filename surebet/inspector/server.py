@@ -50,6 +50,8 @@ from .prefill_telemetry import (
 
 log = logging.getLogger("surebet.inspector")
 STATIC = Path(__file__).with_name("static")
+_DEFAULT_STATIC = STATIC
+CLASSIC_PATH = "/classic"
 FILES = {"/app.js": ("app.js", "text/javascript; charset=utf-8"),
          **{f"/{name}.js": (f"{name}.js", "text/javascript; charset=utf-8")
             for name in ("freshness", "execution", "assisted", "analytics", "prep_panel")},
@@ -134,7 +136,7 @@ OPERATOR_PAGE = """<!doctype html>
 <body data-operator-origin="__OPERATOR_ORIGIN__">
 <header class="top">
   <span class="brand">Inšpektor kurzov – operátor</span>
-  <a href="/#/proxy">Správa proxy</a>
+  <a href="/classic#/proxy">Správa proxy</a>
 </header>
 <main>
   <section aria-label="Ovládanie hľadania"><div id="operator-arb"></div></section>
@@ -513,7 +515,8 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
                 self.wfile.write(body)
 
         def _render_obsidian_page(self, base_href: str, *, operator_meta: bool = False,
-                                  bettracker_meta: bool = False) -> bytes | None:
+                                  bettracker_meta: bool = False,
+                                  classic_url: str | None = None) -> bytes | None:
             fpath = REDESIGN_STATIC / "preview.html"
             if not fpath.is_file():
                 return None
@@ -525,9 +528,37 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
                 tags += b'<meta name="surebet-operator" content="enabled">\n'
             if bettracker_meta:
                 tags += b'<meta name="surebet-bettracker" content="enabled">\n'
+            if classic_url is not None:
+                tags += f'<meta name="surebet-classic-url" content="{html.escape(classic_url, quote=True)}">\n'.encode("ascii")
+                redirect_tag = b'<script src="static/classic_redirect.js"></script>\n'
+                if b'<base href="/">' in body:
+                    body = body.replace(
+                        b'<base href="/">',
+                        b'<base href="/">\n  ' + redirect_tag.rstrip(),
+                        1,
+                    )
+                else:
+                    body = body.replace(
+                        b'<script type="module" src="static/preview.js"></script>',
+                        redirect_tag + b'  <script type="module" src="static/preview.js"></script>',
+                        1,
+                    )
             if tags:
                 body = body.replace(b"</head>", tags + b"</head>", 1)
             return body
+
+        def _serve_classic_page(self) -> None:
+            fpath = STATIC / "index.html"
+            if not fpath.is_file():
+                return self._json(404, {"error": "not_found"})
+            body = fpath.read_bytes()
+            if bettracker_enabled and self._operator_ok():
+                body = body.replace(
+                    b"</head>",
+                    b'<meta name="surebet-bettracker" content="enabled">\n</head>',
+                    1,
+                )
+            return self._send(200, body, "text/html; charset=utf-8")
 
         def _serve_redesign_asset(self, name: str) -> None:
             shared_name = REDESIGN_SHARED_STATIC.get(name)
@@ -584,11 +615,18 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
             path = url.path
             if path == "/favicon.ico":
                 return self._send(204, b"")
+            if path == CLASSIC_PATH + "/":
+                return self._send(308, b"", extra_headers={"Location": CLASSIC_PATH})
+            if path == CLASSIC_PATH:
+                return self._serve_classic_page()
             if path == "/":
+                if STATIC != _DEFAULT_STATIC and (STATIC / "index.html").is_file():
+                    return self._serve_classic_page()
                 body = self._render_obsidian_page(
                     "/",
                     operator_meta=False,
                     bettracker_meta=bool(bettracker_enabled and self._operator_ok()),
+                    classic_url=CLASSIC_PATH,
                 )
                 if body is None:
                     return self._json(404, {"error": "not_found"})
@@ -615,6 +653,8 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
                     page = OPERATOR_PAGE.replace("__OPERATOR_ORIGIN__",
                         html.escape(operator_origin, quote=True))
                     return self._send(200, page.encode(), "text/html; charset=utf-8", extra_headers=OPERATOR_CSP)
+                if path in ("/operator/classic", "/operator/classic/"):
+                    return self._send(308, b"", extra_headers={"Location": CLASSIC_PATH})
                 if path == REDESIGN_PATH[:-1]:
                     return self._send(308, b"", extra_headers={"Location": REDESIGN_PATH})
                 if path in (REDESIGN_PATH, REDESIGN_PATH + "static/preview.html"):
@@ -661,7 +701,7 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
                     "upstream": True,
                     "production": False,
                     "preview_tracker": True,
-                    "bettracker_v2": True,
+                    "bettracker_v2": bool(bettracker_enabled),
                     "helper_proxy": False,
                     "pilot_available": pilot_available,
                     "now": time.time(),

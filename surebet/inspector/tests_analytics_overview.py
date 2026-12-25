@@ -199,3 +199,83 @@ class AnalyticsTests(unittest.TestCase):
         )["collectors"]}
         self.assertEqual((res["TipsportSK"]["state"], res["TipsportSK"]["events"], res["TipsportSK"]["age_seconds"]), ("available", 420, 10))
         self.assertEqual(res["Synottip"]["state"], "unavailable")
+
+    def test_rejects_empty_and_live_only_sources_and_isolates_terminal_sources(self):
+        # P1-2: connected empty source (prematch=0, state=ok) and fresh degraded row with received=0 stay unavailable.
+        ops = {
+            "quality": {
+                "rows": [
+                    dict(bookmaker="Tipos", source="prematch", mode="prematch", state="ok", stale=False,
+                         freshness={"market": {"newest_at": None}}, coverage={"received": 0}),
+                    dict(bookmaker="NikeSK", source="prematch", mode="prematch", state="degraded", stale=False,
+                         freshness={"market": {"newest_at": None}}, coverage={"received": 0}),
+                    # P2-3: terminal row on an old source must NOT block a separate healthy prematch source.
+                    dict(bookmaker="FortunaSK", source="old", mode="prematch", state="off", stale=True,
+                         freshness={"market": {"newest_at": None}}, coverage={"received": 10}),
+                    # Terminal row on the same source still blocks reconciliation.
+                    dict(bookmaker="TipsportSK", source="prematch", mode="prematch", state="denied", stale=False,
+                         freshness={"market": {"newest_at": 190}}, coverage={"received": 50}),
+                ],
+            },
+            "bookmaker_states": {
+                "tipos": {"state": "unavailable"},
+                "nike": {"state": "unavailable"},
+                "fortuna": {"state": "unavailable"},
+                "tipsport": {"state": "unavailable"},
+                "synottip": {"state": "unavailable"},
+            },
+        }
+        books = {
+            "books": [
+                {"bookmaker": "Tipos", "state": "ok", "sources": [
+                    {"source": "prematch", "available": True, "reachable": True, "prematch": 0, "state": "ok"},
+                ]},
+                {"bookmaker": "FortunaSK", "state": "partial", "sources": [
+                    {"source": "old", "available": False, "reachable": True, "prematch": 10, "state": "off"},
+                    {"source": "prematch", "available": True, "reachable": True, "prematch": 800, "state": "ok"},
+                ]},
+                {"bookmaker": "TipsportSK", "state": "ok", "sources": [
+                    {"source": "prematch", "available": True, "reachable": True, "prematch": 400, "state": "ok"},
+                ]},
+                # P1-3: live-only naming variants (browser-live, server/instance/live) never turn available or stale.
+                {"bookmaker": "Synottip", "state": "ok", "sources": [
+                    {"source": "browser-live", "available": True, "reachable": True, "prematch": 0, "state": "ok"},
+                    {"source": "srv1/inst1/live", "native": "live", "available": True, "reachable": True, "prematch": 0, "state": "ok"},
+                ]},
+            ],
+        }
+        by_book = {r["bookmaker"]: r for r in analytics.overview(
+            self.path, SimpleNamespace(ops_view=lambda: ops, books=lambda: books), "24h", 200
+        )["collectors"]}
+        self.assertEqual(by_book["Tipos"]["state"], "unavailable")
+        self.assertEqual(by_book["NikeSK"]["state"], "unavailable")
+        self.assertEqual((by_book["FortunaSK"]["state"], by_book["FortunaSK"]["events"]), ("available", 800))
+        self.assertEqual(by_book["TipsportSK"]["state"], "unavailable")
+        self.assertEqual(by_book["Synottip"]["state"], "unavailable")
+
+        # Without unavailable raw_state, live-only sources still stay unknown (never stale/available).
+        unknown_by_book = {r["bookmaker"]: r for r in analytics.overview(
+            self.path,
+            SimpleNamespace(ops_view=lambda: {"quality": {"rows": []}, "bookmaker_states": {}}, books=lambda: {
+                "books": [{"bookmaker": "FortunaSK", "state": "ok", "sources": [
+                    {"source": "browser-live", "available": True, "reachable": True, "prematch": 0, "state": "ok"},
+                    {"source": "srv1/inst1/live", "available": True, "reachable": True, "prematch": 0, "state": "ok"},
+                ]}],
+            }),
+            "24h",
+            200,
+        )["collectors"]}
+        self.assertEqual(unknown_by_book["FortunaSK"]["state"], "unknown")
+
+    def test_books_runtime_error_is_contained_without_leaking_message(self):
+        def boom():
+            raise RuntimeError("PRIVATE_BOOM")
+
+        data = analytics.overview(
+            self.path,
+            SimpleNamespace(ops_view=lambda: {"quality": {"rows": []}, "bookmaker_states": {}}, books=boom),
+            "24h",
+            200,
+        )
+        self.assertEqual(len(data["collectors"]), len(SK_BOOKS))
+        self.assertNotIn("PRIVATE_BOOM", json.dumps(data))

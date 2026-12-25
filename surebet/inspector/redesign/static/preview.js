@@ -51,14 +51,25 @@ let rows = [], total, cursor, historyMode;
 let twoLegOnly = false, realizableOnly = false, presetsLoaded = false;
 let request = 0, filterTimer, expiry, refreshTimer, reading, nextRead = 0;
 
+const CLASSIC_HASH_RE = /^#\/(?:arb|analytics|books|b|odds|quality|servers|ops|proxy|review|bettracker)(?:\/|$)/;
+const classicUrl = typeof document !== 'undefined'
+  ? (document.querySelector('meta[name="surebet-classic-url"]')?.content || null)
+  : null;
+if (classicUrl && typeof location !== 'undefined' && CLASSIC_HASH_RE.test(location.hash || '')) {
+  location.replace(classicUrl + location.hash);
+  await new Promise(() => {});
+}
+
 drawArtwork($('#orbit'), $('#spectrum'));
 const brandLink = $('.brand');
 if (brandLink) brandLink.href = href('ponuky');
 const meta = await api.get('/api/app/meta').catch(() => null);
-const trackerEnabled = meta?.preview_tracker === true;
+const operatorDirect = meta?.mode === 'operator';
 const bettrackerV2 = meta?.bettracker_v2 === true;
+const trackerEnabled = operatorDirect ? bettrackerV2 : meta?.preview_tracker === true;
 const helperProxyEnabled = meta?.helper_proxy === true;
-const liveArbEnabled = Boolean(meta?.preview_tracker && meta?.upstream);
+const liveArbEnabled = Boolean((meta?.preview_tracker || operatorDirect) && meta?.upstream);
+const directArbFallback = Boolean(!liveArbEnabled && classicUrl);
 const personal = bettrackerV2 ? personalV2 : personalLegacy;
 
 const helperCtrl = helperProxyEnabled ? createHelperController() : null;
@@ -515,9 +526,27 @@ async function refresh() {
         throw new Error('invalid_arb');
       }
     } catch {
-      liveSource = 'current';
-      try { snapshot = await api.get('/api/app/current'); }
-      catch { snapshot = null; }
+      if (operatorDirect) {
+        arbPayload = null;
+        liveSource = 'arb';
+      } else {
+        liveSource = 'current';
+        try { snapshot = await api.get('/api/app/current'); }
+        catch { snapshot = null; }
+      }
+    }
+  } else if (directArbFallback) {
+    liveSource = 'arb';
+    try {
+      const data = await api.get('/api/arb');
+      if (data && typeof data === 'object') {
+        arbPayload = data;
+        policyCtrl.syncFromArb(data);
+      } else {
+        arbPayload = null;
+      }
+    } catch {
+      arbPayload = null;
     }
   } else {
     liveSource = 'current';
@@ -586,6 +615,10 @@ if (bettrackerV2) {
 }
 
 async function route() {
+  if (classicUrl && typeof location !== 'undefined' && CLASSIC_HASH_RE.test(location.hash || '')) {
+    location.replace(classicUrl + location.hash);
+    return;
+  }
   const key = location.hash.slice(1);
   page = (trackerEnabled && personal.includes(key)) || Object.hasOwn(pages, key) ? key : 'ponuky';
   const tab = personal.includes(page) ? 'tracker' : page;
