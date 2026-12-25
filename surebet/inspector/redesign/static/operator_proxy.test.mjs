@@ -1,7 +1,8 @@
 // Node test čistej payload/logiky operator_proxy (bez DOM/siete). Spustenie:
 //   node surebet/inspector/redesign/static/operator_proxy.test.mjs
 import assert from "node:assert/strict";
-import { buildProxyPayload, formatTestResult, proxyErrorText, proxyRows } from "./operator_proxy.js";
+import { test } from "node:test";
+import { buildProxyPayload, formatTestResult, mountOperatorProxy, proxyErrorText, proxyRows } from "./operator_proxy.js";
 
 // 1) payload: prázdne heslo sa neposiela (ponechať uložené), clear len po začiarknutí
 assert.deepEqual(
@@ -28,4 +29,56 @@ assert.match(formatTestResult({ ok: true, latency_ms: 12, tested_at: 1700000000 
 assert.match(formatTestResult({ ok: false, error: "timeout" }), /^Zlyhalo timeout$/);
 assert.equal(proxyErrorText({ error: "proxy_host_required" }, 400), "proxy_host_required");
 assert.equal(proxyErrorText(null, 503), "HTTP 503");
-console.log("operator_proxy.test.mjs OK");
+
+class Element {
+  constructor(tag) { this.tag = tag; this.children = []; this.style = {}; this.value = ""; }
+  append(...kids) { this.children.push(...kids); }
+  appendChild(kid) { this.append(kid); }
+  replaceChildren(...kids) { this.children = kids; }
+  remove() { this.children = []; }
+  setAttribute(key, value) { this[key] = value === "" ? true : value; }
+  addEventListener(key, callback) { this[key] = callback; }
+  get text() { return this.children.map(k => k.text ?? k).join(""); }
+  all(tag) { return [this, ...this.children.flatMap(k => k.all?.(tag) || [])].filter(k => k.tag === tag); }
+}
+
+test("operator tests unchecked proxy; resume confirms permission and sends only the saved revision", async () => {
+  globalThis.Node = Element;
+  globalThis.document = {
+    querySelector: () => null, createElement: tag => new Element(tag),
+    createElementNS: (_, tag) => new Element(tag), createTextNode: s => s,
+  };
+  globalThis.location = { protocol: "https:", origin: "https://local.invalid" };
+  const root = new Element("root"), posts = [];
+  const close = mountOperatorProxy(root, {
+    operator: true,
+    fetchGet: async () => ({ config_path: "/hidden/config", bookmakers: [
+      { bookmaker: "nike", protocol: "http", enabled: false, host: "hidden.invalid", config_revision: "form" },
+      { bookmaker: "monacobet", enabled: true, active_restriction: "ACCESS-STOP", resume_allowed: true, revision: "123" },
+    ] }),
+    fetchPost: async (url, body) => {
+      posts.push([new URL(url).pathname, body]);
+      return { ok: false, detail: "Chyba 407" };
+    },
+  });
+  await Promise.resolve();
+  assert.match(root.text, /HTTP.*nešifrovan/i);
+  assert.doesNotMatch(root.text, /hidden/);
+  assert.deepEqual(root.all("select").map(s => s.value), ["http", "https"]);
+  assert.ok(!root.all("input").some(i => i.value === "hidden.invalid"));
+  const buttons = root.all("button");
+  await buttons.find(b => /testovať/i.test(b.text)).click();
+  assert.equal(posts[0][1].enabled, false); // Preserve edits. The test endpoint always probes via proxy.
+  assert.equal(posts[0][1].config_revision, "form");
+  await buttons.find(b => /uložiť/i.test(b.text)).click();
+  assert.equal(posts[1][1].config_revision, "form");
+  const resume = buttons.find(b => /obnoviť/i.test(b.text));
+  globalThis.confirm = message => { assert.match(message, /prístup.*povolen/i); return false; };
+  await resume.click();
+  assert.equal(posts.length, 2);
+  globalThis.confirm = () => true;
+  await resume.click();
+  assert.deepEqual(posts[2], ["/api/proxies/resume", { bookmaker: "monacobet", confirmed: true, revision: "123" }]);
+  assert.match(root.text, /407/);
+  close();
+});

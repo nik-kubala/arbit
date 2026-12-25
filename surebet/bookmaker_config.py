@@ -30,7 +30,7 @@ BUDGETS_SCHEMA = "surebet-source-budgets/1"
 ENV_CONFIG_PATH = "SUREBET_BOOKMAKERS_CONFIG"
 DEFAULT_BUDGETS_PATH = Path(__file__).with_name("source_budgets.json")
 
-PROXY_MODES = ("direct", "http", "socks5")
+PROXY_MODES = ("direct", "http", "https", "socks5", "socks5h")
 ALLOWED_TOP_KEYS = frozenset(("schema", "defaults", "bookmakers"))
 ALLOWED_BOOK_KEYS = frozenset((
     "enabled", "mode", "desired_max_rps", "initial_rps", "workers",
@@ -81,7 +81,7 @@ class SourceAuthorization:
     proxy_authorization_kind: str | None = None
     proxy_authorization_note: str = ""
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, repr=False)
 class ProxySpec:
     mode: str = "direct"
     host: str | None = None
@@ -93,17 +93,21 @@ class ProxySpec:
     pool_maxsize: int = 8
     telemetry_label: str = "direct"
 
+    def __repr__(self):
+        return f"ProxySpec({self.redacted_dict()!r})"
+
     def redacted_dict(self) -> dict[str, Any]:
+        mode = self.mode if self.mode in PROXY_MODES else "invalid"
         return {
-            "mode": self.mode,
-            "host": self.host,
-            "port": self.port,
-            "credentials_ref": self.credentials_ref,
+            "mode": mode,
+            "host": None,
+            "port": None,
+            "credentials_ref": None,
             "remote_dns": self.remote_dns,
             "tls_verify": self.tls_verify,
             "connect_timeout_sec": self.connect_timeout_sec,
             "pool_maxsize": self.pool_maxsize,
-            "telemetry_label": self.telemetry_label,
+            "telemetry_label": mode,
         }
 
 
@@ -230,6 +234,14 @@ def _deep_merge(base: Mapping[str, Any], override: Mapping[str, Any]) -> dict[st
     return out
 
 
+def _proxy_number(parse, value, field, lo, hi):
+    try:
+        return parse(value, field, min_val=lo, max_val=hi)
+    except (ConfigError, OverflowError):
+        # Numeric validators normally echo the input; proxy values are write-only.
+        raise ConfigError(f"{field}: neplatná hodnota") from None
+
+
 def _parse_proxy(raw: Mapping[str, Any] | None, path_label: str) -> ProxySpec:
     if not raw:
         return ProxySpec()
@@ -237,7 +249,7 @@ def _parse_proxy(raw: Mapping[str, Any] | None, path_label: str) -> ProxySpec:
         raise ConfigError(f"{path_label}.proxy musí byť objekt")
     mode = str(raw.get("mode") or "direct")
     if mode not in PROXY_MODES:
-        raise ConfigError(f"{path_label}.proxy.mode: neplatná hodnota {mode!r}")
+        raise ConfigError(f"{path_label}.proxy.mode: neplatná hodnota")
     for forbidden in ("password", "username", "user", "pass", "url", "auth"):
         if forbidden in raw:
             raise ConfigError(f"{path_label}.proxy nesmie obsahovať {forbidden!r} – použi credentials_ref")
@@ -246,7 +258,7 @@ def _parse_proxy(raw: Mapping[str, Any] | None, path_label: str) -> ProxySpec:
     if mode != "direct":
         if not isinstance(host, str) or not host.strip():
             raise ConfigError(f"{path_label}.proxy.host je povinný pre mode={mode!r}")
-        port = _int(port, f"{path_label}.proxy.port", min_val=1, max_val=65535)
+        port = _proxy_number(_int, port, f"{path_label}.proxy.port", 1, 65535)
     else:
         host = None
         port = None
@@ -260,9 +272,9 @@ def _parse_proxy(raw: Mapping[str, Any] | None, path_label: str) -> ProxySpec:
         credentials_ref=cref.strip() if isinstance(cref, str) else None,
         remote_dns=bool(raw.get("remote_dns", True)),
         tls_verify=bool(raw.get("tls_verify", True)),
-        connect_timeout_sec=float(_num(raw.get("connect_timeout_sec", 10.0),
-                                       f"{path_label}.proxy.connect_timeout_sec", min_val=0.5, max_val=120.0)),
-        pool_maxsize=_int(raw.get("pool_maxsize", 8), f"{path_label}.proxy.pool_maxsize", min_val=1, max_val=128),
+        connect_timeout_sec=_proxy_number(_num, raw.get("connect_timeout_sec", 10.0),
+                                          f"{path_label}.proxy.connect_timeout_sec", 0.5, 120.0),
+        pool_maxsize=_proxy_number(_int, raw.get("pool_maxsize", 8), f"{path_label}.proxy.pool_maxsize", 1, 128),
         telemetry_label=str(raw.get("telemetry_label") or mode),
     )
 

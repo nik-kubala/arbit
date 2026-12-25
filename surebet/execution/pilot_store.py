@@ -123,8 +123,8 @@ _SECRET_FORBIDDEN_FIELDS: frozenset[str] = frozenset(
     }
 )
 
-_SESSION_SCHEMA = """(
-    bookmaker TEXT PRIMARY KEY CHECK (bookmaker IN ('FortunaSK', 'NikeSK', 'Tipos', 'TipsportSK', 'Synottip', 'Stake', 'MonacoBetSK')),
+_SESSION_SCHEMA = f"""(
+    bookmaker TEXT PRIMARY KEY CHECK (bookmaker IN ({", ".join(map(repr, SESSION_BOOKMAKERS))})),
     status TEXT NOT NULL CHECK (status IN ('logged_in', 'logged_out', 'needs_attention', 'login_in_progress')),
     logged_in INTEGER NOT NULL CHECK (logged_in IN (0, 1)),
     needs_attention INTEGER NOT NULL CHECK (needs_attention IN (0, 1)),
@@ -488,7 +488,7 @@ class PilotStore:
                     if col_name not in sess_cols:
                         self._conn.execute(f"ALTER TABLE pilot_sessions ADD COLUMN {col_name} {col_ddl}")
 
-                # Atomically widen pilot_sessions bookmaker CHECK pair -> 7 session books.
+                # Widen the session CHECK without changing the execution allowlists.
                 # SQLite cannot ALTER a CHECK: rebuild table inside this BEGIN IMMEDIATE tx.
                 sess_sql = str(
                     self._conn.execute(

@@ -25,8 +25,7 @@ function acct(over = {}) {
   };
 }
 
-test("exposes the six SK books and the EUR scale-2 contract", () => {
-  assert.deepEqual(L.BOOKS_SIX, ["fortuna", "nike", "tipos", "synottip", "monacobet", "tipsport"]);
+test("exposes the EUR scale-2 contract", () => {
   assert.equal(L.EUR, "EUR");
   assert.equal(L.SCALE, 2);
   assert.equal(L.DEFAULT_MAX_AGE_US, DAY);
@@ -127,8 +126,9 @@ test("panel wiring: mounts into the accounts view with per-book gate states and 
     ["acc-f", acct({ id: "acc-f", book: "fortuna" })], // ready
     ["acc-t", acct({ id: "acc-t", book: "tipos", status: "reconcile", reconciled_us: null })], // not_active + not_reconciled
   ]);
-  globalThis.S = { overview: { as_of_us: NOW }, accounts, view: "accounts" };
-  globalThis.BOOKS = ["fortuna", "nike", "tipos", "synottip", "monacobet", "tipsport"];
+  const eur_books = ["fortuna", "nike", "tipos", "synottip", "monacobet", "tipsport"]
+    .map(book => ({book, label: book === "synottip" ? "SYNOTtip" : "book:" + book}));
+  globalThis.S = { overview: { as_of_us: NOW, eur_books }, accounts, view: "accounts" };
   globalThis.esc = (v) => String(v ?? "");
   globalThis.acctLabel = (id) => "acct:" + id;
   globalThis.fmtUs = (us) => "us:" + us;
@@ -162,5 +162,15 @@ test("panel wiring: mounts into the accounts view with per-book gate states and 
   assert.equal(count('data-eur-form="activate"'), 1, "activate form for the inactive account");
   assert.ok(panelHtml.includes('id="eur-stmt-acc-t"'), "reconcile form has the statement input");
   assert.ok(!/"value="[0-9]/.test(panelHtml), "no amount is prefilled anywhere in the panel");
+  S.overview.eur_books = [eur_books[4], eur_books[3]];
+  globalThis.renderAccounts();
+  assert.equal(count('data-eur-form="init"'), 2);
+  assert.ok(panelHtml.includes("SYNOTtip"));
+  assert.ok(panelHtml.indexOf("book:monacobet") < panelHtml.indexOf("SYNOTtip"));
+  assert.ok(!panelHtml.includes("book:fortuna"));
+  delete S.overview.eur_books;
+  globalThis.renderAccounts();
+  assert.equal(count("data-eur-form"), 0);
+  assert.ok(panelHtml.includes('role="alert"'));
   delete globalThis.document;
 });

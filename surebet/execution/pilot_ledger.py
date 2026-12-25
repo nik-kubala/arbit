@@ -46,6 +46,7 @@ from decimal import Decimal, InvalidOperation
 from enum import Enum
 from typing import Any
 
+from ..bookmaker_registry import BOOK_KEYS, SK_BOOKS
 from ..inspector.redesign import bettracker_commands as _bt_cmd
 from ..inspector.redesign import bettracker_journal as _bt_journal
 from ..inspector.redesign.bettracker_store import BetError, _BOOK_ALIASES, _json
@@ -67,14 +68,7 @@ __all__ = [
     "deterministic_pilot_uuid4",
 ]
 
-_CANON_TO_BT_BOOK: dict[str, str] = {
-    "FortunaSK": "fortuna",
-    "NikeSK": "nike",
-    "Tipos": "tipos",
-    "TipsportSK": "tipsport",
-    "Synottip": "synottip",
-    "MonacoBetSK": "monacobet",
-}
+_CANON_TO_BT_BOOK = {book: BOOK_KEYS[book] for book in SK_BOOKS}
 _BT_BOOK_TO_CANON = {v: k for k, v in _CANON_TO_BT_BOOK.items()}
 # Fallback reconciliation max age when the account policy sets no max_balance_age_s (24 h).
 _DEFAULT_LIVE_ACCOUNT_MAX_AGE_US = 86_400 * 1_000_000
@@ -972,7 +966,9 @@ class PilotLedgerBridge:
                 "SELECT a.book, SUM(e.held+e.open_cost) FROM entries e JOIN accounts a ON a.id=e.account "
                 "WHERE a.currency='EUR' AND a.scale=2 GROUP BY a.book"
             ):
-                if key in _BT_BOOK_TO_CANON:
+                # Empty manual-only accounts must not add scopes to LIVE. Keep any
+                # nonzero exposure visible so the existing exposure guard fails closed.
+                if key in _BT_BOOK_TO_CANON and (amount or _BT_BOOK_TO_CANON[key] in amounts):
                     amounts[_BT_BOOK_TO_CANON[key]] = amount
         return amounts
 

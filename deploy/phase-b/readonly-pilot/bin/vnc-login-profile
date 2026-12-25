@@ -136,44 +136,24 @@ FORBIDDEN_PRIVATE_NETWORKS = (
     ipaddress.ip_network("fc00::/7"),
 )
 
-CANONICAL_BOOKMAKERS: tuple[str, ...] = (
-    "FortunaSK",
-    "NikeSK",
-    "Tipos",
-    "Synottip",
-    "TipsportSK",
-    "Stake",
-    "MonacoBetSK",
+
+def _ensure_repo_on_syspath():
+    for parent in Path(__file__).resolve().parents:
+        for candidate in (parent, parent / "current"):
+            if ((candidate / "surebet" / "bookmaker_registry.py").is_file()
+                    and (candidate / "tools" / "prefill_proxy.py").is_file()):
+                if sys.path[:1] != [str(candidate)]:
+                    sys.path.insert(0, str(candidate))
+                return
+
+
+_ensure_repo_on_syspath()
+from surebet.bookmaker_registry import (  # noqa: E402
+    CHROME_ALIASES as BOOKMAKER_ALIASES,
+    DIRECT_EGRESS_ALLOWED_BOOKMAKERS,
+    SESSION_BOOKS as CANONICAL_BOOKMAKERS,
+    LOGIN_URLS as DEFAULT_BOOKMAKER_URLS,
 )
-DIRECT_EGRESS_ALLOWED_BOOKMAKERS: frozenset[str] = frozenset({"TipsportSK"})
-
-BOOKMAKER_ALIASES: dict[str, str] = {
-    "fortuna": "FortunaSK",
-    "fortunask": "FortunaSK",
-    "nike": "NikeSK",
-    "nikesk": "NikeSK",
-    "tipos": "Tipos",
-    "tipossk": "Tipos",
-    "etipos": "Tipos",
-    "synottip": "Synottip",
-    "synottipsk": "Synottip",
-    "tipsport": "TipsportSK",
-    "tipsportsk": "TipsportSK",
-    "stake": "Stake",
-    "stakecom": "Stake",
-    "monacobet": "MonacoBetSK",
-    "monacobetsk": "MonacoBetSK",
-}
-
-DEFAULT_BOOKMAKER_URLS: dict[str, str] = {
-    "FortunaSK": "https://www.ifortuna.sk/stavkovanie",
-    "NikeSK": "https://www.nike.sk/",
-    "Tipos": "https://tipkurz.etipos.sk/",
-    "Synottip": "https://sport.synottip.sk/",
-    "TipsportSK": "https://www.tipsport.sk/",
-    "Stake": "https://stake.com/",
-    "MonacoBetSK": "https://kurzy.monacobet.sk/kurzy",
-}
 
 SUBCOMMANDS = frozenset(
     {"start", "stop", "status", "init-passwd", "logout-profile", "check-session", "_run-session"}
@@ -675,7 +655,7 @@ def _validate_proxy_host(host: Any, *, allow_loopback: bool = False) -> str:
     return cleaned
 
 
-def _validate_proxy_credentials(username: Any, password: Any) -> tuple[str, str]:
+def _validate_proxy_credentials(username: Any, password: Any, scheme: str) -> tuple[str, str]:
     if username is None or password is None:
         raise VncLoginFailure(
             "Proxy authentication is required (non-empty username and password are mandatory).",
@@ -689,6 +669,11 @@ def _validate_proxy_credentials(username: Any, password: Any) -> tuple[str, str]
         raise VncLoginFailure("Proxy username must not contain ':'.", exit_code=12)
     if any(ord(c) < 32 or ord(c) == 127 for c in username + password):
         raise VncLoginFailure("Proxy credentials contain control characters.", exit_code=12)
+    try:
+        if scheme == "socks5" and max(len(username.encode()), len(password.encode())) > 255:
+            raise VncLoginFailure("SOCKS5 credentials exceed 255 bytes.", exit_code=12)
+    except UnicodeEncodeError:
+        raise VncLoginFailure("Invalid UTF-8 proxy credentials.", exit_code=12) from None
     return username, password
 
 
@@ -710,9 +695,12 @@ def _parse_proxy_entry(
             )
         if re.search(r"[\s\x00-\x1f]|%(?![0-9a-fA-F]{2})", stripped):
             raise VncLoginFailure(f"Proxy route[{label}] contains malformed characters.", exit_code=12)
-        parsed = urlsplit(stripped)
-        if parsed.scheme not in ("http", "https"):
-            raise VncLoginFailure(f"Proxy route[{label}] must use http or https scheme.", exit_code=12)
+        try:
+            parsed = urlsplit(stripped)
+        except ValueError:
+            raise VncLoginFailure(f"Proxy route[{label}] URL is invalid.", exit_code=12) from None
+        if parsed.scheme not in ("http", "https", "socks5"):
+            raise VncLoginFailure(f"Proxy route[{label}] must use http, https or socks5.", exit_code=12)
         if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
             raise VncLoginFailure(f"Proxy route[{label}] URL must not include path, query, or fragment.", exit_code=12)
         try:
@@ -727,7 +715,7 @@ def _parse_proxy_entry(
             pw = unquote(parsed.password, errors="strict") if parsed.password is not None else None
         except UnicodeDecodeError:
             raise VncLoginFailure(f"Proxy route[{label}] has invalid UTF-8 credentials.", exit_code=12) from None
-        u_ok, p_ok = _validate_proxy_credentials(user, pw)
+        u_ok, p_ok = _validate_proxy_credentials(user, pw, parsed.scheme)
         return {"scheme": parsed.scheme, "host": host, "port": port, "username": u_ok, "password": p_ok}
 
     if isinstance(raw_entry, dict):
@@ -738,38 +726,27 @@ def _parse_proxy_entry(
         ):
             if canon_bookmaker in DIRECT_EGRESS_ALLOWED_BOOKMAKERS:
                 return {"mode": "direct", "bookmaker": canon_bookmaker}
-            raise VncLoginFailure(
-                f"Proxy route[{label}] has forbidden mode={raw_entry.get('mode')!r} for '{canon_bookmaker}' (DIRECT forbidden).",
-                exit_code=12,
-            )
+            raise VncLoginFailure("Invalid proxy route (DIRECT forbidden).", exit_code=12)
         allowed_keys = {"mode", "type", "scheme", "host", "port", "username", "password"}
         extra = set(raw_entry.keys()) - allowed_keys
         if extra:
-            if isinstance(raw_entry.get("mode"), str) and raw_entry["mode"].strip().lower() == "direct":
-                raise VncLoginFailure(
-                    f"Proxy route[{label}] has disallowed keys with mode='direct': {sorted(extra)} (DIRECT forbidden).",
-                    exit_code=12,
-                )
-            raise VncLoginFailure(f"Proxy route[{label}] has disallowed keys: {sorted(extra)}", exit_code=12)
+            raise VncLoginFailure("Proxy route has disallowed keys (DIRECT forbidden).", exit_code=12)
         if "mode" in raw_entry:
             mode_val = raw_entry["mode"]
             if not isinstance(mode_val, str) or mode_val.strip().lower() != "proxy":
-                raise VncLoginFailure(
-                    f"Proxy route[{label}] has forbidden mode={mode_val!r} (ONLY 'proxy' is permitted; DIRECT forbidden).",
-                    exit_code=12,
-                )
+                raise VncLoginFailure("Invalid proxy mode (DIRECT forbidden).", exit_code=12)
         scheme_raw = raw_entry.get("type")
         alt_scheme = raw_entry.get("scheme")
         if scheme_raw is not None and alt_scheme is not None and scheme_raw != alt_scheme:
             raise VncLoginFailure(f"Proxy route[{label}] has conflicting 'type' and 'scheme' values.", exit_code=12)
         scheme = scheme_raw if scheme_raw is not None else alt_scheme
-        if not isinstance(scheme, str) or scheme.lower() in FORBIDDEN_PROXY_LITERALS or scheme not in ("http", "https"):
-            raise VncLoginFailure(f"Proxy route[{label}] 'type'/'scheme' must be 'http' or 'https'.", exit_code=12)
+        if scheme not in ("http", "https", "socks5"):
+            raise VncLoginFailure(f"Proxy route[{label}] 'type'/'scheme' must be 'http', 'https' or 'socks5'.", exit_code=12)
         host = _validate_proxy_host(raw_entry.get("host"), allow_loopback=allow_loopback)
         port = raw_entry.get("port")
         if not isinstance(port, int) or isinstance(port, bool) or not (1 <= port <= 65535):
             raise VncLoginFailure(f"Proxy route[{label}] 'port' must be integer 1..65535.", exit_code=12)
-        u_ok, p_ok = _validate_proxy_credentials(raw_entry.get("username"), raw_entry.get("password"))
+        u_ok, p_ok = _validate_proxy_credentials(raw_entry.get("username"), raw_entry.get("password"), scheme)
         return {"scheme": scheme, "host": host, "port": port, "username": u_ok, "password": p_ok}
 
     raise VncLoginFailure(f"Proxy route[{label}] has unsupported JSON value.", exit_code=12)
@@ -819,11 +796,13 @@ def load_and_verify_proxy_route(
 
     try:
         parsed_json = json.loads(raw.decode("utf-8", errors="strict"), object_pairs_hook=_unique_json_pairs)
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
-        raise VncLoginFailure(f"Invalid proxy JSON '{proxy_config_path}': {exc}", exit_code=12) from None
+    except ValueError:
+        raise VncLoginFailure("Invalid proxy JSON.", exit_code=12) from None
     if not isinstance(parsed_json, dict) or not parsed_json:
         raise VncLoginFailure(f"Proxy config '{proxy_config_path}' must be a non-empty JSON object.", exit_code=12)
 
+    _ensure_repo_on_syspath()
+    from surebet import bookmaker_registry, proxy_probe
     routes: dict[str, dict[str, Any]] = {}
     for raw_key, raw_val in parsed_json.items():
         if raw_key in ("default", "_default"):
@@ -831,7 +810,10 @@ def load_and_verify_proxy_route(
                 f"Proxy config '{proxy_config_path}' forbids wildcard key '{raw_key}'.",
                 exit_code=12,
             )
-        canon_key = normalize_bookmaker(raw_key)
+        try:
+            canon_key = raw_key if raw_key in bookmaker_registry.SESSION_BOOKS else normalize_bookmaker(raw_key)
+        except VncLoginFailure:
+            raise VncLoginFailure("Unknown bookmaker key in proxy config.", exit_code=12) from None
         if canon_key in routes:
             raise VncLoginFailure(
                 f"Duplicate proxy alias for canonical bookmaker '{canon_key}' in '{proxy_config_path}'.",
@@ -839,7 +821,7 @@ def load_and_verify_proxy_route(
             )
         routes[canon_key] = _parse_proxy_entry(
             raw_val,
-            raw_key,
+            canon_key,
             allow_loopback=allow_loopback_proxy,
             canon_bookmaker=canon_key,
         )
@@ -859,41 +841,10 @@ def load_and_verify_proxy_route(
             )
         return route, {"mode": "direct", "bookmaker": bookmaker, "tcp_reachable": True}
     try:
-        addrinfos = socket.getaddrinfo(route["host"], route["port"], type=socket.SOCK_STREAM)
-    except OSError as exc:
-        raise VncLoginFailure(
-            f"Upstream proxy for {bookmaker} is UNREACHABLE "
-            f"({exc.strerror or exc}) — failing closed with ZERO direct fallback.",
-            exit_code=13,
-        ) from None
-    if not addrinfos:
-        raise VncLoginFailure(
-            f"Upstream proxy for {bookmaker} is UNREACHABLE.",
-            exit_code=13,
-        )
-    for _fam, _socktype, _proto, _canon, sockaddr in addrinfos:
-        ip_str = str(sockaddr[0]).split("%", 1)[0]
-        _verify_proxy_ip_allowed(ipaddress.ip_address(ip_str), allow_loopback=allow_loopback_proxy)
-
-    connected = False
-    last_exc: OSError | None = None
-    for fam, socktype, proto, _canon, sockaddr in addrinfos:
-        sock = socket.socket(fam, socktype, proto)
-        try:
-            sock.settimeout(tcp_timeout_sec)
-            sock.connect(sockaddr)
-            connected = True
-            break
-        except OSError as exc:
-            last_exc = exc
-        finally:
-            sock.close()
-    if not connected:
-        raise VncLoginFailure(
-            f"Upstream proxy for {bookmaker} is UNREACHABLE "
-            f"({(last_exc.strerror if last_exc else None) or last_exc}) — failing closed with ZERO direct fallback.",
-            exit_code=13,
-        )
+        proxy_probe.preflight_tcp(route["host"], route["port"], tcp_timeout_sec,
+                                  allow_loopback=allow_loopback_proxy)
+    except (OSError, ValueError):
+        raise VncLoginFailure(f"Upstream proxy for {bookmaker} is UNREACHABLE or forbidden.", exit_code=13) from None
 
     sanitized = {
         "mode": "proxy",
@@ -1605,11 +1556,7 @@ def _terminate_chromium_gracefully(
 
 
 def _load_prefill_relay():
-    for parent in Path(__file__).resolve().parents:
-        if (parent / "tools" / "prefill_proxy.py").is_file():
-            if str(parent) not in sys.path:
-                sys.path.insert(0, str(parent))
-            break
+    _ensure_repo_on_syspath()
     from tools.prefill_proxy import relay
 
     return relay

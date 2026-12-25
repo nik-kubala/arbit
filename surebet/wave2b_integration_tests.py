@@ -641,20 +641,10 @@ def test_4_per_bookmaker_proxy_fail_closed_and_tipos_access_stop():
         pfile = os.path.join(td, "proxies.json")
         store = proxy_mod.ProxyConfigStore(pfile)
 
-        # Lokálny dummy TCP listener simulujúci proxy server (žiadne volania na stávkovky)
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.bind(("127.0.0.1", 0))
-        sock.listen(5)
-        proxy_port = sock.getsockname()[1]
-
-        def _accept_once():
-            try:
-                conn, _ = sock.accept()
-                conn.recv(1024)
-                conn.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                conn.close()
-            except OSError:
-                pass
+        # Lokálny zatvorený port pre test výpadku proxy.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            proxy_port = sock.getsockname()[1]
 
         # Uloženie konfigurácie iba pre Fortunu (s heslom) -> Niké ostáva direct
         saved = store.save("fortuna", {
@@ -664,7 +654,7 @@ def test_4_per_bookmaker_proxy_fail_closed_and_tipos_access_stop():
         assert saved["enabled"] is True and saved["has_credentials"] is True
         assert "secret_password_123" not in json.dumps(saved)
         assert store.view_one("nike")["effective_route"] == "direct"
-        assert store.view_one("fortuna")["effective_route"] == f"http://127.0.0.1:{proxy_port}"
+        assert store.view_one("fortuna")["effective_route"] == "proxy"
 
         # Tipos má zaznamenané operator-provided e-mailové oprávnenie; statické ACCESS-STOP bolo zrušené.
         # Runtime marker a fail-closed transport ostávajú (proxy-only trasa a marker test nižšie).
@@ -685,9 +675,9 @@ def test_4_per_bookmaker_proxy_fail_closed_and_tipos_access_stop():
         # Neexistujúce tajomstvo -> fail-closed blocked, nikdy nie tichý fallback na direct
         spec_stake = store.resolve("stake")
         assert spec_stake.enabled is True
-        assert spec_stake.effective_route.startswith("blocked:missing_proxy_secret:")
+        assert spec_stake.effective_route == "blocked:missing_proxy_secret"
         # Nezávislosť trasy: konfigurácia Stake nemení Fortunu/Niké a opačne
-        assert store.view_one("fortuna")["effective_route"] == f"http://127.0.0.1:{proxy_port}"
+        assert store.view_one("fortuna")["effective_route"] == "proxy"
         assert store.view_one("nike")["effective_route"] == "direct"
         assert "secret_password_123" not in json.dumps(store.view_all())
         store.save("stake", {"enabled": False})
@@ -699,7 +689,7 @@ def test_4_per_bookmaker_proxy_fail_closed_and_tipos_access_stop():
         store.save("tipsport", {"enabled": False, "mode": "direct"})
         inactive = store.save("tipsport", {"enabled": False})
         assert inactive["effective_route"] == "explicit-direct"
-        assert (inactive["protocol"], inactive["host"], inactive["port"]) == ("https", "proxy.test", 3129)
+        assert (inactive["protocol"], inactive["host"], inactive["port"]) == ("https", None, None)
         assert inactive["has_credentials"] and "sample-password" not in json.dumps(inactive)
         assert store.resolve("tipsport").proxy_url() is None
         store.save("tipsport", {k: v for k, v in alternative.items() if k not in ("username", "password")})
@@ -707,12 +697,15 @@ def test_4_per_bookmaker_proxy_fail_closed_and_tipos_access_stop():
         assert store.save("tipsport", {"enabled": False})["effective_route"] != "explicit-direct"
 
 
-        # Test pripojenia proti lokálnemu TCP portu
-        t = threading.Thread(target=_accept_once, daemon=True)
-        t.start()
-        test_res = proxy_mod.test_proxy_connection(store.resolve("fortuna"), timeout=2.0)
-        assert test_res["ok"] is True and test_res["latency_ms"] is not None
-        sock.close()
+        # Sonda nepovoľuje loopback; protokol overíme cez lokálny pár socketov.
+        client_sock, peer = socket.socketpair()
+        with client_sock, peer, patch.object(proxy_mod.proxy_probe, "_connect", return_value=client_sock), \
+                patch.object(proxy_mod.proxy_probe, "_verify_target") as verify_target:
+            peer.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            test_res = proxy_mod.test_proxy_connection(store.resolve("fortuna"), timeout=2.0)
+            assert test_res["ok"] is True and test_res["latency_ms"] is not None
+            verify_target.assert_called_once()
+            assert peer.recv(1024).startswith(b"CONNECT ")
 
         # Fail-closed test 1: nedostupná proxy (uzavretý port) -> PoliteHTTP vráti proxy_error, 0 priamych volaní
         dead_port = proxy_port
@@ -749,7 +742,7 @@ def test_4_per_bookmaker_proxy_fail_closed_and_tipos_access_stop():
 
         # Redigovanie textu
         red = proxy_mod.redact_proxy_text("ProxyError http://user:my_secret@10.0.0.1:8080 failed")
-        assert "my_secret" not in red and "***@" in red
+        assert "my_secret" not in red and "10.0.0.1" not in red
 
         # Strata výslovne určenej konfigurácie nie je povolenie na priame spojenie.
         registry = Path(td, "routes.json")

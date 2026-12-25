@@ -3,26 +3,11 @@
 // všetky snímky obrazovky načítané cez Bearer fetch -> blob: URL s okamžitým revokeObjectURL() pri zamknutí.
 import { h, render, clear, fmt, ico, btn, bookBadge } from "./core.js";
 
+import { PILOT_BOOKS, WARM_BOOK_SHORT, AUTO_RELOGIN_BOOKS, BOOK_ALIASES } from "./session_books.js";
+export { PILOT_BOOKS, AUTO_RELOGIN_BOOKS };
+
 const TZ = "Europe/Bratislava";
 
-export const PILOT_BOOKS = Object.freeze(["FortunaSK", "NikeSK"]);
-export const AUTO_RELOGIN_BOOKS = Object.freeze([
-  "FortunaSK",
-  "NikeSK",
-  "Tipos",
-  "TipsportSK",
-  "Synottip",
-  "MonacoBetSK",
-]);
-export const SESSION_BOOKS = Object.freeze([
-  "FortunaSK",
-  "NikeSK",
-  "Tipos",
-  "TipsportSK",
-  "Synottip",
-  "Stake",
-  "MonacoBetSK",
-]);
 export const DEFAULT_VNC_URL = "vnc://127.0.0.1:5999";
 export const DEFAULT_DAILY_LIMIT = 3;
 export const DEFAULT_MAX_STAKE_EUR = 15;
@@ -173,15 +158,18 @@ const OUTCOME_META = Object.freeze({
 
 const WARM_POOL_STATES = Object.freeze(["off", "warming", "ready", "degraded", "tearing_down"]);
 const WARM_BROWSER_STATES = Object.freeze(["off", "warming", "ready", "busy", "error"]);
-const WARM_BOOK_SHORT = Object.freeze({
-  FortunaSK: "Fortuna",
-  NikeSK: "Niké",
-  Tipos: "Tipos",
-  TipsportSK: "Tipsport",
-  Synottip: "Synottip",
-  Stake: "Stake",
-  MonacoBetSK: "MonacoBet",
-});
+// Compatibility for older status payloads and standalone audit formatters.
+export const SESSION_BOOKS = Object.freeze(Object.keys(WARM_BOOK_SHORT));
+
+function bookLabel(status, book) {
+  return status?.bookLabels?.[book] || book;
+}
+
+function sessionBookId(value, books = SESSION_BOOKS) {
+  const bk = books.includes(value) ? value : normalizeBookmakerSlug(value);
+  return books.includes(bk) ? bk : null;
+}
+
 const WARM_POOL_REASON_LABELS_SK = Object.freeze({
   mode_dry_run: "Testovací režim (DRY-RUN)",
   mode_live: "Živý mikro-pilot",
@@ -234,14 +222,7 @@ export function isSafeScreenshotFilename(val) {
 export function normalizeBookmakerSlug(raw) {
   if (SESSION_BOOKS.includes(raw)) return raw;
   const clean = String(raw || "").trim().toLowerCase().replace(/[^a-z]/g, "");
-  if (clean === "fortuna" || clean === "fortunask") return "FortunaSK";
-  if (clean === "nike" || clean === "nikesk") return "NikeSK";
-  if (clean === "tipos" || clean === "etipos") return "Tipos";
-  if (clean === "tipsport" || clean === "tipsportsk" || clean === "tipsportcz") return "TipsportSK";
-  if (clean === "synottip") return "Synottip";
-  if (clean === "stake") return "Stake";
-  if (clean === "monacobet" || clean === "monacobetsk") return "MonacoBetSK";
-  return null;
+  return Object.hasOwn(BOOK_ALIASES, clean) ? BOOK_ALIASES[clean] : null;
 }
 
 export function validateVncUrl(raw) {
@@ -471,7 +452,7 @@ export function formatCpuPsiLabel(psi) {
   return `${n.toFixed(1).replace(".", ",")} %`;
 }
 
-export function normalizeWarmPoolStatus(raw) {
+export function normalizeWarmPoolStatus(raw, sessionBooks = SESSION_BOOKS) {
   const src = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : null;
   const rawState = typeof src?.state === "string" ? src.state.trim().toLowerCase() : "off";
   const state = WARM_POOL_STATES.includes(rawState) ? rawState : "off";
@@ -489,7 +470,7 @@ export function normalizeWarmPoolStatus(raw) {
   let hasAnyBrowserRss = false;
   const orderedBooks = [
     ...PILOT_BOOKS,
-    ...SESSION_BOOKS.filter((bk) => {
+    ...sessionBooks.filter((bk) => {
       if (PILOT_BOOKS.includes(bk)) return false;
       const entry = rawBrowsers[bk];
       return Boolean(entry && typeof entry === "object" && !Array.isArray(entry));
@@ -543,7 +524,7 @@ export function deriveWarmPoolDisplay(warmPool) {
   const wp = warmPool && typeof warmPool === "object" ? warmPool : normalizeWarmPoolStatus(null);
   const poolBooks = [
     ...PILOT_BOOKS,
-    ...SESSION_BOOKS.filter((bk) => !PILOT_BOOKS.includes(bk) && wp.browsers?.[bk] && typeof wp.browsers[bk] === "object"),
+    ...Object.keys(wp.browsers || {}).filter((bk) => !PILOT_BOOKS.includes(bk) && wp.browsers[bk] && typeof wp.browsers[bk] === "object"),
   ];
   const warmBooks = poolBooks.filter((bk) => {
     const st = wp.browsers?.[bk]?.state;
@@ -632,8 +613,8 @@ export function normalizeLatencyWaterfall(raw) {
     || raw.arb_detected_at != null;
   if (!hasPayload) return null;
 
-  const leg1Bookmaker = normalizeBookmakerSlug(raw.leg1_bookmaker) || "FortunaSK";
-  const leg2Bookmaker = normalizeBookmakerSlug(raw.leg2_bookmaker) || "NikeSK";
+  const leg1Bookmaker = normalizeBookmakerSlug(raw.leg1_bookmaker) || PILOT_BOOKS[0];
+  const leg2Bookmaker = normalizeBookmakerSlug(raw.leg2_bookmaker) || PILOT_BOOKS[1];
   const mode = String(raw.mode || "").trim().toLowerCase() === "live" ? "live" : "dry_run";
 
   const rawLegs = raw.legs && typeof raw.legs === "object" && !Array.isArray(raw.legs) ? raw.legs : {};
@@ -880,10 +861,10 @@ export function derivePilotMode(raw) {
   };
 }
 
-export function normalizeSessionEntry(bookmaker, raw, nowRef = null) {
-  const bk = normalizeBookmakerSlug(bookmaker) || String(bookmaker || "");
+export function normalizeSessionEntry(bookmaker, raw, nowRef = null, sessionBooks = SESSION_BOOKS) {
+  const bk = sessionBookId(bookmaker, sessionBooks);
   const src = raw && typeof raw === "object" ? raw : {};
-  if (!SESSION_BOOKS.includes(bk)) return null;
+  if (!bk) return null;
   const rawStatus = String(src.status || src.session_state || "").trim().toLowerCase();
   const vncActiveFlag = Boolean(src.login_active || src.vnc_login_active || src.vnc?.active);
   const contradictoryLoggedOut = src.logged_in === false && (rawStatus === "logged_in" || rawStatus === "active");
@@ -1004,7 +985,7 @@ export function normalizeSessionEntry(bookmaker, raw, nowRef = null) {
 export function deriveSessionResilienceDisplay(sessionObj, pilotStatus = null) {
   const sess = sessionObj && typeof sessionObj === "object" ? sessionObj : {};
   const isPilotBook = PILOT_BOOKS.includes(sess.bookmaker);
-  const hasAutoRelogin = AUTO_RELOGIN_BOOKS.includes(sess.bookmaker);
+  const hasAutoRelogin = (pilotStatus?.autoReloginBooks || AUTO_RELOGIN_BOOKS).includes(sess.bookmaker);
   if (!isPilotBook && sess.state === "inconclusive") {
     return {
       kind: "inconclusive",
@@ -1239,28 +1220,66 @@ export function buildKeepaliveFeedback(payload, targetBookmaker = null) {
   };
 }
 
+// Mirror execution/live_policy.py validation before displaying or confirming LIVE.
+function validLivePolicy(policy, liveBooks) {
+  const bounded = (n, min, max) => Number.isInteger(n) && n >= min && n <= max;
+  const record = (obj, count) => obj && typeof obj === "object" && !Array.isArray(obj) &&
+    Object.keys(obj).length === count;
+  return liveBooks.length > 0 && record(policy, 3) && bounded(policy.min_roi_bp, 100, 10000) &&
+    bounded(policy.global_eur, 0, 10000) && record(policy.books, liveBooks.length) &&
+    liveBooks.every(book => {
+      const row = policy.books[book];
+      return record(row, 4) && typeof row.enabled === "boolean" && bounded(row.daily, 1, 100) &&
+        bounded(row.max_eur, 2, 45) && bounded(row.exposure_eur, 0, 4500);
+    });
+}
+
 export function normalizePilotStatus(raw) {
   const data = raw && typeof raw === "object" ? raw : {};
   const mode = derivePilotMode(data);
+  const sessionBooks = Array.isArray(data.session_books)
+    ? [...new Set(data.session_books.filter(b => typeof b === "string" && /^[A-Z][A-Za-z0-9]+$/.test(b)))]
+    : SESSION_BOOKS;
+  const policyBooks = data.live_policy?.books;
+  const skList = Array.isArray(data.sk_books) ? data.sk_books
+    : policyBooks ? Object.keys(policyBooks) : AUTO_RELOGIN_BOOKS;
+  const skBooks = [...new Set(skList.filter(b => b !== "Stake" && sessionBooks.includes(b)))];
+  const bookLabels = Object.fromEntries(sessionBooks.map(b =>
+    [b, typeof data.book_labels?.[b] === "string" ? data.book_labels[b] : b]));
+  const needsPolicy = ["session_books", "sk_books", "book_labels", "live_books", "auto_relogin_books",
+    "enabled_books", "live_policy"].some(key => Object.hasOwn(data, key));
+  // Older payloads predate capability lists and only support the original SK adapters.
+  const capabilities = data.live_books === undefined
+    ? skBooks.filter(b => AUTO_RELOGIN_BOOKS.includes(b))
+    : Array.isArray(data.live_books) ? data.live_books : [];
+  const liveBooks = skBooks.filter(b => capabilities.includes(b));
+  const autoReloginBooks = Array.isArray(data.auto_relogin_books)
+    ? skBooks.filter(b => data.auto_relogin_books.includes(b)) : liveBooks;
+  const enabledBooks = needsPolicy ? liveBooks.filter(b => policyBooks?.[b]?.enabled === true) : PILOT_BOOKS;
+  const incompletePolicy = needsPolicy && (!validLivePolicy(data.live_policy, liveBooks) ||
+    capabilities.length !== liveBooks.length || (data.enabled_books !== undefined &&
+      (!Array.isArray(data.enabled_books) || data.enabled_books.length !== enabledBooks.length ||
+       enabledBooks.some(b => !data.enabled_books.includes(b)))));
 
   const rawSessions = data.sessions;
   const byBook = {};
+  const sessionId = book => sessionBookId(book, sessionBooks);
   if (Array.isArray(rawSessions)) {
     for (const item of rawSessions) {
-      const slug = normalizeBookmakerSlug(item?.bookmaker || item?.book || item?.name);
+      const slug = sessionId(item?.bookmaker || item?.book || item?.name);
       if (slug) byBook[slug] = item;
     }
   } else if (rawSessions && typeof rawSessions === "object") {
     for (const [k, v] of Object.entries(rawSessions)) {
-      const slug = normalizeBookmakerSlug(k) || normalizeBookmakerSlug(v?.bookmaker);
+      const slug = sessionId(k) || sessionId(v?.bookmaker);
       if (slug) byBook[slug] = v;
     }
   }
 
   const nowRef = data.now ?? data.updated_at ?? null;
   const sessions = {};
-  for (const bk of SESSION_BOOKS) {
-    sessions[bk] = normalizeSessionEntry(bk, byBook[bk], nowRef);
+  for (const bk of sessionBooks) {
+    sessions[bk] = normalizeSessionEntry(bk, byBook[bk], nowRef, sessionBooks);
   }
 
   const todayCountRaw = Number(data.today_count ?? data.daily_count ?? data.executions_today ?? 0);
@@ -1329,13 +1348,13 @@ export function normalizePilotStatus(raw) {
   const enableLiveBlockers = Array.isArray(data.enable_live_blockers)
     ? data.enable_live_blockers.map((b) => String(b)).filter(Boolean)
     : [];
-  const vncActiveBookmaker = normalizeBookmakerSlug(data.vnc_active_bookmaker);
+  const vncActiveBookmaker = sessionId(data.vnc_active_bookmaker);
 
   const normalizeSkip = (rawSkip) => {
     if (!rawSkip || typeof rawSkip !== "object") return null;
     const match = typeof rawSkip.match === "string" && rawSkip.match.trim()
       ? rawSkip.match.trim()
-      : (typeof rawSkip.match_name === "string" && rawSkip.match_name.trim() ? rawSkip.match_name.trim() : "FortunaSK × NikeSK");
+      : (typeof rawSkip.match_name === "string" && rawSkip.match_name.trim() ? rawSkip.match_name.trim() : PILOT_BOOKS.join(" × "));
     const reasonCode = typeof rawSkip.reason_code === "string" && rawSkip.reason_code.trim()
       ? rawSkip.reason_code.trim().toLowerCase()
       : "other";
@@ -1366,7 +1385,7 @@ export function normalizePilotStatus(raw) {
     : [];
   const lastSkip = normalizeSkip(data.last_skip) || recentSkips[0] || null;
 
-  const warmPool = normalizeWarmPoolStatus(data.warm_pool);
+  const warmPool = normalizeWarmPoolStatus(data.warm_pool, sessionBooks);
 
   return {
     mode,
@@ -1374,7 +1393,8 @@ export function normalizePilotStatus(raw) {
     dryRun: mode.isDryRun,
     todayCount,
     todayDryRunCount,
-    livePolicy: data.live_policy, enabledBooks: data.enabled_books,
+    sessionBooks, skBooks, liveBooks, autoReloginBooks, bookLabels, incompletePolicy,
+    livePolicy: data.live_policy, enabledBooks,
     dailyLimit,
     maxStakeEur,
     allowUnverified,
@@ -1415,13 +1435,14 @@ export function evaluateLiveToggleGate(statusModel) {
 
   if (statusModel.mode?.isHalted) addBlocker("halted");
   if (statusModel.masterEnvLiveAllowed !== true) addBlocker("master_env_disabled");
+  if (statusModel.incompletePolicy) addBlocker("incomplete_policy");
   const enabled = statusModel.enabledBooks || PILOT_BOOKS;
   for (const bk of enabled) {
     if (statusModel.sessions?.[bk]?.manualVncRequired) addBlocker(`session_${bk}_manual_vnc_required`);
     if (!statusModel.sessions?.[bk]?.loggedIn) addBlocker(`session_${bk}_not_logged_in`);
     if (statusModel.sessions?.[bk]?.sessionStale) addBlocker(`session_${bk}_stale`);
   }
-  if (SESSION_BOOKS.some((bk) => statusModel.sessions?.[bk]?.vncLoginActive)) addBlocker("vnc_login_active");
+  if (Object.values(statusModel.sessions || {}).some(sess => sess?.vncLoginActive)) addBlocker("vnc_login_active");
   if (statusModel.vncActiveBookmaker) addBlocker("vnc_login_active");
   for (const b of statusModel.enableLiveBlockers || []) addBlocker(b);
 
@@ -1429,6 +1450,7 @@ export function evaluateLiveToggleGate(statusModel) {
     const manualVncBooks = enabled.filter((bk) => blockers.includes(`session_${bk}_manual_vnc_required`));
     const missingBooks = enabled.filter((bk) => blockers.includes(`session_${bk}_not_logged_in`));
     const staleBooks = enabled.filter((bk) => blockers.includes(`session_${bk}_stale`));
+    const names = books => books.map(b => bookLabel(statusModel, b)).join(", ");
     let reasonSk = "";
     if (blockers.includes("halted")) {
       reasonSk = BLOCKER_LABELS_SK.halted;
@@ -1436,18 +1458,14 @@ export function evaluateLiveToggleGate(statusModel) {
       reasonSk = BLOCKER_LABELS_SK.master_env_disabled;
     } else if (blockers.includes("vnc_login_active")) {
       reasonSk = BLOCKER_LABELS_SK.vnc_login_active;
-    } else if (manualVncBooks.length === 2) {
-      reasonSk = "Účty FortunaSK a NikeSK vyžadujú ručné prihlásenie cez VNC (2FA / zlyhal auto-relogin).";
-    } else if (manualVncBooks.length === 1) {
-      reasonSk = BLOCKER_LABELS_SK[`session_${manualVncBooks[0]}_manual_vnc_required`];
-    } else if (missingBooks.length === 2) {
-      reasonSk = "Najprv prihlás oba účty (FortunaSK a NikeSK).";
-    } else if (missingBooks.length === 1) {
-      reasonSk = `Najprv prihlás účet ${missingBooks[0]}.`;
-    } else if (staleBooks.length === 2) {
-      reasonSk = "Kontrola relácií FortunaSK a NikeSK je zastaraná — klikni na „Skontrolovať“.";
-    } else if (staleBooks.length === 1) {
-      reasonSk = BLOCKER_LABELS_SK[`session_${staleBooks[0]}_stale`];
+    } else if (statusModel.incompletePolicy) {
+      reasonSk = "Chýbajú úplné limity SK stávkoviek. Obnov stav.";
+    } else if (manualVncBooks.length) {
+      reasonSk = `${names(manualVncBooks)}: vyžaduje sa ručné prihlásenie cez VNC (2FA / zlyhal auto-relogin).`;
+    } else if (missingBooks.length) {
+      reasonSk = `Najprv prihlás ${missingBooks.length === 1 ? "účet" : "účty"} ${names(missingBooks)}.`;
+    } else if (staleBooks.length) {
+      reasonSk = `${names(staleBooks)}: kontrola relácie je zastaraná — klikni na „Skontrolovať“.`;
     } else if (blockers.includes("daily_limit_reached")) {
       reasonSk = BLOCKER_LABELS_SK.daily_limit_reached;
     } else if (blockers.length > 0) {
@@ -1462,10 +1480,15 @@ export function evaluateLiveToggleGate(statusModel) {
 }
 
 export function buildLiveConfirmSummary(statusModel) {
+  if (statusModel?.incompletePolicy) return "Limity LIVE nie sú úplné. Obnov stav.";
   if (statusModel?.livePolicy) {
     const p = statusModel.livePolicy;
-    return `Min. ROI ${p.min_roi_bp/100} % · expozícia ${p.global_eur} € · ` + Object.entries(p.books).filter(([,v])=>v.enabled)
-      .map(([b,v])=>`${b}: ${v.daily}/deň, ${v.max_eur} €, expozícia ${v.exposure_eur} €`).join(' · ');
+    const books = statusModel.skBooks || Object.keys(p.books);
+    return `Min. ROI ${p.min_roi_bp/100} % · expozícia ${p.global_eur} € · ` + books.filter(b => p.books?.[b]?.enabled)
+      .map(b => {
+        const v = p.books[b];
+        return `${bookLabel(statusModel, b)}: ${v.daily}/deň, ${v.max_eur} €, expozícia ${v.exposure_eur} €`;
+      }).join(' · ');
   }
   const stake = Number.isFinite(Number(statusModel?.maxStakeEur)) && Number(statusModel.maxStakeEur) > 0
     ? Number(statusModel.maxStakeEur)
@@ -1474,7 +1497,7 @@ export function buildLiveConfirmSummary(statusModel) {
   const limit = Number.isInteger(statusModel?.dailyLimit) && statusModel.dailyLimit > 0
     ? statusModel.dailyLimit
     : DEFAULT_DAILY_LIMIT;
-  return `FortunaSK × NikeSK · max ${stakeStr} € · max ${limit}/deň · okamžitý STOP pri chybe`;
+  return `${PILOT_BOOKS.join(" × ")} · max ${stakeStr} € · max ${limit}/deň · okamžitý STOP pri chybe`;
 }
 
 export function normalizeAttemptOutcome(raw) {
@@ -1823,7 +1846,7 @@ export function createPilotController({
 
   function wipe() {
     gen += 1;
-    historySeq++; decisions = draft = null; filters = {}; routes = editing = null; syncMessage = routeMessage = ''; maintenance = saving = false; policyMessage = '';
+    historySeq++; decisions = draft = null; filters = {}; routes = editing = verifiedEdit = null; syncMessage = routeMessage = ''; maintenance = saving = false; policyMessage = '';
     statusEpoch += 1;
     detailSeq += 1;
     abortPendingStatusRefresh();
@@ -1952,7 +1975,7 @@ export function createPilotController({
     status = normalizePilotStatus(env);
     statusError = null;
     invalidateStaleConfirmation();
-    for (const bk of SESSION_BOOKS) {
+    for (const bk of status.sessionBooks) {
       const sess = status.sessions[bk];
       if (sess?.vncLoginActive) {
         vncActive[bk] = {
@@ -2089,7 +2112,7 @@ export function createPilotController({
             }, meta.label, h("b", String(s.counts[cat]))))))
         : null,
       h("div", { class: "p-pl-filters" },
-        select("bookmaker", "Stávkovka", [[null, "Všetky"], ...SESSION_BOOKS.map((bk) => [bk, WARM_BOOK_SHORT[bk]])]),
+        select("bookmaker", "Stávkovka", [[null, "Všetky"], ...(status?.sessionBooks || SESSION_BOOKS).map(bk => [bk, bookLabel(status, bk)])]),
         select("hours", "Obdobie", ATTEMPT_PERIODS)));
   }
 
@@ -2125,18 +2148,22 @@ export function createPilotController({
 
   // ---------------------------------------------------------------------------------------------- akcie relácií (Prihlásiť / Hotovo / Skontrolovať / Odhlásiť)
 
+  function sessionBook(bookmaker) {
+    return sessionBookId(bookmaker, status?.sessionBooks);
+  }
+
   // Odpoveď bez vlastného verdiktu (session/status) nesmie vyzerať ako úspešná kontrola.
   function checkVerdict(bk, data) {
     const raw = data?.session ?? extractStatusEnvelope(data)?.sessions?.[bk];
     const mismatch = (data?.bookmaker != null && data.bookmaker !== bk)
       || (raw?.bookmaker != null && raw.bookmaker !== bk);
-    const verdict = normalizeSessionEntry(bk, mismatch ? null : raw);
+    const verdict = normalizeSessionEntry(bk, mismatch ? null : raw, null, status?.sessionBooks);
     if (status?.sessions) status.sessions[bk] = verdict;
     return verdict;
   }
 
   async function startLogin(bookmaker) {
-    const bk = normalizeBookmakerSlug(bookmaker);
+    const bk = sessionBook(bookmaker);
     if (!bk || !isUnlocked()) return;
     if (isSessionActionDisabled(bk, "login-start")) {
       feedback = { tone: "warn", text: "Najprv dokonči aktívne VNC prihlásenie alebo počkaj na prebiehajúcu akciu." };
@@ -2172,7 +2199,7 @@ export function createPilotController({
   }
 
   async function finishLoginAndCheck(bookmaker) {
-    const bk = normalizeBookmakerSlug(bookmaker);
+    const bk = sessionBook(bookmaker);
     if (!bk || !isUnlocked()) return;
     if (busyAction) return;
     const localGen = gen;
@@ -2213,7 +2240,7 @@ export function createPilotController({
   }
 
   async function cancelVnc(bookmaker) {
-    const bk = normalizeBookmakerSlug(bookmaker);
+    const bk = sessionBook(bookmaker);
     if (!bk || !isUnlocked()) return;
     if (busyAction) return;
     const localGen = gen;
@@ -2245,7 +2272,7 @@ export function createPilotController({
   }
 
   async function checkSession(bookmaker) {
-    const bk = normalizeBookmakerSlug(bookmaker);
+    const bk = sessionBook(bookmaker);
     if (!bk || !isUnlocked()) return;
     if (isSessionActionDisabled(bk, "check")) {
       feedback = { tone: "warn", text: "Kontrola je blokovaná, kým beží VNC alebo iná akcia. Neoverené ≠ prihlásené." };
@@ -2285,7 +2312,7 @@ export function createPilotController({
   }
 
   function requestLogout(bookmaker) {
-    const bk = normalizeBookmakerSlug(bookmaker);
+    const bk = sessionBook(bookmaker);
     if (!bk || !isUnlocked()) return;
     if (isSessionActionDisabled(bk, "logout")) {
       feedback = { tone: "warn", text: "Odhlásenie je blokované, kým beží VNC alebo iná akcia." };
@@ -2309,7 +2336,7 @@ export function createPilotController({
   }
 
   async function executeLogout(bookmaker) {
-    const bk = normalizeBookmakerSlug(bookmaker);
+    const bk = sessionBook(bookmaker);
     if (!bk || !isUnlocked()) return;
     const localGen = gen;
     const reqEpoch = ++statusEpoch;
@@ -2510,7 +2537,7 @@ export function createPilotController({
   }
 
   async function triggerSessionsKeepalive(bookmaker = null) {
-    const bk = bookmaker ? normalizeBookmakerSlug(bookmaker) : null;
+    const bk = bookmaker ? sessionBook(bookmaker) : null;
     if ((bookmaker && !bk) || !isUnlocked() || busyAction) return;
     const localGen = gen;
     const reqEpoch = ++statusEpoch;
@@ -3301,7 +3328,7 @@ export function createPilotController({
       h("div", { class: "p-pl-session-top" },
         h("div", { class: "p-pl-session-brand" },
           bookBadge(bk, { size: "sm" }),
-          h("span", { class: "p-pl-session-name" }, bk)),
+          h("span", { class: "p-pl-session-name" }, bookLabel(status, bk))),
         h("div", { class: "p-pl-session-pills" },
           h("span", { class: `pill ${sess.pillTone}`, "data-session-label": sess.labelSk },
             h("span", { class: `dot ${sess.dotTone}` }),
@@ -3410,9 +3437,11 @@ export function createPilotController({
   }
 
   let routes = null, maintenance = false, syncMessage = '', routeMessage = '', editing = null;
+  let verifiedEdit = null;
 
   async function syncAccounts(book) {
-    if (maintenance || !isUnlocked()) return;
+    if (maintenance || !isUnlocked() || !status?.liveBooks.length || statusError || status.liveEnabled ||
+        busyAction || (book && !status.liveBooks.includes(book))) return;
     const epoch = gen;
     maintenance = true; syncMessage = 'Porovnávam s knihou…'; notify();
     try {
@@ -3430,43 +3459,57 @@ export function createPilotController({
 
   function renderSync() {
     if (!isUnlocked()) return null;
-    const disabled = !status || !!statusError || maintenance || !!busyAction || status.liveEnabled;
+    const disabled = !status || !status.liveBooks.length || !!statusError || maintenance || !!busyAction || status.liveEnabled;
     return h('section',{class:'p-pl-controls45','data-ledger-sync':'EUR'},
       h('h3','Pripravenosť účtov EUR'),
       h('p','Použije posledné prihlásené relácie do 10 minút. Rozdiel sa zapíše ako úprava knihy. Účty s otvorenou expozíciou sa preskočia. LIVE ostáva vypnutý.'),
       h('button',{type:'button',disabled,onclick:()=>syncAccounts()},'Načítať a aktivovať účty zo živých relácií'),
-      h('div',{class:'p-pl-row46'},...SESSION_BOOKS.filter(b=>b!=='Stake').map(book=>
-        h('button',{type:'button',disabled,'data-sync-book':book,onclick:()=>syncAccounts(book)},book))),
+      h('div',{class:'p-pl-row46'},...(status?.skBooks || []).map(book=>
+        h('button',{type:'button',disabled:disabled || !status.liveBooks.includes(book),
+          'data-sync-book':book,onclick:()=>syncAccounts(book)},bookLabel(status, book)))),
       h('p',{role:'status'},syncMessage));
   }
 
   async function proxyAction(body = null) {
     if (maintenance || !isUnlocked()) return;
     const epoch = gen;
-    if (body) { maintenance = true; routeMessage = 'Overujem trasu…'; notify(); }
+    if (body) { maintenance = true; verifiedEdit = null; routeMessage = 'Overujem trasu…'; notify(); }
     try {
       const data = await pilotRequest(body ? 'POST':'GET','/api/pilot/chrome-proxy',{body:body || undefined});
       if (epoch !== gen || (!body && maintenance)) return;
       routes = data;
+      if (body?.sealed && data.validated && body.revision === data.revision) {
+        verifiedEdit = {...body, action:'save'};
+      } else if (verifiedEdit?.revision !== data.revision) verifiedEdit = null;
       if (body) routeMessage = data.validated ? 'Trasa overená bez otvorenia stávkovky.' :
         body.affected.map(b=>`${b}: ${data.routes[b].ready ? 'pripravený' : 'skontroluj stav'}`).join(' · ');
-    } catch {
-      if (epoch === gen) { routes = null; routeMessage = 'Stav nepotvrdený. Obnov prehľad trás.'; }
+    } catch (error) {
+      if (epoch === gen) {
+        verifiedEdit = null;
+        if (error.status === 409 && error.data?.detail) routeMessage = error.data.detail;
+        else { routes = null; routeMessage = 'Stav nepotvrdený. Obnov prehľad trás.'; }
+      }
     } finally {
       if (epoch === gen) { if (body) maintenance = false; notify(); }
     }
   }
 
   function editor(book, affected) {
-    const input = (title,type='password')=>h('input',{type,required:true,autocomplete:'new-password','aria-label':title,placeholder:title});
+    const saved = routes.routes[book].protocol;
+    const choices = ['https','http','socks5'];
+    const protocol = h('select',{'aria-label':'Protokol'},choices.map(value=>h('option',{value},value.toUpperCase())));
+    protocol.value = choices.includes(saved) ? saved : 'https';
+    const input = (title,type='password')=>h('input',{type,required:!choices.includes(saved),autocomplete:'new-password','aria-label':title,placeholder:title});
     const host=input('Hostiteľ'), port=input('Port','number'), user=input('Používateľ'), pass=input('Heslo');
+    port.min = '1'; port.max = '65535';
     const epoch = gen, {spki,revision} = routes;
+    const current = editing;
     return h('form',{onsubmit:async e=>{
       e.preventDefault();
       const action = e.submitter?.dataset?.operation;
-      if (!action || maintenance || epoch !== gen) return;
+      if (!action || maintenance || epoch !== gen || editing !== current || routes?.revision !== revision) return;
       const bytes = new TextEncoder();
-      const plaintext = bytes.encode(JSON.stringify({scheme:'https',host:host.value.trim(),port:port.valueAsNumber,
+      const plaintext = bytes.encode(JSON.stringify({scheme:protocol.value,host:host.value.trim(),port:port.valueAsNumber,
         username:user.value,password:pass.value}));
       e.target.reset();
       try {
@@ -3474,13 +3517,15 @@ export function createPilotController({
           {name:'RSA-OAEP',hash:'SHA-256'},false,['encrypt']);
         const sealed = btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.encrypt(
           {name:'RSA-OAEP',label:bytes.encode(revision+':'+affected.join(','))},key,plaintext))));
-        if (epoch !== gen) return;
+        if (epoch !== gen || editing !== current || routes?.revision !== revision) return;
         editing = null;
         await proxyAction({action,book,revision,affected,shared:affected.length>1,sealed});
       } catch {
         if (epoch === gen) { routeMessage='Šifrovanie zlyhalo. Údaje neboli odoslané.'; notify(); }
       } finally { plaintext.fill(0); }
-    }},h('strong',`Nová HTTPS trasa · týka sa: ${affected.join(', ')}`),host,port,user,pass,
+    }},h('strong',`Úprava trasy · týka sa: ${affected.join(', ')}`),
+    h('p','Prázdne polia ponechajú uložené údaje. Pri zmene adresy, portu alebo protokolu zadajte meno aj heslo znova.'),
+    protocol,host,port,user,pass,
     h('button',{type:'submit','data-operation':'validate'},'Iba overiť'),
     h('button',{type:'submit','data-operation':'save'},'Uložiť a postupne reštartovať'),
     h('button',{type:'button',onclick:()=>{editing=null;notify();}},'Zrušiť'));
@@ -3490,22 +3535,26 @@ export function createPilotController({
     const disabled = maintenance || st.liveEnabled || !!busyAction || !!statusError;
     return h('section',{class:'p-pl-controls45','data-chrome-routes':'panel'},
       h('h3','Automatizácia · Prehliadače a proxy'),
-      h('p','Nové trasy iba cez HTTPS. DIRECT povoľuje iba správca. Neúspešný reštart zastaví slot. Prihlasovacie údaje sa nezobrazujú.'),
-      h('button',{type:'button',disabled:maintenance,onclick:()=>{editing=null;routeMessage='';proxyAction();}},'Obnoviť trasy'),
+      h('p','Odporúčame HTTPS. HTTP a SOCKS5 môžu prenášať prihlasovacie údaje bez šifrovania. DIRECT povoľuje iba správca. Neúspešný reštart zastaví slot.'),
+      h('button',{type:'button',disabled:maintenance,onclick:()=>{verifiedEdit=editing=null;routeMessage='';proxyAction();}},'Obnoviť trasy'),
       h('span',{role:'status'},routeMessage),
       routes ? h('p',`Revízia ${routes.revision}`) : null,
       ...Object.entries(routes?.routes || {}).map(([book,row])=>{
-        const legacy = row.protocol === 'http';
+        const missing = row.protocol === 'unconfigured';
+        const edit = affected=>{verifiedEdit=null;editing={book,affected};notify();};
         const run=action=>proxyAction({action,book,affected:[book],revision:routes.revision});
-        return h('div',{'data-route-book':book},h('div',{class:'p-pl-row46'},h('strong',book),
+        return h('div',{'data-route-book':book},h('div',{class:'p-pl-row46'},h('strong',bookLabel(st,book)),
           h('span',`${row.alias} · ${row.protocol.toUpperCase()} · ${row.slot} · ${row.session} · ${row.validation}`),
           h('span',{class:row.ready?'pill ok':'pill warn'},row.ready?'Pripravený':row.stopped?'STOP':'Nepripravený'),
-          legacy ? h('span','Pred overením alebo reštartom zmeň trasu na HTTPS.') : null,
-          h('button',{disabled:disabled||legacy,onclick:()=>run('validate')},'Overiť'),
-          h('button',{disabled:disabled||legacy,onclick:()=>run('recycle')},'Reštartovať slot'),
-          h('button',{disabled,onclick:()=>{editing={book,affected:[book]};notify();}},'Zmeniť trasu'),
-          row.affected.length>1 ? h('button',{disabled,onclick:()=>{editing={book,affected:row.affected};notify();}},'Upraviť zdieľaný profil') : null),
-          editing?.book===book && !disabled ? editor(book,editing.affected) : null);
+          h('button',{disabled:disabled||missing||row.mode==='direct',onclick:()=>run('validate')},'Overiť'),
+          h('button',{disabled:disabled||missing,onclick:()=>run('recycle')},'Reštartovať slot'),
+          h('button',{disabled,onclick:()=>edit([book])},'Zmeniť trasu'),
+          row.affected.length>1 ? h('button',{disabled,onclick:()=>edit(row.affected)},'Upraviť zdieľaný profil') : null),
+          verifiedEdit?.book===book && !disabled ? h('div',{},
+            h('span',`Overená zmena: ${verifiedEdit.affected.join(', ')} `),
+            h('button',{type:'button',onclick:()=>proxyAction(verifiedEdit)},'Uložiť overenú trasu a reštartovať'),
+            h('button',{type:'button',onclick:()=>{verifiedEdit=null;notify();}},'Zrušiť')) : null,
+          editing?.book===book && !disabled ? (editing.form ??= editor(book,editing.affected)) : null);
       }),
       routes?.history?.length ? h('details',{},h('summary','Revízie trás'),...routes.history.map(r=>
         h('p',`${new Date(r.at*1000).toLocaleString('sk')} · ${r.revision} · ${r.book} · ${r.state}`))) : null);
@@ -3548,7 +3597,7 @@ export function createPilotController({
   }
 
   async function saveLimits() {
-    if (saving || !draft) return;
+    if (saving || !draft || !status || status.incompletePolicy || status.liveEnabled || statusError) return;
     const epoch = gen;
     saving = true;
     notify();
@@ -3567,6 +3616,11 @@ export function createPilotController({
   }
 
   function renderLimits(st) {
+    if (st.incompletePolicy) {
+      return h('section',{class:'p-pl-controls45','data-policy':'live'},
+        h('h3','LIVE · stávkovky a limity'), h('p',{role:'alert'},buildLiveConfirmSummary(st)),
+        ...st.skBooks.map(book => h('div',{'data-policy-book':book,'aria-disabled':'true'},bookLabel(st, book))));
+    }
     if (!st.livePolicy) return null;
     const policy = draft || structuredClone(st.livePolicy);
     function change(target,key,value) { target[key] = value; draft = policy; policyMessage = ''; }
@@ -3583,9 +3637,16 @@ export function createPilotController({
           draft=policy; policyMessage=''; notify();
         }},`Týždeň ${i+1} · ${daily} / ${max_eur} €`)),
         h('div',{},field(policy,'min_roi_bp','Min. ROI %',1,100,100),field(policy,'global_eur','Celková expozícia €',0,10000)),
-        ...Object.entries(policy.books).map(([book,row])=>h('div',{},
-          h('label',h('input',{type:'checkbox',checked:row.enabled,onchange:e=>change(row,'enabled',e.target.checked)}),book),
-          field(row,'daily','Denne',1,100), field(row,'max_eur','Spolu €',2,45),field(row,'exposure_eur','Expozícia €',0,4500))),
+        ...st.skBooks.map(book => {
+          const row = policy.books?.[book];
+          const label = bookLabel(st, book);
+          if (!st.liveBooks.includes(book)) return h('div',{'data-policy-book':book,'aria-disabled':'true'},
+            `${label}: LIVE a synchronizácia účtu nie sú podporované.`);
+          if (!row) return h('div',{'data-policy-book':book,role:'alert'},`${label}: chýbajú limity.`);
+          return h('div',{'data-policy-book':book},
+            h('label',h('input',{type:'checkbox',checked:row.enabled,onchange:e=>change(row,'enabled',e.target.checked)}),label),
+            field(row,'daily','Denne',1,100), field(row,'max_eur','Spolu €',2,45),field(row,'exposure_eur','Expozícia €',0,4500));
+        }),
         h('button',{type:'submit'},'Uložiť limity'),h('button',{type:'button',onclick:()=>{draft=null; policyMessage=''; notify();}},'Zahodiť zmeny'))),
       h('p',{role:'status'},policyMessage));
   }
@@ -3758,14 +3819,14 @@ export function createPilotController({
           h("span", {
             class: "p-pl-metric-pill",
             "data-pilot-metric": "max-stake",
-          }, st.livePolicy ? buildLiveConfirmSummary(st) : `Max vklad: ${maxStakeStr} €`),
+          }, st.livePolicy || st.incompletePolicy ? buildLiveConfirmSummary(st) : `Max vklad: ${maxStakeStr} €`),
           h("span", {
             class: `p-pl-metric-pill p-pl-warm-pill ${warmPoolToneCls} ${warmPoolDisp.state === "warming" ? "is-warming" : ""}`.trim(),
             "data-pilot-metric": "warm-pool",
             "data-warm-pool-state": warmPoolDisp.state,
             "data-warm-pool-tone": warmPoolDisp.tone,
             "data-warm-scope": "sk",
-            title: `${warmPoolDisp.tooltip} · LIVE podľa limitov SK · DRY-RUN: všetkých 15 dvojíc 6 SK stávkoviek.`,
+            title: `${warmPoolDisp.tooltip} · LIVE podľa limitov SK · DRY-RUN pre podporované dvojice SK stávkoviek.`,
           },
             h("span", { class: `dot ${warmPoolDotCls}`.trim(), "aria-hidden": "true" }),
             h("span", `${warmPoolDisp.labelPrefix} `),
@@ -3828,7 +3889,7 @@ export function createPilotController({
           h("div", { class: "p-pl-resilience-item" },
             h("label", {
               class: "p-pl-check-label",
-              title: `Pravidelne udržiava všetkých 7 prihlásených relácií nažive (každých ${keepaliveIntervalMin} min, sériovo bez prekryvu). LIVE len pre povolené SK účty.`,
+              title: `Udržiava prihlásené relácie nažive (každých ${keepaliveIntervalMin} min, sériovo bez prekryvu). LIVE len pre povolené SK účty.`,
             },
               keepaliveCheckbox,
               h("span", "Automatické udržiavanie relácií")),
@@ -3853,7 +3914,7 @@ export function createPilotController({
           class: "btn sm ghost",
           "data-pilot-action": "sessions-keepalive",
           disabled: Boolean(busyAction) || !status || anyVncActive,
-          title: "Spustiť okamžitú kontrolu a keep-alive pre FortunaSK a NikeSK (ostatné prihlásené relácie udržiava periodický keep-alive)",
+          title: `Spustiť okamžitú kontrolu a keep-alive pre ${PILOT_BOOKS.join(" a ")} (ostatné prihlásené relácie udržiava periodický keep-alive)`,
           onclick: () => triggerSessionsKeepalive(),
         },
           ico("refresh", { size: 15 }),
@@ -3866,7 +3927,7 @@ export function createPilotController({
       }, autoReloginTooltipText));
 
     const sessionsGrid = h("div", { class: "p-pl-sessions-grid", "data-pilot-sessions-grid": "true" },
-      ...SESSION_BOOKS.map((bk) => renderSessionCard(bk)));
+      ...st.sessionBooks.map((bk) => renderSessionCard(bk)));
 
     const auditsBlock = h("div", { class: "p-pl-audits-block", "data-pilot-audits": "true" },
       h("div", { class: "p-pl-audits-head" },
@@ -3905,7 +3966,7 @@ export function createPilotController({
       h("div", { class: "p-pl-head" },
         h("div", { class: "p-pl-title-wrap" },
           h("h3", { class: "p-pl-title" }, "Automat · SK"),
-          h("p", { class: "p-pl-sub" }, "Sedem prihlásených relácií cez VNC (keep-alive s rozostupom) · DRY-RUN všetkých 15 dvojíc 6 SK stávkoviek · LIVE podľa limitov SK · forenzný audit klikov")),
+          h("p", { class: "p-pl-sub" }, "Relácie cez VNC (keep-alive s rozostupom) · DRY-RUN pre podporované dvojice SK stávkoviek · LIVE podľa limitov SK · forenzný audit klikov")),
         h("div", { class: "p-pl-head-controls" },
           h("span", {
             class: "p-pl-mode-badge",

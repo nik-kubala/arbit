@@ -336,6 +336,18 @@ class PilotProxyTests(unittest.TestCase):
         prod_srv = self._start_server(make_server(prod_app, port=0))
         prod_origin = f"http://127.0.0.1:{prod_srv.server_port}"
 
+        for server, origin in ((ro_srv, ro_origin), (prod_srv, prod_origin)):
+            for method, path in (
+                ("GET", "/api/proxies"), ("POST", "/api/proxies/test"),
+                ("POST", "/api/proxies/save"), ("POST", "/api/proxies/resume"),
+                ("GET", "/api/pilot/chrome-proxy"), ("POST", "/api/pilot/chrome-proxy"),
+            ):
+                code, _, _ = self._req(server.server_port, method, path,
+                                        body=b"{}" if method == "POST" else None,
+                                        headers={"Origin": origin, "Authorization": VALID_AUTH})
+                self.assertEqual(code, 403, (method, path))
+        self.assertEqual(state["seen"], [])
+
         code, _, raw = self._req(prod_srv.server_port, "GET", "/api/app/meta")
         self.assertEqual(code, 200)
         self.assertFalse(json.loads(raw)["pilot_available"])

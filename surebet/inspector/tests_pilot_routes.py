@@ -391,6 +391,11 @@ class PilotRoutesTest(unittest.TestCase):
                 self.assertEqual(post('sync-accounts', {}, {})[0], 403)
                 self.assertEqual(post('chrome-proxy', {'action':'save','password':'invalid'})[0], 400)
                 self.assertFalse(client.call.called)
+                with patch.object(client, 'call', return_value=dict(ok=False, error='proxy_auth_required_407',
+                                                                    detail='secret.invalid')):
+                    st, reply = post('chrome-proxy', dict(action='validate',book='NikeSK'))
+                    self.assertEqual((st, reply['error']), (409, 'proxy_auth_required_407'))
+                    self.assertNotIn('secret.invalid', json.dumps(reply))
                 st, reply = post('chrome-proxy', dict(action='validate',book='NikeSK'))
                 self.assertEqual(st, 200)
                 self.assertFalse(reply['routes']['NikeSK']['ready'])
@@ -709,6 +714,7 @@ class PilotRoutesTest(unittest.TestCase):
                     st, _, raw = _call(port, "POST", f"/api/pilot/session/{bad_bk}/check", {}, headers=POST_CREDS)
                     self.assertEqual(st, 400, (bad_bk, st, raw))
                     self.assertEqual(json.loads(raw)["error"], "invalid_bookmaker")
+                    self.assertIn("SYNOTtip", json.loads(raw)["detail"])
                     self.assertEqual(json.loads(raw)["allowed"], ["FortunaSK", "NikeSK", "Tipos", "TipsportSK", "Synottip", "Stake", "MonacoBetSK"])
 
                 # Unknown action -> 404

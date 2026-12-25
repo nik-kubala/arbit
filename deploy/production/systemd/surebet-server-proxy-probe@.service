@@ -1,0 +1,27 @@
+[Unit]
+Description=Surebet – jednorazová skúška verejnej proxy
+
+[Service]
+DynamicUser=yes
+User=surebet-probe
+Environment=PYTHONPATH=/opt/surebet-server/current
+ExecStart=/opt/surebet-server/current/venv/bin/python -B -m surebet.proxy_probe
+StandardInput=socket
+StandardOutput=null
+StandardError=null
+RuntimeMaxSec=14s
+TimeoutStopSec=1s
+MemoryMax=96M
+TasksMax=4
+LimitCORE=0
+NoNewPrivileges=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+InaccessiblePaths=-/var/lib/surebet-server -/var/lib/surebet-phase-b -/etc/surebet-server -/etc/surebet-phase-b
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=

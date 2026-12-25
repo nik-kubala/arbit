@@ -511,6 +511,106 @@ class RelayProxyTest(unittest.TestCase):
                 data = b""
             self.assertEqual(data, b"", "upstream socket still open after shutdown")
 
+    # -- SOCKS5 upstream (drive the mock peer from the test thread) --------
+    def socks_exchange(self, request, *, auth=True):
+        listener = socket.socket()
+        self.addCleanup(listener.close)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        listener.settimeout(3)
+        r = self.use_relay("socks5", port=listener.getsockname()[1],
+                           user="u" if auth else None, password="pä" if auth else None)
+        client = socket.create_connection(("127.0.0.1", r.port), timeout=3)
+        self.addCleanup(client.close)
+        client.sendall(request)
+        upstream, _ = listener.accept()
+        self.addCleanup(upstream.close)
+        upstream.settimeout(3)
+        peer = Buffered(upstream)
+        self.assertEqual(peer.read_exact(3), b"\x05\x01\x02" if auth else b"\x05\x01\x00")
+        return r, client, peer
+
+    def test_socks5_authenticated_connect_remote_dns_and_buffered_bytes(self):
+        lookup = socket.getaddrinfo
+        lookups = []
+
+        def loopback_only(host, *args, **kwargs):
+            lookups.append(host)
+            if host != "127.0.0.1":
+                raise OSError("no external DNS")
+            return lookup(host, *args, **kwargs)
+
+        with patch.object(socket, "getaddrinfo", loopback_only):
+            r, client, peer = self.socks_exchange(
+                b"CONNECT test.invalid:443 HTTP/1.1\r\nHost: test.invalid\r\n\r\nhello")
+            peer.sock.sendall(b"\x05\x02")
+            self.assertEqual(peer.read_exact(7), b"\x01\x01u\x03p\xc3\xa4")
+            peer.sock.sendall(b"\x01\x00")
+            self.assertEqual(peer.read_exact(19), b"\x05\x01\x00\x03\x0ctest.invalid\x01\xbb")
+            peer.sock.sendall(b"\x05\x00\x00\x04" + bytes(18) + b"world")
+            head, rest = Buffered(client).read_until()
+            self.assertIn(b" 200 ", head)
+            self.assertEqual(rest + Buffered(client).read_exact(5 - len(rest)), b"world")
+            self.assertEqual(peer.read_exact(5), b"hello")
+            self.assertFalse(r.failed.is_set())
+            self.assertEqual(set(lookups), {"127.0.0.1"})
+
+    def test_socks5_http_sends_origin_form_and_strips_proxy_credentials(self):
+        r, client, peer = self.socks_exchange(
+            b"GET http://test.invalid:8080/a?q=b HTTP/1.1\r\nHost: wrong.invalid\r\n"
+            b"Proxy-Authorization: Basic bogus\r\n\r\n")
+        peer.sock.sendall(b"\x05\x02")
+        self.assertEqual(peer.read_exact(7), b"\x01\x01u\x03p\xc3\xa4")
+        peer.sock.sendall(b"\x01\x00")
+        self.assertEqual(peer.read_exact(19), b"\x05\x01\x00\x03\x0ctest.invalid\x1f\x90")
+        peer.sock.sendall(b"\x05\x00\x00\x03\x03bnd\x00\x00")
+        head, _ = peer.read_until()
+        line, headers = parse_head(head)
+        self.assertEqual(line, "GET /a?q=b HTTP/1.1")
+        self.assertEqual(headers["host"], "test.invalid:8080")
+        self.assertNotIn("proxy-authorization", headers)
+        peer.sock.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+        self.assertEqual(self.read_response(client)[2], b"ok")
+        self.assertFalse(r.failed.is_set())
+
+    def test_socks5_method_downgrade_auth_failure_and_connect_denial_fail_closed(self):
+        for stage in ("downgrade", "auth", "denied", "invalid", "truncated"):
+            with self.subTest(stage=stage):
+                r, client, peer = self.socks_exchange(
+                    b"CONNECT 127.0.0.1:443 HTTP/1.1\r\n\r\npayload")
+                if stage == "downgrade":
+                    peer.sock.sendall(b"\x05\x00")
+                else:
+                    peer.sock.sendall(b"\x05\x02")
+                    self.assertEqual(peer.read_exact(7), b"\x01\x01u\x03p\xc3\xa4")
+                    if stage == "auth":
+                        peer.sock.sendall(b"\x01\x01")
+                    else:
+                        peer.sock.sendall(b"\x01\x00")
+                        self.assertEqual(peer.read_exact(10), b"\x05\x01\x00\x01\x7f\x00\x00\x01\x01\xbb")
+                        peer.sock.sendall({"denied": b"\x05\x05\x00\x01",
+                                           "invalid": b"\x05\x00\x00\x09",
+                                           "truncated": b"\x05\x00\x00\x01\x7f"}[stage])
+                        peer.sock.shutdown(socket.SHUT_WR)
+                status, _, body, head = self.read_response(client)
+                self.assertEqual((status, body), (502, b"Bad Gateway\n"))
+                self.assert_no_secrets(head + body, "pä")
+                self.assertTrue(r.failed.is_set())
+                self.assertEqual(peer.sock.recv(32), b"")
+
+    def test_socks5_handshake_deadline_applies_to_http(self):
+        with patch("prefill_proxy._CONNECT_TIMEOUT", .3):
+            r, client, peer = self.socks_exchange(b"GET http://test.invalid/ HTTP/1.1\r\n\r\n", auth=False)
+            peer.sock.sendall(b"\x05")
+            self.assertEqual(self.read_response(client, timeout=2)[0], 502)
+            self.assertTrue(r.failed.is_set())
+
+    def test_socks5_rejects_invalid_auth_octet_lengths_before_listening(self):
+        for user, password in [("", "p"), ("u", ""), ("é" * 128, "p"), ("u", "p" * 256)]:
+            with self.assertRaises(ValueError):
+                with relay("socks5", "127.0.0.1", 1080, user, password):
+                    pass
+
     # -- plain HTTP ------------------------------------------------------
     def test_http_get_auth_injected_client_auth_replaced(self):
         proxy = self.mock_proxy()
@@ -594,6 +694,39 @@ class RelayProxyTest(unittest.TestCase):
             close_quietly(s)
 
     # -- failures --------------------------------------------------------
+    def test_relay_rechecks_entire_dns_answer_before_each_dial(self):
+        import prefill_proxy
+
+        # A previous preflight got a public IP; the next lookup may differ.
+        r = prefill_proxy._Relay("socks5", "upstream.invalid", 1080, "u", "p")
+        self.addCleanup(r.close)
+        public = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.8.8", 1080))
+        for address in ("127.0.0.1", "10.0.0.5", "169.254.1.1", "224.0.0.1",
+                        "fec0::1", "ff02::1", "::ffff:8.8.8.8", "::1"):
+            family = socket.AF_INET6 if ":" in address else socket.AF_INET
+            blocked = (family, socket.SOCK_STREAM, 6, "", (address, 1080))
+            with self.subTest(address=address), \
+                    patch.object(socket, "getaddrinfo", return_value=[public, blocked]), \
+                    patch.object(socket.socket, "connect_ex", return_value=1) as dial:
+                with self.assertRaises(prefill_proxy._UpstreamError):
+                    r._connect_tcp(time.monotonic() + 1)
+                dial.assert_not_called()
+
+    def test_rebound_proxy_hostname_cannot_reach_loopback_with_credentials(self):
+        proxy = self.mock_proxy()
+        r = self.use_relay(host="upstream.invalid", port=proxy.port, user=self.USER, password=self.PASSWORD)
+        lookup = socket.getaddrinfo
+
+        def rebind(host, *args, **kwargs):
+            return lookup("127.0.0.1", *args, **kwargs)
+
+        with patch.object(socket, "getaddrinfo", rebind):
+            status, _, body, head = self.http_via_relay(r.port, b"GET", "/rebind")
+        self.assertEqual(status, 502)
+        self.assertTrue(r.failed.is_set())
+        self.assert_no_secrets(head + body, "upstream.invalid")
+        self.assertEqual(proxy.records, [])
+
     def test_wrong_auth_407_sanitized_and_failed_set(self):
         proxy = self.mock_proxy()
         r = self.use_relay(port=proxy.port, user=self.USER, password="wrong-pw-B")

@@ -24,6 +24,7 @@ from types import MappingProxyType
 from typing import Any, Protocol, runtime_checkable
 from urllib.parse import urlsplit, urlunsplit
 
+from ..bookmaker_registry import APPROVED_ADAPTERS, SESSION_BOOKS, SK_BOOKS
 from .adapter import (
     CancelTicketRequest,
     DualProofCancellationEvidence,
@@ -34,7 +35,7 @@ from .adapter import (
     coerce_exact_odds,
 )
 from .journal import ExecutionState
-from .storno import get_storno_rule
+from .storno import CANONICAL_BOOKMAKERS, STORNO_MATRIX
 from .policy import BRATISLAVA_TZ, EventIdentity
 from .readers.models import AccessGateKind
 from .state_machine import (
@@ -54,27 +55,13 @@ PILOT_LEG2_BOOKMAKER: str = "NikeSK"
 PILOT_BOOKMAKERS: tuple[str, str] = (PILOT_LEG1_BOOKMAKER, PILOT_LEG2_BOOKMAKER)
 PILOT_BOOKMAKERS_SET: frozenset[str] = frozenset(PILOT_BOOKMAKERS)
 
-SESSION_BOOKMAKERS: tuple[str, ...] = (
-    "FortunaSK",
-    "NikeSK",
-    "Tipos",
-    "TipsportSK",
-    "Synottip",
-    "Stake",
-    "MonacoBetSK",
-)
+SESSION_BOOKMAKERS: tuple[str, ...] = SESSION_BOOKS
 SESSION_BOOKMAKERS_SET: frozenset[str] = frozenset(SESSION_BOOKMAKERS)
 NON_LIVE_BOOKMAKERS: frozenset[str] = frozenset(
     b for b in SESSION_BOOKMAKERS if b not in PILOT_BOOKMAKERS_SET
 )
-AUTO_RELOGIN_BOOKMAKERS: tuple[str, ...] = (
-    "FortunaSK",
-    "NikeSK",
-    "Tipos",
-    "TipsportSK",
-    "Synottip",
-    "MonacoBetSK",
-)
+# Adding a session or a cancellation rule does not approve an execution adapter.
+AUTO_RELOGIN_BOOKMAKERS: tuple[str, ...] = tuple(book for book in SK_BOOKS if book in APPROVED_ADAPTERS)
 AUTO_RELOGIN_BOOKMAKERS_SET: frozenset[str] = frozenset(AUTO_RELOGIN_BOOKMAKERS)
 
 
@@ -96,15 +83,15 @@ LIVE_CAPABILITIES = MappingProxyType({
         True,
         "EITHER" if rule.is_verified_online_cancellable else "LEG2_ONLY",
     )
-    for book in ("FortunaSK", "NikeSK", "Tipos", "TipsportSK", "Synottip", "MonacoBetSK")
-    for rule in (get_storno_rule(book),)
+    for book in SK_BOOKS
+    if book in APPROVED_ADAPTERS and book in STORNO_MATRIX
+    for rule in (STORNO_MATRIX[book],)
 })
 
-# Canonical session books (ordered): manual login/check/logout/headless sessions.
 # Stable DRY-RUN order. LIVE requires policy authorization and separately plans protection.
 # Order is leg order: Synottip has no online storno, so it is always the second leg.
 PILOT_DRY_PAIRS: tuple[tuple[str, str], ...] = tuple(
-    combinations(("FortunaSK", "NikeSK", "Tipos", "TipsportSK", "MonacoBetSK", "Synottip"), 2)
+    combinations((book for book in CANONICAL_BOOKMAKERS if book in LIVE_CAPABILITIES), 2)
 )
 
 

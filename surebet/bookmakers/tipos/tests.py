@@ -2830,7 +2830,7 @@ def test_build_live_proxy_fail_closed():
             stp = ap.status()
             assert stp["live_detail_disabled"] == "proxy_transport_unsupported"
             assert stp["blocked"] is None and stp["operational_state"] != "BLOCKED"
-            assert stp["proxy"]["effective_route"] == "http://127.0.0.1:3128", stp["proxy"]
+            assert stp["proxy"]["effective_route"] == "proxy" and stp["proxy"]["host"] is None
             assert stp["proxy"]["enabled"] is True
             # PREMATCH aj LIVE HTTP pruhy sú napojené na proxy (fail-closed transport, žiadny direct fallback).
             assert ap.client.http.session.proxies.get("http", "").startswith("http://127.0.0.1:3128")
@@ -3308,7 +3308,7 @@ def test_wave1_shared_contracts_ttl_overlap_refresh_access_stop_proxy_deeplink_r
     st_reg = ad_reg.status()
     assert ad_reg.hub is None and st_reg["live_detail_disabled"] == "proxy_transport_unsupported"
     # Status nesmie hlásiť direct, keď ide trasa cez proxy – effective_route z ResolvedProxy.
-    assert st_reg["proxy"]["effective_route"] == "http://127.0.0.1:3128", st_reg["proxy"]
+    assert st_reg["proxy"]["effective_route"] == "proxy" and st_reg["proxy"]["host"] is None
     assert st_reg["proxy"]["enabled"] is True
     # SignalR connect s proxy-naloženým HTTP pruhom odmietne ešte pred negotiate (defense-in-depth).
     class _ProxiedHTTP:

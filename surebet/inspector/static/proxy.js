@@ -156,7 +156,8 @@
     }
     const items = data.bookmakers || [];
     const cards = items.map((b) => {
-      const privateRoute = b.bookmaker === "monacobet";
+      const monaco = b.bookmaker === "monacobet";
+      const required = monaco || !!b.proxy_authorization_kind;
       const lt = b.last_test || null;
       const testLine = lt
         ? `<span class="tag ${lt.ok ? "ok" : "bad"}">${lt.ok ? "OK" : "Zlyhalo"}${lt.latency_ms != null ? ` (${lt.latency_ms} ms)` : ""}</span> <span class="dim">${escHtml(lt.detail || lt.error || "")} · ${escHtml(fmtTs(lt.tested_at))}</span>`
@@ -165,31 +166,32 @@
       const restr = b.active_restriction && !(b.bookmaker === "tipos" && b.active_restriction === "ACCESS-STOP")
         ? `<span class="tag bad">Obmedzenie: ${escHtml(b.active_restriction)} (zachované)</span>`
         : "";
-      const effCls = b.effective_route === "direct" ? "stale" : "ok";
+      const effCls = b.effective_route?.startsWith("blocked:") ? "bad" : b.effective_route === "direct" ? "stale" : "ok";
       return `<div class="card" data-proxy-book="${escHtml(b.bookmaker)}">
         <div class="px-head">
-          <h3>${privateRoute ? "MonacoBetSK · iba proxy" : escHtml(b.bookmaker)}</h3>
-          <span class="tag ${effCls}">Efektívna trasa: <span class="mono">${escHtml(b.effective_route || "direct")}</span></span>
+          <h3>${escHtml(b.bookmaker_name || b.bookmaker)}${required ? " · iba proxy" : ""}</h3>
+          <span class="tag ${effCls}">Efektívna trasa: <span class="mono">${escHtml(b.effective_route || "neznáma")}</span></span>
+          ${b.has_address ? '<span class="tag">Adresa uložená (skrytá)</span>' : ""}
           ${b.has_credentials ? '<span class="tag ok">Prihlasovacie údaje uložené (skryté)</span>' : ""}
           ${restr}
         </div>
         ${authNote ? `<p class="note" style="margin:0 0 10px">${escHtml(authNote)}</p>` : ""}
-        ${privateRoute ? '<p>Adresa je skrytá. Zadajte host a port. Pri zmene adresy zadajte oba prihlasovacie údaje znova alebo ich vymažte. Uloženie samo neobnoví zber. Nová trasa sa použije po obnove alebo reštarte.</p>' : ""}
+        ${monaco ? '<p>Uloženie samo neobnoví zber. Nová trasa sa použije po obnove alebo reštarte.</p>' : ""}
         <div class="px-grid">
-          <label class="px-chk"><input type="checkbox" data-f="enabled" ${privateRoute ? "disabled" : ""} ${b.enabled ? "checked" : ""}> Proxy zapnutá</label>
+          <label class="px-chk"><input type="checkbox" data-f="enabled" ${required ? "disabled checked" : b.enabled ? "checked" : ""}> Proxy zapnutá</label>
           <label class="px-field">Protokol
             <select data-f="protocol">
-              ${["http", "https", "socks5", "socks5h"].map((p) => `<option value="${p}"${b.protocol === p ? " selected" : ""}>${p}</option>`).join("")}
+              ${["https", "http", "socks5", "socks5h"].map((p) => `<option value="${p}"${b.protocol === p ? " selected" : ""}>${p}</option>`).join("")}
             </select>
           </label>
           <label class="px-field">Host
-            <input type="${privateRoute ? "password" : "text"}" autocomplete="off" data-f="host" value="${escHtml(b.host || "")}" placeholder="127.0.0.1">
+            <input type="password" autocomplete="off" data-f="host" placeholder="${b.has_address ? "ponechať" : "verejná adresa"}">
           </label>
           <label class="px-field">Port
-            <input type="number" data-f="port" min="1" max="65535" value="${b.port != null ? escHtml(b.port) : ""}" placeholder="8080">
+            <input type="number" data-f="port" min="1" max="65535" placeholder="${b.has_address ? "ponechať" : "8080"}">
           </label>
           <label class="px-field">Používateľ (voliteľné)
-            <input type="password" data-f="username" value="${escHtml(b.username || "")}" autocomplete="off">
+            <input type="password" data-f="username" autocomplete="off">
           </label>
           <label class="px-field">Heslo (prázdne = ponechať)
             <input type="password" data-f="password" value="" placeholder="${b.has_credentials ? "••••••••" : ""}" autocomplete="new-password">
@@ -199,17 +201,19 @@
           <button type="button" class="btn primary" data-proxy-save="${escHtml(b.bookmaker)}">Uložiť</button>
           <button type="button" class="btn" data-proxy-test="${escHtml(b.bookmaker)}">Otestovať spojenie</button>
           ${b.has_credentials ? `<label class="chk"><input type="checkbox" data-f="clear_credentials"> Vymazať uložené prihlasovacie údaje</label>` : ""}
-          ${privateRoute && b.active_restriction ? `<button type="button" class="btn" data-proxy-resume ${b.resume_allowed ? "" : "disabled"}>Overiť uloženú proxy a obnoviť zber</button>` : ""}
+          ${monaco && b.active_restriction ? `<button type="button" class="btn" data-proxy-resume ${b.resume_allowed && b.revision ? "" : "disabled"}>Overiť uloženú proxy a obnoviť zber</button>` : ""}
           <span class="spacer"></span>
-          <span class="px-status" data-proxy-status>${testLine}</span>
+          <span class="px-status" role="status" data-proxy-status>${testLine}</span>
         </div>
       </div>`;
     }).join("");
 
     app.innerHTML = `<div class="arb"><div class="arb-in"><div class="card">
       <h3>Proxy konfigurácia stávkoviek</h3>
-      <p class="note">Každá stávkovka má nezávislú konfiguráciu (fail-closed: pri zlyhaní proxy sa NIKDY neprepne na priame spojenie). Test overuje iba dosiahnuteľnosť proxy servera a neposiela požiadavky na stávkovky. Heslá sa ukladajú oddelene (0600) a nevracajú sa v GET odpovediach.</p>
-      <p class="note" style="margin-bottom:0">Súbor: <span class="mono" style="overflow-wrap:anywhere">${escHtml(data.config_path || "")}</span> · SOCKS5 podpora: <span class="tag ${data.socks5_supported ? "ok" : "warn"}">${data.socks5_supported ? "dostupná (PySocks)" : "PySocks nenainštalovaný (SOCKS5 zlyhá fail-closed)"}</span></p>
+      <p class="note">Test vždy použije proxy, aj keď je vypnutá. Overí tunel na neutrálny cieľ bez kontaktovania stávkovky. Nastavenia nezmení. Pri nezmenenej zapnutej proxy uloží iba výsledok testu. Pri chybe sa trasa automaticky neprepne na DIRECT.</p>
+      <p class="note">Prázdne polia ponechajú uložené hodnoty. Pri zmene hostiteľa, portu alebo protokolu zadajte uložené meno a heslo znova alebo ich vymažte.</p>
+      <p class="note">Odporúčame HTTPS s overením certifikátu proxy. HTTP aj SOCKS5 prenášajú prihlasovacie údaje k proxy nešifrovane. SOCKS5 aj SOCKS5h používajú vzdialené DNS.</p>
+      <p class="note" style="margin-bottom:0">SOCKS5 podpora: <span class="tag ${data.socks5_supported ? "ok" : "warn"}">${data.socks5_supported ? "dostupná (PySocks)" : "PySocks nenainštalovaný (SOCKS5 zlyhá fail-closed)"}</span></p>
     </div>${cards}</div></div>`;
 
     app.querySelectorAll("[data-proxy-book]").forEach((card) => {
@@ -225,6 +229,7 @@
         const clearEl = card.querySelector('[data-f="clear_credentials"]');
         const payload = {
           bookmaker: bk,
+          config_revision: row.config_revision ?? null,
           enabled,
           protocol,
           host,
@@ -236,41 +241,48 @@
         return payload;
       };
 
-      card.querySelector("[data-proxy-resume]")?.addEventListener("click", async (event) => {
-        if (!confirm("Je ďalší prístup povolený? Zrušiť ACCESS-STOP len pre uloženú proxy MonacoBetSK?")) return;
-        event.currentTarget.disabled = true;
-        const revision = items.find(b => b.bookmaker === bk).revision;
-        const r = await fetch("/api/proxies/resume", {method: "POST", headers: {"Content-Type": "application/json"},
-          body: JSON.stringify({bookmaker: bk, confirmed: true, revision})}).catch(() => null);
-        statusEl.textContent = r?.ok ? "Žiadosť prijatá. O pár sekúnd znova otvorte Proxy a skontrolujte stav." : "Obnova nepotvrdená. Skontrolujte proxy a načítajte stav znova.";
-      });
-
-      card.querySelector("[data-proxy-save]").addEventListener("click", async () => {
-        statusEl.innerHTML = '<span class="dim">Ukladám…</span>';
-        const r = await fetch("/api/proxies/save", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(readForm()),
-        });
-        const res = await r.json();
-        if (!r.ok) {
-          statusEl.innerHTML = `<span class="tag bad">Chyba: ${escHtml(res.error || r.status)}</span>`;
-          return;
+      const row = items.find(b => b.bookmaker === bk);
+      const resume = card.querySelector("[data-proxy-resume]");
+      const save = card.querySelector("[data-proxy-save]");
+      const test = card.querySelector("[data-proxy-test]");
+      let requested = false;
+      async function act(kind) {
+        let body;
+        if (kind === "resume") {
+          if (!row.resume_allowed || !row.revision || requested ||
+              !confirm("Potvrdzujete, že ďalší prístup k MonacoBetSK je povolený? Overíme uloženú proxy a požiadame o obnovu zberu. Neuložené zmeny sa nepoužijú.")) return;
+          body = { bookmaker: bk, confirmed: true, revision: row.revision };
+        } else {
+          body = readForm();
         }
-        renderProxyView(app);
-      });
-
-      card.querySelector("[data-proxy-test]").addEventListener("click", async () => {
-        statusEl.innerHTML = '<span class="dim">Testujem spojenie na proxy…</span>';
-        const r = await fetch("/api/proxies/test", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(readForm()),
-        });
-        const res = await r.json();
-        const lt = res.test || res;
-        statusEl.innerHTML = `<span class="tag ${lt.ok ? "ok" : "bad"}">${lt.ok ? "OK" : "Zlyhalo"}${lt.latency_ms != null ? ` (${lt.latency_ms} ms)` : ""}</span> <span class="dim">${escHtml(lt.detail || lt.error || "")}</span>`;
-      });
+        save.disabled = test.disabled = true;
+        if (resume) resume.disabled = true;
+        statusEl.textContent = kind === "save" ? "Ukladám…" : "Overujem proxy…";
+        try {
+          const r = await fetch(`/api/proxies/${kind}`, { method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body) });
+          const res = await r.json();
+          if (!r.ok || res.ok !== true) {
+            const failure = res.test || res;
+            statusEl.textContent = `Zlyhalo: ${failure.detail || failure.error || `HTTP ${r.status}`}`;
+          } else if (kind === "save") {
+            await renderProxyView(app);
+          } else if (kind === "resume") {
+            requested = true;
+            statusEl.textContent = "Žiadosť prijatá. O pár sekúnd znova otvorte Proxy a skontrolujte stav.";
+          } else {
+            statusEl.textContent = `Proxy overená${res.test?.latency_ms != null ? ` (${res.test.latency_ms} ms)` : ""}. Zmeny neboli uložené.`;
+          }
+        } catch {
+          statusEl.textContent = "Inspector neodpovedal. Načítajte stav znova.";
+        } finally {
+          save.disabled = test.disabled = false;
+          if (resume) resume.disabled = requested || !row.resume_allowed || !row.revision;
+        }
+      }
+      resume?.addEventListener("click", () => act("resume"));
+      save.addEventListener("click", () => act("save"));
+      test.addEventListener("click", () => act("test"));
     });
   }
 

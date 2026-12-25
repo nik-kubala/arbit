@@ -512,8 +512,9 @@ class PoliteHTTP:
                               timing=(queue_wait, None))
         except requests.RequestException as e:
             self._count_traffic(endpoint, None, None, False, 0)
-            return self._fail(endpoint, None, "connection", started,
-                              _proxy.redact_proxy_text(type(e).__name__), kind=kind, demand=demand,
+            name = type(e).__name__
+            detail = name if getattr(requests.exceptions, name, None) is type(e) else "RequestException"
+            return self._fail(endpoint, None, "connection", started, detail, kind=kind, demand=demand,
                               timing=(queue_wait, None))
         # stream=True (aj interne pri POST): send() sa vráti až po prijatí hlavičiek odpovede, pred čítaním
         # tela – bez ohľadu na to, či sa telo použije ako JSON alebo text. Latencia zdroja pre regulátor

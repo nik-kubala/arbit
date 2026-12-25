@@ -4,9 +4,48 @@ from __future__ import annotations
 
 import importlib
 import pkgutil
+from dataclasses import dataclass
 from functools import lru_cache
+from typing import TYPE_CHECKING
 
-from .adapter import Adapter, BookmakerInfo
+if TYPE_CHECKING:
+    from .adapter import Adapter
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class SessionInfo:
+    """Explicit proxy/session opt-in. SK membership alone grants no execution privileges."""
+    order: int
+    sk: bool = False
+    adapter_approved: bool = False
+    allow_explicit_direct: bool = False
+    headed_linux: bool = False
+    top_origin_hosts: tuple[str, ...] = ()
+    label: str = ""
+    short_name: str = ""
+    aliases: tuple[str, ...] = ()
+    chrome_aliases: tuple[str, ...] = ()
+    legacy_aliases: tuple[str, ...] = ()
+    ledger_v1_order: int | None = None
+    login_url: str = ""
+    probe_url: str = ""
+    broker_url: str = ""
+    warm_order: int | None = None
+    warm_shell_url: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class BookmakerInfo:
+    key: str                        # názov balíka v surebet/bookmakers a hodnota v BOOKMAKERS
+    bookmaker: str                  # identita v scanneri (Quote.bookmaker), napr. FortunaSK
+    family: str                     # rovnaká rodina = tá istá stávkovka, arbitráž ich nikdy nedá proti sebe
+    site: str
+    prematch: bool = True
+    live: bool = True
+    replaces: tuple[str, ...] = ()  # staršie zdroje tej istej identity, ktoré adaptér nahrádza
+                                    # ("provider:fortuna", "ext:fortuna", "pulsescore:fortuna-sk")
+    session: SessionInfo | None = None
+
 
 PACKAGE = "surebet.bookmakers"
 
@@ -22,6 +61,25 @@ def infos() -> dict[str, BookmakerInfo]:
                 raise RuntimeError(f"{PACKAGE}.{mod.name}: INFO.key musí byť {mod.name!r}, je {info.key!r}")
             out[mod.name] = info
     return out
+
+
+def sessions() -> tuple[BookmakerInfo, ...]:
+    """Stable order independent of package discovery. Never load adapter implementations."""
+    rows = sorted((i for i in infos().values() if i.session), key=lambda i: i.session.order)
+    if len({i.bookmaker for i in rows}) != len(rows) or len({i.session.order for i in rows}) != len(rows):
+        raise ValueError("Duplicate session identity or order")
+    return tuple(rows)
+
+
+def session_aliases(*, chrome: bool = False) -> dict[str, str]:
+    aliases = {}
+    for info in sessions():
+        session = info.session
+        extra = session.chrome_aliases if chrome else session.legacy_aliases
+        for alias in (info.key, info.bookmaker.lower(), *session.aliases, *extra):
+            if aliases.setdefault(alias, info.bookmaker) != info.bookmaker:
+                raise ValueError("Ambiguous session alias")
+    return aliases
 
 
 def families() -> dict[str, str]:
