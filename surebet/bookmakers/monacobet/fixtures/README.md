@@ -10,4 +10,4 @@ Odstránené zložené zobrazovacie kľúče `sportToken`, `leagueToken`, `leagu
 - `detail.json`: `match/513778331?annex=4`, 11:29:55.984, Hoffenheim – Bayern München.
 - `update.json`: rovnaké ID z `matches/by-ids?annex=4&matchIdsToken=…` o 11:31:49.626. Rovnaké identity výberov, 31 cien zmenených. V testoch sa čas príjmu dodáva oddelene od `tmstmp` dát.
 
-Overenie: `python .omp/skills/bookmaker-integration/scripts/capture_summary.py --strict surebet/bookmakers/monacobet/fixtures/*.json`.
+Overenie: `python .opencode/skills/bookmaker-integration/scripts/capture_summary.py --strict surebet/bookmakers/monacobet/fixtures/*.json`.

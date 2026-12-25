@@ -82,7 +82,7 @@ Priamočiare: sprísniť spracovanie `data+errors`, neobnovovať nevrátené trh
 
 ## 7. Čo potrebuje Shared Core
 
-Autoritatívne dokumenty: [ARCHITECTURE.md](../ARCHITECTURE.md), [SHARED_CONTRACTS.md](../SHARED_CONTRACTS.md) a [IMPLEMENTATION_PLAN.md §9](../IMPLEMENTATION_PLAN.md). Rozlišujem schválený kontrakt od už zapojeného konzumenta: nasadenie Vlny 2B pre iné knihy neznamená migráciu Stake.
+Autoritatívne dokumenty: [ARCHITECTURE.md](../ARCHITECTURE.md) a [SHARED_CONTRACTS.md](../SHARED_CONTRACTS.md). Rozlišujem schválený kontrakt od už zapojeného konzumenta: nasadenie Vlny 2B pre iné knihy neznamená migráciu Stake.
 
 | Stav | Čo použiť |
 |---|---|

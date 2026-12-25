@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import time
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from . import settlement, settlement_profiles
 from .arbitrage import classify_opportunities, find_surebets
@@ -20,6 +21,7 @@ from .models import CONFIRMED, PROVISIONAL, Quote, Surebet, canonical_event_id
 
 T0 = datetime(2030, 1, 1, 18, 0, tzinfo=timezone.utc)
 NOW = time.time()
+_ROOT = Path(__file__).resolve().parent.parent
 
 
 def _ev(eid: str, sport: str, home: str, away: str, prices: dict, live: bool = False):
@@ -671,22 +673,22 @@ def test_settlement_tiers_promoted_real_fixtures_and_negative_ledger() -> None:
     ingest("Tipos", [fx for name, fxs in ttests.recorded() if "live" not in name for fx in fxs])
     ingest("Synottip", [fx for name, fxs in stests.recorded() if "live" not in name for fx in fxs])
     nike_fxs = []
-    d1 = json.loads(gzip.open("surebet/bookmakers/nike/fixtures/prematch.json.gz", "rt", encoding="utf-8").read())
+    d1 = json.loads(gzip.open(_ROOT / "surebet/bookmakers/nike/fixtures/prematch.json.gz", "rt", encoding="utf-8").read())
     for det in d1["details"]:
         bets = det.get("bets") or []
         for ev in det.get("sportEvents") or []:
             ev_bets = [b for b in bets if str(b.get("sportEventId")) == str(ev.get("sportEventId"))]
             nike_fxs.append(nm.prematch_fixture(ev, ev_bets, 1000.0, "/futbal", complete=True))
-    d2 = json.loads(gzip.open("surebet/bookmakers/nike/fixtures/prematch-extra.json.gz", "rt", encoding="utf-8").read())
+    d2 = json.loads(gzip.open(_ROOT / "surebet/bookmakers/nike/fixtures/prematch-extra.json.gz", "rt", encoding="utf-8").read())
     smap = {"icehockey": "/hokej", "basketball": "/basketbal", "handball": "/hadzana",
             "tennis": "/tenis", "volleyball": "/volejbal", "tabletennis": "/stolny-tenis", "soccer": "/futbal"}
     for row in d2["fixtures"]:
         nike_fxs.append(nm.prematch_fixture(row["event"], row["bets"], 1000.0, smap.get(row["sport"], row["sport"]), complete=True))
     ingest("NikeSK", nike_fxs)
-    labels = json.loads(Path("surebet/bookmakers/monacobet/fixtures/labels.json").read_text())
+    labels = json.loads((_ROOT / "surebet/bookmakers/monacobet/fixtures/labels.json").read_text())
     mb_fxs = []
     for fname in ("detail.json", "indoor.json", "overview.json"):
-        raw = json.loads(Path(f"surebet/bookmakers/monacobet/fixtures/{fname}").read_text())
+        raw = json.loads((_ROOT / f"surebet/bookmakers/monacobet/fixtures/{fname}").read_text())
         items = raw if isinstance(raw, list) else raw.get("esMatches") or [raw]
         for it in items:
             mb_fxs.append(mm.fixture(it, labels, 1000.0, True))
@@ -694,7 +696,7 @@ def test_settlement_tiers_promoted_real_fixtures_and_negative_ledger() -> None:
     tp_fxs = []
     for p in ("surebet/bookmakers/tipsport/fixtures/replay/detail_control_8485447.trim.json",
               "surebet/tipsport_feed/fixtures/prematch/match_detail_8424987.json"):
-        raw = json.loads(Path(p).read_text())
+        raw = json.loads((_ROOT / p).read_text())
         res = native_detail.parse_detail(raw.get("body", raw), 1000.0)
         row = next(x for x in res if isinstance(x, dict) and "markets" in x)
         tp_fxs.append(tpm.fixture(row, live=False, confirmed_at=1000.0, max_age=300.0, complete=True, transport="prematch-cdp"))
@@ -1327,7 +1329,7 @@ def test_settlement_tiers_r19_eh_combos_cross_and_bball_ah() -> None:
     ])["completed"] == "verified"
 
     # --- Replay ALL newly-mapped-in-R19 raw fixture selections directly against _proof() ---
-    d1 = json.loads(gzip.open("surebet/bookmakers/nike/fixtures/prematch.json.gz", "rt", encoding="utf-8").read())
+    d1 = json.loads(gzip.open(_ROOT / "surebet/bookmakers/nike/fixtures/prematch.json.gz", "rt", encoding="utf-8").read())
     for det in d1["details"]:
         bets = det.get("bets") or []
         for ev in det.get("sportEvents") or []:
@@ -1354,9 +1356,9 @@ def test_settlement_tiers_r19_eh_combos_cross_and_bball_ah() -> None:
                 for s in m.selections:
                     assert st._proof("soccer", leg("NikeSK", m.type_id, m.name, s.name, rm[s.id], asdict(s_obj),
                                                    mid=m.id, sid=s.id, fx=fx.id, ev=fx.name)) is not None
-    labels = json.loads(Path("surebet/bookmakers/monacobet/fixtures/labels.json").read_text())
+    labels = json.loads((_ROOT / "surebet/bookmakers/monacobet/fixtures/labels.json").read_text())
     for fname in ("detail.json", "indoor.json", "overview.json"):
-        raw = json.loads(Path(f"surebet/bookmakers/monacobet/fixtures/{fname}").read_text())
+        raw = json.loads((_ROOT / f"surebet/bookmakers/monacobet/fixtures/{fname}").read_text())
         for it in (raw if isinstance(raw, list) else raw.get("esMatches") or [raw]):
             fx = mm.fixture(it, labels, 1000.0, True)
             for m in fx.markets:

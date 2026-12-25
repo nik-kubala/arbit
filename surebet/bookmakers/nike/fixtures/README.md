@@ -1,5 +1,5 @@
 Zaznamenané odpovede stávkovky pre offline testy. Pred pridaním súboru spusti
-`python .omp/skills/bookmaker-integration/scripts/capture_summary.py <súbor> --strict` – záznam nesmie
+`python .opencode/skills/bookmaker-integration/scripts/capture_summary.py <súbor> --strict` – záznam nesmie
 obsahovať cookies, tokeny, session ani osobné údaje. Ku každému súboru sem napíš, kedy a ako vznikol.
 
 - `prematch.json.gz` (18. 11. 2026, `www.nike.sk.har`): verejné JSON telá init katalógu

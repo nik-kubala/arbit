@@ -618,7 +618,6 @@ def run():
     from .fortuna.tests import run as run_fortuna
     from .fortuna.tests_prematch import run as run_fortuna_prematch
     from .fortuna.tests_live import run as run_fortuna_live
-    from .fortuna_feed.tests import run as run_fortuna_feed
     from .inspector.tests import run as run_inspector
     from .inspector.tests_ingest import run as run_inspector_ingest
     from .inspector.tests_quality import run as run_inspector_quality
@@ -659,7 +658,6 @@ def run():
     run_fortuna()
     run_fortuna_prematch()
     run_fortuna_live()
-    run_fortuna_feed()
     run_inspector()
     run_inspector_ingest()              # zjednotený dashboard: skladanie prúdov, producenti, príjem
     run_inspector_quality()

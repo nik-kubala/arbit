@@ -882,7 +882,7 @@ Jeden spoločný systém ručnej kontroly v Inspectore pre **tri kategórie**:
 
 ### 7. Požiadavky na kompatibilitu
 - Existujúce `review_item` záznamy v `match_store.py` (v28) dostanú migráciou v29 `category = 'identity'`, `revision = 1`.
-- Staré `/api/review` v `surebet/web.py` ostáva nedotknuté (deprecované po nasadení Inspector UI).
+- Starý webový panel (`surebet/web.py`) aj jeho `/api/review` boli odstránené; revízie obsluhuje Inspector.
 
 ### 8. Vlastník implementácie
 - **Matching & Arbitrage**.

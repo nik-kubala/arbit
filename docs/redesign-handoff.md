@@ -113,7 +113,7 @@ Zastavenie: `Ctrl-C` (alebo `pkill -f surebet.inspector.redesign`). Porty 18790 
 
 ## Integrácia do aplikácie (návrh)
 
-Prefix `surebet/inspector/redesign/` je pod povoleným koreňom `surebet/` (`web.py` `UPDATE_ALLOWED_TOP`). Pri integrácii: Inspector servuje `static/` namiesto starého frontendu, `/api/app/arb` nahradí priamy `Lane.view()` s doplnenými poľami vyššie, BetTracker obchod sa presunie do perzistentných dát Inspectora. Frontend neobsahuje logiku konkrétnej stávkovky okrem farieb/názvov v `core.js` `BOOKS`.
+Prefix `surebet/inspector/redesign/` je pod koreňom `surebet/`. Pri integrácii: Inspector servuje `static/` namiesto starého frontendu, `/api/app/arb` nahradí priamy `Lane.view()` s doplnenými poľami vyššie, BetTracker obchod sa presunie do perzistentných dát Inspectora. Frontend neobsahuje logiku konkrétnej stávkovky okrem farieb/názvov v `core.js` `BOOKS`.
 
 ### Aktuálne príležitosti a archív
 

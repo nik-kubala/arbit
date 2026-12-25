@@ -4,7 +4,7 @@
   "branch": "release/proxmox2-r7-20261214",
   "ownership": {
     "production_runtime_code": "/proc/PID/root, PYTHONPATH a spúšťač bežiacich procesov. Kód komponentu má prednosť pred neaktívnymi kópiami iných balíkov.",
-    "instructions_and_docs": "MacBook (AGENTS.md, .omp/skills, docs/, README.md, PRODUCTION_PINS.md, ďalšie *.md). Na server sa nedostanú: .gitattributes export-ignore *.md, docs/, .omp/, graphify-out/.",
+    "instructions_and_docs": "MacBook (AGENTS.md, .opencode/skills, docs/, README.md, ďalšie *.md). Na server sa nedostanú: .gitattributes export-ignore *.md, docs/, .opencode/, graphify-out/.",
     "secrets": "Iba server (/etc/surebet-server/*.env, collection-operators.json už nepotrebný, proxy, cookies). Do repa iba *.env.example s <redacted>.",
     "generated": "graphify-out/, __pycache__, runtime JSON/JSONL stav, systemd snímok (deploy/production/pull.sh) – reprodukovať, nesynchronizovať.",
     "runtime_data": "Iba server: /var/lib/surebet-server (DB, história, generácie, AdaptiveRate, Review Queue). Nikdy na Mac."
@@ -109,7 +109,10 @@
         "surebet/ingestion/deeplink.py": "ff98cbcedc514d3cf3de164defaea8af46bad85e",
         "surebet/ingestion/transport/rate.py": "747f4401ac0ea60e0744995c852935dc36168dce",
         "surebet/ingestion/wire.py": "b832b74d25472d25057996577c7a2dcdb40086c7",
-        "surebet/models.py": "6471cb186bcfe2d3192bb6d77aeaebe765734cce"
+        "surebet/models.py": "6471cb186bcfe2d3192bb6d77aeaebe765734cce",
+        "surebet/live_analysis.py": "28390c96466c9c9beb218aecaba969dbed62ca54",
+        "surebet/scraper_page.py": "28390c96466c9c9beb218aecaba969dbed62ca54",
+        "surebet/web.py": "28390c96466c9c9beb218aecaba969dbed62ca54"
       },
       "sha256": "e30f0a812814a9f7ea9f3958e87a74ea16430137548eb3c668d96394ca5970a0"
     },
@@ -306,7 +309,10 @@
       "overrides": {
         "surebet/arbitrage.py": "747f4401ac0ea60e0744995c852935dc36168dce",
         "surebet/ingestion/transport/rate.py": "747f4401ac0ea60e0744995c852935dc36168dce",
-        "surebet/main.py": "1e195e955383f49bccefc911be40e147765d6b3f"
+        "surebet/main.py": "1e195e955383f49bccefc911be40e147765d6b3f",
+        "surebet/live_analysis.py": "28390c96466c9c9beb218aecaba969dbed62ca54",
+        "surebet/scraper_page.py": "28390c96466c9c9beb218aecaba969dbed62ca54",
+        "surebet/web.py": "28390c96466c9c9beb218aecaba969dbed62ca54"
       },
       "sha256": "89b6c9afb99d04c688614da594ad0d5eaba350cfb5961b8600cc07d51e7d6f9a"
     },
@@ -572,7 +578,8 @@
         "surebet/ingestion/store.py": "81b9738c017a46e9299f907acb087e5c19b49863",
         "surebet/ingestion/wire.py": "b832b74d25472d25057996577c7a2dcdb40086c7",
         "surebet/matcher.py": "1d755c375bfba7daff83c68ad2202d61eaecf39a",
-        "surebet/models.py": "1d755c375bfba7daff83c68ad2202d61eaecf39a"
+        "surebet/models.py": "1d755c375bfba7daff83c68ad2202d61eaecf39a",
+        "surebet/bookmakers/fortuna/hub_source.py": "28390c96466c9c9beb218aecaba969dbed62ca54"
       },
       "sha256": "741b08ad22839f292c77ca2b6d3245631294b1a11872f1371a467c11142ec2f1"
     },

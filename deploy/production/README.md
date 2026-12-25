@@ -41,7 +41,7 @@ R6B (`1aa9eeca1465`) v oboch čítačoch zdieľa jednoduché významy trhov a po
 
 Rozhodnutia Review Queue ani register nie sú v Gite. `event_match` nie je globálny alias. Pri `fxv1` musí súhlasiť celá schválená skupina, natívne identifikátory a presný výkop. Dôkaz platí iba pred výkopom a nenahrádza potvrdenie kurzov ani pravidlá vyhodnotenia stávky. Pri návrate dát over kontrolu zálohy pre každú vrstvu zvlášť, od najnovšej: dôkazy zápasov, trvalé väzby, rozhodnutia. Pri rozdiele stavu zastav obnovu. Neimportuj lokálne ID návrhov.
 
-Pre každú službu vytvor samostatný adresár z `git archive HEAD` tohto kontrolného bodu. V úplnom klone nahraď každý súbor z `overrides` výstupom `git show <revízia>:<cesta>` z uvedeného predka. Ostatné súbory zo `source_paths` sa berú z kontrolného bodu. V adresári služby over `sha256` ako SHA-256 výstupu `sha256sum` pre všetky cesty zo `source_paths` v uvedenom poradí, bez prefixu `./`. Rozdiel znamená STOP. Príklad overenia bez zásahu do služieb, z koreňa čistého klonu:
+Pre každú službu vytvor samostatný adresár z `git archive HEAD` tohto kontrolného bodu. V úplnom klone nahraď každý súbor z `overrides` výstupom `git show <revízia>:<cesta>` z uvedeného predka. Ostatné súbory zo `source_paths` sa berú z kontrolného bodu; súbory neskôr odstránené z repozitára majú v `overrides` jeho revíziu. V adresári služby over `sha256` ako SHA-256 výstupu `sha256sum` pre všetky cesty zo `source_paths` v uvedenom poradí, bez prefixu `./`. Rozdiel znamená STOP. Príklad overenia bez zásahu do služieb, z koreňa čistého klonu:
 
 ```sh
 python3 - <<'PY'
@@ -66,7 +66,7 @@ Ide o kód, nie o obraz servera. Zber a čítače používajú Python 3.13.5, re
 | Oblasť | Zdroj pravdy | Pravidlo |
 |---|---|---|
 | Bežiaci kód služieb | proxmox2: efektívny `PYTHONPATH`/`ExecStart` a `/proc/PID/root` | Porovnaj súbory podľa služby, nie podľa najnovšej vetvy. |
-| AGENTS.md, `.omp/`, `docs/`, ostatné `*.md` | MacBook | Na server nepatria. `.gitattributes` ich vylučuje z `git archive` (`export-ignore`). |
+| AGENTS.md, `.opencode/`, `docs/`, ostatné `*.md` | MacBook | Na server nepatria. `.gitattributes` ich vylučuje z `git archive` (`export-ignore`). |
 | Tajomstvá (`/etc/surebet-server/*.env`, proxy, cookies) | iba server | Do repa iba `*.env.example` s `<redacted>`. |
 | Runtime dáta (`/var/lib/surebet-server`) | iba server | DB, história, generácie, AdaptiveRate, Review Queue sa nesťahujú. |
 | `graphify-out/`, `__pycache__`, JSON/JSONL stav, snímok systemd | generované | Reprodukovať (`graphify`, `pull.sh`), nesynchronizovať. |
@@ -74,7 +74,7 @@ Ide o kód, nie o obraz servera. Zber a čítače používajú Python 3.13.5, re
 ## Nasadenie zmeny
 
 1. Commit na Macu, testy `uv run --no-project --python 3.11|3.14 --with-requirements requirements.txt python -m surebet.tests` v dočasnom adresári (testy zapisujú stav do cwd).
-2. `git archive` commitu → `/opt/surebet-server/releases/<rev>[-účel]` (bez `*.md`, `docs/`, `.omp/`).
+2. `git archive` commitu → `/opt/surebet-server/releases/<rev>[-účel]` (bez `*.md`, `docs/`, `.opencode/`).
 3. Pin jednou drop-in konfiguráciou (`PYTHONPATH`, prípadne `ExecStart`), záloha + `rollback.sh` v `/opt/surebet-server/backups/<účel>-<čas>/`.
 4. Reštart iba dotknutej jednotky. Po reštarte Inspectora obnov hľadanie arbitráží: loopback `POST /api/arb/start` s pôvodným vkladom (aktuálne 100).
 5. `./pull.sh` a aktualizuj `manifest.json`.

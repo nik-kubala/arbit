@@ -27,7 +27,7 @@ Dátum: 5. 12. 2026 · Stav: **offline implementácia pripravená na integráciu
 
 ## 2. Architektonická podsekcia pre Shared Core (návrh na začlenenie do `ARCHITECTURE.md`)
 
-> *Shared Core vlastní centrálne súbory `ARCHITECTURE.md`, `SHARED_CONTRACTS.md` a `IMPLEMENTATION_PLAN.md`; nižšie je pripravený text na zapracovanie pri integrácii bez súbežnej úpravy centrálnych dokumentov.*
+> *Shared Core vlastní centrálne súbory `ARCHITECTURE.md` a `SHARED_CONTRACTS.md`; nižšie je pripravený text na zapracovanie pri integrácii bez súbežnej úpravy centrálnych dokumentov.*
 
 ```markdown
 ### Tipos PRE-MATCH (dvojvrstvová akvizícia v2)

@@ -17,12 +17,12 @@ Pravidlá práce pre ľudí aj agentov sú v [AGENTS.md](AGENTS.md); ten má pre
 | `surebet/server/` | monitor, collection guard, broker ovládania zberu |
 | `tools/bet365-cdp/` | PREMATCH automat v prehliadači (Node) |
 | `deploy/` | `surebetctl`, systemd jednotky, inštalácia; `deploy/production/` = manifest produkcie |
+| `.opencode/skills/bookmaker-integration/` | skill pre agentov: pridanie alebo rozšírenie stávkovky |
 
 ## Dokumentácia
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) – tok dát a komponenty
 - [docs/SHARED_CONTRACTS.md](docs/SHARED_CONTRACTS.md) – spoločné kontrakty adaptérov
-- [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md) – plán
 - per stávkovka: `docs/<Bookmaker>/README.md` (Fortuna, Nike, Stake, Synottip, Tipos, Tipsport), párovanie v `docs/Matching/`
 - prevádzka: [docs/Operations/](docs/Operations/), [deploy/production/README.md](deploy/production/README.md)
   (nasadené revízie, `pull.sh`, ovládanie zberu z panelu)
@@ -44,8 +44,7 @@ Scanner v bežnej prevádzke nezapína `cProfile`: na Pythone 3.13 spomaľuje aj
 Časy pomalých skenov a ich fáz zostávajú v logu. Na jednorazové profilovanie spusti v prázdnom
 dočasnom adresári s nastaveným `PYTHONPATH` a izolovanou konfiguráciou
 `python -m surebet.main --demo --once --profile-scan`. Iné kombinácie s `--profile-scan` nie sú povolené.
-Panel `/api/profile` číta posledný uložený `scan_profile.txt` zo svojho pracovného adresára,
-nie aktuálny profil produkcie. Demo nemení produkčný súbor, ak beží v oddelenom adresári.
+Demo nemení produkčný súbor, ak beží v oddelenom adresári.
 
 ## Prevádzka
 

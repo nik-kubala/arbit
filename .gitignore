@@ -86,5 +86,8 @@ docs/graph-production-*/graphify-out/*
 !docs/graph-production-*/graphify-out/graph.json
 !docs/graph-production-*/graphify-out/GRAPH_REPORT.md
 
+# pracovné plány a poznámky agentov (AGENTS.md §4)
+/docs/superpowers/
+
 # natívny Rust akcelerátor (kompilované binárky nikdy necommitovať)
 native/build/

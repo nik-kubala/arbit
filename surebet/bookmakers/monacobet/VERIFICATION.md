@@ -39,7 +39,7 @@ Autonómne: HTTPS GET cez curl, verejný JS, JSON, pravidlá PERIX a natívny Py
 
 ## Spustené overenia
 
-Python cez `uv run --no-project --python <verzia> --with-requirements requirements.txt python`. Skripty pod `.omp/skills/bookmaker-integration/scripts/`. Večerná verzia B je delta na `prematch-1213-913470f981fa`, nie samostatná verzia pre staré API `c281bfd`. Testovaná v izolovanej kópii `2218f84` s 39 súbormi overenými podľa manifestu nasadenia, oboma deltami a vlastným Inspectorom.
+Python cez `uv run --no-project --python <verzia> --with-requirements requirements.txt python`. Skripty pod `.opencode/skills/bookmaker-integration/scripts/`. Večerná verzia B je delta na `prematch-1213-913470f981fa`, nie samostatná verzia pre staré API `c281bfd`. Testovaná v izolovanej kópii `2218f84` s 39 súbormi overenými podľa manifestu nasadenia, oboma deltami a vlastným Inspectorom.
 
 | Príkaz | Python | Výsledok |
 |---|---|---|
