@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import shutil
 import socket
 import stat
 import subprocess
@@ -37,6 +38,22 @@ class ChromeRouteTests(unittest.TestCase):
     def stamp(self):
         st = self.path.stat()
         return [st.st_ino, st.st_ctime_ns]
+
+    def test_installed_scripts_find_sibling_current_without_pythonpath(self):
+        root = self.path.parent
+        bin_dir = root / "readonly-pilot" / "bin"
+        bin_dir.mkdir(parents=True)
+        (root / "current").symlink_to(PILOT.parents[2], target_is_directory=True)
+        cwd = root / "unrelated"
+        cwd.mkdir()
+        env = os.environ.copy()
+        env.pop("PYTHONPATH", None)
+        for name in ("vnc-login-profile", "phaseb-session-probe"):
+            with self.subTest(script=name):
+                script = shutil.copy2(PILOT / "bin" / name, bin_dir)
+                result = subprocess.run([sys.executable, script, "--help"], cwd=cwd, env=env,
+                                        capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_isolated_writer_imports_registry_from_release_only(self):
         shadow = self.path.parent / "surebet"

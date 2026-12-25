@@ -112,10 +112,13 @@ FORBIDDEN_PRIVATE_NETWORKS = (
 
 def _ensure_repo_on_syspath() -> None:
     for parent in Path(__file__).resolve().parents:
-        if (parent / "surebet").is_dir() and (parent / "tools").is_dir():
-            if str(parent) not in sys.path:
-                sys.path.insert(0, str(parent))
-            break
+        for candidate in (parent, parent / "current"):
+            if ((candidate / "surebet" / "bookmaker_registry.py").is_file()
+                    and (candidate / "tools" / "prefill_proxy.py").is_file()):
+                if sys.path[:1] != [str(candidate)]:
+                    sys.path.insert(0, str(candidate))
+                return
+
 
 _ensure_repo_on_syspath()
 from surebet.bookmaker_registry import (  # noqa: E402
