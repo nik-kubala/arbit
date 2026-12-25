@@ -1,0 +1,42 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { readFileSync } from "node:fs";
+import { runInNewContext } from "node:vm";
+
+test("classic proxy form tests unchecked proxy and reports saved-route resume errors", async () => {
+  const controls = {}, posts = [];
+  const card = {
+    getAttribute: () => "monacobet",
+    querySelector: selector => controls[selector] ??= {
+      value: "", checked: false, addEventListener(_, fn) { this.click = () => fn({ currentTarget: this }); },
+    },
+  };
+  const app = { querySelectorAll: () => [card] };
+  let permitted = false;
+  const context = {
+    window: { addEventListener() {} },
+    confirm(message) { assert.match(message, /prístup.*povolen/i); return permitted; },
+    async fetch(url, opts) {
+      if (opts.method === "POST") {
+        posts.push([url, JSON.parse(opts.body)]);
+        return { ok: false, json: async () => ({ detail: "Overenie zlyhalo: 407" }) };
+      }
+      return { ok: true, json: async () => ({ bookmakers: [
+        { bookmaker: "monacobet", active_restriction: "ACCESS-STOP", resume_allowed: true,
+          revision: "saved", host: "hidden.invalid", username: "hidden-user" },
+      ] }) };
+    },
+  };
+  runInNewContext(readFileSync(new URL("./proxy.js", import.meta.url), "utf8"), context);
+  await context.window.renderProxyView(app);
+  assert.doesNotMatch(app.innerHTML, /hidden/);
+  assert.match(app.innerHTML, /HTTP.*nešifrovan/i);
+  await controls["[data-proxy-test]"].click();
+  assert.equal(posts[0][1].enabled, true);
+  await controls["[data-proxy-resume]"].click();
+  assert.equal(posts.length, 1);
+  permitted = true;
+  await controls["[data-proxy-resume]"].click();
+  assert.deepEqual(posts[1], ["/api/proxies/resume", { bookmaker: "monacobet", confirmed: true, revision: "saved" }]);
+  assert.match(controls["[data-proxy-status]"].textContent, /407/);
+});

@@ -495,8 +495,8 @@ def test_proxy_public_state():
 
         import ssl
         tls = proxy.ResolvedProxy(key, True, "https", host, 443)
-        with patch.object(proxy.socket, "create_connection") as connect, patch.object(
-                proxy.ssl, "create_default_context", wraps=ssl.create_default_context) as context:
+        with patch.object(proxy.proxy_probe, "_connect") as connect, patch.object(
+                ssl, "create_default_context", wraps=ssl.create_default_context) as context:
             with patch.object(ssl.SSLContext, "wrap_socket", side_effect=ssl.SSLError(marker)) as wrap:
                 result = proxy.test_proxy_connection(tls)
                 assert not result["ok"] and context.called and wrap.call_args.kwargs["server_hostname"] == host
@@ -513,11 +513,11 @@ def test_proxy_public_state():
                 assert send.call_args.kwargs["proxies"]["https"] == tls.proxy_url()
                 assert send.call_args.kwargs["verify"] is True
                 private((result, client.stats()))
-        with patch.object(proxy.socket, "create_connection", side_effect=OSError(marker)):
+        with patch.object(proxy.proxy_probe, "_connect", side_effect=OSError(marker)):
             private(proxy.test_proxy_connection(spec))
-        # Ten istý register môže obsahovať iné zdroje, ktorých verejný kontrakt sa nemení.
+        # Rovnaká ochrana adresy pre všetky zdroje.
         other = store.save("fortuna", dict(enabled=True, host="other.invalid", port=3128))
-        assert other["host"] == "other.invalid" and other["effective_route"] == "http://other.invalid:3128"
+        assert other["host"] is None and other["effective_route"] == "proxy"
 
         with patch.dict("os.environ", {proxy.ENV_PROXIES_FILE: str(file)}):
             running = PoliteHTTP("https://example.invalid", {}, key, rate_wait=lambda *_: None)

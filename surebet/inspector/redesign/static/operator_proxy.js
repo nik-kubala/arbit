@@ -1,7 +1,7 @@
 // Operátorská proxy konfigurácia (per-bookmaker) pre redesign shell.
 // Nekopíruje klasické `static/proxy.js` (to prepisuje #app celého dokumentu):
 // mountuje sa výhradne do koreňa, ktorý dodá rodič, a používa tie isté endpointy
-// GET /api/proxies, POST /api/proxies/save, POST /api/proxies/test.
+// GET /api/proxies, POST /api/proxies/{save,test,resume}.
 // Rodič smie modul namontovať LEN po overení operátorskej capability (meta
 // `surebet-operator=enabled` v app.js) a predá ju ako { operator: true };
 // bez nej sa nič nenačítava ani neposiela. Heslá sú write-only: pole hesla sa
@@ -51,7 +51,7 @@ export function formatTestResult(lt) {
 }
 
 export function proxyErrorText(data, status) {
-  return data?.error ? String(data.error) : `HTTP ${status}`;
+  return data?.detail || data?.error || `HTTP ${status}`;
 }
 
 export function mountOperatorProxy(root, { operator, inspectorOrigin, fetchGet, fetchPost } = {}) {
@@ -123,18 +123,19 @@ export function mountOperatorProxy(root, { operator, inspectorOrigin, fetchGet, 
     const status = h("span", { role: "status" }, testLine(b.last_test));
     const setStatus = (node) => status.replaceChildren(node);
 
-    const enabled = h("input", { type: "checkbox", ...(b.enabled ? { checked: true } : {}) });
+    const bk = b.bookmaker;
+    const monaco = bk === "monacobet";
+    const required = monaco || !!b.proxy_authorization_kind;
+    const enabled = h("input", { type: "checkbox", checked: required || b.enabled, disabled: required });
     const protocol = h("select", { class: "select" },
       PROXY_PROTOCOLS.map((p) => h("option", { value: p }, p)));
     protocol.value = PROXY_PROTOCOLS.includes(b.protocol) ? b.protocol : "http";
 
-    const host = h("input", { class: "input", type: "text", placeholder: "127.0.0.1", autocomplete: "off" });
-    host.value = b.host || "";
-    const port = h("input", { class: "input", type: "number", min: "1", max: "65535", placeholder: "8080" });
-    port.value = b.port != null ? String(b.port) : "";
-    // Používateľské meno GET nikdy neobsahuje (klasika ho zobrazuje prázdne);
-    // vyplnením sa pri uložení vytvorí/nahradí uložená dvojica.
-    const username = h("input", { class: "input", type: "text", autocomplete: "off" });
+    const host = h("input", { class: "input", type: "password", autocomplete: "off",
+      placeholder: b.has_address ? "ponechať" : "verejná adresa" });
+    const port = h("input", { class: "input", type: "number", min: "1", max: "65535",
+      placeholder: b.has_address ? "ponechať" : "8080" });
+    const username = h("input", { class: "input", type: "password", autocomplete: "off" });
     // Heslo je vždy prázdne a type=password: prázdne pole = ponechať uložené heslo.
     const password = h("input", { class: "input", type: "password", autocomplete: "new-password",
       ...(b.has_credentials ? { placeholder: "••••••••" } : {}) });
@@ -149,7 +150,6 @@ export function mountOperatorProxy(root, { operator, inspectorOrigin, fetchGet, 
       field("Heslo (voliteľné, prázdne = ponechať)", password));
 
     const box = h("fieldset", { style: { border: "none", margin: "0", padding: "0", minWidth: "0" } }, grid);
-    const bk = b.bookmaker;
     const readForm = () => buildProxyPayload(bk, {
       enabled: enabled.checked, protocol: protocol.value, host: host.value,
       port: port.value, username: username.value, password: password.value,
@@ -158,33 +158,47 @@ export function mountOperatorProxy(root, { operator, inspectorOrigin, fetchGet, 
 
     const saveBtn = btn("Uložiť", { cls: "primary", icon: "check", onClick: () => act("save") });
     const testBtn = btn("Otestovať spojenie", { icon: "activity", onClick: () => act("test") });
+    const canResume = b.resume_allowed === true && !!b.revision;
+    const resumeBtn = monaco && b.active_restriction
+      ? btn("Overiť uloženú proxy a obnoviť zber", { disabled: !canResume, onClick: () => act("resume") }) : null;
     const clearBox = b.has_credentials
       ? h("input", { type: "checkbox" }) : null;
-    let cardSeq = 0;
+    let cardSeq = 0, requested = false;
 
     async function act(kind) {
+      if (kind === "resume" && (!canResume || requested ||
+          !confirm("Potvrdzujete, že ďalší prístup k MonacoBetSK je povolený? Overíme uloženú proxy a požiadame o obnovu zberu. Neuložené zmeny sa nepoužijú."))) return;
       const request = ++cardSeq;
       box.disabled = true; saveBtn.disabled = true; testBtn.disabled = true;
+      if (resumeBtn) resumeBtn.disabled = true;
       if (clearBox) clearBox.disabled = true;
       setStatus(h("span", { class: "muted" }, kind === "save" ? "Ukladám…" : "Testujem spojenie na proxy…"));
       try {
-        const payload = readForm();
-        // Test je explicitný a neukladá: server payload použije len ako preview.
-        const res = kind === "save"
-          ? await doPost(`${origin}/api/proxies/save`, payload)
-          : await doPost(`${origin}/api/proxies/test`, payload);
+        const payload = kind === "resume" ? { bookmaker: bk, confirmed: true, revision: b.revision } : readForm();
+        if (kind === "test") payload.enabled = true;
+        const res = await doPost(`${origin}/api/proxies/${kind}`, payload);
         if (unmounted || request !== cardSeq) return;
+        if (kind !== "test" && res?.ok !== true) throw new Error(res?.detail || res?.error || "Úkon nebol potvrdený.");
         if (kind === "save") { load(); return; } // reload zmaže pole hesla z DOM
+        if (kind === "resume") {
+          requested = true;
+          setStatus(h("span", { class: "pill ok" }, "Žiadosť prijatá. O pár sekúnd znova otvorte Proxy a skontrolujte stav."));
+          return;
+        }
         setStatus(testLine(res?.test || res || null));
       } catch (e) {
         if (unmounted || request !== cardSeq || abort.signal.aborted) return;
         setStatus(h("span", { class: "pill bad" }, `Chyba: ${e?.message || e}`));
       } finally {
-        if (!unmounted && request === cardSeq) { box.disabled = false; saveBtn.disabled = false; testBtn.disabled = false; if (clearBox) clearBox.disabled = false; }
+        if (!unmounted && request === cardSeq) {
+          box.disabled = false; saveBtn.disabled = false; testBtn.disabled = false;
+          if (clearBox) clearBox.disabled = false;
+          if (resumeBtn) resumeBtn.disabled = !canResume || requested;
+        }
       }
     }
 
-    const route = b.effective_route || "direct";
+    const route = b.effective_route || "neznáma";
     const routePill = h("span", { class: `pill ${route === "direct" ? "" : route.startsWith("blocked:") ? "bad" : "ok"}` },
       h("span", null, "Efektívna trasa: "), h("code", null, route));
     const authNote = b.proxy_authorization_note || b.authorization_note || "";
@@ -193,14 +207,16 @@ export function mountOperatorProxy(root, { operator, inspectorOrigin, fetchGet, 
 
     return h("div", { class: "card card-pad" },
       h("div", { style: { display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap", marginBottom: "8px" } },
-        h("h3", { style: { textTransform: "capitalize", margin: "0" } }, bk),
+        h("h3", { style: { margin: "0" } }, b.bookmaker_name || bk, required ? " · iba proxy" : ""),
         routePill,
+        b.has_address ? h("span", { class: "pill" }, "Adresa uložená (skrytá)") : null,
         b.has_credentials ? h("span", { class: "pill ok" }, "Prihlasovacie údaje uložené (skryté)") : null,
         restr),
       authNote ? h("p", { class: "muted" }, authNote) : null,
+      monaco ? h("p", { class: "muted" }, "Uloženie samo neobnoví zber. Nová trasa sa použije po obnove alebo reštarte.") : null,
       box,
       h("div", { style: { marginTop: "10px", display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" } },
-        saveBtn, testBtn,
+        saveBtn, testBtn, resumeBtn,
         clearBox ? h("label", { class: "muted" }, clearBox, " Vymazať uložené prihlasovacie údaje") : null,
         h("span", { style: { flex: "1" } }),
         status));
@@ -210,7 +226,11 @@ export function mountOperatorProxy(root, { operator, inspectorOrigin, fetchGet, 
     return h("div", { class: "card card-pad" },
       h("h3", "Nezávislá proxy konfigurácia stávkoviek"),
       h("p", { class: "muted" },
-        "Každá stávkovka má nezávislú konfiguráciu (fail-closed: pri zlyhaní proxy sa NIKDY neprepne na priame spojenie). Test overuje iba dosiahnuteľnosť proxy servera, neposiela požiadavky na stávkovky a nič neukladá. Heslá sa ukladajú oddelene (0600) a nevracajú sa v GET odpovediach."),
+        "Test vždy použije proxy, aj keď je vypnutá. Overí tunel na neutrálny cieľ bez kontaktovania stávkovky. Nič neuloží ani nezapne. Pri chybe sa trasa automaticky neprepne na DIRECT."),
+      h("p", { class: "muted" },
+        "Prázdne polia ponechajú uložené hodnoty. Pri zmene hostiteľa, portu alebo protokolu zadajte uložené meno a heslo znova alebo ich vymažte."),
+      h("p", { class: "muted" },
+        "Pozor: HTTP aj SOCKS5 prenášajú prihlasovacie údaje k proxy nešifrovane. HTTPS overuje certifikát proxy. SOCKS5 aj SOCKS5h používajú vzdialené DNS."),
       h("p", { class: "muted" },
         "Súbor: ", h("code", null, data.config_path || ""), " · SOCKS5 podpora: ",
         h("span", { class: `pill ${data.socks5_supported ? "ok" : "warn"}` },
