@@ -14,6 +14,7 @@ Pure Python stdlib only. Zero secret leakage.
 """
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from decimal import Decimal, InvalidOperation
 from hashlib import blake2s
@@ -1552,7 +1553,7 @@ class PilotArbDispatcher:
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._pending: list[dict[str, Any]] = []
-        self._ended: list[dict[str, Any]] = []
+        self._ended: deque[dict[str, Any]] = deque(maxlen=1024)
         self._snapshot_seq = 0
         self._current = {}
         self._skip_lock = threading.Lock()
@@ -1582,7 +1583,7 @@ class PilotArbDispatcher:
         with self._cond:
             self._stop = True
             stopped, self._pending = self._pending, []
-            ended, self._ended = self._ended, []
+            ended, self._ended = self._ended, deque(maxlen=self._ended.maxlen)
             self._current.clear()
             self._has_work = False
             self._is_current = None
@@ -1615,13 +1616,13 @@ class PilotArbDispatcher:
         """May run under ArbSearch._lock. No SQLite here or dependence on a later scan."""
         snapshot = {k: row.get(k) for k in ("key", "active_since", "invalid_at", "end_cause", "market")}
         snapshot["event"] = dict(row.get("event") or {})
-        snapshot["legs"] = [dict(bookmaker=l.get("bookmaker"), price=l.get("price")) for l in row["legs"]]
+        snapshot["legs"] = [dict(bookmaker=l.get("bookmaker"), price=l.get("price")) for l in (row.get("legs") or ()) if isinstance(l, Mapping)]
         with self._cond:
             if not self._stop:
                 self._ended.append(snapshot)
                 self._cond.notify()
 
-    def _record_ended(self, ended: list[dict[str, Any]]) -> None:
+    def _record_ended(self, ended: deque[dict[str, Any]]) -> None:
         for row in ended:
             try:
                 self._decision(row, "AUTO", "ENDED", row.get("end_cause") or "closed", row["invalid_at"])
@@ -1630,9 +1631,15 @@ class PilotArbDispatcher:
 
     def record_revalidation(self, rv: Mapping[str, Any]) -> None:
         legs = rv.get("legs") or ()
-        if rv.get("status") != "refreshing" and legs and not pilot_pair(
-                [leg.get("bookmaker") for leg in legs], dry_run=True):
-            return
+        if rv.get("status") != "refreshing" and legs:
+            if len(legs) != 2 or not all(isinstance(leg, Mapping) for leg in legs):
+                return
+            try:
+                books = [canonical_bookmaker(leg.get("bookmaker")) for leg in legs]
+            except (TypeError, ValueError):
+                return
+            if not pilot_pair(books, dry_run=True):
+                return
         record = getattr(getattr(self._engine, "store", None), "record_revalidation", None)
         if record is not None:
             record(rv)
@@ -2031,13 +2038,12 @@ class PilotArbDispatcher:
                 while not self._has_work and not self._ended and not self._stop:
                     self._cond.wait(timeout=2.0)
                     now_m = time.monotonic()
-                    if not self._has_work and not self._ended and not self._stop and (now_m - last_warm_sync_mono) >= 15.0:
-                        last_warm_sync_mono = now_m
+                    if now_m - last_warm_sync_mono >= 15.0:
                         break
                 if self._stop:
                     return
                 batch = self._pending
-                ended, self._ended = self._ended, []
+                ended, self._ended = self._ended, deque(maxlen=self._ended.maxlen)
                 seq, current = self._snapshot_seq, self._is_current
                 self._pending = []
                 self._is_current = None
@@ -2046,7 +2052,8 @@ class PilotArbDispatcher:
             try:
                 if batch:
                     self.process_batch(batch, snapshot_seq=seq, is_current=current)
-                elif not ended:
+                elif (now_m := time.monotonic()) - last_warm_sync_mono >= 15.0:
+                    last_warm_sync_mono = now_m
                     sync_fn = getattr(self._engine, "sync_warm_pool", None)
                     if callable(sync_fn):
                         sync_fn(blocking=False)

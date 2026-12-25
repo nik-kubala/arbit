@@ -2615,9 +2615,12 @@ def register_pilot_routes(
                 return _json_reply(200, status)
 
             if path == f'{PREFIX}/history':
-                params = _parse_strict_query(raw_query, frozenset(('bookmaker','match','reason','status','offset')))
+                params = _parse_strict_query(raw_query, frozenset(('bookmaker','match','reason','status','offset','include_revalidations')))
                 if not re.fullmatch(r'[0-9]{1,9}', params.get('offset','0')) or any(len(v)>128 for v in params.values()):
                     raise PilotApiError(400, 'invalid_query')
+                if params.get("include_revalidations", "0") not in ("0", "1"):
+                    raise PilotApiError(400, 'invalid_query')
+                params["include_revalidations"] = params.get("include_revalidations") == "1"
                 return _json_reply(200, pilot_service.store.history(**params))
 
             # GET /api/pilot/attempts: classified history with summary metrics

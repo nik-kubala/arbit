@@ -387,7 +387,13 @@ class PilotRoutesTest(unittest.TestCase):
                                              dict(legs[1], status="error", error="Exception: PRIVATE_DETAIL")]))
         store.record_revalidation(dict(job, status="refreshing"))
         with _running_server(routes) as port:
-            status, _, raw = _call(port, "GET", "/api/pilot/history?status=DETECTED", headers=GET_CREDS)
+            url = "/api/pilot/history?status=DETECTED"
+            for suffix in ("", "&include_revalidations=0"):
+                status, _, raw = _call(port, "GET", url + suffix, headers=GET_CREDS)
+                self.assertEqual(status, 200)
+                self.assertNotIn(b"revalidations", raw)
+            self.assertEqual(_call(port, "GET", url + "&include_revalidations=2", headers=GET_CREDS)[0], 400)
+            status, _, raw = _call(port, "GET", url + "&include_revalidations=1", headers=GET_CREDS)
         self.assertEqual(status, 200)
         self.assertNotIn(b"PRIVATE_DETAIL", raw)
         new, old = json.loads(raw)["rows"]

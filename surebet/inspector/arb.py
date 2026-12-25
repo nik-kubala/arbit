@@ -2628,7 +2628,12 @@ class ArbSearch:
             for key, opp in changes:
                 if (key == "A" and opp["state"] == "invalid" and opp.get("invalid_at") is not None
                         and not opp.get("preliminary") and not opp.get("live")):
-                    dispatcher.enqueue_ended(opp)
+                    try:
+                        enqueue = getattr(dispatcher, "enqueue_ended", None)
+                        if enqueue is not None:
+                            enqueue(opp)
+                    except Exception as exc:
+                        log.warning("Pilot episode enqueue failed: %s", type(exc).__name__)
         with self._stats_lock:
             for key, opp in changes:
                 if opp["state"] != "active" and not opp.get("preliminary"):

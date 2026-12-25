@@ -316,6 +316,8 @@ pokus. Po skončení epizódy je v histórii `AUTO · ENDED` s príčinou z Insp
 (napr. `price_changed`). Výsledok pokusu a jeho čas ukončenia určuje `result` a
 `finished_at`; ďalšia obnova kurzov ho nemení.
 
+Diagnostiku sprístupní iba parameter `include_revalidations=1`. Každých 256 zápisov
+sa odstránia úlohy staršie ako 30 dní a ponechá sa najviac 100 000 najnovších úloh.
 Pole `revalidations` pri detekcii obsahuje posledných 20 úloh tej istej epizódy
 od najnovšej (`revalidations_more` označuje staršie). Všetky uložené úlohy sú
 v `pilot_state.sqlite3` v tabuľke `pilot_revalidations` podľa `episode_id`,

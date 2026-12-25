@@ -197,6 +197,7 @@ _PILOT_DDL: tuple[str, ...] = (
         episode_id TEXT NOT NULL, requested_at REAL NOT NULL, generation INTEGER NOT NULL,
         status TEXT NOT NULL, reason TEXT, timings TEXT NOT NULL, legs TEXT NOT NULL,
         PRIMARY KEY(episode_id,requested_at,generation)) STRICT""",
+    "CREATE INDEX IF NOT EXISTS pilot_revalidations_requested ON pilot_revalidations(requested_at)",
     "CREATE TABLE IF NOT EXISTS pilot_sync_epoch(id INTEGER PRIMARY KEY CHECK(id=1), cutoff REAL NOT NULL) STRICT",
     "CREATE TABLE IF NOT EXISTS pilot_routes(attempt_id TEXT PRIMARY KEY,proxy_revision TEXT NOT NULL) STRICT",
     'CREATE INDEX IF NOT EXISTS pilot_decisions_time ON pilot_decisions(last_at DESC)',
@@ -353,6 +354,11 @@ def _is_printable_text(value: str, max_len: int = 256) -> bool:
     return all(ord(ch) >= 32 and ord(ch) != 127 for ch in value)
 
 
+_REVALIDATION_LIMIT = 100_000
+_REVALIDATION_PRUNE_INTERVAL = 256
+_REVALIDATION_TTL = 30 * 86400
+
+
 class PilotStore:
     """SQLite WAL durable state store for R21 micro-pilot configuration, sessions, halts, and daily cap."""
 
@@ -377,6 +383,7 @@ class PilotStore:
         self._env = env
         self._clock = clock or time.time
         self._lock = threading.RLock()
+        self._revalidation_writes = 0
 
         if not self._is_memory:
             _ensure_private_path(Path(self.db_path))
@@ -2012,7 +2019,7 @@ class PilotStore:
                           "quote_age_sec", "price")
                 legs = []
                 if rv["status"] != "refreshing":
-                    for leg in rv.get("legs", ()):
+                    for leg in rv.get("legs") or ():
                         item = {k: leg[k] for k in fields if k in leg}
                         # Gateway errors can contain exception text. Only expose known codes.
                         error = leg.get("error")
@@ -2021,15 +2028,31 @@ class PilotStore:
                                      "endpoint_404", "malformed_refresh_result", "selection_ids_require_one_market"):
                             item["error"] = error
                         legs.append(item)
-                self._conn.execute("""INSERT INTO pilot_revalidations
-                    (episode_id,requested_at,generation,status,reason,timings,legs)
-                    VALUES(?,?,?,?,?,?,?) ON CONFLICT(episode_id,requested_at,generation)
-                    DO UPDATE SET status=excluded.status,reason=excluded.reason,
-                                  timings=excluded.timings,legs=excluded.legs
-                    WHERE pilot_revalidations.status='refreshing' AND excluded.status!='refreshing'""",
-                    (live.episode_id(key, since), requested, rv["generation"], rv["status"],
-                     sanitize_pilot_text(rv.get("reason")), json.dumps(sanitize_pilot_payload(rv.get("timings") or {})),
-                     json.dumps(sanitize_pilot_payload(legs))))
+                identity = (live.episode_id(key, since), requested, rv["generation"])
+                result = (rv["status"], sanitize_pilot_text(rv.get("reason")),
+                          json.dumps(sanitize_pilot_payload(rv.get("timings") or {})),
+                          json.dumps(sanitize_pilot_payload(legs)))
+                if not legs and rv["status"] != "refreshing":
+                    # No pair evidence on worker failure. Only finish an admitted job.
+                    cur = self._conn.execute("""UPDATE pilot_revalidations SET status=?,reason=?,timings=?,legs=?
+                        WHERE episode_id=? AND requested_at=? AND generation=? AND status='refreshing'""",
+                        result + identity)
+                else:
+                    cur = self._conn.execute("""INSERT INTO pilot_revalidations
+                        (episode_id,requested_at,generation,status,reason,timings,legs)
+                        VALUES(?,?,?,?,?,?,?) ON CONFLICT(episode_id,requested_at,generation)
+                        DO UPDATE SET status=excluded.status,reason=excluded.reason,
+                                      timings=excluded.timings,legs=excluded.legs
+                        WHERE pilot_revalidations.status='refreshing' AND excluded.status!='refreshing'""",
+                        identity + result)
+                self._revalidation_writes += cur.rowcount
+                if self._revalidation_writes >= _REVALIDATION_PRUNE_INTERVAL:
+                    self._conn.execute("DELETE FROM pilot_revalidations WHERE requested_at < ?",
+                                       (self._clock() - _REVALIDATION_TTL,))
+                    self._conn.execute("""DELETE FROM pilot_revalidations WHERE rowid IN (
+                        SELECT rowid FROM pilot_revalidations ORDER BY requested_at DESC,rowid DESC
+                        LIMIT -1 OFFSET ?)""", (_REVALIDATION_LIMIT,))
+                    self._revalidation_writes = 0
             except (sqlite3.Error, TypeError, ValueError, KeyError):
                 self._history_error()
 
@@ -2047,7 +2070,7 @@ class PilotStore:
         with self._lock, self._conn:
             self._conn.execute('INSERT INTO pilot_routes VALUES(?,?)', (attempt_id, revision))
 
-    def history(self, *, bookmaker='', match='', status='', reason='', offset=0):
+    def history(self, *, bookmaker='', match='', status='', reason='', offset=0, include_revalidations=False):
         with self._lock:
             filters, params = [], []
             for col, value in [('d.books',bookmaker),('d.match_name',match),
@@ -2073,7 +2096,7 @@ class PilotStore:
             errors = self._conn.execute('SELECT coalesce(sum(errors),0) FROM pilot_history_errors').fetchone()[0]
             page = [dict(dict(row), legs=json.loads(row['legs'])) for row in rows[:50]]
             for row in page:
-                if row["status"] == "DETECTED":
+                if include_revalidations and row["status"] == "DETECTED":
                     jobs = self._conn.execute("""SELECT requested_at,generation,status,reason,timings,legs
                         FROM pilot_revalidations WHERE episode_id=?
                         ORDER BY requested_at DESC,generation DESC LIMIT 21""", (row["episode_id"],)).fetchall()

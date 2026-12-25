@@ -361,6 +361,17 @@ def test_bettracker_and_dispatch_recheck_real_proof():
         rev.close(wait=True)
 
 
+def test_failed_ended_dispatch_does_not_interrupt_close_or_archive():
+    from unittest.mock import Mock
+    row = dict(state="invalid", invalid_at=10, legs=None)
+    for dispatcher in (object(), SimpleNamespace(enqueue_ended=Mock(side_effect=RuntimeError))):
+        search = SimpleNamespace(pilot_dispatcher=dispatcher, _stats_lock=threading.Lock(),
+                                 compare=Mock(run=None), history=object(), lanes={}, _archive_write=Mock())
+        ArbSearch._finish(search, [("A", row)], None)
+        search.compare.closed.assert_called_once_with("A", row)
+        assert search._archive_write.call_args.args[0][0][2] == row
+
+
 def test_failed_repeat_never_reports_prior_generation_as_refreshed():
     from .tests_latency import _pilot_hub, _pilot_opp
     from .revalidator import ArbRevalidator
@@ -471,7 +482,7 @@ def test_tipos_synottip_callback_after_pending_or_price_change(tmp_path):
                     disp.stop()
                     assert [r["reason"] for r in store.history(status="ENDED")["rows"]] == ["price_changed"]
                 assert not store.history(reason="revalidation_pending")["rows"]
-                detected, = store.history(status="DETECTED")["rows"]
+                detected, = store.history(status="DETECTED", include_revalidations=True)["rows"]
                 job, = detected["revalidations"]
                 assert job["status"] == ("confirmed" if case == "valid" else "invalidated")
                 if case != "valid":

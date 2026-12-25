@@ -1,4 +1,5 @@
 """Offline R38: full-snapshot ordering, exact observations, no booking or broker."""
+from contextlib import closing
 import sqlite3
 import tempfile
 import threading
@@ -116,7 +117,7 @@ class DispatchTests(unittest.TestCase):
                                          for r in store.get_recent_skips()), 1)
                     for n in range(55):
                         store.record_skip(opportunity_key=str(n), match_name="", skipped_at=NOW+1)
-        with sqlite3.connect(path) as con:
+        with closing(sqlite3.connect(path)) as con:
             counts = dict(con.execute("SELECT reason_code,count(*) FROM pilot_skip_receipts GROUP BY reason_code"))
             self.assertEqual(counts["selection_proof_missing"], 1)
             self.assertEqual(counts["snapshot_superseded"], 2)
@@ -156,6 +157,71 @@ class DispatchTests(unittest.TestCase):
         self.disp.process_batch([candidate("refreshing")], now_ts=NOW)
         self.assertEqual(self.engine.executed, [("refreshing", NOW)])
 
+    def _history_store(self):
+        path = self.enterContext(tempfile.TemporaryDirectory()) + "/pilot.sqlite3"
+        self.engine.store = self.enterContext(PilotStore(
+            path, clock=lambda: NOW, env={"PHASE_B_LIVE_EXECUTION": "0"}))
+        return self.engine.store
+
+    def test_revalidation_retention_preserves_active_episode_and_attempt(self):
+        from .tests_pilot_safety import _reserve
+        store = self._history_store()
+        _reserve(store, "active", "DRY_RUN")
+        before = store.get_attempt("active")
+        store.decision("a", NOW, "AUTO", "DETECTED", "", NOW, "", "h2h", [])
+        job = dict(opp_key="a", episode_since=NOW, status="refreshing")
+        with patch("surebet.execution.pilot_store._REVALIDATION_PRUNE_INTERVAL", 2), \
+                patch("surebet.execution.pilot_store._REVALIDATION_LIMIT", 2):
+            for gen, age in enumerate((31 * 86400, 0, 20, 10)):
+                store.record_revalidation(dict(job, requested_at=NOW - age, generation=gen))
+                if gen == 1:
+                    self.assertEqual(store._conn.execute("SELECT count(*) FROM pilot_revalidations").fetchone()[0], 1)
+        detected, = store.history(status="DETECTED", include_revalidations=True)["rows"]
+        self.assertEqual([j["generation"] for j in detected["revalidations"]], [1, 3])
+        self.assertEqual(store.get_attempt("active"), before)
+        self.assertIsNotNone(before)
+        self.assertEqual(store._conn.execute("PRAGMA index_info(pilot_revalidations_requested)").fetchone()[2],
+                         "requested_at")
+
+    def test_revalidation_aliases_and_legless_failures_require_exact_admission(self):
+        store = self._history_store()
+        job = dict(opp_key="a", episode_since=NOW, requested_at=NOW)
+        record = self.disp.record_revalidation
+        record(dict(job, generation=1, status="refreshing"))
+        record(dict(job, generation=1, status="confirmed", legs=[{"bookmaker": "Fortuna"}, {"bookmaker": "Nike"}]))
+        for gen, legs in enumerate((None, []), 2):
+            record(dict(job, generation=gen, status="refreshing"))
+            record(dict(job, generation=gen, status="failed", legs=legs))
+            record(dict(job, generation=gen+10, status="failed", legs=legs))
+        record(dict(job, generation=1, status="failed", legs=None))
+        record(dict(job, generation=4, status="failed", legs=[{"bookmaker": "Bet365"}, {"bookmaker": "DOXXbet"}]))
+        record(dict(job, generation=5, status="failed", legs=[None, {}]))
+        self.assertEqual([tuple(r) for r in store._conn.execute(
+            "SELECT generation,status FROM pilot_revalidations ORDER BY generation")],
+            [(1, "confirmed"), (2, "failed"), (3, "failed")])
+        self.assertEqual(store.history()["errors"], 0)
+
+    def test_ended_queue_bounded_and_warm_sync_runs_during_continuous_endings(self):
+        limit = self.disp._ended.maxlen
+        for n in range(limit + 1):
+            self.disp.enqueue_ended(dict(key=str(n), legs=None))
+        self.assertEqual(len(self.disp._ended), limit)
+        self.assertEqual(self.disp._ended[0]["key"], "1")
+        self.engine.sync_warm_pool = Mock()
+        ticks = iter((15., 20., 30.))
+        def replenish(ended):
+            self.assertTrue(ended)
+            self.assertEqual(self.disp._ended.maxlen, limit)
+            if ended[-1]["key"] == "last":
+                self.disp._stop = True
+            else:
+                self.disp.enqueue_ended(dict(key="last" if ended[-1]["key"] == "next" else "next"))
+        with patch.object(self.disp, "_record_ended", replenish), \
+                patch("surebet.execution.pilot_exec_bridge.time.monotonic", side_effect=ticks):
+            self.disp._worker_loop()
+        self.assertEqual(self.engine.sync_warm_pool.call_count, 2)
+        self.engine.sync_warm_pool.assert_called_with(blocking=False)
+
     def test_completed_dry_run_refresh_withdraws_work_without_an_auto_skip(self):
         root = self.enterContext(tempfile.TemporaryDirectory())
         store = self.enterContext(PilotStore(root + "/pilot.sqlite3", env={"PHASE_B_LIVE_EXECUTION": "0"}))
@@ -177,7 +243,7 @@ class DispatchTests(unittest.TestCase):
         self.assertNotIn("revalidation_pending", self.reasons().values())
         self.assertEqual(store.history(reason="dry_run_opp_cooldown")["rows"][0]["repeats"], 17)
         self.assertEqual(store.history(reason="snapshot_superseded")["rows"][0]["repeats"], 1)
-        detected, = store.history(status="DETECTED")["rows"]
+        detected, = store.history(status="DETECTED", include_revalidations=True)["rows"]
         refresh_info, = detected["revalidations"]
         self.assertEqual((refresh_info["generation"], refresh_info["status"]), (2, "refreshing"))
         self.disp.notify_opportunities([dict(row, revalidation={"status": "invalidated"})], snapshot_seq=1)
