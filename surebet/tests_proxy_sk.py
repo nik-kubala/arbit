@@ -104,6 +104,19 @@ class CollectorProxyTests(unittest.TestCase):
             self.assertEqual(self.post("save", enabled=True, **edit)[0], 200)
             self.assertEqual(self.store.resolve("nike").password, edit.get("password"))
 
+    def test_incomplete_secret_cannot_turn_into_anonymous_access(self):
+        self.store.save("monacobet", self.route)
+        stop = self.store.monaco_stop = self.path.with_name("STOP")
+        stop.write_text("403")
+        ref = self.store.resolve("monacobet").credentials_ref
+        for broken in ({}, {"password": "incomplete"}, {"username": None}, {"username": 1, "password": 2}):
+            self.store.secrets_path.write_text(json.dumps({ref: broken}))
+            self.assertEqual(self.store.resolve("monacobet").error, "missing_proxy_secret")
+            self.assertFalse(self.store.view_one("monacobet")["resume_allowed"])
+            self.assertFalse(self.post("test", "monacobet")[1]["ok"])
+            self.assertFalse(self.calls)
+        self.assertEqual(self.post("save", "monacobet", **self.route)[0], 200)
+
     def test_ipv6_is_unbracketed_for_probe_and_bracketed_once_for_requests(self):
         for host in ("2001:db8::1", "[2001:db8::1]"):
             route = dict(self.route, host=host)

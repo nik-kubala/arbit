@@ -225,21 +225,16 @@ def _resolve_secret(credentials_ref: str | None, secrets: dict[str, dict[str, st
     if not credentials_ref:
         return None, None, None
     ref = str(credentials_ref).strip()
-    if ref.startswith("env:"):
-        env_key = ref[4:].strip()
-        raw = os.environ.get(env_key, "")
-        if not raw:
-            return None, None, "missing_proxy_secret"
-        user, sep, pwd = raw.partition(":")
-        return (user, pwd, None) if sep else (user, "", None)
-    rec = secrets.get(ref)
-    if isinstance(rec, dict) and rec.get("username") is not None:
-        return str(rec.get("username") or ""), str(rec.get("password") or ""), None
-    env_fallback = os.environ.get(f"SUREBET_PROXY_CRED_{re.sub(r'[^A-Za-z0-9_]', '_', ref).upper()}")
-    if env_fallback:
-        user, sep, pwd = env_fallback.partition(":")
-        return (user, pwd, None) if sep else (user, "", None)
-    return None, None, "missing_proxy_secret"
+    if not ref.startswith("env:") and ref in secrets:
+        rec = secrets[ref]
+        user, pwd = rec.get("username"), rec.get("password")
+    else:
+        key = (ref[4:].strip() if ref.startswith("env:") else
+               f"SUREBET_PROXY_CRED_{re.sub(r'[^A-Za-z0-9_]', '_', ref).upper()}")
+        user, _, pwd = os.environ.get(key, "").partition(":")
+    if not isinstance(user, str) or not user.strip() or ":" in user or not isinstance(pwd, str):
+        return None, None, "missing_proxy_secret"
+    return user, pwd, None
 
 
 def test_proxy_connection(spec: ResolvedProxy, *, timeout: float = proxy_probe.TIMEOUT,
@@ -457,11 +452,7 @@ class ProxyConfigStore:
             raise ProxyConfigError("proxy_secrets_unreadable") from e
         if not isinstance(raw, dict) or any(not isinstance(v, dict) for v in raw.values()):
             raise ProxyConfigError("proxy_secrets_invalid")
-        out: dict[str, dict[str, str]] = {}
-        for k, v in raw.items():
-            if isinstance(v, dict):
-                out[str(k)] = {"username": str(v.get("username") or ""), "password": str(v.get("password") or "")}
-        return out
+        return raw
 
     def _budgets(self) -> dict[str, bookmaker_config.SourceAuthorization]:
         try:
