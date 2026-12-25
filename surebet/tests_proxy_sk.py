@@ -189,6 +189,26 @@ class CollectorProxyTests(unittest.TestCase):
         self.assertTrue(self.post("test")[1]["ok"])
         self.assertFalse(self.store.resolve("nike").enabled)
 
+    def test_unchanged_form_persists_success_and_failure_only_for_enabled_route(self):
+        row = self.store.save("nike", self.route)
+        form = dict(enabled=True, config_revision=row["config_revision"], protocol="https",
+                    host="", port=None, username=None)
+        self.assertTrue(self.post("test", **form)[1]["ok"])
+        reload = proxy.ProxyConfigStore(self.path)
+        self.assertTrue(reload.view_one("nike")["last_test"]["ok"])
+        self.result = dict(ok=False, status="unreachable", error="proxy_timeout", tested_at=456)
+        for edit in (dict(enabled=False), dict(protocol="http", clear_credentials=True),
+                     dict(clear_credentials=True), dict(password="temporary")):
+            self.assertFalse(self.post("test", **dict(form, **edit))[1]["ok"])
+            self.assertTrue(self.calls[-1].enabled)
+            self.assertTrue(reload.view_one("nike")["last_test"]["ok"])
+        self.post("test", **dict(form, **self.route))
+        self.assertEqual(reload.view_one("nike")["last_test"]["error"], "proxy_timeout")
+        self.assertEqual(reload.resolve("nike").password, self.route["password"])
+        self.store.save("nike", {"enabled": False})
+        self.post("test", **self.route)
+        self.assertIsNone(reload.view_one("nike")["last_test"])
+
     def test_credentials_only_preview_does_not_update_history(self):
         self.store.save("nike", self.route)
         self.assertTrue(self.post("test", password="temporary")[1]["ok"])

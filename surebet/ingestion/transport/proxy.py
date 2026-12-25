@@ -122,6 +122,11 @@ class ResolvedProxy:
     source: str = "direct"                  # "proxies.json" | "bookmakers.json" | "direct"
     error: str | None = None
 
+    def same_connection(self, other: ResolvedProxy) -> bool:
+        # A masked form and explicit credentials may resolve to the same connection.
+        return (self.bookmaker, self.enabled, self.protocol, self.host, self.port, self.username, self.password) == (
+            other.bookmaker, other.enabled, other.protocol, other.host, other.port, other.username, other.password)
+
     @property
     def private_route(self) -> bool:
         return self.bookmaker.strip().lower() in ("monacobet", "monacobetsk")
@@ -563,16 +568,19 @@ class ProxyConfigStore:
         with self._lock:
             prev = self._load_public()["bookmakers"].get(key) or {}
             self._check_revision(key, payload or {}, prev)
+            saved = self.resolve(key)
             if payload or (not prev.get("enabled") and prev.get("host")):
                 spec = self._candidate(key, payload or {}, prev, self._load_secrets(), testing=True)
             else:
-                spec = self.resolve(key)
+                spec = saved
+            persist = (saved.enabled and (payload or {}).get("enabled", True) is True
+                       and spec.same_connection(saved) and spec.error in (None, saved.error))
         res = test_proxy_connection(spec, timeout=timeout, probe_fn=self._probe_fn)
-        if not payload and prev.get("enabled"):
+        if persist:
             with self._lock:
                 doc = self._load_public()
                 entry = doc["bookmakers"].get(key)
-                if entry == prev and self.resolve(key) == spec:
+                if entry == prev and self.resolve(key) == saved:
                     entry["last_test"] = res
                     _atomic_write_json(self.path, doc, mode=0o600)
         return {"bookmaker": key, "test": res, "config": self.view_one(key)}

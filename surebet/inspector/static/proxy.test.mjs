@@ -33,7 +33,7 @@ test("classic proxy form tests unchecked proxy and reports saved-route resume er
   assert.match(app.innerHTML, /<select data-f="protocol">\s*<option value="https"/);
   assert.match(app.innerHTML, /HTTP.*nešifrovan/i);
   await controls["[data-proxy-test]"].click();
-  assert.equal(posts[0][1].enabled, true);
+  assert.equal(posts[0][1].enabled, false); // Preserve edits. The test endpoint always probes via proxy.
   assert.equal(posts[0][1].config_revision, "form");
   await controls["[data-proxy-save]"].click();
   assert.equal(posts[1][1].config_revision, "form");

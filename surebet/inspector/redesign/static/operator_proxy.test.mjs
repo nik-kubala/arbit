@@ -68,7 +68,7 @@ test("operator tests unchecked proxy; resume confirms permission and sends only 
   assert.ok(!root.all("input").some(i => i.value === "hidden.invalid"));
   const buttons = root.all("button");
   await buttons.find(b => /testovať/i.test(b.text)).click();
-  assert.equal(posts[0][1].enabled, true);
+  assert.equal(posts[0][1].enabled, false); // Preserve edits. The test endpoint always probes via proxy.
   assert.equal(posts[0][1].config_revision, "form");
   await buttons.find(b => /uložiť/i.test(b.text)).click();
   assert.equal(posts[1][1].config_revision, "form");

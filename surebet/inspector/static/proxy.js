@@ -210,7 +210,7 @@
 
     app.innerHTML = `<div class="arb"><div class="arb-in"><div class="card">
       <h3>Proxy konfigurácia stávkoviek</h3>
-      <p class="note">Test vždy použije proxy, aj keď je vypnutá. Overí tunel na neutrálny cieľ bez kontaktovania stávkovky. Nič neuloží ani nezapne. Pri chybe sa trasa automaticky neprepne na DIRECT.</p>
+      <p class="note">Test vždy použije proxy, aj keď je vypnutá. Overí tunel na neutrálny cieľ bez kontaktovania stávkovky. Nastavenia nezmení. Pri nezmenenej zapnutej proxy uloží iba výsledok testu. Pri chybe sa trasa automaticky neprepne na DIRECT.</p>
       <p class="note">Prázdne polia ponechajú uložené hodnoty. Pri zmene hostiteľa, portu alebo protokolu zadajte uložené meno a heslo znova alebo ich vymažte.</p>
       <p class="note">Odporúčame HTTPS s overením certifikátu proxy. HTTP aj SOCKS5 prenášajú prihlasovacie údaje k proxy nešifrovane. SOCKS5 aj SOCKS5h používajú vzdialené DNS.</p>
       <p class="note" style="margin-bottom:0">SOCKS5 podpora: <span class="tag ${data.socks5_supported ? "ok" : "warn"}">${data.socks5_supported ? "dostupná (PySocks)" : "PySocks nenainštalovaný (SOCKS5 zlyhá fail-closed)"}</span></p>
@@ -254,7 +254,6 @@
           body = { bookmaker: bk, confirmed: true, revision: row.revision };
         } else {
           body = readForm();
-          if (kind === "test") body.enabled = true;
         }
         save.disabled = test.disabled = true;
         if (resume) resume.disabled = true;

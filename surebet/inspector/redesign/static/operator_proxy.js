@@ -177,7 +177,6 @@ export function mountOperatorProxy(root, { operator, inspectorOrigin, fetchGet, 
       setStatus(h("span", { class: "muted" }, kind === "save" ? "Ukladám…" : "Testujem spojenie na proxy…"));
       try {
         const payload = kind === "resume" ? { bookmaker: bk, confirmed: true, revision: b.revision } : readForm();
-        if (kind === "test") payload.enabled = true;
         const res = await doPost(`${origin}/api/proxies/${kind}`, payload);
         if (unmounted || request !== cardSeq) return;
         if (kind !== "test" && res?.ok !== true) throw new Error(res?.detail || res?.error || "Úkon nebol potvrdený.");
@@ -228,7 +227,7 @@ export function mountOperatorProxy(root, { operator, inspectorOrigin, fetchGet, 
     return h("div", { class: "card card-pad" },
       h("h3", "Nezávislá proxy konfigurácia stávkoviek"),
       h("p", { class: "muted" },
-        "Test vždy použije proxy, aj keď je vypnutá. Overí tunel na neutrálny cieľ bez kontaktovania stávkovky. Nič neuloží ani nezapne. Pri chybe sa trasa automaticky neprepne na DIRECT."),
+        "Test vždy použije proxy, aj keď je vypnutá. Overí tunel na neutrálny cieľ bez kontaktovania stávkovky. Nastavenia nezmení. Pri nezmenenej zapnutej proxy uloží iba výsledok testu. Pri chybe sa trasa automaticky neprepne na DIRECT."),
       h("p", { class: "muted" },
         "Prázdne polia ponechajú uložené hodnoty. Pri zmene hostiteľa, portu alebo protokolu zadajte uložené meno a heslo znova alebo ich vymažte."),
       h("p", { class: "muted" },
