@@ -5,6 +5,8 @@ import os
 import runpy
 import stat
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -119,6 +121,25 @@ class RoutesTest(unittest.TestCase):
             rows = self.routes.status(self.pool)['routes']
             self.assertEqual(rows['DemoSK']['slot'], 'offline')
             self.assertEqual(rows['NikeSK']['protocol'], 'https')
+
+    def test_slow_dns_during_recycle_stops_slot_within_preflight_budget(self):
+        release = threading.Event()
+        def delayed(*args, **kwargs):
+            release.wait(1.5)
+            return []
+        def reopen(book):
+            return self.routes.probe._load_and_verify_proxy_route(str(self.path), book, tcp_timeout_sec=.05)
+        data = dict(book='NikeSK', affected=['NikeSK'], revision=self.routes.revision(['NikeSK']))
+        try:
+            with patch('socket.getaddrinfo', side_effect=delayed), patch.object(cr, 'validate'), \
+                    patch.object(self.routes, '_public', return_value='key'):
+                start = time.monotonic()
+                status = self.routes.change(self.pool, 'recycle', data, reopen)
+                self.assertLess(time.monotonic() - start, .8)
+                self.assertTrue(status['partial_failure'])
+                self.assertTrue(status['routes']['NikeSK']['stopped'])
+        finally:
+            release.set()
 
     def test_compare_swap_and_permissions(self):
         rev, stamp, _, _ = self.routes._snapshot()
