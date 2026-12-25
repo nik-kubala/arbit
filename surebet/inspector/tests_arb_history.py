@@ -438,7 +438,8 @@ def test_history_server_cursor_params() -> None:
             with urllib.request.urlopen(base + path) as r:
                 return r.status, json.loads(r.read())
         except urllib.error.HTTPError as e:
-            return e.code, json.loads(e.read())
+            with e:
+                return e.code, json.loads(e.read())
     try:
         code, res = get("/api/arb/history?lane=A&limit=20&compact=1&rev_cursor=%5B%22rev%22%2C3%2C0%5D")
         assert code == 200 and res["enabled"] is True and res["rev_cursor"] == '["rev", 3, 0]'
@@ -479,7 +480,8 @@ def test_history_http_cursor_strictness() -> None:
                 with urllib.request.urlopen(base + path) as r:
                     return r.status, json.loads(r.read())
             except urllib.error.HTTPError as e:
-                return e.code, json.loads(e.read())
+                with e:
+                    return e.code, json.loads(e.read())
         try:
             assert get("/api/arb/history?compact=1&limit=20")[0] == 200
             assert get("/api/arb/history?limit=20")[0] == 200
@@ -749,7 +751,8 @@ def test_timeout_kwarg_and_open_failure_raises() -> None:
         h.close()
     with tempfile.TemporaryDirectory() as tmp:
         bad = os.path.join(tmp, "not-a-dir")
-        open(bad, "w").write("x")
+        with open(bad, "w") as f:
+            f.write("x")
         try:
             ArbHistory(os.path.join(bad, "a.sqlite3"), clock=_Clock())
             raise AssertionError("malo zlyhať otvorenie")

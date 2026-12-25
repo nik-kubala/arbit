@@ -44,8 +44,7 @@ def writer():
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / 'book.db'
         migrate(None, path, now=1700000000000000)
-        store = Ledger(path)
-        try:
+        with Ledger(path) as store:
             _expect(lambda: Ledger(path), 'unavailable')
             cmd = request('account', dict(book='fortuna', alias='A', currency='EUR', scale=2))
             for bad in (dict(cmd, mode='AUTO'), dict(cmd, confirmed=1),
@@ -62,15 +61,10 @@ def writer():
             assert stop['versions']['control'] == 1
             _expect(lambda: store.apply('owner', request('resume', {'reason': 'starý pokyn'})),
                     'stale_version')
-        finally:
-            store.close()
-        store = Ledger(path)
-        try:
+        with Ledger(path) as store:
             assert store.read('overview')['stopped']
             assert store.apply('owner', cmd)['duplicate']
             assert len(store.read('overview')['accounts']) == 1
-        finally:
-            store.close()
 
 
 def configure(store, book, now_us):

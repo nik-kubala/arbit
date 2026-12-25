@@ -47,7 +47,9 @@ class _FakeHTTP:
     def __call__(self, req, timeout=None):
         self.calls.append((req.full_url, json.loads(req.data.decode())))
         if self.mode == "http":
-            raise urllib.error.HTTPError(req.full_url, 500, "Server Error", {}, None)
+            error = urllib.error.HTTPError(req.full_url, 500, "Server Error", {}, None)
+            error.close()
+            raise error
         if self.mode == "error":
             raise RuntimeError(f"falošný transport {TOKEN}")
         if self.mode == "ok_false":

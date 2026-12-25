@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+from contextlib import closing
 
 from . import bandwidth as bw
 from .bandwidth import F_RESET, F_SPREAD, TrafficHistory, counters, native, observe
@@ -19,7 +20,7 @@ def _obs(at, rx, epoch="e1", since=T0, src="native:fortuna:prematch", bookmaker=
 
 def _minutes(h: TrafficHistory) -> dict:
     import sqlite3
-    with sqlite3.connect(h.path) as db:
+    with closing(sqlite3.connect(h.path)) as db:
         return {(slot - T0, src): (round(rx, 3), flags) for slot, src, rx, flags in
                 db.execute("SELECT slot, src, rx, flags FROM traffic_min ORDER BY slot")}
 
@@ -142,10 +143,10 @@ def test_native_file_to_api() -> None:
             port = srv.server_address[1]
 
             def get(q):
-                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-                c.request("GET", f"/api/bandwidth{q}", headers={"Host": f"127.0.0.1:{port}"})
-                r = c.getresponse()
-                return r.status, json.loads(r.read())
+                with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as c:
+                    c.request("GET", f"/api/bandwidth{q}", headers={"Host": f"127.0.0.1:{port}"})
+                    r = c.getresponse()
+                    return r.status, json.loads(r.read())
             try:
                 code, view = get("?range=1h")
                 assert code == 200 and get("?range=2h")[0] == 400

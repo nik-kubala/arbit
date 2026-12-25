@@ -18,6 +18,7 @@ from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
+from surebet.inspector.redesign._test_sqlite import memory_db, with_databases
 from surebet.inspector.redesign import bettracker_policy as P
 from surebet.inspector.redesign.bettracker_reports import boundaries
 
@@ -46,7 +47,7 @@ DDL = ";\n".join(s.rstrip(";") for s in _LEGACY_DDL + _V2_DDL + _LEGACY_INDEXES 
 
 class Fx:
     def __init__(self):
-        self.db = sqlite3.connect(":memory:", isolation_level=None)
+        self.db = memory_db(isolation_level=None)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript(DDL)
@@ -142,6 +143,7 @@ LEG = lambda book="fortuna", outcome="home", fixture="fx1": {
     "semantics": {"family": "winner", "way": 3}}
 
 
+@with_databases
 def test_daily_summary():
     fx, t0 = seeded(expected=True)
     with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, owner_policy(tmp)):
@@ -167,6 +169,7 @@ def test_daily_summary():
     assert out["policy"]["stake"] == 25 and out["policy"]["leg_limit"] == 15
 
 
+@with_databases
 def test_leg_and_total_eur():
     fx, t0 = seeded()
     row = {"legs": [LEG(), LEG("nike", "away")]}
@@ -185,6 +188,7 @@ def test_leg_and_total_eur():
         assert any(b["field"] == "policy_stake_unknown" for b in blocks4), blocks4
 
 
+@with_databases
 def test_hours_overnight_and_two_only():
     fx, t0 = seeded()
     row = {"legs": [LEG()]}
@@ -200,6 +204,7 @@ def test_hours_overnight_and_two_only():
         assert any(b["field"] == "policy_hours" for b in b4), b4
 
 
+@with_databases
 def test_daily_limit_turnover_spacing_midnight():
     fx, t0 = seeded()  # accept dnes 09:00 EUR turnover 25.00
     row = {"legs": [LEG(), LEG("nike", "away")]}
@@ -247,6 +252,7 @@ def test_daily_limit_turnover_spacing_midnight():
             assert any(b["field"] == "policy_spacing" for b in blocks), blocks
 
 
+@with_databases
 def test_currency_not_summed():
     fx, t0 = seeded()
     # USD turnover dnes 100.00 USD nesmie ovplyvniť EUR daily_cap
@@ -264,6 +270,7 @@ def test_currency_not_summed():
             assert cap is None, blocks
 
 
+@with_databases
 def test_same_bookmaker_direction():
     assert P.direction({"family": "double_chance"}, "12") == "unknown"
     fx, t0 = seeded()
@@ -309,6 +316,7 @@ def test_same_bookmaker_direction():
             assert not any(b["field"] == "same_direction_opposite" for b in _b), _b
 
 
+@with_databases
 def test_variant_filter_13_12_vs_20_5():
     fx, t0 = seeded()
     row = {"event_id": "ev1", "sport": "football", "home": "A", "away": "B", "start": 100,
@@ -323,6 +331,7 @@ def test_variant_filter_13_12_vs_20_5():
             assert any(b["field"] == "policy_leg_limit" for b in rejected), rejected  # 20 > 15 leg_limit
 
 
+@with_databases
 def test_legacy_no_owner_file_inactive():
     fx, t0 = seeded()
     row = {"legs": [LEG("fortuna", "home"), LEG("nike", "away")]}
@@ -335,6 +344,7 @@ def test_legacy_no_owner_file_inactive():
         assert len(allowed) == 1 and rej == []
 
 
+@with_databases
 def test_gate_regressions():
     """Body 1,2,5,6: poškodená politika fail-closed v daily; ne-EUR stake_unknown nie je obídený;
     draw ≠ home block; fixture-only link; unknown_dir len exponované tikety."""
@@ -392,6 +402,7 @@ def test_gate_regressions():
             assert out2["same_direction_unknown_count"] == 1, out2
 
 
+@with_databases
 def test_midnight_continuation_no_double_count():
     """P1: 2-leg mid-arb continuation cez bratislavskú polnoc nesmie dvojito započítať leg 0."""
     fx = Fx()
@@ -513,6 +524,7 @@ def test_midnight_continuation_no_double_count():
             assert any(b["field"] == "policy_daily_limit" for b in b_cap), b_cap
 
 
+@with_databases
 def test_risk_without_stakes_enforces_eur_and_daily_cap():
     """P2: risk() bez stakes_minor nesmie prepustiť ne-EUR účet ani vyčerpaný daily_cap."""
     from surebet.inspector.redesign import bettracker_guided as G
@@ -564,6 +576,7 @@ def test_risk_without_stakes_enforces_eur_and_daily_cap():
                     assert [r["field"] for r in exc.extra["reasons"]] == ["policy_daily_cap"], exc.extra
 
 
+@with_databases
 def test_concurrent_inflight_holds_enforce_daily_limits():
     """In-flight holds of OTHER open operations must count toward daily_limit
     and daily_cap (EUR only) so two concurrent ops cannot exceed daily limits,
@@ -613,6 +626,7 @@ def test_concurrent_inflight_holds_enforce_daily_limits():
         assert any(b["field"] == "policy_invalid" for b in b_neg), b_neg
 
 
+@with_databases
 def test_same_direction_exposure_symmetry_and_external_fixture():
     """Verify match exposure symmetry & completeness:
     1) record_external (no snapshot.legs) matched by (bookmaker, fixture) blocks opposite exposure & counts in _overlap;
@@ -712,6 +726,7 @@ def test_same_direction_exposure_symmetry_and_external_fixture():
             assert not b6, b6
 
 
+@with_databases
 def test_pair_risk_controls_and_presets_in_policy_check():
     from surebet import execution_policy as EP
 
@@ -803,6 +818,7 @@ def test_pair_risk_controls_and_presets_in_policy_check():
             assert out_bal["policy"]["daily_limit"] == 8 and out_bal["policy"]["spacing"] == 45 and out_bal["policy"]["stake"] == 25
 
 
+@with_databases
 def test_latency_cutoffs_in_policy_check_and_legacy_inactive():
     fx, _t0 = seeded()
     now_us = us(2026, 12, 15, 12)
@@ -899,6 +915,7 @@ def test_latency_cutoffs_in_policy_check_and_legacy_inactive():
         assert P.policy_check(fx.db, row_risky, now_us, stakes_cents=[1000, 1000]) == ([], [])
 
 
+@with_databases
 def test_daily_summary_backwards_compatible_defaults():
     fx, t0 = seeded(expected=True)
     with tempfile.TemporaryDirectory() as tmp:

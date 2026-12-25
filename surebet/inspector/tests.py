@@ -970,8 +970,23 @@ def test_redesign_operator_shell() -> None:
                     assert get(prefix)[0] == get(prefix + "static/app.js")[0] == 404
                     assert get(legacy)[0] == get(legacy + "static/app.js")[0] == 404
                     assert get("/operator/classic/")[0] == 404
-                    assert get("/api/app/meta")[0] == 404
+                    code, payload, _ = get("/api/app/meta")
+                    meta = json.loads(payload)
+                    assert code == 200 and meta["mode"] == "read_only"
+                    assert isinstance(meta["logos"], list) and meta["now"] > 0
+                    assert all(meta[key] is False for key in (
+                        "upstream", "production", "preview_tracker", "bettracker_v2", "helper_proxy", "pilot_available"))
+                    assert get("/operator")[0] == get("/operator/bettracker/")[0] == 404
+                    assert get("/api/app/meta", Host="invalid.example")[0] == 403
                     continue
+
+                code, operator_page, _ = get("/operator")
+                assert code == 200
+                picker = operator_page.decode().split('<select id="operator-stream-book">', 1)[1].split("</select>", 1)[0]
+                assert picker.startswith('<option value="">Bez odberu</option>')
+                assert '<option value="MonacoBetSK">' in picker
+                for info in registry.infos().values():
+                    assert picker.count(f'<option value="{info.bookmaker}">') == 1
 
                 for guarded in (prefix, legacy, "/operator/classic/", "/api/app/meta"):
                     assert get(guarded, Origin="http://127.0.0.1:18792")[0] == 403, guarded
@@ -1849,4 +1864,6 @@ def run() -> None:
 
 
 if __name__ == "__main__":
-    run()
+    # Pomocné sady importujú tento modul menom; `_HUBS` musí byť ten istý zoznam.
+    from surebet.inspector.tests import run as _run
+    _run()

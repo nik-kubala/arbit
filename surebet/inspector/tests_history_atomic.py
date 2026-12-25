@@ -158,6 +158,7 @@ def test_clear_rolls_back_on_non_sqlite() -> None:
             else:
                 raise AssertionError("non-sqlite exception must propagate")
             assert not h._con.in_transaction
+            h._con.close()
             h._con = orig
             assert h.page("A")                          # opps riadok prežil (rollback)
             assert h.clear(["A"]) == 1 and h.page("A") == []

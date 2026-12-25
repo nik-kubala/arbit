@@ -621,11 +621,21 @@ class IsolatedInspectorStack:
         for bk, fxs in fixtures_by_book.items():
             self.dev.publish(bk, "prematch", list(fxs), health=health)
 
+        refresh_lock = threading.Lock()
+
         def on_refresh(req: refresh_mod.RefreshRequest) -> refresh_mod.RefreshResult:
-            t = time.time()
-            fxs = self._make_book_fixtures(t).get(req.bookmaker, ())
-            self.dev.publish(req.bookmaker, "prematch", list(fxs), health=health)
-            matching_fx = next((fx for fx in fxs if fx.id == req.fixture_id), None)
+            # Refresh only the requested fixture. Restamping the whole catalogue
+            # invalidates the other opportunity's already confirmed fingerprint
+            # on the next scan (BTTS and handball share FortunaSK).
+            with refresh_lock:
+                t = time.time()
+                fresh = self._make_book_fixtures(t).get(req.bookmaker, ())
+                matching_fx = next((fx for fx in fresh if fx.id == req.fixture_id), None)
+                if matching_fx is not None:
+                    fxs = tuple(matching_fx if fx.id == req.fixture_id else fx
+                                for fx in fixtures_by_book[req.bookmaker])
+                    fixtures_by_book[req.bookmaker] = fxs
+                    self.dev.publish(req.bookmaker, "prematch", list(fxs), health=health)
             markets_map = (
                 {m.id: {"confirmed_at": t} for m in matching_fx.markets}
                 if matching_fx is not None
@@ -1265,6 +1275,8 @@ class InspectorAndBetTrackerE2ETest(unittest.TestCase):
         self.stack.arb.run_once()
         self.stack.arb.revalidate_opportunity(self.stack.btts_key, force=True)
         self.stack.arb.revalidate_opportunity(self.stack.hb_key, force=True)
+        # Exercise the next scan before the browser can observe a transient proof.
+        self.stack.arb.run_once()
 
     # ------------------------------------------------------------------ 1) Two-tier settlement & storno badges + whole-euro calc
     def test_01_two_tier_settlement_and_storno_badges_desktop_and_mobile(self) -> None:
@@ -1274,7 +1286,9 @@ class InspectorAndBetTrackerE2ETest(unittest.TestCase):
                 rec = self._new_guarded_page(vp_name)
                 page = rec.page
                 page.goto(self.stack.origin + "/#/arb")
+                expect(page).to_have_url(self.stack.origin + "/classic#/arb")
                 expect(page.locator("#arblist")).to_be_visible()
+                expect(page.locator('meta[name="surebet-bettracker"]')).to_have_attribute("content", "enabled")
                 btts_sel = _css_attr("data-opp-key", self.stack.btts_key)
                 hb_sel = _css_attr("data-opp-key", self.stack.hb_key)
                 bb_sel = _css_attr("data-opp-key", self.stack.bb_key)
@@ -1309,8 +1323,9 @@ class InspectorAndBetTrackerE2ETest(unittest.TestCase):
                 expect(hb_card).to_contain_text("✅ Overená identita")
                 expect(hb_card).to_contain_text("FortunaSK · 1. najprv — podmienené online storno")
                 expect(hb_card).to_contain_text("Tipos · 2. až po prijatí 1. nohy — podmienené online storno")
-                # Not strictly verified on postponement -> no BetTracker handoff button
-                expect(hb_card.locator('a[href^="/operator/bettracker/#bt="]')).to_have_count(0)
+                # Postponement is a warning. A confirmed, actionable offer can
+                # still be handed off as an untrusted proposal for manual review.
+                expect(hb_card.locator('a[href^="/operator/bettracker/#bt="]')).to_have_count(1)
 
                 # C) Incompatible settlement card (Real Madrid - Barcelona, FortunaSK + NikeSK)
                 bb_card = page.locator(bb_sel)
@@ -1352,6 +1367,7 @@ class InspectorAndBetTrackerE2ETest(unittest.TestCase):
                     }""",
                     btts_sel,
                 )
+                self.assertEqual(rec.bt_post_commands, [])
                 self._maybe_screenshot(page, f"inspector-{vp_name}.png")
                 self._assert_clean_telemetry(rec)
 
@@ -1658,8 +1674,8 @@ class InspectorAndBetTrackerE2ETest(unittest.TestCase):
                     ("#/odds/FortunaSK", "FortunaSK"),
                     ("#/ops", "Prevádzka"),
                     ("#/quality", "Kvalita zberu"),
-                    ("#/review", "Review Queue"),
-                    ("#/proxy", "Proxy konfigurácia"),
+                    ("#/review", "Na kontrolu:"),
+                    ("#/proxy", "Proxy konfigurácia stávkoviek"),
                 ):
                     page.goto(self.stack.origin + "/" + route_hash)
                     expect(page.locator("#app")).to_contain_text(expected_text)

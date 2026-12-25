@@ -7,6 +7,7 @@ import argparse
 import json
 import re
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -72,6 +73,6 @@ if __name__ == '__main__':
     args = parser.parse_args()
     if args.at.tzinfo is None:
         parser.error('--at vyžaduje časové pásmo')
-    with sqlite3.connect(args.snapshot.resolve().as_uri() + '?mode=ro', uri=True) as db:
+    with closing(sqlite3.connect(args.snapshot.resolve().as_uri() + '?mode=ro', uri=True)) as db:
         for row in triage(db, args.at):
             print(json.dumps(row))

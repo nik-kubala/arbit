@@ -10,6 +10,7 @@ import tempfile
 import threading
 import urllib.error
 import urllib.request
+from unittest.mock import patch
 
 from .arb_feedback import ArbFeedback, FeedbackError, FeedbackValidationError, resolve_snapshot
 from .arb_history import ArbHistory
@@ -76,7 +77,8 @@ def _req(base, method, path, body=None, origin=True, raw=None):
         with urllib.request.urlopen(req, timeout=5) as r:
             return r.status, json.loads(r.read())
     except urllib.error.HTTPError as e:
-        payload = e.read()
+        with e:
+            payload = e.read()
         return e.code, json.loads(payload) if payload else {}
 
 
@@ -359,6 +361,21 @@ def test_http_batch_get_latest_per_dimension() -> None:
         finally:
             _stop(srv, hist)
 
+def test_server_closes_lazy_feedback_store() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        store = ArbFeedback(":memory:")
+        with patch("surebet.inspector.server.ArbFeedback", return_value=store) as create:
+            srv, hist, ep, base = _server(tmp)
+            try:
+                create.assert_not_called()
+                code, _ = _req(base, "GET", f"/api/arb/feedback?episode_id={ep['id']}")
+                assert code == 200
+                create.assert_called_once()
+            finally:
+                _stop(srv, hist)
+        assert store._closed
+
+
 def test_http_get_meta_only_no_revalidation() -> None:
     """RatingsGate P1 #4: GET episode_id používa metadata len; nevolá episode()
     (žiadny BLOB decode/revalidácia) a vote vracia per dimenzia latest."""
@@ -397,6 +414,7 @@ def run():
     test_http_batch_get_latest_per_dimension()
     test_resolve_alias_and_lane_scoped_lookup()
     test_http_get_meta_only_no_revalidation()
+    test_server_closes_lazy_feedback_store()
 
 
 if __name__ == "__main__":

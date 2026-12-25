@@ -29,6 +29,7 @@ import shutil
 import sqlite3
 import threading
 import time
+import weakref
 from collections import OrderedDict
 from dataclasses import dataclass
 from functools import lru_cache, partial
@@ -377,11 +378,25 @@ _UNAVAILABLE_REV = hashlib.sha1(b"unavailable").hexdigest()
 _EVIDENCE_READERS = threading.local()
 
 
+class _EvidenceReader:
+    """One cached read-only connection per worker, released with its thread-local owner."""
+
+    def __init__(self, path: Path, file_id: tuple):
+        self.file_id = file_id
+        # Only the owning worker queries this connection. Thread-local cleanup
+        # (or interpreter shutdown) can run on a different thread.
+        self.db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=5.0,
+                                  check_same_thread=False)
+        self.close = weakref.finalize(self, self.db.close)
+        self.db.row_factory = sqlite3.Row
+        self.version = self.snapshot = self.until = None
+
+
 def _close_evidence_reader() -> None:
     reader = getattr(_EVIDENCE_READERS, "reader", None)
     if reader is not None:
         del _EVIDENCE_READERS.reader
-        reader[1].close()
+        reader.close()
 
 
 def _registry_revision(available: bool, records: tuple[EvidenceRecord, ...],
@@ -416,17 +431,14 @@ def evidence_snapshot(path: str | os.PathLike | None = None, *,
         st = f.stat()
         file_id = (f, st.st_dev, st.st_ino)
         reader = getattr(_EVIDENCE_READERS, "reader", None)
-        if reader is None or reader[0] != file_id:
+        if reader is None or reader.file_id != file_id:
             _close_evidence_reader()
-            c = sqlite3.connect(f.as_uri() + "?mode=ro", uri=True, timeout=5.0)
-            c.row_factory = sqlite3.Row
-            reader = [file_id, c, None, None, None]
+            reader = _EvidenceReader(f, file_id)
             _EVIDENCE_READERS.reader = reader
-        else:
-            c = reader[1]
+        c = reader.db
         version = c.execute("PRAGMA data_version").fetchone()[0]
-        snap, until = reader[3], reader[4]
-        if snap is None or version != reader[2] or at < snap.at or at >= until:
+        snap = reader.snapshot
+        if snap is None or version != reader.version or at < snap.at or at >= reader.until:
             # data_version platí pre toto spojenie. Čítaj ho pred transakciou, aby súbežný
             # commit nanajvýš vyvolal nadbytočné ďalšie čítanie, nie znovupoužitie starej snímky.
             with c:
@@ -442,7 +454,7 @@ def evidence_snapshot(path: str | os.PathLike | None = None, *,
             snap = EvidenceSnapshot(at, True, records, denied, previous=snap)
             until = min((r.valid_until for r in records if r.active and r.valid_until is not None),
                         default=float("inf"))
-            reader[2:] = version, snap, until
+            reader.version, reader.snapshot, reader.until = version, snap, until
         current = f.stat()
         if marker.exists() or (current.st_dev, current.st_ino) != file_id[1:]:
             _close_evidence_reader()

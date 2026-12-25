@@ -10,6 +10,7 @@ import uuid
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
+from surebet.inspector.redesign._test_sqlite import memory_db, with_databases
 from .bettracker_accounts import accounts, apply, ensure_health_reviews
 from .bettracker_store import BetError, _json
 
@@ -107,7 +108,7 @@ class FakeTx:
 
 
 def fresh():
-    db = sqlite3.connect(":memory:")
+    db = memory_db()
     db.row_factory = sqlite3.Row
     schema(db)
     return db
@@ -176,6 +177,7 @@ def expect_error(fn, code=None):
     raise AssertionError("expected BetError")
 
 
+@with_databases
 def test_account_and_policy():
     db = fresh()
     acc = make_account(db, policy=None, cash_opening=None)
@@ -211,6 +213,7 @@ def test_account_and_policy():
     assert one(db)["rev"] == 2  # failed policies wrote nothing
 
 
+@with_databases
 def test_cash_reconcile_adjust():
     db = fresh()
     tx = FakeTx(db)
@@ -274,6 +277,7 @@ def test_cash_reconcile_adjust():
     assert out["matched"] is True and one(db)["reconciled_us"] == NOW
 
 
+@with_databases
 def test_status_transitions():
     db = fresh()
     acc = make_account(db, policy=rules())
@@ -302,6 +306,7 @@ def test_status_transitions():
                                 "evidence": ev("s-6")}))
 
 
+@with_databases
 def test_limits_example_and_exclude_op():
     # §6 example: 500 EUR, accepted today 320, held 30 -> day remainder leaves 150
     db = fresh()
@@ -333,6 +338,7 @@ def test_limits_example_and_exclude_op():
     assert one(db2)["max_minor"] == 1000
 
 
+@with_databases
 def test_stale_and_health_review_pause():
     db = fresh()
     acc = make_account(db, policy=rules(health_action="review"), status="active")
@@ -379,6 +385,7 @@ def test_stale_and_health_review_pause():
     assert row3["health"]["blocked"] is True and row3["eligible"] is False
 
 
+@with_databases
 def test_week_boundary_microsecond():
     # 1 μs before Monday 00:00 Bratislava belongs to previous week
     db = fresh()
@@ -390,6 +397,7 @@ def test_week_boundary_microsecond():
     # 14000 is last week, today/current week turnover is 0 -> not binding
     assert row["max_minor"] >= 15000 or row["max_minor"] == row["rules"]["stake_max"]
 
+@with_databases
 def test_health_each_week_and_no_recreate():
     db = fresh()
     acc = make_account(db, policy=rules(health_action="review", health_weeks=2), status="active")
@@ -409,6 +417,7 @@ def test_health_each_week_and_no_recreate():
     assert one(db)["eligible"] is True
 
 
+@with_databases
 def test_blockers_and_binding_and_restriction_path():
     db = fresh()
     acc = make_account(db, policy=rules(turnover_day=300000), status="active")
@@ -448,6 +457,7 @@ def test_blockers_and_binding_and_restriction_path():
                                 "reason": "starý"}))
 
 
+@with_databases
 def test_validation_strict():
     db = fresh()
     acc = make_account(db, policy=None, cash_opening=None)
@@ -465,6 +475,7 @@ def test_validation_strict():
                                {"account": acc, "kind": "opening", "amount_minor": big,
                                 "effective_us": TODAY, "evidence": ev("big")}))
 
+@with_databases
 def test_legacy_opening_counts_as_opening():
     """LedgerRebuild #1: legacy_opening satisfies opening; no second opening."""
     db = fresh()
@@ -482,6 +493,7 @@ def test_legacy_opening_counts_as_opening():
     assert one(db)["cash"] == 11000
 
 
+@with_databases
 def test_budget_full_reopen_not_double_loss():
     """§6 RiskCheck #2: full reopen reversal is not a loss; re-decided lost counts once."""
     db = fresh()
@@ -506,6 +518,7 @@ def test_budget_full_reopen_not_double_loss():
     lim = next(x for x in row["limits"] if x["field"] == "budget_day")
     assert lim["remaining"] == 50000 - 5000 - (-5000), lim  # budget - loss(5000 once) - open_cost(-5000 net)
 
+@with_databases
 def test_budget_reopen_losing_decision_excluded():
     """MoneyTransitions #1 remaining half: superseded losing credit not a loss."""
     db = fresh()
@@ -535,6 +548,7 @@ def test_budget_reopen_losing_decision_excluded():
     assert lim2["remaining"] == 50000 - 5000 - (-5000), lim2
 
 
+@with_databases
 def test_matched_reconcile_closes_prior_mismatch():
     """MoneyTransitions #4: clean reconcile closes earlier reconcile_mismatch."""
     db = fresh()
@@ -560,6 +574,7 @@ def test_matched_reconcile_closes_prior_mismatch():
                           (review_id,)).fetchone()[0]
     assert resolved is not None
 
+@with_databases
 def test_health_diagnostics_and_zero_cap():
     """§7 diagnostics per week/month + zero cap representable and blocking."""
     db = fresh()
@@ -603,6 +618,7 @@ def test_health_diagnostics_and_zero_cap():
     assert w2["active_us"] == 0, w2
     assert row0["binding"] == "stake_max" and {r["field"] for r in row0["reasons"]} == {"stake_max"}
 
+@with_databases
 def test_adjust_document_idempotency_and_conflict():
     """Replay of committed adjust by (account, reference) returns duplicate=True;
     mutated facts on the same reference raise external_conflict; a new reference

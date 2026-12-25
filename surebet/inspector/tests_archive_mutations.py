@@ -13,6 +13,7 @@ import os
 import sqlite3
 import tempfile
 import threading
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -775,7 +776,7 @@ def test_stale_review_claimed_recovers_after_hard_crash() -> None:
             # Dead process left the stale DB marker claim behind.
             jpath = root / "registry.sqlite3.incorrect-match-journal.sqlite3"
             rows = []
-            with sqlite3.connect(str(jpath)) as db:
+            with closing(sqlite3.connect(str(jpath))) as db:
                 db.row_factory = sqlite3.Row
                 rows = [dict(r) for r in db.execute(
                     "SELECT report_id,payload_json,override_done,archived,review_done,review_claimed "

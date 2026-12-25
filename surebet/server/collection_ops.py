@@ -6,13 +6,14 @@ import json
 import logging
 import os
 import pwd
-from pathlib import Path
 import socket
 import sqlite3
 import stat
 import struct
 import subprocess
 import time
+from contextlib import closing
+from pathlib import Path
 
 from ..bookmaker_config import load_bookmaker_config
 from .memory_monitor import read_guard_journal
@@ -275,7 +276,7 @@ class Actions:
         self.path = path
 
     def _audit(self, row=None, limit=20):
-        with sqlite3.connect(self.path, timeout=3) as db:
+        with closing(sqlite3.connect(self.path, timeout=3)) as db, db:
             db.execute("CREATE TABLE IF NOT EXISTS audit (event TEXT NOT NULL)")
             if row is not None:
                 db.execute("INSERT INTO audit VALUES (?)", (json.dumps(row, ensure_ascii=False),))
@@ -284,7 +285,7 @@ class Actions:
 
     def _latest(self, source, action, result, incident=None):
         """Najnovší záznam auditu daného zdroja (nie len okno posledných udalostí)."""
-        with sqlite3.connect(self.path, timeout=3) as db:
+        with closing(sqlite3.connect(self.path, timeout=3)) as db, db:
             db.execute("CREATE TABLE IF NOT EXISTS audit (event TEXT NOT NULL)")
             row = db.execute(
                 "SELECT event FROM audit WHERE json_extract(event, '$.source') = ? AND json_extract(event, '$.action') = ?"

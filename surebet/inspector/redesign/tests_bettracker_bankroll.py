@@ -6,6 +6,7 @@ import sqlite3
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+from surebet.inspector.redesign._test_sqlite import memory_db, with_databases
 from . import bettracker_accounts as A
 from . import bettracker_bankroll as B
 from .bettracker_store import BetError
@@ -74,7 +75,7 @@ def _rules(**over):
 
 class BankrollFx:
     def __init__(self, now_us=None):
-        self.db = sqlite3.connect(":memory:")
+        self.db = memory_db()
         self.db.row_factory = sqlite3.Row
         self.db.executescript(DDL)
         self.db.execute("INSERT INTO control VALUES (1,0,0,0)")
@@ -127,6 +128,7 @@ class BankrollFx:
         return s
 
 
+@with_databases
 def test_withdrawals_deposits_transfers_never_cause_drawdown():
     now = local_us(2026, 12, 14, 12, 0)
     fx = BankrollFx(now)
@@ -195,6 +197,7 @@ def test_withdrawals_deposits_transfers_never_cause_drawdown():
     assert len(eur2["equity_curve"]) == 3  # Only betting events, NOT cashflows!
 
 
+@with_databases
 def test_profit_limit_risk_separated_and_preserves_rule():
     now = local_us(2026, 12, 14, 12, 0)
     prev_thu = local_us(2026, 12, 10, 12, 0)
@@ -223,6 +226,7 @@ def test_profit_limit_risk_separated_and_preserves_rule():
     assert plr["profit_threshold_minor"] == 5000
 
 
+@with_databases
 def test_exposure_concentration_and_unlock_schedule():
     now = local_us(2026, 12, 14, 12, 0)
     fx = BankrollFx(now)
@@ -298,6 +302,7 @@ def test_exposure_concentration_and_unlock_schedule():
     assert eur_unb["known_open_exposure_floor_minor"] >= 8736
 
 
+@with_databases
 def test_pinned_as_of_seq_and_invalid_filters():
     now = local_us(2026, 12, 14, 12, 0)
     fx = BankrollFx(now)
@@ -322,6 +327,7 @@ def test_pinned_as_of_seq_and_invalid_filters():
             assert exc.status == 400
 
 
+@with_databases
 def test_windowed_to_only_and_from_to_consistency():
     now = local_us(2025, 12, 18, 12, 0)
     fx = BankrollFx(now)
@@ -358,6 +364,7 @@ def test_windowed_to_only_and_from_to_consistency():
     assert full["current_drawdown_minor"] == 2000, full
 
 
+@with_databases
 def test_start_to_us_rejects_non_finite_values():
     """P2-1 regression: non-finite start timestamps return None instead of crashing."""
     for bad in (float("inf"), float("-inf"), float("nan"), "inf", "-inf", "nan", "NaN", "Infinity"):
