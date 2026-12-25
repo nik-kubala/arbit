@@ -1142,6 +1142,8 @@ def _normalize_status_response(
         "leg_order": list(ALLOWED_BOOKMAKERS),
         "session_books": list(SESSION_BOOKMAKERS),
         "sk_books": list(SK_BOOKS),
+        "live_books": list(LIVE_CAPABILITIES),
+        "auto_relogin_books": list(AUTO_RELOGIN_BOOKMAKERS),
         "book_labels": dict(DISPLAY_NAMES),
         "timezone": "Europe/Bratislava",
         "today_date": str(

@@ -1053,6 +1053,83 @@ describe("Offline reliability: status, audit list & image decoding", () => {
   const ready = () => makeStatusPayload({ nike: { status: "logged_in", logged_in: true } });
   const pilotFor = (fetchFn) => createPilotController({ getAuthKey: () => VALID_KEY, fetchFn });
 
+  function registryStatus() {
+    const pair = ["MonacoBetSK", "Synottip"];
+    return {
+      ...ready(), session_books: [...pair, "DemoSK", "Stake"], sk_books: [...pair, "DemoSK"],
+      live_books: pair, enabled_books: pair, auto_relogin_books: pair,
+      sessions: Object.fromEntries(pair.map(book => [book, {status: "logged_in", logged_in: true}])),
+      live_policy: {min_roi_bp: 100, global_eur: 400, books: Object.fromEntries(pair.map(book =>
+        [book, {enabled: true, daily: 5, max_eur: 25, exposure_eur: 125}]))},
+    };
+  }
+
+  it("blocks missing, partial and inconsistent LIVE limits instead of showing the legacy pair", () => {
+    for (const corrupt of [
+      data => delete data.live_policy,
+      data => { data.live_policy = null; },
+      data => { data.live_policy.books.Synottip = {enabled: true}; },
+      data => { data.live_policy.books.Synottip.daily = 0; },
+      data => { data.live_policy.books.Synottip.max_eur = 46; },
+      data => { data.live_policy.books.Synottip.exposure_eur = 1.5; },
+      data => { data.live_policy.books.Synottip.enabled = "true"; },
+      data => { data.live_policy.global_eur = "400"; },
+      data => { data.live_policy.min_roi_bp = 99; },
+      data => { data.enabled_books = ["Synottip"]; },
+      data => { data.live_books = ["Synottip"]; },
+    ]) {
+      const data = registryStatus();
+      data.sk_books = [...data.live_books];
+      corrupt(data);
+      const st = normalizePilotStatus(data);
+      assert.equal(evaluateLiveToggleGate(st).allowed, false, String(corrupt));
+      assert.doesNotMatch(buildLiveConfirmSummary(st), /FortunaSK|NikeSK|undefined|NaN|€/, String(corrupt));
+    }
+  });
+
+  it("withdraws a live confirmation when the next registry status omits policy", withDomAndBlobMocks(async dom => {
+    const data = registryStatus();
+    data.sk_books = [...data.live_books];
+    const pilot = pilotFor(async () => jsonResponse(200, data));
+    await pilot.refreshStatus();
+    attr(pilot.renderSection(), "id", "p-pl-live-switch").dispatch("click");
+    assert.ok(attr(dom.body, "data-pilot-modal", "confirm-live"));
+    delete data.live_policy;
+    await pilot.refreshStatus();
+    assert.equal(attr(dom.body, "data-pilot-modal", "confirm-live"), null);
+    const button = attr(pilot.renderSection(), "id", "p-pl-live-switch");
+    assert.notEqual(button.getAttribute("disabled"), null);
+    button.dispatch("click");
+    assert.equal(attr(dom.body, "data-pilot-modal", "confirm-live"), null);
+    pilot.wipe();
+  }));
+
+  it("keeps a manual-only SK row visible without locking valid LIVE policy or enabling sync", withDomAndBlobMocks(async () => {
+    const pilot = pilotFor(async () => jsonResponse(200, registryStatus()));
+    await pilot.refreshStatus();
+    const section = pilot.renderSection();
+    assert.equal(attr(section, "id", "p-pl-live-switch").getAttribute("disabled"), null);
+    const row = attr(section, "data-policy-book", "DemoSK");
+    assert.equal(row.find(e => e.tagName === "INPUT"), null);
+    assert.match(row.textContent, /DemoSK.*nie sú podporované/i);
+    assert.equal(attr(section, "data-policy", "live").find(e => e.tagName === "FIELDSET").getAttribute("disabled"), null);
+    const unsupported = attr(section, "data-sync-book", "DemoSK");
+    assert.notEqual(unsupported.getAttribute("disabled"), null);
+    assert.equal(attr(section, "data-sync-book", "MonacoBetSK").getAttribute("disabled"), null);
+    assert.equal(attr(section, "data-sync-book", "Stake"), null);
+    pilot.wipe();
+  }));
+
+  it("does not infer permission for a new SK session from an older response without capabilities", () => {
+    const data = registryStatus();
+    delete data.live_books;
+    delete data.auto_relogin_books;
+    const st = normalizePilotStatus(data);
+    assert.deepEqual(st.liveBooks, ["MonacoBetSK", "Synottip"]);
+    assert.equal(evaluateLiveToggleGate(st).allowed, true);
+    assert.ok(!st.autoReloginBooks.includes("DemoSK"));
+  });
+
   it("tests HTTP and saves the same sealed SOCKS5 edit without exposing credentials", withDomAndBlobMocks(async () => {
     const keys = await crypto.subtle.generateKey({name:'RSA-OAEP',modulusLength:2048,
       publicExponent:new Uint8Array([1,0,1]),hash:'SHA-256'},true,['encrypt','decrypt']);

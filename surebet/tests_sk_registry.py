@@ -1,4 +1,7 @@
 """Offline contracts for canonical session IDs, LIVE policy and EUR accounts."""
+import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import closing
@@ -19,7 +22,104 @@ SK = ("FortunaSK", "NikeSK", "Tipos", "TipsportSK", "Synottip", "MonacoBetSK")
 NOW_US = 1_800_000_000_000_000
 
 
+def _extended_registry(root, check, *, storno=False):
+    # Import consumers with tomorrow's registry without reloading modules in the test runner.
+    subprocess.run([sys.executable, "-c", """
+import sys
+from pathlib import Path
+from surebet import bookmaker_registry as registry
+registry.BOOK_KEYS = dict(registry.BOOK_KEYS, DemoSK="demo")
+registry.SESSION_BOOKS += ("DemoSK",)
+registry.SK_BOOKS += ("DemoSK",)
+registry.DISPLAY_NAMES = dict(registry.DISPLAY_NAMES, DemoSK="Demo")
+if sys.argv[3] == "True":
+    from surebet.execution import storno
+    storno.STORNO_MATRIX["DemoSK"] = storno.get_storno_rule("DemoSK")
+from surebet.tests_sk_registry import RegistryTests
+getattr(RegistryTests(), sys.argv[2])(Path(sys.argv[1]))
+""", str(root), check, str(storno)], check=True)
+
+
 class RegistryTests(unittest.TestCase):
+    def test_new_session_preserves_existing_stop_session_and_limits(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "pilot.db"
+            with PilotStore(path, env={}) as store:
+                policy = store.live_policy()
+                policy["books"]["NikeSK"]["daily"] = 9
+                store.set_live_policy(policy)
+                store.update_session_state("NikeSK", dict(status="logged_in", logged_in=True,
+                                                          currency="EUR", balance_minor=4200,
+                                                          last_checked_at=1700000000.0))
+                self.assertEqual(store.get_session("NikeSK").balance_minor, 4200)
+                store.latch_halt(code="operator_stop", reason="fixture")
+            _extended_registry(root, "_check_sessions")
+
+    def _check_sessions(self, root):
+        for name in ("pilot.db", "pilot.db", "new.db"):
+            with PilotStore(root / name, env={}) as store:
+                self.assertFalse(store.get_session("DemoSK").logged_in)
+                self.assertFalse(store.get_config().live_enabled)
+                self.assertEqual(tuple(store.live_policy()["books"]), SK)
+                if name == "pilot.db":
+                    self.assertTrue(store.get_config().halted)
+                    self.assertEqual(store.get_session("NikeSK").balance_minor, 4200)
+                    self.assertEqual(store.live_policy()["books"]["NikeSK"]["daily"], 9)
+
+    def test_capabilities_require_explicit_support_even_with_storno_metadata(self):
+        for storno in (False, True):
+            with self.subTest(storno=storno):
+                _extended_registry(".", "_check_capabilities", storno=storno)
+
+    def _check_capabilities(self, root):
+        status = _normalize_status_response({})
+        self.assertIn("DemoSK", status["sk_books"])
+        self.assertEqual(status.get("live_books"), list(SK))
+        self.assertNotIn("DemoSK", pilot_contracts.AUTO_RELOGIN_BOOKMAKERS)
+        self.assertNotIn("DemoSK", live_policy.default_policy()["books"])
+        self.assertFalse(live_policy.valid_pair(("NikeSK", "DemoSK"), "LIVE"))
+
+    def test_v2_widens_known_account_schema_and_refuses_unrelated_changes(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root).resolve() / "ledger.db"
+            migrate(None, path, now=NOW_US)
+            with closing(Ledger(path, now=lambda: NOW_US)) as ledger:
+                configure(ledger, "monacobet", NOW_US)
+                before = ledger.read("overview")
+            unknown = path.with_name("unknown.db")
+            migrate(None, unknown, now=NOW_US)
+            with closing(sqlite3.connect(unknown)) as db:
+                db.execute("ALTER TABLE accounts ADD COLUMN extra TEXT")
+            _extended_registry(path.parent, "_check_v2")
+            with closing(sqlite3.connect(path)) as db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM accounts").fetchone()[0], 2)
+                self.assertGreater(db.execute("SELECT MAX(seq) FROM events").fetchone()[0], before["last_seq"])
+            with closing(sqlite3.connect(unknown)) as db:
+                self.assertIn("extra", {r[1] for r in db.execute("PRAGMA table_info(accounts)")})
+
+    def _check_v2(self, root):
+        from .inspector.redesign.bettracker_store import BOOK_KEYS, BetError, V2_BOOK_KEYS
+        self.assertEqual(BOOK_KEYS, ("fortuna", "nike", "tipos", "synottip", "stake", "tipsport"))
+        self.assertEqual(V2_BOOK_KEYS, (*BOOK_KEYS, "monacobet", "demo"))
+        with self.assertRaises(BetError):
+            Ledger(root / "unknown.db")
+        for name in ("ledger.db", "new.db"):
+            path = root / name
+            if name == "new.db":
+                migrate(None, path, now=NOW_US)
+            with closing(Ledger(path, now=lambda: NOW_US)) as ledger:
+                self.assertIn("demo", [r["book"] for r in ledger.read("overview")["eur_books"]])
+                account = configure(ledger, "demo", NOW_US)
+            with closing(Ledger(path, now=lambda: NOW_US)) as ledger:
+                bridge = PilotLedgerBridge(ledger)
+                self.assertEqual(bridge.resolve_account_id("DemoSK"), account)
+                self.assertEqual(set(bridge.exposure_cents()), set(SK))
+                if name == "ledger.db":
+                    self.assertEqual(bridge.live_blockers(["MonacoBetSK"]), [])
+                with ledger.locked() as db:
+                    self.assertEqual(db.execute("PRAGMA foreign_keys").fetchone()[0], 1)
+                    self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
     def test_proxy_tab_includes_unconfigured_books_with_public_labels(self):
         from .ingestion.transport.proxy import ProxyConfigStore
         with tempfile.TemporaryDirectory() as root:

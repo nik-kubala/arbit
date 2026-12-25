@@ -966,7 +966,9 @@ class PilotLedgerBridge:
                 "SELECT a.book, SUM(e.held+e.open_cost) FROM entries e JOIN accounts a ON a.id=e.account "
                 "WHERE a.currency='EUR' AND a.scale=2 GROUP BY a.book"
             ):
-                if key in _BT_BOOK_TO_CANON:
+                # Empty manual-only accounts must not add scopes to LIVE. Keep any
+                # nonzero exposure visible so the existing exposure guard fails closed.
+                if key in _BT_BOOK_TO_CANON and (amount or _BT_BOOK_TO_CANON[key] in amounts):
                     amounts[_BT_BOOK_TO_CANON[key]] = amount
         return amounts
 

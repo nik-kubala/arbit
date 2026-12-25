@@ -199,12 +199,15 @@ _TRIGGER_DDL = tuple(
 
 
 def _upgrade_account_books(db):
-    """Expand only the original v2 CHECK, under Ledger's exclusive writer lock."""
+    """Accept only exact earlier V2 schemas with a shorter bookmaker list."""
     ddl = _V2_DDL[1]
     sql, = db.execute("SELECT sql FROM sqlite_schema WHERE name='accounts'").fetchone()
     if sql == ddl:
         return
-    if sql != ddl.replace(",'monacobet'", "") or db.execute(
+    keys = ",".join(map(repr, V2_BOOK_KEYS))
+    compatible = any(sql == ddl.replace(keys, ",".join(map(repr, V2_BOOK_KEYS[:n])))
+                     for n in range(len(BOOK_KEYS), len(V2_BOOK_KEYS)))
+    if not compatible or db.execute(
         "SELECT 1 FROM sqlite_schema WHERE tbl_name='accounts' AND type!='table' AND sql IS NOT NULL"
     ).fetchone():
         raise _conflict("Neznáma schéma účtov BetTrackera")

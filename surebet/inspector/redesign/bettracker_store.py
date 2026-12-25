@@ -22,11 +22,13 @@ from pathlib import Path
 from urllib.parse import quote
 
 from ...arbitrage import allocation_presentation
+from ...bookmaker_registry import BOOK_KEYS as REGISTRY_KEYS
 from ...models import CONFIRMED
 
-BOOK_KEYS = ("fortuna", "nike", "tipos", "synottip", "stake", "tipsport")
 # V1 import requires exactly its original six balances, including Stake.
-V2_BOOK_KEYS = (*BOOK_KEYS, "monacobet")
+BOOK_KEYS = ("fortuna", "nike", "tipos", "synottip", "stake", "tipsport")
+# Keep the persisted V2 ordering append-only for CHECK migrations.
+V2_BOOK_KEYS = tuple(dict.fromkeys((*BOOK_KEYS, *REGISTRY_KEYS.values())))
 
 _BOOK_ALIASES = {
     "fortuna": "fortuna", "fortunask": "fortuna",

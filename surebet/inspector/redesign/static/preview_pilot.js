@@ -1000,7 +1000,7 @@ export function normalizeSessionEntry(bookmaker, raw, nowRef = null, sessionBook
 export function deriveSessionResilienceDisplay(sessionObj, pilotStatus = null) {
   const sess = sessionObj && typeof sessionObj === "object" ? sessionObj : {};
   const isPilotBook = PILOT_BOOKS.includes(sess.bookmaker);
-  const hasAutoRelogin = (pilotStatus?.skBooks || AUTO_RELOGIN_BOOKS).includes(sess.bookmaker);
+  const hasAutoRelogin = (pilotStatus?.autoReloginBooks || AUTO_RELOGIN_BOOKS).includes(sess.bookmaker);
   if (!isPilotBook && sess.state === "inconclusive") {
     return {
       kind: "inconclusive",
@@ -1235,6 +1235,20 @@ export function buildKeepaliveFeedback(payload, targetBookmaker = null) {
   };
 }
 
+// Mirror execution/live_policy.py validation before displaying or confirming LIVE.
+function validLivePolicy(policy, liveBooks) {
+  const bounded = (n, min, max) => Number.isInteger(n) && n >= min && n <= max;
+  const record = (obj, count) => obj && typeof obj === "object" && !Array.isArray(obj) &&
+    Object.keys(obj).length === count;
+  return liveBooks.length > 0 && record(policy, 3) && bounded(policy.min_roi_bp, 100, 10000) &&
+    bounded(policy.global_eur, 0, 10000) && record(policy.books, liveBooks.length) &&
+    liveBooks.every(book => {
+      const row = policy.books[book];
+      return record(row, 4) && typeof row.enabled === "boolean" && bounded(row.daily, 1, 100) &&
+        bounded(row.max_eur, 2, 45) && bounded(row.exposure_eur, 0, 4500);
+    });
+}
+
 export function normalizePilotStatus(raw) {
   const data = raw && typeof raw === "object" ? raw : {};
   const mode = derivePilotMode(data);
@@ -1247,8 +1261,20 @@ export function normalizePilotStatus(raw) {
   const skBooks = [...new Set(skList.filter(b => b !== "Stake" && sessionBooks.includes(b)))];
   const bookLabels = Object.fromEntries(sessionBooks.map(b =>
     [b, typeof data.book_labels?.[b] === "string" ? data.book_labels[b] : b]));
-  const incompletePolicy = Boolean(data.live_policy && (!skBooks.length || !policyBooks ||
-    skBooks.length !== Object.keys(policyBooks).length || skBooks.some(b => !policyBooks[b])));
+  const needsPolicy = ["session_books", "sk_books", "book_labels", "live_books", "auto_relogin_books",
+    "enabled_books", "live_policy"].some(key => Object.hasOwn(data, key));
+  // Older payloads predate capability lists and only support the original SK adapters.
+  const capabilities = data.live_books === undefined
+    ? skBooks.filter(b => AUTO_RELOGIN_BOOKS.includes(b))
+    : Array.isArray(data.live_books) ? data.live_books : [];
+  const liveBooks = skBooks.filter(b => capabilities.includes(b));
+  const autoReloginBooks = Array.isArray(data.auto_relogin_books)
+    ? skBooks.filter(b => data.auto_relogin_books.includes(b)) : liveBooks;
+  const enabledBooks = needsPolicy ? liveBooks.filter(b => policyBooks?.[b]?.enabled === true) : PILOT_BOOKS;
+  const incompletePolicy = needsPolicy && (!validLivePolicy(data.live_policy, liveBooks) ||
+    capabilities.length !== liveBooks.length || (data.enabled_books !== undefined &&
+      (!Array.isArray(data.enabled_books) || data.enabled_books.length !== enabledBooks.length ||
+       enabledBooks.some(b => !data.enabled_books.includes(b)))));
 
   const rawSessions = data.sessions;
   const byBook = {};
@@ -1382,8 +1408,8 @@ export function normalizePilotStatus(raw) {
     dryRun: mode.isDryRun,
     todayCount,
     todayDryRunCount,
-    sessionBooks, skBooks, bookLabels, incompletePolicy,
-    livePolicy: data.live_policy, enabledBooks: data.enabled_books,
+    sessionBooks, skBooks, liveBooks, autoReloginBooks, bookLabels, incompletePolicy,
+    livePolicy: data.live_policy, enabledBooks,
     dailyLimit,
     maxStakeEur,
     allowUnverified,
@@ -1469,6 +1495,7 @@ export function evaluateLiveToggleGate(statusModel) {
 }
 
 export function buildLiveConfirmSummary(statusModel) {
+  if (statusModel?.incompletePolicy) return "Limity LIVE nie sú úplné. Obnov stav.";
   if (statusModel?.livePolicy) {
     const p = statusModel.livePolicy;
     const books = statusModel.skBooks || Object.keys(p.books);
@@ -3428,7 +3455,8 @@ export function createPilotController({
   let verifiedEdit = null;
 
   async function syncAccounts(book) {
-    if (maintenance || !isUnlocked()) return;
+    if (maintenance || !isUnlocked() || !status?.liveBooks.length || statusError || status.liveEnabled ||
+        busyAction || (book && !status.liveBooks.includes(book))) return;
     const epoch = gen;
     maintenance = true; syncMessage = 'Porovnávam s knihou…'; notify();
     try {
@@ -3446,13 +3474,14 @@ export function createPilotController({
 
   function renderSync() {
     if (!isUnlocked()) return null;
-    const disabled = !status || !status.skBooks.length || !!statusError || maintenance || !!busyAction || status.liveEnabled;
+    const disabled = !status || !status.liveBooks.length || !!statusError || maintenance || !!busyAction || status.liveEnabled;
     return h('section',{class:'p-pl-controls45','data-ledger-sync':'EUR'},
       h('h3','Pripravenosť účtov EUR'),
       h('p','Použije posledné prihlásené relácie do 10 minút. Rozdiel sa zapíše ako úprava knihy. Účty s otvorenou expozíciou sa preskočia. LIVE ostáva vypnutý.'),
       h('button',{type:'button',disabled,onclick:()=>syncAccounts()},'Načítať a aktivovať účty zo živých relácií'),
       h('div',{class:'p-pl-row46'},...(status?.skBooks || []).map(book=>
-        h('button',{type:'button',disabled,'data-sync-book':book,onclick:()=>syncAccounts(book)},bookLabel(status, book)))),
+        h('button',{type:'button',disabled:disabled || !status.liveBooks.includes(book),
+          'data-sync-book':book,onclick:()=>syncAccounts(book)},bookLabel(status, book)))),
       h('p',{role:'status'},syncMessage));
   }
 
@@ -3583,7 +3612,7 @@ export function createPilotController({
   }
 
   async function saveLimits() {
-    if (saving || !draft) return;
+    if (saving || !draft || !status || status.incompletePolicy || status.liveEnabled || statusError) return;
     const epoch = gen;
     saving = true;
     notify();
@@ -3602,6 +3631,11 @@ export function createPilotController({
   }
 
   function renderLimits(st) {
+    if (st.incompletePolicy) {
+      return h('section',{class:'p-pl-controls45','data-policy':'live'},
+        h('h3','LIVE · stávkovky a limity'), h('p',{role:'alert'},buildLiveConfirmSummary(st)),
+        ...st.skBooks.map(book => h('div',{'data-policy-book':book,'aria-disabled':'true'},bookLabel(st, book))));
+    }
     if (!st.livePolicy) return null;
     const policy = draft || structuredClone(st.livePolicy);
     function change(target,key,value) { target[key] = value; draft = policy; policyMessage = ''; }
@@ -3612,7 +3646,7 @@ export function createPilotController({
     return h('section',{class:'p-pl-controls45','data-policy':'live'},
       h('h3','LIVE · stávkovky a limity'),
       h('p','Predvoľba upraví počet stávok a spoločný vklad. Platí nižší limit dvojice. Najviac dve arbitráže na zápas. SYNOTtip iba druhý. Pri nejasnom výsledku STOP a ručná kontrola.'),
-      h('form',{onsubmit:e=>{e.preventDefault(); saveLimits();}},h('fieldset',{disabled:saving || st.liveEnabled || st.incompletePolicy || !!statusError},
+      h('form',{onsubmit:e=>{e.preventDefault(); saveLimits();}},h('fieldset',{disabled:saving || st.liveEnabled || !!statusError},
         ...[[5,25],[8,30],[10,35],[15,45]].map(([daily,max_eur],i)=>h('button',{type:'button',onclick:()=>{
           for (const row of Object.values(policy.books)) Object.assign(row,{daily,max_eur});
           draft=policy; policyMessage=''; notify();
@@ -3621,6 +3655,8 @@ export function createPilotController({
         ...st.skBooks.map(book => {
           const row = policy.books?.[book];
           const label = bookLabel(st, book);
+          if (!st.liveBooks.includes(book)) return h('div',{'data-policy-book':book,'aria-disabled':'true'},
+            `${label}: LIVE a synchronizácia účtu nie sú podporované.`);
           if (!row) return h('div',{'data-policy-book':book,role:'alert'},`${label}: chýbajú limity.`);
           return h('div',{'data-policy-book':book},
             h('label',h('input',{type:'checkbox',checked:row.enabled,onchange:e=>change(row,'enabled',e.target.checked)}),label),
@@ -3798,7 +3834,7 @@ export function createPilotController({
           h("span", {
             class: "p-pl-metric-pill",
             "data-pilot-metric": "max-stake",
-          }, st.livePolicy ? buildLiveConfirmSummary(st) : `Max vklad: ${maxStakeStr} €`),
+          }, st.livePolicy || st.incompletePolicy ? buildLiveConfirmSummary(st) : `Max vklad: ${maxStakeStr} €`),
           h("span", {
             class: `p-pl-metric-pill p-pl-warm-pill ${warmPoolToneCls} ${warmPoolDisp.state === "warming" ? "is-warming" : ""}`.trim(),
             "data-pilot-metric": "warm-pool",
