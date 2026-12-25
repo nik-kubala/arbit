@@ -127,7 +127,7 @@ Work through the steps in order; keep a todo per step. Do not ask the user what 
 
 ## Subagent orchestration
 
-Use OMP subagents when independent workstreams can
+Use subagents (see root `AGENTS.md` §5) when independent workstreams can
 materially improve implementation quality or speed.
 
 Consider delegating independent protocol research,
