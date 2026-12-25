@@ -43,6 +43,7 @@ from typing import Any, Callable, Mapping, Protocol, runtime_checkable
 from urllib.parse import parse_qsl, urlsplit
 from zoneinfo import ZoneInfo
 
+from ..bookmaker_registry import DISPLAY_NAMES, SK_BOOKS
 from ..execution.pilot_contracts import (
     LIVE_CAPABILITIES,
     AUTO_RELOGIN_BOOKMAKERS,
@@ -1138,6 +1139,9 @@ def _normalize_status_response(
         "session_action_active": bool(raw.get("session_action_active")),
         "allowed_pair": list(ALLOWED_BOOKMAKERS),
         "leg_order": list(ALLOWED_BOOKMAKERS),
+        "session_books": list(SESSION_BOOKMAKERS),
+        "sk_books": list(SK_BOOKS),
+        "book_labels": dict(DISPLAY_NAMES),
         "timezone": "Europe/Bratislava",
         "today_date": str(
             raw.get("today_date") or datetime.fromtimestamp(now_val, tz=BRATISLAVA_TZ).strftime("%Y-%m-%d")

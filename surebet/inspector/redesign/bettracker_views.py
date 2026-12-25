@@ -2,6 +2,7 @@
 import json
 from collections import defaultdict
 
+from ...bookmaker_registry import BOOK_KEYS, DISPLAY_NAMES, SK_BOOKS
 from .bettracker_commands import require, check_id
 from .bettracker_store import BetError
 
@@ -198,9 +199,12 @@ def overview(db, now, backed_up):
     from .bettracker_readiness import backup_metadata
     _, alerts = build_action_center(db, now, backed_up, accounts_rows=rows)
     bmeta = backup_metadata(None, now_us=now, backed_up=backed_up)
+    # Ručný panel EUR má historicky Tipsport na konci aj pri prázdnej knihe.
+    eur_books = [dict(id=b, book=BOOK_KEYS[b], label=DISPLAY_NAMES[b])
+                 for b in sorted(SK_BOOKS, key=lambda book: book == "TipsportSK")]
     return dict(as_of_us=now, mode='MANUAL', control=control['version'], stopped=bool(control['stopped']),
                 restore_pending=bool(control['restore_pending']), backup_verified=backed_up,
-                backup_meta=bmeta, accounts=rows,
+                backup_meta=bmeta, accounts=rows, eur_books=eur_books,
                 totals_by_currency=by_currency, alerts=alerts, last_seq=last_seq(db))
 
 
