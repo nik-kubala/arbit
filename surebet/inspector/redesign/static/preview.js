@@ -4,13 +4,15 @@ import { browseUrl, DEFAULT_FILTERS, episodeUrl, eventTitle, groupUrl, kindLabel
 import { calculator } from './preview_calc.js';
 import { supports, validPrices } from './optimizer.js';
 import { mount } from './bettracker.js';
-import { balanceTotal } from './bettracker_stats.js';
+import { mountAnalytics } from './analytics.js';
+import { mountOperatorProxy } from './operator_proxy.js';
 import {
   classifyFreshness, createHelperController, createPolicyController, filterArbRows, isEventLinkAllowed,
   legStornoTag, normalizeArbPayload, orderLegsForStorno, renderArbDetailBlocks, renderArbRowChips,
 } from './preview_arb.js';
 import { createArchiveSummaryBar, renderArchiveReturnBadge } from './preview_archive.js';
 import { createBetTrackerV2Controller } from './preview_bt.js';
+import { drawArtwork, updateTelemetry } from './obsidian.js';
 
 const $ = selector => document.querySelector(selector);
 const notice = $('#notice'), list = $('#list'), detail = $('#detail');
@@ -42,11 +44,13 @@ const BT_V2_VIEW_MAP = {
   'bt-statements': 'statements',
 };
 const href = key => 'static/preview.html#' + key;
+let analytics, closeProxy;
 let page, tracker, selected, shown, snapshot, arbPayload, liveSource = null;
 let rows = [], total, cursor, historyMode;
 let twoLegOnly = false, realizableOnly = false, presetsLoaded = false;
 let request = 0, filterTimer, expiry, refreshTimer, reading, nextRead = 0;
 
+drawArtwork($('#orbit'), $('#spectrum'));
 const meta = await api.get('/api/app/meta').catch(() => null);
 const trackerEnabled = meta?.preview_tracker === true;
 const bettrackerV2 = meta?.bettracker_v2 === true;
@@ -67,6 +71,7 @@ if (helperCtrl) render(helperStatusSlot, helperCtrl.renderStatusPill());
 function renderWalletV2(state) {
   const el = $('#wallet');
   if (!state || state.locked) {
+    analytics?.lock();
     el.href = href('tracker');
     el.dataset.locked = 'true';
     render(el, icon('lock'), h('span', 'BetTracker'), 'Zamknuté');
@@ -74,7 +79,7 @@ function renderWalletV2(state) {
   }
   el.href = href('bt-bankroll');
   el.dataset.locked = 'false';
-  render(el, icon('wallet'), h('span', 'Voľné'), state.label || 'Zostatky');
+  render(el, icon('wallet'), h('span', 'BetTracker'), 'Odomknuté');
 }
 
 const btV2Ctrl = bettrackerV2 ? createBetTrackerV2Controller({ onWalletChange: renderWalletV2 }) : null;
@@ -212,6 +217,8 @@ function showDetail(row) {
     }
     return;
   }
+  const changedSelection = shown?.row.key !== row.key;
+  const changedRoi = shown?.row.profit !== row.profit;
   detail.scrollTop = 0;
   const sport = sportInfo(row.event.sport);
   const stake = row.legs.every(leg => Number.isFinite(leg.stake)) ? row.legs.reduce((s, leg) => s + leg.stake, 0) : null;
@@ -251,8 +258,11 @@ function showDetail(row) {
       initialMode,
     });
   }
-  if (!matchMedia('(prefers-reduced-motion: reduce)').matches) detail.animate([
-    { opacity: .55, transform: 'translateY(5px)' }, { opacity: 1, transform: 'none' }], { duration: 210, easing: 'ease-out' });
+  if ((changedSelection || changedRoi) && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    const target = changedSelection ? detail : detail.querySelector('.totals strong');
+    target.animate([{ opacity: .55, transform: 'translateY(5px)' }, { opacity: 1, transform: 'none' }],
+      { duration: 210, easing: 'ease-out' });
+  }
 }
 
 function choose(row, active) {
@@ -336,7 +346,7 @@ function paint() {
 async function loadHistory(after = null) {
   const id = ++request, archive = page === 'archiv';
   if (after) list.querySelector('.more').disabled = true;
-  else { rows = []; message('Načítavam históriu…'); }
+  else { rows = []; message('Načítavam históriu…'); list.firstChild.classList.add('skeleton'); }
   try {
     const data = await api.get(archive ? browseUrl(filters(), after) : recentUrl());
     if (id !== request) return;
@@ -445,6 +455,7 @@ function applySnapshot() {
       }
     }
     updateNotice(state, rawStamp);
+    updateTelemetry($('#telemetry'), state, current.length, arbPayload);
     if (current.length) {
       if (historyMode) { ++request; clearFilters(); }
       historyMode = false;
@@ -464,6 +475,7 @@ function applySnapshot() {
     expiry = setTimeout(applySnapshot, Math.max(1, Math.ceil(end * 1000 - Date.now())));
   }
   updateNotice(state, snapshot?.as_of);
+  updateTelemetry($('#telemetry'), state, current.length);
   if (current.length) {
     if (historyMode) { ++request; clearFilters(); }
     historyMode = false;
@@ -549,7 +561,10 @@ book.append(...BOOK_ORDER.map(key => h('option', { value: key }, bookInfo(key).n
 search.oninput = order.onchange = $('#advanced').oninput = change;
 
 if (!trackerEnabled) delete pages.tracker;
-if (liveArbEnabled) pages.proxy = ['Proxy', 'chart'];
+if (liveArbEnabled) {
+  pages.analytika = ['Analytika', 'trend'];
+  pages.proxy = ['Proxy', 'server'];
+}
 $('#wallet').hidden = !trackerEnabled;
 render($('nav'), Object.entries(pages).map(([key, [title, name]]) => h('a', { href: href(key), dataset: { page: key } }, icon(name), title)));
 
@@ -558,7 +573,7 @@ if (bettrackerV2) {
   window.addEventListener('pagehide', () => { if (btV2Ctrl?.isUnlocked()) btV2Ctrl.lock(null); });
 } else {
   function wallet({ balances }) {
-    render($('#wallet'), icon('wallet'), h('span', 'Voľné'), balances ? fmt.eur(balanceTotal(balances).available) : 'Zostatky');
+    render($('#wallet'), icon('wallet'), h('span', 'BetTracker'), 'Účty');
   }
   shared.subscribe(wallet);
   if (trackerEnabled && !personal.includes(location.hash.slice(1))) api.get('/api/app/balances').then(data => {
@@ -573,6 +588,7 @@ async function route() {
   const title = pages[tab][0];
   document.title = title + ' · Surebet';
   $('h1').textContent = title;
+  $('#instrument').hidden = tab !== 'ponuky';
   for (const a of document.querySelectorAll('nav a')) {
     if (a.dataset.page === tab) a.setAttribute('aria-current', 'page');
     else a.removeAttribute('aria-current');
@@ -582,6 +598,10 @@ async function route() {
   clearTimeout(filterTimer);
   clearTimeout(expiry);
   helperCtrl?.stop();
+  analytics?.unmount();
+  analytics = null;
+  closeProxy?.();
+  closeProxy = null;
   tracker?.unmount();
   tracker = null;
   document.body.classList.remove('opened');
@@ -593,6 +613,7 @@ async function route() {
   $('#offers').hidden = !['ponuky', 'archiv'].includes(page);
   $('#calculator').hidden = tab !== 'vypocet';
   $('#tracker').hidden = tab !== 'tracker';
+  $('#analytics').hidden = tab !== 'analytika';
   $('#proxy').hidden = tab !== 'proxy';
   $('#proxy').replaceChildren();
   $('#stamp').hidden = notice.hidden = page !== 'ponuky';
@@ -604,7 +625,14 @@ async function route() {
     archiveSummary.hide();
     archiveSummarySlot.hidden = true;
   }
-  if (tab === 'proxy') return window.renderProxyView($('#proxy'));
+  if (tab === 'proxy') {
+    closeProxy = mountOperatorProxy($('#proxy'), { operator: liveArbEnabled });
+    return;
+  }
+  if (tab === 'analytika') {
+    analytics = mountAnalytics($('#analytics'), btV2Ctrl, meta?.pilot_available);
+    return;
+  }
   if (tab === 'tracker') {
     if (btV2Ctrl) {
       tracker = btV2Ctrl;

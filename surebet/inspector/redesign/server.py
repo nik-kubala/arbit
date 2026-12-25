@@ -21,6 +21,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, parse_qsl, urlencode, urlparse
 
+from ...bookmaker_registry import SESSION_BOOKS
+from ..analytics_overview import window_from_query
 from ...ingestion.deeplink import DEFAULT_CAPABILITIES, validate_bookmaker_url
 from ..archive_browse import END_KINDS, MAX_SEARCH_LEN, PHASES, STATES
 from . import admin_mock, arb_mock
@@ -47,7 +49,7 @@ VERSION = "redesign-preview/2"
 CONTENT_TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".mjs": "text/javascript; charset=utf-8",
                  ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png",
                  ".ttf": "font/ttf", ".woff2": "font/woff2"}
-LIVE_BOOKS = ("FortunaSK", "NikeSK", "Tipos", "Synottip", "Stake", "TipsportSK", "MonacoBetSK")
+LIVE_BOOKS = SESSION_BOOKS
 # Jediné cesty, ktoré sa smú preposlať na produkčný Inspector (čisté GET bez vedľajších účinkov).
 UPSTREAM_GET = ("/api/books", "/api/ops", "/api/host", "/api/servers", "/api/quality/history", "/api/bandwidth")
 LIVE_GET = frozenset(("/api/books", "/api/ops", "/api/host", "/api/servers", "/api/arb/history?limit=20",
@@ -215,6 +217,8 @@ def _preview_upstream_get_spec(target: str) -> tuple[str, float, bool] | None:
             raise ValueError("unexpected_query")
         ttl = 60.0 if path == "/api/execution-policy/presets" else 45.0 if path == "/api/arb-analytics" else 0.0
         return path, ttl, False
+    if path == "/api/analytics/overview":
+        return path + "?window=" + window_from_query(query), 0.0, False
     if path == "/api/analytics/scorecard":
         if not query:
             return path, 0.0, True
@@ -302,6 +306,8 @@ def _pilot_get_target(raw_target: str) -> tuple[str | None, bool]:
     segments = rel.split("/")
     if any(not seg or ".." in seg or seg == "." for seg in segments):
         raise ValueError("invalid_segment")
+    if segments == ["analytics"]:
+        return raw_path + "?window=" + window_from_query(raw_query), False
     if segments in (["status"], ["chrome-proxy"]):
         if sep or raw_query:
             raise ValueError("unexpected_query")

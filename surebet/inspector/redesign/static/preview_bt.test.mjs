@@ -85,7 +85,7 @@ describe("deriveBackupStatus", () => {
     );
     assert.equal(verified.modeLabel, "MANUAL_BACKUP_VERIFIED");
     assert.equal(verified.tone, "ok");
-    assert.equal(verified.labelSk, "Záloha overená (MANUAL_BACKUP_VERIFIED)");
+    assert.equal(verified.labelSk, "Záloha overená");
     assert.equal(verified.newExposureAllowed, true);
     assert.match(verified.detail, /book-20261215\.db/);
 
@@ -96,7 +96,7 @@ describe("deriveBackupStatus", () => {
     );
     assert.equal(factsOnly.modeLabel, "MANUAL_FACTS_ONLY");
     assert.equal(factsOnly.tone, "warn");
-    assert.equal(factsOnly.labelSk, "Iba evidencia (MANUAL_FACTS_ONLY)");
+    assert.equal(factsOnly.labelSk, "Iba evidencia");
     assert.equal(factsOnly.newExposureAllowed, false);
 
     const stopped = deriveBackupStatus(
@@ -106,7 +106,7 @@ describe("deriveBackupStatus", () => {
     );
     assert.equal(stopped.modeLabel, "STOPPED");
     assert.equal(stopped.tone, "bad");
-    assert.equal(stopped.labelSk, "Pozastavené (STOPPED)");
+    assert.equal(stopped.labelSk, "Pozastavené");
     assert.equal(stopped.newExposureAllowed, false);
 
     const restore = deriveBackupStatus(
@@ -774,9 +774,9 @@ describe("DOM rendering across all 5 Pro views, statement confirm & privacy wipe
       await new Promise((r) => setTimeout(r, 15));
 
       assert.equal(ctrl.isUnlocked(), true);
-      assert.match(root.textContent, /Záloha overená \(MANUAL_BACKUP_VERIFIED\)/);
+      assert.match(root.textContent, /Záloha overená/);
       assert.match(root.textContent, /4 \/ 4/);
-      assert.match(root.textContent, /2 040,00 €/);
+      assert.match(root.textContent, /zostatky skryté|Zostatky účtov sú skryté/i);
       assert.match(root.textContent, /Arsenal – Chelsea/);
       assert.match(root.textContent, /Otvorené/);
       assert.doesNotMatch(root.textContent, new RegExp(VALID_KEY, "i"));
@@ -790,7 +790,7 @@ describe("DOM rendering across all 5 Pro views, statement confirm & privacy wipe
       // 3. Bankroll view renders SVG lineChart & concentration
       await ctrl.mount(root, "bt-bankroll");
       assert.ok(root.find((e) => e.tagName === "SVG" && String(e.attrs.class || "").includes("chart")));
-      assert.match(root.textContent, /2 390,00 €/);
+      assert.match(root.textContent, /zostatky skryté|Zostatky účtov sú skryté/i);
       assert.match(root.textContent, /10,34 %/);
 
       // 4. Actions view renders manual guidance & zero auto-retry
@@ -853,7 +853,7 @@ describe("DOM rendering across all 5 Pro views, statement confirm & privacy wipe
       const mockFetch = async (url, init) => {
         if (init.method === "POST") posted.push({ url, body: JSON.parse(init.body) });
         if (url === "/api/bettracker/v2/overview") {
-          return jsonResponse(200, { stopped: false, backup_verified: true, accounts: [], totals_by_currency: [] });
+          return jsonResponse(200, { stopped: false, backup_verified: true, accounts: [], statement_books: [{book:"fortuna", label:"Fortuna"}], totals_by_currency: [] });
         }
         if (url === "/api/bettracker/v2/statements/preview") {
           return jsonResponse(200, {
@@ -1127,7 +1127,8 @@ describe("AG-REVIEW Round 1 regressions (P1-6, P1-8, P2-4..P2-7)", () => {
       assert.equal(res500.status, 500);
       assert.equal(ctrl.isUnlocked(), false);
       assert.ok(root.find((e) => e.attrs["data-bt-state"] === "locked"));
-      assert.match(root.textContent, /db_locked/);
+      assert.match(root.textContent, /HTTP 500/);
+      assert.doesNotMatch(root.textContent, /db_locked/);
       const submitBtn = root.find((e) => e.tagName === "BUTTON" && e.attrs.type === "submit");
       assert.equal(submitBtn.getAttribute("disabled"), null);
       assert.deepEqual(walletEvents.at(-1), { locked: true, availableMinor: null, currency: "EUR", label: "Zamknuté" });
@@ -1193,6 +1194,7 @@ describe("AG-REVIEW Round 1 regressions (P1-6, P1-8, P2-4..P2-7)", () => {
       }
       if (url === "/api/bettracker/v2/bankroll") {
         bankrollCalls += 1;
+        if (bankrollCalls === 1) return Promise.resolve(jsonResponse(200, { by_currency: [] }));
         return new Promise((resolve) => { resolveSlowBankroll = resolve; });
       }
       if (url === "/api/bettracker/v2/actions") {
@@ -1217,7 +1219,7 @@ describe("AG-REVIEW Round 1 regressions (P1-6, P1-8, P2-4..P2-7)", () => {
 
     // Trigger slow bankroll load
     const slowBankrollPromise = ctrl.mount(root, "bt-bankroll");
-    assert.equal(bankrollCalls, 1);
+    assert.equal(bankrollCalls, 2);
 
     // Switch immediately to Nedokončené (actions) via nav tab click -> fast 200
     const actionsTab = root.find((e) => e.attrs["data-bt-view"] === "bt-actions");
@@ -1326,7 +1328,7 @@ describe("AG-REVIEW Round 1 regressions (P1-6, P1-8, P2-4..P2-7)", () => {
     const ctrl = createBetTrackerV2Controller({ fetchFn: mockFetch, idleMs: 60_000 });
     await ctrl.mount(root, "tracker");
     await ctrl.unlockWithKey(VALID_KEY);
-    assert.match(root.textContent, /MANUAL_BACKUP_VERIFIED/);
+    assert.match(root.textContent, /Záloha overená/);
 
     // Switch to Bankroll (uses cached readiness on ordinary switch)
     await ctrl.mount(root, "bt-bankroll");
@@ -1344,7 +1346,7 @@ describe("AG-REVIEW Round 1 regressions (P1-6, P1-8, P2-4..P2-7)", () => {
     assert.ok(bankrollRefreshCalls.includes("/api/bettracker/v2/readiness"));
     assert.ok(bankrollRefreshCalls.includes("/api/bettracker/v2/overview"));
     assert.ok(bankrollRefreshCalls.includes("/api/bettracker/v2/daily"));
-    assert.match(root.textContent, /MANUAL_FACTS_ONLY/);
+    assert.match(root.textContent, /Iba evidencia/);
 
     // Also verify clicking "Obnoviť" while on Výpisy refreshes /readiness
     await ctrl.mount(root, "bt-statements");
@@ -1369,7 +1371,7 @@ describe("AG-REVIEW Round 1 regressions (P1-6, P1-8, P2-4..P2-7)", () => {
     const mockFetch = async (url, init) => {
       if (init.method === "POST") posted.push({ url, body: JSON.parse(init.body) });
       if (url === "/api/bettracker/v2/overview") {
-        return jsonResponse(200, { stopped: false, backup_verified: true, accounts: [], totals_by_currency: [] });
+        return jsonResponse(200, { stopped: false, backup_verified: true, accounts: [], statement_books: [{book:"fortuna", label:"Fortuna"}], totals_by_currency: [] });
       }
       if (url === "/api/bettracker/v2/statements/preview") {
         return jsonResponse(200, {

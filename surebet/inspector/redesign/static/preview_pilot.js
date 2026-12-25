@@ -3,6 +3,8 @@
 // všetky snímky obrazovky načítané cez Bearer fetch -> blob: URL s okamžitým revokeObjectURL() pri zamknutí.
 import { h, render, clear, fmt, ico, btn, bookBadge } from "./core.js";
 
+import { automationStrip } from "./analytics.js";
+import "./bettracker_eur_ledger.js";
 import { PILOT_BOOKS, WARM_BOOK_SHORT, AUTO_RELOGIN_BOOKS, BOOK_ALIASES } from "./session_books.js";
 export { PILOT_BOOKS, AUTO_RELOGIN_BOOKS };
 
@@ -1395,6 +1397,7 @@ export function normalizePilotStatus(raw) {
     todayDryRunCount,
     sessionBooks, skBooks, liveBooks, autoReloginBooks, bookLabels, incompletePolicy,
     livePolicy: data.live_policy, enabledBooks,
+    legRoles: data.leg_roles || {},
     dailyLimit,
     maxStakeEur,
     allowUnverified,
@@ -1469,7 +1472,7 @@ export function evaluateLiveToggleGate(statusModel) {
     } else if (blockers.includes("daily_limit_reached")) {
       reasonSk = BLOCKER_LABELS_SK.daily_limit_reached;
     } else if (blockers.length > 0) {
-      reasonSk = BLOCKER_LABELS_SK[blockers[0]] || `Aktivácia nie je možná (${blockers[0]}).`;
+      reasonSk = BLOCKER_LABELS_SK[blockers[0]] || "Aktivácia nie je možná. Skontrolujte účty a limity.";
     } else {
       reasonSk = "Aktivácia živého mikro-pilota momentálne nie je povolená.";
     }
@@ -1694,6 +1697,8 @@ export function createPilotController({
   fetchFn = null,
   onChange = null,
   onSynced = null,
+  getOverview = () => null,
+  diagnostics = false,
   onAuthRejected = null,
 } = {}) {
   let gen = 0;
@@ -1846,7 +1851,7 @@ export function createPilotController({
 
   function wipe() {
     gen += 1;
-    historySeq++; decisions = draft = null; filters = {}; routes = editing = verifiedEdit = null; syncMessage = routeMessage = ''; maintenance = saving = false; policyMessage = '';
+    summarySeq++; summary = undefined; draft = null; activePanel = "accounts"; routes = editing = verifiedEdit = null; syncMessage = routeMessage = ''; maintenance = saving = false; policyMessage = '';
     statusEpoch += 1;
     detailSeq += 1;
     abortPendingStatusRefresh();
@@ -1903,7 +1908,7 @@ export function createPilotController({
         abortErr.aborted = true;
         throw abortErr;
       }
-      throw err;
+      throw new Error("Spojenie so serverom zlyhalo.");
     }
     if (localGen !== gen || !isUnlocked()) {
       const err = new Error("Zamknuté");
@@ -1945,7 +1950,7 @@ export function createPilotController({
       throw err;
     }
     if (!res.ok) {
-      const msg = (data && (data.message || data.detail || data.error)) || `HTTP ${res.status}`;
+      const msg = `Požiadavka zlyhala (HTTP ${res.status}).`;
       const err = new Error(msg);
       err.status = res.status;
       err.data = data;
@@ -2062,8 +2067,9 @@ export function createPilotController({
   async function load({ includeAudits = true } = {}) {
     if (!isUnlocked()) return;
     if (includeAudits) {
-      await Promise.all([refreshStatus(), refreshAudits()]);
-      if (isUnlocked() && status?.livePolicy) await Promise.all([historyPage(), proxyAction()]);
+      const epoch = gen;
+      await Promise.all([refreshStatus(), diagnostics && refreshAudits(), refreshSummary()]);
+      if (epoch === gen && isUnlocked() && status?.livePolicy) await proxyAction();
     } else {
       await refreshStatus();
     }
@@ -3345,7 +3351,7 @@ export function createPilotController({
           h("span", { class: "p-pl-meta-val", "data-session-checked": "true" }, sess.lastCheckedText)),
         h("div", { class: "p-pl-meta-cell" },
           h("span", { class: "p-pl-meta-lbl" }, "Zostatok účtu"),
-          h("span", { class: "p-pl-meta-val num", "data-session-balance": "true" }, sess.balanceText))),
+          h("span", { class: "p-pl-meta-val num", "data-session-balance": "true" }, sess.loggedIn ? "••••" : "–"))),
       resilienceNode,
       sess.sessionStale
         ? h("div", { class: "p-pl-session-reason", "data-session-stale-hint": "true" },
@@ -3439,6 +3445,8 @@ export function createPilotController({
   let routes = null, maintenance = false, syncMessage = '', routeMessage = '', editing = null;
   let verifiedEdit = null;
 
+  const needsDryRun = 'Najprv zapnite DRY-RUN a počkajte na dokončenie podaní.';
+
   async function syncAccounts(book) {
     if (maintenance || !isUnlocked() || !status?.liveBooks.length || statusError || status.liveEnabled ||
         busyAction || (book && !status.liveBooks.includes(book))) return;
@@ -3447,11 +3455,12 @@ export function createPilotController({
     try {
       const {results} = await pilotRequest('POST','/api/pilot/sync-accounts',{body:book ? {book} : {}});
       if (epoch !== gen) return;
-      syncMessage = Object.entries(results).map(([bk,outcome])=>`${bk}: ${outcome === 'active' ? 'aktívny' :
+      syncMessage = Object.entries(results).filter(([bk])=>status.skBooks.includes(bk)).map(([bk,outcome])=>`${bookLabel(status, bk)}: ${outcome === 'active' ? 'aktívny' :
         outcome === 'skipped' ? 'preskočený' : 'nedostupný'}`).join(' · ');
       if (onSynced) await onSynced(); else await refreshStatus();
-    } catch {
-      if (epoch === gen) syncMessage = 'Synchronizácia nepotvrdená. Obnov údaje a skontroluj relácie.';
+    } catch (error) {
+      if (epoch === gen) syncMessage = error.data?.error === 'live_armed' ? needsDryRun :
+        'Synchronizácia nepotvrdená. Obnovte údaje a skontrolujte relácie.';
     } finally {
       if (epoch === gen) { maintenance = false; notify(); }
     }
@@ -3459,15 +3468,35 @@ export function createPilotController({
 
   function renderSync() {
     if (!isUnlocked()) return null;
-    const disabled = !status || !status.liveBooks.length || !!statusError || maintenance || !!busyAction || status.liveEnabled;
-    return h('section',{class:'p-pl-controls45','data-ledger-sync':'EUR'},
-      h('h3','Pripravenosť účtov EUR'),
-      h('p','Použije posledné prihlásené relácie do 10 minút. Rozdiel sa zapíše ako úprava knihy. Účty s otvorenou expozíciou sa preskočia. LIVE ostáva vypnutý.'),
-      h('button',{type:'button',disabled,onclick:()=>syncAccounts()},'Načítať a aktivovať účty zo živých relácií'),
-      h('div',{class:'p-pl-row46'},...(status?.skBooks || []).map(book=>
-        h('button',{type:'button',disabled:disabled || !status.liveBooks.includes(book),
-          'data-sync-book':book,onclick:()=>syncAccounts(book)},bookLabel(status, book)))),
-      h('p',{role:'status'},syncMessage));
+    const disabled = !status?.liveBooks.length || !!statusError || maintenance || !!busyAction || status.liveEnabled;
+    const overview = getOverview();
+    // The server clock can lead the browser. A fresh account must not look stale.
+    const nowUs = Math.max(Number(overview?.as_of_us) || 0, Date.now() * 1000);
+    const labels = {
+      missing: 'Chýba účet', not_active: 'Neaktívny', not_reconciled: 'Nezosúladený',
+      stale: 'Neaktuálny', ready: 'Pripravený', unknown: 'Neoverený',
+    };
+    return h('section', {class:'p-pl-controls45', 'data-ledger-sync':'EUR'},
+      h('div', {class:'obs-bar'}, h('h3', 'Pripravenosť účtov EUR'),
+        btn(maintenance ? 'Čakajte…' : 'Synchronizovať účty', {
+          cls:'primary', icon:'refresh', disabled, onClick:()=>syncAccounts(),
+        })),
+      h('p', 'Prihlásené relácie do 10 minút zosúladia a aktivujú účty. Rozdiel sa zapíše do knihy. Účty s otvorenou expozíciou sa preskočia.'),
+      h('div', {class:'obs-accounts'}, ...(status?.skBooks || []).map(book => {
+        const key = overview?.eur_books?.find(b => b.id === book)?.book;
+        const blocked = Object.keys(labels).find(code =>
+          status.enableLiveBlockers.includes(`ledger_account_${book}_${code}`));
+        const state = blocked || (key && Array.isArray(overview.accounts)
+          ? globalThis.BTEurLedger.bookStatus(overview.accounts, key, nowUs).state : 'unknown');
+        const session = status.sessions[book];
+        return h('div', {class:'obs-account'},
+          h('button', { type:'button', 'data-sync-book':book, onclick:()=>syncAccounts(book),
+            disabled:disabled || !status.liveBooks.includes(book),
+            'aria-label':'Synchronizovať účet ' + bookLabel(status, book) }, ico('refresh', {size:14}), bookLabel(status, book)),
+          h('span', {class:'pill ' + (state === 'ready' ? 'ok' : 'warn')}, labels[state]),
+          h('small', session?.sessionStale ? 'Staré prihlásenie' : session?.labelSk || 'Relácia neoverená'));
+      })),
+      h('p', {role:'status'}, syncMessage));
   }
 
   async function proxyAction(body = null) {
@@ -3486,7 +3515,8 @@ export function createPilotController({
     } catch (error) {
       if (epoch === gen) {
         verifiedEdit = null;
-        if (error.status === 409 && error.data?.detail) routeMessage = error.data.detail;
+        if (error.data?.error === 'live_armed') routeMessage = needsDryRun;
+        else if (error.status === 409) routeMessage = 'Trasa sa zmenila alebo je obsadená. Obnovte prehľad trás.';
         else { routes = null; routeMessage = 'Stav nepotvrdený. Obnov prehľad trás.'; }
       }
     } finally {
@@ -3500,8 +3530,8 @@ export function createPilotController({
     const protocol = h('select',{'aria-label':'Protokol'},choices.map(value=>h('option',{value},value.toUpperCase())));
     protocol.value = choices.includes(saved) ? saved : 'https';
     const input = (title,type='password')=>h('input',{type,required:!choices.includes(saved),autocomplete:'new-password','aria-label':title,placeholder:title});
-    const host=input('Hostiteľ'), port=input('Port','number'), user=input('Používateľ'), pass=input('Heslo');
-    port.min = '1'; port.max = '65535';
+    const host=input('Hostiteľ'), port=input('Port'), user=input('Používateľ'), pass=input('Heslo');
+    port.inputMode = 'numeric'; port.pattern = '[0-9]{1,5}';
     const epoch = gen, {spki,revision} = routes;
     const current = editing;
     return h('form',{onsubmit:async e=>{
@@ -3509,7 +3539,7 @@ export function createPilotController({
       const action = e.submitter?.dataset?.operation;
       if (!action || maintenance || epoch !== gen || editing !== current || routes?.revision !== revision) return;
       const bytes = new TextEncoder();
-      const plaintext = bytes.encode(JSON.stringify({scheme:protocol.value,host:host.value.trim(),port:port.valueAsNumber,
+      const plaintext = bytes.encode(JSON.stringify({scheme:protocol.value,host:host.value.trim(),port:port.value ? Number(port.value) : null,
         username:user.value,password:pass.value}));
       e.target.reset();
       try {
@@ -3523,7 +3553,7 @@ export function createPilotController({
       } catch {
         if (epoch === gen) { routeMessage='Šifrovanie zlyhalo. Údaje neboli odoslané.'; notify(); }
       } finally { plaintext.fill(0); }
-    }},h('strong',`Úprava trasy · týka sa: ${affected.join(', ')}`),
+    }},h('strong',`Úprava trasy · týka sa: ${affected.map(b => bookLabel(status, b)).join(', ')}`),
     h('p','Prázdne polia ponechajú uložené údaje. Pri zmene adresy, portu alebo protokolu zadajte meno aj heslo znova.'),
     protocol,host,port,user,pass,
     h('button',{type:'submit','data-operation':'validate'},'Iba overiť'),
@@ -3534,66 +3564,45 @@ export function createPilotController({
   function renderRoutes(st) {
     const disabled = maintenance || st.liveEnabled || !!busyAction || !!statusError;
     return h('section',{class:'p-pl-controls45','data-chrome-routes':'panel'},
-      h('h3','Automatizácia · Prehliadače a proxy'),
-      h('p','Odporúčame HTTPS. HTTP a SOCKS5 môžu prenášať prihlasovacie údaje bez šifrovania. DIRECT povoľuje iba správca. Neúspešný reštart zastaví slot.'),
+      h('h3','Trasy Chrome pre podávanie'),
+      h('p','Odporúčame HTTPS. HTTP a SOCKS5 môžu prenášať údaje bez šifrovania. Pri chybe sa prehliadač zastaví bez prechodu na DIRECT.'),
       h('button',{type:'button',disabled:maintenance,onclick:()=>{verifiedEdit=editing=null;routeMessage='';proxyAction();}},'Obnoviť trasy'),
       h('span',{role:'status'},routeMessage),
-      routes ? h('p',`Revízia ${routes.revision}`) : null,
-      ...Object.entries(routes?.routes || {}).map(([book,row])=>{
-        const missing = row.protocol === 'unconfigured';
+      !routes && !routeMessage ? h('p', maintenance ? 'Načítavam trasy…' : 'Trasy nie sú načítané.') : null,
+      ...st.skBooks.map(book=>{
+        const row = routes?.routes?.[book];
+        if (!row) return routes ? h('p', {class:'muted'}, bookLabel(st, book), ' · Trasa nedostupná') : null;
+        const protocol = ['https','http','socks5'].includes(row.protocol) ? row.protocol.toUpperCase() : null;
+        const direct = row.mode === 'direct' && row.protocol === 'direct';
+        const missing = !protocol && !direct;
         const edit = affected=>{verifiedEdit=null;editing={book,affected};notify();};
         const run=action=>proxyAction({action,book,affected:[book],revision:routes.revision});
         return h('div',{'data-route-book':book},h('div',{class:'p-pl-row46'},h('strong',bookLabel(st,book)),
-          h('span',`${row.alias} · ${row.protocol.toUpperCase()} · ${row.slot} · ${row.session} · ${row.validation}`),
+          h('span',{class:'obs-route'},protocol ? protocol + ' · ••••••' : direct ? 'DIRECT · správca' : 'Bez trasy'),
           h('span',{class:row.ready?'pill ok':'pill warn'},row.ready?'Pripravený':row.stopped?'STOP':'Nepripravený'),
           h('button',{disabled:disabled||missing||row.mode==='direct',onclick:()=>run('validate')},'Overiť'),
           h('button',{disabled:disabled||missing,onclick:()=>run('recycle')},'Reštartovať slot'),
           h('button',{disabled,onclick:()=>edit([book])},'Zmeniť trasu'),
-          row.affected.length>1 ? h('button',{disabled,onclick:()=>edit(row.affected)},'Upraviť zdieľaný profil') : null),
+          row.affected?.length>1 ? h('button',{disabled,onclick:()=>edit(row.affected)},'Upraviť zdieľaný profil') : null),
           verifiedEdit?.book===book && !disabled ? h('div',{},
-            h('span',`Overená zmena: ${verifiedEdit.affected.join(', ')} `),
+            h('span',`Overená zmena: ${verifiedEdit.affected.map(b=>bookLabel(st,b)).join(', ')} `),
             h('button',{type:'button',onclick:()=>proxyAction(verifiedEdit)},'Uložiť overenú trasu a reštartovať'),
             h('button',{type:'button',onclick:()=>{verifiedEdit=null;notify();}},'Zrušiť')) : null,
           editing?.book===book && !disabled ? (editing.form ??= editor(book,editing.affected)) : null);
-      }),
-      routes?.history?.length ? h('details',{},h('summary','Revízie trás'),...routes.history.map(r=>
-        h('p',`${new Date(r.at*1000).toLocaleString('sk')} · ${r.revision} · ${r.book} · ${r.state}`))) : null);
+      }));
   }
 
-  let draft = null, decisions = null;
-  let filters = {}, historySeq = 0, policyMessage = '', saving = false;
+  let draft = null, summary, summarySeq = 0, activePanel = "accounts";
+  let policyMessage = '', saving = false;
 
-  async function historyPage(offset = 0) {
-    const seq = ++historySeq;
-    const query = new URLSearchParams({ offset });
-    for (const [k,v] of Object.entries(filters)) if (v.trim()) query.set(k,v.trim());
-    try {
-      const page = await pilotRequest('GET', `/api/pilot/history?${query}`);
-      if (seq === historySeq) decisions = { ...page, offset };
-    } catch {
-      if (seq === historySeq) decisions = { failed: true };
-    }
-    if (seq === historySeq) notify();
+  function automation(window) {
+    return pilotRequest('GET', '/api/pilot/analytics?window=' + encodeURIComponent(window));
   }
 
-  function renderHistory() {
-    const page = decisions;
-    return h('section', {class:'p-pl-controls45','data-history':'automation'}, h('h3','História automatizácie'),
-    h('form', {onsubmit:e=>{e.preventDefault(); historyPage();}},
-      ...Object.entries({bookmaker:'Stávkovka',match:'Zápas',status:'Stav',reason:'Dôvod'}).map(([field,label])=>
-        h('label',label,h('input',{type:'search',maxlength:128,value:filters[field] || '',oninput:e=>{filters[field]=e.target.value;}}))),
-      h('button',{type:'submit'},'Filtrovať / obnoviť')),
-    page?.failed ? h('p',{role:'alert'},'História nie je dostupná.') : null,
-    page?.errors ? h('p',{role:'alert'},`Chyby zápisu: ${page.errors}`) : null,
-    page?.rows?.length === 0 ? h('p','Bez výsledkov.') : null,
-    h('div',{class:'p-pl-history46'},...(page?.rows || []).map(row=>h('details',{},
-      h('summary',`${new Date(row.last_at*1000).toLocaleString('sk')} · ${row.mode} · ${row.match_name} · ${row.market} · ${row.books} · ${row.result || row.status} · ${row.reason || '–'} ×${row.repeats}`),
-      ...(row.legs || []).map(leg=>h('div',{}, h('strong',leg.bookmaker),
-        ` · kurz ${leg.expected_odds ?? '–'} → ${leg.observed_odds ?? '–'} · centy ${leg.planned_cents ?? '–'} → ${leg.observed_cents ?? '–'} · ${leg.error || leg.outcome || leg.submit || '–'}`)),
-      row.proxy_revision ? h('p',`Revízia trasy: ${row.proxy_revision}`) : null,
-      h('pre',JSON.stringify(row,null,2))))),
-    page?.offset ? h('button',{onclick:()=>historyPage(page.offset-50)},'Predošlé') : null,
-    page?.more ? h('button',{onclick:()=>historyPage(page.offset+50)},'Ďalšie') : null);
+  async function refreshSummary() {
+    const seq = ++summarySeq;
+    const data = await automation('24h').catch(() => null);
+    if (seq === summarySeq) { summary = data; notify(); }
   }
 
   async function saveLimits() {
@@ -3621,7 +3630,7 @@ export function createPilotController({
         h('h3','LIVE · stávkovky a limity'), h('p',{role:'alert'},buildLiveConfirmSummary(st)),
         ...st.skBooks.map(book => h('div',{'data-policy-book':book,'aria-disabled':'true'},bookLabel(st, book))));
     }
-    if (!st.livePolicy) return null;
+    if (!st.livePolicy) return h('p', {class:'muted'}, 'Limity nie sú dostupné.');
     const policy = draft || structuredClone(st.livePolicy);
     function change(target,key,value) { target[key] = value; draft = policy; policyMessage = ''; }
     function field(target,key,label,min,max,scale=1) {
@@ -3630,7 +3639,7 @@ export function createPilotController({
     }
     return h('section',{class:'p-pl-controls45','data-policy':'live'},
       h('h3','LIVE · stávkovky a limity'),
-      h('p','Predvoľba upraví počet stávok a spoločný vklad. Platí nižší limit dvojice. Najviac dve arbitráže na zápas. SYNOTtip iba druhý. Pri nejasnom výsledku STOP a ručná kontrola.'),
+      h('p','Predvoľba zmení denné počty a spoločný vklad. Pre dvojicu platí nižší limit. Uloženie nezapína LIVE.'),
       h('form',{onsubmit:e=>{e.preventDefault(); saveLimits();}},h('fieldset',{disabled:saving || st.liveEnabled || !!statusError},
         ...[[5,25],[8,30],[10,35],[15,45]].map(([daily,max_eur],i)=>h('button',{type:'button',onclick:()=>{
           for (const row of Object.values(policy.books)) Object.assign(row,{daily,max_eur});
@@ -3644,10 +3653,11 @@ export function createPilotController({
             `${label}: LIVE a synchronizácia účtu nie sú podporované.`);
           if (!row) return h('div',{'data-policy-book':book,role:'alert'},`${label}: chýbajú limity.`);
           return h('div',{'data-policy-book':book},
-            h('label',h('input',{type:'checkbox',checked:row.enabled,onchange:e=>change(row,'enabled',e.target.checked)}),label),
+            h('label',h('input',{type:'checkbox',checked:row.enabled,onchange:e=>change(row,'enabled',e.target.checked)}),label,
+              st.legRoles[book] === 'LEG2_ONLY' ? h('span',{class:'pill warn'},'Iba 2. noha') : null),
             field(row,'daily','Denne',1,100), field(row,'max_eur','Spolu €',2,45),field(row,'exposure_eur','Expozícia €',0,4500));
         }),
-        h('button',{type:'submit'},'Uložiť limity'),h('button',{type:'button',onclick:()=>{draft=null; policyMessage=''; notify();}},'Zahodiť zmeny'))),
+        h('button',{type:'submit',class:'btn primary'},'Uložiť limity'),h('button',{type:'button',onclick:()=>{draft=null; policyMessage=''; notify();}},'Zahodiť zmeny'))),
       h('p',{role:'status'},policyMessage));
   }
 
@@ -3741,16 +3751,6 @@ export function createPilotController({
           }, "Spánkový pokoj do 08:00")
           : null));
 
-    const lastSkipRow = st.lastSkip
-      ? h("div", { class: "p-pl-last-skip", "data-pilot-last-skip": "true", "data-skip-reason": st.lastSkip.reasonCode },
-        h("span", { class: "p-pl-last-skip-lbl" }, "Posledná preskočená príležitosť:"),
-        h("strong", { class: "p-pl-last-skip-match" }, st.lastSkip.match),
-        st.lastSkip.roiText ? h("span", { class: "pill" }, st.lastSkip.roiText) : null,
-        h("span", { class: "pill warn" }, st.lastSkip.reasonLabelSk),
-        h("code", { class: "p-pl-last-skip-code" }, st.lastSkip.reasonCode),
-        h("span", { class: "p-pl-last-skip-time" }, st.lastSkip.skippedAtText))
-      : null;
-
     const warmPoolDisp = deriveWarmPoolDisplay(st.warmPool);
     const warmPoolToneCls = warmPoolDisp.tone === "ok"
       ? "is-warm-ok"
@@ -3805,9 +3805,6 @@ export function createPilotController({
               ico("warn", { size: 14 }),
               gate.reasonSk)
             : null)),
-      lastSkipRow,
-      ...(st.enableLiveBlockers || []).filter(b=>b.startsWith('ledger_')).map(b=>h('div',{role:'alert'},'LIVE blokované · účet EUR: '+b)),
-      renderSync(), renderLimits(st), renderRoutes(st), renderHistory(),
       h("div", { class: "p-pl-metrics-row" },
         h("div", { class: "p-pl-pills" },
           h("span", {
@@ -3929,7 +3926,7 @@ export function createPilotController({
     const sessionsGrid = h("div", { class: "p-pl-sessions-grid", "data-pilot-sessions-grid": "true" },
       ...st.sessionBooks.map((bk) => renderSessionCard(bk)));
 
-    const auditsBlock = h("div", { class: "p-pl-audits-block", "data-pilot-audits": "true" },
+    const auditsBlock = diagnostics && h("div", { class: "p-pl-audits-block", "data-pilot-audits": "true" },
       h("div", { class: "p-pl-audits-head" },
         h("div", null,
           h("h4", "História pokusov & klikov"),
@@ -3966,7 +3963,7 @@ export function createPilotController({
       h("div", { class: "p-pl-head" },
         h("div", { class: "p-pl-title-wrap" },
           h("h3", { class: "p-pl-title" }, "Automat · SK"),
-          h("p", { class: "p-pl-sub" }, "Relácie cez VNC (keep-alive s rozostupom) · DRY-RUN pre podporované dvojice SK stávkoviek · LIVE podľa limitov SK · forenzný audit klikov")),
+          h("p", { class: "p-pl-sub" }, "Výsledky za 24 hodín vrátane testov")),
         h("div", { class: "p-pl-head-controls" },
           h("span", {
             class: "p-pl-mode-badge",
@@ -4001,9 +3998,16 @@ export function createPilotController({
             onclick: () => { feedback = null; notify(); },
           }, ico("x", { size: 14 })))
         : null,
+      automationStrip(summary),
       controlStrip,
-      resilienceBar,
-      sessionsGrid,
+      h("div", {class:"segments obs-tabs", "aria-label":"Nastavenia automatizácie"},
+        Object.entries({ accounts:"Účty EUR", policy:"Limity LIVE", routes:"Trasy Chrome", sessions:"Relácie" })
+          .map(([key,label]) => h("button", {type:"button", "aria-current":activePanel === key ? "true" : null,
+            onclick:()=>{ activePanel = key; notify(); }}, label))),
+      h("div", {hidden:activePanel !== "accounts"}, renderSync()),
+      h("div", {hidden:activePanel !== "policy"}, renderLimits(st)),
+      h("div", {hidden:activePanel !== "routes"}, renderRoutes(st)),
+      h("div", {hidden:activePanel !== "sessions"}, resilienceBar, sessionsGrid),
       auditsBlock);
   }
 
@@ -4011,6 +4015,7 @@ export function createPilotController({
     load,
     refreshStatus,
     refreshAudits,
+    automation,
     renderSection,
     renderSync,
     renderCompactEmergencyStop,

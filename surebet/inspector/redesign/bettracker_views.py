@@ -205,6 +205,7 @@ def overview(db, now, backed_up):
     return dict(as_of_us=now, mode='MANUAL', control=control['version'], stopped=bool(control['stopped']),
                 restore_pending=bool(control['restore_pending']), backup_verified=backed_up,
                 backup_meta=bmeta, accounts=rows, eur_books=eur_books,
+                statement_books=[dict(book=key, label=DISPLAY_NAMES[b]) for b, key in BOOK_KEYS.items()],
                 totals_by_currency=by_currency, alerts=alerts, last_seq=last_seq(db))
 
 

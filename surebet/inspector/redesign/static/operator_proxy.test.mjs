@@ -11,6 +11,10 @@ assert.deepEqual(
 assert.deepEqual(
   buildProxyPayload("nike", { enabled: false, protocol: "http", host: "", port: "", username: " u ", password: "secret", clearCredentials: true }),
   { bookmaker: "nike", enabled: false, protocol: "http", host: "", port: null, username: "u", password: "secret", clear_credentials: true });
+for (const port of ["9090o", "host:9090", "-1", "1e3"]) {
+  assert.equal(JSON.parse(JSON.stringify(buildProxyPayload("nike", { port }))).port, port);
+}
+assert.equal(buildProxyPayload("nike", { port: " " }).port, null);
 assert.throws(() => buildProxyPayload("bad key!", {}), TypeError);
 assert.throws(() => buildProxyPayload("x", {}), TypeError);
 
@@ -26,9 +30,10 @@ assert.throws(() => proxyRows({ bookmakers: [{ protocol: "http" }] }), TypeError
 // 3) formátovanie testu a chýb
 assert.equal(formatTestResult(null), "zatiaľ netestované");
 assert.match(formatTestResult({ ok: true, latency_ms: 12, tested_at: 1700000000 }), /^OK \(12 ms\)/);
-assert.match(formatTestResult({ ok: false, error: "timeout" }), /^Zlyhalo timeout$/);
-assert.equal(proxyErrorText({ error: "proxy_host_required" }, 400), "proxy_host_required");
-assert.equal(proxyErrorText(null, 503), "HTTP 503");
+assert.match(formatTestResult({ ok: false, error: "proxy_timeout" }), /Čas spojenia/);
+assert.doesNotMatch(formatTestResult({ ok: false, detail:"PRIVATE_DETAIL", error:"PRIVATE_ERROR" }), /PRIVATE/);
+assert.equal(proxyErrorText({ error: "proxy_host_required", detail: "PRIVATE_DETAIL" }, 400), "Zadajte adresu proxy.");
+assert.match(proxyErrorText(null, 503), /HTTP 503/);
 
 class Element {
   constructor(tag) { this.tag = tag; this.children = []; this.style = {}; this.value = ""; }
@@ -58,7 +63,7 @@ test("operator tests unchecked proxy; resume confirms permission and sends only 
     ] }),
     fetchPost: async (url, body) => {
       posts.push([new URL(url).pathname, body]);
-      return { ok: false, detail: "Chyba 407" };
+      return { ok: false, error: "proxy_auth_required_407", detail:"PRIVATE_DETAIL" };
     },
   });
   await Promise.resolve();
@@ -80,5 +85,6 @@ test("operator tests unchecked proxy; resume confirms permission and sends only 
   await resume.click();
   assert.deepEqual(posts[2], ["/api/proxies/resume", { bookmaker: "monacobet", confirmed: true, revision: "123" }]);
   assert.match(root.text, /407/);
+  assert.doesNotMatch(root.text, /PRIVATE_DETAIL/);
   close();
 });

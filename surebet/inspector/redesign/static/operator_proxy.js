@@ -17,12 +17,14 @@ let closeCurrent;
 export function buildProxyPayload(bookmaker, form = {}) {
   const bk = String(bookmaker ?? "").trim().toLowerCase();
   if (!/^[a-z0-9_-]{2,32}$/.test(bk)) throw new TypeError("invalid_bookmaker_key");
+  const port = String(form.port ?? "").trim();
   const payload = {
     bookmaker: bk,
     enabled: !!form.enabled,
     protocol: form.protocol || "https",
     host: String(form.host ?? "").trim(),
-    port: form.port === "" || form.port == null ? null : Number(form.port),
+    // Null keeps the saved port. Send a mistyped one as is, so that the server rejects it.
+    port: port === "" ? null : /^\d+$/.test(port) ? Number(port) : port,
     username: String(form.username ?? "").trim() || null,
   };
   if (form.password) payload.password = form.password;
@@ -42,17 +44,35 @@ export function proxyRows(data) {
   return data.bookmakers;
 }
 
-export function formatTestResult(lt) {
-  if (!lt || typeof lt !== "object") return "zatiaľ netestované";
-  const head = lt.ok ? "OK" : "Zlyhalo";
-  const latency = isNum(lt.latency_ms) ? ` (${lt.latency_ms} ms)` : "";
-  const detail = lt.detail || lt.error || "";
-  const when = isNum(lt.tested_at) && lt.tested_at > 0 ? ` · ${fmt.dateTime(lt.tested_at)}` : "";
-  return `${head}${latency}${detail ? ` ${detail}` : ""}${when}`;
-}
+const errors = new Map(Object.entries({
+  proxy_auth_required_407: "Proxy odmietla prihlásenie (407).",
+  proxy_denied_403: "Proxy zamietla spojenie (403).",
+  proxy_timeout: "Čas spojenia vypršal.",
+  proxy_host_required: "Zadajte adresu proxy.",
+  proxy_host_invalid: "Skontrolujte adresu proxy.",
+  proxy_port_range: "Skontrolujte port.",
+  proxy_port_invalid: "Skontrolujte port.",
+  proxy_tls_error: "Skontrolujte protokol a certifikát.",
+  proxy_config_changed: "Nastavenia sa zmenili. Obnovte prehľad.",
+  proxy_or_stop_changed: "Stav obmedzenia sa zmenil. Obnovte prehľad.",
+  enter_both_credentials_or_clear: "Zadajte meno aj heslo alebo ich vymažte.",
+  proxy_service_unavailable: "Služba overenia nie je dostupná.",
+  proxy_required: "Najprv nastavte a zapnite proxy.",
+  proxy_dns_error: "Názov proxy sa nepodarilo overiť.",
+  proxy_tcp_unreachable: "Proxy nie je dostupná.",
+  socks5_auth_failed: "SOCKS5 odmietol prihlásenie.",
+}));
 
 export function proxyErrorText(data, status) {
-  return data?.detail || data?.error || `HTTP ${status}`;
+  return errors.get(data?.error) || (status ? `Požiadavka zlyhala (HTTP ${status}).` : "Skontrolujte nastavenia proxy.");
+}
+
+export function formatTestResult(lt) {
+  if (!lt || typeof lt !== "object") return "zatiaľ netestované";
+  const head = lt.ok === true ? "OK" : "Zlyhalo · " + proxyErrorText(lt);
+  const latency = isNum(lt.latency_ms) ? ` (${lt.latency_ms} ms)` : "";
+  const when = isNum(lt.tested_at) && lt.tested_at > 0 ? ` · ${fmt.dateTime(lt.tested_at)}` : "";
+  return head + latency + when;
 }
 
 export function mountOperatorProxy(root, { operator, inspectorOrigin, fetchGet, fetchPost } = {}) {
@@ -95,7 +115,7 @@ export function mountOperatorProxy(root, { operator, inspectorOrigin, fetchGet, 
     try {
       r = await fetch(path, {
         method: body === undefined ? "GET" : "POST",
-        cache: "no-store",
+        cache: "no-store", redirect: "error", credentials: "omit",
         signal: abort.signal,
         headers: body !== undefined ? { "Content-Type": "application/json" } : undefined,
         body: body !== undefined ? JSON.stringify(body) : undefined,
@@ -105,13 +125,13 @@ export function mountOperatorProxy(root, { operator, inspectorOrigin, fetchGet, 
       throw new Error("Inspector neodpovedal. Výsledok úkonu nie je známy.");
     }
     const data = await r.json().catch(() => null);
-    if (!r.ok) throw new Error(proxyErrorText(data, r.status));
+    if (!r.ok) return { ok:false, error:data?.error, status:r.status };
     return data;
   }
   const doGet = fetchGet ?? ((path) => defaultRequest(path));
   const doPost = fetchPost ?? ((path, body) => defaultRequest(path, body));
 
-  const wrap = h("div", { class: "ad-diag-list" });
+  const wrap = h("div", { class: "arb-in" });
   panel.append(wrap);
 
   function testLine(lt) {
@@ -121,7 +141,7 @@ export function mountOperatorProxy(root, { operator, inspectorOrigin, fetchGet, 
   }
 
   function bookCard(b) {
-    const status = h("span", { role: "status" }, testLine(b.last_test));
+    const status = h("span", { role: "status", class: "px-status" }, testLine(b.last_test));
     const setStatus = (node) => status.replaceChildren(node);
 
     const bk = b.bookmaker;
@@ -133,24 +153,20 @@ export function mountOperatorProxy(root, { operator, inspectorOrigin, fetchGet, 
     protocol.value = PROXY_PROTOCOLS.includes(b.protocol) ? b.protocol : "https";
 
     const host = h("input", { class: "input", type: "password", autocomplete: "off",
-      placeholder: b.has_address ? "ponechať" : "verejná adresa" });
-    const port = h("input", { class: "input", type: "number", min: "1", max: "65535",
-      placeholder: b.has_address ? "ponechať" : "8080" });
+      placeholder: b.has_address ? "••••••" : "Verejná adresa" });
+    const port = h("input", { class: "input", type: "password", inputmode: "numeric", autocomplete: "off",
+      placeholder: b.has_address ? "••••" : "Port" });
     const username = h("input", { class: "input", type: "password", autocomplete: "off" });
     // Heslo je vždy prázdne a type=password: prázdne pole = ponechať uložené heslo.
     const password = h("input", { class: "input", type: "password", autocomplete: "new-password",
       ...(b.has_credentials ? { placeholder: "••••••••" } : {}) });
 
-    const field = (label, control) => h("label", { class: "field" }, h("span", { class: "lbl" }, label), control);
-    const grid = h("div", { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(160px,1fr))", gap: "10px", alignItems: "end" } },
-      h("label", null, enabled, " Proxy zapnutá"),
-      field("Protokol", protocol),
-      field("Host", host),
-      field("Port", port),
-      field("Používateľ (voliteľné)", username),
-      field("Heslo (voliteľné, prázdne = ponechať)", password));
-
-    const box = h("fieldset", { style: { border: "none", margin: "0", padding: "0", minWidth: "0" } }, grid);
+    const field = (label, control) => h("label", { class: "px-field" }, label, control);
+    const grid = h("div", { class: "px-grid" },
+      h("label", {class:"px-chk"}, enabled, required ? "Povinná proxy" : "Použiť proxy"),
+      field("Protokol", protocol), field("Hostiteľ", host), field("Port", port),
+      field("Používateľ", username), field("Heslo", password));
+    const box = h("fieldset", { class: "px-fields" }, grid);
     const readForm = () => buildProxyPayload(bk, {
       config_revision: b.config_revision ?? null,
       enabled: enabled.checked, protocol: protocol.value, host: host.value,
@@ -160,7 +176,7 @@ export function mountOperatorProxy(root, { operator, inspectorOrigin, fetchGet, 
 
     const saveBtn = btn("Uložiť", { cls: "primary", icon: "check", onClick: () => act("save") });
     const testBtn = btn("Otestovať spojenie", { icon: "activity", onClick: () => act("test") });
-    const canResume = b.resume_allowed === true && !!b.revision;
+    const canResume = b.active_restriction === "ACCESS-STOP" && b.resume_allowed === true && !!b.revision;
     const resumeBtn = monaco && b.active_restriction
       ? btn("Overiť uloženú proxy a obnoviť zber", { disabled: !canResume, onClick: () => act("resume") }) : null;
     const clearBox = b.has_credentials
@@ -179,17 +195,22 @@ export function mountOperatorProxy(root, { operator, inspectorOrigin, fetchGet, 
         const payload = kind === "resume" ? { bookmaker: bk, confirmed: true, revision: b.revision } : readForm();
         const res = await doPost(`${origin}/api/proxies/${kind}`, payload);
         if (unmounted || request !== cardSeq) return;
-        if (kind !== "test" && res?.ok !== true) throw new Error(res?.detail || res?.error || "Úkon nebol potvrdený.");
+        if (res?.ok !== true && !res?.test) {
+          setStatus(h("span", { class: "pill bad" }, proxyErrorText(res, res?.status)));
+          return;
+        }
         if (kind === "save") { load(); return; } // reload zmaže pole hesla z DOM
         if (kind === "resume") {
           requested = true;
           setStatus(h("span", { class: "pill ok" }, "Žiadosť prijatá. O pár sekúnd znova otvorte Proxy a skontrolujte stav."));
           return;
         }
-        setStatus(testLine(res?.test || res || null));
+        const stored = res.config?.last_test;
+        const persisted = stored?.tested_at != null && stored.tested_at === res.test?.tested_at;
+        setStatus(h("span", persisted ? "Uložený test · " : "Dočasný test · ", testLine(res.test)));
       } catch (e) {
         if (unmounted || request !== cardSeq || abort.signal.aborted) return;
-        setStatus(h("span", { class: "pill bad" }, `Chyba: ${e?.message || e}`));
+        setStatus(h("span", { class: "pill bad" }, "Spojenie zlyhalo. Výsledok nie je potvrdený."));
       } finally {
         if (!unmounted && request === cardSeq) {
           box.disabled = false; saveBtn.disabled = false; testBtn.disabled = false;
@@ -199,43 +220,42 @@ export function mountOperatorProxy(root, { operator, inspectorOrigin, fetchGet, 
       }
     }
 
-    const route = b.effective_route || "neznáma";
-    const routePill = h("span", { class: `pill ${route === "direct" ? "" : route.startsWith("blocked:") ? "bad" : "ok"}` },
-      h("span", null, "Efektívna trasa: "), h("code", null, route));
-    const authNote = b.proxy_authorization_note || b.authorization_note || "";
-    const restr = b.active_restriction && !(bk === "tipos" && b.active_restriction === "ACCESS-STOP")
-      ? h("span", { class: "pill bad" }, `Obmedzenie: ${b.active_restriction} (zachované)`) : null;
-
-    return h("div", { class: "card card-pad" },
-      h("div", { style: { display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap", marginBottom: "8px" } },
-        h("h3", { style: { margin: "0" } }, b.bookmaker_name || bk, required ? " · iba proxy" : ""),
-        routePill,
-        b.has_address ? h("span", { class: "pill" }, "Adresa uložená (skrytá)") : null,
-        b.has_credentials ? h("span", { class: "pill ok" }, "Prihlasovacie údaje uložené (skryté)") : null,
-        restr),
-      authNote ? h("p", { class: "muted" }, authNote) : null,
-      monaco ? h("p", { class: "muted" }, "Uloženie samo neobnoví zber. Nová trasa sa použije po obnove alebo reštarte.") : null,
-      box,
-      h("div", { style: { marginTop: "10px", display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" } },
-        saveBtn, testBtn, resumeBtn,
-        clearBox ? h("label", { class: "muted" }, clearBox, " Vymazať uložené prihlasovacie údaje") : null,
-        h("span", { style: { flex: "1" } }),
-        status));
+    const viaProxy = b.effective_route === "proxy";
+    const direct = !required && !b.enabled && ["direct", "explicit-direct"].includes(b.effective_route);
+    const route = viaProxy ? "Proxy" : direct ? "DIRECT" : "Blokovaná";
+    const stop = b.active_restriction === "ACCESS-STOP";
+    const editor = h("div", { hidden:true, class:"px-editor" }, box,
+      h("div", {class:"px-actions"}, saveBtn,
+        clearBox ? h("label", {class:"px-chk"}, clearBox, "Odstrániť uložené prihlásenie") : null,
+        h("span", {class:"muted"}, "Prázdne polia ponechajú pôvodné údaje. Pri zmene adresy alebo protokolu zadajte aj nové prihlásenie.")));
+    const edit = btn("Upraviť", {onClick: () => {
+      editor.hidden = !editor.hidden;
+      edit.setAttribute("aria-expanded", String(!editor.hidden));
+      edit.textContent = editor.hidden ? "Upraviť" : "Zavrieť";
+    }});
+    edit.setAttribute("aria-expanded","false");
+    return h("article", { class:"card px-card", "data-proxy-book":bk },
+      h("div", { class:"px-head" },
+        h("h3", b.bookmaker_name || bk),
+        h("span", {class:"pill " + (viaProxy ? "ok" : direct ? "" : "bad")}, route),
+        stop ? h("span", {class:"pill bad"}, "ACCESS-STOP") :
+          b.active_restriction ? h("span", {class:"pill warn"}, "Obmedzenie prístupu") : null,
+        h("span", {class:"obs-route"}, b.has_address ? protocol.value.toUpperCase() + " · ••••••" : "Bez adresy"),
+        b.has_credentials ? h("span", {class:"muted"}, "Prihlásenie uložené") : null,
+        edit),
+      h("div", {class:"px-actions"}, testBtn, status),
+      resumeBtn ? h("div", {class:"px-actions"}, resumeBtn,
+        h("span", {class:"muted"}, "Obnova overí iba uloženú trasu. Samotné uloženie zber neobnoví.")) : null,
+      editor);
   }
 
   function intro(data) {
-    return h("div", { class: "card card-pad" },
-      h("h3", "Nezávislá proxy konfigurácia stávkoviek"),
-      h("p", { class: "muted" },
-        "Test vždy použije proxy, aj keď je vypnutá. Overí tunel na neutrálny cieľ bez kontaktovania stávkovky. Nastavenia nezmení. Pri nezmenenej zapnutej proxy uloží iba výsledok testu. Pri chybe sa trasa automaticky neprepne na DIRECT."),
-      h("p", { class: "muted" },
-        "Prázdne polia ponechajú uložené hodnoty. Pri zmene hostiteľa, portu alebo protokolu zadajte uložené meno a heslo znova alebo ich vymažte."),
-      h("p", { class: "muted" },
-        "Odporúčame HTTPS s overením certifikátu proxy. HTTP aj SOCKS5 prenášajú prihlasovacie údaje k proxy nešifrovane. SOCKS5 aj SOCKS5h používajú vzdialené DNS."),
-      h("p", { class: "muted" },
-        "SOCKS5 podpora: ",
-        h("span", { class: `pill ${data.socks5_supported ? "ok" : "warn"}` },
-          data.socks5_supported ? "dostupná (PySocks)" : "PySocks nenainštalovaný (SOCKS5 zlyhá fail-closed)")));
+    return h("section", { class:"card px-intro" },
+      h("div", {class:"obs-bar"}, h("h2", "Trasy zberu"),
+        btn("Načítať znova", {icon:"refresh", onClick:load})),
+      h("p", "Izolovaný test overí tunel bez kontaktovania stávkovky. Výsledok sa uloží iba pri nezmenenej zapnutej proxy."),
+      h("p", {class:"muted"}, "Odporúčame HTTPS. HTTP a SOCKS5 môžu prenášať údaje nešifrovane. Pri chybe sa trasa neprepne na DIRECT.",
+        data.socks5_supported === false ? " SOCKS5 nie je dostupný." : ""));
   }
 
   async function load() {
@@ -249,7 +269,7 @@ export function mountOperatorProxy(root, { operator, inspectorOrigin, fetchGet, 
     } catch (e) {
       if (unmounted || request !== seq || abort.signal.aborted) return;
       wrap.replaceChildren(h("div", { class: "card card-pad" },
-        h("p", { role: "alert" }, `Nepodarilo sa načítať /api/proxies: ${e?.message || e}`),
+        h("p", { role: "alert" }, "Nastavenia proxy sa nepodarilo načítať."),
         btn("Skúsiť znova", { icon: "refresh", onClick: () => load() })));
       return;
     }

@@ -14,8 +14,8 @@
   <link rel="stylesheet" href="static/preview_calc.css">
   <link rel="stylesheet" href="static/preview_bt.css">
   <link rel="stylesheet" href="static/preview_pilot.css">
+  <link rel="stylesheet" href="static/obsidian.css">
   <script src="static/shared/execution.js"></script>
-  <script src="static/shared/proxy.js"></script>
   <script src="static/shared/assisted.js"></script>
   <script src="static/shared/freshness.js"></script>
   <script type="module" src="static/preview.js"></script>
@@ -27,13 +27,29 @@
         <path fill="currentColor" d="M1 22 13 3h10L11 22zM11 31 23 12h10L21 31z"/>
       </svg>Surebet
     </a>
+    <div class="edition">Obsidian <span>03</span></div>
     <nav aria-label="Hlavné menu"></nav>
+    <div class="atlas" aria-hidden="true">
+      <canvas id="orbit" width="520" height="420"></canvas>
+      <span>Surebet Scanner</span>
+    </div>
     <a id="wallet" hidden href="static/preview.html#zostatky">Zostatky</a>
   </div></header>
   <main class="wrap">
     <div class="bar title"><h1>Arbitráže</h1><div class="title-meta"><div id="helperStatusSlot" hidden></div><div id="stamp"></div></div></div>
     <section id="offers">
-      <div id="notice" role="status"><i class="radar"></i>Načítavam aktuálne kurzy…</div>
+      <div id="instrument">
+        <div id="telemetry" aria-label="Prehľad PREMATCH" role="group" aria-busy="true">
+          <div><small>Ponuky</small><strong>–</strong></div>
+          <div><small>Počet skenov</small><strong>–</strong></div>
+          <div title="Súčet za jednotlivé stávkovky, nie počet jedinečných zápasov"><small>Udalosti PREMATCH</small><strong>–</strong></div>
+          <div id="distribution"></div>
+        </div>
+        <div class="signal">
+          <canvas id="spectrum" width="1440" height="240" aria-hidden="true"></canvas>
+          <div id="notice" role="status"><i class="radar"></i>Načítavam aktuálne kurzy…</div>
+        </div>
+      </div>
       <div id="archiveSummarySlot" hidden></div>
       <div class="bar tools">
         <h2 id="heading"></h2>
@@ -63,6 +79,7 @@
     </section>
     <section id="calculator" hidden></section>
     <section id="tracker" hidden></section>
+    <section id="analytics" hidden></section>
     <section id="proxy" hidden></section>
   </main>
 </body>

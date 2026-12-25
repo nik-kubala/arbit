@@ -12,6 +12,7 @@ import json
 import os
 from .. import execution_policy
 from .arb_analytics import analytics
+from . import analytics_overview
 from .bookmaker_scorecard import (
     ScorecardCache,
     _is_explicitly_unlocked as _bt_explicitly_unlocked,
@@ -620,6 +621,14 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
                 return self._json(200, data) if data is not None else self._json(404, {"error": "unknown_event"})
             if path == "/api/arb":
                 return self._arb_response()
+            if path == "/api/analytics/overview":
+                if not self._operator_ok():
+                    return self._json(403, {"error": "operator_origin"})
+                try:
+                    window = analytics_overview.window_from_query(url.query)
+                except ValueError:
+                    return self._json(400, {"error": "invalid_window"})
+                return self._json(200, analytics_overview.overview(_history_path(), hub, window, time.time()))
             if path == "/api/arb-analytics":
                 if not self._operator_ok():
                     return self._json(403, {"error": "operator_origin"})

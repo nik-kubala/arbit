@@ -739,7 +739,7 @@ describe("BetTracker + Pilot full lifecycle, VNC 2-step flow, E-STOP, forensic b
     const mockMetaFetch = async () => jsonResponse(200, { pilot_available: true });
 
     const root = dom.document.createElement("section");
-    const ctrl = createBetTrackerV2Controller({ fetchFn: mockFetch, metaFetchFn: mockMetaFetch, idleMs: 60_000 });
+    const ctrl = createBetTrackerV2Controller({ diagnostics: true, fetchFn: mockFetch, metaFetchFn: mockMetaFetch, idleMs: 60_000 });
     await ctrl.mount(root, "tracker");
     const unlockRes = await ctrl.unlockWithKey(VALID_KEY);
     assert.equal(unlockRes.ok, true);
@@ -750,7 +750,7 @@ describe("BetTracker + Pilot full lifecycle, VNC 2-step flow, E-STOP, forensic b
     assert.match(pilotSection.textContent, /VYPNUTÝ/);
     assert.match(pilotSection.textContent, /Dnes: 1 \/ 3 arbitráží/);
     assert.match(pilotSection.textContent, /Max vklad: 15 €/);
-    assert.match(pilotSection.textContent, /425,00 €/);
+    assert.match(pilotSection.textContent, /••••/);
     // Zero password inputs inside pilot section
     assert.equal(pilotSection.findAll((e) => e.tagName === "INPUT" && e.attrs.type === "password").length, 0);
 
@@ -781,7 +781,7 @@ describe("BetTracker + Pilot full lifecycle, VNC 2-step flow, E-STOP, forensic b
       "POST /api/pilot/session/NikeSK/login-stop",
       "POST /api/pilot/session/NikeSK/check",
     ]);
-    assert.match(root.textContent, /310,00 €/);
+    assert.equal(root.find(e => e.attrs["data-pilot-session"] === "NikeSK").find(e => e.attrs["data-session-balance"]).textContent, "••••");
 
     // 3. Toggle Live OFF -> ON opens explicit confirmation modal with required summary
     const liveSwitchReady = root.find((e) => e.attrs.id === "p-pl-live-switch");
@@ -1000,7 +1000,7 @@ describe("BetTracker + Pilot full lifecycle, VNC 2-step flow, E-STOP, forensic b
     };
 
     const root = dom.document.createElement("section");
-    const ctrl = createBetTrackerV2Controller({ fetchFn: mockFetch, pilotAvailable: true, idleMs: 60_000 });
+    const ctrl = createBetTrackerV2Controller({ diagnostics: true, fetchFn: mockFetch, pilotAvailable: true, idleMs: 60_000 });
     await ctrl.mount(root, "tracker");
     await ctrl.unlockWithKey(VALID_KEY);
 
@@ -1051,7 +1051,7 @@ describe("Offline reliability: status, audit list & image decoding", () => {
   const tick = () => new Promise((resolve) => setImmediate(resolve));
   const attr = (node, key, value) => node.find((e) => e.attrs[key] === value);
   const ready = () => makeStatusPayload({ nike: { status: "logged_in", logged_in: true } });
-  const pilotFor = (fetchFn) => createPilotController({ getAuthKey: () => VALID_KEY, fetchFn });
+  const pilotFor = (fetchFn, diagnostics = false) => createPilotController({ diagnostics, getAuthKey: () => VALID_KEY, fetchFn });
 
   function registryStatus() {
     const pair = ["MonacoBetSK", "Synottip"];
@@ -1154,7 +1154,7 @@ describe("Offline reliability: status, audit list & image decoding", () => {
     assert.deepEqual(scheme.childNodes.map(o=>o.value),['https','http','socks5']);
     scheme.value='socks5';
     const fields = form.findAll(e=>e.tagName==='INPUT');
-    fields[0].value='fixture.invalid'; fields[1].valueAsNumber=8000;
+    fields[0].value='fixture.invalid'; fields[1].value=8000;
     fields[2].value='marker'; fields[3].value='synthetic';
     form.reset=()=>{};
     const [submit] = form.listeners.get('submit');
@@ -1218,20 +1218,56 @@ describe("Offline reliability: status, audit list & image decoding", () => {
     pilot.wipe();
   }));
 
-  it('renders policy, prior attempts, route status and account controls immediately', withDomAndBlobMocks(async () => {
+  it('shows only aggregate automation KPIs alongside registry controls', withDomAndBlobMocks(async () => {
     const books = Object.fromEntries(['NikeSK','Tipos','Synottip','MonacoBetSK','TipsportSK','FortunaSK']
       .map(book=>[book,{enabled:true,daily:5,max_eur:25,exposure_eur:125}]));
-    const pilot = pilotFor(async url=>jsonResponse(200,url.includes('/history') ? {
-      rows:[{mode:'DRY_RUN',match_name:'Earlier fixture',legs:[],proxy_revision:'opaque-rev'}]
-    } : url.includes('chrome-proxy') ? {routes:{NikeSK:{protocol:'https',affected:['NikeSK']}}} :
-      url.includes('/status') ? {...ready(),live_policy:{books,min_roi_bp:100,global_eur:400}} : {items:[]}));
+    const calls = [];
+    const pilot = pilotFor(async url => {
+      calls.push(url);
+      if (url.includes('/analytics?')) return jsonResponse(200, {
+        available:true, window:'24h', completed:3, skipped:8, ended_before_submit:4,
+      });
+      if (url.includes('chrome-proxy')) return jsonResponse(200, {routes:{NikeSK:{
+        protocol:'https', affected:['NikeSK'], alias:'PRIVATE_DETAIL', validation:'PRIVATE_DETAIL',
+      }, Stake:{protocol:'https', affected:['Stake']}}});
+      return jsonResponse(200, {...ready(), leg_roles:{Synottip:'LEG2_ONLY'},
+        live_policy:{books,min_roi_bp:100,global_eur:400}});
+    });
     await pilot.load();
     const section = pilot.renderSection();
     for (const book of Object.keys(books)) assert.ok(attr(section,'data-sync-book',book));
     assert.ok(attr(section,'data-route-book','NikeSK'));
+    assert.equal(attr(section,'data-route-book','Stake'), null);
+    assert.equal(attr(section,'data-policy-book','Stake'), null);
     assert.match(attr(section,'data-policy','live').textContent,/Týždeň 4/);
-    assert.match(attr(section,'data-history','automation').textContent,/Earlier fixture.*opaque-rev/s);
+    assert.match(attr(section,'data-automation','24h').textContent,/Dokončené3Preskočené8Skončili pred podaním4/);
+    assert.ok(calls.includes('/api/pilot/analytics?window=24h'));
+    assert.equal(calls.some(url => /history|attempts|audits/.test(url)), false);
+    assert.equal(attr(section,'data-pilot-audits','true'), null);
+    assert.doesNotMatch(section.textContent, /PRIVATE_DETAIL|História automatizácie/);
+    assert.match(attr(section,'data-policy-book','Synottip').textContent, /Iba 2. noha/);
     assert.doesNotMatch(section.textContent,/Max vklad: 15/);
+    pilot.wipe();
+  }));
+
+  it('a server clock ahead of the browser does not mark a fresh account stale', withDomAndBlobMocks(async () => {
+    const as_of_us = (Date.now() + 60_000) * 1000;
+    const account = { book: 'nike', currency: 'EUR', scale: 2, status: 'active', reconciled_us: as_of_us };
+    const pilot = createPilotController({ getAuthKey: () => VALID_KEY, fetchFn: async () => jsonResponse(200, ready()),
+      getOverview: () => ({ as_of_us, accounts: [account], eur_books: [{ id: 'NikeSK', book: 'nike' }] }) });
+    await pilot.refreshStatus();
+    assert.match(pilot.renderSync().textContent, /NikeSKPripravený|NikéPripravený/);
+    pilot.wipe();
+  }));
+
+  it('explains that account sync needs DRY-RUN without echoing server detail', withDomAndBlobMocks(async () => {
+    const pilot = pilotFor(async url => url.endsWith('/sync-accounts')
+      ? jsonResponse(409, {error:'live_armed', detail:'PRIVATE_DETAIL'}) : jsonResponse(200, ready()));
+    await pilot.refreshStatus();
+    attr(pilot.renderSync(), 'data-sync-book', 'NikeSK').dispatch('click');
+    await tick();
+    assert.match(pilot.renderSync().textContent, /Najprv zapnite DRY-RUN/);
+    assert.doesNotMatch(pilot.renderSync().textContent, /PRIVATE_DETAIL/);
     pilot.wipe();
   }));
 
@@ -1267,7 +1303,7 @@ describe("Offline reliability: status, audit list & image decoding", () => {
     const section = pilot.renderSection();
     assert.equal(section.attrs["data-pilot-mode"], "unknown");
     assert.match(section.textContent, /NEOVERENÝ/);
-    assert.match(section.textContent, /platnú históriu/);
+    assert.match(section.textContent, /Súhrn automatizácie nie je dostupný/);
     assert.doesNotMatch(section.textContent, /Zatiaľ žiadne zaznamenané/);
     assert.equal(attr(section, "data-pilot-action", "emergency-stop").getAttribute("disabled"), null);
     for (const id of ["p-pl-live-switch", "p-pl-dryrun-switch", "p-pl-allow-unverified",
@@ -1385,7 +1421,7 @@ describe("Offline reliability: status, audit list & image decoding", () => {
         attempt_id: "att_decode",
         timeline: [{ step_seq: 1, action: "read", before_screenshot: "0001_before.png" }],
       });
-    });
+    }, true);
     await pilot.refreshAudits();
     const open = async () => {
       attr(pilot.renderSection(), "data-pilot-audit-id", "att_decode").dispatch("click");
@@ -1539,7 +1575,7 @@ describe("AG-REVIEW NO-GO remediation regressions (P1-1..P1-3 & P2-1..P2-5)", ()
       return jsonResponse(404, { error: "not_found" });
     };
     const root = dom.document.createElement("section");
-    const ctrl = createBetTrackerV2Controller({ fetchFn: mockFetch, pilotAvailable: true, idleMs: 60_000 });
+    const ctrl = createBetTrackerV2Controller({ diagnostics: true, fetchFn: mockFetch, pilotAvailable: true, idleMs: 60_000 });
     await ctrl.mount(root, "tracker");
     await ctrl.unlockWithKey(VALID_KEY);
     assert.match(root.textContent, /Vyžaduje ručný zásah/);
@@ -1664,6 +1700,7 @@ describe("AG-REVIEW NO-GO remediation regressions (P1-1..P1-3 & P2-1..P2-5)", ()
 
     const rootA = dom.document.createElement("section");
     const pilotA = createPilotController({
+      diagnostics: true,
       getAuthKey: () => VALID_KEY,
       fetchFn: mockFetchErr,
       onChange: () => { const s = pilotA.renderSection(); if (s) { rootA.childNodes = []; rootA.appendChild(s); } },
@@ -1744,7 +1781,7 @@ describe("AG-REVIEW NO-GO remediation regressions (P1-1..P1-3 & P2-1..P2-5)", ()
     btCtrl.unmount();
   }));
 
-  it("[R21.3] renders Test (DRY-RUN) toggle alongside live switch, toggles dry_run=true even with PHASE_B_LIVE_EXECUTION=0, and displays last_skip diagnostics", withDomAndBlobMocks(async (dom) => {
+  it("[R21.3] renders Test (DRY-RUN) toggle alongside live switch, toggles dry_run=true even with PHASE_B_LIVE_EXECUTION=0, and hides last_skip diagnostics", withDomAndBlobMocks(async (dom) => {
     const configCalls = [];
     let currentStatus = {
       ...makeStatusPayload({
@@ -1798,12 +1835,8 @@ describe("AG-REVIEW NO-GO remediation regressions (P1-1..P1-3 & P2-1..P2-5)", ()
     });
     await pilot.load({ includeAudits: false });
 
-    // Last skip diagnostics rendered cleanly
-    const skipEl = root.find((e) => e.attrs["data-pilot-last-skip"] === "true");
-    assert.ok(skipEl, "Posledná preskočená príležitosť must be rendered");
-    assert.equal(skipEl.attrs["data-skip-reason"], "diagnostic_identity");
-    assert.match(skipEl.textContent, /Vilnius Kibirkstis - Galatasaray/);
-    assert.match(skipEl.textContent, /diagnostic_identity/);
+    assert.equal(root.find(e => e.attrs["data-pilot-last-skip"]), null);
+    assert.doesNotMatch(root.textContent, /diagnostic_identity/);
 
     // Live switch disabled (PHASE_B_LIVE_EXECUTION=0), DRY-RUN switch enabled!
     const liveSw = root.find((e) => e.attrs.id === "p-pl-live-switch");
@@ -2316,10 +2349,7 @@ describe("R23: Owner Availability Active Hours UI & skip label", () => {
     const sleepPill = root.find((e) => e.attrs["data-pilot-metric"] === "active-hours-sleep");
     assert.ok(sleepPill);
     assert.match(sleepPill.textContent, /Spánkový pokoj do 08:00/);
-    const lastSkip = root.find((e) => e.attrs["data-pilot-last-skip"] === "true");
-    assert.ok(lastSkip);
-    assert.equal(lastSkip.attrs["data-skip-reason"], "outside_active_hours");
-    assert.match(lastSkip.textContent, /Mimo aktívnych hodín/);
+    assert.equal(root.find(e => e.attrs["data-pilot-last-skip"]), null);
 
     // Toggle OFF -> POST /api/pilot/config {active_hours_enabled: false}, sleep pill hides
     ahChk.checked = false;
@@ -2692,6 +2722,7 @@ describe("R24: Warm Pool status indicator & Millisecond Latency Waterfall", () =
 
     const root = dom.document.createElement("section");
     const pilot = createPilotController({
+      diagnostics: true,
       getAuthKey: () => VALID_KEY,
       fetchFn: mockFetch,
       onChange: () => {
@@ -2856,7 +2887,7 @@ describe("R25: Seven Slovak operator session cards (pair-only execution)", () =>
     const cards = root.findAll((e) => e.attrs["data-pilot-session"]);
     assert.deepEqual(cards.map((c) => c.attrs["data-session-book"]), [...SESSION_BOOKS]);
     const card = (bk) => root.find((e) => e.attrs["data-pilot-session"] === bk);
-    assert.equal(card("Tipos").find((e) => e.attrs["data-session-balance"] === "true").textContent, "1 234,00 €");
+    assert.equal(card("Tipos").find((e) => e.attrs["data-session-balance"] === "true").textContent, "••••");
     assert.equal(card("Synottip").attrs["data-session-status"], "inconclusive");
     assert.match(card("Synottip").textContent, /Neoverené/);
     assert.equal(root.find((e) => e.attrs["data-warm-scope"])?.attrs["data-warm-scope"], "sk");
@@ -2880,7 +2911,7 @@ describe("R25: Seven Slovak operator session cards (pair-only execution)", () =>
     await new Promise((r) => setTimeout(r, 25));
     const paths = calls.filter((c) => c.method === "POST").map((c) => c.url);
     assert.deepEqual(paths.slice(-2), ["/api/pilot/session/Tipos/login-stop", "/api/pilot/session/Tipos/check"]);
-    assert.equal(card("Tipos").find((e) => e.attrs["data-session-balance"] === "true").textContent, "1 234,00 €");
+    assert.equal(card("Tipos").find((e) => e.attrs["data-session-balance"] === "true").textContent, "••••");
     assert.match(root.textContent, /VNC zastavené · Tipos: Prihlásený/);
     assert.equal(root.find((e) => e.attrs.id === "p-pl-live-switch").getAttribute("disabled"), null);
 
@@ -3089,6 +3120,7 @@ describe("R34c: attempt outcome categories, filters and summary metrics", () => 
   it("shows badge, failing leg, both leg times and sends category + bookmaker filters", withDomAndBlobMocks(async () => {
     const urls = [];
     const pilot = createPilotController({
+      diagnostics: true,
       getAuthKey: () => VALID_KEY,
       fetchFn: async (url) => {
         urls.push(url);

@@ -389,6 +389,21 @@ describe('DOM rendering: renderArchiveReturnBadge & createArchiveSummaryBar', ()
     assert.equal(bar.el.querySelectorAll('.p-arch-chip').length, 3);
   });
 
+  it('shows analytics while scorecard is pending and never revives a closed archive', async () => {
+    let finish;
+    const slow = new Promise(resolve => { finish = resolve; });
+    const bar = createArchiveSummaryBar({ fetchJson: url => url === SCORECARD_URL ? slow : SAMPLE_ANALYTICS });
+    const loading = bar.load();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(bar.el.hidden, false);
+    assert.match(bar.el.textContent, /2,48 %/);
+    assert.doesNotMatch(bar.el.textContent, /68,8 %/);
+    bar.hide();
+    finish(SAMPLE_SCORECARD);
+    assert.equal(await loading, null);
+    assert.equal(bar.el.hidden, true);
+  });
+
   it('renders scorecard-only bookmaker fallback cleanly when arb-analytics fails', async () => {
     const bar = createArchiveSummaryBar({
       fetchJson: async url => {
