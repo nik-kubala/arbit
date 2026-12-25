@@ -631,9 +631,15 @@ class ArbRevalidator:
         """Zapíše výsledok len ak je job stále aktuálnou generáciou; inak vráti aktuálny záznam.
         Nikdy nevyrobí falošné potvrdenie pre starší/súbežný job (baseline #5)."""
         with self._lock:
+            current_result = None
             if self._generations.get(rec.opp_key, 0) != generation:
                 cur = self._records.get(rec.opp_key)
-                return cur.to_dict() if cur is not None else rec.to_dict()
+                current_result = cur.to_dict() if cur is not None else rec.to_dict()
+                # Only a diagnostic copy may leave the generation fence.
+                rec = replace(rec)
+                status, reason = "superseded", "generation_superseded"
+                confirmed_profit = estimated_profit = None
+                quotes_fresh = guarantee_verified = False
             rec.completed_at = completed_at
             rec.force_fresh = force_fresh
             rec.high_roi_review_id = review_id
@@ -656,7 +662,7 @@ class ArbRevalidator:
                 self._stats["invalidated"] += 1
             result = rec.to_dict()
         self._emit_transition(rec)
-        return result
+        return current_result if current_result is not None else result
 
     def _stamp_timings(self, rec: RevalidationRecord, leg_statuses: list[dict[str, Any]],
                        *, collector_override_ms: float | None = None) -> None:
@@ -1075,7 +1081,7 @@ class ArbRevalidator:
                 return self._finish_record(
                     rec, generation, status=STATE_INVALIDATED, reason=f"error:{type(e).__name__}",
                     completed_at=self._clock(), force_fresh=bool(force), review_id=None,
-                    leg_statuses=list(rec.legs), confirmed_profit=None, allocation=None)
+                    leg_statuses=[], confirmed_profit=None, allocation=None)
             except Exception:
                 return rec.to_dict()
         finally:

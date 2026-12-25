@@ -2434,6 +2434,18 @@ class ArbSearch:
         return stats, self._archive_health()
 
     def _on_revalidation_transition(self, reval: dict) -> None:
+        # A completed job can lose its episode or fingerprint while fetching.
+        # Archive/dispatch fences still apply. Keep its timings under the original
+        # episode only, outside _lock and off the path to a fresh pilot snapshot.
+        dispatcher = getattr(self, "pilot_dispatcher", None)
+        try:
+            if reval.get("status") != "superseded":
+                self._apply_revalidation_transition(reval)
+        finally:
+            if dispatcher is not None:
+                dispatcher.record_revalidation(reval)
+
+    def _apply_revalidation_transition(self, reval: dict) -> None:
         """Trvalý zápis významného revalidation prechodu cez `history.write`.
         Jeden _lock cez fence+snapshot+enqueue+dedup commit: gate-stop/fatal
         close_all (tiež _lock) nemôže terminálnu dávku predbehnúť; run sa
@@ -2611,6 +2623,17 @@ class ArbSearch:
         nové triggery/manuálne sync), nie tu a nie pre už prijaté callbacky."""
         if not changes:
             return
+        dispatcher = getattr(self, "pilot_dispatcher", None)
+        if dispatcher is not None:
+            for key, opp in changes:
+                if (key == "A" and opp["state"] == "invalid" and opp.get("invalid_at") is not None
+                        and not opp.get("preliminary") and not opp.get("live")):
+                    try:
+                        enqueue = getattr(dispatcher, "enqueue_ended", None)
+                        if enqueue is not None:
+                            enqueue(opp)
+                    except Exception as exc:
+                        log.warning("Pilot episode enqueue failed: %s", type(exc).__name__)
         with self._stats_lock:
             for key, opp in changes:
                 if opp["state"] != "active" and not opp.get("preliminary"):

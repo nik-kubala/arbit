@@ -335,6 +335,8 @@ def test_stop_race_generation_and_fail_closed():
         hub.fixtures[("BookA" if fid == "f1" else "BookB", "prematch", fid)] = Fixture(
             fid, "ev", "soccer", now, 3600.0, (m,), sport="soccer", home="H", away="A", start=start, complete=True)
     rev = reval_mod.ArbRevalidator(hub, clock=clock, auto_enabled=True)
+    completed = []
+    rev.set_transition_hook(completed.append)
     opp = {"key": "opp-stop", "live": False, "profit": 3.0, "market": "h2h", "settlement": "verified", "klass": "confirmed", "stake": 100.0, "event": {"sport": "tennis"}, "legs": [
         {"bookmaker": "BookA", "source": "prematch", "fixture": "f1", "market_id": "m1",
          "selection_id": "s1", "price": 2.20, "outcome": "home", "updated": now},
@@ -345,14 +347,26 @@ def test_stop_race_generation_and_fail_closed():
     # Newer manual generation supersedes the in-flight background job.
     manual_result = {}
     th = threading.Thread(target=lambda: manual_result.update(rev.revalidate_sync(opp, None, now=now, force=True)))
-    th.start()
-    time.sleep(0.2)
-    hub.release.set()
-    th.join(timeout=10)
+    manual_started = threading.Event()
+    run_job = rev._run_job
+
+    def run_manual(*args):
+        manual_started.set()  # revalidate_sync has already installed generation 2
+        return run_job(*args)
+
+    with patch.object(rev, "_run_job", run_manual):
+        th.start()
+        try:
+            assert manual_started.wait(5)
+        finally:
+            hub.release.set()
+            th.join(timeout=10)
     assert manual_result.get("status") == "confirmed", manual_result
     rev.close(wait=True, timeout=5)
     final = rev.state_for("opp-stop")
     assert final["status"] == "confirmed" and final["generation"] >= 2, final
+    assert sorted((r["generation"], r["status"]) for r in completed) == [(1, "superseded"), (2, "confirmed")]
+    assert all(r["timings"]["total_ms"] >= 0 for r in completed)
 
     # Fail-closed stop: worker thread that ignores stop -> False, no history close.
     class FakeThread:

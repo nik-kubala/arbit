@@ -373,6 +373,35 @@ class PilotRoutesTest(unittest.TestCase):
         )
         return auth_file, store, wrapper, bridge, audit_dir, routes
 
+    def test_history_keeps_late_refresh_on_original_episode_without_raw_errors(self):
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        _, store, _, _, _, routes = self._make_stack(Path(root))
+        now = 1797424230.
+        legs = [{"bookmaker": "Tipos"}, {"bookmaker": "Synottip"}]
+        for since in (now, now + 3):
+            store.decision("same", since, "AUTO", "DETECTED", "", since, "", "h2h", legs)
+        job = dict(opp_key="same", episode_since=now, generation=1, requested_at=now + 1)
+        store.record_revalidation(dict(job, status="invalidated", reason="Tipos:timeout",
+                                       timings={"total_ms": 4000, "completed_at": now + 5},
+                                       legs=[dict(legs[0], status="timeout", error="gateway_deadline_exceeded"),
+                                             dict(legs[1], status="error", error="Exception: PRIVATE_DETAIL")]))
+        store.record_revalidation(dict(job, status="refreshing"))
+        with _running_server(routes) as port:
+            url = "/api/pilot/history?status=DETECTED"
+            for suffix in ("", "&include_revalidations=0"):
+                status, _, raw = _call(port, "GET", url + suffix, headers=GET_CREDS)
+                self.assertEqual(status, 200)
+                self.assertNotIn(b"revalidations", raw)
+            self.assertEqual(_call(port, "GET", url + "&include_revalidations=2", headers=GET_CREDS)[0], 400)
+            status, _, raw = _call(port, "GET", url + "&include_revalidations=1", headers=GET_CREDS)
+        self.assertEqual(status, 200)
+        self.assertNotIn(b"PRIVATE_DETAIL", raw)
+        new, old = json.loads(raw)["rows"]
+        self.assertEqual(new["revalidations"], [])
+        result, = old["revalidations"]
+        self.assertEqual((result["reason"], result["timings"]["total_ms"]), ("Tipos:timeout", 4000))
+        self.assertEqual(result["legs"][0]["error"], "gateway_deadline_exceeded")
+
     def test_route_maintenance_and_sync(self):
         from unittest.mock import Mock
         client = Mock()

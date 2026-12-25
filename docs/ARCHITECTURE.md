@@ -306,3 +306,24 @@ V BetTrackeri sa každý prijatý tiket počíta raz. Dvojica potrebuje dve voľ
 Alternatíva s rôznymi stávkovkami musí prejsť vlastným overením. Poradie podľa `static/assisted.js` vyjadruje podmienky storna, nie záruku. `static/execution.js` je spoločná kalkulačka pre Inspector a lokálny HUD. Strop 4,13 € dovolí navrhnúť najviac 4 celé eurá. Už prijatú sumu nemení. Pri zmene kurzu skontroluj oba scenáre vrátane najhoršieho výsledku. Záporný alebo nulový výsledok nie je surebet. Podanie, overenie prijatia a prípadné storno robí človek.
 
 `GET /api/arb-analytics` číta históriu na vyžiadanie bez spúšťania revalidácie. ROI príležitostí nie je účtovný zisk. Súkromný denný prehľad používa samostatné rozhranie BetTrackera; nezverejňuje zostatky v stave arbitráží.
+
+## Pilot · história revalidácie PREMATCH
+
+`GET /api/pilot/history?status=DETECTED` zobrazuje detekcie dráhy A. `repeats` počíta
+snímky, `first_at` a `last_at` ohraničujú ich interval. Počas `refreshing` dispečer
+stiahne predchádzajúci dôkaz. Až nový platný dôkaz pre oba výbery umožní vyhodnotiť
+pokus. Po skončení epizódy je v histórii `AUTO · ENDED` s príčinou z Inspectora
+(napr. `price_changed`). Výsledok pokusu a jeho čas ukončenia určuje `result` a
+`finished_at`; ďalšia obnova kurzov ho nemení.
+
+Diagnostiku sprístupní iba parameter `include_revalidations=1`. Každých 256 zápisov
+sa odstránia úlohy staršie ako 30 dní a ponechá sa najviac 100 000 najnovších úloh.
+Pole `revalidations` pri detekcii obsahuje posledných 20 úloh tej istej epizódy
+od najnovšej (`revalidations_more` označuje staršie). Všetky uložené úlohy sú
+v `pilot_state.sqlite3` v tabuľke `pilot_revalidations` podľa `episode_id`,
+`requested_at` a `generation`. `timings` obsahuje časy požiadavky, prevzatia a
+dokončenia, čakanie vo fronte, čas zberačov a celkové trvanie. `legs` obsahuje
+stav a časovanie každého výberu, `reason` dôvod výsledku. Úloha, ktorú počas
+spracovania nahradila novšia generácia, končí ako `superseded`. Aj oneskorený výsledok
+patrí pôvodnej epizóde a sám osebe neoprávňuje vykonanie pokusu. Staršie záznamy
+`AUTO · SKIP · revalidation_pending` ostávajú bez spätnej rekonštrukcie.

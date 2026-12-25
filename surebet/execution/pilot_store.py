@@ -193,6 +193,11 @@ _PILOT_DDL: tuple[str, ...] = (
         first_at REAL NOT NULL,last_at REAL NOT NULL,repeats INTEGER NOT NULL,
         match_name TEXT NOT NULL,market TEXT NOT NULL,books TEXT NOT NULL,legs TEXT NOT NULL,
         ledger_op_id TEXT, UNIQUE(episode_id,attempt_id,mode,status,reason,config_hash,legs)) STRICT""",
+    """CREATE TABLE IF NOT EXISTS pilot_revalidations(
+        episode_id TEXT NOT NULL, requested_at REAL NOT NULL, generation INTEGER NOT NULL,
+        status TEXT NOT NULL, reason TEXT, timings TEXT NOT NULL, legs TEXT NOT NULL,
+        PRIMARY KEY(episode_id,requested_at,generation)) STRICT""",
+    "CREATE INDEX IF NOT EXISTS pilot_revalidations_requested ON pilot_revalidations(requested_at)",
     "CREATE TABLE IF NOT EXISTS pilot_sync_epoch(id INTEGER PRIMARY KEY CHECK(id=1), cutoff REAL NOT NULL) STRICT",
     "CREATE TABLE IF NOT EXISTS pilot_routes(attempt_id TEXT PRIMARY KEY,proxy_revision TEXT NOT NULL) STRICT",
     'CREATE INDEX IF NOT EXISTS pilot_decisions_time ON pilot_decisions(last_at DESC)',
@@ -349,6 +354,11 @@ def _is_printable_text(value: str, max_len: int = 256) -> bool:
     return all(ord(ch) >= 32 and ord(ch) != 127 for ch in value)
 
 
+_REVALIDATION_LIMIT = 100_000
+_REVALIDATION_PRUNE_INTERVAL = 256
+_REVALIDATION_TTL = 30 * 86400
+
+
 class PilotStore:
     """SQLite WAL durable state store for R21 micro-pilot configuration, sessions, halts, and daily cap."""
 
@@ -373,6 +383,7 @@ class PilotStore:
         self._env = env
         self._clock = clock or time.time
         self._lock = threading.RLock()
+        self._revalidation_writes = 0
 
         if not self._is_memory:
             _ensure_private_path(Path(self.db_path))
@@ -1972,7 +1983,7 @@ class PilotStore:
         self._conn.execute("""INSERT INTO pilot_decisions
           (episode_id,attempt_id,mode,status,reason,config_hash,first_at,last_at,repeats,match_name,market,books,legs)
           VALUES(?,?,?,?,?,?,?,?,1,?,?,?,?) ON CONFLICT DO UPDATE SET
-          last_at=max(last_at,excluded.last_at),repeats=repeats+1""",
+          first_at=min(first_at,excluded.first_at),last_at=max(last_at,excluded.last_at),repeats=repeats+1""",
           (episode,attempt,mode,status,sanitize_pilot_text(reason),digest,now,now,
            sanitize_pilot_text(match),sanitize_pilot_text(market),
            ','.join(l['bookmaker'] for l in legs),json.dumps(legs)))
@@ -1994,6 +2005,57 @@ class PilotStore:
             except (sqlite3.Error, TypeError, ValueError, KeyError):
                 self._history_error()
 
+    def record_revalidation(self, rv: Mapping[str, Any]) -> None:
+        """Diagnostic only. A delayed refreshing snapshot cannot replace a completed job."""
+        key, since, requested = rv.get("opp_key"), rv.get("episode_since"), rv.get("requested_at")
+        if not key or since is None or requested is None:
+            return
+        with self._lock:
+            try:
+                # A refreshing record can carry the previous generation's legs.
+                fields = ("bookmaker", "status", "queue_wait_ms", "collector_roundtrip_ms",
+                          "refresh_elapsed_ms", "total_ms", "deduplicated", "detected_updated",
+                          "confirmed_at", "selection_confirmed_at", "pilot_confirmed_at", "quote_updated_at",
+                          "quote_age_sec", "price")
+                legs = []
+                if rv["status"] != "refreshing":
+                    for leg in rv.get("legs") or ():
+                        item = {k: leg[k] for k in fields if k in leg}
+                        # Gateway errors can contain exception text. Only expose known codes.
+                        error = leg.get("error")
+                        if error in ("gateway_deadline_exceeded", "http_timeout", "coalesced_wait_timeout",
+                                     "inflight_deadline_exceeded", "cooldown_active", "no_owning_endpoint",
+                                     "endpoint_404", "malformed_refresh_result", "selection_ids_require_one_market"):
+                            item["error"] = error
+                        legs.append(item)
+                identity = (live.episode_id(key, since), requested, rv["generation"])
+                result = (rv["status"], sanitize_pilot_text(rv.get("reason")),
+                          json.dumps(sanitize_pilot_payload(rv.get("timings") or {})),
+                          json.dumps(sanitize_pilot_payload(legs)))
+                if not legs and rv["status"] != "refreshing":
+                    # No pair evidence on worker failure. Only finish an admitted job.
+                    cur = self._conn.execute("""UPDATE pilot_revalidations SET status=?,reason=?,timings=?,legs=?
+                        WHERE episode_id=? AND requested_at=? AND generation=? AND status='refreshing'""",
+                        result + identity)
+                else:
+                    cur = self._conn.execute("""INSERT INTO pilot_revalidations
+                        (episode_id,requested_at,generation,status,reason,timings,legs)
+                        VALUES(?,?,?,?,?,?,?) ON CONFLICT(episode_id,requested_at,generation)
+                        DO UPDATE SET status=excluded.status,reason=excluded.reason,
+                                      timings=excluded.timings,legs=excluded.legs
+                        WHERE pilot_revalidations.status='refreshing' AND excluded.status!='refreshing'""",
+                        identity + result)
+                self._revalidation_writes += cur.rowcount
+                if self._revalidation_writes >= _REVALIDATION_PRUNE_INTERVAL:
+                    self._conn.execute("DELETE FROM pilot_revalidations WHERE requested_at < ?",
+                                       (self._clock() - _REVALIDATION_TTL,))
+                    self._conn.execute("""DELETE FROM pilot_revalidations WHERE rowid IN (
+                        SELECT rowid FROM pilot_revalidations ORDER BY requested_at DESC,rowid DESC
+                        LIMIT -1 OFFSET ?)""", (_REVALIDATION_LIMIT,))
+                    self._revalidation_writes = 0
+            except (sqlite3.Error, TypeError, ValueError, KeyError):
+                self._history_error()
+
     def finish_decision(self, attempt, legs, op, reason):
         with self._lock:
             try:
@@ -2008,7 +2070,7 @@ class PilotStore:
         with self._lock, self._conn:
             self._conn.execute('INSERT INTO pilot_routes VALUES(?,?)', (attempt_id, revision))
 
-    def history(self, *, bookmaker='', match='', status='', reason='', offset=0):
+    def history(self, *, bookmaker='', match='', status='', reason='', offset=0, include_revalidations=False):
         with self._lock:
             filters, params = [], []
             for col, value in [('d.books',bookmaker),('d.match_name',match),
@@ -2032,8 +2094,16 @@ class PilotStore:
                 LEFT JOIN pilot_routes r ON r.attempt_id=d.attempt_id""" + where +
                 ' ORDER BY d.last_at DESC,d.decision_id DESC,d.attempt_id DESC LIMIT 51 OFFSET ?', (*params,int(offset))).fetchall()
             errors = self._conn.execute('SELECT coalesce(sum(errors),0) FROM pilot_history_errors').fetchone()[0]
-            return dict(errors=errors+getattr(self,'_unflushed_errors',0),more=len(rows)>50,
-                        rows=[dict(dict(row),legs=json.loads(row['legs'])) for row in rows[:50]])
+            page = [dict(dict(row), legs=json.loads(row['legs'])) for row in rows[:50]]
+            for row in page:
+                if include_revalidations and row["status"] == "DETECTED":
+                    jobs = self._conn.execute("""SELECT requested_at,generation,status,reason,timings,legs
+                        FROM pilot_revalidations WHERE episode_id=?
+                        ORDER BY requested_at DESC,generation DESC LIMIT 21""", (row["episode_id"],)).fetchall()
+                    row["revalidations_more"] = len(jobs) > 20
+                    row["revalidations"] = [dict(dict(j), timings=json.loads(j["timings"]), legs=json.loads(j["legs"]))
+                                            for j in jobs[:20]]
+            return dict(errors=errors + getattr(self, "_unflushed_errors", 0), more=len(rows) > 50, rows=page)
 
     def live_policy(self):
         with self._lock:

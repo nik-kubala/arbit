@@ -14,6 +14,7 @@ Pure Python stdlib only. Zero secret leakage.
 """
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from decimal import Decimal, InvalidOperation
 from hashlib import blake2s
@@ -1552,6 +1553,7 @@ class PilotArbDispatcher:
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._pending: list[dict[str, Any]] = []
+        self._ended: deque[dict[str, Any]] = deque(maxlen=1024)
         self._snapshot_seq = 0
         self._current = {}
         self._skip_lock = threading.Lock()
@@ -1581,11 +1583,13 @@ class PilotArbDispatcher:
         with self._cond:
             self._stop = True
             stopped, self._pending = self._pending, []
+            ended, self._ended = self._ended, deque(maxlen=self._ended.maxlen)
             self._current.clear()
             self._has_work = False
             self._is_current = None
             self._cond.notify_all()
             th = self._thread
+        self._record_ended(ended)
         for row in stopped:
             self._raw_skip(row, "dispatcher_stopped")
         if th is not None and th.is_alive():
@@ -1608,21 +1612,56 @@ class PilotArbDispatcher:
             market = str(row.get('market') or '')
         store.decision(key,since,mode,status,reason,now,match,market,legs)
 
+    def enqueue_ended(self, row: Mapping[str, Any]) -> None:
+        """May run under ArbSearch._lock. No SQLite here or dependence on a later scan."""
+        snapshot = {k: row.get(k) for k in ("key", "active_since", "invalid_at", "end_cause", "market")}
+        snapshot["event"] = dict(row.get("event") or {})
+        snapshot["legs"] = [dict(bookmaker=l.get("bookmaker"), price=l.get("price")) for l in (row.get("legs") or ()) if isinstance(l, Mapping)]
+        with self._cond:
+            if not self._stop:
+                self._ended.append(snapshot)
+                self._cond.notify()
+
+    def _record_ended(self, ended: deque[dict[str, Any]]) -> None:
+        for row in ended:
+            try:
+                self._decision(row, "AUTO", "ENDED", row.get("end_cause") or "closed", row["invalid_at"])
+            except Exception as exc:
+                log.warning("Pilot episode history unavailable: %s", type(exc).__name__)
+
+    def record_revalidation(self, rv: Mapping[str, Any]) -> None:
+        legs = rv.get("legs") or ()
+        if rv.get("status") != "refreshing" and legs:
+            if len(legs) != 2 or not all(isinstance(leg, Mapping) for leg in legs):
+                return
+            try:
+                books = [canonical_bookmaker(leg.get("bookmaker")) for leg in legs]
+            except (TypeError, ValueError):
+                return
+            if not pilot_pair(books, dry_run=True):
+                return
+        record = getattr(getattr(self._engine, "store", None), "record_revalidation", None)
+        if record is not None:
+            record(rv)
+
     def notify_opportunities(self, opps: Sequence[Mapping[str, Any]], *, snapshot_seq: int | None = None,
                              is_current: Callable[[str], bool] | None = None) -> None:
         """Replace the full Lane A snapshot, including empty withdrawals, outside ArbSearch._lock."""
         fn_candidates: list[dict[str, Any]] = []
         rejected = []
+        refreshing = []
+        decisions = []
+        observed_at = self._clock()
         for opp in opps:
             if not isinstance(opp, Mapping):
                 continue
-            self._decision(opp,'AUTO','DETECTED','',self._clock())
+            decisions.append((opp, "DETECTED", ""))
             if opp.get("state") not in (None, "active"):
-                self._decision(opp,'AUTO','SKIP','inactive',self._clock())
+                decisions.append((opp, "SKIP", "inactive"))
                 continue
             legs = opp.get("legs")
             if not isinstance(legs, Sequence) or isinstance(legs, (str, bytes)) or len(legs) != 2:
-                self._decision(opp,'AUTO','SKIP','unsupported_leg_count',self._clock())
+                decisions.append((opp, "SKIP", "unsupported_leg_count"))
                 continue
             bks: set[str] = set()
             for lg in legs:
@@ -1633,18 +1672,26 @@ class PilotArbDispatcher:
                         pass
             if pilot_pair(bks, dry_run=True):
                 if not _pilot_times(opp, self._clock()):
-                    status = (opp.get("revalidation") or {}).get("status")
-                    rejected.append((opp, {"refreshing": "revalidation_pending",
-                                           "invalidated": "revalidation_invalidated"}.get(status, "selection_proof_missing")))
+                    rv = opp.get("revalidation") or {}
+                    if rv.get("status") == "refreshing":
+                        # A scan during an in-flight job is not an execution decision.
+                        # Still withdraw the old proof, including during DRY_RUN cooldown.
+                        if rv.get("episode_since") == opp.get("active_since"):
+                            refreshing.append(dict(rv, opp_key=opp.get("key")))
+                    else:
+                        reason = "revalidation_invalidated" if rv.get("status") == "invalidated" else "selection_proof_missing"
+                        rejected.append((opp, reason))
                     continue  # still deliver the full withdrawal, without waking an execution worker
                 if opp.get("pilot_dispatched_at") is None:
                     opp = dict(opp, pilot_dispatched_at=float(self._clock()))
                 fn_candidates.append(opp)
             else:
-                self._decision(opp,'AUTO','SKIP','unsupported_pair',self._clock())
+                decisions.append((opp, "SKIP", "unsupported_pair"))
         with self._cond:
             if self._stop or (snapshot_seq is not None and snapshot_seq <= self._snapshot_seq):
-                rejected.extend((o, "dispatcher_stopped" if self._stop else "snapshot_superseded") for o in fn_candidates)
+                decisions.clear()
+                refreshing.clear()
+                rejected = [(o, "dispatcher_stopped" if self._stop else "snapshot_superseded") for o in fn_candidates]
             else:
                 self._snapshot_seq = snapshot_seq if snapshot_seq is not None else self._snapshot_seq + 1
                 current = {}
@@ -1663,6 +1710,10 @@ class PilotArbDispatcher:
                 if self._has_work:
                     self._cond.notify()
         # Neither the search lock nor the snapshot condition may be held across SQLite I/O.
+        for row, status, reason in decisions:
+            self._decision(row, "AUTO", status, reason, observed_at)
+        for rv in refreshing:
+            self.record_revalidation(rv)
         for row, reason in rejected:
             self._raw_skip(row, reason)
 
@@ -1984,15 +2035,15 @@ class PilotArbDispatcher:
         last_warm_sync_mono = 0.0
         while True:
             with self._cond:
-                while not self._has_work and not self._stop:
+                while not self._has_work and not self._ended and not self._stop:
                     self._cond.wait(timeout=2.0)
                     now_m = time.monotonic()
-                    if not self._has_work and not self._stop and (now_m - last_warm_sync_mono) >= 15.0:
-                        last_warm_sync_mono = now_m
+                    if now_m - last_warm_sync_mono >= 15.0:
                         break
                 if self._stop:
                     return
                 batch = self._pending
+                ended, self._ended = self._ended, deque(maxlen=self._ended.maxlen)
                 seq, current = self._snapshot_seq, self._is_current
                 self._pending = []
                 self._is_current = None
@@ -2001,13 +2052,15 @@ class PilotArbDispatcher:
             try:
                 if batch:
                     self.process_batch(batch, snapshot_seq=seq, is_current=current)
-                else:
+                elif (now_m := time.monotonic()) - last_warm_sync_mono >= 15.0:
+                    last_warm_sync_mono = now_m
                     sync_fn = getattr(self._engine, "sync_warm_pool", None)
                     if callable(sync_fn):
                         sync_fn(blocking=False)
             except Exception as exc:
                 log.warning("PilotArbDispatcher worker error: %s: %s", type(exc).__name__, sanitize_pilot_text(str(exc)))
             finally:
+                self._record_ended(ended)
                 with self._lock:
                     self._busy = False
 
