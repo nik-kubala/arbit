@@ -538,7 +538,7 @@ def _edges() -> None:
     from unittest.mock import patch
     from zoneinfo import ZoneInfo
 
-    from . import matcher, web
+    from . import matcher
 
     def btts(eid="A:1", expires=None) -> Event:
         a = Event(eid, "soccer", "League", "Alphas", "Betas", T0)
@@ -669,18 +669,6 @@ def _edges() -> None:
     with patch.object(matcher, "FAR_TIME", timedelta(minutes=25)):
         ref = resolve(src, v2=True)
         assert len(ref.confirmed) == 2 and resolution_view(mm.resolve(src, v2=True)) == resolution_view(ref)
-    # panel: kontrolné intervaly len ako celé číslo (config ich číta int(); 1.0 by zastavilo štart)
-    env = {"WEB_PASSWORD_HASH": "test-only", "WEB_SECRET": "test-only"}
-    with patch.object(web.envfile, "read", return_value=env), patch.object(web.envfile, "write") as write, \
-            patch.object(web, "service_state", return_value="active"):
-        client = web.create_app().test_client()
-        with client.session_transaction() as session:
-            session["ok"] = True
-        for v, code in (("1.0", 400), ("²", 400), ("-1", 400), ("25", 200)):
-            r = client.post("/api/settings", json={"settings": {"ARB_CHECK_EVERY": v}, "restart": False},
-                            headers={"X-Panel": "1"})
-            assert r.status_code == code, (v, r.status_code)
-        assert write.call_count == 1 and write.call_args.args[0] == {"ARB_CHECK_EVERY": "25"}
 
 
 def run() -> None:
@@ -703,7 +691,7 @@ def run() -> None:
     _match_oracle()
     print("incremental: párovanie – kontrola proti plnému resolve a fallback OK")
     _edges()
-    print("incremental: protipríklady revízie (čas, typy, rodiny, strop, čiary, fold, FAR_TIME, panel) OK")
+    print("incremental: protipríklady revízie (čas, typy, rodiny, strop, čiary, fold, FAR_TIME) OK")
 
 
 if __name__ == "__main__":

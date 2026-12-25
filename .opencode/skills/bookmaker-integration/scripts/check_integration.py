@@ -86,7 +86,7 @@ def main() -> int:
             fail(f"{path.name}: imports surebet.markets – engine vocabulary must not leak into the adapter")
         if re.search(r"os\.(getenv|environ)", code):
             fail(f"{path.name}: reads the environment directly – add the knob to surebet/config.py "
-                 f"(+ web.py SETTINGS, .env.example)")
+                 f"(+ .env.example)")
         if "NotImplementedError" in code:
             fail(f"{path.name}: NotImplementedError left from the template")
         if "{{" in text:

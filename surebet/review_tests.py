@@ -3,12 +3,10 @@
 Offline, temp adresár, žiadne requesty: verdikt `different` blokuje pár v ďalšom cyklu
 a zrušenie ho otvára, len ALERT_CHAT_IDS môže rozhodovať, callback je idempotentný,
 cudzí zápis z panelu počas cyklu sa prečíta v ďalšom, strata registra = stateless +
-zrkadlo override s health príznakom, migrácia staršej schémy, panelový review view
-eskapuje dôkazy a diagnostika počíta. Beží: python -m surebet.tests"""
+zrkadlo override s health príznakom a migrácia staršej schémy. Beží: python -m surebet.tests"""
 from __future__ import annotations
 
 import json
-import os
 import sqlite3
 import tempfile
 import time
@@ -188,76 +186,6 @@ def run() -> None:
         assert st6._conn.execute("PRAGMA user_version").fetchone()[0] == len(MS._SCHEMA)
         assert st6.open_review("k:1|l:2", reasons=["ambiguous_event"]) > 0
         st6.close()
-
-        # ---------- 7. panel: review view eskapuje dôkazy, diagnostika počíta ----------
-        f7 = tmp / "panel.sqlite3"
-        st7 = MatchStore(path=str(f7))
-        st7.open_review("m:1|n:2", reasons=["ambiguous_event"],
-                        evidence={"sources": {"m:1": {"book": "Bet365",
-                                                      "home": "<b>XSS</b> & Clubs",
-                                                      "away": "Hostia<script>",
-                                                      "league": "Liga <i>", "start": T0.isoformat(),
-                                                      "live": False, "id": "m:1"}}})
-        st7.close()
-        # Flask test client – plná cesta vrátane auth a CSRF hlavičky
-        os.chdir(str(tmp))                                # web.create_app mení cwd na ROOT
-        from . import web
-        try:
-            env_file = Path(".env")
-            if not env_file.exists():
-                env_file.write_text("WEB_PASSWORD_HASH=" + web.hash_password("t") + "\n", encoding="utf-8")
-            app = web.create_app()
-            app.config["TESTING"] = True
-            client = app.test_client()
-            client.post("/login", data={"password": "t"})
-            from .match_store import MatchStore as _MS
-            # store pre panel: rovnaký súbor
-            config.MATCH_STORE_FILE = str(f7)
-            r = client.get("/api/review")
-            assert r.status_code == 200, r.status_code
-            j = r.get_json()
-            assert j["open"] and len(j["open"]) == 1, j
-            # kontrakt panelu (8.7): API doručí dôkazy RIADNE (nič nie je „dezinfikované“
-            # dopredu – JSON prenáša raw), klient ich povinne eskapuje cez esc() v šablóne
-            rec = j["open"][0]
-            src_row = (rec.get("sources") or [{}])[0]
-            assert src_row.get("home") == "<b>XSS</b> & Clubs", src_row   # raw round-trip API
-            # klient: renderery tabu Revízie povinne eskapujú polia od stávkoviek
-            import surebet.web as _web
-            js = _web.APP_HTML
-            i0 = js.index("const card=")            # renderer otvorených revízií
-            card_js = js[i0:i0 + 2200]
-            for field in ("esc(s.book)", "esc(s.home)", "esc(s.away)"):
-                assert field in card_js, f"renderer revízií musí eskapovať {field}"
-            assert "esc(s.league" in card_js, "liga (od stávkovky) musí ísť cez esc()"
-
-            verd = client.post("/api/review/1/resolve", json={"verdict": "reject"},
-                               headers={"X-Panel": "1"})
-            assert verd.status_code == 200 and verd.get_json().get("ok"), verd.get_json()
-            st7 = MatchStore(path=str(f7))
-            assert st7.review_history()[0]["override_verdict"] == "different"
-            # revoking re-opens the pair: override is gone
-            rev = client.post("/api/review/override/revoke", json={"pair_key": "m:1|n:2"},
-                              headers={"X-Panel": "1"})
-            assert rev.status_code == 200 and rev.get_json().get("revoked"), rev.get_json()
-            st7b = MatchStore(path=str(f7))
-            assert not st7b.active_overrides(), "po revoke nie je aktívny override"
-            st7b.close()
-            # diagnostics: state.json s neistou príležitosťou a počtami
-            Path("state.json").write_text(json.dumps({
-                "invalid_counts": {"gender": 3, "ambiguous_event": 2, "stale": 1},
-                "provisional": [{"sport": "soccer", "legs": [{"bookmaker": "Bet365"}, {"bookmaker": "TipsportCZ"}]},
-                                {"sport": "soccer", "legs": [{"bookmaker": "Bet365"}, {"bookmaker": "TipsportCZ"}]}],
-            }), encoding="utf-8")
-            d = client.get("/api/diagnostics").get_json()
-            assert d["distinct"].get("gender") == 3, d
-            assert d["ambiguous"].get("ambiguous_event") == 2, d
-            assert d["invalid"].get("stale") == 1, d
-            assert d["provisional"].get("soccer · Bet365 × TipsportCZ") == 2, d
-        finally:
-            os.chdir(str(Path(__file__).resolve().parent.parent))
-            for p in tmp.glob(".env"):
-                p.unlink(missing_ok=True)
 
         # ---------- 8. callback dátová dráha: kompaktne, < 64 B, podľa review id ----------
         for verdict in ("same", "same_swapped", "different"):

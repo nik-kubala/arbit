@@ -1,6 +1,4 @@
 requests>=2.31
 PySocks>=1.7.1
-flask>=3.0
-waitress>=3.0
 websocket-client>=1.7
 orjson>=3.9

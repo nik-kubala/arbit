@@ -65,7 +65,7 @@ Work through the steps in order; keep a todo per step. Do not ask the user what 
    identity (e.g. `NikeSK`), `family` (company; brands of one company share it). Decide the discovery
    mode: *autonomous* (browser/network tools available) or *user-assisted* (captures, existing fixtures,
    notes).
-2. **Orient.** Read `references/architecture.md`, then skim `docs/ingestion-architecture.md` and the
+2. **Orient.** Read `references/architecture.md`, then skim `docs/ARCHITECTURE.md` and the
    reference adapter `surebet/bookmakers/fortuna/` (`mapping.py`, `adapter.py`, `tests.py`,
    `INTEGRATION.md`). Search for prior work on this bookmaker (branches, `docs/`, `surebet/providers/`,
    feed packages, fixtures) — recipe in `references/discovery.md` step 0.
@@ -90,8 +90,8 @@ Work through the steps in order; keep a todo per step. Do not ask the user what 
    tell you immediately when the mapping drops data.
 7. **Adapt.** `adapter.py`: acquisition threads/client, `BatchBuilder` per source, `Health`, `Coverage`
    (declared from the catalogue, pending, complete, gaps naming every filter and cap), `ready`,
-   `resync`, optional `refresh`/`boost`, `build()` from `surebet/config.py` (new knobs also in `web.py`
-   `SETTINGS` and `.env.example`). Set `INFO.replaces` if a legacy source of the same identity exists.
+   `resync`, optional `refresh`/`boost`, `build()` from `surebet/config.py` (new knobs also in
+   `.env.example`). Set `INFO.replaces` if a legacy source of the same identity exists.
    Native `serve` uses this ordinary adapter and the shared runner/store; no extra hub is needed.
    **Existing external collector** (including a browser exception): translation to batches
    lives in the package as a collector-side source (`hub_source.py`: `HubSource.collect()` +

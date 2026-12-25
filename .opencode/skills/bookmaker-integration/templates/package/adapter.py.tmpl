@@ -2,7 +2,7 @@
 
 Kostra pre najbežnejší prípad: vlastné vlákno periodicky objaví a stiahne ponuku do `self._state`
 a `collect()` z neho iba skladá dávku. Iné stratégie (WebSocket runtime, čítanie lokálneho zberača,
-vzdialený export) majú rovnaké rozhranie – vzor: surebet/bookmakers/fortuna/adapter.py a hub_source.py.
+vzdialený export) majú rovnaké rozhranie – vzor: surebet/bookmakers/fortuna/adapter.py a surebet/bookmakers/tipsport/hub_source.py.
 
 Pravidlá:
   collect() nikdy nečaká na sieť; resync() znamená „ďalšia dávka je snímka“ (BatchBuilder.reset()).
@@ -114,5 +114,5 @@ class {{CLASS}}Adapter(Adapter):
 
 def build() -> {{CLASS}}Adapter:
     """Adaptér z `surebet.config`. Bez siete – spojenia otvára až `start()`.
-    Nové voľby patria do surebet/config.py (a do web.py SETTINGS); premenné prostredia tu priamo nečítaj."""
+    Nové voľby patria do surebet/config.py (a do .env.example); premenné prostredia tu priamo nečítaj."""
     raise NotImplementedError("build: vytvor klienta (surebet.ingestion.transport.http.PoliteHTTP …) a adaptér")

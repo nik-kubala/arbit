@@ -1,6 +1,6 @@
 # Architecture and contract cheat-sheet
 
-Authoritative design document: `docs/ingestion-architecture.md`. Authoritative code: `surebet/ingestion/`.
+Authoritative design documents: `docs/ARCHITECTURE.md`, `docs/SHARED_CONTRACTS.md`. Authoritative code: `surebet/ingestion/`.
 If this file and the code disagree, the code wins — fix this file in the same change.
 
 ## Path of a price
@@ -35,7 +35,7 @@ name. An adapter that needs an engine change to work is a design error — stop 
 | `ingestion/runtime.py` | `Runner`, `IngestProvider`, process-wide `STORE`, `write_status` |
 | `ingestion/testkit.py` | `pump`, `prices`, `rival`, `surebets`, `recorded_problems` |
 | `ingestion/transport/` | `http.PoliteHTTP` (rate limit, Retry-After, block pause, adaptive interval), `stomp` (SockJS + STOMP 1.2 codec), `socketio.parse_event`, `jsonpatch` (RFC 6901/6902) |
-| `bookmakers/fortuna/` | reference adapter: `mapping.py`, `adapter.py` (native REST + STOMP), `hub_source.py` (browser collector exported over `/odds/v1`), tests, INTEGRATION.md, COVERAGE.md |
+| `bookmakers/fortuna/` | reference adapter: `mapping.py`, `adapter.py` (native REST + STOMP), tests, INTEGRATION.md, COVERAGE.md |
 
 ## Contract essentials (`surebet-odds/1`)
 
@@ -160,9 +160,8 @@ collector's existing HTTP server (feed package, dashboard) imports that module a
 `GET /odds/v1/sources` and `/odds/v1/changes` to it — dependency direction feed package → bookmaker
 package is the sanctioned one; the bookmaker package must not import the collector's server. On the
 scanner side `adapter.build()` returns `wire.RemoteAdapter(INFO, <collector url>)` (default URL from an
-existing config knob); it has no acquisition of its own. Examples: `bookmakers/fortuna/hub_source.py`
-mounted by `fortuna_validation/web.py`; `bookmakers/tipsport/hub_source.py` mounted by
-`tipsport_feed/receiver.py`.
+existing config knob); it has no acquisition of its own. Example: `bookmakers/tipsport/hub_source.py`
+mounted by `tipsport_feed/receiver.py`.
 
 ## Wiring that already exists (do not re-implement)
 
@@ -171,7 +170,7 @@ mounted by `fortuna_validation/web.py`; `bookmakers/tipsport/hub_source.py` moun
   (`provider:<name>`, `ext:<book>`, `pulsescore:<book>`, `provider:tipsport-sk-live`).
 - `arbitrage.BOOK_FAMILY` is filled from every `INFO.family`.
 - `python -m surebet.tests` runs `tests.py` and `tests_*.py` of every bookmaker package automatically.
-- New settings go to `surebet/config.py`, `surebet/web.py` `SETTINGS`/`SECRETS`, `.env.example`.
+- New settings go to `surebet/config.py` and `.env.example`.
 - The Odds Inspector (`python -m surebet.inspector`, on `feat/odds-inspector-history`) reads any `/odds/v1`
   export and opens a tab per `Batch.bookmaker` by itself; an adapter needs no inspector code, only the
   contract proof in `references/inspector.md`.

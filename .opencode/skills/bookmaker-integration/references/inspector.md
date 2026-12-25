@@ -1,7 +1,6 @@
 # Odds Inspector compatibility (mandatory acceptance)
 
-The universal Odds Inspector (`python -m surebet.inspector`, branch `feat/odds-inspector-history`, guide
-`docs/odds-inspector.md` there) shows every bookmaker that appears in an `/odds/v1` export: one tab per
+The universal Odds Inspector (`python -m surebet.inspector`, branch `feat/odds-inspector-history`) shows every bookmaker that appears in an `/odds/v1` export: one tab per
 `Batch.bookmaker`, its own lane (store, change history in SQLite, cursor per source, SSE stream), the tree, event
 detail, change feed, diagnostics and the manual arbitrage. It never collects and never calls a bookmaker.
 **An adapter is compatible when the inspector needs no bookmaker-specific change to show it correctly.**

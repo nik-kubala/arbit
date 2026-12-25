@@ -10,7 +10,7 @@ Passing tests are not coverage evidence.
 |---|---|---|---|
 | Recorded | Does the mapping keep everything in the captures, and what reaches arbitrage? | `python -m surebet.ingestion evidence <key>` (reads `tests.recorded()`) | COVERAGE.md tables, verbatim |
 | Declared vs collected (runtime) | Did a full pass fetch everything the catalogue declares? | `Coverage(declared, pending, complete, gaps)` in every batch → `python -m surebet.ingestion status` / `ingest_status.json` | COVERAGE.md "Dôkazy úplnosti", only from a real run you (or the user) performed |
-| Independent reference | Does an independent path (site counters, a second projector, user's manual count) agree? | ad hoc; Fortuna example: `surebet/fortuna_validation` | COVERAGE.md, with date and method |
+| Independent reference | Does an independent path (site counters, a second projector, user's manual count) agree? | ad hoc | COVERAGE.md, with date and method |
 
 ## `recorded()` — the contract of the evidence command
 

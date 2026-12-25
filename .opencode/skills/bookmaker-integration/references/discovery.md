@@ -48,8 +48,8 @@ git log --all --oneline -i --grep '<name>' | head -20
 ```
 
 Also look in `docs/` (`*<name>*`), `surebet/providers/` (legacy sources: parsers and market mappings are
-evidence of field meaning, not of completeness), `surebet/<name>*/`, `extension/`, `tools/`, root-level plan
-files, and `docs/scraper-status.md`. Legacy code tells you what someone managed to parse; it is usually
+evidence of field meaning, not of completeness), `surebet/<name>*/`, `extension/`, `tools/`, and root-level plan
+files. Legacy code tells you what someone managed to parse; it is usually
 restricted to a handful of sports and markets — never copy its sport or market allowlist as the scope.
 
 ## Mode A — autonomous within the explicitly approved traffic scope

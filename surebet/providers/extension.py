@@ -2,8 +2,8 @@
 číta odpovede, ktoré si stránka stávkovky sama načítala (fetch/XHR), a posiela ich na /api/ingest.
 Nič neposiela stávkovke – je to presne to, čo vidí používateľ vo svojom prehliadači.
 
-Panel (web.py) ukladá každú odpoveď do ingest/<kniha>/<kľúč>.json; scanner (ExtensionFeed) ich číta
-a premieňa na zápasy. Staré súbory (INGEST_MAX_AGE_MIN) sa ignorujú a mažú.
+Odpovede v ingest/<kniha>/<kľúč>.json ukladal starý webový panel (odstránený, nové už nepribúdajú);
+scanner (ExtensionFeed) ich číta a premieňa na zápasy. Staré súbory (INGEST_MAX_AGE_MIN) sa ignorujú a mažú.
 
 Podporované (zmapované 7. 11. 2026):
   fortuna  api.ifortuna.sk/offer: structure/.../matches (zápasy), markets/.../overview, markets/.../fixture/{id}/markets
