@@ -93,6 +93,49 @@ class RoutesTest(unittest.TestCase):
         self.assertEqual(result['error'], 'proxy_auth_required_407')
         self.assertNotIn('secret',json.dumps(result))
 
+    def test_warm_status_never_echoes_invalid_proxy_config(self):
+        pool = self.handler._browsers
+        (self.path.parent / 'NikeSK').mkdir()
+        entry = json.dumps(self.old).encode()
+        cases = {
+            'unknown key': b'{"secret.invalid": null}',
+            'empty JSON': b'',
+            'malformed JSON': b'{"secret.invalid":',
+            'invalid UTF-8': b'{"secret.invalid": "\xff"}',
+            'non-object': b'["secret.invalid"]',
+            'duplicate key': b'{"NikeSK":"secret.invalid","NikeSK":' + entry + b'}',
+            'duplicate field': b'{"NikeSK":{"host":"secret.invalid",' + entry[1:] + b'}',
+            'duplicate alias': b'{"nike":' + entry + b',"NikeSK":' + entry + b'}',
+            'invalid alias entry': b'{"nike":null}',
+        }
+
+        def unexpected_preflight(config, book):
+            self.fail('Invalid proxy configuration reached network preflight')
+
+        broker = pool._launch_slot_locked.__globals__
+        with patch.object(pool, 'eligible_warm_bookmakers', return_value=('NikeSK',)), \
+                patch.object(pool, '_warm_stagger_sec', 0), \
+                patch.object(pool, 'check_host_guard', return_value=(True, '', '')), \
+                patch.dict(broker, _load_proxy_route_fail_closed=unexpected_preflight):
+            for case, raw in cases.items():
+                with self.subTest(case=case):
+                    self.path.write_bytes(raw)
+                    pool.warm_sync(True, blocking=True)
+                    status = self.handler.handle({'op': 'warm_status'})
+                    slot = status['warm_pool']['browsers']['NikeSK']
+                    self.assertEqual(slot['state'], 'error')
+                    self.assertNotIn('secret.invalid', json.dumps(status))
+                    self.assertEqual(slot['last_error'], 'ProbeError: proxy_config_error')
+
+    def test_snapshot_uses_canonical_parser_label_and_preserves_writer_alias(self):
+        self.path.write_text(json.dumps({'Niké': self.old}))
+        probe = self.routes.probe
+        with patch.object(probe, '_parse_proxy_entry', wraps=probe._parse_proxy_entry) as parse:
+            _, _, routes, names = self.routes._snapshot()
+        self.assertEqual(routes['NikeSK'], self.old)
+        self.assertEqual(names['NikeSK'], 'Niké')
+        self.assertEqual(parse.call_args.args[1], 'NikeSK')
+
     def test_direct_is_not_a_validated_proxy(self):
         req = dict(op='chrome_proxy', action='validate', data=dict(book='TipsportSK',
                    revision=self.routes.revision(['TipsportSK']), affected=['TipsportSK']))

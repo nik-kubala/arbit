@@ -56,15 +56,22 @@ class Routes:
             st = os.fstat(f.fileno())
             if (not stat.S_ISREG(st.st_mode) or stat.S_IMODE(st.st_mode) not in (0o400,0o600)
                     or not 0 < st.st_size <= self.probe.MAX_CONFIG_BYTES):
-                raise ValueError
-            data = json.load(f, object_pairs_hook=self.probe._unique_json_pairs)
+                raise proxy_probe.ProbeError('proxy_config_error')
+            raw = f.read()
         routes, names = {}, {}
-        for name, entry in data.items():
-            book = name if name in SESSION_BOOKMAKERS else self.probe.normalize_bookmaker(name)
-            if book not in SESSION_BOOKMAKERS or book in routes:
+        try:
+            data = json.loads(raw.decode('utf-8'), object_pairs_hook=self.probe._unique_json_pairs)
+            if not isinstance(data, dict):
                 raise ValueError
-            names[book] = name
-            routes[book] = self.probe._parse_proxy_entry(entry, name, allow_loopback=False, canon_bookmaker=book)
+            for name, entry in data.items():
+                book = name if name in SESSION_BOOKMAKERS else self.probe.normalize_bookmaker(name)
+                if book not in SESSION_BOOKMAKERS or book in routes:
+                    raise ValueError
+                names[book] = name
+                routes[book] = self.probe._parse_proxy_entry(entry, book, allow_loopback=False, canon_bookmaker=book)
+        except Exception:
+            # Warmup publishes exception text in warm_status; it can contain raw keys.
+            raise proxy_probe.ProbeError('proxy_config_error') from None
         stamp = [st.st_ino, st.st_ctime_ns]
         revision = hashlib.blake2s(str(stamp).encode(), digest_size=16).hexdigest()
         return revision, stamp, routes, names
