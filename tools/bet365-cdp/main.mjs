@@ -12,6 +12,7 @@ import {NikeCollector, NIKE_HOME, NIKE_ORIGIN} from './nike.mjs';
 import {DoxxCollector, DOXX_HOME, DOXX_ORIGIN} from './doxx.mjs';
 import {FortunaCollector, FORTUNA_HOME, FORTUNA_ORIGIN} from './fortuna.mjs';
 import {TipsportCollector, TIPSPORT_ORIGIN, TIPSPORT_HOME} from './tipsport.mjs';
+import {ChanceCollector, CHANCE_ORIGIN, CHANCE_HOME} from './chance.mjs';
 import {assertTipsportRoute, gatewayVerification, tipsportRetries} from './tipsport-gateway.mjs';
 import {TiposCollector, SITES as TIPOS_SITES} from './tipos.mjs';
 import {SynottipAuth401} from './synottip-auth401.mjs';
@@ -218,7 +219,7 @@ const router = createSiteQueueRouter({
 // Meranie prenosu vlastných kariet (traffic.mjs): jedno počítadlo na stránku, prežije výmenu karty, nový proces = nová epocha.
 const METERS = new Map();
 const ORIGINS = {bet365: 'https://www.bet365.com', nike: NIKE_ORIGIN, doxxbet: DOXX_ORIGIN, fortuna: FORTUNA_ORIGIN, tipsport: TIPSPORT_ORIGIN,
-  stake: STAKE_ORIGIN, tipos: TIPOS_SITES.tipos.origin, synottip: TIPOS_SITES.synottip.origin};
+  stake: STAKE_ORIGIN, tipos: TIPOS_SITES.tipos.origin, synottip: TIPOS_SITES.synottip.origin, chance: CHANCE_ORIGIN};
 const BET365_TABS = new Set(['fast', 'lists', 'detail3', 'detail4']);
 async function metered(name, tab, generation) {
   const site = BET365_TABS.has(name) ? 'bet365' : name;
@@ -630,7 +631,8 @@ function collectorState(key, requireExisting = false) {
 // pozadie stránky tak nemá žiadnu nechránenú medzeru. Kolektor musí networkPaced potvrdiť, inak sa karta neotvorí
 // (bez potvrdenia by čakal dvakrát: sám aj cez permit). Na konci epizódy sa karta zavrie – zatvorená stránka
 // neposiela nič, preto medzi epizódami nikdy nebeží pozadie bez interceptu.
-const nike = {collector: null, connected: false}, fortuna = {collector: null, connected: false}, doxx = {collector: null, connected: false};
+const nike = {collector: null, connected: false}, fortuna = {collector: null, connected: false}, doxx = {collector: null, connected: false},
+  chance = {collector: null, connected: false};
 // Číslo prideľuje brána pred prvou navigáciou. Oneskorený upload nesmie prevziať číslo novej karty.
 async function claimNikeEpisode({previous, claim}) {
   const response = await api('/api/ingest-nike-generation', {method: 'POST',
@@ -1278,7 +1280,7 @@ async function tiposLoop(S = TIPOS_SITES.tipos, holder = tipos) {
 
 // Samoobnova: keď sa zmení súbor programu (nahrá sa nová verzia), program skončí s kódom 75 a spúšťací súbor ho hneď
 // spustí znova – nikto nemusí nič zatvárať. Okno Chrome zostáva otvorené.
-const SELF = ['main.mjs', 'core.mjs', 'cdp.mjs', 'plan.mjs', 'queue.mjs', 'traffic.mjs', 'adaptive-rate.mjs', 'nike.mjs', 'tipsport.mjs', 'fortuna.mjs', 'doxx.mjs', 'tipos.mjs', 'tipsport-gateway.mjs', 'tipsport-cells.mjs', 'tipsport-plan.mjs', 'tipsport-verify.mjs', 'stake.mjs', 'stake-lifecycle.mjs', 'target-resources.mjs', 'browser-budget.mjs', 'resource-ledger.mjs', 'transport-timing.mjs', 'bookmaker-config.mjs', 'proxy.mjs', 'blocked.mjs', 'overlap.mjs', 'pool.mjs'].map(f => path.join(HERE, f));
+const SELF = ['main.mjs', 'core.mjs', 'cdp.mjs', 'plan.mjs', 'queue.mjs', 'traffic.mjs', 'adaptive-rate.mjs', 'nike.mjs', 'tipsport.mjs', 'fortuna.mjs', 'doxx.mjs', 'chance.mjs', 'tipos.mjs', 'tipsport-gateway.mjs', 'tipsport-cells.mjs', 'tipsport-plan.mjs', 'tipsport-verify.mjs', 'stake.mjs', 'stake-lifecycle.mjs', 'target-resources.mjs', 'browser-budget.mjs', 'resource-ledger.mjs', 'transport-timing.mjs', 'bookmaker-config.mjs', 'proxy.mjs', 'blocked.mjs', 'overlap.mjs', 'pool.mjs'].map(f => path.join(HERE, f));
 SELF.push(path.join(HERE, 'synottip-auth401.mjs'), path.join(HERE, 'synottip-document.mjs'));
 // Samoobnova sleduje všetky importované moduly (aj tranzitívne: proxy/blocked/overlap/pool/tipsport-* zdroje
 // ovplyvňujú rozpočet a trasy, takže ich zmena musí reštartovať program rovnako) plus centrálne konfigurácie –
@@ -1323,6 +1325,7 @@ async function main() {
   if (cfg.sites.includes('tipsport')) tipsportLoop();
   if (cfg.sites.includes('fortuna')) siteLoop(fortuna, 'fortuna', 'Fortuna', FORTUNA_HOME, FortunaCollector);
   if (cfg.sites.includes('doxxbet')) siteLoop(doxx, 'doxxbet', 'DOXXbet', DOXX_HOME, DoxxCollector);
+  if (cfg.sites.includes('chance')) siteLoop(chance, 'chance', 'Chance', CHANCE_HOME, ChanceCollector);
   if (cfg.sites.includes('tipos')) tiposLoop();
   if (cfg.sites.includes('stake')) stakeLoop();      // 13. 11. 2026: len prematch; životný cyklus v stake-lifecycle.mjs
   // Synottip beží spolu s Tiposom (rovnaký zberač); vypnutie: "synottip": false v config.json. Samostatne: "synottip" v sites.
