@@ -61,8 +61,9 @@ Before implementing any feature, log, metric or UI panel, state its audience in 
 - Keep the diff scoped: no drive-by refactors, never overwrite another session's work. Coordinate changes to shared
   components (Gateway, Scanner, Inspector, scheduler, config) with the thread that owns them.
 - Never commit scratch files, temporary agent plans or working notes (e.g. `docs/superpowers/...`).
-- PRs touching more than 10 files, or `surebet/execution/`, `deploy/`, systemd units, or proxy/security code, need a
-  read-only cross-model review before merge (section 5).
+- High-impact PRs automatically get the cross-model review loop (section 5) before being declared ready to merge.
+  Exempt: pure UI/styling (backend safety/contracts untouched), trivial isolated fixes, docs-only or tests-only
+  edits — unless the owner asks for review.
 - Research/review tasks do not edit. Implementation tasks do not deploy or contact bookmakers unless told to.
 - For bugs, preserve evidence and find the root cause before fixing or restarting. Trace every path that can cause
   the state; separate proof from hypothesis.
@@ -107,6 +108,27 @@ current one is out of quota or unavailable on the machine. Models by alias:
 | UI design, media/video (`assets/ui`, local and gitignored), large logs/PDFs | Astra `high`/`xhigh` or Neon (fallback `gemini-4-neon`) |
 | Heavy architecture, `surebet/execution`, Lean/formal, critical bugs | Astra `high`/`xhigh`, Opus `high` or Neon |
 | Cross-model read-only review, adversarial audit (`shared`) | Astra, Opus or Neon, always a different model family than the author |
+
+**Automated cross-model PR review loop** — runs automatically before a high-impact PR is declared ready to merge.
+Trigger: branch touches `surebet/execution/`, `deploy/` (systemd, Phase B brokers/scripts, proxy probe),
+proxy/security/redaction logic, SQLite schemas/migrations, the canonical bookmaker registry, public API contracts,
+or >10 files across modules.
+
+1. **Dispatch:** call `orchestrator_capabilities` first, then launch a strictly read-only reviewer via
+   `delegate_task` (`isolation: "shared"`, `mode: "wait"`). Author Claude (Opus/Sonnet) or GPT (Astra/Sol) →
+   `antigravity` → `gemini-pro-orchestrator-neon` (fallback `gemini-4-neon`, or the opposite family on `opencode`
+   when `antigravity` is unavailable). Author Gemini (Neon) → `opencode` → `anthropic/claude-opus-5-6` (`high`)
+   or `openai/gpt-6.3-astra` (`high`). Reviewer inspects the diff against `origin/main`, checks AGENTS.md
+   compliance (no scratch files like `docs/superpowers/...`), security/contract/migration invariants and targeted
+   tests; returns `APPROVE` or `CHANGES REQUESTED` with `P0`/`P1`/`P2` findings (`file:line`).
+2. **Fix & delta re-verify:** on `CHANGES REQUESTED` (any `P0`/`P1`), the author fixes all `P0`/`P1` (and
+   worthwhile `P2`), re-runs affected tests, commits/pushes, then requests a delta-only re-verification on the
+   reviewer's thread (`t3_thread_send` + `t3_thread_wait` if available, else a delta `delegate_task` over
+   `prev_sha..new_sha`).
+3. **Hard cap:** max 3 rounds (1 initial + up to 2 delta re-verifications). Unresolved `P0`/`P1` after round 3 →
+   stop and escalate the exact findings to the owner; never loop indefinitely.
+4. **Owner handoff:** on `APPROVE` (0 `P0` / 0 `P1`), finalize/push the PR; the final Slovak report lists reviewer
+   model, rounds, final verdict and findings caught and resolved.
 
 ---
 Older code references: §5.2 → proxy rules in both subsystem guides; §9 → section 3 (Collection guard);
