@@ -1,12 +1,58 @@
 """One fixed destination. No network, command arguments, error echoes or credential history."""
 import fcntl
+import ipaddress
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import stat
 import struct
+import sys
 import tempfile
+
+
+def _validate_route(route):
+    if (not isinstance(route, dict) or route.keys() != {'scheme', 'host', 'port', 'username', 'password'}
+            or route['scheme'] not in ('http', 'https', 'socks5')
+            or type(route['port']) is not int or not 1 <= route['port'] <= 65535):
+        raise ValueError
+    host = route['host']
+    if not isinstance(host, str) or not re.fullmatch(r'[A-Za-z0-9._:-]+', host):
+        raise ValueError
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        name = host.lower().rstrip('.')
+        if (not name or ':' in name or name in ('direct', 'localhost', 'ip6-localhost', 'ip6-loopback')
+                or name.endswith('.localhost')
+                or all(re.fullmatch(r'(?:0x[0-9a-f]+|\d+)', label) for label in name.split('.'))):
+            raise ValueError from None
+    else:
+        if not address.is_global or address.is_multicast:
+            raise ValueError
+    user, password = route['username'], route['password']
+    if (not isinstance(user, str) or not user.strip() or ':' in user
+            or not isinstance(password, str) or not password
+            or any(ord(c) < 32 or ord(c) == 127 for c in user + password)):
+        raise ValueError
+    if route['scheme'] == 'socks5' and max(len(user.encode()), len(password.encode())) > 255:
+        raise ValueError
+
+
+def _check_new_keys(keys):
+    # The privileged unit runs with -IB. Trust only the installed release
+    # containing this script, never the caller's working directory/PYTHONPATH.
+    root = Path(__file__).resolve().parents[3]
+    if not (root / 'surebet/bookmaker_registry.py').is_file():
+        raise ValueError
+    sys.path.insert(0, str(root))
+    try:
+        from surebet.bookmaker_registry import SESSION_BOOKS
+    finally:
+        sys.path.pop(0)
+    if keys.difference(SESSION_BOOKS):
+        raise ValueError
 
 
 def commit(path, uid, expected, changes):
@@ -17,12 +63,13 @@ def commit(path, uid, expected, changes):
                 or path.lstat() != st or [st.st_ino, st.st_ctime_ns] != expected):
             raise ValueError
         config = json.load(current)
-        if not changes or changes.keys() - config.keys():
+        if not isinstance(config, dict) or not isinstance(changes, dict) or not changes:
             raise ValueError
+        missing = changes.keys() - config.keys()
+        if missing:
+            _check_new_keys(missing)
         for key, route in changes.items():
-            if (route.keys() != {'scheme','host','port','username','password'} or route['scheme'] != 'https'
-                    or not route['host'] or not 1 <= route['port'] <= 65535):
-                raise ValueError
+            _validate_route(route)
             config[key] = route
         data = json.dumps(config, allow_nan=False).encode()
         if len(data) > 65536:

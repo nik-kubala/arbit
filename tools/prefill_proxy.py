@@ -5,7 +5,8 @@ with .port (loopback port Chrome should use, unauthenticated) and .failed
 (threading.Event set on any upstream/network/auth failure).
 
 Trust boundary: only local processes can reach 127.0.0.1. The relay adds
-Basic Proxy-Authorization preemptively on the upstream hop only, strips any
+Basic Proxy-Authorization on HTTP(S) upstreams or negotiates SOCKS5 with
+proxy-side DNS and the configured authentication method. It strips any
 client-supplied proxy credentials and hop-by-hop headers, and never forwards
 an upstream 407 (or any upstream error detail) to Chrome: failures become a
 sanitized 502 with no fallback to a direct connection, so Chrome can never
@@ -272,6 +273,44 @@ def _stream_exact(reader, n, write):
         remaining -= len(piece)
 
 
+def _socks5_connect(sock, host, port, auth, deadline):
+    """RFC 1928/1929 CONNECT on the registered socket, under one deadline."""
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        # Chrome supplies ASCII (including punycode). Only the proxy resolves it.
+        if not re.fullmatch(r"[A-Za-z0-9._-]{1,255}", host):
+            raise _ClientError("bad SOCKS destination") from None
+        address = b"\x03" + bytes([len(host)]) + host.encode("ascii")
+    else:
+        address = (b"\x01" if ip.version == 4 else b"\x04") + ip.packed
+
+    reader = _Reader(sock, "upstream", deadline)
+
+    def read(n):
+        data = bytearray()
+        _stream_exact(reader, n, data.extend)
+        return bytes(data)
+
+    # Offer exactly one method: an authenticated route must never downgrade.
+    method = b"\x02" if auth else b"\x00"
+    _send(sock, b"\x05\x01" + method, "upstream", deadline)
+    if read(2) != b"\x05" + method:
+        raise _UpstreamError("SOCKS method rejected")
+    if auth:
+        _send(sock, auth, "upstream", deadline)
+        if read(2) != b"\x01\x00":
+            raise _UpstreamError("SOCKS authentication rejected")
+    _send(sock, b"\x05\x01\x00" + address + port.to_bytes(2, "big"), "upstream", deadline)
+    reply = read(4)
+    if reply[:3] != b"\x05\x00\x00":
+        raise _UpstreamError("SOCKS CONNECT rejected")
+    size = read(1)[0] if reply[3] == 3 else {1: 4, 4: 16}.get(reply[3])
+    if not size:
+        raise _UpstreamError("bad SOCKS address")
+    read(size + 2)  # BND.ADDR and BND.PORT only; preserve all tunnel bytes.
+
+
 def _write_chunked(sock, data, role, deadline=None):
     _send(sock, b"%x\r\n" % len(data), role, deadline=deadline)
     _send(sock, data, role, deadline=deadline)
@@ -311,8 +350,8 @@ class _Conn:
 
 class _Relay:
     def __init__(self, scheme, host, port, username, password):
-        if scheme not in ("http", "https"):
-            raise ValueError("scheme must be 'http' or 'https'")
+        if scheme not in ("http", "https", "socks5"):
+            raise ValueError("scheme must be 'http', 'https' or 'socks5'")
         if type(port) is not int or not 1 <= port <= 65535:
             raise ValueError("port must be an int in 1..65535")
         if not isinstance(host, str) or not host:
@@ -331,6 +370,7 @@ class _Relay:
             raise ValueError("username and password must both be set or both be None")
         self._auth = None
         self._auth_b64 = None
+        self._socks_auth = None
         if username is not None:
             if not isinstance(username, str) or not isinstance(password, str) \
                     or ":" in username \
@@ -338,11 +378,16 @@ class _Relay:
                     or any(ord(c) < 32 or ord(c) == 127 for c in password):
                 raise ValueError("bad credentials")
             try:
-                raw = ("%s:%s" % (username, password)).encode("utf-8")
+                user, pwd = username.encode("utf-8"), password.encode("utf-8")
             except UnicodeEncodeError:
                 raise ValueError("bad credentials") from None
-            self._auth_b64 = base64.b64encode(raw).decode("ascii")
-            self._auth = "Basic " + self._auth_b64
+            if scheme == "socks5":
+                if not 1 <= len(user) <= 255 or not 1 <= len(pwd) <= 255:
+                    raise ValueError("bad SOCKS credentials")
+                self._socks_auth = b"\x01" + bytes([len(user)]) + user + bytes([len(pwd)]) + pwd
+            else:
+                self._auth_b64 = base64.b64encode(user + b":" + pwd).decode("ascii")
+                self._auth = "Basic " + self._auth_b64
         self._scheme = scheme
         self._host = host
         self._up_port = port
@@ -618,7 +663,7 @@ class _Relay:
                 self._wait_ready(sock, selectors.EVENT_WRITE, connect_deadline)
         sock.setblocking(True)
 
-    def _open_upstream(self, deadline=None):
+    def _open_upstream(self, deadline, host, port):
         """Return the live upstream socket (the SSLSocket itself when TLS)."""
         connect_deadline = time.monotonic() + _CONNECT_TIMEOUT
         if deadline is not None:
@@ -642,9 +687,11 @@ class _Relay:
                 self._tls_handshake(sock, connect_deadline)
                 sock.settimeout(_remaining_timeout(deadline, _HTTP_TIMEOUT))
                 return sock
+            if self._scheme == "socks5":
+                _socks5_connect(raw, host, port, self._socks_auth, connect_deadline)
             raw.settimeout(_remaining_timeout(deadline, _HTTP_TIMEOUT))
             return raw
-        except _UpstreamError:
+        except (_ClientError, _UpstreamError):
             if sock is not None:
                 self._close_upstream(sock)
             elif raw is not None:
@@ -652,7 +699,7 @@ class _Relay:
             raise
         except Exception:
             self._close_upstream(sock if sock is not None else raw)
-            raise _UpstreamError("upstream TLS failed") from None
+            raise _UpstreamError("upstream handshake failed") from None
 
     def _close_upstream(self, sock):
         # Owner-thread teardown only (called from handler finally).
@@ -687,10 +734,11 @@ class _Relay:
         except ValueError:
             raise _ClientError("bad absolute URL") from None
         if url.scheme != "http" or not url.netloc or host_hdr is None \
-                or userinfo or url.fragment:
+                or userinfo or url.fragment or url_port == 0:
             raise _ClientError("only absolute http URLs are accepted")
-        rebuilt = "http://%s%s%s" % (
-            url.netloc, url.path or "/", ("?" + url.query) if url.query else "")
+        path = (url.path or "/") + (("?" + url.query) if url.query else "")
+        # SOCKS connects to the origin itself, which expects origin-form.
+        rebuilt = path if self._scheme == "socks5" else "http://" + url.netloc + path
         hosts = _values(headers, "host")
         if len(hosts) > 1:
             raise _ClientError("duplicate Host")
@@ -704,11 +752,11 @@ class _Relay:
         mode, length = _parse_framing(headers, conn.reader)
 
         up_deadline = time.monotonic() + _HTTP_TIMEOUT
-        sock = self._open_upstream(up_deadline)
+        sock = self._open_upstream(up_deadline, host_hdr, url_port or 80)
         conn.upstream_started = True
         ureader = _Reader(sock, "upstream", up_deadline)
         try:
-            pairs = [("Host", hosts[0] if hosts else url.netloc)]
+            pairs = [("Host", url.netloc if self._scheme == "socks5" or not hosts else hosts[0])]
             pairs += [(n, v) for n, v in _forward_pairs(headers) if n.lower() != "host"]
             if mode == "length":
                 pairs.append(("Content-Length", str(length)))
@@ -826,26 +874,12 @@ class _Relay:
             raise _ClientError("CONNECT must not carry a body")
         # One budget for TCP, proxy TLS and CONNECT (including trickled headers).
         deadline = time.monotonic() + _CONNECT_TIMEOUT
-        sock = self._open_upstream(deadline)
+        sock = self._open_upstream(deadline, host, int(port_norm))
         conn.upstream_started = True
         ureader = _Reader(sock, "upstream", deadline)
         try:
-            pairs = [("Host", authority)] + self._auth_pair() \
-                + [("Proxy-Connection", "close")]
-            _send_head(sock, "CONNECT %s HTTP/1.1" % authority, pairs, "upstream",
-                       deadline=deadline)
-            interim = 0
-            while True:
-                first, _headers = _read_head(ureader)
-                _version, code, _reason = _parse_status(first, ureader)
-                if 100 <= code < 200 and code != 101:
-                    interim += 1
-                    if interim > _MAX_INTERIM:
-                        raise _UpstreamError("too many interim responses")
-                    continue
-                break
-            if code != 200:
-                raise _UpstreamError("CONNECT rejected")
+            if self._scheme != "socks5":
+                self._http_connect(ureader, authority)
             conn.final_sent = True
             conn.tunnel_started = True
             _send(conn.client, b"HTTP/1.1 200 Connection Established\r\n\r\n", "client",
@@ -858,6 +892,19 @@ class _Relay:
             self._tunnel(conn, sock, ureader)
         finally:
             self._close_upstream(sock)
+
+    def _http_connect(self, reader, authority):
+        pairs = [("Host", authority)] + self._auth_pair() + [("Proxy-Connection", "close")]
+        _send_head(reader.sock, "CONNECT %s HTTP/1.1" % authority, pairs, "upstream",
+                   deadline=reader.deadline)
+        for _ in range(_MAX_INTERIM + 1):
+            first, _headers = _read_head(reader)
+            _version, code, _reason = _parse_status(first, reader)
+            if code == 200:
+                return
+            if code == 101 or code >= 200:
+                raise _UpstreamError("CONNECT rejected")
+        raise _UpstreamError("too many interim responses")
 
     def _tunnel(self, conn, sock, ureader):
         """Single-threaded splice; only this thread touches the SSLSocket."""

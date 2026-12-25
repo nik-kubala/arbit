@@ -634,13 +634,18 @@ def _validate_proxy_host(host: Any, *, allow_loopback: bool) -> str:
     return cleaned
 
 
-def _validate_proxy_credentials(username: Any, password: Any) -> tuple[str, str]:
+def _validate_proxy_credentials(username: Any, password: Any, scheme: str) -> tuple[str, str]:
     if not isinstance(username, str) or not isinstance(password, str) or not username.strip() or not password:
         raise SessionProbeFailure("Proxy authentication (username and password) is required.", exit_code=12)
     _reject_placeholder(username, "username")
     _reject_placeholder(password, "password")
     if ":" in username or any(ord(c) < 32 or ord(c) == 127 for c in username + password):
         raise SessionProbeFailure("Proxy credentials contain invalid characters.", exit_code=12)
+    try:
+        if scheme == "socks5" and max(len(username.encode()), len(password.encode())) > 255:
+            raise SessionProbeFailure("SOCKS5 credentials exceed 255 bytes.", exit_code=12)
+    except UnicodeEncodeError:
+        raise SessionProbeFailure("Invalid UTF-8 proxy credentials.", exit_code=12) from None
     return username, password
 
 
@@ -660,19 +665,21 @@ def _parse_proxy_entry(
                 f"Proxy route[{label}] uses forbidden DIRECT/empty literal (DIRECT forbidden).",
                 exit_code=12,
             )
-        parsed = urlsplit(stripped)
-        if parsed.scheme not in ("http", "https") or parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        if re.search(r"[\s\x00-\x1f]|%(?![0-9a-fA-F]{2})", stripped):
             raise SessionProbeFailure(f"Proxy route[{label}] URL is invalid.", exit_code=12)
         try:
+            parsed = urlsplit(stripped)
             port = parsed.port
+            user = unquote(parsed.username, errors="strict") if parsed.username is not None else None
+            pw = unquote(parsed.password, errors="strict") if parsed.password is not None else None
         except ValueError:
-            raise SessionProbeFailure(f"Proxy route[{label}] has invalid port.", exit_code=12) from None
+            raise SessionProbeFailure(f"Proxy route[{label}] URL is invalid.", exit_code=12) from None
+        if parsed.scheme not in ("http", "https", "socks5") or parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+            raise SessionProbeFailure(f"Proxy route[{label}] URL is invalid.", exit_code=12)
         if not isinstance(port, int) or isinstance(port, bool) or not (1 <= port <= 65535):
             raise SessionProbeFailure(f"Proxy route[{label}] missing valid port.", exit_code=12)
         host = _validate_proxy_host(parsed.hostname or "", allow_loopback=allow_loopback)
-        user = unquote(parsed.username, errors="strict") if parsed.username is not None else None
-        pw = unquote(parsed.password, errors="strict") if parsed.password is not None else None
-        u_ok, p_ok = _validate_proxy_credentials(user, pw)
+        u_ok, p_ok = _validate_proxy_credentials(user, pw, parsed.scheme)
         return {"scheme": parsed.scheme, "host": host, "port": port, "username": u_ok, "password": p_ok}
     if isinstance(raw_entry, dict):
         if (
@@ -703,13 +710,13 @@ def _parse_proxy_entry(
         if scheme_raw is not None and alt_scheme is not None and scheme_raw != alt_scheme:
             raise SessionProbeFailure(f"Proxy route[{label}] has conflicting type/scheme.", exit_code=12)
         scheme = scheme_raw if scheme_raw is not None else alt_scheme
-        if not isinstance(scheme, str) or scheme not in ("http", "https"):
-            raise SessionProbeFailure(f"Proxy route[{label}] must use http or https.", exit_code=12)
+        if scheme not in ("http", "https", "socks5"):
+            raise SessionProbeFailure(f"Proxy route[{label}] must use http, https or socks5.", exit_code=12)
         host = _validate_proxy_host(raw_entry.get("host"), allow_loopback=allow_loopback)
         port = raw_entry.get("port")
         if not isinstance(port, int) or isinstance(port, bool) or not (1 <= port <= 65535):
             raise SessionProbeFailure(f"Proxy route[{label}] 'port' must be integer 1..65535.", exit_code=12)
-        u_ok, p_ok = _validate_proxy_credentials(raw_entry.get("username"), raw_entry.get("password"))
+        u_ok, p_ok = _validate_proxy_credentials(raw_entry.get("username"), raw_entry.get("password"), scheme)
         return {"scheme": scheme, "host": host, "port": port, "username": u_ok, "password": p_ok}
     raise SessionProbeFailure(f"Proxy route[{label}] has unsupported JSON value.", exit_code=12)
 
@@ -766,8 +773,8 @@ def _load_and_verify_proxy_route(
         return route
     try:
         addrinfos = socket.getaddrinfo(route["host"], route["port"], type=socket.SOCK_STREAM)
-    except OSError as exc:
-        raise SessionProbeFailure(f"Upstream proxy for {bookmaker} is UNREACHABLE ({exc.strerror or exc}).", exit_code=13) from None
+    except OSError:
+        raise SessionProbeFailure(f"Upstream proxy for {bookmaker} is UNREACHABLE (DNS failed).", exit_code=13) from None
     if not addrinfos:
         raise SessionProbeFailure(f"Upstream proxy for {bookmaker} is UNREACHABLE.", exit_code=13)
     for _f, _t, _p, _c, sockaddr in addrinfos:

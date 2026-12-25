@@ -104,7 +104,7 @@ _PLACEHOLDER_MARKERS: tuple[str, ...] = (
 
 @dataclass(frozen=True)
 class ProxyRoute:
-    """Validated upstream proxy route (repr never exposes credentials)."""
+    """Validated upstream proxy route (repr omits endpoint and credentials)."""
 
     bookmaker: str
     scheme: str
@@ -117,7 +117,7 @@ class ProxyRoute:
         has_auth = bool(self.username)
         return (
             f"ProxyRoute(bookmaker={self.bookmaker!r}, scheme={self.scheme!r}, "
-            f"host={self.host!r}, port={self.port!r}, auth={has_auth})"
+            f"auth={has_auth})"
         )
 
 
@@ -168,11 +168,11 @@ def _assert_production_proxy_host(canonical_book: str, host: str) -> None:
         or low.endswith(".local")
     ):
         raise ReadOnlyProxyConfigError(
-            f"Proxy entry for {canonical_book} forbids local/loopback host {host!r} in production mode"
+            f"Proxy entry for {canonical_book} forbids local/loopback host in production mode"
         )
     if bare.isdigit():
         raise ReadOnlyProxyConfigError(
-            f"Proxy entry for {canonical_book} forbids ambiguous integer host {host!r} in production mode"
+            f"Proxy entry for {canonical_book} forbids ambiguous integer host in production mode"
         )
     try:
         ip_obj = ipaddress.ip_address(bare)
@@ -180,7 +180,7 @@ def _assert_production_proxy_host(canonical_book: str, host: str) -> None:
         parts = [p for p in bare.split(".") if p]
         if parts and all(_NUMERIC_LABEL_RE.fullmatch(p) for p in parts):
             raise ReadOnlyProxyConfigError(
-                f"Proxy entry for {canonical_book} forbids non-canonical numeric host {host!r} in production mode"
+                f"Proxy entry for {canonical_book} forbids non-canonical numeric host in production mode"
             ) from None
         return
 
@@ -196,7 +196,7 @@ def _assert_production_proxy_host(canonical_book: str, host: str) -> None:
     ):
         raise ReadOnlyProxyConfigError(
             f"Proxy entry for {canonical_book} forbids loopback/private/link-local/unspecified "
-            f"host {host!r} in production mode"
+            "host in production mode"
         )
 
 
@@ -211,9 +211,9 @@ def _validate_proxy_fields(
     allow_local_proxy: bool = False,
     allow_unauth_proxy: bool = False,
 ) -> ProxyRoute:
-    if not isinstance(scheme_raw, str) or scheme_raw.strip().lower() not in ("http", "https"):
+    if not isinstance(scheme_raw, str) or scheme_raw.strip().lower() not in ("http", "https", "socks5"):
         raise ReadOnlyProxyConfigError(
-            f"Proxy entry for {canonical_book} requires type/scheme 'http' or 'https'"
+            f"Proxy entry for {canonical_book} requires type/scheme 'http', 'https' or 'socks5'"
         )
     scheme = scheme_raw.strip().lower()
 
@@ -263,6 +263,11 @@ def _validate_proxy_fields(
             raise ReadOnlyProxyConfigError(
                 f"Proxy entry for {canonical_book} has invalid or placeholder password"
             )
+        try:
+            if scheme == "socks5" and max(len(username.encode()), len(password.encode())) > 255:
+                raise ReadOnlyProxyConfigError("SOCKS5 credentials exceed 255 bytes")
+        except UnicodeEncodeError:
+            raise ReadOnlyProxyConfigError("Invalid UTF-8 proxy credentials") from None
 
     return ProxyRoute(
         bookmaker=canonical_book,
@@ -286,7 +291,14 @@ def _parse_proxy_url_string(
         raise ReadOnlyProxyConfigError(f"DIRECT or empty proxy string forbidden for {canonical_book}")
     if _looks_like_placeholder(s):
         raise ReadOnlyProxyConfigError(f"Placeholder proxy URL forbidden for {canonical_book}")
-    parts = urlsplit(s)
+    if re.search(r"[\s\x00-\x1f]|%(?![0-9a-fA-F]{2})", s):
+        raise ReadOnlyProxyConfigError(f"Malformed proxy URL for {canonical_book}")
+    try:
+        parts = urlsplit(s)
+        username = unquote(parts.username, errors="strict") if parts.username is not None else None
+        password = unquote(parts.password, errors="strict") if parts.password is not None else None
+    except ValueError:
+        raise ReadOnlyProxyConfigError(f"Malformed proxy URL for {canonical_book}") from None
     if parts.path not in ("", "/") or parts.query or parts.fragment:
         raise ReadOnlyProxyConfigError(
             f"Proxy URL for {canonical_book} must not contain path, query, or fragment"
@@ -297,8 +309,6 @@ def _parse_proxy_url_string(
         raise ReadOnlyProxyConfigError(
             f"Proxy URL for {canonical_book} has invalid port"
         ) from None
-    username = unquote(parts.username) if parts.username is not None else None
-    password = unquote(parts.password) if parts.password is not None else None
     return _validate_proxy_fields(
         canonical_book,
         scheme_raw=parts.scheme,
@@ -329,7 +339,7 @@ def _parse_proxy_entry(
         )
     if not isinstance(entry, Mapping):
         raise ReadOnlyProxyConfigError(
-            f"Proxy entry for {canonical_book} must be a JSON object or http(s):// proxy URL string"
+            f"Proxy entry for {canonical_book} must be a JSON object or HTTP, HTTPS or SOCKS5 proxy URL"
         )
 
     mode_raw = entry.get("mode")
@@ -339,7 +349,11 @@ def _parse_proxy_entry(
                 f"Proxy entry for {canonical_book} has forbidden mode={mode_raw!r} (only 'proxy' allowed)"
             )
 
-    if "url" in entry and isinstance(entry.get("url"), str) and "host" not in entry:
+    if "type" in entry and "scheme" in entry and entry["type"] != entry["scheme"]:
+        raise ReadOnlyProxyConfigError(f"Conflicting proxy schemes for {canonical_book}")
+    if "url" in entry:
+        if not isinstance(entry["url"], str) or entry.keys() - {"mode", "url"}:
+            raise ReadOnlyProxyConfigError(f"Ambiguous proxy URL for {canonical_book}")
         return _parse_proxy_url_string(
             canonical_book,
             entry["url"],
@@ -453,7 +467,7 @@ def preflight_proxy_tcp(route: ProxyRoute, *, timeout_s: float = 5.0) -> None:
         sock = socket.create_connection((route.host, route.port), timeout=timeout_s)
     except OSError as exc:
         raise ReadOnlyProxyConfigError(
-            f"Upstream proxy {route.host}:{route.port} for {route.bookmaker} is unreachable "
+            f"Upstream proxy for {route.bookmaker} is unreachable "
             f"({exc.__class__.__name__}); refusing direct fallback"
         ) from None
     try:
@@ -875,8 +889,6 @@ def main(argv: Optional[Sequence[str]] = None, *, env: Optional[Mapping[str, str
                 "proxy_route": (
                     {
                         "scheme": route.scheme,
-                        "host": route.host,
-                        "port": route.port,
                         "authenticated": bool(route.username),
                     }
                     if route is not None

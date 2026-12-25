@@ -675,7 +675,7 @@ def _validate_proxy_host(host: Any, *, allow_loopback: bool = False) -> str:
     return cleaned
 
 
-def _validate_proxy_credentials(username: Any, password: Any) -> tuple[str, str]:
+def _validate_proxy_credentials(username: Any, password: Any, scheme: str) -> tuple[str, str]:
     if username is None or password is None:
         raise VncLoginFailure(
             "Proxy authentication is required (non-empty username and password are mandatory).",
@@ -689,6 +689,11 @@ def _validate_proxy_credentials(username: Any, password: Any) -> tuple[str, str]
         raise VncLoginFailure("Proxy username must not contain ':'.", exit_code=12)
     if any(ord(c) < 32 or ord(c) == 127 for c in username + password):
         raise VncLoginFailure("Proxy credentials contain control characters.", exit_code=12)
+    try:
+        if scheme == "socks5" and max(len(username.encode()), len(password.encode())) > 255:
+            raise VncLoginFailure("SOCKS5 credentials exceed 255 bytes.", exit_code=12)
+    except UnicodeEncodeError:
+        raise VncLoginFailure("Invalid UTF-8 proxy credentials.", exit_code=12) from None
     return username, password
 
 
@@ -710,9 +715,12 @@ def _parse_proxy_entry(
             )
         if re.search(r"[\s\x00-\x1f]|%(?![0-9a-fA-F]{2})", stripped):
             raise VncLoginFailure(f"Proxy route[{label}] contains malformed characters.", exit_code=12)
-        parsed = urlsplit(stripped)
-        if parsed.scheme not in ("http", "https"):
-            raise VncLoginFailure(f"Proxy route[{label}] must use http or https scheme.", exit_code=12)
+        try:
+            parsed = urlsplit(stripped)
+        except ValueError:
+            raise VncLoginFailure(f"Proxy route[{label}] URL is invalid.", exit_code=12) from None
+        if parsed.scheme not in ("http", "https", "socks5"):
+            raise VncLoginFailure(f"Proxy route[{label}] must use http, https or socks5.", exit_code=12)
         if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
             raise VncLoginFailure(f"Proxy route[{label}] URL must not include path, query, or fragment.", exit_code=12)
         try:
@@ -727,7 +735,7 @@ def _parse_proxy_entry(
             pw = unquote(parsed.password, errors="strict") if parsed.password is not None else None
         except UnicodeDecodeError:
             raise VncLoginFailure(f"Proxy route[{label}] has invalid UTF-8 credentials.", exit_code=12) from None
-        u_ok, p_ok = _validate_proxy_credentials(user, pw)
+        u_ok, p_ok = _validate_proxy_credentials(user, pw, parsed.scheme)
         return {"scheme": parsed.scheme, "host": host, "port": port, "username": u_ok, "password": p_ok}
 
     if isinstance(raw_entry, dict):
@@ -763,13 +771,13 @@ def _parse_proxy_entry(
         if scheme_raw is not None and alt_scheme is not None and scheme_raw != alt_scheme:
             raise VncLoginFailure(f"Proxy route[{label}] has conflicting 'type' and 'scheme' values.", exit_code=12)
         scheme = scheme_raw if scheme_raw is not None else alt_scheme
-        if not isinstance(scheme, str) or scheme.lower() in FORBIDDEN_PROXY_LITERALS or scheme not in ("http", "https"):
-            raise VncLoginFailure(f"Proxy route[{label}] 'type'/'scheme' must be 'http' or 'https'.", exit_code=12)
+        if scheme not in ("http", "https", "socks5"):
+            raise VncLoginFailure(f"Proxy route[{label}] 'type'/'scheme' must be 'http', 'https' or 'socks5'.", exit_code=12)
         host = _validate_proxy_host(raw_entry.get("host"), allow_loopback=allow_loopback)
         port = raw_entry.get("port")
         if not isinstance(port, int) or isinstance(port, bool) or not (1 <= port <= 65535):
             raise VncLoginFailure(f"Proxy route[{label}] 'port' must be integer 1..65535.", exit_code=12)
-        u_ok, p_ok = _validate_proxy_credentials(raw_entry.get("username"), raw_entry.get("password"))
+        u_ok, p_ok = _validate_proxy_credentials(raw_entry.get("username"), raw_entry.get("password"), scheme)
         return {"scheme": scheme, "host": host, "port": port, "username": u_ok, "password": p_ok}
 
     raise VncLoginFailure(f"Proxy route[{label}] has unsupported JSON value.", exit_code=12)
@@ -860,10 +868,10 @@ def load_and_verify_proxy_route(
         return route, {"mode": "direct", "bookmaker": bookmaker, "tcp_reachable": True}
     try:
         addrinfos = socket.getaddrinfo(route["host"], route["port"], type=socket.SOCK_STREAM)
-    except OSError as exc:
+    except OSError:
         raise VncLoginFailure(
             f"Upstream proxy for {bookmaker} is UNREACHABLE "
-            f"({exc.strerror or exc}) — failing closed with ZERO direct fallback.",
+            "(DNS failed) — failing closed with ZERO direct fallback.",
             exit_code=13,
         ) from None
     if not addrinfos:
@@ -876,7 +884,6 @@ def load_and_verify_proxy_route(
         _verify_proxy_ip_allowed(ipaddress.ip_address(ip_str), allow_loopback=allow_loopback_proxy)
 
     connected = False
-    last_exc: OSError | None = None
     for fam, socktype, proto, _canon, sockaddr in addrinfos:
         sock = socket.socket(fam, socktype, proto)
         try:
@@ -884,14 +891,14 @@ def load_and_verify_proxy_route(
             sock.connect(sockaddr)
             connected = True
             break
-        except OSError as exc:
-            last_exc = exc
+        except OSError:
+            pass
         finally:
             sock.close()
     if not connected:
         raise VncLoginFailure(
             f"Upstream proxy for {bookmaker} is UNREACHABLE "
-            f"({(last_exc.strerror if last_exc else None) or last_exc}) — failing closed with ZERO direct fallback.",
+            "(TCP failed) — failing closed with ZERO direct fallback.",
             exit_code=13,
         )
 
