@@ -292,7 +292,7 @@ def save_capture(item: dict) -> bool:
         if len(_LATEST_CAPTURE) > 5000:
             _LATEST_CAPTURE.pop(next(iter(_LATEST_CAPTURE)))
         return True
-    # Waitress má viac vlákien. Kontrola poradia a oba atómové zápisy patria do jedného zámku.
+    # Zápis môže bežať z viacerých vlákien. Kontrola poradia a oba atómové zápisy patria do jedného zámku.
     with _SAVE_LOCK:
         saved = write_newer(d / f"{key}.json")
         if book == "tipsport":

@@ -44,8 +44,7 @@ Scanner v bežnej prevádzke nezapína `cProfile`: na Pythone 3.13 spomaľuje aj
 Časy pomalých skenov a ich fáz zostávajú v logu. Na jednorazové profilovanie spusti v prázdnom
 dočasnom adresári s nastaveným `PYTHONPATH` a izolovanou konfiguráciou
 `python -m surebet.main --demo --once --profile-scan`. Iné kombinácie s `--profile-scan` nie sú povolené.
-Panel `/api/profile` číta posledný uložený `scan_profile.txt` zo svojho pracovného adresára,
-nie aktuálny profil produkcie. Demo nemení produkčný súbor, ak beží v oddelenom adresári.
+Demo nemení produkčný súbor, ak beží v oddelenom adresári.
 
 ## Prevádzka
 
